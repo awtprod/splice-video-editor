@@ -182,6 +182,17 @@ monitor and the export (`splice-render` `colour`).
   signal (`Layer::graphic`); in an HDR master it is sRGB light. An R'G'B' movie of a reference
   project with no transfer tag is read as the Rec. 709 signal too (the import rule writes
   `colorTransfer: "bt709"`). Tagged transfers are read as tagged.
+- **Input colour** (`inputColor` of a media item; `splice-media` `camera`, `splice-render`
+  `input`): the camera's curve to scene light, the camera's primaries to Rec. 709 without a clamp,
+  exposure and white balance as gains in light, then a roll-off (straight to 0.3, then a Möbius
+  shoulder that takes the curve's own top to 1.0) and the BT.709 curve; then the rest of the
+  grade. So a grade reaches what the camera recorded above white. The values come from the
+  makers' documents, named beside each constant. Not covered: DJI D-Log M and D-Log2, LogC3 at an
+  index other than EI 800. A media item has an input colour or an input LUT; where a file holds both, the LUT is used.
+  Rec. 709, HLG and PQ as an input colour replace the file's own tag. A file that does not tag its
+  matrix is read with the input colour's (Rec. 2100's for HLG and PQ, BT.709's for the others), also
+  where the project has a `colorMatrix` for it. The reference application keeps
+  the field and does not apply it.
 - **The grade**, in the reference's order and with its own tables: input LUT (the media's
   `inputLut`, full strength) → brightness and contrast about the pivot (4,096-entry table) →
   saturation about Rec. 709 luma → exposure, temperature/tint, offset, lift, gamma, gain and the
@@ -212,8 +223,11 @@ monitor and the export (`splice-render` `colour`).
   cd/m² as reference white (SDR video as BT.1886 light, pictures as sRGB light; into HLG through BT.2100's inverse OOTF on
   luminance, as the reference converts graphics), blended on the PQ or HLG signal; HLG sources
   pass into HLG untouched. An HDR source keeps its static primaries (linear light) and its LUT
-  with the headroom kept; the reference's refusals apply (wheels, curves, input LUTs and grade
-  keyframes on HDR sources, SDR grades, adjustment clips: "Export this timeline as Rec. 709").
+  with the headroom kept; exposure, white balance, wheels and their keyframes on an HDR or log
+  source work without a clip. Still refused, with the reason: curves, hue vs saturation and an
+  input LUT on such a source, a grade of an SDR clip, adjustment clips ("Export this timeline as
+  Rec. 709"). A log source rolls off to 1000 cd/m², also
+  with its exposure turned up; the wheels, which come after, can pass it.
   The monitor stays Rec. 709.
 
 ### Effects (phase 3c)

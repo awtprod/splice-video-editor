@@ -221,6 +221,8 @@ pub enum Command {
     PasteGrade(Vec<ClipId>),
     /// Read a `.cube` file as a clip's look.
     LoadLut(ClipId, PathBuf),
+    /// The input colour (or input LUT) of media items, in one step.
+    SetInput(Vec<MediaId>, crate::input_colour::InputChoice),
     /// List a folder's `.cube` files in the colour page.
     BrowseLuts(PathBuf),
     /// Make a multicam clip from 2 to 9 sources.
@@ -292,6 +294,7 @@ fn remember_command_paths(c: &Command) {
         | Command::Relink(_, p)
         | Command::OpenForeign(p, _)
         | Command::LoadLut(_, p)
+        | Command::SetInput(_, crate::input_colour::InputChoice::Lut(p))
         | Command::ImportTimeline(p)
         | Command::ImportCaptions(p) => remember(p),
         Command::ExportCaptions(p, q) => {
@@ -553,7 +556,12 @@ impl SpliceApp {
                 }
                 let src = path.to_string_lossy().into_owned();
                 let patch = MediaPatch { src: Some(src), ..Default::default() };
+                let named = self.doc.project().media_by_id(&id).and_then(|m| m.input_color.as_ref());
+                let named = named.is_some_and(|c| c.detected);
                 self.edit(|p, c, _| po::update_media(p, std::slice::from_ref(&id), &patch, c))?;
+                if named {
+                    self.relinks.insert((id.clone(), path.clone()));
+                }
                 self.forget_media(&path);
                 self.prober.probe(path, Some(id));
             }
@@ -761,6 +769,7 @@ impl SpliceApp {
                 })?;
                 self.notify(format!("Look LUT {name} applied."));
             }
+            Command::SetInput(ids, choice) => self.set_input(&ids, &choice)?,
             Command::BrowseLuts(dir) => self.colour.browse(dir)?,
             Command::CreateMulticam { media, sync, audio, name } => {
                 self.create_multicam(&media, sync, audio, name)?;
@@ -1147,15 +1156,19 @@ impl SpliceApp {
             Action::ToolRazor => self.tool = Tool::Razor,
             Action::MatchFrame => self.match_frame(None)?,
             Action::Undo => {
+                let before = self.doc.project().clone();
                 if self.doc.editor.try_undo().map_err(|e| e.message)? {
                     self.after_change();
+                    self.probe_moved(&before);
                 } else {
                     return Err("Nothing to undo.".into());
                 }
             }
             Action::Redo => {
+                let before = self.doc.project().clone();
                 if self.doc.editor.try_redo().map_err(|e| e.message)? {
                     self.after_change();
+                    self.probe_moved(&before);
                 } else {
                     return Err("Nothing to redo.".into());
                 }

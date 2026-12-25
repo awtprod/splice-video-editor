@@ -237,6 +237,9 @@ pub struct LayerPlan {
     pub gain: f64,
     pub crop: Option<CropValues>,
     pub wipe: Option<Wipe>,
+    /// What the picture is recorded in, when its media item says so instead of the file
+    /// (`inputColor`; an input LUT in the same slot is in `colour`).
+    pub input: Option<splice_model::input_color::InputColor>,
     /// The grade, LUTs and their keyframes at this frame (`None`: the picture as it is).
     pub colour: Option<Box<crate::colour::ColourPlan>>,
     /// How the layer combines with what is below.
@@ -308,7 +311,7 @@ pub fn root_media<'a>(project: &'a Project, media: &'a Media) -> Result<(&'a Med
 
 /// A media item and its subclip parents, nearest first (stops at a missing parent or a cycle;
 /// [`root_media`] reports those).
-fn media_chain<'a>(project: &'a Project, media: &'a Media) -> Vec<&'a Media> {
+pub fn media_chain<'a>(project: &'a Project, media: &'a Media) -> Vec<&'a Media> {
     let mut chain = vec![media];
     let mut m = media;
     while let Some(parent) = m.parent_media_id.as_deref().and_then(|id| project.media_by_id(id)) {
@@ -319,6 +322,14 @@ fn media_chain<'a>(project: &'a Project, media: &'a Media) -> Vec<&'a Media> {
         chain.push(m);
     }
     chain
+}
+
+/// The input colour a picture is read with (`None`: as its file is tagged, or through a LUT).
+pub fn input_color(chain: &[&Media]) -> Option<splice_model::input_color::InputColor> {
+    match splice_model::input_color::input_of(chain.iter().copied()) {
+        Some(splice_model::input_color::Input::Color(c)) => Some(c.clone()),
+        _ => None,
+    }
 }
 
 /// A still image, by the reference's rule (file extension) or the media's own flag.
@@ -676,6 +687,7 @@ pub fn plan_frame_in(
                 gain: 1.0,
                 crop,
                 wipe: None,
+                input: None,
                 colour: crate::colour::plan(clip, &[], local).map(Box::new),
                 mode: crate::colour::blend_mode(clip),
                 fx: fx.map(Box::new),
@@ -941,6 +953,7 @@ fn layer(
         gain,
         crop: crop_at(clip, local),
         wipe: None,
+        input: input_color(&chain),
         colour: crate::colour::plan(clip, &chain, local).map(Box::new),
         mode: crate::colour::blend_mode(clip),
         fx: crate::effects::effects_at(clip, local, rate.frame().as_secs_f64()).map(Box::new),

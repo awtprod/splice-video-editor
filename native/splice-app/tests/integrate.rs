@@ -550,6 +550,11 @@ fn a_premiere_project_opens_read_only_and_saves_back_and_a_resolve_one_opens() {
     // Mute A1 and save back into the .prproj.
     let a1 = h.state().doc.project().track_mix.as_ref().and_then(|m| m.get("-1")).and_then(|x| x.mute) == Some(true);
     h.state_mut().run(Command::TrackMute(1, !a1)).unwrap();
+    // An input colour stays here, and the save says so.
+    let p = h.state().doc.project().clone();
+    let m = p.clips.iter().find(|c| c.kind == ClipKind::Video).and_then(|c| p.media_of(c)).expect("a picture").clone();
+    let slog3 = splice_app::input_colour::InputChoice::Space("sony-slog3-cine");
+    h.state_mut().run(Command::SetInput(vec![m.id.clone()], slog3)).unwrap();
     h.state_mut().run(Command::SavePremiere).unwrap();
     h.step();
     h.step();
@@ -557,6 +562,9 @@ fn a_premiere_project_opens_read_only_and_saves_back_and_a_resolve_one_opens() {
     wait_app(&mut h);
     let status = h.state().status.clone().map(|s| (s.text, s.error)).unwrap_or_default();
     assert!(!status.1, "saved back: {}", status.0);
+    let Some(Dialog::Notes(title, lost)) = h.state_mut().dialog.take() else { panic!("what Premiere does not get") };
+    assert_eq!(title, "What Premiere does not get");
+    assert_eq!(lost, [format!("{}: its input colour (Sony S-Log3 / S-Gamut3.Cine); set it there.", m.name)]);
     assert_eq!(
         std::fs::read(splice_app::interchange::premiere_backup(&prproj)).unwrap(),
         original,

@@ -19,6 +19,7 @@ use super::sequence::refit_clip;
 use super::{Ids, commit, linked_clips};
 use crate::error::{Code, Result, fail};
 use crate::ids::{ClipId, LinkGroupId, MediaId};
+use crate::input_color::{Input, input_of};
 use crate::schema::{Clip, Lane, Media, Project, Transition};
 use crate::time::{FrameRate, Time};
 use crate::valid::ValidProject;
@@ -71,6 +72,9 @@ pub struct Pasted {
     pub end: Time,
     /// The names of the media items that came along.
     pub media: Vec<String>,
+    /// Items the project had already, with another input colour or LUT than the copied clips
+    /// had: a sentence for each. The project's own stays.
+    pub read_otherwise: Vec<String>,
 }
 
 /// Copies clips `ids`, with their linked partners when `linking`.
@@ -129,7 +133,7 @@ pub fn paste_clips(
     }
     ensure_unblocked(&ctx)?;
     let mut next = p.to_project();
-    let mut brought = Brought { set, target, map: HashMap::new(), names: Vec::new() };
+    let mut brought = Brought { set, target, map: HashMap::new(), names: Vec::new(), read_otherwise: Vec::new() };
     for m in &set.media {
         brought.item(&mut next, &m.id, ids, 0)?;
     }
@@ -163,7 +167,12 @@ pub fn paste_clips(
         clips.push(Arc::new(c));
     }
     let end = clips.iter().map(|c| c.end()).max().unwrap_or(at);
-    *made = Pasted { clips: clips.iter().map(|c| c.id.clone()).collect(), end, media: brought.names };
+    *made = Pasted {
+        clips: clips.iter().map(|c| c.id.clone()).collect(),
+        end,
+        media: brought.names,
+        read_otherwise: brought.read_otherwise,
+    };
     // `at_ends`: transitions that start where a pasted stretch ends go too.
     let place = |at_ends: bool, ids: &mut Ids| {
         let mut next = next.clone();
@@ -224,6 +233,7 @@ struct Brought<'a> {
     /// The set's item id → the project's, and its nested sequence id.
     map: HashMap<MediaId, (MediaId, Option<Value>)>,
     names: Vec<String>,
+    read_otherwise: Vec<String>,
 }
 
 impl Brought<'_> {
@@ -257,7 +267,10 @@ impl Brought<'_> {
                     }
                 }
                 match next.media.iter().find(|o| same_source(o, &m)) {
-                    Some(o) => o.clone(),
+                    Some(o) => {
+                        self.read_otherwise.extend(reads_otherwise(o, &m));
+                        o.clone()
+                    }
                     None => {
                         if !self.target.same_document || next.media.iter().any(|o| o.id == m.id) {
                             m.id = ids.fresh();
@@ -277,6 +290,19 @@ impl Brought<'_> {
         self.map.insert(id.clone(), (item.id.clone(), item.nested_sequence.clone()));
         Ok(item.id.clone())
     }
+}
+
+/// What to say when the project reads `here`, its own item, with another input colour or LUT
+/// than the copied clips' project did (`there`).
+fn reads_otherwise(here: &Media, there: &Media) -> Option<String> {
+    let (a, b) = (input_of([here]), input_of([there]));
+    let same = match (&a, &b) {
+        (Some(Input::Color(a)), Some(Input::Color(b))) => a.space == b.space,
+        _ => a == b,
+    };
+    let name = |i: Option<Input>| i.map_or("Automatic".into(), |i| i.name());
+    (!same)
+        .then(|| format!("{} keeps the input colour it has in this project ({}), not {}.", here.name, name(a), name(b)))
 }
 
 /// Whether `m` is, or holds, one of the nested sequences `open`.

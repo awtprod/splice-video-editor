@@ -189,6 +189,8 @@ pub struct VideoInfo {
     pub mastering_display: Option<MasteringDisplay>,
     pub content_light: Option<ContentLight>,
     pub timecode: Option<Timecode>,
+    /// The input colour (`splice_model::input_color`) the container's camera tags name, if any.
+    pub camera: Option<&'static str>,
     /// Software decoder threads in use (1 for hardware).
     pub threads: usize,
 }
@@ -611,6 +613,10 @@ impl VideoDecoder {
             mastering_display: props.mastering,
             content_light: props.content_light,
             timecode: timecode_of(&input, stream),
+            camera: crate::camera::from_tags(
+                &|k| input.metadata().get(k).map(str::to_owned),
+                (props.color_primaries, props.color_trc),
+            ),
             threads: if hw.is_some() { 1 } else { threads },
         };
         let hw_status = HwStatus { active: hw.as_ref().map(|h| h.api), attempts, software_seeks: 0 };

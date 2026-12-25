@@ -1711,6 +1711,18 @@ impl<'w, 's> Writer<'w, 's> {
                     mname("name").unwrap_or("Media".into()),
                 );
             }
+            if truthy(m.get("inputColor")) && !same(&m["inputColor"], &old_val("inputColor")) {
+                let what = m["inputColor"].get("space").and_then(Json::as_str).unwrap_or_default();
+                self.report.at(
+                    NOT_WRITTEN,
+                    "Source input colours (Resolve's own input color space is not written)",
+                    format!(
+                        "{} ({})",
+                        mname("name").unwrap_or("Media".into()),
+                        splice_model::input_color::space_name(what).unwrap_or(what)
+                    ),
+                );
+            }
             if truthy(m.get("rawAttachedProxy")) && !old_has("rawAttachedProxy") {
                 self.report.at(
                     NOT_WRITTEN,

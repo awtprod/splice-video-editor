@@ -114,7 +114,7 @@ impl Engine {
             notices: Vec::new(),
         };
         let mut frame_report = crate::FrameReport::default();
-        let mut pictures: Vec<(usize, Option<Arc<GpuFrame>>, bool)> = Vec::new();
+        let mut pictures: Vec<(Option<Arc<GpuFrame>>, bool, Option<splice_render::LayerColour>)> = Vec::new();
         for (i, rect) in rects.iter().enumerate() {
             let (item, span) = splice_model::editorial::angle(seq, media, i).map_err(EngineError::Plan)?;
             let in_range = span.source_at(position.time).is_some();
@@ -129,8 +129,10 @@ impl Engine {
                 source: None,
             };
             let content = angle_content(seq, item, t, pick, &position.clip, &mut notices)?;
+            let mut colour = None;
             let picture = match content {
                 Some(content) => {
+                    let chain = plan::media_chain(seq, item);
                     let layer = LayerPlan {
                         clip: position.clip.clone(),
                         track: 0,
@@ -140,9 +142,14 @@ impl Engine {
                         gain: 1.0,
                         crop: None,
                         wipe: None,
-                        // The viewer shows each angle's source; the multicam clip's grade is the
-                        // program's (its angle clips carry it, see `plan`).
-                        colour: None,
+                        // The viewer shows each angle's source, read as the program reads it
+                        // (its input colour or LUT); the multicam clip's grade is the program's
+                        // (its angle clips carry it, see `plan`).
+                        input: plan::input_color(&chain),
+                        colour: seq
+                            .clip(&position.clip)
+                            .and_then(|c| crate::colour::plan_input(c, &chain))
+                            .map(Box::new),
                         mode: splice_render::BlendMode::Normal,
                         // The viewer shows the angles' own pictures (no masks, key or
                         // stabilisation of the multicam clip).
@@ -151,11 +158,14 @@ impl Engine {
                     let before = frame_report.sources.len();
                     let p = self.picture_for(gpu, seq, &frame_plan, &layer, &mut frame_report)?;
                     tile.source = frame_report.sources.get(before).map(|(_, f, n)| (f.clone(), *n));
+                    if let Some(f) = &p {
+                        colour = self.colour(seq, &layer, f)?;
+                    }
                     p
                 }
                 None => None,
             };
-            pictures.push((i, picture, in_range));
+            pictures.push((picture, in_range, colour));
             report.tiles.push(tile);
         }
         notices.append(&mut frame_report.notices);
@@ -172,7 +182,7 @@ impl Engine {
         let t2 = Instant::now();
         let mut layers: Vec<Layer<'_>> =
             vec![Layer::new(&background, rect_of(&background, 0.0, 0.0, w as f64, h as f64))];
-        for (tile, (_, picture, in_range)) in report.tiles.iter().zip(&pictures) {
+        for (tile, (picture, in_range, colour)) in report.tiles.iter().zip(&pictures) {
             let [x, y, rw, rh] = tile.rect;
             let frame = if tile.active { &active } else { &border };
             layers.push(Layer::new(frame, rect_of(frame, x, y, rw, rh)));
@@ -181,6 +191,7 @@ impl Engine {
             if let Some(p) = picture {
                 let par = p.sample_aspect_ratio.map_or(1.0, |r| r.to_f64()).clamp(0.01, 100.0);
                 let mut l = Layer::new(p, Affine::fit_into(p.width, p.height, par, ix, iy, iw, ih));
+                l.colour = colour.clone();
                 if !in_range {
                     l.opacity = 0.15;
                 }
