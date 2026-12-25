@@ -670,8 +670,7 @@ fn render_thread(
         let stats = session.as_ref().map(PlaybackSession::stats);
         // (With the second picture and the scopes, which its time on screen must do for too.)
         let slot = 1.0 / (project.frame_rate.as_f64() * key.playing.unwrap_or(1.0).abs().clamp(0.01, 1.0));
-        let room = session.as_ref().is_some_and(PlaybackSession::is_ahead)
-            && started.elapsed().as_secs_f64() < slot * crate::resolution::ROOM;
+        let room = session.as_ref().is_some_and(|s| has_room(s, started.elapsed(), slot));
         let frame = Done {
             key: key.clone(),
             texture,
@@ -697,6 +696,12 @@ fn render_thread(
             shared.repaint();
         }
     }
+}
+
+/// Whether a picture that is on screen for `slot` seconds and took `took` to make left room for a
+/// larger one: in the drawing, and in the decoding, whose decoders are ahead of it.
+pub fn has_room(session: &PlaybackSession, took: Duration, slot: f64) -> bool {
+    session.is_ahead() && took.as_secs_f64() < slot * crate::resolution::ROOM
 }
 
 impl ProgramRenderer for EngineRenderer {

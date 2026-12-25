@@ -83,7 +83,8 @@ fn the_playback_resolution_is_for_the_monitor_only() {
     assert_eq!(h.state().paused_resolution(), Resolution::Full);
 
     // The menu in the monitor's row: a quarter while playing.
-    h.get_by_label("Automatic").click();
+    // (The clip's input colour is "Automatic" too, in the inspector on the right.)
+    h.get_all_by_label("Automatic").min_by_key(|n| n.rect().left() as i32).expect("the menu").click();
     h.step();
     h.step();
     shoot(&mut h, "playback-resolution-menu");
@@ -282,4 +283,134 @@ fn automatic_draws_a_smaller_picture_while_frames_drop() {
     assert_eq!(a.program.view.composed, quarter, "less is drawn, not only said");
     assert!(h.query_by_label_contains("Automatic (1/").is_some());
     h.state_mut().stop_program();
+}
+
+/// Coming up again: not while drawing takes most of a picture's time on screen, though none is
+/// dropped; a step once there is time to spare; and the whole picture with the next playback.
+#[test]
+fn automatic_draws_the_larger_picture_again_once_there_is_room() {
+    let _one = serial();
+    let dir = common::scratch("automatic-up");
+    let media = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    one_clip(&mut app, &media.prores);
+    for _ in 0..3 {
+        app.run(Command::Place(PlaceMode::Append)).unwrap();
+    }
+    app.run(Command::Seek(Time::ZERO)).unwrap();
+    // While `slow`, looking up a file takes so long that every picture takes half its time on
+    // screen (at a tenth of the speed: 417 ms), whatever the machine.
+    let slow = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (inner, held) = (splice_app::engine::resolver(Default::default()), slow.clone());
+    let last = std::sync::Mutex::new(Instant::now());
+    let resolver: splice_engine::MediaResolver = std::sync::Arc::new(move |media| {
+        let mut last = last.lock().unwrap();
+        if held.load(std::sync::atomic::Ordering::Acquire) && last.elapsed() > Duration::from_millis(60) {
+            std::thread::sleep(Duration::from_millis(200));
+            *last = Instant::now();
+        }
+        inner(media)
+    });
+    app.program.renderer = Box::new(splice_app::engine::EngineRenderer::with_resolver(256, resolver));
+    app.program.renderer.set_resolution(app.prefs.playback_resolution, app.prefs.paused_resolution);
+    app.program_force = true;
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    settle(&mut h);
+    let halvings = |h: &Harness<'_, SpliceApp>| h.state().program.renderer.halvings();
+    h.state_mut().play_program(1.0);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while halvings(&h) < 2 {
+        assert!(Instant::now() < deadline, "it comes down");
+        std::thread::sleep(Duration::from_millis(120));
+        h.step();
+        if h.state().transport.rate == 0.0 {
+            h.state_mut().run(Command::Seek(Time::ZERO)).unwrap();
+            h.state_mut().play_program(1.0);
+        }
+    }
+    let down = Instant::now();
+    slow.store(true, std::sync::atomic::Ordering::Release);
+    h.state_mut().stop_program();
+    h.state_mut().run(Command::Seek(Time::ZERO)).unwrap();
+    h.state_mut().play_program(0.1);
+    // The wait after coming down, and three smooth seconds (and the first half) twice over.
+    let mut shown = 0;
+    while down.elapsed() < Duration::from_secs(17) {
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+        assert_eq!(halvings(&h), 2, "no room: it stays, {:?} after coming down", down.elapsed());
+        shown = shown.max(h.state().transport.shown);
+    }
+    assert!(shown > 10, "it did play: {shown}");
+    slow.store(false, std::sync::atomic::Ordering::Release);
+    step_until(&mut h, "a step up", |a| a.program.renderer.halvings() < 2);
+    assert_eq!(halvings(&h), 1, "a step at a time");
+    h.state_mut().stop_program();
+}
+
+/// The next playback starts at the whole picture, once the wait after coming down is over.
+#[test]
+fn automatic_tries_the_whole_picture_with_a_new_playback() {
+    let _one = serial();
+    let dir = common::scratch("automatic-new");
+    let media = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    one_clip(&mut app, &media.prores);
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    settle(&mut h);
+    let halvings = |h: &Harness<'_, SpliceApp>| h.state().program.renderer.halvings();
+    let again = |h: &mut Harness<'_, SpliceApp>| {
+        h.state_mut().stop_program();
+        h.state_mut().run(Command::Seek(Time::ZERO)).unwrap();
+        settle(h);
+        h.state_mut().play_program(1.0);
+    };
+    again(&mut h);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while halvings(&h) == 0 {
+        assert!(Instant::now() < deadline, "it comes down");
+        std::thread::sleep(Duration::from_millis(120));
+        h.step();
+        if h.state().transport.rate == 0.0 {
+            again(&mut h);
+        }
+    }
+    let down = Instant::now();
+    h.state_mut().stop_program();
+    let at = halvings(&h);
+    while down.elapsed() < Duration::from_millis(10_500) {
+        std::thread::sleep(Duration::from_millis(50));
+        h.step();
+    }
+    again(&mut h);
+    step_until(&mut h, "a picture of the new playback", |a| a.program.renderer.shown().is_some_and(|s| s.1));
+    assert_eq!(halvings(&h), 0, "from {at} halvings");
+    h.state_mut().stop_program();
+}
+
+/// What counts as room for a larger picture: drawn well within its time, by a session whose
+/// decoders are ahead.
+#[test]
+fn there_is_room_only_while_the_decoders_are_ahead_and_the_drawing_is_quick() {
+    let _one = serial();
+    let dir = common::scratch("room");
+    let media = common::media(&dir);
+    let Some((mut app, _)) = gpu_app(&dir) else { return };
+    one_clip(&mut app, &media.prores);
+    let gpu = app.gpu.as_ref().unwrap().gpu.clone();
+    let (p, target) = (app.doc.project(), splice_render::Compositor::target(&gpu, 480, 270).unwrap());
+    let mut e = splice_engine::Engine::new(&gpu, splice_engine::EngineOptions::default());
+    let mut s = splice_engine::PlaybackSession::new(splice_engine::SequenceId::Main, 1.0);
+    s.hold_late = true;
+    let quick = Duration::from_millis(1);
+    s.render(&mut e, &gpu, p, Time::ZERO, &target).unwrap();
+    assert!(!splice_app::engine::has_room(&s, quick, 0.04), "its decoder has only just started");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !s.is_ahead() {
+        assert!(Instant::now() < deadline, "the decoder gets ahead");
+        std::thread::sleep(Duration::from_millis(20));
+        s.render(&mut e, &gpu, p, Time::ZERO, &target).unwrap();
+    }
+    assert!(splice_app::engine::has_room(&s, quick, 0.04));
+    assert!(!splice_app::engine::has_room(&s, Duration::from_millis(20), 0.04), "half its time to draw it");
 }
