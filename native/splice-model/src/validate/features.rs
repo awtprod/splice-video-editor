@@ -27,7 +27,7 @@ const MASK_SHAPES: [&str; 3] = ["rectangle", "ellipse", "polygon"];
 pub const MAX_MASKS: usize = 8;
 const MAX_POLYGON_POINTS: usize = 16;
 const SPEED_AUDIO: [&str; 3] = ["pitch", "varispeed", "mute"];
-const MASK_PROPS: [(&str, f64, f64); 8] = [
+pub(crate) const MASK_PROPS: [(&str, f64, f64); 8] = [
     ("x", -100.0, 200.0),
     ("y", -100.0, 200.0),
     ("width", 0.0, 400.0),
@@ -193,7 +193,10 @@ pub(crate) fn validate_mask(mask: &Value, n: &str) -> Msg {
             bounded(pair.get(1), "mask point", -200.0, 200.0)?;
         }
     }
-    Ok(())
+    match get(mask, "track") {
+        Some(track) => crate::track::validate(track, &format!("mask{n} ")),
+        None => Ok(()),
+    }
 }
 
 /// `validateEffects`.

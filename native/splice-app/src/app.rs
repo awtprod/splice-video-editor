@@ -372,6 +372,7 @@ pub struct SpliceApp {
     pub colour: crate::colour::ColourPage,
     pub effects: crate::effects::EffectsPanel,
     pub secondaries: crate::secondaries::SecondariesPanel,
+    pub tracking: crate::tracking::TrackingPanel,
     /// The selected transition.
     pub joins: crate::transitions::State,
     /// The tracks' volume and pan curves on the timeline.
@@ -546,6 +547,7 @@ impl SpliceApp {
             colour: Default::default(),
             effects: Default::default(),
             secondaries: Default::default(),
+            tracking: Default::default(),
             joins: Default::default(),
             automation: Default::default(),
             sound_fx: Default::default(),
@@ -728,6 +730,7 @@ impl SpliceApp {
         self.trim = None;
         self.colour.preview = None;
         self.secondaries.let_go();
+        self.tracking.forget();
         self.generation += 1;
         // What was going on in the old project goes on no more.
         self.status = self.status.take().filter(|s| s.error);
@@ -1373,6 +1376,7 @@ impl SpliceApp {
         self.take_clipboard_answers();
         self.handle_keys(&ctx);
         self.run_pending();
+        self.take_tracking(&ctx);
         self.hold_secondary();
         self.frame_sync();
         phases.mark("input and commands");

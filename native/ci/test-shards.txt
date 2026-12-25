@@ -14,7 +14,7 @@ splice-app: strips titles about alpha_robust session_end effects_bench playback_
 splice-app: input_colour secondaries
 
 [app-2]
-splice-app: unit title_design title_motion title_fields integrate sound_fx transitions safety ui paths sound easing adjustment saving nests alpha ramp recovery
+splice-app: unit title_design title_motion title_fields integrate sound_fx transitions safety ui paths sound easing adjustment saving nests alpha ramp recovery tracking
 splice-app: playback proxies drops typing
 
 [engine]
