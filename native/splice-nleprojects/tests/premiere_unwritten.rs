@@ -11,6 +11,7 @@ use splice_model::edit::Ids;
 use splice_model::edit::ops::{Ctx, split};
 use splice_model::migrate::{ImportOptions, clip_json, export_reference, import_reference};
 use splice_model::schema::*;
+use splice_model::secondary::Secondary;
 use splice_model::{Time, ValidProject};
 use splice_nleprojects::cli::Roots;
 use splice_nleprojects::premiere::{OpenOptions, open_project, save_project};
@@ -122,6 +123,7 @@ fn every_field() -> Clip {
                 extra: Extra::new(),
             })),
             lut_intensity: Some(40.0),
+            secondaries: Some(vec![Secondary { id: 1, ..Default::default() }]),
             extra: object(json!({"highlights": 20})),
         }),
         volume: Some(60.0),

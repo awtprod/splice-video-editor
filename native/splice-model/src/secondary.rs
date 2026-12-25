@@ -227,6 +227,28 @@ pub fn find_mut(c: &mut Clip, id: u8) -> Option<&mut Secondary> {
     c.color.as_mut()?.secondaries.as_mut()?.iter_mut().find(|s| s.id == id)
 }
 
+/// What an exchange report says of a clip's corrections, after the clip's name (`None`: its
+/// colour, in the reference's form, has none).
+pub fn not_carried(color: &Value) -> Option<String> {
+    let list = array(get(color, "secondaries")).filter(|l| !l.is_empty())?;
+    let names: Vec<String> = list
+        .iter()
+        .map(|s| {
+            let name = string(get(s, "name")).filter(|n| !n.trim().is_empty());
+            name.map_or_else(
+                || format!("Correction {}", js::number_text(finite(get(s, "id")).unwrap_or(0.0))),
+                Into::into,
+            )
+        })
+        .collect();
+    let keyed = plain_object(get(color, REFERENCE_KEYS)).is_some_and(|k| !k.is_empty());
+    Some(format!(
+        "its secondary corrections ({}){} are not carried, and a .cube of its grade does not hold them.",
+        names.join(", "),
+        if keyed { " and their keyframes" } else { "" }
+    ))
+}
+
 /// The refusal of one correction too many.
 pub fn full() -> String {
     format!("A clip has at most {MAX} secondary corrections. Remove one first.")

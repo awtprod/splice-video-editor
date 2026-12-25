@@ -713,3 +713,22 @@ fn an_input_colour_is_named_as_not_written() {
     let named = line(&report, start).unwrap_or_else(|| panic!("{report}"));
     assert!(named.to_string().contains("ARRI LogC4"), "{named}");
 }
+
+/// Nor are secondary colour corrections.
+#[test]
+fn secondary_corrections_are_named_as_not_written() {
+    let Some(fx) = fixture("secondaries", false) else { return };
+    let mut project = fx.project();
+    let start = "Splice secondary corrections";
+    let colours = "Splice color adjustments";
+    let clip = project["clips"].as_array_mut().unwrap().iter_mut().find(|c| c["type"] == "video").unwrap();
+    clip["color"] = json!({"exposure": 1.0});
+    let plain = fx.save(&fx.payload(&project, "Plain", false), Hooks::default()).unwrap();
+    assert!(line(&plain, start).is_none());
+    let clip = project["clips"].as_array_mut().unwrap().iter_mut().find(|c| c["type"] == "video").unwrap();
+    clip["color"]["secondaries"] = json!([{"id": 1, "name": "Skin", "correction": {"saturation": 50}}]);
+    clip["color"]["secondaryKeyframes"] = json!({"secondary.1.hue": [{"time": 0.0, "value": 5.0}]});
+    let report = fx.save(&fx.payload(&project, "Skin", false), Hooks::default()).unwrap();
+    assert!(line(&report, start).is_some(), "{report}");
+    assert_eq!(line(&report, colours), line(&plain, colours), "the primary's words are as they were");
+}

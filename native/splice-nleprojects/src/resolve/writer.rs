@@ -2166,6 +2166,12 @@ impl<'w, 's> Writer<'w, 's> {
             })
             .collect();
         tone.sort();
+        // (The corrections' keyframes go with them, in their words.)
+        let secondary = tone.iter().any(|k| *k == "secondaries");
+        tone.retain(|k| !["secondaries", splice_model::secondary::REFERENCE_KEYS].contains(&k.as_str()));
+        if secondary {
+            add("Splice secondary corrections (Resolve grades are not written)", place.into());
+        }
         if !tone.is_empty() {
             add(
                 "Splice color adjustments (Resolve grades are not written)",

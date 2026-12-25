@@ -191,6 +191,7 @@ fn on_screen(key: &str) -> Option<&'static str> {
         "embeddedAudio" => "Its own sound",
         "nestedSequence" => "The nested sequence it shows",
         "grade" => "Wheels and Curves",
+        "secondaries" | "secondaryKeyframes" => "Secondary corrections",
         "lutIntensity" | "lutName" | "lut" => "LUT",
         "exposure" => "Exposure",
         "temperature" => "Temperature",
