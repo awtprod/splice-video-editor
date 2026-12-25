@@ -519,7 +519,8 @@ fn proxies_on_import_their_folder_and_what_has_none() {
     assert_eq!(splice_app::probe::media_in_folder(&dir).len(), 3);
 }
 
-/// Whether a file or folder is for its owner alone.
+/// Whether a file or folder is for its owner alone. (The tests that ask set the usual umask, or
+/// every file would be.)
 fn private(path: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -565,7 +566,10 @@ fn no_proxies_are_made_while_an_export_runs() {
 #[test]
 fn copies_of_splice_take_turns_at_making_proxies() {
     let _one = serial();
+    splice_testmedia::usual_umask();
     let dir = common::scratch("proxies-turns");
+    std::fs::write(dir.join("notes.txt"), "mine").unwrap();
+    assert!(!private(&dir.join("notes.txt")) || cfg!(windows), "others can read what is not made private");
     let (a, b) = (clip(&dir.join("a.mp4"), "null"), clip(&dir.join("b.mp4"), "null"));
     let config = dir.join("config");
     let open = |files: &[&PathBuf]| {
@@ -588,7 +592,7 @@ fn copies_of_splice_take_turns_at_making_proxies() {
     let (mut second, ids) = open(&[&b, &a]);
     second.state_mut().run(Command::Proxies(Do::Make(ids))).unwrap();
     second.state_mut().open_proxies();
-    let own = config.join(format!("proxies-{}.json", std::process::id()));
+    let own = config.join(format!("proxies-{}.json", splice_app::document::session_id()));
     step_until(&mut second, "the second one's list", |_| holds(&own, "b.mp4"));
     assert!(private(&own));
     for _ in 0..200 {

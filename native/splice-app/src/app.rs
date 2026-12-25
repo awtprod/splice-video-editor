@@ -724,6 +724,8 @@ impl SpliceApp {
         self.trim = None;
         self.colour.preview = None;
         self.generation += 1;
+        // What was going on in the old project goes on no more.
+        self.status = self.status.take().filter(|s| s.error);
         // The old writer finishes what it was given; the new document gets its own.
         self.writer = crate::writer::Writer::new(self.write_hook.clone());
         // The monitors show nothing of the old project.

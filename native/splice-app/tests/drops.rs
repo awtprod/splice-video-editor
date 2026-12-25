@@ -357,3 +357,63 @@ fn many_files_are_placed_in_one_edit() {
     println!("longest frame {longest:?}, one edit {one:?}");
     assert!(longest < one * (FILES as u32 / 4), "a frame of {longest:?}, where an edit takes {one:?}");
 }
+
+/// Of hundreds of clips with pictures only those in view are looked at for what cannot be drawn,
+/// at the drop and at an edit after it.
+#[test]
+fn a_redraw_looks_only_at_the_clips_in_view() {
+    let dir = common::scratch("drops-pictures");
+    let media = common::media(&dir);
+    let card = dir.join("card");
+    std::fs::create_dir_all(&card).unwrap();
+    const FILES: usize = 400;
+    for i in 0..FILES {
+        std::fs::hard_link(&media.h264, card.join(format!("shot {i:04}.mp4"))).unwrap();
+    }
+    let mut app = common::app(&dir);
+    new_project(&mut app, (320, 180));
+    // (Nothing is asked about the sequence's size.)
+    app.match_asked = Some(app.generation);
+    let mut h = harness(app, None, [1600.0, 960.0]);
+    let place = Target { bin: None, place: Some((TrackRef::video(1).unwrap(), Time::ZERO, false)) };
+    h.state_mut().run(Command::Files(Do::Drop(vec![card], place))).unwrap();
+    step_until(&mut h, "the clips", |a| !a.doc.project().clips.is_empty());
+    for _ in 0..5 {
+        h.step();
+    }
+    let shots = clips(&h, ClipKind::Video);
+    assert_eq!(shots.len(), FILES, "{}", status(&h));
+    let looked = h.state().timeline.notices.plans;
+    assert!(looked > 0 && looked < 60, "{looked} plans after the drop");
+
+    // One in view goes: the others are as they were.
+    h.state_mut().run(Command::Seek(Time::ZERO)).unwrap();
+    h.state_mut().timeline.left = 0.0;
+    h.step();
+    let before = h.state().timeline.notices.plans;
+    let id = h.state().doc.project().clips.iter().find(|c| !c.track.is_audio() && c.start == Time::ZERO).unwrap();
+    let id = id.id.clone();
+    h.state_mut().run(Command::Select(vec![id.clone()], SelectMode::Replace)).unwrap();
+    h.state_mut().run(Command::Action(Action::Delete)).unwrap();
+    for _ in 0..5 {
+        h.step();
+    }
+    assert_eq!(clips(&h, ClipKind::Video).len(), FILES - 1);
+    assert_eq!(h.state().timeline.notices.plans, before, "plans after an edit");
+}
+
+/// What was going on in a project does not stay on the status line of the next.
+#[test]
+fn a_drop_given_up_for_another_project_is_not_said_to_go_on() {
+    let dir = common::scratch("drops-gone");
+    let media = common::media(&dir);
+    let mut app = common::app(&dir);
+    new_project(&mut app, (320, 180));
+    let mut h = harness(app, None, [1600.0, 960.0]);
+    h.state_mut().run(Command::Files(Do::Drop(vec![media.h264.clone()], Target::default()))).unwrap();
+    assert!(status(&h).contains("Importing"), "{}", status(&h));
+    new_project(h.state_mut(), (640, 360));
+    landed(&mut h);
+    assert!(h.state().doc.project().media.is_empty());
+    assert!(!status(&h).contains("Importing"), "{}", status(&h));
+}

@@ -30,6 +30,15 @@ fn only_ours(file: &Path) {
 }
 
 fn make(original: &Path, halvings: u8) -> PathBuf {
+    // (With a stricter one every file would be theirs alone.)
+    tm::usual_umask();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let other = original.with_extension("txt");
+        std::fs::write(&other, "for all").expect("written");
+        assert_ne!(std::fs::metadata(&other).expect("there").permissions().mode() & 0o077, 0);
+    }
     let dest = original.with_file_name(proxy::name(original, halvings).expect("the original is there"));
     let whole = proxy::make(original, &dest, halvings, 2, &mut |_, _| {
         only_ours(&proxy::part(&dest));

@@ -14,7 +14,8 @@
 //! exports, and what is left to do is kept in `proxies.json` in the settings folder for the next
 //! start. Of several copies of Splice one at a time makes proxies and has that list (it holds
 //! `proxies.lock` meanwhile); the others wait their turn, with what they are asked in lists of
-//! their own, which whoever is next takes over.
+//! their own, which whoever is next takes over. A copy with nothing to do looks once a minute for
+//! what closed and killed ones left.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -143,9 +144,10 @@ fn usage(folder: &Path) -> (usize, u64) {
 }
 
 /// Deletes the unfinished proxies earlier runs left in a folder, and with `all` the finished
-/// ones; nothing else in it.
-fn sweep(folder: &Path, all: bool) {
-    let Ok(list) = std::fs::read_dir(folder) else { return };
+/// ones; nothing else in it. Whether there are unfinished ones that may be another copy's still.
+fn sweep(folder: &Path, all: bool) -> bool {
+    let Ok(list) = std::fs::read_dir(folder) else { return false };
+    let mut young = false;
     for e in list.flatten() {
         let name = e.file_name();
         let name = name.to_string_lossy();
@@ -156,13 +158,19 @@ fn sweep(folder: &Path, all: bool) {
         };
         let goes = match proxy::writer(&name) {
             // (Another copy of the program may be at work on it, or have it wait: see [`TOUCH`].)
-            Some(pid) => pid != std::process::id() && old(),
+            Some(pid) if pid == std::process::id() => false,
+            Some(_) => {
+                let old = old();
+                young |= !old;
+                old
+            }
             None => all && proxy::is_ours(&name),
         };
         if goes && let Err(why) = std::fs::remove_file(e.path()) {
             log::warn!("a proxy could not be deleted: {why}");
         }
     }
+    young
 }
 
 /// How a proxy's making went.
@@ -212,6 +220,8 @@ const MOST: usize = 100_000;
 const ASK_AGAIN: Duration = Duration::from_secs(1);
 /// How often a proxy that waits half made is marked as still wanted (see [`sweep`]).
 const TOUCH: Duration = if cfg!(test) { Duration::from_millis(20) } else { Duration::from_secs(60) };
+/// How often a copy of Splice with nothing to do looks for what others left.
+const LOOK_AGAIN: Duration = TOUCH;
 
 #[derive(Default)]
 struct Inner {
@@ -225,6 +235,8 @@ struct Inner {
     stop: bool,
     /// `proxies.json` is behind.
     unsaved: bool,
+    /// Files cannot be locked here.
+    no_turns: bool,
     /// Counts proxies made and deleted.
     changes: u64,
     usage: Option<(usize, u64)>,
@@ -281,6 +293,7 @@ impl Shared {
                 Err(std::fs::TryLockError::WouldBlock) => return false,
                 Err(std::fs::TryLockError::Error(e)) => {
                     log::warn!("copies of Splice cannot take turns at making proxies here: {e}");
+                    self.lock().no_turns = true;
                     None
                 }
             },
@@ -288,6 +301,8 @@ impl Shared {
         drop(turn);
         let lists = self.waiting_lists();
         std::iter::once(&self.file).chain(&lists).for_each(|f| self.load(f));
+        // (One that cannot be read is not looked at again and again.)
+        self.lock().unsaved = true;
         self.save();
         // (Only once the one list has them.)
         for f in lists {
@@ -300,18 +315,27 @@ impl Shared {
         *self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
-    /// The list of a copy of Splice whose turn it is not.
-    fn waiting_list(&self, process: &str) -> PathBuf {
-        self.file.with_file_name(format!("proxies-{process}.json"))
+    /// This copy of Splice's list while it is not its turn. (Not named by the process number
+    /// alone: a later copy that gets the same number would write over it.)
+    fn waiting_list(&self) -> PathBuf {
+        self.file.with_file_name(format!("proxies-{}.json", crate::document::session_id()))
+    }
+
+    /// Whether another copy of Splice left something to do. Where copies cannot take turns
+    /// nobody knows whether it is still at work on it.
+    fn left_behind(&self) -> bool {
+        !self.lock().no_turns && (self.file.is_file() || !self.waiting_lists().is_empty())
     }
 
     fn waiting_lists(&self) -> Vec<PathBuf> {
         let Some(list) = self.file.parent().and_then(|d| std::fs::read_dir(d).ok()) else { return Vec::new() };
         let ours = |n: &str| {
-            let process = n.strip_prefix("proxies-").and_then(|n| n.strip_suffix(".json"));
-            process.is_some_and(|p| p.parse::<u32>().is_ok())
+            let copy = n.strip_prefix("proxies-").and_then(|n| n.strip_suffix(".json"));
+            let (process, run) = copy.map_or(("", ""), |c| c.split_once('-').unwrap_or((c, "0")));
+            process.parse::<u32>().is_ok() && u128::from_str_radix(run, 16).is_ok()
         };
-        list.flatten().filter(|e| ours(&e.file_name().to_string_lossy())).map(|e| e.path()).take(100).collect()
+        let files = list.flatten().filter(|e| ours(&e.file_name().to_string_lossy())).map(|e| e.path());
+        files.filter(|f| f.is_file()).take(100).collect()
     }
 
     fn load(&self, file: &Path) {
@@ -348,7 +372,7 @@ impl Shared {
         };
         let file = match &*turn {
             Some(_) => self.file.clone(),
-            None => self.waiting_list(&std::process::id().to_string()),
+            None => self.waiting_list(),
         };
         let done = if left.jobs.is_empty() {
             match std::fs::remove_file(&file) {
@@ -428,12 +452,15 @@ impl Shared {
 
     fn work(&self) {
         proxy::give_way();
-        sweep(&self.view.folder(), false);
+        // Whether there may be unfinished proxies left behind, too young to tell from another's.
+        let mut parts = sweep(&self.view.folder(), false);
         // Whether the list earlier runs left has been taken over.
         let mut loaded = false;
         loop {
             let mut wants = !loaded || self.lock().jobs.iter().any(Job::unfinished);
             let mine = wants && self.take_turn();
+            // (The one before may have been killed at work.)
+            parts |= mine;
             if mine && !loaded {
                 loaded = true;
                 wants = self.lock().jobs.iter().any(Job::unfinished);
@@ -464,7 +491,21 @@ impl Shared {
                         drop(self.wake.wait_timeout(g, ASK_AGAIN));
                         break None;
                     }
-                    g = self.wake.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if wants {
+                        g = self.wake.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner);
+                        continue;
+                    }
+                    let (woken, slept) =
+                        self.wake.wait_timeout(g, LOOK_AGAIN).unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g = woken;
+                    if slept.timed_out() && !g.stop {
+                        drop(g);
+                        parts = parts && sweep(&self.view.folder(), false);
+                        if self.left_behind() {
+                            self.take_turn();
+                        }
+                        break None;
+                    }
                 }
             };
             let Some(job) = job else { continue };
@@ -1129,5 +1170,111 @@ mod tests {
         std::fs::File::options().write(true).open(&part).unwrap().set_modified(old).unwrap();
         let age = || std::fs::metadata(&part).unwrap().modified().unwrap().elapsed().unwrap_or_default();
         until("touched", &|| age() < Duration::from_secs(600));
+    }
+
+    /// A copy of Splice that is asked for a proxy and closes before it has begun.
+    fn closing(dir: &Path, name: &str) -> Queue {
+        let shared = Shared { file: dir.join("proxies.json"), ..Default::default() };
+        let q = Queue { shared: Arc::new(shared), open: false, confirm: false, seen: 0, swaps: 0 };
+        let mut media = crate::document::bench_project(2, None).media[0].as_ref().clone();
+        media.src = format!("/not there/{name}");
+        media.path = None;
+        let media = Names::of(&media, None);
+        let job = Job { id: 0, name: name.into(), media, halvings: 1, state: State::Waiting, progress: (0, 0) };
+        q.set(|g| {
+            add(g, job);
+        });
+        q
+    }
+
+    fn until(what: &str, ok: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !ok() {
+            assert!(start.elapsed() < Duration::from_secs(60), "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn has(q: &Queue, name: &str) -> bool {
+        q.jobs().iter().any(|j| j.name == name)
+    }
+
+    /// A copy that has nothing to do has started, and looked at what was there then.
+    fn idle(dir: &Path) -> Queue {
+        let q = Queue::new(Arc::new(View::new(dir.join("proxies"))), dir);
+        q.set(|g| g.unsaved = true);
+        until("it to start", || !q.shared.lock().unsaved);
+        until("it to be idle", || q.shared.turn.lock().unwrap().is_none());
+        q
+    }
+
+    #[test]
+    fn an_idle_copy_takes_over_what_closed_and_killed_ones_left() {
+        let dir = splice_testmedia::scratch("proxy-idle");
+        let q = idle(&dir);
+        // One that waited for its turn.
+        drop(closing(&dir, "waited.mp4"));
+        until("the list of the one that waited", || has(&q, "waited.mp4"));
+        // One that had the turn.
+        let had = closing(&dir, "worked.mp4");
+        until("the turn", || had.shared.take_turn());
+        drop(had);
+        until("the list of the one at work", || has(&q, "worked.mp4"));
+        until("the lists to go", || !dir.join("proxies.json").exists() && q.shared.waiting_lists().is_empty());
+        // Nothing that is no list of Splice's.
+        std::fs::write(dir.join("proxies-notes.json"), "mine").unwrap();
+        drop(closing(&dir, "another.mp4"));
+        until("the list", || has(&q, "another.mp4"));
+        assert!(dir.join("proxies-notes.json").exists());
+    }
+
+    /// An unfinished proxy goes once it is old, whoever is open then.
+    #[test]
+    fn what_a_killed_copy_had_half_made_goes_without_a_restart() {
+        let dir = splice_testmedia::scratch("proxy-part");
+        let q = idle(&dir);
+        let original = dir.join("long.mp4");
+        std::fs::write(&original, "a film").unwrap();
+        let folder = dir.join("proxies");
+        std::fs::create_dir_all(&folder).unwrap();
+        let part = folder.join(format!("{}.999999991.{}", proxy::name(&original, 1).unwrap(), proxy::PART));
+        std::fs::write(&part, "half").unwrap();
+        drop(closing(&dir, "long.mp4"));
+        until("its list", || has(&q, "long.mp4"));
+        assert!(part.exists(), "it may be another computer's, at work");
+        let old = std::time::SystemTime::now() - Duration::from_secs(601);
+        std::fs::File::options().write(true).open(&part).unwrap().set_modified(old).unwrap();
+        until("it to go", || !part.exists());
+    }
+
+    /// The list of a killed copy is not written over by one that gets its process number.
+    #[test]
+    fn a_process_number_used_again_loses_no_list() {
+        let dir = splice_testmedia::scratch("proxy-number");
+        let killed = closing(&dir, "killed.mp4");
+        killed.shared.save();
+        let list = killed.shared.waiting_list();
+        std::mem::forget(killed);
+        // (Another run of the same number.)
+        std::fs::rename(list, dir.join(format!("proxies-{}.json", std::process::id()))).unwrap();
+        let earlier = dir.join(format!("proxies-{}-1f.json", std::process::id()));
+        std::fs::copy(dir.join(format!("proxies-{}.json", std::process::id())), &earlier).unwrap();
+        drop(closing(&dir, "closed.mp4"));
+        let q = idle(&dir);
+        until("both lists", || has(&q, "killed.mp4") && has(&q, "closed.mp4"));
+        until("the lists to go", || !earlier.exists());
+    }
+
+    /// Where files cannot be locked an idle copy leaves the lists alone: the others are at work.
+    #[test]
+    fn without_locks_an_idle_copy_takes_nothing_over() {
+        let dir = splice_testmedia::scratch("proxy-no-locks");
+        std::fs::create_dir_all(dir.join("proxies.lock")).unwrap();
+        let q = idle(&dir);
+        drop(closing(&dir, "waited.mp4"));
+        for _ in 0..20 {
+            std::thread::sleep(LOOK_AGAIN);
+            assert!(!has(&q, "waited.mp4") && q.shared.waiting_lists().len() == 1);
+        }
     }
 }
