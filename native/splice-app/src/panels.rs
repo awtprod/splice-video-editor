@@ -772,6 +772,7 @@ impl SpliceApp {
         if let Some(rect) = self.program_rect {
             self.draw_split(ui, rect);
             self.effects_overlay(ui, rect);
+            self.title_overlay(ui, rect);
             self.safe_area_overlay(ui, rect);
             self.captions_overlay(ui, rect);
         }
@@ -876,9 +877,13 @@ impl SpliceApp {
         let local = self.clip_local(&clip);
         let mut keyed: Vec<(&'static str, f64)> = Vec::new();
         let mut key_rows: Vec<(&'static crate::grade::Prop, egui::Rect)> = Vec::new();
-        // A title's text is its name: edited under Title (several lines); its picture is placed by
-        // its anchor, not a transform, and it has no speed.
+        // A title's text is its name: edited under Title (several lines), which comes first; and
+        // it has no speed.
         let title = clip.kind == ClipKind::Title;
+        if title {
+            self.title_ui(ui, &clip);
+            ui.add_space(6.0);
+        }
         egui::Grid::new("inspector").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
             if !title {
                 let l = ui.label("Name");
@@ -950,7 +955,7 @@ impl SpliceApp {
             // edit sets a keyframe there.
             let group =
                 if clip.kind == ClipKind::Audio { crate::grade::Group::Sound } else { crate::grade::Group::Picture };
-            for prop in crate::grade::PROPS.iter().filter(|p| p.group == group && (!title || p.name == "opacity")) {
+            for prop in crate::grade::PROPS.iter().filter(|p| p.group == group) {
                 let animated = crate::grade::animated(&clip, prop);
                 let l = ui.label(prop.label);
                 let mut v = if animated {
@@ -1015,9 +1020,7 @@ impl SpliceApp {
             self.inspector.clip = None;
         }
         self.sound_ui(ui, &clip);
-        if title {
-            self.title_ui(ui, &clip);
-        } else if ui.button("Reset position").clicked() {
+        if ui.button("Reset position").clicked() {
             look = ClipLook {
                 scale: Some(100.0),
                 x: Some(0.0),

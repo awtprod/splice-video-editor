@@ -352,7 +352,9 @@ pub(crate) fn set_copy_opaque(ctx: &mut ff::codec::Context) {
 
 /// Leaves the deblocking filter of H.264 and HEVC out of an unopened decoder, for pictures shown
 /// at a fraction of their size: it is up to a quarter of the decoding, and once the picture is
-/// averaged down its work is not seen (48 dB against the filtered picture at half size).
+/// averaged down its work is not seen. (Against the filtered picture at half size: 53 to 58 dB with
+/// a keyframe a second. What is left out adds up from one keyframe to the next: 41 to 44 dB with
+/// one in ten seconds.)
 pub(crate) fn skip_loop_filter(ctx: &mut ff::codec::Context) {
     // SAFETY: `ctx` owns an AVCodecContext that is not open yet, so its options may be set.
     unsafe { (*ctx.as_mut_ptr()).skip_loop_filter = sys::AVDiscard::AVDISCARD_ALL };

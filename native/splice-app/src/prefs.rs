@@ -55,6 +55,9 @@ pub struct Prefs {
     /// How often a proxy's width and height are halved.
     pub proxy_halvings: u8,
     pub proxies_on_import: crate::proxies::OnImport,
+    /// Looks saved for titles.
+    #[serde(deserialize_with = "crate::title_looks::read")]
+    pub title_looks: Vec<crate::title_looks::Look>,
 }
 
 impl Default for Prefs {
@@ -82,6 +85,7 @@ impl Default for Prefs {
             proxy_folder: None,
             proxy_halvings: 1,
             proxies_on_import: Default::default(),
+            title_looks: Vec::new(),
         }
     }
 }

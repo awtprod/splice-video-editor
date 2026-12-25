@@ -236,8 +236,15 @@ fn random_command(app: &mut splice_app::SpliceApp, rng: &mut Rng) -> Command {
         26 => {
             let ids: Vec<_> = (0..1 + rng.below(3)).filter_map(|_| pick(rng)).map(|c| c.id.clone()).collect();
             let mut on = || rng.below(2) == 0;
-            let what =
-                Attributes { motion: on(), opacity: on(), effects: on(), colour: on(), speed: on(), sound: on() };
+            let what = Attributes {
+                title: on(),
+                motion: on(),
+                opacity: on(),
+                effects: on(),
+                colour: on(),
+                speed: on(),
+                sound: on(),
+            };
             ClipEdit::Attributes(ids, what).into()
         }
         27 => {

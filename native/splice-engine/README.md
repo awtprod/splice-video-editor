@@ -44,7 +44,7 @@ let report = splice_engine::export(&mut engine, &gpu, &project, Path::new("out.m
 |---|---|
 | `Engine::render(gpu, project, sequence, time, target)` | The frame shown at `time` (a `splice_model::Time` on the sequence's timeline: frame `floor(time × rate)`) into the caller's texture, linear light. Does not wait for the GPU. |
 | `Engine::render_frame(gpu, sequence_project, frame, w, h, strictness)` | Timeline frame `frame` into the engine's working texture, returned with what it holds (`Encoding::Signal` by default). The export and stills use it. |
-| `PlaybackSession` | Per-source `ReadAhead` workers started at the frame each clip needs, in the play direction, at the step its speed and the play rate need; clips about to start (`lookahead`, 1 s) are prepared early; workers stop 2 s after their source leaves the playhead. A cut to another part of the same file gets a decoder of its own, opened ahead. With `hold_late` (the monitor; not a render) a frame that is late is stood in for by the newest decoded one before it, never kept in a cache, and a decoder more than 0.4 s behind goes on from a keyframe ahead. `stats()`: frames ready in time, missed, held and jumps. |
+| `PlaybackSession` | Per-source `ReadAhead` workers started at the frame each clip needs, in the play direction, at the step its speed and the play rate need; clips about to start (`lookahead`, 1 s) are prepared early; workers stop 2 s after their source leaves the playhead. A cut to another part of the same file gets a decoder of its own, opened ahead. The pictures queued and those in the frame cache keep to `EngineOptions::cache_bytes` together (one picture each decoder may always queue); decoders are few, and one that is done goes on to the next clip of its file. With `hold_late` (the monitor; not a render) a frame that is late is stood in for by the newest decoded one before it, never kept in a cache, and a decoder more than 0.4 s behind goes on from a keyframe ahead. `stats()`: frames ready in time, missed, held and jumps. |
 | `Engine::set_reduce(n)` | Pictures drawn for the monitor use sources halved `n` times (0–2, never to a longer side under 480 pixels) after decoding. Placement, effects and titles use the whole size, so only sharpness changes. `Strictness::Export` ignores it. `examples/playback_cost.rs` measures what each step costs |
 | `export(engine, gpu, project, path, options)` | Frames `[first, stop)` (whole timeline by default), start timecode = sequence start + `first` (wrapped at midnight), sound from `options.audio` (refused without it unless `picture_only`). The file is written under a temporary name beside `path` and moved over it only when complete: a failure or a cancellation leaves what was at `path` untouched. `options.progress` may return `ExportControl::Stop`; `options.cancel` is a flag any thread can set; it is honoured before each frame and once more just before the finished file is put in place (`Encoder::finish_unless`). With `options.replace`, only the file that leave was given for (`guard::Leave`) is replaced: another at `path` stays and the finished one goes beside it (`report.encode.path`). The caller checks `path` first with `guard::Guard`, the write rule of the application and the command. Read-back is double-buffered (frame N's planes are converted and copied while N + 1 renders). Only clips and transition tails inside the range are checked and opened. |
 | `plan::plan_frame(sequence_project, frame, strictness)` | The pure evaluation (no GPU, no decoding): a `FramePlan` of layers and dissolves. `Strictness::Export` adds the reference export's refusals (offline media, missing handles). |
@@ -101,9 +101,38 @@ architecture document's evidence (`docs/native/architecture.md`, "Phase 2").
   rest; `pictureDip` retimes it. A disabled side dissolves or wipes against what is below.
   `transitionClock` retimes dissolves and wipes. Premiere transitions the editor cannot
   reproduce (`native`) play as dissolves, with a notice.
-- **Titles**: DM Sans or IBM Plex Mono (bundled), size in percent of the frame height, colour,
-  anchor and alignment, 1.2 line pitch, stroke, the reference's 3-pixel black shadow,
-  keyframable opacity.
+- **Titles** (`title.rs`, `text.rs`, `fonts.rs`, `glyphs.rs`): any typeface the computer has, by
+  family, weight and italic; DM Sans and IBM Plex Mono are bundled. Size in percent of the frame
+  height, colour, anchor and alignment, letter and line spacing, outline, shadow (colour,
+  strength, offset, softness; the reference's 3-pixel black one when none is set) and a
+  background box. The picture is a clip's: position, scale, rotation, crop, masks, blend mode,
+  grade, opacity and their keyframes apply as to a video clip. A title is drawn once for each
+  look and size and then moved on the GPU: at 4K, three animated titles cost one drawing each
+  for the whole clip (`cost_of_three_animated_titles_at_4k` measures it).
+  - *Fonts* are listed on a thread of their own (names only), read when a title needs one and kept
+    up to 192 MiB. A file that cannot be read is left out. `SPLICE_FONT_DIRS` (a path list)
+    replaces the system's font folders. A typeface that is not here is drawn in DM Sans and
+    reported ("font "X" is not available; DM Sans is used") by the frame, the inspector and the export;
+    the project keeps the name. While the fonts are still being read the monitor draws such a title
+    in DM Sans, says so and draws it again when they are there (it waits 5 s at most, once); an
+    export waits up to 3 minutes and is refused after that, never written in the stand-in.
+  - *Text* is shaped with harfrust (HarfBuzz's rules): ligatures, kerning, marks, Arabic joining,
+    and bidirectional lines. A character the typeface lacks is taken from an installed font that
+    has it (Noto and the systems' own first), a box is drawn when none has. Colour emoji are
+    drawn from COLR shapes (versions 0 and 1, a layer in the text's colour too) and from PNG
+    strikes (CBDT, sbix), not from SVG tables. Letter spacing goes between characters as a reader
+    sees them, not inside an Indian syllable. Not here: vertical text, variable-font axes other than weight and
+    italic, OpenType features by choice.
+  - *Bounds*: 500 characters and 20 lines are drawn, a title's picture is at most 8192 pixels a side
+    and 4096² in area (drawn smaller and enlarged beyond it), 128 pictures or 384 MiB are kept.
+    A glyph is read and drawn once however often it is there; colour ones have at most 640 pixels a
+    side and 4096² together. What a font asks for is counted before it is drawn (`glyph_cost.rs`: points,
+    CFF programs, layers of layers) and limited for each glyph and for the title, in work, not
+    in time, so every computer draws the same. A colour glyph over its share is drawn at a
+    quarter of the size, then plain; a typeface over it is replaced by DM Sans; the last two are
+    reported. No ordinary font comes near (Noto CJK's heaviest character has a thirtieth of its
+    share in a title of 500 different ones). Listing reads each table once, at most 64 MiB of a file
+    and 4 GiB of all.
 - **Generators**: Premiere's black video.
 - **Nested sequences** (`nest.rs`): the reference renders a nest into an intermediate file at
   the nest's own size and rate and cuts that file into the parent. The engine plans the nest's

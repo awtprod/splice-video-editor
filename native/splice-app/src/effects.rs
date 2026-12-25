@@ -793,10 +793,8 @@ impl SpliceApp {
             ui.label(egui::RichText::new("Select a picture clip to see its effects.").color(theme::MUTED));
             return;
         };
-        if clip0.kind == ClipKind::Title {
-            ui.label(egui::RichText::new("Titles have no effects.").color(theme::MUTED));
-            return;
-        }
+        // (A title has no source to change the speed of, key or steady.)
+        let title = clip0.kind == ClipKind::Title;
         let clip = self.fx_clip(&clip0);
         let adjustment = self.is_adjustment(&clip);
         let id = clip.id.clone();
@@ -821,16 +819,20 @@ impl SpliceApp {
                 }
             });
             ui.separator();
-            if !adjustment {
+            if !adjustment && !title {
                 self.speed_ramp_ui(ui, &clip0);
             }
             self.easing_ui(ui, &clip);
             self.crop_ui(ui, &clip, &fx);
             self.masks_ui(ui, &clip, &fx, adjustment);
             if !adjustment {
-                self.key_ui(ui, &clip, &fx);
+                if !title {
+                    self.key_ui(ui, &clip, &fx);
+                }
                 self.blend_ui(ui, &clip, &fx);
-                self.stabilise_ui(ui, &clip, &fx);
+                if !title {
+                    self.stabilise_ui(ui, &clip, &fx);
+                }
             }
         });
     }

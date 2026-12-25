@@ -201,4 +201,85 @@ fn the_picture_alone_on_a_screen_plays_and_leaves() {
     step_until(&mut h, "the window again", |a| a.full_screen.size().is_some());
     press(&mut h, Modifiers::CTRL, Key::Backtick);
     assert!(!h.state().full_screen.is_open(), "the same keys close it");
+    // In a small editor its window is larger than the pane: one picture, made for the window.
+    h.set_size(egui::vec2(700.0, 600.0));
+    settle(&mut h);
+    press(&mut h, Modifiers::CTRL, Key::Backtick);
+    step_until(&mut h, "a small editor's window", |a| a.full_screen.size().is_some());
+    settle(&mut h);
+    let (alone, monitor) = (h.state().full_screen.size().unwrap(), h.state().program.view.size().unwrap());
+    let pane = h.state().program_rect.unwrap().size();
+    assert!(alone.0 as f32 > pane.x + 20.0, "{alone:?} in the window, {pane:?} in the pane");
+    assert_eq!(monitor, alone, "the picture is made for the larger of the two");
+}
+
+/// Keys pressed in the full-screen window while the editor asks something are dropped: they are
+/// not carried out behind its back once it is answered.
+#[test]
+fn keys_pressed_on_the_screen_behind_a_dialog_are_dropped() {
+    let _one = serial();
+    let dir = common::scratch("full-screen-dialog");
+    let media = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    one_clip(&mut app, &media.prores);
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    settle(&mut h);
+    press(&mut h, Modifiers::CTRL, Key::Backtick);
+    step_until(&mut h, "the window", |a| a.full_screen.size().is_some());
+    let clips = h.state().doc.project().clips.len();
+    h.state_mut().selection = h.state().doc.project().clips.iter().map(|c| c.id.clone()).collect();
+    h.state_mut().dialog = Some(splice_app::dialogs::Dialog::Recover);
+    h.step();
+    for key in [Key::Delete, Key::Space, Key::I] {
+        h.state().full_screen.press((key, None, Modifiers::NONE));
+    }
+    h.step();
+    h.step();
+    assert!(h.state().dialog.is_some(), "the dialog is still there");
+    h.state_mut().dialog = None;
+    for _ in 0..4 {
+        h.step();
+    }
+    let a = h.state();
+    assert_eq!((a.doc.project().clips.len(), a.transport.rate), (clips, 0.0));
+    assert!(a.doc.project().marks.as_ref().is_none_or(|m| m.mark_in.is_none()));
+    // From now on they count again.
+    a.full_screen.press((Key::I, None, Modifiers::NONE));
+    step_until(&mut h, "the In mark", |a| a.doc.project().marks.as_ref().is_some_and(|m| m.mark_in.is_some()));
+}
+
+/// While frames drop, Automatic draws less, and says at what.
+#[test]
+fn automatic_draws_a_smaller_picture_while_frames_drop() {
+    let _one = serial();
+    let dir = common::scratch("automatic");
+    let media = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    one_clip(&mut app, &media.prores);
+    for _ in 0..3 {
+        app.run(Command::Place(PlaceMode::Append)).unwrap();
+    }
+    app.run(Command::Seek(Time::ZERO)).unwrap();
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    settle(&mut h);
+    let whole = h.state().program.view.composed;
+    h.state_mut().play_program(1.0);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while h.state().program.renderer.halvings() < 2 {
+        assert!(Instant::now() < deadline, "it comes down");
+        // An interface held up all the time: two frames of three pass unseen.
+        std::thread::sleep(Duration::from_millis(120));
+        h.step();
+        if h.state().transport.rate == 0.0 {
+            h.state_mut().run(Command::Seek(Time::ZERO)).unwrap();
+            h.state_mut().play_program(1.0);
+        }
+    }
+    h.step();
+    let (p, a) = (h.state().doc.project(), h.state());
+    let quarter = (p.width.div_ceil(4), p.height.div_ceil(4));
+    assert!(quarter.0 < whole.0, "the pane is larger: {whole:?}");
+    assert_eq!(a.program.view.composed, quarter, "less is drawn, not only said");
+    assert!(h.query_by_label_contains("Automatic (1/").is_some());
+    h.state_mut().stop_program();
 }

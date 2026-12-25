@@ -11,6 +11,16 @@
 //! [`PlaybackSession::hold_late`] instead: a late source keeps showing the newest picture it
 //! has, the others go on, and a decoder that has fallen far behind starts again at a keyframe
 //! ahead of the playhead rather than decoding pictures nobody will see.
+//!
+//! **Memory.** The pictures queued by all the decoders and those in the frame cache together keep
+//! to [`EngineOptions::cache_bytes`], whatever their size: half of it is for the queues of the
+//! sources that play, a quarter for clips prepared ahead, and the cache has what they leave. (One
+//! picture each decoder may always queue, however large.) What the decoders themselves need comes
+//! on top (some twenty pictures with eight threads), so there are few: one that is done with its
+//! clip goes on to the next in the same file, and no more than one waits for a clip ahead when two
+//! would need more than half that limit again.
+//!
+//! [`EngineOptions::cache_bytes`]: crate::EngineOptions::cache_bytes
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -26,6 +36,8 @@ use crate::{Engine, FrameReport, Result};
 
 /// Clips prepared ahead of the playhead at once (each holds a decoder and its queue).
 const MAX_PREPARED: usize = 4;
+/// Decoders kept a little for a clip that comes back to them, at most.
+const MAX_IDLE: usize = 2;
 /// Timeline frames looked over in the first pass at most (fast shuttle skips between them).
 const MAX_LOOKED: i64 = 240;
 /// How far a late picture may fall behind before its decoder starts again ahead of the playhead.
@@ -65,6 +77,13 @@ struct Wanted {
     backwards: bool,
 }
 
+impl Wanted {
+    /// Whether both are the same frame of the same file.
+    fn same(&self, o: &Wanted) -> bool {
+        self.path == o.path && self.n == o.n
+    }
+}
+
 struct Worker {
     path: PathBuf,
     ahead: ReadAhead,
@@ -76,6 +95,9 @@ struct Worker {
     /// Source frames per second, and how many times the pictures are halved.
     fps: f64,
     reduce: u8,
+    /// The bytes of a picture as it is decoded, and the threads that decode them.
+    frame_bytes: usize,
+    threads: usize,
     generation: u64,
     direction: Direction,
     step: u64,
@@ -87,26 +109,57 @@ struct Worker {
     /// The last frame handed to the engine: shown again while the next one is late, and taken
     /// once when the program and the multicam viewer show the same angle.
     shown: Option<VideoFrame>,
-    /// When it was last read for the picture on screen; `None`: prepared for a clip ahead.
-    used: Option<Instant>,
+    /// When it was last read for the picture on screen, and in which round of reading
+    /// ([`PlaybackSession::round`]); `None`: prepared for a clip ahead.
+    used: Option<(Instant, u64)>,
 }
 
 impl Worker {
     /// Whether `w` goes on from what this worker plays: the clock may have moved any number of
     /// timeline frames, but the source must have moved with it.
     fn follows(&self, w: &Wanted, reduce: u8) -> bool {
+        self.off(w, reduce).is_some()
+    }
+
+    /// How many frames `w` is from where this worker's source would be by now, if it goes on
+    /// from there.
+    fn off(&self, w: &Wanted, reduce: u8) -> Option<f64> {
         let direction = direction(w.backwards);
         if self.path != w.path || self.direction != direction || self.step != w.step || self.reduce != reduce {
-            return false;
+            return None;
         }
         let forward = |a: u64, b: u64| if w.backwards { a as f64 - b as f64 } else { b as f64 - a as f64 };
         let clock = (w.at - self.due.1).unsigned_abs() as f64;
         // The playhead went elsewhere, if to the same clip.
         if clock * w.pace > 3.0 * self.fps * self.step as f64 + self.step as f64 {
-            return false;
+            return None;
         }
         let slack = (2 * self.step + 2) as f64 + clock * w.pace * 0.25;
-        (forward(self.due.0, w.n) - clock * w.pace).abs() <= slack
+        let off = (forward(self.due.0, w.n) - clock * w.pace).abs();
+        (off <= slack).then_some(off)
+    }
+
+    /// Leaves where it was for `w`.
+    fn go(&mut self, w: &Wanted) {
+        (self.direction, self.step, self.due, self.shown) = (direction(w.backwards), w.step, (w.n, w.at), None);
+        self.play(w.n);
+    }
+
+    /// About what its decoder keeps for itself, in bytes: the pictures its threads are at work
+    /// on and those they refer to.
+    fn own_bytes(&self) -> usize {
+        self.frame_bytes * (self.threads + 12)
+    }
+
+    /// Whether it plays (or was read within the last few rounds: the program and the multicam
+    /// viewer each read in a round of their own).
+    fn plays(&self, round: u64) -> bool {
+        self.used.is_some_and(|(_, r)| round - r <= 3)
+    }
+
+    /// Whether it is done with the clip it played.
+    fn idle(&self, round: u64) -> bool {
+        self.used.is_some() && !self.plays(round)
     }
 
     fn play(&mut self, from: u64) {
@@ -145,7 +198,10 @@ pub struct PlaybackSession {
     failed: HashSet<PathBuf>,
     /// The last timeline frame looked over for clips to prepare.
     looked: Option<i64>,
+    /// Counts the times the sources were read ([`PlaybackSession::feed`]).
+    round: u64,
     repeated: bool,
+    is_ahead: bool,
     stats: PlaybackStats,
 }
 
@@ -162,7 +218,9 @@ impl PlaybackSession {
             opening: HashMap::new(),
             failed: HashSet::new(),
             looked: None,
+            round: 0,
             repeated: false,
+            is_ahead: false,
             stats: PlaybackStats::default(),
         }
     }
@@ -177,6 +235,12 @@ impl PlaybackSession {
 
     pub fn stats(&self) -> PlaybackStats {
         self.stats
+    }
+
+    /// Whether every source of the last picture was ahead when it was asked for, with all it may
+    /// queue ready: its decoder has time to spare.
+    pub fn is_ahead(&self) -> bool {
+        self.is_ahead
     }
 
     /// Renders the frame at `time` into `target` (as [`Engine::render`]) and keeps decoding
@@ -304,11 +368,33 @@ impl PlaybackSession {
                 }
                 break 'look;
             }
-            for w in &wanted {
-                if self.workers.iter().any(|k| k.follows(w, engine.reduce)) {
+            let mut claimed = Vec::new();
+            for (i, w) in wanted.iter().enumerate() {
+                if wanted[..i].iter().any(|o| o.same(w)) {
                     continue;
                 }
-                if self.workers.iter().filter(|k| k.used.is_none()).count() >= MAX_PREPARED {
+                let goes_on = |k: &usize| !claimed.contains(k) && self.workers[*k].follows(w, engine.reduce);
+                if let Some(k) = (0..self.workers.len()).find(goes_on) {
+                    claimed.push(k);
+                    continue;
+                }
+                let prepared = self.workers.iter().filter(|k| k.used.is_none());
+                if prepared.clone().count() >= MAX_PREPARED {
+                    break 'look;
+                }
+                // One that is done with its clip in this file goes there; else another is opened,
+                // while those that wait their turn need no more than half of what the pictures may.
+                let (waiting, own) = prepared.fold((0, 0), |(n, b), k| (n + 1, b + k.own_bytes()));
+                let (round, reduce) = (self.round, engine.reduce);
+                let done = |k: &Worker| k.path == w.path && k.reduce == reduce && k.idle(round);
+                if let Some(k) = self.workers.iter().position(done) {
+                    self.workers[k].go(w);
+                    self.workers[k].used = None;
+                    self.stats.restarts += 1;
+                    claimed.push(k);
+                    continue;
+                }
+                if waiting > 0 && own + own / waiting > engine.cache.budget() / 2 {
                     break 'look;
                 }
                 let decoder = if self.hold_late {
@@ -320,16 +406,34 @@ impl PlaybackSession {
                 // Not here: a file that does not open is told when its clip is reached.
                 if let Ok(d) = decoder {
                     self.start(engine, w, d)?;
+                    claimed.push(self.workers.len() - 1);
                 }
             }
             self.looked = Some(f);
         }
+        self.share(engine);
         Ok(())
+    }
+
+    /// Shares the room for queued pictures between the decoders (see the module's Memory).
+    fn share(&mut self, engine: &Engine) {
+        let round = self.round;
+        let budget = engine.cache.budget();
+        let playing = self.workers.iter().filter(|w| w.plays(round)).count().max(1);
+        let prepared = self.workers.iter().filter(|w| w.used.is_none()).count().max(1);
+        for w in &self.workers {
+            match w.used {
+                None => w.ahead.set_limit(budget / 4 / prepared, false),
+                Some(_) if w.plays(round) => w.ahead.set_limit(budget / 2 / playing, false),
+                // What it has queued is of no use where it was.
+                Some(_) => w.ahead.set_limit(0, true),
+            }
+        }
     }
 
     /// How many sources play now: what the machine's threads are shared between.
     fn streams(&self) -> usize {
-        self.workers.iter().filter(|w| w.used.is_some_and(|t| t.elapsed() < Duration::from_millis(250))).count().max(1)
+        self.workers.iter().filter(|w| w.plays(self.round)).count().max(1)
     }
 
     fn checkout(&self, engine: &mut Engine, path: &Path, streams: usize) -> splice_media::Result<PooledDecoder> {
@@ -369,7 +473,13 @@ impl PlaybackSession {
         let source = decoder.source_id();
         let (index, reduce) = (decoder.index().clone(), decoder.reduce());
         let fps = decoder.info().model_frame_rate().map_or(30.0, |r| r.as_f64());
+        let info = decoder.info();
+        // (Two bytes a sample when the format says ten bits or more: "yuv420p10le", "p010le".)
+        let deep = info.pix_fmt.contains("10") || info.pix_fmt.contains("12") || info.pix_fmt.contains("16");
+        let samples = info.width as usize * info.height as usize * 3 / 2;
+        let (frame_bytes, threads) = (samples * if deep { 2 } else { 1 }, info.threads);
         let ahead = ReadAhead::for_decoder(decoder, engine.cache.clone(), self.depth)?;
+        ahead.set_limit(engine.cache.budget() / 4 / MAX_PREPARED, false);
         let mut worker = Worker {
             path: w.path.clone(),
             ahead,
@@ -378,6 +488,8 @@ impl PlaybackSession {
             index,
             fps,
             reduce,
+            frame_bytes,
+            threads,
             generation: 0,
             direction: direction(w.backwards),
             step: w.step,
@@ -468,24 +580,29 @@ impl PlaybackSession {
             }
             self.looked = None;
         }
+        self.round += 1;
         // Which worker plays each one. Those that go on where they are first, so that a cut
-        // does not take a decoder another clip still reads.
-        let streams =
-            (0..wanted.len()).filter(|&i| !wanted[..i].iter().any(|w| w.path == wanted[i].path)).count().max(1);
+        // does not take a decoder another clip still reads. Never one for two different frames:
+        // a decoder that has gone on to the later of them has nothing for the other.
+        let streams = (0..wanted.len()).filter(|&i| !wanted[..i].iter().any(|w| w.same(&wanted[i]))).count().max(1);
         let mut taken: Vec<Option<usize>> = vec![None; wanted.len()];
         for (i, w) in wanted.iter().enumerate() {
-            taken[i] =
-                (0..self.workers.len()).filter(|&k| self.workers[k].follows(w, engine.reduce)).min_by_key(|&k| {
-                    // The one playing nearest, a clip on screen before one prepared.
-                    (self.workers[k].due.0.abs_diff(w.n), self.workers[k].used.is_none())
-                });
+            if let Some(j) = (0..i).find(|&j| wanted[j].same(w) && taken[j].is_some()) {
+                taken[i] = taken[j];
+                continue;
+            }
+            // The one playing nearest, a clip on screen before one prepared.
+            let near = (0..self.workers.len())
+                .filter(|k| !taken.contains(&Some(*k)))
+                .filter_map(|k| Some((self.workers[k].off(w, engine.reduce)?, self.workers[k].used.is_none(), k)));
+            taken[i] = near.min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))).map(|(.., k)| k);
         }
         for (i, w) in wanted.iter().enumerate() {
             if taken[i].is_some() {
                 continue;
             }
             // One wanted twice at the same place shares the worker the first one started.
-            if let Some(k) = (0..i).find(|&j| wanted[j].path == w.path && wanted[j].n == w.n).and_then(|j| taken[j]) {
+            if let Some(k) = (0..i).find(|&j| wanted[j].same(w)).and_then(|j| taken[j]) {
                 taken[i] = Some(k);
                 continue;
             }
@@ -496,9 +613,7 @@ impl PlaybackSession {
             });
             taken[i] = Some(match idle {
                 Some(k) => {
-                    let o = &mut self.workers[k];
-                    (o.direction, o.step, o.due, o.shown) = (direction(w.backwards), w.step, (w.n, w.at), None);
-                    o.play(w.n);
+                    self.workers[k].go(w);
                     self.stats.restarts += 1;
                     k
                 }
@@ -524,12 +639,17 @@ impl PlaybackSession {
         // waiting at most one frame slot in all; sources being prepared are left to decode.
         let slot = Duration::from_secs_f64(1.0 / (rate.as_f64() * self.rate.abs()).max(1e-3));
         let deadline = now + self.wait.min(slot);
-        self.repeated = false;
+        (self.repeated, self.is_ahead) = (false, true);
         for (w, k) in wanted.iter().zip(taken) {
             let Some(worker) = k.and_then(|k| self.workers.get_mut(k)) else { continue };
-            worker.used = Some(now);
+            worker.used = Some((now, self.round));
+            self.is_ahead &= worker.ahead.is_ahead();
             let moved = worker.due.0 != w.n;
             worker.due = (w.n, w.at);
+            // Never a picture whose time has not come yet (the clock went back a little): the one
+            // due is then decoded for the drawing.
+            let early = |f: &VideoFrame| if w.backwards { f.frame_number < w.n } else { f.frame_number > w.n };
+            let stands_in = |worker: &Worker| self.hold_late && worker.shown.as_ref().is_some_and(|f| !early(f));
             let has = |worker: &Worker| worker.shown.as_ref().is_some_and(|f| f.frame_number == w.n);
             if !has(worker) {
                 let left = deadline.saturating_duration_since(Instant::now());
@@ -553,10 +673,10 @@ impl PlaybackSession {
                         self.stats.ready += u64::from(f.frame_number == w.n);
                         worker.shown = Some(f);
                     }
-                    None => self.repeated |= moved && self.hold_late && worker.shown.is_some(),
+                    None => self.repeated |= moved && stands_in(worker),
                 }
                 if !has(worker) {
-                    if self.hold_late && worker.shown.is_some() {
+                    if stands_in(worker) {
                         self.stats.held += 1;
                         engine.standing_in = true;
                         self.stats.jumps += u64::from(catch_up(worker, w));
@@ -567,6 +687,7 @@ impl PlaybackSession {
             }
             if let Some(f) = &worker.shown
                 && (self.hold_late || f.frame_number == w.n)
+                && !early(f)
             {
                 engine.prefetched.insert((w.path.clone(), w.n), (f.clone(), worker.stamp));
             }
@@ -574,11 +695,19 @@ impl PlaybackSession {
         // Workers no longer read stop, and those prepared for a clip that was not reached.
         let (head, back) = (wanted.first().map(|w| w.at), self.rate < 0.0);
         self.workers.retain(|w| match w.used {
-            Some(t) => now.duration_since(t) < Duration::from_secs(2),
+            Some((t, _)) => now.duration_since(t) < Duration::from_secs(2),
             None => {
                 head.is_none_or(|h| if back { w.due.1 >= h - 2 * MAX_LOOKED } else { w.due.1 <= h + 2 * MAX_LOOKED })
             }
         });
+        let round = self.round;
+        while self.workers.iter().filter(|w| w.idle(round)).count() > MAX_IDLE {
+            let last = |w: &Worker| w.used.map(|(t, _)| t);
+            let oldest = (0..self.workers.len()).filter(|&k| self.workers[k].idle(round));
+            let Some(k) = oldest.min_by_key(|&k| last(&self.workers[k])) else { break };
+            self.workers.remove(k);
+        }
+        self.share(engine);
         Ok(())
     }
 }
@@ -645,6 +774,8 @@ mod tests {
             index,
             fps: 24.0,
             reduce: 0,
+            frame_bytes: 0,
+            threads: 1,
             generation: 0,
             direction: Direction::Forward,
             step: 1,

@@ -170,10 +170,11 @@ fn tidy_grade(g: Grade) -> Option<Grade> {
 
 impl SpliceApp {
     /// The project the program monitor shows: the document's, with a dragged grade and a
-    /// dragged effect applied.
+    /// dragged effect or title applied.
     pub fn shown_project(&mut self) -> ValidProject {
         let graded = self.graded_project();
-        self.effects_shown(graded)
+        let shown = self.effects_shown(graded);
+        self.title_shown(shown)
     }
 
     /// The document's project with a dragged grade applied.

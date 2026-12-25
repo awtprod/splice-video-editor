@@ -383,7 +383,8 @@ fn graded() -> ValidProject {
 fn pasted_attributes_are_the_chosen_ones_with_keyframes_fitted_to_the_clip() {
     let p = graded();
     let set = copy_clips(&p, &ids(&["v1"]), true).unwrap();
-    let all = Attributes { motion: true, opacity: true, effects: true, colour: true, sound: true, speed: false };
+    let all =
+        Attributes { motion: true, opacity: true, effects: true, colour: true, sound: true, ..Default::default() };
     let next = paste_attributes(&p, &set, &ids(&["v2", "a2"]), all, at(0.0)).unwrap().unwrap();
     reopens(&next);
     let (from, v2, a2) = (p.clip("v1").unwrap(), next.clip("v2").unwrap(), next.clip("a2").unwrap());

@@ -150,6 +150,8 @@ struct Done {
     texture: wgpu::Texture,
     report: Result<FrameReport, String>,
     ms: f64,
+    /// Playing: its sources were ahead, and drawing it took little of its time on screen.
+    room: bool,
     stats: Option<PlaybackStats>,
     scopes: Option<Arc<ScopeData>>,
     extra: Option<ExtraFrame>,
@@ -352,7 +354,7 @@ impl EngineRenderer {
         if let (Some(rate), Ok(r)) = (done.key.playing, &done.report)
             && done.key.run == self.run
         {
-            self.count.picture(Instant::now(), self.run, rate, r.frame, r.repeated);
+            self.count.picture(Instant::now(), self.run, rate, r.frame, r.repeated, done.room);
         }
         if let Some(x) = done.extra.take() {
             match extra_view {
@@ -404,6 +406,12 @@ impl EngineRenderer {
         (self.grid.as_ref(), self.extra_error.as_deref())
     }
 
+    /// Whether the frame on screen has a title from before the computer's fonts were read, and
+    /// they are now.
+    fn late(&self) -> bool {
+        splice_engine::title::waiting(&self.notices) && splice_engine::fonts::fonts().ready().is_some()
+    }
+
     /// Like [`ProgramRenderer::render`], presenting the second picture (if asked) in `extra`.
     fn render_both(
         &mut self,
@@ -420,7 +428,14 @@ impl EngineRenderer {
         }
         self.start(ctx);
         self.take(ctx, view, extra);
+        // (Once: the frame on screen is from before the last time.)
+        if self.late() && self.shown.as_ref().is_some_and(|d| d.key.redraws == self.redraws) {
+            self.redraws += 1;
+        }
         let playing = req.playing.filter(|r| *r != 0.0 && r.is_finite());
+        if playing.is_some() {
+            self.count.play(Instant::now(), self.run);
+        }
         let halvings = match (playing.is_some(), self.resolution) {
             (true, (Resolution::Automatic, _)) => self.count.automatic,
             (true, (r, _)) | (false, (_, r)) => r.halvings(),
@@ -670,8 +685,20 @@ fn render_thread(
             None
         };
         let stats = session.as_ref().map(PlaybackSession::stats);
-        let frame =
-            Done { key: key.clone(), texture, report: result.map_err(|e| e.to_string()), ms, stats, scopes, extra };
+        // (With the second picture and the scopes, which its time on screen must do for too.)
+        let slot = 1.0 / (project.frame_rate.as_f64() * key.playing.unwrap_or(1.0).abs().clamp(0.01, 1.0));
+        let room = session.as_ref().is_some_and(PlaybackSession::is_ahead)
+            && started.elapsed().as_secs_f64() < slot * crate::resolution::ROOM;
+        let frame = Done {
+            key: key.clone(),
+            texture,
+            report: result.map_err(|e| e.to_string()),
+            ms,
+            room,
+            stats,
+            scopes,
+            extra,
+        };
         if done.send(frame).is_err() {
             return;
         }
@@ -746,7 +773,7 @@ impl ProgramRenderer for EngineRenderer {
     fn set_resolution(&mut self, playing: Resolution, paused: Resolution) {
         // Chosen anew, Automatic starts from the whole picture.
         if playing != self.resolution.0 {
-            self.count.automatic = 0;
+            self.count.choose();
         }
         self.resolution = (playing, paused);
     }
