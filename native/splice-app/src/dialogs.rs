@@ -58,6 +58,8 @@ pub enum Purpose {
     ImportTimeline,
     /// A SubRip file of captions to add.
     ImportCaptions,
+    /// A text file for a title.
+    TitleText(splice_model::ClipId),
     /// Where to write the captions.
     ExportCaptions,
     /// The Export dialog's Browse…: the file to export (goes back to that dialog).
@@ -83,6 +85,7 @@ impl Purpose {
             Purpose::ExportMarkers => "markers",
             Purpose::ImportTimeline => "timeline",
             Purpose::ImportCaptions => "captions-import",
+            Purpose::TitleText(_) => "title-text",
             Purpose::ExportCaptions => "captions-export",
             Purpose::ExportFile => "export",
             Purpose::FfmpegProgram => "ffmpeg",
@@ -104,6 +107,7 @@ impl Purpose {
             Purpose::ExportMarkers => "Export markers",
             Purpose::ImportTimeline => "Import a timeline",
             Purpose::ImportCaptions => "Import SubRip captions",
+            Purpose::TitleText(_) => "Load a title's text",
             Purpose::ExportCaptions => "Export captions",
             Purpose::ExportFile => "Export to",
             Purpose::FfmpegProgram => "Choose the FFmpeg program",
@@ -130,6 +134,7 @@ impl Purpose {
             Purpose::OpenPremiere => "A Premiere Pro project (.prproj).",
             Purpose::ImportTimeline => "An FCPXML, FCP 7 XML, EDL or OTIO timeline.",
             Purpose::Import => "Video, sound and still files. Ctrl+click to choose several.",
+            Purpose::TitleText(_) => "A text file (.txt), or a spreadsheet saved as tab-separated text (.txt or .tsv).",
             _ => return None,
         })
     }
@@ -147,6 +152,9 @@ impl Purpose {
                 path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("txt"))
             }
             Purpose::ImportCaptions => path.extension().is_some_and(|e| e.eq_ignore_ascii_case("srt")),
+            Purpose::TitleText(_) => {
+                path.extension().is_some_and(|e| ["txt", "tsv", "tab"].iter().any(|x| e.eq_ignore_ascii_case(x)))
+            }
             Purpose::ExportCaptions => {
                 path.extension().is_some_and(|e| e.eq_ignore_ascii_case("srt") || e.eq_ignore_ascii_case("vtt"))
             }
@@ -988,6 +996,16 @@ impl SpliceApp {
                     return false;
                 };
                 if let Err(e) = self.run(Command::ImportCaptions(p)) {
+                    b.error = Some(e);
+                    return false;
+                }
+            }
+            Purpose::TitleText(id) => {
+                let Some(p) = chosen.into_iter().find(|p| b.entry_kind(p) == Some(false)) else {
+                    b.error = Some("Choose a text file.".into());
+                    return false;
+                };
+                if let Err(e) = self.run(Command::TitleText(id.clone(), p)) {
                     b.error = Some(e);
                     return false;
                 }
@@ -2067,6 +2085,7 @@ impl SpliceApp {
                     Purpose::ExportMarkers | Purpose::ExportCaptions => "Export",
                     Purpose::ExportFile | Purpose::FfmpegProgram => "Choose",
                     Purpose::ImportCaptions => "Import",
+                    Purpose::TitleText(_) => "Load",
                     Purpose::ImportTimeline => "Import",
                 };
                 // What will be chosen, in words.

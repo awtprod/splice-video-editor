@@ -6,7 +6,7 @@
 use egui::{RichText, Ui};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
-use splice_model::edit::titles::{TitlePatch, clean_style};
+use splice_model::edit::titles::{TitlePatch, clean_style, is_motion};
 use splice_model::schema::Clip;
 
 use crate::app::SpliceApp;
@@ -73,7 +73,9 @@ impl SpliceApp {
         if name.is_empty() {
             return Err("Name the look first.".into());
         }
-        let style = clip.title_style.as_ref().and_then(Value::as_object).map(clean_style).unwrap_or_default();
+        let mut style = clip.title_style.as_ref().and_then(Value::as_object).map(clean_style).unwrap_or_default();
+        // (How a credit roll moves is no part of its look.)
+        style.retain(|k, _| !is_motion(k));
         let looks = &mut self.prefs.title_looks;
         let full = looks.len() >= MAX_LOOKS;
         match looks.iter_mut().find(|l| l.name == name) {

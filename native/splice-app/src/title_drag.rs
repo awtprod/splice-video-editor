@@ -39,6 +39,7 @@ pub struct TitlesView {
     pub fonts: crate::title_fonts::FontPicker,
     /// The name being typed for a look to save, and whether its field has been given the keyboard.
     pub naming: Option<(String, bool)>,
+    pub measured: crate::roll_ui::Measured,
     drag: Option<Drag>,
     /// A dragged title's position so far (on the monitor, not an edit yet).
     preview: Option<Moved>,

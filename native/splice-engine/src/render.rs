@@ -240,6 +240,8 @@ struct Picture {
     origin: (f64, f64),
     /// A title: its pixels to the sequence's one, and where its ink is.
     title: Option<(f64, [f64; 4])>,
+    /// It goes past the frame, and is cut off at its edges.
+    rolls: bool,
     /// The file and source frame number it shows (files only; stabilisation looks its
     /// transform up, for that file).
     number: Option<u64>,
@@ -250,7 +252,7 @@ struct Picture {
 
 impl Picture {
     fn at(frame: Arc<GpuFrame>) -> Picture {
-        Picture { frame, origin: (0.0, 0.0), title: None, number: None, path: None, raw: false }
+        Picture { frame, origin: (0.0, 0.0), title: None, rolls: false, number: None, path: None, raw: false }
     }
 
     fn source(frame: Arc<GpuFrame>, number: u64, path: &Path) -> Picture {
@@ -268,6 +270,9 @@ impl Picture {
 const TITLES: usize = 128;
 const TITLE_BYTES: usize = 384 << 20;
 
+/// Why an export stops when its titles' fonts are not there.
+const FONTS_LATE: &str = "This computer's fonts could not be read in time to draw the titles.";
+
 /// A rasterised title (`None`: it draws nothing) and what to say about it.
 struct KeptTitle {
     picture: Option<Picture>,
@@ -277,15 +282,42 @@ struct KeptTitle {
     used: u64,
 }
 
+/// A credit roll or crawl kept for reuse, with the windows of it that are on the GPU.
+struct KeptRoll {
+    roll: Option<crate::roll::Roll>,
+    notes: Vec<String>,
+    windows: Vec<(i64, Option<Picture>)>,
+    used: u64,
+}
+
+/// Rolls laid out at once: past it the one shown longest ago goes.
+const ROLLS: usize = 8;
+
 /// Rasterised titles by everything their pictures depend on.
 #[derive(Default)]
 struct TitleCache {
     kept: HashMap<String, KeptTitle>,
+    rolls: HashMap<String, KeptRoll>,
     /// Titles rasterised (diagnostics and tests).
     drawn: u64,
 }
 
 impl TitleCache {
+    /// Room for one more roll, and no painted text of those `frame` does not show.
+    fn trim_rolls(&mut self, frame: u64) {
+        while self.rolls.len() >= ROLLS {
+            let old = self.rolls.iter().filter(|(_, r)| r.used < frame).min_by_key(|(_, r)| r.used);
+            let Some(key) = old.map(|(k, _)| k.clone()) else { break };
+            self.rolls.remove(&key);
+        }
+        for r in self.rolls.values_mut().filter(|r| r.used < frame) {
+            r.windows.clear();
+            if let Some(r) = &mut r.roll {
+                r.rest();
+            }
+        }
+    }
+
     fn trim(&mut self, frame: u64) {
         while self.kept.len() > TITLES || self.kept.values().map(|t| t.bytes).sum::<usize>() > TITLE_BYTES {
             let old = self.kept.iter().filter(|(_, t)| t.used < frame).min_by_key(|(_, t)| t.used);
@@ -545,6 +577,7 @@ impl Engine {
         self.solids.clear();
         self.gpu_frames.entries.clear();
         self.titles.kept.clear();
+        self.titles.rolls.clear();
         self.prefetched.clear();
         self.chains.clear();
         self.compositor.release_colour();
@@ -991,7 +1024,12 @@ impl Engine {
         let mut fxs = Vec::with_capacity(pending.len());
         for (l, p) in pending.iter() {
             colours.push(self.colour(seq, l, &p.frame)?);
-            fxs.push(self.layer_fx(seq, l, p, report)?);
+            let mut fx = self.layer_fx(seq, l, p, report)?;
+            if let (Some(fx), true) = (&mut fx, p.rolls) {
+                // Its masks are placed on the frame, not on the part of the text that is drawn.
+                fx.masks.iter_mut().for_each(|m| mask_on(m, p, plan.width, plan.height));
+            }
+            fxs.push(fx);
         }
         let layers: Vec<Layer<'_>> = pending
             .iter()
@@ -1045,7 +1083,7 @@ impl Engine {
         let (w, h) = (plan.width, plan.height);
         let out = output_map(w, h, ow, oh);
         let transform = match &l.content {
-            Content::Title(_) => {
+            Content::Title(_) | Content::Roll(..) => {
                 // Placed in the frame by their own layout; the frame is what moves.
                 let scale = picture.title.map_or(1.0, |t| t.0);
                 splice_render::Affine::translate(picture.origin.0, picture.origin.1)
@@ -1069,7 +1107,20 @@ impl Engine {
         layer.graphic = matches!(l.content, Content::Still { .. }) && frame.color.guessed.transfer;
         layer.opacity = l.opacity as f32;
         layer.gain = l.gain as f32;
-        if let Some(c) = &l.crop {
+        if picture.rolls {
+            // It is cut where the frame is, wherever its own picture ends.
+            let all = crate::plan::CropValues { left: 0.0, right: 0.0, top: 0.0, bottom: 0.0, feather: 0.0 };
+            let c = l.crop.as_ref().unwrap_or(&all);
+            let scale = picture.title.map_or(1.0, |t| t.0);
+            let r = crop_rect(w, h, c);
+            layer.crop = Some(splice_render::Rect {
+                x0: r.x0 * scale - picture.origin.0,
+                y0: r.y0 * scale - picture.origin.1,
+                x1: r.x1 * scale - picture.origin.0,
+                y1: r.y1 * scale - picture.origin.1,
+            });
+            layer.crop_feather = (c.feather * f64::from(h) * scale / f64::from(frame.height)) as f32;
+        } else if let Some(c) = &l.crop {
             layer.crop = Some(crop_rect(frame.width, frame.height, c));
             layer.crop_feather = c.feather as f32;
         }
@@ -1322,9 +1373,7 @@ impl Engine {
             let mut kept = KeptTitle { picture: None, notes: Vec::new(), bytes: 0, used: frame };
             if let Some(img) = made {
                 if img.faults.waiting && export {
-                    return Err(EngineError::Plan(
-                        "This computer's fonts could not be read in time to draw the titles.".into(),
-                    ));
+                    return Err(EngineError::Plan(FONTS_LATE.into()));
                 }
                 let want = crate::fonts::FaceStyle { weight: title.look.weight, italic: title.look.italic };
                 kept.notes = img.faults.notes(&title.style.font, want);
@@ -1352,6 +1401,98 @@ impl Engine {
         kept.used = frame;
         let (picture, notes) = (kept.picture.clone(), kept.notes.clone());
         self.say(layer, &notes, report);
+        Ok(picture)
+    }
+
+    /// The part of a credit roll or crawl that is on the frame `step` frames into it (and a
+    /// little more, for the frames that follow).
+    #[allow(clippy::too_many_arguments)]
+    fn roll_picture(
+        &mut self,
+        gpu: &Gpu,
+        plan: &FramePlan,
+        layer: &LayerPlan,
+        roll: &Arc<crate::plan::RollPlan>,
+        step: i64,
+        strict: Strictness,
+        report: &mut FrameReport,
+    ) -> Result<Option<Picture>> {
+        use crate::roll::Roll;
+        let mut roll = roll.clone();
+        if self.matte_view.as_ref() == Some(&layer.clip) {
+            Arc::make_mut(&mut roll).title.framed = true;
+        }
+        let (w, h) = (plan.width, plan.height);
+        let key = format!("{:?}|{:?}|{}|{:?}|{w}x{h}", roll.title, roll.toward, roll.gap, roll.head);
+        let frame = self.frame.get();
+        let mut kept = match self.titles.rolls.remove(&key) {
+            Some(k) => k,
+            None => {
+                self.titles.trim_rolls(frame);
+                let export = strict == Strictness::Export;
+                let wait = if export { crate::title::EXPORT_WAIT } else { crate::title::MONITOR_WAIT };
+                let t = Instant::now();
+                let laid = Roll::new(&roll, w, h, wait);
+                report.timings.decode_ms += t.elapsed().as_secs_f64() * 1e3;
+                let faults = laid.as_ref().map(|r| r.faults.clone()).unwrap_or_default();
+                if faults.waiting && export {
+                    return Err(EngineError::Plan(FONTS_LATE.into()));
+                }
+                let look = &roll.title.look;
+                let want = crate::fonts::FaceStyle { weight: look.weight, italic: look.italic };
+                let notes = faults.notes(&roll.title.style.font, want);
+                KeptRoll { roll: laid, notes, windows: Vec::new(), used: frame }
+            }
+        };
+        kept.used = frame;
+        self.say(layer, &kept.notes, report);
+        let mut picture = None;
+        let mut waiting = false;
+        if let Some(laid) = &mut kept.roll {
+            waiting = laid.faults.waiting;
+            let up = roll.toward == crate::plan::Toward::Up;
+            let at = roll.travel(laid.extent, w, h).at(step);
+            let window = laid.window_at(at);
+            match kept.windows.iter().find(|k| k.0 == window) {
+                Some(k) => {
+                    picture = k.1.clone();
+                    let t = Instant::now();
+                    laid.ahead(laid.after(window));
+                    report.timings.decode_ms += t.elapsed().as_secs_f64() * 1e3;
+                }
+                None => {
+                    let t = Instant::now();
+                    let made = laid.picture(window);
+                    self.titles.drawn += 1;
+                    report.timings.decode_ms += t.elapsed().as_secs_f64() * 1e3;
+                    if let Some(made) = made {
+                        let f = rgba_frame(made.width, made.height, made.rgba);
+                        let t = Instant::now();
+                        let uploaded = Arc::new(self.uploader.upload(gpu, &f)?);
+                        report.timings.upload_ms += t.elapsed().as_secs_f64() * 1e3;
+                        let (a, b) = laid.seen_across();
+                        let (fw, fh) = (f64::from(w), f64::from(h));
+                        let ink = if up { [a, 0.0, b.min(fw), fh] } else { [0.0, a, fw, b.min(fh)] };
+                        picture = Some(Picture {
+                            origin: (made.x as f64, made.y as f64),
+                            title: Some((laid.scale, ink)),
+                            rolls: true,
+                            ..Picture::at(uploaded)
+                        });
+                    }
+                    kept.windows.retain(|k| (k.0 - window).abs() == 1);
+                    kept.windows.push((window, picture.clone()));
+                }
+            }
+            if let Some(p) = &mut picture {
+                let along = if up { &mut p.origin.1 } else { &mut p.origin.0 };
+                *along += at * laid.scale;
+            }
+        }
+        // (Laid out again, in its own font, once the fonts have been read.)
+        if !waiting {
+            self.titles.rolls.insert(key, kept);
+        }
         Ok(picture)
     }
 
@@ -1383,6 +1524,7 @@ impl Engine {
                 return Ok(self.black.clone().map(Picture::at));
             }
             Content::Title(title) => return self.title_picture(gpu, plan, layer, title, strict, report),
+            Content::Roll(roll, step) => return self.roll_picture(gpu, plan, layer, roll, *step, strict, report),
             Content::Video { media, time, pick, .. } => (media, *time, *pick),
             Content::Still { media, .. } => (media, Time::ZERO, Pick::First),
             Content::Nested { media, plan } => {
@@ -1997,6 +2139,19 @@ fn solid(w: u32, h: u32, rgba: [u8; 4]) -> VideoFrame {
 }
 
 /// Straight-alpha RGBA8 R'G'B' (BT.709 signal) as a frame.
+/// A mask of a `w`×`h` frame as one of `picture`, which is another part of the frame's plane.
+fn mask_on(m: &mut splice_render::Mask, picture: &Picture, w: u32, h: u32) {
+    let scale = picture.title.map_or(1.0, |t| t.0);
+    let (pw, ph) = (f64::from(picture.frame.width), f64::from(picture.frame.height));
+    let (kx, ky) = (f64::from(w) * scale / pw, f64::from(h) * scale / ph);
+    m.x = m.x * kx - picture.origin.0 / pw;
+    m.y = m.y * ky - picture.origin.1 / ph;
+    m.w *= kx;
+    m.h *= ky;
+    m.feather *= ky;
+    m.expansion *= ky;
+}
+
 fn rgba_frame(w: u32, h: u32, data: Vec<u8>) -> VideoFrame {
     let layout = layout_of(Pixel::RGBA).expect("RGBA layout");
     let color = ColorInfo {

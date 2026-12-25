@@ -383,6 +383,8 @@ pub struct SpliceApp {
     /// The title and action safe areas show on the program monitor.
     pub safe_areas: bool,
     pub titles: crate::title_drag::TitlesView,
+    /// Whether a text field had the keyboard when the last frame ended.
+    was_typing: bool,
     /// Where the source picture was drawn last frame.
     pub source_rect: Option<egui::Rect>,
     /// Saves, autosaves and folder listings running off the interface thread.
@@ -542,6 +544,7 @@ impl SpliceApp {
             captions: Default::default(),
             safe_areas: false,
             titles: Default::default(),
+            was_typing: false,
             source_rect: None,
             background: Default::default(),
             generation: 0,
@@ -1414,6 +1417,7 @@ impl SpliceApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
         }
+        self.was_typing = ctx.egui_wants_keyboard_input();
         phases.mark("end of frame");
         let total = started.elapsed().as_secs_f64() * 1e3;
         self.frame_stats.ui_ms.push(total);
@@ -1516,6 +1520,7 @@ impl SpliceApp {
             return;
         }
         let typing = ctx.egui_wants_keyboard_input();
+        let left = self.was_typing && !typing;
         // (With what a paste event says of the clipboard, which is then read already, as it is
         // for the other keys that paste clips.)
         let presses: Vec<(_, Option<Option<u64>>)> = ctx.input(|i| {
@@ -1533,6 +1538,10 @@ impl SpliceApp {
                 .collect()
         });
         for ((key, physical, mods), read) in presses {
+            // Escape in a field only leaves it: what was typed is still to be taken from it.
+            if left && key == egui::Key::Escape {
+                continue;
+            }
             // Keys of a mode (multicam angles, trim mode) come first.
             if !typing && let Some(c) = self.mode_key(key, mods) {
                 self.pending.push(c);

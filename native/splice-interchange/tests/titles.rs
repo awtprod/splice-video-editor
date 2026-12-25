@@ -163,11 +163,44 @@ fn a_scale_a_title_cannot_have_is_said() {
     assert!(text.contains(r#"scale="2 2""#), "{text}");
     for (scale, said) in [("2 2", false), ("9 9", true), ("2 3", true)] {
         let text = text.replace(r#"scale="2 2""#, &format!(r#"scale="{scale}""#));
-        let options = json!({"fps": 25, "width": 1920, "height": 1080});
-        let back = api::import_timeline("t.fcpxml", &text, &options, &common::env(&MediaRoots::default()))
-            .unwrap_or_else(|e| panic!("{}", e.message));
+        let back = opened("t.fcpxml", &text);
         let warned = back["compatibilityWarnings"].to_string().contains("its scale");
         assert_eq!(warned, said, "{scale}: {}", back["compatibilityWarnings"]);
+    }
+}
+
+/// The project `text` makes.
+fn opened(name: &str, text: &str) -> Value {
+    let options = json!({"fps": 25, "width": 1920, "height": 1080});
+    let roots = MediaRoots::default();
+    let env = common::env(&roots);
+    api::import_timeline(name, text, &options, &env).unwrap_or_else(|e| panic!("{}", e.message))
+}
+
+#[test]
+fn a_title_too_far_off_the_frame_is_said_to_come_back_nearer() {
+    let (text, _, _) = through(&project(plain(), json!({})), "fcpxml");
+    assert!(text.contains(r#"position="0 -28""#), "{text}");
+    let back = opened("t.fcpxml", &text.replace(r#"position="0 -28""#, r#"position="700 -28""#));
+    assert!(close(&back["clips"][0]["transform"]["x"], 100.0), "{back}");
+    assert!(back["compatibilityWarnings"].to_string().contains("was set to 100"), "{back}");
+    // A place that is no number is the frame's edge, as in the reference, and no movement.
+    let back = opened("t.fcpxml", &text.replace(r#"position="0 -28""#, r#"position="0 inf""#));
+    assert!(close(&back["clips"][0]["titleStyle"]["x"], 50.0) && back["clips"][0]["transform"].is_null(), "{back}");
+}
+
+#[test]
+fn a_title_whose_movement_cannot_be_read_opens_without_it() {
+    let keys = json!([{"time": 0, "value": 0}, {"time": 2, "value": 100}]);
+    let with = json!({"transform": {"x": 10, "y": 0, "scale": 100, "rotation": 0}, "keyframes": {"rotation": keys}});
+    let (text, _, _) = through(&project(plain(), with), "xmeml");
+    for (from, to) in [("<in>0</in>", "<in>1e</in>"), ("<when>0</when>", "<when>abc</when>")] {
+        assert!(text.contains(from), "{text}");
+        let back = opened("t.xml", &text.replace(from, to));
+        let title = &back["clips"][0];
+        assert_eq!(title["title"], "Night train", "{back}");
+        assert!(title["transform"].is_null() && title["keyframes"].is_null(), "{back}");
+        assert!(back["compatibilityWarnings"].to_string().contains("could not be read (<"), "{back}");
     }
 }
 
@@ -200,4 +233,44 @@ fn animated_movement_that_is_not_carried_is_said() {
     assert!(text.contains("adjust-blend"));
     let (_, report, _) = through(&project(plain(), json!({"keyframes": {"opacity": keys}})), "fcpxml");
     assert!(!report.contains("animated position"), "{report}");
+}
+
+#[test]
+fn a_credit_roll_is_carried_by_otio_and_named_elsewhere() {
+    let lines: Vec<String> = (0..700).map(|i| format!("Role {i}\tSomebody {i}")).collect();
+    let mut style = plain();
+    for (k, v) in
+        [("motion", json!("roll")), ("motionEnd", json!(true)), ("motionHold", json!(2)), ("motionGap", json!(6))]
+    {
+        style[k] = v;
+    }
+    let text = lines.join("\n");
+    let p = project(style.clone(), json!({"title": text}));
+    let (_, _, back) = through(&p, "otio");
+    let back = back.unwrap();
+    assert!(back["title"] == json!(text), "all of the text");
+    for (k, v) in style.as_object().unwrap() {
+        let got = &back["titleStyle"][k];
+        assert!(got == v || got.as_f64().is_some_and(|g| Some(g) == v.as_f64()), "{k}: {got} for {v}");
+    }
+    for format in ["fcpxml", "xmeml"] {
+        let (file, report, _) = through(&p, format);
+        assert!(file.contains("Somebody 699"), "{format}: all of the text");
+        assert!(report.contains("not all carried: a roll or crawl left out"), "{format}: {report}");
+        assert!(report.contains("Role 0 Somebody 0 (V") && !report.contains("Somebody 1"), "a short name: {report}");
+        assert!(!report.contains("Role 0\tSomebody"), "on one line: {report}");
+        // A roll that begins with blank lines and a heading is called by its first words.
+        let p = project(style.clone(), json!({"title": "\n\n# Cast\nRole\tSomebody"}));
+        let (file, report, _) = through(&p, format);
+        assert!(!report.contains("Title (V") && !report.contains("\"\""), "{report}");
+        let name = if format == "xmeml" { "<name>Cast</name>" } else { "name=\"Cast\"" };
+        assert!(report.contains("Cast (V") && file.contains(name), "{format}: {report}");
+    }
+    // Blank lines and tabs at either end are part of it, but of nothing that stands still.
+    let ends = "\n\n\tSomebody\nRole\t\n\n";
+    let title = |style: Value| through(&project(style, json!({"title": ends})), "otio").2.unwrap()["title"].clone();
+    assert_eq!((title(style.clone()), title(plain())), (json!(ends), json!("Somebody\nRole")));
+    // A title that stands still is cut where the reference cuts it.
+    let (_, _, still) = through(&project(plain(), json!({"title": text})), "otio");
+    assert_eq!(still.unwrap()["title"].as_str().unwrap().chars().count(), 2000);
 }
