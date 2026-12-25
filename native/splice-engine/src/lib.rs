@@ -41,7 +41,7 @@ pub use playback::{PlaybackSession, PlaybackStats};
 pub(crate) mod raw;
 pub use render::{
     Engine, FrameReport, FrameTimings, MAX_OPEN_SOURCES, MAX_TARGET_SIZES, Placement, apply_interpretation,
-    color_interpretation, input_reading,
+    color_interpretation, forced_interpretation, input_reading, read_as,
 };
 pub use splice_media::{Time, encode};
 pub use splice_model::ClipId;

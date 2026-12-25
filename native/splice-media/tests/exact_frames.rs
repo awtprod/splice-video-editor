@@ -279,8 +279,8 @@ fn every_codec_and_container_decodes_and_seeks_exactly() {
 
 /// Pictures without times of their own are counted from a keyframe, where a decoder that drops the
 /// leading pictures of an open group comes up short: each is found from further back, whatever was
-/// sought before, and none of an intact file is given up as damaged. (Only that each is found: what
-/// it shows after a seek can be a neighbour's picture in such files.)
+/// sought before, and none of an intact file is given up as damaged. (Of raw video, which is counted by
+/// packets, only that each is found: some show another picture after a seek.)
 #[test]
 fn every_picture_of_an_intact_file_without_times_is_found() {
     let dir = tm::scratch("no-times");
@@ -305,8 +305,8 @@ fn every_picture_of_an_intact_file_without_times_is_found() {
         let bad: Vec<_> = (0..n)
             .map(|i| (i * 47 + n - 1) % n)
             .filter_map(|t| match dec.seek_frame(t) {
-                Ok(f) if f.frame_number == t => None,
-                Ok(f) => Some((t, format!("frame {}", f.frame_number))),
+                Ok(f) if f.frame_number == t && (shown_number(&f) == t || file == "raw.m2v") => None,
+                Ok(f) => Some((t, format!("frame {} showing {}", f.frame_number, shown_number(&f)))),
                 Err(e) => Some((t, e.to_string())),
             })
             .collect();
@@ -465,6 +465,96 @@ fn intra_only_mov_with_an_edit_list() {
         let r = check(&source, &VideoOptions::default(), 40);
         eprintln!("PASS edit list +{video}s: {r:?}");
         assert_eq!(r.index, IndexSource::Container);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A cut out of a Matroska file kept as it was, its first pictures before zero: FFmpeg gives those
+/// no timestamp at all, so a keyframe's place on the clock is not where it is in the file.
+#[test]
+fn matroska_with_pictures_before_zero() {
+    if !tm::has_encoder("libx264") {
+        assert!(std::env::var_os("SPLICE_TEST_REQUIRE_ALL").is_none());
+        return;
+    }
+    let dir = tm::scratch("before-zero");
+    // Groups longer than what is before zero, and several of them in it.
+    let steady = [("25", "0.4"), ("25", "1.5"), ("5", "0.4"), ("5", "1.7")].map(|(g, b)| (g, b, None));
+    // The last before zero stays on until half a second after it.
+    let paused = ("5", "0.4", Some("(N+15*gte(N,10)+0.1)/25"));
+    for (gop, before, pts) in steady.into_iter().chain([paused]) {
+        let codec = ["-c:v", "libx264", "-g", gop, "-bf", "2", "-pix_fmt", "yuv420p"];
+        let spec = tm::Numbered { rate: "25", seconds: 5.0, codec: &codec, pts, ..Default::default() };
+        let plain = tm::numbered(&dir.join("plain.mkv"), &spec);
+        let file = dir.join(format!("{gop}-{before}.mkv"));
+        let (from, to, early) = (plain.to_string_lossy(), file.to_string_lossy(), format!("-{before}"));
+        tm::ffmpeg(&["-itsoffset", &early, "-i", &from, "-c", "copy", "-avoid_negative_ts", "disabled", &to]);
+        let what = format!("groups of {gop}, {before} s before zero, {pts:?}");
+        // (ffprobe counts only the pictures that have a time.)
+        let mut dec = VideoDecoder::open(&file, &VideoOptions::default()).unwrap();
+        assert_eq!((dec.info().frame_count, dec.index().numbering), (125, Numbering::Timestamps), "{what}");
+        // (There is nothing else in the file that could begin it.)
+        assert_eq!(dec.info().start_offset.to_f64(), 0.0, "{what}");
+        for n in 0..125 {
+            assert_eq!(shown_number(&dec.next_frame().unwrap().unwrap()), n, "{what}: played");
+        }
+        let mut rng = tm::Rng::new(125);
+        for t in (0..125).chain((0..60).map(|_| rng.below(124))) {
+            assert_eq!(shown_number(&dec.seek_frame(t).unwrap()), t, "{what}: seek {t}");
+            assert_eq!(dec.last_seek.attempts, 1, "{what}: seek {t}");
+            // (From its own group, or the one before.)
+            assert!(dec.last_seek.frames_decoded <= 2 * gop.parse::<u32>().unwrap(), "{what}: {:?}", dec.last_seek);
+            if t < 124 {
+                assert_eq!(shown_number(&dec.next_frame().unwrap().unwrap()), t + 1, "{what}: after seek {t}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Several pictures at one time (a recorder that stuttered, a cut out of a variable-rate file):
+/// the last of them is the frame, and all others keep their own.
+#[test]
+fn of_pictures_at_one_time_the_last_is_the_frame() {
+    let dir = tm::scratch("one-time");
+    // Pictures 10 and 11 at one time, and 23, 24 and 25.
+    let pts = "(N-gte(N,11)-gte(N,24)-gte(N,25)+0.1)/25";
+    let expected: Vec<u64> = (0..50).filter(|n| ![10, 23, 24].contains(n)).collect();
+    let x264 = |bf, gop| ["-c:v", "libx264", "-g", gop, "-bf", bf, "-sc_threshold", "0", "-pix_fmt", "yuv420p"];
+    let cases: [(&str, &str, &[&str]); 5] = [
+        ("intra.mkv", "ffv1", &["-c:v", "ffv1"]),
+        ("forward.mkv", "libx264", &x264("0", "10")),
+        ("reordered.mkv", "libx264", &x264("2", "10")),
+        // The second of the two is a keyframe.
+        ("key.mkv", "libx264", &x264("0", "11")),
+        ("reordered-key.mkv", "libx264", &x264("2", "11")),
+    ];
+    for (name, encoder, codec) in cases {
+        if !tm::has_encoder(encoder) {
+            assert!(std::env::var_os("SPLICE_TEST_REQUIRE_ALL").is_none());
+            continue;
+        }
+        let spec = tm::Numbered { rate: "25", seconds: 2.0, codec, pts: Some(pts), ..Default::default() };
+        let file = tm::numbered(&dir.join(name), &spec);
+        let mut dec = VideoDecoder::open(&file, &VideoOptions::default()).unwrap();
+        let what = format!("{name} {:?}", dec.index().numbering);
+        let mut played = Vec::new();
+        while let Some(f) = dec.next_frame().unwrap() {
+            assert_eq!(f.frame_number, played.len() as u64, "{what}");
+            played.push(shown_number(&f));
+        }
+        assert_eq!(played, expected, "{what}: played");
+        assert_eq!(dec.info().frame_count, 47, "{what}");
+        for (n, &shown) in expected.iter().enumerate().rev() {
+            assert_eq!(shown_number(&dec.seek_frame(n as u64).unwrap()), shown, "{what}: seek {n}");
+            assert_eq!(dec.last_seek.attempts, 1, "{what}: seek {n}");
+            if let Some(&next) = expected.get(n + 1) {
+                assert_eq!(shown_number(&dec.next_frame().unwrap().unwrap()), next, "{what}: after seek {n}");
+            }
+        }
+        // Another seek right after one to such a frame.
+        dec.seek_frame(10).unwrap();
+        assert_eq!((shown_number(&dec.seek_frame(3).unwrap()), dec.last_seek.attempts), (3, 1), "{what}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

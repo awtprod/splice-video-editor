@@ -78,6 +78,7 @@ pub mod title_looks;
 pub mod title_ui;
 pub mod transitions;
 pub mod trim;
+pub mod typing;
 pub mod writer;
 
 pub use app::{SpliceApp, Startup};

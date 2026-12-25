@@ -483,7 +483,9 @@ impl Shared {
                     if g.stop {
                         return;
                     }
-                    if g.unsaved || mine && wants && !g.jobs.iter().any(Job::unfinished) {
+                    // (Also one asked for since `wants` was: nobody would wake this thread for it.)
+                    let any = g.jobs.iter().any(Job::unfinished);
+                    if g.unsaved || mine && wants && !any || !wants && any {
                         break None;
                     }
                     let held = !mine || g.paused || g.held;

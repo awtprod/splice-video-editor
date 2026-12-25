@@ -165,6 +165,38 @@ fn a_followed_crossfade_keeps_its_length_and_place() {
     assert_eq!(transitions(&save(&own), "Audio"), [crossfade(90, 30, 15)]);
 }
 
+/// Half a second (what a sound set to Crossfade on a plain cut gets) is no whole number of frames
+/// at 29.97 or 23.976: the nearest is written, not the one below.
+#[test]
+fn a_crossfade_between_two_frames_gets_the_nearest() {
+    for (duration, before, whole) in
+        [(0.5, 0.0, (15, 0)), (0.5, 0.25, (15, 7)), (1.0, 0.5, (30, 15)), (0.51, 0.0, (15, 0))]
+    {
+        let mut p = cut_with(json!({}));
+        let set = json!({"audioTransition": "crossfade", "transitionDuration": duration, "transitionBefore": before});
+        piece(&mut p, "audio").extend(set.as_object().unwrap().clone());
+        let bytes = save(&p);
+        assert_eq!(transitions(&bytes, "Audio"), [crossfade(90, whole.0, whole.1)], "{duration} {before}");
+        assert_eq!(transitions(&save(&open(&bytes, 1)), "Audio"), [crossfade(90, whole.0, whole.1)], "saved again");
+    }
+    // Where the shots have no room for the nearest it is the one below, as before.
+    let long = |frames: f64| {
+        let mut p = cut_with(json!({}));
+        let set =
+            json!({"audioTransition": "crossfade", "transitionDuration": frames * seconds(1), "transitionBefore": 0});
+        piece(&mut p, "audio").extend(set.as_object().unwrap().clone());
+        save_project(&p, &Roots::default())
+    };
+    let most = (16..2000).take_while(|&n| long(n as f64).is_ok()).last().expect("some room");
+    assert_eq!(transitions(&long(most as f64 + 0.6).unwrap(), "Audio"), [crossfade(90, most, 0)]);
+    // Half-way between two frames: the one below, as the reference application has it.
+    assert_eq!(transitions(&long(12.5).unwrap(), "Audio"), [crossfade(90, 12, 0)]);
+    // As the inspector leaves it: nothing but the choice.
+    let mut p = cut_with(json!({}));
+    piece(&mut p, "audio").insert("audioTransition".into(), json!("crossfade"));
+    assert_eq!(transitions(&save(&p), "Audio"), [crossfade(90, 15, 0)]);
+}
+
 #[test]
 fn a_dip_of_the_sound_is_refused_with_the_way_out() {
     let dip = cut_with(with("fade", 30, 15));

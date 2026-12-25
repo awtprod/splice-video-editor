@@ -17,7 +17,7 @@ use crate::dialogs::Dialog;
 use crate::document::{Document, RecoveryEntry};
 use crate::input_colour::Reading;
 use crate::keymap::{Action, Keymap};
-use crate::monitor::{GpuContext, MonitorView, color_override};
+use crate::monitor::{GpuContext, MonitorView};
 use crate::panels::{BinsView, InspectorState};
 use crate::prefs::Prefs;
 use crate::probe::{ProbeInfo, Prober};
@@ -390,8 +390,7 @@ pub struct SpliceApp {
     /// The title and action safe areas show on the program monitor.
     pub safe_areas: bool,
     pub titles: crate::title_drag::TitlesView,
-    /// Whether a text field had the keyboard when the last frame ended.
-    was_typing: bool,
+    pub(crate) typing: crate::typing::Typing,
     /// Where the source picture was drawn last frame.
     pub source_rect: Option<egui::Rect>,
     /// Saves, autosaves and folder listings running off the interface thread.
@@ -559,7 +558,7 @@ impl SpliceApp {
             captions: Default::default(),
             safe_areas: false,
             titles: Default::default(),
-            was_typing: false,
+            typing: Default::default(),
             source_rect: None,
             background: Default::default(),
             generation: 0,
@@ -753,6 +752,8 @@ impl SpliceApp {
         self.timeline = TimelineView::default();
         self.inspector = InspectorState::default();
         self.bins = BinsView::default();
+        self.captions = Default::default();
+        self.markers.edit_on(None);
         self.probed.clear();
         self.thumbs.clear();
         self.program.rendered = None;
@@ -810,16 +811,7 @@ impl SpliceApp {
         let keep = self.source.media.as_ref() == Some(id);
         // `at` is in the item's own time; the monitor runs in its playable file's time.
         let at = at.map(|t| t + shift).unwrap_or(if keep { self.source.pos } else { shift });
-        self.source.open(
-            id.clone(),
-            file,
-            m.name.clone(),
-            video,
-            duration,
-            rate,
-            color_override(crate::monitor::media_matrix(item)),
-            at,
-        );
+        self.source.open(id.clone(), file, m.name.clone(), video, duration, rate, at);
         self.source.shift = shift;
         self.source.proxy = proxy;
         self.source.made = made;
@@ -1410,6 +1402,7 @@ impl SpliceApp {
         self.drops_frame(&ctx);
         phases.mark("panels");
         self.show_dialog(&ctx);
+        self.leave_fields(&ctx);
         self.run_pending();
         self.hold_secondary();
         self.announce_copy(&ctx);
@@ -1449,7 +1442,7 @@ impl SpliceApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
         }
-        self.was_typing = ctx.egui_wants_keyboard_input();
+        self.note_typing(&ctx);
         phases.mark("end of frame");
         let total = started.elapsed().as_secs_f64() * 1e3;
         self.frame_stats.ui_ms.push(total);
@@ -1504,7 +1497,11 @@ impl SpliceApp {
 
     fn handle_close(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
-            if self.doc.dirty() {
+            if ctx.egui_wants_keyboard_input() || self.marker_typed().is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.typing.after.push(Command::Quit);
+                ctx.request_repaint();
+            } else if self.doc.dirty() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.dialog = Some(Dialog::Unsaved(crate::dialogs::Then::Quit));
             } else if self.queue_holds_quit() {
@@ -1548,13 +1545,17 @@ impl SpliceApp {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        let full = self.full_screen.take_keys();
-        // (Keys pressed in the other window meanwhile are dropped, not kept for afterwards.)
-        if self.dialog.is_some() {
+        if !self.hold_keys(ctx) {
             return;
         }
+        let mut full = self.full_screen.take_keys();
+        let dialog = self.dialog.is_some();
+        if dialog {
+            // (Keys pressed in the other window meanwhile are dropped, not kept for afterwards.)
+            full.clear();
+        }
         let typing = ctx.egui_wants_keyboard_input();
-        let left = self.was_typing && !typing;
+        let left = self.typing.keyboard && !typing;
         if !full.is_empty() {
             // What they are meant for is the picture they were pressed over.
             self.focus = Focus::Program;
@@ -1579,17 +1580,25 @@ impl SpliceApp {
         let presses = presses.into_iter().filter(|p| !(left && p.0.0 == egui::Key::Escape)).map(|p| (p, typing));
         for (((key, physical, mods), read), typing) in presses.chain(full.into_iter().map(|k| ((k, None), false))) {
             // Keys of a mode (multicam angles, trim mode) come first.
-            if !typing && let Some(c) = self.mode_key(key, mods) {
+            if !typing
+                && !dialog
+                && let Some(c) = self.mode_key(key, mods)
+            {
                 self.pending.push(c);
                 continue;
             }
             let Some(action) = self.keymap.lookup(key, physical, mods) else { continue };
-            // While a text field has focus only the project commands with Ctrl work.
+            if !self.dialog_allows(action) {
+                continue;
+            }
+            // While a text field has the keyboard only the project commands with Ctrl work.
             let anywhere = matches!(
                 action,
                 Action::SaveProject | Action::SaveProjectAs | Action::OpenProject | Action::NewProject
             );
-            if typing && !anywhere {
+            // (An entry of a menu or a button has no undo of its own.)
+            let undo = matches!(action, Action::Undo | Action::Redo) && !ctx.text_edit_focused();
+            if typing && !anywhere && !undo {
                 continue;
             }
             let others = if action.pastes_clips() {
@@ -1597,10 +1606,15 @@ impl SpliceApp {
             } else {
                 None
             };
-            self.pending.push(match others {
+            let command = match others {
                 Some(others) => Command::Paste(action, others),
                 None => Command::Action(action),
-            });
+            };
+            if anywhere && (typing || self.markers.editing.is_some()) {
+                self.typing.after.push(command);
+            } else {
+                self.pending.push(command);
+            }
         }
     }
 

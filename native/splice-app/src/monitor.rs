@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use splice_media::{
-    ColorOverride, Direction, FrameCache, FrameIndex, HwPreference, IndexCache, Matrix, ReadAhead, VideoDecoder,
-    VideoFrame, VideoInfo, VideoOptions,
+    Direction, FrameCache, FrameIndex, HwPreference, IndexCache, ReadAhead, VideoDecoder, VideoFrame, VideoInfo,
+    VideoOptions,
 };
 use splice_render::{Compositor, Gpu, GpuFrame, Layer, Linearize, Uploader, wgpu};
 
@@ -392,27 +392,6 @@ impl MonitorView {
     }
 }
 
-/// The colour override for a media item's `colorMatrix`.
-/// The matrix a media item asks for: the forced reading (`colorMatrixOverride`, which the colour
-/// rule writes for 240M/FCC-tagged sources) before `colorMatrix`.
-pub fn media_matrix(m: &splice_model::schema::Media) -> Option<&str> {
-    m.extra
-        .get(splice_engine::reference::MATRIX_OVERRIDE_FIELD)
-        .and_then(serde_json::Value::as_str)
-        .or(m.color_matrix.as_deref())
-}
-
-pub fn color_override(matrix: Option<&str>) -> ColorOverride {
-    ColorOverride {
-        matrix: match matrix {
-            Some("bt601") => Some(Matrix::Bt601),
-            Some("bt709") => Some(Matrix::Bt709),
-            _ => None,
-        },
-        ..Default::default()
-    }
-}
-
 /// One source being played: a decoder with decode-ahead.
 pub struct Stream {
     pub path: PathBuf,
@@ -557,11 +536,11 @@ enum Slot {
     Failed(String),
 }
 
-/// Open streams by file and colour override, opened in the background.
+/// Open streams by file, opened in the background.
 pub struct Streams {
     cache: Arc<FrameCache>,
     index_cache: Option<Arc<IndexCache>>,
-    slots: HashMap<(PathBuf, ColorOverride), (Slot, Instant)>,
+    slots: HashMap<PathBuf, (Slot, Instant)>,
     /// Most streams kept open (least recently used ones close).
     pub limit: usize,
 }
@@ -581,14 +560,14 @@ impl Streams {
     }
 
     /// The stream for a file, starting to open it if needed.
-    pub fn get(&mut self, path: &Path, color: ColorOverride) -> StreamState<'_> {
-        let key = (path.to_path_buf(), color);
+    pub fn get(&mut self, path: &Path) -> StreamState<'_> {
+        let key = path.to_path_buf();
         if !self.slots.contains_key(&key) {
             self.evict();
             let (tx, rx) = channel();
             let (p, cache, index_cache) = (path.to_path_buf(), self.cache.clone(), self.index_cache.clone());
             let _ = std::thread::Builder::new().name("splice-open".into()).spawn(move || {
-                let _ = tx.send(open_stream(&p, color, cache, index_cache));
+                let _ = tx.send(open_stream(&p, cache, index_cache));
             });
             self.slots.insert(key.clone(), (Slot::Opening(rx), Instant::now()));
         }
@@ -610,10 +589,10 @@ impl Streams {
     }
 
     /// Blocks until the stream for a file is open or failed (tests).
-    pub fn wait_open(&mut self, path: &Path, color: ColorOverride, timeout: std::time::Duration) -> Result<(), String> {
+    pub fn wait_open(&mut self, path: &Path, timeout: std::time::Duration) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
         loop {
-            match self.get(path, color) {
+            match self.get(path) {
                 StreamState::Ready(_) => return Ok(()),
                 StreamState::Failed(e) => return Err(e.to_string()),
                 StreamState::Opening if Instant::now() > deadline => return Err("timed out opening".into()),
@@ -624,7 +603,7 @@ impl Streams {
 
     /// Pauses every stream but `keep`.
     pub fn pause_others(&mut self, keep: Option<&Path>) {
-        for ((p, _), (slot, _)) in self.slots.iter_mut() {
+        for (p, (slot, _)) in self.slots.iter_mut() {
             if Some(p.as_path()) != keep
                 && let Slot::Ready(s) = slot
             {
@@ -635,7 +614,7 @@ impl Streams {
 
     /// Forgets a file (relinked or replaced).
     pub fn forget(&mut self, path: &Path) {
-        self.slots.retain(|(p, _), _| p != path);
+        self.slots.retain(|p, _| p != path);
     }
 
     fn evict(&mut self) {
@@ -646,19 +625,13 @@ impl Streams {
     }
 }
 
-fn open_stream(
-    path: &Path,
-    color: ColorOverride,
-    cache: Arc<FrameCache>,
-    index_cache: Option<Arc<IndexCache>>,
-) -> Result<Stream, String> {
+fn open_stream(path: &Path, cache: Arc<FrameCache>, index_cache: Option<Arc<IndexCache>>) -> Result<Stream, String> {
     splice_media::init();
     let hw = match std::env::var("SPLICE_HW").as_deref() {
         Ok("none") | Err(_) => HwPreference::Software,
         Ok(_) => HwPreference::Auto,
     };
-    let options =
-        VideoOptions { hw, threads: Some(VideoOptions::threads_for(2)), color, index_cache, ..Default::default() };
+    let options = VideoOptions { hw, threads: Some(VideoOptions::threads_for(2)), index_cache, ..Default::default() };
     let dec = VideoDecoder::open(path, &options).map_err(|e| format!("{}: {e}", path.display()))?;
     let info = dec.info().clone();
     let index = dec.index().clone();

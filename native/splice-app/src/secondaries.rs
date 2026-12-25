@@ -52,8 +52,9 @@ pub struct SecondariesPanel {
 
 impl SecondariesPanel {
     /// Ends what belongs to the correction in hand (or to the sequence or project it is of): the
-    /// drag, the eyedropper and "Show selection".
+    /// drag, the eyedropper, "Show selection" and a name typed.
     pub(crate) fn let_go(&mut self) {
+        self.name = None;
         self.preview = None;
         self.picking = None;
         self.show = false;
@@ -427,7 +428,7 @@ impl SpliceApp {
                     let text = text.trim().to_string();
                     self.change_one(clip, s.id, true, |s| s.name = Some(text).filter(|t| !t.is_empty()));
                 }
-            } else if r.has_focus() {
+            } else if r.has_focus() && text != name {
                 self.secondaries.name = Some((clip.id.clone(), s.id, text));
             }
         });

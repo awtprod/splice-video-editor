@@ -117,6 +117,8 @@ pub enum Command {
     NewTitle {
         at: Time,
     },
+    /// Closing the program: asks about unsaved work first.
+    Quit,
     /// A title's text and style changed.
     SetTitle(ClipId, Box<splice_model::edit::titles::TitlePatch>),
     /// The text of a file put in a title.
@@ -466,6 +468,7 @@ impl SpliceApp {
                 self.replace_document(Document::new(&name, width, height, rate));
             }
             Command::Open(path) => {
+                let path = crate::document::in_full(&path);
                 // Open takes every kind of project: another application's is read through its
                 // reader (a timeline chosen first), a timeline file is imported.
                 match crate::interchange::OpenAs::for_path(&path) {
@@ -597,6 +600,7 @@ impl SpliceApp {
             Command::SourceMark(edge, at) => self.set_source_mark(edge, at)?,
             Command::PlaceAt { lane, at, insert } => self.place_at(lane, at, insert)?,
             Command::NewAdjustment { lane, at } => self.new_adjustment(lane, at)?,
+            Command::Quit => self.request_quit(),
             Command::NewTitle { at } => self.new_title(at)?,
             Command::SetTitle(id, patch) => {
                 let done = self.edit(|p, c, _| splice_model::edit::titles::set_title(p, id.as_str(), &patch, c));
@@ -833,7 +837,7 @@ impl SpliceApp {
                     return Err(format!("Marker colours are {}.", splice_model::schema::MARKER_COLORS.join(", ")));
                 }
                 self.edit(|p, c, _| ops::update_marker(p, &id, patch.as_deref(), c))?;
-                if patch.is_some_and(|p| p.name.is_some()) {
+                if patch.is_some_and(|p| p.name.is_some() || p.note.is_some()) {
                     self.markers.editing.take_if(|e| e.0 == id);
                 }
             }
@@ -942,7 +946,10 @@ impl SpliceApp {
             .filter(|i| self.selection.contains(*i))
             .cloned()
             .or_else(|| self.selection.iter().next().cloned());
-        self.inspector.clip = None;
+        if !self.typing.text {
+            // (Else what is being typed in it is still to be taken.)
+            self.inspector.clip = None;
+        }
     }
 
     /// Moves the playhead (stops playback).

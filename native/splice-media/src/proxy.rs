@@ -35,7 +35,7 @@ const MAX_SIDE: u32 = 32_768;
 /// A first picture later than this in its file (seconds) is not one of a clip.
 const MAX_START: f64 = 1e6;
 /// What a proxy is made like: another number, and those made before are made again.
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 /// Silence filled in for a gap in a sound stream, at most (a broken timestamp is not hours of it).
 const MAX_GAP_SECONDS: i64 = 3600;
 

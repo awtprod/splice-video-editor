@@ -832,8 +832,13 @@ fn a_damaged_group_is_decoded_once() {
             let g = ra.play(at(0), direction, 1);
             for n in (0..300).map(at) {
                 let got = ra.wait_due(g, n, direction, WAIT).unwrap_or_else(|| panic!("{name}: nothing for {n}"));
-                let shown = (got.number(), got.picture().is_some());
-                assert_eq!(shown, (n, there[n as usize]), "{name}, {direction:?}");
+                // (Around a damaged keyframe one can come out after later ones: a seek has passed it
+                // then, and backwards, with the whole group there, it is found.)
+                let (number, picture) = (got.number(), got.picture());
+                let right = |f: &VideoFrame| tm::read_index(|x, y| f.sample(0, x, y) as f64) == n;
+                let found = direction == Direction::Reverse && picture.as_ref().is_some_and(right);
+                let shown = (number, picture.is_some());
+                assert_eq!(shown, (n, there[n as usize] || found), "{name}, {direction:?}");
             }
             let stats = ra.stats();
             assert!(stats.decoded <= 300 && stats.seeks <= 3, "{name}, {direction:?}, {lost} lost: {stats:?}");
@@ -941,5 +946,59 @@ fn a_seek_to_a_damaged_picture_does_not_go_back_to_the_beginning() {
         }
         assert!((28..=32).contains(&lost), "{lost}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Pictures in an AVI file have no times: they are counted within their group. One that is lost
+/// leaves the group a picture short, and the seek for its last number comes to the next group, whose
+/// pictures keep theirs.
+#[test]
+fn who_comes_after_a_group_one_picture_short_has_its_own_number() {
+    let dir = tm::scratch("seek-short");
+    let file = dir.join("d.avi");
+    let Some(plain) = grouped(&dir, "plain.mp4", 200, "25") else { return };
+    tm::ffmpeg(&["-i", &plain.to_string_lossy(), "-c", "copy", &file.to_string_lossy()]);
+    tm::zero_packets(&file, &file, 160..161);
+    let mut d = VideoDecoder::open(&file, &VideoOptions::default()).unwrap();
+    assert_eq!(d.index().numbering, splice_media::Numbering::OutputOrder);
+    assert!(matches!(d.seek_frame(174), Err(splice_media::Error::SeekFailed(174))));
+    for n in 175..200 {
+        let f = d.next_frame().unwrap().unwrap();
+        assert_eq!((f.frame_number, tm::read_index(|x, y| f.sample(0, x, y) as f64)), (n, n));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// FFmpeg has several lines to say about each damaged picture. They are not written, or a damaged
+/// clip fills the journal (and on Windows ends a program whose stderr is a pipe); they can be
+/// asked for. Looked at from outside, in another process of this program.
+#[test]
+fn a_damaged_clip_writes_nothing_to_stderr() {
+    const NAME: &str = "a_damaged_clip_writes_nothing_to_stderr";
+    if let Some(file) = std::env::var_os("SPLICE_TEST_PLAY") {
+        let mut d = VideoDecoder::open(file, &VideoOptions::default()).unwrap();
+        let mut lost = 0;
+        loop {
+            match d.next_frame() {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => lost += 1,
+            }
+        }
+        assert!(lost > 0);
+        return;
+    }
+    let dir = tm::scratch("quiet");
+    let Some(file) = damaged(&dir, "q.mp4", 100, 120) else { return };
+    let said = |level: Option<&str>| {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args([NAME, "--exact", "--nocapture"]).env("SPLICE_TEST_PLAY", &file).env_remove("SPLICE_FFMPEG_LOG");
+        let out = child.envs(level.map(|l| ("SPLICE_FFMPEG_LOG", l))).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{said}");
+        said
+    };
+    assert_eq!(said(None), "");
+    assert!(said(Some("error")).contains("h264"));
     let _ = std::fs::remove_dir_all(&dir);
 }

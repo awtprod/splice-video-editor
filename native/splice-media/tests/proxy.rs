@@ -322,3 +322,23 @@ fn what_a_proxy_would_spoil_has_none() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Two pictures at one time: the proxy has the one the original shows (the second), and all after
+/// it at their own times.
+#[test]
+fn of_two_pictures_at_one_time_a_proxy_has_the_original_s() {
+    let dir = tm::scratch("proxy-one-time");
+    let pts = Some("(N-gte(N,11)+0.1)/25");
+    let spec = tm::Numbered { rate: "25", seconds: 1.0, codec: H264, pts, ..Default::default() };
+    let original = tm::numbered(&dir.join("twice.mkv"), &spec);
+    let (mut a, mut b) = (open(&original), open(&make(&original, 1)));
+    let mut shown = Vec::new();
+    while let Some(x) = a.next_frame().unwrap() {
+        let y = b.next_frame().unwrap().expect("as many pictures");
+        assert_eq!((number(&x, 1), x.time), (number(&y, 2), y.time));
+        shown.push(number(&x, 1));
+    }
+    assert!(b.next_frame().unwrap().is_none());
+    assert_eq!(shown, (0..25).filter(|&n| n != 10).collect::<Vec<_>>());
+    let _ = std::fs::remove_dir_all(&dir);
+}
