@@ -570,6 +570,11 @@ fn a_narrow_panel_shows_names_and_numbers() {
         }
         inside(&h, &format!("Skin 2 {kind} range"), 100.0);
     }
+    inside(&h, "Skin 2 clean up black", 40.0);
+    inside(&h, "Skin 2 clean up white", 40.0);
+    // (The menu has a "Window" too.)
+    let shapes: Vec<_> = h.get_all_by_label("Window").map(|n| n.rect()).filter(|r| r.min.x >= panel.min.x).collect();
+    assert!(!shapes.is_empty() && shapes.iter().all(|r| r.max.x <= panel.max.x), "{shapes:?} of {panel:?}");
     inside(&h, "Skin 2 exposure", 40.0);
     // And they work there.
     enter(&mut h, "Skin 2 saturation to", "70");

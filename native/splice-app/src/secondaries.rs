@@ -628,10 +628,19 @@ impl SpliceApp {
             return;
         }
         let (black, white) = (q.black.unwrap_or(0.0), q.white.unwrap_or(100.0));
-        ui.horizontal(|ui| {
-            let start = ui.cursor().min.x;
+        let title = |ui: &mut Ui| {
             ui.label("Clean up").on_hover_text("Weak parts of the colour selection to none, strong ones to all");
-            ui.add_space((start + 92.0 - ui.cursor().min.x).max(0.0));
+        };
+        let narrow = self.secondaries.right - ui.cursor().min.x < NARROW;
+        if narrow {
+            title(ui);
+        }
+        ui.horizontal(|ui| {
+            if !narrow {
+                let start = ui.cursor().min.x;
+                title(ui);
+                ui.add_space((start + 92.0 - ui.cursor().min.x).max(0.0));
+            }
             let ends = [
                 ("black", "B ", black, (0.0, (white - 1.0).max(0.0))),
                 ("white", "W ", white, ((black + 1.0).min(100.0), 100.0)),
@@ -749,7 +758,9 @@ impl SpliceApp {
         ui.horizontal_wrapped(|ui| {
             let mut to = None;
             let label = shapes.iter().find(|x| x.0 == shape).map_or(shape, |x| x.1);
-            egui::ComboBox::from_label("Window").selected_text(label).show_ui(ui, |ui| {
+            let room = self.secondaries.right - ui.cursor().min.x - 64.0;
+            let shape_box = egui::ComboBox::from_label("Window").width(room.clamp(60.0, 100.0));
+            shape_box.selected_text(label).show_ui(ui, |ui| {
                 for (value, label) in shapes {
                     if ui.selectable_label(shape == value, label).clicked() && shape != value {
                         to = Some(value);
