@@ -373,6 +373,23 @@ fn the_selection_is_shown_on_the_monitor_alone() {
     }
 }
 
+/// On an adjustment clip too everything but the selection is grey.
+#[test]
+fn an_adjustment_clips_selection_is_shown() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("secondaries-view-adjustment");
+    let path = chart(&dir);
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let adjustment = json!({"id": "a", "name": "a", "src": "", "type": "video", "duration": 2, "adjustment": true});
+    let one = secondaries(json!([{"id": 1, "qualifier": hue(80.0, 160.0), "correction": {"exposure": 0.1}}]));
+    let over = json!({"id": "d", "mediaId": "a", "type": "video", "track": 2, "start": 0, "duration": 2, "in": 0});
+    let p = project(&sequence(json!([media(&path), adjustment]), json!([clip(json!({})), with(over, one)])));
+    e.set_selection_view(Some((ClipId::from("d"), 1)));
+    let shown = monitor(&mut e, &gpu, &p, 0);
+    let coloured: Vec<usize> = (0..shown.len()).filter(|i| apart([shown[*i][0]; 3], shown[*i]) > 3.0).collect();
+    assert_eq!(coloured, [2], "{shown:?}");
+}
+
 /// "Show selection" of the second in the list, whatever the first is: neutral, off, or at work.
 #[test]
 fn the_shown_selection_is_the_one_asked_for() {
@@ -623,6 +640,91 @@ fn an_sdr_picture_keeps_what_no_correction_selects() {
             e.release();
             only(e, &gpu, |more| single(&path, more), &json!({}), &corrections()[1], 0);
         }
+    }
+}
+
+/// Light in cd/m² of a PQ value.
+fn nits(e: f32) -> f64 {
+    let p = f64::from(e).max(0.0).powf(32.0 / 2523.0);
+    10000.0 * ((p - 3424.0 / 4096.0).max(0.0) / (2413.0 / 128.0 - 2392.0 / 128.0 * p)).powf(16384.0 / 2610.0)
+}
+
+/// In an HDR master the colours outside Rec. 709 keep their brightness when a correction takes
+/// their colour, turns it or changes the contrast: as the primary with the same numbers does it.
+/// And none of these begins with a jump.
+#[test]
+fn an_hdr_master_corrects_wide_colours_as_the_primary() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("secondaries-hdr-wide");
+    // Rec. 2020's and P3's red, green and blue at 203 cd/m² or so, less of them, a skin.
+    let patches = [
+        [0.58, 0.05, 0.05],
+        [0.05, 0.58, 0.05],
+        [0.05, 0.05, 0.58],
+        [0.55, 0.3, 0.12],
+        [0.41, 0.57, 0.2],
+        [0.35, 0.2, 0.57],
+        [0.58, 0.45, 0.1],
+        [0.5, 0.45, 0.42],
+        [0.5, 0.5, 0.5],
+        [0.1, 0.58, 0.58],
+    ];
+    let path = dir.join("wide.mkv");
+    tm::chart(&path, &patches, false, 2, "color_primaries=bt2020:color_trc=smpte2084");
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    e.set_program(Some(splice_engine::colour::Program { signal: SignalCurve::Pq })).unwrap();
+    let light = |v: [f32; 3]| 0.2627 * nits(v[0]) + 0.678 * nits(v[1]) + 0.0593 * nits(v[2]);
+    let mut draw = |more: Value| draw(&mut e, &gpu, &single(&path, more), 0, Strictness::Export);
+    let one = |c: &Value| secondaries(json!([{"id": 1, "correction": c}]));
+    for c in [json!({"saturation": 0}), json!({"saturation": 50}), json!({"contrast": 70}), json!({"contrast": 130})] {
+        let (got, want) = (draw(one(&c)), draw(json!({"color": c})));
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            let (a, b) = (light(*g), light(*w));
+            // (More contrast takes a pure colour past Rec. 709, where the primary cuts it.)
+            assert!((a - b).abs() < 0.03 * b + 2.5, "{c}, patch {i}: {a} cd/m² for {b} ({g:?}, {w:?})");
+        }
+    }
+    let plain = draw(json!({}));
+    let turned = draw(one(&json!({"hue": 90})));
+    for (i, (g, w)) in turned.iter().zip(&plain).enumerate() {
+        assert!(light(*g) > 0.25 * light(*w), "patch {i} turned: {} cd/m² of {}", light(*g), light(*w));
+    }
+    for c in [json!({"saturation": 99.9}), json!({"contrast": 100.1}), json!({"hue": 0.1})] {
+        for (i, (g, w)) in draw(one(&c)).iter().zip(&plain).enumerate() {
+            let most = (0..3).map(|k| (nits(g[k]) - nits(w[k])).abs()).fold(0.0, f64::max);
+            assert!(most < 2.0, "{c}, patch {i}: {most} cd/m² at once");
+        }
+    }
+}
+
+/// A dip to black in an HDR master takes a corrected picture down as any other, along a soft edge
+/// too.
+#[test]
+fn a_dip_takes_a_soft_edge_down_with_the_rest() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("secondaries-hdr-dip");
+    let path = dir.join("dip.mkv");
+    let pq = "color_primaries=bt2020:color_trc=smpte2084";
+    tm::chart(&path, &[[0.1, 0.55, 0.1]; 10], false, 48, pq);
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    e.set_program(Some(splice_engine::colour::Program { signal: SignalCurve::Pq })).unwrap();
+    let window = json!({"shape": "ellipse", "x": 50, "y": 50, "width": 40, "height": 200, "feather": 50});
+    let one = secondaries(json!([{"id": 1, "window": window, "correction": {"exposure": -0.4}}]));
+    let mut row = |more: Value, dip: bool| {
+        let first = clip(json!({"id": "a", "duration": 1}));
+        let how = if dip { json!({"transition": "fade", "transitionDuration": 1}) } else { json!({}) };
+        let second = clip(with(json!({"start": 1, "duration": 1}), with(how, more)));
+        let p = project(&sequence(json!([media(&path)]), json!([first, second])));
+        let (tex, ..) = e.render_frame(&gpu, &p, 30, p.width, p.height, Strictness::Export).unwrap();
+        let (w, h, px) = splice_render::read_texture(&gpu, &tex).unwrap();
+        (0..w).map(|x| px[((h / 2 * w + x) * 4 + 1) as usize]).collect::<Vec<_>>()
+    };
+    let gain = row(json!({}), true)[3] / row(json!({}), false)[3];
+    assert!((0.2..0.8).contains(&gain), "{gain}");
+    let (whole, dipped) = (row(one.clone(), false), row(one, true));
+    assert!(whole.iter().any(|v| (v - whole[0]).abs() > 0.02));
+    for (x, (d, w)) in dipped.iter().zip(&whole).enumerate() {
+        assert!((d - w * gain).abs() < 1.5 * CODE, "{x}: {d} for {w} × {gain}");
     }
 }
 

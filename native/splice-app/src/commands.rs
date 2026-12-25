@@ -764,6 +764,8 @@ impl SpliceApp {
                     }
                     splice_model::edit::commit(p, next, c)
                 })?;
+                // (Another correction may have the number of the one in hand.)
+                self.secondaries.let_go();
             }
             Command::LoadLut(id, path) => {
                 let lut = crate::grade::shared(crate::grade::read_cube(&path)?);
