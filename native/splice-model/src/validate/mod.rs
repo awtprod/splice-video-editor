@@ -556,6 +556,9 @@ pub fn check_clip(clip: &Value, taken: bool, has_media: &dyn Fn(&str) -> bool, m
     if grade.is_some() {
         features::validate_grade(grade).map_err(wrap(Code::InvalidGrade))?;
     }
+    if let Some(color) = color {
+        crate::secondary::validate(color).map_err(wrap(Code::InvalidGrade))?;
+    }
     let lut = color.and_then(|c| get(c, "lut"));
     if truthy(lut) {
         let intensity = color.and_then(|c| get(c, "lutIntensity")).filter(|v| !v.is_null());

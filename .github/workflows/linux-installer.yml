@@ -38,13 +38,16 @@ jobs:
           trap 'kill "$!"' EXIT
           for pass in 1 2; do
             gtk-launch splice
-            window=$(timeout 45 xdotool search --sync --onlyvisible --limit 1 --name '^Splice — Video editor$')
+            # The search fails (BadWindow) when any window closes while it walks them all: again then.
+            window=$(timeout 45 bash -c 'until xdotool search --sync --onlyvisible --limit 1 --name "^Splice — Video editor$"; do sleep 0.25; done')
             # A raw request to the running server is refused without a launch link.
             test "$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:47834/)" = 403
             xdotool windowactivate --sync "$window"
             scrot "artifacts/linux-installer-proof/Splice-launch-$pass.png"
-            xdotool key --clearmodifiers alt+F4
-            timeout 15 bash -c 'while ps -C Splice -o stat= | grep -q "^[^Z]"; do sleep 0.25; done'
+            # The window stays open while the project is being saved, as it is just after it opens
+            # (`beforeunload` in recovery.js): asked again each second.
+            timeout 15 bash -c 'while ps -C Splice -o stat= | grep -q "^[^Z]"; do
+              if [ $((n++ % 4)) = 0 ]; then xdotool key --clearmodifiers alt+F4 || true; fi; sleep 0.25; done'
             if curl -s --max-time 2 -o /dev/null http://127.0.0.1:47834/; then
               echo 'The editor server is still running after the window closed.' >&2
               exit 1

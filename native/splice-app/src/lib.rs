@@ -56,6 +56,8 @@ pub mod resolution;
 pub mod roll_text;
 pub mod roll_ui;
 pub mod scopes;
+pub mod secondaries;
+pub mod secondary_monitor;
 pub mod sequence_ui;
 pub mod session_end;
 pub mod sound;

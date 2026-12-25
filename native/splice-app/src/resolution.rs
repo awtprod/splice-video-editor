@@ -236,11 +236,8 @@ impl Count {
 impl SpliceApp {
     /// The resolution a paused monitor is drawn at: whole while something reads the picture.
     pub fn paused_resolution(&self) -> Resolution {
-        if self.effects.picking || self.visible.contains(&Tab::Scopes) {
-            Resolution::Full
-        } else {
-            self.prefs.paused_resolution
-        }
+        let picking = self.effects.picking || self.secondary_picking().is_some();
+        if picking || self.visible.contains(&Tab::Scopes) { Resolution::Full } else { self.prefs.paused_resolution }
     }
 
     /// The program monitor's playback settings (its row of controls).

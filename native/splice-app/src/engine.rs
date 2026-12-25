@@ -84,12 +84,15 @@ pub struct Aux {
     pub extra: Option<Extra>,
     /// Show this clip's alpha matte (monitor only).
     pub matte: Option<splice_model::ClipId>,
+    /// Show what this secondary correction of a clip selects (monitor only).
+    pub selection: Option<(splice_model::ClipId, u8)>,
 }
 
 impl Aux {
     fn same(&self, other: &Aux) -> bool {
         self.scopes == other.scopes
             && self.matte == other.matte
+            && self.selection == other.selection
             && match (&self.extra, &other.extra) {
                 (None, None) => true,
                 (Some(a), Some(b)) => a.same(b),
@@ -584,6 +587,7 @@ fn render_thread(
         let project: &splice_model::schema::Project = &key.project;
         engine.set_matte_view(key.aux.matte.clone());
         engine.set_reduce(key.halvings);
+        engine.set_selection_view(key.aux.selection.clone());
         engine.set_captions(true);
         let result = match key.playing {
             Some(rate) => {
@@ -630,6 +634,7 @@ fn render_thread(
                         // does not cover (`effects-ui.js` reads its probe canvas's alpha). Shown
                         // as the "before" picture it is drawn over black as before.
                         engine.set_matte_view(None);
+                        engine.set_selection_view(None);
                         engine.set_captions(false);
                         let opaque = !engine.transparent_background();
                         engine.set_transparent_background(true);

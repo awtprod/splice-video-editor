@@ -352,6 +352,10 @@ pub(crate) struct ShaderKey {
     blend_space: BlendSpace,
     /// The layer has a colour chain.
     colour: bool,
+    /// It has secondary corrections ([`crate::secondary`]).
+    secondaries: bool,
+    /// It has colour work besides them.
+    graded: bool,
     /// PQ/HLG tone mapped to SDR.
     tone_map: bool,
     /// A camera's log curve ([`crate::input`]).
@@ -462,7 +466,9 @@ impl ShaderKey {
             output: settings.output,
             blend,
             blend_space: settings.blend_space,
-            colour: !fx_matte && layer.colour.as_ref().is_some_and(|c| !c.chain.is_identity()),
+            colour: !fx_matte && layer.colour.as_ref().is_some_and(|c| !c.is_identity()),
+            secondaries: !fx_matte && layer.colour.as_ref().is_some_and(|c| c.secondaries.is_some()),
+            graded: !fx_matte && layer.colour.as_ref().is_some_and(|c| !c.chain.is_identity()),
             camera: !fx_matte && settings.output == OutputMode::Linear && color.transfer.is_camera(),
             tone_map: !fx_matte
                 && settings.signal == SignalCurve::Sdr
@@ -527,12 +533,20 @@ struct LayerParams {
     /// HDR programs: rows of BT.709 → the target's primaries (a graded HDR layer is graded in
     /// BT.709 linear light, as the reference grades it; `prim` then goes to BT.709).
     prim2: [[f32; 4]; 3],
+    /// `prim` as it is without colour work.
+    plain: [[f32; 4]; 3],
     /// Masks, key and stabilisation ([`crate::fx`]).
     fx: crate::fx::FxParams,
 }
 
 const PARAM_STRIDE: u64 = 2048;
 const _: () = assert!(std::mem::size_of::<LayerParams>() as u64 <= PARAM_STRIDE);
+
+/// A picture's display width / height.
+fn picture_aspect(frame: &GpuFrame) -> f64 {
+    let par = frame.sample_aspect_ratio.map_or(1.0, |r| r.to_f64()).clamp(0.01, 100.0);
+    frame.width as f64 * par / frame.height as f64
+}
 
 fn params(layer: &Layer<'_>, out_w: u32, out_h: u32, settings: &ComposeSettings) -> Result<LayerParams> {
     let frame = layer.frame;
@@ -573,7 +587,7 @@ fn params(layer: &Layer<'_>, out_w: u32, out_h: u32, settings: &ComposeSettings)
         p.soft = [layer.crop_feather, (w * par / h) as f32, 0.0, 0.0];
     }
     if let Some(fx) = &layer.fx {
-        p.fx.masks(&fx.masks, w * par / h);
+        p.fx.masks(&fx.masks, picture_aspect(frame));
         if let Some(k) = &fx.key {
             p.fx.key(k, layout.family != Family::Yuv || gbr);
         }
@@ -581,8 +595,7 @@ fn params(layer: &Layer<'_>, out_w: u32, out_h: u32, settings: &ComposeSettings)
             p.fx.stabilised(s);
         }
     }
-    let hdr_graded =
-        settings.signal != SignalCurve::Sdr && layer.colour.as_ref().is_some_and(|c| !c.chain.is_identity());
+    let hdr_graded = settings.signal != SignalCurve::Sdr && layer.colour.as_ref().is_some_and(|c| !c.is_identity());
     // A log source comes in through Rec. 709 light too, graded or not.
     let hdr_graded = hdr_graded || (settings.signal != SignalCurve::Sdr && color.transfer.is_camera());
     let m2 = if hdr_graded {
@@ -652,6 +665,7 @@ fn params(layer: &Layer<'_>, out_w: u32, out_h: u32, settings: &ComposeSettings)
     };
     let m = source_primaries.conversion_to(settings.target_primaries);
     p.prim = m.map(|r| [r[0] as f32, r[1] as f32, r[2] as f32, 0.0]);
+    p.plain = p.prim;
     if hdr_graded {
         // Graded in BT.709 linear light (`prim2` goes on to the target's primaries).
         p.prim = source_primaries.conversion_to(Primaries::Bt709).map(|r| [r[0] as f32, r[1] as f32, r[2] as f32, 0.0]);
@@ -751,6 +765,7 @@ pub(crate) fn generate(key: &ShaderKey) -> String {
     soft: vec4<f32>,
     tm: vec4<f32>,
     prim2: array<vec4<f32>, 3>,
+    plain: array<vec4<f32>, 3>,
     fx: F,
 }
 @group(0) @binding(0) var p0: texture_2d<u32>;
@@ -799,7 +814,7 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
             s.push_str(
                 "fn encode_hlg_sdr(lin: vec3<f32>) -> vec3<f32> {\n    let d = max(lin, vec3<f32>(0.0)) * (l_tm_x() / 1000.0);\n    let y = max(1e-6, dot(vec3<f32>(0.2627, 0.6780, 0.0593), d));\n    let sc = d * pow(y, -1.0 / 6.0);\n    return vec3<f32>(hlg_oetf(sc.r), hlg_oetf(sc.g), hlg_oetf(sc.b));\n}\n",
             );
-            s.push_str(&crate::colour::chain_wgsl());
+            chain_fns(&mut s, key);
             s.push_str(TONE_MAP_FNS);
             s.push_str(&crate::input::wgsl(key.transfer, true));
             if key.mode != BlendMode::Normal {
@@ -814,7 +829,7 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
                 "fn encode_w(l: f32) -> f32 { let a = abs(l); if (a < 0.018) { return l * 4.5; } return sgn(l) * (1.099 * pow(a, 0.45) - 0.099); }\nfn decode_w(e: f32) -> f32 { return sgn(e) * bt709_inverse_oetf(abs(e)); }\n"
             });
             if key.colour || key.tone_map || key.camera {
-                s.push_str(&crate::colour::chain_wgsl());
+                chain_fns(&mut s, key);
             }
             if key.tone_map || key.camera {
                 s.push_str(TONE_MAP_FNS);
@@ -1079,46 +1094,74 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         }
         return s;
     }
-    if key.working() {
-        working_body(&mut s, key);
+    if key.output == OutputMode::Signal {
+        s.push_str("    rgb = rgb * l.gain;\n");
+        if key.premultiplied {
+            s.push_str("    if (src_a > 0.0) { rgb = rgb / src_a; }\n");
+        }
+        s.push_str("    return vec4<f32>(rgb, alpha);\n}\n");
         return s;
+    }
+    if key.secondaries && !key.graded && key.signal != SignalCurve::Sdr {
+        // What is drawn where no correction selects anything: the layer without them, to the bit.
+        // (A layer of an SDR program goes the same way with them as without.)
+        s.push_str("    let source = rgb;\n    var plain: vec3<f32>;\n    {\n");
+        let without = ShaderKey { colour: false, secondaries: false, ..key.clone() };
+        let mut body = String::new();
+        layer_out(&mut body, &without);
+        if !key.camera {
+            body = body.replace("l.prim[", "l.plain[");
+        }
+        s.push_str(&body);
+        s.push_str("    plain = out;\n    }\n    rgb = source;\n");
+    }
+    layer_out(&mut s, key);
+    blend_out(&mut s, key);
+    s
+}
+
+/// From a layer's straight or premultiplied `rgb` to `out`, its colour in the blend space.
+fn layer_out(s: &mut String, key: &ShaderKey) {
+    if key.working() {
+        working_out(s, key);
+        return;
     }
     s.push_str("    rgb = rgb * l.gain;\n");
     if key.premultiplied {
         s.push_str("    if (src_a > 0.0) { rgb = rgb / src_a; }\n");
     }
-    match key.output {
-        OutputMode::Signal => s.push_str("    return vec4<f32>(rgb, alpha);\n}\n"),
-        OutputMode::Linear => {
-            if key.passthrough {
-                s.push_str("    var lin = rgb;\n");
-            } else {
-                s.push_str("    var lin = vec3<f32>(linearize(rgb.r), linearize(rgb.g), linearize(rgb.b));\n");
-            }
-            if key.transfer == Transfer::Hlg && key.display {
-                s.push_str(
-                    r#"    // BT.2100 HLG OOTF (gamma 1.2 at 1000 cd/m^2, extended for other peaks).
+    if key.passthrough {
+        s.push_str("    var lin = rgb;\n");
+    } else {
+        s.push_str("    var lin = vec3<f32>(linearize(rgb.r), linearize(rgb.g), linearize(rgb.b));\n");
+    }
+    if key.transfer == Transfer::Hlg && key.display {
+        s.push_str(
+            r#"    // BT.2100 HLG OOTF (gamma 1.2 at 1000 cd/m^2, extended for other peaks).
     let gamma = 1.2 + 0.42 * log(l.hlg_lw / 1000.0) / log(10.0);
     let ys = dot(vec3<f32>(0.2627, 0.6780, 0.0593), lin);
     lin = lin * (l.hlg_lw * pow(max(ys, 1e-12), gamma - 1.0) / l.ref_white);
 "#,
-                );
-            }
-            // Into the target's primaries (identity when they are the same).
-            s.push_str(
-                "    lin = vec3<f32>(dot(l.prim[0].xyz, lin), dot(l.prim[1].xyz, lin), dot(l.prim[2].xyz, lin));\n",
-            );
-            if key.blend_space == BlendSpace::Signal && !key.passthrough {
-                s.push_str("    lin = vec3<f32>(encode(lin.r), encode(lin.g), encode(lin.b));\n");
-            }
-            match key.blend {
-                Blend::Over => s.push_str("    let a = alpha * l.opacity;\n    return vec4<f32>(lin * a, a);\n}\n"),
-                Blend::Replace => s.push_str("    return vec4<f32>(lin, alpha * l.opacity);\n}\n"),
-            }
-        }
+        );
     }
-    s
+    // Into the target's primaries (identity when they are the same).
+    s.push_str("    lin = vec3<f32>(dot(l.prim[0].xyz, lin), dot(l.prim[1].xyz, lin), dot(l.prim[2].xyz, lin));\n");
+    if key.blend_space == BlendSpace::Signal && !key.passthrough {
+        s.push_str("    lin = vec3<f32>(encode(lin.r), encode(lin.g), encode(lin.b));\n");
+    }
+    s.push_str("    let out = lin;\n");
 }
+
+/// The colour chain's functions, with the secondaries' when the layer has them.
+fn chain_fns(s: &mut String, key: &ShaderKey) {
+    s.push_str(&crate::colour::chain_wgsl(key.secondaries));
+    if key.secondaries {
+        s.push_str(&crate::secondary::wgsl(key.fx_key != 0 || key.fx_masks));
+    }
+}
+
+/// Where a pixel is in its picture (0..1), for the secondaries' windows: where the masks are.
+const SECONDARY_UV: &str = "    sec_uv = sp / vec2<f32>(l.plane_size[0].z, l.plane_size[0].w);\n";
 
 /// The HDR working signals' curves (light with reference white at 1.0 in, code values out).
 const HDR_SIGNAL_FNS: &str = r#"
@@ -1166,9 +1209,9 @@ fn mobius(lin: vec3<f32>) -> vec3<f32> {
 /// A camera's log as scene light.
 const CAMERA_LIGHT: &str = "    var lin = vec3<f32>(camera_light(rgb.r), camera_light(rgb.g), camera_light(rgb.b));\n";
 
-/// The fragment's end on the working-signal path: into the working signal (tone mapping HDR
-/// sources on SDR timelines), the colour chain, the dip gain, out to the blend space, blended.
-fn working_body(s: &mut String, key: &ShaderKey) {
+/// [`layer_out`] on the working-signal path: into the working signal (tone mapping HDR sources on
+/// SDR timelines), the colour chain, the dip gain, out to the blend space.
+fn working_out(s: &mut String, key: &ShaderKey) {
     if key.premultiplied {
         s.push_str("    if (src_a > 0.0) { rgb = rgb / src_a; }\n");
     }
@@ -1202,12 +1245,26 @@ fn working_body(s: &mut String, key: &ShaderKey) {
             let top = if key.colour { format!("hdr_primaries({top}, l.tm.w)") } else { top.into() };
             s.push_str(&format!("    lin = camera_display(lin, {top});\n"));
         }
+        if key.secondaries {
+            s.push_str(SECONDARY_UV);
+        }
         if key.colour {
             s.push_str(
                 r#"    lin = hdr_wheels(lin);
     if (hflag(1024u)) {
         let e = pow(max(lin, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4));
         lin = pow(max(colour_chain(e, 0.0), vec3<f32>(0.0)), vec3<f32>(2.4));
+    }
+"#,
+            );
+        }
+        if key.secondaries {
+            // Colours outside Rec. 709 are below zero in its light: they stay so.
+            s.push_str(
+                r#"    let uncorrected = lin;
+    if (!hflag(1024u)) {
+        let e = colour_chain(sign(lin) * pow(abs(lin), vec3<f32>(1.0 / 2.4)), 0.0);
+        if (sec_left < 1.0) { lin = sign(e) * pow(abs(e), vec3<f32>(2.4)); }
     }
 "#,
             );
@@ -1219,17 +1276,30 @@ fn working_body(s: &mut String, key: &ShaderKey) {
         }
         let same_curve =
             matches!((key.signal, key.transfer), (SignalCurve::Hlg, Transfer::Hlg) | (SignalCurve::Pq, Transfer::Pq));
-        if key.signal == SignalCurve::Hlg && !hdr_source {
-            s.push_str("    var w = encode_hlg_sdr(lin);\n");
-        } else if same_curve && !key.colour && (key.signal == SignalCurve::Hlg || key.target_primaries) {
+        let encoded = |v: &str| match key.signal == SignalCurve::Hlg && !hdr_source {
+            true => format!("encode_hlg_sdr({v})"),
+            false => format!("vec3<f32>(encode_w({v}.r), encode_w({v}.g), encode_w({v}.b))"),
+        };
+        if same_curve && !key.colour && (key.signal == SignalCurve::Hlg || key.target_primaries) {
             // HLG into HLG, PQ in the programme's primaries into PQ (a nested sequence's frame):
             // the code values as they are.
             s.push_str("    var w = rgb;\n");
         } else {
-            s.push_str("    var w = vec3<f32>(encode_w(lin.r), encode_w(lin.g), encode_w(lin.b));\n");
+            let _ = writeln!(s, "    var w = {};", encoded("lin"));
         }
-        s.push_str("    w = w * l.gain;\n    let out = w;\n");
-        blend_out(s, key);
+        s.push_str("    w = w * l.gain;\n");
+        if key.secondaries && !key.graded {
+            // (What this way cuts and the plain one keeps, as values under black, goes as the
+            // selection comes: no step in a soft edge.)
+            let _ = write!(
+                s,
+                r#"    let cut = vec3<f32>(dot(l.prim2[0].xyz, uncorrected), dot(l.prim2[1].xyz, uncorrected), dot(l.prim2[2].xyz, uncorrected));
+    w = select(w + (plain - {} * l.gain) * sec_left, plain, sec_left == 1.0);
+"#,
+                encoded("cut")
+            );
+        }
+        s.push_str("    let out = w;\n");
         return;
     }
     if key.tone_map {
@@ -1270,6 +1340,9 @@ fn working_body(s: &mut String, key: &ShaderKey) {
         );
     }
     if key.colour {
+        if key.secondaries {
+            s.push_str(SECONDARY_UV);
+        }
         s.push_str("    w = colour_chain(w, l.tm.w);\n");
     }
     s.push_str("    w = w * l.gain;\n");
@@ -1278,7 +1351,6 @@ fn working_body(s: &mut String, key: &ShaderKey) {
     } else {
         s.push_str("    let out = vec3<f32>(decode_w(w.r), decode_w(w.g), decode_w(w.b));\n");
     }
-    blend_out(s, key);
 }
 
 /// The end of the working path: a blend mode against the backdrop, or over / replace.
@@ -1305,14 +1377,17 @@ fn blend_out(s: &mut String, key: &ShaderKey) {
 
 /// The adjustment pass: the backdrop's straight colour into the working signal, the chain, back,
 /// mixed by the opacity, premultiplied again.
-fn adjust_shader(space: BlendSpace, display: bool, windowed: bool) -> String {
+fn adjust_shader(space: BlendSpace, display: bool, windowed: bool, secondaries: bool, graded: bool) -> String {
     let mut s = String::from(TRANSFER_FNS);
     s.push_str(if display {
         "fn encode_w(l: f32) -> f32 { return sgn(l) * pow(abs(l), 1.0 / 2.4); }\nfn decode_w(e: f32) -> f32 { return sgn(e) * pow(abs(e), 2.4); }\n"
     } else {
         "fn encode_w(l: f32) -> f32 { let a = abs(l); if (a < 0.018) { return l * 4.5; } return sgn(l) * (1.099 * pow(a, 0.45) - 0.099); }\nfn decode_w(e: f32) -> f32 { return sgn(e) * bt709_inverse_oetf(abs(e)); }\n"
     });
-    s.push_str(&crate::colour::chain_wgsl());
+    s.push_str(&crate::colour::chain_wgsl(secondaries));
+    if secondaries {
+        s.push_str(&crate::secondary::wgsl(windowed));
+    }
     let (to_w, from_w) = if space == BlendSpace::Signal {
         ("straight", "g")
     } else {
@@ -1340,6 +1415,13 @@ fn adjust_shader(space: BlendSpace, display: bool, windowed: bool) -> String {
     } else {
         "    let win = 1.0;\n"
     };
+    let at = match (secondaries, windowed) {
+        (true, true) => "    sec_uv = uv;\n",
+        (true, false) => "    sec_uv = pos.xy / adj.frame.xy;\n",
+        _ => "",
+    };
+    // Where no correction selects anything there is nothing to draw.
+    let untouched = if secondaries && !graded { "    if (sec_left == 1.0) { return bd; }\n" } else { "" };
     let _ = write!(
         s,
         r#"
@@ -1356,8 +1438,8 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{
     let bd = textureLoad(backdrop, vec2<i32>(pos.xy), 0);
     if (bd.a <= 0.0) {{ return bd; }}
     let straight = bd.rgb / bd.a;
-{window}    let g = colour_chain({to_w}, adj.v.y);
-    let out = {from_w};
+{window}{at}    let g = colour_chain({to_w}, adj.v.y);
+{untouched}    let out = {from_w};
     return vec4<f32>((straight + (out - straight) * (adj.v.x * win)) * bd.a, bd.a);
 }}
 "#
@@ -1387,8 +1469,8 @@ pub struct Compositor {
     backdrop_layout: wgpu::BindGroupLayout,
     /// A copy of the target under a blend-mode layer, and its bind group.
     backdrop: Option<(wgpu::Texture, wgpu::BindGroup)>,
-    /// Adjustment passes by (blend space, display-referred, windowed).
-    adjust: HashMap<(BlendSpace, bool, bool), wgpu::RenderPipeline>,
+    /// Adjustment passes by (blend space, display-referred, windowed, with secondaries, graded besides).
+    adjust: HashMap<(BlendSpace, bool, bool, bool, bool), wgpu::RenderPipeline>,
     adjust_layout: wgpu::PipelineLayout,
     adjust_uniform_layout: wgpu::BindGroupLayout,
     empty_bind: wgpu::BindGroup,
@@ -1627,7 +1709,7 @@ impl Compositor {
             for layer in layers {
                 let key = ShaderKey::of(layer, &settings)?;
                 colour_binds.push(match &layer.colour {
-                    Some(c) if key.colour => Some(self.colour.bind(gpu, &c.chain)?),
+                    Some(c) if key.colour => Some(self.colour.bind(gpu, c, picture_aspect(layer.frame))?),
                     _ => None,
                 });
                 keys.push(key);
@@ -1808,13 +1890,21 @@ impl Compositor {
         }
         let (w, h) = (target.width(), target.height());
         let settings = self.settings;
-        let key = (settings.blend_space, settings.linearize == Linearize::Display, window.is_some());
+        let display = settings.linearize == Linearize::Display;
+        let key = (
+            settings.blend_space,
+            display,
+            window.is_some(),
+            colour.secondaries.is_some(),
+            !colour.chain.is_identity(),
+        );
+        let frame = window.map_or((w, h), |win| (win.frame.0.max(1), win.frame.1.max(1)));
         let scopes = crate::convert::Scopes::push(gpu);
         let result = (|| {
-            let bind = self.colour.bind(gpu, &colour.chain)?;
+            let bind = self.colour.bind(gpu, colour, frame.0 as f64 / frame.1 as f64)?;
             self.ensure_backdrop(gpu, w, h);
             if !self.adjust.contains_key(&key) {
-                let source = adjust_shader(key.0, key.1, key.2);
+                let source = adjust_shader(key.0, key.1, key.2, key.3, key.4);
                 let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("adjust"),
                     source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -1857,8 +1947,8 @@ impl Compositor {
                 let t = &win.to_frame;
                 p.t0 = [t.a as f32, t.b as f32, t.c as f32, 0.0];
                 p.t1 = [t.d as f32, t.e as f32, t.f as f32, 0.0];
-                p.frame = [win.frame.0.max(1) as f32, win.frame.1.max(1) as f32, 0.0, 0.0];
-                p.fx.masks(&win.masks, win.frame.0.max(1) as f64 / win.frame.1.max(1) as f64);
+                p.frame = [frame.0 as f32, frame.1 as f32, 0.0, 0.0];
+                p.fx.masks(&win.masks, frame.0 as f64 / frame.1 as f64);
                 if let Some([l, r, t, b, f]) = win.crop {
                     p.fx.head[2] = 4.0;
                     p.fx.head[3] = f as f32;

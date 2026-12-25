@@ -49,7 +49,7 @@ impl Attributes {
             "x" | "y" | "scale" | "rotation" => self.motion,
             "opacity" => self.opacity,
             "volume" | "pan" => self.sound,
-            n if PRIMARY_COLOR_KEYS.contains(&n) => self.colour,
+            n if PRIMARY_COLOR_KEYS.contains(&n) || n.starts_with(crate::secondary::PREFIX) => self.colour,
             n => self.effects && (n.starts_with("crop.") || n.starts_with("mask.")),
         }
     }
