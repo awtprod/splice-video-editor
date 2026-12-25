@@ -221,7 +221,26 @@ impl Measure {
             usual[i] * known.iter().min_by_key(|(k, _)| k.abs_diff(i)).map_or(1.0, |(_, v)| *v)
         });
         let of = |which: usize| {
-            let each: Vec<_> = self.frames.iter().filter_map(|f| strength(&f[which], &levels)).collect();
+            let look = |f: &[Vec<Window>; 2]| {
+                let (noise, sure) = strength(&f[which], &levels)?;
+                if which == 0 {
+                    return Some((noise, sure));
+                }
+                // The colours' noise goes with the light of red and of blue, not only with the
+                // brightness (a log curve lifts it far where one of them is dark), and the quietest
+                // windows are where it is least. So all are asked that hold nothing else: as fine as
+                // noise is, and as strong in the difference from the next frame.
+                let fine = 1.6 * noise.grain * noise.grain;
+                let alone = |w: &&Window| {
+                    w.here[1] < fine * w.here[0] && w.next.is_some_and(|n| (0.6..1.6).contains(&(n[0] / w.here[0])))
+                };
+                let of: Vec<Window> = f[1].iter().filter(alone).copied().collect();
+                let level = at(&energies(&of, &levels, &|w| Some(w.here[0])), 0.5);
+                let level =
+                    if 4 * of.len() > f[1].len() { level.clamp(noise.level, 2.5 * noise.level) } else { noise.level };
+                Some((Noise { level, ..noise }, sure))
+            };
+            let each: Vec<_> = self.frames.iter().filter_map(look).collect();
             let level = middle(each.iter().map(|n| n.0.level).collect())?;
             let grain = middle(each.iter().map(|n| n.0.grain).collect())?;
             Some((Noise { level, grain }, 2 * each.iter().filter(|n| n.1).count() > each.len()))
