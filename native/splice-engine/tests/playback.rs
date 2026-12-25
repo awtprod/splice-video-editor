@@ -186,9 +186,12 @@ fn a_late_picture_keeps_the_one_before_and_is_not_remembered_as_the_one_due() {
         session.wait = std::time::Duration::from_secs(20);
         // The rate a slot is measured at: slow enough that a good picture is always in time.
         session.set_rate(0.01);
+        let handed_out = |e: &Engine| e.decoding_stats().1.opens + e.decoding_stats().1.reuses;
         for f in 0..12 {
+            let before = handed_out(&e);
             let r = session.render(&mut e, &gpu, p, p.frame_rate.frames(f), &target);
             if f == 6 {
+                assert_eq!(handed_out(&e), before, "{name}: the drawing took a decoder to try it once more");
                 assert!(r.is_err_and(|e| e.to_string().contains("late.mov")), "{name}: 6 cannot be read");
                 continue;
             }
@@ -750,14 +753,14 @@ fn a_cut_to_the_same_frame_does_not_keep_a_late_picture() {
     let Some(gpu) = common::gpu() else { return };
     let dir = tm::scratch("play-same-cut");
     let file = numbered(&dir, "n.mov", &["-c:v", "ffv1", "-g", "12", "-pix_fmt", "yuv444p"], 4.0);
-    let clip = |id: &str, start: i64, at: i64| {
-        json!({"id": id, "mediaId": "m", "type": "video", "track": 1, "start": start as f64 / 24.0, "duration": 1.5,
+    let clip = |id: &str, start: i64, long: f64, at: i64| {
+        json!({"id": id, "mediaId": "m", "type": "video", "track": 1, "start": start as f64 / 24.0, "duration": long,
             "in": at as f64 / 24.0})
     };
-    // The second begins at 34, which is due in the first two frames before the cut.
+    // The second begins at 8, which is due two frames before the cut.
     let p = project(json!({"name": "cut", "width": 256, "height": 128, "fps": 24,
         "media": [{"id": "m", "name": "m", "src": s(&file), "type": "video", "duration": 4}],
-        "clips": [clip("a", 0, 0), clip("b", 36, 34)]}));
+        "clips": [clip("a", 0, 10.0 / 24.0, 0), clip("b", 10, 1.0, 8)]}));
     let target = Compositor::target(&gpu, 256, 128).unwrap();
     let mut e = Engine::new(&gpu, EngineOptions::default());
     let mut session = PlaybackSession::new(SequenceId::Main, 1.0);
@@ -765,17 +768,18 @@ fn a_cut_to_the_same_frame_does_not_keep_a_late_picture() {
     // (None is prepared for the second.)
     session.lookahead = splice_model::Time::from_ratio(1, 24).unwrap();
     session.wait = std::time::Duration::ZERO;
+    session.depth = 2;
     session.render(&mut e, &gpu, &p, p.frame_rate.frames(0), &target).unwrap();
-    // Further on than is decoded ahead: 34 is due and late.
-    let r = session.render(&mut e, &gpu, &p, p.frame_rate.frames(34), &target).unwrap();
-    assert!(r.sources[0].2 < 34, "{:?}", r.sources);
-    let r = session.render(&mut e, &gpu, &p, p.frame_rate.frames(36), &target).unwrap();
-    assert_eq!(r.sources[0].2, 34);
+    // Further on than is decoded ahead: 8 is due and late.
+    let r = session.render(&mut e, &gpu, &p, p.frame_rate.frames(8), &target).unwrap();
+    assert!(r.sources[0].2 < 8, "{:?}", r.sources);
+    let r = session.render(&mut e, &gpu, &p, p.frame_rate.frames(10), &target).unwrap();
+    assert_eq!(r.sources[0].2, 8);
     // A second later on the clock and in the file, in another clip: what is decoded on the way
     // there is of neither.
     let p = project(json!({"name": "cut", "width": 256, "height": 128, "fps": 24,
         "media": [{"id": "m", "name": "m", "src": s(&file), "type": "video", "duration": 4}],
-        "clips": [clip("a", 0, 0), clip("b", 40, 40)]}));
+        "clips": [clip("a", 0, 1.5, 0), clip("b", 40, 1.0, 40)]}));
     let mut session = PlaybackSession::new(SequenceId::Main, 1.0);
     (session.hold_late, session.wait) = (true, std::time::Duration::ZERO);
     session.lookahead = splice_model::Time::from_ratio(1, 24).unwrap();

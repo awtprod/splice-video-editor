@@ -771,6 +771,30 @@ fn a_picture_that_cannot_be_decoded_is_told_at_its_place() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What the decoder found out for a request that was replaced meanwhile is still known: on a disk
+/// that takes long to fail nobody waits for the answer.
+#[test]
+fn a_failure_is_known_though_nobody_waits_for_it_any_more() {
+    let dir = tm::scratch("ra-obsolete");
+    let Some(file) = damaged(&dir, "d.mp4", 50, 175) else { return };
+    let d = VideoDecoder::open(&file, &VideoOptions::default()).unwrap();
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let gated = Gated { d, gate: std::sync::Mutex::new(Some((entered_tx, release_rx))), after: 0 };
+    let ra = ReadAhead::new(gated, SourceId::for_path(&file).unwrap(), FrameCache::new(1 << 20), 2).unwrap();
+    ra.play(100, Direction::Forward, 1);
+    entered.recv_timeout(WAIT).unwrap();
+    ra.pause();
+    release.send(()).unwrap();
+    let t = std::time::Instant::now();
+    while ra.failing().is_none() {
+        assert!(t.elapsed() < WAIT, "nobody is told");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(ra);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Among good pictures one that failed is known from the decoder's own word: the group of pictures
 /// is not decoded once more to make sure.
 #[test]
