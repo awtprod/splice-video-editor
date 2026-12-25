@@ -2,7 +2,7 @@
 //! strength that is best for each film. Not run by default (`-- --ignored --nocapture`).
 //!
 //! `SPLICE_FILMS`: a folder of more films, `name.clean.mkv` with `name.low.mkv`, `name.mid.mkv` and
-//! `name.high.mkv`, 640 x 360 (what the brief calls public test sequences are not in this repository).
+//! `name.high.mkv`, 640 x 360 (public test sequences, say; none are in this repository).
 //! `SPLICE_FILMS_OUT`: where pictures to look at go.
 
 use std::path::{Path, PathBuf};
