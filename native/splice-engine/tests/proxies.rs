@@ -160,7 +160,17 @@ fn a_proxy_has_the_originals_colour_whatever_the_project_says() {
     let dir = tm::scratch("proxy-said");
     let target = Compositor::target(&gpu, 256, 128).unwrap();
     // The items' colour fields, as projects of the reference application have them.
-    let said = [json!({}), json!({"colorMatrix": "bt601"}), json!({"colorMatrixOverride": "bt601"})];
+    // The items' input colour, too (read by versions of the engine that know it).
+    let input = |space: &str, full: bool| json!({"inputColor": {"space": space, "fullRange": full}});
+    let said = [
+        json!({}),
+        json!({"colorMatrix": "bt601"}),
+        json!({"colorMatrixOverride": "bt601"}),
+        input("sony-slog3-cine", false),
+        input("sony-slog3-cine", true),
+        input("hlg", false),
+        input("rec709", true),
+    ];
     let limited = ["-c:v", "libx264", "-qp", "0", "-pix_fmt", "yuv420p"];
     let full = ["-c:v", "libx264", "-qp", "0", "-pix_fmt", "yuvj420p"];
     for (name, codec, tags) in [
