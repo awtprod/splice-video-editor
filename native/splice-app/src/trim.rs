@@ -229,9 +229,8 @@ impl SpliceApp {
             let name = |c: &Option<Clip>| {
                 c.as_ref()
                     .map(|c| {
-                        c.title
-                            .clone()
-                            .filter(|t| !t.is_empty())
+                        crate::roll_ui::short_name(c)
+                            .map(str::to_owned)
                             .or_else(|| p.media_of(c).map(|m| m.name.clone()))
                             .unwrap_or_default()
                     })

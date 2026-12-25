@@ -24,6 +24,14 @@ use crate::validate::text_length;
 pub const TITLE_SECONDS: f64 = 4.0;
 /// The longest title text, in UTF-16 units (the reference's `maxlength`).
 pub const TITLE_TEXT_LIMIT: usize = 500;
+/// The longest text of a title that rolls or crawls, in bytes.
+pub const ROLL_TEXT_LIMIT: usize = 64 << 10;
+/// Its most lines.
+pub const ROLL_LINES: usize = 2000;
+/// How a title moves, as stored (`motion`): not at all, up, or to the left or right.
+pub const MOTIONS: [&str; 4] = ["none", "roll", "crawlLeft", "crawlRight"];
+/// What a heading in a roll begins with.
+pub const ROLL_HEADING: &str = "# ";
 /// The typefaces every copy of Splice has (they come with it), the default first.
 pub const TITLE_FONTS: [&str; 2] = ["DM Sans", "IBM Plex Mono"];
 /// The alignments, as stored.
@@ -100,7 +108,7 @@ pub enum Rule {
 ///
 /// Sizes and distances are percent of the frame height, so a title keeps its look in a sequence
 /// of another size; the outline is the reference's (180ths of it).
-pub const STYLE: [(&str, Rule, &str); 23] = [
+pub const STYLE: [(&str, Rule, &str); 31] = [
     ("fontFamily", Rule::Family, "a typeface"),
     ("fontWeight", Rule::Number(1.0, 1000.0, Some(400.0)), "a weight"),
     ("fontStyle", Rule::Choice(&["normal", "italic"]), "a slant"),
@@ -126,7 +134,62 @@ pub const STYLE: [(&str, Rule, &str); 23] = [
     ("boxOpacity", Rule::Number(0.0, 100.0, Some(60.0)), "a box opacity"),
     ("boxPadding", Rule::Number(0.0, 20.0, Some(2.0)), "a box padding"),
     ("boxRadius", Rule::Number(0.0, 20.0, Some(0.0)), "a corner radius"),
+    // A credit roll or a crawl, over the clip's length: from off the frame to off it unless it
+    // starts or ends on the frame.
+    ("motion", Rule::Choice(&MOTIONS), "a roll or crawl"),
+    ("motionStart", Rule::Flag(false), "a start on the frame"),
+    ("motionEnd", Rule::Flag(false), "an end on the frame"),
+    // Seconds: at rest at the end, and to get up to speed or come to rest on the frame.
+    ("motionHold", Rule::Number(0.0, 600.0, Some(0.0)), "a hold"),
+    ("motionEase", Rule::Number(0.0, 60.0, Some(0.0)), "an ease"),
+    // A roll's two columns: the gap between them, percent of the frame width.
+    ("motionGap", Rule::Number(0.0, 50.0, Some(4.0)), "a column gap"),
+    // Its headings (a line that begins with "# "): percent of the type size, and their weight.
+    ("motionHeadSize", Rule::Number(25.0, 400.0, Some(130.0)), "a heading size"),
+    ("motionHeadWeight", Rule::Number(1.0, 1000.0, Some(700.0)), "a heading weight"),
 ];
+
+/// Whether a key says how a title moves and not how it looks: a look put on it leaves them.
+pub fn is_motion(key: &str) -> bool {
+    key.starts_with("motion")
+}
+
+/// Why a text cannot be a title's that moves (`moves`) or stands still.
+fn check_text(text: &str, moves: bool) -> Result<()> {
+    if !moves && text_length(text) > TITLE_TEXT_LIMIT {
+        return fail(Code::InvalidArgument, format!("A title has at most {TITLE_TEXT_LIMIT} characters."));
+    }
+    if moves && (text.len() > ROLL_TEXT_LIMIT || text.split('\n').count() > ROLL_LINES) {
+        let kib = ROLL_TEXT_LIMIT >> 10;
+        return fail(
+            Code::InvalidArgument,
+            format!("A roll or crawl has at most {ROLL_LINES} lines and {kib} KB of text."),
+        );
+    }
+    Ok(())
+}
+
+/// The first line of a title that has any text, without a heading's mark: what stands for the
+/// whole of it where there is one line.
+pub fn first_line<'a>(text: &'a str, style: StyleOf<'_>) -> Option<&'a str> {
+    let line = text.lines().find(|l| !l.trim().is_empty())?.trim();
+    Some(line.strip_prefix(ROLL_HEADING).filter(|_| style.choice("motion") == "roll").unwrap_or(line))
+}
+
+/// What reports call a title that rolls or crawls, which can be hours of credits (`None`: it
+/// stands still, and they name it by its text as the reference does).
+pub fn roll_name(text: &str, style: Option<&Value>) -> Option<String> {
+    const NAME: usize = 60;
+    let style = StyleOf(style.and_then(Value::as_object));
+    if style.choice("motion") == MOTIONS[0] {
+        return None;
+    }
+    let line = first_line(text, style).unwrap_or("").replace('\t', " ");
+    Some(match line.char_indices().nth(NAME) {
+        Some((at, _)) => format!("{}…", line[..at].trim_end()),
+        None => line,
+    })
+}
 
 /// What a key holds (`None`: not one Splice draws).
 pub fn rule(key: &str) -> Option<Rule> {
@@ -236,7 +299,8 @@ pub fn left_out(style: &Map<String, Value>, carried: &[&str]) -> Vec<&'static st
             Rule::Family => of.family() != TITLE_FONTS[0],
         };
         let part = |of_: &str| key.starts_with(of_) && key != of_;
-        let idle = (part("shadow") && !of.flag("shadow"))
+        let idle = part("motion")
+            || (part("shadow") && !of.flag("shadow"))
             || (part("box") && !of.flag("box"))
             || (key == "strokeColor" && of.number("strokeWidth") == 0.0);
         if shown && !idle && !carried.contains(&key) && !out.contains(&what) {
@@ -249,7 +313,8 @@ pub fn left_out(style: &Map<String, Value>, carried: &[&str]) -> Vec<&'static st
 /// A change to a title's fields (`None`: unchanged).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TitlePatch {
-    /// The text (several lines; at most [`TITLE_TEXT_LIMIT`] characters).
+    /// The text (several lines; at most [`TITLE_TEXT_LIMIT`] characters, or [`ROLL_TEXT_LIMIT`]
+    /// bytes and [`ROLL_LINES`] lines when it moves).
     pub text: Option<String>,
     /// `fontFamily`.
     pub font: Option<String>,
@@ -282,7 +347,8 @@ impl TitlePatch {
 
     /// A whole look: `style`'s good values, and nothing of the look before it.
     pub fn look(style: &Map<String, Value>) -> TitlePatch {
-        let more = STYLE.iter().filter_map(|(k, ..)| style.get(*k).map(|v| (*k, v.clone())));
+        let more = STYLE.iter().filter(|(k, ..)| !is_motion(k));
+        let more = more.filter_map(|(k, ..)| style.get(*k).map(|v| (*k, v.clone())));
         let more = more.filter(|(k, v)| check_value(k, v).is_ok()).collect();
         TitlePatch { more, replace: true, ..Default::default() }
     }
@@ -321,12 +387,14 @@ pub fn set_title(p: &ValidProject, id: &str, patch: &TitlePatch, ctx: Ctx) -> Ou
     if p.track_locked(&clip.kind, clip.track) {
         return fail(Code::TrackLocked, "Unlock the title track before editing.");
     }
-    if patch.text.as_ref().is_some_and(|t| text_length(t) > TITLE_TEXT_LIMIT) {
-        return fail(Code::InvalidArgument, format!("A title has at most {TITLE_TEXT_LIMIT} characters."));
-    }
     let values = patch.values();
     for (k, v) in &values {
         check_value(k, v)?;
+    }
+    let moved = values.iter().rev().find(|(k, _)| *k == "motion").and_then(|(_, v)| v.as_str());
+    let moves = moved.unwrap_or(StyleOf::clip(clip).choice("motion")) != MOTIONS[0];
+    if patch.text.is_some() || moved.is_some() {
+        check_text(patch.text.as_deref().or(clip.title.as_deref()).unwrap_or(""), moves)?;
     }
     ensure_unblocked(&ctx)?;
     let mut next = p.to_project();
@@ -339,8 +407,8 @@ pub fn set_title(p: &ValidProject, id: &str, patch: &TitlePatch, ctx: Ctx) -> Ou
         let mut style: Map<String, Value> =
             c.title_style.as_ref().and_then(|v| v.as_object()).cloned().unwrap_or_default();
         if patch.replace {
-            // (Keys Splice does not draw, another program's, stay.)
-            style.retain(|k, _| rule(k).is_none());
+            // (Keys Splice does not draw, another program's, stay, and how it moves.)
+            style.retain(|k, _| rule(k).is_none() || is_motion(k));
         }
         style.extend(values.into_iter().map(|(k, v)| (k.to_string(), v)));
         if !style.is_empty() || patch.replace {

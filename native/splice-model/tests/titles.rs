@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 use splice_model::edit::attributes::{Attributes, paste_attributes};
 use splice_model::edit::clipboard::copy_clips;
 use splice_model::edit::ops::Ctx;
-use splice_model::edit::titles::{STYLE, StyleOf, TitlePatch, clean_style, left_out, set_title};
+use splice_model::edit::titles::{STYLE, StyleOf, TitlePatch, clean_style, left_out, roll_name, set_title};
 use splice_model::migrate::open_any;
 use splice_model::{ClipId, Project, Time, ValidProject};
 
@@ -134,4 +134,45 @@ fn what_a_file_leaves_out_is_named_once_and_only_when_it_shows() {
     let off = map(json!({"shadow": false, "shadowBlur": 3, "fontWeight": 400.0, "color": "#FFFFFF"}));
     assert_eq!(left_out(&off, &[]), ["a shadow"]);
     assert!(left_out(&Map::new(), &[]).is_empty());
+}
+
+#[test]
+fn a_title_that_moves_has_room_for_a_whole_roll_and_one_that_stands_has_not() {
+    let p = project(&[json!({"motion": "roll", "x": 40}), json!({"x": 10, "color": "#112233"})]);
+    let put = |p: &ValidProject, id: &str, patch: TitlePatch| set_title(p, id, &patch, CTX).map(|n| n.unwrap());
+    let text = |t: String| TitlePatch { text: Some(t), ..Default::default() };
+    // Two thousand lines, and 64 KB, of which a letter can be more than one byte.
+    let long = put(&p, "t0", text(vec!["a"; 2000].join("\n"))).unwrap();
+    assert!(put(&p, "t0", text(vec!["a"; 2001].join("\n"))).is_err());
+    assert!(put(&p, "t0", text("é".repeat(32 << 10))).is_ok());
+    assert!(put(&p, "t0", text("é".repeat((32 << 10) + 1))).is_err());
+    assert!(put(&p, "t1", text("a".repeat(501))).is_err());
+    // Both at once: what it is afterwards counts.
+    let roll = TitlePatch { text: Some("a".repeat(501)), ..TitlePatch::one("motion", "crawlLeft") };
+    assert!(put(&p, "t1", roll).is_ok());
+    assert!(put(&long, "t0", TitlePatch::one("motion", "none")).is_err(), "too long to stand still");
+    assert!(put(&long, "t0", TitlePatch::one("motion", "crawlRight")).is_ok());
+    // A look put on it, or another title's pasted, leaves it moving.
+    let look =
+        put(&long, "t0", TitlePatch::look(&map(json!({"fontSize": 5, "motion": "none", "motionHold": 3})))).unwrap();
+    assert_eq!(Value::Object(style(&look, "t0")), json!({"motion": "roll", "fontSize": 5}));
+    let ids = |i: &str| [ClipId::from(i)];
+    let what = Attributes { motion: true, title: true, ..Default::default() };
+    let pasted = paste_attributes(&long, &copy_clips(&long, &ids("t1"), false).unwrap(), &ids("t0"), what, CTX);
+    let pasted = pasted.unwrap().unwrap();
+    assert_eq!(Value::Object(style(&pasted, "t0")), json!({"motion": "roll", "x": 10, "color": "#112233"}));
+    // The formats that have no roll name it once, not its hold and its ease.
+    let full = map(json!({"motion": "roll", "motionStart": true, "motionHold": 2, "motionGap": 9}));
+    assert_eq!(left_out(&full, &[]), ["a roll or crawl"]);
+    assert!(left_out(&map(json!({"motionHold": 2})), &[]).is_empty());
+}
+
+#[test]
+fn a_roll_is_called_by_its_first_words() {
+    let of = |text: &str, motion: &str| roll_name(text, Some(&json!({"motion": motion})));
+    assert_eq!(of("\n \n# Cast\nRole\tName", "roll").as_deref(), Some("Cast"));
+    assert_eq!(of("# Cast", "crawlLeft").as_deref(), Some("# Cast"), "a crawl has no headings");
+    assert_eq!(of("Role\tName\nRole", "roll").as_deref(), Some("Role Name"));
+    assert_eq!(of(&"é".repeat(61), "roll"), Some("é".repeat(60) + "…"));
+    assert_eq!((of("", "roll").as_deref(), of("Cast", "none"), roll_name("Cast", None)), (Some(""), None, None));
 }

@@ -154,7 +154,7 @@ fn names(set: &ClipSet) -> String {
     let mut all: Vec<&str> = Vec::new();
     for c in &set.clips {
         let media = set.media.iter().find(|m| Some(&m.id) == c.media_id.as_ref());
-        if let Some(name) = media.map(|m| m.name.as_str()).or(c.title.as_deref())
+        if let Some(name) = media.map(|m| m.name.as_str()).or(crate::roll_ui::short_name(c))
             && !all.contains(&name)
         {
             all.push(name);

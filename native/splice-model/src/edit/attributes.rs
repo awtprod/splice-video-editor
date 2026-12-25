@@ -157,7 +157,8 @@ pub fn paste_attributes(p: &ValidProject, set: &ClipSet, to: &[ClipId], what: At
 /// Puts `from`'s look and anchor (either as chosen) on title `c`.
 fn paste_style(c: &mut Clip, from: &Clip, what: Attributes) {
     let anchor = |k: &str| matches!(k, "x" | "y");
-    let taken = |k: &str| if anchor(k) { what.motion } else { what.title };
+    // (A roll stays one: it has the text for it.)
+    let taken = |k: &str| !super::titles::is_motion(k) && if anchor(k) { what.motion } else { what.title };
     let style = |c: &Clip| c.title_style.as_ref().and_then(|s| s.as_object()).cloned().unwrap_or_default();
     let mut next = style(c);
     next.retain(|k, _| !taken(k));

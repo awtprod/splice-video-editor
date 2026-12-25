@@ -39,7 +39,7 @@ pub const SAFE_AREAS: &str = "Show title and action safe areas";
 const SHADOW: f64 = 3.0;
 
 /// A row of the style: its key, label, a number's step and suffix.
-type Field = (&'static str, &'static str, f64, &'static str);
+pub(crate) type Field = (&'static str, &'static str, f64, &'static str);
 
 const TYPE: [Field; 5] = [
     ("fontSize", "Size", 0.5, " %"),
@@ -80,14 +80,28 @@ impl SpliceApp {
             let l = ui.label("Text");
             let saved = clip.title.clone().unwrap_or_default();
             let mut text = self.inspector.title.text.clone().unwrap_or_else(|| saved.clone());
-            let r = ui
-                .add(
-                    egui::TextEdit::multiline(&mut Limited(&mut text, titles::TITLE_TEXT_LIMIT))
-                        .desired_rows(2)
-                        .desired_width(ui.available_width().clamp(80.0, 220.0)),
-                )
-                .labelled_by(l.id);
-            field_limit(ui.ctx(), r.id, titles::TITLE_TEXT_LIMIT);
+            let limit = crate::roll_ui::text_limit(style);
+            let id = ui.make_persistent_id("title-text-field");
+            let tabs = style.choice("motion") == "roll";
+            if style.choice("motion") != titles::MOTIONS[0] {
+                self.roll_keys(ui, id);
+            }
+            let r = ui.vertical(|ui| {
+                let area = egui::ScrollArea::vertical().id_salt("title-text").max_height(170.0);
+                let r = area.show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut Limited(&mut text, limit))
+                            .id(id)
+                            .lock_focus(tabs)
+                            .desired_rows(2)
+                            .desired_width(ui.available_width().clamp(80.0, 220.0)),
+                    )
+                });
+                self.title_text_file(ui, clip, style);
+                r.inner
+            });
+            let r = r.inner.labelled_by(l.id);
+            field_limit(ui.ctx(), r.id, limit);
             if r.changed() {
                 self.inspector.title.text = Some(text.clone());
             }
@@ -99,8 +113,16 @@ impl SpliceApp {
             }
             ui.end_row();
 
+            self.motion_rows(ui, clip, style, &mut patches);
             self.titles.fonts.rows(ui, style, &mut patches);
-            self.style_rows(ui, style, &TYPE, &mut patches);
+            // (A roll has no height of its own, a crawl no place across.)
+            let idle = match style.choice("motion") {
+                "none" => "",
+                "roll" => "y",
+                _ => "x",
+            };
+            let rows: Vec<Field> = TYPE.into_iter().filter(|f| f.0 != idle).collect();
+            self.style_rows(ui, style, &rows, &mut patches);
             let l = ui.label("Text alignment");
             let align = style.choice("align");
             let r = egui::ComboBox::from_id_salt("title-align").selected_text(align).show_ui(ui, |ui| {
@@ -131,7 +153,13 @@ impl SpliceApp {
     }
 
     /// Rows for numbers and colours of the style.
-    fn style_rows(&mut self, ui: &mut Ui, style: StyleOf<'_>, rows: &[Field], patches: &mut Vec<TitlePatch>) {
+    pub(crate) fn style_rows(
+        &mut self,
+        ui: &mut Ui,
+        style: StyleOf<'_>,
+        rows: &[Field],
+        patches: &mut Vec<TitlePatch>,
+    ) {
         let height = f64::from(self.doc.project().height.max(1));
         for &(key, label, step, suffix) in rows {
             let l = ui.label(label);
