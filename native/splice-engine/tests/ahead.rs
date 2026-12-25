@@ -55,7 +55,7 @@ fn everything(dir: &Path) -> (ValidProject, Vec<PathBuf>) {
     let grade = json!({"brightness": 120, "saturation": 80});
     let secondaries = json!({"brightness": 120, "secondaries": [corrected(json!({"exposure": 0.5}))]});
     let mask = json!([{"shape": "ellipse", "x": 50, "y": 50, "width": 50, "height": 50}]);
-    let inside = json!({"name": "n", "width": 320, "height": 180, "fps": 24, "media": [file("s", &sdr)],
+    let inside = json!({"name": "n", "width": 960, "height": 540, "fps": 24, "media": [file("s", &sdr)],
         "clips": [clip("i", "s", 1, 0.0, json!({"color": secondaries, "effects": {"blend": "screen"}}))]});
     let title = |id: &str, start: f64, more: Value| {
         let mut t = clip(id, "", 3, start, more);
