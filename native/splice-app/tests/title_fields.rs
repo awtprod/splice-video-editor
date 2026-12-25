@@ -201,6 +201,24 @@ fn the_captions_look_is_set_in_their_panel_and_seen_in_the_monitor() {
 }
 
 #[test]
+fn the_scopes_measure_the_picture_without_the_captions() {
+    let Some((mut h, id)) = titled("caption-scopes", Tab::Scopes) else { return };
+    // A black picture with a white caption over it.
+    let dark = TitlePatch { text: Some(".".into()), ..TitlePatch::one("color", "#000000") };
+    h.state_mut().run(Command::SetTitle(id, Box::new(dark))).unwrap();
+    settle(&mut h);
+    let before = h.state().scopes.updates;
+    h.state_mut().run(Command::AddCaption).unwrap();
+    settle(&mut h);
+    step_until(&mut h, "new scopes", |a| a.scopes.updates > before);
+    let layer = ClipId::from(splice_engine::captions::LAYER);
+    assert!(h.state().program.renderer.placement(&layer).is_some(), "it is on the monitor");
+    let d = h.state().scopes.data.clone().expect("measured");
+    let bright: u32 = d.histogram[3][d.levels as usize / 2..].iter().sum();
+    assert_eq!((bright, d.samples > 0), (0, true));
+}
+
+#[test]
 fn captions_are_burned_into_an_export_when_the_dialog_says_so() {
     let Some((mut h, _)) = titled("burn-captions", Tab::Captions) else { return };
     let dir = common::scratch("burn-captions-out");
