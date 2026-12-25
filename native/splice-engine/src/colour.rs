@@ -59,7 +59,8 @@ pub fn hdr_master_check(
     if l.content == crate::plan::Content::Adjustment {
         // A bypassed adjustment without an input LUT draws nothing: the reference exports the
         // picture below it (`_adjustment_layer` returns before its HDR refusal).
-        let active = l.colour.as_ref().is_some_and(|c| !(c.bypassed() && c.input.is_none()));
+        let active = l.colour.as_ref().is_some_and(|c| !(c.bypassed() && c.input.is_none()))
+            || seq.clip(&l.clip).is_some_and(|c| crate::secondary::works(c));
         if active {
             return Err(format!("Adjustment clips are graded in Rec. 709 SDR. {SDR}"));
         }
@@ -78,7 +79,7 @@ pub fn hdr_master_check(
         return Ok(());
     }
     let matrix = matrix_tagged && media.is_some_and(|m| m.color_matrix.is_some());
-    if (l.colour.is_some() && !(bypass && !input)) || matrix {
+    if (l.colour.is_some() && !(bypass && !input)) || crate::secondary::works(clip) || matrix {
         // (The reference does not get here with a title.)
         let what = if clip.kind == ClipKind::Title { "titles" } else { "SDR clips" };
         return Err(format!("Color grading of {what} in an HDR master is not supported. {SDR}"));
@@ -87,7 +88,7 @@ pub fn hdr_master_check(
 }
 
 /// The legacy saturation matrix's luma weights (`color_grade.LUMA`).
-const LUMA: [f64; 3] = [0.213, 0.715, 0.072];
+pub(crate) const LUMA: [f64; 3] = [0.213, 0.715, 0.072];
 /// Grade keyframe properties with their limits and defaults (`color_grade.ANIMATED`), in the
 /// order the reference looks for a segment's easing (`effects_engine.GRADE_KEYS`).
 pub const ANIMATED: [(&str, f64, f64, f64); 6] = [
@@ -423,7 +424,7 @@ pub fn grade_tables(c: &ClipColor) -> GradeTables {
     GradeTables { pre, matrix, post, hue_sat }
 }
 
-fn saturation_matrix(s: f64) -> [[f32; 3]; 3] {
+pub(crate) fn saturation_matrix(s: f64) -> [[f32; 3]; 3] {
     let mut m = [[0f32; 3]; 3];
     for (r, row) in m.iter_mut().enumerate() {
         for (c, v) in row.iter_mut().enumerate() {
@@ -457,7 +458,7 @@ pub fn render_lut(l: &ModelLut) -> rc::Lut {
 }
 
 /// Whether a clip's picture is graded at all (`render_movie._has_color_work`, with the input
-/// LUT of the media it reads through).
+/// LUT of the media it reads through); its secondary corrections are not the grade's.
 pub fn has_colour_work(clip: &Clip, input: bool) -> bool {
     let Some(c) = &clip.color else { return input || !key_times(clip).is_empty() };
     let legacy = [c.brightness, c.contrast, c.saturation].iter().any(|v| v.is_some_and(|v| v != 100.0))
@@ -503,9 +504,14 @@ fn value_at(points: &[Point], local: f64, base: f64) -> f64 {
     points[points.len() - 1].value
 }
 
+/// (They are planned by themselves, [`crate::secondary`]: the tables do not depend on them.)
+fn without_secondaries(c: ClipColor) -> ClipColor {
+    ClipColor { secondaries: None, ..c }
+}
+
 /// The clip's controls at a keyframe time (`color_grade.color_at`).
 pub fn colour_at(clip: &Clip, local: f64) -> ClipColor {
-    let mut c = clip.color.clone().unwrap_or_default();
+    let mut c = without_secondaries(clip.color.clone().unwrap_or_default());
     for (name, low, high, base) in ANIMATED {
         let p = ordered(clip, name);
         if p.is_empty() {
@@ -553,7 +559,7 @@ pub fn plan(clip: &Arc<Clip>, media: &[&Media], local: f64) -> Option<ColourPlan
     if !has_colour_work(clip, input.is_some()) {
         return None;
     }
-    let own = clip.color.clone().unwrap_or_default();
+    let own = without_secondaries(clip.color.clone().unwrap_or_default());
     if bypassed(&own) {
         return Some(ColourPlan { clip: clip.clone(), a: own, b: None, input });
     }
@@ -648,7 +654,7 @@ fn light_pair(p: &ColourPlan) -> (Option<HdrPrimaries>, Option<HdrPrimaries>) {
 }
 
 /// The wheels for an HDR program (`None`: neutral).
-fn hdr_wheels(g: Option<&Grade>) -> Option<HdrWheels> {
+pub(crate) fn hdr_wheels(g: Option<&Grade>) -> Option<HdrWheels> {
     if WHEELS.iter().all(|(name, d)| wheel(g, name).iter().all(|v| v == d)) {
         return None;
     }

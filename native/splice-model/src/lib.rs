@@ -26,6 +26,7 @@ mod luts;
 pub mod migrate;
 pub mod paths;
 pub mod schema;
+pub mod secondary;
 pub mod time;
 pub mod timecode;
 pub mod valid;

@@ -35,6 +35,11 @@ pub enum Icon {
     NextKey,
     /// Animate a property (the stopwatch).
     Animate,
+    /// Earlier and later in a list.
+    Up,
+    Down,
+    Duplicate,
+    Remove,
 }
 
 fn tri(p: &Painter, a: Pos2, b: Pos2, c: Pos2, color: Color32) {
@@ -62,6 +67,21 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
         Icon::Reverse => {
             left(c.x + s * 0.5);
             left(c.x - s * 0.7);
+        }
+        Icon::Up | Icon::Down => {
+            let y = if icon == Icon::Up { -s * 0.7 } else { s * 0.7 };
+            tri(p, c + vec2(-s * 0.9, -y), c + vec2(s * 0.9, -y), c + vec2(0.0, y), color);
+        }
+        Icon::Duplicate => {
+            for d in [-0.35, 0.35] {
+                let r = Rect::from_center_size(c + vec2(s * d, s * d), vec2(s * 1.4, s * 1.4));
+                p.rect_stroke(r, 1.0, line, egui::StrokeKind::Middle);
+            }
+        }
+        Icon::Remove => {
+            let d = s * 0.8;
+            p.line_segment([c + vec2(-d, -d), c + vec2(d, d)], line);
+            p.line_segment([c + vec2(-d, d), c + vec2(d, -d)], line);
         }
         Icon::StepForward => {
             right(c.x - s * 0.2);
@@ -190,7 +210,7 @@ pub fn button(ui: &mut Ui, icon: Icon, tip: &str, active: bool) -> Response {
     let (r, resp) = ui.allocate_exact_size(vec2(26.0, 22.0), Sense::click());
     let resp = resp.on_hover_text(tip);
     let tip = tip.to_string();
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &tip));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, resp.enabled(), &tip));
     let hovered = resp.hovered();
     let fill = if active {
         theme::ACCENT_DARK
