@@ -387,7 +387,10 @@ pub struct SpliceApp {
     pub safe_areas: bool,
     pub titles: crate::title_drag::TitlesView,
     /// Whether a text field had the keyboard when the last frame ended.
-    was_typing: bool,
+    pub(crate) was_typing: bool,
+    /// What saves, opens or closes the project, asked for while something is typed: done once the
+    /// fields have been left and what was typed in them is taken.
+    after_typing: Vec<Command>,
     /// Where the source picture was drawn last frame.
     pub source_rect: Option<egui::Rect>,
     /// Saves, autosaves and folder listings running off the interface thread.
@@ -555,6 +558,7 @@ impl SpliceApp {
             safe_areas: false,
             titles: Default::default(),
             was_typing: false,
+            after_typing: Vec::new(),
             source_rect: None,
             background: Default::default(),
             generation: 0,
@@ -1397,6 +1401,7 @@ impl SpliceApp {
         self.drops_frame(&ctx);
         phases.mark("panels");
         self.show_dialog(&ctx);
+        self.leave_fields(&ctx);
         self.run_pending();
         self.announce_copy(&ctx);
         phases.mark("dialogs");
@@ -1490,7 +1495,11 @@ impl SpliceApp {
 
     fn handle_close(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
-            if self.doc.dirty() {
+            if ctx.egui_wants_keyboard_input() || self.marker_typed().is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.after_typing.push(Command::Quit);
+                ctx.request_repaint();
+            } else if self.doc.dirty() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.dialog = Some(Dialog::Unsaved(crate::dialogs::Then::Quit));
             } else if self.queue_holds_quit() {
@@ -1583,11 +1592,31 @@ impl SpliceApp {
             } else {
                 None
             };
-            self.pending.push(match others {
+            let command = match others {
                 Some(others) => Command::Paste(action, others),
                 None => Command::Action(action),
-            });
+            };
+            if anywhere && (typing || self.markers.editing.is_some()) {
+                self.after_typing.push(command);
+            } else {
+                self.pending.push(command);
+            }
         }
+    }
+
+    /// Before what waits in `after_typing`: the field typed in is left (it takes what was typed
+    /// when it is drawn next, so the rest waits for that), and a marker's texts are taken.
+    fn leave_fields(&mut self, ctx: &egui::Context) {
+        if self.after_typing.is_empty() {
+            return;
+        }
+        if let Some(field) = ctx.memory(egui::Memory::focused) {
+            ctx.memory_mut(|m| m.surrender_focus(field));
+            ctx.request_repaint();
+            return;
+        }
+        self.take_marker_texts();
+        self.pending.append(&mut self.after_typing);
     }
 
     /// A key a mode takes before the keymap.

@@ -117,6 +117,8 @@ pub enum Command {
     NewTitle {
         at: Time,
     },
+    /// Closing the program: asks about unsaved work first.
+    Quit,
     /// A title's text and style changed.
     SetTitle(ClipId, Box<splice_model::edit::titles::TitlePatch>),
     /// The text of a file put in a title.
@@ -592,6 +594,7 @@ impl SpliceApp {
             Command::SourceMark(edge, at) => self.set_source_mark(edge, at)?,
             Command::PlaceAt { lane, at, insert } => self.place_at(lane, at, insert)?,
             Command::NewAdjustment { lane, at } => self.new_adjustment(lane, at)?,
+            Command::Quit => self.request_quit(),
             Command::NewTitle { at } => self.new_title(at)?,
             Command::SetTitle(id, patch) => {
                 let done = self.edit(|p, c, _| splice_model::edit::titles::set_title(p, id.as_str(), &patch, c));
@@ -911,7 +914,10 @@ impl SpliceApp {
             .filter(|i| self.selection.contains(*i))
             .cloned()
             .or_else(|| self.selection.iter().next().cloned());
-        self.inspector.clip = None;
+        if !self.was_typing {
+            // (Else what is being typed in it is still to be taken.)
+            self.inspector.clip = None;
+        }
     }
 
     /// Moves the playhead (stops playback).

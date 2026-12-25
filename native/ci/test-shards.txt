@@ -15,7 +15,7 @@ splice-app: input_colour
 
 [app-2]
 splice-app: unit title_design title_motion title_fields integrate sound_fx transitions safety ui paths sound easing adjustment saving nests alpha ramp recovery
-splice-app: playback proxies drops
+splice-app: playback proxies drops typing
 
 [engine]
 splice-engine splice-media splice-audio splice-render splice-raw splice-cli splice-player splice-testmedia

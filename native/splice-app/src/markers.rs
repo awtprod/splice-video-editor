@@ -184,8 +184,31 @@ impl SpliceApp {
         Ok(dest)
     }
 
+    /// The marker being edited and the change, when its name or note differs from what was typed.
+    pub(crate) fn marker_typed(&self) -> Option<(String, MarkerPatch)> {
+        let (id, name, note) = self.markers.editing.as_ref()?;
+        let row = rows(self.doc.project()).into_iter().find(|r| r.id == *id)?;
+        let name = name.trim();
+        let same = row.name == name && row.note.as_deref().unwrap_or_default() == note;
+        let patch = MarkerPatch { name: Some(name.to_string()), note: Some(note.clone()), ..Default::default() };
+        (!same).then(|| (id.clone(), patch))
+    }
+
+    /// Takes the name and note typed for a marker, as its Save does.
+    pub(crate) fn take_marker_texts(&mut self) {
+        if let Some((id, patch)) = self.marker_typed() {
+            self.pending.push(Command::EditMarker(id, Some(Box::new(patch))));
+        }
+    }
+
     /// The markers panel.
     pub fn markers_ui(&mut self, ui: &mut Ui) {
+        // A press beside the panel leaves what is typed in it. (In the panel the rows stay where
+        // they are: another marker's name takes a double click.)
+        let panel = ui.clip_rect();
+        if ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| !panel.contains(at))) {
+            self.take_marker_texts();
+        }
         let p = self.doc.project().clone();
         let all = rows(&p);
         let shown: Vec<&Row> = all
@@ -303,6 +326,7 @@ impl SpliceApp {
                             .sense(egui::Sense::click()),
                     );
                     if resp.on_hover_text("Double-click to rename or add a note").double_clicked() {
+                        self.take_marker_texts();
                         self.markers.editing = Some((r.id.clone(), r.name.clone(), r.note.clone().unwrap_or_default()));
                     }
                 }

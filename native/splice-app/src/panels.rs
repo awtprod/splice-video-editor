@@ -883,7 +883,11 @@ impl SpliceApp {
             return;
         }
         let p = self.doc.project().clone();
-        let Some(id) = self.doc.editor.selected.clone().filter(|i| self.selection.contains(i)) else {
+        // (While one of its fields is typed in it stays with its clip, whatever is selected
+        // meanwhile: files dropped on the timeline that have been read.)
+        let typed_in = self.inspector.clip.clone().filter(|i| self.was_typing && p.clip(i).is_some());
+        let selected = self.doc.editor.selected.clone().filter(|i| self.selection.contains(i));
+        let Some(id) = typed_in.or(selected) else {
             ui.label(RichText::new("Select a clip to see its properties.").color(theme::MUTED));
             return;
         };
