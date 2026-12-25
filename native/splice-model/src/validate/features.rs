@@ -78,7 +78,7 @@ fn key_bounds(key: &str) -> Option<(f64, f64)> {
     MASK_PROPS.iter().find(|p| p.0 == name).map(|p| (p.1, p.2))
 }
 
-fn validate_point_shape(point: &Value, label: &str) -> Msg {
+pub(crate) fn validate_point_shape(point: &Value, label: &str) -> Msg {
     if !nullish(get(point, "interp")) && !string(get(point, "interp")).is_some_and(|s| INTERPOLATIONS.contains(&s)) {
         return fail(format!("Invalid {label} keyframe interpolation"));
     }
@@ -170,6 +170,32 @@ fn number_or_zero(value: Option<&Value>) -> f64 {
     finite(value).unwrap_or(0.0)
 }
 
+/// One mask of a clip's effects, or a secondary correction's window; `n` says which in the
+/// messages (" 2").
+pub(crate) fn validate_mask(mask: &Value, n: &str) -> Msg {
+    let shape = string(get(mask, "shape"));
+    if !js::truthy(Some(mask)) || !js::typeof_object(Some(mask)) || !shape.is_some_and(|s| MASK_SHAPES.contains(&s)) {
+        return fail(format!("Invalid mask{n}"));
+    }
+    props(mask, &MASK_PROPS, &format!("mask{n} "))?;
+    flag(mask, "invert", "mask")?;
+    flag(mask, "enabled", "mask")?;
+    if shape == Some("polygon") {
+        let points = array(get(mask, "points")).filter(|p| p.len() >= 3 && p.len() <= MAX_POLYGON_POINTS);
+        let Some(points) = points else {
+            return fail(format!("A polygon mask has 3 to {MAX_POLYGON_POINTS} points"));
+        };
+        for point in points {
+            let Some(pair) = point.as_array().filter(|p| p.len() == 2) else {
+                return fail(format!("Invalid mask{n} point"));
+            };
+            bounded(pair.first(), "mask point", -200.0, 200.0)?;
+            bounded(pair.get(1), "mask point", -200.0, 200.0)?;
+        }
+    }
+    Ok(())
+}
+
 /// `validateEffects`.
 pub fn validate_effects(effects: Option<&Value>) -> Msg {
     if nullish(effects) {
@@ -198,30 +224,7 @@ pub fn validate_effects(effects: Option<&Value>) -> Msg {
             return fail(format!("A clip has at most {MAX_MASKS} masks"));
         };
         for (number, mask) in list.iter().enumerate() {
-            let n = number + 1;
-            let shape = string(get(mask, "shape"));
-            if !js::truthy(Some(mask))
-                || !js::typeof_object(Some(mask))
-                || !shape.is_some_and(|s| MASK_SHAPES.contains(&s))
-            {
-                return fail(format!("Invalid mask {n}"));
-            }
-            props(mask, &MASK_PROPS, &format!("mask {n} "))?;
-            flag(mask, "invert", "mask")?;
-            flag(mask, "enabled", "mask")?;
-            if shape == Some("polygon") {
-                let points = array(get(mask, "points")).filter(|p| p.len() >= 3 && p.len() <= MAX_POLYGON_POINTS);
-                let Some(points) = points else {
-                    return fail(format!("A polygon mask has 3 to {MAX_POLYGON_POINTS} points"));
-                };
-                for point in points {
-                    let Some(pair) = point.as_array().filter(|p| p.len() == 2) else {
-                        return fail(format!("Invalid mask {n} point"));
-                    };
-                    bounded(pair.first(), "mask point", -200.0, 200.0)?;
-                    bounded(pair.get(1), "mask point", -200.0, 200.0)?;
-                }
-            }
+            validate_mask(mask, &format!(" {}", number + 1))?;
         }
     }
     if let Some(key) = section(get(effects, "key"), "chroma key")? {
@@ -305,7 +308,7 @@ pub fn validate_effects_source(clip: &Value, item: Option<&Value>) -> Msg {
 
 // ------------------------------------------------------------------ color-grade.js
 
-const WHEELS: [(&str, f64, f64); 4] =
+pub(crate) const WHEELS: [(&str, f64, f64); 4] =
     [("lift", -1.0, 1.0), ("gamma", -1.0, 1.0), ("gain", 0.0, 4.0), ("offset", -1.0, 1.0)];
 const CURVES: [&str; 4] = ["master", "red", "green", "blue"];
 /// Grade controls a keyframe can animate, with their limits.
