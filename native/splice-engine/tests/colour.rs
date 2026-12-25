@@ -634,6 +634,25 @@ fn a_bypassed_adjustment_layer_does_not_stop_an_hdr_master() {
     assert!(check(&p(json!({"exposure": 2}))).unwrap_err().contains("Adjustment clips"));
 }
 
+/// What an HDR master refuses is called what it is: a graded title is no "SDR clip".
+#[test]
+fn a_graded_title_in_an_hdr_master_is_called_a_title() {
+    let refused = |clip: Value| {
+        let mut c = json!({"id": "c", "track": 1, "start": 0, "duration": 1, "in": 0, "color": {"exposure": 1}});
+        c.as_object_mut().unwrap().extend(clip.as_object().unwrap().clone());
+        let p = project(json!({"name": "t", "width": 64, "height": 36, "fps": 25,
+            "media": [{"id": "m", "name": "m", "src": "/nowhere/a.mov", "type": "video", "duration": 1}],
+            "clips": [c]}));
+        let plan = plan_frame(&p, 0, Strictness::Export).unwrap();
+        let layer = plan.layers().next().unwrap().clone();
+        splice_engine::colour::hdr_master_check(&p, &layer, SourceLight::Sdr, false).unwrap_err()
+    };
+    let title = refused(json!({"mediaId": null, "type": "title", "title": "Hello"}));
+    assert!(title.starts_with("Color grading of titles in an HDR master is not supported."), "{title}");
+    let clip = refused(json!({"type": "video", "mediaId": "m"}));
+    assert_eq!(clip, title.replace("titles", "SDR clips"), "the reference's words");
+}
+
 #[test]
 fn scopes_count_signal_and_display_referred_signal_as_they_are() {
     let Some(gpu) = common::gpu() else { return };
