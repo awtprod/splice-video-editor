@@ -18,6 +18,10 @@
 //! **One place.** A picture waits in the queue or is in the cache, not in both: the cache gets it
 //! when it is handed out (so the last ones shown are there for a step back) or not waited for any
 //! more.
+//!
+//! **Damage.** A picture that cannot be decoded has its place in the queue too ([`Decoded::Lost`]):
+//! whoever waits for it hears so as soon as it is known, and the worker does not run on through a
+//! damaged stretch that nobody has come to yet.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
@@ -27,6 +31,10 @@ use crate::cache::{FrameCache, SourceId};
 use crate::frame::VideoFrame;
 use crate::index::FrameIndex;
 use crate::video::VideoDecoder;
+use crate::{Error, Result};
+
+/// How far from a failed packet's place the picture may be that it was for.
+const REORDER: u64 = 32;
 
 /// Frames decoded per reverse step at least (intra-only media; long GOPs decode their GOP).
 const REVERSE_CHUNK: u64 = 12;
@@ -64,41 +72,72 @@ pub struct ReadAheadStats {
     pub decode_ms: f64,
 }
 
+/// A decoded picture, or the number of one that cannot be decoded and why.
+#[derive(Clone, Debug)]
+pub enum Decoded {
+    Picture(VideoFrame),
+    Lost(u64, Error),
+}
+
+impl Decoded {
+    pub fn number(&self) -> u64 {
+        match self {
+            Decoded::Picture(f) => f.frame_number,
+            Decoded::Lost(n, _) => *n,
+        }
+    }
+
+    pub fn picture(self) -> Option<VideoFrame> {
+        match self {
+            Decoded::Picture(f) => Some(f),
+            Decoded::Lost(..) => None,
+        }
+    }
+
+    fn byte_size(&self) -> usize {
+        match self {
+            Decoded::Picture(f) => f.byte_size(),
+            Decoded::Lost(..) => 0,
+        }
+    }
+}
+
 /// The frames waiting to be taken, each with its generation. Their bytes count against the
 /// cache's budget, and the cache gets them when they leave.
 struct Queue {
-    frames: VecDeque<(u64, VideoFrame)>,
+    frames: VecDeque<(u64, Decoded)>,
     bytes: usize,
     cache: Arc<FrameCache>,
     source: SourceId,
 }
 
 impl Queue {
-    fn push(&mut self, generation: u64, f: VideoFrame) {
+    fn push(&mut self, generation: u64, f: Decoded) {
         let bytes = f.byte_size();
         self.bytes += bytes;
         self.cache.hold(bytes);
         self.frames.push_back((generation, f));
     }
 
-    fn gone(&mut self, f: &VideoFrame) {
+    fn gone(&mut self, f: &Decoded) {
         self.bytes -= f.byte_size();
         self.cache.let_go(f.byte_size());
+        if let Decoded::Picture(f) = f {
+            self.cache.insert(self.source, f);
+        }
     }
 
     /// The first frame, handed out or passed over.
-    fn pop_front(&mut self) -> Option<(u64, VideoFrame)> {
+    fn pop_front(&mut self) -> Option<(u64, Decoded)> {
         let (g, f) = self.frames.pop_front()?;
         self.gone(&f);
-        self.cache.insert(self.source, &f);
         Some((g, f))
     }
 
     /// The last frame, given back.
-    fn pop_back(&mut self) -> Option<(u64, VideoFrame)> {
+    fn pop_back(&mut self) -> Option<(u64, Decoded)> {
         let (g, f) = self.frames.pop_back()?;
         self.gone(&f);
-        self.cache.insert(self.source, &f);
         Some((g, f))
     }
 
@@ -114,12 +153,8 @@ impl Queue {
         self.frames.is_empty()
     }
 
-    fn front(&self) -> Option<&(u64, VideoFrame)> {
+    fn front(&self) -> Option<&(u64, Decoded)> {
         self.frames.front()
-    }
-
-    fn iter(&self) -> impl Iterator<Item = &(u64, VideoFrame)> {
-        self.frames.iter()
     }
 }
 
@@ -153,13 +188,15 @@ struct State {
     finished: bool,
     stats: ReadAheadStats,
     last_error: Option<String>,
+    /// Why the last picture the worker tried for could not be decoded, whoever asked for it.
+    failing: Option<Error>,
 }
 
 impl State {
+    /// Whether the worker has yet to come to `due`.
     fn is_coming(&self, generation: u64, due: u64, direction: Direction) -> bool {
-        let there = |(g, f): &(u64, VideoFrame)| *g == generation && !behind(f.frame_number, due, direction);
         let over = self.generation != generation || self.request == Request::Idle || self.finished;
-        !over && !self.queue.iter().any(there)
+        !over && !behind(due, self.cursor, direction)
     }
 
     /// How many more pictures the cache has room for on this worker's part: the pictures of a pass
@@ -245,6 +282,7 @@ impl ReadAhead {
                 finished: false,
                 stats: ReadAheadStats::default(),
                 last_error: None,
+                failing: None,
             }),
             wake: Condvar::new(),
             ready: Condvar::new(),
@@ -339,7 +377,7 @@ impl ReadAhead {
         if trim && matches!(s.asked, Request::Play { .. }) {
             while s.queue.len() > 1 && s.queue.bytes > bytes {
                 let Some((_, f)) = s.queue.pop_back() else { break };
-                (s.cursor, s.request) = (f.frame_number, s.asked);
+                (s.cursor, s.request) = (f.number(), s.asked);
                 s.trims += 1;
             }
         }
@@ -363,13 +401,13 @@ impl ReadAhead {
     /// frames behind `n` in the play direction, are dropped; frames ahead stay queued.
     pub fn take(&self, generation: u64, n: u64) -> Option<VideoFrame> {
         let mut s = self.lock();
-        let f = take_locked(&mut s, generation, Some(n), None).0;
+        let f = take_locked(&mut s, generation, Some(n), None).0.and_then(Decoded::picture);
         // Room in the queue: the worker may be waiting for it.
         self.shared.wake.notify_all();
         f
     }
 
-    /// Waits up to `timeout` for frame `n` of `generation`.
+    /// Waits up to `timeout` for frame `n` of `generation`. `None` at once if it cannot be decoded.
     pub fn wait(&self, generation: u64, n: u64, timeout: Duration) -> Option<VideoFrame> {
         let deadline = Instant::now() + timeout;
         let mut s = self.lock();
@@ -378,7 +416,7 @@ impl ReadAhead {
             // Taking or purging may have made room: the worker may be waiting for it.
             self.shared.wake.notify_all();
             if let Some(f) = taken {
-                return Some(f);
+                return f.picture();
             }
             if s.generation != generation || s.request == Request::Idle && s.queue.is_empty() {
                 return None;
@@ -393,19 +431,20 @@ impl ReadAhead {
 
     /// Waits up to `timeout` for frame `due` of `generation`; when it does not come, the newest
     /// frame before it (in play direction) that was not handed out yet, if any. For a player
-    /// that shows a picture late rather than none.
-    pub fn wait_due(&self, generation: u64, due: u64, direction: Direction, timeout: Duration) -> Option<VideoFrame> {
+    /// that shows a picture late rather than none. One that cannot be decoded counts as any other:
+    /// it is what is due then.
+    pub fn wait_due(&self, generation: u64, due: u64, direction: Direction, timeout: Duration) -> Option<Decoded> {
         let deadline = Instant::now() + timeout;
         let mut s = self.lock();
-        let mut passed: Option<VideoFrame> = None;
+        let mut passed: Option<Decoded> = None;
         loop {
             let now = Instant::now();
             if !s.is_coming(generation, due, direction) || now >= deadline {
-                let newer = take_locked(&mut s, generation, None, Some((due, direction))).0;
+                let newer = take_locked(&mut s, generation, None, Some((due, direction, true))).0;
                 self.shared.wake.notify_all();
                 return newer.or_else(|| {
                     let f = passed.filter(|_| s.generation == generation)?;
-                    s.last_taken = Some(f.frame_number);
+                    s.last_taken = Some(f.number());
                     Some(f)
                 });
             }
@@ -414,7 +453,7 @@ impl ReadAhead {
             while s.full() {
                 let Some((g, f)) = s.queue.pop_front() else { break };
                 s.stats.discarded += 1;
-                if g == generation && s.last_taken.is_none_or(|l| behind(l, f.frame_number, direction)) {
+                if g == generation && s.last_taken.is_none_or(|l| behind(l, f.number(), direction)) {
                     passed = Some(f);
                 }
                 self.shared.wake.notify_all();
@@ -423,8 +462,14 @@ impl ReadAhead {
         }
     }
 
-    /// Whether frame `due` of `generation` may still come: neither it nor one after it is there
-    /// yet, and the worker goes on.
+    /// Why the last picture the decoder tried for cannot be decoded: `None` if it could be. Also of
+    /// a request that is over by now, whose answer nobody gets.
+    pub fn failing(&self) -> Option<Error> {
+        self.lock().failing.clone()
+    }
+
+    /// Whether the worker has yet to come to frame `due` of `generation`. If not, it is queued or
+    /// was taken, or the worker began after it.
     pub fn is_coming(&self, generation: u64, due: u64) -> bool {
         let s = self.lock();
         s.is_coming(generation, due, s.direction)
@@ -432,12 +477,13 @@ impl ReadAhead {
 
     /// The newest frame of `generation` that is due at frame position `due` (forward: at or
     /// before it; reverse: at or after it), and how many due frames it skipped. Never a frame
-    /// behind one already handed out, never one that is not due yet.
+    /// behind one already handed out, never one that is not due yet. Those that cannot be decoded
+    /// are left out.
     pub fn take_due(&self, generation: u64, due: u64, direction: Direction) -> (Option<VideoFrame>, u64) {
         let mut s = self.lock();
-        let r = take_locked(&mut s, generation, None, Some((due, direction)));
+        let (f, skipped) = take_locked(&mut s, generation, None, Some((due, direction, false)));
         self.shared.wake.notify_all();
-        r
+        (f.and_then(Decoded::picture), skipped)
     }
 }
 
@@ -448,12 +494,13 @@ fn behind(a: u64, b: u64, direction: Direction) -> bool {
     }
 }
 
+/// `due`: the frame due, the direction, and whether one that cannot be decoded is handed out.
 fn take_locked(
     s: &mut State,
     generation: u64,
     exact: Option<u64>,
-    due: Option<(u64, Direction)>,
-) -> (Option<VideoFrame>, u64) {
+    due: Option<(u64, Direction, bool)>,
+) -> (Option<Decoded>, u64) {
     // Drop frames of generations before the current one. (Not "other than the one asked
     // for": a consumer asking with a stale generation must not throw away current frames.)
     let current = s.generation;
@@ -471,14 +518,14 @@ fn take_locked(
     if let Some(n) = exact {
         // Frames behind n are stale for this consumer.
         while let Some((_, f)) = s.queue.front() {
-            if behind(f.frame_number, n, direction) {
+            if behind(f.number(), n, direction) {
                 s.queue.pop_front();
                 s.stats.discarded += 1;
             } else {
                 break;
             }
         }
-        if s.queue.front().is_some_and(|(_, f)| f.frame_number == n)
+        if s.queue.front().is_some_and(|(_, f)| f.number() == n)
             && s.last_taken.is_none_or(|l| behind(l, n, direction))
             && let Some((_, f)) = s.queue.pop_front()
         {
@@ -487,10 +534,10 @@ fn take_locked(
         }
         return (None, 0);
     }
-    let Some((due, direction)) = due else { return (None, 0) };
+    let Some((due, direction, lost)) = due else { return (None, 0) };
     let mut picked = None;
     let mut skipped = 0;
-    while let Some(n) = s.queue.front().map(|(_, f)| f.frame_number) {
+    while let Some(n) = s.queue.front().map(|(_, f)| f.number()) {
         if behind(due, n, direction) {
             break; // not due yet
         }
@@ -499,13 +546,16 @@ fn take_locked(
             s.stats.discarded += 1;
             continue;
         }
+        if !lost && matches!(f, Decoded::Lost(..)) {
+            continue;
+        }
         if picked.is_some() {
             skipped += 1;
         }
         picked = Some(f);
     }
     if let Some(f) = &picked {
-        s.last_taken = Some(f.frame_number);
+        s.last_taken = Some(f.number());
     }
     (picked, skipped)
 }
@@ -517,6 +567,8 @@ struct Worker<D: Decoder> {
     index: Arc<FrameIndex>,
     /// The frame the decoder will output next, if known.
     next: Option<u64>,
+    /// The last frame that failed on the way, and where the decoder was then.
+    failed: Option<(u64, Error)>,
     shared: Arc<Shared>,
 }
 
@@ -527,7 +579,7 @@ impl<D: Decoder> Worker<D> {
         }
     }
 
-    fn error(&self, e: &crate::Error) {
+    fn error(&self, e: &Error) {
         if let Ok(mut s) = self.shared.state.lock() {
             s.stats.errors += 1;
             s.last_error = Some(e.to_string());
@@ -536,6 +588,7 @@ impl<D: Decoder> Worker<D> {
 
     /// The next frame in decode order, cached. `None` at the end or on a fatal error.
     fn decode_next(&mut self) -> Option<VideoFrame> {
+        let at = self.next;
         loop {
             let t = Instant::now();
             match self.dec.next_frame() {
@@ -555,6 +608,7 @@ impl<D: Decoder> Worker<D> {
                 Err(e) if !e.is_fatal() => {
                     self.error(&e);
                     self.next = None;
+                    self.failed = at.map(|at| (at, e));
                 }
                 Err(e) => {
                     self.error(&e);
@@ -565,8 +619,9 @@ impl<D: Decoder> Worker<D> {
         }
     }
 
-    fn seek(&mut self, n: u64) -> Option<VideoFrame> {
+    fn seek(&mut self, n: u64) -> Result<VideoFrame> {
         let t = Instant::now();
+        self.failed = None;
         self.stat(|s| s.seeks += 1);
         match self.dec.seek_frame(n) {
             Ok(f) => {
@@ -576,19 +631,29 @@ impl<D: Decoder> Worker<D> {
                     s.decode_ms += ms
                 });
                 self.next = Some(n + 1);
-                Some(f)
+                Ok(f)
             }
             Err(e) => {
                 self.error(&e);
                 self.next = None;
-                None
+                Err(e)
             }
         }
     }
 
-    /// Frame `n`, taken from the cache or decoded, with the frames on the way to it cached;
-    /// `cancelled` is checked between frames of a long decode so a newer request is not kept
-    /// waiting.
+    /// Frame `n` after decoding past it without finding it: lost, if the decoder said that one
+    /// failed about there (pictures come out a little later than their data goes in). Else a seek
+    /// tells.
+    fn missed(&mut self, n: u64) -> Result<VideoFrame> {
+        match self.failed.take() {
+            Some((at, e)) if at.abs_diff(n) <= REORDER && self.dec.hw_status().active.is_none() => Err(e),
+            _ => self.seek(n),
+        }
+    }
+
+    /// Frame `n`, taken from the cache or decoded, with the frames on the way to it cached, or why
+    /// it cannot be; `cancelled` is checked between frames of a long decode so a newer request is
+    /// not kept waiting (`None`).
     ///
     /// `room`: how many pictures a pass backwards may keep, asked at each: more than fit would
     /// only push out the ones to be shown first.
@@ -598,10 +663,10 @@ impl<D: Decoder> Worker<D> {
         direction: Direction,
         room: &dyn Fn() -> u64,
         cancelled: &dyn Fn() -> bool,
-    ) -> Option<VideoFrame> {
+    ) -> Option<Result<VideoFrame>> {
         if let Some(f) = self.cache.take(self.source, n) {
             self.stat(|s| s.from_cache += 1);
-            return Some(f);
+            return Some(Ok(f));
         }
         let start = self.index.gop_start(n);
         // Decoding on from where the decoder is beats seeking when the target's GOP starts at
@@ -610,14 +675,17 @@ impl<D: Decoder> Worker<D> {
         if direction == Direction::Forward && sequential {
             while let Some(f) = self.decode_next() {
                 if f.frame_number == n {
-                    return Some(f);
+                    return Some(Ok(f));
                 }
                 self.cache.insert(self.source, &f);
-                if f.frame_number > n || cancelled() {
+                if f.frame_number > n {
+                    break;
+                }
+                if cancelled() {
                     return None;
                 }
             }
-            return None;
+            return Some(self.missed(n));
         }
         // Reverse: decode forward from a keyframe at least REVERSE_CHUNK frames back, caching
         // every frame; the frames before n are then served from the cache as reverse play
@@ -629,30 +697,32 @@ impl<D: Decoder> Worker<D> {
             start
         };
         if direction == Direction::Reverse && start < n {
-            let mut f = self.seek(start)?;
-            while f.frame_number < n {
-                if n - f.frame_number <= room() {
+            let mut got = self.seek(start).ok();
+            while let Some(f) = got {
+                if f.frame_number == n {
+                    return Some(Ok(f));
+                }
+                if f.frame_number > n || n - f.frame_number <= room() {
                     self.cache.insert(self.source, &f);
+                }
+                if f.frame_number > n {
+                    break;
                 }
                 if cancelled() {
                     return None;
                 }
-                f = self.decode_next()?;
+                got = self.decode_next();
             }
-            if f.frame_number == n {
-                return Some(f);
-            }
-            self.cache.insert(self.source, &f);
-            return None;
+            return Some(self.missed(n));
         }
-        self.seek(n)
+        Some(self.seek(n))
     }
 }
 
 fn run<D: Decoder>(dec: D, source: SourceId, cache: Arc<FrameCache>, shared: Arc<Shared>) {
     let index = dec.index().clone();
     let count = index.len() as u64;
-    let mut w = Worker { dec, source, cache, index, next: None, shared: shared.clone() };
+    let mut w = Worker { dec, source, cache, index, next: None, failed: None, shared: shared.clone() };
     // The last chunk start prefetched for, so a prefetch is not repeated.
     let mut prefetched: Option<(u64, u64)> = None;
     loop {
@@ -686,7 +756,7 @@ fn run<D: Decoder>(dec: D, source: SourceId, cache: Arc<FrameCache>, shared: Arc
         };
         let room = || state().room();
         if prefetch {
-            if let Some(f) = w.produce(n, Direction::Reverse, &room, &cancelled) {
+            if let Some(Ok(f)) = w.produce(n, Direction::Reverse, &room, &cancelled) {
                 w.cache.insert(w.source, &f);
             }
             continue;
@@ -695,16 +765,20 @@ fn run<D: Decoder>(dec: D, source: SourceId, cache: Arc<FrameCache>, shared: Arc
             Request::Play { direction, .. } => direction,
             _ => Direction::Forward,
         };
-        let frame = w.produce(n, direction, &room, &cancelled);
+        let made = w.produce(n, direction, &room, &cancelled);
         let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(made) = &made {
+            s.failing = made.as_ref().err().cloned();
+        }
         // A newer request arrived while decoding, or the end of the queue was given back: from
         // there again.
         if s.generation != generation || s.trims != trims {
-            if let Some(f) = frame {
+            if let Some(Ok(f)) = made {
                 w.cache.insert(w.source, &f);
             }
             continue;
         }
+        let Some(made) = made else { continue };
         // Advance, or stop at the end of the clip / after a single frame.
         match s.request {
             Request::Play { direction: Direction::Forward, step } => {
@@ -723,14 +797,13 @@ fn run<D: Decoder>(dec: D, source: SourceId, cache: Arc<FrameCache>, shared: Arc
             }
             Request::Frame | Request::Idle => s.request = Request::Idle,
         }
-        match frame {
-            Some(f) if f.frame_number == n => {
+        match made {
+            Ok(f) => {
                 s.frame_bytes = f.byte_size();
-                s.queue.push(generation, f);
+                s.queue.push(generation, Decoded::Picture(f));
                 s.stats.queued += 1;
             }
-            // A frame that cannot be produced is skipped (its error is recorded); playback goes on.
-            _ => {}
+            Err(e) => s.queue.push(generation, Decoded::Lost(n, e)),
         }
         shared.ready.notify_all();
     }

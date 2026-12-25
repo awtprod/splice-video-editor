@@ -153,31 +153,31 @@ fn a_reduced_monitor_never_reaches_an_export_or_the_full_monitor() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A picture that does not come (here: one that cannot be decoded, so it never does) keeps the
-/// one before it on screen, says so once, and playing goes on; nothing remembers the stand-in
-/// as the frame that was due, flat or in a nest.
+/// A picture that does not come in time keeps an earlier one on screen, and nothing remembers the
+/// stand-in as the frame that was due; one that cannot be decoded is told in its place, and playing
+/// goes on. Flat and in a nest.
 #[test]
 fn a_late_picture_keeps_the_one_before_and_is_not_remembered_as_the_one_due() {
     let Some(gpu) = common::gpu() else { return };
     let dir = tm::scratch("play-late");
-    let good = numbered(&dir, "good.mov", &["-c:v", "prores_ks", "-pix_fmt", "yuv422p10le"], 1.0);
+    let good = numbered(&dir, "good.mov", &["-c:v", "prores_ks", "-pix_fmt", "yuv422p10le"], 2.0);
     // Frame 6's picture is no ProRes any more.
     let mut bytes = std::fs::read(&good).unwrap();
     let at: Vec<usize> = (0..bytes.len() - 4).filter(|&i| bytes[i..].starts_with(b"icpf")).collect();
-    assert_eq!(at.len(), 24);
+    assert_eq!(at.len(), 48);
     let end = at[7];
     bytes[at[6]..end].fill(0);
     let file = dir.join("late.mov");
     std::fs::write(&file, &bytes).unwrap();
-    let media = json!({"id": "m", "name": "m", "src": s(&file), "type": "video", "duration": 1});
-    let clip = json!({"id": "k", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0});
+    let media = json!({"id": "m", "name": "m", "src": s(&file), "type": "video", "duration": 2});
+    let clip = json!({"id": "k", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 0});
     let flat =
         project(json!({"name": "flat", "width": 256, "height": 128, "fps": 24, "media": [media], "clips": [clip]}));
     let child = json!({"name": "child", "width": 256, "height": 128, "fps": 24, "media": [media], "clips": [clip]});
     let nested = project(json!({"name": "top", "width": 256, "height": 128, "fps": 24,
-        "media": [{"id": "n", "name": "n", "src": "", "type": "video", "duration": 1,
+        "media": [{"id": "n", "name": "n", "src": "", "type": "video", "duration": 2,
                    "nestedSequence": "s-n", "nestedProject": child}],
-        "clips": [{"id": "c", "mediaId": "n", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0}]}));
+        "clips": [{"id": "c", "mediaId": "n", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 0}]}));
     let target = Compositor::target(&gpu, 256, 128).unwrap();
     for (p, name) in [(&flat, "flat"), (&nested, "nested")] {
         let mut e = Engine::new(&gpu, EngineOptions::default());
@@ -187,16 +187,27 @@ fn a_late_picture_keeps_the_one_before_and_is_not_remembered_as_the_one_due() {
         // The rate a slot is measured at: slow enough that a good picture is always in time.
         session.set_rate(0.01);
         for f in 0..12 {
-            let r = session.render(&mut e, &gpu, p, p.frame_rate.frames(f), &target).expect("plays on");
-            let shown = if f == 6 { 5 } else { f as u64 };
-            assert_eq!(index(&texture(&gpu, &target)), shown, "{name} frame {f}");
-            assert_eq!(r.sources[0].2, shown, "{name} frame {f}: the report says what is shown");
-            assert_eq!(r.repeated, f == 6, "{name} frame {f}");
+            let r = session.render(&mut e, &gpu, p, p.frame_rate.frames(f), &target);
+            if f == 6 {
+                assert!(r.is_err_and(|e| e.to_string().contains("late.mov")), "{name}: 6 cannot be read");
+                continue;
+            }
+            let r = r.expect("plays on");
+            assert_eq!(index(&texture(&gpu, &target)), f as u64, "{name} frame {f}");
+            assert_eq!((r.sources[0].2, r.repeated), (f as u64, false), "{name} frame {f}");
         }
+        assert_eq!((session.stats().held, session.stats().lost), (0, 1), "{:?}", session.stats());
+        // More frames on than are decoded ahead: it cannot be there yet.
+        session.wait = std::time::Duration::ZERO;
+        let r = session.render(&mut e, &gpu, p, p.frame_rate.frames(40), &target).expect("plays on");
+        let shown = r.sources[0].2;
+        assert!((11..40).contains(&shown), "{name}: {shown}");
+        assert_eq!(index(&texture(&gpu, &target)), shown, "{name}: the report says what is shown");
         assert_eq!(session.stats().held, 1, "{:?}", session.stats());
-        // Asked for again at rest, the frame is what it is: one that cannot be read.
-        let again = e.render(&gpu, p, &SequenceId::Main, p.frame_rate.frames(6), &target);
-        assert!(again.is_err(), "{name}: the stand-in was kept as frame 6");
+        // Asked for again at rest, each is what it is.
+        e.render(&gpu, p, &SequenceId::Main, p.frame_rate.frames(40), &target).unwrap();
+        assert_eq!(index(&texture(&gpu, &target)), 40, "{name}: the stand-in was kept as frame 40");
+        assert!(e.render(&gpu, p, &SequenceId::Main, p.frame_rate.frames(6), &target).is_err(), "{name}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -599,5 +610,128 @@ fn a_prepared_clip_reached_late_is_not_played_up_to_there() {
     let (shown, stats) = show(12 + 48);
     assert_eq!(shown, 83 - 48);
     assert_eq!((stats.missed, stats.restarts), (0, 3), "sent there, by itself");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Twenty seconds of H.264 with the index at the front and `from..to` hundredths of it zeroed.
+fn damaged(dir: &Path, name: &str, from: usize, to: usize) -> PathBuf {
+    let codec: &[&str] =
+        &["-c:v", "libx264", "-preset", "ultrafast", "-g", "24", "-bf", "2", "-movflags", "+faststart"];
+    let good = numbered(dir, &format!("good-{name}"), codec, 20.0);
+    let mut bytes = std::fs::read(&good).unwrap();
+    let n = bytes.len();
+    bytes[n * from / 100..n * to / 100].fill(0);
+    let file = dir.join(name);
+    std::fs::write(&file, bytes).unwrap();
+    file
+}
+
+/// A clip whose file is damaged for a long stretch, alone, over another, backwards, fast, in a nest
+/// and as an angle: each of its pictures is told as at rest, at its frame; nothing is decoded while
+/// drawing and none is held in its place; and what comes after the clip is there at once.
+#[test]
+fn a_damaged_clip_is_told_as_at_rest_and_holds_nothing_up() {
+    let Some(gpu) = common::gpu() else { return };
+    if !tm::has_encoder("libx264") {
+        return;
+    }
+    let dir = tm::scratch("play-damaged");
+    let bad = damaged(&dir, "bad.mp4", 30, 90);
+    let good = dir.join("good-bad.mp4");
+    let m = |id: &str, f: &Path| json!({"id": id, "name": id, "src": s(f), "type": "video", "duration": 20});
+    let clip = |id: &str, media: &str, track: i32, (start, long, at): (f64, f64, f64)| json!({"id": id, "mediaId": media, "type": "video", "track": track, "start": start, "duration": long, "in": at});
+    let nest = json!({"id": "n", "name": "n", "src": "", "type": "video", "duration": 20, "nestedProject":
+        {"name": "n", "width": 256, "height": 128, "fps": 24, "media": [m("b", &bad)],
+         "clips": [clip("i", "b", 1, (0.0, 20.0, 0.0))]}});
+    let angles = json!({"id": "c", "name": "c", "src": "", "type": "video", "duration": 20,
+        "multicam": {"angles": [{"mediaId": "g"}, {"mediaId": "b"}], "audioMode": "follow"}});
+    let target = Compositor::target(&gpu, 256, 128).unwrap();
+    // Half a second of the good one; two seconds that begin in the damage or run into it; the good
+    // one again.
+    for (what, media, at, rate) in [
+        ("in it", "b", 9.0, 1.0),
+        ("into it", "b", 4.0, 1.0),
+        ("out of it", "b", 17.0, 1.0),
+        ("backwards", "b", 9.0, -1.0),
+        ("backwards into it", "b", 17.0, -1.0),
+        ("fast", "b", 9.0, 2.0),
+        ("in a nest", "n", 9.0, 1.0),
+        ("an angle", "c", 9.0, 1.0),
+    ] {
+        for over in [false, true] {
+            let mut middle = clip("m", media, 1, (0.5, 2.0, at));
+            if media == "c" {
+                middle["multicamAngle"] = json!(1);
+            }
+            let mut clips = vec![clip("a", "g", 1, (0.0, 0.5, 1.0)), middle, clip("z", "g", 1, (2.5, 0.5, 8.0))];
+            if over {
+                let mut o = clip("o", "g", 2, (0.0, 3.0, 12.0));
+                o["opacity"] = json!(50);
+                clips.push(o);
+            }
+            let p = project(json!({"name": "d", "width": 256, "height": 128, "fps": 24, "clips": clips,
+                "media": [m("g", &good), m("b", &bad), nest.clone(), angles.clone()]}));
+            let mut rest = Engine::new(&gpu, EngineOptions::default());
+            let mut e = Engine::new(&gpu, EngineOptions::default());
+            let mut session = PlaybackSession::new(SequenceId::Main, rate);
+            session.hold_late = true;
+            session.wait = std::time::Duration::from_secs(20);
+            let frames: Vec<i64> =
+                if rate < 0.0 { (0..72).rev().collect() } else { (0..72).step_by(rate as usize).collect() };
+            let mut told = 0;
+            for f in frames {
+                let at = p.frame_rate.frames(f);
+                let played =
+                    session.render(&mut e, &gpu, &p, at, &target).map(|r| r.sources).map_err(|e| e.to_string());
+                let still =
+                    rest.render(&gpu, &p, &SequenceId::Main, at, &target).map(|r| r.sources).map_err(|e| e.to_string());
+                match (&played, &still) {
+                    (Ok(a), Ok(b)) => assert_eq!(a, b, "{what}, {f}"),
+                    (Err(a), Err(b)) => {
+                        assert!(a.contains("bad.mp4") && b.contains("bad.mp4"), "{what}, {f}: {a}; {b}");
+                        told += 1;
+                    }
+                    _ => panic!("{what}, frame {f}: {played:?}, at rest {still:?}"),
+                }
+            }
+            let stats = session.stats();
+            assert!(told > 0, "{what}: the damage is reached");
+            assert_eq!((stats.missed, stats.held, stats.lost), (0, 0, told), "{what}, over another {over}: {stats:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The resolution goes down exactly at a cut to two frames before: the clip before does not show
+/// until the first smaller picture of the one after is there.
+#[test]
+fn a_smaller_resolution_at_a_cut_does_not_show_what_was_before_it() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("play-smaller-cut");
+    let file = numbered(&dir, "n.mov", &["-c:v", "ffv1", "-g", "48", "-pix_fmt", "yuv444p"], 4.0);
+    let clip = |id: &str, start: i64, at: i64| {
+        json!({"id": id, "mediaId": "m", "type": "video", "track": 1, "start": start as f64 / 24.0, "duration": 1,
+            "in": at as f64 / 24.0})
+    };
+    let target = Compositor::target(&gpu, 256, 128).unwrap();
+    // Two frames back, and on where the last one ended, where its last picture may stay.
+    for first in [46u64, 48] {
+        let p = project(json!({"name": "cut", "width": 256, "height": 128, "fps": 24,
+            "media": [{"id": "m", "name": "m", "src": s(&file), "type": "video", "duration": 4}],
+            "clips": [clip("a", 0, 24), clip("b", 24, first as i64)]}));
+        let mut e = Engine::new(&gpu, EngineOptions::default());
+        let mut session = PlaybackSession::new(SequenceId::Main, 1.0);
+        session.hold_late = true;
+        for f in 0..24 {
+            session.render(&mut e, &gpu, &p, p.frame_rate.frames(f), &target).unwrap();
+        }
+        e.set_reduce(1);
+        session.wait = std::time::Duration::ZERO;
+        for f in 24..30 {
+            let r = session.render(&mut e, &gpu, &p, p.frame_rate.frames(f), &target).unwrap();
+            let (shown, due) = (r.sources[0].2, first + f as u64 - 24);
+            assert!((first.min(47)..=due).contains(&shown), "a clip from {first}, frame {f}: {shown} for {due}");
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

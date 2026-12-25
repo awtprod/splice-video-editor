@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use splice_media::{
-    ColorInfo, ColorOverride, DecoderPool, FrameCache, FrameIndex, Pixel, PooledDecoder, SourceId, Time, VideoFrame,
+    ColorInfo, ColorOverride, Decoded, DecoderPool, FrameCache, FrameIndex, Pixel, PooledDecoder, SourceId, Time,
+    VideoFrame,
     frame::{Plane, layout_of},
 };
 use splice_model::Project;
@@ -97,6 +98,8 @@ struct Source {
 /// Sources kept open at once; the least recently used goes back to the decoder pool (whose own
 /// budget closes idle decoders).
 pub const MAX_OPEN_SOURCES: usize = 16;
+/// While playing, a file that did not open is tried again after this long.
+pub(crate) const REOPEN: std::time::Duration = std::time::Duration::from_secs(5);
 /// Output sizes whose working textures are kept (a monitor and an export, say).
 pub const MAX_TARGET_SIZES: usize = 2;
 /// Nested-sequence sizes whose working textures are kept (separate from the output's, so a
@@ -383,7 +386,9 @@ pub struct Engine {
     /// Frames supplied by a playback session's read-ahead (source path, frame number).
     /// Each frame carries the stamp of the file version it was decoded from; it is used only
     /// while the file still has that stamp.
-    pub(crate) prefetched: HashMap<(PathBuf, u64), (VideoFrame, Option<splice_raw::sequence::Stamp>)>,
+    pub(crate) prefetched: HashMap<(PathBuf, u64), (Decoded, Option<splice_raw::sequence::Stamp>)>,
+    /// Files that did not open: when, which version, and why.
+    pub(crate) unopened: HashMap<PathBuf, (Instant, Option<splice_raw::sequence::Stamp>, splice_media::Error)>,
     /// Files' stamps, taken once per engine frame (`frame`) and shared by everything that
     /// draws or decodes ahead in it.
     stamps: std::cell::RefCell<HashMap<PathBuf, (u64, Option<splice_raw::sequence::Stamp>)>>,
@@ -458,6 +463,7 @@ impl Engine {
             uses: 0,
             warned: HashSet::new(),
             prefetched: HashMap::new(),
+            unopened: HashMap::new(),
             stamps: Default::default(),
             frame: std::cell::Cell::new(1),
             in_session: false,
@@ -618,6 +624,7 @@ impl Engine {
         self.titles.kept.clear();
         self.titles.rolls.clear();
         self.prefetched.clear();
+        self.unopened.clear();
         self.chains.clear();
         self.compositor.release_colour();
         self.stab.clear();
@@ -2034,9 +2041,23 @@ impl Engine {
                     None => break,
                 }
             }
+            // Playing, one that did not open is not tried again for each picture.
+            if let Some((at, of, e)) = self.unopened.get(path)
+                && self.in_session
+                && *of == stamp
+                && at.elapsed() < REOPEN
+            {
+                return Err(EngineError::Media(path.display().to_string(), e.clone()));
+            }
             let reduce = self.reduce_for(self.drawing);
-            let decoder =
-                self.pool.checkout_at(path, reduce).map_err(|e| EngineError::Media(path.display().to_string(), e))?;
+            let decoder = match self.pool.checkout_at(path, reduce) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.unopened.insert(path.to_path_buf(), (Instant::now(), stamp, e.clone()));
+                    return Err(EngineError::Media(path.display().to_string(), e));
+                }
+            };
+            self.unopened.remove(path);
             let info = decoder.info();
             let start_offset = info.start_offset.to_time_nearest().unwrap_or(Time::ZERO);
             let frames = info.frame_count as u64;
@@ -2073,6 +2094,10 @@ impl Engine {
             && decoded.is_some()
             && decoded == self.stamp_of(path)
         {
+            let f = match f {
+                Decoded::Picture(f) => f,
+                Decoded::Lost(_, e) => return Err(EngineError::Media(path.display().to_string(), e)),
+            };
             self.cache.insert(id, &f);
             let n = f.frame_number;
             return Ok((f, id, n));

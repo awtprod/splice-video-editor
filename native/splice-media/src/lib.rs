@@ -64,7 +64,7 @@ pub use index::{FrameIndex, IndexSource, Keyframe, Numbering};
 pub use index_cache::{FileIdentity, IndexCache, IndexCacheStats};
 pub use input::{InputOptions, Interrupter};
 pub use pool::{DecoderPool, PoolConfig, PoolStats, PooledDecoder};
-pub use readahead::{Direction, ReadAhead, ReadAheadStats};
+pub use readahead::{Decoded, Direction, ReadAhead, ReadAheadStats};
 pub use time::{FrameRate, InexactTime, Rational, Time, Timestamp};
 pub use video::{HwPreference, HwStatus, SeekStats, ThreadKind, Timecode, VideoDecoder, VideoInfo, VideoOptions};
 
@@ -75,7 +75,7 @@ use std::sync::Once;
 
 /// Errors from opening or decoding media.
 /// See the crate documentation for which errors are fatal.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Error {
     /// FFmpeg failed opening, demuxing or seeking.
     Ffmpeg(ffmpeg_next::Error),

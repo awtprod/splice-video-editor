@@ -21,6 +21,12 @@
 //!    up: it was right a moment ago, and will be again in as long;
 //! 4. nothing yet: the whole picture before stays on the monitor until its decoder has the first.
 //!
+//! A picture that cannot be decoded (a damaged file) is what its source shows at its place, as it is
+//! at rest and in an export: the frame fails with the decoder's reason, which the decoder's thread
+//! has found out. In a damaged stretch nothing is waited for longer than a late picture is, and
+//! where finding out takes long (a disk with bad sectors) it is said once the last picture is
+//! [`MAX_LAG`] old.
+//!
 //! A cut starts anew. A clip that begins behind where the decoder of the one before it is, by one
 //! frame or a thousand, is never played by that decoder as it goes on: it has one prepared, or one
 //! that is done with its clip is sent there. And no picture from before a cut stands in after it,
@@ -42,7 +48,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use splice_media::{Direction, FrameIndex, PooledDecoder, ReadAhead, Time, VideoFrame};
+use splice_media::{Decoded, Direction, FrameIndex, PooledDecoder, ReadAhead, Time};
 use splice_model::{FrameRate, Project};
 use splice_render::Gpu;
 
@@ -78,6 +84,8 @@ pub struct PlaybackStats {
     /// Source frames that were late: a picture before them was shown in their place
     /// ([`PlaybackSession::hold_late`]).
     pub held: u64,
+    /// Source frames that cannot be decoded: told in their place.
+    pub lost: u64,
     pub restarts: u64,
     /// Times a decoder that could not keep up went on from a keyframe ahead.
     pub jumps: u64,
@@ -145,7 +153,7 @@ struct Worker {
     from: u64,
     /// The last frame handed to the engine: shown again while the next one is late, and taken
     /// once when the program and the multicam viewer show the same angle.
-    shown: Option<VideoFrame>,
+    shown: Option<Decoded>,
     /// When it was last read for the picture on screen, and in which round of reading
     /// ([`PlaybackSession::round`]); `None`: prepared for a clip ahead.
     used: Option<(Instant, u64)>,
@@ -168,7 +176,7 @@ impl Worker {
         let forward = |a: u64, b: u64| if w.backwards { a as f64 - b as f64 } else { b as f64 - a as f64 };
         let clock = (w.at - spot.at).unsigned_abs() as f64;
         let on = forward(spot.n, w.n);
-        let past = self.shown.as_ref().map_or(0.0, |f| -forward(f.frame_number, w.n));
+        let past = self.shown.as_ref().map_or(0.0, |f| -forward(f.number(), w.n));
         // (Sent ahead to a keyframe, for being late.)
         let past_it = past > 0.0 || forward(self.from, w.n) < 0.0;
         if same_clip(spot, w) && on < 0.0 {
@@ -216,8 +224,9 @@ impl Worker {
 
     /// The first picture at `w`, however long its decoder takes: it is on its way there, and
     /// decoding the same again for the drawing would take longer. A decoder that is past it already
-    /// is sent back. `None`: it cannot be decoded.
-    fn first(&mut self, w: &Wanted) -> Option<VideoFrame> {
+    /// is sent back. One that cannot be decoded is told as soon as the decoder knows. `None`: the
+    /// decoder's thread has ended.
+    fn first(&mut self, w: &Wanted) -> Option<Decoded> {
         let mut sent = false;
         loop {
             let got = self.ahead.wait_due(self.generation, w.n, self.direction, FIRST);
@@ -718,7 +727,8 @@ impl PlaybackSession {
                     // the first smaller one comes. (Never the other way: a small picture is not
                     // kept as a whole one.)
                     let shown = self.workers[..k].iter().find(|o| {
-                        o.path == w.path && o.reduce < engine.reduce && o.due.n.abs_diff(w.n) <= 2 * w.step + 2
+                        let on = o.off(o.due, w, o.reduce);
+                        o.reduce < engine.reduce && on.is_some_and(|off| same_clip(o.due, w) || off <= 1.0)
                     });
                     let shown = shown.and_then(|o| o.shown.clone());
                     self.workers[k].shown = shown;
@@ -750,10 +760,10 @@ impl PlaybackSession {
             }
             let place = w.place.or(worker.due.place);
             worker.due = Spot { place, ..w.spot() };
-            let has = |worker: &Worker| worker.shown.as_ref().is_some_and(|f| f.frame_number == w.n);
+            let has = |worker: &Worker| worker.shown.as_ref().is_some_and(|f| f.number() == w.n);
             if !has(worker) {
                 // The clock stepped back: its decoder is past the one due.
-                let past = |f: &VideoFrame| if w.backwards { f.frame_number < w.n } else { f.frame_number > w.n };
+                let past = |f: &Decoded| if w.backwards { f.number() < w.n } else { f.number() > w.n };
                 let stepped_back = worker.shown.as_ref().is_some_and(past);
                 let left = deadline.saturating_duration_since(Instant::now());
                 let got = if self.hold_late {
@@ -766,25 +776,35 @@ impl PlaybackSession {
                     }
                 } else {
                     let (g, n) = (worker.generation, w.n);
-                    worker.ahead.take(g, n).or_else(|| worker.ahead.wait(g, n, left))
+                    worker.ahead.take(g, n).or_else(|| worker.ahead.wait(g, n, left)).map(Decoded::Picture)
                 };
                 // (Nor is one left out between the two clips shown.)
-                let left_out = |f: &VideoFrame| {
-                    if w.backwards { f.frame_number > worker.from } else { f.frame_number < worker.from }
-                };
+                let left_out =
+                    |f: &Decoded| if w.backwards { f.number() > worker.from } else { f.number() < worker.from };
                 let got = got.filter(|f| !left_out(f));
                 // Off the step a worker plays at (1.5× speed), the frame is only in the cache.
-                let exact = got.as_ref().is_some_and(|f| f.frame_number == w.n);
+                let exact = matches!(&got, Some(Decoded::Picture(f)) if f.frame_number == w.n);
                 let got = match worker.source {
-                    Some(id) if self.hold_late && !exact => engine.cache.get(id, w.n).or(got),
+                    Some(id) if self.hold_late && !exact => engine.cache.get(id, w.n).map(Decoded::Picture).or(got),
                     _ => got,
                 };
                 match got {
                     Some(f) => {
-                        self.stats.ready += u64::from(f.frame_number == w.n);
+                        let there = u64::from(f.number() == w.n);
+                        match f {
+                            Decoded::Picture(_) => self.stats.ready += there,
+                            Decoded::Lost(..) => self.stats.lost += there,
+                        }
                         worker.shown = Some(f);
                     }
                     None => self.repeated |= moved && self.hold_late && worker.shown.is_some(),
+                }
+                if self.hold_late
+                    && !has(worker)
+                    && let Some(e) = failing(worker, w)
+                {
+                    worker.shown = Some(Decoded::Lost(w.n, e));
+                    self.stats.lost += 1;
                 }
                 if !has(worker) {
                     if self.hold_late && worker.shown.is_some() {
@@ -797,7 +817,7 @@ impl PlaybackSession {
                 }
             }
             if let Some(f) = &worker.shown
-                && (self.hold_late || f.frame_number == w.n)
+                && (self.hold_late || f.number() == w.n)
             {
                 engine.prefetched.insert((w.path.clone(), w.n), (f.clone(), worker.stamp));
             }
@@ -822,10 +842,17 @@ impl PlaybackSession {
     }
 }
 
+/// Why `w` is late, when its decoder fails at one picture after the other and takes long over it
+/// (a disk with bad sectors): the picture before does not stand in for that for long.
+fn failing(worker: &Worker, w: &Wanted) -> Option<splice_media::Error> {
+    let late = worker.shown.as_ref()?.number().abs_diff(w.n) as f64;
+    (late > MAX_LAG * worker.fps * worker.step as f64).then(|| worker.ahead.failing())?
+}
+
 /// Starts a decoder that has fallen more than [`MAX_LAG`] behind `w` again at a keyframe ahead of
 /// it: from anywhere else it would first decode pictures whose time has passed.
 fn catch_up(worker: &mut Worker, w: &Wanted) -> bool {
-    let Some(shown) = worker.shown.as_ref().map(|f| f.frame_number) else { return false };
+    let Some(shown) = worker.shown.as_ref().map(Decoded::number) else { return false };
     // Still on its way to where it was sent.
     let behind = |a: u64, b: u64| if w.backwards { a > b } else { a < b };
     if behind(w.n, worker.from) {
@@ -856,7 +883,7 @@ fn catch_up(worker: &mut Worker, w: &Wanted) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use splice_media::{FrameCache, VideoDecoder, VideoOptions, readahead::Owned};
+    use splice_media::{Error, FrameCache, VideoDecoder, VideoOptions, readahead::Owned};
     use splice_testmedia as tm;
 
     /// A decoder far behind goes on from the next keyframe that leaves it time to get there, a
@@ -875,7 +902,7 @@ mod tests {
         let dec = VideoDecoder::open(&file, &VideoOptions::default()).unwrap();
         let index = dec.index().clone();
         let mut frames = VideoDecoder::open(&file, &VideoOptions::default()).unwrap();
-        let mut at = |n: u64| Some(frames.seek_frame(n).unwrap());
+        let mut at = |n: u64| Some(Decoded::Picture(frames.seek_frame(n).unwrap()));
         let mut worker = Worker {
             path: file.clone(),
             ahead: ReadAhead::for_decoder(Owned(dec), FrameCache::new(1 << 20), 2).unwrap(),
@@ -930,8 +957,102 @@ mod tests {
         assert!(worker.off(worker.due, &clip(2, 26, 25), 0).is_none(), "past it");
         assert_eq!(worker.off(worker.due, &clip(1, 26, 26), 0), Some(0.0), "the clip it was sent ahead in");
         assert!(worker.ahead.wait_due(worker.generation, 48, Direction::Forward, FIRST).is_some());
-        assert_eq!(worker.first(&clip(2, 26, 25)).map(|f| f.frame_number), Some(26));
+        assert_eq!(worker.first(&clip(2, 26, 25)).map(|f| f.number()), Some(26));
         drop(worker);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A decoder that is late because it fails at one picture after the other: for a moment the
+    /// last picture stays up, then it is said, also when nobody waits any more for the one it failed
+    /// at. One that is late for another reason keeps the picture.
+    #[test]
+    fn a_decoder_that_is_late_for_failing_is_told() {
+        let dir = tm::scratch("failing");
+        let codec = ["-c:v", "prores_ks", "-pix_fmt", "yuv422p10le"];
+        let good = tm::numbered(
+            &dir.join("g.mov"),
+            &tm::Numbered { rate: "24", seconds: 4.0, codec: &codec, ..Default::default() },
+        );
+        let bad = dir.join("b.mov");
+        let mut bytes = std::fs::read(&good).unwrap();
+        let n = bytes.len();
+        bytes[n * 4 / 10..n * 8 / 10].fill(0);
+        std::fs::write(&bad, bytes).unwrap();
+        for (file, fails) in [(&good, false), (&bad, true)] {
+            let dec = VideoDecoder::open(file, &VideoOptions::default()).unwrap();
+            let index = dec.index().clone();
+            let mut worker = Worker {
+                path: file.clone(),
+                ahead: ReadAhead::for_decoder(Owned(dec), FrameCache::new(1 << 20), 2).unwrap(),
+                stamp: None,
+                source: None,
+                index,
+                fps: 24.0,
+                reduce: 0,
+                frame_bytes: 0,
+                threads: 1,
+                generation: 0,
+                direction: Direction::Forward,
+                step: 1,
+                due: Spot { n: 0, at: 0, place: None },
+                planned: Spot { n: 0, at: 0, place: None },
+                rests: false,
+                from: 0,
+                shown: Some(Decoded::Lost(47, Error::OutOfRange(47))),
+                used: None,
+            };
+            let want =
+                |n: u64| Wanted { path: file.clone(), n, at: 0, step: 1, pace: 1.0, backwards: false, place: None };
+            // It has tried 48, and is sent on before anybody took the answer.
+            worker.play(48);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while worker.ahead.is_coming(worker.generation, 48) {
+                assert!(Instant::now() < deadline, "it tries");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            worker.ahead.pause();
+            assert!(failing(&worker, &want(56)).is_none(), "nine frames late");
+            assert_eq!(failing(&worker, &want(57)).is_some(), fails, "ten frames late");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file that does not open (it may take a disk seconds to say so) is not tried again for each
+    /// picture while it plays, but after a while, when it is another version, and at rest.
+    #[test]
+    fn a_file_that_does_not_open_is_not_tried_for_each_picture() {
+        let gpu = match Gpu::new(&splice_render::GpuOptions { software: true, ..Default::default() }) {
+            Ok(gpu) => gpu,
+            Err(_) if std::env::var_os("SPLICE_ALLOW_NO_GPU").is_some() => return,
+            Err(e) => panic!("{e}"),
+        };
+        let dir = tm::scratch("unopened");
+        let file = dir.join("no.mov");
+        std::fs::write(&file, vec![7u8; 100_000]).unwrap();
+        let project = serde_json::json!({"name": "no", "width": 64, "height": 32, "fps": 24,
+            "media": [{"id": "m", "name": "m", "src": file.to_string_lossy(), "type": "video", "duration": 1}],
+            "clips": [{"id": "a", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0}]});
+        let p = splice_model::migrate::open_any(&project.to_string()).unwrap().project;
+        let target = splice_render::Compositor::target(&gpu, 64, 32).unwrap();
+        let mut e = Engine::new(&gpu, crate::EngineOptions::default());
+        let mut session = PlaybackSession::new(SequenceId::Main, 1.0);
+        session.hold_late = true;
+        let tried = |e: &Engine| e.unopened.get(&file).map(|u| u.0);
+        let mut play = |e: &mut Engine, f: i64| session.render(e, &gpu, &p, p.frame_rate.frames(f), &target).is_ok();
+        assert!(!play(&mut e, 0));
+        let first = tried(&e).unwrap();
+        assert!(!play(&mut e, 1));
+        assert!(tried(&e) == Some(first) || first.elapsed() >= crate::render::REOPEN);
+        // After a while.
+        e.unopened.get_mut(&file).unwrap().0 = first - crate::render::REOPEN;
+        assert!(!play(&mut e, 2));
+        assert!(tried(&e).unwrap() > first);
+        let played = tried(&e).unwrap();
+        assert!(e.render(&gpu, &p, &SequenceId::Main, p.frame_rate.frames(3), &target).is_err());
+        assert!(tried(&e).unwrap() > played, "at rest it is tried each time");
+        tm::numbered(&file, &tm::Numbered { rate: "24", codec: &["-c:v", "prores_ks"], ..Default::default() });
+        assert!(play(&mut e, 4), "another version");
+        assert!(tried(&e).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
