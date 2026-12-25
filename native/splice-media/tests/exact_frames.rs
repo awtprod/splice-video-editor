@@ -430,3 +430,41 @@ fn intra_only_mov_with_an_edit_list() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A cut out of a Matroska file kept as it was, its first pictures before zero: FFmpeg gives those
+/// no timestamp at all, so a keyframe's place on the clock is not where it is in the file.
+#[test]
+fn matroska_with_pictures_before_zero() {
+    if !tm::has_encoder("libx264") {
+        assert!(std::env::var_os("SPLICE_TEST_REQUIRE_ALL").is_none());
+        return;
+    }
+    let dir = tm::scratch("before-zero");
+    // Groups longer than what is before zero, and several of them in it.
+    for (gop, before) in [("25", "0.4"), ("25", "1.5"), ("5", "0.4"), ("5", "1.7")] {
+        let codec = ["-c:v", "libx264", "-g", gop, "-bf", "2", "-pix_fmt", "yuv420p"];
+        let spec = tm::Numbered { rate: "25", seconds: 5.0, codec: &codec, ..Default::default() };
+        let plain = tm::numbered(&dir.join("plain.mkv"), &spec);
+        let file = dir.join(format!("{gop}-{before}.mkv"));
+        let (from, to, early) = (plain.to_string_lossy(), file.to_string_lossy(), format!("-{before}"));
+        tm::ffmpeg(&["-itsoffset", &early, "-i", &from, "-c", "copy", "-avoid_negative_ts", "disabled", &to]);
+        let what = format!("groups of {gop}, {before} s before zero");
+        // (ffprobe counts only the pictures that have a time.)
+        let mut dec = VideoDecoder::open(&file, &VideoOptions::default()).unwrap();
+        assert_eq!((dec.info().frame_count, dec.index().numbering), (125, Numbering::OutputOrder), "{what}");
+        for n in 0..125 {
+            assert_eq!(shown_number(&dec.next_frame().unwrap().unwrap()), n, "{what}: played");
+        }
+        let mut rng = tm::Rng::new(125);
+        for t in (0..125).chain((0..60).map(|_| rng.below(124))) {
+            assert_eq!(shown_number(&dec.seek_frame(t).unwrap()), t, "{what}: seek {t}");
+            assert_eq!(dec.last_seek.attempts, 1, "{what}: seek {t}");
+            // (From its own group, or the one before.)
+            assert!(dec.last_seek.frames_decoded <= 2 * gop.parse::<u32>().unwrap(), "{what}: {:?}", dec.last_seek);
+            if t < 124 {
+                assert_eq!(shown_number(&dec.next_frame().unwrap().unwrap()), t + 1, "{what}: after seek {t}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

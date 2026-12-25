@@ -887,6 +887,23 @@ impl VideoDecoder {
                 }
                 return Ok(());
             }
+        } else if self.untimed() && kf.pos >= 0 {
+            // Pictures without a timestamp (those before zero in a Matroska file) are numbered on
+            // a grid of their own, so `kf.pts` is no place in the file. By the packet's own
+            // timestamp then (it is at or before the keyframe), and on to its very packet;
+            // where that has none either, from the beginning.
+            let found = ffi::seek_stream(&mut self.input, self.stream, kf.dts, ffi::SEEK_BACKWARD).is_ok();
+            self.reset_decoder();
+            if found && self.read_to_packet(kf.pos, 0)? {
+                return Ok(());
+            }
+            self.rewind()?;
+            if self.read_to_packet(kf.pos, 0)? {
+                self.next_output = kf.decode_index as u64;
+                return Ok(());
+            }
+            // (No packet is there now: decoded from the beginning, and counted.)
+            return self.rewind();
         } else {
             // By the keyframe's presentation timestamp: demuxers index samples by a timestamp
             // at or below it (MOV/MP4 by decode time, which an edit list shifts relative to
@@ -930,9 +947,15 @@ impl VideoDecoder {
         }
     }
 
+    /// Pictures without a timestamp in a file that is sought by time.
+    fn untimed(&self) -> bool {
+        !self.stream_format && self.index.numbering == Numbering::OutputOrder && self.index.missing_timestamps > 0
+    }
+
     fn rewind(&mut self) -> Result<()> {
         self.input.arm();
-        if ffi::seek_stream(&mut self.input, self.stream, i64::MIN / 2, ffi::SEEK_BACKWARD).is_err() {
+        // (No seek by time reaches a picture that has none: the file is opened again.)
+        if self.untimed() || ffi::seek_stream(&mut self.input, self.stream, i64::MIN / 2, ffi::SEEK_BACKWARD).is_err() {
             self.input = crate::input::open_with(&self.path, &self.input_options, &self.interrupt)?;
         }
         self.reset_decoder();
