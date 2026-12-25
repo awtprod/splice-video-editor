@@ -55,6 +55,21 @@ pub enum Primaries {
     DciP3,
     DisplayP3,
     Ebu3213,
+    /// Sony S-Gamut and S-Gamut3 (the same primaries).
+    SGamut3,
+    SGamut3Cine,
+    /// Panasonic V-Gamut.
+    VGamut,
+    /// Canon Cinema Gamut.
+    CinemaGamut,
+    /// ARRI Wide Gamut 3 (ALEXA Wide Gamut) and 4.
+    ArriWideGamut3,
+    ArriWideGamut4,
+    /// DJI D-Gamut.
+    DGamut,
+    AppleWideGamut,
+    /// Blackmagic Wide Gamut Gen 5.
+    BmdWideGamut5,
     Unknown,
 }
 
@@ -73,6 +88,25 @@ impl Primaries {
             Primaries::DciP3 => [[0.680, 0.320], [0.265, 0.690], [0.150, 0.060], [0.314, 0.351]],
             Primaries::DisplayP3 => [[0.680, 0.320], [0.265, 0.690], [0.150, 0.060], D65],
             Primaries::Ebu3213 => [[0.630, 0.340], [0.295, 0.605], [0.155, 0.077], D65],
+            // Sony, "Technical Summary for S-Gamut3.Cine/S-Log3 and S-Gamut3/S-Log3".
+            Primaries::SGamut3 => [[0.730, 0.280], [0.140, 0.855], [0.100, -0.050], D65],
+            Primaries::SGamut3Cine => [[0.766, 0.275], [0.225, 0.800], [0.089, -0.087], D65],
+            // Panasonic, "V-Log/V-Gamut Reference Manual", Rev. 1.0.
+            Primaries::VGamut => [[0.730, 0.280], [0.165, 0.840], [0.100, -0.030], D65],
+            // Canon's input transforms in ACES (canon/CSC.Canon.CLog2_CGamut_to_ACES).
+            Primaries::CinemaGamut => [[0.740, 0.270], [0.170, 1.140], [0.080, -0.100], D65],
+            // ARRI, "ALEXA Log C Curve: Usage in VFX".
+            Primaries::ArriWideGamut3 => [[0.6840, 0.3130], [0.2210, 0.8480], [0.0861, -0.1020], D65],
+            // ARRI, "ARRI LogC4 Logarithmic Color Space Specification".
+            Primaries::ArriWideGamut4 => [[0.7347, 0.2653], [0.1424, 0.8576], [0.0991, -0.0308], D65],
+            // DJI, "White Paper on D-Log and D-Gamut of DJI Cinema Color System".
+            Primaries::DGamut => [[0.71, 0.31], [0.21, 0.88], [0.09, -0.08], D65],
+            // Apple's input transform in ACES (apple/CSC.Apple.AppleLog2_to_ACES).
+            Primaries::AppleWideGamut => [[0.725, 0.301], [0.221, 0.814], [0.068, -0.076], D65],
+            // Blackmagic Design's in ACES (blackmagic_design/CSC.Blackmagic.BMDFilm_WideGamut_Gen5_to_ACES).
+            Primaries::BmdWideGamut5 => {
+                [[0.7177215, 0.3171181], [0.2280410, 0.8615690], [0.1005841, -0.0820452], [0.3127170, 0.3290312]]
+            }
             Primaries::Xyz | Primaries::Unknown => return None,
         })
     }
@@ -167,11 +201,16 @@ pub enum Transfer {
     Log316,
     /// SMPTE ST 428-1 (DCDM, γ 2.6 with the 52.37/48 scale; H.273 17).
     Smpte428,
+    /// A camera's log curve ([`crate::camera`]): no stream tag means it, a project chooses it.
+    Camera(crate::camera::CameraCurve, crate::camera::Levels),
 }
 
 impl Transfer {
     pub fn is_hdr(self) -> bool {
         matches!(self, Transfer::Pq | Transfer::Hlg)
+    }
+    pub fn is_camera(self) -> bool {
+        matches!(self, Transfer::Camera(..))
     }
 }
 

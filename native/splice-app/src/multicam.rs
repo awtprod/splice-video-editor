@@ -410,6 +410,7 @@ pub fn multicam_item(
     m.source_marks = None;
     m.color_label = None;
     m.input_lut = None;
+    m.input_color = None;
     m.raw = None;
     m.duration = total;
     m.bin = bin;

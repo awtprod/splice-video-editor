@@ -367,3 +367,28 @@ fn a_hidden_clips_sound_copy_never_takes_another_clips_id() {
         assert_eq!(ids.len(), clips.len(), "{name}: every clip has its own id");
     }
 }
+
+/// An input colour is not in any of these formats: the report names it once for the file that
+/// has it, and nothing is said of the others.
+#[test]
+fn an_input_colour_is_named_as_not_carried() {
+    let mut project = common::synthetic();
+    let plain = export(&project, &["fcpxml", "xmeml", "otio", "edl"]);
+    assert!(!plain.report.contains("input colour"));
+    for m in project["media"].as_array_mut().unwrap() {
+        if m["id"] == "camera_a" {
+            m["inputColor"] = json!({"space": "sony-slog3-cine", "detected": true});
+        }
+    }
+    let exported = export(&project, &["fcpxml", "xmeml", "otio", "edl"]);
+    let lines: Vec<&str> = exported.report.lines().filter(|l| l.contains("input colour")).collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("input colour (Sony S-Log3 / S-Gamut3.Cine) of its source is not carried"));
+    // The files themselves are the same.
+    for ((name, a), (_, b)) in plain.files.iter().zip(&exported.files) {
+        if let (Content::Text(a), Content::Text(b)) = (a, b) {
+            let differs: Vec<_> = a.lines().zip(b.lines()).filter(|(a, b)| a != b).collect();
+            assert!(differs.iter().all(|(a, _)| !a.contains("camera_a")), "{name}: {differs:?}");
+        }
+    }
+}

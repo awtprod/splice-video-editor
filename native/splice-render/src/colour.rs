@@ -118,6 +118,34 @@ pub struct HdrPrimaries {
     pub gains: [f32; 3],
 }
 
+impl HdrPrimaries {
+    /// Changes nothing (one side of a pair of grade keyframes may be neutral).
+    pub const NEUTRAL: HdrPrimaries = HdrPrimaries { slope_offset: None, saturation: None, gains: [1.0; 3] };
+}
+
+/// The colour wheels in an HDR program: the formula of the SDR wheels on the light's 2.4-encoded
+/// value (reference white at 1), without its clamps, so highlights over white are turned with
+/// the rest instead of cut. Up to white it gives what the SDR wheels give.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HdrWheels {
+    pub lift: [f32; 3],
+    /// The exponent (`2^-gamma`).
+    pub power: [f32; 3],
+    pub gain: [f32; 3],
+    pub offset: [f32; 3],
+}
+
+impl HdrWheels {
+    /// One pixel of light, on the CPU (tests).
+    pub fn apply(&self, lin: [f32; 3]) -> [f32; 3] {
+        [0, 1, 2].map(|c| {
+            let e = lin[c].max(0.0).powf(1.0 / 2.4) + self.offset[c];
+            let v = self.gain[c] * (e + self.lift[c] * (1.0 - e));
+            v.max(0.0).powf(self.power[c]).powf(2.4)
+        })
+    }
+}
+
 /// The HDR-to-SDR conversion of the reference (`media_proxy.py` `HDR_TO_REC709`): PQ or HLG to
 /// linear light with `ref_white` cd/m² at 1.0, BT.709 primaries, FFmpeg's `tonemap=mobius` with
 /// `param` and `peak` on the largest component, and the BT.1886 inverse EOTF.
@@ -140,6 +168,11 @@ impl Default for ToneMap {
 pub struct ColourChain {
     /// HDR sources: primaries before the tone map.
     pub hdr: Option<HdrPrimaries>,
+    /// Grade keyframes of a source graded in light (a camera's log, or any in an HDR program):
+    /// the primaries of the next keyframe, mixed in light by [`LayerColour::mix`]. Needs `hdr`.
+    pub hdr_next: Option<HdrPrimaries>,
+    /// HDR programs: the colour wheels.
+    pub wheels: Option<HdrWheels>,
     /// A technical input LUT at full strength (`media.inputLut`).
     pub input: Option<Arc<Lut>>,
     /// The grade (keyframe A).
@@ -156,6 +189,7 @@ impl ColourChain {
     /// Whether the chain changes anything (an HDR tone map is decided by the source, not here).
     pub fn is_identity(&self) -> bool {
         self.hdr.is_none()
+            && self.wheels.is_none()
             && self.input.is_none()
             && self.grade.is_identity()
             && self.next.as_ref().is_none_or(GradeTables::is_identity)
@@ -197,7 +231,8 @@ impl ColourChain {
         if let Some(n) = &self.next {
             tables(&mut h, n);
         }
-        if let Some(p) = &self.hdr {
+        for p in [&self.hdr, &self.hdr_next].into_iter().flatten() {
+            6u8.hash(&mut h);
             if let Some(so) = p.slope_offset {
                 floats(&mut h, &so);
             }
@@ -205,6 +240,12 @@ impl ColourChain {
                 floats(&mut h, &m.concat());
             }
             floats(&mut h, &p.gains);
+        }
+        if let Some(w) = &self.wheels {
+            7u8.hash(&mut h);
+            for v in [w.lift, w.power, w.gain, w.offset] {
+                floats(&mut h, &v);
+            }
         }
         self.input.as_ref().map(|l| l.fingerprint()).hash(&mut h);
         self.look.as_ref().map(|(l, m)| (l.fingerprint(), m.to_bits())).hash(&mut h);
@@ -444,7 +485,9 @@ mod hdr {
     pub const INPUT: usize = 25; // kind, size, min xyz, max xyz
     pub const LOOK: usize = 33; // kind, size, min xyz, max xyz, mix
     pub const HDR: usize = 42; // slope, offset, gains xyz, matrix 9, flags
-    pub const LEN: usize = 64;
+    pub const NEXT: usize = 56; // the next keyframe's, as HDR
+    pub const WHEELS: usize = 70; // lift, power, gain, offset: 3 each
+    pub const LEN: usize = 82;
 }
 
 const F_PRE_A: u32 = 1;
@@ -461,6 +504,10 @@ const F_LOOK: u32 = 1024;
 const F_CLAMP: u32 = 2048;
 const F_HDR_SO: u32 = 4096;
 const F_HDR_SAT: u32 = 8192;
+const F_HDR_NEXT: u32 = 16384;
+const F_NEXT_SO: u32 = 32768;
+const F_NEXT_SAT: u32 = 65536;
+const F_WHEELS: u32 = 131072;
 
 /// The f32 contents of a chain's table buffer.
 fn table_buffer(chain: &ColourChain) -> Vec<f32> {
@@ -517,23 +564,29 @@ fn table_buffer(chain: &ColourChain) -> Vec<f32> {
     if chain.clamp {
         flags |= F_CLAMP;
     }
-    let h = hdr::HDR;
-    match &chain.hdr {
-        Some(p) => {
-            if let Some([s, o]) = p.slope_offset {
-                out[h] = s;
-                out[h + 1] = o;
-                flags |= F_HDR_SO;
-            }
-            out[h + 2..h + 5].copy_from_slice(&p.gains);
-            if let Some(m) = p.saturation {
-                for r in 0..3 {
-                    out[h + 5 + r * 3..h + 8 + r * 3].copy_from_slice(&m[r]);
-                }
-                flags |= F_HDR_SAT;
-            }
+    let primaries = |out: &mut Vec<f32>, p: &HdrPrimaries, h: usize, f_so: u32, f_sat: u32| {
+        let mut flags = 0;
+        if let Some([s, o]) = p.slope_offset {
+            out[h] = s;
+            out[h + 1] = o;
+            flags |= f_so;
         }
-        None => out[h + 2..h + 5].copy_from_slice(&[1.0; 3]),
+        out[h + 2..h + 5].copy_from_slice(&p.gains);
+        if let Some(m) = p.saturation {
+            for r in 0..3 {
+                out[h + 5 + r * 3..h + 8 + r * 3].copy_from_slice(&m[r]);
+            }
+            flags |= f_sat;
+        }
+        flags
+    };
+    flags |= primaries(&mut out, &chain.hdr.unwrap_or(HdrPrimaries::NEUTRAL), hdr::HDR, F_HDR_SO, F_HDR_SAT);
+    if let Some(p) = &chain.hdr_next {
+        flags |= F_HDR_NEXT | primaries(&mut out, p, hdr::NEXT, F_NEXT_SO, F_NEXT_SAT);
+    }
+    if let Some(w) = &chain.wheels {
+        out[hdr::WHEELS..hdr::WHEELS + 12].copy_from_slice(&[w.lift, w.power, w.gain, w.offset].concat());
+        flags |= F_WHEELS;
     }
     out[hdr::FLAGS] = flags as f32;
     out
@@ -614,7 +667,7 @@ fn {name}(rgb: vec3<f32>, mix_: f32) -> vec3<f32> {{
 }
 
 /// The WGSL functions of the chain: `colour_chain(w, mix) -> vec3<f32>` on the working signal and
-/// `hdr_primaries(lin) -> vec3<f32>` before a tone map.
+/// `hdr_primaries(lin, mix) -> vec3<f32>` and `hdr_wheels(lin) -> vec3<f32>` on light.
 pub(crate) fn chain_wgsl() -> String {
     let mut s = String::from(CHAIN_WGSL);
     s.push_str(&trilinear_fn("tri_tb", "tv"));
@@ -672,7 +725,6 @@ fn {name}(rgb: vec3<f32>) -> vec3<f32> {{
     };
     s.push_str(&side("grade_a", hdr::A, [F_PRE_A, F_MAT_A, F_POST_A, F_HS_A]));
     s.push_str(&side("grade_b", hdr::B, [F_PRE_B, F_MAT_B, F_POST_B, F_HS_B]));
-    let h = hdr::HDR;
     let _ = write!(
         s,
         r#"
@@ -686,7 +738,14 @@ fn colour_chain(rgb: vec3<f32>, mix_: f32) -> vec3<f32> {{
     }}
     return a;
 }}
-fn hdr_primaries(lin_in: vec3<f32>) -> vec3<f32> {{
+"#,
+        input = F_INPUT,
+        next = F_NEXT,
+    );
+    let light = |name: &str, h: usize, so: u32, sat: u32| {
+        format!(
+            r#"
+fn {name}(lin_in: vec3<f32>) -> vec3<f32> {{
     var lin = lin_in;
     let so = hflag({so}u);
     let sat = hflag({sat}u);
@@ -704,24 +763,43 @@ fn hdr_primaries(lin_in: vec3<f32>) -> vec3<f32> {{
     return lin * vec3<f32>(tb[{g0}u], tb[{g1}u], tb[{g2}u]);
 }}
 "#,
-        input = F_INPUT,
-        next = F_NEXT,
-        so = F_HDR_SO,
-        sat = F_HDR_SAT,
-        h0 = h,
-        h1 = h + 1,
-        g0 = h + 2,
-        g1 = h + 3,
-        g2 = h + 4,
-        s0 = h + 5,
-        s1 = h + 6,
-        s2 = h + 7,
-        s3 = h + 8,
-        s4 = h + 9,
-        s5 = h + 10,
-        s6 = h + 11,
-        s7 = h + 12,
-        s8 = h + 13,
+            h0 = h,
+            h1 = h + 1,
+            g0 = h + 2,
+            g1 = h + 3,
+            g2 = h + 4,
+            s0 = h + 5,
+            s1 = h + 6,
+            s2 = h + 7,
+            s3 = h + 8,
+            s4 = h + 9,
+            s5 = h + 10,
+            s6 = h + 11,
+            s7 = h + 12,
+            s8 = h + 13,
+        )
+    };
+    s.push_str(&light("hdr_a", hdr::HDR, F_HDR_SO, F_HDR_SAT));
+    s.push_str(&light("hdr_b", hdr::NEXT, F_NEXT_SO, F_NEXT_SAT));
+    let w = hdr::WHEELS;
+    let _ = write!(
+        s,
+        r#"
+fn hdr_primaries(lin: vec3<f32>, mix_: f32) -> vec3<f32> {{
+    let a = hdr_a(lin);
+    if (hflag({F_HDR_NEXT}u) && mix_ > 0.0) {{ return a + (hdr_b(lin) - a) * mix_; }}
+    return a;
+}}
+fn hdr_wheels(lin: vec3<f32>) -> vec3<f32> {{
+    if (!hflag({F_WHEELS}u)) {{ return lin; }}
+    let e = pow(max(lin, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) + tv({o}u);
+    let v = tv({g}u) * (e + tv({w}u) * (vec3<f32>(1.0) - e));
+    return pow(max(v, vec3<f32>(0.0)), tv({p}u) * 2.4);
+}}
+"#,
+        p = w + 3,
+        g = w + 6,
+        o = w + 9,
     );
     s
 }

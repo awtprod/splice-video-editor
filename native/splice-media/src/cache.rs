@@ -84,6 +84,29 @@ struct Inner {
 }
 
 impl Inner {
+    fn tick(&mut self) -> u64 {
+        self.tick += 1;
+        self.tick
+    }
+
+    /// Marks a cached frame as used now.
+    fn mark(&mut self, key: Key) -> Option<VideoFrame> {
+        let tick = self.tick();
+        let (frame, used) = self.frames.get_mut(&key)?;
+        let old = std::mem::replace(used, tick);
+        let frame = frame.clone();
+        self.order.remove(&old);
+        self.order.insert(tick, key);
+        Some(frame)
+    }
+
+    fn remove(&mut self, key: &Key) -> Option<VideoFrame> {
+        let (f, used) = self.frames.remove(key)?;
+        self.order.remove(&used);
+        self.bytes -= f.byte_size();
+        Some(f)
+    }
+
     fn evict(&mut self, budget: usize) {
         while self.bytes + self.held > budget {
             let Some((_, oldest)) = self.order.pop_first() else { break };
@@ -124,6 +147,11 @@ impl FrameCache {
         self.budget
     }
 
+    /// What the pictures in queues leave of the budget.
+    pub(crate) fn free(&self) -> usize {
+        self.budget.saturating_sub(self.lock().held)
+    }
+
     pub fn stats(&self) -> CacheStats {
         let inner = self.lock();
         CacheStats { frames: inner.frames.len(), bytes: inner.bytes, held: inner.held, ..inner.stats }
@@ -132,22 +160,23 @@ impl FrameCache {
     /// Frame `n` of `source`, if cached (counts a hit or a miss and marks it recently used).
     pub fn get(&self, source: SourceId, n: u64) -> Option<VideoFrame> {
         let mut inner = self.lock();
-        inner.tick += 1;
-        let tick = inner.tick;
-        match inner.frames.get_mut(&(source, n)) {
-            Some((frame, used)) => {
-                let frame = frame.clone();
-                let old = std::mem::replace(used, tick);
-                inner.order.remove(&old);
-                inner.order.insert(tick, (source, n));
-                inner.stats.hits += 1;
-                Some(frame)
-            }
-            None => {
-                inner.stats.misses += 1;
-                None
-            }
+        let found = inner.mark((source, n));
+        match found {
+            Some(_) => inner.stats.hits += 1,
+            None => inner.stats.misses += 1,
         }
+        found
+    }
+
+    /// Frame `n`, taken out of the cache to wait in a queue (counts a hit or a miss).
+    pub(crate) fn take(&self, source: SourceId, n: u64) -> Option<VideoFrame> {
+        let mut inner = self.lock();
+        let found = inner.remove(&(source, n));
+        match found {
+            Some(_) => inner.stats.hits += 1,
+            None => inner.stats.misses += 1,
+        }
+        found
     }
 
     /// Whether frame `n` is cached (no statistics, no use).
@@ -162,21 +191,18 @@ impl FrameCache {
             return;
         }
         let mut inner = self.lock();
-        inner.tick += 1;
-        let tick = inner.tick;
         let key = (source, frame.frame_number);
-        if let Some((old, used)) = inner.frames.insert(key, (frame.clone(), tick)) {
-            inner.order.remove(&used);
-            inner.bytes -= old.byte_size();
-        }
+        inner.remove(&key);
+        let tick = inner.tick();
+        inner.frames.insert(key, (frame.clone(), tick));
         inner.order.insert(tick, key);
         inner.bytes += cost;
         inner.stats.inserts += 1;
         inner.evict(self.budget);
     }
 
-    /// Pictures of `bytes` in all wait in a queue, whether or not they are cached too: the
-    /// cache makes room for them, so that both together keep to the budget.
+    /// Pictures of `bytes` in all wait in a queue (and are not cached meanwhile): the cache makes
+    /// room for them, so that both together keep to the budget.
     pub(crate) fn hold(&self, bytes: usize) {
         let mut inner = self.lock();
         inner.held += bytes;
@@ -191,13 +217,9 @@ impl FrameCache {
     /// Drops every frame of `source`.
     pub fn forget(&self, source: SourceId) {
         let mut inner = self.lock();
-        let keys: Vec<(u64, Key)> =
-            inner.frames.iter().filter(|(k, _)| k.0 == source).map(|(k, (_, used))| (*used, *k)).collect();
-        for (used, key) in keys {
-            inner.order.remove(&used);
-            if let Some((f, _)) = inner.frames.remove(&key) {
-                inner.bytes -= f.byte_size();
-            }
+        let keys: Vec<Key> = inner.frames.keys().filter(|k| k.0 == source).copied().collect();
+        for key in keys {
+            inner.remove(&key);
         }
     }
 

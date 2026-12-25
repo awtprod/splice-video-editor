@@ -48,6 +48,8 @@ pub enum Purpose {
     OpenResolve,
     /// A `.cube` look for a clip.
     Lut(splice_model::ClipId),
+    /// A `.cube` input LUT for media items.
+    InputLut(Vec<MediaId>),
     /// A folder of `.cube` looks to browse.
     LutFolder,
     /// Where proxies go.
@@ -78,7 +80,7 @@ impl Purpose {
             Purpose::Relink(_) => "relink",
             Purpose::OpenPremiere => "premiere",
             Purpose::OpenResolve => "resolve",
-            Purpose::Lut(_) => "lut",
+            Purpose::Lut(_) | Purpose::InputLut(_) => "lut",
             Purpose::LutFolder => "lut-folder",
             Purpose::ProxyFolder => "proxy-folder",
             Purpose::ExportMarkers => "markers",
@@ -100,6 +102,7 @@ impl Purpose {
             Purpose::OpenPremiere => "Open a Premiere project",
             Purpose::OpenResolve => "Open a Resolve project or library",
             Purpose::Lut(_) => "Choose a look LUT",
+            Purpose::InputLut(_) => "Choose an input LUT",
             Purpose::LutFolder => "Choose a folder of LUTs",
             Purpose::ProxyFolder => "Choose a folder for proxies",
             Purpose::ExportMarkers => "Export markers",
@@ -143,7 +146,7 @@ impl Purpose {
             Purpose::SaveAs => path.extension().is_some_and(|e| e == crate::document::EXTENSION || e == "json"),
             Purpose::Import | Purpose::Relink(_) => crate::probe::is_media_file(path),
             Purpose::ImportFolder | Purpose::RelinkFolder | Purpose::LutFolder | Purpose::ProxyFolder => false,
-            Purpose::Lut(_) => path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cube")),
+            Purpose::Lut(_) | Purpose::InputLut(_) => path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cube")),
             Purpose::ExportMarkers => {
                 path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("txt"))
             }
@@ -957,12 +960,16 @@ impl SpliceApp {
                 };
                 self.pending.push(Command::Relink(id.clone(), p));
             }
-            Purpose::Lut(id) => {
+            Purpose::Lut(_) | Purpose::InputLut(_) => {
                 let Some(p) = chosen.into_iter().find(|p| b.entry_kind(p) == Some(false)) else {
                     b.error = Some("Choose a .cube file.".into());
                     return false;
                 };
-                self.pending.push(Command::LoadLut(id.clone(), p));
+                self.pending.push(match &b.purpose {
+                    Purpose::InputLut(ids) => Command::SetInput(ids.clone(), crate::input_colour::InputChoice::Lut(p)),
+                    Purpose::Lut(id) => Command::LoadLut(id.clone(), p),
+                    _ => return false,
+                });
             }
             Purpose::LutFolder => {
                 let dir = chosen.into_iter().find(|p| b.entry_kind(p) == Some(true)).unwrap_or_else(|| b.dir.clone());
@@ -2064,7 +2071,7 @@ impl SpliceApp {
                     Purpose::Relink(_) => "Relink",
                     Purpose::Import => "Import",
                     Purpose::OpenPremiere | Purpose::OpenResolve => "Read",
-                    Purpose::Lut(_) => "Apply",
+                    Purpose::Lut(_) | Purpose::InputLut(_) => "Apply",
                     Purpose::LutFolder => "Browse this folder",
                     Purpose::ProxyFolder => "Use this folder",
                     Purpose::ExportMarkers | Purpose::ExportCaptions => "Export",

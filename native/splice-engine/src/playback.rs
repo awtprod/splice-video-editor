@@ -7,15 +7,30 @@
 //! a cut inside one file has a decoder waiting on either side of it.
 //!
 //! A frame that is not ready in time is decoded synchronously (and counted as a miss), so every
-//! frame drawn is the one asked for. A monitor playing against a clock sets
-//! [`PlaybackSession::hold_late`] instead: a late source keeps showing the newest picture it
-//! has, the others go on, and a decoder that has fallen far behind starts again at a keyframe
-//! ahead of the playhead rather than decoding pictures nobody will see.
+//! frame drawn is the one asked for.
+//!
+//! **Against a clock** ([`PlaybackSession::hold_late`], a monitor's) nothing is decoded on the
+//! thread that draws, which would take a whole group of pictures and stop every layer meanwhile.
+//! What a source shows is, in this order:
+//!
+//! 1. the picture due, from its decoder's queue or the cache;
+//! 2. the newest picture it has of those before it (a late source; the others go on), while a
+//!    decoder that has fallen far behind starts again at a keyframe ahead of the playhead rather
+//!    than decoding pictures nobody will see;
+//! 3. when the clock steps back by up to [`STEP_BACK`] frames inside a clip, the picture that is
+//!    up: it was right a moment ago, and will be again in as long;
+//! 4. nothing yet: the whole picture before stays on the monitor until its decoder has the first.
+//!
+//! A cut starts anew. A clip that begins behind where the decoder of the one before it is, by one
+//! frame or a thousand, is never played by that decoder as it goes on: it has one prepared, or one
+//! that is done with its clip is sent there. And no picture from before a cut stands in after it,
+//! nor one that the cut left out, unless the clip goes on where the last one ended.
 //!
 //! **Memory.** The pictures queued by all the decoders and those in the frame cache together keep
 //! to [`EngineOptions::cache_bytes`], whatever their size: half of it is for the queues of the
 //! sources that play, a quarter for clips prepared ahead, and the cache has what they leave. (One
-//! picture each decoder may always queue, however large.) What the decoders themselves need comes
+//! picture each decoder may always queue, however large; one that is done with its clip has none.)
+//! What the decoders themselves need comes
 //! on top (some twenty pictures with eight threads), so there are few: one that is done with its
 //! clip goes on to the next in the same file, and no more than one waits for a clip ahead when two
 //! would need more than half that limit again.
@@ -46,8 +61,11 @@ const MAX_LAG: f64 = 0.4;
 const LOST: f64 = 1.0;
 /// The head start given to a decoder that starts again ahead of the playhead.
 const LEAD: f64 = 0.15;
-/// The longest a clip's very first picture is waited for (the picture before stays up).
+/// How long a clip's very first picture is waited for at a time (the picture before stays up).
 const FIRST: Duration = Duration::from_secs(2);
+/// How many timeline frames the clock may step back within a clip while the picture that is up
+/// stays: a sound clock is sometimes put right by one or two.
+pub const STEP_BACK: i64 = 2;
 
 /// How playback went.
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
@@ -75,9 +93,24 @@ struct Wanted {
     /// Source frames per timeline frame.
     pace: f64,
     backwards: bool,
+    /// Which clip shows it ([`crate::nest::VideoLayer::place`]); `None`: the multicam viewer, which
+    /// goes along with the clip it is about.
+    place: Option<u64>,
+}
+
+/// A source frame, the timeline frame that shows it, and the clip.
+#[derive(Clone, Copy)]
+struct Spot {
+    n: u64,
+    at: i64,
+    place: Option<u64>,
 }
 
 impl Wanted {
+    fn spot(&self) -> Spot {
+        Spot { n: self.n, at: self.at, place: self.place }
+    }
+
     /// Whether both are the same frame of the same file.
     fn same(&self, o: &Wanted) -> bool {
         self.path == o.path && self.n == o.n
@@ -101,10 +134,14 @@ struct Worker {
     generation: u64,
     direction: Direction,
     step: u64,
-    /// The source frame last asked for and the timeline frame that showed it (at the start: the
-    /// first one it was made for).
-    due: (u64, i64),
-    /// Where decoding began: `due`'s, or a keyframe ahead after a jump.
+    /// What was last asked of it (at the start: the first frame it was made for), and the last it
+    /// will be asked for as far as the timeline has been looked over.
+    due: Spot,
+    planned: Spot,
+    /// It is done with its clip and has given back its pictures: it goes on only where it is sent.
+    rests: bool,
+    /// Where decoding began (`due`'s, or a keyframe ahead after a jump), or where the clip did that
+    /// it went on to: nothing before that is shown for it.
     from: u64,
     /// The last frame handed to the engine: shown again while the next one is late, and taken
     /// once when the program and the multicam viewer show the same angle.
@@ -115,33 +152,48 @@ struct Worker {
 }
 
 impl Worker {
-    /// Whether `w` goes on from what this worker plays: the clock may have moved any number of
-    /// timeline frames, but the source must have moved with it.
-    fn follows(&self, w: &Wanted, reduce: u8) -> bool {
-        self.off(w, reduce).is_some()
-    }
-
-    /// How many frames `w` is from where this worker's source would be by now, if it goes on
-    /// from there.
-    fn off(&self, w: &Wanted, reduce: u8) -> Option<f64> {
+    /// How many frames `w` is from where this worker's source would be by then if it goes on from
+    /// `spot` (where it is, or will be); `None` when `w` is not reached that way. The clock may
+    /// have moved any number of timeline frames, but the source must have moved with it.
+    fn off(&self, spot: Spot, w: &Wanted, reduce: u8) -> Option<f64> {
         let direction = direction(w.backwards);
-        if self.path != w.path || self.direction != direction || self.step != w.step || self.reduce != reduce {
+        if self.rests
+            || self.path != w.path
+            || self.direction != direction
+            || self.step != w.step
+            || self.reduce != reduce
+        {
             return None;
         }
         let forward = |a: u64, b: u64| if w.backwards { a as f64 - b as f64 } else { b as f64 - a as f64 };
-        let clock = (w.at - self.due.1).unsigned_abs() as f64;
+        let clock = (w.at - spot.at).unsigned_abs() as f64;
+        let on = forward(spot.n, w.n);
+        let past = self.shown.as_ref().map_or(0.0, |f| -forward(f.frame_number, w.n));
+        // (Sent ahead to a keyframe, for being late.)
+        let past_it = past > 0.0 || forward(self.from, w.n) < 0.0;
+        if same_clip(spot, w) && on < 0.0 {
+            // The clock stepped back: by a little, also from the picture that is up.
+            let little = |by: f64, frames: f64| by <= frames * w.pace + 1.0;
+            let stays = clock <= STEP_BACK as f64 && little(-on, clock) && little(past, STEP_BACK as f64);
+            return stays.then_some(-on);
+        }
+        if !same_clip(spot, w) && (on < 0.0 || past_it) {
+            // A cut to what its decoder has left behind.
+            return None;
+        }
         // The playhead went elsewhere, if to the same clip.
         if clock * w.pace > 3.0 * self.fps * self.step as f64 + self.step as f64 {
             return None;
         }
         let slack = (2 * self.step + 2) as f64 + clock * w.pace * 0.25;
-        let off = (forward(self.due.0, w.n) - clock * w.pace).abs();
+        let off = (on - clock * w.pace).abs();
         (off <= slack).then_some(off)
     }
 
     /// Leaves where it was for `w`.
     fn go(&mut self, w: &Wanted) {
-        (self.direction, self.step, self.due, self.shown) = (direction(w.backwards), w.step, (w.n, w.at), None);
+        (self.direction, self.step, self.shown, self.rests) = (direction(w.backwards), w.step, None, false);
+        (self.due, self.planned) = (w.spot(), w.spot());
         self.play(w.n);
     }
 
@@ -162,10 +214,33 @@ impl Worker {
         self.used.is_some() && !self.plays(round)
     }
 
+    /// The first picture at `w`, however long its decoder takes: it is on its way there, and
+    /// decoding the same again for the drawing would take longer. A decoder that is past it already
+    /// is sent back. `None`: it cannot be decoded.
+    fn first(&mut self, w: &Wanted) -> Option<VideoFrame> {
+        let mut sent = false;
+        loop {
+            let got = self.ahead.wait_due(self.generation, w.n, self.direction, FIRST);
+            if got.is_some() {
+                return got;
+            }
+            if !self.ahead.is_coming(self.generation, w.n) {
+                if std::mem::replace(&mut sent, true) {
+                    return None;
+                }
+                self.play(w.n);
+            }
+        }
+    }
+
     fn play(&mut self, from: u64) {
         self.from = from;
         self.generation = self.ahead.play(from, self.direction, self.step);
     }
+}
+
+fn same_clip(spot: Spot, w: &Wanted) -> bool {
+    spot.place == w.place || spot.place.is_none() || w.place.is_none()
 }
 
 fn direction(backwards: bool) -> Direction {
@@ -296,7 +371,8 @@ impl PlaybackSession {
             return Ok((out, unknown));
         }
         let plan = plan::plan_frame(seq, f, Strictness::Monitor)?;
-        for (owner, layer, speed, reverse) in crate::nest::video_layers(seq, &plan) {
+        for l in crate::nest::video_layers(seq, &plan) {
+            let (owner, layer, speed, reverse) = (l.seq, l.layer, l.speed, l.reverse);
             if let Content::Video { media, time, pick, .. } = &layer.content {
                 let Some(m) = owner.media_by_id(media) else { continue };
                 let Some(path) = engine.resolve(m) else { continue };
@@ -317,26 +393,24 @@ impl PlaybackSession {
                     continue;
                 }
                 let Ok((_, n)) = engine.locate(&path, *time, *pick) else { continue };
-                out.push(self.want(engine, seq.frame_rate, path, n, f, speed, backwards));
+                out.push(self.want(engine, seq.frame_rate, path, (n, f, Some(l.place)), speed, backwards));
             }
         }
         Ok((out, unknown))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn want(
         &self,
         engine: &Engine,
         rate: FrameRate,
         path: PathBuf,
-        n: u64,
-        at: i64,
+        (n, at, place): (u64, i64, Option<u64>),
         speed: f64,
         backwards: bool,
     ) -> Wanted {
         let step = (speed * self.rate.abs()).round().max(1.0) as u64;
         let fps = engine.index_of(&path).and_then(|i| i.1).unwrap_or(rate.as_f64());
-        Wanted { path, n, at, step, pace: speed * fps / rate.as_f64(), backwards }
+        Wanted { path, n, at, step, pace: speed * fps / rate.as_f64(), backwards, place }
     }
 
     /// Looks over the timeline between the last frame looked at and `lookahead` from now, and
@@ -347,7 +421,11 @@ impl PlaybackSession {
             (seq.frame_rate.frame_round(self.lookahead) as f64 * self.rate.abs()).round().clamp(1.0, 1e6) as i64;
         let end = frame + sign * reach;
         // Looked over already up to here, unless the playhead went elsewhere.
-        let from = self.looked.filter(|l| (0..=reach).contains(&((l - frame) * sign))).unwrap_or(frame);
+        let looked = self.looked.filter(|l| (0..=reach).contains(&((l - frame) * sign)));
+        if looked.is_none() {
+            self.workers.iter_mut().for_each(|k| k.planned = k.due);
+        }
+        let from = looked.unwrap_or(frame);
         let stride = ((end - from).abs() / MAX_LOOKED).max(1);
         let mut f = from;
         'look: while (end - f) * sign > 0 {
@@ -373,8 +451,12 @@ impl PlaybackSession {
                 if wanted[..i].iter().any(|o| o.same(w)) {
                     continue;
                 }
-                let goes_on = |k: &usize| !claimed.contains(k) && self.workers[*k].follows(w, engine.reduce);
+                let goes_on = |k: &usize| {
+                    let o = &self.workers[*k];
+                    !claimed.contains(k) && o.off(o.planned, w, engine.reduce).is_some()
+                };
                 if let Some(k) = (0..self.workers.len()).find(goes_on) {
+                    self.workers[k].planned = w.spot();
                     claimed.push(k);
                     continue;
                 }
@@ -421,12 +503,18 @@ impl PlaybackSession {
         let budget = engine.cache.budget();
         let playing = self.workers.iter().filter(|w| w.plays(round)).count().max(1);
         let prepared = self.workers.iter().filter(|w| w.used.is_none()).count().max(1);
-        for w in &self.workers {
+        for w in &mut self.workers {
             match w.used {
                 None => w.ahead.set_limit(budget / 4 / prepared, false),
-                Some(_) if w.plays(round) => w.ahead.set_limit(budget / 2 / playing, false),
+                // One not read this time has most likely ended, and what comes after it has its
+                // pictures queued already.
+                Some((_, r)) if w.plays(round) => w.ahead.set_limit(budget / 2 / playing, r != round),
                 // What it has queued is of no use where it was.
-                Some(_) => w.ahead.set_limit(0, true),
+                Some(_) if !w.rests => {
+                    w.ahead.pause();
+                    w.rests = true;
+                }
+                Some(_) => {}
             }
         }
     }
@@ -493,7 +581,9 @@ impl PlaybackSession {
             generation: 0,
             direction: direction(w.backwards),
             step: w.step,
-            due: (w.n, w.at),
+            due: w.spot(),
+            planned: w.spot(),
+            rests: false,
             from: w.n,
             shown: None,
             used: None,
@@ -548,7 +638,7 @@ impl PlaybackSession {
                 }
                 let Ok((_, n)) = engine.locate(&path, t + sub_in, pick) else { continue };
                 if !wanted.iter().any(|w| w.path == path) {
-                    wanted.push(self.want(engine, rate, path, n, at, speed, backwards));
+                    wanted.push(self.want(engine, rate, path, (n, at, None), speed, backwards));
                 }
             }
         }
@@ -592,9 +682,10 @@ impl PlaybackSession {
                 continue;
             }
             // The one playing nearest, a clip on screen before one prepared.
-            let near = (0..self.workers.len())
-                .filter(|k| !taken.contains(&Some(*k)))
-                .filter_map(|k| Some((self.workers[k].off(w, engine.reduce)?, self.workers[k].used.is_none(), k)));
+            let near = (0..self.workers.len()).filter(|k| !taken.contains(&Some(*k))).filter_map(|k| {
+                let o = &self.workers[k];
+                Some((o.off(o.due, w, engine.reduce)?, o.used.is_none(), k))
+            });
             taken[i] = near.min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))).map(|(.., k)| k);
         }
         for (i, w) in wanted.iter().enumerate() {
@@ -627,7 +718,7 @@ impl PlaybackSession {
                     // the first smaller one comes. (Never the other way: a small picture is not
                     // kept as a whole one.)
                     let shown = self.workers[..k].iter().find(|o| {
-                        o.path == w.path && o.reduce < engine.reduce && o.due.0.abs_diff(w.n) <= 2 * w.step + 2
+                        o.path == w.path && o.reduce < engine.reduce && o.due.n.abs_diff(w.n) <= 2 * w.step + 2
                     });
                     let shown = shown.and_then(|o| o.shown.clone());
                     self.workers[k].shown = shown;
@@ -644,24 +735,44 @@ impl PlaybackSession {
             let Some(worker) = k.and_then(|k| self.workers.get_mut(k)) else { continue };
             worker.used = Some((now, self.round));
             self.is_ahead &= worker.ahead.is_ahead();
-            let moved = worker.due.0 != w.n;
-            worker.due = (w.n, w.at);
-            // Never a picture whose time has not come yet (the clock went back a little): the one
-            // due is then decoded for the drawing.
-            let early = |f: &VideoFrame| if w.backwards { f.frame_number < w.n } else { f.frame_number > w.n };
-            let stands_in = |worker: &Worker| self.hold_late && worker.shown.as_ref().is_some_and(|f| !early(f));
+            let moved = worker.due.n != w.n;
+            // What was up before a cut stays only where the clip goes on from it.
+            let on = worker.off(worker.due, w, engine.reduce);
+            if !same_clip(worker.due, w) && on.is_none_or(|off| off > 1.0) && worker.due.n != w.n {
+                (worker.shown, worker.from) = (None, w.n);
+            }
+            // A clip reached far from where its decoder was prepared for: that goes there, rather
+            // than play up to it.
+            let far = worker.due.n.abs_diff(w.n) as f64 > MAX_LAG * worker.fps;
+            if self.hold_late && worker.shown.is_none() && far && worker.ahead.is_coming(worker.generation, w.n) {
+                worker.play(w.n);
+                self.stats.restarts += 1;
+            }
+            let place = w.place.or(worker.due.place);
+            worker.due = Spot { place, ..w.spot() };
             let has = |worker: &Worker| worker.shown.as_ref().is_some_and(|f| f.frame_number == w.n);
             if !has(worker) {
+                // The clock stepped back: its decoder is past the one due.
+                let past = |f: &VideoFrame| if w.backwards { f.frame_number < w.n } else { f.frame_number > w.n };
+                let stepped_back = worker.shown.as_ref().is_some_and(past);
                 let left = deadline.saturating_duration_since(Instant::now());
                 let got = if self.hold_late {
                     // One already told late is not waited for again.
-                    let left = if moved || worker.shown.is_none() { left } else { Duration::ZERO };
-                    let first = if worker.shown.is_none() { FIRST } else { left };
-                    worker.ahead.wait_due(worker.generation, w.n, worker.direction, first)
+                    let left = if moved && !stepped_back { left } else { Duration::ZERO };
+                    if worker.shown.is_none() {
+                        worker.first(w)
+                    } else {
+                        worker.ahead.wait_due(worker.generation, w.n, worker.direction, left)
+                    }
                 } else {
                     let (g, n) = (worker.generation, w.n);
                     worker.ahead.take(g, n).or_else(|| worker.ahead.wait(g, n, left))
                 };
+                // (Nor is one left out between the two clips shown.)
+                let left_out = |f: &VideoFrame| {
+                    if w.backwards { f.frame_number > worker.from } else { f.frame_number < worker.from }
+                };
+                let got = got.filter(|f| !left_out(f));
                 // Off the step a worker plays at (1.5× speed), the frame is only in the cache.
                 let exact = got.as_ref().is_some_and(|f| f.frame_number == w.n);
                 let got = match worker.source {
@@ -673,10 +784,10 @@ impl PlaybackSession {
                         self.stats.ready += u64::from(f.frame_number == w.n);
                         worker.shown = Some(f);
                     }
-                    None => self.repeated |= moved && stands_in(worker),
+                    None => self.repeated |= moved && self.hold_late && worker.shown.is_some(),
                 }
                 if !has(worker) {
-                    if stands_in(worker) {
+                    if self.hold_late && worker.shown.is_some() {
                         self.stats.held += 1;
                         engine.standing_in = true;
                         self.stats.jumps += u64::from(catch_up(worker, w));
@@ -687,7 +798,6 @@ impl PlaybackSession {
             }
             if let Some(f) = &worker.shown
                 && (self.hold_late || f.frame_number == w.n)
-                && !early(f)
             {
                 engine.prefetched.insert((w.path.clone(), w.n), (f.clone(), worker.stamp));
             }
@@ -697,7 +807,7 @@ impl PlaybackSession {
         self.workers.retain(|w| match w.used {
             Some((t, _)) => now.duration_since(t) < Duration::from_secs(2),
             None => {
-                head.is_none_or(|h| if back { w.due.1 >= h - 2 * MAX_LOOKED } else { w.due.1 <= h + 2 * MAX_LOOKED })
+                head.is_none_or(|h| if back { w.due.at >= h - 2 * MAX_LOOKED } else { w.due.at <= h + 2 * MAX_LOOKED })
             }
         });
         let round = self.round;
@@ -779,12 +889,22 @@ mod tests {
             generation: 0,
             direction: Direction::Forward,
             step: 1,
-            due: (0, 0),
+            due: Spot { n: 0, at: 0, place: None },
+            planned: Spot { n: 0, at: 0, place: None },
+            rests: false,
             from: 0,
             shown: at(10),
             used: None,
         };
-        let want = |n: u64, backwards: bool| Wanted { path: file.clone(), n, at: 0, step: 1, pace: 1.0, backwards };
+        let want = |n: u64, backwards: bool| Wanted {
+            path: file.clone(),
+            n,
+            at: 0,
+            step: 1,
+            pace: 1.0,
+            backwards,
+            place: None,
+        };
         assert!(!catch_up(&mut worker, &want(15, false)), "five frames late");
         assert!(!catch_up(&mut worker, &want(21, false)), "a freeze of over a second would be worse");
         assert!(catch_up(&mut worker, &want(24, false)), "fourteen frames late");
@@ -800,6 +920,17 @@ mod tests {
         assert!(!catch_up(&mut worker, &want(95, true)));
         assert!(catch_up(&mut worker, &want(80, true)));
         assert_eq!(worker.from, 71);
+        // Sent ahead to 48 when a cut comes: the clip that starts at 26 is not for it, though 26 is
+        // after what it was last asked for; and if it has to be, it goes back there.
+        let clip = |place: u64, n: u64, at: i64| Wanted { at, place: Some(place), ..want(n, false) };
+        (worker.shown, worker.direction) = (at(10), Direction::Forward);
+        (worker.due, worker.from) = (clip(1, 24, 24).spot(), 24);
+        assert_eq!(worker.off(worker.due, &clip(2, 26, 25), 0), Some(1.0));
+        worker.play(48);
+        assert!(worker.off(worker.due, &clip(2, 26, 25), 0).is_none(), "past it");
+        assert_eq!(worker.off(worker.due, &clip(1, 26, 26), 0), Some(0.0), "the clip it was sent ahead in");
+        assert!(worker.ahead.wait_due(worker.generation, 48, Direction::Forward, FIRST).is_some());
+        assert_eq!(worker.first(&clip(2, 26, 25)).map(|f| f.frame_number), Some(26));
         drop(worker);
         let _ = std::fs::remove_dir_all(&dir);
     }

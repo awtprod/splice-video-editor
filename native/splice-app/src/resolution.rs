@@ -80,20 +80,33 @@ pub struct Count {
     /// nearly all did and none was dropped.
     room: u64,
     smooth: u32,
-    /// When Automatic last went up, when it may again, and how long after coming down that is.
-    up: Option<Instant>,
+    /// The last time Automatic went up, when it may again, and how long after coming down that is.
+    tried: Option<Try>,
     not_before: Option<Instant>,
     hold: Duration,
+}
+
+/// Automatic goes up, to see whether the machine keeps up with a larger picture.
+#[derive(Clone, Copy, Debug)]
+struct Try {
+    at: Instant,
+    /// How many times the picture was halved before.
+    from: u8,
+    /// A whole second of it was looked at. / It had to come down again.
+    judged: bool,
+    failed: bool,
 }
 
 /// How long playback takes to get going: Automatic does not judge it by that.
 const SETTLING: Duration = Duration::from_millis(500);
 /// Automatic goes up a step after this many smooth seconds with time to spare.
 const SMOOTH: u32 = 3;
-/// But not this soon after it came down; twice as long each time it had to come down again
-/// within as long of going up, and at most [`HOLD_MAX`].
+/// But not this soon after it came down; twice as long for each try that failed: it had to come
+/// down again within as long of going up, by however many steps. At most [`HOLD_MAX`].
 const HOLD: Duration = Duration::from_secs(10);
 const HOLD_MAX: Duration = Duration::from_secs(300);
+/// Of a playback too short to be judged: so many pictures, and none dropped, say something.
+const FEW: u64 = 5;
 /// The most of a picture's time on screen that drawing it may take and leave room.
 pub const ROOM: f64 = 0.33;
 
@@ -101,11 +114,57 @@ impl Count {
     /// Playback number `run` starts (or goes on) at `now`: a new one tries the whole picture
     /// again, unless Automatic came down too recently.
     pub fn play(&mut self, now: Instant, run: u64) {
-        if run != self.run && self.automatic > 0 && self.may_go_up(now) {
-            (self.automatic, self.up) = (0, Some(now));
+        if run == self.run {
+            return;
         }
-        if run != self.run {
-            (self.run, self.last) = (run, None);
+        self.ended(now);
+        if self.automatic > 0 && self.may_go_up(now) {
+            self.go_up(now, 0);
+        }
+        (self.run, self.last) = (run, None);
+    }
+
+    /// What the playback before `now` says when it ended before it was judged: often nothing, but
+    /// that is no success. One that dropped pictures all along shows what a longer one would, and a
+    /// try that says nothing leaves things as they were before it.
+    fn ended(&mut self, now: Instant) {
+        let (shown, dropped) = self.second.take().map_or((0, 0), |(_, s, d)| (self.shown - s, self.dropped - d));
+        let bad = dropped > 2 && dropped * 10 > shown + dropped;
+        match self.tried.filter(|t| !t.judged) {
+            Some(t) if bad || dropped > 0 || shown < FEW => {
+                if bad {
+                    self.wait_longer(now);
+                }
+                self.automatic = self.automatic.max(t.from);
+                (self.tried, self.not_before) = (None, Some(t.at + self.hold.max(HOLD)));
+            }
+            // As far as it went it went well: the next one shows more.
+            Some(_) => {}
+            None if bad => self.come_down(now),
+            None => {}
+        }
+    }
+
+    fn go_up(&mut self, now: Instant, to: u8) {
+        self.tried = Some(Try { at: now, from: self.automatic, judged: false, failed: false });
+        self.automatic = to;
+    }
+
+    fn come_down(&mut self, now: Instant) {
+        self.wait_longer(now);
+        self.automatic = (self.automatic + 1).min(2);
+        self.not_before = Some(now + self.hold);
+    }
+
+    /// How long to wait after coming down now: twice as long if a try failed, once for each.
+    fn wait_longer(&mut self, now: Instant) {
+        match &mut self.tried {
+            Some(t) if now.duration_since(t.at) < self.hold.max(HOLD) => {
+                if !std::mem::replace(&mut t.failed, true) {
+                    self.hold = (self.hold.max(HOLD) * 2).min(HOLD_MAX);
+                }
+            }
+            _ => self.hold = HOLD,
         }
     }
 
@@ -148,14 +207,16 @@ impl Count {
     /// `dropped` did not. Whether it changed the resolution.
     fn judge(&mut self, now: Instant, shown: u64, dropped: u64) -> bool {
         self.smooth = if dropped == 0 && self.room * 5 >= shown * 4 { self.smooth + 1 } else { 0 };
+        if let Some(t) = &mut self.tried {
+            t.judged = true;
+        }
         if dropped * 10 > shown + dropped && self.automatic < 2 {
-            let soon = self.up.take().is_some_and(|t| now.duration_since(t) < self.hold.max(HOLD));
-            self.hold = if soon { (self.hold * 2).min(HOLD_MAX) } else { HOLD };
-            (self.automatic, self.not_before) = (self.automatic + 1, Some(now + self.hold));
+            self.come_down(now);
             return true;
         }
         if self.smooth >= SMOOTH && self.automatic > 0 && self.may_go_up(now) {
-            (self.automatic, self.up, self.smooth) = (self.automatic - 1, Some(now), 0);
+            self.go_up(now, self.automatic - 1);
+            self.smooth = 0;
             return true;
         }
         false
@@ -163,7 +224,7 @@ impl Count {
 
     /// Automatic is chosen anew: it starts from the whole picture.
     pub fn choose(&mut self) {
-        (self.automatic, self.up, self.not_before) = (0, None, None);
+        (self.automatic, self.tried, self.not_before) = (0, None, None);
     }
 
     /// Another document: Automatic starts from the whole picture again.
@@ -336,6 +397,93 @@ mod tests {
         };
         let downs: usize = (0..200).map(|run| ups(run + 1, &mut c)).sum();
         assert!((3..=8).contains(&downs), "{downs} times in 200 playbacks of five seconds");
+    }
+
+    /// The first `(length, every)` seconds, again and again for `total` seconds: how many pictures
+    /// of those that a machine that needs `needs` halvings is asked for it drops, and where each
+    /// playback started. Without `room` it goes up with a new playback only.
+    fn dropped(needs: u8, room: bool, (length, every): (f64, f64), total: f64) -> (f64, Vec<u8>) {
+        let t = Instant::now();
+        let mut c = Count::default();
+        let (mut lost, mut all, mut starts) = (0, 0, Vec::new());
+        for run in 0..(total / every) as u64 {
+            let start = run as f64 * every;
+            c.play(t + Duration::from_secs_f64(start), run + 1);
+            starts.push(c.automatic);
+            for f in 0..(length * 25.0) as i64 {
+                all += 1;
+                if c.automatic < needs && f % 2 == 1 {
+                    lost += 1;
+                    continue;
+                }
+                let at = t + Duration::from_secs_f64(start + f as f64 / 25.0);
+                c.picture(at, run + 1, 1.0, f, false, room && c.automatic >= needs);
+            }
+        }
+        (lost as f64 / all as f64, starts)
+    }
+
+    /// The same for one that manages a quarter only, which it takes two steps to come down to: a
+    /// try is one try, in many short playbacks and in a long one.
+    #[test]
+    fn a_try_that_fails_by_two_steps_doubles_the_wait_once() {
+        for (needs, room) in [(1, true), (1, false), (2, true), (2, false)] {
+            for length in [5.0, 7.0, 15.0, 1200.0] {
+                let (lost, starts) = dropped(needs, room, (length, length), 1200.0);
+                let tries = starts.iter().filter(|&&a| a < needs).count();
+                assert!(lost < 0.02, "needs {needs}, room {room}, {length} s each: {lost} dropped");
+                assert!(tries <= 10, "needs {needs}, room {room}, {length} s each: {tries} started too large");
+                assert!(room || length > 1000.0 || tries >= 4, "needs {needs}, {length} s each: {tries} tries");
+            }
+        }
+        // And only once: 10, 20, 40, ... seconds.
+        let t = Instant::now();
+        let mut c = Count::default();
+        let changes = plays(&mut c, t, 1, (0, 200), |_| 2, true);
+        let ups: Vec<u64> = changes.windows(2).filter(|w| w[1].1 < w[0].1).map(|w| w[1].0).collect();
+        let waits: Vec<u64> = ups.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(waits.len() >= 2, "{ups:?}");
+        assert!(waits.iter().zip([20, 40, 80]).all(|(w, want)| (want..want + 6).contains(w)), "{ups:?}");
+    }
+
+    /// Playbacks too short to be judged: one that says nothing is no success, so what is known
+    /// stays; one that dropped half its pictures says enough.
+    #[test]
+    fn short_playbacks_do_not_start_at_the_whole_picture_each_time() {
+        for length in [0.4, 0.8, 1.2, 1.4] {
+            let t = Instant::now();
+            let mut c = Count::default();
+            plays(&mut c, t, 1, (0, 6), |_| 2, false);
+            assert_eq!(c.automatic, 2);
+            let mut large = 0;
+            for run in 0..300u64 {
+                let start = 6.0 + run as f64 * 2.0;
+                c.play(t + Duration::from_secs_f64(start), run + 2);
+                large += u64::from(c.automatic < 2);
+                let every = if c.automatic < 2 { 2 } else { 1 };
+                for f in (0..(length * 25.0) as i64).step_by(every) {
+                    let at = t + Duration::from_secs_f64(start + f as f64 / 25.0);
+                    c.picture(at, run + 2, 1.0, f, false, true);
+                }
+            }
+            // Ten minutes: at most once every ten seconds, and less and less often once it shows.
+            let most = if length < 0.7 { 60 } else { 8 };
+            assert!((1..=most).contains(&large), "{length} s each: {large} of 300 started too large");
+        }
+        // Nothing but short ones, from the start.
+        let (_, starts) = dropped(2, true, (1.2, 3.0), 60.0);
+        assert!(starts.iter().filter(|&&a| a < 2).count() <= 5, "{starts:?}");
+        // And where the machine keeps up they leave the whole picture alone.
+        let (_, starts) = dropped(0, true, (1.2, 3.0), 60.0);
+        assert!(starts.iter().all(|&a| a == 0), "{starts:?}");
+        // Also after a heavy part: once they went well it stays up.
+        let t = Instant::now();
+        let mut c = Count::default();
+        plays(&mut c, t, 1, (0, 6), |_| 2, true);
+        for run in 0..20 {
+            plays(&mut c, t, run + 2, (20 + run, 21 + run), |_| 0, true);
+            assert_eq!(c.automatic, 0, "playback {run}");
+        }
     }
 
     #[test]

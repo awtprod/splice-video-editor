@@ -32,6 +32,7 @@ pub mod full_screen;
 pub mod grade;
 pub mod guard;
 pub mod icons;
+pub mod input_colour;
 pub mod interchange;
 pub mod kept;
 pub mod keymap;

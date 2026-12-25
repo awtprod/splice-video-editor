@@ -386,3 +386,28 @@ fn nested_and_camera_sound_is_turned_over_as_the_mix_plays_it() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The report names the input colour of a source as the other interchange formats' do, once for
+/// the source, and an input LUT as before.
+#[test]
+fn the_report_names_an_input_colour() {
+    let dir = scratch("input-colour");
+    let mut project = timeline(&dir);
+    let video = |id: &str| json!({"id": id, "name": format!("{id}.mov"), "src": format!("{id}.mov"), "type": "video", "duration": 8, "timecode": "00:00:00:00"});
+    project["media"].as_array_mut().unwrap().extend([video("log"), video("plain")]);
+    for (id, media, start) in [("v1", "log", 0), ("v2", "log", 25), ("v3", "plain", 50)] {
+        let shot = clip(id, media, start, 25, 0.0, 1, json!({"type": "video", "title": media}));
+        project["clips"].as_array_mut().unwrap().push(shot);
+    }
+    let lines = |project: &Json| -> Vec<String> {
+        let (_, plan) = turnover::linked(project, &export()).unwrap();
+        turnover::report_text(&plan, &[]).lines().filter(|l| l.contains("input colour")).map(str::to_string).collect()
+    };
+    assert!(lines(&project).is_empty());
+    let at = project["media"].as_array().unwrap().iter().position(|m| m["id"] == "log").unwrap();
+    project["media"][at]["inputColor"] = json!({"space": "sony-slog3-cine", "detected": true});
+    let said = lines(&project);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("input colour (Sony S-Log3 / S-Gamut3.Cine) of its source is not carried"), "{said:?}");
+    std::fs::remove_dir_all(dir).ok();
+}

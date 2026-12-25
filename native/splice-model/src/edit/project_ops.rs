@@ -86,6 +86,28 @@ pub struct MediaPatch {
     pub source_marks: Option<Option<crate::schema::SourceMarks>>,
 }
 
+/// A media item's input slot as an edit sets it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MediaInput {
+    /// Read as the file is tagged.
+    Clear,
+    /// A technical LUT.
+    Lut(Arc<crate::schema::Lut>),
+    /// An input colour.
+    Color(crate::input_color::InputColor),
+}
+
+/// Whether an item can have an input colour or LUT of its own: a picture file. Sound has no
+/// picture, camera RAW has its own settings, a sequence or multicam clip takes its sources'.
+pub fn takes_input(m: &Media) -> bool {
+    m.kind == crate::schema::MediaKind::Video
+        && m.nested_project.is_none()
+        && m.multicam.is_none()
+        && m.adjustment != Some(true)
+        && m.native_generator.is_none()
+        && m.raw != Some(true)
+}
+
 /// Change media items' pool fields (relink, file into a bin, colour override, rename).
 pub fn update_media(p: &ValidProject, ids: &[MediaId], patch: &MediaPatch, ctx: Ctx) -> Outcome {
     if let Some(Some(bin)) = &patch.bin
@@ -118,6 +140,14 @@ pub fn update_media(p: &ValidProject, ids: &[MediaId], patch: &MediaPatch, ctx: 
     for item in next.media.iter_mut().filter(|m| ids.contains(&m.id)) {
         let mut m = (**item).clone();
         if let Some(src) = &patch.src {
+            // What the old file said of itself goes; a chosen colour stays, with the new file's
+            // own range. (The new file's word comes with [`Editor::file_colour`].)
+            //
+            // [`Editor::file_colour`]: crate::edit::session::Editor::file_colour
+            m.input_color = m.input_color.take().filter(|c| !c.detected);
+            if let Some(c) = &mut m.input_color {
+                c.full_range = false;
+            }
             m.src = src.clone();
             m.path = None;
             m.offline = None;
@@ -147,6 +177,72 @@ pub fn update_media(p: &ValidProject, ids: &[MediaId], patch: &MediaPatch, ctx: 
         return Ok(None);
     }
     commit(p, next, ctx)
+}
+
+/// Sets what sits in the input slot of media items, all in one step. An item holds an input
+/// colour or a LUT, never both: setting one takes the other's place. The copies of an item that
+/// nested sequences hold are set with it: a file's colour is the file's, wherever it is cut.
+pub fn set_media_inputs(p: &ValidProject, inputs: &[(MediaId, MediaInput)], ctx: Ctx) -> Outcome {
+    ensure_unblocked(&ctx)?;
+    let mut next = p.to_project();
+    let mut changed = false;
+    for item in next.media.iter_mut() {
+        let Some((_, input)) = inputs.iter().find(|(id, _)| *id == item.id) else { continue };
+        if *input != MediaInput::Clear && !takes_input(item) {
+            let why = format!("{} is not a picture file with a colour of its own.", item.name);
+            return fail(Code::InvalidMedia, why);
+        }
+        changed |= put_input(item, input);
+    }
+    let chosen: Vec<(&Media, &MediaInput)> =
+        p.media.iter().filter_map(|m| Some((&**m, &inputs.iter().find(|(id, _)| *id == m.id)?.1))).collect();
+    for item in next.media.iter_mut() {
+        changed |= put_nested_inputs(item, &chosen);
+    }
+    if !changed {
+        return Ok(None);
+    }
+    commit(p, next, ctx)
+}
+
+/// Puts `input` in the item's slot; whether that changed it.
+fn put_input(item: &mut Arc<Media>, input: &MediaInput) -> bool {
+    let (lut, color) = match input {
+        MediaInput::Clear => (None, None),
+        MediaInput::Lut(l) => (Some(l.clone()), None),
+        MediaInput::Color(c) => (None, Some(c.clone())),
+    };
+    let changes = (&item.input_lut, &item.input_color) != (&lut, &color);
+    if changes {
+        let m = Arc::make_mut(item);
+        (m.input_lut, m.input_color) = (lut, color);
+    }
+    changes
+}
+
+/// [`put_input`] on the copies of the `chosen` items in the sequence nested in `item`, and in
+/// those inside it: what plays the same file (and the same part of it, for a subclip).
+fn put_nested_inputs(item: &mut Arc<Media>, chosen: &[(&Media, &MediaInput)]) -> bool {
+    fn plays(m: &Media) -> impl PartialEq + '_ {
+        (&m.src, &m.original_src, m.parent_media_id.is_some(), m.subclip_in, m.subclip_out)
+    }
+    if item.nested_project.is_none() {
+        return false;
+    }
+    let mut copy = item.clone();
+    let mut changed = false;
+    for m in Arc::make_mut(&mut copy).nested_project.iter_mut().flat_map(|n| &mut n.media) {
+        if takes_input(m)
+            && let Some((_, input)) = chosen.iter().find(|(c, _)| plays(c) == plays(m))
+        {
+            changed |= put_input(m, input);
+        }
+        changed |= put_nested_inputs(m, chosen);
+    }
+    if changed {
+        *item = copy;
+    }
+    changed
 }
 
 /// Add a bin (a folder in the media pool). Names are unique; a nested bin is written
