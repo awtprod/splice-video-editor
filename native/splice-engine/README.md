@@ -388,6 +388,53 @@ volume and text). Blur, sharpening and grain, which it has not, are the next sec
   and whether each analysis was ready; the programme choice counts the sources a clip draws, which
   masks, keys and stabilisation do not change (a stabilised clip reads its own file).
 
+### Noise reduction
+
+The reference has none. A clip's `denoise` (`enabled`, `luma` and `color` in % of what was measured, `frames` before
+and after: 0, 1 or 2, absent 1, and `noise`: what was measured) is planned and fed by `denoise` here and drawn by
+`splice-render`'s `denoise`, whose head says how it works.
+
+- **Order**: first of all, on the source's own code values: a frame goes in and the same frame with less noise comes
+  out, in 16 bits, with the same size, chroma layout and colour tags. The key, the windows, the input colour, the grade, the
+  sharpening and the grain work on the clean picture. There the noise is what the camera made: brightness
+  and colour apart, much the same in a log, an HDR and an ordinary file. Stabilising and tracking measure the file.
+- **Where**: clips, stills, camera RAW and compound clips (these three within the frame only). Not titles, and not
+  adjustment clips: what is under one is scaled, graded and mixed, and no camera's noise any more. Paste the
+  attributes on the clips instead. The multicam viewer, the bins and the source monitor show the footage as it is.
+- **Over time** a frame's neighbours are the *file's*, whatever the clip's ends, speed or direction, so a paused
+  frame, an export and a reversed clip get the same bits, whatever was shown before. They end at a cut in the
+  file (the brightness of 16 by 9 patches); one that cannot be decoded is left out. Older ones that are missing are decoded
+  forwards first; going backwards, twelve at a time.
+- **Playing**: within the frame only, up to 1920×1200 as decoded (so UHD on a monitor at half resolution too), and not at
+  all on larger pictures or without a graphics card. The paused picture is the exported one.
+- **The measurement** (`denoise::measure`) looks at sixteen frames of the part of the file the clip shows:
+  small windows that hold nothing but noise say how strong it is, how coarse, and how it goes with the
+  brightness. Camera RAW and compound clips are not measured; a usual camera's noise is taken. A picture smaller than the
+  measured one (a proxy, a reduced monitor) has less noise in its larger pixels, and less is taken out.
+- **Memory**: working textures of one size at a time (HD 80 MB within the frame, 164 and 224 MB with one and two frames
+  on each side; UHD 319, 655 and 896), the last 4 finished frames; all but the shaders let go after two
+  frames without it. A clip without noise reduction does not come near any of this.
+
+What it is worth, measured on films whose clean picture is known, with a camera's noise added in linear light and coded by
+H.264 as a camera does (`splice-render/tests/denoise_films.rs`; PSNR of the brightness / the colours in dB; the
+other two are FFmpeg's, each at the best of many strengths *for that film*, ours at what it measured itself):
+
+| Drawn film, middle noise | As it is | hqdn3d | nlmeans | Within the frame | ±1 frame | ±2 frames |
+|---|---|---|---|---|---|---|
+| Nothing moves | 34.5 / 38.2 | 39.2 / 46.5 | 38.6 / 46.3 | 38.1 / 46.4 | 40.1 / 47.9 | 40.6 / 48.0 |
+| A pan | 34.2 / 39.0 | 35.6 / 43.2 | 37.8 / 46.5 | 37.4 / 46.5 | 38.7 / 48.1 | 39.3 / 48.6 |
+| A ball crosses | 34.4 / 38.3 | 38.7 / 45.2 | 38.5 / 46.0 | 38.0 / 46.0 | 39.7 / 47.3 | 40.2 / 47.2 |
+| All sways and flickers | 33.9 / 38.9 | 35.3 / 44.4 | 37.0 / 46.2 | 36.7 / 46.2 | 37.7 / 47.6 | 38.0 / 47.9 |
+| The ball, in log | 37.5 / 40.6 | 41.0 / 47.3 | 40.7 / 49.1 | 40.8 / 48.5 | 42.3 / 49.8 | 42.7 / 49.8 |
+
+At the edge of the moving ball the error with ±1 frame is not larger than within the frame at any of the three
+strengths (±2: the same, or 0.1 dB at the strongest). From one frame to the next a still scene changes by 1.2 codes of 255 instead of 5.9. **Limits**: within the frame alone
+`nlmeans` is up to 0.8 dB better in the brightness, most in fine repeated patterns (cloth). Where a codec has
+already smeared a crowd's faint noise, nothing is won (−0.2 dB). A steady fine pattern as faint as the noise goes with it.
+
+One frame on the software GPU of a busy 20-core machine (for comparing with each other only; no graphics card
+was at hand): HD 190 ms within the frame, about 500 with frames before and after; UHD 550, 1640 and 1760.
+
 ### Blur, sharpening, grain and what is hidden
 
 The reference has none of these. `finish` here plans them; `splice-render` `finish` draws them, for

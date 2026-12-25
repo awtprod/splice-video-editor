@@ -343,9 +343,12 @@ fn a_smaller_picture_has_less_noise() {
 /// A clip says itself how noisy it is; a drawing without noise has none.
 #[test]
 fn the_noise_is_measured_from_the_clip() {
-    let mut last = 0.0;
-    for camera in [LOW, MID, HIGH] {
-        for scene in [Scene::Still, Scene::Pan(3.4, 0.6)] {
+    // (In log the colours' noise is far from even: it is not the least of it that is asked for.)
+    for camera in [LOW, MID, HIGH, Camera { name: "log", curve: Curve::Log, ..MID }] {
+        for scene in [Scene::Still, Scene::Ball, Scene::Pan(3.4, 0.6)] {
+            if camera.curve == Curve::Log && scene != Scene::Ball {
+                continue;
+            }
             let (clean, noisy) = film(scene, &camera, 640, 360, 4, 12);
             let mut m = Measure::default();
             for i in [0, 2] {
@@ -375,8 +378,6 @@ fn the_noise_is_measured_from_the_clip() {
             assert!((0.8..1.3).contains(&luma) && (0.75..1.35).contains(&colour), "{luma:.2}, {colour:.2}");
             assert!((0.35..0.6).contains(&found.noise.luma.grain), "{:?}", found.noise.luma);
         }
-        assert!(camera.shot > last);
-        last = camera.shot;
     }
     let flat = [Plane::new(640, 360, |_, _| 0.5), Plane::new(320, 180, |_, _| 0.1), Plane::new(320, 180, |_, _| 0.1)];
     let mut m = Measure::default();
