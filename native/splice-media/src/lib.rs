@@ -107,6 +107,11 @@ impl Error {
     pub fn is_fatal(&self) -> bool {
         !matches!(self, Error::Decode(_) | Error::UnsupportedPixelFormat(_))
     }
+
+    /// Whether the file could not be read there, which says nothing about its pictures.
+    pub fn is_reading(&self) -> bool {
+        matches!(self, Error::Ffmpeg(_) | Error::Io(..) | Error::TimedOut)
+    }
 }
 
 impl std::fmt::Display for Error {
