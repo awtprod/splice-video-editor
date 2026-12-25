@@ -6,10 +6,11 @@
 //! Where it cannot tell, the files go into the open bin, and the status bar says so. (On Wayland
 //! the library passes on no drops at all.)
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use egui::{Rect, Stroke, StrokeKind, Ui};
-use splice_model::edit::ops::{self, PlaceMode, Placement};
+use splice_model::edit::ops::{self, RowItem};
 use splice_model::edit::project_ops;
 use splice_model::schema::{Clip, Media, TrackRef};
 
@@ -30,6 +31,9 @@ pub struct Target {
     pub place: Option<(TrackRef, Time, bool)>,
 }
 
+/// The sequence that was open: the nested ones entered, from the outermost.
+pub type Sequence = Vec<MediaId>;
+
 /// What can be asked about dropped files ([`Command::Files`]).
 #[derive(Clone, Debug)]
 pub enum Do {
@@ -42,6 +46,7 @@ pub enum Do {
 #[derive(Clone)]
 pub struct Landed {
     target: Target,
+    on: Sequence,
     files: Vec<ProbeInfo>,
     /// Files dropped with them that are no media.
     others: usize,
@@ -65,9 +70,12 @@ impl Landed {
 struct Landing {
     generation: u64,
     target: Target,
+    on: Sequence,
     others: usize,
     /// In the order they were dropped, with what was found so far.
     files: Vec<(PathBuf, Option<Result<ProbeInfo, String>>)>,
+    /// Where in `files` those not looked at yet are.
+    waiting: HashMap<PathBuf, Vec<usize>>,
 }
 
 /// Files over the window, and those dropped and on their way into the project.
@@ -149,6 +157,11 @@ impl SpliceApp {
         self.pending.push(Command::Files(Do::Drop(files, Target { bin, place: None })));
     }
 
+    /// The sequence that is open now.
+    fn open_sequence(&self) -> Sequence {
+        self.doc.nests.iter().map(|n| n.media.clone()).collect()
+    }
+
     pub(crate) fn files_do(&mut self, what: Do) -> Result<(), String> {
         match what {
             Do::Drop(dropped, target) => {
@@ -157,7 +170,7 @@ impl SpliceApp {
                 } else {
                     "Importing the dropped files…"
                 });
-                let generation = self.generation;
+                let (generation, on) = (self.generation, self.open_sequence());
                 self.background.spawn("dropped", move || {
                     let mut files = Vec::new();
                     let mut others = 0;
@@ -170,7 +183,7 @@ impl SpliceApp {
                             others += 1;
                         }
                     }
-                    Done::Dropped { generation, files, others, target }
+                    Done::Dropped { generation, files, others, target, on }
                 });
                 Ok(())
             }
@@ -179,17 +192,19 @@ impl SpliceApp {
     }
 
     /// The dropped files and folders were read: their media is looked at.
-    pub(crate) fn dropped_listed(&mut self, files: Vec<PathBuf>, others: usize, target: Target) {
+    pub(crate) fn dropped_listed(&mut self, files: Vec<PathBuf>, others: usize, target: Target, on: Sequence) {
         if files.is_empty() {
             let why = left_out(others).unwrap_or_else(|| "There is no media in what was dropped.".into());
             return self.notify_error(why);
         }
-        for f in &files {
+        let mut waiting: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+        for (i, f) in files.iter().enumerate() {
+            waiting.entry(f.clone()).or_default().push(i);
             splice_media::redact::remember(f);
             self.prober.probe(f.clone(), None);
         }
         let files = files.into_iter().map(|f| (f, None)).collect();
-        self.drops.landing.push(Landing { generation: self.generation, target, others, files });
+        self.drops.landing.push(Landing { generation: self.generation, target, on, others, files, waiting });
     }
 
     /// Takes the dropped files' probes out of `results`; a drop goes on when its last is in.
@@ -197,19 +212,20 @@ impl SpliceApp {
         self.drops.landing.retain(|l| l.generation == self.generation);
         let mut rest = Vec::new();
         for r in results {
-            let of = |l: &&mut Landing| l.files.iter().any(|(p, i)| r.media.is_none() && i.is_none() && *p == r.path);
-            match self.drops.landing.iter_mut().find(of) {
-                Some(l) => {
-                    if let Some(f) = l.files.iter_mut().find(|(p, i)| i.is_none() && *p == r.path) {
-                        f.1 = Some(r.result);
-                    }
-                }
-                None => rest.push(r),
+            let of = |l: &&mut Landing| r.media.is_none() && l.waiting.contains_key(&r.path);
+            let Some(l) = self.drops.landing.iter_mut().find(of) else {
+                rest.push(r);
+                continue;
+            };
+            let same = l.waiting.get_mut(&r.path).expect("found");
+            let i = same.remove(0);
+            if same.is_empty() {
+                l.waiting.remove(&r.path);
             }
+            l.files[i].1 = Some(r.result);
         }
-        let (ready, waiting) = std::mem::take(&mut self.drops.landing)
-            .into_iter()
-            .partition(|l: &Landing| l.files.iter().all(|(_, i)| i.is_some()));
+        let (ready, waiting) =
+            std::mem::take(&mut self.drops.landing).into_iter().partition(|l: &Landing| l.waiting.is_empty());
         self.drops.landing = waiting;
         for l in ready {
             let (mut files, mut failed) = (Vec::new(), Vec::new());
@@ -226,6 +242,7 @@ impl SpliceApp {
             if !files.is_empty() {
                 self.pending.push(Command::Files(Do::Land(Box::new(Landed {
                     target: l.target,
+                    on: l.on,
                     files,
                     others: l.others,
                 }))));
@@ -236,7 +253,8 @@ impl SpliceApp {
 
     /// Puts looked-at files into the project, and onto the timeline where they were dropped.
     fn land(&mut self, landed: Landed) -> Result<(), String> {
-        let Landed { target, files, others } = landed;
+        let Landed { target, on, files, others } = landed;
+        let same_sequence = on == self.open_sequence();
         let bins = self.doc.project().bins.clone().unwrap_or_default();
         // (Deleted since the drop: the top of the pool.)
         let bin = target.bin.filter(|b| bins.contains(b));
@@ -251,27 +269,26 @@ impl SpliceApp {
         let mut placed = 0;
         self.edit(|p, c, make| {
             let Some(mut now) = project_ops::add_media(p, media, c)? else { return Ok(None) };
-            let Some((lane, mut at, insert)) = target.place else { return Ok(Some(now)) };
+            let Some((lane, at, insert)) = target.place else { return Ok(Some(now)) };
+            let mut row = Vec::new();
             for (item, _) in &items {
-                let mode = if insert { PlaceMode::Insert } else { PlaceMode::Overwrite };
-                let (track, audio_track) = match crate::commands::drop_tracks(item, lane, sound) {
-                    Ok(t) => t,
-                    Err(why) => {
-                        refused = Some(why);
-                        continue;
-                    }
-                };
-                let how = Placement { mode, track, audio_track, marks: None, at: Some(at) };
-                match ops::place_source(&now, &item.id, &how, c, make) {
-                    Ok(Some(next)) => {
-                        let new = |c: &&std::sync::Arc<Clip>| c.media_id.as_ref() == Some(&item.id);
-                        at = next.clips.iter().filter(new).map(|c| c.end()).max().unwrap_or(at);
-                        now = next;
-                        placed += 1;
-                    }
-                    Ok(None) => {}
-                    Err(why) => refused = Some(why.message),
+                match crate::commands::drop_tracks(item, lane, sound) {
+                    Ok((track, audio_track)) => row.push(RowItem { media: item.id.clone(), track, audio_track }),
+                    Err(why) => refused = Some(why),
                 }
+            }
+            if !same_sequence {
+                refused = Some("another sequence is open than the one they were dropped on.".into());
+                return Ok(Some(now));
+            }
+            // (Where the timeline takes none of them, they are imported all the same.)
+            match ops::place_in_a_row(&now, &row, insert, at, c, make) {
+                Ok(done) => {
+                    placed = done.placed;
+                    refused = done.refused.or(refused.take());
+                    now = done.next.unwrap_or(now);
+                }
+                Err(why) => refused = Some(why.message),
             }
             Ok(Some(now))
         })?;
@@ -280,7 +297,8 @@ impl SpliceApp {
             self.probed.insert(id.clone(), info);
         }
         // (Not the halves of a clip an insert cut in two.)
-        let dropped = |c: &&std::sync::Arc<Clip>| c.media_id.as_ref().is_some_and(|m| ids.contains(m));
+        let dropped_ids: HashSet<&MediaId> = ids.iter().collect();
+        let dropped = |c: &&std::sync::Arc<Clip>| c.media_id.as_ref().is_some_and(|m| dropped_ids.contains(m));
         let new: Vec<ClipId> = self.doc.project().clips.iter().filter(dropped).map(|c| c.id.clone()).collect();
         if !new.is_empty() {
             let end = new.iter().filter_map(|i| self.doc.project().clip(i)).map(|c| c.end()).max();

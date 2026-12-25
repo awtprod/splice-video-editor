@@ -1028,9 +1028,9 @@ impl SpliceApp {
         use crate::background::{Done, Listing};
         for done in self.background.drain() {
             match done {
-                Done::Dropped { generation, files, others, target } => {
+                Done::Dropped { generation, files, others, target, on } => {
                     if generation == self.generation {
-                        self.dropped_listed(files, others, target);
+                        self.dropped_listed(files, others, target, on);
                     }
                 }
                 Done::Listed { generation, purpose, dir, files } => {

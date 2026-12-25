@@ -11,8 +11,9 @@ use egui::{Event, Pos2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
 use splice_app::app::SpliceApp;
-use splice_app::commands::Command;
+use splice_app::commands::{Command, SelectMode};
 use splice_app::dialogs::Dialog;
+use splice_app::drops::{Do, Target};
 use splice_app::keymap::Action;
 use splice_model::schema::{ClipKind, TrackRef};
 use splice_model::{FrameRate, Time};
@@ -210,6 +211,40 @@ fn files_dropped_on_a_track_are_placed_where_they_were_dropped() {
     let p = h.state().doc.project();
     assert!(p.clips.is_empty() && p.media.is_empty(), "undone together");
 
+    // Ctrl as the system tells it: a window without the keyboard hears nothing of it.
+    // (The question about the sequence's size comes later.)
+    h.state_mut().match_asked = Some(h.state().generation);
+    let at = on_track(&h, v2, Time::ZERO);
+    drop_files(&mut h, &[&media.h264], Some(at));
+    landed(&mut h);
+    assert_eq!(clips(&h, ClipKind::Video).len(), 1);
+    let at = on_track(&h, v2, Time::ZERO);
+    let ctx = h.ctx.clone();
+    let mut raw = egui::RawInput::default();
+    raw.hovered_files.push(egui::HoveredFile::default());
+    let told = |ctrl: bool| -> splice_app::drops::Pointer { Box::new(move || Some(((at.x, at.y), ctrl))) };
+    splice_app::drops::aim(&mut h.state_mut().drops, Some(&told(true)), &ctx, &mut raw);
+    drop_files(&mut h, &[&media.h264], Some(at));
+    splice_app::drops::aim(&mut h.state_mut().drops, Some(&told(false)), &ctx, &mut raw);
+    landed(&mut h);
+    let there = clips(&h, ClipKind::Video);
+    assert!(there.len() == 2 && there[0].2 == there[1].1, "it made room: {there:?} {}", status(&h));
+
+    // Behind a dialog nothing is taken.
+    let before = h.state().doc.project().clone();
+    h.state_mut().dialog = Some(Dialog::About);
+    h.step();
+    drop_files(&mut h, &[&media.h264], Some(at));
+    landed(&mut h);
+    assert!(splice_model::ValidProject::ptr_eq(&before, h.state().doc.project()), "placed behind a dialog");
+    assert!(status(&h).contains("Close the open dialog"), "{}", status(&h));
+    h.state_mut().dialog = None;
+    h.step();
+    h.state_mut().run(Command::Action(Action::Undo)).unwrap();
+    h.state_mut().run(Command::Action(Action::Undo)).unwrap();
+    assert!(h.state().doc.project().clips.is_empty());
+    h.state_mut().match_asked = None;
+
     // Sound on a picture track, or a locked track: imported, not placed, and said.
     let at = on_track(&h, v1, second);
     drop_files(&mut h, &[&media.tone], Some(at));
@@ -229,4 +264,96 @@ fn files_dropped_on_a_track_are_placed_where_they_were_dropped() {
     step_until(&mut h, "the question", |a| matches!(a.dialog, Some(Dialog::MatchSequence(_))));
     h.step();
     shoot(&mut h, "drops-match");
+}
+
+/// A drop looked at while another sequence was opened is not placed in that one.
+#[test]
+fn a_drop_is_not_placed_in_another_sequence_opened_meanwhile() {
+    let dir = common::scratch("drops-other");
+    let media = common::media(&dir);
+    let mut app = common::app(&dir);
+    new_project(&mut app, (320, 180));
+    // (Nothing is asked about the sequence's size.)
+    app.match_asked = Some(app.generation);
+    let v1 = TrackRef::video(1).unwrap();
+    let place = |s| Target { bin: None, place: Some((v1, Time::from_secs(s), false)) };
+    let mut h = harness(app, None, [1600.0, 960.0]);
+    h.state_mut().run(Command::Files(Do::Drop(vec![media.h264.clone()], place(0)))).unwrap();
+    landed(&mut h);
+    let all: Vec<_> = h.state().doc.project().clips.iter().map(|c| c.id.clone()).collect();
+    assert!(!all.is_empty(), "{}", status(&h));
+    h.state_mut().run(Command::Select(all, SelectMode::Replace)).unwrap();
+    h.state_mut().run(Command::Nest("Inside".into())).unwrap();
+    let nest = h.state().doc.project().media.iter().find(|m| splice_model::edit::nest::is_nest(m)).unwrap().id.clone();
+
+    // Dropped on the outer sequence; the nested one is opened before the file has been looked at.
+    h.state_mut().run(Command::Files(Do::Drop(vec![media.prores.clone()], place(20)))).unwrap();
+    h.state_mut().run(Command::EnterNest(nest)).unwrap();
+    let (clips, items) = (h.state().doc.project().clips.len(), h.state().doc.project().media.len());
+    landed(&mut h);
+    assert_eq!(h.state().doc.project().clips.len(), clips, "nothing in the sequence that is open");
+    assert_eq!(h.state().doc.project().media.len(), items + 1, "the file is imported");
+    assert!(status(&h).contains("placed 0: another sequence is open"), "{}", status(&h));
+
+    // Dropped on the nested one, which stays open: placed there.
+    h.state_mut().run(Command::Files(Do::Drop(vec![media.prores.clone()], place(20)))).unwrap();
+    landed(&mut h);
+    assert!(h.state().doc.project().clips.len() > clips, "{}", status(&h));
+}
+
+/// Hundreds of files take their places in one go: about as long as a few edits, not one each.
+#[test]
+fn many_files_are_placed_in_one_edit() {
+    let dir = common::scratch("drops-many");
+    let media = common::media(&dir);
+    let card = dir.join("card");
+    std::fs::create_dir_all(&card).unwrap();
+    const FILES: usize = 1000;
+    for i in 0..FILES {
+        std::fs::hard_link(&media.tone, card.join(format!("take {i:04}.wav"))).unwrap();
+    }
+    let mut app = common::app(&dir);
+    new_project(&mut app, (320, 180));
+    let mut h = harness(app, None, [1600.0, 960.0]);
+    let place = Target { bin: None, place: Some((TrackRef::audio(1).unwrap(), Time::ZERO, false)) };
+    h.state_mut().run(Command::Files(Do::Drop(vec![card], place))).unwrap();
+    let mut longest = std::time::Duration::ZERO;
+    let start = std::time::Instant::now();
+    while h.state().doc.project().clips.is_empty() {
+        assert!(start.elapsed().as_secs() < 300, "{}", status(&h));
+        let now = std::time::Instant::now();
+        h.step();
+        longest = longest.max(now.elapsed());
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let p = h.state().doc.project();
+    let mut placed = clips(&h, ClipKind::Audio);
+    placed.sort_by_key(|c| c.1);
+    assert_eq!((p.media.len(), placed.len()), (FILES, FILES));
+    assert!(placed.windows(2).all(|w| w[0].2 == w[1].1), "one after another");
+    let name = |c: &splice_model::schema::Clip| p.media_of(c).map(|m| m.name.clone()).unwrap_or_default();
+    let mut names: Vec<_> = p.clips.iter().map(|c| (c.start, name(c))).collect();
+    names.sort();
+    assert!(names.windows(2).all(|w| w[0].1 < w[1].1), "in the order of their names");
+
+    // One edit in the project they made, for what this machine needs.
+    let all: Vec<_> = p.media.iter().map(|m| m.id.clone()).collect();
+    let how = splice_model::edit::ops::Placement {
+        mode: splice_model::edit::ops::PlaceMode::Append,
+        track: Some(-1),
+        audio_track: None,
+        marks: None,
+        at: None,
+    };
+    let ctx = splice_model::edit::ops::Ctx { time: Time::ZERO, selected: None, linking: true, block: None };
+    let one = (0..5)
+        .map(|i| {
+            let now = std::time::Instant::now();
+            splice_model::edit::ops::place_source(p, &all[i], &how, ctx, &mut Default::default()).unwrap();
+            now.elapsed()
+        })
+        .max()
+        .unwrap();
+    println!("longest frame {longest:?}, one edit {one:?}");
+    assert!(longest < one * (FILES as u32 / 4), "a frame of {longest:?}, where an edit takes {one:?}");
 }

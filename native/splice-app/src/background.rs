@@ -4,6 +4,7 @@
 //! reports back through a channel the interface drains every frame. Results carry the document
 //! generation they were started for, so work for a closed document is ignored.
 
+use crate::drops::{Sequence, Target};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
@@ -20,7 +21,7 @@ pub enum Done {
     /// The media files found in a folder (and its subfolders).
     Listed { generation: u64, purpose: Listing, dir: PathBuf, files: Vec<PathBuf> },
     /// The media files in what was dropped on the window, and how many files are something else.
-    Dropped { generation: u64, files: Vec<PathBuf>, others: usize, target: crate::drops::Target },
+    Dropped { generation: u64, files: Vec<PathBuf>, others: usize, target: Target, on: Sequence },
 }
 
 /// The job runner.
