@@ -11,6 +11,7 @@ use splice_model::{ClipId, MediaId, Time};
 
 use crate::app::{Focus, SpliceApp};
 use crate::commands::{Command, SoundTarget};
+use crate::engine::PREPARING;
 use crate::input_colour::Reading;
 use crate::keymap::Action;
 use crate::program::Drawn;
@@ -765,6 +766,8 @@ impl SpliceApp {
             }
             if !self.source.status.is_empty() {
                 ui.label(RichText::new(&self.source.status).small().color(theme::WARN));
+            } else if self.source.preparing() {
+                ui.label(RichText::new(PREPARING).small().color(theme::WARN));
             }
         });
     }
@@ -822,6 +825,7 @@ impl SpliceApp {
         self.transport(ui, true);
         let state = match &self.program.last {
             Drawn::Unavailable(e) => e.clone(),
+            Drawn::Waiting if self.program.renderer.preparing() => PREPARING.into(),
             Drawn::Waiting => "decoding…".into(),
             _ => String::new(),
         };
@@ -846,11 +850,13 @@ impl SpliceApp {
                 ui.label(RichText::new(format!("{first}{more}")).small().color(theme::WARN))
                     .on_hover_text(all.join("\n"));
             }
-            if self.transport.rate != 0.0 && self.transport.dropped > 0 {
+            // (Those the playhead jumped over, and those it was on but could not be drawn.)
+            let dropped = self.transport.dropped + self.program.renderer.dropped();
+            if self.transport.rate != 0.0 && dropped > 0 {
                 ui.label(
                     RichText::new(format!(
                         "{} of {} frames dropped",
-                        self.transport.dropped,
+                        dropped,
                         self.transport.shown + self.transport.dropped
                     ))
                     .small()

@@ -163,7 +163,7 @@ fn cross_dissolve_of_two_layers_blends_in_linear_light() {
         }
     }
     eprintln!("dissolve: worst linear difference {worst:.5}");
-    assert_eq!(c.comp.compiled, 2, "one pipeline per layout");
+    assert_eq!(c.comp.compiled(), 2, "one pipeline per layout");
 }
 
 #[test]

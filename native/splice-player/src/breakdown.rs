@@ -164,7 +164,7 @@ pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         "upload_composite_source_size_ms": summarize(&both_src),
         "pipelined_1080_ms_per_frame": p_1080,
         "pipelined_source_size_ms_per_frame": p_src,
-        "shader_variants": comp.compiled,
+        "shader_variants": comp.compiled(),
         "upload_counters": up.counters(),
     });
     println!(

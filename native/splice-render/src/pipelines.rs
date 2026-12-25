@@ -1,0 +1,388 @@
+//! The compositor's pipelines: made once for a device, whoever draws with them, and where possible
+//! before a picture needs them.
+//!
+//! A shader is compiled when its pipeline is made. Direct3D's compiler takes from a twentieth of a
+//! second for a plain layer to most of one for corrections and a grade, so nobody who has something
+//! else to do should wait for it:
+//!
+//! * A [`Compositor`](crate::Compositor) that **waits** (an export, a test, a tool: the default)
+//!   makes what is missing where it stands, and its picture is whole.
+//! * One that does not ([`Compositor::set_waits`](crate::Compositor::set_waits), the monitors) asks
+//!   for it and goes on: its picture is then *unfinished*
+//!   ([`Compositor::unfinished`](crate::Compositor::unfinished)) and must not be shown.
+//! * [`Gpu::prepare`] takes a list of what will be needed ([`Ahead`]). One thread at a time works on
+//!   it; what a picture is waiting for goes first, on threads beside it.
+//!
+//! The threads start when there is something to make and end when there is not.
+//!
+//! Nothing is kept on disk between two starts of the program: wgpu 30 has a pipeline cache for
+//! Vulkan only, and Vulkan's drivers keep one of their own already.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+use crate::composite::{AdjustKey, ShaderKey, TARGET_FORMAT};
+use crate::finish::{Code, Pass};
+use crate::{Error, Gpu, Result};
+
+/// Pipelines made at the same time, at most.
+const THREADS: usize = 3;
+/// What waits to be made ahead, at most.
+const AHEAD: usize = 512;
+
+/// What a pipeline is for: everything that changes it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Want {
+    /// A layer (at one of its stages).
+    Layer(Box<ShaderKey>),
+    /// A pass of [`crate::finish`].
+    Pass(Pass, Code),
+    /// An adjustment's pass.
+    Adjust(AdjustKey),
+    /// The last pass of an adjustment with a finish.
+    AdjustFinished(Code),
+}
+
+/// The pipeline layouts, made by the first compositor (another one's are equal to them, and wgpu
+/// takes equal bind group layouts of a device for the same).
+pub(crate) struct Layouts {
+    pub layer: wgpu::PipelineLayout,
+    /// With colour tables and a backdrop.
+    pub full: wgpu::PipelineLayout,
+    pub finished: wgpu::PipelineLayout,
+    pub adjust: wgpu::PipelineLayout,
+    pub adjust_finished: wgpu::PipelineLayout,
+    pub pass: wgpu::PipelineLayout,
+}
+
+/// Pipelines that will be needed, the first ones first.
+#[derive(Clone, Debug, Default)]
+pub struct Ahead {
+    pub(crate) list: Vec<Want>,
+    pub(crate) seen: HashSet<Want>,
+}
+
+impl Ahead {
+    pub(crate) fn add(&mut self, want: Want) {
+        if self.seen.insert(want.clone()) {
+            self.list.push(want);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+}
+
+#[derive(Default)]
+struct State {
+    made: HashMap<Want, std::result::Result<wgpu::RenderPipeline, String>>,
+    making: HashSet<Want>,
+    /// What a picture is waiting for.
+    now: VecDeque<Want>,
+    ahead: VecDeque<Want>,
+    threads: usize,
+    /// One of them is making something ahead.
+    ahead_busy: bool,
+}
+
+struct Shared {
+    device: wgpu::Device,
+    layouts: OnceLock<Layouts>,
+    state: Mutex<State>,
+    changed: Condvar,
+    /// Added to every pipeline's making, ms (tests: a slow compiler).
+    slow: AtomicU64,
+}
+
+/// See the module documentation. Kept by the [`Gpu`].
+#[derive(Clone)]
+pub(crate) struct Pipelines(Arc<Shared>);
+
+impl Pipelines {
+    pub(crate) fn new(device: &wgpu::Device) -> Pipelines {
+        Pipelines(Arc::new(Shared {
+            device: device.clone(),
+            layouts: OnceLock::new(),
+            state: Mutex::default(),
+            changed: Condvar::new(),
+            slow: AtomicU64::new(0),
+        }))
+    }
+
+    pub(crate) fn layouts(&self, make: impl FnOnce() -> Layouts) {
+        self.0.layouts.get_or_init(make);
+    }
+
+    /// The pipeline, or `None` if it is not made yet and `waits` is false: it is asked for then.
+    fn get(&self, want: &Want, waits: bool) -> Result<Option<wgpu::RenderPipeline>> {
+        let shared = &self.0;
+        let mut s = shared.lock();
+        loop {
+            if let Some(made) = s.made.get(want) {
+                return made.clone().map(Some).map_err(Error::Device);
+            }
+            let making = s.making.contains(want);
+            if !waits {
+                if !making && !s.now.contains(want) {
+                    s.ahead.retain(|w| w != want);
+                    s.now.push_back(want.clone());
+                    shared.start(&mut s);
+                }
+                // (Without a thread to make it, it is made here.)
+                if s.threads > 0 {
+                    return Ok(None);
+                }
+            }
+            if making {
+                s = shared.changed.wait(s).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
+            s.now.retain(|w| w != want);
+            s.ahead.retain(|w| w != want);
+            s.making.insert(want.clone());
+            drop(s);
+            let made = shared.make(want);
+            s = shared.lock();
+            shared.done(&mut s, want, made);
+        }
+    }
+
+    /// Makes one whether it is made or not (tests: how long that takes).
+    #[cfg(test)]
+    pub(crate) fn make(&self, want: &Want) -> Result<wgpu::RenderPipeline> {
+        self.0.make(want)
+    }
+
+    /// Every thread there may be is taken: nothing is made (tests).
+    #[cfg(test)]
+    pub(crate) fn hold(&self, on: bool) {
+        self.0.lock().threads = if on { THREADS } else { 0 };
+    }
+
+    /// Forgets all that was asked for (tests).
+    #[cfg(test)]
+    pub(crate) fn stop(&self) {
+        let mut s = self.0.lock();
+        s.now.clear();
+        s.ahead.clear();
+    }
+
+    fn is_made(&self, want: &Want) -> bool {
+        self.0.lock().made.contains_key(want)
+    }
+
+    fn ahead(&self, ahead: Ahead, first: bool) {
+        let mut s = self.0.lock();
+        let new: Vec<Want> = ahead
+            .list
+            .into_iter()
+            .filter(|w| !s.made.contains_key(w) && !s.making.contains(w) && !s.now.contains(w))
+            .collect();
+        if first {
+            s.ahead.retain(|w| !new.contains(w));
+            new.into_iter().rev().for_each(|w| s.ahead.push_front(w));
+        } else {
+            for w in new {
+                if !s.ahead.contains(&w) {
+                    s.ahead.push_back(w);
+                }
+            }
+        }
+        s.ahead.truncate(AHEAD);
+        if !s.ahead.is_empty() && s.threads == 0 {
+            self.0.start(&mut s);
+        }
+    }
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// One more thread, if there may be one.
+    fn start(self: &Arc<Self>, s: &mut State) {
+        if s.threads >= THREADS {
+            return;
+        }
+        let shared = self.clone();
+        match std::thread::Builder::new().name("splice-pipelines".into()).spawn(move || shared.work()) {
+            Ok(_) => s.threads += 1,
+            Err(e) => log::warn!("no thread to make pipelines ahead: {e}"),
+        }
+    }
+
+    fn work(&self) {
+        loop {
+            let (want, ahead) = {
+                let mut s = self.lock();
+                let next = match s.now.pop_front() {
+                    Some(w) => Some((w, false)),
+                    None if s.ahead_busy => None,
+                    None => s.ahead.pop_front().map(|w| (w, true)),
+                };
+                let Some((want, ahead)) = next else {
+                    s.threads -= 1;
+                    return;
+                };
+                if s.made.contains_key(&want) || !s.making.insert(want.clone()) {
+                    continue;
+                }
+                s.ahead_busy |= ahead;
+                (want, ahead)
+            };
+            let made = self.make(&want);
+            let mut s = self.lock();
+            if ahead {
+                s.ahead_busy = false;
+            }
+            self.done(&mut s, &want, made);
+        }
+    }
+
+    fn done(&self, s: &mut State, want: &Want, made: Result<wgpu::RenderPipeline>) {
+        s.making.remove(want);
+        s.made.insert(want.clone(), made.map_err(|e| e.to_string()));
+        self.changed.notify_all();
+    }
+
+    /// Makes a pipeline. What the driver's compiler refuses, or a panic in it, is an error.
+    fn make(&self, want: &Want) -> Result<wgpu::RenderPipeline> {
+        let slow = self.slow.load(Ordering::Relaxed);
+        if slow > 0 {
+            std::thread::sleep(Duration::from_millis(slow));
+        }
+        let started = Instant::now();
+        let made = crate::catch_panic(|| {
+            let layouts =
+                self.layouts.get().ok_or_else(|| Error::Unsupported("a pipeline before a compositor".into()))?;
+            let scopes = crate::convert::Scopes::on(&self.device);
+            let made = want.make(&self.device, layouts);
+            scopes.pop()?;
+            Ok(made)
+        });
+        log::debug!("a pipeline ({}) in {:.0} ms", want.label(), started.elapsed().as_secs_f64() * 1e3);
+        made
+    }
+}
+
+impl Want {
+    fn label(&self) -> &'static str {
+        match self {
+            Want::Layer(_) => "layer",
+            Want::Pass(..) => "finish",
+            Want::Adjust(_) | Want::AdjustFinished(_) => "adjust",
+        }
+    }
+
+    pub(crate) fn source(&self) -> String {
+        match self {
+            Want::Layer(k) => k.source(),
+            Want::Pass(p, c) => crate::finish::shader(*p, *c),
+            Want::Adjust(k) => k.source(),
+            Want::AdjustFinished(c) => crate::composite::adjust_finished_shader(c),
+        }
+    }
+
+    fn make(&self, device: &wgpu::Device, layouts: &Layouts) -> wgpu::RenderPipeline {
+        let (layout, blend) = match self {
+            Want::Layer(k) => k.fixed(layouts),
+            Want::Pass(..) => (&layouts.pass, None),
+            Want::Adjust(_) => (&layouts.adjust, None),
+            Want::AdjustFinished(_) => (&layouts.adjust_finished, None),
+        };
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(self.label()),
+            source: wgpu::ShaderSource::Wgsl(self.source().into()),
+        });
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(self.label()),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: TARGET_FORMAT,
+                    blend,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+}
+
+/// The pipelines one compositor has drawn with.
+pub(crate) struct Held {
+    pub map: HashMap<Want, wgpu::RenderPipeline>,
+    pub waits: bool,
+    /// What its picture lacks.
+    pub missing: Vec<Want>,
+}
+
+impl Held {
+    pub(crate) fn new() -> Held {
+        Held { map: HashMap::new(), waits: true, missing: Vec::new() }
+    }
+
+    /// (`None`: the picture is unfinished without it.)
+    pub(crate) fn get(&mut self, gpu: &Gpu, want: Want) -> Result<Option<wgpu::RenderPipeline>> {
+        if let Some(p) = self.map.get(&want) {
+            return Ok(Some(p.clone()));
+        }
+        let made = gpu.pipelines.get(&want, self.waits)?;
+        match &made {
+            Some(p) => drop(self.map.insert(want, p.clone())),
+            None => self.missing.push(want),
+        }
+        Ok(made)
+    }
+
+    /// Whether all that was missing is there now.
+    pub(crate) fn arrived(&self, gpu: &Gpu) -> bool {
+        self.missing.iter().all(|w| gpu.pipelines.is_made(w))
+    }
+}
+
+impl Gpu {
+    /// Has pipelines made before they are needed, after those asked for earlier (`first`: before
+    /// them). Returns at once.
+    pub fn prepare(&self, ahead: Ahead, first: bool) {
+        self.pipelines.ahead(ahead, first);
+    }
+
+    /// Forgets what was to be made ahead (a project closes). What is being made is finished.
+    pub fn prepare_none(&self) {
+        self.pipelines.0.lock().ahead.clear();
+    }
+
+    /// Pipelines made for this device, and those asked for or being made.
+    pub fn pipelines(&self) -> (usize, usize) {
+        let s = self.pipelines.0.lock();
+        (s.made.len(), s.making.len() + s.now.len() + s.ahead.len())
+    }
+
+    /// Makes every pipeline take this much longer, as a slow shader compiler does (tests).
+    #[doc(hidden)]
+    pub fn slow_pipelines(&self, by: Duration) {
+        self.pipelines.0.slow.store(by.as_millis() as u64, Ordering::Relaxed);
+    }
+}

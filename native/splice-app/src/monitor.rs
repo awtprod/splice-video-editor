@@ -254,15 +254,20 @@ impl MonitorView {
         Ok(true)
     }
 
-    /// Composes `layers` into the target and encodes it for display.
-    pub fn show(&mut self, ctx: &GpuContext, comp: &mut Compositor, layers: &[Layer<'_>]) -> Result<(), String> {
+    /// Composes `layers` into the target and encodes it for display. False if the compositor does
+    /// not wait and lacks a pipeline: the display keeps the picture it has.
+    pub fn show(&mut self, ctx: &GpuContext, comp: &mut Compositor, layers: &[Layer<'_>]) -> Result<bool, String> {
         let started = Instant::now();
-        let Some(target) = &self.target else { return Ok(()) };
+        let Some(target) = &self.target else { return Ok(true) };
+        comp.start_over();
         splice_render::catch_panic(|| comp.compose(&ctx.gpu, target, layers).map(|_| ())).map_err(|e| e.to_string())?;
+        if comp.unfinished() {
+            return Ok(false);
+        }
         self.encode(ctx);
         self.presented += 1;
         self.last_ms = started.elapsed().as_secs_f64() * 1e3;
-        Ok(())
+        Ok(true)
     }
 
     /// Encodes `source` (a linear-light texture of the target's size, drawn elsewhere: the

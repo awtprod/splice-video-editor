@@ -68,6 +68,9 @@ pub struct SourceMonitor {
     current: Option<(splice_render::GpuFrame, ColorInfo)>,
     /// The monitor was resized (or reopened): draw `current` again.
     pub redraw: bool,
+    /// Since when `current` cannot be drawn because the graphics processor's programs for it are
+    /// still being made (the picture before it stays).
+    late: Option<Instant>,
     /// How far the item's own time is from its playable file's (a subclip's In in its parent).
     pub shift: Time,
     /// The original is missing and its proxy is playing.
@@ -108,6 +111,7 @@ impl SourceMonitor {
             audio_enabled: true,
             current: None,
             redraw: false,
+            late: None,
             shift: Time::ZERO,
             proxy: false,
             audio_failed: false,
@@ -129,7 +133,7 @@ impl SourceMonitor {
             }
             None => EngineSource {
                 project,
-                renderer: crate::engine::EngineRenderer::new(128),
+                renderer: crate::engine::EngineRenderer::beside(128),
                 base: base.clone(),
                 last: Drawn::Waiting,
             },
@@ -176,6 +180,7 @@ impl SourceMonitor {
         self.color = color;
         self.shown = None;
         self.current = None;
+        self.late = None;
         self.audio_failed = false;
         self.pos = at.clamp_to(Time::ZERO, duration.max(Time::ZERO));
     }
@@ -189,6 +194,7 @@ impl SourceMonitor {
         self.name.clear();
         self.shown = None;
         self.current = None;
+        self.late = None;
     }
 
     /// Whether the decoder is open (it opens in the background).
@@ -376,6 +382,8 @@ impl SourceMonitor {
                 let mut c = ctx.compositor();
                 // HLG and PQ as the program shows them on a Rec. 709 timeline.
                 c.settings.tone_map = Some(splice_render::ToneMap::default());
+                // This is the interface's thread.
+                c.set_waits(false);
                 c
             });
             g.color = self.reading.color(*tagged);
@@ -391,12 +399,19 @@ impl SourceMonitor {
                     secondaries: None,
                 });
                 match self.view.show(ctx, comp, &[layer]) {
-                    Ok(()) => self.redraw = false,
+                    Ok(true) => (self.redraw, self.late) = (false, None),
+                    Ok(false) => drop(self.late.get_or_insert_with(Instant::now)),
                     Err(e) => self.status = e,
                 }
             }
         }
-        self.rate != 0.0 || waiting
+        self.rate != 0.0 || waiting || self.late.is_some()
+    }
+
+    /// Whether a picture has been waiting for a while as [`Self::late`] says.
+    pub fn preparing(&self) -> bool {
+        self.late.is_some_and(|t| t.elapsed() > crate::engine::A_WHILE)
+            || self.engine.as_ref().is_some_and(|e| e.renderer.preparing())
     }
 
     /// The engine-drawn source: the position follows the wall clock while playing, and the

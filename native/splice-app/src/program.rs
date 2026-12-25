@@ -43,10 +43,18 @@ pub trait ProgramRenderer {
     fn render(&mut self, ctx: &GpuContext, req: &RenderRequest<'_>, view: &mut MonitorView) -> Drawn;
     /// Stops any playback-specific work (decode-ahead) when playback stops.
     fn stop(&mut self) {}
-    /// Pictures dropped during playback.
+    /// Pictures dropped during the playback in progress because they could not be drawn in time.
     fn dropped(&self) -> u64 {
         0
     }
+    /// The picture asked for has been waiting for a while because the graphics processor's
+    /// programs for it are still being made.
+    fn preparing(&self) -> bool {
+        false
+    }
+    /// What the pictures of a media file are like, from whoever has read it: what it takes to draw
+    /// them is made ahead.
+    fn know(&mut self, _path: &std::path::Path, _shape: &splice_engine::Shape) {}
     /// A media file changed (relinked): forget anything opened from it.
     fn forget(&mut self, _path: &std::path::Path) {}
     /// What the last frame could not draw as the project asks (features not rendered yet,
