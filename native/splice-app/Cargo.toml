@@ -4,7 +4,7 @@ description = "The Splice editor: docked bins, source and program monitors, time
 version.workspace = true
 license.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.89"
 repository.workspace = true
 publish.workspace = true
 

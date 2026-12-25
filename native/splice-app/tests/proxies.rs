@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 
 use common::gui::{browse_to, gpu_app, harness, shoot, step_until};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable as _;
+use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use splice_app::app::{SpliceApp, Tab};
 use splice_app::commands::Command;
 use splice_app::effects::StabiliseState;
@@ -141,12 +141,30 @@ fn swap(app: &SpliceApp, original: &Path, other: &Path) -> PathBuf {
     dest
 }
 
+/// The loudest sample of the first half second.
+fn loudest(sound: &dyn splice_audio::source::SourceProvider, m: &splice_model::schema::Media) -> f32 {
+    let mut r = sound.open(m, None, 48_000).unwrap().expect("sound");
+    let mut out = vec![0.0; 24_000 * r.channels()];
+    r.read(&mut out).unwrap();
+    out.iter().fold(0.0, |a, b| a.max(b.abs()))
+}
+
 #[test]
 fn monitors_show_proxies_and_nothing_else_reads_them() {
     let _one = serial();
     let dir = common::scratch("proxies");
     let original = clip(&dir.join("holiday.mp4"), "null");
-    let other = clip(&dir.join("other.mp4"), "negate");
+    let negative = clip(&dir.join("negative.mp4"), "negate");
+    let other = dir.join("other.mp4");
+    splice_testmedia::ffmpeg(&[
+        "-i",
+        negative.to_str().unwrap(),
+        "-c:v",
+        "copy",
+        "-af",
+        "volume=0",
+        other.to_str().unwrap(),
+    ]);
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
     place(&mut app, &original);
     let clip_id =
@@ -186,6 +204,36 @@ fn monitors_show_proxies_and_nothing_else_reads_them() {
     shoot(&mut h, "proxies-shown");
     assert!(splice_model::ValidProject::ptr_eq(&project, h.state().doc.project()), "the project knows nothing of it");
     assert_eq!(h.state().doc.editor.undo_depth(), depth);
+
+    // Playing, the scopes measure what is shown, and say that this is the proxies.
+    let note = |h: &Harness<'_, SpliceApp>| h.query_by_label_contains("Of the proxies").is_some();
+    h.state_mut().show_tab(Tab::Scopes);
+    monitor(&mut h);
+    assert!(!note(&h), "paused they measure the original");
+    h.state_mut().play_program(1.0);
+    step_until(&mut h, "a played picture", |a| a.transport.shown > 0);
+    if h.state().transport.rate != 0.0 {
+        h.step();
+        assert!(note(&h) || h.state().transport.rate == 0.0, "whose picture the scopes measure");
+        shoot(&mut h, "proxies-scopes");
+    }
+    h.state_mut().stop_program();
+    h.state_mut().run(Command::Seek(Time::ZERO)).unwrap();
+    h.state_mut().show_tab(Tab::Source);
+    monitor(&mut h);
+
+    // The monitors' sound is the original's: the swapped proxy is silent.
+    let item = h.state().doc.project().media[0].clone();
+    let heard = |file: &Path| {
+        let provider = splice_audio::source::MediaProvider::new({
+            let file = file.to_path_buf();
+            move |_| Some(file.clone())
+        });
+        loudest(&provider, &item)
+    };
+    assert!(heard(&original) > 0.05 && heard(&proxy_file) < 0.001, "the files differ in sound");
+    let monitors = h.state().proxies.view().sound(Default::default());
+    assert!(loudest(&*monitors, &item) > 0.05, "the monitors play the proxy's sound");
 
     // An export, an exchange file and an analysis read the original.
     assert!(exported(&mut h, "with-proxies.mov").unwrap() == export, "a proxy reached the export");
@@ -469,4 +517,186 @@ fn proxies_on_import_their_folder_and_what_has_none() {
     std::fs::rename(dir.join("unplugged"), &elsewhere).unwrap();
     // Footage folders do not import the proxies in them.
     assert_eq!(splice_app::probe::media_in_folder(&dir).len(), 3);
+}
+
+/// Whether a file or folder is for its owner alone.
+fn private(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o077 == 0
+    }
+    #[cfg(not(unix))]
+    path.exists()
+}
+
+#[test]
+fn no_proxies_are_made_while_an_export_runs() {
+    let _one = serial();
+    let dir = common::scratch("proxies-export");
+    let original = clip(&dir.join("holiday.mp4"), "null");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    place(&mut app, &original);
+    let id = app.doc.project().media[0].id.clone();
+    app.run(Command::OpenSource(id.clone())).unwrap();
+    for _ in 0..7 {
+        app.run(Command::Place(PlaceMode::Append)).unwrap();
+    }
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    h.step();
+    let mut s = ExportSettings::new("out.mov", &dir);
+    s.path = dir.join("out.mov");
+    h.state_mut().run(Command::Export(Box::new(s))).unwrap();
+    step_until(&mut h, "the export to start", |a| a.export.is_some());
+    h.step();
+    h.state_mut().run(Command::Proxies(Do::Make(vec![id]))).unwrap();
+    let mut looked = 0;
+    while h.state().export.is_some() {
+        let jobs = h.state().proxies.jobs();
+        assert!(jobs.len() == 1 && jobs[0].state == State::Waiting, "{jobs:?}");
+        looked += 1;
+        std::thread::sleep(Duration::from_millis(5));
+        h.step();
+    }
+    assert!(looked > 3, "the export was over before anything could be seen: {looked}");
+    made(&mut h);
+}
+
+#[test]
+fn copies_of_splice_take_turns_at_making_proxies() {
+    let _one = serial();
+    let dir = common::scratch("proxies-turns");
+    let (a, b) = (clip(&dir.join("a.mp4"), "null"), clip(&dir.join("b.mp4"), "null"));
+    let config = dir.join("config");
+    let open = |files: &[&PathBuf]| {
+        let mut app = common::app(&dir);
+        place(&mut app, files[0]);
+        app.run(Command::Import(files[1..].iter().map(|f| f.to_path_buf()).collect())).unwrap();
+        common::wait_probes(&mut app);
+        let ids = files.iter().map(|f| common::media_id(&app, f)).collect::<Vec<_>>();
+        (harness(app, None, [1600.0, 960.0]), ids)
+    };
+    let (mut first, ids) = open(&[&a]);
+    first.state_mut().run(Command::Proxies(Do::Pause(true))).unwrap();
+    first.state_mut().run(Command::Proxies(Do::Make(ids))).unwrap();
+    let list = config.join("proxies.json");
+    let holds = |f: &Path, name: &str| std::fs::read_to_string(f).is_ok_and(|t| t.contains(name));
+    step_until(&mut first, "the first one's list", |_| holds(&list, "a.mp4"));
+    assert!(private(&list));
+
+    // A second one, asked for the same proxy and another: it waits, and says why.
+    let (mut second, ids) = open(&[&b, &a]);
+    second.state_mut().run(Command::Proxies(Do::Make(ids))).unwrap();
+    second.state_mut().open_proxies();
+    let own = config.join(format!("proxies-{}.json", std::process::id()));
+    step_until(&mut second, "the second one's list", |_| holds(&own, "b.mp4"));
+    assert!(private(&own));
+    for _ in 0..200 {
+        second.step();
+        if second.query_by_label("Waiting for another Splice to make its proxies").is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(second.query_by_label("Waiting for another Splice to make its proxies").is_some());
+    assert!(second.state().proxies.jobs().iter().all(|j| j.state == State::Waiting));
+    assert!(holds(&list, "a.mp4") && !holds(&list, "b.mp4"), "the first one's list is its own");
+
+    // The first ends its work: then it is the second one's turn, and what is made is not made again.
+    first.state_mut().run(Command::Proxies(Do::Pause(false))).unwrap();
+    made(&mut first);
+    let folder = config.join("proxies");
+    let proxy_a = folder.join(proxy::name(&a, 1).unwrap());
+    let when = std::fs::metadata(&proxy_a).unwrap().modified().unwrap();
+    assert!(private(&folder) && private(&proxy_a));
+    made(&mut second);
+    assert_eq!(std::fs::metadata(&proxy_a).unwrap().modified().unwrap(), when, "made twice");
+    assert!(folder.join(proxy::name(&b, 1).unwrap()).is_file());
+    step_until(&mut second, "the lists to go", |_| !list.exists() && !own.exists());
+
+    // One that closes while it waits leaves its list to the next.
+    clip(&a, "hue=h=90");
+    clip(&b, "hue=h=90");
+    let id = |h: &Harness<'_, SpliceApp>, f: &Path| common::media_id(h.state(), f);
+    first.state_mut().run(Command::Proxies(Do::Pause(true))).unwrap();
+    let ids = vec![id(&first, &a)];
+    first.state_mut().run(Command::Proxies(Do::Make(ids))).unwrap();
+    step_until(&mut first, "the first one's turn", |_| holds(&list, "a.mp4"));
+    let ids = vec![id(&second, &b)];
+    second.state_mut().run(Command::Proxies(Do::Make(ids))).unwrap();
+    step_until(&mut second, "the second one's list", |_| holds(&own, "b.mp4"));
+    drop(second);
+    drop(first);
+    let mut third = harness(common::app(&dir), None, [1600.0, 960.0]);
+    step_until(&mut third, "both lists", |a| a.proxies.jobs().len() == 2);
+    third.state_mut().run(Command::Proxies(Do::Pause(false))).unwrap();
+    made(&mut third);
+}
+
+/// Why a proxy was not made can be read to the end in the window.
+#[test]
+fn the_reason_a_proxy_was_not_made_is_shown_in_full() {
+    let _one = serial();
+    let dir = common::scratch("proxies-reason");
+    let original = clip(&dir.join("holiday.mp4"), "null");
+    let mut app = common::app(&dir);
+    place(&mut app, &original);
+    let id = app.doc.project().media[0].id.clone();
+    // A folder that cannot be: below a file, and with a long name.
+    let folder = original.join("a drive that is not here any more").join("footage of a long summer").join("proxies");
+    app.run(Command::Proxies(Do::Folder(Some(folder.clone())))).unwrap();
+    app.run(Command::Proxies(Do::Make(vec![id]))).unwrap();
+    app.open_proxies();
+    let mut h = harness(app, None, [1600.0, 960.0]);
+    step_until(&mut h, "it to fail", |a| matches!(a.proxies.jobs()[0].state, State::Failed(_)));
+    for _ in 0..4 {
+        h.step();
+    }
+    shoot(&mut h, "proxies-reason");
+    let State::Failed(why) = h.state().proxies.jobs()[0].state.clone() else { panic!() };
+    assert!(why.contains("proxies") && why.len() > 100, "{why}");
+    // Its lines, from the top; those of other panels are not of it.
+    let row = h.get_by_label("Not made:").rect().center().y;
+    let squeezed = |s: &str| s.split_whitespace().collect::<String>();
+    let mut lines: Vec<(f32, String)> = h
+        .query_all_by_label_contains("")
+        .filter_map(|n| Some((n.rect().top(), squeezed(&n.accesskit_node().value().or(n.accesskit_node().label())?))))
+        .filter(|(y, l)| *y > row && l.len() > 4 && l != "holiday.mp4" && squeezed(&why).contains(l))
+        .collect();
+    lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+    lines.dedup();
+    assert!(lines.len() > 1, "{lines:?}");
+    assert_eq!(lines.iter().map(|l| l.1.as_str()).collect::<String>(), squeezed(&why));
+}
+
+/// Angles are never put in step by the sound of a stand-in.
+#[test]
+fn a_missing_original_is_not_synced_by_its_proxy() {
+    let _one = serial();
+    let dir = common::scratch("proxies-multicam");
+    let (a, b) = (clip(&dir.join("a.mp4"), "null"), clip(&dir.join("b.mp4"), "null"));
+    let mut app = common::app(&dir);
+    place(&mut app, &a);
+    app.run(Command::Import(vec![b.clone()])).unwrap();
+    common::wait_probes(&mut app);
+    let media: Vec<_> = app.doc.project().media.iter().map(|m| m.id.clone()).collect();
+    // As a project of the reference application has it: `src` is a proxy, the original elsewhere.
+    let mut p = app.doc.project().to_project();
+    let item = std::sync::Arc::make_mut(&mut p.media[1]);
+    item.original_src = Some(dir.join("gone.mp4").to_string_lossy().into_owned());
+    item.src = item.path.take().expect("imported");
+    let file = dir.join("film.splice");
+    let p = splice_model::ValidProject::check(p).unwrap();
+    std::fs::write(&file, splice_model::migrate::save_native(&p)).unwrap();
+    app.run(Command::Open(file)).unwrap();
+    common::settle(&mut app);
+    let m = app.doc.project().media[1].clone();
+    assert!(app.resolve_media(&m).unwrap().proxy, "it plays from the stand-in");
+    let why = app.run(Command::CreateMulticam {
+        media,
+        sync: splice_app::multicam::SyncBy::Sound,
+        audio: splice_model::schema::AudioMode::Follow,
+        name: None,
+    });
+    assert!(why.as_ref().is_err_and(|w| w.contains("b.mp4") && w.contains("offline")), "{why:?}");
 }

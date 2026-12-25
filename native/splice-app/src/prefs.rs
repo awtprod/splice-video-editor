@@ -139,6 +139,18 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_atomic_hooked(path, bytes, None)
 }
 
+/// [`write_atomic`] for a file only the user is to read.
+pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_through(path, bytes, None, true)
+}
+
+/// How a new file is made that only the user can read (elsewhere than on Unix: as the folder has it).
+pub fn private(options: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(options, 0o600);
+    options
+}
+
 /// Where a project write is (for tests that hold a write at a chosen point).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteStage {
@@ -154,6 +166,10 @@ pub type WriteHook = std::sync::Arc<dyn Fn(WriteStage, &Path) + Send + Sync>;
 
 /// [`write_atomic`] with a hook.
 pub fn write_atomic_hooked(path: &Path, bytes: &[u8], hook: Option<&WriteHook>) -> std::io::Result<()> {
+    write_through(path, bytes, hook, false)
+}
+
+fn write_through(path: &Path, bytes: &[u8], hook: Option<&WriteHook>, only_user: bool) -> std::io::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
@@ -161,7 +177,14 @@ pub fn write_atomic_hooked(path: &Path, bytes: &[u8], hook: Option<&WriteHook>) 
     let tmp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
     {
         use std::io::Write;
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut options = std::fs::File::options();
+        options.write(true).create(true).truncate(true);
+        let mut f = if only_user {
+            let _ = std::fs::remove_file(&tmp);
+            private(&mut options).open(&tmp)?
+        } else {
+            options.open(&tmp)?
+        };
         if let Some(h) = hook {
             h(WriteStage::Write, path);
         }

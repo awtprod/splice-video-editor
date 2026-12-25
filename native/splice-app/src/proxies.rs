@@ -12,7 +12,9 @@
 //!
 //! [`Queue`] makes them on a thread of its own, one at a time. It waits while something plays or
 //! exports, and what is left to do is kept in `proxies.json` in the settings folder for the next
-//! start.
+//! start. Of several copies of Splice one at a time makes proxies and has that list (it holds
+//! `proxies.lock` meanwhile); the others wait their turn, with what they are asked in lists of
+//! their own, which whoever is next takes over.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -23,7 +25,7 @@ use egui::{RichText, Ui};
 use serde::{Deserialize, Serialize};
 use splice_media::proxy;
 use splice_model::MediaId;
-use splice_model::schema::{Media, MediaKind, Project};
+use splice_model::schema::{ClipKind, Media, MediaKind, Project};
 
 use crate::app::{SpliceApp, Tab};
 use crate::commands::Command;
@@ -153,7 +155,7 @@ fn sweep(folder: &Path, all: bool) {
                 .is_ok_and(|t| t.elapsed().is_ok_and(|a| a > Duration::from_secs(600)))
         };
         let goes = match proxy::writer(&name) {
-            // (Another copy of the program may be at work on it.)
+            // (Another copy of the program may be at work on it, or have it wait: see [`TOUCH`].)
             Some(pid) => pid != std::process::id() && old(),
             None => all && proxy::is_ours(&name),
         };
@@ -206,6 +208,10 @@ struct Left {
 
 /// A file with more to do than this is not one Splice wrote.
 const MOST: usize = 100_000;
+/// How often a waiting copy of Splice asks whether it is its turn.
+const ASK_AGAIN: Duration = Duration::from_secs(1);
+/// How often a proxy that waits half made is marked as still wanted (see [`sweep`]).
+const TOUCH: Duration = if cfg!(test) { Duration::from_millis(20) } else { Duration::from_secs(60) };
 
 #[derive(Default)]
 struct Inner {
@@ -214,6 +220,8 @@ struct Inner {
     paused: bool,
     /// Something plays or exports: proxies wait.
     held: bool,
+    /// Another copy of Splice is making its proxies: these wait for it.
+    elsewhere: bool,
     stop: bool,
     /// `proxies.json` is behind.
     unsaved: bool,
@@ -222,14 +230,20 @@ struct Inner {
     usage: Option<(usize, u64)>,
 }
 
+/// This copy of Splice makes proxies now, and has the list of what is left to do. The file is
+/// locked for as long as it is open (`None`: where files cannot be locked).
+struct Turn {
+    _lock: Option<std::fs::File>,
+}
+
 #[derive(Default)]
 struct Shared {
     inner: Mutex<Inner>,
     wake: Condvar,
     view: Arc<View>,
     file: PathBuf,
-    /// Held while the file is written.
-    saving: Mutex<()>,
+    /// Held while a list is written.
+    turn: Mutex<Option<Turn>>,
     repaint: Mutex<Option<egui::Context>>,
 }
 
@@ -246,9 +260,63 @@ impl Shared {
         }
     }
 
-    fn load(&self) {
-        let small = std::fs::metadata(&self.file).is_ok_and(|m| m.len() < 64 << 20);
-        let text = small.then(|| std::fs::read(&self.file).ok()).flatten();
+    /// Whether it is this copy of Splice's turn, taking it if nobody has it. What others left to
+    /// do is taken over then.
+    fn take_turn(&self) -> bool {
+        let mut turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if turn.is_some() {
+            return true;
+        }
+        if self.lock().stop {
+            return false;
+        }
+        let file = self.file.with_extension("lock");
+        let _ = file.parent().map(std::fs::create_dir_all);
+        let mut options = std::fs::File::options();
+        let lock = crate::prefs::private(options.write(true).create(true).truncate(false)).open(&file);
+        let lock = lock.map_err(std::fs::TryLockError::Error).and_then(|f| f.try_lock().map(|()| f));
+        *turn = Some(Turn {
+            _lock: match lock {
+                Ok(f) => Some(f),
+                Err(std::fs::TryLockError::WouldBlock) => return false,
+                Err(std::fs::TryLockError::Error(e)) => {
+                    log::warn!("copies of Splice cannot take turns at making proxies here: {e}");
+                    None
+                }
+            },
+        });
+        drop(turn);
+        let lists = self.waiting_lists();
+        std::iter::once(&self.file).chain(&lists).for_each(|f| self.load(f));
+        self.save();
+        // (Only once the one list has them.)
+        for f in lists {
+            let _ = std::fs::remove_file(f);
+        }
+        true
+    }
+
+    fn end_turn(&self) {
+        *self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// The list of a copy of Splice whose turn it is not.
+    fn waiting_list(&self, process: &str) -> PathBuf {
+        self.file.with_file_name(format!("proxies-{process}.json"))
+    }
+
+    fn waiting_lists(&self) -> Vec<PathBuf> {
+        let Some(list) = self.file.parent().and_then(|d| std::fs::read_dir(d).ok()) else { return Vec::new() };
+        let ours = |n: &str| {
+            let process = n.strip_prefix("proxies-").and_then(|n| n.strip_suffix(".json"));
+            process.is_some_and(|p| p.parse::<u32>().is_ok())
+        };
+        list.flatten().filter(|e| ours(&e.file_name().to_string_lossy())).map(|e| e.path()).take(100).collect()
+    }
+
+    fn load(&self, file: &Path) {
+        let small = std::fs::metadata(file).is_ok_and(|m| m.len() < 64 << 20);
+        let text = small.then(|| std::fs::read(file).ok()).flatten();
         let Some(text) = text else { return };
         let left: Left = match serde_json::from_slice(&text) {
             Ok(l) => l,
@@ -258,17 +326,19 @@ impl Shared {
             }
         };
         let mut g = self.lock();
-        g.paused |= left.paused;
+        // (Another's pause does not stop what was asked for here.)
+        if !g.jobs.iter().any(Job::unfinished) {
+            g.paused |= left.paused;
+        }
         for mut j in left.jobs.into_iter().take(MOST) {
             j.halvings = j.halvings.clamp(1, 2);
             add(&mut g, j);
         }
-        g.unsaved = false;
     }
 
     /// Writes what is left to do, if that changed.
     fn save(&self) {
-        let _one = self.saving.lock();
+        let turn = self.turn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let left = {
             let mut g = self.lock();
             if !std::mem::take(&mut g.unsaved) {
@@ -276,15 +346,19 @@ impl Shared {
             }
             Left { paused: g.paused, jobs: g.jobs.iter().filter(|j| j.unfinished()).cloned().collect() }
         };
+        let file = match &*turn {
+            Some(_) => self.file.clone(),
+            None => self.waiting_list(&std::process::id().to_string()),
+        };
         let done = if left.jobs.is_empty() {
-            match std::fs::remove_file(&self.file) {
+            match std::fs::remove_file(&file) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
                 _ => Ok(()),
             }
         } else {
             serde_json::to_vec(&left)
                 .map_err(std::io::Error::other)
-                .and_then(|t| crate::prefs::write_atomic(&self.file, &t))
+                .and_then(|t| crate::prefs::write_private(&file, &t))
         };
         if let Err(e) = done {
             log::warn!("the list of proxies still to make was not written: {e}");
@@ -292,13 +366,13 @@ impl Shared {
     }
 
     /// Before each picture: waits while proxies are to wait; `false`: this one is given up.
-    fn step(&self, id: u64, folder: &Path, progress: (u64, u64), told: &mut Instant) -> bool {
+    fn step(&self, id: u64, dest: &Path, progress: (u64, u64), told: &mut Instant) -> bool {
         loop {
             let mut g = self.lock();
             let wanted = g.jobs.iter_mut().find(|j| j.id == id).filter(|j| j.state == State::Working);
             let Some(j) = wanted else { return false };
             j.progress = progress;
-            if g.stop || self.view.folder() != folder {
+            if g.stop || Some(self.view.folder().as_path()) != dest.parent() {
                 return false;
             }
             if g.unsaved {
@@ -309,7 +383,9 @@ impl Shared {
             if !(g.paused || g.held) {
                 break;
             }
-            drop(self.wake.wait(g));
+            drop(self.wake.wait_timeout(g, TOUCH));
+            let part = std::fs::File::options().write(true).open(proxy::part(dest));
+            let _ = part.and_then(|f| f.set_modified(std::time::SystemTime::now()));
         }
         if told.elapsed() > Duration::from_millis(250) {
             *told = Instant::now();
@@ -326,12 +402,16 @@ impl Shared {
         let name = proxy::name(&original, job.halvings).ok_or("The original cannot be read.")?;
         let dest = folder.join(name);
         if !dest.is_file() {
-            std::fs::create_dir_all(&folder)
+            let mut new = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut new, 0o700);
+            new.recursive(true)
+                .create(&folder)
                 .map_err(|e| format!("The proxy folder cannot be used ({}: {e}).", folder.display()))?;
             let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 4).clamp(1, 4);
             let mut told = Instant::now();
             let made = proxy::make(&original, &dest, job.halvings, threads, &mut |done, all| {
-                self.step(job.id, &folder, (done, all), &mut told)
+                self.step(job.id, &dest, (done, all), &mut told)
             });
             if !made.map_err(|e| e.to_string())? {
                 return Ok(false);
@@ -348,23 +428,41 @@ impl Shared {
 
     fn work(&self) {
         proxy::give_way();
-        self.load();
         sweep(&self.view.folder(), false);
+        // Whether the list earlier runs left has been taken over.
+        let mut loaded = false;
         loop {
+            let mut wants = !loaded || self.lock().jobs.iter().any(Job::unfinished);
+            let mine = wants && self.take_turn();
+            if mine && !loaded {
+                loaded = true;
+                wants = self.lock().jobs.iter().any(Job::unfinished);
+            }
             self.save();
+            if !wants {
+                self.end_turn();
+            }
             let job = {
                 let mut g = self.lock();
+                let elsewhere = wants && !mine && g.jobs.iter().any(Job::unfinished);
+                if std::mem::replace(&mut g.elsewhere, elsewhere) != elsewhere {
+                    self.repaint();
+                }
                 loop {
                     if g.stop {
                         return;
                     }
-                    if g.unsaved {
+                    if g.unsaved || mine && wants && !g.jobs.iter().any(Job::unfinished) {
                         break None;
                     }
-                    let held = g.paused || g.held;
+                    let held = !mine || g.paused || g.held;
                     if let Some(j) = g.jobs.iter_mut().find(|j| !held && j.state == State::Waiting) {
                         j.state = State::Working;
                         break Some(j.clone());
+                    }
+                    if wants && !mine {
+                        drop(self.wake.wait_timeout(g, ASK_AGAIN));
+                        break None;
                     }
                     g = self.wake.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
@@ -426,6 +524,7 @@ impl Drop for Queue {
         self.shared.lock().stop = true;
         self.shared.wake.notify_all();
         self.shared.save();
+        self.shared.end_turn();
     }
 }
 
@@ -556,6 +655,12 @@ fn plays<'a>(p: &'a Project, m: &'a Media, out: &mut Vec<&'a Media>, others: &mu
     }
 }
 
+/// Where proxies go unless told otherwise: with the settings, but on Windows not in the part of
+/// the user's profile that is copied from one computer to the next (`local`: the other part).
+fn usual_folder(config_dir: &Path, local: Option<&Path>) -> PathBuf {
+    local.map_or(config_dir.to_path_buf(), |l| l.join("Splice")).join("proxies")
+}
+
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
@@ -563,11 +668,13 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 impl SpliceApp {
     /// The proxies' folder these preferences mean.
     pub(crate) fn proxy_folder(prefs: &crate::prefs::Prefs, config_dir: &Path) -> PathBuf {
-        prefs.proxy_folder.clone().unwrap_or_else(|| config_dir.join("proxies"))
+        let local = std::env::var_os("LOCALAPPDATA").filter(|d| cfg!(windows) && !d.is_empty());
+        let usual = local.filter(|_| config_dir == crate::prefs::config_dir()).map(PathBuf::from);
+        prefs.proxy_folder.clone().unwrap_or_else(|| usual_folder(config_dir, usual.as_deref()))
     }
 
     /// Whether the program monitor shows proxies now: a paused one shows the originals while
-    /// something reads the picture.
+    /// something reads the picture. (Playing, the scopes measure the proxies, and say so.)
     pub fn proxies_shown(&self) -> bool {
         let read = self.effects.picking || self.visible.contains(&Tab::Scopes);
         self.prefs.use_proxies && (self.transport.rate != 0.0 || !read)
@@ -848,9 +955,9 @@ impl SpliceApp {
     }
 
     fn proxy_jobs(&mut self, ui: &mut Ui, ask: &mut Vec<Do>) {
-        let (jobs, paused, held) = {
+        let (jobs, paused, held, elsewhere) = {
             let g = self.proxies.shared.lock();
-            (g.jobs.clone(), g.paused, g.held)
+            (g.jobs.clone(), g.paused, g.held, g.elsewhere)
         };
         let working = jobs.iter().any(Job::unfinished);
         ui.horizontal(|ui| {
@@ -862,23 +969,65 @@ impl SpliceApp {
             if ui.add_enabled(jobs.iter().any(|j| !j.unfinished()), egui::Button::new("Clear finished")).clicked() {
                 ask.push(Do::Tidy);
             }
-            if working && held && !paused {
-                ui.label(RichText::new("Waiting for playback or an export to end").small().color(theme::MUTED));
+            let waits = if elsewhere {
+                "Waiting for another Splice to make its proxies"
+            } else if held && !paused {
+                "Waiting for playback or an export to end"
+            } else {
+                ""
+            };
+            if working {
+                ui.label(RichText::new(waits).small().color(theme::MUTED));
             }
         });
         if jobs.is_empty() {
             ui.label(RichText::new("Right-click clips or a bin, then Create proxies.").color(theme::MUTED));
         }
+        // The rows: a proxy, and below one that was not made the lines of why.
+        let mut rows: Vec<(&Job, Option<String>)> = Vec::new();
+        for j in &jobs {
+            rows.push((j, None));
+            if let State::Failed(why) = &j.state {
+                let font = egui::TextStyle::Small.resolve(ui.style());
+                let width = ui.available_width() - 24.0;
+                let lines = ui.painter().layout(why.clone(), font, theme::WARN, width);
+                rows.extend(lines.rows.iter().map(|l| (j, Some(l.text()))));
+            }
+        }
         egui::ScrollArea::vertical().max_height(260.0).auto_shrink([false, true]).show_rows(
             ui,
             ui.spacing().interact_size.y,
-            jobs.len(),
-            |ui, rows| {
-                for j in &jobs[rows] {
-                    ui.push_id(j.id, |ui| ui.horizontal(|ui| job_row(ui, j, ask)));
+            rows.len(),
+            |ui, shown| {
+                for (n, (j, why)) in rows[shown.clone()].iter().enumerate() {
+                    ui.push_id((j.id, shown.start + n), |ui| {
+                        ui.horizontal(|ui| match why {
+                            None => job_row(ui, j, ask),
+                            Some(line) => {
+                                ui.add_space(8.0);
+                                ui.add(egui::Label::new(RichText::new(line).small().color(theme::WARN)).extend());
+                            }
+                        })
+                    });
                 }
             },
         );
+    }
+
+    /// What the scopes say when the picture they measure is (also) of a proxy: they measure what
+    /// the monitor shows, which is proxies only while it plays, or for a missing original.
+    pub(crate) fn scopes_proxies(&self) -> Option<&'static str> {
+        let (p, t) = (self.doc.project(), self.doc.editor.time);
+        let on = self.proxies_shown();
+        let (mut media, mut missing) = (Vec::new(), false);
+        for c in p.clips.iter().filter(|c| c.kind == ClipKind::Video && c.start <= t && t < c.end()) {
+            if let Some(m) = c.media_id.as_ref().and_then(|m| p.media_by_id(m)) {
+                plays(p, m, &mut media, &mut 0);
+            }
+        }
+        let files = media.into_iter().filter_map(|m| self.media_files.file(m, self.doc.base_dir()).flatten());
+        let any = files.filter(|f| f.proxy || on && f.made.is_some()).inspect(|f| missing |= f.proxy).count() > 0;
+        any.then_some(if missing { "Of a proxy: the original is missing" } else { "Of the proxies while it plays" })
     }
 }
 
@@ -903,12 +1052,11 @@ fn job_row(ui: &mut Ui, j: &Job, ask: &mut Vec<Do>) {
         State::Done => {
             ui.label("Ready");
         }
-        State::Failed(why) => {
+        State::Failed(_) => {
             if ui.small_button("Try again").clicked() {
                 ask.push(Do::Retry(j.id));
             }
-            ui.add(egui::Label::new(RichText::new(format!("Not made: {why}")).color(theme::WARN)).truncate())
-                .on_hover_text(why);
+            ui.label(RichText::new("Not made:").color(theme::WARN));
         }
         State::Cancelled => {
             ui.label("Cancelled");
@@ -919,5 +1067,67 @@ fn job_row(ui: &mut Ui, j: &Job, ask: &mut Vec<Do>) {
     }
     if j.unfinished() && ui.small_button("Cancel").clicked() {
         ask.push(Do::Cancel(j.id));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn on_windows_proxies_stay_on_the_computer() {
+        let settings = Path::new("roaming").join("Splice");
+        assert_eq!(usual_folder(&settings, None), settings.join("proxies"));
+        assert_eq!(
+            usual_folder(&settings, Some(Path::new("local"))),
+            Path::new("local").join("Splice").join("proxies")
+        );
+    }
+
+    /// One that waits half made does not get old, so another Splice does not sweep it away.
+    #[test]
+    fn a_paused_proxy_stays_new() {
+        let dir = splice_testmedia::scratch("proxy-paused");
+        let original = dir.join("long.mp4");
+        splice_testmedia::ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=1280x720:r=25:d=20",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            original.to_str().unwrap(),
+        ]);
+        let folder = dir.join("proxies");
+        let q = Queue::new(Arc::new(View::new(folder.clone())), &dir);
+        let project = crate::document::bench_project(2, Some(&original));
+        let job = Job {
+            id: 0,
+            name: "long.mp4".into(),
+            media: Names::of(&project.media[0], None),
+            halvings: 1,
+            state: State::Waiting,
+            progress: (0, 0),
+        };
+        q.set(|g| {
+            add(g, job);
+        });
+        let until = |what: &str, ok: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !ok() {
+                assert!(start.elapsed() < Duration::from_secs(120), "{what}: {:?}", q.jobs());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        until("begun", &|| q.jobs()[0].progress.0 > 0);
+        q.set(|g| g.paused = true);
+        assert_eq!(q.jobs()[0].state, State::Working, "half made");
+        let part = proxy::part(&folder.join(proxy::name(&original, 1).unwrap()));
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&part).unwrap().set_modified(old).unwrap();
+        let age = || std::fs::metadata(&part).unwrap().modified().unwrap().elapsed().unwrap_or_default();
+        until("touched", &|| age() < Duration::from_secs(600));
     }
 }

@@ -114,9 +114,12 @@ pub fn image(d: &ScopeData, kind: ScopeKind) -> Option<ColorImage> {
 impl SpliceApp {
     /// The scopes panel.
     pub fn scopes_ui(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for k in ScopeKind::ALL {
                 ui.selectable_value(&mut self.scopes.kind, k, k.label());
+            }
+            if let Some(note) = self.scopes_proxies() {
+                ui.label(RichText::new(note).small().color(theme::WARN));
             }
         });
         if let Some((d, seen)) = self.program.renderer.scopes()
