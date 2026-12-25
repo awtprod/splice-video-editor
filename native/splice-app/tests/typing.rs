@@ -499,7 +499,8 @@ fn a_dialog_holds_up_no_save_and_no_closing() {
     let rename = |clip: &ClipId| {
         Dialog::Clip(splice_app::clip_menu::ClipDialog::Rename { clip: clip.clone(), name: "x".into() })
     };
-    let kinds: [&dyn Fn(&mut SpliceApp, &ClipId); 6] = [
+    type Open<'a> = &'a dyn Fn(&mut SpliceApp, &ClipId);
+    let kinds: [Open<'_>; 6] = [
         &|app, one| app.dialog = Some(rename(one)),
         &|app, one| {
             let clip = one.clone();
@@ -630,6 +631,54 @@ fn a_marker_s_editor_takes_back_no_undo() {
     click(&mut h, "Save");
     steps(&mut h, 2);
     assert!(h.query_by_label("Cancel").is_none() && depth(&h) == before);
+}
+
+/// A correction's name: kept, saved and not taken to another project, as the others are.
+#[test]
+fn a_correction_s_name_is_kept_and_stays_in_its_project() {
+    let (mut h, one, two) = two_titles("typing-correction", Tab::Colour);
+    let clip = h.state().doc.project().clip(&one).unwrap().as_ref().clone();
+    let mut with = clip;
+    let named = splice_model::secondary::Secondary { name: Some("Skin".into()), ..Default::default() };
+    splice_model::secondary::add(&mut with, named).unwrap();
+    let grade = Box::new(splice_app::grade::copy_grade(&with));
+    h.state_mut().run(Command::SetGrade(one.clone(), grade)).unwrap();
+    h.state_mut().run(Command::Save).unwrap();
+    common::settle(h.state_mut());
+    // (The other groups folded away: the controls fit the panel.)
+    for group in ["Basic", "Wheels", "Curves", "Look LUT"] {
+        h.get_by_label(group).click();
+        steps(&mut h, 4);
+    }
+    if h.query_by_label("Name").is_none() {
+        h.get_by_label("Skin").click();
+        steps(&mut h, 4);
+    }
+    let dir = h.state().doc.path.clone().unwrap().parent().unwrap().to_path_buf();
+    std::fs::copy(dir.join("p.splice"), dir.join("q.splice")).unwrap();
+    let name = |h: &App<'_>| {
+        let c = h.state().doc.project().clip(&one).unwrap().clone();
+        splice_model::secondary::list(&c)[0].name.clone().unwrap()
+    };
+    fill(&mut h, "Name", "Jacket");
+    save_and_type_on(&mut h);
+    assert!(saved(&mut h).contains("\"Jacket\""));
+    let at = on_timeline(&h, &two);
+    click_at(&mut h, at);
+    assert_eq!(name(&h), "Jacketwtx");
+
+    // Another project comes in while it is typed (read in the background, say).
+    let at = on_timeline(&h, &one);
+    click_at(&mut h, at);
+    fill(&mut h, "Name", "Of the first");
+    h.state_mut().run(Command::Open(dir.join("q.splice"))).unwrap();
+    h.state_mut().run(Command::Select(vec![one.clone()], SelectMode::Replace)).unwrap();
+    steps(&mut h, 3);
+    press(&mut h, Modifiers::NONE, Key::Enter);
+    let at = on_timeline(&h, &two);
+    click_at(&mut h, at);
+    assert_eq!(name(&h), "Skin");
+    assert!(!h.state().doc.dirty());
 }
 
 /// The inspector stays with a clip for what is typed in it, not for a button that has the keyboard.
