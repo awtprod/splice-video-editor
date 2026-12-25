@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use splice_model::edit::session::Editor;
+use splice_model::edit::session::{Editor, renamed_files};
 use splice_model::migrate::{open_any, save_native};
 use splice_model::schema::{MediaKind, Project};
 use splice_model::{FrameRate, MediaId, ValidProject};
@@ -298,7 +298,7 @@ impl Document {
         // to name the same files from there. The open document changes only once the write has
         // succeeded (`saved_as`).
         let project = match target.parent() {
-            Some(dir) => self.rebased(&project, dir).unwrap_or(project),
+            Some(dir) => self.names_from(dir).and_then(|n| renamed_files(&project, &n)).unwrap_or(project),
             None => project,
         };
         let key = autosave_key(Some(&target));
@@ -341,13 +341,14 @@ impl Document {
         }
         self.saved_generation = generation;
         // Now that the copy in the new folder exists, the open document takes its folder and
-        // the media paths that resolve from it.
-        // (Save As steps out of any open nest first: a nest's own sequence is not rebased.)
-        if let Some(dir) = path.parent()
-            && self.nests.is_empty()
-            && let Some(rebased) = self.rebased(&self.project().clone(), dir)
-        {
-            self.editor.replace_current(rebased);
+        // the media paths that resolve from it: in every state that undo and redo bring back, and
+        // in the sequences around an open nest. Not an undo step: it is part of the save.
+        if let Some(name) = path.parent().and_then(|dir| self.names_from(dir)) {
+            self.editor.rename_files(&name);
+            for f in &mut self.nests {
+                f.parent.rename_files(&name);
+                f.entered = renamed_files(&f.entered, &name).unwrap_or(f.entered.clone());
+            }
         }
         self.autosave_key = autosave_key(Some(path));
         // The recovered work is saved: the writer removed the other run's recovery files.
@@ -623,48 +624,22 @@ impl Document {
         Ok(d)
     }
 
-    /// Before saving into `new_dir`: rewrites media paths stored relative to the project's
-    /// current folder so they name the same files from the new folder (relative to it when the
-    /// two share a root, absolute otherwise). A path is never re-resolved by file name. Not an
-    /// undo step: it is part of the save.
-    fn rebased(&self, project: &ValidProject, new_dir: &Path) -> Option<ValidProject> {
+    /// Before saving into `new_dir`: what a media path stored relative to the project's current
+    /// folder is called from there (relative to it when the two share a root, absolute
+    /// otherwise; `None`: as before). A path is never re-resolved by file name. `None` when the
+    /// folder stays the same.
+    fn names_from(&self, new_dir: &Path) -> Option<impl Fn(&str) -> Option<String> + use<>> {
         let old_dir = self.base_dir().map(Path::to_path_buf)?;
         // Ordinary paths (not Windows' verbatim `\\?\` form): what is computed here is stored.
         let canon = |d: &Path| std::fs::canonicalize(d).map(|c| crate::guard::plain(&c)).unwrap_or_else(|_| lexical(d));
         let (old_c, new_c) = (canon(&old_dir), canon(new_dir));
-        if old_c == new_c {
-            return None;
-        }
-        let rebase = |v: &str| -> Option<String> {
+        (old_c != new_c).then_some(move |v: &str| {
             let abs = relative_file(v, &old_c)?;
             let Some(out) = relative_to(&new_c, &abs) else { return Some(abs.to_string_lossy().into_owned()) };
             // (Always with `/`: the project may be opened on another system next.)
             let parts: Vec<_> = out.iter().map(|p| p.to_string_lossy()).collect();
             Some(parts.join("/"))
-        };
-        let mut next = project.to_project();
-        let mut changed = false;
-        for item in next.media.iter_mut() {
-            let mut m = (**item).clone();
-            let mut touch = |field: &mut String| {
-                if let Some(v) = rebase(field) {
-                    *field = v;
-                    changed = true;
-                }
-            };
-            touch(&mut m.src);
-            if let Some(p) = m.path.as_mut() {
-                touch(p);
-            }
-            if let Some(o) = m.original_src.as_mut() {
-                touch(o);
-            }
-            *item = std::sync::Arc::new(m);
-        }
-        if !changed {
-            return None;
-        }
-        ValidProject::check(next).map_err(|e| log::warn!("could not rebase media paths: {}", e.message)).ok()
+        })
     }
 
     /// The recovery files of another run whose work this document recovered (deleted once

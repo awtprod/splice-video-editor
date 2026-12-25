@@ -184,6 +184,93 @@ fn save_as_elsewhere_keeps_relative_media_pointing_at_the_same_files() {
     assert_eq!(std::fs::canonicalize(live).unwrap(), std::fs::canonicalize(a.join("shot.mov")).unwrap());
 }
 
+/// Undo and redo past a Save As into another folder, nested sequences, clips copied before it and
+/// the recovery file after it: every one names the files it named before.
+#[test]
+fn undo_past_a_save_as_elsewhere_finds_every_file() {
+    let dir = common::scratch("sv-relative-undo");
+    let m = common::media(&dir);
+    let (a, b) = (dir.join("A"), dir.join("B"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    // Same names, different footage.
+    for name in ["shot.mov", "inside.mov"] {
+        std::fs::copy(&m.prores, a.join(name)).unwrap();
+        std::fs::copy(&m.h264, b.join(name)).unwrap();
+    }
+    let item = |id: &str, src: &str| serde_json::json!({"id": id, "name": id, "src": src, "path": src, "type": "video", "duration": 2});
+    let clip = |id: &str, media: &str, start: u32| serde_json::json!({"id": id, "mediaId": media, "type": "video", "track": 1, "start": start, "duration": 2, "in": 0});
+    let v = serde_json::json!({"name": "First", "width": 1920, "height": 1080, "fps": 25, "media": [item("shot", "shot.mov"),
+        {"id": "nest", "name": "nest", "type": "video", "src": "", "nestedSequence": "n1", "audioChannels": 0, "duration": 2, "nestedProject":
+            {"name": "nest", "width": 1920, "height": 1080, "fps": 25, "duration": 2, "media": [item("inside", "inside.mov")], "clips": [clip("c", "inside", 0)]}}],
+        "clips": [clip("x", "shot", 0), clip("y", "nest", 2)]});
+    let first = a.join("first.splice.json");
+    std::fs::write(&first, serde_json::to_string(&v).unwrap()).unwrap();
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap();
+    let right = |app: &splice_app::app::SpliceApp, when: &str| {
+        let p = app.doc.root_project().unwrap();
+        let nest = p.media_by_id("nest").unwrap().nested_project.as_deref().unwrap().clone();
+        for (m, file) in p
+            .media
+            .iter()
+            .filter(|m| m.id.as_str() != "nest")
+            .map(|m| (m, "shot.mov"))
+            .chain(nest.media.iter().map(|m| (m, "inside.mov")))
+        {
+            assert!(!Path::new(&m.src).is_absolute() || m.id.as_str() != "shot", "{when}: {}", m.src);
+            let found = app.resolve_media(m).unwrap_or_else(|| panic!("{when}: {} is offline", m.src)).path;
+            assert_eq!(real(&found), real(&a.join(file)), "{when}: {}", m.src);
+        }
+    };
+    let mut app = common::app(&dir);
+    app.run(Command::Open(first)).unwrap();
+    app.run(Command::AddTrack(TrackKind::Video)).unwrap();
+    app.run(Command::AddTrack(TrackKind::Video)).unwrap();
+    assert!(app.doc.editor.undo());
+    app.run(splice_app::clipboard::ClipEdit::Copy(vec!["x".into()]).into()).unwrap();
+    right(&app, "opened");
+
+    // Saved in B, and stepped into the nest before the file is written.
+    let copy = b.join("copy.splice");
+    app.run(Command::SaveAs(copy.clone())).unwrap();
+    app.run(Command::EnterNest("nest".into())).unwrap();
+    common::settle(&mut app);
+    assert_eq!(app.doc.path.as_deref(), Some(copy.as_path()));
+    right(&app, "saved");
+    assert!(!app.doc.dirty(), "what is open is what was saved");
+    app.run(Command::ExitNest(0)).unwrap();
+    assert!(app.doc.editor.undo());
+    right(&app, "undone");
+    assert!(app.doc.editor.redo());
+    assert!(!app.doc.dirty());
+    assert!(app.doc.editor.redo());
+    right(&app, "redone");
+    app.run(Command::Seek(app.doc.project().timeline_end())).unwrap();
+    app.run(splice_app::clipboard::ClipEdit::Paste(splice_model::edit::clipboard::PasteMode::Overwrite).into())
+        .unwrap();
+    assert_eq!(app.doc.project().media.len(), 2, "the same item");
+    right(&app, "pasted");
+
+    // Saved in A again, and undone to before both.
+    app.run(Command::SaveAs(a.join("back.splice"))).unwrap();
+    common::settle(&mut app);
+    while app.doc.editor.undo_depth() > 0 {
+        assert!(app.doc.editor.undo());
+        right(&app, "undone to the beginning");
+    }
+    // What a crash leaves now, recovered.
+    let file = app.doc.autosave_now().expect("changed");
+    let found = splice_app::document::find_recoveries(file.parent().unwrap());
+    let mut again = common::app(&dir);
+    again.recoveries = found;
+    again.run(Command::Recover(0)).unwrap();
+    right(&again, "recovered");
+    // And the file in B opened from there.
+    let mut other = common::app(&dir);
+    other.run(Command::Open(copy)).unwrap();
+    right(&other, "the copy");
+}
+
 #[test]
 fn an_autosave_of_the_state_being_saved_is_not_offered_afterwards() {
     let dir = common::scratch("sv-same-state");
