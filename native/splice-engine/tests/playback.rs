@@ -771,5 +771,16 @@ fn a_cut_to_the_same_frame_does_not_keep_a_late_picture() {
     assert!(r.sources[0].2 < 34, "{:?}", r.sources);
     let r = session.render(&mut e, &gpu, &p, p.frame_rate.frames(36), &target).unwrap();
     assert_eq!(r.sources[0].2, 34);
+    // A second later on the clock and in the file, in another clip: what is decoded on the way
+    // there is of neither.
+    let p = project(json!({"name": "cut", "width": 256, "height": 128, "fps": 24,
+        "media": [{"id": "m", "name": "m", "src": s(&file), "type": "video", "duration": 4}],
+        "clips": [clip("a", 0, 0), clip("b", 40, 40)]}));
+    let mut session = PlaybackSession::new(SequenceId::Main, 1.0);
+    (session.hold_late, session.wait) = (true, std::time::Duration::ZERO);
+    session.lookahead = splice_model::Time::from_ratio(1, 24).unwrap();
+    session.render(&mut e, &gpu, &p, p.frame_rate.frames(10), &target).unwrap();
+    let r = session.render(&mut e, &gpu, &p, p.frame_rate.frames(44), &target).unwrap();
+    assert_eq!(r.sources[0].2, 44);
     let _ = std::fs::remove_dir_all(&dir);
 }

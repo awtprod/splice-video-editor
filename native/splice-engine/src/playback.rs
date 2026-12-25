@@ -198,6 +198,13 @@ impl Worker {
         (off <= slack).then_some(off)
     }
 
+    /// Whether `w`'s clip goes on where the one before it ended (a cut through one take): what is
+    /// up may stay. After a longer stand the two only happen to be as far apart as the clock went.
+    fn goes_on(&self, w: &Wanted) -> bool {
+        w.n.abs_diff(self.due.n) as f64 <= MAX_LAG * self.fps * self.step as f64
+            && self.off(self.due, w, self.reduce).is_some_and(|off| off <= 1.0)
+    }
+
     /// Leaves where it was for `w`.
     fn go(&mut self, w: &Wanted) {
         (self.direction, self.step, self.shown, self.rests) = (direction(w.backwards), w.step, None, false);
@@ -733,8 +740,8 @@ impl PlaybackSession {
                     // the first smaller one comes. (Never the other way: a small picture is not
                     // kept as a whole one.)
                     let shown = self.workers[..k].iter().find(|o| {
-                        let on = o.off(o.due, w, o.reduce);
-                        o.reduce < engine.reduce && on.is_some_and(|off| same_clip(o.due, w) || off <= 1.0)
+                        let on = if same_clip(o.due, w) { o.off(o.due, w, o.reduce).is_some() } else { o.goes_on(w) };
+                        o.reduce < engine.reduce && on
                     });
                     let shown = shown.and_then(|o| o.shown.clone());
                     self.workers[k].shown = shown;
@@ -753,8 +760,7 @@ impl PlaybackSession {
             self.is_ahead &= worker.ahead.is_ahead();
             let moved = worker.due.n != w.n;
             // What was up before a cut stays only where the clip goes on from it.
-            let on = worker.off(worker.due, w, engine.reduce);
-            if !same_clip(worker.due, w) && on.is_none_or(|off| off > 1.0) {
+            if !same_clip(worker.due, w) && !worker.goes_on(w) {
                 worker.shown = worker.shown.take().filter(|f| f.number() == w.n);
                 worker.from = w.n;
             }
