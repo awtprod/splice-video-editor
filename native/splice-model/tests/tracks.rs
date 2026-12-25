@@ -256,7 +256,7 @@ fn a_mask_moved_by_hand_knows_where_it_was() {
         // Moved at another frame: that one counts. Off the clip: none does.
         let later = shift(&twice, t, 1.0, Some(time(900)));
         assert_eq!((asked(&later, 500), asked(&later, 900)), (None, Some(x(&twice, t))));
-        assert_eq!(asked(&shift(&twice, t, 1.0, None), 500), None);
+        assert!(t.of(&shift(&twice, t, 1.0, None)).unwrap().track.as_ref().unwrap().moved.is_none());
         // By something that says nothing of it, or with keyframes that say it themselves.
         let mut silent = twice.clone();
         t.of_mut(&mut silent).unwrap().y = Some(1.0);
@@ -271,7 +271,8 @@ fn a_mask_moved_by_hand_knows_where_it_was() {
         let (again, _) = Track::joined(Some(&old), &old.file, run, [End::Start, End::Start], 1.5).unwrap();
         assert!(again.moved.is_none() && old.moved.is_some());
         let mut fresh = twice.clone();
-        t.of_mut(&mut fresh).unwrap().track = Some(again);
+        let m = t.of_mut(&mut fresh).unwrap();
+        (m.x, m.track) = (Some(20.0), Some(Track { file: "another".into(), ..again }));
         note_moved(&twice, &mut fresh, Some(time(500)));
         assert_eq!(asked(&fresh, 500), None);
         // What is no move leaves it.

@@ -1042,6 +1042,9 @@ fn nothing_outside_the_marks_changes() {
                     assert!(by < 0.05, "{more}, stop {stop}: frame {i} moved by {by:.1} px");
                 } else if stop > 60 {
                     assert!((now[i as usize] - 320.0).abs() < 1.0, "{more}: frame {i} at {}", now[i as usize]);
+                } else {
+                    // (The old track goes on from where it was stopped, up to the marks.)
+                    assert!(by > 10.0, "{more}, stopped: frame {i} is left where it was");
                 }
             }
         }

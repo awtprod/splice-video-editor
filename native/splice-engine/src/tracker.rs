@@ -1608,6 +1608,27 @@ mod tests {
         assert_eq!(going.left(), Lost::Out);
     }
 
+    /// Where a known point vanished at once nothing new is chosen, though its picture was no longer
+    /// quite its first one shortly before; where it had long looked otherwise, a new one is.
+    #[test]
+    fn nothing_is_chosen_where_something_is_before_it() {
+        let first = Arc::new(Scene::default().at(0));
+        // (How many of the new points are near where a known one was missed for three frames.)
+        let near = |changed: u32| {
+            let mut t = Tracker::new(&first, 1.0, 24.0, Box::new(Circle([200.0, 130.0], 55.0))).unwrap();
+            let known = t.points.len();
+            for p in &mut t.points {
+                (p.missed, p.changed) = (3, changed);
+            }
+            let picture = Pyramid::of(&first, t.around(0.0));
+            t.choose(&picture, false);
+            let (old, new) = t.points.split_at(known);
+            new.iter().filter(|n| old.iter().any(|o| apart(o.home, n.home) < NEAR)).count()
+        };
+        assert_eq!([near(3), near(3 + 5), near(3 + 9)], [0; 3]);
+        assert!(near(3 + 30) > 10);
+    }
+
     /// Two frames in which nothing is to be seen: what is round the thing is known after them as
     /// before, and so is how fast it goes.
     #[test]
