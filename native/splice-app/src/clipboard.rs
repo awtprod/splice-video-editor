@@ -229,6 +229,7 @@ impl SpliceApp {
             _ => None,
         };
         let mut made = Made::default();
+        let before = self.doc.project().clone();
         let changed = self.edit(|p, ctx, ids| around.apply(&edit, p, ctx, ids, &mut made))?;
         if let Some(mut set) = copied {
             let base = self.doc.base_dir().map(Path::to_path_buf);
@@ -257,6 +258,7 @@ impl SpliceApp {
                 }
                 self.select(made.pasted.clips, SelectMode::Replace);
                 self.probe_new_media();
+                self.ask_in_nests(&|m| before.media_by_id(&m.id).is_none());
                 let brought = match made.pasted.media.len() {
                     0 => String::new(),
                     1 => format!(" {} came along into the bins.", made.pasted.media[0]),
