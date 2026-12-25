@@ -65,9 +65,12 @@ fn range_of<'a>(q: &'a mut Qualifier, kind: &str) -> &'a mut Option<Range> {
     }
 }
 
-/// The starting points: a name and the ranges it selects by (hue, saturation, luma, each low,
-/// high and softness). Ordinary selections, to be adjusted to the picture.
-pub const PRESETS: [(&str, [(f64, f64, f64); 3]); 3] = [
+/// A range's low end, high end and softness.
+type Ends = (f64, f64, f64);
+
+/// The starting points: a name and the ranges it selects by (hue, saturation, luma). Ordinary
+/// selections, to be adjusted to the picture.
+pub const PRESETS: [(&str, [Ends; 3]); 3] = [
     ("Skin", [(6.0, 36.0, 12.0), (18.0, 65.0, 12.0), (12.0, 92.0, 10.0)]),
     ("Sky", [(190.0, 240.0, 15.0), (15.0, 100.0, 10.0), (25.0, 100.0, 15.0)]),
     ("Foliage", [(65.0, 150.0, 15.0), (18.0, 100.0, 10.0), (4.0, 85.0, 10.0)]),
@@ -76,7 +79,7 @@ pub const PRESETS: [(&str, [(f64, f64, f64); 3]); 3] = [
 /// A starting point's selection (`None`: there is none of that name).
 pub fn preset(name: &str) -> Option<Qualifier> {
     let (_, [hue, saturation, luma]) = PRESETS.iter().find(|p| p.0 == name)?;
-    let range = |(low, high, soft): &(f64, f64, f64)| Some(Range::new(*low, *high, *soft));
+    let range = |(low, high, soft): &Ends| Some(Range::new(*low, *high, *soft));
     Some(Qualifier { hue: range(hue), saturation: range(saturation), luma: range(luma), ..Default::default() })
 }
 
@@ -85,18 +88,20 @@ pub fn name_of(s: &Secondary) -> String {
     s.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| format!("Correction {}", s.id))
 }
 
-/// `base`, or `base 2`, `base 3`… where the clip has a correction of that name already.
-fn free_name(c: &Clip, base: &str) -> String {
+/// `name`, or where the clip has a correction of that name already, the next free number after it
+/// ("Skin", "Skin 2", "Skin 3").
+fn free_name(c: &Clip, name: &str) -> String {
     let taken = |n: &str| secondary::list(c).iter().any(|s| name_of(s) == n);
-    let mut name = base.to_string();
-    for n in 2.. {
-        if !taken(&name) {
-            break;
-        }
-        let tail = format!(" {n}");
-        name = base.chars().take(secondary::MAX_NAME - tail.len()).chain(tail.chars()).collect();
+    if !taken(name) {
+        return name.to_string();
     }
-    name
+    let numbered = name.rsplit_once(' ').filter(|(_, n)| n.bytes().all(|b| b.is_ascii_digit()));
+    let base = numbered.map_or(name, |(b, _)| b);
+    // (Cut to leave room for the number; the model counts UTF-16.)
+    let mut room = secondary::MAX_NAME - 3;
+    let fits = |ch: &char| room.checked_sub(ch.len_utf16()).inspect(|left| room = *left).is_some();
+    let base: String = base.chars().take_while(fits).collect();
+    (2..).map(|n| format!("{base} {n}")).find(|n| !taken(n)).unwrap_or(base)
 }
 
 /// A correction's keyframe list as the interface names it ("Skin: hue shift"; `None`: the list is
@@ -301,14 +306,7 @@ impl SpliceApp {
             for (name, tip) in std::iter::once(whole).chain(ready) {
                 if ui.button(format!("+ {name}")).on_hover_text(tip).clicked() {
                     let mut c = clip.clone();
-                    let base = if name == "Correction" { "Correction 1" } else { name };
-                    let named = if name == "Correction" {
-                        let n =
-                            (1..).find(|n| !secondary::list(clip).iter().any(|s| name_of(s) == format!("{name} {n}")));
-                        format!("{name} {}", n.unwrap_or(1))
-                    } else {
-                        free_name(clip, base)
-                    };
+                    let named = free_name(clip, if name == "Correction" { "Correction 1" } else { name });
                     let s = Secondary { name: Some(named), qualifier: preset(name), ..Default::default() };
                     self.secondary_added(&mut c, |c| secondary::add(c, s));
                 }
@@ -801,6 +799,30 @@ mod tests {
                 assert_eq!(m, if patch == name { 1.0 } else { 0.0 }, "{name} on {patch} {rgb:?}");
             }
             assert_eq!(q.matte([0.5; 3]), 0.0, "{name} leaves grey alone");
+        }
+    }
+
+    #[test]
+    fn a_taken_name_gets_the_next_number() {
+        let project = serde_json::json!({"name": "n", "width": 64, "height": 36, "fps": 24,
+            "media": [{"id": "m", "name": "m", "src": "m.mov", "type": "video", "duration": 2}],
+            "clips": [{"id": "c", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 0}]});
+        let made = splice_model::migrate::import_reference(&project, Default::default()).expect("a project").project;
+        let mut c = made.clips.iter().next().map(|c| (**c).clone()).expect("a clip");
+        let long = "\u{1f33f}".repeat(30);
+        for (name, want) in [
+            ("Skin", "Skin".into()),
+            ("Skin", "Skin 2".into()),
+            ("Skin 2", "Skin 3".into()),
+            ("Correction 1", "Correction 1".to_string()),
+            ("Correction 1", "Correction 2".into()),
+            (long.as_str(), long.clone()),
+            (long.as_str(), format!("{} 2", "\u{1f33f}".repeat(28))),
+        ] {
+            let free = free_name(&c, name);
+            assert_eq!(free, want);
+            assert!(free.encode_utf16().count() <= secondary::MAX_NAME);
+            secondary::add(&mut c, Secondary { name: Some(free), ..Default::default() }).unwrap();
         }
     }
 
