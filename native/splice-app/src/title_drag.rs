@@ -132,7 +132,11 @@ impl SpliceApp {
     /// The monitor's hook: selects and moves titles.
     pub(crate) fn title_overlay(&mut self, ui: &mut Ui, rect: Rect) {
         // A mask's handles and the eyedropper have the monitor to themselves; playback too.
-        if self.transport.rate != 0.0 || self.effects.picking || self.mask_handles().is_some() {
+        if self.transport.rate != 0.0
+            || self.effects.picking
+            || self.mask_handles().is_some()
+            || self.secondaries_on_monitor()
+        {
             self.titles.drag = None;
             self.titles.preview = None;
             return;

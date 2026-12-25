@@ -14,8 +14,8 @@
 //!
 //! ```text
 //! [HDR pre-tone-map primaries] → tone map →            (HDR sources on SDR timelines only)
-//! input LUT → pre (1D) → saturation (3×3) → post (1D ×3) → hue vs saturation (3D) → look LUT
-//! (mixed by its intensity) → clamp to 0..1
+//! input LUT → pre (1D) → saturation (3×3) → post (1D ×3) → hue vs saturation (3D) →
+//! secondary corrections ([`crate::secondary`]) → look LUT (mixed by its intensity) → clamp to 0..1
 //! ```
 //!
 //! With grade keyframes the chain runs twice, once with each neighbouring keyframe's tables, and
@@ -36,6 +36,7 @@ use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
+use crate::secondary::{Params, Secondaries};
 use crate::{Gpu, Result};
 
 /// Entries of each 1D grade table (`color-grade.js` `TABLE`).
@@ -473,6 +474,15 @@ pub struct LayerColour {
     pub chain: Arc<ColourChain>,
     /// 0..1: weight of [`ColourChain::next`].
     pub mix: f32,
+    /// Corrections of selected parts of the picture, between the grade and the look LUT.
+    pub secondaries: Option<Arc<Secondaries>>,
+}
+
+impl LayerColour {
+    /// Whether it changes nothing.
+    pub fn is_identity(&self) -> bool {
+        self.chain.is_identity() && self.secondaries.is_none()
+    }
 }
 
 // ---- GPU side ----
@@ -668,7 +678,10 @@ fn {name}(rgb: vec3<f32>, mix_: f32) -> vec3<f32> {{
 
 /// The WGSL functions of the chain: `colour_chain(w, mix) -> vec3<f32>` on the working signal and
 /// `hdr_primaries(lin, mix) -> vec3<f32>` and `hdr_wheels(lin) -> vec3<f32>` on light.
-pub(crate) fn chain_wgsl() -> String {
+/// `secondaries`: each side of the grade goes through [`crate::secondary`]'s functions.
+pub(crate) fn chain_wgsl(secondaries: bool) -> String {
+    let (corrected, shown) =
+        if secondaries { ("    v = secondaries(v);\n", "    v = sec_show(v);\n") } else { ("", "") };
     let mut s = String::from(CHAIN_WGSL);
     s.push_str(&trilinear_fn("tri_tb", "tv"));
     s.push_str(&trilinear_fn("tri_li", "iv"));
@@ -697,9 +710,9 @@ fn {name}(rgb: vec3<f32>) -> vec3<f32> {{
     if (hflag({hs}u)) {{
         v = tri_tb(u32(tb[{a2}u]), 33u, v);
     }}
-    if (hflag({look}u)) {{ v = lut_look(v, tb[{lm}u]); }}
+{corrected}    if (hflag({look}u)) {{ v = lut_look(v, tb[{lm}u]); }}
     if (hflag({clamp}u)) {{ v = clamp(v, vec3<f32>(0.0), vec3<f32>(1.0)); }}
-    return v;
+{shown}    return v;
 }}
 "#,
             pre = f[0],
@@ -830,13 +843,15 @@ pub fn hdr_primaries(p: &HdrPrimaries, lin: [f32; 3]) -> [f32; 3] {
 pub(crate) struct ColourCache {
     tables: HashMap<u64, (wgpu::Buffer, u64)>,
     luts: HashMap<u64, (wgpu::Buffer, u64)>,
-    binds: HashMap<(u64, u64, u64), (wgpu::BindGroup, u64)>,
+    binds: HashMap<(u64, u64, u64, u64), (wgpu::BindGroup, u64)>,
+    secondaries: HashMap<u64, (wgpu::Buffer, u64)>,
     /// Content hashes by shared chain and LUT (the `Arc` is held so its address is not reused):
     /// hashing a 33³ LUT every frame cost about 3 ms.
     chain_ids: HashMap<usize, (Arc<ColourChain>, u64)>,
     lut_ids: HashMap<usize, (Arc<Lut>, u64)>,
     pub(crate) layout: wgpu::BindGroupLayout,
     dummy: wgpu::Buffer,
+    no_secondaries: wgpu::Buffer,
     clock: u64,
 }
 
@@ -856,10 +871,19 @@ impl ColourCache {
             },
             count: None,
         };
+        let secondaries = wgpu::BindGroupLayoutEntry {
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<Params>() as u64),
+            },
+            ..entry(3)
+        };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("layer colour"),
-            entries: &[entry(0), entry(1), entry(2)],
+            entries: &[entry(0), entry(1), entry(2), secondaries],
         });
+        let no_secondaries = Self::uniform(gpu, &Params::of(&Secondaries::default(), 1.0));
         let dummy = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("colour dummy"),
             size: (hdr::LEN * 4) as u64,
@@ -872,12 +896,25 @@ impl ColourCache {
             tables: HashMap::new(),
             luts: HashMap::new(),
             binds: HashMap::new(),
+            secondaries: HashMap::new(),
             chain_ids: HashMap::new(),
             lut_ids: HashMap::new(),
             layout,
             dummy,
+            no_secondaries,
             clock: 0,
         }
+    }
+
+    fn uniform(gpu: &Gpu, p: &Params) -> wgpu::Buffer {
+        let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("secondaries"),
+            size: std::mem::size_of::<Params>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        gpu.queue.write_buffer(&buffer, 0, bytemuck::bytes_of(p));
+        buffer
     }
 
     fn upload(gpu: &Gpu, label: &str, data: &[f32]) -> wgpu::Buffer {
@@ -946,8 +983,10 @@ impl ColourCache {
         Ok(f)
     }
 
-    /// The bind group of a chain (uploading what is not cached yet).
-    pub(crate) fn bind(&mut self, gpu: &Gpu, chain: &Arc<ColourChain>) -> Result<wgpu::BindGroup> {
+    /// The bind group of a layer's colour (uploading what is not cached yet) on a picture whose
+    /// width / height is `aspect`.
+    pub(crate) fn bind(&mut self, gpu: &Gpu, colour: &LayerColour, aspect: f64) -> Result<wgpu::BindGroup> {
+        let chain = &colour.chain;
         let id = self.chain_id(chain);
         self.clock += 1;
         let now = self.clock;
@@ -960,12 +999,22 @@ impl ColourCache {
                 self.tables.insert(id, (b, now));
             }
         }
-        let key = (id, input, look);
+        let second = match colour.secondaries.as_deref() {
+            Some(s) => {
+                let p = Params::of(s, aspect);
+                let f = p.fingerprint();
+                self.secondaries.entry(f).or_insert_with(|| (Self::uniform(gpu, &p), now)).1 = now;
+                f
+            }
+            None => 0,
+        };
+        let key = (id, input, look, second);
         if let Some(e) = self.binds.get_mut(&key) {
             e.1 = now;
             return Ok(e.0.clone());
         }
         let buf = |k: u64| -> &wgpu::Buffer { if k == 0 { &self.dummy } else { &self.luts[&k].0 } };
+        let second = if second == 0 { &self.no_secondaries } else { &self.secondaries[&second].0 };
         let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("layer colour"),
             layout: &self.layout,
@@ -973,12 +1022,14 @@ impl ColourCache {
                 wgpu::BindGroupEntry { binding: 0, resource: self.tables[&id].0.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: buf(input).as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: buf(look).as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: second.as_entire_binding() },
             ],
         });
         self.binds.insert(key, (bind.clone(), now));
         Self::evict(&mut self.binds, CACHE_TABLES);
         Self::evict(&mut self.tables, CACHE_TABLES);
         Self::evict(&mut self.luts, CACHE_LUTS);
+        Self::evict(&mut self.secondaries, CACHE_TABLES);
         Ok(bind)
     }
 
@@ -991,6 +1042,7 @@ impl ColourCache {
                 wgpu::BindGroupEntry { binding: 0, resource: self.dummy.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: self.dummy.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 2, resource: self.dummy.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: self.no_secondaries.as_entire_binding() },
             ],
         })
     }
@@ -999,6 +1051,7 @@ impl ColourCache {
         self.tables.clear();
         self.luts.clear();
         self.binds.clear();
+        self.secondaries.clear();
         self.chain_ids.clear();
         self.lut_ids.clear();
     }
@@ -1007,6 +1060,34 @@ impl ColourCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_caches_keep_only_so_many() {
+        let Ok(gpu) = Gpu::new(&crate::GpuOptions { software: true, ..Default::default() }) else { return };
+        let mut cache = ColourCache::new(&gpu);
+        // As a drag of a correction's slider with a gain on the clip does: every picture another.
+        let look = Arc::new(Lut {
+            kind: LutKind::Curve,
+            size: 2,
+            data: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            domain_min: [0.0; 3],
+            domain_max: [1.0; 3],
+        });
+        for i in 0..CACHE_TABLES + 40 {
+            let v = 0.5 + i as f32 / 1000.0;
+            let chain = Arc::new(ColourChain { look: Some((look.clone(), v)), ..Default::default() });
+            let one = crate::secondary::Secondary {
+                qualifier: None,
+                window: None,
+                invert: false,
+                correction: crate::secondary::Correction { gains: [v; 3], ..crate::secondary::Correction::NEUTRAL },
+            };
+            let secondaries = Some(Arc::new(Secondaries { list: vec![one], ..Default::default() }));
+            cache.bind(&gpu, &LayerColour { chain, mix: 0.0, secondaries }, 1.0).unwrap();
+        }
+        let kept = [cache.secondaries.len(), cache.binds.len(), cache.tables.len()];
+        assert_eq!(kept, [CACHE_TABLES; 3]);
+    }
 
     #[test]
     fn mobius_matches_ffmpeg_shape() {

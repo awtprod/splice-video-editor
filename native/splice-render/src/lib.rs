@@ -27,6 +27,7 @@ mod gpu;
 pub mod input;
 mod present;
 pub mod scopes;
+pub mod secondary;
 mod submit_gate;
 pub mod text;
 mod timer;

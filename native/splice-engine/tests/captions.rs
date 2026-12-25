@@ -249,6 +249,10 @@ fn a_clip_s_matte_is_looked_at_without_captions() {
     assert!(s.shot(&p, 0).over(0.1).is_none());
     s.engine.set_matte_view(None);
     assert!(s.shot(&p, 0).over(0.5).is_some());
+    // Nor is what a correction selects.
+    s.engine.set_selection_view(Some(("other".into(), 1)));
+    assert!(s.shot(&p, 0).over(0.1).is_none());
+    s.engine.set_selection_view(None);
 }
 
 #[test]
@@ -296,8 +300,10 @@ fn an_export_writes_what_the_monitor_shows_only_when_asked() {
         s.engine.set_captions(!burn);
         // (A clip's matte being looked at is nothing to an export.)
         s.engine.set_matte_view(Some("other".into()));
+        s.engine.set_selection_view(Some(("other".into(), 1)));
         splice_engine::export(&mut s.engine, &s.gpu, &p, &path, o).expect("exports");
         s.engine.set_matte_view(None);
+        s.engine.set_selection_view(None);
         assert_eq!(s.engine.captions(), !burn, "as it was");
         let file = json!({"name": "check", "width": W, "height": H, "fps": 24,
             "media": [{"id": "m", "name": "out", "src": path, "type": "video", "duration": 2}],

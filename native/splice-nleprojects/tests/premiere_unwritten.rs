@@ -11,6 +11,7 @@ use splice_model::edit::Ids;
 use splice_model::edit::ops::{Ctx, split};
 use splice_model::migrate::{ImportOptions, clip_json, export_reference, import_reference};
 use splice_model::schema::*;
+use splice_model::secondary::Secondary;
 use splice_model::{Time, ValidProject};
 use splice_nleprojects::cli::Roots;
 use splice_nleprojects::premiere::{OpenOptions, open_project, save_project};
@@ -122,6 +123,7 @@ fn every_field() -> Clip {
                 extra: Extra::new(),
             })),
             lut_intensity: Some(40.0),
+            secondaries: Some(vec![Secondary { id: 1, ..Default::default() }]),
             extra: object(json!({"highlights": 20})),
         }),
         volume: Some(60.0),
@@ -526,6 +528,8 @@ fn a_new_premiere_project_refuses_what_it_would_drop_too() {
     save(&new(json!({}))).expect("a plain title is written");
     refused(&new(json!({"effects": {"blend": "multiply"}})), "“Hello” (V2 at 00:00:00:13): Its picture effects cannot");
     refused(&new(json!({"colorLabel": "blue"})), ": Its colour label cannot");
+    let secondary = json!([{"id": 1, "name": "Skin", "correction": {"exposure": 1}}]);
+    refused(&new(json!({"color": {"secondaries": secondary}})), "Secondary corrections");
     // A look Premiere's title has no place for here is named; what is off or as it always is, is
     // nothing to lose.
     let style = json!({"box": true, "boxRadius": 2, "letterSpacing": 10, "fontWeight": 700, "strokeWidth": 2});

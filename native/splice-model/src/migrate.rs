@@ -382,10 +382,10 @@ fn keyframe(value: Value, ctx: &mut Ctx, path: String) -> std::result::Result<Ke
     Ok(Keyframe { time, value: v, interp, in_handle, out_handle, ease, extra: f.extra() })
 }
 
-fn keyframes(fields: &mut Fields, ctx: &mut Ctx) -> Option<Keyframes> {
-    let path = fields.at("keyframes");
-    fields.tried.push("keyframes".into());
-    let raw = fields.map.get("keyframes")?.as_object()?.clone();
+fn keyframes(fields: &mut Fields, name: &str, ctx: &mut Ctx) -> Option<Keyframes> {
+    let path = fields.at(name);
+    fields.tried.push(name.into());
+    let raw = fields.map.get(name)?.as_object()?.clone();
     let mut out = Keyframes::new();
     for (key, points) in raw {
         let list = points.as_array()?;
@@ -395,7 +395,7 @@ fn keyframes(fields: &mut Fields, ctx: &mut Ctx) -> Option<Keyframes> {
         }
         out.insert(key, keys);
     }
-    fields.map.shift_remove("keyframes");
+    fields.map.shift_remove(name);
     Some(out)
 }
 
@@ -559,10 +559,14 @@ fn clip(value: Value, ctx: &mut Ctx, index: usize, prefix: &str) -> Result<Clip>
         }
     };
     let source_in = f.source_time("in", ctx).ok_or_else(bad)?;
-    let keyframes = keyframes(&mut f, ctx);
+    let mut keyframes = keyframes(&mut f, "keyframes", ctx);
     let marker_path = f.at("markers");
     let clip_markers = f.array("markers").map(|list| markers(list, ctx, &marker_path, false));
-    let color = f.object("color").map(|mut c| ClipColor {
+    let mut color = f.object("color");
+    if let Some(secondary) = color.as_mut().and_then(|c| self::keyframes(c, crate::secondary::REFERENCE_KEYS, ctx)) {
+        keyframes.get_or_insert_with(Default::default).extend(secondary);
+    }
+    let color = color.map(|mut c| ClipColor {
         brightness: c.f64("brightness"),
         contrast: c.f64("contrast"),
         saturation: c.f64("saturation"),
@@ -572,6 +576,7 @@ fn clip(value: Value, ctx: &mut Ctx, index: usize, prefix: &str) -> Result<Clip>
         grade: c.typed("grade"),
         lut: c.typed::<Lut>("lut").map(Arc::new),
         lut_intensity: c.f64("lutIntensity"),
+        secondaries: c.typed("secondaries"),
         extra: c.extra(),
     });
     let transition_clock = clock(&mut f, "transitionClock", ctx);
@@ -1090,7 +1095,12 @@ fn clip_value(c: &Clip, project: &Project) -> Value {
     o.source("in", Some(c.source_in));
     o.opt("title", &c.title);
     o.opt("titleStyle", &c.title_style);
-    if let Some(color) = &c.color {
+    // The reference refuses keyframes it does not know: the secondaries' go with their colour.
+    let keys = |k: &Keyframes| keyframes_value(k, project.frame_rate.as_f64(), project.frame_rate);
+    let split = c.keyframes.as_ref().filter(|k| k.keys().any(|n| n.starts_with(crate::secondary::PREFIX)));
+    let split = split.map(crate::secondary::split_keys);
+    let bare = split.as_ref().filter(|_| c.color.is_none()).map(|_| ClipColor::default());
+    if let Some(color) = c.color.as_ref().or(bare.as_ref()) {
         let mut co = Out::new(project, &color.extra);
         co.f64("brightness", color.brightness);
         co.f64("contrast", color.contrast);
@@ -1101,6 +1111,10 @@ fn clip_value(c: &Clip, project: &Project) -> Value {
         co.opt("grade", &color.grade);
         co.opt("lut", &color.lut);
         co.f64("lutIntensity", color.lut_intensity);
+        co.opt("secondaries", &color.secondaries);
+        if let Some((_, secondary)) = &split {
+            co.put(crate::secondary::REFERENCE_KEYS, keys(secondary));
+        }
         o.put("color", co.finish());
     }
     o.f64("volume", c.volume);
@@ -1133,8 +1147,11 @@ fn clip_value(c: &Clip, project: &Project) -> Value {
         let v = markers_value(list, &o, false);
         o.put("markers", v);
     }
-    if let Some(k) = &c.keyframes {
-        o.put("keyframes", keyframes_value(k, project.frame_rate.as_f64(), project.frame_rate));
+    match (&c.keyframes, &split) {
+        (_, Some((known, _))) if known.is_empty() => {}
+        (_, Some((known, _))) => o.put("keyframes", keys(known)),
+        (Some(k), None) => o.put("keyframes", keys(k)),
+        (None, None) => {}
     }
     o.opt("effects", &c.effects);
     o.opt("rawSettings", &c.raw_settings);

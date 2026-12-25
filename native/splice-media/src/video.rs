@@ -1054,6 +1054,9 @@ impl VideoDecoder {
     /// backing off further while the decoder lands after the target. With an active hardware
     /// decoder any decode error fails the attempt; in software, frames that fail to decode
     /// before the target are decoded past.
+    ///
+    /// Decoding that came to the target from before it and has no picture there is tried once more
+    /// from further back, no more: the picture is damaged, and it would be from anywhere.
     fn seek_exact(&mut self, n: u64, extra: usize, stats: &mut SeekStats) -> Result<VideoFrame> {
         let target = *self.index.pts.get(n as usize).ok_or(Error::OutOfRange(n))?;
         let mut k = match self.index.numbering {
@@ -1078,7 +1081,7 @@ impl VideoDecoder {
                 k = i.checked_sub(1);
             }
         }
-        let mut attempts = 0u32;
+        let (mut attempts, mut reached) = (0u32, 0);
         loop {
             attempts += 1;
             stats.attempts += 1;
@@ -1086,7 +1089,7 @@ impl VideoDecoder {
                 Some(i) => self.seek_to_keyframe(i)?,
                 None => self.rewind()?,
             }
-            let mut errors = 0;
+            let (mut errors, mut before) = (0, false);
             loop {
                 let frame = match self.next_raw() {
                     Ok(Some(f)) => f,
@@ -1108,6 +1111,11 @@ impl VideoDecoder {
                     // dropped), or passed it without seeing it. Back off further.
                     break;
                 }
+                before = true;
+            }
+            reached += u32::from(before);
+            if reached == 2 {
+                return Err(Error::SeekFailed(n));
             }
             k = match k {
                 // Step back twice as far each time (by keyframes).
