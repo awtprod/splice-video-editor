@@ -1089,9 +1089,9 @@ impl SpliceApp {
                 }
             }
             let help = if adjustment {
-                "Drag the handles on the monitor: the centre moves, corners size, the stem rotates, polygon corners move, the right handle feathers, the lower one expands. On an adjustment clip the masks limit its grade (a power window)."
+                "Drag on the monitor: inside the mask moves it, corners size, the stem rotates, polygon corners move, the right handle feathers, the lower one expands. On an adjustment clip the masks limit its grade (a power window)."
             } else {
-                "Drag the handles on the monitor: the centre moves, corners size, the stem rotates, polygon corners move, the right handle feathers, the lower one expands."
+                "Drag on the monitor: inside the mask moves it, corners size, the stem rotates, polygon corners move, the right handle feathers, the lower one expands."
             };
             ui.add(egui::Label::new(egui::RichText::new(help).color(theme::MUTED)).wrap());
         });
