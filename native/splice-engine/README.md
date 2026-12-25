@@ -429,7 +429,8 @@ other two are FFmpeg's, each at the best of many strengths *for that film*, ours
 
 At the edge of the moving ball the error with ±1 frame is not larger than within the frame at any of the three
 strengths (±2: the same, or 0.1 dB at the strongest). From one frame to the next a still scene changes by 1.2 codes of 255 instead of 5.9. **Limits**: within the frame alone
-`nlmeans` is up to 0.8 dB better in the brightness, most in fine repeated patterns (cloth). Where a codec has
+`nlmeans` is up to 1 dB better in the brightness of a whole picture and 2 dB in a fine repeated pattern (cloth), and
+keeps more of such texture; with frames over time both turn round. Where a codec has
 already smeared a crowd's faint noise, nothing is won (−0.2 dB). A steady fine pattern as faint as the noise goes with it.
 
 One frame on the software GPU of a busy 20-core machine (for comparing with each other only; no graphics card
