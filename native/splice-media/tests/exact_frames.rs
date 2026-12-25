@@ -468,3 +468,46 @@ fn matroska_with_pictures_before_zero() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Several pictures at one time (a recorder that stuttered, a cut out of a variable-rate file):
+/// the last of them is the frame, and all others keep their own.
+#[test]
+fn of_pictures_at_one_time_the_last_is_the_frame() {
+    let dir = tm::scratch("one-time");
+    // Pictures 10 and 11 at one time, and 23, 24 and 25.
+    let pts = "(N-gte(N,11)-gte(N,24)-gte(N,25)+0.1)/25";
+    let expected: Vec<u64> = (0..50).filter(|n| ![10, 23, 24].contains(n)).collect();
+    let x264 = |bf, gop| ["-c:v", "libx264", "-g", gop, "-bf", bf, "-sc_threshold", "0", "-pix_fmt", "yuv420p"];
+    let cases: [(&str, &str, &[&str]); 5] = [
+        ("intra.mkv", "ffv1", &["-c:v", "ffv1"]),
+        ("forward.mkv", "libx264", &x264("0", "10")),
+        ("reordered.mkv", "libx264", &x264("2", "10")),
+        // The second of the two is a keyframe.
+        ("key.mkv", "libx264", &x264("0", "11")),
+        ("reordered-key.mkv", "libx264", &x264("2", "11")),
+    ];
+    for (name, encoder, codec) in cases {
+        if !tm::has_encoder(encoder) {
+            assert!(std::env::var_os("SPLICE_TEST_REQUIRE_ALL").is_none());
+            continue;
+        }
+        let spec = tm::Numbered { rate: "25", seconds: 2.0, codec, pts: Some(pts), ..Default::default() };
+        let file = tm::numbered(&dir.join(name), &spec);
+        let mut dec = VideoDecoder::open(&file, &VideoOptions::default()).unwrap();
+        let what = format!("{name} {:?}", dec.index().numbering);
+        let mut played = Vec::new();
+        while let Some(f) = dec.next_frame().unwrap() {
+            assert_eq!(f.frame_number, played.len() as u64, "{what}");
+            played.push(shown_number(&f));
+        }
+        assert_eq!(played, expected, "{what}: played");
+        assert_eq!(dec.info().frame_count, 47, "{what}");
+        for (n, &shown) in expected.iter().enumerate().rev() {
+            assert_eq!(shown_number(&dec.seek_frame(n as u64).unwrap()), shown, "{what}: seek {n}");
+            if let Some(&next) = expected.get(n + 1) {
+                assert_eq!(shown_number(&dec.next_frame().unwrap().unwrap()), next, "{what}: after seek {n}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

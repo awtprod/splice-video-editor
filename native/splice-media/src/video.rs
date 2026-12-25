@@ -252,6 +252,8 @@ pub struct VideoDecoder {
     identity: Option<crate::index_cache::FileIdentity>,
     stream_format: bool,
     eof_sent: bool,
+    /// A picture decoded to see whether it covers the one before it (`next_raw`).
+    ahead: Option<ff::frame::Video>,
     finished: bool,
     consecutive_errors: u32,
     scaler: Option<(ff::format::Pixel, u32, u32, ffi::Scaler)>,
@@ -651,6 +653,7 @@ impl VideoDecoder {
             identity: None,
             stream_format,
             eof_sent: false,
+            ahead: None,
             finished: false,
             consecutive_errors: 0,
             scaler: None,
@@ -694,9 +697,36 @@ impl VideoDecoder {
         self.hw.is_some() && self.parked_hw.is_none()
     }
 
-    /// Decodes the next FFmpeg frame in presentation order, or `None` at the end. Per-frame
-    /// failures come back as [`Error::Decode`]; the next call continues after them.
+    /// The next FFmpeg frame in presentation order, or `None` at the end. Per-frame failures
+    /// come back as [`Error::Decode`]; the next call continues after them.
+    ///
+    /// Of several pictures at one time the last is the frame: a picture is on the screen until the
+    /// next one's time, so the others never are. (FFmpeg's `fps` filter and players that show
+    /// what is due keep that one too.) Not every packet makes a picture, so what follows is
+    /// decoded to see, at such a time only.
     fn next_raw(&mut self) -> Result<Option<ff::frame::Video>> {
+        let mut frame = match self.ahead.take() {
+            Some(f) => f,
+            None => match self.next_decoded()? {
+                Some(f) => f,
+                None => return Ok(None),
+            },
+        };
+        while self.index.numbering == Numbering::Timestamps
+            && let Some(at) = Self::frame_pts(&frame).filter(|&t| self.index.may_be_covered(t))
+            && let Ok(Some(next)) = self.next_decoded()
+        {
+            if Self::frame_pts(&next) != Some(at) {
+                self.ahead = Some(next);
+                break;
+            }
+            frame = next;
+        }
+        Ok(Some(frame))
+    }
+
+    /// The next picture out of the decoder.
+    fn next_decoded(&mut self) -> Result<Option<ff::frame::Video>> {
         loop {
             let mut frame = ff::frame::Video::empty();
             match self.decoder.receive_frame(&mut frame) {
@@ -777,10 +807,11 @@ impl VideoDecoder {
                 Some((self.index.shown_at(pts) as u64, pts))
             }
             Numbering::OutputOrder => {
-                let n = self.next_output;
+                let (n, shown) = self.index.frame_of_output(self.next_output as usize);
                 self.next_output += 1;
-                let pts = *self.index.pts.get(n as usize)?;
-                Some((n, pts))
+                // (Else the next picture has the same time and is the frame.)
+                let pts = *self.index.pts.get(n).filter(|_| shown)?;
+                Some((n as u64, pts))
             }
             Numbering::Packets => {
                 // The picture the tagged packet produces, whatever the decoder's output order.
@@ -855,6 +886,7 @@ impl VideoDecoder {
 
     fn reset_decoder(&mut self) {
         self.decoder.flush();
+        self.ahead = None;
         self.eof_sent = false;
         self.finished = false;
         self.consecutive_errors = 0;

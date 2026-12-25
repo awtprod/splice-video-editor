@@ -97,6 +97,9 @@ impl std::ops::Deref for PacketTimestamps {
 pub struct FrameIndex {
     /// Presentation timestamps of the shown frames, ascending. Frame N is `pts[N]`.
     pub pts: Vec<i64>,
+    /// Pictures that are never on the screen, because the next has the same timestamp: that
+    /// timestamp once for each, ascending. The last of them is the frame.
+    pub covered: Vec<i64>,
     /// Keyframes, ascending by presentation timestamp.
     pub keyframes: Vec<Keyframe>,
     /// Stream time base.
@@ -119,6 +122,14 @@ pub struct FrameIndex {
     /// packet read after a seek is recognised by its DTS rather than by counting (a demuxer's
     /// parser can split packets differently after a byte seek).
     pub packet_dts: PacketTimestamps,
+}
+
+/// Sorts timestamps and leaves one of each; those left out are returned (`FrameIndex::covered`).
+fn one_each(pts: &mut Vec<i64>) -> Vec<i64> {
+    pts.sort_unstable();
+    let covered = pts.windows(2).filter(|w| w[0] == w[1]).map(|w| w[0]).collect();
+    pts.dedup();
+    covered
 }
 
 impl FrameIndex {
@@ -186,6 +197,7 @@ impl FrameIndex {
             pts.iter().enumerate().map(|(i, &p)| Keyframe { pts: p, dts: p, pos: -1, decode_index: i }).collect();
         Ok(Some(FrameIndex {
             pts,
+            covered: Vec::new(),
             keyframes,
             time_base: Rational::from_ff(tb).ok_or(crate::Error::Unsupported("zero time base".into()))?,
             missing_timestamps: 0,
@@ -225,11 +237,11 @@ impl FrameIndex {
             keyframes.push(Keyframe { pts: e.timestamp, dts: e.timestamp, pos: e.pos, decode_index: pts.len() });
             pts.push(e.timestamp);
         }
-        pts.sort_unstable();
-        pts.dedup();
+        let covered = one_each(&mut pts);
         keyframes.sort_by_key(|k| k.pts);
         Ok(Some(FrameIndex {
             pts,
+            covered,
             keyframes,
             time_base: Rational::from_ff(time_base).ok_or(crate::Error::Unsupported("zero time base".into()))?,
             missing_timestamps: 0,
@@ -373,11 +385,11 @@ impl FrameIndex {
             }
             numbering = Numbering::OutputOrder;
         }
-        pts.sort_unstable();
-        pts.dedup();
+        let covered = one_each(&mut pts);
         keyframes.sort_by_key(|k| k.pts);
         Ok(FrameIndex {
             pts,
+            covered,
             keyframes,
             time_base: tb,
             missing_timestamps: missing,
@@ -486,6 +498,7 @@ impl FrameIndex {
         keyframes.sort_by_key(|k| k.pts);
         Ok(FrameIndex {
             pts,
+            covered: Vec::new(),
             keyframes,
             time_base: tb,
             missing_timestamps: missing,
@@ -540,9 +553,32 @@ impl FrameIndex {
         }
     }
 
+    /// Whether another picture may follow the one just decoded at the same `pts`, and be the
+    /// frame in its place.
+    pub(crate) fn may_be_covered(&self, pts: i64) -> bool {
+        self.covered.binary_search(&pts).is_ok()
+    }
+
+    /// Which picture of the stream frame `n` is, in presentation order.
+    fn output_of(&self, n: usize) -> usize {
+        let to = self.pts.get(n).map_or(self.covered.len(), |p| self.covered.partition_point(|c| c <= p));
+        n + to
+    }
+
+    /// The frame that picture `output` of the stream is (or that covers it), and whether it is
+    /// that frame. The inverse of `output_of`.
+    pub(crate) fn frame_of_output(&self, output: usize) -> (usize, bool) {
+        let (mut from, mut to) = (output.saturating_sub(self.covered.len()), output);
+        while from < to {
+            let middle = (from + to) / 2;
+            if self.output_of(middle) < output { from = middle + 1 } else { to = middle }
+        }
+        (from, self.output_of(from) == output)
+    }
+
     /// Index (into `keyframes`) of the last keyframe at or before frame `n` in decode order.
     pub fn keyframe_before_number(&self, n: usize) -> Option<usize> {
-        match self.keyframes.binary_search_by_key(&n, |k| k.decode_index) {
+        match self.keyframes.binary_search_by_key(&self.output_of(n), |k| k.decode_index) {
             Ok(i) => Some(i),
             Err(0) => None,
             Err(i) => Some(i - 1),
@@ -578,7 +614,10 @@ impl FrameIndex {
                 let pts = *self.pts.get(n as usize)?;
                 self.keyframes.partition_point(|k| k.pts < pts)
             }
-            Numbering::OutputOrder => self.keyframes.partition_point(|k| (k.decode_index as u64) < n),
+            Numbering::OutputOrder => {
+                let output = self.output_of(n as usize);
+                self.keyframes.partition_point(|k| k.decode_index < output)
+            }
         };
         (k < self.keyframes.len()).then(|| self.keyframe_number(k)).filter(|&g| g >= n)
     }
@@ -587,7 +626,7 @@ impl FrameIndex {
     fn keyframe_number(&self, k: usize) -> u64 {
         let key = &self.keyframes[k];
         match self.numbering {
-            Numbering::OutputOrder => key.decode_index as u64,
+            Numbering::OutputOrder => self.frame_of_output(key.decode_index).0 as u64,
             _ => self.number_of(key.pts).unwrap_or_else(|| self.shown_at(key.pts)) as u64,
         }
     }
@@ -654,6 +693,7 @@ mod tests {
         let pts: Vec<i64> = (0..100).filter(|n| n % 5 != 0).map(|n| n * 512).collect();
         let index = FrameIndex {
             pts,
+            covered: Vec::new(),
             keyframes: vec![],
             time_base: Rational::new(1, 12800).unwrap(),
             missing_timestamps: 0,

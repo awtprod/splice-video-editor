@@ -22,7 +22,7 @@ use crate::index::{FrameIndex, IndexSource, Keyframe, Numbering};
 use crate::time::Rational;
 
 const MAGIC: &[u8; 8] = b"SPLIDX01";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const BLOCK: u64 = 64 * 1024;
 /// Refuse entries claiming more frames than this (about 46 days at 60 fps).
 const MAX_FRAMES: u64 = 1 << 28;
@@ -390,6 +390,10 @@ fn encode(stream: usize, field_coded: bool, ix: &FrameIndex, id: &FileIdentity) 
     for p in &ix.pts {
         w.i64(*p);
     }
+    w.u64(ix.covered.len() as u64);
+    for p in &ix.covered {
+        w.i64(*p);
+    }
     w.u64(ix.keyframes.len() as u64);
     for k in &ix.keyframes {
         w.i64(k.pts);
@@ -455,8 +459,13 @@ fn decode(bytes: &[u8], id: &FileIdentity) -> Option<CachedIndex> {
     for _ in 0..n {
         pts.push(r.i64()?);
     }
+    let c = r.u64()?;
+    if c > MAX_FRAMES || c as usize > r.0.len() / 8 {
+        return None;
+    }
+    let covered = (0..c).map(|_| r.i64()).collect::<Option<Vec<i64>>>()?;
     let k = r.u64()?;
-    if k > n || k as usize > r.0.len() / 32 {
+    if k > n + c || k as usize > r.0.len() / 32 {
         return None;
     }
     let mut keyframes = Vec::with_capacity(k as usize);
@@ -482,7 +491,7 @@ fn decode(bytes: &[u8], id: &FileIdentity) -> Option<CachedIndex> {
     for _ in 0..np {
         packet_dts.push(r.i64()?);
     }
-    if !r.0.is_empty() || !pts.is_sorted() || !keyframes.is_sorted_by_key(|k| k.pts) {
+    if !r.0.is_empty() || !pts.is_sorted() || !covered.is_sorted() || !keyframes.is_sorted_by_key(|k| k.pts) {
         return None;
     }
     if (numbering == Numbering::Packets) == packet_pictures.is_empty() {
@@ -493,6 +502,7 @@ fn decode(bytes: &[u8], id: &FileIdentity) -> Option<CachedIndex> {
         field_coded,
         index: FrameIndex {
             pts,
+            covered,
             keyframes,
             time_base,
             missing_timestamps,
@@ -517,6 +527,7 @@ mod tests {
             field_coded: false,
             index: FrameIndex {
                 pts: (0..1000).map(|i| i * 1001).collect(),
+                covered: vec![1001, 1001, 5005],
                 keyframes: (0..10)
                     .map(|i| Keyframe {
                         pts: i * 100_100,
