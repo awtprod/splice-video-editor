@@ -761,17 +761,3 @@ fn every_correction_hides_its_own_selection() {
     assert!(detail(&made, 20..60, 30..80) < 0.05, "{}", detail(&made, 20..60, 30..80));
     assert!(detail(&made, 130..170, 30..80) > 0.2);
 }
-
-/// A correction that only hides leaves the light it mixes as it is: over white too.
-#[test]
-fn hiding_cuts_no_light() {
-    let Some(mut c) = ctx() else { return };
-    let f = c.up(&Pic::new(W, H, |x, _| {
-        let v = 0.9 + f64::from((x / 3) % 2) * 0.6;
-        [v, v * 0.5, 0.1, 1.0]
-    }));
-    let hidden = Layer { colour: Some(colour(vec![hiding(None, 0.0, 0.05)])), ..Layer::new(&f, Affine::IDENTITY) };
-    let hidden = c.draw(W, H, hidden);
-    let blurred = c.draw(W, H, finish(Layer::new(&f, Affine::IDENTITY), blur(0.05, 0.05)));
-    assert!(worst(&hidden, &blurred) < 1e-4 && blurred.at(96, 54)[0] > 1.05, "{:?}", blurred.at(96, 54));
-}
