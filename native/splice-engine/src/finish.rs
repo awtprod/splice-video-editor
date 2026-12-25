@@ -9,6 +9,7 @@ use splice_model::finish::{self as model, PREFIX};
 use splice_model::schema::{Clip, Media};
 use splice_render::{Blur, Finish, Grain, Sharpen};
 
+use crate::colour::ColourPlan;
 use crate::plan::{Content, LayerPlan};
 use crate::secondary::SecondaryPlan;
 
@@ -22,16 +23,15 @@ pub struct FinishPlan {
     pub sharpen: Option<Sharpen>,
     pub blur: Option<Blur>,
     pub grain: Option<Grain>,
-    /// What a bypassed grade goes on hiding: its colour and its corrections as they are with the
-    /// grade on. (A bypass is a look at the picture before the grade. A face is not hidden by the
-    /// grade for its look.)
-    pub hidden: Option<(Option<Box<crate::colour::ColourPlan>>, Vec<SecondaryPlan>)>,
+    /// The colour of a bypassed grade that hides something, as it is with the grade on: a colour
+    /// range selects in it. (The corrections are the layer's own: [`crate::secondary::at`].)
+    pub graded: Option<Box<ColourPlan>>,
 }
 
 /// A clip's finishing at clip-local `local` seconds, which is its frame `frame` (`None`: none).
 /// `media`: as [`crate::colour::plan`].
 pub fn at(clip: &Arc<Clip>, media: &[&Media], local: f64, frame: i64) -> Option<Box<FinishPlan>> {
-    let mut plan = FinishPlan { hidden: hidden(clip, media, local), ..Default::default() };
+    let mut plan = FinishPlan { graded: graded(clip, media, local), ..Default::default() };
     let bypass = clip.effects.as_ref().is_some_and(|e| e.bypass == Some(true));
     let keyed = || clip.keyframes.iter().flatten().any(|(n, _)| n.starts_with(PREFIX));
     if !bypass && (clip.finish.is_some() || keyed()) {
@@ -72,24 +72,16 @@ pub fn at(clip: &Arc<Clip>, media: &[&Media], local: f64, frame: i64) -> Option<
     (plan != FinishPlan::default()).then(|| Box::new(plan))
 }
 
-fn hidden(
-    clip: &Arc<Clip>,
-    media: &[&Media],
-    local: f64,
-) -> Option<(Option<Box<crate::colour::ColourPlan>>, Vec<SecondaryPlan>)> {
+fn graded(clip: &Arc<Clip>, media: &[&Media], local: f64) -> Option<Box<ColourPlan>> {
     clip.color.as_ref()?.grade.as_ref().filter(|g| g.bypass == Some(true))?;
-    if splice_model::secondary::list(clip).is_empty() {
+    if crate::secondary::at(clip, local).is_empty() {
         return None;
     }
     let mut graded = Clip::clone(clip);
     if let Some(g) = graded.color.as_mut().and_then(|c| c.grade.as_mut()) {
         g.bypass = None;
     }
-    let list = crate::secondary::at(&graded, local);
-    list.iter().any(|s| s.on && s.drawn.hides()).then(|| {
-        let colour = crate::colour::plan(&Arc::new(graded), media, local).map(Box::new);
-        (colour, list)
-    })
+    crate::colour::plan(&Arc::new(graded), media, local).map(Box::new)
 }
 
 /// Whether a keyframe list is one of these.
@@ -105,8 +97,16 @@ impl LayerPlan {
 
     /// The layer a bypassed grade's hidden parts are selected on.
     pub(crate) fn selecting(&self) -> Option<LayerPlan> {
-        let (colour, secondaries) = self.finish.as_ref()?.hidden.clone()?;
-        Some(LayerPlan { colour, secondaries, finish: None, ..self.clone() })
+        if !self.secondaries.iter().any(|s| s.bypassed) {
+            return None;
+        }
+        let on = |s: &SecondaryPlan| SecondaryPlan { bypassed: false, ..s.clone() };
+        Some(LayerPlan {
+            colour: self.finish.as_ref().and_then(|f| f.graded.clone()),
+            secondaries: self.secondaries.iter().map(on).collect(),
+            finish: None,
+            ..self.clone()
+        })
     }
 
     /// Its finishing as it is drawn. `selections`: the colour of [`LayerPlan::selecting`]. `text`:
@@ -130,5 +130,40 @@ impl LayerPlan {
             height: text.map_or(0.0, |(scale, height)| scale * f64::from(height)),
             alone: text.is_some(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::plan::{Op, Strictness, plan_frame};
+    use serde_json::json;
+
+    /// There is one list of a layer's windows. What moves a window in it (a tracker) moves what is
+    /// hidden with the grade on, and with it bypassed: no second copy stays behind.
+    #[test]
+    fn a_window_that_is_moved_takes_what_it_hides_with_it() {
+        for bypass in [false, true] {
+            let window = json!({"shape": "rectangle", "x": 20, "y": 50, "width": 20, "height": 20});
+            let color = json!({"exposure": 1, "grade": {"bypass": bypass},
+                               "secondaries": [{"id": 3, "window": window, "correction": {"mosaic": 12}}]});
+            let p = json!({"name": "s", "width": 320, "height": 180, "fps": 24,
+                "media": [{"id": "m", "name": "m", "src": "m.mov", "type": "video", "duration": 2}],
+                "clips": [{"id": "c", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 0,
+                           "color": color}]});
+            let p = splice_model::migrate::open_any(&p.to_string()).unwrap().project;
+            let plan = plan_frame(&p, 0, Strictness::Monitor).unwrap();
+            let Some(Op::Layer(l)) = plan.ops.first() else { panic!("no layer") };
+            let mut l = l.clone();
+            assert!(l.is_finished());
+            let one = l.secondaries.iter_mut().find(|s| s.id == 3).expect("in the layer's list");
+            one.drawn.window.as_mut().unwrap().x = 0.7;
+            let from = l.selecting();
+            assert_eq!(from.is_some(), bypass);
+            let from = from.unwrap_or(l);
+            assert!(from.colour.is_some(), "selected on the graded picture");
+            let drawn = crate::secondary::drawn(&from.secondaries, None, false).expect("something is hidden");
+            assert_eq!(drawn.list.len(), 1);
+            assert_eq!(drawn.list[0].window.as_ref().unwrap().x, 0.7);
+        }
     }
 }

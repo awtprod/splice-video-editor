@@ -205,6 +205,9 @@ fn a_bypassed_grade_goes_on_hiding() {
             // White by itself, a dark grey as graded: selected as graded, by both.
             {"id": 2, "window": {"shape": "rectangle", "x": 15, "y": 50, "width": 30, "height": 100},
              "qualifier": {"luma": {"low": 0, "high": 45}}, "correction": {"mosaic": 25, "exposure": 1}},
+            // (It hides nothing: with a bypass it does nothing.)
+            {"id": 3, "window": {"shape": "rectangle", "x": 85, "y": 50, "width": 30, "height": 100},
+             "correction": {"exposure": -1}},
         ]}})
     };
     let bare = monitor(&mut e, &gpu, &single(&path, json!({})), 0);
@@ -224,6 +227,84 @@ fn a_bypassed_grade_goes_on_hiding() {
     let adjusted = project(&sequence(json!([media(&path), adjustment()]), json!([clip(json!({})), top])));
     let adjusted = monitor(&mut e, &gpu, &adjusted, 0);
     assert!(apart(&adjusted, &off) < 1.5, "{}", apart(&adjusted, &off));
+}
+
+/// A title's window lies on the frame, not on the text's own small picture, with a bypass too.
+#[test]
+fn a_bypassed_grade_hides_the_same_part_of_a_title() {
+    let Some(gpu) = common::gpu() else { return };
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let title = |style: Value, color: Value| {
+        let style = with(json!({"fontSize": 20, "color": "#ffffff", "x": 50, "y": 50, "shadow": false}), style);
+        let t = json!({"id": "t", "mediaId": null, "type": "title", "track": 1, "start": 0, "duration": 2, "in": 0,
+                       "title": "HHHH", "titleStyle": style, "color": color});
+        project(&json!({"name": "t", "width": W, "height": H, "fps": 24, "media": [], "clips": [t]}))
+    };
+    let color = |bypass: bool| {
+        json!({"grade": {"bypass": bypass}, "secondaries": [{"id": 1, "correction": {"mosaic": 25},
+            "window": {"shape": "rectangle", "x": 25, "y": 50, "width": 50, "height": 100}}]})
+    };
+    for (what, style, frame) in [("a title", json!({}), 0), ("a roll", json!({"motion": "roll"}), 24)] {
+        let bare = monitor(&mut e, &gpu, &title(style.clone(), json!({})), frame);
+        let on = monitor(&mut e, &gpu, &title(style.clone(), color(false)), frame);
+        let off = monitor(&mut e, &gpu, &title(style.clone(), color(true)), frame);
+        assert!(apart(&on, &bare) > 60.0, "{what}");
+        assert!(apart(&on, &off) < 0.5, "{what}: {}", apart(&on, &off));
+    }
+}
+
+/// Hidden by keyframes alone, as when a cover is switched on in the middle of a clip.
+#[test]
+fn a_clip_that_hides_by_keyframes_alone_counts_as_one_that_hides() {
+    let clip = |keys: Value, on: bool| {
+        let color = json!({"secondaries": [{"id": 2, "enabled": on, "window": window()}], "secondaryKeyframes": keys});
+        let p = project(&sequence(json!([media(Path::new("m.mov"))]), json!([clip(json!({"color": color}))])));
+        splice_engine::secondary::hides(&p.clips[0])
+    };
+    let from = |v: f64, to: f64| json!([{"time": 0, "value": v}, {"time": 1, "value": to}]);
+    assert!(clip(json!({"secondary.2.mosaic": from(0.0, 20.0)}), true));
+    assert!(clip(json!({"secondary.2.blur": from(8.0, 0.0)}), true));
+    assert!(!clip(json!({"secondary.2.blur": from(0.0, 0.0)}), true));
+    assert!(!clip(json!({"secondary.2.window.x": from(8.0, 20.0)}), true));
+    assert!(!clip(json!({"secondary.2.mosaic": from(0.0, 20.0)}), false));
+}
+
+/// Clips that change size need other textures at every frame. What a frame has done with is soon
+/// let go of, also when a frame is made of several pictures (a nest, an adjustment clip).
+#[test]
+fn clips_that_change_size_do_not_fill_the_graphics_memory() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("finish-memory");
+    let path = plate(&dir, 2);
+    let layers = |to: f64| {
+        let more = |n: usize| {
+            let from = 100.0 - 10.0 * n as f64;
+            let id = ["c", "d", "e"][n];
+            let keys = json!({"scale": [{"time": 0, "value": from}, {"time": 2, "value": from * to}]});
+            let hide = with(all(), hiding(json!({"mosaic": 12, "blur": 5})));
+            with(hide, json!({"id": id, "track": n + 1, "keyframes": keys}))
+        };
+        let clips: Vec<Value> = (0..3).map(|n| clip(more(n))).collect();
+        let top = with(clip(all()), json!({"id": "top", "mediaId": "adj", "track": 4}));
+        let flat = sequence(json!([media(&path), adjustment()]), json!([clips[0], clips[1], clips[2], top]));
+        project(&nested(flat))
+    };
+    let size = (2 * W, 2 * H);
+    // The most a run holds, over what its first frame does.
+    let most = |to: f64| {
+        let mut e = Engine::new(&gpu, EngineOptions::default());
+        let p = layers(to);
+        let held = |_: &Pic| gpu.device.generate_allocator_report().map(|r| r.total_allocated_bytes);
+        let first = held(&sized(&mut e, &gpu, &p, 0, size, Strictness::Monitor))?;
+        (1..48)
+            .step_by(2)
+            .map(|f| held(&sized(&mut e, &gpu, &p, f, size, Strictness::Monitor)))
+            .collect::<Option<Vec<_>>>()
+            .map(|all| all.into_iter().max().unwrap_or(0).saturating_sub(first))
+    };
+    let (Some(still), Some(moving)) = (most(1.0), most(0.8)) else { return };
+    // (One new set a frame would be more than thirty times as much.)
+    assert!(still > 0 && moving <= 4 * still, "over the first frame: {still} bytes standing still, {moving} moving");
 }
 
 fn all() -> Value {
