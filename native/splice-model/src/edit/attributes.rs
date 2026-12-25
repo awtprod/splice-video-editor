@@ -13,6 +13,7 @@ use crate::error::{Code, Result, fail};
 use crate::ids::ClipId;
 use crate::schema::{Clip, ClipKind, Effects, Keyframe};
 use crate::time::Time;
+use crate::track;
 use crate::valid::ValidProject;
 
 /// Which attributes to paste.
@@ -103,6 +104,13 @@ pub fn paste_attributes(p: &ValidProject, set: &ClipSet, to: &[ClipId], what: At
         let own_sound = c.kind == ClipKind::Audio || (c.kind == ClipKind::Video && c.embedded_audio != Some(false));
         let from_picture = picture.filter(|_| c.kind != ClipKind::Audio && what.picture());
         let from_sound = sound.filter(|_| own_sound && what.sound);
+        // (A track is of one file's picture.)
+        let foreign = from_picture.filter(|f| track::footage_in(&set.media, f) != track::footage(p, t)).map(|f| {
+            let mut f = (**f).clone();
+            track::drop_all(&mut f);
+            Arc::new(f)
+        });
+        let from_picture = foreign.as_ref().or(from_picture);
         if let Some(f) = from_picture {
             if what.motion {
                 c.transform = f.transform.clone();

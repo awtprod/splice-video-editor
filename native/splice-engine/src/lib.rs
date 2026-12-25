@@ -29,6 +29,8 @@ pub mod secondary;
 pub mod stabilize;
 mod text;
 pub mod title;
+pub mod track;
+mod tracker;
 
 use std::path::PathBuf;
 use std::sync::Arc;

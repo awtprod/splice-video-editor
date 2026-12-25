@@ -138,12 +138,13 @@ pub fn masks_at(clip: &Clip, local: f64, step: f64) -> Vec<MaskPlan> {
         .iter()
         .enumerate()
         .filter(|(_, m)| m.enabled != Some(false))
-        .map(|(index, m)| {
-            mask_plan(m, |name, base, bounds| {
-                animated(clip, &format!("mask.{index}.{name}"), local, base, step, bounds)
-            })
-        })
+        .map(|(index, m)| mask_at(clip, index, m, local, step))
         .collect()
+}
+
+/// `m`, the clip's mask at place `index` of its list, at one frame ([`masks_at`]).
+pub(crate) fn mask_at(clip: &Clip, index: usize, m: &ModelMask, local: f64, step: f64) -> MaskPlan {
+    mask_plan(m, |name, base, bounds| animated(clip, &format!("mask.{index}.{name}"), local, base, step, bounds))
 }
 
 fn hex(text: Option<&str>) -> [u8; 3] {

@@ -10,6 +10,7 @@ use splice_model::edit::project_ops::{self as po, ClipLook, MediaPatch, MixPatch
 use splice_model::edit::{Edge, Ids};
 use splice_model::editorial;
 use splice_model::schema::{ClipKind, MediaKind, SourceMarks, TrackKind, TrackRef};
+use splice_model::track;
 use splice_model::{ClipId, FrameRate, MediaId, ModelError, Time, ValidProject};
 
 use crate::app::{Focus, SpliceApp, Tool};
@@ -231,6 +232,8 @@ pub enum Command {
         prop: &'static str,
         edit: KeyEdit,
     },
+    /// Track what a mask or a correction's window is on, or change its track.
+    Track(crate::tracking::TrackEdit),
     CopyGrade(ClipId),
     /// One of the pastes of copied clips, and which clips another window copied since.
     Paste(Action, Option<u64>),
@@ -753,24 +756,43 @@ impl SpliceApp {
                 })?;
             }
             Command::SetGrade(id, g) => {
-                self.edit(|p, c, _| crate::grade::edit_clip(p, &id, c, |clip| crate::grade::paste_grade(clip, &g)))?;
+                let at = self.moving_at(&id);
+                self.edit(|p, c, _| {
+                    crate::grade::edit_clip(p, &id, c, |clip| {
+                        let was = clip.clone();
+                        crate::grade::paste_grade(clip, &g);
+                        track::note_moved(&was, clip, at);
+                    })
+                })?;
             }
             Command::PickSecondary(id, correction, pick, at) => self.pick_secondary(&id, correction, pick, at)?,
             Command::Key { clip, prop, edit } => self.key_edit(&clip, prop, edit)?,
             Command::SetFx(id, fx) => {
-                self.edit(|p, c, _| crate::grade::edit_clip(p, &id, c, |clip| fx.apply(clip)))?;
+                let at = self.moving_at(&id);
+                self.edit(|p, c, _| {
+                    crate::grade::edit_clip(p, &id, c, |clip| {
+                        let was = clip.clone();
+                        fx.apply(clip);
+                        track::note_moved(&was, clip, at);
+                    })
+                })?;
             }
             Command::PickKey { clip, at } => self.pick_key(&clip, at)?,
             Command::Analyse(id) => self.analyse(&id)?,
             Command::CancelAnalysis(id) => self.cancel_analysis(&id)?,
+            Command::Track(e) => self.track_edit(e)?,
             Command::CopyGrade(id) => {
-                let c = self.doc.project().clip(&id).cloned().ok_or("That clip is gone.")?;
-                self.colour.clipboard = Some(crate::grade::copy_grade(&c));
+                let p = self.doc.project();
+                let c = p.clip(&id).cloned().ok_or("That clip is gone.")?;
+                self.colour.clipboard = Some((crate::grade::copy_grade(&c), track::footage(p, &c)));
                 self.notify("Copied the grade.");
             }
             Command::Paste(a, others) => self.paste(a, others)?,
             Command::PasteGrade(ids) => {
-                let g = self.colour.clipboard.clone().ok_or("Copy a grade first.")?;
+                let (g, footage) = self.colour.clipboard.clone().ok_or("Copy a grade first.")?;
+                // (A track is of one file's picture.)
+                let mut still = g.clone();
+                still.color.iter_mut().for_each(track::drop_windows);
                 let p0 = self.doc.project().clone();
                 let ids: Vec<ClipId> =
                     ids.into_iter().filter(|i| p0.clip(i).is_some_and(|c| c.kind != ClipKind::Audio)).collect();
@@ -781,7 +803,8 @@ impl SpliceApp {
                     let mut next = p.to_project();
                     for id in &ids {
                         if let Some(i) = next.clips.position(id) {
-                            crate::grade::paste_grade(&mut next.clips.make_mut(i), &g);
+                            let same = footage.is_some() && track::footage(p, &next.clips[i]) == footage;
+                            crate::grade::paste_grade(&mut next.clips.make_mut(i), if same { &g } else { &still });
                         }
                     }
                     splice_model::edit::commit(p, next, c)

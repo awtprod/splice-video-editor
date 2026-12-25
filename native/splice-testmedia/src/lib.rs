@@ -9,6 +9,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
+pub mod layers;
+mod moving;
+
+pub use moving::{Moving, moving};
+
 pub const W: u32 = 256;
 pub const H: u32 = 128;
 pub const BLOCKS: u32 = 8;
