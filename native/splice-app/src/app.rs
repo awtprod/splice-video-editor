@@ -1570,12 +1570,14 @@ impl SpliceApp {
                 continue;
             }
             let Some(action) = self.keymap.lookup(key, physical, mods) else { continue };
-            // While a text field has focus only the project commands with Ctrl work.
+            // While a text field has the keyboard only the project commands with Ctrl work.
             let anywhere = matches!(
                 action,
                 Action::SaveProject | Action::SaveProjectAs | Action::OpenProject | Action::NewProject
             );
-            if typing && !anywhere {
+            // (An entry of a menu or a button has no undo of its own.)
+            let undo = matches!(action, Action::Undo | Action::Redo) && !ctx.text_edit_focused();
+            if typing && !anywhere && !undo {
                 continue;
             }
             let others = if action.pastes_clips() {

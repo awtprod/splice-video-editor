@@ -283,3 +283,33 @@ fn a_marker_s_name_and_note_are_kept() {
     assert_eq!(marker(&h, 1).0, "Second");
     assert!(matches!(h.state().dialog, Some(Dialog::Unsaved(_))), "asked about it");
 }
+
+/// Undo and redo are for the edits while a menu or a button has the keyboard, and a field's own
+/// while it is typed in.
+#[test]
+fn undo_works_while_a_menu_has_the_keyboard() {
+    let (mut h, one, _) = two_titles("typing-menu", Tab::Inspector);
+    let patch = TitlePatch { text: Some("Changed".into()), ..Default::default() };
+    h.state_mut().run(Command::SetTitle(one.clone(), Box::new(patch))).unwrap();
+    click(&mut h, "Edit");
+    press(&mut h, Modifiers::NONE, Key::ArrowDown);
+    steps(&mut h, 2);
+    assert!(h.ctx.memory(|m| m.focused()).is_some(), "an entry of the menu has the keyboard");
+    let open = |h: &App<'_>| h.query_by_label_contains("New title").is_some();
+    assert!(open(&h));
+    press(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(text(&h, &one), "One");
+    press(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+    assert_eq!(text(&h, &one), "Changed");
+    // (Keys the menu itself goes by are not the timeline's.)
+    let time = h.state().doc.editor.time;
+    press(&mut h, Modifiers::NONE, Key::ArrowDown);
+    assert_eq!(h.state().doc.editor.time, time);
+    press(&mut h, Modifiers::NONE, Key::Escape);
+    steps(&mut h, 3);
+
+    fill(&mut h, "Text", "Typed");
+    let before = depth(&h);
+    press(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!((text(&h, &one), depth(&h)), ("Changed".into(), before), "the field's own undo");
+}
