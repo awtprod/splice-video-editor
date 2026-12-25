@@ -14,6 +14,7 @@ use splice_app::app::{SpliceApp, Tab};
 use splice_app::commands::Command;
 use splice_app::export::{ExportSettings, Mixdown, Span};
 use splice_app::keymap::Action;
+use splice_app::program::Drawn;
 use splice_model::edit::captions::CaptionFile;
 use splice_model::migrate;
 use splice_model::{FrameRate, Time};
@@ -44,11 +45,15 @@ fn set_number(h: &mut Harness<'_, SpliceApp>, label: &str, nth: usize, text: &st
 fn seek(h: &mut Harness<'_, SpliceApp>, secs: f64) {
     h.state_mut().run(Command::Seek(Time::from_secs_f64(secs).unwrap())).unwrap();
     h.step();
-    h.step();
+    step_until(h, "the program monitor", |a| {
+        a.program.last != Drawn::Waiting && a.program.renderer.shown() == Some((a.doc.editor.time, false))
+    });
 }
 
-fn shown(h: &Harness<'_, SpliceApp>) -> Option<String> {
-    h.state().captions.shown.as_ref().map(|(t, _)| t.clone())
+/// Where the monitor's picture has the captions, in the sequence's pixels: left, top, right, bottom.
+fn shown(h: &Harness<'_, SpliceApp>) -> Option<[f64; 4]> {
+    let layer = splice_model::ClipId::from(splice_engine::captions::LAYER);
+    Some(h.state().program.renderer.placement(&layer)?.ink)
 }
 
 #[test]
@@ -76,11 +81,9 @@ fn captions_are_added_edited_shown_imported_exported_undone_removed_saved_and_re
     assert_eq!(h.state().doc.editor.undo_depth(), depth + 1, "one edit");
     // Shown over the program picture while the playhead is in it: centred, its bottom 5 % up.
     seek(&mut h, 1.5);
-    let (text, back) = h.state().captions.shown.clone().expect("the caption shows");
-    let pic = h.state().program_rect.unwrap();
-    assert_eq!(text, "Caption");
-    assert!((back.center().x - pic.center().x).abs() < 1.0, "centred: {back:?} in {pic:?}");
-    assert!((back.max.y - (pic.max.y - pic.height() * 0.05)).abs() < 1.0, "5 % up: {back:?} in {pic:?}");
+    let one = shown(&h).expect("the caption shows");
+    assert!(((one[0] + one[2]) / 2.0 - 320.0).abs() <= 1.0, "centred: {one:?}");
+    assert!((one[3] - 342.0).abs() <= 1.0, "5 % up: {one:?}");
     seek(&mut h, 3.5);
     assert_eq!(shown(&h), None, "gone after its end");
     // Its text, on two lines, committed when the field is left; then its start and length.
@@ -103,7 +106,8 @@ fn captions_are_added_edited_shown_imported_exported_undone_removed_saved_and_re
     h.state_mut().run(Command::Action(Action::Undo)).unwrap();
     assert!((cues(h.state())[0].1 - 1.5).abs() < 1e-9, "undone: {:?}", cues(h.state()));
     seek(&mut h, 3.0);
-    assert_eq!(shown(&h).as_deref(), Some("Hello\nthere"), "the edited caption shows");
+    let two = shown(&h).expect("the edited caption shows");
+    assert!(two[3] == one[3] && two[1] < one[1] - 20.0, "on two lines: {two:?}, {one:?}");
     // Its times button goes to its start.
     h.get_by_label_contains("00:00:02,500 → 00:00:04,000").click();
     h.step();

@@ -1,14 +1,13 @@
-//! The captions panel (`captions.js` `render`) and the program monitor's caption overlay
-//! (`paint`, `#monitor-caption`). The panel adds a caption at the playhead, imports SubRip and
+//! The captions panel (`captions.js` `render`): it adds a caption at the playhead, imports SubRip and
 //! writes the captions out as SubRip (or WebVTT for a `.vtt` name); each caption shows its times
 //! (click: go there), its text, its start and length, and Remove. Every change is one edit
-//! through [`splice_model::edit::captions`]. The overlay shows the captions on screen at the
-//! playhead as the reference does: centred, 5 % above the picture's bottom, white on #000b, in
-//! DM Sans.
+//! through [`splice_model::edit::captions`]. The program monitor shows the captions on screen at
+//! the playhead as an export with them burned in has them ([`crate::caption_look`]: how they
+//! look).
 
 use std::path::{Path, PathBuf};
 
-use egui::{Color32, Rect, RichText, Ui, vec2};
+use egui::{RichText, Ui};
 use splice_model::Time;
 use splice_model::edit::captions::{self, CaptionFile, CaptionPatch};
 
@@ -24,8 +23,8 @@ pub struct CaptionsView {
     pub text: Option<(String, String)>,
     /// A caption's start (`true`) or length being dragged or typed, and the seconds so far.
     pub time: Option<(String, bool, f64)>,
-    /// What the monitor overlay showed last frame, and where (tests).
-    pub shown: Option<(String, Rect)>,
+    /// A number or colour of their look being dragged, typed or picked.
+    pub look: crate::title_ui::TitleBuffer,
 }
 
 /// `hh:mm:ss,mmm`.
@@ -96,6 +95,7 @@ impl SpliceApp {
                 self.open_file_dialog(crate::dialogs::Purpose::ExportCaptions);
             }
         });
+        self.caption_look_ui(ui);
         ui.separator();
         if list.is_empty() {
             ui.label(RichText::new("Add a caption at the playhead or import timed subtitles.").color(theme::MUTED));
@@ -176,42 +176,5 @@ impl SpliceApp {
                 ui.separator();
             });
         }
-    }
-
-    /// The captions on screen at the playhead, over the program picture `rect`.
-    pub(crate) fn captions_overlay(&mut self, ui: &Ui, rect: Rect) {
-        let p = self.doc.project();
-        let text = captions::showing(p, self.doc.editor.time);
-        if text.is_empty() {
-            self.captions.shown = None;
-            return;
-        }
-        let fill = p
-            .captions
-            .iter()
-            .flatten()
-            .find(|c| c.start <= self.doc.editor.time && self.doc.editor.time < c.start + c.duration)
-            .and_then(|c| c.extra.get("fillColor").and_then(|v| v.as_str()))
-            .and_then(|s| Color32::from_hex(s).ok())
-            .unwrap_or(Color32::WHITE);
-        // `font-size: clamp(12px, 1.3vw, 28px)`, line height 1.2, padding .15em .45em.
-        let size = (ui.ctx().content_rect().width() * 0.013).clamp(12.0, 28.0);
-        let font = theme::caption_font(ui.ctx(), size);
-        let mut job = egui::text::LayoutJob::simple(text.clone(), font, fill, rect.width() * 0.88 - size * 0.9);
-        job.halign = egui::Align::Center;
-        for s in &mut job.sections {
-            s.format.line_height = Some(size * 1.2);
-        }
-        let galley = ui.painter().layout_job(job);
-        let pad = vec2(size * 0.45, size * 0.15);
-        let bottom = rect.max.y - rect.height() * 0.05;
-        let back = Rect::from_min_max(
-            egui::pos2(rect.center().x - galley.size().x / 2.0 - pad.x, bottom - galley.size().y - 2.0 * pad.y),
-            egui::pos2(rect.center().x + galley.size().x / 2.0 + pad.x, bottom),
-        );
-        let painter = ui.painter().with_clip_rect(rect);
-        painter.rect_filled(back, 0.0, Color32::from_black_alpha(0xbb));
-        painter.galley(egui::pos2(rect.center().x, back.min.y + pad.y), galley, fill);
-        self.captions.shown = Some((text, back));
     }
 }

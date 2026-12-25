@@ -128,6 +128,8 @@ pub enum Command {
     EditCaption(String, Option<Box<splice_model::edit::captions::CaptionPatch>>),
     /// Add the cues of a SubRip file.
     ImportCaptions(PathBuf),
+    /// The captions' look changed, or (`None`) is the plain one again.
+    CaptionStyle(Option<Box<splice_model::edit::titles::TitlePatch>>),
     /// Write the captions to a file (SubRip, or WebVTT for `.vtt`); `replace` names the existing
     /// file the user agreed to replace.
     ExportCaptions(PathBuf, Option<PathBuf>),
@@ -600,6 +602,9 @@ impl SpliceApp {
                     self.captions.text = Some((id, text));
                 }
                 done?;
+            }
+            Command::CaptionStyle(patch) => {
+                self.edit(|p, c, _| splice_model::edit::caption_style::set_caption_style(p, patch.as_deref(), c))?;
             }
             Command::ImportCaptions(path) => {
                 self.import_captions(&path)?;

@@ -402,6 +402,7 @@ pub struct Engine {
     stab_ready: HashSet<String>,
     /// The clip whose alpha matte the monitor shows (`effects-ui.js`'s "View alpha matte").
     matte_view: Option<splice_model::ClipId>,
+    captions: bool,
     /// How strictly the frame being drawn is planned (the export waits for analyses).
     drawing: Strictness,
 }
@@ -457,6 +458,7 @@ impl Engine {
             stab: HashMap::new(),
             stab_ready: HashSet::new(),
             matte_view: None,
+            captions: false,
             drawing: Strictness::Monitor,
         }
         .with_stabilizer()
@@ -479,6 +481,16 @@ impl Engine {
     /// Background stabilisation analyses (start, progress, cancel) on the engine's store.
     pub fn stabilizer(&self) -> Option<Arc<crate::stabilize::Stabilizer>> {
         self.stabilizer.clone()
+    }
+
+    /// Draws the captions on screen over the picture, as the monitor shows them and an export with
+    /// them burned in writes them (off until set).
+    pub fn set_captions(&mut self, on: bool) {
+        self.captions = on;
+    }
+
+    pub fn captions(&self) -> bool {
+        self.captions
     }
 
     /// Shows one clip's alpha matte (opaque grey: its crop, masks, key and opacity) instead of
@@ -765,7 +777,11 @@ impl Engine {
             self.begin_frame();
         }
         self.drawing = strict;
-        let plan = plan::plan_frame(seq, frame, strict)?;
+        let mut plan = plan::plan_frame(seq, frame, strict)?;
+        // (A clip's matte is looked at without them; an export never has one.)
+        if self.captions && (self.matte_view.is_none() || strict == Strictness::Export) {
+            plan.ops.extend(crate::captions::layers(seq, plan.time).map(Op::Layer));
+        }
         let mut report = FrameReport { frame, ..Default::default() };
         report.timings.plan_ms = t0.elapsed().as_secs_f64() * 1e3;
         self.note(&plan.notices);
@@ -1498,8 +1514,13 @@ impl Engine {
 
     /// Reports warnings about a layer.
     fn say(&mut self, layer: &LayerPlan, notes: &[String], report: &mut FrameReport) {
+        let captions = layer.clip.as_str().starts_with(crate::captions::LAYER);
         for n in notes {
-            let n = Notice { clip: Some(layer.clip.clone()), kind: NoticeKind::Warning(n.clone()) };
+            let n = match captions {
+                true => format!("{}{}", crate::captions::SAID, n.replace("this title's", "the captions'")),
+                false => n.clone(),
+            };
+            let n = Notice { clip: (!captions).then(|| layer.clip.clone()), kind: NoticeKind::Warning(n) };
             self.note(std::slice::from_ref(&n));
             report.notices.push(n);
         }

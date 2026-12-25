@@ -72,7 +72,8 @@ fn windows(bytes: &[u8]) -> Option<String> {
 /// `text` with `\n` at the end of its lines, and a spreadsheet's quoted cells as they were
 /// typed. A spreadsheet puts quotes round a cell with a quote, a comma, a tab or a line break in
 /// it, and doubles the quotes inside; words somebody put in quotes stay as they are. The lines
-/// of a cell go on under one another in their column.
+/// of a cell go on under one another in their column. (Cells with many lines beside many columns
+/// make far more text than there was: it ends where it is too long for a title anyway.)
 pub fn unquoted(text: &str) -> String {
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
     // A table has columns; without any, only a doubled quote tells a cell from a quotation.
@@ -98,6 +99,9 @@ pub fn unquoted(text: &str) -> String {
         }
         let lines = row.iter().map(Vec::len).max().unwrap_or(1);
         for n in 0..lines {
+            if out.len() > ROLL_TEXT_LIMIT * 4 {
+                return out;
+            }
             if n > 0 {
                 out.push('\n');
             }
@@ -185,6 +189,9 @@ mod tests {
 
     #[test]
     fn a_spreadsheet_s_cells_are_as_they_were_typed() {
+        // Line breaks by the thousand beside columns by the thousand: gigabytes, if all were made.
+        let many = format!("\"{}\"{}", "\n".repeat(32_000), "\t".repeat(32_000));
+        assert!((ROLL_TEXT_LIMIT..1 << 20).contains(&unquoted(&many).len()));
         for (written, cells) in [
             ("Music\t\"Connick, Harry Jr.\"", "Music\tConnick, Harry Jr."),
             ("Hair\t\"Ann \"\"Red\"\" Lee\"\r\nEnd\tX", "Hair\tAnn \"Red\" Lee\nEnd\tX"),

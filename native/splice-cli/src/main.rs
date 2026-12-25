@@ -49,7 +49,7 @@ const USAGE: &str = "usage:
   splice validate <project> [--sequence ID]
   splice probe <media>
   splice render-frame <project> <out.png|out.exr|out.rgba16f> --at <time> [--size WxH]
-  splice export <project> <out> [--codec NAME] [--container mov|mp4|mxf|mkv] [--range START:END] [--bitrate BPS] [--quality CRF] [--alpha] [--no-timecode] [--no-audio] [--audio-layout stereo|5.1|5.1-downmix|mono] [--loudness LUFS] [--ceiling DBTP|off] [--audio-bitrate BPS] [--hw-device PATH] [--ffmpeg PATH|off] [--color-space source|rec709|pq|hlg]
+  splice export <project> <out> [--codec NAME] [--container mov|mp4|mxf|mkv] [--range START:END] [--bitrate BPS] [--quality CRF] [--alpha] [--no-timecode] [--no-audio] [--audio-layout stereo|5.1|5.1-downmix|mono] [--loudness LUFS] [--ceiling DBTP|off] [--audio-bitrate BPS] [--hw-device PATH] [--ffmpeg PATH|off] [--color-space source|rec709|pq|hlg] [--burn-captions]
   splice convert <reference.splice.json> <out.json>
   splice plan <project> --at <time>
   splice codecs
@@ -82,7 +82,7 @@ struct Args {
     options: Vec<(String, Option<String>)>,
 }
 
-const FLAGS: &[&str] = &["--json", "--no-audio", "--alpha", "--no-timecode", "--cpu"];
+const FLAGS: &[&str] = &["--json", "--no-audio", "--alpha", "--no-timecode", "--cpu", "--burn-captions"];
 
 impl Args {
     fn parse(raw: &[String]) -> Result<Args, Fail> {
@@ -551,6 +551,7 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
     options.external = external(args, codec)?;
     options.picture_only = args.flag("no-audio");
     options.alpha = args.flag("alpha");
+    options.burn_captions = args.flag("burn-captions");
     options.timecode = !args.flag("no-timecode");
     if let Some(c) = args.get("color-space") {
         options.color_space = splice_engine::ColorSpace::parse(c)

@@ -186,6 +186,8 @@ pub struct ExportSettings {
     pub asked: Option<Leave>,
     /// The dialog last asked for the queue, not for an export at once (Replace asks again).
     pub queue: bool,
+    /// The captions are part of the picture, as the monitor shows them.
+    pub burn_captions: bool,
     /// Caption files written beside the export (`captionFiles`): SubRip and/or WebVTT.
     pub caption_files: Vec<CaptionFile>,
     /// Existing caption files the user agreed to replace (as the system resolves them).
@@ -220,6 +222,7 @@ impl ExportSettings {
             replace: None,
             asked: None,
             queue: false,
+            burn_captions: false,
             caption_files: Vec::new(),
             caption_replace: Vec::new(),
             caption_keep: Vec::new(),
@@ -459,7 +462,9 @@ pub fn caption_plan(
     }
     let mut targets = Vec::new();
     let mut asked = Vec::new();
-    for kind in caption_kinds(&s.caption_files, has_cues) {
+    // (Burned in, they are in the file: only what was asked for goes beside it.)
+    let any = has_cues && !(s.burn_captions && s.caption_files.is_empty());
+    for kind in caption_kinds(&s.caption_files, any) {
         let path = sidecar_path(&s.path, kind);
         match guard.check(&path, None)? {
             crate::guard::Dest::New(p) => targets.push(CaptionTarget { kind, path: p, replaces: None }),
@@ -639,6 +644,7 @@ pub fn start(
                 options.range = range;
                 options.color = settings.colour.output();
                 options.color_space = settings.colour.space();
+                options.burn_captions = settings.burn_captions;
                 options.cancel = Some(cancel.clone());
                 let (leave, at) = (settings.replace.clone(), settings.path.clone());
                 options.replace = Some(Replace(Arc::new(move || leave_now(leave.clone(), &at, &readings))));

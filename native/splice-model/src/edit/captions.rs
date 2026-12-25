@@ -47,17 +47,6 @@ pub fn ordered(p: &ValidProject) -> Vec<&Caption> {
     v
 }
 
-/// The text shown at `t` (`paint`): every caption on screen then, one per line.
-pub fn showing(p: &ValidProject, t: Time) -> String {
-    p.captions
-        .iter()
-        .flatten()
-        .filter(|c| c.start <= t && t < c.start + c.duration)
-        .map(|c| c.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// A new caption, `id`, at `at`: two seconds of "Caption". One edit.
 pub fn add_caption(p: &ValidProject, id: String, at: Time, ctx: Ctx) -> Outcome {
     ensure_unblocked(&ctx)?;
@@ -326,6 +315,17 @@ mod tests {
             "1\n00:00:01,000 --> 25:00:00,000\nx",
         ] {
             assert!(parse_srt(bad, &mut ids).is_err(), "refused: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn tags_and_codes_stay_in_the_text() {
+        let file = "1\n00:00:01,000 --> 00:00:02,000\n<i>Hello</i> <font color=\"#ff0000\">you</font>\n{\\an8}up\n";
+        let cues = parse_srt(file, || "a".into()).unwrap();
+        assert_eq!(cues[0].text, "<i>Hello</i> <font color=\"#ff0000\">you</font>\n{\\an8}up");
+        let out = [(1.0, 2.0, cues[0].text.clone())];
+        for kind in [CaptionFile::Srt, CaptionFile::Vtt] {
+            assert!(sidecar_text(&out, kind).contains(&cues[0].text), "{kind:?}");
         }
     }
 
