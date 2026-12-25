@@ -439,6 +439,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_hiding_clips_thumbnail_is_covered_as_it_is_made() {
+        let path = splice_testmedia::scratch("strips-covered").join("lines.png");
+        let picture = "nullsrc=s=640x360,format=gbrp,geq=r='255*mod(X,2)':g='255*mod(floor(X/16),2)':b=0";
+        splice_testmedia::ffmpeg(&["-f", "lavfi", "-i", picture, "-frames:v", "1", path.to_str().unwrap()]);
+        let greens = |hidden| {
+            let key = Strips::key(&path, &Reading::default(), Time::ZERO, None, hidden);
+            let t = thumbnail(&mut Vec::new(), &key).expect("a thumbnail");
+            let mut all: Vec<u8> = t.rgba.chunks(4).map(|c| c[1]).collect();
+            all.sort_unstable();
+            (all[0], all[all.len() - 1])
+        };
+        assert_eq!(greens(false), (0, 255));
+        let (least, most) = greens(true);
+        assert!(least > 60 && most < 200, "{least} to {most}");
+    }
+
+    #[test]
     fn a_covered_thumbnail_has_no_detail_and_keeps_its_light() {
         // Upright lines, black at the top half's right.
         let (width, height) = (96u32, 54u32);

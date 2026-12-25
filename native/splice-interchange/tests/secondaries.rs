@@ -67,19 +67,23 @@ fn a_hidden_part_that_comes_to_light_is_the_first_line_of_the_report() {
     let keys = json!({"secondary.1.mosaic": [{"time": 0, "value": 0}, {"time": 1, "value": 8}]});
     let keyed = json!({"secondaries": [{"id": 1, "name": "Face"}], "secondaryKeyframes": keys});
     assert!(first(json!({"color": keyed})).starts_with("WARNING"));
-    // On an adjustment clip, which no format takes.
-    let project = |adjustment: bool| {
+    // On an adjustment clip, Splice's and Premiere's (which no format takes).
+    let project = |generator: Value| {
         json!({"name": "a", "width": 1920, "height": 1080, "fps": 25,
             "media": [{"id": "a", "name": "a.mov", "src": "a.mov", "type": "video", "duration": 20},
-                {"id": "b", "name": "Adjustment", "src": "", "type": "video", "duration": 20, "adjustment": adjustment}],
+                {"id": "b", "name": "Adjustment", "src": "", "type": "video", "duration": 20, "adjustment": true,
+                    "nativeGenerator": generator}],
             "clips": [{"id": "c", "mediaId": "a", "type": "video", "track": 1, "start": 0, "duration": 4, "in": 0},
                 {"id": "d", "mediaId": "b", "type": "video", "track": 2, "start": 0, "duration": 4, "in": 0,
                     "color": {"secondaries": hidden("mosaic")}}]})
     };
     let roots = MediaRoots::default();
     let options = json!({"formats": ["fcpxml"], "unknownTimecode": "zero", "startTimecode": 0});
-    let made = api::export_timeline(&project(true), &options, &common::env(&roots)).unwrap();
-    assert!(made.report.starts_with("WARNING") && made.report.contains("Adjustment (V2"), "{}", made.report);
+    for generator in [Value::Null, json!({"kind": "adjustment"})] {
+        let made = api::export_timeline(&project(generator), &options, &common::env(&roots)).unwrap();
+        let first = made.report.lines().next().unwrap();
+        assert!(first.starts_with("WARNING") && first.contains("Adjustment (V2"), "{}", made.report);
+    }
     // Nothing is hidden: by a clip that is off, a correction that is off, or one that only colours.
     let title = "Splice timeline turnover report";
     assert!(first(json!({"color": {"secondaries": hidden("mosaic")}, "enabled": false})).starts_with(title));
