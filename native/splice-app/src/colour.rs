@@ -295,10 +295,11 @@ impl SpliceApp {
             {
                 self.colour.split = split.then_some(0.5);
             }
-            if let Some(s) = self.colour.split.as_mut() {
-                ui.add(egui::Slider::new(s, 0.0..=1.0).show_value(false));
-            }
         });
+        // (On a line of its own: a slider does not wrap, it would widen the panel past its edge.)
+        if let Some(s) = self.colour.split.as_mut() {
+            ui.add(egui::Slider::new(s, 0.0..=1.0).show_value(false));
+        }
         ui.separator();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             self.colour_order_ui(ui, &clip);

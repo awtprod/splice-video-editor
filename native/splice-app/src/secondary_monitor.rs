@@ -121,7 +121,8 @@ pub fn picked(q: Option<&Qualifier>, pick: Pick, rgb: [f64; 3]) -> Result<Qualif
     if m <= 0.0 {
         return Err("That colour is not selected.".into());
     }
-    // The end to move is the one that takes the least of its range away.
+    // The end to move is the one that takes the least of its range away. (A colour is first its
+    // hue: a face is told from a red ball by that, not by how bright the spot was.)
     let mut best: Option<(f64, usize, Range)> = None;
     for (i, v) in [hue, Some(sat), Some(luma)].into_iter().enumerate() {
         let round = i == 0;
@@ -138,7 +139,8 @@ pub fn picked(q: Option<&Qualifier>, pick: Pick, rgb: [f64; 3]) -> Result<Qualif
         let at =
             if round { (v - r.low + 180.0 - span / 2.0).rem_euclid(360.0) - 180.0 + span / 2.0 } else { v - r.low };
         for (cut, from_low) in [(at + soft, true), (span - at + soft, false)] {
-            if cut >= span || cut <= 0.0 || best.as_ref().is_some_and(|b| b.0 <= cut / span) {
+            let cost = cut / span / if round { 3.0 } else { 1.0 };
+            if cut >= span || cut <= 0.0 || best.as_ref().is_some_and(|b| b.0 <= cost) {
                 continue;
             }
             let wrap = |v: f64| tenth(if round { v.rem_euclid(360.0) } else { v });
@@ -148,7 +150,7 @@ pub fn picked(q: Option<&Qualifier>, pick: Pick, rgb: [f64; 3]) -> Result<Qualif
             } else {
                 r.high = wrap(r.high - cut);
             }
-            best = Some((cut / span, i, r));
+            best = Some((cost, i, r));
         }
     }
     let (_, i, r) = best.ok_or("That colour is in the middle of the selection: narrow a range by hand.")?;
@@ -353,6 +355,20 @@ mod tests {
         assert_eq!(picked(Some(&one), Pick::Remove, BLUE), Err("That colour is not selected.".into()));
         assert!(picked(None, Pick::Add, RED).unwrap_err().contains("pick one first"));
         assert!(picked(None, Pick::Remove, RED).unwrap_err().contains("pick one first"));
+    }
+
+    #[test]
+    fn a_face_is_taken_out_by_its_hue() {
+        let ball = [0.82, 0.2, 0.17];
+        let faces = [[0.88, 0.71, 0.59], [0.8, 0.6, 0.48], [0.73, 0.5, 0.39]];
+        let q = picked(Some(&picked(None, Pick::Set, ball).unwrap()), Pick::Add, faces[0]).unwrap();
+        // One click in its brightest part takes all of it, and leaves the ball.
+        let one = picked(Some(&q), Pick::Remove, faces[0]).unwrap();
+        assert_eq!((&one.saturation, &one.luma), (&q.saturation, &q.luma), "{one:?}");
+        assert_eq!(matte(&one, ball), 1.0);
+        for f in faces {
+            assert!(matte(&one, f) < 0.2, "{f:?}: {} of {one:?}", matte(&one, f));
+        }
     }
 
     #[test]

@@ -273,7 +273,9 @@ impl SpliceApp {
     /// The colour page's "Secondaries" group for `clip0` (as the project has it).
     pub(crate) fn secondaries_ui(&mut self, ui: &mut Ui, clip0: &Clip) {
         let clip = self.secondaries_clip(clip0);
-        self.secondaries.right = ui.max_rect().right();
+        // (What is seen of the panel: a row that is too wide for it must not widen these.)
+        let seen = ui.clip_rect().right();
+        self.secondaries.right = ui.max_rect().right().min(seen);
         let count = secondary::list(&clip).len();
         let title = if count == 0 { "Secondaries".into() } else { format!("Secondaries  ·  {count}") };
         let shown = egui::CollapsingHeader::new(title).id_salt("secondaries").default_open(true).show(ui, |ui| {

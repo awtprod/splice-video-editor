@@ -346,6 +346,17 @@ fn the_eyedropper_sees_what_the_ranges_are_compared_with() {
     c.secondaries.as_mut().unwrap()[1].qualifier = None;
     c.grade = Some(Grade { bypass: Some(true), ..Default::default() });
     h.state_mut().run(Command::SetColour(clip.clone(), Some(Box::new(c)))).unwrap();
+    settle(&mut h);
+    // Its slider does not push the controls out of the panel, however wide that is.
+    let mut ends = |width: f32, split| {
+        h.set_size(egui::vec2(width, 1000.0));
+        h.state_mut().colour.split = split;
+        (0..4).for_each(|_| h.step());
+        h.get_all_by_label("Second exposure").map(|n| n.rect().right()).collect::<Vec<_>>()
+    };
+    for width in (0..12).map(|i| 1200.0 + 50.0 * i as f32) {
+        assert_eq!(ends(width, Some(0.5)), ends(width, None), "in a window {width} wide");
+    }
     h.state_mut().colour.split = Some(0.5);
     settle(&mut h);
     assert!(h.state().program.aux_before.is_some(), "the split shows");

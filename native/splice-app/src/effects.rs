@@ -73,12 +73,9 @@ const SLIDER_MIN: f32 = 56.0;
 /// A label `width` points wide, left-aligned, cut short with an ellipsis if it is longer.
 fn fixed_label(ui: &mut Ui, width: f32, text: &str) {
     let (rect, _) = ui.allocate_exact_size(vec2(width, 18.0), Sense::hover());
-    ui.scope_builder(
-        egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)),
-        |ui| {
-            ui.add(egui::Label::new(text).truncate());
-        },
-    );
+    // (A child of its own: a scope would move the row's next place back to the text's end.)
+    let layout = egui::Layout::left_to_right(egui::Align::Center);
+    ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout)).add(egui::Label::new(text).truncate());
 }
 
 /// What [`labelled`] asks its row to add.
