@@ -79,6 +79,10 @@ pub struct Secondary {
     /// Selects everything but that.
     pub invert: bool,
     pub correction: Correction,
+    /// Hides what is selected ([`crate::finish`], after the whole colour): the side of a mosaic's
+    /// cells and a blur's standard deviation, fractions of the picture's height (0: not).
+    pub mosaic: f64,
+    pub blur: f64,
 }
 
 /// A layer's secondary corrections at one frame, in the order they are done.
@@ -91,6 +95,9 @@ pub struct Secondaries {
     /// Shows what this one of the list selects: the rest of the picture is drawn in low-contrast
     /// grey. The monitor's.
     pub view: Option<usize>,
+    /// Draws, instead of the picture, how much the corrections that hide something select: the
+    /// four from this fourth on, in red, green, blue and alpha.
+    pub mattes: Option<usize>,
 }
 
 fn within(d: f32, soft: f32) -> f32 {
@@ -168,6 +175,11 @@ impl Qualifier {
 }
 
 impl Secondary {
+    /// Whether what it selects is hidden.
+    pub fn hides(&self) -> bool {
+        self.mosaic > 0.0 || self.blur > 0.0
+    }
+
     /// How much of the pixel `rgb` at `u, v` (0..1 over the picture) is corrected, 0..1.
     pub fn matte(&self, rgb: [f32; 3], u: f64, v: f64, aspect: f64) -> f32 {
         let q = self.qualifier.as_ref().map_or(1.0, |q| q.matte(rgb));
@@ -261,6 +273,7 @@ impl Params {
         let windows = crate::fx::write_masks(&mut p.masks, &mut p.poly, list.iter().filter_map(|s| s.window.as_ref()));
         debug_assert_eq!(windows, list.iter().filter(|s| s.window.is_some()).count());
         let mut window = 0.0;
+        let (mattes, mut hiding) = (s.mattes, 0);
         for (s, o) in list.iter().zip(p.items.as_chunks_mut::<ITEM>().0) {
             let range = |r: Option<&Range>| r.map_or([0.0; 4], |r| [r.low, r.high, r.soft, 1.0]);
             let q = s.qualifier.as_ref();
@@ -283,7 +296,10 @@ impl Params {
                 | u8::from(*c != Correction::NEUTRAL) << 3;
             o[4] = [c.gains[0], c.gains[1], c.gains[2], f32::from(stages)];
             let [slope, offset] = c.contrast.unwrap_or([1.0, 0.0]);
-            o[5] = [slope, offset, 0.0, 0.0];
+            // (Its place in a drawing of the selections that hide, from 1; 0: none.)
+            let place = mattes.filter(|_| s.hides()).and_then(|n| usize::checked_sub(hiding, 4 * n));
+            o[5] = [slope, offset, place.filter(|p| *p < 4).map_or(0.0, |p| p as f32 + 1.0), 0.0];
+            hiding += usize::from(s.hides());
             let row = |v: [f32; 3]| [v[0], v[1], v[2], 0.0];
             if let Some(m) = &c.matrix {
                 o[6..9].copy_from_slice(&m.map(row));
@@ -305,8 +321,9 @@ impl Params {
 /// The WGSL: `secondaries(v)` on the signal at the picture position in `sec_uv` (set it first),
 /// and `sec_show(v)`, the view of a selection over the finished colour. `sec_left` is then how much
 /// of the pixel no correction selects: 1 where it is as it was. `shapes`: the shader has
-/// the mask functions of [`crate::fx`] already.
-pub(crate) fn wgsl(shapes: bool) -> String {
+/// the mask functions of [`crate::fx`] already. `mattes`: `sec_hidden` is then what the hiding
+/// corrections select ([`Secondaries::mattes`]); no other shader has any of that.
+pub(crate) fn wgsl(shapes: bool, mattes: bool) -> String {
     let mut s = String::new();
     s.push_str(&format!(
         r#"
@@ -326,9 +343,18 @@ var<private> sec_left: f32 = 1.0;
         MAX_MASKS * MAX_POLYGON_POINTS / 2,
     ));
     s.push_str(&crate::fx::mask_fns("sec", !shapes));
-    s.push_str(SECONDARY_FNS);
+    if mattes {
+        s.push_str("var<private> sec_hidden: vec4<f32>;\n");
+    }
+    s.push_str(&SECONDARY_FNS.replace("        HIDDEN\n", if mattes { HIDDEN } else { "" }));
     s
 }
+
+/// Between two keyframes the grade is made twice: what either selects. (Not `sec_hidden[n] = …`:
+/// Direct3D's compiler refuses to write, in a loop, to a part of a vector chosen while it runs.)
+const HIDDEN: &str = r#"        let hidden = vec4<f32>(sec.items[o + 5].z) == vec4<f32>(1.0, 2.0, 3.0, 4.0);
+        sec_hidden = max(sec_hidden, select(vec4<f32>(0.0), vec4<f32>(m), hidden));
+"#;
 
 const SECONDARY_FNS: &str = r#"
 fn sec_within(d: f32, soft: f32) -> f32 {
@@ -417,6 +443,7 @@ fn secondaries(rgb: vec3<f32>) -> vec3<f32> {
         let o = 13 * i;
         let m = sec_matte(o, v);
         if (i == shown) { sec_shown = m; }
+        HIDDEN
         let stages = u32(sec.items[o + 4].w);
         if (m > 0.0 && stages != 0u) {
             v = v + (sec_correct(o, stages, v) - v) * m;

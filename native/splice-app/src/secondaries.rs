@@ -43,6 +43,8 @@ pub struct SecondariesPanel {
     name: Option<(ClipId, u8, String)>,
     /// The panel's right edge (rows are laid out to it, and never move it).
     right: f32,
+    /// The open correction is new: its controls are scrolled to when they are first drawn.
+    reveal: bool,
     /// What `show` and `picking` were chosen for.
     pub(crate) held: Option<(ClipId, u8)>,
     /// The list is unfolded (the window's handles show only then).
@@ -302,6 +304,11 @@ impl SpliceApp {
                 self.secondary_row(ui, &clip, s, n, list.len());
             }
             if let Some(s) = self.open_secondary(&clip).and_then(|id| secondary::find(&clip, id)).cloned() {
+                if std::mem::take(&mut self.secondaries.reveal) {
+                    // (Only as far as it takes to see the first of them: the list stays in sight.)
+                    let first = egui::vec2(1.0, (ui.clip_rect().height() * 0.6).min(200.0));
+                    ui.scroll_to_rect(egui::Rect::from_min_size(ui.cursor().min, first), None);
+                }
                 ui.separator();
                 ui.push_id(("secondary", s.id), |ui| self.secondary_controls(ui, clip0, &clip, &s));
             }
@@ -338,6 +345,7 @@ impl SpliceApp {
         match add(c) {
             Ok(id) => {
                 self.secondaries.open = Some(id);
+                self.secondaries.reveal = true;
                 self.secondaries_change(c, true);
             }
             Err(why) => self.notify_error(why),
@@ -444,28 +452,39 @@ impl SpliceApp {
         });
         self.qualifier_ui(ui, clip, s, &name);
         self.window_ui(ui, clip0, clip, s, &name);
+        if let Some(c) = Self::hide_ui(ui, clip, s, &name) {
+            self.secondaries_change(&c, true);
+        }
+        for field in ["mosaic", "blur"] {
+            if let Some(p) = grade::secondary_prop(s.id, field) {
+                self.secondary_value(ui, clip0, clip, p, (p.min, p.max), &name);
+            }
+        }
+        Self::hide_notes(ui, clip, s);
+        // (What hides the selection has a reset of its own: a colour put back must not uncover it.)
+        let colour = |f: &str| !f.starts_with("window.") && !crate::finish_ui::hides(f);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Correction").strong());
-            let keyed =
-                clip.keyframes.iter().flatten().any(|(n, _)| {
-                    secondary::parse_key(n).is_some_and(|(id, f)| id == s.id && !f.starts_with("window."))
-                });
-            let r = ui.add_enabled(s.correction.is_some() || keyed, egui::Button::new("Reset").small());
+            let own = |n: &str| secondary::parse_key(n).is_some_and(|(id, f)| id == s.id && colour(f));
+            let keyed = clip.keyframes.iter().flatten().any(|(n, _)| own(n));
+            let hidden = s.correction.as_ref().and_then(|c| {
+                let c = Correction { mosaic: c.mosaic, blur: c.blur, ..Default::default() };
+                (c != Correction::default()).then_some(c)
+            });
+            let r = ui.add_enabled(s.correction != hidden || keyed, egui::Button::new("Reset").small());
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Reset {name}'s correction")));
             if r.on_hover_text("Every value of the correction as it was; the selection stays").clicked() {
                 let mut c = clip.clone();
                 if let Some(s) = secondary::find_mut(&mut c, s.id) {
-                    s.correction = None;
+                    s.correction = hidden;
                 }
                 if let Some(k) = c.keyframes.as_mut() {
-                    k.retain(|n, _| {
-                        !secondary::parse_key(n).is_some_and(|(id, f)| id == s.id && !f.starts_with("window."))
-                    });
+                    k.retain(|n, _| !own(n));
                 }
                 self.secondaries_change(&c, true);
             }
         });
-        for (field, ..) in secondary::FIELDS.iter().filter(|f| !f.0.starts_with("window.")) {
+        for (field, ..) in secondary::FIELDS.iter().filter(|f| colour(f.0)) {
             if let Some(p) = grade::secondary_prop(s.id, field) {
                 self.secondary_value(ui, clip0, clip, p, (p.min, p.max), &name);
             }

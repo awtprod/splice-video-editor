@@ -19,6 +19,7 @@ pub mod clips;
 pub mod edit;
 pub mod editorial;
 pub mod error;
+pub mod finish;
 pub mod ids;
 pub mod input_color;
 pub mod js;

@@ -65,6 +65,11 @@ pub fn property_name(key: &str) -> String {
     {
         return format!("Mask {} {field}", n + 1);
     }
+    if key.starts_with(splice_model::finish::PREFIX)
+        && let Some(p) = crate::grade::prop_named(key)
+    {
+        return p.label.to_string();
+    }
     key.to_string()
 }
 

@@ -26,7 +26,7 @@ pub struct Attributes {
     pub motion: bool,
     /// Opacity.
     pub opacity: bool,
-    /// Crop, masks, chroma key and blend mode. (Not stabilisation: it is measured on one shot.)
+    /// Crop, masks, chroma key, blend mode, blur, sharpening and grain. (Not stabilisation: it is measured on one shot.)
     pub effects: bool,
     /// The grade and look.
     pub colour: bool,
@@ -51,7 +51,10 @@ impl Attributes {
             "opacity" => self.opacity,
             "volume" | "pan" => self.sound,
             n if PRIMARY_COLOR_KEYS.contains(&n) || n.starts_with(crate::secondary::PREFIX) => self.colour,
-            n => self.effects && (n.starts_with("crop.") || n.starts_with("mask.")),
+            n => {
+                self.effects
+                    && (n.starts_with("crop.") || n.starts_with("mask.") || n.starts_with(crate::finish::PREFIX))
+            }
         }
     }
 }
@@ -137,6 +140,7 @@ pub fn paste_attributes(p: &ValidProject, set: &ClipSet, to: &[ClipId], what: At
                     ..mine
                 };
                 c.effects = (fx != Effects::default()).then_some(fx);
+                c.finish = f.finish.clone();
             }
         }
         if let Some(f) = from_sound {

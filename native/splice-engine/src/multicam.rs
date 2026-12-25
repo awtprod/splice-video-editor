@@ -156,6 +156,7 @@ impl Engine {
                         // The viewer shows the angles' own pictures (no masks, key or
                         // stabilisation of the multicam clip).
                         fx: None,
+                        finish: None,
                     };
                     let before = frame_report.sources.len();
                     let p = self.picture_for(gpu, seq, &frame_plan, &layer, &mut frame_report)?;

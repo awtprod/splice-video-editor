@@ -551,6 +551,9 @@ pub fn check_clip(clip: &Value, taken: bool, has_media: &dyn Fn(&str) -> bool, m
         let item = media_id.and_then(media);
         features::validate_effects_source(clip, item.as_deref()).map_err(wrap(Code::UnsupportedEffect))?;
     }
+    if let Some(finish) = get(clip, "finish") {
+        crate::finish::validate(finish).map_err(wrap(Code::InvalidEffects))?;
+    }
     let color = get(clip, "color");
     let grade = color.and_then(|c| get(c, "grade"));
     if grade.is_some() {

@@ -273,6 +273,8 @@ pub fn marker_color(value: &Value) -> String {
 /// What the formats could not represent, each entry naming the clip.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Report {
+    /// The clips whose hidden parts (a face, a number plate) show in the exported timelines.
+    pub uncovered: Vec<String>,
     /// Lost in every format.
     pub general: Vec<String>,
     /// Lost in one format (`FCPXML`, `EDL`, `OTIO`, `XML`, `AAF`), in the order first written.
@@ -308,9 +310,16 @@ impl Report {
         self.by_format.iter().find(|(f, _)| f == fmt).map(|(_, v)| v.as_slice()).unwrap_or(&[])
     }
 
+    /// The warning that stands above everything else (`None`: nothing hidden comes to light).
+    pub fn warning(&self) -> Option<String> {
+        splice_model::secondary::uncovered(&self.uncovered)
+    }
+
     /// Entries in total.
     pub fn count(&self) -> usize {
-        self.general.len() + self.by_format.iter().map(|(_, v)| v.len()).sum::<usize>()
+        usize::from(!self.uncovered.is_empty())
+            + self.general.len()
+            + self.by_format.iter().map(|(_, v)| v.len()).sum::<usize>()
     }
 }
 
@@ -955,6 +964,17 @@ fn signed_g(x: f64) -> String {
     if text.starts_with('-') || x.is_nan() { text } else { format!("+{text}") }
 }
 
+/// Notes a clip's blur, sharpening and grain, and the parts of the picture it hides.
+fn note_finish(cut: &mut Cut, clip: &Value, label: &str) {
+    if let Some(note) = splice_model::finish::not_carried(clip) {
+        cut.report.note(format!("{label}: {note}"));
+    }
+    let shows = !py::is_false(get(clip, "enabled")) && !py::is_true(get(clip, "disabled"));
+    if shows && !splice_model::secondary::hiding(get(clip, "color")).is_empty() {
+        cut.report.uncovered.push(label.to_string());
+    }
+}
+
 /// A subclip's root media id, its offset into it and its own name.
 type Subclip = (String, f64, Option<String>);
 /// Spans already placed on each `(side, track)`.
@@ -1032,6 +1052,7 @@ fn event_of(
             return Ok(None);
         }
         if source.adjustment {
+            note_finish(cut, clip, &label);
             report_note(
                 cut,
                 format!(
@@ -1274,6 +1295,7 @@ fn event_of(
     if let Some(note) = splice_model::secondary::not_carried(color) {
         cut.report.note(format!("{label}: {note}"));
     }
+    note_finish(cut, clip, &label);
     if py::truthy(get(grade, "bypass")) {
         cut.report.note(format!(
             "{label}: its grade is bypassed in Splice; receiving apps get the ungraded clip and none of its grade."

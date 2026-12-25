@@ -61,7 +61,7 @@ fn gain(g: f32) -> Correction {
 }
 
 fn one(qualifier: Option<Qualifier>, window: Option<Mask>, correction: Correction) -> Secondary {
-    Secondary { qualifier, window, invert: false, correction }
+    Secondary { qualifier, window, invert: false, correction, mosaic: 0.0, blur: 0.0 }
 }
 
 /// Eight, of every kind.
@@ -133,7 +133,7 @@ fn ctx() -> Option<Ctx> {
 }
 
 fn colour(list: Vec<Secondary>, view: Option<usize>) -> LayerColour {
-    let secondaries = Some(Arc::new(Secondaries { list, open: false, view }));
+    let secondaries = Some(Arc::new(Secondaries { list, view, ..Default::default() }));
     LayerColour { chain: Arc::new(ColourChain { clamp: true, ..Default::default() }), mix: 0.0, secondaries }
 }
 
@@ -177,7 +177,7 @@ fn at(x: u32, y: u32) -> (f64, f64) {
 }
 
 fn expected(list: &[Secondary]) -> impl Fn(u32, u32) -> [f32; 3] {
-    let s = Secondaries { list: list.to_vec(), open: false, view: None };
+    let s = Secondaries { list: list.to_vec(), ..Default::default() };
     move |x, y| {
         let (u, v) = at(x, y);
         s.evaluate(rgb(x, y).map(|v| v as f32), u, v, ASPECT).map(|v| v.clamp(0.0, 1.0))

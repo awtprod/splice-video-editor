@@ -617,6 +617,37 @@ fn it_can_be_put_right_by_hand() {
     assert_eq!(turned(&p), 0.0);
 }
 
+/// What hides a thing goes with it, with the grade on and bypassed, on the monitor and in the export.
+#[test]
+fn a_tracked_cover_stays_on_the_thing_with_the_grade_bypassed() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("track-cover");
+    let path = |t: f64| [120.0 + 14.0 * t, 180.0, 1.0, 0.0];
+    let f = film(&dir, "clip.mp4", Moving { thing: &path, frames: 24, ..Default::default() }, &camera());
+    for bypass in [false, true] {
+        let color = json!({"exposure": 0.5, "grade": {"bypass": bypass},
+            "secondaries": [{"id": 4, "window": f.window(0), "correction": {"mosaic": 25}}]});
+        let mut p = f.project(0, json!({"effects": {}, "color": color}));
+        f.follow(&mut p, WINDOW, 0, Way::Forward).unwrap();
+        let mut bare = p.clone();
+        change(&mut bare, |c| c.color.as_mut().unwrap().secondaries.as_mut().unwrap()[0].enabled = Some(false));
+        let mut e = Engine::new(&gpu, EngineOptions::default());
+        for (frame, strict) in [(0, Strictness::Export), (20, Strictness::Export), (20, Strictness::Monitor)] {
+            let mut read = |p: &Project| {
+                let tex = e.render_frame(&gpu, p, frame, 640, 360, strict).unwrap().0;
+                splice_render::read_texture(&gpu, &tex).unwrap().2
+            };
+            let (covered, open) = (read(&p), read(&bare));
+            let differs = |i: &usize| (0..3).any(|c| (covered[4 * i + c] - open[4 * i + c]).abs() > 0.02);
+            let at: Vec<usize> = (0..640 * 360).filter(differs).collect();
+            let mean = |of: &dyn Fn(usize) -> usize| at.iter().map(|i| of(*i) as f64).sum::<f64>() / at.len() as f64;
+            let ([x, y, ..], got) = (f.at(frame as usize), [mean(&|i| i % 640), mean(&|i| i / 640)]);
+            let what = format!("bypass {bypass}, frame {frame}, {strict:?}: {got:?} covered, the thing at {x}, {y}");
+            assert!((got[0] - x).hypot(got[1] - y) < 5.0, "{what}");
+        }
+    }
+}
+
 /// A monitor that decodes a quarter of the picture draws a followed window where a whole one does,
 /// also on a stabilised clip (whose movement is then in the small picture's pixels).
 #[test]

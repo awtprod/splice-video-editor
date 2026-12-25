@@ -64,6 +64,11 @@ pub fn hdr_master_check(
         if active {
             return Err(format!("Adjustment clips are graded in Rec. 709 SDR. {SDR}"));
         }
+        if seq.clip(&l.clip).is_some_and(|c| crate::secondary::hides(c)) {
+            return Err(format!(
+                "An adjustment clip hides a part of the picture in Rec. 709 SDR only. Hide it on the clips themselves. {SDR}"
+            ));
+        }
         return Ok(());
     }
     let found = l.colour.as_ref().map(|c| c.clip.clone()).or_else(|| seq.clip(&l.clip).cloned());

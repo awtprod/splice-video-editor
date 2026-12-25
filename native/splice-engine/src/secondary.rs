@@ -18,6 +18,10 @@ pub struct SecondaryPlan {
     pub id: u8,
     /// Switched on.
     pub on: bool,
+    /// The grade is bypassed: of it only what it hides is drawn ([`LayerPlan::selecting`]).
+    ///
+    /// [`LayerPlan::selecting`]: crate::plan::LayerPlan
+    pub bypassed: bool,
     pub drawn: Secondary,
 }
 
@@ -25,11 +29,13 @@ fn bypassed(clip: &Clip) -> bool {
     clip.color.as_ref().is_none_or(|c| c.grade.as_ref().is_some_and(|g| g.bypass == Some(true)))
 }
 
-/// Whether one of a clip's secondaries corrects anything, at some time.
+/// Whether one of a clip's secondaries corrects the colour, at some time. (Not whether it hides
+/// something: [`hides`].)
 pub fn works(clip: &Clip) -> bool {
     let keyed = |id: u8| {
         clip.keyframes.iter().flatten().any(|(name, keys)| {
-            !keys.is_empty() && model::parse_key(name).is_some_and(|(i, f)| i == id && !f.starts_with("window."))
+            let corrects = |f: &str| !f.starts_with("window.") && f != "mosaic" && f != "blur";
+            !keys.is_empty() && model::parse_key(name).is_some_and(|(i, f)| i == id && corrects(f))
         })
     };
     !bypassed(clip)
@@ -39,13 +45,31 @@ pub fn works(clip: &Clip) -> bool {
         })
 }
 
+/// Whether one of a clip's secondaries hides a part of the picture, at some time; a bypassed
+/// grade's too.
+pub fn hides(clip: &Clip) -> bool {
+    let keyed = |id: u8, field: &str| {
+        let keys = clip.keyframes.as_ref().and_then(|k| k.get(&model::key(id, field)));
+        keys.filter(|k| !k.is_empty()).map(|k| k.iter().any(|k| k.value > 0.0))
+    };
+    model::list(clip).iter().any(|s| {
+        let hides = |f: &str| keyed(s.id, f).unwrap_or_else(|| s.value(f).is_some_and(|v| v > 0.0));
+        s.is_on() && (hides("mosaic") || hides("blur"))
+    })
+}
+
 /// A clip's secondaries at clip-local `local` seconds, the switched-off and the neutral too (the
-/// monitor may show what they select). A bypassed grade has none.
+/// monitor may show what they select). A bypassed grade has them while it hides something: a face
+/// is not hidden by the grade for its look.
+///
+/// **This is the one list of a layer's windows**, of what is corrected and of what is hidden, with
+/// the grade on or bypassed: what moves a window (a tracker) moves it here, once.
 pub fn at(clip: &Clip, local: f64) -> Vec<SecondaryPlan> {
-    if bypassed(clip) {
+    let list: Vec<_> = model::list(clip).iter().map(|s| evaluate(clip, s, local)).collect();
+    if bypassed(clip) && !list.iter().any(|s| s.on && s.drawn.hides()) {
         return Vec::new();
     }
-    model::list(clip).iter().map(|s| evaluate(clip, s, local)).collect()
+    list
 }
 
 /// A value of a clip's correction `id` with its keyframes.
@@ -74,6 +98,8 @@ fn evaluate(clip: &Clip, s: &model::Secondary, local: f64) -> SecondaryPlan {
         ("pivot", &mut c.pivot),
         ("saturation", &mut c.saturation),
         ("hue", &mut c.hue),
+        ("mosaic", &mut c.mosaic),
+        ("blur", &mut c.blur),
     ] {
         let (low, high, default) = model::field(name).expect("a field");
         *slot = Some(animate(name, slot.unwrap_or(default), (low, high)));
@@ -84,8 +110,10 @@ fn evaluate(clip: &Clip, s: &model::Secondary, local: f64) -> SecondaryPlan {
         window,
         invert: s.invert == Some(true),
         correction: correction(&c),
+        mosaic: c.mosaic.unwrap_or(0.0) / 100.0,
+        blur: c.blur.unwrap_or(0.0) / 100.0,
     };
-    SecondaryPlan { id: s.id, on: s.is_on(), drawn }
+    SecondaryPlan { id: s.id, on: s.is_on(), bypassed: bypassed(clip), drawn }
 }
 
 /// A colour range as it is drawn (`None`: it selects everything).
@@ -152,18 +180,20 @@ fn hue_matrix(degrees: f64, s: f64) -> [[f32; 3]; 3] {
     m
 }
 
-/// What a layer draws of its secondaries: those that correct something at this frame, and the one
-/// the monitor shows the selection of (`shown`, an id). `None`: nothing.
+/// What a layer draws of its secondaries: those that do something at this frame, and the one
+/// the monitor shows the selection of (`shown`, an id). `None`: nothing. (A bypassed grade's
+/// change no colour.)
 pub(crate) fn drawn(list: &[SecondaryPlan], shown: Option<u8>, open: bool) -> Option<Arc<Secondaries>> {
     let mut out = Secondaries { open, ..Default::default() };
-    for s in list {
+    for s in list.iter().filter(|s| !s.bypassed) {
         let show = shown == Some(s.id);
-        if !(show || s.on && s.drawn.correction != Correction::NEUTRAL) {
+        if !(show || s.on && (s.drawn.correction != Correction::NEUTRAL || s.drawn.hides())) {
             continue;
         }
         let mut one = s.drawn.clone();
         if !s.on {
             one.correction = Correction::NEUTRAL;
+            (one.mosaic, one.blur) = (0.0, 0.0);
         }
         if show {
             out.view = Some(out.list.len());

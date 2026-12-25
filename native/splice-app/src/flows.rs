@@ -268,6 +268,11 @@ impl SpliceApp {
                     ui.heading(&title);
                     egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                         for l in &lines {
+                            // (What comes to light in the other program: not a line among others.)
+                            if l.starts_with("WARNING") {
+                                ui.colored_label(crate::theme::WARN, RichText::new(crate::theme::shown(l)).strong());
+                                continue;
+                            }
                             ui.label(RichText::new(crate::theme::shown(l)).small());
                         }
                     });

@@ -260,25 +260,30 @@ pub fn read_texture(gpu: &Gpu, tex: &wgpu::Texture) -> Result<(u32, u32, Vec<f32
     Ok((w, h, out))
 }
 
-/// Validation and out-of-memory error scopes around a block of GPU calls, so their errors
-/// come back as `Err` instead of reaching the device's uncaptured-error handler.
+/// Error scopes of every kind around a block of GPU calls, so their errors come back as `Err`
+/// instead of reaching the device's uncaptured-error handler.
 pub(crate) struct Scopes {
     validation: wgpu::ErrorScopeGuard,
+    /// What a driver's shader compiler refuses, among others.
+    internal: wgpu::ErrorScopeGuard,
     oom: wgpu::ErrorScopeGuard,
 }
 
 impl Scopes {
     pub(crate) fn push(gpu: &Gpu) -> Scopes {
         let validation = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let internal = gpu.device.push_error_scope(wgpu::ErrorFilter::Internal);
         let oom = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        Scopes { validation, oom }
+        Scopes { validation, internal, oom }
     }
 
-    /// Pops both scopes (innermost first) and reports the first error caught.
+    /// Pops the scopes (innermost first) and reports one error: a cause before the validation
+    /// error that only follows from it (the use of a pipeline that could not be made).
     pub(crate) fn pop(self) -> Result<()> {
         let oom = pollster::block_on(self.oom.pop());
+        let internal = pollster::block_on(self.internal.pop());
         let validation = pollster::block_on(self.validation.pop());
-        match oom.or(validation) {
+        match oom.or(internal).or(validation) {
             Some(e) => Err(Error::Device(e.to_string())),
             None => Ok(()),
         }
