@@ -255,6 +255,24 @@ fn a_line_of_a_roll_is_read_from_the_side_of_its_first_letter() {
 }
 
 #[test]
+fn a_broken_caption_goes_on_from_the_side_it_began_at() {
+    let Some(mut s) = Stage::new() else { return };
+    s.engine.set_captions(true);
+    let mut shot = |text: &str| {
+        let p = json!({"name": "captions", "width": W, "height": H, "fps": 24, "media": [],
+            "clips": [{"id": "t", "mediaId": null, "type": "title", "track": 1, "start": 0, "duration": 4, "in": 0,
+                "title": ".", "titleStyle": {"fontSize": 2, "color": "#000000"}}],
+            "captions": [{"id": "c", "text": text, "start": 0, "duration": 1}],
+            "captionStyle": {"fontFamily": "Splice Test Arabic", "captionChars": 10}});
+        s.shot(&splice_model::migrate::open_any(&p.to_string()).unwrap().project, 0)
+    };
+    // The full stop is at the left end of the second line, as where a mark says it is read from
+    // the right.
+    let broken = shot("سلام سلام abc.");
+    assert!(broken.light() > 100.0 && broken.px == shot("سلام سلام\n\u{200f}abc.").px);
+}
+
+#[test]
 fn the_look_is_drawn() {
     let Some(mut s) = Stage::new() else { return };
     let plain = s.title("Hello", json!({}), json!({}));
@@ -305,6 +323,63 @@ fn the_look_is_drawn() {
     let lined = s.title("Hello", json!({"strokeWidth": 4, "strokeColor": "#00ff00", "shadow": false}), json!({}));
     let green = lined.all().filter(|(_, _, c)| c[1] > 0.9 && c[0] < 0.1).count();
     assert!(green > 300, "{green}");
+}
+
+#[test]
+fn a_line_has_its_own_size_and_weight_and_stands_under_the_one_before() {
+    let Some(mut s) = Stage::new() else { return };
+    let of = |s: &mut Stage, text: &str, lines: Value, more: Value| {
+        let mut style = json!({"fontSize": 20, "shadow": false, "lines": lines});
+        style.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        s.title(text, style, json!({}))
+    };
+    let height = |i: [u32; 4]| i[3] - i[1];
+    let (none, plain) = (json!({}), json!([{}]));
+    let whole = of(&mut s, "H", plain.clone(), none.clone());
+    let half = of(&mut s, "\nH", json!([{}, {"size": 50}]), none.clone());
+    assert!((f64::from(height(half.ink())) / f64::from(height(whole.ink())) - 0.5).abs() < 0.05);
+    // Two lines are each drawn as they are alone, whatever the other's size, a line apart by
+    // their own sizes: 36 px of 43.2 and 18 px of 21.6.
+    let both = of(&mut s, "H\nH", json!([{}, {"size": 50}]), none.clone());
+    let first = of(&mut s, "H\n", json!([{}, {"size": 50}]), none.clone());
+    assert_eq!(both.ink()[1], first.ink()[1]);
+    assert_eq!(both.ink()[3], half.ink()[3]);
+    let (a, b) = (first.ink(), half.ink());
+    let apart = f64::from(b[1] + b[3]) / 2.0 - f64::from(a[1] + a[3]) / 2.0;
+    assert!((apart - (43.2 + 21.6) / 2.0).abs() <= 1.5, "{apart}");
+    // Centred on the title's place as a whole.
+    let middle = f64::from(a[1] + a[3]) / 2.0 - 43.2 / 2.0 + (43.2 + 21.6) / 2.0;
+    assert!((middle - 90.0).abs() <= 1.5, "{middle}");
+    // The letters of a line do not move it.
+    let low = of(&mut s, "x\nx", plain.clone(), none.clone());
+    let high = of(&mut s, "xH\nx", plain.clone(), none.clone());
+    let deep = of(&mut s, "xg\nx", plain, none.clone());
+    assert_eq!(low.ink()[3], high.ink()[3]);
+    assert_eq!(low.ink()[3], deep.ink()[3]);
+    // Lines after the last entry are as it is.
+    let given = of(&mut s, "H\nH\nH", json!([{}, {"size": 50}, {"size": 50}]), none.clone());
+    let short = of(&mut s, "H\nH\nH", json!([{}, {"size": 50}]), none.clone());
+    assert_eq!(given.ink(), short.ink());
+    assert_ne!(given.ink(), of(&mut s, "H\nH\nH", json!([{}, {"size": 50}, {}]), none.clone()).ink());
+    // A weight of its own; the title's where it has none.
+    let family = json!({"fontFamily": "Splice Test Sans"});
+    let light = |s: &mut Stage, line: Value| of(s, "Hamburg", json!([line]), family.clone()).light();
+    let (regular, bold) = (light(&mut s, json!({})), light(&mut s, json!({"weight": 700})));
+    assert!(bold > regular * 1.15, "{regular} {bold}");
+    let shot = of(&mut s, "Ha\nHa", json!([{}, {"weight": 100}]), json!({"fontFamily": "IBM Plex Mono"}));
+    assert!(shot.notes.iter().any(|n| n.contains("has no Thin")), "a weight it lacks is said: {:?}", shot.notes);
+}
+
+#[test]
+fn the_box_goes_round_lines_of_every_size() {
+    let Some(mut s) = Stage::new() else { return };
+    let boxed = json!({"fontSize": 20, "shadow": false, "color": "#000000", "box": true, "boxColor": "#ffffff",
+        "boxOpacity": 100, "boxPadding": 2, "lines": [{}, {"size": 50}]});
+    let ink = |s: &mut Stage, text: &str| s.title(text, boxed.clone(), json!({})).ink();
+    // 43.2 + 21.6 of lines, 3.6 around them on each side.
+    let b = ink(&mut s, "Hg\nHg");
+    assert!((f64::from(b[3] - b[1] + 1) - 72.0).abs() <= 1.5, "{b:?}");
+    assert_eq!([b[1], b[3]], [ink(&mut s, "xx\nxx")[1], ink(&mut s, "xx\nxx")[3]], "whatever their letters");
 }
 
 #[test]

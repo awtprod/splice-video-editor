@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use harfrust::{BufferFlags, Direction, Feature, ShapeOptions, UnicodeBuffer};
@@ -32,6 +33,8 @@ pub(crate) struct Glyph {
     pub id: GlyphId,
     pub x: f64,
     pub y: f32,
+    /// It is drawn leaning, its font having no italics.
+    pub slanted: bool,
 }
 
 /// A line of glyphs, left to right.
@@ -61,6 +64,8 @@ pub struct Faults {
     pub heavy: bool,
     /// The computer's fonts were still being read.
     pub waiting: bool,
+    /// A caption is longer than is drawn.
+    pub cut: bool,
 }
 
 /// Shapes a title's lines in one family and its fallbacks.
@@ -85,13 +90,16 @@ pub(crate) struct Shaper {
     /// The side lines are read from: the left, as the reference reads every title, or (`None`)
     /// where a line's first letter says (Arabic and Hebrew from the right).
     pub base: Option<unicode_bidi::Level>,
+    /// Letters of a font that has no italics are slanted where they are to be italic.
+    slants: bool,
     pub faults: Faults,
 }
 
 /// A piece of a line in one font, script and direction: a range of the text.
 struct Piece {
-    range: std::ops::Range<usize>,
+    range: Range<usize>,
     font: Arc<LoadedFont>,
+    slanted: bool,
     script: Script,
 }
 
@@ -124,8 +132,16 @@ impl Shaper {
             held: Vec::new(),
             most: MAX_GLYPHS,
             base: Some(unicode_bidi::Level::ltr()),
+            slants: false,
             faults,
         }
+    }
+
+    /// For captions: lines are read from the side of their first letter, and what is italic is
+    /// slanted where its font has no italics.
+    pub fn for_captions(&mut self) {
+        (self.base, self.slants) = (None, true);
+        self.faults.style = self.faults.style.filter(|got| got.weight != self.want.weight || !self.want.italic);
     }
 
     /// The lines that follow are in the family's face at `want`.
@@ -137,7 +153,8 @@ impl Shaper {
             Some(i) => i,
             None => {
                 let pick = self.library.pick(&self.family, want);
-                if pick.family && pick.style != want {
+                let slanted = FaceStyle { italic: pick.style.italic || (want.italic && self.slants), ..pick.style };
+                if pick.family && slanted != want {
                     self.faults.line_style.get_or_insert((want, pick.style));
                 }
                 // (A family that could not be read has said so, and is drawn in the first face.)
@@ -217,15 +234,25 @@ impl Shaper {
 
     /// The glyphs of one line of text.
     pub fn line(&mut self, text: &str) -> Line {
-        let text = &*within_letters(text);
+        let (text, face) = (&*within_letters(text), self.want);
+        self.part(text, 0..text.len(), &|_| face)
+    }
+
+    /// The glyphs of a part of a line of text, which is read from the same side as the whole.
+    /// `face` is the one of the character at a place in `text`.
+    pub fn part(&mut self, text: &str, part: Range<usize>, face: &dyn Fn(usize) -> FaceStyle) -> Line {
         let mut line = Line::default();
         let info = unicode_bidi::BidiInfo::new(text, self.base);
         let mut buffer = UnicodeBuffer::new();
         for para in &info.paragraphs {
-            let (levels, runs) = info.visual_runs(para, para.range.clone());
+            let within = para.range.start.max(part.start)..para.range.end.min(part.end);
+            if within.is_empty() {
+                continue;
+            }
+            let (levels, runs) = info.visual_runs(para, within);
             for run in runs {
                 let rtl = levels.get(run.start).is_some_and(|l| l.is_rtl());
-                let mut pieces = self.pieces(text, run);
+                let mut pieces = self.pieces(text, run, face);
                 if rtl {
                     pieces.reverse();
                 }
@@ -239,15 +266,21 @@ impl Shaper {
     }
 
     /// Splits a run of one direction where the font or the script changes.
-    fn pieces(&mut self, text: &str, run: std::ops::Range<usize>) -> Vec<Piece> {
+    fn pieces(&mut self, text: &str, run: Range<usize>, face: &dyn Fn(usize) -> FaceStyle) -> Vec<Piece> {
         let mut out: Vec<Piece> = Vec::new();
         for (at, cluster) in text[run.clone()].grapheme_indices(true) {
             let start = run.start + at;
+            self.face(face(start));
             let font = self.font_for(cluster, out.last().map(|p| &p.font));
+            let slanted = self.slants && self.want.italic && !font.italic && !font.colour;
             let real = |s: &Script| !matches!(s, Script::Common | Script::Inherited | Script::Unknown);
             let script = cluster.chars().map(|c| c.script()).find(real);
             match out.last_mut() {
-                Some(p) if Arc::ptr_eq(&p.font, &font) && script.is_none_or(|s| !real(&p.script) || s == p.script) => {
+                Some(p)
+                    if Arc::ptr_eq(&p.font, &font)
+                        && p.slanted == slanted
+                        && script.is_none_or(|s| !real(&p.script) || s == p.script) =>
+                {
                     p.range.end = start + cluster.len();
                     if let Some(s) = script {
                         p.script = s;
@@ -256,6 +289,7 @@ impl Shaper {
                 _ => out.push(Piece {
                     range: start..start + cluster.len(),
                     font,
+                    slanted,
                     script: script.unwrap_or(Script::Common),
                 }),
             }
@@ -304,6 +338,7 @@ impl Shaper {
                     id: GlyphId::new(info.glyph_id),
                     x: line.advance + f64::from(place.x_offset) / f64::from(em),
                     y: place.y_offset as f32 / em,
+                    slanted: p.slanted,
                 });
             }
             line.advance += f64::from(place.x_advance) / f64::from(em);
@@ -317,9 +352,9 @@ impl Shaper {
 }
 
 /// `text` without what is past the [`MAX_LETTER`] characters of a letter.
-fn within_letters(text: &str) -> Cow<'_, str> {
+pub(crate) fn within_letters(text: &str) -> Cow<'_, str> {
     let long = |g: &str| g.len() > MAX_LETTER && g.chars().nth(MAX_LETTER).is_some();
-    if !text.graphemes(true).any(long) {
+    if text.is_ascii() || !text.graphemes(true).any(long) {
         return text.into();
     }
     text.graphemes(true).flat_map(|g| g.chars().take(MAX_LETTER)).collect::<String>().into()
@@ -458,6 +493,37 @@ mod tests {
         assert!(at("سلام.", Some(unicode_bidi::Level::ltr())) > 0, "as the reference has it");
         assert!(at("abc سلام.", None) > 0, "a line that begins with Latin letters");
         assert_eq!(at("(1) سلام.", None), 0, "figures and brackets do not decide it");
+    }
+
+    #[test]
+    fn a_part_of_a_line_is_read_from_the_side_of_the_whole() {
+        let family = "Splice Test Arabic";
+        let text = "سلام abc.";
+        let mut s = shaper(family, 0.0, text);
+        s.for_captions();
+        let stop = ids(family, ".")[0];
+        let from = text.find("abc").unwrap();
+        let mut at = |text: &str, from: usize| {
+            let line = s.part(text, from..text.len(), &|_| FaceStyle::REGULAR);
+            line.glyphs.iter().position(|g| g.id.to_u32() == stop).unwrap()
+        };
+        assert_eq!((at(text, from), at("abc.", 0)), (0, 3), "a line that begins in Arabic goes on from the right");
+    }
+
+    #[test]
+    fn letters_lean_only_where_their_font_has_no_italics() {
+        let of = |family: &str, captions: bool| {
+            let mut s = shaper(family, 0.0, "ab");
+            if captions {
+                s.for_captions();
+            }
+            let line = s.part("ab", 0..2, &|at| FaceStyle { weight: 400, italic: at == 1 });
+            let lean: Vec<bool> = line.glyphs.iter().map(|g| g.slanted).collect();
+            (lean, s.faults.line_style.is_some())
+        };
+        assert_eq!(of("DM Sans", true), (vec![false, true], false));
+        assert_eq!(of("Splice Test Sans", true), (vec![false, false], false), "it has italics of its own");
+        assert_eq!(of("DM Sans", false), (vec![false, false], true), "a title says so instead");
     }
 
     #[test]

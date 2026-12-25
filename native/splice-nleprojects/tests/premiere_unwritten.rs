@@ -511,6 +511,13 @@ fn held_and_eased_keys_and_clip_names_are_refused() {
 }
 
 #[test]
+fn the_look_of_the_captions_is_refused_by_name() {
+    let mut p = original();
+    p["captionStyle"] = json!({"fontSize": 6});
+    refused(&p, "The look of the captions cannot");
+}
+
+#[test]
 fn a_new_premiere_project_refuses_what_it_would_drop_too() {
     // (No project of Premiere's to save back to: the command line's `premiere-save`.)
     let new = |extra: Value| {
@@ -528,6 +535,8 @@ fn a_new_premiere_project_refuses_what_it_would_drop_too() {
     let style = json!({"box": true, "boxRadius": 2, "letterSpacing": 10, "fontWeight": 700, "strokeWidth": 2});
     let lost = ": its title style (a weight, a letter spacing, a box, a corner radius) cannot";
     refused(&new(json!({"titleStyle": style})), lost);
-    let idle = json!({"box": false, "boxRadius": 2, "letterSpacing": 0, "fontWeight": 400, "shadow": true});
+    let lines = json!({"lines": [{"name": "Name"}, {"size": 65}]});
+    refused(&new(json!({"titleStyle": lines})), ": its title style (line sizes and weights) cannot");
+    let idle = json!({"lines": [{"name": "Name"}, {}], "box": false, "boxRadius": 2, "letterSpacing": 0, "fontWeight": 400, "shadow": true});
     save(&new(json!({"titleStyle": idle}))).expect("a plain title is written");
 }

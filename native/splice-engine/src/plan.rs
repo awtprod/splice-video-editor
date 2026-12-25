@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use splice_model::edit::curves::{self, Point};
-use splice_model::edit::titles::StyleOf;
+use splice_model::edit::titles::{LineStyle, StyleOf};
 use splice_model::schema::{Clip, ClipKind, Media, Transition};
 use splice_model::{ClipId, FrameRate, MediaId, Project, Time};
 
@@ -115,6 +115,31 @@ pub struct TitleLook {
     pub line_spacing: f64,
     pub shadow: Option<Shadow>,
     pub boxed: Option<Boxed>,
+    /// The lines' own sizes and weights; those after the last are as the last (empty: all are as
+    /// the title). They stand on their baselines, one under the other by their sizes.
+    pub lines: Vec<LineLook>,
+}
+
+/// A line's own size and weight.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LineLook {
+    /// Percent of the title's.
+    pub size: f64,
+    pub weight: u16,
+}
+
+/// Where a caption stands instead of at its style's anchor, and how long its lines are: broken
+/// between words ([`crate::captions`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CaptionPlace {
+    /// At the frame's top, not its bottom.
+    pub top: bool,
+    /// From that edge, percent of the frame's height.
+    pub margin: f64,
+    /// The most characters of a line (`None`: what there is room for).
+    pub chars: Option<usize>,
+    /// From which byte of the text on it is italic or bold.
+    pub marks: Vec<(usize, crate::caption_marks::Marks)>,
 }
 
 /// A title's shadow.
@@ -148,6 +173,7 @@ impl Default for TitleLook {
             letter_spacing: 0.0,
             line_spacing: 120.0,
             shadow: Some(shadow),
+            lines: Vec::new(),
             boxed: None,
         }
     }
@@ -165,6 +191,8 @@ pub struct TitlePlan {
     /// The picture is the whole frame, not just the text: a crop and masks are placed on the
     /// frame.
     pub framed: bool,
+    /// The text is a caption.
+    pub caption: Option<CaptionPlace>,
 }
 
 /// Which way a title's text goes past.
@@ -441,9 +469,13 @@ fn hex_color(text: Option<&str>, default: [u8; 3]) -> [u8; 3] {
 
 /// A title clip's style with the reference's defaults.
 pub fn title_style(clip: &Clip) -> TitleStyle {
-    let style = StyleOf::clip(clip);
+    style_of(StyleOf::clip(clip), clip.title.clone().unwrap_or_default())
+}
+
+/// A stored style for `text`.
+pub fn style_of(style: StyleOf<'_>, text: String) -> TitleStyle {
     TitleStyle {
-        text: clip.title.clone().unwrap_or_default(),
+        text,
         font: style.family().to_owned(),
         size: style.number("fontSize"),
         color: hex_color(Some(style.colour("color")), [255, 255, 255]),
@@ -461,9 +493,15 @@ pub fn title_style(clip: &Clip) -> TitleStyle {
 
 /// The rest of a title clip's look.
 pub fn title_look(clip: &Clip) -> TitleLook {
-    let style = StyleOf::clip(clip);
+    look_of(StyleOf::clip(clip))
+}
+
+/// The rest of a stored style's look.
+pub fn look_of(style: StyleOf<'_>) -> TitleLook {
+    let weight = style.number("fontWeight");
+    let line = |l: LineStyle| LineLook { size: l.size, weight: l.weight.unwrap_or(weight).round() as u16 };
     TitleLook {
-        weight: style.number("fontWeight").round() as u16,
+        weight: weight.round() as u16,
         italic: style.choice("fontStyle") == "italic",
         letter_spacing: style.number("letterSpacing"),
         line_spacing: style.number("lineSpacing"),
@@ -480,6 +518,7 @@ pub fn title_look(clip: &Clip) -> TitleLook {
             padding: style.number("boxPadding"),
             radius: style.number("boxRadius"),
         }),
+        lines: style.lines().into_iter().map(line).collect(),
     }
 }
 
@@ -506,7 +545,14 @@ pub fn title_roll(project: &Project, clip: &Clip) -> Option<RollPlan> {
     let rate = project.frame_rate;
     let frames = |seconds: f64| (seconds * rate.as_f64()).round() as i64;
     Some(RollPlan {
-        title: TitlePlan { style, look: title_look(clip), detail: title_detail(clip), framed: false },
+        title: TitlePlan {
+            style,
+            // (A roll's lines are its headings and the others.)
+            look: TitleLook { lines: Vec::new(), ..title_look(clip) },
+            detail: title_detail(clip),
+            framed: false,
+            caption: None,
+        },
         toward,
         starts_on: of.flag("motionStart"),
         ends_on: of.flag("motionEnd"),
@@ -770,7 +816,7 @@ pub fn plan_frame_in(
                         ));
                     }
                     let (look, detail) = (title_look(clip), title_detail(clip));
-                    Content::Title(Arc::new(TitlePlan { style, look, detail, framed }))
+                    Content::Title(Arc::new(TitlePlan { style, look, detail, framed, caption: None }))
                 }
             };
             ops.push(Op::Layer(LayerPlan {

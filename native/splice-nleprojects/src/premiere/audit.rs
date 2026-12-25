@@ -210,6 +210,7 @@ fn on_screen(key: &str) -> Option<&'static str> {
         "masterFx" => "Sound effects of the master",
         "trackCounts" => "The number of tracks",
         "marks" => "In and Out marks",
+        "captionStyle" => "The look of the captions",
         "bins" => "Changed bins",
         "fx" => "Sound effects",
         "keyframes" => "Automation",

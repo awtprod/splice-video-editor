@@ -61,6 +61,16 @@ impl SpliceApp {
         }
     }
 
+    /// Whether the captions are part of the picture.
+    pub fn export_captions_row(&self, ui: &mut Ui, s: &mut ExportSettings) {
+        ui.label("Captions");
+        let any = self.doc.project().captions.iter().flatten().next().is_some();
+        ui.add_enabled(any, egui::Checkbox::new(&mut s.burn_captions, "Burn captions in"))
+            .on_hover_text("Make them part of the picture, as the program monitor shows them")
+            .on_disabled_hover_text("This sequence has no captions.");
+        ui.end_row();
+    }
+
     /// The Preset row.
     pub fn export_preset_row(&self, ui: &mut Ui, s: &mut ExportSettings) {
         let project = self.doc.project();

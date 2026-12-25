@@ -169,6 +169,7 @@ pub struct Last {
     pub format: Option<String>,
     pub quality: VideoRate,
     pub sound_rate: u32,
+    pub burn_captions: bool,
 }
 
 impl Last {
@@ -178,11 +179,13 @@ impl Last {
             format: Some(s.preset.clone()),
             quality: s.quality,
             sound_rate: s.sound_rate,
+            burn_captions: s.burn_captions,
         }
     }
 
     /// Puts the last choice in new settings (what is no longer offered is left as it was).
     pub fn apply(&self, s: &mut ExportSettings, project: &ValidProject) {
+        s.burn_captions = self.burn_captions;
         if let Some(p) = PRESETS.iter().find(|p| Some(p.name) == self.preset.as_deref()) {
             return p.apply(s, project);
         }
