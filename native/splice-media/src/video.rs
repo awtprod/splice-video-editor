@@ -1134,7 +1134,8 @@ impl VideoDecoder {
     ///
     /// Decoding that began at the target's own keyframe, met an error or gave a picture before it, and
     /// came past it, is not tried from further back: the picture is damaged, and it would be from
-    /// anywhere.
+    /// anywhere. Without an error that only holds where pictures carry their own times: those that are
+    /// counted from the keyframe can come up short in an intact file, and are right from further back.
     fn seek_exact(&mut self, n: u64, extra: usize, stats: &mut SeekStats) -> Result<VideoFrame> {
         let target = *self.index.pts.get(n as usize).ok_or(Error::OutOfRange(n))?;
         let mut k = match self.index.numbering {
@@ -1200,7 +1201,7 @@ impl VideoDecoder {
                 before = true;
             }
             let began = self.began.is_some_and(|at| own.is_none_or(|own| at <= own));
-            if began && (before || errors > 0) {
+            if began && (errors > 0 || before && self.index.numbering == Numbering::Timestamps) {
                 return Err(Error::SeekFailed(n));
             }
             k = match k {
