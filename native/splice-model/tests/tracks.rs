@@ -8,7 +8,7 @@ use splice_model::edit::clipboard::copy_clips;
 use splice_model::edit::ops::{self, Ctx};
 use splice_model::migrate::{export_reference, open_any, open_native, save_native};
 use splice_model::schema::Clip;
-use splice_model::track::{MAX_RUNS, Run, Sample, Samples, Target, Track, drop_all};
+use splice_model::track::{MAX_RUNS, MAX_SAMPLES, Run, Sample, Samples, Target, Track, drop_all};
 use splice_model::{ClipId, Project, Time, ValidProject};
 
 const CTX: Ctx = Ctx { time: Time::ZERO, selected: None, linking: false, block: None };
@@ -132,6 +132,29 @@ fn damaged_ones_are_refused_with_the_reason() {
     let bad = text.replace(&path(&good), "!");
     assert_ne!(bad, text);
     assert!(open_native(&bad).is_err());
+}
+
+#[test]
+fn a_track_has_only_so_many_samples_in_all() {
+    let still = |from: i64, count: usize| {
+        let of = |i| Sample { time: from + 50 * i as i64, at: [0.5; 2], scale: 1.0, rotation: 0.0 };
+        Samples::new(&(0..count).map(of).collect::<Vec<_>>())
+    };
+    assert!(still(0, MAX_SAMPLES + 1).unwrap_err().contains("more than 648000 samples"));
+    let half = MAX_SAMPLES / 2;
+    let of = |second: usize| {
+        let runs = [(0, half), (90_000_000, second)];
+        let runs = runs.map(|(from, count)| Run { anchor: [0.5; 2], path: still(from, count).unwrap() });
+        open(&json!(Track {
+            file: "f".into(),
+            scale: None,
+            rotation: None,
+            runs: runs.into(),
+            extra: Default::default()
+        }))
+    };
+    assert!(of(half).is_ok());
+    assert!(of(half + 1).unwrap_err().contains("more than 648000 samples"));
 }
 
 #[test]

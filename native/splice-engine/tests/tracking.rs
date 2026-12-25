@@ -183,6 +183,7 @@ fn a_known_movement_is_followed() {
     let shaken = |t: f64| [220.0 + 3.0 * t + hand(t)[0], 180.0 + hand(t)[1], 1.0, 0.012 * (t * 0.7).sin()];
     let world = |t: f64| [3.0 * t + hand(t)[0], hand(t)[1]];
     let of = |thing| Moving { thing, ..Default::default() };
+    let squeezed = "-vf scale=480:360:flags=lanczos,setsar=4/3 -c:v ffv1 -pix_fmt yuv420p";
     all_hold(
         &dir,
         vec![
@@ -191,6 +192,8 @@ fn a_known_movement_is_followed() {
             ("away.mp4", of(&away), camera(), [0.4, 0.01, 0.006]),
             ("turn.mp4", of(&turn), camera(), [0.3, 0.008, 0.008]),
             ("hand.mp4", Moving { world: &world, ..of(&shaken) }, camera(), [0.3, 0.006, 0.01]),
+            // The same picture in pixels a third wider than high.
+            ("wide.mkv", of(&turn), squeezed.split(' ').collect(), [0.3, 0.008, 0.008]),
         ],
     );
 }
@@ -713,6 +716,9 @@ fn it_can_be_stopped_and_cancelled() {
     assert_eq!(until(0, Go::Stop), Err(track::CANCELLED.into()));
     assert_eq!(until(10, Go::Cancel), Err(track::CANCELLED.into()));
     assert_eq!(until(99, Go::Cancel), Ok(48));
+    let on = track::prepare(&p, "c", MASK, 20, Way::Forward, None).unwrap();
+    let cancel = &mut |done, _| if done >= 10 { Go::Cancel } else { Go::On };
+    assert_eq!(track::run(&on, &f.path, None, cancel).unwrap_err(), track::CANCELLED);
     // In the background.
     let wait = |t: &track::Tracking| loop {
         if let Some(r) = t.take() {

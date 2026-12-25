@@ -227,12 +227,18 @@ fn a_correction_s_window_follows_and_stays_the_user_s() {
     let media = film(&dir, "a.mp4", Moving { thing: &along, ..Default::default() });
     let Some((mut h, clip)) = opened(&dir, &media, along(10.0), Tab::Colour) else { return };
     go(&mut h, 10);
+    // Asked for before there is a track: no edit, and the track has it.
+    let none = depth(&h);
+    click(&mut h, "Correction 1 window follows size");
     let (steps, was) = (depth(&h), mask_of(&h, &clip, WINDOW));
+    assert_eq!(steps, none);
     track(&mut h, "Track Correction 1 window both ways from the playhead");
     // One step; the window's own values as they were; only this window.
     assert_eq!(depth(&h), steps + 1);
     let now = mask_of(&h, &clip, WINDOW);
     assert_eq!(Mask { track: None, ..now.clone() }, was);
+    let flags = now.track.as_ref().map(|t| (t.scale, t.rotation));
+    assert_eq!(flags, Some((Some(true), None)));
     assert_eq!(track_of(&h, &clip, MASK), None);
     assert!(says(&h, "Tracked Correction 1 window over 48 frames"));
     assert!(says(&h, "Tracked 01:00:00:00 – 01:00:01:23"));
