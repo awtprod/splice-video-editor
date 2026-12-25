@@ -594,7 +594,7 @@ impl SpliceApp {
                 ui.add(warn(
                     "The clip shows another file than the one it was tracked in, so it does not follow: track it again, or delete the track.",
                 ));
-            } else if (first..stop).contains(&frame) && !t.knows(time, before) {
+            } else if self.tracking.running.is_none() && (first..stop).contains(&frame) && !t.knows(time, before) {
                 ui.add(warn(
                     "Not tracked at this frame: it stands still here, or goes straight between two tracked parts.",
                 ));

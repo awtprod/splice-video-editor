@@ -44,7 +44,7 @@ const LEAST: usize = 4;
 /// The narrowest a picture is made, pixels.
 const NARROW: f64 = 960.0;
 /// The size of a region, the square root of its area in pixels, that the distances below are for.
-const SIZE: f64 = 160.0;
+const SIZE: f64 = 130.0;
 /// The share of the thing that must be seen to be sure; and to be still there in the last picture,
 /// to go on for a while without.
 const SURE: f64 = 0.45;
@@ -67,6 +67,10 @@ const N: usize = SIDE * SIDE;
 /// point's first picture.
 const ALIKE: f32 = 0.75;
 const AS_FIRST: f32 = 0.8;
+/// A patch with less contrast than this part of its picture's, or than a third of a step of 8 bits, is
+/// not it, however alike.
+const FADED: f32 = 20.0;
+const LITTLE: f32 = 0.33 / 255.0 * SIDE as f32;
 /// How far off the way there and back may end, pixels.
 const RETURN: f64 = 0.8;
 /// How far from the common movement a point may be, pixels: from one frame to the next; by its first
@@ -399,6 +403,10 @@ impl Patch {
             }
         }
         let (_, own, both) = read(p)?;
+        // (With so little left of it, what is there may be anything: what a codec leaves in black.)
+        if own < (self.contrast / FADED).max(LITTLE) {
+            return None;
+        }
         Some((p, both / (own * self.contrast).max(1e-9)))
     }
 }
@@ -1394,6 +1402,22 @@ mod tests {
 
     const W: usize = 480;
     const H: usize = 270;
+
+    #[test]
+    fn what_is_left_in_black_is_not_the_thing() {
+        let picture = |light: f64| {
+            let l = Luma::new(64, 64, |x, y| light * texture(x as f64, y as f64, 2.0));
+            Pyramid::of(&l, [0.0, 0.0, 64.0, 64.0]).levels.swap_remove(0)
+        };
+        let patch = Patch::of(&picture(1.0), [30.0, 30.0]).unwrap();
+        let there = |light: f64| patch.find(&picture(light), [31.0, 30.0], STRAIGHT, 0.01).map(|f| f.1 > 0.95);
+        assert_eq!(there(0.1), Some(true), "in a shadow it is");
+        assert_eq!(there(0.02), None, "it looks alike, but nothing is left of it");
+        // Something faint, of which half a step of 8 bits is left.
+        let faint = Patch::of(&picture(0.02), [30.0, 30.0]).unwrap();
+        assert!(faint.find(&picture(0.02), [31.0, 30.0], STRAIGHT, 0.01).is_some());
+        assert!(faint.find(&picture(0.002), [31.0, 30.0], STRAIGHT, 0.01).is_none());
+    }
 
     /// A disc of radius 60 with its own texture before another.
     struct Scene {
