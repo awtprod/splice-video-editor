@@ -840,3 +840,37 @@ fn a_seek_to_a_damaged_picture_does_not_go_back_to_the_beginning() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// FFmpeg has several lines to say about each damaged picture. They are not written, or a damaged
+/// clip fills the journal (and on Windows ends a program whose stderr is a pipe); they can be
+/// asked for. Looked at from outside, in another process of this program.
+#[test]
+fn a_damaged_clip_writes_nothing_to_stderr() {
+    const NAME: &str = "a_damaged_clip_writes_nothing_to_stderr";
+    if let Some(file) = std::env::var_os("SPLICE_TEST_PLAY") {
+        let mut d = VideoDecoder::open(file, &VideoOptions::default()).unwrap();
+        let mut lost = 0;
+        loop {
+            match d.next_frame() {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => lost += 1,
+            }
+        }
+        assert!(lost > 0);
+        return;
+    }
+    let dir = tm::scratch("quiet");
+    let Some(file) = damaged(&dir, "q.mp4", 100, 120) else { return };
+    let said = |level: Option<&str>| {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args([NAME, "--exact", "--nocapture"]).env("SPLICE_TEST_PLAY", &file).env_remove("SPLICE_FFMPEG_LOG");
+        let out = child.envs(level.map(|l| ("SPLICE_FFMPEG_LOG", l))).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{said}");
+        said
+    };
+    assert_eq!(said(None), "");
+    assert!(said(Some("error")).contains("h264"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

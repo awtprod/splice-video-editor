@@ -6,6 +6,7 @@ The Splice editor (phase 5a of [`docs/native/architecture.md`](../../docs/native
 cargo run --release -p splice-app -- [project.splice | reference.splice.json]
 SPLICE_GPU=software splice-app …            # lavapipe / WARP
 SPLICE_GPU_ADAPTER=Intel splice-app …       # pick an adapter by name
+SPLICE_FFMPEG_LOG=error splice-app …        # what FFmpeg says of a damaged file (nothing otherwise)
 splice-app --bench-timeline 10000 --bench-out t.json   # frame times, scripted session
 splice-app --screenshot out.png --screenshot-after 30 project.splice
 ```

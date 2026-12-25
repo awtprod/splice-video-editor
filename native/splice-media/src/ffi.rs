@@ -438,6 +438,7 @@ impl HwDevice {
     /// Opens a device of `api`. `device` is the API's device string (a DRM render node for VAAPI,
     /// an adapter index for D3D11VA), or `None` for the default.
     pub fn open(api: HwApi, device: Option<&str>) -> Result<HwDevice, String> {
+        crate::init();
         #[cfg(target_os = "linux")]
         if api == HwApi::Vaapi && !vaapi_libraries_present() {
             return Err("libva is not installed".into());
