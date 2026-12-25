@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use splice_media::{
-    ColorInfo, ColorOverride, DecoderPool, FrameCache, Pixel, PooledDecoder, SourceId, Time, VideoFrame,
+    ColorInfo, ColorOverride, Decoded, DecoderPool, FrameCache, FrameIndex, Pixel, PooledDecoder, SourceId, Time,
+    VideoFrame,
     frame::{Plane, layout_of},
 };
 use splice_model::Project;
@@ -46,6 +47,9 @@ pub struct FrameReport {
     pub dissolves: usize,
     /// Source frames by clip: (clip id, file, frame number).
     pub sources: Vec<(String, String, u64)>,
+    /// A playing source had a new picture due and did not have one yet: the frame shows the one
+    /// before again ([`crate::PlaybackSession::hold_late`]).
+    pub repeated: bool,
     pub notices: Vec<Notice>,
     pub timings: FrameTimings,
 }
@@ -69,9 +73,13 @@ pub struct Placement {
     pub ink: [f64; 4],
 }
 
-/// An open source: its decoder (from the pool) and the last frame it gave.
+/// An open source: its index, its decoder (from the pool; none while a playback session's
+/// worker decodes the file) and the last frame that gave.
 struct Source {
-    decoder: PooledDecoder,
+    decoder: Option<PooledDecoder>,
+    index: Arc<FrameIndex>,
+    rate: Option<splice_model::FrameRate>,
+    /// The cache key of its whole pictures ([`SourceId::reduced`] of it: smaller ones).
     id: SourceId,
     start_offset: Time,
     frames: u64,
@@ -90,6 +98,8 @@ struct Source {
 /// Sources kept open at once; the least recently used goes back to the decoder pool (whose own
 /// budget closes idle decoders).
 pub const MAX_OPEN_SOURCES: usize = 16;
+/// While playing, a file that did not open is tried again after this long.
+pub(crate) const REOPEN: std::time::Duration = std::time::Duration::from_secs(5);
 /// Output sizes whose working textures are kept (a monitor and an export, say).
 pub const MAX_TARGET_SIZES: usize = 2;
 /// Nested-sequence sizes whose working textures are kept (separate from the output's, so a
@@ -376,7 +386,9 @@ pub struct Engine {
     /// Frames supplied by a playback session's read-ahead (source path, frame number).
     /// Each frame carries the stamp of the file version it was decoded from; it is used only
     /// while the file still has that stamp.
-    pub(crate) prefetched: HashMap<(PathBuf, u64), (VideoFrame, Option<splice_raw::sequence::Stamp>)>,
+    pub(crate) prefetched: HashMap<(PathBuf, u64), (Decoded, Option<splice_raw::sequence::Stamp>)>,
+    /// Files that did not open: when, which version, and why.
+    pub(crate) unopened: HashMap<PathBuf, (Instant, Option<splice_raw::sequence::Stamp>, splice_media::Error)>,
     /// Files' stamps, taken once per engine frame (`frame`) and shared by everything that
     /// draws or decodes ahead in it.
     stamps: std::cell::RefCell<HashMap<PathBuf, (u64, Option<splice_raw::sequence::Stamp>)>>,
@@ -407,6 +419,11 @@ pub struct Engine {
     captions: bool,
     /// How strictly the frame being drawn is planned (the export waits for analyses).
     drawing: Strictness,
+    /// How many times the monitor's pictures are halved ([`Engine::set_reduce`]).
+    pub(crate) reduce: u8,
+    /// Some of `prefetched` stand in for frames that are late: what is drawn from them must not
+    /// be kept as the frame that was asked for.
+    pub(crate) standing_in: bool,
 }
 
 /// What a RAW source gives a layer.
@@ -448,6 +465,7 @@ impl Engine {
             uses: 0,
             warned: HashSet::new(),
             prefetched: HashMap::new(),
+            unopened: HashMap::new(),
             stamps: Default::default(),
             frame: std::cell::Cell::new(1),
             in_session: false,
@@ -463,6 +481,8 @@ impl Engine {
             selection_view: None,
             captions: false,
             drawing: Strictness::Monitor,
+            reduce: 0,
+            standing_in: false,
         }
         .with_stabilizer()
     }
@@ -500,6 +520,19 @@ impl Engine {
     /// its picture, on the monitor (`None`: off). Exports never draw it.
     pub fn set_matte_view(&mut self, clip: Option<splice_model::ClipId>) {
         self.matte_view = clip;
+    }
+
+    /// Draws the monitor ([`Engine::render`]) from pictures halved `times` times (1: half the
+    /// width and height, 2: a quarter), decoded so where that saves work, with nested sequences
+    /// drawn at the same fraction. Everything stays where it is; only the sharpness changes.
+    /// [`Strictness::Export`] frames (exports, stills) are always drawn from whole pictures.
+    pub fn set_reduce(&mut self, times: u8) {
+        self.reduce = times.min(splice_media::reduce::MAX_HALVINGS);
+    }
+
+    /// The halvings in force for a frame drawn as `strict`.
+    fn reduce_for(&self, strict: Strictness) -> u8 {
+        if strict == Strictness::Export { 0 } else { self.reduce }
     }
 
     /// Shows what one secondary correction of a clip selects (the rest of its picture grey), on
@@ -560,7 +593,7 @@ impl Engine {
 
     /// The colour a source's first picture carries (tags, and what was guessed), as decoded.
     pub fn source_colour(&mut self, path: &Path) -> Result<ColorInfo> {
-        let (frame, _, _) = self.source_frame(path, Time::ZERO, Pick::First)?;
+        let (frame, _, _) = self.source_frame(path, Time::ZERO, Pick::First, 0)?;
         Ok(frame.color)
     }
 
@@ -606,6 +639,7 @@ impl Engine {
         self.titles.kept.clear();
         self.titles.rolls.clear();
         self.prefetched.clear();
+        self.unopened.clear();
         self.chains.clear();
         self.compositor.release_colour();
         self.stab.clear();
@@ -648,6 +682,11 @@ impl Engine {
     /// The engine's working texture of a size.
     pub(crate) fn working_texture(&mut self, gpu: &Gpu, w: u32, h: u32) -> Result<wgpu::Texture> {
         Ok(self.scratch(gpu, w, h)?[0].clone())
+    }
+
+    /// The decoded pictures held (cached, and queued by playback) and the decoders open.
+    pub fn decoding_stats(&self) -> (splice_media::CacheStats, splice_media::PoolStats) {
+        (self.cache.stats(), self.pool.stats())
     }
 
     /// Nested-sequence frames found in the cache and drawn (diagnostics and tests).
@@ -867,18 +906,19 @@ impl Engine {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             key.hash(&mut h);
             stabilised_layers(plan, &mut |id| ready(id).hash(&mut h));
-            // What the monitor draws and the export does not: the matte and selection views,
-            // and a stabilised clip drawn as shot (with a notice) where the export refuses.
+            // What the monitor draws and the export does not: smaller pictures, the matte and
+            // selection views, and a stabilised clip drawn as shot (with a notice) where the
+            // export refuses.
             let monitor = self.drawing == Strictness::Monitor;
-            format!("{:?}|{:?}", self.drawing, monitor.then_some((&self.matte_view, &self.selection_view)))
-                .hash(&mut h);
+            let views = monitor.then_some((&self.matte_view, &self.selection_view));
+            format!("{:?}|{:?}|{views:?}", self.drawing, self.reduce_for(strict)).hash(&mut h);
             key = h.finish();
         }
         // The export checks every stabilisation it draws (the analysis may have gone or its file
         // changed since the nest frame was drawn): a stabilised nest is drawn again, not reused.
         let mut stabilised = false;
         stabilised_layers(plan, &mut |_| stabilised = true);
-        let cacheable = !(stabilised && self.drawing == Strictness::Export) && !unstamped.get();
+        let cacheable = !(stabilised && self.drawing == Strictness::Export) && !unstamped.get() && !self.standing_in;
         if let Some(hit) = if cacheable { self.nests.get(key) } else { None } {
             report.sources.extend(prefix(&hit.sources));
             // The draw's notices again, on the clip showing it now.
@@ -894,7 +934,9 @@ impl Engine {
             pictures.push(p);
         }
         let t = Instant::now();
-        let [work, spare] = scratch_in(&mut self.nest_scratch, MAX_NEST_SIZES, gpu, plan.width, plan.height)?;
+        let by = 1 << self.reduce_for(strict);
+        let (nw, nh) = (plan.width.div_ceil(by), plan.height.div_ceil(by));
+        let [work, spare] = scratch_in(&mut self.nest_scratch, MAX_NEST_SIZES, gpu, nw, nh)?;
         // The child's layers are drawn with the child's own clips (grades, LUTs, blend modes,
         // adjustment layers), exactly as at the top level.
         let result = self.draw(gpu, child, plan, &pictures, &work, spare, &mut sub)?;
@@ -903,7 +945,7 @@ impl Engine {
             BlendSpace::Signal => Encoding::Signal,
         };
         // In an HDR master the nest holds the programme's PQ or HLG signal in BT.2020.
-        let frame = Arc::new(match self.program {
+        let mut frame = match self.program {
             Some(p) => {
                 let transfer = match p.signal {
                     splice_render::SignalCurve::Hlg => splice_media::Transfer::Hlg,
@@ -912,7 +954,9 @@ impl Engine {
                 self.canvas.to_frame_in(gpu, &result, encoding, splice_media::Primaries::Bt2020, transfer)?
             }
             None => self.canvas.to_frame(gpu, &result, encoding)?,
-        });
+        };
+        frame.full = (plan.width, plan.height);
+        let frame = Arc::new(frame);
         sub.timings.composite_ms += t.elapsed().as_secs_f64() * 1e3;
         // What the nest's own drawing could not do (an offline file, a font) is reported on the
         // parent clip; what its plan could not draw is already in the parent plan's notices.
@@ -1076,7 +1120,9 @@ impl Engine {
             .collect();
         for ((l, p), layer) in pending.iter().zip(&layers) {
             let (fw, fh) = (f64::from(plan.width), f64::from(plan.height));
-            let (w, h) = (f64::from(layer.frame.width), f64::from(layer.frame.height));
+            // (The picture as it is in the file, whatever size it was decoded at.)
+            let picture = layer.frame.full;
+            let (w, h) = (f64::from(picture.0), f64::from(picture.1));
             let par = layer.frame.sample_aspect_ratio.map_or(1.0, |r| r.to_f64()).clamp(0.01, 100.0);
             let place = match p.title {
                 // A title's picture is the frame its text is laid out in, whatever was rasterised.
@@ -1095,8 +1141,8 @@ impl Engine {
                 },
                 None => Placement {
                     clip: l.clip.clone(),
-                    picture: (layer.frame.width, layer.frame.height),
-                    to_output: layer.transform,
+                    picture,
+                    to_output: from_full(layer.frame).then(layer.transform),
                     output: (ow, oh),
                     aspect: w * par / h.max(1.0),
                     ink: [0.0, 0.0, w, h],
@@ -1135,7 +1181,8 @@ impl Engine {
             }
             _ => {
                 let par = frame.sample_aspect_ratio.map_or(1.0, |r| r.to_f64()).clamp(0.01, 100.0);
-                layer_affine(frame.width, frame.height, par, w, h, &l.transform, ow, oh)
+                let (iw, ih) = frame.full;
+                to_full(frame).then(layer_affine(iw, ih, par, w, h, &l.transform, ow, oh))
             }
         };
         let mut layer = Layer::new(frame, transform);
@@ -1219,9 +1266,11 @@ impl Engine {
         if let Some(s) = &plan.stabilize
             && let (Some(n), Some(path)) = (p.number, p.path.as_deref())
         {
-            fx.stabilised = self
-                .stabilised(seq, l, s, (path, n), p.frame.width, p.frame.height, report)?
-                .map(|inner| splice_render::Stabilised { inner });
+            // Worked out on the whole picture, then moved to the samples there are.
+            let (w, h) = p.frame.full;
+            fx.stabilised = self.stabilised(seq, l, s, (path, n), w, h, report)?.map(|inner| {
+                splice_render::Stabilised { inner: to_full(&p.frame).then(inner).then(from_full(&p.frame)) }
+            });
         }
         Ok((!fx.is_empty()).then_some(fx))
     }
@@ -1602,7 +1651,7 @@ impl Engine {
                 }
             }
             let t1 = Instant::now();
-            let (frame, id, n) = self.source_frame(&path, time, pick)?;
+            let (frame, id, n) = self.source_frame(&path, time, pick, self.reduce_for(strict))?;
             report.timings.decode_ms += t1.elapsed().as_secs_f64() * 1e3;
             report.sources.push((layer.clip.to_string(), path.display().to_string(), n));
             // The media item's reading of what the stream leaves untagged. Decoding does not
@@ -1774,7 +1823,7 @@ impl Engine {
             self.gpu_frames.put((id, n), g.clone());
             return Ok(RawPicture::Drawn(Some(Picture::developed(g))));
         }
-        let step = if export { 1 } else { settings.debayer.scale() };
+        let step = if export { 1 } else { settings.debayer.scale().max(1 << self.reduce) };
         if format == splice_raw::RawFormat::ProresRaw {
             let id = raw::source_id(identity ^ 0x9e0, &settings, step);
             report.sources.push((layer.clip.to_string(), path.display().to_string(), n));
@@ -1864,7 +1913,7 @@ impl Engine {
                     let settings = crate::raw::settings_for(clip, m, format).ok();
                     let step = match (&settings, strict) {
                         (_, Strictness::Export) | (None, _) => 1,
-                        (Some(s), _) => s.debayer.scale(),
+                        (Some(s), _) => s.debayer.scale().max(1 << self.reduce),
                     };
                     let key = settings.map_or(0, |s| s.key());
                     out.push(identity ^ key.rotate_left(17) ^ (step as u64).rotate_left(41));
@@ -1903,6 +1952,11 @@ impl Engine {
             return Ok(Some(Some(proxy)));
         }
         Ok(Some(None))
+    }
+
+    /// Whether a media item is read as camera RAW.
+    pub(crate) fn is_raw(&mut self, m: &splice_model::schema::Media, path: &Path) -> bool {
+        self.raw.format(m, path).is_some()
     }
 
     /// Starts reading a RAW layer's frames ahead (playback); `None` for ordinary media.
@@ -1945,7 +1999,7 @@ impl Engine {
             _ => {
                 let t = time - src.start_offset;
                 let t = if pick == Pick::Before { t - plan::SAMPLE_TOLERANCE } else { t + plan::SAMPLE_TOLERANCE };
-                if t < Time::ZERO { 0 } else { src.decoder.index().frame_at_time(t) as u64 }
+                if t < Time::ZERO { 0 } else { src.index.frame_at_time(t) as u64 }
             }
         };
         Ok((src.id, n.min(src.frames.saturating_sub(1))))
@@ -1954,6 +2008,59 @@ impl Engine {
     /// Open sources and target sizes held (tests and diagnostics).
     pub fn held(&self) -> (usize, usize) {
         (self.sources.len(), self.scratch.len())
+    }
+
+    /// Whether `path` is open (its index read): [`Engine::locate`] answers without a demux pass.
+    pub(crate) fn is_open(&self, path: &Path) -> bool {
+        self.sources.contains_key(path)
+    }
+
+    /// The index of an open source, and its frames per second.
+    pub(crate) fn index_of(&self, path: &Path) -> Option<(Arc<FrameIndex>, Option<f64>)> {
+        self.sources.get(path).map(|s| (s.index.clone(), s.rate.map(|r| r.as_f64())))
+    }
+
+    /// Gives an open source's decoder back to the pool: a playback worker decodes the file now.
+    pub(crate) fn hand_over(&mut self, path: &Path) {
+        if let Some(s) = self.sources.get_mut(path) {
+            s.decoder = None;
+            s.last = None;
+        }
+    }
+
+    /// Drops every decoded frame of a source, whole and reduced.
+    fn forget_frames(&self, id: SourceId) {
+        for halvings in 0..=splice_media::reduce::MAX_HALVINGS {
+            self.cache.forget(SourceId::reduced(id, halvings));
+        }
+    }
+
+    /// Opens a decoder of `path` with `open`. While playing, a file that did not open is not tried
+    /// again for each picture (it may take a disk seconds to say so).
+    pub(crate) fn try_open(
+        &mut self,
+        path: &Path,
+        open: impl FnOnce(&mut Engine) -> splice_media::Result<PooledDecoder>,
+    ) -> Result<PooledDecoder> {
+        let stamp = self.stamp_of(path);
+        let failed = |e| EngineError::Media(path.display().to_string(), e);
+        if let Some((at, of, e)) = self.unopened.get(path)
+            && self.in_session
+            && *of == stamp
+            && at.elapsed() < REOPEN
+        {
+            return Err(failed(e.clone()));
+        }
+        match open(self) {
+            Ok(d) => {
+                self.unopened.remove(path);
+                Ok(d)
+            }
+            Err(e) => {
+                self.unopened.insert(path.to_path_buf(), (Instant::now(), stamp, e.clone()));
+                Err(failed(e))
+            }
+        }
     }
 
     fn open(&mut self, path: &Path) -> Result<&mut Source> {
@@ -1972,7 +2079,7 @@ impl Engine {
                 let id = src.id;
                 drop(self.sources.remove(path));
                 self.pool.forget(path);
-                self.cache.forget(id);
+                self.forget_frames(id);
                 self.prefetched.retain(|(p, _), _| p != path);
                 // Uploaded frames are keyed with each media item's colour reading: all go (a
                 // rare event; they are uploaded again as they are shown).
@@ -1989,14 +2096,27 @@ impl Engine {
                     None => break,
                 }
             }
-            let decoder = self.pool.checkout(path).map_err(|e| EngineError::Media(path.display().to_string(), e))?;
+            let reduce = self.reduce_for(self.drawing);
+            let decoder = self.try_open(path, |e| e.pool.checkout_at(path, reduce))?;
             let info = decoder.info();
             let start_offset = info.start_offset.to_time_nearest().unwrap_or(Time::ZERO);
             let frames = info.frame_count as u64;
-            let id = decoder.source_id().unwrap_or_else(|| SourceId::for_path(path).unwrap_or(SourceId(0)));
+            let id = decoder.whole_source_id().unwrap_or_else(|| SourceId::for_path(path).unwrap_or(SourceId(0)));
+            let (rate, index) = (info.model_frame_rate(), decoder.index().clone());
             self.sources.insert(
                 path.to_path_buf(),
-                Source { decoder, id, start_offset, frames, last: None, used: uses, stamp, checked: frame },
+                Source {
+                    decoder: Some(decoder),
+                    index,
+                    rate,
+                    id,
+                    start_offset,
+                    frames,
+                    last: None,
+                    used: uses,
+                    stamp,
+                    checked: frame,
+                },
             );
         }
         let src = self.sources.get_mut(path).expect("inserted");
@@ -2004,26 +2124,40 @@ impl Engine {
         Ok(src)
     }
 
-    /// Decodes (or finds) the frame of `path` shown at source `time`.
-    fn source_frame(&mut self, path: &Path, time: Time, pick: Pick) -> Result<(VideoFrame, SourceId, u64)> {
+    /// Decodes (or finds) the frame of `path` shown at source `time`, halved up to `reduce`
+    /// times: the frame, its cache key and its number (a playback session may have put another
+    /// frame in the place of one that is late).
+    fn source_frame(&mut self, path: &Path, time: Time, pick: Pick, reduce: u8) -> Result<(VideoFrame, SourceId, u64)> {
         let (id, n) = self.locate(path, time, pick)?;
-        if let Some((f, decoded)) = self.prefetched.remove(&(path.to_path_buf(), n))
+        let id = SourceId::reduced(id, reduce);
+        if let Some((f, decoded)) = self.prefetched.get(&(path.to_path_buf(), n)).cloned()
             && decoded.is_some()
             && decoded == self.stamp_of(path)
         {
+            let f = match f {
+                Decoded::Picture(f) => f,
+                Decoded::Lost(_, e) => return Err(EngineError::Media(path.display().to_string(), e)),
+            };
             self.cache.insert(id, &f);
+            let n = f.frame_number;
             return Ok((f, id, n));
         }
         if let Some(f) = self.cache.get(id, n) {
             return Ok((f, id, n));
         }
-        let cache = self.cache.clone();
+        let (cache, pool) = (self.cache.clone(), self.pool.clone());
         let src = self.open(path)?;
         let err = |e| EngineError::Media(path.display().to_string(), e);
+        if src.decoder.as_ref().is_none_or(|d| d.reduce() != reduce) {
+            // The old one back to the pool first: its threads make room.
+            (src.decoder, src.last) = (None, None);
+            src.decoder = Some(pool.checkout_at(path, reduce).map_err(err)?);
+        }
+        let decoder = src.decoder.as_mut().expect("checked out above");
         let frame = match src.last {
             Some(last) if n > last && n - last <= DECODE_AHEAD => {
                 let mut got = None;
-                while let Some(f) = src.decoder.next_frame().map_err(err)? {
+                while let Some(f) = decoder.next_frame().map_err(err)? {
                     src.last = Some(f.frame_number);
                     cache.insert(id, &f);
                     if f.frame_number >= n {
@@ -2034,14 +2168,14 @@ impl Engine {
                 match got {
                     Some(f) if f.frame_number == n => f,
                     _ => {
-                        let f = src.decoder.seek_frame(n).map_err(err)?;
+                        let f = decoder.seek_frame(n).map_err(err)?;
                         src.last = Some(n);
                         f
                     }
                 }
             }
             _ => {
-                let f = src.decoder.seek_frame(n).map_err(err)?;
+                let f = decoder.seek_frame(n).map_err(err)?;
                 src.last = Some(n);
                 f
             }
@@ -2053,13 +2187,25 @@ impl Engine {
     /// The decoded frame count and length of a source (for the export's handle checks).
     pub fn source_length(&mut self, path: &Path) -> Result<(u64, Time)> {
         let src = self.open(path)?;
-        let index = src.decoder.index().clone();
+        let index = src.index.clone();
         let last = index.pts.last().copied().unwrap_or(0);
         let end = index.time_of_model(last).unwrap_or_else(|e| e.nearest.unwrap_or(Time::ZERO));
-        let rate = src.decoder.info().model_frame_rate();
-        let one = rate.map(|r| r.frame()).unwrap_or(Time::ZERO);
+        let one = src.rate.map(|r| r.frame()).unwrap_or(Time::ZERO);
         Ok((src.frames, src.start_offset + end + one))
     }
+}
+
+/// From the samples of a frame to the pixels of the picture it shows, and back.
+fn to_full(frame: &GpuFrame) -> splice_render::Affine {
+    let (w, h) = frame.full;
+    if (w, h) == (frame.width, frame.height) {
+        return splice_render::Affine::IDENTITY;
+    }
+    splice_render::Affine::scale(f64::from(w) / f64::from(frame.width), f64::from(h) / f64::from(frame.height))
+}
+
+fn from_full(frame: &GpuFrame) -> splice_render::Affine {
+    to_full(frame).inverse().unwrap_or(splice_render::Affine::IDENTITY)
 }
 
 /// Every stabilised layer's analysis in a plan, nests inside included.

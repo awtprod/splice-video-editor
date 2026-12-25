@@ -273,6 +273,27 @@ pub fn numbered(path: &Path, spec: &Numbered) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Where the video packets of `file` are, and their lengths, in the order they are decoded.
+pub fn packets(file: &Path) -> Vec<std::ops::Range<usize>> {
+    let probe = ["-select_streams", "v:0", "-show_entries", "packet=pos,size", "-of", "json"];
+    let probe = ffprobe_json(&[&probe[..], &[&file.to_string_lossy()]].concat());
+    // One packet's lines: "size": "123", "pos": "456"
+    let field = |p: &str, name: &str| -> usize {
+        let at = p.split(&format!("\"{name}\": \"")).nth(1).unwrap_or_else(|| panic!("no {name}: {p}"));
+        at.split('"').next().unwrap().parse().unwrap()
+    };
+    let place = |p| field(p, "pos")..field(p, "pos") + field(p, "size");
+    probe.split('{').filter(|p| p.contains("\"pos\"")).map(place).collect()
+}
+
+/// `file` (its index at the front) with the bytes of some of its [`packets`] zeroed: their numbers
+/// differ from the pictures' by a few.
+pub fn zero_packets(file: &Path, to: &Path, damage: std::ops::Range<usize>) {
+    let mut bytes = std::fs::read(file).unwrap();
+    packets(file).drain(damage).for_each(|p| bytes[p].fill(0));
+    std::fs::write(to, bytes).unwrap();
+}
+
 /// Reads the frame number from a decoded frame, given its luma at (x, y) scaled to 8 bits.
 pub fn read_index(luma8: impl Fn(u32, u32) -> f64) -> u64 {
     let mut value = 0u64;

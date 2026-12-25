@@ -1278,7 +1278,8 @@ impl SpliceApp {
                         ui.label("Autosave every");
                         ui.add(egui::DragValue::new(&mut p.autosave_seconds).range(0..=3600).suffix(" s"));
                         ui.end_row();
-                        ui.label("Playback frame cache");
+                        ui.label("Playback frame cache")
+                            .on_hover_text("The most memory that pictures decoded for playback take.");
                         ui.add(egui::DragValue::new(&mut p.cache_mib).range(128..=16384).suffix(" MiB"));
                         ui.end_row();
                         ui.label("Sound");

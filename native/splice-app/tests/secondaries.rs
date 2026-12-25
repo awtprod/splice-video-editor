@@ -431,6 +431,9 @@ fn on(h: &mut App<'_>) {
     }
     let s = &h.state().secondaries;
     assert!(s.picking.is_some() && s.show);
+    // (It reads the whole picture, whatever a paused monitor is drawn at.)
+    h.state_mut().prefs.paused_resolution = splice_app::resolution::Resolution::Quarter;
+    assert_eq!(h.state().paused_resolution(), splice_app::resolution::Resolution::Full);
 }
 
 /// The eyedropper and "Show selection" are the correction's they were chosen for: each way to

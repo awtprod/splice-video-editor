@@ -39,6 +39,7 @@ use splice_render::{Encoding, ScopeData, ScopeSettings};
 
 use crate::monitor::{GpuContext, MonitorView};
 use crate::program::{Drawn, ProgramRenderer, RenderRequest};
+use crate::resolution::{Count, Resolution, drawn_size};
 
 /// The project's folder, shared with the engine's media resolver.
 pub type SharedBase = Arc<RwLock<Option<PathBuf>>>;
@@ -113,8 +114,14 @@ pub struct ExtraFrame {
 struct Key {
     time: Time,
     project: ValidProject,
+    /// The size it is composed at, the monitor's it was made for, and how many times the
+    /// pictures are halved ([`crate::resolution`]).
     size: (u32, u32),
+    view: (u32, u32),
+    halvings: u8,
     playing: Option<f64>,
+    /// Counts playbacks: what a frame drawn while playing belongs to.
+    run: u64,
     /// The document it was asked for ([`ProgramRenderer::reset`] starts a new one): a frame of
     /// an earlier document is never shown.
     epoch: u64,
@@ -130,7 +137,7 @@ impl Key {
             && self.epoch == other.epoch
             && self.redraws == other.redraws
             && ValidProject::ptr_eq(&self.project, &other.project)
-            && self.size == other.size
+            && (self.size, self.view, self.halvings) == (other.size, other.view, other.halvings)
             && self.playing.is_some() == other.playing.is_some()
             && self.aux.same(&other.aux)
     }
@@ -142,6 +149,8 @@ struct Done {
     texture: wgpu::Texture,
     report: Result<FrameReport, String>,
     ms: f64,
+    /// Playing: its sources were ahead, and drawing it took little of its time on screen.
+    room: bool,
     stats: Option<PlaybackStats>,
     scopes: Option<Arc<ScopeData>>,
     extra: Option<ExtraFrame>,
@@ -208,6 +217,10 @@ pub struct EngineRenderer {
     extra_error: Option<String>,
     /// The second picture on screen (its texture goes back to the pool when replaced).
     extra_shown: Option<wgpu::Texture>,
+    /// How much of the picture is drawn, playing and paused.
+    resolution: (Resolution, Resolution),
+    run: u64,
+    count: Count,
 }
 
 impl Drop for EngineRenderer {
@@ -248,6 +261,9 @@ impl EngineRenderer {
             grid: None,
             extra_error: None,
             extra_shown: None,
+            resolution: Default::default(),
+            run: 0,
+            count: Count::default(),
         }
     }
 
@@ -323,6 +339,11 @@ impl EngineRenderer {
             }
         }
         let Some(mut done) = newest else { return };
+        if let (Some(rate), Ok(r)) = (done.key.playing, &done.report)
+            && done.key.run == self.run
+        {
+            self.count.picture(Instant::now(), self.run, rate, r.frame, r.repeated, done.room);
+        }
         if let Some(x) = done.extra.take() {
             match extra_view {
                 Some(v) if x.error.is_none() => v.present_from(ctx, &x.texture, 0.0),
@@ -387,7 +408,7 @@ impl EngineRenderer {
         view: &mut MonitorView,
         extra: Option<&mut MonitorView>,
     ) -> Drawn {
-        let Some(size) = view.size() else { return Drawn::Waiting };
+        let Some(shown) = view.size() else { return Drawn::Waiting };
         if let Ok(mut b) = self.base.write()
             && b.as_deref() != req.base
         {
@@ -400,11 +421,21 @@ impl EngineRenderer {
             self.redraws += 1;
         }
         let playing = req.playing.filter(|r| *r != 0.0 && r.is_finite());
+        if playing.is_some() {
+            self.count.play(Instant::now(), self.run);
+        }
+        let halvings = match (playing.is_some(), self.resolution) {
+            (true, (Resolution::Automatic, _)) => self.count.automatic,
+            (true, (r, _)) | (false, (_, r)) => r.halvings(),
+        };
         let key = Key {
             time: req.time,
             project: req.project.clone(),
-            size,
+            size: drawn_size(shown, (req.project.width, req.project.height), halvings),
+            view: shown,
+            halvings,
             playing,
+            run: self.run,
             epoch: self.epoch,
             redraws: self.redraws,
             aux: self.aux.clone(),
@@ -417,7 +448,7 @@ impl EngineRenderer {
             // The frame asked for is on screen.
             Some(d) if d.key.same(&key) => drawn(d),
             // While playing the newest finished frame is the picture (the next is on its way).
-            Some(d) if playing.is_some() && d.key.size == size => drawn(d),
+            Some(d) if playing.is_some() && d.key.view == shown => drawn(d),
             // Still drawing: the previous picture stays.
             _ => Drawn::Waiting,
         }
@@ -555,11 +586,16 @@ fn render_thread(
         let started = Instant::now();
         let project: &splice_model::schema::Project = &key.project;
         engine.set_matte_view(key.aux.matte.clone());
+        engine.set_reduce(key.halvings);
         engine.set_selection_view(key.aux.selection.clone());
         engine.set_captions(true);
         let result = match key.playing {
             Some(rate) => {
-                let s = session.get_or_insert_with(|| PlaybackSession::new(SequenceId::Main, rate));
+                let s = session.get_or_insert_with(|| {
+                    let mut s = PlaybackSession::new(SequenceId::Main, rate);
+                    s.hold_late = true;
+                    s
+                });
                 s.set_rate(rate);
                 s.render(&mut engine, &gpu, project, key.time, &texture)
             }
@@ -602,7 +638,11 @@ fn render_thread(
                         engine.set_captions(false);
                         let opaque = !engine.transparent_background();
                         engine.set_transparent_background(true);
-                        let drawn = engine.render(&gpu, before, &SequenceId::Main, key.time, &t);
+                        // Playing, from the same decoders and the same (perhaps late) pictures.
+                        let drawn = match (key.playing, session.as_mut()) {
+                            (Some(_), Some(s)) => s.render(&mut engine, &gpu, before, key.time, &t),
+                            _ => engine.render(&gpu, before, &SequenceId::Main, key.time, &t),
+                        };
                         engine.set_transparent_background(!opaque);
                         match drawn {
                             Ok(_) => (None, None),
@@ -653,8 +693,19 @@ fn render_thread(
             None
         };
         let stats = session.as_ref().map(PlaybackSession::stats);
-        let frame =
-            Done { key: key.clone(), texture, report: result.map_err(|e| e.to_string()), ms, stats, scopes, extra };
+        // (With the second picture and the scopes, which its time on screen must do for too.)
+        let slot = 1.0 / (project.frame_rate.as_f64() * key.playing.unwrap_or(1.0).abs().clamp(0.01, 1.0));
+        let room = session.as_ref().is_some_and(|s| has_room(s, started.elapsed(), slot));
+        let frame = Done {
+            key: key.clone(),
+            texture,
+            report: result.map_err(|e| e.to_string()),
+            ms,
+            room,
+            stats,
+            scopes,
+            extra,
+        };
         if done.send(frame).is_err() {
             return;
         }
@@ -670,6 +721,12 @@ fn render_thread(
             shared.repaint();
         }
     }
+}
+
+/// Whether a picture that is on screen for `slot` seconds and took `took` to make left room for a
+/// larger one: in the drawing, and in the decoding, whose decoders are ahead of it.
+pub fn has_room(session: &PlaybackSession, took: Duration, slot: f64) -> bool {
+    session.is_ahead() && took.as_secs_f64() < slot * crate::resolution::ROOM
 }
 
 impl ProgramRenderer for EngineRenderer {
@@ -722,12 +779,31 @@ impl ProgramRenderer for EngineRenderer {
         self.extra_shown.is_some()
     }
 
+    fn counted(&self) -> (u64, u64) {
+        (self.count.shown, self.count.dropped)
+    }
+
+    fn set_resolution(&mut self, playing: Resolution, paused: Resolution) {
+        // Chosen anew, Automatic starts from the whole picture.
+        if playing != self.resolution.0 {
+            self.count.choose();
+        }
+        self.resolution = (playing, paused);
+    }
+
+    fn halvings(&self) -> u8 {
+        self.shown.as_ref().map_or(0, |d| d.key.halvings)
+    }
+
     fn stop(&mut self) {
+        self.run += 1;
         self.ask(|a| a.stop = true);
     }
 
     fn reset(&mut self) {
         self.epoch += 1;
+        self.run += 1;
+        self.count.reset();
         self.asked = None;
         self.notices.clear();
         self.scopes = None;

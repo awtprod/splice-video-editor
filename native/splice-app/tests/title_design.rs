@@ -17,6 +17,7 @@ use splice_app::app::{SpliceApp, Tab};
 use splice_app::commands::{Command, KeyEdit, SelectMode};
 use splice_app::keymap::Action;
 use splice_app::program::Drawn;
+use splice_app::resolution::Resolution;
 use splice_engine::fonts::{Fonts, fonts, use_fonts};
 use splice_model::edit::titles::TitlePatch;
 use splice_model::schema::{Clip, ClipKind};
@@ -541,4 +542,29 @@ fn an_export_warns_of_a_typeface_that_is_not_here() {
     let said = "Titles use typefaces that are not on this computer: Fancy Script. They are drawn in DM Sans.";
     assert!(h.query_by_label(said).is_some(), "in the export dialog");
     assert_eq!(style(&h, &id)["fontFamily"], "Fancy Script", "the name is kept");
+}
+
+/// A paused monitor at a quarter: a title's box is where it is on the whole picture, and a drag
+/// moves it as far.
+#[test]
+fn a_title_is_dragged_the_same_on_a_reduced_monitor() {
+    let _serial = serial();
+    let mut ends = Vec::new();
+    for resolution in [Resolution::Full, Resolution::Quarter] {
+        let Some((mut h, id)) = titled(&format!("title-drag-{}", resolution.label().replace('/', "-")), "Hello") else {
+            return;
+        };
+        h.state_mut().run(Command::PausedResolution(resolution)).unwrap();
+        settle(&mut h);
+        step_until(&mut h, "that resolution", |a| a.program.renderer.halvings() == resolution.halvings());
+        let before = h.state().title_corners(&id).unwrap();
+        let from = middle(&h, &id);
+        drag(&mut h, &id, vec2(61.0, 43.0), Modifiers::NONE);
+        let moved = middle(&h, &id) - from;
+        assert!((moved - vec2(61.0, 43.0)).length() < 1.5, "{}: moved by {moved:?}", resolution.label());
+        let after = h.state().title_corners(&id).unwrap();
+        ends.push([before, after]);
+    }
+    let far = ends[0].iter().flatten().zip(ends[1].iter().flatten()).map(|(a, b)| (*a - *b).length());
+    assert!(far.fold(0.0, f32::max) < 1.0, "{ends:?}");
 }

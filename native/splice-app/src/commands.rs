@@ -69,6 +69,12 @@ pub enum Command {
     Open(PathBuf),
     Save,
     SaveAs(PathBuf),
+    /// How much of the program picture is drawn while playing, and while paused.
+    PlaybackResolution(crate::resolution::Resolution),
+    PausedResolution(crate::resolution::Resolution),
+    ShowDropped(bool),
+    /// Show the program picture alone on this screen of the desktop.
+    FullScreenOn(usize),
     /// Open the autosave at this index of the recovery list.
     Recover(usize),
     DiscardRecoveries,
@@ -488,6 +494,20 @@ impl SpliceApp {
                     self.notify(notes.join(" "));
                 }
             }
+            Command::PlaybackResolution(r) => {
+                self.prefs.playback_resolution = r;
+                self.save_prefs();
+            }
+            Command::PausedResolution(r) => {
+                self.prefs.paused_resolution = r;
+                self.program_rerender();
+                self.save_prefs();
+            }
+            Command::ShowDropped(on) => {
+                self.prefs.show_dropped = on;
+                self.save_prefs();
+            }
+            Command::FullScreenOn(n) => self.full_screen_on(n),
             Command::Save => {
                 // A new or migrated project has no native file yet: ask where (never the
                 // reference project it came from).
@@ -1169,6 +1189,7 @@ impl SpliceApp {
             }
             Action::DefaultTransition => self.default_transition(false)?,
             Action::DefaultAudioTransition => self.default_transition(true)?,
+            Action::FullScreen => self.toggle_full_screen(),
             Action::ToggleSnap => self.prefs.snapping = !self.prefs.snapping,
             Action::ToggleRipple => self.prefs.ripple = !self.prefs.ripple,
             Action::ToolSelect => self.tool = Tool::Select,
