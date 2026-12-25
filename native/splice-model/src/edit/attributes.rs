@@ -25,7 +25,7 @@ pub struct Attributes {
     pub motion: bool,
     /// Opacity.
     pub opacity: bool,
-    /// Crop, masks, chroma key, blend mode, blur, sharpening and grain. (Not stabilisation: it is measured on one shot.)
+    /// Crop, masks, chroma key, blend mode, blur, sharpening, grain and noise reduction. (Not stabilisation: it is measured on one shot.)
     pub effects: bool,
     /// The grade and look.
     pub colour: bool,
@@ -133,6 +133,8 @@ pub fn paste_attributes(p: &ValidProject, set: &ClipSet, to: &[ClipId], what: At
                 };
                 c.effects = (fx != Effects::default()).then_some(fx);
                 c.finish = f.finish.clone();
+                // (A title has no noise.)
+                c.denoise = f.denoise.clone().filter(|_| c.kind != ClipKind::Title);
             }
         }
         if let Some(f) = from_sound {

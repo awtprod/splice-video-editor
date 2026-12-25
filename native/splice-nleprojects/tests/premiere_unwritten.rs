@@ -532,6 +532,7 @@ fn a_new_premiere_project_refuses_what_it_would_drop_too() {
     let secondary = json!([{"id": 1, "name": "Skin", "correction": {"exposure": 1}}]);
     refused(&new(json!({"color": {"secondaries": secondary}})), "Secondary corrections");
     refused(&new(json!({"finish": {"blur": {"amount": 2}}})), ": Its blur, sharpening and grain cannot");
+    refused(&new(json!({"denoise": {"luma": 80}})), ": Its noise reduction cannot");
     // A look Premiere's title has no place for here is named; what is off or as it always is, is
     // nothing to lose.
     let style = json!({"box": true, "boxRadius": 2, "letterSpacing": 10, "fontWeight": 700, "strokeWidth": 2});

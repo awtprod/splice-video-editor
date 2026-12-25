@@ -32,7 +32,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use splice_media::frame::{Component, PlaneLayout};
-use splice_media::{Family, Matrix, PixelLayout, Range};
+use splice_media::{AlphaMode, Family, Matrix, PixelLayout, Primaries, Range, Transfer};
 
 use crate::upload::{GpuFrame, TexturePool, pooled_texture};
 use crate::{Error, Gpu, Result};
@@ -75,6 +75,11 @@ impl Noise {
         (self.grain - 0.45).max(0.0)
     }
 
+    /// As it is once the picture is made half as wide and high.
+    fn half(&self) -> Noise {
+        self.halved((2, 2))
+    }
+
     /// Averaging alike places does less to coarse noise: more of it is left to take out.
     fn harder(&self) -> f32 {
         (1.0 + 1.5 * self.coarse()).min(1.6) as f32
@@ -98,12 +103,22 @@ pub struct Denoise {
     pub amounts: [f64; 2],
 }
 
+impl Denoise {
+    /// For a picture `times` smaller (a proxy) than the one this was measured on.
+    pub fn on_smaller(&self, times: f64) -> Denoise {
+        let halvings = if times.is_finite() { times.max(1.0).log2().round().min(4.0) as usize } else { 0 };
+        let of = |n: Noise| (0..halvings).fold(n, |n, _| n.half());
+        Denoise { luma: of(self.luma), colour: of(self.colour), ..*self }
+    }
+}
+
 /// What is made.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Show {
     #[default]
     Picture,
-    /// What was taken out, on grey, [`REMOVED_GAIN`] times as strong.
+    /// What was taken out, on grey, [`REMOVED_GAIN`] times as strong. (The frame is an opaque
+    /// BT.709 one, whatever the source is.)
     Removed,
 }
 
@@ -770,13 +785,17 @@ impl Job<'_> {
             self.give([strength].into_iter().chain(small));
         }
         let planes = self.write(frame, read, &was, y.as_ref(), c.as_ref(), show);
+        let mut color = frame.color;
+        if show == Show::Removed {
+            (color.primaries, color.transfer) = (Primaries::Bt709, Transfer::Bt709);
+        }
         self.give([was.luma].into_iter().chain(was.chroma).chain(y).chain(c));
         self.submit();
         let mut made = GpuFrame::from_planes(
             self.gpu,
             planes,
             layout_made(read, &frame.layout),
-            frame.color,
+            color,
             frame.width,
             frame.height,
             frame.frame_number,
@@ -827,8 +846,10 @@ impl Job<'_> {
                 | wgpu::TextureUsages::COPY_SRC;
             let texture = pooled_texture(&made, self.gpu, (format, w, h), usage);
             let old_c = was.chroma.as_ref();
-            // (`p.i`: whether there is a new brightness, and new colours.)
-            numbers.i = [i32::from(y.is_some()), i32::from(c.is_some() && old_c.is_some()), 0, 0];
+            // (`p.i`: whether there is a new brightness, and new colours; and colours that hold no more
+            // than their alpha.)
+            let within = i32::from(frame.alpha == AlphaMode::Premultiplied);
+            numbers.i = [i32::from(y.is_some()), i32::from(c.is_some() && old_c.is_some()), within, 0];
             let old = &was.luma;
             let from = [old, y.unwrap_or(old), old_c.unwrap_or(old), c.unwrap_or(old)];
             self.draw(Pass::Write(*read, plane, show), &[&texture.texture], &from, Some(frame), numbers, true);
@@ -1467,6 +1488,7 @@ fn write(plane: Plane, show: Show) -> String {
         true => format!("{middle} - p.d.x * {now}"),
         false => format!("{was} + {now}"),
     };
+    let alpha = if removed { "1.0" } else { "alpha(at)" };
     let body = match plane {
         Plane::Luma => {
             format!(
@@ -1478,9 +1500,9 @@ fn write(plane: Plane, show: Show) -> String {
             "    let v = ({}) * p.c.w + vec2<f32>(p.c.z);\n    return vec4<u32>(code(v.x), code(v.y), 0u, 0u);\n",
             value("chroma(at)", "new_chroma(at)", "vec2<f32>(0.0)")
         ),
-        Plane::Alpha => "    return vec4<u32>(code(alpha(at) * 65535.0), 0u, 0u, 0u);\n".to_string(),
+        Plane::Alpha => format!("    return vec4<u32>(code({alpha} * 65535.0), 0u, 0u, 0u);\n"),
         Plane::Rgb => format!(
-            "    let y = new_luma(at);\n    let c = new_chroma(at);\n    let red = y + 1.5748 * c.y;\n    let blue = y + 1.8556 * c.x;\n    let more = vec3<f32>(red, (y - 0.2126 * red - 0.0722 * blue) / 0.7152, blue);\n    let v = ({}) * p.c.y + vec3<f32>(p.c.x);\n    return vec4<u32>(code(v.r), code(v.g), code(v.b), code(alpha(at) * 65535.0));\n",
+            "    let y = new_luma(at);\n    let c = new_chroma(at);\n    let red = y + 1.5748 * c.y;\n    let blue = y + 1.8556 * c.x;\n    let more = vec3<f32>(red, (y - 0.2126 * red - 0.0722 * blue) / 0.7152, blue);\n    let a = {alpha};\n    let made = {};\n    let v = select(made, min(made, vec3<f32>(a)), p.i.z == 1 && a < 1.0) * p.c.y + vec3<f32>(p.c.x);\n    return vec4<u32>(code(v.r), code(v.g), code(v.b), code(a * 65535.0));\n",
             value("rgb(at)", "more", "vec3<f32>(0.5)")
         ),
     };

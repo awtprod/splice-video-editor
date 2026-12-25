@@ -306,7 +306,7 @@ fn rgb_is_cleaned_too_and_keeps_its_alpha() {
     let plane = Bytes { data: seen.clone(), width: W as u32, height: H as u32, row_bytes: W * 8 };
     let colour = ColorInfo::from_raw(raw, true, false, 1080);
     let f = VideoFrame::from_planes(W as u32, H as u32, layout_of(Pixel::RGBA64LE).unwrap(), vec![plane], colour);
-    let up = c.up.upload(&c.gpu, &f).unwrap();
+    let mut up = c.up.upload(&c.gpu, &f).unwrap();
     let now = c.codes(&up, &[], &usual(), Show::Picture).swap_remove(0);
     let at = |d: &[u8], i: usize| f64::from(u16::from_le_bytes([d[2 * i], d[2 * i + 1]]));
     let (mut before, mut after) = ([0.0; 3], [0.0; 3]);
@@ -325,6 +325,21 @@ fn rgb_is_cleaned_too_and_keeps_its_alpha() {
             after[k] / before[k]
         );
     }
+    // Colours multiplied by their alpha hold no more than it: nothing shines where nothing is.
+    up.alpha = splice_media::AlphaMode::Premultiplied;
+    let within = c.codes(&up, &[], &usual(), Show::Picture).swap_remove(0);
+    assert!(within.as_chunks::<4>().0.iter().all(|p| p[3] == 65535 || p[..3].iter().all(|v| *v <= p[3])));
+    let removed = c.codes(&up, &[], &usual(), Show::Removed).swap_remove(0);
+    assert!(removed.as_chunks::<4>().0.iter().all(|p| p[3] == 65535), "what is taken out is seen everywhere");
+}
+
+/// A proxy's larger pixels hold less noise.
+#[test]
+fn a_smaller_picture_has_less_noise() {
+    let of = |times| usual().on_smaller(times).luma.level;
+    assert_eq!([of(1.0), of(0.5), of(1.2), of(f64::NAN)], [usual().luma.level; 4]);
+    assert!(of(2.0) < 0.6 * of(1.0) && of(4.0) < 0.7 * of(2.0) && of(4.0) > 0.0);
+    assert_eq!(of(1e9), of(16.0));
 }
 
 /// A clip says itself how noisy it is; a drawing without noise has none.

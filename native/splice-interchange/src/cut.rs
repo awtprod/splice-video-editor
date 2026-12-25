@@ -964,9 +964,12 @@ fn signed_g(x: f64) -> String {
     if text.starts_with('-') || x.is_nan() { text } else { format!("+{text}") }
 }
 
-/// Notes a clip's blur, sharpening and grain, and the parts of the picture it hides.
+/// Notes a clip's blur, sharpening, grain and noise reduction, and the parts of the picture it hides.
 fn note_finish(cut: &mut Cut, clip: &Value, label: &str) {
     if let Some(note) = splice_model::finish::not_carried(clip) {
+        cut.report.note(format!("{label}: {note}"));
+    }
+    if let Some(note) = splice_model::denoise::not_carried(clip) {
         cut.report.note(format!("{label}: {note}"));
     }
     let shows = !py::is_false(get(clip, "enabled")) && !py::is_true(get(clip, "disabled"));
