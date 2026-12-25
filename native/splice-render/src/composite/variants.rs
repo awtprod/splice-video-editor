@@ -90,7 +90,9 @@ pub(super) fn colours() -> Vec<(&'static str, Option<LayerColour>)> {
         clamp: true,
         ..Default::default()
     });
-    let moving = Arc::new(crate::ColourChain { next: Some(Default::default()), ..(*grade).clone() });
+    let dark =
+        crate::GradeTables { matrix: Some([[0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 0.5]]), ..Default::default() };
+    let moving = Arc::new(crate::ColourChain { next: Some(dark), ..(*grade).clone() });
     let one = Secondary {
         qualifier: None,
         window: Some(window()),

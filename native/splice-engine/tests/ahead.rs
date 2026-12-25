@@ -55,7 +55,7 @@ fn everything(dir: &Path) -> (ValidProject, Vec<PathBuf>) {
     let secondaries = json!({"brightness": 120, "secondaries": [corrected(json!({"exposure": 0.5}))]});
     let mask = json!([{"shape": "ellipse", "x": 50, "y": 50, "width": 50, "height": 50}]);
     let inside = json!({"name": "n", "width": 320, "height": 180, "fps": 24, "media": [file("s", &sdr)],
-        "clips": [clip("i", "s", 1, 0.0, json!({"color": secondaries, "effects": {"blend": "multiply"}}))]});
+        "clips": [clip("i", "s", 1, 0.0, json!({"color": secondaries, "effects": {"blend": "screen"}}))]});
     let title = |id: &str, start: f64, more: Value| {
         let mut t = clip(id, "", 3, start, more);
         t["type"] = json!("title");
@@ -70,8 +70,8 @@ fn everything(dir: &Path) -> (ValidProject, Vec<PathBuf>) {
         "clips": [
             clip("a", "s", 1, 0.0, json!({})),
             clip("b", "s", 1, 1.0, json!({"color": grade, "transition": "dissolve", "transitionDuration": 0.5})),
-            clip("c", "s", 1, 2.0, json!({"color": {"brightness": 110,
-                "keyframes": {"exposure": [{"time": 0.2, "value": -1}, {"time": 0.8, "value": 1}]}}})),
+            clip("c", "s", 1, 2.0, json!({"color": {"brightness": 110},
+                "keyframes": {"exposure": [{"time": 0.2, "value": -1}, {"time": 0.8, "value": 1}]}})),
             clip("d", "h", 1, 3.0, json!({"color": secondaries})),
             clip("e", "h", 1, 4.0, json!({"color": {"secondaries": [corrected(json!({"mosaic": 10, "blur": 4}))]}})),
             clip("f", "s", 1, 5.0, json!({"effects": {"masks": mask}, "finish": {"blur": {"amount": 5},
