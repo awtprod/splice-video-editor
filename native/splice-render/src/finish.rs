@@ -11,8 +11,10 @@
 //! and grain work on the *signal* (the light's 2.4 root; on an SDR program the program's own
 //! signal), where equal steps look equal: sharpening in light draws thick bright lines and hardly
 //! any dark ones, and grain in light would show in the shadows only. Sharpen adds one and the same
-//! amount to red, green and blue, so its edge has the colour of what it is on. Nothing is cut:
-//! colours below zero and lights above white go through every step.
+//! amount to red, green and blue, so its edge has the colour of what it is on. Light above
+//! white and colours outside the program's space go through every step of an SDR program. An HDR
+//! signal has no code for light below zero, nor PQ for light over 10,000 cd/m²: those are set to the
+//! limit, as in the rest of the composite.
 //!
 //! **Where.** A layer that needs its neighbours is first drawn alone ([`Grid`]): its picture in its
 //! own axes, its key, stabiliser and colour done, at the output's scale (never above its own
@@ -486,11 +488,16 @@ pub(crate) struct Finisher {
     /// What a finished layer is drawn from (group 0, binding 5: the other bindings are a frame's).
     pub(crate) drawn: wgpu::BindGroupLayout,
     free: Vec<Kept>,
+    /// Frames begun, and whether they are told ([`crate::Compositor::begin_frame`]); if not, every
+    /// composite is one.
     clock: u64,
+    told: bool,
 }
 
-/// Composites after which a texture nobody used is let go.
-const IDLE: u64 = 120;
+/// How many frames a texture is kept that none of them used. A layer that changes size needs other
+/// textures at every frame, about ten each time: kept long, they fill the graphics memory. Two
+/// monitors that take turns with one compositor still find theirs again.
+const IDLE: u64 = 2;
 
 impl Finisher {
     pub(crate) fn new(gpu: &Gpu) -> Finisher {
@@ -527,11 +534,24 @@ impl Finisher {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        Finisher { pipelines: HashMap::new(), layout, pipeline_layout, drawn, free: Vec::new(), clock: 0 }
+        Finisher { pipelines: HashMap::new(), layout, pipeline_layout, drawn, free: Vec::new(), clock: 0, told: false }
     }
 
-    /// A composite begins: what has long been idle goes.
+    /// A composite begins. (A frame can be made of many: it is not one if frames are told.)
     pub(crate) fn tick(&mut self) {
+        if !self.told {
+            self.next();
+        }
+    }
+
+    /// A frame begins, and all of them will be told.
+    pub(crate) fn begin_frame(&mut self) {
+        self.told = true;
+        self.next();
+    }
+
+    /// What has been idle too long goes.
+    fn next(&mut self) {
         self.clock += 1;
         let now = self.clock;
         self.free.retain(|k| now - k.used <= IDLE);
@@ -539,6 +559,12 @@ impl Finisher {
 
     pub(crate) fn clear(&mut self) {
         self.free.clear();
+    }
+
+    /// The textures kept for reuse.
+    #[cfg(test)]
+    pub(crate) fn idle(&self) -> impl Iterator<Item = &wgpu::Texture> {
+        self.free.iter().map(|k| &k.texture)
     }
 
     /// A texture of a size, to be given back.
