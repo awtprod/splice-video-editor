@@ -19,6 +19,7 @@ pub mod clipboard;
 pub mod colour;
 pub mod commands;
 pub mod crashlog;
+pub mod denoise_ui;
 pub mod dialogs;
 pub mod document;
 pub mod easing_ui;

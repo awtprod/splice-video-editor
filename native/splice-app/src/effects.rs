@@ -157,18 +157,26 @@ pub struct ClipFx {
     pub effects: Option<Effects>,
     /// Blur, sharpening and grain ([`crate::finish_ui`]).
     pub finish: Option<splice_model::finish::Finish>,
+    /// Noise reduction ([`crate::denoise_ui`]).
+    pub denoise: Option<splice_model::denoise::Denoise>,
     pub keyframes: Option<Keyframes>,
 }
 
 impl ClipFx {
     pub fn of(c: &Clip) -> ClipFx {
-        ClipFx { effects: c.effects.clone(), finish: c.finish.clone(), keyframes: c.keyframes.clone() }
+        ClipFx {
+            effects: c.effects.clone(),
+            finish: c.finish.clone(),
+            denoise: c.denoise.clone(),
+            keyframes: c.keyframes.clone(),
+        }
     }
 
     /// Puts these effects and keyframes on `c` (empty effects are no effects).
     pub fn apply(&self, c: &mut Clip) {
         c.effects = self.effects.clone().filter(|e| *e != Effects::default());
         c.finish = self.finish.clone().filter(|f| *f != Default::default());
+        c.denoise = self.denoise.clone();
         c.keyframes = self.keyframes.clone().filter(|k| !k.is_empty());
     }
 
@@ -223,6 +231,8 @@ pub struct EffectsPanel {
     pub picking: bool,
     /// The selected clip's alpha matte on the monitor.
     pub matte: bool,
+    /// The noise reduction's group.
+    pub denoise: crate::denoise_ui::DenoisePanel,
     /// A control or handle being dragged: the clip's effects as they are so far (on the monitor,
     /// not an edit yet).
     pub preview: Option<(ClipId, ClipFx)>,
@@ -235,9 +245,9 @@ pub struct EffectsPanel {
     /// The colour the eyedropper took last (`#rrggbb`).
     pub picked: Option<String>,
     /// The panel's right edge (rows are laid out to it).
-    panel_right: f32,
+    pub(crate) panel_right: f32,
     /// The interface (to watch running analyses).
-    repaint_ctx: Option<egui::Context>,
+    pub(crate) repaint_ctx: Option<egui::Context>,
     /// The keyframe easing group's property and segment (key i to key i + 1).
     pub easing_key: Option<String>,
     pub easing_index: usize,
@@ -633,6 +643,7 @@ pub fn remove_mask(fx: &mut ClipFx, n: usize) {
 pub fn reset_effects(fx: &mut ClipFx) {
     fx.effects = None;
     fx.finish = None;
+    fx.denoise = None;
     if let Some(k) = fx.keyframes.as_mut() {
         let own = ["crop.", "mask.", splice_model::finish::PREFIX];
         k.retain(|name, _| !own.iter().any(|p| name.starts_with(p)));
@@ -742,7 +753,7 @@ impl SpliceApp {
     }
 
     /// The selected clip's media file (the original's path).
-    fn clip_path(&self, c: &Clip) -> Option<PathBuf> {
+    pub(crate) fn clip_path(&self, c: &Clip) -> Option<PathBuf> {
         let m = self.doc.project().media_of(c)?;
         self.resolve_media(m).map(|f| f.path)
     }
@@ -870,6 +881,9 @@ impl SpliceApp {
                     self.key_ui(ui, &clip, &fx);
                 }
                 self.blend_ui(ui, &clip, &fx);
+            }
+            if !adjustment && !title {
+                self.denoise_ui(ui, &clip, &fx);
             }
             self.finish_ui(ui, &clip, &fx);
             if !adjustment && !title {

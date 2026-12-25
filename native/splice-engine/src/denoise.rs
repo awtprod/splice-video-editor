@@ -102,12 +102,22 @@ pub(crate) struct State {
     pub(crate) live: u64,
     /// The clip whose noise the monitor shows.
     view: Option<ClipId>,
+    /// See [`Engine::set_quick_denoise`].
+    quick: bool,
 }
 
 impl State {
     pub(crate) fn new(software: bool) -> State {
         let live = if software { 0 } else { LIVE };
-        State { denoiser: None, made: GpuCache::new(KEPT), looks: VecDeque::new(), used: u64::MAX, live, view: None }
+        State {
+            denoiser: None,
+            made: GpuCache::new(KEPT),
+            looks: VecDeque::new(),
+            used: u64::MAX,
+            live,
+            view: None,
+            quick: false,
+        }
     }
 
     /// Lets everything go but the shaders, which take a moment to make.
@@ -208,6 +218,17 @@ impl Engine {
         self.denoise.live = samples;
     }
 
+    /// Draws as while playing (within the frame only, or not at all), until it is said otherwise: for
+    /// what is drawn beside a playing picture. Exports are not drawn so.
+    pub fn set_quick_denoise(&mut self, on: bool) {
+        self.denoise.quick = on;
+    }
+
+    /// Whether noise is reduced as while playing.
+    pub(crate) fn quick_denoise(&self) -> bool {
+        self.in_session || (self.denoise.quick && self.drawing == Strictness::Monitor)
+    }
+
     /// Working textures of the noise reduction, and cleaned frames, held (tests and diagnostics).
     pub fn denoise_held(&self) -> (usize, usize) {
         (self.denoise.denoiser.as_ref().map_or(0, Denoiser::held), self.denoise.made.len())
@@ -215,7 +236,7 @@ impl Engine {
 
     /// How many frames before and after a layer's are asked for now.
     fn sides(&self, layer: &LayerPlan) -> u64 {
-        let video = matches!(layer.content, Content::Video { .. }) && !self.in_session;
+        let video = matches!(layer.content, Content::Video { .. }) && !self.quick_denoise();
         layer.denoise.as_ref().filter(|_| video).map_or(0, |d| u64::from(d.each_side))
     }
 
@@ -315,7 +336,7 @@ impl Engine {
         let Some(plan) = layer.denoise.as_deref() else { return Ok(picture) };
         let Some(mut p) = picture else { return Ok(None) };
         let samples = u64::from(p.frame.width) * u64::from(p.frame.height);
-        if layer.content == Content::Black || (self.in_session && samples > self.denoise.live) {
+        if layer.content == Content::Black || (self.quick_denoise() && samples > self.denoise.live) {
             return Ok(Some(p));
         }
         match self.without_noise(gpu, plan, &p, if p.raw { 0 } else { self.sides(layer) }) {

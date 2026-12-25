@@ -12,7 +12,7 @@ pub mod caption_marks;
 pub mod captions;
 pub mod colour;
 pub mod denoise;
-mod effects;
+pub mod effects;
 pub mod export;
 pub mod finish;
 pub mod fonts;

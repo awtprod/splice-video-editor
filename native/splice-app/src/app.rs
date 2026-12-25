@@ -217,6 +217,8 @@ pub(crate) struct AuxKey {
     matte: Option<ClipId>,
     /// The secondary correction whose selection it shows.
     selection: Option<(ClipId, u8)>,
+    /// The clip whose noise it shows.
+    noise: Option<ClipId>,
 }
 
 impl PartialEq for AuxKey {
@@ -233,6 +235,7 @@ impl PartialEq for AuxKey {
             && same(&self.sample.as_ref().map(|s| s.1.clone()), &o.sample.as_ref().map(|s| s.1.clone()))
             && self.matte == o.matte
             && self.selection == o.selection
+            && self.noise == o.noise
     }
 }
 
@@ -1221,6 +1224,7 @@ impl SpliceApp {
         let stabilizer = self.shared_stabilizer();
         self.program.renderer.set_stabilizer(&stabilizer);
         self.effects_housekeeping();
+        self.denoise_housekeeping();
         // The eyedropper reads the second picture's alpha.
         let pick = self.secondary_picking();
         self.program.extra_view.keep_alpha = self.effects.picking || pick.is_some();
@@ -1252,6 +1256,7 @@ impl SpliceApp {
             sample: sample.clone(),
             matte: matte.clone(),
             selection: self.selection_shown(),
+            noise: self.noise_shown().filter(|_| effects_open),
         };
         if self.program.aux.as_ref() != Some(&key) {
             let extra = match (multicam, sample, before) {
@@ -1261,8 +1266,8 @@ impl SpliceApp {
                 _ => None,
             };
             self.program.aux_before = key.before.as_ref().map(|_| ());
-            let selection = key.selection.clone();
-            self.program.renderer.set_aux(crate::engine::Aux { scopes, extra, matte, selection });
+            let (selection, noise) = (key.selection.clone(), key.noise.clone());
+            self.program.renderer.set_aux(crate::engine::Aux { scopes, extra, matte, selection, noise });
             self.program.aux = Some(key);
             self.program_force = true;
         }

@@ -905,7 +905,7 @@ impl Engine {
             format!("{:?}|{:?}", self.drawing, monitor.then_some((&self.matte_view, &self.selection_view)))
                 .hash(&mut h);
             // (While it plays, noise is reduced otherwise: `crate::denoise`.)
-            (self.in_session && crate::denoise::inside(plan)).then_some(self.denoise.live).hash(&mut h);
+            (self.quick_denoise() && crate::denoise::inside(plan)).then_some(self.denoise.live).hash(&mut h);
             key = h.finish();
         }
         // The export checks every stabilisation it draws (the analysis may have gone or its file
