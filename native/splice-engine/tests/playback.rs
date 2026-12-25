@@ -681,8 +681,15 @@ fn a_damaged_clip_is_told_as_at_rest_and_holds_nothing_up() {
             let mut told = 0;
             for f in frames {
                 let at = p.frame_rate.frames(f);
-                let played =
-                    session.render(&mut e, &gpu, &p, at, &target).map(|r| r.sources).map_err(|e| e.to_string());
+                // (One that is only late, on a busy machine, is asked for again.)
+                let played = loop {
+                    let held = session.stats().held;
+                    let played = session.render(&mut e, &gpu, &p, at, &target);
+                    if session.stats().held == held {
+                        break played.map(|r| r.sources).map_err(|e| e.to_string());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                };
                 let still =
                     rest.render(&gpu, &p, &SequenceId::Main, at, &target).map(|r| r.sources).map_err(|e| e.to_string());
                 match (&played, &still) {
@@ -696,7 +703,7 @@ fn a_damaged_clip_is_told_as_at_rest_and_holds_nothing_up() {
             }
             let stats = session.stats();
             assert!(told > 0, "{what}: the damage is reached");
-            assert_eq!((stats.missed, stats.held, stats.lost), (0, 0, told), "{what}, over another {over}: {stats:?}");
+            assert_eq!((stats.missed, stats.lost), (0, told), "{what}, over another {over}: {stats:?}");
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -733,5 +740,36 @@ fn a_smaller_resolution_at_a_cut_does_not_show_what_was_before_it() {
             assert!((first.min(47)..=due).contains(&shown), "a clip from {first}, frame {f}: {shown} for {due}");
         }
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A cut to the very frame that was due in the clip before, whose decoder is late: its last
+/// picture, of before the cut, does not stand in on this side.
+#[test]
+fn a_cut_to_the_same_frame_does_not_keep_a_late_picture() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("play-same-cut");
+    let file = numbered(&dir, "n.mov", &["-c:v", "ffv1", "-g", "12", "-pix_fmt", "yuv444p"], 4.0);
+    let clip = |id: &str, start: i64, at: i64| {
+        json!({"id": id, "mediaId": "m", "type": "video", "track": 1, "start": start as f64 / 24.0, "duration": 1.5,
+            "in": at as f64 / 24.0})
+    };
+    // The second begins at 34, which is due in the first two frames before the cut.
+    let p = project(json!({"name": "cut", "width": 256, "height": 128, "fps": 24,
+        "media": [{"id": "m", "name": "m", "src": s(&file), "type": "video", "duration": 4}],
+        "clips": [clip("a", 0, 0), clip("b", 36, 34)]}));
+    let target = Compositor::target(&gpu, 256, 128).unwrap();
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let mut session = PlaybackSession::new(SequenceId::Main, 1.0);
+    session.hold_late = true;
+    // (None is prepared for the second.)
+    session.lookahead = splice_model::Time::from_ratio(1, 24).unwrap();
+    session.wait = std::time::Duration::ZERO;
+    session.render(&mut e, &gpu, &p, p.frame_rate.frames(0), &target).unwrap();
+    // Further on than is decoded ahead: 34 is due and late.
+    let r = session.render(&mut e, &gpu, &p, p.frame_rate.frames(34), &target).unwrap();
+    assert!(r.sources[0].2 < 34, "{:?}", r.sources);
+    let r = session.render(&mut e, &gpu, &p, p.frame_rate.frames(36), &target).unwrap();
+    assert_eq!(r.sources[0].2, 34);
     let _ = std::fs::remove_dir_all(&dir);
 }

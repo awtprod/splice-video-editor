@@ -230,7 +230,8 @@ impl Worker {
         let mut sent = false;
         loop {
             let got = self.ahead.wait_due(self.generation, w.n, self.direction, FIRST);
-            if got.is_some() {
+            // (One that skips pictures may have none from here on that is due.)
+            if got.as_ref().is_some_and(|f| !self.left_out(f)) {
                 return got;
             }
             if !self.ahead.is_coming(self.generation, w.n) {
@@ -240,6 +241,11 @@ impl Worker {
                 self.play(w.n);
             }
         }
+    }
+
+    /// Whether a picture is from before where its clip began (or decoding was sent to).
+    fn left_out(&self, f: &Decoded) -> bool {
+        if self.direction == Direction::Reverse { f.number() > self.from } else { f.number() < self.from }
     }
 
     fn play(&mut self, from: u64) {
@@ -748,8 +754,9 @@ impl PlaybackSession {
             let moved = worker.due.n != w.n;
             // What was up before a cut stays only where the clip goes on from it.
             let on = worker.off(worker.due, w, engine.reduce);
-            if !same_clip(worker.due, w) && on.is_none_or(|off| off > 1.0) && worker.due.n != w.n {
-                (worker.shown, worker.from) = (None, w.n);
+            if !same_clip(worker.due, w) && on.is_none_or(|off| off > 1.0) {
+                worker.shown = worker.shown.take().filter(|f| f.number() == w.n);
+                worker.from = w.n;
             }
             // A clip reached far from where its decoder was prepared for: that goes there, rather
             // than play up to it.
@@ -779,9 +786,7 @@ impl PlaybackSession {
                     worker.ahead.take(g, n).or_else(|| worker.ahead.wait(g, n, left)).map(Decoded::Picture)
                 };
                 // (Nor is one left out between the two clips shown.)
-                let left_out =
-                    |f: &Decoded| if w.backwards { f.number() > worker.from } else { f.number() < worker.from };
-                let got = got.filter(|f| !left_out(f));
+                let got = got.filter(|f| !worker.left_out(f));
                 // Off the step a worker plays at (1.5× speed), the frame is only in the cache.
                 let exact = matches!(&got, Some(Decoded::Picture(f)) if f.frame_number == w.n);
                 let got = match worker.source {
@@ -957,6 +962,11 @@ mod tests {
         assert!(worker.off(worker.due, &clip(2, 26, 25), 0).is_none(), "past it");
         assert_eq!(worker.off(worker.due, &clip(1, 26, 26), 0), Some(0.0), "the clip it was sent ahead in");
         assert!(worker.ahead.wait_due(worker.generation, 48, Direction::Forward, FIRST).is_some());
+        assert_eq!(worker.first(&clip(2, 26, 25)).map(|f| f.number()), Some(26));
+        // Nor does one that plays every third picture give the last before the clip begins.
+        (worker.step, worker.from) = (3, 24);
+        worker.play(24);
+        worker.from = 26;
         assert_eq!(worker.first(&clip(2, 26, 25)).map(|f| f.number()), Some(26));
         drop(worker);
         let _ = std::fs::remove_dir_all(&dir);
