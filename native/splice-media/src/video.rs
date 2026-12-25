@@ -257,8 +257,13 @@ pub struct VideoDecoder {
     finished: bool,
     consecutive_errors: u32,
     scaler: Option<(ff::format::Pixel, u32, u32, ffi::Scaler)>,
-    /// Output-order numbering: the number of the next frame the decoder outputs.
+    /// Output-order numbering: the number of the next frame the decoder outputs, and the keyframes
+    /// (of the index) whose groups the last packet read and the last picture out are of.
     next_output: u64,
+    group_read: Option<usize>,
+    group_out: Option<usize>,
+    /// The stream has pictures that come before ones they are predicted from.
+    reorders: bool,
     /// Packet numbering: the tag of the next packet of the stream read.
     next_packet: u64,
     last_format: Option<(u32, u32, String)>,
@@ -345,7 +350,12 @@ struct Probe {
 
 /// Decodes from the start until the first picture comes out (software, one thread), to find
 /// which leading packets the decoder drops. Gives up after `MAX_PACKETS`.
-fn probe_first_picture(path: &Path, stream: usize, options: &InputOptions) -> Result<Option<Probe>> {
+fn probe_first_picture(
+    path: &Path,
+    stream: usize,
+    index: &FrameIndex,
+    options: &InputOptions,
+) -> Result<Option<Probe>> {
     const MAX_PACKETS: usize = 2048;
     let mut input = crate::input::open(path, options)?;
     let mut decoder = open_decoder(&input, stream, None, 1, ThreadKind::Frame, 0, false, false)?;
@@ -356,7 +366,7 @@ fn probe_first_picture(path: &Path, stream: usize, options: &InputOptions) -> Re
         match decoder.receive_frame(&mut frame) {
             Ok(()) => {
                 let props = ffi::frame_props(&frame);
-                return Ok(Some(Probe { pts: frame.timestamp().or(frame.pts()), interlaced: props.interlaced }));
+                return Ok(Some(Probe { pts: VideoDecoder::frame_pts(&frame), interlaced: props.interlaced }));
             }
             Err(ff::Error::Eof) => return Ok(None),
             Err(ff::Error::Other { errno }) if errno == ff::ffi::EAGAIN => {}
@@ -370,6 +380,7 @@ fn probe_first_picture(path: &Path, stream: usize, options: &InputOptions) -> Re
         match packet.read(&mut input) {
             Ok(()) if packet.stream() == stream => {
                 sent += 1;
+                index.time_packet(&mut packet);
                 let _ = decoder.send_packet(&packet);
             }
             Ok(()) | Err(ff::Error::InvalidData) => {}
@@ -490,7 +501,7 @@ impl VideoDecoder {
         if !intra_only && index.numbering == Numbering::Timestamps {
             // Frame 0 is the first picture the decoder outputs: drop leading pictures it skips
             // (a stream cut mid-GOP, open-GOP pictures referencing a GOP that is not there).
-            if let Some(probe) = probe_first_picture(&path, stream, &options.input)? {
+            if let Some(probe) = probe_first_picture(&path, stream, &index, &options.input)? {
                 if let Some(pts) = probe.pts {
                     index.drop_before(pts);
                 }
@@ -556,7 +567,7 @@ impl VideoDecoder {
     ) -> Result<VideoDecoder> {
         let threads = options.thread_count();
         let reduce = options.reduce.min(crate::reduce::MAX_HALVINGS);
-        let (tags, kind) = (index.numbering == Numbering::Packets, options.thread_kind);
+        let (tags, kind) = (index.numbering != Numbering::Timestamps, options.thread_kind);
         let extra_surfaces = if options.hardware_frames { options.surfaces_in_flight.unwrap_or(8) } else { 0 };
         let mut attempts = Vec::new();
         let mut chosen = None;
@@ -587,7 +598,9 @@ impl VideoDecoder {
         let start = Timestamp::new(index.pts[0], tb);
         let container_start = ffi::input_start_time(&input)
             .map(|t| Timestamp::new(t, Rational { num: 1, den: ff::ffi::AV_TIME_BASE as i64 }));
+        // (FFmpeg does not count pictures without a time: the file can start with ours.)
         let start_offset = container_start.map_or(start.time(), |c| start.since(c));
+        let start_offset = if index.early.is_empty() { start_offset } else { start_offset.max(Rational::ZERO) };
         let props = ffi::stream_props(&input, stream);
         let field_order = match props.field_order {
             2 | 4 => Some(FieldOrder::TopFirst),
@@ -629,6 +642,7 @@ impl VideoDecoder {
         };
         let hw_status = HwStatus { active: hw.as_ref().map(|h| h.api), attempts, software_seeks: 0 };
         let stream_format = ffi::input_is_stream_format(&input);
+        let reorders = props.video_delay > 0;
         let interrupt = input.interrupter();
         Ok(VideoDecoder {
             path,
@@ -658,6 +672,9 @@ impl VideoDecoder {
             consecutive_errors: 0,
             scaler: None,
             next_output: 0,
+            group_read: None,
+            group_out: None,
+            reorders,
             next_packet: 0,
             last_format: None,
             inject_hw_errors: 0,
@@ -761,6 +778,8 @@ impl VideoDecoder {
                 match packet.read(&mut self.input) {
                     Ok(()) => {
                         if packet.stream() == self.stream {
+                            self.index.time_packet(&mut packet);
+                            self.tag_group(&mut packet);
                             if self.index.numbering == Numbering::Packets {
                                 // Recognise the packet by its DTS where the index has it; count
                                 // on from the last one where it has none.
@@ -791,8 +810,25 @@ impl VideoDecoder {
         }
     }
 
+    /// With output-order numbering: tells the packet's picture which group it is of.
+    fn tag_group(&mut self, packet: &mut ff::Packet) {
+        if self.index.numbering != Numbering::OutputOrder {
+            return;
+        }
+        if packet.is_key() {
+            let next = self.group_read.map_or(0, |k| k + 1);
+            // (One without a place is the next. One the index does not have is only decoded.)
+            let pos = packet.position() as i64;
+            let found = if pos < 0 { Some(next) } else { self.index.keyframe_at(pos, next) };
+            self.group_read = found.or(self.group_read);
+        }
+        ffi::set_packet_tag(packet, self.group_read.map_or(0, |k| k as u64 + 1));
+    }
+
+    /// The time of a picture: its packet's, as the index has it. (FFmpeg's best effort goes over to
+    /// the DTS once two pictures had one time.)
     fn frame_pts(frame: &ff::frame::Video) -> Option<i64> {
-        frame.timestamp().or(frame.pts())
+        frame.pts().or(frame.timestamp())
     }
 
     /// The number and pts of a frame just output by the decoder.
@@ -807,6 +843,12 @@ impl VideoDecoder {
                 Some((self.index.shown_at(pts) as u64, pts))
             }
             Numbering::OutputOrder => {
+                let group = (ffi::frame_tag(frame) as usize).checked_sub(1);
+                if group > self.group_out {
+                    self.group_out = group;
+                    let first = group.and_then(|k| self.index.keyframes.get(k));
+                    self.next_output = first.map_or(self.next_output, |k| k.decode_index as u64);
+                }
                 let (n, shown) = self.index.frame_of_output(self.next_output as usize);
                 self.next_output += 1;
                 // (Else the next picture has the same time and is the frame.)
@@ -895,6 +937,8 @@ impl VideoDecoder {
     fn seek_to_keyframe(&mut self, k: usize) -> Result<()> {
         let kf = self.index.keyframes[k];
         self.next_output = kf.decode_index as u64;
+        self.group_read = k.checked_sub(1);
+        self.group_out = None;
         self.input.arm();
         if self.stream_format && kf.pos >= 0 {
             // MPEG-TS/PS seek by timestamp lands on the keyframe after the byte position the
@@ -919,6 +963,13 @@ impl VideoDecoder {
                 }
                 return Ok(());
             }
+        } else if self.index.early_time(kf.pos).is_some() {
+            // It has no time in the file, so no seek finds it: from the beginning to it.
+            self.rewind()?;
+            if !self.read_to_packet(kf.pos, 0)? {
+                return self.rewind();
+            }
+            return Ok(());
         } else if self.untimed() && kf.pos >= 0 {
             // Pictures without a timestamp (those before zero in a Matroska file) are numbered on
             // a grid of their own, so `kf.pts` is no place in the file. By the packet's own
@@ -959,6 +1010,8 @@ impl VideoDecoder {
                 Ok(()) if packet.stream() == self.stream => {
                     let at = packet.position() as i64;
                     if at == pos {
+                        self.index.time_packet(&mut packet);
+                        self.tag_group(&mut packet);
                         if self.index.numbering == Numbering::Packets {
                             ffi::set_packet_tag(&mut packet, tag);
                             self.next_packet = tag + 1;
@@ -987,11 +1040,15 @@ impl VideoDecoder {
     fn rewind(&mut self) -> Result<()> {
         self.input.arm();
         // (No seek by time reaches a picture that has none: the file is opened again.)
-        if self.untimed() || ffi::seek_stream(&mut self.input, self.stream, i64::MIN / 2, ffi::SEEK_BACKWARD).is_err() {
+        if self.untimed()
+            || !self.index.early.is_empty()
+            || ffi::seek_stream(&mut self.input, self.stream, i64::MIN / 2, ffi::SEEK_BACKWARD).is_err()
+        {
             self.input = crate::input::open_with(&self.path, &self.input_options, &self.interrupt)?;
         }
         self.reset_decoder();
         self.next_output = 0;
+        (self.group_read, self.group_out) = (None, None);
         self.next_packet = 0;
         Ok(())
     }
@@ -1008,7 +1065,7 @@ impl VideoDecoder {
         if self.parked_hw.is_some() {
             return Ok(());
         }
-        let tags = self.index.numbering == Numbering::Packets;
+        let tags = self.index.numbering != Numbering::Timestamps;
         let sw =
             open_decoder(&self.input, self.stream, None, self.threads, self.thread_kind, 0, tags, self.reduce > 0)?;
         self.parked_hw = Some(std::mem::replace(&mut self.decoder, sw));
@@ -1066,7 +1123,10 @@ impl VideoDecoder {
             // next pictures back with a neighbouring packet's tag, so the target's GOP must be
             // decoded in the same steady state as the index pass was.
             Numbering::Packets => self.index.keyframe_before(target).and_then(|k| k.checked_sub(1)),
-            Numbering::OutputOrder => self.index.keyframe_before_number(n as usize),
+            // As for packets where pictures are reordered: a group can be open.
+            Numbering::OutputOrder => {
+                self.index.keyframe_before_number(n as usize).and_then(|k| k.checked_sub(self.reorders.into()))
+            }
         }
         .map(|k| k.saturating_sub(extra));
         // A program or transport stream seeks by byte position, and output-order numbering

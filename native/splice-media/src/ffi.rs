@@ -247,6 +247,8 @@ pub(crate) struct RawStreamProps {
     pub color_range: i32,
     pub color_primaries: i32,
     pub color_trc: i32,
+    /// Pictures the decoder holds back to put them in order: 0 where they come in order.
+    pub video_delay: i32,
 }
 
 pub(crate) fn stream_props(input: &ff::format::context::Input, stream: usize) -> RawStreamProps {
@@ -276,6 +278,7 @@ pub(crate) fn stream_props(input: &ff::format::context::Input, stream: usize) ->
             color_range: par.color_range as i32,
             color_primaries: par.color_primaries as i32,
             color_trc: par.color_trc as i32,
+            video_delay: par.video_delay,
         }
     }
 }
@@ -393,8 +396,12 @@ pub(crate) fn seek_stream(
 /// Whether the container format has no usable index and seeks by scanning timestamps
 /// (MPEG transport and program streams).
 pub(crate) fn input_is_stream_format(input: &ff::format::context::Input) -> bool {
-    let name = input.format().name().to_string();
-    name.split(',').any(|n| matches!(n, "mpegts" | "mpeg" | "mpegvideo" | "h264" | "hevc"))
+    ["mpegts", "mpeg", "mpegvideo", "h264", "hevc"].iter().any(|n| input_is(input, n))
+}
+
+/// Whether the container is read by the demuxer of format `name`.
+pub(crate) fn input_is(input: &ff::format::context::Input, name: &str) -> bool {
+    input.format().name().split(',').any(|n| n == name)
 }
 
 // ---------------------------------------------------------------- hardware decode
@@ -917,11 +924,44 @@ pub(crate) fn stream_index_entries(input: &mut ff::format::context::Input, strea
 
 /// Whether the codec is intra-only (every frame a keyframe: ProRes, DNxHR, ...).
 pub(crate) fn codec_intra_only(id: ff::codec::Id) -> bool {
-    const PROP_INTRA_ONLY: c_int = 1 << 0; // AV_CODEC_PROP_INTRA_ONLY
+    codec_has(id, 1 << 0) // AV_CODEC_PROP_INTRA_ONLY
+}
+
+/// Whether the codec's packets can come in another order than their pictures are shown in.
+pub(crate) fn codec_reorders(id: ff::codec::Id) -> bool {
+    codec_has(id, 1 << 3) // AV_CODEC_PROP_REORDER
+}
+
+fn codec_has(id: ff::codec::Id, property: c_int) -> bool {
     let raw: sys::AVCodecID = id.into();
     // SAFETY: avcodec_descriptor_get accepts any codec id and returns null or a pointer to a
     // static descriptor.
-    unsafe { sys::avcodec_descriptor_get(raw).as_ref() }.is_some_and(|d| d.props & PROP_INTRA_ONLY != 0)
+    unsafe { sys::avcodec_descriptor_get(raw).as_ref() }.is_some_and(|d| d.props & property != 0)
+}
+
+/// Whether a packet makes a picture that is shown. VP8 and VP9 have ones that are only there for
+/// others to be predicted from, and say so in the first bits. (Those of VP9 are mostly in one
+/// packet with a picture that is shown, as AV1's always are.)
+pub(crate) fn packet_is_shown(codec: ff::codec::Id, packet: &ff::Packet) -> bool {
+    let data = packet.data().unwrap_or_default();
+    match (codec, data) {
+        (ff::codec::Id::VP8, [first, ..]) => first & 0x10 != 0,
+        // (Several frames in one packet end in a list of them, which begins as it ends.)
+        (ff::codec::Id::VP9, [.., last])
+            if last & 0xe0 == 0xc0
+                && data.iter().nth_back(1 + (1 + (*last as usize >> 3 & 3)) * (1 + (*last as usize & 7)))
+                    == Some(last) =>
+        {
+            true
+        }
+        (ff::codec::Id::VP9, [first, ..]) => {
+            // The marker (2 bits), the profile (2, and one more of profile 3), then: an earlier
+            // picture shown again, whether it is no keyframe, whether it is shown.
+            let bits = if first & 0x30 == 0x30 { first << 5 } else { first << 4 };
+            bits & 0x80 != 0 || bits & 0x20 != 0
+        }
+        _ => true,
+    }
 }
 
 /// The coded picture size an unopened decoder context was given by its stream parameters.
@@ -1432,5 +1472,27 @@ mod tests {
         let mut nonfree = clean.clone();
         nonfree.libraries[2].configuration.push_str(" --enable-nonfree");
         assert!(!nonfree.lgpl_violations().is_empty());
+    }
+
+    /// The first bits of a VP8 and a VP9 packet, and VP9's list at the end of several frames.
+    #[test]
+    fn packets_say_whether_their_picture_is_shown() {
+        use ff::codec::Id::{H264, VP8, VP9};
+        for (codec, data, shown) in [
+            (VP8, &[0x10u8, 0, 0][..], true),
+            (VP8, &[0x01, 0xff, 0xff], false),
+            // Shown and not, in profile 0 and in profile 3 (one bit more); shown again.
+            (VP9, &[0b1000_0110, 0, 0], true),
+            (VP9, &[0b1000_0100, 0, 0], false),
+            (VP9, &[0b1011_0011, 0, 0], true),
+            (VP9, &[0b1011_0010, 0, 0], false),
+            (VP9, &[0b1000_1000, 0, 0], true),
+            // Two frames of two bytes and of one, the first not shown; then no such list.
+            (VP9, &[0b1000_0100, 0, 0b1000_0110, 0xc1, 2, 1, 0xc1], true),
+            (VP9, &[0b1000_0100, 0, 0, 0, 0xc1], false),
+            (H264, &[0, 0, 0], true),
+        ] {
+            assert_eq!(packet_is_shown(codec, &ff::Packet::copy(data)), shown, "{codec:?} {data:x?}");
+        }
     }
 }

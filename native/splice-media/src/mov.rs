@@ -136,6 +136,11 @@ fn top_box(path: &Path, kind: &[u8; 4], max: u64) -> Option<Vec<u8>> {
 
 const MAX_XML: u64 = 1 << 20;
 
+/// Whether the file is written in fragments, its samples listed piece by piece.
+pub(crate) fn is_fragmented(path: &Path) -> bool {
+    top_box(path, b"moov", MAX_MOOV).is_some_and(|m| child(&m, b"mvex").is_some())
+}
+
 /// The XML document a camera leaves in the file's own `meta` box (Sony's XAVC clip metadata).
 pub(crate) fn camera_xml(path: &Path) -> Option<String> {
     let meta = top_box(path, b"meta", MAX_XML)?;

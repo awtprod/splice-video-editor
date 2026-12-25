@@ -987,7 +987,9 @@ fn the_projects_matrix_is_used_everywhere() {
         let project = dir.join(format!("{matrix}.json"));
         let v = serde_json::json!({"name": "M", "width": 576, "height": 96, "fps": 24,
             "media": [{"id": "m", "name": "log.mkv", "src": file.to_str().unwrap(), "type": "video", "duration": 2,
-                       "colorMatrix": matrix}],
+                       "colorMatrix": matrix},
+                      {"id": "s", "name": "part", "src": file.to_str().unwrap(), "type": "video", "duration": 1,
+                       "parentMediaId": "m", "subclipIn": 0, "subclipOut": 1}],
             "clips": [{"id": "c", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 0}]});
         std::fs::write(&project, v.to_string()).unwrap();
         let app = h.state_mut();
@@ -1002,6 +1004,11 @@ fn the_projects_matrix_is_used_everywhere() {
         let want: [[u8; 3]; 6] = program.clone().try_into().unwrap();
         same(&format!("{matrix}: source"), &view(&h, &h.state().source.view), &want, 1);
         same(&format!("{matrix}: bin"), &on_screen(&mut h, "log.mkv").0, &want, 1);
+        // (A part of it says nothing itself.)
+        h.state_mut().run(Command::OpenSource("s".into())).unwrap();
+        settle(&mut h);
+        same(&format!("{matrix}: a subclip"), &view(&h, &h.state().source.view), &want, 1);
+        same(&format!("{matrix}: its thumbnail"), &on_screen(&mut h, "part").0, &want, 1);
         shown.push(program);
     }
     same("bt709", &shown[0], &RAW, 1);
@@ -1016,7 +1023,7 @@ fn a_files_own_matrix_wins_everywhere_as_in_the_program() {
     let dir = common::scratch("input-own-matrix");
     let lut = inverting_lut(&dir);
     let signal = CODES.map(|p| p.map(|c| (f64::from(c) - 64.0) / 876.0));
-    for (name, tags) in [("709.mkv", ""), ("240.mkv", "colorspace=smpte240m")] {
+    for (name, tags) in [("709.mkv", ""), ("240.mkv", "colorspace=smpte240m"), ("fcc.mkv", "colorspace=fcc")] {
         tm::chart(&dir.join(name), &signal, false, 48, tags);
     }
     let Some((app, rs)) = gpu_app(&dir) else { return };
@@ -1026,6 +1033,7 @@ fn a_files_own_matrix_wins_everywhere_as_in_the_program() {
         ("709.mkv", serde_json::json!({"colorMatrixOverride": "bt601"})),
         ("240.mkv", serde_json::json!({"colorMatrixOverride": "bt601"})),
         ("240.mkv", serde_json::json!({"colorMatrix": "bt709", "colorMatrixOverride": "bt601"})),
+        ("fcc.mkv", serde_json::json!({})),
     ];
     let mut plain = Vec::new();
     for (i, (name, says)) in fields.iter().enumerate() {

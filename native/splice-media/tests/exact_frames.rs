@@ -441,17 +441,22 @@ fn matroska_with_pictures_before_zero() {
     }
     let dir = tm::scratch("before-zero");
     // Groups longer than what is before zero, and several of them in it.
-    for (gop, before) in [("25", "0.4"), ("25", "1.5"), ("5", "0.4"), ("5", "1.7")] {
+    let steady = [("25", "0.4"), ("25", "1.5"), ("5", "0.4"), ("5", "1.7")].map(|(g, b)| (g, b, None));
+    // The last before zero stays on until half a second after it.
+    let paused = ("5", "0.4", Some("(N+15*gte(N,10)+0.1)/25"));
+    for (gop, before, pts) in steady.into_iter().chain([paused]) {
         let codec = ["-c:v", "libx264", "-g", gop, "-bf", "2", "-pix_fmt", "yuv420p"];
-        let spec = tm::Numbered { rate: "25", seconds: 5.0, codec: &codec, ..Default::default() };
+        let spec = tm::Numbered { rate: "25", seconds: 5.0, codec: &codec, pts, ..Default::default() };
         let plain = tm::numbered(&dir.join("plain.mkv"), &spec);
         let file = dir.join(format!("{gop}-{before}.mkv"));
         let (from, to, early) = (plain.to_string_lossy(), file.to_string_lossy(), format!("-{before}"));
         tm::ffmpeg(&["-itsoffset", &early, "-i", &from, "-c", "copy", "-avoid_negative_ts", "disabled", &to]);
-        let what = format!("groups of {gop}, {before} s before zero");
+        let what = format!("groups of {gop}, {before} s before zero, {pts:?}");
         // (ffprobe counts only the pictures that have a time.)
         let mut dec = VideoDecoder::open(&file, &VideoOptions::default()).unwrap();
-        assert_eq!((dec.info().frame_count, dec.index().numbering), (125, Numbering::OutputOrder), "{what}");
+        assert_eq!((dec.info().frame_count, dec.index().numbering), (125, Numbering::Timestamps), "{what}");
+        // (There is nothing else in the file that could begin it.)
+        assert_eq!(dec.info().start_offset.to_f64(), 0.0, "{what}");
         for n in 0..125 {
             assert_eq!(shown_number(&dec.next_frame().unwrap().unwrap()), n, "{what}: played");
         }
