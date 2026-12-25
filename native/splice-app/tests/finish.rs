@@ -386,6 +386,7 @@ fn what_is_hidden_stays_hidden_everywhere_it_is_shown() {
     h.state_mut().run(Command::PasteGrade(vec![clip.clone()])).unwrap();
     assert!(told(&h).contains("What a clip hid is visible now"), "{}", told(&h));
     undo(&mut h);
+    assert!(!told(&h).contains("visible now"), "it is hidden again: {}", told(&h));
     h.state_mut().run(ClipEdit::Copy(vec![other]).into()).unwrap();
     let what = Attributes { colour: true, ..Attributes::default() };
     h.state_mut().run(ClipEdit::Attributes(vec![clip.clone()], what).into()).unwrap();

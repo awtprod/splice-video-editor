@@ -257,7 +257,7 @@ impl SpliceApp {
         let count = before.clips.iter().filter(|c| shows(c)).count();
         if count > 0 {
             let clips = if count == 1 { "a clip".into() } else { format!("{count} clips") };
-            self.notify_failure(format!(
+            self.notify_error(format!(
                 "What {clips} hid is visible now: the hiding went with the old grade. Undo to have it back."
             ));
         }

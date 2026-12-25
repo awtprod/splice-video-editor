@@ -13,7 +13,7 @@ use crate::plan::{Content, LayerPlan};
 use crate::secondary::SecondaryPlan;
 
 /// The strongest grain's spread, of the signal's 0..1.
-const GRAIN: f64 = 0.25;
+const GRAIN: f64 = 0.12;
 
 /// One layer's finishing at one frame. (Its `Debug` form is part of a nested sequence's cache key,
 /// through the frame plan.)

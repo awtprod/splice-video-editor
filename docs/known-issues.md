@@ -18,6 +18,12 @@ What is not built at all is listed under [What it lacks](../README.md#what-it-la
   wrongly too. `dev` writes ordinary paths, and corrects the old ones when it hands work over.
   Meanwhile, relink those clips in Premiere if it says they are offline.
 
+### Going back from `dev` to 0.2.0-alpha.1
+
+- **A part of a picture hidden by a mosaic or a blur is visible in 0.2.0-alpha.1**, which does not know that
+  setting. It keeps the setting in the file and shows, and exports, the picture without it.
+  Meanwhile, hand over a rendered movie instead of the project.
+
 ### In both
 
 - **Exports waiting in the render queue are not kept** (the queue is on `dev`). Quitting asks first;

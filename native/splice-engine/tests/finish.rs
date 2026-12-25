@@ -338,9 +338,9 @@ fn grain_is_new_on_every_frame_and_as_strong_at_a_quarter() {
     let path = plate(&dir, 1);
     let mut e = Engine::new(&gpu, EngineOptions::default());
     let grain =
-        |more: Value| single(&path, json!({"finish": {"grain": with(json!({"amount": 40, "size": 0.3}), more)}}));
+        |more: Value| single(&path, json!({"finish": {"grain": with(json!({"amount": 80, "size": 0.3}), more)}}));
     let p = grain(json!({}));
-    // A calm grey part of the picture (the grain's spread there: 0.1 at a middle grey).
+    // A calm grey part of the picture (of a spread of 0.12 at most).
     let calm = |p: &Pic| spread(p, [0.72, 0.98, 0.05, 0.95]);
     let one = monitor(&mut e, &gpu, &p, 3);
     let full = calm(&one);

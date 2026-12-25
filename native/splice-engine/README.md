@@ -261,8 +261,8 @@ monitor and the export (`splice-render` `colour`).
     project and exports it without the corrections. (Split or trimmed at its start there, a clip's
     correction keyframes stay where they were in it: the reference does not move what it does not
     know.)
-  - No blur of the selection: it needs a pass of its own for each correction, and the corrections
-    are part of the layer's one draw.
+  - A correction can also hide what it selects, by a blur or a mosaic ("Blur, sharpening, grain
+    and what is hidden", below).
 - **LUTs**: 3D (2–65 points) read trilinearly, 1D files through their full curve (up to 65,536
   entries), each with its `domainMin`/`domainMax` mapped onto the table and the intensity mixed
   after the lookup, so the dry part keeps what lies outside the domain (the reference's custom
@@ -300,10 +300,10 @@ Rules are the reference's (`effects_engine.py` `effects_for`, `picture_alpha`, `
 `adjustment_alpha`, `key_params`, `mask_coverage`; `effects.js` for the monitor); the differences
 are in the architecture document ("Phase 3c effects divergences"). They run in each layer's own
 draw on the GPU in f32 (`splice-render` `fx`), the same for the monitor and the export, inside
-nested sequences and multicam angles too. What the reference has is all there is: crop, masks,
+nested sequences and multicam angles too. This is what the reference has: crop, masks,
 chroma key, blend modes, stabilisation and speed ramps (no blur, glow or other filters exist in
 the reference or come from Premiere: `premiere_effects.py` maps only Lumetri, motion, opacity,
-volume and text).
+volume and text). Blur, sharpening and grain, which it has not, are the next section.
 
 - **What draws**: nothing of a clip whose effects are bypassed; a mask, the key or stabilisation
   only when switched on; stabilisation only with an analysis.
@@ -335,6 +335,63 @@ volume and text).
   key, the stabilisation's analysis and settings) is part of the frame plan the nest cache hashes,
   and whether each analysis was ready; the programme choice counts the sources a clip draws, which
   masks, keys and stabilisation do not change (a stabilised clip reads its own file).
+
+### Blur, sharpening, grain and what is hidden
+
+The reference has none of these. `finish` here plans them; `splice-render` `finish` draws them, for
+the monitor at every size, nests, multicam, thumbnails of the program and the export alike.
+
+- **Order**: the whole colour chain (input colour to look LUT) → sharpening → what the secondary
+  corrections hide, from the top down, each a mosaic first and then a blur → the clip's blur →
+  its crop, masks, transform and opacity → grain. Sharpening is before the blur because sharpening a
+  blurred picture only brings its edges back. What is hidden is taken from the picture *before* the
+  sharpening: sharpened writing survives a blur better. Grain is last, on the output's pixels, so that a scaled
+  clip's grain is as fine as the others'.
+- **Light**: blur and mosaic mix linear light, as a lens does; a lamp stays bright and two colours
+  have no dark seam between them. Sharpening and grain work on the signal at 1/2.4, which is near to
+  even steps for the eye: an edge gets as much on its light side as on its dark one, and grain is
+  as visible in the shadows as in the middle. Sharpening changes brightness only (the same amount on red, green and
+  blue), so an edge has no coloured rim. In an HDR program the same, with reference white at 1.
+  Nothing is cut: light over white and colours outside the program's stay.
+- **Sizes** are parts of the picture's height (`blur.amount` 1 is a standard deviation of 1 %), so HD, UHD
+  and a quarter-size monitor show one picture. Of an ordinary clip it is the clip's own picture's height, before it is scaled; of
+  a title and an adjustment clip the program's.
+- **Hidden selections** (`secondaries[].correction.mosaic` and `.blur`, % of the height, keyframes
+  `secondary.<id>.mosaic|blur`): the selection is read as the correction above left the picture.
+  What is outside is the picture without it, to the bit; a soft edge shows part of what is under it (the
+  panel says so). A layer that is drawn smaller than half its size is drawn from some of its pixels only, and
+  fine writing then makes coarse patterns that a blur does not remove. So what is hidden is made there from
+  a picture drawn finer and halved. *A bypassed grade goes on hiding*: the bypass is for judging a
+  look, and a face is not hidden for its look. `effects.bypass` does not uncover either.
+  In an HDR master a hidden part is drawn on every clip; hidden by an adjustment clip it is refused in words, not left out.
+- **Grain** is a function of the output pixel's place, the stored seed, the clip's id and the frame counted from
+  the clip's start (pcg3d on a lattice): the same on every machine and in every export, new on each frame, and
+  a clip that is moved keeps its grain. Its spread is that of the setting at every size (100 % is a
+  standard deviation of 12 % of the signal in the middle greys; film is at 10 to 30 %); black stays black. A copy of a clip has another id, so
+  other grain.
+- **Edges**: past the picture's edge the blur continues with the picture's last pixels; what is
+  transparent weighs nothing, so no black comes in. A clip's blur ends at the clip's edge; a title's
+  goes past its letters.
+- **An amount of zero** adds no pass: the picture is the one without the effect, to the bit, and costs what it does.
+- **How**: a separable Gaussian. A large one is made on a picture halved until 1.6 to 3.2 pixels
+  are left of it, and drawn back with a cubic B-spline (within 0.4 codes of 255 of the exact one at
+  every size tested).
+- **Limits**: on an adjustment clip there is no finer picture to draw from: the composite below
+  it is what it is, so at a strongly reduced monitor size very fine writing may leave a pattern
+  where the full picture has none. An older version of Splice ignores the fields: *it shows what is hidden*.
+
+One layer, ms a frame on the software GPU of a busy 20-core machine (the least of 8 frames of two runs;
+for comparing with each other only; `tests/finish_bench.rs`):
+
+| | 3840×2160 | 960×540 of the same source |
+|---|---|---|
+| Nothing, before and after this change | 42, 41 | 6, 5 |
+| Amounts of zero | 43 | 5 |
+| Blur of 0.1 % / 1 % / 25 % | 483 / 255 / 259 | 38 / 118 / 115 |
+| Sharpening | 355 | 24 |
+| Grain | 53 | 7 |
+| All three | 554 | 85 |
+| A window hidden by a mosaic / a blur | 186 / 246 | 67 / 131 |
 
 ## Not rendered yet
 
