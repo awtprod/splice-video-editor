@@ -185,6 +185,19 @@ fn a_title_is_kept_when_another_clip_is_selected_meanwhile() {
     assert_eq!(h.state().inspector.clip.as_ref(), Some(&two), "the inspector shows the other one now");
 }
 
+/// Also in the one redraw in which Ctrl+S has had the field left and its text is still to be taken.
+#[test]
+fn a_title_is_kept_when_another_clip_is_selected_while_it_is_saved() {
+    let (mut h, one, two) = two_titles("typing-meanwhile-saved", Tab::Inspector);
+    fill(&mut h, "Text", "Typed over");
+    redraw(&mut h, Key::S, Modifiers::COMMAND, None);
+    assert!(!h.ctx.text_edit_focused(), "left");
+    h.state_mut().run(Command::Select(vec![two.clone()], SelectMode::Replace)).unwrap();
+    steps(&mut h, 3);
+    assert_eq!((text(&h, &one), text(&h, &two)), ("Typed over".into(), "Two".into()));
+    assert!(saved(&mut h).contains("\"Typed over\""));
+}
+
 #[test]
 fn what_is_typed_is_saved_and_asked_about_when_closing() {
     let (mut h, one, _) = two_titles("typing-save", Tab::Inspector);
@@ -355,21 +368,22 @@ fn timeline(h: &App<'_>) -> (Vec<(Time, Time)>, Time, bool) {
     (clips, app.doc.editor.time, app.trim.is_some())
 }
 
+/// All of a key in one redraw: the harness makes one for each event it is given.
+fn redraw(h: &mut App<'_>, key: Key, modifiers: Modifiers, text: Option<&str>) {
+    let event = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+    let events = &mut h.input_mut().events;
+    events.push(event(true));
+    events.extend(text.map(|t| Event::Text(t.into())));
+    events.push(event(false));
+    h.step();
+}
+
 /// Ctrl+S, and letters in the redraws after it, the one in which the field is left first.
 fn save_and_type_on(h: &mut App<'_>) {
-    // (All of a key in one redraw: the harness makes one for each event it is given.)
-    let mut redraw = |key: Key, modifiers: Modifiers, text: Option<&str>| {
-        let event = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
-        let events = &mut h.input_mut().events;
-        events.push(event(true));
-        events.extend(text.map(|t| Event::Text(t.into())));
-        events.push(event(false));
-        h.step();
-    };
-    redraw(Key::S, Modifiers::COMMAND, None);
-    redraw(Key::W, Modifiers::NONE, Some("w"));
-    redraw(Key::T, Modifiers::NONE, Some("t"));
-    redraw(Key::X, Modifiers::NONE, Some("x"));
+    redraw(h, Key::S, Modifiers::COMMAND, None);
+    redraw(h, Key::W, Modifiers::NONE, Some("w"));
+    redraw(h, Key::T, Modifiers::NONE, Some("t"));
+    redraw(h, Key::X, Modifiers::NONE, Some("x"));
     steps(h, 2);
 }
 
@@ -422,16 +436,16 @@ fn typing_goes_on_after_a_save() {
     leave(&mut h);
     assert_eq!((caption(&h), timeline(&h)), ("A line wtx".into(), before.clone()));
 
-    // A marker's editor stays open for it.
+    // A marker's editor stays open for it, with the space at the end that the name is saved without.
     h.state_mut().show_tab(Tab::Markers);
     steps(&mut h, 2);
     open_marker(&mut h, 0);
-    fill(&mut h, "Name", "Clap");
+    fill(&mut h, "Name", "Clap ");
     save_and_type_on(&mut h);
     assert!(saved(&mut h).contains("\"Clap\""));
     click(&mut h, "Save");
     steps(&mut h, 2);
-    assert_eq!((marker(&h, 0).0, timeline(&h)), ("Clapwtx".into(), before));
+    assert_eq!((marker(&h, 0).0, timeline(&h)), ("Clap wtx".into(), before));
     assert!(h.query_by_label("Cancel").is_none());
 }
 
