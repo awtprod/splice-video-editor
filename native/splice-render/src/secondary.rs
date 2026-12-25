@@ -177,15 +177,36 @@ impl Secondary {
 }
 
 impl Correction {
+    /// How much of what is below zero (an HDR picture's colours outside Rec. 709) contrast,
+    /// saturation and hue leave. A brightness worked out with it would be far too low, so they
+    /// work without it, as the primary's do. It goes over the first quarter of their way: none of
+    /// them begins with a jump.
+    fn keeps_low(&self) -> f32 {
+        let slope = self.contrast.map_or(0.0, |c| (c[0] - 1.0).abs());
+        let turned = self
+            .matrix
+            .iter()
+            .flat_map(|m| (0..9).map(|i| (m[i / 3][i % 3] - if i % 4 == 0 { 1.0 } else { 0.0 }).abs()));
+        let far = turned.fold(slope, f32::max);
+        (1.0 - 4.0 * far).max(0.0)
+    }
+
     /// One pixel, on the CPU, as the shader does it.
     pub fn apply(&self, rgb: [f32; 3], open: bool) -> [f32; 3] {
         let cut = |v: [f32; 3]| if open { v } else { v.map(|x| x.clamp(0.0, 1.0)) };
         let mut v = cut(rgb);
+        let low = v.map(|x| x.min(0.0) * self.keeps_low());
+        if self.contrast.is_some() || self.matrix.is_some() {
+            v = v.map(|x| x.max(0.0));
+        }
         if let Some([slope, offset]) = self.contrast {
             v = cut(v.map(|x| x * slope + offset));
         }
         if let Some(m) = &self.matrix {
             v = [0, 1, 2].map(|r| m[r][0] * v[0] + m[r][1] * v[1] + m[r][2] * v[2]);
+        }
+        if self.contrast.is_some() || self.matrix.is_some() {
+            v = [0, 1, 2].map(|c| v[c] + low[c]);
         }
         v = cut([0, 1, 2].map(|c| v[c] * self.gains[c]));
         if let Some(w) = &self.wheels {
@@ -361,13 +382,24 @@ fn sec_cut(v: vec3<f32>) -> vec3<f32> {
 }
 fn sec_correct(o: i32, stages: u32, rgb: vec3<f32>) -> vec3<f32> {
     var v = sec_cut(rgb);
+    let low = min(v, vec3<f32>(0.0));
+    var far = 0.0;
+    if ((stages & 3u) != 0u) { v = max(v, vec3<f32>(0.0)); }
     if ((stages & 1u) != 0u) {
         let c = sec.items[o + 5];
         v = sec_cut(v * c.x + vec3<f32>(c.y));
+        far = abs(c.x - 1.0);
     }
     if ((stages & 2u) != 0u) {
-        v = vec3<f32>(dot(sec.items[o + 6].xyz, v), dot(sec.items[o + 7].xyz, v), dot(sec.items[o + 8].xyz, v));
+        let r = sec.items[o + 6].xyz;
+        let g = sec.items[o + 7].xyz;
+        let b = sec.items[o + 8].xyz;
+        v = vec3<f32>(dot(r, v), dot(g, v), dot(b, v));
+        let d = max(max(abs(r - vec3<f32>(1.0, 0.0, 0.0)), abs(g - vec3<f32>(0.0, 1.0, 0.0))), abs(b - vec3<f32>(0.0, 0.0, 1.0)));
+        far = max(far, max(max(d.x, d.y), d.z));
     }
+    // (`Correction::keeps_low`)
+    if ((stages & 3u) != 0u) { v = v + low * max(1.0 - 4.0 * far, 0.0); }
     v = sec_cut(v * sec.items[o + 4].xyz);
     if ((stages & 4u) != 0u) {
         let e = v + sec.items[o + 12].xyz;

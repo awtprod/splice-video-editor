@@ -490,6 +490,14 @@ fn the_eyedropper_and_the_view_end_with_their_correction() {
     on(&mut h);
     click(&mut h, "Remove Correction 1");
     ended(&h, "its removal");
+    // Another grade on the clip, whose correction has the same number.
+    run(&mut h, Command::CopyGrade(b.clone()));
+    h.state_mut().secondaries.open = Some(1);
+    settle(&mut h);
+    on(&mut h);
+    run(&mut h, Command::PasteGrade(vec![a.clone()]));
+    assert_eq!((names(&h, &a), h.state().secondaries.open), (vec!["Sky".to_string()], Some(1)));
+    ended(&h, "another grade");
     // Into a nest and out again, and to another project: there too the clip in hand is "c" and its
     // correction 1.
     let clip = |media: &str| {
@@ -653,6 +661,8 @@ fn a_window_is_drawn_dragged_keyframed_and_exported() {
     let (centre, turned) = (handle(&h, Handle::Move), handle(&h, Handle::Size(1.0, 1.0)));
     let (a, b) = (right - centre, turned - centre);
     assert!((b.x + a.y).abs() < 1.0 && (b.y - a.x).abs() < 1.0, "{a:?} turned is {b:?}");
+    let number = h.query_all_by_label("Correction 1 window rotation").find_map(|n| n.value());
+    assert!(number.as_deref().is_some_and(|v| v.contains("90")), "{number:?}");
     undo(&mut h);
     // "Reset" is of the correction alone.
     let before = list(&h, &clip)[0].clone();
