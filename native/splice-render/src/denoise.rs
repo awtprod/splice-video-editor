@@ -110,8 +110,13 @@ pub enum Show {
 pub const REMOVED_GAIN: f64 = 6.0;
 
 /// The most an octave of a difference may hold to be all noise, and from where it is none of it
-/// (of the energy expected).
-const EXPLAINED: (f32, f32) = (1.6, 3.0);
+/// (of the energy expected). In weak noise what moved stands out by itself. In strong noise a faint
+/// edge does not, and the difference must be more like noise.
+fn explained_by(luma: &Noise) -> (f32, f32) {
+    let strong = ((luma.level - 0.014) / 0.008).clamp(0.0, 1.0) as f32;
+    (1.6 - 0.4 * strong, 3.0 - 0.8 * strong)
+}
+
 /// Octaves a difference is split into.
 const TIME_OCTAVES: usize = 3;
 /// What the averaging of alike places leaves of each octave (of the share its weights say).
@@ -729,7 +734,7 @@ impl Job<'_> {
                 let first = laid.next().expect("brightness is always laid");
                 let under = small.as_ref().map(|s| self.pass(Pass::Down, format, size(s), &[&first], down));
                 if on_luma {
-                    let (e, left) = self.explained(vec![(first, luma)], 1, &strength, near.len());
+                    let (e, left) = self.explained(vec![(first, luma)], 1, &strength, near.len(), explained_by(&seen));
                     let p = used(near.len());
                     y = Some(self.pass(Pass::Merge { colour: false }, LUMA, size(&was.luma), &[&was.luma, &e[0]], p));
                     self.give(e);
@@ -740,7 +745,7 @@ impl Job<'_> {
                 if let (Some(was), Some(small), Some(under)) = (&was.chroma, &small, under) {
                     let mut all: Vec<_> = laid.map(|l| (l, colour)).collect();
                     all.push((under, seen.halved(sub)));
-                    let (e, left) = self.explained(all, 2, small, near.len());
+                    let (e, left) = self.explained(all, 2, small, near.len(), explained_by(&seen));
                     let p = used(near.len());
                     c = Some(self.pass(Pass::Merge { colour: true }, CHROMA, size(was), &[was, &e[0], &e[1]], p));
                     self.give(e);
@@ -972,6 +977,7 @@ impl Job<'_> {
         out: usize,
         strength: &wgpu::Texture,
         near: usize,
+        explained: (f32, f32),
     ) -> (Vec<wgpu::Texture>, wgpu::Texture) {
         let at = size(strength);
         let share = self.take(SHARE, at);
@@ -995,7 +1001,8 @@ impl Job<'_> {
                 self.give(energy.replace(e));
             }
             let e = energy.expect("something is judged");
-            let (lo, hi) = if rest { (EXPLAINED.0 * 1.3, EXPLAINED.1 * 1.5) } else { EXPLAINED };
+            let (lo, hi) = explained;
+            let (lo, hi) = if rest { (lo * 1.3, hi * 1.5) } else { (lo, hi) };
             let p = Params { b: [lo, hi, 0.0, 0.0], i: [apart, i32::from(rest), i32::from(j > 0), 0], ..used(near) };
             for i in 0..out {
                 let more = self.take(format, at);
@@ -1305,7 +1312,7 @@ pub(crate) fn shader(pass: Pass) -> String {
                 // The noise that is left: that of an average with these weights, of frames as unlike one
                 // another as they are seen to be (a codec repeats a still place, noise and all).
                 two(&format!(
-                    "{explain}    out.a = v;\n    let all = p.c.x * dot(w, vec4<f32>(1.0));\n    let alone = (1.0 - all) * (1.0 - all) + p.c.x * p.c.x * dot(w, w);\n    let same = clamp(2.0 * p.c.y * dot(clamp(vec4<f32>(1.0) - much, vec4<f32>(0.0), vec4<f32>(1.0)), p.a) - 1.0, 0.0, 1.0);\n    out.b = vec4<f32>(sqrt(mix(alone, 1.0, same)), 0.0, 0.0, 1.0);\n"
+                    "{explain}    out.a = v;\n    let all = p.c.x * dot(w, vec4<f32>(1.0));\n    let alone = (1.0 - all) * (1.0 - all) + p.c.x * p.c.x * dot(w, w);\n    let same = clamp((p.c.y * dot(clamp(vec4<f32>(1.0) - much, vec4<f32>(0.0), vec4<f32>(1.0)), p.a) - 0.25) / 0.75, 0.0, 1.0);\n    out.b = vec4<f32>(sqrt(mix(alone, 1.0, same)), 0.0, 0.0, 1.0);\n"
                 ))
             } else {
                 one(&format!("{explain}    return v;\n"))
