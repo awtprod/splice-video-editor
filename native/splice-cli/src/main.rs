@@ -186,11 +186,13 @@ fn write_stream(fd: i32, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::fd::FromRawFd as _;
     std::io::stdout().flush()?;
-    // SAFETY: dup(2) of any number is an error or a descriptor that is this file's alone.
-    let mut file = match unsafe { libc::dup(fd) } {
-        -1 => return Err(std::io::Error::last_os_error()),
-        own => unsafe { std::fs::File::from_raw_fd(own) },
-    };
+    // SAFETY: dup(2) of any number is an error or a new descriptor.
+    let own = unsafe { libc::dup(fd) };
+    if own < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the new descriptor is this file's alone.
+    let mut file = unsafe { std::fs::File::from_raw_fd(own) };
     file.write_all(data)
 }
 
