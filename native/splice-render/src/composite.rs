@@ -21,6 +21,7 @@ use splice_media::{AlphaMode, Family, Matrix, Primaries, Range, Transfer};
 
 use crate::colour::{BlendMode, ColourCache, LayerColour, ToneMap};
 use crate::convert::Linearize;
+use crate::finish::{Code, Finish, Finisher, Grid, Work};
 use crate::upload::GpuFrame;
 use crate::{Error, Gpu, Result};
 
@@ -229,6 +230,8 @@ pub struct Layer<'a> {
     pub graphic: bool,
     /// Masks, the chroma key, the stabilised picture, the matte view ([`crate::fx`]).
     pub fx: Option<crate::fx::LayerFx>,
+    /// Sharpen, blur and grain, and what the hidden selections need ([`crate::finish`]).
+    pub finish: Option<Finish>,
 }
 
 impl<'a> Layer<'a> {
@@ -246,8 +249,30 @@ impl<'a> Layer<'a> {
             mode: BlendMode::Normal,
             graphic: false,
             fx: None,
+            finish: None,
         }
     }
+}
+
+/// What a layer is drawn for.
+#[derive(Clone, Copy)]
+enum Stage<'a> {
+    /// The composite.
+    Layer,
+    /// Its picture for the passes of [`crate::finish`], over the whole target (else: its own edges
+    /// are the picture's).
+    Develop { whole: bool },
+    /// How much of it is selected, to be hidden.
+    Mattes,
+    /// The composite, from what the passes made.
+    Finished(&'a Finished),
+}
+
+/// A layer's picture as the passes made it.
+struct Finished {
+    texture: wgpu::Texture,
+    bind: wgpu::BindGroup,
+    grid: Grid,
 }
 
 /// Settings shared by every layer of a composite.
@@ -378,13 +403,21 @@ pub(crate) struct ShaderKey {
     fx_stab: bool,
     /// Draws the alpha as opaque grey.
     fx_matte: bool,
+    /// Draws what the hiding corrections select.
+    mattes: bool,
+    /// Read from what [`crate::finish`] made of it, in the blend space.
+    finished: bool,
+    grain: bool,
+    /// What a finished layer and grain are computed in.
+    code: Option<Code>,
 }
 
 impl ShaderKey {
     /// Takes the working-signal path (colour, tone map or a blend mode).
     fn working(&self) -> bool {
         self.output == OutputMode::Linear
-            && (self.colour
+            && (self.finished
+                || self.colour
                 || self.tone_map
                 || self.camera
                 || self.mode != BlendMode::Normal
@@ -392,7 +425,38 @@ impl ShaderKey {
                 || self.graphic)
     }
 
-    fn of(layer: &Layer<'_>, settings: &ComposeSettings) -> Result<ShaderKey> {
+    fn of(layer: &Layer<'_>, stage: Stage<'_>, settings: &ComposeSettings) -> Result<ShaderKey> {
+        let key = ShaderKey::plain(layer, settings)?;
+        let code = Code::of(settings);
+        Ok(match stage {
+            Stage::Layer => key,
+            Stage::Develop { .. } => ShaderKey { grain: false, code: None, ..key },
+            Stage::Mattes => ShaderKey { mattes: true, grain: false, code: None, ..key },
+            Stage::Finished(f) => ShaderKey {
+                finished: true,
+                code: (key.grain || key.blend_space == BlendSpace::Linear).then_some(code),
+                family: 3,
+                slots: [None; 4],
+                planes: Vec::new(),
+                pixel_exact: f.grid.exact,
+                premultiplied: false,
+                transfer: Transfer::Bt709,
+                colour: false,
+                secondaries: false,
+                graded: false,
+                tone_map: false,
+                camera: false,
+                graphic: false,
+                target_primaries: false,
+                passthrough: false,
+                fx_key: 0,
+                fx_stab: false,
+                ..key
+            },
+        })
+    }
+
+    fn plain(layer: &Layer<'_>, settings: &ComposeSettings) -> Result<ShaderKey> {
         let (frame, transform, blend) = (layer.frame, &layer.transform, layer.blend);
         let layout = &frame.layout;
         let color = &frame.color;
@@ -449,6 +513,9 @@ impl ShaderKey {
         let fx = layer.fx.as_ref();
         let fx_matte = fx.is_some_and(|f| f.matte_view) && settings.output == OutputMode::Linear;
         let fx_stab = fx.is_some_and(|f| f.stabilised.is_some());
+        let grain = !fx_matte
+            && settings.output == OutputMode::Linear
+            && layer.finish.as_ref().is_some_and(|f| f.grain().is_some());
         let stab_exact = fx.and_then(|f| f.stabilised).is_none_or(|s| s.inner.is_pixel_exact());
         Ok(ShaderKey {
             family,
@@ -493,6 +560,10 @@ impl ShaderKey {
             fx_masks: fx.is_some_and(|f| !f.masks.is_empty()),
             fx_stab,
             fx_matte,
+            mattes: false,
+            finished: false,
+            grain,
+            code: grain.then(|| Code::of(settings)),
         })
     }
 }
@@ -535,11 +606,15 @@ struct LayerParams {
     prim2: [[f32; 4]; 3],
     /// `prim` as it is without colour work.
     plain: [[f32; 4]; 3],
+    /// Grain ([`crate::finish::grain_params`]) and heights per pixel of the layer.
+    grain: [f32; 4],
+    grain_seed: [u32; 4],
+    grain_at: [f32; 4],
     /// Masks, key and stabilisation ([`crate::fx`]).
     fx: crate::fx::FxParams,
 }
 
-const PARAM_STRIDE: u64 = 2048;
+const PARAM_STRIDE: u64 = 2304;
 const _: () = assert!(std::mem::size_of::<LayerParams>() as u64 <= PARAM_STRIDE);
 
 /// A picture's display width / height.
@@ -548,14 +623,35 @@ fn picture_aspect(frame: &GpuFrame) -> f64 {
     frame.width as f64 * par / frame.height as f64
 }
 
-fn params(layer: &Layer<'_>, out_w: u32, out_h: u32, settings: &ComposeSettings) -> Result<LayerParams> {
+fn params(
+    layer: &Layer<'_>,
+    stage: Stage<'_>,
+    out_w: u32,
+    out_h: u32,
+    settings: &ComposeSettings,
+) -> Result<LayerParams> {
     let frame = layer.frame;
     let layout = &frame.layout;
     let color = &frame.color;
     let inv = layer.transform.inverse().ok_or(Error::Unsupported("the layer's transform is singular".into()))?;
     let (w, h) = (frame.width as f64, frame.height as f64);
     let crop = layer.crop.unwrap_or(Rect { x0: 0.0, y0: 0.0, x1: w, y1: h });
-    let crop = Rect { x0: crop.x0.max(0.0), y0: crop.y0.max(0.0), x1: crop.x1.min(w), y1: crop.y1.min(h) };
+    let mut crop = Rect { x0: crop.x0.max(0.0), y0: crop.y0.max(0.0), x1: crop.x1.min(w), y1: crop.y1.min(h) };
+    if let Stage::Finished(f) = stage
+        && layer.finish.as_ref().is_some_and(|f| f.alone)
+    {
+        // The blur of text goes on past the text's picture, up to where the layer is cropped.
+        let (g, to) = (&f.grid, &f.grid.to);
+        let x = [-to.c / to.a, (f64::from(g.w) - to.c) / to.a];
+        let y = [-to.f / to.e, (f64::from(g.h) - to.f) / to.e];
+        let all = Rect { x0: x[0].min(x[1]), y0: y[0].min(y[1]), x1: x[0].max(x[1]), y1: y[0].max(y[1]) };
+        crop = layer.crop.map_or(all, |c| Rect {
+            x0: c.x0.max(all.x0),
+            y0: c.y0.max(all.y0),
+            x1: c.x1.min(all.x1),
+            y1: c.y1.min(all.y1),
+        });
+    }
     let ndc = |(x, y): (f64, f64)| [(2.0 * x / out_w as f64 - 1.0) as f32, (1.0 - 2.0 * y / out_h as f64) as f32];
     let t = &layer.transform;
     // The matte view draws the whole picture: what the crop removes is opaque black there (as
@@ -579,6 +675,10 @@ fn params(layer: &Layer<'_>, out_w: u32, out_h: u32, settings: &ComposeSettings)
         gain: if layer.gain.is_finite() { layer.gain.max(0.0) } else { 1.0 },
         ..Default::default()
     };
+    if matches!(stage, Stage::Develop { whole: true } | Stage::Mattes) {
+        p.quad = [[-1.0, 1.0, 1.0, 1.0], [-1.0, -1.0, 1.0, -1.0]];
+        p.crop = [-1e9, -1e9, 1e9, 1e9];
+    }
     if let Some(e) = layer.edge {
         p.edge = [e.normal[0] as f32, e.normal[1] as f32, e.offset as f32, e.softness.max(0.0) as f32];
     }
@@ -666,6 +766,16 @@ fn params(layer: &Layer<'_>, out_w: u32, out_h: u32, settings: &ComposeSettings)
     let m = source_primaries.conversion_to(settings.target_primaries);
     p.prim = m.map(|r| [r[0] as f32, r[1] as f32, r[2] as f32, 0.0]);
     p.plain = p.prim;
+    if let Some((finish, g)) = layer.finish.as_ref().and_then(|f| Some((f, f.grain()?))) {
+        let height = if finish.height > 0.0 { finish.height } else { h };
+        (p.grain, p.grain_seed) = crate::finish::grain_params(g);
+        p.grain_at = [(par / height) as f32, (1.0 / height) as f32, 0.0, 0.0];
+    }
+    if let Stage::Finished(f) = stage {
+        // (It has no planes: their places say where the layer's pixels are in it.)
+        let to = &f.grid.to;
+        p.plane_inv[0] = [to.a as f32, to.e as f32, to.c as f32, to.f as f32];
+    }
     if hdr_graded {
         // Graded in BT.709 linear light (`prim2` goes on to the target's primaries).
         p.prim = source_primaries.conversion_to(Primaries::Bt709).map(|r| [r[0] as f32, r[1] as f32, r[2] as f32, 0.0]);
@@ -673,7 +783,7 @@ fn params(layer: &Layer<'_>, out_w: u32, out_h: u32, settings: &ComposeSettings)
     Ok(p)
 }
 
-const TRANSFER_FNS: &str = r#"
+pub(crate) const TRANSFER_FNS: &str = r#"
 fn bt709_inverse_oetf(e: f32) -> f32 {
     if (e < 0.081) { return e / 4.5; }
     return pow((e + 0.099) / 1.099, 1.0 / 0.45);
@@ -766,6 +876,9 @@ pub(crate) fn generate(key: &ShaderKey) -> String {
     tm: vec4<f32>,
     prim2: array<vec4<f32>, 3>,
     plain: array<vec4<f32>, 3>,
+    grain: vec4<f32>,
+    grain_seed: vec4<u32>,
+    grain_at: vec4<f32>,
     fx: F,
 }
 @group(0) @binding(0) var p0: texture_2d<u32>;
@@ -773,6 +886,7 @@ pub(crate) fn generate(key: &ShaderKey) -> String {
 @group(0) @binding(2) var p2: texture_2d<u32>;
 @group(0) @binding(3) var p3: texture_2d<u32>;
 @group(0) @binding(4) var samp: sampler;
+@group(0) @binding(5) var fin: texture_2d<f32>;
 @group(1) @binding(0) var<uniform> l: L;
 
 @vertex
@@ -840,6 +954,10 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
                 s.push_str(&crate::colour::blend_wgsl(key.mode));
             }
         }
+    }
+    if let Some(code) = &key.code {
+        s.push_str(&code.wgsl());
+        s.push_str(crate::finish::GRAIN_FNS);
     }
     let _ = writeln!(s, "const MATTE_VIEW: bool = {};", key.fx_matte);
     s.push_str(
@@ -1032,7 +1150,13 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     }
     // The key's matte (1 without a key).
     s.push_str("    var keyed = 1.0;\n");
-    let a3 = if key.slots[3].is_some() { "c3" } else { "1.0" };
+    let a3 = if key.finished {
+        "fin_t.a"
+    } else if key.slots[3].is_some() {
+        "c3"
+    } else {
+        "1.0"
+    };
     match key.family {
         0 => {
             s.push_str("    var ycc = vec3<f32>(c0, c1, c2);\n");
@@ -1046,6 +1170,22 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 );
             }
             s.push_str("    var rgb = vec3<f32>(dot(l.m_r.xyz, ycc), dot(l.m_g.xyz, ycc), dot(l.m_b.xyz, ycc));\n");
+        }
+        3 => {
+            s.push_str("    let fin_q = sp * l.plane_inv[0].xy + l.plane_inv[0].zw;\n    let fin_n = vec2<i32>(textureDimensions(fin)) - vec2<i32>(1);\n");
+            s.push_str(if key.pixel_exact {
+                "    let fin_t = textureLoad(fin, clamp(vec2<i32>(floor(fin_q)), vec2<i32>(0), fin_n), 0);\n"
+            } else {
+                r#"    let fin_i = floor(fin_q - vec2<f32>(0.5));
+    let fin_f = fin_q - vec2<f32>(0.5) - fin_i;
+    let fin_a = clamp(vec2<i32>(fin_i), vec2<i32>(0), fin_n);
+    let fin_b = clamp(vec2<i32>(fin_i) + vec2<i32>(1), vec2<i32>(0), fin_n);
+    let fin_t = mix(
+        mix(textureLoad(fin, fin_a, 0), textureLoad(fin, vec2<i32>(fin_b.x, fin_a.y), 0), fin_f.x),
+        mix(textureLoad(fin, vec2<i32>(fin_a.x, fin_b.y), 0), textureLoad(fin, fin_b, 0), fin_f.x), fin_f.y);
+"#
+            });
+            s.push_str("    var rgb = fin_t.rgb;\n    if (fin_t.a > 0.0) { rgb = rgb / fin_t.a; }\n");
         }
         1 => {
             s.push_str("    var rgb = vec3<f32>(c0, c1, c2);\n");
@@ -1085,6 +1225,8 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         // The matte view: the layer's alpha (crop, masks, key, opacity) as opaque grey, on the
         // signal (linearised when the target holds linear light).
         s.push_str("    let mv = alpha * l.opacity;\n");
+        // (It reads no colour; an HDR program's functions are there all the same.)
+        s = s.replace("HDR_IS_PQ", "false");
         match (key.output, key.blend_space, key.display) {
             (OutputMode::Signal, _, _) | (_, BlendSpace::Signal, _) => {
                 s.push_str("    return vec4<f32>(vec3<f32>(mv), 1.0);\n}\n")
@@ -1115,7 +1257,27 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         s.push_str(&body);
         s.push_str("    plain = out;\n    }\n    rgb = source;\n");
     }
-    layer_out(&mut s, key);
+    if key.finished {
+        // (The layer's own curves are in the picture already.)
+        s = s.replace("HDR_IS_PQ", "false");
+        s.push_str(if key.blend_space == BlendSpace::Signal {
+            "    let out = rgb * l.gain;\n"
+        } else {
+            "    let out = select(fin_unsig(fin_sig(rgb) * l.gain), rgb, l.gain == 1.0);\n"
+        });
+    } else {
+        layer_out(&mut s, key);
+    }
+    if key.mattes {
+        s.push_str("    return sec_hidden;\n}\n");
+        return s;
+    }
+    if key.grain {
+        s.push_str("    let ungrained = out;\n    {\n    let out = fin_grain(ungrained, sp * l.grain_at.xy, l.grain, l.grain_seed.xy);\n");
+        blend_out(&mut s, key);
+        s.push_str("}\n");
+        return s;
+    }
     blend_out(&mut s, key);
     s
 }
@@ -1156,7 +1318,7 @@ fn layer_out(s: &mut String, key: &ShaderKey) {
 fn chain_fns(s: &mut String, key: &ShaderKey) {
     s.push_str(&crate::colour::chain_wgsl(key.secondaries));
     if key.secondaries {
-        s.push_str(&crate::secondary::wgsl(key.fx_key != 0 || key.fx_masks));
+        s.push_str(&crate::secondary::wgsl(key.fx_key != 0 || key.fx_masks, key.mattes));
     }
 }
 
@@ -1375,9 +1537,82 @@ fn blend_out(s: &mut String, key: &ShaderKey) {
     }
 }
 
+/// How much of an adjustment is mixed in at a place: its window (crop and masks in frame
+/// coordinates).
+const ADJUST_WINDOW: &str = r#"    let fp = vec2<f32>(dot(adj.t0.xyz, vec3<f32>(pos.xy, 1.0)), dot(adj.t1.xyz, vec3<f32>(pos.xy, 1.0)));
+    let uv = fp / adj.frame.xy;
+    var win = fx_masks(uv);
+    if (adj.fx.head.z >= 4.0) {
+        let c = adj.fx.crop;
+        let aspect = adj.frame.x / adj.frame.y;
+        let d = min(min((uv.x - c.x) * aspect, (1.0 - c.y - uv.x) * aspect), min(uv.y - c.z, 1.0 - c.w - uv.y));
+        var cw = select(0.0, 1.0, d >= 0.0);
+        if (adj.fx.head.w > 0.0) { cw = clamp(d / adj.fx.head.w, 0.0, 1.0); }
+        win = win * cw;
+    }
+"#;
+
+/// The adjustment passes' uniform block, backdrop and vertex shader.
+const ADJUST_HEAD: &str = r#"
+struct A {
+    v: vec4<f32>,
+    t0: vec4<f32>,
+    t1: vec4<f32>,
+    frame: vec4<f32>,
+    grain: vec4<f32>,
+    grain_seed: vec4<u32>,
+    grain_at: vec4<f32>,
+    fx: F,
+}
+@group(1) @binding(0) var<uniform> adj: A;
+@group(3) @binding(0) var backdrop: texture_2d<f32>;
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+}
+"#;
+
+/// The last pass of an adjustment with [`crate::finish`]: the finished picture over the one below
+/// it, by the opacity and the window.
+fn adjust_finished_shader(code: &Code) -> String {
+    let mut s = String::from(TRANSFER_FNS);
+    s.push_str(&code.wgsl());
+    s.push_str(crate::finish::GRAIN_FNS);
+    s.push_str(crate::fx::FX_STRUCT);
+    s.push_str(&crate::fx::fx_fns("adj.fx"));
+    s.push_str(ADJUST_HEAD);
+    s.push_str("@group(0) @binding(5) var fin: texture_2d<f32>;\n@fragment\nfn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {\n    let bd = textureLoad(backdrop, vec2<i32>(pos.xy), 0);\n");
+    s.push_str(ADJUST_WINDOW);
+    s.push_str(
+        r#"    let much = adj.v.x * win;
+    // (Outside the frame, a monitor's bars.)
+    let at = vec2<i32>(floor(pos.xy - adj.grain_at.zw));
+    let n = vec2<i32>(textureDimensions(fin));
+    if (much <= 0.0 || at.x < 0 || at.y < 0 || at.x >= n.x || at.y >= n.y) { return bd; }
+    var now = textureLoad(fin, at, 0);
+    if (adj.grain.w > 0.5 && now.a > 0.0) {
+        now = vec4<f32>(fin_grain(now.rgb / now.a, fp * adj.grain_at.xy, adj.grain, adj.grain_seed.xy) * now.a, now.a);
+    }
+    if (much >= 1.0) { return now; }
+    return bd + (now - bd) * much;
+}
+"#,
+    );
+    s
+}
+
 /// The adjustment pass: the backdrop's straight colour into the working signal, the chain, back,
-/// mixed by the opacity, premultiplied again.
-fn adjust_shader(space: BlendSpace, display: bool, windowed: bool, secondaries: bool, graded: bool) -> String {
+/// mixed by the opacity, premultiplied again. `mattes`: how much the hiding corrections select,
+/// instead.
+fn adjust_shader(
+    space: BlendSpace,
+    display: bool,
+    windowed: bool,
+    secondaries: bool,
+    graded: bool,
+    mattes: bool,
+) -> String {
     let mut s = String::from(TRANSFER_FNS);
     s.push_str(if display {
         "fn encode_w(l: f32) -> f32 { return sgn(l) * pow(abs(l), 1.0 / 2.4); }\nfn decode_w(e: f32) -> f32 { return sgn(e) * pow(abs(e), 2.4); }\n"
@@ -1386,7 +1621,7 @@ fn adjust_shader(space: BlendSpace, display: bool, windowed: bool, secondaries: 
     });
     s.push_str(&crate::colour::chain_wgsl(secondaries));
     if secondaries {
-        s.push_str(&crate::secondary::wgsl(windowed));
+        s.push_str(&crate::secondary::wgsl(windowed, mattes));
     }
     let (to_w, from_w) = if space == BlendSpace::Signal {
         ("straight", "g")
@@ -1400,18 +1635,7 @@ fn adjust_shader(space: BlendSpace, display: bool, windowed: bool, secondaries: 
     // The window (crop and masks in frame coordinates): 1 without one.
     let window = if windowed {
         s.push_str(&crate::fx::fx_fns("adj.fx"));
-        r#"    let fp = vec2<f32>(dot(adj.t0.xyz, vec3<f32>(pos.xy, 1.0)), dot(adj.t1.xyz, vec3<f32>(pos.xy, 1.0)));
-    let uv = fp / adj.frame.xy;
-    var win = fx_masks(uv);
-    if (adj.fx.head.z >= 4.0) {
-        let c = adj.fx.crop;
-        let aspect = adj.frame.x / adj.frame.y;
-        let d = min(min((uv.x - c.x) * aspect, (1.0 - c.y - uv.x) * aspect), min(uv.y - c.z, 1.0 - c.w - uv.y));
-        var cw = select(0.0, 1.0, d >= 0.0);
-        if (adj.fx.head.w > 0.0) { cw = clamp(d / adj.fx.head.w, 0.0, 1.0); }
-        win = win * cw;
-    }
-"#
+        ADJUST_WINDOW
     } else {
         "    let win = 1.0;\n"
     };
@@ -1421,18 +1645,17 @@ fn adjust_shader(space: BlendSpace, display: bool, windowed: bool, secondaries: 
         _ => "",
     };
     // Where no correction selects anything there is nothing to draw.
-    let untouched = if secondaries && !graded { "    if (sec_left == 1.0) { return bd; }\n" } else { "" };
+    let untouched = if mattes {
+        "    return sec_hidden;\n"
+    } else if secondaries && !graded {
+        "    if (sec_left == 1.0) { return bd; }\n"
+    } else {
+        ""
+    };
+    s.push_str(ADJUST_HEAD);
     let _ = write!(
         s,
         r#"
-struct A {{ v: vec4<f32>, t0: vec4<f32>, t1: vec4<f32>, frame: vec4<f32>, fx: F }}
-@group(1) @binding(0) var<uniform> adj: A;
-@group(3) @binding(0) var backdrop: texture_2d<f32>;
-@vertex
-fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{
-    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
-}}
 @fragment
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{
     let bd = textureLoad(backdrop, vec2<i32>(pos.xy), 0);
@@ -1455,7 +1678,24 @@ struct AdjustParams {
     t0: [f32; 4],
     t1: [f32; 4],
     frame: [f32; 4],
+    grain: [f32; 4],
+    grain_seed: [u32; 4],
+    /// Heights per frame pixel; where the frame begins in the target.
+    grain_at: [f32; 4],
     fx: crate::fx::FxParams,
+}
+
+/// What an adjustment pass is drawn for.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct AdjustKey {
+    space: BlendSpace,
+    /// Display-referred.
+    display: bool,
+    windowed: bool,
+    secondaries: bool,
+    /// It has colour work besides them.
+    graded: bool,
+    mattes: bool,
 }
 
 /// Draws layers into a 16-bit float target. Pipelines are generated per pixel layout and kept.
@@ -1469,8 +1709,13 @@ pub struct Compositor {
     backdrop_layout: wgpu::BindGroupLayout,
     /// A copy of the target under a blend-mode layer, and its bind group.
     backdrop: Option<(wgpu::Texture, wgpu::BindGroup)>,
-    /// Adjustment passes by (blend space, display-referred, windowed, with secondaries, graded besides).
-    adjust: HashMap<(BlendSpace, bool, bool, bool, bool), wgpu::RenderPipeline>,
+    adjust: HashMap<AdjustKey, wgpu::RenderPipeline>,
+    /// The last pass of adjustments with a finish.
+    adjust_finished: HashMap<Code, wgpu::RenderPipeline>,
+    adjust_finished_layout: wgpu::PipelineLayout,
+    /// The passes of [`crate::finish`], and the layout a layer is drawn from them with.
+    finisher: Finisher,
+    finished_layout: wgpu::PipelineLayout,
     adjust_layout: wgpu::PipelineLayout,
     adjust_uniform_layout: wgpu::BindGroupLayout,
     empty_bind: wgpu::BindGroup,
@@ -1560,6 +1805,21 @@ impl Compositor {
             ],
             immediate_size: 0,
         });
+        let finisher = Finisher::new(gpu);
+        let finished = |label, params: &wgpu::BindGroupLayout| {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &[
+                    Some(&finisher.drawn),
+                    Some(params),
+                    Some(&colour.layout),
+                    Some(&backdrop_layout),
+                ],
+                immediate_size: 0,
+            })
+        };
+        let finished_layout = finished("finished layer", &uniform_layout);
+        let adjust_finished_layout = finished("finished adjustment", &adjust_uniform_layout);
         let capacity = 16;
         let (uniform, uniform_bind) = Self::uniforms(device, &uniform_layout, capacity);
         Compositor {
@@ -1571,6 +1831,10 @@ impl Compositor {
             backdrop_layout,
             backdrop: None,
             adjust: HashMap::new(),
+            adjust_finished: HashMap::new(),
+            adjust_finished_layout,
+            finisher,
+            finished_layout,
             adjust_layout,
             adjust_uniform_layout,
             empty_bind,
@@ -1618,7 +1882,11 @@ impl Compositor {
                 Blend::Over => Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                 Blend::Replace => None,
             };
-            let layout = if key.working() { &self.full_layout } else { &self.pipeline_layout };
+            let layout = match key {
+                _ if key.finished => &self.finished_layout,
+                _ if key.working() => &self.full_layout,
+                _ => &self.pipeline_layout,
+            };
             let pipeline = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("layer"),
                 layout: Some(layout),
@@ -1696,24 +1964,131 @@ impl Compositor {
         layers: &[Layer<'_>],
         clear: bool,
     ) -> Result<wgpu::SubmissionIndex> {
+        self.finisher.tick();
+        let finished: Vec<Option<Finished>> =
+            layers.iter().map(|l| self.finish_layer(gpu, l)).collect::<Result<_>>()?;
+        let stages: Vec<(&Layer<'_>, Stage<'_>)> =
+            layers.iter().zip(&finished).map(|(l, f)| (l, f.as_ref().map_or(Stage::Layer, Stage::Finished))).collect();
+        let drawn = self.draw_stages(gpu, target, &stages, clear.then_some(self.settings.background));
+        finished.into_iter().flatten().for_each(|f| self.finisher.give(f.texture));
+        drawn
+    }
+
+    /// A layer's picture with what needs its neighbours done ([`crate::finish`]; `None`: nothing
+    /// does). It is submitted, for a composite that is submitted after it.
+    fn finish_layer(&mut self, gpu: &Gpu, layer: &Layer<'_>) -> Result<Option<Finished>> {
+        let none = Finish::default();
+        let finish = layer.finish.as_ref().unwrap_or(&none);
+        let Some(work) = Work::of(finish, layer.colour.as_ref()) else { return Ok(None) };
+        if self.settings.output != OutputMode::Linear {
+            return Err(Error::Unsupported("a blur, a mosaic or sharpening in a signal composite".into()));
+        }
+        let (w, h) = (f64::from(layer.frame.width), f64::from(layer.frame.height));
+        let par = layer.frame.sample_aspect_ratio.map_or(1.0, |r| r.to_f64()).clamp(0.01, 100.0);
+        let height = if finish.height > 0.0 { finish.height } else { h };
+        let all = Rect { x0: 0.0, y0: 0.0, x1: w, y1: h };
+        // (What a crop takes away is not mixed into the rest; text is cropped after its blur.)
+        let part = layer.crop.filter(|_| !finish.alone).map_or(all, |c| Rect {
+            x0: c.x0.clamp(0.0, w),
+            y0: c.y0.clamp(0.0, h),
+            x1: c.x1.clamp(0.0, w),
+            y1: c.y1.clamp(0.0, h),
+        });
+        let far = if finish.alone { work.reach() } else { (0.0, 0.0) };
+        let pad = |sx: f64, sy: f64| {
+            let side = |s: f64| if s > 0.0 { crate::finish::reach(s) } else { 0.0 };
+            (side(far.0 * height / par * sx), side(far.1 * height * sy))
+        };
+        let most = gpu.device.limits().max_texture_dimension_2d;
+        let grid = Grid::of(&layer.transform, part, pad, most);
+        let unit = (height / par * grid.to.a.abs(), height * grid.to.e.abs());
+        let picture = self.finisher.take(gpu, grid.w, grid.h)?;
+        let mut alone = Layer { graphic: layer.graphic, ..Layer::new(layer.frame, grid.to) };
+        alone.colour = layer.colour.as_ref().and_then(crate::finish::colour_alone);
+        alone.fx = layer.fx.as_ref().map(|f| crate::fx::LayerFx {
+            key: f.key,
+            stabilised: f.stabilised,
+            ..Default::default()
+        });
+        let develop = Stage::Develop { whole: !finish.alone };
+        self.draw_stages(gpu, &picture, &[(&alone, develop)], Some([0.0; 4]))?;
+        let times = crate::finish::finer(&grid);
+        let mut fine = None;
+        if times > 0 && (!work.hides.is_empty() || work.blurs_calm(unit)) {
+            let (w, h) = ((grid.w << times).min(most), (grid.h << times).min(most));
+            if (w, h) == (grid.w << times, grid.h << times) {
+                let k = f64::from(1u32 << times);
+                alone.transform = grid.to.then(Affine::scale(k, k));
+                let picture = self.finisher.take(gpu, w, h)?;
+                self.draw_stages(gpu, &picture, &[(&alone, develop)], Some([0.0; 4]))?;
+                alone.transform = grid.to;
+                fine = Some((picture, times));
+            }
+        }
+        let mut mattes = Vec::new();
+        alone.blend = Blend::Replace;
+        for colour in work.mattes() {
+            let matte = self.finisher.take(gpu, grid.w, grid.h)?;
+            alone.colour = Some(colour);
+            self.draw_stages(gpu, &matte, &[(&alone, Stage::Mattes)], Some([0.0; 4]))?;
+            mattes.push(matte);
+        }
+        let middle = grid.to.apply(w / 2.0, h / 2.0);
+        let texture = self.passes(gpu, picture, fine, mattes, &work, unit, middle)?;
+        let bind = self.finisher.bind_drawn(gpu, &texture);
+        Ok(Some(Finished { texture, bind, grid }))
+    }
+
+    /// Does `work` on a developed picture and submits it.
+    #[allow(clippy::too_many_arguments)]
+    fn passes(
+        &mut self,
+        gpu: &Gpu,
+        picture: wgpu::Texture,
+        fine: Option<(wgpu::Texture, u32)>,
+        mattes: Vec<wgpu::Texture>,
+        work: &Work<'_>,
+        unit: (f64, f64),
+        middle: (f64, f64),
+    ) -> Result<wgpu::Texture> {
+        let code = Code::of(&self.settings);
+        let scopes = crate::convert::Scopes::push(gpu);
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("finish") });
+        let done = self.finisher.run(gpu, &mut encoder, picture, fine, &mattes, work, unit, middle, code);
+        gpu.submit([encoder.finish()]);
+        mattes.into_iter().for_each(|m| self.finisher.give(m));
+        scopes.pop()?;
+        done
+    }
+
+    /// Draws layers as their stages say, over `background` or (`None`) what is there.
+    fn draw_stages(
+        &mut self,
+        gpu: &Gpu,
+        target: &wgpu::Texture,
+        layers: &[(&Layer<'_>, Stage<'_>)],
+        clear: Option<[f64; 4]>,
+    ) -> Result<wgpu::SubmissionIndex> {
         if target.format() != TARGET_FORMAT {
             return Err(Error::Unsupported(format!("composite target must be {TARGET_FORMAT:?}")));
         }
         let (w, h) = (target.width(), target.height());
         let settings = self.settings;
+        let background = clear.unwrap_or(settings.background);
+        let clear = clear.is_some();
         let scopes = crate::convert::Scopes::push(gpu);
         let result = (|| {
             let mut keys = Vec::with_capacity(layers.len());
             let mut colour_binds: Vec<Option<wgpu::BindGroup>> = Vec::with_capacity(layers.len());
             self.staging.clear();
-            for layer in layers {
-                let key = ShaderKey::of(layer, &settings)?;
+            for &(layer, stage) in layers {
+                let key = ShaderKey::of(layer, stage, &settings)?;
                 colour_binds.push(match &layer.colour {
                     Some(c) if key.colour => Some(self.colour.bind(gpu, c, picture_aspect(layer.frame))?),
                     _ => None,
                 });
                 keys.push(key);
-                let p = params(layer, w, h, &settings)?;
+                let p = params(layer, stage, w, h, &settings)?;
                 let at = self.staging.len();
                 self.staging.resize(at + PARAM_STRIDE as usize, 0);
                 self.staging[at..at + std::mem::size_of::<LayerParams>()].copy_from_slice(bytemuck::bytes_of(&p));
@@ -1759,7 +2134,7 @@ impl Compositor {
                 if start < layers.len() && keys[start].working() && keys[start].mode != BlendMode::Normal {
                     if first && clear {
                         // Nothing drawn yet: the backdrop is the background.
-                        self.clear_pass(&mut encoder, &view, settings.background);
+                        self.clear_pass(&mut encoder, &view, background);
                     }
                     let (bd, _) = self.backdrop.as_ref().expect("made above");
                     encoder.copy_texture_to_texture(
@@ -1769,7 +2144,7 @@ impl Compositor {
                     );
                     first = false;
                 }
-                let [r, g, b, a] = settings.background;
+                let [r, g, b, a] = background;
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("composite"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1792,9 +2167,10 @@ impl Compositor {
                 });
                 first = false;
                 for i in start..end {
-                    let (layer, key) = (&layers[i], &keys[i]);
+                    let ((layer, stage), key) = (&layers[i], &keys[i]);
                     pass.set_pipeline(&self.pipelines[key]);
-                    pass.set_bind_group(0, &layer.frame.bind, &[]);
+                    let picture = if let Stage::Finished(f) = stage { &f.bind } else { &layer.frame.bind };
+                    pass.set_bind_group(0, picture, &[]);
                     pass.set_bind_group(1, &self.uniform_bind, &[(i as u64 * PARAM_STRIDE) as u32]);
                     if key.working() {
                         pass.set_bind_group(2, colour_binds[i].as_ref().unwrap_or(&self.no_colour), &[]);
@@ -1806,7 +2182,7 @@ impl Compositor {
                 start = end;
             }
             let submission = gpu.submit([encoder.finish()]);
-            for layer in layers {
+            for (layer, _) in layers {
                 layer.frame.mark_used(&submission);
             }
             Ok(submission)
@@ -1885,129 +2261,289 @@ impl Compositor {
         opacity: f32,
         window: Option<&crate::fx::AdjustWindow>,
     ) -> Result<wgpu::SubmissionIndex> {
+        self.adjust_pass(gpu, target, target, colour, opacity, window)
+    }
+
+    /// [`Compositor::adjust_in`] with sharpen, blur, grain and hidden selections
+    /// ([`crate::finish`]). Sizes are fractions of the frame's height.
+    pub fn adjust_finished(
+        &mut self,
+        gpu: &Gpu,
+        target: &wgpu::Texture,
+        colour: Option<&LayerColour>,
+        opacity: f32,
+        window: &crate::fx::AdjustWindow,
+        finish: &Finish,
+    ) -> Result<wgpu::SubmissionIndex> {
+        let work = Work::of(finish, colour);
+        if work.is_none() && finish.grain().is_none() {
+            let empty = LayerColour { chain: Default::default(), mix: 0.0, secondaries: None };
+            return self.adjust_in(gpu, target, colour.unwrap_or(&empty), opacity, Some(window));
+        }
+        self.finisher.tick();
+        let (w, h) = (target.width(), target.height());
+        // The frame's place in the target: a monitor's bars are not part of the picture.
+        let (fw, fh) = (f64::from(window.frame.0.max(1)), f64::from(window.frame.1.max(1)));
+        let to_target = window.to_frame.inverse().unwrap_or(Affine::IDENTITY);
+        let side = |a: f64, b: f64, n: u32| {
+            let first = (a.min(b) - 0.5 - 1e-3).ceil().clamp(0.0, f64::from(n - 1));
+            let last = (a.max(b) - 0.5 + 1e-3).ceil().clamp(first + 1.0, f64::from(n));
+            (first as u32, (last - first) as u32)
+        };
+        let ((x0, y0), (x1, y1)) = (to_target.apply(0.0, 0.0), to_target.apply(fw, fh));
+        let ((x, pw), (y, ph)) = (side(x0, x1, w), side(y0, y1, h));
+        let whole = crate::fx::AdjustWindow { crop: None, masks: Vec::new(), ..window.clone() };
+        let cut = |this: &mut Self, from: wgpu::Texture| -> Result<wgpu::Texture> {
+            if (pw, ph) == (w, h) {
+                return Ok(from);
+            }
+            let to = this.finisher.take(gpu, pw, ph)?;
+            let mut e = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("adjust") });
+            let origin = wgpu::Origin3d { x, y, z: 0 };
+            e.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo { origin, ..from.as_image_copy() },
+                to.as_image_copy(),
+                wgpu::Extent3d { width: pw, height: ph, depth_or_array_layers: 1 },
+            );
+            gpu.submit([e.finish()]);
+            this.finisher.give(from);
+            Ok(to)
+        };
+        // The picture below, graded.
+        let below = self.finisher.take(gpu, w, h)?;
+        let own = colour.and_then(crate::finish::colour_alone);
+        let own = own.unwrap_or_else(|| LayerColour { chain: Default::default(), mix: 0.0, secondaries: None });
+        self.adjust_pass(gpu, target, &below, &own, 1.0, Some(&whole))?;
+        let mut done = cut(self, below)?;
+        if let Some(work) = &work {
+            let mut mattes = Vec::new();
+            for c in work.mattes() {
+                let matte = self.finisher.take(gpu, w, h)?;
+                self.adjust_pass(gpu, target, &matte, &c, 1.0, Some(&whole))?;
+                mattes.push(cut(self, matte)?);
+            }
+            let unit = (fh * to_target.a.abs(), fh * to_target.e.abs());
+            let middle = to_target.apply(fw / 2.0, fh / 2.0);
+            let middle = (middle.0 - f64::from(x), middle.1 - f64::from(y));
+            done = self.passes(gpu, done, None, mattes, work, unit, middle)?;
+        }
+        let drawn = self.adjust_last(gpu, target, &done, opacity, window, finish, (x, y));
+        self.finisher.give(done);
+        drawn
+    }
+
+    /// The finished picture over the target, by the opacity and the window, with the grain.
+    #[allow(clippy::too_many_arguments)]
+    fn adjust_last(
+        &mut self,
+        gpu: &Gpu,
+        target: &wgpu::Texture,
+        done: &wgpu::Texture,
+        opacity: f32,
+        window: &crate::fx::AdjustWindow,
+        finish: &Finish,
+        at: (u32, u32),
+    ) -> Result<wgpu::SubmissionIndex> {
+        let mut p = AdjustParams::of(target, opacity, 0.0, Some(window));
+        if let Some(g) = finish.grain() {
+            (p.grain, p.grain_seed) = crate::finish::grain_params(g);
+        }
+        let per = 1.0 / window.frame.1.max(1) as f32;
+        p.grain_at = [per, per, at.0 as f32, at.1 as f32];
+        let code = Code::of(&self.settings);
+        let scopes = crate::convert::Scopes::push(gpu);
+        if !self.adjust_finished.contains_key(&code) {
+            let made = adjust_pipeline(gpu, &self.adjust_finished_layout, adjust_finished_shader(&code));
+            self.adjust_finished.insert(code, made);
+        }
+        let bind = self.finisher.bind_drawn(gpu, done);
+        let ubind = self.adjust_uniform(gpu, &p);
+        self.ensure_backdrop(gpu, target.width(), target.height());
+        let binds = [&bind, &ubind, &self.no_colour];
+        let drawn = self.adjust_draw(gpu, target, target, &self.adjust_finished[&code], binds);
+        scopes.pop()?;
+        Ok(drawn)
+    }
+
+    fn adjust_uniform(&self, gpu: &Gpu, p: &AdjustParams) -> wgpu::BindGroup {
+        let uniform = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("adjust params"),
+            size: std::mem::size_of::<AdjustParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        gpu.queue.write_buffer(&uniform, 0, bytemuck::bytes_of(p));
+        gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("adjust params"),
+            layout: &self.adjust_uniform_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
+        })
+    }
+
+    /// Copies `from` to the backdrop (made for its size already) and draws over all of `into`.
+    fn adjust_draw(
+        &self,
+        gpu: &Gpu,
+        from: &wgpu::Texture,
+        into: &wgpu::Texture,
+        pipeline: &wgpu::RenderPipeline,
+        binds: [&wgpu::BindGroup; 3],
+    ) -> wgpu::SubmissionIndex {
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("adjust") });
+        let (bd, bd_bind) = self.backdrop.as_ref().expect("made before");
+        encoder.copy_texture_to_texture(
+            from.as_image_copy(),
+            bd.as_image_copy(),
+            wgpu::Extent3d { width: from.width(), height: from.height(), depth_or_array_layers: 1 },
+        );
+        {
+            let view = into.create_view(&Default::default());
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("adjust"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(pipeline);
+            for (i, b) in binds.into_iter().enumerate() {
+                pass.set_bind_group(i as u32, b, &[]);
+            }
+            pass.set_bind_group(3, bd_bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        gpu.submit([encoder.finish()])
+    }
+
+    /// The adjustment pass over `target` into `into` (the same texture, or one of its size): the
+    /// graded picture, or what `colour` says is to be drawn of its selections.
+    fn adjust_pass(
+        &mut self,
+        gpu: &Gpu,
+        target: &wgpu::Texture,
+        into: &wgpu::Texture,
+        colour: &LayerColour,
+        opacity: f32,
+        window: Option<&crate::fx::AdjustWindow>,
+    ) -> Result<wgpu::SubmissionIndex> {
         if target.format() != TARGET_FORMAT || !target.usage().contains(wgpu::TextureUsages::COPY_SRC) {
             return Err(Error::Unsupported("an adjustment needs an Rgba16Float target that can be copied from".into()));
         }
         let (w, h) = (target.width(), target.height());
         let settings = self.settings;
         let display = settings.linearize == Linearize::Display;
-        let key = (
-            settings.blend_space,
+        let key = AdjustKey {
+            space: settings.blend_space,
             display,
-            window.is_some(),
-            colour.secondaries.is_some(),
-            !colour.chain.is_identity(),
-        );
+            windowed: window.is_some(),
+            secondaries: colour.secondaries.is_some(),
+            graded: !colour.chain.is_identity(),
+            mattes: colour.secondaries.as_ref().is_some_and(|s| s.mattes.is_some()),
+        };
         let frame = window.map_or((w, h), |win| (win.frame.0.max(1), win.frame.1.max(1)));
         let scopes = crate::convert::Scopes::push(gpu);
         let result = (|| {
             let bind = self.colour.bind(gpu, colour, frame.0 as f64 / frame.1 as f64)?;
             self.ensure_backdrop(gpu, w, h);
             if !self.adjust.contains_key(&key) {
-                let source = adjust_shader(key.0, key.1, key.2, key.3, key.4);
-                let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("adjust"),
-                    source: wgpu::ShaderSource::Wgsl(source.into()),
-                });
-                let pipeline = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("adjust"),
-                    layout: Some(&self.adjust_layout),
-                    vertex: wgpu::VertexState {
-                        module: &module,
-                        entry_point: Some("vs"),
-                        buffers: &[],
-                        compilation_options: Default::default(),
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &module,
-                        entry_point: Some("fs"),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: TARGET_FORMAT,
-                            blend: None,
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                        compilation_options: Default::default(),
-                    }),
-                    primitive: Default::default(),
-                    depth_stencil: None,
-                    multisample: Default::default(),
-                    multiview_mask: None,
-                    cache: None,
-                });
-                self.adjust.insert(key, pipeline);
+                let source =
+                    adjust_shader(key.space, key.display, key.windowed, key.secondaries, key.graded, key.mattes);
+                let made = adjust_pipeline(gpu, &self.adjust_layout, source);
+                self.adjust.insert(key, made);
             }
-            let mut p = AdjustParams {
-                v: [opacity.clamp(0.0, 1.0), colour.mix.clamp(0.0, 1.0), 0.0, 0.0],
-                t0: [1.0, 0.0, 0.0, 0.0],
-                t1: [0.0, 1.0, 0.0, 0.0],
-                frame: [w as f32, h as f32, 0.0, 0.0],
-                fx: Default::default(),
-            };
-            if let Some(win) = window {
-                let t = &win.to_frame;
-                p.t0 = [t.a as f32, t.b as f32, t.c as f32, 0.0];
-                p.t1 = [t.d as f32, t.e as f32, t.f as f32, 0.0];
-                p.frame = [frame.0 as f32, frame.1 as f32, 0.0, 0.0];
-                p.fx.masks(&win.masks, frame.0 as f64 / frame.1 as f64);
-                if let Some([l, r, t, b, f]) = win.crop {
-                    p.fx.head[2] = 4.0;
-                    p.fx.head[3] = f as f32;
-                    p.fx.crop = [l as f32, r as f32, t as f32, b as f32];
-                }
-            }
-            let uniform = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("adjust params"),
-                size: std::mem::size_of::<AdjustParams>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            gpu.queue.write_buffer(&uniform, 0, bytemuck::bytes_of(&p));
-            let ubind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("adjust params"),
-                layout: &self.adjust_uniform_layout,
-                entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
-            });
-            let mut encoder =
-                gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("adjust") });
-            let (bd, bd_bind) = self.backdrop.as_ref().expect("made above");
-            encoder.copy_texture_to_texture(
-                target.as_image_copy(),
-                bd.as_image_copy(),
-                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-            );
-            {
-                let view = target.create_view(&Default::default());
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("adjust"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(&self.adjust[&key]);
-                pass.set_bind_group(0, &self.empty_bind, &[]);
-                pass.set_bind_group(1, &ubind, &[]);
-                pass.set_bind_group(2, &bind, &[]);
-                pass.set_bind_group(3, bd_bind, &[]);
-                pass.draw(0..3, 0..1);
-            }
-            Ok(gpu.submit([encoder.finish()]))
+            let p = AdjustParams::of(target, opacity, colour.mix, window);
+            let ubind = self.adjust_uniform(gpu, &p);
+            Ok(self.adjust_draw(gpu, target, into, &self.adjust[&key], [&self.empty_bind, &ubind, &bind]))
         })();
         scopes.pop()?;
         result
     }
 
+    /// A frame begins, for a caller that makes one frame by several composites (nested sequences,
+    /// adjustment layers): textures none of the last frames used are let go. Without it every
+    /// composite counts as a frame.
+    pub fn begin_frame(&mut self) {
+        self.finisher.begin_frame();
+    }
+
     /// Drops cached colour tables and LUTs (they are rebuilt on use).
     pub fn release_colour(&mut self) {
         self.colour.clear();
+        self.finisher.clear();
     }
 }
+
+fn adjust_pipeline(gpu: &Gpu, layout: &wgpu::PipelineLayout, source: String) -> wgpu::RenderPipeline {
+    let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("adjust"),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("adjust"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vs"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("fs"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: TARGET_FORMAT,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+impl AdjustParams {
+    fn of(target: &wgpu::Texture, opacity: f32, mix: f32, window: Option<&crate::fx::AdjustWindow>) -> AdjustParams {
+        let mut p = AdjustParams {
+            v: [opacity.clamp(0.0, 1.0), mix.clamp(0.0, 1.0), 0.0, 0.0],
+            t0: [1.0, 0.0, 0.0, 0.0],
+            t1: [0.0, 1.0, 0.0, 0.0],
+            frame: [target.width() as f32, target.height() as f32, 0.0, 0.0],
+            grain: [0.0; 4],
+            grain_seed: [0; 4],
+            grain_at: [0.0; 4],
+            fx: Default::default(),
+        };
+        if let Some(win) = window {
+            let frame = (win.frame.0.max(1), win.frame.1.max(1));
+            let t = &win.to_frame;
+            p.t0 = [t.a as f32, t.b as f32, t.c as f32, 0.0];
+            p.t1 = [t.d as f32, t.e as f32, t.f as f32, 0.0];
+            p.frame = [frame.0 as f32, frame.1 as f32, 0.0, 0.0];
+            p.fx.masks(&win.masks, frame.0 as f64 / frame.1 as f64);
+            if let Some([l, r, t, b, f]) = win.crop {
+                p.fx.head[2] = 4.0;
+                p.fx.head[3] = f as f32;
+                p.fx.crop = [l as f32, r as f32, t as f32, b as f32];
+            }
+        }
+        p
+    }
+}
+
+#[cfg(test)]
+mod memory;
+#[cfg(test)]
+mod variants;
 
 #[cfg(test)]
 mod tests {

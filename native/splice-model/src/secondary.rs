@@ -14,7 +14,7 @@ use serde_json::Value;
 use serde_with::skip_serializing_none;
 
 use crate::js::{self, array, finite, get, has, nullish, plain_object, string};
-use crate::schema::{Clip, ClipColor, Extra, Keyframes, Mask};
+use crate::schema::{Clip, ClipColor, Extra, Mask};
 use crate::validate::features;
 
 /// Secondary corrections a clip has at most.
@@ -101,7 +101,7 @@ impl Range {
 }
 
 /// The correction's controls, in the primary grade's units ([`ClipColor`],
-/// [`crate::schema::Grade`]).
+/// [`crate::schema::Grade`]), and what hides the selection.
 #[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Correction {
@@ -127,13 +127,19 @@ pub struct Correction {
     pub gain: Option<[f64; 4]>,
     /// Offset wheel.
     pub offset: Option<[f64; 4]>,
+    /// Hides the selection under a mosaic: the size of its squares, percent of the picture's
+    /// height, 0-25.
+    pub mosaic: Option<f64>,
+    /// Hides the selection under a blur: how far it reaches, percent of the picture's height, 0-25
+    /// (its standard deviation).
+    pub blur: Option<f64>,
     /// Unknown fields.
     #[serde(flatten)]
     pub extra: Extra,
 }
 
 /// The values that can be keyframed: (field, low, high, default). The window's are a mask's.
-pub const FIELDS: [(&str, f64, f64, f64); 15] = [
+pub const FIELDS: [(&str, f64, f64, f64); 17] = [
     ("exposure", -4.0, 4.0, 0.0),
     ("temperature", -100.0, 100.0, 0.0),
     ("tint", -100.0, 100.0, 0.0),
@@ -141,6 +147,8 @@ pub const FIELDS: [(&str, f64, f64, f64); 15] = [
     ("pivot", 0.05, 0.95, 0.5),
     ("saturation", 0.0, 200.0, 100.0),
     ("hue", -180.0, 180.0, 0.0),
+    ("mosaic", 0.0, 25.0, 0.0),
+    ("blur", 0.0, 25.0, 0.0),
     ("window.x", -100.0, 200.0, 50.0),
     ("window.y", -100.0, 200.0, 50.0),
     ("window.width", 0.0, 400.0, 50.0),
@@ -214,6 +222,8 @@ impl Secondary {
             "pivot" => &mut c.pivot,
             "saturation" => &mut c.saturation,
             "hue" => &mut c.hue,
+            "mosaic" => &mut c.mosaic,
+            "blur" => &mut c.blur,
             _ => return None,
         })
     }
@@ -238,22 +248,57 @@ pub fn find_mut(c: &mut Clip, id: u8) -> Option<&mut Secondary> {
 /// colour, in the reference's form, has none).
 pub fn not_carried(color: &Value) -> Option<String> {
     let list = array(get(color, "secondaries")).filter(|l| !l.is_empty())?;
-    let names: Vec<String> = list
-        .iter()
-        .map(|s| {
-            let name = string(get(s, "name")).filter(|n| !n.trim().is_empty());
-            name.map_or_else(
-                || format!("Correction {}", js::number_text(finite(get(s, "id")).unwrap_or(0.0))),
-                Into::into,
-            )
-        })
-        .collect();
+    let names: Vec<String> = list.iter().map(name_of).collect();
     let keyed = plain_object(get(color, REFERENCE_KEYS)).is_some_and(|k| !k.is_empty());
     Some(format!(
         "its secondary corrections ({}){} are not carried, and a .cube of its grade does not hold them.",
         names.join(", "),
         if keyed { " and their keyframes" } else { "" }
     ))
+}
+
+/// The names of the corrections that hide a part of the picture (a blur or a mosaic, keyframed or
+/// not), of a clip's colour in the reference's form.
+pub fn hiding(color: &Value) -> Vec<String> {
+    let keys = plain_object(get(color, REFERENCE_KEYS));
+    let list = array(get(color, "secondaries")).map(Vec::as_slice).unwrap_or(&[]);
+    list.iter()
+        .filter(|s| js::boolean(get(s, "enabled")) != Some(false))
+        .filter(|s| {
+            let id = finite(get(s, "id")).unwrap_or(0.0) as u8;
+            ["mosaic", "blur"].into_iter().any(|f| {
+                let keyed = keys.and_then(|k| array(k.get(&key(id, f)))).filter(|l| !l.is_empty());
+                match keyed {
+                    Some(l) => l.iter().any(|p| finite(get(p, "value")).is_some_and(|n| n > 0.0)),
+                    None => get(s, "correction").and_then(|c| finite(get(c, f))).is_some_and(|n| n > 0.0),
+                }
+            })
+        })
+        .map(name_of)
+        .collect()
+}
+
+/// The warning at the top of an exchange report when parts of clips are hidden here and will not be
+/// there: `clips` are the clips' names (`None`: none are).
+pub fn uncovered(clips: &[String]) -> Option<String> {
+    const NAMED: usize = 5;
+    if clips.is_empty() {
+        return None;
+    }
+    let mut named = clips.iter().take(NAMED).cloned().collect::<Vec<_>>().join(", ");
+    if clips.len() > NAMED {
+        named += &format!(" and {} more", clips.len() - NAMED);
+    }
+    Some(format!(
+        "WARNING: hidden parts of the picture (a face, a number plate) will be visible in this file. Splice hides part \
+         of {named}. This format cannot hold that, so the other program shows what is under it. Hide it again there, or \
+         hand over a rendered movie."
+    ))
+}
+
+fn name_of(s: &Value) -> String {
+    let name = string(get(s, "name")).filter(|n| !n.trim().is_empty());
+    name.map_or_else(|| format!("Correction {}", js::number_text(finite(get(s, "id")).unwrap_or(0.0))), Into::into)
 }
 
 /// The refusal of one correction too many.
@@ -336,11 +381,6 @@ fn drop_keys(c: &mut Clip, gone: impl Fn(u8) -> bool) {
     if let Some(k) = c.keyframes.as_mut() {
         k.retain(|n, _| !parse_key(n).is_some_and(|(id, _)| gone(id)));
     }
-}
-
-/// Splits a clip's keyframes into the ones the reference knows and the secondaries'.
-pub(crate) fn split_keys(k: &Keyframes) -> (Keyframes, Keyframes) {
-    k.iter().map(|(n, l)| (n.clone(), l.clone())).partition(|(n, _)| !n.starts_with(PREFIX))
 }
 
 // ------------------------------------------------------------------ validation

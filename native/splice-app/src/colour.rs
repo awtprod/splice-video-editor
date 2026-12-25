@@ -215,10 +215,7 @@ impl SpliceApp {
         }
         let ctx =
             splice_model::edit::ops::Ctx { time: self.doc.editor.time, selected: None, linking: false, block: None };
-        let made =
-            grade::edit_clip(shown, &id, ctx, |c| grade::paste_grade(c, &GradeCopy { color: None, keys: Vec::new() }))
-                .ok()
-                .flatten()?;
+        let made = grade::edit_clip(shown, &id, ctx, crate::finish_ui::without_grade).ok().flatten()?;
         self.colour.before_cache = Some((shown.clone(), id, made.clone()));
         Some(made)
     }

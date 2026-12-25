@@ -748,12 +748,14 @@ impl SpliceApp {
             Command::MatchFrameOf(id) => self.match_frame(Some(id))?,
             Command::SetColour(id, colour) => {
                 let colour = colour.map(|c| *c);
+                let before = self.doc.project().clone();
                 self.edit(|p, c, _| {
                     crate::grade::edit_clip(p, &id, c, |clip| {
                         clip.color = crate::grade::tidy(colour);
                         splice_model::secondary::prune(clip);
                     })
                 })?;
+                self.note_uncovered(&before);
             }
             Command::SetGrade(id, g) => {
                 let at = self.moving_at(&id);
@@ -811,10 +813,12 @@ impl SpliceApp {
                 })?;
                 // (Another correction may have the number of the one in hand.)
                 self.secondaries.let_go();
+                self.note_uncovered(&p0);
             }
             Command::LoadLut(id, path) => {
                 let lut = crate::grade::shared(crate::grade::read_cube(&path)?);
                 let name = crate::grade::lut_title(&lut);
+                let before = self.doc.project().clone();
                 self.edit(|p, c, _| {
                     crate::grade::edit_clip(p, &id, c, |clip| {
                         let mut col = clip.color.clone().unwrap_or_default();
@@ -823,6 +827,7 @@ impl SpliceApp {
                     })
                 })?;
                 self.notify(format!("Look LUT {name} applied."));
+                self.note_uncovered(&before);
             }
             Command::SetInput(ids, choice) => self.set_input(&ids, &choice)?,
             Command::BrowseLuts(dir) => self.colour.browse(dir)?,

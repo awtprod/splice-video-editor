@@ -22,7 +22,7 @@ fn every_thumbnail_asked_for_is_made_even_past_the_queue_limit() {
     let mut strips = Strips::new(1);
     let times: Vec<Time> = (0..160).map(|i| Time::from_ratio_round(i * 12, 1000).unwrap()).collect();
     let made = |strips: &mut Strips| {
-        times.iter().filter(|t| strips.thumb(&m.h264, &Reading::default(), **t, None).is_some()).count()
+        times.iter().filter(|t| strips.thumb(&m.h264, &Reading::default(), **t, None, false).is_some()).count()
     };
     // Asked for every frame, as the timeline does, until all are made.
     let deadline = Instant::now() + Duration::from_secs(120);
@@ -61,7 +61,7 @@ fn a_trimmed_clips_first_thumbnail_is_its_in_point() {
     for _ in 0..4 {
         h.step();
     }
-    let want = Strips::key(&m.h264, &Reading::default(), r.frames(18), None);
+    let want = Strips::key(&m.h264, &Reading::default(), r.frames(18), None, false);
     let keys = h.state().strips.keys();
     assert!(keys.contains(&want), "the first tile shows the In point (750 ms): {keys:?}");
     assert!(!keys.iter().any(|k| k.ms < want.ms), "nothing before the In point is asked for: {keys:?}");

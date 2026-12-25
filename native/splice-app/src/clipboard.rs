@@ -275,6 +275,7 @@ impl SpliceApp {
                 } else {
                     "These clips have those attributes already.".into()
                 });
+                self.note_uncovered(&before);
             }
             ClipEdit::Freeze(_) | ClipEdit::InsertFreeze(_) => {
                 self.select(made.held.into_iter().collect(), SelectMode::Replace);

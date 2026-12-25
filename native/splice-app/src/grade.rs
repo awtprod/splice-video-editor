@@ -263,6 +263,8 @@ pub enum Group {
     Effect,
     /// A secondary correction's value (`secondary.N.*`; see [`secondary_props`]).
     Secondary,
+    /// Blur, sharpening and grain (`finish.*`; see [`crate::finish_ui`]).
+    Finish,
 }
 
 const fn prop(
@@ -302,6 +304,21 @@ pub fn prop_named(name: &str) -> Option<&'static Prop> {
         .find(|p| p.name == name)
         .or_else(|| effect_props().iter().find(|p| p.name == name))
         .or_else(|| secondary_props().iter().find(|p| p.name == name))
+        .or_else(|| finish_props().iter().find(|p| p.name == name))
+}
+
+/// The keyframeable values of a clip's blur, sharpening and grain.
+fn finish_props() -> &'static [Prop] {
+    static TABLE: std::sync::OnceLock<Vec<Prop>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        crate::finish_ui::props()
+            .map(|(field, label, (min, max, neutral))| {
+                // A fixed table, made once: the names live as long as the program.
+                let name: &'static str = Box::leak(format!("{}{field}", splice_model::finish::PREFIX).into_boxed_str());
+                prop(name, label, min, max, neutral, " %", Group::Finish)
+            })
+            .collect()
+    })
 }
 
 /// The keyframeable values of a clip's secondary corrections, in the model's order
@@ -317,6 +334,8 @@ pub fn secondary_props() -> &'static [Prop] {
                     None => match field {
                         "pivot" => ("Contrast pivot", ""),
                         "hue" => ("Hue shift", "°"),
+                        "blur" => ("Blur", " %"),
+                        "mosaic" => ("Mosaic", " %"),
                         _ => PROPS.iter().find(|p| p.name == field).map_or((field, ""), |p| (p.label, p.suffix)),
                     },
                 };
@@ -488,6 +507,7 @@ pub fn static_value(c: &Clip, p: &Prop) -> f64 {
         name if p.group == Group::Secondary => {
             secondary::parse_key(name).and_then(|(id, field)| secondary::find(c, id)?.value(field))
         }
+        name if p.group == Group::Finish => crate::finish_ui::field_of(name).and_then(|f| c.finish.as_ref()?.value(f)),
         _ => None,
     };
     v.unwrap_or(p.neutral)
@@ -524,6 +544,11 @@ pub fn set_static(c: &mut Clip, p: &Prop, v: f64) {
                 && let Some(s) = secondary::find_mut(c, id)
             {
                 s.set(field, stored);
+            }
+        }
+        Group::Finish => {
+            if let Some(field) = crate::finish_ui::field_of(p.name) {
+                splice_model::finish::edit(c, |f| f.set(field, stored));
             }
         }
         Group::Grade => {

@@ -300,7 +300,8 @@ pub struct LayerPlan {
     pub input: Option<splice_model::input_color::InputColor>,
     /// The grade, LUTs and their keyframes at this frame (`None`: the picture as it is).
     pub colour: Option<Box<crate::colour::ColourPlan>>,
-    /// The secondary corrections at this frame, the switched-off and the neutral too.
+    /// The secondary corrections at this frame, the switched-off and the neutral too, and a bypassed
+    /// grade's if they hide something: all the windows of its colour ([`crate::secondary::at`]).
     pub secondaries: Vec<crate::secondary::SecondaryPlan>,
     /// Where its masks and its corrections' windows are taken by what they follow.
     pub tracks: Vec<crate::track::TrackPlan>,
@@ -308,6 +309,8 @@ pub struct LayerPlan {
     pub mode: splice_render::BlendMode,
     /// Masks, the chroma key and stabilisation at this frame (`crate::effects`).
     pub fx: Option<Box<crate::effects::EffectsPlan>>,
+    /// Blur, sharpening and grain at this frame.
+    pub finish: Option<Box<crate::finish::FinishPlan>>,
 }
 
 /// One step of a composite, bottom first.
@@ -618,7 +621,8 @@ fn unrendered(project: &Project, clip: &Clip, media: &[&Media], out: &mut Vec<No
                 || key.starts_with("crop.")
                 || key.starts_with("mask.")
                 || crate::colour::ANIMATED.iter().any(|a| a.0 == key)
-                || crate::secondary::is_key(key);
+                || crate::secondary::is_key(key)
+                || crate::finish::is_key(key);
             if !handled {
                 note(&format!("keyframes on {key}"));
             }
@@ -836,6 +840,7 @@ pub fn plan_frame_in(
                 tracks: Vec::new(),
                 mode: crate::colour::blend_mode(clip),
                 fx: fx.map(Box::new),
+                finish: crate::finish::at(clip, &[], local, rate.frame_round(time - clip.start)),
             }));
         }
     }
@@ -1108,6 +1113,7 @@ fn layer(
         tracks,
         mode: crate::colour::blend_mode(clip),
         fx: crate::effects::effects_at(clip, local, rate.frame().as_secs_f64()).map(Box::new),
+        finish: crate::finish::at(clip, &chain, local, rate.frame_round(time - clip.start)),
     }))
 }
 

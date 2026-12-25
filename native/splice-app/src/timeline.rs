@@ -594,7 +594,9 @@ impl SpliceApp {
                         && let Some((path, shift)) = &source
                     {
                         let reading = crate::input_colour::Reading::of_clip(&project, c);
-                        draw_filmstrip(&lp, body, c, path, &reading, *shift, &self.timeline, &mut self.strips, o.x);
+                        let covered = self.hidden.of(&project).contains(&c.id);
+                        let strips = &mut self.strips;
+                        draw_filmstrip(&lp, body, c, path, &reading, covered, *shift, &self.timeline, strips, o.x);
                     }
                     if c.kind == ClipKind::Audio {
                         let probed = c.media_id.as_ref().and_then(|m| self.probed.get(m)).and_then(|i| i.peaks.clone());
@@ -1449,6 +1451,7 @@ fn draw_filmstrip(
     c: &splice_model::schema::Clip,
     path: &std::path::Path,
     reading: &crate::input_colour::Reading,
+    covered: bool,
     shift: Time,
     view: &TimelineView,
     strips: &mut crate::strips::Strips,
@@ -1481,7 +1484,7 @@ fn draw_filmstrip(
         // The clip's first tile is its In point exactly; the rest sit on a grid that scrolling
         // and zooming reuse.
         let grid = (!first_tile).then_some(step);
-        if let Some(tex) = strips.thumb(path, reading, src.max(Time::ZERO), grid) {
+        if let Some(tex) = strips.thumb(path, reading, src.max(Time::ZERO), grid, covered) {
             let [tw, th] = tex.size();
             let w = (h * tw as f32 / th.max(1) as f32).min(slot - 1.0);
             let img = Rect::from_min_size(r.min, vec2(w, h));

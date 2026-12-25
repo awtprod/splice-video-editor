@@ -45,6 +45,8 @@ pub struct ThumbKey {
     pub path: PathBuf,
     pub ms: i64,
     pub reading: Reading,
+    /// The clip hides a part of its picture: so few squares of it that nothing can be made out.
+    pub hidden: bool,
 }
 
 /// The `ms` of a [`ThumbKey`] that stands for the picture a file was probed with.
@@ -213,7 +215,7 @@ impl Strips {
 
     /// The key of the thumbnail of `path` at source time `at`: on a grid of `step` (so nearby
     /// times share one), or exactly `at` when `step` is `None`.
-    pub fn key(path: &Path, reading: &Reading, at: Time, step: Option<Time>) -> ThumbKey {
+    pub fn key(path: &Path, reading: &Reading, at: Time, step: Option<Time>, hidden: bool) -> ThumbKey {
         let at_ms = (at.as_secs_f64() * 1000.0).round().max(0.0) as i64;
         let ms = match step {
             Some(step) => {
@@ -222,7 +224,7 @@ impl Strips {
             }
             None => at_ms,
         };
-        ThumbKey { path: path.to_path_buf(), ms, reading: reading.clone() }
+        ThumbKey { path: path.to_path_buf(), ms, reading: reading.clone(), hidden }
     }
 
     /// Every thumbnail asked for (made or waiting), for tests.
@@ -239,8 +241,9 @@ impl Strips {
         reading: &Reading,
         at: Time,
         step: Option<Time>,
+        hidden: bool,
     ) -> Option<egui::TextureHandle> {
-        let key = Strips::key(path, reading, at, step);
+        let key = Strips::key(path, reading, at, step, hidden);
         self.tick += 1;
         if let Some((tex, used)) = self.thumbs.get_mut(&key) {
             *used = self.tick;
@@ -255,7 +258,7 @@ impl Strips {
     /// The picture `path` was probed with (the bins' thumbnail) as `reading` shows it; made off
     /// the interface thread like the others (`None` until it is).
     pub fn probed(&mut self, path: &Path, reading: &Reading, picture: &Arc<Sampled>) -> Option<egui::TextureHandle> {
-        let key = ThumbKey { path: path.to_path_buf(), ms: PROBED, reading: reading.clone() };
+        let key = ThumbKey { path: path.to_path_buf(), ms: PROBED, reading: reading.clone(), hidden: false };
         self.tick += 1;
         if let Some((tex, used)) = self.thumbs.get_mut(&key) {
             *used = self.tick;
@@ -360,7 +363,36 @@ fn thumbnail(decoders: &mut Vec<(PathBuf, VideoDecoder)>, key: &ThumbKey) -> Opt
     let f = frame?;
     let aspect = f.width.max(1) as f64 / f.height.max(1) as f64;
     let width = ((THUMB_HEIGHT as f64 * aspect).round() as u32).clamp(8, 4 * THUMB_HEIGHT);
-    Some(crate::probe::Sampled::of(&f, width)?.show(&key.reading))
+    let mut thumb = crate::probe::Sampled::of(&f, width)?.show(&key.reading);
+    if key.hidden {
+        cover(&mut thumb);
+    }
+    Some(thumb)
+}
+
+/// Squares of a covered thumbnail, from its top to its bottom.
+const SQUARES: u32 = 3;
+
+/// Makes a thumbnail a few large squares.
+fn cover(t: &mut crate::probe::Thumb) {
+    let (width, height) = (t.width, t.height);
+    let side = height.div_ceil(SQUARES).max(1);
+    for top in (0..height).step_by(side as usize) {
+        for left in (0..width).step_by(side as usize) {
+            let inside = || {
+                let rows = top..(top + side).min(height);
+                rows.flat_map(move |y| (left..(left + side).min(width)).map(move |x| ((y * width + x) * 4) as usize))
+            };
+            let mut mean = [0u32; 4];
+            for i in inside() {
+                (0..4).for_each(|k| mean[k] += u32::from(t.rgba[i + k]));
+            }
+            let n = inside().count() as u32;
+            for i in inside() {
+                (0..4).for_each(|k| t.rgba[i + k] = (mean[k] / n) as u8);
+            }
+        }
+    }
 }
 
 /// Peak level per 1/100 s of a file's sound, from the picture's first frame for picture files
@@ -400,4 +432,45 @@ pub fn waveform(path: &Path) -> Option<Vec<f32>> {
         }
     }
     Some(peaks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hiding_clips_thumbnail_is_covered_as_it_is_made() {
+        let path = splice_testmedia::scratch("strips-covered").join("lines.png");
+        let picture = "nullsrc=s=640x360,format=gbrp,geq=r='255*mod(X,2)':g='255*mod(floor(X/16),2)':b=0";
+        splice_testmedia::ffmpeg(&["-f", "lavfi", "-i", picture, "-frames:v", "1", path.to_str().unwrap()]);
+        let greens = |hidden| {
+            let key = Strips::key(&path, &Reading::default(), Time::ZERO, None, hidden);
+            let t = thumbnail(&mut Vec::new(), &key).expect("a thumbnail");
+            let mut all: Vec<u8> = t.rgba.chunks(4).map(|c| c[1]).collect();
+            all.sort_unstable();
+            (all[0], all[all.len() - 1])
+        };
+        assert_eq!(greens(false), (0, 255));
+        let (least, most) = greens(true);
+        assert!(least > 60 && most < 200, "{least} to {most}");
+    }
+
+    #[test]
+    fn a_covered_thumbnail_has_no_detail_and_keeps_its_light() {
+        // Upright lines, black at the top half's right.
+        let (width, height) = (96u32, 54u32);
+        let code = |x: u32, y: u32| if y < 27 && x >= 48 || x.is_multiple_of(2) { 0 } else { 200 };
+        let rgba = (0..height).flat_map(|y| (0..width).flat_map(move |x| [code(x, y), 10, 20, 255])).collect();
+        let mut t = crate::probe::Thumb { width, height, rgba };
+        cover(&mut t);
+        let at = |x: u32, y: u32| t.rgba[((y * width + x) * 4) as usize];
+        assert!((0..18).all(|x| at(x, 5) == at(0, 0)), "one square");
+        assert_eq!((at(0, 0), at(95, 0), at(95, 53)), (100, 0, 100));
+        let mut seen: Vec<u8> =
+            (0..height).flat_map(|y| (0..width).map(move |x| (x, y))).map(|(x, y)| at(x, y)).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        assert!(seen.len() <= 18, "a few squares: {seen:?}");
+        assert!(t.rgba.chunks(4).all(|c| c[1..] == [10, 20, 255]));
+    }
 }

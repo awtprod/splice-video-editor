@@ -124,7 +124,8 @@ exception class (`PlaceError`, `WriteError`, `ResolveError`, `MediaPoolError`, `
   names, and Resolve's 0 dB / +3 dB sound crossfades at 29.97 fps (2 to 16 frames, centred).
   Written only with "allow unproven changes": track lock/hide/mute flags, position X, a `.drp`
   seed. Everything else is reported per clip and not written (keyframes, colour, other
-  transforms, titles, fades, picture transitions, new tracks, speed changes on new clips...).
+  transforms, titles, fades, picture transitions, new tracks, speed changes on new clips, blur, sharpening, grain...).
+  A part of a picture that Splice hides and Resolve will show is a `warning` of its own, shown first.
 - Safety, exactly as the reference: the folder must be a disk library Resolve made (a `User.db`
   or a project of Resolve's), with no link below it; the name must be new after Unicode
   normalization and case folding and one Windows and shares can hold. The project is built in

@@ -566,6 +566,18 @@ fn clip(value: Value, ctx: &mut Ctx, index: usize, prefix: &str) -> Result<Clip>
     if let Some(secondary) = color.as_mut().and_then(|c| self::keyframes(c, crate::secondary::REFERENCE_KEYS, ctx)) {
         keyframes.get_or_insert_with(Default::default).extend(secondary);
     }
+    let mut finish = f.object("finish");
+    if let Some(keys) = finish.as_mut().and_then(|c| self::keyframes(c, crate::finish::REFERENCE_KEYS, ctx)) {
+        keyframes.get_or_insert_with(Default::default).extend(keys);
+    }
+    let finish = finish.map(|mut f| crate::finish::Finish {
+        blur: f.typed("blur"),
+        sharpen: f.typed("sharpen"),
+        grain: f.typed("grain"),
+        extra: f.extra(),
+    });
+    // (Only for its keyframes: they are the clip's now.)
+    let finish = finish.filter(|f| *f != crate::finish::Finish::default());
     let color = color.map(|mut c| ClipColor {
         brightness: c.f64("brightness"),
         contrast: c.f64("contrast"),
@@ -612,6 +624,7 @@ fn clip(value: Value, ctx: &mut Ctx, index: usize, prefix: &str) -> Result<Clip>
         markers: clip_markers,
         keyframes,
         effects: f.typed("effects"),
+        finish,
         raw_settings: f.typed("rawSettings"),
         audio_fx: f.typed("audioFx"),
         channel_map: f.string("channelMap").map(|c| ChannelMap::parse(&c)),
@@ -1095,11 +1108,21 @@ fn clip_value(c: &Clip, project: &Project) -> Value {
     o.source("in", Some(c.source_in));
     o.opt("title", &c.title);
     o.opt("titleStyle", &c.title_style);
-    // The reference refuses keyframes it does not know: the secondaries' go with their colour.
+    // The reference refuses keyframes it does not know: the secondaries' go with their colour, the
+    // blur's, sharpening's and grain's with those.
     let keys = |k: &Keyframes| keyframes_value(k, project.frame_rate.as_f64(), project.frame_rate);
-    let split = c.keyframes.as_ref().filter(|k| k.keys().any(|n| n.starts_with(crate::secondary::PREFIX)));
-    let split = split.map(crate::secondary::split_keys);
-    let bare = split.as_ref().filter(|_| c.color.is_none()).map(|_| ClipColor::default());
+    let of = |prefix: &str| {
+        let k = c.keyframes.as_ref()?.iter().filter(|(n, _)| n.starts_with(prefix));
+        let k: Keyframes = k.map(|(n, l)| (n.clone(), l.clone())).collect();
+        (!k.is_empty()).then_some(k)
+    };
+    let (secondary, finishing) = (of(crate::secondary::PREFIX), of(crate::finish::PREFIX));
+    let known = (secondary.is_some() || finishing.is_some()).then(|| {
+        let own = |n: &str| n.starts_with(crate::secondary::PREFIX) || n.starts_with(crate::finish::PREFIX);
+        let k = c.keyframes.iter().flatten().filter(|(n, _)| !own(n));
+        k.map(|(n, l)| (n.clone(), l.clone())).collect::<Keyframes>()
+    });
+    let bare = secondary.as_ref().filter(|_| c.color.is_none()).map(|_| ClipColor::default());
     if let Some(color) = c.color.as_ref().or(bare.as_ref()) {
         let mut co = Out::new(project, &color.extra);
         co.f64("brightness", color.brightness);
@@ -1112,7 +1135,7 @@ fn clip_value(c: &Clip, project: &Project) -> Value {
         co.opt("lut", &color.lut);
         co.f64("lutIntensity", color.lut_intensity);
         co.opt("secondaries", &color.secondaries);
-        if let Some((_, secondary)) = &split {
+        if let Some(secondary) = &secondary {
             co.put(crate::secondary::REFERENCE_KEYS, keys(secondary));
         }
         o.put("color", co.finish());
@@ -1147,13 +1170,24 @@ fn clip_value(c: &Clip, project: &Project) -> Value {
         let v = markers_value(list, &o, false);
         o.put("markers", v);
     }
-    match (&c.keyframes, &split) {
-        (_, Some((known, _))) if known.is_empty() => {}
-        (_, Some((known, _))) => o.put("keyframes", keys(known)),
+    match (&c.keyframes, &known) {
+        (_, Some(known)) if known.is_empty() => {}
+        (_, Some(known)) => o.put("keyframes", keys(known)),
         (Some(k), None) => o.put("keyframes", keys(k)),
         (None, None) => {}
     }
     o.opt("effects", &c.effects);
+    let bare = finishing.as_ref().filter(|_| c.finish.is_none()).map(|_| crate::finish::Finish::default());
+    if let Some(finish) = c.finish.as_ref().or(bare.as_ref()) {
+        let mut fo = Out::new(project, &finish.extra);
+        fo.opt("blur", &finish.blur);
+        fo.opt("sharpen", &finish.sharpen);
+        fo.opt("grain", &finish.grain);
+        if let Some(k) = &finishing {
+            fo.put(crate::finish::REFERENCE_KEYS, keys(k));
+        }
+        o.put("finish", fo.finish());
+    }
     o.opt("rawSettings", &c.raw_settings);
     o.opt("audioFx", &c.audio_fx);
     o.opt("channelMap", &c.channel_map);

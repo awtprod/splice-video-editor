@@ -274,6 +274,8 @@ pub struct Report {
     pub needs: BTreeSet<String>,
     /// Notes.
     pub notes: Vec<String>,
+    /// The clips whose hidden parts (a face, a number plate) show in Resolve.
+    pub uncovered: Vec<String>,
 }
 
 impl Report {
@@ -1801,6 +1803,11 @@ impl<'w, 's> Writer<'w, 's> {
             );
             return Ok(None);
         }
+        if clip.get("enabled") != Some(&Json::Bool(false))
+            && clip.get("color").is_some_and(|c| !splice_model::secondary::hiding(c).is_empty())
+        {
+            self.report.uncovered.push(place.clone());
+        }
         let mut media = media;
         let mut subclip_offset = 0.0;
         if truthy(media.get("parentMediaId")) {
@@ -2144,6 +2151,9 @@ impl<'w, 's> Writer<'w, 's> {
                 let line = if label.ends_with("blend mode") { effect_line("blend") } else { effect_line(&label) };
                 add(line, format!("{place} ({name})"));
             }
+        }
+        if splice_model::finish::not_carried(&Json::Object(clip.clone())).is_some() {
+            add("Blur, sharpening and grain (Resolve effects are not written)", place.into());
         }
         let mut animated: Vec<&String> = keyframes
             .iter()

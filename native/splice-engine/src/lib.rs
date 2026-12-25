@@ -13,6 +13,7 @@ pub mod captions;
 pub mod colour;
 pub mod effects;
 pub mod export;
+pub mod finish;
 pub mod fonts;
 pub mod geometry;
 mod glyph_cost;

@@ -946,6 +946,9 @@ fn write(request: &Request, target: &Path, ctx: &Context<'_>, report: &mut Repor
     );
     let mut out = Map::new();
     out.insert("ok".into(), Json::Bool(true));
+    if let Some(warning) = splice_model::secondary::uncovered(&report.uncovered) {
+        out.insert("warning".into(), Json::from(warning));
+    }
     out.insert("lines".into(), Json::Array(report.lines()));
     out.insert("needs".into(), Json::Array(report.needs.iter().cloned().map(Json::from).collect()));
     out.insert("notes".into(), Json::Array(report.notes.iter().cloned().map(Json::from).collect()));

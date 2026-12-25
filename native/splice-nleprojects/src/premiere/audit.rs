@@ -182,6 +182,7 @@ fn on_screen(key: &str) -> Option<&'static str> {
         "audioStream" => "The sound stream it plays",
         "markers" => "Its markers",
         "effects" => "Its picture effects",
+        "finish" => "Its blur, sharpening and grain",
         "rawSettings" => "Its Camera RAW settings",
         "colorLabel" => "Its colour label",
         "multicamAngle" | "multicamAudioAngle" => "Its multicam angle",

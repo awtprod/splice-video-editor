@@ -4,7 +4,8 @@ Phase 6 of the native rewrite (`docs/native/architecture.md`), part 1: timeline 
 Final Cut Pro 7 XML (xmeml), CMX 3600 EDL and OpenTimelineIO, export and import, with markers. A
 port of the reference application's `interchange/` package (Python): the same input gives the
 same files, the same project and the same loss report. Everything a format cannot carry is a line
-in the report (export) or a compatibility warning (import); nothing is dropped silently.
+in the report (export) or a compatibility warning (import); nothing is dropped silently. A face or a number plate that Splice
+hides and the other program will show is a warning above everything else in the report.
 
 From `native/` (no FFmpeg, no GPU; `ffprobe` on `PATH` is used only to read metadata a media item
 lacks, as the reference does):
