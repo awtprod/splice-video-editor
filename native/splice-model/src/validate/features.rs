@@ -193,7 +193,10 @@ pub(crate) fn validate_mask(mask: &Value, n: &str) -> Msg {
             bounded(pair.get(1), "mask point", -200.0, 200.0)?;
         }
     }
-    Ok(())
+    match get(mask, "track") {
+        Some(track) => crate::track::validate(track, &format!("mask{n} ")),
+        None => Ok(()),
+    }
 }
 
 /// `validateEffects`.
