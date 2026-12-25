@@ -457,6 +457,16 @@ fn a_chosen_input_colour_states_the_matrix_of_an_untagged_file() {
             close(&format!("{space}, {rule}"), &got, &want, 0.1);
         }
     }
+    // A matrix the file does tag is the file's to say, whatever colour is chosen.
+    let sd = file("sd.mkv", "colorspace=smpte170m");
+    let log = |path: &Path, rule: Value| {
+        let mut item = rule;
+        item["inputColor"] = json!({"space": "sony-slog3"});
+        chart_project(path, item, json!({}))
+    };
+    let tagged = patches(&mut e, &gpu, &log(&sd, json!({})), 0);
+    let stated = patches(&mut e, &gpu, &log(&untagged, json!({})), 0);
+    assert!((tagged[7][1] - stated[7][1]).abs() > 5.0 * CODE, "{tagged:?} {stated:?}");
     // Nothing chosen: the project's word still counts.
     let plain = |e: &mut Engine, item: Value| patches(e, &gpu, &chart_project(&untagged, item, json!({})), 0);
     let (a, b) = (plain(&mut e, json!({"colorMatrix": "bt601"})), plain(&mut e, json!({"colorMatrix": "bt709"})));
@@ -476,15 +486,23 @@ fn a_log_source_turned_up_stays_under_the_top_of_an_hdr_master() {
         let path = dir.join(format!("{space}.mkv"));
         let values: Vec<[f64; 3]> = (0..10).map(|i| [0.4 + i as f64 * (1.09 - 0.4) / 9.0; 3]).collect();
         tm::chart(&path, &values, false, 24, "");
-        for color in
-            [json!({}), json!({"exposure": 1}), json!({"exposure": 3}), json!({"exposure": 1, "temperature": 60})]
-        {
-            let p = chart_project(&path, json!({"inputColor": {"space": space}}), json!({"color": color}));
-            let light: Vec<[f64; 3]> = patches(&mut e, &gpu, &p, 0).iter().map(|p| p.map(pq_nits)).collect();
+        let color = |v: Value| json!({"color": v});
+        for (clip, frame) in [
+            (json!({}), 0),
+            (color(json!({"exposure": 1})), 0),
+            (color(json!({"exposure": 3})), 0),
+            (color(json!({"exposure": 1, "temperature": 60})), 0),
+            // Between two keyframes the top is that of the mixed exposure.
+            (json!({"keyframes": {"exposure": [{"time": 0, "value": 0}, {"time": 1, "value": 3}]}}), 20),
+        ] {
+            let p = chart_project(&path, json!({"inputColor": {"space": space}}), clip.clone());
+            let light: Vec<[f64; 3]> = patches(&mut e, &gpu, &p, frame).iter().map(|p| p.map(pq_nits)).collect();
             let top = light.iter().flatten().fold(0.0f64, |a, b| a.max(*b));
-            assert!(top <= 1005.0, "{space} with {color}: {top:.0} cd/m²");
-            assert!(light.windows(2).all(|w| w[1][1] >= w[0][1] - 0.5), "{space} with {color}: {light:?}");
-            assert!(light[6][1] > light[4][1] + 1.0, "{space} with {color}: {light:?}");
+            assert!(top <= 1005.0, "{space} with {clip}: {top:.0} cd/m²");
+            assert!(light.windows(2).all(|w| w[1][1] >= w[0][1] - 0.5), "{space} with {clip}: {light:?}");
+            assert!(light[6][1] > light[4][1] + 1.0, "{space} with {clip}: {light:?}");
+            // (LogC4 holds so much that its last steps are one 10-bit code.)
+            assert!(space == "arri-logc4" || light[8][1] > light[6][1] + 4.0, "{space} with {clip}: {light:?}");
         }
     }
 }

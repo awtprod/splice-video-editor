@@ -563,12 +563,7 @@ impl SpliceApp {
                 }
                 let src = path.to_string_lossy().into_owned();
                 let patch = MediaPatch { src: Some(src), ..Default::default() };
-                let named = self.doc.project().media_by_id(&id).and_then(|m| m.input_color.as_ref());
-                let named = named.is_some_and(|c| c.detected);
                 self.edit(|p, c, _| po::update_media(p, std::slice::from_ref(&id), &patch, c))?;
-                if named {
-                    self.relinks.insert((id.clone(), path.clone()));
-                }
                 self.forget_media(&path);
                 self.prober.probe(path, Some(id));
             }

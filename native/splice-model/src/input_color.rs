@@ -65,6 +65,25 @@ pub fn space_name(id: &str) -> Option<&'static str> {
     SPACES.iter().find(|s| s.0 == id).map(|s| s.1)
 }
 
+/// The field of a media item whose file is still to be asked what it names (`true`; the item has
+/// no input then). It is written into the project with the item, so the question outlives another
+/// relink, a nest left and a project closed; the answer
+/// ([`Editor::file_colour`](crate::edit::session::Editor::file_colour)) takes it away.
+pub const ASK: &str = "inputColorAsk";
+
+/// Whether the item's file is still to be asked (see [`ASK`]).
+pub fn asks(m: &Media) -> bool {
+    m.extra.get(ASK) == Some(&Value::Bool(true))
+}
+
+pub(crate) fn set_ask(m: &mut Media, on: bool) {
+    if on {
+        m.extra.insert(ASK.into(), Value::Bool(true));
+    } else {
+        m.extra.remove(ASK);
+    }
+}
+
 /// What sits in a media item's input slot.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Input<'a> {

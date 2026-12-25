@@ -637,8 +637,10 @@ impl Document {
         }
         let rebase = |v: &str| -> Option<String> {
             let abs = relative_file(v, &old_c)?;
-            let out = relative_to(&new_c, &abs).unwrap_or(abs);
-            Some(out.to_string_lossy().into_owned())
+            let Some(out) = relative_to(&new_c, &abs) else { return Some(abs.to_string_lossy().into_owned()) };
+            // (Always with `/`: the project may be opened on another system next.)
+            let parts: Vec<_> = out.iter().map(|p| p.to_string_lossy()).collect();
+            Some(parts.join("/"))
         };
         let mut next = project.to_project();
         let mut changed = false;
@@ -723,7 +725,7 @@ pub fn write_project(path: &Path, project: &ValidProject) -> Result<(), String> 
 }
 
 /// `p` with `.` and `..` folded away (without touching the filesystem).
-fn lexical(p: &Path) -> PathBuf {
+pub(crate) fn lexical(p: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     for c in p.components() {

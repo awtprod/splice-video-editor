@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use egui::{RichText, Ui};
-use splice_media::{ColorInfo, ColorOverride, Primaries, Transfer};
+use splice_media::{ColorInfo, ColorOverride, Matrix, Primaries, Transfer};
 use splice_model::edit::project_ops::{MediaInput, set_media_inputs, takes_input};
-use splice_model::input_color::{Input, InputColor, SPACES, input_of, space_name};
+use splice_model::input_color::{Input, InputColor, SPACES, asks, input_of, space_name};
 use splice_model::schema::{Clip, Lut, Media};
 use splice_model::{MediaId, Project};
 use splice_render::colour::ColourChain;
@@ -17,6 +17,7 @@ use splice_render::colour::ColourChain;
 use crate::app::SpliceApp;
 use crate::clip_menu::MenuTarget;
 use crate::commands::Command;
+use crate::document::lexical;
 use crate::probe::ProbeInfo;
 use crate::theme;
 
@@ -123,6 +124,28 @@ pub fn detected(info: &ProbeInfo) -> Option<InputColor> {
     Some(InputColor { detected: true, full_range: info.full_range, ..InputColor::new(space) })
 }
 
+/// Whether a name in a project is the file `path` (relative ones are under `base`), however the
+/// two are written: a project saved into another folder names the same file through `..`.
+fn is_file(name: &str, path: &Path, base: Option<&Path>) -> bool {
+    let name = Path::new(name.strip_prefix("file://").unwrap_or(name));
+    lexical(path) == lexical(&base.map_or(name.to_path_buf(), |b| b.join(name)))
+}
+
+/// Whether `path` is one of the files `m` names (its original, or what stands in for it).
+fn names(m: &Media, path: &Path, base: Option<&Path>) -> bool {
+    [m.original_src.as_deref(), m.path.as_deref(), Some(&*m.src)]
+        .into_iter()
+        .flatten()
+        .any(|n| !n.is_empty() && is_file(n, path, base))
+}
+
+/// Whether the file `path`, which `m` names, says what `m` was recorded in: a proxy the project
+/// came with, standing in for its original, does not.
+fn speaks(m: &Media, path: &Path, base: Option<&Path>) -> bool {
+    let named = m.original_src.as_deref().is_some_and(|o| !o.is_empty() && o != m.src);
+    !named || !is_file(&m.src, path, base) || m.path.as_deref().is_some_and(|n| is_file(n, path, base))
+}
+
 /// The tag at the right end of `room` (what a name leaves of its column): shortened to fit, and
 /// left out where not even its start would.
 pub(crate) fn paint_tag(ui: &Ui, tag: String, room: egui::Rect) {
@@ -150,29 +173,42 @@ impl SpliceApp {
             InputChoice::Lut(path) => Some(crate::grade::shared(crate::grade::read_cube(path)?)),
             _ => None,
         };
-        let input = |m: &Media| {
-            let info = self.probed.get(&m.id);
+        let mut ask: Vec<(MediaId, PathBuf)> = Vec::new();
+        let mut input = |m: &Media| {
+            let info = self.known(m);
             match (choice, &lut) {
                 (_, Some(l)) => MediaInput::Lut(l.clone()),
                 (InputChoice::Space(s), _) => MediaInput::Color(InputColor {
                     full_range: info.is_some_and(|i| i.full_range),
                     ..InputColor::new(s)
                 }),
-                // An offline file cannot be asked again: what it said before stands.
-                _ => match self.original(m).map_or_else(|| m.input_color.clone().filter(|c| c.detected), detected) {
-                    Some(c) => MediaInput::Color(c),
-                    None => MediaInput::Clear,
+                _ => match (self.original(m), &m.input_color) {
+                    (Some(info), _) => detected(info).map_or(MediaInput::Clear, MediaInput::Color),
+                    // A file that is not there, or not read yet: what it said before stands.
+                    (None, Some(c)) if c.detected => MediaInput::Color(c.clone()),
+                    _ => match self.resolve_media(m).filter(|f| !f.proxy) {
+                        Some(f) => {
+                            ask.push((m.id.clone(), f.path));
+                            MediaInput::Ask
+                        }
+                        None => MediaInput::Clear,
+                    },
                 },
             }
         };
         let inputs: Vec<(MediaId, MediaInput)> = items.iter().map(|m| (m.id.clone(), input(m))).collect();
         self.edit(|p, c, _| set_media_inputs(p, &inputs, c))?;
+        let unread = ask.len();
+        for (id, path) in ask {
+            self.prober.probe(path, Some(id));
+        }
         let what = match (choice, &lut) {
             (_, Some(l)) => format!("LUT {}", crate::grade::lut_title(l)),
             (InputChoice::Space(s), _) => space_name(s).unwrap_or(s).to_string(),
             _ => {
                 let named = inputs.iter().filter(|(_, i)| matches!(i, MediaInput::Color(_))).count();
-                format!("Automatic ({named} of {} files name their camera colour)", inputs.len())
+                let unread = if unread > 0 { format!("; {unread} still being read") } else { String::new() };
+                format!("Automatic ({named} of {} files name their camera colour{unread})", inputs.len())
             }
         };
         let n = inputs.len();
@@ -181,7 +217,14 @@ impl SpliceApp {
         let size = lut.as_ref().map(|l| lut_megabytes(l, n)).filter(|mb| *mb >= 20);
         let size = size
             .map_or(String::new(), |mb| format!(" Each item holds a copy in the project file: about {mb} MB of it."));
-        self.notify(format!("Input colour of {n} item{}: {what}{left}.{size}", if n == 1 { "" } else { "s" }));
+        let p = self.doc.project();
+        let shift = inputs.iter().filter(|(id, _)| p.media_by_id(id).is_some_and(|m| self.shifts(m))).count();
+        let shift = if shift > 0 {
+            format!(" The colours of {shift} shift a little: the file names no colour matrix.")
+        } else {
+            String::new()
+        };
+        self.notify(format!("Input colour of {n} item{}: {what}{left}.{shift}{size}", if n == 1 { "" } else { "s" }));
         Ok(())
     }
 
@@ -189,13 +232,14 @@ impl SpliceApp {
     pub(crate) fn input_text(&self, m: &Media) -> (String, Option<String>) {
         let p = self.doc.project();
         let short = |name: &str| name.split(['/', '(']).next().map(str::trim_end).unwrap_or(name).to_string();
-        let tagged = self.probed.get(&m.id).and_then(|i| i.tagged_hdr());
+        let tagged = self.known(m).and_then(|i| i.tagged_hdr());
         match input_of(splice_engine::plan::media_chain(p, m)) {
             Some(Input::Lut(l)) => (format!("LUT {}", crate::grade::lut_title(l)), Some("LUT".into())),
             Some(Input::Color(c)) if c.detected => {
                 (format!("Automatic: {} (named in the file)", c.name()), Some(short(c.name())))
             }
             Some(Input::Color(c)) => (c.name().to_string(), Some(short(c.name()))),
+            None if asks(m) => ("Automatic: the file has not been read yet".into(), None),
             None => match tagged {
                 Some(t) => (format!("Automatic: {t} (the file's tag)"), Some(t.into())),
                 None => ("Automatic".into(), None),
@@ -203,21 +247,50 @@ impl SpliceApp {
         }
     }
 
-    /// What is known of an item's file; `None` too while a proxy the project came with stands in
-    /// for the original, which a proxy has nothing to say of.
-    fn original(&self, m: &Media) -> Option<&ProbeInfo> {
-        let info = self.probed.get(&m.id)?;
-        let plays = |name: &str| {
-            let name = Path::new(name.strip_prefix("file://").unwrap_or(name));
-            info.path == self.doc.base_dir().map_or(name.to_path_buf(), |b| b.join(name))
-        };
-        let named = m.original_src.as_deref().is_some_and(|o| !o.is_empty() && o != m.src);
-        (!named || !plays(&m.src) || m.path.as_deref().is_some_and(plays)).then_some(info)
+    /// What is known of the file an item plays; `None` until it has been read (what is known is
+    /// of the file before a relink then, or of the item's copy in another sequence).
+    fn known(&self, m: &Media) -> Option<&ProbeInfo> {
+        self.probed.get(&m.id).filter(|i| names(m, &i.path, self.doc.base_dir()))
     }
 
-    /// What the file says although the item is not read so (a project from before input
-    /// colours, or a file replaced by another since).
+    /// Whether `m` still plays the file `path`, which was read for it.
+    pub(crate) fn plays(&self, m: &Media, path: &Path) -> bool {
+        names(m, path, self.doc.base_dir()) || self.resolve_media(m).is_some_and(|f| f.path == path)
+    }
+
+    /// [`SpliceApp::known`]; `None` too while a proxy the project came with stands in for the
+    /// original, which a proxy has nothing to say of.
+    fn original(&self, m: &Media) -> Option<&ProbeInfo> {
+        self.known(m).filter(|i| speaks(m, &i.path, self.doc.base_dir()))
+    }
+
+    /// Whether the item's chosen input colour reads a file that names no matrix with another one than
+    /// Rec. 601, which Automatic reads it with (standard definition, mostly).
+    fn shifts(&self, m: &Media) -> bool {
+        let Some(tagged) = self.known(m).and_then(|i| i.thumb.as_ref()).map(|t| t.color) else { return false };
+        let reading = Reading::of(self.doc.project(), m);
+        if reading.color.as_ref().is_none_or(|c| c.detected) {
+            return false;
+        }
+        let named = self.original(m).and_then(detected);
+        let automatic = Reading { color: named, lut: None, ..reading.clone() }.color(tagged).matrix;
+        automatic == Matrix::Bt601 && reading.color(tagged).matrix != automatic
+    }
+
+    /// What to know of an item's input colour: what the file says although the item is not read
+    /// so (a project from before input colours, or a file replaced by another since), or that
+    /// its colours shift.
     pub(crate) fn input_hint(&self, m: &Media) -> Option<String> {
+        self.file_hint(m).or_else(|| {
+            self.shifts(m).then(|| {
+                "The file names no colour matrix, and this input colour brings its own: the colours shift a little. \
+                 Automatic leaves them as they were."
+                    .into()
+            })
+        })
+    }
+
+    fn file_hint(&self, m: &Media) -> Option<String> {
         let recorded = self.original(m)?.recorded_as;
         match (input_of(splice_engine::plan::media_chain(self.doc.project(), m)), recorded) {
             (None, Some(r)) => {
@@ -232,27 +305,49 @@ impl SpliceApp {
         }
     }
 
-    /// Looks up what the files that `ids` were just relinked to say of themselves, for items
-    /// whose colour the old file named: it joins the relink's undo step when the file is read.
-    pub(crate) fn relinked(&mut self, id: &MediaId, path: &std::path::Path, info: Option<&ProbeInfo>) {
-        let asked = self.relinks.remove(&(id.clone(), path.to_path_buf()));
-        let Some(color) = info.and_then(detected).filter(|_| asked) else { return };
-        let src = path.to_string_lossy();
-        let mut changed = self.doc.editor.file_colour(id, &src, &color);
+    /// Tells the items that had asked what the file `path`, now read, names, in the open
+    /// sequence, those around it and their undo states.
+    pub(crate) fn file_read(&mut self, path: &Path, info: &ProbeInfo) {
+        let base = self.doc.base_dir().map(Path::to_path_buf);
+        let plays = |m: &Media| names(m, path, base.as_deref()) && speaks(m, path, base.as_deref());
+        let color = detected(info);
+        let mut changed = self.doc.editor.file_colour(&plays, color.as_ref());
         for nest in &mut self.doc.nests {
-            changed |= nest.parent.file_colour(id, &src, &color);
+            changed |= nest.parent.file_colour(&plays, color.as_ref());
         }
         if changed {
             self.program_rerender();
         }
     }
 
+    /// Reads the files that items inside the nests `new` picks out are still to ask: of a project
+    /// just opened, of a paste (the files of the project's own items are read anyway).
+    pub(crate) fn ask_in_nests(&mut self, new: &dyn Fn(&Media) -> bool) {
+        fn add(p: &Project, out: &mut Vec<Arc<Media>>) {
+            out.extend(p.media.iter().filter(|m| asks(m)).cloned());
+            for n in p.media.iter().filter_map(|m| m.nested_project.as_deref()) {
+                add(n, out);
+            }
+        }
+        let mut items = Vec::new();
+        for n in self.doc.project().media.iter().filter(|m| new(m)).filter_map(|m| m.nested_project.as_deref()) {
+            add(n, &mut items);
+        }
+        for m in items {
+            if let Some(f) = self.resolve_media(&m) {
+                self.prober.probe(f.path, Some(m.id.clone()));
+            }
+        }
+    }
+
     /// Reads the files again of items that play another one than in `before` (a relink undone
-    /// or redone): what is known of an item is of the file it plays.
+    /// or redone, another sequence opened): what is known of an item is of the file it plays.
     pub(crate) fn probe_moved(&mut self, before: &Project) {
         let p = self.doc.project().clone();
         for m in p.media.iter().filter(|m| before.media_by_id(&m.id).is_some_and(|b| b.src != m.src)) {
-            if let Some(f) = self.resolve_media(m) {
+            if self.known(m).is_none()
+                && let Some(f) = self.resolve_media(m)
+            {
                 self.prober.probe(f.path, Some(m.id.clone()));
             }
         }
