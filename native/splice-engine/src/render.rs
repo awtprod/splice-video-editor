@@ -778,9 +778,9 @@ impl Engine {
         }
         self.drawing = strict;
         let mut plan = plan::plan_frame(seq, frame, strict)?;
-        // (A clip's matte is looked at without them.)
-        if self.captions && self.matte_view.is_none() {
-            plan.ops.extend(crate::captions::layer(seq, plan.time).map(Op::Layer));
+        // (A clip's matte is looked at without them; an export never has one.)
+        if self.captions && (self.matte_view.is_none() || strict == Strictness::Export) {
+            plan.ops.extend(crate::captions::layers(seq, plan.time).map(Op::Layer));
         }
         let mut report = FrameReport { frame, ..Default::default() };
         report.timings.plan_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -1514,7 +1514,7 @@ impl Engine {
 
     /// Reports warnings about a layer.
     fn say(&mut self, layer: &LayerPlan, notes: &[String], report: &mut FrameReport) {
-        let captions = layer.clip.as_str() == crate::captions::LAYER;
+        let captions = layer.clip.as_str().starts_with(crate::captions::LAYER);
         for n in notes {
             let n = match captions {
                 true => format!("{}{}", crate::captions::SAID, n.replace("this title's", "the captions'")),

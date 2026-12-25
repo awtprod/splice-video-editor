@@ -3,6 +3,7 @@
 //! styles the family has; and which families a project names that are not here.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
@@ -24,6 +25,14 @@ const SAMPLE_W: f32 = 170.0;
 const SAMPLES: usize = 400;
 /// The letters of a family's name shown (a font can call itself anything).
 const NAME: usize = 40;
+
+/// What is said until the computer's fonts have been read.
+const READING: &str = "Reading this computer's fonts…";
+
+/// A menu's width: in a narrow panel no more than there is.
+fn width(ui: &Ui) -> f32 {
+    ui.available_width().clamp(60.0, 160.0)
+}
 
 /// A family and the interface's scale to draw it for.
 type Asked = (String, f32);
@@ -111,10 +120,23 @@ pub struct FontPicker {
 }
 
 impl FontPicker {
+    /// The computer's fonts, or until they are read the bundled ones.
+    fn library() -> Arc<Library> {
+        fonts::fonts().ready().unwrap_or_else(fonts::bundled)
+    }
+
+    /// Says in a list of styles that it is not all of them yet.
+    pub fn still_reading(ui: &mut Ui) {
+        if fonts::fonts().ready().is_none() {
+            ui.label(RichText::new(READING).small().color(theme::MUTED));
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
     /// The weights a family has.
     pub fn weights(family: &str) -> Vec<u16> {
-        let library = fonts::fonts().ready();
-        let own = library.as_deref().and_then(|l| l.family(family));
+        let library = FontPicker::library();
+        let own = library.family(family);
         let mut all: Vec<u16> = own.map_or(&[][..], |f| &f.styles).iter().map(|s| s.weight).collect();
         all.dedup();
         all
@@ -130,7 +152,8 @@ impl FontPicker {
         let l = ui.label("Typeface");
         let r = egui::ComboBox::from_id_salt("title-font")
             .selected_text(short(family))
-            .width(160.0)
+            .width(width(ui))
+            .truncate()
             .height(360.0)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show_ui(ui, |ui| {
@@ -150,9 +173,12 @@ impl FontPicker {
             italic: style.choice("fontStyle") == "italic",
         };
         let here = library.as_deref().and_then(|l| l.family(family));
+        let bundled = fonts::bundled();
         let l = ui.label("Style");
-        let r = egui::ComboBox::from_id_salt("title-face").selected_text(want.name()).width(160.0).show_ui(ui, |ui| {
-            for s in here.map_or(&[][..], |f| &f.styles) {
+        let face = egui::ComboBox::from_id_salt("title-face").selected_text(want.name()).width(width(ui)).truncate();
+        let r = face.show_ui(ui, |ui| {
+            FontPicker::still_reading(ui);
+            for s in here.or(bundled.family(family)).map_or(&[][..], |f| &f.styles) {
                 if ui.selectable_label(*s == want, s.name()).clicked() && *s != want {
                     let more = vec![
                         ("fontWeight", s.weight.into()),
@@ -165,11 +191,11 @@ impl FontPicker {
         r.response.labelled_by(l.id);
         ui.end_row();
 
-        let bundled = TITLE_FONTS.contains(&family);
+        let own = TITLE_FONTS.contains(&family);
         let said = match (&library, here) {
-            (None, _) if !bundled => {
+            (None, _) if !own => {
                 ui.ctx().request_repaint_after(Duration::from_millis(100));
-                Some("Reading this computer's fonts…".to_string())
+                Some(READING.to_string())
             }
             (Some(_), None) => Some(format!(
                 "{} is not on this computer: the picture draws it in {}. The project keeps the name.",
@@ -213,7 +239,7 @@ impl FontPicker {
             })
             .collect();
         if library.is_none() {
-            ui.label(RichText::new("Reading this computer's fonts…").small().color(theme::MUTED));
+            ui.label(RichText::new(READING).small().color(theme::MUTED));
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         } else if found.is_empty() {
             ui.label(RichText::new("No typeface of that name is on this computer.").small().color(theme::MUTED));

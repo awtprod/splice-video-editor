@@ -319,6 +319,17 @@ mod tests {
     }
 
     #[test]
+    fn tags_and_codes_stay_in_the_text() {
+        let file = "1\n00:00:01,000 --> 00:00:02,000\n<i>Hello</i> <font color=\"#ff0000\">you</font>\n{\\an8}up\n";
+        let cues = parse_srt(file, || "a".into()).unwrap();
+        assert_eq!(cues[0].text, "<i>Hello</i> <font color=\"#ff0000\">you</font>\n{\\an8}up");
+        let out = [(1.0, 2.0, cues[0].text.clone())];
+        for kind in [CaptionFile::Srt, CaptionFile::Vtt] {
+            assert!(sidecar_text(&out, kind).contains(&cues[0].text), "{kind:?}");
+        }
+    }
+
+    #[test]
     fn sidecars_are_written_as_the_reference_writes_them() {
         let cues = vec![(0.5, 1.25, "a --> b".to_string()), (2.0, 3.0, "one\n\ntwo".to_string())];
         assert_eq!(

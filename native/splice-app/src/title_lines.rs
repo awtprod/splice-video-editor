@@ -95,11 +95,12 @@ impl SpliceApp {
         ui.end_row();
         let Some(last) = saved.last() else { return };
         let mut lines = self.inspector.title.lines.clone().unwrap_or_else(|| saved.clone());
-        if saved.iter().all(|l| l.name.is_empty()) {
+        let named = saved.iter().any(|l| !l.name.is_empty());
+        if !named {
             // (Those of the text that have none yet: they are as the last.)
             lines.resize(written.max(lines.len()), last.clone());
         }
-        let (mut changed, mut done) = (false, false);
+        let (mut changed, mut done, mut gone, count) = (false, false, None, lines.len());
         for (i, line) in lines.iter_mut().enumerate() {
             let l = ui.label(numbered(i));
             ui.horizontal(|ui| {
@@ -116,6 +117,7 @@ impl SpliceApp {
                 let r = egui::ComboBox::from_id_salt(("line-weight", i)).selected_text(name(line.weight)).show_ui(
                     ui,
                     |ui| {
+                        FontPicker::still_reading(ui);
                         for w in std::iter::once(None).chain(weights) {
                             if ui.selectable_label(w == line.weight, name(w)).clicked() && w != line.weight {
                                 line.weight = w;
@@ -128,13 +130,43 @@ impl SpliceApp {
             });
             ui.end_row();
             let l = ui.label(format!("Name of line {}", i + 1));
-            let mut typed = Limited(&mut line.name, FIELD_NAME);
-            let r = ui.add(egui::TextEdit::singleline(&mut typed).hint_text("None").desired_width(140.0));
-            let r = r.labelled_by(l.id).on_hover_text("With a name, the line is a field of its own");
-            field_limit(ui.ctx(), r.id, FIELD_NAME);
-            changed |= r.changed();
-            done |= r.lost_focus();
+            ui.horizontal(|ui| {
+                let mut typed = Limited(&mut line.name, FIELD_NAME);
+                let r = ui.add(egui::TextEdit::singleline(&mut typed).hint_text("None").desired_width(140.0));
+                let r = r.labelled_by(l.id).on_hover_text("With a name, the line is a field of its own");
+                field_limit(ui.ctx(), r.id, FIELD_NAME);
+                changed |= r.changed();
+                done |= r.lost_focus();
+                if named && count > 1 {
+                    let what = format!("Remove line {}", i + 1);
+                    let r = ui.small_button("×").on_hover_text(format!("{what} and its text"));
+                    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &what));
+                    if r.clicked() {
+                        gone = Some(i);
+                    }
+                }
+            });
             ui.end_row();
+        }
+        // (A title whose lines have no names has a row for every line of its text.)
+        if named {
+            ui.label("");
+            let more = ui.add_enabled(count < TITLE_LINES, egui::Button::new("Add line"));
+            if more.on_hover_text("One more field, for a line that looks as the last").clicked() {
+                lines.push(LineStyle { name: String::new(), ..last.clone() });
+                (changed, done) = (true, true);
+            }
+            ui.end_row();
+        }
+        let mut left = None;
+        if let Some(i) = gone {
+            // (What was being typed in a field was put in a change of its own above.)
+            let typed = patches.iter().rev().find_map(|p| p.text.clone());
+            let mut parts = fields(typed.as_deref().unwrap_or(text), count);
+            parts.remove(i);
+            lines.remove(i);
+            left = Some(joined(parts)).filter(|t| t != text);
+            (changed, done) = (true, true);
         }
         if changed {
             self.inspector.title.lines = Some(lines);
@@ -142,7 +174,7 @@ impl SpliceApp {
         if done && let Some(mut lines) = self.inspector.title.lines.take() {
             lines.iter_mut().for_each(|l| l.name = l.name.trim().to_string());
             if lines != saved {
-                patches.push(TitlePatch::one("lines", lines_value(&lines)));
+                patches.push(TitlePatch { text: left, ..TitlePatch::one("lines", lines_value(&lines)) });
             }
         }
     }

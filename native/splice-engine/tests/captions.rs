@@ -152,6 +152,97 @@ fn long_lines_are_broken_and_never_leave_the_frame() {
 }
 
 #[test]
+fn a_line_has_as_many_characters_as_there_is_room_for_unless_the_style_says_less() {
+    let Some(mut s) = Stage::new() else { return };
+    let text = "This line of a caption has 56 characters and has room in it";
+    let mut lines = |style: Option<Value>| s.shot(&project(said(text), style), 0).lines();
+    assert_eq!(lines(None), 1);
+    let mut few = bare();
+    few["captionChars"] = 42.into();
+    assert_eq!(lines(Some(few)), 2);
+}
+
+#[test]
+fn a_box_stays_within_the_frame_s_safe_width_too() {
+    let Some(mut s) = Stage::new() else { return };
+    // (One word, so that a line is as long as it can be.)
+    for pad in [0, 4, 8] {
+        let b = s.shot(&project(said(&"n".repeat(150)), boxed(json!({"boxPadding": pad}))), 0).over(0.5).unwrap();
+        assert!((31..45).contains(&b[0]) && b[2] <= W - 31, "{pad}: {b:?}");
+    }
+}
+
+#[test]
+fn tags_are_drawn_or_left_out_and_not_counted() {
+    let Some(mut s) = Stage::new() else { return };
+    let mut few = bare();
+    few["captionChars"] = 12.into();
+    let mut shot = |text: &str| {
+        let shot = s.shot(&project(said(text), Some(few.clone())), 0);
+        assert!(shot.notes.is_empty(), "{text}: {:?}", shot.notes);
+        shot
+    };
+    let plain = shot("HELLO THERE");
+    for same in [
+        "<u>HELLO</u> THERE",
+        "<font color=\"#ff0000\">HELLO THERE</font>",
+        "{\\an2}HELLO <v Ann>THERE",
+        "<i></i>HELLO THERE",
+    ] {
+        assert!(shot(same).px == plain.px, "{same}");
+    }
+    let broken = shot("HELLO THERES <i>YOU</i>");
+    assert!(broken.lines() == 2 && broken.px == shot("HELLO THERES\n<i>YOU</i>").px, "12 characters, and no space");
+    assert!(shot("I <3 YOU").px != shot("I 3 YOU").px, "an ordinary bracket is drawn");
+    assert!(shot("{HELLO}").px != shot("HELLO").px);
+    // How far the top of the letters is to the right of their foot.
+    let lean = |shot: &Shot| {
+        let [_, top, _, foot] = shot.over(0.5).unwrap();
+        let left = |y: u32| (0..W).find(|x| shot.at(*x, y)[0] > 0.5).unwrap() as i32;
+        left(top + 1) - left(foot - 2)
+    };
+    let slanted = shot("<i>HHH</i>");
+    assert!(lean(&shot("HHH")) == 0 && (1..=5).contains(&lean(&slanted)), "{}", lean(&slanted));
+    // To the end of the tag, over the end of a line; not into the next caption.
+    let two = shot("<i>HHH\nHHH</i>");
+    assert!(two.lines() == 2 && lean(&two) >= 1);
+    let light = |s: &Shot| s.px.iter().sum::<f32>();
+    assert!(light(&shot("<b>HHH</b>")) > light(&shot("HHH")) + 20.0);
+    let next = json!([{"id": "a", "text": "<i>HHH", "start": 0, "duration": 1}, {"id": "b", "text": "HHH", "start": 0, "duration": 1}]);
+    let next = s.shot(&project(next, Some(bare())), 0);
+    let alone =
+        s.shot(&project(json!([{"id": "a", "text": "<i>HHH</i>\nHHH", "start": 0, "duration": 1}]), Some(bare())), 0);
+    assert!(next.px == alone.px);
+    // Nothing to see is no caption.
+    assert!(s.shot(&project(said("<i> </i>"), boxed(json!({}))), 0).over(0.1).is_none());
+}
+
+#[test]
+fn a_caption_says_which_edge_it_stands_at() {
+    let Some(mut s) = Stage::new() else { return };
+    let cues = json!([{"id": "a", "text": "{\\an8}ABOVE", "start": 0, "duration": 1}, {"id": "b", "text": "BELOW", "start": 0, "duration": 1}]);
+    let mut at = |cues: &Value, place: &str| {
+        let b = s.shot(&project(cues.clone(), boxed(json!({"captionPlace": place}))), 0).over(0.5).unwrap();
+        (b[1], b[3])
+    };
+    assert_eq!(at(&cues, "bottom"), (18, H - 18), "one at each edge");
+    let (top, foot) = at(&cues, "top");
+    assert!(top == 18 && foot < 100, "both at the top, one under the other: {foot}");
+    let (top, foot) = at(&said("{\\an2}BELOW"), "top");
+    assert!(top > 250 && foot == H - 18, "{top}");
+}
+
+#[test]
+fn a_clip_s_matte_is_looked_at_without_captions() {
+    let Some(mut s) = Stage::new() else { return };
+    let p = project(said("HELLO"), Some(bare()));
+    s.engine.set_matte_view(Some("other".into()));
+    assert!(s.shot(&p, 0).over(0.1).is_none());
+    s.engine.set_matte_view(None);
+    assert!(s.shot(&p, 0).over(0.5).is_some());
+}
+
+#[test]
 fn a_caption_longer_than_is_drawn_says_so() {
     let Some(mut s) = Stage::new() else { return };
     let cut = |s: &mut Stage, text: &str| {
@@ -185,7 +276,8 @@ fn an_export_writes_what_the_monitor_shows_only_when_asked() {
     use splice_media::encode::VideoCodec;
     let Some(mut s) = Stage::new() else { return };
     let dir = tm::scratch("burned-captions");
-    let cues = json!([{"id": "a", "text": "Burned in", "start": 0, "duration": 1}]);
+    let cues = json!([{"id": "a", "text": "<i>Burned</i> in", "start": 0, "duration": 1},
+        {"id": "b", "text": "{\\an8}Above", "start": 0, "duration": 1}]);
     let p = project(cues, None);
     let shown = s.shot(&p, 3);
     let mut export = |burn: bool| {

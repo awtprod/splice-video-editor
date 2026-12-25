@@ -47,6 +47,8 @@ const PICTURES: usize = 4096 * 4096;
 pub(crate) const DRAWN: f64 = 512.0 * 1024.0 * 1024.0;
 /// The most its glyphs may cost apart from that, each time.
 pub(crate) const REPEATED: u64 = 1 << 30;
+/// How far letters lean that are to be italic in a font without italics: 12 degrees, as most.
+const SLANT: f32 = 0.2126;
 /// Why a title is not drawn in its font, when that is it.
 pub(crate) const TOO_MUCH: &str = "it asks for too much work to draw";
 /// The reference's shadow, pixels.
@@ -210,7 +212,8 @@ pub(crate) struct Ink<'a> {
 /// One glyph of a title, shared by every place it is at.
 #[derive(Clone)]
 pub(crate) enum Shape {
-    Outline(Arc<Outline>, f32),
+    /// Its unit in ems, and how far it leans to the right for its height.
+    Outline(Arc<Outline>, f32, f32),
     Picture(Arc<Picture>),
 }
 
@@ -221,7 +224,7 @@ pub(crate) fn shapes_of<'l>(
     shaper: &mut Shaper,
     px: f32,
     text: [f32; 3],
-) -> Result<HashMap<(usize, u32), Option<Shape>>, &'static str> {
+) -> Result<HashMap<Key, Option<Shape>>, &'static str> {
     let mut shapes = HashMap::new();
     let mut fresh = Vec::new();
     for g in lines.flat_map(|l| &l.glyphs) {
@@ -242,7 +245,10 @@ pub(crate) fn shapes_of<'l>(
             Err(why) => {
                 shaper.faults.heavy |= why == Missing::TooMuch;
                 match glyphs::outline(&g.font, g.id, most) {
-                    Ok(o) => Some(Shape::Outline(Arc::new(o), 1.0 / g.font.units_per_em())),
+                    Ok(o) => Some({
+                        let slant = if g.slanted { SLANT } else { 0.0 };
+                        Shape::Outline(Arc::new(o), 1.0 / g.font.units_per_em(), slant)
+                    }),
                     Err(Missing::Empty) => None,
                     Err(Missing::TooMuch) if shaper.is_main(&g.font) => return Err(TOO_MUCH),
                     Err(Missing::TooMuch) => {
@@ -257,9 +263,11 @@ pub(crate) fn shapes_of<'l>(
     Ok(shapes)
 }
 
-/// A glyph by its font (one in memory for the whole title) and number.
-pub(crate) fn key(g: &Glyph) -> (usize, u32) {
-    (Arc::as_ptr(&g.font) as usize, g.id.to_u32())
+/// A glyph by its font (one in memory for the whole title) and number, and whether it leans.
+type Key = (usize, u32, bool);
+
+pub(crate) fn key(g: &Glyph) -> Key {
+    (Arc::as_ptr(&g.font) as usize, g.id.to_u32(), g.slanted)
 }
 
 /// A line's glyphs as shapes, from which its ink at any size follows.
@@ -285,7 +293,7 @@ struct Rows {
 }
 
 impl Shapes {
-    fn of(line: &Line, ascent: f32, shapes: &HashMap<(usize, u32), Option<Shape>>) -> Shapes {
+    fn of(line: &Line, ascent: f32, shapes: &HashMap<Key, Option<Shape>>) -> Shapes {
         let at = |g: &Glyph| Some((shapes.get(&key(g))?.clone()?, g.x as f32, g.y));
         Shapes { ascent, glyphs: line.glyphs.iter().filter_map(at).collect() }
     }
@@ -293,7 +301,7 @@ impl Shapes {
     /// What going through its glyphs costs at any size.
     pub(crate) fn cost(&self) -> u64 {
         let of = |s: &Shape| match s {
-            Shape::Outline(o, _) => o.work().0 as u64 * 32,
+            Shape::Outline(o, ..) => o.work().0 as u64 * 32,
             Shape::Picture(p) => p.px.len() as u64 * 2,
         };
         self.glyphs.iter().map(|g| of(&g.0)).sum()
@@ -314,9 +322,9 @@ impl Shapes {
         let area = |c: [f32; 4]| f64::from(c[2] - c[0]) * f64::from(c[3] - c[1]);
         for (shape, x, y) in &self.glyphs {
             match shape {
-                Shape::Outline(o, unit) => {
+                Shape::Outline(o, unit, slant) => {
                     let k = px * unit;
-                    let m = [k, 0.0, x * px + from, 0.0, -k, base - y * px];
+                    let m = [k, k * slant, x * px + from, 0.0, -k, base - y * px];
                     let c = o.pixels(&m);
                     grow(c);
                     drawn += area(c) + o.work().1 * f64::from(k);
@@ -459,14 +467,15 @@ fn draw(plan: &TitlePlan, library: Arc<Library>, w: u32, h: u32) -> Result<Optio
     let want = FaceStyle { weight: look.weight, italic: look.italic };
     let mut shaper = Shaper::new(library, &style.font, want, (look.letter_spacing / 100.0) as f32, &text);
     let capitals = (plan.caption.is_some() || !look.lines.is_empty()).then(|| f64::from(shaper.capitals()));
-    let broken = plan.caption.as_ref().map(|c| crate::captions::broken(plan, c, &text, &mut shaper, w, h));
-    let lines: Vec<&str> = match &broken {
-        Some(l) => l.iter().map(String::as_str).collect(),
-        None => text.split('\n').take(MAX_LINES).map(|l| l.strip_suffix('\r').unwrap_or(l)).collect(),
-    };
     // Each with its size, and where its face's line starts above the baseline.
     let mut shaped: Vec<(Option<Line>, f64, f32)> = Vec::new();
-    for (i, l) in lines.iter().enumerate() {
+    if let Some(c) = &plan.caption {
+        shaper.for_captions();
+        let lines = crate::captions::broken(plan, c, &text, &mut shaper, w, h);
+        shaped.extend(lines.into_iter().map(|l| (Some(l), 1.0, shaper.ascent())));
+    }
+    let lines = text.split('\n').take(if plan.caption.is_some() { 0 } else { MAX_LINES });
+    for (i, l) in lines.map(|l| l.strip_suffix('\r').unwrap_or(l)).enumerate() {
         let own = look.lines.get(i).or(look.lines.last());
         if let Some(own) = own {
             shaper.face(FaceStyle { weight: own.weight, ..want });

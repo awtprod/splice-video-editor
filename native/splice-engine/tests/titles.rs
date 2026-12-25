@@ -255,6 +255,24 @@ fn a_line_of_a_roll_is_read_from_the_side_of_its_first_letter() {
 }
 
 #[test]
+fn a_broken_caption_goes_on_from_the_side_it_began_at() {
+    let Some(mut s) = Stage::new() else { return };
+    s.engine.set_captions(true);
+    let mut shot = |text: &str| {
+        let p = json!({"name": "captions", "width": W, "height": H, "fps": 24, "media": [],
+            "clips": [{"id": "t", "mediaId": null, "type": "title", "track": 1, "start": 0, "duration": 4, "in": 0,
+                "title": ".", "titleStyle": {"fontSize": 2, "color": "#000000"}}],
+            "captions": [{"id": "c", "text": text, "start": 0, "duration": 1}],
+            "captionStyle": {"fontFamily": "Splice Test Arabic", "captionChars": 10}});
+        s.shot(&splice_model::migrate::open_any(&p.to_string()).unwrap().project, 0)
+    };
+    // The full stop is at the left end of the second line, as where a mark says it is read from
+    // the right.
+    let broken = shot("سلام سلام abc.");
+    assert!(broken.light() > 100.0 && broken.px == shot("سلام سلام\n\u{200f}abc.").px);
+}
+
+#[test]
 fn the_look_is_drawn() {
     let Some(mut s) = Stage::new() else { return };
     let plain = s.title("Hello", json!({}), json!({}));

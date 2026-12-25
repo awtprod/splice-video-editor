@@ -1,7 +1,8 @@
 //! How the captions look in the picture (native; the reference has one look and burns none in):
 //! the project's `captionStyle`, a whole `titleStyle` (a title without a key looks as it does,
 //! so do they) with three keys of its own: which edge the captions stand at, how far from it,
-//! and how many characters a line has at most. Without it they look as the reference shows them
+//! and how many characters a line has at most (without the key as many as there is room for).
+//! Without it they look as the reference shows them
 //! over its monitor. The captions themselves are not changed by it, nor is a file of them.
 
 use serde_json::{Map, Value, json};
@@ -24,7 +25,7 @@ pub(super) const OWN: [(&str, Rule, &str); 3] = [
     ("captionPlace", Rule::Choice(&PLACES), "a place"),
     // Percent of the frame height; the least is the edge of the action safe area.
     ("captionMargin", Rule::Number(5.0, 45.0, Some(5.0)), "a margin"),
-    ("captionChars", Rule::Number(10.0, 100.0, Some(42.0)), "a line length"),
+    ("captionChars", Rule::Number(10.0, 100.0, None), "a line length"),
 ];
 
 /// Whether captions take a title's key: they have a place of their own, and stand still.
@@ -81,6 +82,11 @@ pub fn set_caption_style(p: &ValidProject, patch: Option<&TitlePatch>, ctx: Ctx)
                 style.retain(|k, _| OWN.iter().any(|o| o.0 == k));
             }
             for (k, v) in values {
+                // (Nothing for the length of a line: as long as there is room for.)
+                if k == "captionChars" && v.is_null() {
+                    style.remove(k);
+                    continue;
+                }
                 check(k, &v)?;
                 style.insert(k.into(), v);
             }

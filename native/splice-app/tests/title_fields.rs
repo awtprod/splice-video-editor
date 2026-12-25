@@ -19,13 +19,18 @@ use splice_model::{ClipId, FrameRate, Time};
 
 /// A 1280×720 project at 25 frames a second with one title of four seconds, selected.
 fn titled(name: &str, tab: Tab) -> Option<(Harness<'static, SpliceApp>, ClipId)> {
+    titled_in(name, tab, 1600.0)
+}
+
+/// The same in a window of another width.
+fn titled_in(name: &str, tab: Tab, width: f32) -> Option<(Harness<'static, SpliceApp>, ClipId)> {
     let (mut app, rs) = gpu_app(&common::scratch(name))?;
     let rate = FrameRate::new(25, 1).unwrap();
     app.run(Command::NewProject { name: "Fields".into(), width: 1280, height: 720, rate }).unwrap();
     app.run(Command::NewTitle { at: Time::ZERO }).unwrap();
     let id = app.doc.project().clips.iter().find(|c| c.kind == ClipKind::Title).unwrap().id.clone();
     app.show_tab(tab);
-    let mut h = harness(app, Some(rs), [1600.0, 1300.0]);
+    let mut h = harness(app, Some(rs), [width, 1300.0]);
     settle(&mut h);
     Some((h, id))
 }
@@ -123,8 +128,54 @@ fn a_template_is_filled_in_field_by_field() {
 }
 
 #[test]
+fn a_field_leaves_room_for_the_others() {
+    let Some((mut h, id)) = titled("title-field-room", Tab::Inspector) else { return };
+    click(&mut h, "Looks");
+    click(&mut h, "Name and role");
+    let long = TitlePatch { text: Some(format!("A\n{}", "r".repeat(480))), ..Default::default() };
+    h.state_mut().run(Command::SetTitle(id.clone(), Box::new(long))).unwrap();
+    h.step();
+    fill(&mut h, "Name", &"n".repeat(60));
+    leave(&mut h);
+    let now = text(&h, &id);
+    assert_eq!(now, format!("{}\n{}", "n".repeat(19), "r".repeat(480)), "500 characters in all");
+}
+
+#[test]
+fn lines_with_names_are_added_and_removed() {
+    let Some((mut h, id)) = titled("title-more-lines", Tab::Inspector) else { return };
+    let is_there = |h: &Harness<'_, SpliceApp>, label: &str| h.query_all_by_label(label).next().is_some();
+    click(&mut h, "Line styles");
+    assert!(!is_there(&h, "Add line"), "lines without names are those of the text");
+    click(&mut h, "Looks");
+    click(&mut h, "Name and role");
+    let words = TitlePatch { text: Some("Ada\nMathematician\nLondon".into()), ..Default::default() };
+    h.state_mut().run(Command::SetTitle(id.clone(), Box::new(words))).unwrap();
+    h.step();
+    h.step();
+    let before = depth(&h);
+    click(&mut h, "Add line");
+    let (name, last) = (json!({"name": "Name"}), json!({"size": 65.0, "weight": 400.0}));
+    let role = json!({"name": "Role", "size": 65.0, "weight": 400.0});
+    let lines = |h: &Harness<'_, SpliceApp>| style(h, &id)["lines"].clone();
+    assert_eq!((lines(&h), depth(&h)), (json!([name, role, last]), before + 1), "one edit, and it looks as the last");
+    assert_eq!(text(&h, &id), "Ada\nMathematician\nLondon");
+    // The new field has the third line now; what is typed in it as the button is used is kept.
+    fill(&mut h, "Name", "Ada Lovelace");
+    click(&mut h, "Remove line 2");
+    assert_eq!((lines(&h), text(&h, &id).as_str()), (json!([name, last]), "Ada Lovelace\nLondon"));
+    assert_eq!(depth(&h), before + 3, "the typed name, and the line gone with its text");
+    assert!(!is_there(&h, "Role") && is_there(&h, "Name"));
+    click(&mut h, "Remove line 2");
+    assert_eq!((lines(&h), text(&h, &id).as_str()), (json!([name]), "Ada Lovelace"));
+    assert!(!is_there(&h, "Remove line 1"), "one stays");
+}
+
+#[test]
 fn every_line_of_a_title_can_have_its_size_weight_and_name() {
     let Some((mut h, id)) = titled("title-lines", Tab::Inspector) else { return };
+    let long = std::time::Duration::from_secs(600);
+    splice_engine::fonts::fonts().wait(long).expect("the computer's fonts are read");
     let patch = TitlePatch { text: Some("One\nTwo".into()), ..Default::default() };
     h.state_mut().run(Command::SetTitle(id.clone(), Box::new(patch))).unwrap();
     h.step();
@@ -198,6 +249,36 @@ fn the_captions_look_is_set_in_their_panel_and_seen_in_the_monitor() {
     click(&mut h, "Reset look");
     settle(&mut h);
     assert_eq!((caption_style(&h), cue(&h)), (None, Some(plain)), "as at first");
+    // The look Plain is what captions look like by themselves; where they stand stays.
+    click(&mut h, "Looks");
+    click(&mut h, "Lower third");
+    click(&mut h, "Looks");
+    click(&mut h, "Plain");
+    settle(&mut h);
+    assert_eq!((caption_style(&h), cue(&h)), (None, Some(plain)));
+    // Lines are as long as there is room for until somebody sets a limit.
+    assert!(h.query_by_label("Characters").is_none());
+    let before = depth(&h);
+    click(&mut h, "Limit lines");
+    assert_eq!((&caption_style(&h).unwrap()["captionChars"], depth(&h)), (&json!(42), before + 1));
+    fill(&mut h, "Characters", "30");
+    leave(&mut h);
+    click(&mut h, "Looks");
+    click(&mut h, "Plain");
+    assert_eq!(caption_style(&h).unwrap()["captionChars"], json!(30.0), "it is the captions' own");
+    click(&mut h, "Limit lines");
+    assert_eq!(caption_style(&h), None);
+}
+
+#[test]
+fn the_menus_of_a_narrow_panel_are_no_wider_than_it() {
+    let Some((mut h, _)) = titled_in("caption-narrow", Tab::Captions, 1420.0) else { return };
+    click(&mut h, "Look of the captions");
+    for menu in ["Typeface", "Style"] {
+        let right = h.get_all_by_label(menu).map(|n| n.rect().right()).fold(0.0, f32::max);
+        let right = h.get_all_by_label(menu).map(|n| n.rect().right()).fold(0.0, f32::max);
+        assert!(right <= 1420.0, "{menu} ends at {right}");
+    }
 }
 
 #[test]

@@ -3,8 +3,8 @@
 //! monitor draws them this way whether or not an export will burn them in
 //! ([`crate::Engine::set_captions`]), so what it shows is what is burned.
 //!
-//! A caption keeps its own line breaks. A line longer than the style allows, or than there is
-//! room for, is broken between words (Chinese and Japanese between characters, but no line
+//! A caption's tags are read ([`crate::caption_marks`]). It keeps its own line breaks. A line
+//! longer than there is room for, or than the style allows if it says so, is broken between words (Chinese and Japanese between characters, but no line
 //! begins with a mark that ends something); only a word that is too long by itself is broken
 //! inside.
 
@@ -12,15 +12,19 @@ use std::sync::Arc;
 
 use splice_model::edit::caption_style::{caption_colour, caption_style, on_screen};
 use splice_model::edit::titles::StyleOf;
+use splice_model::schema::Caption;
 use splice_model::{ClipId, Project, Time};
 use unicode_script::{Script, UnicodeScript as _};
 use unicode_segmentation::UnicodeSegmentation as _;
 
+use crate::caption_marks::{self, Marks};
+use crate::fonts::FaceStyle;
 use crate::plan::{CaptionPlace, Content, LayerPlan, TitlePlan, TransformValues};
-use crate::text::Shaper;
+use crate::text::{Line, Shaper, within_letters};
 use crate::title::MAX_CHARS;
 
-/// The clip the captions' layer names (no clip of a project's).
+/// The clip the captions' layer names (no clip of a project's); of those at the other edge than
+/// the style's it begins so.
 pub const LAYER: &str = "\u{1}captions";
 /// How a notice about them begins.
 pub(crate) const SAID: &str = "captions: ";
@@ -29,47 +33,75 @@ pub const WIDE: f64 = 0.9;
 /// The most lines of a caption.
 const LINES: usize = 40;
 
-/// The captions of `seq` on screen at `time`, as a layer (`None`: there are none).
-pub(crate) fn layer(seq: &Project, time: Time) -> Option<LayerPlan> {
-    let mut text = String::new();
-    let mut first = None;
-    for c in on_screen(seq, time).filter(|c| !c.text.trim().is_empty()) {
-        if first.is_some() {
-            text.push('\n');
-        }
-        first = first.or(Some(c));
-        // (One more than is drawn: what is left out is said.)
-        text.extend(c.text.chars().take(MAX_CHARS + 1));
-        if text.len() > MAX_CHARS * 4 {
-            break;
-        }
-    }
-    let first = first?;
+/// The captions of `seq` on screen at `time`, as layers: those at the style's edge of the frame,
+/// and those that say they stand at the other.
+pub(crate) fn layers(seq: &Project, time: Time) -> impl Iterator<Item = LayerPlan> {
     let mut stored = caption_style(seq);
-    stored.insert("color".into(), caption_colour(seq, Some(first)).into());
-    let style = StyleOf::map(&stored);
-    let caption = CaptionPlace {
-        top: style.choice("captionPlace") == "top",
-        margin: style.number("captionMargin"),
-        chars: style.number("captionChars") as usize,
-    };
-    let look = crate::plan::TitleLook { lines: Vec::new(), ..crate::plan::look_of(style) };
-    let title =
-        TitlePlan { style: crate::plan::style_of(style, text), look, detail: 1, framed: false, caption: Some(caption) };
-    Some(LayerPlan {
-        clip: ClipId::from(LAYER),
-        track: 0,
-        content: Content::Title(Arc::new(title)),
-        transform: TransformValues::IDENTITY,
-        opacity: 1.0,
-        gain: 1.0,
-        crop: None,
-        wipe: None,
-        input: None,
-        colour: None,
-        mode: splice_render::BlendMode::Normal,
-        fx: None,
-    })
+    let top = StyleOf::map(&stored).choice("captionPlace") == "top";
+    let mut blocks = [Block::default(), Block::default()];
+    for c in on_screen(seq, time) {
+        // (Its tags are read before its end is cut off: they are not counted.)
+        let said = caption_marks::read(&within_letters(&c.text));
+        if said.text.trim().is_empty() {
+            continue;
+        }
+        let block = &mut blocks[usize::from(said.top.is_some_and(|t| t != top))];
+        if block.first.is_none() {
+            block.first = Some(c);
+        } else if block.text.len() > MAX_CHARS * 4 {
+            continue;
+        } else {
+            block.text.push('\n');
+            block.marks.push((block.text.len(), Marks::default()));
+        }
+        let from = block.text.len();
+        block.marks.extend(said.marks.iter().map(|(at, m)| (from + at, *m)));
+        block.text.push_str(&said.text);
+    }
+    let mut out = Vec::new();
+    for (i, block) in blocks.into_iter().enumerate() {
+        let Some(first) = block.first else { continue };
+        stored.insert("color".into(), caption_colour(seq, Some(first)).into());
+        let style = StyleOf::map(&stored);
+        let caption = CaptionPlace {
+            top: top != (i == 1),
+            margin: style.number("captionMargin"),
+            chars: style.number_or_none("captionChars").map(|n| n as usize),
+            marks: block.marks,
+        };
+        // (One more than is drawn: what is left out is said.)
+        let text = block.text.chars().take(MAX_CHARS + 1).collect();
+        let look = crate::plan::TitleLook { lines: Vec::new(), ..crate::plan::look_of(style) };
+        out.push(LayerPlan {
+            clip: ClipId::from(if i == 0 { LAYER.into() } else { format!("{LAYER} at the other edge") }),
+            track: 0,
+            content: Content::Title(Arc::new(TitlePlan {
+                style: crate::plan::style_of(style, text),
+                look,
+                detail: 1,
+                framed: false,
+                caption: Some(caption),
+            })),
+            transform: TransformValues::IDENTITY,
+            opacity: 1.0,
+            gain: 1.0,
+            crop: None,
+            wipe: None,
+            input: None,
+            colour: None,
+            mode: splice_render::BlendMode::Normal,
+            fx: None,
+        });
+    }
+    out.into_iter()
+}
+
+/// The captions that stand at one edge.
+#[derive(Default)]
+struct Block<'a> {
+    text: String,
+    marks: Vec<(usize, Marks)>,
+    first: Option<&'a Caption>,
 }
 
 /// A caption's lines, each with room in a `w`×`h` frame.
@@ -80,21 +112,37 @@ pub(crate) fn broken(
     shaper: &mut Shaper,
     w: u32,
     h: u32,
-) -> Vec<String> {
+) -> Vec<Line> {
     let (style, look, h) = (&plan.style, &plan.look, f64::from(h));
     let border = style.stroke_width * h / 180.0;
     let around = look.boxed.as_ref().map_or(0.0, |b| h * b.padding / 100.0) + border;
     // In ems, so that it is the same however finely the title is drawn.
     let room = (f64::from(w) * WIDE - 2.0 * around) / (h * style.size / 100.0).round().max(1.0);
+    let base = FaceStyle { weight: look.weight, italic: look.italic };
     let mut out = Vec::new();
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let mut rest = line;
-        while !rest.is_empty() {
-            let end = first_line(rest, place.chars.max(1), |l| shaper.line(l).advance <= room);
-            out.push(rest[..end].trim_end().to_string());
-            rest = rest[end..].trim_start();
+        // (`line` is a part of `text`, and so are the marks' places.)
+        let from = line.as_ptr() as usize - text.as_ptr() as usize;
+        let face = |at: usize| {
+            let before = place.marks.partition_point(|m| m.0 <= from + at);
+            let m = before.checked_sub(1).map_or(Marks::default(), |i| place.marks[i].1);
+            FaceStyle {
+                weight: if m.bold { base.weight.max(700) } else { base.weight },
+                italic: base.italic || m.italic,
+            }
+        };
+        let mut start = 0;
+        while start < line.len() {
+            let mut shaped = |end: usize| shaper.part(line, start..start + end, &face);
+            let rest = &line[start..];
+            let end =
+                first_line(rest, place.chars.map_or(usize::MAX, |c| c.max(1)), |l| shaped(l.len()).advance <= room);
+            out.push(shaped(rest[..end].trim_end().len()));
+            let after = &rest[end..];
+            start = line.len() - after.trim_start().len();
         }
     }
+    shaper.face(base);
     shaper.faults.cut = plan.style.text.chars().nth(MAX_CHARS).is_some() || out.len() > LINES;
     out.truncate(LINES);
     out
@@ -109,10 +157,12 @@ fn first_line(text: &str, chars: usize, mut fits: impl FnMut(&str) -> bool) -> u
         return text.len();
     }
     // (A space at the end of a line takes no room in it.)
-    let most = parts.len().min(chars + 1);
+    let most = parts.len().min(chars.saturating_add(1));
     let end = |i: usize| parts.get(i).map_or(text.len(), |p| p.0);
-    let good = (1..most).rev().filter(|&i| breaks(&parts, i)).map(end).find(|e| within(*e));
-    good.or_else(|| (1..=chars.min(parts.len())).rev().map(end).find(|e| within(*e))).unwrap_or_else(|| end(1))
+    // From the front, so that a long text is not laid out whole for each of its lines.
+    let mut last = |of: &mut dyn Iterator<Item = usize>| of.map(end).take_while(|e| within(*e)).last();
+    let good = last(&mut (1..most).filter(|&i| breaks(&parts, i)));
+    good.or_else(|| last(&mut (1..=chars.min(parts.len())))).unwrap_or_else(|| end(1))
 }
 
 /// Whether a line may end before character `i`.

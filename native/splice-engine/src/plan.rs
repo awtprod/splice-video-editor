@@ -130,14 +130,16 @@ pub struct LineLook {
 
 /// Where a caption stands instead of at its style's anchor, and how long its lines are: broken
 /// between words ([`crate::captions`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CaptionPlace {
     /// At the frame's top, not its bottom.
     pub top: bool,
     /// From that edge, percent of the frame's height.
     pub margin: f64,
-    /// The most characters of a line.
-    pub chars: usize,
+    /// The most characters of a line (`None`: what there is room for).
+    pub chars: Option<usize>,
+    /// From which byte of the text on it is italic or bold.
+    pub marks: Vec<(usize, crate::caption_marks::Marks)>,
 }
 
 /// A title's shadow.
