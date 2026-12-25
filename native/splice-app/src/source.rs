@@ -385,8 +385,11 @@ impl SourceMonitor {
             if let Some((w, h)) = self.view.size() {
                 let par = g.sample_aspect_ratio.map(|r| r.to_f64()).filter(|r| *r > 0.0).unwrap_or(1.0);
                 let mut layer = Layer::new(g, Affine::fit(g.width, g.height, par, w, h));
-                layer.colour =
-                    self.lut.clone().filter(|_| !self.raw_signal).map(|chain| LayerColour { chain, mix: 0.0 });
+                layer.colour = self.lut.clone().filter(|_| !self.raw_signal).map(|chain| LayerColour {
+                    chain,
+                    mix: 0.0,
+                    secondaries: None,
+                });
                 match self.view.show(ctx, comp, &[layer]) {
                     Ok(()) => self.redraw = false,
                     Err(e) => self.status = e,

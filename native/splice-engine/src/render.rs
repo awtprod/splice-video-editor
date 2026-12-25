@@ -370,6 +370,8 @@ pub struct Engine {
     stab_ready: HashSet<String>,
     /// The clip whose alpha matte the monitor shows (`effects-ui.js`'s "View alpha matte").
     matte_view: Option<splice_model::ClipId>,
+    /// The secondary correction (its clip and id) whose selection the monitor shows.
+    selection_view: Option<(splice_model::ClipId, u8)>,
     /// How strictly the frame being drawn is planned (the export waits for analyses).
     drawing: Strictness,
 }
@@ -425,6 +427,7 @@ impl Engine {
             stab: HashMap::new(),
             stab_ready: HashSet::new(),
             matte_view: None,
+            selection_view: None,
             drawing: Strictness::Monitor,
         }
         .with_stabilizer()
@@ -453,6 +456,18 @@ impl Engine {
     /// its picture, on the monitor (`None`: off). Exports never draw it.
     pub fn set_matte_view(&mut self, clip: Option<splice_model::ClipId>) {
         self.matte_view = clip;
+    }
+
+    /// Shows what one secondary correction of a clip selects (the rest of its picture grey), on
+    /// the monitor (`None`: off). Exports never draw it.
+    pub fn set_selection_view(&mut self, of: Option<(splice_model::ClipId, u8)>) {
+        self.selection_view = of;
+    }
+
+    /// The secondary of a clip whose selection is drawn now.
+    fn selection_shown(&self, clip: &splice_model::ClipId) -> Option<u8> {
+        let shown = self.selection_view.as_ref().filter(|_| self.drawing == Strictness::Monitor);
+        shown.filter(|(c, _)| c == clip).map(|(_, id)| *id)
     }
 
     pub fn options(&self) -> &EngineOptions {
@@ -802,14 +817,11 @@ impl Engine {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             key.hash(&mut h);
             stabilised_layers(plan, &mut |id| ready(id).hash(&mut h));
-            // What the monitor draws and the export does not: the matte view, and a
-            // stabilised clip drawn as shot (with a notice) where the export refuses.
-            format!(
-                "{:?}|{:?}",
-                self.drawing,
-                self.matte_view.as_ref().filter(|_| self.drawing == Strictness::Monitor)
-            )
-            .hash(&mut h);
+            // What the monitor draws and the export does not: the matte and selection views,
+            // and a stabilised clip drawn as shot (with a notice) where the export refuses.
+            let monitor = self.drawing == Strictness::Monitor;
+            format!("{:?}|{:?}", self.drawing, monitor.then_some((&self.matte_view, &self.selection_view)))
+                .hash(&mut h);
             key = h.finish();
         }
         // The export checks every stabilisation it draws (the analysis may have gone or its file
@@ -973,7 +985,9 @@ impl Engine {
                     .as_ref()
                     .map(|f| f.masks.iter().map(crate::effects::render_mask).collect())
                     .unwrap_or_default();
-                let window = (adj.crop.is_some() || !masks.is_empty()).then(|| splice_render::AdjustWindow {
+                // (Its secondaries' windows are in the same coordinates.)
+                let windowed = adj.crop.is_some() || !masks.is_empty() || colour.secondaries.is_some();
+                let window = windowed.then(|| splice_render::AdjustWindow {
                     crop: adj.crop.map(|c| [c.left, c.right, c.top, c.bottom, c.feather]),
                     masks,
                     to_frame: output_map(plan.width, plan.height, ow, oh)
@@ -1277,7 +1291,13 @@ impl Engine {
         if self.program.is_some() {
             crate::colour::hdr_master_check(seq, l, source, !frame.color.guessed.matrix).map_err(EngineError::Plan)?;
         }
-        let Some(p) = &l.colour else { return Ok(None) };
+        let hdr = self.program.is_some();
+        let secondaries = crate::secondary::drawn(&l.secondaries, self.selection_shown(&l.clip), hdr);
+        let alone = |secondaries: Option<_>| {
+            let chain = crate::secondary::no_chain(hdr);
+            secondaries.map(|s| splice_render::LayerColour { chain, mix: 0.0, secondaries: Some(s) })
+        };
+        let Some(p) = &l.colour else { return Ok(alone(secondaries)) };
         let clip: &splice_model::schema::Clip = &p.clip;
         let chain = if self.program.is_some() {
             if source == SourceLight::Sdr {
@@ -1285,13 +1305,13 @@ impl Engine {
             }
             match self.chains.hdr_master_chain(clip, p).map_err(EngineError::Plan)? {
                 Some(c) => c,
-                None => return Ok(None),
+                None => return Ok(alone(secondaries)),
             }
         } else {
             let mapped = source != SourceLight::Hdr || self.compositor.settings.tone_map.is_some();
             self.chains.chain(clip, p, if mapped { source } else { SourceLight::Sdr }).map_err(EngineError::Plan)?
         };
-        Ok(Some(splice_render::LayerColour { chain, mix: p.b.as_ref().map_or(0.0, |b| b.1 as f32) }))
+        Ok(Some(splice_render::LayerColour { chain, mix: p.b.as_ref().map_or(0.0, |b| b.1 as f32), secondaries }))
     }
 
     /// A title's picture, rasterised when it or the frame's size changed.
@@ -1306,7 +1326,8 @@ impl Engine {
     ) -> Result<Option<Picture>> {
         use crate::title;
         let mut title = title.clone();
-        if self.matte_view.as_ref() == Some(&layer.clip) && !title.framed {
+        let shown = self.matte_view.as_ref() == Some(&layer.clip) || self.selection_shown(&layer.clip).is_some();
+        if shown && !title.framed {
             // The matte is of the frame, black where there is no text.
             Arc::make_mut(&mut title).framed = true;
         }

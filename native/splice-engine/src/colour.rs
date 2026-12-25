@@ -87,7 +87,7 @@ pub fn hdr_master_check(
 }
 
 /// The legacy saturation matrix's luma weights (`color_grade.LUMA`).
-const LUMA: [f64; 3] = [0.213, 0.715, 0.072];
+pub(crate) const LUMA: [f64; 3] = [0.213, 0.715, 0.072];
 /// Grade keyframe properties with their limits and defaults (`color_grade.ANIMATED`), in the
 /// order the reference looks for a segment's easing (`effects_engine.GRADE_KEYS`).
 pub const ANIMATED: [(&str, f64, f64, f64); 6] = [
@@ -423,7 +423,7 @@ pub fn grade_tables(c: &ClipColor) -> GradeTables {
     GradeTables { pre, matrix, post, hue_sat }
 }
 
-fn saturation_matrix(s: f64) -> [[f32; 3]; 3] {
+pub(crate) fn saturation_matrix(s: f64) -> [[f32; 3]; 3] {
     let mut m = [[0f32; 3]; 3];
     for (r, row) in m.iter_mut().enumerate() {
         for (c, v) in row.iter_mut().enumerate() {
@@ -463,7 +463,8 @@ pub fn has_colour_work(clip: &Clip, input: bool) -> bool {
     let legacy = [c.brightness, c.contrast, c.saturation].iter().any(|v| v.is_some_and(|v| v != 100.0))
         || [c.exposure, c.temperature, c.tint].iter().any(|v| v.is_some_and(|v| v != 0.0));
     let look = c.lut.is_some() && c.lut_intensity.is_none_or(|i| i != 0.0);
-    legacy || look || grade_active(c.grade.as_ref()) || !key_times(clip).is_empty() || bypassed(c) || input
+    let own = legacy || look || grade_active(c.grade.as_ref()) || !key_times(clip).is_empty() || bypassed(c);
+    own || input || crate::secondary::works(clip)
 }
 
 /// Clip-local times of the clip's grade keyframes (`color_grade.key_times`), sorted, distinct.
@@ -503,9 +504,14 @@ fn value_at(points: &[Point], local: f64, base: f64) -> f64 {
     points[points.len() - 1].value
 }
 
+/// (They are planned by themselves, [`crate::secondary`]: the tables do not depend on them.)
+fn without_secondaries(c: ClipColor) -> ClipColor {
+    ClipColor { secondaries: None, ..c }
+}
+
 /// The clip's controls at a keyframe time (`color_grade.color_at`).
 pub fn colour_at(clip: &Clip, local: f64) -> ClipColor {
-    let mut c = clip.color.clone().unwrap_or_default();
+    let mut c = without_secondaries(clip.color.clone().unwrap_or_default());
     for (name, low, high, base) in ANIMATED {
         let p = ordered(clip, name);
         if p.is_empty() {
@@ -553,7 +559,7 @@ pub fn plan(clip: &Arc<Clip>, media: &[&Media], local: f64) -> Option<ColourPlan
     if !has_colour_work(clip, input.is_some()) {
         return None;
     }
-    let own = clip.color.clone().unwrap_or_default();
+    let own = without_secondaries(clip.color.clone().unwrap_or_default());
     if bypassed(&own) {
         return Some(ColourPlan { clip: clip.clone(), a: own, b: None, input });
     }
@@ -648,7 +654,7 @@ fn light_pair(p: &ColourPlan) -> (Option<HdrPrimaries>, Option<HdrPrimaries>) {
 }
 
 /// The wheels for an HDR program (`None`: neutral).
-fn hdr_wheels(g: Option<&Grade>) -> Option<HdrWheels> {
+pub(crate) fn hdr_wheels(g: Option<&Grade>) -> Option<HdrWheels> {
     if WHEELS.iter().all(|(name, d)| wheel(g, name).iter().all(|v| v == d)) {
         return None;
     }

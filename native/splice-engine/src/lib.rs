@@ -22,6 +22,7 @@ pub mod plan;
 mod playback;
 pub mod reference;
 mod render;
+pub mod secondary;
 pub mod stabilize;
 mod text;
 pub mod title;
