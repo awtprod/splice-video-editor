@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use splice_media::{
-    ColorInfo, ColorOverride, DecoderPool, FrameCache, FrameIndex, Pixel, PooledDecoder, SourceId, Time, VideoFrame,
+    ColorInfo, ColorOverride, Decoded, DecoderPool, FrameCache, FrameIndex, Pixel, PooledDecoder, SourceId, Time,
+    VideoFrame,
     frame::{Plane, layout_of},
 };
 use splice_model::Project;
@@ -97,6 +98,8 @@ struct Source {
 /// Sources kept open at once; the least recently used goes back to the decoder pool (whose own
 /// budget closes idle decoders).
 pub const MAX_OPEN_SOURCES: usize = 16;
+/// While playing, a file that did not open is tried again after this long.
+pub(crate) const REOPEN: std::time::Duration = std::time::Duration::from_secs(5);
 /// Output sizes whose working textures are kept (a monitor and an export, say).
 pub const MAX_TARGET_SIZES: usize = 2;
 /// Nested-sequence sizes whose working textures are kept (separate from the output's, so a
@@ -383,7 +386,9 @@ pub struct Engine {
     /// Frames supplied by a playback session's read-ahead (source path, frame number).
     /// Each frame carries the stamp of the file version it was decoded from; it is used only
     /// while the file still has that stamp.
-    pub(crate) prefetched: HashMap<(PathBuf, u64), (VideoFrame, Option<splice_raw::sequence::Stamp>)>,
+    pub(crate) prefetched: HashMap<(PathBuf, u64), (Decoded, Option<splice_raw::sequence::Stamp>)>,
+    /// Files that did not open: when, which version, and why.
+    pub(crate) unopened: HashMap<PathBuf, (Instant, Option<splice_raw::sequence::Stamp>, splice_media::Error)>,
     /// Files' stamps, taken once per engine frame (`frame`) and shared by everything that
     /// draws or decodes ahead in it.
     stamps: std::cell::RefCell<HashMap<PathBuf, (u64, Option<splice_raw::sequence::Stamp>)>>,
@@ -409,6 +414,8 @@ pub struct Engine {
     stab_ready: HashSet<String>,
     /// The clip whose alpha matte the monitor shows (`effects-ui.js`'s "View alpha matte").
     matte_view: Option<splice_model::ClipId>,
+    /// The secondary correction (its clip and id) whose selection the monitor shows.
+    selection_view: Option<(splice_model::ClipId, u8)>,
     captions: bool,
     /// How strictly the frame being drawn is planned (the export waits for analyses).
     drawing: Strictness,
@@ -458,6 +465,7 @@ impl Engine {
             uses: 0,
             warned: HashSet::new(),
             prefetched: HashMap::new(),
+            unopened: HashMap::new(),
             stamps: Default::default(),
             frame: std::cell::Cell::new(1),
             in_session: false,
@@ -470,6 +478,7 @@ impl Engine {
             stab: HashMap::new(),
             stab_ready: HashSet::new(),
             matte_view: None,
+            selection_view: None,
             captions: false,
             drawing: Strictness::Monitor,
             reduce: 0,
@@ -524,6 +533,18 @@ impl Engine {
     /// The halvings in force for a frame drawn as `strict`.
     fn reduce_for(&self, strict: Strictness) -> u8 {
         if strict == Strictness::Export { 0 } else { self.reduce }
+    }
+
+    /// Shows what one secondary correction of a clip selects (the rest of its picture grey), on
+    /// the monitor (`None`: off). Exports never draw it.
+    pub fn set_selection_view(&mut self, of: Option<(splice_model::ClipId, u8)>) {
+        self.selection_view = of;
+    }
+
+    /// The secondary of a clip whose selection is drawn now.
+    fn selection_shown(&self, clip: &splice_model::ClipId) -> Option<u8> {
+        let shown = self.selection_view.as_ref().filter(|_| self.drawing == Strictness::Monitor);
+        shown.filter(|(c, _)| c == clip).map(|(_, id)| *id)
     }
 
     pub fn options(&self) -> &EngineOptions {
@@ -618,6 +639,7 @@ impl Engine {
         self.titles.kept.clear();
         self.titles.rolls.clear();
         self.prefetched.clear();
+        self.unopened.clear();
         self.chains.clear();
         self.compositor.release_colour();
         self.stab.clear();
@@ -810,8 +832,9 @@ impl Engine {
         }
         self.drawing = strict;
         let mut plan = plan::plan_frame(seq, frame, strict)?;
-        // (A clip's matte is looked at without them; an export never has one.)
-        if self.captions && (self.matte_view.is_none() || strict == Strictness::Export) {
+        // (A clip's matte or selection is looked at without them; an export never has one.)
+        let looked_at = self.matte_view.is_some() || self.selection_view.is_some();
+        if self.captions && (!looked_at || strict == Strictness::Export) {
             plan.ops.extend(crate::captions::layers(seq, plan.time).map(Op::Layer));
         }
         let mut report = FrameReport { frame, ..Default::default() };
@@ -883,15 +906,12 @@ impl Engine {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             key.hash(&mut h);
             stabilised_layers(plan, &mut |id| ready(id).hash(&mut h));
-            // What the monitor draws and the export does not: the matte view, and a
-            // stabilised clip drawn as shot (with a notice) where the export refuses.
-            format!(
-                "{:?}|{:?}|{:?}",
-                self.drawing,
-                self.reduce_for(strict),
-                self.matte_view.as_ref().filter(|_| self.drawing == Strictness::Monitor)
-            )
-            .hash(&mut h);
+            // What the monitor draws and the export does not: smaller pictures, the matte and
+            // selection views, and a stabilised clip drawn as shot (with a notice) where the
+            // export refuses.
+            let monitor = self.drawing == Strictness::Monitor;
+            let views = monitor.then_some((&self.matte_view, &self.selection_view));
+            format!("{:?}|{:?}|{views:?}", self.drawing, self.reduce_for(strict)).hash(&mut h);
             key = h.finish();
         }
         // The export checks every stabilisation it draws (the analysis may have gone or its file
@@ -1059,7 +1079,9 @@ impl Engine {
                     .as_ref()
                     .map(|f| f.masks.iter().map(crate::effects::render_mask).collect())
                     .unwrap_or_default();
-                let window = (adj.crop.is_some() || !masks.is_empty()).then(|| splice_render::AdjustWindow {
+                // (Its secondaries' windows are in the same coordinates.)
+                let windowed = adj.crop.is_some() || !masks.is_empty() || colour.secondaries.is_some();
+                let window = windowed.then(|| splice_render::AdjustWindow {
                     crop: adj.crop.map(|c| [c.left, c.right, c.top, c.bottom, c.feather]),
                     masks,
                     to_frame: output_map(plan.width, plan.height, ow, oh)
@@ -1076,7 +1098,13 @@ impl Engine {
         let mut colours = Vec::with_capacity(pending.len());
         let mut fxs = Vec::with_capacity(pending.len());
         for (l, p) in pending.iter() {
-            colours.push(self.colour(seq, l, &p.frame)?);
+            let mut colour = self.colour(seq, l, &p.frame)?;
+            if let (Some(s), true) = (colour.as_mut().and_then(|c| c.secondaries.as_mut()), p.rolls) {
+                // Its windows are placed on the frame, as its masks are.
+                let windows = Arc::make_mut(s).list.iter_mut().filter_map(|s| s.window.as_mut());
+                windows.for_each(|m| mask_on(m, p, plan.width, plan.height));
+            }
+            colours.push(colour);
             let mut fx = self.layer_fx(seq, l, p, report)?;
             if let (Some(fx), true) = (&mut fx, p.rolls) {
                 // Its masks are placed on the frame, not on the part of the text that is drawn.
@@ -1392,7 +1420,13 @@ impl Engine {
         if self.program.is_some() {
             crate::colour::hdr_master_check(seq, l, source, !frame.color.guessed.matrix).map_err(EngineError::Plan)?;
         }
-        let Some(p) = &l.colour else { return Ok(None) };
+        let hdr = self.program.is_some();
+        let secondaries = crate::secondary::drawn(&l.secondaries, self.selection_shown(&l.clip), hdr);
+        let alone = |secondaries: Option<_>| {
+            let chain = crate::secondary::no_chain();
+            secondaries.map(|s| splice_render::LayerColour { chain, mix: 0.0, secondaries: Some(s) })
+        };
+        let Some(p) = &l.colour else { return Ok(alone(secondaries)) };
         let clip: &splice_model::schema::Clip = &p.clip;
         let chain = if self.program.is_some() {
             if source == SourceLight::Sdr {
@@ -1400,13 +1434,13 @@ impl Engine {
             }
             match self.chains.hdr_master_chain(clip, p).map_err(EngineError::Plan)? {
                 Some(c) => c,
-                None => return Ok(None),
+                None => return Ok(alone(secondaries)),
             }
         } else {
             let mapped = source != SourceLight::Hdr || self.compositor.settings.tone_map.is_some();
             self.chains.chain(clip, p, if mapped { source } else { SourceLight::Sdr }).map_err(EngineError::Plan)?
         };
-        Ok(Some(splice_render::LayerColour { chain, mix: p.b.as_ref().map_or(0.0, |b| b.1 as f32) }))
+        Ok(Some(splice_render::LayerColour { chain, mix: p.b.as_ref().map_or(0.0, |b| b.1 as f32), secondaries }))
     }
 
     /// A title's picture, rasterised when it or the frame's size changed.
@@ -2040,9 +2074,23 @@ impl Engine {
                     None => break,
                 }
             }
+            // Playing, one that did not open is not tried again for each picture.
+            if let Some((at, of, e)) = self.unopened.get(path)
+                && self.in_session
+                && *of == stamp
+                && at.elapsed() < REOPEN
+            {
+                return Err(EngineError::Media(path.display().to_string(), e.clone()));
+            }
             let reduce = self.reduce_for(self.drawing);
-            let decoder =
-                self.pool.checkout_at(path, reduce).map_err(|e| EngineError::Media(path.display().to_string(), e))?;
+            let decoder = match self.pool.checkout_at(path, reduce) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.unopened.insert(path.to_path_buf(), (Instant::now(), stamp, e.clone()));
+                    return Err(EngineError::Media(path.display().to_string(), e));
+                }
+            };
+            self.unopened.remove(path);
             let info = decoder.info();
             let start_offset = info.start_offset.to_time_nearest().unwrap_or(Time::ZERO);
             let frames = info.frame_count as u64;
@@ -2079,6 +2127,10 @@ impl Engine {
             && decoded.is_some()
             && decoded == self.stamp_of(path)
         {
+            let f = match f {
+                Decoded::Picture(f) => f,
+                Decoded::Lost(_, e) => return Err(EngineError::Media(path.display().to_string(), e)),
+            };
             self.cache.insert(id, &f);
             let n = f.frame_number;
             return Ok((f, id, n));

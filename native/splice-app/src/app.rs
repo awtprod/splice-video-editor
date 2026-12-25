@@ -213,6 +213,8 @@ pub(crate) struct AuxKey {
     pub(crate) sample: Option<(ClipId, splice_model::ValidProject)>,
     /// The clip whose alpha matte the monitor shows.
     matte: Option<ClipId>,
+    /// The secondary correction whose selection it shows.
+    selection: Option<(ClipId, u8)>,
 }
 
 impl PartialEq for AuxKey {
@@ -228,6 +230,7 @@ impl PartialEq for AuxKey {
             && self.sample.as_ref().map(|s| &s.0) == o.sample.as_ref().map(|s| &s.0)
             && same(&self.sample.as_ref().map(|s| s.1.clone()), &o.sample.as_ref().map(|s| s.1.clone()))
             && self.matte == o.matte
+            && self.selection == o.selection
     }
 }
 
@@ -368,6 +371,7 @@ pub struct SpliceApp {
     pub program_rect: Option<egui::Rect>,
     pub colour: crate::colour::ColourPage,
     pub effects: crate::effects::EffectsPanel,
+    pub secondaries: crate::secondaries::SecondariesPanel,
     /// The selected transition.
     pub joins: crate::transitions::State,
     /// The tracks' volume and pan curves on the timeline.
@@ -542,6 +546,7 @@ impl SpliceApp {
             program_rect: None,
             colour: Default::default(),
             effects: Default::default(),
+            secondaries: Default::default(),
             joins: Default::default(),
             automation: Default::default(),
             sound_fx: Default::default(),
@@ -723,6 +728,7 @@ impl SpliceApp {
         }
         self.trim = None;
         self.colour.preview = None;
+        self.secondaries.let_go();
         self.generation += 1;
         // What was going on in the old project goes on no more.
         self.status = self.status.take().filter(|s| s.error);
@@ -1221,16 +1227,20 @@ impl SpliceApp {
         self.program.renderer.set_stabilizer(&stabilizer);
         self.effects_housekeeping();
         // The eyedropper reads the second picture's alpha.
-        self.program.extra_view.keep_alpha = self.effects.picking;
+        let pick = self.secondary_picking();
+        self.program.extra_view.keep_alpha = self.effects.picking || pick.is_some();
         let p = self.shown_project();
         let t = self.doc.editor.time;
         // What the open panels want beside the frame.
         let scopes = self.visible.contains(&Tab::Scopes);
         let multicam = self.multicam_ask(&p);
-        let before = if multicam.is_none() { self.before_project(&p) } else { None };
+        let before = if multicam.is_none() && pick.is_none() { self.before_project(&p) } else { None };
         // The eyedropper draws the selected clip alone as the second picture.
         let effects_open = self.visible.contains(&Tab::Effects) || self.visible_before.contains(&Tab::Effects);
         let sample = match (&multicam, self.effects.picking && effects_open, self.effects_clip()) {
+            (None, _, _) if pick.is_some() => {
+                pick.and_then(|(clip, id)| Some((clip.clone(), self.secondary_sample(&p, &clip, id)?)))
+            }
             (None, true, Some(c)) => self.sample_project(&p, &c.id).map(|s| (c.id.clone(), s)),
             _ => None,
         };
@@ -1246,6 +1256,7 @@ impl SpliceApp {
             before: before.clone(),
             sample: sample.clone(),
             matte: matte.clone(),
+            selection: self.selection_shown(),
         };
         if self.program.aux.as_ref() != Some(&key) {
             let extra = match (multicam, sample, before) {
@@ -1255,7 +1266,8 @@ impl SpliceApp {
                 _ => None,
             };
             self.program.aux_before = key.before.as_ref().map(|_| ());
-            self.program.renderer.set_aux(crate::engine::Aux { scopes, extra, matte });
+            let selection = key.selection.clone();
+            self.program.renderer.set_aux(crate::engine::Aux { scopes, extra, matte, selection });
             self.program.aux = Some(key);
             self.program_force = true;
         }
@@ -1369,6 +1381,7 @@ impl SpliceApp {
         self.take_clipboard_answers();
         self.handle_keys(&ctx);
         self.run_pending();
+        self.hold_secondary();
         self.frame_sync();
         phases.mark("input and commands");
         self.tick_transport();
@@ -1398,6 +1411,7 @@ impl SpliceApp {
         phases.mark("panels");
         self.show_dialog(&ctx);
         self.run_pending();
+        self.hold_secondary();
         self.announce_copy(&ctx);
         phases.mark("dialogs");
 

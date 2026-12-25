@@ -303,30 +303,40 @@ impl Default for FxParams {
     }
 }
 
+/// Puts masks (at most [`MAX_MASKS`]) in a uniform block's `masks` and `poly`, as `fx_mask` reads
+/// them, and gives how many.
+pub(crate) fn write_masks<'a>(
+    block: &mut [[f32; 4]; 3 * MAX_MASKS],
+    poly: &mut [[f32; 4]; MAX_MASKS * MAX_POLYGON_POINTS / 2],
+    masks: impl IntoIterator<Item = &'a Mask>,
+) -> usize {
+    let mut next = 0usize;
+    let mut count = 0;
+    for (i, m) in masks.into_iter().take(MAX_MASKS).enumerate() {
+        let (shape, points) = match &m.shape {
+            MaskShape::Rectangle => (0.0, &[][..]),
+            MaskShape::Ellipse => (1.0, &[][..]),
+            MaskShape::Polygon(p) => (2.0, &p[..p.len().min(MAX_POLYGON_POINTS)]),
+        };
+        block[3 * i] = [m.x as f32, m.y as f32, m.w.max(0.0) as f32, m.h.max(0.0) as f32];
+        block[3 * i + 1] = [m.angle as f32, m.feather as f32, m.expansion as f32, m.opacity as f32];
+        block[3 * i + 2] = [shape, if m.invert { 1.0 } else { 0.0 }, points.len() as f32, next as f32];
+        for p in points {
+            let slot = &mut poly[next / 2];
+            let o = (next % 2) * 2;
+            slot[o] = p[0] as f32;
+            slot[o + 1] = p[1] as f32;
+            next += 1;
+        }
+        count = i + 1;
+    }
+    count
+}
+
 impl FxParams {
     pub(crate) fn masks(&mut self, masks: &[Mask], aspect: f64) {
         self.head[0] = aspect as f32;
-        let mut next = 0usize;
-        let mut count = 0;
-        for (i, m) in masks.iter().take(MAX_MASKS).enumerate() {
-            let (shape, points) = match &m.shape {
-                MaskShape::Rectangle => (0.0, &[][..]),
-                MaskShape::Ellipse => (1.0, &[][..]),
-                MaskShape::Polygon(p) => (2.0, &p[..p.len().min(MAX_POLYGON_POINTS)]),
-            };
-            self.masks[3 * i] = [m.x as f32, m.y as f32, m.w.max(0.0) as f32, m.h.max(0.0) as f32];
-            self.masks[3 * i + 1] = [m.angle as f32, m.feather as f32, m.expansion as f32, m.opacity as f32];
-            self.masks[3 * i + 2] = [shape, if m.invert { 1.0 } else { 0.0 }, points.len() as f32, next as f32];
-            for p in points {
-                let slot = &mut self.poly[next / 2];
-                let o = (next % 2) * 2;
-                slot[o] = p[0] as f32;
-                slot[o + 1] = p[1] as f32;
-                next += 1;
-            }
-            count = i + 1;
-        }
-        self.head[1] = count as f32;
+        self.head[1] = write_masks(&mut self.masks, &mut self.poly, masks) as f32;
     }
 
     pub(crate) fn key(&mut self, k: &Key, rgb_source: bool) {
@@ -362,10 +372,18 @@ struct F {
 /// `adj.fx` in an adjustment pass). Fields are read in place: a function returning the whole
 /// block by value made a masked layer take seconds per frame on Intel's driver.
 pub(crate) fn fx_fns(params: &str) -> String {
-    FX_FNS.replace("fx().", &format!("{params}."))
+    [SHAPE_FNS, MASK_FNS, FX_FNS].concat().replace("fx().", &format!("{params}."))
 }
 
-const FX_FNS: &str = r#"
+/// The functions of one mask over another block with `masks` and `poly`, at `block`, named
+/// `<block>_mask`; `shapes`: with the distances they use, for a shader without [`fx_fns`].
+pub(crate) fn mask_fns(block: &str, shapes: bool) -> String {
+    let own = MASK_FNS.replace("fx().", &format!("{block}.")).replace("fx_mask", &format!("{block}_mask"));
+    let own = own.replace("fx_point", &format!("{block}_point"));
+    if shapes { [SHAPE_FNS, &own].concat() } else { own }
+}
+
+const SHAPE_FNS: &str = r#"
 fn fx_box(q: vec2<f32>, h: vec2<f32>) -> f32 {
     let d = abs(q) - h;
     return length(max(d, vec2<f32>(0.0))) + min(max(d.x, d.y), 0.0);
@@ -378,7 +396,9 @@ fn fx_seg(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
     if (len > 0.0) { h = clamp(dot(w, e) / len, 0.0, 1.0); }
     return length(w - e * h);
 }
-fn fx_point(k: i32) -> vec2<f32> {
+"#;
+
+const MASK_FNS: &str = r#"fn fx_point(k: i32) -> vec2<f32> {
     let v = fx().poly[k / 2];
     return select(v.xy, v.zw, (k % 2) == 1);
 }
@@ -418,7 +438,9 @@ fn fx_mask(i: i32, uv: vec2<f32>, aspect: f32) -> f32 {
     if (C.y > 0.5) { cov = 1.0 - cov; }
     return cov * B.w;
 }
-fn fx_masks(uv: vec2<f32>) -> f32 {
+"#;
+
+const FX_FNS: &str = r#"fn fx_masks(uv: vec2<f32>) -> f32 {
     let n = i32(fx().head.y);
     if (n == 0) { return 1.0; }
     var keep = 1.0;

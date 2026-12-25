@@ -305,7 +305,10 @@ fn a_crop_and_a_mask_stay_on_the_frame() {
     );
     let mask = json!({"shape": "rectangle", "x": 50, "y": 50, "width": 200, "height": 50, "rotation": 0, "feather": 0,
         "expansion": 0, "opacity": 100, "invert": false});
-    let masked = of(json!({"effects": {"masks": [mask]}}));
+    let masked = of(json!({"effects": {"masks": [mask.clone()]}}));
+    // (A secondary correction's window is a mask's twin: four stops down inside it.)
+    let list = json!([{"id": 1, "window": mask, "correction": {"exposure": -4}}]);
+    let corrected = of(json!({"color": {"secondaries": list}}));
     let soft = of(json!({"effects": {"crop": {"left": 0, "right": 0, "top": 10, "bottom": 0, "feather": 20}}}));
     for f in [150, 260, 377, 450] {
         let all = s.shot(&plain, f);
@@ -316,6 +319,12 @@ fn a_crop_and_a_mask_stay_on_the_frame() {
                 let off = cut.row(y).iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
                 assert!(off < 0.01 || (what == "mask" && (y == 44 || y == 135)), "{what}, frame {f}, row {y}: {off}");
             }
+        }
+        let dark = s.shot(&corrected, f);
+        for y in (0..H as usize).filter(|y| ![44, 45, 134, 135].contains(y)) {
+            let (a, b) = (dark.row(y).iter().sum::<f32>(), all.row(y).iter().sum::<f32>());
+            let share = if (45..135).contains(&y) { 0.0..0.3 } else { 0.99..1.01 };
+            assert!(b == 0.0 || share.contains(&(a / b)), "window, frame {f}, row {y}: {}", a / b);
         }
         // A soft edge is a fifth of the frame's height.
         let cut = s.shot(&soft, f);

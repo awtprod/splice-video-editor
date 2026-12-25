@@ -377,7 +377,7 @@ pub struct Keyframe {
 
 /// A clip's keyframes, by property: `opacity`, `x`, `y`, `scale`, `rotation`, `volume`, `pan`,
 /// `speed` (a speed ramp, percent), grade controls (`exposure`, `brightness`, ...), `crop.*`,
-/// `mask.N.*`. In the file's order: the reference keeps an object's key order, and so does this.
+/// `mask.N.*`, `secondary.N.*` ([`crate::secondary`]). In the file's order: the reference keeps an object's key order, and so does this.
 pub type Keyframes = indexmap::IndexMap<String, Vec<Keyframe>>;
 
 /// Picture position and size (percent of the frame; degrees).
@@ -420,6 +420,8 @@ pub struct ClipColor {
     pub lut: Option<Arc<Lut>>,
     /// The LUT's mix, 0-100 percent (absent: 100).
     pub lut_intensity: Option<f64>,
+    /// Corrections of a selected part of the picture, in order, between the grade and the LUT.
+    pub secondaries: Option<Vec<crate::secondary::Secondary>>,
     /// Unknown fields (HDR controls, LUT names).
     #[serde(flatten)]
     pub extra: Extra,

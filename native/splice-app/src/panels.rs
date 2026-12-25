@@ -814,6 +814,7 @@ impl SpliceApp {
         if let Some(rect) = self.program_rect {
             self.draw_split(ui, rect);
             self.effects_overlay(ui, rect);
+            self.secondaries_overlay(ui, rect);
             self.title_overlay(ui, rect);
             self.safe_area_overlay(ui, rect);
         }

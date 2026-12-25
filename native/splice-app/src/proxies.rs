@@ -28,7 +28,7 @@ use splice_media::proxy;
 use splice_model::MediaId;
 use splice_model::schema::{ClipKind, Media, MediaKind, Project};
 
-use crate::app::{SpliceApp, Tab};
+use crate::app::SpliceApp;
 use crate::commands::Command;
 use crate::document::MediaFile;
 use crate::engine::SharedBase;
@@ -721,8 +721,7 @@ impl SpliceApp {
     /// Whether the program monitor shows proxies now: a paused one shows the originals while
     /// something reads the picture. (Playing, the scopes measure the proxies, and say so.)
     pub fn proxies_shown(&self) -> bool {
-        let read = self.effects.picking || self.visible.contains(&Tab::Scopes);
-        self.prefs.use_proxies && (self.transport.rate != 0.0 || !read)
+        self.prefs.use_proxies && (self.transport.rate != 0.0 || !self.picture_read())
     }
 
     pub(crate) fn proxies_do(&mut self, what: Do) {

@@ -107,6 +107,28 @@ fn mask_value(m: &ModelMask, name: &str) -> Option<f64> {
     }
 }
 
+/// A mask with its keyframes applied: `animate(property, own value, (low, high))` gives a value.
+pub(crate) fn mask_plan(m: &ModelMask, animate: impl Fn(&str, f64, (f64, f64)) -> f64) -> MaskPlan {
+    let v = |name: &str| {
+        let (_, low, high, default) =
+            MASK_PROPS.iter().copied().find(|d| d.0 == name).unwrap_or((name, f64::MIN, f64::MAX, 0.0));
+        animate(name, mask_value(m, name).filter(|v| v.is_finite()).unwrap_or(default), (low, high))
+    };
+    MaskPlan {
+        shape: m.shape.clone(),
+        x: v("x"),
+        y: v("y"),
+        width: v("width"),
+        height: v("height"),
+        rotation: v("rotation"),
+        feather: v("feather"),
+        expansion: v("expansion"),
+        opacity: v("opacity"),
+        invert: m.invert == Some(true),
+        points: m.points.clone().unwrap_or_default(),
+    }
+}
+
 /// A clip's switched-on masks at clip-local `local` seconds, with their keyframes; `step` is the
 /// sequence's frame duration (the export's sampling grid for eased keys).
 pub fn masks_at(clip: &Clip, local: f64, step: f64) -> Vec<MaskPlan> {
@@ -117,25 +139,9 @@ pub fn masks_at(clip: &Clip, local: f64, step: f64) -> Vec<MaskPlan> {
         .enumerate()
         .filter(|(_, m)| m.enabled != Some(false))
         .map(|(index, m)| {
-            let v = |name: &str| {
-                let (_, low, high, default) =
-                    MASK_PROPS.iter().copied().find(|d| d.0 == name).unwrap_or((name, f64::MIN, f64::MAX, 0.0));
-                let base = mask_value(m, name).filter(|v| v.is_finite()).unwrap_or(default);
-                animated(clip, &format!("mask.{index}.{name}"), local, base, step, (low, high))
-            };
-            MaskPlan {
-                shape: m.shape.clone(),
-                x: v("x"),
-                y: v("y"),
-                width: v("width"),
-                height: v("height"),
-                rotation: v("rotation"),
-                feather: v("feather"),
-                expansion: v("expansion"),
-                opacity: v("opacity"),
-                invert: m.invert == Some(true),
-                points: m.points.clone().unwrap_or_default(),
-            }
+            mask_plan(m, |name, base, bounds| {
+                animated(clip, &format!("mask.{index}.{name}"), local, base, step, bounds)
+            })
         })
         .collect()
 }
