@@ -38,7 +38,8 @@ jobs:
           trap 'kill "$!"' EXIT
           for pass in 1 2; do
             gtk-launch splice
-            window=$(timeout 45 xdotool search --sync --onlyvisible --limit 1 --name '^Splice — Video editor$')
+            # The search fails (BadWindow) when any window closes while it walks them all: again then.
+            window=$(timeout 45 bash -c 'until xdotool search --sync --onlyvisible --limit 1 --name "^Splice — Video editor$"; do sleep 0.25; done')
             # A raw request to the running server is refused without a launch link.
             test "$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:47834/)" = 403
             xdotool windowactivate --sync "$window"
