@@ -133,6 +133,30 @@ architecture document's evidence (`docs/native/architecture.md`, "Phase 2").
     reported. No ordinary font comes near (Noto CJK's heaviest character has a thirtieth of its
     share in a title of 500 different ones). Listing reads each table once, at most 64 MiB of a file
     and 4 GiB of all.
+  - *Rolls and crawls* (`roll.rs`): the text goes up, left or right over the clip's length, from off
+    the frame to off it, or starting or ending on it (5 % in, or in the middle when it fits), with a
+    rest at the end and an ease; with both ends on the frame it slows over its last steps. A clip length within a frame of one that gives whole pixels a
+    frame gives them exactly; otherwise the text is placed between pixels, in the monitor and an
+    export alike. In a roll a tab makes two columns either side of the anchor and `# ` a heading;
+    lines stand on their baselines and are read from the side of their first letter (Arabic and
+    Hebrew from the right; a title that stands still from the left, as the reference draws it). At
+    most 64 KiB and 2,000 lines (a notice says when a project's text is longer), painted 128 pixels at a time as
+    they come into view: a roll of 1,000 lines at 4K keeps under 200 MB and costs a frame no more
+    than a title that is moved (`cost_of_a_long_roll_at_4k`). It is a picture the size of the
+    frame: cut at the frame's edges when it is scaled or moved.
+  - *Line styles* (`lines`): a line can have its own size and weight; such lines stand on their
+    baselines, one under the other by their sizes. A line after the last style is as the last.
+- **Captions** (`captions.rs`): those on screen are one title over the whole picture in the
+  project's caption style, at the top or bottom margin (two, when one says it stands at the other
+  edge, as `{\an8}` does), drawn when `Engine::set_captions` asks for
+  them (the monitor always, an export with `burn_captions`). A line is broken between words where
+  it is wider than 90 % of the frame, or has more characters than the style allows if it says so,
+  and is read from the side of its first letter; the letters are smaller where
+  the block is too high. SubRip's and WebVTT's tags are read (`caption_marks.rs`): `<i>` and
+  `<b>` are drawn (leaning 12 degrees where the typeface has no italics), the rest, `<u>`,
+  `<font …>` and `{\…}` codes among it, is left out; an ordinary `<` or `{` is text. 500 characters and 40 lines are drawn; more is reported. The scopes, a
+  matte and the "before" picture are without them. Each is drawn once: the first frame of one
+  costs some 25 ms more at 4K.
 - **Generators**: Premiere's black video.
 - **Nested sequences** (`nest.rs`): the reference renders a nest into an intermediate file at
   the nest's own size and rate and cuts that file into the parent. The engine plans the nest's

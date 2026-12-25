@@ -306,6 +306,16 @@ fn the_project_is_staged_beside_and_moved_in_with_one_rename() {
 }
 
 #[test]
+fn the_look_of_the_captions_is_reported_as_not_written() {
+    let Some(fx) = fixture("caption-look", false) else { return };
+    let mut project = fx.project();
+    let saved = |p: &Json, name: &str| fx.save(&fx.payload(p, name, true), Hooks::default()).unwrap();
+    assert!(line(&saved(&project, "Without"), "The look of the captions").is_none());
+    project["captionStyle"] = json!({"fontSize": 6});
+    assert!(line(&saved(&project, "With"), "The look of the captions").is_some());
+}
+
+#[test]
 fn two_saves_of_one_name_one_wins_the_other_fails_cleanly() {
     let Some(fx) = fixture("race", false) else { return };
     let project = fx.project();

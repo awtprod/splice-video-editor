@@ -601,6 +601,7 @@ fn render_thread(
         engine.set_matte_view(key.aux.matte.clone());
         engine.set_reduce(key.halvings);
         shared.proxies.store(key.proxies, Ordering::Relaxed);
+        engine.set_captions(true);
         let result = match key.playing {
             Some(rate) => {
                 let s = session.get_or_insert_with(|| {
@@ -646,6 +647,7 @@ fn render_thread(
                         // does not cover (`effects-ui.js` reads its probe canvas's alpha). Shown
                         // as the "before" picture it is drawn over black as before.
                         engine.set_matte_view(None);
+                        engine.set_captions(false);
                         let opaque = !engine.transparent_background();
                         engine.set_transparent_background(true);
                         // Playing, from the same decoders and the same (perhaps late) pictures.
@@ -674,7 +676,25 @@ fn render_thread(
                 // The monitor target holds what a BT.1886 display shows.
                 display_light: true,
             };
-            match engine.scopes(&gpu, &texture, Encoding::Linear, settings) {
+            // They measure the picture without the captions over it.
+            let at = project.frame_rate.frames(project.frame_rate.frame_floor(key.time));
+            let over = splice_model::edit::caption_style::on_screen(project, at).next().is_some();
+            let clean = if over && key.aux.matte.is_none() {
+                let Some(t) = pool.get(&gpu, size, &recycle) else { return };
+                engine.set_captions(false);
+                match engine.render(&gpu, project, &SequenceId::Main, key.time, &t) {
+                    Ok(_) => Some(t),
+                    Err(_) => {
+                        pool.put(t);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let measured = engine.scopes(&gpu, clean.as_ref().unwrap_or(&texture), Encoding::Linear, settings);
+            clean.into_iter().for_each(|t| pool.put(t));
+            match measured {
                 Ok(d) => Some(Arc::new(d)),
                 Err(e) => {
                     log::warn!("scopes: {e}");

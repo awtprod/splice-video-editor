@@ -452,10 +452,13 @@ impl Shared {
 
     fn work(&self) {
         proxy::give_way();
-        // Whether there may be unfinished proxies left behind, too young to tell from another's.
-        let mut parts = sweep(&self.view.folder(), false);
+        // Whether there may be unfinished proxies left behind. (Only a copy whose turn it is
+        // deletes them: after the computer slept those of the one at work look old too.)
+        let mut parts = true;
         // Whether the list earlier runs left has been taken over.
         let mut loaded = false;
+        // When a copy with nothing to do looks for what others left, however often it is woken.
+        let mut look = Instant::now() + LOOK_AGAIN;
         loop {
             let mut wants = !loaded || self.lock().jobs.iter().any(Job::unfinished);
             let mine = wants && self.take_turn();
@@ -463,6 +466,7 @@ impl Shared {
             parts |= mine;
             if mine && !loaded {
                 loaded = true;
+                parts = sweep(&self.view.folder(), false);
                 wants = self.lock().jobs.iter().any(Job::unfinished);
             }
             self.save();
@@ -495,17 +499,17 @@ impl Shared {
                         g = self.wake.wait(g).unwrap_or_else(std::sync::PoisonError::into_inner);
                         continue;
                     }
-                    let (woken, slept) =
-                        self.wake.wait_timeout(g, LOOK_AGAIN).unwrap_or_else(std::sync::PoisonError::into_inner);
-                    g = woken;
-                    if slept.timed_out() && !g.stop {
+                    let left = look.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        let turns = !g.no_turns;
                         drop(g);
-                        parts = parts && sweep(&self.view.folder(), false);
-                        if self.left_behind() {
-                            self.take_turn();
+                        if turns && (parts || self.left_behind()) && self.take_turn() {
+                            parts = parts && sweep(&self.view.folder(), false);
                         }
+                        look = Instant::now() + LOOK_AGAIN;
                         break None;
                     }
+                    g = self.wake.wait_timeout(g, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
                 }
             };
             let Some(job) = job else { continue };
@@ -1221,6 +1225,12 @@ mod tests {
         until("the turn", || had.shared.take_turn());
         drop(had);
         until("the list of the one at work", || has(&q, "worked.mp4"));
+        // Playing and stopping all the time does not keep it from looking.
+        drop(closing(&dir, "later.mp4"));
+        until("the list, though it is woken all the time", || {
+            q.shared.wake.notify_all();
+            has(&q, "later.mp4")
+        });
         until("the lists to go", || !dir.join("proxies.json").exists() && q.shared.waiting_lists().is_empty());
         assert!(dir.join("proxies-notes.json").exists(), "it is no list of Splice's");
     }
@@ -1244,6 +1254,31 @@ mod tests {
         let old = std::time::SystemTime::now() - Duration::from_secs(601);
         std::fs::File::options().write(true).open(&part).unwrap().set_modified(old).unwrap();
         until("it to go", || !part.exists());
+    }
+
+    /// After the computer slept the unfinished proxy of a copy at work looks old: it stays.
+    #[test]
+    fn an_idle_copy_deletes_nothing_while_another_is_at_work() {
+        let dir = splice_testmedia::scratch("proxy-slept");
+        let original = dir.join("long.mp4");
+        std::fs::write(&original, "a film").unwrap();
+        let folder = dir.join("proxies");
+        std::fs::create_dir_all(&folder).unwrap();
+        let part = folder.join(format!("{}.999999991.{}", proxy::name(&original, 1).unwrap(), proxy::PART));
+        std::fs::write(&part, "half").unwrap();
+        // (It has seen it, and looks again and again whether it is old.)
+        let q = idle(&dir);
+        let at_work = closing(&dir, "long.mp4");
+        until("the turn", || at_work.shared.take_turn());
+        let old = std::time::SystemTime::now() - Duration::from_secs(1200);
+        std::fs::File::options().write(true).open(&part).unwrap().set_modified(old).unwrap();
+        for _ in 0..20 {
+            std::thread::sleep(LOOK_AGAIN);
+            assert!(part.exists(), "it is still being made");
+        }
+        drop(at_work);
+        until("it to go", || !part.exists());
+        drop(q);
     }
 
     /// The list of a killed copy is not written over by one that gets its process number.

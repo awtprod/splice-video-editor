@@ -392,6 +392,26 @@ fn centre_rgb(path: &Path, x: u32, y: u32) -> [i32; 3] {
 }
 
 #[test]
+fn captions_are_burned_in_when_asked() {
+    let dir = tm::scratch("cli-burn-captions");
+    let mut v = project(&source(&dir, 1), 1.0);
+    v["captions"] = json!([{"id": "c", "text": "HHHHHH", "start": 0, "duration": 1}]);
+    v["captionStyle"] = json!({"fontSize": 20, "color": "#ff0000", "shadow": false, "box": true,
+        "boxColor": "#ff0000", "boxOpacity": 100});
+    let p = write(&dir, "p.json", &v);
+    let red = |name: &str, more: &[&str]| {
+        let out = dir.join(name);
+        let (from, to) = (s(&p), s(&out));
+        let o = splice(&[&["export", &from, &to, "--codec", "prores_hq"], more].concat());
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let [r, g, b] = centre_rgb(&out, 32, 30);
+        r > 200 && g < 60 && b < 60
+    };
+    assert!(red("burned.mov", &["--burn-captions"]));
+    assert!(!red("clean.mov", &[]), "not unless asked");
+}
+
+#[test]
 fn reference_projects_read_untagged_footage_as_the_reference_does() {
     let dir = tm::scratch("cli-reference-colour");
     // Untagged limited-range 1280×720, Y'CbCr 110/90/180 (the review's fixture).

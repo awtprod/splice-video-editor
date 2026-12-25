@@ -79,7 +79,9 @@ pub fn after(clips: &[Clip], track: usize, end: f64, fps: f64, out: Option<&Hear
 pub fn label(p: &Clip, c: &Clip) -> String {
     let text = |c: &Clip, k: &str| c.get(k).and_then(Json::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
     let media = p.get("media").and_then(Json::as_array).into_iter().flatten().filter_map(Json::as_object);
-    let name = text(c, "title")
+    let rolls = text(c, "title").and_then(|t| splice_model::edit::titles::roll_name(&t, c.get("titleStyle")));
+    let name = rolls
+        .or_else(|| text(c, "title"))
         .or_else(|| media.clone().find(|m| m.get("id") == c.get("mediaId")).and_then(|m| text(m, "name")))
         .unwrap_or_else(|| "A clip".into());
     let name = match name.char_indices().nth(60) {

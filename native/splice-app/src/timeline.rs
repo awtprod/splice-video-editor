@@ -673,12 +673,7 @@ impl SpliceApp {
                             }
                         }
                     }
-                    let name = c
-                        .title
-                        .as_deref()
-                        .filter(|t| !t.is_empty())
-                        .or(media.map(|m| m.name.as_str()))
-                        .unwrap_or("Clip");
+                    let name = crate::roll_ui::short_name(c).or(media.map(|m| m.name.as_str())).unwrap_or("Clip");
                     let mut text = String::new();
                     if !c.is_enabled() {
                         text.push_str("OFF ");
@@ -1543,7 +1538,8 @@ pub struct Notices {
 
 /// Plans made for notices in one redraw at most; the clips left over get theirs in the next.
 const PLANS_A_REDRAW: usize = 100;
-/// Clips whose notices are kept at most.
+/// Notices kept of clips that may be gone, or twice the project's clips if that is more. (Not
+/// fewer than are in view: those would be planned again without end.)
 const KEPT_NOTICES: usize = 10_000;
 
 impl Notices {
@@ -1555,7 +1551,7 @@ impl Notices {
                 && b.media.len() == p.media.len()
                 && b.media.iter().zip(&p.media).all(|(a, b)| std::sync::Arc::ptr_eq(a, b))
         });
-        if !same {
+        if !same || self.held.len() > KEPT_NOTICES.max(2 * p.clips.len()) {
             self.held.clear();
             self.bare = Some(Project { clips: Default::default(), ..p.clone() });
         }
@@ -1592,9 +1588,6 @@ impl Notices {
                     notes.push(text);
                 }
             }
-        }
-        if self.held.len() >= KEPT_NOTICES {
-            self.held.clear();
         }
         self.held.insert(c.id.clone(), (c.clone(), notes));
         true

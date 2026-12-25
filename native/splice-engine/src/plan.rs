@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use splice_model::edit::curves::{self, Point};
-use splice_model::edit::titles::StyleOf;
+use splice_model::edit::titles::{LineStyle, StyleOf};
 use splice_model::schema::{Clip, ClipKind, Media, Transition};
 use splice_model::{ClipId, FrameRate, MediaId, Project, Time};
 
@@ -115,6 +115,31 @@ pub struct TitleLook {
     pub line_spacing: f64,
     pub shadow: Option<Shadow>,
     pub boxed: Option<Boxed>,
+    /// The lines' own sizes and weights; those after the last are as the last (empty: all are as
+    /// the title). They stand on their baselines, one under the other by their sizes.
+    pub lines: Vec<LineLook>,
+}
+
+/// A line's own size and weight.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LineLook {
+    /// Percent of the title's.
+    pub size: f64,
+    pub weight: u16,
+}
+
+/// Where a caption stands instead of at its style's anchor, and how long its lines are: broken
+/// between words ([`crate::captions`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CaptionPlace {
+    /// At the frame's top, not its bottom.
+    pub top: bool,
+    /// From that edge, percent of the frame's height.
+    pub margin: f64,
+    /// The most characters of a line (`None`: what there is room for).
+    pub chars: Option<usize>,
+    /// From which byte of the text on it is italic or bold.
+    pub marks: Vec<(usize, crate::caption_marks::Marks)>,
 }
 
 /// A title's shadow.
@@ -148,6 +173,7 @@ impl Default for TitleLook {
             letter_spacing: 0.0,
             line_spacing: 120.0,
             shadow: Some(shadow),
+            lines: Vec::new(),
             boxed: None,
         }
     }
@@ -165,6 +191,35 @@ pub struct TitlePlan {
     /// The picture is the whole frame, not just the text: a crop and masks are placed on the
     /// frame.
     pub framed: bool,
+    /// The text is a caption.
+    pub caption: Option<CaptionPlace>,
+}
+
+/// Which way a title's text goes past.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Toward {
+    Up,
+    Left,
+    Right,
+}
+
+/// A title whose text moves over the clip's length ([`crate::roll`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RollPlan {
+    pub title: TitlePlan,
+    pub toward: Toward,
+    /// Its beginning is on the frame at the start, its end is at the end (off it otherwise).
+    pub starts_on: bool,
+    pub ends_on: bool,
+    /// Frames: at rest at the end, and to get up to speed or come to rest on the frame.
+    pub hold: i64,
+    pub ease: i64,
+    /// Between a roll's two columns, percent of the frame's width.
+    pub gap: f64,
+    /// Its headings' size, percent of the text's, and weight.
+    pub head: (f64, u16),
+    /// The clip's length.
+    pub frames: i64,
 }
 
 /// What a layer draws.
@@ -178,6 +233,9 @@ pub enum Content {
     /// Text, placed in the frame by its own style and then moved as a picture the size of the
     /// frame would be.
     Title(Arc<TitlePlan>),
+    /// Text that goes past, this many frames into its clip. It is a picture the size of the
+    /// frame: nothing of it is drawn outside.
+    Roll(Arc<RollPlan>, i64),
     /// Opaque black the size of the frame (Premiere's black video generator).
     Black,
     /// An adjustment layer: grades what is below it (its `colour`), mixed in by its opacity.
@@ -409,9 +467,13 @@ fn hex_color(text: Option<&str>, default: [u8; 3]) -> [u8; 3] {
 
 /// A title clip's style with the reference's defaults.
 pub fn title_style(clip: &Clip) -> TitleStyle {
-    let style = StyleOf::clip(clip);
+    style_of(StyleOf::clip(clip), clip.title.clone().unwrap_or_default())
+}
+
+/// A stored style for `text`.
+pub fn style_of(style: StyleOf<'_>, text: String) -> TitleStyle {
     TitleStyle {
-        text: clip.title.clone().unwrap_or_default(),
+        text,
         font: style.family().to_owned(),
         size: style.number("fontSize"),
         color: hex_color(Some(style.colour("color")), [255, 255, 255]),
@@ -429,9 +491,15 @@ pub fn title_style(clip: &Clip) -> TitleStyle {
 
 /// The rest of a title clip's look.
 pub fn title_look(clip: &Clip) -> TitleLook {
-    let style = StyleOf::clip(clip);
+    look_of(StyleOf::clip(clip))
+}
+
+/// The rest of a stored style's look.
+pub fn look_of(style: StyleOf<'_>) -> TitleLook {
+    let weight = style.number("fontWeight");
+    let line = |l: LineStyle| LineLook { size: l.size, weight: l.weight.unwrap_or(weight).round() as u16 };
     TitleLook {
-        weight: style.number("fontWeight").round() as u16,
+        weight: weight.round() as u16,
         italic: style.choice("fontStyle") == "italic",
         letter_spacing: style.number("letterSpacing"),
         line_spacing: style.number("lineSpacing"),
@@ -448,7 +516,50 @@ pub fn title_look(clip: &Clip) -> TitleLook {
             padding: style.number("boxPadding"),
             radius: style.number("boxRadius"),
         }),
+        lines: style.lines().into_iter().map(line).collect(),
     }
+}
+
+/// How a title clip's text moves (`None`: it stands still), for the clip's length at the
+/// sequence's rate.
+pub fn title_roll(project: &Project, clip: &Clip) -> Option<RollPlan> {
+    use splice_model::edit::titles::{ROLL_LINES, ROLL_TEXT_LIMIT};
+    let of = StyleOf::clip(clip);
+    let toward = match of.choice("motion") {
+        "roll" => Toward::Up,
+        "crawlLeft" => Toward::Left,
+        "crawlRight" => Toward::Right,
+        _ => return None,
+    };
+    let mut style = title_style(clip);
+    let mut most = style.text.len().min(ROLL_TEXT_LIMIT);
+    while !style.text.is_char_boundary(most) {
+        most -= 1;
+    }
+    if let Some((end, _)) = style.text[..most].match_indices('\n').nth(ROLL_LINES - 1) {
+        most = end;
+    }
+    style.text.truncate(most);
+    let rate = project.frame_rate;
+    let frames = |seconds: f64| (seconds * rate.as_f64()).round() as i64;
+    Some(RollPlan {
+        title: TitlePlan {
+            style,
+            // (A roll's lines are its headings and the others.)
+            look: TitleLook { lines: Vec::new(), ..title_look(clip) },
+            detail: title_detail(clip),
+            framed: false,
+            caption: None,
+        },
+        toward,
+        starts_on: of.flag("motionStart"),
+        ends_on: of.flag("motionEnd"),
+        hold: frames(of.number("motionHold")),
+        ease: frames(of.number("motionEase")),
+        gap: of.number("motionGap"),
+        head: (of.number("motionHeadSize"), of.number("motionHeadWeight").round() as u16),
+        frames: (rate.frame_ceil(clip.end()) - rate.frame_ceil(clip.start)).max(1),
+    })
 }
 
 /// How finely to draw a title: for the largest it is ever scaled to, so its picture is the same
@@ -633,6 +744,10 @@ pub fn plan_frame_in(
     let rate = project.frame_rate;
     let time = rate.frames(frame);
     let mut notices = Vec::new();
+    let long = |clip: &Clip, why: &str| {
+        let why = format!("{why}; the end of its text is left out");
+        Notice { clip: Some(clip.id.clone()), kind: NoticeKind::Warning(why) }
+    };
 
     // Picture tracks with their clips (video and titles), hidden tracks removed.
     let mut tracks: BTreeMap<u16, Vec<&Arc<Clip>>> = BTreeMap::new();
@@ -669,19 +784,39 @@ pub fn plan_frame_in(
             }
             let local = (time - clip.start).as_secs_f64();
             unrendered(project, clip, &[], &mut notices);
-            let mut style = title_style(clip);
-            style.text = style.text.chars().take(crate::title::MAX_CHARS).collect();
             let crop = crop_at(clip, local);
             // (A title has no footage to stabilise, and no backdrop to key out.)
             let fx = crate::effects::effects_at(clip, local, rate.frame().as_secs_f64())
                 .map(|fx| crate::effects::EffectsPlan { stabilize: None, key: None, ..fx })
                 .filter(|fx| !fx.is_empty());
             let framed = crop.is_some() || fx.as_ref().is_some_and(|f| !f.masks.is_empty());
-            let title = TitlePlan { style, look: title_look(clip), detail: title_detail(clip), framed };
+            let content = match title_roll(project, clip) {
+                Some(mut roll) => {
+                    if roll.title.style.text.len() < clip.title.as_ref().map_or(0, String::len) {
+                        notices
+                            .push(long(clip, "this title has more than the 2000 lines or 64 KB a roll or crawl shows"));
+                    }
+                    // (A soft crop fades from the frame's edges, not from the text's.)
+                    roll.title.framed = crop.as_ref().is_some_and(|c| c.feather > 0.0);
+                    Content::Roll(Arc::new(roll), frame - first)
+                }
+                None => {
+                    let mut style = title_style(clip);
+                    if let Some((end, _)) = style.text.char_indices().nth(crate::title::MAX_CHARS) {
+                        style.text.truncate(end);
+                        notices.push(long(
+                            clip,
+                            "this title has more than the 500 characters one that stands still shows",
+                        ));
+                    }
+                    let (look, detail) = (title_look(clip), title_detail(clip));
+                    Content::Title(Arc::new(TitlePlan { style, look, detail, framed, caption: None }))
+                }
+            };
             ops.push(Op::Layer(LayerPlan {
                 clip: clip.id.clone(),
                 track,
-                content: Content::Title(Arc::new(title)),
+                content,
                 transform: title_transform(project, clip, local),
                 opacity: opacity_at(clip, local),
                 gain: 1.0,

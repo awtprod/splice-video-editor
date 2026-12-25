@@ -404,6 +404,48 @@ fn a_redraw_looks_only_at_the_clips_in_view() {
     assert_eq!(h.state().timeline.notices.plans, before, "plans after an edit");
 }
 
+/// More clips in view than one redraw looks at: the next ones go on, and then it rests. Clips
+/// that come into view later are looked at too.
+#[test]
+fn every_clip_in_view_gets_its_mark() {
+    let dir = common::scratch("drops-marks");
+    let mut app = common::app(&dir);
+    let mut p = splice_app::document::bench_project(3000, None).to_project();
+    for i in 0..p.clips.len() {
+        let mut c = p.clips[i].as_ref().clone();
+        let keys = serde_json::json!({"testOnly.neverRendered": [{"time": Time::ZERO, "value": 1.0}]});
+        c.keyframes = serde_json::from_value(keys).unwrap();
+        p.clips.set(i, std::sync::Arc::new(c));
+    }
+    app.doc.editor.replace_current(splice_model::ValidProject::check(p).unwrap());
+    app.timeline.pps = 14.0;
+    let mut h = harness(app, None, [2560.0, 1600.0]);
+    let marks = |h: &Harness<'_, SpliceApp>| {
+        let a = h.state();
+        let marked = a.doc.project().clips.iter().filter(|c| a.timeline.notices.get(&c.id).is_some()).count();
+        (marked, a.timeline.notices.plans)
+    };
+    let mut before = 0;
+    for left in [0.0, 170.0] {
+        h.state_mut().timeline.left = left;
+        h.step();
+        h.step();
+        // The redraws the timeline asked for. (Without a graphics card the monitor always does.)
+        for _ in 0..60 {
+            if h.ctx.repaint_causes().iter().any(|c| c.file.ends_with("timeline.rs")) {
+                h.step();
+            }
+        }
+        let (marked, plans) = marks(&h);
+        assert!(marked > before + 250 && marked == plans, "{marked} marks after {before}, {plans} plans");
+        for _ in 0..10 {
+            h.step();
+        }
+        assert_eq!(marks(&h), (marked, plans), "none was left, and it rests");
+        before = marked;
+    }
+}
+
 /// What was going on in a project does not stay on the status line of the next.
 #[test]
 fn a_drop_given_up_for_another_project_is_not_said_to_go_on() {
@@ -418,4 +460,9 @@ fn a_drop_given_up_for_another_project_is_not_said_to_go_on() {
     landed(&mut h);
     assert!(h.state().doc.project().media.is_empty());
     assert!(!status(&h).contains("Importing"), "{}", status(&h));
+    // What went wrong is still to be read.
+    h.state_mut().notify_failure("The disk is full.");
+    new_project(h.state_mut(), (320, 180));
+    h.step();
+    assert!(status(&h).contains("disk is full"), "{}", status(&h));
 }

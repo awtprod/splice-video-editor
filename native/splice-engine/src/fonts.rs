@@ -145,6 +145,8 @@ pub struct LoadedFont {
     pub(crate) face: usize,
     /// It has colour glyphs.
     pub(crate) colour: bool,
+    /// Its letters are slanted.
+    pub(crate) italic: bool,
 }
 
 #[derive(Clone)]
@@ -398,7 +400,15 @@ impl Library {
         axes.extend(f.slant.filter(|_| style.italic));
         let instance = ShaperInstance::from_variations(&font, axes);
         let shaper = ShaperData::new(&font);
-        let made = Arc::new(LoadedFont { shaper, instance, index: f.index, face, colour: f.colour, data });
+        let made = Arc::new(LoadedFont {
+            shaper,
+            instance,
+            index: f.index,
+            face,
+            colour: f.colour,
+            italic: style.italic,
+            data,
+        });
         let mut loaded = self.loaded();
         if let Some(font) = kept(&mut loaded) {
             // Somebody else has read it meanwhile.
@@ -537,7 +547,7 @@ impl Fonts {
 }
 
 /// The bundled faces, which need no reading.
-pub(crate) fn bundled() -> Arc<Library> {
+pub fn bundled() -> Arc<Library> {
     static ONE: OnceLock<Arc<Library>> = OnceLock::new();
     ONE.get_or_init(|| Arc::new(Library::bundled())).clone()
 }

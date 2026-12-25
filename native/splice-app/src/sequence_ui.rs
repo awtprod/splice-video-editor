@@ -71,7 +71,7 @@ impl SpliceApp {
             .take(LISTED)
             .filter_map(|m| {
                 let c = p.clip(&m.id)?;
-                let name = c.title.clone().filter(|t| !t.is_empty()).or(p.media_of(c).map(|m| m.name.clone()));
+                let name = crate::roll_ui::short_name(c).map(str::to_owned).or(p.media_of(c).map(|m| m.name.clone()));
                 let how: Vec<String> = [by(m.start, "starts"), by(m.end, "ends")].into_iter().flatten().collect();
                 Some(format!(
                     "{} · {} · {}: {}",

@@ -1,12 +1,13 @@
 //! Looks for titles: a few that come with Splice and the ones the user has saved (in the
 //! preferences, so that every project has them). A look is a `titleStyle`: the typeface, colours,
 //! outline, shadow, box, spacing, alignment and anchor, without the text. Putting one on a title
-//! is one edit through [`splice_model::edit::titles::set_title`].
+//! is one edit through [`splice_model::edit::titles::set_title`]. A template is a look whose
+//! lines have sizes, weights and names of their own ([`crate::title_lines`]).
 
 use egui::{RichText, Ui};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
-use splice_model::edit::titles::{TitlePatch, clean_style};
+use splice_model::edit::titles::{TitlePatch, clean_style, is_motion};
 use splice_model::schema::Clip;
 
 use crate::app::SpliceApp;
@@ -66,6 +67,31 @@ pub fn built_in() -> [(&'static str, Map<String, Value>); 4] {
     ]
 }
 
+/// The templates that come with Splice.
+pub fn templates() -> [(&'static str, Map<String, Value>); 3] {
+    let map = |v: Value| v.as_object().cloned().unwrap_or_default();
+    [
+        (
+            "Name and role",
+            map(json!({"fontWeight": 700, "fontSize": 5.5, "x": 10, "y": 82, "align": "left", "shadow": false,
+                "box": true, "boxColor": "#101418", "boxOpacity": 80, "boxPadding": 1.6, "boxRadius": 0.6,
+                "lines": [{"name": "Name"}, {"name": "Role", "size": 65, "weight": 400}]})),
+        ),
+        (
+            "Title and subtitle",
+            map(json!({"fontWeight": 700, "fontSize": 12, "y": 50, "letterSpacing": -1, "shadowX": 0.2,
+                "shadowY": 0.3, "shadowBlur": 1.2, "shadowOpacity": 60,
+                "lines": [{"name": "Title"}, {"name": "Subtitle", "size": 45, "weight": 400}]})),
+        ),
+        (
+            "Place and date",
+            map(json!({"fontWeight": 600, "fontSize": 5, "x": 10, "y": 16, "align": "left", "shadowX": 0.15,
+                "shadowY": 0.2, "shadowBlur": 0.8, "shadowOpacity": 70,
+                "lines": [{"name": "Place"}, {"name": "Date", "size": 70, "weight": 400}]})),
+        ),
+    ]
+}
+
 impl SpliceApp {
     /// Saves title `clip`'s look as `name` (over the look of that name), in the preferences.
     pub fn save_title_look(&mut self, clip: &Clip, name: &str) -> Result<(), String> {
@@ -73,7 +99,9 @@ impl SpliceApp {
         if name.is_empty() {
             return Err("Name the look first.".into());
         }
-        let style = clip.title_style.as_ref().and_then(Value::as_object).map(clean_style).unwrap_or_default();
+        let mut style = clip.title_style.as_ref().and_then(Value::as_object).map(clean_style).unwrap_or_default();
+        // (How a credit roll moves is no part of its look.)
+        style.retain(|k, _| !is_motion(k));
         let looks = &mut self.prefs.title_looks;
         let full = looks.len() >= MAX_LOOKS;
         match looks.iter_mut().find(|l| l.name == name) {
@@ -87,44 +115,58 @@ impl SpliceApp {
         Ok(())
     }
 
+    /// The Looks menu: a look chosen, with the `more` ones that are only for some.
+    pub(crate) fn looks_menu(
+        &mut self,
+        ui: &mut Ui,
+        more: &[(&str, Map<String, Value>)],
+        hint: &str,
+    ) -> Option<Map<String, Value>> {
+        let mut put = None;
+        let mut remove = None;
+        ui.menu_button("Looks", |ui| {
+            for (i, (name, style)) in built_in().iter().chain(more).enumerate() {
+                if i == built_in().len() {
+                    ui.separator();
+                }
+                if ui.button(*name).clicked() {
+                    put = Some(style.clone());
+                    ui.close();
+                }
+            }
+            if !self.prefs.title_looks.is_empty() {
+                ui.separator();
+            }
+            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                for (i, l) in self.prefs.title_looks.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui.button(&l.name).clicked() {
+                            put = Some(l.style.clone());
+                            ui.close();
+                        }
+                        let r = ui.small_button("×").on_hover_text(format!("Remove the look {}", l.name));
+                        if r.clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                }
+            });
+        })
+        .response
+        .on_hover_text(hint);
+        if let Some(i) = remove {
+            self.prefs.title_looks.remove(i);
+            self.save_prefs();
+        }
+        put
+    }
+
     /// The Looks menu of title `clip` and the field that names a new one.
     pub(crate) fn looks_row(&mut self, ui: &mut Ui, clip: &Clip) {
         ui.horizontal(|ui| {
-            let mut put = None;
-            let mut remove = None;
-            ui.menu_button("Looks", |ui| {
-                for (name, style) in built_in() {
-                    if ui.button(name).clicked() {
-                        put = Some(style);
-                        ui.close();
-                    }
-                }
-                if !self.prefs.title_looks.is_empty() {
-                    ui.separator();
-                }
-                egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                    for (i, l) in self.prefs.title_looks.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            if ui.button(&l.name).clicked() {
-                                put = Some(l.style.clone());
-                                ui.close();
-                            }
-                            let r = ui.small_button("×").on_hover_text(format!("Remove the look {}", l.name));
-                            if r.clicked() {
-                                remove = Some(i);
-                            }
-                        });
-                    }
-                });
-            })
-            .response
-            .on_hover_text("Put a whole look on this title, its anchor in the frame included; the text stays");
-            if let Some(style) = put {
+            let hint = "Put a whole look on this title, its anchor in the frame included; the text stays";
+            if let Some(style) = self.looks_menu(ui, &templates(), hint) {
                 self.pending.push(Command::SetTitle(clip.id.clone(), Box::new(TitlePatch::look(&style))));
-            }
-            if let Some(i) = remove {
-                self.prefs.title_looks.remove(i);
-                self.save_prefs();
             }
             match self.titles.naming.take() {
                 None => {
@@ -179,7 +221,7 @@ mod tests {
 
     #[test]
     fn the_looks_that_come_with_splice_hold_only_good_values() {
-        for (name, style) in built_in() {
+        for (name, style) in built_in().into_iter().chain(templates()) {
             assert_eq!(clean_style(&style), style, "{name}");
             assert!(style.keys().all(|k| STYLE.iter().any(|s| s.0 == k)), "{name}");
         }

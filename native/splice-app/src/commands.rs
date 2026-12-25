@@ -119,6 +119,10 @@ pub enum Command {
     },
     /// A title's text and style changed.
     SetTitle(ClipId, Box<splice_model::edit::titles::TitlePatch>),
+    /// The text of a file put in a title.
+    TitleText(ClipId, PathBuf),
+    /// A title made this many frames long.
+    TitleLength(ClipId, i64),
     /// A picture's position, percent from the frame's middle (a keyframe at the playhead for what
     /// is animated).
     MovePicture(ClipId, (f64, f64)),
@@ -134,6 +138,8 @@ pub enum Command {
     EditCaption(String, Option<Box<splice_model::edit::captions::CaptionPatch>>),
     /// Add the cues of a SubRip file.
     ImportCaptions(PathBuf),
+    /// The captions' look changed, or (`None`) is the plain one again.
+    CaptionStyle(Option<Box<splice_model::edit::titles::TitlePatch>>),
     /// Write the captions to a file (SubRip, or WebVTT for `.vtt`); `replace` names the existing
     /// file the user agreed to replace.
     ExportCaptions(PathBuf, Option<PathBuf>),
@@ -301,6 +307,7 @@ fn remember_command_paths(c: &Command) {
         | Command::LoadLut(_, p)
         | Command::SetInput(_, crate::input_colour::InputChoice::Lut(p))
         | Command::ImportTimeline(p)
+        | Command::TitleText(_, p)
         | Command::ImportCaptions(p) => remember(p),
         Command::ExportCaptions(p, q) => {
             remember(p);
@@ -594,6 +601,8 @@ impl SpliceApp {
                 }
                 done?;
             }
+            Command::TitleText(id, path) => self.load_title_text(&id, &path)?,
+            Command::TitleLength(id, frames) => self.title_length(&id, frames)?,
             Command::MovePicture(id, at) => {
                 let clip = self.doc.project().clip(&id).cloned().ok_or("That clip is gone.")?;
                 let (local, frame) = (self.clip_local(&clip), self.doc.project().frame_rate.frame());
@@ -620,6 +629,9 @@ impl SpliceApp {
                     self.captions.text = Some((id, text));
                 }
                 done?;
+            }
+            Command::CaptionStyle(patch) => {
+                self.edit(|p, c, _| splice_model::edit::caption_style::set_caption_style(p, patch.as_deref(), c))?;
             }
             Command::ImportCaptions(path) => {
                 self.import_captions(&path)?;
@@ -1158,6 +1170,8 @@ impl SpliceApp {
             Action::ToolRazor => self.tool = Tool::Razor,
             Action::MatchFrame => self.match_frame(None)?,
             Action::Undo => {
+                // (Text that was refused is not left in its field.)
+                self.inspector.title = Default::default();
                 let before = self.doc.project().clone();
                 if self.doc.editor.try_undo().map_err(|e| e.message)? {
                     self.after_change();
@@ -1167,6 +1181,7 @@ impl SpliceApp {
                 }
             }
             Action::Redo => {
+                self.inspector.title = Default::default();
                 let before = self.doc.project().clone();
                 if self.doc.editor.try_redo().map_err(|e| e.message)? {
                     self.after_change();
