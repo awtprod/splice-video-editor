@@ -167,6 +167,36 @@ enum Out {
     File(PathBuf),
     /// A device or a pipe (`/dev/stdout`).
     Direct(PathBuf),
+    /// An open stream of this process (`/dev/stdout`, `/dev/fd/3`): written on from where it is,
+    /// also when the shell sent it to a file (`>> log`), which keeps what it held.
+    Stream(i32),
+}
+
+/// The open stream a name stands for.
+fn stream_of(out: &Path) -> Option<i32> {
+    match out.to_str().filter(|_| cfg!(unix))? {
+        "/dev/stdout" => Some(1),
+        "/dev/stderr" => Some(2),
+        n => n.strip_prefix("/dev/fd/").or_else(|| n.strip_prefix("/proc/self/fd/"))?.parse().ok().filter(|n| *n >= 0),
+    }
+}
+
+#[cfg(unix)]
+fn write_stream(fd: i32, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::fd::FromRawFd as _;
+    std::io::stdout().flush()?;
+    // SAFETY: dup(2) of any number is an error or a descriptor that is this file's alone.
+    let mut file = match unsafe { libc::dup(fd) } {
+        -1 => return Err(std::io::Error::last_os_error()),
+        own => unsafe { std::fs::File::from_raw_fd(own) },
+    };
+    file.write_all(data)
+}
+
+#[cfg(not(unix))]
+fn write_stream(_: i32, _: &[u8]) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 impl Out {
@@ -175,6 +205,7 @@ impl Out {
     fn write(&self, data: &[u8]) -> Result<(), Fail> {
         match self {
             Out::File(p) => publish(&Dest::Replaces(p.clone()), data).map(|_| ()),
+            Out::Stream(fd) => write_stream(*fd, data).map_err(|e| format!("/dev/fd/{fd}: {e}")),
             Out::Direct(p) => std::fs::write(p, data).map_err(|e| format!("{}: {e}", p.display())),
         }
         .map_err(|e| Fail(2, e))
@@ -185,6 +216,9 @@ impl Out {
 /// Any other file there is replaced, as scripts expect.
 fn writable(guard: &Guard, out: &str) -> Result<Out, Fail> {
     let out = Path::new(out);
+    if let Some(fd) = stream_of(out) {
+        return Ok(Out::Stream(fd));
+    }
     // A device or a pipe is nobody's media.
     if std::fs::metadata(out).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
         return Ok(Out::Direct(out.into()));
