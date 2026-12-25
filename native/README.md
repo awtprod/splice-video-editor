@@ -77,7 +77,7 @@ Headless output, per frame N: `frame_N.png` is a 16-bit RGBA PNG of the R'G'B'A 
 
 Options: `--threads N`, `--thread-kind auto|frame|slice`, `--cache-mib N` (frame cache budget).
 
-Environment: `SPLICE_INDEX_CACHE=<dir>` (default `$XDG_CACHE_HOME/splice/index`, `~/.cache/splice/index`, or `%LOCALAPPDATA%\Splice\index`), `SPLICE_GPU=software` (lavapipe/WARP), `SPLICE_GPU_ADAPTER=<part of a name>` (for example `Intel`), `SPLICE_VAAPI_DEVICE=/dev/dri/renderD…`, `WGPU_BACKEND`, `SPLICE_FFMPEG_LOG=warning|info|debug`.
+Environment: `SPLICE_INDEX_CACHE=<dir>` (default `$XDG_CACHE_HOME/splice/index`, `~/.cache/splice/index`, or `%LOCALAPPDATA%\Splice\index`), `SPLICE_GPU=software` (lavapipe/WARP), `SPLICE_GPU_ADAPTER=<part of a name>` (for example `Intel`), `SPLICE_VAAPI_DEVICE=/dev/dri/renderD…`, `WGPU_BACKEND`, `SPLICE_FFMPEG_LOG=error|warning|info|debug` (without it FFmpeg writes nothing: one damaged clip is hundreds of thousands of lines).
 
 ## How it works
 

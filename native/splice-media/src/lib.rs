@@ -147,17 +147,23 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 static INIT: Once = Once::new();
 
-/// Initialises FFmpeg once per process (log level from `SPLICE_FFMPEG_LOG`, default errors).
+/// Initialises FFmpeg once per process; everything here that calls it comes through this first.
+///
+/// FFmpeg says nothing on its own then, but for what makes it abort: one damaged clip is hundreds of
+/// thousands of lines, which fill the system's journal, and on Windows end a program whose stderr is
+/// a pipe that does not keep up. What went wrong is in the [`Error`]. `SPLICE_FFMPEG_LOG` (`error`,
+/// `warning`, `info`, `debug`) asks for the lines.
 pub fn init() {
     INIT.call_once(|| {
         let _ = ffmpeg_next::init();
         use ffmpeg_next::util::log::Level;
         let level = match std::env::var("SPLICE_FFMPEG_LOG").as_deref() {
             Ok("quiet") => Level::Quiet,
+            Ok("error") => Level::Error,
             Ok("warning") => Level::Warning,
             Ok("info") => Level::Info,
             Ok("debug") => Level::Debug,
-            _ => Level::Error,
+            _ => Level::Panic,
         };
         ffmpeg_next::util::log::set_level(level);
     });
