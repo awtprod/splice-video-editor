@@ -240,6 +240,21 @@ fn other_scripts_and_emoji_are_drawn_beside_the_font() {
 }
 
 #[test]
+fn a_line_of_a_roll_is_read_from_the_side_of_its_first_letter() {
+    let Some(mut s) = Stage::new() else { return };
+    // Read from the right, the full stop is at the left end: where it is when it is written
+    // first in a line that a mark says is read from the left.
+    let mut same = |motion: &str| {
+        let with = json!({"motion": motion, "motionStart": true, "shadow": false,
+            "fontFamily": "Splice Test Arabic"});
+        let (a, b) = (s.title("سلام.", with.clone(), json!({})), s.title("\u{200e}.سلام", with, json!({})));
+        assert!(a.light() > 100.0);
+        a.px == b.px
+    };
+    assert_eq!((same("roll"), same("crawlRight"), same("none")), (true, true, false), "a still title as the reference");
+}
+
+#[test]
 fn the_look_is_drawn() {
     let Some(mut s) = Stage::new() else { return };
     let plain = s.title("Hello", json!({}), json!({}));

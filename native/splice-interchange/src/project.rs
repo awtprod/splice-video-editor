@@ -497,7 +497,10 @@ pub fn build_project(timeline: Timeline, roots: &MediaRoots) -> Result<Value> {
             }
         } else {
             let most = crate::cut::title_text_limit(get(clip, "titleStyle"));
-            let title = py::strip(&text(get(clip, "text"), most)).to_string();
+            let title = text(get(clip, "text"), most);
+            // (Blank lines and a tab at either end of a roll are part of how it goes past.)
+            let moves = crate::cut::title_moves(get(clip, "titleStyle")) && !py::strip(&title).is_empty();
+            let title = if moves { title } else { py::strip(&title).to_string() };
             data.insert("title".into(), Value::from(if title.is_empty() { "Title".to_string() } else { title }));
         }
         for (k, v) in clean_effects(clip, &mut warnings) {

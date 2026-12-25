@@ -1765,7 +1765,8 @@ impl<'w, 's> Writer<'w, 's> {
             _ => "",
         };
         let title = if truthy(clip.get("title")) {
-            json::show(&clip["title"])
+            let title = json::show(&clip["title"]);
+            splice_model::edit::titles::roll_name(&title, clip.get("titleStyle")).unwrap_or(title)
         } else if truthy(media.get("name")) {
             json::show(&media["name"])
         } else {

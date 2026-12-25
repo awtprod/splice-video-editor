@@ -81,11 +81,18 @@ impl SpliceApp {
             let saved = clip.title.clone().unwrap_or_default();
             let mut text = self.inspector.title.text.clone().unwrap_or_else(|| saved.clone());
             let limit = crate::roll_ui::text_limit(style);
+            let id = ui.make_persistent_id("title-text-field");
+            let tabs = style.choice("motion") == "roll";
+            if style.choice("motion") != titles::MOTIONS[0] {
+                self.roll_keys(ui, id);
+            }
             let r = ui.vertical(|ui| {
                 let area = egui::ScrollArea::vertical().id_salt("title-text").max_height(170.0);
                 let r = area.show(ui, |ui| {
                     ui.add(
                         egui::TextEdit::multiline(&mut Limited(&mut text, limit))
+                            .id(id)
+                            .lock_focus(tabs)
                             .desired_rows(2)
                             .desired_width(ui.available_width().clamp(80.0, 220.0)),
                     )

@@ -942,14 +942,14 @@ impl<'a> Writer<'a> {
         self.items += 1;
         let mut item = Element::new("generatoritem");
         item.set("id", format!("generatoritem-{}", self.items));
-        let line = if event.text.is_empty() {
+        let text = event.titled();
+        let line = if text.is_empty() {
             "Title"
         } else {
-            let end = event
-                .text
+            let end = text
                 .find(['\n', '\r', '\u{0b}', '\u{0c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}', '\u{2029}'])
-                .unwrap_or(event.text.len());
-            &event.text[..end]
+                .unwrap_or(text.len());
+            &text[..end]
         };
         let first = py::take(py::strip(line), 120);
         let first = if first.is_empty() { "Title".to_string() } else { first };

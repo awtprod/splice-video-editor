@@ -370,6 +370,91 @@ fn a_box_and_a_soft_shadow_have_no_seams() {
 }
 
 #[test]
+fn a_text_over_the_limit_says_that_its_end_is_left_out() {
+    let said = |text: &str, style: Value| {
+        let plan = plan_frame(&project(text, 100, style, json!({})), 0, Strictness::Export).unwrap();
+        plan.notices.iter().map(ToString::to_string).collect::<Vec<_>>()
+    };
+    let (still, crawl) = (json!({"motion": "none"}), json!({"motion": "crawlLeft"}));
+    for (text, style) in
+        [("a\n".repeat(1999), json!({})), ("é".repeat(32 << 10), crawl.clone()), ("é".repeat(500), still.clone())]
+    {
+        assert_eq!(said(&text, style), [""; 0]);
+    }
+    for (text, style, most) in [
+        ("a\n".repeat(2000), json!({}), "2000 lines or 64 KB"),
+        ("é".repeat((32 << 10) + 1), crawl, "2000 lines or 64 KB"),
+        ("é".repeat(501), still, "500 characters"),
+    ] {
+        let said = said(&text, style);
+        assert!(said.len() == 1 && said[0].contains(most) && said[0].contains("left out"), "{said:?}");
+    }
+}
+
+#[test]
+fn a_roll_with_both_ends_on_the_frame_comes_to_rest_on_its_last_step() {
+    let style = json!({"motionStart": true, "motionEnd": true, "motionEase": 2});
+    let (p, v) = whole(&project(&credits(33), 431, style, json!({})), false);
+    let (t, end) = (travel(&p).0, p.frame_rate.frame_ceil(p.clips[0].end()) - 1);
+    let steps: Vec<f64> = (0..end).map(|f| t.at(f) - t.at(f + 1)).collect();
+    assert!(steps.iter().all(|s| *s > 0.0), "it moves to the end: {:?}", &steps[steps.len() - 5..]);
+    let down = &steps[steps.len() - 48..];
+    assert!(down.windows(2).all(|w| w[1] < w[0]) && down[0] <= v as f64, "slower and slower: {down:?}");
+    assert_eq!((t.at(end), steps[100]), (t.at(end + 100), v as f64));
+}
+
+#[test]
+fn a_length_for_every_speed_asked_for() {
+    for style in [
+        json!({}),
+        json!({"motionEnd": true, "motionHold": 2.0, "motionEase": 1.0}),
+        json!({"motionStart": true, "motionEnd": true, "motionEase": 1.0}),
+        json!({"motion": "crawlRight", "motionStart": true}),
+    ] {
+        let p = project(&credits(60), 431, style.clone(), json!({}));
+        let plan = plan_frame(&p, 0, Strictness::Export).unwrap();
+        let Op::Layer(l) = &plan.ops[0] else { panic!("a layer") };
+        let Content::Roll(roll, 0) = &l.content else { panic!("a roll") };
+        let e = roll.extent(W, H).unwrap().unwrap();
+        for speed in 1..=12 {
+            let frames = roll.length_at(speed, e, W, H);
+            let at = |frames| splice_engine::plan::RollPlan { frames, ..(**roll).clone() }.travel(e, W, H).speed;
+            assert_eq!(at(frames), speed as f64, "{style}: {frames} frames");
+            assert!(at(frames - 1) > speed as f64, "the shortest: {style}");
+        }
+    }
+}
+
+#[test]
+fn a_change_of_the_column_gap_or_the_heading_is_a_change_of_the_picture() {
+    let Some(mut s) = Stage::new() else { return };
+    let mut shot = |more: Value| {
+        let mut style = json!({"motionStart": true, "motionEnd": true, "motionGap": 5});
+        style.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        s.shot(&project("# Crew\nRole\tNEMO", 10, style, json!({})), 0)
+    };
+    let first = shot(json!({}));
+    for more in [json!({"motionGap": 25}), json!({"motionHeadSize": 200}), json!({"motionHeadWeight": 900})] {
+        assert!(shot(more.clone()) != first, "{more}");
+    }
+}
+
+#[test]
+fn nothing_of_a_box_is_on_the_frame_before_the_text_comes_and_after_it_has_gone() {
+    let Some(mut s) = Stage::new() else { return };
+    for motion in ["roll", "crawlLeft", "crawlRight"] {
+        let look = json!({"motion": motion, "box": true, "boxColor": "#ffffff", "boxOpacity": 100, "boxPadding": 8});
+        let p = project("NEMO", 100, look, json!({}));
+        assert_eq!(s.shot(&p, 0).total(), 0.0, "{motion}: not on the first frame");
+        assert!(s.shot(&p, 50).total() > 100.0);
+        assert!(s.shot(&p, 99).total() > 0.0, "{motion}: still going off on the last");
+        // The step after the last one has nothing left.
+        let t = travel(&p).0;
+        assert!(t.at(99) != t.at(100));
+    }
+}
+
+#[test]
 fn a_very_long_text_is_cut_at_the_limit_and_drawn_in_pieces() {
     let Some(mut s) = Stage::new() else { return };
     let lines = |p: &Project| {

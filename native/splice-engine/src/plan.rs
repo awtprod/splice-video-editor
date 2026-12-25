@@ -698,6 +698,10 @@ pub fn plan_frame_in(
     let rate = project.frame_rate;
     let time = rate.frames(frame);
     let mut notices = Vec::new();
+    let long = |clip: &Clip, why: &str| {
+        let why = format!("{why}; the end of its text is left out");
+        Notice { clip: Some(clip.id.clone()), kind: NoticeKind::Warning(why) }
+    };
 
     // Picture tracks with their clips (video and titles), hidden tracks removed.
     let mut tracks: BTreeMap<u16, Vec<&Arc<Clip>>> = BTreeMap::new();
@@ -742,13 +746,23 @@ pub fn plan_frame_in(
             let framed = crop.is_some() || fx.as_ref().is_some_and(|f| !f.masks.is_empty());
             let content = match title_roll(project, clip) {
                 Some(mut roll) => {
+                    if roll.title.style.text.len() < clip.title.as_ref().map_or(0, String::len) {
+                        notices
+                            .push(long(clip, "this title has more than the 2000 lines or 64 KB a roll or crawl shows"));
+                    }
                     // (A soft crop fades from the frame's edges, not from the text's.)
                     roll.title.framed = crop.as_ref().is_some_and(|c| c.feather > 0.0);
                     Content::Roll(Arc::new(roll), frame - first)
                 }
                 None => {
                     let mut style = title_style(clip);
-                    style.text = style.text.chars().take(crate::title::MAX_CHARS).collect();
+                    if let Some((end, _)) = style.text.char_indices().nth(crate::title::MAX_CHARS) {
+                        style.text.truncate(end);
+                        notices.push(long(
+                            clip,
+                            "this title has more than the 500 characters one that stands still shows",
+                        ));
+                    }
                     let (look, detail) = (title_look(clip), title_detail(clip));
                     Content::Title(Arc::new(TitlePlan { style, look, detail, framed }))
                 }

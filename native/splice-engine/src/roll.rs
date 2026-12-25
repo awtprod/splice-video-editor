@@ -36,7 +36,7 @@ const PAINTERS: usize = 8;
 /// action safe area).
 const MARGIN: f64 = 0.05;
 /// What a heading begins with, and what is between two columns.
-pub const HEADING: &str = "# ";
+pub use splice_model::edit::titles::ROLL_HEADING as HEADING;
 pub const COLUMN: char = '\t';
 
 /// How a text goes past, in the sequence's pixels and frames.
@@ -50,6 +50,9 @@ pub struct Travel {
     /// Frames it moves for, and of them the ones it gets up to speed and comes to rest in.
     steps: i64,
     ramp: (i64, i64),
+    /// What whole steps go too far when both ends are on the frame: the coming to rest makes up
+    /// for it.
+    spare: f64,
     /// Pixels a frame at full speed.
     pub speed: f64,
 }
@@ -85,8 +88,10 @@ impl Travel {
         } else if n <= all - down {
             self.speed * (n - up / 2.0)
         } else {
-            let left = all - n;
-            self.speed * (all - (up + down) / 2.0 - left * left / (2.0 * down))
+            // From full speed to rest, `spare` shorter than it would be.
+            let (left, way) = ((all - n) / down, self.speed * down / 2.0);
+            let spare = if way > 3.0 * self.spare { self.spare } else { 0.0 };
+            self.speed * (all - (up + down) / 2.0) - spare - left * left * (way - 3.0 * spare + 2.0 * spare * left)
         };
         let far = (self.to - self.from).abs();
         self.from + (self.to - self.from).signum() * gone.min(far)
@@ -125,17 +130,19 @@ impl RollPlan {
         let ramp = (if self.starts_on { ease } else { 0 }, if self.ends_on { ease } else { 0 });
         let full = (steps - (ramp.0 + ramp.1) / 2).max(1) as f64;
         let far = (to - from).abs();
-        let mut speed = far / full;
+        let (mut speed, mut spare) = (far / full, 0.0);
         if far > 0.0 && (far / speed.ceil()).ceil() == full {
             speed = speed.ceil();
-            let more = (speed * full - far) * (to - from).signum();
+            let more = speed * full - far;
             if !self.starts_on {
-                from -= more;
+                from -= more * (to - from).signum();
             } else if !self.ends_on {
-                to += more;
+                to += more * (to - from).signum();
+            } else {
+                spare = more;
             }
         }
-        Travel { from, to, far, steps, ramp, speed }
+        Travel { from, to, far, steps, ramp, spare, speed }
     }
 
     /// The clip lengths next to this one that give whole pixels a frame: a slower and a faster.
@@ -148,16 +155,31 @@ impl RollPlan {
             if speed < 1.0 || far == 0.0 {
                 continue;
             }
-            let ease = (self.ease.max(0) & !1) / 2;
-            let eased = i64::from(self.starts_on) * ease + i64::from(self.ends_on) * ease;
-            let rest = if self.ends_on { self.hold.max(1) } else { 0 };
-            let frames = (far / speed).ceil() as i64 + eased + rest;
+            let frames = self.length_at(speed as i64, extent, w, h);
             // (A length too short for its ease comes out otherwise.)
             if (RollPlan { frames, ..self.clone() }).travel(extent, w, h).speed == speed && frames != self.frames {
                 out.push(Whole { speed: speed as i64, frames });
             }
         }
         out
+    }
+
+    /// The clip length at which the text goes `speed` pixels a frame: the shortest that is no
+    /// faster (one too short for its ease can be slower).
+    pub fn length_at(&self, speed: i64, extent: Extent, w: u32, h: u32) -> i64 {
+        let speed = speed.max(1) as f64;
+        let at = |frames: i64| RollPlan { frames, ..self.clone() }.travel(extent, w, h);
+        let rest = if self.ends_on { self.hold.max(1) } else { 0 };
+        let (mut low, mut high) = (0, (at(1).far / speed).ceil() as i64 + rest + 2 * self.ease.max(0) + 2);
+        while high - low > 1 {
+            let middle = low + (high - low) / 2;
+            if at(middle).speed <= speed {
+                high = middle;
+            } else {
+                low = middle;
+            }
+        }
+        high
     }
 
     /// How large the text is along its movement (`None`: there is nothing to see).
@@ -280,6 +302,7 @@ impl Roll {
         let head = FaceStyle { weight: plan.head.1, italic: look.italic };
         let mut shaper = Shaper::new(library, &style.font, body, (look.letter_spacing / 100.0) as f32, &style.text);
         shaper.most = CRAWL_GLYPHS;
+        shaper.base = None;
         let (ascent, capitals) = (shaper.ascent(), f64::from(shaper.capitals()));
         let mut rows = Vec::new();
         for line in style.text.split('\n') {
