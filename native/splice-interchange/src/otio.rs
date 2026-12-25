@@ -253,7 +253,7 @@ impl Writer<'_> {
         metadata.insert("clipId".into(), json!(event.id));
         let mut name = event.name.clone();
         let (reference, source_range) = if event.kind == "title" {
-            let lines = pystr::splitlines(&event.text);
+            let lines = pystr::splitlines(event.titled());
             let first_line = lines.first().copied().unwrap_or("Title");
             let mut first = pystr::take(pystr::strip(first_line), 120).to_string();
             if first.is_empty() {

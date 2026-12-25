@@ -501,6 +501,10 @@ pub fn build_cut(project: &Json, options: &CutOptions, resolver: &Resolver) -> R
                 cut.timecode(at)
             ));
         }
+        if !captions.is_empty() && p.get("captionStyle").is_some_and(Json::is_object) {
+            cut.report
+                .note("How the captions look is not exported: burn them into a picture export to keep it.".to_string());
+        }
     }
     let mix = cut.track_mix.clone();
     for (key, mix) in &mix {
@@ -570,7 +574,8 @@ fn make_event(
         None => (raw_media_id.as_ref().and_then(|id| cut.source_index.get(id).copied()), 0.0, None),
     };
     let name = if kind == Some(Kind::Title) {
-        clean(clip.get("title").unwrap_or(&Json::Null), 240)
+        let text = |most| clean(clip.get("title").unwrap_or(&Json::Null), most);
+        splice_model::edit::titles::roll_name(&text(4000), clip.get("titleStyle")).unwrap_or_else(|| text(240))
     } else if let Some(n) = sub_name {
         n
     } else if let Some(i) = source_idx {

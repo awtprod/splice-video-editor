@@ -793,7 +793,6 @@ impl SpliceApp {
             self.effects_overlay(ui, rect);
             self.title_overlay(ui, rect);
             self.safe_area_overlay(ui, rect);
-            self.captions_overlay(ui, rect);
         }
         if r.clicked() {
             self.focus = Focus::Program;
@@ -882,13 +881,7 @@ impl SpliceApp {
         }
         let tc = p.timecode();
         let rate = p.frame_rate;
-        ui.heading(
-            clip.title
-                .as_deref()
-                .filter(|t| !t.is_empty())
-                .or(media.as_ref().map(|m| m.name.as_str()))
-                .unwrap_or("Clip"),
-        );
+        ui.heading(crate::roll_ui::short_name(&clip).or(media.as_ref().map(|m| m.name.as_str())).unwrap_or("Clip"));
         let mut look = ClipLook::default();
         let mut speed_change = None;
         let mut enable_change = None;

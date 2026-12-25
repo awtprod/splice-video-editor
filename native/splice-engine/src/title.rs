@@ -12,6 +12,10 @@
 //! shadow of any colour, offset, softness and strength, and a box behind the lines. A title
 //! without them is the reference's.
 //!
+//! A title whose lines have sizes of their own, and a caption ([`crate::captions`]), stand on
+//! their baselines instead, one under the other by their sizes, so that a line's place does not
+//! depend on its letters.
+//!
 //! The fonts are the computer's and the two bundled ones ([`crate::fonts`]), shaped by
 //! `harfrust` ([`crate::text`]). `drawtext` uses FreeType, so edge pixels differ slightly
 //! (hinting and anti-aliasing), not positions or colours.
@@ -40,13 +44,20 @@ pub const MAX_AREA: u64 = 4096 * 4096;
 const PICTURES: usize = 4096 * 4096;
 /// The most pixels its glyphs are drawn on, together, each time a glyph is there (they can lie
 /// on top of each other): past that it is drawn smaller and enlarged, as above.
-const DRAWN: f64 = 512.0 * 1024.0 * 1024.0;
+pub(crate) const DRAWN: f64 = 512.0 * 1024.0 * 1024.0;
 /// The most its glyphs may cost apart from that, each time.
-const REPEATED: u64 = 1 << 30;
+pub(crate) const REPEATED: u64 = 1 << 30;
+/// How far letters lean that are to be italic in a font without italics: 12 degrees, as most.
+const SLANT: f32 = 0.2126;
 /// Why a title is not drawn in its font, when that is it.
-const TOO_MUCH: &str = "it asks for too much work to draw";
+pub(crate) const TOO_MUCH: &str = "it asks for too much work to draw";
 /// The reference's shadow, pixels.
 const SHADOW: f64 = 3.0;
+/// The room of a line that stands on its baseline, ems over and under the middle of its capitals
+/// (1.2 in all, as the reference's captions have; more of it under them, for the letters that go
+/// below the line).
+const OVER: f64 = 0.56;
+const UNDER: f64 = 0.64;
 
 /// How the warning of a title drawn before the fonts were read begins.
 const WAITING: &str = "the computer's fonts are still being read";
@@ -54,7 +65,8 @@ const WAITING: &str = "the computer's fonts are still being read";
 /// Whether a frame has a title that was drawn before the computer's fonts were read: it is to be
 /// drawn again once they are.
 pub fn waiting(notices: &[Notice]) -> bool {
-    notices.iter().any(|n| matches!(&n.kind, NoticeKind::Warning(w) if w.starts_with(WAITING)))
+    let of = |w: &str| w.strip_prefix(crate::captions::SAID).unwrap_or(w).starts_with(WAITING);
+    notices.iter().any(|n| matches!(&n.kind, NoticeKind::Warning(w) if of(w)))
 }
 
 /// How long the monitor (which draws the title again when they are) and an export wait for the
@@ -92,11 +104,17 @@ impl Faults {
         if let Some(s) = self.style {
             out.push(format!("font {font:?} has no {}; its {} is used", want.name(), s.name()));
         }
+        if let Some((want, used)) = self.line_style {
+            out.push(format!("font {font:?} has no {}; its {} is used", want.name(), used.name()));
+        }
         if let Some(why) = &self.unreadable {
             out.push(format!("font {font:?} could not be read ({why}); {used} is used"));
         }
         if self.characters {
             out.push("no font on this computer has some of this title's characters; boxes are drawn".into());
+        }
+        if self.cut {
+            out.push("a caption is too long to show whole; its end is left out".into());
         }
         if self.heavy {
             out.push(
@@ -122,7 +140,7 @@ pub fn visual_order(text: &str) -> String {
 /// lack is their empty box, not another font's glyph.
 pub fn render(style: &TitleStyle, w: u32, h: u32) -> Option<TitleImage> {
     draw(
-        &TitlePlan { style: style.clone(), look: TitleLook::default(), detail: 1, framed: false },
+        &TitlePlan { style: style.clone(), look: TitleLook::default(), detail: 1, framed: false, caption: None },
         fonts::bundled(),
         w,
         h,
@@ -163,7 +181,7 @@ fn done(mut image: TitleImage, waiting: bool) -> TitleImage {
 
 /// The fonts a title needs: the bundled ones when they have all of it, so that such a title
 /// never waits; else the computer's, and whether they are still being read.
-fn library_for(plan: &TitlePlan, wait: Duration) -> (Arc<Library>, bool) {
+pub(crate) fn library_for(plan: &TitlePlan, wait: Duration) -> (Arc<Library>, bool) {
     let own = fonts::bundled();
     let pick = own.pick(&plan.style.font, FaceStyle::REGULAR);
     let text = plan.style.text.chars();
@@ -178,34 +196,38 @@ fn library_for(plan: &TitlePlan, wait: Duration) -> (Arc<Library>, bool) {
 
 /// One line's ink: pixels from its left at the pen's origin (or the ink's, further left) and
 /// its ink's top.
-struct Ink<'a> {
-    w: i64,
-    h: i64,
+pub(crate) struct Ink<'a> {
+    pub w: i64,
+    pub h: i64,
+    /// Where they are from: the pen's origin, and the line's ascent above its baseline.
+    pub left: i64,
+    pub top: i64,
     /// Glyphs with where their origin goes.
     outlines: Vec<(&'a Outline, [f32; 6])>,
     pictures: Vec<(&'a Picture, [f32; 4])>,
     /// The pixels drawn on.
-    drawn: f64,
+    pub drawn: f64,
 }
 
 /// One glyph of a title, shared by every place it is at.
 #[derive(Clone)]
-enum Shape {
-    Outline(Arc<Outline>, f32),
+pub(crate) enum Shape {
+    /// Its unit in ems, and how far it leans to the right for its height.
+    Outline(Arc<Outline>, f32, f32),
     Picture(Arc<Picture>),
 }
 
 /// The shapes of every different glyph of a title: each is read and drawn once, and may cost its
 /// share of what they may cost together. An error says why the title's own font is no use.
-fn shapes_of(
-    lines: &[Option<Line>],
+pub(crate) fn shapes_of<'l>(
+    lines: impl Iterator<Item = &'l Line>,
     shaper: &mut Shaper,
     px: f32,
     text: [f32; 3],
-) -> Result<HashMap<(usize, u32), Option<Shape>>, &'static str> {
+) -> Result<HashMap<Key, Option<Shape>>, &'static str> {
     let mut shapes = HashMap::new();
     let mut fresh = Vec::new();
-    for g in lines.iter().flatten().flat_map(|l| &l.glyphs) {
+    for g in lines.flat_map(|l| &l.glyphs) {
         shapes.entry(key(g)).or_insert_with(|| {
             fresh.push(g);
             None
@@ -223,7 +245,10 @@ fn shapes_of(
             Err(why) => {
                 shaper.faults.heavy |= why == Missing::TooMuch;
                 match glyphs::outline(&g.font, g.id, most) {
-                    Ok(o) => Some(Shape::Outline(Arc::new(o), 1.0 / g.font.units_per_em())),
+                    Ok(o) => Some({
+                        let slant = if g.slanted { SLANT } else { 0.0 };
+                        Shape::Outline(Arc::new(o), 1.0 / g.font.units_per_em(), slant)
+                    }),
                     Err(Missing::Empty) => None,
                     Err(Missing::TooMuch) if shaper.is_main(&g.font) => return Err(TOO_MUCH),
                     Err(Missing::TooMuch) => {
@@ -238,33 +263,56 @@ fn shapes_of(
     Ok(shapes)
 }
 
-/// A glyph by its font (one in memory for the whole title) and number.
-fn key(g: &Glyph) -> (usize, u32) {
-    (Arc::as_ptr(&g.font) as usize, g.id.to_u32())
+/// A glyph by its font (one in memory for the whole title) and number, and whether it leans.
+type Key = (usize, u32, bool);
+
+pub(crate) fn key(g: &Glyph) -> Key {
+    (Arc::as_ptr(&g.font) as usize, g.id.to_u32(), g.slanted)
 }
 
 /// A line's glyphs as shapes, from which its ink at any size follows.
-struct Shapes {
-    ascent: f32,
-    glyphs: Vec<(Shape, f32, f32)>,
+pub(crate) struct Shapes {
+    pub ascent: f32,
+    pub glyphs: Vec<(Shape, f32, f32)>,
+}
+
+/// A line of a title that stands still.
+struct Row {
+    /// `None`: it is blank.
+    shapes: Option<Shapes>,
+    /// Its size, of the title's.
+    size: f64,
+}
+
+/// A title's lines.
+struct Rows {
+    rows: Vec<Row>,
+    /// How high the capitals are in ems, when the lines stand on their baselines (`None`: each is
+    /// centred on its ink, as the reference's).
+    capitals: Option<f64>,
 }
 
 impl Shapes {
-    fn of(line: &Line, ascent: f32, shapes: &HashMap<(usize, u32), Option<Shape>>) -> Shapes {
-        let at = |g: &Glyph| Some((shapes.get(&key(g))?.clone()?, g.x, g.y));
+    fn of(line: &Line, ascent: f32, shapes: &HashMap<Key, Option<Shape>>) -> Shapes {
+        let at = |g: &Glyph| Some((shapes.get(&key(g))?.clone()?, g.x as f32, g.y));
         Shapes { ascent, glyphs: line.glyphs.iter().filter_map(at).collect() }
     }
 
     /// What going through its glyphs costs at any size.
-    fn cost(&self) -> u64 {
+    pub(crate) fn cost(&self) -> u64 {
         let of = |s: &Shape| match s {
-            Shape::Outline(o, _) => o.work().0 as u64 * 32,
+            Shape::Outline(o, ..) => o.work().0 as u64 * 32,
             Shape::Picture(p) => p.px.len() as u64 * 2,
         };
         self.glyphs.iter().map(|g| of(&g.0)).sum()
     }
 
     fn ink(&self, px: f32) -> Option<Ink<'_>> {
+        self.ink_from(px, 0.0)
+    }
+
+    /// Its ink when the pen begins `from` pixels to the right of a whole one.
+    pub(crate) fn ink_from(&self, px: f32, from: f32) -> Option<Ink<'_>> {
         let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
         let mut grow = |c: [f32; 4]| {
             b = [b[0].min(c[0]), b[1].min(c[1]), b[2].max(c[2]), b[3].max(c[3])];
@@ -274,16 +322,16 @@ impl Shapes {
         let area = |c: [f32; 4]| f64::from(c[2] - c[0]) * f64::from(c[3] - c[1]);
         for (shape, x, y) in &self.glyphs {
             match shape {
-                Shape::Outline(o, unit) => {
+                Shape::Outline(o, unit, slant) => {
                     let k = px * unit;
-                    let m = [k, 0.0, x * px, 0.0, -k, base - y * px];
+                    let m = [k, k * slant, x * px + from, 0.0, -k, base - y * px];
                     let c = o.pixels(&m);
                     grow(c);
                     drawn += area(c) + o.work().1 * f64::from(k);
                     outlines.push((&**o, m));
                 }
                 Shape::Picture(p) => {
-                    let (left, top) = ((x + p.place[0]) * px, base - (y + p.place[1]) * px);
+                    let (left, top) = ((x + p.place[0]) * px + from, base - (y + p.place[1]) * px);
                     let r = [left, top, left + p.place[2] * px, top + p.place[3] * px];
                     grow([r[0].floor(), r[1].floor(), r[2].ceil(), r[3].ceil()]);
                     drawn += area(r) * 4.0;
@@ -306,42 +354,84 @@ impl Shapes {
         for (_, r) in &mut pictures {
             *r = [r[0] - x0, r[1] - y0, r[2] - x0, r[3] - y0];
         }
-        Some(Ink { w, h, outlines, pictures, drawn })
+        Some(Ink { w, h, left: x0 as i64, top: y0 as i64, outlines, pictures, drawn })
     }
 }
 
 /// Where everything goes at one size: whole pixels of the picture's scale.
-struct Layout<'a> {
-    lines: Vec<(i64, i64, Ink<'a>)>,
+pub(crate) struct Layout<'a> {
+    pub lines: Vec<(i64, i64, Ink<'a>)>,
     /// The box behind the lines: left, top, right, bottom and the corners' radius.
-    boxed: Option<[i64; 5]>,
-    border: i64,
-    shadow: Option<(i64, i64, f32)>,
+    pub boxed: Option<[i64; 5]>,
+    pub border: i64,
+    pub shadow: Option<(i64, i64, f32)>,
     /// The picture's place: left, top, right, bottom.
-    area: [i64; 4],
+    pub area: [i64; 4],
 }
 
-fn layout<'a>(plan: &TitlePlan, shapes: &'a [Option<Shapes>], w: u32, h: u32, scale: f64) -> Option<Layout<'a>> {
+/// A shadow's offset and softness in pixels, and how far round the letters it and the outline of
+/// `border` pixels reach.
+pub(crate) fn shadow_of(look: &TitleLook, border: i64, fh: f64, scale: f64) -> (Option<(i64, i64, f32)>, i64) {
+    let part = |percent: f64| fh * percent / 100.0;
+    let shadow = look.shadow.as_ref().map(|s: &Shadow| {
+        let off = |v: Option<f64>| v.map_or(SHADOW * scale, part).round() as i64;
+        (off(s.x), off(s.y), part(s.blur) as f32)
+    });
+    let reach = shadow.map_or(0, |(x, y, blur)| x.abs().max(y.abs()) + soft_reach(blur));
+    (shadow, border + reach + 2)
+}
+
+fn layout<'a>(plan: &TitlePlan, text: &'a Rows, w: u32, h: u32, scale: f64) -> Option<Layout<'a>> {
     let (style, look) = (&plan.style, &plan.look);
     let (fw, fh) = (f64::from(w) * scale, f64::from(h) * scale);
-    let px = (f64::from(h) * style.size / 100.0).round().max(1.0) * scale;
+    let mut px = (f64::from(h) * style.size / 100.0).round().max(1.0) * scale;
     let border = (style.stroke_width * fh / 180.0).trunc() as i64;
-    let n = shapes.len() as f64;
+    let part = |percent: f64| fh * percent / 100.0;
+    let around = look.boxed.as_ref().map_or(0.0, |b| part(b.padding) + border as f64);
+    let n = text.rows.len() as f64;
+    let (mut anchor, mut centre) = (fw * style.x / 100.0, fh * style.y / 100.0);
+    if let Some(c) = &plan.caption {
+        // Between the margins, smaller where that is not room enough; the box is part of it.
+        let half = (n - 1.0) * look.line_spacing / 200.0;
+        let edge = part(c.margin) + around;
+        px = px.min((fh - 2.0 * edge) / (2.0 * half + OVER + UNDER)).max(1.0);
+        centre = if c.top { edge + (half + OVER) * px } else { fh - edge - (half + UNDER) * px };
+        let side = fw * (1.0 - crate::captions::WIDE) / 2.0 + around;
+        anchor = match style.align {
+            Align::Left => side,
+            Align::Center => fw / 2.0,
+            Align::Right => fw - side,
+        };
+    }
+    let spacing = look.line_spacing / 100.0;
+    let mut top = centre - text.rows.iter().map(|r| r.size).sum::<f64>() * px * spacing / 2.0;
     let mut lines = Vec::new();
     // The lines' own room, whatever their letters: what a box is drawn round.
     let mut room: Option<[f64; 4]> = None;
-    for (row, line) in shapes.iter().enumerate() {
-        let Some(ink) = line.as_ref().and_then(|s| s.ink(px as f32)) else { continue };
-        let anchor = fw * style.x / 100.0;
+    for (row, line) in text.rows.iter().enumerate() {
+        let (px, before) = (px * line.size, top);
+        top += px * spacing;
+        let Some(shapes) = &line.shapes else { continue };
+        let Some(ink) = shapes.ink(px as f32) else { continue };
         let x = match style.align {
             Align::Left => anchor,
             Align::Center => anchor - ink.w as f64 / 2.0,
             Align::Right => anchor - ink.w as f64,
         };
-        let middle = fh * style.y / 100.0 + (row as f64 - (n - 1.0) / 2.0) * px * look.line_spacing / 100.0;
-        let y = middle - ink.h as f64 / 2.0;
-        let half = (px / 2.0).max(ink.h as f64 / 2.0);
-        let own = [x, middle - half, x + ink.w as f64, middle + half];
+        let (y, over, under) = match text.capitals {
+            Some(capitals) => {
+                let middle = (before + top) / 2.0;
+                let y = middle + (capitals / 2.0 - f64::from(shapes.ascent)) * px + ink.top as f64;
+                // (Its ink has a pixel to spare.)
+                (y, (middle - OVER * px).min(y), (middle + UNDER * px).max(y + ink.h as f64 - 1.0))
+            }
+            None => {
+                let middle = centre + (row as f64 - (n - 1.0) / 2.0) * px * look.line_spacing / 100.0;
+                let half = (px / 2.0).max(ink.h as f64 / 2.0);
+                (middle - ink.h as f64 / 2.0, middle - half, middle + half)
+            }
+        };
+        let own = [x, over, x + ink.w as f64, under];
         room = Some(match room {
             Some(r) => [r[0].min(own[0]), r[1].min(own[1]), r[2].max(own[2]), r[3].max(own[3])],
             None => own,
@@ -349,19 +439,13 @@ fn layout<'a>(plan: &TitlePlan, shapes: &'a [Option<Shapes>], w: u32, h: u32, sc
         lines.push((x.trunc() as i64, y.trunc() as i64, ink));
     }
     let room = room?;
-    let part = |percent: f64| fh * percent / 100.0;
     let boxed = look.boxed.as_ref().map(|b| {
-        let pad = part(b.padding) + border as f64;
+        let pad = around;
         let r = [room[0] - pad, room[1] - pad, room[2] + pad, room[3] + pad].map(|v| v.round() as i64);
         let most = (r[2] - r[0]).min(r[3] - r[1]) / 2;
         [r[0], r[1], r[2], r[3], (part(b.radius).round() as i64).min(most)]
     });
-    let shadow = look.shadow.as_ref().map(|s: &Shadow| {
-        let off = |v: Option<f64>| v.map_or(SHADOW * scale, part).round() as i64;
-        (off(s.x), off(s.y), part(s.blur) as f32)
-    });
-    let reach = shadow.map_or(0, |(x, y, blur)| x.abs().max(y.abs()) + soft_reach(blur));
-    let pad = border + reach + 2;
+    let (shadow, pad) = shadow_of(look, border, fh, scale);
     let mut area = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
     let boxes = lines.iter().map(|(x, y, i)| [x - pad, y - pad, x + i.w + pad, y + i.h + pad]);
     for b in boxes.chain(boxed.map(|b| [b[0] - 1, b[1] - 1, b[2] + 1, b[3] + 1])) {
@@ -377,28 +461,47 @@ fn layout<'a>(plan: &TitlePlan, shapes: &'a [Option<Shapes>], w: u32, h: u32, sc
 fn draw(plan: &TitlePlan, library: Arc<Library>, w: u32, h: u32) -> Result<Option<TitleImage>, &'static str> {
     let (style, look) = (&plan.style, &plan.look);
     let text: String = style.text.chars().take(MAX_CHARS).collect();
-    let lines: Vec<&str> = text.split('\n').take(MAX_LINES).map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
-    if lines.iter().all(|l| l.trim().is_empty()) {
+    if text.trim().is_empty() {
         return Ok(None);
     }
     let want = FaceStyle { weight: look.weight, italic: look.italic };
     let mut shaper = Shaper::new(library, &style.font, want, (look.letter_spacing / 100.0) as f32, &text);
-    let ascent = shaper.ascent();
-    let px = (f64::from(h) * style.size / 100.0 * f64::from(plan.detail.max(1))) as f32;
-    let lines: Vec<Option<Line>> = lines.iter().map(|l| (!l.trim().is_empty()).then(|| shaper.line(l))).collect();
-    let glyphs = shapes_of(&lines, &mut shaper, px, style.color.map(|c| f32::from(c) / 255.0))?;
-    let shapes: Vec<Option<Shapes>> =
-        lines.iter().map(|l| l.as_ref().map(|l| Shapes::of(l, ascent, &glyphs))).collect();
-    if shapes.iter().flatten().map(Shapes::cost).sum::<u64>() > REPEATED {
+    let capitals = (plan.caption.is_some() || !look.lines.is_empty()).then(|| f64::from(shaper.capitals()));
+    // Each with its size, and where its face's line starts above the baseline.
+    let mut shaped: Vec<(Option<Line>, f64, f32)> = Vec::new();
+    if let Some(c) = &plan.caption {
+        shaper.for_captions();
+        let lines = crate::captions::broken(plan, c, &text, &mut shaper, w, h);
+        shaped.extend(lines.into_iter().map(|l| (Some(l), 1.0, shaper.ascent())));
+    }
+    let lines = text.split('\n').take(if plan.caption.is_some() { 0 } else { MAX_LINES });
+    for (i, l) in lines.map(|l| l.strip_suffix('\r').unwrap_or(l)).enumerate() {
+        let own = look.lines.get(i).or(look.lines.last());
+        if let Some(own) = own {
+            shaper.face(FaceStyle { weight: own.weight, ..want });
+        }
+        let line = (!l.trim().is_empty()).then(|| shaper.line(l));
+        shaped.push((line, own.map_or(1.0, |o| o.size / 100.0), shaper.ascent()));
+    }
+    let largest = shaped.iter().map(|l| l.1).fold(0.0, f64::max);
+    let px = (f64::from(h) * style.size / 100.0 * largest * f64::from(plan.detail.max(1))) as f32;
+    let all = shaped.iter().filter_map(|l| l.0.as_ref());
+    let glyphs = shapes_of(all, &mut shaper, px, style.color.map(|c| f32::from(c) / 255.0))?;
+    let row = |(line, size, ascent): (Option<Line>, f64, f32)| Row {
+        shapes: line.map(|l| Shapes::of(&l, ascent, &glyphs)),
+        size,
+    };
+    let rows = Rows { rows: shaped.into_iter().map(row).collect(), capitals };
+    if rows.rows.iter().filter_map(|r| r.shapes.as_ref()).map(Shapes::cost).sum::<u64>() > REPEATED {
         return Err(TOO_MUCH);
     }
-    Ok(picture(plan, &shapes, shaper.faults, w, h))
+    Ok(picture(plan, &rows, shaper.faults, w, h))
 }
 
-fn picture(plan: &TitlePlan, shapes: &[Option<Shapes>], faults: Faults, w: u32, h: u32) -> Option<TitleImage> {
+fn picture(plan: &TitlePlan, text: &Rows, faults: Faults, w: u32, h: u32) -> Option<TitleImage> {
     let (style, look) = (&plan.style, &plan.look);
     let mut scale = f64::from(plan.detail.max(1));
-    let mut laid = layout(plan, shapes, w, h, scale)?;
+    let mut laid = layout(plan, text, w, h, scale)?;
     // Smaller until it fits (rounding can leave it a little over the first time).
     for _ in 0..8 {
         let (aw, ah) = ((laid.area[2] - laid.area[0]).max(1) as f64, (laid.area[3] - laid.area[1]).max(1) as f64);
@@ -409,7 +512,7 @@ fn picture(plan: &TitlePlan, shapes: &[Option<Shapes>], faults: Faults, w: u32, 
             break;
         }
         scale *= fit * 0.995;
-        laid = layout(plan, shapes, w, h, scale)?;
+        laid = layout(plan, text, w, h, scale)?;
     }
     let (aw, ah) = (laid.area[2] - laid.area[0], laid.area[3] - laid.area[1]);
     if aw <= 0 || ah <= 0 || aw > i64::from(MAX_SIDE) || ah > i64::from(MAX_SIDE) {
@@ -435,7 +538,7 @@ fn picture(plan: &TitlePlan, shapes: &[Option<Shapes>], faults: Faults, w: u32, 
 }
 
 /// The picture: the box, the shadow, the outline and the letters, over one another.
-fn paint(style: &TitleStyle, look: &TitleLook, laid: &Layout) -> Vec<u8> {
+pub(crate) fn paint(style: &TitleStyle, look: &TitleLook, laid: &Layout) -> Vec<u8> {
     let [x0, y0, x1, y1] = laid.area;
     let (bw, bh) = ((x1 - x0) as usize, (y1 - y0) as usize);
     let mut fill = vec![0f32; bw * bh];
@@ -777,6 +880,7 @@ mod tests {
                 look,
                 detail: 4,
                 framed: false,
+                caption: None,
             };
             let i = draw(&plan, fonts::bundled(), w, h).unwrap().unwrap();
             assert!(i.width <= MAX_SIDE && i.height <= MAX_SIDE, "{}x{}", i.width, i.height);
@@ -817,7 +921,24 @@ mod tests {
     }
 
     fn plan(text: &str, size: f64) -> TitlePlan {
-        TitlePlan { style: TitleStyle { size, ..style(text) }, look: TitleLook::default(), detail: 1, framed: false }
+        TitlePlan {
+            style: TitleStyle { size, ..style(text) },
+            look: TitleLook::default(),
+            detail: 1,
+            framed: false,
+            caption: None,
+        }
+    }
+
+    #[test]
+    fn what_could_not_be_drawn_as_asked_is_said() {
+        let said = |f: Faults| f.notes("Some Sans", FaceStyle::REGULAR).join("; ");
+        assert_eq!(said(Faults::default()), "");
+        assert!(said(Faults { heavy: true, ..Default::default() }).contains("too much work"));
+        assert!(said(Faults { characters: true, ..Default::default() }).contains("boxes are drawn"));
+        let bold = FaceStyle { weight: 700, italic: false };
+        let line = said(Faults { line_style: Some((bold, FaceStyle::REGULAR)), ..Default::default() });
+        assert!(line.contains("no Bold") && line.contains("Regular is used"), "{line}");
     }
 
     #[test]
@@ -838,7 +959,7 @@ mod tests {
         let text = "😀".repeat(400);
         let mut shaper = Shaper::new(fonts::testing(), "DM Sans", FaceStyle::REGULAR, 0.0, &text);
         let lines = [Some(shaper.line(&text))];
-        let made = shapes_of(&lines, &mut shaper, 1000.0, [1.0; 3]).unwrap();
+        let made = shapes_of(lines.iter().flatten(), &mut shaper, 1000.0, [1.0; 3]).unwrap();
         assert_eq!(made.len(), 1);
         let shapes = Shapes::of(lines[0].as_ref().unwrap(), 1.0, &made);
         assert_eq!(shapes.glyphs.len(), 400);
@@ -855,13 +976,20 @@ mod tests {
         // As a font can place them: 3000 of one letter at one place.
         let mut shaper = Shaper::new(fonts::bundled(), "DM Sans", FaceStyle::REGULAR, 0.0, "W");
         let mut lines = [Some(shaper.line("W"))];
-        let made = shapes_of(&lines, &mut shaper, 1000.0, [1.0; 3]).unwrap();
+        let made = shapes_of(lines.iter().flatten(), &mut shaper, 1000.0, [1.0; 3]).unwrap();
         let line = lines[0].take().unwrap();
         let one = Shapes::of(&line, 1.0, &made);
         let pile = Shapes { ascent: 1.0, glyphs: vec![one.glyphs[0].clone(); 3000] };
         let drawn = |s: f64| pile.ink(2000.0 * s as f32).unwrap().drawn;
         assert!(drawn(1.0) > DRAWN * 4.0);
-        let i = picture(&plan("W", 100.0), &[Some(pile)], Faults::default(), 3840, 2000).unwrap();
+        let i = picture(
+            &plan("W", 100.0),
+            &Rows { rows: vec![Row { shapes: Some(pile), size: 1.0 }], capitals: None },
+            Faults::default(),
+            3840,
+            2000,
+        )
+        .unwrap();
         let pile = Shapes { ascent: 1.0, glyphs: vec![one.glyphs[0].clone(); 3000] };
         assert!(i.scale < 0.6 && pile.ink(2000.0 * i.scale as f32).unwrap().drawn <= DRAWN * 1.01, "{}", i.scale);
         assert!(i.scale > 0.1, "no smaller than it has to be: {}", i.scale);

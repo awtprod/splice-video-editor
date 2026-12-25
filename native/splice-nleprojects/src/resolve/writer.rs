@@ -50,7 +50,7 @@ const CLIP_OFF: i64 = 0x2;
 const EPSILON: f64 = 1e-4;
 
 /// Project fields and what the writer does with them.
-pub const PROJECT_FIELDS: [(&str, &str); 33] = [
+pub const PROJECT_FIELDS: [(&str, &str); 34] = [
     ("name", "written"),
     ("clips", "written"),
     ("media", "written"),
@@ -65,6 +65,7 @@ pub const PROJECT_FIELDS: [(&str, &str); 33] = [
     ("height", "reported"),
     ("markers", "reported"),
     ("captions", "reported"),
+    ("captionStyle", "reported"),
     ("dropFrame", "reported"),
     ("marks", "reported"),
     ("duration", "derived"),
@@ -1603,6 +1604,9 @@ impl<'w, 's> Writer<'w, 's> {
                 format!("{name}: {} cue(s)", captions.len()),
             );
         }
+        if !same(project.get("captionStyle").unwrap_or(&Json::Null), base.get("captionStyle").unwrap_or(&Json::Null)) {
+            self.report.at(NOT_WRITTEN, "The look of the captions", name.to_string());
+        }
         let pair = |m: &Map<String, Json>| {
             (m.get("width").cloned().unwrap_or(Json::Null), m.get("height").cloned().unwrap_or(Json::Null))
         };
@@ -1765,7 +1769,8 @@ impl<'w, 's> Writer<'w, 's> {
             _ => "",
         };
         let title = if truthy(clip.get("title")) {
-            json::show(&clip["title"])
+            let title = json::show(&clip["title"]);
+            splice_model::edit::titles::roll_name(&title, clip.get("titleStyle")).unwrap_or(title)
         } else if truthy(media.get("name")) {
             json::show(&media["name"])
         } else {

@@ -49,7 +49,7 @@ const USAGE: &str = "usage:
   splice validate <project> [--sequence ID]
   splice probe <media>
   splice render-frame <project> <out.png|out.exr|out.rgba16f> --at <time> [--size WxH]
-  splice export <project> <out> [--codec NAME] [--container mov|mp4|mxf|mkv] [--range START:END] [--bitrate BPS] [--quality CRF] [--alpha] [--no-timecode] [--no-audio] [--audio-layout stereo|5.1|5.1-downmix|mono] [--loudness LUFS] [--ceiling DBTP|off] [--audio-bitrate BPS] [--hw-device PATH] [--ffmpeg PATH|off] [--color-space source|rec709|pq|hlg]
+  splice export <project> <out> [--codec NAME] [--container mov|mp4|mxf|mkv] [--range START:END] [--bitrate BPS] [--quality CRF] [--alpha] [--no-timecode] [--no-audio] [--audio-layout stereo|5.1|5.1-downmix|mono] [--loudness LUFS] [--ceiling DBTP|off] [--audio-bitrate BPS] [--hw-device PATH] [--ffmpeg PATH|off] [--color-space source|rec709|pq|hlg] [--burn-captions]
   splice convert <reference.splice.json> <out.json>
   splice plan <project> --at <time>
   splice codecs
@@ -82,7 +82,7 @@ struct Args {
     options: Vec<(String, Option<String>)>,
 }
 
-const FLAGS: &[&str] = &["--json", "--no-audio", "--alpha", "--no-timecode", "--cpu"];
+const FLAGS: &[&str] = &["--json", "--no-audio", "--alpha", "--no-timecode", "--cpu", "--burn-captions"];
 
 impl Args {
     fn parse(raw: &[String]) -> Result<Args, Fail> {
@@ -399,6 +399,23 @@ fn signal_rgba(
     Ok(px)
 }
 
+/// A picture, drawn again once the computer's fonts have been read when its titles were too
+/// `early` for them: one in a file does not change afterwards, as a monitor's does.
+fn in_its_fonts<T>(
+    mut draw: impl FnMut() -> Result<T, Fail>,
+    early: impl Fn(&T) -> bool,
+    wait: impl FnOnce() -> bool,
+) -> Result<T, Fail> {
+    let drawn = draw()?;
+    if !early(&drawn) {
+        return Ok(drawn);
+    }
+    if !wait() {
+        return Err(Fail(1, "This computer's fonts could not be read in time to draw the titles.".into()));
+    }
+    draw()
+}
+
 fn render_frame(args: &Args) -> Result<ExitCode, Fail> {
     let [_, path, out] = args.positional.as_slice() else { return Err(usage("render-frame <project> <out>")) };
     let imported = open(path, args)?;
@@ -415,15 +432,11 @@ fn render_frame(args: &Args) -> Result<ExitCode, Fail> {
     };
     let gpu = gpu()?;
     let mut engine = Engine::new(&gpu, engine_options(args)?);
-    let mut drawn = engine.render_frame(&gpu, seq, frame, w, h, Strictness::Monitor)?;
-    if splice_engine::title::waiting(&drawn.2.notices) {
-        // A picture in a file is not drawn again when the fonts have been read, as a monitor's is.
-        splice_engine::fonts::fonts()
-            .wait(splice_engine::title::EXPORT_WAIT)
-            .ok_or_else(|| Fail(1, "This computer's fonts could not be read in time to draw the titles.".into()))?;
-        drawn = engine.render_frame(&gpu, seq, frame, w, h, Strictness::Monitor)?;
-    }
-    let (tex, enc, report) = drawn;
+    let (tex, enc, report) = in_its_fonts(
+        || Ok(engine.render_frame(&gpu, seq, frame, w, h, Strictness::Monitor)?),
+        |drawn| splice_engine::title::waiting(&drawn.2.notices),
+        || splice_engine::fonts::fonts().wait(splice_engine::title::EXPORT_WAIT).is_some(),
+    )?;
     let out = Path::new(out);
     let ext = out.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
@@ -538,6 +551,7 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
     options.external = external(args, codec)?;
     options.picture_only = args.flag("no-audio");
     options.alpha = args.flag("alpha");
+    options.burn_captions = args.flag("burn-captions");
     options.timecode = !args.flag("no-timecode");
     if let Some(c) = args.get("color-space") {
         options.color_space = splice_engine::ColorSpace::parse(c)
@@ -820,5 +834,28 @@ fn main() -> ExitCode {
             eprintln!("splice: {msg}");
             ExitCode::from(code)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_too_early_for_the_fonts_waits_for_them_and_is_drawn_again() {
+        let read = std::cell::Cell::new(false);
+        let mut drawn = 0;
+        let mut draw = || {
+            drawn += 1;
+            Ok(read.get())
+        };
+        let made = in_its_fonts(&mut draw, |right| !right, || !read.replace(true));
+        assert!(matches!(made, Ok(true)), "in its own font");
+        // Nothing to wait for.
+        assert!(matches!(in_its_fonts(&mut draw, |right| !right, || unreachable!()), Ok(true)));
+        assert_eq!(drawn, 3);
+        // They are not read in time.
+        let late = in_its_fonts(|| Ok(()), |_| true, || false);
+        assert!(matches!(late, Err(Fail(1, why)) if why.contains("fonts could not be read in time")));
     }
 }

@@ -19,7 +19,7 @@ use super::sequence::refit_clip;
 use super::{Ids, commit, linked_clips};
 use crate::error::{Code, Result, fail};
 use crate::ids::{ClipId, LinkGroupId, MediaId};
-use crate::input_color::{Input, input_of};
+use crate::input_color::{Input, asks, input_of};
 use crate::schema::{Clip, Lane, Media, Project, Transition};
 use crate::time::{FrameRate, Time};
 use crate::valid::ValidProject;
@@ -293,13 +293,21 @@ impl Brought<'_> {
 }
 
 /// What to say when the project reads `here`, its own item, with another input colour or LUT
-/// than the copied clips' project did (`there`).
+/// than the copied clips' project did (`there`). Of two items left to the file, one that has not
+/// heard from it yet does not differ from the other.
 fn reads_otherwise(here: &Media, there: &Media) -> Option<String> {
     let (a, b) = (input_of([here]), input_of([there]));
-    let same = match (&a, &b) {
-        (Some(Input::Color(a)), Some(Input::Color(b))) => a.space == b.space,
-        _ => a == b,
+    let automatic = |i: &Option<Input>| match i {
+        Some(Input::Color(c)) => c.detected,
+        Some(Input::Lut(_)) => false,
+        None => true,
     };
+    let unheard = (asks(here) || asks(there)) && automatic(&a) && automatic(&b);
+    let same = unheard
+        || match (&a, &b) {
+            (Some(Input::Color(a)), Some(Input::Color(b))) => a.space == b.space,
+            _ => a == b,
+        };
     let name = |i: Option<Input>| i.map_or("Automatic".into(), |i| i.name());
     (!same)
         .then(|| format!("{} keeps the input colour it has in this project ({}), not {}.", here.name, name(a), name(b)))

@@ -3,6 +3,7 @@
 //! styles the family has; and which families a project names that are not here.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
@@ -10,6 +11,7 @@ use egui::{RichText, TextureHandle, Ui, vec2};
 use splice_engine::fonts::{self, FaceStyle, Library};
 use splice_engine::plan::{Align, TitleLook, TitlePlan, TitleStyle};
 use splice_model::Project;
+use splice_model::edit::caption_style::caption_style;
 use splice_model::edit::titles::{StyleOf, TITLE_FONTS, TitlePatch};
 use splice_model::schema::ClipKind;
 
@@ -23,6 +25,14 @@ const SAMPLE_W: f32 = 170.0;
 const SAMPLES: usize = 400;
 /// The letters of a family's name shown (a font can call itself anything).
 const NAME: usize = 40;
+
+/// What is said until the computer's fonts have been read.
+const READING: &str = "Reading this computer's fonts…";
+
+/// A menu's width: in a narrow panel no more than there is.
+fn width(ui: &Ui) -> f32 {
+    ui.available_width().clamp(60.0, 160.0)
+}
 
 /// A family and the interface's scale to draw it for.
 type Asked = (String, f32);
@@ -91,7 +101,7 @@ fn sample(family: &str, scale: f32) -> Option<egui::ColorImage> {
         stroke_color: [0; 3],
     };
     let look = TitleLook { shadow: None, ..Default::default() };
-    let plan = TitlePlan { style, look, detail: 1, framed: false };
+    let plan = TitlePlan { style, look, detail: 1, framed: false, caption: None };
     let i = splice_engine::title::render_plan(&plan, h, h, Duration::ZERO)?;
     if i.faults.unreadable.is_some() || i.faults.waiting {
         return None;
@@ -110,6 +120,28 @@ pub struct FontPicker {
 }
 
 impl FontPicker {
+    /// The computer's fonts, or until they are read the bundled ones.
+    fn library() -> Arc<Library> {
+        fonts::fonts().ready().unwrap_or_else(fonts::bundled)
+    }
+
+    /// Says in a list of styles that it is not all of them yet.
+    pub fn still_reading(ui: &mut Ui) {
+        if fonts::fonts().ready().is_none() {
+            ui.label(RichText::new(READING).small().color(theme::MUTED));
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+    }
+
+    /// The weights a family has.
+    pub fn weights(family: &str) -> Vec<u16> {
+        let library = FontPicker::library();
+        let own = library.family(family);
+        let mut all: Vec<u16> = own.map_or(&[][..], |f| &f.styles).iter().map(|s| s.weight).collect();
+        all.dedup();
+        all
+    }
+
     /// The rows that choose a title's family and style, and what is drawn instead of a family
     /// that is not here.
     pub fn rows(&mut self, ui: &mut Ui, style: StyleOf<'_>, patches: &mut Vec<TitlePatch>) {
@@ -120,7 +152,8 @@ impl FontPicker {
         let l = ui.label("Typeface");
         let r = egui::ComboBox::from_id_salt("title-font")
             .selected_text(short(family))
-            .width(160.0)
+            .width(width(ui))
+            .truncate()
             .height(360.0)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show_ui(ui, |ui| {
@@ -140,9 +173,12 @@ impl FontPicker {
             italic: style.choice("fontStyle") == "italic",
         };
         let here = library.as_deref().and_then(|l| l.family(family));
+        let bundled = fonts::bundled();
         let l = ui.label("Style");
-        let r = egui::ComboBox::from_id_salt("title-face").selected_text(want.name()).width(160.0).show_ui(ui, |ui| {
-            for s in here.map_or(&[][..], |f| &f.styles) {
+        let face = egui::ComboBox::from_id_salt("title-face").selected_text(want.name()).width(width(ui)).truncate();
+        let r = face.show_ui(ui, |ui| {
+            FontPicker::still_reading(ui);
+            for s in here.or(bundled.family(family)).map_or(&[][..], |f| &f.styles) {
                 if ui.selectable_label(*s == want, s.name()).clicked() && *s != want {
                     let more = vec![
                         ("fontWeight", s.weight.into()),
@@ -155,11 +191,11 @@ impl FontPicker {
         r.response.labelled_by(l.id);
         ui.end_row();
 
-        let bundled = TITLE_FONTS.contains(&family);
+        let own = TITLE_FONTS.contains(&family);
         let said = match (&library, here) {
-            (None, _) if !bundled => {
+            (None, _) if !own => {
                 ui.ctx().request_repaint_after(Duration::from_millis(100));
-                Some("Reading this computer's fonts…".to_string())
+                Some(READING.to_string())
             }
             (Some(_), None) => Some(format!(
                 "{} is not on this computer: the picture draws it in {}. The project keeps the name.",
@@ -203,7 +239,7 @@ impl FontPicker {
             })
             .collect();
         if library.is_none() {
-            ui.label(RichText::new("Reading this computer's fonts…").small().color(theme::MUTED));
+            ui.label(RichText::new(READING).small().color(theme::MUTED));
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         } else if found.is_empty() {
             ui.label(RichText::new("No typeface of that name is on this computer.").small().color(theme::MUTED));
@@ -251,11 +287,15 @@ fn short(name: &str) -> String {
     s
 }
 
-/// The typefaces a project's titles name (its nested sequences' too) that are not on this
-/// computer. `None`: it names some, and the computer's are still being read.
-pub fn missing(p: &Project) -> Option<BTreeSet<String>> {
+/// The typefaces a project's titles name (its nested sequences' too), and with `captions` its
+/// captions, that are not on this computer. `None`: it names some, and the computer's are still
+/// being read.
+pub fn missing(p: &Project, captions: bool) -> Option<BTreeSet<String>> {
     let mut named = BTreeSet::new();
     names(p, &mut named);
+    if captions && p.captions.iter().flatten().next().is_some() {
+        named.insert(StyleOf::map(&caption_style(p)).family().to_string());
+    }
     named.retain(|n| !TITLE_FONTS.contains(&n.as_str()));
     if !named.is_empty() {
         fonts::fonts().start();
@@ -274,9 +314,10 @@ fn names(p: &Project, out: &mut BTreeSet<String>) {
     }
 }
 
-/// Says in the export dialog which titles will not be drawn in their own typeface.
-pub(crate) fn export_warning(ui: &mut Ui, p: &Project) {
-    let Some(missing) = missing(p) else {
+/// Says in the export dialog which titles, and burned captions, will not be drawn in their own
+/// typeface.
+pub(crate) fn export_warning(ui: &mut Ui, p: &Project, captions: bool) {
+    let Some(missing) = missing(p, captions) else {
         ui.ctx().request_repaint_after(Duration::from_millis(100));
         ui.colored_label(
             theme::WARN,
@@ -293,7 +334,8 @@ pub(crate) fn export_warning(ui: &mut Ui, p: &Project) {
     ui.colored_label(
         theme::WARN,
         format!(
-            "Titles use typefaces that are not on this computer: {}{more}. They are drawn in {}.",
+            "Titles{} use typefaces that are not on this computer: {}{more}. They are drawn in {}.",
+            if captions { " or captions" } else { "" },
             shown.join(", "),
             TITLE_FONTS[0]
         ),

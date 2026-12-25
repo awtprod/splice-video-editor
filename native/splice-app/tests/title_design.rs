@@ -11,7 +11,7 @@ use std::path::Path;
 use common::gui::{gpu_app, harness, press, shoot, step_until, type_text};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Vec2, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable as _;
+use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use serde_json::{Map, Value, json};
 use splice_app::app::{SpliceApp, Tab};
 use splice_app::commands::{Command, KeyEdit, SelectMode};
@@ -307,6 +307,37 @@ fn the_title_on_top_is_the_one_picked() {
 }
 
 #[test]
+fn the_bundled_typefaces_have_their_styles_before_the_fonts_are_read() {
+    let _serial = serial();
+    let Some((mut h, id)) = titled("title-early-styles", "One\nTwo") else { return };
+    let slow = Fonts::stuck(vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("../splice-engine/tests/fonts")]);
+    use_fonts(slow.clone());
+    h.step();
+    click(&mut h, "Line styles");
+    let open = |h: &mut Harness<'_, SpliceApp>, label: &str| {
+        let menu = |n: &egui_kittest::Node<'_>| n.accesskit_node().role() == egui::accesskit::Role::ComboBox;
+        h.get_all_by_label(label).find(menu).expect("a menu").scroll_to_me();
+        for _ in 0..4 {
+            h.step();
+        }
+        h.get_all_by_label(label).find(menu).expect("a menu").click();
+        for _ in 0..3 {
+            h.step();
+        }
+        h.query_all_by_label("Reading this computer's fonts…").next().is_some()
+    };
+    assert!(open(&mut h, "Line 2"), "it says that these may not be all");
+    click(&mut h, "Bold");
+    assert_eq!(style(&h, &id)["lines"], json!([{}, {"weight": 700.0}]));
+    assert!(open(&mut h, "Style"));
+    click(&mut h, "Bold");
+    assert_eq!(style(&h, &id)["fontWeight"], json!(700));
+    slow.read_now();
+    h.step();
+    assert!(!open(&mut h, "Style"), "nothing to say any more");
+}
+
+#[test]
 fn a_paused_monitor_draws_a_title_again_once_the_fonts_are_read() {
     let _serial = serial();
     let Some((mut h, id)) = titled("title-late-fonts", "Hello") else { return };
@@ -318,14 +349,32 @@ fn a_paused_monitor_draws_a_title_again_once_the_fonts_are_read() {
     settle(&mut h);
     let waiting = |a: &SpliceApp| splice_engine::title::waiting(a.program.renderer.notices());
     assert!(waiting(h.state()), "drawn in DM Sans meanwhile, and said");
-    // The export dialog does not know yet either, and says that.
+    // Nobody has to touch the window for it to look again: it asks for its next frame itself.
+    let asks = |h: &Harness<'_, SpliceApp>| h.output().viewport_output.values().map(|v| v.repaint_delay).min().unwrap();
+    // (Once nothing moves in it any more.)
+    let idle = |h: &mut Harness<'_, SpliceApp>| {
+        (0..200).map(|_| (h.step(), asks(h)).1).find(|d| *d > std::time::Duration::from_millis(20)).unwrap_or_default()
+    };
+    let soon = std::time::Duration::from_millis(100);
+    // (The inspector, which waits for them too, has nothing to show.)
+    h.state_mut().run(Command::Select(Vec::new(), SelectMode::Replace)).unwrap();
+    assert!((1..=soon.as_millis()).contains(&idle(&mut h).as_millis()), "{:?}", asks(&h));
+    // The export dialog does not know yet either, and says that, wherever the playhead is.
+    let now = h.state().doc.editor.time;
+    h.state_mut().run(Command::NewTitle { at: Time::from_secs(20) }).unwrap();
+    h.state_mut().run(Command::Seek(Time::from_secs(10))).unwrap();
+    h.state_mut().run(Command::Select(Vec::new(), SelectMode::Replace)).unwrap();
+    settle(&mut h);
+    assert!(idle(&mut h) > soon, "nothing on the monitor waits: {:?}", asks(&h));
     open_export(&mut h);
     h.step();
     h.step();
     assert!(h.query_all_by_label_contains("An export waits for them").next().is_some(), "in the export dialog");
     assert!(h.query_all_by_label_contains("not on this computer").next().is_none());
+    assert!((1..=soon.as_millis()).contains(&idle(&mut h).as_millis()), "{:?}", asks(&h));
     h.state_mut().dialog = None;
-    h.step();
+    h.state_mut().run(Command::Seek(now)).unwrap();
+    settle(&mut h);
     let before = h.state().title_corners(&id).unwrap();
     let (time, edits) = (h.state().doc.editor.time, depth(&h));
     slow.read_now();
@@ -334,6 +383,7 @@ fn a_paused_monitor_draws_a_title_again_once_the_fonts_are_read() {
     let after = h.state().title_corners(&id).unwrap();
     assert!((after[1] - after[0]).length() != (before[1] - before[0]).length(), "another typeface, another width");
     assert_eq!((h.state().doc.editor.time, depth(&h)), (time, edits), "nobody touched anything");
+    assert!(idle(&mut h) > soon, "it rests again: {:?}", asks(&h));
     open_export(&mut h);
     h.step();
     h.step();

@@ -161,3 +161,15 @@ fn nested_sequences_end_to_end_do_not_cross_with_each_other() {
         assert_eq!(report.iter().any(|l| l.contains("its sound fades out")), goes_out, "{report:#?}");
     }
 }
+
+#[test]
+fn the_look_of_the_captions_is_named_only_where_there_is_one() {
+    let mut p = cases(FPS, &media()).remove(0).project;
+    let said = |p: &Value| turned_over(p).1.iter().filter(|l| l.contains("How the captions look")).count();
+    p["captionStyle"] = json!({"fontSize": 6});
+    assert_eq!(said(&p), 0, "there are no captions");
+    p["captions"] = json!([{"id": "a", "text": "One", "start": 0, "duration": 1}]);
+    assert_eq!(said(&p), 1);
+    p.as_object_mut().unwrap().remove("captionStyle");
+    assert_eq!(said(&p), 0);
+}
