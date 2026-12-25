@@ -383,13 +383,20 @@ fn a_job_ends_when_its_clip_shows_something_else() {
     let m = MASK.of(&c).unwrap();
     assert_eq!(m.x, on(along(0.0)).x.map(|x| x + 1.0));
     assert!(m.track.is_some());
-    // Another document: nothing of it.
-    h.state_mut().run(Command::Track(TrackEdit::Start(clip.clone(), MASK, Way::Forward))).unwrap_or_else(|e| {
-        assert!(e.contains("Move the playhead"), "{e}");
-    });
-    h.state_mut().run(Command::NewProject { name: "Next".into(), width: 640, height: 360, rate: rate() }).unwrap();
-    h.step();
+    // Another document, even one that has the same clip of the same file: nothing of it.
+    let saved = dir.join("same.splice");
+    h.state_mut().run(Command::SaveAs(saved.clone())).unwrap();
+    common::settle(h.state_mut());
+    let track = MASK.of(&clip_of(&h, &clip)).unwrap().track.clone();
+    h.state_mut().run(Command::Action(Action::Nudge1Back)).unwrap();
+    start(&mut h);
+    h.state_mut().run(Command::Open(saved)).unwrap();
     assert!(!h.state().tracking_now());
+    for _ in 0..20 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(MASK.of(&clip_of(&h, &clip)).unwrap().track, track);
 }
 
 #[test]

@@ -1023,6 +1023,26 @@ mod tests {
         assert_eq!(stop, Some((10, Lost::Covered)));
     }
 
+    /// Half of it is covered from one frame to the next: the points there are not believed, one by
+    /// one, before anything is asked of them all; the others are.
+    #[test]
+    fn a_covered_point_is_not_believed() {
+        let scene = Scene { cover: Some(|t| if t < 1.0 { 0.0 } else { 200.0 }), ..Default::default() };
+        let (first, next) = (scene.at(0), scene.at(1));
+        let t = Tracker::new(&first, 1.0, Box::new(Circle([200.0, 130.0], 55.0))).unwrap();
+        let area = [100.0, 30.0, 300.0, 230.0];
+        let (_, seen, _) = t.guess(&Pyramid::of(&first, area), &Pyramid::of(&next, area), [0.0; 2]).unwrap();
+        let side = |covered: bool| {
+            let there = |x: f64| if covered { x < 190.0 } else { x > 210.0 };
+            let of: Vec<bool> =
+                t.points.iter().zip(&seen).filter(|(p, _)| there(p.home[0])).map(|(_, s)| s.is_some()).collect();
+            (of.iter().filter(|b| **b).count(), of.len())
+        };
+        println!("covered {:?}, free {:?}", side(true), side(false));
+        let ((wrong, covered), (right, free)) = (side(true), side(false));
+        assert!(covered > 15 && free > 15 && wrong == 0 && right == free, "{wrong} of {covered}, {right} of {free}");
+    }
+
     #[test]
     fn there_must_be_something_to_hold_on_to() {
         let begin = |f: &dyn Fn(usize, usize) -> f64| {
