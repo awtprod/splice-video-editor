@@ -832,8 +832,13 @@ fn a_damaged_group_is_decoded_once() {
             let g = ra.play(at(0), direction, 1);
             for n in (0..300).map(at) {
                 let got = ra.wait_due(g, n, direction, WAIT).unwrap_or_else(|| panic!("{name}: nothing for {n}"));
-                let shown = (got.number(), got.picture().is_some());
-                assert_eq!(shown, (n, there[n as usize]), "{name}, {direction:?}");
+                // (Around a damaged keyframe one can come out after later ones: a seek has passed it
+                // then, and backwards, with the whole group there, it is found.)
+                let (number, picture) = (got.number(), got.picture());
+                let right = |f: &VideoFrame| tm::read_index(|x, y| f.sample(0, x, y) as f64) == n;
+                let found = direction == Direction::Reverse && picture.as_ref().is_some_and(right);
+                let shown = (number, picture.is_some());
+                assert_eq!(shown, (n, there[n as usize] || found), "{name}, {direction:?}");
             }
             let stats = ra.stats();
             assert!(stats.decoded <= 300 && stats.seeks <= 3, "{name}, {direction:?}, {lost} lost: {stats:?}");
