@@ -280,12 +280,14 @@ impl Read {
         self.slots[1].is_none()
     }
 
-    /// Code values to the signal: (offsets, scales) for brightness or R'G'B', colours, alpha.
+    /// Code values to the signal: offsets and scales of brightness, colours and alpha, or of red,
+    /// blue, alpha and green (whose depths can differ).
     fn numbers(&self, frame: &GpuFrame) -> Params {
-        let depth = |i: usize| self.slots[i].map_or(8, |s| s.depth);
-        let (l, c, a) = (depth(0), depth(if self.rgb { 0 } else { 1 }), depth(3));
-        let ((lo, ls), (co, cs)) = (codes(frame.color.range, false, l), codes(frame.color.range, !self.rgb, c));
-        Params { a: [lo, ls, co, cs], b: [1.0 / ((1u64 << a) - 1) as f32, 0.0, 0.0, 0.0], ..NONE }
+        let of = |i: usize, colour| codes(frame.color.range, colour, self.slots[i].map_or(8, |s| s.depth));
+        let ((lo, ls), (co, cs)) = (of(0, false), of(if self.rgb { 2 } else { 1 }, !self.rgb));
+        let (go, gs) = of(1, false);
+        let alpha = 1.0 / ((1u64 << self.slots[3].map_or(8, |s| s.depth)) - 1) as f32;
+        Params { a: [lo, ls, co, cs], b: [alpha, go, gs, 0.0], ..NONE }
     }
 }
 
@@ -1097,7 +1099,7 @@ fn readers(r: &Read) -> String {
     }
     if r.rgb {
         s.push_str(
-            r#"fn rgb(q: vec2<i32>) -> vec3<f32> { return (vec3<f32>(c0(q), c1(q), c2(q)) - vec3<f32>(p.a.x)) * p.a.y; }
+            r#"fn rgb(q: vec2<i32>) -> vec3<f32> { return (vec3<f32>(c0(q), c1(q), c2(q)) - vec3<f32>(p.a.x, p.b.y, p.a.z)) * vec3<f32>(p.a.y, p.b.z, p.a.w); }
 fn luma(q: vec2<i32>) -> f32 { return dot(rgb(q), vec3<f32>(0.2126, 0.7152, 0.0722)); }
 fn chroma(q: vec2<i32>) -> vec2<f32> { let v = rgb(q); let y = dot(v, vec3<f32>(0.2126, 0.7152, 0.0722)); return vec2<f32>((v.b - y) / 1.8556, (v.r - y) / 1.5748); }
 "#,

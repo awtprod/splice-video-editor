@@ -55,8 +55,8 @@ struct Reader<'a> {
     rgb: bool,
     gray: bool,
     sub: (u32, u32),
-    luma: (f32, f32),
-    chroma: (f32, f32),
+    /// Each component's offset and scale.
+    codes: [(f32, f32); 3],
 }
 
 impl Reader<'_> {
@@ -65,27 +65,28 @@ impl Reader<'_> {
         let gbr = l.family == Family::Yuv && frame.color.matrix == Matrix::Rgb;
         let rgb = gbr || l.family == Family::Rgb;
         let gray = l.family == Family::Gray;
+        let order = if gbr { [2, 0, 1] } else { [0, 1, 2] };
         let depth = |i: usize| l.components.get(i).map_or(8, |c| c.depth);
         Reader {
             frame,
-            order: if gbr { [2, 0, 1] } else { [0, 1, 2] },
+            order,
             rgb,
             gray,
             sub: if rgb || gray { (0, 0) } else { (l.log2_chroma_w.into(), l.log2_chroma_h.into()) },
-            luma: codes(frame.color.range, false, depth(0)),
-            chroma: codes(frame.color.range, !rgb, depth(1)),
+            codes: [0, 1, 2].map(|i| codes(frame.color.range, i > 0 && !rgb, depth(order[i]))),
         }
     }
 
-    fn code(&self, i: usize, x: u32, y: u32, (offset, scale): (f32, f32)) -> f32 {
+    fn code(&self, i: usize, x: u32, y: u32) -> f32 {
+        let (offset, scale) = self.codes[i];
         (self.frame.sample(self.order[i], x, y) as f32 - offset) * scale
     }
 
     fn luma(&self, x: u32, y: u32) -> f32 {
         if !self.rgb {
-            return self.code(0, x, y, self.luma);
+            return self.code(0, x, y);
         }
-        let [r, g, b] = [0, 1, 2].map(|i| self.code(i, x, y, self.luma));
+        let [r, g, b] = [0, 1, 2].map(|i| self.code(i, x, y));
         0.2126 * r + 0.7152 * g + 0.0722 * b
     }
 
@@ -93,9 +94,9 @@ impl Reader<'_> {
         // (`sample` asks for a place in the picture.)
         let (x, y) = (x << self.sub.0, y << self.sub.1);
         if !self.rgb {
-            return self.code(1 + which, x, y, self.chroma);
+            return self.code(1 + which, x, y);
         }
-        let c = self.code(if which == 0 { 2 } else { 0 }, x, y, self.luma);
+        let c = self.code(if which == 0 { 2 } else { 0 }, x, y);
         (c - self.luma(x, y)) / if which == 0 { 1.8556 } else { 1.5748 }
     }
 }
