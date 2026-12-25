@@ -797,6 +797,9 @@ fn make_event(
     if !keyed.is_empty() {
         report.note(format!("{label}: its grade keyframes ({}) are not carried.", keyed.join(", ")));
     }
+    if let Some(note) = clip.get("color").and_then(splice_model::secondary::not_carried) {
+        report.note(format!("{label}: {note}"));
+    }
     if grade.get("bypass").is_some_and(truthy) {
         report.note(format!(
             "{label}: its grade is bypassed in Splice; receiving apps get the ungraded clip and none of its grade."

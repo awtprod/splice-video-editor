@@ -209,6 +209,11 @@ pub enum Command {
     Turnover(Box<crate::interchange::AafSettings>),
     /// A clip's whole grade (`None`: no grade).
     SetColour(ClipId, Option<Box<splice_model::schema::ClipColor>>),
+    /// A clip's colour with its keyframes (one edit: a change of its secondary corrections).
+    SetGrade(ClipId, Box<crate::grade::GradeCopy>),
+    /// The secondary corrections' eyedropper: the colour at fractions of the frame, for the
+    /// ranges of one of the clip's corrections.
+    PickSecondary(ClipId, u8, crate::secondary_monitor::Pick, [f32; 2]),
     /// A clip's effects and keyframes (one edit: the effect controls, a dragged mask handle).
     SetFx(ClipId, Box<crate::effects::ClipFx>),
     /// The eyedropper's click, at fractions of the frame: the clip's key colour.
@@ -741,9 +746,16 @@ impl SpliceApp {
             Command::SetColour(id, colour) => {
                 let colour = colour.map(|c| *c);
                 self.edit(|p, c, _| {
-                    crate::grade::edit_clip(p, &id, c, |clip| clip.color = crate::grade::tidy(colour))
+                    crate::grade::edit_clip(p, &id, c, |clip| {
+                        clip.color = crate::grade::tidy(colour);
+                        splice_model::secondary::prune(clip);
+                    })
                 })?;
             }
+            Command::SetGrade(id, g) => {
+                self.edit(|p, c, _| crate::grade::edit_clip(p, &id, c, |clip| crate::grade::paste_grade(clip, &g)))?;
+            }
+            Command::PickSecondary(id, correction, pick, at) => self.pick_secondary(&id, correction, pick, at)?,
             Command::Key { clip, prop, edit } => self.key_edit(&clip, prop, edit)?,
             Command::SetFx(id, fx) => {
                 self.edit(|p, c, _| crate::grade::edit_clip(p, &id, c, |clip| fx.apply(clip)))?;
@@ -774,6 +786,8 @@ impl SpliceApp {
                     }
                     splice_model::edit::commit(p, next, c)
                 })?;
+                // (Another correction may have the number of the one in hand.)
+                self.secondaries.let_go();
             }
             Command::LoadLut(id, path) => {
                 let lut = crate::grade::shared(crate::grade::read_cube(&path)?);
@@ -846,6 +860,12 @@ impl SpliceApp {
         if (p.group == grade::Group::Sound) != (clip.kind == ClipKind::Audio) && p.group != grade::Group::Grade {
             return Err(format!("This clip has no {}.", p.label.to_lowercase()));
         }
+        if p.group == grade::Group::Secondary
+            && !splice_model::secondary::parse_key(prop)
+                .is_some_and(|(id, _)| splice_model::secondary::find(&clip, id).is_some())
+        {
+            return Err("That correction is gone.".into());
+        }
         let frame = self.doc.project().frame_rate.frame();
         let local = self.clip_local(&clip);
         let inside = self.doc.editor.time >= clip.start && self.doc.editor.time < clip.start + clip.duration;
@@ -859,12 +879,23 @@ impl SpliceApp {
             grade::edit_clip(pr, id, c, |clip| match &edit {
                 KeyEdit::Value(v) => grade::set_value(clip, p, local, *v, frame),
                 KeyEdit::Add => {
-                    let v = grade::value_at(clip, p, local);
-                    grade::set_key(clip, p, local, v, frame);
+                    for p in grade::together(p) {
+                        let v = grade::value_at(clip, p, local);
+                        grade::set_key(clip, p, local, v, frame);
+                    }
                 }
-                KeyEdit::Remove => missing = !grade::remove_key(clip, p, local, frame),
-                KeyEdit::Animate(on) => grade::set_animated(clip, p, *on, local, frame),
-                KeyEdit::Easing(e) => missing = !grade::set_easing(clip, p, local, frame, e.as_deref()),
+                KeyEdit::Remove => {
+                    let gone = grade::together(p).into_iter().filter(|p| grade::remove_key(clip, p, local, frame));
+                    missing = gone.count() == 0;
+                }
+                KeyEdit::Animate(on) => {
+                    grade::together(p).into_iter().for_each(|p| grade::set_animated(clip, p, *on, local, frame));
+                }
+                KeyEdit::Easing(e) => {
+                    let e = e.as_deref();
+                    let set = grade::together(p).into_iter().filter(|p| grade::set_easing(clip, p, local, frame, e));
+                    missing = set.count() == 0;
+                }
             })
         })?;
         if missing {
@@ -1099,6 +1130,8 @@ impl SpliceApp {
                 let ids = p.clips.iter().map(|c| c.id.clone()).collect();
                 self.select(ids, SelectMode::Replace);
             }
+            // (Escape puts an eyedropper away before anything else.)
+            Action::Deselect if self.secondary_picking().is_some() => self.secondaries.picking = None,
             Action::Deselect => self.select(Vec::new(), SelectMode::Replace),
             Action::Delete | Action::RippleDelete if self.joins.selected.is_some() => {
                 let id = self.joins.selected.clone().expect("checked");

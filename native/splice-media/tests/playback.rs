@@ -457,7 +457,7 @@ fn a_late_frame_is_stood_in_for_by_the_newest_one_before_it() {
     let Some(file) = long_gop(&dir, "d.mp4", 50) else { return };
     let ra = readahead(&file, &FrameCache::new(1 << 20), 4);
     let g = ra.play(3, Direction::Forward, 1);
-    let due = |n: u64, wait: Duration| ra.wait_due(g, n, Direction::Forward, wait).map(|f| f.frame_number);
+    let due = |n: u64, wait: Duration| ra.wait_due(g, n, Direction::Forward, wait).map(|f| f.number());
     assert_eq!(due(3, WAIT), Some(3));
     // Further than the queue holds: it moves on and the frame itself comes.
     assert_eq!(due(20, WAIT), Some(20));
@@ -685,13 +685,158 @@ fn a_frame_waited_for_comes_past_a_queue_that_is_over_its_limit() {
             std::thread::sleep(Duration::from_millis(2));
         }
         ra.set_limit(limit * one, false);
-        exact(&ra.wait_due(g, due, direction, waits).expect("it comes"), due, "the one due");
+        let got = ra.wait_due(g, due, direction, waits).and_then(splice_media::Decoded::picture);
+        exact(&got.expect("it comes"), due, "the one due");
         // One that will not come in time: the newest of those passed over, not nothing.
         let far = if direction == Direction::Forward { 74 } else { 0 };
-        let late = ra.wait_due(g, far, direction, Duration::from_millis(1)).map(|f| f.frame_number);
+        let late = ra.wait_due(g, far, direction, Duration::from_millis(1)).map(|f| f.number());
         let after = |n: u64| if direction == Direction::Forward { n > due } else { n < due };
         assert!(late.is_none_or(after), "{late:?} after {due}");
     }
     drop(ra);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// H.264 of 200 frames with the index at the front and the bytes of frames `from..to` zeroed.
+fn damaged(dir: &Path, name: &str, from: usize, to: usize) -> Option<PathBuf> {
+    let plain = long_gop(dir, &format!("plain-{name}"), 200)?;
+    let file = dir.join(name);
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    tm::ffmpeg(&["-i", &s(&plain), "-c", "copy", "-movflags", "+faststart", &s(&file)]);
+    let probe = std::process::Command::new(tm::ffprobe_program())
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pos,size", "-of", "csv=p=0"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    // (In the order they are decoded, which differs from the numbers by a few.)
+    let packets: Vec<(usize, usize)> = String::from_utf8_lossy(&probe.stdout)
+        .lines()
+        .filter_map(|l| l.trim().split_once(',').map(|(n, at)| (at.parse().unwrap(), n.parse().unwrap())))
+        .collect();
+    assert_eq!(packets.len(), 200);
+    let mut bytes = std::fs::read(&file).unwrap();
+    for (at, n) in &packets[from..to] {
+        bytes[*at..at + n].fill(0);
+    }
+    std::fs::write(&file, bytes).unwrap();
+    Some(file)
+}
+
+/// A picture that cannot be decoded is said to be lost at its place, whichever way it plays, and
+/// the worker waits there for whoever comes instead of trying all the rest of a damaged stretch.
+#[test]
+fn a_picture_that_cannot_be_decoded_is_told_at_its_place() {
+    let dir = tm::scratch("ra-lost");
+    let Some(file) = damaged(&dir, "d.mp4", 50, 175) else { return };
+    let mut alone = VideoDecoder::open(&file, &VideoOptions::default()).unwrap();
+    let there: Vec<bool> = (0..200).map(|n| alone.seek_frame(n).is_ok()).collect();
+    let lost = there.iter().filter(|t| !**t).count();
+    assert!((120..=130).contains(&lost), "{lost}");
+    for (from, direction, step) in [
+        (45, Direction::Forward, 1),
+        (100, Direction::Forward, 1),
+        (44, Direction::Forward, 3),
+        (185, Direction::Reverse, 1),
+    ] {
+        let ra = readahead(&file, &FrameCache::new(64 << 20), 4);
+        let g = ra.play(from, direction, step);
+        let mut n = from;
+        while n < 200 {
+            let got = ra.wait_due(g, n, direction, WAIT).unwrap_or_else(|| panic!("nothing for {n}"));
+            assert_eq!((got.number(), got.picture().is_some()), (n, there[n as usize]), "{direction:?} by {step}");
+            let tried = ra.stats();
+            // (A try is a seek here: up to two for each, and it is at most its queue ahead.)
+            let come = n.abs_diff(from) / step + 1;
+            assert!(tried.seeks <= 2 * (come + 5), "{n}: {tried:?}");
+            let next = if direction == Direction::Forward { Some(n + step) } else { n.checked_sub(step) };
+            match next {
+                Some(next) if n.abs_diff(from) < 150 => n = next,
+                _ => break,
+            }
+        }
+        // Who asks for pictures only is not kept waiting, and gets the good ones.
+        let first = (0..200).find(|&n| !there[n]).unwrap() as u64;
+        let g = ra.play(first - 1, Direction::Forward, 1);
+        exact(&ra.wait(g, first - 1, WAIT).unwrap(), first - 1, "before it");
+        let t = std::time::Instant::now();
+        assert!(ra.wait(g, first, WAIT).is_none());
+        assert!(t.elapsed() < WAIT / 2, "waited for a picture that never comes");
+        let g = ra.play(first - 1, Direction::Forward, 1);
+        while ra.queued() < 4 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(ra.take_due(g, first + 1, Direction::Forward).0.map(|f| f.frame_number), Some(first - 1));
+        assert!(ra.failing().is_some());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What the decoder found out for a request that was replaced meanwhile is still known: on a disk
+/// that takes long to fail nobody waits for the answer.
+#[test]
+fn a_failure_is_known_though_nobody_waits_for_it_any_more() {
+    let dir = tm::scratch("ra-obsolete");
+    let Some(file) = damaged(&dir, "d.mp4", 50, 175) else { return };
+    let d = VideoDecoder::open(&file, &VideoOptions::default()).unwrap();
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let gated = Gated { d, gate: std::sync::Mutex::new(Some((entered_tx, release_rx))), after: 0 };
+    let ra = ReadAhead::new(gated, SourceId::for_path(&file).unwrap(), FrameCache::new(1 << 20), 2).unwrap();
+    ra.play(100, Direction::Forward, 1);
+    entered.recv_timeout(WAIT).unwrap();
+    ra.pause();
+    release.send(()).unwrap();
+    let t = std::time::Instant::now();
+    while ra.failing().is_none() {
+        assert!(t.elapsed() < WAIT, "nobody is told");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    drop(ra);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Among good pictures one that failed is known from the decoder's own word: the group of pictures
+/// is not decoded once more to make sure.
+#[test]
+fn one_damaged_picture_costs_no_second_look() {
+    let dir = tm::scratch("ra-one");
+    let Some(file) = damaged(&dir, "o.mp4", 60, 61) else { return };
+    let ra = readahead(&file, &FrameCache::new(64 << 20), 4);
+    let g = ra.play(30, Direction::Forward, 1);
+    let mut lost = Vec::new();
+    for n in 30..75 {
+        match ra.wait_due(g, n, Direction::Forward, WAIT).expect("one or the other") {
+            splice_media::Decoded::Picture(f) => exact(&f, n, "a good one"),
+            splice_media::Decoded::Lost(n, _) => lost.push(n),
+        }
+    }
+    assert_eq!(lost.len(), 1, "{lost:?}");
+    assert_eq!(ra.stats().seeks, 1, "{:?}", ra.stats());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A seek to a damaged picture gives up where going further back cannot help: it does not decode
+/// the whole film before it.
+#[test]
+fn a_seek_to_a_damaged_picture_does_not_go_back_to_the_beginning() {
+    let dir = tm::scratch("seek-lost");
+    // One within a group of pictures, and a keyframe.
+    for (i, at) in [160, 175].into_iter().enumerate() {
+        let Some(file) = damaged(&dir, &format!("{i}.mp4"), at, at + 1) else { return };
+        let mut d = VideoDecoder::open(&file, &VideoOptions::default()).unwrap();
+        let mut lost = 0;
+        for n in 150..200 {
+            match d.seek_frame(n) {
+                // (Those after it in its group are made from it and may look like it.)
+                Ok(f) => assert_eq!(f.frame_number, n),
+                Err(e) => {
+                    assert!(matches!(e, splice_media::Error::SeekFailed(_)), "{e}");
+                    assert!(d.last_seek.frames_decoded <= 4 * 25, "{n}: {:?}", d.last_seek);
+                    lost += 1;
+                }
+            }
+        }
+        assert_eq!(lost, 1);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

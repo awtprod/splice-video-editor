@@ -478,7 +478,11 @@ impl SpliceApp {
             self.input_row(ui, &m);
         });
         ui.label(
-            RichText::new("Order: input colour or LUT, basic, wheels, curves, look LUT.").small().color(theme::MUTED),
+            RichText::new(
+                "Order: input colour or LUT, basic, wheels, curves, secondaries from the top down, look LUT.",
+            )
+            .small()
+            .color(theme::MUTED),
         );
     }
 

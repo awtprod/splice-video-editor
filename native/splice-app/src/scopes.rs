@@ -122,6 +122,12 @@ impl SpliceApp {
                 ui.label(RichText::new(note).small().color(theme::WARN));
             }
         });
+        if self.selection_shown().is_some() {
+            let note = RichText::new("Selection view").color(theme::ACCENT);
+            ui.label(note).on_hover_text(
+                "The scopes measure the monitor, and that shows what a correction selects, with the rest grey",
+            );
+        }
         if let Some((d, seen)) = self.program.renderer.scopes()
             && seen != self.scopes.seen
         {

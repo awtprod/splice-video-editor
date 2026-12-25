@@ -15,7 +15,7 @@ A realistic way to use it today: **try it on a copy of a project, cut in it, and
 - **Dialogue and mix** (the controls came after 0.2.0-alpha.1). Fades, boost, de-noise, gate, EQ and compressor on clips and tracks, volume and pan automation, a loudness meter. Playback and export share the same processing.
 - **Speed.** Media are decoded in the program and drawn on the graphics card, with no proxies to build. On the test machine three layers of graded 1080p ProRes played with about 9 frames in 10 shown; the limit was decoding on a shared processor. [Measurements](../native/README.md)
 - **Picture.** Keyframes with easing, masks, chroma key, blend modes, speed ramps, stabilisation, titles, captions, adjustment clips.
-- **Primary colour.** Wheels, curves, hue against saturation, `.cube` looks and four scopes. The program monitor and the export are drawn by the same engine.
+- **Colour.** Wheels, curves, hue against saturation, `.cube` looks and four scopes. After 0.2.0-alpha.1 also secondary corrections on a colour range, a window or both. The program monitor and the export are drawn by the same engine.
 - **Delivery.** ProRes, DNxHR and FFV1 on any machine. H.264 and HEVC through the graphics hardware, Windows' own H.264 encoder, or an FFmpeg you installed ([how](../README.md#h264-and-hevc)). Quality or bit rate, ready-made presets, a render queue that works while you edit, HDR masters in PQ and HLG, loudness targets with a true-peak ceiling. (The presets, the quality choice, the queue and your own FFmpeg came after 0.2.0-alpha.1.)
 - **Exchange.** Premiere projects open and save back into the original; Resolve projects open read-only and new ones can be added to a disk library; FCPXML, Final Cut Pro 7 XML, EDL and OTIO go both ways; AAF goes to sound post. Each lists what it could not carry.
 - **Your media stays put**, and every write is refused over a file the project reads.
@@ -24,7 +24,7 @@ A realistic way to use it today: **try it on a copy of a project, cut in it, and
 
 - **Verification.** Windows is tested by CI on a software graphics card, not on a real desktop with a real card and speakers. No Splice AAF has been opened in Pro Tools, Fairlight or Nuendo, no Premiere project saved back by the native editor has been checked in Premiere, and no vendor camera RAW file has been tried.
 - **Sound.** No recording and no plug-ins, and a changed effect is heard only when its control is let go. This is the least tested area: it is checked by measurement, not yet by ear.
-- **Colour is primaries only.** No secondaries, tracking, noise reduction or ACES. HDR is previewed on an SDR display.
+- **Colour has no tracking**: a window follows a face or a sign by keyframes you set. No noise reduction or ACES. HDR is previewed on an SDR display.
 - **Transitions.** Cross dissolve, dip to black and one wipe (a hard edge, left to right).
 - **Stabilisation** can go wrong on plain walls with people passing, on long pans and under changing light: check the result.
 - **Packages are unsigned** on Windows, so SmartScreen warns. There is no macOS build.

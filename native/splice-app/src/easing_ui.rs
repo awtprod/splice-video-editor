@@ -107,9 +107,10 @@ impl SpliceApp {
                 }
             }
             ui.horizontal_wrapped(|ui| {
-                egui::ComboBox::from_label("Property").selected_text(property_name(&key)).show_ui(ui, |ui| {
+                let name = |k: &str| crate::secondaries::key_name(clip, k).unwrap_or_else(|| property_name(k));
+                egui::ComboBox::from_label("Property").selected_text(name(&key)).show_ui(ui, |ui| {
                     for k in &keyed {
-                        if ui.selectable_label(*k == key, property_name(k)).clicked() {
+                        if ui.selectable_label(*k == key, name(k)).clicked() {
                             self.effects.easing_key = Some(k.clone());
                             self.effects.easing_index = 0;
                         }

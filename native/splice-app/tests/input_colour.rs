@@ -327,7 +327,7 @@ fn the_menus_set_many_items_in_one_step() {
     shoot(&mut h, "input-inspector");
     h.state_mut().show_tab(Tab::Colour);
     settle(&mut h);
-    h.get_by_label("Order: input colour or LUT, basic, wheels, curves, look LUT.");
+    h.get_by_label("Order: input colour or LUT, basic, wheels, curves, secondaries from the top down, look LUT.");
 
     // The LUT is in the project, not beside it.
     std::fs::remove_file(&cube).unwrap();

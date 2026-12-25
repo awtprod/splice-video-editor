@@ -89,6 +89,7 @@ pub(crate) fn layers(seq: &Project, time: Time) -> impl Iterator<Item = LayerPla
             wipe: None,
             input: None,
             colour: None,
+            secondaries: Vec::new(),
             mode: splice_render::BlendMode::Normal,
             fx: None,
         });
