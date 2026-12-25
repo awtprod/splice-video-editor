@@ -13,17 +13,19 @@ use egui::accesskit::Role;
 use egui::{Key, Modifiers};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
+use serde_json::{Value, json};
 use splice_app::app::{SpliceApp, Tab};
 use splice_app::clipboard::ClipEdit;
 use splice_app::commands::{Command, SelectMode};
 use splice_app::dialogs::Dialog;
 use splice_app::export::{ExportSettings, Mixdown, Span};
+use splice_app::grade::GradeCopy;
 use splice_app::keymap::Action;
 use splice_app::program::Drawn;
 use splice_app::queue::State;
 use splice_model::edit::attributes::Attributes;
 use splice_model::edit::ops::PlaceMode;
-use splice_model::schema::{Clip, ClipColor, ClipKind};
+use splice_model::schema::{Clip, ClipColor, ClipKind, Keyframe};
 use splice_model::{ClipId, FrameRate, Time};
 use splice_testmedia as tm;
 
@@ -32,6 +34,15 @@ type App<'a> = Harness<'a, SpliceApp>;
 fn serial() -> std::sync::MutexGuard<'static, ()> {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn from<T: serde::de::DeserializeOwned>(v: Value) -> T {
+    serde_json::from_value(v).unwrap()
+}
+
+/// Keyframes at frames.
+fn keys<const N: usize>(at: [(i64, f64); N]) -> Vec<Keyframe> {
+    at.map(|(frame, value)| from(json!({"time": rate().frames(frame), "value": value}))).into()
 }
 
 fn rate() -> FrameRate {
@@ -397,6 +408,142 @@ fn what_is_hidden_stays_hidden_everywhere_it_is_shown() {
     assert!(told(&h).contains("What a clip hid is visible now"), "{}", told(&h));
 }
 
+/// A grade, pasted attributes and a look that hide another place than before, or less, say so; those
+/// that hide as much say nothing.
+#[test]
+fn a_grade_that_hides_another_place_says_what_is_no_longer_hidden() {
+    let _serial = serial();
+    let Some((mut h, one, dir)) = opened("finish-other", Tab::Colour) else { return };
+    h.state_mut().run(Command::Seek(rate().frames(48))).unwrap();
+    h.state_mut().run(Command::Place(PlaceMode::Append)).unwrap();
+    settle(&mut h);
+    let clips = h.state().doc.project().clips.clone();
+    let two = clips.iter().find(|c| c.kind == ClipKind::Video && c.id != one).unwrap().id.clone();
+    let window = |x: f64| json!({"shape": "rectangle", "x": x, "y": 50, "width": 40, "height": 40});
+    let key = |v: f64| keys([(0, v), (24, v + 1.0)]);
+    let hide = |s: Value| GradeCopy { color: Some(from(json!({"secondaries": [s]}))), keys: Vec::new() };
+    let left = hide(json!({"id": 1, "window": window(25.0), "correction": {"mosaic": 12}}));
+    let keyed = |name: &str, v: f64| GradeCopy { keys: vec![(name.into(), key(v))], ..left.clone() };
+    let red = |exposure: f64, bypass: bool| {
+        let red = json!({"id": 1, "qualifier": {"hue": {"low": 330, "high": 30}}, "correction": {"mosaic": 12}});
+        GradeCopy {
+            color: Some(from(json!({"exposure": exposure, "grade": {"bypass": bypass}, "secondaries": [red]}))),
+            keys: Vec::new(),
+        }
+    };
+    let range = json!({"hue": {"low": 330, "high": 30}});
+    let ranged = hide(json!({"id": 1, "window": window(25.0), "qualifier": range, "correction": {"mosaic": 12}}));
+    let bare = hide(json!({"id": 1, "window": window(25.0)}));
+    let (gone, less) = (Some("What a clip hid is visible now"), Some("What a clip hid may be visible now"));
+    let cases = [
+        ("another place", &left, &hide(json!({"id": 1, "window": window(75.0), "correction": {"mosaic": 12}})), less),
+        ("smaller squares", &left, &hide(json!({"id": 1, "window": window(25.0), "correction": {"mosaic": 3}})), less),
+        ("a cover that moves", &left, &keyed("secondary.1.window.x", 25.0), less),
+        ("moving otherwise", &keyed("secondary.1.window.x", 25.0), &keyed("secondary.1.window.x", 30.0), less),
+        ("squares that change", &left, &keyed("secondary.1.mosaic", 12.0), less),
+        (
+            "inverted",
+            &left,
+            &hide(json!({"id": 1, "invert": true, "window": window(25.0), "correction": {"mosaic": 12}})),
+            less,
+        ),
+        ("a colour range in it", &left, &ranged, less),
+        ("a colour range on another grade", &red(0.0, false), &red(1.0, false), less),
+        ("nothing", &left, &bare, gone),
+        // (Hidden by keyframes alone.)
+        (
+            "keyframes are gone",
+            &GradeCopy { keys: vec![("secondary.1.blur".into(), key(8.0))], ..bare.clone() },
+            &bare,
+            gone,
+        ),
+        ("the same", &left, &left, None),
+        (
+            "larger squares, another number",
+            &left,
+            &hide(
+                json!({"id": 4, "name": "Plate", "window": window(25.0), "correction": {"mosaic": 20, "exposure": 1}}),
+            ),
+            None,
+        ),
+        ("the same colour range, bypassed", &red(1.0, false), &red(1.0, true), None),
+        ("a first cover", &bare, &left, None),
+    ];
+    let told = |h: &App<'_>| h.state().status.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+    let set = |h: &mut App<'_>, id: &ClipId, g: &GradeCopy| {
+        h.state_mut().run(Command::SetGrade(id.clone(), Box::new(g.clone()))).unwrap();
+        assert!(!told(h).contains("visible now"), "one's own work on a grade says nothing: {}", told(h));
+    };
+    let check = |h: &App<'_>, what: &str, want: Option<&str>| match want {
+        Some(text) => assert!(told(h).starts_with(text), "{what}: {}", told(h)),
+        None => assert!(!told(h).contains("visible now"), "{what}: {}", told(h)),
+    };
+    for (what, before, after, want) in cases {
+        for attributes in [false, true] {
+            h.state_mut().notify("");
+            set(&mut h, &one, before);
+            set(&mut h, &two, after);
+            if attributes {
+                h.state_mut().run(ClipEdit::Copy(vec![two.clone()]).into()).unwrap();
+                let colour = Attributes { colour: true, ..Attributes::default() };
+                h.state_mut().run(ClipEdit::Attributes(vec![one.clone()], colour).into()).unwrap();
+            } else {
+                h.state_mut().run(Command::CopyGrade(two.clone())).unwrap();
+                h.state_mut().run(Command::PasteGrade(vec![one.clone()])).unwrap();
+            }
+            check(&h, &format!("{what} (attributes: {attributes})"), want);
+        }
+    }
+    // A look changes the colours a range selects, and nothing of what a window covers.
+    let look = dir.join("look.cube");
+    std::fs::write(&look, "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n").unwrap();
+    for (what, before, want) in [("a window", &left, None), ("a colour range", &red(0.0, false), less)] {
+        h.state_mut().notify("");
+        set(&mut h, &one, before);
+        h.state_mut().run(Command::LoadLut(one.clone(), look.clone())).unwrap();
+        check(&h, &format!("a look over {what}"), want);
+    }
+}
+
+/// What the panel says about a cover that does not cover, and where the new controls are.
+#[test]
+fn the_panel_says_what_a_cover_needs() {
+    let _serial = serial();
+    let Some((mut h, clip, _)) = opened("finish-words", Tab::Colour) else { return };
+    // As the page opens, with everything over the corrections unfolded.
+    for group in ["Basic", "Wheels", "Curves"] {
+        h.get_all_by_label_contains(group).next().unwrap().click();
+        settle(&mut h);
+    }
+    h.set_size(egui::vec2(1366.0, 768.0));
+    settle(&mut h);
+    h.get_by_label("+ Correction").scroll_to_me();
+    settle(&mut h);
+    let add = h.get_by_label("+ Correction").rect();
+    click(&mut h, "+ Correction");
+    // The new controls are in sight at once, where the buttons were or over it.
+    let name = h.get_by_label("Selection").rect();
+    shoot(&mut h, "finish-07-new-correction");
+    assert!(name.max.y < add.max.y, "the new controls at {name:?}, the buttons were at {add:?}");
+    let set = |h: &mut App<'_>, opacity: Option<f64>, key: Option<[f64; 2]>| {
+        let mut window = json!({"shape": "rectangle", "x": 25, "y": 50, "width": 40, "height": 40});
+        opacity.into_iter().for_each(|v| window["opacity"] = json!(v));
+        let one = json!({"id": 1, "window": window, "correction": {"mosaic": 12}});
+        let keys =
+            key.into_iter().map(|k| ("secondary.1.window.opacity".into(), keys([(0, k[0]), (24, k[1])]))).collect();
+        let grade = GradeCopy { color: Some(from(json!({"secondaries": [one]}))), keys };
+        h.state_mut().run(Command::SetGrade(clip.clone(), Box::new(grade))).unwrap();
+        settle(h);
+        h.query_by_label_contains("Opacity is under 100 %").is_some()
+    };
+    assert!(!set(&mut h, None, None));
+    assert!(set(&mut h, Some(90.0), None));
+    assert!(!set(&mut h, Some(100.0), None));
+    assert!(set(&mut h, None, Some([100.0, 60.0])));
+    assert!(!set(&mut h, Some(50.0), Some([100.0, 100.0])), "the keyframes count, not the value under them");
+    h.get_by_label_contains("8 % for letters of 5 % of the picture's height");
+}
+
 /// An adjustment clip that hides covers the thumbnails of the clips under it, and only those.
 #[test]
 fn an_adjustment_that_hides_covers_the_thumbnails_under_it() {
@@ -423,6 +570,13 @@ fn an_adjustment_that_hides_covers_the_thumbnails_under_it() {
     let off = serde_json::json!({"secondaries": [{"id": 1, "enabled": false, "correction": {"mosaic": 8.0}}]});
     h.state_mut().run(Command::SetColour(adjust, grade(off))).unwrap();
     assert!(!covered(&mut h));
+    // Hidden by keyframes alone, in the middle of the clip only.
+    let grade = GradeCopy {
+        color: Some(from(json!({"secondaries": [{"id": 1}]}))),
+        keys: vec![("secondary.1.mosaic".into(), keys([(0, 0.0), (12, 8.0), (24, 0.0)]))],
+    };
+    h.state_mut().run(Command::SetGrade(clip.clone(), Box::new(grade))).unwrap();
+    assert!(covered(&mut h));
 }
 
 /// At the narrowest dock nothing of the new groups runs past the panel.

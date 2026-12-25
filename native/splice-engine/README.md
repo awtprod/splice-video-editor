@@ -352,7 +352,9 @@ the monitor at every size, nests, multicam, thumbnails of the program and the ex
   even steps for the eye: an edge gets as much on its light side as on its dark one, and grain is
   as visible in the shadows as in the middle. Sharpening changes brightness only (the same amount on red, green and
   blue), so an edge has no coloured rim. In an HDR program the same, with reference white at 1.
-  Nothing is cut: light over white and colours outside the program's stay.
+  Light over white stays, and in an SDR program so do colours outside the program's. A PQ or HLG signal
+  has no code for light below zero (nor PQ for light over 10,000 cd/m²): there it is set to the limit,
+  as everywhere else in an HDR program.
 - **Sizes** are parts of the picture's height (`blur.amount` 1 is a standard deviation of 1 %), so HD, UHD
   and a quarter-size monitor show one picture. Of an ordinary clip it is the clip's own picture's height, before it is scaled; of
   a title and an adjustment clip the program's.
@@ -378,7 +380,10 @@ the monitor at every size, nests, multicam, thumbnails of the program and the ex
   every size tested).
 - **Limits**: on an adjustment clip there is no finer picture to draw from: the composite below
   it is what it is, so at a strongly reduced monitor size very fine writing may leave a pattern
-  where the full picture has none. An older version of Splice ignores the fields: *it shows what is hidden*.
+  where the full picture has none. The multicam viewer, the bins and the source monitor show the footage as it is.
+  An older version of Splice and the reference application ignore the fields: *they show what is hidden*.
+- **Textures** the passes have done with are kept for the next two frames and then let go: a layer that stands
+  still makes none, one that changes size (which needs other sizes at every frame) holds three frames' worth.
 
 One layer, ms a frame on the software GPU of a busy 20-core machine (the least of 8 frames of two runs;
 for comparing with each other only; `tests/finish_bench.rs`):

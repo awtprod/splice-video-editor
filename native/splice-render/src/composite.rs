@@ -2465,6 +2465,13 @@ impl Compositor {
         result
     }
 
+    /// A frame begins, for a caller that makes one frame by several composites (nested sequences,
+    /// adjustment layers): textures none of the last frames used are let go. Without it every
+    /// composite counts as a frame.
+    pub fn begin_frame(&mut self) {
+        self.finisher.begin_frame();
+    }
+
     /// Drops cached colour tables and LUTs (they are rebuilt on use).
     pub fn release_colour(&mut self) {
         self.colour.clear();
@@ -2533,6 +2540,8 @@ impl AdjustParams {
     }
 }
 
+#[cfg(test)]
+mod memory;
 #[cfg(test)]
 mod variants;
 

@@ -764,6 +764,7 @@ impl SpliceApp {
             Command::LoadLut(id, path) => {
                 let lut = crate::grade::shared(crate::grade::read_cube(&path)?);
                 let name = crate::grade::lut_title(&lut);
+                let before = self.doc.project().clone();
                 self.edit(|p, c, _| {
                     crate::grade::edit_clip(p, &id, c, |clip| {
                         let mut col = clip.color.clone().unwrap_or_default();
@@ -772,6 +773,7 @@ impl SpliceApp {
                     })
                 })?;
                 self.notify(format!("Look LUT {name} applied."));
+                self.note_uncovered(&before);
             }
             Command::SetInput(ids, choice) => self.set_input(&ids, &choice)?,
             Command::BrowseLuts(dir) => self.colour.browse(dir)?,

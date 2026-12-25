@@ -573,7 +573,8 @@ impl Engine {
     }
 
     /// Starts an engine frame: files are stamped again (once each) in it.
-    pub(crate) fn begin_frame(&self) {
+    pub(crate) fn begin_frame(&mut self) {
+        self.compositor.begin_frame();
         self.frame.set(self.frame.get() + 1);
         if self.stamps.borrow().len() > 4096 {
             self.stamps.borrow_mut().clear();

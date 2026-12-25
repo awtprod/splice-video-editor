@@ -300,7 +300,8 @@ pub struct LayerPlan {
     pub input: Option<splice_model::input_color::InputColor>,
     /// The grade, LUTs and their keyframes at this frame (`None`: the picture as it is).
     pub colour: Option<Box<crate::colour::ColourPlan>>,
-    /// The secondary corrections at this frame, the switched-off and the neutral too.
+    /// The secondary corrections at this frame, the switched-off and the neutral too, and a bypassed
+    /// grade's if they hide something: all the windows of its colour ([`crate::secondary::at`]).
     pub secondaries: Vec<crate::secondary::SecondaryPlan>,
     /// How the layer combines with what is below.
     pub mode: splice_render::BlendMode,
