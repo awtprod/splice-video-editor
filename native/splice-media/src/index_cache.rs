@@ -22,7 +22,7 @@ use crate::index::{FrameIndex, IndexSource, Keyframe, Numbering};
 use crate::time::Rational;
 
 const MAGIC: &[u8; 8] = b"SPLIDX01";
-const VERSION: u32 = 2;
+const VERSION: u32 = 4;
 const BLOCK: u64 = 64 * 1024;
 /// Refuse entries claiming more frames than this (about 46 days at 60 fps).
 const MAX_FRAMES: u64 = 1 << 28;
@@ -41,6 +41,11 @@ fn fnv(mut h: u64, data: &[u8]) -> u64 {
     }
     h
 }
+/// [`fnv`] of one piece of data.
+pub(crate) fn fnv64(data: &[u8]) -> u64 {
+    fnv(FNV_OFFSET, data)
+}
+
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 
 /// What identifies one version of a file.
@@ -385,6 +390,10 @@ fn encode(stream: usize, field_coded: bool, ix: &FrameIndex, id: &FileIdentity) 
     for p in &ix.pts {
         w.i64(*p);
     }
+    w.u64(ix.covered.len() as u64);
+    for p in &ix.covered {
+        w.i64(*p);
+    }
     w.u64(ix.keyframes.len() as u64);
     for k in &ix.keyframes {
         w.i64(k.pts);
@@ -398,6 +407,11 @@ fn encode(stream: usize, field_coded: bool, ix: &FrameIndex, id: &FileIdentity) 
     }
     for (i, _) in ix.packet_pictures.iter().enumerate() {
         w.i64(ix.packet_dts.get(i).copied().unwrap_or(i64::MIN));
+    }
+    w.u64(ix.early.len() as u64);
+    for (pos, pts) in &ix.early {
+        w.i64(*pos);
+        w.i64(*pts);
     }
     let sum = fnv(FNV_OFFSET, &w.0);
     w.u64(sum);
@@ -450,8 +464,13 @@ fn decode(bytes: &[u8], id: &FileIdentity) -> Option<CachedIndex> {
     for _ in 0..n {
         pts.push(r.i64()?);
     }
+    let c = r.u64()?;
+    if c > MAX_FRAMES || c as usize > r.0.len() / 8 {
+        return None;
+    }
+    let covered = (0..c).map(|_| r.i64()).collect::<Option<Vec<i64>>>()?;
     let k = r.u64()?;
-    if k > n || k as usize > r.0.len() / 32 {
+    if k > n + c || k as usize > r.0.len() / 32 {
         return None;
     }
     let mut keyframes = Vec::with_capacity(k as usize);
@@ -477,7 +496,17 @@ fn decode(bytes: &[u8], id: &FileIdentity) -> Option<CachedIndex> {
     for _ in 0..np {
         packet_dts.push(r.i64()?);
     }
-    if !r.0.is_empty() || !pts.is_sorted() || !keyframes.is_sorted_by_key(|k| k.pts) {
+    let e = r.u64()?;
+    if e > MAX_FRAMES || e as usize > r.0.len() / 16 {
+        return None;
+    }
+    let early = (0..e).map(|_| Some((r.i64()?, r.i64()?))).collect::<Option<Vec<_>>>()?;
+    if !early.is_sorted()
+        || !r.0.is_empty()
+        || !pts.is_sorted()
+        || !covered.is_sorted()
+        || !keyframes.is_sorted_by_key(|k| k.pts)
+    {
         return None;
     }
     if (numbering == Numbering::Packets) == packet_pictures.is_empty() {
@@ -488,6 +517,7 @@ fn decode(bytes: &[u8], id: &FileIdentity) -> Option<CachedIndex> {
         field_coded,
         index: FrameIndex {
             pts,
+            covered,
             keyframes,
             time_base,
             missing_timestamps,
@@ -498,6 +528,7 @@ fn decode(bytes: &[u8], id: &FileIdentity) -> Option<CachedIndex> {
             cached: false,
             packet_pictures,
             packet_dts: packet_dts.into(),
+            early,
         },
     })
 }
@@ -512,6 +543,7 @@ mod tests {
             field_coded: false,
             index: FrameIndex {
                 pts: (0..1000).map(|i| i * 1001).collect(),
+                covered: vec![1001, 1001, 5005],
                 keyframes: (0..10)
                     .map(|i| Keyframe {
                         pts: i * 100_100,
@@ -529,6 +561,7 @@ mod tests {
                 cached: false,
                 packet_pictures: Vec::new(),
                 packet_dts: Default::default(),
+                early: vec![(100, -2002), (200, -1001)],
             },
         }
     }
@@ -551,7 +584,7 @@ mod tests {
         let bytes = encode(e.stream, e.field_coded, &e.index, &id);
         assert!(decode(&bytes, &id).is_some());
         for (at, what) in [(8usize, "format version"), (12, "libavformat version")] {
-            for v in [0u32, 1, 2, 0xffff_ffff] {
+            for v in [0u32, 1, 2, 3, 0xffff_ffff] {
                 let forged = reseal(&bytes, |b| {
                     let old = u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
                     let new = if v == old { v.wrapping_add(1) } else { v };
@@ -580,6 +613,24 @@ mod tests {
         }
     }
 
+    /// What is looked up by halves must be in order: an entry where it is not is refused.
+    #[test]
+    fn an_entry_out_of_order_is_refused() {
+        let id = FileIdentity { size: 10, modified_ns: 1, changed_ns: 2, inode: 3, head_hash: 4, tail_hash: 5 };
+        type Edit = fn(&mut FrameIndex);
+        let edits: [(&str, Edit); 4] = [
+            ("pictures", |i| i.pts.swap(3, 4)),
+            ("covered pictures", |i| i.covered.swap(1, 2)),
+            ("keyframes", |i| i.keyframes.swap(1, 2)),
+            ("early packets", |i| i.early.swap(0, 1)),
+        ];
+        for (what, edit) in edits {
+            let mut e = entry();
+            edit(&mut e.index);
+            assert!(decode(&encode(e.stream, e.field_coded, &e.index, &id), &id).is_none(), "{what}");
+        }
+    }
+
     #[test]
     fn entries_round_trip_and_damage_is_refused() {
         let id = FileIdentity { size: 10, modified_ns: 1, changed_ns: 2, inode: 3, head_hash: 4, tail_hash: 5 };
@@ -590,6 +641,7 @@ mod tests {
         assert_eq!(back.index.keyframes.len(), 10);
         assert_eq!(back.index.keyframes[3].pos, 3 * 12345);
         assert_eq!(back.index.leading_dropped, 3);
+        assert_eq!((&back.index.covered, &back.index.early), (&e.index.covered, &e.index.early));
         // Another version of the file.
         assert!(decode(&bytes, &FileIdentity { tail_hash: 6, ..id }).is_none());
         assert!(decode(&bytes, &FileIdentity { changed_ns: 7, ..id }).is_none());
@@ -601,7 +653,9 @@ mod tests {
         assert!(decode(&[], &id).is_none());
         // A forged count with a valid checksum is refused, not allocated.
         let mut forged = bytes[..bytes.len() - 8].to_vec();
-        let at = forged.len() - (8 * 1000 + 8 + 10 * 32 + 8 + 8);
+        // (Back from the end: the early packets, the packets, the keyframes, the covered, the pictures.)
+        let at = forged.len() - ((8 + 2 * 16) + 8 + (8 + 10 * 32) + (8 + 3 * 8) + (8 + 8 * 1000));
+        assert_eq!(forged[at..at + 8], 1000u64.to_le_bytes());
         forged[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
         let sum = fnv(FNV_OFFSET, &forged);
         forged.extend_from_slice(&sum.to_le_bytes());

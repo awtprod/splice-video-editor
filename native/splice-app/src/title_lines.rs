@@ -131,8 +131,10 @@ impl SpliceApp {
             ui.end_row();
             let l = ui.label(format!("Name of line {}", i + 1));
             ui.horizontal(|ui| {
+                // (The same field when a first name puts more rows above it.)
+                let id = egui::Id::unique(("title-line-name", i));
                 let mut typed = Limited(&mut line.name, FIELD_NAME);
-                let r = ui.add(egui::TextEdit::singleline(&mut typed).hint_text("None").desired_width(140.0));
+                let r = ui.add(egui::TextEdit::singleline(&mut typed).id(id).hint_text("None").desired_width(140.0));
                 let r = r.labelled_by(l.id).on_hover_text("With a name, the line is a field of its own");
                 field_limit(ui.ctx(), r.id, FIELD_NAME);
                 changed |= r.changed();

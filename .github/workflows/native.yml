@@ -368,6 +368,17 @@ jobs:
           SPLICE_SCREENS: ${{ runner.temp }}/screens
         working-directory: native
         run: python3 ci/test_shards.py run ${{ matrix.shard }} 2>&1 | tee "$RUNNER_TEMP/test.log"
+      - name: What the tracker does with every film (release)
+        # Drawn films with a known path, 960 to 3840 wide: too slow for the dev build.
+        if: matrix.shard == 'engine'
+        env:
+          LD_LIBRARY_PATH: ${{ runner.temp }}/lgpl/lib
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+        working-directory: native
+        run: |
+          cargo test --locked --release -p splice-engine --test tracking_films -- \
+            --ignored --exact every_film_at_every_width --nocapture
       - name: Every program built here links the SDK's FFmpeg
         # splice-media's licence test looks at the programs of its own shard.
         working-directory: native

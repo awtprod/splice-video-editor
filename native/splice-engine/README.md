@@ -44,7 +44,8 @@ let report = splice_engine::export(&mut engine, &gpu, &project, Path::new("out.m
 |---|---|
 | `Engine::render(gpu, project, sequence, time, target)` | The frame shown at `time` (a `splice_model::Time` on the sequence's timeline: frame `floor(time × rate)`) into the caller's texture, linear light. Does not wait for the GPU. |
 | `Engine::render_frame(gpu, sequence_project, frame, w, h, strictness)` | Timeline frame `frame` into the engine's working texture, returned with what it holds (`Encoding::Signal` by default). The export and stills use it. |
-| `PlaybackSession` | Per-source `ReadAhead` workers started at the frame each clip needs, in the play direction, at the step its speed and the play rate need; clips about to start (`lookahead`, 1 s) are prepared early; workers stop 2 s after their source leaves the playhead. `stats()`: frames ready in time and missed. |
+| `PlaybackSession` | Per-source `ReadAhead` workers started at the frame each clip needs, in the play direction, at the step its speed and the play rate need; clips about to start (`lookahead`, 1 s) are prepared early; workers stop 2 s after their source leaves the playhead. A cut to another part of the same file gets a decoder of its own, opened ahead. The pictures queued and those in the frame cache keep to `EngineOptions::cache_bytes` together (one picture each decoder may always queue); decoders are few, and one that is done goes on to the next clip of its file. With `hold_late` (the monitor; not a render) a frame that is late is stood in for by the newest decoded one before it, never kept in a cache, and a decoder more than 0.4 s behind goes on from a keyframe ahead. `stats()`: frames ready in time, missed, held and jumps. |
+| `Engine::set_reduce(n)` | Pictures drawn for the monitor use sources halved `n` times (0–2, never to a longer side under 480 pixels) after decoding. Placement, effects and titles use the whole size, so only sharpness changes. `Strictness::Export` ignores it. `examples/playback_cost.rs` measures what each step costs |
 | `Engine::set_waits(false)`, `Walk` | For a monitor: a frame that lacks a pipeline (the graphics processor's programs, compiled when first used) is `EngineError::Preparing` instead of a wait; they are made on threads beside. A `Walk` goes through a project one plan at a time (`follow`, `step`, `play`, `stop`), from the playhead outwards, and has them made ahead; `Engine::know(path, shape)` tells it what a file's pictures are like before one is drawn. An engine waits by default (an export, a tool). |
 | `export(engine, gpu, project, path, options)` | Frames `[first, stop)` (whole timeline by default), start timecode = sequence start + `first` (wrapped at midnight), sound from `options.audio` (refused without it unless `picture_only`). The file is written under a temporary name beside `path` and moved over it only when complete: a failure or a cancellation leaves what was at `path` untouched. `options.progress` may return `ExportControl::Stop`; `options.cancel` is a flag any thread can set; it is honoured before each frame and once more just before the finished file is put in place (`Encoder::finish_unless`). With `options.replace`, only the file that leave was given for (`guard::Leave`) is replaced: another at `path` stays and the finished one goes beside it (`report.encode.path`). The caller checks `path` first with `guard::Guard`, the write rule of the application and the command. Read-back is double-buffered (frame N's planes are converted and copied while N + 1 renders). Only clips and transition tails inside the range are checked and opened. |
 | `plan::plan_frame(sequence_project, frame, strictness)` | The pure evaluation (no GPU, no decoding): a `FramePlan` of layers and dissolves. `Strictness::Export` adds the reference export's refusals (offline media, missing handles). |
@@ -57,7 +58,7 @@ let report = splice_engine::export(&mut engine, &gpu, &project, Path::new("out.m
 | `Engine::release()`, `held()` | Closes every source and drops cached frames and working textures. At most `MAX_OPEN_SOURCES` (16) sources stay open (least recently used goes back to the pool) and working textures for `MAX_TARGET_SIZES` (2) output sizes. |
 | `EngineOptions::monitor` | How `Engine::render` turns the composite into light for a monitor: `Scene` (the BT.709 camera curve undone, the default) or `Display` (BT.1886, gamma 2.4: what a reference display shows; the editor's monitor uses it so it matches an SDR display conversion of the export). |
 | `ExportOptions::color` | The file's colour encoding (`splice_media::encode::OutputColor`: matrix, range, primaries, transfer); `None` is BT.709 limited range. The planes are converted to it, not only labelled. |
-| `EngineOptions` | `media_root` (the reference's `/media/...` URLs), `resolver` (any media → file mapping), `blend` (`Signal`, default, or `Linear`), decoder pool, RAM cache and GPU frame cache sizes. |
+| `EngineOptions` | `media_root` (the reference's `/media/...` URLs), `resolver` (any media → file mapping), `originals` (the same for the original files, when `resolver` gives proxies: a stabilisation is looked up by its original), `blend` (`Signal`, default, or `Linear`), decoder pool, RAM cache and GPU frame cache sizes. |
 | `Engine::scopes(gpu, texture, encoding, settings)` | Waveform, RGB parade, vectorscope and R/G/B/luma histograms counted on the GPU from a composite's **signal** (what the export writes, 16-bit float, not the display): a monitor target (`Encoding::Linear`) or `render_frame`'s result. `ScopeSettings` (columns 480, levels 256, 128 vector cells, at most 960 × 540 samples, as the reference's `scopes.js`) → `ScopeData` (counts, plus samples above 1 and below 0 per channel). For splice-app to draw. |
 | `ExportOptions::color_space` | `ColorSpace::Source` (default: a single HDR source's PQ or HLG when the format carries HDR, else Rec. 709), `Rec709`, `Pq` (SDR conformed with 203 cd/m² as reference white), `Hlg` (HLG sources only). `splice export --color-space`. |
 | `Engine::set_matte_view(Some(clip))` | The monitor shows that clip's alpha (crop, masks, key, opacity) as opaque grey (`effects-ui.js`'s "View alpha matte"); exports never draw it. |
@@ -321,6 +322,57 @@ volume and text). Blur, sharpening and grain, which it has not, are the next sec
   pictures before keying it; a nested sequence: BT.709, its intermediate's); the despilled chroma
   replaces the source's before the grade, the matte multiplies the alpha. Not keyframable (nor in
   the reference).
+- **Tracks** (`Mask.track`, on a clip's masks and on its corrections' windows; the reference has
+  none and leaves the field alone). What a track is and how it is stored is
+  `splice_model::track`'s; `track` finds the frames, follows them in a thread of its own and
+  applies the result; `tracker` is the arithmetic, written here (Shi and Tomasi's corners, Lucas and
+  Kanade's method on a pyramid there and back, each point held to the picture it had when it was
+  chosen, one movement that most points agree on).
+  - *Measured* on the original's own pictures, before input colour, grade, stabilisation and
+    transform, never on a proxy's. They are made smaller so far that the thing is always worked on
+    at about the same size, in HD as in UHD. A frame of interlaced material is read by its first
+    field.
+  - *Kept* at the source's times: splitting, trimming, reversing, retiming and pasting change
+    nothing in it. It names the file it was measured in, and is not drawn on another (a notice says
+    so; a relink to the same file keeps it).
+  - *Drawn* on top of the mask's own values: it moves, scales and turns the mask those make, taken
+    through the frame's stabilisation. Between two tracked parts the mask goes straight from one to
+    the other; before the first and after the last it stands still.
+  - *Tracked again* (`Track::joined`), only the frames measured are replaced. What is beyond the
+    new end goes on from there; where the thing was lost it is taken away (up to the In or Out
+    point, when tracking keeps between them; a part with a gap before it stays), and `Found::gone`
+    says how much. A mask that was dragged at the first frame has put right what comes after it:
+    the frames on its other side stay where they were. Where it was before the drag is kept in the
+    track (`track::Moved`), so Undo, copying and saving take it along.
+  - *Stops* rather than guesses: a wrong track that nobody notices is worse than one that ends. To
+    go on, nearly half of what was to be seen of the thing at the start must still be seen, by
+    points that keep to their own first pictures (one with less than a twentieth of its contrast left
+    is not there: a fade to black). A new one counts after 0.8 s of going along with the others, and
+    none is taken where something hides the thing. Frames in doubt count only when it is sure again
+    after them; up to three frames of nothing (a flash, a post) are bridged. A
+    pattern that repeats is measured at the start, and the thing never looked for as far off as
+    the next repeat. Where the window holds two movements, the one that is not that of the
+    surroundings, and nearer the middle, is the thing's.
+  - *On real footage* (89 windows on 37 public sequences, 352 to 1920 wide): none was followed
+    wrongly without a word; set a little differently, 3 of about 620 runs were. 39 of the 89 ended
+    although the thing was still to be seen. A quiet talking head is followed from one start. In a
+    conversation with turning heads expect to start again every 1.5 to 3 seconds, in lively shots
+    every 0.5 to 1 second. The last 0.2 to 0.4 s before it stops are often off, by up to 40 % of the
+    window. Players, runners, turning wheels and water are lost after a few frames. Where exactly it
+    stops is chance: a window put a little differently may hold much longer.
+  - *On drawn films* (`tests/tracking_films.rs`): 58 with known paths (covered slowly, fast, in
+    steps, in part and wholly; railings, squares, windows; loose windows on busy ground; the dark, a
+    fade to black; heads that turn; 960 to 3840 wide), each with how far off a frame of its track may
+    be and where it may end. A few run with the other tests, all of them in release (in CI too); 430
+    more, made by chance, were run once. Pixels of a picture 1280 wide: what covers the thing ends
+    the track with 0.7 at most (1.5 in another set, drawn by someone else); a head that turns by 30°
+    holds, one that turns by 50° may end early; one of the 430 was followed wrongly.
+  - *Not noticed*: a pattern that jumps by nearly one repeat between two frames; a cut to a picture
+    that looks alike in the same place; a look-alike elsewhere in the picture when the thing leaves;
+    an exactly alike thing that slides over it; a dark thing on bright, busy ground in a window a
+    little too large; what hides a thing that is half hidden already where tracking begins.
+  - *Size*: one text a run, about 7 bytes a frame (10 minutes at 60 a second: 250 KB). At most
+    648,000 samples and 1,000 runs, checked on opening.
 - **Adjustment clips**: their crop and masks, in frame coordinates, are a window on the grade
   (mixed in by opacity × window), as the reference's masked adjustment clips are.
 - **Stabilisation** (`stabilize.rs`): Splice's own motion analysis (libvidstab, the reference's,
@@ -438,12 +490,12 @@ An export asked for sound without one is refused (`ExportOptions::picture` is th
 
 Notes for joining this crate with `splice-app` and `splice-audio`. `splice-app` follows them: `splice-app/src/engine.rs` (the program monitor) and `splice-app/src/export.rs` (the export dialog).
 
-**`splice-app`'s `ProgramRenderer`** (`render(&mut self, ctx: &GpuContext, req: &RenderRequest, view: &mut MonitorView) -> Drawn`, plus `stop`, `dropped`, `forget`). An adapter type holding an `Engine` and an `Option<PlaybackSession>`:
+**`splice-app`'s `ProgramRenderer`** (`render(&mut self, ctx: &GpuContext, req: &RenderRequest, view: &mut MonitorView) -> Drawn`, plus `stop`, `counted`, `set_resolution`, `forget`). An adapter type holding an `Engine` and an `Option<PlaybackSession>`:
 
 - **Device.** Build the engine once on the app's device: `Gpu::from_device(instance, adapter, device, queue)` from `ctx.gpu` (or pass `&ctx.gpu` directly: it is a `splice_render::Gpu`). Engine and app then share textures without copies.
 - **Target.** `view.target` is the `Rgba16Float` linear-light composite the app presents; pass it as `Engine::render`'s (or `PlaybackSession::render`'s) target. The engine fits the sequence into it, so the view may be any size; working textures follow it (at most two sizes are kept).
 - **Time and project.** `req.time` is the sequence time (the engine shows frame `floor(time × rate)`); `req.project` derefs to the `Project` the engine takes; `SequenceId::Main` for the open sequence.
-- **Media paths.** `req.base` (relative media paths) is not known to the engine: give `EngineOptions::resolver` a closure over the app's `document::resolve_media(item, base)`.
+- **Media paths.** `req.base` (relative media paths) is not known to the engine: give `EngineOptions::resolver` a closure over the app's `document::resolve_media(item, base)`. The default lookup never takes `src` for an item that names another `originalSrc`: it is a proxy.
 - **Playing.** `req.playing = Some(rate)`: keep (or create) a `PlaybackSession` with `set_rate(rate)` and render through it; `None`: drop the session (that stops its decode-ahead workers) and call `Engine::render`. `stop()` drops the session.
 - **`Drawn`.** `Ok(report)` with `report.layers > 0` is `Picture`; `layers == 0` is `Black` (a gap). `Err(EngineError::Media(..) | Unresolved(..))` is `Unavailable(message)`; on the monitor an offline file is not an error but a `NoticeKind::Warning` in `report.notices` with nothing drawn for that clip, so map "every layer offline" to `Unavailable` if the app wants that state. `Err(EngineError::Preparing)` (only after `Engine::set_waits(false)`) is `Waiting`: a pipeline is still being made, nothing was drawn that may be shown, and `Engine::can_go_on` says when to ask again. A frame is never late for its files: a frame that is not decoded ahead in time is decoded synchronously (bounded by one slot of waiting first). `PlaybackStats::missed` counts those source frames; it is not the app's displayed-frame drop count, which the app keeps from its own clock.
 - **Notices.** `report.notices` (not rendered yet, warnings) are per frame; show them in the status line.

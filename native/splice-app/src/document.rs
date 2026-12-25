@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use splice_model::edit::session::Editor;
+use splice_model::edit::session::{Editor, renamed_files};
 use splice_model::migrate::{open_any, save_native};
 use splice_model::schema::{MediaKind, Project};
 use splice_model::{FrameRate, MediaId, ValidProject};
@@ -244,7 +244,7 @@ impl Document {
     /// Splice never writes the native format over the original.
     pub fn save_target(&self, path: Option<&Path>) -> Result<PathBuf, String> {
         let mut path = match path.or(self.path.as_deref()) {
-            Some(p) => p.to_path_buf(),
+            Some(p) => in_full(p),
             None => return Err("Choose where to save the project.".into()),
         };
         if path.extension().is_none() {
@@ -298,7 +298,7 @@ impl Document {
         // to name the same files from there. The open document changes only once the write has
         // succeeded (`saved_as`).
         let project = match target.parent() {
-            Some(dir) => self.rebased(&project, dir).unwrap_or(project),
+            Some(dir) => self.names_from(dir).and_then(|n| renamed_files(&project, &n)).unwrap_or(project),
             None => project,
         };
         let key = autosave_key(Some(&target));
@@ -341,13 +341,14 @@ impl Document {
         }
         self.saved_generation = generation;
         // Now that the copy in the new folder exists, the open document takes its folder and
-        // the media paths that resolve from it.
-        // (Save As steps out of any open nest first: a nest's own sequence is not rebased.)
-        if let Some(dir) = path.parent()
-            && self.nests.is_empty()
-            && let Some(rebased) = self.rebased(&self.project().clone(), dir)
-        {
-            self.editor.replace_current(rebased);
+        // the media paths that resolve from it: in every state that undo and redo bring back, and
+        // in the sequences around an open nest. Not an undo step: it is part of the save.
+        if let Some(name) = path.parent().and_then(|dir| self.names_from(dir)) {
+            self.editor.rename_files(&name);
+            for f in &mut self.nests {
+                f.parent.rename_files(&name);
+                f.entered = renamed_files(&f.entered, &name).unwrap_or(f.entered.clone());
+            }
         }
         self.autosave_key = autosave_key(Some(path));
         // The recovered work is saved: the writer removed the other run's recovery files.
@@ -623,48 +624,20 @@ impl Document {
         Ok(d)
     }
 
-    /// Before saving into `new_dir`: rewrites media paths stored relative to the project's
-    /// current folder so they name the same files from the new folder (relative to it when the
-    /// two share a root, absolute otherwise). A path is never re-resolved by file name. Not an
-    /// undo step: it is part of the save.
-    fn rebased(&self, project: &ValidProject, new_dir: &Path) -> Option<ValidProject> {
+    /// Before saving into `new_dir`: what a media path stored relative to the project's current
+    /// folder is called from there (relative to it when the two share a root, absolute
+    /// otherwise; `None`: as before). A path is never re-resolved by file name. `None` when the
+    /// folder stays the same.
+    fn names_from(&self, new_dir: &Path) -> Option<impl Fn(&str) -> Option<String> + use<>> {
         let old_dir = self.base_dir().map(Path::to_path_buf)?;
-        // Ordinary paths (not Windows' verbatim `\\?\` form): what is computed here is stored.
-        let canon = |d: &Path| std::fs::canonicalize(d).map(|c| crate::guard::plain(&c)).unwrap_or_else(|_| lexical(d));
-        let (old_c, new_c) = (canon(&old_dir), canon(new_dir));
-        if old_c == new_c {
-            return None;
-        }
-        let rebase = |v: &str| -> Option<String> {
+        let (old_c, new_c) = (resolved(&old_dir), resolved(new_dir));
+        (old_c != new_c).then_some(move |v: &str| {
             let abs = relative_file(v, &old_c)?;
             let Some(out) = relative_to(&new_c, &abs) else { return Some(abs.to_string_lossy().into_owned()) };
             // (Always with `/`: the project may be opened on another system next.)
             let parts: Vec<_> = out.iter().map(|p| p.to_string_lossy()).collect();
             Some(parts.join("/"))
-        };
-        let mut next = project.to_project();
-        let mut changed = false;
-        for item in next.media.iter_mut() {
-            let mut m = (**item).clone();
-            let mut touch = |field: &mut String| {
-                if let Some(v) = rebase(field) {
-                    *field = v;
-                    changed = true;
-                }
-            };
-            touch(&mut m.src);
-            if let Some(p) = m.path.as_mut() {
-                touch(p);
-            }
-            if let Some(o) = m.original_src.as_mut() {
-                touch(o);
-            }
-            *item = std::sync::Arc::new(m);
-        }
-        if !changed {
-            return None;
-        }
-        ValidProject::check(next).map_err(|e| log::warn!("could not rebase media paths: {}", e.message)).ok()
+        })
     }
 
     /// The recovery files of another run whose work this document recovered (deleted once
@@ -722,6 +695,18 @@ impl Document {
 pub fn write_project(path: &Path, project: &ValidProject) -> Result<(), String> {
     crate::writer::write_file(path, save_native(project).as_bytes(), 0, None)
         .map_err(|e| format!("Could not save {}: {e}", path.display()))
+}
+
+/// `p` from the root (one given by name in a terminal is in the folder that is current now; a
+/// drive's letter alone, on Windows, stands for that drive's).
+pub(crate) fn in_full(p: &Path) -> PathBuf {
+    std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// Folder `d` with its links followed: what `..` in a name in it goes out of. An ordinary path (not
+/// Windows' verbatim `\\?\` form): what is worked out from it is stored.
+pub(crate) fn resolved(d: &Path) -> PathBuf {
+    std::fs::canonicalize(d).map(|c| crate::guard::plain(&c)).unwrap_or_else(|_| lexical(d))
 }
 
 /// `p` with `.` and `..` folded away (without touching the filesystem).
@@ -947,6 +932,20 @@ pub struct MediaFile {
     pub path: PathBuf,
     /// A proxy is playing because the original is missing.
     pub proxy: bool,
+    /// The proxy Splice made of it, if there is one ([`crate::proxies::View::find`]).
+    pub made: Option<PathBuf>,
+}
+
+impl MediaFile {
+    /// The original, when it is here: what exports, exchange files and analyses read.
+    pub fn original(&self) -> Option<&Path> {
+        (!self.proxy).then_some(&self.path)
+    }
+
+    /// What a monitor shows, with proxies on or off.
+    pub fn seen(&self, proxies: bool) -> &Path {
+        self.made.as_deref().filter(|_| proxies).unwrap_or(&self.path)
+    }
 }
 
 /// The file a media item plays from. The original comes first: the reference application
@@ -955,8 +954,22 @@ pub struct MediaFile {
 /// folder); `file://` URLs are read as paths. When only the proxy exists it is used and marked
 /// as a fallback. `None` when no candidate is a file here (offline).
 pub fn resolve_media(m: &splice_model::schema::Media, base: Option<&Path>) -> Option<MediaFile> {
-    let original = m.original_src.as_deref().filter(|o| !o.is_empty() && *o != m.src);
-    resolve_names(original, m.path.as_deref(), &m.src, base)
+    resolve_names(original_name(m), m.path.as_deref(), &m.src, base)
+}
+
+/// The original's own name, when `src` is a proxy the project came with.
+pub fn original_name(m: &splice_model::schema::Media) -> Option<&str> {
+    m.original_src.as_deref().filter(|o| !o.is_empty() && *o != m.src)
+}
+
+/// The path a media item's file name stands for (`file://` URLs too), there or not.
+pub(crate) fn named_path(s: &str, base: Option<&Path>) -> Option<PathBuf> {
+    let s = s.strip_prefix("file://").unwrap_or(s);
+    if s.is_empty() || s.starts_with("/media/") && !Path::new(s).is_file() {
+        return None;
+    }
+    let p = PathBuf::from(s);
+    if p.is_absolute() { Some(p) } else { Some(base?.join(p)) }
 }
 
 thread_local! {
@@ -973,22 +986,12 @@ pub fn resolved_on_this_thread() -> u64 {
 /// and its `src`, relative ones under `base`.
 pub fn resolve_names(original: Option<&str>, path: Option<&str>, src: &str, base: Option<&Path>) -> Option<MediaFile> {
     RESOLVED.with(|c| c.set(c.get() + 1));
-    let as_file = |s: &str| -> Option<PathBuf> {
-        let s = s.strip_prefix("file://").unwrap_or(s);
-        if s.is_empty() || s.starts_with("/media/") && !Path::new(s).is_file() {
-            return None;
-        }
-        let p = PathBuf::from(s);
-        let p = if p.is_absolute() { p } else { base?.join(p) };
-        p.is_file().then_some(p)
-    };
-    if let Some(p) = original.and_then(as_file) {
-        return Some(MediaFile { path: p, proxy: false });
+    let as_file = |s: &str| named_path(s, base).filter(|p| p.is_file());
+    let found = |path, proxy| MediaFile { path, proxy, made: None };
+    if let Some(p) = original.and_then(as_file).or_else(|| path.and_then(as_file)) {
+        return Some(found(p, false));
     }
-    if let Some(p) = path.and_then(as_file) {
-        return Some(MediaFile { path: p, proxy: false });
-    }
-    as_file(src).map(|path| MediaFile { path, proxy: original.is_some() })
+    as_file(src).map(|p| found(p, original.is_some()))
 }
 
 /// [`resolve_media`] without a project folder (absolute paths only).
@@ -1059,5 +1062,32 @@ mod tests {
         assert!(d.title().starts_with('•'));
         d.editor.undo();
         assert!(!d.dirty(), "undoing back to the saved state is clean");
+    }
+    /// From another drive no name leads to the file relative to the folder: it is named in full.
+    #[test]
+    fn a_file_on_another_drive_is_named_in_full() {
+        // (No such folders: they are taken as they are written.)
+        let (a, b) = if cfg!(windows) { ("C:\\none-a\\p", "D:\\none-b") } else { ("/none-a/p", "/none-b") };
+        let mut d = Document::new("Cut", 1920, 1080, FrameRate::whole(25).unwrap());
+        d.path = Some(Path::new(a).join("first.splice"));
+        let full = Path::new(a).join("shot.mov").to_string_lossy().into_owned();
+        assert_eq!(d.names_from(Path::new(b)).unwrap()("shot.mov"), Some(full.clone()));
+        assert_eq!(d.names_from(&Path::new(a).join("q")).unwrap()("shot.mov").as_deref(), Some("../shot.mov"));
+        assert_eq!(d.names_from(Path::new(b)).unwrap()(&full), None, "as it is");
+    }
+
+    /// A project is kept by its whole path, whatever it was opened by.
+    #[test]
+    fn a_project_s_path_is_made_whole() {
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(in_full(Path::new("first.splice")), here.join("first.splice"));
+        let d = Document::new("Cut", 1920, 1080, FrameRate::whole(25).unwrap());
+        assert_eq!(d.save_target(Some(Path::new("first.splice"))).unwrap(), here.join("first.splice"));
+        #[cfg(windows)]
+        {
+            // The drive's letter alone: from the folder that is current on it.
+            let drive = here.to_str().unwrap().get(..2).filter(|d| d.ends_with(':')).unwrap();
+            assert_eq!(in_full(Path::new(&format!("{drive}first.splice"))), here.join("first.splice"));
+        }
     }
 }

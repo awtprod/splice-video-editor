@@ -4,6 +4,7 @@
 mod common;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -22,7 +23,7 @@ fn project(value: Value) -> ValidProject {
 
 fn bars(dir: &Path, name: &str, format: &str, tags: &str) -> PathBuf {
     let path = dir.join(name);
-    let graph = format!("testsrc2=s=320x180:r=24:d=2,format={format}{tags}");
+    let graph = format!("testsrc2=s=960x540:r=24:d=2,format={format}{tags}");
     tm::ffmpeg(&["-f", "lavfi", "-i", &graph, "-c:v", "ffv1", path.to_str().unwrap()]);
     path
 }
@@ -117,7 +118,7 @@ fn a_project_that_was_gone_through_draws_every_frame_at_once() {
     let mut e = Engine::new(&gpu, EngineOptions::default());
     e.set_waits(false);
     let mut walk = Walk::default();
-    walk.follow(&p, Time::ZERO, SIZE);
+    walk.follow(&p, Time::ZERO, (SIZE, 0));
     // Nothing is known of the files yet: what it can do without them it does.
     while walk.step(&mut e, &gpu) {}
     files.iter().for_each(|f| e.know(f, shape(f)));
@@ -134,13 +135,35 @@ fn a_project_that_was_gone_through_draws_every_frame_at_once() {
     }
     assert_eq!(gpu.pipelines().0, made, "drawing made more");
 
+    // A monitor that plays at half of that is another matter, once; back at rest nothing is.
+    const HALF: ((u32, u32), u8) = ((480, 270), 1);
+    let small = Compositor::target(&gpu, HALF.0.0, HALF.0.1).unwrap();
+    let mut at = 0;
+    for view in [HALF, (SIZE, 0), HALF] {
+        walk.follow(&p, Time::ZERO, view);
+        let mut steps = 0;
+        while walk.step(&mut e, &gpu) {
+            steps += 1;
+        }
+        assert_eq!(steps > 1, at == 0, "{steps} frames looked at for {view:?}");
+        at += 1;
+    }
+    wait(&gpu);
+    let made = gpu.pipelines().0;
+    e.set_reduce(1);
+    for frame in 0..7 * 24 {
+        let drawn = e.render(&gpu, &p, &SequenceId::Main, p.frame_rate.frames(frame), &small);
+        assert!(!matches!(drawn, Err(EngineError::Preparing)), "frame {frame} waits at half");
+        drawn.expect("draws");
+    }
+    e.set_reduce(0);
+    assert_eq!(gpu.pipelines().0, made, "drawing at half made more");
+
     // An edit has its own clip looked at again, and no other.
-    walk.follow(&p, Time::ZERO, SIZE);
-    while walk.step(&mut e, &gpu) {}
     let mut next = (*p).clone();
     let i = next.clips.iter().position(|c| c.id.as_str() == "a").unwrap();
     next.clips.make_mut(i).color = p.clips.iter().find(|c| c.id.as_str() == "d").unwrap().color.clone();
-    walk.follow(&ValidProject::check(next).unwrap(), Time::ZERO, SIZE);
+    walk.follow(&ValidProject::check(next).unwrap(), Time::ZERO, (SIZE, 0));
     let mut steps = 0;
     while walk.step(&mut e, &gpu) {
         steps += 1;
@@ -179,5 +202,39 @@ fn a_frame_without_a_pipeline_is_not_shown_or_kept() {
         let whole = target(&gpu);
         exact.render(&gpu, &p, &SequenceId::Main, at, &whole).expect("draws at once");
         assert!(pixels(&gpu, &into) == pixels(&gpu, &whole), "at {seconds} s another picture");
+    }
+}
+
+/// A proxy plays from the first picture on although only its original was read.
+#[test]
+fn a_proxy_nobody_has_read_is_drawn_at_once() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("ahead-proxy");
+    let (p, files) = everything(&dir);
+    let proxies: Vec<PathBuf> = (0..files.len()).map(|i| dir.join(format!("proxy-{i}.mov"))).collect();
+    for (file, proxy) in files.iter().zip(&proxies) {
+        assert!(splice_media::proxy::make(file, proxy, 1, 2, &mut |_, _| true).expect("a proxy is made"));
+    }
+    let original: splice_engine::MediaResolver = Arc::new(|m| (!m.src.is_empty()).then(|| PathBuf::from(&m.src)));
+    let seen: splice_engine::MediaResolver = {
+        let (files, original) = (files.clone(), original.clone());
+        Arc::new(move |m| {
+            let path = original(m)?;
+            files.iter().position(|f| *f == path).map(|i| proxies[i].clone())
+        })
+    };
+    let options = EngineOptions { resolver: Some(seen), originals: Some(original), ..Default::default() };
+    let mut e = Engine::new(&gpu, options);
+    e.set_waits(false);
+    files.iter().for_each(|f| e.know(f, shape(f)));
+    let mut walk = Walk::default();
+    walk.follow(&p, Time::ZERO, (SIZE, 0));
+    while walk.step(&mut e, &gpu) {}
+    wait(&gpu);
+    let into = target(&gpu);
+    for frame in (0..7 * 24).step_by(4) {
+        let drawn = e.render(&gpu, &p, &SequenceId::Main, p.frame_rate.frames(frame), &into);
+        assert!(!matches!(drawn, Err(EngineError::Preparing)), "frame {frame} waits");
+        drawn.expect("draws");
     }
 }

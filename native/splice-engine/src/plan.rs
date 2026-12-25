@@ -303,6 +303,8 @@ pub struct LayerPlan {
     /// The secondary corrections at this frame, the switched-off and the neutral too, and a bypassed
     /// grade's if they hide something: all the windows of its colour ([`crate::secondary::at`]).
     pub secondaries: Vec<crate::secondary::SecondaryPlan>,
+    /// Where its masks and its corrections' windows are taken by what they follow.
+    pub tracks: Vec<crate::track::TrackPlan>,
     /// How the layer combines with what is below.
     pub mode: splice_render::BlendMode,
     /// Masks, the chroma key and stabilisation at this frame (`crate::effects`).
@@ -835,6 +837,7 @@ pub fn plan_frame_in(
                 input: None,
                 colour: crate::colour::plan(clip, &[], local).map(Box::new),
                 secondaries,
+                tracks: Vec::new(),
                 mode: crate::colour::blend_mode(clip),
                 fx: fx.map(Box::new),
                 finish: crate::finish::at(clip, &[], local, rate.frame_round(time - clip.start)),
@@ -1091,6 +1094,10 @@ fn layer(
         gain *= ((clip.end() - time).as_secs_f64() / it.dip_out.as_secs_f64()).clamp(0.0, 1.0);
     }
     let opacity = opacity_at(clip, local);
+    let tracks = match &content {
+        Content::Video { time, pick, .. } => crate::track::plans(clip, *time, *pick),
+        _ => Vec::new(),
+    };
     Ok(Some(LayerPlan {
         clip: clip.id.clone(),
         track,
@@ -1103,6 +1110,7 @@ fn layer(
         input: input_color(&chain),
         colour: crate::colour::plan(clip, &chain, local).map(Box::new),
         secondaries: crate::secondary::at(clip, local),
+        tracks,
         mode: crate::colour::blend_mode(clip),
         fx: crate::effects::effects_at(clip, local, rate.frame().as_secs_f64()).map(Box::new),
         finish: crate::finish::at(clip, &chain, local, rate.frame_round(time - clip.start)),
@@ -1118,28 +1126,57 @@ fn source_time(
     rate: FrameRate,
     strict: Strictness,
 ) -> Result<(Time, Pick), EngineError> {
-    let speed = clip.speed();
-    if let Some(points) = curves::ramp_points(clip) {
-        let local = (time - clip.start).as_secs_f64();
-        let offset = curves::ramp_source(&points, local);
-        let t = clip.source_in + Time::from_secs_f64(offset).unwrap_or(Time::ZERO);
-        return Ok((t, Pick::AtOrBefore));
+    let shown = source_at(clip, it.transition.before, time);
+    if clip.is_reverse() || curves::ramp_points(clip).is_some() {
+        return Ok(shown);
     }
-    if clip.is_reverse() {
-        // Played backwards from the end of the source span.
-        let render_length = clip.duration + it.transition.before;
-        let u = time - it.render_start;
-        let t = clip.source_in + (render_length - u).mul_f64(speed).unwrap_or(Time::ZERO);
-        return Ok((t, Pick::Before));
-    }
-    let t = clip.source_in + (time - clip.start).mul_f64(speed).unwrap_or(Time::ZERO);
     if strict == Strictness::Export {
         // The reference export refuses a dissolve whose incoming clip has no footage before its
         // In point (10 ms of slack); the monitor holds the first frame.
-        let lead = clip.source_in - it.transition.before.mul_f64(speed).unwrap_or(Time::ZERO);
+        let lead = clip.source_in - it.transition.before.mul_f64(clip.speed()).unwrap_or(Time::ZERO);
         if it.transition.before >= rate.frame() && lead.as_secs_f64() < -HEAD_ALLOWANCE {
             return Err(EngineError::Plan("Incoming clip lacks pre-cut footage for its transition".into()));
         }
     }
-    Ok((t, Pick::AtOrBefore))
+    Ok(shown)
+}
+
+/// [`source_time`] without the export's refusals; `before` is the lead of the clip's transition.
+pub(crate) fn source_at(clip: &Clip, before: Time, time: Time) -> (Time, Pick) {
+    let speed = clip.speed();
+    if let Some(points) = curves::ramp_points(clip) {
+        let local = (time - clip.start).as_secs_f64();
+        let offset = curves::ramp_source(&points, local);
+        (clip.source_in + Time::from_secs_f64(offset).unwrap_or(Time::ZERO), Pick::AtOrBefore)
+    } else if clip.is_reverse() {
+        // Played backwards from the end of the source span.
+        let u = time - (clip.start - before);
+        (clip.source_in + (clip.duration + before - u).mul_f64(speed).unwrap_or(Time::ZERO), Pick::Before)
+    } else {
+        (clip.source_in + (time - clip.start).mul_f64(speed).unwrap_or(Time::ZERO), Pick::AtOrBefore)
+    }
+}
+
+/// How much earlier than its start a clip draws (its transition's lead), and how much longer than
+/// its end (the next clip's dissolve or wipe).
+pub(crate) fn lead_and_tail(project: &Project, clip: &Clip) -> (Time, Time) {
+    let of = |c: &Clip| transition_of(c, &mut Vec::new());
+    let end = project.frame_rate.frame_round(clip.end());
+    let next = project
+        .clips
+        .iter()
+        .find(|c| c.kind == ClipKind::Video && c.track == clip.track && project.frame_rate.frame_round(c.start) == end);
+    let next = next.map(|c| of(c)).filter(|t| matches!(t.kind, Kind::Dissolve | Kind::Wipe));
+    (of(clip).before, next.map_or(Time::ZERO, |t| (t.duration - t.before).max(Time::ZERO)))
+}
+
+/// The number of the frame shown at `time` (on the container's clock) of a file whose pictures
+/// start at `start`.
+pub(crate) fn frame_shown(index: &splice_media::FrameIndex, start: Time, time: Time, pick: Pick) -> usize {
+    let t = match pick {
+        Pick::First => return 0,
+        Pick::Before => time - start - SAMPLE_TOLERANCE,
+        Pick::AtOrBefore => time - start + SAMPLE_TOLERANCE,
+    };
+    if t < Time::ZERO { 0 } else { index.frame_at_time(t) }
 }

@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use splice_media::{
-    ColorOverride, Direction, FrameCache, FrameIndex, HwPreference, IndexCache, Matrix, ReadAhead, VideoDecoder,
-    VideoFrame, VideoInfo, VideoOptions,
+    Direction, FrameCache, FrameIndex, HwPreference, IndexCache, ReadAhead, VideoDecoder, VideoFrame, VideoInfo,
+    VideoOptions,
 };
 use splice_render::{Compositor, Gpu, GpuFrame, Layer, Linearize, Uploader, wgpu};
 
@@ -65,6 +65,8 @@ struct DisplayEncoder {
     /// The same with the picture's alpha kept (colour unpremultiplied): a picture read back
     /// for its colours where the source is transparent matters (the eyedropper).
     alpha_pipeline: wgpu::RenderPipeline,
+    /// For a picture of another size than the display texture.
+    scaled_pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
 }
 
@@ -77,6 +79,14 @@ struct VOut { @builtin(position) pos: vec4<f32> };
     o.pos = vec4<f32>(p[i], 0.0, 1.0);
     return o;
 }
+struct Scaled { @builtin(position) pos: vec4<f32>, @location(0) at: vec2<f32> };
+@vertex fn vs_scaled(@builtin(vertex_index) i: u32) -> Scaled {
+    var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+    var o: Scaled;
+    o.pos = vec4<f32>(p[i], 0.0, 1.0);
+    o.at = vec2(p[i].x + 1.0, 1.0 - p[i].y) * 0.5;
+    return o;
+}
 fn encode(c: f32) -> f32 {
     let x = clamp(c, 0.0, 1.0);
     return select(1.055 * pow(x, 1.0 / 2.4) - 0.055, 12.92 * x, x <= 0.0031308);
@@ -84,6 +94,19 @@ fn encode(c: f32) -> f32 {
 @fragment fn fs(v: VOut) -> @location(0) vec4<f32> {
     let c = textureLoad(src, vec2<i32>(v.pos.xy), 0);
     return vec4<f32>(encode(c.r), encode(c.g), encode(c.b), 1.0);
+}
+// A picture drawn at a reduced resolution, scaled to the monitor (between its encoded values).
+fn encoded(p: vec2<i32>) -> vec3<f32> {
+    let c = textureLoad(src, clamp(p, vec2(0), vec2<i32>(textureDimensions(src)) - 1), 0);
+    return vec3<f32>(encode(c.r), encode(c.g), encode(c.b));
+}
+@fragment fn fs_scaled(v: Scaled) -> @location(0) vec4<f32> {
+    let p = v.at * vec2<f32>(textureDimensions(src)) - 0.5;
+    let q = vec2<i32>(floor(p));
+    let f = p - floor(p);
+    let top = mix(encoded(q), encoded(q + vec2(1, 0)), f.x);
+    let bottom = mix(encoded(q + vec2(0, 1)), encoded(q + vec2(1, 1)), f.x);
+    return vec4<f32>(mix(top, bottom, f.y), 1.0);
 }
 @fragment fn fs_alpha(v: VOut) -> @location(0) vec4<f32> {
     let c = textureLoad(src, vec2<i32>(v.pos.xy), 0);
@@ -117,13 +140,13 @@ impl DisplayEncoder {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let make = |entry: &str| {
+        let make = |vertex: &str, entry: &str| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("monitor encode"),
                 layout: Some(&pl),
                 vertex: wgpu::VertexState {
                     module: &module,
-                    entry_point: Some("vs"),
+                    entry_point: Some(vertex),
                     compilation_options: Default::default(),
                     buffers: &[],
                 },
@@ -144,14 +167,16 @@ impl DisplayEncoder {
                 cache: None,
             })
         };
-        let pipeline = make("fs");
-        let alpha_pipeline = make("fs_alpha");
-        DisplayEncoder { pipeline, alpha_pipeline, layout }
+        let pipeline = make("vs", "fs");
+        let alpha_pipeline = make("vs", "fs_alpha");
+        let scaled_pipeline = make("vs_scaled", "fs_scaled");
+        DisplayEncoder { pipeline, alpha_pipeline, scaled_pipeline, layout }
     }
 }
 
 /// Encodes the texture bound in `bind` into `display` (sRGB-encoded 8-bit for egui).
-fn encode_pass(ctx: &GpuContext, display: &wgpu::Texture, bind: &wgpu::BindGroup, alpha: bool) {
+fn encode_pass(ctx: &GpuContext, display: &wgpu::Texture, bind: &wgpu::BindGroup, alpha: bool, scaled: bool) {
+    let e = &ctx.encoder;
     let view = display.create_view(&Default::default());
     let mut enc = ctx.gpu.device.create_command_encoder(&Default::default());
     {
@@ -168,7 +193,11 @@ fn encode_pass(ctx: &GpuContext, display: &wgpu::Texture, bind: &wgpu::BindGroup
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(if alpha { &ctx.encoder.alpha_pipeline } else { &ctx.encoder.pipeline });
+        pass.set_pipeline(match (scaled, alpha) {
+            (true, _) => &e.scaled_pipeline,
+            (false, true) => &e.alpha_pipeline,
+            (false, false) => &e.pipeline,
+        });
         pass.set_bind_group(0, bind, &[]);
         pass.draw(0..3, 0..1);
     }
@@ -187,6 +216,8 @@ pub struct MonitorView {
     pub presented: u64,
     /// Time spent composing and encoding the last picture, ms.
     pub last_ms: f64,
+    /// The size the last picture presented was composed at (reduced: less than [`Self::size`]).
+    pub composed: (u32, u32),
     /// Keep the picture's alpha in the display texture (unpremultiplied colour; a picture read
     /// back, not shown).
     pub keep_alpha: bool,
@@ -201,6 +232,7 @@ impl Default for MonitorView {
             texture_id: None,
             presented: 0,
             last_ms: 0.0,
+            composed: (0, 0),
             keep_alpha: false,
         }
     }
@@ -274,9 +306,8 @@ impl MonitorView {
     /// render engine's thread) for display, counting the picture.
     pub fn present_from(&mut self, ctx: &GpuContext, source: &wgpu::Texture, ms: f64) {
         let Some(display) = &self.display else { return };
-        if Some((source.width(), source.height())) != self.size() {
-            return;
-        }
+        self.composed = (source.width(), source.height());
+        let scaled = Some(self.composed) != self.size();
         let bind = ctx.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("monitor encode (engine frame)"),
             layout: &ctx.encoder.layout,
@@ -285,7 +316,7 @@ impl MonitorView {
                 resource: wgpu::BindingResource::TextureView(&source.create_view(&Default::default())),
             }],
         });
-        encode_pass(ctx, display, &bind, self.keep_alpha);
+        encode_pass(ctx, display, &bind, self.keep_alpha, scaled);
         self.presented += 1;
         self.last_ms = ms;
     }
@@ -327,7 +358,7 @@ impl MonitorView {
 
     fn encode(&self, ctx: &GpuContext) {
         let (Some(display), Some(bind)) = (&self.display, &self.bind) else { return };
-        encode_pass(ctx, display, bind, self.keep_alpha);
+        encode_pass(ctx, display, bind, self.keep_alpha, false);
     }
 
     /// Reads the display texture back (tests): RGBA8, row-major.
@@ -363,27 +394,6 @@ impl MonitorView {
         drop(data);
         buf.unmap();
         Some((w, h, out))
-    }
-}
-
-/// The colour override for a media item's `colorMatrix`.
-/// The matrix a media item asks for: the forced reading (`colorMatrixOverride`, which the colour
-/// rule writes for 240M/FCC-tagged sources) before `colorMatrix`.
-pub fn media_matrix(m: &splice_model::schema::Media) -> Option<&str> {
-    m.extra
-        .get(splice_engine::reference::MATRIX_OVERRIDE_FIELD)
-        .and_then(serde_json::Value::as_str)
-        .or(m.color_matrix.as_deref())
-}
-
-pub fn color_override(matrix: Option<&str>) -> ColorOverride {
-    ColorOverride {
-        matrix: match matrix {
-            Some("bt601") => Some(Matrix::Bt601),
-            Some("bt709") => Some(Matrix::Bt709),
-            _ => None,
-        },
-        ..Default::default()
     }
 }
 
@@ -531,11 +541,11 @@ enum Slot {
     Failed(String),
 }
 
-/// Open streams by file and colour override, opened in the background.
+/// Open streams by file, opened in the background.
 pub struct Streams {
     cache: Arc<FrameCache>,
     index_cache: Option<Arc<IndexCache>>,
-    slots: HashMap<(PathBuf, ColorOverride), (Slot, Instant)>,
+    slots: HashMap<PathBuf, (Slot, Instant)>,
     /// Most streams kept open (least recently used ones close).
     pub limit: usize,
 }
@@ -555,14 +565,14 @@ impl Streams {
     }
 
     /// The stream for a file, starting to open it if needed.
-    pub fn get(&mut self, path: &Path, color: ColorOverride) -> StreamState<'_> {
-        let key = (path.to_path_buf(), color);
+    pub fn get(&mut self, path: &Path) -> StreamState<'_> {
+        let key = path.to_path_buf();
         if !self.slots.contains_key(&key) {
             self.evict();
             let (tx, rx) = channel();
             let (p, cache, index_cache) = (path.to_path_buf(), self.cache.clone(), self.index_cache.clone());
             let _ = std::thread::Builder::new().name("splice-open".into()).spawn(move || {
-                let _ = tx.send(open_stream(&p, color, cache, index_cache));
+                let _ = tx.send(open_stream(&p, cache, index_cache));
             });
             self.slots.insert(key.clone(), (Slot::Opening(rx), Instant::now()));
         }
@@ -584,10 +594,10 @@ impl Streams {
     }
 
     /// Blocks until the stream for a file is open or failed (tests).
-    pub fn wait_open(&mut self, path: &Path, color: ColorOverride, timeout: std::time::Duration) -> Result<(), String> {
+    pub fn wait_open(&mut self, path: &Path, timeout: std::time::Duration) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
         loop {
-            match self.get(path, color) {
+            match self.get(path) {
                 StreamState::Ready(_) => return Ok(()),
                 StreamState::Failed(e) => return Err(e.to_string()),
                 StreamState::Opening if Instant::now() > deadline => return Err("timed out opening".into()),
@@ -598,7 +608,7 @@ impl Streams {
 
     /// Pauses every stream but `keep`.
     pub fn pause_others(&mut self, keep: Option<&Path>) {
-        for ((p, _), (slot, _)) in self.slots.iter_mut() {
+        for (p, (slot, _)) in self.slots.iter_mut() {
             if Some(p.as_path()) != keep
                 && let Slot::Ready(s) = slot
             {
@@ -609,7 +619,7 @@ impl Streams {
 
     /// Forgets a file (relinked or replaced).
     pub fn forget(&mut self, path: &Path) {
-        self.slots.retain(|(p, _), _| p != path);
+        self.slots.retain(|p, _| p != path);
     }
 
     fn evict(&mut self) {
@@ -620,19 +630,13 @@ impl Streams {
     }
 }
 
-fn open_stream(
-    path: &Path,
-    color: ColorOverride,
-    cache: Arc<FrameCache>,
-    index_cache: Option<Arc<IndexCache>>,
-) -> Result<Stream, String> {
+fn open_stream(path: &Path, cache: Arc<FrameCache>, index_cache: Option<Arc<IndexCache>>) -> Result<Stream, String> {
     splice_media::init();
     let hw = match std::env::var("SPLICE_HW").as_deref() {
         Ok("none") | Err(_) => HwPreference::Software,
         Ok(_) => HwPreference::Auto,
     };
-    let options =
-        VideoOptions { hw, threads: Some(VideoOptions::threads_for(2)), color, index_cache, ..Default::default() };
+    let options = VideoOptions { hw, threads: Some(VideoOptions::threads_for(2)), index_cache, ..Default::default() };
     let dec = VideoDecoder::open(path, &options).map_err(|e| format!("{}: {e}", path.display()))?;
     let info = dec.info().clone();
     let index = dec.index().clone();

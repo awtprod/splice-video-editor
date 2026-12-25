@@ -10,6 +10,7 @@
 use egui::{Color32, Rect, RichText, Sense, Stroke, Ui, vec2};
 use splice_model::schema::{Clip, Grade, Mask};
 use splice_model::secondary::{self, Correction, Qualifier, Range, Secondary};
+use splice_model::track::Target;
 use splice_model::{ClipId, ValidProject};
 
 use crate::app::SpliceApp;
@@ -54,8 +55,9 @@ pub struct SecondariesPanel {
 
 impl SecondariesPanel {
     /// Ends what belongs to the correction in hand (or to the sequence or project it is of): the
-    /// drag, the eyedropper and "Show selection".
+    /// drag, the eyedropper, "Show selection" and a name typed.
     pub(crate) fn let_go(&mut self) {
+        self.name = None;
         self.preview = None;
         self.picking = None;
         self.show = false;
@@ -435,7 +437,7 @@ impl SpliceApp {
                     let text = text.trim().to_string();
                     self.change_one(clip, s.id, true, |s| s.name = Some(text).filter(|t| !t.is_empty()));
                 }
-            } else if r.has_focus() {
+            } else if r.has_focus() && text != name {
                 self.secondaries.name = Some((clip.id.clone(), s.id, text));
             }
         });
@@ -818,6 +820,7 @@ impl SpliceApp {
         if s.window.is_none() {
             return;
         }
+        self.track_ui(ui, &clip0.id, Target::Window(s.id));
         for ((field, ..), range) in MASK_FIELDS.iter().zip(MASK_SLIDERS) {
             if let Some(p) = grade::secondary_prop(s.id, &format!("window.{field}")) {
                 self.secondary_value(ui, clip0, clip, p, range, name);

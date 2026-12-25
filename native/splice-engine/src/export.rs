@@ -400,12 +400,12 @@ pub fn check_sequence(seq: &Project) -> Result<()> {
 }
 
 /// Why an export stops at media with no file, in the reference's words: an offline item asks to
-/// relink; a file that is simply not there is unavailable.
+/// relink; a file that is simply not there is unavailable (a proxy of it may be, and is not used).
 pub fn unavailable(m: &splice_model::schema::Media) -> EngineError {
     EngineError::Plan(if m.offline == Some(true) {
         format!("Relink {} before exporting.", m.name)
     } else {
-        "Media file is unavailable".into()
+        format!("Media file is unavailable: the original of {} is missing. Relink it before exporting.", m.name)
     })
 }
 

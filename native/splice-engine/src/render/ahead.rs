@@ -26,8 +26,10 @@ pub struct Shape {
     layout: splice_media::PixelLayout,
     color: ColorInfo,
     alpha: AlphaMode,
-    width: u32,
-    height: u32,
+    /// The size of its samples when it is not halved for a reduced playback resolution, and of
+    /// what it shows (a proxy's: the original's).
+    size: (u32, u32),
+    full: (u32, u32),
     aspect: Option<splice_media::Rational>,
 }
 
@@ -37,16 +39,16 @@ impl Shape {
             layout: f.layout.clone(),
             color: f.color,
             alpha: f.alpha,
-            width: f.width,
-            height: f.height,
+            size: if f.halvings > 0 { f.full } else { (f.width, f.height) },
+            full: f.full,
             aspect: f.sample_aspect_ratio,
         }
     }
 
     /// Whether the frame's picture is of this kind.
     fn is_of(&self, f: &VideoFrame) -> bool {
-        (self.color, self.alpha, self.width, self.height) == (f.color, f.alpha, f.width, f.height)
-            && self.layout == f.layout
+        let size = f.halvings > 0 || self.size == (f.width, f.height);
+        size && (self.color, self.alpha, self.full) == (f.color, f.alpha, f.full) && self.layout == f.layout
     }
 
     /// Of a picture made on the graphics processor (a developed one).
@@ -55,22 +57,37 @@ impl Shape {
             layout: f.layout.clone(),
             color: f.color,
             alpha: f.alpha,
-            width: f.width,
-            height: f.height,
+            size: (f.width, f.height),
+            full: f.full,
             aspect: f.sample_aspect_ratio,
         }
     }
 
-    /// A nested sequence's frame, as `splice_render::Canvas::to_frame` gives it.
-    fn nested(width: u32, height: u32) -> Option<Shape> {
-        let color = ColorInfo { range: splice_media::Range::Limited, ..rgba_frame(1, 1, vec![0; 4]).color };
-        let layout = layout_of(Pixel::RGBA64LE)?;
-        Some(Shape { layout, color, alpha: AlphaMode::Premultiplied, width, height, aspect: None })
+    /// Of the proxy of a file whose pictures are like this (`splice_media::proxy`).
+    fn proxy(&self) -> Option<Shape> {
+        let layout = layout_of(Pixel::YUV422P10LE)?;
+        Some(Shape { layout, size: splice_media::proxy::size(self.full, 1), ..self.clone() })
     }
 
-    /// A picture of 16 by 16 of this kind that says it has this size.
-    fn stand_in(&self, engine: &mut Engine, gpu: &Gpu) -> Result<Arc<GpuFrame>> {
-        let key = format!("{self:?}");
+    /// Its size when it is asked to be halved `reduce` times.
+    fn reduced(&self, reduce: u8) -> (u32, u32) {
+        let (w, h) = self.size;
+        let n = if self.layout.has_alpha { 0 } else { splice_media::reduce::halvings(w, h, reduce) };
+        (w.div_ceil(1 << n), h.div_ceil(1 << n))
+    }
+
+    /// A nested sequence's frame, as `splice_render::Canvas::to_frame` gives it, drawn at
+    /// `size`.
+    fn nested(size: (u32, u32), full: (u32, u32)) -> Option<Shape> {
+        let color = ColorInfo { range: splice_media::Range::Limited, ..rgba_frame(1, 1, vec![0; 4]).color };
+        let layout = layout_of(Pixel::RGBA64LE)?;
+        Some(Shape { layout, color, alpha: AlphaMode::Premultiplied, size, full, aspect: None })
+    }
+
+    /// A picture of 16 by 16 of this kind that says it has this size, halved `reduce` times.
+    fn stand_in(&self, engine: &mut Engine, gpu: &Gpu, reduce: u8) -> Result<Arc<GpuFrame>> {
+        let (width, height) = self.reduced(reduce);
+        let key = format!("{width} {height} {self:?}");
         if let Some(f) = engine.ahead.stand_ins.get(&key) {
             return Ok(f.clone());
         }
@@ -81,7 +98,8 @@ impl Shape {
         });
         let frame = VideoFrame::from_planes(16, 16, self.layout.clone(), planes.collect(), self.color);
         let mut f = engine.uploader.upload(gpu, &frame)?;
-        (f.alpha, f.width, f.height, f.sample_aspect_ratio) = (self.alpha, self.width, self.height, self.aspect);
+        (f.alpha, f.width, f.height, f.full) = (self.alpha, width, height, self.full);
+        f.sample_aspect_ratio = self.aspect;
         let f = Arc::new(f);
         if engine.ahead.stand_ins.len() >= KINDS {
             engine.ahead.stand_ins.clear();
@@ -220,6 +238,7 @@ impl Engine {
             let mut f = engine.uploader.upload(gpu, &solid(2, 2, [255; 4]))?;
             f.width = (f64::from(plan.width) * detail) as u32;
             f.height = (f64::from(plan.height) * detail) as u32;
+            f.full = (f.width, f.height);
             let ink = [0.0, 0.0, f64::from(plan.width), f64::from(plan.height)];
             Ok(Some(Picture { title: Some((detail, ink)), rolls, ..Picture::at(Arc::new(f)) }))
         };
@@ -230,28 +249,37 @@ impl Engine {
             Content::Video { media, .. } | Content::Still { media, .. } => media,
             Content::Nested { media, plan } => {
                 let m = seq.media_by_id(media).ok_or_else(|| missing(media))?;
+                let by = 1 << self.reduce;
+                let size = (plan.width.div_ceil(by), plan.height.div_ceil(by));
                 if let Some(child) = m.nested_project.as_deref()
                     && !likely
                 {
-                    *all &= self.ahead_plan(gpu, child, plan, (plan.width, plan.height), false, into)?;
+                    *all &= self.ahead_plan(gpu, child, plan, size, false, into)?;
                 }
-                let Some(shape) = Shape::nested(plan.width, plan.height) else { return Ok(None) };
-                return Ok(Some(Picture::at(shape.stand_in(self, gpu)?)));
+                let Some(shape) = Shape::nested(size, (plan.width, plan.height)) else { return Ok(None) };
+                return Ok(Some(Picture::at(shape.stand_in(self, gpu, 0)?)));
             }
         };
         let m = seq.media_by_id(media).ok_or_else(|| missing(media))?;
         let Some(path) = self.resolve(m) else { return Ok(None) };
-        let Some(shape) = self.ahead.shapes.get(&path).cloned() else {
-            *all = false;
-            return Ok(None);
+        let shape = match self.ahead.shapes.get(&path) {
+            Some(s) => s.clone(),
+            None => {
+                *all = false;
+                // A proxy nobody has read yet: what its original says of it.
+                let original = self.original_of(m).filter(|o| *o != path);
+                let like = original.and_then(|o| self.ahead.shapes.get(&o)?.proxy());
+                let Some(like) = like else { return Ok(None) };
+                Arc::new(like)
+            }
         };
         // (A developed picture has its colour already.)
         if self.raw.format(m, &path).is_some() {
-            return Ok(Some(Picture::developed(shape.stand_in(self, gpu)?)));
+            return Ok(Some(Picture::developed(shape.stand_in(self, gpu, 0)?)));
         }
-        let color = self.reading(m, l, shape.color).color;
+        let (color, _) = self.reading(m, l, shape.color);
         let shape = Shape { color, ..(*shape).clone() };
-        Ok(Some(Picture::at(shape.stand_in(self, gpu)?)))
+        Ok(Some(Picture::at(shape.stand_in(self, gpu, self.reduce)?)))
     }
 }
 
@@ -286,7 +314,10 @@ fn likely_colours() -> Vec<(Option<LayerColour>, Option<splice_render::Finish>)>
 #[derive(Default)]
 pub struct Walk {
     project: Option<ValidProject>,
-    size: (u32, u32),
+    /// The monitor's size and how many times its pictures are halved, as they were last, and as
+    /// each number of halvings had it last (playing and at rest may differ).
+    view: View,
+    views: Vec<View>,
     /// Frames to look at, the nearest first.
     frames: VecDeque<i64>,
     /// Frames with files nobody had read, and how many files were known then.
@@ -296,24 +327,33 @@ pub struct Walk {
     likely: Option<i64>,
 }
 
+/// A size a monitor is drawn at, and [`Engine::set_reduce`].
+type View = ((u32, u32), u8);
+
 impl Walk {
-    /// The project as it is now, the playhead's time and the monitor's size. What was looked at
-    /// already, and has not changed, is not looked at again.
-    pub fn follow(&mut self, project: &ValidProject, time: Time, size: (u32, u32)) {
+    /// The project as it is now, the playhead's time, and the monitor's size and how many times
+    /// its pictures are halved ([`Engine::set_reduce`]). What was looked at already, and has not
+    /// changed, is not looked at again.
+    pub fn follow(&mut self, project: &ValidProject, time: Time, view: ((u32, u32), u8)) {
         let p: &Project = project;
         let here = p.frame_rate.frame_floor(time);
         self.likely = Some(here);
         let before = self.project.replace(project.clone());
-        if before.as_ref().is_some_and(|b| ValidProject::ptr_eq(b, project)) && self.size == size {
+        let drawn = self.views.contains(&view);
+        self.view = view;
+        if !drawn {
+            self.views.retain(|v| v.1 != view.1);
+            self.views.push(view);
+        }
+        if before.as_ref().is_some_and(|b| ValidProject::ptr_eq(b, project)) && drawn {
             return;
         }
         let same = before.as_deref().filter(|b| {
-            self.size == size
+            drawn
                 && (b.width, b.height, b.frame_rate) == (p.width, p.height, p.frame_rate)
                 && b.media.len() == p.media.len()
                 && b.media.iter().zip(&p.media).all(|(a, b)| Arc::ptr_eq(a, b))
         });
-        self.size = size;
         let old: HashMap<&ClipId, &Arc<splice_model::schema::Clip>> =
             same.iter().flat_map(|b| b.clips.iter()).map(|c| (&c.id, c)).collect();
         let last = p.frame_rate.frame_floor(p.timeline_end());
@@ -349,11 +389,16 @@ impl Walk {
             },
         };
         let mut into = Ahead::default();
-        match engine.ahead(gpu, project, frame, self.size, likely, &mut into) {
-            Ok(false) if !likely => self.lacking.push(frame),
-            Ok(_) => {}
-            // (A frame that cannot be planned says so when it is drawn.)
-            Err(e) => log::debug!("nothing is made ahead for frame {frame}: {e}"),
+        let mut lacks = false;
+        for view in &self.views {
+            match look(engine, gpu, project, frame, *view, likely, &mut into) {
+                Ok(all) => lacks |= !all && !likely,
+                // (A frame that cannot be planned says so when it is drawn.)
+                Err(e) => log::debug!("nothing is made ahead for frame {frame}: {e}"),
+            }
+        }
+        if lacks {
+            self.lacking.push(frame);
         }
         gpu.prepare(into, false);
         true
@@ -371,7 +416,7 @@ impl Walk {
             return;
         }
         let mut into = Ahead::default();
-        if engine.ahead(gpu, project, frame, self.size, false, &mut into).is_ok() {
+        if look(engine, gpu, project, frame, self.view, false, &mut into).is_ok() {
             gpu.prepare(into, true);
         }
     }
@@ -381,6 +426,22 @@ impl Walk {
         *self = Walk::default();
         gpu.prepare_none();
     }
+}
+
+/// [`Engine::ahead`] for one of the ways a monitor is drawn.
+fn look(
+    engine: &mut Engine,
+    gpu: &Gpu,
+    project: &Project,
+    frame: i64,
+    (size, reduce): View,
+    likely: bool,
+    into: &mut Ahead,
+) -> Result<bool> {
+    let now = std::mem::replace(&mut engine.reduce, reduce);
+    let known = engine.ahead(gpu, project, frame, size, likely, into);
+    engine.reduce = now;
+    known
 }
 
 /// Seconds of playing at normal speed.

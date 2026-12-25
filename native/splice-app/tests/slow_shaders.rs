@@ -18,6 +18,7 @@ use splice_app::effects::ClipFx;
 use splice_app::export::{ExportSettings, Mixdown};
 use splice_app::monitor::MonitorView;
 use splice_app::program::Drawn;
+use splice_app::resolution::Resolution;
 use splice_model::edit::ops::PlaceMode;
 use splice_model::finish::{Finish, Grain, Sharpen};
 use splice_model::schema::ClipKind;
@@ -203,6 +204,7 @@ fn while_playing_the_sound_goes_on_the_picture_before_stays_and_the_late_ones_ar
     let dir = common::scratch("slow-play");
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
     let squares = cut(&mut app, &files(&dir));
+    app.prefs.playback_resolution = Resolution::Automatic;
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
     h.state_mut().run(Command::Seek(rate().frames(84))).unwrap();
     rest(&mut h);
@@ -225,11 +227,13 @@ fn while_playing_the_sound_goes_on_the_picture_before_stays_and_the_late_ones_ar
         heard.push((started.elapsed().as_secs_f64(), a.program.audio.position().unwrap_or(0.0)));
     }
     let a = h.state();
-    let (late, status, at) = (a.program.renderer.dropped(), a.program.audio.status(), a.doc.editor.time.as_secs_f64());
+    let (late, status, at) =
+        (a.program.renderer.counted().1, a.program.audio.status(), a.doc.editor.time.as_secs_f64());
     println!("slowest {worst:?}; {late} late, {stayed} steps with the picture before; at {at:.2} s; {status}");
     assert!(worst < STILL, "the interface stood still for {worst:?}");
     assert!(stayed > 0 && late > 5, "the cut was not late: {stayed} steps, {late} frames");
     assert_eq!(last, Seen::Hidden, "the picture came while playing");
+    assert_eq!(a.program.renderer.halvings(), 0, "a smaller picture would not have come sooner");
     // The sound kept time from its first moment on, and the playhead with it.
     assert!(!status.contains("wall clock"), "{status}");
     let first = heard.iter().position(|(_, p)| *p > 3.55).expect("sound");
@@ -237,7 +241,7 @@ fn while_playing_the_sound_goes_on_the_picture_before_stays_and_the_late_ones_ar
     let ran = (to.1 - from.1) / (to.0 - from.0);
     assert!((0.9..1.1).contains(&ran), "the sound ran at {ran:.2} of its speed");
     assert!((to.1 - at).abs() < 0.3, "the playhead at {at:.2}, the sound at {:.2}", to.1);
-    let dropped = h.query_by_label_contains("frames dropped").is_some();
+    let dropped = h.query_by_label_contains(" dropped").is_some();
     assert!(dropped, "the monitor says that frames were dropped");
     h.state_mut().stop_program();
 }
@@ -261,7 +265,7 @@ fn what_was_made_while_nothing_else_happened_is_not_waited_for() {
     // From here on it would be felt.
     h.state_mut().play_program(1.0);
     step_until(&mut h, "the cut", |a| a.doc.editor.time > rate().frames(110));
-    assert_eq!(h.state().program.renderer.dropped(), 0, "no frame was waited for");
+    assert_eq!(h.state().program.renderer.counted().1, 0, "no frame was waited for");
     assert_eq!(gpu.pipelines(), made, "nothing was left to make");
     assert_eq!(seen(h.state()), Seen::Hidden);
     h.state_mut().stop_program();

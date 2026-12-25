@@ -72,14 +72,23 @@ pub fn at(clip: &Clip, local: f64) -> Vec<SecondaryPlan> {
     list
 }
 
+/// A value of a clip's correction `id` with its keyframes.
+fn animated(clip: &Clip, id: u8, field: &str, local: f64, base: f64, (low, high): (f64, f64)) -> f64 {
+    let keys = clip.keyframes.as_ref().and_then(|k| k.get(&model::key(id, field))).filter(|k| !k.is_empty());
+    keys.map_or(base, |k| {
+        let points: Vec<Point> = k.iter().map(Point::of).collect();
+        curves::curve_value(&points, local, base).clamp(low, high)
+    })
+}
+
+/// The window `w` of a clip's correction `id` at one frame.
+pub(crate) fn window_at(clip: &Clip, id: u8, w: &splice_model::schema::Mask, local: f64) -> splice_render::Mask {
+    let animate = |name: &str, base, bounds| animated(clip, id, &format!("window.{name}"), local, base, bounds);
+    crate::effects::render_mask(&crate::effects::mask_plan(w, animate))
+}
+
 fn evaluate(clip: &Clip, s: &model::Secondary, local: f64) -> SecondaryPlan {
-    let animate = |field: &str, base: f64, (low, high): (f64, f64)| {
-        let keys = clip.keyframes.as_ref().and_then(|k| k.get(&model::key(s.id, field))).filter(|k| !k.is_empty());
-        keys.map_or(base, |k| {
-            let points: Vec<Point> = k.iter().map(Point::of).collect();
-            curves::curve_value(&points, local, base).clamp(low, high)
-        })
-    };
+    let animate = |field: &str, base: f64, bounds| animated(clip, s.id, field, local, base, bounds);
     let mut c = s.correction.clone().unwrap_or_default();
     for (name, slot) in [
         ("exposure", &mut c.exposure),
@@ -95,10 +104,7 @@ fn evaluate(clip: &Clip, s: &model::Secondary, local: f64) -> SecondaryPlan {
         let (low, high, default) = model::field(name).expect("a field");
         *slot = Some(animate(name, slot.unwrap_or(default), (low, high)));
     }
-    let window = s.window.as_ref().filter(|w| w.enabled != Some(false)).map(|w| {
-        let plan = crate::effects::mask_plan(w, |name, base, bounds| animate(&format!("window.{name}"), base, bounds));
-        crate::effects::render_mask(&plan)
-    });
+    let window = s.window.as_ref().filter(|w| w.enabled != Some(false)).map(|w| window_at(clip, s.id, w, local));
     let drawn = Secondary {
         qualifier: s.qualifier.as_ref().and_then(qualifier),
         window,

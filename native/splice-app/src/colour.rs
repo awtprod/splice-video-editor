@@ -125,8 +125,8 @@ pub fn wheel_rgb(p: egui::Vec2, reach: f64) -> [f64; 3] {
 /// The colour page's state.
 #[derive(Default)]
 pub struct ColourPage {
-    /// What Copy grade took.
-    pub clipboard: Option<GradeCopy>,
+    /// What Copy grade took, and the file of the clip it is from ([`splice_model::track::footage`]).
+    pub clipboard: Option<(GradeCopy, Option<String>)>,
     /// A control being dragged: the clip's grade as it is so far (on the monitor, not an edit
     /// yet).
     pub preview: Option<(ClipId, Option<ClipColor>)>,
@@ -175,6 +175,7 @@ impl SpliceApp {
         let graded = self.graded_project();
         let graded = self.secondaries_shown(graded);
         let shown = self.effects_shown(graded);
+        let shown = self.tracking_shown(shown);
         self.title_shown(shown)
     }
 
