@@ -2041,6 +2041,34 @@ impl Engine {
         }
     }
 
+    /// Opens a decoder of `path` with `open`. While playing, a file that did not open is not tried
+    /// again for each picture (it may take a disk seconds to say so).
+    pub(crate) fn try_open(
+        &mut self,
+        path: &Path,
+        open: impl FnOnce(&mut Engine) -> splice_media::Result<PooledDecoder>,
+    ) -> Result<PooledDecoder> {
+        let stamp = self.stamp_of(path);
+        let failed = |e| EngineError::Media(path.display().to_string(), e);
+        if let Some((at, of, e)) = self.unopened.get(path)
+            && self.in_session
+            && *of == stamp
+            && at.elapsed() < REOPEN
+        {
+            return Err(failed(e.clone()));
+        }
+        match open(self) {
+            Ok(d) => {
+                self.unopened.remove(path);
+                Ok(d)
+            }
+            Err(e) => {
+                self.unopened.insert(path.to_path_buf(), (Instant::now(), stamp, e.clone()));
+                Err(failed(e))
+            }
+        }
+    }
+
     fn open(&mut self, path: &Path) -> Result<&mut Source> {
         self.uses += 1;
         let uses = self.uses;
@@ -2074,23 +2102,8 @@ impl Engine {
                     None => break,
                 }
             }
-            // Playing, one that did not open is not tried again for each picture.
-            if let Some((at, of, e)) = self.unopened.get(path)
-                && self.in_session
-                && *of == stamp
-                && at.elapsed() < REOPEN
-            {
-                return Err(EngineError::Media(path.display().to_string(), e.clone()));
-            }
             let reduce = self.reduce_for(self.drawing);
-            let decoder = match self.pool.checkout_at(path, reduce) {
-                Ok(d) => d,
-                Err(e) => {
-                    self.unopened.insert(path.to_path_buf(), (Instant::now(), stamp, e.clone()));
-                    return Err(EngineError::Media(path.display().to_string(), e));
-                }
-            };
-            self.unopened.remove(path);
+            let decoder = self.try_open(path, |e| e.pool.checkout_at(path, reduce))?;
             let info = decoder.info();
             let start_offset = info.start_offset.to_time_nearest().unwrap_or(Time::ZERO);
             let frames = info.frame_count as u64;

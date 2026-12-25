@@ -27,6 +27,11 @@ fn exact(f: &VideoFrame, n: u64, what: &str) {
 }
 
 fn long_gop(dir: &Path, name: &str, frames: u32) -> Option<PathBuf> {
+    grouped(dir, name, frames, "25")
+}
+
+/// H.264 with a keyframe every `group` pictures.
+fn grouped(dir: &Path, name: &str, frames: u32, group: &str) -> Option<PathBuf> {
     if !tm::has_encoder("libx264") {
         eprintln!("SKIP: no libx264");
         assert!(std::env::var_os("SPLICE_TEST_REQUIRE_ALL").is_none());
@@ -47,9 +52,9 @@ fn long_gop(dir: &Path, name: &str, frames: u32) -> Option<PathBuf> {
                 "-bf",
                 "3",
                 "-g",
-                "25",
+                group,
                 "-x264-params",
-                "log-level=error",
+                "log-level=error:scenecut=0",
             ],
             ..Default::default()
         },
@@ -703,22 +708,7 @@ fn damaged(dir: &Path, name: &str, from: usize, to: usize) -> Option<PathBuf> {
     let file = dir.join(name);
     let s = |p: &Path| p.to_string_lossy().into_owned();
     tm::ffmpeg(&["-i", &s(&plain), "-c", "copy", "-movflags", "+faststart", &s(&file)]);
-    let probe = std::process::Command::new(tm::ffprobe_program())
-        .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pos,size", "-of", "csv=p=0"])
-        .arg(&file)
-        .output()
-        .unwrap();
-    // (In the order they are decoded, which differs from the numbers by a few.)
-    let packets: Vec<(usize, usize)> = String::from_utf8_lossy(&probe.stdout)
-        .lines()
-        .filter_map(|l| l.trim().split_once(',').map(|(n, at)| (at.parse().unwrap(), n.parse().unwrap())))
-        .collect();
-    assert_eq!(packets.len(), 200);
-    let mut bytes = std::fs::read(&file).unwrap();
-    for (at, n) in &packets[from..to] {
-        bytes[*at..at + n].fill(0);
-    }
-    std::fs::write(&file, bytes).unwrap();
+    tm::zero_packets(&file, &file, from..to);
     Some(file)
 }
 
@@ -745,7 +735,7 @@ fn a_picture_that_cannot_be_decoded_is_told_at_its_place() {
             let got = ra.wait_due(g, n, direction, WAIT).unwrap_or_else(|| panic!("nothing for {n}"));
             assert_eq!((got.number(), got.picture().is_some()), (n, there[n as usize]), "{direction:?} by {step}");
             let tried = ra.stats();
-            // (A try is a seek here: up to two for each, and it is at most its queue ahead.)
+            // (It is at most its queue ahead.)
             let come = n.abs_diff(from) / step + 1;
             assert!(tried.seeks <= 2 * (come + 5), "{n}: {tried:?}");
             let next = if direction == Direction::Forward { Some(n + step) } else { n.checked_sub(step) };
@@ -766,18 +756,20 @@ fn a_picture_that_cannot_be_decoded_is_told_at_its_place() {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(ra.take_due(g, first + 1, Direction::Forward).0.map(|f| f.frame_number), Some(first - 1));
-        assert!(ra.failing().is_some());
+        assert_eq!(ra.reached(), Some(first + 1), "what is lost is behind it");
+        assert!(ra.failing().is_none(), "damage is no failure to read");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// What the decoder found out for a request that was replaced meanwhile is still known: on a disk
-/// that takes long to fail nobody waits for the answer.
+/// That the file could not be read for a request that was replaced meanwhile is still known: on a
+/// disk that takes long to fail nobody waits for the answer.
 #[test]
 fn a_failure_is_known_though_nobody_waits_for_it_any_more() {
     let dir = tm::scratch("ra-obsolete");
-    let Some(file) = damaged(&dir, "d.mp4", 50, 175) else { return };
+    let Some(file) = long_gop(&dir, "d.mp4", 200) else { return };
     let d = VideoDecoder::open(&file, &VideoOptions::default()).unwrap();
+    d.interrupter().abort();
     let (entered_tx, entered) = std::sync::mpsc::channel();
     let (release, release_rx) = std::sync::mpsc::channel();
     let gated = Gated { d, gate: std::sync::Mutex::new(Some((entered_tx, release_rx))), after: 0 };
@@ -815,6 +807,103 @@ fn one_damaged_picture_costs_no_second_look() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A long group of pictures with a hole in it, or with nothing but its keyframe damaged, is decoded
+/// once however many are lost in it: forwards, and backwards from before and after it. What is shown
+/// is what there is at rest.
+#[test]
+fn a_damaged_group_is_decoded_once() {
+    let dir = tm::scratch("ra-group");
+    let Some(plain) = grouped(&dir, "plain.mp4", 300, "100") else { return };
+    let file = dir.join("front.mp4");
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    tm::ffmpeg(&["-i", &s(&plain), "-c", "copy", "-movflags", "+faststart", &s(&file)]);
+    for (name, damage) in
+        [("a keyframe", 100..101), ("a hole", 120..150), ("over a keyframe", 90..130), ("a long hole", 90..170)]
+    {
+        let bad = dir.join("bad.mp4");
+        tm::zero_packets(&file, &bad, damage);
+        let mut alone = VideoDecoder::open(&bad, &VideoOptions::default()).unwrap();
+        let there: Vec<bool> = (0..300).map(|n| !(85..205).contains(&n) || alone.seek_frame(n).is_ok()).collect();
+        let lost = there.iter().filter(|t| !**t).count();
+        assert!(lost > 0, "{name}");
+        for direction in [Direction::Forward, Direction::Reverse] {
+            let ra = readahead(&bad, &FrameCache::new(64 << 20), 4);
+            let at = |i: u64| if direction == Direction::Forward { i } else { 299 - i };
+            let g = ra.play(at(0), direction, 1);
+            for n in (0..300).map(at) {
+                let got = ra.wait_due(g, n, direction, WAIT).unwrap_or_else(|| panic!("{name}: nothing for {n}"));
+                let shown = (got.number(), got.picture().is_some());
+                assert_eq!(shown, (n, there[n as usize]), "{name}, {direction:?}");
+            }
+            let stats = ra.stats();
+            assert!(stats.decoded <= 300 && stats.seeks <= 3, "{name}, {direction:?}, {lost} lost: {stats:?}");
+        }
+        // Also for who begins in the middle of it.
+        let first = there.iter().position(|t| !t).unwrap();
+        let from = first + there[first..].iter().take_while(|t| !**t).count() / 2;
+        let ra = readahead(&bad, &FrameCache::new(64 << 20), 4);
+        let g = ra.play(from as u64, Direction::Forward, 1);
+        for (n, there) in there.iter().enumerate().skip(from) {
+            let got = ra.wait_due(g, n as u64, Direction::Forward, WAIT).unwrap();
+            assert_eq!((got.number(), got.picture().is_some()), (n as u64, *there), "{name}, from {from}");
+        }
+        let stats = ra.stats();
+        assert!(stats.decoded <= 300 && stats.seeks <= 2, "{name}, from {from}: {stats:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// That a picture is lost is said of that one only: who comes later gets the last picture there was
+/// before it, if any, and can see how far the decoder is.
+#[test]
+fn who_comes_after_a_lost_picture_is_not_told_of_it() {
+    let dir = tm::scratch("ra-after");
+    let Some(file) = damaged(&dir, "a.mp4", 60, 61) else { return };
+    let ra = readahead(&file, &FrameCache::new(64 << 20), 4);
+    let g = ra.play(50, Direction::Forward, 1);
+    let is_lost = |n: &u64| ra.wait_due(g, *n, Direction::Forward, WAIT).unwrap().picture().is_none();
+    let lost = (50..75).find(is_lost).unwrap();
+    // (Every fourth picture: the one after the lost one is due, and the decoder is past it.)
+    for (from, shown, reached) in [(lost - 4, Some(lost - 4), lost), (lost, None, lost)] {
+        let g = ra.play(from, Direction::Forward, 4);
+        while ra.is_coming(g, lost + 1) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let got = ra.wait_due(g, lost + 1, Direction::Forward, WAIT);
+        assert_eq!(got.map(|f| (f.number(), f.picture().is_some())), shown.map(|n| (n, true)));
+        assert_eq!(ra.reached(), Some(reached));
+    }
+    drop(ra);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Nobody waits for a decoder whose thread has ended (here: a fault in it).
+#[test]
+fn a_thread_that_has_ended_is_not_waited_for() {
+    struct Broken(VideoDecoder);
+    impl std::ops::Deref for Broken {
+        type Target = VideoDecoder;
+        fn deref(&self) -> &VideoDecoder {
+            &self.0
+        }
+    }
+    impl std::ops::DerefMut for Broken {
+        fn deref_mut(&mut self) -> &mut VideoDecoder {
+            panic!("a fault in the decoder (the test's)")
+        }
+    }
+    let dir = tm::scratch("ra-ended");
+    let Some(file) = long_gop(&dir, "e.mp4", 50) else { return };
+    let d = Broken(VideoDecoder::open(&file, &VideoOptions::default()).unwrap());
+    let ra = ReadAhead::new(d, SourceId::for_path(&file).unwrap(), FrameCache::new(1 << 20), 2).unwrap();
+    let g = ra.play(3, Direction::Forward, 1);
+    let t = std::time::Instant::now();
+    assert!(ra.wait_due(g, 3, Direction::Forward, WAIT).is_none());
+    assert!(t.elapsed() < WAIT / 2 && !ra.is_coming(g, 3));
+    drop(ra);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A seek to a damaged picture gives up where going further back cannot help: it does not decode
 /// the whole film before it.
 #[test]
@@ -831,12 +920,25 @@ fn a_seek_to_a_damaged_picture_does_not_go_back_to_the_beginning() {
                 Ok(f) => assert_eq!(f.frame_number, n),
                 Err(e) => {
                     assert!(matches!(e, splice_media::Error::SeekFailed(_)), "{e}");
-                    assert!(d.last_seek.frames_decoded <= 4 * 25, "{n}: {:?}", d.last_seek);
+                    assert!(d.last_seek.frames_decoded <= 2 * 25, "{n}: {:?}", d.last_seek);
+                    let next = d.next_frame().unwrap().unwrap().frame_number;
+                    assert_eq!(next, n + 1, "decoding goes on after it");
                     lost += 1;
                 }
             }
         }
         assert_eq!(lost, 1);
+        // One that is not there because the file ends before it.
+        let bytes = std::fs::read(&file).unwrap();
+        std::fs::write(&file, &bytes[..tm::packets(&file)[170].start]).unwrap();
+        let (mut d, mut lost) = (VideoDecoder::open(&file, &VideoOptions::default()).unwrap(), 0);
+        for n in 150..200 {
+            if d.seek_frame(n).is_err() {
+                assert!(d.last_seek.frames_decoded <= 2 * 25, "{n}: {:?}", d.last_seek);
+                lost += 1;
+            }
+        }
+        assert!((28..=32).contains(&lost), "{lost}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

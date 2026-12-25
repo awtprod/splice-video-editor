@@ -259,6 +259,10 @@ pub struct VideoDecoder {
     next_output: u64,
     /// Packet numbering: the tag of the next packet of the stream read.
     next_packet: u64,
+    /// The time of the first packet sent to the decoder since it was last positioned.
+    began: Option<i64>,
+    /// The picture a seek came to instead of the one it was for: the next one given.
+    passed: Option<ff::frame::Video>,
     last_format: Option<(u32, u32, String)>,
     /// Test hook: fail this many upcoming hardware decodes as the driver would.
     inject_hw_errors: u32,
@@ -378,6 +382,11 @@ fn probe_first_picture(path: &Path, stream: usize, options: &InputOptions) -> Re
             Err(e) => return Err(crate::input::map_err(e)),
         }
     }
+}
+
+/// When a packet's picture is shown (before anything else, if the file does not say).
+fn packet_time(packet: &ff::Packet) -> i64 {
+    packet.pts().or(packet.dts()).unwrap_or(i64::MIN)
 }
 
 fn timecode_of(input: &ff::format::context::Input, stream: usize) -> Option<Timecode> {
@@ -656,6 +665,8 @@ impl VideoDecoder {
             scaler: None,
             next_output: 0,
             next_packet: 0,
+            began: None,
+            passed: None,
             last_format: None,
             inject_hw_errors: 0,
             last_seek: SeekStats::default(),
@@ -697,6 +708,9 @@ impl VideoDecoder {
     /// Decodes the next FFmpeg frame in presentation order, or `None` at the end. Per-frame
     /// failures come back as [`Error::Decode`]; the next call continues after them.
     fn next_raw(&mut self) -> Result<Option<ff::frame::Video>> {
+        if let Some(frame) = self.passed.take() {
+            return Ok(Some(frame));
+        }
         loop {
             let mut frame = ff::frame::Video::empty();
             match self.decoder.receive_frame(&mut frame) {
@@ -741,6 +755,7 @@ impl VideoDecoder {
                                 ffi::set_packet_tag(&mut packet, tag);
                                 self.next_packet = tag + 1;
                             }
+                            self.began.get_or_insert_with(|| packet_time(&packet));
                             match self.decoder.send_packet(&packet) {
                                 Ok(()) => break,
                                 Err(ff::Error::Eof) => break,
@@ -858,6 +873,7 @@ impl VideoDecoder {
         self.eof_sent = false;
         self.finished = false;
         self.consecutive_errors = 0;
+        (self.began, self.passed) = (None, None);
     }
 
     fn seek_to_keyframe(&mut self, k: usize) -> Result<()> {
@@ -914,6 +930,7 @@ impl VideoDecoder {
                             ffi::set_packet_tag(&mut packet, tag);
                             self.next_packet = tag + 1;
                         }
+                        self.began = Some(packet_time(&packet));
                         match self.decoder.send_packet(&packet) {
                             Ok(()) | Err(ff::Error::Eof) => return Ok(true),
                             Err(e) => return Err(Error::Decode(e)),
@@ -967,6 +984,9 @@ impl VideoDecoder {
     /// surface" on long-GOP HEVC, say) is retried from an earlier keyframe, and if that fails
     /// too the seek is completed by a software decoder, which then serves the frames after it
     /// until the next seek. A seek never fails because of the hardware path.
+    ///
+    /// After [`Error::SeekFailed`] (the frame is damaged) decoding goes on: the next frame given is
+    /// the first there is after it.
     pub fn seek_frame(&mut self, n: u64) -> Result<VideoFrame> {
         if self.interrupt.is_aborted() {
             return Err(Error::TimedOut);
@@ -1000,8 +1020,9 @@ impl VideoDecoder {
     /// decoder any decode error fails the attempt; in software, frames that fail to decode
     /// before the target are decoded past.
     ///
-    /// Decoding that came to the target from before it and has no picture there is tried once more
-    /// from further back, no more: the picture is damaged, and it would be from anywhere.
+    /// Decoding that began at the target's own keyframe, met an error or gave a picture before it, and
+    /// came past it, is not tried from further back: the picture is damaged, and it would be from
+    /// anywhere.
     fn seek_exact(&mut self, n: u64, extra: usize, stats: &mut SeekStats) -> Result<VideoFrame> {
         let target = *self.index.pts.get(n as usize).ok_or(Error::OutOfRange(n))?;
         let mut k = match self.index.numbering {
@@ -1014,6 +1035,7 @@ impl VideoDecoder {
             Numbering::OutputOrder => self.index.keyframe_before_number(n as usize),
         }
         .map(|k| k.saturating_sub(extra));
+        let own = k.map(|k| self.index.keyframes[k].pts);
         // A program or transport stream seeks by byte position, and output-order numbering
         // needs to start exactly at a keyframe's packet: a keyframe whose packet has no known
         // position (packets sharing a pack) cannot be sought to, so start from the nearest
@@ -1026,7 +1048,7 @@ impl VideoDecoder {
                 k = i.checked_sub(1);
             }
         }
-        let (mut attempts, mut reached) = (0u32, 0);
+        let mut attempts = 0u32;
         loop {
             attempts += 1;
             stats.attempts += 1;
@@ -1053,13 +1075,17 @@ impl VideoDecoder {
                 }
                 if pts > target {
                     // Landed after the target (a late keyframe, or leading pictures the decoder
-                    // dropped), or passed it without seeing it. Back off further.
+                    // dropped), or passed it without seeing it.
+                    if self.index.numbering == Numbering::OutputOrder {
+                        self.next_output = number;
+                    }
+                    self.passed = Some(frame);
                     break;
                 }
                 before = true;
             }
-            reached += u32::from(before);
-            if reached == 2 {
+            let began = self.began.is_some_and(|at| own.is_none_or(|own| at <= own));
+            if began && (before || errors > 0) {
                 return Err(Error::SeekFailed(n));
             }
             k = match k {

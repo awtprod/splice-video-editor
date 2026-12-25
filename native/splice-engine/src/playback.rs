@@ -23,9 +23,11 @@
 //!
 //! A picture that cannot be decoded (a damaged file) is what its source shows at its place, as it is
 //! at rest and in an export: the frame fails with the decoder's reason, which the decoder's thread
-//! has found out. In a damaged stretch nothing is waited for longer than a late picture is, and
-//! where finding out takes long (a disk with bad sectors) it is said once the last picture is
-//! [`MAX_LAG`] old.
+//! has found out. It is said of that picture only: while the one after it is late, the last picture
+//! there was is up again. (If there was none yet, it still says so.) In a damaged stretch nothing is
+//! waited for longer than a late picture is. Where the file cannot be read at all (a disk with bad
+//! sectors, which takes long to say so) each picture due is told so once the last one is
+//! [`MAX_LAG`] old, until the decoder has read one again.
 //!
 //! A cut starts anew. A clip that begins behind where the decoder of the one before it is, by one
 //! frame or a thousand, is never played by that decoder as it goes on: it has one prepared, or one
@@ -48,7 +50,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use splice_media::{Decoded, Direction, FrameIndex, PooledDecoder, ReadAhead, Time};
+use splice_media::{Decoded, Direction, FrameIndex, PooledDecoder, ReadAhead, Time, VideoFrame};
 use splice_model::{FrameRate, Project};
 use splice_render::Gpu;
 
@@ -151,9 +153,14 @@ struct Worker {
     /// Where decoding began (`due`'s, or a keyframe ahead after a jump), or where the clip did that
     /// it went on to: nothing before that is shown for it.
     from: u64,
-    /// The last frame handed to the engine: shown again while the next one is late, and taken
-    /// once when the program and the multicam viewer show the same angle.
+    /// What it shows, handed to the engine: again while the next one is late, and taken once when
+    /// the program and the multicam viewer show the same angle. That a picture is lost, too.
     shown: Option<Decoded>,
+    /// The last picture there was, for when the one after a lost one is late.
+    picture: Option<VideoFrame>,
+    /// How far its decoder has come: the last frame it handed out or left out. Not what is shown,
+    /// which may be older or a message.
+    reached: u64,
     /// When it was last read for the picture on screen, and in which round of reading
     /// ([`PlaybackSession::round`]); `None`: prepared for a clip ahead.
     used: Option<(Instant, u64)>,
@@ -207,7 +214,8 @@ impl Worker {
 
     /// Leaves where it was for `w`.
     fn go(&mut self, w: &Wanted) {
-        (self.direction, self.step, self.shown, self.rests) = (direction(w.backwards), w.step, None, false);
+        (self.direction, self.step, self.rests) = (direction(w.backwards), w.step, false);
+        (self.shown, self.picture) = (None, None);
         (self.due, self.planned) = (w.spot(), w.spot());
         self.play(w.n);
     }
@@ -256,7 +264,7 @@ impl Worker {
     }
 
     fn play(&mut self, from: u64) {
-        self.from = from;
+        (self.from, self.reached) = (from, from);
         self.generation = self.ahead.play(from, self.direction, self.step);
     }
 }
@@ -608,6 +616,8 @@ impl PlaybackSession {
             rests: false,
             from: w.n,
             shown: None,
+            picture: None,
+            reached: w.n,
             used: None,
         };
         worker.play(w.n);
@@ -731,9 +741,7 @@ impl PlaybackSession {
                     k
                 }
                 None => {
-                    let decoder = self
-                        .checkout(engine, &w.path, streams)
-                        .map_err(|e| crate::EngineError::Media(w.path.display().to_string(), e))?;
+                    let decoder = engine.try_open(&w.path, |e| self.checkout(e, &w.path, streams))?;
                     self.start(engine, w, decoder)?;
                     let k = self.workers.len() - 1;
                     // The resolution went down while it plays: its last picture stays up until
@@ -744,6 +752,7 @@ impl PlaybackSession {
                         o.reduce < engine.reduce && on
                     });
                     let shown = shown.and_then(|o| o.shown.clone());
+                    self.workers[k].picture = shown.clone().and_then(Decoded::picture);
                     self.workers[k].shown = shown;
                     k
                 }
@@ -762,6 +771,7 @@ impl PlaybackSession {
             // What was up before a cut stays only where the clip goes on from it.
             if !same_clip(worker.due, w) && !worker.goes_on(w) {
                 worker.shown = worker.shown.take().filter(|f| f.number() == w.n);
+                worker.picture = None;
                 worker.from = w.n;
             }
             // A clip reached far from where its decoder was prepared for: that goes there, rather
@@ -791,40 +801,35 @@ impl PlaybackSession {
                     let (g, n) = (worker.generation, w.n);
                     worker.ahead.take(g, n).or_else(|| worker.ahead.wait(g, n, left)).map(Decoded::Picture)
                 };
-                // (Nor is one left out between the two clips shown.)
-                let got = got.filter(|f| !worker.left_out(f));
+                worker.reached = worker.ahead.reached().unwrap_or(worker.reached);
                 // Off the step a worker plays at (1.5× speed), the frame is only in the cache.
                 let exact = matches!(&got, Some(Decoded::Picture(f)) if f.frame_number == w.n);
                 let got = match worker.source {
                     Some(id) if self.hold_late && !exact => engine.cache.get(id, w.n).map(Decoded::Picture).or(got),
                     _ => got,
                 };
-                match got {
-                    Some(f) => {
-                        let there = u64::from(f.number() == w.n);
-                        match f {
-                            Decoded::Picture(_) => self.stats.ready += there,
-                            Decoded::Lost(..) => self.stats.lost += there,
-                        }
-                        worker.shown = Some(f);
+                // Late: what is up stays, but that a picture is lost is said of that one only.
+                let late = got.is_none();
+                let picture = || worker.picture.clone().map(Decoded::Picture);
+                worker.shown = got.or_else(picture).or(worker.shown.take());
+                if let Some(Decoded::Picture(f)) = &worker.shown {
+                    worker.picture = Some(f.clone());
+                }
+                if self.hold_late && !has(worker) {
+                    self.repeated |= late && moved && worker.shown.is_some();
+                    self.stats.jumps += u64::from(worker.shown.is_some() && catch_up(worker, w));
+                    if let Some(e) = unreadable(worker, w) {
+                        worker.shown = Some(Decoded::Lost(w.n, e));
                     }
-                    None => self.repeated |= moved && self.hold_late && worker.shown.is_some(),
                 }
-                if self.hold_late
-                    && !has(worker)
-                    && let Some(e) = failing(worker, w)
-                {
-                    worker.shown = Some(Decoded::Lost(w.n, e));
-                    self.stats.lost += 1;
-                }
-                if !has(worker) {
-                    if self.hold_late && worker.shown.is_some() {
+                match &worker.shown {
+                    Some(Decoded::Lost(n, _)) if *n == w.n => self.stats.lost += 1,
+                    Some(Decoded::Picture(f)) if f.frame_number == w.n => self.stats.ready += 1,
+                    Some(_) if self.hold_late => {
                         self.stats.held += 1;
                         engine.standing_in = true;
-                        self.stats.jumps += u64::from(catch_up(worker, w));
-                    } else {
-                        self.stats.missed += 1;
                     }
+                    _ => self.stats.missed += 1,
                 }
             }
             if let Some(f) = &worker.shown
@@ -853,9 +858,9 @@ impl PlaybackSession {
     }
 }
 
-/// Why `w` is late, when its decoder fails at one picture after the other and takes long over it
-/// (a disk with bad sectors): the picture before does not stand in for that for long.
-fn failing(worker: &Worker, w: &Wanted) -> Option<splice_media::Error> {
+/// Why `w` cannot be shown when its file cannot be read (a disk with bad sectors, which takes long to
+/// say so each time): the picture before does not stand in for that for long.
+fn unreadable(worker: &Worker, w: &Wanted) -> Option<splice_media::Error> {
     let late = worker.shown.as_ref()?.number().abs_diff(w.n) as f64;
     (late > MAX_LAG * worker.fps * worker.step as f64).then(|| worker.ahead.failing())?
 }
@@ -863,13 +868,12 @@ fn failing(worker: &Worker, w: &Wanted) -> Option<splice_media::Error> {
 /// Starts a decoder that has fallen more than [`MAX_LAG`] behind `w` again at a keyframe ahead of
 /// it: from anywhere else it would first decode pictures whose time has passed.
 fn catch_up(worker: &mut Worker, w: &Wanted) -> bool {
-    let Some(shown) = worker.shown.as_ref().map(Decoded::number) else { return false };
     // Still on its way to where it was sent.
     let behind = |a: u64, b: u64| if w.backwards { a > b } else { a < b };
     if behind(w.n, worker.from) {
         return false;
     }
-    let since = if behind(shown, worker.from) { worker.from } else { shown };
+    let since = if behind(worker.reached, worker.from) { worker.from } else { worker.reached };
     let second = worker.fps * worker.step as f64;
     let lag = w.n.abs_diff(since) as f64 / second.max(1.0);
     if lag < MAX_LAG {
@@ -880,10 +884,11 @@ fn catch_up(worker: &mut Worker, w: &Wanted) -> bool {
         // Reverse play decodes a group of pictures at a time: the end of the one before.
         worker.index.gop_start(w.n.saturating_sub(lead)).checked_sub(1)
     } else {
-        worker.index.next_gop_start(w.n + lead).filter(|k| lag > LOST || (k - w.n) as f64 <= second)
-    };
+        worker.index.next_gop_start(w.n + lead)
+    }
+    .filter(|k| lag > LOST || k.abs_diff(w.n) as f64 <= second);
     match to {
-        Some(to) if behind(shown, to) => {
+        Some(to) if behind(since, to) => {
             worker.play(to);
             true
         }
@@ -894,8 +899,39 @@ fn catch_up(worker: &mut Worker, w: &Wanted) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use splice_media::{Error, FrameCache, VideoDecoder, VideoOptions, readahead::Owned};
+    use splice_media::{Error, FrameCache, VideoDecoder, VideoOptions, readahead::Decoder, readahead::Owned};
     use splice_testmedia as tm;
+    use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+
+    fn open(file: &Path) -> VideoDecoder {
+        VideoDecoder::open(file, &VideoOptions::default()).unwrap()
+    }
+
+    /// A worker of `file` at 24 pictures a second that has been given nothing to do.
+    fn worker(file: &Path, decoder: impl Decoder, cache: Arc<FrameCache>, n: u64) -> Worker {
+        Worker {
+            path: file.to_path_buf(),
+            stamp: None,
+            source: decoder.source_id(),
+            index: decoder.index().clone(),
+            ahead: ReadAhead::for_decoder(decoder, cache, 2).unwrap(),
+            fps: 24.0,
+            reduce: 0,
+            frame_bytes: 0,
+            threads: 1,
+            generation: 0,
+            direction: Direction::Forward,
+            step: 1,
+            due: Spot { n, at: 0, place: None },
+            planned: Spot { n, at: 0, place: None },
+            rests: false,
+            from: n,
+            shown: None,
+            picture: None,
+            reached: n,
+            used: None,
+        }
+    }
 
     /// A decoder far behind goes on from the next keyframe that leaves it time to get there, a
     /// decoder a little late stays where it is, and one already sent ahead is left alone.
@@ -910,30 +946,8 @@ mod tests {
             &dir.join("g.mp4"),
             &tm::Numbered { rate: "24", seconds: 5.0, codec: &codec, ..Default::default() },
         );
-        let dec = VideoDecoder::open(&file, &VideoOptions::default()).unwrap();
-        let index = dec.index().clone();
-        let mut frames = VideoDecoder::open(&file, &VideoOptions::default()).unwrap();
-        let mut at = |n: u64| Some(Decoded::Picture(frames.seek_frame(n).unwrap()));
-        let mut worker = Worker {
-            path: file.clone(),
-            ahead: ReadAhead::for_decoder(Owned(dec), FrameCache::new(1 << 20), 2).unwrap(),
-            stamp: None,
-            source: None,
-            index,
-            fps: 24.0,
-            reduce: 0,
-            frame_bytes: 0,
-            threads: 1,
-            generation: 0,
-            direction: Direction::Forward,
-            step: 1,
-            due: Spot { n: 0, at: 0, place: None },
-            planned: Spot { n: 0, at: 0, place: None },
-            rests: false,
-            from: 0,
-            shown: at(10),
-            used: None,
-        };
+        let mut worker = worker(&file, Owned(open(&file)), FrameCache::new(1 << 20), 0);
+        worker.reached = 10;
         let want = |n: u64, backwards: bool| Wanted {
             path: file.clone(),
             n,
@@ -951,17 +965,17 @@ mod tests {
         assert!(!catch_up(&mut worker, &want(56, false)), "counted from there");
         assert!(catch_up(&mut worker, &want(60, false)));
         assert_eq!(worker.from, 72);
-        (worker.shown, worker.from) = (at(100), 100);
+        (worker.reached, worker.from) = (100, 100);
         assert!(!catch_up(&mut worker, &want(118, false)), "there is no keyframe after it");
         // Backwards: the end of the group of pictures before.
-        (worker.shown, worker.from, worker.direction) = (at(100), 110, Direction::Reverse);
+        (worker.reached, worker.from, worker.direction) = (100, 110, Direction::Reverse);
         assert!(!catch_up(&mut worker, &want(95, true)));
         assert!(catch_up(&mut worker, &want(80, true)));
         assert_eq!(worker.from, 71);
         // Sent ahead to 48 when a cut comes: the clip that starts at 26 is not for it, though 26 is
         // after what it was last asked for; and if it has to be, it goes back there.
         let clip = |place: u64, n: u64, at: i64| Wanted { at, place: Some(place), ..want(n, false) };
-        (worker.shown, worker.direction) = (at(10), Direction::Forward);
+        (worker.reached, worker.direction) = (10, Direction::Forward);
         (worker.due, worker.from) = (clip(1, 24, 24).spot(), 24);
         assert_eq!(worker.off(worker.due, &clip(2, 26, 25), 0), Some(1.0));
         worker.play(48);
@@ -978,12 +992,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A decoder that is late because it fails at one picture after the other: for a moment the
-    /// last picture stays up, then it is said, also when nobody waits any more for the one it failed
-    /// at. One that is late for another reason keeps the picture.
+    /// A decoder that is late because its file cannot be read: for a moment the last picture stays up,
+    /// then it is said, also when nobody waits any more for the one it failed at. One that is late for
+    /// another reason, damage too, keeps the picture.
     #[test]
-    fn a_decoder_that_is_late_for_failing_is_told() {
-        let dir = tm::scratch("failing");
+    fn a_file_that_cannot_be_read_is_told_in_time() {
+        let dir = tm::scratch("unreadable");
         let codec = ["-c:v", "prores_ks", "-pix_fmt", "yuv422p10le"];
         let good = tm::numbered(
             &dir.join("g.mov"),
@@ -994,29 +1008,13 @@ mod tests {
         let n = bytes.len();
         bytes[n * 4 / 10..n * 8 / 10].fill(0);
         std::fs::write(&bad, bytes).unwrap();
-        for (file, fails) in [(&good, false), (&bad, true)] {
-            let dec = VideoDecoder::open(file, &VideoOptions::default()).unwrap();
-            let index = dec.index().clone();
-            let mut worker = Worker {
-                path: file.clone(),
-                ahead: ReadAhead::for_decoder(Owned(dec), FrameCache::new(1 << 20), 2).unwrap(),
-                stamp: None,
-                source: None,
-                index,
-                fps: 24.0,
-                reduce: 0,
-                frame_bytes: 0,
-                threads: 1,
-                generation: 0,
-                direction: Direction::Forward,
-                step: 1,
-                due: Spot { n: 0, at: 0, place: None },
-                planned: Spot { n: 0, at: 0, place: None },
-                rests: false,
-                from: 0,
-                shown: Some(Decoded::Lost(47, Error::OutOfRange(47))),
-                used: None,
-            };
+        for (file, reads) in [(&good, true), (&bad, true), (&good, false)] {
+            let dec = open(file);
+            if !reads {
+                dec.interrupter().abort();
+            }
+            let mut worker = worker(file, Owned(dec), FrameCache::new(1 << 20), 47);
+            worker.shown = Some(Decoded::Lost(47, Error::OutOfRange(47)));
             let want =
                 |n: u64| Wanted { path: file.clone(), n, at: 0, step: 1, pace: 1.0, backwards: false, place: None };
             // It has tried 48, and is sent on before anybody took the answer.
@@ -1027,8 +1025,196 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
             worker.ahead.pause();
-            assert!(failing(&worker, &want(56)).is_none(), "nine frames late");
-            assert_eq!(failing(&worker, &want(57)).is_some(), fails, "ten frames late");
+            assert!(unreadable(&worker, &want(56)).is_none(), "nine frames late");
+            assert_eq!(unreadable(&worker, &want(57)).is_none(), reads, "ten frames late");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One GPU at a time (the Vulkan loader fails when several are opened and closed at once), as in
+    /// the tests outside the crate.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// The turn to use a GPU, a software one, and a monitor of 64×32; `None`: this machine has none.
+    fn monitor() -> Option<(MutexGuard<'static, ()>, Gpu, wgpu::Texture)> {
+        let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = match Gpu::new(&splice_render::GpuOptions { software: true, ..Default::default() }) {
+            Ok(gpu) => gpu,
+            Err(_) if std::env::var_os("SPLICE_ALLOW_NO_GPU").is_some() => return None,
+            Err(e) => panic!("{e}"),
+        };
+        let target = splice_render::Compositor::target(&gpu, 64, 32).unwrap();
+        Some((serial, gpu, target))
+    }
+
+    /// A 64×32 sequence of 24 frames a second that shows the first `seconds` of `file`.
+    fn one_clip(file: &Path, seconds: u32) -> Project {
+        let p = serde_json::json!({"name": "s", "width": 64, "height": 32, "fps": 24,
+            "media": [{"id": "m", "name": "m", "src": file.to_string_lossy(), "type": "video", "duration": seconds}],
+            "clips": [{"id": "a", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": seconds, "in": 0}]});
+        splice_model::migrate::open_any(&p.to_string()).unwrap().project
+    }
+
+    /// The turns a [`Paced`] decoder may take, and whether it waits for more. `None`: any number.
+    #[derive(Default)]
+    struct Turns(Mutex<(Option<u64>, bool)>, Condvar);
+
+    impl Turns {
+        /// As many as it likes from now on.
+        fn free(&self) {
+            *self.0.lock().unwrap() = (None, false);
+            self.1.notify_all();
+        }
+    }
+
+    /// A decoder that takes a turn for each picture it decodes, so that it is as slow as the test
+    /// likes on any machine. (What a seek has cost is paid before the next use.)
+    struct Paced(VideoDecoder, Arc<Turns>, Duration);
+
+    impl std::ops::Deref for Paced {
+        type Target = VideoDecoder;
+        fn deref(&self) -> &VideoDecoder {
+            &self.0
+        }
+    }
+
+    impl std::ops::DerefMut for Paced {
+        fn deref_mut(&mut self) -> &mut VideoDecoder {
+            let sought = self.0.last_seek;
+            let new = std::mem::replace(&mut self.2, sought.elapsed) != sought.elapsed;
+            let mut owed = 1 + if new { u64::from(sought.frames_decoded) } else { 0 };
+            let mut turns = self.1.0.lock().unwrap();
+            while let (Some(left), _) = *turns
+                && owed > 0
+            {
+                let paid = left.min(owed);
+                owed -= paid;
+                *turns = (Some(left - paid), owed > 0);
+                if owed > 0 {
+                    self.1.1.notify_all();
+                    turns = self.1.1.wait(turns).unwrap();
+                }
+            }
+            &mut self.0
+        }
+    }
+
+    /// Late after a lost picture, the last there was is up again, not the message; and the decoder,
+    /// which has come just as far as that, is not taken for one far behind. When it is late because
+    /// the file cannot be read, that is said.
+    #[test]
+    fn who_is_late_after_a_lost_picture_shows_the_last_one_there_was() {
+        let Some((_serial, gpu, target)) = monitor() else { return };
+        let dir = tm::scratch("late-after-lost");
+        let file = tm::numbered(
+            &dir.join("n.mov"),
+            &tm::Numbered {
+                rate: "24",
+                codec: &["-c:v", "prores_ks", "-pix_fmt", "yuv422p10le"],
+                ..Default::default()
+            },
+        );
+        let p = one_clip(&file, 4);
+        let mut e = Engine::new(&gpu, crate::EngineOptions::default());
+        let mut session = PlaybackSession::new(SequenceId::Main, 1.0);
+        (session.hold_late, session.wait) = (true, Duration::from_millis(1));
+        let turns = Arc::new(Turns::default());
+        *turns.0.lock().unwrap() = (Some(0), false);
+        e.begin_frame();
+        let decoder = open(&file);
+        let interrupt = decoder.interrupter();
+        let mut worker = worker(&file, Paced(decoder, turns.clone(), Duration::ZERO), e.cache.clone(), 47);
+        (worker.stamp, worker.due.at) = (e.stamp_of(&file), 47);
+        worker.play(48);
+        worker.from = 0;
+        worker.picture = open(&file).seek_frame(20).ok();
+        worker.shown = Some(Decoded::Lost(47, Error::OutOfRange(47)));
+        worker.used = Some((Instant::now(), 0));
+        session.workers.push(worker);
+        let r = session.render(&mut e, &gpu, &p, p.frame_rate.frames(48), &target);
+        let stats = session.stats();
+        // It fails at 48, and has yet to try the next.
+        interrupt.abort();
+        *turns.0.lock().unwrap() = (Some(1), false);
+        turns.1.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while session.workers[0].ahead.failing().is_none() {
+            assert!(Instant::now() < deadline, "it tries");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let unread = session.render(&mut e, &gpu, &p, p.frame_rate.frames(50), &target);
+        turns.free();
+        assert!(unread.is_err());
+        assert_eq!(r.map(|r| r.sources[0].2).unwrap(), 20);
+        assert_eq!((stats.held, stats.lost, stats.jumps, stats.restarts), (1, 0, 0, 0), "{stats:?}");
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Damage in long groups of pictures, each of which takes longer to decode than a late picture may
+    /// stay: one that is there at rest is never told as lost, and they are shown again soon after the
+    /// damage; both ways, for a keyframe, a hole, and one longer than the decoder puts up with.
+    #[test]
+    fn what_comes_after_damage_is_not_told_as_damaged_by_a_slow_decoder() {
+        let Some((_serial, gpu, target)) = monitor() else { return };
+        if !tm::has_encoder("libx264") {
+            return;
+        }
+        let dir = tm::scratch("slow-damage");
+        let codec = ["-c:v", "libx264", "-g", "96", "-bf", "2", "-movflags", "+faststart"];
+        let extra = ["-x264-params", "log-level=error:scenecut=0"];
+        let good = tm::numbered(
+            &dir.join("g.mp4"),
+            &tm::Numbered { rate: "24", seconds: 16.0, codec: &codec, extra: &extra, ..Default::default() },
+        );
+        for (name, damage) in [("a keyframe", 192..193), ("a hole", 180..215), ("a long hole", 168..260)] {
+            let file = dir.join(format!("{}.mp4", damage.start));
+            tm::zero_packets(&good, &file, damage);
+            let p = one_clip(&file, 16);
+            let mut alone = open(&file);
+            let there: Vec<bool> = (0..384).map(|n| !(160..300).contains(&n) || alone.seek_frame(n).is_ok()).collect();
+            // (Backwards a whole group is decoded before its last picture can be shown: two, where the
+            // keyframe between them is gone.)
+            for (rate, pace, wait) in [(1.0, 3, 12), (-1.0, 12, 20)] {
+                let mut e = Engine::new(&gpu, crate::EngineOptions::default());
+                let mut session = PlaybackSession::new(SequenceId::Main, rate);
+                (session.hold_late, session.wait) = (true, Duration::from_millis(1));
+                let frames: Vec<u64> = if rate > 0.0 { (100..340).collect() } else { (60..340).rev().collect() };
+                let (first, turns) = (frames[0], Arc::new(Turns::default()));
+                e.begin_frame();
+                let mut worker =
+                    worker(&file, Paced(open(&file), turns.clone(), Duration::ZERO), e.cache.clone(), first);
+                worker.stamp = e.stamp_of(&file);
+                worker.due.at = first as i64;
+                worker.direction = direction(rate < 0.0);
+                worker.play(first);
+                session.workers.push(worker);
+                let mut shown = Vec::new();
+                for &f in &frames {
+                    let r = session.render(&mut e, &gpu, &p, p.frame_rate.frames(f as i64), &target);
+                    shown.push(r.ok().map(|r| r.sources[0].2));
+                    // So much decoding for each picture drawn, or less if the decoder is ahead.
+                    *turns.0.lock().unwrap() = (Some(pace), false);
+                    turns.1.notify_all();
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    while *turns.0.lock().unwrap() != (Some(0), true) && !session.workers[0].ahead.is_ahead() {
+                        assert!(Instant::now() < deadline, "{name} at {rate}: the decoder is at {f}");
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+                }
+                let stats = session.stats();
+                assert_eq!((session.workers.len(), stats.restarts, stats.missed), (1, 0, 0), "{name} at {rate}");
+                turns.free();
+                drop(session);
+                let mut late = 0;
+                for (f, shown) in frames.iter().zip(&shown) {
+                    println!("{name} at {rate}: {f} {} {shown:?}", there[*f as usize]);
+                    late = if there[*f as usize] && *shown != Some(*f) { late + 1 } else { 0 };
+                    assert!(shown.is_some() || !there[*f as usize], "{name} at {rate}: {f} is told as lost");
+                    assert!(late <= wait, "{name} at {rate}: {f} is not there");
+                }
+                assert!(shown.contains(&None), "{name} at {rate}: the damage is told");
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1037,19 +1223,11 @@ mod tests {
     /// picture while it plays, but after a while, when it is another version, and at rest.
     #[test]
     fn a_file_that_does_not_open_is_not_tried_for_each_picture() {
-        let gpu = match Gpu::new(&splice_render::GpuOptions { software: true, ..Default::default() }) {
-            Ok(gpu) => gpu,
-            Err(_) if std::env::var_os("SPLICE_ALLOW_NO_GPU").is_some() => return,
-            Err(e) => panic!("{e}"),
-        };
+        let Some((_serial, gpu, target)) = monitor() else { return };
         let dir = tm::scratch("unopened");
         let file = dir.join("no.mov");
         std::fs::write(&file, vec![7u8; 100_000]).unwrap();
-        let project = serde_json::json!({"name": "no", "width": 64, "height": 32, "fps": 24,
-            "media": [{"id": "m", "name": "m", "src": file.to_string_lossy(), "type": "video", "duration": 1}],
-            "clips": [{"id": "a", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0}]});
-        let p = splice_model::migrate::open_any(&project.to_string()).unwrap().project;
-        let target = splice_render::Compositor::target(&gpu, 64, 32).unwrap();
+        let p = one_clip(&file, 1);
         let mut e = Engine::new(&gpu, crate::EngineOptions::default());
         let mut session = PlaybackSession::new(SequenceId::Main, 1.0);
         session.hold_late = true;
@@ -1069,6 +1247,14 @@ mod tests {
         tm::numbered(&file, &tm::Numbered { rate: "24", codec: &["-c:v", "prores_ks"], ..Default::default() });
         assert!(play(&mut e, 4), "another version");
         assert!(tried(&e).is_none());
+        // Nor is one that has been open, when the decoder to play it does not open.
+        let why = (Instant::now(), e.stamp_of(&file), Error::NoVideo);
+        e.unopened.insert(file.clone(), why);
+        let mut session = PlaybackSession::new(SequenceId::Main, 1.0);
+        let mut play = |e: &mut Engine, f: i64| session.render(e, &gpu, &p, p.frame_rate.frames(f), &target).is_ok();
+        assert!(!play(&mut e, 5));
+        e.unopened.get_mut(&file).unwrap().0 -= crate::render::REOPEN;
+        assert!(play(&mut e, 6));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -616,6 +616,33 @@ fn a_prepared_clip_reached_late_is_not_played_up_to_there() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Fast play goes on into another clip of the same file with the decoder it has, whose steps miss
+/// where that begins: no picture from between the two is shown for its first.
+#[test]
+fn fast_play_over_a_cut_shows_nothing_from_between_the_clips() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("play-fast-cut");
+    // (Each a keyframe: those between its steps are not decoded.)
+    let file = numbered(&dir, "n.mov", &["-c:v", "prores_ks", "-pix_fmt", "yuv422p10le"], 4.0);
+    let clip = |id: &str, start: f64, at: f64| json!({"id": id, "mediaId": "m", "type": "video", "track": 1, "start": start, "duration": 1, "in": at});
+    let p = project(json!({"name": "fast", "width": 256, "height": 128, "fps": 24,
+        "media": [{"id": "m", "name": "m", "src": s(&file), "type": "video", "duration": 4}],
+        "clips": [clip("a", 0.0, 0.0), clip("b", 1.0, 28.0 / 24.0)]}));
+    let target = Compositor::target(&gpu, 256, 128).unwrap();
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let mut session = PlaybackSession::new(SequenceId::Main, 3.0);
+    session.hold_late = true;
+    for f in (0..48).step_by(3) {
+        session.render(&mut e, &gpu, &p, p.frame_rate.frames(f), &target).unwrap();
+        let (shown, clip) = (index(&texture(&gpu, &target)), if f < 24 { 0..24 } else { 28..52 });
+        assert!(clip.contains(&shown), "{f}: {shown}");
+        // (The decoder is ahead by the next.)
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(session.stats().restarts, 1, "{:?}", session.stats());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Twenty seconds of H.264 with the index at the front and `from..to` hundredths of it zeroed.
 fn damaged(dir: &Path, name: &str, from: usize, to: usize) -> PathBuf {
     let codec: &[&str] =
