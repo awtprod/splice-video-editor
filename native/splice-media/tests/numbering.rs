@@ -296,12 +296,17 @@ fn make(dir: &Path, codec: &Codec, container: &str, timing: &str) -> Option<(Vec
         ("ordinary", _) => Some((all.collect(), filtered(&file), file)),
         // (Where the clock is finer the muxer can keep them a tick apart: then they are three more.)
         ("one time", "mkv" | "webm" | "mov" | "mp4" | "ts") => {
-            let read = tm::ffprobe_json(&["-show_entries", "frame=pts", file.to_str().unwrap()]);
+            let read = tm::ffprobe_json(&["-show_entries", "frame=pts_time", file.to_str().unwrap()]);
             let times: Vec<&str> =
-                read.split("\"pts\": ").skip(1).map(|t| t.split([',', '\n']).next().unwrap()).collect();
+                read.split("\"pts_time\": \"").skip(1).map(|t| t.split('"').next().unwrap()).collect();
             assert_eq!(times.len() as u64, FRAMES);
             let expected = all.filter(|&n| times.get(n as usize + 1) != Some(&times[n as usize])).collect();
-            Some((expected, filtered(&file), file))
+            // (The `ffmpeg` program goes over to the packets' decoding times once two pictures had
+            // one time, and can be a picture off from there on: by the pictures' own, then.)
+            let times: Vec<f64> = times.iter().map(|t| t.parse().unwrap()).collect();
+            let at = |k: u64| (0..FRAMES).rfind(|&n| times[n as usize] - times[0] < k as f64 / 25.0 + 0.0005);
+            let last = ((times[FRAMES as usize - 1] - times[0]) * 25.0).round() as u64;
+            Some((expected, (0..=last).filter_map(at).collect(), file))
         }
         ("before zero", "mkv" | "webm") => {
             let cut = dir.join(format!("{name}-cut.{container}"));

@@ -505,6 +505,43 @@ impl FrameIndex {
         }
     }
 
+    /// The times of the pictures a decoder handed out (each the number of its packet, of `packets`,
+    /// and its own time), one per frame and rising, and the frame each packet's picture is, -1 for
+    /// none. Of several pictures at one time the last is the frame. One without a time comes a
+    /// `period` after the one before it. So does one far back (the clock began anew); one that is
+    /// only a little back, as muxers leave it that move single times, comes right after it, and
+    /// those that follow keep their own.
+    fn output_times(pictures: &[(u64, Option<i64>)], packets: usize, period: i64) -> (Vec<i64>, Vec<i32>) {
+        let mut packet_pictures = vec![-1i32; packets];
+        let mut pts: Vec<i64> = Vec::with_capacity(pictures.len());
+        let base = pictures.iter().find_map(|p| p.1).unwrap_or(0);
+        let mut last: Option<(usize, Option<i64>)> = None;
+        for &(tag, own) in pictures {
+            let before = pts.last().copied();
+            let again = own.is_some() && last.is_some_and(|l| l.1 == own);
+            if again {
+                pts.pop();
+                if let Some(slot) = last.and_then(|l| packet_pictures.get_mut(l.0)) {
+                    *slot = -1;
+                }
+            }
+            last = Some((tag as usize, own));
+            if let Some(slot) = packet_pictures.get_mut(tag as usize)
+                && *slot < 0
+            {
+                *slot = pts.len() as i32;
+            }
+            pts.push(match (own, before) {
+                (_, Some(b)) if again => b,
+                (Some(t), Some(b)) if t > b => t,
+                (Some(t), Some(b)) if b.saturating_sub(t) < period => b + 1,
+                (_, Some(b)) => b + period,
+                (own, None) => own.unwrap_or(base),
+            });
+        }
+        (pts, packet_pictures)
+    }
+
     /// The index from one decode of the whole stream ([`Numbering::Packets`]): every packet
     /// is tagged with its ordinal, FFmpeg copies the tag to the picture it produces, and the
     /// pictures are numbered in the order the decoder outputs them. Timestamps are the
@@ -569,34 +606,7 @@ impl FrameIndex {
         if pictures.is_empty() {
             return Err(crate::Error::NoVideo);
         }
-        let mut packet_pictures = vec![-1i32; packets.len()];
-        let mut pts = Vec::with_capacity(pictures.len());
-        let mut prev: Option<i64> = None;
-        let base = pictures.iter().find_map(|p| p.1).unwrap_or(0);
-        let mut last = None;
-        for &(tag, own) in &pictures {
-            // Of several pictures at one time the last is the frame.
-            if own.is_some() && own == prev {
-                pts.pop();
-                if let Some(slot) = last.and_then(|t| packet_pictures.get_mut(t)) {
-                    *slot = -1;
-                }
-            }
-            last = Some(tag as usize);
-            if let Some(slot) = packet_pictures.get_mut(tag as usize)
-                && *slot < 0
-            {
-                *slot = pts.len() as i32;
-            }
-            let t = match (own, prev) {
-                (Some(t), Some(p)) if t >= p => t,
-                (Some(t), None) => t,
-                (_, Some(p)) => p + period,
-                (None, None) => base,
-            };
-            pts.push(t);
-            prev = Some(t);
-        }
+        let (pts, packet_pictures) = Self::output_times(&pictures, packets.len(), period);
         let mut keyframes: Vec<Keyframe> = packets
             .iter()
             .enumerate()
@@ -802,6 +812,29 @@ mod tests {
         assert_eq!(timestamps.ordinals.get(&12), Some(&Some(4)));
         assert_eq!(timestamps.ordinals.get(&7), Some(&None));
         assert!(!timestamps.ordinals.contains_key(&i64::MIN));
+    }
+
+    /// Pictures 100 apart. One a little back comes right after the one before it, and those after
+    /// it are neither late nor taken for another at the same time.
+    #[test]
+    fn one_time_out_of_order_moves_no_other() {
+        let times = |own: &[Option<i64>]| {
+            let pictures: Vec<_> = own.iter().enumerate().map(|(k, t)| (k as u64, *t)).collect();
+            FrameIndex::output_times(&pictures, own.len(), 100)
+        };
+        let some = |t: &[i64]| times(&t.iter().map(|t| Some(*t)).collect::<Vec<_>>());
+        assert_eq!(some(&[0, 100, 200]), (vec![0, 100, 200], vec![0, 1, 2]));
+        assert_eq!(some(&[0, 101, 100, 200, 300]), (vec![0, 101, 102, 200, 300], vec![0, 1, 2, 3, 4]));
+        // The next is where the one before it would have been moved to; right after it.
+        assert_eq!(some(&[0, 101, 100, 201, 300]), (vec![0, 101, 102, 201, 300], vec![0, 1, 2, 3, 4]));
+        assert_eq!(some(&[0, 101, 100, 102, 300]), (vec![0, 101, 102, 103, 300], vec![0, 1, 2, 3, 4]));
+        // Two and three at one time, also at one a little back: the last is the frame.
+        assert_eq!(some(&[0, 100, 100, 200, 200, 200, 300]), (vec![0, 100, 200, 300], vec![0, -1, 1, -1, -1, 2, 3]));
+        assert_eq!(some(&[0, 101, 100, 100, 200]), (vec![0, 101, 102, 200], vec![0, 1, -1, 2, 3]));
+        // The clock begins anew; none of its own, at the start and later.
+        assert_eq!(some(&[900, 1000, 0, 100, 1300]).0, vec![900, 1000, 1100, 1200, 1300]);
+        assert_eq!(times(&[None, Some(200), None, Some(400)]).0, vec![200, 201, 301, 400]);
+        assert_eq!(times(&[Some(0), None, None, Some(300)]).0, vec![0, 100, 200, 300]);
     }
 
     /// A 25 fps grid with every fifth frame dropped (20 shown per second): one second in is
