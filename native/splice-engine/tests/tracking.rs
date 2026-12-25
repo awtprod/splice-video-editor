@@ -873,7 +873,9 @@ fn an_old_track_does_not_go_on_where_the_thing_was_lost() {
         ("an Out point past the end", whole(), Some((3, 500)), false, vec![(0, 15)], 24),
         ("stopped", whole(), None, true, vec![(0, 39)], 0),
     ] {
-        let mut p = f.project(0, json!({}));
+        // (A clip of its first second only: what the file has beyond goes too.)
+        let short = within.is_some_and(|w| w.1 > 40);
+        let mut p = f.project(0, if short { json!({"duration": 1.0}) } else { json!({}) });
         set(&mut p, MASK, Some(was));
         // (The mask is where the thing is at frame 5.)
         let off = drawn(&p, MASK, 5)[0] - 320.0;

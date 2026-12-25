@@ -657,8 +657,11 @@ fn put_right_by_hand_at_a_frame_the_part_before_it_stays() {
     }
     // Moved, and tracked on from another frame: moved everywhere, as it was shown. And one that
     // was undone counts for nothing.
+    go(&mut h, 10);
+    move_by(&mut h, [0.0, -18.0]);
     go(&mut h, 40);
     move_by(&mut h, [0.0, 18.0]);
+    run(&mut h, Command::Action(Action::Undo));
     run(&mut h, Command::Action(Action::Undo));
     go(&mut h, 40);
     track(&mut h, FORWARD);
