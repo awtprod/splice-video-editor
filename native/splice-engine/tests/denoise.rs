@@ -108,6 +108,7 @@ fn a_paused_frame_is_the_exported_one_whatever_was_shown_before() {
         json!({"reverse": true}),
         with(half.clone(), json!({"speed": 2.0, "duration": 0.32})),
         with(half, json!({"speed": 0.5, "duration": 0.64})),
+        frozen(6),
     ];
     for (i, more) in clips.into_iter().enumerate() {
         let p = single(&path, with(on(json!({"frames": 2})), more));
@@ -137,6 +138,28 @@ fn a_paused_frame_is_the_exported_one_whatever_was_shown_before() {
             }
         }
     }
+}
+
+/// A clip that stands still at a frame of its file.
+fn frozen(frame: u32) -> Value {
+    let stop = json!([{"time": 0, "value": 0, "interp": "hold"}, {"time": 0.2, "value": 0}]);
+    json!({"duration": 0.2, "in": (f64::from(frame) + 0.5) / 25.0, "keyframes": {"speed": stop}})
+}
+
+/// A frozen clip is the running one's frame, cleaned with the file's frames before and after it (not
+/// with copies of itself, which have the same noise).
+#[test]
+fn a_frozen_frame_is_as_clean_as_the_running_one() {
+    let Some(gpu) = common::gpu() else { return };
+    let (path, ..) = shots(&tm::scratch("denoise-frozen"));
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let running = exported(&mut e, &gpu, &single(&path, on(json!({"frames": 2}))), 6);
+    let still = single(&path, with(on(json!({"frames": 2})), frozen(6)));
+    for f in 0..5 {
+        assert!(paused(&mut e, &gpu, &still, f) == running, "frame {f}");
+    }
+    let alone = exported(&mut e, &gpu, &single(&path, with(on(json!({"frames": 0})), frozen(6))), 0);
+    assert!(off(&alone, &running) > 0.1, "the frames before and after took part");
 }
 
 /// The frames before and after are used up to a cut in the file, and not beyond it: a shot looks as
