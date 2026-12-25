@@ -321,8 +321,9 @@ impl Params {
 /// The WGSL: `secondaries(v)` on the signal at the picture position in `sec_uv` (set it first),
 /// and `sec_show(v)`, the view of a selection over the finished colour. `sec_left` is then how much
 /// of the pixel no correction selects: 1 where it is as it was. `shapes`: the shader has
-/// the mask functions of [`crate::fx`] already.
-pub(crate) fn wgsl(shapes: bool) -> String {
+/// the mask functions of [`crate::fx`] already. `mattes`: `sec_hidden` is then what the hiding
+/// corrections select ([`Secondaries::mattes`]); no other shader has any of that.
+pub(crate) fn wgsl(shapes: bool, mattes: bool) -> String {
     let mut s = String::new();
     s.push_str(&format!(
         r#"
@@ -336,16 +337,24 @@ struct S {{
 var<private> sec_uv: vec2<f32>;
 var<private> sec_shown: f32 = 1.0;
 var<private> sec_left: f32 = 1.0;
-var<private> sec_hidden: vec4<f32>;
 "#,
         ITEM * MAX_SECONDARIES,
         3 * MAX_MASKS,
         MAX_MASKS * MAX_POLYGON_POINTS / 2,
     ));
     s.push_str(&crate::fx::mask_fns("sec", !shapes));
-    s.push_str(SECONDARY_FNS);
+    if mattes {
+        s.push_str("var<private> sec_hidden: vec4<f32>;\n");
+    }
+    s.push_str(&SECONDARY_FNS.replace("        HIDDEN\n", if mattes { HIDDEN } else { "" }));
     s
 }
+
+/// Between two keyframes the grade is made twice: what either selects. (Not `sec_hidden[n] = …`:
+/// Direct3D's compiler refuses to write, in a loop, to a part of a vector chosen while it runs.)
+const HIDDEN: &str = r#"        let hidden = vec4<f32>(sec.items[o + 5].z) == vec4<f32>(1.0, 2.0, 3.0, 4.0);
+        sec_hidden = max(sec_hidden, select(vec4<f32>(0.0), vec4<f32>(m), hidden));
+"#;
 
 const SECONDARY_FNS: &str = r#"
 fn sec_within(d: f32, soft: f32) -> f32 {
@@ -434,9 +443,7 @@ fn secondaries(rgb: vec3<f32>) -> vec3<f32> {
         let o = 13 * i;
         let m = sec_matte(o, v);
         if (i == shown) { sec_shown = m; }
-        // (Between two keyframes the grade is made twice: what either selects.)
-        let hidden = i32(sec.items[o + 5].z);
-        if (hidden > 0) { sec_hidden[hidden - 1] = max(sec_hidden[hidden - 1], m); }
+        HIDDEN
         let stages = u32(sec.items[o + 4].w);
         if (m > 0.0 && stages != 0u) {
             v = v + (sec_correct(o, stages, v) - v) * m;

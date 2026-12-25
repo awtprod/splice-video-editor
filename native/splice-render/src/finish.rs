@@ -407,7 +407,7 @@ struct Params {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Pass {
+pub(crate) enum Pass {
     /// A weighted sum along one axis, of light as it is, or taken from code values.
     Sum(Take),
     /// The mean of each cell along one axis.
@@ -421,7 +421,7 @@ enum Pass {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Take {
+pub(crate) enum Take {
     /// The values as they are.
     Plain,
     /// Code values as light.
@@ -634,7 +634,7 @@ impl Finisher {
         Ok(now)
     }
 
-    fn pipeline(&mut self, gpu: &Gpu, pass: Pass, code: Code) -> &wgpu::RenderPipeline {
+    pub(crate) fn pipeline(&mut self, gpu: &Gpu, pass: Pass, code: Code) -> &wgpu::RenderPipeline {
         self.pipelines.entry((pass, code)).or_insert_with(|| {
             let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("finish"),
@@ -931,7 +931,7 @@ fn fin_up(at: vec2<f32>) -> vec4<f32> {
 }
 "#;
 
-fn shader(pass: Pass, code: Code) -> String {
+pub(crate) fn shader(pass: Pass, code: Code) -> String {
     let mut s = String::from(crate::composite::TRANSFER_FNS);
     s.push_str(&code.wgsl());
     let _ = write!(
@@ -947,6 +947,10 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{
     let v = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
     return vec4<f32>(v * 2.0 - 1.0, 0.0, 1.0);
 }}
+// The pass's axis, and a pixel's place on the other one. (Not `at[p.a.w] = x`: Direct3D's shader
+// compiler refuses to write, in a loop, to a part of a vector that is chosen while it runs.)
+fn along() -> vec2<i32> {{ return vec2<i32>(1 - p.a.w, p.a.w); }}
+fn beside(at: vec2<f32>) -> vec2<i32> {{ return vec2<i32>(at) * vec2<i32>(p.a.w, 1 - p.a.w); }}
 "#,
         TAPS / 4
     );
@@ -969,14 +973,11 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{
                 r#"
 @fragment
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let n = vec2<i32>(textureDimensions(src));
-    var at = vec2<i32>(pos.xy);
-    let up = p.a.w;
-    let first = at[up] * p.a.x + p.a.y;
+    let first = dot(vec2<i32>(pos.xy), along()) * p.a.x + p.a.y;
+    let last = dot(vec2<i32>(textureDimensions(src)), along()) - 1;
     var sum = vec4<f32>(0.0);
     for (var i = 0; i < p.a.z; i = i + 1) {
-        at[up] = clamp(first + i, 0, n[up] - 1);
-        sum = sum + fin_take(textureLoad(src, at, 0)) * p.w[i / 4][i % 4];
+        sum = sum + fin_take(textureLoad(src, beside(pos.xy) + along() * clamp(first + i, 0, last), 0)) * p.w[i / 4][i % 4];
     }
     return sum;
 }
@@ -989,24 +990,21 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 r#"
 @fragment
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let n = vec2<i32>(textureDimensions(src));
-    var at = vec2<i32>(pos.xy);
-    let up = p.a.w;
-    let from_ = max(p.b.y + f32(at[up]) * p.b.x, 0.0);
-    let to = min(p.b.y + f32(at[up] + 1) * p.b.x, f32(n[up]));
+    let cell = dot(vec2<i32>(pos.xy), along());
+    let n = dot(vec2<i32>(textureDimensions(src)), along());
+    let from_ = max(p.b.y + f32(cell) * p.b.x, 0.0);
+    let to = min(p.b.y + f32(cell + 1) * p.b.x, f32(n));
     var sum = vec4<f32>(0.0);
     var all = 0.0;
-    for (var i = i32(floor(from_)); i < min(i32(ceil(to)), n[up]); i = i + 1) {
+    for (var i = i32(floor(from_)); i < min(i32(ceil(to)), n); i = i + 1) {
         let part = min(to, f32(i + 1)) - max(from_, f32(i));
-        at[up] = i;
         if (part > 0.0) {
-            sum = sum + fin_take(textureLoad(src, at, 0)) * part;
+            sum = sum + fin_take(textureLoad(src, beside(pos.xy) + along() * i, 0)) * part;
             all = all + part;
         }
     }
     if (all <= 0.0) {
-        at[up] = clamp(i32(from_), 0, n[up] - 1);
-        return fin_take(textureLoad(src, at, 0));
+        return fin_take(textureLoad(src, beside(pos.xy) + along() * clamp(i32(from_), 0, n - 1), 0));
     }
     return sum / all;
 }
@@ -1023,7 +1021,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 "fin_up(pos.xy)"
             };
             let much = if matte {
-                "    let m = clamp(textureLoad(matte, at, 0)[i32(p.b.z)], 0.0, 1.0);\n    if (m <= 0.0) { return was; }\n"
+                "    let m = clamp(dot(textureLoad(matte, at, 0), vec4<f32>(vec4<f32>(p.b.z) == vec4<f32>(0.0, 1.0, 2.0, 3.0))), 0.0, 1.0);\n    if (m <= 0.0) { return was; }\n"
             } else {
                 "    let m = 1.0;\n"
             };

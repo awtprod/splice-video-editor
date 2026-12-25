@@ -1225,6 +1225,8 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         // The matte view: the layer's alpha (crop, masks, key, opacity) as opaque grey, on the
         // signal (linearised when the target holds linear light).
         s.push_str("    let mv = alpha * l.opacity;\n");
+        // (It reads no colour; an HDR program's functions are there all the same.)
+        s = s.replace("HDR_IS_PQ", "false");
         match (key.output, key.blend_space, key.display) {
             (OutputMode::Signal, _, _) | (_, BlendSpace::Signal, _) => {
                 s.push_str("    return vec4<f32>(vec3<f32>(mv), 1.0);\n}\n")
@@ -1316,7 +1318,7 @@ fn layer_out(s: &mut String, key: &ShaderKey) {
 fn chain_fns(s: &mut String, key: &ShaderKey) {
     s.push_str(&crate::colour::chain_wgsl(key.secondaries));
     if key.secondaries {
-        s.push_str(&crate::secondary::wgsl(key.fx_key != 0 || key.fx_masks));
+        s.push_str(&crate::secondary::wgsl(key.fx_key != 0 || key.fx_masks, key.mattes));
     }
 }
 
@@ -1619,7 +1621,7 @@ fn adjust_shader(
     });
     s.push_str(&crate::colour::chain_wgsl(secondaries));
     if secondaries {
-        s.push_str(&crate::secondary::wgsl(windowed));
+        s.push_str(&crate::secondary::wgsl(windowed, mattes));
     }
     let (to_w, from_w) = if space == BlendSpace::Signal {
         ("straight", "g")
@@ -2530,6 +2532,9 @@ impl AdjustParams {
         p
     }
 }
+
+#[cfg(test)]
+mod variants;
 
 #[cfg(test)]
 mod tests {
