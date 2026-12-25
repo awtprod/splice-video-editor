@@ -276,7 +276,6 @@ fn the_menus_of_a_narrow_panel_are_no_wider_than_it() {
     click(&mut h, "Look of the captions");
     for menu in ["Typeface", "Style"] {
         let right = h.get_all_by_label(menu).map(|n| n.rect().right()).fold(0.0, f32::max);
-        let right = h.get_all_by_label(menu).map(|n| n.rect().right()).fold(0.0, f32::max);
         assert!(right <= 1420.0, "{menu} ends at {right}");
     }
 }
