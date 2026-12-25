@@ -189,6 +189,8 @@ fn a_crossfade_between_two_frames_gets_the_nearest() {
     };
     let most = (16..2000).take_while(|&n| long(n as f64).is_ok()).last().expect("some room");
     assert_eq!(transitions(&long(most as f64 + 0.6).unwrap(), "Audio"), [crossfade(90, most, 0)]);
+    // Half-way between two frames: the one below, as the reference application has it.
+    assert_eq!(transitions(&long(12.5).unwrap(), "Audio"), [crossfade(90, 12, 0)]);
     // As the inspector leaves it: nothing but the choice.
     let mut p = cut_with(json!({}));
     piece(&mut p, "audio").insert("audioTransition".into(), json!("crossfade"));

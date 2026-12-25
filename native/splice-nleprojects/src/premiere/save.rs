@@ -2102,8 +2102,8 @@ fn write_clips(
             build::add_transition(&mut ed.doc, &mut ed.g, seq, (a, t), &clip, &spec, timebase)
         };
         // Half a second is no whole number of frames at 23.976 and 29.97: the nearest, where the
-        // shots have it; else the one below.
-        let nearest = |ticks: i64| (ticks + timebase / 2).div_euclid(timebase.max(1)) * timebase;
+        // shots have it; else the one below. That one too of two equally near (12.5 frames at 25).
+        let nearest = |ticks: i64| (ticks + (timebase - 1) / 2).div_euclid(timebase.max(1)) * timebase;
         if let Err(e) = add(nearest(length), nearest(before)).or_else(|_| add(length, before)) {
             let who = super::sounds::label(p, &pt.item);
             refused.push(super::sounds::Refusal::new(
