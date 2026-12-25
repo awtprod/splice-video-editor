@@ -1,6 +1,5 @@
 //! What finished layers keep on the graphics processor from one frame to the next.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use splice_media::color::RawColor;
@@ -56,17 +55,21 @@ struct Kept<'a> {
 impl Kept<'_> {
     /// One frame of layers at these scales, each composited by itself, as nested sequences and
     /// adjustment layers are: the textures kept after it, and their bytes.
-    fn frame(&mut self, told: bool, scales: &[f64]) -> (HashSet<wgpu::Texture>, u64) {
+    fn frame(&mut self, told: bool, scales: &[f64]) -> (Vec<wgpu::Texture>, u64) {
         if told {
             self.c.begin_frame();
         }
         for s in scales {
             self.c.compose(self.gpu, &self.target, &[layer(&self.picture, *s)]).unwrap();
         }
-        let all: HashSet<_> = self.c.finisher.idle().cloned().collect();
+        let all: Vec<_> = self.c.finisher.idle().cloned().collect();
         let bytes = all.iter().map(|t| u64::from(t.width()) * u64::from(t.height()) * 8).sum();
         (all, bytes)
     }
+}
+
+fn same(a: &[wgpu::Texture], b: &[wgpu::Texture]) -> bool {
+    a.len() == b.len() && a.iter().all(|t| b.contains(t))
 }
 
 #[test]
@@ -97,14 +100,14 @@ fn a_layer_that_changes_size_keeps_the_textures_of_a_few_frames() {
         let (first, one) = still.frame(told, &scales(0));
         assert!(!first.is_empty());
         for _ in 0..5 {
-            assert_eq!(still.frame(told, &scales(0)).0, first, "standing still makes nothing new");
+            assert!(same(&still.frame(told, &scales(0)).0, &first), "standing still makes nothing new");
         }
         // Two pictures by turns, as two monitors ask for them, find theirs again too.
         let mut turns = new();
         turns.frame(told, &scales(0));
         let (both, _) = turns.frame(told, &scales(48));
         for i in 0..6 {
-            assert_eq!(turns.frame(told, &scales(48 * (i % 2))).0, both, "by turns");
+            assert!(same(&turns.frame(told, &scales(48 * (i % 2))).0, &both), "by turns");
         }
         // From 100 to 80 % over two seconds: never more than three frames' worth.
         let mut moving = new();
