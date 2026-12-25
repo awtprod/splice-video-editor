@@ -315,6 +315,26 @@ volume and text).
   pictures before keying it; a nested sequence: BT.709, its intermediate's); the despilled chroma
   replaces the source's before the grade, the matte multiplies the alpha. Not keyframable (nor in
   the reference).
+- **Tracks** (`Mask.track`, on a clip's masks and on its corrections' windows; the reference has
+  none and leaves the field alone). What a track is and how it is stored is
+  `splice_model::track`'s; `track` finds the frames, follows them in a thread of its own and
+  applies the result; `tracker` is the arithmetic, written here (Shi and Tomasi's corners, Lucas and
+  Kanade's method on a pyramid there and back, each point held to its first picture, one movement
+  that most points agree on).
+  - *Measured* on the original's own pictures, before input colour, grade, stabilisation and
+    transform, never on a proxy's. Pictures wider than 1920 are halved. A frame of interlaced
+    material is read by its first field.
+  - *Kept* at the source's times: splitting, trimming, reversing, retiming and pasting change
+    nothing in it. It names the file it was measured in, and is not drawn on another (a notice says
+    so; a relink to the same file keeps it).
+  - *Drawn* on top of the mask's own values: it moves, scales and turns the mask those make, taken
+    through the frame's stabilisation. Between two tracked parts the mask goes straight from one to
+    the other; before the first and after the last it stands still.
+  - *Stops* rather than guesses: when too few of the points that knew the thing are still found and
+    agree. A new point counts only after it has gone along with the others for some frames, so that
+    what comes in front of the thing is not taken for it.
+  - *Size*: one text a run, about 7 bytes a frame (10 minutes at 60 a second: 250 KB). At most
+    648,000 samples and 1,000 runs, checked on opening.
 - **Adjustment clips**: their crop and masks, in frame coordinates, are a window on the grade
   (mixed in by opacity × window), as the reference's masked adjustment clips are.
 - **Stabilisation** (`stabilize.rs`): Splice's own motion analysis (libvidstab, the reference's,
