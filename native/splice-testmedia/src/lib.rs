@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
+pub mod layers;
 mod moving;
 
 pub use moving::{Moving, moving};
