@@ -138,15 +138,13 @@ fn a_project_that_was_gone_through_draws_every_frame_at_once() {
     // A monitor that plays at half of that is another matter, once; back at rest nothing is.
     const HALF: ((u32, u32), u8) = ((480, 270), 1);
     let small = Compositor::target(&gpu, HALF.0.0, HALF.0.1).unwrap();
-    let mut at = 0;
-    for view in [HALF, (SIZE, 0), HALF] {
+    for (at, view) in [HALF, (SIZE, 0), HALF].into_iter().enumerate() {
         walk.follow(&p, Time::ZERO, view);
         let mut steps = 0;
         while walk.step(&mut e, &gpu) {
             steps += 1;
         }
         assert_eq!(steps > 1, at == 0, "{steps} frames looked at for {view:?}");
-        at += 1;
     }
     wait(&gpu);
     let made = gpu.pipelines().0;
