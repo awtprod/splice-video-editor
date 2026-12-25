@@ -63,7 +63,8 @@ const WAITING: &str = "the computer's fonts are still being read";
 /// Whether a frame has a title that was drawn before the computer's fonts were read: it is to be
 /// drawn again once they are.
 pub fn waiting(notices: &[Notice]) -> bool {
-    notices.iter().any(|n| matches!(&n.kind, NoticeKind::Warning(w) if w.starts_with(WAITING)))
+    let of = |w: &str| w.strip_prefix(crate::captions::SAID).unwrap_or(w).starts_with(WAITING);
+    notices.iter().any(|n| matches!(&n.kind, NoticeKind::Warning(w) if of(w)))
 }
 
 /// How long the monitor (which draws the title again when they are) and an export wait for the

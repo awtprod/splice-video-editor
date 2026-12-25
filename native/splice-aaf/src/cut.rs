@@ -489,6 +489,10 @@ pub fn build_cut(project: &Json, options: &CutOptions, resolver: &Resolver) -> R
                 cut.timecode(at)
             ));
         }
+        if !captions.is_empty() && p.get("captionStyle").is_some_and(Json::is_object) {
+            cut.report
+                .note("How the captions look is not exported: burn them into a picture export to keep it.".to_string());
+        }
     }
     let mix = cut.track_mix.clone();
     for (key, mix) in &mix {

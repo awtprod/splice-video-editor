@@ -22,6 +22,8 @@ use crate::title::MAX_CHARS;
 
 /// The clip the captions' layer names (no clip of a project's).
 pub const LAYER: &str = "\u{1}captions";
+/// How a notice about them begins.
+pub(crate) const SAID: &str = "captions: ";
 /// The widest a line is, of the frame's width: the action safe area.
 pub const WIDE: f64 = 0.9;
 /// The most lines of a caption.

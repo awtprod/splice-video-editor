@@ -383,6 +383,7 @@ impl SpliceApp {
                             s.ceiling = cap.then_some(c);
                         });
                         ui.end_row();
+                        self.export_captions_row(ui, &mut s);
                         ui.label("Caption files");
                         ui.horizontal(|ui| {
                             use splice_model::edit::captions::CaptionFile;
@@ -400,7 +401,7 @@ impl SpliceApp {
                         });
                         ui.end_row();
                     });
-                    crate::title_fonts::export_warning(ui, self.doc.project());
+                    crate::title_fonts::export_warning(ui, self.doc.project(), s.burn_captions);
                     if browse {
                         self.browse_export_file(&s);
                         *keep = false;

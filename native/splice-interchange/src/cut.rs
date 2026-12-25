@@ -650,6 +650,10 @@ pub fn build_cut(project: &Value, settings: &CutOptions<'_>) -> Result<Cut> {
             py::take(&text, 40)
         ));
     }
+    if !captions.is_empty() && get(project, "captionStyle").is_object() {
+        cut.report
+            .note("How the captions look is not exported: burn them into a picture export to keep it.".to_string());
+    }
     let mixes: Vec<(String, Value)> =
         cut.track_mix.as_object().map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect()).unwrap_or_default();
     for (key, mix) in mixes {

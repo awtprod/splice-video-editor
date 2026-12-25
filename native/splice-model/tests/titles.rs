@@ -3,9 +3,10 @@
 
 use serde_json::{Map, Value, json};
 use splice_model::edit::attributes::{Attributes, paste_attributes};
+use splice_model::edit::caption_style::{CAPTION_STYLE, caption_style, plain, set_caption_style};
 use splice_model::edit::clipboard::copy_clips;
 use splice_model::edit::ops::Ctx;
-use splice_model::edit::titles::{STYLE, StyleOf, TitlePatch, clean_style, left_out, set_title};
+use splice_model::edit::titles::{LineStyle, STYLE, StyleOf, TitlePatch, clean_style, left_out, set_title};
 use splice_model::migrate::open_any;
 use splice_model::{ClipId, Project, Time, ValidProject};
 
@@ -165,4 +166,93 @@ fn a_title_that_moves_has_room_for_a_whole_roll_and_one_that_stands_has_not() {
     let full = map(json!({"motion": "roll", "motionStart": true, "motionHold": 2, "motionGap": 9}));
     assert_eq!(left_out(&full, &[]), ["a roll or crawl"]);
     assert!(left_out(&map(json!({"motionHold": 2})), &[]).is_empty());
+}
+
+#[test]
+fn a_line_has_a_size_a_weight_and_a_name_and_says_nothing_more() {
+    let p = project(&[json!({"fontSize": 9}), Value::Null]);
+    let set = |p: &ValidProject, id: &str, v: Value| set_title(p, id, &TitlePatch::one("lines", v), CTX);
+    let lines = json!([{"name": "Name"}, {"name": "Role", "size": 65, "weight": 400}]);
+    let next = set(&p, "t0", lines.clone()).unwrap().unwrap();
+    assert_eq!(style(&next, "t0")["lines"], lines);
+    let read = |v: Value| StyleOf::map(&map(json!({ "lines": v }))).lines();
+    let of = |name: &str, size: f64, weight: Option<f64>| LineStyle { name: name.into(), size, weight };
+    assert_eq!(read(lines), [of("Name", 100.0, None), of("Role", 65.0, Some(400.0))]);
+    let long = "n".repeat(41);
+    for bad in [
+        json!({"size": 50}),
+        json!([5]),
+        json!([{"size": 401}]),
+        json!([{"size": "50"}]),
+        json!([{"weight": 0}]),
+        json!([{"weight": null}]),
+        json!([{"name": long}]),
+        json!([{"name": " a"}]),
+        json!([{"colour": "#ffffff"}]),
+        vec![json!({}); 21].into(),
+    ] {
+        assert!(set(&p, "t0", bad.clone()).is_err(), "{bad}");
+    }
+    // A damaged project reads as the nearest there is.
+    assert_eq!(
+        read(json!([{"size": 1e9, "weight": "x", "name": 5}, null])),
+        [of("", 400.0, None), of("", 100.0, None)]
+    );
+    assert_eq!(read(json!([{"name": format!("\n{long}")}]))[0].name.len(), 40);
+    assert_eq!(read(vec![json!({}); 500].into()).len(), 20);
+    // None of them is no key, and a title that had nothing else is as it was.
+    let next = set(&p, "t1", json!([{"size": 50}])).unwrap().unwrap();
+    let back = set(&next, "t1", json!([])).unwrap().unwrap();
+    assert_eq!(back.clip("t1"), p.clip("t1"));
+    // What a file cannot carry is named where it shows, and a name alone does not.
+    let named = |v: Value| left_out(&map(v), &[]);
+    assert_eq!(named(json!({"lines": [{}, {"size": 65}]})), ["line sizes and weights"]);
+    assert!(named(json!({"lines": [{"name": "Name"}, {}]})).is_empty());
+    assert_eq!(named(json!({"lines": [{"size": 65}], "motion": "roll"})), ["a roll or crawl"], "a roll has none");
+}
+
+#[test]
+fn the_captions_have_a_look_of_their_own_only_when_they_are_given_one() {
+    let p = project(&[Value::Null]);
+    let stored = |p: &ValidProject| p.extra.get(CAPTION_STYLE).cloned();
+    let set = |p: &ValidProject, patch: TitlePatch| set_caption_style(p, Some(&patch), CTX);
+    assert_eq!((stored(&p), caption_style(&p)), (None, plain()));
+    let top = set(&p, TitlePatch::one("captionPlace", "top")).unwrap().unwrap();
+    let mut whole = plain();
+    whole.insert("captionPlace".into(), "top".into());
+    assert_eq!(stored(&top), Some(Value::Object(whole)), "a whole look: what it does not say is a title's");
+    // Putting it back, or asking for the plain look, leaves nothing in the project.
+    let back = set(&top, TitlePatch::one("captionPlace", "bottom")).unwrap().unwrap();
+    assert!(StyleOf::map(&caption_style(&back)).choice("captionPlace") == "bottom");
+    let reset = set_caption_style(&top, None, CTX).unwrap().unwrap();
+    assert!(reset.extra == p.extra && reset.clips == p.clips);
+    // A title's look: all of it but where a title stands, its lines and how it moves.
+    let look = map(json!({"fontSize": 7, "box": false, "x": 3, "y": 4, "lines": [{"size": 50}], "captionChars": 11}));
+    let next = set(&top, TitlePatch::look(&look)).unwrap().unwrap();
+    assert_eq!(stored(&next), Some(json!({"fontSize": 7, "box": false, "captionPlace": "top"})));
+    for (key, bad) in [
+        ("captionMargin", json!(4)),
+        ("captionChars", json!(5)),
+        ("captionPlace", json!("left")),
+        ("x", json!(5)),
+        ("motion", json!("roll")),
+        ("lines", json!([])),
+        ("fontSize", json!(0)),
+    ] {
+        assert!(set(&p, TitlePatch::one(key, bad)).is_err(), "{key}");
+    }
+    assert!(set_title(&p, "t0", &TitlePatch::one("captionPlace", "top"), CTX).is_err(), "a title has none");
+    assert!(clean_style(&map(json!({"captionPlace": "top"}))).is_empty());
+}
+
+#[test]
+fn a_project_with_these_keys_is_the_same_after_it_is_saved_and_opened() {
+    use splice_model::migrate::{export_reference, save_native};
+    let p = project(&[json!({"lines": [{"name": "Name"}, {"size": 65}]})]);
+    let p = set_caption_style(&p, Some(&TitlePatch::one("captionChars", 32)), CTX).unwrap().unwrap();
+    for file in [save_native(&p), export_reference(&p).to_string()] {
+        let again = open_any(&file).unwrap().project;
+        assert_eq!(again.extra.get(CAPTION_STYLE), p.extra.get(CAPTION_STYLE));
+        assert_eq!(again.clips[0].title_style, p.clips[0].title_style);
+    }
 }

@@ -748,7 +748,6 @@ impl SpliceApp {
             self.effects_overlay(ui, rect);
             self.title_overlay(ui, rect);
             self.safe_area_overlay(ui, rect);
-            self.captions_overlay(ui, rect);
         }
         if r.clicked() {
             self.focus = Focus::Program;

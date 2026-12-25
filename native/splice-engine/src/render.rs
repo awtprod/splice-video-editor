@@ -1512,7 +1512,7 @@ impl Engine {
         let captions = layer.clip.as_str() == crate::captions::LAYER;
         for n in notes {
             let n = match captions {
-                true => format!("captions: {}", n.replace("this title's", "the captions'")),
+                true => format!("{}{}", crate::captions::SAID, n.replace("this title's", "the captions'")),
                 false => n.clone(),
             };
             let n = Notice { clip: (!captions).then(|| layer.clip.clone()), kind: NoticeKind::Warning(n) };

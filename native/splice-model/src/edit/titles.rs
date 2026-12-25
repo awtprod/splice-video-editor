@@ -370,6 +370,7 @@ pub fn left_out(style: &Map<String, Value>, carried: &[&str]) -> Vec<&'static st
         };
         let part = |of_: &str| key.starts_with(of_) && key != of_;
         let idle = part("motion")
+            || (key == "lines" && of.choice("motion") != MOTIONS[0])
             || (part("shadow") && !of.flag("shadow"))
             || (part("box") && !of.flag("box"))
             || (key == "strokeColor" && of.number("strokeWidth") == 0.0);
@@ -480,10 +481,11 @@ pub fn set_title(p: &ValidProject, id: &str, patch: &TitlePatch, ctx: Ctx) -> Ou
             // (Keys Splice does not draw, another program's, stay, and how it moves.)
             style.retain(|k, _| rule(k).is_none() || is_motion(k));
         }
+        let set = !values.is_empty();
         style.extend(values.into_iter().map(|(k, v)| (k.to_string(), v)));
         // (No lines of their own are no key.)
         style.retain(|k, v| k != "lines" || v.as_array().is_none_or(|l| !l.is_empty()));
-        if !style.is_empty() || patch.replace {
+        if !style.is_empty() || patch.replace || set {
             c.title_style = (!style.is_empty()).then_some(Value::Object(style));
         }
     }

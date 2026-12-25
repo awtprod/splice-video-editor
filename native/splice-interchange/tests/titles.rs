@@ -262,3 +262,35 @@ fn a_credit_roll_is_carried_by_otio_and_named_elsewhere() {
     let (_, _, still) = through(&project(plain(), json!({"title": text})), "otio");
     assert_eq!(still.unwrap()["title"].as_str().unwrap().chars().count(), 2000);
 }
+
+#[test]
+fn line_styles_are_carried_by_otio_and_named_elsewhere_with_every_line_of_the_text() {
+    let mut style = plain();
+    style["lines"] = json!([{"name": "Name"}, {"name": "Role", "size": 65, "weight": 400}]);
+    let p = project(style.clone(), json!({"title": "Ada\nEngineer"}));
+    let (_, _, back) = through(&p, "otio");
+    let lines = back.unwrap()["titleStyle"]["lines"].clone();
+    assert_eq!((&lines[0]["name"], lines[1]["size"].as_f64()), (&json!("Name"), Some(65.0)));
+    for format in ["fcpxml", "xmeml"] {
+        let (file, report, _) = through(&p, format);
+        assert!(
+            file.contains("Ada\nEngineer") || file.contains("Ada&#13;Engineer") || file.contains("Ada&#10;Engineer")
+        );
+        assert!(report.contains("not all carried: line sizes and weights left out"), "{format}: {report}");
+    }
+}
+
+#[test]
+fn the_look_of_the_captions_is_named_only_where_there_is_one() {
+    const LOOK: &str = "How the captions look is not exported";
+    for format in ["fcpxml", "xmeml", "otio"] {
+        let mut p = project(plain(), json!({}));
+        p["captions"] = json!([{"id": "a", "text": "One", "start": 0, "duration": 1},
+            {"id": "b", "text": "Two", "start": 1, "duration": 1}]);
+        assert!(!through(&p, format).1.contains(LOOK), "{format}");
+        p["captionStyle"] = json!({"fontSize": 6});
+        assert_eq!(through(&p, format).1.matches(LOOK).count(), 1, "{format}");
+        p["captions"] = json!([]);
+        assert!(!through(&p, format).1.contains(LOOK), "{format}: there are none");
+    }
+}

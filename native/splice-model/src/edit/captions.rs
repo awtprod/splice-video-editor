@@ -47,17 +47,6 @@ pub fn ordered(p: &ValidProject) -> Vec<&Caption> {
     v
 }
 
-/// The text shown at `t` (`paint`): every caption on screen then, one per line.
-pub fn showing(p: &ValidProject, t: Time) -> String {
-    p.captions
-        .iter()
-        .flatten()
-        .filter(|c| c.start <= t && t < c.start + c.duration)
-        .map(|c| c.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 /// A new caption, `id`, at `at`: two seconds of "Caption". One edit.
 pub fn add_caption(p: &ValidProject, id: String, at: Time, ctx: Ctx) -> Outcome {
     ensure_unblocked(&ctx)?;

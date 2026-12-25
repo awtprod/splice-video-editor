@@ -10,6 +10,7 @@ use egui::{RichText, TextureHandle, Ui, vec2};
 use splice_engine::fonts::{self, FaceStyle, Library};
 use splice_engine::plan::{Align, TitleLook, TitlePlan, TitleStyle};
 use splice_model::Project;
+use splice_model::edit::caption_style::caption_style;
 use splice_model::edit::titles::{StyleOf, TITLE_FONTS, TitlePatch};
 use splice_model::schema::ClipKind;
 
@@ -110,6 +111,15 @@ pub struct FontPicker {
 }
 
 impl FontPicker {
+    /// The weights a family has.
+    pub fn weights(family: &str) -> Vec<u16> {
+        let library = fonts::fonts().ready();
+        let own = library.as_deref().and_then(|l| l.family(family));
+        let mut all: Vec<u16> = own.map_or(&[][..], |f| &f.styles).iter().map(|s| s.weight).collect();
+        all.dedup();
+        all
+    }
+
     /// The rows that choose a title's family and style, and what is drawn instead of a family
     /// that is not here.
     pub fn rows(&mut self, ui: &mut Ui, style: StyleOf<'_>, patches: &mut Vec<TitlePatch>) {
@@ -251,11 +261,15 @@ fn short(name: &str) -> String {
     s
 }
 
-/// The typefaces a project's titles name (its nested sequences' too) that are not on this
-/// computer. `None`: it names some, and the computer's are still being read.
-pub fn missing(p: &Project) -> Option<BTreeSet<String>> {
+/// The typefaces a project's titles name (its nested sequences' too), and with `captions` its
+/// captions, that are not on this computer. `None`: it names some, and the computer's are still
+/// being read.
+pub fn missing(p: &Project, captions: bool) -> Option<BTreeSet<String>> {
     let mut named = BTreeSet::new();
     names(p, &mut named);
+    if captions && p.captions.iter().flatten().next().is_some() {
+        named.insert(StyleOf::map(&caption_style(p)).family().to_string());
+    }
     named.retain(|n| !TITLE_FONTS.contains(&n.as_str()));
     if !named.is_empty() {
         fonts::fonts().start();
@@ -274,9 +288,10 @@ fn names(p: &Project, out: &mut BTreeSet<String>) {
     }
 }
 
-/// Says in the export dialog which titles will not be drawn in their own typeface.
-pub(crate) fn export_warning(ui: &mut Ui, p: &Project) {
-    let Some(missing) = missing(p) else {
+/// Says in the export dialog which titles, and burned captions, will not be drawn in their own
+/// typeface.
+pub(crate) fn export_warning(ui: &mut Ui, p: &Project, captions: bool) {
+    let Some(missing) = missing(p, captions) else {
         ui.ctx().request_repaint_after(Duration::from_millis(100));
         ui.colored_label(
             theme::WARN,
@@ -293,7 +308,8 @@ pub(crate) fn export_warning(ui: &mut Ui, p: &Project) {
     ui.colored_label(
         theme::WARN,
         format!(
-            "Titles use typefaces that are not on this computer: {}{more}. They are drawn in {}.",
+            "Titles{} use typefaces that are not on this computer: {}{more}. They are drawn in {}.",
+            if captions { " or captions" } else { "" },
             shown.join(", "),
             TITLE_FONTS[0]
         ),

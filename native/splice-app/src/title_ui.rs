@@ -22,6 +22,8 @@ pub struct TitleBuffer {
     pub number: Option<(&'static str, f64)>,
     /// A colour being picked: its key of the style, and the colour so far.
     pub colour: Option<(&'static str, [u8; 3])>,
+    /// The lines' own styles, one of them being dragged or typed.
+    pub lines: Option<Vec<titles::LineStyle>>,
 }
 
 fn hex(c: [u8; 3]) -> String {
@@ -41,7 +43,7 @@ const SHADOW: f64 = 3.0;
 /// A row of the style: its key, label, a number's step and suffix.
 pub(crate) type Field = (&'static str, &'static str, f64, &'static str);
 
-const TYPE: [Field; 5] = [
+pub(crate) const TYPE: [Field; 5] = [
     ("fontSize", "Size", 0.5, " %"),
     ("letterSpacing", "Letter spacing", 0.5, " %"),
     ("lineSpacing", "Line spacing", 1.0, " %"),
@@ -77,34 +79,36 @@ impl SpliceApp {
         ui.checkbox(&mut self.safe_areas, SAFE_AREAS);
         self.looks_row(ui, clip);
         egui::Grid::new("title-style").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-            let l = ui.label("Text");
             let saved = clip.title.clone().unwrap_or_default();
-            let mut text = self.inspector.title.text.clone().unwrap_or_else(|| saved.clone());
             let limit = crate::roll_ui::text_limit(style);
-            let r = ui.vertical(|ui| {
-                let area = egui::ScrollArea::vertical().id_salt("title-text").max_height(170.0);
-                let r = area.show(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::multiline(&mut Limited(&mut text, limit))
-                            .desired_rows(2)
-                            .desired_width(ui.available_width().clamp(80.0, 220.0)),
-                    )
+            if !self.field_rows(ui, &saved, style, limit, &mut patches) {
+                let l = ui.label("Text");
+                let mut text = self.inspector.title.text.clone().unwrap_or_else(|| saved.clone());
+                let r = ui.vertical(|ui| {
+                    let area = egui::ScrollArea::vertical().id_salt("title-text").max_height(170.0);
+                    let r = area.show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut Limited(&mut text, limit))
+                                .desired_rows(2)
+                                .desired_width(ui.available_width().clamp(80.0, 220.0)),
+                        )
+                    });
+                    self.title_text_file(ui, clip, style);
+                    r.inner
                 });
-                self.title_text_file(ui, clip, style);
-                r.inner
-            });
-            let r = r.inner.labelled_by(l.id);
-            field_limit(ui.ctx(), r.id, limit);
-            if r.changed() {
-                self.inspector.title.text = Some(text.clone());
+                let r = r.inner.labelled_by(l.id);
+                field_limit(ui.ctx(), r.id, limit);
+                if r.changed() {
+                    self.inspector.title.text = Some(text.clone());
+                }
+                if r.lost_focus()
+                    && let Some(t) = self.inspector.title.text.take()
+                    && t != saved
+                {
+                    patches.push(TitlePatch { text: Some(t), ..Default::default() });
+                }
+                ui.end_row();
             }
-            if r.lost_focus()
-                && let Some(t) = self.inspector.title.text.take()
-                && t != saved
-            {
-                patches.push(TitlePatch { text: Some(t), ..Default::default() });
-            }
-            ui.end_row();
 
             self.motion_rows(ui, clip, style, &mut patches);
             self.titles.fonts.rows(ui, style, &mut patches);
@@ -116,32 +120,38 @@ impl SpliceApp {
             };
             let rows: Vec<Field> = TYPE.into_iter().filter(|f| f.0 != idle).collect();
             self.style_rows(ui, style, &rows, &mut patches);
-            let l = ui.label("Text alignment");
-            let align = style.choice("align");
-            let r = egui::ComboBox::from_id_salt("title-align").selected_text(align).show_ui(ui, |ui| {
-                for a in titles::TITLE_ALIGNS {
-                    if ui.selectable_label(a == align, a).clicked() && a != align {
-                        patches.push(TitlePatch::one("align", a));
-                    }
-                }
-            });
-            r.response.labelled_by(l.id);
-            ui.end_row();
-            self.style_rows(ui, style, &FILL, &mut patches);
-            for (key, label, rows) in [("shadow", "Shadow", &SHADOWS[..]), ("box", "Box", &BOX[..])] {
-                let l = ui.label(label);
-                let mut on = style.flag(key);
-                if ui.checkbox(&mut on, "").labelled_by(l.id).changed() {
-                    patches.push(TitlePatch::one(key, on));
-                }
-                ui.end_row();
-                if on {
-                    self.style_rows(ui, style, rows, &mut patches);
-                }
-            }
+            self.line_rows(ui, &saved, style, &mut patches);
+            self.look_rows(ui, style, &mut patches);
         });
         for p in patches {
             self.pending.push(Command::SetTitle(clip.id.clone(), Box::new(p)));
+        }
+    }
+
+    /// The rows for the alignment, the fill, the outline, the shadow and the box.
+    pub(crate) fn look_rows(&mut self, ui: &mut Ui, style: StyleOf<'_>, patches: &mut Vec<TitlePatch>) {
+        let l = ui.label("Text alignment");
+        let align = style.choice("align");
+        let r = egui::ComboBox::from_id_salt("title-align").selected_text(align).show_ui(ui, |ui| {
+            for a in titles::TITLE_ALIGNS {
+                if ui.selectable_label(a == align, a).clicked() && a != align {
+                    patches.push(TitlePatch::one("align", a));
+                }
+            }
+        });
+        r.response.labelled_by(l.id);
+        ui.end_row();
+        self.style_rows(ui, style, &FILL, patches);
+        for (key, label, rows) in [("shadow", "Shadow", &SHADOWS[..]), ("box", "Box", &BOX[..])] {
+            let l = ui.label(label);
+            let mut on = style.flag(key);
+            if ui.checkbox(&mut on, "").labelled_by(l.id).changed() {
+                patches.push(TitlePatch::one(key, on));
+            }
+            ui.end_row();
+            if on {
+                self.style_rows(ui, style, rows, patches);
+            }
         }
     }
 
