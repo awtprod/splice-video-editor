@@ -81,8 +81,11 @@ pub fn picked(q: Option<&Qualifier>, pick: Pick, rgb: [f64; 3]) -> Result<Qualif
             let (by, soft) = ROUND[0];
             Range::new(tenth((h - by).rem_euclid(360.0)), tenth((h + by).rem_euclid(360.0)), soft)
         });
-        out.saturation =
-            if hue.is_some() { round(sat, ROUND[1]) } else { Some(Range::new(0.0, tenth(sat + 6.0), 4.0)) };
+        out.saturation = if hue.is_some() {
+            round(sat, ROUND[1])
+        } else {
+            Some(Range::new(0.0, tenth((sat + 6.0).min(100.0)), 4.0))
+        };
         out.luma = round(luma, ROUND[2]);
         return Ok(out);
     }
@@ -168,6 +171,17 @@ impl SpliceApp {
         let clip = self.effects_clip()?;
         let id = self.open_secondary(&clip)?;
         Some((clip, id))
+    }
+
+    /// Ends the eyedropper and "Show selection" once another correction is in hand than the one
+    /// they were chosen for (of the clip or of another; another sequence or project ends them as it
+    /// comes in).
+    pub(crate) fn hold_secondary(&mut self) {
+        let held = self.effects_clip().and_then(|c| Some((c.id.clone(), self.open_secondary(&c)?)));
+        if held != self.secondaries.held {
+            self.secondaries.held = held;
+            self.secondaries.let_go();
+        }
     }
 
     /// The clip and correction the eyedropper picks for.
@@ -338,6 +352,23 @@ mod tests {
         // The clean-up is the user's: a new colour leaves it.
         let old = Qualifier { black: Some(10.0), ..Default::default() };
         assert_eq!(picked(Some(&old), Pick::Set, RED).unwrap().black, Some(10.0));
+    }
+
+    /// Of the darkest colours a saturation comes out over 100 %: every range stays one the project
+    /// takes, and holds the colour.
+    #[test]
+    fn nearly_black_gives_ranges_that_are_taken() {
+        let blue = picked(None, Pick::Set, BLUE).unwrap();
+        for i in 0..24 * 24 * 24 {
+            let rgb = [i / 576, i / 24 % 24, i % 24].map(|c| f64::from(c) / 255.0);
+            for (q, pick) in [(None, Pick::Set), (Some(&blue), Pick::Add)] {
+                let Ok(q) = picked(q, pick, rgb) else { continue };
+                for r in [&q.saturation, &q.luma].into_iter().flatten() {
+                    assert!(0.0 <= r.low && r.low <= r.high && r.high <= 100.0, "{rgb:?}: {r:?}");
+                }
+                assert!(matte(&q, rgb) > 0.99, "{rgb:?}: {q:?}");
+            }
+        }
     }
 
     #[test]

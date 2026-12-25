@@ -333,6 +333,17 @@ pub fn secondary_prop(id: u8, field: &str) -> Option<&'static Prop> {
     prop_named(&secondary::key(id, field))
 }
 
+/// What is keyframed with `p` by one stopwatch: a correction's window's X and Y together, else `p`
+/// alone.
+pub fn together(p: &'static Prop) -> Vec<&'static Prop> {
+    match secondary::parse_key(p.name) {
+        Some((id, "window.x" | "window.y")) => {
+            ["window.x", "window.y"].into_iter().filter_map(|f| secondary_prop(id, f)).collect()
+        }
+        _ => vec![p],
+    }
+}
+
 /// Masks a clip may have (`effects.js` `MAX_MASKS`).
 pub const MAX_MASKS: usize = 8;
 

@@ -484,15 +484,21 @@ impl SpliceApp {
     /// easing of the key at the playhead.
     pub fn key_buttons(&mut self, ui: &mut Ui, id: &ClipId, clip: &Clip, prop: &'static Prop, local: Time) {
         let frame = self.doc.project().frame_rate.frame();
-        let animated = grade::animated(clip, prop);
-        let here = grade::key_index(clip, prop, local, frame);
+        let all = grade::together(prop);
+        let label = if all.len() > 1 { "position".into() } else { prop.label.to_lowercase() };
+        let animated = all.iter().any(|p| grade::animated(clip, p));
+        let here = all.iter().find_map(|p| Some((*p, grade::key_index(clip, p, local, frame)?)));
+        let next = |forward: bool| {
+            let times = all.iter().filter_map(|p| grade::neighbour(clip, Some(p), local, forward, frame));
+            if forward { times.min() } else { times.max() }
+        };
         ui.horizontal_wrapped(|ui| {
             use crate::icons::{Icon, button};
             ui.spacing_mut().item_spacing.x = 2.0;
             let tip = if animated {
-                format!("Stop animating {} (keeps the value at the playhead)", prop.label.to_lowercase())
+                format!("Stop animating {} (keeps the value at the playhead)", label)
             } else {
-                format!("Animate {}", prop.label.to_lowercase())
+                format!("Animate {}", label)
             };
             if button(ui, Icon::Animate, &tip, animated).clicked() {
                 self.pending.push(Command::Key {
@@ -502,29 +508,29 @@ impl SpliceApp {
                 });
             }
             if animated {
-                let tip = format!("Previous {} keyframe", prop.label.to_lowercase());
+                let tip = format!("Previous {} keyframe", label);
                 if button(ui, Icon::PrevKey, &tip, false).clicked()
-                    && let Some(t) = grade::neighbour(clip, Some(prop), local, false, frame)
+                    && let Some(t) = next(false)
                 {
                     self.pending.push(Command::Seek(clip.start + t));
                 }
                 let (icon, tip) = if here.is_some() {
-                    (Icon::Key, format!("Remove the {} keyframe at the playhead", prop.label.to_lowercase()))
+                    (Icon::Key, format!("Remove the {} keyframe at the playhead", label))
                 } else {
-                    (Icon::KeyEmpty, format!("Add a {} keyframe at the playhead", prop.label.to_lowercase()))
+                    (Icon::KeyEmpty, format!("Add a {} keyframe at the playhead", label))
                 };
                 if button(ui, icon, &tip, here.is_some()).clicked() {
                     let edit = if here.is_some() { KeyEdit::Remove } else { KeyEdit::Add };
                     self.pending.push(Command::Key { clip: id.clone(), prop: prop.name, edit });
                 }
-                let tip = format!("Next {} keyframe", prop.label.to_lowercase());
+                let tip = format!("Next {} keyframe", label);
                 if button(ui, Icon::NextKey, &tip, false).clicked()
-                    && let Some(t) = grade::neighbour(clip, Some(prop), local, true, frame)
+                    && let Some(t) = next(true)
                 {
                     self.pending.push(Command::Seek(clip.start + t));
                 }
-                if let Some(i) = here {
-                    let cur = grade::keys(clip, prop)[i].interp.clone();
+                if let Some((p, i)) = here {
+                    let cur = grade::keys(clip, p)[i].interp.clone();
                     let label = grade::EASINGS.iter().find(|e| e.0 == cur.as_deref()).map_or("Linear", |e| e.1);
                     egui::ComboBox::from_id_salt(("easing", prop.name)).selected_text(label).width(96.0).show_ui(
                         ui,

@@ -110,6 +110,7 @@ fn settle(h: &mut App<'_>) {
     }
 }
 
+#[track_caller]
 fn click(h: &mut App<'_>, label: &str) {
     h.get_by_label(label).click();
     settle(h);
@@ -290,6 +291,20 @@ fn a_colour_is_picked_corrected_shown_and_exported() {
     click(&mut h, "Show selection");
     let view = shown(&mut h);
     assert_eq!(view[RED], graded[RED], "the selected part is shown as it is");
+    // The scopes say what they measure then.
+    h.state_mut().show_tab(Tab::Scopes);
+    (0..3).for_each(|_| h.step());
+    h.get_by_label("Selection view");
+    h.state_mut().show_tab(Tab::Colour);
+    settle(&mut h);
+    // The eyedropper sees the picture, not the grey it is shown in.
+    click(&mut h, "Add colour");
+    pick(&mut h, BLUE);
+    let hue = list(&h, &clip)[0].qualifier.clone().unwrap().hue.unwrap();
+    assert!(hue.low > 190.0 && hue.low < 240.0 && hue.high < 20.0, "blue is in: {hue:?}");
+    undo(&mut h);
+    press(&mut h, Modifiers::NONE, Key::Escape);
+    assert_eq!(shown(&mut h), view);
     let [r, g, b] = view[BLUE];
     assert!(r == g && g == b && view[BLUE] != graded[BLUE], "the rest is grey: {view:?}");
     shoot(&mut h, "sec-02-show");
@@ -320,6 +335,18 @@ fn the_eyedropper_sees_what_the_ranges_are_compared_with() {
     }))
     .unwrap();
     h.state_mut().run(Command::SetColour(clip.clone(), Some(Box::new(c)))).unwrap();
+    // It has faded out, blends with what is below, and a mask leaves a third of the blue tile.
+    let fx: splice_app::effects::ClipFx = splice_app::effects::ClipFx {
+        effects: serde_json::from_value(serde_json::json!({
+            "blend": "screen",
+            "masks": [{"shape": "rectangle", "x": 62.5, "y": 50, "width": 25, "height": 100, "opacity": 30}]
+        }))
+        .unwrap(),
+        keyframes: None,
+    };
+    h.state_mut().run(Command::SetFx(clip.clone(), Box::new(fx))).unwrap();
+    let opacity = splice_app::commands::KeyEdit::Value(0.0);
+    h.state_mut().run(Command::Key { clip: clip.clone(), prop: "opacity", edit: opacity }).unwrap();
     settle(&mut h);
     click(&mut h, "Second");
     click(&mut h, "Pick colour");
@@ -395,6 +422,163 @@ fn an_adjustment_s_eyedropper_sees_the_picture_below() {
     assert!(hue.low > 200.0 && hue.high < 250.0, "{hue:?}");
 }
 
+/// The eyedropper and "Show selection" on, for the open correction.
+#[track_caller]
+fn on(h: &mut App<'_>) {
+    click(h, "Add colour");
+    if !h.state().secondaries.show {
+        click(h, "Show selection");
+    }
+    let s = &h.state().secondaries;
+    assert!(s.picking.is_some() && s.show);
+}
+
+/// The eyedropper and "Show selection" are the correction's they were chosen for: each way to
+/// another one ends both, and the way back does not begin them again.
+#[test]
+fn the_eyedropper_and_the_view_end_with_their_correction() {
+    let _serial = serial();
+    let Some((mut h, a, dir)) = opened("sec-ends") else { return };
+    let run = |h: &mut App<'_>, c: Command| {
+        h.state_mut().run(c).unwrap();
+        settle(h);
+    };
+    let select = |h: &mut App<'_>, id: &ClipId| run(h, Command::Select(vec![id.clone()], SelectMode::Replace));
+    let ended = |h: &App<'_>, how: &str| {
+        let s = &h.state().secondaries;
+        assert!(s.picking.is_none() && !s.show, "{how}: {:?} {}", s.picking, s.show);
+    };
+    // Two clips above one another, each with a first correction (of the same id).
+    click(&mut h, "+ Skin");
+    let media = clip_of(&h, &a).media_id.unwrap();
+    run(&mut h, Command::Seek(rate().frames(48)));
+    run(&mut h, Command::OpenSource(media));
+    run(&mut h, Command::Place(PlaceMode::Append));
+    let video = |h: &App<'_>| -> Vec<ClipId> {
+        let p = h.state().doc.project();
+        p.clips.iter().filter(|c| c.kind == ClipKind::Video).map(|c| c.id.clone()).collect()
+    };
+    let b = video(&h).into_iter().find(|c| *c != a).unwrap();
+    h.state_mut().show_tab(Tab::Colour);
+    select(&mut h, &b);
+    click(&mut h, "+ Sky");
+    assert_eq!((list(&h, &a)[0].id, list(&h, &b)[0].id), (1, 1));
+    // Another clip: the click there is nobody's.
+    run(&mut h, Command::Seek(rate().frames(48)));
+    select(&mut h, &a);
+    on(&mut h);
+    select(&mut h, &b);
+    ended(&h, "another clip");
+    let steps = depth(&h);
+    pick(&mut h, RED);
+    assert_eq!((depth(&h), list(&h, &b)[0].qualifier.clone()), (steps, splice_app::secondaries::preset("Sky")));
+    select(&mut h, &a);
+    ended(&h, "back");
+    // Nothing selected.
+    on(&mut h);
+    run(&mut h, Command::Select(vec![], SelectMode::Replace));
+    select(&mut h, &a);
+    ended(&h, "nothing selected");
+    // Another correction of the clip, by its line in the list, a new one, and the copy.
+    click(&mut h, "+ Foliage");
+    on(&mut h);
+    click(&mut h, "Skin");
+    ended(&h, "another correction");
+    on(&mut h);
+    click(&mut h, "+ Correction");
+    ended(&h, "a new correction");
+    on(&mut h);
+    click(&mut h, "Remove Correction 1");
+    ended(&h, "its removal");
+    // Into a nest and out again, and to another project: there too the clip in hand is "c" and its
+    // correction 1.
+    let clip = |media: &str| {
+        serde_json::json!({"id": "c", "mediaId": media, "type": "video", "track": 1, "start": 0, "duration": 1,
+            "in": 0, "color": {"secondaries": [{"id": 1, "qualifier": {"luma": {"low": 0, "high": 50}}}]}})
+    };
+    let tiles = dir.join("tiles.mov");
+    let sequence = |media: serde_json::Value, clip: serde_json::Value| serde_json::json!({"name": "p", "width": 640, "height": 360, "fps": 24, "media": [media], "clips": [clip]});
+    let file = serde_json::json!({"id": "m", "name": "m", "src": tiles, "type": "video", "duration": 2});
+    let flat = sequence(file, clip("m"));
+    let nest = serde_json::json!({"id": "n", "name": "n", "src": "", "type": "video", "duration": 1,
+        "nestedSequence": "n", "nestedProject": flat});
+    let nested = dir.join("nested.json");
+    std::fs::write(&nested, sequence(nest, clip("n")).to_string()).unwrap();
+    let other = dir.join("other.json");
+    std::fs::write(&other, flat.to_string()).unwrap();
+    let c = ClipId::from("c");
+    let open = |h: &mut App<'_>, path: &Path| {
+        h.state_mut().run(Command::Open(path.to_path_buf())).unwrap();
+        h.state_mut().run(Command::Select(vec![c.clone()], SelectMode::Replace)).unwrap();
+        h.state_mut().secondaries.open = Some(1);
+    };
+    h.state_mut().run(Command::SaveAs(dir.join("first.splice"))).unwrap();
+    common::settle(h.state_mut());
+    open(&mut h, &nested);
+    settle(&mut h);
+    on(&mut h);
+    h.state_mut().enter_nest(&splice_model::MediaId::from("n")).unwrap();
+    assert!(h.state().selection.contains(&c) && h.state().secondaries.open == Some(1));
+    ended(&h, "into a nest");
+    settle(&mut h);
+    on(&mut h);
+    h.state_mut().exit_nest().unwrap();
+    assert!(h.state().selection.contains(&c) && h.state().secondaries.open == Some(1));
+    ended(&h, "out of a nest");
+    settle(&mut h);
+    on(&mut h);
+    open(&mut h, &other);
+    ended(&h, "another project");
+    settle(&mut h);
+    ended(&h, "another project, drawn");
+}
+
+/// In a panel as narrow as one is made, everything of a correction is inside it and readable.
+#[test]
+fn a_narrow_panel_shows_names_and_numbers() {
+    let _serial = serial();
+    let Some((mut h, clip, _)) = opened("sec-narrow") else { return };
+    click(&mut h, "+ Skin");
+    click(&mut h, "+ Sky");
+    click(&mut h, "+ Skin");
+    let rect = |h: &App<'_>| h.state().panel_rects[&Tab::Colour];
+    // Narrower until the panel is.
+    let mut width = 1600.0;
+    while rect(&h).width() > 175.0 && width > 400.0 {
+        width -= 50.0;
+        h.set_size(egui::vec2(width, 1400.0));
+        (0..4).for_each(|_| h.step());
+    }
+    settle(&mut h);
+    let panel = rect(&h);
+    assert!((120.0..=175.0).contains(&panel.width()), "{panel:?}");
+    shoot(&mut h, "sec-05-narrow");
+    let inside = |h: &App<'_>, label: &str, at_least: f32| {
+        for n in h.get_all_by_label(label) {
+            let r = n.rect();
+            assert!(r.min.x >= panel.min.x && r.max.x <= panel.max.x, "{label} is cut off: {r:?} of {panel:?}");
+            assert!(r.width() >= at_least, "{label} is {} wide", r.width());
+        }
+    };
+    for name in ["Skin", "Sky", "Skin 2"] {
+        inside(&h, name, 0.0);
+        inside(&h, &format!("Remove {name}"), 10.0);
+    }
+    for kind in ["hue", "saturation", "luma"] {
+        for end in ["from", "to", "softness"] {
+            inside(&h, &format!("Skin 2 {kind} {end}"), 48.0);
+        }
+        inside(&h, &format!("Skin 2 {kind} range"), 100.0);
+    }
+    inside(&h, "Skin 2 exposure", 40.0);
+    // And they work there.
+    enter(&mut h, "Skin 2 saturation to", "70");
+    assert_eq!(list(&h, &clip)[2].qualifier.clone().unwrap().saturation.unwrap().high, 70.0);
+    h.get_by_label("Skin 2 luma range").scroll_to_me();
+    settle(&mut h);
+    shoot(&mut h, "sec-06-narrow-ranges");
+}
+
 fn choose_window(h: &mut App<'_>, shape: &str) {
     let node = h.get_all_by_label("Window").find(|n| n.accesskit_node().role() == egui::accesskit::Role::ComboBox);
     node.expect("the window's shapes").click();
@@ -446,6 +630,35 @@ fn a_window_is_drawn_dragged_keyframed_and_exported() {
     assert_eq!(field(&h, &clip, "window.x"), 50.0);
     h.state_mut().run(Command::Action(Action::Redo)).unwrap();
     settle(&mut h);
+    // By any place inside it: it goes as far as the pointer, and one outside is not its.
+    let steps = depth(&h);
+    let (x, y) = (field(&h, &clip, "window.x"), field(&h, &clip, "window.y"));
+    let mut at = |u: f64, v: f64| h.state_mut().picture_point(u, v).unwrap();
+    let (from, to, outside) = (at(0.37, 0.65), at(0.47, 0.55), at(0.9, 0.5));
+    drag(&mut h, from, to);
+    assert_eq!(depth(&h), steps + 1);
+    let moved = (field(&h, &clip, "window.x") - x, field(&h, &clip, "window.y") - y);
+    assert!((moved.0 - 10.0).abs() < 0.5 && (moved.1 + 10.0).abs() < 0.5, "{moved:?}");
+    drag(&mut h, outside, to);
+    assert_eq!(depth(&h), steps + 1);
+    undo(&mut h);
+    // Its handles are turned with it: the one of the right side is then below.
+    let right = handle(&h, Handle::Size(1.0, 1.0));
+    enter(&mut h, "Correction 1 window rotation", "90");
+    let (centre, turned) = (handle(&h, Handle::Move), handle(&h, Handle::Size(1.0, 1.0)));
+    let (a, b) = (right - centre, turned - centre);
+    assert!((b.x + a.y).abs() < 1.0 && (b.y - a.x).abs() < 1.0, "{a:?} turned is {b:?}");
+    undo(&mut h);
+    // "Reset" is of the correction alone.
+    let before = list(&h, &clip)[0].clone();
+    h.get_by_label("Reset Correction 1's correction").scroll_to_me();
+    settle(&mut h);
+    click(&mut h, "Reset Correction 1's correction");
+    let after = list(&h, &clip)[0].clone();
+    assert_eq!((after.correction, &after.window), (None, &before.window));
+    undo(&mut h);
+    h.get_by_label("+ Correction").scroll_to_me();
+    settle(&mut h);
     // Sized with a corner about its centre.
     let to = h.state_mut().picture_point(0.25 + 0.1, 0.5 + 0.4).unwrap();
     let from = handle(&h, Handle::Size(1.0, 1.0));
@@ -460,7 +673,7 @@ fn a_window_is_drawn_dragged_keyframed_and_exported() {
     assert_eq!((w.shape.as_str(), round(w.x), round(w.width), round(w.height)), ("ellipse", 25.0, 20.0, 80.0));
     choose_window(&mut h, "Rectangle");
     // Animated: the handle at a later frame sets a key there and leaves the first.
-    click(&mut h, "Animate centre x");
+    click(&mut h, "Animate position");
     h.state_mut().run(Command::Seek(rate().frames(24))).unwrap();
     settle(&mut h);
     let from = handle(&h, Handle::Move);
@@ -470,7 +683,9 @@ fn a_window_is_drawn_dragged_keyframed_and_exported() {
     let keys: Vec<f64> = c.keyframes.as_ref().unwrap()["secondary.1.window.x"].iter().map(|k| k.value).collect();
     assert_eq!(keys.len(), 2, "{keys:?}");
     assert!((keys[0] - 25.0).abs() < 1.0 && (keys[1] - 75.0).abs() < 1.0, "{keys:?}");
-    assert_eq!(c.keyframes.as_ref().unwrap().len(), 1, "only the value that was animated: {:?}", c.keyframes);
+    // One stopwatch for the position: Y has its keys with X, and nothing else has any.
+    let animated: Vec<&String> = c.keyframes.as_ref().unwrap().keys().collect();
+    assert_eq!(animated, ["secondary.1.window.x", "secondary.1.window.y"]);
     // Easing knows it by name.
     let name = splice_app::secondaries::key_name(&c, "secondary.1.window.x");
     assert_eq!(name.as_deref(), Some("Correction 1: window centre x"));
@@ -545,9 +760,23 @@ fn the_list_adds_copies_switches_moves_renames_and_removes() {
     settle(&mut h);
     one(&h);
     assert_eq!(names(&h, &clip), ["Sky", "Foliage", "Skin", "Her jacket"]);
+    let jacket = h.state().secondaries.open;
     click(&mut h, "Remove Sky");
     one(&h);
     assert_eq!(names(&h, &clip), ["Foliage", "Skin", "Her jacket"]);
+    assert_eq!(h.state().secondaries.open, jacket, "the open one stays open");
+    // With the open one gone the next is open; after the last, the one before; after all, none.
+    let l = list(&h, &clip);
+    click(&mut h, "Foliage");
+    click(&mut h, "Remove Foliage");
+    assert_eq!(h.state().secondaries.open, Some(l[1].id));
+    h.get_all_by_label("Skin exposure").next().expect("its controls");
+    click(&mut h, "Her jacket");
+    click(&mut h, "Remove Her jacket");
+    assert_eq!(h.state().secondaries.open, Some(l[1].id));
+    click(&mut h, "Remove Skin");
+    assert_eq!(h.state().secondaries.open, None);
+    (0..3).for_each(|_| undo(&mut h));
     shoot(&mut h, "sec-04-list");
     // The most there can be: then the buttons give way to the reason.
     for _ in 3..secondary::MAX {
