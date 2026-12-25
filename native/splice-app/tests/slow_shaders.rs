@@ -14,10 +14,12 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
 use splice_app::app::SpliceApp;
 use splice_app::commands::Command;
+use splice_app::effects::ClipFx;
 use splice_app::export::{ExportSettings, Mixdown};
 use splice_app::monitor::MonitorView;
 use splice_app::program::Drawn;
 use splice_model::edit::ops::PlaceMode;
+use splice_model::finish::{Finish, Grain, Sharpen};
 use splice_model::schema::ClipKind;
 use splice_model::secondary::{self, Correction, Secondary};
 use splice_model::{ClipId, FrameRate, Time};
@@ -100,6 +102,12 @@ fn hide(app: &mut SpliceApp, clip: &ClipId) {
     let correction = Some(Correction { mosaic: Some(25.0), ..Default::default() });
     secondary::add(&mut c, Secondary { correction, ..Default::default() }).unwrap();
     app.run(Command::SetColour(clip.clone(), c.color.map(Box::new))).unwrap();
+}
+
+fn finish(app: &mut SpliceApp, clip: &ClipId, finish: Finish) {
+    let mut fx = ClipFx::of(app.doc.project().clips.iter().find(|c| &c.id == clip).unwrap());
+    fx.finish = Some(finish);
+    app.run(Command::SetFx(clip.clone(), Box::new(fx))).unwrap();
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -242,6 +250,9 @@ fn what_was_made_while_nothing_else_happened_is_not_waited_for() {
     slow.by(&app, 150);
     let squares = cut(&mut app, &files(&dir));
     hide(&mut app, &squares);
+    // (Not what is made for the clip at the playhead in case someone hides a part of it next.)
+    let sharpen = Some(Sharpen { amount: Some(50.0), ..Default::default() });
+    finish(&mut app, &squares, Finish { sharpen, ..Default::default() });
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
     h.state_mut().run(Command::Seek(rate().frames(84))).unwrap();
     rest(&mut h);
@@ -257,11 +268,8 @@ fn what_was_made_while_nothing_else_happened_is_not_waited_for() {
     // An edit elsewhere is gone through as well: the playhead is not on that clip.
     h.state_mut().run(Command::Seek(Time::ZERO)).unwrap();
     rest(&mut h);
-    let c = h.state().doc.project().clips.iter().find(|c| c.id == squares).unwrap().clone();
-    let mut fx = splice_app::effects::ClipFx::of(&c);
-    let grain = splice_model::finish::Grain { amount: Some(20.0), ..Default::default() };
-    fx.finish = Some(splice_model::finish::Finish { grain: Some(grain), ..Default::default() });
-    h.state_mut().run(Command::SetFx(squares, Box::new(fx))).unwrap();
+    let grain = Some(Grain { amount: Some(20.0), ..Default::default() });
+    finish(h.state_mut(), &squares, Finish { grain, ..Default::default() });
     step_until(&mut h, "the edited clip's", |_| gpu.pipelines().0 > made.0 && gpu.pipelines().1 == 0);
     let made = gpu.pipelines();
     h.state_mut().run(Command::Seek(rate().frames(120))).unwrap();
