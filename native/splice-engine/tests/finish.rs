@@ -431,7 +431,11 @@ fn an_hdr_master_hides_on_every_clip_and_says_where_it_does_not() {
         c["color"]["grade"] = json!({"bypass": true});
         c
     }] {
-        let err = e.render_frame(&gpu, &top(color), 0, W, H, Strictness::Export).err().expect("refused").to_string();
+        let err = e
+            .render_frame(&gpu, &top(color), 0, W, H, Strictness::Export)
+            .map(|_| ())
+            .expect_err("refused")
+            .to_string();
         assert!(err.contains("hides a part of the picture") && err.contains("on the clips themselves"), "{err}");
     }
     // A correction of the colour of an SDR clip is refused as before.

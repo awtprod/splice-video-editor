@@ -1999,6 +1999,7 @@ impl Compositor {
         };
         let most = gpu.device.limits().max_texture_dimension_2d;
         let grid = Grid::of(&layer.transform, part, pad, most);
+        let unit = (height / par * grid.to.a.abs(), height * grid.to.e.abs());
         let picture = self.finisher.take(gpu, grid.w, grid.h)?;
         let mut alone = Layer { graphic: layer.graphic, ..Layer::new(layer.frame, grid.to) };
         alone.colour = layer.colour.as_ref().and_then(crate::finish::colour_alone);
@@ -2011,7 +2012,7 @@ impl Compositor {
         self.draw_stages(gpu, &picture, &[(&alone, develop)], Some([0.0; 4]))?;
         let times = crate::finish::finer(&grid);
         let mut fine = None;
-        if times > 0 && (!work.hides.is_empty() || finish.blur.is_some()) {
+        if times > 0 && (!work.hides.is_empty() || work.blurs_calm(unit)) {
             let (w, h) = ((grid.w << times).min(most), (grid.h << times).min(most));
             if (w, h) == (grid.w << times, grid.h << times) {
                 let k = f64::from(1u32 << times);
@@ -2030,7 +2031,6 @@ impl Compositor {
             self.draw_stages(gpu, &matte, &[(&alone, Stage::Mattes)], Some([0.0; 4]))?;
             mattes.push(matte);
         }
-        let unit = (height / par * grid.to.a.abs(), height * grid.to.e.abs());
         let middle = grid.to.apply(w / 2.0, h / 2.0);
         let texture = self.passes(gpu, picture, fine, mattes, &work, unit, middle)?;
         let bind = self.finisher.bind_drawn(gpu, &texture);

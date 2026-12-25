@@ -162,6 +162,13 @@ impl<'a> Work<'a> {
         (!hides.is_empty() || finish.passes()).then_some(Work { finish, hides, selections })
     }
 
+    /// Whether the clip's own blur is made from a picture that all of the layer's pixels are in
+    /// (see [`Finisher::run`]); `unit`: the picture's height in pixels, across and up.
+    pub(crate) fn blurs_calm(&self, unit: (f64, f64)) -> bool {
+        let sharp = self.finish.sharpen.is_some_and(|s| s.amount > 0.0);
+        !sharp && self.finish.blur.is_some_and(|b| (b.across * unit.0).max(b.up * unit.1) >= 1.0)
+    }
+
     /// How far it mixes across and up, as one blur's standard deviation (heights).
     pub(crate) fn reach(&self) -> (f64, f64) {
         let own = self.finish.blur.unwrap_or_default();
@@ -595,25 +602,29 @@ impl Finisher {
                 None => {}
             }
         }
+        let blurs_calm = work.blurs_calm(unit);
         for (n, h) in work.hides.iter().enumerate() {
+            // (The calm picture is made on only while something is still to be made from it.)
+            let later = n + 1 < work.hides.len() || blurs_calm;
             let matte = mattes.get(n / 4).ok_or_else(|| Error::Unsupported("a selection was not drawn".into()))?;
             let matte = Some((matte, n % 4));
             if h.mosaic > 0.0 {
                 let cells = job.cells(calm.as_ref().unwrap_or(&now), h.mosaic, unit, middle)?;
+                calm = job.kept(calm, later || h.blur > 0.0);
                 (now, calm) = job.over(now, calm, cells, matte)?;
             }
             if h.blur > 0.0 {
                 let s = (h.blur.min(MAX_BLUR) * unit.0, h.blur.min(MAX_BLUR) * unit.1);
                 if let Some(soft) = job.softened(calm.as_ref().unwrap_or(&now), s)? {
+                    calm = job.kept(calm, later);
                     (now, calm) = job.over(now, calm, soft, matte)?;
                 }
             }
         }
         if let Some(b) = work.finish.blur {
             let s = (b.across.min(MAX_BLUR) * unit.0, b.up.min(MAX_BLUR) * unit.1);
-            if let Some(soft) =
-                job.softened(calm.as_ref().filter(|_| sharpen.is_none() && s.0.max(s.1) >= 1.0).unwrap_or(&now), s)?
-            {
+            if let Some(soft) = job.softened(calm.as_ref().filter(|_| blurs_calm).unwrap_or(&now), s)? {
+                calm = job.kept(calm, false);
                 (now, calm) = job.over(now, calm, soft, None)?;
             }
         }
@@ -834,6 +845,15 @@ impl Job<'_> {
         p.b = [cw as f32, ch as f32, 0.0, 0.0];
         p.c = [x as f32, y as f32, 0.0, 0.0];
         Ok(Soft { texture, cells: true, p })
+    }
+
+    /// `t` if it is needed later; else given back.
+    fn kept(&mut self, t: Option<wgpu::Texture>, needed: bool) -> Option<wgpu::Texture> {
+        if needed {
+            return t;
+        }
+        t.into_iter().for_each(|t| self.of.give(t));
+        None
     }
 
     /// `soft` over the picture, by a selection or everywhere; over the calm one too, if there is

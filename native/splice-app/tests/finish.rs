@@ -240,7 +240,8 @@ fn blur_sharpening_and_grain_are_typed_undone_and_reset_each_by_itself() {
     let other = monitor(&h);
     assert!(other != grainy, "another pattern");
     assert!((spread(&other, FLAT, TALL) - strength).abs() < strength * 0.05, "of the same strength");
-    let coloured = |p: &Picture| p.2.chunks_exact(4).filter(|c| c[0].abs_diff(c[2]) > 3).count() * 4 > p.2.len() / 5;
+    let coloured =
+        |p: &Picture| p.2.as_chunks::<4>().0.iter().filter(|c| c[0].abs_diff(c[2]) > 3).count() * 4 > p.2.len() / 5;
     assert!(!coloured(&other));
     reach(&mut h, "Coloured grain");
     assert!(coloured(&monitor(&h)), "in colour");

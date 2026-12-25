@@ -56,7 +56,7 @@ fn a_hidden_part_that_comes_to_light_is_the_first_line_of_the_report() {
             let made = report(json!({"secondaries": hidden(field)}), format);
             assert!(made[0].starts_with("WARNING: hidden parts of the picture will be visible"), "{format}: {made:#?}");
             assert!(made[0].contains("a.mov (V1 at 00:00:00:00)"), "{}", made[0]);
-            assert_eq!(made.iter().filter(|l| l.contains("WARNING")).count(), 1);
+            assert_eq!(made.iter().filter(|l| l.starts_with("WARNING")).count(), 1, "{format}: {made:#?}");
         }
     }
     let first = |extra: Value| lines(extra, "fcpxml")[0].clone();
