@@ -73,7 +73,6 @@ pub fn scratch(name: &str) -> PathBuf {
 /// The umask most systems have, under which a new file is readable by all, whatever the tests were
 /// started with. For this thread and those it starts, so no test that runs meanwhile is touched;
 /// where that cannot be, it stays as it is.
-#[cfg(unix)]
 pub fn usual_umask() {
     // SAFETY: unshare(2) with CLONE_FS gives this thread a umask (and current folder) of its own,
     // umask(2) sets it.
