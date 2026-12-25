@@ -67,6 +67,9 @@ pub struct Placement {
     /// The part of the picture that shows something, in its pixels (left, top, right, bottom):
     /// a title's letters and their box; the whole picture otherwise.
     pub ink: [f64; 4],
+    /// Where the masks and windows that follow something are drawn: a place of each as the user
+    /// set it to its place now, fractions of the picture.
+    pub tracks: Vec<(splice_model::track::Target, splice_render::Affine)>,
 }
 
 /// An open source: its decoder (from the pool) and the last frame it gave.
@@ -400,6 +403,8 @@ pub struct Engine {
     /// Analyses loaded (for the nest cache key: a nest drawn before its analysis was ready is
     /// drawn again once it is).
     stab_ready: HashSet<String>,
+    /// Files' names for tracks, by the stamp they had ([`Engine::print_of`]).
+    prints: HashMap<PathBuf, (splice_raw::sequence::Stamp, String)>,
     /// The clip whose alpha matte the monitor shows (`effects-ui.js`'s "View alpha matte").
     matte_view: Option<splice_model::ClipId>,
     /// The secondary correction (its clip and id) whose selection the monitor shows.
@@ -459,6 +464,7 @@ impl Engine {
             stabilizer: None,
             stab: HashMap::new(),
             stab_ready: HashSet::new(),
+            prints: HashMap::new(),
             matte_view: None,
             selection_view: None,
             captions: false,
@@ -610,6 +616,7 @@ impl Engine {
         self.compositor.release_colour();
         self.stab.clear();
         self.stab_ready.clear();
+        self.prints.clear();
         self.cache.clear();
         self.pool.clear_idle();
         self.raw.release();
@@ -1025,6 +1032,7 @@ impl Engine {
                 output: (ow, oh),
                 aspect: f64::from(plan.width) / f64::from(plan.height.max(1)),
                 ink: [0.0, 0.0, f64::from(plan.width), f64::from(plan.height)],
+                tracks: Vec::new(),
             });
             if let Some(colour) = self.colour(seq, &adj, &frame.frame)?
                 && adj.opacity > 0.0
@@ -1053,7 +1061,11 @@ impl Engine {
         }
         let mut colours = Vec::with_capacity(pending.len());
         let mut fxs = Vec::with_capacity(pending.len());
-        for (l, p) in pending.iter() {
+        let mut tracks = Vec::with_capacity(pending.len());
+        for (l, p) in pending.iter_mut() {
+            let mut fx = self.layer_fx(seq, l, p, report)?;
+            tracks.push(self.follow(seq, l, p, fx.as_mut(), report)?);
+            let (l, p) = (&*l, &*p);
             let mut colour = self.colour(seq, l, &p.frame)?;
             if let (Some(s), true) = (colour.as_mut().and_then(|c| c.secondaries.as_mut()), p.rolls) {
                 // Its windows are placed on the frame, as its masks are.
@@ -1061,7 +1073,6 @@ impl Engine {
                 windows.for_each(|m| mask_on(m, p, plan.width, plan.height));
             }
             colours.push(colour);
-            let mut fx = self.layer_fx(seq, l, p, report)?;
             if let (Some(fx), true) = (&mut fx, p.rolls) {
                 // Its masks are placed on the frame, not on the part of the text that is drawn.
                 fx.masks.iter_mut().for_each(|m| mask_on(m, p, plan.width, plan.height));
@@ -1074,7 +1085,7 @@ impl Engine {
             .zip(fxs)
             .map(|(((l, p), colour), fx)| Layer { colour, fx, ..self.layer(plan, l, p, ow, oh) })
             .collect();
-        for ((l, p), layer) in pending.iter().zip(&layers) {
+        for (((l, p), layer), tracks) in pending.iter().zip(&layers).zip(tracks) {
             let (fw, fh) = (f64::from(plan.width), f64::from(plan.height));
             let (w, h) = (f64::from(layer.frame.width), f64::from(layer.frame.height));
             let par = layer.frame.sample_aspect_ratio.map_or(1.0, |r| r.to_f64()).clamp(0.01, 100.0);
@@ -1092,6 +1103,7 @@ impl Engine {
                     output: (ow, oh),
                     aspect: fw / fh.max(1.0),
                     ink,
+                    tracks: Vec::new(),
                 },
                 None => Placement {
                     clip: l.clip.clone(),
@@ -1100,6 +1112,7 @@ impl Engine {
                     output: (ow, oh),
                     aspect: w * par / h.max(1.0),
                     ink: [0.0, 0.0, w, h],
+                    tracks,
                 },
             };
             report.placed.push(place);
@@ -1224,6 +1237,74 @@ impl Engine {
                 .map(|inner| splice_render::Stabilised { inner });
         }
         Ok((!fx.is_empty()).then_some(fx))
+    }
+
+    /// Moves a layer's masks (`fx`'s) and its corrections' windows to where what they follow is in
+    /// this picture: how each is moved. Not when they were tracked in another file: they stay where
+    /// the user put them, with a notice (the export refuses).
+    fn follow(
+        &mut self,
+        seq: &Project,
+        l: &mut LayerPlan,
+        p: &Picture,
+        mut fx: Option<&mut splice_render::LayerFx>,
+        report: &mut FrameReport,
+    ) -> Result<Vec<(splice_model::track::Target, splice_render::Affine)>> {
+        use splice_model::track::Target;
+        let mut out = Vec::new();
+        let Content::Video { media, .. } = &l.content else { return Ok(out) };
+        if l.tracks.is_empty() {
+            return Ok(out);
+        }
+        let file = seq.media_by_id(media).and_then(|m| self.original_of(m)).and_then(|path| self.print_of(&path));
+        let (w, h) = (p.frame.width, p.frame.height);
+        let par = p.frame.sample_aspect_ratio.map_or(1.0, |r| r.to_f64()).clamp(0.01, 100.0);
+        let aspect = f64::from(w) * par / f64::from(h.max(1));
+        let held = fx.as_ref().and_then(|f| f.stabilised.as_ref());
+        let held = held.map(|s| crate::track::pose_of(&s.inner, w, h));
+        for t in std::mem::take(&mut l.tracks) {
+            if file.as_ref().is_some_and(|f| *f != t.file) {
+                if self.drawing == Strictness::Export {
+                    return Err(EngineError::Plan(crate::track::OTHER_FILE.into()));
+                }
+                let notice =
+                    Notice { clip: Some(l.clip.clone()), kind: NoticeKind::Warning(crate::track::OTHER_FILE.into()) };
+                self.note(std::slice::from_ref(&notice));
+                report.notices.push(notice);
+                break;
+            }
+            let pose = t.drawn(held.as_ref(), aspect);
+            let mask = match t.target {
+                Target::Mask(_) => t.nth.and_then(|n| fx.as_mut()?.masks.get_mut(n)),
+                Target::Window(id) => {
+                    l.secondaries.iter_mut().find(|s| s.id == id).and_then(|s| s.drawn.window.as_mut())
+                }
+            };
+            if let Some(mask) = mask {
+                crate::track::move_mask(mask, &pose, aspect);
+            }
+            out.push((t.target, crate::track::affine(&pose, aspect)));
+        }
+        Ok(out)
+    }
+
+    /// The file an item's pictures were recorded in (`None`: not there, only a stand-in for it).
+    fn original_of(&self, m: &splice_model::schema::Media) -> Option<PathBuf> {
+        let path = self.resolve(m)?;
+        let own = crate::media_paths(m, self.options.media_root.as_deref());
+        let proxy = m.original_src.as_deref().is_some_and(|o| !o.is_empty() && o != m.src) && own.last() == Some(&path);
+        (!proxy).then_some(path)
+    }
+
+    /// What a track names a file by ([`crate::track::print`]), read again when the file changes.
+    fn print_of(&mut self, path: &Path) -> Option<String> {
+        let stamp = self.stamp_of(path)?;
+        if let Some((_, print)) = self.prints.get(path).filter(|p| p.0 == stamp) {
+            return Some(print.clone());
+        }
+        let print = crate::track::print(path).ok()?;
+        self.prints.insert(path.to_path_buf(), (stamp, print.clone()));
+        Some(print)
     }
 
     /// The stabilising transform of frame `n` of `path` (`None`: drawn as it is, with a notice on
@@ -1940,14 +2021,7 @@ impl Engine {
     /// The frame number a source time picks, and the source's identity.
     pub(crate) fn locate(&mut self, path: &Path, time: Time, pick: Pick) -> Result<(SourceId, u64)> {
         let src = self.open(path)?;
-        let n = match pick {
-            Pick::First => 0,
-            _ => {
-                let t = time - src.start_offset;
-                let t = if pick == Pick::Before { t - plan::SAMPLE_TOLERANCE } else { t + plan::SAMPLE_TOLERANCE };
-                if t < Time::ZERO { 0 } else { src.decoder.index().frame_at_time(t) as u64 }
-            }
-        };
+        let n = plan::frame_shown(src.decoder.index(), src.start_offset, time, pick) as u64;
         Ok((src.id, n.min(src.frames.saturating_sub(1))))
     }
 

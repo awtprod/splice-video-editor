@@ -32,6 +32,10 @@ same-file = "1"
 # The Unicode bidirectional algorithm for titles (MIT OR Apache-2.0).
 unicode-bidi = "0.3"
 
+# A tracking thread steps back behind playback.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 splice-testmedia.workspace = true
 half.workspace = true

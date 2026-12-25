@@ -268,6 +268,31 @@ pub struct Pose {
     pub rotation: f64,
 }
 
+/// Where a track puts a mask at one frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Place {
+    from: Pose,
+    /// Between two runs: where the next one begins, and how far on the way there it is.
+    to: Option<(Pose, f64)>,
+}
+
+impl Place {
+    /// It in a picture `aspect` times as wide as high; its size and rotation as measured, whether
+    /// they are followed or not ([`Pose::only`]).
+    pub fn pose(&self, aspect: f64) -> Pose {
+        let Some((to, part)) = self.to else { return self.from };
+        // (Straight on.)
+        let from = self.from.about(to.anchor, aspect);
+        let mix = |x: f64, y: f64| x + (y - x) * part;
+        Pose {
+            anchor: to.anchor,
+            at: [mix(from.at[0], to.at[0]), mix(from.at[1], to.at[1])],
+            scale: mix(from.scale, to.scale),
+            rotation: mix(from.rotation, to.rotation),
+        }
+    }
+}
+
 /// `v` turned by `a` and scaled by `s`, in a picture `aspect` times as wide as high (`v` in
 /// fractions of its width and height).
 fn turned(v: [f64; 2], a: f64, s: f64, aspect: f64) -> [f64; 2] {
@@ -364,27 +389,31 @@ impl Track {
         Some((run, at - 1))
     }
 
-    /// Where the mask goes at `time` of the source ([`Track::sample`]'s `before`), its size and
-    /// rotation as measured, whether they are followed or not ([`Pose::only`]).
-    pub fn pose(&self, time: Time, before: bool, aspect: f64) -> Pose {
+    /// Where the mask goes at `time` of the source ([`Track::sample`]'s `before`).
+    pub fn place(&self, time: Time, before: bool) -> Place {
         let Some((r, i)) = self.sample(time, before) else {
-            return self.runs.first().map_or(Pose::IDENTITY, |r| r.pose(0));
+            return Place { from: self.runs.first().map_or(Pose::IDENTITY, |r| r.pose(0)), to: None };
         };
         let run = &self.runs[r];
-        let pose = run.pose(i);
         let last = run.path.list().len() - 1;
-        let Some(next) = self.runs.get(r + 1).filter(|n| i == last && !run.goes_on_in(n)) else { return pose };
-        // (Between two runs: straight on.)
-        let (a, b) = (run.path.last().time, next.path.first().time);
-        let part = ((micros(time) - a) as f64 / (b - a) as f64).clamp(0.0, 1.0);
-        let (from, to) = (pose.about(next.anchor, aspect), next.pose(0));
-        let mix = |x: f64, y: f64| x + (y - x) * part;
-        Pose {
-            anchor: next.anchor,
-            at: [mix(from.at[0], to.at[0]), mix(from.at[1], to.at[1])],
-            scale: mix(from.scale, to.scale),
-            rotation: mix(from.rotation, to.rotation),
-        }
+        let next = self.runs.get(r + 1).filter(|n| i == last && !run.goes_on_in(n));
+        let to = next.map(|next| {
+            let (a, b) = (run.path.last().time, next.path.first().time);
+            (next.pose(0), ((micros(time) - a) as f64 / (b - a) as f64).clamp(0.0, 1.0))
+        });
+        Place { from: run.pose(i), to }
+    }
+
+    /// Whether the frame shown at `time` was tracked ([`Track::sample`]'s `before`).
+    pub fn knows(&self, time: Time, before: bool) -> bool {
+        self.sample(time, before).is_some_and(|(r, i)| {
+            let list = self.runs[r].path.list();
+            let frame = |i: usize| (i + 1 < list.len()).then(|| list[i + 1].time - list[i].time);
+            let length = frame(i).or_else(|| i.checked_sub(1).and_then(frame)).unwrap_or(LONE);
+            let end = list[i].time as f64 + length as f64 * GAP;
+            let next = self.runs.get(r + 1).map_or(f64::MAX, |n| n.path.first().time as f64);
+            i + 1 < list.len() || (micros(time) as f64) < end.min(next)
+        })
     }
 
     /// The stretches of frames that were tracked, first and last frame's time, in order; runs that
@@ -414,6 +443,7 @@ impl Track {
     /// `aspect` is the picture's.
     pub fn joined(old: Option<&Track>, file: &str, run: Run, aspect: f64) -> Result<Track, String> {
         let same = old.filter(|t| t.file == file);
+        let flag = |of: fn(&Track) -> Option<bool>| old.and_then(of) == Some(true);
         let (first, last) = (run.path.first().time, run.path.last().time);
         let mut runs: Vec<Run> = Vec::new();
         let mut after: Vec<Run> = Vec::new();
@@ -423,7 +453,8 @@ impl Track {
             // The new run's end where this one goes past it, and this one's sample there.
             let met = |i: usize, s: usize| {
                 let (new, old) = (run.pose(i), r.pose(s));
-                (list[s].time == run.path.list()[i].time).then_some((new, old))
+                let drawn = |p: Pose| p.only(flag(|t| t.scale), flag(|t| t.rotation));
+                (list[s].time == run.path.list()[i].time).then(|| [new, old, drawn(new), drawn(old)])
             };
             if a > 0 {
                 let meets = (a < list.len()).then(|| met(0, a)).flatten();
@@ -461,25 +492,24 @@ impl Track {
 }
 
 /// `list` (samples of `run`) as a run of its own; moved, when it `meets` a new run's end in
-/// another place (the new run's pose there and its own), so that it goes on from there.
-fn moved(run: &Run, list: &[Sample], meets: Option<(Pose, Pose)>, aspect: f64) -> Result<Run, String> {
+/// another place (the new run's pose there and its own, as they are drawn), so that it goes on from
+/// there.
+fn moved(run: &Run, list: &[Sample], meets: Option<[Pose; 4]>, aspect: f64) -> Result<Run, String> {
     let as_it_is = || Ok(Run { anchor: run.anchor, path: Samples::new(list)? });
-    let Some((new, old)) = meets else { return as_it_is() };
-    let was = old.about(new.anchor, aspect);
-    let off = (was.at[0] - new.at[0]).abs().max((was.at[1] - new.at[1]).abs());
-    if off <= 2.0 / PLACE && (was.scale - new.scale).abs().max((was.rotation - new.rotation).abs()) <= 2.0 / TURN {
+    let Some([new, old, new_drawn, old_drawn]) = meets else { return as_it_is() };
+    let goes = |p: [f64; 2]| new_drawn.map(old_drawn.unmap(p, aspect), aspect);
+    let (to, turn) = (goes(old.at), new.rotation - old.rotation);
+    let off = (to[0] - old.at[0]).abs().max((to[1] - old.at[1]).abs());
+    if off <= 2.0 / PLACE && (new.scale - old.scale).abs().max(turn.abs()) <= 2.0 / TURN {
         return as_it_is();
     }
-    let list: Vec<Sample> = list
-        .iter()
-        .map(|s| {
-            let now = Pose { anchor: run.anchor, at: s.at, scale: s.scale, rotation: s.rotation };
-            let at = new.map(old.unmap(now.map(new.anchor, aspect), aspect), aspect);
-            let (scale, rotation) = (s.scale * new.scale / old.scale, s.rotation + new.rotation - old.rotation);
-            Sample { at, scale, rotation, ..*s }
-        })
-        .collect();
-    Ok(Run { anchor: new.anchor, path: Samples::new(&list)? })
+    let of = |s: &Sample| Sample {
+        at: goes(s.at),
+        scale: s.scale * new.scale / old.scale,
+        rotation: s.rotation + turn,
+        ..*s
+    };
+    Ok(Run { anchor: run.anchor, path: Samples::new(&list.iter().map(of).collect::<Vec<_>>())? })
 }
 
 /// Checks a track in a project file.
@@ -679,13 +709,16 @@ mod tests {
         for i in 10..=20 {
             let i = f64::from(i);
             for (part, before) in [(0.0, false), (0.5, false), (0.99, false), (1.0, true), (0.01, true)] {
-                let p = t.pose(at(i + part), before, ASPECT);
+                let p = t.place(at(i + part), before).pose(ASPECT);
                 assert!(near(p, of(i)), "{i} + {part}, {before}: {p:?}");
             }
         }
         // Outside it stands still.
-        assert!(near(t.pose(Time::ZERO, false, ASPECT), of(10.0)));
-        assert!(near(t.pose(at(500.0), false, ASPECT), of(20.0)));
+        assert!(near(t.place(Time::ZERO, false).pose(ASPECT), of(10.0)));
+        assert!(near(t.place(at(500.0), false).pose(ASPECT), of(20.0)));
+        for (i, known) in [(9.0, false), (10.0, true), (14.5, true), (20.5, true), (22.0, false)] {
+            assert_eq!(t.knows(at(i), false), known, "{i}");
+        }
         assert_eq!(t.spans().len(), 1);
         assert_eq!(t.spans()[0], (at(10.0), at(20.0)).map_micros());
     }
@@ -719,7 +752,7 @@ mod tests {
     fn a_new_run_replaces_its_frames_and_the_rest_goes_on_from_it() {
         let old = track(vec![Run { anchor: [0.3, 0.5], path: samples(0, 100, pan) }]);
         // From frame 40 to 60 it now goes another way.
-        let start = old.pose(at(40.0), false, ASPECT).about([0.4, 0.5], ASPECT);
+        let start = old.place(at(40.0), false).pose(ASPECT).about([0.4, 0.5], ASPECT);
         let other = |i: f64| Sample {
             time: 0,
             at: [start.at[0], start.at[1] + 0.004 * (i - 40.0)],
@@ -731,12 +764,12 @@ mod tests {
         assert_eq!((t.count(), t.spans().len(), t.scale), (101, 1, Some(true)));
         for i in [0, 20, 39, 40] {
             let i = at(f64::from(i));
-            assert!(near(t.pose(i, false, ASPECT), old.pose(i, false, ASPECT)), "the frames before stay");
+            assert!(near(t.place(i, false).pose(ASPECT), old.place(i, false).pose(ASPECT)), "the frames before stay");
         }
-        assert!((t.pose(at(50.0), false, ASPECT).at[1] - (start.at[1] + 0.04)).abs() < 2e-5);
+        assert!((t.place(at(50.0), false).pose(ASPECT).at[1] - (start.at[1] + 0.04)).abs() < 2e-5);
         // After it the thing moves as it was measured to: the same steps from another place.
         let step = |t: &Track, i: f64| {
-            let (a, b) = (t.pose(at(i), false, ASPECT), t.pose(at(i + 1.0), false, ASPECT));
+            let (a, b) = (t.place(at(i), false).pose(ASPECT), t.place(at(i + 1.0), false).pose(ASPECT));
             (b.scale / a.scale, b.rotation - a.rotation, b.map([0.4, 0.5], ASPECT), a.map([0.4, 0.5], ASPECT))
         };
         for i in [60.0, 61.0, 80.0] {
@@ -745,8 +778,26 @@ mod tests {
             let moved = |s: ([f64; 2], [f64; 2])| ((s.0[0] - s.1[0]) * ASPECT).hypot(s.0[1] - s.1[1]);
             let (a, b) = (moved((new.2, new.3)), moved((was.2, was.3)));
             // (The size at frame 60 is another, and distances with it.)
-            let size = start.scale / old.pose(at(60.0), false, ASPECT).scale;
+            let size = start.scale / old.place(at(60.0), false).pose(ASPECT).scale;
             assert!((a - b * size).abs() < 2e-4, "frame {i}: {a} against {b} at {size}");
+        }
+        // A mask that follows the place only stays where it was before too, and goes on without a
+        // jump, though it was measured to turn.
+        let place = |t: &Track, i: f64| t.place(at(i), false).pose(ASPECT).only(false, false).map([0.4, 0.5], ASPECT);
+        let old = Track { scale: None, rotation: None, ..old };
+        let from = place(&old, 40.0);
+        let new_way = |i: f64| Sample { at: [from[0], from[1] + 0.004 * (i - 40.0)], ..other(i) };
+        let t = Run { anchor: [0.4, 0.5], path: samples(40, 60, new_way) };
+        let t = Track::joined(Some(&old), "f", t, ASPECT).unwrap();
+        for i in [0.0, 20.0, 39.0, 40.0] {
+            let (a, b) = (place(&t, i), place(&old, i));
+            assert!((a[0] - b[0]).abs() < 2e-5 && (a[1] - b[1]).abs() < 2e-5, "frame {i}");
+        }
+        for i in [60.0, 80.0, 99.0] {
+            for c in 0..2 {
+                let (new, was) = (place(&t, i + 1.0)[c] - place(&t, i)[c], place(&old, i + 1.0)[c] - place(&old, i)[c]);
+                assert!((new - was).abs() < 5e-5, "frame {i}: {new} {was}");
+            }
         }
         // One frame less: only what is measured is replaced; another file's track is replaced whole.
         assert_eq!(Track::joined(Some(&old), "g", new, ASPECT).unwrap().count(), 21);
@@ -774,11 +825,11 @@ mod tests {
         let t = Track::joined(Some(&track(vec![a])), "f", b, ASPECT).unwrap();
         assert_eq!(t.spans().len(), 2);
         for (i, x) in [(10.0, 0.3), (12.5, 0.35), (15.0, 0.4), (20.0, 0.5)] {
-            assert!((t.pose(at(i), false, ASPECT).at[0] - x).abs() < 1e-4, "{i}");
+            assert!((t.place(at(i), false).pose(ASPECT).at[0] - x).abs() < 1e-4, "{i}");
         }
         // The first run measured again leaves the second where it was put.
         let again = Run { anchor, path: samples(0, 10, still(0.2)) };
         let t = Track::joined(Some(&t), "f", again, ASPECT).unwrap();
-        assert_eq!(t.pose(at(25.0), false, ASPECT).at[0], 0.5);
+        assert_eq!(t.place(at(25.0), false).pose(ASPECT).at[0], 0.5);
     }
 }
