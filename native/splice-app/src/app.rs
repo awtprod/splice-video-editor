@@ -371,6 +371,7 @@ pub struct SpliceApp {
     pub colour: crate::colour::ColourPage,
     pub effects: crate::effects::EffectsPanel,
     pub secondaries: crate::secondaries::SecondariesPanel,
+    pub tracking: crate::tracking::TrackingPanel,
     /// The selected transition.
     pub joins: crate::transitions::State,
     /// The tracks' volume and pan curves on the timeline.
@@ -539,6 +540,7 @@ impl SpliceApp {
             colour: Default::default(),
             effects: Default::default(),
             secondaries: Default::default(),
+            tracking: Default::default(),
             joins: Default::default(),
             automation: Default::default(),
             sound_fx: Default::default(),
@@ -719,6 +721,7 @@ impl SpliceApp {
         self.trim = None;
         self.colour.preview = None;
         self.secondaries.preview = None;
+        self.tracking.forget();
         self.generation += 1;
         // The old writer finishes what it was given; the new document gets its own.
         self.writer = crate::writer::Writer::new(self.write_hook.clone());
@@ -1366,6 +1369,7 @@ impl SpliceApp {
         self.take_clipboard_answers();
         self.handle_keys(&ctx);
         self.run_pending();
+        self.take_tracking(&ctx);
         self.frame_sync();
         phases.mark("input and commands");
         self.tick_transport();

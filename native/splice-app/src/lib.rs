@@ -72,6 +72,7 @@ pub mod title_fonts;
 pub mod title_lines;
 pub mod title_looks;
 pub mod title_ui;
+pub mod tracking;
 pub mod transitions;
 pub mod trim;
 pub mod writer;

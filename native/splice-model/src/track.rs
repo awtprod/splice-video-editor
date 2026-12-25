@@ -33,7 +33,7 @@ use serde_with::skip_serializing_none;
 
 use crate::edit::resolve_subclip;
 use crate::js::{self, array, finite, get, has, plain_object, string};
-use crate::schema::{Clip, Extra, Mask, Media, Project};
+use crate::schema::{Clip, ClipColor, Extra, Mask, Media, Project};
 use crate::time::Time;
 
 /// Samples a track has at most, in all its runs: three hours at 60 a second.
@@ -591,7 +591,12 @@ impl Target {
 pub fn drop_all(c: &mut Clip) {
     let masks = c.effects.iter_mut().filter_map(|e| e.masks.as_mut()).flatten();
     masks.for_each(|m| m.track = None);
-    let windows = c.color.iter_mut().filter_map(|c| c.secondaries.as_mut()).flatten();
+    c.color.iter_mut().for_each(drop_windows);
+}
+
+/// Takes the tracks off the windows of a grade.
+pub fn drop_windows(c: &mut ClipColor) {
+    let windows = c.secondaries.iter_mut().flatten();
     windows.filter_map(|s| s.window.as_mut()).for_each(|m| m.track = None);
 }
 

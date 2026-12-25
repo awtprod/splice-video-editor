@@ -29,6 +29,7 @@ use egui::{Color32, Pos2, Rect, Sense, Shape, Stroke, Ui, vec2};
 use splice_engine::stabilize::{self, Stabilizer};
 use splice_model::ValidProject;
 use splice_model::schema::{ChromaKey, Clip, ClipKind, Crop, Effects, Keyframes, Mask, Stabilize};
+use splice_model::track::Target;
 use splice_model::{ClipId, Time};
 use splice_render::Affine;
 
@@ -209,7 +210,7 @@ pub struct EffectsPanel {
     /// not an edit yet).
     pub preview: Option<(ClipId, ClipFx)>,
     cache: Option<(ValidProject, ClipId, ClipFx, ValidProject)>,
-    drag: Option<Drag>,
+    pub(crate) drag: Option<Drag>,
     /// The stabilisation analyses and their worker (made on first use).
     analyses: Option<Analyses>,
     /// The Masks group is open (the handles show only then, as the reference's).
@@ -261,6 +262,12 @@ impl PictureMap {
 
     pub fn picture(&self, p: Pos2) -> (f64, f64) {
         apply(&self.to_picture, f64::from(p.x), f64::from(p.y))
+    }
+
+    /// The same for what `first` has moved on the picture.
+    pub(crate) fn moved(&self, first: &Affine) -> Option<PictureMap> {
+        let to_screen = first.then(self.to_screen);
+        Some(PictureMap { to_screen, to_picture: to_screen.inverse()?, ..*self })
     }
 }
 
@@ -578,6 +585,7 @@ pub fn new_mask(shape: &str) -> Mask {
         invert: None,
         enabled: None,
         points: polygon.then(|| vec![[-25.0, -25.0], [25.0, -25.0], [30.0, 20.0], [-20.0, 25.0]]),
+        track: None,
         extra: Default::default(),
     }
 }
@@ -1018,6 +1026,7 @@ impl SpliceApp {
                     }
                 });
                 if self.effects.mask == Some(n) {
+                    self.track_ui(ui, &clip.id, Target::Mask(n));
                     for ((field, ..), range) in grade::MASK_FIELDS.iter().zip(MASK_SLIDERS) {
                         if let Some(p) = grade::mask_prop(n, field) {
                             let step = if *field == "rotation" { 1.0 } else { 0.5 };
@@ -1424,7 +1433,7 @@ impl SpliceApp {
             return;
         }
         let clip = self.fx_clip(&clip0);
-        let Some(map) = self.picture_map(&clip.id, rect) else { return };
+        let Some(map) = self.mask_map(&clip.id, Target::Mask(n), rect) else { return };
         let local = self.clip_local(&clip);
         if MaskAt::of(&clip, n, local).is_none() {
             self.effects.mask = None;
@@ -1544,12 +1553,12 @@ impl SpliceApp {
             return None;
         }
         let clip0 = self.effects_clip()?;
-        self.handles_of(&self.fx_clip(&clip0), n)
+        self.handles_of(&self.fx_clip(&clip0), n, Target::Mask(n))
     }
 
-    /// Where mask `n` of `clip` has its handles on the program monitor.
-    pub(crate) fn handles_of(&self, clip: &Clip, n: usize) -> Option<Vec<(Handle, Pos2)>> {
-        let map = self.picture_map(&clip.id, self.program_rect?)?;
+    /// Where mask `n` of `clip` (the project's `target`) has its handles on the program monitor.
+    pub(crate) fn handles_of(&self, clip: &Clip, n: usize, target: Target) -> Option<Vec<(Handle, Pos2)>> {
+        let map = self.mask_map(&clip.id, target, self.program_rect?)?;
         let m = MaskAt::of(clip, n, self.clip_local(clip))?;
         Some(
             m.handles(map.aspect)
@@ -1568,7 +1577,7 @@ impl SpliceApp {
         let n = self.effects.mask?;
         let clip0 = self.effects_clip()?;
         let clip = self.fx_clip(&clip0);
-        let map = self.picture_map(&clip.id, rect)?;
+        let map = self.mask_map(&clip.id, Target::Mask(n), rect)?;
         let m = MaskAt::of(&clip, n, self.clip_local(&clip))?;
         let screen = |q: (f64, f64)| {
             let (u, v) = m.to_uv(map.aspect, q.0, q.1);

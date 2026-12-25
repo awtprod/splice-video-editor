@@ -166,6 +166,9 @@ impl Shown {
         {
             return Err(none());
         }
+        if root.raw == Some(true) {
+            return Err("Camera RAW cannot be tracked.".into());
+        }
         if root.offline == Some(true) {
             return Err(format!("{} is offline: relink it first.", root.name));
         }
@@ -239,15 +242,27 @@ pub struct Job {
     step: bool,
 }
 
-/// Follows what `target` of a clip is on, from timeline frame `frame` on.
-pub fn prepare(project: &Project, clip: &str, target: Target, frame: i64, way: Way) -> Result<Job, String> {
-    let (shown, root) = Shown::of(project, clip)?;
-    if root.raw == Some(true) {
-        return Err("Camera RAW cannot be tracked.".into());
-    }
-    let (first, stop) = shown.frames;
+/// Follows what `target` of a clip is on, from timeline frame `frame` on (`within`: not past these
+/// timeline frames, the end not included).
+pub fn prepare(
+    project: &Project,
+    clip: &str,
+    target: Target,
+    frame: i64,
+    way: Way,
+    within: Option<(i64, i64)>,
+) -> Result<Job, String> {
+    let (shown, _) = Shown::of(project, clip)?;
+    let (mut first, mut stop) = shown.frames;
     if !(first..stop).contains(&frame) {
         return Err("Move the playhead onto the clip, to a frame where the mask is on what it is to follow.".into());
+    }
+    let mut end = "clip's";
+    if let Some((a, b)) = within {
+        (first, stop, end) = (first.max(a), stop.min(b), "marked range's");
+        if !(first..stop).contains(&frame) {
+            return Err("Move the playhead between the In and Out points.".into());
+        }
     }
     let c = &shown.clip;
     let mask = target.of(c).ok_or("This mask or window is not there any more.")?;
@@ -268,8 +283,8 @@ pub fn prepare(project: &Project, clip: &str, target: Target, frame: i64, way: W
     let inside = |f: Option<i64>| f.filter(|f| (first..stop).contains(f) && *f != frame).map(|f| shown.source(f));
     let (mut back, mut on) = (inside(start), inside(last));
     if back.is_none() && on.is_none() {
-        let end = if matches!(way, Way::Backward | Way::Step(false)) { "first" } else { "last" };
-        return Err(format!("This is the clip's {end} frame."));
+        let which = if matches!(way, Way::Backward | Way::Step(false)) { "first" } else { "last" };
+        return Err(format!("This is the {end} {which} frame."));
     }
     if shown.backwards() {
         std::mem::swap(&mut back, &mut on);

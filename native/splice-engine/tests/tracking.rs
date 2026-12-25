@@ -92,7 +92,7 @@ impl Film<'_> {
 
     /// Tracks from timeline frame `frame`, and puts the track in the project.
     fn follow(&self, p: &mut Project, target: Target, frame: i64, way: Way) -> Result<Found, String> {
-        let job = track::prepare(p, "c", target, frame, way)?;
+        let job = track::prepare(p, "c", target, frame, way, None)?;
         let found = track::run(&job, &self.path, None, &mut |_, _| Go::On)?;
         set(p, target, Some(found.track.clone()));
         Ok(found)
@@ -399,7 +399,7 @@ fn what_is_drawn_follows() {
         ("stabilised, moved and turned", with(held, json!({"transform": place}))),
     ] {
         let mut p = f.project(12, more);
-        let job = track::prepare(&p, "c", MASK, 12, Way::Both).unwrap();
+        let job = track::prepare(&p, "c", MASK, 12, Way::Both, None).unwrap();
         let mut found = track::run(&job, &f.path, Some(&Store::new(&store)), &mut |_, _| Go::On).unwrap();
         assert_eq!(found.frames, 48);
         found.track.scale = Some(true);
@@ -621,7 +621,7 @@ fn another_file_is_not_followed() {
     // Tracked again it is the new file's, with the choices made before.
     let mut two = two;
     change(&mut two, |c| WINDOW.of_mut(c).unwrap().track.as_mut().unwrap().scale = Some(true));
-    let job = track::prepare(&two, "c", WINDOW, 0, Way::Forward).unwrap();
+    let job = track::prepare(&two, "c", WINDOW, 0, Way::Forward, None).unwrap();
     let found = track::run(&job, &dir.join("two.mp4"), None, &mut |_, _| Go::On).unwrap();
     assert_eq!((found.track.runs.len(), found.track.scale), (1, Some(true)));
     set(&mut two, WINDOW, Some(found.track));
@@ -679,7 +679,7 @@ fn wherever_the_picture_comes_from() {
         let off = inner.iter().zip(&outer).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
         assert!(off < 0.02, "frame {frame}: {off}");
     }
-    let refused = |p: &Project| track::prepare(p, "c", WINDOW, 3, Way::Forward).unwrap_err();
+    let refused = |p: &Project| track::prepare(p, "c", WINDOW, 3, Way::Forward, None).unwrap_err();
     let mut nested = outer.clone();
     change(&mut nested, |c| *c = f.project(0, json!({"mediaId": "m"})).clip("c").unwrap().as_ref().clone());
     change(&mut nested, |c| c.media_id = Some("n".into()));
@@ -697,7 +697,7 @@ fn it_can_be_stopped_and_cancelled() {
     let path = |t: f64| [100.0 + 7.0 * t, 180.0, 1.0, 0.0];
     let f = film(&dir, "clip.mp4", Moving { thing: &path, frames: 48, ..Default::default() }, &camera());
     let p = f.project(20, json!({}));
-    let job = track::prepare(&p, "c", MASK, 20, Way::Both).unwrap();
+    let job = track::prepare(&p, "c", MASK, 20, Way::Both, None).unwrap();
     let until = |n: usize, word: Go| {
         let mut most = 0;
         let r = track::run(&job, &f.path, None, &mut |done, of| {

@@ -61,7 +61,8 @@ fn how_fast_uhd_is_followed() {
             let clip = json!([{"id": "c", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 3, "in": 0,
                 "effects": {"masks": [window]}}]);
             let p = project(&file, clip);
-            let job = track::prepare(&p, "c", Target::Mask(0), if way == Way::Forward { 24 } else { 71 }, way).unwrap();
+            let job =
+                track::prepare(&p, "c", Target::Mask(0), if way == Way::Forward { 24 } else { 71 }, way, None).unwrap();
             let (start, mut first) = (Instant::now(), None);
             let found = track::run(&job, &file, None, &mut |done, _| {
                 first = first.or((done > 0).then(|| start.elapsed()));
@@ -115,7 +116,7 @@ fn playing_beside_it(dir: &Path) {
     let window = json!({"shape": "ellipse", "x": 23.4, "y": 46.3, "width": 14, "height": 25});
     let clip = json!([{"id": "c", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 3, "in": 0,
         "effects": {"masks": [window]}}]);
-    let job = track::prepare(&project(&file, clip), "c", Target::Mask(0), 0, Way::Forward).unwrap();
+    let job = track::prepare(&project(&file, clip), "c", Target::Mask(0), 0, Way::Forward, None).unwrap();
     let over = AtomicBool::new(false);
     std::thread::scope(|s| {
         s.spawn(|| {
