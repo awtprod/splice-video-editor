@@ -394,13 +394,16 @@ fn a_text_over_the_limit_says_that_its_end_is_left_out() {
 #[test]
 fn a_roll_with_both_ends_on_the_frame_comes_to_rest_on_its_last_step() {
     let style = json!({"motionStart": true, "motionEnd": true, "motionEase": 2});
-    let (p, v) = whole(&project(&credits(33), 431, style, json!({})), false);
-    let (t, end) = (travel(&p).0, p.frame_rate.frame_ceil(p.clips[0].end()) - 1);
-    let steps: Vec<f64> = (0..end).map(|f| t.at(f) - t.at(f + 1)).collect();
-    assert!(steps.iter().all(|s| *s > 0.0), "it moves to the end: {:?}", &steps[steps.len() - 5..]);
-    let down = &steps[steps.len() - 48..];
-    assert!(down.windows(2).all(|w| w[1] < w[0]) && down[0] <= v as f64, "slower and slower: {down:?}");
-    assert_eq!((t.at(end), steps[100]), (t.at(end + 100), v as f64));
+    // (Texts whose way is more or less short of whole pixels.)
+    for lines in 60..72 {
+        let (p, v) = whole(&project(&credits(lines), 231, style.clone(), json!({})), false);
+        let (t, end) = (travel(&p).0, p.frame_rate.frame_ceil(p.clips[0].end()) - 1);
+        let steps: Vec<f64> = (0..end).map(|f| t.at(f) - t.at(f + 1)).collect();
+        assert!(steps.iter().all(|s| *s > 0.0), "{lines}: it moves to the end: {:?}", &steps[steps.len() - 5..]);
+        let down = &steps[steps.len() - 48..];
+        assert!(down.windows(2).all(|w| w[1] < w[0]) && down[0] <= v as f64, "{lines}: slower and slower: {down:?}");
+        assert_eq!((t.at(end), steps[100]), (t.at(end + 100), v as f64));
+    }
 }
 
 #[test]

@@ -6,7 +6,7 @@ use splice_model::edit::attributes::{Attributes, paste_attributes};
 use splice_model::edit::caption_style::{CAPTION_STYLE, caption_style, plain, set_caption_style};
 use splice_model::edit::clipboard::copy_clips;
 use splice_model::edit::ops::Ctx;
-use splice_model::edit::titles::{LineStyle, STYLE, StyleOf, TitlePatch, clean_style, left_out, set_title};
+use splice_model::edit::titles::{LineStyle, STYLE, StyleOf, TitlePatch, clean_style, left_out, roll_name, set_title};
 use splice_model::migrate::open_any;
 use splice_model::{ClipId, Project, Time, ValidProject};
 
@@ -255,4 +255,14 @@ fn a_project_with_these_keys_is_the_same_after_it_is_saved_and_opened() {
         assert_eq!(again.extra.get(CAPTION_STYLE), p.extra.get(CAPTION_STYLE));
         assert_eq!(again.clips[0].title_style, p.clips[0].title_style);
     }
+}
+
+#[test]
+fn a_roll_is_called_by_its_first_words() {
+    let of = |text: &str, motion: &str| roll_name(text, Some(&json!({"motion": motion})));
+    assert_eq!(of("\n \n# Cast\nRole\tName", "roll").as_deref(), Some("Cast"));
+    assert_eq!(of("# Cast", "crawlLeft").as_deref(), Some("# Cast"), "a crawl has no headings");
+    assert_eq!(of("Role\tName\nRole", "roll").as_deref(), Some("Role Name"));
+    assert_eq!(of(&"é".repeat(61), "roll"), Some("é".repeat(60) + "…"));
+    assert_eq!((of("", "roll").as_deref(), of("Cast", "none"), roll_name("Cast", None)), (Some(""), None, None));
 }
