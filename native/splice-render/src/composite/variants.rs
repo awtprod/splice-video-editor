@@ -23,6 +23,7 @@ use crate::{ToneMap, Uploader};
 enum Variant {
     Layer(Box<ShaderKey>),
     Pass(Pass, Code),
+    Denoise(crate::denoise::Pass),
     Adjust(AdjustKey),
     AdjustFinished(Code),
 }
@@ -32,6 +33,7 @@ impl Variant {
         match self {
             Variant::Layer(k) => generate(k),
             Variant::Pass(p, c) => crate::finish::shader(*p, *c),
+            Variant::Denoise(p) => crate::denoise::shader(*p),
             Variant::Adjust(k) => adjust_shader(k.space, k.display, k.windowed, k.secondaries, k.graded, k.mattes),
             Variant::AdjustFinished(c) => adjust_finished_shader(c),
         }
@@ -49,6 +51,7 @@ impl Variant {
         match self {
             Variant::Layer(k) => drop(comp.pipeline(gpu, k).clone()),
             Variant::Pass(p, c) => drop(comp.finisher.pipeline(gpu, *p, *c).clone()),
+            Variant::Denoise(p) => crate::denoise::Denoiser::new(gpu).make(gpu, *p),
             Variant::Adjust(_) => drop(adjust_pipeline(gpu, &comp.adjust_layout, self.source())),
             Variant::AdjustFinished(_) => drop(adjust_pipeline(gpu, &comp.adjust_finished_layout, self.source())),
         }
@@ -230,6 +233,10 @@ fn variants(gpu: &Gpu) -> Vec<(String, Variant)> {
             let key = AdjustKey { space, display, windowed, secondaries: kind > 0, graded, mattes: kind == 2 };
             all.push((format!("adjust {windowed} {graded} {kind}, {of}"), Variant::Adjust(key)));
         }
+    }
+    for f in &frames {
+        let passes = crate::denoise::passes(f).unwrap();
+        all.extend(passes.into_iter().map(|p| (format!("denoise {p:?}"), Variant::Denoise(p))));
     }
     let mut seen = HashSet::new();
     all.retain(|(_, v)| seen.insert(v.source()));
