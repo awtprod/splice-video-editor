@@ -380,9 +380,13 @@ impl Gpu {
         (s.made.len(), s.making.len() + s.now.len() + s.ahead.len())
     }
 
-    /// Makes every pipeline take this much longer, as a slow shader compiler does (tests).
+    /// Makes every pipeline take this much longer from now on, as a slow shader compiler does, and
+    /// forgets those that are made (tests).
     #[doc(hidden)]
     pub fn slow_pipelines(&self, by: Duration) {
+        let mut s = self.pipelines.0.lock();
         self.pipelines.0.slow.store(by.as_millis() as u64, Ordering::Relaxed);
+        s.made.clear();
+        s.ahead.clear();
     }
 }

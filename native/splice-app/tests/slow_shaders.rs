@@ -1,0 +1,371 @@
+//! What an editor meets while the graphics processor's programs for a picture are being made,
+//! which takes Direct3D's compiler up to a second each. The compiler is made slow here
+//! ([`splice_render::Gpu::slow_pipelines`]): the interface goes on, the sound goes on, the picture
+//! before stays, what hides something is never left out, an export waits and is exact, and closing
+//! waits for nobody.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use common::gui::{gpu_app, harness, shoot, step_until};
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable as _;
+use splice_app::app::SpliceApp;
+use splice_app::commands::Command;
+use splice_app::export::{ExportSettings, Mixdown};
+use splice_app::monitor::MonitorView;
+use splice_app::program::Drawn;
+use splice_model::edit::ops::PlaceMode;
+use splice_model::schema::ClipKind;
+use splice_model::secondary::{self, Correction, Secondary};
+use splice_model::{ClipId, FrameRate, Time};
+use splice_testmedia as tm;
+
+type App<'a> = Harness<'a, SpliceApp>;
+
+/// The compiler is the shared GPU's: one test at a time, and quick again after it.
+struct Slow(Option<std::sync::Arc<splice_render::Gpu>>, #[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+impl Drop for Slow {
+    fn drop(&mut self) {
+        if let Some(gpu) = &self.0 {
+            gpu.slow_pipelines(Duration::ZERO);
+            let until = Instant::now() + Duration::from_secs(20);
+            while gpu.pipelines().1 > 0 && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+impl Slow {
+    fn new() -> Slow {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        Slow(None, ONE.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// From here on everything is made anew, each taking `ms` longer.
+    fn by(&mut self, app: &SpliceApp, ms: u64) {
+        let gpu = self.0.get_or_insert_with(|| app.gpu.as_ref().unwrap().gpu.clone());
+        gpu.slow_pipelines(Duration::from_millis(ms));
+    }
+}
+
+fn rate() -> FrameRate {
+    FrameRate::new(24, 1).unwrap()
+}
+
+/// Longer than this and the interface is felt to stand still.
+const STILL: Duration = Duration::from_millis(250);
+
+/// 4 s of a dark grey with a tone, and of small black and white squares: hidden, they are one grey
+/// lighter than the first.
+fn files(dir: &Path) -> [PathBuf; 2] {
+    let make = |name: &str, lum: &str| {
+        let path = dir.join(name);
+        let picture = format!("nullsrc=s=640x360:r=24:d=4,format=yuv420p,geq=lum='{lum}':cb=128:cr=128");
+        let tags = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"];
+        let sound = "sine=r=48000:f=330:d=4";
+        let mut args = vec!["-f", "lavfi", "-i", &picture, "-f", "lavfi", "-i", sound];
+        args.extend(["-c:v", "libx264", "-crf", "4", "-g", "12"]);
+        args.extend(tags);
+        args.push(path.to_str().unwrap());
+        tm::ffmpeg(&args);
+        path
+    };
+    [make("grey.mp4", "60"), make("squares.mp4", "if(mod(floor(X/8)+floor(Y/8),2),235,16)")]
+}
+
+/// The two files one after the other on V1/A1, not hidden yet; the squares' clip.
+fn cut(app: &mut SpliceApp, files: &[PathBuf]) -> ClipId {
+    app.run(Command::NewProject { name: "Slow".into(), width: 640, height: 360, rate: rate() }).unwrap();
+    app.run(Command::Import(files.to_vec())).unwrap();
+    common::wait_probes(app);
+    for f in files {
+        let id = common::media_id(app, f);
+        app.run(Command::OpenSource(id)).unwrap();
+        app.run(Command::Place(PlaceMode::Append)).unwrap();
+    }
+    app.source.close();
+    app.run(Command::Seek(Time::ZERO)).unwrap();
+    let p = app.doc.project();
+    p.clips.iter().filter(|c| c.kind == ClipKind::Video).max_by_key(|c| c.start).unwrap().id.clone()
+}
+
+/// Hides all of a clip under a mosaic.
+fn hide(app: &mut SpliceApp, clip: &ClipId) {
+    let mut c = (**app.doc.project().clips.iter().find(|c| &c.id == clip).unwrap()).clone();
+    let correction = Some(Correction { mosaic: Some(25.0), ..Default::default() });
+    secondary::add(&mut c, Secondary { correction, ..Default::default() }).unwrap();
+    app.run(Command::SetColour(clip.clone(), c.color.map(Box::new))).unwrap();
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Seen {
+    Nothing,
+    Grey,
+    Hidden,
+    /// The squares.
+    Open,
+}
+
+/// What stands in the program monitor.
+fn seen(a: &SpliceApp) -> Seen {
+    look(a, &a.program.view)
+}
+
+fn look(a: &SpliceApp, view: &MonitorView) -> Seen {
+    let Some((w, h, px)) = view.read_display(a.gpu.as_ref().unwrap()) else { return Seen::Nothing };
+    let px = px.as_chunks::<4>().0;
+    let white = px.iter().filter(|p| p[1] > 240).count();
+    match px[(h / 2 * w + w / 2) as usize][1] {
+        _ if white * 10 > px.len() => Seen::Open,
+        0..=10 => Seen::Nothing,
+        11..=90 => Seen::Grey,
+        _ => Seen::Hidden,
+    }
+}
+
+fn shown_at(a: &SpliceApp) -> bool {
+    a.program.last != Drawn::Waiting && a.program.renderer.shown() == Some((a.doc.editor.time, false))
+}
+
+/// Steps until the monitor at rest shows the playhead's frame and nothing is left to be made.
+fn rest(h: &mut App<'_>) {
+    step_until(h, "the picture at rest", |a| shown_at(a) && a.program.renderer.warmed());
+    let gpu = h.state().gpu.as_ref().unwrap().gpu.clone();
+    step_until(h, "what is made ahead", |_| gpu.pipelines().1 == 0);
+    h.step();
+}
+
+/// One step of the interface, timed.
+fn step(h: &mut App<'_>, worst: &mut Duration) {
+    let t = Instant::now();
+    h.step();
+    *worst = (*worst).max(t.elapsed());
+    std::thread::sleep(Duration::from_millis(5));
+}
+
+#[test]
+fn at_rest_the_interface_goes_on_and_says_so_and_what_is_hidden_is_never_seen_open() {
+    let mut slow = Slow::new();
+    let dir = common::scratch("slow-rest");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let squares = cut(&mut app, &files(&dir));
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    rest(&mut h);
+    assert_eq!(seen(h.state()), Seen::Grey);
+    // Hidden, and at once the playhead goes there.
+    slow.by(h.state(), 1500);
+    hide(h.state_mut(), &squares);
+    let asked = Instant::now();
+    h.state_mut().run(Command::Seek(rate().frames(120))).unwrap();
+    let (mut worst, mut said, mut steps) = (Duration::ZERO, None, 0);
+    while !shown_at(h.state()) {
+        assert!(asked.elapsed() < Duration::from_secs(30), "the picture never came");
+        step(&mut h, &mut worst);
+        steps += 1;
+        if !shown_at(h.state()) {
+            assert_eq!(seen(h.state()), Seen::Grey, "the picture before stays");
+        }
+        let says = h.query_by_label("preparing the picture…").is_some();
+        if says && said.is_none() {
+            said = Some(asked.elapsed());
+            shoot(&mut h, "slow-01-preparing");
+        }
+    }
+    let took = asked.elapsed();
+    h.step();
+    h.step();
+    println!("{steps} steps in {took:?}, slowest {worst:?}; said after {said:?}");
+    assert!(took > Duration::from_millis(1400), "nothing was slow: {took:?}");
+    assert!(worst < STILL, "the interface stood still for {worst:?}");
+    let said = said.expect("a word about it");
+    assert!((Duration::from_millis(450)..Duration::from_millis(1300)).contains(&said), "said after {said:?}");
+    assert_eq!(seen(h.state()), Seen::Hidden);
+    assert!(h.query_by_label("preparing the picture…").is_none(), "nothing is said any more");
+    shoot(&mut h, "slow-02-there");
+}
+
+#[test]
+fn while_playing_the_sound_goes_on_the_picture_before_stays_and_the_late_ones_are_counted() {
+    let mut slow = Slow::new();
+    let dir = common::scratch("slow-play");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let squares = cut(&mut app, &files(&dir));
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    h.state_mut().run(Command::Seek(rate().frames(84))).unwrap();
+    rest(&mut h);
+    // Hidden half a second before the playhead gets there: too late to have it ready.
+    slow.by(h.state(), 700);
+    hide(h.state_mut(), &squares);
+    h.state_mut().play_program(1.0);
+    let started = Instant::now();
+    let (mut worst, mut last, mut stayed, mut heard) = (Duration::ZERO, Seen::Grey, 0, Vec::new());
+    while started.elapsed() < Duration::from_millis(3200) {
+        step(&mut h, &mut worst);
+        let a = h.state();
+        let now = seen(a);
+        assert!(now == Seen::Grey || now == Seen::Hidden, "{now:?} at {:?}", a.doc.editor.time);
+        assert!(now == last || now == Seen::Hidden, "the picture went back");
+        last = now;
+        if a.doc.editor.time >= rate().frames(97) && now == Seen::Grey {
+            stayed += 1;
+        }
+        heard.push((started.elapsed().as_secs_f64(), a.program.audio.position().unwrap_or(0.0)));
+    }
+    let a = h.state();
+    let (late, status, at) = (a.program.renderer.dropped(), a.program.audio.status(), a.doc.editor.time.as_secs_f64());
+    println!("slowest {worst:?}; {late} late, {stayed} steps with the picture before; at {at:.2} s; {status}");
+    assert!(worst < STILL, "the interface stood still for {worst:?}");
+    assert!(stayed > 0 && late > 5, "the cut was not late: {stayed} steps, {late} frames");
+    assert_eq!(last, Seen::Hidden, "the picture came while playing");
+    // The sound kept time from its first moment on, and the playhead with it.
+    assert!(!status.contains("wall clock"), "{status}");
+    let first = heard.iter().position(|(_, p)| *p > 3.55).expect("sound");
+    let (from, to) = (heard[first], *heard.last().unwrap());
+    let ran = (to.1 - from.1) / (to.0 - from.0);
+    assert!((0.9..1.1).contains(&ran), "the sound ran at {ran:.2} of its speed");
+    assert!((to.1 - at).abs() < 0.3, "the playhead at {at:.2}, the sound at {:.2}", to.1);
+    let dropped = h.query_by_label_contains("frames dropped").is_some();
+    assert!(dropped, "the monitor says that frames were dropped");
+    h.state_mut().stop_program();
+}
+
+#[test]
+fn what_was_made_while_nothing_else_happened_is_not_waited_for() {
+    let mut slow = Slow::new();
+    let dir = common::scratch("slow-ahead");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    slow.by(&app, 150);
+    let squares = cut(&mut app, &files(&dir));
+    hide(&mut app, &squares);
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    h.state_mut().run(Command::Seek(rate().frames(84))).unwrap();
+    rest(&mut h);
+    let gpu = h.state().gpu.as_ref().unwrap().gpu.clone();
+    let made = gpu.pipelines();
+    // From here on it would be felt.
+    h.state_mut().play_program(1.0);
+    step_until(&mut h, "the cut", |a| a.doc.editor.time > rate().frames(110));
+    assert_eq!(h.state().program.renderer.dropped(), 0, "no frame was waited for");
+    assert_eq!(gpu.pipelines(), made, "nothing was left to make");
+    assert_eq!(seen(h.state()), Seen::Hidden);
+    h.state_mut().stop_program();
+    // An edit elsewhere is gone through as well: the playhead is not on that clip.
+    h.state_mut().run(Command::Seek(Time::ZERO)).unwrap();
+    rest(&mut h);
+    let c = h.state().doc.project().clips.iter().find(|c| c.id == squares).unwrap().clone();
+    let mut fx = splice_app::effects::ClipFx::of(&c);
+    let grain = splice_model::finish::Grain { amount: Some(20.0), ..Default::default() };
+    fx.finish = Some(splice_model::finish::Finish { grain: Some(grain), ..Default::default() });
+    h.state_mut().run(Command::SetFx(squares, Box::new(fx))).unwrap();
+    step_until(&mut h, "the edited clip's", |_| gpu.pipelines().0 > made.0 && gpu.pipelines().1 == 0);
+    let made = gpu.pipelines();
+    h.state_mut().run(Command::Seek(rate().frames(120))).unwrap();
+    step_until(&mut h, "the edited clip", shown_at);
+    assert_eq!(gpu.pipelines().0, made.0, "the edit's pipelines were there");
+}
+
+#[test]
+fn an_export_waits_and_is_exact() {
+    let mut slow = Slow::new();
+    let dir = common::scratch("slow-export");
+    let Some((mut app, _rs)) = gpu_app(&dir) else { return };
+    let squares = cut(&mut app, &files(&dir));
+    hide(&mut app, &squares);
+    app.run(Command::Seek(rate().frames(94))).unwrap();
+    app.focus = splice_app::app::Focus::Program;
+    app.run(Command::Action(splice_app::keymap::Action::MarkIn)).unwrap();
+    app.run(Command::Seek(rate().frames(99))).unwrap();
+    app.run(Command::Action(splice_app::keymap::Action::MarkOut)).unwrap();
+    let mut export = |ms: u64| {
+        slow.by(&app, ms);
+        let out = dir.join(format!("slow-{ms}.mov"));
+        let mut s = ExportSettings::new("slow", &dir);
+        s.path = out.clone();
+        s.span = splice_app::export::Span::InOut;
+        s.mixdown = Mixdown::None;
+        let started = Instant::now();
+        app.run(Command::Export(Box::new(s))).unwrap();
+        while app.export.is_some() {
+            app.take_export();
+            std::thread::sleep(Duration::from_millis(5));
+            assert!(started.elapsed() < Duration::from_secs(60), "the export goes on and on");
+        }
+        let args = ["-v", "error", "-i", out.to_str().unwrap(), "-map", "0:v", "-f", "framemd5", "-"];
+        (started.elapsed(), String::from_utf8(tm::ffmpeg_output(&args)).unwrap())
+    };
+    let (quick, there) = export(0);
+    let (waited, same) = export(700);
+    println!("{quick:?}, {waited:?}\n{same}");
+    assert!(waited > quick + Duration::from_millis(500), "nothing was slow: {quick:?}, {waited:?}");
+    assert_eq!(there.lines().filter(|l| !l.starts_with('#')).count(), 6);
+    assert_eq!(same, there);
+}
+
+#[test]
+fn the_source_monitor_does_not_hold_up_the_interface() {
+    let mut slow = Slow::new();
+    let dir = common::scratch("slow-source");
+    let Some((app, rs)) = gpu_app(&dir) else { return };
+    let [grey, _] = files(&dir);
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    let app = h.state_mut();
+    app.run(Command::NewProject { name: "Slow".into(), width: 640, height: 360, rate: rate() }).unwrap();
+    app.run(Command::Import(vec![grey.clone()])).unwrap();
+    common::wait_probes(app);
+    slow.by(app, 1200);
+    let id = common::media_id(app, &grey);
+    app.run(Command::OpenSource(id)).unwrap();
+    let started = Instant::now();
+    let (mut worst, mut said) = (Duration::ZERO, false);
+    while look(h.state(), &h.state().source.view) == Seen::Nothing {
+        assert!(started.elapsed() < Duration::from_secs(30), "the source's picture never came");
+        step(&mut h, &mut worst);
+        said |= h.query_by_label("preparing the picture…").is_some();
+    }
+    println!("{:?}, slowest step {worst:?}", started.elapsed());
+    assert!(worst < STILL, "the interface stood still for {worst:?}");
+    assert!(said, "a word about it");
+}
+
+#[test]
+fn closing_a_project_or_the_program_waits_for_nothing_and_leaves_nothing_to_make() {
+    let mut slow = Slow::new();
+    let dir = common::scratch("slow-close");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    slow.by(&app, 1500);
+    let clips = files(&dir);
+    let squares = cut(&mut app, &clips);
+    hide(&mut app, &squares);
+    let gpu = app.gpu.as_ref().unwrap().gpu.clone();
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    let busy = |h: &mut App<'_>| step_until(h, "something to be made", |_| gpu.pipelines().1 > 3);
+    busy(&mut h);
+    let again = Command::NewProject { name: "Empty".into(), width: 640, height: 360, rate: rate() };
+    let t = Instant::now();
+    h.state_mut().dialog = None;
+    h.state_mut().run(again).unwrap();
+    h.step();
+    assert!(t.elapsed() < STILL, "a new project took {:?}", t.elapsed());
+    // What was being made is finished, the rest is not begun.
+    step_until(&mut h, "the end of what was being made", |_| gpu.pipelines().1 == 0);
+    println!("all quiet after {:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_millis(3500), "went on for {:?}", t.elapsed());
+    // The program: the same, in the middle of it.
+    slow.by(h.state(), 1500);
+    let squares = cut(h.state_mut(), &clips);
+    hide(h.state_mut(), &squares);
+    busy(&mut h);
+    let t = Instant::now();
+    drop(h);
+    assert!(t.elapsed() < STILL, "closing took {:?}", t.elapsed());
+    while gpu.pipelines().1 > 0 {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    println!("all quiet {:?} after the close", t.elapsed());
+    assert!(t.elapsed() < Duration::from_millis(3500), "went on for {:?}", t.elapsed());
+}
