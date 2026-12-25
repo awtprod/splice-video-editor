@@ -967,9 +967,9 @@ impl Scaler {
         ff::software::scaling::Context::get(from, w, h, to, out_w, out_h, flags).map(Scaler)
     }
 
-    /// The matrices it converts between (the same one: samples keep their meaning), from full
-    /// or limited range, to limited.
-    pub fn colours(&mut self, from: crate::Matrix, to: crate::Matrix, full: bool) {
+    /// The matrices and ranges (whether full) it converts between. The same ones: samples stay
+    /// what they are.
+    pub fn colours(&mut self, (from, from_full): (crate::Matrix, bool), (to, to_full): (crate::Matrix, bool)) {
         let table = |m: crate::Matrix| match m {
             crate::Matrix::Bt601 => sys::SWS_CS_ITU601,
             crate::Matrix::Bt2020Ncl | crate::Matrix::Bt2020Cl => sys::SWS_CS_BT2020,
@@ -982,7 +982,16 @@ impl Scaler {
         // pair of formats has no such setting, and changes nothing.
         unsafe {
             let (a, b) = (sys::sws_getCoefficients(table(from) as c_int), sys::sws_getCoefficients(table(to) as c_int));
-            sys::sws_setColorspaceDetails(self.0.as_mut_ptr(), a, c_int::from(full), b, 0, 0, 1 << 16, 1 << 16);
+            sys::sws_setColorspaceDetails(
+                self.0.as_mut_ptr(),
+                a,
+                c_int::from(from_full),
+                b,
+                c_int::from(to_full),
+                0,
+                1 << 16,
+                1 << 16,
+            );
         }
     }
 }

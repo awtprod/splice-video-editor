@@ -236,8 +236,8 @@ pub struct VideoDecoder {
     info: VideoInfo,
     stream_props: RawStreamProps,
     color_override: ColorOverride,
-    /// The size of the original this file is a proxy of ([`crate::proxy`]), and its own.
-    stands_for: Option<(u32, u32)>,
+    /// The original this file is a proxy of ([`crate::proxy`]), and its own size.
+    stands_for: Option<crate::proxy::Original>,
     own_size: (u32, u32),
     /// [`VideoOptions::reduce`].
     reduce: u8,
@@ -593,8 +593,8 @@ impl VideoDecoder {
         let sar =
             Rational::new(props.sample_aspect_ratio.0 as i64, props.sample_aspect_ratio.1 as i64).filter(|r| r.num > 0);
         let own_size = (decoder.width(), decoder.height());
-        let stands_for = input.metadata().get("comment").and_then(|c| crate::proxy::stands_for(c, own_size));
-        let (width, height) = stands_for.unwrap_or(own_size);
+        let stands_for = input.metadata().get("comment").and_then(|c| crate::proxy::Original::of(c, own_size));
+        let (width, height) = stands_for.map_or(own_size, |o| o.size);
         let info = VideoInfo {
             stream_index: stream,
             codec: codec_name,
@@ -606,7 +606,7 @@ impl VideoDecoder {
             frame_rate,
             time_base: tb,
             start,
-            start_offset,
+            start_offset: stands_for.map_or(start_offset, |o| o.start_offset),
             frame_count: index.len(),
             keyframe_count: index.keyframes.len(),
             intra_only,
@@ -1136,7 +1136,7 @@ impl VideoDecoder {
             (picture, size)
         };
         // A proxy's pictures are as large as what they stand for.
-        let whole = (halvings, self.stands_for.filter(|_| size == self.own_size).unwrap_or(size));
+        let whole = (halvings, self.stands_for.filter(|_| size == self.own_size).map_or(size, |o| o.size));
         Ok(self.finish(Pixels::Cpu(picture), layout, decoded_format, small, whole, &props, frame_number, pts, decoder))
     }
 
@@ -1155,7 +1155,7 @@ impl VideoDecoder {
     ) -> VideoFrame {
         let (width, height) = full;
         let jpeg = decoded_format.starts_with("yuvj");
-        let color = ColorInfo::from_raw(
+        let read = ColorInfo::from_raw(
             self.raw_color(
                 props.color_space,
                 props.color_range,
@@ -1166,8 +1166,10 @@ impl VideoDecoder {
             layout.family == Family::Rgb,
             jpeg,
             height,
-        )
-        .with_override(&self.color_override);
+        );
+        // (A proxy's is what its original's was read as.)
+        let color = self.stands_for.map_or(read, |o| ColorInfo { chroma_location: read.chroma_location, ..o.color });
+        let color = color.with_override(&self.color_override);
         // Track the stream's current format: a mid-stream change shows in `info()`.
         let same = |(w, h, f): &(u32, u32, String)| *w == width && *h == height && *f == decoded_format;
         match &self.last_format {

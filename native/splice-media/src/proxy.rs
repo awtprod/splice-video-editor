@@ -3,9 +3,14 @@
 //! [`make`] writes ProRes 422 Proxy in MOV, at a half or a quarter of the original's width and
 //! height. It has a picture for each of the original's, at the same times (variable frame rate
 //! included), its colour tags, orientation, pixel aspect ratio and timecode, and every sound
-//! stream, sample for sample, as PCM. The file says what it stands for: decoded, its pictures
-//! report the original's size ([`crate::VideoFrame::full`]), so they are placed as the original's
-//! are, and only sharpness differs.
+//! stream, sample for sample, as PCM.
+//!
+//! What its own streams cannot say of the original the file says in its comment ([`Original`]),
+//! and a decoder answers with that: the size its pictures stand for
+//! ([`crate::VideoFrame::full`]), so they are placed as the original's are; how long after the
+//! file's start the first picture comes ([`crate::VideoInfo::start_offset`]), so every time of a
+//! clip picks the same picture; and how the colour was read, with what of it was only guessed, so
+//! whatever a project says of it later does the same to both. Only sharpness differs.
 //!
 //! A proxy appears under its name only when it is finished, on disk, and has as many pictures as
 //! the original; a run that ends early leaves at most a [`PART`] file. Names say which version of
@@ -15,17 +20,22 @@ use std::path::{Path, PathBuf};
 
 use ffmpeg_next as ff;
 
+use crate::color::{ColorInfo, RawColor};
 use crate::encode::{OutputColor, color_tags};
 use crate::ffi;
 use crate::frame::VideoFrame;
 use crate::input::InputOptions;
-use crate::{AudioDecoder, Error, Matrix, Primaries, Range, Result, VideoDecoder, VideoOptions};
+use crate::{AudioDecoder, Error, Matrix, Primaries, Range, Rational, Result, ScanType, VideoDecoder, VideoOptions};
 
 /// The extension of a proxy being written.
 pub const PART: &str = "part";
 const MARK: &str = "Splice proxy of ";
 /// Pictures larger than this are not a size a proxy may claim to stand for.
 const MAX_SIDE: u32 = 32_768;
+/// A first picture later than this in its file (seconds) is not one of a clip.
+const MAX_START: f64 = 1e6;
+/// What a proxy is made like: another number, and those made before are made again.
+const VERSION: u8 = 2;
 /// Silence filled in for a gap in a sound stream, at most (a broken timestamp is not hours of it).
 const MAX_GAP_SECONDS: i64 = 3600;
 
@@ -35,12 +45,70 @@ pub fn size(full: (u32, u32), halvings: u8) -> (u32, u32) {
     (part(full.0), part(full.1))
 }
 
-/// What a file's comment says it stands for, when its own size is right for that.
-pub(crate) fn stands_for(comment: &str, own: (u32, u32)) -> Option<(u32, u32)> {
-    let (w, h) = comment.strip_prefix(MARK)?.split_once('x')?;
-    let full = (w.parse().ok()?, h.parse().ok()?);
-    let sane = (1..=MAX_SIDE).contains(&full.0) && (1..=MAX_SIDE).contains(&full.1);
-    (sane && (size(full, 1) == own || size(full, 2) == own)).then_some(full)
+/// What a proxy says of its original.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Original {
+    pub size: (u32, u32),
+    /// Seconds from the file's start to its first picture.
+    pub start_offset: Rational,
+    /// How its pictures' colour was read (as the proxy has them: one matrix less, see
+    /// [`kept_colour`]).
+    pub color: ColorInfo,
+}
+
+impl Original {
+    fn comment(&self) -> String {
+        let (c, g, t) = (self.color.codes(), self.color.guessed, self.start_offset);
+        let guessed = [g.matrix, g.range, g.primaries, g.transfer].map(|g| if g { '1' } else { '0' });
+        format!(
+            "{MARK}{}x{} from {}/{} colour {}.{}.{}.{} guessed {}",
+            self.size.0,
+            self.size.1,
+            t.num,
+            t.den,
+            c.space,
+            c.range,
+            c.primaries,
+            c.trc,
+            guessed.iter().collect::<String>()
+        )
+    }
+
+    /// What a file's comment says it stands for, when its own size is right for that.
+    pub fn of(comment: &str, own: (u32, u32)) -> Option<Original> {
+        let mut words = comment.strip_prefix(MARK)?.split(' ');
+        let mut word = |label: &str| (label.is_empty() || words.next() == Some(label)).then(|| words.next()).flatten();
+        let (w, h) = word("")?.split_once('x')?;
+        let size = (w.parse().ok()?, h.parse().ok()?);
+        let sane = (1..=MAX_SIDE).contains(&size.0) && (1..=MAX_SIDE).contains(&size.1);
+        if !sane || !(self::size(size, 1) == own || self::size(size, 2) == own) {
+            return None;
+        }
+        let (num, den) = word("from")?.split_once('/')?;
+        let start_offset = Rational::new(num.parse().ok()?, den.parse().ok().filter(|d| *d > 0)?)?;
+        if start_offset.to_f64().abs() > MAX_START {
+            return None;
+        }
+        let codes: Vec<i32> = word("colour")?.split('.').map(|c| c.parse().ok()).collect::<Option<_>>()?;
+        let [space, range, primaries, trc] = codes[..] else { return None };
+        let guessed: Vec<bool> = word("guessed")?.chars().map(|c| c == '1').collect();
+        let [matrix, by_range, by_primaries, transfer] = guessed[..] else { return None };
+        let raw = RawColor { space, range, primaries, trc, chroma_location: 0 };
+        let mut color = ColorInfo::from_raw(raw, false, false, size.1);
+        color.guessed = crate::color::Guessed { matrix, range: by_range, primaries: by_primaries, transfer };
+        Some(Original { size, start_offset, color })
+    }
+}
+
+/// The original's colour as its proxy has it: the samples keep their meaning, those of a matrix
+/// ProRes has no pictures in (R'G'B', constant luminance) are written in the nearest it has.
+fn kept_colour(c: &ColorInfo) -> ColorInfo {
+    let matrix = match c.matrix {
+        Matrix::Rgb => Matrix::Bt709,
+        Matrix::Bt2020Cl => Matrix::Bt2020Ncl,
+        m => m,
+    };
+    ColorInfo { matrix, ..*c }
 }
 
 /// The file name of `original`'s proxy as the original is now (its size and time of change);
@@ -52,7 +120,7 @@ pub fn name(original: &Path, halvings: u8) -> Option<String> {
         Ok(d) => d.as_nanos() as i128,
         Err(e) => -(e.duration().as_nanos() as i128),
     };
-    let version = [&m.len().to_le_bytes()[..], &changed.to_le_bytes()[..]].concat();
+    let version = [&m.len().to_le_bytes()[..], &changed.to_le_bytes()[..], &[VERSION]].concat();
     Some(format!("{}{:016x}-{}.mov", prefix(original), crate::index_cache::fnv64(&version), 1u32 << halvings))
 }
 
@@ -102,7 +170,15 @@ pub fn give_way() {
     }
 }
 
-/// Makes a proxy of `original` as `dest`. `step` is called before each picture with how many are
+/// The file `dest` is written as until it is finished, by this process (another copy of the program
+/// may be making the same one).
+pub fn part(dest: &Path) -> PathBuf {
+    let mut name = dest.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.{PART}", std::process::id()));
+    dest.with_file_name(name)
+}
+
+/// Makes a proxy of `original` as `dest`, a file only the user can read. `step` is called before each picture with how many are
 /// done and how many there are; it may wait, and `false` gives up (the answer is then `false`).
 pub fn make(
     original: &Path,
@@ -112,13 +188,16 @@ pub fn make(
     step: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<bool> {
     crate::init();
-    let mut name = dest.file_name().unwrap_or_default().to_os_string();
-    // (Another copy of the program may be making the same one.)
-    name.push(format!(".{}.{PART}", std::process::id()));
-    // (Made before the output, so it is taken away after the output has closed the file.)
-    let part = Part(dest.with_file_name(name));
-    let Some(total) = write(original, &part.0, halvings, threads, step)? else { return Ok(false) };
     let io = |e: std::io::Error| Error::Io(dest.to_path_buf(), e.kind());
+    // (Made before the output, so it is taken away after the output has closed the file.)
+    let part = Part(part(dest));
+    let _ = std::fs::remove_file(&part.0);
+    let mut options = std::fs::File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(&part.0).map_err(io)?;
+    let Some(total) = write(original, &part.0, halvings, threads, step)? else { return Ok(false) };
     std::fs::File::options().write(true).open(&part.0).and_then(|f| f.sync_all()).map_err(io)?;
     let made = VideoDecoder::open(&part.0, &VideoOptions { threads: Some(1), ..Default::default() })?;
     if made.index().len() as u64 != total {
@@ -147,10 +226,12 @@ fn write(
     if first.layout.has_alpha {
         return Err(Error::Unsupported("it has transparency, which a proxy would lose".into()));
     }
-    if source.info().field_coded || matches!(first.color.matrix, Matrix::YCgCo | Matrix::Unsupported(_)) {
+    if matches!(first.color.matrix, Matrix::YCgCo | Matrix::Unsupported(_)) {
         return Err(Error::Unsupported("this kind of video has no proxies".into()));
     }
+    whole_pictures(first)?;
     let info = source.info().clone();
+    let color = kept_colour(&first.color);
     let (w, h) = size(first.full, halvings);
     // MOV counts in whole parts of a second.
     let (scale, den) = (index.time_base.num, index.time_base.den);
@@ -166,7 +247,7 @@ fn write(
         ctx.set_height(h);
         ctx.set_format(ff::format::Pixel::YUV422P10LE);
         ctx.set_time_base(time_base);
-        let (space, range, primaries, transfer) = color_tags(colour_of(first));
+        let (space, range, primaries, transfer) = color_tags(tags(&color));
         ctx.set_colorspace(space);
         ctx.set_color_range(range);
         ctx.set_color_primaries(primaries);
@@ -200,7 +281,7 @@ fn write(
     ffi::set_orientation(&mut output, video, first.orientation)?;
     let mut sounds = sounds(original, info.start, &mut output)?;
     let mut meta = ff::Dictionary::new();
-    meta.set("comment", &format!("{MARK}{}x{}", first.full.0, first.full.1));
+    meta.set("comment", &Original { size: first.full, start_offset: info.start_offset, color }.comment());
     output.set_metadata(meta);
     let mut opts = ff::Dictionary::new();
     opts.set("movflags", "+write_colr");
@@ -208,7 +289,7 @@ fn write(
 
     let zero = index.pts[0];
     let mut last_pts = -1;
-    let mut picture = Picture::new(w, h);
+    let mut picture = Picture { size: (w, h), color, scaler: None, frame: None };
     let mut from = None;
     for n in 0..total {
         if !step(n, total) {
@@ -222,6 +303,7 @@ fn write(
         if let Some(f) = next.as_ref().filter(|f| f.frame_number == n || from.is_none())
             && from != Some(f.frame_number)
         {
+            whole_pictures(f)?;
             picture.convert(f)?;
             from = Some(f.frame_number);
         }
@@ -261,18 +343,21 @@ fn following(source: &mut VideoDecoder) -> Result<Option<VideoFrame>> {
     }
 }
 
-/// The original's colour as ProRes says it. What had no tag is written as it was read, so the
-/// proxy is not guessed about again at another size.
-fn colour_of(f: &VideoFrame) -> OutputColor {
+/// Refuses fields: halving a picture woven of two mixes moments a frame apart.
+fn whole_pictures(f: &VideoFrame) -> Result<()> {
+    match f.scan {
+        ScanType::Progressive => Ok(()),
+        _ => Err(Error::Unsupported("interlaced video has no proxies".into())),
+    }
+}
+
+/// The colour as ProRes says it, for other programs (Splice reads [`Original`]).
+fn tags(c: &ColorInfo) -> OutputColor {
     OutputColor {
-        matrix: match f.color.matrix {
-            Matrix::Bt2020Cl => Matrix::Bt2020Ncl,
-            m @ (Matrix::Bt601 | Matrix::Bt2020Ncl) => m,
-            _ => Matrix::Bt709,
-        },
-        range: Range::Limited,
-        primaries: if f.color.primaries == Primaries::Unknown { Primaries::Bt709 } else { f.color.primaries },
-        transfer: f.color.transfer,
+        matrix: c.matrix,
+        range: c.range,
+        primaries: if c.primaries == Primaries::Unknown { Primaries::Bt709 } else { c.primaries },
+        transfer: c.transfer,
     }
 }
 
@@ -301,15 +386,12 @@ fn drain(
 /// The proxy's picture, scaled from the source's (whose size and format may change half way).
 struct Picture {
     size: (u32, u32),
+    color: ColorInfo,
     scaler: Option<((ff::format::Pixel, u32, u32), ffi::Scaler)>,
     frame: Option<ff::frame::Video>,
 }
 
 impl Picture {
-    fn new(w: u32, h: u32) -> Picture {
-        Picture { size: (w, h), scaler: None, frame: None }
-    }
-
     fn convert(&mut self, f: &VideoFrame) -> Result<()> {
         let from = match &f.pixels {
             crate::Pixels::Cpu(p) => p.frame(),
@@ -323,7 +405,9 @@ impl Picture {
             self.scaler = Some((key, scaler));
         }
         let (_, scaler) = self.scaler.as_mut().expect("made above");
-        scaler.colours(f.color.matrix, colour_of(f).matrix, f.color.range == Range::Full);
+        // (Where the stream's own colour changes on the way, to the one the proxy tells.)
+        let of = |c: &ColorInfo| (c.matrix, c.range == Range::Full);
+        scaler.colours(of(&f.color), of(&self.color));
         let mut out = ff::frame::Video::empty();
         scaler.0.run(from, &mut out)?;
         self.frame = Some(out);
@@ -433,20 +517,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_file_stands_only_for_a_size_that_fits_it() {
+    fn a_file_stands_only_for_what_fits_it() {
         assert_eq!(size((3840, 2160), 1), (1920, 1080));
         assert_eq!(size((3841, 2161), 2), (962, 542));
-        let mark = |w: u32, h: u32| format!("{MARK}{w}x{h}");
-        assert_eq!(stands_for(&mark(3840, 2160), (1920, 1080)), Some((3840, 2160)));
-        assert_eq!(stands_for(&mark(3840, 2160), (960, 540)), Some((3840, 2160)));
-        for (text, own) in [
-            (mark(3840, 2160), (1280, 720)),
-            (mark(0, 0), (2, 2)),
-            (mark(4_000_000_000, 2), (2_000_000_000, 2)),
-            ("Splice proxy of axb".into(), (2, 2)),
-            ("shot on a phone".into(), (1920, 1080)),
+        let raw = RawColor { space: 2, range: 2, primaries: 9, trc: 16, chroma_location: 0 };
+        let color = ColorInfo::from_raw(raw, false, false, 2160);
+        let one = Original { size: (3840, 2160), start_offset: Rational::new(-3600, 90_000).unwrap(), color };
+        let text = one.comment();
+        assert_eq!(text, "Splice proxy of 3840x2160 from -1/25 colour 1.2.9.16 guessed 1000");
+        assert_eq!(Original::of(&text, (1920, 1080)), Some(one));
+        assert_eq!(Original::of(&text, (960, 540)), Some(one));
+        assert_eq!(Original::of(&text, (1280, 720)), None);
+        for (from, to) in [
+            ("3840x2160", "0x0"),
+            ("3840x2160", "4000000000x2"),
+            ("-1/25", "1/0"),
+            ("-1/25", "9000000/1"),
+            ("-1/25", "x"),
+            (" from", " to"),
+            ("1.2.9.16", "1.2.9"),
+            ("1000", "10"),
+            (" guessed 1000", ""),
+            ("Splice proxy of", "shot on"),
         ] {
-            assert_eq!(stands_for(&text, own), None, "{text} at {own:?}");
+            let other = text.replace(from, to);
+            assert_ne!(other, text);
+            assert_eq!(Original::of(&other, (1920, 1080)), None, "{other}");
         }
     }
 

@@ -19,9 +19,24 @@ fn open(path: &Path) -> VideoDecoder {
     VideoDecoder::open(path, &VideoOptions { threads: Some(2), ..Default::default() }).expect("opens")
 }
 
+/// A copy of somebody's footage, unfinished or not, is for them alone to read.
+fn only_ours(file: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(std::fs::metadata(file).expect("there").permissions().mode() & 0o777, 0o600);
+    }
+    assert!(file.is_file());
+}
+
 fn make(original: &Path, halvings: u8) -> PathBuf {
     let dest = original.with_file_name(proxy::name(original, halvings).expect("the original is there"));
-    let whole = proxy::make(original, &dest, halvings, 2, &mut |_, _| true).expect("a proxy is made");
+    let whole = proxy::make(original, &dest, halvings, 2, &mut |_, _| {
+        only_ours(&proxy::part(&dest));
+        true
+    });
+    let whole = whole.expect("a proxy is made");
+    only_ours(&dest);
     assert!(whole && dest.is_file());
     dest
 }
@@ -194,7 +209,12 @@ fn colours_mean_the_same_in_a_proxy() {
         tm::ffmpeg(&args);
         let made = make(&file, 2);
         let (x, y) = (open(&file).next_frame().unwrap().unwrap(), open(&made).next_frame().unwrap().unwrap());
-        assert_eq!((x.color.transfer, x.color.primaries), (y.color.transfer, y.color.primaries), "{name}");
+        // The very same reading, what of it was a guess included; R'G'B' alone becomes Y'CbCr.
+        let mut was = ColorInfo { chroma_location: y.color.chroma_location, ..x.color };
+        if name == "rgb.mov" {
+            was.matrix = splice_media::Matrix::Bt709;
+        }
+        assert_eq!(was, y.color, "{name}");
         let (p, q) = (rgb(&x), rgb(&y));
         assert!(p.iter().zip(&q).all(|(a, b)| (a - b).abs() < 0.012), "{name}: {p:?} became {q:?}");
     }
@@ -269,6 +289,22 @@ fn what_a_proxy_would_spoil_has_none() {
     tm::ffmpeg(&["-f", "lavfi", "-i", "testsrc2=s=640x360:d=0.5,format=rgba", "-c:v", "qtrle", &text(&clear)]);
     let sound = dir.join("sound.wav");
     tm::ffmpeg(&["-f", "lavfi", "-i", "sine=d=1", &text(&sound)]);
+    // Fields: of H.264, ProRes and MPEG-2, the last with whole pictures before them.
+    let fields = |name: &str, codec: &[&str]| {
+        let file = dir.join(name);
+        let input = ["-f", "lavfi", "-i", "testsrc2=s=640x480:r=50:d=1", "-vf", "interlace,setfield=tff"];
+        tm::ffmpeg(&[&input[..], codec, &[&text(&file)]].concat());
+        file
+    };
+    let avc = fields("avc.mp4", &["-c:v", "libx264", "-x264-params", "tff=1", "-pix_fmt", "yuv420p"]);
+    let prores = fields("prores.mov", &["-c:v", "prores_ks", "-flags", "+ildct", "-pix_fmt", "yuv422p10le"]);
+    let mpeg2 = fields("dvd.ts", &["-c:v", "mpeg2video", "-flags", "+ildct+ilme", "-b:v", "5M"]);
+    for file in [&avc, &prores, &mpeg2] {
+        let dest = dir.join(proxy::name(file, 1).unwrap());
+        let e = proxy::make(file, &dest, 1, 1, &mut |_, _| true).expect_err("refused");
+        assert!(e.to_string().contains("interlaced"), "{e}");
+        assert!(!dest.exists());
+    }
     for file in [&still, &clear, &sound] {
         let dest = dir.join(proxy::name(file, 1).unwrap());
         let e = proxy::make(file, &dest, 1, 1, &mut |_, _| true).expect_err("refused");
