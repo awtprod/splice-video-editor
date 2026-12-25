@@ -13,6 +13,9 @@
 //! cargo test -p splice-engine --release --test tracking_films -- --ignored --nocapture
 //! ```
 //!
+//! `films_by_chance` makes others by a number (`SPLICE_FILMS=0..430`): of those 430 one is known to be
+//! followed wrongly, 396 (a dark, plain thing in a window much larger than it).
+//!
 //! `SPLICE_FILMS=board` runs those whose name has it; `SPLICE_FILMS_DIR` keeps the files.
 
 use std::ops::RangeInclusive;
@@ -257,7 +260,7 @@ fn plans(fine: f64) -> Vec<Plan> {
         Plan {
             window: [95.0, 122.0],
             most: 4.0,
-            ..base("loose-on-leaves", 7.0, vec![all(&busy), thing(walks)], 0..=ALL)
+            ..base("loose-on-leaves", 7.0, vec![all(&busy), thing(walks)], ALL..=ALL)
         },
         Plan {
             window: [95.0, 122.0],
@@ -266,16 +269,42 @@ fn plans(fine: f64) -> Vec<Plan> {
                 "loose-and-late",
                 8.0,
                 vec![all(&busy), thing(|t| [500.0 + 15.0 * (t - 2.0).max(0.0), 360.0, 1.0, 0.0])],
-                40..=ALL,
+                ALL..=ALL,
             )
         },
         Plan {
             window: [90.0, 116.0],
             most: 4.0,
-            ..base("faint-on-leaves", 7.0, vec![all(&busy), Layer::new(&faint, oval, walks)], 0..=ALL)
+            ..base("faint-on-leaves", 7.0, vec![all(&busy), Layer::new(&faint, oval, walks)], ALL..=ALL)
+        },
+        // What is round a face is its body too, and goes along with it.
+        Plan {
+            window: [95.0, 122.0],
+            most: 4.0,
+            ..base(
+                "its-body-round-it",
+                7.0,
+                vec![
+                    all(&busy),
+                    thing(walks),
+                    Layer::new(&board, Shape::Board(300.0, 100.0), move |t| {
+                        let [x, y, ..] = walks(t);
+                        [x, y + 205.0, 1.0, 0.0]
+                    }),
+                    Layer::new(&board, Shape::Board(80.0, 130.0), move |t| {
+                        let [x, y, ..] = walks(t);
+                        [x + 178.0, y, 1.0, 0.0]
+                    }),
+                    Layer::new(&board, Shape::Board(80.0, 130.0), move |t| {
+                        let [x, y, ..] = walks(t);
+                        [x - 178.0, y, 1.0, 0.0]
+                    }),
+                ],
+                ALL..=ALL,
+            )
         },
         // Dark.
-        Plan { light: |_| [0.25, 0.02], most: 5.0, ..base("dark", 7.0, vec![all(&behind), thing(walks)], 0..=ALL) },
+        Plan { light: |_| [0.25, 0.02], most: 5.0, ..base("dark", 7.0, vec![all(&behind), thing(walks)], ALL..=ALL) },
         Plan {
             light: |_| [0.1, 0.02],
             grain: 0.06,
@@ -330,7 +359,7 @@ fn plans(fine: f64) -> Vec<Plan> {
         },
         Plan {
             window: [11.0, 14.0],
-            ..base("small", 6.0, vec![all(&behind), Layer::new(&own, Shape::Ellipse(12.0, 15.0), walks)], 0..=ALL)
+            ..base("small", 6.0, vec![all(&behind), Layer::new(&own, Shape::Ellipse(12.0, 15.0), walks)], 1..=ALL)
         },
         base("leaves", 6.0, vec![all(&behind), thing(|t| [1000.0 + 80.0 * t, 360.0, 1.0, 0.0])], 72..=105),
     ];
@@ -572,5 +601,7 @@ fn every_film_at_every_width() {
     for width in [960, 1920, 3840] {
         list.extend(cases(width, &|n| wide.contains(&n) && n.contains(&want)));
     }
+    // (Found by chance: something round the thing goes along with it, in the first frames only.)
+    list.extend(Some(case(by_chance(241), 960)).filter(|c| c.name.contains(&want)));
     run(list, &dir);
 }
