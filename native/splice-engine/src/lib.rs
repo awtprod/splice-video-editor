@@ -31,6 +31,8 @@ pub mod secondary;
 pub mod stabilize;
 mod text;
 pub mod title;
+pub mod track;
+mod tracker;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -43,7 +45,7 @@ pub use playback::{PlaybackSession, PlaybackStats};
 pub(crate) mod raw;
 pub use render::{
     Engine, FrameReport, FrameTimings, MAX_OPEN_SOURCES, MAX_TARGET_SIZES, Placement, apply_interpretation,
-    color_interpretation, input_reading,
+    color_interpretation, forced_interpretation, input_reading, read_as,
 };
 pub use splice_media::{Time, encode};
 pub use splice_model::ClipId;
@@ -137,6 +139,9 @@ pub struct EngineOptions {
     /// Replaces the default lookup (`path`, then `src` as a file path or `file://` URL, then
     /// `/media/...` under `media_root`).
     pub resolver: Option<MediaResolver>,
+    /// Finds originals, when `resolver` gives stand-ins for some (proxies on a monitor): what is
+    /// known of the original file itself (a stabilisation's analysis) is looked up by it.
+    pub originals: Option<MediaResolver>,
     /// Where layers blend. `Signal` (the default) mixes the gamma-encoded picture as the
     /// reference and most editors' Rec.709 timelines do; `Linear` mixes light.
     pub blend: BlendSpace,
@@ -179,6 +184,7 @@ impl Default for EngineOptions {
         EngineOptions {
             media_root: None,
             resolver: None,
+            originals: None,
             blend: BlendSpace::Signal,
             pool: splice_media::PoolConfig { streams: 4, ..Default::default() },
             cache_bytes: 512 << 20,
@@ -196,6 +202,7 @@ impl std::fmt::Debug for EngineOptions {
         f.debug_struct("EngineOptions")
             .field("media_root", &self.media_root)
             .field("resolver", &self.resolver.is_some())
+            .field("originals", &self.originals.is_some())
             .field("blend", &self.blend)
             .field("cache_bytes", &self.cache_bytes)
             .field("gpu_frames", &self.gpu_frames)
@@ -208,9 +215,14 @@ impl std::fmt::Debug for EngineOptions {
 }
 
 /// The default media lookup: `path`, `src` as a path or `file://` URL, `/media/...` under
-/// `media_root`.
+/// `media_root`. Of an item that names its original (`originalSrc`), `src` is a proxy, which never
+/// stands for a missing original here (exports read what this finds).
 pub fn resolve_media(media: &splice_model::schema::Media, media_root: Option<&std::path::Path>) -> Option<PathBuf> {
-    media_paths(media, media_root).into_iter().find(|p| p.is_file())
+    let mut paths = media_paths(media, media_root);
+    if media.original_src.as_deref().is_some_and(|o| !o.is_empty() && o != media.src) && !media.src.is_empty() {
+        paths.pop();
+    }
+    paths.into_iter().find(|p| p.is_file())
 }
 
 /// Every file a media item names, in the order [`resolve_media`] looks for them.

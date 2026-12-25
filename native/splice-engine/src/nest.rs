@@ -14,6 +14,7 @@
 //! (`splice_model::editorial::expand_multicam`, shared with the mixer). [`multicam_at`] and
 //! `Engine::render_multicam` give the multi-angle viewer.
 
+use std::hash::{Hash as _, Hasher as _};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -115,36 +116,49 @@ pub fn from_nest(n: &Notice, media: &Media, clip: &ClipId) -> Notice {
     }
 }
 
+/// A video layer of a plan ([`video_layers`]).
+pub struct VideoLayer<'a> {
+    /// The sequence it reads from.
+    pub seq: &'a Project,
+    pub layer: &'a crate::plan::LayerPlan,
+    /// The speed through every level, and whether it plays backwards through them all.
+    pub speed: f64,
+    pub reverse: bool,
+    /// Which clip it is: the same for every frame of a clip, in one nested sequence.
+    pub place: u64,
+}
+
 /// Every video layer of a plan with the sequence it reads from, nests followed (for decode
-/// ahead): (sequence, layer, speed through every level, reversed through every level).
-pub fn video_layers<'a>(
-    seq: &'a Project,
-    plan: &'a FramePlan,
-) -> Vec<(&'a Project, &'a crate::plan::LayerPlan, f64, bool)> {
+/// ahead).
+pub fn video_layers<'a>(seq: &'a Project, plan: &'a FramePlan) -> Vec<VideoLayer<'a>> {
     let mut out = Vec::new();
     fn walk<'a>(
         seq: &'a Project,
         plan: &'a FramePlan,
         speed: f64,
         reverse: bool,
-        out: &mut Vec<(&'a Project, &'a crate::plan::LayerPlan, f64, bool)>,
+        place: u64,
+        out: &mut Vec<VideoLayer<'a>>,
     ) {
         for layer in plan.layers() {
             let clip = seq.clip(&layer.clip);
             let s = speed * clip.map_or(1.0, |c| c.speed());
             let r = reverse != clip.is_some_and(|c| c.is_reverse());
+            let mut hash = std::collections::hash_map::DefaultHasher::new();
+            (place, layer.clip.as_str()).hash(&mut hash);
+            let place = hash.finish();
             match &layer.content {
-                Content::Video { .. } => out.push((seq, layer, s, r)),
+                Content::Video { .. } => out.push(VideoLayer { seq, layer, speed: s, reverse: r, place }),
                 Content::Nested { media, plan } => {
                     if let Some(child) = seq.media_by_id(media).and_then(|m| m.nested_project.as_deref()) {
-                        walk(child, plan, s, r, out);
+                        walk(child, plan, s, r, place, out);
                     }
                 }
                 _ => {}
             }
         }
     }
-    walk(seq, plan, 1.0, false, &mut out);
+    walk(seq, plan, 1.0, false, 0, &mut out);
     out
 }
 

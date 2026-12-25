@@ -294,13 +294,11 @@ fn rgb_is_cleaned_too_and_keeps_its_alpha() {
     let light = draw(Scene::Still, 0, W, H);
     let noisy = shot(&light, &MID, 11);
     let [clean, seen] = [&light, &noisy].map(|p| {
-        let mut data = Vec::new();
-        for i in 0..W * H {
-            let alpha = (i * 37 % 65536) as u16;
+        let sample = |i: usize| {
             let v = |k: usize| (Curve::Rec709.code(p[k].d[i]).clamp(0.0, 1.0) * 65535.0).round() as u16;
-            [v(0), v(1), v(2), alpha].iter().for_each(|v| data.extend(v.to_le_bytes()));
-        }
-        data
+            [v(0), v(1), v(2), (i * 37 % 65536) as u16]
+        };
+        (0..W * H).flat_map(sample).flat_map(u16::to_le_bytes).collect::<Vec<u8>>()
     });
     let raw = RawColor { space: 0, range: 2, primaries: 1, trc: 1, chroma_location: 0 };
     let plane = Bytes { data: seen.clone(), width: W as u32, height: H as u32, row_bytes: W * 8 };

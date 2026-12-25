@@ -57,6 +57,9 @@ pub fn label_color(name: &str) -> Option<Color32> {
 /// Applies the theme to a context.
 pub fn apply(ctx: &egui::Context) {
     crate::long_lines::install(ctx);
+    // A field takes what was typed when it is left. A press selects (a clip, another tab), so it
+    // is left with the press: with the click it would be the next clip's field by then.
+    ctx.options_mut(|o| o.input_options.surrender_focus_on = egui::SurrenderFocusOn::Presses);
     let mut v = Visuals::dark();
     v.override_text_color = Some(TEXT);
     v.panel_fill = PANEL;

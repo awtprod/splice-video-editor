@@ -17,7 +17,7 @@ use super::{
     transition_length, unscale,
 };
 use crate::error::{Code, ModelError, Result, fail};
-use crate::ids::{ClipId, LinkGroupId};
+use crate::ids::{ClipId, LinkGroupId, MediaId};
 use crate::schema::*;
 use crate::time::{FrameRate, Time};
 use crate::valid::ValidProject;
@@ -962,14 +962,22 @@ pub struct Placement {
     pub at: Option<Time>,
 }
 
-/// `Editor.placeSource`: three- and four-point editing from a source into the timeline.
-pub fn place_source(p: &ValidProject, id: &str, how: &Placement, ctx: Ctx, ids: &mut Ids) -> Outcome {
-    let Some(item) = p.media_by_id(id) else { return fail(Code::InvalidArgument, "Media is unavailable.") };
-    let picture_track = if item.kind == MediaKind::Video { how.track } else { None };
+/// Where a source's picture and sound go.
+#[derive(Debug, Default)]
+struct Lanes {
+    set: HashSet<Lane>,
+    picture: Option<TrackRef>,
+    sound: Option<TrackRef>,
+}
+
+/// The tracks a placed item goes on, checked: a picture (or a sound file) on `track`, a camera
+/// clip's sound on `audio_track`.
+fn target_lanes(p: &ValidProject, item: &Media, track: Option<i64>, audio_track: Option<i64>) -> Result<Lanes> {
+    let picture_track = if item.kind == MediaKind::Video { track } else { None };
     let sound_track = if item.kind == MediaKind::Audio {
-        how.track
+        track
     } else if has_sound(p, item) {
-        how.audio_track
+        audio_track
     } else {
         None
     };
@@ -979,8 +987,7 @@ pub fn place_source(p: &ValidProject, id: &str, how: &Placement, ctx: Ctx, ids: 
         }
         return fail(Code::InvalidArgument, "Choose a timeline track.");
     }
-    let mut lane_set: HashSet<Lane> = HashSet::new();
-    let (mut picture, mut sound): (Option<TrackRef>, Option<TrackRef>) = (None, None);
+    let mut lanes = Lanes::default();
     for (kind, n) in [(ClipKind::Video, picture_track), (ClipKind::Audio, sound_track)] {
         let Some(n) = n else { continue };
         let Some(track) = TrackRef::from_signed(n).filter(|t| t.is_audio() == (kind == ClipKind::Audio)) else {
@@ -989,13 +996,20 @@ pub fn place_source(p: &ValidProject, id: &str, how: &Placement, ctx: Ctx, ids: 
         if p.track_locked(&kind, track) {
             return fail(Code::TrackLocked, locked_message(&kind, track));
         }
-        lane_set.insert(track);
+        lanes.set.insert(track);
         if kind == ClipKind::Audio {
-            sound = Some(track);
+            lanes.sound = Some(track);
         } else {
-            picture = Some(track);
+            lanes.picture = Some(track);
         }
     }
+    Ok(lanes)
+}
+
+/// `Editor.placeSource`: three- and four-point editing from a source into the timeline.
+pub fn place_source(p: &ValidProject, id: &str, how: &Placement, ctx: Ctx, ids: &mut Ids) -> Outcome {
+    let Some(item) = p.media_by_id(id) else { return fail(Code::InvalidArgument, "Media is unavailable.") };
+    let Lanes { set: lane_set, picture, sound } = target_lanes(p, item, how.track, how.audio_track)?;
     let marks = how.marks.clone().or_else(|| item.source_marks.clone()).unwrap_or_default();
     let has_in = marks.mark_in.is_some();
     let has_out = marks.mark_out.is_some();
@@ -1072,6 +1086,94 @@ pub fn place_source(p: &ValidProject, id: &str, how: &Placement, ctx: Ctx, ids: 
         next.marks = None;
     }
     commit(p, next, ctx)
+}
+
+/// A source of [`place_in_a_row`], with the tracks [`Placement`] has for it.
+#[derive(Debug, Clone)]
+pub struct RowItem {
+    /// The source.
+    pub media: MediaId,
+    /// Its picture's track, or a sound file's.
+    pub track: Option<i64>,
+    /// Its sound's track.
+    pub audio_track: Option<i64>,
+}
+
+/// What [`place_in_a_row`] did.
+#[derive(Debug)]
+pub struct Row {
+    /// `None`: nothing could be placed.
+    pub next: Option<ValidProject>,
+    /// How many were.
+    pub placed: usize,
+    /// Why the last item that could not be placed was left out.
+    pub refused: Option<String>,
+}
+
+/// Whole sources one after another from `at` on, in one edit: what [`place_source`] does with
+/// each at the end of the one before it, but checked once for all, so that a thousand are placed
+/// in a moment. Those that go on no track are left out; where the timeline cannot make room, all are.
+pub fn place_in_a_row(
+    p: &ValidProject,
+    items: &[RowItem],
+    insert: bool,
+    at: Time,
+    ctx: Ctx,
+    ids: &mut Ids,
+) -> Result<Row> {
+    ensure_unblocked(&ctx)?;
+    let media: HashMap<&str, &Media> = p.media.iter().map(|m| (m.id.as_str(), &**m)).collect();
+    let find = |i: &RowItem| -> Result<(Lanes, &Media, Selection)> {
+        let Some(item) = media.get(i.media.as_str()) else {
+            return fail(Code::InvalidArgument, "Media is unavailable.");
+        };
+        let lanes = target_lanes(p, item, i.track, i.audio_track)?;
+        let marks = item.source_marks.clone().unwrap_or_default();
+        Ok((lanes, item, source_selection(p, item, &marks, item.source_audio_stream.as_ref())?))
+    };
+    // Neighbours on the same tracks take their room together.
+    struct Run {
+        lanes: HashSet<Lane>,
+        from: Time,
+        to: Time,
+        clips: Vec<Clip>,
+    }
+    let mut runs: Vec<Run> = Vec::new();
+    let (mut placed, mut refused) = (0, None);
+    let mut start = snap(p, at.max(Time::ZERO));
+    for i in items {
+        let (lanes, item, selection) = match find(i) {
+            Ok(found) => found,
+            Err(why) => {
+                refused = Some(why.message);
+                continue;
+            }
+        };
+        let clips = source_clips(p, item, &selection, None, start, lanes.picture, lanes.sound, ids);
+        let to = snap(p, start + selection.duration);
+        match runs.last_mut().filter(|r| r.lanes == lanes.set) {
+            Some(run) => {
+                run.to = to;
+                run.clips.extend(clips);
+            }
+            None => runs.push(Run { lanes: lanes.set, from: start, to, clips }),
+        }
+        start = to;
+        placed += 1;
+    }
+    let mut next = p.to_project();
+    for run in runs {
+        // (Past everything there is nothing to move or to cut.)
+        if next.clips.iter().any(|c| c.end() > run.from) {
+            if insert {
+                insert_space(p, &mut next, &run.lanes, run.from, run.to - run.from, ids)?;
+            } else {
+                clear_range(p, &mut next, &run.lanes, run.from, run.to, false, ids)?.settle(&mut next);
+            }
+        }
+        next.clips.extend(run.clips.into_iter().map(Arc::new));
+    }
+    Ok(Row { next: if placed > 0 { commit(p, next, ctx)? } else { None }, placed, refused })
 }
 
 /// `Editor.addToTimeline(id)`: append a source after the last picture (sound files at the

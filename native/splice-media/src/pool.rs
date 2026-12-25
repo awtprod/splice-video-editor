@@ -9,7 +9,8 @@
 //!   open decoders within [`PoolConfig::thread_budget`]: a new decoder gets the budget's share
 //!   for [`PoolConfig::streams`] concurrent streams, closes idle decoders to make room, and
 //!   gets fewer threads (at least one) when the budget is spent. Only when more decoders are
-//!   checked out at once than the budget has threads does the sum exceed it (one thread each).
+//!   checked out at once than the budget has threads does the sum exceed it (one thread each),
+//!   and for the streams that play now ([`DecoderPool::checkout_playing`]).
 //! * **Shared indexes, by file identity.** Decoders of the same file *version* share its frame
 //!   index (keyed by [`FileIdentity`], checked on every checkout; at most 64 kept); the first open builds
 //!   it (or loads it from the [`crate::IndexCache`]), later ones reuse it.
@@ -124,7 +125,32 @@ impl DecoderPool {
     /// checkout: if the file at `path` was replaced, idle decoders and the index of the old
     /// version are dropped and the new version is opened and indexed afresh.
     pub fn checkout(self: &Arc<Self>, path: impl AsRef<Path>) -> Result<PooledDecoder> {
-        let path = path.as_ref().to_path_buf();
+        self.checkout_with(path.as_ref(), self.config.options.reduce, None)
+    }
+
+    /// As [`DecoderPool::checkout`], with pictures halved up to `reduce` times
+    /// ([`VideoOptions::reduce`]).
+    pub fn checkout_at(self: &Arc<Self>, path: impl AsRef<Path>, reduce: u8) -> Result<PooledDecoder> {
+        self.checkout_with(path.as_ref(), reduce, None)
+    }
+
+    /// As [`DecoderPool::checkout`], for a stream that plays now next to `streams - 1` others:
+    /// pictures halved up to `reduce` times ([`VideoOptions::reduce`]), and the budget split
+    /// `streams` ways whatever [`PoolConfig::streams`] expects, with at least two threads. Such
+    /// a decoder may go past the budget: it is one that is about to be late, and the decoders
+    /// it follows are on their way back to the pool.
+    pub fn checkout_playing(
+        self: &Arc<Self>,
+        path: impl AsRef<Path>,
+        reduce: u8,
+        streams: usize,
+    ) -> Result<PooledDecoder> {
+        self.checkout_with(path.as_ref(), reduce, Some(streams.max(1)))
+    }
+
+    fn checkout_with(self: &Arc<Self>, path: &Path, reduce: u8, playing: Option<usize>) -> Result<PooledDecoder> {
+        let path = path.to_path_buf();
+        let reduce = reduce.min(crate::reduce::MAX_HALVINGS);
         let identity =
             if std::fs::metadata(&path).is_ok_and(|m| m.is_file()) { FileIdentity::of(&path).ok() } else { None };
         let (threads, index) = {
@@ -141,8 +167,16 @@ impl DecoderPool {
             });
             inner.threads -= freed;
             inner.stats.evictions += (before - inner.idle.len()) as u64;
+            let budget = self.config.thread_budget.max(1);
+            let playing = playing.map(|n| (budget / n).clamp(2, DEFAULT_MAX_THREADS));
+            // For playing, one opened with few threads does not do.
+            let fits = |d: &Idle| {
+                d.path == path
+                    && d.decoder.reduce() == reduce
+                    && (playing.is_none_or(|n| d.threads >= n) || d.decoder.hw_status().active.is_some())
+            };
             if identity.is_some()
-                && let Some(i) = inner.idle.iter().rposition(|d| d.path == path)
+                && let Some(i) = inner.idle.iter().rposition(fits)
             {
                 let idle = inner.idle.remove(i);
                 inner.checked_out += 1;
@@ -154,8 +188,9 @@ impl DecoderPool {
                     pool: self.clone(),
                 });
             }
-            let budget = self.config.thread_budget.max(1);
-            let wanted = (budget / self.config.streams.max(inner.checked_out + 1)).clamp(1, DEFAULT_MAX_THREADS);
+            let wanted = playing.unwrap_or_else(|| {
+                (budget / self.config.streams.max(inner.checked_out + 1)).clamp(1, DEFAULT_MAX_THREADS)
+            });
             // Close idle decoders (least recently used first) to make room, in threads and in
             // open decoders.
             while !inner.idle.is_empty()
@@ -166,7 +201,10 @@ impl DecoderPool {
                 inner.threads -= gone.threads;
                 inner.stats.evictions += 1;
             }
-            let threads = wanted.min(budget.saturating_sub(inner.threads)).max(1);
+            let threads = match playing {
+                Some(_) => wanted,
+                None => wanted.min(budget.saturating_sub(inner.threads)).max(1),
+            };
             inner.threads += threads;
             inner.checked_out += 1;
             inner.stats.opens += 1;
@@ -180,7 +218,7 @@ impl DecoderPool {
             });
             (threads, index)
         };
-        let options = VideoOptions { threads: Some(threads), ..self.config.options.clone() };
+        let options = VideoOptions { threads: Some(threads), reduce, ..self.config.options.clone() };
         let opened = match &index {
             Some((id, index, field_coded)) => {
                 match VideoDecoder::open_indexed(&path, index.clone(), *field_coded, id, &options) {

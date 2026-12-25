@@ -546,6 +546,8 @@ pub struct Mask {
     pub enabled: Option<bool>,
     /// Polygon corners, 3-16 `[x, y]` in -200 to 200 (percent of the mask's box).
     pub points: Option<Vec<[f64; 2]>>,
+    /// What it follows in the picture ([`crate::track`]).
+    pub track: Option<crate::track::Track>,
     /// Unknown fields.
     #[serde(flatten)]
     pub extra: Extra,

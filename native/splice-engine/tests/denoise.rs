@@ -356,6 +356,30 @@ fn a_smaller_picture_is_cleaned_less() {
     assert!(half < 0.8 * own && half > 0.0, "{own} {half}");
 }
 
+/// A monitor that asks for halved pictures gets them cleaned, frames before and after too.
+#[test]
+fn a_monitor_at_a_reduced_resolution_shows_it_too() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("denoise-reduced");
+    let (w, h) = (960, 544);
+    let (clean, noisy) = film(Scene::Still, &HIGH, w, h, 5, 13);
+    let [c, n] = [("clean.mkv", &clean), ("noisy.mkv", &noisy)].map(|(name, f)| {
+        write(&dir.join(name), f);
+        dir.join(name)
+    });
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let mut at = |path: &Path, more: Value, halvings: u8| {
+        let mut s = sequence(json!([media(path)]), json!([clip(more)]));
+        (s["width"], s["height"]) = (json!(w / 2), json!(h / 2));
+        e.set_reduce(halvings);
+        paused(&mut e, &gpu, &project(&s), 2)
+    };
+    let truth = at(&c, json!({}), 1);
+    let mut left = |more: Value| off(&at(&n, more, 1), &truth);
+    let [before, alone, both] = [json!({}), on(json!({"frames": 0})), on(json!({"frames": 1}))].map(&mut left);
+    assert!(alone < 0.75 * before && both < 0.95 * alone, "{before} {alone} {both}");
+}
+
 /// Each clip's noise is measured from its own part of the file.
 #[test]
 fn the_noise_of_a_file_is_measured() {

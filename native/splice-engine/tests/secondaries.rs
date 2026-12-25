@@ -441,6 +441,36 @@ fn a_nest_follows_an_edit_of_its_corrections() {
     }
 }
 
+/// A nest with a correction in it is kept for each playback resolution and view of a selection
+/// apart, and drawn from smaller pictures it is corrected as from whole ones.
+#[test]
+fn a_nest_with_a_correction_follows_the_playback_resolution_and_the_view() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("secondaries-nest-reduced");
+    let one = json!({"id": 1, "qualifier": hue(80.0, 160.0), "window": over(0, 5), "correction": {"exposure": -0.5}});
+    let flat = sequence(json!([media(&chart(&dir))]), json!([clip(secondaries(json!([one])))]));
+    let nest = json!({"id": "n", "name": "n", "src": "", "type": "video", "duration": 2, "nestedProject": flat});
+    let out = json!({"id": "out", "mediaId": "n", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 0});
+    let p = project(&sequence(json!([nest]), json!([out])));
+    let view = |e: &mut Engine, reduce: u8, on: bool| {
+        e.set_reduce(reduce);
+        e.set_selection_view(on.then(|| (ClipId::from("c"), 1)));
+        let (tex, ..) = e.render_frame(&gpu, &p, 0, p.width, p.height, Strictness::Monitor).unwrap();
+        (middles(&gpu, &tex), splice_render::read_texture(&gpu, &tex).unwrap().2)
+    };
+    let mut one = Engine::new(&gpu, EngineOptions::default());
+    let whole = [false, true].map(|on| view(&mut one, 0, on));
+    let mut seen: Vec<Vec<f32>> = Vec::new();
+    for (reduce, on) in [(0, false), (1, false), (1, true), (2, true), (2, false), (0, true)] {
+        let kept = view(&mut one, reduce, on);
+        let fresh = view(&mut Engine::new(&gpu, EngineOptions::default()), reduce, on);
+        assert!(kept == fresh, "halved {reduce} times, selection {on}: another picture of the nest was used");
+        close(&format!("halved {reduce} times, selection {on}"), &kept.0, &whole[usize::from(on)].0, 2.0);
+        assert!(!seen.contains(&kept.1), "halved {reduce} times, selection {on}: looks as another one");
+        seen.push(kept.1);
+    }
+}
+
 /// A window turned a quarter on a picture whose pixels are twice as wide as high: it is turned as
 /// the picture is seen, not as its pixels are counted.
 #[test]

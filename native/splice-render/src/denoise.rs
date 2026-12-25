@@ -801,6 +801,7 @@ impl Job<'_> {
             frame.frame_number,
         )?;
         made.alpha = frame.alpha;
+        made.full = frame.full;
         made.sample_aspect_ratio = frame.sample_aspect_ratio;
         made.written_by = self.last.clone();
         if let Some(s) = &self.last {

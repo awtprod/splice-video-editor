@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use eframe::UserEvent;
+use splice_app::full_screen::{Screen, Screens};
 use splice_render::SubmitGate;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, StartCause, WindowEvent};
@@ -90,10 +91,22 @@ impl SurfaceGuard {
 pub struct Guarded<A> {
     pub inner: A,
     pub guard: Arc<SurfaceGuard>,
+    /// The desktop's screens, for the full-screen picture's menu: only the event loop knows them.
+    pub screens: Arc<Screens>,
+}
+
+fn list_screens(event_loop: &ActiveEventLoop, screens: &Screens) {
+    let list = event_loop.available_monitors().enumerate().map(|(i, m)| Screen {
+        name: m.name().unwrap_or_else(|| format!("Screen {}", i + 1)),
+        position: m.position().into(),
+        size: m.size().into(),
+    });
+    screens.set(list.collect());
 }
 
 impl<A: ApplicationHandler<UserEvent>> ApplicationHandler<UserEvent> for Guarded<A> {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        list_screens(event_loop, &self.screens);
         self.inner.resumed(event_loop);
     }
 
@@ -120,6 +133,9 @@ impl<A: ApplicationHandler<UserEvent>> ApplicationHandler<UserEvent> for Guarded
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let inner = &mut self.inner;
         self.guard.around(false, || inner.about_to_wait(event_loop));
+        if self.screens.take_asked() {
+            list_screens(event_loop, &self.screens);
+        }
     }
 
     fn suspended(&mut self, event_loop: &ActiveEventLoop) {

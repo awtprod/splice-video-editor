@@ -617,7 +617,7 @@ impl Drop for Partial {
     }
 }
 
-fn color_tags(
+pub(crate) fn color_tags(
     c: OutputColor,
 ) -> (ff::color::Space, ff::color::Range, ff::color::Primaries, ff::color::TransferCharacteristic) {
     use crate::{Matrix, Primaries, Range, Transfer};

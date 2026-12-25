@@ -247,7 +247,8 @@ impl Engine {
         if each_side == 0 {
             return;
         }
-        let Ok((id, n)) = self.locate(path, time, pick) else { return };
+        let Ok((_, n)) = self.locate(path, time, pick) else { return };
+        let Ok((id, _)) = self.frames_of(path) else { return };
         let first = n.saturating_sub(each_side);
         if (first..n).all(|k| self.cache.contains(id, k)) {
             return;
@@ -256,10 +257,14 @@ impl Engine {
         let back = (n..=n + each_side).any(|k| self.cache.contains(id, k));
         let from = if back { first.saturating_sub(self.run_of(id, n)) } else { first };
         for k in from..n {
-            if !self.cache.contains(id, k) && self.frame_numbered(path, id, k).is_err() {
+            if !self.cache.contains(id, k) && self.decoded(path, id, k).is_err() {
                 return;
             }
         }
+    }
+
+    fn decoded(&mut self, path: &Path, id: SourceId, n: u64) -> Result<VideoFrame> {
+        self.frame_numbered(path, id, n, self.reduce_for(self.drawing))
     }
 
     /// How many frames more are decoded going backwards: no more than the cache holds twice.
@@ -301,7 +306,7 @@ impl Engine {
                 continue;
             }
             // (Frames the file says other things of are not of one shot.)
-            let Ok(mut frame) = self.frame_numbered(path, file, m) else { continue };
+            let Ok(mut frame) = self.decoded(path, file, m) else { continue };
             if Some(frame.color) != p.tags {
                 continue;
             }
@@ -317,7 +322,7 @@ impl Engine {
         if let Some((_, l)) = self.denoise.looks.iter().find(|(k, _)| *k == (file, n)) {
             return Some(*l);
         }
-        let look = Look::of(&self.frame_numbered(path, file, n).ok()?)?;
+        let look = Look::of(&self.decoded(path, file, n).ok()?)?;
         self.denoise.looks.push_back(((file, n), look));
         if self.denoise.looks.len() > LOOKS {
             self.denoise.looks.pop_front();
@@ -376,8 +381,9 @@ impl Engine {
             _ => Vec::new(),
         };
         let near: Vec<&GpuFrame> = near.iter().map(Arc::as_ref).collect();
-        // (A proxy, or a RAW developed at a half, has less noise in its larger pixels.)
-        let with = plan.with.on_smaller(plan.width.map_or(1.0, |w| w / f64::from(p.frame.width)));
+        // (A proxy, or a picture halved for the monitor, has less noise in its larger pixels.)
+        let of = plan.width.unwrap_or(f64::from(p.frame.full.0));
+        let with = plan.with.on_smaller(of / f64::from(p.frame.width));
         let denoiser = self.denoise.denoiser.get_or_insert_with(|| Denoiser::new(gpu));
         let frame = Arc::new(denoiser.run(gpu, &p.frame, &near, &with, plan.show)?);
         if let Some(k) = key {

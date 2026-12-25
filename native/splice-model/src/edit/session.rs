@@ -5,6 +5,7 @@
 //! clips and media are shared with its neighbours, so fifty steps of a large timeline hold one
 //! copy of each clip. Undo then redo returns the identical state (the same `Arc`).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::Ids;
@@ -57,6 +58,47 @@ fn answer(p: &mut Project, plays: &dyn Fn(&Media) -> bool, color: Option<&InputC
             answer(n, plays, color);
         }
     }
+}
+
+/// Files by other names. States share their media, and share the renamed ones.
+struct FileNames<'a> {
+    name: &'a dyn Fn(&str) -> Option<String>,
+    /// By the item's address; the item is kept, so that no other gets it.
+    seen: HashMap<*const Media, (Arc<Media>, Arc<Media>)>,
+}
+
+impl FileNames<'_> {
+    fn project(&mut self, p: &Project) -> Option<Project> {
+        let media: Vec<Arc<Media>> = p.media.iter().map(|m| self.item(m)).collect();
+        let changed = media.iter().zip(&p.media).any(|(a, b)| !Arc::ptr_eq(a, b));
+        changed.then(|| Project { media, ..p.clone() })
+    }
+
+    fn item(&mut self, m: &Arc<Media>) -> Arc<Media> {
+        if let Some((_, renamed)) = self.seen.get(&Arc::as_ptr(m)) {
+            return renamed.clone();
+        }
+        let of = |v: &str| (self.name)(v);
+        let (src, path, original) =
+            (of(&m.src), m.path.as_deref().and_then(of), m.original_src.as_deref().and_then(of));
+        let nested = m.nested_project.as_deref().and_then(|n| self.project(n));
+        let mut renamed = m.clone();
+        if src.is_some() || path.is_some() || original.is_some() || nested.is_some() {
+            let r = Arc::make_mut(&mut renamed);
+            r.src = src.unwrap_or_else(|| m.src.clone());
+            r.path = path.or(r.path.take());
+            r.original_src = original.or(r.original_src.take());
+            r.nested_project = nested.map(Box::new).or(r.nested_project.take());
+        }
+        self.seen.insert(Arc::as_ptr(m), (m.clone(), renamed.clone()));
+        renamed
+    }
+}
+
+/// `p` with its files, and those of the sequences nested in it, by other names (`None` from
+/// `name`: as it is). `None` when no name is another.
+pub fn renamed_files(p: &ValidProject, name: &dyn Fn(&str) -> Option<String>) -> Option<ValidProject> {
+    FileNames { name, seen: HashMap::new() }.project(p).map(ValidProject::checked_edit)
 }
 
 impl Editor {
@@ -136,11 +178,25 @@ impl Editor {
     pub fn file_colour(&mut self, plays: &dyn Fn(&Media) -> bool, color: Option<&InputColor>) -> bool {
         // (A colour this version knows on a picture file: all that the checks ask of one.)
         let color = color.filter(|c| space_name(&c.space).is_some());
+        self.revise(&mut |state| {
+            asked(state, plays).then(|| {
+                let mut next = state.clone();
+                answer(&mut next, plays, color);
+                next
+            })
+        })
+    }
+    /// The files of every state, undone and redone ones too, by other names (`None`: as it is):
+    /// what they are called is no edit. False when none has another.
+    pub fn rename_files(&mut self, name: &dyn Fn(&str) -> Option<String>) -> bool {
+        let mut names = FileNames { name, seen: HashMap::new() };
+        self.revise(&mut |state| names.project(state))
+    }
+    /// Changes something that is no edit in every state, undone and redone ones too.
+    fn revise(&mut self, f: &mut dyn FnMut(&Project) -> Option<Project>) -> bool {
         let mut any = false;
         for state in std::iter::once(&mut self.project).chain(&mut self.history).chain(&mut self.future) {
-            if asked(state, plays) {
-                let mut next = state.to_project();
-                answer(&mut next, plays, color);
+            if let Some(next) = f(state) {
                 *state = ValidProject::checked_edit(next);
                 any = true;
             }

@@ -39,7 +39,10 @@ pub enum Numbering {
     /// By decoder output order counted from each keyframe: used when every packet's pts equals
     /// its dts but the codec can reorder pictures, so the timestamps say nothing about display
     /// order (FFmpeg's own MXF writer stores long-GOP H.264 like this; so do raw elementary
-    /// streams). Exact for closed GOPs; open-GOP leading pictures cannot be numbered this way.
+    /// streams). The first picture out of a group (its keyframe's packet and those after it) has
+    /// the group's first number, whatever came of the group before: so a group is right where the
+    /// one before it was decoded too, which gives an open group's leading pictures their
+    /// references.
     OutputOrder,
     /// By the packet each picture comes from (`FrameIndex::packet_pictures`): for program and
     /// transport streams whose packets lack presentation timestamps. The index is built from
@@ -97,6 +100,9 @@ impl std::ops::Deref for PacketTimestamps {
 pub struct FrameIndex {
     /// Presentation timestamps of the shown frames, ascending. Frame N is `pts[N]`.
     pub pts: Vec<i64>,
+    /// Pictures that are never on the screen, because the next has the same timestamp: that
+    /// timestamp once for each, ascending. The last of them is the frame.
+    pub covered: Vec<i64>,
     /// Keyframes, ascending by presentation timestamp.
     pub keyframes: Vec<Keyframe>,
     /// Stream time base.
@@ -119,11 +125,23 @@ pub struct FrameIndex {
     /// packet read after a seek is recognised by its DTS rather than by counting (a demuxer's
     /// parser can split packets differently after a byte seek).
     pub packet_dts: PacketTimestamps,
+    /// The packets the file gives no time (those before zero in Matroska), by their place in it,
+    /// ascending, and the time each has here. The demuxer's guess at it depends on where it began
+    /// to read, so [`FrameIndex::time_packet`] puts this one in its place. Empty for most files.
+    pub early: Vec<(i64, i64)>,
+}
+
+/// Sorts timestamps and leaves one of each; those left out are returned (`FrameIndex::covered`).
+fn one_each(pts: &mut Vec<i64>) -> Vec<i64> {
+    pts.sort_unstable();
+    let covered = pts.windows(2).filter(|w| w[0] == w[1]).map(|w| w[0]).collect();
+    pts.dedup();
+    covered
 }
 
 impl FrameIndex {
     /// The container's index when it can be trusted (intra-only codec, so pts = dts and every
-    /// sample is a keyframe; not a transport stream), else a packet scan.
+    /// sample is a keyframe; one that is known to list them all), else a packet scan.
     pub(crate) fn build(
         path: &std::path::Path,
         stream: usize,
@@ -186,6 +204,7 @@ impl FrameIndex {
             pts.iter().enumerate().map(|(i, &p)| Keyframe { pts: p, dts: p, pos: -1, decode_index: i }).collect();
         Ok(Some(FrameIndex {
             pts,
+            covered: Vec::new(),
             keyframes,
             time_base: Rational::from_ff(tb).ok_or(crate::Error::Unsupported("zero time base".into()))?,
             missing_timestamps: 0,
@@ -196,10 +215,13 @@ impl FrameIndex {
             cached: false,
             packet_pictures: Vec::new(),
             packet_dts: Default::default(),
+            early: Vec::new(),
         }))
     }
 
-    /// The index from the container's sample table, if it has a complete one.
+    /// The index from the container's sample table, if it is known to list every picture. Most
+    /// containers' is only there to seek by, and names a few of them, or those read so far:
+    /// Matroska's has one picture until the file is sought in.
     pub fn from_container(path: &std::path::Path, stream: usize) -> crate::Result<Option<FrameIndex>> {
         Self::from_container_with(path, stream, &InputOptions::default())
     }
@@ -211,12 +233,25 @@ impl FrameIndex {
     ) -> crate::Result<Option<FrameIndex>> {
         let started = std::time::Instant::now();
         let mut input = crate::input::open(path, options)?;
-        if ffi::input_is_stream_format(&input) {
-            return Ok(None);
-        }
-        let time_base = input.stream(stream).ok_or(ff::Error::StreamNotFound)?.time_base();
         let entries = ffi::stream_index_entries(&mut input, stream);
-        if entries.is_empty() || entries.iter().any(|e| !e.discard && !e.keyframe) {
+        let st = input.stream(stream).ok_or(ff::Error::StreamNotFound)?;
+        let time_base = st.time_base();
+        let mov = ffi::input_is(&input, "mov");
+        let fragmented = mov && crate::mov::is_fragmented(path);
+        let complete = match entries[..] {
+            // The sample table, with the edits applied. That of a file written in fragments grows
+            // as they are read, which can be the first only: does it go on to the end?
+            [first, .., last] if fragmented => {
+                let (count, end) = (entries.len() as i64, first.timestamp.saturating_add(st.duration()));
+                let period = last.timestamp.saturating_sub(first.timestamp) / (count - 1);
+                st.duration() > 0 && last.timestamp.saturating_add(period + period / 2) >= end
+            }
+            // As many as its header counts (else it was cut short, or never finished).
+            _ if ffi::input_is(&input, "avi") => entries.len() as i64 == st.frames(),
+            _ => mov && !fragmented,
+        };
+        let complete = complete && !entries.is_empty();
+        if !complete || entries.iter().any(|e| !e.discard && !e.keyframe) {
             return Ok(None);
         }
         let mut pts = Vec::with_capacity(entries.len());
@@ -225,11 +260,11 @@ impl FrameIndex {
             keyframes.push(Keyframe { pts: e.timestamp, dts: e.timestamp, pos: e.pos, decode_index: pts.len() });
             pts.push(e.timestamp);
         }
-        pts.sort_unstable();
-        pts.dedup();
+        let covered = one_each(&mut pts);
         keyframes.sort_by_key(|k| k.pts);
         Ok(Some(FrameIndex {
             pts,
+            covered,
             keyframes,
             time_base: Rational::from_ff(time_base).ok_or(crate::Error::Unsupported("zero time base".into()))?,
             missing_timestamps: 0,
@@ -240,6 +275,7 @@ impl FrameIndex {
             cached: false,
             packet_pictures: Vec::new(),
             packet_dts: Default::default(),
+            early: Vec::new(),
         }))
     }
 
@@ -265,14 +301,22 @@ impl FrameIndex {
             timed: bool,
             /// The packet had a presentation timestamp of its own (not only a DTS).
             has_pts: bool,
+            /// It makes a picture that is shown.
+            shown: bool,
         }
         let started = std::time::Instant::now();
         let mut input: MediaInput = crate::input::open(path, options)?;
         let st = input.stream(stream).ok_or(ff::Error::StreamNotFound)?;
-        let time_base = st.time_base();
+        let (time_base, codec) = (st.time_base(), st.parameters().id());
         let frame_rate = Rational::from_ff(st.avg_frame_rate())
             .filter(|r| r.num > 0)
             .or_else(|| Rational::from_ff(st.rate()).filter(|r| r.num > 0));
+        // Matroska gives a picture its time or, before zero, none: that is what counts here, not
+        // what FFmpeg makes up for those.
+        let matroska = ffi::input_is(&input, "matroska");
+        if matroska {
+            input = crate::input::open_with_options(path, options, &Default::default(), &[("fflags", "nofillin")])?;
+        }
         let mut entries = Vec::new();
         let mut missing = 0u64;
         let mut last_dts: Option<i64> = None;
@@ -322,7 +366,27 @@ impl FrameIndex {
                 decodable: seen_key,
                 timed: packet.pts().or(dts).is_some(),
                 has_pts: packet.pts().is_some(),
+                shown: ffi::packet_is_shown(codec, &packet),
             });
+        }
+        let tb = Rational::from_ff(time_base).ok_or(crate::Error::Unsupported("zero time base".into()))?;
+        let period = frame_rate.and_then(|r| r.recip()).map_or(1, |p| crate::time::rescale(1, p, tb).max(1));
+        let mut early = Vec::new();
+        if matroska && missing > 0 && entries.iter().all(|e| e.has_pts || !e.timed) {
+            // Those without a time come one after the other up to the first that has one, in the
+            // order the decoder hands them out, which only it knows.
+            let order = Self::order_without_times(path, stream, options)?;
+            let first = entries.iter().filter(|e| e.timed).map(|e| e.pts).min();
+            let first = first.unwrap_or(order.len() as i64 * period);
+            let place: std::collections::HashMap<i64, i64> = order.iter().copied().zip(0..).collect();
+            for e in entries.iter_mut().filter(|e| !e.timed) {
+                let place = place.get(&e.pos);
+                e.shown = place.is_some();
+                e.pts = first - (order.len() as i64 - place.unwrap_or(&-1)) * period;
+                (e.dts, e.timed) = (e.pts, true);
+                early.push((e.pos, e.pts));
+            }
+            early.sort_unstable();
         }
         // Nothing before the first keyframe (in decode order) can be decoded. If the demuxer
         // flags no keyframe at all, keep everything and let the decode probe decide.
@@ -333,9 +397,10 @@ impl FrameIndex {
             if e.key {
                 keyframes.push(Keyframe { pts: e.pts, dts: e.dts, pos: e.pos, decode_index: pts.len() });
             }
-            pts.push(e.pts);
+            if e.shown {
+                pts.push(e.pts);
+            }
         }
-        let tb = Rational::from_ff(time_base).ok_or(crate::Error::Unsupported("zero time base".into()))?;
         // A program or transport stream whose packets do not each carry their own presentation
         // timestamp (or whose timestamps do not give one entry per packet) cannot be indexed
         // from the packets: presentation order is never guessed from decode timestamps. Index
@@ -353,7 +418,7 @@ impl FrameIndex {
             drop(input);
             return Self::decode_pass(path, stream, options, missing, started);
         }
-        let mut numbering = if all_pts_equal_dts && !intra_only && pts.len() > 1 {
+        let mut numbering = if all_pts_equal_dts && ffi::codec_reorders(codec) && pts.len() > 1 {
             Numbering::OutputOrder
         } else {
             Numbering::Timestamps
@@ -366,18 +431,17 @@ impl FrameIndex {
         // probe then dropped them as leading pictures: three pictures indexed as one.)
         if entries[leading..].iter().any(|e| !e.timed) && pts.len() > 1 {
             let base = entries[leading..].iter().filter(|e| e.timed).map(|e| e.pts).min().unwrap_or(0);
-            let period = frame_rate.and_then(|r| r.recip()).map_or(1, |p| crate::time::rescale(1, p, tb).max(1));
             pts = (0..pts.len() as i64).map(|k| base + k * period).collect();
             for k in &mut keyframes {
                 k.pts = pts[k.decode_index];
             }
             numbering = Numbering::OutputOrder;
         }
-        pts.sort_unstable();
-        pts.dedup();
+        let covered = one_each(&mut pts);
         keyframes.sort_by_key(|k| k.pts);
         Ok(FrameIndex {
             pts,
+            covered,
             keyframes,
             time_base: tb,
             missing_timestamps: missing,
@@ -388,7 +452,94 @@ impl FrameIndex {
             cached: false,
             packet_pictures: Vec::new(),
             packet_dts: Default::default(),
+            early,
         })
+    }
+
+    /// The places in a Matroska file of the packets without a time, in the order their pictures
+    /// come out of the decoder; of those that make one. Decodes no further than them.
+    fn order_without_times(path: &std::path::Path, stream: usize, options: &InputOptions) -> crate::Result<Vec<i64>> {
+        let mut input = crate::input::open_with_options(path, options, &Default::default(), &[("fflags", "nofillin")])?;
+        let mut decoder =
+            crate::video::open_decoder(&input, stream, None, 4, crate::ThreadKind::Frame, 0, true, false)?;
+        let (mut order, mut ended) = (Vec::new(), false);
+        loop {
+            let mut frame = ff::frame::Video::empty();
+            match decoder.receive_frame(&mut frame) {
+                Ok(()) if frame.pts().is_some() => return Ok(order),
+                Ok(()) => order.push(ffi::frame_tag(&frame) as i64),
+                Err(ff::Error::Eof) => return Ok(order),
+                Err(ff::Error::Other { errno }) if errno == ff::ffi::EAGAIN && ended => return Ok(order),
+                Err(ff::Error::Other { errno }) if errno == ff::ffi::EAGAIN => {
+                    input.arm();
+                    let mut packet = ff::Packet::empty();
+                    match packet.read(&mut input) {
+                        Ok(()) if packet.stream() == stream => {
+                            let pos = packet.position() as u64;
+                            ffi::set_packet_tag(&mut packet, pos);
+                            let _ = decoder.send_packet(&packet);
+                        }
+                        Ok(()) | Err(ff::Error::InvalidData) => {}
+                        Err(ff::Error::Eof) => {
+                            let _ = decoder.send_eof();
+                            ended = true;
+                        }
+                        Err(e) => return Err(crate::input::map_err(e)),
+                    }
+                }
+                // (A damaged picture is not shown.)
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// The time a packet at `pos` has here, if the file gives it none ([`FrameIndex::early`]).
+    pub(crate) fn early_time(&self, pos: i64) -> Option<i64> {
+        self.early.binary_search_by_key(&pos, |e| e.0).ok().map(|i| self.early[i].1)
+    }
+
+    /// Gives a packet just read that time.
+    pub(crate) fn time_packet(&self, packet: &mut ff::Packet) {
+        if let Some(pts) = self.early_time(packet.position() as i64) {
+            packet.set_pts(Some(pts));
+        }
+    }
+
+    /// The times of the pictures a decoder handed out (each the number of its packet, of `packets`,
+    /// and its own time), one per frame and rising, and the frame each packet's picture is, -1 for
+    /// none. Of several pictures at one time the last is the frame. One without a time comes a
+    /// `period` after the one before it. So does one far back (the clock began anew); one that is
+    /// only a little back, as muxers leave it that move single times, comes right after it, and
+    /// those that follow keep their own.
+    fn output_times(pictures: &[(u64, Option<i64>)], packets: usize, period: i64) -> (Vec<i64>, Vec<i32>) {
+        let mut packet_pictures = vec![-1i32; packets];
+        let mut pts: Vec<i64> = Vec::with_capacity(pictures.len());
+        let base = pictures.iter().find_map(|p| p.1).unwrap_or(0);
+        let mut last: Option<(usize, Option<i64>)> = None;
+        for &(tag, own) in pictures {
+            let before = pts.last().copied();
+            let again = own.is_some() && last.is_some_and(|l| l.1 == own);
+            if again {
+                pts.pop();
+                if let Some(slot) = last.and_then(|l| packet_pictures.get_mut(l.0)) {
+                    *slot = -1;
+                }
+            }
+            last = Some((tag as usize, own));
+            if let Some(slot) = packet_pictures.get_mut(tag as usize)
+                && *slot < 0
+            {
+                *slot = pts.len() as i32;
+            }
+            pts.push(match (own, before) {
+                (_, Some(b)) if again => b,
+                (Some(t), Some(b)) if t > b => t,
+                (Some(t), Some(b)) if b.saturating_sub(t) < period => b + 1,
+                (_, Some(b)) => b + period,
+                (own, None) => own.unwrap_or(base),
+            });
+        }
+        (pts, packet_pictures)
     }
 
     /// The index from one decode of the whole stream ([`Numbering::Packets`]): every packet
@@ -455,25 +606,7 @@ impl FrameIndex {
         if pictures.is_empty() {
             return Err(crate::Error::NoVideo);
         }
-        let mut packet_pictures = vec![-1i32; packets.len()];
-        let mut pts = Vec::with_capacity(pictures.len());
-        let mut prev: Option<i64> = None;
-        let base = pictures.iter().find_map(|p| p.1).unwrap_or(0);
-        for (n, &(tag, own)) in pictures.iter().enumerate() {
-            if let Some(slot) = packet_pictures.get_mut(tag as usize)
-                && *slot < 0
-            {
-                *slot = n as i32;
-            }
-            let t = match (own, prev) {
-                (Some(t), Some(p)) if t > p => t,
-                (Some(t), None) => t,
-                (_, Some(p)) => p + period,
-                (None, None) => base,
-            };
-            pts.push(t);
-            prev = Some(t);
-        }
+        let (pts, packet_pictures) = Self::output_times(&pictures, packets.len(), period);
         let mut keyframes: Vec<Keyframe> = packets
             .iter()
             .enumerate()
@@ -486,6 +619,7 @@ impl FrameIndex {
         keyframes.sort_by_key(|k| k.pts);
         Ok(FrameIndex {
             pts,
+            covered: Vec::new(),
             keyframes,
             time_base: tb,
             missing_timestamps: missing,
@@ -496,6 +630,7 @@ impl FrameIndex {
             cached: false,
             packet_dts: packets.iter().map(|p| p.1.unwrap_or(i64::MIN)).collect::<Vec<_>>().into(),
             packet_pictures,
+            early: Vec::new(),
         })
     }
 
@@ -540,9 +675,32 @@ impl FrameIndex {
         }
     }
 
+    /// Whether another picture may follow the one just decoded at the same `pts`, and be the
+    /// frame in its place.
+    pub(crate) fn may_be_covered(&self, pts: i64) -> bool {
+        self.covered.binary_search(&pts).is_ok()
+    }
+
+    /// Which picture of the stream frame `n` is, in presentation order.
+    fn output_of(&self, n: usize) -> usize {
+        let to = self.pts.get(n).map_or(self.covered.len(), |p| self.covered.partition_point(|c| c <= p));
+        n + to
+    }
+
+    /// The frame that picture `output` of the stream is (or that covers it), and whether it is
+    /// that frame. The inverse of `output_of`.
+    pub(crate) fn frame_of_output(&self, output: usize) -> (usize, bool) {
+        let (mut from, mut to) = (output.saturating_sub(self.covered.len()), output);
+        while from < to {
+            let middle = (from + to) / 2;
+            if self.output_of(middle) < output { from = middle + 1 } else { to = middle }
+        }
+        (from, self.output_of(from) == output)
+    }
+
     /// Index (into `keyframes`) of the last keyframe at or before frame `n` in decode order.
     pub fn keyframe_before_number(&self, n: usize) -> Option<usize> {
-        match self.keyframes.binary_search_by_key(&n, |k| k.decode_index) {
+        match self.keyframes.binary_search_by_key(&self.output_of(n), |k| k.decode_index) {
             Ok(i) => Some(i),
             Err(0) => None,
             Err(i) => Some(i - 1),
@@ -555,6 +713,49 @@ impl FrameIndex {
             Ok(i) => Some(i),
             Err(0) => None,
             Err(i) => Some(i - 1),
+        }
+    }
+
+    /// The keyframe whose packet is at `pos` in the file: `next` mostly.
+    pub(crate) fn keyframe_at(&self, pos: i64, next: usize) -> Option<usize> {
+        let is = |k: &Keyframe| k.pos == pos;
+        if self.keyframes.get(next).is_some_and(is) { Some(next) } else { self.keyframes.iter().position(is) }
+    }
+
+    /// The frame a decode must start from to reach frame `n`.
+    pub fn gop_start(&self, n: u64) -> u64 {
+        match self.numbering {
+            // Keyframe timestamps are their pictures' (Packets indexes number by packet, but
+            // keep pictures and keyframes in timestamp order).
+            Numbering::Timestamps | Numbering::Packets => {
+                let Some(&pts) = self.pts.get(n as usize) else { return 0 };
+                self.keyframe_before(pts).map_or(0, |k| self.keyframe_number(k))
+            }
+            Numbering::OutputOrder => self.keyframe_before_number(n as usize).map_or(0, |k| self.keyframe_number(k)),
+        }
+    }
+
+    /// The first frame at or after `n` that a decode can start from.
+    pub fn next_gop_start(&self, n: u64) -> Option<u64> {
+        let k = match self.numbering {
+            Numbering::Timestamps | Numbering::Packets => {
+                let pts = *self.pts.get(n as usize)?;
+                self.keyframes.partition_point(|k| k.pts < pts)
+            }
+            Numbering::OutputOrder => {
+                let output = self.output_of(n as usize);
+                self.keyframes.partition_point(|k| k.decode_index < output)
+            }
+        };
+        (k < self.keyframes.len()).then(|| self.keyframe_number(k)).filter(|&g| g >= n)
+    }
+
+    /// The frame number of keyframe `k` of `keyframes`.
+    fn keyframe_number(&self, k: usize) -> u64 {
+        let key = &self.keyframes[k];
+        match self.numbering {
+            Numbering::OutputOrder => self.frame_of_output(key.decode_index).0 as u64,
+            _ => self.number_of(key.pts).unwrap_or_else(|| self.shown_at(key.pts)) as u64,
         }
     }
 
@@ -613,6 +814,29 @@ mod tests {
         assert!(!timestamps.ordinals.contains_key(&i64::MIN));
     }
 
+    /// Pictures 100 apart. One a little back comes right after the one before it, and those after
+    /// it are neither late nor taken for another at the same time.
+    #[test]
+    fn one_time_out_of_order_moves_no_other() {
+        let times = |own: &[Option<i64>]| {
+            let pictures: Vec<_> = own.iter().enumerate().map(|(k, t)| (k as u64, *t)).collect();
+            FrameIndex::output_times(&pictures, own.len(), 100)
+        };
+        let some = |t: &[i64]| times(&t.iter().map(|t| Some(*t)).collect::<Vec<_>>());
+        assert_eq!(some(&[0, 100, 200]), (vec![0, 100, 200], vec![0, 1, 2]));
+        assert_eq!(some(&[0, 101, 100, 200, 300]), (vec![0, 101, 102, 200, 300], vec![0, 1, 2, 3, 4]));
+        // The next is where the one before it would have been moved to; right after it.
+        assert_eq!(some(&[0, 101, 100, 201, 300]), (vec![0, 101, 102, 201, 300], vec![0, 1, 2, 3, 4]));
+        assert_eq!(some(&[0, 101, 100, 102, 300]), (vec![0, 101, 102, 103, 300], vec![0, 1, 2, 3, 4]));
+        // Two and three at one time, also at one a little back: the last is the frame.
+        assert_eq!(some(&[0, 100, 100, 200, 200, 200, 300]), (vec![0, 100, 200, 300], vec![0, -1, 1, -1, -1, 2, 3]));
+        assert_eq!(some(&[0, 101, 100, 100, 200]), (vec![0, 101, 102, 200], vec![0, 1, -1, 2, 3]));
+        // The clock begins anew; none of its own, at the start and later.
+        assert_eq!(some(&[900, 1000, 0, 100, 1300]).0, vec![900, 1000, 1100, 1200, 1300]);
+        assert_eq!(times(&[None, Some(200), None, Some(400)]).0, vec![200, 201, 301, 400]);
+        assert_eq!(times(&[Some(0), None, None, Some(300)]).0, vec![0, 100, 200, 300]);
+    }
+
     /// A 25 fps grid with every fifth frame dropped (20 shown per second): one second in is
     /// frame 20, not 25 (review: the monitor used the nominal rate); 2.16 s is frame 43.
     #[test]
@@ -620,6 +844,7 @@ mod tests {
         let pts: Vec<i64> = (0..100).filter(|n| n % 5 != 0).map(|n| n * 512).collect();
         let index = FrameIndex {
             pts,
+            covered: Vec::new(),
             keyframes: vec![],
             time_base: Rational::new(1, 12800).unwrap(),
             missing_timestamps: 0,
@@ -630,6 +855,7 @@ mod tests {
             cached: false,
             packet_pictures: Vec::new(),
             packet_dts: Default::default(),
+            early: Vec::new(),
         };
         // Frame k of the index is grid frame g with g % 5 != 0; time 0 is grid frame 1.
         assert_eq!(index.frame_due(0, 0.0, 1.0), 0);

@@ -43,8 +43,17 @@ pub trait ProgramRenderer {
     fn render(&mut self, ctx: &GpuContext, req: &RenderRequest<'_>, view: &mut MonitorView) -> Drawn;
     /// Stops any playback-specific work (decode-ahead) when playback stops.
     fn stop(&mut self) {}
-    /// Pictures dropped during playback.
-    fn dropped(&self) -> u64 {
+    /// Pictures shown and dropped in the playback in progress, or the last one: a frame whose
+    /// turn passed with an older picture still on the monitor is dropped.
+    fn counted(&self) -> (u64, u64) {
+        (0, 0)
+    }
+    /// How much of the picture to draw while playing and while paused.
+    fn set_resolution(&mut self, _playing: crate::resolution::Resolution, _paused: crate::resolution::Resolution) {}
+    /// Where proxies are, and whether to show them (before the first frame is drawn: where).
+    fn set_proxies(&mut self, _view: &std::sync::Arc<crate::proxies::View>, _on: bool) {}
+    /// How many times the picture on the monitor is halved.
+    fn halvings(&self) -> u8 {
         0
     }
     /// A media file changed (relinked): forget anything opened from it.

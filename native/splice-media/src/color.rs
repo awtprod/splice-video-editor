@@ -414,11 +414,70 @@ impl ColorInfo {
         };
         ColorInfo { matrix, range, primaries, transfer, chroma_location, guessed, overridden: Guessed::default() }
     }
+
+    /// The codes [`ColorInfo::from_raw`] reads as this colour (2, unspecified, for a value no
+    /// stream can carry).
+    pub(crate) fn codes(&self) -> RawColor {
+        RawColor {
+            space: match self.matrix {
+                Matrix::Rgb => 0,
+                Matrix::Bt709 => 1,
+                Matrix::Fcc => 4,
+                Matrix::Bt601 => 6,
+                Matrix::Smpte240m => 7,
+                Matrix::YCgCo => 8,
+                Matrix::Bt2020Ncl => 9,
+                Matrix::Bt2020Cl => 10,
+                Matrix::Unsupported(c) => i32::from(c),
+            },
+            range: if self.range == Range::Full { 2 } else { 1 },
+            primaries: match self.primaries {
+                Primaries::Bt709 => 1,
+                Primaries::Bt470m => 4,
+                Primaries::Bt470bg => 5,
+                Primaries::Smpte170m => 6,
+                Primaries::Smpte240m => 7,
+                Primaries::Film => 8,
+                Primaries::Bt2020 => 9,
+                Primaries::Xyz => 10,
+                Primaries::DciP3 => 11,
+                Primaries::DisplayP3 => 12,
+                Primaries::Ebu3213 => 22,
+                _ => 2,
+            },
+            trc: match self.transfer {
+                Transfer::Bt709 => 1,
+                Transfer::Gamma22 => 4,
+                Transfer::Gamma28 => 5,
+                Transfer::Smpte240m => 7,
+                Transfer::Linear => 8,
+                Transfer::Log100 => 9,
+                Transfer::Log316 => 10,
+                Transfer::Srgb => 13,
+                Transfer::Pq => 16,
+                Transfer::Smpte428 => 17,
+                Transfer::Hlg => 18,
+                #[allow(unreachable_patterns)]
+                _ => 2,
+            },
+            chroma_location: 0,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_colour_reads_back_from_its_codes() {
+        for code in 0..24 {
+            let raw = RawColor { space: code, range: 1 + code % 2, primaries: code, trc: code, chroma_location: 0 };
+            let c = ColorInfo::from_raw(raw, false, false, 1080);
+            let back = ColorInfo { guessed: c.guessed, ..ColorInfo::from_raw(c.codes(), false, false, 100) };
+            assert_eq!(back, c, "code {code}");
+        }
+    }
 
     fn untagged() -> RawColor {
         RawColor { space: 2, range: 0, primaries: 2, trc: 2, chroma_location: 0 }

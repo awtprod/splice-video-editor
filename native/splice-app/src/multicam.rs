@@ -477,8 +477,9 @@ impl SpliceApp {
             let base = self.doc.base_dir().map(Path::to_path_buf);
             let mut paths = Vec::new();
             for m in &items {
-                let f =
-                    crate::document::resolve_media(m, base.as_deref()).ok_or(format!("\"{}\" is offline.", m.name))?;
+                let f = crate::document::resolve_media(m, base.as_deref())
+                    .filter(|f| !f.proxy)
+                    .ok_or(format!("\"{}\" is offline.", m.name))?;
                 paths.push((m.name.clone(), f.path));
             }
             Some(sound_offsets(&paths)?)

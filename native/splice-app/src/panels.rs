@@ -55,6 +55,8 @@ impl BinsView {
 pub struct InspectorState {
     /// The clip the buffer holds.
     pub clip: Option<ClipId>,
+    /// That clip as the buffer was filled from it.
+    from: Option<std::sync::Arc<splice_model::schema::Clip>>,
     pub name: String,
     pub opacity: f64,
     pub scale: f64,
@@ -196,6 +198,7 @@ impl SpliceApp {
             for b in &children {
                 let short = b.rsplit('/').next().unwrap_or(b);
                 let r = ui.button(format!("[{short}]")).on_hover_text("Open this bin");
+                self.drop_bin(ui, r.rect, b);
                 if r.clicked() {
                     self.bins.current = Some(b.clone());
                 }
@@ -203,6 +206,15 @@ impl SpliceApp {
                     if ui.button("Move selected media here").clicked() {
                         let ids: Vec<MediaId> = self.bins.selected.iter().cloned().collect();
                         self.pending.push(Command::FileMedia(ids, Some(b.clone())));
+                        ui.close();
+                    }
+                    if ui
+                        .button("Create proxies")
+                        .on_hover_text("Of the video in this bin and those inside it")
+                        .clicked()
+                    {
+                        let ids = self.media_in_bin(b);
+                        self.pending.push(Command::Proxies(crate::proxies::Do::Make(ids)));
                         ui.close();
                     }
                     ui.menu_button("Input colour of its media", |ui| {
@@ -228,9 +240,9 @@ impl SpliceApp {
         if items.is_empty() {
             ui.add_space(20.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new("No media here. Import files or a folder.").color(theme::MUTED));
+                let drop = if self.drops.blind { "" } else { ", or drop them here" };
+                ui.label(RichText::new(format!("No media here. Import files or a folder{drop}.")).color(theme::MUTED));
             });
-            self.media_files.end_frame();
             return;
         }
         if self.prefs.bin_thumbnails {
@@ -238,8 +250,6 @@ impl SpliceApp {
         } else {
             self.bin_list(ui, &items);
         }
-        // The rows shown this frame: the worker looks at them again on its own.
-        self.media_files.end_frame();
     }
 
     /// What a media item's menu acts on: the selection when the item is in it, else the item.
@@ -262,6 +272,15 @@ impl SpliceApp {
         }
         if ui.button("Relink…").clicked() {
             self.open_file_dialog(crate::dialogs::Purpose::Relink(m.id.clone()));
+            ui.close();
+        }
+        if ui.button("Create proxies").on_hover_text("Small copies that play easily (Window > Proxies)").clicked() {
+            let ids = if self.bins.selected.contains(&m.id) {
+                self.bins.selected.iter().cloned().collect()
+            } else {
+                vec![m.id.clone()]
+            };
+            self.pending.push(Command::Proxies(crate::proxies::Do::Make(ids)));
             ui.close();
         }
         ui.menu_button("Move to bin", |ui| {
@@ -376,6 +395,7 @@ impl SpliceApp {
                 let generated = m.native_generator.is_some() || m.adjustment == Some(true);
                 let offline =
                     matches!(resolved, Some(None)) && m.nested_project.is_none() && m.multicam.is_none() && !generated;
+                let made = resolved.as_ref().and_then(|f| f.as_ref()).is_some_and(|f| f.made.is_some());
                 let proxy = resolved.flatten().is_some_and(|f| f.proxy);
                 let selected = self.bins.selected.contains(&m.id);
                 let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
@@ -407,6 +427,9 @@ impl SpliceApp {
                     format!("{} (offline)", m.name)
                 } else if proxy {
                     format!("{} (proxy: original missing)", m.name)
+                } else if made {
+                    // (Said as the monitors' switch is.)
+                    format!("{} ({})", m.name, if self.prefs.use_proxies { "proxy" } else { "has a proxy" })
                 } else {
                     m.name.clone()
                 };
@@ -538,7 +561,8 @@ impl SpliceApp {
     }
 
     fn rename_prompt(&mut self, ui: &mut Ui) {
-        let Some((id, mut name)) = self.bins.renaming.take() else { return };
+        // (A dialog has the keyboard while it is open.)
+        let Some((id, mut name)) = self.bins.renaming.take_if(|_| self.dialog.is_none()) else { return };
         let mut keep = true;
         egui::Window::new("Rename media").collapsible(false).resizable(false).show(ui.ctx(), |ui| {
             let r = ui.text_edit_singleline(&mut name);
@@ -567,6 +591,9 @@ impl SpliceApp {
         let size = fit(avail, aspect);
         let ppp = ui.ctx().pixels_per_point();
         let (w, h) = ((size.x * ppp).round() as u32, (size.y * ppp).round() as u32);
+        // Alone on a screen too: one picture, of the larger size.
+        let full = self.full_screen.size().filter(|f| program && f.0 > w);
+        let (w, h) = full.unwrap_or((w, h));
         if let Some(gpu) = self.gpu.clone() {
             let view = if program { &mut self.program.view } else { &mut self.source.view };
             match view.ensure(&gpu, w, h) {
@@ -651,6 +678,8 @@ impl SpliceApp {
     pub fn source_ui(&mut self, ui: &mut Ui) {
         let title = if self.source.media.is_some() && self.source.proxy {
             format!("{} (proxy: original missing)", self.source.name)
+        } else if self.source.media.is_some() && self.source.made {
+            format!("{} (proxy)", self.source.name)
         } else if self.source.media.is_some() {
             self.source.name.clone()
         } else {
@@ -826,6 +855,9 @@ impl SpliceApp {
             _ => String::new(),
         };
         ui.horizontal(|ui| {
+            self.resolution_ui(ui);
+            self.proxies_switch(ui);
+            self.dropped_ui(ui);
             ui.label(
                 RichText::new(format!(
                     "{} · {} · {:.1} ms",
@@ -846,17 +878,6 @@ impl SpliceApp {
                 ui.label(RichText::new(format!("{first}{more}")).small().color(theme::WARN))
                     .on_hover_text(all.join("\n"));
             }
-            if self.transport.rate != 0.0 && self.transport.dropped > 0 {
-                ui.label(
-                    RichText::new(format!(
-                        "{} of {} frames dropped",
-                        self.transport.dropped,
-                        self.transport.shown + self.transport.dropped
-                    ))
-                    .small()
-                    .color(theme::MUTED),
-                );
-            }
         });
     }
 
@@ -866,16 +887,26 @@ impl SpliceApp {
             return;
         }
         let p = self.doc.project().clone();
-        let Some(id) = self.doc.editor.selected.clone().filter(|i| self.selection.contains(i)) else {
+        // (While one of its fields is typed in it stays with its clip, whatever is selected
+        // meanwhile: files dropped on the timeline that have been read.)
+        let typed_in = self.inspector.clip.clone().filter(|i| self.typing.text && p.clip(i).is_some());
+        let selected = self.doc.editor.selected.clone().filter(|i| self.selection.contains(i));
+        let Some(id) = typed_in.or(selected) else {
             ui.label(RichText::new("Select a clip to see its properties.").color(theme::MUTED));
             return;
         };
         let Some(clip) = p.clip(&id).cloned() else { return };
         let media = p.media_of(&clip).cloned();
-        if self.inspector.clip.as_ref() != Some(&id) {
+        let same = self.inspector.clip.as_ref() == Some(&id);
+        // (Nor does it write back what an undo has taken away: filled again when the clip changes,
+        // but for what is being typed.)
+        let filled = self.inspector.from.as_ref().is_some_and(|f| std::sync::Arc::ptr_eq(f, &clip));
+        if !same || !(filled || self.typing.text) {
             let t = clip.transform.clone();
+            let title = std::mem::take(&mut self.inspector.title);
             self.inspector = InspectorState {
                 clip: Some(id.clone()),
+                from: Some(clip.clone()),
                 name: clip.title.clone().unwrap_or_default(),
                 opacity: clip.opacity.unwrap_or(100.0),
                 scale: t.as_ref().and_then(|t| t.scale).unwrap_or(100.0),
@@ -883,7 +914,7 @@ impl SpliceApp {
                 y: t.as_ref().and_then(|t| t.y).unwrap_or(0.0),
                 rotation: t.as_ref().and_then(|t| t.rotation).unwrap_or(0.0),
                 speed: clip.speed() * 100.0,
-                title: Default::default(),
+                title: if same { title } else { Default::default() },
             };
         }
         let tc = p.timecode();
