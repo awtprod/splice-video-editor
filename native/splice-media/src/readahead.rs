@@ -21,9 +21,12 @@
 //!
 //! **Damage.** A picture that cannot be decoded has its place in the queue too ([`Decoded::Lost`]):
 //! whoever waits for it hears so as soon as it is known, and the worker does not run on through a
-//! damaged stretch that nobody has come to yet.
+//! damaged stretch that nobody has come to yet. The decoder is not sent back for its neighbours: it
+//! goes on, and what it leaves out on its way to the next picture after an error is lost with the one
+//! that failed. So a damaged group of pictures is decoded once, whichever way it plays, and what
+//! there is of it is handed out.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -189,7 +192,8 @@ struct State {
     finished: bool,
     stats: ReadAheadStats,
     last_error: Option<String>,
-    /// Why the last picture the worker tried for could not be decoded, whoever asked for it.
+    /// Why the file could not be read for the last picture the worker tried for, whoever asked for
+    /// it.
     failing: Option<Error>,
 }
 
@@ -432,8 +436,8 @@ impl ReadAhead {
 
     /// Waits up to `timeout` for frame `due` of `generation`; when it does not come, the newest
     /// frame before it (in play direction) that was not handed out yet, if any. For a player
-    /// that shows a picture late rather than none. One that cannot be decoded counts as any other:
-    /// it is what is due then.
+    /// that shows a picture late rather than none. Only of `due` itself is it said that it cannot be
+    /// decoded: a player that has come past such a one waits for the next picture.
     pub fn wait_due(&self, generation: u64, due: u64, direction: Direction, timeout: Duration) -> Option<Decoded> {
         let deadline = Instant::now() + timeout;
         let mut s = self.lock();
@@ -443,11 +447,7 @@ impl ReadAhead {
             if !s.is_coming(generation, due, direction) || now >= deadline {
                 let newer = take_locked(&mut s, generation, None, Some((due, direction, true))).0;
                 self.shared.wake.notify_all();
-                return newer.or_else(|| {
-                    let f = passed.filter(|_| s.generation == generation)?;
-                    s.last_taken = Some(f.number());
-                    Some(f)
-                });
+                return newer.or_else(|| passed.filter(|_| s.generation == generation));
             }
             // Frames before it fill the queue: only the newest of them can still be shown. (More
             // than one may have to go: its limit may be lower than when they were queued.)
@@ -455,7 +455,10 @@ impl ReadAhead {
                 let Some((g, f)) = s.queue.pop_front() else { break };
                 s.stats.discarded += 1;
                 if g == generation && s.last_taken.is_none_or(|l| behind(l, f.number(), direction)) {
-                    passed = Some(f);
+                    s.last_taken = Some(f.number());
+                    if matches!(f, Decoded::Picture(_)) {
+                        passed = Some(f);
+                    }
                 }
                 self.shared.wake.notify_all();
             }
@@ -463,8 +466,15 @@ impl ReadAhead {
         }
     }
 
-    /// Why the last picture the decoder tried for cannot be decoded: `None` if it could be. Also of
-    /// a request that is over by now, whose answer nobody gets.
+    /// How far the frames of this generation have been taken: the last one handed out or left out,
+    /// also for being lost. `None`: none yet.
+    pub fn reached(&self) -> Option<u64> {
+        self.lock().last_taken
+    }
+
+    /// Why the file could not be read for the last picture the decoder tried for (a disk with bad
+    /// sectors, or one that does not answer): `None` if it could be, also if the picture is damaged.
+    /// Also of a request that is over by now, whose answer nobody gets.
     pub fn failing(&self) -> Option<Error> {
         self.lock().failing.clone()
     }
@@ -495,7 +505,7 @@ fn behind(a: u64, b: u64, direction: Direction) -> bool {
     }
 }
 
-/// `due`: the frame due, the direction, and whether one that cannot be decoded is handed out.
+/// `due`: the frame due, the direction, and whether it is said when that one cannot be decoded.
 fn take_locked(
     s: &mut State,
     generation: u64,
@@ -547,16 +557,14 @@ fn take_locked(
             s.stats.discarded += 1;
             continue;
         }
-        if !lost && matches!(f, Decoded::Lost(..)) {
+        s.last_taken = Some(n);
+        if matches!(f, Decoded::Lost(..)) && !(lost && n == due) {
             continue;
         }
         if picked.is_some() {
             skipped += 1;
         }
         picked = Some(f);
-    }
-    if let Some(f) = &picked {
-        s.last_taken = Some(f.number());
     }
     (picked, skipped)
 }
@@ -566,10 +574,13 @@ struct Worker<D: Decoder> {
     source: SourceId,
     cache: Arc<FrameCache>,
     index: Arc<FrameIndex>,
-    /// The frame the decoder will output next, if known.
+    /// The frame the decoder will output next, or one after it if that is damaged. `None`: it has to
+    /// be sent somewhere first.
     next: Option<u64>,
-    /// The last frame that failed on the way, and where the decoder was then.
+    /// The last error on the way, and about where.
     failed: Option<(u64, Error)>,
+    /// The frames that are known not to come: the first of each run, the one after it, and why.
+    lost: BTreeMap<u64, (u64, Error)>,
     shared: Arc<Shared>,
 }
 
@@ -587,9 +598,34 @@ impl<D: Decoder> Worker<D> {
         }
     }
 
-    /// The next frame in decode order, cached. `None` at the end or on a fatal error.
+    /// Why frame `n` cannot be decoded, if that is known.
+    fn is_lost(&self, n: u64) -> Option<Error> {
+        self.lost.range(..=n).next_back().filter(|(_, (to, _))| n < *to).map(|(_, (_, e))| e.clone())
+    }
+
+    /// The decoder gave nothing for frames `from..to`. They are lost if it said why: an error at
+    /// about where they begin, or before them. (A hardware decoder may be to blame itself.)
+    fn left_out(&mut self, from: u64, to: u64) {
+        let known = self.failed.as_ref().filter(|(at, _)| at + REORDER >= from);
+        let Some((_, e)) = known.filter(|_| from < to && self.dec.hw_status().active.is_none()) else { return };
+        match self.lost.range_mut(..=from).next_back().filter(|(_, (end, _))| *end >= from) {
+            Some((_, (end, _))) => *end = to.max(*end),
+            None => _ = self.lost.insert(from, (to, e.clone())),
+        }
+    }
+
+    /// The decoder has met so many errors in a row that it says no more, at frame `n` or on the way
+    /// to it from its keyframe. It would for all the rest of that group of pictures, and nothing it
+    /// makes of what follows can be trusted before the next.
+    fn gave_up(&mut self, n: u64, in_a_row: bool) {
+        let group = self.index.next_gop_start(n + 1).unwrap_or(u64::MAX);
+        self.left_out(n, if in_a_row { group.max(n + REORDER) } else { group });
+        self.next = None;
+    }
+
+    /// The next frame in decode order. `None` at the end or on a fatal error.
     fn decode_next(&mut self) -> Option<VideoFrame> {
-        let at = self.next;
+        let next = self.next?;
         loop {
             let t = Instant::now();
             match self.dec.next_frame() {
@@ -599,21 +635,27 @@ impl<D: Decoder> Worker<D> {
                         s.decoded += 1;
                         s.decode_ms += ms
                     });
+                    self.left_out(next, f.frame_number);
                     self.next = Some(f.frame_number + 1);
                     return Some(f);
                 }
                 Ok(None) => {
+                    self.left_out(next, u64::MAX);
                     self.next = None;
                     return None;
                 }
-                Err(e) if !e.is_fatal() => {
-                    self.error(&e);
-                    self.next = None;
-                    self.failed = at.map(|at| (at, e));
-                }
                 Err(e) => {
                     self.error(&e);
+                    if !e.is_fatal() {
+                        // (Each error is at least one packet further on.)
+                        let at = self.failed.as_ref().map_or(next, |(at, _)| next.max(at + 1));
+                        self.failed = Some((at, e));
+                        continue;
+                    }
                     self.next = None;
+                    if matches!(e, Error::TooManyErrors(_)) {
+                        self.gave_up(next, true);
+                    }
                     return None;
                 }
             }
@@ -624,32 +666,27 @@ impl<D: Decoder> Worker<D> {
         let t = Instant::now();
         self.failed = None;
         self.stat(|s| s.seeks += 1);
-        match self.dec.seek_frame(n) {
-            Ok(f) => {
-                let ms = t.elapsed().as_secs_f64() * 1e3;
-                self.stat(|s| {
-                    s.decoded += 1 + self.dec.last_seek.frames_decoded.saturating_sub(1) as u64;
-                    s.decode_ms += ms
-                });
-                self.next = Some(n + 1);
-                Ok(f)
-            }
-            Err(e) => {
-                self.error(&e);
-                self.next = None;
-                Err(e)
+        let got = self.dec.seek_frame(n);
+        let (ms, decoded) = (t.elapsed().as_secs_f64() * 1e3, self.dec.last_seek.frames_decoded.max(1));
+        self.stat(|s| {
+            s.decoded += decoded as u64;
+            s.decode_ms += ms
+        });
+        self.next = got.is_ok().then_some(n + 1);
+        if let Err(e) = &got {
+            self.error(e);
+            self.failed = Some((n + u64::from(self.dec.last_seek.errors), e.clone()));
+            match e {
+                // The decoder goes on after it.
+                Error::SeekFailed(_) => {
+                    self.left_out(n, n + 1);
+                    self.next = Some(n);
+                }
+                e if !e.is_fatal() => self.gave_up(n, self.dec.info().intra_only),
+                _ => {}
             }
         }
-    }
-
-    /// Frame `n` after decoding past it without finding it: lost, if the decoder said that one
-    /// failed about there (pictures come out a little later than their data goes in). Else a seek
-    /// tells.
-    fn missed(&mut self, n: u64) -> Result<VideoFrame> {
-        match self.failed.take() {
-            Some((at, e)) if at.abs_diff(n) <= REORDER && self.dec.hw_status().active.is_none() => Err(e),
-            _ => self.seek(n),
-        }
+        got
     }
 
     /// Frame `n`, taken from the cache or decoded, with the frames on the way to it cached, or why
@@ -669,61 +706,55 @@ impl<D: Decoder> Worker<D> {
             self.stat(|s| s.from_cache += 1);
             return Some(Ok(f));
         }
+        if let Some(e) = self.is_lost(n) {
+            return Some(Err(e));
+        }
         let start = self.index.gop_start(n);
         // Decoding on from where the decoder is beats seeking when the target's GOP starts at
         // or before the decoder's position (a seek would decode at least as much).
         let sequential = self.next.is_some_and(|next| next <= n && start <= next);
-        if direction == Direction::Forward && sequential {
-            while let Some(f) = self.decode_next() {
-                if f.frame_number == n {
-                    return Some(Ok(f));
-                }
+        let mut got = None;
+        if direction == Direction::Reverse {
+            // Decode forward from a keyframe at least REVERSE_CHUNK frames back, caching
+            // every frame; the frames before n are then served from the cache as reverse play
+            // reaches them. For long GOPs that is the GOP; for intra-only media it turns one seek
+            // per frame into one per chunk.
+            let start = self.index.gop_start(n.saturating_sub(room().clamp(1, REVERSE_CHUNK) - 1)).min(start);
+            if start == n {
+                return Some(self.seek(n));
+            }
+            got = self.seek(start).ok();
+        } else if !sequential {
+            return Some(self.seek(n));
+        }
+        loop {
+            let Some(f) = got.take().or_else(|| self.decode_next()) else { break };
+            if f.frame_number == n {
+                return Some(Ok(f));
+            }
+            if direction == Direction::Forward || f.frame_number > n || n - f.frame_number <= room() {
                 self.cache.insert(self.source, &f);
-                if f.frame_number > n {
-                    break;
-                }
-                if cancelled() {
-                    return None;
-                }
             }
-            return Some(self.missed(n));
-        }
-        // Reverse: decode forward from a keyframe at least REVERSE_CHUNK frames back, caching
-        // every frame; the frames before n are then served from the cache as reverse play
-        // reaches them. For long GOPs that is the GOP; for intra-only media it turns one seek
-        // per frame into one per chunk.
-        let start = if direction == Direction::Reverse {
-            self.index.gop_start(n.saturating_sub(room().clamp(1, REVERSE_CHUNK) - 1)).min(start)
-        } else {
-            start
-        };
-        if direction == Direction::Reverse && start < n {
-            let mut got = self.seek(start).ok();
-            while let Some(f) = got {
-                if f.frame_number == n {
-                    return Some(Ok(f));
-                }
-                if f.frame_number > n || n - f.frame_number <= room() {
-                    self.cache.insert(self.source, &f);
-                }
-                if f.frame_number > n {
-                    break;
-                }
-                if cancelled() {
-                    return None;
-                }
-                got = self.decode_next();
+            if f.frame_number > n {
+                break;
             }
-            return Some(self.missed(n));
+            if cancelled() {
+                return None;
+            }
         }
-        Some(self.seek(n))
+        // Not among them: it is damaged, if the decoder said so, else a seek tells.
+        Some(match self.is_lost(n) {
+            Some(e) => Err(e),
+            None => self.seek(n),
+        })
     }
 }
 
 fn run<D: Decoder>(dec: D, source: SourceId, cache: Arc<FrameCache>, shared: Arc<Shared>) {
     let index = dec.index().clone();
     let count = index.len() as u64;
-    let mut w = Worker { dec, source, cache, index, next: None, failed: None, shared: shared.clone() };
+    let mut w =
+        Worker { dec, source, cache, index, next: None, failed: None, lost: BTreeMap::new(), shared: shared.clone() };
     // The last chunk start prefetched for, so a prefetch is not repeated.
     let mut prefetched: Option<(u64, u64)> = None;
     loop {
@@ -769,7 +800,7 @@ fn run<D: Decoder>(dec: D, source: SourceId, cache: Arc<FrameCache>, shared: Arc
         let made = w.produce(n, direction, &room, &cancelled);
         let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(made) = &made {
-            s.failing = made.as_ref().err().cloned();
+            s.failing = made.as_ref().err().filter(|e| e.is_reading()).cloned();
         }
         // A newer request arrived while decoding, or the end of the queue was given back: from
         // there again.
