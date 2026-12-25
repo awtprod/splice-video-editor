@@ -403,6 +403,35 @@ fn the_eyedropper_sees_what_the_ranges_are_compared_with() {
     assert_eq!(depth(&h), edits);
 }
 
+/// A colour is picked from the picture the ranges are compared with: before the clip's blur and
+/// grain, and before another correction's mosaic.
+#[test]
+fn the_eyedropper_sees_through_a_blur_and_a_mosaic() {
+    let _serial = serial();
+    let Some((mut h, clip, _)) = opened("sec-finish") else { return };
+    click(&mut h, "+ Correction");
+    click(&mut h, "Pick colour");
+    pick(&mut h, RED);
+    let plain = list(&h, &clip)[0].qualifier.clone().expect("ranges");
+    let c: ClipColor = serde_json::from_value(serde_json::json!({
+        "secondaries": [{"id": 1, "name": "First"}, {"id": 2, "name": "Second", "correction": {"mosaic": 25.0}}]
+    }))
+    .unwrap();
+    h.state_mut().run(Command::SetColour(clip.clone(), Some(Box::new(c)))).unwrap();
+    let fx = splice_app::effects::ClipFx {
+        effects: None,
+        finish: serde_json::from_value(serde_json::json!({"blur": {"amount": 25.0}, "grain": {"amount": 100.0}}))
+            .unwrap(),
+        keyframes: None,
+    };
+    h.state_mut().run(Command::SetFx(clip.clone(), Box::new(fx))).unwrap();
+    settle(&mut h);
+    click(&mut h, "First");
+    click(&mut h, "Pick colour");
+    pick(&mut h, RED);
+    assert_eq!(list(&h, &clip)[0].qualifier.clone(), Some(plain));
+}
+
 #[test]
 fn an_adjustment_s_eyedropper_sees_the_picture_below() {
     let _serial = serial();

@@ -433,3 +433,27 @@ pub fn waveform(path: &Path) -> Option<Vec<f32>> {
     }
     Some(peaks)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_covered_thumbnail_has_no_detail_and_keeps_its_light() {
+        // Upright lines, black at the top half's right.
+        let (width, height) = (96u32, 54u32);
+        let code = |x: u32, y: u32| if y < 27 && x >= 48 || x % 2 == 0 { 0 } else { 200 };
+        let rgba = (0..height).flat_map(|y| (0..width).flat_map(move |x| [code(x, y), 10, 20, 255])).collect();
+        let mut t = crate::probe::Thumb { width, height, rgba };
+        cover(&mut t);
+        let at = |x: u32, y: u32| t.rgba[((y * width + x) * 4) as usize];
+        assert!((0..18).all(|x| at(x, 5) == at(0, 0)), "one square");
+        assert_eq!((at(0, 0), at(95, 0), at(95, 53)), (100, 0, 100));
+        let mut seen: Vec<u8> =
+            (0..height).flat_map(|y| (0..width).map(move |x| (x, y))).map(|(x, y)| at(x, y)).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        assert!(seen.len() <= 18, "a few squares: {seen:?}");
+        assert!(t.rgba.chunks(4).all(|c| c[1..] == [10, 20, 255]));
+    }
+}

@@ -16,6 +16,7 @@ use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use splice_app::app::{SpliceApp, Tab};
 use splice_app::clipboard::ClipEdit;
 use splice_app::commands::{Command, SelectMode};
+use splice_app::dialogs::Dialog;
 use splice_app::export::{ExportSettings, Mixdown, Span};
 use splice_app::keymap::Action;
 use splice_app::program::Drawn;
@@ -354,6 +355,18 @@ fn what_is_hidden_stays_hidden_everywhere_it_is_shown() {
     assert!(monitor(&h) == hidden, "still hidden, without the exposure");
     let file = exported(&mut h, &dir, "hidden");
     assert!(spread(&file, LINES, TALL) < limit, "{}", spread(&file, LINES, TALL));
+    // Handed to another program, which shows what is under it: said before anything else.
+    let mut out = splice_app::timeline_io::TimelineExport::new("handed over", &dir);
+    out.formats = vec!["fcpxml".into()];
+    h.state_mut().run(Command::ExportTimeline(Box::new(out))).unwrap();
+    step_until(&mut h, "the timeline's export", |a| a.dialog.is_some());
+    let Some(Dialog::Notes(_, lines)) = &h.state().dialog else { panic!("no report") };
+    assert!(lines[0].starts_with("WARNING: hidden parts of the picture will be visible"), "{lines:#?}");
+    assert!(lines[1].starts_with("Wrote 1 file"), "{lines:#?}");
+    (0..3).for_each(|_| h.step());
+    shoot(&mut h, "finish-06-report");
+    h.state_mut().dialog = None;
+    settle(&mut h);
     reach(&mut h, "Reset what Correction 1 hides");
     assert!(monitor(&h) == plain, "the window alone changes nothing");
     undo(&mut h);
