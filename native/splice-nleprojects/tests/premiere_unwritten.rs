@@ -521,6 +521,8 @@ fn a_new_premiere_project_refuses_what_it_would_drop_too() {
     save(&new(json!({}))).expect("a plain title is written");
     refused(&new(json!({"effects": {"blend": "multiply"}})), "“Hello” (V2 at 00:00:00:13): Its picture effects cannot");
     refused(&new(json!({"colorLabel": "blue"})), ": Its colour label cannot");
+    let secondary = json!([{"id": 1, "name": "Skin", "correction": {"exposure": 1}}]);
+    refused(&new(json!({"color": {"secondaries": secondary}})), "Secondary corrections");
     // A look Premiere's title has no place for here is named; what is off or as it always is, is
     // nothing to lose.
     let style = json!({"box": true, "boxRadius": 2, "letterSpacing": 10, "fontWeight": 700, "strokeWidth": 2});

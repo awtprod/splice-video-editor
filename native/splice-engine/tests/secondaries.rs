@@ -7,7 +7,7 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use splice_engine::plan::Strictness;
+use splice_engine::plan::{Strictness, plan_frame};
 use splice_engine::{Engine, EngineOptions};
 use splice_model::{ClipId, Project};
 use splice_render::{Gpu, SignalCurve};
@@ -244,12 +244,20 @@ fn every_place_draws_the_same_picture() {
         middles(&gpu, &tex)
     };
     close("half size", &small, &want, 1.0);
+    assert!(plan_frame(&p, 24, Strictness::Monitor).unwrap().notices.is_empty());
     // An adjustment clip with the same colour, over the picture.
     let adj = json!({"id": "adj", "name": "adj", "src": "", "type": "video", "duration": 10, "adjustment": true,
                      "nativeGenerator": 1414680150});
     let top = with(clip(moving()), json!({"id": "top", "mediaId": "adj", "track": 2}));
     let adjusted = project(&sequence(json!([media(&path), adj]), json!([clip(json!({})), top])));
     close("an adjustment clip", &monitor(&mut e, &gpu, &adjusted, 24), &want, 1.0);
+    // In a frame of another shape (bars left and right) the window is where the picture is.
+    let mut wide = |p: &Project| {
+        let (tex, ..) = e.render_frame(&gpu, p, 24, 4 * p.width, p.height, Strictness::Monitor).unwrap();
+        let (w, h, px) = splice_render::read_texture(&gpu, &tex).unwrap();
+        (0..w).map(|x| ((h / 2 * w + x) * 4) as usize).map(|i| [px[i], px[i + 1], px[i + 2]]).collect::<Vec<_>>()
+    };
+    close("bars at the sides", &wide(&adjusted), &wide(&p), 1.0);
     // The export's file (lossless).
     let out = dir.join("out.mkv");
     let codec = splice_media::encode::VideoCodec::parse("ffv1_444").unwrap();
@@ -311,7 +319,7 @@ fn a_titles_window_is_of_the_frame() {
     let mut e = Engine::new(&gpu, EngineOptions::default());
     let title = |more: Value| {
         let t = json!({"id": "t", "mediaId": null, "type": "title", "track": 1, "start": 0, "duration": 1, "in": 0,
-                       "title": "HHHHHHHH", "titleStyle": {"fontSize": 12, "color": "#808080", "x": 50, "y": 50}});
+                       "title": "HHHHHHHH", "titleStyle": {"fontSize": 12, "color": "#808080", "x": 57, "y": 50}});
         project(&json!({"name": "t", "width": 320, "height": 180, "fps": 24, "media": [], "clips": [with(t, more)]}))
     };
     let half = json!({"shape": "rectangle", "x": 25, "y": 50, "width": 50, "height": 100});
@@ -408,4 +416,8 @@ fn an_hdr_master_corrects_hdr_sources_over_white_and_refuses_sdr_clips() {
     let message = refused(secondaries(list)).expect("refused");
     assert!(message.contains("Color grading of SDR clips in an HDR master is not supported"), "{message}");
     assert_eq!(refused(secondaries(json!([{"id": 1, "enabled": false, "correction": {"exposure": 1}}]))), None);
+    // Its keyframes alone are a correction too.
+    let keyed = json!({"secondary.1.exposure": [{"time": 0, "value": 1}, {"time": 1, "value": 1}]});
+    let keyed = with(secondaries(json!([{"id": 1}])), json!({"keyframes": keyed}));
+    assert!(refused(keyed).is_some());
 }

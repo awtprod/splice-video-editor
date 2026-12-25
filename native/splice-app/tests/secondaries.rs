@@ -18,7 +18,7 @@ use splice_app::export::{ExportSettings, Mixdown, Span};
 use splice_app::keymap::Action;
 use splice_app::program::Drawn;
 use splice_model::edit::ops::PlaceMode;
-use splice_model::schema::{Clip, ClipColor, ClipKind};
+use splice_model::schema::{Clip, ClipColor, ClipKind, Grade};
 use splice_model::secondary::{self, Secondary};
 use splice_model::{ClipId, FrameRate, Time};
 use splice_testmedia as tm;
@@ -340,6 +340,21 @@ fn the_eyedropper_sees_what_the_ranges_are_compared_with() {
     near(middle(&hue), want.hue.unwrap() * 360.0, 2.0);
     near(sat.high - 20.0, want.saturation * 100.0, 2.0);
     near(luma.high - 25.0, want.luma * 100.0, 2.0);
+    // The same while the grade is bypassed (the ranges are of the graded picture), and with the
+    // before/after split on (which waits: the second picture is the eyedropper's).
+    let mut c = clip_of(&h, &clip).color.unwrap();
+    c.secondaries.as_mut().unwrap()[1].qualifier = None;
+    c.grade = Some(Grade { bypass: Some(true), ..Default::default() });
+    h.state_mut().run(Command::SetColour(clip.clone(), Some(Box::new(c)))).unwrap();
+    h.state_mut().colour.split = Some(0.5);
+    settle(&mut h);
+    assert!(h.state().program.aux_before.is_some(), "the split shows");
+    click(&mut h, "Pick colour");
+    settle(&mut h);
+    assert!(h.state().program.aux_before.is_none(), "the split waits");
+    pick(&mut h, BLUE);
+    let again = list(&h, &clip)[1].qualifier.clone().expect("ranges");
+    assert_eq!((again.hue, again.saturation, again.luma), (Some(hue), Some(sat), Some(luma)));
     // Off the clip's picture there is nothing to pick.
     h.state_mut().run(Command::Seek(rate().frames(200))).unwrap();
     click(&mut h, "Pick colour");
@@ -427,6 +442,12 @@ fn a_window_is_drawn_dragged_keyframed_and_exported() {
     assert!((field(&h, &clip, "window.width") - 20.0).abs() < 1.0, "{}", field(&h, &clip, "window.width"));
     assert!((field(&h, &clip, "window.height") - 80.0).abs() < 1.0);
     assert!(clip_of(&h, &clip).effects.is_none(), "the clip's own masks are untouched");
+    // Another shape stays where the old one was, as large.
+    choose_window(&mut h, "Ellipse");
+    let w = list(&h, &clip)[0].window.clone().unwrap();
+    let round = |v: Option<f64>| v.unwrap_or(50.0).round();
+    assert_eq!((w.shape.as_str(), round(w.x), round(w.width), round(w.height)), ("ellipse", 25.0, 20.0, 80.0));
+    choose_window(&mut h, "Rectangle");
     // Animated: the handle at a later frame sets a key there and leaves the first.
     click(&mut h, "Animate centre x");
     h.state_mut().run(Command::Seek(rate().frames(24))).unwrap();

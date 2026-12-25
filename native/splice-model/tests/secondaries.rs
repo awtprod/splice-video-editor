@@ -178,6 +178,12 @@ fn a_ninth_is_refused_and_ids_are_given_again() {
         secondary::remove(&mut c, i);
     }
     assert_eq!(c, bare(), "nothing is left behind");
+    // Keyframes of an id nothing has (a damaged file) do not animate the correction that gets it.
+    let mut stray = clip(&open(keyed()).unwrap());
+    stray.color = None;
+    assert!(stray.keyframes.is_some());
+    while secondary::add(&mut stray, Secondary::default()).unwrap() != 3 {}
+    assert!(stray.keyframes.iter().flatten().all(|(n, _)| !n.starts_with("secondary.3.")), "{:?}", stray.keyframes);
 }
 
 #[test]
