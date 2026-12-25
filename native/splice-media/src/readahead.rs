@@ -74,6 +74,7 @@ pub struct ReadAheadStats {
 
 /// A decoded picture, or the number of one that cannot be decoded and why.
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)] // Nearly all are pictures, and few are kept.
 pub enum Decoded {
     Picture(VideoFrame),
     Lost(u64, Error),
