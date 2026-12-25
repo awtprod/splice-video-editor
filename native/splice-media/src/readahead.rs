@@ -5,7 +5,8 @@
 //!   keyframe, as in fast shuttle on intra-only media).
 //! * **Reverse** decodes a GOP at a time: from the keyframe at or before the wanted frame up to
 //!   it, caching every frame on the way, then hands frames out backwards from the cache. Each
-//!   GOP is decoded once (if the cache holds a GOP), not once per frame.
+//!   GOP is decoded once (if the cache holds a GOP), not once per frame; with less room it is
+//!   decoded again for each part of it that fits.
 //! * **Shuttle** (J/K/L at 2×, 4×, 8×) plays every `step`th frame in either direction.
 //!
 //! **Never out of order, never stale.** Every request (play, seek, pause) starts a new
@@ -13,6 +14,10 @@
 //! generation it asks for, at the number it asks for ([`ReadAhead::take`]) or the newest due one
 //! in play direction ([`ReadAhead::take_due`]). Frames a newer request made obsolete are
 //! discarded, and a frame behind one already handed out is never handed out.
+//!
+//! **One place.** A picture waits in the queue or is in the cache, not in both: the cache gets it
+//! when it is handed out (so the last ones shown are there for a step back) or not waited for any
+//! more.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
@@ -60,11 +65,12 @@ pub struct ReadAheadStats {
 }
 
 /// The frames waiting to be taken, each with its generation. Their bytes count against the
-/// cache's budget.
+/// cache's budget, and the cache gets them when they leave.
 struct Queue {
     frames: VecDeque<(u64, VideoFrame)>,
     bytes: usize,
     cache: Arc<FrameCache>,
+    source: SourceId,
 }
 
 impl Queue {
@@ -75,26 +81,29 @@ impl Queue {
         self.frames.push_back((generation, f));
     }
 
-    fn gone(&mut self, f: Option<(u64, VideoFrame)>) -> Option<(u64, VideoFrame)> {
-        let bytes = f.as_ref().map_or(0, |(_, f)| f.byte_size());
-        self.bytes -= bytes;
-        self.cache.let_go(bytes);
-        f
+    fn gone(&mut self, f: &VideoFrame) {
+        self.bytes -= f.byte_size();
+        self.cache.let_go(f.byte_size());
     }
 
+    /// The first frame, handed out or passed over.
     fn pop_front(&mut self) -> Option<(u64, VideoFrame)> {
-        let f = self.frames.pop_front();
-        self.gone(f)
+        let (g, f) = self.frames.pop_front()?;
+        self.gone(&f);
+        self.cache.insert(self.source, &f);
+        Some((g, f))
     }
 
+    /// The last frame, given back.
     fn pop_back(&mut self) -> Option<(u64, VideoFrame)> {
-        let f = self.frames.pop_back();
-        self.gone(f)
+        let (g, f) = self.frames.pop_back()?;
+        self.gone(&f);
+        self.cache.insert(self.source, &f);
+        Some((g, f))
     }
 
     fn clear(&mut self) {
-        self.cache.let_go(std::mem::take(&mut self.bytes));
-        self.frames.clear();
+        while self.pop_back().is_some() {}
     }
 
     fn len(&self) -> usize {
@@ -135,6 +144,9 @@ struct State {
     last_taken: Option<u64>,
     /// The play direction of this generation (kept after the request finishes).
     direction: Direction,
+    /// What this generation was asked to play: gone on with when frames of it are given back
+    /// after the last was made.
+    asked: Request,
     depth: usize,
     stop: bool,
     /// The worker has returned.
@@ -144,6 +156,20 @@ struct State {
 }
 
 impl State {
+    fn is_coming(&self, generation: u64, due: u64, direction: Direction) -> bool {
+        let there = |(g, f): &(u64, VideoFrame)| *g == generation && !behind(f.frame_number, due, direction);
+        let over = self.generation != generation || self.request == Request::Idle || self.finished;
+        !over && !self.queue.iter().any(there)
+    }
+
+    /// How many more pictures the cache has room for on this worker's part: the pictures of a pass
+    /// backwards that it can keep until they are shown.
+    fn room(&self) -> u64 {
+        let (free, half) = (self.queue.cache.free(), self.queue.cache.budget() / 2);
+        let part = if self.limit < half { free / half * self.limit + free % half * self.limit / half } else { free };
+        (part / self.frame_bytes.max(1)) as u64
+    }
+
     /// Whether the worker rests: it has queued all it may. One frame it always may.
     fn full(&self) -> bool {
         self.queue.len() >= self.depth
@@ -207,12 +233,13 @@ impl ReadAhead {
                 generation: 0,
                 request: Request::Idle,
                 cursor: 0,
-                queue: Queue { frames: VecDeque::new(), bytes: 0, cache: cache.clone() },
+                queue: Queue { frames: VecDeque::new(), bytes: 0, cache: cache.clone(), source },
                 limit: usize::MAX,
                 frame_bytes: 0,
                 trims: 0,
                 last_taken: None,
                 direction: Direction::Forward,
+                asked: Request::Idle,
                 depth: depth.max(1),
                 stop: false,
                 finished: false,
@@ -265,7 +292,7 @@ impl ReadAhead {
         s.generation += 1;
         s.stats.discarded += s.queue.len() as u64;
         s.queue.clear();
-        s.request = request;
+        (s.request, s.asked) = (request, request);
         s.direction = match request {
             Request::Play { direction, .. } => direction,
             _ => Direction::Forward,
@@ -309,10 +336,10 @@ impl ReadAhead {
         let mut s = self.lock();
         let more = bytes > s.limit;
         s.limit = bytes;
-        if trim && matches!(s.request, Request::Play { .. }) {
+        if trim && matches!(s.asked, Request::Play { .. }) {
             while s.queue.len() > 1 && s.queue.bytes > bytes {
                 let Some((_, f)) = s.queue.pop_back() else { break };
-                s.cursor = f.frame_number;
+                (s.cursor, s.request) = (f.frame_number, s.asked);
                 s.trims += 1;
             }
         }
@@ -370,24 +397,37 @@ impl ReadAhead {
     pub fn wait_due(&self, generation: u64, due: u64, direction: Direction, timeout: Duration) -> Option<VideoFrame> {
         let deadline = Instant::now() + timeout;
         let mut s = self.lock();
+        let mut passed: Option<VideoFrame> = None;
         loop {
-            // Whether `due` is there, or never will be: nothing more is coming for it.
-            let there = s.queue.iter().any(|(g, f)| *g == generation && !behind(f.frame_number, due, direction));
-            let over = s.generation != generation || s.request == Request::Idle || s.finished;
             let now = Instant::now();
-            if there || over || now >= deadline {
-                let r = take_locked(&mut s, generation, None, Some((due, direction))).0;
+            if !s.is_coming(generation, due, direction) || now >= deadline {
+                let newer = take_locked(&mut s, generation, None, Some((due, direction))).0;
                 self.shared.wake.notify_all();
-                return r;
+                return newer.or_else(|| {
+                    let f = passed.filter(|_| s.generation == generation)?;
+                    s.last_taken = Some(f.frame_number);
+                    Some(f)
+                });
             }
-            // Frames before it fill the queue: only the newest of them can still be shown.
-            if s.full() {
-                s.queue.pop_front();
+            // Frames before it fill the queue: only the newest of them can still be shown. (More
+            // than one may have to go: its limit may be lower than when they were queued.)
+            while s.full() {
+                let Some((g, f)) = s.queue.pop_front() else { break };
                 s.stats.discarded += 1;
+                if g == generation && s.last_taken.is_none_or(|l| behind(l, f.frame_number, direction)) {
+                    passed = Some(f);
+                }
                 self.shared.wake.notify_all();
             }
             s = self.shared.ready.wait_timeout(s, deadline - now).map(|r| r.0).unwrap_or_else(|e| e.into_inner().0);
         }
+    }
+
+    /// Whether frame `due` of `generation` may still come: neither it nor one after it is there
+    /// yet, and the worker goes on.
+    pub fn is_coming(&self, generation: u64, due: u64) -> bool {
+        let s = self.lock();
+        s.is_coming(generation, due, s.direction)
     }
 
     /// The newest frame of `generation` that is due at frame position `due` (forward: at or
@@ -506,7 +546,6 @@ impl<D: Decoder> Worker<D> {
                         s.decode_ms += ms
                     });
                     self.next = Some(f.frame_number + 1);
-                    self.cache.insert(self.source, &f);
                     return Some(f);
                 }
                 Ok(None) => {
@@ -537,7 +576,6 @@ impl<D: Decoder> Worker<D> {
                     s.decode_ms += ms
                 });
                 self.next = Some(n + 1);
-                self.cache.insert(self.source, &f);
                 Some(f)
             }
             Err(e) => {
@@ -548,10 +586,20 @@ impl<D: Decoder> Worker<D> {
         }
     }
 
-    /// Frame `n`, from the cache or decoded; `cancelled` is checked between frames of a long
-    /// decode so a newer request is not kept waiting.
-    fn produce(&mut self, n: u64, direction: Direction, cancelled: &dyn Fn() -> bool) -> Option<VideoFrame> {
-        if let Some(f) = self.cache.get(self.source, n) {
+    /// Frame `n`, taken from the cache or decoded, with the frames on the way to it cached;
+    /// `cancelled` is checked between frames of a long decode so a newer request is not kept
+    /// waiting.
+    ///
+    /// `room`: how many pictures a pass backwards may keep, asked at each: more than fit would
+    /// only push out the ones to be shown first.
+    fn produce(
+        &mut self,
+        n: u64,
+        direction: Direction,
+        room: &dyn Fn() -> u64,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<VideoFrame> {
+        if let Some(f) = self.cache.take(self.source, n) {
             self.stat(|s| s.from_cache += 1);
             return Some(f);
         }
@@ -561,8 +609,12 @@ impl<D: Decoder> Worker<D> {
         let sequential = self.next.is_some_and(|next| next <= n && start <= next);
         if direction == Direction::Forward && sequential {
             while let Some(f) = self.decode_next() {
-                if f.frame_number >= n || cancelled() {
-                    return (f.frame_number == n).then_some(f);
+                if f.frame_number == n {
+                    return Some(f);
+                }
+                self.cache.insert(self.source, &f);
+                if f.frame_number > n || cancelled() {
+                    return None;
                 }
             }
             return None;
@@ -572,19 +624,26 @@ impl<D: Decoder> Worker<D> {
         // reaches them. For long GOPs that is the GOP; for intra-only media it turns one seek
         // per frame into one per chunk.
         let start = if direction == Direction::Reverse {
-            self.index.gop_start(n.saturating_sub(REVERSE_CHUNK - 1)).min(start)
+            self.index.gop_start(n.saturating_sub(room().clamp(1, REVERSE_CHUNK) - 1)).min(start)
         } else {
             start
         };
         if direction == Direction::Reverse && start < n {
             let mut f = self.seek(start)?;
             while f.frame_number < n {
+                if n - f.frame_number <= room() {
+                    self.cache.insert(self.source, &f);
+                }
                 if cancelled() {
                     return None;
                 }
                 f = self.decode_next()?;
             }
-            return (f.frame_number == n).then_some(f);
+            if f.frame_number == n {
+                return Some(f);
+            }
+            self.cache.insert(self.source, &f);
+            return None;
         }
         self.seek(n)
     }
@@ -604,47 +663,47 @@ fn run<D: Decoder>(dec: D, source: SourceId, cache: Arc<FrameCache>, shared: Arc
                     return;
                 }
                 if s.request != Request::Idle && !s.full() {
-                    break (s.generation, s.trims, s.request, s.cursor, None);
+                    break (s.generation, s.trims, s.request, s.cursor, false);
                 }
-                // Reverse play with a full queue: decode the chunk the queue will need next
-                // into the cache now, instead of when the consumer gets there.
-                // The target is the highest frame not cached yet among the next `depth` the
-                // queue will want: decoding its chunk caches everything from the chunk start up
-                // to it, so no frame in between is left for a second decode.
-                if let Request::Play { direction: Direction::Reverse, step } = s.request {
-                    let wanted = (0..s.depth as u64)
-                        .map(|k| s.cursor.checked_sub(k * step))
-                        .take_while(Option::is_some)
-                        .flatten()
-                        .find(|&m| !w.cache.contains(w.source, m));
-                    if let Some(m) = wanted {
-                        let key = (s.generation, m);
-                        if prefetched != Some(key) {
-                            prefetched = Some(key);
-                            break (s.generation, s.trims, s.request, s.cursor, Some(m));
-                        }
+                // Reverse play with a full queue: decode the chunk it will need next into the
+                // cache now, instead of when the consumer gets there. Not while pictures of the
+                // last chunk are there: the pass keeps as many as there is room for, and would
+                // push those out before they are shown.
+                if matches!(s.request, Request::Play { direction: Direction::Reverse, .. }) {
+                    let key = (s.generation, s.cursor);
+                    if prefetched != Some(key) && !w.cache.contains(w.source, s.cursor) {
+                        prefetched = Some(key);
+                        break (s.generation, s.trims, s.request, s.cursor, true);
                     }
                 }
                 s = shared.wake.wait(s).unwrap_or_else(|e| e.into_inner());
             }
         };
-        if let Some(ahead) = prefetch {
-            let cancelled = || shared.state.lock().map(|s| s.generation != generation || s.stop).unwrap_or(true);
-            let _ = w.produce(ahead, Direction::Reverse, &cancelled);
+        let state = || shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        let cancelled = || {
+            let s = state();
+            s.generation != generation || s.stop
+        };
+        let room = || state().room();
+        if prefetch {
+            if let Some(f) = w.produce(n, Direction::Reverse, &room, &cancelled) {
+                w.cache.insert(w.source, &f);
+            }
             continue;
         }
         let direction = match request {
             Request::Play { direction, .. } => direction,
             _ => Direction::Forward,
         };
-        let cancelled = || shared.state.lock().map(|s| s.generation != generation || s.stop).unwrap_or(true);
-        let frame = w.produce(n, direction, &cancelled);
+        let frame = w.produce(n, direction, &room, &cancelled);
         let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        if s.generation != generation {
-            continue; // a newer request arrived while decoding
-        }
-        if s.trims != trims {
-            continue; // the end of the queue was given back: from there again
+        // A newer request arrived while decoding, or the end of the queue was given back: from
+        // there again.
+        if s.generation != generation || s.trims != trims {
+            if let Some(f) = frame {
+                w.cache.insert(w.source, &f);
+            }
+            continue;
         }
         // Advance, or stop at the end of the clip / after a single frame.
         match s.request {

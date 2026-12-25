@@ -294,28 +294,111 @@ fn near_layers_of_one_file_are_never_early() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Four layers of one file, its keyframes far apart, cut again and again to two frames before
+/// where they were: nothing is decoded while the picture is drawn (it would take a group of
+/// pictures for each), and no picture from before a cut is shown after it.
+#[test]
+fn a_cut_that_goes_back_a_little_is_neither_decoded_while_drawing_nor_shows_what_was_before() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("play-back-cuts");
+    let file = numbered(&dir, "n.mov", &["-c:v", "ffv1", "-g", "48", "-pix_fmt", "yuv444p"], 6.0);
+    let target = Compositor::target(&gpu, 256, 128).unwrap();
+    for back in [1i64, 2, 3] {
+        // Clips of eight frames, each starting `back` before the last one ended.
+        let starts = |layer: i64, i: i64| 12 * layer + 24 + i * (8 - back);
+        let clips: Vec<Value> = (0..4)
+            .flat_map(|l| (0..9).map(move |i| (l, i)))
+            .map(|(l, i)| {
+                json!({"id": format!("c{l}-{i}"), "mediaId": "m", "type": "video", "track": l + 1, "opacity": 50,
+                    "start": i as f64 / 3.0, "duration": 1.0 / 3.0, "in": starts(l, i) as f64 / 24.0})
+            })
+            .collect();
+        let p = project(json!({"name": "back", "width": 256, "height": 128, "fps": 24, "clips": clips,
+            "media": [{"id": "m", "name": "m", "src": s(&file), "type": "video", "duration": 6}]}));
+        // Room for six pictures, and for all.
+        for cache in [600_000, 64 << 20] {
+            let mut e = Engine::new(&gpu, EngineOptions { cache_bytes: cache, ..Default::default() });
+            let mut session = PlaybackSession::new(SequenceId::Main, 1.0);
+            session.hold_late = true;
+            for f in 0..72 {
+                let r = session.render(&mut e, &gpu, &p, p.frame_rate.frames(f), &target).unwrap();
+                assert_eq!(r.sources.len(), 4);
+                for (l, shown) in r.sources.iter().map(|x| x.2 as i64).enumerate() {
+                    let first = starts(l as i64, f / 8);
+                    let due = first + f % 8;
+                    assert!((first..=due).contains(&shown), "{back} back, frame {f}, layer {l}: {shown} for {due}");
+                }
+            }
+            assert_eq!(session.stats().missed, 0, "{back} back, {cache} bytes: {:?}", session.stats());
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The clock steps back a frame or two within a clip: the picture that is up stays, unless the
+/// one due is still there. Nothing is decoded for it, and the decoder stays where it is.
+#[test]
+fn a_clock_that_steps_back_a_little_keeps_the_picture() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("play-step-back");
+    let file = numbered(&dir, "n.mov", &["-c:v", "ffv1", "-g", "48", "-pix_fmt", "yuv444p"], 4.0);
+    let p = project(json!({"name": "step", "width": 256, "height": 128, "fps": 24,
+        "media": [{"id": "m", "name": "m", "src": s(&file), "type": "video", "duration": 4}],
+        "clips": [{"id": "k", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 4, "in": 0}]}));
+    let target = Compositor::target(&gpu, 256, 128).unwrap();
+    // Room for one picture, and for all.
+    for cache in [100_000, 64 << 20] {
+        let mut e = Engine::new(&gpu, EngineOptions { cache_bytes: cache, ..Default::default() });
+        let mut session = PlaybackSession::new(SequenceId::Main, 0.01);
+        session.hold_late = true;
+        session.wait = std::time::Duration::from_secs(20);
+        let mut show = |f: i64| {
+            let r = session.render(&mut e, &gpu, &p, p.frame_rate.frames(f), &target).unwrap();
+            (r.sources[0].2 as i64, session.stats())
+        };
+        let mut before = (0..30).map(&mut show).last().unwrap();
+        assert_eq!(before.0, 29);
+        for by in [1, 2] {
+            let (shown, stats) = show(29 - by);
+            assert!(shown == 29 - by || shown == 29, "{by} back: {shown}");
+            assert!(cache < 1 << 20 || shown == 29 - by, "it was there still: {shown}");
+            assert_eq!((stats.missed, stats.restarts), (0, before.1.restarts), "{by} back");
+            before = (28..30).map(&mut show).last().unwrap();
+            assert_eq!(before.0, 29);
+        }
+        // It does not follow a clock that keeps going back; nor one that goes back further.
+        let shown: Vec<i64> = (20..29).rev().map(|f| show(f).0 - f).collect();
+        assert!(shown.iter().all(|late| (0..=3).contains(late)), "{shown:?}");
+        assert_eq!((show(16).0, show(17).0), (16, 17));
+        assert_eq!(show(18).1.missed, 0);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Pictures queued and cached keep to the engine's limit together, whatever plays, and clips
 /// prepared ahead are not given a decoder each when decoders are what costs.
 #[test]
 fn playback_keeps_to_the_limit_of_the_engine() {
     let Some(gpu) = common::gpu() else { return };
     let dir = tm::scratch("play-limit");
-    let files: Vec<PathBuf> = (0..5).map(|i| numbered(&dir, &format!("{i}.mov"), FFV1, 2.0)).collect();
-    let media: Vec<Value> = (0..5)
+    let files: Vec<PathBuf> = (0..13).map(|i| numbered(&dir, &format!("{i}.mov"), FFV1, 2.0)).collect();
+    let media: Vec<Value> = (0..13)
         .map(|i| json!({"id": i.to_string(), "name": "m", "src": s(&files[i]), "type": "video", "duration": 2}))
         .collect();
     // A layer all along, and above it a cut to another file every four frames.
     let mut clips =
         vec![json!({"id": "low", "mediaId": "0", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 0})];
     clips.extend((0..12).map(|i| {
-        json!({"id": format!("c{i}"), "mediaId": (1 + i % 4).to_string(), "type": "video", "track": 2,
+        json!({"id": format!("c{i}"), "mediaId": (1 + i).to_string(), "type": "video", "track": 2,
             "start": f64::from(i) / 6.0, "duration": 1.0 / 6.0, "in": f64::from(i) / 12.0})
     }));
     let p = project(json!({"name": "limit", "width": 256, "height": 128, "fps": 24, "media": media, "clips": clips}));
     let target = Compositor::target(&gpu, 256, 128).unwrap();
     let limit = 12 * 256 * 128 * 3;
     let mut e = Engine::new(&gpu, EngineOptions { cache_bytes: limit, ..Default::default() });
-    let mut session = PlaybackSession::new(SequenceId::Main, 1.0);
+    // Slow enough that no picture has to be decoded beside the playing, by one more decoder.
+    let mut session = PlaybackSession::new(SequenceId::Main, 0.01);
+    session.lookahead = splice_model::Time::from_secs(100);
     session.wait = std::time::Duration::from_secs(20);
     let mut most = 0;
     for f in 0..48 {
@@ -325,10 +408,31 @@ fn playback_keeps_to_the_limit_of_the_engine() {
         let (pictures, decoders) = e.decoding_stats();
         assert!(pictures.bytes + pictures.held <= limit, "frame {f}: {pictures:?}");
         most = most.max(pictures.held);
-        // Two that play, one that waits, two kept for a clip that comes back.
-        assert!(decoders.checked_out <= 5, "frame {f}: {decoders:?}");
+        // Of thirteen files: two that play, one that has just ended, one that waits, two kept for
+        // a clip that comes back, and one of the engine's own.
+        assert!(decoders.checked_out <= 7, "frame {f}: {decoders:?}");
     }
     assert!(most > 0, "pictures do queue");
+    // Four layers that all cut at once, their queues full.
+    let clips: Vec<Value> = (0..12)
+        .map(|i| {
+            json!({"id": format!("c{i}"), "mediaId": (1 + i).to_string(), "type": "video", "track": i % 4 + 1,
+                "opacity": 50, "start": f64::from(i / 4) / 3.0, "duration": 1.0 / 3.0, "in": 0})
+        })
+        .collect();
+    let p = project(json!({"name": "cuts", "width": 256, "height": 128, "fps": 24, "media": media, "clips": clips}));
+    let limit = 32 * 256 * 128 * 3;
+    let mut e = Engine::new(&gpu, EngineOptions { cache_bytes: limit, ..Default::default() });
+    let mut session = PlaybackSession::new(SequenceId::Main, 0.01);
+    session.lookahead = splice_model::Time::from_secs(100);
+    session.wait = std::time::Duration::from_secs(20);
+    for f in 0..24 {
+        session.render(&mut e, &gpu, &p, p.frame_rate.frames(f), &target).unwrap();
+        // Time for the queues to fill.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let pictures = e.decoding_stats().0;
+        assert!(pictures.bytes + pictures.held <= limit, "frame {f}: {pictures:?}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -392,6 +496,24 @@ fn what_was_shown_before_a_jump_does_not_stand_in_after_it() {
     assert!(jumped.is_err(), "nothing to show there: {:?}", jumped.map(|r| r.sources));
     session.render(&mut e, &gpu, &p, p.frame_rate.frames(111), &target).unwrap();
     assert_eq!(index(&texture(&gpu, &target)), 111);
+    // Nor after a cut that leaves out two frames, which the same decoder may play on to.
+    let clip = |id: &str, start: i64, at: i64| {
+        json!({"id": id, "mediaId": "m", "type": "video", "track": 1, "start": start as f64 / 24.0, "duration": 0.25,
+            "in": at as f64 / 24.0})
+    };
+    let mut cut = p.clone();
+    cut.clips = project(json!({"name": "cut", "width": 256, "height": 128, "fps": 24,
+        "media": [{"id": "m", "name": "m", "src": s(&file), "type": "video", "duration": 5}],
+        "clips": [clip("a", 0, 102), clip("b", 6, 110)]}))
+    .clips;
+    let mut session = PlaybackSession::new(SequenceId::Main, 0.01);
+    session.hold_late = true;
+    session.wait = std::time::Duration::from_secs(20);
+    // (From within the first, so that none is prepared for the second.)
+    let r = session.render(&mut e, &gpu, &cut, p.frame_rate.frames(5), &target).unwrap();
+    assert_eq!(r.sources[0].2, 107);
+    let after = session.render(&mut e, &gpu, &cut, p.frame_rate.frames(6), &target);
+    assert!(after.is_err(), "nothing to show there: {:?}", after.map(|r| r.sources));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -444,4 +566,38 @@ fn a_title_stays_in_place_at_a_reduced_resolution_and_is_drawn_once() {
         }
     }
     assert_eq!(e.titles_drawn(), 1, "once for all of them");
+}
+
+/// A clip prepared at its start is reached two seconds into it: its decoder goes there rather than
+/// playing up to it.
+#[test]
+fn a_prepared_clip_reached_late_is_not_played_up_to_there() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("play-late-reach");
+    let codec: &[&str] = &["-c:v", "ffv1", "-g", "24", "-pix_fmt", "yuv444p"];
+    let (one, two) = (numbered(&dir, "1.mov", codec, 4.0), numbered(&dir, "2.mov", codec, 4.0));
+    let media = |id: &str, f: &Path| json!({"id": id, "name": id, "src": s(f), "type": "video", "duration": 4});
+    let p = project(json!({"name": "late", "width": 256, "height": 128, "fps": 24,
+        "media": [media("m", &one), media("n", &two)],
+        "clips": [{"id": "a", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 0.5, "in": 0},
+            {"id": "b", "mediaId": "n", "type": "video", "track": 1, "start": 0.5, "duration": 3.5, "in": 0,
+             "reverse": true}]}));
+    let target = Compositor::target(&gpu, 256, 128).unwrap();
+    let mut e = Engine::new(&gpu, EngineOptions { cache_bytes: 200_000, ..Default::default() });
+    let mut session = PlaybackSession::new(SequenceId::Main, 1.0);
+    session.hold_late = true;
+    let mut show = |f: i64| {
+        let r = session.render(&mut e, &gpu, &p, p.frame_rate.frames(f), &target).unwrap();
+        (r.sources[0].2, session.stats())
+    };
+    // Both clips have a decoder, the second at its last picture.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while show(0).1.restarts < 2 {
+        assert!(std::time::Instant::now() < deadline, "the second is prepared");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let (shown, stats) = show(12 + 48);
+    assert_eq!(shown, 83 - 48);
+    assert_eq!((stats.missed, stats.restarts), (0, 3), "sent there, by itself");
+    let _ = std::fs::remove_dir_all(&dir);
 }

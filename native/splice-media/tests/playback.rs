@@ -593,3 +593,105 @@ fn a_queue_cut_short_while_a_picture_is_decoded_has_no_gap() {
     drop(ra);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Told to give back what is queued after the last picture was decoded: it does, and makes them
+/// again when there is room.
+#[test]
+fn a_queue_cut_short_at_the_end_of_the_file_gives_back_and_goes_on() {
+    let dir = tm::scratch("ra-end");
+    let Some(file) = long_gop(&dir, "e.mp4", 50) else { return };
+    let one = VideoDecoder::open(&file, &VideoOptions::default()).unwrap().seek_frame(0).unwrap().byte_size();
+    for (direction, from) in [(Direction::Forward, 38u64), (Direction::Reverse, 11)] {
+        let cache = FrameCache::new(16 * one);
+        let ra = readahead(&file, &cache, 40);
+        let g = ra.play(from, direction, 1);
+        let deadline = std::time::Instant::now() + WAIT;
+        while ra.queued() < 12 {
+            assert!(std::time::Instant::now() < deadline, "up to the end: {}", ra.queued());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(cache.stats().held, 12 * one);
+        ra.set_limit(0, true);
+        assert_eq!((ra.queued(), cache.stats().held), (1, one), "{direction:?}");
+        ra.set_limit(usize::MAX, false);
+        for k in 0..12 {
+            let n = if direction == Direction::Forward { from + k } else { from - k };
+            exact(&ra.wait(g, n, WAIT).expect("every frame comes"), n, "after the cut");
+        }
+        assert!(ra.wait(g, 0, Duration::from_millis(50)).is_none(), "and no more than that");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Backwards with room for fewer pictures than a group has: each time the group is decoded as
+/// many are kept as fit, and shown before it is decoded again.
+#[test]
+fn reverse_play_with_little_room_keeps_what_comes_next() {
+    let dir = tm::scratch("ra-tight");
+    let Some(file) = long_gop(&dir, "r.mp4", 100) else { return };
+    let one = VideoDecoder::open(&file, &VideoOptions::default()).unwrap().seek_frame(0).unwrap().byte_size();
+    for room in [5usize, 10] {
+        let cache = FrameCache::new(room * one);
+        let ra = readahead(&file, &cache, 40);
+        ra.set_limit(room * one / 2, false);
+        let g = ra.play(99, Direction::Reverse, 1);
+        for n in (0..100).rev() {
+            exact(&ra.wait(g, n, WAIT).expect("every frame comes"), n, "backwards");
+            // Time for its decoder to work ahead, as it has between two pictures.
+            std::thread::sleep(Duration::from_millis(4));
+            let s = cache.stats();
+            assert!(s.bytes + s.held <= room * one, "{s:?}");
+        }
+        println!("room for {room}: {:?}", ra.stats());
+        // A pass is 13 pictures long on average and leaves what the queue does not take.
+        let passes = 100 / (room / 2) as u64 + 8;
+        let decoded = ra.stats().decoded;
+        assert!(decoded < passes * 13, "room for {room}: {decoded} decoded in more than {passes} passes");
+    }
+    // Two layers share the room: neither pushes out what the other shows next.
+    let cache = FrameCache::new(20 * one);
+    let layers = [readahead(&file, &cache, 40), readahead(&file, &cache, 40)];
+    layers.iter().for_each(|ra| ra.set_limit(5 * one, false));
+    let from = [99, 62];
+    let g: Vec<u64> = layers.iter().zip(from).map(|(ra, n)| ra.play(n, Direction::Reverse, 1)).collect();
+    for k in 0..60 {
+        for (i, ra) in layers.iter().enumerate() {
+            exact(&ra.wait(g[i], from[i] - k, WAIT).expect("every frame comes"), from[i] - k, "one of two");
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    let decoded: u64 = layers.iter().map(|ra| ra.stats().decoded).sum();
+    assert!(decoded < 600, "two layers: {decoded} decoded");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The limit was lowered since the queue filled, and the frame due is none of those in it: they
+/// make room for it all the same, and it comes at once.
+#[test]
+fn a_frame_waited_for_comes_past_a_queue_that_is_over_its_limit() {
+    let dir = tm::scratch("ra-over");
+    let Some(file) = long_gop(&dir, "o.mp4", 75) else { return };
+    let one = VideoDecoder::open(&file, &VideoOptions::default()).unwrap().seek_frame(0).unwrap().byte_size();
+    let ra = readahead(&file, &FrameCache::new(64 * one), 40);
+    let waits = WAIT;
+    for (limit, direction, from, due) in
+        [(2, Direction::Forward, 0, 9), (0, Direction::Forward, 0, 9), (2, Direction::Reverse, 70, 61)]
+    {
+        ra.set_limit(6 * one, false);
+        let g = ra.play(from, direction, 1);
+        let deadline = std::time::Instant::now() + WAIT;
+        while ra.queued() < 6 {
+            assert!(std::time::Instant::now() < deadline, "it fills");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        ra.set_limit(limit * one, false);
+        exact(&ra.wait_due(g, due, direction, waits).expect("it comes"), due, "the one due");
+        // One that will not come in time: the newest of those passed over, not nothing.
+        let far = if direction == Direction::Forward { 74 } else { 0 };
+        let late = ra.wait_due(g, far, direction, Duration::from_millis(1)).map(|f| f.frame_number);
+        let after = |n: u64| if direction == Direction::Forward { n > due } else { n < due };
+        assert!(late.is_none_or(after), "{late:?} after {due}");
+    }
+    drop(ra);
+    let _ = std::fs::remove_dir_all(&dir);
+}
