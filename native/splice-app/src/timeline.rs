@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use egui::{Align2, Color32, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use splice_model::edit::Edge;
 use splice_model::edit::project_ops::track_count;
-use splice_model::schema::{ClipKind, Project, TrackKind, TrackRef};
+use splice_model::schema::{Clip, ClipKind, Media, Project, TrackKind, TrackRef};
 use splice_model::{ClipId, Time};
 
 use crate::app::{SpliceApp, Tool};
@@ -1523,11 +1523,14 @@ fn meter_text(level: f32) -> String {
 }
 
 /// What the render engine cannot draw as asked, per clip (features not rendered yet,
-/// fallbacks): the notices of a frame plan of that clip alone at its first frame, made when the
-/// clip comes into view and kept until it or the media list changes.
+/// fallbacks): the notices of a frame plan of that clip alone at its first frame, and for a nest
+/// of each clip inside alone at its own first frame, made when the clip comes into view and kept
+/// until it or the media list changes.
 #[derive(Default)]
 pub struct Notices {
     held: std::collections::HashMap<ClipId, (std::sync::Arc<splice_model::schema::Clip>, Vec<String>)>,
+    /// A nest that is not looked through yet, the clips left and what was found so far.
+    begun: Option<(std::sync::Arc<Clip>, Vec<Inside>, Vec<String>)>,
     /// The project without its clips.
     bare: Option<Project>,
     /// Plans left to make in this redraw.
@@ -1542,6 +1545,61 @@ const PLANS_A_REDRAW: usize = 100;
 /// fewer than are in view: those would be planned again without end.)
 const KEPT_NOTICES: usize = 10_000;
 
+/// A clip somewhere inside a nest that is on the timeline.
+struct Inside {
+    /// Its sequence, without the other clips.
+    of: std::sync::Arc<Project>,
+    clip: std::sync::Arc<Clip>,
+    /// The nests it is in, the outermost first.
+    nests: Vec<std::sync::Arc<Media>>,
+}
+
+impl Inside {
+    /// Those of the nest that clip `c` of `p` plays, and of the nests in it, that begin where the
+    /// timeline shows them: `up` is where that has a time of `p` (none for any other clip).
+    fn all(p: &Project, c: &Clip, nests: &[std::sync::Arc<Media>], up: &dyn Fn(Time) -> Option<Time>) -> Vec<Inside> {
+        let Some((nest, into)) = p.media_of(c).and_then(|m| splice_engine::plan::root_media(p, m).ok()) else {
+            return Vec::new();
+        };
+        let Some(child) = nest.nested_project.as_deref() else { return Vec::new() };
+        let nests: Vec<_> = nests.iter().chain(p.media.iter().find(|m| m.id == nest.id)).cloned().collect();
+        let of = std::sync::Arc::new(Project { clips: Default::default(), ..child.clone() });
+        let up = |t: Time| up(c.start + splice_model::edit::ops::local_for(c, p.frame_rate, t - into)?);
+        let mut all = Vec::new();
+        for i in child.clips.iter().filter(|i| i.kind != ClipKind::Audio && i.is_enabled()) {
+            if up(i.start).is_some() {
+                all.push(Inside { of: of.clone(), clip: i.clone(), nests: nests.clone() });
+            }
+            all.extend(Inside::all(child, i, &nests, &up));
+        }
+        all
+    }
+
+    /// What is said of it on clip `on` of the timeline.
+    fn notices(&self, on: &ClipId) -> Vec<splice_engine::Notice> {
+        let p = Project { clips: [self.clip.clone()].into_iter().collect(), ..Project::clone(&self.of) };
+        let frame = p.frame_rate.frame_ceil(self.clip.start).max(0);
+        let Ok(plan) = splice_engine::plan_frame(&p, frame, splice_engine::Strictness::Monitor) else {
+            return Vec::new();
+        };
+        let up = |n, m: &std::sync::Arc<Media>| splice_engine::nest::from_nest(&n, m, on);
+        plan.notices.into_iter().map(|n| self.nests.iter().rev().fold(n, up)).collect()
+    }
+}
+
+/// Adds what `notices` say to `notes`, each once.
+fn tell(notices: Vec<splice_engine::Notice>, notes: &mut Vec<String>) {
+    for n in notices {
+        let text = match n.kind {
+            splice_engine::NoticeKind::NotRenderedYet(what) => format!("{what}: not rendered yet"),
+            splice_engine::NoticeKind::Warning(what) => what,
+        };
+        if !notes.contains(&text) {
+            notes.push(text);
+        }
+    }
+}
+
 impl Notices {
     /// Forgets what a changed project makes wrong for clips that did not change themselves.
     fn refresh(&mut self, p: &Project) {
@@ -1553,6 +1611,7 @@ impl Notices {
         });
         if !same || self.held.len() > KEPT_NOTICES.max(2 * p.clips.len()) {
             self.held.clear();
+            self.begun = None;
             self.bare = Some(Project { clips: Default::default(), ..p.clone() });
         }
     }
@@ -1572,22 +1631,31 @@ impl Notices {
             return true;
         }
         let Some(bare) = self.bare.as_mut() else { return true };
-        let Some(room) = self.room.checked_sub(1) else { return false };
-        self.room = room;
-        self.plans += 1;
-        bare.clips = [c.clone()].into_iter().collect();
-        let frame = bare.frame_rate.frame_ceil(c.start).max(0);
-        let mut notes: Vec<String> = Vec::new();
-        if let Ok(plan) = splice_engine::plan_frame(bare, frame, splice_engine::Strictness::Monitor) {
-            for n in plan.notices {
-                let text = match n.kind {
-                    splice_engine::NoticeKind::NotRenderedYet(what) => format!("{what}: not rendered yet"),
-                    splice_engine::NoticeKind::Warning(what) => what,
-                };
-                if !notes.contains(&text) {
-                    notes.push(text);
-                }
+        if self.room == 0 {
+            return false;
+        }
+        let (mut inside, mut notes) = match self.begun.take() {
+            Some((of, inside, notes)) if std::sync::Arc::ptr_eq(&of, c) => (inside, notes),
+            _ => {
+                self.room -= 1;
+                self.plans += 1;
+                bare.clips = [c.clone()].into_iter().collect();
+                let frame = bare.frame_rate.frame_ceil(c.start).max(0);
+                let plan = splice_engine::plan_frame(bare, frame, splice_engine::Strictness::Monitor);
+                let mut notes = Vec::new();
+                tell(plan.map(|p| p.notices).unwrap_or_default(), &mut notes);
+                (Inside::all(bare, c, &[], &Some), notes)
             }
+        };
+        while let Some(i) = inside.pop() {
+            let Some(room) = self.room.checked_sub(1) else {
+                inside.push(i);
+                self.begun = Some((c.clone(), inside, notes));
+                return false;
+            };
+            self.room = room;
+            self.plans += 1;
+            tell(i.notices(&c.id), &mut notes);
         }
         self.held.insert(c.id.clone(), (c.clone(), notes));
         true
@@ -1684,5 +1752,76 @@ mod tests {
         look(&mut n, &q);
         right(&n, &q);
         assert!(n.get(&q.clips[0].id).is_none(), "nothing is said of a hidden track");
+    }
+
+    /// A nest is marked for what begins later in it, two levels down too, as far as the clip
+    /// shows it; and once, over as many redraws as it takes.
+    #[test]
+    fn a_nest_is_marked_for_trouble_that_begins_later_in_it() {
+        let sequence = |name: &str, media: serde_json::Value, clips: serde_json::Value| serde_json::json!({"name": name, "width": 320, "height": 180, "fps": 24, "media": media, "clips": clips});
+        let file = |id: &str, offline: bool| {
+            serde_json::json!({"id": id, "name": format!("{id}.mov"), "src": format!("/x/{id}.mov"), "type": "video",
+                "duration": 100, "offline": offline})
+        };
+        let nest = |id: &str, inside: serde_json::Value| serde_json::json!({"id": id, "name": id, "src": "", "type": "video", "duration": 20, "nestedProject": inside});
+        let clip = |id: &str, media: &str, start: f64, duration: f64, more: serde_json::Value| {
+            let mut c = serde_json::json!({"id": id, "mediaId": media, "type": "video", "track": 1, "start": start,
+                "duration": duration, "in": 0});
+            c.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            c
+        };
+        let none = || serde_json::json!({});
+        // Good for 4 s, then a file that is offline for 2 s, then a good one again.
+        let deep = sequence(
+            "deep",
+            serde_json::json!([file("good", false), file("lost", true)]),
+            serde_json::json!([
+                clip("a", "good", 0.0, 4.0, none()),
+                clip("b", "lost", 4.0, 2.0, none()),
+                clip("c", "good", 6.0, 14.0, none()),
+            ]),
+        );
+        let middle = sequence(
+            "middle",
+            serde_json::json!([file("good", false), nest("deep", deep)]),
+            serde_json::json!([clip("d", "good", 0.0, 3.0, none()), clip("e", "deep", 3.0, 17.0, none())]),
+        );
+        let clips = [
+            ("whole", clip("whole", "nest", 0.0, 20.0, none()), true),
+            ("fast", clip("fast", "nest", 20.0, 5.0, serde_json::json!({"speed": 4.0})), true),
+            ("back", clip("back", "nest", 30.0, 20.0, serde_json::json!({"reverse": true})), true),
+            ("before", clip("before", "nest", 50.0, 6.5, none()), false),
+            ("after", clip("after", "nest", 60.0, 5.0, serde_json::json!({"in": 10})), false),
+            ("off", clip("off", "nest", 70.0, 20.0, serde_json::json!({"enabled": false})), false),
+        ];
+        let list: Vec<_> = clips.iter().map(|c| c.1.clone()).collect();
+        let j = sequence("top", serde_json::json!([nest("nest", middle)]), serde_json::json!(list));
+        let p = splice_model::migrate::import_reference(&j, Default::default()).and_then(|i| i.valid()).unwrap();
+        let mut n = Notices::default();
+        assert!(look(&mut n, &p) > clips.len());
+        for (id, _, marked) in &clips {
+            let told = n.get(&(*id).into()).cloned().unwrap_or_default();
+            assert_eq!(
+                told.iter().filter(|t| t.contains("lost.mov is offline")).count(),
+                usize::from(*marked),
+                "{id}: {told:?}"
+            );
+        }
+        assert_eq!(look(&mut n, &p), 0, "and that is all");
+        // A plan for each redraw: the same, in as many redraws.
+        let mut slow = Notices::default();
+        let mut redraws = 0;
+        loop {
+            slow.refresh(&p);
+            slow.room = 1;
+            let left = p.clips.iter().filter(|c| !slow.look(c)).count();
+            redraws += 1;
+            if left == 0 {
+                break;
+            }
+            assert!(redraws < 100);
+        }
+        assert_eq!(slow.plans, n.plans);
+        p.clips.iter().for_each(|c| assert_eq!(slow.get(&c.id), n.get(&c.id)));
     }
 }
