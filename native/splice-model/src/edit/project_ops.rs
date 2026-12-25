@@ -10,6 +10,7 @@ use super::commit;
 use super::ops::{Ctx, Outcome, ensure_unblocked};
 use crate::error::{Code, Result, fail};
 use crate::ids::{ClipId, MediaId};
+use crate::input_color::{asks, set_ask};
 use crate::schema::{
     AudioFx, AudioTransition, AutomationPoint, ChannelMap, Clip, ClipKind, Media, Project, TrackAutomation,
     TrackCounts, TrackKind, TrackMix, TrackRef, Transform,
@@ -91,6 +92,8 @@ pub struct MediaPatch {
 pub enum MediaInput {
     /// Read as the file is tagged.
     Clear,
+    /// What the file names, which is not known yet ([`crate::input_color::ASK`]).
+    Ask,
     /// A technical LUT.
     Lut(Arc<crate::schema::Lut>),
     /// An input colour.
@@ -140,15 +143,21 @@ pub fn update_media(p: &ValidProject, ids: &[MediaId], patch: &MediaPatch, ctx: 
     for item in next.media.iter_mut().filter(|m| ids.contains(&m.id)) {
         let mut m = (**item).clone();
         if let Some(src) = &patch.src {
-            // What the old file said of itself goes; a chosen colour stays, with the new file's
-            // own range. (The new file's word comes with [`Editor::file_colour`].)
-            //
-            // [`Editor::file_colour`]: crate::edit::session::Editor::file_colour
-            m.input_color = m.input_color.take().filter(|c| !c.detected);
+            // What the old file said of itself goes, and the new one is to be asked; a chosen
+            // colour stays, with the new file's own range.
+            if m.input_color.as_ref().is_some_and(|c| c.detected) {
+                m.input_color = None;
+                set_ask(&mut m, true);
+            }
             if let Some(c) = &mut m.input_color {
                 c.full_range = false;
             }
             m.src = src.clone();
+            // The chosen file is the original now: a lost one still named would make it that
+            // one's proxy, and be played instead of it once found again.
+            if let Some(original) = &mut m.original_src {
+                original.clone_from(src);
+            }
             m.path = None;
             m.offline = None;
         }
@@ -207,15 +216,17 @@ pub fn set_media_inputs(p: &ValidProject, inputs: &[(MediaId, MediaInput)], ctx:
 
 /// Puts `input` in the item's slot; whether that changed it.
 fn put_input(item: &mut Arc<Media>, input: &MediaInput) -> bool {
+    let ask = *input == MediaInput::Ask;
     let (lut, color) = match input {
-        MediaInput::Clear => (None, None),
+        MediaInput::Clear | MediaInput::Ask => (None, None),
         MediaInput::Lut(l) => (Some(l.clone()), None),
         MediaInput::Color(c) => (None, Some(c.clone())),
     };
-    let changes = (&item.input_lut, &item.input_color) != (&lut, &color);
+    let changes = (&item.input_lut, &item.input_color, asks(item)) != (&lut, &color, ask);
     if changes {
         let m = Arc::make_mut(item);
         (m.input_lut, m.input_color) = (lut, color);
+        set_ask(m, ask);
     }
     changes
 }

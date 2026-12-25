@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use splice_model::edit::curves::{self, Point};
-use splice_model::schema::{Clip, ClipColor, Grade, Lut as ModelLut, Media};
+use splice_model::schema::{Clip, ClipColor, ClipKind, Grade, Lut as ModelLut, Media};
 use splice_render::colour::{self as rc, GradeTables, HUE_SAT_SIZE, TABLE};
 use splice_render::{BlendMode, ColourChain, HdrPrimaries, HdrWheels, SignalCurve};
 
@@ -79,7 +79,9 @@ pub fn hdr_master_check(
     }
     let matrix = matrix_tagged && media.is_some_and(|m| m.color_matrix.is_some());
     if (l.colour.is_some() && !(bypass && !input)) || matrix {
-        return Err(format!("Color grading of SDR clips in an HDR master is not supported. {SDR}"));
+        // (The reference does not get here with a title.)
+        let what = if clip.kind == ClipKind::Title { "titles" } else { "SDR clips" };
+        return Err(format!("Color grading of {what} in an HDR master is not supported. {SDR}"));
     }
     Ok(())
 }
