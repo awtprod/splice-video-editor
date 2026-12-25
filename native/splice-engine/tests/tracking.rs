@@ -679,7 +679,9 @@ fn wherever_the_picture_comes_from() {
             splice_render::read_texture(&gpu, &tex).unwrap().2
         };
         let (inner, outer) = (read(&child), read(&outer));
-        let off = inner.iter().zip(&outer).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        // (From black to white: a nest's frame holds only a little over white, whatever is in it.)
+        let part = |v: &f32| v.clamp(0.0, 1.0);
+        let off = inner.iter().zip(&outer).map(|(a, b)| (part(a) - part(b)).abs()).fold(0.0, f32::max);
         assert!(off < 0.02, "frame {frame}: {off}");
     }
     let refused = |p: &Project| track::prepare(p, "c", WINDOW, 3, Way::Forward, None).unwrap_err();

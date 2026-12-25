@@ -15,7 +15,7 @@ use splice_model::{ClipId, ValidProject};
 
 use crate::app::SpliceApp;
 use crate::commands::Command;
-use crate::effects::{self, Drag, KEYS_W, MASK_SLIDERS, MAX_POLYGON_POINTS, Part, labelled};
+use crate::effects::{self, Drag, KEYS_W, MASK_SLIDERS, MAX_POLYGON_POINTS, Part, labelled_from};
 use crate::grade::{self, GradeCopy, MASK_FIELDS, Prop};
 use crate::icons::{self, Icon};
 use crate::secondary_monitor::Pick;
@@ -43,10 +43,22 @@ pub struct SecondariesPanel {
     name: Option<(ClipId, u8, String)>,
     /// The panel's right edge (rows are laid out to it, and never move it).
     right: f32,
+    /// What `show` and `picking` were chosen for.
+    pub(crate) held: Option<(ClipId, u8)>,
     /// The list is unfolded (the window's handles show only then).
     pub(crate) unfolded: bool,
     /// The eyedropper's picture, and what it was made from.
     pub(crate) sample: Option<(ValidProject, ClipId, u8, ValidProject)>,
+}
+
+impl SecondariesPanel {
+    /// Ends what belongs to the correction in hand (or to the sequence or project it is of): the
+    /// drag, the eyedropper and "Show selection".
+    pub(crate) fn let_go(&mut self) {
+        self.preview = None;
+        self.picking = None;
+        self.show = false;
+    }
 }
 
 /// A colour range's kind: (field, label, its top value, its widest softness, suffix).
@@ -65,6 +77,9 @@ fn range_of<'a>(q: &'a mut Qualifier, kind: &str) -> &'a mut Option<Range> {
         _ => &mut q.luma,
     }
 }
+
+/// A panel narrower than this has a row's parts below one another.
+const NARROW: f32 = 230.0;
 
 /// A range's low end, high end and softness.
 type Ends = (f64, f64, f64);
@@ -332,6 +347,18 @@ impl SpliceApp {
     fn secondary_row(&mut self, ui: &mut Ui, clip: &Clip, s: &Secondary, at: usize, count: usize) {
         let name = name_of(s);
         let open = self.secondaries.open == Some(s.id);
+        // (After the buttons, so that names of any length leave them in their columns; in a narrow
+        // panel over them, with the whole width.)
+        let narrow = self.secondaries.right - ui.cursor().min.x < NARROW;
+        let label = |app: &mut Self, ui: &mut Ui| {
+            let label = ui.add(egui::Button::selectable(open, &name).truncate());
+            if label.on_hover_text("Show its controls").clicked() {
+                app.secondaries.open = (!open).then_some(s.id);
+            }
+        };
+        if narrow {
+            label(self, ui);
+        }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             let (icon, tip) = if s.is_on() {
@@ -372,16 +399,14 @@ impl SpliceApp {
                 secondary::remove(&mut c, s.id);
                 self.secondaries_change(&c, true);
                 if open {
-                    self.secondaries.open = None;
-                    self.secondaries.picking = None;
+                    // The next one (of the last, the one before) is open then.
+                    let left = secondary::list(&c);
+                    self.secondaries.open = left.get(at).or(left.last()).map(|s| s.id);
                 }
             }
-            ui.add_space(4.0);
-            // (Last: names of any length leave the buttons in their columns.)
-            let label = ui.add(egui::Button::selectable(open, &name).truncate());
-            if label.on_hover_text("Show its controls").clicked() {
-                self.secondaries.open = (!open).then_some(s.id);
-                self.secondaries.picking = None;
+            if !narrow {
+                ui.add_space(4.0);
+                label(self, ui);
             }
         });
     }
@@ -393,8 +418,10 @@ impl SpliceApp {
         ui.horizontal(|ui| {
             let l = ui.label("Name");
             let typing = self.secondaries.name.take().filter(|n| n.0 == clip.id && n.1 == s.id);
+            let left = (self.secondaries.right - ui.cursor().min.x - 12.0).max(40.0);
             let mut text = typing.map_or_else(|| name.clone(), |n| n.2);
-            let edit = egui::TextEdit::singleline(&mut text).char_limit(secondary::MAX_NAME).desired_width(160.0);
+            let edit =
+                egui::TextEdit::singleline(&mut text).char_limit(secondary::MAX_NAME).desired_width(left.min(160.0));
             let r = ui.add(edit).labelled_by(l.id);
             if r.lost_focus() {
                 if text != name && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -464,7 +491,10 @@ impl SpliceApp {
     ) {
         let local = self.clip_local(clip0);
         let frame = self.doc.project().frame_rate.frame();
-        let animated = grade::animated(clip0, prop);
+        // (The window's Y is keyframed with its X.)
+        let keyed = grade::together(prop);
+        let keys = keyed.first().is_some_and(|p| p.name == prop.name);
+        let animated = keys && keyed.iter().any(|p| grade::animated(clip0, p));
         let right = self.secondaries.right;
         let field = secondary::parse_key(prop.name).map_or("", |k| k.1);
         let text = format!(
@@ -473,9 +503,9 @@ impl SpliceApp {
             prop.label.to_lowercase()
         );
         let mut v = grade::value_at(clip, prop, local);
-        labelled(ui, right, prop.label, if animated { 0.0 } else { KEYS_W }, |ui, part| {
+        labelled_from(ui, right, prop.label, if animated { 0.0 } else { KEYS_W }, 110.0, |ui, part| {
             if part == Part::Keys {
-                if !animated {
+                if keys && !animated {
                     self.key_buttons(ui, &clip0.id, clip0, prop, local);
                 }
                 return;
@@ -542,22 +572,18 @@ impl SpliceApp {
             let (field, label, top, softest, suffix) = kind;
             let mut change = None;
             let r = range_of(&mut q, field).clone();
-            ui.horizontal(|ui| {
-                let start = ui.cursor().min.x;
-                if let Some(on) = check(ui, r.is_some(), label, &format!("Select {name} by {}", label.to_lowercase())) {
-                    change = Some((on.then(|| Range::new(0.0, top, 0.0)), true));
-                }
-                let Some(r) = &r else { return };
-                ui.add_space((start + 92.0 - ui.cursor().min.x).max(0.0));
-                let hue = field == "hue";
-                let soft = r.soft.unwrap_or(0.0);
-                let parts = [
-                    ("from", "", r.low, (0.0, if hue { top } else { r.high })),
-                    ("to", "", r.high, (if hue { 0.0 } else { r.low }, top)),
-                    ("softness", "± ", soft, (0.0, softest)),
-                ];
-                let width = self.number_width(ui, 3);
-                for (i, (what, prefix, value, bounds)) in parts.into_iter().enumerate() {
+            let ends = r.as_ref().map_or((0.0, 0.0, 0.0), |r| (r.low, r.high, r.soft.unwrap_or(0.0)));
+            let hue = field == "hue";
+            let parts = [
+                ("from", "", ends.0, (0.0, if hue { top } else { ends.1 })),
+                ("to", "", ends.1, (if hue { 0.0 } else { ends.0 }, top)),
+                ("softness", "± ", ends.2, (0.0, softest)),
+            ];
+            let numbers = |ui: &mut Ui, width: f32, which: std::ops::Range<usize>| {
+                let Some(r) = &r else { return None };
+                let mut change = None;
+                for i in which {
+                    let (what, prefix, value, bounds) = parts[i];
                     let text = format!("{name} {} {what}", label.to_lowercase());
                     if let Some((v, done)) = number(ui, width, value, bounds, (prefix, suffix), &text) {
                         let mut r = r.clone();
@@ -569,7 +595,22 @@ impl SpliceApp {
                         change = Some((Some(r), done));
                     }
                 }
+                change
+            };
+            // (In a narrow panel the softness is beside the name and the ends are under it.)
+            let narrow = self.secondaries.right - ui.cursor().min.x < NARROW;
+            ui.horizontal(|ui| {
+                let start = ui.cursor().min.x;
+                if let Some(on) = check(ui, r.is_some(), label, &format!("Select {name} by {}", label.to_lowercase())) {
+                    change = Some((on.then(|| Range::new(0.0, top, 0.0)), true));
+                }
+                ui.add_space((start + 92.0 - ui.cursor().min.x).max(0.0));
+                let which = if narrow { 2..3 } else { 0..3 };
+                change = numbers(ui, self.number_width(ui, which.len()), which).or(change.take());
             });
+            if narrow && r.is_some() {
+                ui.horizontal(|ui| change = numbers(ui, self.number_width(ui, 2), 0..2).or(change.take()));
+            }
             if let Some(r) = &r
                 && let Some((r, done)) = self.strip_ui(ui, kind, r, tint, name)
             {
@@ -588,10 +629,19 @@ impl SpliceApp {
             return;
         }
         let (black, white) = (q.black.unwrap_or(0.0), q.white.unwrap_or(100.0));
-        ui.horizontal(|ui| {
-            let start = ui.cursor().min.x;
+        let title = |ui: &mut Ui| {
             ui.label("Clean up").on_hover_text("Weak parts of the colour selection to none, strong ones to all");
-            ui.add_space((start + 92.0 - ui.cursor().min.x).max(0.0));
+        };
+        let narrow = self.secondaries.right - ui.cursor().min.x < NARROW;
+        if narrow {
+            title(ui);
+        }
+        ui.horizontal(|ui| {
+            if !narrow {
+                let start = ui.cursor().min.x;
+                title(ui);
+                ui.add_space((start + 92.0 - ui.cursor().min.x).max(0.0));
+            }
             let ends = [
                 ("black", "B ", black, (0.0, (white - 1.0).max(0.0))),
                 ("white", "W ", white, ((black + 1.0).min(100.0), 100.0)),
@@ -709,7 +759,9 @@ impl SpliceApp {
         ui.horizontal_wrapped(|ui| {
             let mut to = None;
             let label = shapes.iter().find(|x| x.0 == shape).map_or(shape, |x| x.1);
-            egui::ComboBox::from_label("Window").selected_text(label).show_ui(ui, |ui| {
+            let room = self.secondaries.right - ui.cursor().min.x - 64.0;
+            let shape_box = egui::ComboBox::from_label("Window").width(room.clamp(60.0, 100.0));
+            shape_box.selected_text(label).show_ui(ui, |ui| {
                 for (value, label) in shapes {
                     if ui.selectable_label(shape == value, label).clicked() && shape != value {
                         to = Some(value);

@@ -59,7 +59,8 @@ pub fn hdr_master_check(
     if l.content == crate::plan::Content::Adjustment {
         // A bypassed adjustment without an input LUT draws nothing: the reference exports the
         // picture below it (`_adjustment_layer` returns before its HDR refusal).
-        let active = l.colour.as_ref().is_some_and(|c| !(c.bypassed() && c.input.is_none()));
+        let active = l.colour.as_ref().is_some_and(|c| !(c.bypassed() && c.input.is_none()))
+            || seq.clip(&l.clip).is_some_and(|c| crate::secondary::works(c));
         if active {
             return Err(format!("Adjustment clips are graded in Rec. 709 SDR. {SDR}"));
         }
@@ -78,7 +79,7 @@ pub fn hdr_master_check(
         return Ok(());
     }
     let matrix = matrix_tagged && media.is_some_and(|m| m.color_matrix.is_some());
-    if (l.colour.is_some() && !(bypass && !input)) || matrix {
+    if (l.colour.is_some() && !(bypass && !input)) || crate::secondary::works(clip) || matrix {
         // (The reference does not get here with a title.)
         let what = if clip.kind == ClipKind::Title { "titles" } else { "SDR clips" };
         return Err(format!("Color grading of {what} in an HDR master is not supported. {SDR}"));
@@ -457,14 +458,13 @@ pub fn render_lut(l: &ModelLut) -> rc::Lut {
 }
 
 /// Whether a clip's picture is graded at all (`render_movie._has_color_work`, with the input
-/// LUT of the media it reads through).
+/// LUT of the media it reads through); its secondary corrections are not the grade's.
 pub fn has_colour_work(clip: &Clip, input: bool) -> bool {
     let Some(c) = &clip.color else { return input || !key_times(clip).is_empty() };
     let legacy = [c.brightness, c.contrast, c.saturation].iter().any(|v| v.is_some_and(|v| v != 100.0))
         || [c.exposure, c.temperature, c.tint].iter().any(|v| v.is_some_and(|v| v != 0.0));
     let look = c.lut.is_some() && c.lut_intensity.is_none_or(|i| i != 0.0);
-    let own = legacy || look || grade_active(c.grade.as_ref()) || !key_times(clip).is_empty() || bypassed(c);
-    own || input || crate::secondary::works(clip)
+    legacy || look || grade_active(c.grade.as_ref()) || !key_times(clip).is_empty() || bypassed(c) || input
 }
 
 /// Clip-local times of the clip's grade keyframes (`color_grade.key_times`), sorted, distinct.

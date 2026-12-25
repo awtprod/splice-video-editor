@@ -720,7 +720,7 @@ impl SpliceApp {
         }
         self.trim = None;
         self.colour.preview = None;
-        self.secondaries.preview = None;
+        self.secondaries.let_go();
         self.tracking.forget();
         self.generation += 1;
         // The old writer finishes what it was given; the new document gets its own.
@@ -1370,6 +1370,7 @@ impl SpliceApp {
         self.handle_keys(&ctx);
         self.run_pending();
         self.take_tracking(&ctx);
+        self.hold_secondary();
         self.frame_sync();
         phases.mark("input and commands");
         self.tick_transport();
@@ -1397,6 +1398,7 @@ impl SpliceApp {
         phases.mark("panels");
         self.show_dialog(&ctx);
         self.run_pending();
+        self.hold_secondary();
         self.announce_copy(&ctx);
         phases.mark("dialogs");
 

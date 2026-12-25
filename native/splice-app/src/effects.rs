@@ -91,10 +91,22 @@ pub(crate) enum Part {
 /// A labelled row laid out from the panel's usable width (`right`: its right edge), no wider
 /// than the panel: label, slider and its `keys` on one line, or (narrow) the label and the keys
 /// on one line and the slider, indented, under them. `add` adds each part.
-pub(crate) fn labelled(ui: &mut Ui, right: f32, label: &str, keys: f32, mut add: impl FnMut(&mut Ui, Part)) {
+pub(crate) fn labelled(ui: &mut Ui, right: f32, label: &str, keys: f32, add: impl FnMut(&mut Ui, Part)) {
+    labelled_from(ui, right, label, keys, SLIDER_MIN, add);
+}
+
+/// [`labelled`], on one line only where the slider is then `shortest` points long.
+pub(crate) fn labelled_from(
+    ui: &mut Ui,
+    right: f32,
+    label: &str,
+    keys: f32,
+    shortest: f32,
+    mut add: impl FnMut(&mut Ui, Part),
+) {
     let avail = (right - ui.cursor().min.x - 4.0).max(0.0);
     let gaps = 3.0 * ui.spacing().item_spacing.x;
-    if avail >= LABEL_W + SLIDER_MIN + VALUE_W + keys + gaps {
+    if avail >= LABEL_W + shortest + VALUE_W + keys + gaps {
         ui.horizontal(|ui| {
             fixed_label(ui, LABEL_W, label);
             ui.spacing_mut().slider_width = (avail - LABEL_W - VALUE_W - keys - gaps).min(260.0);
@@ -195,6 +207,8 @@ pub(crate) struct Drag {
     mask: usize,
     handle: Handle,
     start: ClipFx,
+    /// Where it was taken, from the mask's centre (it is moved by any part of it).
+    from: (f64, f64),
 }
 
 /// The effect controls panel's state.
@@ -1497,7 +1511,12 @@ impl SpliceApp {
                 }
             }
         }
-        // Dragging.
+        // Dragging: a handle, or the mask by any place inside it.
+        let drawn = m.rendered();
+        let within = |p: Pos2| {
+            let (u, v) = map.picture(p);
+            drawn.coverage(u, v, aspect) > 0.5
+        };
         // Where the press began (a drag starts only once the pointer has moved a little).
         if resp.drag_started()
             && let Some(p) = ui.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos())
@@ -1507,14 +1526,17 @@ impl SpliceApp {
                 .map(|(h, q)| (*h, to_screen(*q).distance(p)))
                 .filter(|(_, d)| *d <= GRAB)
                 .min_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((h, _)) = best {
-                *drag = Some(Drag { clip: clip0.id.clone(), mask: n, handle: h, start: ClipFx::of(clip0) });
+            let (u, v) = map.picture(p);
+            let handle = best.map(|(h, _)| h).or_else(|| within(p).then_some(Handle::Move));
+            if let Some(handle) = handle {
+                let from = (u - m.x / 100.0, v - m.y / 100.0);
+                *drag = Some(Drag { clip: clip0.id.clone(), mask: n, handle, start: ClipFx::of(clip0), from });
             }
         }
         let hover = resp
             .hover_pos()
-            .and_then(|p| handles.iter().find(|(_, q)| to_screen(*q).distance(p) <= GRAB).map(|(h, _)| *h));
-        if hover.is_some() || drag.is_some() {
+            .is_some_and(|p| handles.iter().any(|(_, q)| to_screen(*q).distance(p) <= GRAB) || within(p));
+        if hover || drag.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         }
         if let Some(d) = &*drag
@@ -1522,7 +1544,10 @@ impl SpliceApp {
             && d.mask == n
             && let Some(p) = resp.interact_pointer_pos().or_else(|| ui.ctx().pointer_latest_pos())
         {
-            let (u, v) = map.picture(p);
+            let (mut u, mut v) = map.picture(p);
+            if d.handle == Handle::Move {
+                (u, v) = (u - d.from.0, v - d.from.1);
+            }
             let fx = drag_mask(
                 &d.start.on(clip0),
                 n,

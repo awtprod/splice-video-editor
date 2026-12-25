@@ -373,6 +373,79 @@ fn the_selection_is_shown_on_the_monitor_alone() {
     }
 }
 
+/// "Show selection" of the second in the list, whatever the first is: neutral, off, or at work.
+#[test]
+fn the_shown_selection_is_the_one_asked_for() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("secondaries-view-second");
+    let path = chart(&dir);
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    for first in [
+        json!({"id": 1, "qualifier": hue(340.0, 20.0)}),
+        json!({"id": 1, "enabled": false, "qualifier": hue(340.0, 20.0), "correction": {"exposure": 1}}),
+        json!({"id": 1, "window": over(0, 0), "correction": {"exposure": 0.2}}),
+    ] {
+        for green in [json!({}), json!({"exposure": 0.1})] {
+            let second = json!({"id": 2, "qualifier": hue(80.0, 160.0), "correction": green});
+            let p = single(&path, secondaries(json!([first, second])));
+            e.set_selection_view(Some((ClipId::from("c"), 2)));
+            let shown = monitor(&mut e, &gpu, &p, 0);
+            let coloured: Vec<usize> = (0..shown.len()).filter(|i| apart([shown[*i][0]; 3], shown[*i]) > 3.0).collect();
+            assert_eq!(coloured, [2], "after {first}: {shown:?}");
+        }
+    }
+}
+
+/// A nest is drawn again after an edit of a correction in it, and of nothing else.
+#[test]
+fn a_nest_follows_an_edit_of_its_corrections() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("secondaries-nest-edit");
+    let path = chart(&dir);
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let red = json!({"id": 1, "qualifier": hue(340.0, 20.0), "correction": {"exposure": 0.5}});
+    for change in [
+        json!({"correction": {"exposure": -0.5}}),
+        json!({"qualifier": hue(200.0, 260.0)}),
+        json!({"window": over(5, 9)}),
+        json!({"enabled": false}),
+        json!({"invert": true}),
+    ] {
+        let mut drawn = [red.clone(), with(red.clone(), change.clone())].map(|one| {
+            let flat = sequence(json!([media(&path)]), json!([clip(secondaries(json!([one])))]));
+            let nest =
+                json!({"id": "n", "name": "n", "src": "", "type": "video", "duration": 2, "nestedProject": flat});
+            let p = project(&sequence(json!([nest]), json!([with(clip(json!({})), json!({"mediaId": "n"}))])));
+            (monitor(&mut e, &gpu, &p, 0), monitor(&mut e, &gpu, &project(&flat), 0))
+        });
+        let (nest, flat) = std::mem::take(&mut drawn[1]);
+        close(&format!("{change}"), &nest, &flat, 1.0);
+        assert!(!changed(&nest, &drawn[0].0).is_empty(), "{change} changes the picture");
+    }
+}
+
+/// A window turned a quarter on a picture whose pixels are twice as wide as high: it is turned as
+/// the picture is seen, not as its pixels are counted.
+#[test]
+fn a_window_is_of_the_picture_as_seen() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("secondaries-wide-pixels");
+    let path = dir.join("wide.mkv");
+    let grey = "color=c=0x808080:s=160x160:r=24:d=1,setsar=2,format=yuv444p";
+    tm::ffmpeg(&["-f", "lavfi", "-i", grey, "-c:v", "ffv1", path.to_str().unwrap()]);
+    let window = json!({"shape": "rectangle", "x": 50, "y": 50, "width": 50, "height": 50, "rotation": 90});
+    let one = secondaries(json!([{"id": 1, "window": window, "correction": {"exposure": -1}}]));
+    let p = with(sequence(json!([media(&path)]), json!([clip(one)])), json!({"width": 320, "height": 160}));
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let (tex, ..) = e.render_frame(&gpu, &project(&p), 0, 320, 160, Strictness::Export).unwrap();
+    let (w, h, px) = splice_render::read_texture(&gpu, &tex).unwrap();
+    let dark = |x: u32, y: u32| px[((y * w + x) * 4) as usize] < 0.4;
+    // As wide as it was high (80) and as high as it was wide (160).
+    let across = (0..w).filter(|x| dark(*x, h / 2)).count();
+    let down = (0..h).filter(|y| dark(w / 2, *y)).count();
+    assert!(across.abs_diff(80) <= 2 && down.abs_diff(160) <= 2, "{across} by {down}");
+}
+
 #[test]
 fn an_hdr_master_corrects_hdr_sources_over_white_and_refuses_sdr_clips() {
     let Some(gpu) = common::gpu() else { return };
@@ -420,4 +493,184 @@ fn an_hdr_master_corrects_hdr_sources_over_white_and_refuses_sdr_clips() {
     let keyed = json!({"secondary.1.exposure": [{"time": 0, "value": 1}, {"time": 1, "value": 1}]});
     let keyed = with(secondaries(json!([{"id": 1}])), json!({"keyframes": keyed}));
     assert!(refused(keyed).is_some());
+}
+
+/// The picture with and without a correction of `patch`: what is not selected is the same value to
+/// the bit, and the selected is not.
+fn only(e: &mut Engine, gpu: &Gpu, p: impl Fn(Value) -> Project, base: &Value, correction: &Value, patch: usize) {
+    let what = format!("{base}, {correction}");
+    let plain = draw(e, gpu, &p(json!({"color": base})), 0, Strictness::Export);
+    let one = json!([{"id": 1, "window": over(patch, patch), "correction": correction}]);
+    let got =
+        draw(e, gpu, &p(json!({"color": with(base.clone(), json!({"secondaries": one}))})), 0, Strictness::Export);
+    for (i, (g, w)) in got.iter().zip(&plain).enumerate().filter(|(i, _)| *i != patch) {
+        assert_eq!(g.map(f32::to_bits), w.map(f32::to_bits), "{what}: patch {i}: {g:?} for {w:?}");
+    }
+    assert!(apart(got[patch], plain[patch]) > 3.0, "{what}: {:?}", got[patch]);
+}
+
+fn corrections() -> [Value; 3] {
+    [
+        json!({"exposure": 0.3}),
+        json!({"contrast": 130, "saturation": 60, "hue": 20}),
+        json!({"gamma": [0.1, 0, 0, 0.2], "gain": [1, 1.2, 1, 1]}),
+    ]
+}
+
+/// A clip in another colour (`base`): none, its primaries, its wheels, a look.
+fn bases() -> [Value; 5] {
+    let lut: Vec<f64> =
+        (0..8).flat_map(|i| [i & 1, i >> 1 & 1, i >> 2 & 1]).map(|v| 0.1 + 0.8 * f64::from(v)).collect();
+    [
+        json!({}),
+        json!({"exposure": 0.2}),
+        json!({"exposure": 0.2, "saturation": 120}),
+        json!({"grade": {"gain": [1.1, 1, 1, 1]}}),
+        json!({"lut": {"id": "l", "name": "l", "size": 2, "data": lut}, "lutIntensity": 60}),
+    ]
+}
+
+#[test]
+fn an_hdr_master_keeps_what_no_correction_selects() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("secondaries-hdr-rest");
+    // Rec. 2020's own colours are below zero in Rec. 709 light; the last two are under black and
+    // over the nominal white.
+    let patches = [
+        [0.45, 0.45, 0.45],
+        [0.1, 0.55, 0.1],
+        [0.55, 0.1, 0.1],
+        [0.1, 0.1, 0.55],
+        [0.1, 0.55, 0.55],
+        [0.5, 0.45, 0.4],
+        [0.7, 0.7, 0.7],
+        [0.4, 0.5, 0.35],
+        [-0.03, -0.03, -0.03],
+        [1.04, 1.04, 1.04],
+    ];
+    for (signal, trc) in [(SignalCurve::Pq, "smpte2084"), (SignalCurve::Hlg, "arib-std-b67")] {
+        for source in ["smpte2084", "arib-std-b67"] {
+            let path = dir.join(format!("{trc}-{source}.mkv"));
+            tm::chart(&path, &patches, false, 2, &format!("color_primaries=bt2020:color_trc={source}"));
+            let mut e = Engine::new(&gpu, EngineOptions::default());
+            e.set_program(Some(splice_engine::colour::Program { signal })).unwrap();
+            for base in bases() {
+                for c in corrections() {
+                    only(&mut e, &gpu, |more| single(&path, more), &base, &c, 5);
+                }
+            }
+            // The exported file, as its reader gets it (ProRes: a code or two either way).
+            let one = json!([{"id": 1, "window": over(5, 5), "correction": {"exposure": 0.3}}]);
+            let mut file = |name: &str, more: Value| {
+                use splice_engine::{ColorSpace, ExportOptions};
+                let out = dir.join(format!("{trc}-{source}-{name}.mov"));
+                let mut o = ExportOptions::picture(splice_media::encode::VideoCodec::parse("prores_4444").unwrap());
+                o.color_space = if signal == SignalCurve::Pq { ColorSpace::Pq } else { ColorSpace::Hlg };
+                let p = single(&path, with(more, json!({"duration": 2.0 / 24.0})));
+                splice_engine::export::export(&mut e, &gpu, &p, &out, o).unwrap();
+                let out = out.to_str().unwrap();
+                let args = ["-i", out, "-frames:v", "1", "-pix_fmt", "yuv444p10le", "-f", "rawvideo", "-"];
+                let bytes = tm::ffmpeg_output(&args);
+                let codes: Vec<i32> = bytes.chunks(2).map(|b| i32::from(u16::from_le_bytes([b[0], b[1]]))).collect();
+                let plane = codes.len() / 3;
+                let middle = |i: usize| p.width as usize * 16 + tm::PATCH as usize * i + 16;
+                (0..patches.len()).map(|i| [0, 1, 2].map(|c| codes[c * plane + middle(i)])).collect::<Vec<_>>()
+            };
+            if signal == SignalCurve::Pq || source == trc {
+                let (plain, got) = (file("plain", json!({})), file("one", secondaries(one)));
+                for (i, (a, b)) in plain.iter().zip(&got).enumerate() {
+                    let most = (0..3).map(|c| (a[c] - b[c]).abs()).max().unwrap();
+                    assert!(if i == 5 { most > 8 } else { most <= 2 }, "{source} as {trc}, patch {i}: {a:?}, {b:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_sdr_picture_keeps_what_no_correction_selects() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("secondaries-sdr-rest");
+    // Codes 30 and 1000 are under black and over white; and colours of which a part is.
+    let of = |code: f64| [(code - 64.0) / 876.0; 3];
+    let odd = [[1.06, 0.4, -0.03], [-0.05, 0.9, 0.2], [0.3, 0.2, 1.05]];
+    let patches =
+        [&[[0.6, 0.4, 0.3], of(30.0), of(1000.0), of(4.0), of(1019.0)][..], &odd, &[of(64.0), of(940.0)]].concat();
+    let path = dir.join("codes.mkv");
+    tm::chart(&path, &patches, false, 2, "");
+    let linear = Engine::new(&gpu, EngineOptions { blend: splice_engine::BlendSpace::Linear, ..Default::default() });
+    let mut engines = [Engine::new(&gpu, EngineOptions::default()), linear];
+    let all = bases().into_iter().flat_map(|b| corrections().map(|c| (b.clone(), c)));
+    for (e, (base, c)) in (0..2).flat_map(|e| all.clone().map(move |x| (e, x))) {
+        let e = &mut engines[e];
+        only(e, &gpu, |more| single(&path, more), &base, &c, 0);
+        only(e, &gpu, |more| single(&path, with(more, json!({"opacity": 70}))), &base, &c, 0);
+        // The same on an adjustment clip.
+        let adjusted = |more: Value| {
+            let adjustment =
+                json!({"id": "a", "name": "a", "src": "", "type": "video", "duration": 2, "adjustment": true});
+            let over =
+                json!({"id": "d", "mediaId": "a", "type": "video", "track": 2, "start": 0, "duration": 2, "in": 0});
+            project(&sequence(json!([media(&path), adjustment]), json!([clip(json!({})), with(over, more)])))
+        };
+        only(e, &gpu, adjusted, &base, &c, 0);
+    }
+    // Sources that come into the working signal another way: HDR ones tone mapped, sRGB.
+    for tags in ["color_primaries=bt2020:color_trc=smpte2084", "color_trc=iec61966-2-1"] {
+        let path = dir.join("tagged.mkv");
+        tm::chart(&path, &patches, false, 2, tags);
+        for e in &mut engines {
+            e.release();
+            only(e, &gpu, |more| single(&path, more), &json!({}), &corrections()[1], 0);
+        }
+    }
+}
+
+/// A soft edge on colours that a correction cuts, or that are outside Rec. 709: from what was there
+/// to the corrected without a step.
+#[test]
+fn a_soft_edge_has_no_step() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("secondaries-soft");
+    let pq = "color_primaries=bt2020:color_trc=smpte2084";
+    let (mut file, mut n) = (0, 0);
+    for (program, tags, colours) in [
+        (None, "", vec![[1.06; 3], [-0.03; 3], [1.05, 0.4, -0.03]]),
+        (Some(SignalCurve::Pq), pq, vec![[0.1, 0.55, 0.1], [-0.03; 3], [0.7; 3]]),
+        (Some(SignalCurve::Hlg), pq, vec![[0.1, 0.55, 0.1], [0.5; 3]]),
+    ] {
+        for colour in colours {
+            file += 1;
+            let path = dir.join(format!("{file}.mkv"));
+            tm::chart(&path, &[colour; 10], false, 2, tags);
+            let mut e = Engine::new(&gpu, EngineOptions::default());
+            e.set_program(program.map(|signal| splice_engine::colour::Program { signal })).unwrap();
+            let window = json!({"shape": "ellipse", "x": 50, "y": 50, "width": 40, "height": 200, "feather": 50});
+            for c in corrections() {
+                let one = secondaries(json!([{"id": 1, "window": window, "correction": c}]));
+                let p = single(&path, one);
+                // The first and the last step of the edge, and what lies between them. In a picture
+                // eight times as wide a true step stays, a steep place (PQ next to black) does not.
+                let mut steps = |scale: u32| {
+                    let (w, h) = (p.width * scale, p.height * scale);
+                    let (tex, ..) = e.render_frame(&gpu, &p, 0, w, h, Strictness::Export).unwrap();
+                    let (w, h, px) = splice_render::read_texture(&gpu, &tex).unwrap();
+                    let at = |x: u32| ((h / 2 * w + x) * 4) as usize;
+                    let row: Vec<_> = (0..w / 2).map(at).map(|i| [px[i], px[i + 1], px[i + 2]]).collect();
+                    let (out, inside) = (row[0], row[row.len() - 1]);
+                    let first = |mut d: Box<dyn Iterator<Item = f32>>| d.find(|d| *d > 0.0).unwrap_or(0.0);
+                    let begins = first(Box::new(row.iter().map(|p| apart(*p, out))));
+                    let ends = first(Box::new(row.iter().rev().map(|p| apart(*p, inside))));
+                    (begins, ends, apart(out, inside))
+                };
+                let ((a, b, whole), (a8, b8, _)) = (steps(1), steps(8));
+                assert!(
+                    a8 < 0.5 * a + 0.5 && b8 < 0.5 * b + 0.5,
+                    "{program:?} {colour:?} {c}: {a} and {b} of {whole}, then {a8} and {b8}"
+                );
+                n += usize::from(whole > 3.0);
+            }
+        }
+    }
+    assert!(n > 15, "{n} of them do something");
 }

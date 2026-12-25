@@ -239,10 +239,18 @@ monitor and the export (`splice-render` `colour`).
     limits one correction.
   - *Correction*: the primary's formulas and order (contrast about the pivot, saturation with the
     hue turned in Rec. 709 Cb/Cr, exposure and white balance, wheels), mixed in by the selection.
-    No curves.
+    No curves. One step differs: the primary cuts to 0..1 after the saturation, as the reference
+    does, and a correction does not until after the exposure. A colour that the saturation pushed
+    over white and the exposure takes down again keeps its shading and hue; the primary makes it flat and brown
+    (saturation 200 with exposure −1.2 is the case; without such a pair the two are the same).
+  - *What is not selected* is, to the bit, what it is without the corrections, in SDR and in HDR
+    programs: codes under black and over white, and colours outside Rec. 709, stay. A soft edge
+    goes over from it without a step. In an SDR program the corrected part is cut to 0..1. (A clip
+    with a primary grade or a look is cut by those everywhere, with corrections or without.)
   - *HDR programs*: where a grade is allowed (HDR and log sources), the signal is the light encoded
-    at 1/2.4 with reference white at 1.0, and nothing is clipped: below white a selection is the
-    monitor's. Anywhere else an active correction is refused as any grade is.
+    at 1/2.4 with reference white at 1.0 (below zero for a colour outside Rec. 709), and light over
+    white is not cut: below white a selection is the monitor's. The wheels, and a look, cut below
+    zero, in the selected part. Anywhere else an active correction is refused as any grade is.
   - `secondary.<id>.<field>` keyframes for the window's values and the correction's numbers. The
     reference's form keeps them in `color.secondaryKeyframes`: it opens and keeps such a
     project and exports it without the corrections. (Split or trimmed at its start there, a clip's

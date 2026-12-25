@@ -855,12 +855,23 @@ impl SpliceApp {
             grade::edit_clip(pr, id, c, |clip| match &edit {
                 KeyEdit::Value(v) => grade::set_value(clip, p, local, *v, frame),
                 KeyEdit::Add => {
-                    let v = grade::value_at(clip, p, local);
-                    grade::set_key(clip, p, local, v, frame);
+                    for p in grade::together(p) {
+                        let v = grade::value_at(clip, p, local);
+                        grade::set_key(clip, p, local, v, frame);
+                    }
                 }
-                KeyEdit::Remove => missing = !grade::remove_key(clip, p, local, frame),
-                KeyEdit::Animate(on) => grade::set_animated(clip, p, *on, local, frame),
-                KeyEdit::Easing(e) => missing = !grade::set_easing(clip, p, local, frame, e.as_deref()),
+                KeyEdit::Remove => {
+                    let gone = grade::together(p).into_iter().filter(|p| grade::remove_key(clip, p, local, frame));
+                    missing = gone.count() == 0;
+                }
+                KeyEdit::Animate(on) => {
+                    grade::together(p).into_iter().for_each(|p| grade::set_animated(clip, p, *on, local, frame));
+                }
+                KeyEdit::Easing(e) => {
+                    let e = e.as_deref();
+                    let set = grade::together(p).into_iter().filter(|p| grade::set_easing(clip, p, local, frame, e));
+                    missing = set.count() == 0;
+                }
             })
         })?;
         if missing {
