@@ -227,7 +227,7 @@ fn a_correction_s_window_follows_and_stays_the_user_s() {
     let media = film(&dir, "a.mp4", Moving { thing: &along, ..Default::default() });
     let Some((mut h, clip)) = opened(&dir, &media, along(10.0), Tab::Colour) else { return };
     go(&mut h, 10);
-    // Asked for before there is a track: no edit, and the track has it.
+    // Chosen before there is a track: no edit, and the track has it. (Both are on to begin with.)
     let none = depth(&h);
     click(&mut h, "Correction 1 window follows size");
     let (steps, was) = (depth(&h), mask_of(&h, &clip, WINDOW));
@@ -238,10 +238,12 @@ fn a_correction_s_window_follows_and_stays_the_user_s() {
     let now = mask_of(&h, &clip, WINDOW);
     assert_eq!(Mask { track: None, ..now.clone() }, was);
     let flags = now.track.as_ref().map(|t| (t.scale, t.rotation));
-    assert_eq!(flags, Some((Some(true), None)));
+    assert_eq!(flags, Some((None, Some(true))));
     assert_eq!(track_of(&h, &clip, MASK), None);
     assert!(says(&h, "Tracked Correction 1 window over 48 frames"));
     assert!(says(&h, "Tracked 01:00:00:00 – 01:00:01:23"));
+    // (Both ways it comes back to where it began.)
+    assert_eq!(h.state().doc.editor.time, time(10));
     for i in [0, 24, 47] {
         go(&mut h, i);
         is_on(&mut h, WINDOW, along(i as f64), [0.0; 2]);
@@ -294,7 +296,8 @@ fn a_mask_is_stepped_and_grows_and_turns_when_asked() {
     track(&mut h, "Track mask 1 one frame back");
     assert_eq!(h.state().doc.editor.time, time(4));
     track(&mut h, FORWARD);
-    // Its size: only the place follows until it is asked for more, at any time.
+    assert_eq!(h.state().doc.editor.time, time(47), "it is where the tracking ended");
+    // Its size and rotation are followed, until one is not wanted.
     go(&mut h, 40);
     let width = |h: &mut App<'_>| {
         let (a, b) = (handle(h, MASK, Handle::Size(-1.0, -1.0)), handle(h, MASK, Handle::Size(1.0, 1.0)));
@@ -304,17 +307,19 @@ fn a_mask_is_stepped_and_grows_and_turns_when_asked() {
         let (a, b) = (handle(h, MASK, Handle::Size(-1.0, -1.0)), handle(h, MASK, Handle::Size(1.0, -1.0)));
         (b - a).angle()
     };
-    let (small, steps) = (width(&mut h), depth(&h));
-    assert!(tilt(&mut h).abs() < 1e-3);
-    click(&mut h, "mask 1 follows size");
-    assert_eq!(depth(&h), steps + 1);
-    let grown = f64::from(width(&mut h) / small);
-    let is = thing(40.0)[2] / thing(5.0)[2];
-    assert!((grown - is).abs() < 0.02, "{grown}, not {is}");
-    assert!(tilt(&mut h).abs() < 1e-3);
-    click(&mut h, "mask 1 follows rotation");
+    let (large, steps) = (width(&mut h), depth(&h));
     let (turned, is) = (f64::from(tilt(&mut h)), thing(40.0)[3] - thing(5.0)[3]);
     assert!((turned - is).abs() < 0.02, "{turned}, not {is}");
+    click(&mut h, "mask 1 follows size");
+    assert_eq!(depth(&h), steps + 1);
+    let grown = f64::from(large / width(&mut h));
+    let is = thing(40.0)[2] / thing(5.0)[2];
+    assert!((grown - is).abs() < 0.02, "{grown}, not {is}");
+    assert!((f64::from(tilt(&mut h)) - turned).abs() < 1e-3);
+    click(&mut h, "mask 1 follows rotation");
+    assert!(tilt(&mut h).abs() < 1e-3);
+    click(&mut h, "mask 1 follows size");
+    click(&mut h, "mask 1 follows rotation");
     // Its size dragged on the grown mask: the corner stays under the pointer.
     let from = handle(&mut h, MASK, Handle::Size(1.0, 1.0));
     let to = from + vec2(20.0, 14.0);
@@ -429,14 +434,42 @@ fn a_result_waits_for_a_drag_and_stop_keeps_what_there_is() {
     h.step();
     assert!(says(&h, "Tracking mask 1…"));
     press_on(&mut h, "Stop tracking");
+    let stop = Instant::now();
     step_until(&mut h, "the stop", |a| !a.tracking_now());
+    h.step();
+    // The second click of a double click on Stop hits nothing that has come to its place.
+    let steps = depth(&h);
+    h.get_by_label("mask 1 follows size").click();
+    h.step();
+    if stop.elapsed() < Duration::from_millis(400) {
+        assert_eq!(depth(&h), steps);
+    }
+    std::thread::sleep(Duration::from_millis(500));
     settle(&mut h);
     let list = track_of(&h, &second, MASK).expect("what was followed is kept");
     let frames = list.runs[0].path.list().len();
     assert!((3..240).contains(&frames), "{frames}");
-    assert!(says(&h, &format!("Tracked mask 1 over {frames} frames.")));
-    // Past its end it stands still, and the panel says so.
+    assert!(says(&h, &format!("Tracked mask 1 over {frames} frames. You stopped it at")));
+    assert!(says(&h, "from there it stands still"));
+    // Again: what there was goes on from where the second one is stopped.
+    let (size, steps) = (track_of(&h, &second, MASK).unwrap().scale, depth(&h));
     let start = clip_of(&h, &second).start;
+    run(&mut h, Command::Seek(start));
+    track(&mut h, FORWARD);
+    run(&mut h, Command::Seek(start));
+    press_on(&mut h, FORWARD);
+    step_until(&mut h, "a few frames", |a| a.tracking_progress().is_some_and(|p| p > 0.03));
+    press_on(&mut h, "Stop tracking");
+    step_until(&mut h, "the stop", |a| !a.tracking_now());
+    settle(&mut h);
+    assert!(says(&h, "from there the old track goes on"), "{}", status(&h));
+    let all = track_of(&h, &second, MASK).unwrap();
+    assert_eq!((all.spans().len(), all.runs[0].path.list().len(), all.scale), (1, 240, size));
+    while depth(&h) > steps {
+        run(&mut h, Command::Action(Action::Undo));
+    }
+    assert_eq!(track_of(&h, &second, MASK).unwrap().runs[0].path.list().len(), frames);
+    // Past its end it stands still, and the panel says so.
     run(&mut h, Command::Seek(start + time(239)));
     assert!(says(&h, "Not tracked at this frame"));
     run(&mut h, Command::Seek(start + time(1)));
@@ -578,4 +611,151 @@ fn a_pasted_grade_brings_its_track_only_to_the_same_file() {
     assert_eq!(track_of(&h, &clip, WINDOW), of);
     assert!(says(&h, "another file than the one it was tracked in"));
     is_on(&mut h, WINDOW, along(0.0), [0.0; 2]);
+}
+
+/// The mask dragged back onto the thing at one frame, and tracked on from there: what was tracked
+/// before that frame is drawn where it was. No keyframe is needed.
+#[test]
+fn put_right_by_hand_at_a_frame_the_part_before_it_stays() {
+    let _one = serial();
+    let dir = common::scratch("track-put-right");
+    let media = film(&dir, "a.mp4", Moving { thing: &along, ..Default::default() });
+    let Some((mut h, clip)) = opened(&dir, &media, along(0.0), Tab::Effects) else { return };
+    track(&mut h, FORWARD);
+    let move_by = |h: &mut App<'_>, by: [f32; 2]| {
+        let from = handle(h, MASK, Handle::Move);
+        drag(h, from, from + vec2(by[0], by[1]));
+    };
+    let off = |h: &mut App<'_>, frame: i64| {
+        go(h, frame);
+        let (m, is) = (middle(h, MASK), along(frame as f64));
+        [m[0] - is[0], m[1] - is[1]]
+    };
+    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < 1.0;
+    // Twice at frame 16, and tracked on.
+    go(&mut h, 16);
+    move_by(&mut h, [6.0, 0.0]);
+    move_by(&mut h, [0.0, 18.0]);
+    let by = off(&mut h, 16);
+    assert!(by[0] > 1.0 && by[1] > 5.0, "{by:?}");
+    // (Until then all of it has moved.)
+    assert!(near(off(&mut h, 8), by));
+    go(&mut h, 16);
+    track(&mut h, FORWARD);
+    for (frame, by) in [(0, [0.0; 2]), (8, [0.0; 2]), (15, [0.0; 2]), (16, by), (30, by), (47, by)] {
+        let is = off(&mut h, frame);
+        assert!(near(is, by), "frame {frame}: {is:?}, not {by:?}");
+    }
+    // The other way: at frame 30, and what is after it stays.
+    go(&mut h, 30);
+    move_by(&mut h, [0.0, -18.0]);
+    let back = off(&mut h, 30);
+    track(&mut h, "Track mask 1 backward from the playhead");
+    for (frame, by) in [(0, back), (20, back), (30, back), (31, by), (47, by)] {
+        let is = off(&mut h, frame);
+        assert!(near(is, by), "frame {frame}: {is:?}, not {by:?}");
+    }
+    // Moved, and tracked on from another frame: moved everywhere, as it was shown. And one that
+    // was undone counts for nothing.
+    go(&mut h, 40);
+    move_by(&mut h, [0.0, 18.0]);
+    run(&mut h, Command::Action(Action::Undo));
+    go(&mut h, 40);
+    track(&mut h, FORWARD);
+    assert!(near(off(&mut h, 35), by));
+    go(&mut h, 40);
+    move_by(&mut h, [0.0, 18.0]);
+    let more = off(&mut h, 35);
+    go(&mut h, 42);
+    track(&mut h, FORWARD);
+    assert!(more[1] > by[1] + 5.0 && near(off(&mut h, 35), more) && near(off(&mut h, 46), more));
+    assert!(track_of(&h, &clip, MASK).is_some());
+}
+
+/// Where the new track loses the thing the old one is taken away, and that is said; where it
+/// cannot begin, the old one is as it was, and that is said too.
+#[test]
+fn an_old_track_is_not_left_behind_unsaid() {
+    let _one = serial();
+    let dir = common::scratch("track-left");
+    let thing = |t: f64| [300.0 + 12.0 * t, 180.0, 1.0, 0.0];
+    let media = film(&dir, "a.mp4", Moving { thing: &thing, ..Default::default() });
+    let Some((mut h, clip)) = opened(&dir, &media, thing(0.0), Tab::Effects) else { return };
+    track(&mut h, FORWARD);
+    assert!(!says(&h, "removed"));
+    let right = track_of(&h, &clip, MASK).unwrap();
+    // As a track that did not notice: it stays in the picture to the end.
+    let mut list = right.runs[0].path.list().to_vec();
+    let last = *list.last().unwrap();
+    let step = list[1].time - list[0].time;
+    let lost = 48 - list.len() as i64;
+    (1..=lost).for_each(|i| list.push(splice_model::track::Sample { time: last.time + i * step, ..last }));
+    let mut wrong = right.clone();
+    wrong.runs[0].path = splice_model::track::Samples::new(&list).unwrap();
+    let mut fx = ClipFx::of(&clip_of(&h, &clip));
+    fx.effects.as_mut().unwrap().masks.as_mut().unwrap()[0].track = Some(wrong.clone());
+    run(&mut h, Command::SetFx(clip.clone(), Box::new(fx)));
+    assert!(says(&h, "Tracked 01:00:00:00 – 01:00:01:23"));
+    go(&mut h, 5);
+    track(&mut h, FORWARD);
+    assert!(says(&h, "it leaves the picture there"));
+    assert!(says(&h, &format!("What the old track had beyond that is removed ({lost} frames).")), "{}", status(&h));
+    assert_eq!(track_of(&h, &clip, MASK).unwrap().spans(), right.spans());
+    run(&mut h, Command::Seek(time(47)));
+    assert!(says(&h, "Not tracked at this frame"));
+    // Begun where there is nothing: refused, nothing is changed.
+    run(&mut h, Command::Action(Action::Undo));
+    go(&mut h, 46);
+    let mut fx = ClipFx::of(&clip_of(&h, &clip));
+    fx.effects.as_mut().unwrap().masks.as_mut().unwrap()[0].x = Some(-100.0);
+    run(&mut h, Command::SetFx(clip.clone(), Box::new(fx)));
+    let steps = depth(&h);
+    track(&mut h, FORWARD);
+    assert!(says(&h, "What was tracked before is as it was."), "{}", status(&h));
+    assert_eq!((depth(&h), track_of(&h, &clip, MASK)), (steps, Some(wrong)));
+    assert_eq!(h.state().doc.editor.time, time(46));
+}
+
+/// While it tracks the monitor goes along with the mask on the thing, until the user goes
+/// elsewhere.
+#[test]
+fn the_monitor_goes_along() {
+    let _one = serial();
+    let dir = common::scratch("track-along");
+    let slow = |t: f64| along(t / 6.0);
+    let media = film(&dir, "long.mp4", Moving { frames: 240, thing: &slow, ..Default::default() });
+    let Some((mut h, clip)) = opened(&dir, &media, slow(0.0), Tab::Effects) else { return };
+    let on = |h: &mut App<'_>, elsewhere: Option<i64>| {
+        go(h, 0);
+        press_on(h, FORWARD);
+        let mut seen = Vec::new();
+        while h.state().tracking_now() {
+            h.step();
+            let a = h.state();
+            let at = a.doc.editor.time;
+            if a.program.renderer.shown() == Some((at, false)) && at > Time::ZERO && seen.last() != Some(&at) {
+                seen.push(at);
+                // Nothing of it is in the project yet.
+                assert!(track_of(h, &clip, MASK).is_none());
+                let frame = rate().frame_floor(at);
+                let m = middle(h, MASK);
+                let is = slow(frame as f64);
+                if h.state().tracking_now() {
+                    assert!((m[0] - is[0]).hypot(m[1] - is[1]) < 1.5, "frame {frame}: {m:?}, not {is:?}");
+                }
+                if let Some(to) = elsewhere {
+                    h.state_mut().run(Command::Seek(time(to))).unwrap();
+                    step_until(h, "the track", |a| !a.tracking_now());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        seen.len()
+    };
+    let seen = on(&mut h, None);
+    assert!(seen >= 2, "{seen}");
+    assert_eq!(h.state().doc.editor.time, time(239));
+    run(&mut h, Command::Action(Action::Undo));
+    on(&mut h, Some(7));
+    assert_eq!(h.state().doc.editor.time, time(7));
 }

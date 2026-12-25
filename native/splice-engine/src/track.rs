@@ -22,12 +22,12 @@ use std::sync::{Arc, Mutex};
 use splice_media::{FrameIndex, VideoDecoder, VideoOptions};
 use splice_model::edit::curves;
 use splice_model::schema::{Clip, ClipKind, Media};
-use splice_model::track::{self as model, Place, Pose, Run, Sample, Samples, Target, Track, micros};
+use splice_model::track::{self as model, End, Place, Pose, Run, Sample, Samples, Target, Track, micros};
 use splice_model::{FrameRate, Project, Time};
 use splice_render::{Affine, Mask};
 
 use crate::plan::{self, Pick};
-use crate::tracker::{Luma, Rect, Region, Similar, Tracker};
+use crate::tracker::{Luma, Rect, Region, Similar, State, Tracker};
 
 pub use crate::tracker::Lost;
 
@@ -234,16 +234,32 @@ pub struct Job {
     /// How far to go in the file, back and on.
     back: Option<(Time, bool)>,
     on: Option<(Time, bool)>,
-    /// The mask as the user set it, at this frame.
+    /// How far back and on an old track goes on from the new one, or is taken away where the thing
+    /// was lost; what is beyond stays as it is.
+    limits: [i64; 2],
+    /// The mask as the user set it, at this frame, and as it was before it was put right here.
     mask: Mask,
+    moved: Option<Mask>,
     old: Option<Track>,
     stabilised: Option<crate::effects::StabilizePlan>,
     /// One timeline frame only.
     step: bool,
+    /// The bytes of pictures held to go backwards, at most.
+    held: usize,
+}
+
+impl Job {
+    /// It with other room for the pictures held to go backwards (for tests: that much of a film
+    /// is long).
+    #[doc(hidden)]
+    pub fn holding(self, held: usize) -> Job {
+        Job { held, ..self }
+    }
 }
 
 /// Follows what `target` of a clip is on, from timeline frame `frame` on (`within`: not past these
-/// timeline frames, the end not included).
+/// timeline frames, the end not included). `moved`: the mask as it was before the user put it
+/// right at this frame; what was tracked beyond the new track's reach stays where it was with it.
 pub fn prepare(
     project: &Project,
     clip: &str,
@@ -251,6 +267,7 @@ pub fn prepare(
     frame: i64,
     way: Way,
     within: Option<(i64, i64)>,
+    moved: Option<&splice_model::schema::Mask>,
 ) -> Result<Job, String> {
     let (shown, _) = Shown::of(project, clip)?;
     let (mut first, mut stop) = shown.frames;
@@ -258,6 +275,8 @@ pub fn prepare(
         return Err("Move the playhead onto the clip, to a frame where the mask is on what it is to follow.".into());
     }
     let mut end = "clip's";
+    // (The clip's end is no end of its file: nothing that goes on past it is kept.)
+    let ends = within.map_or([true; 2], |(a, b)| [a <= first, b >= stop]);
     if let Some((a, b)) = within {
         (first, stop, end) = (first.max(a), stop.min(b), "marked range's");
         if !(first..stop).contains(&frame) {
@@ -268,7 +287,7 @@ pub fn prepare(
     let mask = target.of(c).ok_or("This mask or window is not there any more.")?;
     let local = (project.frame_rate.frames(frame) - c.start).as_secs_f64();
     let step = project.frame_rate.frame().as_secs_f64();
-    let drawn = match target {
+    let drawn = |mask: &splice_model::schema::Mask| match target {
         Target::Mask(n) => crate::effects::render_mask(&crate::effects::mask_at(c, n, mask, local, step)),
         Target::Window(id) => crate::secondary::window_at(c, id, mask, local),
     };
@@ -286,18 +305,24 @@ pub fn prepare(
         let which = if matches!(way, Way::Backward | Way::Step(false)) { "first" } else { "last" };
         return Err(format!("This is the {end} {which} frame."));
     }
+    let of = |f: i64, free: bool, none: i64| if free { none } else { micros(shown.source(f).0) };
+    let mut limits = [of(first, ends[0], i64::MIN), of(stop - 1, ends[1], i64::MAX)];
     if shown.backwards() {
         std::mem::swap(&mut back, &mut on);
+        limits = [of(stop - 1, ends[1], i64::MIN), of(first, ends[0], i64::MAX)];
     }
     let stabilised = crate::effects::effects_at(c, local, step).and_then(|e| e.stabilize);
     Ok(Job {
         here: shown.source(frame),
         back,
         on,
-        mask: drawn,
+        limits,
+        mask: drawn(mask),
+        moved: moved.map(drawn),
         old: mask.track.clone(),
         stabilised,
         step: matches!(way, Way::Step(_)),
+        held: HELD,
     })
 }
 
@@ -319,9 +344,22 @@ pub struct Found {
     /// The frames followed: the first and last one's time in the file, and how many.
     pub range: (Time, Time),
     pub frames: usize,
+    /// How many frames of the old track were taken away beyond them, where the thing was lost.
+    pub gone: usize,
     /// Why it did not get to where it was to go, back and on.
-    pub back: Option<Lost>,
-    pub on: Option<Lost>,
+    pub back: Option<Ended>,
+    pub on: Option<Ended>,
+}
+
+/// Why a track ends before it got to where it was to go.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Ended {
+    /// The thing was lost.
+    Lost(Lost),
+    /// The user stopped it.
+    Stopped,
+    /// A frame could not be read: why.
+    Unread(String),
 }
 
 impl Lost {
@@ -351,6 +389,15 @@ impl Under {
         // (Its hard shape, whatever it selects.)
         let mask = Mask { feather: 0.0, opacity: 1.0, invert: false, ..mask.clone() };
         Under { mask, shown, held, aspect, part }
+    }
+
+    /// The share of the picture it covers.
+    fn area(&self) -> f64 {
+        let [x0, y0, x1, y1] = self.bounds();
+        let n = 32;
+        let of = |i: usize, a: f64, b: f64| a + (b - a) * (i as f64 + 0.5) / n as f64;
+        let inside = (0..n * n).filter(|i| self.depth([of(i % n, x0, x1), of(i / n, y0, y1)]).is_some()).count();
+        (x1 - x0) * (y1 - y0) * inside as f64 / (n * n) as f64
     }
 }
 
@@ -397,7 +444,7 @@ struct Reader {
     decoder: VideoDecoder,
     index: Arc<FrameIndex>,
     start: Time,
-    by: u32,
+    by: f64,
     /// The frame the decoder gives next.
     next: usize,
 }
@@ -430,6 +477,17 @@ pub fn run(
     store: Option<&crate::stabilize::Store>,
     progress: &mut dyn FnMut(usize, usize) -> Go,
 ) -> Result<Found, String> {
+    follow(job, path, store, progress, &mut |_| {})
+}
+
+/// [`run`]; `now` gets the place at each frame that was followed, as a track of that frame only.
+fn follow(
+    job: &Job,
+    path: &Path,
+    store: Option<&crate::stabilize::Store>,
+    progress: &mut dyn FnMut(usize, usize) -> Go,
+    now: &mut (dyn FnMut(Track) + Send),
+) -> Result<Found, String> {
     let failed = |e: String| format!("{}: {e}", path.display());
     if splice_raw::vendor::detect(path).is_some() {
         return Err("Camera RAW cannot be tracked.".into());
@@ -453,13 +511,11 @@ pub fn run(
 
     let frame = decoder.seek_frame(here as u64).map_err(|e| failed(e.to_string()))?;
     let (w, h) = (frame.width, frame.height);
-    let by = Luma::factor(w);
-    let one = Luma::of(&frame, by)?;
     let par = frame.sample_aspect_ratio.map_or(1.0, |r| r.to_f64()).clamp(0.01, 100.0);
-    drop(frame);
     let aspect = f64::from(w) * par / f64::from(h);
-    let part = [one.w as f64 * f64::from(by) / f64::from(w), one.h as f64 * f64::from(by) / f64::from(h)];
-    let mut reader = Reader { decoder, index, start, by, next: here + 1 };
+    let rate = (index.len() - 1) as f64
+        / index.time_of_model(index.pts[index.len() - 1]).map_or(0.0, |t| t.as_secs_f64()).max(1e-3);
+    let mut reader = Reader { decoder, index, start, by: 1.0, next: here + 1 };
 
     // Where the mask is drawn at this frame, and what of the file that is.
     let held = job.stabilised.as_ref().and_then(|s| held_at(s, store?, path, here, w, h)).unwrap_or(Pose::IDENTITY);
@@ -471,11 +527,29 @@ pub fn run(
         TrackPlan::of(Target::Mask(0), None, t, time, pick).drawn(Some(&held), aspect)
     });
     let middle = [job.mask.x, job.mask.y];
+    // (The old track as it is kept: for the mask where it now is, drawn where it was.)
+    let kept = match (old, &job.moved) {
+        (Some(t), Some(m)) => {
+            let to = &job.mask;
+            let scale = ((m.w * m.h) / (to.w * to.h)).sqrt();
+            let by = Pose { anchor: middle, at: [m.x, m.y], scale, rotation: m.angle - to.angle };
+            Some(t.as_before(&by, aspect).map_err(|e| format!("This track cannot be kept: {e}."))?)
+        }
+        _ => job.old.clone(),
+    };
     let near = |a: &[f64; 2]| (a[0] - middle[0]).hypot(a[1] - middle[1]) <= SAME;
     let mine = splice_model::track::time_of(reader.time(here));
-    let anchor = old.and_then(|t| t.anchor_at(mine)).filter(near).unwrap_or(middle);
+    let anchor =
+        kept.as_ref().filter(|t| t.file == file).and_then(|t| t.anchor_at(mine)).filter(near).unwrap_or(middle);
     let from = held.map(shown.map(anchor, aspect), aspect);
     let (size, turn) = was.map_or((held.scale, held.rotation), |p| (p.scale, p.rotation));
+
+    let whole = Under::new(&job.mask, shown, held, aspect, [1.0; 2]);
+    let by = Luma::factor(w, whole.area() * f64::from(w) * f64::from(h) * par);
+    let one = Arc::new(Luma::of(&frame, by)?);
+    drop(frame);
+    let part = [one.w as f64 * by / f64::from(w), one.h as f64 * by / f64::from(h)];
+    reader.by = by;
 
     let pixels = [one.w as f64 / part[0], one.h as f64 / part[1]];
     let sample = |time: i64, s: &Similar, turned: f64| {
@@ -487,6 +561,7 @@ pub fn run(
     };
     let region = || Box::new(Under::new(&job.mask, shown, held, aspect, part));
     let mut samples = vec![sample(reader.time(here), &Similar::NONE, 0.0)];
+    let start_at = samples[0];
     let of = last - first;
     let mut done = 0;
     let mut go = |samples: usize| progress(samples, of);
@@ -496,27 +571,31 @@ pub fn run(
             .to_string(),
         _ => format!("It cannot be followed from this frame: {}.", why.says()),
     };
-    let begin = Tracker::new(&one, par, region()).map_err(none)?;
+    let begin = Tracker::new(&one, par, rate, region()).map_err(none)?;
 
-    // Follows one more frame: its sample, or why not.
-    let step = |t: &mut Tracker, a: &Luma, b: &Luma, time: i64, turned: &mut f64| {
-        t.step(a, b)?;
-        let now = t.now();
+    // Follows one more frame: its sample, and whether it is sure; or why not.
+    let mut step = |t: &mut Tracker, b: Luma, time: i64, turned: &mut f64| {
+        let state = t.step(Arc::new(b))?;
+        let moved = t.now();
         // (Any number of turns, not only the last half one.)
-        let more = now.angle() - *turned;
+        let more = moved.angle() - *turned;
         *turned += more - std::f64::consts::TAU * (more / std::f64::consts::TAU).round();
-        Ok::<_, Lost>(sample(time, &now, *turned))
+        let s = sample(time, &moved, *turned);
+        if let Ok(path) = Samples::new(&[s]) {
+            let runs = vec![Run { anchor, path }];
+            now(Track { file: file.clone(), scale: None, rotation: None, runs, extra: Default::default() });
+        }
+        Ok::<_, Lost>((s, state))
     };
 
-    let (mut lost_on, mut lost_back) = (None, None);
-    let mut stopped = false;
-    let one = Arc::new(one);
+    let (mut ended_on, mut ended_back) = (None, None);
     if last > here {
         // (The next frames are read while this one is followed.)
         let (send, next) = std::sync::mpsc::sync_channel(3);
-        let (mut t, mut a, mut turned) = (begin, one.clone(), 0.0);
+        let (mut t, mut turned) = (begin, 0.0);
+        let mut list = Followed::from(samples[0]);
         let reader = &mut reader;
-        std::thread::scope(|s| {
+        ended_on = std::thread::scope(|s| {
             s.spawn(move || {
                 for n in here + 1..=last {
                     let read = reader.read(n).map(|l| (reader.time(n), l));
@@ -529,32 +608,33 @@ pub fn run(
             while last - here > done {
                 match go(done) {
                     Go::On => {}
-                    Go::Stop => {
-                        stopped = true;
-                        break;
-                    }
+                    Go::Stop => return Ok(Some(Ended::Stopped)),
                     Go::Cancel => return Err(CANCELLED.to_string()),
                 }
-                let Ok(read) = next.recv() else { break };
-                let (time, b) = read.map_err(failed)?;
-                match step(&mut t, &a, &b, time, &mut turned) {
-                    Ok(s) => samples.push(s),
-                    Err(why) => {
-                        lost_on = Some(why);
-                        break;
-                    }
+                let (time, b) = match next.recv() {
+                    Ok(Ok(read)) => read,
+                    Ok(Err(e)) => return Ok(Some(Ended::Unread(e))),
+                    Err(_) => return Ok(Some(Ended::Unread("the file could not be read any further".into()))),
+                };
+                match step(&mut t, b, time, &mut turned) {
+                    Ok(s) => list.add(s),
+                    Err(why) => return Ok(Some(Ended::Lost(why))),
                 }
-                a = Arc::new(b);
                 done += 1;
             }
-            Ok(())
+            Ok(None)
         })?;
+        let (known, doubt) = list.end();
+        samples.extend(known);
+        ended_on = ended_on.or(doubt.then_some(Ended::Lost(Lost::Covered)));
     }
-    if first < here && !stopped {
-        let mut t = Tracker::new(&one, par, region()).map_err(none)?;
-        let (mut a, mut turned, mut behind) = (one.clone(), 0.0, Vec::new());
+    if first < here && ended_on == Some(Ended::Stopped) {
+        ended_back = Some(Ended::Stopped);
+    } else if first < here {
+        let mut t = Tracker::new(&one, par, rate, region()).map_err(none)?;
+        let (mut turned, mut list) = (0.0, Followed::from(start_at));
         done = last - here;
-        let most = (HELD / one.bytes()).max(8);
+        let most = (job.held / one.bytes()).max(8);
         let mut end = here;
         'back: while end > first {
             // The frames before `end`: from a keyframe on, and no more than may be held. (A group
@@ -563,33 +643,51 @@ pub fn run(
             let next = reader.index.keyframe_before(reader.index.pts[low]).map_or(0, |k| k + 1);
             let next = reader.index.keyframes.get(next).and_then(|k| reader.index.number_of(k.pts));
             let from = if low == first { low } else { next.filter(|n| *n > low && *n < end).unwrap_or(low) };
-            let mut held: Vec<Luma> = Vec::with_capacity(end - from);
+            // (What can be read of them after a frame that cannot is followed still.)
+            let mut held: Vec<(usize, Luma)> = Vec::with_capacity(end - from);
+            let mut unread = None;
             for n in from..end {
                 match go(done) {
-                    Go::On => held.push(reader.read(n).map_err(failed)?),
-                    Go::Stop => break 'back,
+                    Go::On => match reader.read(n) {
+                        Ok(l) => held.push((n, l)),
+                        Err(e) => {
+                            held.clear();
+                            unread = Some(e);
+                        }
+                    },
+                    Go::Stop => {
+                        ended_back = Some(Ended::Stopped);
+                        break 'back;
+                    }
                     Go::Cancel => return Err(CANCELLED.into()),
                 }
             }
-            for (i, b) in held.into_iter().enumerate().rev() {
+            for (n, b) in held.into_iter().rev() {
                 match go(done) {
                     Go::On => {}
-                    Go::Stop => break 'back,
+                    Go::Stop => {
+                        ended_back = Some(Ended::Stopped);
+                        break 'back;
+                    }
                     Go::Cancel => return Err(CANCELLED.into()),
                 }
-                let b = Arc::new(b);
-                match step(&mut t, &a, &b, reader.time(from + i), &mut turned) {
-                    Ok(s) => behind.push(s),
+                match step(&mut t, b, reader.time(n), &mut turned) {
+                    Ok(s) => list.add(s),
                     Err(why) => {
-                        lost_back = Some(why);
+                        ended_back = Some(Ended::Lost(why));
                         break 'back;
                     }
                 }
-                a = b;
                 done += 1;
+            }
+            if let Some(e) = unread {
+                ended_back = Some(Ended::Unread(e));
+                break;
             }
             end = from;
         }
+        let (mut behind, doubt) = list.end();
+        ended_back = ended_back.or(doubt.then_some(Ended::Lost(Lost::Covered)));
         behind.reverse();
         behind.append(&mut samples);
         samples = behind;
@@ -598,16 +696,70 @@ pub fn run(
         return Err("The clip shows only one frame of its file here: there is no movement to follow.".into());
     }
     if samples.len() < 2 && of > 0 {
-        return Err(match lost_on.or(lost_back) {
-            Some(why) => none(why),
-            None => CANCELLED.into(),
+        return Err(match ended_on.or(ended_back) {
+            Some(Ended::Lost(why)) => none(why),
+            Some(Ended::Unread(e)) => failed(e),
+            Some(Ended::Stopped) | None => CANCELLED.into(),
         });
     }
     let range = (model::time_of(samples[0].time), model::time_of(samples[samples.len() - 1].time));
     let frames = samples.len();
     let path = Samples::new(&samples).map_err(|e| format!("This track cannot be kept: {e}."))?;
-    let track = Track::joined(job.old.as_ref(), &file, Run { anchor, path }, aspect)?;
-    Ok(Found { track, range, frames, back: lost_back, on: lost_on })
+    let end = |went: bool, ended: &Option<Ended>, limit: i64| match ended {
+        _ if !went => End::Start,
+        None | Some(Ended::Stopped) => End::Reached(limit),
+        Some(Ended::Lost(_) | Ended::Unread(_)) => End::Lost(limit),
+    };
+    let ends = [end(first < here, &ended_back, job.limits[0]), end(last > here, &ended_on, job.limits[1])];
+    let (track, gone) = Track::joined(kept.as_ref(), &file, Run { anchor, path }, ends, aspect)?;
+    Ok(Found { track, range, frames, gone, back: ended_back, on: ended_on })
+}
+
+/// The samples one way from the start: those after the last sure one count only once there is
+/// another.
+struct Followed {
+    /// The first is where it starts.
+    list: Vec<Sample>,
+    sure: usize,
+    /// The last ones where nothing was seen.
+    blind: usize,
+}
+
+impl Followed {
+    fn from(start: Sample) -> Followed {
+        Followed { list: vec![start], sure: 1, blind: 0 }
+    }
+
+    fn add(&mut self, (s, state): (Sample, State)) {
+        // It went straight on through the frames it was not seen in.
+        if state != State::Blind && self.blind > 0 {
+            let to = self.list.len();
+            let from = self.list[to - self.blind - 1];
+            for i in to - self.blind..to {
+                let part = (self.list[i].time - from.time) as f64 / (s.time - from.time) as f64;
+                let mix = |a: f64, b: f64| a + (b - a) * part;
+                self.list[i] = Sample {
+                    time: self.list[i].time,
+                    at: [mix(from.at[0], s.at[0]), mix(from.at[1], s.at[1])],
+                    scale: mix(from.scale, s.scale),
+                    rotation: mix(from.rotation, s.rotation),
+                };
+            }
+        }
+        self.blind = if state == State::Blind { self.blind + 1 } else { 0 };
+        self.list.push(s);
+        if state == State::Sure {
+            self.sure = self.list.len();
+        }
+    }
+
+    /// Those that are known, and whether there were more.
+    fn end(mut self) -> (Vec<Sample>, bool) {
+        let doubt = self.list.len() > self.sure;
+        self.list.truncate(self.sure);
+        self.list.remove(0);
+        (self.list, doubt)
+    }
 }
 
 /// What a tracking says when it was cancelled, or stopped before it had followed a frame.
@@ -637,6 +789,7 @@ pub struct Tracking {
     of: AtomicUsize,
     /// 0: go on; 1: stop; 2: cancel.
     word: AtomicU8,
+    now: Mutex<Option<Track>>,
     result: Mutex<Option<Result<Found, String>>>,
 }
 
@@ -646,6 +799,7 @@ impl Tracking {
             done: AtomicUsize::new(0),
             of: AtomicUsize::new(1),
             word: AtomicU8::new(0),
+            now: Mutex::new(None),
             result: Mutex::new(None),
         });
         let own = t.clone();
@@ -660,9 +814,10 @@ impl Tracking {
                     _ => Go::Cancel,
                 }
             };
+            let mut now = |t| *own.now.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
             // (A panic still ends it: the panel would otherwise wait for ever.)
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run(&job, &path, store.as_ref(), &mut progress)
+                follow(&job, &path, store.as_ref(), &mut progress, &mut now)
             }))
             .unwrap_or_else(|_| Err("Tracking failed unexpectedly.".into()));
             if result.is_ok() {
@@ -677,6 +832,11 @@ impl Tracking {
     /// The share that is done, 0 to 1.
     pub fn progress(&self) -> f32 {
         self.done.load(Ordering::Relaxed) as f32 / self.of.load(Ordering::Relaxed) as f32
+    }
+
+    /// Where the thing is in the last frame that was followed: a track of that frame only.
+    pub fn now(&self) -> Option<Track> {
+        self.now.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Stops it where it is; what was followed is its result.
@@ -702,5 +862,32 @@ fn step_back() {
     // the thread as it is.)
     unsafe {
         libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_of_a_mask_goes_along() {
+        let mask = serde_json::json!({"shape": "ellipse", "expansion": 3, "feather": 4});
+        let project = serde_json::json!({"name": "s", "width": 640, "height": 360, "fps": 24,
+            "media": [{"id": "m", "name": "m", "src": "m.mp4", "type": "video", "duration": 1}],
+            "clips": [{"id": "c", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0,
+                "effects": {"masks": [mask]}}]});
+        let project = splice_model::migrate::open_any(&project.to_string()).unwrap().project;
+        let clip = project.clip("c").unwrap();
+        let mask = Target::Mask(0).of(clip).unwrap();
+        let was = crate::effects::render_mask(&crate::effects::mask_at(clip, 0, mask, 0.0, 0.04));
+        assert!(was.feather > 0.0 && was.expansion > 0.0);
+        let pose = Pose { anchor: [was.x, was.y], at: [0.3, 0.7], scale: 2.5, rotation: 0.4 };
+        let mut m = was.clone();
+        move_mask(&mut m, &pose, 1.5);
+        assert!((m.x - 0.3).abs() < 1e-12 && (m.y - 0.7).abs() < 1e-12);
+        for (a, b) in [(m.w, was.w), (m.h, was.h), (m.feather, was.feather), (m.expansion, was.expansion)] {
+            assert!((a - 2.5 * b).abs() < 1e-12, "{a} of {b}");
+        }
+        assert!((m.angle - was.angle - 0.4).abs() < 1e-12);
     }
 }

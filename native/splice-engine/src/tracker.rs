@@ -2,34 +2,63 @@
 //! on moves, grows and turns. Pictures in, motion out; [`crate::track`] reads the frames and knows
 //! about clips.
 //!
-//! * **Pictures.** The luma of the frames as they are stored ([`Luma`]), made at most
-//!   [`WIDTH`] wide. Of an interlaced frame, the field that is shown first.
+//! The rule above all others: a track that stops is better than a wrong one that nobody notices.
+//!
+//! * **Pictures.** The luma of the frames as they are stored ([`Luma`]); of an interlaced frame,
+//!   the field that is shown first. They are made smaller so far that what is followed is always
+//!   about [`SIZE`] pixels large ([`Luma::factor`]): the same thing is followed by the same points
+//!   and distances in HD and in UHD.
 //! * **Points.** Corners inside the window (Shi and Tomasi's measure: a patch that changes in
-//!   every direction), spread over it, up to [`POINTS`]. Those near its middle count more: a window
-//!   drawn loosely holds some of the background too.
-//! * **From one frame to the next** each is found by Lucas and Kanade's method on a pyramid,
-//!   coarse to fine, and back again; one that does not come back to where it was is not believed.
-//!   Patches are compared after taking out their brightness and contrast, so a change of light is
-//!   no movement.
-//! * **Against drift** each point then keeps to its picture from when it was chosen, turned and
-//!   scaled as the thing is now. Errors add up only as far as points are replaced.
+//!   every direction), spread over it, up to [`POINTS`]. Each keeps the picture it had when it was
+//!   chosen, and never gets another.
+//! * **Each frame** they are looked for by Lucas and Kanade's method on a pyramid, coarse to fine,
+//!   and back again, from where the movement so far says they will be. What counts is a point's
+//!   own picture, turned and scaled as the thing is now; brightness and contrast are taken out of
+//!   it. That a point agrees with the frame before only carries it over a short gap: it says that
+//!   something moves smoothly, not that it is still the same thing.
 //! * **Together** they say one movement, scale and turn: the one that most of them agree on (random
 //!   pairs, then least squares over those that agree). Whatever moves by itself is left out.
-//! * **It stops** rather than guess: when too few of the points that knew the thing are still
-//!   found and agree ([`Lost`]). A new point is only believed after it has gone along with the
-//!   others for some frames, so what comes in front of the thing never becomes it.
+//! * **A new point** counts only after it has gone along with the others, to within [`STRICT`], for
+//!   the better part of a second: something that slides in front of the thing does not.
+//! * **The thing or what is around it.** Points in a ring round the window say how the
+//!   surroundings move. Where the window holds two movements (drawn loosely, or something in
+//!   front), the one that is not theirs and is nearer the middle is the thing's. (Both are asked:
+//!   what is round a face is its body too.)
+//! * **A repeating pattern** (a fence, bricks) fits itself one step further. How far apart its
+//!   repeats are is measured at the start, and no frame may be further from the expected place
+//!   than well under half of that.
+//! * **How sure it is** ([`State`]). The window's ground is divided into cells, and those that had
+//!   something to hold on to at the start are remembered for good: while half of them hold, it is
+//!   sure. Below that it goes on in doubt for a while; the frames in doubt count only when it
+//!   becomes sure again, else the track ends at the last sure one ([`Lost`]).
+
+use std::sync::Arc;
 
 use splice_media::{Family, FieldOrder, ScanType, VideoFrame};
 
-/// The widest picture tracked in, in pixels: UHD is halved.
-pub(crate) const WIDTH: u32 = 1920;
 /// The most points followed at once.
 const POINTS: usize = 90;
 /// Points needed to begin, and to go on.
 const BEGIN: usize = 5;
 const LEAST: usize = 4;
-/// The share of the points there have been that must still agree.
-const SHARE: f64 = 0.35;
+/// The narrowest a picture is made, pixels.
+const NARROW: f64 = 960.0;
+/// The size of a region, the square root of its area in pixels, that the distances below are for.
+const SIZE: f64 = 160.0;
+/// The share of the thing that must be seen to be sure; and to be still there in the last picture,
+/// to go on for a while without.
+const SURE: f64 = 0.45;
+const CARRIED: f64 = 0.4;
+/// How like its picture a point is that needs no successor.
+const WELL: f32 = 0.92;
+/// Frames in a row it may not be found in at all.
+const BLIND: u32 = 3;
+/// Frames in a row a point is found elsewhere before it is a stranger.
+const STRAY: u32 = 3;
+/// Samples each way that a repeating pattern is looked for in, and half of what is compared.
+const REACH: i64 = 24;
+/// So near a place that something is before, nothing new is looked for, pixels: the patches overlap.
+const NEAR: f64 = 10.0;
 /// Half a patch's side.
 const R: usize = 7;
 const SIDE: usize = 2 * R + 1;
@@ -40,11 +69,11 @@ const ALIKE: f32 = 0.75;
 const AS_FIRST: f32 = 0.8;
 /// How far off the way there and back may end, pixels.
 const RETURN: f64 = 0.8;
-/// How far from the common movement a point may be, pixels: the first fit's, and the last's.
-const AGREE: [f64; 2] = [2.5, 1.2];
-/// Frames a new point goes along before it is believed, and a lost one is kept.
-const PROOF: u8 = 3;
-const PATIENCE: u8 = 3;
+/// How far from the common movement a point may be, pixels: from one frame to the next; by its first
+/// picture (a face that turns or speaks is not stiff); and one that is not believed yet.
+const NEXT: f64 = 2.5;
+const AGREE: f64 = 3.0;
+const STRICT: f64 = 1.8;
 
 /// Why the thing is not followed any further.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,7 +86,7 @@ pub enum Lost {
     Covered,
 }
 
-/// A frame's luma, 0 to 65535, smaller by a whole factor.
+/// A frame's luma, 0 to 65535, made smaller.
 pub(crate) struct Luma {
     pub w: usize,
     pub h: usize,
@@ -71,9 +100,12 @@ impl Luma {
         Luma { w, h, v }
     }
 
-    /// By how much a picture this wide is reduced.
-    pub fn factor(width: u32) -> u32 {
-        width.div_ceil(WIDTH).max(1)
+    /// By how much a picture `width` pixels wide is reduced, of which a part of `area` pixels is
+    /// followed: so that this part always has about the same size, whatever the picture's, but a
+    /// large part of a picture is not made smaller than that needs.
+    pub fn factor(width: u32, area: f64) -> f64 {
+        let f = (area.sqrt() / SIZE).min(f64::from(width) / NARROW);
+        if f < 1.2 { 1.0 } else { f }
     }
 
     pub fn bytes(&self) -> usize {
@@ -81,9 +113,9 @@ impl Luma {
     }
 
     /// `frame`'s (R'G'B': ¼R + ½G + ¼B).
-    pub fn of(frame: &VideoFrame, k: u32) -> Result<Luma, String> {
+    pub fn of(frame: &VideoFrame, by: f64) -> Result<Luma, String> {
         let frame = &frame.to_cpu().map_err(|e| e.to_string())?;
-        let k = k.max(1) as usize;
+        let k = by.max(1.0) as usize;
         let (w, h) = (frame.width as usize / k, frame.height as usize / k);
         if w < 4 * SIDE || h < 4 * SIDE {
             return Err("This picture is too small to track in.".into());
@@ -112,7 +144,40 @@ impl Luma {
                 if parts == 1 { work() } else { drop(s.spawn(work)) }
             }
         });
-        Ok(Luma { w, h, v })
+        let all = Luma { w, h, v };
+        Ok(if by > k as f64 { all.shrunk(by / k as f64) } else { all })
+    }
+
+    /// It with `f` samples (1 to 2) to one each way, by the area they cover.
+    fn shrunk(&self, f: f64) -> Luma {
+        // The samples each new one covers, and how much of each.
+        let parts = |n: usize| -> Vec<(usize, [f32; 3])> {
+            let count = (n as f64 / f) as usize;
+            let part = |i: usize| {
+                let (a, b) = (i as f64 * f, (i + 1) as f64 * f);
+                let first = (a as usize).min(n - 3);
+                let of = |k: usize| {
+                    let (x, y) = ((first + k) as f64, (first + k + 1) as f64);
+                    ((b.min(y) - a.max(x)).max(0.0) / f) as f32
+                };
+                (first, [of(0), of(1), of(2)])
+            };
+            (0..count).map(part).collect()
+        };
+        let (across, down) = (parts(self.w), parts(self.h));
+        let mut v = vec![0u16; across.len() * down.len()];
+        let mut line = vec![0f32; self.w];
+        for (out, (y, [a, b, c])) in v.chunks_mut(across.len()).zip(&down) {
+            let row = |i: usize| &self.v[(y + i) * self.w..][..self.w];
+            for (l, ((p, q), r)) in line.iter_mut().zip(row(0).iter().zip(row(1)).zip(row(2))) {
+                *l = f32::from(*p) * a + f32::from(*q) * b + f32::from(*r) * c;
+            }
+            for (o, (x, [a, b, c])) in out.iter_mut().zip(&across) {
+                let [p, q, r] = [line[*x], line[x + 1], line[x + 2]];
+                *o = (p * a + q * b + r * c + 0.5) as u16;
+            }
+        }
+        Luma { w: across.len(), h: down.len(), v }
     }
 }
 
@@ -341,10 +406,10 @@ impl Patch {
 const STRAIGHT: [[f64; 2]; 2] = [[1.0, 0.0], [0.0, 1.0]];
 
 /// Where the patch of `a` at `p` is in `b`, looked for from `start`; and how alike it is there.
-fn follow(a: &Pyramid, b: &Pyramid, p: [f64; 2], start: [f64; 2]) -> Option<([f64; 2], f32)> {
+fn follow(a: &Pyramid, b: &Pyramid, p: [f64; 2], start: [f64; 2], coarse: usize) -> Option<([f64; 2], f32)> {
     let mut at = start;
     let mut like = None;
-    for l in (0..a.levels.len().min(b.levels.len())).rev() {
+    for l in (0..a.levels.len().min(b.levels.len()).min(coarse + 1)).rev() {
         let found = Patch::of(&a.levels[l], a.down(p, l))
             .and_then(|t| t.find(&b.levels[l], b.down(at, l), STRAIGHT, if l == 0 { 0.01 } else { 0.05 }));
         // (A level where it cannot be told goes by the one above.)
@@ -562,63 +627,152 @@ pub(crate) trait Region {
 struct Point {
     /// Where on the thing it is: its place in the first frame, in square pixels.
     home: [f64; 2],
-    /// Its picture when it was chosen, and how the thing was then.
+    /// Its picture when it was chosen, and how the thing was then. It never gets another: a point
+    /// that looks different is a new one, and has to prove itself.
     patch: Box<Patch>,
     then: Similar,
     weight: f64,
-    /// Frames it went along with the others, up to [`PROOF`], and has not since.
-    proof: u8,
-    missed: u8,
-    /// Frames its first picture was not found though it was.
-    changed: u8,
+    cell: usize,
+    /// It was there when tracking began.
+    first: bool,
+    /// Frames its picture was found where the thing says, frames since it was, and frames in a row
+    /// it was found somewhere else.
+    age: u32,
+    missed: u32,
+    stray: u32,
+    like: f32,
+    /// Frames since it looked as it did when it was chosen.
+    changed: u32,
 }
+
+impl Point {
+    /// It was there as it always was, and at once it is not: something is before it. (What turns
+    /// away or changes looks less and less like its picture first.)
+    fn hidden(&self, proof: u32) -> bool {
+        self.missed > 0 && self.changed <= self.missed + proof / 2
+    }
+}
+
+/// How one more frame went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum State {
+    /// Most of the thing was seen to be where the tracker says.
+    Sure,
+    /// It went on from the last picture, but not much of it looked as it should: that counts when
+    /// it is sure again.
+    Unsure,
+    /// Nothing was found in this frame; the thing is where it was.
+    Blind,
+}
+
+/// Cells of the region, each way.
+const CELLS: usize = 6;
 
 /// Follows a region of the first picture through those after it (or before).
 pub(crate) struct Tracker {
     size: (usize, usize),
     /// A pixel's width over its height: positions are in square pixels.
     pixel: f64,
+    /// How many times the usual size the region is: distances allowed go with it.
+    unit: f64,
+    /// Frames a new point goes along before it is believed.
+    proof: u32,
     bounds: Rect,
     /// Places of the region at home, to see how much of it is in the picture.
     grid: Vec<[f64; 2]>,
     points: Vec<Point>,
+    /// Where those were that something came before, and that have not been seen since.
+    hidden: Vec<[f64; 2]>,
+    /// The cells that had points when tracking began: what is to be seen of the thing.
+    cells: Vec<Cell>,
+    /// The weight of them all then: strangers that go do not leave less than half of it to be seen.
+    whole: f64,
     region: Box<dyn Region + Send + Sync>,
     now: Similar,
     /// How it moved in the last frame.
     speed: [f64; 2],
-    /// The most points that agreed, forgotten slowly.
-    peak: f64,
+    /// Frames since most of the thing was last seen, and since anything of it was; and the last
+    /// picture where it was.
+    doubt: u32,
+    blind: u32,
+    last: Arc<Luma>,
+    /// How far off the pattern under it repeats.
+    repeat: Option<f64>,
+    /// What is round the region: places there at home and now, and how it all moved.
+    round: Vec<([f64; 2], [f64; 2])>,
+    world: Option<Similar>,
     /// Points wanted, and how far apart, at home.
     want: usize,
     apart: f64,
     since: u32,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Cell {
+    middle: [f64; 2],
+    weight: f64,
+    wanted: bool,
+}
+
+/// One frame's points, by their first pictures.
+struct Own {
+    /// Where the thing should be, and somewhere else.
+    here: Option<([f64; 2], f32)>,
+    away: Option<[f64; 2]>,
+}
+
 impl Tracker {
-    /// Begins on `first`, whose pixels are `pixel` times as wide as high.
-    pub fn new(first: &Luma, pixel: f64, region: Box<dyn Region + Send + Sync>) -> Result<Tracker, Lost> {
+    /// Begins on `first`, whose pixels are `pixel` times as wide as high; `rate` frames a second.
+    pub fn new(
+        first: &Arc<Luma>,
+        pixel: f64,
+        rate: f64,
+        region: Box<dyn Region + Send + Sync>,
+    ) -> Result<Tracker, Lost> {
         let (w, h) = (first.w as f64, first.h as f64);
         let b = region.bounds();
         let px = [b[0] * w - 0.5, b[1] * h - 0.5, b[2] * w - 0.5, b[3] * h - 0.5];
         let mut grid = Vec::new();
-        for i in 0..400 {
-            let (u, v) = ((f64::from(i % 20) + 0.5) / 20.0, (f64::from(i / 20) + 0.5) / 20.0);
+        let mut cells = vec![Cell::default(); CELLS * CELLS];
+        const FINE: usize = 4 * CELLS;
+        for i in 0..FINE * FINE {
+            let (u, v) = (((i % FINE) as f64 + 0.5) / FINE as f64, ((i / FINE) as f64 + 0.5) / FINE as f64);
             let p = [b[0] + (b[2] - b[0]) * u, b[1] + (b[3] - b[1]) * v];
-            if region.depth(p).is_some() {
-                grid.push([(p[0] * w - 0.5) * pixel, p[1] * h - 0.5]);
+            if let Some(depth) = region.depth(p) {
+                let at = [(p[0] * w - 0.5) * pixel, p[1] * h - 0.5];
+                grid.push(at);
+                let c = &mut cells[i / FINE / 4 * CELLS + i % FINE / 4];
+                c.weight += (0.3 + 0.7 * depth) / 16.0;
+                c.middle = [c.middle[0] + at[0], c.middle[1] + at[1]];
             }
         }
-        let area = (px[2] - px[0]) * (px[3] - px[1]) * grid.len() as f64 / 400.0;
+        let area = (px[2] - px[0]) * (px[3] - px[1]) * grid.len() as f64 / (FINE * FINE) as f64;
+        let mut count = [0f64; CELLS * CELLS];
+        let bounds = [px[0] * pixel, px[1], px[2] * pixel, px[3]];
+        for p in &grid {
+            count[cell_of(&bounds, *p)] += 1.0;
+        }
+        cells.iter_mut().zip(count).for_each(|(c, n)| c.middle = c.middle.map(|v| v / n.max(1.0)));
         let mut t = Tracker {
             size: (first.w, first.h),
             pixel,
-            bounds: [px[0] * pixel, px[1], px[2] * pixel, px[3]],
+            unit: ((area * pixel).sqrt() / SIZE).max(1.0),
+            proof: ((rate * 0.8) as u32).clamp(12, 60),
+            bounds,
             grid,
             points: Vec::new(),
+            hidden: Vec::new(),
+            cells,
+            whole: 0.0,
             region,
             now: Similar::NONE,
             speed: [0.0; 2],
-            peak: 0.0,
+            doubt: 0,
+            blind: 0,
+            last: first.clone(),
+            repeat: None,
+            round: Vec::new(),
+            world: Some(Similar::NONE),
             want: ((area / 120.0) as usize).clamp(BEGIN + 1, POINTS),
             apart: ((area / POINTS as f64).sqrt() * 0.6).clamp(5.0, 40.0),
             since: 0,
@@ -627,9 +781,17 @@ impl Tracker {
             return Err(Lost::Out);
         }
         let picture = Pyramid::of(first, t.around(0.0));
-        t.choose(&picture, PROOF);
-        t.peak = t.points.len() as f64;
-        if t.points.len() < BEGIN { Err(Lost::Plain) } else { Ok(t) }
+        t.choose(&picture, true);
+        if t.points.len() < BEGIN {
+            return Err(Lost::Plain);
+        }
+        for p in &t.points {
+            t.cells[p.cell].wanted = true;
+        }
+        t.whole = weight_of(&t.cells);
+        t.repeat = t.repeats(&Pyramid::of(first, t.around(REACH as f64 * 4.0)));
+        t.look_round(first);
+        Ok(t)
     }
 
     /// Square pixels to the picture's.
@@ -641,26 +803,36 @@ impl Tracker {
         [p[0] * self.pixel, p[1]]
     }
 
+    fn within(&self, p: [f64; 2]) -> bool {
+        let p = self.pixels(p);
+        p[0] > -0.5 && p[1] > -0.5 && p[0] < self.size.0 as f64 - 0.5 && p[1] < self.size.1 as f64 - 0.5
+    }
+
     /// The share of the region that is in the picture now.
     fn share_in(&self) -> f64 {
-        let (w, h) = (self.size.0 as f64, self.size.1 as f64);
-        let within = |p: [f64; 2]| p[0] > -0.5 && p[1] > -0.5 && p[0] < w - 0.5 && p[1] < h - 0.5;
-        let count = self.grid.iter().filter(|p| within(self.pixels(self.now.map(**p)))).count();
+        let count = self.grid.iter().filter(|p| self.within(self.now.map(**p))).count();
         count as f64 / self.grid.len().max(1) as f64
     }
 
-    /// The box round the region now with `margin` more, picture pixels.
-    fn around(&self, margin: f64) -> Rect {
+    /// The box round it as `s` puts it with `margin` more, picture pixels.
+    fn box_of(&self, s: &Similar, margin: f64) -> Rect {
         let b = self.bounds;
-        let all = [[b[0], b[1]], [b[2], b[1]], [b[0], b[3]], [b[2], b[3]]].map(|p| self.pixels(self.now.map(p)));
+        let all = [[b[0], b[1]], [b[2], b[1]], [b[0], b[3]], [b[2], b[3]]].map(|p| self.pixels(s.map(p)));
         let least = |c: usize| all.iter().map(|p| p[c]).fold(f64::MAX, f64::min);
         let most = |c: usize| all.iter().map(|p| p[c]).fold(f64::MIN, f64::max);
-        let m = margin + (SIDE + 2) as f64;
-        [least(0) - m, least(1) - m, most(0) + m, most(1) + m]
+        [least(0) - margin, least(1) - margin, most(0) + margin, most(1) + margin]
     }
 
-    /// Adds points where there are none, until there are enough; with `proof` already given.
-    fn choose(&mut self, picture: &Pyramid, proof: u8) {
+    fn around(&self, margin: f64) -> Rect {
+        self.box_of(&self.now, margin + (SIDE + 2) as f64)
+    }
+
+    fn believed(&self, p: &Point) -> bool {
+        p.first || p.age >= self.proof
+    }
+
+    /// Adds points where there are none, until there are enough.
+    fn choose(&mut self, picture: &Pyramid, first: bool) {
         let back = self.now.inverse();
         let (w, h) = (self.size.0 as f64, self.size.1 as f64);
         // A large region is looked over at half its size or less.
@@ -671,21 +843,53 @@ impl Tracker {
         let k = f64::from(1u32 << l);
         let home = |p: [f64; 2]| back.map(self.square(picture.up(p, l)));
         let depth = |h0: [f64; 2]| self.region.depth([(h0[0] / self.pixel + 0.5) / w, (h0[1] + 0.5) / h]);
+        // (One that looks less and less like its picture gets a successor in good time.)
+        let well = |p: &&Point| p.missed <= 2 && p.like >= WELL;
         let taken: Vec<[f64; 2]> =
-            self.points.iter().map(|p| picture.down(self.pixels(self.now.map(p.home)), l)).collect();
+            self.points.iter().filter(well).map(|p| picture.down(self.pixels(self.now.map(p.home)), l)).collect();
         let apart = (self.apart * self.now.scale() / k).max(4.0);
-        let room = self.want.saturating_sub(self.points.len());
-        let found = corners(&picture.levels[l], &|p| depth(home(p)).is_some(), apart, &taken, room);
-        let new: Vec<Point> = found
-            .into_iter()
-            .filter_map(|p| {
-                let at = picture.up(p, l);
-                let patch = Box::new(Patch::of(&picture.levels[0], picture.down(at, 0))?);
-                let home = back.map(self.square(at));
-                let weight = 0.3 + 0.7 * depth(home)?;
-                Some(Point { home, patch, then: self.now, weight, proof, missed: 0, changed: 0 })
-            })
-            .collect();
+        let room = self.want.saturating_sub(taken.len()).min((2 * POINTS).saturating_sub(self.points.len()));
+        let found = corners(&picture.levels[l], &|p| depth(home(p)).is_some(), apart, &taken, 4 * room);
+        // No part of it gets most of them for being the most striking.
+        let mut in_cell = [0usize; CELLS * CELLS];
+        self.points.iter().filter(well).for_each(|p| in_cell[p.cell] += 1);
+        let parts = self.cells.iter().filter(|c| c.weight > 0.0).count().max(1);
+        let most = (2 * self.want).div_ceil(parts).max(2);
+        // Where the thing is known to look otherwise, what is there now is not the thing.
+        let known = |p: &&Point| self.believed(p) && p.hidden(self.proof);
+        let hidden: Vec<[f64; 2]> =
+            self.points.iter().filter(known).map(|p| p.home).chain(self.hidden.iter().copied()).collect();
+        let mut new = Vec::new();
+        for p in found {
+            let at = picture.up(p, l);
+            let Some(patch) = Patch::of(&picture.levels[0], picture.down(at, 0)) else { continue };
+            let home = back.map(self.square(at));
+            let Some(depth) = depth(home) else { continue };
+            let cell = cell_of(&self.bounds, home);
+            if in_cell[cell] >= most
+                || new.len() >= room
+                || hidden.iter().any(|h| (h[0] - home[0]).hypot(h[1] - home[1]) < NEAR)
+            {
+                continue;
+            }
+            in_cell[cell] += 1;
+            let weight = 0.3 + 0.7 * depth;
+            let patch = Box::new(patch);
+            let then = self.now;
+            new.push(Point {
+                home,
+                patch,
+                then,
+                weight,
+                cell,
+                first,
+                age: 0,
+                missed: 0,
+                stray: 0,
+                like: 1.0,
+                changed: 0,
+            });
+        }
         self.points.extend(new);
         self.since = 0;
     }
@@ -695,14 +899,54 @@ impl Tracker {
         self.now
     }
 
-    /// Goes from `a`, the picture it is at, to `b`, the next.
-    pub fn step(&mut self, a: &Luma, b: &Luma) -> Result<(), Lost> {
+    /// The share of what was to be seen of the thing (and is in the picture) where `found` says a
+    /// point is.
+    fn seen(&self, found: &dyn Fn(usize) -> bool) -> f64 {
+        let mut with = [false; CELLS * CELLS];
+        for (i, p) in self.points.iter().enumerate() {
+            with[p.cell] |= found(i);
+        }
+        let (mut out, mut seen) = (0.0, 0.0);
+        for (c, with) in self.cells.iter().zip(with).filter(|c| c.0.wanted) {
+            let inside = self.within(self.now.map(c.middle));
+            out += if inside { 0.0 } else { c.weight };
+            seen += if inside && with { c.weight } else { 0.0 };
+        }
+        seen / (weight_of(&self.cells).max(self.whole / 2.0) - out).max(1e-9)
+    }
+
+    /// Goes on to `next`. Not to see the thing in a few frames is no loss: a flash, something that
+    /// flies past.
+    pub fn step(&mut self, next: Arc<Luma>) -> Result<State, Lost> {
+        let last = self.last.clone();
+        let (world, round) = (self.world, self.round.clone());
+        let gone = self.go(&last, &next);
+        if gone.is_err() {
+            (self.world, self.round) = (world, round);
+        }
+        match gone {
+            Ok(sure) => {
+                (self.last, self.blind) = (next, 0);
+                Ok(if sure { State::Sure } else { State::Unsure })
+            }
+            Err(Lost::Covered) if self.blind < BLIND => {
+                self.blind += 1;
+                Ok(State::Blind)
+            }
+            Err(why) => Err(why),
+        }
+    }
+
+    /// From `a`, the last picture it was seen in, to `b`. Whether most of it was there.
+    fn go(&mut self, a: &Luma, b: &Luma) -> Result<bool, Lost> {
         let margin = (self.size.0 as f64 / 10.0).max(48.0) + self.speed[0].hypot(self.speed[1]);
         let rect = self.around(margin);
+        let world = self.world_on(a, b);
         let (a, b) = (Pyramid::of(a, rect), Pyramid::of(b, rect));
         // On as it went; or else from where it is, or where the whole of it looks most alike (a
         // jolt, or a hand that turns round).
-        let mut best = self.guess(&a, &b, self.speed);
+        let frames = f64::from(self.blind + 1);
+        let mut best = self.guess(&a, &b, self.speed.map(|v| v * frames));
         for whole in [false, true] {
             if best.as_ref().is_some_and(|g| g.2 >= 0.7) {
                 break;
@@ -714,77 +958,310 @@ impl Tracker {
             }
         }
         let lost = |t: &Tracker| if t.share_in() < 0.5 { Lost::Out } else { Lost::Covered };
-        let Some((rough, seen, _)) = best else { return Err(lost(self)) };
+        let Some((rough, mut seen, _)) = best else { return Err(lost(self)) };
 
         // Each point's own first picture, from there.
         let level = &b.levels[0];
-        let mut pairs: Vec<Pair> = Vec::with_capacity(self.points.len());
-        let mut of: Vec<(usize, bool)> = Vec::new();
-        let own = each(&self.points, |p| {
+        let numbered: Vec<usize> = (0..self.points.len()).collect();
+        let mut own = each(&numbered, |i| {
+            let p = &self.points[*i];
             let at = rough.map(p.home);
             let then = p.then.inverse();
             let (x, y) = (rough.a * then.a - rough.b * then.b, rough.b * then.a + rough.a * then.b);
             let m = [[x, -y / self.pixel], [y * self.pixel, x]];
-            let (q, _) = p.patch.find(level, b.down(self.pixels(at), 0), m, 0.01).filter(|f| f.1 >= AS_FIRST)?;
-            let q = self.square(b.up(q, 0));
-            ((q[0] - at[0]).hypot(q[1] - at[1]) <= AGREE[0] + 1.0).then_some(q)
+            let find = |from: [f64; 2]| {
+                let (q, like) =
+                    p.patch.find(level, b.down(self.pixels(from), 0), m, 0.01).filter(|f| f.1 >= AS_FIRST)?;
+                let q = self.square(b.up(q, 0));
+                (apart(q, from) <= (NEXT + AGREE) * self.unit).then_some((q, like))
+            };
+            let here = find(at);
+            let away = seen[*i].filter(|_| here.is_none() && p.missed <= 2).and_then(find).map(|f| f.0);
+            Own { here, away }
         });
-        for (i, (p, own)) in self.points.iter().zip(own).enumerate() {
-            let Some(q) = own.or(seen[i]) else { continue };
-            pairs.push((p.home, q, p.weight * if own.is_some() { 1.0 } else { 0.3 }));
-            of.push((i, own.is_some()));
-        }
-        // Those that have proved themselves say how it moved.
-        let known: Vec<Pair> =
-            pairs.iter().zip(&of).filter(|(_, o)| self.points[o.0].proof >= PROOF).map(|(p, _)| *p).collect();
-        let Some((now, _)) = common(&known, &rough, AGREE[1]) else { return Err(lost(self)) };
-        let before = std::mem::replace(&mut self.now, now);
-        let mut agree = 0;
-        let mut found = vec![false; self.points.len()];
-        for (pair, (i, first)) in pairs.iter().zip(&of) {
-            let at = now.map(pair.0);
-            if (at[0] - pair.1[0]).hypot(at[1] - pair.1[1]) > AGREE[1] {
-                continue;
+        // They say how it moved. Those that look different just now, for as long as it is like that,
+        // only by how they went on from the last picture.
+        let trust = |p: &Point| {
+            let long = f64::from(p.age.saturating_sub(self.proof)) / f64::from(4 * self.proof);
+            if p.first { 1.0 } else { 0.3 + 0.7 * long.min(1.0) }
+        };
+        let mut pairs: Vec<Pair> = Vec::with_capacity(self.points.len());
+        for (i, p) in self.points.iter().enumerate().filter(|(_, p)| self.believed(p)) {
+            if let Some((q, _)) = own[i].here {
+                pairs.push((p.home, q, p.weight * trust(p)));
+            } else if let Some(q) = seen[i].filter(|_| p.missed <= self.doubt + 2) {
+                pairs.push((p.home, q, p.weight * trust(p) * 0.1));
             }
-            found[*i] = true;
-            let p = &mut self.points[*i];
-            agree += usize::from(p.proof >= PROOF);
-            p.changed = if *first { 0 } else { p.changed + 1 };
         }
+        let agree = AGREE * self.unit;
+        let Some((mut now, _)) = common(&pairs, &rough, agree) else { return Err(lost(self)) };
+        if let (Some(other), Some(world)) = (self.other(&own, &now), world)
+            && self.surroundings(&now, &other, &world)
+            && self.middle(&own, &other) > self.middle(&own, &now)
+        {
+            // (What went along with what is round it was never a part of it.)
+            let there = |(p, o): (&Point, &Own)| {
+                let at = o.here.map(|q| q.0).or(o.away);
+                at.is_some_and(|q| apart(other.map(p.home), q) <= agree)
+            };
+            let keep: Vec<bool> = self.points.iter().zip(&own).map(there).collect();
+            only(&mut self.points, &keep);
+            only(&mut own, &keep);
+            only(&mut seen, &keep);
+            for (c, cell) in self.cells.iter_mut().enumerate() {
+                cell.wanted = self.points.iter().any(|p| p.cell == c);
+            }
+            self.whole = weight_of(&self.cells);
+            now = other;
+        }
+        let before = std::mem::replace(&mut self.now, now);
+        let lost = |t: &mut Tracker| {
+            let why = lost(t);
+            t.now = before;
+            why
+        };
+        let near = |p: &Point, q: [f64; 2]| {
+            apart(now.map(p.home), q) <= self.unit * if self.believed(p) { AGREE } else { STRICT }
+        };
+        let here: Vec<bool> = self.points.iter().zip(&own).map(|(p, o)| o.here.is_some_and(|q| near(p, q.0))).collect();
+        let on: Vec<bool> =
+            self.points.iter().zip(&seen).zip(&here).map(|((p, s), h)| *h || s.is_some_and(|q| near(p, q))).collect();
+        let held = self.seen(&|i| here[i] && self.believed(&self.points[i]));
+        let carried =
+            self.seen(&|i| on[i] && self.believed(&self.points[i]) && self.points[i].missed <= self.doubt + 2);
+        let count = (0..here.len()).filter(|i| here[*i] && self.believed(&self.points[*i])).count();
         let share = self.share_in();
-        let step = now.scale() / before.scale();
-        if agree < LEAST || (agree as f64) < SHARE * self.peak * share.min(1.0) || !(0.7..1.4).contains(&step) {
+        if !(0.7..1.4).contains(&(now.scale() / before.scale())) {
             return Err(lost(self));
         }
         if share < 0.25 {
             return Err(Lost::Out);
         }
-        self.peak = (self.peak * 0.99).max(agree as f64);
+        let sure = held >= SURE && count >= LEAST;
+        if !sure && (carried < CARRIED || self.doubt >= self.proof) {
+            return Err(lost(self));
+        }
+        self.doubt = if sure { 0 } else { self.doubt + 1 };
         let middle = [(self.bounds[0] + self.bounds[2]) / 2.0, (self.bounds[1] + self.bounds[3]) / 2.0];
         let (from, to) = (before.map(middle), now.map(middle));
-        self.speed = [to[0] - from[0], to[1] - from[1]];
+        self.speed = [(to[0] - from[0]) / frames, (to[1] - from[1]) / frames];
 
-        // Points that are not found go; those that look different by now get a new picture.
-        for (p, found) in self.points.iter_mut().zip(&found) {
-            if *found {
-                (p.proof, p.missed) = ((p.proof + 1).min(PROOF), 0);
+        let proof = self.proof;
+        for (i, p) in self.points.iter_mut().enumerate() {
+            let strange = !here[i] && (own[i].here.is_some() || own[i].away.is_some());
+            p.stray = if strange { p.stray + 1 } else { 0 };
+            if here[i] {
+                (p.age, p.missed) = (p.age + 1, 0);
+                p.like = own[i].here.map_or(p.like, |q| q.1);
+                p.changed = if p.like >= WELL { 0 } else { p.changed + 1 };
             } else {
-                (p.proof, p.missed) = (if p.proof < PROOF { 0 } else { p.proof }, p.missed + 1);
+                p.missed += 1;
+                p.changed += 1;
             }
-            if p.changed > PATIENCE {
-                let at = [now.map(p.home)[0] / self.pixel, now.map(p.home)[1]];
-                match Patch::of(level, b.down(at, 0)) {
-                    Some(new) => (*p.patch, p.then, p.changed) = (new, now, 0),
-                    None => p.missed = PATIENCE + 1,
+        }
+        // What is there but goes its own way was never a part of the thing; what is not seen may
+        // come back, if it was believed.
+        let strangers: Vec<usize> =
+            self.points.iter().filter(|p| p.stray >= STRAY && p.first).map(|p| p.cell).collect();
+        let hidden = &mut self.hidden;
+        self.points.retain(|p| {
+            let believed = p.first || p.age >= proof;
+            let keep = p.stray < STRAY && p.missed <= if believed { 5 * proof } else { 1 };
+            if !keep && believed && p.stray < STRAY && p.hidden(proof) && hidden.len() < 4 * POINTS {
+                hidden.push(p.home);
+            }
+            keep
+        });
+        for c in strangers {
+            let with = self.points.iter().any(|p| p.cell == c && p.first);
+            self.cells[c].wanted &= with;
+        }
+        self.since += 1;
+        let well = self.points.iter().filter(|p| p.missed <= 2 && p.like >= WELL).count();
+        if sure && well * 4 < self.want * 3 && self.since >= 4 {
+            self.choose(&b, false);
+        }
+        Ok(sure)
+    }
+
+    /// The movement of those of the first points whose picture is found, but not where the thing
+    /// is, if they have one of their own and are no small part.
+    fn other(&self, own: &[Own], now: &Similar) -> Option<Similar> {
+        let agree = AGREE * self.unit;
+        let mut pairs: Vec<Pair> = Vec::new();
+        for (p, o) in self.points.iter().zip(own).filter(|(p, _)| p.first) {
+            let at = o.here.map(|q| q.0).or(o.away);
+            if let Some(q) = at.filter(|q| apart(now.map(p.home), *q) > agree) {
+                pairs.push((p.home, q, p.weight));
+            }
+        }
+        if pairs.len() < LEAST {
+            return None;
+        }
+        let (s, with) = common(&pairs, now, agree)?;
+        (with.iter().filter(|w| **w).count() >= LEAST).then_some(s)
+    }
+
+    /// How near the region's middle, by their weights, the first points are that go along with `s`.
+    fn middle(&self, own: &[Own], s: &Similar) -> f64 {
+        let at = |o: &Own| o.here.map(|q| q.0).or(o.away);
+        let with =
+            |(p, o): &(&Point, &Own)| p.first && at(o).is_some_and(|q| apart(s.map(p.home), q) <= AGREE * self.unit);
+        let (n, sum) =
+            self.points.iter().zip(own).filter(with).fold((0.0, 0.0), |t, (p, _)| (t.0 + 1.0, t.1 + p.weight));
+        sum / f64::max(n, 1.0)
+    }
+
+    /// Whether `now` goes along with what is round the region and `other` does not: the window was
+    /// put on the other then.
+    fn surroundings(&self, now: &Similar, other: &Similar, world: &Similar) -> bool {
+        let b = self.bounds;
+        let off = |s: &Similar| {
+            let of = |p: [f64; 2]| apart(s.map(p), world.map(p));
+            (of([b[0], b[1]]) + of([b[2], b[1]]) + of([b[0], b[3]]) + of([b[2], b[3]])) / 4.0
+        };
+        off(other) > 1.5 * self.unit && off(now) < 0.35 * off(other)
+    }
+
+    /// Finds the places round the region again, and says how they all moved.
+    fn world_on(&mut self, a: &Luma, b: &Luma) -> Option<Similar> {
+        let before = self.world?;
+        let rect = {
+            let mut r = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+            for (_, p) in &self.round {
+                let p = self.pixels(*p);
+                r = [r[0].min(p[0]), r[1].min(p[1]), r[2].max(p[0]), r[3].max(p[1])];
+            }
+            let m = 48.0;
+            [r[0] - m, r[1] - m, r[2] + m, r[3] + m]
+        };
+        if self.round.len() < 6 {
+            self.world = None;
+            return None;
+        }
+        let (pa, pb) = (Pyramid::of(a, rect), Pyramid::of(b, rect));
+        let to = each(&self.round, |(_, p)| {
+            let from = self.pixels(*p);
+            let (q, _) = follow(&pa, &pb, from, from, 9).filter(|f| f.1 >= ALIKE)?;
+            Some(self.square(q))
+        });
+        let mut round: Vec<_> = self.round.iter().zip(to).filter_map(|(r, q)| Some((r.0, q?))).collect();
+        let pairs: Vec<Pair> = round.iter().map(|(h, q)| (*h, *q, 1.0)).collect();
+        let found = common(&pairs, &before, NEXT * self.unit);
+        self.world = found.map(|(s, with)| {
+            let mut with = with.iter();
+            round.retain(|_| with.next() == Some(&true));
+            s
+        });
+        self.round = round;
+        if self.round.len() < 12 {
+            self.look_round(b);
+        }
+        self.world
+    }
+
+    /// Chooses places to follow round the region.
+    fn look_round(&mut self, l: &Luma) {
+        let Some(world) = self.world else { return };
+        let wide = (self.bounds[2] - self.bounds[0]).min(self.bounds[3] - self.bounds[1]) * self.now.scale();
+        let (inner, outer) = (self.box_of(&self.now, wide * 0.15), self.box_of(&self.now, (wide * 0.6).max(24.0)));
+        let picture = Pyramid::of(l, outer);
+        let level = &picture.levels[0];
+        let edge = (SIDE / 2 + 2) as f64;
+        let free = |p: [f64; 2]| {
+            let at = picture.up(p, 0);
+            let out = at[0] < inner[0] || at[1] < inner[1] || at[0] > inner[2] || at[1] > inner[3];
+            out && p[0] > edge && p[1] > edge && p[0] < level.w as f64 - edge && p[1] < level.h as f64 - edge
+        };
+        let back = world.inverse();
+        self.round = corners(level, &free, wide / 8.0, &[], 32)
+            .into_iter()
+            .map(|p| {
+                let at = self.square(picture.up(p, 0));
+                (back.map(at), at)
+            })
+            .collect();
+    }
+
+    /// How far off the nearest place is that looks the same as the region's middle, if there is one
+    /// that does not hang together with it (an edge looks the same all along).
+    fn repeats(&self, picture: &Pyramid) -> Option<f64> {
+        let m = [(self.bounds[0] + self.bounds[2]) / 2.0, (self.bounds[1] + self.bounds[3]) / 2.0];
+        let half = [(self.bounds[2] - self.bounds[0]) / 2.0, (self.bounds[3] - self.bounds[1]) / 2.0];
+        let mut nearest: Option<f64> = None;
+        for (l, level) in picture.levels.iter().enumerate().take(3) {
+            let k = f64::from(1u32 << l);
+            let c = picture.down(self.pixels(m), l).map(|v| v.round() as i64);
+            let r = [half[0] / self.pixel / k, half[1] / k].map(|v| (v as i64).clamp(4, REACH));
+            let reach = REACH;
+            let inside = |dx: i64, dy: i64| {
+                let (x, y) = (c[0] + dx, c[1] + dy);
+                x - r[0] >= 0 && y - r[1] >= 0 && x + r[0] < level.w as i64 && y + r[1] < level.h as i64
+            };
+            if !inside(0, 0) {
+                continue;
+            }
+            let row = |dx: i64, dy: i64, y: i64| {
+                let o = (c[1] + dy + y) * level.w as i64 + c[0] + dx - r[0];
+                &level.v[o as usize..(o + 2 * r[0] + 1) as usize]
+            };
+            let n = ((2 * r[0] + 1) * (2 * r[1] + 1)) as f32;
+            let stats = |dx: i64, dy: i64| {
+                let mean = (-r[1]..=r[1]).map(|y| row(dx, dy, y).iter().sum::<f32>()).sum::<f32>() / n;
+                let (mut own, mut both) = (1e-9f32, 0f32);
+                for y in -r[1]..=r[1] {
+                    for (p, q) in row(0, 0, y).iter().zip(row(dx, dy, y)) {
+                        own += (q - mean) * (q - mean);
+                        both += p * (q - mean);
+                    }
+                }
+                (own, both)
+            };
+            let (own, _) = stats(0, 0);
+            if own.sqrt() < 1e-3 {
+                continue;
+            }
+            let side = (2 * reach + 1) as usize;
+            let mut like = vec![0f32; side * side];
+            for (i, v) in like.iter_mut().enumerate() {
+                let (dx, dy) = ((i % side) as i64 - reach, (i / side) as i64 - reach);
+                if inside(dx, dy) {
+                    let (theirs, both) = stats(dx, dy);
+                    *v = both / (own * theirs).sqrt();
+                }
+            }
+            // What hangs together with it.
+            let mut open = vec![(reach as usize) * side + reach as usize];
+            let mut same = vec![false; side * side];
+            while let Some(i) = open.pop() {
+                if std::mem::replace(&mut same[i], true) {
+                    continue;
+                }
+                let (x, y) = (i % side, i / side);
+                for (x, y) in [(x.wrapping_sub(1), y), (x + 1, y), (x, y.wrapping_sub(1)), (x, y + 1)] {
+                    if x < side && y < side && like[y * side + x] > 0.65 && !same[y * side + x] {
+                        open.push(y * side + x);
+                    }
+                }
+            }
+            for (i, v) in like.iter().enumerate() {
+                if *v > 0.8 && !same[i] {
+                    let (dx, dy) = ((i % side) as f64 - reach as f64, (i / side) as f64 - reach as f64);
+                    let far = (dx * self.pixel).hypot(dy) * k;
+                    nearest = Some(nearest.map_or(far, |n| n.min(far)));
                 }
             }
         }
-        self.points.retain(|p| p.missed <= if p.proof < PROOF { 1 } else { PATIENCE });
-        self.since += 1;
-        if self.points.len() * 4 < self.want * 3 && self.since >= 4 {
-            self.choose(&b, 0);
-        }
-        Ok(())
+        nearest
+    }
+
+    /// How far from where it should be the thing may be looked for, and the coarsest level where a
+    /// pattern that repeats can still be told.
+    fn reach(&self) -> (f64, usize) {
+        self.repeat.map_or((f64::MAX, 9), |r| {
+            let r = r * self.now.scale();
+            (0.4 * r, ((r / 6.0).log2().floor().max(0.0)) as usize)
+        })
     }
 
     /// By how much the region as a whole seems to have moved from `a` to `b`, roughly.
@@ -792,7 +1269,9 @@ impl Tracker {
         let r = self.around(-((SIDE + 2) as f64));
         // On the level where it is some 20 samples wide.
         let wide = (r[2] - r[0]).max(r[3] - r[1]);
-        let l = ((wide / 20.0).log2().round().max(0.0) as usize).min(a.levels.len().min(b.levels.len()) - 1);
+        let (reach, coarse) = self.reach();
+        let l =
+            ((wide / 20.0).log2().round().max(0.0) as usize).min(a.levels.len().min(b.levels.len()) - 1).min(coarse);
         let (from, to) = (a.down([r[0], r[1]], l), a.down([r[2], r[3]], l));
         let (a, b, k) = (&a.levels[l], &b.levels[l], f64::from(1u32 << l));
         let cut = |v: f64, most: usize| (v.round().max(0.0) as usize).min(most);
@@ -809,6 +1288,10 @@ impl Tracker {
         let mut best = (0f32, [0.0; 2]);
         for y in 0..=b.h - h {
             for x in 0..=b.w - w {
+                let by = [(x as f64 - x0 as f64) * k, (y as f64 - y0 as f64) * k];
+                if apart(self.square(by), self.speed) > reach {
+                    continue;
+                }
                 let now = mean(b, x, y);
                 let (mut own, mut both) = (1e-9f32, 0f32);
                 for i in 0..h {
@@ -819,7 +1302,7 @@ impl Tracker {
                 }
                 let like = both / own.sqrt();
                 if like > best.0 {
-                    best = (like, [(x as f64 - x0 as f64) * k, (y as f64 - y0 as f64) * k]);
+                    best = (like, by);
                 }
             }
         }
@@ -830,30 +1313,62 @@ impl Tracker {
     /// place, and the share of those that are known that agree.
     #[allow(clippy::type_complexity)]
     fn guess(&self, a: &Pyramid, b: &Pyramid, by: [f64; 2]) -> Option<(Similar, Vec<Option<[f64; 2]>>, f64)> {
+        let (reach, coarse) = self.reach();
+        let last = |p: &Point| p.missed <= self.doubt + 2;
         let seen: Vec<Option<[f64; 2]>> = each(&self.points, |p| {
+            if !last(p) {
+                return None;
+            }
             let was = self.now.map(p.home);
             let from = self.pixels(was);
             let start = self.pixels([was[0] + by[0], was[1] + by[1]]);
-            let (to, like) = follow(a, b, from, start)?;
+            let (to, like) = follow(a, b, from, start, coarse)?;
             if like < ALIKE {
                 return None;
             }
             // (Not from where it should end: that would be no proof.)
-            let (back, _) = follow(b, a, to, [to[0] - (start[0] - from[0]), to[1] - (start[1] - from[1])])?;
-            ((back[0] - from[0]).hypot(back[1] - from[1]) <= RETURN).then(|| self.square(to))
+            let back_from = [to[0] - (start[0] - from[0]), to[1] - (start[1] - from[1])];
+            let (back, _) = follow(b, a, to, back_from, coarse)?;
+            (apart(back, from) <= RETURN).then(|| self.square(to))
         });
+        let known = |p: &Point| self.believed(p) && last(p);
         let pairs: Vec<Pair> = self
             .points
             .iter()
             .zip(&seen)
-            .filter(|(p, _)| p.proof >= PROOF)
-            .filter_map(|(p, s)| Some((p.home, (*s)?, p.weight)))
+            .filter(|(p, _)| known(p))
+            .filter_map(|(p, s)| Some((p.home, (*s)?, p.weight * if p.first { 1.0 } else { 0.5 })))
             .collect();
         let before = Similar { at: [self.now.at[0] + by[0], self.now.at[1] + by[1]], ..self.now };
-        let (s, with) = common(&pairs, &before, AGREE[0])?;
-        let known = self.points.iter().filter(|p| p.proof >= PROOF).count();
+        let (s, with) = common(&pairs, &before, NEXT * self.unit)?;
+        let middle = [(self.bounds[0] + self.bounds[2]) / 2.0, (self.bounds[1] + self.bounds[3]) / 2.0];
+        let (from, to) = (self.now.map(middle), s.map(middle));
+        if apart([to[0] - from[0], to[1] - from[1]], self.speed) > reach {
+            return None;
+        }
+        let known = self.points.iter().filter(|p| known(p)).count();
         Some((s, seen, with.iter().filter(|w| **w).count() as f64 / known.max(1) as f64))
     }
+}
+
+fn weight_of(cells: &[Cell]) -> f64 {
+    cells.iter().filter(|c| c.wanted).map(|c| c.weight).sum()
+}
+
+/// Those of `list` that are to be kept.
+fn only<T>(list: &mut Vec<T>, keep: &[bool]) {
+    let mut keep = keep.iter();
+    list.retain(|_| keep.next() == Some(&true));
+}
+
+fn apart(p: [f64; 2], q: [f64; 2]) -> f64 {
+    (p[0] - q[0]).hypot(p[1] - q[1])
+}
+
+/// The cell of `bounds` a place is in.
+fn cell_of(b: &Rect, p: [f64; 2]) -> usize {
+    let of = |v: f64, a: f64, b: f64| (((v - a) / (b - a).max(1e-9) * CELLS as f64).max(0.0) as usize).min(CELLS - 1);
+    of(p[1], b[1], b[3]) * CELLS + of(p[0], b[0], b[2])
 }
 
 #[cfg(test)]
@@ -946,17 +1461,19 @@ mod tests {
         }
     }
 
-    /// Follows the scene's disc: the largest error of its place, size and turn, and the frame
-    /// it stopped at.
+    /// Follows the scene's disc: the largest error of its place, size and turn, and the first frame
+    /// after the last it was sure of.
     fn run(scene: &Scene, frames: usize) -> ([f64; 3], Option<(usize, Lost)>) {
         let start = (scene.thing)(0.0);
-        let mut last = scene.at(0);
-        let mut t = Tracker::new(&last, 1.0, Box::new(Circle(start.0, 55.0))).expect("it begins");
-        let mut worst = [0f64; 3];
+        let first = Arc::new(scene.at(0));
+        let mut t = Tracker::new(&first, 1.0, 24.0, Box::new(Circle(start.0, 55.0))).expect("it begins");
+        let (mut worst, mut sure) = ([0f64; 3], 0);
         for i in 1..=frames {
-            let next = scene.at(i);
-            if let Err(why) = t.step(&last, &next) {
-                return (worst, Some((i, why)));
+            match t.step(Arc::new(scene.at(i))) {
+                Ok(State::Sure) => sure = i,
+                // (What it is not sure of counts only once it is again.)
+                Ok(_) => continue,
+                Err(why) => return (worst, Some((sure + 1, why))),
             }
             let (c, s, a) = (scene.thing)(i as f64);
             let now = t.now();
@@ -965,7 +1482,6 @@ mod tests {
             for (w, b) in worst.iter_mut().zip(by) {
                 *w = w.max(b);
             }
-            last = next;
         }
         (worst, None)
     }
@@ -1028,8 +1544,8 @@ mod tests {
     #[test]
     fn a_covered_point_is_not_believed() {
         let scene = Scene { cover: Some(|t| if t < 1.0 { 0.0 } else { 200.0 }), ..Default::default() };
-        let (first, next) = (scene.at(0), scene.at(1));
-        let t = Tracker::new(&first, 1.0, Box::new(Circle([200.0, 130.0], 55.0))).unwrap();
+        let (first, next) = (Arc::new(scene.at(0)), scene.at(1));
+        let t = Tracker::new(&first, 1.0, 24.0, Box::new(Circle([200.0, 130.0], 55.0))).unwrap();
         let area = [100.0, 30.0, 300.0, 230.0];
         let (_, seen, _) = t.guess(&Pyramid::of(&first, area), &Pyramid::of(&next, area), [0.0; 2]).unwrap();
         let side = |covered: bool| {
@@ -1046,7 +1562,7 @@ mod tests {
     #[test]
     fn there_must_be_something_to_hold_on_to() {
         let begin = |f: &dyn Fn(usize, usize) -> f64| {
-            Tracker::new(&Luma::new(W, H, f), 1.0, Box::new(Circle([200.0, 130.0], 55.0))).err()
+            Tracker::new(&Arc::new(Luma::new(W, H, f)), 1.0, 24.0, Box::new(Circle([200.0, 130.0], 55.0))).err()
         };
         assert_eq!(begin(&|_, _| 0.5), Some(Lost::Plain), "a wall");
         assert_eq!(begin(&|x, _| if x < 200 { 0.2 } else { 0.8 }), Some(Lost::Plain), "an edge");
@@ -1062,10 +1578,10 @@ mod tests {
                 (seed >> 40) as f64 / f64::from(1 << 24)
             };
             let v: Vec<f64> = (0..W * H).map(|_| 0.5 + 0.06 * (any() - 0.5)).collect();
-            Luma::new(W, H, move |x, y| v[y * W + x])
+            Arc::new(Luma::new(W, H, move |x, y| v[y * W + x]))
         };
-        if let Ok(mut t) = Tracker::new(&wall(1), 1.0, Box::new(Circle([200.0, 130.0], 55.0))) {
-            assert!(t.step(&wall(1), &wall(2)).is_err());
+        if let Ok(mut t) = Tracker::new(&wall(1), 1.0, 24.0, Box::new(Circle([200.0, 130.0], 55.0))) {
+            assert!((2..9).all(|i| t.step(wall(i)) != Ok(State::Sure)));
         }
     }
 }

@@ -8,13 +8,19 @@
 //! clip's effects or grade as they were when it began, and letting go would lose the track.
 //!
 //! The user's own place, size and keyframes of a mask stay as they are: the track moves the
-//! mask from there ([`SpliceApp::mask_map`] does the same to its handles).
+//! mask from there ([`SpliceApp::mask_map`] does the same to its handles). One dragged back on the
+//! thing at a frame and tracked on from there is another matter: what was tracked beyond that
+//! frame stays where it was drawn before the drag ([`Moved`]).
+//!
+//! The monitor goes along while it works: the playhead, and the mask on the thing, a few times a
+//! second, until the user goes elsewhere.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use egui::{RichText, Ui};
-use splice_engine::track::{self as engine, Lost, OTHER_FILE, Shown, Tracking, Way};
-use splice_model::schema::{Clip, Marks, Media};
+use splice_engine::track::{self as engine, Ended, OTHER_FILE, Shown, Tracking, Way};
+use splice_model::schema::{Clip, Marks, Mask, Media};
 use splice_model::track::{Target, Track};
 use splice_model::{ClipId, Project, Time, ValidProject};
 
@@ -41,12 +47,20 @@ pub enum TrackEdit {
     },
 }
 
+/// How often the monitor goes along.
+const SHOWS: Duration = Duration::from_millis(200);
+/// How long after a click on Stop the row takes no other: it stands where Stop was, and the second
+/// click of a double click is not meant for it.
+const AFTER_STOP: Duration = Duration::from_millis(500);
+
 /// The panels' state.
-#[derive(Default)]
 pub struct TrackingPanel {
     running: Option<Running>,
     said: Option<Said>,
     look: Option<Look>,
+    moved: Option<Moved>,
+    /// When Stop was clicked.
+    stop: Option<Instant>,
     /// What a mask without a track is to follow besides the place.
     scale: bool,
     rotation: bool,
@@ -54,11 +68,28 @@ pub struct TrackingPanel {
     marked: bool,
 }
 
+impl Default for TrackingPanel {
+    fn default() -> Self {
+        let (running, said, look, moved, stop) = (None, None, None, None, None);
+        TrackingPanel { running, said, look, moved, stop, scale: true, rotation: true, marked: false }
+    }
+}
+
 impl TrackingPanel {
     /// Nothing of the document that was open.
     pub fn forget(&mut self) {
-        (self.running, self.said, self.look) = (None, None, None);
+        (self.running, self.said, self.look, self.moved) = (None, None, None, None);
     }
+}
+
+/// A mask that follows a track and was moved by hand, at one frame.
+struct Moved {
+    clip: ClipId,
+    target: Target,
+    frame: i64,
+    /// As it was before (the first time at this frame), and as it is.
+    from: Mask,
+    to: Mask,
 }
 
 /// What is being followed, and what it was asked for.
@@ -75,6 +106,12 @@ struct Running {
     /// The clip's masks, and this one's shape and track.
     mask: (usize, String, Option<Track>),
     seen: ValidProject,
+    /// The frame the playhead was last taken to (`None`: the user went elsewhere), and when.
+    along: Option<Time>,
+    last: Instant,
+    /// The mask there, and the project with it.
+    now: Option<Track>,
+    cache: Option<(ValidProject, ValidProject)>,
 }
 
 impl Drop for Running {
@@ -161,6 +198,7 @@ impl SpliceApp {
         let (clip, target, flags) = match e {
             TrackEdit::Start(clip, target, way) => return self.track_start(clip, target, way),
             TrackEdit::Stop => {
+                self.tracking.stop = Some(Instant::now());
                 if let Some(r) = &self.tracking.running {
                     r.work.stop();
                 }
@@ -197,7 +235,11 @@ impl SpliceApp {
         let (shown, media) = Shown::of(&p, &id)?;
         let time = self.doc.editor.time;
         let within = p.marks.as_ref().filter(|_| self.tracking.marked).map(|m| marked(&p, m));
-        let job = engine::prepare(&p, &id, target, p.frame_rate.frame_floor(time), way, within)?;
+        let frame = p.frame_rate.frame_floor(time);
+        let mask = target.of(&clip).ok_or("This mask or window is not there any more.")?;
+        let moved = self.tracking.moved.as_ref();
+        let moved = moved.filter(|m| m.clip == id && m.target == target && m.frame == frame && m.to == *mask);
+        let job = engine::prepare(&p, &id, target, frame, way, within, moved.map(|m| &m.from))?;
         let file = self.resolve_media(media).ok_or_else(|| format!("{} is offline: relink it first.", media.name))?;
         if file.proxy {
             return Err(format!(
@@ -206,7 +248,6 @@ impl SpliceApp {
             ));
         }
         let store = self.shared_stabilizer().store().clone();
-        let mask = target.of(&clip).ok_or("This mask or window is not there any more.")?;
         self.tracking.running = Some(Running {
             work: Tracking::start(job, file.path, Some(store))?,
             target,
@@ -218,6 +259,10 @@ impl SpliceApp {
             mask: (masks_of(&clip), mask.shape.clone(), mask.track.clone()),
             seen: p.clone(),
             clip: id,
+            along: (!matches!(way, Way::Step(_))).then_some(time),
+            last: Instant::now(),
+            now: None,
+            cache: None,
         });
         self.tracking.said = None;
         Ok(())
@@ -254,20 +299,107 @@ impl SpliceApp {
             || self.secondaries.drag.is_some()
             || self.effects.preview.is_some()
             || self.effects.drag.is_some();
-        let Some(result) = (if held || !self.pending.is_empty() { None } else { r.work.take() }) else { return };
+        if held || !self.pending.is_empty() {
+            return;
+        }
+        let Some(result) = r.work.take() else { return self.go_along() };
         let Some(r) = self.tracking.running.take() else { return };
-        if let Err(e) = result.and_then(|found| self.tracked(&r, found)) {
-            self.say(&r, e.clone(), Vec::new(), true);
-            self.notify_error(e);
+        let along = r.along == Some(self.doc.editor.time);
+        match result.and_then(|found| self.tracked(&r, found)) {
+            // (Where it ended is where the user looks next.)
+            Ok(end) if along => self.seek(end),
+            Ok(_) => {}
+            Err(mut e) => {
+                if along {
+                    self.seek(r.time);
+                }
+                if r.mask.2.is_some() {
+                    e += " What was tracked before is as it was.";
+                }
+                self.say(&r, e.clone(), Vec::new(), true);
+                self.notify_error(e);
+            }
         }
     }
 
-    fn tracked(&mut self, r: &Running, found: engine::Found) -> Result<(), String> {
-        let mut track = found.track;
-        if r.mask.2.is_none() {
-            track.scale = self.tracking.scale.then_some(true);
-            track.rotation = self.tracking.rotation.then_some(true);
+    /// Takes the playhead to the frame the tracking is at.
+    fn go_along(&mut self) {
+        let Some(r) = self.tracking.running.as_mut().filter(|r| r.last.elapsed() >= SHOWS) else { return };
+        let time = self.doc.editor.time;
+        if r.along != Some(time) || self.transport.rate != 0.0 {
+            // (Wherever the user went, that is theirs.)
+            (r.along, r.now) = (None, None);
+            return;
         }
+        // (A slow file: first the frame that was asked for.)
+        if self.program.renderer.shown() != Some((time, false)) {
+            return;
+        }
+        let p = self.doc.project();
+        let Some(track) = r.work.now() else { return };
+        let (Ok((shown, _)), Some(at)) = (Shown::of(p, &r.clip), track.spans().first().map(|s| s.0)) else { return };
+        let to = p.frame_rate.frames(shown.frame_at(at));
+        (r.now, r.cache, r.last) = (Some(track), None, Instant::now());
+        self.seek(to);
+        if let Some(r) = self.tracking.running.as_mut() {
+            r.along = Some(self.doc.editor.time);
+        }
+    }
+
+    /// `shown` with the mask that is being tracked on the thing, where the monitor goes along.
+    pub(crate) fn tracking_shown(&mut self, shown: ValidProject) -> ValidProject {
+        let flags = (self.tracking.scale, self.tracking.rotation);
+        let Some(r) = self.tracking.running.as_mut() else { return shown };
+        let Some(now) = r.now.as_ref().filter(|_| r.along == Some(self.doc.editor.time)) else { return shown };
+        if let Some((base, made)) = &r.cache
+            && ValidProject::ptr_eq(base, &shown)
+        {
+            return made.clone();
+        }
+        let ctx =
+            splice_model::edit::ops::Ctx { time: self.doc.editor.time, selected: None, linking: false, block: None };
+        let track = with_flags(now.clone(), r.mask.2.as_ref(), flags);
+        let made = crate::grade::edit_clip(&shown, &r.clip, ctx, |c| {
+            if let Some(m) = r.target.of_mut(c) {
+                m.track = Some(track);
+            }
+        });
+        let made = made.ok().flatten().unwrap_or_else(|| shown.clone());
+        r.cache = Some((shown, made.clone()));
+        made
+    }
+
+    /// After an edit of a clip's masks or grade: whether the user has moved one that follows a
+    /// track (`was`: the project before).
+    pub(crate) fn note_moved(&mut self, was: &ValidProject, id: &ClipId) {
+        let p = self.doc.project();
+        let (Some(old), Some(new)) = (was.clip(id), p.clip(id)) else { return };
+        let windows = splice_model::secondary::list(new).iter().map(|s| Target::Window(s.id));
+        let place = |m: &Mask| [m.x, m.y, m.width, m.height, m.rotation];
+        for target in (0..masks_of(new)).map(Target::Mask).chain(windows) {
+            let (Some(a), Some(b)) = (target.of(old), target.of(new)) else { continue };
+            if b.track.is_none() || a.track != b.track || place(a) == place(b) {
+                continue;
+            }
+            // (Keyframes say for themselves where it was before.)
+            let keyed =
+                |f: &str| new.keyframes.as_ref().and_then(|k| k.get(&target.key(f))).is_some_and(|k| !k.is_empty());
+            if ["x", "y", "width", "height", "rotation"].into_iter().any(keyed) {
+                continue;
+            }
+            let frame = p.frame_rate.frame_floor(self.doc.editor.time);
+            let before = self.tracking.moved.take();
+            let same = |m: &Moved| m.clip == *id && m.target == target && m.frame == frame && m.to == *a;
+            let from = before.filter(same).map_or_else(|| a.clone(), |m| m.from);
+            self.tracking.moved = Some(Moved { clip: id.clone(), target, frame, from, to: b.clone() });
+            return;
+        }
+    }
+
+    /// Takes a result in: the frame it ended at.
+    fn tracked(&mut self, r: &Running, found: engine::Found) -> Result<Time, String> {
+        let track = with_flags(found.track, r.mask.2.as_ref(), (self.tracking.scale, self.tracking.rotation));
+        let spans = track.spans();
         self.edit(|p, ctx, _| {
             crate::grade::edit_clip(p, &r.clip, ctx, |c| {
                 if let Some(m) = r.target.of_mut(c) {
@@ -275,32 +407,52 @@ impl SpliceApp {
                 }
             })
         })?;
+        self.tracking.moved = None;
         let p = self.doc.project().clone();
         let (shown, _) = Shown::of(&p, &r.clip)?;
         let tc = p.timecode();
         let at = |t: Time| p.frame_rate.frames(shown.frame_at(t));
-        let mut lost: Vec<(Time, Lost)> = [(found.range.0, found.back), (found.range.1, found.on)]
+        let (first, last) = found.range;
+        // (Whether the old track goes on past an end.)
+        let more = |t: Time, on: bool| spans.iter().any(|s| s.0 <= t && t <= s.1 && if on { t < s.1 } else { s.0 < t });
+        let mut ends: Vec<(Time, Ended, bool)> = [(first, found.back, false), (last, found.on, true)]
             .into_iter()
-            .filter_map(|(t, l)| Some((at(t), l?)))
+            .filter_map(|(t, e, on)| Some((at(t), e?, more(t, on))))
             .collect();
-        lost.sort_by_key(|l| l.0);
+        ends.sort_by_key(|l| l.0);
         let mut text = match found.frames {
             1 => format!("Tracked {} at 1 frame.", r.name),
             n => format!("Tracked {} over {n} frames.", r.name),
         };
-        for (t, why) in &lost {
-            text += &format!(" Stopped at {}: {}.", tc.label(*t), why.says());
+        for (t, why, more) in &ends {
+            let t = tc.label(*t);
+            text += &match why {
+                Ended::Lost(why) => format!(" Stopped at {t}: {}.", why.says()),
+                Ended::Unread(_) => {
+                    format!(" Stopped at {t}: the file is damaged there, its next picture cannot be read.")
+                }
+                Ended::Stopped if *more => format!(" You stopped it at {t}: from there the old track goes on."),
+                Ended::Stopped => format!(" You stopped it at {t}: from there it stands still."),
+            };
         }
-        self.say(r, text.clone(), lost.iter().map(|l| l.0).collect(), !lost.is_empty());
+        if found.gone > 0 {
+            text += &format!(" What the old track had beyond that is removed ({} frames).", found.gone);
+        }
+        let warn = ends.iter().any(|e| e.1 != Ended::Stopped);
+        self.say(r, text.clone(), ends.iter().map(|l| l.0).collect(), warn);
         self.notify(text);
-        if let Way::Step(on) = r.way
-            && lost.is_empty()
-            && self.doc.editor.time == r.time
-        {
-            let frame = p.frame_rate.frame_floor(r.time) + if on { 1 } else { -1 };
-            self.run(Command::Seek(p.frame_rate.frames(frame)))?;
-        }
-        Ok(())
+        Ok(match r.way {
+            Way::Both => r.time,
+            Way::Forward => at(first).max(at(last)),
+            Way::Backward => at(first).min(at(last)),
+            Way::Step(on) => {
+                let frame = p.frame_rate.frame_floor(r.time) + if on { 1 } else { -1 };
+                if ends.is_empty() && self.doc.editor.time == r.time {
+                    self.run(Command::Seek(p.frame_rate.frames(frame)))?;
+                }
+                self.doc.editor.time
+            }
+        })
     }
 
     fn say(&mut self, r: &Running, text: String, stopped: Vec<Time>, warn: bool) {
@@ -342,6 +494,10 @@ impl SpliceApp {
         let small = |t: String| egui::Label::new(RichText::new(t).small().color(theme::MUTED)).wrap();
         let warn = |t: &str| egui::Label::new(RichText::new(t).small().color(theme::WARN)).wrap();
         let mut edits = Vec::new();
+        let left = self.tracking.stop.and_then(|t| AFTER_STOP.checked_sub(t.elapsed()));
+        if let Some(left) = left {
+            ui.ctx().request_repaint_after(left);
+        }
         if let Some(r) = &self.tracking.running {
             let share = r.work.progress();
             let other = if r.clip == *id { "" } else { " of another clip" };
@@ -353,6 +509,9 @@ impl SpliceApp {
             ui.add(small(format!("Tracking: {why}")));
         } else {
             ui.horizontal_wrapped(|ui| {
+                if left.is_some() {
+                    ui.disable();
+                }
                 ui.label("Track");
                 ui.spacing_mut().item_spacing.x = 2.0;
                 let from = "from the playhead";
@@ -384,7 +543,7 @@ impl SpliceApp {
             }
         }
         ui.horizontal_wrapped(|ui| {
-            let free = self.tracking.running.is_none();
+            let free = self.tracking.running.is_none() && left.is_none();
             let was = track.map_or((self.tracking.scale, self.tracking.rotation), |t| {
                 (t.scale == Some(true), t.rotation == Some(true))
             });
@@ -451,13 +610,20 @@ impl SpliceApp {
             }
         }
         if track.is_some() {
-            let help = small("Drag it on the monitor to put it elsewhere on the thing: it goes on following.".into());
-            ui.add(help).on_hover_text(
-                "Where it drifts off: keyframe its position where it is still right, move it back in place where it is not, and track on from there.",
+            let help = "Wrong from some frame on? Go there, drag it back onto the thing and track on: what was tracked before that frame stays.";
+            ui.add(small(help.into())).on_hover_text(
+                "Dragged and not tracked again, it goes on following from where you put it, in all its frames.",
             );
         }
         self.pending.extend(edits.into_iter().map(Command::Track));
     }
+}
+
+/// A new track that follows what `old` did, or what the panel says.
+fn with_flags(mut track: Track, old: Option<&Track>, panel: (bool, bool)) -> Track {
+    let on = |v: bool| v.then_some(true);
+    (track.scale, track.rotation) = old.map_or((on(panel.0), on(panel.1)), |t| (t.scale, t.rotation));
+    track
 }
 
 /// A mask as the panels call it.

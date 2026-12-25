@@ -175,6 +175,7 @@ impl SpliceApp {
         let graded = self.graded_project();
         let graded = self.secondaries_shown(graded);
         let shown = self.effects_shown(graded);
+        let shown = self.tracking_shown(shown);
         self.title_shown(shown)
     }
 
