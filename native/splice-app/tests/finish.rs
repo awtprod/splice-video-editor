@@ -20,6 +20,7 @@ use splice_app::dialogs::Dialog;
 use splice_app::export::{ExportSettings, Mixdown, Span};
 use splice_app::keymap::Action;
 use splice_app::program::Drawn;
+use splice_app::queue::State;
 use splice_model::edit::attributes::Attributes;
 use splice_model::edit::ops::PlaceMode;
 use splice_model::schema::{Clip, ClipColor, ClipKind};
@@ -189,6 +190,9 @@ fn exported(h: &mut App<'_>, dir: &Path, name: &str) -> Picture {
     s.mixdown = Mixdown::None;
     h.state_mut().run(Command::Export(Box::new(s))).unwrap();
     step_until(h, "the export", |a| a.export.is_none());
+    if let Some(State::Failed(why, _)) = h.state().queue.jobs.last().map(|j| &j.state) {
+        panic!("the export of {name} failed: {why}");
+    }
     h.step();
     if let Some(close) = h.query_by_label("Close") {
         close.click();
