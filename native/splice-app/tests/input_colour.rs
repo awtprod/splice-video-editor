@@ -488,6 +488,54 @@ fn a_relinked_item_is_read_as_its_new_file_says() {
     assert_eq!(inputs(&app), ["sony-slog3-cine (file)"]);
 }
 
+/// A proxy a project came with says nothing of its original's colour: while it stands in, what the
+/// original said stays, and the inspector does not advise against it.
+#[test]
+fn a_proxy_in_place_of_the_original_does_not_change_its_colour() {
+    let dir = common::scratch("input-proxy");
+    let wide = camera_file(&dir.join("wide.mp4"), Some(("s-log3", "s-gamut3")));
+    let proxy = camera_file(&dir.join("proxy.mp4"), None);
+    let original = dir.join("A001.mp4");
+    // As the reference application writes it: in full, relative to the project, as a URL.
+    for (n, src) in [proxy.to_string_lossy().into_owned(), "proxy.mp4".into(), format!("file://{}", proxy.display())]
+        .into_iter()
+        .enumerate()
+    {
+        let project = serde_json::json!({"name": "p", "width": 320, "height": 180, "fps": 24,
+            "media": [{"id": "m", "name": "A001", "src": src, "originalSrc": original, "type": "video", "duration": 1,
+                "inputColor": {"space": "sony-slog3-cine", "detected": true}}],
+            "clips": [{"id": "c", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0}]});
+        let file = dir.join(format!("p{n}.json"));
+        std::fs::write(&file, project.to_string()).unwrap();
+        let hint = |app: SpliceApp| {
+            let mut h = harness(app, None, [1600.0, 1000.0]);
+            h.step();
+            h.step();
+            h.query_by_label_contains("choose Automatic to").is_some()
+        };
+        for there in [false, true] {
+            let _ = std::fs::remove_file(&original);
+            if there {
+                std::fs::copy(&wide, &original).unwrap();
+            }
+            let mut app = common::app(&dir);
+            app.run(Command::Open(file.clone())).unwrap();
+            common::settle(&mut app);
+            let id = MediaId::from("m");
+            let played = if there { &original } else { &proxy };
+            assert_eq!(app.probed.get(&id).map(|i| &i.path), Some(played), "{src}");
+            app.run(Command::SetInput(vec![id], InputChoice::Automatic)).unwrap();
+            let kept = if there { "sony-slog3 (file)" } else { "sony-slog3-cine (file)" };
+            assert_eq!(inputs(&app), [kept], "{src}");
+            app.run(Command::Open(file.clone())).unwrap();
+            common::settle(&mut app);
+            app.run(Command::Select(vec!["c".into()], SelectMode::Replace)).unwrap();
+            app.show_tab(Tab::Inspector);
+            assert_eq!(hint(app), there, "{src}: the original has another word, a proxy has none");
+        }
+    }
+}
+
 /// A colour chosen for a full-range original remembers that it is one (its proxy may not be).
 #[test]
 fn a_chosen_colour_keeps_the_originals_range() {

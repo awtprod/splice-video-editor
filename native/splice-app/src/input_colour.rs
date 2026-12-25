@@ -3,7 +3,7 @@
 //! read; the source monitor, the bins' thumbnails and the timeline's filmstrips all use it, and
 //! it is the rule the engine draws the program by (`splice_model::input_color::input_of`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use egui::{RichText, Ui};
@@ -159,7 +159,7 @@ impl SpliceApp {
                     ..InputColor::new(s)
                 }),
                 // An offline file cannot be asked again: what it said before stands.
-                _ => match info.map_or_else(|| m.input_color.clone().filter(|c| c.detected), detected) {
+                _ => match self.original(m).map_or_else(|| m.input_color.clone().filter(|c| c.detected), detected) {
                     Some(c) => MediaInput::Color(c),
                     None => MediaInput::Clear,
                 },
@@ -203,10 +203,22 @@ impl SpliceApp {
         }
     }
 
+    /// What is known of an item's file; `None` too while a proxy the project came with stands in
+    /// for the original, which a proxy has nothing to say of.
+    fn original(&self, m: &Media) -> Option<&ProbeInfo> {
+        let info = self.probed.get(&m.id)?;
+        let plays = |name: &str| {
+            let name = Path::new(name.strip_prefix("file://").unwrap_or(name));
+            info.path == self.doc.base_dir().map_or(name.to_path_buf(), |b| b.join(name))
+        };
+        let named = m.original_src.as_deref().is_some_and(|o| !o.is_empty() && o != m.src);
+        (!named || !plays(&m.src) || m.path.as_deref().is_some_and(plays)).then_some(info)
+    }
+
     /// What the file says although the item is not read so (a project from before input
     /// colours, or a file replaced by another since).
     pub(crate) fn input_hint(&self, m: &Media) -> Option<String> {
-        let recorded = self.probed.get(&m.id)?.recorded_as;
+        let recorded = self.original(m)?.recorded_as;
         match (input_of(splice_engine::plan::media_chain(self.doc.project(), m)), recorded) {
             (None, Some(r)) => {
                 Some(format!("The file says {}: choose Automatic to use it.", space_name(r).unwrap_or(r)))
