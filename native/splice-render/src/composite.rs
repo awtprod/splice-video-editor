@@ -640,16 +640,17 @@ fn params(
     if let Stage::Finished(f) = stage
         && layer.finish.as_ref().is_some_and(|f| f.alone)
     {
-        // (The blur of text goes on past the sides that nothing is cropped from.)
+        // The blur of text goes on past the text's picture, up to where the layer is cropped.
         let (g, to) = (&f.grid, &f.grid.to);
         let x = [-to.c / to.a, (f64::from(g.w) - to.c) / to.a];
         let y = [-to.f / to.e, (f64::from(g.h) - to.f) / to.e];
-        crop = Rect {
-            x0: if crop.x0 == 0.0 { x[0].min(x[1]) } else { crop.x0 },
-            y0: if crop.y0 == 0.0 { y[0].min(y[1]) } else { crop.y0 },
-            x1: if crop.x1 == w { x[0].max(x[1]) } else { crop.x1 },
-            y1: if crop.y1 == h { y[0].max(y[1]) } else { crop.y1 },
-        };
+        let all = Rect { x0: x[0].min(x[1]), y0: y[0].min(y[1]), x1: x[0].max(x[1]), y1: y[0].max(y[1]) };
+        crop = layer.crop.map_or(all, |c| Rect {
+            x0: c.x0.max(all.x0),
+            y0: c.y0.max(all.y0),
+            x1: c.x1.min(all.x1),
+            y1: c.y1.min(all.y1),
+        });
     }
     let ndc = |(x, y): (f64, f64)| [(2.0 * x / out_w as f64 - 1.0) as f32, (1.0 - 2.0 * y / out_h as f64) as f32];
     let t = &layer.transform;
@@ -2008,6 +2009,19 @@ impl Compositor {
         });
         let develop = Stage::Develop { whole: !finish.alone };
         self.draw_stages(gpu, &picture, &[(&alone, develop)], Some([0.0; 4]))?;
+        let times = crate::finish::finer(&grid);
+        let mut fine = None;
+        if times > 0 && (!work.hides.is_empty() || finish.blur.is_some()) {
+            let (w, h) = ((grid.w << times).min(most), (grid.h << times).min(most));
+            if (w, h) == (grid.w << times, grid.h << times) {
+                let k = f64::from(1u32 << times);
+                alone.transform = grid.to.then(Affine::scale(k, k));
+                let picture = self.finisher.take(gpu, w, h)?;
+                self.draw_stages(gpu, &picture, &[(&alone, develop)], Some([0.0; 4]))?;
+                alone.transform = grid.to;
+                fine = Some((picture, times));
+            }
+        }
         let mut mattes = Vec::new();
         alone.blend = Blend::Replace;
         for colour in work.mattes() {
@@ -2018,16 +2032,18 @@ impl Compositor {
         }
         let unit = (height / par * grid.to.a.abs(), height * grid.to.e.abs());
         let middle = grid.to.apply(w / 2.0, h / 2.0);
-        let texture = self.passes(gpu, picture, mattes, &work, unit, middle)?;
+        let texture = self.passes(gpu, picture, fine, mattes, &work, unit, middle)?;
         let bind = self.finisher.bind_drawn(gpu, &texture);
         Ok(Some(Finished { texture, bind, grid }))
     }
 
     /// Does `work` on a developed picture and submits it.
+    #[allow(clippy::too_many_arguments)]
     fn passes(
         &mut self,
         gpu: &Gpu,
         picture: wgpu::Texture,
+        fine: Option<(wgpu::Texture, u32)>,
         mattes: Vec<wgpu::Texture>,
         work: &Work<'_>,
         unit: (f64, f64),
@@ -2036,7 +2052,7 @@ impl Compositor {
         let code = Code::of(&self.settings);
         let scopes = crate::convert::Scopes::push(gpu);
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("finish") });
-        let done = self.finisher.run(gpu, &mut encoder, picture, &mattes, work, unit, middle, code);
+        let done = self.finisher.run(gpu, &mut encoder, picture, fine, &mattes, work, unit, middle, code);
         gpu.submit([encoder.finish()]);
         mattes.into_iter().for_each(|m| self.finisher.give(m));
         scopes.pop()?;
@@ -2307,7 +2323,7 @@ impl Compositor {
             let unit = (fh * to_target.a.abs(), fh * to_target.e.abs());
             let middle = to_target.apply(fw / 2.0, fh / 2.0);
             let middle = (middle.0 - f64::from(x), middle.1 - f64::from(y));
-            done = self.passes(gpu, done, mattes, work, unit, middle)?;
+            done = self.passes(gpu, done, None, mattes, work, unit, middle)?;
         }
         let drawn = self.adjust_last(gpu, target, &done, opacity, window, finish, (x, y));
         self.finisher.give(done);

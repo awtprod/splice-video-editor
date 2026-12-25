@@ -1026,9 +1026,8 @@ impl Engine {
                 aspect: f64::from(plan.width) / f64::from(plan.height.max(1)),
                 ink: [0.0, 0.0, f64::from(plan.width), f64::from(plan.height)],
             });
-            if let Some(colour) = self.colour(seq, &adj, &frame.frame)?
-                && adj.opacity > 0.0
-            {
+            let colour = self.colour(seq, &adj, &frame.frame)?;
+            if adj.opacity > 0.0 && (colour.is_some() || adj.is_finished()) {
                 // Its crop and masks are a window in frame coordinates (a power window).
                 let masks: Vec<_> = adj
                     .fx
@@ -1036,7 +1035,10 @@ impl Engine {
                     .map(|f| f.masks.iter().map(crate::effects::render_mask).collect())
                     .unwrap_or_default();
                 // (Its secondaries' windows are in the same coordinates.)
-                let windowed = adj.crop.is_some() || !masks.is_empty() || colour.secondaries.is_some();
+                let windowed = adj.crop.is_some()
+                    || !masks.is_empty()
+                    || adj.is_finished()
+                    || colour.as_ref().is_some_and(|c| c.secondaries.is_some());
                 let window = windowed.then(|| splice_render::AdjustWindow {
                     crop: adj.crop.map(|c| [c.left, c.right, c.top, c.bottom, c.feather]),
                     masks,
@@ -1045,22 +1047,33 @@ impl Engine {
                         .unwrap_or(splice_render::Affine::IDENTITY),
                     frame: (plan.width, plan.height),
                 });
-                self.compositor.adjust_in(gpu, target, &colour, adj.opacity as f32, window.as_ref())?;
+                let opacity = adj.opacity as f32;
+                if let (Some(w), true) = (&window, adj.is_finished()) {
+                    let finish = self.finish(seq, &adj, &frame, plan.height)?.unwrap_or_default();
+                    self.compositor.adjust_finished(gpu, target, colour.as_ref(), opacity, w, &finish)?;
+                } else if let Some(colour) = &colour {
+                    self.compositor.adjust_in(gpu, target, colour, opacity, window.as_ref())?;
+                }
             }
             self.flush(gpu, seq, plan, target, &mut rest, cleared, ow, oh, report)?;
             pending.clear();
             return Ok(());
         }
         let mut colours = Vec::with_capacity(pending.len());
+        let mut finishes = Vec::with_capacity(pending.len());
         let mut fxs = Vec::with_capacity(pending.len());
         for (l, p) in pending.iter() {
             let mut colour = self.colour(seq, l, &p.frame)?;
-            if let (Some(s), true) = (colour.as_mut().and_then(|c| c.secondaries.as_mut()), p.rolls) {
+            let mut finish = self.finish(seq, l, p, plan.height)?;
+            let selections = finish.as_mut().and_then(|f| f.selections.as_mut());
+            for c in colour.iter_mut().chain(selections).filter(|_| p.rolls) {
                 // Its windows are placed on the frame, as its masks are.
-                let windows = Arc::make_mut(s).list.iter_mut().filter_map(|s| s.window.as_mut());
+                let list = c.secondaries.as_mut().map(|s| &mut Arc::make_mut(s).list);
+                let windows = list.into_iter().flatten().filter_map(|s| s.window.as_mut());
                 windows.for_each(|m| mask_on(m, p, plan.width, plan.height));
             }
             colours.push(colour);
+            finishes.push(finish);
             let mut fx = self.layer_fx(seq, l, p, report)?;
             if let (Some(fx), true) = (&mut fx, p.rolls) {
                 // Its masks are placed on the frame, not on the part of the text that is drawn.
@@ -1072,7 +1085,8 @@ impl Engine {
             .iter()
             .zip(colours)
             .zip(fxs)
-            .map(|(((l, p), colour), fx)| Layer { colour, fx, ..self.layer(plan, l, p, ow, oh) })
+            .zip(finishes)
+            .map(|((((l, p), colour), fx), finish)| Layer { colour, fx, finish, ..self.layer(plan, l, p, ow, oh) })
             .collect();
         for ((l, p), layer) in pending.iter().zip(&layers) {
             let (fw, fh) = (f64::from(plan.width), f64::from(plan.height));
@@ -1386,6 +1400,29 @@ impl Engine {
             self.chains.chain(clip, p, if mapped { source } else { SourceLight::Sdr }).map_err(EngineError::Plan)?
         };
         Ok(Some(splice_render::LayerColour { chain, mix: p.b.as_ref().map_or(0.0, |b| b.1 as f32), secondaries }))
+    }
+
+    /// A layer's blur, sharpening, grain and hidden parts at this frame ([`crate::finish`]).
+    fn finish(
+        &mut self,
+        seq: &Project,
+        l: &LayerPlan,
+        p: &Picture,
+        height: u32,
+    ) -> Result<Option<splice_render::Finish>> {
+        let selections = match l.selecting() {
+            Some(mut l) => {
+                // (An SDR clip has no grade in an HDR master, with a bypass or without one.)
+                let light = crate::colour::SourceLight::of(p.frame.color.transfer);
+                if self.program.is_some() && light == crate::colour::SourceLight::Sdr {
+                    l.colour = None;
+                }
+                self.colour(seq, &l, &p.frame)?
+            }
+            None => None,
+        };
+        let text = p.title.filter(|_| l.is_finished()).map(|t| (t.0, height));
+        Ok(l.finishing(selections, text))
     }
 
     /// A title's picture, rasterised when it or the frame's size changed.

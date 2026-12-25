@@ -24,8 +24,13 @@
 //! Sizes are fractions of the picture's height, whatever its resolution.
 //!
 //! **Large blurs** are made on a picture halved until the blur is a few of its pixels wide, by
-//! kernels whose spreads add up to the one asked for: halving by `1 3 3 1`, a discrete Gaussian
-//! (whose variance is exact at any size), and a cubic B-spline back up.
+//! kernels whose spreads add up to the one asked for: halving by `1 3 3 1`, a Gaussian, and a cubic
+//! B-spline back up.
+//!
+//! **Small pictures.** A layer drawn at less than half its size (a reduced monitor, a thumbnail) is
+//! drawn from some of its pixels only, and fine writing then makes coarse patterns of its own that
+//! no blur takes away. What is hidden is therefore taken from a picture that all of the layer's
+//! pixels are in. It is also taken from the picture before sharpening.
 //!
 //! **Grain** is made where the layer is drawn, per output pixel, from the place in the picture, a
 //! stored seed, the clip and the frame: whole-number arithmetic, the same on every machine. At every
@@ -233,6 +238,13 @@ impl Grid {
         let to = Affine { c: px - part.x0 * sx, f: py - part.y0 * sy, ..Affine::scale(sx, sy) };
         Grid { w: w as u32, h: h as u32, to, exact: false }
     }
+}
+
+/// How often a picture drawn this small must be drawn twice as large for all of its layer's pixels
+/// to be in it (a pixel is drawn from four of the layer's).
+pub(crate) fn finer(g: &Grid) -> u32 {
+    let scale = g.to.a.abs().min(g.to.e.abs()).max(1.0 / 64.0);
+    (0.5 / scale - 1e-6).max(0.5).log2().ceil().max(0.0) as u32
 }
 
 /// How a program's code values are made of light (what the passes' shaders are written for).
@@ -555,6 +567,7 @@ impl Finisher {
         gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
         picture: wgpu::Texture,
+        fine: Option<(wgpu::Texture, u32)>,
         mattes: &[wgpu::Texture],
         work: &Work<'_>,
         unit: (f64, f64),
@@ -563,21 +576,49 @@ impl Finisher {
     ) -> Result<wgpu::Texture> {
         let mut job = Job { of: self, gpu, encoder, code };
         let mut now = picture;
-        if let Some(s) = work.finish.sharpen.filter(|s| s.amount > 0.0) {
-            now = job.sharpen(now, &s, unit)?;
+        // A small picture is drawn from some of its layer's pixels only. Fine writing then makes
+        // coarse patterns of its own, which no blur takes away: what is to be hidden, or blurred
+        // by more than a pixel, is taken from a picture with all of them.
+        let mut calm = match fine {
+            Some((t, times)) => Some(job.halved(t, times)?),
+            None => None,
+        };
+        let sharpen = work.finish.sharpen.filter(|s| s.amount > 0.0);
+        if let Some(s) = &sharpen {
+            let sharp = job.sharpen(&now, s, unit)?;
+            let soft = sharp.map(|s| std::mem::replace(&mut now, s));
+            // (What is hidden is taken from the picture before it: sharpened first, more of the
+            // writing would be left.)
+            match soft {
+                Some(soft) if calm.is_none() && !work.hides.is_empty() => calm = Some(soft),
+                Some(soft) => job.of.give(soft),
+                None => {}
+            }
         }
         for (n, h) in work.hides.iter().enumerate() {
             let matte = mattes.get(n / 4).ok_or_else(|| Error::Unsupported("a selection was not drawn".into()))?;
             let matte = Some((matte, n % 4));
             if h.mosaic > 0.0 {
-                now = job.mosaic(now, matte, h.mosaic, unit, middle)?;
+                let cells = job.cells(calm.as_ref().unwrap_or(&now), h.mosaic, unit, middle)?;
+                (now, calm) = job.over(now, calm, cells, matte)?;
             }
             if h.blur > 0.0 {
-                now = job.blur(now, matte, (h.blur.min(MAX_BLUR) * unit.0, h.blur.min(MAX_BLUR) * unit.1))?;
+                let s = (h.blur.min(MAX_BLUR) * unit.0, h.blur.min(MAX_BLUR) * unit.1);
+                if let Some(soft) = job.softened(calm.as_ref().unwrap_or(&now), s)? {
+                    (now, calm) = job.over(now, calm, soft, matte)?;
+                }
             }
         }
         if let Some(b) = work.finish.blur {
-            now = job.blur(now, None, (b.across.min(MAX_BLUR) * unit.0, b.up.min(MAX_BLUR) * unit.1))?;
+            let s = (b.across.min(MAX_BLUR) * unit.0, b.up.min(MAX_BLUR) * unit.1);
+            if let Some(soft) =
+                job.softened(calm.as_ref().filter(|_| sharpen.is_none() && s.0.max(s.1) >= 1.0).unwrap_or(&now), s)?
+            {
+                (now, calm) = job.over(now, calm, soft, None)?;
+            }
+        }
+        if let Some(t) = calm {
+            job.of.give(t);
         }
         Ok(now)
     }
@@ -615,6 +656,13 @@ impl Finisher {
             })
         })
     }
+}
+
+/// A blurred picture or a mosaic, in light, and where it is in the full one.
+struct Soft {
+    texture: wgpu::Texture,
+    cells: bool,
+    p: Params,
 }
 
 /// The passes over one picture.
@@ -729,46 +777,44 @@ impl Job<'_> {
         Ok((now.expect("at least one step"), factor))
     }
 
-    fn blur(
-        &mut self,
-        picture: wgpu::Texture,
-        matte: Option<(&wgpu::Texture, usize)>,
-        s: (f64, f64),
-    ) -> Result<wgpu::Texture> {
-        if s.0 <= LEAST && s.1 <= LEAST {
-            return Ok(picture);
+    /// A picture drawn `times` times twice as large as it is needed, at its size.
+    fn halved(&mut self, picture: wgpu::Texture, times: u32) -> Result<wgpu::Texture> {
+        let mut now = picture;
+        for i in 0..2 * times {
+            let axis = (i % 2) as usize;
+            let mut size = [now.width(), now.height()];
+            size[axis] = (size[axis] / 2).max(1);
+            let mut p: Params = bytemuck::Zeroable::zeroed();
+            p.a = [2, -1, 4, axis as i32];
+            p.w[0] = [0.125, 0.375, 0.375, 0.125];
+            let take = if i == 0 { Take::Light } else { Take::Plain };
+            let made = self.pass(Pass::Sum(take), (size[0], size[1]), [&now; 3], &p)?;
+            self.of.give(now);
+            now = made;
         }
-        let (soft, factor) = self.blurred(&picture, s, Take::Light)?;
+        // As code values again, like the picture it goes with.
         let mut p: Params = bytemuck::Zeroable::zeroed();
-        p.b = [factor[0] as f32, factor[1] as f32, matte.map_or(0.0, |m| m.1 as f32), 0.0];
-        p.c = margins(factor);
-        self.mix(picture, soft, matte, false, &p)
-    }
-
-    fn mix(
-        &mut self,
-        picture: wgpu::Texture,
-        soft: wgpu::Texture,
-        matte: Option<(&wgpu::Texture, usize)>,
-        cells: bool,
-        p: &Params,
-    ) -> Result<wgpu::Texture> {
-        let pass = Pass::Mix { cells, matte: matte.is_some() };
-        let size = (picture.width(), picture.height());
-        let made = self.pass(pass, size, [&soft, &picture, matte.map_or(&picture, |m| m.0)], p)?;
-        self.of.give(soft);
-        self.of.give(picture);
+        p.b = [1.0, 1.0, 0.0, 0.0];
+        let whole = Pass::Mix { cells: false, matte: false };
+        let made = self.pass(whole, (now.width(), now.height()), [&now; 3], &p)?;
+        self.of.give(now);
         Ok(made)
     }
 
-    fn mosaic(
-        &mut self,
-        picture: wgpu::Texture,
-        matte: Option<(&wgpu::Texture, usize)>,
-        size: f64,
-        unit: (f64, f64),
-        middle: (f64, f64),
-    ) -> Result<wgpu::Texture> {
+    /// `picture` blurred by `s` pixels (`None`: too little to see).
+    fn softened(&mut self, picture: &wgpu::Texture, s: (f64, f64)) -> Result<Option<Soft>> {
+        if s.0 <= LEAST && s.1 <= LEAST {
+            return Ok(None);
+        }
+        let (texture, factor) = self.blurred(picture, s, Take::Light)?;
+        let mut p: Params = bytemuck::Zeroable::zeroed();
+        p.b = [factor[0] as f32, factor[1] as f32, 0.0, 0.0];
+        p.c = margins(factor);
+        Ok(Some(Soft { texture, cells: false, p }))
+    }
+
+    /// `picture` as squares of `size` heights about its middle.
+    fn cells(&mut self, picture: &wgpu::Texture, size: f64, unit: (f64, f64), middle: (f64, f64)) -> Result<Soft> {
         let axis = |n: u32, unit: f64, middle: f64| {
             let cell = (size * unit).max(1.0);
             // (Cells lie about the picture's middle; the first one may begin outside.)
@@ -780,30 +826,52 @@ impl Job<'_> {
         let (ch, y, ny) = axis(picture.height(), unit.1, middle.1);
         let mut p: Params = bytemuck::Zeroable::zeroed();
         p.b = [cw as f32, x as f32, 0.0, 0.0];
-        let columns = self.pass(Pass::Cells(Take::Light), (nx as u32, picture.height()), [&picture; 3], &p)?;
+        let columns = self.pass(Pass::Cells(Take::Light), (nx as u32, picture.height()), [picture; 3], &p)?;
         p.a[3] = 1;
         p.b = [ch as f32, y as f32, 0.0, 0.0];
-        let cells = self.pass(Pass::Cells(Take::Plain), (nx as u32, ny as u32), [&columns; 3], &p)?;
+        let texture = self.pass(Pass::Cells(Take::Plain), (nx as u32, ny as u32), [&columns; 3], &p)?;
         self.of.give(columns);
-        p.b = [cw as f32, ch as f32, matte.map_or(0.0, |m| m.1 as f32), 0.0];
+        p.b = [cw as f32, ch as f32, 0.0, 0.0];
         p.c = [x as f32, y as f32, 0.0, 0.0];
-        self.mix(picture, cells, matte, true, &p)
+        Ok(Soft { texture, cells: true, p })
     }
 
-    fn sharpen(&mut self, picture: wgpu::Texture, s: &Sharpen, unit: (f64, f64)) -> Result<wgpu::Texture> {
+    /// `soft` over the picture, by a selection or everywhere; over the calm one too, if there is
+    /// one, which the next correction is made from.
+    fn over(
+        &mut self,
+        now: wgpu::Texture,
+        calm: Option<wgpu::Texture>,
+        soft: Soft,
+        matte: Option<(&wgpu::Texture, usize)>,
+    ) -> Result<(wgpu::Texture, Option<wgpu::Texture>)> {
+        let mut p = soft.p;
+        p.b[2] = matte.map_or(0.0, |m| m.1 as f32);
+        let pass = Pass::Mix { cells: soft.cells, matte: matte.is_some() };
+        let mut one = |t: wgpu::Texture| -> Result<wgpu::Texture> {
+            let made = self.pass(pass, (t.width(), t.height()), [&soft.texture, &t, matte.map_or(&t, |m| m.0)], &p)?;
+            self.of.give(t);
+            Ok(made)
+        };
+        let done = (one(now)?, calm.map(&mut one).transpose()?);
+        self.of.give(soft.texture);
+        Ok(done)
+    }
+
+    /// (`None`: too small to see.)
+    fn sharpen(&mut self, picture: &wgpu::Texture, s: &Sharpen, unit: (f64, f64)) -> Result<Option<wgpu::Texture>> {
         let r = s.radius.clamp(0.0, MAX_BLUR);
         let r = (r * unit.0, r * unit.1);
         if r.0 <= LEAST && r.1 <= LEAST {
-            return Ok(picture);
+            return Ok(None);
         }
-        let (soft, factor) = self.blurred(&picture, r, Take::Luma)?;
+        let (soft, factor) = self.blurred(picture, r, Take::Luma)?;
         let mut p: Params = bytemuck::Zeroable::zeroed();
         p.b = [factor[0] as f32, factor[1] as f32, s.amount as f32, s.threshold.max(0.0) as f32];
         p.c = margins(factor);
-        let made = self.pass(Pass::Sharpen, (picture.width(), picture.height()), [&soft, &picture, &picture], &p)?;
+        let made = self.pass(Pass::Sharpen, (picture.width(), picture.height()), [&soft, picture, picture], &p)?;
         self.of.give(soft);
-        self.of.give(picture);
-        Ok(made)
+        Ok(Some(made))
     }
 }
 

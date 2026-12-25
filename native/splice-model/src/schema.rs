@@ -377,7 +377,7 @@ pub struct Keyframe {
 
 /// A clip's keyframes, by property: `opacity`, `x`, `y`, `scale`, `rotation`, `volume`, `pan`,
 /// `speed` (a speed ramp, percent), grade controls (`exposure`, `brightness`, ...), `crop.*`,
-/// `mask.N.*`, `secondary.N.*` ([`crate::secondary`]). In the file's order: the reference keeps an object's key order, and so does this.
+/// `mask.N.*`, `secondary.N.*` ([`crate::secondary`]), `finish.*` ([`crate::finish`]). In the file's order: the reference keeps an object's key order, and so does this.
 pub type Keyframes = indexmap::IndexMap<String, Vec<Keyframe>>;
 
 /// Picture position and size (percent of the frame; degrees).
@@ -801,6 +801,8 @@ pub struct Clip {
     pub keyframes: Option<Keyframes>,
     /// Crop, masks, key, blend, stabilization.
     pub effects: Option<Effects>,
+    /// Blur, sharpening and film grain ([`crate::finish`]).
+    pub finish: Option<crate::finish::Finish>,
     /// Camera RAW decode settings.
     pub raw_settings: Option<RawSettings>,
     /// Clip audio effects.

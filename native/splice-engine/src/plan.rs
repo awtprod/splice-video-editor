@@ -306,6 +306,8 @@ pub struct LayerPlan {
     pub mode: splice_render::BlendMode,
     /// Masks, the chroma key and stabilisation at this frame (`crate::effects`).
     pub fx: Option<Box<crate::effects::EffectsPlan>>,
+    /// Blur, sharpening and grain at this frame.
+    pub finish: Option<Box<crate::finish::FinishPlan>>,
 }
 
 /// One step of a composite, bottom first.
@@ -616,7 +618,8 @@ fn unrendered(project: &Project, clip: &Clip, media: &[&Media], out: &mut Vec<No
                 || key.starts_with("crop.")
                 || key.starts_with("mask.")
                 || crate::colour::ANIMATED.iter().any(|a| a.0 == key)
-                || crate::secondary::is_key(key);
+                || crate::secondary::is_key(key)
+                || crate::finish::is_key(key);
             if !handled {
                 note(&format!("keyframes on {key}"));
             }
@@ -833,6 +836,7 @@ pub fn plan_frame_in(
                 secondaries,
                 mode: crate::colour::blend_mode(clip),
                 fx: fx.map(Box::new),
+                finish: crate::finish::at(clip, &[], local, rate.frame_round(time - clip.start)),
             }));
         }
     }
@@ -1100,6 +1104,7 @@ fn layer(
         secondaries: crate::secondary::at(clip, local),
         mode: crate::colour::blend_mode(clip),
         fx: crate::effects::effects_at(clip, local, rate.frame().as_secs_f64()).map(Box::new),
+        finish: crate::finish::at(clip, &chain, local, rate.frame_round(time - clip.start)),
     }))
 }
 

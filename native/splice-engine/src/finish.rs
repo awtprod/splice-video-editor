@@ -1,0 +1,134 @@
+//! A clip's blur, sharpening and grain at one frame, and what its grade hides when it is bypassed,
+//! in `splice-render`'s terms ([`splice_render::finish`]: the order they are done in, and in which
+//! light).
+
+use std::sync::Arc;
+
+use splice_model::edit::curves::{self, Point};
+use splice_model::finish::{self as model, PREFIX};
+use splice_model::schema::{Clip, Media};
+use splice_render::{Blur, Finish, Grain, Sharpen};
+
+use crate::plan::{Content, LayerPlan};
+use crate::secondary::SecondaryPlan;
+
+/// The strongest grain's spread, of the signal's 0..1.
+const GRAIN: f64 = 0.25;
+
+/// One layer's finishing at one frame. (Its `Debug` form is part of a nested sequence's cache key,
+/// through the frame plan.)
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FinishPlan {
+    pub sharpen: Option<Sharpen>,
+    pub blur: Option<Blur>,
+    pub grain: Option<Grain>,
+    /// What a bypassed grade goes on hiding: its colour and its corrections as they are with the
+    /// grade on. (A bypass is a look at the picture before the grade. A face is not hidden by the
+    /// grade for its look.)
+    pub hidden: Option<(Option<Box<crate::colour::ColourPlan>>, Vec<SecondaryPlan>)>,
+}
+
+/// A clip's finishing at clip-local `local` seconds, which is its frame `frame` (`None`: none).
+/// `media`: as [`crate::colour::plan`].
+pub fn at(clip: &Arc<Clip>, media: &[&Media], local: f64, frame: i64) -> Option<Box<FinishPlan>> {
+    let mut plan = FinishPlan { hidden: hidden(clip, media, local), ..Default::default() };
+    let bypass = clip.effects.as_ref().is_some_and(|e| e.bypass == Some(true));
+    let keyed = || clip.keyframes.iter().flatten().any(|(n, _)| n.starts_with(PREFIX));
+    if !bypass && (clip.finish.is_some() || keyed()) {
+        let none = model::Finish::default();
+        let f = clip.finish.as_ref().unwrap_or(&none);
+        let value = |field: &str| {
+            let (low, high, default) = model::field(field).expect("a field");
+            let base = f.value(field).unwrap_or(default);
+            let keys = clip.keyframes.as_ref().and_then(|k| k.get(&format!("{PREFIX}{field}")));
+            let v = keys.filter(|k| !k.is_empty()).map_or(base, |k| {
+                let points: Vec<Point> = k.iter().map(Point::of).collect();
+                curves::curve_value(&points, local, base)
+            });
+            v.clamp(low, high) / 100.0
+        };
+        let blur = value("blur.amount");
+        if blur > 0.0 {
+            let way = f.blur.as_ref().and_then(|b| b.direction.as_deref()).unwrap_or("both");
+            let on = |not: &str| if way == not { 0.0 } else { blur };
+            plan.blur = Some(Blur { across: on("up"), up: on("across") });
+        }
+        let amount = value("sharpen.amount");
+        if amount > 0.0 {
+            let (radius, threshold) = (value("sharpen.radius"), value("sharpen.threshold"));
+            plan.sharpen = Some(Sharpen { amount, radius, threshold });
+        }
+        let amount = value("grain.amount");
+        if amount > 0.0 {
+            let own = f.grain.clone().unwrap_or_default();
+            plan.grain = Some(Grain {
+                amount: amount * GRAIN,
+                size: value("grain.size"),
+                colour: own.color == Some(true),
+                seed: Grain::seed(own.seed.unwrap_or(0.0) as u32, &clip.id, frame),
+            });
+        }
+    }
+    (plan != FinishPlan::default()).then(|| Box::new(plan))
+}
+
+fn hidden(
+    clip: &Arc<Clip>,
+    media: &[&Media],
+    local: f64,
+) -> Option<(Option<Box<crate::colour::ColourPlan>>, Vec<SecondaryPlan>)> {
+    clip.color.as_ref()?.grade.as_ref().filter(|g| g.bypass == Some(true))?;
+    if splice_model::secondary::list(clip).is_empty() {
+        return None;
+    }
+    let mut graded = Clip::clone(clip);
+    if let Some(g) = graded.color.as_mut().and_then(|c| c.grade.as_mut()) {
+        g.bypass = None;
+    }
+    let list = crate::secondary::at(&graded, local);
+    list.iter().any(|s| s.on && s.drawn.hides()).then(|| {
+        let colour = crate::colour::plan(&Arc::new(graded), media, local).map(Box::new);
+        (colour, list)
+    })
+}
+
+/// Whether a keyframe list is one of these.
+pub(crate) fn is_key(name: &str) -> bool {
+    model::parse_key(name).is_some()
+}
+
+impl LayerPlan {
+    /// Whether anything of it is blurred, sharpened, grained or hidden at this frame.
+    pub fn is_finished(&self) -> bool {
+        self.finish.is_some() || self.secondaries.iter().any(|s| s.on && s.drawn.hides())
+    }
+
+    /// The layer a bypassed grade's hidden parts are selected on.
+    pub(crate) fn selecting(&self) -> Option<LayerPlan> {
+        let (colour, secondaries) = self.finish.as_ref()?.hidden.clone()?;
+        Some(LayerPlan { colour, secondaries, finish: None, ..self.clone() })
+    }
+
+    /// Its finishing as it is drawn. `selections`: the colour of [`LayerPlan::selecting`]. `text`:
+    /// a title's picture is so many pixels to one of its frame of this height.
+    pub(crate) fn finishing(
+        &self,
+        selections: Option<splice_render::LayerColour>,
+        text: Option<(f64, u32)>,
+    ) -> Option<Finish> {
+        let plan = self.finish.as_deref();
+        if (plan.is_none() && selections.is_none() && text.is_none()) || self.content == Content::Black {
+            return None;
+        }
+        let none = FinishPlan::default();
+        let f = plan.unwrap_or(&none);
+        Some(Finish {
+            sharpen: f.sharpen,
+            blur: f.blur,
+            grain: f.grain,
+            selections,
+            height: text.map_or(0.0, |(scale, height)| scale * f64::from(height)),
+            alone: text.is_some(),
+        })
+    }
+}
