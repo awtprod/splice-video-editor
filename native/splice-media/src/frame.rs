@@ -249,6 +249,14 @@ impl CpuPicture {
         CpuPicture(Arc::new(CpuInner { storage: Storage::Owned(planes), planes: geoms }))
     }
 
+    /// The decoder's own frame, when the picture is one.
+    pub(crate) fn frame(&self) -> Option<&ff::frame::Video> {
+        match &self.0.storage {
+            Storage::Av(f) => Some(f),
+            Storage::Owned(_) => None,
+        }
+    }
+
     pub fn plane_count(&self) -> usize {
         self.0.planes.len()
     }

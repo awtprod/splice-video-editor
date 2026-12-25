@@ -1268,6 +1268,12 @@ impl Engine {
         {
             // Worked out on the whole picture, then moved to the samples there are.
             let (w, h) = p.frame.full;
+            // A proxy has its original's pictures, and its original's analysis.
+            let original = match (&self.options.originals, &l.content) {
+                (Some(find), Content::Video { media, .. }) => seq.media_by_id(media).and_then(|m| find(m)),
+                _ => None,
+            };
+            let path = original.as_deref().unwrap_or(path);
             fx.stabilised = self.stabilised(seq, l, s, (path, n), w, h, report)?.map(|inner| {
                 splice_render::Stabilised { inner: to_full(&p.frame).then(inner).then(from_full(&p.frame)) }
             });

@@ -15,7 +15,7 @@
 //! * The first frame warms the engine: it is drawn once more through a playback session (decode
 //!   ahead, the playback path's pipelines), so the first play does not start cold.
 //!   [`ProgramRenderer::warmed`] says when that is done.
-//! * Media files are found as the application finds them ([`crate::document::resolve_media`]).
+//! * Media files are found as the application finds them ([`crate::proxies::View`]).
 //! * Each frame's notices (features not rendered yet, offline files, fallbacks) are kept for the
 //!   status line; a relinked file closes every source ([`Engine::release`]).
 //! * Beside the program the thread draws what the panels ask for ([`Aux`]): the scopes of the
@@ -39,17 +39,18 @@ use splice_render::{Encoding, ScopeData, ScopeSettings};
 
 use crate::monitor::{GpuContext, MonitorView};
 use crate::program::{Drawn, ProgramRenderer, RenderRequest};
+use crate::proxies::View;
 use crate::resolution::{Count, Resolution, drawn_size};
 
 /// The project's folder, shared with the engine's media resolver.
 pub type SharedBase = Arc<RwLock<Option<PathBuf>>>;
 
-/// A media resolver for the engines (picture, sound, export) that finds files as the
-/// application does, against the project folder in `base`.
+/// A media resolver that finds originals as the application does, against the project folder in
+/// `base`, and never a proxy: what every export reads.
 pub fn resolver(base: SharedBase) -> splice_engine::MediaResolver {
     Arc::new(move |m: &splice_model::schema::Media| {
         let base = base.read().ok().and_then(|b| b.clone());
-        crate::document::resolve_media(m, base.as_deref()).map(|f| f.path)
+        crate::document::resolve_media(m, base.as_deref()).filter(|f| !f.proxy).map(|f| f.path)
     })
 }
 
@@ -119,6 +120,8 @@ struct Key {
     size: (u32, u32),
     view: (u32, u32),
     halvings: u8,
+    /// Proxies are shown where there are some.
+    proxies: bool,
     playing: Option<f64>,
     /// Counts playbacks: what a frame drawn while playing belongs to.
     run: u64,
@@ -138,6 +141,7 @@ impl Key {
             && self.redraws == other.redraws
             && ValidProject::ptr_eq(&self.project, &other.project)
             && (self.size, self.view, self.halvings) == (other.size, other.view, other.halvings)
+            && self.proxies == other.proxies
             && self.playing.is_some() == other.playing.is_some()
             && self.aux.same(&other.aux)
     }
@@ -172,6 +176,8 @@ struct Shared {
     asks: Mutex<Asks>,
     wake: Condvar,
     warmed: AtomicBool,
+    /// Whether the frame being drawn shows proxies (set by the render thread, for its resolver).
+    proxies: AtomicBool,
     repaint: Mutex<Option<egui::Context>>,
 }
 
@@ -219,6 +225,8 @@ pub struct EngineRenderer {
     extra_shown: Option<wgpu::Texture>,
     /// How much of the picture is drawn, playing and paused.
     resolution: (Resolution, Resolution),
+    /// Where proxies are, and whether to show them.
+    proxies: (Arc<View>, bool),
     run: u64,
     count: Count,
 }
@@ -240,6 +248,7 @@ impl EngineRenderer {
                 asks: Mutex::new(Asks::default()),
                 wake: Condvar::new(),
                 warmed: AtomicBool::new(false),
+                proxies: AtomicBool::new(false),
                 repaint: Mutex::new(None),
             }),
             base: Arc::new(RwLock::new(None)),
@@ -262,6 +271,7 @@ impl EngineRenderer {
             extra_error: None,
             extra_shown: None,
             resolution: Default::default(),
+            proxies: Default::default(),
             run: 0,
             count: Count::default(),
         }
@@ -285,8 +295,13 @@ impl EngineRenderer {
         self.recycle_tx = Some(recycle_tx);
         let gpu = ctx.gpu.clone();
         let shared = self.shared.clone();
+        let seen = {
+            let shared = self.shared.clone();
+            self.proxies.0.resolver(self.base.clone(), move || shared.proxies.load(Ordering::Relaxed))
+        };
         let options = EngineOptions {
-            resolver: Some(self.resolver.clone().unwrap_or_else(|| resolver(self.base.clone()))),
+            resolver: Some(self.resolver.clone().unwrap_or(seen)),
+            originals: self.resolver.is_none().then(|| resolver(self.base.clone())),
             cache_bytes: self.cache_bytes,
             // The SDR viewing rule: the monitor shows what a display shows of the export.
             monitor: splice_engine::MonitorLight::Display,
@@ -434,6 +449,7 @@ impl EngineRenderer {
             size: drawn_size(shown, (req.project.width, req.project.height), halvings),
             view: shown,
             halvings,
+            proxies: self.proxies.1,
             playing,
             run: self.run,
             epoch: self.epoch,
@@ -587,6 +603,7 @@ fn render_thread(
         let project: &splice_model::schema::Project = &key.project;
         engine.set_matte_view(key.aux.matte.clone());
         engine.set_reduce(key.halvings);
+        shared.proxies.store(key.proxies, Ordering::Relaxed);
         engine.set_selection_view(key.aux.selection.clone());
         engine.set_captions(true);
         let result = match key.playing {
@@ -791,6 +808,10 @@ impl ProgramRenderer for EngineRenderer {
         self.resolution = (playing, paused);
     }
 
+    fn set_proxies(&mut self, view: &Arc<View>, on: bool) {
+        self.proxies = (view.clone(), on);
+    }
+
     fn halvings(&self) -> u8 {
         self.shown.as_ref().map_or(0, |d| d.key.halvings)
     }
@@ -827,6 +848,8 @@ impl ProgramRenderer for EngineRenderer {
 
     fn forget(&mut self, _path: &Path) {
         self.asked = None;
+        // (The frame on screen was drawn from what the file was.)
+        self.redraws += 1;
         self.ask(|a| a.release = true);
     }
 

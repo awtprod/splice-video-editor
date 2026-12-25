@@ -738,7 +738,7 @@ impl SpliceApp {
     /// The selected clip's media file (the original's path).
     fn clip_path(&self, c: &Clip) -> Option<PathBuf> {
         let m = self.doc.project().media_of(c)?;
-        self.resolve_media(m).map(|f| f.path)
+        self.resolve_media(m)?.original().map(std::path::Path::to_path_buf)
     }
 
     /// Whether the clip is an adjustment layer.

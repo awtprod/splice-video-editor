@@ -215,23 +215,25 @@ impl SpliceApp {
             c,
             Command::Place(_)
                 | Command::PlaceAt { .. }
+                | Command::Files(crate::drops::Do::Land(_))
                 | Command::Action(Action::Insert | Action::Overwrite | Action::Append)
         );
         let p = self.doc.project();
         if !places || !p.clips.is_empty() || self.match_asked == Some(self.generation) || self.dialog.is_some() {
             return Some(c);
         }
-        let Some((id, info)) = self
-            .source
-            .media
-            .as_ref()
-            .and_then(|id| Some((id, self.probed.get(id)?)))
-            .filter(|(_, i)| i.video && !i.still)
-        else {
-            return Some(c);
+        let first = match &c {
+            Command::Files(crate::drops::Do::Land(l)) => l.first_picture().map(|(n, i)| (n.to_owned(), i)),
+            _ => (self.source.media.as_ref())
+                .and_then(|id| Some((p.media_by_id(id)?.name.clone(), self.probed.get(id)?)))
+                .filter(|(_, i)| i.video && !i.still),
         };
+        let Some((name, info)) = first else { return Some(c) };
         // Without a picture target only the sound is placed.
-        if self.source.picture_target.is_none() || matches!(&c, Command::PlaceAt { lane, .. } if lane.is_audio()) {
+        let dropped = matches!(c, Command::Files(_));
+        if self.source.picture_target.is_none() && !dropped
+            || matches!(&c, Command::PlaceAt { lane, .. } if lane.is_audio())
+        {
             return Some(c);
         }
         let now = SequenceSettings::of(p);
@@ -248,7 +250,6 @@ impl SpliceApp {
         if settings == now {
             return Some(c);
         }
-        let name = p.media_by_id(id).map(|m| m.name.clone()).unwrap_or_default();
         self.dialog = Some(Dialog::MatchSequence(Box::new(MatchOffer { name, settings, then: Box::new(c) })));
         None
     }

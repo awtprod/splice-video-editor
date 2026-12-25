@@ -280,10 +280,13 @@ pub fn reference_json(project: &ValidProject, base: Option<&Path>) -> Json {
         for m in media.iter_mut() {
             let id = m.get("id").and_then(Json::as_str).unwrap_or_default().to_string();
             let Some(item) = project.media.iter().find(|x| x.id.as_str() == id) else { continue };
-            if let Some(f) = crate::document::resolve_media(item, base) {
+            // The original's, also when it is missing (a proxy is never handed over).
+            let found = crate::document::resolve_media(item, base).filter(|f| !f.proxy).map(|f| f.path);
+            let original = || crate::document::named_path(crate::document::original_name(item)?, base);
+            if let Some(path) = found.or_else(original) {
                 // Ordinary, also when a project has it as Windows resolves it (`\\?\C:\x`): the
                 // writers would take that for a file on a server.
-                m["path"] = Json::from(crate::guard::plain(&f.path).to_string_lossy().into_owned());
+                m["path"] = Json::from(crate::guard::plain(&path).to_string_lossy().into_owned());
             }
         }
     }

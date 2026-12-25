@@ -3692,6 +3692,7 @@ dependencies = [
  "wayland-client",
  "windows-sys 0.61.2",
  "winit",
+ "x11rb",
 ]
 
 [[package]]

@@ -72,6 +72,10 @@ pub enum Command {
     /// How much of the program picture is drawn while playing, and while paused.
     PlaybackResolution(crate::resolution::Resolution),
     PausedResolution(crate::resolution::Resolution),
+    /// Proxies: which one the monitors show, making them, their folder.
+    Proxies(crate::proxies::Do),
+    /// Files dropped on the window.
+    Files(crate::drops::Do),
     ShowDropped(bool),
     /// Show the program picture alone on this screen of the desktop.
     FullScreenOn(usize),
@@ -296,6 +300,7 @@ pub enum Command {
 fn remember_command_paths(c: &Command) {
     use splice_media::redact::remember;
     match c {
+        Command::Proxies(crate::proxies::Do::Folder(Some(p))) => splice_media::redact::remember_folder(p),
         // Folders: their whole path, and their own name, are folder names.
         Command::ImportFolder(p) | Command::RelinkFolder(p) | Command::BrowseLuts(p) => {
             splice_media::redact::remember_folder(p)
@@ -321,7 +326,7 @@ fn remember_command_paths(c: &Command) {
                 remember(q);
             }
         }
-        Command::Import(ps) => ps.iter().for_each(|p| remember(p)),
+        Command::Import(ps) | Command::Files(crate::drops::Do::Drop(ps, _)) => ps.iter().for_each(|p| remember(p)),
         Command::Export(s) => remember(&s.path),
         Command::Turnover(s) => remember(&s.path),
         _ => {}
@@ -503,6 +508,8 @@ impl SpliceApp {
                 self.program_rerender();
                 self.save_prefs();
             }
+            Command::Proxies(what) => self.proxies_do(what),
+            Command::Files(what) => self.files_do(what)?,
             Command::ShowDropped(on) => {
                 self.prefs.show_dropped = on;
                 self.save_prefs();
@@ -1418,20 +1425,7 @@ impl SpliceApp {
         let id = self.source.media.clone().ok_or("Open a clip in the source monitor first.")?;
         let p = self.doc.project().clone();
         let item = p.media_by_id(&id).ok_or("Media is unavailable.")?;
-        let n = i64::from(lane.index());
-        let (track, audio_track) = match (item.kind == MediaKind::Audio, lane.is_audio()) {
-            (true, false) => return Err("Drop sound on an audio track.".into()),
-            (true, true) => (Some(-n), None),
-            (false, true) => (None, Some(-n)),
-            (false, false) => {
-                let sound = match self.source.sound_target {
-                    SoundTarget::WithPicture => Some(-n),
-                    SoundTarget::Track(a) => Some(-i64::from(a)),
-                    SoundTarget::None => None,
-                };
-                (Some(n), sound)
-            }
-        };
+        let (track, audio_track) = drop_tracks(item, lane, self.source.sound_target)?;
         let mode = if insert { PlaceMode::Insert } else { PlaceMode::Overwrite };
         let how = Placement { mode, track, audio_track, marks: None, at: Some(at) };
         self.place_with(&id, mode, &how)
@@ -1446,7 +1440,7 @@ impl SpliceApp {
         let mut relinked = 0;
         let mut ask = Vec::new();
         for m in p.media.iter() {
-            if self.resolve_media(m).is_some() || m.nested_project.is_some() || m.multicam.is_some() {
+            if self.resolve_media(m).is_some_and(|f| !f.proxy) || m.nested_project.is_some() || m.multicam.is_some() {
                 continue;
             }
             let old = old_path_of(m);
@@ -1497,6 +1491,28 @@ impl SpliceApp {
             self.notify(format!("Importing {queued} file{}…", if queued == 1 { "" } else { "s" }));
         }
     }
+}
+
+/// The tracks an item's picture (or a sound file) and a clip's sound go to, dropped on `lane`.
+pub(crate) fn drop_tracks(
+    item: &splice_model::schema::Media,
+    lane: TrackRef,
+    sound: SoundTarget,
+) -> Result<(Option<i64>, Option<i64>), String> {
+    let n = i64::from(lane.index());
+    Ok(match (item.kind == MediaKind::Audio, lane.is_audio()) {
+        (true, false) => return Err("Drop sound on an audio track.".into()),
+        (true, true) => (Some(-n), None),
+        (false, true) => (None, Some(-n)),
+        (false, false) => {
+            let sound = match sound {
+                SoundTarget::WithPicture => Some(-n),
+                SoundTarget::Track(a) => Some(-i64::from(a)),
+                SoundTarget::None => None,
+            };
+            (Some(n), sound)
+        }
+    })
 }
 
 /// The components of an offline item's last known path (the original's first).

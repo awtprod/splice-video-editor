@@ -150,9 +150,8 @@ pub struct TimelineView {
     pub offline: std::collections::HashSet<splice_model::MediaId>,
     /// The file each media item plays from (checked when the project changes).
     pub paths: std::collections::HashMap<splice_model::MediaId, std::path::PathBuf>,
-    /// What the render engine cannot draw as asked, per clip (features not rendered yet,
-    /// fallbacks), from its frame plan when the project changes.
-    pub notices: std::collections::HashMap<ClipId, Vec<String>>,
+    /// What the render engine cannot draw as asked, of the clips that were in view.
+    pub notices: Notices,
 }
 
 impl Default for TimelineView {
@@ -206,7 +205,7 @@ impl TimelineView {
             .iter()
             .filter_map(|m| crate::document::resolve_media(m, base).map(|f| (m.id.clone(), f.path)))
             .collect();
-        self.notices = clip_notices(p);
+        self.notices.refresh(p);
         self.index_for = Some(p.clone());
     }
 
@@ -465,13 +464,17 @@ impl SpliceApp {
             let r = tops.iter().zip(&rows).position(|(top, lane)| l.y >= *top && l.y < top + view.height(*lane))?;
             Some((rows[r], view.time_at(l.x)))
         };
-        if (resp.dnd_hover_payload::<SourceDrag>().is_some() || resp.dnd_hover_payload::<AdjustmentDrag>().is_some())
+        let files = self.files_over(ui.ctx(), rect);
+        let mut drop_row = None;
+        if (files
+            || resp.dnd_hover_payload::<SourceDrag>().is_some()
+            || resp.dnd_hover_payload::<AdjustmentDrag>().is_some())
             && let Some((lane, _)) = local.and_then(|l| drop_at(&self.timeline, l))
             && let Some(r) = rows.iter().position(|x| *x == lane)
         {
             let row =
                 Rect::from_min_size(pos2(HEADER_W, tops[r]), vec2(rect.width() - HEADER_W, self.timeline.height(lane)));
-            ui.painter().rect_stroke(row.translate(o), 0.0, Stroke::new(2.0, theme::ACCENT), StrokeKind::Inside);
+            drop_row = Some(row.translate(o));
         }
         // (A release takes egui's payload whatever its type: each is asked for by its own type.)
         let source_drag = egui::DragAndDrop::has_payload_of_type::<SourceDrag>(ui.ctx());
@@ -483,6 +486,12 @@ impl SpliceApp {
             let at = self.snap_time(t, &project, &[]);
             self.timeline.snap_x = None;
             self.pending.push(Command::PlaceAt { lane, at, insert: mods.command || mods.ctrl });
+        }
+        // Files from the system's file manager: imported, and placed the same way.
+        if files && let Some((lane, t)) = local.and_then(|l| drop_at(&self.timeline, l)) {
+            let at = self.snap_time(t, &project, &[]);
+            self.timeline.snap_x = None;
+            self.drop_on_track(ui.ctx(), (lane, at), mods.command || mods.ctrl);
         }
         // A new adjustment clip dropped on a video track: there, at that time.
         if adjustment_drag
@@ -519,6 +528,9 @@ impl SpliceApp {
             lp.rect_filled(row, 0.0, if lane.is_audio() { theme::PANEL } else { theme::PANEL2 });
             lp.line_segment([row.left_bottom(), row.right_bottom()], Stroke::new(1.0, theme::BG));
         }
+        if let Some(row) = drop_row {
+            lp.rect_stroke(row, 0.0, Stroke::new(2.0, theme::ACCENT), StrokeKind::Inside);
+        }
         if let Some(m) = &project.marks {
             let a = m.mark_in.map_or(HEADER_W, |t| self.timeline.x_of(t));
             // The Out mark is stored as the end of its frame.
@@ -533,6 +545,8 @@ impl SpliceApp {
         }
         // Clips.
         let mut drawn = 0usize;
+        self.timeline.notices.room = PLANS_A_REDRAW;
+        let mut proxies = std::collections::HashMap::new();
         let move_preview = match &self.timeline.drag {
             Some(Drag::Move { delta, rows: dr, .. }) => Some((*delta, *dr)),
             _ => None,
@@ -589,6 +603,9 @@ impl SpliceApp {
                             let shift = source.as_ref().map_or(Time::ZERO, |s| s.1);
                             draw_waveform(&lp, body, c, shift, &peaks, &self.timeline, o.x);
                         }
+                    }
+                    if !self.timeline.notices.look(c) {
+                        ui.ctx().request_repaint();
                     }
                     if let Some(notes) = self.timeline.notices.get(&c.id) {
                         let mark = Rect::from_min_size(pos2(body.max.x - 14.0, body.min.y + 2.0), vec2(12.0, 11.0));
@@ -663,6 +680,11 @@ impl SpliceApp {
                     }
                     if offline {
                         text.push_str("OFFLINE ");
+                    }
+                    if (c.kind == ClipKind::Video || offline)
+                        && media.is_some_and(|m| self.plays_proxy(m, offline, &mut proxies))
+                    {
+                        text.push_str("PROXY ");
                     }
                     let mut text_x = 4.0;
                     if c.link_group.is_some() {
@@ -1500,36 +1522,167 @@ fn meter_text(level: f32) -> String {
     if level <= 0.0 { "silent".into() } else { format!("peak {:.1} dBFS", 20.0 * level.log10()) }
 }
 
-/// What the render engine's frame plan says it cannot draw as asked, per clip: each clip's
-/// first frame is planned (one plan covers every clip at that frame).
-pub fn clip_notices(p: &splice_model::ValidProject) -> std::collections::HashMap<ClipId, Vec<String>> {
-    let mut out: std::collections::HashMap<ClipId, Vec<String>> = Default::default();
-    let mut planned = std::collections::HashSet::new();
-    let rate = p.frame_rate;
-    for c in p.clips.iter().filter(|c| c.kind != ClipKind::Audio && c.is_enabled()) {
-        if planned.len() > 2000 {
-            break;
+/// What the render engine cannot draw as asked, per clip (features not rendered yet,
+/// fallbacks): the notices of a frame plan of that clip alone at its first frame, made when the
+/// clip comes into view and kept until it or the media list changes.
+#[derive(Default)]
+pub struct Notices {
+    held: std::collections::HashMap<ClipId, (std::sync::Arc<splice_model::schema::Clip>, Vec<String>)>,
+    /// The project without its clips.
+    bare: Option<Project>,
+    /// Plans left to make in this redraw.
+    room: usize,
+    /// Plans made (shown to tests).
+    pub plans: usize,
+}
+
+/// Plans made for notices in one redraw at most; the clips left over get theirs in the next.
+const PLANS_A_REDRAW: usize = 100;
+/// Notices kept of clips that may be gone, or twice the project's clips if that is more. (Not
+/// fewer than are in view: those would be planned again without end.)
+const KEPT_NOTICES: usize = 10_000;
+
+impl Notices {
+    /// Forgets what a changed project makes wrong for clips that did not change themselves.
+    fn refresh(&mut self, p: &Project) {
+        let same = self.bare.as_ref().is_some_and(|b| {
+            b.frame_rate == p.frame_rate
+                && b.track_state == p.track_state
+                && b.media.len() == p.media.len()
+                && b.media.iter().zip(&p.media).all(|(a, b)| std::sync::Arc::ptr_eq(a, b))
+        });
+        if !same || self.held.len() > KEPT_NOTICES.max(2 * p.clips.len()) {
+            self.held.clear();
+            self.bare = Some(Project { clips: Default::default(), ..p.clone() });
         }
-        if out.contains_key(&c.id) {
-            continue;
+    }
+
+    /// A clip's notices, as far as they are known.
+    pub fn get(&self, id: &ClipId) -> Option<&Vec<String>> {
+        self.held.get(id).map(|(_, notes)| notes).filter(|n| !n.is_empty())
+    }
+
+    /// A clip's notices, planned if they are not known. False when this redraw has made its share.
+    fn look(&mut self, c: &std::sync::Arc<splice_model::schema::Clip>) -> bool {
+        if c.kind == ClipKind::Audio || !c.is_enabled() {
+            self.held.remove(&c.id);
+            return true;
         }
-        let frame = rate.frame_ceil(c.start).max(0);
-        if !planned.insert(frame) {
-            continue;
+        if self.held.get(&c.id).is_some_and(|(of, _)| std::sync::Arc::ptr_eq(of, c) || of == c) {
+            return true;
         }
-        let Ok(plan) = splice_engine::plan_frame(p, frame, splice_engine::Strictness::Monitor) else { continue };
-        for n in plan.notices {
-            if let Some(id) = n.clip.clone() {
-                let text = match &n.kind {
+        let Some(bare) = self.bare.as_mut() else { return true };
+        let Some(room) = self.room.checked_sub(1) else { return false };
+        self.room = room;
+        self.plans += 1;
+        bare.clips = [c.clone()].into_iter().collect();
+        let frame = bare.frame_rate.frame_ceil(c.start).max(0);
+        let mut notes: Vec<String> = Vec::new();
+        if let Ok(plan) = splice_engine::plan_frame(bare, frame, splice_engine::Strictness::Monitor) {
+            for n in plan.notices {
+                let text = match n.kind {
                     splice_engine::NoticeKind::NotRenderedYet(what) => format!("{what}: not rendered yet"),
-                    splice_engine::NoticeKind::Warning(what) => what.clone(),
+                    splice_engine::NoticeKind::Warning(what) => what,
                 };
-                let list = out.entry(id).or_default();
-                if !list.contains(&text) {
-                    list.push(text);
+                if !notes.contains(&text) {
+                    notes.push(text);
                 }
             }
         }
+        self.held.insert(c.id.clone(), (c.clone(), notes));
+        true
     }
-    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use splice_model::ValidProject;
+    use splice_model::schema::Transition;
+
+    /// The clips of a project whose notices are looked at, all in one redraw.
+    fn look(n: &mut Notices, p: &ValidProject) -> usize {
+        let before = n.plans;
+        n.refresh(p);
+        n.room = usize::MAX;
+        p.clips.iter().for_each(|c| assert!(n.look(c)));
+        n.plans - before
+    }
+
+    /// What the plan of the whole project says of each clip at its first frame.
+    fn expected(p: &ValidProject, c: &splice_model::schema::Clip) -> Vec<String> {
+        if c.kind == ClipKind::Audio || !c.is_enabled() {
+            return Vec::new();
+        }
+        let frame = p.frame_rate.frame_ceil(c.start);
+        let plan = splice_engine::plan_frame(p, frame, splice_engine::Strictness::Monitor).unwrap();
+        let of = plan.notices.into_iter().filter(|n| n.clip.as_ref() == Some(&c.id));
+        of.map(|n| match n.kind {
+            splice_engine::NoticeKind::NotRenderedYet(what) => format!("{what}: not rendered yet"),
+            splice_engine::NoticeKind::Warning(what) => what,
+        })
+        .collect()
+    }
+
+    /// Clips that keep what they had are not planned again; the others say what is true now.
+    #[test]
+    fn notices_are_planned_again_only_for_what_changed() {
+        let mut p = crate::document::bench_project(120, None).to_project();
+        for i in 0..p.clips.len() {
+            let mut c = p.clips[i].as_ref().clone();
+            match i % 10 {
+                0 => c.transition = Some(Transition::Other("starSwipe".into())),
+                2 => c.transition = Some(Transition::Dissolve),
+                4 => c.enabled = Some(false),
+                _ => {}
+            }
+            if i % 6 == 0 {
+                let keys = serde_json::json!({"testOnly.neverRendered": [{"time": Time::ZERO, "value": 1.0}]});
+                c.keyframes = serde_json::from_value(keys).unwrap();
+            }
+            p.clips.set(i, std::sync::Arc::new(c));
+        }
+        let p = ValidProject::check(p).unwrap();
+        let pictures = p.clips.iter().filter(|c| c.kind != ClipKind::Audio && c.is_enabled()).count();
+        let mut n = Notices::default();
+        let right = |n: &Notices, p: &ValidProject| {
+            for c in p.clips.iter() {
+                assert_eq!(n.get(&c.id).cloned().unwrap_or_default(), expected(p, c), "{:?}", c.id);
+            }
+        };
+        assert_eq!(look(&mut n, &p), pictures);
+        right(&n, &p);
+        assert!(p.clips.iter().filter(|c| n.get(&c.id).is_some()).count() > 15, "there is something to say");
+        assert_eq!(look(&mut n, &p), 0);
+        // A redraw makes its share of the plans; the next goes on.
+        let mut few = Notices::default();
+        few.refresh(&p);
+        few.room = 3;
+        assert!(p.clips.iter().filter(|c| !few.look(c)).count() == pictures - 3 && few.plans == 3);
+
+        // One clip changes: one plan.
+        let mut q = p.to_project();
+        let mut c = q.clips[0].as_ref().clone();
+        c.transition = Some(Transition::Other("another".into()));
+        q.clips.set(0, std::sync::Arc::new(c));
+        let q = ValidProject::check(q).unwrap();
+        assert_eq!(look(&mut n, &q), 1);
+        right(&n, &q);
+        assert!(n.get(&q.clips[0].id).unwrap().iter().any(|t| t.contains("another")));
+
+        // Their file goes offline; a track is hidden.
+        let mut q = q.to_project();
+        std::sync::Arc::make_mut(&mut q.media[0]).offline = Some(true);
+        let q = ValidProject::check(q).unwrap();
+        look(&mut n, &q);
+        right(&n, &q);
+        assert!(n.get(&q.clips[2].id).unwrap().iter().any(|t| t.contains("offline")));
+        let mut q = q.to_project();
+        let hidden = splice_model::schema::TrackState { hidden: Some(true), ..Default::default() };
+        q.track_state = Some([("video:1".to_owned(), hidden)].into());
+        let q = ValidProject::check(q).unwrap();
+        look(&mut n, &q);
+        right(&n, &q);
+        assert!(n.get(&q.clips[0].id).is_none(), "nothing is said of a hidden track");
+    }
 }

@@ -291,6 +291,50 @@ pub(crate) fn orientation(matrix: &[i32; 9]) -> crate::frame::Orientation {
     crate::frame::Orientation { rotation_ccw: rotation + 0.0, hflip: det < 0 }
 }
 
+/// Gives an output stream the display matrix of an orientation, before the header is written.
+pub(crate) fn set_orientation(
+    output: &mut ff::format::context::Output,
+    stream: usize,
+    o: crate::frame::Orientation,
+) -> Result<(), ff::Error> {
+    if o == crate::frame::Orientation::default() {
+        return Ok(());
+    }
+    let mut m = [0i32; 9];
+    // SAFETY: both functions write or change the nine entries of the array they are given.
+    unsafe {
+        sys::av_display_rotation_set(m.as_mut_ptr(), -o.rotation_ccw);
+        sys::av_display_matrix_flip(m.as_mut_ptr(), c_int::from(o.hflip), 0);
+    }
+    let Some(mut s) = output.stream_mut(stream) else { return Err(ff::Error::StreamNotFound) };
+    // SAFETY: the stream's codec parameters are valid and owned by the stream, whose header has
+    // not been written; av_packet_side_data_new adds an entry of the size asked for (or returns
+    // null), and exactly that many bytes are written to it.
+    unsafe {
+        let par = (*s.as_mut_ptr()).codecpar;
+        let sd = sys::av_packet_side_data_new(
+            &mut (*par).coded_side_data,
+            &mut (*par).nb_coded_side_data,
+            sys::AVPacketSideDataType::AV_PKT_DATA_DISPLAYMATRIX,
+            std::mem::size_of_val(&m),
+            0,
+        );
+        if sd.is_null() {
+            return Err(ff::Error::Other { errno: sys::ENOMEM });
+        }
+        std::ptr::copy_nonoverlapping(m.as_ptr().cast(), (*sd).data, std::mem::size_of_val(&m));
+    }
+    Ok(())
+}
+
+/// Marks an output stream as the one of its kind to play, or as not.
+pub(crate) fn set_default(output: &mut ff::format::context::Output, stream: usize, yes: bool) {
+    if let Some(mut s) = output.stream_mut(stream) {
+        // SAFETY: a valid AVStream of `output`; `disposition` is a plain integer field.
+        unsafe { (*s.as_mut_ptr()).disposition = if yes { sys::AV_DISPOSITION_DEFAULT as c_int } else { 0 } };
+    }
+}
+
 /// `AV_PKT_FLAG_DISCARD`: the demuxer marks packets that exist only to prime the decoder (an
 /// edit list starting after a keyframe). Their frames are never shown.
 pub(crate) fn packet_is_discard(packet: &ff::Packet) -> bool {
@@ -910,6 +954,45 @@ impl Scaler {
             ff::software::scaling::Flags::POINT | ff::software::scaling::Flags::ACCURATE_RND,
         )?;
         Ok(Scaler(ctx))
+    }
+
+    /// A conversion to a smaller size, each sample the mean of those it covers.
+    pub fn reducing(
+        from: ff::format::Pixel,
+        (w, h): (u32, u32),
+        to: ff::format::Pixel,
+        (out_w, out_h): (u32, u32),
+    ) -> Result<Scaler, ff::Error> {
+        let flags = ff::software::scaling::Flags::AREA | ff::software::scaling::Flags::ACCURATE_RND;
+        ff::software::scaling::Context::get(from, w, h, to, out_w, out_h, flags).map(Scaler)
+    }
+
+    /// The matrices and ranges (whether full) it converts between. The same ones: samples stay
+    /// what they are.
+    pub fn colours(&mut self, (from, from_full): (crate::Matrix, bool), (to, to_full): (crate::Matrix, bool)) {
+        let table = |m: crate::Matrix| match m {
+            crate::Matrix::Bt601 => sys::SWS_CS_ITU601,
+            crate::Matrix::Bt2020Ncl | crate::Matrix::Bt2020Cl => sys::SWS_CS_BT2020,
+            crate::Matrix::Smpte240m => sys::SWS_CS_SMPTE240M,
+            crate::Matrix::Fcc => sys::SWS_CS_FCC,
+            _ => sys::SWS_CS_ITU709,
+        };
+        // SAFETY: the context is a valid SwsContext owned by `self`; the tables are FFmpeg's own
+        // static ones of four coefficients each, which it copies. A negative result means the
+        // pair of formats has no such setting, and changes nothing.
+        unsafe {
+            let (a, b) = (sys::sws_getCoefficients(table(from) as c_int), sys::sws_getCoefficients(table(to) as c_int));
+            sys::sws_setColorspaceDetails(
+                self.0.as_mut_ptr(),
+                a,
+                c_int::from(from_full),
+                b,
+                c_int::from(to_full),
+                0,
+                1 << 16,
+                1 << 16,
+            );
+        }
     }
 }
 

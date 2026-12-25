@@ -611,6 +611,27 @@ fn a_silent_or_missing_sound_is_never_silent_about_it() {
     assert_eq!(std::fs::read(&out).unwrap(), b"an earlier delivery");
 }
 
+/// A project of the reference application names the original in `originalSrc` and its own proxy
+/// in `src`: the proxy is never what is exported.
+#[test]
+fn a_missing_original_is_refused_though_its_proxy_is_here() {
+    let dir = tm::scratch("cli-proxy-only");
+    let proxy = source(&dir, 2);
+    let original = dir.join("original.mov");
+    let mut p = project(&proxy, 2.0);
+    p["media"][0]["originalSrc"] = json!(s(&original));
+    let p = write(&dir, "proxy.json", &p);
+    let out = dir.join("out.mov");
+    let export = || splice(&["export", &s(&p), &s(&out), "--codec", "prores_proxy"]);
+    let o = export();
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(o.status.code() == Some(1) && err.contains("original") && err.contains("Relink"), "{err}");
+    assert!(!out.exists());
+    std::fs::copy(&proxy, &original).unwrap();
+    let o = export();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
 #[test]
 fn h264_through_the_users_ffmpeg_carries_picture_sound_and_timecode() {
     if !tm::has_encoder("libx264") {

@@ -41,6 +41,11 @@ fn fnv(mut h: u64, data: &[u8]) -> u64 {
     }
     h
 }
+/// [`fnv`] of one piece of data.
+pub(crate) fn fnv64(data: &[u8]) -> u64 {
+    fnv(FNV_OFFSET, data)
+}
+
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 
 /// What identifies one version of a file.

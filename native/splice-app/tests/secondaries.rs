@@ -431,9 +431,12 @@ fn on(h: &mut App<'_>) {
     }
     let s = &h.state().secondaries;
     assert!(s.picking.is_some() && s.show);
-    // (It reads the whole picture, whatever a paused monitor is drawn at.)
-    h.state_mut().prefs.paused_resolution = splice_app::resolution::Resolution::Quarter;
-    assert_eq!(h.state().paused_resolution(), splice_app::resolution::Resolution::Full);
+    // (It reads the original's whole picture, whatever a paused monitor is drawn from.)
+    let app = h.state_mut();
+    app.prefs.paused_resolution = splice_app::resolution::Resolution::Quarter;
+    let proxies = std::mem::replace(&mut app.prefs.use_proxies, true);
+    assert!(app.paused_resolution() == splice_app::resolution::Resolution::Full && !app.proxies_shown());
+    app.prefs.use_proxies = proxies;
 }
 
 /// The eyedropper and "Show selection" are the correction's they were chosen for: each way to

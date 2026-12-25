@@ -9,6 +9,7 @@
 //! Closing does not wait for a look at a slow or vanished share: the worker is told to stop and
 //! left to end on its own. The interface thread never touches the disk here.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,13 +18,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::document::MediaFile;
+use crate::proxies::View;
 
 /// How often the rows shown are looked at again.
 pub const RECHECK: Duration = Duration::from_secs(3);
 
 /// A media item's file names (its original when not `src`, `path`, `src`) and the project's
 /// folder: what finding its file depends on.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Names {
     names: [Option<String>; 3],
     base: Option<PathBuf>,
@@ -31,24 +33,20 @@ pub struct Names {
 
 impl Names {
     pub fn of(m: &splice_model::schema::Media, base: Option<&Path>) -> Names {
-        let original = m.original_src.clone().filter(|o| !o.is_empty() && *o != m.src);
+        let original = crate::document::original_name(m).map(str::to_owned);
         Names { names: [original, m.path.clone(), Some(m.src.clone())], base: base.map(Path::to_path_buf) }
     }
 
-    /// The file now (looks at the disk).
-    pub fn resolve(&self) -> Option<MediaFile> {
+    /// The file now, and its proxy (looks at the disk).
+    pub fn resolve(&self, proxies: &View) -> Option<MediaFile> {
         let [original, path, src] = &self.names;
-        crate::document::resolve_names(
-            original.as_deref(),
-            path.as_deref(),
-            src.as_deref().unwrap_or(""),
-            self.base.as_deref(),
-        )
+        proxies.find_names(original.as_deref(), path.as_deref(), src.as_deref().unwrap_or(""), self.base.as_deref())
     }
 }
 
 #[derive(Default)]
 struct Shared {
+    proxies: Arc<View>,
     found: Mutex<HashMap<Names, Option<MediaFile>>>,
     /// The rows the bins showed last (looked at again every [`RECHECK`]).
     shown: Mutex<HashSet<Names>>,
@@ -56,6 +54,8 @@ struct Shared {
     stop: AtomicBool,
     /// Repaints asked for because a row changed (tests).
     repaints: AtomicU64,
+    /// Rows whose file is another than it was (found, gone, or its proxy no longer of it).
+    swaps: AtomicU64,
     /// Tests: each look at the disk takes this long first (a slow share), microseconds.
     delay_us: AtomicU64,
     /// Bumped by [`MediaFiles::refresh`]: every row shown is looked at again.
@@ -68,7 +68,7 @@ pub struct MediaFiles {
     tx: Sender<()>,
     shared: Arc<Shared>,
     /// The rows asked about since [`MediaFiles::end_frame`] last ran (this frame's).
-    this_frame: HashSet<Names>,
+    this_frame: RefCell<HashSet<Names>>,
     /// The rows published to the worker.
     published: HashSet<Names>,
 }
@@ -81,12 +81,17 @@ impl Default for MediaFiles {
 
 impl MediaFiles {
     pub fn new() -> MediaFiles {
+        MediaFiles::with(Default::default())
+    }
+
+    /// One that finds the items' proxies too.
+    pub fn with(proxies: Arc<View>) -> MediaFiles {
         let (tx, rx) = channel();
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared { proxies, ..Default::default() });
         let sh = shared.clone();
         // Never joined: closing must not wait for a look at a slow share (see `Drop`).
         let _ = std::thread::Builder::new().name("media-files".into()).spawn(move || work(&sh, &rx));
-        MediaFiles { tx, shared, this_frame: HashSet::new(), published: HashSet::new() }
+        MediaFiles { tx, shared, this_frame: Default::default(), published: HashSet::new() }
     }
 
     pub fn set_repaint(&self, ctx: &egui::Context) {
@@ -99,10 +104,10 @@ impl MediaFiles {
 
     /// Where `m`'s file is, as last found: `None` while not known yet. The row counts as shown
     /// (see [`MediaFiles::end_frame`]). Never touches the disk.
-    pub fn file(&mut self, m: &splice_model::schema::Media, base: Option<&Path>) -> Option<Option<MediaFile>> {
+    pub fn file(&self, m: &splice_model::schema::Media, base: Option<&Path>) -> Option<Option<MediaFile>> {
         let key = Names::of(m, base);
         let known = self.peek_names(&key);
-        self.this_frame.insert(key);
+        self.this_frame.borrow_mut().insert(key);
         known
     }
 
@@ -115,10 +120,10 @@ impl MediaFiles {
         self.shared.found.lock().ok().and_then(|f| f.get(key).cloned())
     }
 
-    /// The bins have drawn their rows: when the rows shown changed, the worker is told (and
-    /// looks at new ones at once).
+    /// The bins and the timeline have drawn: when the items shown changed, the worker is told
+    /// (and looks at new ones at once).
     pub fn end_frame(&mut self) {
-        let now = std::mem::take(&mut self.this_frame);
+        let now = self.this_frame.take();
         if now != self.published {
             if let Ok(mut s) = self.shared.shown.lock() {
                 s.clone_from(&now);
@@ -137,6 +142,11 @@ impl MediaFiles {
     /// Repaints the worker asked for because a row changed (tests).
     pub fn repaints(&self) -> u64 {
         self.shared.repaints.load(Ordering::Relaxed)
+    }
+
+    /// How often a row's file, once known, turned into another or none: the monitors draw again.
+    pub fn swaps(&self) -> u64 {
+        self.shared.swaps.load(Ordering::Relaxed)
     }
 
     /// Tests: each look at the disk first waits `delay` (a slow share).
@@ -187,10 +197,11 @@ fn work(sh: &Shared, rx: &Receiver<()>) {
                     return;
                 }
             }
-            let file = key.resolve();
+            let file = key.resolve(&sh.proxies);
             checked.insert(key.clone(), Instant::now());
-            let changed = sh.found.lock().map(|mut f| f.insert(key, file.clone()) != Some(file)).unwrap_or(false);
-            if changed {
+            let before = sh.found.lock().map(|mut f| f.insert(key, file.clone())).unwrap_or(None);
+            if before.as_ref() != Some(&file) {
+                sh.swaps.fetch_add(u64::from(before.is_some()), Ordering::Relaxed);
                 sh.repaints.fetch_add(1, Ordering::Relaxed);
                 if let Ok(r) = sh.repaint.lock()
                     && let Some(ctx) = r.as_ref()

@@ -42,6 +42,7 @@ mod mov;
 mod mxf;
 pub mod place;
 pub mod pool;
+pub mod proxy;
 pub mod readahead;
 pub mod redact;
 pub mod reduce;

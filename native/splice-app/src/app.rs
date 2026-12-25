@@ -378,6 +378,8 @@ pub struct SpliceApp {
     pub automation: crate::automation::State,
     /// The sound effects panel and the loudness meter.
     pub sound_fx: crate::sound_fx::State,
+    pub proxies: crate::proxies::Queue,
+    pub drops: crate::drops::Drops,
     /// Where each media item's file is, found off the interface thread (the bins read it).
     pub media_files: crate::media_files::MediaFiles,
     pub scopes: crate::scopes::ScopesView,
@@ -475,10 +477,13 @@ impl SpliceApp {
             Ok("null") => crate::sound::null_opener(48_000, 2),
             _ => crate::sound::cpal_opener(),
         });
-        let mut audio = crate::sound::MixAudio::new(std::sync::Arc::new(std::sync::RwLock::new(None)), opener);
+        let view = Arc::new(crate::proxies::View::new(SpliceApp::proxy_folder(&prefs, &config_dir)));
+        let base = crate::engine::SharedBase::default();
+        let mut audio = crate::sound::MixAudio::with_provider(base.clone(), opener, view.sound(base));
         audio.set_device(prefs.audio_device.clone());
         let mut source = SourceMonitor::new(prefs.cache_mib);
         source.audio_enabled = prefs.audio;
+        let proxies = crate::proxies::Queue::new(view.clone(), &config_dir);
         let mut app = SpliceApp {
             doc: Document::new("Untitled", 1920, 1080, FrameRate::new(24000, 1001).expect("23.976")),
             prefs,
@@ -545,7 +550,9 @@ impl SpliceApp {
             joins: Default::default(),
             automation: Default::default(),
             sound_fx: Default::default(),
-            media_files: Default::default(),
+            proxies,
+            drops: Default::default(),
+            media_files: crate::media_files::MediaFiles::with(view),
             scopes: Default::default(),
             trim: None,
             markers: Default::default(),
@@ -723,6 +730,8 @@ impl SpliceApp {
         self.colour.preview = None;
         self.secondaries.let_go();
         self.generation += 1;
+        // What was going on in the old project goes on no more.
+        self.status = self.status.take().filter(|s| s.error);
         // The old writer finishes what it was given; the new document gets its own.
         self.writer = crate::writer::Writer::new(self.write_hook.clone());
         // The monitors show nothing of the old project.
@@ -791,7 +800,8 @@ impl SpliceApp {
         let item = item.unwrap_or(m);
         let resolved = self.resolve_media(item);
         let proxy = resolved.as_ref().is_some_and(|f| f.proxy);
-        let file = resolved.map(|f| f.path);
+        let made = resolved.as_ref().is_some_and(|f| !f.proxy && self.prefs.use_proxies && f.made.is_some());
+        let file = resolved.map(|f| f.seen(self.prefs.use_proxies).to_path_buf());
         let info = self.probed.get(&item.id).or_else(|| self.probed.get(id));
         let rate =
             info.and_then(|i| i.rate()).or_else(|| item.fps.and_then(FrameRate::from_fps)).or(Some(p.frame_rate));
@@ -812,6 +822,7 @@ impl SpliceApp {
         );
         self.source.shift = shift;
         self.source.proxy = proxy;
+        self.source.made = made;
         // Camera RAW originals have no FFmpeg decoder: the engine develops them, in a project of
         // this one clip (its RAW settings and colour reading as the program would use them).
         let raw = self.source.file.as_deref().is_some_and(|f| splice_raw::vendor::detect(f).is_some())
@@ -1031,6 +1042,11 @@ impl SpliceApp {
         use crate::background::{Done, Listing};
         for done in self.background.drain() {
             match done {
+                Done::Dropped { generation, files, others, target, on } => {
+                    if generation == self.generation {
+                        self.dropped_listed(files, others, target, on);
+                    }
+                }
                 Done::Listed { generation, purpose, dir, files } => {
                     if generation != self.generation {
                         continue;
@@ -1092,10 +1108,9 @@ impl SpliceApp {
         self.source.set_reading(p.media_by_id(&id).map(|m| Reading::of(p, m)).unwrap_or_default());
     }
 
-    /// Where a media item plays from (originals before proxies; relative paths against the
-    /// project's folder).
+    /// Where a media item's file is, and its proxy (relative paths against the project's folder).
     pub fn resolve_media(&self, m: &Media) -> Option<crate::document::MediaFile> {
-        crate::document::resolve_media(m, self.doc.base_dir())
+        self.proxies.view().find(m, self.doc.base_dir())
     }
 
     /// Where the source monitor's picture is (for dragging it to the timeline).
@@ -1271,6 +1286,7 @@ impl SpliceApp {
         let base = self.doc.base_dir().map(Path::to_path_buf);
         let req = RenderRequest { project: &p, time: t, playing, base: base.as_deref() };
         self.program.renderer.set_resolution(self.prefs.playback_resolution, self.paused_resolution());
+        self.program.renderer.set_proxies(self.proxies.view(), self.proxies_shown());
         let drawn =
             self.program.renderer.render_with(&gpu, &req, &mut self.program.view, Some(&mut self.program.extra_view));
         let waiting = drawn == Drawn::Waiting;
@@ -1292,6 +1308,7 @@ impl SpliceApp {
         if results.is_empty() {
             return;
         }
+        let results = self.take_dropped(results);
         let mut new_items: Vec<Media> = Vec::new();
         let mut failures = Vec::new();
         for r in results {
@@ -1329,6 +1346,7 @@ impl SpliceApp {
             match self.edit(|p, c, _| splice_model::edit::project_ops::add_media(p, new_items, c)) {
                 Ok(_) => {
                     self.notify(format!("Imported {n} item{}", if n == 1 { "" } else { "s" }));
+                    self.proxies_on_import(&ids);
                     if self.source.media.is_none()
                         && let Some(first) = ids.first()
                     {
@@ -1388,6 +1406,8 @@ impl SpliceApp {
                 .show_inside(ui, &mut Tabs { app: self });
             self.dock = dock;
         });
+        self.proxies_frame(&ctx);
+        self.drops_frame(&ctx);
         phases.mark("panels");
         self.show_dialog(&ctx);
         self.run_pending();
@@ -1765,6 +1785,10 @@ impl SpliceApp {
                     self.save_layout();
                     ui.close();
                 }
+                if ui.button("Proxies…").clicked() {
+                    self.open_proxies();
+                    ui.close();
+                }
                 self.menu_item(ui, "Zoom in", Action::ZoomIn);
                 self.menu_item(ui, "Zoom out", Action::ZoomOut);
                 self.menu_item(ui, "Zoom to fit", Action::ZoomFit);
@@ -1827,6 +1851,7 @@ impl SpliceApp {
                     let more = if waiting > 0 { format!(", {waiting} waiting") } else { String::new() };
                     ui.label(format!("Exporting {}%{more}", done * 100 / total.max(1)));
                 }
+                self.proxies_status(ui);
                 if self.prober.pending() > 0 {
                     ui.spinner();
                     ui.label(format!("probing {}", self.prober.pending()));

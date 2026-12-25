@@ -50,6 +50,8 @@ pub trait ProgramRenderer {
     }
     /// How much of the picture to draw while playing and while paused.
     fn set_resolution(&mut self, _playing: crate::resolution::Resolution, _paused: crate::resolution::Resolution) {}
+    /// Where proxies are, and whether to show them (before the first frame is drawn: where).
+    fn set_proxies(&mut self, _view: &std::sync::Arc<crate::proxies::View>, _on: bool) {}
     /// How many times the picture on the monitor is halved.
     fn halvings(&self) -> u8 {
         0
