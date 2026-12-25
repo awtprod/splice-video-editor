@@ -1499,11 +1499,12 @@ impl SpliceApp {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
+        let full = self.full_screen.take_keys();
+        // (Keys pressed in the other window meanwhile are dropped, not kept for afterwards.)
         if self.dialog.is_some() {
             return;
         }
         let typing = ctx.egui_wants_keyboard_input();
-        let full = self.full_screen.take_keys();
         if !full.is_empty() {
             // What they are meant for is the picture they were pressed over.
             self.focus = Focus::Program;

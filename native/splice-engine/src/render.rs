@@ -617,6 +617,11 @@ impl Engine {
         Ok(self.scratch(gpu, w, h)?[0].clone())
     }
 
+    /// The decoded pictures held (cached, and queued by playback) and the decoders open.
+    pub fn decoding_stats(&self) -> (splice_media::CacheStats, splice_media::PoolStats) {
+        (self.cache.stats(), self.pool.stats())
+    }
+
     /// Nested-sequence frames found in the cache and drawn (diagnostics and tests).
     pub fn nest_cache_stats(&self) -> (u64, u64) {
         (self.nests.hits, self.nests.misses)

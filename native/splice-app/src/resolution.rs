@@ -21,7 +21,8 @@ use crate::theme;
 pub enum Resolution {
     Half,
     Quarter,
-    /// Whole, going down a step while pictures are dropped. Paused: whole.
+    /// Whole, going down a step while pictures are dropped and up again once there is room
+    /// ([`Count`]). Paused: whole.
     Automatic,
     // Last: also what a preferences file of a later version says in words of its own.
     #[default]
@@ -71,22 +72,55 @@ pub struct Count {
     last: Option<i64>,
     pub shown: u64,
     pub dropped: u64,
-    /// What Automatic has come down to, kept from one playback to the next.
+    /// How many times Automatic has halved the picture, kept from one playback to the next.
     pub automatic: u8,
     /// Where the second being looked at began: the time, and the counts then.
     second: Option<(Instant, u64, u64)>,
+    /// The pictures of this second that left time to spare, and the seconds in a row in which
+    /// nearly all did and none was dropped.
+    room: u64,
+    smooth: u32,
+    /// When Automatic last went up, when it may again, and how long after coming down that is.
+    up: Option<Instant>,
+    not_before: Option<Instant>,
+    hold: Duration,
 }
 
 /// How long playback takes to get going: Automatic does not judge it by that.
 const SETTLING: Duration = Duration::from_millis(500);
+/// Automatic goes up a step after this many smooth seconds with time to spare.
+const SMOOTH: u32 = 3;
+/// But not this soon after it came down; twice as long each time it had to come down again
+/// within as long of going up, and at most [`HOLD_MAX`].
+const HOLD: Duration = Duration::from_secs(10);
+const HOLD_MAX: Duration = Duration::from_secs(300);
+/// The most of a picture's time on screen that drawing it may take and leave room.
+pub const ROOM: f64 = 0.33;
 
 impl Count {
+    /// Playback number `run` starts (or goes on) at `now`: a new one tries the whole picture
+    /// again, unless Automatic came down too recently.
+    pub fn play(&mut self, now: Instant, run: u64) {
+        if run != self.run && self.automatic > 0 && self.may_go_up(now) {
+            (self.automatic, self.up) = (0, Some(now));
+        }
+        if run != self.run {
+            (self.run, self.last) = (run, None);
+        }
+    }
+
+    fn may_go_up(&self, now: Instant) -> bool {
+        self.not_before.is_none_or(|t| now >= t)
+    }
+
     /// A picture drawn for timeline frame `frame` reached the monitor at `now`, in playback
-    /// number `run` at `rate`. `repeated`: it shows the one before again, for want of the one due.
-    pub fn picture(&mut self, now: Instant, run: u64, rate: f64, frame: i64, repeated: bool) {
+    /// number `run` at `rate`. `repeated`: it shows the one before again, for want of the one
+    /// due. `room`: it was made with time to spare ([`ROOM`]).
+    pub fn picture(&mut self, now: Instant, run: u64, rate: f64, frame: i64, repeated: bool, room: bool) {
         if run != self.run || self.last.is_none() {
             (self.run, self.last) = (run, Some(frame));
             (self.shown, self.dropped) = (1, 0);
+            (self.room, self.smooth) = (0, 0);
             self.second = Some((now + SETTLING, 1, 0));
             return;
         }
@@ -97,19 +131,39 @@ impl Count {
         // At 2× every second frame is meant to be passed over.
         self.dropped += gone.saturating_sub(rate.abs().round().max(1.0) as u64) + u64::from(repeated);
         self.shown += u64::from(!repeated);
+        self.room += u64::from(room);
         let Some((from, shown, dropped)) = self.second else { return };
         if now < from {
             self.second = Some((from, self.shown, self.dropped));
+            self.room = 0;
         } else if now.duration_since(from) >= Duration::from_secs(1) {
             let (shown, dropped) = (self.shown - shown, self.dropped - dropped);
-            let wait = if dropped * 10 > shown + dropped && self.automatic < 2 {
-                self.automatic += 1;
-                SETTLING
-            } else {
-                Duration::ZERO
-            };
-            self.second = Some((now + wait, self.shown, self.dropped));
+            let changed = self.judge(now, shown, dropped);
+            self.second = Some((now + if changed { SETTLING } else { Duration::ZERO }, self.shown, self.dropped));
+            self.room = 0;
         }
+    }
+
+    /// What Automatic makes of a second in which `shown` pictures reached the screen and
+    /// `dropped` did not. Whether it changed the resolution.
+    fn judge(&mut self, now: Instant, shown: u64, dropped: u64) -> bool {
+        self.smooth = if dropped == 0 && self.room * 5 >= shown * 4 { self.smooth + 1 } else { 0 };
+        if dropped * 10 > shown + dropped && self.automatic < 2 {
+            let soon = self.up.take().is_some_and(|t| now.duration_since(t) < self.hold.max(HOLD));
+            self.hold = if soon { (self.hold * 2).min(HOLD_MAX) } else { HOLD };
+            (self.automatic, self.not_before) = (self.automatic + 1, Some(now + self.hold));
+            return true;
+        }
+        if self.smooth >= SMOOTH && self.automatic > 0 && self.may_go_up(now) {
+            (self.automatic, self.up, self.smooth) = (self.automatic - 1, Some(now), 0);
+            return true;
+        }
+        false
+    }
+
+    /// Automatic is chosen anew: it starts from the whole picture.
+    pub fn choose(&mut self) {
+        (self.automatic, self.up, self.not_before) = (0, None, None);
     }
 
     /// Another document: Automatic starts from the whole picture again.
@@ -163,7 +217,7 @@ impl SpliceApp {
             }
         });
         menu.response.on_hover_text(
-            "Playback resolution: a smaller picture plays more smoothly. Exports, stills and scopes always use the whole picture.",
+            "Playback resolution: a smaller picture plays more smoothly. Automatic makes it smaller while frames are dropped, and larger again when there is time to spare. Exports and stills always use the whole picture, and so do the scopes while paused.",
         );
     }
 
@@ -199,44 +253,89 @@ mod tests {
         let t = Instant::now();
         let mut c = Count::default();
         for (f, repeated) in [(10, false), (11, false), (14, false), (14, true), (15, true), (16, false)] {
-            c.picture(t, 1, 1.0, f, repeated);
+            c.picture(t, 1, 1.0, f, repeated, true);
         }
         // 12 and 13 were never drawn, 15 showed 14 again; the second 14 is the first one still.
         assert_eq!((c.shown, c.dropped), (4, 3));
-        c.picture(t, 2, -4.0, 100, false);
-        c.picture(t, 2, -4.0, 96, false);
+        c.picture(t, 2, -4.0, 100, false, true);
+        c.picture(t, 2, -4.0, 96, false, true);
         assert_eq!((c.shown, c.dropped), (2, 0), "a new playback, at 4x backwards");
-        c.picture(t, 2, -4.0, 90, false);
+        c.picture(t, 2, -4.0, 90, false, true);
         assert_eq!((c.shown, c.dropped), (3, 2));
     }
 
+    /// Plays from second `from` to second `to` at 25 frames a second on a machine that keeps up
+    /// once the picture is halved `needs(second)` times, with room only if `room`; says at which
+    /// seconds the resolution changed, and to what.
+    fn plays(
+        c: &mut Count,
+        t: Instant,
+        run: u64,
+        (from, to): (u64, u64),
+        needs: impl Fn(u64) -> u8,
+        room: bool,
+    ) -> Vec<(u64, u8)> {
+        let mut changes = Vec::new();
+        c.play(t + Duration::from_secs(from), run);
+        for f in from * 25..to * 25 {
+            let slow = c.automatic < needs(f / 25);
+            // Too slow: every second picture is missing.
+            if slow && f % 2 == 1 {
+                continue;
+            }
+            let was = c.automatic;
+            c.picture(t + Duration::from_millis(f * 40), run, 1.0, f as i64, false, room && !slow);
+            if c.automatic != was {
+                changes.push((f / 25, c.automatic));
+            }
+        }
+        changes
+    }
+
     #[test]
-    fn automatic_comes_down_while_frames_drop_and_never_goes_up() {
+    fn automatic_comes_down_while_frames_drop_and_up_again_with_room() {
+        let t = Instant::now();
+        // Smooth, then a heavy part, then a light one again.
+        let mut c = Count::default();
+        let heavy = |s: u64| if (5..15).contains(&s) { 2 } else { 0 };
+        let changes = plays(&mut c, t, 1, (0, 60), heavy, true);
+        let down: Vec<u8> = changes.iter().map(|x| x.1).collect();
+        assert_eq!(down, [1, 2, 1, 0], "{changes:?}");
+        assert!(changes[1].0 < 9 && (15..=22).contains(&changes[2].0) && changes[3].0 <= 27, "{changes:?}");
+        // Without room it stays: the machine only just manages.
+        let mut c = Count::default();
+        assert_eq!(plays(&mut c, t, 1, (0, 60), heavy, false).len(), 2);
+        assert_eq!(c.automatic, 2);
+        // The next playback tries the whole picture again, but not one started right away.
+        c.play(t + Duration::from_secs(60), 2);
+        assert_eq!(c.automatic, 0);
+        let mut c = Count::default();
+        plays(&mut c, t, 1, (0, 4), |_| 1, true);
+        assert_eq!(c.automatic, 1);
+        c.play(t + Duration::from_secs(5), 2);
+        assert_eq!(c.automatic, 1, "it came down just now");
+        // Chosen anew, it starts from the whole picture in any case.
+        c.choose();
+        assert_eq!(c.automatic, 0);
+    }
+
+    /// On a machine that never manages the whole picture, though a half leaves it room, each try
+    /// waits twice as long as the one before; other playbacks in between change nothing.
+    #[test]
+    fn automatic_does_not_flap() {
         let t = Instant::now();
         let mut c = Count::default();
-        let mut frame = 0;
-        let mut second = |c: &mut Count, from: u64, step: usize| {
-            for ms in (from..from + 1000).step_by(40 * step) {
-                c.picture(t + Duration::from_millis(ms), 1, 1.0, frame, false);
-                frame += step as i64;
-            }
+        let changes = plays(&mut c, t, 1, (0, 1200), |_| 1, true);
+        let ups: Vec<u64> = changes.iter().filter(|x| x.1 == 0).map(|x| x.0).collect();
+        assert!((3..=8).contains(&ups.len()), "in twenty minutes: {ups:?}");
+        assert!(ups.windows(3).all(|w| w[2] - w[1] > w[1] - w[0] || w[2] - w[1] >= 300), "{ups:?}");
+        assert!(ups[0] >= 10, "{ups:?}");
+        let mut c = Count::default();
+        let ups = |run: u64, c: &mut Count| {
+            plays(c, t, run, (run * 6, run * 6 + 5), |_| 1, true).iter().filter(|x| x.1 == 1).count()
         };
-        // Slow to start, then smooth: nothing changes.
-        c.picture(t, 1, 1.0, -9, false);
-        second(&mut c, 100, 1);
-        second(&mut c, 1100, 1);
-        assert!(c.dropped > 0 && c.automatic == 0, "{c:?}");
-        // Every second frame gone: down a step, and again, and there it stays.
-        second(&mut c, 2100, 2);
-        assert_eq!(c.automatic, 1, "{c:?}");
-        second(&mut c, 3100, 2);
-        second(&mut c, 4100, 2);
-        second(&mut c, 5100, 2);
-        assert_eq!(c.automatic, 2, "{c:?}");
-        second(&mut c, 6100, 2);
-        second(&mut c, 7100, 1);
-        second(&mut c, 8100, 1);
-        assert_eq!(c.automatic, 2, "{c:?}");
+        let downs: usize = (0..200).map(|run| ups(run + 1, &mut c)).sum();
+        assert!((3..=8).contains(&downs), "{downs} times in 200 playbacks of five seconds");
     }
 
     #[test]

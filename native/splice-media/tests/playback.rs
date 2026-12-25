@@ -331,6 +331,8 @@ fn the_pool_shares_a_thread_budget_and_reuses_decoders() {
 struct Gated {
     d: VideoDecoder,
     gate: std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    /// Uses of the decoder before the one it stops at.
+    after: u32,
 }
 
 impl std::ops::Deref for Gated {
@@ -342,6 +344,10 @@ impl std::ops::Deref for Gated {
 
 impl std::ops::DerefMut for Gated {
     fn deref_mut(&mut self) -> &mut VideoDecoder {
+        if self.after > 0 {
+            self.after -= 1;
+            return &mut self.d;
+        }
         if let Some((tx, rx)) = self.gate.get_mut().unwrap().take() {
             tx.send(()).unwrap();
             let _ = rx.recv_timeout(Duration::from_secs(5));
@@ -359,7 +365,7 @@ fn a_replaced_request_wakes_its_waiting_consumer() {
     let d = VideoDecoder::open(&file, &VideoOptions::default()).unwrap();
     let (entered_tx, entered) = std::sync::mpsc::channel();
     let (release, release_rx) = std::sync::mpsc::channel();
-    let gated = Gated { d, gate: std::sync::Mutex::new(Some((entered_tx, release_rx))) };
+    let gated = Gated { d, gate: std::sync::Mutex::new(Some((entered_tx, release_rx))), after: 0 };
     let ra = Arc::new(ReadAhead::new(gated, SourceId::for_path(&file).unwrap(), FrameCache::new(1 << 20), 2).unwrap());
     let g = ra.seek(3);
     entered.recv_timeout(Duration::from_secs(5)).unwrap(); // the worker is inside the decode
@@ -447,7 +453,7 @@ fn the_pool_notices_a_replaced_file() {
 /// the newest one before it when it does not, never one that is not due.
 #[test]
 fn a_late_frame_is_stood_in_for_by_the_newest_one_before_it() {
-    let dir = tm::scratch("ra-due");
+    let dir = tm::scratch("ra-late");
     let Some(file) = long_gop(&dir, "d.mp4", 50) else { return };
     let ra = readahead(&file, &FrameCache::new(1 << 20), 4);
     let g = ra.play(3, Direction::Forward, 1);
@@ -514,5 +520,76 @@ fn reduced_pictures_are_means_kept_apart_from_whole_ones() {
     assert_eq!(pool.checkout(&file).unwrap().seek_frame(0).unwrap().halvings, 0);
     // One that plays gets its share of the threads, not a decoder opened with few.
     assert_eq!(pool.checkout_playing(&file, 0, 1).unwrap().threads(), 8);
+    // One with alpha stays whole: what is transparent would bleed into what is not.
+    let clear = dir.join("alpha.mov");
+    let args = ["-f", "lavfi", "-i", "testsrc2=s=1922x1082:r=24:d=0.25,format=yuva444p", "-c:v", "ffv1"];
+    tm::ffmpeg(&[&args[..], &["-pix_fmt", "yuva444p", clear.to_str().unwrap()]].concat());
+    let f =
+        VideoDecoder::open(&clear, &VideoOptions { reduce: 1, ..Default::default() }).unwrap().seek_frame(2).unwrap();
+    assert_eq!((f.halvings, (f.width, f.height)), (0, f.full));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Pictures waiting in the queues and those cached keep to one budget together, however many a
+/// queue may hold, and a queue told to give back does so and goes on where it was.
+#[test]
+fn queued_and_cached_pictures_keep_to_one_budget() {
+    let dir = tm::scratch("one-budget");
+    let Some(file) = long_gop(&dir, "b.mp4", 96) else { return };
+    let one = VideoDecoder::open(&file, &VideoOptions::default()).unwrap().seek_frame(0).unwrap().byte_size();
+    let cache = FrameCache::new(10 * one);
+    let (a, b) = (readahead(&file, &cache, 12), readahead(&file, &cache, 12));
+    a.set_limit(6 * one, false);
+    b.set_limit(3 * one, false);
+    let (ga, gb) = (a.play(0, Direction::Forward, 1), b.play(40, Direction::Forward, 1));
+    let full = |r: &ReadAhead| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !r.is_ahead() {
+            assert!(std::time::Instant::now() < deadline, "the queue fills");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    };
+    full(&a);
+    full(&b);
+    assert_eq!((a.queued(), b.queued()), (6, 3));
+    let held = cache.stats();
+    assert_eq!(held.held, 9 * one);
+    assert!(held.bytes <= one, "{held:?}");
+    // Given back from the end: the next ones are the right ones all the same.
+    a.set_limit(2 * one, true);
+    assert_eq!((a.queued(), cache.stats().held), (2, 5 * one));
+    for n in 0..20 {
+        exact(&a.wait(ga, n, std::time::Duration::from_secs(20)).unwrap(), n, "the one given back");
+        exact(&b.wait(gb, 40 + n, std::time::Duration::from_secs(20)).unwrap(), 40 + n, "the other");
+        let s = cache.stats();
+        assert!(s.bytes + s.held <= 10 * one, "{s:?}");
+    }
+    drop((a, b));
+    assert_eq!(cache.stats().held, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Told to give back while its decoder is at work on the next picture: that one is not put
+/// after the gap.
+#[test]
+fn a_queue_cut_short_while_a_picture_is_decoded_has_no_gap() {
+    let dir = tm::scratch("ra-trim");
+    let Some(file) = long_gop(&dir, "t.mp4", 50) else { return };
+    let d = VideoDecoder::open(&file, &VideoOptions::default()).unwrap();
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let gated = Gated { d, gate: std::sync::Mutex::new(Some((entered_tx, release_rx))), after: 12 };
+    let ra = ReadAhead::new(gated, SourceId::for_path(&file).unwrap(), FrameCache::new(64 << 20), 40).unwrap();
+    let g = ra.play(0, Direction::Forward, 1);
+    entered.recv_timeout(WAIT).unwrap(); // some are queued, and the worker is inside a decode
+    assert!(ra.queued() > 2, "{}", ra.queued());
+    ra.set_limit(1, true);
+    assert_eq!(ra.queued(), 1);
+    ra.set_limit(usize::MAX, false);
+    release.send(()).unwrap();
+    for n in 0..30 {
+        exact(&ra.wait(g, n, WAIT).expect("every frame comes"), n, "after the cut");
+    }
+    drop(ra);
     let _ = std::fs::remove_dir_all(&dir);
 }

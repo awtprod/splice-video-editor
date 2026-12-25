@@ -257,3 +257,191 @@ fn the_resolution_changes_while_playing() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Two layers of one file a few frames apart, with room for a handful of pictures: each is shown
+/// its own frame, never one whose time has not come, also when the clock steps back a little.
+#[test]
+fn near_layers_of_one_file_are_never_early() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("play-near");
+    let file = numbered(&dir, "n.mov", FFV1, 4.0);
+    let clip = |id: &str, track: i32, start: f64, at: f64, opacity: u32| {
+        json!({"id": id, "mediaId": "m", "type": "video", "track": track, "start": start, "duration": 2.0 - start,
+            "in": at, "opacity": opacity})
+    };
+    let target = Compositor::target(&gpu, 256, 128).unwrap();
+    for gap in [-4i64, -1, 1, 3, 4] {
+        let p = project(json!({"name": "near", "width": 256, "height": 128, "fps": 24,
+            "media": [{"id": "m", "name": "m", "src": s(&file), "type": "video", "duration": 4}],
+            "clips": [clip("a", 1, 0.0, 1.0, 100), clip("b", 2, 0.5, 1.5 + gap as f64 / 24.0, 50)]}));
+        for wait in [0, 5000] {
+            let mut e = Engine::new(&gpu, EngineOptions { cache_bytes: 200_000, ..Default::default() });
+            let mut session = PlaybackSession::new(SequenceId::Main, 0.01);
+            session.hold_late = true;
+            session.wait = std::time::Duration::from_millis(wait);
+            for f in (0..24).chain(20..44) {
+                let r = session.render(&mut e, &gpu, &p, p.frame_rate.frames(f), &target).unwrap();
+                let shown: Vec<i64> = r.sources.iter().map(|x| x.2 as i64).collect();
+                let due = [24 + f, 24 + f + gap];
+                assert_eq!(shown.len(), if f < 12 { 1 } else { 2 });
+                for (shown, due) in shown.iter().zip(due) {
+                    assert!(*shown <= due, "{gap} apart, frame {f}: {shown} is not due before {due}");
+                    assert!(wait == 0 || *shown == due, "{gap} apart, frame {f}: {shown} for {due}");
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Pictures queued and cached keep to the engine's limit together, whatever plays, and clips
+/// prepared ahead are not given a decoder each when decoders are what costs.
+#[test]
+fn playback_keeps_to_the_limit_of_the_engine() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("play-limit");
+    let files: Vec<PathBuf> = (0..5).map(|i| numbered(&dir, &format!("{i}.mov"), FFV1, 2.0)).collect();
+    let media: Vec<Value> = (0..5)
+        .map(|i| json!({"id": i.to_string(), "name": "m", "src": s(&files[i]), "type": "video", "duration": 2}))
+        .collect();
+    // A layer all along, and above it a cut to another file every four frames.
+    let mut clips =
+        vec![json!({"id": "low", "mediaId": "0", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 0})];
+    clips.extend((0..12).map(|i| {
+        json!({"id": format!("c{i}"), "mediaId": (1 + i % 4).to_string(), "type": "video", "track": 2,
+            "start": f64::from(i) / 6.0, "duration": 1.0 / 6.0, "in": f64::from(i) / 12.0})
+    }));
+    let p = project(json!({"name": "limit", "width": 256, "height": 128, "fps": 24, "media": media, "clips": clips}));
+    let target = Compositor::target(&gpu, 256, 128).unwrap();
+    let limit = 12 * 256 * 128 * 3;
+    let mut e = Engine::new(&gpu, EngineOptions { cache_bytes: limit, ..Default::default() });
+    let mut session = PlaybackSession::new(SequenceId::Main, 1.0);
+    session.wait = std::time::Duration::from_secs(20);
+    let mut most = 0;
+    for f in 0..48 {
+        let r = session.render(&mut e, &gpu, &p, p.frame_rate.frames(f), &target).unwrap();
+        let due = [f as u64, (f / 4 * 2 + f % 4) as u64];
+        assert_eq!(r.sources.iter().map(|x| x.2).collect::<Vec<_>>(), due, "frame {f}");
+        let (pictures, decoders) = e.decoding_stats();
+        assert!(pictures.bytes + pictures.held <= limit, "frame {f}: {pictures:?}");
+        most = most.max(pictures.held);
+        // Two that play, one that waits, two kept for a clip that comes back.
+        assert!(decoders.checked_out <= 5, "frame {f}: {decoders:?}");
+    }
+    assert!(most > 0, "pictures do queue");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file written over while it plays: the new pictures, from the next frame on.
+#[test]
+fn a_file_written_over_while_it_plays_shows_what_it_is_now() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("play-over");
+    let file = numbered(&dir, "n.mov", FFV1, 2.0);
+    // Frame n of the other shows 47 - n.
+    let other = dir.join("other.mov");
+    tm::ffmpeg(&[&["-i", &s(&file), "-vf", "reverse"], FFV1, &[&s(&other)]].concat());
+    let p = project(json!({"name": "over", "width": 256, "height": 128, "fps": 24,
+        "media": [{"id": "m", "name": "m", "src": s(&file), "type": "video", "duration": 2}],
+        "clips": [{"id": "k", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 0}]}));
+    let target = Compositor::target(&gpu, 256, 128).unwrap();
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let mut session = PlaybackSession::new(SequenceId::Main, 1.0);
+    session.hold_late = true;
+    session.wait = std::time::Duration::from_secs(20);
+    session.set_rate(0.01);
+    for f in 0..16 {
+        if f == 8 {
+            std::fs::copy(&other, &file).unwrap();
+        }
+        session.render(&mut e, &gpu, &p, p.frame_rate.frames(f), &target).unwrap();
+        let shows = if f < 8 { f as u64 } else { 47 - f as u64 };
+        assert_eq!(index(&texture(&gpu, &target)), shows, "frame {f}");
+    }
+    let st = session.stats();
+    assert_eq!((st.missed, st.restarts), (0, 2), "read ahead from the new file too: {st:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The playhead goes elsewhere in the clip and what is there cannot be read: the picture of
+/// where it was does not stand in for it.
+#[test]
+fn what_was_shown_before_a_jump_does_not_stand_in_after_it() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("play-jump");
+    let good = numbered(&dir, "good.mov", &["-c:v", "prores_ks", "-pix_fmt", "yuv422p10le"], 5.0);
+    let mut bytes = std::fs::read(&good).unwrap();
+    let at: Vec<usize> = (0..bytes.len() - 4).filter(|&i| bytes[i..].starts_with(b"icpf")).collect();
+    assert_eq!(at.len(), 120);
+    let end = at[111];
+    bytes[at[110]..end].fill(0);
+    let file = dir.join("jump.mov");
+    std::fs::write(&file, &bytes).unwrap();
+    let p = project(json!({"name": "jump", "width": 256, "height": 128, "fps": 24,
+        "media": [{"id": "m", "name": "m", "src": s(&file), "type": "video", "duration": 5}],
+        "clips": [{"id": "k", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 5, "in": 0}]}));
+    let target = Compositor::target(&gpu, 256, 128).unwrap();
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let mut session = PlaybackSession::new(SequenceId::Main, 0.01);
+    session.hold_late = true;
+    session.wait = std::time::Duration::from_secs(20);
+    for f in 0..4 {
+        session.render(&mut e, &gpu, &p, p.frame_rate.frames(f), &target).unwrap();
+    }
+    let jumped = session.render(&mut e, &gpu, &p, p.frame_rate.frames(110), &target);
+    assert!(jumped.is_err(), "nothing to show there: {:?}", jumped.map(|r| r.sources));
+    session.render(&mut e, &gpu, &p, p.frame_rate.frames(111), &target).unwrap();
+    assert_eq!(index(&texture(&gpu, &target)), 111);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A title is drawn once for all its frames at whichever resolution, and stays where it is.
+#[test]
+fn a_title_stays_in_place_at_a_reduced_resolution_and_is_drawn_once() {
+    let Some(gpu) = common::gpu() else { return };
+    let keys = |a: f64, b: f64| json!([{"time": 0, "value": a}, {"time": 1, "value": b}]);
+    let p = project(json!({"name": "t", "width": 1920, "height": 1080, "fps": 24, "media": [], "clips": [
+        {"id": "t", "mediaId": null, "type": "title", "track": 1, "start": 0, "duration": 1, "in": 0,
+         "title": "PLAYBACK", "titleStyle": {"color": "#ffffff", "fontSize": 12, "x": 40, "y": 30},
+         "transform": {"rotation": 20}, "keyframes": {"x": keys(-10.0, 10.0), "scale": keys(60.0, 140.0)}}]}));
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let mut session = PlaybackSession::new(SequenceId::Main, 1.0);
+    let corners = |r: &FrameReport| {
+        let t = r.placed.iter().find(|x| x.clip.as_str() == "t").expect("placed");
+        let [x0, y0, x1, y1] = t.ink;
+        let of = |(x, y): (f64, f64)| (x / f64::from(t.output.0), y / f64::from(t.output.1));
+        [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| of(t.to_output.apply(x, y)))
+    };
+    // Where the letters' light is, as parts of the frame.
+    let middle = |px: &[f32], w: usize| {
+        let h = px.len() / 4 / w;
+        let (mut sum, mut x, mut y) = (0.0, 0.0, 0.0);
+        for (i, p) in px.chunks(4).enumerate() {
+            let v = f64::from(p[0]);
+            (sum, x, y) = (sum + v, x + v * ((i % w) as f64 + 0.5), y + v * ((i / w) as f64 + 0.5));
+        }
+        (x / sum / w as f64, y / sum / h as f64)
+    };
+    let mut draw = |reduce: u8, w: u32, f: i64| {
+        e.set_reduce(reduce);
+        let target = Compositor::target(&gpu, w, w * 9 / 16).unwrap();
+        let r = session.render(&mut e, &gpu, &p, p.frame_rate.frames(f * 3), &target).unwrap();
+        (corners(&r), texture(&gpu, &target))
+    };
+    for f in 0..8 {
+        let whole = draw(0, 960, f);
+        // On a monitor as large, and on the smaller one it is composed on.
+        for (reduce, w) in [(1, 960), (1, 480), (2, 480)] {
+            let small = draw(reduce, w, f);
+            for (a, b) in small.0.iter().zip(whole.0) {
+                assert!((a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6, "1/{}, {f}: {a:?} {b:?}", 1 << reduce);
+            }
+            let (a, b) = (middle(&small.1, w as usize), middle(&whole.1, 960));
+            let off = ((a.0 - b.0).abs() * f64::from(w), (a.1 - b.1).abs() * f64::from(w * 9 / 16));
+            // (Within a pixel of the smaller one, which is as near as thin strokes tell.)
+            assert!(off.0 < 1.0 && off.1 < 1.0, "1/{}, picture {f}: the letters are {off:?} off", 1 << reduce);
+            assert!(draw(0, w, f).1 == small.1, "the halving is for decoded pictures only");
+        }
+    }
+    assert_eq!(e.titles_drawn(), 1, "once for all of them");
+}

@@ -2,7 +2,8 @@
 //!
 //! Frames are held by reference (the decoder's buffers; see [`crate::frame`]), so a cached
 //! frame costs its picture's bytes and nothing is copied in or out. Least recently used frames
-//! are evicted once the cached pictures exceed the budget. Hardware surfaces are not cached
+//! are evicted once the cached pictures, and those waiting in the queues that fill from here
+//! ([`FrameCache::hold`]), exceed the budget. Hardware surfaces are not cached
 //! (the decoder's surface pool is small and must not be starved); cache their downloads.
 
 use std::collections::{BTreeMap, HashMap};
@@ -58,6 +59,8 @@ pub struct CacheStats {
     pub evictions: u64,
     pub frames: usize,
     pub bytes: usize,
+    /// The bytes of the pictures waiting in queues.
+    pub held: usize,
     pub budget: usize,
 }
 
@@ -76,7 +79,20 @@ struct Inner {
     order: BTreeMap<u64, Key>,
     tick: u64,
     bytes: usize,
+    held: usize,
     stats: CacheStats,
+}
+
+impl Inner {
+    fn evict(&mut self, budget: usize) {
+        while self.bytes + self.held > budget {
+            let Some((_, oldest)) = self.order.pop_first() else { break };
+            if let Some((f, _)) = self.frames.remove(&oldest) {
+                self.bytes -= f.byte_size();
+                self.stats.evictions += 1;
+            }
+        }
+    }
 }
 
 /// Decoded frames under a RAM budget.
@@ -94,6 +110,7 @@ impl FrameCache {
                 order: BTreeMap::new(),
                 tick: 0,
                 bytes: 0,
+                held: 0,
                 stats: CacheStats { budget: budget_bytes, ..Default::default() },
             }),
         })
@@ -109,7 +126,7 @@ impl FrameCache {
 
     pub fn stats(&self) -> CacheStats {
         let inner = self.lock();
-        CacheStats { frames: inner.frames.len(), bytes: inner.bytes, ..inner.stats }
+        CacheStats { frames: inner.frames.len(), bytes: inner.bytes, held: inner.held, ..inner.stats }
     }
 
     /// Frame `n` of `source`, if cached (counts a hit or a miss and marks it recently used).
@@ -155,13 +172,20 @@ impl FrameCache {
         inner.order.insert(tick, key);
         inner.bytes += cost;
         inner.stats.inserts += 1;
-        while inner.bytes > self.budget {
-            let Some((_, oldest)) = inner.order.pop_first() else { break };
-            if let Some((f, _)) = inner.frames.remove(&oldest) {
-                inner.bytes -= f.byte_size();
-                inner.stats.evictions += 1;
-            }
-        }
+        inner.evict(self.budget);
+    }
+
+    /// Pictures of `bytes` in all wait in a queue, whether or not they are cached too: the
+    /// cache makes room for them, so that both together keep to the budget.
+    pub(crate) fn hold(&self, bytes: usize) {
+        let mut inner = self.lock();
+        inner.held += bytes;
+        inner.evict(self.budget);
+    }
+
+    pub(crate) fn let_go(&self, bytes: usize) {
+        let mut inner = self.lock();
+        inner.held = inner.held.saturating_sub(bytes);
     }
 
     /// Drops every frame of `source`.
