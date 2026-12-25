@@ -257,7 +257,19 @@ fn a_credit_roll_is_carried_by_otio_and_named_elsewhere() {
         let (file, report, _) = through(&p, format);
         assert!(file.contains("Somebody 699"), "{format}: all of the text");
         assert!(report.contains("not all carried: a roll or crawl left out"), "{format}: {report}");
+        assert!(report.contains("Role 0 Somebody 0 (V") && !report.contains("Somebody 1"), "a short name: {report}");
+        assert!(!report.contains("Role 0\tSomebody"), "on one line: {report}");
+        // A roll that begins with blank lines and a heading is called by its first words.
+        let p = project(style.clone(), json!({"title": "\n\n# Cast\nRole\tSomebody"}));
+        let (file, report, _) = through(&p, format);
+        assert!(!report.contains("Title (V") && !report.contains("\"\""), "{report}");
+        let name = if format == "xmeml" { "<name>Cast</name>" } else { "name=\"Cast\"" };
+        assert!(report.contains("Cast (V") && file.contains(name), "{format}: {report}");
     }
+    // Blank lines and tabs at either end are part of it, but of nothing that stands still.
+    let ends = "\n\n\tSomebody\nRole\t\n\n";
+    let title = |style: Value| through(&project(style, json!({"title": ends})), "otio").2.unwrap()["title"].clone();
+    assert_eq!((title(style.clone()), title(plain())), (json!(ends), json!("Somebody\nRole")));
     // A title that stands still is cut where the reference cuts it.
     let (_, _, still) = through(&project(plain(), json!({"title": text})), "otio");
     assert_eq!(still.unwrap()["title"].as_str().unwrap().chars().count(), 2000);

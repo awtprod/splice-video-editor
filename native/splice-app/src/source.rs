@@ -2,13 +2,16 @@
 //! In and Out marks and the track targets used by insert, overwrite and append.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
-use splice_media::ColorOverride;
+use splice_media::{ColorInfo, ColorOverride};
 use splice_model::{FrameRate, MediaId, Time};
+use splice_render::colour::{ColourChain, LayerColour};
 use splice_render::{Affine, Compositor, Layer};
 
 use crate::commands::SoundTarget;
+use crate::input_colour::Reading;
 use crate::monitor::{GpuContext, MonitorView, StreamState, Streams};
 use crate::program::{Drawn, ProgramRenderer, RenderRequest};
 
@@ -28,6 +31,12 @@ pub struct SourceMonitor {
     pub file: Option<PathBuf>,
     pub name: String,
     pub color: ColorOverride,
+    /// How the item is read: its input colour or LUT, as the program reads it.
+    reading: Reading,
+    /// The reading's LUT, ready to draw with.
+    lut: Option<Arc<ColourChain>>,
+    /// Show the signal as it was recorded: no input colour or LUT.
+    pub raw_signal: bool,
     /// Has a picture (else sound only).
     pub video: bool,
     /// Position: source time from the first frame.
@@ -54,8 +63,9 @@ pub struct SourceMonitor {
     audio: Option<splice_player::audio_out::AudioOut>,
     /// Sound through the default output device.
     pub audio_enabled: bool,
-    /// The last frame uploaded, drawn again after a resize.
-    current: Option<splice_render::GpuFrame>,
+    /// The last frame uploaded (and its colour as decoded), drawn again after a resize or
+    /// another reading.
+    current: Option<(splice_render::GpuFrame, ColorInfo)>,
     /// The monitor was resized (or reopened): draw `current` again.
     pub redraw: bool,
     /// How far the item's own time is from its playable file's (a subclip's In in its parent).
@@ -75,6 +85,9 @@ impl SourceMonitor {
             file: None,
             name: String::new(),
             color: ColorOverride::default(),
+            reading: Reading::default(),
+            lut: None,
+            raw_signal: false,
             video: true,
             pos: Time::ZERO,
             rate: 0.0,
@@ -122,6 +135,15 @@ impl SourceMonitor {
             },
         });
         self.redraw = true;
+    }
+
+    /// How the item is read now (the same picture is drawn again when that changed).
+    pub fn set_reading(&mut self, reading: Reading) {
+        if reading != self.reading {
+            self.lut = reading.chain();
+            self.reading = reading;
+            self.redraw = true;
+        }
     }
 
     /// Shows a source.
@@ -342,18 +364,30 @@ impl SourceMonitor {
         if let (Some(f), Some(ctx)) = (frame, gpu) {
             match ctx.upload(&f) {
                 Ok(g) => {
-                    self.current = Some(g);
+                    let tagged = g.color;
+                    self.current = Some((g, tagged));
                     self.redraw = true;
                 }
                 Err(e) => self.status = e,
             }
         }
-        if let (true, Some(ctx), Some(g)) = (self.redraw, gpu, self.current.as_ref()) {
-            let comp = self.comp.get_or_insert_with(|| ctx.compositor());
+        if let (true, Some(ctx), Some((g, tagged))) = (self.redraw, gpu, self.current.as_mut()) {
+            let comp = self.comp.get_or_insert_with(|| {
+                let mut c = ctx.compositor();
+                // HLG and PQ as the program shows them on a Rec. 709 timeline.
+                c.settings.tone_map = Some(splice_render::ToneMap::default());
+                c
+            });
+            g.color = self.reading.color(*tagged);
+            if self.raw_signal {
+                g.color = crate::input_colour::raw_signal(g.color);
+            }
             if let Some((w, h)) = self.view.size() {
                 let par = g.sample_aspect_ratio.map(|r| r.to_f64()).filter(|r| *r > 0.0).unwrap_or(1.0);
-                let fit = Affine::fit(g.width, g.height, par, w, h);
-                match self.view.show(ctx, comp, &[Layer::new(g, fit)]) {
+                let mut layer = Layer::new(g, Affine::fit(g.width, g.height, par, w, h));
+                layer.colour =
+                    self.lut.clone().filter(|_| !self.raw_signal).map(|chain| LayerColour { chain, mix: 0.0 });
+                match self.view.show(ctx, comp, &[layer]) {
                     Ok(()) => self.redraw = false,
                     Err(e) => self.status = e,
                 }

@@ -1715,6 +1715,18 @@ impl<'w, 's> Writer<'w, 's> {
                     mname("name").unwrap_or("Media".into()),
                 );
             }
+            if truthy(m.get("inputColor")) && !same(&m["inputColor"], &old_val("inputColor")) {
+                let what = m["inputColor"].get("space").and_then(Json::as_str).unwrap_or_default();
+                self.report.at(
+                    NOT_WRITTEN,
+                    "Source input colours (Resolve's own input color space is not written)",
+                    format!(
+                        "{} ({})",
+                        mname("name").unwrap_or("Media".into()),
+                        splice_model::input_color::space_name(what).unwrap_or(what)
+                    ),
+                );
+            }
             if truthy(m.get("rawAttachedProxy")) && !old_has("rawAttachedProxy") {
                 self.report.at(
                     NOT_WRITTEN,
@@ -1757,7 +1769,8 @@ impl<'w, 's> Writer<'w, 's> {
             _ => "",
         };
         let title = if truthy(clip.get("title")) {
-            json::show(&clip["title"])
+            let title = json::show(&clip["title"]);
+            splice_model::edit::titles::roll_name(&title, clip.get("titleStyle")).unwrap_or(title)
         } else if truthy(media.get("name")) {
             json::show(&media["name"])
         } else {

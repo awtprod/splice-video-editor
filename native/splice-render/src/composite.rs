@@ -354,6 +354,8 @@ pub(crate) struct ShaderKey {
     colour: bool,
     /// PQ/HLG tone mapped to SDR.
     tone_map: bool,
+    /// A camera's log curve ([`crate::input`]).
+    camera: bool,
     mode: BlendMode,
     signal: SignalCurve,
     /// See [`Layer::graphic`].
@@ -380,6 +382,7 @@ impl ShaderKey {
         self.output == OutputMode::Linear
             && (self.colour
                 || self.tone_map
+                || self.camera
                 || self.mode != BlendMode::Normal
                 || self.signal != SignalCurve::Sdr
                 || self.graphic)
@@ -460,13 +463,16 @@ impl ShaderKey {
             blend,
             blend_space: settings.blend_space,
             colour: !fx_matte && layer.colour.as_ref().is_some_and(|c| !c.chain.is_identity()),
+            camera: !fx_matte && settings.output == OutputMode::Linear && color.transfer.is_camera(),
             tone_map: !fx_matte
                 && settings.signal == SignalCurve::Sdr
                 && settings.tone_map.is_some()
                 && matches!(color.transfer, Transfer::Pq | Transfer::Hlg),
             mode: if fx_matte { BlendMode::Normal } else { layer.mode },
             signal: settings.signal,
-            graphic: !fx_matte && layer.graphic && !matches!(color.transfer, Transfer::Pq | Transfer::Hlg),
+            graphic: !fx_matte
+                && layer.graphic
+                && !matches!(color.transfer, Transfer::Pq | Transfer::Hlg | Transfer::Camera(..)),
             target_primaries: !color.guessed.primaries && color.primaries == settings.target_primaries,
             passthrough: settings.blend_space == BlendSpace::Signal
                 && settings.signal == SignalCurve::Sdr
@@ -577,6 +583,8 @@ fn params(layer: &Layer<'_>, out_w: u32, out_h: u32, settings: &ComposeSettings)
     }
     let hdr_graded =
         settings.signal != SignalCurve::Sdr && layer.colour.as_ref().is_some_and(|c| !c.chain.is_identity());
+    // A log source comes in through Rec. 709 light too, graded or not.
+    let hdr_graded = hdr_graded || (settings.signal != SignalCurve::Sdr && color.transfer.is_camera());
     let m2 = if hdr_graded {
         Primaries::Bt709.conversion_to(settings.target_primaries)
     } else {
@@ -584,7 +592,8 @@ fn params(layer: &Layer<'_>, out_w: u32, out_h: u32, settings: &ComposeSettings)
     };
     p.prim2 = m2.map(|r| [r[0] as f32, r[1] as f32, r[2] as f32, 0.0]);
     let tm = settings.tone_map.unwrap_or_default();
-    p.tm = [tm.ref_white, tm.param, tm.peak, layer.colour.as_ref().map_or(0.0, |c| c.mix.clamp(0.0, 1.0))];
+    let (knee, peak) = crate::input::roll_off(color.transfer).unwrap_or((tm.param, tm.peak));
+    p.tm = [tm.ref_white, knee, peak, layer.colour.as_ref().map_or(0.0, |c| c.mix.clamp(0.0, 1.0))];
     for (i, (pl, tex)) in layout.planes.iter().zip(&frame.planes).enumerate().take(4) {
         let pw = frame.width.div_ceil(1 << pl.log2_w) as f32;
         let ph = frame.height.div_ceil(1 << pl.log2_h) as f32;
@@ -707,6 +716,8 @@ fn linearize_body(t: Transfer, display: bool) -> &'static str {
         (Transfer::Log100, _) => "return log_inverse(e, 2.0);",
         (Transfer::Log316, _) => "return log_inverse(e, 2.5);",
         // SMPTE ST 428-1: L = 52.37 / 48 × E'^2.6.
+        // A camera's curve is read on the working path; the matte view shows no colour.
+        (Transfer::Camera(..), _) => "return e;",
         (Transfer::Smpte428, _) => "return sgn(e) * (52.37 / 48.0) * pow(abs(e), 2.6);",
     }
 }
@@ -790,6 +801,7 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
             );
             s.push_str(&crate::colour::chain_wgsl());
             s.push_str(TONE_MAP_FNS);
+            s.push_str(&crate::input::wgsl(key.transfer, true));
             if key.mode != BlendMode::Normal {
                 s.push_str("@group(3) @binding(0) var backdrop: texture_2d<f32>;\n");
                 s.push_str(&crate::colour::blend_wgsl(key.mode));
@@ -801,11 +813,12 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
             } else {
                 "fn encode_w(l: f32) -> f32 { let a = abs(l); if (a < 0.018) { return l * 4.5; } return sgn(l) * (1.099 * pow(a, 0.45) - 0.099); }\nfn decode_w(e: f32) -> f32 { return sgn(e) * bt709_inverse_oetf(abs(e)); }\n"
             });
-            if key.colour || key.tone_map {
+            if key.colour || key.tone_map || key.camera {
                 s.push_str(&crate::colour::chain_wgsl());
             }
-            if key.tone_map {
+            if key.tone_map || key.camera {
                 s.push_str(TONE_MAP_FNS);
+                s.push_str(&crate::input::wgsl(key.transfer, false));
             }
             if key.mode != BlendMode::Normal {
                 s.push_str("@group(3) @binding(0) var backdrop: texture_2d<f32>;\n");
@@ -1150,6 +1163,9 @@ fn mobius(lin: vec3<f32>) -> vec3<f32> {
 }
 "#;
 
+/// A camera's log as scene light.
+const CAMERA_LIGHT: &str = "    var lin = vec3<f32>(camera_light(rgb.r), camera_light(rgb.g), camera_light(rgb.b));\n";
+
 /// The fragment's end on the working-signal path: into the working signal (tone mapping HDR
 /// sources on SDR timelines), the colour chain, the dip gain, out to the blend space, blended.
 fn working_body(s: &mut String, key: &ShaderKey) {
@@ -1163,6 +1179,8 @@ fn working_body(s: &mut String, key: &ShaderKey) {
         *s = s.replace("HDR_IS_PQ", if key.transfer == Transfer::Pq { "true" } else { "false" });
         if hdr_source {
             s.push_str("    var lin = hdr_linear(rgb);\n");
+        } else if key.camera {
+            s.push_str(CAMERA_LIGHT);
         } else if key.graphic || key.transfer == Transfer::Srgb {
             // Pictures: sRGB light (zimg's reading of the reference's still graphics).
             s.push_str("    var lin = vec3<f32>(sgn(rgb.r) * srgb_eotf(abs(rgb.r)), sgn(rgb.g) * srgb_eotf(abs(rgb.g)), sgn(rgb.b) * srgb_eotf(abs(rgb.b)));\n");
@@ -1174,16 +1192,29 @@ fn working_body(s: &mut String, key: &ShaderKey) {
         }
         s.push_str("    lin = vec3<f32>(dot(l.prim[0].xyz, lin), dot(l.prim[1].xyz, lin), dot(l.prim[2].xyz, lin));\n");
         if key.colour {
-            // The reference's HDR-master grade: static primaries in linear light, a LUT on the
-            // BT.1886-encoded light with its headroom kept (no clamp), in BT.709 primaries.
+            // The reference's HDR-master grade: primaries in linear light, a LUT on the
+            // BT.1886-encoded light with its headroom kept (no clamp), in BT.709 primaries. The
+            // wheels between them are Splice's own.
+            s.push_str("    lin = hdr_primaries(lin, l.tm.w);\n");
+        }
+        if key.camera {
+            let top = "vec3<f32>(CAMERA_PEAK)";
+            let top = if key.colour { format!("hdr_primaries({top}, l.tm.w)") } else { top.into() };
+            s.push_str(&format!("    lin = camera_display(lin, {top});\n"));
+        }
+        if key.colour {
             s.push_str(
-                r#"    lin = hdr_primaries(lin);
+                r#"    lin = hdr_wheels(lin);
     if (hflag(1024u)) {
         let e = pow(max(lin, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4));
         lin = pow(max(colour_chain(e, 0.0), vec3<f32>(0.0)), vec3<f32>(2.4));
     }
-    lin = vec3<f32>(dot(l.prim2[0].xyz, lin), dot(l.prim2[1].xyz, lin), dot(l.prim2[2].xyz, lin));
 "#,
+            );
+        }
+        if key.colour || key.camera {
+            s.push_str(
+                "    lin = vec3<f32>(dot(l.prim2[0].xyz, lin), dot(l.prim2[1].xyz, lin), dot(l.prim2[2].xyz, lin));\n",
             );
         }
         let same_curve =
@@ -1205,11 +1236,20 @@ fn working_body(s: &mut String, key: &ShaderKey) {
         let pq = if key.transfer == Transfer::Pq { "true" } else { "false" };
         let body = r#"    var lin = hdr_linear(rgb);
     lin = vec3<f32>(dot(l.prim[0].xyz, lin), dot(l.prim[1].xyz, lin), dot(l.prim[2].xyz, lin));
-    lin = mobius(hdr_primaries(lin));
+    lin = mobius(hdr_primaries(lin, 0.0));
     var w = pow(max(lin, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4));
 "#;
         *s = s.replace("HDR_IS_PQ", pq);
         s.push_str(body);
+    } else if key.camera {
+        *s = s.replace("HDR_IS_PQ", "false");
+        s.push_str(CAMERA_LIGHT);
+        s.push_str(
+            r#"    lin = vec3<f32>(dot(l.prim[0].xyz, lin), dot(l.prim[1].xyz, lin), dot(l.prim[2].xyz, lin));
+    lin = mobius(hdr_primaries(lin, l.tm.w));
+    var w = vec3<f32>(oetf709(lin.r), oetf709(lin.g), oetf709(lin.b));
+"#,
+        );
     } else if key.graphic || key.passthrough {
         // An untagged picture on an SDR timeline, or a BT.709-curve layer in the target's
         // primaries blended on the signal: its code values are the working signal, exactly

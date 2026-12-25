@@ -708,3 +708,18 @@ fn a_sound_that_follows_an_unwritten_picture_transition_is_named_with_it() {
         assert!(line(&report, sounds).is_none() && line(&report, dips).is_none(), "{report}");
     }
 }
+
+/// Resolve's own input colour setting is not written: the save's report names it.
+#[test]
+fn an_input_colour_is_named_as_not_written() {
+    let Some(fx) = fixture("input-colour", false) else { return };
+    let mut project = fx.project();
+    let start = "Source input colours";
+    let report = fx.save(&fx.payload(&project, "Plain", false), Hooks::default()).unwrap();
+    assert!(line(&report, start).is_none());
+    let m = project["media"].as_array_mut().unwrap().iter_mut().find(|m| m["path"] == "E:\\Show\\pic.mov").unwrap();
+    m["inputColor"] = json!({"space": "arri-logc4"});
+    let report = fx.save(&fx.payload(&project, "Log", false), Hooks::default()).unwrap();
+    let named = line(&report, start).unwrap_or_else(|| panic!("{report}"));
+    assert!(named.to_string().contains("ARRI LogC4"), "{named}");
+}

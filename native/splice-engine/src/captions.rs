@@ -65,6 +65,7 @@ pub(crate) fn layer(seq: &Project, time: Time) -> Option<LayerPlan> {
         gain: 1.0,
         crop: None,
         wipe: None,
+        input: None,
         colour: None,
         mode: splice_render::BlendMode::Normal,
         fx: None,

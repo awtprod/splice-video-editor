@@ -36,6 +36,8 @@ pub const TITLE_LINES: usize = 20;
 pub const LINE_SIZE: (f64, f64) = (25.0, 400.0);
 /// The longest name of a field, in characters.
 pub const FIELD_NAME: usize = 40;
+/// What a heading in a roll begins with.
+pub const ROLL_HEADING: &str = "# ";
 /// The typefaces every copy of Splice has (they come with it), the default first.
 pub const TITLE_FONTS: [&str; 2] = ["DM Sans", "IBM Plex Mono"];
 /// The alignments, as stored.
@@ -231,6 +233,28 @@ fn check_text(text: &str, moves: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The first line of a title that has any text, without a heading's mark: what stands for the
+/// whole of it where there is one line.
+pub fn first_line<'a>(text: &'a str, style: StyleOf<'_>) -> Option<&'a str> {
+    let line = text.lines().find(|l| !l.trim().is_empty())?.trim();
+    Some(line.strip_prefix(ROLL_HEADING).filter(|_| style.choice("motion") == "roll").unwrap_or(line))
+}
+
+/// What reports call a title that rolls or crawls, which can be hours of credits (`None`: it
+/// stands still, and they name it by its text as the reference does).
+pub fn roll_name(text: &str, style: Option<&Value>) -> Option<String> {
+    const NAME: usize = 60;
+    let style = StyleOf(style.and_then(Value::as_object));
+    if style.choice("motion") == MOTIONS[0] {
+        return None;
+    }
+    let line = first_line(text, style).unwrap_or("").replace('\t', " ");
+    Some(match line.char_indices().nth(NAME) {
+        Some((at, _)) => format!("{}…", line[..at].trim_end()),
+        None => line,
+    })
 }
 
 /// What a key holds (`None`: not one Splice draws).

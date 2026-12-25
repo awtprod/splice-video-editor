@@ -2,6 +2,7 @@
 //! order, and OpenType shaping (ligatures, kerning, joining letters, marks) through `harfrust`,
 //! HarfBuzz's Rust port, as FFmpeg's `drawtext` shapes the reference's.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -19,6 +20,9 @@ use crate::fonts::{self, FaceStyle, Han, Library, LoadedFont, Pick};
 /// line.
 const MAX_GLYPHS: usize = 4096;
 pub(crate) const CRAWL_GLYPHS: usize = 1 << 17;
+/// The most characters of what a reader sees as one letter: its marks, or an emoji's parts. No
+/// writing has so many; shaping takes longer and longer with each.
+const MAX_LETTER: usize = 32;
 /// The font files a title holds in memory for what its own lacks.
 const MAX_HELD: usize = 512 << 20;
 
@@ -80,6 +84,9 @@ pub(crate) struct Shaper {
     held: Vec<(Pick, Option<Arc<LoadedFont>>)>,
     /// The most glyphs a line has.
     pub most: usize,
+    /// The side lines are read from: the left, as the reference reads every title, or (`None`)
+    /// where a line's first letter says (Arabic and Hebrew from the right).
+    pub base: Option<unicode_bidi::Level>,
     pub faults: Faults,
 }
 
@@ -118,6 +125,7 @@ impl Shaper {
             at: 0,
             held: Vec::new(),
             most: MAX_GLYPHS,
+            base: Some(unicode_bidi::Level::ltr()),
             faults,
         }
     }
@@ -211,8 +219,9 @@ impl Shaper {
 
     /// The glyphs of one line of text.
     pub fn line(&mut self, text: &str) -> Line {
+        let text = &*within_letters(text);
         let mut line = Line::default();
-        let info = unicode_bidi::BidiInfo::new(text, Some(unicode_bidi::Level::ltr()));
+        let info = unicode_bidi::BidiInfo::new(text, self.base);
         let mut buffer = UnicodeBuffer::new();
         for para in &info.paragraphs {
             let (levels, runs) = info.visual_runs(para, para.range.clone());
@@ -307,6 +316,15 @@ impl Shaper {
         }
         shaped.clear()
     }
+}
+
+/// `text` without what is past the [`MAX_LETTER`] characters of a letter.
+fn within_letters(text: &str) -> Cow<'_, str> {
+    let long = |g: &str| g.len() > MAX_LETTER && g.chars().nth(MAX_LETTER).is_some();
+    if !text.graphemes(true).any(long) {
+        return text.into();
+    }
+    text.graphemes(true).flat_map(|g| g.chars().take(MAX_LETTER)).collect::<String>().into()
 }
 
 /// A character with nothing to see: a space, a control character, a joiner.
@@ -415,6 +433,33 @@ mod tests {
         let mut s = shaper("DM Sans", 0.0, "ᚠ");
         s.line("ᚠ");
         assert!(s.faults.characters);
+    }
+
+    #[test]
+    fn a_letter_has_a_bounded_number_of_marks() {
+        let text = format!("a{}b", "\u{301}".repeat(30_000));
+        let line = shaper("Splice Test Sans", 0.0, &text).line(&text);
+        assert!((3..=MAX_LETTER + 1).contains(&line.glyphs.len()), "{}", line.glyphs.len());
+        // What people write is as it is.
+        for text in ["👩🏽\u{200d}❤\u{fe0f}\u{200d}💋\u{200d}👨🏿", "Z\u{351}\u{36b}\u{343}", "plain"] {
+            assert_eq!(within_letters(text), text);
+        }
+    }
+
+    #[test]
+    fn a_line_is_read_from_the_side_of_its_first_letter_where_it_is_asked_for() {
+        let family = "Splice Test Arabic";
+        let glyphs = |text: &str, base| {
+            let mut s = shaper(family, 0.0, text);
+            s.base = base;
+            s.line(text).glyphs.iter().map(|g| g.id.to_u32()).collect::<Vec<_>>()
+        };
+        let stop = ids(family, ".")[0];
+        let at = |text: &str, base| glyphs(text, base).iter().position(|g| *g == stop).unwrap();
+        assert_eq!(at("سلام.", None), 0, "the full stop is at the left end");
+        assert!(at("سلام.", Some(unicode_bidi::Level::ltr())) > 0, "as the reference has it");
+        assert!(at("abc سلام.", None) > 0, "a line that begins with Latin letters");
+        assert_eq!(at("(1) سلام.", None), 0, "figures and brackets do not decide it");
     }
 
     #[test]

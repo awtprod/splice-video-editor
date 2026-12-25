@@ -567,7 +567,7 @@ impl<'a> Writer<'a> {
         if let Some(lane) = lane.filter(|l| *l != 0) {
             element.set("lane", lane.to_string());
         }
-        let name = py::take(&first_line(&event.text), 120);
+        let name = py::take(&first_line(event.titled()), 120);
         element.set("offset", offset);
         element.set("name", if name.is_empty() { "Title".to_string() } else { name });
         element.set("start", self.t(&start)?);
@@ -792,7 +792,7 @@ impl<'a> Writer<'a> {
         let titles: Vec<&Event> = cut.events.iter().filter(|e| e.kind == "title").collect();
         if !titles.is_empty() {
             let shown: Vec<String> =
-                titles.iter().take(20).map(|e| format!("\"{}\"", py::take(&first_line(&e.text), 40))).collect();
+                titles.iter().take(20).map(|e| format!("\"{}\"", py::take(&first_line(e.titled()), 40))).collect();
             self.added.push(format!(
                 "DaVinci Resolve imports each title as a Text generator named \"Text\"; its text is carried, the clip name is not: {}.",
                 shown.join(", ")

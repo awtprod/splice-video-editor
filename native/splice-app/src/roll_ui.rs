@@ -11,11 +11,12 @@ use splice_engine::plan::{RollPlan, Toward, title_roll};
 use splice_engine::roll::{Extent, FontsWaiting};
 use splice_model::ClipId;
 use splice_model::edit::Edge;
-use splice_model::edit::titles::{MOTIONS, ROLL_TEXT_LIMIT, StyleOf, TITLE_TEXT_LIMIT, TitlePatch};
-use splice_model::schema::Clip;
+use splice_model::edit::titles::{MOTIONS, ROLL_TEXT_LIMIT, StyleOf, TITLE_TEXT_LIMIT, TitlePatch, first_line};
+use splice_model::schema::{Clip, ClipKind};
 
 use crate::app::SpliceApp;
 use crate::commands::Command;
+use crate::roll_text;
 use crate::theme;
 use crate::title_ui::Field;
 
@@ -56,10 +57,7 @@ impl Measured {
 /// What a clip with a name of its own, or a title, is called where there is one line for it: the
 /// first with any text of a title's, which can be a whole roll of credits.
 pub(crate) fn short_name(clip: &Clip) -> Option<&str> {
-    let line = clip.title.as_deref()?.lines().find(|l| !l.trim().is_empty())?.trim();
-    let heading =
-        line.strip_prefix(splice_engine::roll::HEADING).filter(|_| StyleOf::clip(clip).choice("motion") == "roll");
-    let line = heading.unwrap_or(line);
+    let line = first_line(clip.title.as_deref()?, StyleOf::clip(clip))?;
     Some(line.char_indices().nth(NAME).map_or(line, |(end, _)| &line[..end]))
 }
 
@@ -68,46 +66,38 @@ pub(crate) fn text_limit(style: StyleOf<'_>) -> usize {
     if style.choice("motion") == MOTIONS[0] { TITLE_TEXT_LIMIT } else { ROLL_TEXT_LIMIT }
 }
 
-/// The text of a file of credits: UTF-8, or the UTF-16 a spreadsheet writes "Unicode text" in.
-pub fn read_text(path: &Path) -> Result<String, String> {
-    use std::io::Read as _;
-    let fail = |e: std::io::Error| format!("Could not read {}: {e}", path.display());
-    // (A character is at most two bytes there and one here.)
-    let most = ROLL_TEXT_LIMIT * 2 + 2;
-    let mut bytes = Vec::new();
-    std::fs::File::open(path).map_err(fail)?.take(most as u64 + 1).read_to_end(&mut bytes).map_err(fail)?;
-    let wide = |of: fn([u8; 2]) -> u16| {
-        let (pairs, rest) = bytes[2..].as_chunks::<2>();
-        let units: Vec<u16> = pairs.iter().map(|p| of(*p)).collect();
-        String::from_utf16(&units).ok().filter(|_| rest.is_empty())
-    };
-    let text = match bytes.as_slice() {
-        _ if bytes.len() > most => None,
-        [0xff, 0xfe, ..] => wide(u16::from_le_bytes),
-        [0xfe, 0xff, ..] => wide(u16::from_be_bytes),
-        [0xef, 0xbb, 0xbf, rest @ ..] => std::str::from_utf8(rest).ok().map(str::to_owned),
-        all => std::str::from_utf8(all).ok().map(str::to_owned),
-    };
-    let text = match text {
-        _ if bytes.len() > most => return Err("The file is too long for a title.".into()),
-        Some(t) if !t.contains('\0') => t,
-        _ => return Err("The file is not text.".into()),
-    };
-    // (A line at the end of the file is not one more line.)
-    let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    Ok(text.strip_suffix('\n').unwrap_or(&text).to_owned())
-}
-
 impl SpliceApp {
     /// Puts the text of a file in title `id` (one edit).
     pub fn load_title_text(&mut self, id: &ClipId, path: &Path) -> Result<(), String> {
-        let text = read_text(path)?;
+        let (text, guessed) = roll_text::read(path)?;
         if text.trim().is_empty() {
             return Err("There is no text in the file.".into());
         }
         self.run(Command::SetTitle(id.clone(), Box::new(TitlePatch { text: Some(text), ..Default::default() })))?;
         self.inspector.title.text = None;
+        if guessed {
+            self.notify(roll_text::GUESSED);
+        }
         Ok(())
+    }
+
+    /// Before the text field `id` of a title that moves: Ctrl+Tab goes on to the next control (Tab
+    /// is a tab in a roll), and what is pasted has a spreadsheet's cells unquoted.
+    pub(crate) fn roll_keys(&self, ui: &Ui, id: egui::Id) {
+        if !ui.memory(|m| m.has_focus(id)) {
+            return;
+        }
+        let leave = ui.input_mut(|i| {
+            for e in &mut i.events {
+                if let egui::Event::Paste(text) = e {
+                    *text = roll_text::unquoted(text);
+                }
+            }
+            i.consume_key(egui::Modifiers::CTRL, egui::Key::Tab)
+        });
+        if leave {
+            ui.memory_mut(|m| m.move_focus(egui::FocusDirection::Next));
+        }
     }
 
     /// The button that puts a file's text in title `clip`, and how a roll reads its text.
@@ -118,7 +108,8 @@ impl SpliceApp {
             self.open_file_dialog(crate::dialogs::Purpose::TitleText(clip.id.clone()));
         }
         if style.choice("motion") == "roll" {
-            let how = "Role, tab, name: two columns.\n# and a space before a line: a heading.";
+            let how =
+                "Role, tab, name: two columns.\n# and a space before a line: a heading.\nCtrl+Tab leaves the text.";
             ui.label(RichText::new(how).small().color(theme::MUTED));
         }
     }
@@ -159,11 +150,12 @@ impl SpliceApp {
         self.speed_row(ui, clip, &plan);
     }
 
-    /// How fast it goes, and the lengths of the clip that make that a whole number of pixels.
+    /// How fast it goes, which can be asked for, and the lengths of the clip that make that a whole
+    /// number of pixels.
     fn speed_row(&mut self, ui: &mut Ui, clip: &Clip, plan: &RollPlan) {
         let project = self.doc.project().clone();
         let (w, h) = (project.width, project.height);
-        ui.label("Speed");
+        let l = ui.label("Text speed");
         let extent = match self.titles.measured.of(plan, (w, h)) {
             Ok(Some(e)) => e,
             Ok(None) => {
@@ -180,23 +172,35 @@ impl SpliceApp {
         };
         let travel = plan.travel(extent, w, h);
         let rate = project.frame_rate;
-        let mut says = format!("{} pixels a frame", (travel.speed * 100.0).round() / 100.0);
-        if plan.toward == Toward::Up {
-            let line = f64::from(h) * plan.title.style.size / 100.0 * plan.title.look.line_spacing / 100.0;
-            let lines = travel.speed * rate.as_f64() / line.max(1.0);
-            says += &format!(", {lines:.1} lines a second");
-        }
         ui.vertical(|ui| {
-            ui.label(says);
+            const KEY: &str = "speed";
+            let saved = travel.speed;
+            let mut v = self.inspector.title.number.filter(|(k, _)| *k == KEY).map_or(saved, |(_, v)| v);
+            let field = egui::DragValue::new(&mut v).range(1.0..=9999.0).clamp_existing_to_range(false);
+            let r = ui.add(field.speed(0.1).max_decimals(2).suffix(" pixels a frame")).labelled_by(l.id);
+            let r = r.on_hover_text(
+                "Whole numbers move evenly. The clip is made as long as the speed takes; no other clip is moved.",
+            );
+            if r.changed() {
+                self.inspector.title.number = Some((KEY, v));
+            }
+            if (r.drag_stopped() || r.lost_focus() || (r.changed() && !r.dragged() && !r.has_focus()))
+                && let Some((_, v)) = self.inspector.title.number.take_if(|(k, _)| *k == KEY)
+                && (v - saved).abs() > 0.005
+            {
+                let frames = plan.length_at(v.round() as i64, extent, w, h);
+                self.pending.push(Command::TitleLength(clip.id.clone(), frames));
+            }
+            if plan.toward == Toward::Up {
+                let line = f64::from(h) * plan.title.style.size / 100.0 * plan.title.look.line_spacing / 100.0;
+                ui.label(format!("{:.1} lines a second", travel.speed * rate.as_f64() / line.max(1.0)));
+            }
             if travel.speed > 0.0 && !travel.is_whole() {
                 let why = "Not a whole number of pixels: slow text can look uneven. These lengths are even:";
                 ui.label(RichText::new(why).small().color(theme::MUTED));
             }
             for whole in plan.whole_lengths(extent, w, h) {
-                // (Without the hours a title does not have.)
-                let long = splice_model::timecode::format(whole.frames, rate, project.uses_drop_frame());
-                let long = long.strip_prefix("00:").unwrap_or(&long);
-                let set = format!("{long} at {} px a frame", whole.speed);
+                let set = format!("{} at {} px a frame", self.title_time(whole.frames), whole.speed);
                 let hint = "Make the clip this long. Every step is then a whole number of pixels.";
                 if ui.button(set).on_hover_text(hint).clicked() {
                     self.pending.push(Command::TitleLength(clip.id.clone(), whole.frames));
@@ -206,39 +210,30 @@ impl SpliceApp {
         ui.end_row();
     }
 
-    /// Makes title `id` `frames` long (its end is trimmed).
+    /// `frames` as a length on the sequence's clock, without the hours a title does not have.
+    fn title_time(&self, frames: i64) -> String {
+        let p = self.doc.project();
+        let long = splice_model::timecode::format(frames, p.frame_rate, p.uses_drop_frame());
+        long.strip_prefix("00:").unwrap_or(&long).to_owned()
+    }
+
+    /// Makes title `id` `frames` long (its end is trimmed; no other clip is moved).
     pub(crate) fn title_length(&mut self, id: &ClipId, frames: i64) -> Result<(), String> {
         let project = self.doc.project().clone();
-        let start = project.clip(id).ok_or("That clip is gone.")?.start;
+        let clip = project.clip(id).ok_or("That clip is gone.")?;
         let rate = project.frame_rate;
-        let end = rate.frames(rate.frame_ceil(start) + frames);
-        self.run(Command::Trim { id: id.clone(), edge: Edge::End, at: end, ripple: false, linked: false })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_file_of_credits_is_read_as_text_editors_and_spreadsheets_write_it() {
-        let dir = std::env::temp_dir().join(format!("splice-roll-text-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let read = |bytes: &[u8]| {
-            let path = dir.join("credits.txt");
-            std::fs::write(&path, bytes).unwrap();
-            read_text(&path)
+        let start = rate.frame_ceil(clip.start);
+        let end = rate.frames(start + frames);
+        let on = |c: &&std::sync::Arc<Clip>| {
+            c.id != *id && c.track == clip.track && c.kind != ClipKind::Audio && c.start >= clip.end() && c.start < end
         };
-        let want = "Regie\tŽofia\n\nTon\tJürgen";
-        assert_eq!(read(format!("{}\r\n", want.replace('\n', "\r\n")).as_bytes()).unwrap(), want);
-        assert_eq!(read(format!("\u{feff}{want}").as_bytes()).unwrap(), want);
-        let wide = |of: fn(u16) -> [u8; 2]| format!("\u{feff}{want}").encode_utf16().flat_map(of).collect::<Vec<u8>>();
-        assert_eq!(read(&wide(u16::to_le_bytes)).unwrap(), want);
-        assert_eq!(read(&wide(u16::to_be_bytes)).unwrap(), want);
-        assert!(read(b"\x89PNG\r\n\x1a\n\0\0\0").unwrap_err().contains("not text"));
-        assert!(read(&wide(u16::to_le_bytes)[..7]).unwrap_err().contains("not text"));
-        assert!(read(&vec![b'a'; 200_000]).unwrap_err().contains("too long"));
-        assert!(read_text(&dir.join("none.txt")).is_err());
-        let _ = std::fs::remove_dir_all(dir);
+        if let Some(next) = project.clips.iter().filter(on).map(|c| c.start).min() {
+            let (needs, room) = (self.title_time(frames), self.title_time(rate.frame_floor(next) - start));
+            return Err(format!(
+                "There is no room: the title would be {needs} long, and the next clip on its track begins after {room}. \
+                 Move that clip, or put the title on a track of its own."
+            ));
+        }
+        self.run(Command::Trim { id: id.clone(), edge: Edge::End, at: end, ripple: false, linked: false })
     }
 }

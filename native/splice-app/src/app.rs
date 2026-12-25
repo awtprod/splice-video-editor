@@ -1,7 +1,7 @@
 //! The application: docked panels, menus, the frame loop, playback of the program, probing
 //! results, status messages and the keyboard.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,6 +15,7 @@ use splice_model::{ClipId, FrameRate, MediaId, Time};
 use crate::commands::Command;
 use crate::dialogs::Dialog;
 use crate::document::{Document, RecoveryEntry};
+use crate::input_colour::Reading;
 use crate::keymap::{Action, Keymap};
 use crate::monitor::{GpuContext, MonitorView, color_override};
 use crate::panels::{BinsView, InspectorState};
@@ -299,7 +300,10 @@ pub struct SpliceApp {
     pub prober: Prober,
     /// What probing found, by media item.
     pub probed: HashMap<MediaId, ProbeInfo>,
+    /// The bins' thumbnails as last shown.
     pub thumbs: HashMap<MediaId, egui::TextureHandle>,
+    /// Items just relinked, and to what: their file's colour is to be looked up.
+    pub(crate) relinks: HashSet<(MediaId, PathBuf)>,
     pub selection: BTreeSet<ClipId>,
     pub timeline: TimelineView,
     pub last_grab: Option<ClipId>,
@@ -381,6 +385,8 @@ pub struct SpliceApp {
     /// The title and action safe areas show on the program monitor.
     pub safe_areas: bool,
     pub titles: crate::title_drag::TitlesView,
+    /// Whether a text field had the keyboard when the last frame ended.
+    was_typing: bool,
     /// Where the source picture was drawn last frame.
     pub source_rect: Option<egui::Rect>,
     /// Saves, autosaves and folder listings running off the interface thread.
@@ -480,6 +486,7 @@ impl SpliceApp {
             gpu,
             prober: Prober::new(2),
             probed: HashMap::new(),
+            relinks: HashSet::new(),
             thumbs: HashMap::new(),
             selection: BTreeSet::new(),
             timeline: TimelineView::default(),
@@ -540,6 +547,7 @@ impl SpliceApp {
             captions: Default::default(),
             safe_areas: false,
             titles: Default::default(),
+            was_typing: false,
             source_rect: None,
             background: Default::default(),
             generation: 0,
@@ -732,6 +740,7 @@ impl SpliceApp {
         self.bins = BinsView::default();
         self.probed.clear();
         self.thumbs.clear();
+        self.relinks.clear();
         self.program.rendered = None;
         let media: Vec<(MediaId, PathBuf)> = self
             .doc
@@ -1066,13 +1075,15 @@ impl SpliceApp {
     }
 
     /// Brings per-frame state in line with the project: the source monitor shows its item's
-    /// stored In and Out (they change with marking, undo and redo).
+    /// stored In and Out (they change with marking, undo and redo) and reads it as the program does.
     pub fn frame_sync(&mut self) {
         let Some(id) = self.source.media.clone() else { return };
         let marks = self.doc.project().media_by_id(&id).and_then(|m| m.source_marks.clone()).unwrap_or_default();
         let shift = self.source.shift;
         self.source.mark_in = marks.mark_in.map(|t| t + shift);
         self.source.mark_out = marks.mark_out.map(|t| t + shift);
+        let p = self.doc.project();
+        self.source.set_reading(p.media_by_id(&id).map(|m| Reading::of(p, m)).unwrap_or_default());
     }
 
     /// Where a media item plays from (originals before proxies; relative paths against the
@@ -1282,6 +1293,7 @@ impl SpliceApp {
                 Ok(info) => {
                     let id = match r.media {
                         Some(id) => {
+                            self.relinked(&id, &r.path, Some(&info));
                             if let Some(colour) = info.colour
                                 && self.doc.apply_colour_rule(&id, colour)
                             {
@@ -1297,7 +1309,12 @@ impl SpliceApp {
                     };
                     self.probed.insert(id, info);
                 }
-                Err(e) => failures.push(format!("{}: {e}", r.path.display())),
+                Err(e) => {
+                    if let Some(id) = &r.media {
+                        self.relinked(id, &r.path, None);
+                    }
+                    failures.push(format!("{}: {e}", r.path.display()));
+                }
             }
         }
         if !new_items.is_empty() {
@@ -1403,6 +1420,7 @@ impl SpliceApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
         }
+        self.was_typing = ctx.egui_wants_keyboard_input();
         phases.mark("end of frame");
         let total = started.elapsed().as_secs_f64() * 1e3;
         self.frame_stats.ui_ms.push(total);
@@ -1505,6 +1523,7 @@ impl SpliceApp {
             return;
         }
         let typing = ctx.egui_wants_keyboard_input();
+        let left = self.was_typing && !typing;
         // (With what a paste event says of the clipboard, which is then read already, as it is
         // for the other keys that paste clips.)
         let presses: Vec<(_, Option<Option<u64>>)> = ctx.input(|i| {
@@ -1522,6 +1541,10 @@ impl SpliceApp {
                 .collect()
         });
         for ((key, physical, mods), read) in presses {
+            // Escape in a field only leaves it: what was typed is still to be taken from it.
+            if left && key == egui::Key::Escape {
+                continue;
+            }
             // Keys of a mode (multicam angles, trim mode) come first.
             if !typing && let Some(c) = self.mode_key(key, mods) {
                 self.pending.push(c);
@@ -1839,6 +1862,7 @@ pub fn media_item(id: &MediaId, info: &ProbeInfo, bin: Option<String>) -> Media 
     }
     m.fps = info.fps();
     m.bin = bin;
+    m.input_color = crate::input_colour::detected(info);
     if let Some((format, defaults)) = &info.raw {
         // A camera original: the engine develops it (`splice-raw`), with these as the clip's
         // RAW settings until changed.

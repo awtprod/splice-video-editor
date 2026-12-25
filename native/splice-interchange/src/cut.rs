@@ -219,6 +219,11 @@ fn limited(ints: &mut Vec<&'static str>, key: &'static str, value: &Value, defau
 }
 
 impl Event {
+    /// The text whose first line is a title's name: its own, or a roll's one short name.
+    pub(crate) fn titled(&self) -> &str {
+        if title_moves(&self.title_style) { &self.name } else { &self.text }
+    }
+
     /// A numeric field as the reference's JSON writes it: an integer where its value is a
     /// Python `int` (see [`Event::int_valued`]), else a float.
     pub fn number_json(&self, key: &str, value: f64) -> Value {
@@ -595,6 +600,12 @@ pub fn build_cut(project: &Value, settings: &CutOptions<'_>) -> Result<Cut> {
             .map(|(_, label)| label)
             .collect();
             let name = event.name.clone();
+            if event.kind == "video"
+                && let Some(input) = splice_model::input_color::not_carried(item, lookup)
+            {
+                cut.report
+                    .note(format!("{name}: the {input} of its source is not carried; set it where you open this."));
+            }
             cut.events.push(event);
             if !fields.is_empty() {
                 cut.report.note(format!("{name}: editorial metadata omitted: {}.", fields.join(", ")));
@@ -970,7 +981,8 @@ fn event_of(
         raw_media_id.as_ref().and_then(|id| source_ids.get(id).copied())
     };
     let name = if kind.as_deref() == Some("title") {
-        py::clean(get(clip, "title"), 240)
+        let rolls = splice_model::edit::titles::roll_name(&py::clean(get(clip, "title"), 4000), clip.get("titleStyle"));
+        rolls.unwrap_or_else(|| py::clean(get(clip, "title"), 240))
     } else if let Some(n) = sub_name.clone() {
         n
     } else if let Some(i) = source_index {
@@ -1664,9 +1676,13 @@ fn separate_overlaps(cut: &mut Cut) {
 /// The most characters of a title with this style that are read: the reference's, or a credit
 /// roll's.
 pub(crate) fn title_text_limit(style: &Value) -> usize {
-    use splice_model::edit::titles::{MOTIONS, ROLL_TEXT_LIMIT, StyleOf};
-    let moves = style.as_object().is_some_and(|s| StyleOf::map(s).choice("motion") != MOTIONS[0]);
-    if moves { ROLL_TEXT_LIMIT } else { 2000 }
+    if title_moves(style) { splice_model::edit::titles::ROLL_TEXT_LIMIT } else { 2000 }
+}
+
+/// Whether a title with this style rolls or crawls.
+pub(crate) fn title_moves(style: &Value) -> bool {
+    use splice_model::edit::titles::{MOTIONS, StyleOf};
+    style.as_object().is_some_and(|s| StyleOf::map(s).choice("motion") != MOTIONS[0])
 }
 
 #[cfg(test)]
