@@ -2,8 +2,9 @@
 //! the reference lays them out (`effects-ui.js`), and their handles on the program monitor.
 //!
 //! - **Panel** (top to bottom, the reference's order): bypass and reset; crop; masks; chroma key;
-//!   blend mode; stabilisation. Adjustment clips have crop and masks only (in frame
-//!   coordinates: a window on their grade). Every change is one edit (undo, save); a slider or a
+//!   blend mode; blur, sharpening and grain ([`crate::finish_ui`]); stabilisation. Adjustment
+//!   clips have crop and masks (in frame coordinates: a window on what they do), blur, sharpening
+//!   and grain only. Every change is one edit (undo, save); a slider or a
 //!   handle being dragged shows on the monitor and becomes one edit when it is let go.
 //! - **Keyframes**: crop and mask values have the inspector's keyframe buttons (`mask.N.*`
 //!   names the N-th mask, as the reference numbers them). A dragged handle or slider of an
@@ -154,17 +155,20 @@ const FEATHER_GAP: f64 = 0.02;
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct ClipFx {
     pub effects: Option<Effects>,
+    /// Blur, sharpening and grain ([`crate::finish_ui`]).
+    pub finish: Option<splice_model::finish::Finish>,
     pub keyframes: Option<Keyframes>,
 }
 
 impl ClipFx {
     pub fn of(c: &Clip) -> ClipFx {
-        ClipFx { effects: c.effects.clone(), keyframes: c.keyframes.clone() }
+        ClipFx { effects: c.effects.clone(), finish: c.finish.clone(), keyframes: c.keyframes.clone() }
     }
 
     /// Puts these effects and keyframes on `c` (empty effects are no effects).
     pub fn apply(&self, c: &mut Clip) {
         c.effects = self.effects.clone().filter(|e| *e != Effects::default());
+        c.finish = self.finish.clone().filter(|f| *f != Default::default());
         c.keyframes = self.keyframes.clone().filter(|k| !k.is_empty());
     }
 
@@ -628,8 +632,10 @@ pub fn remove_mask(fx: &mut ClipFx, n: usize) {
 /// the ramp's `speed` keys and the other properties' stay (`effects-ui.js` "Reset effects").
 pub fn reset_effects(fx: &mut ClipFx) {
     fx.effects = None;
+    fx.finish = None;
     if let Some(k) = fx.keyframes.as_mut() {
-        k.retain(|name, _| !(name.starts_with("crop.") || name.starts_with("mask.")));
+        let own = ["crop.", "mask.", splice_model::finish::PREFIX];
+        k.retain(|name, _| !own.iter().any(|p| name.starts_with(p)));
     }
 }
 
@@ -864,15 +870,16 @@ impl SpliceApp {
                     self.key_ui(ui, &clip, &fx);
                 }
                 self.blend_ui(ui, &clip, &fx);
-                if !title {
-                    self.stabilise_ui(ui, &clip, &fx);
-                }
+            }
+            self.finish_ui(ui, &clip, &fx);
+            if !adjustment && !title {
+                self.stabilise_ui(ui, &clip, &fx);
             }
         });
     }
 
     /// A keyframeable value's row: slider (dragging previews), keyframe buttons.
-    fn fx_value_row(
+    pub(crate) fn fx_value_row(
         &mut self,
         ui: &mut Ui,
         clip: &Clip,
@@ -1722,6 +1729,7 @@ impl SpliceApp {
             }
             c.color = None;
             c.effects = None;
+            crate::finish_ui::unfinished(&mut c);
             c.opacity = None;
             if let Some(k) = c.keyframes.as_mut() {
                 k.retain(|name, _| matches!(name.as_str(), "scale" | "x" | "y" | "rotation" | "speed"));

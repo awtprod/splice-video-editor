@@ -236,6 +236,10 @@ impl SpliceApp {
                 made.issues
             ),
         );
+        // (What comes to light stays above the count.)
+        if lines.get(1).is_some_and(|l| l.starts_with("WARNING")) {
+            lines.swap(0, 1);
+        }
         self.dialog = Some(Dialog::Notes("Export report".into(), lines));
         self.notify(format!("Exported the timeline to {}.", made.settings.folder.display()));
         Ok(plan)
@@ -606,6 +610,9 @@ fn resolve_report(ui: &mut Ui, r: &Result<Json, String>, saved: bool) {
                     ))
                     .strong(),
                 );
+            }
+            if let Some(warning) = v.get("warning").and_then(Json::as_str) {
+                ui.colored_label(theme::WARN, RichText::new(theme::shown(warning)).strong());
             }
             let lines = v.get("lines").and_then(Json::as_array).cloned().unwrap_or_default();
             // `splice_nleprojects::resolve::writer`: "written" (exactly), "not written", and the others.

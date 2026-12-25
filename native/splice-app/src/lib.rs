@@ -27,6 +27,7 @@ pub mod encoders;
 pub mod engine;
 pub mod export;
 pub mod export_ui;
+pub mod finish_ui;
 pub mod flows;
 pub mod grade;
 pub mod guard;

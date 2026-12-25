@@ -272,7 +272,9 @@ pub fn report_text(cut: &Cut, formats: &[&str], files: &[(String, Content)], wri
         }
         seen
     };
-    let mut lines = vec![
+    // What comes to light stands above everything else.
+    let mut lines: Vec<String> = report.warning().into_iter().flat_map(|w| [w, String::new()]).collect();
+    lines.extend([
         format!("Splice timeline turnover report: {}", cut.name),
         format!("Written {written} UTC"),
         format!(
@@ -287,7 +289,7 @@ pub fn report_text(cut: &Cut, formats: &[&str], files: &[(String, Content)], wri
         format!("Clips {}, sources {}, markers {}", cut.events.len(), sources.len(), cut.markers.len()),
         String::new(),
         "Files:".into(),
-    ];
+    ]);
     lines.extend(files.iter().map(|(name, _)| format!("  {name}")));
     lines.push(String::new());
     lines.push("Media the timeline files reference:".into());

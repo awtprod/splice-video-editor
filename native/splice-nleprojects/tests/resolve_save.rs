@@ -742,3 +742,26 @@ fn secondary_corrections_are_named_as_not_written() {
     assert!(line(&report, start).is_some(), "{report}");
     assert_eq!(line(&report, colours), line(&plain, colours), "the primary's words are as they were");
 }
+
+/// Blur, sharpening and grain are named; a part Splice hides lies open in Resolve, which is a
+/// warning of its own.
+#[test]
+fn a_hidden_part_that_resolve_shows_is_a_warning() {
+    let Some(fx) = fixture("finish", false) else { return };
+    let save = |name: &str, extra: Json| {
+        let mut project = fx.project();
+        let clip = project["clips"].as_array_mut().unwrap().iter_mut().find(|c| c["type"] == "video").unwrap();
+        clip.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        fx.save(&fx.payload(&project, name, false), Hooks::default()).unwrap()
+    };
+    let start = "Blur, sharpening and grain";
+    let blurred = save("Blurred", json!({"finish": {"blur": {"amount": 2}}}));
+    assert!(line(&blurred, start).is_some() && blurred.get("warning").is_none(), "{blurred}");
+    let face = json!([{"id": 1, "name": "Face", "correction": {"mosaic": 8}}]);
+    let hidden = save("Hidden", json!({"color": {"secondaries": face}}));
+    let warning = hidden["warning"].as_str().unwrap_or_else(|| panic!("{hidden}"));
+    assert!(warning.starts_with("WARNING: hidden parts of the picture will be visible"), "{warning}");
+    assert!(line(&hidden, start).is_none());
+    let off = save("Off", json!({"color": {"secondaries": face}, "enabled": false}));
+    assert!(off.get("warning").is_none(), "{off}");
+}

@@ -714,12 +714,14 @@ impl SpliceApp {
             Command::MatchFrameOf(id) => self.match_frame(Some(id))?,
             Command::SetColour(id, colour) => {
                 let colour = colour.map(|c| *c);
+                let before = self.doc.project().clone();
                 self.edit(|p, c, _| {
                     crate::grade::edit_clip(p, &id, c, |clip| {
                         clip.color = crate::grade::tidy(colour);
                         splice_model::secondary::prune(clip);
                     })
                 })?;
+                self.note_uncovered(&before);
             }
             Command::SetGrade(id, g) => {
                 self.edit(|p, c, _| crate::grade::edit_clip(p, &id, c, |clip| crate::grade::paste_grade(clip, &g)))?;
@@ -757,6 +759,7 @@ impl SpliceApp {
                 })?;
                 // (Another correction may have the number of the one in hand.)
                 self.secondaries.let_go();
+                self.note_uncovered(&p0);
             }
             Command::LoadLut(id, path) => {
                 let lut = crate::grade::shared(crate::grade::read_cube(&path)?);

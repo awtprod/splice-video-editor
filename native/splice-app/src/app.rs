@@ -371,6 +371,8 @@ pub struct SpliceApp {
     pub colour: crate::colour::ColourPage,
     pub effects: crate::effects::EffectsPanel,
     pub secondaries: crate::secondaries::SecondariesPanel,
+    /// The clips whose thumbnails are covered.
+    pub hidden: crate::finish_ui::Hidden,
     /// The selected transition.
     pub joins: crate::transitions::State,
     /// The tracks' volume and pan curves on the timeline.
@@ -539,6 +541,7 @@ impl SpliceApp {
             colour: Default::default(),
             effects: Default::default(),
             secondaries: Default::default(),
+            hidden: Default::default(),
             joins: Default::default(),
             automation: Default::default(),
             sound_fx: Default::default(),

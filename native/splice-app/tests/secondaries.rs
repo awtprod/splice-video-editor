@@ -342,6 +342,7 @@ fn the_eyedropper_sees_what_the_ranges_are_compared_with() {
             "masks": [{"shape": "rectangle", "x": 62.5, "y": 50, "width": 25, "height": 100, "opacity": 30}]
         }))
         .unwrap(),
+        finish: None,
         keyframes: None,
     };
     h.state_mut().run(Command::SetFx(clip.clone(), Box::new(fx))).unwrap();

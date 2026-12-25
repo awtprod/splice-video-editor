@@ -800,6 +800,10 @@ fn make_event(
     if let Some(note) = clip.get("color").and_then(splice_model::secondary::not_carried) {
         report.note(format!("{label}: {note}"));
     }
+    // (An AAF holds sound, and a rendered movie as its picture: nothing hidden shows in it.)
+    if let Some(note) = splice_model::finish::not_carried(&Json::Object(clip.clone())) {
+        report.note(format!("{label}: {note}"));
+    }
     if grade.get("bypass").is_some_and(truthy) {
         report.note(format!(
             "{label}: its grade is bypassed in Splice; receiving apps get the ungraded clip and none of its grade."
