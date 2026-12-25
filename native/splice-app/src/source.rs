@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use splice_media::{ColorInfo, ColorOverride};
+use splice_media::ColorInfo;
 use splice_model::{FrameRate, MediaId, Time};
 use splice_render::colour::{ColourChain, LayerColour};
 use splice_render::{Affine, Compositor, Layer};
@@ -30,7 +30,6 @@ pub struct SourceMonitor {
     pub media: Option<MediaId>,
     pub file: Option<PathBuf>,
     pub name: String,
-    pub color: ColorOverride,
     /// How the item is read: its input colour or LUT, as the program reads it.
     reading: Reading,
     /// The reading's LUT, ready to draw with.
@@ -86,7 +85,6 @@ impl SourceMonitor {
             media: None,
             file: None,
             name: String::new(),
-            color: ColorOverride::default(),
             reading: Reading::default(),
             lut: None,
             raw_signal: false,
@@ -159,7 +157,6 @@ impl SourceMonitor {
         video: bool,
         duration: Time,
         frame_rate: Option<FrameRate>,
-        color: ColorOverride,
         at: Time,
     ) {
         if self.media.as_ref() != Some(&media) {
@@ -176,7 +173,6 @@ impl SourceMonitor {
         if let Some(r) = frame_rate {
             self.frame_rate = r;
         }
-        self.color = color;
         self.shown = None;
         self.current = None;
         self.audio_failed = false;
@@ -204,7 +200,7 @@ impl SourceMonitor {
             return None;
         }
         let f = self.file.clone().filter(|_| self.video)?;
-        match self.streams.get(&f, self.color) {
+        match self.streams.get(&f) {
             StreamState::Ready(s) => Some(s),
             _ => None,
         }
@@ -315,7 +311,7 @@ impl SourceMonitor {
             self.play_sound(&file);
             return self.rate != 0.0;
         }
-        let stream = match self.streams.get(&file, self.color) {
+        let stream = match self.streams.get(&file) {
             StreamState::Opening => return true,
             StreamState::Failed(e) => {
                 self.status = e.to_string();

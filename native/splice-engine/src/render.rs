@@ -1628,7 +1628,7 @@ impl Engine {
             report.sources.push((layer.clip.to_string(), path.display().to_string(), n));
             // The media item's reading of what the stream leaves untagged. Decoding does not
             // depend on it, so decoders and decoded frames are shared per file; uploaded frames
-            // carry the colour they are converted with and are kept per interpretation, so two
+            // carry the colour they are converted with and are kept for each, so two
             // media items reading one file differently never share one.
             let interpretation = color_interpretation(m);
             // The reference reads 240M and FCC as BT.601 only on its grade path (any colour
@@ -1639,20 +1639,24 @@ impl Engine {
                 |c: &crate::colour::ColourPlan| self.program.is_some() && c.bypassed() && c.input.is_none();
             let graded = layer.colour.as_ref().is_some_and(|c| !hdr_bypass(c)) || m.color_matrix.is_some();
             let forced = if graded { forced_interpretation(m) } else { ColorOverride::default() };
+            let color = read_as(frame.color, &interpretation, &forced);
             // The item's input colour, over everything the file says.
-            let mut color = frame.color;
-            if !forced.is_empty() {
-                color = color.with_override(&forced);
-            }
-            let color = apply_interpretation(color, &interpretation);
             let input = layer.input.as_ref().map(|i| input_reading(i, &frame.color, &color)).unwrap_or_default();
-            let id =
-                SourceId::with_color(SourceId::with_color(SourceId::with_color(id, &interpretation), &forced), &input);
+            let color = color.with_override(&input);
+            // (What is guessed is the same for all of a file's frames.)
+            let g = color.guessed;
+            let known = ColorOverride {
+                matrix: (!g.matrix).then_some(color.matrix),
+                range: (!g.range).then_some(color.range),
+                primaries: (!g.primaries).then_some(color.primaries),
+                transfer: (!g.transfer).then_some(color.transfer),
+            };
+            let id = SourceId::with_color(id, &known);
             if let Some(g) = self.gpu_frames.get((id, n)) {
                 return Ok(Some(Picture::source(g, n, &path)));
             }
             let mut frame = frame;
-            frame.color = color.with_override(&input);
+            frame.color = color;
             let t2 = Instant::now();
             let g = Arc::new(self.uploader.upload(gpu, &frame)?);
             report.timings.upload_ms += t2.elapsed().as_secs_f64() * 1e3;
@@ -2238,6 +2242,12 @@ pub fn forced_interpretation(media: &splice_model::schema::Media) -> ColorOverri
         _ => None,
     };
     ColorOverride { matrix, ..Default::default() }
+}
+
+/// A frame's colour (`tagged`: as its stream has it) as its media item reads it, before an input
+/// colour: the monitors, thumbnails and exports all go by this.
+pub fn read_as(tagged: ColorInfo, interpretation: &ColorOverride, forced: &ColorOverride) -> ColorInfo {
+    apply_interpretation(if forced.is_empty() { tagged } else { tagged.with_override(forced) }, interpretation)
 }
 
 /// Applies an interpretation to the values the stream did not tag (a tag wins, as in the

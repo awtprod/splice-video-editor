@@ -17,7 +17,7 @@ use crate::dialogs::Dialog;
 use crate::document::{Document, RecoveryEntry};
 use crate::input_colour::Reading;
 use crate::keymap::{Action, Keymap};
-use crate::monitor::{GpuContext, MonitorView, color_override};
+use crate::monitor::{GpuContext, MonitorView};
 use crate::panels::{BinsView, InspectorState};
 use crate::prefs::Prefs;
 use crate::probe::{ProbeInfo, Prober};
@@ -808,16 +808,7 @@ impl SpliceApp {
         let keep = self.source.media.as_ref() == Some(id);
         // `at` is in the item's own time; the monitor runs in its playable file's time.
         let at = at.map(|t| t + shift).unwrap_or(if keep { self.source.pos } else { shift });
-        self.source.open(
-            id.clone(),
-            file,
-            m.name.clone(),
-            video,
-            duration,
-            rate,
-            color_override(crate::monitor::media_matrix(item)),
-            at,
-        );
+        self.source.open(id.clone(), file, m.name.clone(), video, duration, rate, at);
         self.source.shift = shift;
         self.source.proxy = proxy;
         self.source.made = made;
