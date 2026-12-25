@@ -198,6 +198,34 @@ monitor and the export (`splice-render` `colour`).
   master and R/G/B curves (Fritsch–Carlson; 4,096-entry tables per channel) → hue vs saturation
   (33³ lattice) → look LUT at its intensity → clamp to 0..1. `grade.bypass` keeps only the input
   LUT. Clips without colour work are not touched (no clamp).
+- **Secondary corrections** (`color.secondaries`, `secondary`; the reference has none): up to 8, in
+  the list's order, after hue vs saturation and before the look LUT, so a look stays the last
+  word. `grade.bypass` skips them.
+  - *Selection*: the qualifier × the window, then inverted if asked; what is absent selects
+    everything. The qualifier reads the clip's working signal (Rec. 709 R'G'B' code values) as the
+    corrections above have left it. It is read per output pixel, after the layer was resampled: a
+    smaller monitor or a reduced playback quality changes a selection only as far as resampling
+    changes the colour of an edge. Saturation is `(max − min) / max`, luma Rec. 709's; a
+    pixel without colour has no hue, and a hue counts in full from a difference of 4 of 255 codes.
+    A range fades over its softness beyond each end (smoothstep); the clean-up maps the product
+    from black–white to 0–1.
+  - *Window*: a mask of the effects below, drawn by the same function, so it sits on the
+    clip's own picture (before its transform; with stabilisation, on the steadied picture). On an adjustment
+    clip it is in frame coordinates. An adjustment clip's masks limit its whole grade; a window
+    limits one correction.
+  - *Correction*: the primary's formulas and order (contrast about the pivot, saturation with the
+    hue turned in Rec. 709 Cb/Cr, exposure and white balance, wheels), mixed in by the selection.
+    No curves.
+  - *HDR programs*: where a grade is allowed (HDR and log sources), the signal is the light encoded
+    at 1/2.4 with reference white at 1.0, and nothing is clipped: below white a selection is the
+    monitor's. Anywhere else an active correction is refused as any grade is.
+  - `secondary.<id>.<field>` keyframes for the window's values and the correction's numbers. The
+    reference's form keeps them in `color.secondaryKeyframes`: it opens and keeps such a
+    project and exports it without the corrections. (Split or trimmed at its start there, a clip's
+    correction keyframes stay where they were in it: the reference does not move what it does not
+    know.)
+  - No blur of the selection: it needs a pass of its own for each correction, and the corrections
+    are part of the layer's one draw.
 - **LUTs**: 3D (2–65 points) read trilinearly, 1D files through their full curve (up to 65,536
   entries), each with its `domainMin`/`domainMax` mapped onto the table and the intensity mixed
   after the lookup, so the dry part keeps what lies outside the domain (the reference's custom
