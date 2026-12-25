@@ -1081,6 +1081,8 @@ mod tests {
                 window: None,
                 invert: false,
                 correction: crate::secondary::Correction { gains: [v; 3], ..crate::secondary::Correction::NEUTRAL },
+                mosaic: 0.0,
+                blur: 0.0,
             };
             let secondaries = Some(Arc::new(Secondaries { list: vec![one], ..Default::default() }));
             cache.bind(&gpu, &LayerColour { chain, mix: 0.0, secondaries }, 1.0).unwrap();
