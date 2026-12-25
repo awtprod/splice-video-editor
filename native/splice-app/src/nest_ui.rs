@@ -80,6 +80,7 @@ impl SpliceApp {
         });
         self.selection = self.doc.editor.selected.iter().cloned().collect();
         self.sequence_swapped();
+        self.probe_moved(&p);
         Ok(())
     }
 
@@ -99,6 +100,7 @@ impl SpliceApp {
         let child = std::mem::replace(&mut self.doc.editor, parent);
         // Ids made inside stay taken.
         self.doc.editor.ids = child.ids.clone();
+        let inside = child.project().clone();
         let changed = !ValidProject::ptr_eq(child.project(), &entered) && *child.project() != entered;
         if changed {
             let written = child.project().to_project();
@@ -113,6 +115,7 @@ impl SpliceApp {
         self.selection = selection.into_iter().filter(|id| self.doc.project().clip(id).is_some()).collect();
         self.doc.editor.selected = self.selection.iter().next().cloned();
         self.sequence_swapped();
+        self.probe_moved(&inside);
         Ok(true)
     }
 

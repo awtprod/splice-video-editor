@@ -554,7 +554,14 @@ fn an_items_input_reaches_its_copies_in_nests() {
     deep["clips"] =
         json!([{"id": "v", "mediaId": "other-id", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 0}]);
     let mut inner = base();
+    let mut parts = [sub.clone(), sub.clone()];
+    for (part, key) in parts.iter_mut().zip(["subclipIn", "subclipOut"]) {
+        part["id"] = json!(key);
+        part["name"] = json!(key);
+        part[key] = json!(3);
+    }
     inner["media"].as_array_mut().unwrap().extend([sub.clone(), other.clone(), nest("n2", deep)]);
+    inner["media"].as_array_mut().unwrap().extend(parts);
     let mut v = base();
     v["media"].as_array_mut().unwrap().extend([sub, other, nest("n", inner)]);
     let mut ed = Editor::new(open(&v));
@@ -573,15 +580,108 @@ fn an_items_input_reaches_its_copies_in_nests() {
         out
     };
     let set = [(MediaId::from("m"), MediaInput::Color(InputColor::new("sony-slog3")))];
+    // A subclip's own input reaches its copy, not other parts of the file.
+    let part = [(MediaId::from("sub"), MediaInput::Color(InputColor::new("sony-slog3")))];
+    assert!(ed.apply(|p, c, _| set_media_inputs(p, &part, c)).unwrap());
+    let with: Vec<String> = inputs(ed.project()).into_iter().filter(|i| i.1.is_some()).map(|i| i.0).collect();
+    assert_eq!(with, ["Sub", "n/Sub"]);
+    assert!(ed.undo());
     assert!(ed.apply(|p, c, _| set_media_inputs(p, &set, c)).unwrap());
     reopens(ed.project());
     let slog = Some("sony-slog3".to_string());
     let want = |name: &str| if name.ends_with('M') { slog.clone() } else { None };
     let now = inputs(ed.project());
-    assert_eq!(now.len(), 7, "{now:?}");
+    assert_eq!(now.len(), 9, "{now:?}");
     assert!(now.iter().all(|(name, input)| *input == want(name)), "{now:?}");
     assert!(ed.undo());
     assert_eq!(*ed.project(), before, "one step");
+}
+
+/// A relinked item asks its new file what colour it names, in the project itself: the answer goes
+/// into the states that asked and no other, however often the item is relinked meanwhile, inside
+/// nests, and after the project was closed; a colour chosen meanwhile stays.
+#[test]
+fn only_the_states_that_asked_get_the_new_files_colour() {
+    use splice_model::edit::project_ops::{MediaInput, set_media_inputs};
+    use splice_model::input_color::{InputColor, asks};
+    let word = |s: &str| InputColor { detected: true, ..InputColor::new(s) };
+    let id = || MediaId::from("m");
+    let relink = |ed: &mut Editor, to: &str| {
+        let patch = MediaPatch { src: Some(to.into()), ..Default::default() };
+        assert!(ed.apply(|p, c, _| po::update_media(p, &[id()], &patch, c)).unwrap());
+    };
+    let set =
+        |ed: &mut Editor, i: MediaInput| ed.apply(|p, c, _| set_media_inputs(p, &[(id(), i.clone())], c)).unwrap();
+    fn says(m: &Media) -> &str {
+        let c = m.input_color.as_ref().map(|c| c.space.as_str());
+        if asks(m) { "?" } else { c.unwrap_or("-") }
+    }
+    let now = |ed: &Editor| says(&ed.project().media[0]).to_string();
+    let answer =
+        |ed: &mut Editor, src: &str, c: Option<&str>| ed.file_colour(&|m: &Media| m.src == src, c.map(word).as_ref());
+    let mut ed = Editor::new(open(&base()));
+    let first = ed.project().clone();
+    // An item that never had a file's word does not ask for one.
+    relink(&mut ed, "n.mov");
+    assert!(!answer(&mut ed, "n.mov", Some("pq")) && now(&ed) == "-");
+    ed.undo();
+    set(&mut ed, MediaInput::Color(word("hlg")));
+    // Two relinks before either file is read, the first one's answer last.
+    relink(&mut ed, "a.mov");
+    relink(&mut ed, "b.mov");
+    assert_eq!(now(&ed), "?");
+    assert!(answer(&mut ed, "b.mov", Some("sony-slog3")) && now(&ed) == "sony-slog3");
+    assert!(answer(&mut ed, "a.mov", Some("arri-logc4")) && now(&ed) == "sony-slog3");
+    assert!(!answer(&mut ed, "b.mov", Some("pq")), "asked once");
+    reopens(ed.project());
+    relink(&mut ed, "m.mov");
+    assert!(answer(&mut ed, "m.mov", Some("panasonic-vlog")));
+    for want in ["sony-slog3", "arri-logc4", "hlg", "-"] {
+        assert!(ed.undo());
+        assert_eq!(now(&ed), want);
+    }
+    assert_eq!(*ed.project(), first, "as it was opened");
+    // A file that names nothing has answered too; so has one with a colour of a newer version.
+    while ed.redo() {}
+    for nothing in [None, Some("sony-slog9")] {
+        relink(&mut ed, "c.mov");
+        assert!(answer(&mut ed, "c.mov", nothing) && now(&ed) == "-");
+        ed.undo();
+    }
+    // A choice ends the question; asking again is no edit.
+    relink(&mut ed, "d.mov");
+    assert!(!set(&mut ed, MediaInput::Ask));
+    set(&mut ed, MediaInput::Color(InputColor::new("canon-clog3")));
+    let chosen = ed.project().clone();
+    assert!(!asks(&chosen.media[0]));
+    assert!(answer(&mut ed, "d.mov", Some("pq")), "the step before it had asked");
+    assert_eq!(*ed.project(), chosen);
+    ed.undo();
+    assert_eq!(now(&ed), "pq");
+    // Closed before the answer, in a nest too; a file edited by hand does not get two inputs.
+    relink(&mut ed, "e.mov");
+    let mut v: Value = serde_json::from_str(&save_native(ed.project())).unwrap();
+    assert_eq!(v["media"][0]["inputColorAsk"], true);
+    let inner = v.clone();
+    let mut nest = v["media"][0].clone();
+    nest.as_object_mut().unwrap().remove("inputColorAsk");
+    for (key, to) in [("id", json!("n")), ("src", json!("")), ("nestedProject", inner)] {
+        nest[key] = to;
+    }
+    let mut both = v["media"][0].clone();
+    both["id"] = json!("both");
+    both["inputLut"] = json!(lut(2));
+    let mut silent = v["media"][0].clone();
+    silent["id"] = json!("silent");
+    silent.as_object_mut().unwrap().remove("inputColorAsk");
+    v["media"].as_array_mut().unwrap().extend([nest, both, silent]);
+    let mut ed = Editor::new(ValidProject::check(open_native(&v.to_string()).unwrap()).unwrap());
+    assert!(answer(&mut ed, "e.mov", Some("pq")));
+    let p = ed.project();
+    assert_eq!((now(&ed), says(&p.media[1].nested_project.as_ref().unwrap().media[0])), ("pq".into(), "pq"));
+    assert!(p.media[2].input_color.is_none() && p.media[2].input_lut.is_some());
+    assert_eq!(says(&p.media[3]), "-", "the same file, but this item did not ask");
+    reopens(p);
 }
 
 const ITEMS: usize = 10;
@@ -648,6 +748,14 @@ fn a_projects_equal_luts_are_one_after_opening() {
         assert_eq!(kinds.len(), 2, "one of each");
         assert_eq!((p.media[1].input_lut.as_ref().unwrap().size, luts[0].size), (2, 3));
     }
+    // The same samples under another title or over another domain are another LUT.
+    let mut two = many(&json!({"inputLut": b}), &json!({}));
+    two["media"][1]["inputLut"]["title"] = json!("Show");
+    two["media"][2]["inputLut"]["domainMax"] = json!([2, 2, 2]);
+    let luts = held(open(&two).project());
+    assert!(!Arc::ptr_eq(&luts[0], &luts[1]) && !Arc::ptr_eq(&luts[0], &luts[2]) && Arc::ptr_eq(&luts[0], &luts[3]));
+    assert_eq!((luts[1].extra["title"].as_str(), luts[2].domain_max), (Some("Show"), Some([2.0; 3])));
+    assert_eq!((luts[0].extra.get("title"), luts[0].domain_max), (None, None));
     // One bad copy among good ones is refused, in an item, a clip and a nest.
     let mut bad = a.clone();
     bad["data"][5] = json!(9.0);

@@ -35,7 +35,7 @@ pub struct Sampled {
     samples: Vec<[u16; 3]>,
     family: Family,
     depth: u8,
-    color: ColorInfo,
+    pub(crate) color: ColorInfo,
 }
 
 /// What a probe found.

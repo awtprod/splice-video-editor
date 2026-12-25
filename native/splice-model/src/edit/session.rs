@@ -11,8 +11,9 @@ use super::Ids;
 use super::ops::{Ctx, Outcome};
 use super::project_ops::takes_input;
 use crate::error::Result;
-use crate::ids::{ClipId, MediaId};
-use crate::input_color::{InputColor, space_name};
+use crate::ids::ClipId;
+use crate::input_color::{InputColor, asks, set_ask, space_name};
+use crate::schema::{Media, Project};
 use crate::time::Time;
 use crate::valid::ValidProject;
 
@@ -35,6 +36,27 @@ pub struct Editor {
     pub ids: Ids,
     /// While set (the engine stopped), every edit, undo and redo is refused with this message.
     pub edit_block: Option<String>,
+}
+
+fn asked(p: &Project, plays: &dyn Fn(&Media) -> bool) -> bool {
+    p.media.iter().any(|m| asks(m) && plays(m) || m.nested_project.as_deref().is_some_and(|n| asked(n, plays)))
+}
+
+fn answer(p: &mut Project, plays: &dyn Fn(&Media) -> bool, color: Option<&InputColor>) {
+    for item in &mut p.media {
+        if asks(item) && plays(item) {
+            let m = Arc::make_mut(item);
+            set_ask(m, false);
+            if takes_input(m) && m.input_color.is_none() && m.input_lut.is_none() {
+                m.input_color = color.cloned();
+            }
+        }
+        if item.nested_project.as_deref().is_some_and(|n| asked(n, plays))
+            && let Some(n) = Arc::make_mut(item).nested_project.as_deref_mut()
+        {
+            answer(n, plays, color);
+        }
+    }
 }
 
 impl Editor {
@@ -107,25 +129,21 @@ impl Editor {
         self.project = project;
         self.clamp_time();
     }
-    /// Puts the input colour the file `src` names into every state (undone and redone ones too)
-    /// in which the picture item `id` plays it with no input of its own: a relink clears what
-    /// the old file said, and what the new one says is known only when it has been read, so it
-    /// joins the relink's step. False when no state changed.
-    pub fn file_colour(&mut self, id: &MediaId, src: &str, color: &InputColor) -> bool {
-        if space_name(&color.space).is_none() {
-            return false;
-        }
+    /// Gives every item whose file is still to be asked ([`crate::input_color::ASK`]) and is the
+    /// one that `plays` picks out what that file names (`None`: nothing), in every state, undone
+    /// and redone ones too, and in the sequences nested in them: it joins the step that asked. No
+    /// other state changes. False when nothing had asked.
+    pub fn file_colour(&mut self, plays: &dyn Fn(&Media) -> bool, color: Option<&InputColor>) -> bool {
+        // (A colour this version knows on a picture file: all that the checks ask of one.)
+        let color = color.filter(|c| space_name(&c.space).is_some());
         let mut any = false;
         for state in std::iter::once(&mut self.project).chain(&mut self.history).chain(&mut self.future) {
-            let at = state.media.iter().position(|m| {
-                m.id == *id && m.src == src && takes_input(m) && m.input_color.is_none() && m.input_lut.is_none()
-            });
-            let Some(at) = at else { continue };
-            let mut next = state.to_project();
-            // A colour this version knows on a picture file: all that the checks ask of one.
-            Arc::make_mut(&mut next.media[at]).input_color = Some(color.clone());
-            *state = ValidProject::checked_edit(next);
-            any = true;
+            if asked(state, plays) {
+                let mut next = state.to_project();
+                answer(&mut next, plays, color);
+                *state = ValidProject::checked_edit(next);
+                any = true;
+            }
         }
         any
     }
