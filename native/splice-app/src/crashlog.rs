@@ -331,8 +331,9 @@ static LAST_REPORT: Mutex<Option<PathBuf>> = Mutex::new(None);
 static WRITTEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// The thread that installed the hook: the editor's own (its uncaught panic ends the editor).
 static MAIN: OnceLock<std::thread::ThreadId> = OnceLock::new();
-/// How long the fatal panic waits for its report before the editor ends anyway.
-const FATAL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long the fatal panic waits for its report before the editor ends anyway. Naming the
+/// functions of the backtrace alone can take several seconds on a busy computer.
+const FATAL_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Writes a crash report, shareable (see [`redact`]), and notes it in the log (writer thread).
 fn write_crash(dir: &Path, c: Crash) -> std::io::Result<PathBuf> {

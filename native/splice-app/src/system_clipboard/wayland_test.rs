@@ -241,6 +241,13 @@ impl Desk {
         offer
     }
 
+    /// The same, and the editor has heard of it: it lets go of what was copied just before.
+    fn copy_heard(&mut self, kind: &str) {
+        let before = self.copy(kind);
+        self.copy(kind);
+        self.lets_go(before);
+    }
+
     /// The window gets the keyboard, at input 1.
     fn focus(&mut self) {
         let told = self.told.lock().unwrap();
@@ -309,9 +316,7 @@ fn text_is_pasted_and_copied_on_the_one_wayland_clipboard_beside_a_program_that_
     // A picture is no text.
     desk.copy("image/png");
     desk.copy("text/plain");
-    desk.copy("image/png");
-    // (The desktop's word goes round before the next read.)
-    std::thread::sleep(Duration::from_millis(100));
+    desk.copy_heard("image/png");
     assert_eq!(read(&mut t, SOON), Ok(Contents::Nothing));
     assert_eq!(desk.told.lock().unwrap().devices.len(), 1, "Weston serves only one");
 }
@@ -396,10 +401,8 @@ fn a_copy_names_the_last_key_pressed() {
     let (keyboard, last) = desk.once(|told| Some((told.keyboard, told.selection)));
     // A key at input 7: serial, time, key, pressed.
     desk.send(keyboard, 3, &[7, 0, 46, 1]);
-    // (Heard before what is copied then, and that before the copy.)
-    let heard = desk.copy(UTF8);
-    desk.copy(UTF8);
-    desk.lets_go(heard);
+    // (Heard before what is copied then.)
+    desk.copy_heard(UTF8);
     super::Backend::put(&mut t, "after a key".into());
     let serial = desk.once(|told| (told.selection != last).then_some(told.serial));
     assert_eq!((desk.paste(), serial), ("after a key".into(), 7));
@@ -416,7 +419,7 @@ fn a_program_that_does_not_read_what_it_asked_for_holds_up_nothing() {
     let (_unread, to) = std::io::pipe().unwrap();
     send(&desk.socket, source, 1, &words(UTF8), Some(to.as_raw_fd()));
     drop(to);
-    desk.copy(UTF8);
+    desk.copy_heard(UTF8);
     let answer = reading(&mut t);
     desk.pipe().write_all(b"still pasted").unwrap();
     assert_eq!(answer.recv_timeout(SOON), Ok(Contents::Text("still pasted".into())));
