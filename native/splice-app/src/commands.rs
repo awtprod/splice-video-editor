@@ -70,6 +70,16 @@ pub enum Command {
     Open(PathBuf),
     Save,
     SaveAs(PathBuf),
+    /// How much of the program picture is drawn while playing, and while paused.
+    PlaybackResolution(crate::resolution::Resolution),
+    PausedResolution(crate::resolution::Resolution),
+    /// Proxies: which one the monitors show, making them, their folder.
+    Proxies(crate::proxies::Do),
+    /// Files dropped on the window.
+    Files(crate::drops::Do),
+    ShowDropped(bool),
+    /// Show the program picture alone on this screen of the desktop.
+    FullScreenOn(usize),
     /// Open the autosave at this index of the recovery list.
     Recover(usize),
     DiscardRecoveries,
@@ -108,6 +118,8 @@ pub enum Command {
     NewTitle {
         at: Time,
     },
+    /// Closing the program: asks about unsaved work first.
+    Quit,
     /// A title's text and style changed.
     SetTitle(ClipId, Box<splice_model::edit::titles::TitlePatch>),
     /// The text of a file put in a title.
@@ -293,6 +305,7 @@ pub enum Command {
 fn remember_command_paths(c: &Command) {
     use splice_media::redact::remember;
     match c {
+        Command::Proxies(crate::proxies::Do::Folder(Some(p))) => splice_media::redact::remember_folder(p),
         // Folders: their whole path, and their own name, are folder names.
         Command::ImportFolder(p) | Command::RelinkFolder(p) | Command::BrowseLuts(p) => {
             splice_media::redact::remember_folder(p)
@@ -318,7 +331,7 @@ fn remember_command_paths(c: &Command) {
                 remember(q);
             }
         }
-        Command::Import(ps) => ps.iter().for_each(|p| remember(p)),
+        Command::Import(ps) | Command::Files(crate::drops::Do::Drop(ps, _)) => ps.iter().for_each(|p| remember(p)),
         Command::Export(s) => remember(&s.path),
         Command::Turnover(s) => remember(&s.path),
         _ => {}
@@ -458,6 +471,7 @@ impl SpliceApp {
                 self.replace_document(Document::new(&name, width, height, rate));
             }
             Command::Open(path) => {
+                let path = crate::document::in_full(&path);
                 // Open takes every kind of project: another application's is read through its
                 // reader (a timeline chosen first), a timeline file is imported.
                 match crate::interchange::OpenAs::for_path(&path) {
@@ -491,6 +505,22 @@ impl SpliceApp {
                     self.notify(notes.join(" "));
                 }
             }
+            Command::PlaybackResolution(r) => {
+                self.prefs.playback_resolution = r;
+                self.save_prefs();
+            }
+            Command::PausedResolution(r) => {
+                self.prefs.paused_resolution = r;
+                self.program_rerender();
+                self.save_prefs();
+            }
+            Command::Proxies(what) => self.proxies_do(what),
+            Command::Files(what) => self.files_do(what)?,
+            Command::ShowDropped(on) => {
+                self.prefs.show_dropped = on;
+                self.save_prefs();
+            }
+            Command::FullScreenOn(n) => self.full_screen_on(n),
             Command::Save => {
                 // A new or migrated project has no native file yet: ask where (never the
                 // reference project it came from).
@@ -573,6 +603,7 @@ impl SpliceApp {
             Command::SourceMark(edge, at) => self.set_source_mark(edge, at)?,
             Command::PlaceAt { lane, at, insert } => self.place_at(lane, at, insert)?,
             Command::NewAdjustment { lane, at } => self.new_adjustment(lane, at)?,
+            Command::Quit => self.request_quit(),
             Command::NewTitle { at } => self.new_title(at)?,
             Command::SetTitle(id, patch) => {
                 let done = self.edit(|p, c, _| splice_model::edit::titles::set_title(p, id.as_str(), &patch, c));
@@ -829,7 +860,7 @@ impl SpliceApp {
                     return Err(format!("Marker colours are {}.", splice_model::schema::MARKER_COLORS.join(", ")));
                 }
                 self.edit(|p, c, _| ops::update_marker(p, &id, patch.as_deref(), c))?;
-                if patch.is_some_and(|p| p.name.is_some()) {
+                if patch.is_some_and(|p| p.name.is_some() || p.note.is_some()) {
                     self.markers.editing.take_if(|e| e.0 == id);
                 }
             }
@@ -938,7 +969,10 @@ impl SpliceApp {
             .filter(|i| self.selection.contains(*i))
             .cloned()
             .or_else(|| self.selection.iter().next().cloned());
-        self.inspector.clip = None;
+        if !self.typing.text {
+            // (Else what is being typed in it is still to be taken.)
+            self.inspector.clip = None;
+        }
     }
 
     /// Moves the playhead (stops playback).
@@ -1192,6 +1226,7 @@ impl SpliceApp {
             }
             Action::DefaultTransition => self.default_transition(false)?,
             Action::DefaultAudioTransition => self.default_transition(true)?,
+            Action::FullScreen => self.toggle_full_screen(),
             Action::ToggleSnap => self.prefs.snapping = !self.prefs.snapping,
             Action::ToggleRipple => self.prefs.ripple = !self.prefs.ripple,
             Action::ToolSelect => self.tool = Tool::Select,
@@ -1420,20 +1455,7 @@ impl SpliceApp {
         let id = self.source.media.clone().ok_or("Open a clip in the source monitor first.")?;
         let p = self.doc.project().clone();
         let item = p.media_by_id(&id).ok_or("Media is unavailable.")?;
-        let n = i64::from(lane.index());
-        let (track, audio_track) = match (item.kind == MediaKind::Audio, lane.is_audio()) {
-            (true, false) => return Err("Drop sound on an audio track.".into()),
-            (true, true) => (Some(-n), None),
-            (false, true) => (None, Some(-n)),
-            (false, false) => {
-                let sound = match self.source.sound_target {
-                    SoundTarget::WithPicture => Some(-n),
-                    SoundTarget::Track(a) => Some(-i64::from(a)),
-                    SoundTarget::None => None,
-                };
-                (Some(n), sound)
-            }
-        };
+        let (track, audio_track) = drop_tracks(item, lane, self.source.sound_target)?;
         let mode = if insert { PlaceMode::Insert } else { PlaceMode::Overwrite };
         let how = Placement { mode, track, audio_track, marks: None, at: Some(at) };
         self.place_with(&id, mode, &how)
@@ -1448,7 +1470,7 @@ impl SpliceApp {
         let mut relinked = 0;
         let mut ask = Vec::new();
         for m in p.media.iter() {
-            if self.resolve_media(m).is_some() || m.nested_project.is_some() || m.multicam.is_some() {
+            if self.resolve_media(m).is_some_and(|f| !f.proxy) || m.nested_project.is_some() || m.multicam.is_some() {
                 continue;
             }
             let old = old_path_of(m);
@@ -1499,6 +1521,28 @@ impl SpliceApp {
             self.notify(format!("Importing {queued} file{}…", if queued == 1 { "" } else { "s" }));
         }
     }
+}
+
+/// The tracks an item's picture (or a sound file) and a clip's sound go to, dropped on `lane`.
+pub(crate) fn drop_tracks(
+    item: &splice_model::schema::Media,
+    lane: TrackRef,
+    sound: SoundTarget,
+) -> Result<(Option<i64>, Option<i64>), String> {
+    let n = i64::from(lane.index());
+    Ok(match (item.kind == MediaKind::Audio, lane.is_audio()) {
+        (true, false) => return Err("Drop sound on an audio track.".into()),
+        (true, true) => (Some(-n), None),
+        (false, true) => (None, Some(-n)),
+        (false, false) => {
+            let sound = match sound {
+                SoundTarget::WithPicture => Some(-n),
+                SoundTarget::Track(a) => Some(-i64::from(a)),
+                SoundTarget::None => None,
+            };
+            (Some(n), sound)
+        }
+    })
 }
 
 /// The components of an offline item's last known path (the original's first).

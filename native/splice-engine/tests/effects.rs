@@ -282,6 +282,53 @@ fn stabilisation_steadies_a_shaky_clip_and_refuses_what_the_reference_refuses() 
     assert!((again - steady).abs() < 1e-9);
 }
 
+/// A monitor that draws less moves a stabilised clip as far across the picture as a whole one.
+#[test]
+fn a_stabilised_clip_is_moved_as_far_at_a_reduced_resolution() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("fx-stabilize-reduced");
+    let big = dir.join("big.mov");
+    tm::ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=480x288:r=25:d=1",
+        "-vf",
+        "trim=start_frame=20:end_frame=21,loop=loop=25:size=1:start=0,setpts=N/25/TB,crop=320:192:x='80+36*(random(1)-0.5)':y='48+24*(random(2)-0.5)',scale=1920:1152,format=yuv422p10le",
+        "-c:v",
+        "prores_ks",
+        "-frames:v",
+        "20",
+        &s(&big),
+    ]);
+    let store = dir.join("store");
+    let stabilizer = Stabilizer::new(Store::new(&store));
+    let id = stabilizer.start(&big, 0.0, 0.6).expect("starts");
+    assert!(matches!(stabilizer.wait(&id), Status::Done { .. }));
+    let clip = |effects: Value| {
+        project(json!({"name": "s", "width": 1920, "height": 1152, "fps": 25,
+            "media": [{"id": "m", "name": "m", "src": s(&big), "type": "video", "duration": 1}],
+            "clips": [{"id": "c", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 0.6, "in": 0,
+                       "effects": effects}]}))
+    };
+    let (still, shaken) = (clip(json!({"stabilize": {"analysis": id, "tripod": true}})), clip(json!({})));
+    let mut e = Engine::new(&gpu, EngineOptions { stabilize_store: Some(store), ..Default::default() });
+    let mut draw = |reduce: u8, p: &Project, f: i64| {
+        e.set_reduce(reduce);
+        render(&mut e, &gpu, p, f)
+    };
+    let apart = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a - b).abs()).sum::<f32>() / a.len() as f32;
+    for f in [3, 7, 11] {
+        let whole = draw(0, &still, f);
+        let moved = apart(&whole, &draw(0, &shaken, f));
+        for reduce in [1, 2] {
+            let less = apart(&whole, &draw(reduce, &still, f));
+            assert!(less * 4.0 < moved, "frame {f} at 1/{}: {less} apart; stabilising moves it {moved}", 1 << reduce);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A frozen test pattern (`shake`: cropped at random places each frame, else at one place), FFV1.
 fn pattern(dir: &Path, name: &str, shake: bool, seconds: u32) -> PathBuf {
     let path = dir.join(name);

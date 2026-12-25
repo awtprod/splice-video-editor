@@ -249,6 +249,14 @@ impl CpuPicture {
         CpuPicture(Arc::new(CpuInner { storage: Storage::Owned(planes), planes: geoms }))
     }
 
+    /// The decoder's own frame, when the picture is one.
+    pub(crate) fn frame(&self) -> Option<&ff::frame::Video> {
+        match &self.0.storage {
+            Storage::Av(f) => Some(f),
+            Storage::Owned(_) => None,
+        }
+    }
+
     pub fn plane_count(&self) -> usize {
         self.0.planes.len()
     }
@@ -526,6 +534,10 @@ pub struct ContentLight {
 pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
+    /// How many times the picture was halved for a reduced playback resolution
+    /// ([`crate::reduce`]; 0: it is whole), and its whole size.
+    pub halvings: u8,
+    pub full: (u32, u32),
     /// How the samples are laid out: for a hardware surface, the layout of the software format
     /// it holds (NV12, P010), which is also how its DMA-BUF planes are read.
     pub layout: PixelLayout,
@@ -626,6 +638,8 @@ impl VideoFrame {
         VideoFrame {
             width,
             height,
+            halvings: 0,
+            full: (width, height),
             layout,
             pixels: Pixels::Cpu(CpuPicture::owned(planes)),
             color,

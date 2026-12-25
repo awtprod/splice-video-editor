@@ -617,6 +617,58 @@ fn it_can_be_put_right_by_hand() {
     assert_eq!(turned(&p), 0.0);
 }
 
+/// A monitor that decodes a quarter of the picture draws a followed window where a whole one does,
+/// also on a stabilised clip (whose movement is then in the small picture's pixels).
+#[test]
+fn a_reduced_picture_is_followed_as_the_whole_one() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("track-reduced");
+    let mut f = film(&dir, "small.mp4", Moving { frames: 4, ..Default::default() }, &["-c:v", "mpeg4", "-q:v", "3"]);
+    let big = dir.join("big.mov");
+    let name = |p: &Path| p.to_string_lossy().into_owned();
+    let scale = ["-vf", "scale=1920:1080,format=yuv422p10le", "-c:v", "prores_ks"];
+    tm::ffmpeg(&[&["-i", &name(&f.path)], &scale[..], &[&name(&big)]].concat());
+    f.path = big;
+    let motion = Motion {
+        version: stabilize::VERSION,
+        file: FileIdentity::of(&f.path).unwrap(),
+        width: 1920,
+        height: 1080,
+        first: 0,
+        source: [0.0, 0.17],
+        offset: 0.0,
+        steps: vec![[0.0; 3], [40.0, -30.0, 0.0], [-55.0, 20.0, 0.0], [35.0, 25.0, 0.0]],
+        tripod: vec![[0.0; 3]; 4],
+        shake: 1.0,
+    };
+    let (store, id) = (dir.join("store"), "0123456789abcdef0123456789abcdef");
+    Store::new(&store).save(id, &motion).unwrap();
+    for (what, effects) in [
+        ("plain", json!({"masks": [f.window(0)]})),
+        ("stabilised", json!({"masks": [f.window(0)], "stabilize": {"analysis": id, "smoothing": 12}})),
+    ] {
+        let mut p = f.project(0, json!({"effects": effects}));
+        for target in [MASK, WINDOW] {
+            set(&mut p, target, Some(f.still(0..4)));
+        }
+        let drawn = |halved: u8| {
+            let options = EngineOptions { stabilize_store: Some(store.clone()), ..Default::default() };
+            let mut e = Engine::new(&gpu, options);
+            e.set_reduce(halved);
+            let r = e.render_frame(&gpu, &p, 1, 480, 270, Strictness::Monitor).unwrap().2;
+            let corners = r.placed[0].tracks.iter().map(|(_, a)| [a.apply(0.0, 0.0), a.apply(1.0, 1.0)]);
+            corners.flatten().collect::<Vec<_>>()
+        };
+        let (whole, quarter) = (drawn(0), drawn(2));
+        assert_eq!((whole.len(), quarter.len()), (4, 4), "{what}");
+        // (Something moves it, or there is nothing to compare.)
+        assert_eq!(whole[0].0.hypot(whole[0].1) > 1e-3, what == "stabilised", "{whole:?}");
+        for (a, b) in whole.iter().zip(&quarter) {
+            assert!((a.0 - b.0).hypot(a.1 - b.1) < 1e-6, "{what}: {whole:?}, {quarter:?}");
+        }
+    }
+}
+
 /// Another file under the clip: the track is of the first one, and is not drawn on the second.
 #[test]
 fn another_file_is_not_followed() {
@@ -661,12 +713,27 @@ fn another_file_is_not_followed() {
     // Another one written over the copy: known by its name no longer.
     std::fs::copy(dir.join("two.mp4"), &copy).unwrap();
     assert_eq!(place(&link(&copy), Strictness::Monitor), Ok((None, true)), "it is another file now");
-    // The original is gone and a proxy of it plays: its pictures are the ones that were tracked.
-    let mut proxy = p.clone();
-    let m = std::sync::Arc::make_mut(&mut proxy.media[0]);
+    // The monitor plays a proxy: whether it is the file that was tracked goes by the original. With
+    // that gone, and only the project's own proxy there, the pictures are the ones that were tracked.
+    let proxy = dir.join("two.mp4");
+    let seen = |p: &Project, original: Option<&Path>| {
+        let (made, original) = (proxy.clone(), original.map(Path::to_path_buf));
+        let options = EngineOptions {
+            resolver: Some(std::sync::Arc::new(move |_| Some(made.clone()))),
+            originals: Some(std::sync::Arc::new(move |_| original.clone())),
+            ..Default::default()
+        };
+        let r = Engine::new(&gpu, options).render_frame(&gpu, p, 20, 640, 360, Strictness::Monitor).unwrap().2;
+        (r.placed[0].tracks.len(), r.notices.iter().any(|n| n.to_string().contains("another file")))
+    };
+    assert_eq!(seen(&p, Some(&f.path)), (1, false));
+    assert_eq!(seen(&p, Some(&proxy)), (0, true));
+    let mut gone = p.clone();
+    let m = std::sync::Arc::make_mut(&mut gone.media[0]);
     (m.path, m.original_src) = (None, Some(dir.join("gone.mov").display().to_string()));
-    m.src = dir.join("two.mp4").display().to_string();
-    assert_eq!(place(&proxy, Strictness::Monitor), Ok((Some(180.0), false)));
+    m.src = proxy.display().to_string();
+    assert_eq!(seen(&gone, Some(&proxy)), (1, false));
+    assert_eq!(seen(&gone, None), (1, false));
 }
 
 /// Through a subclip and a multicam clip the file's own frames are tracked; inside a nested

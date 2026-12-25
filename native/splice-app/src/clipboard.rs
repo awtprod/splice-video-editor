@@ -189,10 +189,10 @@ impl SpliceApp {
     /// `set` with the files this project has already named as it names them (relative to its
     /// folder, say), so that they are found to be the same.
     fn named_as_here(&self, set: &Arc<ClipSet>) -> Arc<ClipSet> {
-        let Some(base) = self.doc.base_dir() else { return set.clone() };
+        let Some(base) = self.doc.base_dir().map(crate::document::resolved) else { return set.clone() };
         let mut here: HashMap<PathBuf, &Arc<Media>> = HashMap::new();
         for m in &self.doc.project().media {
-            if let Some(file) = crate::document::relative_file(&m.src, base) {
+            if let Some(file) = crate::document::relative_file(&m.src, &base) {
                 here.entry(file).or_insert(m);
             }
         }
@@ -232,7 +232,7 @@ impl SpliceApp {
         let before = self.doc.project().clone();
         let changed = self.edit(|p, ctx, ids| around.apply(&edit, p, ctx, ids, &mut made))?;
         if let Some(mut set) = copied {
-            let base = self.doc.base_dir().map(Path::to_path_buf);
+            let base = self.doc.base_dir().map(crate::document::resolved);
             for m in &mut set.media {
                 name_files_in_full(Arc::make_mut(m), base.as_deref());
             }

@@ -326,6 +326,31 @@ fn small_outputs_never_leave_half_a_file() {
         assert!(splice(&["render-frame", &p, "/dev/null", "--at", "0"]).status.code() == Some(2), "no format");
         let o = splice(&["export", &p, &movie, "--codec", "prores_proxy", "--report", "/dev/null"]);
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        // A log that the shell opened keeps what it holds, and gets the rest after it.
+        let log = dir.join("log.txt");
+        // (Links too: one to the name, one to that in its own folder.)
+        let (link, second) = (dir.join("to-stdout"), dir.join("to-link"));
+        std::os::unix::fs::symlink("/dev/stdout", &link).unwrap();
+        std::os::unix::fs::symlink("to-stdout", &second).unwrap();
+        let links = [link.to_str().unwrap(), second.to_str().unwrap()];
+        for name in ["/dev/stdout", "/dev/fd/1", "/proc/self/fd/1"].into_iter().chain(links) {
+            if !Path::new(name).exists() {
+                continue;
+            }
+            std::fs::write(&log, "before\n").unwrap();
+            let to = std::fs::File::options().append(true).open(&log).unwrap();
+            let args = ["export", &p, &movie, "--codec", "prores_proxy", "--report", name];
+            let mut c = Command::new(env!("CARGO_BIN_EXE_splice"));
+            c.env("SPLICE_GPU", std::env::var("SPLICE_GPU").unwrap_or_else(|_| "software".into()));
+            assert!(c.args(args).stdout(to).status().unwrap().success());
+            let held = std::fs::read_to_string(&log).unwrap();
+            let parts = ["before\n{", "\"frames\"", "}wrote "].map(|t| held.find(t));
+            assert!(parts.is_sorted() && parts[0] == Some(0), "{name}: {held}");
+        }
+        // The errors' stream is the other one.
+        let o = splice(&["convert", &p, "/dev/stderr"]);
+        assert!(o.status.success() && String::from_utf8_lossy(&o.stderr).contains("\"clips\""));
+        assert!(!String::from_utf8_lossy(&o.stdout).contains("\"clips\""));
     }
 }
 
@@ -609,6 +634,27 @@ fn a_silent_or_missing_sound_is_never_silent_about_it() {
     let err = String::from_utf8_lossy(&o.stderr).into_owned();
     assert!(o.status.code() == Some(1) && err.contains("Media file is unavailable"), "{err}");
     assert_eq!(std::fs::read(&out).unwrap(), b"an earlier delivery");
+}
+
+/// A project of the reference application names the original in `originalSrc` and its own proxy
+/// in `src`: the proxy is never what is exported.
+#[test]
+fn a_missing_original_is_refused_though_its_proxy_is_here() {
+    let dir = tm::scratch("cli-proxy-only");
+    let proxy = source(&dir, 2);
+    let original = dir.join("original.mov");
+    let mut p = project(&proxy, 2.0);
+    p["media"][0]["originalSrc"] = json!(s(&original));
+    let p = write(&dir, "proxy.json", &p);
+    let out = dir.join("out.mov");
+    let export = || splice(&["export", &s(&p), &s(&out), "--codec", "prores_proxy"]);
+    let o = export();
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(o.status.code() == Some(1) && err.contains("original") && err.contains("Relink"), "{err}");
+    assert!(!out.exists());
+    std::fs::copy(&proxy, &original).unwrap();
+    let o = export();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
 }
 
 #[test]

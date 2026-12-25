@@ -108,6 +108,7 @@ actions! {
     FreezeFrame = "freeze-frame", "Freeze the clip from the playhead on";
     InsertFreezeFrame = "insert-freeze-frame", "Insert two seconds of the frame at the playhead";
     ReplaceClip = "replace-clip", "Replace the selected clip with the source monitor's, from its In mark";
+    FullScreen = "full-screen", "Show the program picture alone on a screen";
     SequenceSettings = "sequence-settings", "Sequence settings (size, frame rate, timecode)";
 }
 
@@ -194,10 +195,11 @@ paste-attributes = Ctrl+Alt+V
 duplicate = Ctrl+Alt+D
 freeze-frame = Shift+K
 replace-clip = F11
+full-screen = Ctrl+Backtick
 ";
 
 /// Actions added since keymaps were first saved: a file from before them does not name them.
-const ADDED: [Action; 8] = [
+const ADDED: [Action; 9] = [
     Action::Cut,
     Action::Copy,
     Action::Paste,
@@ -206,6 +208,7 @@ const ADDED: [Action; 8] = [
     Action::Duplicate,
     Action::FreezeFrame,
     Action::ReplaceClip,
+    Action::FullScreen,
 ];
 
 /// A saved keymap file with the default keys of the actions it is too old to know, where those

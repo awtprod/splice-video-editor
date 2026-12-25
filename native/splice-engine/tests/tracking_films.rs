@@ -313,7 +313,8 @@ fn plans(fine: f64) -> Vec<Plan> {
             ..base("darker-than-its-noise", 7.0, vec![all(&behind), thing(walks)], 0..=ALL)
         },
         // To black in two seconds: what the codec leaves standing there is not the thing.
-        Plan { light: fades, ..base("fades", 8.0, vec![all(&behind), thing(walks)], 96..=121) },
+        // (How much of it is left in its last frame is the encoder's: 1.5 to 3.1 pixels off there.)
+        Plan { light: fades, most: 5.0, ..base("fades", 8.0, vec![all(&behind), thing(walks)], 96..=121) },
         Plan {
             light: fades,
             most: 5.0,

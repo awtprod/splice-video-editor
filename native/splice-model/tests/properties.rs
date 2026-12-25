@@ -454,3 +454,85 @@ fn sub_frame_drags_never_go_against_the_drag() {
         }
     }
 }
+
+/// A project with its clips in order and new names for all ids, in that order: two that differ
+/// only in the ids made up on the way are the same then.
+fn renamed(p: &Project) -> String {
+    let mut p = p.clone();
+    let mut clips = p.clips.to_vec();
+    clips.sort_by_key(|c| (c.track, c.start, c.kind == ClipKind::Audio));
+    p.clips = clips.iter().cloned().collect();
+    let mut text = serde_json::to_string(&export_reference(&p)).expect("json");
+    let ids = clips.iter().flat_map(|c| [Some(c.id.to_string()), c.link_group.as_ref().map(|g| g.to_string())]);
+    let mut seen = std::collections::HashSet::new();
+    for (n, id) in ids.flatten().filter(|id| seen.insert(id.clone())).enumerate() {
+        text = text.replace(&format!("\"{id}\""), &format!("\"#{n}\""));
+    }
+    text
+}
+
+/// Many sources placed in one edit end up as they do placed one after another.
+#[test]
+fn a_row_is_what_placing_one_by_one_gives() {
+    let ctx = ops::Ctx { time: Time::ZERO, selected: None, linking: true, block: None };
+    let (mut rows, mut cut, mut left_out) = (0, 0, 0);
+    for (n, p) in start_projects().into_iter().enumerate() {
+        let p = splice_model::ValidProject::check(p).expect("valid");
+        let items: Vec<ops::RowItem> = (0..5)
+            .map(|k| {
+                let m = &p.media[(n + k * k) % p.media.len()];
+                // Runs of the same tracks, and changes between them.
+                let (track, sound) = (1 + (k as i64 / 2) % 2, (k != 2).then_some(-1 - (n as i64 % 2)));
+                let track = if m.kind == splice_model::schema::MediaKind::Audio { -track } else { track };
+                ops::RowItem { media: m.id.clone(), track: Some(track), audio_track: sound }
+            })
+            .collect();
+        let end = p.clips.iter().map(|c| c.end()).max().unwrap_or_default();
+        for (at, insert) in [0, 1, 3, 5].into_iter().flat_map(|q| [(q, false), (q, true)]) {
+            let at = Time::from_ticks(end.ticks() / 4 * at + 12_345);
+            let mut ids = splice_model::edit::Ids::counter("one-");
+            let (mut now, mut then, mut placed, mut refused) = (p.clone(), at, 0, None);
+            for i in &items {
+                let how = Placement {
+                    mode: if insert { PlaceMode::Insert } else { PlaceMode::Overwrite },
+                    track: i.track,
+                    audio_track: i.audio_track,
+                    marks: None,
+                    at: Some(then),
+                };
+                match ops::place_source(&now, &i.media, &how, ctx, &mut ids) {
+                    Ok(next) => {
+                        let next = next.expect("something was placed");
+                        let old: std::collections::HashSet<_> = now.clips.iter().map(|c| c.id.clone()).collect();
+                        let start = p.frame_rate.snap(then);
+                        let new = next.clips.iter().filter(|c| {
+                            !old.contains(&c.id) && c.start == start && c.media_id.as_ref() == Some(&i.media)
+                        });
+                        then = new.map(|c| c.end()).max().expect("the new clip");
+                        (now, placed) = (next, placed + 1);
+                    }
+                    Err(why) => refused = Some(why.message),
+                }
+            }
+            let row = ops::place_in_a_row(&p, &items, insert, at, ctx, &mut splice_model::edit::Ids::counter("row-"));
+            let row = match row {
+                Ok(row) => row,
+                // (Then all of them are left out, not only those that do not go there.)
+                Err(why) => {
+                    assert_eq!(refused, Some(why.message), "project {n} at {at}, insert {insert}");
+                    left_out += 1;
+                    continue;
+                }
+            };
+            assert_eq!((row.placed, &row.refused), (placed, &refused), "project {n} at {at}, insert {insert}");
+            left_out += usize::from(refused.is_some());
+            let Some(next) = row.next else { continue };
+            check(&next).unwrap_or_else(|e| panic!("project {n} at {at}: {e}"));
+            assert_eq!(renamed(&next), renamed(&now), "project {n} at {at}, insert {insert}");
+            rows += 1;
+            cut += usize::from(at < end);
+        }
+    }
+    assert!(rows > 100 && cut > 50, "{rows} rows, {cut} of them into clips");
+    println!("{rows} rows, {cut} into clips, {left_out} with some left out");
+}
