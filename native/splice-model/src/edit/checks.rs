@@ -164,9 +164,16 @@ fn validate_delta(before: &Project, after: &Project, delta: &Delta) -> Result<()
     let has_media = |id: &str| after.media_by_id(id).is_some();
     let media_value =
         |id: &str| after.media_by_id(id).map(|m| std::borrow::Cow::Owned(crate::migrate::media_json(m, after)));
+    let mut luts = crate::luts::Valid::default();
     for clip in &delta.changed {
         let taken = if many { counts[clip.id.as_str()] > 1 } else { after.clips.count_id(&clip.id) > 1 };
-        let value = crate::migrate::clip_json(clip, after);
+        let mut shown = std::borrow::Cow::Borrowed(&**clip);
+        if let Some(l) = clip.color.as_ref().and_then(|c| c.lut.as_ref()).and_then(|l| luts.stand_in(l))
+            && let Some(color) = &mut std::sync::Arc::make_mut(shown.to_mut()).color
+        {
+            color.lut = Some(l);
+        }
+        let value = crate::migrate::clip_json(&shown, after);
         crate::validate::check_clip(&value, taken, &has_media, &media_value)?;
         crate::migrate::check_native_clip(after.frame_rate, clip)?;
     }
@@ -200,7 +207,7 @@ pub fn commit(before: &ValidProject, mut after: Project, ctx: super::ops::Ctx) -
     #[cfg(debug_assertions)]
     if incremental {
         // Compare the incremental checks against every clip. Lane overlaps are checked below.
-        let full = crate::validate::project(&crate::migrate::export_reference(&after))
+        let full = crate::validate::project(&crate::migrate::export_reference(&crate::luts::checked(&after)))
             .and_then(|()| after.clips.iter().try_for_each(|c| crate::migrate::check_native_clip(after.frame_rate, c)));
         assert_eq!(
             validated.as_ref().err().map(|e| &e.message),

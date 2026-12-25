@@ -595,6 +595,12 @@ pub fn build_cut(project: &Value, settings: &CutOptions<'_>) -> Result<Cut> {
             .map(|(_, label)| label)
             .collect();
             let name = event.name.clone();
+            if event.kind == "video"
+                && let Some(input) = splice_model::input_color::not_carried(item, lookup)
+            {
+                cut.report
+                    .note(format!("{name}: the {input} of its source is not carried; set it where you open this."));
+            }
             cut.events.push(event);
             if !fields.is_empty() {
                 cut.report.note(format!("{name}: editorial metadata omitted: {}.", fields.join(", ")));

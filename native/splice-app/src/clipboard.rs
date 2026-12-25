@@ -263,7 +263,8 @@ impl SpliceApp {
                     k => format!(" {k} media items came along into the bins."),
                 };
                 let verb = if matches!(edit, ClipEdit::Paste(_)) { "Pasted" } else { "Duplicated" };
-                self.notify(format!("{verb} {n}.{brought}"));
+                let kept: String = made.pasted.read_otherwise.iter().map(|k| format!(" {k}")).collect();
+                self.notify(format!("{verb} {n}.{brought}{kept}"));
             }
             ClipEdit::Attributes(ids, _) => {
                 let n = count(ids.len());

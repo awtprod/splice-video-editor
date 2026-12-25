@@ -11,6 +11,7 @@
 [app-1]
 splice-app: effects edit_basics pro queue system_clipboard review fuzz edits_and_sound media_files session captions
 splice-app: strips titles about alpha_robust session_end effects_bench playback_bench quit_failure redaction_lint
+splice-app: input_colour
 
 [app-2]
 splice-app: unit title_design title_motion integrate sound_fx transitions safety ui paths sound easing adjustment saving nests alpha ramp recovery

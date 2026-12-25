@@ -1003,7 +1003,8 @@ mod tests {
             if self.hang > 0 {
                 self.hang -= 1;
                 return Some(Box::new(|| {
-                    std::thread::park_timeout(Duration::from_secs(600));
+                    // (Not `park_timeout`, which may come back at any moment.)
+                    std::thread::sleep(Duration::from_secs(600));
                     None
                 }));
             }

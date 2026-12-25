@@ -180,7 +180,8 @@ def export_cases(media_dir):
              ('alpine', alpine_project(ROOT), {}), ('alpine-25-start', alpine_project(ROOT), {'startTimecode': 90000})]
     rich = json.loads(json.dumps(offline))
     rich['media'] += [
-        {'id': 'sub', 'name': 'Subclip of A', 'type': 'video', 'parentMediaId': 'camera_a', 'subclipIn': 1.5, 'duration': 4},
+        {'id': 'sub', 'name': 'Subclip of A', 'type': 'video', 'parentMediaId': 'camera_a', 'subclipIn': 1.5, 'duration': 4,
+         'inputLut': {'title': 'Subclip LUT'}},
         {'id': 'subsub', 'name': '', 'type': 'video', 'parentMediaId': 'sub', 'subclipIn': 0.25, 'duration': 2},
         {'id': 'loop', 'name': 'loop', 'type': 'video', 'parentMediaId': 'loop2'}, {'id': 'loop2', 'type': 'video', 'parentMediaId': 'loop'},
         {'id': 'nest', 'name': 'Nested', 'type': 'video', 'nestedSequence': 'seq2', 'duration': 5},
