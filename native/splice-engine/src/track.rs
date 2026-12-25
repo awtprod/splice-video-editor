@@ -497,27 +497,43 @@ pub fn run(
     let mut stopped = false;
     let one = Arc::new(one);
     if last > here {
+        // (The next frames are read while this one is followed.)
+        let (send, next) = std::sync::mpsc::sync_channel(3);
         let (mut t, mut a, mut turned) = (begin, one.clone(), 0.0);
-        for n in here + 1..=last {
-            match go(done) {
-                Go::On => {}
-                Go::Stop => {
-                    stopped = true;
-                    break;
+        let reader = &mut reader;
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                for n in here + 1..=last {
+                    let read = reader.read(n).map(|l| (reader.time(n), l));
+                    if send.send(read).is_err() {
+                        break;
+                    }
                 }
-                Go::Cancel => return Err(CANCELLED.into()),
-            }
-            let b = Arc::new(reader.read(n).map_err(failed)?);
-            match step(&mut t, &a, &b, reader.time(n), &mut turned) {
-                Ok(s) => samples.push(s),
-                Err(why) => {
-                    lost_on = Some(why);
-                    break;
+            });
+            let next = next;
+            while last - here > done {
+                match go(done) {
+                    Go::On => {}
+                    Go::Stop => {
+                        stopped = true;
+                        break;
+                    }
+                    Go::Cancel => return Err(CANCELLED.to_string()),
                 }
+                let Ok(read) = next.recv() else { break };
+                let (time, b) = read.map_err(failed)?;
+                match step(&mut t, &a, &b, time, &mut turned) {
+                    Ok(s) => samples.push(s),
+                    Err(why) => {
+                        lost_on = Some(why);
+                        break;
+                    }
+                }
+                a = Arc::new(b);
+                done += 1;
             }
-            a = b;
-            done += 1;
-        }
+            Ok(())
+        })?;
     }
     if first < here && !stopped {
         let mut t = Tracker::new(&one, par, region()).map_err(none)?;

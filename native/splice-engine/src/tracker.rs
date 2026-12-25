@@ -538,6 +538,16 @@ fn common(pairs: &[Pair], before: &Similar, agree: f64) -> Option<(Similar, Vec<
     Some((s, with))
 }
 
+/// `f` of each of `list`, on a few threads.
+fn each<T: Sync, R: Send>(list: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let f = &f;
+    std::thread::scope(|s| {
+        let parts = list.chunks(list.len().div_ceil(4).max(8));
+        let work: Vec<_> = parts.map(|p| s.spawn(move || p.iter().map(f).collect::<Vec<R>>())).collect();
+        work.into_iter().flat_map(|w| w.join().expect("a point's search ends")).collect()
+    })
+}
+
 // ------------------------------------------------------------------------------- tracker
 
 /// The part of the picture to follow: where it is and what counts of it.
@@ -572,7 +582,7 @@ pub(crate) struct Tracker {
     /// Places of the region at home, to see how much of it is in the picture.
     grid: Vec<[f64; 2]>,
     points: Vec<Point>,
-    region: Box<dyn Region + Send>,
+    region: Box<dyn Region + Send + Sync>,
     now: Similar,
     /// How it moved in the last frame.
     speed: [f64; 2],
@@ -586,7 +596,7 @@ pub(crate) struct Tracker {
 
 impl Tracker {
     /// Begins on `first`, whose pixels are `pixel` times as wide as high.
-    pub fn new(first: &Luma, pixel: f64, region: Box<dyn Region + Send>) -> Result<Tracker, Lost> {
+    pub fn new(first: &Luma, pixel: f64, region: Box<dyn Region + Send + Sync>) -> Result<Tracker, Lost> {
         let (w, h) = (first.w as f64, first.h as f64);
         let b = region.bounds();
         let px = [b[0] * w - 0.5, b[1] * h - 0.5, b[2] * w - 0.5, b[3] * h - 0.5];
@@ -710,22 +720,19 @@ impl Tracker {
         let level = &b.levels[0];
         let mut pairs: Vec<Pair> = Vec::with_capacity(self.points.len());
         let mut of: Vec<(usize, bool)> = Vec::new();
-        for (i, p) in self.points.iter().enumerate() {
+        let own = each(&self.points, |p| {
             let at = rough.map(p.home);
             let then = p.then.inverse();
             let (x, y) = (rough.a * then.a - rough.b * then.b, rough.b * then.a + rough.a * then.b);
             let m = [[x, -y / self.pixel], [y * self.pixel, x]];
-            let found = p.patch.find(level, b.down(self.pixels(at), 0), m, 0.01).filter(|f| f.1 >= AS_FIRST);
-            let place = found.map(|f| self.square(b.up(f.0, 0)));
-            let (q, first) = match place.filter(|q| (q[0] - at[0]).hypot(q[1] - at[1]) <= AGREE[0] + 1.0) {
-                Some(q) => (q, true),
-                None => match seen[i] {
-                    Some(q) => (q, false),
-                    None => continue,
-                },
-            };
-            pairs.push((p.home, q, p.weight * if first { 1.0 } else { 0.3 }));
-            of.push((i, first));
+            let (q, _) = p.patch.find(level, b.down(self.pixels(at), 0), m, 0.01).filter(|f| f.1 >= AS_FIRST)?;
+            let q = self.square(b.up(q, 0));
+            ((q[0] - at[0]).hypot(q[1] - at[1]) <= AGREE[0] + 1.0).then_some(q)
+        });
+        for (i, (p, own)) in self.points.iter().zip(own).enumerate() {
+            let Some(q) = own.or(seen[i]) else { continue };
+            pairs.push((p.home, q, p.weight * if own.is_some() { 1.0 } else { 0.3 }));
+            of.push((i, own.is_some()));
         }
         // Those that have proved themselves say how it moved.
         let known: Vec<Pair> =
@@ -823,22 +830,18 @@ impl Tracker {
     /// place, and the share of those that are known that agree.
     #[allow(clippy::type_complexity)]
     fn guess(&self, a: &Pyramid, b: &Pyramid, by: [f64; 2]) -> Option<(Similar, Vec<Option<[f64; 2]>>, f64)> {
-        let seen: Vec<Option<[f64; 2]>> = self
-            .points
-            .iter()
-            .map(|p| {
-                let was = self.now.map(p.home);
-                let from = self.pixels(was);
-                let start = self.pixels([was[0] + by[0], was[1] + by[1]]);
-                let (to, like) = follow(a, b, from, start)?;
-                if like < ALIKE {
-                    return None;
-                }
-                // (Not from where it should end: that would be no proof.)
-                let (back, _) = follow(b, a, to, [to[0] - (start[0] - from[0]), to[1] - (start[1] - from[1])])?;
-                ((back[0] - from[0]).hypot(back[1] - from[1]) <= RETURN).then(|| self.square(to))
-            })
-            .collect();
+        let seen: Vec<Option<[f64; 2]>> = each(&self.points, |p| {
+            let was = self.now.map(p.home);
+            let from = self.pixels(was);
+            let start = self.pixels([was[0] + by[0], was[1] + by[1]]);
+            let (to, like) = follow(a, b, from, start)?;
+            if like < ALIKE {
+                return None;
+            }
+            // (Not from where it should end: that would be no proof.)
+            let (back, _) = follow(b, a, to, [to[0] - (start[0] - from[0]), to[1] - (start[1] - from[1])])?;
+            ((back[0] - from[0]).hypot(back[1] - from[1]) <= RETURN).then(|| self.square(to))
+        });
         let pairs: Vec<Pair> = self
             .points
             .iter()
