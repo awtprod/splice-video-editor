@@ -6,7 +6,8 @@
 //! decoder pool and read-ahead playing forward, playing in reverse and scrubbing. Sources:
 //! MPEG-2 in a program stream with B-pictures (review: 263 of 324 seeks were the wrong
 //! picture), H.264 in a program stream, a transport stream cut in the middle of a GOP, open-GOP
-//! H.264, variable frame rate, and a MOV cut by stream copy (edit lists).
+//! H.264, variable frame rate, a MOV cut by stream copy (edit lists), program streams joined end to
+//! end, MXF cut short, and transport streams with times missing or a tick back.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -16,14 +17,15 @@ use splice_testmedia as tm;
 
 const W: usize = 96;
 const H: usize = 64;
-const FRAME: usize = W * H * 3 / 2;
 
 fn s(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
-/// FFmpeg's sequential decode as raw yuv420p frames.
+/// FFmpeg's sequential decode as raw frames: yuv420p, or ProRes's yuv422p10le.
 fn reference(path: &Path) -> Vec<Vec<u8>> {
+    let prores = tm::ffprobe_json(&["-show_streams", &s(path)]).contains("\"prores\"");
+    let (format, frame) = if prores { ("yuv422p10le", W * H * 4) } else { ("yuv420p", W * H * 3 / 2) };
     let raw = tm::ffmpeg_output(&[
         "-i",
         &s(path),
@@ -34,14 +36,14 @@ fn reference(path: &Path) -> Vec<Vec<u8>> {
         "-f",
         "rawvideo",
         "-pix_fmt",
-        "yuv420p",
+        format,
         "-",
     ]);
-    assert_eq!(raw.len() % FRAME, 0);
-    raw.chunks(FRAME).map(|c| c.to_vec()).collect()
+    assert_eq!(raw.len() % frame, 0);
+    raw.chunks(frame).map(|c| c.to_vec()).collect()
 }
 
-/// A decoded yuv420p frame's planes, packed as `rawvideo` would.
+/// A decoded frame's planes, packed as `rawvideo` would.
 fn bytes(f: &VideoFrame) -> Vec<u8> {
     assert_eq!((f.width as usize, f.height as usize), (W, H), "frame {}", f.frame_number);
     let cpu = f.cpu().expect("system memory");
@@ -49,18 +51,31 @@ fn bytes(f: &VideoFrame) -> Vec<u8> {
 }
 
 fn check(name: &str, path: &Path) {
-    let truth = reference(path);
+    check_but(name, path, 0);
+}
+
+/// [`check`], but for the last pictures of a file cut short, of which there is only a piece.
+fn check_but(name: &str, path: &Path, broken: usize) {
+    let mut truth = reference(path);
     assert!(truth.len() > 20, "{name}: {} reference frames", truth.len());
     let mut dec = VideoDecoder::open(path, &VideoOptions { threads: Some(2), ..Default::default() }).unwrap();
-    assert_eq!(dec.info().frame_count, truth.len(), "{name}: indexed frames vs FFmpeg's decode");
+    let whole = dec.info().frame_count - broken;
+    assert!(truth.len() >= whole, "{name}: {} of {whole} frames in FFmpeg's decode", truth.len());
+    if broken > 0 {
+        truth.truncate(whole);
+    }
+    assert_eq!(whole, truth.len(), "{name}: indexed frames vs FFmpeg's decode");
     // In order.
     let mut n = 0;
-    while let Some(f) = dec.next_frame().unwrap() {
+    while n < truth.len() as u64
+        && let Some(f) = dec.next_frame().unwrap()
+    {
         assert_eq!(f.frame_number, n, "{name}: frame number in order");
         assert!(bytes(&f) == truth[n as usize], "{name}: frame {n} in order differs from FFmpeg's");
         n += 1;
     }
     assert_eq!(n as usize, truth.len(), "{name}: frames decoded in order");
+    assert!(broken > 0 || dec.next_frame().unwrap().is_none(), "{name}: more frames than FFmpeg's");
     // Every frame by seeking, forwards and backwards through the file.
     let count = truth.len() as u64;
     let order: Vec<u64> = (0..count).chain((0..count).rev()).collect();
@@ -134,7 +149,7 @@ fn mpeg2_program_stream_with_b_pictures() {
     let mut second = VideoDecoder::open(&f, &options).unwrap();
     assert!(second.index().cached);
     assert_eq!(second.index().packet_pictures, first.index().packet_pictures);
-    assert_eq!(second.index().packet_dts, first.index().packet_dts);
+    assert_eq!(second.index().packet_marks, first.index().packet_marks);
     assert_eq!(second.index().pts, first.index().pts);
     let truth = reference(&f);
     for k in [69u64, 14, 24, 0, 37] {
@@ -221,5 +236,128 @@ fn variable_frame_rate_and_edit_lists() {
     let edit = dir.join("edit.mov");
     tm::ffmpeg(&["-ss", "0.44", "-i", &s(&base), "-c", "copy", &s(&edit)]);
     check("MOV edit list", &edit);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Discs' files put together, or two takes with `cat`: every time and every decoding time is there
+/// twice, and several pictures lie at one place in the file.
+#[test]
+fn program_streams_joined_end_to_end() {
+    if !require("mpeg2video") {
+        return;
+    }
+    let dir = tm::scratch("gt-joined");
+    for (name, group) in [("open groups", &["-g", "15"][..]), ("closed groups", &["-g", "12", "-flags", "+cgop"])] {
+        let film = |file: &str, look: &str| {
+            let codec = ["-vf", look, "-c:v", "mpeg2video", "-q:v", "3", "-bf", "2", "-sc_threshold", "1000000000"];
+            std::fs::read(make(&dir, file, &[&codec, group, &["-f", "vob"]].concat())).unwrap()
+        };
+        let (one, other) = (film("a.vob", "null"), film("b.vob", "negate"));
+        let joined = dir.join("joined.vob");
+        for (what, parts) in [("two films", [&one, &other]), ("one film twice", [&one, &one])] {
+            std::fs::write(&joined, parts.map(|p| &p[..]).concat()).unwrap();
+            check(&format!("{what}, {name}"), &joined);
+        }
+    }
+    // Seeks go to the group before the picture's, and do not begin with the film to count: also where
+    // the same is there four times, and black, where whole groups of like pictures lie at one place.
+    for (look, most) in [("noise=alls=60:allf=t", 36), ("drawbox=t=fill:c=black", 90)] {
+        let codec = ["-vf", look, "-c:v", "mpeg2video", "-q:v", "3", "-bf", "2", "-g", "12", "-f", "vob"];
+        let joined = dir.join("joined.vob");
+        std::fs::write(&joined, std::fs::read(make(&dir, "a.vob", &codec)).unwrap().repeat(4)).unwrap();
+        let mut dec = VideoDecoder::open(&joined, &VideoOptions { threads: Some(2), ..Default::default() }).unwrap();
+        assert_eq!(dec.info().frame_count, 280);
+        for n in 0..280 {
+            dec.seek_frame(n).unwrap();
+            assert!(dec.last_seek.frames_decoded <= most, "{look}, seek to {n}: {:?}", dec.last_seek);
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A card pulled out before the recorder was done: no index table, and FFmpeg finds a place in the
+/// file by guessing from the time.
+#[test]
+fn mxf_cut_short() {
+    let dir = tm::scratch("gt-mxf-cut");
+    for (name, codec) in [
+        ("ProRes", &["-c:v", "prores_ks", "-pix_fmt", "yuv422p10le"][..]),
+        ("MPEG-2, open groups", &["-c:v", "mpeg2video", "-q:v", "2", "-bf", "2", "-g", "15", "-pix_fmt", "yuv420p"]),
+        ("MPEG-2, all key", &["-c:v", "mpeg2video", "-q:v", "2", "-g", "1", "-pix_fmt", "yuv420p"]),
+    ] {
+        if !require(codec[1]) {
+            continue;
+        }
+        // (The pictures grow, as they do in films.)
+        let look = ["-vf", "noise=alls=60:allf=t:enable='gte(n,30)'"];
+        let whole = make(&dir, "whole.mxf", &[&look, codec].concat());
+        check(&format!("{name} in MXF"), &whole);
+        let bytes = std::fs::read(&whole).unwrap();
+        for share in [6, 9] {
+            let cut = dir.join("cut.mxf");
+            std::fs::write(&cut, &bytes[..bytes.len() * share / 10]).unwrap();
+            check_but(&format!("{name} in MXF, {share} tenths of it"), &cut, 1);
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Rewrites the pictures' times in a transport stream: `new(k, t)` for the picture shown as the
+/// `k`-th at `t` (90 kHz, from the first), `None` for no time at all.
+fn retime(from: &Path, to: &Path, new: impl Fn(u64, u64) -> Option<u64>) {
+    let mut b = std::fs::read(from).unwrap();
+    let read = |b: &[u8]| {
+        u64::from(b[0] >> 1 & 7) << 30
+            | u64::from(b[1]) << 22
+            | u64::from(b[2] >> 1) << 15
+            | u64::from(b[3]) << 7
+            | u64::from(b[4] >> 1)
+    };
+    let write = |b: &mut [u8], t: u64| {
+        b[0] = b[0] & 0xf0 | (t >> 30 << 1) as u8 & 0xe | 1;
+        (b[1], b[2]) = ((t >> 22) as u8, (t >> 15 << 1) as u8 | 1);
+        (b[3], b[4]) = ((t >> 7) as u8, (t << 1) as u8 | 1);
+    };
+    // The headers of the video's packets that have a time.
+    let heads: Vec<usize> = (0..b.len())
+        .step_by(188)
+        .filter(|&p| b[p + 1] & 0x40 != 0)
+        .map(|p| p + 4 + if b[p + 3] & 0x20 != 0 { b[p + 4] as usize + 1 } else { 0 })
+        .filter(|&q| b[q..].starts_with(&[0, 0, 1]) && b[q + 3] & 0xf0 == 0xe0 && b[q + 7] & 0x80 != 0)
+        .collect();
+    let first = heads.iter().map(|&q| read(&b[q + 9..])).min().unwrap();
+    for q in heads {
+        let t = read(&b[q + 9..]) - first;
+        match new((t + 1800) / 3600, t) {
+            Some(t) => write(&mut b[q + 9..], first + t),
+            None => {
+                b[q + 7] &= 0x3f;
+                let end = q + 9 + b[q + 8] as usize;
+                b[q + 9..end].fill(0xff);
+            }
+        }
+    }
+    std::fs::write(to, b).unwrap();
+}
+
+/// What a recorder or a cutter can leave behind: the first pictures without a time, and one whose
+/// time is a tick before that of the picture before it.
+#[test]
+fn transport_stream_with_times_missing_or_a_tick_back() {
+    let dir = tm::scratch("gt-ts-times");
+    for (name, codec) in [
+        ("MPEG-2", &["-c:v", "mpeg2video", "-q:v", "3", "-bf", "2", "-g", "15"][..]),
+        ("H.264", &["-c:v", "libx264", "-bf", "2", "-g", "15", "-x264-params", "log-level=error:scenecut=0"]),
+    ] {
+        if !require(codec[1]) {
+            continue;
+        }
+        let plain = make(&dir, "plain.ts", codec);
+        let odd = dir.join("odd.ts");
+        retime(&plain, &odd, |k, t| (k >= 6).then_some(t));
+        check(&format!("{name}, the first six without a time"), &odd);
+        retime(&plain, &odd, |k, t| Some(if k == 40 { t - 3601 } else { t }));
+        check(&format!("{name}, one a tick before the one before it"), &odd);
+    }
     std::fs::remove_dir_all(&dir).unwrap();
 }

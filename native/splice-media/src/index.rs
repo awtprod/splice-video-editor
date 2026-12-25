@@ -67,29 +67,48 @@ pub enum IndexSource {
     DecodePass,
 }
 
-/// Packet timestamps in demux order. The reverse index is rebuilt from these same values
-/// when loading a disk cache. An ambiguous DTS cannot identify a packet after a seek.
+/// What tells the packets of a stream apart, in demux order: a digest of where each is in the file
+/// and how it begins. Their times do not: a demuxer makes them up where the file gives none, other
+/// ones after a seek, and in files put together they come twice. The reverse index is rebuilt from
+/// these same values when loading a disk cache.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
-pub struct PacketTimestamps {
+pub struct PacketMarks {
     values: Vec<i64>,
     #[serde(skip)]
     ordinals: std::collections::HashMap<i64, Option<u64>>,
 }
 
-impl From<Vec<i64>> for PacketTimestamps {
+impl PacketMarks {
+    fn mark(packet: &ff::Packet) -> i64 {
+        let data = packet.data().unwrap_or_default();
+        // (Of pictures that share a pack only the first has a place, and what is left of a picture that
+        // a seek came into the middle of can have the size of another.)
+        let place = [packet.position() as i64, data.len() as i64].map(i64::to_le_bytes);
+        crate::index_cache::fnv64(&[&place[0][..], &place[1], &data[..data.len().min(64)]].concat()) as i64
+    }
+
+    /// Which packet this is. `next`: the one it is if it follows the last one read. `None` if it is not
+    /// as when the index was made (a demuxer that begins within a pack puts the rest of a picture
+    /// before the next one).
+    pub(crate) fn ordinal(&self, packet: &ff::Packet, next: Option<u64>) -> Option<u64> {
+        let mark = Self::mark(packet);
+        let is_next = |n: &u64| self.values.get(*n as usize) == Some(&mark);
+        next.filter(is_next).or_else(|| self.ordinals.get(&mark).copied().flatten())
+    }
+}
+
+impl From<Vec<i64>> for PacketMarks {
     fn from(values: Vec<i64>) -> Self {
         let mut ordinals = std::collections::HashMap::new();
-        for (ordinal, &dts) in values.iter().enumerate() {
-            if dts != i64::MIN {
-                ordinals.entry(dts).and_modify(|slot| *slot = None).or_insert(Some(ordinal as u64));
-            }
+        for (ordinal, &mark) in values.iter().enumerate() {
+            ordinals.entry(mark).and_modify(|slot| *slot = None).or_insert(Some(ordinal as u64));
         }
         Self { values, ordinals }
     }
 }
 
-impl std::ops::Deref for PacketTimestamps {
+impl std::ops::Deref for PacketMarks {
     type Target = [i64];
     fn deref(&self) -> &[i64] {
         &self.values
@@ -121,10 +140,8 @@ pub struct FrameIndex {
     /// With [`Numbering::Packets`]: for every packet of the stream in read order, the picture
     /// it produces (`-1` for none). Empty otherwise.
     pub packet_pictures: Vec<i32>,
-    /// With [`Numbering::Packets`]: every packet's decode timestamp (`i64::MIN` for none), so a
-    /// packet read after a seek is recognised by its DTS rather than by counting (a demuxer's
-    /// parser can split packets differently after a byte seek).
-    pub packet_dts: PacketTimestamps,
+    /// With [`Numbering::Packets`]: what a packet read after a seek is recognised by.
+    pub packet_marks: PacketMarks,
     /// The packets the file gives no time (those before zero in Matroska), by their place in it,
     /// ascending, and the time each has here. The demuxer's guess at it depends on where it began
     /// to read, so [`FrameIndex::time_packet`] puts this one in its place. Empty for most files.
@@ -214,7 +231,7 @@ impl FrameIndex {
             build_time: started.elapsed(),
             cached: false,
             packet_pictures: Vec::new(),
-            packet_dts: Default::default(),
+            packet_marks: Default::default(),
             early: Vec::new(),
         }))
     }
@@ -274,7 +291,7 @@ impl FrameIndex {
             build_time: started.elapsed(),
             cached: false,
             packet_pictures: Vec::new(),
-            packet_dts: Default::default(),
+            packet_marks: Default::default(),
             early: Vec::new(),
         }))
     }
@@ -374,8 +391,13 @@ impl FrameIndex {
         let mut early = Vec::new();
         if matroska && missing > 0 && entries.iter().all(|e| e.has_pts || !e.timed) {
             // Those without a time come one after the other up to the first that has one, in the
-            // order the decoder hands them out, which only it knows.
-            let order = Self::order_without_times(path, stream, options)?;
+            // order the decoder hands them out, which only it knows where pictures are reordered.
+            let order = if ffi::codec_reorders(codec) {
+                Self::order_without_times(path, stream, options)?
+            } else {
+                // The order they are in. (A picture shown again comes out as that of its first packet.)
+                entries.iter().filter(|e| !e.timed && e.shown).map(|e| e.pos).collect()
+            };
             let first = entries.iter().filter(|e| e.timed).map(|e| e.pts).min();
             let first = first.unwrap_or(order.len() as i64 * period);
             let place: std::collections::HashMap<i64, i64> = order.iter().copied().zip(0..).collect();
@@ -410,10 +432,14 @@ impl FrameIndex {
         let mut unique: Vec<i64> = shown.iter().map(|e| e.pts).collect();
         unique.sort_unstable();
         unique.dedup();
+        // One whose time is a little off another's, with its own place empty beside them: which of the
+        // two comes first is not what the times say.
+        let near = |w: &[i64]| w[2] - w[1] < period / 4 && w[1] - w[0] > period * 3 / 2;
+        let moved = unique.windows(3).any(|w| near(w) || near(&[-w[2], -w[1], -w[0]]));
         if ffi::input_is_stream_format(&input)
             && !intra_only
             && shown.len() > 1
-            && (shown.iter().any(|e| !e.has_pts) || unique.len() != shown.len())
+            && (shown.iter().any(|e| !e.has_pts) || unique.len() != shown.len() || moved)
         {
             drop(input);
             return Self::decode_pass(path, stream, options, missing, started);
@@ -451,7 +477,7 @@ impl FrameIndex {
             build_time: started.elapsed(),
             cached: false,
             packet_pictures: Vec::new(),
-            packet_dts: Default::default(),
+            packet_marks: Default::default(),
             early,
         })
     }
@@ -572,6 +598,7 @@ impl FrameIndex {
         let mut decoder = decoder.video()?;
         // (byte position, dts, keyframe) of every packet of the stream, in read order.
         let mut packets: Vec<(i64, Option<i64>, bool)> = Vec::new();
+        let mut marks: Vec<i64> = Vec::new();
         // (tag, pts) of every picture, in output order.
         let mut pictures: Vec<(u64, Option<i64>)> = Vec::new();
         let drain = |decoder: &mut ff::decoder::Video, pictures: &mut Vec<(u64, Option<i64>)>| loop {
@@ -598,6 +625,7 @@ impl FrameIndex {
             }
             ffi::set_packet_tag(&mut packet, packets.len() as u64);
             packets.push((packet.position() as i64, packet.dts(), packet.is_key()));
+            marks.push(PacketMarks::mark(&packet));
             let _ = decoder.send_packet(&packet);
             drain(&mut decoder, &mut pictures);
         }
@@ -628,7 +656,7 @@ impl FrameIndex {
             source: IndexSource::DecodePass,
             build_time: started.elapsed(),
             cached: false,
-            packet_dts: packets.iter().map(|p| p.1.unwrap_or(i64::MIN)).collect::<Vec<_>>().into(),
+            packet_marks: marks.into(),
             packet_pictures,
             early: Vec::new(),
         })
@@ -658,12 +686,6 @@ impl FrameIndex {
     /// The frame number with exactly this timestamp.
     pub fn number_of(&self, pts: i64) -> Option<usize> {
         self.pts.binary_search(&pts).ok()
-    }
-
-    /// With packet numbering: the ordinal of the packet with decode timestamp `dts`, if one
-    /// (and only one) has it.
-    pub fn packet_with_dts(&self, dts: i64) -> Option<u64> {
-        self.packet_dts.ordinals.get(&dts).copied().flatten()
     }
 
     /// The frame shown at `pts`: the last one starting at or before it.
@@ -806,12 +828,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_unique_packet_timestamps_identify_an_ordinal() {
-        let timestamps = PacketTimestamps::from(vec![7, i64::MIN, -3, 7, 12]);
-        assert_eq!(timestamps.ordinals.get(&-3), Some(&Some(2)));
-        assert_eq!(timestamps.ordinals.get(&12), Some(&Some(4)));
-        assert_eq!(timestamps.ordinals.get(&7), Some(&None));
-        assert!(!timestamps.ordinals.contains_key(&i64::MIN));
+    fn only_unique_marks_identify_a_packet() {
+        let packet = |data: &[u8]| ff::Packet::copy(data);
+        let marks: Vec<i64> = [&b"one"[..], b"two", b"three", b"two"].map(|d| PacketMarks::mark(&packet(d))).into();
+        let marks = PacketMarks::from(marks);
+        assert_eq!(marks.ordinal(&packet(b"three"), None), Some(2));
+        assert_eq!(marks.ordinal(&packet(b"two"), None), None);
+        assert_eq!(marks.ordinal(&packet(b"two"), Some(1)), Some(1));
+        assert_eq!(marks.ordinal(&packet(b"two"), Some(3)), Some(3));
+        assert_eq!(marks.ordinal(&packet(b"one"), Some(3)), Some(0));
+        assert_eq!(marks.ordinal(&packet(b"six"), Some(3)), None, "of the size of others");
     }
 
     /// Pictures 100 apart. One a little back comes right after the one before it, and those after
@@ -854,7 +880,7 @@ mod tests {
             build_time: Duration::ZERO,
             cached: false,
             packet_pictures: Vec::new(),
-            packet_dts: Default::default(),
+            packet_marks: Default::default(),
             early: Vec::new(),
         };
         // Frame k of the index is grid frame g with g % 5 != 0; time 0 is grid frame 1.
