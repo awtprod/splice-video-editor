@@ -235,8 +235,8 @@ pub struct Job {
     back: Option<(Time, bool)>,
     on: Option<(Time, bool)>,
     /// How far back and on an old track goes on from the new one, or is taken away where the thing
-    /// was lost; what is beyond stays as it is.
-    limits: [i64; 2],
+    /// was lost; what is beyond stays as it is (`None`: all of it goes).
+    limits: [Option<(Time, bool)>; 2],
     /// The mask as the user set it, at this frame, and as it was before it was put right here.
     mask: Mask,
     moved: Option<Mask>,
@@ -258,8 +258,8 @@ impl Job {
 }
 
 /// Follows what `target` of a clip is on, from timeline frame `frame` on (`within`: not past these
-/// timeline frames, the end not included). `moved`: the mask as it was before the user put it
-/// right at this frame; what was tracked beyond the new track's reach stays where it was with it.
+/// timeline frames, the end not included). Where the user has put the mask right at this frame
+/// ([`model::before_moved`]), what was tracked beyond the new track's reach stays where it was.
 pub fn prepare(
     project: &Project,
     clip: &str,
@@ -267,7 +267,6 @@ pub fn prepare(
     frame: i64,
     way: Way,
     within: Option<(i64, i64)>,
-    moved: Option<&splice_model::schema::Mask>,
 ) -> Result<Job, String> {
     let (shown, _) = Shown::of(project, clip)?;
     let (mut first, mut stop) = shown.frames;
@@ -305,20 +304,22 @@ pub fn prepare(
         let which = if matches!(way, Way::Backward | Way::Step(false)) { "first" } else { "last" };
         return Err(format!("This is the {end} {which} frame."));
     }
-    let of = |f: i64, free: bool, none: i64| if free { none } else { micros(shown.source(f).0) };
-    let mut limits = [of(first, ends[0], i64::MIN), of(stop - 1, ends[1], i64::MAX)];
+    let of = |f: i64, free: bool| (!free).then(|| shown.source(f));
+    let mut limits = [of(first, ends[0]), of(stop - 1, ends[1])];
     if shown.backwards() {
         std::mem::swap(&mut back, &mut on);
-        limits = [of(stop - 1, ends[1], i64::MIN), of(first, ends[0], i64::MAX)];
+        limits.reverse();
     }
     let stabilised = crate::effects::effects_at(c, local, step).and_then(|e| e.stabilize);
+    let here = shown.source(frame);
+    let moved = model::before_moved(c, target, here.0);
     Ok(Job {
-        here: shown.source(frame),
+        here,
         back,
         on,
         limits,
         mask: drawn(mask),
-        moved: moved.map(drawn),
+        moved: moved.as_ref().map(drawn),
         old: mask.track.clone(),
         stabilised,
         step: matches!(way, Way::Step(_)),
@@ -515,7 +516,7 @@ fn follow(
     let aspect = f64::from(w) * par / f64::from(h);
     let rate = (index.len() - 1) as f64
         / index.time_of_model(index.pts[index.len() - 1]).map_or(0.0, |t| t.as_secs_f64()).max(1e-3);
-    let mut reader = Reader { decoder, index, start, by: 1.0, next: here + 1 };
+    let mut reader = Reader { decoder, index: index.clone(), start, by: 1.0, next: here + 1 };
 
     // Where the mask is drawn at this frame, and what of the file that is.
     let held = job.stabilised.as_ref().and_then(|s| held_at(s, store?, path, here, w, h)).unwrap_or(Pose::IDENTITY);
@@ -583,7 +584,14 @@ fn follow(
         let s = sample(time, &moved, *turned);
         if let Ok(path) = Samples::new(&[s]) {
             let runs = vec![Run { anchor, path }];
-            now(Track { file: file.clone(), scale: None, rotation: None, runs, extra: Default::default() });
+            now(Track {
+                file: file.clone(),
+                scale: None,
+                rotation: None,
+                runs,
+                moved: None,
+                extra: Default::default(),
+            });
         }
         Ok::<_, Lost>((s, state))
     };
@@ -710,7 +718,12 @@ fn follow(
         None | Some(Ended::Stopped) => End::Reached(limit),
         Some(Ended::Lost(_) | Ended::Unread(_)) => End::Lost(limit),
     };
-    let ends = [end(first < here, &ended_back, job.limits[0]), end(last > here, &ended_on, job.limits[1])];
+    // (The frame of the file that is shown there: backwards it is the one before that time.)
+    let limits = job.limits.map(|l| l.map(|l| reader.time(number(l))));
+    let ends = [
+        end(first < here, &ended_back, limits[0].unwrap_or(i64::MIN)),
+        end(last > here, &ended_on, limits[1].unwrap_or(i64::MAX)),
+    ];
     let (track, gone) = Track::joined(kept.as_ref(), &file, Run { anchor, path }, ends, aspect)?;
     Ok(Found { track, range, frames, gone, back: ended_back, on: ended_on })
 }

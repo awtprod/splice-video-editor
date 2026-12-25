@@ -725,16 +725,26 @@ impl SpliceApp {
                 })?;
             }
             Command::SetGrade(id, g) => {
-                let was = self.doc.project().clone();
-                self.edit(|p, c, _| crate::grade::edit_clip(p, &id, c, |clip| crate::grade::paste_grade(clip, &g)))?;
-                self.note_moved(&was, &id);
+                let at = self.moving_at(&id);
+                self.edit(|p, c, _| {
+                    crate::grade::edit_clip(p, &id, c, |clip| {
+                        let was = clip.clone();
+                        crate::grade::paste_grade(clip, &g);
+                        track::note_moved(&was, clip, at);
+                    })
+                })?;
             }
             Command::PickSecondary(id, correction, pick, at) => self.pick_secondary(&id, correction, pick, at)?,
             Command::Key { clip, prop, edit } => self.key_edit(&clip, prop, edit)?,
             Command::SetFx(id, fx) => {
-                let was = self.doc.project().clone();
-                self.edit(|p, c, _| crate::grade::edit_clip(p, &id, c, |clip| fx.apply(clip)))?;
-                self.note_moved(&was, &id);
+                let at = self.moving_at(&id);
+                self.edit(|p, c, _| {
+                    crate::grade::edit_clip(p, &id, c, |clip| {
+                        let was = clip.clone();
+                        fx.apply(clip);
+                        track::note_moved(&was, clip, at);
+                    })
+                })?;
             }
             Command::PickKey { clip, at } => self.pick_key(&clip, at)?,
             Command::Analyse(id) => self.analyse(&id)?,

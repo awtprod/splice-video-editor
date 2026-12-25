@@ -92,10 +92,29 @@ impl Film<'_> {
 
     /// Tracks from timeline frame `frame`, and puts the track in the project.
     fn follow(&self, p: &mut Project, target: Target, frame: i64, way: Way) -> Result<Found, String> {
-        let job = track::prepare(p, "c", target, frame, way, None, None)?;
+        let job = track::prepare(p, "c", target, frame, way, None)?;
         let found = track::run(&job, &self.path, None, &mut |_, _| Go::On)?;
         set(p, target, Some(found.track.clone()));
         Ok(found)
+    }
+
+    /// A track that says it stands still in these frames.
+    fn still(&self, frames: std::ops::Range<usize>) -> Track {
+        let sample = |i: usize| splice_model::track::Sample {
+            time: splice_model::track::micros(Time::from_secs_f64(self.shown[i]).unwrap()),
+            at: [0.5; 2],
+            scale: 1.0,
+            rotation: 0.0,
+        };
+        let path = splice_model::track::Samples::new(&frames.map(sample).collect::<Vec<_>>()).unwrap();
+        let runs = vec![splice_model::track::Run { anchor: [0.5; 2], path }];
+        let file = track::print(&self.path).unwrap();
+        Track { file, scale: None, rotation: None, runs, moved: None, extra: Default::default() }
+    }
+
+    /// The frames of the file a track's parts are of.
+    fn spans(&self, t: &Track) -> Vec<(usize, usize)> {
+        t.spans().into_iter().map(|(a, b)| (self.shown(a, false), self.shown(b, false))).collect()
     }
 
     /// The largest error over the timeline frames `frames` that show followed frames: of the
@@ -138,6 +157,16 @@ fn change(p: &mut Project, f: impl FnOnce(&mut splice_model::schema::Clip)) {
     let mut clips: Vec<_> = p.clips.iter().cloned().collect();
     f(std::sync::Arc::make_mut(&mut clips[at]));
     p.clips = splice_model::clips::Clips::from_vec(clips);
+}
+
+/// The same by the user's hand, with timeline frame `frame` before them.
+fn by_hand(p: &mut Project, frame: i64, f: impl FnOnce(&mut splice_model::schema::Clip)) {
+    let time = Shown::of(p, "c").unwrap().0.source(frame).0;
+    change(p, |c| {
+        let was = c.clone();
+        f(c);
+        splice_model::track::note_moved(&was, c, Some(time));
+    });
 }
 
 fn frames(p: &Project) -> std::ops::Range<i64> {
@@ -402,7 +431,7 @@ fn what_is_drawn_follows() {
         ("stabilised, moved and turned", with(held, json!({"transform": place}))),
     ] {
         let mut p = f.project(12, more);
-        let job = track::prepare(&p, "c", MASK, 12, Way::Both, None, None).unwrap();
+        let job = track::prepare(&p, "c", MASK, 12, Way::Both, None).unwrap();
         let mut found = track::run(&job, &f.path, Some(&Store::new(&store)), &mut |_, _| Go::On).unwrap();
         assert_eq!(found.frames, 48);
         found.track.scale = Some(true);
@@ -624,7 +653,7 @@ fn another_file_is_not_followed() {
     // Tracked again it is the new file's, with the choices made before.
     let mut two = two;
     change(&mut two, |c| WINDOW.of_mut(c).unwrap().track.as_mut().unwrap().scale = Some(true));
-    let job = track::prepare(&two, "c", WINDOW, 0, Way::Forward, None, None).unwrap();
+    let job = track::prepare(&two, "c", WINDOW, 0, Way::Forward, None).unwrap();
     let found = track::run(&job, &dir.join("two.mp4"), None, &mut |_, _| Go::On).unwrap();
     assert_eq!((found.track.runs.len(), found.track.scale), (1, Some(true)));
     set(&mut two, WINDOW, Some(found.track));
@@ -687,7 +716,7 @@ fn wherever_the_picture_comes_from() {
         let off = inner.iter().zip(&outer).map(|(a, b)| (part(a) - part(b)).abs()).fold(0.0, f32::max);
         assert!(off < 0.02, "frame {frame}: {off}");
     }
-    let refused = |p: &Project| track::prepare(p, "c", WINDOW, 3, Way::Forward, None, None).unwrap_err();
+    let refused = |p: &Project| track::prepare(p, "c", WINDOW, 3, Way::Forward, None).unwrap_err();
     let mut nested = outer.clone();
     change(&mut nested, |c| *c = f.project(0, json!({"mediaId": "m"})).clip("c").unwrap().as_ref().clone());
     change(&mut nested, |c| c.media_id = Some("n".into()));
@@ -705,7 +734,7 @@ fn it_can_be_stopped_and_cancelled() {
     let path = |t: f64| [100.0 + 7.0 * t, 180.0, 1.0, 0.0];
     let f = film(&dir, "clip.mp4", Moving { thing: &path, frames: 48, ..Default::default() }, &camera());
     let p = f.project(20, json!({}));
-    let job = track::prepare(&p, "c", MASK, 20, Way::Both, None, None).unwrap();
+    let job = track::prepare(&p, "c", MASK, 20, Way::Both, None).unwrap();
     let until = |n: usize, word: Go| {
         let mut most = 0;
         let r = track::run(&job, &f.path, None, &mut |done, of| {
@@ -735,7 +764,7 @@ fn it_can_be_stopped_and_cancelled() {
     }
     assert_eq!(until(10, Go::Cancel), Err(track::CANCELLED.into()));
     assert_eq!(until(99, Go::Cancel), Ok(48));
-    let on = track::prepare(&p, "c", MASK, 20, Way::Forward, None, None).unwrap();
+    let on = track::prepare(&p, "c", MASK, 20, Way::Forward, None).unwrap();
     let cancel = &mut |done, _| if done >= 10 { Go::Cancel } else { Go::On };
     assert_eq!(track::run(&on, &f.path, None, cancel).unwrap_err(), track::CANCELLED);
     // In the background.
@@ -773,7 +802,7 @@ fn far_back_it_is_the_same_as_on() {
     for (name, codec) in [("groups.mp4", camera()), ("one.mp4", one), ("intra.mkv", intra)] {
         let f = film(&dir, name, scene(), &codec);
         let p = f.project(39, json!({}));
-        let job = track::prepare(&p, "c", MASK, 39, Way::Backward, None, None).unwrap();
+        let job = track::prepare(&p, "c", MASK, 39, Way::Backward, None).unwrap();
         let follow = |held| {
             let found = track::run(&job.clone().holding(held), &f.path, None, &mut |_, _| Go::On).unwrap();
             assert_eq!((found.frames, found.back.clone()), (40, None), "{name}");
@@ -813,7 +842,7 @@ fn a_damaged_frame_ends_it_and_is_said() {
     for (from, way, (first, last)) in [(10, Way::Forward, (10, 23)), (6, Way::Both, (0, 23)), (40, Way::Both, (25, 47))]
     {
         let mut p = f.project(from as usize, json!({}));
-        let job = track::prepare(&p, "c", MASK, from, way, None, None).unwrap().holding(0);
+        let job = track::prepare(&p, "c", MASK, from, way, None).unwrap().holding(0);
         let found = track::run(&job, &f.path, None, &mut |_, _| Go::On).unwrap();
         let is = (f.shown(found.range.0, false), f.shown(found.range.1, false));
         assert_eq!((is, found.frames), ((first, last), last - first + 1), "from {from}, {way:?}");
@@ -824,6 +853,11 @@ fn a_damaged_frame_ends_it_and_is_said() {
         let worst = f.error(&p, MASK, from as usize, first as i64..last as i64 + 1);
         assert!(worst[0] < 0.6, "from {from}, {way:?}: {worst:?}");
     }
+    // An old track is not left behind it.
+    let mut p = f.project(5, json!({}));
+    set(&mut p, MASK, Some(f.still(0..48)));
+    let found = f.follow(&mut p, MASK, 5, Way::Forward).unwrap();
+    assert_eq!((f.spans(&found.track), found.gone), (vec![(0, 23)], 24));
     // Next to it, the way it is.
     for (from, way) in [(23, Way::Forward), (25, Way::Backward), (23, Way::Step(true))] {
         let mut p = f.project(from as usize, json!({}));
@@ -860,15 +894,15 @@ fn an_old_track_does_not_go_on_where_the_thing_was_lost() {
                 path: splice_model::track::Samples::new(&r.clone().map(sample).collect::<Vec<_>>()).unwrap(),
             })
             .collect(),
+        moved: None,
         extra: Default::default(),
     };
-    let spans = |t: &Track| -> Vec<(usize, usize)> {
-        t.spans().into_iter().map(|(a, b)| (f.shown(a, false), f.shown(b, false))).collect()
-    };
+    let spans = |t: &Track| f.spans(t);
     let whole = || old(std::slice::from_ref(&(0..40)));
     for (what, was, within, stop, are, gone) in [
         ("lost", whole(), None, false, vec![(0, 15)], 24),
         ("a part for itself", old(&[0..24, 30..40]), None, false, vec![(0, 15), (30, 39)], 8),
+        ("begins where it is lost", old(std::slice::from_ref(&(16..40))), None, false, vec![(5, 15)], 24),
         ("up to the Out point", whole(), Some((3, 30)), false, vec![(0, 15), (30, 39)], 14),
         ("an Out point past the end", whole(), Some((3, 500)), false, vec![(0, 15)], 24),
         ("stopped", whole(), None, true, vec![(0, 39)], 0),
@@ -883,7 +917,7 @@ fn an_old_track_does_not_go_on_where_the_thing_was_lost() {
             let m = MASK.of_mut(c).unwrap();
             m.x = Some(m.x.unwrap() - off / 6.4);
         });
-        let job = track::prepare(&p, "c", MASK, 5, Way::Forward, within, None).unwrap();
+        let job = track::prepare(&p, "c", MASK, 5, Way::Forward, within).unwrap();
         let word = &mut |done, _| if stop && done == 4 { Go::Stop } else { Go::On };
         let found = track::run(&job, &f.path, None, word).unwrap();
         assert_eq!((spans(&found.track), found.gone), (are, gone), "{what}");
@@ -922,8 +956,7 @@ fn put_right_at_a_frame_the_part_before_it_stays() {
             [x, y, m.width.unwrap() * 6.4 * pose.scale, m.rotation.unwrap_or(0.0).to_radians() + pose.rotation]
         };
         let was: Vec<_> = (0..30).map(|i| is(&p, i)).collect();
-        let before = MASK.of(p.clip("c").unwrap()).unwrap().clone();
-        change(&mut p, |c| {
+        by_hand(&mut p, 15, |c| {
             let m = MASK.of_mut(c).unwrap();
             (m.x, m.y) = (Some(m.x.unwrap() + 3.0), Some(m.y.unwrap() - 4.0));
             (m.width, m.height) = (Some(m.width.unwrap() * 1.2), Some(m.height.unwrap() * 1.2));
@@ -937,7 +970,7 @@ fn put_right_at_a_frame_the_part_before_it_stays() {
             (Way::Both, Some((10, 21)), 21..30),
         ] {
             let mut p = p.clone();
-            let job = track::prepare(&p, "c", MASK, 15, way, within, Some(&before)).unwrap();
+            let job = track::prepare(&p, "c", MASK, 15, way, within).unwrap();
             let found = track::run(&job, &f.path, None, &mut |_, _| Go::On).unwrap();
             assert_eq!((found.back, found.on, found.gone), (None, None, 0));
             set(&mut p, MASK, Some(found.track));
@@ -953,6 +986,64 @@ fn put_right_at_a_frame_the_part_before_it_stays() {
                 assert!(near(is(&p, frame), old, 0.05), "{way:?}, {frame}: {:?}, not {old:?}", is(&p, frame));
             }
             assert!(near(is(&p, 15), put, 0.05), "{way:?}: {:?}, not {put:?}", is(&p, 15));
+        }
+    }
+}
+
+/// Only between In and Out, in clips that play either way and at other speeds: put right there and
+/// tracked both ways, no frame outside changes that does not show the same picture as one inside.
+#[test]
+fn nothing_outside_the_marks_changes() {
+    let dir = tm::scratch("track-outside");
+    let still = |_: f64| [320.0, 180.0, 1.0, 0.0];
+    let f = film(&dir, "clip.mp4", Moving { thing: &still, frames: 60, ..Default::default() }, &camera());
+    for (more, frame, marks) in [
+        (json!({}), 25, (15, 36)),
+        (json!({"reverse": true}), 35, (25, 46)),
+        (json!({"reverse": true, "speed": 2, "duration": 1.25}), 17, (12, 24)),
+        (json!({"reverse": true, "speed": 0.5, "duration": 5}), 80, (60, 101)),
+        (json!({"speed": 0.5, "duration": 5}), 80, (60, 101)),
+    ] {
+        let mut p = f.project(0, more.clone());
+        // An old track that goes off to the right.
+        let mut old = f.still(0..60);
+        let list: Vec<_> = old.runs[0].path.list().to_vec();
+        let of = |(i, s): (usize, &splice_model::track::Sample)| splice_model::track::Sample {
+            at: [0.5 + 0.002 * i as f64, 0.5],
+            ..*s
+        };
+        old.runs[0].path =
+            splice_model::track::Samples::new(&list.iter().enumerate().map(of).collect::<Vec<_>>()).unwrap();
+        set(&mut p, MASK, Some(old));
+        let shown = Shown::of(&p, "c").unwrap().0;
+        let file = |i: i64| {
+            let (time, before) = shown.source(i);
+            f.shown(time, before)
+        };
+        let is = |p: &Project| -> Vec<f64> { frames(p).map(|i| drawn(p, MASK, i)[0]).collect() };
+        let was = is(&p);
+        by_hand(&mut p, frame, |c| {
+            let m = MASK.of_mut(c).unwrap();
+            m.x = Some(m.x.unwrap() - (was[frame as usize] - 320.0) / 6.4);
+        });
+        let job = track::prepare(&p, "c", MASK, frame, Way::Both, Some(marks)).unwrap();
+        // All of it, and stopped soon.
+        for stop in [usize::MAX, 3] {
+            let mut p = p.clone();
+            let word = &mut |done, _| if done >= stop { Go::Stop } else { Go::On };
+            let found = track::run(&job, &f.path, None, word).unwrap();
+            assert_eq!(found.gone, 0);
+            set(&mut p, MASK, Some(found.track));
+            let now = is(&p);
+            let inside: Vec<usize> = (marks.0..marks.1).map(file).collect();
+            for i in frames(&p) {
+                let by = (now[i as usize] - was[i as usize]).abs();
+                if !inside.contains(&file(i)) {
+                    assert!(by < 0.05, "{more}, stop {stop}: frame {i} moved by {by:.1} px");
+                } else if stop > 60 {
+                    assert!((now[i as usize] - 320.0).abs() < 1.0, "{more}: frame {i} at {}", now[i as usize]);
+                }
+            }
         }
     }
 }

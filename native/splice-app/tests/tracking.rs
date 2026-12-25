@@ -256,7 +256,7 @@ fn a_correction_s_window_follows_and_stays_the_user_s() {
     drag(&mut h, from, from + vec2(24.0, -16.0) * per);
     is_on(&mut h, WINDOW, along(20.0), [24.0, -16.0]);
     let moved = mask_of(&h, &clip, WINDOW);
-    assert_eq!(moved.track, now.track);
+    assert!(moved.track.as_ref().unwrap().same(now.track.as_ref().unwrap()));
     let by = (moved.x.unwrap() - was.x.unwrap()) * 6.4;
     assert!((by - 24.0).abs() < 0.5, "{by}");
     go(&mut h, 44);
@@ -267,7 +267,7 @@ fn a_correction_s_window_follows_and_stays_the_user_s() {
     assert_eq!((depth(&h), track_of(&h, &clip, WINDOW)), (steps + 1, None));
     is_on(&mut h, WINDOW, along(10.0), [24.0, -16.0]);
     run(&mut h, Command::Action(Action::Undo));
-    assert_eq!(track_of(&h, &clip, WINDOW), now.track);
+    assert!(track_of(&h, &clip, WINDOW).unwrap().same(now.track.as_ref().unwrap()));
 }
 
 #[test]
@@ -646,6 +646,25 @@ fn put_right_by_hand_at_a_frame_the_part_before_it_stays() {
         let is = off(&mut h, frame);
         assert!(near(is, by), "frame {frame}: {is:?}, not {by:?}");
     }
+    // Undone, and tracked again: the drag is what it was. Undone and done again by Redo, too.
+    let right = [(0, [0.0; 2]), (8, [0.0; 2]), (15, [0.0; 2]), (16, by), (47, by)];
+    let holds = |h: &mut App<'_>, what: &str| {
+        for (frame, by) in right {
+            let is = off(h, frame);
+            assert!(near(is, by), "{what}, frame {frame}: {is:?}, not {by:?}");
+        }
+    };
+    run(&mut h, Command::Action(Action::Undo));
+    assert!(near(off(&mut h, 8), by));
+    go(&mut h, 16);
+    track(&mut h, FORWARD);
+    holds(&mut h, "undone and tracked again");
+    for a in [Action::Undo, Action::Undo, Action::Redo] {
+        run(&mut h, Command::Action(a));
+    }
+    go(&mut h, 16);
+    track(&mut h, FORWARD);
+    holds(&mut h, "the drag done again");
     // The other way: at frame 30, and what is after it stays.
     go(&mut h, 30);
     move_by(&mut h, [0.0, -18.0]);
@@ -702,7 +721,11 @@ fn an_old_track_is_not_left_behind_unsaid() {
     go(&mut h, 5);
     track(&mut h, FORWARD);
     assert!(says(&h, "it leaves the picture there"));
-    assert!(says(&h, &format!("What the old track had beyond that is removed ({lost} frames).")), "{}", status(&h));
+    assert!(
+        says(&h, &format!("What the old track had beyond that is removed ({lost} frames). Undo brings them back.")),
+        "{}",
+        status(&h)
+    );
     assert_eq!(track_of(&h, &clip, MASK).unwrap().spans(), right.spans());
     run(&mut h, Command::Seek(time(47)));
     assert!(says(&h, "Not tracked at this frame"));
@@ -715,7 +738,7 @@ fn an_old_track_is_not_left_behind_unsaid() {
     let steps = depth(&h);
     track(&mut h, FORWARD);
     assert!(says(&h, "What was tracked before is as it was."), "{}", status(&h));
-    assert_eq!((depth(&h), track_of(&h, &clip, MASK)), (steps, Some(wrong)));
+    assert!(depth(&h) == steps && track_of(&h, &clip, MASK).unwrap().same(&wrong));
     assert_eq!(h.state().doc.editor.time, time(46));
 }
 
@@ -761,4 +784,76 @@ fn the_monitor_goes_along() {
     run(&mut h, Command::Action(Action::Undo));
     on(&mut h, Some(7));
     assert_eq!(h.state().doc.editor.time, time(7));
+}
+
+/// A mask and another, and a window, each put right at the same frame before any is tracked on; and
+/// the project closed and opened in between: each has its own part that stays.
+#[test]
+fn each_is_put_right_for_itself_and_the_project_remembers_it() {
+    let _one = serial();
+    let dir = common::scratch("track-each");
+    let media = film(&dir, "a.mp4", Moving { thing: &along, ..Default::default() });
+    let Some((mut h, clip)) = opened(&dir, &media, along(0.0), Tab::Effects) else { return };
+    let mut fx = ClipFx::of(&clip_of(&h, &clip));
+    fx.effects.as_mut().unwrap().masks.as_mut().unwrap().push(on(along(0.0)));
+    run(&mut h, Command::SetFx(clip.clone(), Box::new(fx)));
+    let all = [MASK, Target::Mask(1), WINDOW];
+    let forward = |h: &mut App<'_>, target: Target, frame: i64| {
+        go(h, frame);
+        h.state_mut().run(Command::Track(TrackEdit::Start(clip.clone(), target, Way::Forward))).unwrap();
+        step_until(h, "the track", |a| !a.tracking_now());
+        settle(h);
+    };
+    for target in all {
+        forward(&mut h, target, 0);
+    }
+    // Moved while it is tracked again: that goes on, and what it finds is for the mask as it is now.
+    let steps = depth(&h);
+    go(&mut h, 0);
+    h.state_mut().run(Command::Track(TrackEdit::Start(clip.clone(), MASK, Way::Forward))).unwrap();
+    let mut fx = ClipFx::of(&clip_of(&h, &clip));
+    fx.effects.as_mut().unwrap().masks.as_mut().unwrap()[0].x = Some(30.0);
+    h.state_mut().run(Command::SetFx(clip.clone(), Box::new(fx))).unwrap();
+    step_until(&mut h, "the track", |a| !a.tracking_now());
+    settle(&mut h);
+    assert_eq!(depth(&h), steps + 2, "{}", status(&h));
+    for _ in 0..2 {
+        run(&mut h, Command::Action(Action::Undo));
+    }
+    // Each its own way, by a grade or by effects as the panels set them.
+    let by = [[0.0, 5.0], [0.0, -5.0], [4.0, 0.0]];
+    let shift = |m: &mut Mask, by: [f64; 2]| (m.x, m.y) = (m.x.map(|x| x + by[0]), m.y.map(|y| y + by[1]));
+    go(&mut h, 16);
+    for (n, by) in by.iter().take(2).enumerate() {
+        let mut fx = ClipFx::of(&clip_of(&h, &clip));
+        shift(&mut fx.effects.as_mut().unwrap().masks.as_mut().unwrap()[n], *by);
+        run(&mut h, Command::SetFx(clip.clone(), Box::new(fx)));
+    }
+    let mut c = clip_of(&h, &clip);
+    shift(WINDOW.of_mut(&mut c).unwrap(), by[2]);
+    run(&mut h, Command::SetGrade(clip.clone(), Box::new(grade::copy_grade(&c))));
+    let saved = dir.join("each.splice");
+    h.state_mut().run(Command::SaveAs(saved.clone())).unwrap();
+    common::settle(h.state_mut());
+    h.state_mut().run(Command::Open(saved)).unwrap();
+    common::settle(h.state_mut());
+    settle(&mut h);
+    for target in all {
+        forward(&mut h, target, 16);
+    }
+    // Where each is drawn, off the thing, percent.
+    for (frame, moved) in [(0, false), (8, false), (15, false), (16, true), (40, true)] {
+        go(&mut h, frame);
+        let placed = h.state().program.renderer.placement(&clip).unwrap();
+        for (target, by) in all.into_iter().zip(by) {
+            let m = mask_of(&h, &clip, target);
+            let pose = &placed.tracks.iter().find(|t| t.0 == target).unwrap().1;
+            let at = pose.apply(m.x.unwrap() / 100.0, m.y.unwrap() / 100.0);
+            let is = along(frame as f64);
+            let off = [at.0 * 100.0 - (is[0] + 0.5) / 6.4, at.1 * 100.0 - (is[1] + 0.5) / 3.6];
+            let to = if moved { by } else { [0.0; 2] };
+            let far = (off[0] - to[0]).hypot(off[1] - to[1]);
+            assert!(far < 0.2, "{target:?}, frame {frame}: {off:.2?}, not {to:?}");
+        }
+    }
 }

@@ -49,6 +49,8 @@ const SIZE: f64 = 130.0;
 /// to go on for a while without.
 const SURE: f64 = 0.45;
 const CARRIED: f64 = 0.4;
+/// The share of it in the picture from which it was not lost by leaving it.
+const INSIDE: f64 = 0.75;
 /// How like its picture a point is that needs no successor.
 const WELL: f32 = 0.92;
 /// Frames in a row it may not be found in at all.
@@ -941,8 +943,17 @@ impl Tracker {
                 self.blind += 1;
                 Ok(State::Blind)
             }
+            Err(Lost::Out) => Err(self.left()),
             Err(why) => Err(why),
         }
+    }
+
+    /// Whether it did leave the picture. Where it seemed to be in the last one may be anywhere:
+    /// this goes by where it was, gone on as it went.
+    fn left(&mut self) -> Lost {
+        let by = self.speed.map(|v| v * f64::from(self.blind + 1));
+        self.now.at = [self.now.at[0] + by[0], self.now.at[1] + by[1]];
+        if self.share_in() < INSIDE { Lost::Out } else { Lost::Covered }
     }
 
     /// From `a`, the last picture it was seen in, to `b`. Whether most of it was there.
@@ -1577,6 +1588,48 @@ mod tests {
         // All at once.
         let (_, stop) = run(&Scene { cover: Some(|t| if t < 10.0 { 0.0 } else { 480.0 }), ..Default::default() }, 100);
         assert_eq!(stop, Some((10, Lost::Covered)));
+    }
+
+    #[test]
+    fn what_is_lost_inside_the_picture_has_not_left_it() {
+        let scene = Scene { thing: |t| ([60.0 + 4.0 * t, 130.0], 1.0, 0.0), ..Default::default() };
+        let t = |middle: f64| {
+            let first = Arc::new(scene.at(0));
+            Tracker::new(&first, 1.0, 24.0, Box::new(Circle([middle, 130.0], 40.0))).unwrap()
+        };
+        assert_eq!(t(200.0).left(), Lost::Covered);
+        assert_eq!(t(10.0).left(), Lost::Out, "half of it was out");
+        let mut going = t(50.0);
+        going.speed = [-20.0, 0.0];
+        assert_eq!(going.left(), Lost::Covered);
+        // Three frames later it is.
+        let mut going = t(50.0);
+        (going.speed, going.blind) = ([-20.0, 0.0], 2);
+        assert_eq!(going.left(), Lost::Out);
+    }
+
+    /// Two frames in which nothing is to be seen: what is round the thing is known after them as
+    /// before, and so is how fast it goes.
+    #[test]
+    fn what_was_known_before_a_blind_frame_is_known_after_it() {
+        let scene = Scene {
+            thing: |t| ([120.0 + 9.0 * t, 130.0], 1.0, 0.0),
+            light: |t| if (6.0..8.0).contains(&t) { (0.0, 0.5) } else { (1.0, 0.0) },
+            ..Default::default()
+        };
+        let mut t = Tracker::new(&Arc::new(scene.at(0)), 1.0, 24.0, Box::new(Circle([120.0, 130.0], 55.0))).unwrap();
+        for i in 1..=5 {
+            assert_eq!(t.step(Arc::new(scene.at(i))), Ok(State::Sure), "{i}");
+        }
+        let (world, round) = (t.world, t.round.clone());
+        assert!(world.is_some() && round.len() >= 12);
+        for i in 6..=7 {
+            assert_eq!(t.step(Arc::new(scene.at(i))), Ok(State::Blind), "{i}");
+            assert!(t.world == world && t.round == round, "{i}");
+        }
+        assert_eq!(t.step(Arc::new(scene.at(8))), Ok(State::Sure));
+        assert!(t.world.is_some());
+        assert!((t.speed[0] - 9.0).abs() < 0.5 && t.speed[1].abs() < 0.5, "{:?}", t.speed);
     }
 
     /// Half of it is covered from one frame to the next: the points there are not believed, one by

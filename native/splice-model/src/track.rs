@@ -11,7 +11,10 @@
 //!
 //! **It is apart from the mask's own values.** A mask's position, size, rotation and their
 //! keyframes are what the user set; the track moves, scales and turns the mask they make. A mask
-//! moved by hand goes on following.
+//! moved by hand goes on following. Where it was before the user moved it, and at which frame, is
+//! kept in the track ([`Moved`]) until something is tracked again: from that frame on the user has
+//! put it right, and what was tracked on the other side of it stays where it was drawn. It is in
+//! the project, not beside it, so undoing and redoing, copying and saving take it along.
 //!
 //! **Runs.** Each is one unbroken stretch of frames, measured from one start. A run's `anchor` is
 //! the point of the user's mask (fractions of the picture) that its samples say the place of; the
@@ -35,6 +38,7 @@ use crate::edit::resolve_subclip;
 use crate::js::{self, array, finite, get, has, plain_object, string};
 use crate::schema::{Clip, ClipColor, Extra, Mask, Media, Project};
 use crate::time::Time;
+use crate::validate::features::MASK_PROPS;
 
 /// Samples a track has at most, in all its runs: three hours at 60 a second.
 pub const MAX_SAMPLES: usize = 648_000;
@@ -73,9 +77,22 @@ pub struct Track {
     pub rotation: Option<bool>,
     /// The measured stretches, in the order of their times.
     pub runs: Vec<Run>,
+    /// The user has moved the mask since.
+    pub moved: Option<Moved>,
     /// Unknown fields.
     #[serde(flatten)]
     pub extra: Extra,
+}
+
+/// Where the user moved a mask by hand, once it had a track.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Moved {
+    /// The time of the source at the frame it was done at, microseconds.
+    pub time: i64,
+    /// The mask's own x, y, width, height and rotation before (the first time at this frame).
+    pub from: [Option<f64>; 5],
+    /// The same after. A mask that is not there any more was moved by something else since.
+    pub to: [Option<f64>; 5],
 }
 
 /// An unbroken stretch of frames.
@@ -390,7 +407,57 @@ pub enum End {
     Lost(i64),
 }
 
+fn placed(m: &Mask) -> [Option<f64>; 5] {
+    [m.x, m.y, m.width, m.height, m.rotation]
+}
+
+/// Whether keyframes say where a mask is: they say for themselves where it was before.
+fn keyed(c: &Clip, target: Target) -> bool {
+    let list = |f: &str| c.keyframes.as_ref().and_then(|k| k.get(&target.key(f))).is_some_and(|k| !k.is_empty());
+    ["x", "y", "width", "height", "rotation"].into_iter().any(list)
+}
+
+/// After an edit by hand of a clip's masks or grade, the playhead at `time` of its source (`was`:
+/// the clip before): keeps in the track of a mask that was moved where it was.
+pub fn note_moved(was: &Clip, now: &mut Clip, time: Option<Time>) {
+    let masks = now.effects.as_ref().and_then(|e| e.masks.as_ref()).map_or(0, Vec::len);
+    let windows = crate::secondary::list(now).iter().map(|s| Target::Window(s.id));
+    for target in (0..masks).map(Target::Mask).chain(windows).collect::<Vec<_>>() {
+        let (Some(old), Some(new)) = (target.of(was), target.of(now)) else { continue };
+        let (from, to) = (placed(old), placed(new));
+        let (Some(t), Some(u)) = (&old.track, &new.track) else { continue };
+        if from == to || !t.same(u) || keyed(now, target) {
+            continue;
+        }
+        let moved = time.map(micros).map(|time| {
+            let first = t.moved.as_ref().filter(|m| (m.time - time).abs() <= NEAR && m.to == from);
+            Moved { time, from: first.map_or(from, |m| m.from), to }
+        });
+        if let Some(t) = target.of_mut(now).and_then(|m| m.track.as_mut()) {
+            t.moved = moved;
+        }
+    }
+}
+
+/// A mask of a clip as it was before the user put it right at the frame that shows `time` of the
+/// source; `None`: that was not the last thing that moved it.
+pub fn before_moved(c: &Clip, target: Target, time: Time) -> Option<Mask> {
+    let mask = target.of(c)?;
+    let m = mask.track.as_ref()?.moved.as_ref()?;
+    if (m.time - micros(time)).abs() > NEAR || m.to != placed(mask) || keyed(c, target) {
+        return None;
+    }
+    let [x, y, width, height, rotation] = m.from;
+    Some(Mask { x, y, width, height, rotation, ..mask.clone() })
+}
+
 impl Track {
+    /// Whether it is the same track, wherever the user has moved its mask since.
+    pub fn same(&self, other: &Track) -> bool {
+        let of = |t: &Track| (t.scale, t.rotation);
+        self.file == other.file && of(self) == of(other) && self.runs == other.runs
+    }
+
     fn count(&self) -> usize {
         self.runs.iter().map(|r| r.path.list().len()).sum()
     }
@@ -465,7 +532,7 @@ impl Track {
         Ok(Track { runs: self.runs.iter().map(run).collect::<Result<_, _>>()?, ..self.clone() })
     }
 
-    /// `old` with `run` put in, whose first and last frames are such `ends`: the frames it
+    /// `old` (as it is drawn: a mask that was moved is [`Track::as_before`] first) with `run` put in, whose first and last frames are such `ends`: the frames it
     /// measured are replaced, all others stay but those an end says otherwise of. `aspect` is the
     /// picture's. With it, how many frames of the old track were taken away.
     pub fn joined(
@@ -561,6 +628,7 @@ impl Track {
             scale: old.and_then(|t| t.scale),
             rotation: old.and_then(|t| t.rotation),
             runs: joined,
+            moved: None,
             extra: old.map(|t| t.extra.clone()).unwrap_or_default(),
         };
         if track.count() > MAX_SAMPLES || track.runs.len() > MAX_RUNS {
@@ -603,6 +671,22 @@ pub(crate) fn validate(track: &Value, what: &str) -> Result<(), String> {
     for flag in ["scale", "rotation"] {
         if has(track, flag) && js::boolean(get(track, flag)).is_none() {
             return bad(format!("{flag} must be true or false"));
+        }
+    }
+    if has(track, "moved") {
+        let moved = get(track, "moved");
+        let time = moved.and_then(|m| get(m, "time")).and_then(|t| t.as_i64());
+        let place = |f: &str| {
+            let list = moved.and_then(|m| array(get(m, f)));
+            list.is_some_and(|l| {
+                l.len() == 5
+                    && l.iter().zip(MASK_PROPS).all(|(v, (_, least, most))| {
+                        v.is_null() || finite(Some(v)).is_some_and(|v| (least..=most).contains(&v))
+                    })
+            })
+        };
+        if !time.is_some_and(|t| (0..=(LATEST * TIME) as i64).contains(&t)) || !place("from") || !place("to") {
+            return bad("where its mask was moved from is not one".into());
         }
     }
     let Some(runs) = array(get(track, "runs")).filter(|r| (1..=MAX_RUNS).contains(&r.len())) else {
@@ -721,7 +805,14 @@ mod tests {
     }
 
     fn track(runs: Vec<Run>) -> Track {
-        Track { file: "f".into(), scale: Some(true), rotation: Some(true), runs, extra: Default::default() }
+        Track {
+            file: "f".into(),
+            scale: Some(true),
+            rotation: Some(true),
+            runs,
+            moved: None,
+            extra: Default::default(),
+        }
     }
 
     /// Tracked on from its first frame, to where it was to go.

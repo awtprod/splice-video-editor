@@ -326,13 +326,14 @@ fn plans(fine: f64) -> Vec<Plan> {
             vec![all(&behind), Layer::new(&skin, Shape::Head(75.0, 95.0, |t| 0.52 * (t * 0.9).sin()), walks_slow)],
             ALL..=ALL,
         ),
+        // (How long it holds is chance: another encoding of the same film ends after 22 frames.)
         Plan {
             most: 5.0,
             ..base(
                 "head-turns-50",
                 8.0,
                 vec![all(&behind), Layer::new(&skin, Shape::Head(75.0, 95.0, |t| 0.87 * (t * 1.3).sin()), walks_slow)],
-                150..=ALL,
+                12..=ALL,
             )
         },
         Plan {
@@ -427,7 +428,8 @@ fn follow(c: &Case, dir: &Path) -> (String, Option<String>) {
     if !path.exists() {
         // (As a camera or a phone might: not clean.)
         let codec = match tm::has_encoder("libx264") {
-            true => "-c:v libx264 -preset veryfast -crf 26 -pix_fmt yuv420p -g 120",
+            // (As many threads everywhere: they change what it makes of a picture.)
+            true => "-c:v libx264 -threads 4 -preset veryfast -crf 26 -pix_fmt yuv420p -g 120",
             false => "-c:v mpeg4 -q:v 5 -pix_fmt yuv420p -g 120",
         };
         c.film.write(&path, &codec.split(' ').collect::<Vec<_>>());
@@ -442,8 +444,7 @@ fn follow(c: &Case, dir: &Path) -> (String, Option<String>) {
         "clips": [{"id": "c", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": c.film.seconds,
             "in": 0, "effects": {"masks": [mask]}}]});
     let project = splice_model::migrate::open_any(&project.to_string()).expect("the project opens").project;
-    let job =
-        track::prepare(&project, "c", Target::Mask(0), 0, Way::Forward, None, None).expect("there is something to do");
+    let job = track::prepare(&project, "c", Target::Mask(0), 0, Way::Forward, None).expect("there is something to do");
     let all = c.film.frames();
     let head = format!("{:<24}{:>5}", c.name, c.width);
     let (list, why) = match track::run(&job, &path, None, &mut |_, _| Go::On) {
