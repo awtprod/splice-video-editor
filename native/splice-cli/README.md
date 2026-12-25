@@ -30,7 +30,7 @@ relative and `--media-root` paths, the frames of a RAW sequence), and `raw devel
 frames, by any name (a link, `..`, letter case): exit status 2, before any work. Any other existing
 file is replaced, once the new one is complete, and keeps its permissions, while it is written too
 (its access list, POSIX ACL, too on Linux; where its group cannot be given to the new file, the group may do only what others may,
-and where its access list cannot, only the owner may do anything; a device or a pipe is written directly, and `/dev/stdout` is written on from where it is, so `>> log` keeps what the log held). `--report`
+and where its access list cannot, only the owner may do anything; a device or a pipe is written directly, and `/dev/stdout` (or a link to it) is written on from where it is, so `>> log` keeps what the log held). `--report`
 cannot name the exported file; a report that cannot be written ends with status 2 and says where the finished movie is. Ctrl-C, SIGTERM or a closed terminal stops an export and leaves its destination
 as it was (on Windows Ctrl-C and Ctrl-Break; closing the console window ends the program at once
 and can leave its temporary file).

@@ -172,13 +172,26 @@ enum Out {
     Stream(i32),
 }
 
-/// The open stream a name stands for.
+/// The open stream a name stands for, or a link that leads to one.
 fn stream_of(out: &Path) -> Option<i32> {
-    match out.to_str().filter(|_| cfg!(unix))? {
-        "/dev/stdout" => Some(1),
-        "/dev/stderr" => Some(2),
-        n => n.strip_prefix("/dev/fd/").or_else(|| n.strip_prefix("/proc/self/fd/"))?.parse().ok().filter(|n| *n >= 0),
+    let mut at = cfg!(unix).then(|| out.to_path_buf())?;
+    let open = std::fs::canonicalize("/dev/fd").ok();
+    // (As many links as the system follows.)
+    for _ in 0..40 {
+        match at.to_str() {
+            Some("/dev/stdout") => return Some(1),
+            Some("/dev/stderr") => return Some(2),
+            _ => {}
+        }
+        let name = at.file_name()?;
+        let dir = at.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let dir = std::fs::canonicalize(dir).ok()?;
+        if Some(&dir) == open.as_ref() {
+            return name.to_str()?.parse().ok().filter(|n| *n >= 0);
+        }
+        at = dir.join(std::fs::read_link(dir.join(name)).ok()?);
     }
+    None
 }
 
 #[cfg(unix)]

@@ -244,7 +244,7 @@ impl Document {
     /// Splice never writes the native format over the original.
     pub fn save_target(&self, path: Option<&Path>) -> Result<PathBuf, String> {
         let mut path = match path.or(self.path.as_deref()) {
-            Some(p) => p.to_path_buf(),
+            Some(p) => in_full(p),
             None => return Err("Choose where to save the project.".into()),
         };
         if path.extension().is_none() {
@@ -630,9 +630,7 @@ impl Document {
     /// folder stays the same.
     fn names_from(&self, new_dir: &Path) -> Option<impl Fn(&str) -> Option<String> + use<>> {
         let old_dir = self.base_dir().map(Path::to_path_buf)?;
-        // Ordinary paths (not Windows' verbatim `\\?\` form): what is computed here is stored.
-        let canon = |d: &Path| std::fs::canonicalize(d).map(|c| crate::guard::plain(&c)).unwrap_or_else(|_| lexical(d));
-        let (old_c, new_c) = (canon(&old_dir), canon(new_dir));
+        let (old_c, new_c) = (resolved(&old_dir), resolved(new_dir));
         (old_c != new_c).then_some(move |v: &str| {
             let abs = relative_file(v, &old_c)?;
             let Some(out) = relative_to(&new_c, &abs) else { return Some(abs.to_string_lossy().into_owned()) };
@@ -697,6 +695,18 @@ impl Document {
 pub fn write_project(path: &Path, project: &ValidProject) -> Result<(), String> {
     crate::writer::write_file(path, save_native(project).as_bytes(), 0, None)
         .map_err(|e| format!("Could not save {}: {e}", path.display()))
+}
+
+/// `p` from the root (one given by name in a terminal is in the folder that is current now; a
+/// drive's letter alone, on Windows, stands for that drive's).
+pub(crate) fn in_full(p: &Path) -> PathBuf {
+    std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// Folder `d` with its links followed: what `..` in a name in it goes out of. An ordinary path (not
+/// Windows' verbatim `\\?\` form): what is worked out from it is stored.
+pub(crate) fn resolved(d: &Path) -> PathBuf {
+    std::fs::canonicalize(d).map(|c| crate::guard::plain(&c)).unwrap_or_else(|_| lexical(d))
 }
 
 /// `p` with `.` and `..` folded away (without touching the filesystem).
@@ -1052,5 +1062,32 @@ mod tests {
         assert!(d.title().starts_with('•'));
         d.editor.undo();
         assert!(!d.dirty(), "undoing back to the saved state is clean");
+    }
+    /// From another drive no name leads to the file relative to the folder: it is named in full.
+    #[test]
+    fn a_file_on_another_drive_is_named_in_full() {
+        // (No such folders: they are taken as they are written.)
+        let (a, b) = if cfg!(windows) { ("C:\\none-a\\p", "D:\\none-b") } else { ("/none-a/p", "/none-b") };
+        let mut d = Document::new("Cut", 1920, 1080, FrameRate::whole(25).unwrap());
+        d.path = Some(Path::new(a).join("first.splice"));
+        let full = Path::new(a).join("shot.mov").to_string_lossy().into_owned();
+        assert_eq!(d.names_from(Path::new(b)).unwrap()("shot.mov"), Some(full.clone()));
+        assert_eq!(d.names_from(&Path::new(a).join("q")).unwrap()("shot.mov").as_deref(), Some("../shot.mov"));
+        assert_eq!(d.names_from(Path::new(b)).unwrap()(&full), None, "as it is");
+    }
+
+    /// A project is kept by its whole path, whatever it was opened by.
+    #[test]
+    fn a_project_s_path_is_made_whole() {
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(in_full(Path::new("first.splice")), here.join("first.splice"));
+        let d = Document::new("Cut", 1920, 1080, FrameRate::whole(25).unwrap());
+        assert_eq!(d.save_target(Some(Path::new("first.splice"))).unwrap(), here.join("first.splice"));
+        #[cfg(windows)]
+        {
+            // The drive's letter alone: from the folder that is current on it.
+            let drive = here.to_str().unwrap().get(..2).filter(|d| d.ends_with(':')).unwrap();
+            assert_eq!(in_full(Path::new(&format!("{drive}first.splice"))), here.join("first.splice"));
+        }
     }
 }

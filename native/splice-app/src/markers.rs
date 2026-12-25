@@ -113,6 +113,44 @@ pub struct MarkersView {
     pub scope: Scope,
     /// A row being edited: (marker id, name, note) as typed.
     pub editing: Option<(String, String, String)>,
+    /// The same marker as its fields last had it from the project: what differs has been typed.
+    from: Option<(String, String, String)>,
+}
+
+impl MarkersView {
+    /// Goes on with the editor `editing`, or ends it: at another project or sequence, whose
+    /// markers may have the same ids.
+    pub(crate) fn edit_on(&mut self, editing: Option<(String, String, String)>) {
+        if editing.is_none() {
+            self.from = None;
+        }
+        self.editing = editing;
+    }
+
+    /// What the fields of marker `row` last had from the project.
+    fn from(&self, row: &Row) -> (String, String, String) {
+        let from = self.from.clone().filter(|f| f.0 == row.id);
+        from.unwrap_or_else(|| (row.id.clone(), row.name.clone(), row.note.clone().unwrap_or_default()))
+    }
+
+    /// A field nothing was typed in shows what the project has by now (after an undo).
+    fn follow(&mut self, rows: &[Row]) {
+        let Some(row) = self.editing.as_ref().and_then(|e| rows.iter().find(|r| r.id == e.0)) else { return };
+        let mut from = self.from(row);
+        let (_, name, note) = self.editing.as_mut().expect("editing");
+        for (text, from, now) in
+            [(name, &mut from.1, row.name.as_str()), (note, &mut from.2, row.note.as_deref().unwrap_or_default())]
+        {
+            let typed = text.trim() != from.trim();
+            if !typed && from != now {
+                *text = now.to_string();
+            }
+            if !typed || text.trim() == now.trim() {
+                *from = now.to_string();
+            }
+        }
+        self.from = Some(from);
+    }
 }
 
 /// A marker list for other applications: `csv` (Name, In, Out, Duration, Colour, Kind, Note)
@@ -184,14 +222,18 @@ impl SpliceApp {
         Ok(dest)
     }
 
-    /// The marker being edited and the change, when its name or note differs from what was typed.
+    /// The marker being edited and what was typed in its fields, when that is not in the project.
     pub(crate) fn marker_typed(&self) -> Option<(String, MarkerPatch)> {
         let (id, name, note) = self.markers.editing.as_ref()?;
         let row = rows(self.doc.project()).into_iter().find(|r| r.id == *id)?;
-        let name = name.trim();
-        let same = row.name == name && row.note.as_deref().unwrap_or_default() == note;
-        let patch = MarkerPatch { name: Some(name.to_string()), note: Some(note.clone()), ..Default::default() };
-        (!same).then(|| (id.clone(), patch))
+        let from = self.markers.from(&row);
+        let note_now = row.note.as_deref().unwrap_or_default();
+        let patch = MarkerPatch {
+            name: Some(name.trim()).filter(|n| *n != from.1.trim() && *n != row.name).map(str::to_string),
+            note: Some(note).filter(|n| **n != from.2 && *n != note_now).cloned(),
+            ..Default::default()
+        };
+        (patch.name.is_some() || patch.note.is_some()).then(|| (id.clone(), patch))
     }
 
     /// Takes the name and note typed for a marker, as its Save does.
@@ -211,6 +253,7 @@ impl SpliceApp {
         }
         let p = self.doc.project().clone();
         let all = rows(&p);
+        self.markers.follow(&all);
         let shown: Vec<&Row> = all
             .iter()
             .filter(|r| self.markers.color.as_ref().is_none_or(|c| r.color.as_deref().unwrap_or("green") == c))
@@ -313,12 +356,12 @@ impl SpliceApp {
                     });
                     if save {
                         // (The fields stay until it is saved.)
-                        let (id, name, note) = self.markers.editing.clone().expect("editing");
-                        let patch =
-                            MarkerPatch { name: Some(name.trim().to_string()), note: Some(note), ..Default::default() };
-                        self.pending.push(Command::EditMarker(id, Some(Box::new(patch))));
+                        self.take_marker_texts();
+                        if self.marker_typed().is_none() {
+                            self.markers.edit_on(None);
+                        }
                     } else if cancel {
-                        self.markers.editing = None;
+                        self.markers.edit_on(None);
                     }
                 } else {
                     let resp = ui.add(
@@ -327,7 +370,9 @@ impl SpliceApp {
                     );
                     if resp.on_hover_text("Double-click to rename or add a note").double_clicked() {
                         self.take_marker_texts();
-                        self.markers.editing = Some((r.id.clone(), r.name.clone(), r.note.clone().unwrap_or_default()));
+                        let row = (r.id.clone(), r.name.clone(), r.note.clone().unwrap_or_default());
+                        self.markers.from = Some(row.clone());
+                        self.markers.edit_on(Some(row));
                     }
                 }
                 if ui.link(RichText::new(tc.label(r.at)).monospace()).on_hover_text("Go to the marker").clicked() {

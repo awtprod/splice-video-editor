@@ -55,6 +55,8 @@ impl BinsView {
 pub struct InspectorState {
     /// The clip the buffer holds.
     pub clip: Option<ClipId>,
+    /// That clip as the buffer was filled from it.
+    from: Option<std::sync::Arc<splice_model::schema::Clip>>,
     pub name: String,
     pub opacity: f64,
     pub scale: f64,
@@ -559,7 +561,8 @@ impl SpliceApp {
     }
 
     fn rename_prompt(&mut self, ui: &mut Ui) {
-        let Some((id, mut name)) = self.bins.renaming.take() else { return };
+        // (A dialog has the keyboard while it is open.)
+        let Some((id, mut name)) = self.bins.renaming.take_if(|_| self.dialog.is_none()) else { return };
         let mut keep = true;
         egui::Window::new("Rename media").collapsible(false).resizable(false).show(ui.ctx(), |ui| {
             let r = ui.text_edit_singleline(&mut name);
@@ -885,7 +888,7 @@ impl SpliceApp {
         let p = self.doc.project().clone();
         // (While one of its fields is typed in it stays with its clip, whatever is selected
         // meanwhile: files dropped on the timeline that have been read.)
-        let typed_in = self.inspector.clip.clone().filter(|i| self.was_typing && p.clip(i).is_some());
+        let typed_in = self.inspector.clip.clone().filter(|i| self.typing.text && p.clip(i).is_some());
         let selected = self.doc.editor.selected.clone().filter(|i| self.selection.contains(i));
         let Some(id) = typed_in.or(selected) else {
             ui.label(RichText::new("Select a clip to see its properties.").color(theme::MUTED));
@@ -893,10 +896,16 @@ impl SpliceApp {
         };
         let Some(clip) = p.clip(&id).cloned() else { return };
         let media = p.media_of(&clip).cloned();
-        if self.inspector.clip.as_ref() != Some(&id) {
+        let same = self.inspector.clip.as_ref() == Some(&id);
+        // (Nor does it write back what an undo has taken away: filled again when the clip changes,
+        // but for what is being typed.)
+        let filled = self.inspector.from.as_ref().is_some_and(|f| std::sync::Arc::ptr_eq(f, &clip));
+        if !same || !(filled || self.typing.text) {
             let t = clip.transform.clone();
+            let title = std::mem::take(&mut self.inspector.title);
             self.inspector = InspectorState {
                 clip: Some(id.clone()),
+                from: Some(clip.clone()),
                 name: clip.title.clone().unwrap_or_default(),
                 opacity: clip.opacity.unwrap_or(100.0),
                 scale: t.as_ref().and_then(|t| t.scale).unwrap_or(100.0),
@@ -904,7 +913,7 @@ impl SpliceApp {
                 y: t.as_ref().and_then(|t| t.y).unwrap_or(0.0),
                 rotation: t.as_ref().and_then(|t| t.rotation).unwrap_or(0.0),
                 speed: clip.speed() * 100.0,
-                title: Default::default(),
+                title: if same { title } else { Default::default() },
             };
         }
         let tc = p.timecode();

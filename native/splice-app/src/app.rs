@@ -386,11 +386,7 @@ pub struct SpliceApp {
     /// The title and action safe areas show on the program monitor.
     pub safe_areas: bool,
     pub titles: crate::title_drag::TitlesView,
-    /// Whether a text field had the keyboard when the last frame ended.
-    pub(crate) was_typing: bool,
-    /// What saves, opens or closes the project, asked for while something is typed: done once the
-    /// fields have been left and what was typed in them is taken.
-    after_typing: Vec<Command>,
+    pub(crate) typing: crate::typing::Typing,
     /// Where the source picture was drawn last frame.
     pub source_rect: Option<egui::Rect>,
     /// Saves, autosaves and folder listings running off the interface thread.
@@ -557,8 +553,7 @@ impl SpliceApp {
             captions: Default::default(),
             safe_areas: false,
             titles: Default::default(),
-            was_typing: false,
-            after_typing: Vec::new(),
+            typing: Default::default(),
             source_rect: None,
             background: Default::default(),
             generation: 0,
@@ -751,6 +746,8 @@ impl SpliceApp {
         self.timeline = TimelineView::default();
         self.inspector = InspectorState::default();
         self.bins = BinsView::default();
+        self.captions = Default::default();
+        self.markers.edit_on(None);
         self.probed.clear();
         self.thumbs.clear();
         self.program.rendered = None;
@@ -1431,7 +1428,7 @@ impl SpliceApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
         }
-        self.was_typing = ctx.egui_wants_keyboard_input();
+        self.note_typing(&ctx);
         phases.mark("end of frame");
         let total = started.elapsed().as_secs_f64() * 1e3;
         self.frame_stats.ui_ms.push(total);
@@ -1488,7 +1485,7 @@ impl SpliceApp {
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
             if ctx.egui_wants_keyboard_input() || self.marker_typed().is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.after_typing.push(Command::Quit);
+                self.typing.after.push(Command::Quit);
                 ctx.request_repaint();
             } else if self.doc.dirty() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -1534,13 +1531,17 @@ impl SpliceApp {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        let full = self.full_screen.take_keys();
-        // (Keys pressed in the other window meanwhile are dropped, not kept for afterwards.)
-        if self.dialog.is_some() {
+        if !self.hold_keys(ctx) {
             return;
         }
+        let mut full = self.full_screen.take_keys();
+        let dialog = self.dialog.is_some();
+        if dialog {
+            // (Keys pressed in the other window meanwhile are dropped, not kept for afterwards.)
+            full.clear();
+        }
         let typing = ctx.egui_wants_keyboard_input();
-        let left = self.was_typing && !typing;
+        let left = self.typing.keyboard && !typing;
         if !full.is_empty() {
             // What they are meant for is the picture they were pressed over.
             self.focus = Focus::Program;
@@ -1565,11 +1566,17 @@ impl SpliceApp {
         let presses = presses.into_iter().filter(|p| !(left && p.0.0 == egui::Key::Escape)).map(|p| (p, typing));
         for (((key, physical, mods), read), typing) in presses.chain(full.into_iter().map(|k| ((k, None), false))) {
             // Keys of a mode (multicam angles, trim mode) come first.
-            if !typing && let Some(c) = self.mode_key(key, mods) {
+            if !typing
+                && !dialog
+                && let Some(c) = self.mode_key(key, mods)
+            {
                 self.pending.push(c);
                 continue;
             }
             let Some(action) = self.keymap.lookup(key, physical, mods) else { continue };
+            if !self.dialog_allows(action) {
+                continue;
+            }
             // While a text field has the keyboard only the project commands with Ctrl work.
             let anywhere = matches!(
                 action,
@@ -1590,26 +1597,11 @@ impl SpliceApp {
                 None => Command::Action(action),
             };
             if anywhere && (typing || self.markers.editing.is_some()) {
-                self.after_typing.push(command);
+                self.typing.after.push(command);
             } else {
                 self.pending.push(command);
             }
         }
-    }
-
-    /// Before what waits in `after_typing`: the field typed in is left (it takes what was typed
-    /// when it is drawn next, so the rest waits for that), and a marker's texts are taken.
-    fn leave_fields(&mut self, ctx: &egui::Context) {
-        if self.after_typing.is_empty() {
-            return;
-        }
-        if let Some(field) = ctx.memory(egui::Memory::focused) {
-            ctx.memory_mut(|m| m.surrender_focus(field));
-            ctx.request_repaint();
-            return;
-        }
-        self.take_marker_texts();
-        self.pending.append(&mut self.after_typing);
     }
 
     /// A key a mode takes before the keymap.

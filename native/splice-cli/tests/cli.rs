@@ -328,7 +328,12 @@ fn small_outputs_never_leave_half_a_file() {
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         // A log that the shell opened keeps what it holds, and gets the rest after it.
         let log = dir.join("log.txt");
-        for name in ["/dev/stdout", "/dev/fd/1", "/proc/self/fd/1"] {
+        // (Links too: one to the name, one to that in its own folder.)
+        let (link, second) = (dir.join("to-stdout"), dir.join("to-link"));
+        std::os::unix::fs::symlink("/dev/stdout", &link).unwrap();
+        std::os::unix::fs::symlink("to-stdout", &second).unwrap();
+        let links = [link.to_str().unwrap(), second.to_str().unwrap()];
+        for name in ["/dev/stdout", "/dev/fd/1", "/proc/self/fd/1"].into_iter().chain(links) {
             if !Path::new(name).exists() {
                 continue;
             }
@@ -342,6 +347,10 @@ fn small_outputs_never_leave_half_a_file() {
             let parts = ["before\n{", "\"frames\"", "}wrote "].map(|t| held.find(t));
             assert!(parts.is_sorted() && parts[0] == Some(0), "{name}: {held}");
         }
+        // The errors' stream is the other one.
+        let o = splice(&["convert", &p, "/dev/stderr"]);
+        assert!(o.status.success() && String::from_utf8_lossy(&o.stderr).contains("\"clips\""));
+        assert!(!String::from_utf8_lossy(&o.stdout).contains("\"clips\""));
     }
 }
 

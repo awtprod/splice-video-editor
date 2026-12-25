@@ -246,27 +246,41 @@ fn a_caption_and_a_clip_s_name_are_kept() {
     let at = on_timeline(&h, &ids[1].1);
     click_at(&mut h, at);
     assert_eq!((text(&h, &ids[0].1), text(&h, &ids[1].1)), ("The first tone".into(), String::new()));
+
+    // Undone, and the field looked at with nothing typed: the name is not written back.
+    let first = on_timeline(&h, &ids[0].1);
+    click_at(&mut h, first);
+    press(&mut h, Modifiers::COMMAND, Key::Z);
+    steps(&mut h, 2);
+    let undone = |h: &App<'_>| (text(h, &ids[0].1), h.state().doc.editor.redo_depth());
+    assert_eq!(undone(&h), (String::new(), 1));
+    click(&mut h, "Name");
+    click_at(&mut h, at);
+    assert_eq!(undone(&h), (String::new(), 1), "nothing was typed");
+}
+
+/// Double-clicks marker `i`'s name.
+fn open_marker(h: &mut App<'_>, i: usize) {
+    let name = marker(h, i).0;
+    let at = h.get_by_label(&name).rect().center();
+    h.event(Event::PointerMoved(at));
+    // (A step is a quarter of a second; three clicks in a second and a half are another thing.)
+    h.ctx.options_mut(|o| o.input_options.max_double_click_delay = 0.6);
+    steps(h, 6);
+    for _ in 0..2 {
+        for pressed in [true, false] {
+            let modifiers = Modifiers::NONE;
+            h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers });
+        }
+        h.step();
+    }
+    steps(h, 2);
 }
 
 #[test]
 fn a_marker_s_name_and_note_are_kept() {
     let (mut h, _, two) = two_titles("typing-marker", Tab::Markers);
-    let open = |h: &mut App<'_>, i: usize| {
-        let name = marker(h, i).0;
-        let at = h.get_by_label(&name).rect().center();
-        h.event(Event::PointerMoved(at));
-        // (A step is a quarter of a second; three clicks in a second and a half are another thing.)
-        h.ctx.options_mut(|o| o.input_options.max_double_click_delay = 0.6);
-        steps(h, 6);
-        for _ in 0..2 {
-            for pressed in [true, false] {
-                let modifiers = Modifiers::NONE;
-                h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers });
-            }
-            h.step();
-        }
-        steps(h, 2);
-    };
+    let open = open_marker;
     open(&mut h, 0);
     fill(&mut h, "Name", "Applause");
     fill(&mut h, "Note", "too long");
@@ -332,4 +346,302 @@ fn undo_works_while_a_menu_has_the_keyboard() {
     let before = depth(&h);
     press(&mut h, Modifiers::COMMAND, Key::Z);
     assert_eq!((text(&h, &one), depth(&h)), ("Changed".into(), before), "the field's own undo");
+}
+
+/// Something the timeline would do: whether letters typed have become shortcuts shows in it.
+fn timeline(h: &App<'_>) -> (Vec<(Time, Time)>, Time, bool) {
+    let app = h.state();
+    let clips = app.doc.project().clips.iter().map(|c| (c.start, c.duration)).collect();
+    (clips, app.doc.editor.time, app.trim.is_some())
+}
+
+/// Ctrl+S, and letters in the redraws after it, the one in which the field is left first.
+fn save_and_type_on(h: &mut App<'_>) {
+    // (All of a key in one redraw: the harness makes one for each event it is given.)
+    let mut redraw = |key: Key, modifiers: Modifiers, text: Option<&str>| {
+        let event = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+        let events = &mut h.input_mut().events;
+        events.push(event(true));
+        events.extend(text.map(|t| Event::Text(t.into())));
+        events.push(event(false));
+        h.step();
+    };
+    redraw(Key::S, Modifiers::COMMAND, None);
+    redraw(Key::W, Modifiers::NONE, Some("w"));
+    redraw(Key::T, Modifiers::NONE, Some("t"));
+    redraw(Key::X, Modifiers::NONE, Some("x"));
+    steps(h, 2);
+}
+
+fn change(h: &mut App<'_>) {
+    h.state_mut().run(Command::AddTrack(splice_model::schema::TrackKind::Video)).unwrap();
+    h.step();
+    assert!(h.state().doc.dirty());
+}
+
+/// Saved with a field typed in: what was typed is in the file, and typing goes on in the field,
+/// no letter lost and none a shortcut.
+#[test]
+fn typing_goes_on_after_a_save() {
+    let (mut h, one, _) = two_titles("typing-on", Tab::Inspector);
+    let before = timeline(&h);
+    let leave = |h: &mut App<'_>| {
+        press(h, Modifiers::NONE, Key::Escape);
+        steps(h, 2);
+    };
+    fill(&mut h, "Text", "Typed ");
+    save_and_type_on(&mut h);
+    assert!(saved(&mut h).contains("\"Typed \""));
+    assert!(h.ctx.text_edit_focused());
+    leave(&mut h);
+    assert_eq!(text(&h, &one), "Typed wtx");
+    assert_eq!(timeline(&h), before);
+
+    // A number, whose text is not selected again.
+    fill(&mut h, "Size", "5");
+    press(&mut h, Modifiers::COMMAND, Key::S);
+    type_text(&mut h, "3");
+    leave(&mut h);
+    let style = h.state().doc.project().clip(&one).unwrap().title_style.clone().unwrap();
+    assert_eq!(style["fontSize"].as_f64(), Some(53.0));
+
+    // A line's first name puts another row above it.
+    click(&mut h, "Line styles");
+    fill(&mut h, "Name of line 1", "Place");
+    save_and_type_on(&mut h);
+    leave(&mut h);
+    let style = h.state().doc.project().clip(&one).unwrap().title_style.clone().unwrap();
+    assert_eq!(style["lines"][0]["name"], "Placewtx");
+    assert_eq!((text(&h, &one), timeline(&h)), ("Typed wtx".into(), before.clone()));
+
+    h.state_mut().show_tab(Tab::Captions);
+    steps(&mut h, 2);
+    fill(&mut h, "Caption text", "A line ");
+    save_and_type_on(&mut h);
+    assert!(saved(&mut h).contains("\"A line \""));
+    leave(&mut h);
+    assert_eq!((caption(&h), timeline(&h)), ("A line wtx".into(), before.clone()));
+
+    // A marker's editor stays open for it.
+    h.state_mut().show_tab(Tab::Markers);
+    steps(&mut h, 2);
+    open_marker(&mut h, 0);
+    fill(&mut h, "Name", "Clap");
+    save_and_type_on(&mut h);
+    assert!(saved(&mut h).contains("\"Clap\""));
+    click(&mut h, "Save");
+    steps(&mut h, 2);
+    assert_eq!((marker(&h, 0).0, timeline(&h)), ("Clapwtx".into(), before));
+    assert!(h.query_by_label("Cancel").is_none());
+}
+
+/// The prompts and lists that take the keyboard by themselves: a save is made at once and they go
+/// on; the window closes (or asks) at the first press.
+#[test]
+fn a_prompt_that_takes_the_keyboard_holds_up_no_save_and_no_closing() {
+    let dir = common::scratch("typing-rename");
+    let m = common::media(&dir);
+    let mut app = common::app(&dir);
+    let rate = FrameRate::whole(25).unwrap();
+    app.run(Command::NewProject { name: "N".into(), width: 640, height: 360, rate }).unwrap();
+    app.run(Command::Import(vec![m.tone.clone()])).unwrap();
+    common::wait_probes(&mut app);
+    let id = app.doc.project().media[0].id.clone();
+    app.run(Command::OpenSource(id.clone())).unwrap();
+    app.run(Command::Place(splice_model::edit::ops::PlaceMode::Append)).unwrap();
+    app.doc.save(Some(&dir.join("p.splice"))).unwrap();
+    app.show_tab(Tab::Bins);
+    let mut h = harness(app, None, [1600.0, 1300.0]);
+    h.state_mut().bins.renaming = Some((id.clone(), String::new()));
+    steps(&mut h, 3);
+    type_text(&mut h, "one");
+    change(&mut h);
+    let before = timeline(&h);
+    save_and_type_on(&mut h);
+    common::settle(h.state_mut());
+    assert!(!h.state().doc.dirty(), "saved while the prompt is open");
+    assert_eq!(h.state().bins.renaming, Some((id.clone(), "onewtx".into())));
+    assert_eq!(timeline(&h), before);
+    // Closing asks at once; the prompt waits under the question.
+    change(&mut h);
+    ask_to_close(&mut h);
+    assert!(matches!(h.state().dialog, Some(Dialog::Unsaved(_))), "asked about it");
+    press(&mut h, Modifiers::NONE, Key::Escape);
+    steps(&mut h, 2);
+    assert!(h.state().dialog.is_none());
+    type_text(&mut h, "!");
+    press(&mut h, Modifiers::NONE, Key::Enter);
+    steps(&mut h, 2);
+    assert_eq!(h.state().doc.project().media_by_id(&id).unwrap().name, "onewtx!");
+    drop(h);
+
+    // The list of typefaces.
+    let (mut h, one, _) = two_titles("typing-typefaces", Tab::Inspector);
+    click(&mut h, "Typeface");
+    assert!(h.query_by_label("Search typefaces").is_some(), "the list is open");
+    change(&mut h);
+    let before = (timeline(&h), text(&h, &one));
+    press(&mut h, Modifiers::COMMAND, Key::S);
+    steps(&mut h, 2);
+    common::settle(h.state_mut());
+    assert!(!h.state().doc.dirty(), "saved while the list is open");
+    assert!(h.query_by_label("Search typefaces").is_some(), "and it stays open");
+    type_text(&mut h, "w");
+    assert_eq!((timeline(&h), text(&h, &one)), before);
+    change(&mut h);
+    ask_to_close(&mut h);
+    assert!(matches!(h.state().dialog, Some(Dialog::Unsaved(_))), "asked about it");
+}
+
+/// The dialogs with fields likewise.
+#[test]
+fn a_dialog_holds_up_no_save_and_no_closing() {
+    let rename = |clip: &ClipId| {
+        Dialog::Clip(splice_app::clip_menu::ClipDialog::Rename { clip: clip.clone(), name: "x".into() })
+    };
+    let kinds: [&dyn Fn(&mut SpliceApp, &ClipId); 6] = [
+        &|app, one| app.dialog = Some(rename(one)),
+        &|app, one| {
+            let clip = one.clone();
+            app.dialog = Some(Dialog::Clip(splice_app::clip_menu::ClipDialog::Speed {
+                clip,
+                percent: 50.0,
+                reverse: false,
+                error: None,
+            }))
+        },
+        &|app, _| app.dialog = Some(Dialog::Nest { name: "x".into(), error: None }),
+        &|app, _| app.run(Command::Action(Action::SequenceSettings)).unwrap(),
+        &|app, _| app.open_export_dialog(),
+        &|app, _| app.dialog = Some(Dialog::Preferences(Box::new(app.prefs.clone()))),
+    ];
+    for (i, open) in kinds.iter().enumerate() {
+        let (mut h, one, _) = two_titles("typing-dialogs", Tab::Inspector);
+        change(&mut h);
+        open(h.state_mut(), &one);
+        steps(&mut h, 3);
+        let kind = |h: &App<'_>| h.state().dialog.as_ref().map(std::mem::discriminant);
+        let (open, before) = (kind(&h), timeline(&h));
+        assert!(open.is_some(), "{i}");
+        press(&mut h, Modifiers::COMMAND, Key::S);
+        steps(&mut h, 2);
+        common::settle(h.state_mut());
+        assert!(!h.state().doc.dirty() && kind(&h) == open, "{i}: saved, and the dialog is open still");
+        if i == 0 {
+            let typed = |h: &App<'_>| match &h.state().dialog {
+                Some(Dialog::Clip(splice_app::clip_menu::ClipDialog::Rename { name, .. })) => name.clone(),
+                _ => panic!("not open"),
+            };
+            save_and_type_on(&mut h);
+            assert!(typed(&h).contains("wtx"), "{}", typed(&h));
+        }
+        // No other key goes to the timeline.
+        press(&mut h, Modifiers::COMMAND, Key::Z);
+        assert_eq!(timeline(&h), before, "{i}");
+        change(&mut h);
+        ask_to_close(&mut h);
+        assert!(matches!(h.state().dialog, Some(Dialog::Unsaved(_))), "{i}: asked about it");
+        // Not from that question: it has a Save of its own.
+        press(&mut h, Modifiers::COMMAND, Key::S);
+        steps(&mut h, 2);
+        assert!(matches!(h.state().dialog, Some(Dialog::Unsaved(_))) && h.state().doc.dirty(), "{i}");
+    }
+}
+
+/// A marker's editor belongs to its project and its sequence, though another has a marker of the
+/// same id.
+#[test]
+fn a_marker_s_editor_ends_with_its_project() {
+    let (mut h, _, two) = two_titles("typing-marker-project", Tab::Markers);
+    let dir = h.state().doc.path.clone().unwrap().parent().unwrap().to_path_buf();
+    let other = std::fs::read_to_string(dir.join("p.splice")).unwrap().replace("Marker 1", "Chapter");
+    std::fs::write(dir.join("q.splice"), other).unwrap();
+    open_marker(&mut h, 0);
+    fill(&mut h, "Name", "Typed in the first");
+    h.state_mut().run(Command::Open(dir.join("q.splice"))).unwrap();
+    common::settle(h.state_mut());
+    steps(&mut h, 3);
+    assert!(h.query_by_label("Cancel").is_none(), "the editor is closed");
+    let at = on_timeline(&h, &two);
+    click_at(&mut h, at);
+    assert_eq!(marker(&h, 0).0, "Chapter");
+    assert!(!h.state().doc.dirty());
+
+    // The same in a nest, and out of it.
+    h.state_mut().run(Command::Select(vec![two], SelectMode::Replace)).unwrap();
+    h.state_mut().run(Command::Nest("Inner".into())).unwrap();
+    steps(&mut h, 2);
+    let nest = h.state().doc.project().media.iter().find(|m| m.nested_project.is_some()).unwrap().id.clone();
+    open_marker(&mut h, 0);
+    assert!(h.query_by_label("Cancel").is_some());
+    h.state_mut().run(Command::EnterNest(nest)).unwrap();
+    assert_eq!(h.state().markers.editing, None);
+    h.state_mut().markers.editing = Some(("m".into(), String::new(), String::new()));
+    h.state_mut().run(Command::ExitNest(0)).unwrap();
+    assert_eq!(h.state().markers.editing, None);
+}
+
+/// Only what is typed is written: an editor that is open shows what an undo brings back.
+#[test]
+fn a_marker_s_editor_takes_back_no_undo() {
+    let (mut h, _, two) = two_titles("typing-marker-undo", Tab::Markers);
+    open_marker(&mut h, 0);
+    fill(&mut h, "Name", "Applause");
+    let at = on_timeline(&h, &two);
+    click_at(&mut h, at);
+    assert_eq!(marker(&h, 0).0, "Applause");
+    open_marker(&mut h, 0);
+    press(&mut h, Modifiers::COMMAND, Key::Z);
+    steps(&mut h, 2);
+    let undone = (marker(&h, 0).0, h.state().doc.editor.redo_depth());
+    assert_eq!(undone, ("Marker 1".into(), 1));
+    click_at(&mut h, at);
+    assert_eq!((marker(&h, 0).0, h.state().doc.editor.redo_depth()), undone, "nothing was typed");
+    let shown = |h: &App<'_>| h.state().markers.editing.clone().map(|e| (e.1, e.2)).unwrap();
+    assert_eq!(shown(&h).0, "Marker 1");
+
+    // The note alone is typed: the name comes back with a redo all the same.
+    fill(&mut h, "Note", "loud");
+    press(&mut h, Modifiers::NONE, Key::Escape);
+    press(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+    steps(&mut h, 2);
+    assert_eq!(shown(&h), ("Applause".into(), "loud".into()));
+    click_at(&mut h, at);
+    assert_eq!(marker(&h, 0), ("Applause".into(), "loud".into()));
+    assert_eq!(h.state().markers.editing, None);
+
+    // Undone while another panel is in front of it, and saved from there.
+    open_marker(&mut h, 0);
+    h.state_mut().show_tab(Tab::Captions);
+    press(&mut h, Modifiers::COMMAND, Key::Z);
+    press(&mut h, Modifiers::COMMAND, Key::Z);
+    press(&mut h, Modifiers::COMMAND, Key::S);
+    steps(&mut h, 2);
+    assert_eq!((marker(&h, 0), h.state().doc.editor.redo_depth()), (("Marker 1".into(), String::new()), 2));
+    press(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+    press(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+    h.state_mut().markers.editing = None;
+    h.state_mut().show_tab(Tab::Markers);
+    steps(&mut h, 3);
+
+    // Its Save with nothing typed closes it and is no edit.
+    let before = depth(&h);
+    open_marker(&mut h, 0);
+    click(&mut h, "Save");
+    steps(&mut h, 2);
+    assert!(h.query_by_label("Cancel").is_none() && depth(&h) == before);
+}
+
+/// The inspector stays with a clip for what is typed in it, not for a button that has the keyboard.
+#[test]
+fn the_inspector_follows_a_selection_when_a_button_has_the_keyboard() {
+    let (mut h, one, two) = two_titles("typing-tab", Tab::Inspector);
+    fill(&mut h, "Text", "Typed");
+    press(&mut h, Modifiers::NONE, Key::Tab);
+    steps(&mut h, 2);
+    assert!(h.ctx.memory(|m| m.focused()).is_some() && !h.ctx.text_edit_focused(), "a button has it");
+    assert_eq!(text(&h, &one), "Typed");
+    h.state_mut().run(Command::Select(vec![two.clone()], SelectMode::Replace)).unwrap();
+    steps(&mut h, 2);
+    assert_eq!(h.state().inspector.clip.as_ref(), Some(&two));
 }

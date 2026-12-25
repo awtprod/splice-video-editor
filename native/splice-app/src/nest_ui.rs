@@ -134,6 +134,8 @@ impl SpliceApp {
         self.effects.preview = None;
         self.inspector = Default::default();
         self.captions = Default::default();
+        self.markers.edit_on(None);
+        self.bins.renaming = None;
         self.timeline = Default::default();
         self.timeline.zoom_to_fit(self.doc.project().timeline_end());
         self.program_rerender();

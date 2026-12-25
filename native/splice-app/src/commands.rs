@@ -463,6 +463,7 @@ impl SpliceApp {
                 self.replace_document(Document::new(&name, width, height, rate));
             }
             Command::Open(path) => {
+                let path = crate::document::in_full(&path);
                 // Open takes every kind of project: another application's is read through its
                 // reader (a timeline chosen first), a timeline file is imported.
                 match crate::interchange::OpenAs::for_path(&path) {
@@ -822,7 +823,7 @@ impl SpliceApp {
                     return Err(format!("Marker colours are {}.", splice_model::schema::MARKER_COLORS.join(", ")));
                 }
                 self.edit(|p, c, _| ops::update_marker(p, &id, patch.as_deref(), c))?;
-                if patch.is_some_and(|p| p.name.is_some()) {
+                if patch.is_some_and(|p| p.name.is_some() || p.note.is_some()) {
                     self.markers.editing.take_if(|e| e.0 == id);
                 }
             }
@@ -914,7 +915,7 @@ impl SpliceApp {
             .filter(|i| self.selection.contains(*i))
             .cloned()
             .or_else(|| self.selection.iter().next().cloned());
-        if !self.was_typing {
+        if !self.typing.text {
             // (Else what is being typed in it is still to be taken.)
             self.inspector.clip = None;
         }

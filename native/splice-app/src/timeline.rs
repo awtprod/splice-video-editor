@@ -1587,6 +1587,14 @@ impl Inside {
     }
 }
 
+/// Whether clip `c` is as it was in `of`, if elsewhere: the same is said of it, and of all in it.
+/// (Clips of one frame rate, which begin on its frames.)
+fn as_before(of: &std::sync::Arc<Clip>, c: &std::sync::Arc<Clip>) -> bool {
+    std::sync::Arc::ptr_eq(of, c)
+        || of == c
+        || (of.start != c.start && Clip { start: c.start, ..Clip::clone(of) } == **c)
+}
+
 /// Adds what `notices` say to `notes`, each once.
 fn tell(notices: Vec<splice_engine::Notice>, notes: &mut Vec<String>) {
     for n in notices {
@@ -1627,15 +1635,18 @@ impl Notices {
             self.held.remove(&c.id);
             return true;
         }
-        if self.held.get(&c.id).is_some_and(|(of, _)| std::sync::Arc::ptr_eq(of, c) || of == c) {
+        let Some(bare) = self.bare.as_mut() else { return true };
+        if let Some((of, _)) = self.held.get_mut(&c.id)
+            && as_before(of, c)
+        {
+            of.clone_from(c);
             return true;
         }
-        let Some(bare) = self.bare.as_mut() else { return true };
         if self.room == 0 {
             return false;
         }
         let (mut inside, mut notes) = match self.begun.take() {
-            Some((of, inside, notes)) if std::sync::Arc::ptr_eq(&of, c) => (inside, notes),
+            Some((of, inside, notes)) if as_before(&of, c) => (inside, notes),
             _ => {
                 self.room -= 1;
                 self.plans += 1;
@@ -1754,6 +1765,39 @@ mod tests {
         assert!(n.get(&q.clips[0].id).is_none(), "nothing is said of a hidden track");
     }
 
+    /// A part of a nest, as a media item of its own, is marked for what is in that part.
+    #[test]
+    fn a_part_of_a_nest_is_marked_for_what_it_shows() {
+        let file = |id: &str, offline: bool| {
+            serde_json::json!({"id": id, "name": format!("{id}.mov"), "src": format!("/x/{id}.mov"), "type": "video",
+                "duration": 100, "offline": offline})
+        };
+        let clip = |id: &str, media: &str, start: u32, duration: u32| {
+            serde_json::json!({"id": id, "mediaId": media, "type": "video", "track": 1, "start": start,
+                "duration": duration, "in": 0})
+        };
+        let sequence = |media: serde_json::Value, clips: serde_json::Value| serde_json::json!({"name": "s", "width": 320, "height": 180, "fps": 24, "media": media, "clips": clips});
+        // Good for 10 s, then a file that is offline for 2 s, then a good one again.
+        let inside = sequence(
+            serde_json::json!([file("good", false), file("lost", true)]),
+            serde_json::json!([clip("a", "good", 0, 10), clip("b", "lost", 10, 2), clip("c", "good", 12, 8)]),
+        );
+        let part = |id: &str, from: u32| {
+            serde_json::json!({"id": id, "name": id, "src": "", "type": "video", "duration": 4,
+                "parentMediaId": "nest", "subclipIn": from, "subclipOut": from + 4})
+        };
+        let nest = serde_json::json!({"id": "nest", "name": "nest", "src": "", "type": "video", "duration": 20, "nestedProject": inside});
+        let j = sequence(
+            serde_json::json!([nest, part("early", 0), part("with", 8), part("late", 13)]),
+            serde_json::json!([clip("early", "early", 0, 4), clip("with", "with", 4, 4), clip("late", "late", 8, 4)]),
+        );
+        let p = splice_model::migrate::import_reference(&j, Default::default()).and_then(|i| i.valid()).unwrap();
+        let mut n = Notices::default();
+        look(&mut n, &p);
+        let told = |id: &str| n.get(&id.into()).is_some_and(|t| t.iter().any(|t| t.contains("lost.mov is offline")));
+        assert_eq!(["early", "with", "late"].map(told), [false, true, false]);
+    }
+
     /// A nest is marked for what begins later in it, two levels down too, as far as the clip
     /// shows it; and once, over as many redraws as it takes.
     #[test]
@@ -1823,5 +1867,42 @@ mod tests {
         }
         assert_eq!(slow.plans, n.plans);
         p.clips.iter().for_each(|c| assert_eq!(slow.get(&c.id), n.get(&c.id)));
+
+        // Moved, they are not looked through again; half looked through, only the rest is.
+        let mut q = p.to_project();
+        let clips = q.clips.iter().map(|c| Clip { start: c.start + Time::from_secs(1), ..Clip::clone(c) });
+        q.clips = clips.map(std::sync::Arc::new).collect();
+        let q = ValidProject::check(q).unwrap();
+        assert_eq!(look(&mut n, &q), 0);
+        q.clips.iter().for_each(|c| assert_eq!(slow.get(&c.id), n.get(&c.id)));
+        let mut half = Notices::default();
+        half.refresh(&p);
+        half.room = 3;
+        assert!(!half.look(&p.clips[0]) && half.begun.is_some());
+        look(&mut half, &q);
+        assert_eq!(half.plans, n.plans);
+        assert!(half.get(&"whole".into()).is_some());
+
+        // Moved and made longer, so that it shows more: marked.
+        let mut longer = q.to_project();
+        let i = longer.clips.iter().position(|c| c.id == *"before").unwrap();
+        let c = longer.clips[i].as_ref().clone();
+        let c = Clip { start: c.start + Time::from_secs(1), duration: Time::from_secs(8), ..c };
+        longer.clips.set(i, std::sync::Arc::new(c));
+        look(&mut n, &ValidProject::check(longer).unwrap());
+        assert!(n.get(&"before".into()).is_some());
+
+        // The media changes half-way through one: it is looked through anew.
+        let mut half = Notices::default();
+        half.refresh(&p);
+        half.room = 3;
+        assert!(!half.look(&p.clips[0]) && half.begun.is_some());
+        let mut q = p.to_project();
+        let found = |m: &mut std::sync::Arc<Media>| std::sync::Arc::make_mut(m).offline = None;
+        let outer = std::sync::Arc::make_mut(&mut q.media[0]).nested_project.as_mut().unwrap();
+        let inner = std::sync::Arc::make_mut(&mut outer.media[1]).nested_project.as_mut().unwrap();
+        inner.media.iter_mut().for_each(found);
+        look(&mut half, &ValidProject::check(q).unwrap());
+        assert_eq!(half.get(&"whole".into()), None, "the file is found by now");
     }
 }
