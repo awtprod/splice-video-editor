@@ -264,7 +264,7 @@ fn captions_are_burned_into_an_export_when_the_dialog_says_so() {
     step_until(&mut h, "the export", |a| a.export.is_none());
     assert_eq!(folder(&dir), ["both.mov", "both.srt", "burned.mov", "clean.mov", "clean.srt"]);
     let first = |name: &str| {
-        let mut d = splice_media::VideoDecoder::open(&dir.join(name), &Default::default()).expect("opens");
+        let mut d = splice_media::VideoDecoder::open(dir.join(name), &Default::default()).expect("opens");
         let f = d.next_frame().expect("decodes").expect("a frame");
         // The middle of the picture's lower part, where the captions stand.
         let depth = f.layout.components[0].depth;
