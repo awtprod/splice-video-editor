@@ -64,7 +64,11 @@ fn main() -> ExitCode {
             // to standard output, only after the whole save succeeded.
             let output =
                 options.positional.iter().position(|a| a == "--output").map(|i| options.positional.get(i + 1).cloned());
-            let saved = stdin_bytes(400 << 20).and_then(|data| cli::premiere_save(&data, &options));
+            let saved = stdin_bytes(400 << 20).and_then(|data| {
+                let bytes = cli::premiere_save(&data, &options)?;
+                cli::premiere_not_carried(&data).iter().for_each(|line| eprintln!("{line}"));
+                Ok(bytes)
+            });
             match (saved, output) {
                 (Err(e), _) => Err(e),
                 (Ok(_), Some(None)) => {

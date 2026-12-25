@@ -24,6 +24,7 @@ pub mod debayer;
 pub mod dmabuf;
 pub mod fx;
 mod gpu;
+pub mod input;
 mod present;
 pub mod scopes;
 mod submit_gate;
@@ -32,7 +33,7 @@ mod timer;
 pub mod upload;
 
 pub use canvas::{Canvas, Encoding, PendingPlanes, PlaneFormat, Planes};
-pub use colour::{BlendMode, ColourChain, GradeTables, HdrPrimaries, LayerColour, Lut, LutKind, ToneMap};
+pub use colour::{BlendMode, ColourChain, GradeTables, HdrPrimaries, HdrWheels, LayerColour, Lut, LutKind, ToneMap};
 pub use composite::{
     Affine, Blend, BlendSpace, ComposeSettings, Compositor, EdgeMask, Layer, OutputMode, Rect, SignalCurve,
 };

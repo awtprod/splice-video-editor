@@ -8,10 +8,13 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
-use splice_media::{AudioDecoder, Family, HwPreference, Matrix, Range, VideoDecoder, VideoFrame, VideoOptions};
+use splice_media::{
+    AudioDecoder, ColorInfo, Family, HwPreference, Matrix, Range, Transfer, VideoDecoder, VideoFrame, VideoOptions,
+};
 use splice_model::{MediaId, Time};
 
 use crate::document::ProbedColour;
+use crate::input_colour::Reading;
 
 /// A small RGBA picture.
 #[derive(Clone, Debug, PartialEq)]
@@ -20,6 +23,19 @@ pub struct Thumb {
     pub height: u32,
     /// sRGB-encoded RGBA, row-major.
     pub rgba: Vec<u8>,
+}
+
+/// A picture point-sampled for a thumbnail, its code values and colour as decoded: it is drawn
+/// again without its file when the media item's input colour changes.
+#[derive(Clone, Debug)]
+pub struct Sampled {
+    pub width: u32,
+    pub height: u32,
+    /// Y'CbCr, R'G'B' or grey code values, row-major.
+    samples: Vec<[u16; 3]>,
+    family: Family,
+    depth: u8,
+    color: ColorInfo,
 }
 
 /// What a probe found.
@@ -46,7 +62,12 @@ pub struct ProbeInfo {
     pub timecode: Option<String>,
     /// The first picture's colour reading (for the reference colour rule); `None` for sound.
     pub colour: Option<ProbedColour>,
-    pub thumb: Option<Thumb>,
+    pub thumb: Option<Arc<Sampled>>,
+    /// The input colour the file's own metadata names for certain (an id of
+    /// `splice_model::input_color::SPACES`).
+    pub recorded_as: Option<&'static str>,
+    /// The picture is full-range video.
+    pub full_range: bool,
     /// Peak level per 1/100 s (sound files), 0-1.
     pub peaks: Option<Arc<Vec<f32>>>,
     /// A camera RAW original (`splice-raw`): its format id and what the file recorded (the
@@ -58,6 +79,15 @@ impl ProbeInfo {
     pub fn rate(&self) -> Option<splice_model::FrameRate> {
         let (n, d) = self.frame_rate?;
         splice_model::FrameRate::new(u32::try_from(n).ok()?, u32::try_from(d).ok()?)
+    }
+
+    /// "HLG" or "PQ" when the file is tagged so.
+    pub fn tagged_hdr(&self) -> Option<&'static str> {
+        match self.thumb.as_ref()?.color.transfer {
+            Transfer::Hlg => Some("HLG"),
+            Transfer::Pq => Some("PQ"),
+            _ => None,
+        }
     }
 
     /// Frames per second as a float (for display and the model's `fps` field).
@@ -247,6 +277,8 @@ fn probe_raw(path: &Path, name: String) -> Result<ProbeInfo, String> {
         timecode: p.timecode.clone(),
         colour: None,
         thumb: None,
+        recorded_as: None,
+        full_range: false,
         peaks: None,
         raw: Some((p.raw_format.clone(), p.raw_defaults.clone())),
     })
@@ -275,7 +307,8 @@ pub fn probe(path: &Path) -> Result<ProbeInfo, String> {
             let pick = if still { 0 } else { (info.frame_count as u64 / 10).min(240) };
             let frame = dec.seek_frame(pick).or_else(|_| dec.seek_frame(0)).ok();
             let colour = frame.as_ref().map(probed_colour);
-            let thumb = frame.as_ref().and_then(|f| thumbnail(f, 160));
+            let thumb = frame.as_ref().and_then(|f| Sampled::of(f, 160));
+            let full_range = thumb.as_ref().is_some_and(|t| t.family == Family::Yuv && t.color.range == Range::Full);
             let square = frame.as_ref().and_then(|f| f.sample_aspect_ratio).map(|r| r.to_f64());
             let square = square.filter(|r| r.is_finite() && *r > 0.0).unwrap_or(1.0);
             let wide = (f64::from(info.width) * square).round() as u32;
@@ -304,7 +337,9 @@ pub fn probe(path: &Path) -> Result<ProbeInfo, String> {
                 audio_rate,
                 timecode: info.timecode.as_ref().map(|t| t.text.clone()),
                 colour,
-                thumb,
+                thumb: thumb.map(Arc::new),
+                recorded_as: splice_media::camera::recorded_as(path, &info),
+                full_range,
                 peaks: None,
                 raw: None,
             })
@@ -360,6 +395,8 @@ pub fn probe(path: &Path) -> Result<ProbeInfo, String> {
                 timecode: None,
                 colour: None,
                 thumb: None,
+                recorded_as: None,
+                full_range: false,
                 peaks: Some(Arc::new(peaks)),
                 raw: None,
             })
@@ -373,62 +410,79 @@ pub fn probed_colour(f: &VideoFrame) -> ProbedColour {
     ProbedColour { ycbcr: f.layout.family == Family::Yuv, tagged: (!f.color.guessed.matrix).then_some(f.color.matrix) }
 }
 
-/// A thumbnail `width` pixels wide, converted on the CPU (point-sampled; BT.601/709 by the
-/// frame's matrix, sRGB-ish display encoding). Hardware frames are downloaded first.
-pub fn thumbnail(f: &VideoFrame, width: u32) -> Option<Thumb> {
-    let f = f.to_cpu().ok()?;
-    if f.width == 0 || f.height == 0 {
-        return None;
-    }
-    let par = f.sample_aspect_ratio.map(|r| r.to_f64()).filter(|r| r.is_finite() && *r > 0.0).unwrap_or(1.0);
-    let aspect = f.width as f64 * par / f.height as f64;
-    let w = width.max(8);
-    let h = ((w as f64 / aspect).round() as u32).clamp(4, w * 4);
-    let depth = f.layout.bit_depth.max(1) as u32;
-    let max = ((1u32 << depth) - 1) as f32;
-    let full = f.color.range == Range::Full;
-    let (kr, kb) = match f.color.matrix {
-        Matrix::Bt601 => (0.299f32, 0.114f32),
-        Matrix::Bt2020Ncl | Matrix::Bt2020Cl => (0.2627, 0.0593),
-        _ => (0.2126, 0.0722),
-    };
-    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-    let scale = 1u32 << depth.saturating_sub(8);
-    for y in 0..h {
-        let sy = ((y as f64 + 0.5) * f.height as f64 / h as f64) as u32;
-        for x in 0..w {
-            let sx = ((x as f64 + 0.5) * f.width as f64 / w as f64) as u32;
-            let (r, g, b) = match f.layout.family {
-                Family::Yuv => {
-                    let (yv, cb, cr) =
-                        (f.sample(0, sx, sy) as f32, f.sample(1, sx, sy) as f32, f.sample(2, sx, sy) as f32);
-                    let (yn, cbn, crn) = if full {
-                        (yv / max, cb / max - 0.5, cr / max - 0.5)
-                    } else {
-                        let s = scale as f32;
-                        ((yv - 16.0 * s) / (219.0 * s), (cb - 128.0 * s) / (224.0 * s), (cr - 128.0 * s) / (224.0 * s))
-                    };
-                    let kg = 1.0 - kr - kb;
-                    let r = yn + 2.0 * (1.0 - kr) * crn;
-                    let b = yn + 2.0 * (1.0 - kb) * cbn;
-                    let g = (yn - kr * r - kb * b) / kg;
-                    (r, g, b)
-                }
-                Family::Rgb => (
-                    f.sample(0, sx, sy) as f32 / max,
-                    f.sample(1, sx, sy) as f32 / max,
-                    f.sample(2, sx, sy) as f32 / max,
-                ),
-                Family::Gray => {
-                    let v = f.sample(0, sx, sy) as f32 / max;
-                    (v, v, v)
-                }
-            };
-            let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            rgba.extend_from_slice(&[q(r), q(g), q(b), 255]);
+impl Sampled {
+    /// The frame at `width` pixels wide. Hardware frames are downloaded first.
+    pub fn of(f: &VideoFrame, width: u32) -> Option<Sampled> {
+        let f = f.to_cpu().ok()?;
+        if f.width == 0 || f.height == 0 {
+            return None;
         }
+        let par = f.sample_aspect_ratio.map(|r| r.to_f64()).filter(|r| r.is_finite() && *r > 0.0).unwrap_or(1.0);
+        let aspect = f.width as f64 * par / f.height as f64;
+        let w = width.max(8);
+        let h = ((w as f64 / aspect).round() as u32).clamp(4, w * 4);
+        let gray = f.layout.family == Family::Gray;
+        let mut samples = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            let sy = ((y as f64 + 0.5) * f.height as f64 / h as f64) as u32;
+            for x in 0..w {
+                let sx = ((x as f64 + 0.5) * f.width as f64 / w as f64) as u32;
+                samples.push([0, 1, 2].map(|c| f.sample(if gray { 0 } else { c }, sx, sy) as u16));
+            }
+        }
+        Some(Sampled {
+            width: w,
+            height: h,
+            samples,
+            family: f.layout.family,
+            depth: f.layout.bit_depth,
+            color: f.color,
+        })
     }
-    Some(Thumb { width: w, height: h, rgba })
+
+    /// The thumbnail as the monitors show the item: read through its input colour or LUT, in
+    /// the monitors' display encoding (BT.1886 light as sRGB).
+    pub fn show(&self, reading: &Reading) -> Thumb {
+        let color = reading.color(self.color);
+        let lut = reading.lut.as_deref().map(splice_engine::colour::render_lut).filter(|l| l.valid());
+        let depth = u32::from(self.depth.max(1));
+        let max = ((1u32 << depth) - 1) as f32;
+        let full = color.range == Range::Full;
+        let (kr, kb) = match color.matrix {
+            Matrix::Bt601 => (0.299f32, 0.114f32),
+            Matrix::Bt2020Ncl | Matrix::Bt2020Cl => (0.2627, 0.0593),
+            _ => (0.2126, 0.0722),
+        };
+        let s = (1u32 << depth.saturating_sub(8)) as f32;
+        let mut rgba = Vec::with_capacity(self.samples.len() * 4);
+        for v in &self.samples {
+            let v = v.map(f32::from);
+            let rgb = if self.family == Family::Yuv {
+                let (y, cb, cr) = if full {
+                    (v[0] / max, v[1] / max - 0.5, v[2] / max - 0.5)
+                } else {
+                    let chroma = |c: f32| (c - 128.0 * s) / (224.0 * s);
+                    ((v[0] - 16.0 * s) / (219.0 * s), chroma(v[1]), chroma(v[2]))
+                };
+                let (r, b) = (y + 2.0 * (1.0 - kr) * cr, y + 2.0 * (1.0 - kb) * cb);
+                [r, (y - kr * r - kb * b) / (1.0 - kr - kb), b]
+            } else {
+                v.map(|v| v / max)
+            };
+            let rgb = splice_render::input::to_signal(&color, rgb);
+            let rgb = lut.as_ref().map_or(rgb, |l| splice_render::colour::apply_lut(l, 1.0, rgb));
+            let [r, g, b] = rgb.map(display);
+            rgba.extend_from_slice(&[r, g, b, 255]);
+        }
+        Thumb { width: self.width, height: self.height, rgba }
+    }
+}
+
+/// A Rec. 709 signal value as the monitors' 8-bit sRGB display texture holds it.
+fn display(v: f32) -> u8 {
+    let light = v.clamp(0.0, 1.0).powf(2.4);
+    let e = if light <= 0.003_130_8 { 12.92 * light } else { 1.055 * light.powf(1.0 / 2.4) - 0.055 };
+    (e * 255.0 + 0.5) as u8
 }
 
 #[cfg(test)]

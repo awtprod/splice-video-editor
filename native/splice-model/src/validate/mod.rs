@@ -361,6 +361,16 @@ fn validate_at(value: &Value, depth: usize, seen: &[NestKey]) -> Result<()> {
         if !nullish(get(item, "inputLut")) {
             features::validate_lut(get(item, "inputLut").expect("checked"), 100.0).map_err(wrap(Code::InvalidLut))?;
         }
+        if let Some(input) = get(item, "inputColor").filter(|v| !v.is_null()) {
+            let known = string(get(input, "space")).is_some_and(|s| crate::input_color::space_name(s).is_some());
+            let flag = |k: &str| get(input, k).is_none_or(serde_json::Value::is_boolean);
+            if !known || !flag("detected") || !flag("fullRange") {
+                return fail(
+                    Code::InvalidSourceColour,
+                    "This project file has an input colour this version of Splice does not know.",
+                );
+            }
+        }
         by_id.insert(id, item);
     }
     for item in media {
