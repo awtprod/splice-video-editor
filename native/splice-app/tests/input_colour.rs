@@ -719,6 +719,31 @@ fn a_proxy_in_place_of_the_original_does_not_change_its_colour() {
     }
 }
 
+/// A question left open when the project was saved waits for the original: its proxy does not
+/// answer it.
+#[test]
+fn a_question_left_open_is_answered_by_the_original_only() {
+    let dir = common::scratch("input-proxy-asked");
+    let wide = camera_file(&dir.join("wide.mp4"), Some(("s-log3", "s-gamut3")));
+    let proxy = camera_file(&dir.join("proxy.mp4"), None);
+    let original = dir.join("A001.mp4");
+    let project = serde_json::json!({"name": "p", "width": 320, "height": 180, "fps": 24,
+        "media": [{"id": "m", "name": "A001", "src": proxy, "originalSrc": original, "type": "video", "duration": 1,
+            "inputColorAsk": true}], "clips": []});
+    let file = dir.join("p.json");
+    std::fs::write(&file, project.to_string()).unwrap();
+    let mut app = common::app(&dir);
+    app.run(Command::Open(file.clone())).unwrap();
+    common::settle(&mut app);
+    assert_eq!(app.probed.get(&MediaId::from("m")).map(|i| &i.path), Some(&proxy));
+    let open = |app: &SpliceApp| app.doc.project().media[0].extra.contains_key("inputColorAsk");
+    assert!(open(&app) && inputs(&app) == ["-"], "{:?}", inputs(&app));
+    std::fs::copy(&wide, &original).unwrap();
+    app.run(Command::Open(file)).unwrap();
+    common::settle(&mut app);
+    assert!(!open(&app) && inputs(&app) == ["sony-slog3 (file)"], "{:?}", inputs(&app));
+}
+
 /// A colour chosen for a full-range original remembers that it is one (its proxy may not be).
 #[test]
 fn a_chosen_colour_keeps_the_originals_range() {

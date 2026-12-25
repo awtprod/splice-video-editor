@@ -137,6 +137,13 @@ fn names(m: &Media, path: &Path, base: Option<&Path>) -> bool {
         .any(|n| !n.is_empty() && is_file(n, path, base))
 }
 
+/// Whether the file `path`, which `m` names, says what `m` was recorded in: a proxy the project
+/// came with, standing in for its original, does not.
+fn speaks(m: &Media, path: &Path, base: Option<&Path>) -> bool {
+    let named = m.original_src.as_deref().is_some_and(|o| !o.is_empty() && o != m.src);
+    !named || !is_file(&m.src, path, base) || m.path.as_deref().is_some_and(|n| is_file(n, path, base))
+}
+
 /// The tag at the right end of `room` (what a name leaves of its column): shortened to fit, and
 /// left out where not even its start would.
 pub(crate) fn paint_tag(ui: &Ui, tag: String, room: egui::Rect) {
@@ -252,10 +259,7 @@ impl SpliceApp {
     /// [`SpliceApp::known`]; `None` too while a proxy the project came with stands in for the
     /// original, which a proxy has nothing to say of.
     fn original(&self, m: &Media) -> Option<&ProbeInfo> {
-        let info = self.known(m)?;
-        let plays = |name: &str| is_file(name, &info.path, self.doc.base_dir());
-        let named = m.original_src.as_deref().is_some_and(|o| !o.is_empty() && o != m.src);
-        (!named || !plays(&m.src) || m.path.as_deref().is_some_and(plays)).then_some(info)
+        self.known(m).filter(|i| speaks(m, &i.path, self.doc.base_dir()))
     }
 
     /// Whether the item's chosen input colour reads a file that names no matrix with another one than
@@ -302,7 +306,7 @@ impl SpliceApp {
     /// sequence, those around it and their undo states.
     pub(crate) fn file_read(&mut self, path: &Path, info: &ProbeInfo) {
         let base = self.doc.base_dir().map(Path::to_path_buf);
-        let plays = |m: &Media| names(m, path, base.as_deref());
+        let plays = |m: &Media| names(m, path, base.as_deref()) && speaks(m, path, base.as_deref());
         let color = detected(info);
         let mut changed = self.doc.editor.file_colour(&plays, color.as_ref());
         for nest in &mut self.doc.nests {
