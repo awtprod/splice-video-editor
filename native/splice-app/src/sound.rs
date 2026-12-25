@@ -26,7 +26,7 @@ use std::time::Instant;
 use splice_audio::Layout;
 use splice_audio::plan::{Plan, PlanOptions, TrackKey};
 use splice_audio::realtime::{CpalDevice, Device, Engine, EngineOptions, Health, NullDevice};
-use splice_audio::source::{MediaProvider, SourceProvider};
+use splice_audio::source::SourceProvider;
 use splice_model::{Time, ValidProject};
 
 use crate::engine::SharedBase;
@@ -132,8 +132,7 @@ pub struct MixAudio {
 impl MixAudio {
     /// Sound on the device `open` makes; media resolved against the project folder in `base`.
     pub fn new(base: SharedBase, open: DeviceOpener) -> MixAudio {
-        let resolve = crate::engine::resolver(base.clone());
-        let provider: Arc<dyn SourceProvider> = Arc::new(MediaProvider::new(move |m| resolve(m)));
+        let provider = Arc::<crate::proxies::View>::default().sound(base.clone());
         MixAudio::with_provider(base, open, provider)
     }
 

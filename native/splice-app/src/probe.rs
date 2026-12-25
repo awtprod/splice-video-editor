@@ -9,7 +9,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
 use splice_media::{
-    AudioDecoder, ColorInfo, Family, HwPreference, Matrix, Range, Transfer, VideoDecoder, VideoFrame, VideoOptions,
+    AudioDecoder, ColorInfo, Family, HwPreference, Range, Transfer, VideoDecoder, VideoFrame, VideoOptions,
 };
 use splice_model::{MediaId, Time};
 
@@ -219,7 +219,11 @@ pub fn media_in_folder(dir: &Path) -> Vec<PathBuf> {
         // (prefix, extension) of the sequences already listed from this folder.
         let mut sequences = std::collections::HashSet::new();
         for p in entries {
-            if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
+            // (A proxy is not footage, wherever its folder is.)
+            if p.file_name().is_some_and(|n| {
+                let n = n.to_string_lossy();
+                n.starts_with('.') || splice_media::proxy::is_ours(&n)
+            }) {
                 continue;
             }
             // A linked folder is not followed (a link back up would list its media again), as the
@@ -448,11 +452,9 @@ impl Sampled {
         let depth = u32::from(self.depth.max(1));
         let max = ((1u32 << depth) - 1) as f32;
         let full = color.range == Range::Full;
-        let (kr, kb) = match color.matrix {
-            Matrix::Bt601 => (0.299f32, 0.114f32),
-            Matrix::Bt2020Ncl | Matrix::Bt2020Cl => (0.2627, 0.0593),
-            _ => (0.2126, 0.0722),
-        };
+        let of_709 = (0.2126, 0.0722);
+        let (kr, kb) = color.matrix.coefficients().unwrap_or(of_709);
+        let (kr, kb) = (kr as f32, kb as f32);
         let s = (1u32 << depth.saturating_sub(8)) as f32;
         let mut rgba = Vec::with_capacity(self.samples.len() * 4);
         for v in &self.samples {

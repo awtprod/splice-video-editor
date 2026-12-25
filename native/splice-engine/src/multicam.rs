@@ -151,6 +151,7 @@ impl Engine {
                             .and_then(|c| crate::colour::plan_input(c, &chain))
                             .map(Box::new),
                         secondaries: Vec::new(),
+                        tracks: Vec::new(),
                         mode: splice_render::BlendMode::Normal,
                         // The viewer shows the angles' own pictures (no masks, key or
                         // stabilisation of the multicam clip).

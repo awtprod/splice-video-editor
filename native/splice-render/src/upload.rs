@@ -114,6 +114,10 @@ pub struct GpuFrame {
     pub color: ColorInfo,
     pub width: u32,
     pub height: u32,
+    /// The size of the picture it shows: larger than `width`×`height` when that picture was
+    /// decoded (or a nest drawn) at a fraction of its size for a monitor. Placing a frame goes
+    /// by this size, so it lands where the whole picture would.
+    pub full: (u32, u32),
     pub alpha: AlphaMode,
     /// Pixel aspect ratio (width / height of one sample), from the frame; `None` is square.
     pub sample_aspect_ratio: Option<splice_media::Rational>,
@@ -176,6 +180,7 @@ impl GpuFrame {
             color,
             width,
             height,
+            full: (width, height),
             alpha,
             sample_aspect_ratio: None,
             frame_number,
@@ -217,6 +222,7 @@ impl GpuFrame {
             color,
             width,
             height,
+            full: (width, height),
             sample_aspect_ratio: None,
             frame_number,
             written_by: None,
@@ -329,6 +335,7 @@ impl GpuFrame {
             color,
             width,
             height,
+            full: (width, height),
             alpha,
             sample_aspect_ratio: None,
             frame_number: 0,
@@ -668,6 +675,7 @@ impl Uploader {
             color: frame.color,
             width: frame.width,
             height: frame.height,
+            full: frame.full,
             alpha: frame.alpha,
             sample_aspect_ratio: frame.sample_aspect_ratio,
             frame_number: frame.frame_number,

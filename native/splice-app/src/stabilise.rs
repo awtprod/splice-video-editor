@@ -78,6 +78,7 @@ impl Ask {
             src.as_deref().unwrap_or(""),
             self.base.as_deref(),
         )
+        .filter(|f| !f.proxy)
         .map(|f| f.path)
     }
 

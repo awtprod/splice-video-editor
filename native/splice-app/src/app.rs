@@ -17,7 +17,7 @@ use crate::dialogs::Dialog;
 use crate::document::{Document, RecoveryEntry};
 use crate::input_colour::Reading;
 use crate::keymap::{Action, Keymap};
-use crate::monitor::{GpuContext, MonitorView, color_override};
+use crate::monitor::{GpuContext, MonitorView};
 use crate::panels::{BinsView, InspectorState};
 use crate::prefs::Prefs;
 use crate::probe::{ProbeInfo, Prober};
@@ -137,10 +137,8 @@ pub struct Transport {
     /// 0 paused; otherwise sequence seconds per second (±1, 2, 4, 8).
     pub rate: f64,
     anchor: Option<(Instant, Time)>,
-    /// The timeline frame shown last while playing.
-    last_frame: Option<i64>,
-    /// Pictures shown and timeline frames skipped at normal speed since playback started (the
-    /// interface could not draw every frame the clock passed).
+    /// Pictures shown and dropped since playback started
+    /// ([`crate::program::ProgramRenderer::counted`]).
     pub shown: u64,
     pub dropped: u64,
 }
@@ -309,6 +307,9 @@ pub struct SpliceApp {
     pub timeline: TimelineView,
     pub last_grab: Option<ClipId>,
     pub transport: Transport,
+    pub full_screen: crate::full_screen::FullScreen,
+    /// Where on the desktop the middle of the editor's window is, if the window system says.
+    pub(crate) window_centre: Option<(i32, i32)>,
     pub program: ProgramMonitor,
     /// Meter levels as drawn (program sound).
     pub levels: Levels,
@@ -373,12 +374,15 @@ pub struct SpliceApp {
     pub secondaries: crate::secondaries::SecondariesPanel,
     /// The clips whose thumbnails are covered.
     pub hidden: crate::finish_ui::Hidden,
+    pub tracking: crate::tracking::TrackingPanel,
     /// The selected transition.
     pub joins: crate::transitions::State,
     /// The tracks' volume and pan curves on the timeline.
     pub automation: crate::automation::State,
     /// The sound effects panel and the loudness meter.
     pub sound_fx: crate::sound_fx::State,
+    pub proxies: crate::proxies::Queue,
+    pub drops: crate::drops::Drops,
     /// Where each media item's file is, found off the interface thread (the bins read it).
     pub media_files: crate::media_files::MediaFiles,
     pub scopes: crate::scopes::ScopesView,
@@ -389,8 +393,7 @@ pub struct SpliceApp {
     /// The title and action safe areas show on the program monitor.
     pub safe_areas: bool,
     pub titles: crate::title_drag::TitlesView,
-    /// Whether a text field had the keyboard when the last frame ended.
-    was_typing: bool,
+    pub(crate) typing: crate::typing::Typing,
     /// Where the source picture was drawn last frame.
     pub source_rect: Option<egui::Rect>,
     /// Saves, autosaves and folder listings running off the interface thread.
@@ -476,10 +479,13 @@ impl SpliceApp {
             Ok("null") => crate::sound::null_opener(48_000, 2),
             _ => crate::sound::cpal_opener(),
         });
-        let mut audio = crate::sound::MixAudio::new(std::sync::Arc::new(std::sync::RwLock::new(None)), opener);
+        let view = Arc::new(crate::proxies::View::new(SpliceApp::proxy_folder(&prefs, &config_dir)));
+        let base = crate::engine::SharedBase::default();
+        let mut audio = crate::sound::MixAudio::with_provider(base.clone(), opener, view.sound(base));
         audio.set_device(prefs.audio_device.clone());
         let mut source = SourceMonitor::new(prefs.cache_mib);
         source.audio_enabled = prefs.audio;
+        let proxies = crate::proxies::Queue::new(view.clone(), &config_dir);
         let mut app = SpliceApp {
             doc: Document::new("Untitled", 1920, 1080, FrameRate::new(24000, 1001).expect("23.976")),
             prefs,
@@ -506,6 +512,8 @@ impl SpliceApp {
                 aux_before: None,
             },
             levels: Levels::default(),
+            full_screen: Default::default(),
+            window_centre: None,
             strips: crate::strips::Strips::default(),
             mix_preview: None,
             scrubbed: None,
@@ -542,17 +550,20 @@ impl SpliceApp {
             effects: Default::default(),
             secondaries: Default::default(),
             hidden: Default::default(),
+            tracking: Default::default(),
             joins: Default::default(),
             automation: Default::default(),
             sound_fx: Default::default(),
-            media_files: Default::default(),
+            proxies,
+            drops: Default::default(),
+            media_files: crate::media_files::MediaFiles::with(view),
             scopes: Default::default(),
             trim: None,
             markers: Default::default(),
             captions: Default::default(),
             safe_areas: false,
             titles: Default::default(),
-            was_typing: false,
+            typing: Default::default(),
             source_rect: None,
             background: Default::default(),
             generation: 0,
@@ -722,7 +733,10 @@ impl SpliceApp {
         self.trim = None;
         self.colour.preview = None;
         self.secondaries.let_go();
+        self.tracking.forget();
         self.generation += 1;
+        // What was going on in the old project goes on no more.
+        self.status = self.status.take().filter(|s| s.error);
         // The old writer finishes what it was given; the new document gets its own.
         self.writer = crate::writer::Writer::new(self.write_hook.clone());
         // The monitors show nothing of the old project.
@@ -744,6 +758,8 @@ impl SpliceApp {
         self.timeline = TimelineView::default();
         self.inspector = InspectorState::default();
         self.bins = BinsView::default();
+        self.captions = Default::default();
+        self.markers.edit_on(None);
         self.probed.clear();
         self.thumbs.clear();
         self.program.rendered = None;
@@ -791,7 +807,8 @@ impl SpliceApp {
         let item = item.unwrap_or(m);
         let resolved = self.resolve_media(item);
         let proxy = resolved.as_ref().is_some_and(|f| f.proxy);
-        let file = resolved.map(|f| f.path);
+        let made = resolved.as_ref().is_some_and(|f| !f.proxy && self.prefs.use_proxies && f.made.is_some());
+        let file = resolved.map(|f| f.seen(self.prefs.use_proxies).to_path_buf());
         let info = self.probed.get(&item.id).or_else(|| self.probed.get(id));
         let rate =
             info.and_then(|i| i.rate()).or_else(|| item.fps.and_then(FrameRate::from_fps)).or(Some(p.frame_rate));
@@ -800,18 +817,10 @@ impl SpliceApp {
         let keep = self.source.media.as_ref() == Some(id);
         // `at` is in the item's own time; the monitor runs in its playable file's time.
         let at = at.map(|t| t + shift).unwrap_or(if keep { self.source.pos } else { shift });
-        self.source.open(
-            id.clone(),
-            file,
-            m.name.clone(),
-            video,
-            duration,
-            rate,
-            color_override(crate::monitor::media_matrix(item)),
-            at,
-        );
+        self.source.open(id.clone(), file, m.name.clone(), video, duration, rate, at);
         self.source.shift = shift;
         self.source.proxy = proxy;
+        self.source.made = made;
         // Camera RAW originals have no FFmpeg decoder: the engine develops them, in a project of
         // this one clip (its RAW settings and colour reading as the program would use them).
         let raw = self.source.file.as_deref().is_some_and(|f| splice_raw::vendor::detect(f).is_some())
@@ -1031,6 +1040,11 @@ impl SpliceApp {
         use crate::background::{Done, Listing};
         for done in self.background.drain() {
             match done {
+                Done::Dropped { generation, files, others, target, on } => {
+                    if generation == self.generation {
+                        self.dropped_listed(files, others, target, on);
+                    }
+                }
                 Done::Listed { generation, purpose, dir, files } => {
                     if generation != self.generation {
                         continue;
@@ -1092,10 +1106,9 @@ impl SpliceApp {
         self.source.set_reading(p.media_by_id(&id).map(|m| Reading::of(p, m)).unwrap_or_default());
     }
 
-    /// Where a media item plays from (originals before proxies; relative paths against the
-    /// project's folder).
+    /// Where a media item's file is, and its proxy (relative paths against the project's folder).
     pub fn resolve_media(&self, m: &Media) -> Option<crate::document::MediaFile> {
-        crate::document::resolve_media(m, self.doc.base_dir())
+        self.proxies.view().find(m, self.doc.base_dir())
     }
 
     /// Where the source monitor's picture is (for dragging it to the timeline).
@@ -1117,7 +1130,6 @@ impl SpliceApp {
         if self.transport.rate == 0.0 {
             self.transport.shown = 0;
             self.transport.dropped = 0;
-            self.transport.last_frame = None;
         }
         self.transport.rate = rate;
         self.transport.anchor = Some((Instant::now(), self.doc.editor.time));
@@ -1158,15 +1170,6 @@ impl SpliceApp {
         self.doc.editor.time = t;
         if self.timeline.follow {
             self.timeline.reveal(t);
-        }
-        let frame = p.frame_rate.frame_floor(t);
-        if let Some(last) = self.transport.last_frame.replace(frame)
-            && last != frame
-        {
-            self.transport.shown += 1;
-            if self.transport.rate.abs() == 1.0 {
-                self.transport.dropped += (frame - last).unsigned_abs().saturating_sub(1);
-            }
         }
         let base = self.doc.base_dir().map(Path::to_path_buf);
         let sound = p.clone();
@@ -1280,10 +1283,15 @@ impl SpliceApp {
         let playing = (self.transport.rate != 0.0).then_some(self.transport.rate);
         let base = self.doc.base_dir().map(Path::to_path_buf);
         let req = RenderRequest { project: &p, time: t, playing, base: base.as_deref() };
+        self.program.renderer.set_resolution(self.prefs.playback_resolution, self.paused_resolution());
+        self.program.renderer.set_proxies(self.proxies.view(), self.proxies_shown());
         let drawn =
             self.program.renderer.render_with(&gpu, &req, &mut self.program.view, Some(&mut self.program.extra_view));
         let waiting = drawn == Drawn::Waiting;
         self.program.last = drawn;
+        if playing.is_some() {
+            (self.transport.shown, self.transport.dropped) = self.program.renderer.counted();
+        }
         // While playing the picture on screen may be an earlier frame than `t` (the newest one
         // finished): only a paused frame counts as drawn, so pausing, stepping or seeking keeps
         // asking until the monitor shows the playhead's own frame.
@@ -1298,6 +1306,7 @@ impl SpliceApp {
         if results.is_empty() {
             return;
         }
+        let results = self.take_dropped(results);
         let mut new_items: Vec<Media> = Vec::new();
         let mut failures = Vec::new();
         for r in results {
@@ -1335,6 +1344,7 @@ impl SpliceApp {
             match self.edit(|p, c, _| splice_model::edit::project_ops::add_media(p, new_items, c)) {
                 Ok(_) => {
                     self.notify(format!("Imported {n} item{}", if n == 1 { "" } else { "s" }));
+                    self.proxies_on_import(&ids);
                     if self.source.media.is_none()
                         && let Some(first) = ids.first()
                     {
@@ -1369,6 +1379,7 @@ impl SpliceApp {
         self.take_clipboard_answers();
         self.handle_keys(&ctx);
         self.run_pending();
+        self.take_tracking(&ctx);
         self.hold_secondary();
         self.frame_sync();
         phases.mark("input and commands");
@@ -1394,8 +1405,11 @@ impl SpliceApp {
                 .show_inside(ui, &mut Tabs { app: self });
             self.dock = dock;
         });
+        self.proxies_frame(&ctx);
+        self.drops_frame(&ctx);
         phases.mark("panels");
         self.show_dialog(&ctx);
+        self.leave_fields(&ctx);
         self.run_pending();
         self.hold_secondary();
         self.announce_copy(&ctx);
@@ -1406,6 +1420,7 @@ impl SpliceApp {
         busy |= self.queue.unfinished() > 0 || self.interchange.is_some();
         self.program.renderer.set_waker(&ctx);
         busy |= self.update_program();
+        self.show_full_screen(&ctx);
         if splice_engine::title::waiting(self.program.renderer.notices()) {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -1434,7 +1449,7 @@ impl SpliceApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
         }
-        self.was_typing = ctx.egui_wants_keyboard_input();
+        self.note_typing(&ctx);
         phases.mark("end of frame");
         let total = started.elapsed().as_secs_f64() * 1e3;
         self.frame_stats.ui_ms.push(total);
@@ -1489,7 +1504,11 @@ impl SpliceApp {
 
     fn handle_close(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
-            if self.doc.dirty() {
+            if ctx.egui_wants_keyboard_input() || self.marker_typed().is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.typing.after.push(Command::Quit);
+                ctx.request_repaint();
+            } else if self.doc.dirty() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.dialog = Some(Dialog::Unsaved(crate::dialogs::Then::Quit));
             } else if self.queue_holds_quit() {
@@ -1533,11 +1552,21 @@ impl SpliceApp {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        if self.dialog.is_some() {
+        if !self.hold_keys(ctx) {
             return;
         }
+        let mut full = self.full_screen.take_keys();
+        let dialog = self.dialog.is_some();
+        if dialog {
+            // (Keys pressed in the other window meanwhile are dropped, not kept for afterwards.)
+            full.clear();
+        }
         let typing = ctx.egui_wants_keyboard_input();
-        let left = self.was_typing && !typing;
+        let left = self.typing.keyboard && !typing;
+        if !full.is_empty() {
+            // What they are meant for is the picture they were pressed over.
+            self.focus = Focus::Program;
+        }
         // (With what a paste event says of the clipboard, which is then read already, as it is
         // for the other keys that paste clips.)
         let presses: Vec<(_, Option<Option<u64>>)> = ctx.input(|i| {
@@ -1554,23 +1583,29 @@ impl SpliceApp {
                 })
                 .collect()
         });
-        for ((key, physical, mods), read) in presses {
-            // Escape in a field only leaves it: what was typed is still to be taken from it.
-            if left && key == egui::Key::Escape {
-                continue;
-            }
+        // Escape in a field only leaves it: what was typed is still to be taken from it.
+        let presses = presses.into_iter().filter(|p| !(left && p.0.0 == egui::Key::Escape)).map(|p| (p, typing));
+        for (((key, physical, mods), read), typing) in presses.chain(full.into_iter().map(|k| ((k, None), false))) {
             // Keys of a mode (multicam angles, trim mode) come first.
-            if !typing && let Some(c) = self.mode_key(key, mods) {
+            if !typing
+                && !dialog
+                && let Some(c) = self.mode_key(key, mods)
+            {
                 self.pending.push(c);
                 continue;
             }
             let Some(action) = self.keymap.lookup(key, physical, mods) else { continue };
-            // While a text field has focus only the project commands with Ctrl work.
+            if !self.dialog_allows(action) {
+                continue;
+            }
+            // While a text field has the keyboard only the project commands with Ctrl work.
             let anywhere = matches!(
                 action,
                 Action::SaveProject | Action::SaveProjectAs | Action::OpenProject | Action::NewProject
             );
-            if typing && !anywhere {
+            // (An entry of a menu or a button has no undo of its own.)
+            let undo = matches!(action, Action::Undo | Action::Redo) && !ctx.text_edit_focused();
+            if typing && !anywhere && !undo {
                 continue;
             }
             let others = if action.pastes_clips() {
@@ -1578,10 +1613,15 @@ impl SpliceApp {
             } else {
                 None
             };
-            self.pending.push(match others {
+            let command = match others {
                 Some(others) => Command::Paste(action, others),
                 None => Command::Action(action),
-            });
+            };
+            if anywhere && (typing || self.markers.editing.is_some()) {
+                self.typing.after.push(command);
+            } else {
+                self.pending.push(command);
+            }
         }
     }
 
@@ -1766,10 +1806,15 @@ impl SpliceApp {
                     self.save_layout();
                     ui.close();
                 }
+                if ui.button("Proxies…").clicked() {
+                    self.open_proxies();
+                    ui.close();
+                }
                 self.menu_item(ui, "Zoom in", Action::ZoomIn);
                 self.menu_item(ui, "Zoom out", Action::ZoomOut);
                 self.menu_item(ui, "Zoom to fit", Action::ZoomFit);
                 ui.separator();
+                self.full_screen_menu(ui);
                 ui.checkbox(&mut self.safe_areas, crate::title_ui::SAFE_AREAS);
             });
             ui.menu_button("Help", |ui| {
@@ -1827,6 +1872,7 @@ impl SpliceApp {
                     let more = if waiting > 0 { format!(", {waiting} waiting") } else { String::new() };
                     ui.label(format!("Exporting {}%{more}", done * 100 / total.max(1)));
                 }
+                self.proxies_status(ui);
                 if self.prober.pending() > 0 {
                     ui.spinner();
                     ui.label(format!("probing {}", self.prober.pending()));

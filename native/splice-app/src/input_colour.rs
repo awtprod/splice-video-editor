@@ -35,8 +35,10 @@ pub enum InputChoice {
 /// How a media item's picture is read before any grade.
 #[derive(Clone, Debug, Default)]
 pub struct Reading {
-    /// The item's `colorMatrix`.
-    pub matrix: ColorOverride,
+    /// What the item says of a file that does not say it itself (its `colorMatrix`).
+    pub untagged: ColorOverride,
+    /// What it says over the file's own tag (`colorMatrixOverride`), where the program does.
+    pub forced: ColorOverride,
     pub color: Option<InputColor>,
     pub lut: Option<Arc<Lut>>,
 }
@@ -45,13 +47,18 @@ impl Reading {
     /// The reading of `m` in `p` (a subclip without its own takes its parent's).
     pub fn of(p: &Project, m: &Media) -> Reading {
         let chain = splice_engine::plan::media_chain(p, m);
-        let matrix = crate::monitor::color_override(chain.last().and_then(|m| crate::monitor::media_matrix(m)));
+        let file = chain.last().copied().unwrap_or(m);
+        let (untagged, forced) =
+            (splice_engine::color_interpretation(file), splice_engine::forced_interpretation(file));
+        let own_matrix = file.color_matrix.is_some();
         let (color, lut) = match input_of(chain) {
             Some(Input::Color(c)) => (Some(c.clone()), None),
             Some(Input::Lut(l)) => (None, Some(l.clone())),
             None => (None, None),
         };
-        Reading { matrix, color, lut }
+        // (As the program reads a clip without a grade.)
+        let forced = if own_matrix || lut.is_some() { forced } else { ColorOverride::default() };
+        Reading { untagged, forced, color, lut }
     }
 
     /// The reading of the picture clip `c` plays (a multicam clip: its angle's).
@@ -66,7 +73,7 @@ impl Reading {
 
     /// A decoded frame's colour as the item is read.
     pub fn color(&self, tagged: ColorInfo) -> ColorInfo {
-        let c = tagged.with_override(&self.matrix);
+        let c = splice_engine::read_as(tagged, &self.untagged, &self.forced);
         match &self.color {
             Some(i) => c.with_override(&splice_engine::input_reading(i, &tagged, &c)),
             None => c,
@@ -80,9 +87,9 @@ impl Reading {
     }
 
     /// What tells two readings apart (a LUT by its shared copy, which the reading keeps alive).
-    fn key(&self) -> (ColorOverride, Option<(&str, bool)>, Option<usize>) {
+    fn key(&self) -> ([ColorOverride; 2], Option<(&str, bool)>, Option<usize>) {
         let color = self.color.as_ref().map(|c| (c.space.as_str(), c.full_range));
-        (self.matrix, color, self.lut.as_ref().map(|l| Arc::as_ptr(l) as usize))
+        ([self.untagged, self.forced], color, self.lut.as_ref().map(|l| Arc::as_ptr(l) as usize))
     }
 }
 

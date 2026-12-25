@@ -8,6 +8,7 @@
 use egui::{Rect, Sense, Ui};
 use splice_model::schema::{Clip, ClipKind, Effects};
 use splice_model::secondary::{self, Qualifier, Range};
+use splice_model::track::Target;
 use splice_model::{ClipId, ValidProject};
 use splice_render::secondary::Reading;
 
@@ -234,7 +235,7 @@ impl SpliceApp {
             return;
         };
         let shown = self.secondaries_clip(&clip0);
-        let Some(map) = self.picture_map(&clip0.id, rect) else { return };
+        let Some(map) = self.mask_map(&clip0.id, Target::Window(id), rect) else { return };
         let (Some(base), Some(clip)) = (as_mask(&clip0, id), as_mask(&shown, id)) else { return };
         let resp = ui.interact(rect, egui::Id::unique("secondary-overlay"), Sense::click_and_drag());
         let local = self.clip_local(&clip0);
@@ -254,7 +255,7 @@ impl SpliceApp {
     pub fn window_handles(&self) -> Option<Vec<(crate::effects::Handle, egui::Pos2)>> {
         let (clip0, id) = self.window_in_hand()?;
         let clip = as_mask(&self.secondaries_clip(&clip0), id)?;
-        self.handles_of(&clip, 0)
+        self.handles_of(&clip, 0, Target::Window(id))
     }
 
     /// The eyedropper's click for correction `id` of a clip, at fractions of the frame.

@@ -19,7 +19,7 @@ use splice_app::keymap::Action;
 use splice_app::system_clipboard::{Backend, Contents, FIELD_LIMIT, LIMIT, Reply, SystemClipboard};
 use splice_app::transitions;
 use splice_model::edit::Edge;
-use splice_model::edit::ops::PlaceMode;
+use splice_model::edit::ops::{MarkerPatch, PlaceMode};
 use splice_model::schema::{ClipKind, Transition};
 use splice_model::{FrameRate, Time};
 
@@ -738,6 +738,8 @@ fn what_is_typed_between_two_clicks_in_one_frame_goes_to_the_first() {
     h.step();
     h.step();
     let id = h.state().doc.project().markers.as_ref().unwrap()[0].id.clone().unwrap().to_string();
+    let blank = MarkerPatch { name: Some(String::new()), ..Default::default() };
+    h.state_mut().run(Command::EditMarker(id.clone(), Some(Box::new(blank)))).unwrap();
     h.state_mut().markers.editing = Some((id, String::new(), String::new()));
     h.step();
     h.step();
@@ -753,7 +755,8 @@ fn what_is_typed_between_two_clicks_in_one_frame_goes_to_the_first() {
     at_once(&mut h, events);
     (0..8).for_each(|_| h.step());
     assert_eq!(h.state().bins.filter, "apbe");
-    assert_eq!(h.state().markers.editing.as_ref().unwrap().1, "cpd");
+    // (The last click left the marker's: it is the marker's name now.)
+    assert_eq!(h.state().doc.project().markers.as_ref().unwrap()[0].name, "cpd");
 }
 
 /// The keys that paste clips are a text field's while it has the keyboard: nobody is asked for
