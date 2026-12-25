@@ -437,7 +437,8 @@ impl ReadAhead {
     /// Waits up to `timeout` for frame `due` of `generation`; when it does not come, the newest
     /// frame before it (in play direction) that was not handed out yet, if any. For a player
     /// that shows a picture late rather than none. Only of `due` itself is it said that it cannot be
-    /// decoded: a player that has come past such a one waits for the next picture.
+    /// decoded, or of the one in whose place `due` is where pictures are left out ([`stands_for`]): a
+    /// player that has come past such a one waits for the next picture.
     pub fn wait_due(&self, generation: u64, due: u64, direction: Direction, timeout: Duration) -> Option<Decoded> {
         let deadline = Instant::now() + timeout;
         let mut s = self.lock();
@@ -505,6 +506,12 @@ fn behind(a: u64, b: u64, direction: Direction) -> bool {
     }
 }
 
+/// Whether frame `n` is what there is for frame `due` when only every `step`-th is played: the last
+/// one up to it.
+pub fn stands_for(n: u64, due: u64, direction: Direction, step: u64) -> bool {
+    !behind(due, n, direction) && n.abs_diff(due) < step.max(1)
+}
+
 /// `due`: the frame due, the direction, and whether it is said when that one cannot be decoded.
 fn take_locked(
     s: &mut State,
@@ -546,6 +553,7 @@ fn take_locked(
         return (None, 0);
     }
     let Some((due, direction, lost)) = due else { return (None, 0) };
+    let step = if let Request::Play { step, .. } = s.asked { step } else { 1 };
     let mut picked = None;
     let mut skipped = 0;
     while let Some(n) = s.queue.front().map(|(_, f)| f.number()) {
@@ -558,7 +566,7 @@ fn take_locked(
             continue;
         }
         s.last_taken = Some(n);
-        if matches!(f, Decoded::Lost(..)) && !(lost && n == due) {
+        if matches!(f, Decoded::Lost(..)) && !(lost && stands_for(n, due, direction, step)) {
             continue;
         }
         if picked.is_some() {

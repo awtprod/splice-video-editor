@@ -277,6 +277,44 @@ fn every_codec_and_container_decodes_and_seeks_exactly() {
     assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
 }
 
+/// Pictures without times of their own are counted from a keyframe, where a decoder that drops the
+/// leading pictures of an open group comes up short: each is found from further back, whatever was
+/// sought before, and none of an intact file is given up as damaged. (Only that each is found: what
+/// it shows after a seek can be a neighbour's picture in such files.)
+#[test]
+fn every_picture_of_an_intact_file_without_times_is_found() {
+    let dir = tm::scratch("no-times");
+    const OPEN: &[&str] =
+        &["-c:v", "libx264", "-pix_fmt", "yuv420p", "-x264-params", "keyint=24:open-gop=1:bframes=3:scenecut=0"];
+    const MPEG4: &[&str] = &["-c:v", "mpeg4", "-vtag", "XVID", "-q:v", "3", "-g", "12", "-bf", "2"];
+    const MPEG2: &[&str] = &["-c:v", "mpeg2video", "-q:v", "3", "-g", "15", "-bf", "2"];
+    for (file, codec, needs) in [
+        ("mpeg4.avi", MPEG4, &["mpeg4"]),
+        ("mpeg2.avi", MPEG2, &["mpeg2video"]),
+        ("raw.m2v", MPEG2, &["mpeg2video"]),
+        ("open.avi", OPEN, &["libx264"]),
+    ] {
+        let spec = tm::Numbered { rate: "24", seconds: 5.0, codec, ..Default::default() };
+        let case = Case { name: file, file, needs, spec };
+        let Some(path) = make(&case, &dir) else { continue };
+        let mut dec = VideoDecoder::open(&path, &VideoOptions::default()).unwrap();
+        assert_ne!(dec.index().numbering, Numbering::Timestamps, "{file}");
+        let n = dec.info().frame_count as u64;
+        assert_eq!(n, 120, "{file}");
+        // 47 has no factor in common with 120: each once, far from the last.
+        let bad: Vec<_> = (0..n)
+            .map(|i| (i * 47 + n - 1) % n)
+            .filter_map(|t| match dec.seek_frame(t) {
+                Ok(f) if f.frame_number == t => None,
+                Ok(f) => Some((t, format!("frame {}", f.frame_number))),
+                Err(e) => Some((t, e.to_string())),
+            })
+            .collect();
+        assert!(bad.is_empty(), "{file}: {} of {n}: {bad:?}", bad.len());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The container starts at the audio's first sample and the picture later on a 1/600 time
 /// base (the reference app's "container start that is not on the picture time base" case).
 #[test]
