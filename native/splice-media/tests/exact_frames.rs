@@ -504,10 +504,14 @@ fn of_pictures_at_one_time_the_last_is_the_frame() {
         assert_eq!(dec.info().frame_count, 47, "{what}");
         for (n, &shown) in expected.iter().enumerate().rev() {
             assert_eq!(shown_number(&dec.seek_frame(n as u64).unwrap()), shown, "{what}: seek {n}");
+            assert_eq!(dec.last_seek.attempts, 1, "{what}: seek {n}");
             if let Some(&next) = expected.get(n + 1) {
                 assert_eq!(shown_number(&dec.next_frame().unwrap().unwrap()), next, "{what}: after seek {n}");
             }
         }
+        // Another seek right after one to such a frame.
+        dec.seek_frame(10).unwrap();
+        assert_eq!((shown_number(&dec.seek_frame(3).unwrap()), dec.last_seek.attempts), (3, 1), "{what}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

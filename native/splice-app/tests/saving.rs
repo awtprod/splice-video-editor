@@ -239,6 +239,7 @@ fn undo_past_a_save_as_elsewhere_finds_every_file() {
     right(&app, "saved");
     assert!(!app.doc.dirty(), "what is open is what was saved");
     app.run(Command::ExitNest(0)).unwrap();
+    assert!(!app.doc.dirty(), "looked at and left: no change");
     assert!(app.doc.editor.undo());
     right(&app, "undone");
     assert!(app.doc.editor.redo());

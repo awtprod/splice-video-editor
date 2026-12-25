@@ -143,12 +143,32 @@ fn a_title_is_kept_when_another_clip_is_clicked() {
     assert_eq!(text(&h, &one), "Left by Escape");
     assert!(h.state().selection.contains(&one));
 
+    // It is taken with the press: a clip that is dragged is never clicked.
+    fill(&mut h, "Text", "Before a drag");
+    let at = on_timeline(&h, &two);
+    h.event(Event::PointerMoved(at));
+    let pressed =
+        Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+    h.event(pressed);
+    steps(&mut h, 2);
+    assert_eq!(text(&h, &one), "Before a drag");
+    assert_eq!(h.state().inspector.clip.as_ref(), Some(&two));
+    h.event(Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    steps(&mut h, 2);
+    let at = on_timeline(&h, &one);
+    click_at(&mut h, at);
+
     // Undone from the menu: what was typed is the step that goes.
     fill(&mut h, "Text", "Not wanted");
     click(&mut h, "Edit");
     let undo = h.get_all_by_label_contains("Undo").next().unwrap().rect().center();
     click_at(&mut h, undo);
-    assert_eq!(text(&h, &one), "Left by Escape");
+    assert_eq!(text(&h, &one), "Before a drag");
 }
 
 /// Clips that something else selects (a drop that has been read) take the inspector too.
