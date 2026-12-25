@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 use splice_model::edit::attributes::{Attributes, paste_attributes};
 use splice_model::edit::clipboard::copy_clips;
 use splice_model::edit::ops::Ctx;
-use splice_model::edit::titles::{STYLE, StyleOf, TitlePatch, clean_style, left_out, set_title};
+use splice_model::edit::titles::{STYLE, StyleOf, TitlePatch, clean_style, left_out, roll_name, set_title};
 use splice_model::migrate::open_any;
 use splice_model::{ClipId, Project, Time, ValidProject};
 
@@ -165,4 +165,14 @@ fn a_title_that_moves_has_room_for_a_whole_roll_and_one_that_stands_has_not() {
     let full = map(json!({"motion": "roll", "motionStart": true, "motionHold": 2, "motionGap": 9}));
     assert_eq!(left_out(&full, &[]), ["a roll or crawl"]);
     assert!(left_out(&map(json!({"motionHold": 2})), &[]).is_empty());
+}
+
+#[test]
+fn a_roll_is_called_by_its_first_words() {
+    let of = |text: &str, motion: &str| roll_name(text, Some(&json!({"motion": motion})));
+    assert_eq!(of("\n \n# Cast\nRole\tName", "roll").as_deref(), Some("Cast"));
+    assert_eq!(of("# Cast", "crawlLeft").as_deref(), Some("# Cast"), "a crawl has no headings");
+    assert_eq!(of("Role\tName\nRole", "roll").as_deref(), Some("Role Name"));
+    assert_eq!(of(&"é".repeat(61), "roll"), Some("é".repeat(60) + "…"));
+    assert_eq!((of("", "roll").as_deref(), of("Cast", "none"), roll_name("Cast", None)), (Some(""), None, None));
 }

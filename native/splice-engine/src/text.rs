@@ -437,7 +437,7 @@ mod tests {
     fn a_letter_has_a_bounded_number_of_marks() {
         let text = format!("a{}b", "\u{301}".repeat(30_000));
         let line = shaper("Splice Test Sans", 0.0, &text).line(&text);
-        assert!((3..=MAX_LETTER + 1).contains(&line.glyphs.len()), "{}", line.glyphs.len());
+        assert!((3..=40).contains(&line.glyphs.len()), "{}", line.glyphs.len());
         // What people write is as it is.
         for text in ["👩🏽\u{200d}❤\u{fe0f}\u{200d}💋\u{200d}👨🏿", "Z\u{351}\u{36b}\u{343}", "plain"] {
             assert_eq!(within_letters(text), text);
