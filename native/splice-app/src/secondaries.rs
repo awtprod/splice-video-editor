@@ -42,6 +42,8 @@ pub struct SecondariesPanel {
     name: Option<(ClipId, u8, String)>,
     /// The panel's right edge (rows are laid out to it, and never move it).
     right: f32,
+    /// The open correction is new: its controls are scrolled to when they are first drawn.
+    reveal: bool,
     /// What `show` and `picking` were chosen for.
     pub(crate) held: Option<(ClipId, u8)>,
     /// The list is unfolded (the window's handles show only then).
@@ -300,6 +302,11 @@ impl SpliceApp {
                 self.secondary_row(ui, &clip, s, n, list.len());
             }
             if let Some(s) = self.open_secondary(&clip).and_then(|id| secondary::find(&clip, id)).cloned() {
+                if std::mem::take(&mut self.secondaries.reveal) {
+                    // (Only as far as it takes to see the first of them: the list stays in sight.)
+                    let first = egui::vec2(1.0, (ui.clip_rect().height() * 0.6).min(200.0));
+                    ui.scroll_to_rect(egui::Rect::from_min_size(ui.cursor().min, first), None);
+                }
                 ui.separator();
                 ui.push_id(("secondary", s.id), |ui| self.secondary_controls(ui, clip0, &clip, &s));
             }
@@ -336,6 +343,7 @@ impl SpliceApp {
         match add(c) {
             Ok(id) => {
                 self.secondaries.open = Some(id);
+                self.secondaries.reveal = true;
                 self.secondaries_change(c, true);
             }
             Err(why) => self.notify_error(why),

@@ -489,6 +489,17 @@ fn multicam_made_by_sound_and_timecode_switches_angles_by_key_and_click() {
     });
     settle(&mut h);
     shoot(&mut h, "pro-multicam-viewer");
+    // The viewer says that it shows what the clip hides.
+    let covered = "what this clip hides is covered in the program";
+    assert!(h.query_by_label_contains(covered).is_none());
+    let hides = serde_json::json!({"secondaries": [{"id": 1, "correction": {"mosaic": 12}}]});
+    let clip = h.state().doc.project().clips.iter().find(|c| c.kind == ClipKind::Video).unwrap().id.clone();
+    let grade = splice_app::grade::GradeCopy { color: serde_json::from_value(hides).unwrap(), keys: Vec::new() };
+    h.state_mut().run(Command::SetGrade(clip, Box::new(grade))).unwrap();
+    settle(&mut h);
+    h.get_by_label_contains(covered);
+    h.state_mut().run(Command::Action(splice_app::keymap::Action::Undo)).unwrap();
+    settle(&mut h);
     let video = |a: &SpliceApp| {
         let mut v: Vec<_> = a
             .doc

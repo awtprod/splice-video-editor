@@ -23,6 +23,15 @@ What is not built at all is listed under [What it lacks](../README.md#what-it-la
 - **A part of a picture hidden by a mosaic or a blur is visible in 0.2.0-alpha.1**, which does not know that
   setting. It keeps the setting in the file and shows, and exports, the picture without it.
   Meanwhile, hand over a rendered movie instead of the project.
+- **The reference application shows it too**, for the same reason.
+
+### On `dev` only
+
+- **The multicam viewer shows its angles as they were recorded**, also those of a clip that hides a part of
+  its picture, and so do the bins and the source monitor. The program monitor and the export hide it.
+- **Under an adjustment clip that hides or blurs, very fine writing can show a coarse pattern on a small
+  monitor.** The writing cannot be read in it, and the export does not have it. Meanwhile, make the monitor
+  larger to judge the picture, or put the correction on the clip itself.
 
 ### In both
 

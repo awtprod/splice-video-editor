@@ -626,6 +626,10 @@ impl SpliceApp {
             );
             return;
         };
+        if p.clip(&pos.clip).is_some_and(|c| splice_engine::secondary::hides(c)) {
+            let text = "The angles are shown as they were recorded: what this clip hides is covered in the program.";
+            ui.add(egui::Label::new(RichText::new(text).color(theme::MUTED)).wrap());
+        }
         // The grid fills the panel at the sequence's shape.
         let aspect = p.width as f32 / p.height.max(1) as f32;
         let avail = ui.available_size() - vec2(0.0, 18.0);
