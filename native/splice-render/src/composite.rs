@@ -2024,7 +2024,7 @@ impl Compositor {
     /// Adds what drawing `layer` takes to `ahead`, for [`Gpu::prepare`]. Of its frame only the
     /// kind counts (its size, its layout and its colour), of its numbers only which there are.
     pub fn ahead(&self, gpu: &Gpu, layer: &Layer<'_>, ahead: &mut Ahead) -> Result<()> {
-        let of = |layer: &Layer<'_>, stage| Ok::<_, Error>(ShaderKey::of(layer, stage, &self.settings)?);
+        let of = |layer: &Layer<'_>, stage| ShaderKey::of(layer, stage, &self.settings);
         let mut add = |key| ahead.add(Want::Layer(Box::new(key)));
         let none = Finish::default();
         let finish = layer.finish.as_ref().unwrap_or(&none);
