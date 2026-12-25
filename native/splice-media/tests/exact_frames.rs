@@ -279,8 +279,8 @@ fn every_codec_and_container_decodes_and_seeks_exactly() {
 
 /// Pictures without times of their own are counted from a keyframe, where a decoder that drops the
 /// leading pictures of an open group comes up short: each is found from further back, whatever was
-/// sought before, and none of an intact file is given up as damaged. (Only that each is found: what
-/// it shows after a seek can be a neighbour's picture in such files.)
+/// sought before, and none of an intact file is given up as damaged. (Of raw video, which is counted by
+/// packets, only that each is found: some show another picture after a seek.)
 #[test]
 fn every_picture_of_an_intact_file_without_times_is_found() {
     let dir = tm::scratch("no-times");
@@ -305,8 +305,8 @@ fn every_picture_of_an_intact_file_without_times_is_found() {
         let bad: Vec<_> = (0..n)
             .map(|i| (i * 47 + n - 1) % n)
             .filter_map(|t| match dec.seek_frame(t) {
-                Ok(f) if f.frame_number == t => None,
-                Ok(f) => Some((t, format!("frame {}", f.frame_number))),
+                Ok(f) if f.frame_number == t && (shown_number(&f) == t || file == "raw.m2v") => None,
+                Ok(f) => Some((t, format!("frame {} showing {}", f.frame_number, shown_number(&f)))),
                 Err(e) => Some((t, e.to_string())),
             })
             .collect();
