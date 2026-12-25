@@ -62,6 +62,8 @@ pub struct ExportOptions {
     pub cancel: Option<Arc<AtomicBool>>,
     /// The program's colour space (the reference's `colorSpace`).
     pub color_space: ColorSpace,
+    /// The captions are part of the picture ([`crate::captions`]).
+    pub burn_captions: bool,
 }
 
 /// What an export's picture is written in (`delivery.py` `COLOR_SPACES`).
@@ -322,6 +324,7 @@ impl ExportOptions {
             progress: None,
             cancel: None,
             color_space: ColorSpace::Source,
+            burn_captions: false,
         }
     }
 
@@ -669,11 +672,14 @@ pub fn export(
     let encoder = Encoder::create(path, settings, audio).map_err(EngineError::Encode)?;
     let previous = engine.transparent_background();
     let previous_program = engine.program();
+    let previous_captions = engine.captions();
     engine.set_transparent_background(options.alpha);
+    engine.set_captions(options.burn_captions);
     let result =
         engine.set_program(program).and_then(|()| encode_frames(engine, gpu, seq, encoder, first, stop, &mut options));
     // Back as it was, whatever happened.
     engine.set_transparent_background(previous);
+    engine.set_captions(previous_captions);
     let _ = engine.set_program(previous_program);
     let (encode, mut report) = result.map_err(|e| match &options.cancel {
         // A cancelled external encoder is killed: that is the cancel, not a failure of its own.

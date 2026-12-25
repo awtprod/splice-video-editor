@@ -57,6 +57,8 @@ pub struct Faults {
     pub heavy: bool,
     /// The computer's fonts were still being read.
     pub waiting: bool,
+    /// A caption is longer than is drawn.
+    pub cut: bool,
 }
 
 /// Shapes a title's lines in one family and its fallbacks.

@@ -30,6 +30,12 @@ pub const ROLL_TEXT_LIMIT: usize = 64 << 10;
 pub const ROLL_LINES: usize = 2000;
 /// How a title moves, as stored (`motion`): not at all, up, or to the left or right.
 pub const MOTIONS: [&str; 4] = ["none", "roll", "crawlLeft", "crawlRight"];
+/// The most lines of a title that stands still, and with a style of their own ([`LineStyle`]).
+pub const TITLE_LINES: usize = 20;
+/// A line's size, percent of the title's.
+pub const LINE_SIZE: (f64, f64) = (25.0, 400.0);
+/// The longest name of a field, in characters.
+pub const FIELD_NAME: usize = 40;
 /// The typefaces every copy of Splice has (they come with it), the default first.
 pub const TITLE_FONTS: [&str; 2] = ["DM Sans", "IBM Plex Mono"];
 /// The alignments, as stored.
@@ -100,13 +106,72 @@ pub enum Rule {
     Choice(&'static [&'static str]),
     /// A font family's name.
     Family,
+    /// The lines' own sizes, weights and fields ([`LineStyle`]).
+    Lines,
+}
+
+/// A line of a title with its own size and weight (an entry of `lines`; every line after the
+/// last entry is as the last). One with a name is a field of the title, filled in under it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LineStyle {
+    /// The field's name, or nothing.
+    pub name: String,
+    /// Percent of the title's size.
+    pub size: f64,
+    /// Its weight (`None`: the title's).
+    pub weight: Option<f64>,
+}
+
+impl Default for LineStyle {
+    fn default() -> Self {
+        LineStyle { name: String::new(), size: 100.0, weight: None }
+    }
+}
+
+impl LineStyle {
+    /// An entry as it is stored: what says nothing is left out.
+    fn store(&self) -> Value {
+        let mut o = Map::new();
+        if !self.name.is_empty() {
+            o.insert("name".into(), self.name.as_str().into());
+        }
+        if self.size != 100.0 {
+            o.insert("size".into(), self.size.into());
+        }
+        if let Some(w) = self.weight {
+            o.insert("weight".into(), w.into());
+        }
+        Value::Object(o)
+    }
+
+    /// What an entry says, or the nearest there is.
+    fn read(v: &Value) -> LineStyle {
+        let number = |k: &str, (lo, hi): (f64, f64)| {
+            v.get(k).and_then(Value::as_f64).filter(|n| n.is_finite()).map(|n| n.clamp(lo, hi))
+        };
+        let name = v.get("name").and_then(Value::as_str).unwrap_or("");
+        let name: String = name.trim().chars().filter(|c| !c.is_control()).take(FIELD_NAME).collect();
+        LineStyle {
+            name: name.trim_end().into(),
+            size: number("size", LINE_SIZE).unwrap_or(100.0),
+            weight: number("weight", WEIGHTS),
+        }
+    }
+}
+
+/// A font's weights.
+const WEIGHTS: (f64, f64) = (1.0, 1000.0);
+
+/// What `lines` holds for these lines.
+pub fn lines_value(lines: &[LineStyle]) -> Value {
+    lines.iter().map(LineStyle::store).collect()
 }
 
 /// Every key of `titleStyle` Splice draws, what it holds, and what to call it.
 ///
 /// Sizes and distances are percent of the frame height, so a title keeps its look in a sequence
 /// of another size; the outline is the reference's (180ths of it).
-pub const STYLE: [(&str, Rule, &str); 31] = [
+pub const STYLE: [(&str, Rule, &str); 32] = [
     ("fontFamily", Rule::Family, "a typeface"),
     ("fontWeight", Rule::Number(1.0, 1000.0, Some(400.0)), "a weight"),
     ("fontStyle", Rule::Choice(&["normal", "italic"]), "a slant"),
@@ -132,6 +197,7 @@ pub const STYLE: [(&str, Rule, &str); 31] = [
     ("boxOpacity", Rule::Number(0.0, 100.0, Some(60.0)), "a box opacity"),
     ("boxPadding", Rule::Number(0.0, 20.0, Some(2.0)), "a box padding"),
     ("boxRadius", Rule::Number(0.0, 20.0, Some(0.0)), "a corner radius"),
+    ("lines", Rule::Lines, "line sizes and weights"),
     // A credit roll or a crawl, over the clip's length: from off the frame to off it unless it
     // starts or ends on the frame.
     ("motion", Rule::Choice(&MOTIONS), "a roll or crawl"),
@@ -169,7 +235,7 @@ fn check_text(text: &str, moves: bool) -> Result<()> {
 
 /// What a key holds (`None`: not one Splice draws).
 pub fn rule(key: &str) -> Option<Rule> {
-    STYLE.iter().find(|s| s.0 == key).map(|s| s.1)
+    STYLE.iter().chain(&super::caption_style::OWN).find(|s| s.0 == key).map(|s| s.1)
 }
 
 /// A title's `titleStyle` as Splice reads it: a value that is missing, of the wrong kind or not
@@ -224,6 +290,12 @@ impl<'a> StyleOf<'a> {
         self.get(key).and_then(Value::as_str).filter(|c| of.contains(c)).unwrap_or(of[0])
     }
 
+    /// Its lines' own styles (none: every line is as the title).
+    pub fn lines(self) -> Vec<LineStyle> {
+        let list = self.get("lines").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+        list.iter().take(TITLE_LINES).map(LineStyle::read).collect()
+    }
+
     /// The font family's name.
     pub fn family(self) -> &'a str {
         self.get("fontFamily").and_then(Value::as_str).filter(|f| !f.trim().is_empty()).unwrap_or(TITLE_FONTS[0])
@@ -232,7 +304,12 @@ impl<'a> StyleOf<'a> {
 
 /// Refuses a value a `titleStyle` key does not take, and a key Splice does not draw.
 fn check_value(key: &str, v: &Value) -> Result<()> {
-    let Some((_, rule, what)) = STYLE.iter().find(|s| s.0 == key) else {
+    check_in(&STYLE, key, v)
+}
+
+/// [`check_value`] for the keys `of`.
+pub(super) fn check_in(of: &[(&str, Rule, &str)], key: &str, v: &Value) -> Result<()> {
+    let Some((_, rule, what)) = of.iter().find(|s| s.0 == key) else {
         return fail(Code::InvalidArgument, format!("A title has no {key:?}."));
     };
     let good = match rule {
@@ -251,8 +328,24 @@ fn check_value(key: &str, v: &Value) -> Result<()> {
         Rule::Flag(_) => v.is_boolean(),
         Rule::Choice(of) => v.as_str().is_some_and(|c| of.contains(&c)),
         Rule::Family => v.as_str().is_some_and(|f| !f.trim().is_empty() && f.chars().count() <= 100),
+        // (As it would be stored: no value out of range, no other key.)
+        Rule::Lines => v
+            .as_array()
+            .is_some_and(|l| l.len() <= TITLE_LINES && l.iter().all(|e| same_entry(e, &LineStyle::read(e).store()))),
     };
     if good { Ok(()) } else { fail(Code::InvalidArgument, format!("Choose {what}.")) }
+}
+
+/// Whether an entry of `lines` says no more than `read`, what was understood of it.
+fn same_entry(e: &Value, read: &Value) -> bool {
+    e.as_object().is_some_and(|e| {
+        e.iter().all(|(k, v)| match k.as_str() {
+            "name" => v.as_str() == Some(read["name"].as_str().unwrap_or("")),
+            "size" => v.as_f64() == Some(read["size"].as_f64().unwrap_or(100.0)),
+            "weight" => v.is_number() && v.as_f64() == read["weight"].as_f64(),
+            _ => false,
+        })
+    })
 }
 
 /// The part of `style` that is a title's look and holds good values (a look read from a file).
@@ -273,6 +366,7 @@ pub fn left_out(style: &Map<String, Value>, carried: &[&str]) -> Vec<&'static st
             Rule::Flag(default) => of.flag(key) != default,
             Rule::Choice(words) => of.choice(key) != words[0],
             Rule::Family => of.family() != TITLE_FONTS[0],
+            Rule::Lines => of.lines().iter().any(|l| l.size != 100.0 || l.weight.is_some()),
         };
         let part = |of_: &str| key.starts_with(of_) && key != of_;
         let idle = part("motion")
@@ -330,7 +424,7 @@ impl TitlePatch {
     }
 
     /// The style keys it sets.
-    fn values(&self) -> Vec<(&'static str, Value)> {
+    pub(super) fn values(&self) -> Vec<(&'static str, Value)> {
         let text = |v: &Option<String>| v.clone().map(Value::from);
         let number = |v: Option<f64>| v.map(Value::from);
         let named = [
@@ -387,6 +481,8 @@ pub fn set_title(p: &ValidProject, id: &str, patch: &TitlePatch, ctx: Ctx) -> Ou
             style.retain(|k, _| rule(k).is_none() || is_motion(k));
         }
         style.extend(values.into_iter().map(|(k, v)| (k.to_string(), v)));
+        // (No lines of their own are no key.)
+        style.retain(|k, v| k != "lines" || v.as_array().is_none_or(|l| !l.is_empty()));
         if !style.is_empty() || patch.replace {
             c.title_style = (!style.is_empty()).then_some(Value::Object(style));
         }

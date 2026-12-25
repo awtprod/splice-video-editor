@@ -91,7 +91,7 @@ fn sample(family: &str, scale: f32) -> Option<egui::ColorImage> {
         stroke_color: [0; 3],
     };
     let look = TitleLook { shadow: None, ..Default::default() };
-    let plan = TitlePlan { style, look, detail: 1, framed: false };
+    let plan = TitlePlan { style, look, detail: 1, framed: false, caption: None };
     let i = splice_engine::title::render_plan(&plan, h, h, Duration::ZERO)?;
     if i.faults.unreadable.is_some() || i.faults.waiting {
         return None;
