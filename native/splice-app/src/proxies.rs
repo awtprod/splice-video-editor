@@ -1211,6 +1211,7 @@ mod tests {
     #[test]
     fn an_idle_copy_takes_over_what_closed_and_killed_ones_left() {
         let dir = splice_testmedia::scratch("proxy-idle");
+        std::fs::write(dir.join("proxies-notes.json"), "mine").unwrap();
         let q = idle(&dir);
         // One that waited for its turn.
         drop(closing(&dir, "waited.mp4"));
@@ -1221,11 +1222,7 @@ mod tests {
         drop(had);
         until("the list of the one at work", || has(&q, "worked.mp4"));
         until("the lists to go", || !dir.join("proxies.json").exists() && q.shared.waiting_lists().is_empty());
-        // Nothing that is no list of Splice's.
-        std::fs::write(dir.join("proxies-notes.json"), "mine").unwrap();
-        drop(closing(&dir, "another.mp4"));
-        until("the list", || has(&q, "another.mp4"));
-        assert!(dir.join("proxies-notes.json").exists());
+        assert!(dir.join("proxies-notes.json").exists(), "it is no list of Splice's");
     }
 
     /// An unfinished proxy goes once it is old, whoever is open then.
@@ -1241,6 +1238,8 @@ mod tests {
         std::fs::write(&part, "half").unwrap();
         drop(closing(&dir, "long.mp4"));
         until("its list", || has(&q, "long.mp4"));
+        until("it to be idle", || q.shared.turn.lock().unwrap().is_none());
+        std::thread::sleep(LOOK_AGAIN * 10);
         assert!(part.exists(), "it may be another computer's, at work");
         let old = std::time::SystemTime::now() - Duration::from_secs(601);
         std::fs::File::options().write(true).open(&part).unwrap().set_modified(old).unwrap();
@@ -1256,10 +1255,10 @@ mod tests {
         let list = killed.shared.waiting_list();
         std::mem::forget(killed);
         // (Another run of the same number.)
-        std::fs::rename(list, dir.join(format!("proxies-{}.json", std::process::id()))).unwrap();
-        let earlier = dir.join(format!("proxies-{}-1f.json", std::process::id()));
-        std::fs::copy(dir.join(format!("proxies-{}.json", std::process::id())), &earlier).unwrap();
+        let earlier = dir.join(format!("proxies-{}.json", std::process::id()));
+        std::fs::rename(list, &earlier).unwrap();
         drop(closing(&dir, "closed.mp4"));
+        assert!(std::fs::read_to_string(&earlier).unwrap().contains("killed.mp4"), "written over");
         let q = idle(&dir);
         until("both lists", || has(&q, "killed.mp4") && has(&q, "closed.mp4"));
         until("the lists to go", || !earlier.exists());

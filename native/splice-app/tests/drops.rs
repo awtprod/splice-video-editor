@@ -389,8 +389,10 @@ fn a_redraw_looks_only_at_the_clips_in_view() {
     // One in view goes: the others are as they were.
     h.state_mut().run(Command::Seek(Time::ZERO)).unwrap();
     h.state_mut().timeline.left = 0.0;
+    h.state_mut().timeline.pps = 40.0;
     h.step();
     let before = h.state().timeline.notices.plans;
+    assert!(h.state().timeline.drawn > 10, "many are in view: {}", h.state().timeline.drawn);
     let id = h.state().doc.project().clips.iter().find(|c| !c.track.is_audio() && c.start == Time::ZERO).unwrap();
     let id = id.id.clone();
     h.state_mut().run(Command::Select(vec![id.clone()], SelectMode::Replace)).unwrap();
