@@ -1404,6 +1404,22 @@ mod tests {
     const H: usize = 270;
 
     #[test]
+    fn it_is_worked_on_at_one_size() {
+        // A tenth of the width, and as high.
+        let size = |width: u32| {
+            let side = f64::from(width) / 10.0;
+            side / Luma::factor(width, side * side)
+        };
+        for width in [1280, 1920, 2048, 3840, 7680] {
+            assert!((size(width) - SIZE).abs() < 0.1 * SIZE, "{width}: {}", size(width));
+        }
+        // Half of a picture stays large enough to see what is in it.
+        assert_eq!(Luma::factor(3840, 1920.0 * 1920.0), 4.0);
+        // And nothing is made larger.
+        assert_eq!(Luma::factor(3840, 50.0 * 50.0), 1.0);
+    }
+
+    #[test]
     fn what_is_left_in_black_is_not_the_thing() {
         let picture = |light: f64| {
             let l = Luma::new(64, 64, |x, y| light * texture(x as f64, y as f64, 2.0));

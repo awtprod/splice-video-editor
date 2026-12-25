@@ -324,20 +324,46 @@ volume and text).
   none and leaves the field alone). What a track is and how it is stored is
   `splice_model::track`'s; `track` finds the frames, follows them in a thread of its own and
   applies the result; `tracker` is the arithmetic, written here (Shi and Tomasi's corners, Lucas and
-  Kanade's method on a pyramid there and back, each point held to its first picture, one movement
-  that most points agree on).
+  Kanade's method on a pyramid there and back, each point held to the picture it had when it was
+  chosen, one movement that most points agree on).
   - *Measured* on the original's own pictures, before input colour, grade, stabilisation and
-    transform, never on a proxy's. Pictures wider than 1920 are halved. A frame of interlaced
-    material is read by its first field.
+    transform, never on a proxy's. They are made smaller so far that the thing is always worked on
+    at about the same size, in HD as in UHD. A frame of interlaced material is read by its first
+    field.
   - *Kept* at the source's times: splitting, trimming, reversing, retiming and pasting change
     nothing in it. It names the file it was measured in, and is not drawn on another (a notice says
     so; a relink to the same file keeps it).
   - *Drawn* on top of the mask's own values: it moves, scales and turns the mask those make, taken
     through the frame's stabilisation. Between two tracked parts the mask goes straight from one to
     the other; before the first and after the last it stands still.
-  - *Stops* rather than guesses: when too few of the points that knew the thing are still found and
-    agree. A new point counts only after it has gone along with the others for some frames, so that
-    what comes in front of the thing is not taken for it.
+  - *Tracked again* (`Track::joined`), only the frames measured are replaced. What is beyond the
+    new end goes on from there; where the thing was lost it is taken away (up to the In or Out
+    point, when tracking keeps between them; a part with a gap before it stays), and `Found::gone`
+    says how much. With the mask as it was before it was dragged at the first frame (`prepare`'s
+    `moved`) the frames on the other side of that one stay where they were.
+  - *Stops* rather than guesses: a wrong track that nobody notices is worse than one that ends. To
+    go on, nearly half of what was to be seen of the thing at the start must still be seen, by
+    points that keep to their own first pictures (one with less than a twentieth of its contrast left
+    is not there: a fade to black). A new one counts after 0.8 s of going along with the others, and
+    none is taken where something hides the thing. Frames in doubt count only when
+    it is sure again after them; up to three frames of nothing (a flash, a post) are bridged. A
+    pattern that repeats is measured at the start, and the thing never looked for as far off as
+    the next repeat. Where the window holds two movements, the one that is not that of the
+    surroundings, and nearer the middle, is the thing's.
+  - *Checked* by `tests/tracking_films.rs`: 58 films with known paths (covered slowly, fast, in
+    steps, in part and wholly; railings, squares, windows; loose windows on busy ground; the dark, a
+    fade to black; heads that turn; 960 to 3840 wide), each with how far off a frame of its track may
+    be and where it may end. A few run with the other tests, all in release (a minute and a half);
+    430 more, made by chance, were run once. Pixels of a picture 1280 wide: what covers the thing ends
+    the track with 0.7 at most (1.5 in another set, drawn by someone else); one of the 430 was
+    followed wrongly (a dark, plain thing in a window much larger than it: 26 px when it ended).
+  - *Not noticed*: a pattern that jumps by nearly one repeat between two frames; a cut to a picture
+    that looks alike in the same place. A head that turns right away is up to 10 px off before the
+    track ends; a window half as large again as the thing, on a dark or blurred picture, up to 4.5. A
+    window that is put on the thing when half of it is hidden already may follow what hides it. Drawn
+    pictures only: camera footage has not been measured.
+  - *Ends early*: a thing of about 24 pixels, and one darker than its noise, may be lost after a few
+    frames.
   - *Size*: one text a run, about 7 bytes a frame (10 minutes at 60 a second: 250 KB). At most
     648,000 samples and 1,000 runs, checked on opening.
 - **Adjustment clips**: their crop and masks, in frame coordinates, are a window on the grade

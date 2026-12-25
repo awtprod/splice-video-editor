@@ -332,7 +332,7 @@ fn plans(fine: f64) -> Vec<Plan> {
                 "head-turns-50",
                 8.0,
                 vec![all(&behind), Layer::new(&skin, Shape::Head(75.0, 95.0, |t| 0.87 * (t * 1.3).sin()), walks_slow)],
-                12..=ALL,
+                150..=ALL,
             )
         },
         Plan {
