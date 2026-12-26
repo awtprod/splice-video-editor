@@ -1156,6 +1156,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Nothing was drawn for a while, longer than a decoder may be behind: this one has pictures of
+    /// almost up to now, and is not sent on.
+    #[test]
+    fn a_decoder_is_as_far_behind_as_it_is_not_as_what_was_shown_last() {
+        let Some((_serial, gpu, target)) = monitor() else { return };
+        let dir = tm::scratch("drawn-late");
+        let codec = ["-c:v", "prores_ks", "-pix_fmt", "yuv422p10le"];
+        let file = tm::numbered(&dir.join("n.mov"), &tm::Numbered { rate: "24", codec: &codec, ..Default::default() });
+        let p = one_clip(&file, 4);
+        let mut e = Engine::new(&gpu, crate::EngineOptions::default());
+        let mut session = PlaybackSession::new(SequenceId::Main, 1.0);
+        (session.hold_late, session.wait) = (true, Duration::from_millis(1));
+        let turns = Arc::new(Turns::default());
+        e.begin_frame();
+        let mut worker = worker(&file, Paced(open(&file), turns.clone(), Duration::ZERO), e.cache.clone(), 30);
+        (worker.stamp, worker.due.at) = (e.stamp_of(&file), 30);
+        // It has queued 39 and 40, and gets no further.
+        worker.play(39);
+        worker.from = 0;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while worker.ahead.queued() < 2 {
+            assert!(Instant::now() < deadline, "two pictures");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        *turns.0.lock().unwrap() = (Some(0), false);
+        worker.picture = open(&file).seek_frame(30).ok();
+        worker.shown = worker.picture.clone().map(Decoded::Picture);
+        worker.used = Some((Instant::now(), 0));
+        session.workers.push(worker);
+        let r = session.render(&mut e, &gpu, &p, p.frame_rate.frames(41), &target);
+        let stats = session.stats();
+        turns.free();
+        assert_eq!(r.map(|r| r.sources[0].2).unwrap(), 40);
+        assert_eq!((stats.held, stats.jumps, stats.restarts), (1, 0, 0), "{stats:?}");
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Damage in long groups of pictures, each of which takes longer to decode than a late picture may
     /// stay: one that is there at rest is never told as lost, and they are shown again soon after the
     /// damage; both ways, for a keyframe, a hole, and one longer than the decoder puts up with.

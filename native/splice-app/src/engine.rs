@@ -30,6 +30,7 @@
 //!   multicam's angles ([`Engine::render_multicam`]), or the frame without a clip's grade (the
 //!   colour page's before and after).
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -70,6 +71,35 @@ pub const A_WHILE: Duration = Duration::from_millis(500);
 pub const PREPARING: &str = "preparing the picture…";
 /// What is said at once when the picture on screen still shows what was hidden just now.
 pub const NOT_HIDDEN: &str = "not hidden yet: preparing the picture…";
+
+/// A picture at rest that could not be drawn for want of one of the graphics processor's programs is
+/// asked for again by itself, a few times. After that its error stays.
+#[derive(Debug, Default)]
+pub struct Again {
+    at: Option<Instant>,
+    tries: u32,
+}
+
+impl Again {
+    const TRIES: u32 = 3;
+
+    /// It failed at `now`.
+    pub fn failed(&mut self, now: Instant) {
+        self.at = (self.tries < Again::TRIES).then(|| now + splice_render::PAUSE);
+    }
+
+    /// How long until it is asked for again (`None`: it is not).
+    pub fn due_in(&self, now: Instant) -> Option<Duration> {
+        self.at.map(|at| at.saturating_duration_since(now))
+    }
+
+    /// Whether to ask for it again now.
+    pub fn take(&mut self, now: Instant) -> bool {
+        let due = self.at.take_if(|at| now >= *at).is_some();
+        self.tries += u32::from(due);
+        due
+    }
+}
 
 /// A second picture drawn with the program frame.
 #[derive(Clone, Debug)]
@@ -180,6 +210,8 @@ struct Done {
     key: Key,
     texture: wgpu::Texture,
     report: Result<FrameReport, String>,
+    /// At rest: it, or the second picture, lacks a program that could not be made.
+    refused: bool,
     ms: f64,
     /// Playing: its sources were ahead, and drawing it took little of its time on screen.
     room: bool,
@@ -214,6 +246,8 @@ struct Shared {
     asks: Mutex<Asks>,
     wake: Condvar,
     warmed: AtomicBool,
+    /// Nothing is left to draw or to look ahead at.
+    idle: AtomicBool,
     /// Since when the frames asked for lack a pipeline.
     preparing: Mutex<Option<Instant>>,
     /// Whether the frame being drawn shows proxies (set by the render thread, for its resolver).
@@ -277,6 +311,10 @@ pub struct EngineRenderer {
     proxies: (Arc<View>, bool),
     run: u64,
     count: Count,
+    again: Again,
+    /// Whether the picture on screen shows what was hidden since: for its project and time, and
+    /// the project asked for.
+    open: RefCell<Option<(ValidProject, Time, ValidProject, bool)>>,
 }
 
 impl Drop for EngineRenderer {
@@ -296,6 +334,7 @@ impl EngineRenderer {
                 asks: Mutex::new(Asks::default()),
                 wake: Condvar::new(),
                 warmed: AtomicBool::new(false),
+                idle: AtomicBool::new(false),
                 preparing: Mutex::new(None),
                 proxies: AtomicBool::new(false),
                 repaint: Mutex::new(None),
@@ -324,6 +363,8 @@ impl EngineRenderer {
             proxies: Default::default(),
             run: 0,
             count: Count::default(),
+            again: Again::default(),
+            open: RefCell::new(None),
         }
     }
 
@@ -379,6 +420,7 @@ impl EngineRenderer {
     fn ask(&mut self, f: impl FnOnce(&mut Asks)) {
         if let Ok(mut a) = self.shared.asks.lock() {
             f(&mut a);
+            self.shared.idle.store(false, Ordering::Release);
         }
         self.shared.wake.notify_one();
     }
@@ -461,6 +503,9 @@ impl EngineRenderer {
             log::info!(target: "splice_app::startup", "first program picture {} ms after start", crate::about::uptime_ms());
         }
         self.notices = done.report.as_ref().map(|r| r.notices.clone()).unwrap_or_default();
+        if done.refused && self.asked.as_ref().is_some_and(|k| k.same(&done.key)) {
+            self.again.failed(now);
+        }
         // The display pass that reads the old frame is submitted: its texture can be reused.
         if let Some(old) = self.shown.replace(*done) {
             self.recycle(old.texture);
@@ -491,6 +536,27 @@ impl EngineRenderer {
         splice_engine::title::waiting(&self.notices) && splice_engine::fonts::fonts().ready().is_some()
     }
 
+    /// Whether the picture on screen shows a part that is hidden in the project asked for.
+    fn shows_hidden(&self) -> bool {
+        let (Some(d), Some(asked)) = (self.shown.as_ref().filter(|d| d.report.is_ok()), &self.asked) else {
+            return false;
+        };
+        let (was, now) = (&d.key.project, &asked.project);
+        if ValidProject::ptr_eq(was, now) {
+            return false;
+        }
+        let mut open = self.open.borrow_mut();
+        let known = open
+            .as_ref()
+            .filter(|(a, t, b, _)| ValidProject::ptr_eq(a, was) && *t == d.key.time && ValidProject::ptr_eq(b, now));
+        if let Some((.., shows)) = known {
+            return *shows;
+        }
+        let shows = splice_engine::secondary::hides_more(was, now, d.key.time);
+        *open = Some((was.clone(), d.key.time, now.clone(), shows));
+        shows
+    }
+
     /// Like [`ProgramRenderer::render`], presenting the second picture (if asked) in `extra`.
     fn render_both(
         &mut self,
@@ -511,6 +577,8 @@ impl EngineRenderer {
         if self.late() && self.shown.as_ref().is_some_and(|d| d.key.redraws == self.redraws) {
             self.redraws += 1;
         }
+        let again = self.again.take(Instant::now());
+        self.redraws += u64::from(again);
         let playing = req.playing.filter(|r| *r != 0.0 && r.is_finite());
         if playing.is_some() {
             self.count.play(Instant::now(), self.run);
@@ -533,6 +601,9 @@ impl EngineRenderer {
             aux: self.aux.clone(),
         };
         if !self.asked.as_ref().is_some_and(|k| k.same(&key)) {
+            if !again {
+                self.again = Again::default();
+            }
             self.asked = Some(key.clone());
             self.ask(|a| a.frame = Some(key.clone()));
         }
@@ -700,6 +771,7 @@ fn render_thread(
                 if more || !a.is_empty() {
                     continue;
                 }
+                shared.idle.store(true, Ordering::Release);
                 a = match shared.wake.wait(a) {
                     Ok(a) => a,
                     Err(_) => return,
@@ -813,6 +885,7 @@ fn render_thread(
             continue;
         }
         shared.prepares(None);
+        let refused = engine.take_refused() && key.playing.is_none();
         let due = key.playing.is_none() || last_scopes.is_none_or(|t| t.elapsed() >= SCOPES_EVERY);
         let scopes = if key.aux.scopes && ok && due {
             last_scopes = Some(Instant::now());
@@ -860,6 +933,7 @@ fn render_thread(
             key: key.clone(),
             texture,
             report: result.map_err(|e| e.to_string()),
+            refused,
             ms,
             room,
             stats,
@@ -982,6 +1056,8 @@ impl ProgramRenderer for EngineRenderer {
         self.epoch += 1;
         self.run += 1;
         self.count.reset();
+        self.again = Again::default();
+        *self.open.borrow_mut() = None;
         self.asked = None;
         self.notices.clear();
         self.scopes = None;
@@ -1018,14 +1094,18 @@ impl ProgramRenderer for EngineRenderer {
 
     fn preparing(&self) -> Option<&'static str> {
         let since = (*self.shared.preparing.lock().ok()?)?;
-        if let (Some(d), Some(asked)) = (&self.shown, &self.asked)
-            && !ValidProject::ptr_eq(&d.key.project, &asked.project)
-            && let Ok(r) = &d.report
-            && r.placed.iter().any(|p| splice_engine::secondary::hides_more(&d.key.project, &asked.project, &p.clip))
-        {
+        if self.shows_hidden() {
             return Some(NOT_HIDDEN);
         }
         (since.elapsed() > A_WHILE).then_some(PREPARING)
+    }
+
+    fn tries_again(&self) -> Option<Duration> {
+        self.again.due_in(Instant::now())
+    }
+
+    fn idle(&self) -> bool {
+        self.shared.idle.load(Ordering::Acquire)
     }
 
     fn know(&mut self, path: &Path, shape: &Shape) {
@@ -1045,6 +1125,102 @@ impl ProgramRenderer for EngineRenderer {
             && r.is_none()
         {
             *r = Some(ctx.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_at_rest_is_asked_for_again_a_few_times() {
+        let mut now = Instant::now();
+        let mut again = Again::default();
+        assert!(!again.take(now) && again.due_in(now).is_none(), "nothing failed");
+        let mut tries = 0;
+        for _ in 0..20 {
+            again.failed(now);
+            let Some(after) = again.due_in(now) else { break };
+            assert!(after >= splice_render::PAUSE, "refused without a look otherwise");
+            assert!(!again.take(now));
+            now += after;
+            assert!(again.take(now) && !again.take(now), "once for each");
+            tries += 1;
+        }
+        assert_eq!(tries, 3);
+    }
+
+    /// Frames that lacked a program and a picture, taken in together: the frames are counted, and
+    /// Automatic does not judge by them, whichever came first.
+    #[test]
+    fn unmade_frames_that_come_with_a_picture_do_not_count_against_the_resolution() {
+        let gpu = match splice_render::Gpu::new(&splice_render::GpuOptions { software: true, ..Default::default() }) {
+            Ok(gpu) => Arc::new(gpu),
+            Err(e) => {
+                assert!(std::env::var_os("SPLICE_TEST_REQUIRE_GPU").is_none_or(|v| v != "1"), "no software GPU: {e}");
+                return;
+            }
+        };
+        let options = egui_wgpu::RendererOptions::PREDICTABLE;
+        let state = egui_kittest::wgpu::create_render_state(GpuContext::wgpu_setup(&gpu), options);
+        let ctx = GpuContext::new(gpu.clone(), state);
+        let project: splice_model::Project = splice_model::migrate::open_any(
+            r#"{"name": "p", "width": 64, "height": 36, "fps": 25, "media": [], "clips": []}"#,
+        )
+        .expect("a project")
+        .project;
+        let project = ValidProject::check(project).expect("valid");
+        for picture_first in [false, true] {
+            let mut r = EngineRenderer::new(64);
+            let mut view = MonitorView::default();
+            view.ensure(&ctx, 64, 36).unwrap();
+            let (tx, rx) = channel();
+            r.done_rx = Some(rx);
+            let picture = |frame: i64| {
+                let key = Key {
+                    time: project.frame_rate.frames(frame),
+                    project: project.clone(),
+                    size: (64, 36),
+                    view: (64, 36),
+                    halvings: 0,
+                    proxies: false,
+                    playing: Some(1.0),
+                    run: 0,
+                    epoch: 0,
+                    redraws: 0,
+                    aux: Aux::default(),
+                };
+                Told::Done(Box::new(Done {
+                    key,
+                    texture: frame_texture(&gpu, 64, 36).unwrap(),
+                    report: Ok(FrameReport { frame, ..Default::default() }),
+                    refused: false,
+                    ms: 1.0,
+                    room: false,
+                    stats: None,
+                    scopes: None,
+                    extra: None,
+                }))
+            };
+            let started = Instant::now();
+            let mut at = 0;
+            tx.send(picture(at)).unwrap();
+            r.take(&ctx, &mut view, None);
+            // Four of five are missing, for longer than Automatic looks at.
+            while started.elapsed() < Duration::from_millis(2300) {
+                let drawn = at + if picture_first { 1 } else { 5 };
+                for frame in at + 1..=at + 5 {
+                    let told = if frame == drawn { picture(frame) } else { Told::Unmade { epoch: 0, run: 0, frame } };
+                    tx.send(told).unwrap();
+                }
+                at += 5;
+                r.take(&ctx, &mut view, None);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let (shown, dropped) = (r.count.shown as i64, r.count.dropped as i64);
+            assert_eq!((shown + dropped, dropped), (at + 1, at / 5 * 4), "picture first: {picture_first}");
+            assert_eq!(r.count.automatic, 0, "picture first: {picture_first}");
         }
     }
 }

@@ -162,10 +162,11 @@ fn every_frame_that_passes_is_shown_or_counted_as_dropped() {
     // Switched off, it does not.
     h.state_mut().run(Command::ShowDropped(false)).unwrap();
     h.state_mut().run(Command::Seek(Time::ZERO)).unwrap();
-    let before = h.state().transport.dropped;
     h.state_mut().play_program(1.0);
     step_until(&mut h, "the next playback", |a| shown(a).is_some_and(|f| f < 12) && a.transport.shown > 0);
-    assert!(h.state().transport.dropped < before, "counted from nothing again");
+    // (Not compared with the first one's: that is short if its first picture came late.)
+    let (t, last) = (&h.state().transport, shown(h.state()).unwrap());
+    assert!(t.shown + t.dropped <= last as u64 + 1, "counted on: {} and {} at {last}", t.shown, t.dropped);
     assert!(h.query_by_label_contains(" dropped").is_none());
     h.state_mut().stop_program();
 }

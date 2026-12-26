@@ -36,7 +36,7 @@ const THREADS: usize = 3;
 /// What waits to be made ahead, at most.
 const AHEAD: usize = 512;
 /// What could not be made is not tried again before, for a monitor that asks at every frame.
-pub(crate) const PAUSE: Duration = Duration::from_secs(3);
+pub const PAUSE: Duration = Duration::from_secs(3);
 
 /// What a pipeline is for: everything that changes it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -151,6 +151,8 @@ struct State {
     ahead_busy: bool,
     /// So many are refused (tests).
     refuse: u64,
+    /// So often a picture was left unfinished for want of one (tests).
+    lacked: u64,
 }
 
 impl State {
@@ -202,6 +204,7 @@ impl Pipelines {
             if !waits {
                 // (Whoever makes it: it is there when it is.)
                 if making {
+                    s.lacked += 1;
                     return Ok(None);
                 }
                 if let Some(f) = s.failed.get(want) {
@@ -217,6 +220,7 @@ impl Pipelines {
                 }
                 // (Without a thread to make it, it is made here.)
                 if s.threads > 0 {
+                    s.lacked += 1;
                     return Ok(None);
                 }
             }
@@ -452,11 +456,13 @@ pub(crate) struct Held {
     pub waits: bool,
     /// What its picture lacks.
     pub missing: Vec<Want>,
+    /// One could not be made.
+    pub refused: bool,
 }
 
 impl Held {
     pub(crate) fn new() -> Held {
-        Held { map: HashMap::new(), waits: true, missing: Vec::new() }
+        Held { map: HashMap::new(), waits: true, missing: Vec::new(), refused: false }
     }
 
     /// (`None`: the picture is unfinished without it.)
@@ -464,7 +470,7 @@ impl Held {
         if let Some(p) = self.map.get(&want) {
             return Ok(Some(p.clone()));
         }
-        let made = gpu.pipelines.get(&want, self.waits)?;
+        let made = gpu.pipelines.get(&want, self.waits).inspect_err(|_| self.refused = true)?;
         match &made {
             Some(p) => drop(self.map.insert(want, p.clone())),
             None => self.missing.push(want),
@@ -496,6 +502,12 @@ impl Gpu {
     pub fn pipelines(&self) -> (usize, usize) {
         let s = self.pipelines.0.lock();
         (s.made.len(), s.making.len() + s.now.len() + s.soon.len() + s.ahead.len())
+    }
+
+    /// How often a picture that does not wait was left unfinished (tests).
+    #[doc(hidden)]
+    pub fn lacked(&self) -> u64 {
+        self.pipelines.0.lock().lacked
     }
 
     /// Makes every pipeline take this much longer from now on, as a slow shader compiler does, and

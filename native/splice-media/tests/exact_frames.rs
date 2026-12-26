@@ -279,8 +279,7 @@ fn every_codec_and_container_decodes_and_seeks_exactly() {
 
 /// Pictures without times of their own are counted from a keyframe, where a decoder that drops the
 /// leading pictures of an open group comes up short: each is found from further back, whatever was
-/// sought before, and none of an intact file is given up as damaged. (Of raw video, which is counted by
-/// packets, only that each is found: some show another picture after a seek.)
+/// sought before, and none of an intact file is given up as damaged.
 #[test]
 fn every_picture_of_an_intact_file_without_times_is_found() {
     let dir = tm::scratch("no-times");
@@ -305,7 +304,7 @@ fn every_picture_of_an_intact_file_without_times_is_found() {
         let bad: Vec<_> = (0..n)
             .map(|i| (i * 47 + n - 1) % n)
             .filter_map(|t| match dec.seek_frame(t) {
-                Ok(f) if f.frame_number == t && (shown_number(&f) == t || file == "raw.m2v") => None,
+                Ok(f) if f.frame_number == t && shown_number(&f) == t => None,
                 Ok(f) => Some((t, format!("frame {} showing {}", f.frame_number, shown_number(&f)))),
                 Err(e) => Some((t, e.to_string())),
             })
@@ -506,6 +505,45 @@ fn matroska_with_pictures_before_zero() {
             assert!(dec.last_seek.frames_decoded <= 2 * gop.parse::<u32>().unwrap(), "{what}: {:?}", dec.last_seek);
             if t < 124 {
                 assert_eq!(shown_number(&dec.next_frame().unwrap().unwrap()), t + 1, "{what}: after seek {t}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Further before zero than FFmpeg finds a keyframe there, and codecs whose pictures are in the file as
+/// they are shown, some made of others that are not shown.
+#[test]
+fn matroska_far_before_zero() {
+    const VP8: &[&str] = &["-c:v", "libvpx", "-deadline", "realtime", "-b:v", "2M", "-g", "25", "-pix_fmt", "yuv420p"];
+    const VP9: &[&str] = &["-c:v", "libvpx-vp9", "-cpu-used", "5", "-b:v", "400k", "-auto-alt-ref", "6"];
+    let dir = tm::scratch("far-before-zero");
+    let log = dir.join("log").to_string_lossy().into_owned();
+    for (name, codec, two) in [("VP8", VP8, false), ("VP9 with layers", VP9, true)] {
+        if !tm::has_encoder(codec[1]) {
+            assert!(std::env::var_os("SPLICE_TEST_REQUIRE_ALL").is_none());
+            continue;
+        }
+        let plain = dir.join("plain.mkv");
+        for pass in if two { &["1", "2"][..] } else { &[""] } {
+            let layers =
+                ["-lag-in-frames", "25", "-g", "60", "-pix_fmt", "yuv420p", "-pass", *pass, "-passlogfile", &log];
+            let codec = [codec, if two { &layers } else { &[] }].concat();
+            tm::numbered(&plain, &tm::Numbered { rate: "25", seconds: 5.0, codec: &codec, ..Default::default() });
+        }
+        for before in ["1", "2.9", "3.64"] {
+            let file = dir.join("early.mkv");
+            let (from, to, early) = (plain.to_string_lossy(), file.to_string_lossy(), format!("-{before}"));
+            tm::ffmpeg(&["-itsoffset", &early, "-i", &from, "-c", "copy", "-avoid_negative_ts", "disabled", &to]);
+            let mut dec = VideoDecoder::open(&file, &VideoOptions::default()).unwrap();
+            let what = format!("{name}, {before} s before zero");
+            assert_eq!((dec.info().frame_count, dec.index().numbering), (125, Numbering::Timestamps), "{what}");
+            for n in 0..125 {
+                assert_eq!(shown_number(&dec.next_frame().unwrap().unwrap()), n, "{what}: played");
+            }
+            for n in (0..125).map(|i| (i * 47 + 124) % 125) {
+                let f = dec.seek_frame(n).unwrap_or_else(|e| panic!("{what}: seek {n}: {e}"));
+                assert_eq!((f.frame_number, shown_number(&f)), (n, n), "{what}: seek");
             }
         }
     }

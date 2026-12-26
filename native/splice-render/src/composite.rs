@@ -1888,6 +1888,11 @@ impl Compositor {
         self.finisher.held.arrived(gpu)
     }
 
+    /// Whether a pipeline could not be made since this was asked last.
+    pub fn take_refused(&mut self) -> bool {
+        std::mem::take(&mut self.finisher.held.refused)
+    }
+
     /// A picture begins: nothing is missing in it.
     pub fn start_over(&mut self) {
         self.finisher.held.missing.clear();

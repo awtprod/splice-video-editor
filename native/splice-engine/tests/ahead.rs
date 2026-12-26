@@ -221,19 +221,29 @@ fn a_proxy_nobody_has_read_is_drawn_at_once() {
             files.iter().position(|f| *f == path).map(|i| proxies[i].clone())
         })
     };
-    let options = EngineOptions { resolver: Some(seen), originals: Some(original), ..Default::default() };
-    let mut e = Engine::new(&gpu, options);
-    e.set_waits(false);
-    files.iter().for_each(|f| e.know(f, shape(f)));
-    let mut walk = Walk::default();
-    walk.follow(&p, Time::ZERO, (SIZE, 0));
-    while walk.step(&mut e, &gpu) {}
-    wait(&gpu);
-    let into = target(&gpu);
-    for frame in (0..7 * 24).step_by(4) {
-        let drawn = e.render(&gpu, &p, &SequenceId::Main, p.frame_rate.frames(frame), &into);
-        assert!(!matches!(drawn, Err(EngineError::Preparing)), "frame {frame} waits");
-        drawn.expect("draws");
+    for read_later in [false, true] {
+        gpu.slow_pipelines(Duration::ZERO);
+        let (seen, original) = (Some(seen.clone()), Some(original.clone()));
+        let options = EngineOptions { resolver: seen, originals: original, ..Default::default() };
+        let mut e = Engine::new(&gpu, options);
+        e.set_waits(false);
+        let mut walk = Walk::default();
+        if read_later {
+            // (The walk is over when the originals are read.)
+            walk.follow(&p, Time::ZERO, (SIZE, 0));
+            while walk.step(&mut e, &gpu) {}
+        }
+        files.iter().for_each(|f| e.know(f, shape(f)));
+        walk.follow(&p, Time::ZERO, (SIZE, 0));
+        while walk.step(&mut e, &gpu) {}
+        wait(&gpu);
+        let into = target(&gpu);
+        for frame in (0..7 * 24).step_by(4) {
+            let drawn = e.render(&gpu, &p, &SequenceId::Main, p.frame_rate.frames(frame), &into);
+            let waits = matches!(drawn, Err(EngineError::Preparing));
+            assert!(!waits, "frame {frame} waits (originals read later: {read_later})");
+            drawn.expect("draws");
+        }
     }
 }
 

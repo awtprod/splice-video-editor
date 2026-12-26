@@ -47,7 +47,7 @@ pub use denoise::{Denoise, Denoiser, Noise};
 pub use finish::{Blur, Finish, Grain, Sharpen};
 pub use fx::{AdjustWindow, Key, LayerFx, Mask, MaskShape, Stabilised};
 pub use gpu::{AdapterSummary, Gpu, GpuOptions};
-pub use pipelines::Ahead;
+pub use pipelines::{Ahead, PAUSE};
 pub use present::{PresentStats, Presenter};
 pub use scopes::{ScopeData, ScopeSettings, Scopes};
 pub use submit_gate::SubmitGate;
