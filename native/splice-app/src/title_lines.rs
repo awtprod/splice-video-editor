@@ -10,6 +10,7 @@ use splice_model::edit::titles::{
 use splice_model::validate::text_length;
 
 use crate::app::SpliceApp;
+use crate::number::ByHand as _;
 use crate::system_clipboard::{Limited, field_limit};
 use crate::title_fonts::FontPicker;
 
@@ -105,7 +106,7 @@ impl SpliceApp {
             let l = ui.label(numbered(i));
             ui.horizontal(|ui| {
                 let size = egui::DragValue::new(&mut line.size).range(LINE_SIZE.0..=LINE_SIZE.1).speed(1.0);
-                let r = ui.add(size.max_decimals(1).suffix(" %")).labelled_by(l.id);
+                let r = ui.add(size.max_decimals(1).by_hand(ui, " %")).labelled_by(l.id);
                 let r = r.on_hover_text("Its size, of the title's");
                 changed |= r.changed();
                 done |= r.drag_stopped() || r.lost_focus() || (r.changed() && !r.dragged() && !r.has_focus());

@@ -11,6 +11,7 @@ use splice_model::schema::Clip;
 
 use crate::app::SpliceApp;
 use crate::commands::Command;
+use crate::number::ByHand as _;
 use crate::system_clipboard::{Limited, field_limit};
 
 /// The Title section's edit buffer (one title's; reset with the inspector's).
@@ -178,7 +179,13 @@ impl SpliceApp {
                     let saved = style.number_or_none(key).unwrap_or(SHADOW * 100.0 / height);
                     let mut v = self.inspector.title.number.filter(|(k, _)| *k == key).map_or(saved, |(_, v)| v);
                     let r = ui
-                        .add(egui::DragValue::new(&mut v).range(low..=high).speed(step).max_decimals(2).suffix(suffix))
+                        .add(
+                            egui::DragValue::new(&mut v)
+                                .range(low..=high)
+                                .speed(step)
+                                .max_decimals(2)
+                                .by_hand(ui, suffix),
+                        )
                         .labelled_by(l.id);
                     if r.changed() {
                         self.inspector.title.number = Some((key, v));

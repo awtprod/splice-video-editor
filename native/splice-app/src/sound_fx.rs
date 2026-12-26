@@ -23,6 +23,7 @@ use splice_model::{ClipId, Time, ValidProject};
 
 use crate::app::{SpliceApp, Tab, Tool};
 use crate::commands::Command;
+use crate::number::{ByHand as _, decibels};
 use crate::program::Loudness;
 use crate::theme;
 use crate::timeline::{Drag, TimelineView};
@@ -93,13 +94,15 @@ pub(crate) fn field(
 ) -> Field {
     let held: Option<f64> = ui.data(|d| d.get_temp(id));
     let mut v = held.unwrap_or(now);
-    let r = ui.add(build(egui::DragValue::new(&mut v)).update_while_editing(false));
+    let r = ui.add(build(egui::DragValue::new(&mut v).by_hand(ui, "")).update_while_editing(false));
     if r.dragged() && !r.drag_stopped() {
         ui.data_mut(|d| d.insert_temp(id, v));
     } else if held.is_some() {
         ui.data_mut(|d| d.remove_temp::<f64>(id));
     }
     let done = r.drag_stopped() || (r.changed() && !r.dragged());
+    // (Those with a reading of their own, decibels, too.)
+    let done = done && !crate::number::left_with_escape(ui.ctx());
     Field { set: (done && v != now).then_some(v), live: v, response: r }
 }
 
@@ -328,10 +331,7 @@ fn eq_ui(ui: &mut Ui, slot: &mut Option<Equalizer>) -> bool {
                 let gain = b.gain.unwrap_or(0.0);
                 ui.add_enabled_ui(!passes, |ui| {
                     let f = field(ui, ui.scope_id().with(("eq-gain", i)), if passes { 0.0 } else { gain }, |v| {
-                        v.range(fx::EQ_GAIN.0..=fx::EQ_GAIN.1)
-                            .speed(0.1)
-                            .custom_formatter(|v, _| format!("{v:+.1}"))
-                            .suffix(" dB")
+                        decibels(v.range(fx::EQ_GAIN.0..=fx::EQ_GAIN.1).speed(0.1))
                     });
                     label(&f.response, egui::Role::SpinButton, "gain");
                     if !passes && f.live != gain {
@@ -392,11 +392,7 @@ fn band(kind: &str, freq: f64, q: f64, gain: f64) -> EqBand {
 fn boost_ui(ui: &mut Ui, boost: &mut Option<f64>) -> bool {
     let l = ui.label("Boost");
     let f = field(ui, ui.scope_id().with("boost"), boost.unwrap_or(0.0), |v| {
-        v.range(0.0..=fx::MAX_BOOST_DB)
-            .speed(0.1)
-            .max_decimals(1)
-            .custom_formatter(|v, _| format!("{v:+.1}"))
-            .suffix(" dB")
+        decibels(v.range(0.0..=fx::MAX_BOOST_DB).speed(0.1).max_decimals(1))
     });
     f.response.labelled_by(l.id).on_hover_text(format!(
         "For quiet recordings: up to {:.0} dB before the other effects, on top of the volume (which stops at 200 %, \

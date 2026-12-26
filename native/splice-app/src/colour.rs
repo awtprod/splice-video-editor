@@ -16,6 +16,7 @@ use splice_model::{ClipId, Time, ValidProject};
 use crate::app::SpliceApp;
 use crate::commands::{Command, KeyEdit};
 use crate::grade::{self, GradeCopy, Group, PROPS, Prop};
+use crate::number::ByHand as _;
 use crate::theme;
 
 /// The curve being edited.
@@ -320,7 +321,9 @@ impl SpliceApp {
                         }
                         let l = ui.label(prop.label);
                         let r = ui
-                            .add(egui::Slider::new(&mut v, prop.min..=prop.max).suffix(prop.suffix).max_decimals(2))
+                            .add(
+                                egui::Slider::new(&mut v, prop.min..=prop.max).by_hand(ui, prop.suffix).max_decimals(2),
+                            )
                             .labelled_by(l.id);
                         if r.double_clicked() {
                             self.pending.push(Command::Key {
@@ -355,7 +358,7 @@ impl SpliceApp {
                     if done { commit = Some(c) } else { drag = Some(c) }
                 }
                 let mut pivot = g.pivot.unwrap_or(0.5);
-                let r = ui.add(egui::Slider::new(&mut pivot, 0.05..=0.95).text("Contrast pivot"));
+                let r = ui.add(egui::Slider::new(&mut pivot, 0.05..=0.95).by_hand(ui, "").text("Contrast pivot"));
                 if r.drag_stopped() || (r.changed() && !r.dragged()) {
                     let mut g2 = g.clone();
                     g2.pivot = ((pivot - 0.5).abs() > 1e-9).then_some(pivot);
@@ -424,7 +427,7 @@ impl SpliceApp {
                 });
                 if lut.is_some() {
                     let mut i = shown.as_ref().and_then(|c| c.lut_intensity).unwrap_or(100.0);
-                    let r = ui.add(egui::Slider::new(&mut i, 0.0..=100.0).suffix(" %").text("Intensity"));
+                    let r = ui.add(egui::Slider::new(&mut i, 0.0..=100.0).by_hand(ui, " %").text("Intensity"));
                     if r.changed() || r.drag_stopped() {
                         let mut c = shown.clone().unwrap_or_default();
                         c.lut_intensity = ((i - 100.0).abs() > 1e-9).then_some(i);
@@ -712,6 +715,7 @@ pub(crate) fn wheels_ui(ui: &mut Ui, salt: &str, g: &Grade, name: Option<&str>) 
                             .range(wdef.3.0..=wdef.3.1)
                             .speed(0.005)
                             .max_decimals(3)
+                            .by_hand(ui, "")
                             .prefix(letter),
                     );
                     if let Some(name) = name {

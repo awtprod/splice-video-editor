@@ -950,8 +950,10 @@ impl SpliceApp {
                 let free = |curve: Curve| curve.points(project, n).is_empty();
                 let g = ui
                     .put(gr, |ui: &mut Ui| {
-                        let v = egui::DragValue::new(&mut gain).range(0.0..=200.0).speed(0.5).max_decimals(0);
-                        let v = v.suffix("%").custom_parser(|t| crate::mixer::parse_gain(t, false));
+                        let v =
+                            egui::DragValue::new(&mut gain).range(0.0..=200.0).speed(0.5).max_decimals(0).suffix("%");
+                        let read = |t: &str| crate::mixer::parse_gain(t, false);
+                        let v = crate::number::shown_as(v, |v| format!("{v:.0}"), read);
                         ui.add_enabled(free(Curve::Volume), v)
                     })
                     .on_hover_text(format!(
@@ -961,18 +963,7 @@ impl SpliceApp {
                     .on_disabled_hover_text(crate::mixer::automated_text(n, Curve::Volume));
                 let p = ui
                     .put(pr, |ui: &mut Ui| {
-                        ui.add_enabled(
-                            free(Curve::Pan),
-                            egui::DragValue::new(&mut pan)
-                                .range(-100.0..=100.0)
-                                .speed(0.5)
-                                .max_decimals(0)
-                                .custom_formatter(|v, _| match v {
-                                    v if v < -0.5 => format!("L{:.0}", -v),
-                                    v if v > 0.5 => format!("R{v:.0}"),
-                                    _ => "C".into(),
-                                }),
-                        )
+                        ui.add_enabled(free(Curve::Pan), crate::mixer::pan_field(egui::DragValue::new(&mut pan)))
                     })
                     .on_hover_text(format!("{name} pan"))
                     .on_disabled_hover_text(crate::mixer::automated_text(n, Curve::Pan));

@@ -14,6 +14,7 @@ use splice_model::schema::Clip;
 use crate::app::SpliceApp;
 use crate::commands::Command;
 use crate::effects::ClipFx;
+use crate::number::ByHand as _;
 use crate::ramp_ui::{INTERP_NAMES, interp_of, set_interp};
 use crate::theme;
 
@@ -228,9 +229,13 @@ impl SpliceApp {
                 [(true, 0, x1, "Out x"), (true, 1, y1, "Out y"), (false, 0, x2, "In x"), (false, 1, y2, "In y")]
             {
                 let range = if axis == 0 { HANDLE_X } else { HANDLE_Y };
-                let mut v = value;
+                let typed = self.effects.handle_edit.as_ref();
+                let typed = typed.filter(|e| e.clip == clip.id && e.key == key && e.index == index && e.out == out);
+                let mut v = typed.map_or(value, |e| e.at[axis]);
                 ui.label(label);
-                let r = ui.add(egui::DragValue::new(&mut v).range(range.0..=range.1).speed(0.01).max_decimals(3));
+                let r = ui.add(
+                    egui::DragValue::new(&mut v).range(range.0..=range.1).speed(0.01).max_decimals(3).by_hand(ui, ""),
+                );
                 if r.changed() {
                     let mut at = if out { [x1, y1] } else { [x2, y2] };
                     // Typed: clamped only (the reference keeps 0.1234); a drag rounds.

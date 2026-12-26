@@ -13,6 +13,7 @@ use crate::app::{Focus, SpliceApp};
 use crate::commands::{Command, SoundTarget};
 use crate::input_colour::Reading;
 use crate::keymap::Action;
+use crate::number::ByHand as _;
 use crate::program::Drawn;
 use crate::theme;
 
@@ -1011,7 +1012,7 @@ impl SpliceApp {
                 let r = ui
                     .horizontal(|ui| {
                         let speed = egui::DragValue::new(&mut self.inspector.speed);
-                        let r = ui.add(speed.range(10.0..=1600.0).suffix(" %").speed(1.0)).labelled_by(l.id);
+                        let r = ui.add(speed.range(10.0..=1600.0).by_hand(ui, " %").speed(1.0)).labelled_by(l.id);
                         let mut back = clip.is_reverse();
                         if !splice_model::edit::is_still(&p, &clip) && ui.checkbox(&mut back, "Reverse").changed() {
                             self.pending.push(crate::clipboard::ClipEdit::Reverse(id.clone(), back).into());
@@ -1050,7 +1051,9 @@ impl SpliceApp {
                     f.set.is_some()
                 } else {
                     let r = ui
-                        .add(egui::DragValue::new(&mut v).range(prop.min..=prop.max).suffix(prop.suffix).speed(0.5))
+                        .add(
+                            egui::DragValue::new(&mut v).range(prop.min..=prop.max).by_hand(ui, prop.suffix).speed(0.5),
+                        )
                         .labelled_by(l.id);
                     r.drag_stopped() || (r.lost_focus() && !r.dragged()) || (r.changed() && !r.dragged())
                 };
