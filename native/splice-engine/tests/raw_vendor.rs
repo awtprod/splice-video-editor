@@ -45,7 +45,7 @@ fn code(v: f32) -> i64 {
     (v * 65535.0).round() as i64
 }
 
-/// The picture (of full range, which the proxy tells Splice only) and the sound of a proxy of `file`: the first two numbers of every frame, 0 to 1.
+/// The picture (of video range) and the sound of a proxy of `file`: the first two numbers of every frame, 0 to 1.
 fn proxied(d: &Path, file: &Path, format: &str, settings: Value) -> (Vec<[f64; 2]>, Vec<u8>) {
     let p = project(file, format, settings);
     let (m, c) = (p.media.first().unwrap(), p.clips.first().unwrap());
@@ -54,7 +54,7 @@ fn proxied(d: &Path, file: &Path, format: &str, settings: Value) -> (Vec<[f64; 2
     let done = splice_engine::raw_proxy::make(m, file, &s, &out, 1, 2, Default::default(), &mut |_, _| true);
     assert_eq!(done, Ok(true));
     let film = out.to_str().unwrap();
-    let to_rgb = ["-vf", "scale=in_color_matrix=bt709:in_range=pc,format=gbrp10le"];
+    let to_rgb = ["-vf", "scale=in_color_matrix=bt709:in_range=tv,format=gbrp10le"];
     let px = splice_testmedia::ffmpeg_output(&[&["-i", film, "-an"], &to_rgb[..], &["-f", "rawvideo", "-"]].concat());
     let of = |f: &[u8], plane: usize| {
         let i = (plane * 32 * 24 + 32 * 12 + 16) * 2;
