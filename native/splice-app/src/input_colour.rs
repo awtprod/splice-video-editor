@@ -139,7 +139,7 @@ fn is_file(name: &str, path: &Path, base: Option<&Path>) -> bool {
 }
 
 /// Whether `path` is one of the files `m` names (its original, or what stands in for it).
-fn names(m: &Media, path: &Path, base: Option<&Path>) -> bool {
+pub(crate) fn names(m: &Media, path: &Path, base: Option<&Path>) -> bool {
     [m.original_src.as_deref(), m.path.as_deref(), Some(&*m.src)]
         .into_iter()
         .flatten()

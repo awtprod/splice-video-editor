@@ -3680,6 +3680,8 @@ dependencies = [
  "serde_json",
  "splice-aaf",
  "splice-audio",
+ "splice-braw",
+ "splice-braw-standin",
  "splice-engine",
  "splice-interchange",
  "splice-media",
