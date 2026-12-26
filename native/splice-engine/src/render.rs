@@ -450,8 +450,10 @@ enum RawPicture {
 /// Frames of a DNG source read ahead of the one drawn.
 const RAW_AHEAD: i64 = 6;
 
-/// Dropped frames passed over, for one picture, in looking for one the camera has not dropped.
-const MOST_DROPPED: u32 = 600;
+/// Dropped frames passed over, for one picture, in looking for one the camera has not dropped. Each is
+/// asked for once, takes the library no time, and can be cancelled in between; this many is a file
+/// that lies about its length.
+const MOST_DROPPED: u32 = 1 << 20;
 
 /// At what fraction of its size (1 / this) a monitor has a Blackmagic RAW clip developed.
 fn bridge_scale(settings: &splice_raw::RawSettings, reduce: u8) -> u32 {
@@ -571,6 +573,12 @@ impl Engine {
     /// [`Strictness::Export`] frames (exports, stills) are always drawn from whole pictures.
     pub fn set_reduce(&mut self, times: u8) {
         self.reduce = times.min(splice_media::reduce::MAX_HALVINGS);
+    }
+
+    /// Camera RAW clips are read no further once `cancel` is set (the project was closed): the frame
+    /// ends with [`EngineError::Cancelled`].
+    pub fn stop_raw_on(&mut self, cancel: Arc<std::sync::atomic::AtomicBool>) {
+        self.raw.cancel = Some(cancel);
     }
 
     /// The halvings in force for a frame drawn as `strict`.

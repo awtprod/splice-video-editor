@@ -947,8 +947,9 @@ const TOO_OLD: &str = "This Blackmagic RAW library is from before version 3.0, w
 
 impl Library {
     /// Loads the library at `path` (a full path) and makes sure of every table that will be called
-    /// through. Finished frames go to `done`.
-    pub fn load(path: &Path, done: Sender<Done>) -> Result<Library, String> {
+    /// through. Finished frames go to `done`. `silent`: it is known not to answer [`Library::prove`],
+    /// which is not waited for then.
+    pub fn load(path: &Path, done: Sender<Done>, silent: bool) -> Result<Library, String> {
         if !path.is_absolute() {
             return Err("The Blackmagic RAW library must be named by its full path.".into());
         }
@@ -1003,10 +1004,15 @@ impl Library {
         if c < 0 {
             return Err(format!("The Blackmagic RAW library did not start ({}).", code(c)));
         }
-        let info = LibraryInfo { version: plain(&version), interface: kind.name.into(), generation: kind.generation };
-        let library = Library { codec, kind, jobs, info };
+        let info = LibraryInfo {
+            version: plain(&version),
+            interface: kind.name.into(),
+            generation: kind.generation,
+            silent: false,
+        };
+        let mut library = Library { codec, kind, jobs, info };
         if kind.is_newer(&version) {
-            library.prove();
+            library.info.silent = !library.prove(if silent { Duration::ZERO } else { Duration::from_secs(1) });
             if library.jobs.elsewhere(&kind) {
                 return Err(unknown(&version));
             }
@@ -1025,7 +1031,9 @@ impl Library {
     /// with every change so far; that every place of the callback's table has a function of ours
     /// which touches nothing; and that a picture is only taken for a job Splice has asked for. What
     /// is left to go wrong is a clip that gives no pictures, which is said, never a wrong one.
-    fn prove(&self) {
+    ///
+    /// False: no answer came within `wait`.
+    fn prove(&self, wait: Duration) -> bool {
         *lock(&self.jobs.proof) = None;
         // SAFETY: `PreparePipeline` at this kind's slot, with the codec's current pipeline and null
         // for the context and queue, as documented; the last argument is only handed back.
@@ -1037,11 +1045,13 @@ impl Library {
                 )(self.codec.0, CPU, null_mut(), null_mut(), &raw const TOKEN)
             };
         if c < 0 {
-            return;
+            // (Said at once every time: there is nothing to wait for.)
+            return true;
         }
         let seen = lock(&self.jobs.proof);
         // (An answer that comes later still counts: every frame looks at it.)
-        drop(self.jobs.proved.wait_timeout_while(seen, Duration::from_secs(1), |s| s.is_none()));
+        let got = self.jobs.proved.wait_timeout_while(seen, wait, |s| s.is_none());
+        got.unwrap_or_else(PoisonError::into_inner).0.is_some()
     }
 
     /// Opens a clip. Its `.sidecar`, if there is one beside it, is read by the library itself.

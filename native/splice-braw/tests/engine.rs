@@ -467,6 +467,104 @@ fn a_clip_still_being_copied_is_not_opened_for_every_picture() {
     });
 }
 
+/// So is one that cannot be read until it is whole; and a rest is counted from the last change, not
+/// from the first.
+#[test]
+fn a_clip_that_cannot_be_read_yet_is_not_opened_for_every_picture_either() {
+    inside("a_clip_that_cannot_be_read_yet_is_not_opened_for_every_picture_either", Release::Six, |d| {
+        use std::io::Write;
+        let Some(gpu) = common::gpu() else { return };
+        pool().set_limits(Limits { pause: Duration::ZERO, ..Limits::default() });
+        let whole = d.join("whole.braw");
+        ClipFile::default().write(&whole);
+        let whole = std::fs::read(whole).unwrap();
+        for (name, begins) in [("never.braw", &whole[..40]), ("always.braw", &whole[..])] {
+            let f = d.join(name);
+            std::fs::write(&f, begins).unwrap();
+            let p = project(json!([media("a", &f, json!({}))]), json!([clip("c", "a", 0.0, 2.0, 0.0, json!({}))]));
+            let mut r = room(&gpu);
+            let (before, begun) = (pool().started(), std::time::Instant::now());
+            let mut drawn = 0;
+            while begun.elapsed() < Duration::from_millis(3500) {
+                std::fs::OpenOptions::new().append(true).open(&f).unwrap().write_all(b"\n").unwrap();
+                let (px, notices) = r.try_draw(&p, drawn % 48, Strictness::Monitor).unwrap();
+                let readable = name == "always.braw";
+                assert!((number(&px) == Some(drawn as u64 % 48)) == readable || drawn % 48 == 0, "{notices:?}");
+                assert!(readable || notices.iter().any(|n| n.contains("cannot open this clip")), "{notices:?}");
+                drawn += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // (Three in five seconds, the first one, and one more when it cannot be read: that is
+            // looked at again by itself.)
+            let opened = pool().started() - before;
+            let most = 5 + 3 * (begun.elapsed().as_secs() / 5);
+            assert!(opened <= most && drawn > 20, "{name}: {drawn} pictures, {opened} openings");
+            std::fs::write(&f, &whole).unwrap();
+            soon("the whole clip is shown", || {
+                let (px, notices) = r.try_draw(&p, 6, Strictness::Monitor).unwrap();
+                number(&px) == Some(6) && notices.is_empty()
+            });
+        }
+    });
+}
+
+/// However many frames in a row the camera dropped, the first try finds the one before them.
+#[test]
+fn a_long_hole_is_looked_through_at_once() {
+    inside("a_long_hole_is_looked_through_at_once", Release::Six, |d| {
+        let Some(gpu) = common::gpu() else { return };
+        let f = d.join("a.braw");
+        ClipFile { frames: 1500, faults: (3..1400).map(|n| (n, Fault::Dropped)).collect(), ..ClipFile::default() }
+            .write(&f);
+        let m = media("a", &f, json!({"duration": 62.5}));
+        let p = project(json!([m]), json!([clip("c", "a", 0.0, 62.5, 0.0, json!({}))]));
+        for strict in [Strictness::Monitor, Strictness::Export] {
+            let (px, notices) = room(&gpu).try_draw(&p, 1390, strict).unwrap();
+            assert_eq!(number(&px), Some(2), "{notices:?}");
+            assert!(notices.len() == 1 && notices[0].contains("dropped frame 1390; frame 2 is shown"), "{notices:?}");
+        }
+    });
+}
+
+/// What the camera dropped is of one file: another one under the same name has its own holes. And
+/// holes before and after the frame that stands for them are not one range.
+#[test]
+fn holes_are_of_one_file_and_told_as_they_are() {
+    inside("holes_are_of_one_file_and_told_as_they_are", Release::Six, |d| {
+        let Some(gpu) = common::gpu() else { return };
+        let f = d.join("a.braw");
+        let holes = |gone: &[u64]| ClipFile {
+            frames: 24,
+            faults: gone.iter().map(|n| (*n, Fault::Dropped)).collect(),
+            ..ClipFile::default()
+        };
+        holes(&[0, 1, 3, 4]).write(&f);
+        let m = media("a", &f, json!({"duration": 1}));
+        let p = project(json!([m]), json!([clip("c", "a", 0.0, 1.0, 0.0, json!({}))]));
+        let mut e = Engine::new(&gpu, EngineOptions::default());
+        let export = |e: &mut Engine| {
+            let options = ExportOptions::picture(VideoCodec::parse("prores_proxy").unwrap());
+            let r = splice_engine::export(e, &gpu, &p, &d.join("out.mov"), options).unwrap();
+            let mut said: Vec<String> = r.notices.iter().map(|n| n.kind.text()).collect();
+            said.sort();
+            said
+        };
+        assert_eq!(
+            export(&mut e),
+            [
+                "a.braw: the camera dropped frames 0 to 1; frame 2 is shown in their place",
+                "a.braw: the camera dropped frames 3 to 4; frame 2 is shown in their place",
+            ]
+        );
+        holes(&[7]).write(&f);
+        assert_eq!(export(&mut e), ["a.braw: the camera dropped frame 7; frame 6 is shown in its place"]);
+        let mut r = Room { gpu: &gpu, e };
+        for n in [0, 1, 3, 4, 23] {
+            assert_eq!(r.shown(&p, n), Some(n as u64));
+        }
+    });
+}
+
 #[test]
 fn a_clip_put_right_or_taken_away_is_noticed() {
     inside("a_clip_put_right_or_taken_away_is_noticed", Release::Six, |d| {

@@ -8,8 +8,8 @@
 //!   nobody asks anything of ends after [`Limits::idle`]. All of them end with Splice, however it
 //!   ends (`vendor::spawn_contained`).
 //! * **Several frames at once**: the frames wanted next are asked for while one is waited for, as
-//!   many as fit: all clips together hold at most [`HELD_BYTES`] of them, and none a moment after the
-//!   last was asked for ([`REST`]).
+//!   many as fit [`HELD_BYTES`], which the clips at work share, and none is held a moment after the
+//!   last was asked for ([`REST`]). No more is asked for than is kept: a picture is developed once.
 //! * **Nothing is believed**: every size, count and length an answer has is checked against what was
 //!   asked ([`wire`]); a bridge that says anything else is stopped.
 //! * **A crash** is answered with a new process, a few times; a frame it happened on is then asked
@@ -31,10 +31,10 @@ use crate::vendor::{ProcessTree, drain_tail, spawn_contained};
 use crate::{Error, Result};
 use wire::{Answer, Ask, ClipInfo, LibraryInfo, Look, MAX_SIDE, PROTOCOL, Spare, fits, plain, release_number, scaled};
 
-/// Pictures of all clips together that are being developed or lie ready, in bytes. Each clip at work
-/// has an equal share, half for the one and half for the other; a clip always gets the picture it is
-/// asked for, however large.
-pub const HELD_BYTES: u64 = 768 << 20;
+/// The pictures being developed or ready, in bytes, that the clips at work share equally. It is no
+/// limit for all of them together: a clip always gets the picture it is asked for and the next one,
+/// one after the other, however large they are (170 MB each at 6K).
+pub const HELD_BYTES: u64 = 384 << 20;
 /// A clip asked for nothing for this long holds no pictures any more.
 pub const REST: Duration = Duration::from_secs(2);
 /// Pictures developed at once and finished ones kept, for one clip, however small they are.
@@ -144,15 +144,25 @@ impl Picture {
     pub fn done(rgba: Vec<u8>) {
         SPARE.give(rgba);
     }
+
+    /// The bytes kept for the next ones: none a moment after no clip is at work any more.
+    pub fn spare() -> usize {
+        SPARE.held()
+    }
 }
 
 /// How many clips are at work, which is what the memory is divided by.
 #[derive(Debug, Default)]
-struct Share(AtomicU64);
+struct Share {
+    at_work: AtomicU64,
+    /// The pictures libraries were asked for, and the processes started for clips, so far.
+    asked: AtomicU64,
+    started: AtomicU64,
+}
 
 impl Share {
     fn bytes(&self) -> u64 {
-        HELD_BYTES / self.0.load(Ordering::Relaxed).max(1)
+        HELD_BYTES / self.at_work.load(Ordering::Relaxed).max(1)
     }
 }
 
@@ -222,6 +232,7 @@ impl State {
         if self.waiting.is_empty() {
             self.heard = Instant::now();
         }
+        self.share.asked.fetch_add(1, Ordering::Relaxed);
         let Shot { index, scale, look } = shot.clone();
         if let Some(to) = &self.to {
             let _ = to.send((Ask::Frame { id, index, scale, look }, Vec::new()));
@@ -267,18 +278,24 @@ impl State {
 
     /// The finished pictures: how many, and how many bytes.
     fn held(&self) -> (usize, u64) {
+        self.held_but(|_| false)
+    }
+
+    fn held_but(&self, not: impl Fn(&Shot) -> bool) -> (usize, u64) {
         self.ready
             .iter()
+            .filter(|(s, _)| !not(s))
             .filter_map(|(_, p)| p.as_ref().ok())
             .fold((0, 0), |(n, b), p| (n + 1, b + p.rgba.len() as u64))
     }
 
     /// Lets go of finished pictures until they fit: first those nobody asked for lately, the oldest
-    /// first, then the one wanted last. What a caller is waiting for stays.
+    /// first, then the one wanted last. What a caller is waiting for stays, and does not count: it is
+    /// about to go.
     fn trim(&mut self) {
-        let room = self.share.bytes() / 2;
+        let room = self.share.bytes();
         loop {
-            let (n, bytes) = self.held();
+            let (n, bytes) = self.held_but(|s| self.calls.contains(s));
             if n <= 1 || (bytes <= room && n <= MOST_READY) {
                 break;
             }
@@ -309,14 +326,14 @@ impl State {
 
     fn work(&mut self) {
         if self.end.is_none() && !std::mem::replace(&mut self.at_work, true) {
-            self.share.0.fetch_add(1, Ordering::Relaxed);
+            self.share.at_work.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     /// Lets go of every picture: nobody is asking.
     fn rest(&mut self) {
         if std::mem::take(&mut self.at_work) {
-            self.share.0.fetch_sub(1, Ordering::Relaxed);
+            self.share.at_work.fetch_sub(1, Ordering::Relaxed);
         }
         self.wishes.clear();
         self.next_wanted.clear();
@@ -330,7 +347,7 @@ fn frame_bytes(clip: &ClipInfo, scale: u32) -> u64 {
 
 /// How many pictures of this size are developed at once in a share of the memory.
 fn at_once(clip: &ClipInfo, scale: u32, share: u64) -> usize {
-    (share / 2 / frame_bytes(clip, scale)).clamp(1, MOST_AT_ONCE) as usize
+    (share / frame_bytes(clip, scale)).clamp(1, MOST_AT_ONCE) as usize
 }
 
 struct Session {
@@ -341,10 +358,32 @@ struct Session {
 
 const LABEL: &str = "the Blackmagic RAW bridge";
 
+/// A library as its file is now.
+type LibraryNow = (PathBuf, Option<crate::sequence::Stamp>);
+
+/// The libraries that said nothing to the bridge's question ([`LibraryInfo::silent`]): it does not
+/// wait for their answer again.
+static SILENT: Mutex<Vec<LibraryNow>> = Mutex::new(Vec::new());
+
+fn library_now(b: &Bridge) -> LibraryNow {
+    (b.library.clone(), crate::sequence::stamp(&b.library))
+}
+
+fn note_silent(b: &Bridge, l: &LibraryInfo) {
+    let (mut known, now) = (lock(&SILENT), library_now(b));
+    if l.silent && !known.contains(&now) {
+        known.truncate(63);
+        known.insert(0, now);
+    }
+}
+
 /// Starts a bridge program with its library, contained, its three streams ours.
 fn start(bridge: &Bridge) -> Result<(std::process::Child, ProcessTree)> {
     let mut cmd = Command::new(&bridge.program);
     cmd.arg("--library").arg(&bridge.library);
+    if lock(&SILENT).contains(&library_now(bridge)) {
+        cmd.arg("--silent");
+    }
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some(dir) = bridge.program.parent() {
         cmd.current_dir(dir);
@@ -488,7 +527,10 @@ impl Session {
                 Answer::Ready { protocol, .. } if protocol != PROTOCOL => {
                     return End::Refused(other_protocol(protocol));
                 }
-                Answer::Ready { library, .. } => st.library = Some(tidy(library)),
+                Answer::Ready { library, .. } => {
+                    note_silent(&self.clip.bridge, &library);
+                    st.library = Some(tidy(library));
+                }
                 Answer::Clip { id: 1, clip } if st.open.is_none() => {
                     let Some(library) = st.library.clone() else {
                         return End::Crash(format!("{LABEL} opened a clip before it was ready."));
@@ -626,8 +668,8 @@ struct Inner {
     trouble: HashMap<Clip, Trouble>,
     share: Arc<Share>,
     tending: bool,
-    /// How often [`Pool::end_all`] was called.
-    ended: u64,
+    /// Set by the next [`Pool::end_all`], and then another takes its place.
+    over: Arc<AtomicBool>,
 }
 
 /// The bridge processes of this Splice.
@@ -655,7 +697,7 @@ pub fn pool() -> &'static Pool {
 impl Pool {
     pub fn new(limits: Limits) -> Pool {
         let (sessions, trouble) = (HashMap::new(), HashMap::new());
-        let inner = Inner { limits, sessions, trouble, share: Arc::default(), tending: false, ended: 0 };
+        let inner = Inner { limits, sessions, trouble, share: Arc::default(), tending: false, over: Arc::default() };
         Pool { inner: Arc::new(Mutex::new(inner)) }
     }
 
@@ -682,18 +724,36 @@ impl Pool {
         lock(&self.inner).sessions.values().map(|s| lock(&s.state).held().1).sum()
     }
 
-    /// Ends every process now (the project was closed): no clip is open any more. A monitor's
-    /// picture on its way is given up ([`Error::Cancelled`]); an export goes on with a new process.
+    /// How many pictures libraries were asked for so far.
+    pub fn asked(&self) -> u64 {
+        lock(&self.inner).share.asked.load(Ordering::Relaxed)
+    }
+
+    /// How many processes were started for clips so far.
+    pub fn started(&self) -> u64 {
+        lock(&self.inner).share.started.load(Ordering::Relaxed)
+    }
+
+    /// Ends every process now (the project was closed): no clip is open any more. What a monitor or
+    /// an import waits for is given up ([`Error::Cancelled`]); an export goes on with a new process.
     pub fn end_all(&self) {
         let all: Vec<_> = {
             let mut inner = lock(&self.inner);
-            inner.ended += 1;
+            // (With the lock held: `session` starts nothing afterwards for what was asked before.)
+            std::mem::take(&mut inner.over).store(true, Ordering::Relaxed);
             inner.sessions.drain().map(|(_, s)| s).collect()
         };
         for s in all {
             s.end(End::Unused);
         }
         SPARE.clear();
+    }
+
+    /// Becomes true when [`Pool::end_all`] is called next: what is done for the project that is open
+    /// now takes it at its start and passes it on as `cancel`, and so opens nothing after the project
+    /// was closed, however long it took to get there.
+    pub fn until_ended(&self) -> Arc<AtomicBool> {
+        lock(&self.inner).over.clone()
     }
 
     /// What a clip says about itself, and the library that read it.
@@ -735,8 +795,8 @@ impl Pool {
     }
 
     /// Opens a clip and asks for frames of it without waiting for either.
-    pub fn prefetch(&self, clip: &Clip, shot: &Shot, ahead: &[u64]) {
-        if let Ok(Some(s)) = self.session(clip, false) {
+    pub fn prefetch(&self, clip: &Clip, shot: &Shot, ahead: &[u64], cancel: &AtomicBool) {
+        if let Ok(Some(s)) = self.session(clip, false, &[cancel]) {
             let mut st = lock(&s.0.state);
             st.work();
             wish(&mut st, shot, ahead);
@@ -757,20 +817,18 @@ impl Pool {
         wanted: Option<&Shot>,
         mut done: impl FnMut(bool, &mut State) -> Option<Result<T>>,
     ) -> Result<T> {
-        let (limits, ended) = {
+        let (limits, over) = {
             let inner = lock(&self.inner);
-            (inner.limits, inner.ended)
+            (inner.limits, inner.over.clone())
         };
+        let stops: &[&AtomicBool] = if export { &[cancel] } else { &[cancel, &over] };
         let silence = if export { limits.export_silence } else { limits.silence };
         let since = Instant::now();
         let mut again = false;
         loop {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(Error::Cancelled);
-            }
             // The pause is for the next picture: a process that went down under this one is
             // replaced at once, once.
-            let Some(s) = self.session(clip, export || again)? else {
+            let Some(s) = self.session(clip, export || again, stops)? else {
                 if since.elapsed() > silence {
                     return Err(Error::Decoder("Too many Blackmagic RAW clips are being read at once.".into()));
                 }
@@ -788,11 +846,8 @@ impl Pool {
             match got {
                 Ok(r) => return r,
                 Err(None) => return Err(Error::Cancelled),
-                Err(Some(End::Unused)) => {
-                    if wanted.is_some() && !export && lock(&self.inner).ended != ended {
-                        return Err(Error::Cancelled);
-                    }
-                }
+                // (Ended with every other one: `session` says so. As the one unused longest: again.)
+                Err(Some(End::Unused)) => {}
                 Err(Some(End::Crash(why))) => {
                     if std::mem::replace(&mut again, true) {
                         let at = wanted.map(|s| format!(" (frame {})", s.index)).unwrap_or_default();
@@ -805,11 +860,15 @@ impl Pool {
     }
 
     /// The clip's process, started if there is none; `None`: every process allowed is at work.
-    fn session(&self, clip: &Clip, insist: bool) -> Result<Option<Busy>> {
+    /// Not when one of `stops` is set.
+    fn session(&self, clip: &Clip, insist: bool, stops: &[&AtomicBool]) -> Result<Option<Busy>> {
         let mut gone: Vec<Arc<Session>> = Vec::new();
         let (busy, asks) = {
             let mut inner = lock(&self.inner);
             let inner = &mut *inner;
+            if stops.iter().any(|s| s.load(Ordering::Relaxed)) {
+                return Err(Error::Cancelled);
+            }
             if let Some(s) = inner.sessions.get(clip) {
                 let mut st = lock(&s.state);
                 if st.end.is_none() {
@@ -851,6 +910,7 @@ impl Pool {
                 let suspects = inner.trouble.get(clip).map(|t| t.suspects.clone()).unwrap_or_default();
                 let (s, asks) = Session::new(clip.clone(), suspects, inner.share.clone());
                 lock(&s.state).users = 1;
+                inner.share.started.fetch_add(1, Ordering::Relaxed);
                 inner.sessions.insert(clip.clone(), s.clone());
                 if !std::mem::replace(&mut inner.tending, true) {
                     tend(Arc::downgrade(&self.inner));
@@ -920,7 +980,7 @@ fn tend(pool: Weak<Mutex<Inner>>) {
                     }
                     st.users == 0 && unused > idle
                 }));
-                if inner.share.0.load(Ordering::Relaxed) == 0 {
+                if inner.share.at_work.load(Ordering::Relaxed) == 0 {
                     SPARE.clear();
                 }
                 if inner.sessions.is_empty() {
@@ -1016,12 +1076,39 @@ pub fn known_libraries() -> Vec<PathBuf> {
     out.iter().map(|d| d.join("libBlackmagicRawAPI.so")).collect()
 }
 
-/// Whether Splice can use a library: starts the bridge with it, once per version of either file. (A
-/// second caller waits for the same answer; another library's is not held up.)
-pub fn hello(bridge: &Bridge) -> std::result::Result<LibraryInfo, String> {
+/// What a library answers when it is loaded, for as long as neither its file nor the bridge's changes.
+#[derive(Default)]
+struct Told {
+    state: Mutex<Hello>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Hello {
+    /// Being asked, since then.
+    since: Option<Instant>,
+    /// The last answer, and until when it is good (`None`: for ever).
+    answer: Option<(Answered, Option<Instant>)>,
+}
+
+type Answered = std::result::Result<LibraryInfo, String>;
+
+/// A refusal is asked again after this: what was wrong may be put right.
+const REFUSED_FOR: Duration = Duration::from_secs(60);
+/// A library that hangs is asked again after this: it costs [`Limits::start`] each time.
+const HUNG_FOR: Duration = Duration::from_secs(600);
+/// How long a library that says nothing holds up one that works.
+const GRACE: Duration = Duration::from_secs(2);
+
+/// How long an answer counts (`None`: for ever).
+fn good_for(answer: &Answered, hung: bool) -> Option<Duration> {
+    answer.is_err().then_some(if hung { HUNG_FOR } else { REFUSED_FOR })
+}
+
+/// Asks a library on a thread, unless its answer is known or on its way.
+fn ask(bridge: &Bridge) -> Arc<Told> {
     type Key = (Bridge, Option<crate::sequence::Stamp>, Option<crate::sequence::Stamp>);
-    type Told = Arc<Mutex<Option<(Instant, std::result::Result<LibraryInfo, String>)>>>;
-    static KNOWN: Mutex<Option<HashMap<Key, Told>>> = Mutex::new(None);
+    static KNOWN: Mutex<Option<HashMap<Key, Arc<Told>>>> = Mutex::new(None);
     let key = (bridge.clone(), crate::sequence::stamp(&bridge.program), crate::sequence::stamp(&bridge.library));
     let told = {
         let mut known = lock(&KNOWN);
@@ -1031,19 +1118,62 @@ pub fn hello(bridge: &Bridge) -> std::result::Result<LibraryInfo, String> {
         }
         known.entry(key).or_default().clone()
     };
-    let mut told = lock(&told);
-    if let Some((at, r)) = &*told
-        && (r.is_ok() || at.elapsed() < Duration::from_secs(60))
-    {
-        return r.clone();
+    let mut h = lock(&told.state);
+    let now = Instant::now();
+    if h.since.is_some() || h.answer.as_ref().is_some_and(|(_, until)| until.is_none_or(|u| now < u)) {
+        drop(h);
+        return told;
     }
-    let r = ask_hello(bridge);
-    *told = Some((Instant::now(), r.clone()));
-    r
+    h.since = Some(now);
+    drop(h);
+    let (to, bridge) = (told.clone(), bridge.clone());
+    let work = move || {
+        let (answer, hung) = ask_hello(&bridge);
+        let mut h = lock(&to.state);
+        let until = good_for(&answer, hung).map(|t| Instant::now() + t);
+        *h = Hello { since: None, answer: Some((answer, until)) };
+        drop(h);
+        to.changed.notify_all();
+    };
+    if let Err(e) = std::thread::Builder::new().name("splice-bridge-ask".into()).spawn(work) {
+        let why = format!("No thread for {LABEL}: {e}");
+        *lock(&told.state) = Hello { since: None, answer: Some((Err(why), Some(now + REFUSED_FOR))) };
+    }
+    told
 }
 
-fn ask_hello(bridge: &Bridge) -> std::result::Result<LibraryInfo, String> {
-    let (mut child, tree) = start(bridge).map_err(|e| e.to_string())?;
+impl Told {
+    /// The answer, when it is there; what it said before while it is asked again only if `before`.
+    fn answer(&self, before: bool) -> Option<Answered> {
+        let h = lock(&self.state);
+        h.answer.as_ref().filter(|_| before || h.since.is_none()).map(|(a, _)| a.clone())
+    }
+
+    /// It has not answered, and there is no waiting for it beside one that works.
+    fn late(&self) -> bool {
+        lock(&self.state).since.is_some_and(|t| t.elapsed() > GRACE)
+    }
+}
+
+/// Whether Splice can use a library: starts the bridge with it, once per version of either file. (A
+/// second caller waits for the same answer; another library's is not held up.)
+pub fn hello(bridge: &Bridge) -> std::result::Result<LibraryInfo, String> {
+    let told = ask(bridge);
+    let mut h = lock(&told.state);
+    loop {
+        match &h.answer {
+            Some((a, _)) if h.since.is_none() => return a.clone(),
+            _ => h = told.changed.wait(h).unwrap_or_else(PoisonError::into_inner),
+        }
+    }
+}
+
+/// What a library answers, and whether it hung.
+fn ask_hello(bridge: &Bridge) -> (Answered, bool) {
+    let (mut child, tree) = match start(bridge) {
+        Ok(c) => c,
+        Err(e) => return (Err(e.to_string()), false),
+    };
     let (tx, rx) = channel();
     let out = child.stdout.take();
     // (Its input stays open, held by `child`, until it has answered.)
@@ -1058,13 +1188,18 @@ fn ask_hello(bridge: &Bridge) -> std::result::Result<LibraryInfo, String> {
     let answer = rx.recv_timeout(Limits::default().start);
     tree.kill();
     let _ = child.wait();
-    match answer {
-        Ok(Ok(Some((Answer::Ready { protocol: PROTOCOL, library }, _)))) => Ok(tidy(library)),
+    let hung = answer.is_err();
+    let answer = match answer {
+        Ok(Ok(Some((Answer::Ready { protocol: PROTOCOL, library }, _)))) => {
+            note_silent(bridge, &library);
+            Ok(tidy(library))
+        }
         Ok(Ok(Some((Answer::Ready { protocol, .. }, _)))) => Err(other_protocol(protocol)),
         Ok(Ok(Some((Answer::Error { why, .. }, _)))) => Err(plain(&why)),
         Ok(_) => Err("Blackmagic's library stopped working as soon as it was loaded.".into()),
         Err(_) => Err("Blackmagic's library did not finish loading and was stopped.".into()),
-    }
+    };
+    (answer, hung)
 }
 
 /// What was found for Blackmagic RAW without anybody setting anything.
@@ -1116,11 +1251,19 @@ pub fn find_in(places: Vec<PathBuf>) -> Found {
         return found;
     };
     let bridges: Vec<Bridge> = there.into_iter().map(|library| Bridge { program: program.clone(), library }).collect();
-    // Side by side: one that takes long does not hold up the others.
-    let answers: Vec<_> = std::thread::scope(|s| {
-        let asked: Vec<_> = bridges.iter().map(|b| s.spawn(|| hello(b))).collect();
-        asked.into_iter().map(|a| a.join().unwrap_or_else(|_| Err("It could not be asked.".into()))).collect()
-    });
+    // Side by side: one that takes long holds up none that works, and is taken when it has answered.
+    let asked: Vec<Arc<Told>> = bridges.iter().map(ask).collect();
+    let answers = loop {
+        let works = asked.iter().any(|t| matches!(t.answer(true), Some(Ok(_))));
+        let ready = |t: &Arc<Told>| t.answer(works).is_some() || works && t.late();
+        if asked.iter().all(ready) {
+            break asked
+                .iter()
+                .map(|t| t.answer(works).unwrap_or(Err("It has not answered yet.".into())))
+                .collect::<Vec<_>>();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
     let (mut works, mut info) = (Vec::new(), Vec::new());
     for (bridge, answer) in bridges.into_iter().zip(answers) {
         match answer {
@@ -1189,10 +1332,19 @@ mod tests {
         assert_eq!(at_once(&c(16384, 16384), 1, one), 1);
     }
 
+    /// One that hangs costs half a minute: not again every minute.
+    #[test]
+    fn a_library_that_hung_is_left_alone_for_longer_than_one_that_refused() {
+        let no = || Err::<LibraryInfo, _>(String::new());
+        assert_eq!(good_for(&Ok(LibraryInfo::default()), false), None);
+        let (hung, refused) = (good_for(&no(), true).unwrap(), good_for(&no(), false).unwrap());
+        assert!(refused <= Duration::from_secs(60) && hung >= 10 * Limits::default().start.max(refused));
+    }
+
     #[test]
     fn the_newest_library_is_taken() {
         let l = |version: &str, generation, date: u64| {
-            let info = LibraryInfo { version: version.into(), interface: String::new(), generation };
+            let info = LibraryInfo { version: version.into(), interface: String::new(), generation, silent: false };
             (info, Some(SystemTime::UNIX_EPOCH + Duration::from_secs(date)))
         };
         for (all, want, why) in [

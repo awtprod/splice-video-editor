@@ -803,7 +803,9 @@ fn resolve_braw(b: &Backend, configured: Option<String>, env: Option<String>, no
             } else {
                 format!(" {}", b.install_hint)
             };
-            Some(format!("Blackmagic's library is installed, but Splice cannot use it. {why}{hint}"))
+            // (The system's own words for why a library does not load end anyhow.)
+            let stop = if why.ends_with(['.', '!', '?']) { "" } else { "." };
+            Some(format!("Blackmagic's library is installed, but Splice cannot use it. {why}{stop}{hint}"))
         }
         (None, None) => Some(b.install_hint.to_owned()),
     };

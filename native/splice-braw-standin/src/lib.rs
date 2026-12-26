@@ -30,6 +30,8 @@ pub enum Release {
     Moved,
     /// 7.0 that never answers the proof, which says nothing against it: used.
     Mute,
+    /// 7.0 that answers the proof after a second and a half, where [`Release::Moved`] does.
+    MovedLate,
     /// 6.0's and 5.x's interface, and no usable number from either method: used.
     SixUnnamed,
     FiveUnnamed,
@@ -37,11 +39,13 @@ pub enum Release {
     Unknown,
     /// Goes down as soon as it is loaded.
     Broken,
+    /// Its loading never ends.
+    Hanging,
 }
 
 /// What each answers `GetVersion` and `GetCameraSupportVersion` with. The real 5.0 and 6.0 are said to
 /// answer the first with "0.0" (braw-rs).
-const RELEASES: [(Release, &str, &str); 10] = [
+const RELEASES: [(Release, &str, &str); 12] = [
     (Release::Six, "0.0", "6.0.1"),
     (Release::Five, "0.0", "5.1"),
     (Release::Two, "2.8", ""),
@@ -52,6 +56,8 @@ const RELEASES: [(Release, &str, &str); 10] = [
     (Release::Broken, "6.0", "6.0"),
     (Release::SixUnnamed, "0.0", "0.0"),
     (Release::FiveUnnamed, "0.0", ""),
+    (Release::MovedLate, "0.0", "7.0"),
+    (Release::Hanging, "6.0", "6.0"),
 ];
 
 /// What this crate is made from, as a number: [`install`] takes the library built from the same.

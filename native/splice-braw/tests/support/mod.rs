@@ -80,7 +80,7 @@ pub fn bands(p: &Picture) -> [u16; 9] {
     splice_braw_standin::read_bands(p.width, p.height, |x, y| value(p, x, y))
 }
 
-/// Whether a process is there and running (a finished one nobody has collected is not).
+/// Whether a bridge's process is there and running (a finished one nobody has collected is not).
 pub fn alive(pid: u32) -> bool {
     #[cfg(target_os = "linux")]
     return std::fs::read_to_string(format!("/proc/{pid}/stat"))
@@ -89,7 +89,10 @@ pub fn alive(pid: u32) -> bool {
     {
         let out =
             std::process::Command::new("tasklist").args(["/NH", "/FI", &format!("PID eq {pid}")]).output().unwrap();
-        String::from_utf8_lossy(&out.stdout).contains(&pid.to_string())
+        // (By its name, too: Windows soon gives the number of a finished process to another one.)
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|l| l.starts_with("splice-braw") && l.split_whitespace().nth(1) == Some(pid.to_string().as_str()))
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
