@@ -22,6 +22,7 @@
 //! Vulkan only, and Vulkan's drivers keep one of their own already.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -49,19 +50,47 @@ pub(crate) enum Want {
     /// The last pass of an adjustment with a finish.
     AdjustFinished(Code),
     /// A pass with its own target and bindings.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the next pass that is not in light"))]
     Own(Box<Own>),
 }
 
 /// A pass over the whole target, described by itself: whoever draws with it needs no place in
-/// [`Want`] or [`Layouts`]. Its shader has `vs` and `fs`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// [`Want`] or [`Layouts`], nor a compositor. Its shader has `vs` and `fs`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Own {
     pub label: &'static str,
-    pub source: String,
-    pub format: wgpu::TextureFormat,
-    /// What group 0 binds. (A bind group for it is made with a layout of the same entries.)
-    pub entries: Vec<wgpu::BindGroupLayoutEntry>,
+    pub source: Text,
+    /// What it draws into, and which channels of it.
+    pub targets: Vec<(wgpu::TextureFormat, wgpu::ColorWrites)>,
+    /// What each group binds. (A bind group for it is made with a layout of the same entries.)
+    pub groups: Vec<Vec<wgpu::BindGroupLayoutEntry>>,
+}
+
+impl Hash for Own {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        // (Who has these has the same groups.)
+        (&self.source, &self.targets).hash(h);
+    }
+}
+
+/// A shader's text, hashed once: it is looked for again and again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Text {
+    hash: u64,
+    text: Arc<str>,
+}
+
+impl From<String> for Text {
+    fn from(text: String) -> Text {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        text.hash(&mut h);
+        Text { hash: h.finish(), text: text.into() }
+    }
+}
+
+impl Hash for Text {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.hash.hash(h);
+    }
 }
 
 /// The pipeline layouts, made by the first compositor (another one's are equal to them, and wgpu
@@ -328,12 +357,10 @@ impl Shared {
         }
         let started = Instant::now();
         let made = crate::catch_panic(|| {
-            let layouts =
-                self.layouts.get().ok_or_else(|| Error::Unsupported("a pipeline before a compositor".into()))?;
             let scopes = crate::convert::Scopes::on(&self.device);
-            let made = want.make(&self.device, layouts);
+            let made = want.make(&self.device, self.layouts.get());
             scopes.pop()?;
-            Ok(made)
+            made
         });
         log::debug!("a pipeline ({}) in {:.0} ms", want.label(), started.elapsed().as_secs_f64() * 1e3);
         made
@@ -356,30 +383,33 @@ impl Want {
             Want::Pass(p, c) => crate::finish::shader(*p, *c),
             Want::Adjust(k) => k.source(),
             Want::AdjustFinished(c) => crate::composite::adjust_finished_shader(c),
-            Want::Own(o) => o.source.clone(),
+            Want::Own(o) => o.source.text.to_string(),
         }
     }
 
-    fn make(&self, device: &wgpu::Device, layouts: &Layouts) -> wgpu::RenderPipeline {
+    fn make(&self, device: &wgpu::Device, layouts: Option<&Layouts>) -> Result<wgpu::RenderPipeline> {
+        let layouts = || layouts.ok_or_else(|| Error::Unsupported("a pipeline before a compositor".into()));
         let own;
-        let (layout, blend, format) = match self {
-            Want::Layer(k) => {
-                let (layout, blend) = k.fixed(layouts);
-                (layout, blend, TARGET_FORMAT)
-            }
-            Want::Pass(..) => (&layouts.pass, None, TARGET_FORMAT),
-            Want::Adjust(_) => (&layouts.adjust, None, TARGET_FORMAT),
-            Want::AdjustFinished(_) => (&layouts.adjust_finished, None, TARGET_FORMAT),
+        let (layout, blend) = match self {
+            Want::Layer(k) => k.fixed(layouts()?),
+            Want::Pass(..) => (&layouts()?.pass, None),
+            Want::Adjust(_) => (&layouts()?.adjust, None),
+            Want::AdjustFinished(_) => (&layouts()?.adjust_finished, None),
             Want::Own(o) => {
                 own = o.layout(device);
-                (&own, None, o.format)
+                (&own, None)
             }
+        };
+        let target = |format, write_mask| Some(wgpu::ColorTargetState { format, blend, write_mask });
+        let targets = match self {
+            Want::Own(o) => o.targets.iter().map(|(format, mask)| target(*format, *mask)).collect(),
+            _ => vec![target(TARGET_FORMAT, wgpu::ColorWrites::ALL)],
         };
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(self.label()),
             source: wgpu::ShaderSource::Wgsl(self.source().into()),
         });
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        Ok(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(self.label()),
             layout: Some(layout),
             vertex: wgpu::VertexState {
@@ -391,7 +421,7 @@ impl Want {
             fragment: Some(wgpu::FragmentState {
                 module: &module,
                 entry_point: Some("fs"),
-                targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
+                targets: &targets,
                 compilation_options: Default::default(),
             }),
             primitive: Default::default(),
@@ -399,18 +429,18 @@ impl Want {
             multisample: Default::default(),
             multiview_mask: None,
             cache: None,
-        })
+        }))
     }
 }
 
 impl Own {
     fn layout(&self, device: &wgpu::Device) -> wgpu::PipelineLayout {
         let label = Some(self.label);
-        let group = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label, entries: &self.entries });
-        let groups = &[Some(&group)];
+        let group = |entries| device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label, entries });
+        let groups: Vec<_> = self.groups.iter().map(|g| group(g)).collect();
         device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label,
-            bind_group_layouts: groups,
+            bind_group_layouts: &groups.iter().map(Some).collect::<Vec<_>>(),
             immediate_size: 0,
         })
     }

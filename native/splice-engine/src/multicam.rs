@@ -91,7 +91,7 @@ impl Engine {
         if !self.in_session {
             self.begin_frame();
         }
-        self.compositor_mut().start_over();
+        self.start_over();
         let seq = plan::sequence(project, sequence)?;
         let media = seq
             .media_by_id(&position.media)

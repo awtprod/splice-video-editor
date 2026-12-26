@@ -65,7 +65,7 @@ fn measured(noisy: &[Frame], depth: u32) -> Denoise {
 pub fn run(gpu: &Gpu, d: &mut Denoiser, frames: &[GpuFrame], k: usize, near: usize, with: &Denoise) -> Frame {
     let others: Vec<&GpuFrame> =
         (0..frames.len()).filter(|i| *i != k && i.abs_diff(k) <= near).map(|i| &frames[i]).collect();
-    let made = d.run(gpu, &frames[k], &others, with, Show::Picture).unwrap();
+    let made = d.run(gpu, &frames[k], &others, with, Show::Picture).unwrap().unwrap();
     let p = read_planes(gpu, &made).unwrap();
     let (cw, ch) = (W / 2, H / 2);
     [
@@ -353,7 +353,7 @@ fn cost() {
             let mut took = Vec::new();
             for _ in 0..3 {
                 let t = std::time::Instant::now();
-                let _made = d.run(&gpu, &frames[0], &others, &with, Show::Picture).unwrap();
+                let _made = d.run(&gpu, &frames[0], &others, &with, Show::Picture).unwrap().unwrap();
                 gpu.wait();
                 took.push(t.elapsed().as_secs_f64() * 1e3);
             }

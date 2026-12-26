@@ -12,6 +12,10 @@
 //!
 //! **Playing** it is done within the frame only, on pictures up to HD, and not at all on larger ones
 //! or without a graphics card. As soon as playback stops, the picture is the exported one.
+//!
+//! **Its shaders** are the engine's like all others: a monitor's frame that lacks one is unfinished
+//! ([`EngineError::Preparing`]) and nothing of it is kept, and those for playing, for standing still
+//! and for the view of what is taken out are made before a frame needs them (`render::ahead`).
 
 use std::collections::VecDeque;
 use std::hash::{Hash, Hasher};
@@ -172,6 +176,10 @@ pub(crate) struct State {
     view: Option<ClipId>,
     /// See [`Engine::set_quick_denoise`].
     quick: bool,
+    /// See [`Engine::set_waits`].
+    waits: bool,
+    /// Noise that should have gone is in the frame being drawn: it could not be reduced.
+    pub(crate) failed: bool,
 }
 
 impl State {
@@ -185,7 +193,38 @@ impl State {
             live,
             view: None,
             quick: false,
+            waits: true,
+            failed: false,
         }
+    }
+
+    pub(crate) fn set_waits(&mut self, waits: bool) {
+        self.waits = waits;
+        if let Some(d) = &mut self.denoiser {
+            d.set_waits(waits);
+        }
+    }
+
+    /// Whether a shader was missing for the frame being drawn.
+    pub(crate) fn unfinished(&self) -> bool {
+        self.denoiser.as_ref().is_some_and(Denoiser::unfinished)
+    }
+
+    pub(crate) fn can_go_on(&self, gpu: &splice_render::Gpu) -> bool {
+        self.denoiser.as_ref().is_none_or(|d| d.can_go_on(gpu))
+    }
+
+    /// A frame begins.
+    pub(crate) fn start_over(&mut self) {
+        self.failed = false;
+        if let Some(d) = &mut self.denoiser {
+            d.start_over();
+        }
+    }
+
+    /// Whether a picture of this size is too large to be cleaned while playing.
+    pub(crate) fn too_large(&self, frame: &GpuFrame) -> bool {
+        u64::from(frame.width) * u64::from(frame.height) > self.live
     }
 
     /// Lets everything go but the shaders, which take a moment to make.
@@ -208,13 +247,10 @@ impl State {
         let Some(clip) = self.view.as_ref().filter(|_| strict == Strictness::Monitor) else { return false };
         let mut found = false;
         for l in plan.layers_mut().filter(|l| l.clip == *clip) {
-            let Some(d) = &mut l.denoise else { continue };
-            d.show = Show::Removed;
-            (l.colour, l.secondaries, l.input, l.finish) = (None, Vec::new(), None, None);
-            if let Some(fx) = &mut l.fx {
-                (fx.key, fx.masks) = (None, Vec::new());
+            if l.denoise.is_some() {
+                only_noise(l);
+                found = true;
             }
-            found = true;
         }
         found
     }
@@ -225,6 +261,23 @@ impl State {
             self.rest();
         }
     }
+}
+
+/// The layer is drawn as the noise that is taken out of it and nothing else.
+pub(crate) fn only_noise(l: &mut LayerPlan) {
+    if let Some(d) = &mut l.denoise {
+        d.show = Show::Removed;
+    }
+    (l.colour, l.secondaries, l.input, l.finish) = (None, Vec::new(), None, None);
+    if let Some(fx) = &mut l.fx {
+        (fx.key, fx.masks) = (None, Vec::new());
+    }
+}
+
+/// How many frames before and after a layer's are looked at, when it does not play.
+pub(crate) fn sides_at_rest(l: &LayerPlan) -> u8 {
+    let video = matches!(l.content, Content::Video { .. });
+    l.denoise.as_ref().filter(|_| video).map_or(0, |d| d.each_side)
 }
 
 /// A frame as sixteen by nine patches of brightness, and the colour the file says it has.
@@ -307,8 +360,7 @@ impl Engine {
 
     /// How many frames before and after a layer's are asked for now.
     fn sides(&self, layer: &LayerPlan) -> u64 {
-        let video = matches!(layer.content, Content::Video { .. }) && !self.quick_denoise();
-        layer.denoise.as_ref().filter(|_| video).map_or(0, |d| u64::from(d.each_side))
+        if self.quick_denoise() { 0 } else { u64::from(sides_at_rest(layer)) }
     }
 
     /// Before the frame at `time` is decoded: the ones before it that are missing, forwards. (Asked
@@ -410,8 +462,7 @@ impl Engine {
     ) -> Result<Option<Picture>> {
         let Some(plan) = layer.denoise.as_deref() else { return Ok(picture) };
         let Some(mut p) = picture else { return Ok(None) };
-        let samples = u64::from(p.frame.width) * u64::from(p.frame.height);
-        if layer.content == Content::Black || (self.quick_denoise() && samples > self.denoise.live) {
+        if layer.content == Content::Black || (self.quick_denoise() && self.denoise.too_large(&p.frame)) {
             return Ok(Some(p));
         }
         match self.without_noise(gpu, plan, &p, if p.raw { 0 } else { self.sides(layer) }) {
@@ -421,6 +472,7 @@ impl Engine {
             }
             Err(e) if self.drawing == Strictness::Export => Err(e),
             Err(e) => {
+                self.denoise.failed = true;
                 let kind = NoticeKind::Warning(format!("Its noise could not be reduced: {e}"));
                 let n = Notice { clip: Some(layer.clip.clone()), kind };
                 self.note(std::slice::from_ref(&n));
@@ -454,8 +506,17 @@ impl Engine {
         // (A proxy, or a picture halved for the monitor, has less noise in its larger pixels.)
         let of = plan.width.unwrap_or(f64::from(p.frame.full.0));
         let with = plan.with.on_smaller(of / f64::from(p.frame.width));
-        let denoiser = self.denoise.denoiser.get_or_insert_with(|| Denoiser::new(gpu));
-        let frame = Arc::new(denoiser.run(gpu, &p.frame, &near, &with, plan.show)?);
+        let waits = self.denoise.waits;
+        let denoiser = self.denoise.denoiser.get_or_insert_with(|| {
+            let mut d = Denoiser::new(gpu);
+            d.set_waits(waits);
+            d
+        });
+        let Some(frame) = denoiser.run(gpu, &p.frame, &near, &with, plan.show)? else {
+            // (One like it, so that what draws it is asked for as well. Nobody sees it.)
+            return Ok(Arc::new(splice_render::denoise::stand_in(gpu, &p.frame, plan.show)?));
+        };
+        let frame = Arc::new(frame);
         if let Some(k) = key {
             self.denoise.made.put(k, frame.clone());
         }

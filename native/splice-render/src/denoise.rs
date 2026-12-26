@@ -26,15 +26,20 @@
 //! A pass reads at most some fifty samples for each it makes (the two that solve for a motion some 260,
 //! but they make one for 8 x 8 pixels), and the work is handed to the GPU in parts, so that a slow one is
 //! never busy with one of them for long.
+//!
+//! **Its shaders** are made where the compositor's are (`crate::pipelines`), and may be made before a
+//! frame needs them ([`ahead`]). Which ones those are does not depend on the frame's size: that only
+//! says how often they run.
 
 pub mod measure;
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use splice_media::frame::{Component, PlaneLayout};
 use splice_media::{AlphaMode, Family, Matrix, PixelLayout, Primaries, Range, Transfer};
 
+use crate::pipelines::{Ahead, Held, Own, Want};
 use crate::upload::{GpuFrame, TexturePool, pooled_texture};
 use crate::{Error, Gpu, Result};
 
@@ -230,6 +235,13 @@ const LUMA: F = F::R32Float;
 const CHROMA: F = F::Rg32Float;
 const SHARE: F = F::R16Float;
 const FIELD: F = F::Rg32Float;
+const SLOPE: F = F::Rgba16Float;
+const SQUARE: F = F::Rgba32Float;
+const COLOUR_ENERGY: F = F::Rg16Float;
+/// What the planes that are made are used for.
+const PLANE: wgpu::TextureUsages = wgpu::TextureUsages::RENDER_ATTACHMENT
+    .union(wgpu::TextureUsages::TEXTURE_BINDING)
+    .union(wgpu::TextureUsages::COPY_SRC);
 /// A number for each of so many neighbours.
 fn near_format(near: usize) -> F {
     if near > 2 { F::Rgba16Float } else { F::Rg16Float }
@@ -243,9 +255,12 @@ struct Kept {
 /// Makes the passes; keeps their pipelines, and the working textures of the last size used.
 pub struct Denoiser {
     layout: wgpu::BindGroupLayout,
-    plain: wgpu::PipelineLayout,
-    reading: wgpu::PipelineLayout,
+    held: Held,
+    /// Those of `held`, found without their shaders' text.
     pipelines: HashMap<(Pass, F), wgpu::RenderPipeline>,
+    /// What was drawn.
+    #[cfg(test)]
+    pub(crate) drawn: HashSet<(Pass, F)>,
     params: wgpu::Buffer,
     blank: wgpu::Texture,
     free: Vec<Kept>,
@@ -262,6 +277,8 @@ struct Job<'a> {
     encoder: wgpu::CommandEncoder,
     slots: Vec<u8>,
     last: Option<wgpu::SubmissionIndex>,
+    /// It was to draw what [`passes`] did not name.
+    lost: Option<(Pass, F)>,
 }
 
 /// A frame's brightness and colours as the passes read them.
@@ -272,7 +289,7 @@ struct Loaded {
 
 impl Read {
     /// `None`: not a layout whose samples are read here.
-    fn of(frame: &GpuFrame) -> Result<Read> {
+    pub(crate) fn of(frame: &GpuFrame) -> Result<Read> {
         let l = &frame.layout;
         let gbr = l.family == Family::Yuv && frame.color.matrix == Matrix::Rgb;
         let slot = |i: usize| -> Option<Slot> {
@@ -333,45 +350,10 @@ pub(crate) fn codes(range: Range, chroma: bool, depth: u8) -> (f32, f32) {
 
 impl Denoiser {
     pub fn new(gpu: &Gpu) -> Denoiser {
-        let texture = |binding| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Texture {
-                sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                view_dimension: wgpu::TextureViewDimension::D2,
-                multisampled: false,
-            },
-            count: None,
-        };
-        let uniform = wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
-                has_dynamic_offset: true,
-                min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<Params>() as u64),
-            },
-            count: None,
-        };
-        let sampler = wgpu::BindGroupLayoutEntry {
-            binding: 6,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
-            count: None,
-        };
         let layout = gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("denoise pass"),
-            entries: &[uniform, texture(1), texture(2), texture(3), texture(4), texture(5), sampler],
+            entries: bound(),
         });
-        let pipeline_layout = |groups: &[Option<&wgpu::BindGroupLayout>]| {
-            gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("denoise pass"),
-                bind_group_layouts: groups,
-                immediate_size: 0,
-            })
-        };
-        let plain = pipeline_layout(&[Some(&layout)]);
-        let reading = pipeline_layout(&[Some(&layout), Some(&gpu.frame_layout)]);
         let params = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("denoise params"),
             size: SLOT * SLOTS,
@@ -382,9 +364,10 @@ impl Denoiser {
         let made = Default::default();
         Denoiser {
             layout,
-            plain,
-            reading,
+            held: Held::new(),
             pipelines: HashMap::new(),
+            #[cfg(test)]
+            drawn: HashSet::new(),
             params,
             blank,
             free: Vec::new(),
@@ -392,6 +375,27 @@ impl Denoiser {
             made,
             made_for: (0, 0),
         }
+    }
+
+    /// Whether it waits for shaders that are not made yet (the default). If not, they are asked for
+    /// and [`Denoiser::run`] makes nothing.
+    pub fn set_waits(&mut self, waits: bool) {
+        self.held.waits = waits;
+    }
+
+    /// Whether anything was missing since [`Denoiser::start_over`].
+    pub fn unfinished(&self) -> bool {
+        !self.held.missing.is_empty()
+    }
+
+    /// Whether what was missing is there now (or an error).
+    pub fn can_go_on(&self, gpu: &Gpu) -> bool {
+        self.held.arrived(gpu)
+    }
+
+    /// A picture begins: nothing is missing in it.
+    pub fn start_over(&mut self) {
+        self.held.missing.clear();
     }
 
     /// Lets the working textures go.
@@ -415,7 +419,7 @@ impl Denoiser {
     }
 
     /// `frame` with less noise. `near`: frames of the same kind before and after it, at most
-    /// [`MAX_NEAR`] (others are left out).
+    /// [`MAX_NEAR`] (others are left out). `None`: it does not wait, and a shader is not made yet.
     pub fn run(
         &mut self,
         gpu: &Gpu,
@@ -423,71 +427,216 @@ impl Denoiser {
         near: &[&GpuFrame],
         d: &Denoise,
         show: Show,
-    ) -> Result<GpuFrame> {
+    ) -> Result<Option<GpuFrame>> {
         let read = Read::of(frame)?;
         crate::convert::check_size(gpu, frame.width, frame.height)?;
+        let same =
+            |f: &&&GpuFrame| (f.width, f.height) == (frame.width, frame.height) && Read::of(f).is_ok_and(|r| r == read);
+        let near: Vec<&GpuFrame> = near.iter().filter(same).take(MAX_NEAR).copied().collect();
+        // All are asked for before the first is needed.
+        let (luma, colour) = d.taken();
+        let mut whole = true;
+        for (pass, format) in passes(&read, near.len(), luma.level > 0.0, colour.level > 0.0, show) {
+            whole &= self.pipeline(gpu, pass, format)?;
+        }
+        if !whole {
+            return Ok(None);
+        }
         let scopes = crate::convert::Scopes::push(gpu);
         self.run += 1;
         if std::mem::replace(&mut self.made_for, (frame.width, frame.height)) != (frame.width, frame.height) {
             self.made = Default::default();
         }
         let encoder = gpu.device.create_command_encoder(&Default::default());
-        let mut job = Job { of: self, gpu, encoder, slots: Vec::new(), last: None };
-        let made = job.frame(frame, &read, near, d, show);
+        let mut job = Job { of: self, gpu, encoder, slots: Vec::new(), last: None, lost: None };
+        let made = job.frame(frame, &read, &near, d, show);
+        let lost = job.lost;
         // (What this run did not use is of another size.)
         let run = self.run;
         self.free.retain(|k| k.used == run);
         scopes.pop()?;
-        made
+        match lost {
+            None => made.map(Some),
+            Some(pass) => Err(Error::Unsupported(format!("a pass nobody made: {pass:?}"))),
+        }
     }
 
-    #[cfg(test)]
-    pub(crate) fn make(&mut self, gpu: &Gpu, pass: Pass) {
-        self.pipeline(gpu, pass, target(pass));
+    /// Whether the pass can be drawn.
+    fn pipeline(&mut self, gpu: &Gpu, pass: Pass, format: F) -> Result<bool> {
+        if !self.pipelines.contains_key(&(pass, format)) {
+            let Some(made) = self.held.get(gpu, want(pass, format))? else { return Ok(false) };
+            self.pipelines.insert((pass, format), made);
+        }
+        Ok(true)
     }
+}
 
-    fn pipeline(&mut self, gpu: &Gpu, pass: Pass, format: F) -> &wgpu::RenderPipeline {
-        self.pipelines.entry((pass, format)).or_insert_with(|| {
-            let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("denoise"),
-                source: wgpu::ShaderSource::Wgsl(shader(pass).into()),
-            });
-            let target = |format, write_mask| Some(wgpu::ColorTargetState { format, blend: None, write_mask });
-            let all = wgpu::ColorWrites::ALL;
-            let targets = match pass {
-                Pass::Lay { colour, n } => {
-                    let one = wgpu::ColorWrites::from_bits_truncate(1 << n);
-                    vec![target(format, one); if colour { 2 } else { 1 }]
-                }
-                Pass::Alike { .. } | Pass::Explain { first: true } => {
-                    vec![target(format, all), target(SHARE, all)]
-                }
-                _ => vec![target(format, all)],
-            };
-            let reads = matches!(pass, Pass::Luma(_) | Pass::Chroma(_) | Pass::Write(..));
-            gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("denoise"),
-                layout: Some(if reads { &self.reading } else { &self.plain }),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("vs"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some("fs"),
-                    targets: &targets,
-                    compilation_options: Default::default(),
-                }),
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        })
+impl Denoise {
+    /// What is taken out of the brightness and of the colours.
+    fn taken(&self) -> (Noise, Noise) {
+        (bounded(&self.luma, self.amounts[0]), bounded(&self.colour, self.amounts[1]))
     }
+}
+
+fn bounded(n: &Noise, amount: f64) -> Noise {
+    Noise {
+        level: if (n.level * amount).is_finite() { (n.level * amount).clamp(0.0, 0.5) } else { 0.0 },
+        grain: if n.grain.is_finite() { n.grain.clamp(0.1, 2.0) } else { 0.45 },
+    }
+}
+
+/// Adds the shaders that frames like `frame` take, whatever is taken out of them: within the frame,
+/// and with up to `near` neighbours. (A film's first frames, and those beside a cut, have fewer.)
+pub fn ahead(frame: &GpuFrame, near: usize, show: Show, into: &mut Ahead) -> Result<()> {
+    every(&Read::of(frame)?, near, show).into_iter().for_each(|(pass, format)| into.add(want(pass, format)));
+    Ok(())
+}
+
+/// The passes of a frame with any number of neighbours up to `near`.
+fn every(read: &Read, near: usize, show: Show) -> Vec<(Pass, F)> {
+    let mut seen = HashSet::new();
+    let all = (0..=near.min(MAX_NEAR)).rev().flat_map(|near| passes(read, near, true, true, show));
+    all.filter(|p| seen.insert(*p)).collect()
+}
+
+/// A tiny picture like the one [`Denoiser::run`] makes of `frame`, and says it has its size: what is
+/// drawn with that one takes the shaders this one takes.
+pub fn stand_in(gpu: &Gpu, frame: &GpuFrame, show: Show) -> Result<GpuFrame> {
+    let read = Read::of(frame)?;
+    let small = Arc::default();
+    let planes = planes_made(&read).into_iter();
+    let planes = planes.map(|(_, format, _)| pooled_texture(&small, gpu, (format, 16, 16), PLANE)).collect();
+    let mut f = as_was(
+        GpuFrame::from_planes(gpu, planes, layout_made(&read, &frame.layout), frame.color, 16, 16, 0)?,
+        frame,
+        show,
+    );
+    (f.width, f.height) = (frame.width, frame.height);
+    Ok(f)
+}
+
+/// What is known of `was` is known of what was made of it.
+fn as_was(mut made: GpuFrame, was: &GpuFrame, show: Show) -> GpuFrame {
+    made.color = was.color;
+    if show == Show::Removed {
+        (made.color.primaries, made.color.transfer) = (Primaries::Bt709, Transfer::Bt709);
+    }
+    made.alpha = was.alpha;
+    made.full = was.full;
+    made.sample_aspect_ratio = was.sample_aspect_ratio;
+    made
+}
+
+/// What group 0 of every pass binds.
+fn bound() -> &'static [wgpu::BindGroupLayoutEntry] {
+    static BOUND: OnceLock<Vec<wgpu::BindGroupLayoutEntry>> = OnceLock::new();
+    BOUND.get_or_init(|| {
+        let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty,
+            count: None,
+        };
+        let uniform = wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: true,
+            min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<Params>() as u64),
+        };
+        let texture = wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        };
+        let sampler = wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering);
+        let textures = (1..=5).map(|i| entry(i, texture));
+        [entry(0, uniform)].into_iter().chain(textures).chain([entry(6, sampler)]).collect()
+    })
+}
+
+/// The pipeline of a pass that draws into `format`. (Written once: a project's frames are gone
+/// through by the thousand.)
+pub(crate) fn want(pass: Pass, format: F) -> Want {
+    static KEPT: OnceLock<Mutex<HashMap<(Pass, F), Want>>> = OnceLock::new();
+    let mut kept = KEPT.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    kept.entry((pass, format)).or_insert_with(|| described(pass, format)).clone()
+}
+
+fn described(pass: Pass, format: F) -> Want {
+    let all = wgpu::ColorWrites::ALL;
+    let targets = match pass {
+        Pass::Lay { colour, n } => {
+            vec![(format, wgpu::ColorWrites::from_bits_truncate(1 << n)); if colour { 2 } else { 1 }]
+        }
+        Pass::Alike { .. } | Pass::Explain { first: true } => vec![(format, all), (SHARE, all)],
+        _ => vec![(format, all)],
+    };
+    let mut groups = vec![bound().to_vec()];
+    if matches!(pass, Pass::Luma(_) | Pass::Chroma(_) | Pass::Write(..)) {
+        groups.push(crate::composite::frame_bind_entries().to_vec());
+    }
+    Want::Own(Box::new(Own { label: "denoise", source: shader(pass).into(), targets, groups }))
+}
+
+/// Every pass that [`Job::frame`] draws, and what it draws into. `near`: how many neighbours there
+/// are; `luma`, `colour`: whether anything is taken out of the brightness and of the colours.
+pub(crate) fn passes(read: &Read, near: usize, luma: bool, colour: bool, show: Show) -> Vec<(Pass, F)> {
+    let colour = colour && !read.gray();
+    let mut all = vec![(Pass::Luma(*read), LUMA)];
+    let blur = |format| [false, true].map(|up| (Pass::Blur(up), format));
+    let still = |format, energy| {
+        let own = [(Pass::Alike { colour: format == CHROMA }, format), (Pass::Energy, energy), (Pass::Shrink, format)];
+        blur(format).into_iter().chain(own)
+    };
+    if luma || colour {
+        all.extend([(Pass::Blur(false), LUMA), (Pass::Strength, SHARE)]);
+    }
+    if luma {
+        all.extend(still(LUMA, SHARE));
+    }
+    if colour {
+        all.extend([(Pass::Chroma(*read), CHROMA), (Pass::Down, SHARE)]);
+        all.extend(still(CHROMA, COLOUR_ENERGY));
+    }
+    if near > 0 && (luma || colour) {
+        all.extend([(Pass::Half, SHARE), (Pass::Slope, SLOPE), (Pass::Square, SQUARE)]);
+        all.extend([(Pass::Step, FIELD), (Pass::Middle, FIELD)]);
+        let format = near_format(near);
+        all.extend(blur(format));
+        all.extend([
+            (Pass::Energy, format),
+            (Pass::Explain { first: true }, format),
+            (Pass::Explain { first: false }, format),
+        ]);
+        let lay = |colour| (0..near as u8).map(move |n| (Pass::Lay { colour, n }, format));
+        all.extend(lay(false));
+        if luma {
+            all.push((Pass::Merge { colour: false }, LUMA));
+        }
+        if colour {
+            all.push((Pass::Down, format));
+            all.extend(lay(true));
+            all.push((Pass::Merge { colour: true }, CHROMA));
+        }
+    }
+    all.extend(planes_made(read).into_iter().map(|(plane, format, _)| (Pass::Write(*read, plane, show), format)));
+    let mut seen = HashSet::new();
+    all.retain(|p| seen.insert(*p));
+    all
+}
+
+/// The planes that are made of a frame, and whether they have the colours' size.
+fn planes_made(read: &Read) -> Vec<(Plane, F, bool)> {
+    if read.rgb {
+        return vec![(Plane::Rgb, F::Rgba16Uint, false)];
+    }
+    let mut planes = vec![(Plane::Luma, F::R16Uint, false)];
+    if !read.gray() {
+        planes.push((Plane::Chroma, F::Rg16Uint, true));
+    }
+    if read.slots[3].is_some() {
+        planes.push((Plane::Alpha, F::R16Uint, false));
+    }
+    planes
 }
 
 /// The samples of a frame made here, plane by plane without padding (tests, measurements). Waits for
@@ -525,47 +674,13 @@ pub fn read_planes(gpu: &Gpu, frame: &GpuFrame) -> Result<Vec<Vec<u16>>> {
     Ok(planes)
 }
 
-/// A format a pass draws into.
+/// Every pipeline that frames like this one can take, with a name.
 #[cfg(test)]
-fn target(pass: Pass) -> F {
-    match pass {
-        Pass::Luma(_) | Pass::Strength | Pass::Blur(_) | Pass::Shrink | Pass::Alike { colour: false } => LUMA,
-        Pass::Chroma(_) | Pass::Alike { colour: true } => CHROMA,
-        Pass::Step | Pass::Middle => FIELD,
-        Pass::Square => F::Rgba32Float,
-        Pass::Merge { colour } => {
-            if colour {
-                CHROMA
-            } else {
-                LUMA
-            }
-        }
-        Pass::Half | Pass::Down => SHARE,
-        Pass::Slope | Pass::Energy | Pass::Lay { .. } | Pass::Explain { .. } => F::Rgba16Float,
-        Pass::Write(_, Plane::Rgb, _) => F::Rgba16Uint,
-        Pass::Write(_, Plane::Chroma, _) => F::Rg16Uint,
-        Pass::Write(..) => F::R16Uint,
-    }
-}
-
-/// Every pass a frame like this one can need.
-#[cfg(test)]
-pub(crate) fn passes(frame: &GpuFrame) -> Result<Vec<Pass>> {
-    let r = Read::of(frame)?;
-    let mut all = vec![Pass::Luma(r), Pass::Strength, Pass::Down, Pass::Energy, Pass::Shrink, Pass::Half];
-    all.extend([Pass::Slope, Pass::Square, Pass::Step, Pass::Middle, Pass::Blur(false), Pass::Blur(true)]);
-    for colour in [false, true] {
-        all.extend([Pass::Alike { colour }, Pass::Merge { colour }, Pass::Explain { first: colour }]);
-        all.extend((0..MAX_NEAR as u8).map(|n| Pass::Lay { colour, n }));
-    }
-    let planes: &[Plane] = if r.rgb { &[Plane::Rgb] } else { &[Plane::Luma, Plane::Chroma, Plane::Alpha] };
-    if !r.gray() {
-        all.push(Pass::Chroma(r));
-    }
-    for plane in planes.iter().filter(|p| !(r.gray() && **p == Plane::Chroma)) {
-        all.extend([Show::Picture, Show::Removed].map(|s| Pass::Write(r, *plane, s)));
-    }
-    Ok(all)
+pub(crate) fn wants(frame: &GpuFrame) -> Vec<(String, Want)> {
+    let read = Read::of(frame).unwrap();
+    let mut all = every(&read, MAX_NEAR, Show::Picture);
+    all.extend(planes_made(&read).into_iter().map(|(plane, f, _)| (Pass::Write(read, plane, Show::Removed), f)));
+    all.into_iter().map(|(pass, format)| (format!("{pass:?} into {format:?}"), want(pass, format))).collect()
 }
 
 fn texture_of(gpu: &Gpu, format: F, w: u32, h: u32) -> wgpu::Texture {
@@ -640,7 +755,13 @@ impl Job<'_> {
             layout: &self.of.layout,
             entries: &entries,
         });
-        let pipeline = self.of.pipeline(gpu, pass, into[0].format()).clone();
+        let Some(pipeline) = self.of.pipelines.get(&(pass, into[0].format())) else {
+            debug_assert!(false, "`passes` does not name {pass:?}");
+            self.lost = Some((pass, into[0].format()));
+            return;
+        };
+        #[cfg(test)]
+        self.of.drawn.insert((pass, into[0].format()));
         let targets: Vec<_> = into.iter().map(|t| t.create_view(&Default::default())).collect();
         let load = if fresh { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) } else { wgpu::LoadOp::Load };
         let attach = |view| {
@@ -656,7 +777,7 @@ impl Job<'_> {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        p.set_pipeline(&pipeline);
+        p.set_pipeline(pipeline);
         p.set_bind_group(0, &bind, &[at as u32]);
         if let Some(f) = frame {
             p.set_bind_group(1, &f.bind, &[]);
@@ -705,11 +826,7 @@ impl Job<'_> {
         d: &Denoise,
         show: Show,
     ) -> Result<GpuFrame> {
-        let of = |n: &Noise, amount: f64| Noise {
-            level: if (n.level * amount).is_finite() { (n.level * amount).clamp(0.0, 0.5) } else { 0.0 },
-            grain: if n.grain.is_finite() { n.grain.clamp(0.1, 2.0) } else { 0.45 },
-        };
-        let (luma, colour) = (of(&d.luma, d.amounts[0]), of(&d.colour, d.amounts[1]));
+        let (luma, colour) = d.taken();
         let (on_luma, on_colour) = (luma.level > 0.0, colour.level > 0.0 && !read.gray());
         let was = self.load(frame, read, on_colour);
         let (mut y, mut c) = (None, None);
@@ -735,18 +852,14 @@ impl Job<'_> {
                 let part = size(c);
                 self.pass(Pass::Down, SHARE, part, &[&strength], down)
             });
-            let same = |f: &&&GpuFrame| {
-                (f.width, f.height) == (frame.width, frame.height) && Read::of(f).is_ok_and(|r| r == *read)
-            };
-            let near: Vec<&GpuFrame> = near.iter().filter(same).take(MAX_NEAR).copied().collect();
             let format = near_format(near.len());
             let (mut ny, mut nc) = (None, None);
             if !near.is_empty() {
                 // (Motion is found on the brightness, and the colours are judged with it, whatever is
                 // asked for it.)
                 let known = if d.luma.level > 0.0 { d.luma.level } else { colour.level };
-                let seen = if on_luma { luma } else { of(&Noise { level: known, ..d.luma }, 1.0) };
-                let mut laid = self.laid(&was, read, &near, seen.whole()).into_iter();
+                let seen = if on_luma { luma } else { bounded(&Noise { level: known, ..d.luma }, 1.0) };
+                let mut laid = self.laid(&was, read, near, seen.whole()).into_iter();
                 let first = laid.next().expect("brightness is always laid");
                 let under = small.as_ref().map(|s| self.pass(Pass::Down, format, size(s), &[&first], down));
                 if on_luma {
@@ -786,24 +899,18 @@ impl Job<'_> {
             self.give([strength].into_iter().chain(small));
         }
         let planes = self.write(frame, read, &was, y.as_ref(), c.as_ref(), show);
-        let mut color = frame.color;
-        if show == Show::Removed {
-            (color.primaries, color.transfer) = (Primaries::Bt709, Transfer::Bt709);
-        }
         self.give([was.luma].into_iter().chain(was.chroma).chain(y).chain(c));
         self.submit();
-        let mut made = GpuFrame::from_planes(
+        let made = GpuFrame::from_planes(
             self.gpu,
             planes,
             layout_made(read, &frame.layout),
-            color,
+            frame.color,
             frame.width,
             frame.height,
             frame.frame_number,
         )?;
-        made.alpha = frame.alpha;
-        made.full = frame.full;
-        made.sample_aspect_ratio = frame.sample_aspect_ratio;
+        let mut made = as_was(made, frame, show);
         made.written_by = self.last.clone();
         if let Some(s) = &self.last {
             frame.mark_used(s);
@@ -829,24 +936,10 @@ impl Job<'_> {
         let part = (frame.width.div_ceil(1 << read.lw), frame.height.div_ceil(1 << read.lh));
         let whole = (frame.width, frame.height);
         let mut planes = Vec::new();
-        let mut kinds = Vec::new();
-        if read.rgb {
-            kinds.push((Plane::Rgb, F::Rgba16Uint, whole));
-        } else {
-            kinds.push((Plane::Luma, F::R16Uint, whole));
-            if !read.gray() {
-                kinds.push((Plane::Chroma, F::Rg16Uint, part));
-            }
-            if read.slots[3].is_some() {
-                kinds.push((Plane::Alpha, F::R16Uint, whole));
-            }
-        }
         let made = self.of.made.clone();
-        for (plane, format, (w, h)) in kinds {
-            let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC;
-            let texture = pooled_texture(&made, self.gpu, (format, w, h), usage);
+        for (plane, format, of_colour) in planes_made(read) {
+            let (w, h) = if of_colour { part } else { whole };
+            let texture = pooled_texture(&made, self.gpu, (format, w, h), PLANE);
             let old_c = was.chroma.as_ref();
             // (`p.i`: whether there is a new brightness, and new colours; and colours that hold no more
             // than their alpha.)
@@ -883,7 +976,7 @@ impl Job<'_> {
         let mut now = alike;
         let mut sum: Option<wgpu::Texture> = None;
         let octaves = noise.octaves();
-        let energies = if format == LUMA { SHARE } else { F::Rg16Float };
+        let energies = if format == LUMA { SHARE } else { COLOUR_ENERGY };
         for (j, (sd, left)) in octaves.iter().zip(LEFT).enumerate() {
             let next = self.blurred(&now, 1 << j);
             let p = Params { a: [1.0 / (sd * left * harder).powi(2).max(1e-12), 0.0, 0.0, 0.0], ..step(1 << j) };
@@ -922,11 +1015,11 @@ impl Job<'_> {
         let mine = self.pyramid(&was.luma);
         let mut slopes = Vec::new();
         for (l, t) in mine.iter().enumerate().skip(FINEST) {
-            let slope = self.pass(Pass::Slope, F::Rgba16Float, size(t), &[t], NONE);
+            let slope = self.pass(Pass::Slope, SLOPE, size(t), &[t], NONE);
             // Noise of a halved picture is less; it holds the vector where there is nothing to see.
             let left = noise / (1.0 + 1.5 * l as f32);
             let p = Params { a: [115.0 * left * left + 1e-6, 0.0, 0.0, 0.0], ..NONE };
-            let square = self.pass(Pass::Square, F::Rgba32Float, cells(size(t)), &[&slope], p);
+            let square = self.pass(Pass::Square, SQUARE, cells(size(t)), &[&slope], p);
             slopes.push((l, slope, square));
         }
         self.give(mine);

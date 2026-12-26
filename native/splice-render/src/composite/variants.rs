@@ -210,6 +210,9 @@ fn variants(gpu: &Gpu) -> Vec<(String, Variant)> {
             all.push((format!("adjust {windowed} {graded} {next} {kind}, {of}"), Variant::Adjust(key)));
         }
     }
+    for f in &frames {
+        all.extend(crate::denoise::wants(f).into_iter().map(|(name, w)| (format!("denoise {name}"), w)));
+    }
     let mut seen = HashSet::new();
     all.retain(|(_, v)| seen.insert(v.source()));
     all
@@ -297,9 +300,6 @@ fn every_shader_of_the_finish_compiles() {
     }
     drop(log);
     refused.extend(made.iter().filter_map(|(_, name, done)| Some(format!("{name}: {}", done.as_ref().err()?))));
-    for f in frames(&gpu) {
-        crate::denoise::passes(&f).unwrap().into_iter().for_each(|p| crate::denoise::Denoiser::new(&gpu).make(&gpu, p));
-    }
     let some = refused[..refused.len().min(12)].join("\n");
     assert!(refused.is_empty(), "{} of {} refused, among them:\n{some}", refused.len(), all.len());
 }

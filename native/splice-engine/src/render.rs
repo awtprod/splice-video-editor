@@ -734,11 +734,23 @@ impl Engine {
     /// at once while they are made elsewhere, and [`Engine::can_go_on`] says when to draw it again.
     pub fn set_waits(&mut self, waits: bool) {
         self.compositor.set_waits(waits);
+        self.denoise.set_waits(waits);
     }
 
     /// Whether what the last frame lacked ([`EngineError::Preparing`]) is made.
     pub fn can_go_on(&self, gpu: &Gpu) -> bool {
-        self.compositor.can_go_on(gpu)
+        self.compositor.can_go_on(gpu) && self.denoise.can_go_on(gpu)
+    }
+
+    /// A picture begins: nothing is missing in it.
+    pub(crate) fn start_over(&mut self) {
+        self.compositor.start_over();
+        self.denoise.start_over();
+    }
+
+    /// Whether anything was missing for what was drawn since then.
+    fn unfinished(&self) -> bool {
+        self.compositor.unfinished() || self.denoise.unfinished()
     }
 
     /// The decoded pictures held (cached, and queued by playback) and the decoders open.
@@ -887,7 +899,7 @@ impl Engine {
         if !self.in_session {
             self.begin_frame();
         }
-        self.compositor.start_over();
+        self.start_over();
         self.drawing = strict;
         let mut plan = plan::plan_frame(seq, frame, strict)?;
         // (A clip's matte or selection is looked at without them; an export never has one.)
@@ -919,7 +931,7 @@ impl Engine {
 
     /// An error if anything is missing in what was drawn.
     pub(crate) fn finished(&self) -> Result<()> {
-        if self.compositor.unfinished() { Err(EngineError::Preparing) } else { Ok(()) }
+        if self.unfinished() { Err(EngineError::Preparing) } else { Ok(()) }
     }
 
     /// A nested sequence's frame (`plan`, of the nest held by `media` in `seq`) drawn at the
@@ -1040,7 +1052,8 @@ impl Engine {
         report.dissolves += sub.dissolves;
         report.sources.extend(prefix(&sub.sources));
         // (A title drawn before the fonts were read is drawn again.)
-        let whole = cacheable && !crate::title::waiting(&sub.notices) && !self.compositor.unfinished();
+        // (Nor is one kept whose noise could not be reduced: it may be the next time.)
+        let whole = cacheable && !crate::title::waiting(&sub.notices) && !self.unfinished() && !self.denoise.failed;
         if whole {
             self.nests.put(key, NestEntry { frame: frame.clone(), sources: sub.sources, notices: sub.notices });
         }

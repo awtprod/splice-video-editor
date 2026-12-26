@@ -31,6 +31,14 @@ pub const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Bind group 0 of every pipeline: four plane textures (unused slots repeat plane 0) and the
 /// nearest sampler used for gathers.
 pub(crate) fn frame_bind_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("frame planes"),
+        entries: &frame_bind_entries(),
+    })
+}
+
+/// What [`frame_bind_layout`] binds.
+pub(crate) fn frame_bind_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
     let tex = |binding| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,
@@ -41,21 +49,18 @@ pub(crate) fn frame_bind_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout 
         },
         count: None,
     };
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("frame planes"),
-        entries: &[
-            tex(0),
-            tex(1),
-            tex(2),
-            tex(3),
-            wgpu::BindGroupLayoutEntry {
-                binding: 4,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
-                count: None,
-            },
-        ],
-    })
+    [
+        tex(0),
+        tex(1),
+        tex(2),
+        tex(3),
+        wgpu::BindGroupLayoutEntry {
+            binding: 4,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+            count: None,
+        },
+    ]
 }
 
 /// A 2-D affine map from source luma pixels to output pixels:

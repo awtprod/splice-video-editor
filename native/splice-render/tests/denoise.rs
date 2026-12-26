@@ -39,7 +39,7 @@ impl Ctx {
     }
 
     fn codes(&mut self, frame: &GpuFrame, near: &[&GpuFrame], d: &Denoise, show: Show) -> Vec<Vec<u16>> {
-        let made = self.d.run(&self.gpu, frame, near, d, show).unwrap();
+        let made = self.d.run(&self.gpu, frame, near, d, show).unwrap().unwrap();
         read_planes(&self.gpu, &made).unwrap()
     }
 
@@ -97,7 +97,7 @@ fn a_strength_of_nothing_changes_no_sample() {
         for full in [false, true] {
             let f = any(format, 38, 26, full);
             let up = c.up.upload(&c.gpu, &f).unwrap();
-            let made = c.d.run(&c.gpu, &up, &[], &none, Show::Picture).unwrap();
+            let made = c.d.run(&c.gpu, &up, &[], &none, Show::Picture).unwrap().unwrap();
             assert_eq!((made.width, made.height, made.color, made.alpha), (up.width, up.height, up.color, up.alpha));
             let l = made.layout.clone();
             let planes = read_planes(&c.gpu, &made).unwrap();
