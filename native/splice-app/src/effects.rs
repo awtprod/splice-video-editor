@@ -153,7 +153,7 @@ const FEATHER_GAP: f64 = 0.02;
 
 /// What an effect edit replaces on a clip: its effects and its keyframes (removing a mask
 /// renumbers the later masks' keyframes, so both change together).
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct ClipFx {
     pub effects: Option<Effects>,
     /// Blur, sharpening and grain ([`crate::finish_ui`]).
@@ -237,6 +237,8 @@ pub struct EffectsPanel {
     /// A control or handle being dragged: the clip's effects as they are so far (on the monitor,
     /// not an edit yet).
     pub preview: Option<(ClipId, ClipFx)>,
+    /// The clip's own effects that `preview` was made from.
+    preview_from: ClipFx,
     cache: Option<(ValidProject, ClipId, ClipFx, ValidProject)>,
     pub(crate) drag: Option<Drag>,
     /// The stabilisation analyses and their worker (made on first use).
@@ -773,7 +775,8 @@ impl SpliceApp {
 
     /// The project the program monitor shows, with a dragged effect applied (on `shown`).
     pub fn effects_shown(&mut self, shown: ValidProject) -> ValidProject {
-        let Some((id, fx)) = self.effects.preview.clone() else {
+        let clip = self.effects.preview.as_ref().and_then(|(id, _)| self.doc.project().clip(id));
+        let Some((id, fx)) = clip.and_then(|c| Some((c.id.clone(), self.held_fx(c)?))) else {
             self.effects.cache = None;
             return shown;
         };
@@ -816,10 +819,13 @@ impl SpliceApp {
 
     /// The clip as the panel shows it: with a drag in progress applied.
     fn fx_clip(&self, c: &Clip) -> Clip {
-        match &self.effects.preview {
-            Some((id, fx)) if *id == c.id => fx.on(c),
-            _ => c.clone(),
-        }
+        self.held_fx(c).map_or_else(|| c.clone(), |fx| fx.on(c))
+    }
+
+    /// The drag in progress on clip `c`, on the clip as it is now.
+    fn held_fx(&self, c: &Clip) -> Option<ClipFx> {
+        let (_, fx) = self.effects.preview.as_ref().filter(|(id, _)| *id == c.id)?;
+        Some(crate::held::changed_on(&self.effects.preview_from, fx, &ClipFx::of(c)))
     }
 
     /// Shows `fx` on the monitor while a control is dragged, or makes it one edit when `done`.
@@ -828,6 +834,8 @@ impl SpliceApp {
             self.effects.preview = None;
             self.pending.push(Command::SetFx(id.clone(), Box::new(fx)));
         } else {
+            // (`fx` is made from what [`SpliceApp::held_fx`] gave.)
+            self.effects.preview_from = self.doc.project().clip(id).map(|c| ClipFx::of(c)).unwrap_or_default();
             self.effects.preview = Some((id.clone(), fx));
         }
     }
@@ -1579,6 +1587,7 @@ impl SpliceApp {
                 local,
                 self.doc.project().frame_rate.frame(),
             );
+            let fx = crate::held::changed_on(&d.start, &fx, &ClipFx::of(clip0));
             let done = resp.drag_stopped();
             if done {
                 *drag = None;
