@@ -415,8 +415,10 @@ fn noise_is_reduced_with_what_was_made_ahead() {
             let f = sized(&gpu, kind, w, h);
             let near = [&f; denoise::MAX_NEAR];
             for (n, show) in (0..=near.len()).flat_map(|n| [(n, Show::Picture), (n, Show::Removed)]) {
-                let mut ahead = Ahead::default();
-                denoise::ahead(&f, n, show, &mut ahead).unwrap();
+                // (There may be fewer neighbours than are asked for.)
+                let mut ahead = [Ahead::default(), Ahead::default()];
+                denoise::ahead(&f, n, show, &mut ahead[0]).unwrap();
+                denoise::ahead(&f, near.len(), show, &mut ahead[1]).unwrap();
                 for (luma, colour) in [(0.02, 0.01), (0.02, 0.0), (0.0, 0.01), (0.0, 0.0)] {
                     let what = format!("{kind:?} {w}x{h}, {n} beside it, {luma} {colour}, {show:?}");
                     let mut d = crate::Denoiser::new(&gpu);
@@ -429,7 +431,8 @@ fn noise_is_reduced_with_what_was_made_ahead() {
                     }
                     for p in &drawn {
                         assert!(named.contains(p), "{what}: {p:?} is not named");
-                        assert!(ahead.seen.contains(&denoise::want(p.0, p.1)), "{what}: {p:?} is not made ahead");
+                        let there = ahead.iter().all(|a| a.seen.contains(&denoise::want(p.0, p.1)));
+                        assert!(there, "{what}: {p:?} is not made ahead");
                     }
                 }
             }

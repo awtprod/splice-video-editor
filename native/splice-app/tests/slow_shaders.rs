@@ -37,6 +37,7 @@ struct Slow(Option<std::sync::Arc<splice_render::Gpu>>, #[allow(dead_code)] std:
 impl Drop for Slow {
     fn drop(&mut self) {
         if let Some(gpu) = &self.0 {
+            gpu.refuse_pipelines(0);
             gpu.slow_pipelines(Duration::ZERO);
             let until = Instant::now() + Duration::from_secs(20);
             while gpu.pipelines().1 > 0 && Instant::now() < until {
@@ -54,8 +55,16 @@ impl Slow {
 
     /// From here on everything is made anew, each taking `ms` longer.
     fn by(&mut self, app: &SpliceApp, ms: u64) {
-        let gpu = self.0.get_or_insert_with(|| app.gpu.as_ref().unwrap().gpu.clone());
-        gpu.slow_pipelines(Duration::from_millis(ms));
+        self.gpu(app).slow_pipelines(Duration::from_millis(ms));
+    }
+
+    /// From here on nothing can be made: what is drawn has to be there.
+    fn closed(&mut self, app: &SpliceApp) {
+        self.gpu(app).refuse_pipelines(u64::MAX);
+    }
+
+    fn gpu(&mut self, app: &SpliceApp) -> &splice_render::Gpu {
+        self.0.get_or_insert_with(|| app.gpu.as_ref().unwrap().gpu.clone())
     }
 }
 
@@ -526,6 +535,8 @@ fn what_was_hidden_just_now_and_is_still_on_screen_is_said_at_once() {
 
     // At rest the same; hidden otherwise is hidden just now, too, a grade is not.
     let mut again = |h: &mut App<'_>, edit: &dyn Fn(&mut SpliceApp)| {
+        // (What the clip may take next is made quickly.)
+        slow.by(h.state(), 0);
         rest(h);
         slow.by(h.state(), 900);
         edit(h.state_mut());
@@ -594,7 +605,7 @@ fn the_picture_before_the_grade_waits_with_the_one_after() {
 /// Proxies are other files: what they take is made when they are switched on.
 #[test]
 fn proxies_switched_on_are_gone_through_anew() {
-    let _slow = Slow::new();
+    let mut slow = Slow::new();
     let dir = common::scratch("slow-proxies");
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
     let squares = cut(&mut app, &files(&dir));
@@ -613,11 +624,10 @@ fn proxies_switched_on_are_gone_through_anew() {
     h.state_mut().run(Command::Proxies(Do::Show(true))).unwrap();
     step_until(&mut h, "the proxies' programs", |_| gpu.pipelines().0 > before);
     rest(&mut h);
-    let made = gpu.pipelines().0;
+    slow.closed(h.state());
     h.state_mut().run(Command::Seek(rate().frames(120))).unwrap();
     step_until(&mut h, "the other clip", shown_at);
-    assert_eq!(seen(h.state()), Seen::Open);
-    assert_eq!(gpu.pipelines().0, made, "its proxy's were not made ahead");
+    assert_eq!(seen(h.state()), Seen::Open, "its proxy's were not made ahead");
 }
 
 /// Nothing is said in a new project of a picture that the old one was waiting for.
@@ -641,4 +651,102 @@ fn a_new_project_does_not_wait_for_the_old_ones_picture() {
         h.step();
         assert!(h.query_by_label(PREPARING).is_none());
     }
+}
+
+/// Noise reduction switched on where the playhead stands: the picture before stays until the clean one
+/// is there, which is never seen by halves, and the interface goes on. Once all is made, neither
+/// playing nor stopping makes anything or waits.
+#[test]
+fn a_clip_is_cleaned_when_all_it_takes_is_there_and_playing_and_stopping_take_nothing_more() {
+    let mut slow = Slow::new();
+    let dir = common::scratch("slow-noise");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let path = dir.join("noisy.mp4");
+    // (Shades: on a flat grey ffmpeg's noise, which repeats from line to line, looks like a cut.)
+    let picture = "nullsrc=s=640x360:r=24:d=4,format=yuv420p,geq=lum='90+50*sin(X/90)*cos(Y/70)':cb=118:cr=136,\
+                   noise=alls=16:allf=t";
+    let tags = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"];
+    let sound = ["-f", "lavfi", "-i", "sine=r=48000:f=330:d=4", "-c:v", "libx264", "-crf", "4", "-g", "12"];
+    tm::ffmpeg(&[&["-f", "lavfi", "-i", picture][..], &sound, &tags, &[path.to_str().unwrap()]].concat());
+    cut(&mut app, &[path]);
+    let clip = app.doc.project().clips.iter().find(|c| c.kind == ClipKind::Video).unwrap().id.clone();
+    app.run(Command::Seek(rate().frames(30))).unwrap();
+    let mut h = harness(app, Some(rs), [1366.0, 768.0]);
+    rest(&mut h);
+    let picture = |h: &App<'_>| h.state().program.view.read_display(h.state().gpu.as_ref().unwrap()).unwrap().2;
+    let noisy = picture(&h);
+    let noise =
+        serde_json::json!({"luma": 3.0, "lumaGrain": 45, "color": 3.0, "colorGrain": 40, "levels": [1, 1, 1, 1, 1]});
+    let reduced = |app: &mut SpliceApp, frames: u32| {
+        let mut fx = ClipFx::of(app.doc.project().clip(&clip).unwrap());
+        fx.denoise = Some(serde_json::from_value(serde_json::json!({"noise": noise, "frames": frames})).unwrap());
+        app.run(Command::SetFx(clip.clone(), Box::new(fx))).unwrap();
+    };
+    // Within the frame, which takes another way to draw the clip as well; then with the frames beside
+    // it, which takes nothing but shaders of its own.
+    let (mut before, mut firsts, mut worst) = (noisy, Vec::new(), Duration::ZERO);
+    for frames in [0, 1] {
+        slow.by(h.state(), 120);
+        reduced(h.state_mut(), frames);
+        let (asked, mut said) = (Instant::now(), None);
+        let first = loop {
+            step(&mut h, &mut worst);
+            if h.query_by_label(PREPARING).is_some() {
+                said.get_or_insert(asked.elapsed());
+            }
+            let now = picture(&h);
+            if now != before {
+                break now;
+            }
+            assert!(asked.elapsed() < Duration::from_secs(60), "it is never cleaned");
+        };
+        println!("{frames}: clean after {:?}, said after {said:?}, slowest step {worst:?}", asked.elapsed());
+        assert!(asked.elapsed() > Duration::from_millis(500), "nothing was slow");
+        // (All its shaders one after the other would take two seconds and more.)
+        assert!(said.expect("it is said") < Duration::from_millis(1200), "said after {said:?}");
+        before = first.clone();
+        firsts.push(first);
+    }
+    assert!(worst < STILL, "the interface stood still for {worst:?}");
+    rest(&mut h);
+    let gpu = h.state().gpu.as_ref().unwrap().gpu.clone();
+    // Two frames each side, though nobody has asked for them yet.
+    let made = gpu.pipelines();
+    reduced(h.state_mut(), 2);
+    let started = Instant::now();
+    while picture(&h) == firsts[1] {
+        assert!(h.query_by_label(PREPARING).is_none(), "it waits");
+        assert!(started.elapsed() < Duration::from_secs(30), "it never comes");
+        h.step();
+    }
+    rest(&mut h);
+    let clean = picture(&h);
+    for from in [30, 0] {
+        h.state_mut().run(Command::Seek(rate().frames(from))).unwrap();
+        h.state_mut().play_program(1.0);
+        step_until(&mut h, "it plays", |a| {
+            a.program.renderer.shown().is_some_and(|s| s.1 && s.0 > rate().frames(from + 4))
+        });
+        h.state_mut().stop_program();
+        h.state_mut().run(Command::Seek(rate().frames(30))).unwrap();
+        while !shown_at(h.state()) {
+            h.step();
+            assert!(h.query_by_label(PREPARING).is_none(), "stopping waits");
+        }
+        h.step();
+        assert!(picture(&h) == clean, "stopped, played from {from}: another picture");
+    }
+    // As at first: those were the whole pictures.
+    let mut now = clean;
+    for frames in [1, 0] {
+        reduced(h.state_mut(), frames);
+        let started = Instant::now();
+        while picture(&h) == now {
+            assert!(started.elapsed() < Duration::from_secs(30), "it never comes");
+            h.step();
+        }
+        now = picture(&h);
+        assert!(now == firsts[frames as usize], "{frames}: what was shown first was not the clean picture");
+    }
+    assert_eq!(gpu.pipelines(), made, "something was left to make");
 }

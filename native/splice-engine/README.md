@@ -408,6 +408,11 @@ and after: 0, 1 or 2, absent 1, and `noise`: what was measured) is planned and f
   forwards first; going backwards, twelve at a time.
 - **Playing**: within the frame only, up to 1920×1200 as decoded (so UHD on a monitor at half resolution too), and not at
   all on larger pictures or without a graphics card. The paused picture is the exported one.
+- **Its shaders** (32 for a file with one frame on each side, 46 with two, of 23 different texts; all but five or so are the
+  same for every file) are made ahead like all others, by a `Walk`: for each clip that has some, at each of the monitor's
+  sizes, over time and within the frame, for the picture and for the view of what is taken out, so that neither playing
+  nor stopping waits; and last of all, at rest, for the clip at the playhead in case it is switched on. A monitor's
+  frame that lacks one is `EngineError::Preparing`, and nothing of it is kept. An export waits.
 - **The measurement** (`denoise::measure`) looks at sixteen frames of the part of the file the clip shows:
   small windows that hold nothing but noise say how strong it is, how coarse, and how it goes with the
   brightness. Camera RAW and compound clips are not measured; a usual camera's noise is taken. A picture smaller than the
