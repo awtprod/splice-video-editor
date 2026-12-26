@@ -191,6 +191,8 @@ pub struct VideoInfo {
     pub timecode: Option<Timecode>,
     /// The input colour (`splice_model::input_color`) the container's camera tags name, if any.
     pub camera: Option<&'static str>,
+    /// Who made the camera that wrote it, where the file says.
+    pub maker: Option<String>,
     /// What a camera RAW clip's proxy was developed into ([`crate::proxy::make_of`]).
     pub developed: Option<crate::proxy::Developed>,
     /// Software decoder threads in use (1 for hardware).
@@ -510,6 +512,10 @@ impl VideoDecoder {
         let st = input.streams().best(ff::media::Type::Video).ok_or(Error::NoVideo)?;
         let stream = st.index();
         let codec_id = st.parameters().id();
+        // Before the file is gone through: a camera's own format can be a hundred gigabytes of it.
+        if ff::codec::decoder::find(codec_id).is_none() {
+            return Err(ff::Error::DecoderNotFound.into());
+        }
         let intra_only = ffi::codec_intra_only(codec_id);
         let mut index = FrameIndex::build(&path, stream, intra_only, &options.input)?;
         let mut field_coded = false;
@@ -654,6 +660,7 @@ impl VideoDecoder {
                 &|k| input.metadata().get(k).map(str::to_owned),
                 (props.color_primaries, props.color_trc),
             ),
+            maker: input.metadata().get("com.apple.proapps.manufacturer").map(str::to_owned),
             developed,
             threads: if hw.is_some() { 1 } else { threads },
         };

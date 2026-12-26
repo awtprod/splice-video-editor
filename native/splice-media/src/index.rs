@@ -55,8 +55,8 @@ pub enum Numbering {
 /// Where the index came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum IndexSource {
-    /// The container's own index (intra-only codecs in MOV/MP4): no packet is read, so opening
-    /// costs the same for a 10-second clip and a 10-hour one.
+    /// The container's own index (MOV/MP4 and, for intra-only codecs, some others): no more than a
+    /// few packets are read, so opening costs the same for a 10-second clip and a 10-hour one.
     Container,
     /// A demux pass over every packet of the stream (reads the file).
     PacketScan,
@@ -156,9 +156,88 @@ fn one_each(pts: &mut Vec<i64>) -> Vec<i64> {
     covered
 }
 
+/// A packet of a stream, as a MOV or MP4 file lists it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Listed {
+    pts: i64,
+    dts: i64,
+    pos: i64,
+    key: bool,
+    /// Only there for the ones after it (an edit list begins later).
+    discard: bool,
+}
+
+/// The packets of a stream from the sample table of a MOV or MP4 file, without reading them (the
+/// pictures of a camera's file can be a hundred gigabytes). FFmpeg has the table, its edits applied,
+/// but does not give the time a picture is shown at: the file says how far that is from the time it
+/// is decoded at. Some packets are then read, at the beginning and at three places further on, and
+/// must be exactly what is listed; else, and for whatever is out of the ordinary, there is no list.
+fn listed(path: &std::path::Path, stream: usize, codec: ff::codec::Id, options: &InputOptions) -> Option<Vec<Listed>> {
+    // (Whether these are shown is in the packets.)
+    if matches!(codec, ff::codec::Id::VP8 | ff::codec::Id::VP9) {
+        return None;
+    }
+    let mut input = crate::input::open(path, options).ok()?;
+    if !ffi::input_is(&input, "mov") || crate::mov::is_fragmented(path) {
+        return None;
+    }
+    ffi::read_only(&mut input, stream);
+    let entries = ffi::stream_index_entries(&mut input, stream);
+    let later = crate::mov::composition_offsets(path, stream)?;
+    // (An edit list can leave some out, or have some twice.)
+    if entries.is_empty() || entries.len() != later.len() {
+        return None;
+    }
+    let mut all: Vec<Listed> = (entries.iter().zip(&later))
+        .map(|(e, later)| Listed {
+            pts: e.timestamp.saturating_add(*later),
+            dts: e.timestamp,
+            pos: e.pos,
+            key: e.keyframe,
+            discard: e.discard,
+        })
+        .collect();
+    let next = |input: &mut MediaInput| {
+        loop {
+            input.arm();
+            let mut packet = ff::Packet::empty();
+            packet.read(input).ok()?;
+            if packet.stream() == stream {
+                return Some(Listed {
+                    pts: packet.pts()?,
+                    dts: packet.dts()?,
+                    pos: packet.position() as i64,
+                    key: packet.is_key(),
+                    discard: ffi::packet_is_discard(&packet),
+                });
+            }
+        }
+    };
+    // Where a file counts from is the demuxer's affair: the first packet says it.
+    let first = next(&mut input)?;
+    let by = first.pts.checked_sub(all[0].pts)?;
+    all.iter_mut().for_each(|l| l.pts = l.pts.saturating_add(by));
+    if first != all[0] || !all.iter().take(24).skip(1).all(|l| next(&mut input) == Some(*l)) {
+        return None;
+    }
+    let keys: Vec<usize> = (0..all.len()).filter(|i| all[*i].key).collect();
+    for part in 1..=3 {
+        let at = *keys.get((keys.len() * part / 3).max(1) - 1)?;
+        input.arm();
+        ffi::seek_stream(&mut input, stream, all[at].pts, ffi::SEEK_BACKWARD).ok()?;
+        let got = next(&mut input)?;
+        let from = all.iter().position(|l| l.pos == got.pos)?;
+        if got != all[from] || !all[from + 1..].iter().take(7).all(|l| next(&mut input) == Some(*l)) {
+            return None;
+        }
+    }
+    Some(all)
+}
+
 impl FrameIndex {
     /// The container's index when it can be trusted (intra-only codec, so pts = dts and every
-    /// sample is a keyframe; one that is known to list them all), else a packet scan.
+    /// sample is a keyframe; one that is known to list them all), else the times the container lists
+    /// or, where it lists none, a packet scan.
     pub(crate) fn build(
         path: &std::path::Path,
         stream: usize,
@@ -171,7 +250,7 @@ impl FrameIndex {
         if intra_only && let Some(index) = Self::from_mxf(path, stream, options)? {
             return Ok(index);
         }
-        Self::scan_with(path, stream, intra_only, options)
+        Self::made_of(path, stream, intra_only, options, true)
     }
 
     /// The index from an MXF file's index tables, for intra-only essence (every edit unit a
@@ -298,14 +377,17 @@ impl FrameIndex {
 
     /// The index from one demux pass over the stream's packets.
     pub fn scan(path: &std::path::Path, stream: usize, intra_only: bool) -> crate::Result<FrameIndex> {
-        Self::scan_with(path, stream, intra_only, &InputOptions::default())
+        Self::made_of(path, stream, intra_only, &InputOptions::default(), false)
     }
 
-    fn scan_with(
+    /// The index from the packets' times: all of them read, or (`table`) from the container's list
+    /// of them where it has one that proves right.
+    fn made_of(
         path: &std::path::Path,
         stream: usize,
         intra_only: bool,
         options: &InputOptions,
+        table: bool,
     ) -> crate::Result<FrameIndex> {
         struct Entry {
             pts: i64,
@@ -339,7 +421,19 @@ impl FrameIndex {
         let mut last_dts: Option<i64> = None;
         let mut all_pts_equal_dts = true;
         let mut seen_key = false;
-        loop {
+        ffi::read_only(&mut input, stream);
+        let listed = if table { listed(path, stream, codec, options) } else { None };
+        let source = if listed.is_some() { IndexSource::Container } else { IndexSource::PacketScan };
+        for l in listed.iter().flatten() {
+            seen_key |= l.key;
+            if !l.discard {
+                all_pts_equal_dts &= l.pts == l.dts;
+                let (timed, has_pts, shown) = (true, true, true);
+                let Listed { pts, dts, pos, key, .. } = *l;
+                entries.push(Entry { pts, dts, pos, key, decodable: seen_key, timed, has_pts, shown });
+            }
+        }
+        while listed.is_none() {
             input.arm();
             // A fresh packet per read: av_read_frame does not unref the packet it fills.
             let mut packet = ff::Packet::empty();
@@ -473,7 +567,7 @@ impl FrameIndex {
             missing_timestamps: missing,
             leading_dropped: leading,
             numbering,
-            source: IndexSource::PacketScan,
+            source,
             build_time: started.elapsed(),
             cached: false,
             packet_pictures: Vec::new(),
@@ -663,7 +757,7 @@ impl FrameIndex {
     }
 
     /// Drops frames presented before `pts` (pictures the decoder never outputs).
-    pub(crate) fn drop_before(&mut self, pts: i64) {
+    pub fn drop_before(&mut self, pts: i64) {
         let cut = self.pts.partition_point(|&p| p < pts);
         if cut == 0 {
             return;

@@ -923,6 +923,19 @@ pub(crate) fn stream_index_entries(input: &mut ff::format::context::Input, strea
     }
 }
 
+/// Makes `input` pass over every stream but `keep`. A demuxer that knows where each packet is does
+/// not even read the others: beside the sound of a camera file lie gigabytes of its pictures.
+pub(crate) fn read_only(input: &mut ff::format::context::Input, keep: usize) {
+    // SAFETY: `input` owns an open AVFormatContext whose stream array holds `nb_streams` valid
+    // pointers; `discard` is a plain field callers may set at any time.
+    unsafe {
+        let ctx = input.as_mut_ptr();
+        for i in (0..(*ctx).nb_streams as usize).filter(|i| *i != keep) {
+            (**(*ctx).streams.add(i)).discard = sys::AVDiscard::AVDISCARD_ALL;
+        }
+    }
+}
+
 /// Whether the codec is intra-only (every frame a keyframe: ProRes, DNxHR, ...).
 pub(crate) fn codec_intra_only(id: ff::codec::Id) -> bool {
     codec_has(id, 1 << 0) // AV_CODEC_PROP_INTRA_ONLY

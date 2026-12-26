@@ -383,6 +383,10 @@ pub(crate) fn jobs(m: &Media, used: Option<&Vec<(Option<RawSettings>, u64, usize
 /// How far a proxy's length may be from its original's, in pictures.
 const OFF_BY: u64 = 1;
 
+/// How long a Blackmagic camera's proxy may go on after its clip has ended. (Of 44 real ones three
+/// did, by up to 100 pictures; from the first to the clip's last each was its clip's.)
+const TAIL_SECONDS: f64 = 10.0;
+
 /// Whether the file `proxy` can stand for the RAW item `m`, whose original is at `original` when
 /// that is here: the same length, rate and shape of picture. (`over`: the project was closed.)
 pub fn fits(m: &Media, original: Option<&Path>, proxy: &Path, over: &AtomicBool) -> Result<(), String> {
@@ -413,13 +417,23 @@ pub fn fits(m: &Media, original: Option<&Path>, proxy: &Path, over: &AtomicBool)
     }
     let known = of.and_then(|p| p.frame_count).filter(|n| *n > 0);
     let long = known.unwrap_or(rate.frame_round(m.duration).max(0) as u64);
-    if (i.frame_count as u64).abs_diff(long) > OFF_BY {
+    // Blackmagic's cameras write a proxy themselves, always 1920 × 1080: the whole of a wider picture,
+    // squeezed. (It is shown in the place and shape of the original's.)
+    let braw = original.is_some_and(|o| splice_raw::vendor::detect(o) == Some(splice_raw::RawFormat::Braw));
+    let same_camera = braw && i.maker.as_deref() == Some("Blackmagic Design");
+    let started = |t: &str| t.chars().filter(char::is_ascii_digit).collect::<String>();
+    let together = i.timecode.as_ref().zip(of.and_then(|p| p.timecode.as_ref()));
+    let tail = together.filter(|(a, b)| same_camera && started(&a.text) == started(b));
+    let tail = tail.map_or(OFF_BY, |_| (rate.as_f64() * TAIL_SECONDS) as u64);
+    let pictures = i.frame_count as u64;
+    if pictures + OFF_BY < long || pictures > long + tail {
         return Err(format!("{it} has {} pictures, {} has {long}.", i.frame_count, m.name));
     }
     let size = of.and_then(|p| p.width.zip(p.height)).or_else(|| raw_proxy::size(m));
     if let Some((w, h)) = size {
         let (a, b) = (f64::from(w) / f64::from(h.max(1)), f64::from(i.width) / f64::from(i.height.max(1)));
-        if (a / b - 1.0).abs() > 0.02 {
+        let squeezed = same_camera && (i.width, i.height) == (1920, 1080);
+        if (a / b - 1.0).abs() > if squeezed { 0.1 } else { 0.02 } {
             return Err(format!("{it} has pictures of another shape ({} × {}, not as {w} × {h}).", i.width, i.height));
         }
     }
