@@ -4,8 +4,8 @@
 
 use std::sync::{Arc, LazyLock};
 
-use splice_model::edit::curves::{self, Point};
 use splice_model::ClipId;
+use splice_model::edit::curves::{self, Point};
 use splice_model::schema::{Clip, ClipColor, Grade, Project};
 use splice_model::secondary::{self as model, PREFIX};
 use splice_render::ColourChain;

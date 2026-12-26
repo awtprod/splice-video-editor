@@ -389,11 +389,7 @@ impl Want {
             fragment: Some(wgpu::FragmentState {
                 module: &module,
                 entry_point: Some("fs"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
+                targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
                 compilation_options: Default::default(),
             }),
             primitive: Default::default(),
@@ -408,8 +404,7 @@ impl Want {
 impl Own {
     fn layout(&self, device: &wgpu::Device) -> wgpu::PipelineLayout {
         let label = Some(self.label);
-        let group =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label, entries: &self.entries });
+        let group = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label, entries: &self.entries });
         let groups = &[Some(&group)];
         device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label,

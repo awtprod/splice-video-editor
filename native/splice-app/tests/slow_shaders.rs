@@ -2,7 +2,8 @@
 //! which takes Direct3D's compiler up to a second each. The compiler is made slow here
 //! ([`splice_render::Gpu::slow_pipelines`]): the interface goes on, the sound goes on, the picture
 //! before stays, what hides something is never left out, an export waits and is exact, and closing
-//! waits for nobody.
+//! waits for nobody. That the picture is an old one is said, and at once if it still shows what was
+//! hidden just now.
 
 mod common;
 
@@ -13,11 +14,13 @@ use common::gui::{gpu_app, harness, shoot, step_until};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
 use splice_app::app::SpliceApp;
-use splice_app::commands::Command;
+use splice_app::commands::{Command, SelectMode};
 use splice_app::effects::ClipFx;
+use splice_app::engine::{NOT_HIDDEN, PREPARING};
 use splice_app::export::{ExportSettings, Mixdown};
 use splice_app::monitor::MonitorView;
 use splice_app::program::Drawn;
+use splice_app::proxies::{Do, State};
 use splice_app::resolution::Resolution;
 use splice_model::edit::ops::PlaceMode;
 use splice_model::finish::{Finish, Grain, Sharpen};
@@ -179,7 +182,7 @@ fn at_rest_the_interface_goes_on_and_says_so_and_what_is_hidden_is_never_seen_op
         if !shown_at(h.state()) {
             assert_eq!(seen(h.state()), Seen::Grey, "the picture before stays");
         }
-        let says = h.query_by_label("preparing the picture…").is_some();
+        let says = h.query_by_label(PREPARING).is_some();
         if says && said.is_none() {
             said = Some(asked.elapsed());
             shoot(&mut h, "slow-01-preparing");
@@ -194,7 +197,7 @@ fn at_rest_the_interface_goes_on_and_says_so_and_what_is_hidden_is_never_seen_op
     let said = said.expect("a word about it");
     assert!((Duration::from_millis(450)..Duration::from_millis(1300)).contains(&said), "said after {said:?}");
     assert_eq!(seen(h.state()), Seen::Hidden);
-    assert!(h.query_by_label("preparing the picture…").is_none(), "nothing is said any more");
+    assert!(h.query_by_label(PREPARING).is_none(), "nothing is said any more");
     shoot(&mut h, "slow-02-there");
 }
 
@@ -338,7 +341,7 @@ fn the_source_monitor_does_not_hold_up_the_interface() {
     while look(h.state(), &h.state().source.view) == Seen::Nothing {
         assert!(started.elapsed() < Duration::from_secs(30), "the source's picture never came");
         step(&mut h, &mut worst);
-        said |= h.query_by_label("preparing the picture…").is_some();
+        said |= h.query_by_label(PREPARING).is_some();
     }
     println!("{:?}, slowest step {worst:?}", started.elapsed());
     assert!(worst < STILL, "the interface stood still for {worst:?}");
@@ -381,4 +384,244 @@ fn closing_a_project_or_the_program_waits_for_nothing_and_leaves_nothing_to_make
     }
     println!("all quiet {:?} after the close", t.elapsed());
     assert!(t.elapsed() < Duration::from_millis(3500), "went on for {:?}", t.elapsed());
+}
+
+/// A clip whose grade begins to move in its middle, played after everything was made: nothing is
+/// left to make there.
+#[test]
+fn a_grade_that_begins_in_the_middle_of_a_clip_does_not_stop_the_picture() {
+    let mut slow = Slow::new();
+    let dir = common::scratch("slow-key");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    cut(&mut app, &files(&dir));
+    let mut p = (**app.doc.project()).clone();
+    let first = p.clips.iter().position(|c| c.kind == ClipKind::Video && c.start == Time::ZERO).unwrap();
+    let keys = serde_json::json!({"exposure": [{"time": Time::from_secs(1), "value": 0}, {"time": Time::from_secs(2), "value": 1}]});
+    p.clips.make_mut(first).keyframes = Some(serde_json::from_value(keys).unwrap());
+    let path = dir.join("keys.splice");
+    std::fs::write(&path, serde_json::to_string(&p).unwrap()).unwrap();
+    app.run(Command::Open(path)).unwrap();
+    common::wait_probes(&mut app);
+    slow.by(&app, 150);
+    let mut h = harness(app, Some(rs), [1366.0, 768.0]);
+    rest(&mut h);
+    let gpu = h.state().gpu.as_ref().unwrap().gpu.clone();
+    let made = gpu.pipelines();
+    h.state_mut().play_program(1.0);
+    step_until(&mut h, "the last keyframe", |a| a.doc.editor.time > rate().frames(60));
+    assert_eq!(gpu.pipelines(), made, "something was left to make");
+    h.state_mut().stop_program();
+}
+
+/// Someone plays from the end of a project that nobody has gone through yet: what comes next there
+/// is made before what is nearer to where the playhead was.
+#[test]
+fn what_is_about_to_play_is_made_before_the_rest() {
+    let mut slow = Slow::new();
+    let dir = common::scratch("slow-soon");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let [grey, _] = files(&dir);
+    let clips: Vec<PathBuf> = vec![grey; 10];
+    app.run(Command::NewProject { name: "Slow".into(), width: 640, height: 360, rate: rate() }).unwrap();
+    app.run(Command::Import(clips[..1].to_vec())).unwrap();
+    common::wait_probes(&mut app);
+    let id = common::media_id(&app, &clips[0]);
+    app.run(Command::OpenSource(id)).unwrap();
+    clips.iter().for_each(|_| app.run(Command::Place(PlaceMode::Append)).unwrap());
+    app.source.close();
+    // Each clip has a mode of its own.
+    let mut p = (**app.doc.project()).clone();
+    let modes = ["multiply", "screen", "overlay", "add", "darken", "lighten", "softLight", "hardLight", "difference"];
+    for i in 0..p.clips.len() {
+        let c = p.clips[i].clone();
+        let n = (c.start.as_secs_f64() / 4.0).round() as usize;
+        if c.kind == ClipKind::Video && n > 0 {
+            p.clips.make_mut(i).effects =
+                Some(serde_json::from_value(serde_json::json!({"blend": modes[n - 1]})).unwrap());
+        }
+    }
+    let path = dir.join("modes.splice");
+    std::fs::write(&path, serde_json::to_string(&p).unwrap()).unwrap();
+    app.run(Command::Open(path)).unwrap();
+    common::wait_probes(&mut app);
+    app.run(Command::Seek(Time::ZERO)).unwrap();
+    let mut h = harness(app, Some(rs), [1366.0, 768.0]);
+    slow.by(h.state(), 600);
+    step_until(&mut h, "the first picture", shown_at);
+    // 2.4 s before the last cut.
+    h.state_mut().run(Command::Seek(rate().frames(9 * 96 - 58))).unwrap();
+    step_until(&mut h, "the picture there", shown_at);
+    h.state_mut().play_program(1.0);
+    while h.state().doc.editor.time < rate().frames(9 * 96 + 30) {
+        h.step();
+        assert!(h.query_by_label(PREPARING).is_none(), "it waits at {:?}", h.state().doc.editor.time);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(h.state().gpu.as_ref().unwrap().gpu.pipelines().1 > 0, "all was made before: this shows nothing");
+    h.state_mut().stop_program();
+}
+
+/// Hidden while it plays: the open picture stays until the hidden one can be drawn, and that is
+/// said from the first moment. What passes meanwhile is counted.
+#[test]
+fn what_was_hidden_just_now_and_is_still_on_screen_is_said_at_once() {
+    let mut slow = Slow::new();
+    let dir = common::scratch("slow-hidden");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let squares = cut(&mut app, &files(&dir));
+    let mut h = harness(app, Some(rs), [1366.0, 768.0]);
+    h.state_mut().run(Command::Seek(rate().frames(100))).unwrap();
+    rest(&mut h);
+    assert_eq!(seen(h.state()), Seen::Open);
+    h.state_mut().play_program(1.0);
+    step_until(&mut h, "it plays", |a| a.program.renderer.shown().is_some_and(|s| s.0 > rate().frames(104)));
+    slow.by(h.state(), 1500);
+    let before = h.state().program.renderer.counted();
+    hide(h.state_mut(), &squares);
+    let asked = Instant::now();
+    let (mut said, mut worst, mut shot, mut most) = (None, Duration::ZERO, false, 0);
+    // (Nothing on screen but the old picture: as long as no new one was counted as shown.)
+    while seen(h.state()) == Seen::Open {
+        assert!(asked.elapsed() < Duration::from_secs(20), "it is never hidden");
+        step(&mut h, &mut worst);
+        let row = h.query_by_label(NOT_HIDDEN).map(|n| n.rect());
+        if let Some(row) = row {
+            said.get_or_insert(asked.elapsed());
+            most = most.max(h.state().program.renderer.counted().1);
+            let room = h.state().program_rect.expect("a program monitor");
+            assert!(row.max.x <= room.max.x && row.width() > 150.0, "cut off: {row:?} in {room:?}");
+            if !shot && asked.elapsed() > Duration::from_millis(900) {
+                shoot(&mut h, "slow-03-not-hidden");
+                shot = true;
+            }
+        } else if said.is_some() && seen(h.state()) == Seen::Open {
+            panic!("it is no longer said, and still open");
+        }
+        assert!(h.query_by_label(PREPARING).is_none());
+    }
+    println!(
+        "said after {said:?}, there after {:?}; {before:?} counted before, {most} dropped meanwhile",
+        asked.elapsed()
+    );
+    assert!(said.expect("it is said") < Duration::from_millis(400), "said after {said:?}");
+    assert!(worst < STILL, "the interface stood still for {worst:?}");
+    assert!(most > before.1 + 15, "{most} counted while they passed, {} before", before.1);
+    assert_eq!(seen(h.state()), Seen::Hidden);
+    h.state_mut().stop_program();
+
+    // At rest the same; hidden otherwise is hidden just now, too, a grade is not.
+    let mut again = |h: &mut App<'_>, edit: &dyn Fn(&mut SpliceApp)| {
+        rest(h);
+        slow.by(h.state(), 900);
+        edit(h.state_mut());
+        h.step();
+        let (mut hidden, mut preparing) = (false, false);
+        while !shown_at(h.state()) {
+            h.step();
+            hidden |= h.query_by_label(NOT_HIDDEN).is_some();
+            preparing |= h.query_by_label(PREPARING).is_some();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        h.step();
+        assert!(h.query_by_label(NOT_HIDDEN).is_none() && h.query_by_label(PREPARING).is_none());
+        (hidden, preparing)
+    };
+    let colour = |app: &SpliceApp| app.doc.project().clip(&squares).unwrap().color.clone().unwrap();
+    let grade = |app: &mut SpliceApp| {
+        let c = splice_model::schema::ClipColor { exposure: Some(-0.5), ..colour(app) };
+        app.run(Command::SetColour(squares.clone(), Some(Box::new(c)))).unwrap();
+    };
+    assert_eq!(again(&mut h, &grade), (false, true));
+    let softer = |app: &mut SpliceApp| {
+        let mut c = colour(app);
+        c.secondaries.as_mut().unwrap()[0].correction.as_mut().unwrap().blur = Some(5.0);
+        app.run(Command::SetColour(squares.clone(), Some(Box::new(c)))).unwrap();
+    };
+    assert_eq!(again(&mut h, &softer), (true, false));
+}
+
+/// The colour page's picture without the grade is not shown unfinished either, and is no error.
+#[test]
+fn the_picture_before_the_grade_waits_with_the_one_after() {
+    let mut slow = Slow::new();
+    let dir = common::scratch("slow-before");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let squares = cut(&mut app, &files(&dir));
+    hide(&mut app, &squares);
+    app.run(Command::Seek(rate().frames(120))).unwrap();
+    app.run(Command::Select(vec![squares], SelectMode::Replace)).unwrap();
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    rest(&mut h);
+    slow.by(h.state(), 700);
+    h.state_mut().colour.split = Some(0.5);
+    // (Hidden: its passes are made again. The picture without is a plain layer.)
+    let mut late = false;
+    let started = Instant::now();
+    loop {
+        h.step();
+        let (_, error) = h.state().program.renderer.grid();
+        assert!(error.is_none(), "{error:?}");
+        let there = shown_at(h.state()) && h.state().program.renderer.extra_ready();
+        late |= !there;
+        if there {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(30), "it never comes");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(late, "nothing was slow");
+    let gpu = h.state().gpu.clone().unwrap();
+    let (_, _, px) = h.state().program.extra_view.read_display(&gpu).expect("a second picture");
+    assert!(px.iter().any(|v| *v > 200), "it is black");
+}
+
+/// Proxies are other files: what they take is made when they are switched on.
+#[test]
+fn proxies_switched_on_are_gone_through_anew() {
+    let _slow = Slow::new();
+    let dir = common::scratch("slow-proxies");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let squares = cut(&mut app, &files(&dir));
+    hide(&mut app, &squares);
+    let ids = app.doc.project().media.iter().map(|m| m.id.clone()).collect();
+    app.run(Command::Proxies(Do::Make(ids))).unwrap();
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    step_until(&mut h, "the proxies", |a| {
+        let jobs = a.proxies.jobs();
+        !jobs.is_empty() && jobs.iter().all(|j| j.state == State::Done)
+    });
+    rest(&mut h);
+    let gpu = h.state().gpu.as_ref().unwrap().gpu.clone();
+    let before = gpu.pipelines().0;
+    h.state_mut().run(Command::Proxies(Do::Show(true))).unwrap();
+    step_until(&mut h, "the proxies' programs", |_| gpu.pipelines().0 > before);
+    rest(&mut h);
+    let made = gpu.pipelines().0;
+    h.state_mut().run(Command::Seek(rate().frames(120))).unwrap();
+    step_until(&mut h, "the other clip", shown_at);
+    assert_eq!(seen(h.state()), Seen::Hidden);
+    assert_eq!(gpu.pipelines().0, made, "its proxy's were not made ahead");
+}
+
+/// Nothing is said in a new project of a picture that the old one was waiting for.
+#[test]
+fn a_new_project_does_not_wait_for_the_old_ones_picture() {
+    let mut slow = Slow::new();
+    let dir = common::scratch("slow-new");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let squares = cut(&mut app, &files(&dir));
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    rest(&mut h);
+    slow.by(h.state(), 2000);
+    hide(h.state_mut(), &squares);
+    h.state_mut().run(Command::Seek(rate().frames(120))).unwrap();
+    step_until(&mut h, "a word about it", |a| a.program.renderer.preparing().is_some());
+    h.state_mut().dialog = None;
+    let again = Command::NewProject { name: "Empty".into(), width: 640, height: 360, rate: rate() };
+    h.state_mut().run(again).unwrap();
+    assert_eq!(h.state().program.renderer.preparing(), None);
+    for _ in 0..20 {
+        h.step();
+        assert!(h.query_by_label(PREPARING).is_none());
+    }
 }
