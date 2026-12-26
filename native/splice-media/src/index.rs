@@ -432,9 +432,9 @@ impl FrameIndex {
         let mut unique: Vec<i64> = shown.iter().map(|e| e.pts).collect();
         unique.sort_unstable();
         unique.dedup();
-        // One whose time is a little off another's, with its own place empty beside them: which of the
-        // two comes first is not what the times say.
-        let near = |w: &[i64]| w[2] - w[1] < period / 4 && w[1] - w[0] > period * 3 / 2;
+        // One whose time is a tick off another's (of 90,000), with its own place empty beside them: which
+        // of the two comes first is not what the times say. (Further off it is a camera's own time.)
+        let near = |w: &[i64]| w[2] - w[1] < 3 && w[1] - w[0] > period * 3 / 2;
         let moved = unique.windows(3).any(|w| near(w) || near(&[-w[2], -w[1], -w[0]]));
         if ffi::input_is_stream_format(&input)
             && !intra_only

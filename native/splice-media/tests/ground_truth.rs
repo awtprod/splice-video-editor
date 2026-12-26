@@ -297,6 +297,12 @@ fn mxf_cut_short() {
             let cut = dir.join("cut.mxf");
             std::fs::write(&cut, &bytes[..bytes.len() * share / 10]).unwrap();
             check_but(&format!("{name} in MXF, {share} tenths of it"), &cut, 1);
+            // (To the place, not up to it from the beginning.)
+            let mut dec = VideoDecoder::open(&cut, &VideoOptions { threads: Some(2), ..Default::default() }).unwrap();
+            let far = dec.info().frame_count as u64 - 3;
+            dec.seek_frame(far).unwrap();
+            let decoded = dec.last_seek.frames_decoded;
+            assert!(decoded <= 36, "{name}, {share} tenths: {decoded} pictures decoded to reach {far}");
         }
     }
     std::fs::remove_dir_all(&dir).unwrap();
@@ -358,6 +364,11 @@ fn transport_stream_with_times_missing_or_a_tick_back() {
         check(&format!("{name}, the first six without a time"), &odd);
         retime(&plain, &odd, |k, t| Some(if k == 40 { t - 3601 } else { t }));
         check(&format!("{name}, one a tick before the one before it"), &odd);
+        // (Its times say the order: the file is not decoded from end to end to learn it.)
+        retime(&plain, &odd, |k, t| Some(if k == 40 { t + 3300 } else { t }));
+        check(&format!("{name}, one late"), &odd);
+        let late = VideoDecoder::open(&odd, &VideoOptions::default()).unwrap();
+        assert_eq!(late.index().source, splice_media::IndexSource::PacketScan, "{name}, one late");
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
