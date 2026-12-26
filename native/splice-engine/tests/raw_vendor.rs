@@ -124,6 +124,58 @@ fn body(d: &Path) {
         report.notices
     );
 
+    // The log picture as REDline gives it, unless it is to be turned into the sequence's colours.
+    let shown = |e: &mut Engine, more: Value| {
+        let mut s = json!({"decodeUsing": "clip", "iso": 1600, "exposure": -1.0});
+        s.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        red(e, &gpu, &project(&r3d, "r3d", s), 10, Strictness::Export)
+    };
+    let turn = splice_model::camera_raw::TRANSFORM;
+    let grey = 10.0 * 2048.0 / 65535.0;
+    assert!((shown(&mut e, json!({})) - grey).abs() < 1.0 / 1024.0);
+    let filmed = [f64::from(grey), 16384.0 / 65535.0, 8192.0 / 65535.0]
+        .map(|v| splice_media::camera::CameraCurve::Log3G10.decode(v));
+    let to = splice_media::Primaries::RedWideGamut.conversion_to(splice_media::Primaries::Bt709)[0];
+    let light: f64 = to.iter().zip(filmed).map(|(m, v)| m * v).sum();
+    let turned = shown(&mut e, json!({turn: true}));
+    assert!((f64::from(turned) - splice_raw::color::transfer_encode(light, "rec709")).abs() < 0.02, "{turned} {light}");
+    // A pair REDline cannot make is not there to be turned.
+    let other = json!({turn: true, "colorSpace": "arri_wide_gamut_4", "gamma": "arri_logc4"});
+    assert!((shown(&mut e, other) - grey).abs() < 1.0 / 1024.0);
+    mock::calls(&redline);
+
+    // A setting dragged at rest: only the frame on the monitor is made again.
+    let frames = |e: &mut Engine, iso: u32, frame: i64| {
+        red(e, &gpu, &project(&r3d, "r3d", json!({"decodeUsing": "clip", "iso": iso})), frame, Strictness::Monitor);
+        mock::calls(&redline).iter().map(|a| arg(a, "--frameCount").to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(frames(&mut e, 400, 3), ["12"]);
+    assert_eq!(frames(&mut e, 500, 3), ["1"]);
+    assert_eq!(frames(&mut e, 500, 4), ["12"], "it goes on");
+
+    // One whose settings nobody wants any more is ended.
+    let crm = d.join("A000.crm");
+    std::fs::write(&crm, [1u8; 64]).unwrap();
+    let p = project(&crm, "canon_crm", json!({"decodeUsing": "clip", "iso": 900}));
+    let flag = Arc::new(AtomicBool::new(false));
+    let folder = slow.parent().unwrap().to_path_buf();
+    let mut monitor = Engine::new(&gpu, EngineOptions::default());
+    monitor.set_outdated(flag.clone());
+    let watcher = std::thread::spawn(move || {
+        let ids = mock::wait_for_pids(&folder, Duration::from_secs(30));
+        let watches: Vec<mock::Watch> = ids.into_iter().map(mock::watch).collect();
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::fs::remove_file(folder.join("pids"));
+        watches
+    });
+    let started = Instant::now();
+    let r = monitor.render_frame(&gpu, &p, 0, 64, 48, Strictness::Monitor).map(|_| ());
+    assert!(matches!(r, Err(splice_engine::EngineError::Cancelled)), "{r:?}");
+    assert!(started.elapsed() < Duration::from_secs(20));
+    for w in watcher.join().unwrap() {
+        assert!(w.exits_within(Duration::from_secs(2)), "process {} outlived its settings", w.pid());
+    }
+
     // Cancelling an export stops a decoder that is still running, and the child it started.
     let crm = d.join("A001.crm");
     std::fs::write(&crm, [1u8; 64]).unwrap();

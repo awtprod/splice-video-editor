@@ -1,0 +1,190 @@
+//! What a camera RAW clip is developed into, and how that is read: turned into the sequence's
+//! colours every pair of colour space and curve gives the same picture, once, on the monitor and in
+//! the export; switched off it is the decoder's own; what the reference shows stays as it is.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+use splice_engine::plan::Strictness;
+use splice_engine::{Engine, EngineOptions};
+use splice_model::Project;
+use splice_model::camera_raw::TRANSFORM;
+use splice_raw::fixtures::{DngSpec, write_sequence};
+use splice_render::Gpu;
+
+fn dir(name: &str) -> PathBuf {
+    let base = std::env::var_os("SPLICE_TEST_TMP").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let d = base.join(format!("engine-raw-colour-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn project(first: &Path, media: Value, settings: Value) -> Project {
+    let mut m = json!({"id": "r", "name": "A001_000001.dng", "src": first.to_string_lossy(), "type": "video",
+        "duration": 0.5, "raw": true, "rawFormat": "cinemadng", "fps": 24});
+    m.as_object_mut().unwrap().extend(media.as_object().unwrap().clone());
+    let v = json!({"name": "raw", "width": 96, "height": 64, "fps": 24, "media": [m],
+        "clips": [{"id": "c", "mediaId": "r", "type": "video", "track": 1, "start": 0, "duration": 0.5, "in": 0,
+                   "rawSettings": settings}]});
+    splice_model::migrate::open_any(&v.to_string()).expect("project opens").project
+}
+
+/// The six patches' R'G'B'.
+fn patches(e: &mut Engine, gpu: &Gpu, p: &Project, strict: Strictness) -> Vec<[f32; 3]> {
+    let (tex, _, _) = e.render_frame(gpu, p, 0, 96, 64, strict).expect("render");
+    let (w, _, px) = splice_render::read_texture(gpu, &tex).expect("read back");
+    [(16, 16), (48, 16), (80, 16), (16, 48), (48, 48), (80, 48)]
+        .map(|(x, y): (u32, u32)| {
+            let i = ((y * w + x) * 4) as usize;
+            [px[i], px[i + 1], px[i + 2]]
+        })
+        .to_vec()
+}
+
+/// The largest difference, in 8-bit codes.
+fn apart(a: &[[f32; 3]], b: &[[f32; 3]]) -> f32 {
+    a.iter().flatten().zip(b.iter().flatten()).map(|(a, b)| (a - b).abs() * 255.0).fold(0.0, f32::max)
+}
+
+const SPACES: [&str; 4] = ["rec709", "rec2020", "bmd_wide_gamut_gen5", "arri_wide_gamut_3"];
+const GAMMAS: [&str; 7] = ["rec709", "linear", "cinemadng_log", "bmd_film_gen5", "log3g10", "arri_logc3", "arri_logc4"];
+
+fn look(space: &str, gamma: &str, turned: Value) -> Value {
+    let mut s = json!({"colorSpace": space, "gamma": gamma});
+    if !turned.is_null() {
+        s[TRANSFORM] = turned;
+    }
+    s
+}
+
+/// What the reference's developer makes of the frame, as numbers.
+fn developed(file: &Path, settings: &Value) -> Vec<[f32; 3]> {
+    use splice_raw::develop::{Develop, Plane, Sensor};
+    let (bytes, meta) = splice_raw::dng::read(file).unwrap();
+    let data = splice_raw::dng::bayer_plane(&bytes, &meta).unwrap();
+    let plane = Plane { width: meta.width, height: meta.height, data };
+    let input = serde_json::from_value(settings.clone()).unwrap();
+    let s = splice_raw::RawSettings::normalize(Some(&input), splice_raw::RawFormat::Cinemadng, None).unwrap();
+    let d = Develop::new(&Sensor::from(&meta), &s, 1, "f").unwrap();
+    let px = d.develop_cpu(&plane).unwrap();
+    [(16, 16), (48, 16), (80, 16), (16, 48), (48, 48), (80, 48)]
+        .map(|(x, y): (u32, u32)| [0, 1, 2].map(|c| f32::from(px[((y * d.out_width + x) * 3) as usize + c]) / 65535.0))
+        .to_vec()
+}
+
+#[test]
+fn turned_every_pair_is_the_same_picture_and_as_it_is_the_references() {
+    let Some(gpu) = common::gpu() else { return };
+    let d = dir("pairs");
+    let file = write_sequence(&d, "A001_", 1, &DngSpec::default()).unwrap().remove(0);
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let plain = patches(&mut e, &gpu, &project(&file, json!({}), json!({})), Strictness::Export);
+    let mut logs = None;
+    for (space, gamma) in SPACES.iter().flat_map(|s| GAMMAS.map(|g| (*s, g))) {
+        let turned = project(&file, json!({}), look(space, gamma, true.into()));
+        let export = patches(&mut e, &gpu, &turned, Strictness::Export);
+        let monitor = patches(&mut e, &gpu, &turned, Strictness::Monitor);
+        assert!(apart(&export, &monitor) < 0.5, "{space} {gamma}: {export:?} {monitor:?}");
+        // (A camera's log has its highlights rolled off, as with an input colour: below them it is the
+        // finished picture, and in them every log gives the same.)
+        if matches!(gamma, "rec709" | "linear" | "cinemadng_log") {
+            assert!(apart(&export, &plain) < 1.0, "{space} {gamma}: {export:?} {plain:?}");
+        } else {
+            let greys = |p: &[[f32; 3]]| vec![p[0], p[5]];
+            assert!(apart(&greys(&export), &greys(&plain)) < 1.0, "{space} {gamma}: {export:?} {plain:?}");
+            assert!(apart(&export[..4], &plain[..4]) < 9.0, "{space} {gamma}: {export:?} {plain:?}");
+            let log = logs.get_or_insert_with(|| export.clone());
+            assert!(apart(&export, log) < 1.5, "{space} {gamma}: {export:?} {log:?}");
+        }
+        // Nobody chose it (a project of the reference), or switched off: the developer's own numbers.
+        for off in [Value::Null, false.into()] {
+            let s = look(space, gamma, off);
+            let as_is = patches(&mut e, &gpu, &project(&file, json!({}), s.clone()), Strictness::Export);
+            assert!(apart(&as_is, &developed(&file, &s)) < 0.4, "{s}: {as_is:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn what_the_file_says_a_lut_and_an_hdr_programme() {
+    let Some(gpu) = common::gpu() else { return };
+    let d = dir("where");
+    let file = write_sequence(&d, "A001_", 1, &DngSpec::default()).unwrap().remove(0);
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let film = |on: Value| look("bmd_wide_gamut_gen5", "bmd_film_gen5", on);
+    let mut draw = |media: Value, s: Value| patches(&mut e, &gpu, &project(&file, media, s), Strictness::Export);
+    let turned = draw(json!({}), film(true.into()));
+    let as_is = draw(json!({}), film(Value::Null));
+    assert!(apart(&turned, &as_is) > 20.0);
+    // The file's word counts for a clip that says nothing, the clip's before the file's.
+    let says = json!({"rawDefaults": {TRANSFORM: true}});
+    assert_eq!(draw(says.clone(), film(Value::Null)), turned);
+    assert_eq!(draw(says, film(false.into())), as_is);
+    // A technical LUT gets the log picture and does the turning: never both.
+    let lut = json!({"inputLut": {"size": 2, "data": [0,0,0, 1,0,0, 0,1,0, 1,1,0, 0,0,1, 1,0,1, 0,1,1, 1,1,1]}});
+    assert!(apart(&draw(lut.clone(), film(true.into())), &as_is) < 0.5);
+    assert!(apart(&draw(lut, film(Value::Null)), &as_is) < 0.5);
+
+    // In an HDR master it is the same light as the finished picture, but for the highlights.
+    e.set_program(Some(splice_engine::colour::Program { signal: splice_render::SignalCurve::Pq })).unwrap();
+    let mut draw = |s: Value| patches(&mut e, &gpu, &project(&file, json!({}), s), Strictness::Export);
+    let (plain, turned, as_is) = (draw(json!({})), draw(film(true.into())), draw(film(Value::Null)));
+    println!("{plain:?} {turned:?}");
+    let dark = |p: &[[f32; 3]]| vec![p[0], p[5]];
+    assert!(apart(&dark(&plain), &dark(&turned)) < 4.0, "{plain:?} {turned:?}");
+    assert!(apart(&dark(&plain), &dark(&as_is)) > 10.0, "{as_is:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The nest kept from before is not shown when only the reading changed.
+#[test]
+fn a_nest_follows_the_switch() {
+    let Some(gpu) = common::gpu() else { return };
+    let d = dir("nest");
+    let file = write_sequence(&d, "A001_", 1, &DngSpec::default()).unwrap().remove(0);
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let nested = |on: bool| {
+        let child = serde_json::to_value(splice_model::migrate::export_reference(&project(
+            &file,
+            json!({}),
+            look("bmd_wide_gamut_gen5", "bmd_film_gen5", on.into()),
+        )))
+        .unwrap();
+        let v = json!({"name": "parent", "width": 96, "height": 64, "fps": 24,
+            "media": [{"id": "n", "name": "child", "src": "", "type": "video", "duration": 0.5, "nestedSequence": "child",
+                       "nestedProject": child}],
+            "clips": [{"id": "outer", "mediaId": "n", "type": "video", "track": 1, "start": 0, "duration": 0.5, "in": 0}]});
+        splice_model::migrate::open_any(&v.to_string()).unwrap().project
+    };
+    let on = patches(&mut e, &gpu, &nested(true), Strictness::Export);
+    let off = patches(&mut e, &gpu, &nested(false), Strictness::Export);
+    assert!(apart(&on, &off) > 20.0, "{on:?} {off:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The picker's white balance, put into the settings, makes the place grey.
+#[test]
+fn a_picked_neutral_is_grey() {
+    let Some(gpu) = common::gpu() else { return };
+    let d = dir("neutral");
+    let file = write_sequence(&d, "A001_", 1, &DngSpec::default()).unwrap().remove(0);
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let p = project(&file, json!({}), json!({}));
+    let m = p.media.iter().next().unwrap();
+    // (The grey patch as the camera's own look has it is grey; seen in a warmer light it is not.)
+    let (k, t) = splice_engine::camera_raw::neutral(m, &file, 0, (16.0 / 96.0, 16.0 / 64.0)).unwrap();
+    let grey = |p: [f32; 3]| (p[0] - p[1]).abs().max((p[2] - p[1]).abs()) * 255.0;
+    let mut draw = |k: f64, t: f64| {
+        let s = json!({"decodeUsing": "clip", "kelvin": k, "tint": t});
+        patches(&mut e, &gpu, &project(&file, json!({}), s), Strictness::Export)[0]
+    };
+    assert!(grey(draw(k, t)) < 1.5, "{k} {t}");
+    assert!(grey(draw(k + 2500.0, t)) > 8.0);
+    let why = splice_engine::camera_raw::neutral(m, &file, 0, (48.0 / 96.0, 16.0 / 64.0));
+    println!("red patch: {why:?}");
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -309,15 +309,19 @@ impl Engine {
                 Arc::new(like)
             }
         };
-        // (A developed picture has its colour already.)
+        // (A developed picture has the colour its settings give it.)
         if let Some(format) = self.raw.format(m, &path) {
             let clip = seq.clip(&l.clip).map(|c| c.as_ref());
-            if shape.by_clip
-                && let Ok(settings) = crate::raw::settings_for(clip, m, format)
-            {
-                let size = super::bridge_size(shape.size, super::bridge_scale(&settings, self.reduce));
-                let color = super::bridge_reading(&settings, &[], l);
-                let shape = Shape { color, size, full: size, ..(*shape).clone() };
+            if let Ok(settings) = crate::raw::settings_for(clip, m, format) {
+                let turned = crate::camera_raw::turned(clip, m, shape.by_clip, &settings);
+                let shape = if shape.by_clip {
+                    let size = super::bridge_size(shape.size, super::bridge_scale(&settings, self.reduce));
+                    let color = super::bridge_reading(&settings, turned, &[], l);
+                    Shape { color, size, full: size, ..(*shape).clone() }
+                } else {
+                    let color = crate::camera_raw::read_as(format, &settings, turned, &[], super::has_input_lut(l));
+                    Shape { color, ..(*shape).clone() }
+                };
                 return Ok(Some(Picture::developed(shape.stand_in(self, gpu, 0)?)));
             }
             return Ok(Some(Picture::developed(shape.stand_in(self, gpu, 0)?)));

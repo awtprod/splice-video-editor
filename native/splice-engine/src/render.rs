@@ -55,6 +55,9 @@ pub struct FrameReport {
     /// before again ([`crate::PlaybackSession::hold_late`]).
     pub repeated: bool,
     pub notices: Vec<Notice>,
+    /// The RAW settings a clip's decoder did not take, by the project's names of them.
+    #[serde(skip)]
+    pub raw_refused: Vec<(splice_model::ClipId, Vec<&'static str>)>,
     pub timings: FrameTimings,
 }
 
@@ -463,15 +466,28 @@ fn bridge_size((w, h): (u32, u32), scale: u32) -> (u32, u32) {
 
 /// How a layer's picture from the installed library is read: as the input colour chosen for it, or
 /// as what its settings (but for those the library `refused`) make of it.
-fn bridge_reading(settings: &splice_raw::RawSettings, refused: &[&str], layer: &LayerPlan) -> ColorInfo {
-    let lut = layer.colour.as_ref().is_some_and(|c| c.input.is_some());
+fn bridge_reading(settings: &splice_raw::RawSettings, turned: bool, refused: &[&str], layer: &LayerPlan) -> ColorInfo {
     match &layer.input {
         Some(i) => {
             let plain = splice_render::debayer::developed_color();
             plain.with_override(&input_reading(i, &plain, &plain))
         }
-        None => crate::raw::bridge_color(settings, refused, lut),
+        None => {
+            crate::camera_raw::read_as(splice_raw::RawFormat::Braw, settings, turned, refused, has_input_lut(layer))
+        }
     }
+}
+
+fn has_input_lut(layer: &LayerPlan) -> bool {
+    layer.colour.as_ref().is_some_and(|c| c.input.is_some())
+}
+
+/// A developed picture on the graphics processor, read as `read` says (as Rec. 709 otherwise).
+fn read_frame(mut g: GpuFrame, read: Option<&ColorOverride>) -> Arc<GpuFrame> {
+    if let Some(r) = read {
+        g.color = g.color.with_override(r);
+    }
+    Arc::new(g)
 }
 
 impl Engine {
@@ -732,6 +748,13 @@ impl Engine {
     /// at once while they are made elsewhere, and [`Engine::can_go_on`] says when to draw it again.
     pub fn set_waits(&mut self, waits: bool) {
         self.compositor.set_waits(waits);
+    }
+
+    /// For a monitor: a flag that says, while a maker's RAW program is at work on a frame, that its
+    /// settings are not those wanted any more. The program is ended and the frame is
+    /// [`EngineError::Cancelled`].
+    pub fn set_outdated(&mut self, flag: Arc<std::sync::atomic::AtomicBool>) {
+        self.raw.outdated = Some(flag);
     }
 
     /// Whether what the last frame lacked ([`EngineError::Preparing`]) is made.
@@ -2003,13 +2026,20 @@ impl Engine {
         if matches!(self.raw.source(path).map(|s| &s.kind), Some(Kind::Bridge(_))) {
             return self.bridge_picture(gpu, m, layer, clip, path, &settings, n, strict, report);
         }
+        // What the picture is, by what it is developed into.
+        let turned = crate::camera_raw::turned(clip, m, false, &settings);
+        let pair = tool.map(|t| splice_raw::vendor::unapplied(t, &settings, &["colorSpace", "gamma"]));
+        let (pair, lut) = (pair.unwrap_or_default(), has_input_lut(layer));
+        let read = crate::camera_raw::reading(format, &settings, turned, &pair, lut);
+        let known = |id| read.map_or(id, |r| SourceId::with_color(id, &r));
         if let Some(tool) = tool {
             let ignored = splice_raw::vendor::unapplied(tool, &settings, &raw::present_keys(clip));
+            report.raw_refused.push((layer.clip.clone(), ignored.clone()));
             if settings.decode_using_clip && !ignored.is_empty() {
                 self.raw_unapplied(m, layer, clip, tool.name(), &ignored, report);
             }
             let quality = if export { splice_raw::settings::Debayer::Full } else { settings.debayer };
-            let id = raw::source_id(identity ^ 0x7e4d, &settings, quality.scale());
+            let id = known(raw::source_id(identity ^ 0x7e4d, &settings, quality.scale()));
             if still {
                 n = 0;
             }
@@ -2020,14 +2050,14 @@ impl Engine {
             let frame = self.raw.vendor_frame(path, &settings, quality, n, if export { 24 } else { 12 })?;
             report.timings.decode_ms += t0.elapsed().as_secs_f64() * 1e3;
             let t2 = Instant::now();
-            let g = Arc::new(self.uploader.upload(gpu, &frame)?);
+            let g = read_frame(self.uploader.upload(gpu, &frame)?, read.as_ref());
             report.timings.upload_ms += t2.elapsed().as_secs_f64() * 1e3;
             self.gpu_frames.put((id, n), g.clone());
             return Ok(RawPicture::Drawn(Some(Picture::developed(g))));
         }
         let step = if export { 1 } else { settings.debayer.scale().max(1 << self.reduce) };
         if format == splice_raw::RawFormat::ProresRaw {
-            let id = raw::source_id(identity ^ 0x9e0, &settings, step);
+            let id = known(raw::source_id(identity ^ 0x9e0, &settings, step));
             report.sources.push((layer.clip.to_string(), path.display().to_string(), n));
             if let Some(g) = self.gpu_frames.get((id, n)) {
                 return Ok(RawPicture::Drawn(Some(Picture::developed(g))));
@@ -2042,7 +2072,7 @@ impl Engine {
                 self.raw.debayer = Some(splice_render::Debayer::new(gpu)?);
             }
             let debayer = self.raw.debayer.as_mut().expect("made");
-            let g = Arc::new(debayer.develop(gpu, &plane, &develop, n)?);
+            let g = read_frame(debayer.develop(gpu, &plane, &develop, n)?, read.as_ref());
             report.timings.upload_ms += t2.elapsed().as_secs_f64() * 1e3;
             self.gpu_frames.put((id, n), g.clone());
             return Ok(RawPicture::Drawn(Some(Picture::developed(g))));
@@ -2053,7 +2083,7 @@ impl Engine {
         }
         let src = self.raw.source(path).ok_or_else(|| EngineError::Plan("RAW source closed".into()))?;
         let (identity, frames) = (src.identity, src.frames);
-        let id = raw::source_id(identity, &settings, step);
+        let id = known(raw::source_id(identity, &settings, step));
         report.sources.push((layer.clip.to_string(), path.display().to_string(), n));
         let ahead: Vec<u64> = (1..=RAW_AHEAD)
             .map(|k| n as i64 + k * self.raw_step)
@@ -2081,7 +2111,7 @@ impl Engine {
             self.raw.debayer = Some(splice_render::Debayer::new(gpu)?);
         }
         let debayer = self.raw.debayer.as_mut().expect("made");
-        let g = Arc::new(debayer.develop(gpu, &d.plane, &develop, n)?);
+        let g = read_frame(debayer.develop(gpu, &d.plane, &develop, n)?, read.as_ref());
         report.timings.upload_ms += t2.elapsed().as_secs_f64() * 1e3;
         self.gpu_frames.put((id, n), g.clone());
         Ok(RawPicture::Drawn(Some(Picture::developed(g))))
@@ -2161,7 +2191,8 @@ impl Engine {
         let source = raw::source_id(identity ^ 0xb4a3, settings, scale);
         // The picture's colour is known with the library's answer to the settings, which is the same
         // for all of a clip's frames.
-        let color_of = |refused: &[&str]| bridge_reading(settings, refused, layer);
+        let turned = crate::camera_raw::turned(clip, m, true, settings);
+        let color_of = |refused: &[&str]| bridge_reading(settings, turned, refused, layer);
         let key = |c: &ColorInfo| {
             let known = ColorOverride {
                 matrix: Some(c.matrix),
@@ -2172,7 +2203,8 @@ impl Engine {
             SourceId::with_color(source, &known)
         };
         report.sources.push((layer.clip.to_string(), path.display().to_string(), n));
-        let tell = |e: &mut Engine, refused: &[&str], report: &mut FrameReport| {
+        let tell = |e: &mut Engine, refused: &[&'static str], report: &mut FrameReport| {
+            report.raw_refused.push((layer.clip.clone(), refused.to_vec()));
             // (The colour space and gamma are the default's too, chosen or not.)
             let ignored: Vec<&str> = refused
                 .iter()
@@ -2244,7 +2276,9 @@ impl Engine {
                         (_, Strictness::Export) | (None, _) => 1,
                         (Some(s), _) => s.debayer.scale().max(1 << self.reduce),
                     };
-                    let key = settings.map_or(0, |s| s.key());
+                    let key = settings.map_or(0, |s| {
+                        s.key() ^ u64::from(crate::camera_raw::turned(clip, m, true, &s)).rotate_left(23)
+                    });
                     out.push(identity ^ key.rotate_left(17) ^ (step as u64).rotate_left(41));
                 }
                 Content::Nested { media, plan } => {

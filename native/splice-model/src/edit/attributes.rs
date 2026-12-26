@@ -30,6 +30,8 @@ pub struct Attributes {
     pub effects: bool,
     /// The grade and look.
     pub colour: bool,
+    /// Camera RAW settings (ISO, exposure, white balance, …), of a RAW clip on RAW clips.
+    pub raw: bool,
     /// Speed, reverse or speed ramp (the clip keeps its source In and Out, so its length changes).
     pub speed: bool,
     /// Volume, pan and sound effects.
@@ -42,7 +44,7 @@ impl Attributes {
         self == Attributes::default()
     }
     fn picture(self) -> bool {
-        self.title || self.motion || self.opacity || self.effects || self.colour
+        self.title || self.motion || self.opacity || self.effects || self.colour || self.raw
     }
     /// Whether the keyframes of property `name` are among these.
     fn has_key(self, name: &str) -> bool {
@@ -126,6 +128,13 @@ pub fn paste_attributes(p: &ValidProject, set: &ClipSet, to: &[ClipId], what: At
             }
             if what.colour {
                 c.color = f.color.clone();
+            }
+            if what.raw
+                && let Some(of) =
+                    crate::camera_raw::of_clip(f, |id| set.media.iter().find(|m| m.id == *id).map(|m| &**m))
+                && let Some(m) = crate::camera_raw::of_clip(t, |id| p.media_by_id(id).map(|m| &**m))
+            {
+                crate::camera_raw::paste(&mut c, m, f, of);
             }
             if what.effects {
                 let theirs = f.effects.clone().unwrap_or_default();
