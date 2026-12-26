@@ -46,6 +46,50 @@ fn tone_app(name: &str) -> (SpliceApp, NullControl) {
 struct Slow {
     inner: std::sync::Arc<dyn splice_audio::source::SourceProvider>,
     delay: Duration,
+    /// So often (a disk that has woken up is quick).
+    times: std::sync::Mutex<u32>,
+}
+
+/// A reader that takes `delay` to be moved.
+struct SlowSeek {
+    inner: Box<dyn splice_audio::source::SourceReader>,
+    delay: Duration,
+}
+
+impl splice_audio::source::SourceReader for SlowSeek {
+    fn channels(&self) -> usize {
+        self.inner.channels()
+    }
+    fn seek(&mut self, sample: i64) -> Result<(), splice_audio::Error> {
+        if sample != self.inner.position() {
+            std::thread::sleep(self.delay);
+        }
+        self.inner.seek(sample)
+    }
+    fn position(&self) -> i64 {
+        self.inner.position()
+    }
+    fn read(&mut self, out: &mut [f32]) -> Result<(), splice_audio::Error> {
+        self.inner.read(out)
+    }
+    fn layout(&self) -> splice_audio::layout::SourceLayout {
+        self.inner.layout()
+    }
+}
+
+/// Sources that take long to open once, and to be moved every time.
+struct SlowAlways(Slow, Duration);
+
+impl splice_audio::source::SourceProvider for SlowAlways {
+    fn open(
+        &self,
+        media: &splice_model::schema::Media,
+        stream: Option<usize>,
+        rate: u32,
+    ) -> Result<Option<Box<dyn splice_audio::source::SourceReader>>, splice_audio::Error> {
+        let inner = self.0.open(media, stream, rate)?;
+        Ok(inner.map(|inner| Box::new(SlowSeek { inner, delay: self.1 }) as _))
+    }
 }
 
 impl splice_audio::source::SourceProvider for Slow {
@@ -55,7 +99,15 @@ impl splice_audio::source::SourceProvider for Slow {
         stream: Option<usize>,
         rate: u32,
     ) -> Result<Option<Box<dyn splice_audio::source::SourceReader>>, splice_audio::Error> {
-        std::thread::sleep(self.delay);
+        let slow = {
+            let mut left = self.times.lock().unwrap();
+            let slow = *left > 0;
+            *left = left.saturating_sub(1);
+            slow
+        };
+        if slow {
+            std::thread::sleep(self.delay);
+        }
         self.inner.open(media, stream, rate)
     }
 }
@@ -130,7 +182,7 @@ fn while_the_sound_starts_slowly_the_picture_waits_for_it() {
     let base: splice_app::engine::SharedBase = Default::default();
     let resolve = splice_app::engine::resolver(base.clone());
     let media = std::sync::Arc::new(splice_audio::source::MediaProvider::new(move |m| resolve(m)));
-    let slow = std::sync::Arc::new(Slow { inner: media, delay: Duration::from_millis(700) });
+    let slow = std::sync::Arc::new(Slow { inner: media, delay: Duration::from_millis(700), times: u32::MAX.into() });
     app.program.audio = Box::new(MixAudio::with_provider(base, splice_app::sound::null_opener(48_000, 2), slow));
     app.play_program(1.0);
     let started = Instant::now();
@@ -249,4 +301,74 @@ fn dragging_a_fader_while_playing_never_leaves_the_device_without_sound() {
         Some(40.0),
         "the release is one edit"
     );
+}
+
+/// A source on a slow disk can take longer than anybody waits for a picture: it goes on by itself, is
+/// not held again, and the sound joins it where it is.
+#[test]
+fn a_picture_goes_on_when_its_sound_takes_long_and_is_joined_by_it() {
+    let (mut app, _control) = tone_app("snd-very-slow-start");
+    let base: splice_app::engine::SharedBase = Default::default();
+    let resolve = splice_app::engine::resolver(base.clone());
+    let media = std::sync::Arc::new(splice_audio::source::MediaProvider::new(move |m| resolve(m)));
+    let slow = std::sync::Arc::new(Slow { inner: media, delay: Duration::from_millis(4500), times: 1.into() });
+    app.program.audio = Box::new(MixAudio::with_provider(base, splice_app::sound::null_opener(48_000, 2), slow));
+    app.play_program(1.0);
+    let (started, mut last, mut held, mut longest) = (Instant::now(), 0.0, Instant::now(), 0.0f64);
+    let mut joined = None;
+    while started.elapsed() < Duration::from_millis(7000) {
+        app.tick_transport();
+        let shown = app.doc.editor.time.as_secs_f64();
+        assert!(shown >= last, "the picture went back from {last} to {shown}");
+        if shown > last {
+            let wait = held.elapsed().as_secs_f64();
+            // (The first wait, for sound that would come soon, is meant.)
+            if last > 0.0 {
+                longest = longest.max(wait);
+            } else {
+                assert!(wait < 3.4, "the picture was held for {wait} s");
+            }
+            (last, held) = (shown, Instant::now());
+        }
+        if app.program.audio.clock().is_some() && shown > 0.0 {
+            joined.get_or_insert(started.elapsed().as_secs_f64());
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    longest = longest.max(held.elapsed().as_secs_f64());
+    println!("held for {longest:.2} s at most, joined after {joined:?} s, now at {last:.2} s");
+    assert!(longest < 1.0, "held for {longest} s while playing");
+    assert!(joined.is_some_and(|t| (4.4..6.5).contains(&t)), "the sound joined it after {joined:?} s");
+    assert!((last - (started.elapsed().as_secs_f64() - 3.0)).abs() < 0.8, "it kept time from when it began: {last}");
+    let heard = app.program.audio.position().unwrap();
+    assert!((heard - last).abs() < 0.1, "together: heard {heard}, shown {last}");
+    assert!(!app.program.audio.status().contains("wall clock"), "{}", app.program.audio.status());
+}
+
+/// Where every start of the sound takes longer than the picture waits for it, the picture is not
+/// stopped every second for that.
+#[test]
+fn a_picture_whose_sound_is_always_late_is_seldom_held() {
+    let (mut app, _control) = tone_app("snd-always-late");
+    let base: splice_app::engine::SharedBase = Default::default();
+    let resolve = splice_app::engine::resolver(base.clone());
+    let media = std::sync::Arc::new(splice_audio::source::MediaProvider::new(move |m| resolve(m)));
+    let slow = Slow { inner: media, delay: Duration::from_millis(3200), times: 1.into() };
+    let slow = std::sync::Arc::new(SlowAlways(slow, Duration::from_millis(1100)));
+    app.program.audio = Box::new(MixAudio::with_provider(base, splice_app::sound::null_opener(48_000, 2), slow));
+    app.play_program(1.0);
+    let (started, mut last, mut held, mut holds) = (Instant::now(), 0.0, Instant::now(), Vec::new());
+    while started.elapsed() < Duration::from_millis(10500) {
+        app.tick_transport();
+        let shown = app.doc.editor.time.as_secs_f64();
+        if shown > last {
+            if last > 0.0 && held.elapsed() > Duration::from_millis(400) {
+                holds.push((started.elapsed().as_secs_f64(), held.elapsed().as_secs_f64()));
+            }
+            (last, held) = (shown, Instant::now());
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    println!("held at {holds:.2?}");
+    assert!((1..=4).contains(&holds.len()), "held at {holds:.2?}");
 }

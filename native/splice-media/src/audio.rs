@@ -134,6 +134,7 @@ impl AudioDecoder {
             )?;
             stream = choose(&input)?;
         }
+        crate::ffi::read_only(&mut input, stream);
         let st = input.stream(stream).ok_or(Error::NoAudio)?;
         let ff_tb = st.time_base();
         let time_base = Rational::from_ff(ff_tb).ok_or(Error::Unsupported("zero audio time base".into()))?;

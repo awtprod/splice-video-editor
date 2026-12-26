@@ -238,6 +238,8 @@ pub(crate) struct RawStreamProps {
     pub display_matrix: Option<[i32; 9]>,
     pub mastering: Option<crate::frame::MasteringDisplay>,
     pub content_light: Option<crate::frame::ContentLight>,
+    /// What the container takes off the picture (a MOV or MP4 file's clean aperture).
+    pub border: Option<crate::frame::Border>,
     /// `AVFieldOrder`: 0 unknown, 1 progressive, 2 TT, 3 BB, 4 TB, 5 BT.
     pub field_order: i32,
     pub sample_aspect_ratio: (i32, i32),
@@ -272,6 +274,7 @@ pub(crate) fn stream_props(input: &ff::format::context::Input, stream: usize) ->
             display_matrix: get(T::AV_PKT_DATA_DISPLAYMATRIX).and_then(|(d, n)| parse_display_matrix(d, n)),
             mastering: get(T::AV_PKT_DATA_MASTERING_DISPLAY_METADATA).and_then(|(d, n)| parse_mastering(d, n)),
             content_light: get(T::AV_PKT_DATA_CONTENT_LIGHT_LEVEL).and_then(|(d, n)| parse_content_light(d, n)),
+            border: get(T::AV_PKT_DATA_FRAME_CROPPING).and_then(|(d, n)| parse_border(d, n)),
             field_order: par.field_order as i32,
             sample_aspect_ratio: (sar.num, sar.den),
             color_space: par.color_space as i32,
@@ -281,6 +284,41 @@ pub(crate) fn stream_props(input: &ff::format::context::Input, stream: usize) ->
             video_delay: par.video_delay,
         }
     }
+}
+
+/// `AV_PKT_DATA_FRAME_CROPPING`: pixels off the top, bottom, left and right, 32-bit little-endian each.
+///
+/// # Safety
+/// `data` is null or points at `size` readable bytes.
+unsafe fn parse_border(data: *const u8, size: usize) -> Option<crate::frame::Border> {
+    if data.is_null() || size < 16 {
+        return None;
+    }
+    // SAFETY: checked above.
+    let b = unsafe { std::slice::from_raw_parts(data, 16) };
+    let at = |i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+    Some(crate::frame::Border { top: at(0), bottom: at(4), left: at(8), right: at(12) })
+        .filter(|b| *b != Default::default())
+}
+
+/// The same picture without its border: another reference to its buffers. `None` if FFmpeg refuses.
+pub(crate) fn without(frame: &ff::frame::Video, b: &crate::frame::Border) -> Option<ff::frame::Video> {
+    let mut out = ff::frame::Video::empty();
+    // SAFETY: both frames are valid AVFrames; av_frame_ref gives `out` references of its own to the
+    // buffers of a refcounted frame (or copies). av_frame_apply_cropping checks the border against
+    // the frame's size, and moves its data pointers within those buffers.
+    unsafe {
+        let to = out.as_mut_ptr();
+        if sys::av_frame_ref(to, frame.as_ptr()) < 0 {
+            return None;
+        }
+        ((*to).crop_top, (*to).crop_bottom) = (b.top as usize, b.bottom as usize);
+        ((*to).crop_left, (*to).crop_right) = (b.left as usize, b.right as usize);
+        if sys::av_frame_apply_cropping(to, sys::AV_FRAME_CROP_UNALIGNED as i32) < 0 {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 /// Rotation (counter-clockwise degrees) and horizontal flip of a display matrix.
@@ -891,6 +929,7 @@ pub(crate) struct IndexEntry {
     pub pos: i64,
     pub keyframe: bool,
     pub discard: bool,
+    pub size: i32,
 }
 
 /// The container's own index of a stream (MOV/MP4 sample tables; empty for formats without
@@ -915,11 +954,25 @@ pub(crate) fn stream_index_entries(input: &mut ff::format::context::Input, strea
             out.push(IndexEntry {
                 timestamp: e.timestamp,
                 pos: e.pos,
+                size: e.size(),
                 keyframe: flags & KEYFRAME != 0,
                 discard: flags & DISCARD != 0,
             });
         }
         out
+    }
+}
+
+/// Makes `input` pass over every stream but `keep`. A demuxer that knows where each packet is does
+/// not even read the others: beside the sound of a camera file lie gigabytes of its pictures.
+pub(crate) fn read_only(input: &mut ff::format::context::Input, keep: usize) {
+    // SAFETY: `input` owns an open AVFormatContext whose stream array holds `nb_streams` valid
+    // pointers; `discard` is a plain field callers may set at any time.
+    unsafe {
+        let ctx = input.as_mut_ptr();
+        for i in (0..(*ctx).nb_streams as usize).filter(|i| *i != keep) {
+            (**(*ctx).streams.add(i)).discard = sys::AVDiscard::AVDISCARD_ALL;
+        }
     }
 }
 

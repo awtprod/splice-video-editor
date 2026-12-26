@@ -169,9 +169,68 @@ pub(crate) fn read_tracks(path: &Path) -> Option<Vec<TrackEdits>> {
     Some(tracks)
 }
 
+/// How much later than it is decoded each picture of a track is shown (media timescale), in the
+/// order the file lists them; `None` where that cannot be read, or the track is no picture's.
+pub(crate) fn composition_offsets(path: &Path, track: usize) -> Option<Vec<i64>> {
+    let moov = top_box(path, b"moov", MAX_MOOV)?;
+    let trak = boxes(&moov)?.into_iter().filter(|(k, _)| k == b"trak").nth(track)?.1;
+    let mdia = child(trak, b"mdia")?;
+    if child(mdia, b"hdlr")?.get(8..12)? != b"vide" {
+        return None;
+    }
+    offsets(child(child(mdia, b"minf")?, b"stbl")?)
+}
+
+fn offsets(stbl: &[u8]) -> Option<Vec<i64>> {
+    let sizes = child(stbl, b"stsz")?;
+    let count = be32(sizes, 8)? as usize;
+    // (With one size for all there is no list to hold the count against.)
+    if be32(sizes, 4)? != 0 || count > sizes.len().saturating_sub(12) / 4 {
+        return None;
+    }
+    let Some(ctts) = child(stbl, b"ctts") else { return Some(vec![0; count]) };
+    let runs = be32(ctts, 4)? as usize;
+    if runs > ctts.len().saturating_sub(8) / 8 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..runs {
+        let (n, by) = (be32(ctts, 8 + i * 8)? as usize, be32(ctts, 12 + i * 8)? as i32);
+        if n > count - out.len() {
+            return None;
+        }
+        out.resize(out.len() + n, i64::from(by));
+    }
+    (out.len() == count).then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sample_table_that_lies_gives_no_offsets() {
+        let boxed = |kind: &[u8; 4], words: &[u32]| {
+            let mut v = (words.len() as u32 * 4 + 8).to_be_bytes().to_vec();
+            v.extend_from_slice(kind);
+            words.iter().for_each(|w| v.extend_from_slice(&w.to_be_bytes()));
+            v
+        };
+        let stbl = |sizes: &[u32], ctts: &[u32]| [boxed(b"stsz", sizes), boxed(b"ctts", ctts)].concat();
+        let five = [0, 0, 5, 9, 9, 9, 9, 9];
+        let below = (-2i32) as u32;
+        assert_eq!(offsets(&stbl(&five, &[0, 2, 2, 3, 3, below])), Some(vec![3, 3, -2, -2, -2]));
+        assert_eq!(offsets(&boxed(b"stsz", &five)), Some(vec![0; 5]));
+        for (sizes, ctts) in [
+            (&[0, 0, 6, 9, 9, 9, 9, 9][..], &[0, 1, 5, 0][..]), // more samples than sizes
+            (&[0, 9, u32::MAX][..], &[0, 1, 5, 0][..]),         // one size for all
+            (&five[..], &[0, 1, 4, 0][..]),                     // too few
+            (&five[..], &[0, 1, u32::MAX, 0][..]),              // too many
+            (&five[..], &[0, 9, 5, 0][..]),                     // more runs than there are
+        ] {
+            assert_eq!(offsets(&stbl(sizes, ctts)), None, "{sizes:?} {ctts:?}");
+        }
+    }
 
     #[test]
     fn hostile_boxes_are_refused() {

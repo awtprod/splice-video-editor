@@ -525,6 +525,9 @@ pub fn input_override(space: &str, full_range: bool, color: &ColorInfo) -> Optio
 /// * FFmpeg's own V-Log and V-Gamut codes (both).
 /// * ARRI's `com.arri.camera.ColorGammaSxS` = `LOG-C` (ARRI, "Metadata in ARRI camera files",
 ///   ICI16) at exposure index 800: LogC3 has another curve at every other index.
+/// * Blackmagic Design's cameras, in ProRes and in the proxies of their RAW clips: the gamma `filmlog`
+///   and the fifth generation of their colour science (each had a curve of its own). They tag the
+///   stream Rec. 709 all the same.
 pub(crate) fn from_tags(tag: &dyn Fn(&str) -> Option<String>, codes: (i32, i32)) -> Option<&'static str> {
     // AVCOL_PRI_V_GAMUT and AVCOL_TRC_V_LOG (libavutil/pixfmt.h, the extended codes).
     const V_GAMUT: i32 = 256;
@@ -533,6 +536,11 @@ pub(crate) fn from_tags(tag: &dyn Fn(&str) -> Option<String>, codes: (i32, i32))
         return Some("panasonic-vlog");
     }
     let is = |k: &str, v: &str| tag(k).is_some_and(|t| t.trim() == v);
+    if is("com.apple.proapps.customgamma", "com.blackmagic-design.camera.filmlog") {
+        let fifth =
+            tag("com.blackmagic-design.camera.colorScience").is_some_and(|t| t.trim().ends_with("Color Science Gen 5"));
+        return fifth.then_some("blackmagic-film5");
+    }
     // The ALEXA 35 records LogC4.
     let later = tag("com.arri.camera.CameraModel").is_some_and(|m| m.trim_end().ends_with("35"));
     (is("com.arri.camera.ColorGammaSxS", "LOG-C") && is("com.arri.camera.ExposureIndexAsa", "800") && !later)
@@ -582,6 +590,21 @@ mod tests {
         assert_eq!(from_tags(&tags("LOG-C", "1600", "ARRI ALEXA Mini"), (1, 1)), None);
         assert_eq!(from_tags(&tags("REC-709", "800", "ARRI ALEXA Mini"), (1, 1)), None);
         assert_eq!(from_tags(&tags("LOG-C", "800", "ARRI ALEXA 35"), (1, 1)), None);
+        let film = |gamma: &str, science: &str| {
+            let (gamma, science) = (format!("com.blackmagic-design.camera.{gamma}"), science.to_owned());
+            from_tags(
+                &move |k: &str| match k {
+                    "com.apple.proapps.customgamma" => Some(gamma.clone()),
+                    "com.blackmagic-design.camera.colorScience" => Some(science.clone()),
+                    _ => None,
+                },
+                (1, 1),
+            )
+        };
+        assert_eq!(film("filmlog", "Blackmagic Cinema Camera 6K, Color Science Gen 5"), Some("blackmagic-film5"));
+        assert_eq!(film("filmlog", "Blackmagic Pocket Cinema Camera 4K, Color Science Gen 4"), None);
+        assert_eq!(film("filmlog", ""), None);
+        assert_eq!(film("video", "Blackmagic Cinema Camera 6K, Color Science Gen 5"), None);
         let none = |_: &str| None;
         assert_eq!(from_tags(&none, (256, 256)), Some("panasonic-vlog"));
         assert_eq!(from_tags(&none, (9, 256)), None);
