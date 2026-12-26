@@ -16,7 +16,7 @@ use crate::theme;
 
 /// The open window.
 pub struct RawDecoders {
-    found: Vec<Resolved>,
+    pub found: Vec<Resolved>,
     /// The answer of the thread that looks, and why the last path was refused.
     looking: Option<Receiver<(Vec<Resolved>, Option<String>)>>,
     pub error: Option<String>,
@@ -134,7 +134,10 @@ impl SpliceApp {
                 ui.label(RichText::new(e).color(theme::WARN));
                 ui.add_space(4.0);
             }
-            egui::ScrollArea::vertical().max_height((size.y * 0.6).max(160.0)).show(ui, |ui| {
+            // Its height at once, not a little more each frame: the buttons would move away under the
+            // pointer once what was looked for is there.
+            let high = (size.y * 0.6).max(160.0);
+            egui::ScrollArea::vertical().min_scrolled_height(high).max_height(high).show(ui, |ui| {
                 for r in &w.found {
                     row(ui, r, !w.ready(), &mut ask);
                 }

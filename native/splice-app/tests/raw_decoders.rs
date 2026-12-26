@@ -60,6 +60,26 @@ fn the_window_says_what_is_there_and_takes_a_path_and_a_braw_brings_its_sound() 
     h.get_by_label("Install Blackmagic RAW, free from blackmagicdesign.com/support, or DaVinci Resolve: Splice finds its library by itself.");
     shoot(&mut h, "raw-decoders");
 
+    // What is found on a slow computer comes into a window that is open: its buttons are where they
+    // stay, and do not move away under the pointer.
+    let list = |h: &mut egui_kittest::Harness<'_, SpliceApp>, mut l: Vec<_>| {
+        if let Some(Dialog::RawDecoders(w)) = &mut h.state_mut().dialog {
+            std::mem::swap(&mut w.found, &mut l);
+        }
+        for _ in 0..3 {
+            h.step();
+        }
+        l
+    };
+    let found = list(&mut h, Vec::new());
+    assert!(h.query_by_label("Choose for Blackmagic RAW (BRAW)").is_none());
+    list(&mut h, found);
+    let at = h.get_by_label("Choose for Blackmagic RAW (BRAW)").rect();
+    for _ in 0..10 {
+        h.step();
+        assert_eq!(h.get_by_label("Choose for Blackmagic RAW (BRAW)").rect(), at);
+    }
+
     // Something that is no decoder is refused where one looks.
     let text = dir.join("notes.txt");
     std::fs::write(&text, "x").unwrap();
