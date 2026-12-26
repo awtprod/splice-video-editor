@@ -857,3 +857,32 @@ fn a_clip_is_cleaned_when_all_it_takes_is_there_and_playing_and_stopping_take_no
     }
     assert_eq!(gpu.pipelines(), made, "something was left to make");
 }
+
+/// A shader of the noise reduction that cannot be made: the clip is shown as it is, that is said, and
+/// it is cleaned by itself a while later.
+#[test]
+fn a_clip_that_could_not_be_cleaned_at_rest_is_cleaned_by_itself() {
+    let mut slow = Slow::new();
+    let dir = common::scratch("slow-noise-refused");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let clip = noisy(&mut app, &dir);
+    // (The rest of the picture has been drawn before: what is asked for next is the noise reduction's.)
+    reduce(&mut app, &clip, 0);
+    let mut h = harness(app, Some(rs), [1366.0, 768.0]);
+    rest(&mut h);
+    slow.by(h.state(), 0);
+    h.state().gpu.as_ref().unwrap().gpu.refuse_pipelines(1);
+    reduce(h.state_mut(), &clip, 1);
+    let said =
+        |a: &SpliceApp| a.program.renderer.notices().iter().any(|n| n.to_string().contains("could not be reduced"));
+    step_until(&mut h, "the notice", said);
+    let since = Instant::now();
+    h.step();
+    let noisy = picture(&h);
+    assert!(h.state().program.renderer.tries_again().is_some(), "the interface is woken for it");
+    step_until(&mut h, "the clean picture", |a| shown_at(a) && !said(a));
+    assert!(since.elapsed() > Duration::from_secs(2), "tried again at once");
+    h.step();
+    assert!(picture(&h) != noisy, "the notice went, the noise did not");
+    assert_eq!(h.state().program.renderer.tries_again(), None);
+}

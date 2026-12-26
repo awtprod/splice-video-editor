@@ -338,6 +338,7 @@ fn what_could_not_be_cleaned_is_tried_again() {
         let refused = exact.render_frame(&gpu, &p, frame, SIZE.0, SIZE.1, export);
         assert!(refused.is_err_and(|e| e.to_string().contains("refused")), "{clip}: an export says nothing");
         exact.render(&gpu, &p, &SequenceId::Main, at, &whole).unwrap();
+        assert!(exact.take_refused() && !exact.take_refused(), "{clip}: it is not told, or told twice");
         // (The first that is asked for is one of the noise reduction's.)
         gpu.slow_pipelines(Duration::ZERO);
         gpu.refuse_pipelines(1);

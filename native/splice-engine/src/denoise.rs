@@ -214,6 +214,10 @@ impl State {
         self.denoiser.as_ref().is_none_or(|d| d.can_go_on(gpu))
     }
 
+    pub(crate) fn take_refused(&mut self) -> bool {
+        self.denoiser.as_mut().is_some_and(Denoiser::take_refused)
+    }
+
     /// A frame begins.
     pub(crate) fn start_over(&mut self) {
         self.failed = false;

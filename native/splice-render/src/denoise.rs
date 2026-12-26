@@ -393,6 +393,11 @@ impl Denoiser {
         self.held.arrived(gpu)
     }
 
+    /// Whether a shader could not be made since this was asked last.
+    pub fn take_refused(&mut self) -> bool {
+        std::mem::take(&mut self.held.refused)
+    }
+
     /// A picture begins: nothing is missing in it.
     pub fn start_over(&mut self) {
         self.held.missing.clear();

@@ -756,7 +756,8 @@ impl Engine {
     /// Whether one of the graphics processor's programs could not be made since this was asked last:
     /// a frame drawn again after [`splice_render::PAUSE`] has them tried again.
     pub fn take_refused(&mut self) -> bool {
-        self.compositor.take_refused()
+        // (Both are asked.)
+        self.compositor.take_refused() | self.denoise.take_refused()
     }
 
     /// The decoded pictures held (cached, and queued by playback) and the decoders open.
