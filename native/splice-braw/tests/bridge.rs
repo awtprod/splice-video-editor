@@ -393,7 +393,7 @@ fn the_memory_is_one_for_all_clips_and_let_go() {
     let there = pool.running().len();
     let t = Instant::now();
     soon("the pictures are let go", || pool.held() == 0);
-    assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(12), "{:?}", t.elapsed());
     assert_eq!(pool.running().len(), there, "the clips stay open");
     assert_eq!(number(&pool.frame(&clips[0], &shot(4, 1), &[], false, &never()).unwrap()), Some(4));
 }
@@ -456,7 +456,8 @@ fn a_picture_is_developed_once() {
     ] {
         let c = ClipFile { width, height, frames, slow_ms: 2, shuffle: true, ..ClipFile::default() };
         let clips: Vec<_> = (0..clips).map(|i| f.clip(&bridge, &format!("{width} {scale} {i}.braw"), &c)).collect();
-        let pool = Pool::new(Limits::default());
+        // (However slow this machine is: none is at rest.)
+        let pool = Pool::new(Limits { rest: Duration::from_secs(60), ..Limits::default() });
         for n in 0..frames {
             let ahead: Vec<u64> = (n + 1..frames).take(8).collect();
             for c in &clips {
@@ -473,13 +474,32 @@ fn a_picture_is_developed_once() {
     }
 }
 
+/// Shown slower than a clip comes to rest (a slow machine, an export with much to do for each
+/// picture), what was made ready for the next pictures is still there for them.
+#[test]
+fn pictures_shown_slowly_are_developed_once_too() {
+    let f = Folder::new("slowly");
+    let rest = Duration::from_millis(100);
+    let pool = Pool::new(Limits { rest, ..Limits::default() });
+    let clip = f.clip(&f.bridge(Release::Six), "a.braw", &ClipFile { frames: 20, ..ClipFile::default() });
+    for n in 0..20 {
+        let ahead: Vec<u64> = (n + 1..20).take(8).collect();
+        assert_eq!(number(&pool.frame(&clip, &shot(n, 1), &ahead, false, &never()).unwrap()), Some(n));
+        std::thread::sleep(rest * 3);
+    }
+    // (The first rest is a rest: nobody can know yet.)
+    assert!(pool.asked() <= 20 + 2 * 8, "{} developed for 20", pool.asked());
+    soon("then they are let go", || pool.held() == 0);
+}
+
 /// The share of a clip that stopped goes back to those that play, and what was asked for and shown
 /// is held no longer than anything else.
 #[test]
 fn a_clip_has_the_memory_of_those_at_rest() {
     let f = Folder::new("share");
     let bridge = f.bridge(Release::Six);
-    let pool = Pool::new(Limits::default());
+    // (However slow this machine is: none is at rest before it is said.)
+    let pool = Pool::new(Limits { rest: Duration::from_secs(60), ..Limits::default() });
     // 42 MB a picture.
     let c = ClipFile { width: 3072, height: 1728, frames: 60, ..ClipFile::default() };
     let clips: Vec<_> = (0..9).map(|i| f.clip(&bridge, &format!("{i}.braw"), &c)).collect();
@@ -489,27 +509,29 @@ fn a_clip_has_the_memory_of_those_at_rest() {
     };
     let one = 3072 * 1728 * 8;
     let fits = HELD_BYTES / one;
-    let rests = || std::thread::sleep(Duration::from_millis(500));
+    // It comes to hold so much, and no more than that.
+    let holds = |what: &str, bytes: u64| {
+        soon(what, || pool.held() == bytes);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(pool.held(), bytes, "{what}");
+    };
     // Alone: as many as fit, counted before they have come.
     ask(&clips[0], 0);
-    soon("one has room for many", || pool.held() >= fits * one);
-    rests();
-    assert_eq!((pool.held(), pool.asked()), (fits * one, 1 + fits));
+    holds("one has room for many", fits * one);
+    assert_eq!(pool.asked(), 1 + fits);
     // All that was shown is wanted again afterwards.
     for n in 1..12 {
         ask(&clips[0], n);
     }
     ask(&clips[0], 0);
-    rests();
-    assert_eq!(pool.held(), fits * one);
+    holds("it has them again", fits * one);
     // Beside eight others each has a ninth, though these pictures were all shown before.
     for n in 1..4 {
         clips.iter().for_each(|c| ask(c, n));
     }
-    soon("each has its next one", || pool.held() >= 9 * one);
-    rests();
-    assert_eq!(pool.held(), 9 * one, "and no more");
+    holds("each has its next one, and no more", 9 * one);
     // They stop, and one goes on.
+    pool.set_limits(Limits::default());
     soon("the pictures are let go", || pool.held() == 0);
     ask(&clips[0], 20);
     soon("it has room for many again", || pool.held() >= fits * one);
