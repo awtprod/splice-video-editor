@@ -1170,6 +1170,11 @@ pub(crate) fn lead_and_tail(project: &Project, clip: &Clip) -> (Time, Time) {
     (of(clip).before, next.map_or(Time::ZERO, |t| (t.duration - t.before).max(Time::ZERO)))
 }
 
+/// How much earlier than its start a clip draws.
+pub(crate) fn lead(clip: &Clip) -> Time {
+    transition_of(clip, &mut Vec::new()).before
+}
+
 /// The number of the frame shown at `time` (on the container's clock) of a file whose pictures
 /// start at `start`.
 pub(crate) fn frame_shown(index: &splice_media::FrameIndex, start: Time, time: Time, pick: Pick) -> usize {

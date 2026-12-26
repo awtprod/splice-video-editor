@@ -6,7 +6,7 @@
 # splice-app is split because its interface tests take half of the whole time. The other shards
 # build without it. The whole jobs on 2026-12-24, Linux and Windows: app-1 17 and 24 min, app-2 13
 # and 21, engine (Windows) 9, model 8 and 11. When an app shard nears 30, start an app-3 here and in
-# the workflow's two test jobs.
+# the workflow's two test jobs. (The Linux job's step with the tracker's films is in model.)
 
 [app-1]
 splice-app: effects edit_basics pro queue system_clipboard review fuzz edits_and_sound media_files session captions
@@ -15,7 +15,7 @@ splice-app: input_colour secondaries
 
 [app-2]
 splice-app: unit title_design title_motion title_fields integrate sound_fx transitions safety ui paths sound easing adjustment saving nests alpha ramp recovery tracking finish
-splice-app: playback proxies drops typing
+splice-app: playback proxies drops typing slow_shaders
 
 [engine]
 splice-engine splice-media splice-audio splice-render splice-raw splice-cli splice-player splice-testmedia

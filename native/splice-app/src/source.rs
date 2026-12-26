@@ -67,6 +67,11 @@ pub struct SourceMonitor {
     current: Option<(splice_render::GpuFrame, ColorInfo)>,
     /// The monitor was resized (or reopened): draw `current` again.
     pub redraw: bool,
+    /// Since when `current` cannot be drawn because the graphics processor's programs for it are
+    /// still being made (the picture before it stays).
+    late: Option<Instant>,
+    /// It could not be drawn, and is asked for again.
+    again: crate::engine::Again,
     /// How far the item's own time is from its playable file's (a subclip's In in its parent).
     pub shift: Time,
     /// The original is missing and its proxy is playing.
@@ -108,6 +113,8 @@ impl SourceMonitor {
             audio_enabled: true,
             current: None,
             redraw: false,
+            late: None,
+            again: Default::default(),
             shift: Time::ZERO,
             proxy: false,
             made: false,
@@ -130,7 +137,7 @@ impl SourceMonitor {
             }
             None => EngineSource {
                 project,
-                renderer: crate::engine::EngineRenderer::new(128),
+                renderer: crate::engine::EngineRenderer::beside(128),
                 base: base.clone(),
                 last: Drawn::Waiting,
             },
@@ -175,6 +182,8 @@ impl SourceMonitor {
         }
         self.shown = None;
         self.current = None;
+        self.late = None;
+        self.again = Default::default();
         self.audio_failed = false;
         self.pos = at.clamp_to(Time::ZERO, duration.max(Time::ZERO));
     }
@@ -188,6 +197,8 @@ impl SourceMonitor {
         self.name.clear();
         self.shown = None;
         self.current = None;
+        self.late = None;
+        self.again = Default::default();
     }
 
     /// Whether the decoder is open (it opens in the background).
@@ -366,6 +377,7 @@ impl SourceMonitor {
                     let tagged = g.color;
                     self.current = Some((g, tagged));
                     self.redraw = true;
+                    self.again = Default::default();
                 }
                 Err(e) => self.status = e,
             }
@@ -375,6 +387,8 @@ impl SourceMonitor {
                 let mut c = ctx.compositor();
                 // HLG and PQ as the program shows them on a Rec. 709 timeline.
                 c.settings.tone_map = Some(splice_render::ToneMap::default());
+                // This is the interface's thread.
+                c.set_waits(false);
                 c
             });
             g.color = self.reading.color(*tagged);
@@ -389,13 +403,38 @@ impl SourceMonitor {
                     mix: 0.0,
                     secondaries: None,
                 });
+                let now = Instant::now();
+                self.again.take(now);
                 match self.view.show(ctx, comp, &[layer]) {
-                    Ok(()) => self.redraw = false,
-                    Err(e) => self.status = e,
+                    Ok(true) => {
+                        if comp.take_refused() {
+                            self.status.clear();
+                        }
+                        (self.redraw, self.late) = (false, None);
+                    }
+                    Ok(false) => drop(self.late.get_or_insert_with(Instant::now)),
+                    Err(e) => {
+                        (self.status, self.late) = (e, None);
+                        if self.again.due_in(now).is_none() {
+                            self.again.failed(now);
+                        }
+                    }
                 }
             }
         }
-        self.rate != 0.0 || waiting
+        self.rate != 0.0 || waiting || self.late.is_some()
+    }
+
+    /// What to say of a picture that has been waiting for a while as [`Self::late`] says.
+    pub fn preparing(&self) -> Option<&'static str> {
+        let late = self.late.is_some_and(|t| t.elapsed() > crate::engine::A_WHILE);
+        late.then_some(crate::engine::PREPARING).or_else(|| self.engine.as_ref()?.renderer.preparing())
+    }
+
+    /// [`crate::program::ProgramRenderer::tries_again`], for a file's own picture too.
+    pub fn tries_again(&self) -> Option<std::time::Duration> {
+        let own = self.again.due_in(Instant::now());
+        own.or_else(|| self.engine.as_ref()?.renderer.tries_again())
     }
 
     /// The engine-drawn source: the position follows the wall clock while playing, and the

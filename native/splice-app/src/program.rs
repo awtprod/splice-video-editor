@@ -56,6 +56,19 @@ pub trait ProgramRenderer {
     fn halvings(&self) -> u8 {
         0
     }
+    /// What to say while the picture asked for waits for the graphics processor's programs, once it
+    /// has for a while, or shows what was hidden meanwhile.
+    fn preparing(&self) -> Option<&'static str> {
+        None
+    }
+    /// How long until the picture at rest, which could not be drawn, is drawn again: whoever calls
+    /// [`ProgramRenderer::render`] does so then.
+    fn tries_again(&self) -> Option<std::time::Duration> {
+        None
+    }
+    /// What the pictures of a media file are like, from whoever has read it: what it takes to draw
+    /// them is made ahead.
+    fn know(&mut self, _path: &std::path::Path, _shape: &splice_engine::Shape) {}
     /// A media file changed (relinked): forget anything opened from it.
     fn forget(&mut self, _path: &std::path::Path) {}
     /// What the last frame could not draw as the project asks (features not rendered yet,
@@ -71,6 +84,10 @@ pub trait ProgramRenderer {
     /// Whether the first frame and the playback path have been drawn once (a renderer that
     /// draws elsewhere warms up off the interface thread).
     fn warmed(&self) -> bool {
+        true
+    }
+    /// Whether nothing is left to draw or to look ahead at (tests).
+    fn idle(&self) -> bool {
         true
     }
     /// The interface to wake when a frame drawn elsewhere is ready.

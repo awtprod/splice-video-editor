@@ -20,43 +20,18 @@ use crate::fx::{LayerFx, Mask, MaskShape};
 use crate::secondary::{Correction, Secondaries, Secondary};
 use crate::{ToneMap, Uploader};
 
-enum Variant {
-    Layer(Box<ShaderKey>),
-    Pass(Pass, Code),
-    Adjust(AdjustKey),
-    AdjustFinished(Code),
-}
+type Variant = Want;
 
-impl Variant {
-    fn source(&self) -> String {
-        match self {
-            Variant::Layer(k) => generate(k),
-            Variant::Pass(p, c) => crate::finish::shader(*p, *c),
-            Variant::Adjust(k) => adjust_shader(k.space, k.display, k.windowed, k.secondaries, k.graded, k.mattes),
-            Variant::AdjustFinished(c) => adjust_finished_shader(c),
-        }
-    }
-
-    fn mattes(&self) -> bool {
-        match self {
-            Variant::Layer(k) => k.mattes,
-            Variant::Adjust(k) => k.mattes,
-            _ => false,
-        }
-    }
-
-    fn make(&self, gpu: &Gpu, comp: &mut Compositor) {
-        match self {
-            Variant::Layer(k) => drop(comp.pipeline(gpu, k).clone()),
-            Variant::Pass(p, c) => drop(comp.finisher.pipeline(gpu, *p, *c).clone()),
-            Variant::Adjust(_) => drop(adjust_pipeline(gpu, &comp.adjust_layout, self.source())),
-            Variant::AdjustFinished(_) => drop(adjust_pipeline(gpu, &comp.adjust_finished_layout, self.source())),
-        }
+fn mattes(v: &Variant) -> bool {
+    match v {
+        Want::Layer(k) => k.mattes,
+        Want::Adjust(k) => k.mattes,
+        _ => false,
     }
 }
 
 /// The settings a composite can have: SDR both ways of blending and of reading, PQ and HLG.
-fn settings() -> Vec<ComposeSettings> {
+pub(super) fn settings() -> Vec<ComposeSettings> {
     let mut all = Vec::new();
     for target_primaries in [Primaries::Bt709, Primaries::Bt2020] {
         let tone_map = Some(ToneMap::default());
@@ -74,7 +49,7 @@ fn settings() -> Vec<ComposeSettings> {
 }
 
 /// Small pictures of the kinds a layer is read as: Y'CbCr, R'G'B' with alpha, grey.
-fn frames(gpu: &Gpu) -> Vec<GpuFrame> {
+pub(super) fn frames(gpu: &Gpu) -> Vec<GpuFrame> {
     let kinds = [(Pixel::YUV420P, 1), (Pixel::RGBA64LE, 8), (Pixel::GRAY8, 1)];
     let mut frames = Vec::new();
     for (i, (format, bytes)) in kinds.into_iter().enumerate() {
@@ -93,7 +68,7 @@ fn frames(gpu: &Gpu) -> Vec<GpuFrame> {
     frames
 }
 
-fn window() -> Mask {
+pub(super) fn window() -> Mask {
     Mask {
         shape: MaskShape::Ellipse,
         x: 0.5,
@@ -109,12 +84,15 @@ fn window() -> Mask {
 }
 
 /// A grade, corrections, both or none, as `(name, colour)`; all the corrections hide something.
-fn colours() -> Vec<(&'static str, Option<LayerColour>)> {
+pub(super) fn colours() -> Vec<(&'static str, Option<LayerColour>)> {
     let grade = Arc::new(crate::ColourChain {
         hdr: Some(crate::HdrPrimaries { gains: [1.1, 1.0, 0.9], ..crate::HdrPrimaries::NEUTRAL }),
         clamp: true,
         ..Default::default()
     });
+    let dark =
+        crate::GradeTables { matrix: Some([[0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 0.5]]), ..Default::default() };
+    let moving = Arc::new(crate::ColourChain { next: Some(dark), ..(*grade).clone() });
     let one = Secondary {
         qualifier: None,
         window: Some(window()),
@@ -133,6 +111,7 @@ fn colours() -> Vec<(&'static str, Option<LayerColour>)> {
         ("graded", of(&grade, &None)),
         ("corrected", of(&plain, &secondaries)),
         ("graded, corrected", of(&grade, &secondaries)),
+        ("moving, corrected", of(&moving, &secondaries).map(|c| LayerColour { mix: 0.5, ..c })),
     ]
 }
 
@@ -215,7 +194,7 @@ fn variants(gpu: &Gpu) -> Vec<(String, Variant)> {
                 for (how, stage, grain) in stages {
                     l.finish = Some(Finish { grain, ..Default::default() });
                     // (Masks go before the colour, whatever the source's curve.)
-                    for masks in 0..=usize::from(transfer == Transfer::Bt709) {
+                    for masks in 0..=usize::from(transfer == Transfer::Bt709 && !what.starts_with("moving")) {
                         l.fx = Some(LayerFx { masks: vec![window(); masks], ..Default::default() });
                         let key = ShaderKey::of(&l, stage, &s).unwrap();
                         let name = format!("layer {what} {how} {masks} {transfer:?}, {of}");
@@ -224,11 +203,11 @@ fn variants(gpu: &Gpu) -> Vec<(String, Variant)> {
                 }
             }
         }
-        for n in 0..12 {
-            let (windowed, graded, kind) = (n % 2 == 0, n / 2 % 2 == 0, n / 4);
+        for n in 0..18 {
+            let (windowed, graded, next, kind) = (n % 2 == 0, n / 2 % 3 > 0, n / 2 % 3 == 2, n / 6);
             let (space, display) = (s.blend_space, s.linearize == Linearize::Display);
-            let key = AdjustKey { space, display, windowed, secondaries: kind > 0, graded, mattes: kind == 2 };
-            all.push((format!("adjust {windowed} {graded} {kind}, {of}"), Variant::Adjust(key)));
+            let key = AdjustKey { space, display, windowed, secondaries: kind > 0, graded, next, mattes: kind == 2 };
+            all.push((format!("adjust {windowed} {graded} {next} {kind}, {of}"), Variant::Adjust(key)));
         }
     }
     let mut seen = HashSet::new();
@@ -281,19 +260,16 @@ fn every_shader_of_the_finish_compiles() {
 
     // An ordinary correction has none of what hiding needs in its shader.
     for (name, v) in &all {
-        assert_eq!(v.source().contains("sec_hidden"), v.mattes(), "{name}");
+        assert_eq!(v.source().contains("sec_hidden"), mattes(v), "{name}");
     }
 
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
     let started = Instant::now();
     let one = |n: usize| {
-        let mut comp = Compositor::new(&gpu);
         let mut made = Vec::new();
         for (name, v) in all.iter().skip(n).step_by(threads) {
             let started = Instant::now();
-            let scopes = crate::convert::Scopes::push(&gpu);
-            v.make(&gpu, &mut comp);
-            let done = scopes.pop();
+            let done = gpu.pipelines.make(v).map(|_| ());
             made.push((started.elapsed(), name.as_str(), done));
         }
         made
