@@ -1045,7 +1045,8 @@ fn what_comes_after_a_click_finds_it_done() {
     assert_ne!(iso, Value::Null);
 
     // Whatever ends the project asks, as the click is not saved.
-    let ways: [(&str, fn(&mut App<'_>)); 4] = [
+    type Close = fn(&mut App<'_>);
+    let ways: [(&str, Close); 4] = [
         ("Quit", |h| h.state_mut().run(Command::Quit).unwrap()),
         ("File > Quit", |h| h.state_mut().request_quit()),
         ("File > New", |h| h.state_mut().ask_new_project()),
