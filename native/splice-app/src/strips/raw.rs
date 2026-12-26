@@ -338,8 +338,10 @@ fn from_original(
     if n >= r.frames.max(1) {
         return None;
     }
-    // (One the camera dropped shows as the one before it.)
-    let f = (0..4).filter_map(|back| n.checked_sub(back)).find_map(|n| r.picture(n).ok().flatten())?;
+    // (One the camera dropped shows as the one before it. One given up is not asked for again: each may
+    // start a maker's program.)
+    let mut before = (0..4).filter_map(|back| n.checked_sub(back)).take_while(|_| !q.cancel.load(Ordering::Acquire));
+    let f = before.find_map(|n| r.picture(n).ok().flatten())?;
     Some((Sampled::of(&f, WIDTH)?.to_rgb(), r.developed().cloned()))
 }
 

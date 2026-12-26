@@ -206,8 +206,15 @@ fn a_clip_being_opened_goes_with_its_project(dir: &Path) {
     common::wait_probes(h.state_mut());
     let id = common::media_id(h.state(), &file);
     run(&mut h, Command::Place(PlaceMode::Append));
-    ClipFile { open: "hang", ..ClipFile::default() }.write(&file);
+    // (What the good file is opened for is done: a process that starts now is one for the other.)
+    step_until(&mut h, "the good file is shown", |a| {
+        a.program.last == splice_app::program::Drawn::Picture
+            && a.raw.ready()
+            && a.prober.pending() == 0
+            && a.strips.pending() == 0
+    });
     let before = pool().started();
+    ClipFile { open: "hang", ..ClipFile::default() }.write(&file);
     // The monitors open it, and so do reading it again, its thumbnails and the RAW section.
     run(&mut h, Command::Action(Action::SelectAll));
     h.state_mut().show_tab(splice_app::app::Tab::Inspector);

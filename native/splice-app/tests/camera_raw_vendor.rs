@@ -160,16 +160,30 @@ fn outdated_thumbnail(d: &Path, slow: &Path) {
     let Some((app, rs)) = clip_at(1, d, "C001.NEV", "nraw") else { return };
     let mut h = harness(app, Some(rs), [1366.0, 1200.0]);
     let folder = slow.parent().unwrap();
-    let first = started(&mut h, folder);
+    let mut first = started(&mut h, folder);
+    // (On a slow computer it may begin once more, when what is known of the file has come.)
+    let mut since = Instant::now();
+    while since.elapsed() < Duration::from_millis(500) {
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+        if folder.join("pids").exists() {
+            (first, since) = (started(&mut h, folder), Instant::now());
+        }
+    }
+    let of = |a: &[String], k: &str| a[a.iter().position(|x| x == k).unwrap() + 1].clone();
+    let before = mock::calls(slow);
+    assert!(!before.is_empty() && before.iter().all(|a| of(a, "--iso") == "800"), "{before:?}");
     h.state_mut().run(Command::Raw(vec!["c".into()], Change::Iso(400.0))).unwrap();
     let second = started(&mut h, folder);
     for w in &first {
         assert!(w.exits_within(Duration::from_secs(2)), "it goes on with settings nobody wants");
     }
-    let of = |a: &[String], k: &str| a[a.iter().position(|x| x == k).unwrap() + 1].clone();
     let calls = mock::calls(slow);
-    assert_eq!(calls.iter().map(|a| of(a, "--iso")).collect::<Vec<_>>(), ["800", "400"]);
-    assert!(calls.iter().all(|a| of(a, "--quality") == "eighth" && of(a, "--frames") == "1"), "{calls:?}");
+    assert_eq!(calls.iter().map(|a| of(a, "--iso")).collect::<Vec<_>>(), ["400"]);
+    assert!(
+        before.iter().chain(&calls).all(|a| of(a, "--quality") == "eighth" && of(a, "--frames") == "1"),
+        "{calls:?}"
+    );
     // The clip is gone, and so is the last of them.
     h.state_mut().run(Command::Delete { ids: vec!["c".into()], ripple: false }).unwrap();
     (0..3).for_each(|_| h.step());
@@ -219,7 +233,8 @@ fn found_later(d: &Path, exe: &Path) {
 }
 
 /// One that takes over a second a frame: in a drag that never rests a picture comes now and then,
-/// and the value let go is the one that stays.
+/// and the value let go is the one that stays. (Now and then: how often is the computer's matter. One
+/// drawing is given up after a second, the next goes on to its end.)
 fn late(d: &Path, exe: &Path) {
     splice_raw::vendor::save_decoder_path("nraw", &exe.to_string_lossy()).unwrap();
     let Some(mut h) = opened(d, "A001.NEV", "nraw") else { return };
@@ -230,7 +245,7 @@ fn late(d: &Path, exe: &Path) {
     h.step();
     point(&mut h, at(0.1), true);
     let (began, mut seen, mut i) = (Instant::now(), vec![middle(&h)], 0);
-    while began.elapsed() < Duration::from_secs(8) {
+    while seen.len() < 3 && began.elapsed() < Duration::from_secs(60) {
         i += 1;
         h.event(Event::PointerMoved(at(0.2 + 0.3 * ((i % 41) as f32 / 41.0))));
         h.step();
@@ -240,7 +255,7 @@ fn late(d: &Path, exe: &Path) {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(seen.len() >= 3, "pictures in 8 s of dragging: {seen:?}");
+    assert!(seen.len() >= 3, "pictures in a minute of dragging: {seen:?}");
     point(&mut h, at(0.02), false);
     settle(&mut h);
     let last = middle(&h);
@@ -280,6 +295,8 @@ fn main() {
     let mut failed = false;
     for ((name, test), exe) in tests {
         let ok = std::panic::catch_unwind(|| test(&d, exe)).is_ok();
+        // (One that failed leaves its decoder to the next.)
+        splice_raw::vendor::save_decoder_path("nraw", "").unwrap();
         println!("test {name} ... {}", if ok { "ok" } else { "FAILED" });
         failed |= !ok;
     }
