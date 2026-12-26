@@ -242,6 +242,7 @@ fn random_command(app: &mut splice_app::SpliceApp, rng: &mut Rng) -> Command {
                 opacity: on(),
                 effects: on(),
                 colour: on(),
+                raw: on(),
                 speed: on(),
                 sound: on(),
             };

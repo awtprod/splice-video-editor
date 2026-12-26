@@ -173,6 +173,7 @@ impl SpliceApp {
     /// dragged effect or title applied.
     pub fn shown_project(&mut self) -> ValidProject {
         let graded = self.graded_project();
+        let graded = self.raw_shown(graded);
         let graded = self.secondaries_shown(graded);
         let shown = self.effects_shown(graded);
         let shown = self.tracking_shown(shown);
@@ -301,6 +302,7 @@ impl SpliceApp {
         }
         ui.separator();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            self.raw_ui(ui, &id, true);
             self.colour_order_ui(ui, &clip);
             // Basic controls, keyframeable.
             egui::CollapsingHeader::new("Basic").default_open(true).show(ui, |ui| {

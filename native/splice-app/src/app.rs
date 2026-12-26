@@ -375,6 +375,8 @@ pub struct SpliceApp {
     /// The clips whose thumbnails are covered.
     pub hidden: crate::finish_ui::Hidden,
     pub tracking: crate::tracking::TrackingPanel,
+    /// The settings of camera RAW clips.
+    pub raw: crate::raw_ui::RawPanel,
     /// The selected transition.
     pub joins: crate::transitions::State,
     /// The tracks' volume and pan curves on the timeline.
@@ -549,6 +551,7 @@ impl SpliceApp {
             colour: Default::default(),
             effects: Default::default(),
             secondaries: Default::default(),
+            raw: Default::default(),
             hidden: Default::default(),
             tracking: Default::default(),
             joins: Default::default(),
@@ -733,6 +736,7 @@ impl SpliceApp {
         self.trim = None;
         self.colour.preview = None;
         self.secondaries.let_go();
+        self.raw.let_go();
         self.tracking.forget();
         self.generation += 1;
         // What was going on in the old project goes on no more.
@@ -1373,6 +1377,7 @@ impl SpliceApp {
         }
         let mut phases = Phases::new();
         self.take_probes(Some(&ctx));
+        self.raw_frame(&ctx);
         phases.mark("probes");
         self.take_background();
         self.take_writes();
@@ -1940,9 +1945,15 @@ pub fn media_item(id: &MediaId, info: &ProbeInfo, bin: Option<String>) -> Media 
         // RAW settings until changed.
         m.raw = Some(true);
         m.extra.insert("rawFormat".into(), format.clone().into());
-        if !defaults.is_null() {
-            m.extra.insert("rawDefaults".into(), defaults.clone());
+        let mut defaults = defaults.clone();
+        if defaults.is_null() {
+            defaults = serde_json::json!({});
         }
+        if let Some(d) = defaults.as_object_mut() {
+            // A camera's own log comes out in the sequence's colours.
+            d.insert(splice_model::camera_raw::TRANSFORM.into(), true.into());
+        }
+        m.extra.insert("rawDefaults".into(), defaults);
         if info.width > 0 && info.height > 0 {
             m.extra.insert("width".into(), info.width.into());
             m.extra.insert("height".into(), info.height.into());

@@ -241,6 +241,10 @@ pub enum Command {
     PasteGrade(Vec<ClipId>),
     /// Read a `.cube` file as a clip's look.
     LoadLut(ClipId, PathBuf),
+    /// A change of these clips' camera RAW settings (one undo step).
+    Raw(Vec<ClipId>, splice_model::camera_raw::Change),
+    /// The RAW white balance picker's click, at fractions of the frame.
+    PickNeutral(ClipId, [f32; 2]),
     /// The input colour (or input LUT) of media items, in one step.
     SetInput(Vec<MediaId>, crate::input_colour::InputChoice),
     /// List a folder's `.cube` files in the colour page.
@@ -780,6 +784,8 @@ impl SpliceApp {
                 })?;
             }
             Command::PickKey { clip, at } => self.pick_key(&clip, at)?,
+            Command::Raw(ids, change) => self.raw_edit(&ids, &change)?,
+            Command::PickNeutral(id, at) => self.pick_neutral(&id, at)?,
             Command::Analyse(id) => self.analyse(&id)?,
             Command::CancelAnalysis(id) => self.cancel_analysis(&id)?,
             Command::Track(e) => self.track_edit(e)?,
@@ -1160,6 +1166,7 @@ impl SpliceApp {
             }
             // (Escape puts an eyedropper away before anything else.)
             Action::Deselect if self.secondary_picking().is_some() => self.secondaries.picking = None,
+            Action::Deselect if self.raw_picking().is_some() => self.raw.picking = None,
             Action::Deselect => self.select(Vec::new(), SelectMode::Replace),
             Action::Delete | Action::RippleDelete if self.joins.selected.is_some() => {
                 let id = self.joins.selected.clone().expect("checked");

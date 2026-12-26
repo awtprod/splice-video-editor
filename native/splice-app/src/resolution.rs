@@ -250,7 +250,10 @@ impl Count {
 impl SpliceApp {
     /// Whether something reads the picture: the scopes, or one of the eyedroppers.
     pub(crate) fn picture_read(&self) -> bool {
-        self.effects.picking || self.secondary_picking().is_some() || self.visible.contains(&Tab::Scopes)
+        self.effects.picking
+            || self.secondary_picking().is_some()
+            || self.raw_picking().is_some()
+            || self.visible.contains(&Tab::Scopes)
     }
 
     /// The resolution a paused monitor is drawn at: whole while something reads the picture.

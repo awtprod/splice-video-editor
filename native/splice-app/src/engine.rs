@@ -231,7 +231,14 @@ struct Asks {
     /// What files' pictures are like.
     known: Vec<(PathBuf, Shape)>,
     quit: bool,
+    /// The project being drawn, and since when a frame with other camera RAW settings waits.
+    drawing: Option<ValidProject>,
+    outdated: Option<Instant>,
 }
+
+/// How long a maker's program goes on with RAW settings nobody wants any more: the monitor follows a
+/// dragged one, unless a picture takes longer.
+const OUTDATED: Duration = Duration::from_secs(1);
 
 impl Asks {
     fn is_empty(&self) -> bool {
@@ -243,6 +250,9 @@ struct Shared {
     asks: Mutex<Asks>,
     wake: Condvar,
     warmed: AtomicBool,
+    /// The RAW settings of the frame being drawn are not those wanted any more: a maker's program at
+    /// work on it is ended.
+    outdated: Arc<AtomicBool>,
     /// Nothing is left to draw or to look ahead at.
     idle: AtomicBool,
     /// Since when the frames asked for lack a pipeline.
@@ -331,6 +341,7 @@ impl EngineRenderer {
                 asks: Mutex::new(Asks::default()),
                 wake: Condvar::new(),
                 warmed: AtomicBool::new(false),
+                outdated: Default::default(),
                 idle: AtomicBool::new(false),
                 preparing: Mutex::new(None),
                 proxies: AtomicBool::new(false),
@@ -420,6 +431,24 @@ impl EngineRenderer {
             self.shared.idle.store(false, Ordering::Release);
         }
         self.shared.wake.notify_one();
+    }
+
+    /// Ends the drawing of a frame whose RAW settings have been others for a while.
+    fn end_outdated(&self) {
+        let Ok(mut a) = self.shared.asks.lock() else { return };
+        let (Some(drawing), Some(wanted)) = (&a.drawing, &a.frame) else { return };
+        if a.outdated.is_none() && !raw_differs(drawing, &wanted.project) {
+            return;
+        }
+        let since = *a.outdated.get_or_insert_with(Instant::now);
+        let left = OUTDATED.saturating_sub(since.elapsed());
+        if left.is_zero() {
+            self.shared.outdated.store(true, Ordering::Relaxed);
+        } else if let Ok(r) = self.shared.repaint.lock()
+            && let Some(ctx) = r.as_ref()
+        {
+            ctx.request_repaint_after(left);
+        }
     }
 
     fn recycle(&self, t: wgpu::Texture) {
@@ -604,6 +633,7 @@ impl EngineRenderer {
             self.asked = Some(key.clone());
             self.ask(|a| a.frame = Some(key.clone()));
         }
+        self.end_outdated();
         match &self.shown {
             // The frame asked for is on screen.
             Some(d) if d.key.same(&key) => drawn(d),
@@ -613,6 +643,14 @@ impl EngineRenderer {
             _ => Drawn::Waiting,
         }
     }
+}
+
+/// Whether a clip has other camera RAW settings in `b` than in `a`.
+fn raw_differs(a: &ValidProject, b: &ValidProject) -> bool {
+    !ValidProject::ptr_eq(a, b)
+        && b.clips.iter().any(|c| {
+            a.clip(&c.id).is_some_and(|o| !Arc::ptr_eq(o, c) && o.raw_settings != c.raw_settings)
+        })
 }
 
 /// Textures by size, handed out and taken back (a frame and its second picture each take one).
@@ -709,6 +747,7 @@ fn render_thread(
 ) {
     let mut engine = Engine::new(&gpu, options);
     engine.set_waits(false);
+    engine.set_outdated(shared.outdated.clone());
     let mut walk = Walk::default();
     let mut proxies = false;
     // The frame asked for last, if it lacked a pipeline and is at rest.
@@ -746,6 +785,8 @@ fn render_thread(
                 }
                 if let Some(k) = a.frame.take() {
                     again = None;
+                    (a.drawing, a.outdated) = (Some(k.project.clone()), None);
+                    shared.outdated.store(false, Ordering::Relaxed);
                     break k;
                 }
                 if again.is_some() {
@@ -809,9 +850,10 @@ fn render_thread(
         let ok = result.is_ok();
         // Whatever lacks a pipeline is not shown: the picture before it stays.
         let mut late = matches!(result, Err(EngineError::Preparing));
+        let mut ended = matches!(result, Err(EngineError::Cancelled));
         let extra = match &key.aux.extra {
             None => None,
-            Some(_) if late => None,
+            Some(_) if late || ended => None,
             Some(x) => {
                 let Some(t) = pool.get(&gpu, extra_size, &recycle) else { return };
                 let (grid, error) = match x {
@@ -828,6 +870,7 @@ fn render_thread(
                             ),
                         };
                         late |= matches!(r, Err(EngineError::Preparing));
+                        ended |= matches!(r, Err(EngineError::Cancelled));
                         match r {
                             Ok(g) => (Some(g), None),
                             Err(e) => (None, Some(e.to_string())),
@@ -850,6 +893,7 @@ fn render_thread(
                         };
                         engine.set_transparent_background(!opaque);
                         late |= matches!(drawn, Err(EngineError::Preparing));
+                        ended |= matches!(drawn, Err(EngineError::Cancelled));
                         match drawn {
                             Ok(_) => (None, None),
                             Err(e) => (None, Some(e.to_string())),
@@ -859,6 +903,12 @@ fn render_thread(
                 Some(ExtraFrame { texture: t, grid, error })
             }
         };
+        if ended {
+            // (A newer one is waiting: that is what ended it.)
+            pool.put(texture);
+            extra.into_iter().for_each(|x| pool.put(x.texture));
+            continue;
+        }
         if late {
             pool.put(texture);
             extra.into_iter().for_each(|x| pool.put(x.texture));
@@ -1006,6 +1056,17 @@ impl ProgramRenderer for EngineRenderer {
     fn placement(&self, clip: &splice_model::ClipId) -> Option<splice_engine::Placement> {
         let report = self.shown.as_ref()?.report.as_ref().ok()?;
         report.placed.iter().find(|p| &p.clip == clip).cloned()
+    }
+
+    fn raw_refused(&self, clip: &splice_model::ClipId) -> Vec<&'static str> {
+        let report = self.shown.as_ref().and_then(|d| d.report.as_ref().ok());
+        let of = report.and_then(|r| r.raw_refused.iter().find(|(c, _)| c == clip));
+        of.map(|(_, keys)| keys.clone()).unwrap_or_default()
+    }
+
+    fn source_frame(&self, clip: &splice_model::ClipId) -> Option<(PathBuf, u64)> {
+        let report = self.shown.as_ref()?.report.as_ref().ok()?;
+        report.sources.iter().find(|(c, ..)| *c == **clip).map(|(_, f, n)| (f.into(), *n))
     }
 
     fn scopes(&self) -> Option<(Arc<ScopeData>, u64)> {

@@ -821,6 +821,7 @@ impl SpliceApp {
             self.effects_overlay(ui, rect);
             self.secondaries_overlay(ui, rect);
             self.title_overlay(ui, rect);
+            self.raw_overlay(ui, rect);
             self.safe_area_overlay(ui, rect);
         }
         if r.clicked() {
@@ -940,6 +941,7 @@ impl SpliceApp {
             self.title_ui(ui, &clip);
             ui.add_space(6.0);
         }
+        self.raw_ui(ui, &id, false);
         egui::Grid::new("inspector").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
             if !title {
                 let l = ui.label("Name");

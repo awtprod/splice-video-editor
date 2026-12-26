@@ -132,6 +132,7 @@ impl SpliceApp {
         self.trim = None;
         self.colour.preview = None;
         self.secondaries.let_go();
+        self.raw.let_go();
         self.effects.preview = None;
         self.inspector = Default::default();
         self.captions = Default::default();
