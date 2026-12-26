@@ -478,6 +478,16 @@ export with the reference's message (an attached proxy plays instead when the me
 one) and slates the monitor with a warning. A changed setting, a repaired frame or a filled gap
 changes the cache key, so nothing stale is shown.
 
+**How a developed picture is read** (`camera_raw::reading`, one rule for every path): `spliceTransform`
+of the clip's `rawSettings`, else of its file's `rawDefaults`, says whether the picture is turned from the
+colour space and curve it was developed into into the sequence's colours, as an input colour is. Where
+neither says anything (the reference's projects, alpha.1's) only Blackmagic's library in Film Gen 5 and Wide
+Gamut Gen 5 is. Never with an input LUT, which wants the log picture, nor for a pair the decoder refused.
+`camera_raw::facts` says what reads a file and what that cannot do; `FrameReport::raw_refused` what
+Blackmagic's library did not take for a picture; `camera_raw::neutral` gives the white balance that makes a
+place of a CinemaDNG frame grey. When only the settings change on the same frame, that frame alone is made,
+and `Engine::set_outdated` ends a maker's program whose settings nobody wants any more.
+
 Not built in the export yet, and not per-clip notices: SDR program colour spaces (a single
 BT.601, BT.2020 or P3 source exported in its own colour space: exported as Rec. 709), HDR10 static
 metadata (mastering display, MaxCLL/MaxFALL), image sequences. HDR output on the monitor is not

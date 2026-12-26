@@ -93,7 +93,8 @@ fn enter(h: &mut App<'_>, label: &str, text: &str) {
     h.step();
     h.step();
     press(h, Modifiers::COMMAND, Key::A);
-    type_text(h, text);
+    // (Key by key: that is not an edit a key.)
+    text.chars().for_each(|c| type_text(h, &c.to_string()));
     press(h, Modifiers::NONE, Key::Enter);
     settle(h);
 }
@@ -243,7 +244,9 @@ fn a_value_is_on_the_monitor_while_it_is_dragged_and_one_edit_when_let_go() {
     shoot(&mut h, "raw-colour");
 
     // On a small screen it scrolls, and nothing is wider than the panel.
-    for (label, name) in [("Turn into the sequence's colours", "raw-colour-middle"), ("Highlight recovery", "raw-colour-end")] {
+    for (label, name) in
+        [("Turn into the sequence's colours", "raw-colour-middle"), ("Highlight recovery", "raw-colour-end")]
+    {
         if name == "raw-colour-middle" {
             h.state_mut().run(Command::Raw(vec!["c".into()], Change::Gamma("bmd_film_gen5".into()))).unwrap();
             settle(&mut h);
@@ -253,7 +256,9 @@ fn a_value_is_on_the_monitor_while_it_is_dragged_and_one_edit_when_let_go() {
         for r in [Role::Slider, Role::SpinButton] {
             assert!(h.get_all_by_role_and_label(r, "Tint").all(|n| n.rect().right() <= panel), "{r:?}");
         }
-        assert!(h.get_all_by_role(Role::ComboBox).filter(|n| n.rect().left() > 1100.0).all(|n| n.rect().right() <= panel));
+        assert!(
+            h.get_all_by_role(Role::ComboBox).filter(|n| n.rect().left() > 1100.0).all(|n| n.rect().right() <= panel)
+        );
         shoot(&mut h, name);
     }
     undo(&mut h);
@@ -356,7 +361,14 @@ fn several_clips_change_together_and_attributes_are_pasted() {
              "multicam": {"angles": [{"mediaId": "f"}, {"mediaId": "b"}]}},
             sub,
         ]),
-        json!([clip("one", "a", 0.0), clip("two", "b", 0.5), clip("film", "f", 1.0), clip("red", "r", 1.5), angle, part]),
+        json!([
+            clip("one", "a", 0.0),
+            clip("two", "b", 0.5),
+            clip("film", "f", 1.0),
+            clip("red", "r", 1.5),
+            angle,
+            part
+        ]),
     ) else {
         return;
     };
@@ -442,6 +454,19 @@ fn a_click_on_something_grey_sets_the_white_balance() {
     assert_eq!(depth(&h), steps + 1);
     // It is put away once it has done its work.
     assert!(h.state().raw.picking.is_none());
+    // Where the clip is smaller in the frame, what was clicked is what is there.
+    undo(&mut h);
+    let small = splice_model::edit::project_ops::ClipLook { scale: Some(50.0), ..Default::default() };
+    h.state_mut().run(Command::SetLook("c".into(), small)).unwrap();
+    settle(&mut h);
+    pick(&mut h, 1.0 / 3.0, 0.375);
+    assert_eq!(raw_of(&h, "c"), s, "the same patch, the same white balance");
+    pick(&mut h, 0.1, 0.1);
+    let said = h.state().status.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+    assert!(said.contains("inside the clip's picture"), "{said}");
+    undo(&mut h);
+    undo(&mut h);
+    pick(&mut h, 1.0 / 6.0, 0.25);
     // A red thing is no grey, and says so; Escape puts the picker away.
     pick(&mut h, 0.5, 0.25);
     assert_eq!((raw_of(&h, "c"), depth(&h)), (s, steps + 1));
@@ -520,9 +545,7 @@ fn what_blackmagics_library_does_not_take_is_named() {
     for _ in 0..12 {
         h.step();
     }
-    h.get_by_label(
-        "Blackmagic's library does not take this ISO and tint for this clip: the picture has the camera's.",
-    );
+    h.get_by_label("Blackmagic's library does not take this ISO and tint for this clip: the picture has the camera's.");
     assert!(h.query_all_by_label("ISO *").count() > 0 && h.query_all_by_label("Tint *").count() > 0);
     assert!(h.query_all_by_label("Exposure *").count() == 0);
     let _ = std::fs::remove_dir_all(&dir);

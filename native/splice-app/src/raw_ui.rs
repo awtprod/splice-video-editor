@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use egui::{Rect, RichText, Sense, Ui, vec2};
 use splice_engine::camera_raw::{self as engine, Decoder, Facts, RawFormat, RawSettings};
-use splice_model::edit::ops::{Ctx, Outcome};
 use splice_model::camera_raw::{self as model, Change, EXPOSURE, ISO, KELVIN, TINT};
+use splice_model::edit::ops::{Ctx, Outcome};
 use splice_model::schema::{Clip, Media};
 use splice_model::{ClipId, ValidProject};
 use splice_raw::vendor;
@@ -146,12 +146,9 @@ pub fn gammas(format: RawFormat) -> Choices {
             ("linear", "Linear"),
         ],
         RawFormat::R3d => &[("log3g10", "Log3G10"), ("rec709", "Rec.709"), ("linear", "Linear")],
-        RawFormat::Arriraw => &[
-            ("arri_logc4", "ARRI LogC4"),
-            ("arri_logc3", "ARRI LogC3"),
-            ("rec709", "Rec.709"),
-            ("linear", "Linear"),
-        ],
+        RawFormat::Arriraw => {
+            &[("arri_logc4", "ARRI LogC4"), ("arri_logc3", "ARRI LogC3"), ("rec709", "Rec.709"), ("linear", "Linear")]
+        }
         _ => &[
             ("rec709", "Rec.709"),
             ("cinemadng_log", "CinemaDNG Log"),
@@ -165,7 +162,8 @@ pub fn gammas(format: RawFormat) -> Choices {
 
 fn label_of(list: Choices, id: &str) -> &'static str {
     let all = [list, spaces(RawFormat::Braw), spaces(RawFormat::R3d), spaces(RawFormat::Arriraw)];
-    let more = [gammas(RawFormat::Cinemadng), gammas(RawFormat::Braw), gammas(RawFormat::R3d), gammas(RawFormat::Arriraw)];
+    let more =
+        [gammas(RawFormat::Cinemadng), gammas(RawFormat::Braw), gammas(RawFormat::R3d), gammas(RawFormat::Arriraw)];
     let found = all.into_iter().chain(more).flatten().find(|(i, _)| *i == id);
     found.map_or("Another", |(_, l)| *l)
 }
@@ -224,7 +222,11 @@ fn takes(change: &Change, format: RawFormat, now: &RawSettings, facts: Option<&F
         return Err(format!("{} has no such colour space or gamma.", format.label()));
     }
     if facts.is_some_and(|f| !f.takes_pair(space, gamma)) {
-        return Err(format!("Its decoder does not make {} in {}.", label_of(gammas(format), gamma), label_of(spaces(format), space)));
+        return Err(format!(
+            "Its decoder does not make {} in {}.",
+            label_of(gammas(format), gamma),
+            label_of(spaces(format), space)
+        ));
     }
     Ok(())
 }
@@ -362,8 +364,7 @@ impl SpliceApp {
         {
             return made.clone();
         }
-        let ctx =
-            Ctx { time: self.doc.editor.time, selected: None, linking: false, block: None };
+        let ctx = Ctx { time: self.doc.editor.time, selected: None, linking: false, block: None };
         let made = match changed(&shown, &ids, &change, ctx) {
             Ok(Some(v)) => v,
             _ => shown.clone(),
@@ -665,7 +666,11 @@ impl SpliceApp {
         let others = self.selection.iter().filter(|i| p.clip(i).is_some_and(|c| c.kind == clip.kind)).count();
         if ids.len() > 1 {
             let left = others.saturating_sub(ids.len());
-            let left = if left > 0 { format!(" {left} selected without RAW settings stay as they are.") } else { String::new() };
+            let left = if left > 0 {
+                format!(" {left} selected without RAW settings stay as they are.")
+            } else {
+                String::new()
+            };
             let star = if differ.is_empty() { "" } else { " (* differs between them)" };
             quiet(ui, format!("{} RAW clips: what you change here changes in all of them{star}.{left}", ids.len()));
         }
@@ -688,7 +693,10 @@ impl SpliceApp {
                 return Some(("not taken", "Blackmagic's library does not take this value for this clip.".into()));
             }
             if differ.contains(key) {
-                return Some(("differs", "The selected clips have different values: this is the clip's named above.".into()));
+                return Some((
+                    "differs",
+                    "The selected clips have different values: this is the clip's named above.".into(),
+                ));
             }
             let guess = !s.decode_using_clip && estimated.iter().any(|e| e == key);
             guess.then(|| ("estimated", "Not recorded in the file: Splice shows a usual value.".into()))
@@ -707,19 +715,20 @@ impl SpliceApp {
                 ui.label("*").on_hover_text(why);
             }
         });
-        let mut value = |ui: &mut Ui, key: &'static str, name: &str, now: f64, back: f64, d: &Dial, make: fn(f64) -> Change| {
-            let why = off(key);
-            let r = row(ui, name, &note(key), |ui, w, label| {
-                let r = ui.add_enabled_ui(why.is_none(), |ui| dial(ui, w, label, now, back, d));
-                if let Some(why) = &why {
-                    r.response.on_hover_text(why);
+        let mut value =
+            |ui: &mut Ui, key: &'static str, name: &str, now: f64, back: f64, d: &Dial, make: fn(f64) -> Change| {
+                let why = off(key);
+                let r = row(ui, name, &note(key), |ui, w, label| {
+                    let r = ui.add_enabled_ui(why.is_none(), |ui| dial(ui, w, label, now, back, d));
+                    if let Some(why) = &why {
+                        r.response.on_hover_text(why);
+                    }
+                    r.inner
+                });
+                if let Some((v, stays)) = r {
+                    set = Some((make(v), stays));
                 }
-                r.inner
-            });
-            if let Some((v, stays)) = r {
-                set = Some((make(v), stays));
-            }
-        };
+            };
         value(ui, "iso", "ISO", s.iso as f64, recorded.iso.unwrap_or(ISO.2), &ISO_DIAL, Change::Iso);
         let back = recorded.exposure.unwrap_or(EXPOSURE.2);
         value(ui, "exposure", "Exposure", s.exposure, back, &EXPOSURE_DIAL, Change::Exposure);
@@ -732,7 +741,7 @@ impl SpliceApp {
             Some(None) => {
                 let on = self.raw_picking().is_some();
                 let label = if on { "Click something grey or white…" } else { "Pick a neutral" };
-                let r = ui.selectable_label(on, label).on_hover_text(
+                let r = ui.add(egui::Button::new(label).selected(on)).on_hover_text(
                     "Click something on the program monitor that is grey or white: the white balance and tint that make it so are set.",
                 );
                 if r.clicked() {
@@ -742,7 +751,9 @@ impl SpliceApp {
                     self.raw.ctx = Some(ui.ctx().clone());
                 }
             }
-            Some(Some(why)) if !matches!(facts.as_ref().map(|f| &f.decoder), Some(Decoder::Missing(_) | Decoder::Failing(_))) => {
+            Some(Some(why))
+                if !matches!(facts.as_ref().map(|f| &f.decoder), Some(Decoder::Missing(_) | Decoder::Failing(_))) =>
+            {
                 quiet(ui, why.into());
             }
             _ => {}
@@ -751,31 +762,37 @@ impl SpliceApp {
         // The colours.
         let pair = |space: &str, gamma: &str| facts.as_ref().is_none_or(|f| f.takes_pair(space, gamma));
         let (space_list, gamma_list) = (spaces(format), gammas(format));
-        let choice = |ui: &mut Ui, key: &'static str, name: &str, now: &str, list: Choices, able: &dyn Fn(&str) -> bool| {
-            let why = off(key);
-            row(ui, name, &note(key), |ui, w, label| {
-                let mut picked = None;
-                let r = ui.add_enabled_ui(why.is_none(), |ui| {
-                    let combo = egui::ComboBox::from_id_salt(("raw", key)).width(w).truncate().selected_text(label_of(list, now));
-                    let r = combo.show_ui(ui, |ui| {
-                        if !list.iter().any(|(i, _)| *i == now) {
-                            let _ = ui.selectable_label(true, label_of(list, now));
-                        }
-                        for (i, l) in list {
-                            let r = ui.add_enabled(able(i), egui::Button::selectable(*i == now, *l));
-                            if r.on_disabled_hover_text("Its decoder does not make this one.").clicked() && *i != now {
-                                picked = Some((*i).to_owned());
+        let choice =
+            |ui: &mut Ui, key: &'static str, name: &str, now: &str, list: Choices, able: &dyn Fn(&str) -> bool| {
+                let why = off(key);
+                row(ui, name, &note(key), |ui, w, label| {
+                    let mut picked = None;
+                    let r = ui.add_enabled_ui(why.is_none(), |ui| {
+                        let combo = egui::ComboBox::from_id_salt(("raw", key))
+                            .width(w)
+                            .truncate()
+                            .selected_text(label_of(list, now));
+                        let r = combo.show_ui(ui, |ui| {
+                            if !list.iter().any(|(i, _)| *i == now) {
+                                let _ = ui.selectable_label(true, label_of(list, now));
                             }
-                        }
+                            for (i, l) in list {
+                                let r = ui.add_enabled(able(i), egui::Button::selectable(*i == now, *l));
+                                if r.on_disabled_hover_text("Its decoder does not make this one.").clicked()
+                                    && *i != now
+                                {
+                                    picked = Some((*i).to_owned());
+                                }
+                            }
+                        });
+                        r.response.labelled_by(label);
                     });
-                    r.response.labelled_by(label);
-                });
-                if let Some(why) = &why {
-                    r.response.on_hover_text(why);
-                }
-                picked
-            })
-        };
+                    if let Some(why) = &why {
+                        r.response.on_hover_text(why);
+                    }
+                    picked
+                })
+            };
         // (A decoder that has only certain pairs: a colour space comes with the first curve it has there.)
         let with = |space: &str| -> Option<&str> {
             if pair(space, &s.gamma) {
@@ -783,7 +800,9 @@ impl SpliceApp {
             }
             gamma_list.iter().map(|(g, _)| *g).find(|g| pair(space, g))
         };
-        if let Some(space) = choice(ui, "colorSpace", "Colour space", &s.color_space, space_list, &|i| with(i).is_some()) {
+        if let Some(space) =
+            choice(ui, "colorSpace", "Colour space", &s.color_space, space_list, &|i| with(i).is_some())
+        {
             set = Some((
                 match with(&space) {
                     Some(g) if g != s.gamma => Change::Colour(space, g.to_owned()),
@@ -843,7 +862,14 @@ impl SpliceApp {
         }
         if !s.decode_using_clip && !estimated.is_empty() {
             let keys: Vec<&str> = estimated.iter().map(String::as_str).collect();
-            quiet(ui, format!("* Estimated: {}. The file does not say, and a usual value is shown.", sentence(&keys)));
+            quiet(
+                ui,
+                format!(
+                    "* Estimated: {}. The file does not say. Once a value is changed the picture is developed with \
+                     all of these, so it can shift.",
+                    sentence(&keys)
+                ),
+            );
         }
         let developed = matches!(facts.as_ref().map(|f| &f.decoder), Some(Decoder::Splice | Decoder::ProresRaw));
         if developed
@@ -905,6 +931,24 @@ mod tests {
         }
         assert_eq!(iso_step(803.0), 800.0);
         assert_eq!(iso_step(3222.0), 3200.0);
+    }
+
+    #[test]
+    fn a_clip_takes_what_its_format_and_its_decoder_have() {
+        let f = RawFormat::Arriraw;
+        let now = RawSettings::normalize(None, f, None).unwrap();
+        let decoder = Decoder::Program(vendor::Tool::ArtCmd);
+        let facts = Facts { format: f, decoder, camera: None, missing_frames: 0, estimated: Vec::new() };
+        let ok = |c: Change, facts: Option<&Facts>| takes(&c, f, &now, facts).is_ok();
+        let pair = |s: &str, g: &str| Change::Colour(s.into(), g.into());
+        // Another colour space only with a curve art-cmd has there; without a decoder any of the format's.
+        assert!(!ok(Change::ColorSpace("arri_wide_gamut_3".into()), Some(&facts)));
+        assert!(ok(pair("arri_wide_gamut_3", "arri_logc3"), Some(&facts)));
+        assert!(ok(Change::ColorSpace("arri_wide_gamut_3".into()), None));
+        assert!(!ok(Change::ColorSpace("bmd_wide_gamut_gen5".into()), None));
+        assert!(!ok(Change::Exposure(1.0), Some(&facts)) && ok(Change::Exposure(1.0), None));
+        assert!(ok(Change::Iso(400.0), Some(&facts)) && ok(Change::Reset, Some(&facts)));
+        assert_eq!(sentence(&["tint", "iso", "gamma"]), "ISO, tint and gamma");
     }
 
     #[test]

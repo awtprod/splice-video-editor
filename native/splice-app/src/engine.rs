@@ -648,9 +648,7 @@ impl EngineRenderer {
 /// Whether a clip has other camera RAW settings in `b` than in `a`.
 fn raw_differs(a: &ValidProject, b: &ValidProject) -> bool {
     !ValidProject::ptr_eq(a, b)
-        && b.clips.iter().any(|c| {
-            a.clip(&c.id).is_some_and(|o| !Arc::ptr_eq(o, c) && o.raw_settings != c.raw_settings)
-        })
+        && b.clips.iter().any(|c| a.clip(&c.id).is_some_and(|o| !Arc::ptr_eq(o, c) && o.raw_settings != c.raw_settings))
 }
 
 /// Textures by size, handed out and taken back (a frame and its second picture each take one).

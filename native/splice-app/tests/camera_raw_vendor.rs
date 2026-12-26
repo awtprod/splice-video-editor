@@ -176,6 +176,12 @@ fn found_later(d: &Path, exe: &Path) {
     };
     let (got, want) = (middle(&h), [6.0 * 2048.0 / 65535.0, 0.25].map(light));
     assert!(got[0].abs_diff(want[0]) <= 1 && got[1].abs_diff(want[1]) <= 1, "{got:?} {want:?}");
+    // Forgotten again, that is said too.
+    splice_raw::vendor::save_decoder_path("nraw", "").unwrap();
+    let none =
+        |f: &splice_engine::camera_raw::Facts| matches!(f.decoder, splice_engine::camera_raw::Decoder::Missing(_));
+    let file = d.join("nraw").join("B001.NEV");
+    wait(&mut h, "the decoder is gone", |a| a.raw.facts(&file).is_some_and(none));
 }
 
 fn main() {

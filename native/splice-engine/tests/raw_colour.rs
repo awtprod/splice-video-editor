@@ -188,3 +188,35 @@ fn a_picked_neutral_is_grey() {
     println!("red patch: {why:?}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A setting dragged at rest: the frame is read once, and developed again for every value. (At 6K,
+/// for a look at the time: `SPLICE_RAW_DRAG=6144x3456`.)
+#[test]
+fn a_dragged_setting_reads_the_file_once() {
+    let Some(gpu) = common::gpu() else { return };
+    let size = std::env::var("SPLICE_RAW_DRAG").ok();
+    let (w, h) = size
+        .as_deref()
+        .and_then(|s| s.split_once('x'))
+        .map_or((960, 540), |(w, h)| (w.parse().unwrap(), h.parse().unwrap()));
+    let d = dir("drag");
+    let files = write_sequence(&d, "A001_", 3, &DngSpec { width: w, height: h, ..Default::default() }).unwrap();
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let (mut times, mut read) = (Vec::new(), Vec::new());
+    for i in 0..30 {
+        let s = json!({"decodeUsing": "clip", "exposure": f64::from(i) * 0.1 - 1.5, "debayer": "half"});
+        let mut p = project(&files[0], json!({"width": w, "height": h}), s);
+        (p.width, p.height) = (960, 540);
+        let t = std::time::Instant::now();
+        let (tex, _, r) = e.render_frame(&gpu, &p, 0, 960, 540, Strictness::Monitor).unwrap();
+        gpu.device.poll(splice_render::wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        times.push(t.elapsed().as_secs_f64() * 1e3);
+        read.push(r.timings.decode_ms);
+        drop(tex);
+    }
+    let (mut rest, mut again) = (times.split_off(1), read.split_off(1));
+    rest.sort_by(f64::total_cmp);
+    again.sort_by(f64::total_cmp);
+    assert!(again[14] < read[0] / 4.0, "read again: {:.2} ms, {:.2} ms at first", again[14], read[0]);
+    println!("{w}x{h} at half: first {:.0} ms, then {:.0} ms ({:.0} at most)", times[0], rest[14], rest[28]);
+}
