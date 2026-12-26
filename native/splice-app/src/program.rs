@@ -122,6 +122,14 @@ pub trait ProgramRenderer {
     fn placement(&self, _clip: &splice_model::ClipId) -> Option<splice_engine::Placement> {
         None
     }
+    /// The RAW settings the library that develops clip `clip` did not take, on the frame on screen.
+    fn raw_refused(&self, _clip: &splice_model::ClipId) -> Vec<&'static str> {
+        Vec::new()
+    }
+    /// The file and the frame of it clip `clip` shows on screen.
+    fn source_frame(&self, _clip: &splice_model::ClipId) -> Option<(std::path::PathBuf, u64)> {
+        None
+    }
     /// The newest scopes, with a count that changes when new ones arrive.
     fn scopes(&self) -> Option<(std::sync::Arc<splice_render::ScopeData>, u64)> {
         None

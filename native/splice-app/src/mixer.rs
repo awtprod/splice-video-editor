@@ -17,6 +17,7 @@ use splice_model::schema::TrackKind;
 use crate::app::SpliceApp;
 use crate::automation::Curve;
 use crate::commands::Command;
+use crate::number::{ByHand as _, number, shown_as};
 use crate::sound_fx::FxTarget;
 use crate::theme;
 
@@ -41,10 +42,18 @@ pub fn parse_gain(text: &str, db: bool) -> Option<f64> {
 
 /// A volume field: "50 % (-6.0 dB)", typed as either.
 pub fn percent_db(d: egui::DragValue<'_>) -> egui::DragValue<'_> {
-    d.range(0.0..=200.0)
-        .speed(0.5)
-        .custom_formatter(|v, _| format!("{v:.0} % ({})", gain_db(v)))
-        .custom_parser(|t| parse_gain(t, false))
+    let d = d.range(0.0..=200.0).speed(0.5);
+    shown_as(d, |v| format!("{v:.0} % ({})", gain_db(v)), |t| parse_gain(t, false))
+}
+
+/// A track's pan: "L30", "C", "R30", typed as a number.
+pub(crate) fn pan_field(d: egui::DragValue<'_>) -> egui::DragValue<'_> {
+    let text = |v: f64| match v {
+        v if v < -0.5 => format!("L{:.0}", -v),
+        v if v > 0.5 => format!("R{v:.0}"),
+        _ => "C".into(),
+    };
+    shown_as(d.range(-100.0..=100.0).speed(0.5).max_decimals(0), text, |t| number(t, "", false))
 }
 
 /// A level as a meter fraction: -60 dB to 0 dB.
@@ -98,18 +107,7 @@ impl SpliceApp {
                     // Pan.
                     let pan_free = Curve::Pan.points(&p, t).is_empty();
                     let pr = ui
-                        .add_enabled(
-                            pan_free,
-                            egui::DragValue::new(&mut pan)
-                                .range(-100.0..=100.0)
-                                .speed(0.5)
-                                .max_decimals(0)
-                                .custom_formatter(|v, _| match v {
-                                    v if v < -0.5 => format!("L{:.0}", -v),
-                                    v if v > 0.5 => format!("R{v:.0}"),
-                                    _ => "C".into(),
-                                }),
-                        )
+                        .add_enabled(pan_free, pan_field(egui::DragValue::new(&mut pan)))
                         .on_hover_text(format!("A{t} pan"))
                         .on_disabled_hover_text(automated_text(t, Curve::Pan));
                     pr.widget_info(|| egui::WidgetInfo::labeled(egui::Role::SpinButton, true, format!("A{t} pan")));
@@ -126,7 +124,7 @@ impl SpliceApp {
                         let gr = ui
                             .add_enabled(
                                 !automated,
-                                egui::Slider::new(&mut gain, 0.0..=200.0).vertical().show_value(false),
+                                egui::Slider::new(&mut gain, 0.0..=200.0).by_hand(ui, "").vertical().show_value(false),
                             )
                             .on_hover_text(format!("A{t} volume {gain:.0}% ({})", gain_db(gain)))
                             .on_disabled_hover_text(automated_text(t, Curve::Volume));
@@ -151,10 +149,7 @@ impl SpliceApp {
                     });
                     ui.add_enabled_ui(!automated, |ui| {
                         let f = crate::sound_fx::field(ui, ui.scope_id().with(("fader-db", t)), gain, |v| {
-                            v.range(0.0..=200.0)
-                                .speed(0.5)
-                                .custom_formatter(|v, _| gain_db(v))
-                                .custom_parser(|t| parse_gain(t, true))
+                            shown_as(v.range(0.0..=200.0).speed(0.5), gain_db, |t| parse_gain(t, true))
                         });
                         f.response.widget_info(|| {
                             egui::WidgetInfo::labeled(egui::Role::SpinButton, true, format!("A{t} volume in dB"))

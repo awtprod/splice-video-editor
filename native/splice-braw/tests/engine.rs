@@ -221,6 +221,17 @@ fn log_looks_right_without_choosing_anything() {
         // Chosen to be a finished picture: as it is.
         let finished = top(json!({}), json!({"rawSettings": {"colorSpace": "rec709", "gamma": "rec709"}}));
         assert!((finished - 0.3838).abs() < 0.002, "{finished}");
+        // One of the library's own chosen, and how it is read: turned into the sequence's colours it is
+        // as light as the number says (linear light), and as it is without.
+        let turn = splice_model::camera_raw::TRANSFORM;
+        let linear = json!({"rawSettings": {"colorSpace": "rec2020", "gamma": "linear", turn: true}});
+        assert!((top(json!({}), linear.clone()) - 0.6153).abs() < 0.01, "BT.709's curve of 0.38384");
+        let mut plain = linear;
+        plain["rawSettings"][turn] = false.into();
+        assert!((top(json!({}), plain) - 0.3838).abs() < 0.002);
+        // Film Gen 5 left as it is, for a transform of the user's own; the clip counts before its file.
+        let flat = top(json!({"rawDefaults": {turn: true}}), json!({"rawSettings": {turn: false}}));
+        assert!((flat - 0.3838).abs() < 0.002, "{flat}");
         // An input colour of the user's own counts, whatever the settings are.
         let other = top(json!({"inputColor": {"space": "sony-slog3"}}), json!({}));
         assert!((other - shown).abs() > 0.02, "{other} {shown}");
@@ -255,6 +266,12 @@ fn settings_of_the_clip_reach_the_picture_and_misses_are_named() {
             );
             let (px, notices) = r.try_draw(&p, 2, Strictness::Monitor).unwrap();
             assert_eq!(number(&px), Some(2));
+            let (_, _, report) = r.e.render_frame(&gpu, &p, 2, W, H, Strictness::Monitor).unwrap();
+            let refused = &report.raw_refused[0];
+            assert_eq!((&*refused.0, refused.1.is_empty()), ("shot", notices.is_empty()), "{refused:?}");
+            if !notices.is_empty() {
+                assert_eq!(refused.1, ["iso", "gamma"]);
+            }
             // Drawn again from the cache: the same words.
             assert_eq!(r.try_draw(&p, 2, Strictness::Monitor).unwrap().1, notices);
             ((px[((10 * W + 240) * 4) as usize] * 65535.0).round() as i64, notices)
@@ -266,6 +283,11 @@ fn settings_of_the_clip_reach_the_picture_and_misses_are_named() {
         let (_, n) = band(&b, json!({"iso": 800}));
         assert_eq!(n.len(), 1, "{n:?}");
         assert!(n[0].contains("shot: Blackmagic's library can't apply ISO, gamma"), "{n:?}");
+        // What a panel asks of the file.
+        let p = project(json!([media("m", &a, json!({}))]), json!([]));
+        let facts = splice_engine::camera_raw::facts(&p.media[0], &a).unwrap();
+        assert!(matches!(&facts.decoder, splice_engine::camera_raw::Decoder::Library(v) if !v.is_empty()), "{facts:?}");
+        assert!(facts.off("iso").is_none() && facts.no_picker().is_some());
 
         // What Splice switches off in every clip stays on: said, and the picture is a log one all the same.
         let c = d.join("c.braw");

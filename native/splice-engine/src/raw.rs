@@ -77,7 +77,7 @@ pub(crate) struct Ahead {
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
-fn decode_file(path: &Path) -> std::result::Result<Decoded, String> {
+pub(crate) fn decode_file(path: &Path) -> std::result::Result<Decoded, String> {
     let (bytes, meta) = dng::read(path).map_err(|e| e.to_string())?;
     let data = dng::bayer_plane(&bytes, &meta).map_err(|e| {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -276,6 +276,11 @@ pub(crate) struct RawState {
     bayer_frames: HashMap<(PathBuf, u64, u64), Arc<splice_media::bayer::BayerFrame>>,
     bayer_order: VecDeque<(PathBuf, u64, u64)>,
     pub(crate) cancel: Option<Arc<AtomicBool>>,
+    /// For a monitor: the settings it is developing with are no longer those wanted
+    /// ([`crate::Engine::set_outdated`]).
+    pub(crate) outdated: Option<Arc<AtomicBool>>,
+    /// The vendor program's last picture: its file, its settings and its number.
+    last_vendor: Option<(PathBuf, u64, u64)>,
     /// The bridge's clips: the frame shown last and the step to it, for the frames wanted next.
     steps: HashMap<PathBuf, (u64, i64)>,
     /// Settings the library did not take, by picture source.
@@ -322,6 +327,8 @@ impl RawState {
             bayer_frames: HashMap::new(),
             bayer_order: VecDeque::new(),
             cancel: None,
+            outdated: None,
+            last_vendor: None,
             steps: HashMap::new(),
             refused: HashMap::new(),
             dropped: HashMap::new(),
@@ -550,7 +557,9 @@ impl RawState {
         let Kind::Bridge(clip) = &src.kind else {
             return Err(EngineError::Plan("not a source of the bridge".into()));
         };
-        let mut ahead = ahead_of(&mut self.steps, path, at, src.frames);
+        // The frame on the monitor again, in another look (a setting is being dragged): no more than it.
+        let again = !export && self.steps.get(path).is_some_and(|(last, _)| *last == at);
+        let mut ahead = if again { Vec::new() } else { ahead_of(&mut self.steps, path, at, src.frames) };
         let gone = self.dropped.get(&src.identity);
         ahead.retain(|&k| !have(k) && !gone.is_some_and(|g| g.contains(&k)));
         let shot = bridge::Shot { index: n, scale, look: Look::from(settings) };
@@ -633,6 +642,10 @@ impl RawState {
         let Kind::Vendor { exe, frame_paths, art_input, size } = &src.kind else {
             return Err(EngineError::Plan("not a vendor RAW source".into()));
         };
+        // The same frame with other settings (one is being dragged): that frame alone, at once.
+        let now = (path.to_path_buf(), settings.key(), n);
+        let again = self.last_vendor.replace(now.clone()).is_some_and(|l| (&l.0, l.2) == (&now.0, n) && l.1 != now.1);
+        let chunk = if again { 1 } else { chunk };
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let (w, h) = size.ok_or_else(|| {
             EngineError::Plan(format!("{name}: the picture size is unknown, so the decoder output cannot be read"))
@@ -659,7 +672,7 @@ impl RawState {
         };
         // Each decode gets its own new folder under this one (`vendor::staging_dir`).
         let staging = std::env::temp_dir().join("splice-raw");
-        let cancel = self.cancel.clone().unwrap_or_default();
+        let cancel: Vec<_> = [&self.cancel, &self.outdated].into_iter().flatten().cloned().collect();
         let still = src.still;
         let total = src.frames;
         let limits = vendor::Limits::default();
@@ -708,20 +721,6 @@ fn ahead_of(steps: &mut HashMap<PathBuf, (u64, i64)>, path: &Path, n: u64, frame
     (1..=AHEAD).map(|k| n as i64 + k * step).filter(|&k| k >= 0 && (k as u64) < frames).map(|k| k as u64).collect()
 }
 
-/// How a picture of the bridge's is tagged. Film Gen 5 in Wide Gamut Gen 5 (the default) is a log
-/// picture: read as that input colour it looks right without anybody choosing anything. With an
-/// input LUT, which wants the log picture itself, and for every other choice, it is a finished
-/// BT.709 picture, as every developed RAW is.
-pub(crate) fn bridge_color(s: &RawSettings, refused: &[&str], lut: bool) -> splice_media::ColorInfo {
-    let color = splice_render::debayer::developed_color();
-    let film = s.gamma == "bmd_film_gen5" && s.color_space == "bmd_wide_gamut_gen5";
-    if !film || lut || refused.iter().any(|k| matches!(*k, "gamma" | "colorSpace")) {
-        return color;
-    }
-    let read = splice_media::camera::input_override("blackmagic-film5", true, &color).unwrap_or_default();
-    color.with_override(&read)
-}
-
 /// The bridge's picture as a frame.
 pub(crate) fn bridge_video(p: bridge::Picture, color: splice_media::ColorInfo) -> VideoFrame {
     let layout = splice_media::frame::layout_of(splice_media::Pixel::RGBA64LE).expect("RGBA64 layout");
@@ -768,7 +767,7 @@ fn media_size(media: &Media) -> Option<(u32, u32)> {
     ((2..=16384).contains(&w) && (2..=16384).contains(&h)).then_some((w as u32, h as u32))
 }
 
-fn open_source(
+pub(crate) fn open_source(
     media: &Media,
     path: &Path,
     format: RawFormat,

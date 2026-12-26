@@ -70,6 +70,8 @@ pub enum Primaries {
     AppleWideGamut,
     /// Blackmagic Wide Gamut Gen 5.
     BmdWideGamut5,
+    /// REDWideGamutRGB.
+    RedWideGamut,
     Unknown,
 }
 
@@ -107,6 +109,8 @@ impl Primaries {
             Primaries::BmdWideGamut5 => {
                 [[0.7177215, 0.3171181], [0.2280410, 0.8615690], [0.1005841, -0.0820452], [0.3127170, 0.3290312]]
             }
+            // RED, "White Paper on REDWideGamutRGB and Log3G10".
+            Primaries::RedWideGamut => [[0.780308, 0.304253], [0.121595, 1.493994], [0.095612, -0.084589], D65],
             Primaries::Xyz | Primaries::Unknown => return None,
         })
     }

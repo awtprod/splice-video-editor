@@ -1779,6 +1779,11 @@ pub(crate) fn spawn_contained(cmd: &mut Command, label: &str) -> Result<(std::pr
     Ok((child, tree))
 }
 
+/// Whether one of the flags is set.
+fn stopped(cancel: &[Cancel]) -> bool {
+    cancel.iter().any(|c| c.load(Ordering::Relaxed))
+}
+
 /// Runs a decoder to completion, polling `cancel`; with `stdout_frames`, reads that many
 /// frames of that many bytes from its standard output. With `watch`, the staging folder is
 /// measured while it runs and the tool is stopped once it holds more than the budget.
@@ -1786,7 +1791,7 @@ fn run(
     argv: &[String],
     label: &str,
     timeout: Duration,
-    cancel: &Cancel,
+    cancel: &[Cancel],
     stdout_frames: Option<(usize, u64)>,
     watch: Option<(&Path, u64)>,
 ) -> Result<Vec<RgbFrame>> {
@@ -1830,7 +1835,7 @@ fn run(
         }));
         let mut i = 0u64;
         while i < count {
-            if cancel.load(Ordering::Relaxed) {
+            if stopped(cancel) {
                 outcome = Err(Error::Cancelled);
                 break;
             }
@@ -1883,7 +1888,7 @@ fn run(
             Ok(None) => {}
             Err(_) => break None,
         }
-        if cancel.load(Ordering::Relaxed) {
+        if stopped(cancel) {
             outcome = Err(Error::Cancelled);
             continue;
         }
@@ -1935,14 +1940,14 @@ fn run(
 /// `frame_paths`: the files of a compressed-DNG sequence's window, which `dcraw_emu` develops
 /// one by one. The tool's TIFFs go to a new private folder under `staging_parent`, removed
 /// afterwards; before it starts, the volume must have room for them (the reference's check),
-/// and while it runs the folder may not grow past [`staging_budget`].
+/// and while it runs the folder may not grow past [`staging_budget`]. Any flag of `cancel` ends it.
 pub fn decode(
     job: &Job,
     staging_parent: &Path,
     total: u64,
     still: bool,
     frame_paths: Option<&[PathBuf]>,
-    cancel: &Cancel,
+    cancel: &[Cancel],
     limits: &Limits,
 ) -> Result<Vec<RgbFrame>> {
     let tool = Tool::of(&job.exe);
@@ -1980,7 +1985,7 @@ pub fn decode(
     let result = (|| {
         if let Some(paths) = dcraw_paths {
             for (i, frame) in paths.iter().enumerate() {
-                if cancel.load(Ordering::Relaxed) {
+                if stopped(cancel) {
                     return Err(Error::Cancelled);
                 }
                 let one = Job { source: resolve_path(frame), start: 0, count: 1, ..job.clone() };

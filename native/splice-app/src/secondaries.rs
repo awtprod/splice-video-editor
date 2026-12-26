@@ -18,6 +18,7 @@ use crate::commands::Command;
 use crate::effects::{self, Drag, KEYS_W, MASK_SLIDERS, MAX_POLYGON_POINTS, Part, labelled_from};
 use crate::grade::{self, GradeCopy, MASK_FIELDS, Prop};
 use crate::icons::{self, Icon};
+use crate::number::ByHand as _;
 use crate::secondary_monitor::Pick;
 use crate::theme;
 
@@ -211,7 +212,7 @@ fn number(
     width: f32,
     value: f64,
     bounds: (f64, f64),
-    (prefix, suffix): (&str, &str),
+    (prefix, suffix): (&str, &'static str),
     name: &str,
 ) -> Option<(f64, bool)> {
     let mut v = value;
@@ -220,7 +221,7 @@ fn number(
         .speed(0.25)
         .max_decimals(1)
         .prefix(prefix)
-        .suffix(suffix)
+        .by_hand(ui, suffix)
         .update_while_editing(false);
     let r = ui.add_sized([width, 18.0], edit);
     say(&r, egui::Role::SpinButton, v, name);
@@ -541,7 +542,7 @@ impl SpliceApp {
                     .range(prop.min..=prop.max)
                     .speed((range.1 - range.0) / 400.0)
                     .max_decimals(2)
-                    .suffix(prop.suffix)
+                    .by_hand(ui, prop.suffix)
                     .update_while_editing(false),
             );
             say(&number, egui::Role::SpinButton, v, &text);

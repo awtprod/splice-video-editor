@@ -25,6 +25,7 @@ use splice_model::{ClipId, Time, ValidProject};
 use crate::app::SpliceApp;
 use crate::commands::Command;
 use crate::effects::{ClipFx, Part, clip_source_range, labelled};
+use crate::number::ByHand as _;
 use crate::theme;
 
 /// A part of a file, in seconds: what a clip shows of it.
@@ -505,7 +506,8 @@ impl SpliceApp {
                     if matches!(part, Part::Keys) {
                         return;
                     }
-                    let slider = egui::Slider::new(&mut v, 0.0..=200.0).trailing_fill(true).step_by(1.0).suffix(" %");
+                    let slider =
+                        egui::Slider::new(&mut v, 0.0..=200.0).trailing_fill(true).step_by(1.0).by_hand(ui, " %");
                     let r = ui.add(slider.clamping(egui::SliderClamping::Never)).on_hover_text(tip);
                     if r.changed() || r.drag_stopped() {
                         let to = Some(v.clamp(0.0, 300.0)).filter(|v| *v != 100.0);

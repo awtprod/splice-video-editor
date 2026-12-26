@@ -26,6 +26,7 @@ pub mod develop;
 pub mod dng;
 pub mod fixtures;
 pub mod ljpeg;
+pub mod neutral;
 pub mod probe;
 pub mod sequence;
 pub mod settings;

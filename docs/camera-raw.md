@@ -1,6 +1,6 @@
 # Camera RAW
 
-> **This page describes the [reference application](../README.md#the-reference-application), except for the next section.** The native editor develops CinemaDNG and ProRes RAW itself, and finds the other makers' decoders in the same places; it has no Inspector for RAW settings yet.
+> **This page describes the [reference application](../README.md#the-reference-application), except for the next two sections.** The native editor develops CinemaDNG and ProRes RAW itself, and finds the other makers' decoders in the same places.
 
 ## Blackmagic RAW in the native editor (after alpha.1)
 
@@ -28,7 +28,39 @@ A project whose clips have RAW settings (made in the reference application) keep
 
 **Your own choice still wins.** A path set in **File > RAW decoders…**, `SPLICE_BRAW_SDK` or `SPLICE_RAW_DECODERS`, and a `braw-decode` on your `PATH` are used before the installed library, in this order. The path can name a program that speaks [the contract below](#the-splice-raw-decoder-contract), or Blackmagic's library (`BlackmagicRawAPI.dll`, `libBlackmagicRawAPI.so`) or its folder. If what you named does not work, Splice says so and does not quietly take another. If it is not there any more, the window says that, too, and Splice looks by itself. It never looks for the library in the current folder or beside the footage.
 
-**Limits.** Library releases 3.0 to 6.0 are known; older ones are refused with the advice to install the current one. What counts is the interface a library names, not its version, which some releases do not tell ("version unknown"). A library with an interface Splice does not know, or one that turns out to answer in another way than that interface does, is refused in words, because calling it wrongly could crash. Decoding uses the processor, not the graphics card. Pictures more than 16384 pixels wide or high (the 17K cameras) are refused. RAW settings cannot be changed in the native editor yet, RAW clips have no thumbnails there, Splice makes no proxies of them, and they cannot be stabilised. If one does not play smoothly, choose a lower quality for the monitor, or render it to ProRes or DNxHR in DaVinci Resolve and edit that. Anamorphic clips are shown as they were recorded, not widened. Clips that play share 384 MB for the pictures they ask for ahead. That is no limit for all of them together: each clip always gets the picture it shows and the next one, 170 MB each at 6K in full size, so nine such clips can take 3 GB (by calculation). Nine 6K clips at half size, with the stand-in library, held 607 MB of pictures at most, and all of Splice took 1.7 GB. Two seconds after you stop, none are held. Windows and Linux only.
+**Limits.** Library releases 3.0 to 6.0 are known; older ones are refused with the advice to install the current one. What counts is the interface a library names, not its version, which some releases do not tell ("version unknown"). A library with an interface Splice does not know, or one that turns out to answer in another way than that interface does, is refused in words, because calling it wrongly could crash. Decoding uses the processor, not the graphics card. Pictures more than 16384 pixels wide or high (the 17K cameras) are refused. RAW clips have no thumbnails in the native editor yet, Splice makes no proxies of them, and they cannot be stabilised. If one does not play smoothly, choose a lower quality for the monitor, or render it to ProRes or DNxHR in DaVinci Resolve and edit that. Anamorphic clips are shown as they were recorded, not widened. Clips that play share 384 MB for the pictures they ask for ahead. That is no limit for all of them together: each clip always gets the picture it shows and the next one, 170 MB each at 6K in full size, so nine such clips can take 3 GB (by calculation). Nine 6K clips at half size, with the stand-in library, held 607 MB of pictures at most, and all of Splice took 1.7 GB. Two seconds after you stop, none are held. Windows and Linux only.
+
+## RAW settings in the native editor (after alpha.1)
+
+> **No real camera file has been tried**, of any format: these controls were tested with synthetic CinemaDNG files, mock decoders and the stand-in for Blackmagic's library. For ProRes RAW only the rules were tested, not a picture.
+
+Select a RAW clip. **Camera RAW** is at the top of the **Inspector** (folded) and of the **Colour** page. It says what develops the clip and which camera filmed it, where the file names one.
+
+- **Camera's own** or **This clip's.** With the camera's own look, ISO, exposure, white balance and tint are the camera's. Change one of them and the look becomes this clip's; its other values begin as what the file recorded. **Back to the camera's** takes everything back, a double click on a slider one value. Looking at a clip changes nothing, also where its file has more decimals than the section shows.
+- **Drag or type.** The monitor follows a slider while you drag it; letting go is one undo step. A click on a slider's rail goes there (one undo step, also if you undo, save or quit at once); the arrow keys go to the next round value. A number may have its unit or a comma (`3200K`, `1,5`); what is no number is said and changes nothing, and Escape leaves the value as it was. Several selected RAW clips change together, and only in what you changed; a star marks a value that is not the same in all of them. **Paste attributes** has a row for RAW settings.
+- **What a decoder cannot do is off**, with the reason. REDline takes no highlight recovery, ARRI's `art-cmd` no exposure and only certain pairs of colour space and gamma, LibRaw no white balance, and ProRes RAW comes without its camera's colour matrix, so it has no choice of colour space and its white balance is relative (5600 K changes nothing). Blackmagic's library only says with a picture whether it took a value: then the value is marked, and you can choose another.
+- **Nothing reads the format:** the section says so and leads to **RAW decoders…**. What you set is kept. A decoder installed or set meanwhile is found by itself.
+- **Pick a neutral** (CinemaDNG only): click something grey or white on the program monitor, and the white balance and tint that make it so are set. For the other formats only the decoder knows how the camera sees colour, so there is no picker.
+- **A locked track:** the section is off and says which track to unlock.
+- **A file replaced by another** is noticed within some five seconds; of a CinemaDNG sequence, the first frame is looked at.
+- **Quality** is the monitor's. Exports always develop the whole picture.
+- RAW settings cannot have keyframes: they are of the whole clip. Use the grade for a change over time.
+
+**Colour.** What you choose under **Colour space** and **Gamma** comes out right: Splice turns it into the sequence's colours before the grade, on the monitor and in the export alike. The switch **Turn into the sequence's colours** is for those who want the log picture itself, for a LUT or a transform of their own. A clip with an input LUT gets the log picture without being asked.
+
+| The clip | What you see |
+|---|---|
+| Imported into the native editor, any format | Its colour space and gamma turned into the sequence's colours |
+| From a project made before, Blackmagic Film Gen 5 through the library | The same |
+| From a project made before, any other log | As before: the flat log picture, until you turn the switch on |
+
+In an HDR sequence every colour space and gamma gives greys the same light, and *Linear* gives colours the light the logs do; strong colours differ a little with the *Rec.709* gamma. *BMD Extended Video* is a finished look and is left as it is. In an SDR sequence the brightest parts of a camera's log are rolled off softly, as with an input colour. *ARRI LogC3* is read as at EI 800.
+
+**Things to know.**
+
+- *Estimated* values are not in the file. Once you change any value, all of them are used, so the picture can shift: for a CinemaDNG file that records no colour temperature, from the camera's own white balance to 5600 K. The section says so right under the two buttons, and which values these are.
+- The camera's own look of a CinemaDNG or ProRes RAW clip is developed as ISO 800 whatever ISO was recorded (the reference application does the same). A clip filmed at ISO 3200 gets two stops brighter once you change a value; the section says so, and by how much.
+- **Proxies** are finished pictures: RAW settings do not change them. Where the monitor shows one, because the original is missing or because proxies are on, the section says so. Exports use the original.
 
 ## In the reference application
 

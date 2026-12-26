@@ -13,6 +13,7 @@ use splice_model::edit::captions::{self, CaptionFile, CaptionPatch};
 
 use crate::app::SpliceApp;
 use crate::commands::Command;
+use crate::number::ByHand as _;
 use crate::system_clipboard::{Limited, field_limit};
 use crate::theme;
 
@@ -150,7 +151,7 @@ impl SpliceApp {
                                     .range(low..=captions::CAPTION_END_LIMIT)
                                     .speed(1.0 / fps)
                                     .max_decimals(3)
-                                    .suffix(" s"),
+                                    .by_hand(ui, " s"),
                             )
                             .labelled_by(l.id);
                         if r.changed() {

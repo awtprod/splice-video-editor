@@ -40,6 +40,11 @@ What is not built at all is listed under [What it lacks](../README.md#what-it-la
 - **Blackmagic RAW larger than 16384 pixels a side** (the 17K cameras) is refused with words, and all of it is
   decoded on the processor: choose a lower quality for the monitor if 6K or 8K does not play smoothly.
 
+- **RAW settings have not been tried with a real camera file**, only with synthetic ones. If a value does the
+  wrong thing, "Back to the camera's" undoes it; meanwhile use the grade.
+- **Changing one RAW value can shift the whole picture** where the file does not record the others, or was
+  filmed at another ISO than 800 (CinemaDNG and ProRes RAW). The section names both; set the values you want.
+
 ### In both
 
 - **Exports waiting in the render queue are not kept** (the queue is on `dev`). Quitting asks first;

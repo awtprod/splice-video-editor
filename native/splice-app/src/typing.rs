@@ -105,5 +105,6 @@ impl SpliceApp {
         let left = self.typing.left.is_some();
         self.typing.keyboard = left || ctx.egui_wants_keyboard_input();
         self.typing.text = left || ctx.text_edit_focused();
+        crate::number::note_escape(ctx);
     }
 }

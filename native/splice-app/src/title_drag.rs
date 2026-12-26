@@ -136,6 +136,7 @@ impl SpliceApp {
             || self.effects.picking
             || self.mask_handles().is_some()
             || self.secondaries_on_monitor()
+            || self.raw_picking().is_some()
         {
             self.titles.drag = None;
             self.titles.preview = None;

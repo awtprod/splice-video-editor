@@ -90,8 +90,15 @@ name = "raw_bridge"
 harness = false
 
 [target.'cfg(unix)'.dev-dependencies]
-# umask(2) in the kept-copies permission test (MIT OR Apache-2.0).
+# umask(2) in the kept-copies permission test, and the mock RAW decoder (MIT OR Apache-2.0).
 libc = "0.2"
+# The mock RAW decoder's process checks (tests/camera_raw_vendor.rs).
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Threading"] }
+
+[[test]]
+name = "camera_raw_vendor"
+harness = false
 
 [lints]
 workspace = true

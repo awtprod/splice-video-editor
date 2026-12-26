@@ -9,6 +9,7 @@
 //!   blue `0x2000`. Logs its arguments to `argv.log` beside itself.
 //! * `slow/*`: starts a copy of itself that holds the output pipe, writes both process ids to
 //!   `pids`, then sleeps without writing (cancel tests).
+//! * `late/*`: as the contract, 1.6 s later.
 //! * `escape/*`: the same, but the copy leaves the decoder's process group (Unix: its own
 //!   group), as a vendor tool's helper might.
 //! * `daemon/*`: double-forks a helper the way a daemon does (a middle process starts it in a
@@ -224,6 +225,9 @@ pub fn run_if_mock() {
             }
         }
         _ => {
+            if folder == "late" {
+                std::thread::sleep(Duration::from_millis(1600));
+            }
             let n = |k: &str| opt(k).unwrap().parse::<f64>().unwrap();
             let (w, h, start, frames) =
                 (n("--width") as usize, n("--height") as usize, n("--start-frame"), n("--frames"));

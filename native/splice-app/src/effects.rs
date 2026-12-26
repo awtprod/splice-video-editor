@@ -37,6 +37,7 @@ use splice_render::Affine;
 use crate::app::SpliceApp;
 use crate::commands::Command;
 use crate::grade::{self, Prop};
+use crate::number::ByHand as _;
 pub use crate::stabilise::StabiliseState;
 use crate::stabilise::{Analyses, Ask};
 use crate::theme;
@@ -972,7 +973,7 @@ impl SpliceApp {
                 egui::Slider::new(&mut v, range.0..=range.1)
                     .trailing_fill(true)
                     .step_by(step)
-                    .suffix(prop.suffix)
+                    .by_hand(ui, prop.suffix)
                     .clamping(egui::SliderClamping::Never),
             );
             if r.changed() || r.drag_stopped() {
@@ -1206,8 +1207,9 @@ impl SpliceApp {
                         if part == Part::Keys {
                             return;
                         }
-                        let r = ui
-                            .add(egui::Slider::new(&mut v, 0.0..=100.0).trailing_fill(true).step_by(1.0).suffix(" %"));
+                        let r = ui.add(
+                            egui::Slider::new(&mut v, 0.0..=100.0).trailing_fill(true).step_by(1.0).by_hand(ui, " %"),
+                        );
                         if r.changed() || r.drag_stopped() {
                             *field(&mut kk) = ((v - default).abs() > 1e-9).then_some(v);
                             let mut f = fx.clone();
@@ -1436,8 +1438,9 @@ impl SpliceApp {
                         if part == Part::Keys {
                             return;
                         }
-                        let r =
-                            ui.add(egui::Slider::new(&mut v, lo..=hi).trailing_fill(true).step_by(1.0).suffix(suffix));
+                        let r = ui.add(
+                            egui::Slider::new(&mut v, lo..=hi).trailing_fill(true).step_by(1.0).by_hand(ui, suffix),
+                        );
                         if label == "Max shift" {
                             r.clone().on_hover_text("-1: any");
                         }

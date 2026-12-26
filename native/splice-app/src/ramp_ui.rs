@@ -12,6 +12,7 @@ use splice_model::schema::{Clip, ClipKind};
 
 use crate::app::SpliceApp;
 use crate::commands::Command;
+use crate::number::ByHand as _;
 use crate::theme;
 
 /// Easings a speed key may have, with the reference's names (`INTERP_NAMES`).
@@ -189,7 +190,7 @@ impl SpliceApp {
                         .range(ramp::SPEED_KEY_RANGE.0..=ramp::SPEED_KEY_RANGE.1)
                         .speed(1.0)
                         .max_decimals(2)
-                        .suffix(" %"),
+                        .by_hand(ui, " %"),
                 );
                 let r = r.on_hover_text(format!("Speed at {:.2} seconds", p.time));
                 if r.changed() {
