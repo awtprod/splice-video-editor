@@ -444,6 +444,8 @@ fn a_cancelled_export_stops_at_once() {
 /// look; the files are told ahead as the import tells them, or not at all.
 fn for_a_monitor(d: &Path) -> (splice_model::ValidProject, Vec<u64>, [std::path::PathBuf; 2]) {
     let (mut files, mut clips, mut want) = parts(d);
+    // (Inside the nest too, where it is the first to need its shaders.)
+    files[2]["nestedProject"]["clips"][0]["color"] = json!({"exposure": 0.1});
     let lut = json!({"size": 2, "data": [0,0,0, 1,0,0, 0,1,0, 1,1,0, 0,0,1, 1,0,1, 0,1,1, 1,1,1]});
     let c = d.join("A001.braw");
     files.as_array_mut().unwrap().push(media("look", &c, json!({"inputLut": lut})));
