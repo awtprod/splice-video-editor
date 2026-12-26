@@ -172,6 +172,8 @@ struct Listed {
 /// but does not give the time a picture is shown at: the file says how far that is from the time it
 /// is decoded at. Some packets are then read, at the beginning and at three places further on, and
 /// must be exactly what is listed; else, and for whatever is out of the ordinary, there is no list.
+/// (A packet may say it is a key frame where none is listed: Sony's cameras list the closed groups'
+/// only. Seeking goes by what is listed, so that is what counts.)
 fn listed(path: &std::path::Path, stream: usize, codec: ff::codec::Id, options: &InputOptions) -> Option<Vec<Listed>> {
     // (Whether these are shown is in the packets.)
     if matches!(codec, ff::codec::Id::VP8 | ff::codec::Id::VP9) {
@@ -218,11 +220,12 @@ fn listed(path: &std::path::Path, stream: usize, codec: ff::codec::Id, options: 
             }
         }
     };
+    let is = |got: Option<Listed>, l: &Listed| got.is_some_and(|got| Listed { key: got.key && l.key, ..got } == *l);
     // Where a file counts from is the demuxer's affair: the first packet says it.
     let first = next(&mut input)?;
     let by = first.pts.checked_sub(all[0].pts)?;
     all.iter_mut().for_each(|l| l.pts = l.pts.saturating_add(by));
-    if first != all[0] || !all.iter().take(24).skip(1).all(|l| next(&mut input) == Some(*l)) {
+    if !is(Some(first), &all[0]) || !all.iter().take(24).skip(1).all(|l| is(next(&mut input), l)) {
         return None;
     }
     let keys: Vec<usize> = (0..all.len()).filter(|i| all[*i].key).collect();
@@ -232,7 +235,7 @@ fn listed(path: &std::path::Path, stream: usize, codec: ff::codec::Id, options: 
         ffi::seek_stream(&mut input, stream, all[at].pts, ffi::SEEK_BACKWARD).ok()?;
         let got = next(&mut input)?;
         let from = all.iter().position(|l| l.pos == got.pos)?;
-        if got != all[from] || !all[from + 1..].iter().take(7).all(|l| next(&mut input) == Some(*l)) {
+        if !is(Some(got), &all[from]) || !all[from + 1..].iter().take(7).all(|l| is(next(&mut input), l)) {
             return None;
         }
     }

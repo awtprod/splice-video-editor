@@ -122,6 +122,37 @@ fn a_long_file_is_opened_and_heard_without_reading_it() {
             files.push((file, false));
         }
     }
+    // Sony's cameras list only every second of the key frames their packets say they are.
+    let open = files.iter().find(|f| f.0.ends_with("open.mp4")).unwrap().0.clone();
+    let mut bytes = std::fs::read(&open).unwrap();
+    let at = bytes.windows(4).rposition(|w| w == b"stss").unwrap() + 8;
+    let number = |bytes: &[u8], at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    let half = number(&bytes, at).div_ceil(2);
+    for i in 0..half {
+        let key = number(&bytes, at + 4 + i * 8) as u32;
+        bytes[at + 4 + i * 4..at + 8 + i * 4].copy_from_slice(&key.to_be_bytes());
+    }
+    bytes[at..at + 4].copy_from_slice(&(half as u32).to_be_bytes());
+    let sony = dir.join("half of its keys.mp4");
+    std::fs::write(&sony, bytes).unwrap();
+    let mut d = VideoDecoder::open(&sony, &options).unwrap();
+    let all = FrameIndex::scan(&sony, d.info().stream_index, false).unwrap();
+    println!("{} of {} key frames are listed", d.index().keyframes.len(), all.keyframes.len());
+    assert_eq!(d.index().source, IndexSource::Container);
+    assert_eq!((&d.index().pts, d.index().keyframes.len()), (&all.pts, half));
+    assert!(
+        all.keyframes.len() > half && d.index().keyframes.iter().all(|k| all.keyframes.iter().any(|a| a.pos == k.pos))
+    );
+    let mut pictures = Vec::new();
+    while let Some(f) = d.next_frame().unwrap() {
+        pictures.push(f.plane(0).unwrap().to_vec());
+    }
+    assert_eq!(pictures.len(), all.pts.len());
+    for n in [149, 13, 71, 12, 100, 47, 0, 23, 24, 25] {
+        let f = d.seek_frame(n).unwrap();
+        assert!(f.frame_number == n && f.plane(0).unwrap().to_vec() == pictures[n as usize], "picture {n}");
+    }
+
     for (file, listed) in &files {
         let name = file.file_name().unwrap().to_string_lossy().into_owned();
         let d = VideoDecoder::open(file, &options).unwrap();
