@@ -308,7 +308,7 @@ jobs:
   linux-tests:
     needs: linux-sdk
     runs-on: ubuntu-latest
-    # 40: the longest, app-1, took 17 (2026-12-24).
+    # 40: the longest, engine, took 26 on a slow runner (2026-12-26).
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -369,8 +369,9 @@ jobs:
         working-directory: native
         run: python3 ci/test_shards.py run ${{ matrix.shard }} 2>&1 | tee "$RUNNER_TEMP/test.log"
       - name: What the tracker does with every film (release)
-        # Drawn films with a known path, 960 to 3840 wide: too slow for the dev build.
-        if: matrix.shard == 'engine'
+        # Drawn films with a known path, 960 to 3840 wide: too slow for the dev build. It has nothing
+        # to do with the shard's crates; it runs beside the shortest (about 15 min, model takes 9).
+        if: matrix.shard == 'model'
         env:
           LD_LIBRARY_PATH: ${{ runner.temp }}/lgpl/lib
           CARGO_PROFILE_RELEASE_LTO: "off"
