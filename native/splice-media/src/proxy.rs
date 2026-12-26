@@ -393,7 +393,10 @@ fn write(
         return Err(Error::Unsupported("this kind of video has no proxies".into()));
     }
     whole_pictures(first)?;
-    let color = kept_colour(&first.color);
+    let mut color = kept_colour(&first.color);
+    if about.developed.is_some() {
+        color.range = Range::Limited;
+    }
     let (w, h) = size(first.full, halvings);
     // MOV counts in whole parts of a second.
     let (scale, den) = (index.time_base.num, index.time_base.den);
@@ -605,7 +608,8 @@ impl Picture {
 }
 
 impl Picture {
-    /// A developed picture as Y'CbCr of BT.709, full range. Not by FFmpeg's converter, whose colour
+    /// A developed picture as Y'CbCr of BT.709, video range: ProRes has no codes below 4 or above 1019,
+    /// so in full range black would come back as 1 of 255. Not by FFmpeg's converter, whose colour
     /// differences come out up to a step low: a log picture turned into a finished one makes a
     /// green tint of that.
     fn of_rgb(&mut self, mut rgb: ff::frame::Video) -> Result<ff::frame::Video> {
@@ -633,17 +637,17 @@ impl Picture {
             }
             let mut put = |plane: usize, at: usize, v: f32| {
                 let i = y * out.stride(plane) + at * 2;
-                let code = (v * 1023.0 + 0.5).clamp(0.0, 1023.0) as u16;
+                let code = (v + 0.5).clamp(0.0, 1023.0) as u16;
                 out.data_mut(plane)[i..i + 2].copy_from_slice(&code.to_le_bytes());
             };
             for (x, v) in line.iter().enumerate() {
-                put(0, x, v[0]);
+                put(0, x, 64.0 + 876.0 * v[0]);
             }
             for x in (0..w).step_by(2) {
                 // (A colour sample lies on the left one of its two pixels.)
                 let (left, right) = (line[x.saturating_sub(1)], line[(x + 1).min(w - 1)]);
                 for c in [1, 2] {
-                    put(c, x / 2, (left[c] + 2.0 * line[x][c] + right[c]) / 4.0 + 512.0 / 1023.0);
+                    put(c, x / 2, 512.0 + 224.0 * (left[c] + 2.0 * line[x][c] + right[c]));
                 }
             }
         }

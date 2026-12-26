@@ -144,7 +144,7 @@ fn a_proxys_picture_is_the_exports() {
             let (got, notices) = patches(&mut e, &gpu, &p, 1, Strictness::Monitor);
             let by = apart(&want, &got);
             worst = worst.max(by);
-            assert!(by < 2.2, "{s} at 1/{}: {by}\n{want:?}\n{got:?}", 1 << halvings);
+            assert!(by < 2.8, "{s} at 1/{}: {by}\n{want:?}\n{got:?}", 1 << halvings);
             assert!(notices.is_empty(), "{notices:?}");
             let (_, _, r) = e.render_frame(&gpu, &p, 1, W, H, Strictness::Monitor).unwrap();
             assert!(r.sources[0].1.ends_with(".mov") && r.sources[0].2 == 1, "{:?}", r.sources);
@@ -158,6 +158,78 @@ fn a_proxys_picture_is_the_exports() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// `p` in a sequence of its own, on the timeline of another.
+fn nested(p: &Project) -> Project {
+    let child = serde_json::to_value(splice_model::migrate::export_reference(p)).unwrap();
+    let v = json!({"name": "parent", "width": W, "height": H, "fps": 24,
+        "media": [{"id": "n", "name": "child", "src": "", "type": "video", "duration": 0.5, "nestedSequence": "child",
+                   "nestedProject": child}],
+        "clips": [{"id": "outer", "mediaId": "n", "type": "video", "track": 1, "start": 0, "duration": 0.5, "in": 0}]});
+    splice_model::migrate::open_any(&v.to_string()).unwrap().project
+}
+
+/// Black is black on a proxy, too, also under a grade that lifts it: ProRes has no lowest codes.
+#[test]
+fn black_stays_black_under_a_grade() {
+    let Some(gpu) = common::gpu() else { return };
+    let d = dir("black");
+    let patches_of = [0.0, 0.0005, 0.002, 0.006, 0.02, 1.0].map(|v| [v; 3]).to_vec();
+    for i in 0..2 {
+        let spec = DngSpec { width: W, height: H, patches: patches_of.clone(), frame_index: i, ..Default::default() };
+        splice_raw::fixtures::write_dng(&d.join(format!("A001_{:06}.dng", i + 1)), &spec).unwrap();
+    }
+    let first = d.join("A001_000001.dng");
+    for gamma in ["rec709", "cinemadng_log"] {
+        let plain = project(&first, json!({}), json!({"gamma": gamma, "colorSpace": "rec709", TRANSFORM: true}));
+        let shelf = Arc::new(Shelf::default());
+        shelf.made.lock().unwrap().push(make(&plain, &d, 1));
+        let mut graded = serde_json::to_value(splice_model::migrate::export_reference(&plain)).unwrap();
+        graded["clips"][0]["color"] = json!({"exposure": 2.0});
+        let graded = splice_model::migrate::open_any(&graded.to_string()).unwrap().project;
+        for (what, p, most) in [("plain", &plain, 1.2), ("graded", &graded, 2.5)] {
+            let mut original = Engine::new(&gpu, EngineOptions::default());
+            let want = patches(&mut original, &gpu, p, 1, Strictness::Export).0;
+            let got = patches(&mut with_proxies(&gpu, &shelf), &gpu, p, 1, Strictness::Monitor).0;
+            let black = apart(&want[..1], &got[..1]);
+            println!("{gamma} {what}: black {black:.2}, all {:.2}", apart(&want, &got));
+            assert!(black < 0.3 && apart(&want, &got) < most, "{gamma} {what}: {want:?} {got:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The picture of a nest that was kept is not shown when its clip is read in another way from the
+/// same proxy: turned into the sequence's colours or not, and, its original gone, with other settings.
+#[test]
+fn a_nest_kept_from_before_follows_the_clips_settings() {
+    let Some(gpu) = common::gpu() else { return };
+    let d = dir("nest-kept");
+    let first = sequence(&d, 3);
+    let film = |on: bool| json!({"colorSpace": "bmd_wide_gamut_gen5", "gamma": "bmd_film_gen5", TRANSFORM: on});
+    let with = |s: Value| nested(&project(&first, json!({}), s));
+    let shelf = Arc::new(Shelf::default());
+    let (look, made) = make(&project(&first, json!({}), film(true)), &d, 1);
+    shelf.made.lock().unwrap().push((look, made.clone()));
+    let mut e = with_proxies(&gpu, &shelf);
+    let mut draw = |s: Value| patches(&mut e, &gpu, &with(s), 1, Strictness::Monitor).0;
+    let (on, off) = (draw(film(true)), draw(film(false)));
+    assert!(apart(&on, &off) > 20.0, "{on:?} {off:?}");
+    assert_eq!((draw(film(true)), draw(film(false))), (on.clone(), off));
+    // Every clip is shown from that one now.
+    std::fs::remove_file(&first).unwrap();
+    std::fs::remove_file(d.join("A001_000002.dng")).unwrap();
+    std::fs::remove_file(d.join("A001_000003.dng")).unwrap();
+    *shelf.other.lock().unwrap() = Some(StandIn { path: made, of: StandInOf::Another });
+    let other = |ev: f64| json!({"colorSpace": "bmd_wide_gamut_gen5", "gamma": "bmd_film_gen5", "exposure": ev});
+    for s in [film(true), other(0.5), film(false), film(true)] {
+        let kept = draw(s.clone());
+        let mut anew = with_proxies(&gpu, &shelf);
+        let want = patches(&mut anew, &gpu, &with(s.clone()), 1, Strictness::Monitor).0;
+        assert_eq!(kept, want, "{s}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Played, stepped back, in a nest: the frame the original would show, from the proxy alone.
 #[test]
 fn every_frame_is_the_originals_also_played_and_in_a_nest() {
@@ -168,12 +240,7 @@ fn every_frame_is_the_originals_also_played_and_in_a_nest() {
     let p = project(&first, json!({}), film);
     let shelf = Arc::new(Shelf::default());
     shelf.made.lock().unwrap().push(make(&p, &d, 1));
-    let child = serde_json::to_value(splice_model::migrate::export_reference(&p)).unwrap();
-    let v = json!({"name": "parent", "width": W, "height": H, "fps": 24,
-        "media": [{"id": "n", "name": "child", "src": "", "type": "video", "duration": 0.5, "nestedSequence": "child",
-                   "nestedProject": child}],
-        "clips": [{"id": "outer", "mediaId": "n", "type": "video", "track": 1, "start": 0, "duration": 0.5, "in": 0}]});
-    let nest = splice_model::migrate::open_any(&v.to_string()).unwrap().project;
+    let nest = nested(&p);
     let mut original = Engine::new(&gpu, EngineOptions::default());
     let want: Vec<_> = (0..12).map(|f| patches(&mut original, &gpu, &p, f, Strictness::Export).0).collect();
     // (A monitor's picture is light.)
