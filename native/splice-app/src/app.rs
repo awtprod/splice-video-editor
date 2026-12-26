@@ -772,6 +772,7 @@ impl SpliceApp {
         self.program.audio.reset_loudness();
         self.source.close();
         // The old project's clips are open nowhere any more: they can be renamed, their card ejected.
+        self.strips.closed();
         splice_raw::bridge::pool().end_all();
         self.timeline = TimelineView::default();
         self.inspector = InspectorState::default();
@@ -1339,6 +1340,7 @@ impl SpliceApp {
         for r in results {
             match r.result {
                 Ok(info) => {
+                    self.raw_again.answered(&r.path);
                     if let Some(shape) = &info.shape {
                         self.program.renderer.know(&r.path, shape);
                     }

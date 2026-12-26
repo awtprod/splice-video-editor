@@ -35,8 +35,10 @@ use wire::{Answer, Ask, ClipInfo, LibraryInfo, Look, MAX_SIDE, PROTOCOL, Spare, 
 /// limit for all of them together: a clip always gets the picture it is asked for and the next one,
 /// one after the other, however large they are (170 MB each at 6K).
 pub const HELD_BYTES: u64 = 384 << 20;
-/// A clip asked for nothing for this long holds no pictures any more.
+/// A clip asked for nothing for this long holds no pictures any more ([`Limits::rest`]).
 pub const REST: Duration = Duration::from_secs(2);
+/// Where the pictures are shown or exported slower than that, it holds them for longer, up to this.
+const LONG_REST: Duration = Duration::from_secs(10);
 /// Pictures developed at once and finished ones kept, for one clip, however small they are.
 const MOST_AT_ONCE: u64 = 4;
 const MOST_READY: usize = 12;
@@ -112,6 +114,8 @@ pub struct Limits {
     pub processes: usize,
     /// A process nobody asked anything of for this long ends.
     pub idle: Duration,
+    /// A clip nobody asked anything of for this long lets go of its pictures ([`rest_after`]).
+    pub rest: Duration,
     /// The longest a library may take to load and open a clip.
     pub start: Duration,
     /// The longest it may say nothing while pictures are asked of it: for the monitor, and for an
@@ -128,6 +132,7 @@ impl Default for Limits {
         Limits {
             processes: 16,
             idle: Duration::from_secs(60),
+            rest: REST,
             start: Duration::from_secs(30),
             silence: Duration::from_secs(15),
             export_silence: Duration::from_secs(60),
@@ -218,6 +223,8 @@ struct State {
     /// The last answer, or the first question after a quiet time.
     heard: Instant,
     used: Instant,
+    /// How long nobody asked anything between two questions, lately.
+    gap: Duration,
     users: usize,
     end: Option<End>,
     to: Option<Sender<(Ask, Vec<u8>)>>,
@@ -422,6 +429,7 @@ impl Session {
             next: 2,
             heard: now,
             used: now,
+            gap: Duration::ZERO,
             users: 0,
             end: None,
             to: Some(to),
@@ -734,8 +742,9 @@ impl Pool {
         lock(&self.inner).share.started.load(Ordering::Relaxed)
     }
 
-    /// Ends every process now (the project was closed): no clip is open any more. What a monitor or
-    /// an import waits for is given up ([`Error::Cancelled`]); an export goes on with a new process.
+    /// Ends every process now (the project was closed): no clip is open any more. A picture a monitor
+    /// waits for, and what was asked with [`Pool::until_ended`], is given up ([`Error::Cancelled`]);
+    /// an export goes on with a new process, also one that is only opening its clips.
     pub fn end_all(&self) {
         let all: Vec<_> = {
             let mut inner = lock(&self.inner);
@@ -769,7 +778,8 @@ impl Pool {
         }
     }
 
-    /// What a clip says about itself, and the library that read it.
+    /// What a clip says about itself, and the library that read it. For the project that is open,
+    /// `cancel` is [`Pool::until_ended`]; an export's goes on when that is closed.
     pub fn info(&self, clip: &Clip, cancel: &AtomicBool) -> Result<(ClipInfo, LibraryInfo)> {
         self.with(clip, false, cancel, None, |_, st| st.open.clone().map(Ok))
     }
@@ -834,7 +844,8 @@ impl Pool {
             let inner = lock(&self.inner);
             (inner.limits, inner.over.clone())
         };
-        let stops: &[&AtomicBool] = if export { &[cancel] } else { &[cancel, &over] };
+        // (A clip's own answers are asked for by exports too: who asks for a project gives `cancel`.)
+        let stops: &[&AtomicBool] = if export || wanted.is_none() { &[cancel] } else { &[cancel, &over] };
         let silence = if export { limits.export_silence } else { limits.silence };
         let since = Instant::now();
         let mut again = false;
@@ -885,6 +896,10 @@ impl Pool {
             if let Some(s) = inner.sessions.get(clip) {
                 let mut st = lock(&s.state);
                 if st.end.is_none() {
+                    if st.users == 0 {
+                        // (Several questions may belong to one picture: it is forgotten slowly.)
+                        st.gap = st.used.elapsed().max(st.gap * 3 / 4);
+                    }
                     st.users += 1;
                     st.used = Instant::now();
                     return Ok(Some(Busy(s.clone())));
@@ -975,6 +990,12 @@ impl Inner {
     }
 }
 
+/// When a clip lets go of its pictures: after `rest`, but not while it is only asked slowly (`gap`
+/// between two questions), or what is ready for the next picture would be developed again each time.
+fn rest_after(rest: Duration, gap: Duration) -> Duration {
+    rest.max((gap * 2).min(LONG_REST))
+}
+
 /// Ends what is unused, on a thread that lives as long as there are processes.
 fn tend(pool: Weak<Mutex<Inner>>) {
     let tending = pool.clone();
@@ -984,11 +1005,11 @@ fn tend(pool: Weak<Mutex<Inner>>) {
             let mut gone = Vec::new();
             let nap = {
                 let mut inner = lock(&p);
-                let idle = inner.limits.idle;
+                let (idle, rest) = (inner.limits.idle, inner.limits.rest);
                 gone.extend(inner.sessions.extract_if(|_, s| {
                     let mut st = lock(&s.state);
                     let unused = st.used.elapsed();
-                    if st.users == 0 && unused > REST.min(idle) {
+                    if st.users == 0 && unused > rest_after(rest, st.gap).min(idle) {
                         st.rest();
                     }
                     st.users == 0 && unused > idle
@@ -999,7 +1020,7 @@ fn tend(pool: Weak<Mutex<Inner>>) {
                 if inner.sessions.is_empty() {
                     inner.tending = false;
                 }
-                (idle / 4).clamp(Duration::from_millis(20), Duration::from_secs(1))
+                (idle / 4).min(rest / 2).clamp(Duration::from_millis(20), Duration::from_secs(1))
             };
             let last = !lock(&p).tending;
             for (_, s) in gone {
@@ -1343,6 +1364,14 @@ mod tests {
         assert_eq!((at_once(&c(3840, 2160), 1, one), at_once(&c(3840, 2160), 1, nine)), (4, 1));
         assert_eq!((at_once(&c(6144, 3456), 1, one), at_once(&c(6144, 3456), 2, nine)), (2, 1));
         assert_eq!(at_once(&c(16384, 16384), 1, one), 1);
+    }
+
+    #[test]
+    fn a_clip_that_is_shown_slowly_keeps_its_pictures_for_longer() {
+        let s = Duration::from_secs;
+        for (gap, after) in [(0, 2), (1, 2), (3, 6), (5, 10), (3600, 10)] {
+            assert_eq!(rest_after(REST, s(gap)), s(after), "{gap}");
+        }
     }
 
     /// One that hangs costs half a minute: not again every minute.

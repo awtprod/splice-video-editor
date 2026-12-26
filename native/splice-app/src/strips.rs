@@ -278,9 +278,17 @@ impl Strips {
     /// past. Each may be a run of a maker's program.
     fn give_up(&mut self) {
         self.frame += 1;
+        self.give_up_asked_before(self.frame - 1);
+    }
+
+    /// The project was closed: no RAW picture of it is made any more.
+    pub fn closed(&mut self) {
+        self.give_up_asked_before(u64::MAX);
+    }
+
+    fn give_up_asked_before(&mut self, frame: u64) {
         let Some(q) = &self.raw else { return };
-        let last = self.frame - 1;
-        let gone = |k: &ThumbKey, asked: u64| k.raw.is_some() && asked < last;
+        let gone = |k: &ThumbKey, asked: u64| k.raw.is_some() && asked < frame;
         if !self.pending.iter().any(|(k, f)| gone(k, *f)) {
             return;
         }
@@ -551,6 +559,27 @@ pub fn waveform(path: &Path) -> Option<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A closed project's RAW pictures are not made any more, neither the one at work nor those waiting.
+    #[test]
+    fn nothing_is_made_for_a_closed_project() {
+        let (mut s, q) = (Strips::new(0), Queue::new());
+        let m = serde_json::json!({"id": "r", "name": "r", "src": "/gone/r.dng", "type": "video", "duration": "1", "raw": true});
+        let m: Arc<splice_model::schema::Media> = Arc::new(serde_json::from_value(m).unwrap());
+        let key = |at: i64| {
+            let raw = Some(Arc::new(RawOf::new(None, m.clone(), None, true, Some(1))));
+            ThumbKey { path: "/gone/r.dng".into(), ms: at, reading: Reading::default(), hidden: false, raw }
+        };
+        let (now, waits) = (key(1), key(2));
+        q.jobs.lock().unwrap().0.push_back(Job::Thumb(waits.clone()));
+        *q.now.lock().unwrap() = Some(now.clone());
+        s.pending.extend([(now, 1), (waits, 1)]);
+        s.raw = Some(q.clone());
+        s.closed();
+        assert!(q.jobs.lock().unwrap().0.is_empty() && q.now.lock().unwrap().is_none());
+        assert_eq!(s.pending(), 0);
+        s.raw = None;
+    }
 
     #[test]
     fn a_hiding_clips_thumbnail_is_covered_as_it_is_made() {

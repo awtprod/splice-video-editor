@@ -26,7 +26,7 @@ fn main() -> std::process::ExitCode {
     }
     if args.iter().any(|a| a == "--list") {
         println!(
-            "a_clip_recovers_when_its_file_is_good: test\na_clip_being_opened_goes_with_its_project: test\na_clip_that_comes_back_gets_its_thumbnail_and_its_proxy: test"
+            "a_clip_recovers_when_its_file_is_good: test\na_clip_inside_an_open_nest_recovers_around_it_too: test\na_clip_being_opened_goes_with_its_project: test\na_clip_that_comes_back_gets_its_thumbnail_and_its_proxy: test"
         );
         return std::process::ExitCode::SUCCESS;
     }
@@ -41,13 +41,15 @@ fn main() -> std::process::ExitCode {
     std::fs::create_dir_all(dir.join("data")).unwrap();
     println!("a_clip_recovers_when_its_file_is_good");
     a_clip_recovers_when_its_file_is_good(&dir);
+    println!("a_clip_inside_an_open_nest_recovers_around_it_too");
+    a_clip_inside_an_open_nest_recovers_around_it_too(&dir);
     println!("a_clip_being_opened_goes_with_its_project");
     a_clip_being_opened_goes_with_its_project(&dir);
     println!("a_clip_that_comes_back_gets_its_thumbnail_and_its_proxy");
     a_clip_that_comes_back_gets_its_thumbnail_and_its_proxy(&dir);
     pool().end_all();
     let _ = std::fs::remove_dir_all(&dir);
-    println!("test result: ok. 3 passed");
+    println!("test result: ok. 4 passed");
     std::process::ExitCode::SUCCESS
 }
 
@@ -159,6 +161,38 @@ fn a_clip_recovers_when_its_file_is_good(dir: &Path) {
     step_until(&mut h, "it is gone", |a| said(a)[1]);
     std::fs::write(&file, &whole).unwrap();
     step_until(&mut h, "it is back", |a| said(a) == [false, false]);
+    // What an item says already stays, whatever the file says when it is read again.
+    ClipFile { frames: 24, rate: 12.0, ..good }.write(&file);
+    let had = item(h.state());
+    h.state_mut().prober.probe(file, Some(id.clone()));
+    common::wait_probes(h.state_mut());
+    assert!(item(h.state()) == had);
+}
+
+/// Good again while the sequence with the clip is stepped into: the sequences around it learn its
+/// length as well, and stepping out is no edit.
+fn a_clip_inside_an_open_nest_recovers_around_it_too(dir: &Path) {
+    let Some((app, rs)) = common::gui::gpu_app(&dir.join("app3")) else { return };
+    let mut h = harness(app, Some(rs), [1366.0, 768.0]);
+    let file = dir.join("B001.braw");
+    ClipFile { open: "fail", ..ClipFile::default() }.write(&file);
+    run(&mut h, Command::Import(vec![file.clone()]));
+    common::wait_probes(h.state_mut());
+    let id = common::media_id(h.state(), &file);
+    h.state_mut().open_source(&id, None).unwrap();
+    run(&mut h, Command::Place(PlaceMode::Append));
+    run(&mut h, Command::Action(Action::SelectAll));
+    run(&mut h, Command::Nest("Inner".into()));
+    let nest = h.state().doc.project().media.iter().find(|m| m.nested_project.is_some()).unwrap().id.clone();
+    run(&mut h, Command::EnterNest(nest.clone()));
+    assert_eq!(h.state().doc.nests.len(), 1);
+    ClipFile::default().write(&file);
+    let rate = |p: &splice_model::schema::Project| p.media.iter().find(|m| m.id == id).map(|m| m.fps);
+    step_until(&mut h, "its rate comes", |a| rate(a.doc.project()) == Some(Some(24.0)));
+    let around = h.state().doc.nests[0].parent.project().clone();
+    assert_eq!(rate(&around), Some(Some(24.0)), "the item in the bins");
+    let inner = around.media_by_id(&nest).and_then(|m| m.nested_project.clone()).unwrap();
+    assert_eq!(rate(&inner), Some(Some(24.0)), "the item in the nest");
 }
 
 /// A clip whose opening hangs: a new project ends its process at once, and nothing starts it again.
@@ -173,7 +207,8 @@ fn a_clip_being_opened_goes_with_its_project(dir: &Path) {
     run(&mut h, Command::Place(PlaceMode::Append));
     ClipFile { open: "hang", ..ClipFile::default() }.write(&file);
     let before = pool().started();
-    // The monitors open it, and so does reading it again.
+    // The monitors open it, and so do reading it again, its thumbnails and the RAW section.
+    run(&mut h, Command::Action(Action::SelectAll));
     h.state_mut().open_source(&id, None).unwrap();
     h.state_mut().prober.probe(file.clone(), Some(id));
     run(&mut h, Command::Seek(FrameRate::whole(24).unwrap().frames(7)));
@@ -207,7 +242,7 @@ fn moved(from: &Path, to: &Path) {
 /// is what the monitor shows when the library is gone.
 fn a_clip_that_comes_back_gets_its_thumbnail_and_its_proxy(dir: &Path) {
     use splice_app::proxies::{Do, State};
-    let Some((mut app, rs)) = common::gui::gpu_app(&dir.join("app3")) else { return };
+    let Some((mut app, rs)) = common::gui::gpu_app(&dir.join("app4")) else { return };
     app.prefs.proxies_on_import = splice_app::proxies::OnImport::AboveHd;
     app.prefs.bin_thumbnails = true;
     let mut h = harness(app, Some(rs), [1366.0, 768.0]);
@@ -268,7 +303,7 @@ fn a_clip_that_comes_back_gets_its_thumbnail_and_its_proxy(dir: &Path) {
     assert_eq!(h.state().proxies.jobs().len(), 1);
     // A project opened without the library: the pictures kept from before; without those none, until the
     // library is there.
-    let project = dir.join("app3/saved.splice");
+    let project = dir.join("app4/saved.splice");
     run(&mut h, Command::SaveAs(project.clone()));
     common::settle(h.state_mut());
     let reopened = |h: &mut Harness<'_, SpliceApp>| {
@@ -284,7 +319,7 @@ fn a_clip_that_comes_back_gets_its_thumbnail_and_its_proxy(dir: &Path) {
     moved(&away, &folder);
     let rate = FrameRate::whole(24).unwrap();
     run(&mut h, Command::NewProject { name: "N".into(), width: 1920, height: 1080, rate });
-    std::fs::remove_dir_all(dir.join("app3/config/raw-thumbnails")).unwrap();
+    std::fs::remove_dir_all(dir.join("app4/config/raw-thumbnails")).unwrap();
     h.state_mut().forget_media(&next);
     reopened(&mut h);
     assert!(!h.state().thumbs.contains_key(&id));
@@ -314,6 +349,26 @@ fn a_clip_that_comes_back_gets_its_thumbnail_and_its_proxy(dir: &Path) {
     common::wait_probes(h.state_mut());
     run(&mut h, Command::Proxies(Do::Cancel(id)));
     let t = Instant::now();
+    // (Far less than a decoder may be silent.)
+    step_until(&mut h, "the next one's turn", |a| {
+        job(a, "F001.braw").is_some_and(|j| matches!(j.state, State::Working | State::Done))
+    });
+    assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
     step_until(&mut h, "the last one", |a| job(a, "F001.braw").is_some_and(|j| j.state == State::Done));
-    assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+
+    // Proxies are not of the open project: one goes on when that is closed while its clip is opened.
+    h.state_mut().prefs.proxies_on_import = splice_app::proxies::OnImport::Never;
+    let slow = dir.join("G001.braw");
+    ClipFile { open: "slow", width: 2048, height: 1152, frames: 6, ..ClipFile::default() }.write(&slow);
+    run(&mut h, Command::Import(vec![slow.clone()]));
+    common::wait_probes(h.state_mut());
+    step_until(&mut h, "its thumbnail", |a| a.strips.pending() == 0);
+    pool().end_all();
+    let id = common::media_id(h.state(), &slow);
+    run(&mut h, Command::Proxies(Do::Make(vec![id])));
+    step_until(&mut h, "it is being opened", |a| {
+        job(a, "G001.braw").is_some_and(|j| j.state == State::Working) && !pool().running().is_empty()
+    });
+    run(&mut h, Command::NewProject { name: "Next".into(), width: 1920, height: 1080, rate });
+    step_until(&mut h, "it is made all the same", |a| job(a, "G001.braw").is_some_and(|j| j.state == State::Done));
 }

@@ -285,7 +285,7 @@ fn settings_of_the_clip_reach_the_picture_and_misses_are_named() {
         assert!(n[0].contains("shot: Blackmagic's library can't apply ISO, gamma"), "{n:?}");
         // What a panel asks of the file.
         let p = project(json!([media("m", &a, json!({}))]), json!([]));
-        let facts = splice_engine::camera_raw::facts(&p.media[0], &a).unwrap();
+        let facts = splice_engine::camera_raw::facts(&p.media[0], &a, &Default::default()).unwrap();
         assert!(matches!(&facts.decoder, splice_engine::camera_raw::Decoder::Library(v) if !v.is_empty()), "{facts:?}");
         assert!(facts.off("iso").is_none() && facts.no_picker().is_some());
 
@@ -577,7 +577,8 @@ fn a_clip_that_cannot_be_read_yet_is_not_opened_for_every_picture_either() {
             let mut r = room(&gpu);
             let (before, begun) = (pool().started(), std::time::Instant::now());
             let mut drawn = 0;
-            while begun.elapsed() < Duration::from_millis(3500) {
+            // (Longer where the machine draws slowly.)
+            while begun.elapsed() < Duration::from_millis(3500) || drawn <= 20 {
                 std::fs::OpenOptions::new().append(true).open(&f).unwrap().write_all(b"\n").unwrap();
                 let (px, notices) = r.try_draw(&p, drawn % 48, Strictness::Monitor).unwrap();
                 let readable = name == "always.braw";
@@ -590,7 +591,7 @@ fn a_clip_that_cannot_be_read_yet_is_not_opened_for_every_picture_either() {
             // looked at again by itself.)
             let opened = pool().started() - before;
             let most = 5 + 3 * (begun.elapsed().as_secs() / 5);
-            assert!(opened <= most && drawn > 20, "{name}: {drawn} pictures, {opened} openings");
+            assert!(opened <= most, "{name}: {drawn} pictures, {opened} openings");
             std::fs::write(&f, &whole).unwrap();
             soon("the whole clip is shown", || {
                 let (px, notices) = r.try_draw(&p, 6, Strictness::Monitor).unwrap();

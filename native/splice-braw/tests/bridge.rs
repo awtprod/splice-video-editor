@@ -335,6 +335,28 @@ fn closing_ends_everything_but_an_export() {
     assert!(left.len() == 1 && left[0].1 == b.path, "{left:?}");
 }
 
+/// Nor an export that is only opening its clips: it asks what they are before their first picture.
+#[test]
+fn closing_does_not_end_an_export_that_opens_its_clips() {
+    let f = Folder::new("opening");
+    let bridge = f.bridge(Release::Six);
+    let pool = Pool::new(Limits::default());
+    let clip = f.clip(&bridge, "a.braw", &ClipFile { open: "slow", ..ClipFile::default() });
+    std::thread::scope(|s| {
+        let export = s.spawn(|| {
+            let (info, _) = pool.info(&clip, &never())?;
+            pool.frame(&clip, &shot(1, 4), &[2, 3], true, &never()).map(|p| (info.frames, number(&p)))
+        });
+        // The project is closed, and the next one, each time while the clip is being opened.
+        for n in 1..=2 {
+            soon("it is being opened", || pool.started() == n && pool.running().len() == 1);
+            pool.end_all();
+        }
+        assert_eq!(export.join().unwrap().unwrap(), (48, Some(1)));
+        assert_eq!(pool.started(), 3);
+    });
+}
+
 /// The time nobody asks for anything is not a library's silence.
 #[test]
 fn a_rest_between_two_pictures_is_no_hang() {
@@ -393,7 +415,7 @@ fn the_memory_is_one_for_all_clips_and_let_go() {
     let there = pool.running().len();
     let t = Instant::now();
     soon("the pictures are let go", || pool.held() == 0);
-    assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(12), "{:?}", t.elapsed());
     assert_eq!(pool.running().len(), there, "the clips stay open");
     assert_eq!(number(&pool.frame(&clips[0], &shot(4, 1), &[], false, &never()).unwrap()), Some(4));
 }
@@ -456,7 +478,8 @@ fn a_picture_is_developed_once() {
     ] {
         let c = ClipFile { width, height, frames, slow_ms: 2, shuffle: true, ..ClipFile::default() };
         let clips: Vec<_> = (0..clips).map(|i| f.clip(&bridge, &format!("{width} {scale} {i}.braw"), &c)).collect();
-        let pool = Pool::new(Limits::default());
+        // (However slow this machine is: none is at rest.)
+        let pool = Pool::new(Limits { rest: Duration::from_secs(60), ..Limits::default() });
         for n in 0..frames {
             let ahead: Vec<u64> = (n + 1..frames).take(8).collect();
             for c in &clips {
@@ -469,9 +492,26 @@ fn a_picture_is_developed_once() {
         let shown = frames * clips.len() as u64;
         let each = pool.asked() as f64 / shown as f64;
         println!("{} x {width} at 1/{scale}: {each:.2} developed for each shown", clips.len());
-        // (More where the computer is so slow that a clip counts as stopped before its turn comes.)
-        assert!(each <= 1.25, "{} x {width} at 1/{scale}: {each:.2} developed for each shown", clips.len());
+        assert!(each <= 1.2, "{} x {width} at 1/{scale}: {each:.2} developed for each shown", clips.len());
     }
+}
+
+/// Shown slower than a clip comes to rest (a slow machine, an export with much to do for each
+/// picture), what was made ready for the next pictures is still there for them.
+#[test]
+fn pictures_shown_slowly_are_developed_once_too() {
+    let f = Folder::alone("slowly");
+    let rest = Duration::from_millis(100);
+    let pool = Pool::new(Limits { rest, ..Limits::default() });
+    let clip = f.clip(&f.bridge(Release::Six), "a.braw", &ClipFile { frames: 20, ..ClipFile::default() });
+    for n in 0..20 {
+        let ahead: Vec<u64> = (n + 1..20).take(8).collect();
+        assert_eq!(number(&pool.frame(&clip, &shot(n, 1), &ahead, false, &never()).unwrap()), Some(n));
+        std::thread::sleep(rest * 3);
+    }
+    // (The first rest is a rest: nobody can know yet.)
+    assert!(pool.asked() <= 20 + 2 * 8, "{} developed for 20", pool.asked());
+    soon("then they are let go", || pool.held() == 0);
 }
 
 /// The share of a clip that stopped goes back to those that play, and what was asked for and shown
@@ -480,7 +520,8 @@ fn a_picture_is_developed_once() {
 fn a_clip_has_the_memory_of_those_at_rest() {
     let f = Folder::alone("share");
     let bridge = f.bridge(Release::Six);
-    let pool = Pool::new(Limits::default());
+    // (However slow this machine is: none is at rest before it is said.)
+    let pool = Pool::new(Limits { rest: Duration::from_secs(60), ..Limits::default() });
     // 42 MB a picture.
     let c = ClipFile { width: 3072, height: 1728, frames: 60, ..ClipFile::default() };
     let clips: Vec<_> = (0..4).map(|i| f.clip(&bridge, &format!("{i}.braw"), &c)).collect();
@@ -490,30 +531,31 @@ fn a_clip_has_the_memory_of_those_at_rest() {
     };
     let one = 3072 * 1728 * 8;
     let fits = HELD_BYTES / one;
-    let rests = || std::thread::sleep(Duration::from_millis(200));
+    // It comes to hold so much, and no more than that.
+    let holds = |what: &str, bytes: u64| {
+        soon(what, || pool.held() == bytes);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(pool.held(), bytes, "{what}");
+    };
     // Alone: as many as fit, counted before they have come.
     ask(&clips[0], 0);
-    soon("one has room for many", || pool.held() >= fits * one);
-    rests();
-    assert_eq!((pool.held(), pool.asked()), (fits * one, 1 + fits));
+    holds("one has room for many", fits * one);
+    assert_eq!(pool.asked(), 1 + fits);
     // All that was shown is wanted again afterwards.
     for n in 1..12 {
         ask(&clips[0], n);
     }
     ask(&clips[0], 0);
-    soon("they are asked for again", || pool.held() >= fits * one);
-    rests();
-    assert_eq!(pool.held(), fits * one);
+    holds("it has them again", fits * one);
     // Beside three others each has a quarter, though these pictures were all shown before.
     let share = 4 * (HELD_BYTES / 4 / one);
     assert!(share < fits);
     for n in 1..4 {
         clips.iter().for_each(|c| ask(c, n));
     }
-    soon("each has its next ones", || pool.held() >= share * one);
-    rests();
-    assert_eq!(pool.held(), share * one, "and no more");
+    holds("each has its next ones, and no more", share * one);
     // They stop, and one goes on.
+    pool.set_limits(Limits::default());
     soon("the pictures are let go", || pool.held() == 0);
     ask(&clips[0], 20);
     soon("it has room for many again", || pool.held() >= fits * one);
@@ -552,8 +594,9 @@ fn clips_being_opened_go_too() {
             let mut waits = Vec::new();
             for (i, c) in clips.iter().enumerate() {
                 let pool = &pool;
+                let of_this_project = &of_this_project;
                 waits.push(s.spawn(move || match i % 2 {
-                    0 => pool.info(c, &never()).map(|_| ()),
+                    0 => pool.info(c, of_this_project).map(|_| ()),
                     _ => pool.frame(c, &shot(1, 1), &[2, 3], false, &never()).map(|_| ()),
                 }));
             }
@@ -579,8 +622,8 @@ fn clips_being_opened_go_too() {
         for round in 0..25u64 {
             std::thread::scope(|s| {
                 let waits = [0, 1, 2].map(|i| {
-                    let (c, pool) = (&clips[i], &pool);
-                    s.spawn(move || pool.info(c, &never()).map(|_| ()))
+                    let (c, pool, of_this_project) = (&clips[i], &pool, pool.until_ended());
+                    s.spawn(move || pool.info(c, &of_this_project).map(|_| ()))
                 });
                 std::thread::sleep(Duration::from_micros(400 * round));
                 pool.end_all();
@@ -870,6 +913,10 @@ fn the_newest_library_found_is_used() {
         let (unnamed, moved) = (put("d", Release::SixUnnamed), put("e", Release::Moved));
         let gone = d.join("nothing").join(splice_braw_standin::file_name());
         let version = |f: &splice_raw::bridge::Found| f.info.as_ref().map(|i| i.version.clone());
+        // (Each is asked alone first: beside one that works, a slow machine's would not be waited for.)
+        for one in [&five, &six, &unnamed] {
+            assert_eq!(find_in(vec![one.clone()]).library.as_ref(), Some(one));
+        }
         for all in [[&two, &five, &six, &gone, &moved], [&moved, &six, &gone, &five, &two]] {
             let f = find_in(all.into_iter().cloned().collect());
             assert_eq!((f.library.as_ref(), version(&f).as_deref()), (Some(&six), Some("6.0.1")));

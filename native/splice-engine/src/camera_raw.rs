@@ -3,6 +3,7 @@
 //! white balance picked from the sensor's own values.
 
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use splice_media::camera::{CameraCurve, Levels};
 use splice_media::{ColorInfo, ColorOverride, Primaries, Transfer};
@@ -43,17 +44,17 @@ pub struct Facts {
 }
 
 /// Reads what is to know of the file `path`, which `m` plays (`None`: not camera RAW). It may start a
-/// decoder: not for an interface's thread.
-pub fn facts(m: &Media, path: &Path) -> Option<Facts> {
+/// decoder: not for an interface's thread. Given up with `cancel` (what it says then is not to be kept).
+pub fn facts(m: &Media, path: &Path, cancel: &AtomicBool) -> Option<Facts> {
     let format = crate::raw::RawState::new(0).format(m, path)?;
-    let decoder = match open_source(m, path, format, None, None) {
+    let decoder = match open_source(m, path, format, None, Some(cancel)) {
         Err(e) => Decoder::Failing(e.to_string()),
         Ok(s) => match s.kind {
             Kind::Dng { .. } => Decoder::Splice,
             Kind::Bayer => Decoder::ProresRaw,
             Kind::Vendor { exe, .. } => Decoder::Program(Tool::of(&exe)),
             Kind::Bridge(c) => {
-                let info = splice_raw::bridge::pool().info(&c, &Default::default());
+                let info = splice_raw::bridge::pool().info(&c, cancel);
                 Decoder::Library(info.map(|(_, l)| l.version).unwrap_or_default())
             }
             Kind::Missing(why) => Decoder::Missing(why),

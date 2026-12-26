@@ -397,6 +397,7 @@ fn open(path: &std::path::Path) -> Option<&'static Clip> {
         Some("hang") => loop {
             std::thread::park();
         },
+        Some("slow") => std::thread::sleep(std::time::Duration::from_millis(400)),
         Some("crash") => die("told to go down on opening"),
         _ => {}
     }

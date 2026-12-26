@@ -20,6 +20,11 @@ use crate::probe::ProbeInfo;
 /// How often it is looked, at most.
 pub const EVERY: Duration = Duration::from_secs(2);
 
+/// A clip its decoder could not open, though neither has changed since, is tried again after this,
+/// then after twice as long each time: the computer may have been too busy for a decoder's process.
+const TRY_AGAIN: Duration = Duration::from_secs(20);
+const TRY_AGAIN_MOST: Duration = Duration::from_secs(600);
+
 /// What reading a clip depends on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Seen {
@@ -50,8 +55,29 @@ pub struct RawAgain {
     next: Option<Instant>,
     /// The last look, and the one before it.
     last: HashMap<PathBuf, (Seen, Option<Seen>)>,
-    /// As each file was when it was last read again.
+    /// The files being read again, as each was when that was asked.
     read: HashMap<PathBuf, Seen>,
+    /// When one that has not changed is tried again, and how long that waits.
+    tries: HashMap<PathBuf, (Instant, Duration)>,
+}
+
+impl RawAgain {
+    /// `path` was read. (What the items know says from here on whether to read it again: a decoder
+    /// may go, come back, go, and be the same again.)
+    pub(crate) fn answered(&mut self, path: &Path) {
+        self.read.remove(path);
+    }
+
+    /// Whether a clip that has not changed is due to be tried again.
+    fn due(&mut self, path: &Path, now: Instant) -> bool {
+        let (at, wait) = self.tries.entry(path.to_path_buf()).or_insert((now + TRY_AGAIN, TRY_AGAIN));
+        let due = now >= *at;
+        if due {
+            *wait = (*wait * 2).min(TRY_AGAIN_MOST);
+            *at = now + *wait;
+        }
+        due
+    }
 }
 
 impl SpliceApp {
@@ -79,6 +105,7 @@ impl SpliceApp {
         }
         self.raw_again.last.retain(|p, _| paths.contains(p));
         self.raw_again.read.retain(|p, _| paths.contains(p));
+        self.raw_again.tries.retain(|p, _| paths.contains(p));
         let (tx, rx) = channel();
         let look = move || {
             let all = paths.into_iter().map(|p| {
@@ -125,8 +152,9 @@ impl SpliceApp {
             // changing until now it may only take when it has rested.)
             draw |= !settled || before != last;
             if settled && self.raw_again.read.get(&path) != Some(&seen) {
+                let due = seen.decoder.0 && self.raw_again.due(&path, Instant::now());
                 let changed =
-                    |i: &ProbeInfo| i.path == path && i.no_picture.is_some() && i.seen.as_ref() != Some(&seen);
+                    |i: &ProbeInfo| i.path == path && i.no_picture.is_some() && (due || i.seen.as_ref() != Some(&seen));
                 let of: Vec<_> = self.probed.iter().filter(|(_, i)| changed(i)).map(|(id, _)| id.clone()).collect();
                 if !of.is_empty() {
                     self.raw_again.read.insert(path.clone(), seen.clone());
@@ -193,4 +221,19 @@ fn learnt(m: &Media, info: &ProbeInfo) -> Media {
         }
     }
     m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_that_did_not_change_is_tried_again_ever_more_seldom() {
+        let (mut a, p, t) = (RawAgain::default(), Path::new("/gone/A001.braw"), Instant::now());
+        let tried: Vec<u64> = (0..200).filter(|s| a.due(p, t + Duration::from_secs(*s))).collect();
+        assert_eq!(tried, [20, 60, 140]);
+        let late = t + Duration::from_secs(100_000);
+        assert!(a.due(p, late) && !a.due(p, late + Duration::from_secs(300)));
+        assert!(a.due(p, late + TRY_AGAIN_MOST));
+    }
 }

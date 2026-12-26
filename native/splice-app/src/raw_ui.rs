@@ -602,12 +602,14 @@ impl SpliceApp {
         }
         let (to, from) = channel();
         let ctx = ctx.clone();
+        let over = splice_raw::bridge::pool().until_ended();
         let spawned = std::thread::Builder::new().name("splice-raw-facts".into()).spawn(move || {
             for (m, path, was) in ask {
                 let now = stamp(&path);
                 let same = was.is_some() && now == was;
-                let looked = (!same).then(|| (engine::facts(&m, &path), now));
-                if to.send((path, looked)).is_err() {
+                let looked = (!same).then(|| (engine::facts(&m, &path, &over), now));
+                // (The project was closed: what is not known of its files is not asked any more.)
+                if over.load(std::sync::atomic::Ordering::Relaxed) || to.send((path, looked)).is_err() {
                     return;
                 }
                 ctx.request_repaint();
