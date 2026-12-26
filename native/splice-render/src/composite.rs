@@ -14,7 +14,6 @@
 //! (`textureLoad`, or `textureGather` for the 2×2 footprint of a bilinear tap: one fetch for
 //! four chroma samples) and normalised and interpolated in f32, honouring chroma siting.
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use splice_media::{AlphaMode, Family, Matrix, Primaries, Range, Transfer};
@@ -22,6 +21,7 @@ use splice_media::{AlphaMode, Family, Matrix, Primaries, Range, Transfer};
 use crate::colour::{BlendMode, ColourCache, LayerColour, ToneMap};
 use crate::convert::Linearize;
 use crate::finish::{Code, Finish, Finisher, Grid, Work};
+use crate::pipelines::{Ahead, Layouts, Want};
 use crate::upload::GpuFrame;
 use crate::{Error, Gpu, Result};
 
@@ -381,6 +381,8 @@ pub(crate) struct ShaderKey {
     secondaries: bool,
     /// It has colour work besides them.
     graded: bool,
+    /// That work goes from keyframe to keyframe.
+    next: bool,
     /// PQ/HLG tone mapped to SDR.
     tone_map: bool,
     /// A camera's log curve ([`crate::input`]).
@@ -427,33 +429,53 @@ impl ShaderKey {
 
     fn of(layer: &Layer<'_>, stage: Stage<'_>, settings: &ComposeSettings) -> Result<ShaderKey> {
         let key = ShaderKey::plain(layer, settings)?;
-        let code = Code::of(settings);
         Ok(match stage {
             Stage::Layer => key,
             Stage::Develop { .. } => ShaderKey { grain: false, code: None, ..key },
             Stage::Mattes => ShaderKey { mattes: true, grain: false, code: None, ..key },
-            Stage::Finished(f) => ShaderKey {
-                finished: true,
-                code: (key.grain || key.blend_space == BlendSpace::Linear).then_some(code),
-                family: 3,
-                slots: [None; 4],
-                planes: Vec::new(),
-                pixel_exact: f.grid.exact,
-                premultiplied: false,
-                transfer: Transfer::Bt709,
-                colour: false,
-                secondaries: false,
-                graded: false,
-                tone_map: false,
-                camera: false,
-                graphic: false,
-                target_primaries: false,
-                passthrough: false,
-                fx_key: 0,
-                fx_stab: false,
-                ..key
-            },
+            Stage::Finished(f) => key.finished(f.grid.exact, settings),
         })
+    }
+
+    /// A layer's key as it is drawn from its passes.
+    fn finished(self, exact: bool, settings: &ComposeSettings) -> ShaderKey {
+        ShaderKey {
+            finished: true,
+            code: (self.grain || self.blend_space == BlendSpace::Linear).then_some(Code::of(settings)),
+            family: 3,
+            slots: [None; 4],
+            planes: Vec::new(),
+            pixel_exact: exact,
+            premultiplied: false,
+            transfer: Transfer::Bt709,
+            colour: false,
+            secondaries: false,
+            graded: false,
+            next: false,
+            tone_map: false,
+            camera: false,
+            graphic: false,
+            target_primaries: false,
+            passthrough: false,
+            fx_key: 0,
+            fx_stab: false,
+            ..self
+        }
+    }
+
+    pub(crate) fn source(&self) -> String {
+        generate(self)
+    }
+
+    /// What of its pipeline is not in the shader: the layout and the blending.
+    pub(crate) fn fixed<'a>(&self, layouts: &'a Layouts) -> (&'a wgpu::PipelineLayout, Option<wgpu::BlendState>) {
+        let layout = match self {
+            _ if self.finished => &layouts.finished,
+            _ if self.working() => &layouts.full,
+            _ => &layouts.layer,
+        };
+        let over = !(self.working() && self.mode != BlendMode::Normal) && self.blend == Blend::Over;
+        (layout, over.then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING))
     }
 
     fn plain(layer: &Layer<'_>, settings: &ComposeSettings) -> Result<ShaderKey> {
@@ -536,6 +558,7 @@ impl ShaderKey {
             colour: !fx_matte && layer.colour.as_ref().is_some_and(|c| !c.is_identity()),
             secondaries: !fx_matte && layer.colour.as_ref().is_some_and(|c| c.secondaries.is_some()),
             graded: !fx_matte && layer.colour.as_ref().is_some_and(|c| !c.chain.is_identity()),
+            next: !fx_matte && layer.colour.as_ref().is_some_and(LayerColour::moves),
             camera: !fx_matte && settings.output == OutputMode::Linear && color.transfer.is_camera(),
             tone_map: !fx_matte
                 && settings.signal == SignalCurve::Sdr
@@ -1316,7 +1339,7 @@ fn layer_out(s: &mut String, key: &ShaderKey) {
 
 /// The colour chain's functions, with the secondaries' when the layer has them.
 fn chain_fns(s: &mut String, key: &ShaderKey) {
-    s.push_str(&crate::colour::chain_wgsl(key.secondaries));
+    s.push_str(&crate::colour::chain_wgsl(key.secondaries, key.graded, key.next));
     if key.secondaries {
         s.push_str(&crate::secondary::wgsl(key.fx_key != 0 || key.fx_masks, key.mattes));
     }
@@ -1575,7 +1598,7 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 
 /// The last pass of an adjustment with [`crate::finish`]: the finished picture over the one below
 /// it, by the opacity and the window.
-fn adjust_finished_shader(code: &Code) -> String {
+pub(crate) fn adjust_finished_shader(code: &Code) -> String {
     let mut s = String::from(TRANSFER_FNS);
     s.push_str(&code.wgsl());
     s.push_str(crate::finish::GRAIN_FNS);
@@ -1610,7 +1633,7 @@ fn adjust_shader(
     display: bool,
     windowed: bool,
     secondaries: bool,
-    graded: bool,
+    (graded, next): (bool, bool),
     mattes: bool,
 ) -> String {
     let mut s = String::from(TRANSFER_FNS);
@@ -1619,7 +1642,7 @@ fn adjust_shader(
     } else {
         "fn encode_w(l: f32) -> f32 { let a = abs(l); if (a < 0.018) { return l * 4.5; } return sgn(l) * (1.099 * pow(a, 0.45) - 0.099); }\nfn decode_w(e: f32) -> f32 { return sgn(e) * bt709_inverse_oetf(abs(e)); }\n"
     });
-    s.push_str(&crate::colour::chain_wgsl(secondaries));
+    s.push_str(&crate::colour::chain_wgsl(secondaries, graded, next));
     if secondaries {
         s.push_str(&crate::secondary::wgsl(windowed, mattes));
     }
@@ -1686,8 +1709,8 @@ struct AdjustParams {
 }
 
 /// What an adjustment pass is drawn for.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct AdjustKey {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct AdjustKey {
     space: BlendSpace,
     /// Display-referred.
     display: bool,
@@ -1695,28 +1718,26 @@ struct AdjustKey {
     secondaries: bool,
     /// It has colour work besides them.
     graded: bool,
+    /// That work goes from keyframe to keyframe.
+    next: bool,
     mattes: bool,
+}
+
+impl AdjustKey {
+    pub(crate) fn source(&self) -> String {
+        adjust_shader(self.space, self.display, self.windowed, self.secondaries, (self.graded, self.next), self.mattes)
+    }
 }
 
 /// Draws layers into a 16-bit float target. Pipelines are generated per pixel layout and kept.
 pub struct Compositor {
-    pipelines: HashMap<ShaderKey, wgpu::RenderPipeline>,
-    pipeline_layout: wgpu::PipelineLayout,
-    /// Groups 0–3: planes, parameters, colour tables, backdrop (working-signal pipelines).
-    full_layout: wgpu::PipelineLayout,
     colour: ColourCache,
     no_colour: wgpu::BindGroup,
     backdrop_layout: wgpu::BindGroupLayout,
     /// A copy of the target under a blend-mode layer, and its bind group.
     backdrop: Option<(wgpu::Texture, wgpu::BindGroup)>,
-    adjust: HashMap<AdjustKey, wgpu::RenderPipeline>,
-    /// The last pass of adjustments with a finish.
-    adjust_finished: HashMap<Code, wgpu::RenderPipeline>,
-    adjust_finished_layout: wgpu::PipelineLayout,
-    /// The passes of [`crate::finish`], and the layout a layer is drawn from them with.
+    /// The passes of [`crate::finish`], and the pipelines.
     finisher: Finisher,
-    finished_layout: wgpu::PipelineLayout,
-    adjust_layout: wgpu::PipelineLayout,
     adjust_uniform_layout: wgpu::BindGroupLayout,
     empty_bind: wgpu::BindGroup,
     uniform_layout: wgpu::BindGroupLayout,
@@ -1725,8 +1746,6 @@ pub struct Compositor {
     capacity: u64,
     staging: Vec<u8>,
     pub settings: ComposeSettings,
-    /// Shader variants compiled so far.
-    pub compiled: usize,
 }
 
 impl Compositor {
@@ -1745,11 +1764,6 @@ impl Compositor {
                 count: None,
             }],
         });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("composite"),
-            bind_group_layouts: &[Some(&gpu.frame_layout), Some(&uniform_layout)],
-            immediate_size: 0,
-        });
         let colour = ColourCache::new(gpu);
         let backdrop_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("backdrop"),
@@ -1763,16 +1777,6 @@ impl Compositor {
                 },
                 count: None,
             }],
-        });
-        let full_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("composite with colour"),
-            bind_group_layouts: &[
-                Some(&gpu.frame_layout),
-                Some(&uniform_layout),
-                Some(&colour.layout),
-                Some(&backdrop_layout),
-            ],
-            immediate_size: 0,
         });
         let no_colour = colour.empty(gpu);
         let empty_layout =
@@ -1795,47 +1799,35 @@ impl Compositor {
                 count: None,
             }],
         });
-        let adjust_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("adjust"),
-            bind_group_layouts: &[
-                Some(&empty_layout),
-                Some(&adjust_uniform_layout),
-                Some(&colour.layout),
-                Some(&backdrop_layout),
-            ],
-            immediate_size: 0,
-        });
         let finisher = Finisher::new(gpu);
-        let finished = |label, params: &wgpu::BindGroupLayout| {
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(label),
-                bind_group_layouts: &[
-                    Some(&finisher.drawn),
-                    Some(params),
-                    Some(&colour.layout),
-                    Some(&backdrop_layout),
-                ],
-                immediate_size: 0,
-            })
-        };
-        let finished_layout = finished("finished layer", &uniform_layout);
-        let adjust_finished_layout = finished("finished adjustment", &adjust_uniform_layout);
+        gpu.pipelines.layouts(|| {
+            let of = |label, groups: &[&wgpu::BindGroupLayout]| {
+                let bind_group_layouts: Vec<_> = groups.iter().copied().map(Some).collect();
+                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some(label),
+                    bind_group_layouts: &bind_group_layouts,
+                    immediate_size: 0,
+                })
+            };
+            let (frame, drawn) = (&gpu.frame_layout, &finisher.drawn);
+            let (params, adjusting, back) = (&uniform_layout, &adjust_uniform_layout, &backdrop_layout);
+            Layouts {
+                layer: of("composite", &[frame, params]),
+                full: of("composite with colour", &[frame, params, &colour.layout, back]),
+                finished: of("finished layer", &[drawn, params, &colour.layout, back]),
+                adjust: of("adjust", &[&empty_layout, adjusting, &colour.layout, back]),
+                adjust_finished: of("finished adjustment", &[drawn, adjusting, &colour.layout, back]),
+                pass: of("finish pass", &[&finisher.layout]),
+            }
+        });
         let capacity = 16;
         let (uniform, uniform_bind) = Self::uniforms(device, &uniform_layout, capacity);
         Compositor {
-            pipelines: HashMap::new(),
-            pipeline_layout,
-            full_layout,
             colour,
             no_colour,
             backdrop_layout,
             backdrop: None,
-            adjust: HashMap::new(),
-            adjust_finished: HashMap::new(),
-            adjust_finished_layout,
             finisher,
-            finished_layout,
-            adjust_layout,
             adjust_uniform_layout,
             empty_bind,
             uniform_layout,
@@ -1844,7 +1836,6 @@ impl Compositor {
             capacity,
             staging: Vec::new(),
             settings: ComposeSettings::default(),
-            compiled: 0,
         }
     }
 
@@ -1870,52 +1861,31 @@ impl Compositor {
         (uniform, bind)
     }
 
-    fn pipeline(&mut self, gpu: &Gpu, key: &ShaderKey) -> &wgpu::RenderPipeline {
-        if !self.pipelines.contains_key(key) {
-            let source = generate(key);
-            let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("layer"),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            });
-            let blend = match key.blend {
-                _ if key.working() && key.mode != BlendMode::Normal => None,
-                Blend::Over => Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                Blend::Replace => None,
-            };
-            let layout = match key {
-                _ if key.finished => &self.finished_layout,
-                _ if key.working() => &self.full_layout,
-                _ => &self.pipeline_layout,
-            };
-            let pipeline = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("layer"),
-                layout: Some(layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("vs"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some("fs"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: TARGET_FORMAT,
-                        blend,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
-                depth_stencil: None,
-                multisample: Default::default(),
-                multiview_mask: None,
-                cache: None,
-            });
-            self.compiled += 1;
-            self.pipelines.insert(key.clone(), pipeline);
-        }
-        &self.pipelines[key]
+    /// Pipelines drawn with so far.
+    pub fn compiled(&self) -> usize {
+        self.finisher.held.map.len()
+    }
+
+    /// Whether a composite waits for pipelines that are not made yet (the default). If not, they
+    /// are asked for, what they draw is left out, and the picture is [`Compositor::unfinished`]:
+    /// it must not be shown to anyone.
+    pub fn set_waits(&mut self, waits: bool) {
+        self.finisher.held.waits = waits;
+    }
+
+    /// Whether anything is missing in what was drawn since [`Compositor::start_over`].
+    pub fn unfinished(&self) -> bool {
+        !self.finisher.held.missing.is_empty()
+    }
+
+    /// Whether the pipelines missing then are there now: drawn again, the picture gets further.
+    pub fn can_go_on(&self, gpu: &Gpu) -> bool {
+        self.finisher.held.arrived(gpu)
+    }
+
+    /// A picture begins: nothing is missing in it.
+    pub fn start_over(&mut self) {
+        self.finisher.held.missing.clear();
     }
 
     /// Makes a target texture for composites of this size.
@@ -1983,6 +1953,37 @@ impl Compositor {
         if self.settings.output != OutputMode::Linear {
             return Err(Error::Unsupported("a blur, a mosaic or sharpening in a signal composite".into()));
         }
+        let most = gpu.device.limits().max_texture_dimension_2d;
+        let (mut alone, grid, unit) = Self::alone(layer, finish, &work, most);
+        let picture = self.finisher.take(gpu, grid.w, grid.h)?;
+        let develop = Stage::Develop { whole: !finish.alone };
+        self.draw_stages(gpu, &picture, &[(&alone, develop)], Some([0.0; 4]))?;
+        let mut fine = None;
+        if let Some(times) = Self::finer(&grid, &work, unit, most) {
+            let k = f64::from(1u32 << times);
+            alone.transform = grid.to.then(Affine::scale(k, k));
+            let picture = self.finisher.take(gpu, grid.w << times, grid.h << times)?;
+            self.draw_stages(gpu, &picture, &[(&alone, develop)], Some([0.0; 4]))?;
+            alone.transform = grid.to;
+            fine = Some((picture, times));
+        }
+        let mut mattes = Vec::new();
+        alone.blend = Blend::Replace;
+        for colour in work.mattes() {
+            let matte = self.finisher.take(gpu, grid.w, grid.h)?;
+            alone.colour = Some(colour);
+            self.draw_stages(gpu, &matte, &[(&alone, Stage::Mattes)], Some([0.0; 4]))?;
+            mattes.push(matte);
+        }
+        let middle = grid.to.apply(f64::from(layer.frame.width) / 2.0, f64::from(layer.frame.height) / 2.0);
+        let texture = self.passes(gpu, picture, fine, mattes, &work, unit, middle)?;
+        let bind = self.finisher.bind_drawn(gpu, &texture);
+        Ok(Some(Finished { texture, bind, grid }))
+    }
+
+    /// A layer as it is drawn alone for its passes, the picture it is drawn into, and the pixels
+    /// of a height in it, across and up. `most`: the largest texture.
+    fn alone<'a>(layer: &Layer<'a>, finish: &Finish, work: &Work<'_>, most: u32) -> (Layer<'a>, Grid, (f64, f64)) {
         let (w, h) = (f64::from(layer.frame.width), f64::from(layer.frame.height));
         let par = layer.frame.sample_aspect_ratio.map_or(1.0, |r| r.to_f64()).clamp(0.01, 100.0);
         let height = if finish.height > 0.0 { finish.height } else { h };
@@ -1999,10 +2000,8 @@ impl Compositor {
             let side = |s: f64| if s > 0.0 { crate::finish::reach(s) } else { 0.0 };
             (side(far.0 * height / par * sx), side(far.1 * height * sy))
         };
-        let most = gpu.device.limits().max_texture_dimension_2d;
         let grid = Grid::of(&layer.transform, part, pad, most);
         let unit = (height / par * grid.to.a.abs(), height * grid.to.e.abs());
-        let picture = self.finisher.take(gpu, grid.w, grid.h)?;
         let mut alone = Layer { graphic: layer.graphic, ..Layer::new(layer.frame, grid.to) };
         alone.colour = layer.colour.as_ref().and_then(crate::finish::colour_alone);
         alone.fx = layer.fx.as_ref().map(|f| crate::fx::LayerFx {
@@ -2010,33 +2009,81 @@ impl Compositor {
             stabilised: f.stabilised,
             ..Default::default()
         });
-        let develop = Stage::Develop { whole: !finish.alone };
-        self.draw_stages(gpu, &picture, &[(&alone, develop)], Some([0.0; 4]))?;
-        let times = crate::finish::finer(&grid);
-        let mut fine = None;
-        if times > 0 && (!work.hides.is_empty() || work.blurs_calm(unit)) {
-            let (w, h) = ((grid.w << times).min(most), (grid.h << times).min(most));
-            if (w, h) == (grid.w << times, grid.h << times) {
-                let k = f64::from(1u32 << times);
-                alone.transform = grid.to.then(Affine::scale(k, k));
-                let picture = self.finisher.take(gpu, w, h)?;
-                self.draw_stages(gpu, &picture, &[(&alone, develop)], Some([0.0; 4]))?;
-                alone.transform = grid.to;
-                fine = Some((picture, times));
-            }
-        }
-        let mut mattes = Vec::new();
+        (alone, grid, unit)
+    }
+
+    /// How often the picture is to be drawn twice as large too, for what is made from all of the
+    /// layer's pixels (`None`: not at all).
+    fn finer(grid: &Grid, work: &Work<'_>, unit: (f64, f64), most: u32) -> Option<u32> {
+        let times = crate::finish::finer(grid);
+        let needed = times > 0 && (!work.hides.is_empty() || work.blurs_calm(unit));
+        let (w, h) = ((grid.w << times).min(most), (grid.h << times).min(most));
+        (needed && (w, h) == (grid.w << times, grid.h << times)).then_some(times)
+    }
+
+    /// Adds what drawing `layer` takes to `ahead`, for [`Gpu::prepare`]. Of its frame only the
+    /// kind counts (its size, its layout and its colour), of its numbers only which there are.
+    pub fn ahead(&self, gpu: &Gpu, layer: &Layer<'_>, ahead: &mut Ahead) -> Result<()> {
+        let of = |layer: &Layer<'_>, stage| ShaderKey::of(layer, stage, &self.settings);
+        let mut add = |key| ahead.add(Want::Layer(Box::new(key)));
+        let none = Finish::default();
+        let finish = layer.finish.as_ref().unwrap_or(&none);
+        let Some(work) = Work::of(finish, layer.colour.as_ref()) else {
+            add(of(layer, Stage::Layer)?);
+            return Ok(());
+        };
+        let most = gpu.device.limits().max_texture_dimension_2d;
+        let (mut alone, grid, unit) = Self::alone(layer, finish, &work, most);
+        add(of(&alone, Stage::Develop { whole: !finish.alone })?);
         alone.blend = Blend::Replace;
         for colour in work.mattes() {
-            let matte = self.finisher.take(gpu, grid.w, grid.h)?;
             alone.colour = Some(colour);
-            self.draw_stages(gpu, &matte, &[(&alone, Stage::Mattes)], Some([0.0; 4]))?;
-            mattes.push(matte);
+            add(of(&alone, Stage::Mattes)?);
         }
-        let middle = grid.to.apply(w / 2.0, h / 2.0);
-        let texture = self.passes(gpu, picture, fine, mattes, &work, unit, middle)?;
-        let bind = self.finisher.bind_drawn(gpu, &texture);
-        Ok(Some(Finished { texture, bind, grid }))
+        add(of(layer, Stage::Layer)?.finished(grid.exact, &self.settings));
+        let code = Code::of(&self.settings);
+        let passes = work.passes(unit, Self::finer(&grid, &work, unit, most).is_some());
+        passes.into_iter().for_each(|p| ahead.add(Want::Pass(p, code)));
+        Ok(())
+    }
+
+    /// As [`Compositor::ahead`], for an adjustment: `windowed` as in [`Compositor::adjust_in`],
+    /// `finish` as in [`Compositor::adjust_finished`], on a frame of `height` pixels.
+    pub fn ahead_adjust(
+        &self,
+        colour: Option<&LayerColour>,
+        windowed: bool,
+        finish: Option<&Finish>,
+        height: u32,
+        ahead: &mut Ahead,
+    ) {
+        let empty = LayerColour { chain: Default::default(), mix: 0.0, secondaries: None };
+        let work = finish.and_then(|f| Work::of(f, colour));
+        if work.is_none() && finish.and_then(Finish::grain).is_none() {
+            ahead.add(Want::Adjust(self.adjust_key(colour.unwrap_or(&empty), windowed)));
+            return;
+        }
+        let own = colour.and_then(crate::finish::colour_alone);
+        ahead.add(Want::Adjust(self.adjust_key(own.as_ref().unwrap_or(&empty), true)));
+        let code = Code::of(&self.settings);
+        if let Some(work) = &work {
+            work.mattes().iter().for_each(|c| ahead.add(Want::Adjust(self.adjust_key(c, true))));
+            let unit = (f64::from(height), f64::from(height));
+            work.passes(unit, false).into_iter().for_each(|p| ahead.add(Want::Pass(p, code)));
+        }
+        ahead.add(Want::AdjustFinished(code));
+    }
+
+    fn adjust_key(&self, colour: &LayerColour, windowed: bool) -> AdjustKey {
+        AdjustKey {
+            space: self.settings.blend_space,
+            display: self.settings.linearize == Linearize::Display,
+            windowed,
+            secondaries: colour.secondaries.is_some(),
+            graded: !colour.chain.is_identity(),
+            next: colour.moves(),
+            mattes: colour.secondaries.as_ref().is_some_and(|s| s.mattes.is_some()),
+        }
     }
 
     /// Does `work` on a developed picture and submits it.
@@ -2109,8 +2156,9 @@ impl Compositor {
             if !self.staging.is_empty() {
                 gpu.queue.write_buffer(&self.uniform, 0, &self.staging);
             }
+            let mut pipelines = Vec::with_capacity(keys.len());
             for key in &keys {
-                self.pipeline(gpu, key);
+                pipelines.push(self.finisher.held.get(gpu, Want::Layer(Box::new(key.clone())))?);
             }
             if self.backdrop.is_none() && keys.iter().any(ShaderKey::working) {
                 self.ensure_backdrop(gpu, 1, 1);
@@ -2168,7 +2216,8 @@ impl Compositor {
                 first = false;
                 for i in start..end {
                     let ((layer, stage), key) = (&layers[i], &keys[i]);
-                    pass.set_pipeline(&self.pipelines[key]);
+                    let Some(pipeline) = &pipelines[i] else { continue };
+                    pass.set_pipeline(pipeline);
                     let picture = if let Stage::Finished(f) = stage { &f.bind } else { &layer.frame.bind };
                     pass.set_bind_group(0, picture, &[]);
                     pass.set_bind_group(1, &self.uniform_bind, &[(i as u64 * PARAM_STRIDE) as u32]);
@@ -2352,15 +2401,12 @@ impl Compositor {
         p.grain_at = [per, per, at.0 as f32, at.1 as f32];
         let code = Code::of(&self.settings);
         let scopes = crate::convert::Scopes::push(gpu);
-        if !self.adjust_finished.contains_key(&code) {
-            let made = adjust_pipeline(gpu, &self.adjust_finished_layout, adjust_finished_shader(&code));
-            self.adjust_finished.insert(code, made);
-        }
+        let pipeline = self.finisher.held.get(gpu, Want::AdjustFinished(code))?;
         let bind = self.finisher.bind_drawn(gpu, done);
         let ubind = self.adjust_uniform(gpu, &p);
         self.ensure_backdrop(gpu, target.width(), target.height());
         let binds = [&bind, &ubind, &self.no_colour];
-        let drawn = self.adjust_draw(gpu, target, target, &self.adjust_finished[&code], binds);
+        let drawn = self.adjust_draw(gpu, target, target, pipeline.as_ref(), binds);
         scopes.pop()?;
         Ok(drawn)
     }
@@ -2380,15 +2426,17 @@ impl Compositor {
         })
     }
 
-    /// Copies `from` to the backdrop (made for its size already) and draws over all of `into`.
+    /// Copies `from` to the backdrop (made for its size already) and draws over all of `into`
+    /// (without a pipeline: nothing).
     fn adjust_draw(
         &self,
         gpu: &Gpu,
         from: &wgpu::Texture,
         into: &wgpu::Texture,
-        pipeline: &wgpu::RenderPipeline,
+        pipeline: Option<&wgpu::RenderPipeline>,
         binds: [&wgpu::BindGroup; 3],
     ) -> wgpu::SubmissionIndex {
+        let Some(pipeline) = pipeline else { return gpu.submit([]) };
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("adjust") });
         let (bd, bd_bind) = self.backdrop.as_ref().expect("made before");
         encoder.copy_texture_to_texture(
@@ -2436,30 +2484,16 @@ impl Compositor {
             return Err(Error::Unsupported("an adjustment needs an Rgba16Float target that can be copied from".into()));
         }
         let (w, h) = (target.width(), target.height());
-        let settings = self.settings;
-        let display = settings.linearize == Linearize::Display;
-        let key = AdjustKey {
-            space: settings.blend_space,
-            display,
-            windowed: window.is_some(),
-            secondaries: colour.secondaries.is_some(),
-            graded: !colour.chain.is_identity(),
-            mattes: colour.secondaries.as_ref().is_some_and(|s| s.mattes.is_some()),
-        };
+        let key = self.adjust_key(colour, window.is_some());
         let frame = window.map_or((w, h), |win| (win.frame.0.max(1), win.frame.1.max(1)));
         let scopes = crate::convert::Scopes::push(gpu);
         let result = (|| {
             let bind = self.colour.bind(gpu, colour, frame.0 as f64 / frame.1 as f64)?;
             self.ensure_backdrop(gpu, w, h);
-            if !self.adjust.contains_key(&key) {
-                let source =
-                    adjust_shader(key.space, key.display, key.windowed, key.secondaries, key.graded, key.mattes);
-                let made = adjust_pipeline(gpu, &self.adjust_layout, source);
-                self.adjust.insert(key, made);
-            }
+            let pipeline = self.finisher.held.get(gpu, Want::Adjust(key))?;
             let p = AdjustParams::of(target, opacity, colour.mix, window);
             let ubind = self.adjust_uniform(gpu, &p);
-            Ok(self.adjust_draw(gpu, target, into, &self.adjust[&key], [&self.empty_bind, &ubind, &bind]))
+            Ok(self.adjust_draw(gpu, target, into, pipeline.as_ref(), [&self.empty_bind, &ubind, &bind]))
         })();
         scopes.pop()?;
         result
@@ -2477,38 +2511,6 @@ impl Compositor {
         self.colour.clear();
         self.finisher.clear();
     }
-}
-
-fn adjust_pipeline(gpu: &Gpu, layout: &wgpu::PipelineLayout, source: String) -> wgpu::RenderPipeline {
-    let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("adjust"),
-        source: wgpu::ShaderSource::Wgsl(source.into()),
-    });
-    gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("adjust"),
-        layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module: &module,
-            entry_point: Some("vs"),
-            buffers: &[],
-            compilation_options: Default::default(),
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &module,
-            entry_point: Some("fs"),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: TARGET_FORMAT,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-            compilation_options: Default::default(),
-        }),
-        primitive: Default::default(),
-        depth_stencil: None,
-        multisample: Default::default(),
-        multiview_mask: None,
-        cache: None,
-    })
 }
 
 impl AdjustParams {
@@ -2540,6 +2542,8 @@ impl AdjustParams {
     }
 }
 
+#[cfg(test)]
+mod ahead;
 #[cfg(test)]
 mod memory;
 #[cfg(test)]

@@ -271,9 +271,14 @@ pub(crate) struct Scopes {
 
 impl Scopes {
     pub(crate) fn push(gpu: &Gpu) -> Scopes {
-        let validation = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let internal = gpu.device.push_error_scope(wgpu::ErrorFilter::Internal);
-        let oom = gpu.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        Scopes::on(&gpu.device)
+    }
+
+    /// (A thread has scopes of its own.)
+    pub(crate) fn on(device: &wgpu::Device) -> Scopes {
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         Scopes { validation, internal, oom }
     }
 

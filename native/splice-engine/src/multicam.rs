@@ -91,6 +91,7 @@ impl Engine {
         if !self.in_session {
             self.begin_frame();
         }
+        self.compositor_mut().start_over();
         let seq = plan::sequence(project, sequence)?;
         let media = seq
             .media_by_id(&position.media)
@@ -213,6 +214,7 @@ impl Engine {
                 self.to_linear(gpu, &work, target, Encoding::Signal)?;
             }
         }
+        self.finished()?;
         report.timings.composite_ms = t2.elapsed().as_secs_f64() * 1e3;
         report.timings.plan_ms = (started.elapsed().as_secs_f64() * 1e3
             - report.timings.composite_ms

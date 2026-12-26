@@ -40,15 +40,15 @@
 //!
 //! A layer with none of these is drawn as it always was.
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
 use splice_media::Primaries;
 
 use crate::colour::LayerColour;
-use crate::composite::{Affine, BlendSpace, ComposeSettings, Rect, SignalCurve, TARGET_FORMAT};
+use crate::composite::{Affine, BlendSpace, ComposeSettings, Rect, SignalCurve};
 use crate::convert::Linearize;
+use crate::pipelines::{Held, Want};
 use crate::secondary::{Correction, Secondaries};
 use crate::{Error, Gpu, Result};
 
@@ -169,6 +169,28 @@ impl<'a> Work<'a> {
     pub(crate) fn blurs_calm(&self, unit: (f64, f64)) -> bool {
         let sharp = self.finish.sharpen.is_some_and(|s| s.amount > 0.0);
         !sharp && self.finish.blur.is_some_and(|b| (b.across * unit.0).max(b.up * unit.1) >= 1.0)
+    }
+
+    /// The passes it needs ([`Finisher::run`]). `unit`: as in [`Work::blurs_calm`]; `fine`: from a
+    /// picture drawn larger first.
+    pub(crate) fn passes(&self, unit: (f64, f64), fine: bool) -> Vec<Pass> {
+        let mut all = Vec::new();
+        let seen = |r: f64| r.min(MAX_BLUR) * unit.0.max(unit.1) > LEAST;
+        if fine {
+            all.extend([Pass::Sum(Take::Light), Pass::Sum(Take::Plain), Pass::Mix { cells: false, matte: false }]);
+        }
+        if self.finish.sharpen.is_some_and(|s| s.amount > 0.0 && seen(s.radius)) {
+            all.extend([Pass::Sum(Take::Luma), Pass::Sum(Take::Plain), Pass::Sharpen]);
+        }
+        if self.hides.iter().any(|h| h.mosaic > 0.0) {
+            let mix = Pass::Mix { cells: true, matte: true };
+            all.extend([Pass::Cells(Take::Light), Pass::Cells(Take::Plain), mix]);
+        }
+        let own = self.finish.blur.is_some_and(|b| seen(b.across.max(b.up)));
+        for (_, matte) in [(self.hides.iter().any(|h| seen(h.blur)), true), (own, false)].iter().filter(|b| b.0) {
+            all.extend([Pass::Sum(Take::Light), Pass::Sum(Take::Plain), Pass::Mix { cells: false, matte: *matte }]);
+        }
+        all
     }
 
     /// How far it mixes across and up, as one blur's standard deviation (heights).
@@ -482,9 +504,9 @@ struct Kept {
 
 /// Makes the passes. Kept by the compositor: its pipelines, and textures for reuse.
 pub(crate) struct Finisher {
-    pipelines: HashMap<(Pass, Code), wgpu::RenderPipeline>,
-    layout: wgpu::BindGroupLayout,
-    pipeline_layout: wgpu::PipelineLayout,
+    /// The compositor's pipelines, all of them.
+    pub(crate) held: Held,
+    pub(crate) layout: wgpu::BindGroupLayout,
     /// What a finished layer is drawn from (group 0, binding 5: the other bindings are a frame's).
     pub(crate) drawn: wgpu::BindGroupLayout,
     free: Vec<Kept>,
@@ -529,12 +551,7 @@ impl Finisher {
             label: Some("finished layer"),
             entries: &[texture(5)],
         });
-        let pipeline_layout = gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("finish pass"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        Finisher { pipelines: HashMap::new(), layout, pipeline_layout, drawn, free: Vec::new(), clock: 0, told: false }
+        Finisher { held: Held::new(), layout, drawn, free: Vec::new(), clock: 0, told: false }
     }
 
     /// A composite begins. (A frame can be made of many: it is not one if frames are told.)
@@ -659,40 +676,6 @@ impl Finisher {
         }
         Ok(now)
     }
-
-    pub(crate) fn pipeline(&mut self, gpu: &Gpu, pass: Pass, code: Code) -> &wgpu::RenderPipeline {
-        self.pipelines.entry((pass, code)).or_insert_with(|| {
-            let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("finish"),
-                source: wgpu::ShaderSource::Wgsl(shader(pass, code).into()),
-            });
-            gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("finish"),
-                layout: Some(&self.pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("vs"),
-                    buffers: &[],
-                    compilation_options: Default::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some("fs"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: TARGET_FORMAT,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: Default::default(),
-                }),
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        })
-    }
 }
 
 /// A blurred picture or a mosaic, in light, and where it is in the full one.
@@ -741,7 +724,7 @@ impl Job<'_> {
                 texture(3, &views[2]),
             ],
         });
-        let pipeline = self.of.pipeline(gpu, pass, self.code);
+        let Some(pipeline) = self.of.held.get(gpu, Want::Pass(pass, self.code))? else { return Ok(into) };
         let view = into.create_view(&Default::default());
         let mut p = self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("finish"),
@@ -759,7 +742,7 @@ impl Job<'_> {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        p.set_pipeline(pipeline);
+        p.set_pipeline(&pipeline);
         p.set_bind_group(0, &bind, &[]);
         p.draw(0..3, 0..1);
         drop(p);

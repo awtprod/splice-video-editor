@@ -44,8 +44,8 @@ pub use plan::{FramePlan, SequenceId, Strictness, plan_frame};
 pub use playback::{PlaybackSession, PlaybackStats};
 pub(crate) mod raw;
 pub use render::{
-    Engine, FrameReport, FrameTimings, MAX_OPEN_SOURCES, MAX_TARGET_SIZES, Placement, apply_interpretation,
-    color_interpretation, forced_interpretation, input_reading, read_as,
+    Engine, FrameReport, FrameTimings, MAX_OPEN_SOURCES, MAX_TARGET_SIZES, Placement, Shape, Walk,
+    apply_interpretation, color_interpretation, forced_interpretation, input_reading, read_as,
 };
 pub use splice_media::{Time, encode};
 pub use splice_model::ClipId;
@@ -93,6 +93,9 @@ pub enum EngineError {
     Render(splice_render::Error),
     Encode(splice_media::Error),
     Io(std::io::Error),
+    /// The graphics processor's programs for this frame are still being made
+    /// ([`Engine::set_waits`]): what was drawn is not the frame and must not be shown.
+    Preparing,
     /// The export was cancelled (a progress callback returned `Stop`, or the cancel flag was
     /// set); nothing was written at the destination.
     Cancelled,
@@ -107,6 +110,7 @@ impl std::fmt::Display for EngineError {
             EngineError::Render(e) => write!(f, "render: {e}"),
             EngineError::Encode(e) => write!(f, "encode: {e}"),
             EngineError::Io(e) => write!(f, "{e}"),
+            EngineError::Preparing => f.write_str("The picture is being prepared."),
             EngineError::Cancelled => f.write_str("The export was cancelled."),
         }
     }

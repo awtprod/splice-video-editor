@@ -794,6 +794,8 @@ impl SpliceApp {
             }
             if !self.source.status.is_empty() {
                 ui.label(RichText::new(&self.source.status).small().color(theme::WARN));
+            } else if let Some(wait) = self.source.preparing() {
+                ui.label(RichText::new(wait).small().color(theme::WARN));
             }
         });
     }
@@ -849,15 +851,20 @@ impl SpliceApp {
             self.pending.push(Command::Seek(Time::from_secs_f64(f * d).unwrap_or(Time::ZERO)));
         }
         self.transport(ui, true);
+        let preparing = self.program.renderer.preparing();
         let state = match &self.program.last {
             Drawn::Unavailable(e) => e.clone(),
-            Drawn::Waiting => "decoding…".into(),
+            Drawn::Waiting if preparing.is_none() => "decoding…".into(),
             _ => String::new(),
         };
         ui.horizontal(|ui| {
             self.resolution_ui(ui);
             self.proxies_switch(ui);
             self.dropped_ui(ui);
+            // (Before what may be cut off in a narrow window.)
+            if let Some(wait) = preparing {
+                ui.label(RichText::new(wait).small().color(theme::WARN));
+            }
             ui.label(
                 RichText::new(format!(
                     "{} · {} · {:.1} ms",

@@ -1319,6 +1319,9 @@ impl SpliceApp {
         for r in results {
             match r.result {
                 Ok(info) => {
+                    if let Some(shape) = &info.shape {
+                        self.program.renderer.know(&r.path, shape);
+                    }
                     let id = match r.media {
                         Some(id) => {
                             self.file_read(&r.path, &info);

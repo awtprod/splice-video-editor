@@ -38,6 +38,8 @@ pub struct Gpu {
     pub(crate) frame_layout: wgpu::BindGroupLayout,
     /// Nearest, clamp-to-edge: gathers and loads of integer plane textures.
     pub(crate) nearest: wgpu::Sampler,
+    /// The compositors' pipelines, each made once ([`crate::pipelines`]).
+    pub(crate) pipelines: crate::pipelines::Pipelines,
     /// Set by an application whose window shares this device (see [`Gpu::set_submit_gate`]).
     submit_gate: std::sync::OnceLock<std::sync::Arc<crate::SubmitGate>>,
 }
@@ -116,7 +118,17 @@ impl Gpu {
         };
         let frame_layout = crate::composite::frame_bind_layout(&device);
         let nearest = Self::nearest_sampler(&device);
-        Ok(Gpu { instance, adapter, device, queue, summary, frame_layout, nearest, submit_gate: Default::default() })
+        Ok(Gpu {
+            pipelines: crate::pipelines::Pipelines::new(&device),
+            instance,
+            adapter,
+            device,
+            queue,
+            summary,
+            frame_layout,
+            nearest,
+            submit_gate: Default::default(),
+        })
     }
 
     /// Wraps a device someone else made (the application's window toolkit), so the engine
@@ -141,7 +153,17 @@ impl Gpu {
         };
         let frame_layout = crate::composite::frame_bind_layout(&device);
         let nearest = Self::nearest_sampler(&device);
-        Gpu { instance, adapter, device, queue, summary, frame_layout, nearest, submit_gate: Default::default() }
+        Gpu {
+            pipelines: crate::pipelines::Pipelines::new(&device),
+            instance,
+            adapter,
+            device,
+            queue,
+            summary,
+            frame_layout,
+            nearest,
+            submit_gate: Default::default(),
+        }
     }
 
     /// Makes every [`Gpu::submit`] on another thread wait while `gate` is raised (the window's

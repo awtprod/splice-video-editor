@@ -4,8 +4,9 @@
 
 use std::sync::{Arc, LazyLock};
 
+use splice_model::ClipId;
 use splice_model::edit::curves::{self, Point};
-use splice_model::schema::{Clip, ClipColor, Grade};
+use splice_model::schema::{Clip, ClipColor, Grade, Project};
 use splice_model::secondary::{self as model, PREFIX};
 use splice_render::ColourChain;
 use splice_render::secondary::{Correction, Qualifier, Range, Secondaries, Secondary};
@@ -56,6 +57,33 @@ pub fn hides(clip: &Clip) -> bool {
         let hides = |f: &str| keyed(s.id, f).unwrap_or_else(|| s.value(f).is_some_and(|v| v > 0.0));
         s.is_on() && (hides("mosaic") || hides("blur"))
     })
+}
+
+/// Whether a picture of `before` that shows a clip may show what the project `now` hides on it, or
+/// inside the nested sequence it plays: something was hidden there since, or hidden otherwise.
+pub fn hides_more(before: &Project, now: &Project, clip: &ClipId) -> bool {
+    let (Some(a), Some(b)) = (before.clip(clip), now.clip(clip)) else { return false };
+    let hidden = |c: &Clip| -> Vec<_> {
+        let keys = |id: u8| {
+            let of = |f: &str| f.starts_with("window.") || f == "mosaic" || f == "blur";
+            let keys = c.keyframes.iter().flatten();
+            keys.filter(|(n, _)| model::parse_key(n).is_some_and(|(i, f)| i == id && of(f)))
+                .map(|(n, k)| (n.clone(), k.clone()))
+                .collect::<Vec<_>>()
+        };
+        let own = |s: &model::Secondary| {
+            (s.qualifier.clone(), s.window.clone(), s.invert, s.value("mosaic"), s.value("blur"), keys(s.id))
+        };
+        model::list(c).iter().filter(|s| s.is_on()).map(own).collect()
+    };
+    if !Arc::ptr_eq(a, b) && hides(b) && hidden(a) != hidden(b) {
+        return true;
+    }
+    let (Some(a), Some(b)) = (before.media_of(a), now.media_of(b)) else { return false };
+    match (&a.nested_project, &b.nested_project) {
+        (Some(was), Some(is)) => !Arc::ptr_eq(a, b) && is.clips.iter().any(|c| hides_more(was, is, &c.id)),
+        _ => false,
+    }
 }
 
 /// A clip's secondaries at clip-local `local` seconds, the switched-off and the neutral too (the
