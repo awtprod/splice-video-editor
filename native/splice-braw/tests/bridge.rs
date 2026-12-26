@@ -311,6 +311,29 @@ fn a_library_that_hangs_is_stopped_and_so_is_a_cancelled_wait() {
     assert!(t < Duration::from_secs(5), "{t:?}");
 }
 
+/// The project is closed: its clips are let go of at once, and a picture on its way for its monitor
+/// does not open one again; an export's does.
+#[test]
+fn closing_ends_everything_but_an_export() {
+    let f = Folder::new("closing");
+    let bridge = f.bridge(Release::Six);
+    let pool = Pool::new(Limits::default());
+    let clip = |n: &str| f.clip(&bridge, n, &ClipFile { slow_ms: 700, ..ClipFile::default() });
+    let (a, b) = (clip("a.braw"), clip("b.braw"));
+    std::thread::scope(|s| {
+        let monitor = s.spawn(|| pool.frame(&a, &shot(1, 4), &[2, 3], false, &never()));
+        let export = s.spawn(|| pool.frame(&b, &shot(1, 4), &[2, 3], true, &never()));
+        soon("both clips are open", || pool.running().len() == 2);
+        std::thread::sleep(Duration::from_millis(300));
+        let before: Vec<u32> = pool.running().iter().map(|r| r.0).collect();
+        pool.end_all();
+        assert_eq!(monitor.join().unwrap().unwrap_err(), splice_raw::Error::Cancelled);
+        assert_eq!(number(&export.join().unwrap().unwrap()), Some(1));
+        soon("the processes are gone", || before.iter().all(|p| !alive(*p)));
+    });
+    assert_eq!(pool.running().iter().map(|r| r.1.clone()).collect::<Vec<_>>(), [b.path.clone()]);
+}
+
 /// The time nobody asks for anything is not a library's silence.
 #[test]
 fn a_rest_between_two_pictures_is_no_hang() {
@@ -613,6 +636,18 @@ fn what_the_user_chose_wins() {
         assert!(!r.available && r.path.is_none(), "the variable's is not taken in its place: {r:?}");
         let g = r.guidance.unwrap();
         assert!(g.contains("before version 3.0") && g.contains("blackmagicdesign.com"), "{g}");
+        // One that is too new: installing it again would change nothing.
+        let new = splice_braw_standin::install(&d.join("new"), Release::Unknown);
+        save_decoder_path("braw", new.to_str().unwrap()).unwrap();
+        let r = resolve("braw");
+        let g = r.guidance.unwrap();
+        assert!(!r.available && r.sdk_path.is_some() && !r.chosen_gone);
+        assert!(g.ends_with("Look for a newer Splice.") && !g.contains("Install Blackmagic RAW"), "{g}");
+        // The chosen one is gone: said, and what is found by itself is used.
+        std::fs::remove_dir_all(new.parent().unwrap()).unwrap();
+        let r = resolve("braw");
+        assert!(r.chosen_gone && r.available && r.configured_path.is_some(), "{r:?}");
+        assert_eq!(r.version.as_deref(), Some("6.0.1"));
         // A program that speaks the contract, as before this bridge.
         let program = env!("CARGO_BIN_EXE_splice-braw");
         save_decoder_path("braw", program).unwrap();

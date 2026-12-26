@@ -187,7 +187,7 @@ pub fn missing_decoder_message_for(label: &str, backend_id: &str, name: &str) ->
 
 fn no_decoder(label: &str, hint: &str, name: &str) -> String {
     format!(
-        "{name} is {label} (camera RAW). Its metadata and sound were imported, but no decoder for its picture is installed. {}. File > RAW Decoders… shows what was found and takes a path of your own.",
+        "{name} is {label} (camera RAW). Its metadata and sound were imported, but no decoder for its picture is installed. {}. File > RAW decoders… shows what was found and takes a path of your own.",
         hint.trim_end_matches('.')
     )
 }
@@ -831,7 +831,7 @@ pub fn missing_message(r: &Resolved, format: RawFormat, name: &str) -> String {
     match (&r.guidance, format) {
         // (What to do comes first: the line under the monitor shows as much as there is room for.)
         (Some(g), RawFormat::Braw) => {
-            format!("{name} has no picture. {g} File > RAW Decoders… shows what was found. Its sound plays.")
+            format!("{name} has no picture. {g} File > RAW decoders… shows what was found. Its sound plays.")
         }
         _ => missing_decoder_message(format, name),
     }

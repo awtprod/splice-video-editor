@@ -266,6 +266,22 @@ fn settings_of_the_clip_reach_the_picture_and_misses_are_named() {
         let (_, n) = band(&b, json!({"iso": 800}));
         assert_eq!(n.len(), 1, "{n:?}");
         assert!(n[0].contains("shot: Blackmagic's library can't apply ISO, gamma"), "{n:?}");
+
+        // What Splice switches off in every clip stays on: said, and the picture is a log one all the same.
+        let c = d.join("c.braw");
+        ClipFile { iso: 25155, ..ClipFile::default() }.write(&a);
+        ClipFile { iso: 25155, refuses: vec!["clipLut", "gamutCompression"], ..ClipFile::default() }.write(&c);
+        let mut plain = |path: &Path| {
+            let p = project(json!([media("m", path, json!({}))]), json!([clip("shot", "m", 0.0, 1.0, 0.0, json!({}))]));
+            let (px, notices) = r.try_draw(&p, 2, Strictness::Monitor).unwrap();
+            ((px[((10 * W + 240) * 4) as usize] * 65535.0).round() as i64, notices)
+        };
+        let (as_usual, still_on) = (plain(&a), plain(&c));
+        assert_eq!((as_usual.0, as_usual.1.len(), still_on.1.len()), (still_on.0, 0, 2), "{still_on:?}");
+        for what in ["the clip's own LUT", "the gamut compression"] {
+            let says = format!("shot: Blackmagic's library does not switch off {what}");
+            assert!(still_on.1.iter().any(|n| n.contains(&says)), "{still_on:?}");
+        }
     });
 }
 
