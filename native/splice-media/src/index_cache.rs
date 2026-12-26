@@ -22,7 +22,7 @@ use crate::index::{FrameIndex, IndexSource, Keyframe, Numbering};
 use crate::time::Rational;
 
 const MAGIC: &[u8; 8] = b"SPLIDX01";
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 const BLOCK: u64 = 64 * 1024;
 /// Refuse entries claiming more frames than this (about 46 days at 60 fps).
 const MAX_FRAMES: u64 = 1 << 28;
@@ -406,7 +406,7 @@ fn encode(stream: usize, field_coded: bool, ix: &FrameIndex, id: &FileIdentity) 
         w.u32(*p as u32);
     }
     for (i, _) in ix.packet_pictures.iter().enumerate() {
-        w.i64(ix.packet_dts.get(i).copied().unwrap_or(i64::MIN));
+        w.i64(ix.packet_marks.get(i).copied().unwrap_or_default());
     }
     w.u64(ix.early.len() as u64);
     for (pos, pts) in &ix.early {
@@ -492,9 +492,9 @@ fn decode(bytes: &[u8], id: &FileIdentity) -> Option<CachedIndex> {
     if np as usize > r.0.len() / 8 {
         return None;
     }
-    let mut packet_dts = Vec::with_capacity(np as usize);
+    let mut packet_marks = Vec::with_capacity(np as usize);
     for _ in 0..np {
-        packet_dts.push(r.i64()?);
+        packet_marks.push(r.i64()?);
     }
     let e = r.u64()?;
     if e > MAX_FRAMES || e as usize > r.0.len() / 16 {
@@ -527,7 +527,7 @@ fn decode(bytes: &[u8], id: &FileIdentity) -> Option<CachedIndex> {
             build_time: Duration::ZERO,
             cached: false,
             packet_pictures,
-            packet_dts: packet_dts.into(),
+            packet_marks: packet_marks.into(),
             early,
         },
     })
@@ -560,7 +560,7 @@ mod tests {
                 build_time: Duration::from_millis(1),
                 cached: false,
                 packet_pictures: Vec::new(),
-                packet_dts: Default::default(),
+                packet_marks: Default::default(),
                 early: vec![(100, -2002), (200, -1001)],
             },
         }

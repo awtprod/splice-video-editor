@@ -589,6 +589,8 @@ struct Worker<D: Decoder> {
     failed: Option<(u64, Error)>,
     /// The frames that are known not to come: the first of each run, the one after it, and why.
     lost: BTreeMap<u64, (u64, Error)>,
+    /// Where the last seek began to decode.
+    began: u64,
     shared: Arc<Shared>,
 }
 
@@ -615,7 +617,16 @@ impl<D: Decoder> Worker<D> {
     /// about where they begin, or before them. (A hardware decoder may be to blame itself.)
     fn left_out(&mut self, from: u64, to: u64) {
         let known = self.failed.as_ref().filter(|(at, _)| at + REORDER >= from);
-        let Some((_, e)) = known.filter(|_| from < to && self.dec.hw_status().active.is_none()) else { return };
+        let Some((at, e)) = known.filter(|_| from < to && self.dec.hw_status().active.is_none()) else { return };
+        // An error before a group that decoding ran into says nothing of its pictures: those may be
+        // there from its own keyframe. dav1d is late with an error, and drops the pictures it was at
+        // by then: it never does.
+        let (own, late) = (self.index.gop_start(from), self.dec.info().codec == "libdav1d");
+        let ran_in = self.began < own;
+        if ran_in && (late || *at < own) {
+            return;
+        }
+        let to = if ran_in || late { to.min(self.index.next_gop_start(from + 1).unwrap_or(to)) } else { to };
         match self.lost.range_mut(..=from).next_back().filter(|(_, (end, _))| *end >= from) {
             Some((_, (end, _))) => *end = to.max(*end),
             None => _ = self.lost.insert(from, (to, e.clone())),
@@ -673,6 +684,7 @@ impl<D: Decoder> Worker<D> {
     fn seek(&mut self, n: u64) -> Result<VideoFrame> {
         let t = Instant::now();
         self.failed = None;
+        self.began = self.index.gop_start(n);
         self.stat(|s| s.seeks += 1);
         let got = self.dec.seek_frame(n);
         let (ms, decoded) = (t.elapsed().as_secs_f64() * 1e3, self.dec.last_seek.frames_decoded.max(1));
@@ -761,8 +773,17 @@ impl<D: Decoder> Worker<D> {
 fn run<D: Decoder>(dec: D, source: SourceId, cache: Arc<FrameCache>, shared: Arc<Shared>) {
     let index = dec.index().clone();
     let count = index.len() as u64;
-    let mut w =
-        Worker { dec, source, cache, index, next: None, failed: None, lost: BTreeMap::new(), shared: shared.clone() };
+    let mut w = Worker {
+        dec,
+        source,
+        cache,
+        index,
+        next: None,
+        failed: None,
+        lost: BTreeMap::new(),
+        began: 0,
+        shared: shared.clone(),
+    };
     // The last chunk start prefetched for, so a prefetch is not repeated.
     let mut prefetched: Option<(u64, u64)> = None;
     loop {
