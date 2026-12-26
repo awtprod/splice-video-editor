@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::bridge::{self, Bridge};
+use crate::bridge::{self, Bridge, wire::UPDATE_SPLICE};
 use crate::settings::{RawFormat, RawSettings};
 use crate::{Error, Result};
 
@@ -89,7 +89,7 @@ pub const BACKENDS: [Backend; 9] = [
         env_var: Some("SPLICE_CRM_CMD"),
         cli_names: &["crm-decode", "canon-raw-cli"],
         standard_paths: &[],
-        install_hint: "Canon publishes Cinema RAW Development as a desktop app, not a command-line decoder. Point Splice at a command-line bridge that speaks the Splice RAW decoder contract, or attach a proxy.",
+        install_hint: "Canon publishes Cinema RAW Development as a desktop app, not a command-line decoder. Export the clip from it as ProRes or DNxHR and import that, or point Splice at a command-line bridge that speaks the Splice RAW decoder contract.",
     },
     Backend {
         id: "braw",
@@ -136,7 +136,7 @@ pub const BACKENDS: [Backend; 9] = [
         env_var: Some("SPLICE_NRAW_CMD"),
         cli_names: &["nraw-decode", "ticoraw-decode"],
         standard_paths: &[],
-        install_hint: "Nikon publishes no command-line N-RAW decoder: set a bridge that speaks the Splice RAW decoder contract, or attach a proxy.",
+        install_hint: "Nikon publishes no command-line N-RAW decoder: convert the clip to ProRes or DNxHR with software that reads it and import that, or set a bridge that speaks the Splice RAW decoder contract.",
     },
     Backend {
         id: "xocn",
@@ -145,7 +145,7 @@ pub const BACKENDS: [Backend; 9] = [
         env_var: Some("SPLICE_XOCN_CMD"),
         cli_names: &["xocn-decode", "sony-raw-cli"],
         standard_paths: &[],
-        install_hint: "Sony RAW Viewer is a desktop app: set a command-line bridge that speaks the Splice RAW decoder contract, or attach a proxy.",
+        install_hint: "Sony RAW Viewer is a desktop app: export the clip from it as ProRes or DNxHR and import that, or set a command-line bridge that speaks the Splice RAW decoder contract.",
     },
 ];
 
@@ -187,7 +187,7 @@ pub fn missing_decoder_message_for(label: &str, backend_id: &str, name: &str) ->
 
 fn no_decoder(label: &str, hint: &str, name: &str) -> String {
     format!(
-        "{name} is {label} (camera RAW). Its metadata and sound were imported, but no decoder for its picture is installed. {}. Open File > RAW Decoders… to set its path, or attach a ProRes/DNxHR proxy in the Inspector (export keeps pointing at the original).",
+        "{name} is {label} (camera RAW). Its metadata and sound were imported, but no decoder for its picture is installed. {}. File > RAW Decoders… shows what was found and takes a path of your own.",
         hint.trim_end_matches('.')
     )
 }
@@ -701,6 +701,9 @@ pub struct Resolved {
     /// The library's release (`bridge`).
     pub version: Option<String>,
     pub guidance: Option<String>,
+    /// The user's own path, when there is nothing there any more (what is used, if anything, was
+    /// then found by itself).
+    pub chosen_gone: bool,
 }
 
 /// Resolves a backend: saved path, environment, `PATH`, then the vendor's install folders. A
@@ -718,6 +721,7 @@ pub fn resolve(id: &str) -> Resolved {
         sdk_path: None,
         version: None,
         guidance: None,
+        chosen_gone: false,
     };
     if b.id == "cinemadng" {
         return base(true, Some("builtin"));
@@ -728,8 +732,13 @@ pub fn resolve(id: &str) -> Resolved {
     }
     let configured = load_config().get(b.id).cloned();
     let env = env_decoders().get(b.id).cloned();
+    let chosen_gone = configured.as_deref().map(Path::new).is_some_and(|c| c.is_absolute() && !c.is_file());
     if b.id == "braw" {
-        return Resolved { configured_path: configured.clone(), ..resolve_braw(b, configured, env, base(false, None)) };
+        return Resolved {
+            chosen_gone,
+            configured_path: configured.clone(),
+            ..resolve_braw(b, configured, env, base(false, None))
+        };
     }
     let mut candidates: Vec<String> = configured.iter().chain(env.iter()).cloned().collect();
     candidates.extend(b.cli_names.iter().filter_map(|c| which(c)).map(|p| resolve_path(&p).display().to_string()));
@@ -757,6 +766,7 @@ pub fn resolve(id: &str) -> Resolved {
         configured_path: configured,
         sdk_path: sdk,
         guidance,
+        chosen_gone,
         ..base(false, None)
     }
 }
@@ -787,7 +797,13 @@ fn resolve_braw(b: &Backend, configured: Option<String>, env: Option<String>, no
     let guidance = match (&f.bridge, &f.why) {
         (Some(_), _) => None,
         (None, Some(why)) => {
-            Some(format!("Blackmagic's library is installed, but Splice cannot use it. {why} {}", b.install_hint))
+            // (Installing it again would not help where Splice is what is too old, or not whole.)
+            let hint = if why.ends_with(UPDATE_SPLICE) || why.ends_with("install Splice again.") {
+                String::new()
+            } else {
+                format!(" {}", b.install_hint)
+            };
+            Some(format!("Blackmagic's library is installed, but Splice cannot use it. {why}{hint}"))
         }
         (None, None) => Some(b.install_hint.to_owned()),
     };
@@ -814,9 +830,9 @@ impl Resolved {
 pub fn missing_message(r: &Resolved, format: RawFormat, name: &str) -> String {
     match (&r.guidance, format) {
         // (What to do comes first: the line under the monitor shows as much as there is room for.)
-        (Some(g), RawFormat::Braw) => format!(
-            "{name} has no picture. {g} File > RAW Decoders… shows what was found. Its sound plays, and an attached ProRes or DNxHR proxy is shown instead."
-        ),
+        (Some(g), RawFormat::Braw) => {
+            format!("{name} has no picture. {g} File > RAW Decoders… shows what was found. Its sound plays.")
+        }
         _ => missing_decoder_message(format, name),
     }
 }

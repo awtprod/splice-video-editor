@@ -759,6 +759,8 @@ impl SpliceApp {
         self.sound_fx = Default::default();
         self.program.audio.reset_loudness();
         self.source.close();
+        // The old project's clips are open nowhere any more: they can be renamed, their card ejected.
+        splice_raw::bridge::pool().end_all();
         self.timeline = TimelineView::default();
         self.inspector = InspectorState::default();
         self.bins = BinsView::default();
@@ -1350,9 +1352,14 @@ impl SpliceApp {
         if !new_items.is_empty() {
             let n = new_items.len();
             let ids: Vec<MediaId> = new_items.iter().map(|m| m.id.clone()).collect();
+            let no_picture = crate::probe::without_picture(ids.iter().filter_map(|i| self.probed.get(i)));
             match self.edit(|p, c, _| splice_model::edit::project_ops::add_media(p, new_items, c)) {
                 Ok(_) => {
-                    self.notify(format!("Imported {n} item{}", if n == 1 { "" } else { "s" }));
+                    let said = format!("Imported {n} item{}", if n == 1 { "" } else { "s" });
+                    match no_picture {
+                        Some(why) => self.notify_error(format!("{said}. {why}")),
+                        None => self.notify(said),
+                    }
                     self.proxies_on_import(&ids);
                     if self.source.media.is_none()
                         && let Some(first) = ids.first()

@@ -288,6 +288,22 @@ fn settings_of_the_clip_reach_the_picture_and_misses_are_named() {
         let facts = splice_engine::camera_raw::facts(&p.media[0], &a).unwrap();
         assert!(matches!(&facts.decoder, splice_engine::camera_raw::Decoder::Library(v) if !v.is_empty()), "{facts:?}");
         assert!(facts.off("iso").is_none() && facts.no_picker().is_some());
+
+        // What Splice switches off in every clip stays on: said, and the picture is a log one all the same.
+        let c = d.join("c.braw");
+        ClipFile { iso: 25155, ..ClipFile::default() }.write(&a);
+        ClipFile { iso: 25155, refuses: vec!["clipLut", "gamutCompression"], ..ClipFile::default() }.write(&c);
+        let mut plain = |path: &Path| {
+            let p = project(json!([media("m", path, json!({}))]), json!([clip("shot", "m", 0.0, 1.0, 0.0, json!({}))]));
+            let (px, notices) = r.try_draw(&p, 2, Strictness::Monitor).unwrap();
+            ((px[((10 * W + 240) * 4) as usize] * 65535.0).round() as i64, notices)
+        };
+        let (as_usual, still_on) = (plain(&a), plain(&c));
+        assert_eq!((as_usual.0, as_usual.1.len(), still_on.1.len()), (still_on.0, 0, 2), "{still_on:?}");
+        for what in ["the clip's own LUT", "the gamut compression"] {
+            let says = format!("shot: Blackmagic's library does not switch off {what}");
+            assert!(still_on.1.iter().any(|n| n.contains(&says)), "{still_on:?}");
+        }
     });
 }
 
@@ -305,7 +321,8 @@ fn trouble_is_told_and_the_next_frame_plays_but_an_export_stops() {
             (4, Fault::Crash, "stopped working"),
             (8, Fault::Hang, "did not answer for 2 s"),
             (12, Fault::Size, "which is not this clip's"),
-            (16, Fault::Dropped, "dropped by the camera"),
+            // (The code that means a dropped frame when it is read means nothing of the kind later.)
+            (16, Fault::Odd, "could not be developed"),
         ];
         let f = d.join("a.braw");
         ClipFile { faults: faults.iter().map(|x| (x.0, x.1)).collect(), ..ClipFile::default() }.write(&f);
@@ -355,6 +372,120 @@ fn trouble_is_told_and_the_next_frame_plays_but_an_export_stops() {
         let says = splice_engine::export(&mut e, &gpu, &flat, &out, options).unwrap_err().to_string();
         assert!(says.contains("stopped working"), "{says}");
         assert!(!out.exists(), "no file is left that looks finished");
+    });
+}
+
+/// One frame the camera dropped is no reason to stop an export: the frame before it stays (at the
+/// start of a clip, the next one comes early), the sound where it is, and it is said.
+#[test]
+fn a_frame_the_camera_dropped_is_held_over_and_named() {
+    inside("a_frame_the_camera_dropped_is_held_over_and_named", Release::Six, |d| {
+        let Some(gpu) = common::gpu() else { return };
+        let f = d.join("a.braw");
+        let gone = [0u64, 1, 10, 11, 12, 20, 47];
+        let want = |n: u64| match n {
+            0 | 1 => 2,
+            10..=12 => 9,
+            20 => 19,
+            47 => 46,
+            n => n,
+        };
+        ClipFile { faults: gone.map(|n| (n, Fault::Dropped)).to_vec(), shuffle: true, ..ClipFile::default() }.write(&f);
+        let m = media("a", &f, json!({}));
+        let c = clip("c", "a", 0.0, 2.0, 0.0, json!({}));
+        let flat = project(json!([m.clone()]), json!([c.clone()]));
+        let back = project(json!([m.clone()]), json!([clip("c", "a", 0.0, 2.0, 0.0, json!({"reverse": true}))]));
+        let child = json!({"name": "n", "width": W, "height": H, "fps": 24, "media": [m], "clips": [c]});
+        let nested = project(
+            json!([{"id": "n", "name": "n", "src": "", "type": "video", "duration": 2, "nestedSequence": "s-n", "nestedProject": child}]),
+            json!([clip("o", "n", 0.0, 2.0, 0.0, json!({}))]),
+        );
+        for strict in [Strictness::Monitor, Strictness::Export] {
+            for (kind, p) in [("flat", &flat), ("nested", &nested), ("back", &back)] {
+                let mut r = room(&gpu);
+                // Jumped about, and then all of it again, from what is kept.
+                for k in (0..48u64).map(|k| k * 29 % 48).chain(0..48) {
+                    let n = if kind == "back" { 47 - k } else { k };
+                    let (px, notices) = r.try_draw(p, k as i64, strict).unwrap();
+                    assert_eq!(number(&px), Some(want(n)), "{kind} {strict:?} {n}: {notices:?}");
+                    let says = format!("the camera dropped frame {n}; frame {} is shown in its place", want(n));
+                    match gone.contains(&n) {
+                        true => assert!(notices.len() == 1 && notices[0].contains(&says), "{kind} {n}: {notices:?}"),
+                        false => assert!(notices.is_empty(), "{kind} {n}: {notices:?}"),
+                    }
+                }
+            }
+        }
+        // The exported file, and what its report says: each hole once.
+        for (p, forwards) in [(&flat, true), (&back, false)] {
+            let out = d.join("out.mov");
+            let mut e = Engine::new(&gpu, EngineOptions::default());
+            let options = ExportOptions::picture(VideoCodec::parse("prores_hq").unwrap());
+            let report = splice_engine::export(&mut e, &gpu, p, &out, options).unwrap();
+            let mut said: Vec<String> = report.notices.iter().map(|n| n.kind.text()).collect();
+            said.sort();
+            assert_eq!(
+                said,
+                [
+                    "a.braw: the camera dropped frame 20; frame 19 is shown in its place",
+                    "a.braw: the camera dropped frame 47; frame 46 is shown in its place",
+                    "a.braw: the camera dropped frames 0 to 1; frame 2 is shown in their place",
+                    "a.braw: the camera dropped frames 10 to 12; frame 9 is shown in their place",
+                ]
+            );
+            let mut dec = splice_media::VideoDecoder::open(&out, &splice_media::VideoOptions::default()).unwrap();
+            for f in 0..48u64 {
+                let v = dec.next_frame().unwrap().expect("a frame");
+                let full = f64::from(1u32 << v.layout.components[0].depth);
+                let got =
+                    splice_braw_standin::read_number(W, H, |x, y| f64::from(v.sample(0, x, y)) / full * 1.1 - 0.06);
+                assert_eq!(got, Some(want(if forwards { f } else { 47 - f })), "exported frame {f}");
+            }
+        }
+        // All of them gone: that is no picture.
+        ClipFile { faults: (0..48).map(|n| (n, Fault::Dropped)).collect(), ..ClipFile::default() }.write(&f);
+        let mut r = room(&gpu);
+        let (px, notices) = r.try_draw(&flat, 5, Strictness::Monitor).unwrap();
+        assert!(number(&px) == Some(0) && notices[0].contains("dropped every frame"), "{notices:?}");
+        assert!(r.try_draw(&flat, 5, Strictness::Export).unwrap_err().contains("dropped every frame"));
+    });
+}
+
+/// A clip that is still being copied changes with every picture: that is not a process for each.
+#[test]
+fn a_clip_still_being_copied_is_not_opened_for_every_picture() {
+    inside("a_clip_still_being_copied_is_not_opened_for_every_picture", Release::Six, |d| {
+        use std::io::Write;
+        let Some(gpu) = common::gpu() else { return };
+        let f = d.join("a.braw");
+        ClipFile { iso: 9000, ..ClipFile::default() }.write(&f);
+        let finished = json!({"rawSettings": {"colorSpace": "rec709", "gamma": "rec709"}});
+        let p = project(json!([media("a", &f, json!({}))]), json!([clip("c", "a", 0.0, 2.0, 0.0, finished)]));
+        let mut r = room(&gpu);
+        let mut seen = std::collections::HashSet::new();
+        let mut told = 0;
+        let begun = std::time::Instant::now();
+        for n in 0..40i64 {
+            // (Its text goes on being a clip.)
+            std::fs::OpenOptions::new().append(true).open(&f).unwrap().write_all(b"\n").unwrap();
+            let (px, notices) = r.try_draw(&p, n, Strictness::Monitor).unwrap();
+            assert_eq!(number(&px), Some(n as u64), "{notices:?}");
+            told += usize::from(notices.iter().any(|n| n.contains("a.braw is still being written")));
+            seen.extend(pool().running().iter().map(|r| r.0));
+        }
+        let most = 4 + 3 * (begun.elapsed().as_secs() / 5) as usize;
+        assert!(seen.len() <= most && told >= 40 - most, "{} processes, told {told} times", seen.len());
+        // An export takes the file as it is.
+        ClipFile { iso: 20000, ..ClipFile::default() }.write(&f);
+        let iso = |px: &Pixels| (px[((10 * W + 240) * 4) as usize] * 65535.0).round() as i64;
+        let (px, notices) = r.try_draw(&p, 5, Strictness::Export).unwrap();
+        assert!((iso(&px) - 20000).abs() < 70 && notices.is_empty(), "{} {notices:?}", iso(&px));
+        // And once it is left alone the monitor does too, by itself.
+        ClipFile { iso: 30000, ..ClipFile::default() }.write(&f);
+        soon("the clip as it is now is shown", || {
+            let (px, notices) = r.try_draw(&p, 6, Strictness::Monitor).unwrap();
+            (iso(&px) - 30000).abs() < 70 && notices.is_empty()
+        });
     });
 }
 

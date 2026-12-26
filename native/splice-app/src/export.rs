@@ -705,7 +705,7 @@ pub fn start(
                 let path = report.encode.path.clone();
                 let beside = (path != settings.path).then_some(path.as_path());
                 let mut warnings: Vec<String> = beside.map(|p| left_alone(&settings.path, p)).into_iter().collect();
-                warnings.extend(report.notices.iter().map(ToString::to_string));
+                warnings.extend(report.notices.iter().map(|n| crate::notices::said(&seq, n)));
                 warnings.extend(handed.iter().flat_map(|h| h.warnings()));
                 // The movie is finished: nothing about its captions makes it a failed export.
                 let (notes, unwritten) = write_caption_files(

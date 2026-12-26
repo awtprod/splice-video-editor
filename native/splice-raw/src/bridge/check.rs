@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use super::wire::Look;
 use super::{Clip, Picture, Shot, pool};
 use crate::settings::{RawFormat, RawSettings};
-use crate::vendor;
+use crate::{Error, vendor};
 
 /// Where the report goes, and whether everything was right.
 struct Report<'a> {
@@ -105,7 +105,8 @@ pub fn run(path: &Path, say: &mut dyn FnMut(&str)) -> bool {
     } else {
         "found by itself"
     };
-    r.line(&format!("ok       Blackmagic RAW library {} ({how})", found.version.as_deref().unwrap_or("?")));
+    let version = found.version.as_deref().filter(|v| !v.is_empty()).unwrap_or("of an unknown version");
+    r.line(&format!("ok       Blackmagic RAW library {version} ({how})"));
 
     let never = AtomicBool::new(false);
     let clip = Clip::of(bridge, path);
@@ -172,6 +173,11 @@ pub fn run(path: &Path, say: &mut dyn FnMut(&str)) -> bool {
                         r.problem(&format!("the usual look was not taken: {}", p.unapplied.join(", ")));
                     }
                 }
+                // (Nothing is wrong with the library: the recording has no such frame.)
+                Err(Error::Dropped(_)) => {
+                    r.line(&format!("note     frame {index} was dropped by the camera"));
+                    break;
+                }
                 Err(e) => r.problem(&format!("frame {index} at 1/{scale}: {e}")),
             }
         }
@@ -184,14 +190,18 @@ pub fn run(path: &Path, say: &mut dyn FnMut(&str)) -> bool {
     // As it is played: frames in a row, the next ones asked for ahead.
     for (scale, most) in [(2, 72), (1, 24)] {
         let count = info.frames.min(most);
-        let (t, mut worst, mut failed) = (Instant::now(), Duration::ZERO, 0);
+        let (t, mut worst, mut failed, mut dropped) = (Instant::now(), Duration::ZERO, 0, 0);
         for n in 0..count {
             let one = Instant::now();
             let ahead: Vec<u64> = (n + 1..=n + 6).filter(|k| *k < count).collect();
-            if let Err(e) = take(n, scale, &usual, &ahead) {
-                failed += 1;
-                if failed <= 3 {
-                    r.problem(&format!("frame {n}: {e}"));
+            match take(n, scale, &usual, &ahead) {
+                Ok(p) => Picture::done(p.rgba),
+                Err(Error::Dropped(_)) => dropped += 1,
+                Err(e) => {
+                    failed += 1;
+                    if failed <= 3 {
+                        r.problem(&format!("frame {n}: {e}"));
+                    }
                 }
             }
             worst = worst.max(one.elapsed());
@@ -199,6 +209,9 @@ pub fn run(path: &Path, say: &mut dyn FnMut(&str)) -> bool {
                 r.problem("playing was too slow to finish");
                 break;
             }
+        }
+        if dropped > 0 {
+            r.line(&format!("note     {dropped} of these {count} frames were dropped by the camera"));
         }
         let speed = count as f64 / t.elapsed().as_secs_f64().max(1e-6);
         r.line(&format!(
@@ -208,8 +221,11 @@ pub fn run(path: &Path, say: &mut dyn FnMut(&str)) -> bool {
         ));
     }
 
-    // Each setting by itself: taken by the library, and seen in the picture.
-    let middle = info.frames / 2;
+    // Each setting by itself: taken by the library, and seen in the picture (of the middle frame, or
+    // the next one the camera has not dropped).
+    let half = info.frames / 2;
+    let there = |n: &u64| !matches!(take(*n, 8, &usual, &[]), Err(Error::Dropped(_)));
+    let middle = (half..info.frames).chain((0..half).rev()).take(240).find(there).unwrap_or(half);
     let own = |change: &dyn Fn(&mut RawSettings)| {
         settings(&|s| {
             s.decode_using_clip = true;

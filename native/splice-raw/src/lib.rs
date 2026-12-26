@@ -53,6 +53,8 @@ pub enum Error {
     Missing(String),
     /// A vendor decoder ran and failed.
     Decoder(String),
+    /// The camera dropped this frame while it recorded: there is no picture, and nothing failed.
+    Dropped(u64),
     /// The caller cancelled.
     Cancelled,
 }
@@ -62,6 +64,7 @@ impl std::fmt::Display for Error {
         match self {
             Error::Malformed(s) | Error::Unsupported(s) | Error::Missing(s) | Error::Decoder(s) => f.write_str(s),
             Error::Io(p, k) => write!(f, "Cannot read {}: {k}", p.display()),
+            Error::Dropped(n) => write!(f, "The camera dropped frame {n} while it recorded."),
             Error::Cancelled => f.write_str("Cancelled"),
         }
     }

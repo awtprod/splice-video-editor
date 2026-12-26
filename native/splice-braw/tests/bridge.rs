@@ -11,7 +11,7 @@ use splice_braw_standin::api::Seen;
 use splice_braw_standin::{ClipFile, Fault, Release};
 use splice_raw::RawSettings;
 use splice_raw::bridge::wire::{Look, MAX_SIDE};
-use splice_raw::bridge::{Bridge, Limits, Pool, hello, pool};
+use splice_raw::bridge::{Bridge, HELD_BYTES, Limits, Pool, find_in, hello, pool};
 use splice_raw::settings::{RawFormat, RawSettingsInput};
 use support::{Folder, alive, bands, camera, never, number, shot, soon};
 
@@ -137,10 +137,18 @@ fn a_library_splice_does_not_know_is_refused_in_words() {
     assert_eq!((six.version.as_str(), six.interface.as_str()), ("6.0.1", "6.0"));
     assert_eq!(ok(Release::Five).unwrap().interface, "3.0 to 5.x");
     assert_eq!(ok(Release::Seven).unwrap().version, "7.0", "a new release with a known table is used");
+    assert_eq!(ok(Release::Mute).unwrap().version, "7.0", "also one that says nothing to the proof");
+    // Neither of its methods names a version: the codec's identifier is enough, and no number is made up.
+    for (release, words) in [
+        (Release::SixUnnamed, "(version unknown, interface 6.0)"),
+        (Release::FiveUnnamed, "(version unknown, interface 3.0 to 5.x)"),
+    ] {
+        let i = ok(release).unwrap();
+        assert_eq!((i.version.as_str(), i.release().as_str()), ("", words));
+    }
     for (release, says) in [
         (Release::Two, "before version 3.0"),
         (Release::Moved, "(7.0) is of a version Splice does not know"),
-        (Release::Mute, "(7.0) is of a version Splice does not know"),
         (Release::Unknown, "(8.0) is of a version Splice does not know"),
         (Release::Broken, "stopped working as soon as it was loaded"),
     ] {
@@ -169,13 +177,14 @@ fn a_bad_frame_says_why_and_the_next_one_plays() {
     let bridge = f.bridge(Release::Six);
     let faults = [
         (3, Fault::Read, "Frame 3 could not be read"),
-        (5, Fault::Dropped, "Frame 5 was dropped by the camera"),
+        (5, Fault::Dropped, "The camera dropped frame 5 while it recorded."),
         (7, Fault::Develop, "Frame 7 could not be developed"),
         (9, Fault::Size, "Frame 9 came as a picture of 336×180"),
         (11, Fault::Short, "Frame 11 came in a form"),
         (13, Fault::Format, "Frame 13 came in a form"),
         (15, Fault::Index, "another frame than the one asked for (15)"),
         (17, Fault::Null, "Frame 17 could not be developed"),
+        (21, Fault::Odd, "Frame 21 could not be developed"),
     ];
     let c = ClipFile {
         faults: faults.iter().map(|x| (x.0, x.1)).chain([(19, Fault::Twice)]).collect(),
@@ -188,9 +197,11 @@ fn a_bad_frame_says_why_and_the_next_one_plays() {
     for n in 0..30u64 {
         let r = pool.frame(&clip, &shot(n, 2), &[n + 1, n + 2, n + 3], false, &never());
         match faults.iter().find(|x| x.0 == n) {
-            Some((_, _, says)) => {
-                let e = r.unwrap_err().to_string();
-                assert!(e.contains(says), "{n}: {e}");
+            Some((_, fault, says)) => {
+                let e = r.unwrap_err();
+                // Only the library's own word for it makes a frame a dropped one.
+                assert_eq!(e == splice_raw::Error::Dropped(n), *fault == Fault::Dropped, "{n}: {e:?}");
+                assert!(e.to_string().contains(says), "{n}: {e}");
             }
             None => assert_eq!(number(&r.unwrap()), Some(n)),
         }
@@ -298,6 +309,93 @@ fn a_library_that_hangs_is_stopped_and_so_is_a_cancelled_wait() {
         t.elapsed()
     });
     assert!(t < Duration::from_secs(5), "{t:?}");
+}
+
+/// The project is closed: its clips are let go of at once, and a picture on its way for its monitor
+/// does not open one again; an export's does.
+#[test]
+fn closing_ends_everything_but_an_export() {
+    let f = Folder::new("closing");
+    let bridge = f.bridge(Release::Six);
+    let pool = Pool::new(Limits::default());
+    let clip = |n: &str| f.clip(&bridge, n, &ClipFile { slow_ms: 700, ..ClipFile::default() });
+    let (a, b) = (clip("a.braw"), clip("b.braw"));
+    std::thread::scope(|s| {
+        let monitor = s.spawn(|| pool.frame(&a, &shot(1, 4), &[2, 3], false, &never()));
+        let export = s.spawn(|| pool.frame(&b, &shot(1, 4), &[2, 3], true, &never()));
+        soon("both clips are open", || pool.running().len() == 2);
+        std::thread::sleep(Duration::from_millis(300));
+        let before: Vec<u32> = pool.running().iter().map(|r| r.0).collect();
+        pool.end_all();
+        assert_eq!(monitor.join().unwrap().unwrap_err(), splice_raw::Error::Cancelled);
+        assert_eq!(number(&export.join().unwrap().unwrap()), Some(1));
+        soon("the processes are gone", || before.iter().all(|p| !alive(*p)));
+    });
+    let left = pool.running();
+    assert!(left.len() == 1 && left[0].1 == b.path, "{left:?}");
+}
+
+/// The time nobody asks for anything is not a library's silence.
+#[test]
+fn a_rest_between_two_pictures_is_no_hang() {
+    let f = Folder::new("rest");
+    let pool = Pool::new(Limits { silence: Duration::from_millis(700), ..Limits::default() });
+    let clip = f.clip(&f.bridge(Release::Six), "a.braw", &ClipFile { slow_ms: 60, ..ClipFile::default() });
+    assert_eq!(number(&pool.frame(&clip, &shot(0, 4), &[], false, &never()).unwrap()), Some(0));
+    let pid = pool.running()[0].0;
+    for n in 1..3 {
+        std::thread::sleep(Duration::from_millis(1000));
+        assert_eq!(number(&pool.frame(&clip, &shot(n, 4), &[], false, &never()).unwrap()), Some(n));
+    }
+    assert_eq!(pool.running()[0].0, pid, "the same process");
+}
+
+/// An export has no second chance: it waits for a slow library where the monitor has given up.
+#[test]
+fn an_export_waits_longer_than_the_monitor() {
+    let f = Folder::new("patience");
+    let pool = Pool::new(Limits {
+        silence: Duration::from_millis(300),
+        export_silence: Duration::from_secs(20),
+        pause: Duration::ZERO,
+        ..Limits::default()
+    });
+    let clip = f.clip(&f.bridge(Release::Six), "a.braw", &ClipFile { slow_ms: 1500, ..ClipFile::default() });
+    let e = pool.frame(&clip, &shot(1, 4), &[], false, &never()).unwrap_err().to_string();
+    assert!(e.contains("did not answer for 0.3 s"), "{e}");
+    assert_eq!(number(&pool.frame(&clip, &shot(1, 4), &[], true, &never()).unwrap()), Some(1));
+}
+
+/// However many clips play side by side, together they hold no more than one alone may; and nothing a
+/// moment after they stop, though their processes stay.
+#[test]
+fn the_memory_is_one_for_all_clips_and_let_go() {
+    let f = Folder::new("memory");
+    let bridge = f.bridge(Release::Six);
+    let pool = Pool::new(Limits::default());
+    // 4096 x 2160 at full size: 71 MB a picture, 16 clips. Alone each would keep ten.
+    let (width, height) = (4096, 2160);
+    let clips: Vec<_> = (0..12)
+        .map(|i| f.clip(&bridge, &format!("{i}.braw"), &ClipFile { width, height, ..ClipFile::default() }))
+        .collect();
+    let one = u64::from(width) * u64::from(height) * 8;
+    let mut most = 0;
+    for n in 0..4u64 {
+        for c in &clips {
+            let ahead: Vec<u64> = (n + 1..n + 10).collect();
+            assert_eq!(number(&pool.frame(c, &shot(n, 1), &ahead, false, &never()).unwrap()), Some(n));
+            most = most.max(pool.held());
+        }
+    }
+    // (A clip keeps the one picture it was asked for next, whatever its share.)
+    let limit = HELD_BYTES.max(one * clips.len() as u64) + one;
+    assert!(most > one && most <= limit, "{} MB held of {} MB", most >> 20, limit >> 20);
+    let there = pool.running().len();
+    let t = Instant::now();
+    soon("the pictures are let go", || pool.held() == 0);
+    assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+    assert_eq!(pool.running().len(), there, "the clips stay open");
+    assert_eq!(number(&pool.frame(&clips[0], &shot(4, 1), &[], false, &never()).unwrap()), Some(4));
 }
 
 #[test]
@@ -539,6 +637,18 @@ fn what_the_user_chose_wins() {
         assert!(!r.available && r.path.is_none(), "the variable's is not taken in its place: {r:?}");
         let g = r.guidance.unwrap();
         assert!(g.contains("before version 3.0") && g.contains("blackmagicdesign.com"), "{g}");
+        // One that is too new: installing it again would change nothing.
+        let new = splice_braw_standin::install(&d.join("new"), Release::Unknown);
+        save_decoder_path("braw", new.to_str().unwrap()).unwrap();
+        let r = resolve("braw");
+        let g = r.guidance.unwrap();
+        assert!(!r.available && r.sdk_path.is_some() && !r.chosen_gone);
+        assert!(g.ends_with("Look for a newer Splice.") && !g.contains("Install Blackmagic RAW"), "{g}");
+        // The chosen one is gone: said, and what is found by itself is used.
+        std::fs::remove_dir_all(new.parent().unwrap()).unwrap();
+        let r = resolve("braw");
+        assert!(r.chosen_gone && r.available && r.configured_path.is_some(), "{r:?}");
+        assert_eq!(r.version.as_deref(), Some("6.0.1"));
         // A program that speaks the contract, as before this bridge.
         let program = env!("CARGO_BIN_EXE_splice-braw");
         save_decoder_path("braw", program).unwrap();
@@ -549,6 +659,30 @@ fn what_the_user_chose_wins() {
         save_decoder_path("braw", "").unwrap();
         assert_eq!(resolve("braw").version.as_deref(), Some("6.0.1"));
         assert!(!std::fs::read_to_string(d.join("data").join("raw-decoders.json")).unwrap().contains("braw"));
+    });
+}
+
+/// Of several that work the newest is taken, wherever it lies; one that does not work, or is there
+/// twice, changes nothing.
+#[test]
+fn the_newest_library_found_is_used() {
+    support::inside("the_newest_library_found_is_used", Release::Broken, |d| {
+        let put = |n: &str, r| splice_braw_standin::install(&d.join(n), r);
+        let (two, five, six) = (put("a", Release::Two), put("b", Release::Five), put("c", Release::Six));
+        let (unnamed, moved) = (put("d", Release::SixUnnamed), put("e", Release::Moved));
+        let gone = d.join("nothing").join(splice_braw_standin::file_name());
+        let version = |f: &splice_raw::bridge::Found| f.info.as_ref().map(|i| i.version.clone());
+        for all in [[&two, &five, &six, &gone, &moved], [&moved, &six, &gone, &five, &two]] {
+            let f = find_in(all.into_iter().cloned().collect());
+            assert_eq!((f.library.as_ref(), version(&f).as_deref()), (Some(&six), Some("6.0.1")));
+            assert_eq!((f.bridge.unwrap().library, f.why), (six.clone(), None));
+        }
+        // No number, but the later interface.
+        assert_eq!(find_in(vec![five.clone(), unnamed.clone()]).library, Some(unnamed));
+        // None works: the first one's reason.
+        let f = find_in(vec![gone.clone(), two.clone(), moved]);
+        assert!(f.bridge.is_none() && f.library == Some(two) && f.why.unwrap().contains("before version 3.0"));
+        assert_eq!(find_in(vec![gone]), splice_raw::bridge::Found::default());
     });
 }
 

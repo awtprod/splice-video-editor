@@ -12,17 +12,21 @@
 
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::settings::RawSettings;
 
 pub const MAGIC: [u8; 4] = *b"SBR1";
 /// Raised when a message changes its meaning; both sides refuse any other number.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 pub const MAX_HEAD: usize = 64 << 10;
 /// The longest path sent with `open`.
 pub const MAX_PATH: u64 = 64 << 10;
 /// The widest and highest picture (what the engine draws on one texture).
 pub const MAX_SIDE: u32 = 16384;
+
+/// How a refusal ends when only a newer Splice helps (installing the library again does not).
+pub const UPDATE_SPLICE: &str = "Look for a newer Splice.";
 
 /// What Splice asks.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -64,6 +68,11 @@ pub enum Answer {
         #[serde(default)]
         unapplied: Vec<String>,
     },
+    /// The library says that the camera dropped this frame while it recorded: there is no picture,
+    /// and nothing has failed.
+    Dropped {
+        id: u64,
+    },
     /// `id` 0: nothing can be done with this library (the bridge ends after saying so).
     Error {
         id: u64,
@@ -75,10 +84,84 @@ pub enum Answer {
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryInfo {
-    /// The release it names itself.
+    /// The release it names itself; empty when it names none.
     pub version: String,
     /// The generation of its interface.
     pub interface: String,
+    /// The same as a number that grows: the first release with this interface.
+    #[serde(default)]
+    pub generation: u32,
+}
+
+impl LibraryInfo {
+    /// The library for people: "6.0.1", or what is known when it names no release.
+    pub fn release(&self) -> String {
+        if self.version.is_empty() {
+            format!("(version unknown, interface {})", self.interface)
+        } else {
+            self.version.clone()
+        }
+    }
+}
+
+/// The numbers of a release's name; `None` for one that says nothing ("", "0.0").
+pub fn release_number(version: &str) -> Option<Vec<u32>> {
+    let n: Vec<u32> = version
+        .split(|c: char| !c.is_ascii_digit())
+        .skip_while(|n| n.is_empty())
+        .take_while(|n| !n.is_empty())
+        .map(|n| n.parse().unwrap_or(u32::MAX))
+        .take(4)
+        .collect();
+    n.first().is_some_and(|major| *major > 0).then_some(n)
+}
+
+/// The memory of pictures that are done with, used again for the next ones: handing out fresh memory
+/// is half the time of moving a large picture. At most `most` pieces are kept.
+pub struct Spare {
+    most: usize,
+    pieces: Mutex<Vec<Vec<u8>>>,
+}
+
+/// Pieces kept together are no larger than this.
+const SPARE_BYTES: usize = 256 << 20;
+
+impl Spare {
+    pub const fn new(most: usize) -> Spare {
+        Spare { most, pieces: Mutex::new(Vec::new()) }
+    }
+
+    fn pieces(&self) -> MutexGuard<'_, Vec<Vec<u8>>> {
+        self.pieces.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Memory of exactly `len` bytes; what is in it is of no account.
+    pub fn take(&self, len: usize) -> Vec<u8> {
+        let mut pieces = self.pieces();
+        // (Not a full-size picture's for a small one: it would be held for nothing.)
+        let fits = pieces.iter().position(|p| p.capacity() >= len && p.capacity() / 2 <= len);
+        let Some(mut v) = fits.map(|i| pieces.swap_remove(i)) else { return vec![0; len] };
+        drop(pieces);
+        v.resize(len, 0);
+        v
+    }
+
+    pub fn give(&self, v: Vec<u8>) {
+        if v.capacity() < 1 << 20 {
+            return;
+        }
+        let mut pieces = self.pieces();
+        pieces.push(v);
+        while pieces.len() > self.most || pieces.iter().map(Vec::capacity).sum::<usize>() > SPARE_BYTES {
+            pieces.remove(0);
+        }
+    }
+
+    /// Gives everything back to the system.
+    pub fn clear(&self) {
+        let gone = std::mem::take(&mut *self.pieces());
+        drop(gone);
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -154,6 +237,15 @@ pub fn read<T: serde::de::DeserializeOwned>(
     input: &mut impl Read,
     room: impl FnOnce(&T) -> u64,
 ) -> io::Result<Option<(T, Vec<u8>)>> {
+    read_with(input, room, |len| vec![0; len])
+}
+
+/// [`read`], with the memory for the body from `memory` (asked only once the length is accepted).
+pub fn read_with<T: serde::de::DeserializeOwned>(
+    input: &mut impl Read,
+    room: impl FnOnce(&T) -> u64,
+    memory: impl FnOnce(usize) -> Vec<u8>,
+) -> io::Result<Option<(T, Vec<u8>)>> {
     let mut first = [0u8; 16];
     let mut got = 0;
     while got < first.len() {
@@ -182,7 +274,7 @@ pub fn read<T: serde::de::DeserializeOwned>(
     if body_len > most {
         return Err(bad(format!("a message body of {body_len} bytes where at most {most} fit")));
     }
-    let mut body = vec![0u8; usize::try_from(body_len).map_err(|_| bad("a message body is too long"))?];
+    let mut body = memory(usize::try_from(body_len).map_err(|_| bad("a message body is too long"))?);
     input.read_exact(&mut body)?;
     Ok(Some((head, body)))
 }
@@ -269,6 +361,44 @@ mod tests {
         huge[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(read::<Ask>(&mut huge.as_slice(), |_| 1 << 30).is_err());
         assert!(read::<Ask>(&mut &b"hello, I am a log line\n"[..], |_| 4).is_err());
+    }
+
+    #[test]
+    fn a_release_that_says_nothing_has_no_number() {
+        for (v, want) in [
+            ("6.0.1", Some(vec![6, 0, 1])),
+            ("5.1", Some(vec![5, 1])),
+            ("v4.3 beta2", Some(vec![4, 3])),
+            ("0.0", None),
+            ("0.0.0", None),
+            ("", None),
+            ("unknown", None),
+        ] {
+            assert_eq!(release_number(v), want, "{v:?}");
+        }
+        let l = LibraryInfo { version: String::new(), interface: "6.0".into(), generation: 6 };
+        assert_eq!(l.release(), "(version unknown, interface 6.0)");
+    }
+
+    #[test]
+    fn memory_is_used_again_but_never_much_of_it_kept() {
+        let s = Spare::new(2);
+        let v = s.take(3 << 20);
+        let at = v.as_ptr();
+        s.give(v);
+        let v = s.take(2 << 20);
+        assert_eq!((v.as_ptr(), v.len()), (at, 2 << 20), "the same memory, of the length asked");
+        s.give(v);
+        assert_eq!(s.take(1 << 20).capacity(), 1 << 20, "a small one does not hold a large one's");
+        for n in 0..5 {
+            s.give(vec![0; (n + 1) << 20]);
+        }
+        assert_eq!(s.pieces().len(), 2);
+        s.give(vec![0; 300 << 20]);
+        assert_eq!(s.pieces().len(), 0, "none that is larger than all may be together");
+        s.give(vec![0; 1 << 20]);
+        s.clear();
+        assert!(s.pieces().is_empty());
     }
 
     #[test]

@@ -46,6 +46,7 @@ pub mod mixer;
 pub mod monitor;
 pub mod multicam;
 pub mod nest_ui;
+pub mod notices;
 pub mod panels;
 pub mod places;
 pub mod prefs;

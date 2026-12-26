@@ -687,7 +687,9 @@ impl SpliceApp {
         let estimated = facts.as_ref().map_or(&[][..], |f| &f.estimated);
         // What the library did not take of these values, as the picture on the monitor says.
         let library = facts.as_ref().map_or(format == RawFormat::Braw, |f| matches!(f.decoder, Decoder::Library(_)));
-        let refused: Vec<&'static str> = if library { self.program.renderer.raw_refused(&clip.id) } else { Vec::new() };
+        let mut refused = if library { self.program.renderer.raw_refused(&clip.id) } else { Vec::new() };
+        // (What Splice asks for in every clip besides is in the monitor's own notices.)
+        refused.retain(|k| NAMES.iter().any(|(n, _)| n == k));
         let note = |key: &str| -> Note {
             if refused.contains(&key) {
                 return Some(("not taken", "Blackmagic's library does not take this value for this clip.".into()));

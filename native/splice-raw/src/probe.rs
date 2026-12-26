@@ -127,7 +127,8 @@ fn decoder_state(p: &mut Probe, f: RawFormat, name: &str) -> Option<Bridge> {
     }
     let bridge = r.bridge();
     if bridge.is_some() {
-        p.raw_decoder = Some(format!("Blackmagic RAW library {}", r.version.unwrap_or_default()).trim_end().to_owned());
+        let version = r.version.filter(|v| !v.is_empty()).unwrap_or_else(|| "(version unknown)".into());
+        p.raw_decoder = Some(format!("Blackmagic RAW library {version}"));
     }
     bridge
 }

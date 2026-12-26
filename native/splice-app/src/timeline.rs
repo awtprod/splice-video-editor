@@ -1603,7 +1603,7 @@ fn tell(notices: Vec<splice_engine::Notice>, notes: &mut Vec<String>) {
     for n in notices {
         let text = match n.kind {
             splice_engine::NoticeKind::NotRenderedYet(what) => format!("{what}: not rendered yet"),
-            splice_engine::NoticeKind::Warning(what) => what,
+            other => other.text(),
         };
         if !notes.contains(&text) {
             notes.push(text);
@@ -1701,7 +1701,7 @@ mod tests {
         let of = plan.notices.into_iter().filter(|n| n.clip.as_ref() == Some(&c.id));
         of.map(|n| match n.kind {
             splice_engine::NoticeKind::NotRenderedYet(what) => format!("{what}: not rendered yet"),
-            splice_engine::NoticeKind::Warning(what) => what,
+            other => other.text(),
         })
         .collect()
     }

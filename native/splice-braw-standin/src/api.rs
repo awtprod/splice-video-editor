@@ -515,7 +515,7 @@ fn workers() {
 /// The callback's places: a finished picture, a prepared pipeline.
 fn callback_places() -> (usize, usize) {
     match release().0 {
-        Release::Five | Release::Two => (5, 10),
+        Release::Five | Release::FiveUnnamed | Release::Two => (5, 10),
         Release::Moved => (7, 12),
         _ => (6, 11),
     }
@@ -567,6 +567,7 @@ unsafe fn work(job: P) {
                 match fault {
                     Some(Fault::Develop) => return call(place, job, hr::FAIL, null),
                     Some(Fault::Null) => return call(place, job, OK, null),
+                    Some(Fault::Odd) => return call(place, job, UNEXPECTED, null),
                     Some(Fault::Crash) => die("told to go down at this frame"),
                     _ => {}
                 }
@@ -829,6 +830,8 @@ unsafe extern "system" fn look_set(p: P, what: u32, v: *mut Variant) -> Hr {
         (b"gamt", "colorSpace"),
         (b"gama", "gamma"),
         (b"hlry", "highlightRecovery"),
+        (b"lutm", "clipLut"),
+        (b"gace", "gamutCompression"),
     ]
     .iter()
     .find(|(k, _)| cc(k) == what)
@@ -858,7 +861,7 @@ type Flag = i32;
 #[cfg(not(windows))]
 type Flag = bool;
 getter!(clip_look, P, Body::Clip(c) => look(
-    if matches!(release().0, Release::Five | Release::Two) {
+    if matches!(release().0, Release::Five | Release::FiveUnnamed | Release::Two) {
         "1F53C8AE-2295-4C8E-B17F-5931F4F146AC"
     } else {
         "7E5806E1-40B3-4DAD-8D03-5E294E65AC61"
@@ -955,6 +958,7 @@ unsafe extern "system" fn config_pipeline(p: P, pipeline: u32, context: P, queue
 }
 
 getter!(config_version, Text, Body::Codec => text_out(release().1));
+getter!(config_camera_version, Text, Body::Codec => text_out(release().2));
 
 unsafe extern "system" fn codec_query(p: P, id: IidArg, out: *mut P) -> Hr {
     #[cfg(windows)]
@@ -969,6 +973,7 @@ unsafe extern "system" fn codec_query(p: P, id: IidArg, out: *mut P) -> Hr {
             &[
                 (3, config_pipeline as unsafe extern "system" fn(P, u32, P, P) -> Hr as _),
                 (12, config_version as unsafe extern "system" fn(P, *mut Text) -> Hr as _),
+                (13, config_camera_version as unsafe extern "system" fn(P, *mut Text) -> Hr as _),
             ],
             Body::Codec,
         );
@@ -985,7 +990,7 @@ unsafe extern "system" fn factory_codec(p: P, out: *mut P) -> Hr {
     unsafe {
         at(p);
         let (name, callback, prepare) = match release().0 {
-            Release::Five => ("558ABA39-B344-4E9B-A484-116CF2A4B5C6", 5, 6),
+            Release::Five | Release::FiveUnnamed => ("558ABA39-B344-4E9B-A484-116CF2A4B5C6", 5, 6),
             Release::Two => ("5A540A06-1B62-4224-ACB0-A2385C6ED649", 4, 5),
             Release::Unknown => ("11111111-2222-3333-4444-555555555555", 9, 10),
             _ => ("C25C15E2-D1D0-4743-9EA8-F21F69751AF3", 7, 8),
@@ -1004,11 +1009,35 @@ unsafe extern "system" fn factory_codec(p: P, out: *mut P) -> Hr {
     OK
 }
 
+/// The real library loads parts of itself by their bare names, which the system finds only when the
+/// one who loads the library has seen to it: so does this one, and it does not start without.
+fn loads_its_part() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+        let name: Vec<u16> = crate::part_name().encode_utf16().chain([0]).collect();
+        // SAFETY: a zero-terminated name that outlives the call.
+        !unsafe { LoadLibraryW(name.as_ptr()) }.is_null()
+    }
+    #[cfg(not(windows))]
+    {
+        unsafe extern "C" {
+            fn dlopen(name: *const std::ffi::c_char, flags: std::ffi::c_int) -> *mut c_void;
+        }
+        let name = std::ffi::CString::new(crate::part_name()).unwrap_or_default();
+        // SAFETY: a zero-terminated name that outlives the call; 2: everything at once.
+        !unsafe { dlopen(name.as_ptr(), 2) }.is_null()
+    }
+}
+
 /// The library's one entry point.
 #[unsafe(no_mangle)]
 pub extern "C" fn CreateBlackmagicRawFactoryInstance() -> *mut c_void {
     if release().0 == Release::Broken {
         die("told to go down when loaded");
+    }
+    if !loads_its_part() {
+        return std::ptr::null_mut();
     }
     let name = match release().0 {
         Release::Two => "74FEBEDC-12D6-490D-9A77-48F19E8F60CB",

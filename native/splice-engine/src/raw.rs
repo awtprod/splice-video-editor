@@ -17,12 +17,13 @@
 //! * **Blackmagic RAW** is developed by the library the user has installed, in a process of
 //!   Splice's own (`splice_raw::bridge`), which keeps the clip open and works on the next frames
 //!   while one is drawn. What goes wrong there is a notice and the slate in the monitor, and
-//!   stops an export.
+//!   stops an export; only a frame the camera dropped, by the library's own word, is held over from
+//!   the one before it, and said.
 //! * **Vendor formats.** No decoder: the export refuses with the reference's message, unless
 //!   the media item has an attached proxy, which then plays instead; the monitor shows the
 //!   reference's dark slate and says why.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex};
@@ -284,11 +285,30 @@ pub(crate) struct RawState {
     steps: HashMap<PathBuf, (u64, i64)>,
     /// Settings the library did not take, by picture source.
     pub(crate) refused: HashMap<SourceId, Vec<&'static str>>,
+    /// The frames the camera dropped, as far as the library has said so, by the clip's identity.
+    dropped: HashMap<u64, BTreeSet<u64>>,
+    /// The bridge's clips whose file is changing: see [`RawState::refresh_if_changed`].
+    changing: HashMap<PathBuf, Changing>,
     /// Clips being opened ahead of their first frame.
     warmed: HashSet<PathBuf>,
     /// Pictures the bridge failed to give: a nest drawn with one is not kept.
     pub(crate) failures: u64,
 }
+
+/// A clip's file that has changed, maybe not for the last time (it is being copied).
+struct Changing {
+    /// When it was opened again because of that.
+    opened: VecDeque<Instant>,
+    /// What it was when looked at last, and since when.
+    stamps: Vec<Stamp>,
+    since: Instant,
+}
+
+/// A clip that changed is opened again at once on the monitor, but no more often than this in
+/// `CHANGES_IN`: then only once its file has been left alone for `STILL`.
+const CHANGES: usize = 3;
+const CHANGES_IN: Duration = Duration::from_secs(5);
+const STILL: Duration = Duration::from_secs(1);
 
 const VENDOR_FRAMES: usize = 48;
 
@@ -311,6 +331,8 @@ impl RawState {
             last_vendor: None,
             steps: HashMap::new(),
             refused: HashMap::new(),
+            dropped: HashMap::new(),
+            changing: HashMap::new(),
             warmed: HashSet::new(),
             failures: 0,
         }
@@ -321,6 +343,8 @@ impl RawState {
         self.detected.clear();
         self.steps.clear();
         self.refused.clear();
+        self.dropped.clear();
+        self.changing.clear();
         self.warmed.clear();
         self.vendor_frames.clear();
         self.vendor_order.clear();
@@ -377,16 +401,34 @@ impl RawState {
     }
 
     /// Reopens a source whose frame `n` changed on disk; true when it did.
-    pub fn refresh_if_changed(&mut self, media: &Media, path: &Path, n: u64) -> Result<bool> {
+    ///
+    /// Opening a clip of the bridge's starts a process, and a file that is being copied changes with
+    /// every picture: the monitor (not an export) goes on with the clip as it was opened until the
+    /// file is left alone ([`RawState::still_changing`] says so).
+    pub fn refresh_if_changed(&mut self, media: &Media, path: &Path, n: u64, export: bool) -> Result<bool> {
         let Some(src) = self.sources.get(path) else { return Ok(false) };
         if src.watch.is_empty() {
             return Ok(false);
         }
         if let Kind::Bridge(_) = src.kind {
             // The clip, and its settings file (which may not be there).
-            if src.watch.iter().map(|f| stamp(f)).eq(src.watch_stamps.iter().copied()) && src.watch_stamps[0].is_some()
-            {
+            let now: Vec<Stamp> = src.watch.iter().map(|f| stamp(f)).collect();
+            if now == src.watch_stamps && now[0].is_some() {
+                self.changing.retain(|p, c| p != path || c.opened.back().is_some_and(|t| t.elapsed() < CHANGES_IN));
                 return Ok(false);
+            }
+            let fresh = || Changing { opened: VecDeque::new(), stamps: Vec::new(), since: Instant::now() };
+            let c = self.changing.entry(path.to_path_buf()).or_insert_with(fresh);
+            c.opened.retain(|t| t.elapsed() < CHANGES_IN);
+            if c.stamps != now {
+                (c.stamps, c.since) = (now, Instant::now());
+            }
+            // (Its settings file is small, and written in one go.)
+            if c.stamps[0] != src.watch_stamps[0] {
+                if !export && c.opened.len() >= CHANGES && c.since.elapsed() < STILL {
+                    return Ok(false);
+                }
+                c.opened.push_back(Instant::now());
             }
         } else {
             let i = (n as usize).min(src.watch.len() - 1);
@@ -404,6 +446,28 @@ impl RawState {
 
     pub fn source(&self, path: &Path) -> Option<&Source> {
         self.sources.get(path)
+    }
+
+    /// Whether a clip's file is changing all the time, and the pictures are of what it was.
+    pub fn still_changing(&self, path: &Path) -> bool {
+        let of = |s: &Source| self.changing.get(path).is_some_and(|c| c.stamps != s.watch_stamps);
+        self.sources.get(path).is_some_and(of)
+    }
+
+    /// The frame shown for frame `n` of a clip some frames of which the camera dropped: itself, else
+    /// the nearest before it, else the nearest after it. `None`: all of them are gone.
+    pub fn stand_in(&self, path: &Path, n: u64) -> Option<u64> {
+        let src = self.sources.get(path)?;
+        let Some(gone) = self.dropped.get(&src.identity) else { return Some(n) };
+        (0..=n).rev().chain(n + 1..src.frames).find(|k| !gone.contains(k))
+    }
+
+    pub fn note_dropped(&mut self, path: &Path, n: u64) {
+        let Some(id) = self.sources.get(path).map(|s| s.identity) else { return };
+        if self.dropped.len() > 256 {
+            self.dropped.clear();
+        }
+        self.dropped.entry(id).or_default().insert(n);
     }
 
     /// Frame `n`'s plane (waiting for the decode-ahead when it is already reading it), and the
@@ -473,37 +537,46 @@ impl RawState {
         self.sources.get(path).filter(|s| matches!(s.kind, Kind::Bridge(_)))?.size
     }
 
-    /// Frame `n` of a clip the bridge has open, at a fraction of its size; the frames after it (the
-    /// way the clip has been going) are developed meanwhile, but for those the caller has.
+    /// Frame `n` of a clip the bridge has open, at a fraction of its size; the frames after `at` (the
+    /// one it is shown for; the way the clip has been going) are developed meanwhile, but for those
+    /// the caller has. `None`: the camera dropped it.
+    #[allow(clippy::too_many_arguments)]
     pub fn bridge_frame(
         &mut self,
         path: &Path,
         settings: &RawSettings,
         scale: u32,
         n: u64,
+        at: u64,
         export: bool,
         have: impl Fn(u64) -> bool,
-    ) -> Result<bridge::Picture> {
+    ) -> Result<Option<bridge::Picture>> {
         let src = self.sources.get(path).ok_or_else(|| EngineError::Plan("RAW source is not open".into()))?;
         let Kind::Bridge(clip) = &src.kind else {
             return Err(EngineError::Plan("not a source of the bridge".into()));
         };
         // The frame on the monitor again, in another look (a setting is being dragged): no more than it.
-        let again = !export && self.steps.get(path).is_some_and(|(last, _)| *last == n);
-        let mut ahead = if again { Vec::new() } else { ahead_of(&mut self.steps, path, n, src.frames) };
-        ahead.retain(|&k| !have(k));
+        let again = !export && self.steps.get(path).is_some_and(|(last, _)| *last == at);
+        let mut ahead = if again { Vec::new() } else { ahead_of(&mut self.steps, path, at, src.frames) };
+        let gone = self.dropped.get(&src.identity);
+        ahead.retain(|&k| !have(k) && !gone.is_some_and(|g| g.contains(&k)));
         let shot = bridge::Shot { index: n, scale, look: Look::from(settings) };
         let cancel = self.cancel.clone().unwrap_or_default();
-        bridge::pool().frame(clip, &shot, &ahead, export, &cancel).map_err(|e| {
-            if e == splice_raw::Error::Cancelled {
-                return EngineError::Cancelled;
+        bridge::pool().frame(clip, &shot, &ahead, export, &cancel).map(Some).or_else(|e| {
+            match e {
+                splice_raw::Error::Cancelled => return Err(EngineError::Cancelled),
+                splice_raw::Error::Dropped(_) => {
+                    self.note_dropped(path, n);
+                    return Ok(None);
+                }
+                _ => {}
             }
             // What is wrong may be put right while Splice runs.
             if let Some(s) = self.sources.get_mut(path) {
                 s.again = Some(Instant::now() + LOOK_AGAIN);
             }
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            EngineError::Plan(format!("{name}: {e}"))
+            Err(EngineError::Plan(format!("{name}: {e}")))
         })
     }
 
@@ -523,7 +596,8 @@ impl RawState {
             return;
         }
         let mut ahead = ahead_of(&mut self.steps, path, n, src.frames);
-        ahead.retain(|&k| !have(k));
+        let gone = self.dropped.get(&src.identity);
+        ahead.retain(|&k| !have(k) && !gone.is_some_and(|g| g.contains(&k)));
         if let Some((&index, rest)) = ahead.split_first() {
             bridge::pool().prefetch(clip, &bridge::Shot { index, scale, look: Look::from(settings) }, rest);
         }
@@ -646,8 +720,14 @@ fn ahead_of(steps: &mut HashMap<PathBuf, (u64, i64)>, path: &Path, n: u64, frame
 /// The bridge's picture as a frame.
 pub(crate) fn bridge_video(p: bridge::Picture, color: splice_media::ColorInfo) -> VideoFrame {
     let layout = splice_media::frame::layout_of(splice_media::Pixel::RGBA64LE).expect("RGBA64 layout");
+    // (`bridge_done` takes it out again.)
     let plane = MediaPlane { data: p.rgba, width: p.width, height: p.height, row_bytes: p.width as usize * 8 };
     VideoFrame::from_planes(p.width, p.height, layout, vec![plane], color)
+}
+
+/// The frame is on the graphics processor: its memory is for the next one.
+pub(crate) fn bridge_done(f: VideoFrame) {
+    f.into_planes().into_iter().flatten().for_each(|p| bridge::Picture::done(p.data));
 }
 
 /// 16-bit RGB as an opaque RGBA64 frame tagged as a developed RAW picture.

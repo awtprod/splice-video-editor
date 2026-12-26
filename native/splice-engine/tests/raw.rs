@@ -185,7 +185,7 @@ fn vendor_raw_without_a_decoder_is_refused_or_slated_or_proxied() {
     let err = e.render_frame(&gpu, &p, 3, 96, 64, Strictness::Export).expect_err("refused").to_string();
     assert!(err.contains("REDCODE RAW") && err.contains("RAW Decoders"), "{err}");
     let (w, px, notices) = render(&mut e, &gpu, &p, 3, Strictness::Monitor);
-    assert!(notices.iter().any(|n| matches!(&n.kind, NoticeKind::Warning(m) if m.contains("RAW Decoders"))));
+    assert!(notices.iter().any(|n| matches!(&n.kind, NoticeKind::NoPicture(m) if m.contains("RAW Decoders"))));
     let slate = at(&px, w, 48, 32);
     assert!((slate[1] - 0x22 as f32 / 255.0).abs() < 0.01, "{slate:?}");
     let p = make(media(json!({"rawAttachedProxy": proxy.to_string_lossy()})));
