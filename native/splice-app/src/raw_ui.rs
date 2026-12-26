@@ -269,9 +269,9 @@ fn row<R>(ui: &mut Ui, label: &str, note: &Note, add: impl FnOnce(&mut Ui, f32, 
     .inner
 }
 
-/// A dragged ISO, on a step one would dial: about a tenth of a stop.
+/// A dragged ISO, on a value one would dial: two digits and noughts.
 fn iso_step(v: f64) -> f64 {
-    let step = 10f64.powf((v / 4.0).log10().floor()).max(1.0);
+    let step = 10f64.powf(v.log10().floor() - 1.0).max(1.0);
     (v / step).round() * step
 }
 
@@ -926,11 +926,9 @@ mod tests {
 
     #[test]
     fn a_dragged_iso_lands_on_values_one_would_dial() {
-        for (v, is) in [(53.0, 55.0), (803.0, 800.0), (812.0, 800.0), (3222.0, 3200.0), (12_840.0, 13_000.0)] {
-            assert!((iso_step(v) - is).abs() <= is * 0.03, "{v}: {}", iso_step(v));
+        for (v, is) in [(53.2, 53.0), (803.0, 800.0), (846.0, 850.0), (3222.0, 3200.0), (12_840.0, 13_000.0)] {
+            assert_eq!(iso_step(v), is, "{v}");
         }
-        assert_eq!(iso_step(803.0), 800.0);
-        assert_eq!(iso_step(3222.0), 3200.0);
     }
 
     #[test]

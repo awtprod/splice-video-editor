@@ -236,6 +236,7 @@ const SOUND: Attributes = Attributes {
     opacity: false,
     effects: false,
     colour: false,
+    raw: false,
     speed: false,
     sound: true,
 };

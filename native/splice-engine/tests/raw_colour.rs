@@ -174,7 +174,7 @@ fn a_picked_neutral_is_grey() {
     let file = write_sequence(&d, "A001_", 1, &DngSpec::default()).unwrap().remove(0);
     let mut e = Engine::new(&gpu, EngineOptions::default());
     let p = project(&file, json!({}), json!({}));
-    let m = p.media.iter().next().unwrap();
+    let m = p.media.first().unwrap();
     // (The grey patch as the camera's own look has it is grey; seen in a warmer light it is not.)
     let (k, t) = splice_engine::camera_raw::neutral(m, &file, 0, (16.0 / 96.0, 16.0 / 64.0)).unwrap();
     let grey = |p: [f32; 3]| (p[0] - p[1]).abs().max((p[2] - p[1]).abs()) * 255.0;
