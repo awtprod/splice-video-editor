@@ -93,6 +93,8 @@ const STARTUP_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// The same for sound that joins a picture which plays already.
 const JOINING_GRACE: std::time::Duration = std::time::Duration::from_millis(750);
+/// How long sound that has been moved to the picture is left alone at least.
+const RESYNC_REST: std::time::Duration = std::time::Duration::from_secs(1);
 /// Why the picture plays on alone when that is over.
 const NOT_STARTED: &str = "the sound did not start";
 
@@ -125,8 +127,9 @@ pub struct MixAudio {
     run: Option<Run>,
     /// Why the device clock is not followed (set when it is judged).
     clock_note: Cell<Option<&'static str>>,
-    /// When the sound was last moved back to the picture after the device lost time.
-    resynced: Option<Instant>,
+    /// When the sound was last moved back to the picture after the device lost time, and how long
+    /// it is then left alone.
+    resynced: Option<(Instant, std::time::Duration)>,
     /// When the sound was first heard moving after play or a resync, and where it was then:
     /// the clock is judged against the wall clock from that moment, not from the request (a
     /// sound takes a moment to start).
@@ -389,10 +392,10 @@ impl AudioMonitor for MixAudio {
         if self.playing == Some(rate) {
             // The picture went on by the wall clock (the device stalled, or lost time): once the
             // device is healthy again, the sound is moved to where the picture is, and only from
-            // then is its clock followed again. At most once a second, so a device that cannot
-            // keep time does not make the sound jump on every frame.
+            // then is its clock followed again. Not at once again, and each time later: a device that
+            // cannot keep time, or a disk that is slow at every start, would make both jump on and on.
             let healthy = self.engine.as_ref().is_some_and(|e| e.health() == Health::Ok && e.error().is_none());
-            let due = self.resynced.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(1));
+            let due = self.resynced.is_none_or(|(t, rest)| t.elapsed() > rest);
             // Sound that never came is still being got ready. (Begun again now, it would hold the
             // picture for the same wait, over and over.)
             let coming = self.clock_note.get() == Some(NOT_STARTED)
@@ -402,7 +405,11 @@ impl AudioMonitor for MixAudio {
                     .is_some_and(|(r, e)| (e.clock_seconds() - r.from) * r.rate.signum() <= 0.002);
             if self.clock_note.get().is_some() && healthy && due && !coming {
                 self.restart(req.time, rate, JOINING_GRACE);
-                self.resynced = Some(Instant::now());
+                let rest = match self.resynced {
+                    Some((t, rest)) if t.elapsed() < rest * 4 => (rest * 2).min(RESYNC_REST * 16),
+                    _ => RESYNC_REST,
+                };
+                self.resynced = Some((Instant::now(), rest));
             }
             return;
         }
