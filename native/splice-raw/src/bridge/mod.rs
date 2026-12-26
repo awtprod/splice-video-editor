@@ -626,6 +626,8 @@ struct Inner {
     trouble: HashMap<Clip, Trouble>,
     share: Arc<Share>,
     tending: bool,
+    /// How often [`Pool::end_all`] was called.
+    ended: u64,
 }
 
 /// The bridge processes of this Splice.
@@ -653,7 +655,7 @@ pub fn pool() -> &'static Pool {
 impl Pool {
     pub fn new(limits: Limits) -> Pool {
         let (sessions, trouble) = (HashMap::new(), HashMap::new());
-        let inner = Inner { limits, sessions, trouble, share: Arc::default(), tending: false };
+        let inner = Inner { limits, sessions, trouble, share: Arc::default(), tending: false, ended: 0 };
         Pool { inner: Arc::new(Mutex::new(inner)) }
     }
 
@@ -680,10 +682,14 @@ impl Pool {
         lock(&self.inner).sessions.values().map(|s| lock(&s.state).held().1).sum()
     }
 
-    /// Ends every process now: no clip is open any more. (One that is wanted after that, by an
-    /// export say, starts again.)
+    /// Ends every process now (the project was closed): no clip is open any more. A monitor's
+    /// picture on its way is given up ([`Error::Cancelled`]); an export goes on with a new process.
     pub fn end_all(&self) {
-        let all: Vec<_> = lock(&self.inner).sessions.drain().map(|(_, s)| s).collect();
+        let all: Vec<_> = {
+            let mut inner = lock(&self.inner);
+            inner.ended += 1;
+            inner.sessions.drain().map(|(_, s)| s).collect()
+        };
         for s in all {
             s.end(End::Unused);
         }
@@ -751,7 +757,10 @@ impl Pool {
         wanted: Option<&Shot>,
         mut done: impl FnMut(bool, &mut State) -> Option<Result<T>>,
     ) -> Result<T> {
-        let limits = lock(&self.inner).limits;
+        let (limits, ended) = {
+            let inner = lock(&self.inner);
+            (inner.limits, inner.ended)
+        };
         let silence = if export { limits.export_silence } else { limits.silence };
         let since = Instant::now();
         let mut again = false;
@@ -779,7 +788,11 @@ impl Pool {
             match got {
                 Ok(r) => return r,
                 Err(None) => return Err(Error::Cancelled),
-                Err(Some(End::Unused)) => {}
+                Err(Some(End::Unused)) => {
+                    if wanted.is_some() && !export && lock(&self.inner).ended != ended {
+                        return Err(Error::Cancelled);
+                    }
+                }
                 Err(Some(End::Crash(why))) => {
                     if std::mem::replace(&mut again, true) {
                         let at = wanted.map(|s| format!(" (frame {})", s.index)).unwrap_or_default();

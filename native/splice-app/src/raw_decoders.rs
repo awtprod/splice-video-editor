@@ -64,8 +64,13 @@ pub fn line(r: &Resolved) -> String {
         p.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
     };
     match (r.available, r.bridge().is_some()) {
+        // (What is there and cannot be used has its reason under it.)
+        (false, _) if r.sdk_path.is_some() => "Found, but it cannot be used".into(),
         (false, _) => "Not found".into(),
-        (true, true) => format!("Ready: Blackmagic's library {}", r.version.as_deref().unwrap_or("(no version)")),
+        (true, true) => {
+            let version = r.version.as_deref().filter(|v| !v.is_empty()).unwrap_or("(version unknown)");
+            format!("Ready: Blackmagic's library {version}")
+        }
         (true, false) => format!("Ready: {}", name(&r.path)),
     }
 }
@@ -102,6 +107,11 @@ fn row(ui: &mut Ui, r: &Resolved, busy: bool, ask: &mut Option<Ask>) {
     if let Some(p) = place {
         let p = p.display().to_string();
         ui.add(egui::Label::new(RichText::new(&p).small().color(theme::MUTED)).truncate()).on_hover_text(&p);
+    }
+    if let Some(p) = r.configured_path.as_ref().filter(|_| r.chosen_gone) {
+        let instead = if r.available { " What was found by itself is used." } else { "" };
+        let words = format!("The one you chose is not there any more: {p}.{instead}");
+        ui.label(RichText::new(words).small().color(theme::WARN));
     }
     if let Some(g) = &r.guidance {
         ui.label(RichText::new(g).small());

@@ -75,6 +75,19 @@ pub struct ProbeInfo {
     /// A camera RAW original (`splice-raw`): its format id and what the file recorded (the
     /// clip's RAW settings default to these).
     pub raw: Option<(String, serde_json::Value)>,
+    /// Why its picture cannot be shown, though it can be imported (camera RAW with no decoder here,
+    /// or one its decoder cannot open).
+    pub no_picture: Option<String>,
+}
+
+/// What the message after an import adds for clips without a picture: the reason, of the first.
+pub fn without_picture<'a>(items: impl IntoIterator<Item = &'a ProbeInfo>) -> Option<String> {
+    let mut why = items.into_iter().filter_map(|i| i.no_picture.as_deref());
+    let first = why.next()?;
+    Some(match why.count() {
+        0 => first.to_owned(),
+        n => format!("{first} (So with {n} more.)"),
+    })
 }
 
 impl ProbeInfo {
@@ -307,6 +320,7 @@ fn probe_raw(path: &Path, name: String) -> Result<ProbeInfo, String> {
         full_range: false,
         peaks: None,
         raw: Some((p.raw_format.clone(), p.raw_defaults.clone())),
+        no_picture: p.raw_decoder_message.filter(|_| !p.raw_decoder_available),
     })
 }
 
@@ -369,6 +383,7 @@ pub fn probe(path: &Path) -> Result<ProbeInfo, String> {
                 full_range,
                 peaks: None,
                 raw: None,
+                no_picture: None,
             })
         }
         Err(video_error) => {
@@ -427,6 +442,7 @@ pub fn probe(path: &Path) -> Result<ProbeInfo, String> {
                 full_range: false,
                 peaks: Some(Arc::new(peaks)),
                 raw: None,
+                no_picture: None,
             })
         }
     }

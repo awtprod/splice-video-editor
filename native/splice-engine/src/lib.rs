@@ -60,6 +60,28 @@ pub enum NoticeKind {
     NotRenderedYet(String),
     /// Drawn differently from what was asked (a font fallback, an offline file on the monitor).
     Warning(String),
+    /// A clip whose picture cannot be read: why. The monitor shows a dark slate for it (an export
+    /// stops with the same words).
+    NoPicture(String),
+    /// Source frames the camera dropped while it recorded, by the library's own word: `shown`, the
+    /// nearest frame before them (or after, where there is none), is in their place.
+    Dropped { file: String, first: u64, last: u64, shown: u64 },
+}
+
+impl NoticeKind {
+    /// What it says, without the clip it is about.
+    pub fn text(&self) -> String {
+        match self {
+            NoticeKind::NotRenderedYet(what) => format!("{what} is not rendered yet"),
+            NoticeKind::Warning(what) | NoticeKind::NoPicture(what) => what.clone(),
+            NoticeKind::Dropped { file, first, last, shown } if first == last => {
+                format!("{file}: the camera dropped frame {first}; frame {shown} is shown in its place")
+            }
+            NoticeKind::Dropped { file, first, last, shown } => {
+                format!("{file}: the camera dropped frames {first} to {last}; frame {shown} is shown in their place")
+            }
+        }
+    }
 }
 
 /// A notice about one clip (or the sequence).
@@ -72,10 +94,27 @@ pub struct Notice {
 impl std::fmt::Display for Notice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let clip = self.clip.as_deref().map(|c| format!("clip {c}: ")).unwrap_or_default();
-        match &self.kind {
-            NoticeKind::NotRenderedYet(what) => write!(f, "{clip}{what} is not rendered yet"),
-            NoticeKind::Warning(what) => write!(f, "{clip}{what}"),
+        write!(f, "{clip}{}", self.kind.text())
+    }
+}
+
+/// Adds a notice of one more frame to those of the frames before it: each once, and dropped frames
+/// with the same one in their place as one ("frames 10 to 12").
+pub(crate) fn add_notice(all: &mut Vec<Notice>, n: Notice) {
+    if let NoticeKind::Dropped { file, first, last, shown } = &n.kind {
+        for old in all.iter_mut().filter(|o| o.clip == n.clip) {
+            if let NoticeKind::Dropped { file: f, first: a, last: b, shown: s } = &mut old.kind
+                && (&*f, &*s) == (file, shown)
+                // (Every frame between one and the one in its place was dropped, too.)
+                && (*a > *s) == (first > shown)
+            {
+                (*a, *b) = ((*a).min(*first), (*b).max(*last));
+                return;
+            }
         }
+    }
+    if !all.contains(&n) {
+        all.push(n);
     }
 }
 

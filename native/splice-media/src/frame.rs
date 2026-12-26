@@ -283,6 +283,15 @@ impl CpuPicture {
         }
     }
 
+    /// The planes of a picture built by hand, for their memory to be used again: `None` for a
+    /// decoder's, and while anybody else has it.
+    fn into_planes(self) -> Option<Vec<Plane>> {
+        match Arc::into_inner(self.0)?.storage {
+            Storage::Owned(p) => Some(p),
+            Storage::Av(_) => None,
+        }
+    }
+
     /// How many references to this picture exist (frames, caches, queues).
     pub fn references(&self) -> usize {
         Arc::strong_count(&self.0)
@@ -623,6 +632,15 @@ impl VideoFrame {
     /// Total bytes of sample data (0 for a hardware surface).
     pub fn byte_size(&self) -> usize {
         self.cpu().map_or(0, |p| p.byte_size())
+    }
+
+    /// The planes a frame was built from by hand ([`VideoFrame::from_planes`]), when nobody else has
+    /// them: their memory can be used again.
+    pub fn into_planes(self) -> Option<Vec<Plane>> {
+        match self.pixels {
+            Pixels::Cpu(p) => p.into_planes(),
+            _ => None,
+        }
     }
 
     /// A frame built by hand (tests, tools): pts 0 in a 1/1 time base, one tick long,

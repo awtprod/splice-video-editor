@@ -22,6 +22,8 @@ pub struct EngineSource {
     renderer: crate::engine::EngineRenderer,
     base: Option<PathBuf>,
     pub last: Drawn,
+    /// Why there is no picture (the dark slate is shown).
+    pub no_picture: Option<String>,
 }
 
 /// The source monitor's state.
@@ -132,6 +134,7 @@ impl SourceMonitor {
                 e.project = project;
                 e.base = base.clone();
                 e.last = Drawn::Waiting;
+                e.no_picture = None;
                 e.renderer.reset();
                 e
             }
@@ -140,6 +143,7 @@ impl SourceMonitor {
                 renderer: crate::engine::EngineRenderer::beside(128),
                 base: base.clone(),
                 last: Drawn::Waiting,
+                no_picture: None,
             },
         });
         self.redraw = true;
@@ -457,7 +461,10 @@ impl SourceMonitor {
         match &drawn {
             Drawn::Unavailable(w) => self.status = w.clone(),
             Drawn::Picture => {
-                self.status.clear();
+                let notices = e.renderer.notices();
+                e.no_picture = crate::notices::no_picture(notices).map(str::to_owned);
+                self.status =
+                    notices.iter().map(|n| crate::notices::said(&e.project, n)).collect::<Vec<_>>().join(" · ");
                 self.shown = Some(self.frame_rate.frame_floor(t).max(0) as u64);
                 self.redraw = false;
             }

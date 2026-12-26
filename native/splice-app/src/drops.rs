@@ -293,6 +293,7 @@ impl SpliceApp {
             Ok(Some(now))
         })?;
         let n = ids.len();
+        let no_picture = crate::probe::without_picture(items.iter().map(|(_, i)| i));
         for ((_, info), id) in items.into_iter().zip(&ids) {
             self.probed.insert(id.clone(), info);
         }
@@ -316,11 +317,11 @@ impl SpliceApp {
             }
             None => format!("Imported {of} into {}.", bin.as_deref().unwrap_or("the media pool")),
         };
-        if let Some(some) = left_out(others) {
+        for more in left_out(others).iter().chain(&no_picture) {
             said.push(' ');
-            said.push_str(&some);
+            said.push_str(more);
         }
-        if refused.is_some() || others > 0 {
+        if refused.is_some() || others > 0 || no_picture.is_some() {
             self.notify_error(said)
         } else {
             self.notify(said)
