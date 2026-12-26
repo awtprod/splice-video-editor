@@ -187,6 +187,24 @@ fn label_of(list: Choices, id: &str) -> &'static str {
     found.map_or("Another", |(_, l)| *l)
 }
 
+/// What a clip's settings change of what the file recorded, in a few words.
+pub(crate) fn look_words(own: Option<&splice_model::schema::RawSettings>, m: &Media) -> String {
+    use splice_engine::camera_raw::settings_of;
+    let (is, was) = (settings_of(own, m), settings_of(None, m));
+    let space = (is.color_space != was.color_space).then(|| label_of(&[], &is.color_space).to_owned());
+    let all = [
+        (is.iso != was.iso).then(|| format!("ISO {:.0}", is.iso)),
+        (is.exposure != was.exposure).then(|| format!("{:+.1} EV", is.exposure)),
+        (is.kelvin != was.kelvin).then(|| format!("{:.0} K", is.kelvin)),
+        (is.tint != was.tint).then(|| format!("tint {:+.0}", is.tint)),
+        space,
+        (is.gamma != was.gamma).then(|| label_of(&[], &is.gamma).to_owned()),
+        (is.highlight_recovery != was.highlight_recovery).then(|| "highlights".to_owned()),
+    ];
+    let all: Vec<String> = all.into_iter().flatten().collect();
+    if all.is_empty() { "the camera's own look".into() } else { all.join(", ") }
+}
+
 /// The settings' keys and their names in a sentence.
 const NAMES: [(&str, &str); 8] = [
     ("iso", "ISO"),
@@ -803,7 +821,10 @@ impl SpliceApp {
             warn(ui, format!("{n} frame numbers missing: later frames play early."));
         }
         match &file {
-            None => quiet(ui, "The original is not here. What is set here is kept for it.".into()),
+            None => {
+                quiet(ui, "The original is not here. What is set here is kept for it.".into());
+                self.raw_rests_section(ui, m);
+            }
             Some(f) => self.raw_proxy_words(ui, clip, m, f),
         }
         let others = self.selection.iter().filter(|i| p.clip(i).is_some_and(|c| c.kind == clip.kind)).count();

@@ -892,11 +892,11 @@ impl SpliceApp {
                 ui.add(egui::Label::new(RichText::new(&state).small().color(theme::WARN)).truncate())
                     .on_hover_text(&state);
             }
-            let notices = self.program.renderer.notices();
-            if let Some(first) = notices.first() {
-                let more = if notices.len() > 1 { format!(" (+{} more)", notices.len() - 1) } else { String::new() };
-                let all: Vec<String> = notices.iter().map(|n| crate::notices::said(&p, n)).collect();
-                let words = RichText::new(format!("{}{more}", crate::notices::said(&p, first)));
+            let notices = self.program.renderer.notices().iter().map(|n| crate::notices::said(&p, n));
+            let all: Vec<String> = self.raw_rests_words().into_iter().chain(notices).collect();
+            if let Some(first) = all.first() {
+                let more = if all.len() > 1 { format!(" (+{} more)", all.len() - 1) } else { String::new() };
+                let words = RichText::new(format!("{first}{more}"));
                 ui.add(egui::Label::new(words.small().color(theme::WARN)).truncate()).on_hover_text(all.join("\n"));
             }
             // What is of interest to nobody but us is what a narrow window cuts off.

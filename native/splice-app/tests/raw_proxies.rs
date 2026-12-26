@@ -189,8 +189,12 @@ fn bright() -> Value {
 
 /// A film of one colour as a camera's proxy could be: `pictures` at `rate` a second.
 fn film(to: &Path, size: &str, rate: &str, pictures: u32) -> PathBuf {
+    coloured("0x2060c0", to, size, rate, pictures)
+}
+
+fn coloured(colour: &str, to: &Path, size: &str, rate: &str, pictures: u32) -> PathBuf {
     std::fs::create_dir_all(to.parent().unwrap()).unwrap();
-    let source = format!("color=c=0x2060c0:s={size}:r={rate}");
+    let source = format!("color=c={colour}:s={size}:r={rate}");
     let n = pictures.to_string();
     let common = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"];
     let mut args = vec!["-f", "lavfi", "-i", &source, "-frames:v", &n, "-c:v", "libx264", "-pix_fmt", "yuv420p"];
@@ -450,7 +454,7 @@ fn a_cameras_own_proxy_is_offered_checked_attached_and_taken_away() {
         assert!(Instant::now() < until, "undone");
     }
     // An item that plays another take has none.
-    let other = sequence(&dir, "B002", &spec());
+    let other = sequence(&dir, "B002", &DngSpec { reel: "B002".into(), ..spec() });
     run(&mut h, Command::Relink(MediaId::from("r"), other));
     common::settle(h.state_mut());
     shows(&mut h, 0, &whole[0], 0, "the other take's original");
@@ -464,6 +468,296 @@ fn a_cameras_own_proxy_is_offered_checked_attached_and_taken_away() {
     let rate = h.state().doc.project().frame_rate;
     run(&mut h, Command::NewProject { name: "After".into(), width: 640, height: 360, rate });
     closed(&mut h, &dir, "another project");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn attach(h: &mut App, film: &Path) -> String {
+    run(h, Command::Proxies(Do::Attach(vec![(MediaId::from("r"), film.to_path_buf())])));
+    step_until(h, "the film is looked at", |a| a.offers.ready());
+    h.step();
+    h.state().status.as_ref().filter(|s| s.error).map(|s| s.text.clone()).unwrap_or_default()
+}
+
+/// The monitor comes to show one colour all over that `is` this.
+fn all_of(h: &mut App, what: &str, is: impl Fn(&[u8; 3]) -> bool) {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        let got = patches(h, 0);
+        if got.iter().all(&is) {
+            return;
+        }
+        assert!(Instant::now() < until, "{what}: {got:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn blue(c: &[u8; 3]) -> bool {
+    c[2] > 150 && c[0] < 70
+}
+
+fn green(c: &[u8; 3]) -> bool {
+    c[1] > 150 && c[0] < 90 && c[2] < 90
+}
+
+/// The RAW section of the first clip.
+fn section(h: &mut App) {
+    select(h, "c0");
+    if said(h, "What reads") + said(h, "Decode using") == 0 {
+        h.get_by_label("Camera RAW  ·  CinemaDNG").click();
+    }
+    (0..12).for_each(|_| h.step());
+}
+
+/// The words `text` stand in the RAW section and under the program monitor.
+fn said_in_both(h: &mut App, text: &str) {
+    // (Under the monitor with the clip's name before them.)
+    let there = |h: &App| {
+        let all = |f: &dyn Fn(&str) -> bool| h.query_all_by(|n| n.value().is_some_and(|l| f(&l))).count();
+        (all(&|l| l.starts_with(text)), all(&|l| l.contains(&format!(": {text}"))))
+    };
+    let until = Instant::now() + Duration::from_secs(20);
+    while there(h).0 == 0 || there(h).1 == 0 {
+        assert!(Instant::now() < until, "{text}: {:?}, {}", there(h), said(h, text));
+        h.step();
+    }
+}
+
+/// Cards repeat names: an attached film is shown for the clip it was made for, wherever both lie, and
+/// for no other, whatever that is called and wherever it lies.
+#[test]
+fn an_attached_film_is_of_one_clip_and_not_of_a_name() {
+    let _one = serial();
+    let dir = common::scratch("raw-attached-cards");
+    let red = DngSpec { patches: vec![[0.6, 0.05, 0.01]; 6], ..spec() };
+    let one = sequence(&dir.join("card1"), "A001", &spec());
+    let two = sequence(&dir.join("card2"), "A001", &red);
+    film(&dir.join("card1/A001/Proxy/A001_000001.mp4"), "240x160", "24", 12);
+    let theirs = coloured("0x10d020", &dir.join("card2/A001/Proxy/A001_000001.mp4"), "240x160", "24", 12);
+    let Some(mut h) = opened(&dir, &one, &[json!({})], |a| a.prefs.use_proxies = true) else { return };
+    let r = || MediaId::from("r");
+    let is_red = |c: &[u8; 3]| c[0] > 120 && c[1] < 100 && c[2] < 100;
+    assert_eq!(attach(&mut h, &dir.join("card1/A001/Proxy/A001_000001.mp4")), "");
+    all_of(&mut h, "the first card's film", blue);
+
+    // The other card's clip of the same name: the original with words, until its own film is attached.
+    let depth = h.state().doc.editor.undo_depth();
+    run(&mut h, Command::Relink(r(), two.clone()));
+    common::settle(h.state_mut());
+    let until = Instant::now() + Duration::from_secs(3);
+    all_of(&mut h, "the second card's clip", is_red);
+    while Instant::now() < until {
+        assert!(patches(&mut h, 0).iter().all(is_red), "never the first card's film again");
+    }
+    section(&mut h);
+    said_in_both(&mut h, "The attached proxy A001_000001.mp4 was made for another file");
+    shoot(&mut h, "raw-attached-other-card");
+    step_until(&mut h, "the offer", |a| a.offers.ready());
+    (0..3).for_each(|_| h.step());
+    h.get_by_label("Attach A001_000001.mp4").click();
+    all_of(&mut h, "the second card's film", green);
+    assert_eq!(said(&h, "was made for another file"), 0);
+    assert_eq!(h.state().doc.editor.undo_depth(), depth + 2);
+    run(&mut h, Command::Action(Action::Undo));
+    run(&mut h, Command::Action(Action::Undo));
+    all_of(&mut h, "undone, the first card's", blue);
+
+    // The card at another place with its Proxy folder: nothing needs doing, and it is known there, too,
+    // when the frames are gone.
+    run(&mut h, Command::Proxies(Do::Show(false)));
+    moved(&mut h, &dir.join("card1"), &dir.join("backup"));
+    let there = dir.join("backup/A001/A001_000001.dng");
+    run(&mut h, Command::Relink(r(), there.clone()));
+    common::settle(h.state_mut());
+    run(&mut h, Command::Proxies(Do::Show(true)));
+    all_of(&mut h, "moved", blue);
+    let kept = h.state().doc.project().media_by_id("r").unwrap().extra["spliceAttachedProxy"].clone();
+    assert!(kept["path"].as_str().unwrap().contains("backup"), "{kept}");
+    let frames = || std::fs::read_dir(dir.join("backup/A001")).unwrap().flatten().map(|e| e.path());
+    let frames: Vec<PathBuf> = frames().filter(|p| p.is_file()).collect();
+    std::fs::create_dir(dir.join("frames")).unwrap();
+    frames.iter().for_each(|f| std::fs::rename(f, dir.join("frames").join(f.file_name().unwrap())).unwrap());
+    h.state_mut().forget_media(&there);
+    all_of(&mut h, "its original gone", blue);
+
+    // Another card at the same place: neither before nor after it is looked at.
+    for f in std::fs::read_dir(dir.join("card2/A001")).unwrap().flatten().filter(|f| f.path().is_file()) {
+        std::fs::copy(f.path(), dir.join("backup/A001").join(f.file_name())).unwrap();
+    }
+    h.state_mut().forget_media(&there);
+    all_of(&mut h, "another card in its place", is_red);
+    said_in_both(&mut h, "The attached proxy A001_000001.mp4 was made for another file");
+    assert!(theirs.is_file());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A film that was replaced or is gone is not shown, in this session or the next; what attaching
+/// refuses it refuses again.
+#[test]
+fn an_attached_film_that_was_replaced_is_not_shown() {
+    let _one = serial();
+    let dir = common::scratch("raw-attached-replaced");
+    let file = sequence(&dir, "A001", &spec());
+    let own = film(&dir.join("A001/Proxy/A001_000001.mp4"), "240x160", "24", 12);
+    let Some(mut h) = opened(&dir, &file, &[json!({})], |a| a.prefs.use_proxies = true) else { return };
+    let whole = patches(&mut h, 0);
+    assert_eq!(attach(&mut h, &own), "");
+    all_of(&mut h, "the film", blue);
+    let replace = |rate: &str, n: u32| {
+        let new = coloured("0x10d020", &dir.join("new.mp4"), "240x160", rate, n);
+        // (On Windows as soon as the old one is closed.)
+        let t = Instant::now();
+        while let Err(e) = std::fs::copy(&new, &own) {
+            assert!(t.elapsed() < Duration::from_secs(10), "{e}");
+        }
+    };
+    // One that cannot be the clip's.
+    replace("50", 60);
+    shows(&mut h, 0, &whole, 0, "the original");
+    section(&mut h);
+    said_in_both(&mut h, "Another file lies where the attached proxy A001_000001.mp4 was: it is not shown.");
+    shoot(&mut h, "raw-attached-replaced");
+    h.get_by_label("Attach A001_000001.mp4").click();
+    (0..2).for_each(|_| h.step());
+    step_until(&mut h, "it is looked at", |a| a.offers.ready());
+    h.step();
+    let text = h.state().status.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+    assert!(text.contains("50.000 pictures a second"), "{text}");
+    // One that can: nobody knows whether it is, until the user says so. Opened again it is the same.
+    replace("24", 12);
+    let project = dir.join("saved.splice");
+    run(&mut h, Command::SaveAs(project.clone()));
+    common::settle(h.state_mut());
+    drop(h);
+    let (mut app, rs) = gpu_app(&dir).unwrap();
+    app.prefs.use_proxies = true;
+    app.run(Command::Open(project)).unwrap();
+    common::settle(&mut app);
+    app.show_tab(Tab::Inspector);
+    let mut h = harness(app, Some(rs), [1366.0, 768.0]);
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until {
+        assert!(far(&patches(&mut h, 0), &whole) == 0, "the original");
+    }
+    section(&mut h);
+    said_in_both(&mut h, "Another file lies where");
+    shoot(&mut h, "raw-attached-reopened");
+    h.get_by_label("Attach A001_000001.mp4").click();
+    all_of(&mut h, "attached again", green);
+    // Gone: said, with the original in its place.
+    let t = Instant::now();
+    while let Err(e) = std::fs::remove_file(&own) {
+        assert!(t.elapsed() < Duration::from_secs(10), "{e}");
+    }
+    shows(&mut h, 0, &whole, 0, "the original again");
+    said_in_both(&mut h, "The attached proxy A001_000001.mp4 is not where it was.");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A project moved with its media, as to another computer, with other times: the film is the clip's
+/// there, though it lies where no camera puts one. Attached while the original was away it is not known
+/// whose it is once that is back.
+#[test]
+fn an_attached_film_moves_with_the_project() {
+    let _one = serial();
+    let dir = common::scratch("raw-attached-moved");
+    let job = dir.join("job");
+    let file = sequence(&job.join("media"), "A001", &spec());
+    let own = film(&job.join("small/one.mp4"), "240x160", "24", 12);
+    let v = json!({"name": "raw", "width": 480, "height": 320, "fps": 24,
+        "clips": [{"id": "c0", "mediaId": "r", "type": "video", "track": 1, "start": 0, "duration": 0.5, "in": 0}],
+        "media": [{"id": "r", "name": "A001", "src": "media/A001/A001_000001.dng", "type": "video", "duration": 0.5,
+            "raw": true, "rawFormat": "cinemadng", "fps": 24, "width": 480, "height": 320}]});
+    let open = |project: PathBuf| -> Option<App> {
+        let (mut app, rs) = gpu_app(&dir)?;
+        app.prefs.use_proxies = true;
+        app.run(Command::Open(project)).unwrap();
+        common::settle(&mut app);
+        app.show_tab(Tab::Inspector);
+        Some(harness(app, Some(rs), [1366.0, 768.0]))
+    };
+    std::fs::write(job.join("a.splice"), v.to_string()).unwrap();
+    let Some(mut h) = open(job.join("a.splice")) else { return };
+    let whole = patches(&mut h, 0);
+    // Without the original.
+    std::fs::rename(job.join("media"), job.join("away")).unwrap();
+    h.state_mut().forget_media(&file);
+    (0..3).for_each(|_| h.step());
+    assert_eq!(attach(&mut h, &own), "");
+    all_of(&mut h, "the film for want of the original", blue);
+    std::fs::rename(job.join("away"), job.join("media")).unwrap();
+    h.state_mut().forget_media(&file);
+    shows(&mut h, 0, &whole, 0, "the original is back");
+    section(&mut h);
+    said_in_both(&mut h, "The proxy one.mp4 was attached while the original was not here");
+    // With it.
+    h.get_by_label("Attach one.mp4").click();
+    all_of(&mut h, "attached", blue);
+    run(&mut h, Command::SaveAs(job.join("b.splice")));
+    common::settle(h.state_mut());
+    drop(h);
+    let there = dir.join("elsewhere");
+    let t = Instant::now();
+    while let Err(e) = std::fs::rename(&job, &there) {
+        assert!(t.elapsed() < Duration::from_secs(10), "{e}");
+    }
+    let times = std::fs::read_dir(there.join("media/A001")).unwrap().flatten().map(|e| e.path());
+    for f in times.chain([there.join("small/one.mp4")]) {
+        let f = std::fs::File::options().write(true).open(f).unwrap();
+        f.set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000)).unwrap();
+    }
+    let mut h = open(there.join("b.splice")).unwrap();
+    all_of(&mut h, "at another place", blue);
+    assert_eq!(said(&h, "attached proxy one.mp4"), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A film a thousandth slower or faster is of another clip: pictures would run apart.
+#[test]
+fn a_film_of_24_is_no_proxy_of_a_clip_of_23_976() {
+    let dir = common::scratch("raw-attached-rate");
+    let file = sequence(&dir, "A001", &DngSpec { fps: (24000, 1001), ..spec() });
+    let m = json!({"id": "r", "name": "A001", "src": file.to_string_lossy(), "type": "video", "duration": "1/2",
+        "raw": true, "rawFormat": "cinemadng", "fps": 23.976, "width": 480, "height": 320});
+    let m: splice_model::schema::Media = serde_json::from_value(m).unwrap();
+    let fits = |rate: &str| {
+        let film = film(&dir.join(format!("{}.mp4", rate.replace('/', "-"))), "240x160", rate, 12);
+        splice_app::raw_proxies::fits(&m, Some(&file), &film)
+    };
+    assert_eq!(fits("24000/1001"), Ok(()));
+    let why = fits("24").unwrap_err();
+    assert!(why.contains("24.000 pictures a second") && why.contains("23.976"), "{why}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A clip's file is replaced: with its next proxy those of the old file go, whatever their settings.
+#[test]
+fn proxies_of_a_replaced_file_are_deleted_in_all_settings() {
+    let _one = serial();
+    let dir = common::scratch("raw-proxies-old");
+    let file = sequence(&dir, "A001", &spec());
+    let Some(mut h) = opened(&dir, &file, &[json!({}), bright()], |_| {}) else { return };
+    run(&mut h, Command::Proxies(Do::Make(vec![MediaId::from("r")])));
+    made(&mut h, 2);
+    let all = || -> Vec<PathBuf> {
+        let list = std::fs::read_dir(dir.join("config/proxies")).unwrap().flatten().map(|e| e.path());
+        list.filter(|p| p.extension().is_some_and(|e| e == "mov")).collect()
+    };
+    let old = all();
+    assert_eq!(old.len(), 2);
+    h.state_mut().open_proxies();
+    (0..3).for_each(|_| h.step());
+    shoot(&mut h, "raw-proxies-two-looks");
+    for look in ["the camera's own look", "+1.5 EV, BMD Wide Gamut Gen 5, BMD Film Gen 5"] {
+        assert!(said(&h, look) > 0, "{look}");
+    }
+    h.state_mut().proxies.open = false;
+    sequence(&dir, "A001", &DngSpec { reel: "B".into(), ..spec() });
+    h.state_mut().forget_media(&file);
+    run(&mut h, Command::Proxies(Do::MakeFor(vec![ClipId::from("c0")])));
+    let new = proxy_of(&h, &file, "c0");
+    step_until(&mut h, "the new proxy", |a| new.is_file() && states(a).iter().all(|s| *s == State::Done));
+    assert_eq!(all(), [new]);
+    assert!(!old.contains(&all()[0]));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

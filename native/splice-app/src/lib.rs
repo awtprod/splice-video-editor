@@ -59,6 +59,7 @@ pub mod proxies;
 pub mod queue;
 pub mod ramp_ui;
 pub mod raw_again;
+pub mod raw_attached;
 pub mod raw_decoders;
 pub mod raw_proxies;
 pub mod raw_ui;

@@ -301,6 +301,13 @@ fn a_clip_that_comes_back_gets_its_thumbnail_and_its_proxy(dir: &Path) {
     moved(&away, &folder);
     step_until(&mut h, "its thumbnail", |a| a.thumbs.contains_key(&id));
     assert_eq!(h.state().proxies.jobs().len(), 1);
+    // Away again and read then, and back at once: the library is as it was when the clip came back.
+    moved(&folder, &away);
+    run(&mut h, Command::Relink(id.clone(), next.clone()));
+    common::wait_probes(h.state_mut());
+    assert!(h.state().probed[&id].no_picture.is_some());
+    moved(&away, &folder);
+    step_until(&mut h, "it is read again", |a| a.probed[&id].no_picture.is_none());
     // A project opened without the library: the pictures kept from before; without those none, until the
     // library is there.
     let project = dir.join("app4/saved.splice");

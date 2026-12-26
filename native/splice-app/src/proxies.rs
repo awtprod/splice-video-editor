@@ -42,6 +42,7 @@ use crate::theme;
 pub struct View {
     folder: RwLock<PathBuf>,
     pub(crate) raw: Arc<Mutex<crate::raw_proxies::Found>>,
+    pub(crate) attached: Arc<Mutex<crate::raw_attached::Known>>,
 }
 
 impl View {
@@ -1166,7 +1167,11 @@ impl SpliceApp {
                 for (n, (j, why)) in rows[shown.clone()].iter().enumerate() {
                     ui.push_id((j.id, shown.start + n), |ui| {
                         ui.horizontal(|ui| match why {
-                            None => job_row(ui, j, ask),
+                            None => {
+                                let twin = |o: &&Job| o.id != j.id && o.media == j.media;
+                                let look = j.raw.as_ref().filter(|_| jobs.iter().any(|o| twin(&o)));
+                                job_row(ui, j, look.map(|r| r.words()), ask);
+                            }
                             Some(line) => {
                                 ui.add_space(8.0);
                                 ui.add(egui::Label::new(RichText::new(line).small().color(theme::WARN)).extend());
@@ -1211,7 +1216,8 @@ fn percent(j: &Job) -> u64 {
     j.progress.0 * 100 / j.progress.1.max(1)
 }
 
-fn job_row(ui: &mut Ui, j: &Job, ask: &mut Vec<Do>) {
+/// (`look`: what tells it from the clip's others.)
+fn job_row(ui: &mut Ui, j: &Job, look: Option<String>, ask: &mut Vec<Do>) {
     let size = egui::vec2(180.0, ui.spacing().interact_size.y);
     ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
         ui.set_min_width(size.x);
@@ -1243,6 +1249,9 @@ fn job_row(ui: &mut Ui, j: &Job, ask: &mut Vec<Do>) {
     }
     if j.unfinished() && ui.small_button("Cancel").clicked() {
         ask.push(Do::Cancel(j.id));
+    }
+    if let Some(look) = look {
+        ui.add(egui::Label::new(RichText::new(&look).small().color(theme::MUTED)).truncate()).on_hover_text(&look);
     }
 }
 

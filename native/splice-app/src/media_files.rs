@@ -34,7 +34,7 @@ pub struct Names {
     raw: bool,
     /// The proxy attached to it.
     #[serde(default)]
-    attached: Option<String>,
+    attached: Option<crate::raw_attached::Attachment>,
 }
 
 impl Names {
@@ -44,7 +44,7 @@ impl Names {
             names: [original, m.path.clone(), Some(m.src.clone())],
             base: base.map(Path::to_path_buf),
             raw: crate::raw_proxies::is_raw(m),
-            attached: crate::raw_proxies::attached_name(m).map(str::to_owned),
+            attached: crate::raw_attached::Attachment::of(m),
         }
     }
 
@@ -57,8 +57,8 @@ impl Names {
         self.raw
     }
 
-    pub(crate) fn attached(&self) -> Option<&str> {
-        self.attached.as_deref()
+    pub(crate) fn attached(&self) -> Option<&crate::raw_attached::Attachment> {
+        self.attached.as_ref()
     }
 
     pub(crate) fn base(&self) -> Option<&Path> {

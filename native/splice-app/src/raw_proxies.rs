@@ -24,24 +24,15 @@ use crate::commands::Command;
 use crate::document::MediaFile;
 use crate::media_files::Names;
 use crate::proxies::{Do, Job, View};
+use crate::raw_attached::{Attachment, KEY, Rests, State};
 use crate::strips::RawOf;
 
-/// Where an item keeps the proxy that was attached to it. (The reference's `rawAttachedProxy` lets
-/// an export read it: this one is never exported.)
-const ATTACHED: &str = "spliceAttachedProxy";
 /// As many looks of one file at most are made at once of what a project's clips have.
 const LOOKS: usize = 4;
 
 /// Whether an item is camera RAW that moves.
 pub fn is_raw(m: &Media) -> bool {
     m.kind == MediaKind::Video && m.raw == Some(true) && m.still != Some(true) && m.multicam.is_none()
-}
-
-/// The file name of the proxy attached to an item.
-pub fn attached_name(m: &Media) -> Option<&str> {
-    let a = m.extra.get(ATTACHED).filter(|_| is_raw(m))?;
-    let of = a.get("of").and_then(|v| v.as_str());
-    a.get("path").and_then(|v| v.as_str()).filter(|s| !s.is_empty() && of == Some(&*file_name(m)))
 }
 
 /// What can stand for a camera RAW item's original on a monitor.
@@ -140,6 +131,9 @@ impl View {
         if let Ok(mut f) = self.raw.lock() {
             f.folder = None;
             f.versions.clear();
+        }
+        if let Ok(mut k) = self.attached.lock() {
+            k.look_again();
         }
     }
 
@@ -249,7 +243,10 @@ fn listing(folder: &Path) -> Listing {
 /// What is found for a RAW item: its original (or what the project came with) and what can stand for
 /// it. The stand-in's own file where there is nothing else.
 pub(crate) fn find(view: &View, names: &Names, found: Option<MediaFile>) -> Option<MediaFile> {
-    let attached = names.attached().and_then(|n| crate::document::named_path(n, names.base())).filter(|p| p.is_file());
+    let attached = match view.attached(names) {
+        Some(State::Here(film)) => Some(film),
+        _ => None,
+    };
     match found {
         Some(f) if !f.proxy => {
             let raw = view.raw_of(&f.path, false, attached);
@@ -287,6 +284,11 @@ impl RawJob {
         media.input_lut = None;
         let look = raw_proxy::look(m, &splice_engine::camera_raw::settings_of(settings, m));
         RawJob { media, settings: settings.cloned(), look }
+    }
+
+    /// What tells it from another proxy of the clip.
+    pub(crate) fn words(&self) -> String {
+        crate::raw_ui::look_words(self.settings.as_ref(), &self.media)
     }
 
     /// Makes it of `original` (`cancel` ends what a decoder is at, `step` as [`proxy::make`]'s), and
@@ -450,8 +452,8 @@ pub fn camera_proxy(original: &Path) -> Option<PathBuf> {
     proxies().and_then(|p| of(&p)).or_else(|| of(folder))
 }
 
-/// A proxy to attach: the item, the item's file as it was when this was asked, and the film.
-type Attaching = (splice_model::MediaId, Names, PathBuf);
+/// A proxy to attach: the item, the item's file as it was when this was asked, and what it keeps.
+type Attaching = (splice_model::MediaId, Names, Attachment);
 
 /// What is known of cameras' own proxies.
 #[derive(Default)]
@@ -467,9 +469,10 @@ pub struct Offers {
     new: usize,
     /// Films being checked, and the ones that fit with why others do not.
     checking: Option<std::sync::mpsc::Receiver<(Vec<Attaching>, Vec<String>)>>,
-    /// The attached films a monitor may have open, in this project with proxies on or off.
-    in_use: std::collections::HashSet<String>,
-    of: Option<(splice_model::ValidProject, bool)>,
+    /// The attached films a monitor may have open, in this project with proxies on or off, after so
+    /// many turns of the attachments ([`View::attached_turns`]).
+    in_use: std::collections::HashSet<PathBuf>,
+    of: Option<(splice_model::ValidProject, bool, u64)>,
 }
 
 impl Offers {
@@ -480,22 +483,19 @@ impl Offers {
 }
 
 /// Attaches films to items as proxies, or takes them away (`None`): one undo step.
-fn attached(p: &splice_model::ValidProject, to: &[(splice_model::MediaId, Option<PathBuf>)], ctx: Ctx) -> Outcome {
+pub(crate) fn attached(
+    p: &splice_model::ValidProject,
+    to: &[(splice_model::MediaId, Option<Attachment>)],
+    ctx: Ctx,
+) -> Outcome {
     let mut next = p.to_project();
     let mut any = false;
     for (id, film) in to {
         let Some(item) = next.media.iter_mut().find(|m| m.id == *id).filter(|m| is_raw(m)) else { continue };
         let mut m = (**item).clone();
-        let film = film.as_ref().map(|f| {
-            serde_json::json!({
-                "path": f.to_string_lossy(),
-                // (Whose it is: an item relinked to another take has none.)
-                "of": file_name(&m),
-            })
-        });
-        match film {
-            Some(f) => m.extra.insert(ATTACHED.into(), f),
-            None => m.extra.remove(ATTACHED),
+        match film.as_ref().and_then(|a| serde_json::to_value(a).ok()) {
+            Some(a) => m.extra.insert(KEY.into(), a),
+            None => m.extra.remove(KEY),
         };
         if m != **item {
             *item = Arc::new(m);
@@ -554,12 +554,35 @@ impl SpliceApp {
         Ok(())
     }
 
-    /// The film a camera made beside item `m`, where it fits and none is attached.
+    /// The film a camera made beside item `m`, where it fits and none is attached that counts.
     pub(crate) fn raw_offer(&self, m: &Media) -> Option<&PathBuf> {
-        if !is_raw(m) || attached_name(m).is_some() {
+        if !self.raw_wants_offer(m) {
             return None;
         }
         self.offers.found.get(&Names::of_file(m, self.doc.base_dir()))
+    }
+
+    fn raw_wants_offer(&self, m: &Media) -> bool {
+        is_raw(m) && (!m.extra.contains_key(KEY) || Attachment::of(m).is_none() || self.raw_rests(m).is_some())
+    }
+
+    /// Why the proxy attached to `m` does not count, if it does not.
+    pub(crate) fn raw_rests(&self, m: &Media) -> Option<Rests> {
+        match self.proxies.view().attached_known(&Names::of(m, self.doc.base_dir()))? {
+            State::Rests(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// What the program monitor says of clips whose attached proxy it would show.
+    pub(crate) fn raw_rests_words(&self) -> Option<String> {
+        let (p, t) = (self.doc.project(), self.doc.editor.time);
+        let at = p.clips.iter().filter(|c| c.kind == ClipKind::Video && c.start <= t && t < c.end());
+        at.filter_map(|c| Some((c, crate::raw_ui::original(p, c)?))).find_map(|(c, m)| {
+            let gone = || !self.media_files.peek(m, self.doc.base_dir()).flatten().is_some_and(|f| !f.proxy);
+            let wanted = self.prefs.use_proxies && raw_proxy::look_of(Some(c), m).1 || gone();
+            Some(format!("{}: {}", m.name, self.raw_rests(m).filter(|_| wanted)?.why))
+        })
     }
 
     /// Checks films on a thread; those that fit are attached ([`SpliceApp::raw_proxies_frame`]).
@@ -584,8 +607,16 @@ impl SpliceApp {
             let (mut good, mut bad) = (Vec::new(), Vec::new());
             for (m, names, film) in all {
                 let original = names.file().filter(|f| !f.proxy).map(|f| f.path);
-                match fits(&m, original.as_deref(), &film) {
-                    Ok(()) => good.push((m.id.clone(), names, film)),
+                let new = || {
+                    Attachment::new(
+                        &m,
+                        base.as_deref(),
+                        original.as_deref().map(splice_model::paths::plain).as_deref(),
+                        &film,
+                    )
+                };
+                match fits(&m, original.as_deref(), &film).and_then(|()| new().ok_or("It cannot be read.".into())) {
+                    Ok(a) => good.push((m.id.clone(), names, a)),
                     Err(why) => bad.push(why),
                 }
             }
@@ -618,15 +649,26 @@ impl SpliceApp {
     /// Closes attached films that are not shown any more (proxies off, detached, undone, their item
     /// removed): they lie in the camera's folder, which Windows moves only while nothing in it is open.
     fn raw_attached_let_go(&mut self) {
-        let (p, on) = (self.doc.project(), self.prefs.use_proxies);
-        if self.offers.of.as_ref().is_some_and(|(q, was)| *was == on && splice_model::ValidProject::ptr_eq(p, q)) {
+        let (p, on, turns) = (self.doc.project(), self.prefs.use_proxies, self.proxies.view().attached_turns().1);
+        let same = |(q, was, t): &(_, _, _)| *was == on && *t == turns && splice_model::ValidProject::ptr_eq(p, q);
+        if self.offers.of.as_ref().is_some_and(same) {
             return;
         }
-        let now = p.media.iter().filter(|_| on).filter_map(|m| attached_name(m)).map(str::to_string).collect();
-        self.offers.of = Some((p.clone(), on));
+        let film = |m: &Arc<Media>| match self.proxies.view().attached_known(&Names::of(m, self.doc.base_dir()))? {
+            State::Here(film) => Some(film),
+            _ => None,
+        };
+        let now = p.media.iter().filter(|_| on).filter_map(film).collect();
+        let turned = self.offers.of.replace((p.clone(), on, turns)).is_none_or(|(_, _, t)| t != turns);
         let before = std::mem::replace(&mut self.offers.in_use, now);
-        if let Some(gone) = before.difference(&self.offers.in_use).next() {
-            self.program.renderer.forget(Path::new(gone));
+        for gone in before.difference(&self.offers.in_use) {
+            self.program.renderer.forget(gone);
+        }
+        if turned {
+            // (One that rests now is offered another.)
+            self.offers.seen = None;
+            self.raw_attached_changed();
+        } else if !before.is_subset(&self.offers.in_use) {
             self.program_rerender();
         }
     }
@@ -672,7 +714,7 @@ impl SpliceApp {
         {
             self.raw_look_for(ctx);
         }
-        if !self.offers.ready() {
+        if !self.offers.ready() || self.proxies.view().attached_turns().0 {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
@@ -715,10 +757,10 @@ impl SpliceApp {
         let new: Vec<(Media, Names)> = p
             .media
             .iter()
-            .filter(|m| is_raw(m) && attached_name(m).is_none())
+            .filter(|m| self.raw_wants_offer(m))
             .map(|m| ((**m).clone(), Names::of_file(m, base.as_deref())))
-            .filter(|(_, n)| self.offers.asked.insert(n.clone()))
             .collect();
+        let new: Vec<_> = new.into_iter().filter(|(_, n)| self.offers.asked.insert(n.clone())).collect();
         self.offers.seen = Some(p);
         if new.is_empty() {
             return;
@@ -754,6 +796,7 @@ impl SpliceApp {
     pub(crate) fn raw_proxy_words(&mut self, ui: &mut egui::Ui, c: &Clip, m: &Media, f: &MediaFile) {
         let on = self.prefs.use_proxies;
         let shown = self.raw_stand_in(Some(c), m, f, on);
+        self.raw_rests_section(ui, m);
         let gone = if f.proxy { "The original is not here" } else { "The original cannot be shown" };
         let kept = "What is set here is kept for the original.";
         let missing = f.proxy || !self.raw_readable(m, f);
@@ -798,6 +841,29 @@ impl SpliceApp {
         ui.add(egui::Label::new(egui::RichText::new(text).small().color(color)).wrap());
     }
 
+    /// In the RAW section: that the proxy attached to `m` does not count, and what can be done.
+    pub(crate) fn raw_rests_section(&mut self, ui: &mut egui::Ui, m: &Media) {
+        let Some(rests) = self.raw_rests(m) else { return };
+        ui.add(egui::Label::new(egui::RichText::new(rests.why).small().color(crate::theme::WARN)).wrap());
+        ui.horizontal(|ui| {
+            let film = self.raw_offer(m).cloned().or(rests.again);
+            if let Some(f) = film
+                && ui
+                    .button(format!("Attach {}", f.file_name().unwrap_or_default().to_string_lossy()))
+                    .on_hover_text(format!(
+                        "{}\nIf it is this clip's: its length, rate and shape are looked at first.",
+                        f.display()
+                    ))
+                    .clicked()
+            {
+                self.pending.push(Command::Proxies(Do::Attach(vec![(m.id.clone(), f)])));
+            }
+            if ui.button("Detach").on_hover_text("The film stays where it is").clicked() {
+                self.pending.push(Command::Proxies(Do::Detach(vec![m.id.clone()])));
+            }
+        });
+    }
+
     /// The menu entries of RAW items `ids`: `m` is the one clicked.
     pub(crate) fn raw_proxy_menu(&mut self, ui: &mut egui::Ui, m: &Media, ids: &[splice_model::MediaId]) {
         if !is_raw(m) {
@@ -823,18 +889,12 @@ impl SpliceApp {
             self.open_file_dialog(crate::dialogs::Purpose::AttachProxy(m.id.clone()));
             ui.close();
         }
-        let have: Vec<_> = items.iter().filter(|m| m.extra.contains_key(ATTACHED)).map(|m| m.id.clone()).collect();
+        let have: Vec<_> = items.iter().filter(|m| m.extra.contains_key(KEY)).map(|m| m.id.clone()).collect();
         if !have.is_empty() && ui.button("Detach the proxy").on_hover_text("The file stays where it is").clicked() {
             self.pending.push(Command::Proxies(Do::Detach(have)));
             ui.close();
         }
     }
-}
-
-/// The name of an item's file: what tells its takes apart wherever they lie.
-fn file_name(m: &Media) -> String {
-    let name = crate::document::original_name(m).unwrap_or(&m.src);
-    name.rsplit(['/', '\\']).next().unwrap_or(name).to_owned()
 }
 
 #[cfg(test)]

@@ -102,10 +102,15 @@ pub fn version(path: &Path) -> Option<u64> {
         Some(splice_raw::fnv1a(splice_raw::fnv1a(h, name), format!("|{}|{at};", m.len()).as_bytes()))
     };
     if is_frames(path) {
-        return Sequence::detect(path).ok()?.frames.iter().try_fold(0, |h, f| of(h, f));
+        return frames(path)?.iter().try_fold(0, |h, f| of(h, f));
     }
     let beside = [bridge::settings_file(path), path.with_extension("RMD"), path.with_extension("rmd")];
     Some(beside.iter().fold(of(0, path)?, |h, f| of(h, f).unwrap_or(h)))
+}
+
+/// The files of the clip `path` is a frame of, where a clip has one for each.
+pub fn frames(path: &Path) -> Option<Vec<PathBuf>> {
+    is_frames(path).then(|| Sequence::detect(path).ok().map(|s| s.frames))?
 }
 
 /// A file for each frame.
