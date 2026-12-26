@@ -6,7 +6,7 @@ use splice_media::frame::{direct_formats, layout_of};
 use splice_media::{ColorInfo, Family, Pixel, Plane as Bytes, Range, VideoFrame};
 use splice_render::denoise::measure::{Measure, usual_levels};
 use splice_render::denoise::{REMOVED_GAIN, Show, read_planes};
-use splice_render::{Denoise, Denoiser, GpuFrame, Noise, Uploader};
+use splice_render::{Affine, Compositor, Denoise, Denoiser, GpuFrame, Layer, Noise, Uploader, read_texture};
 
 mod common;
 mod films;
@@ -136,6 +136,30 @@ fn a_strength_of_nothing_changes_no_sample() {
         }
     }
     assert!(seen > 100, "{seen} layouts");
+}
+
+/// What is made of every layout is drawn as the picture it was made of, pixel for pixel.
+#[test]
+fn every_layout_is_drawn_as_before() {
+    let Some(mut c) = ctx() else { return };
+    let none = Denoise { amounts: [0.0; 2], ..usual() };
+    let mut comp = Compositor::new(&c.gpu);
+    let mut worst = 0f32;
+    for format in direct_formats() {
+        let was = c.up.upload(&c.gpu, &any(format, 38, 26, false)).unwrap();
+        let made = c.d.run(&c.gpu, &was, &[], &none, Show::Picture).unwrap().unwrap();
+        let [was, made] = [&was, &made].map(|f| {
+            let target = Compositor::target(&c.gpu, 38, 26).unwrap();
+            let drawn = comp.compose(&c.gpu, &target, &[Layer::new(f, Affine::IDENTITY)]);
+            drawn.unwrap_or_else(|e| panic!("{format:?}, {:?}: {e}", f.layout));
+            read_texture(&c.gpu, &target).unwrap().2
+        });
+        // (Light of more than two is held in steps of 0.002.)
+        let apart = was.iter().zip(&made).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(apart < 5e-3, "{format:?}: {apart} apart");
+        worst = worst.max(apart);
+    }
+    println!("at most {worst} apart");
 }
 
 /// Noise goes, more of it with neighbours, and the clean picture comes nearer.

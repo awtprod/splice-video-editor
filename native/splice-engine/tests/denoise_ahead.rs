@@ -339,6 +339,13 @@ fn what_could_not_be_cleaned_is_tried_again() {
         assert!(refused.is_err_and(|e| e.to_string().contains("refused")), "{clip}: an export says nothing");
         exact.render(&gpu, &p, &SequenceId::Main, at, &whole).unwrap();
         assert!(exact.take_refused() && !exact.take_refused(), "{clip}: it is not told, or told twice");
+        // (Refused in the cleaning and in the drawing: told once all the same.)
+        gpu.slow_pipelines(Duration::ZERO);
+        gpu.refuse_pipelines(u64::MAX);
+        let mut none = Engine::new(&gpu, EngineOptions::default());
+        assert!(none.render(&gpu, &p, &SequenceId::Main, at, &into).is_err(), "{clip}: drawn with nothing");
+        gpu.refuse_pipelines(0);
+        assert!(none.take_refused() && !none.take_refused(), "{clip}: it is not told, or told twice");
         // (The first that is asked for is one of the noise reduction's.)
         gpu.slow_pipelines(Duration::ZERO);
         gpu.refuse_pipelines(1);
@@ -360,5 +367,10 @@ fn what_could_not_be_cleaned_is_tried_again() {
         std::thread::sleep(Duration::from_millis(3100));
         assert_eq!(draws(), [], "{clip}: it is not tried again");
         assert!(pixels(&gpu, &into) == pixels(&gpu, &whole), "{clip}: another picture");
+        // And a nested sequence is kept again.
+        let before = e.nest_cache_stats();
+        e.render(&gpu, &p, &SequenceId::Main, at, &into).unwrap();
+        let (hits, misses) = e.nest_cache_stats();
+        assert_eq!((hits - before.0, misses - before.1), (u64::from(clip == "k5"), 0), "{clip}");
     }
 }
