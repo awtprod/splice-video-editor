@@ -13,8 +13,8 @@ Still an **alpha**: work on copies of Premiere and Resolve projects, and keep co
 - **Colour**: input colour for camera log, HLG and PQ footage; up to 8 secondary corrections a clip, on a colour
   range, a window or both; tracking for windows and masks; hide a face or a number plate by a blur or a mosaic.
 - **Picture**: blur, sharpening and film grain; noise reduction set by measuring the clip.
-- **Playback**: full, half, quarter or automatic resolution; a count of dropped frames; a full-screen picture;
-  proxies made in the background.
+- **Playback**: full, half, quarter or automatic resolution; a full-screen picture; proxies made in the
+  background.
 - **Sound**: fades by handle; boost, de-noise, gate, EQ and compressor on clips and tracks; volume and pan
   automation; loudness and true peak while you listen.
 - **Delivery**: a render queue that works while you edit; presets; quality or bit rate with the size to expect;
@@ -45,7 +45,7 @@ Still an **alpha**: work on copies of Premiere and Resolve projects, and keep co
 
 - `splice export` wrote a silent sound track.
 - A Premiere project saved back on Windows named added movies by paths beginning with `\\?\`.
-- Markers of reversed clips were in the wrong place in Final Cut Pro 7 XML.
+- Clip markers could be on the wrong frame in FCPXML, Final Cut Pro 7 XML, OTIO and EDL files.
 - Text you were still typing could be lost.
 - Joined DVD files, raw MPEG-2, cut-off MXF and other rarer files show the right picture.
 
@@ -56,8 +56,8 @@ plate you hid is visible there**, in the monitor and in exports. Hand over a ren
 
 ### Known limits
 
-- **Noise reduction** works within the frame only while playing (the paused picture and the export also use the frames
-  next to it), up to 1920 × 1200 in the monitor, and needs a graphics card there. The export does all of it.
+- **Noise reduction while playing** works within the frame only, up to 1920 × 1200, and not without a graphics card.
+  The paused picture is the exported one, which also uses the frames next to it.
 - **Blackmagic RAW** is decoded on the processor: 6K at full size does not play in real time. Files larger than 16384
   pixels a side are refused.
 - **Tracking** loses quick movement after a few frames and says so. Check a cover that follows a face to its last
