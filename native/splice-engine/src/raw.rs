@@ -14,6 +14,10 @@
 //!   when the frame is drawn.
 //! * **Quality.** The monitor develops at the clip's debayer setting (half by default, as the
 //!   reference's preview); the export always at full resolution.
+//! * **Blackmagic RAW** is developed by the library the user has installed, in a process of
+//!   Splice's own (`splice_raw::bridge`), which keeps the clip open and works on the next frames
+//!   while one is drawn. What goes wrong there is a notice and the slate in the monitor, and
+//!   stops an export.
 //! * **Vendor formats.** No decoder: the export refuses with the reference's message, unless
 //!   the media item has an attached proxy, which then plays instead; the monitor shows the
 //!   reference's dark slate and says why.
@@ -27,6 +31,7 @@ use std::time::{Duration, Instant};
 use splice_media::{SourceId, Time, VideoFrame, frame::Plane as MediaPlane};
 use splice_model::FrameRate;
 use splice_model::schema::Media;
+use splice_raw::bridge::{self, wire::Look};
 use splice_raw::develop::{Develop, Plane, Sensor};
 use splice_raw::dng::{self, DngMeta};
 use splice_raw::sequence::{Sequence, stamp};
@@ -224,8 +229,12 @@ pub(crate) enum Kind {
     Vendor { exe: PathBuf, frame_paths: Option<Vec<PathBuf>>, art_input: Option<String>, size: Option<(u32, u32)> },
     /// Apple ProRes RAW through FFmpeg's `prores_raw` decoder (Bayer pictures developed here).
     Bayer,
+    /// Blackmagic RAW through Splice's own bridge program and the installed library.
+    Bridge(bridge::Clip),
     /// No decoder installed: the reference's message.
     Missing(String),
+    /// The bridge is there and cannot read this clip: why.
+    Unreadable(String),
 }
 
 pub(crate) struct Source {
@@ -243,7 +252,14 @@ pub(crate) struct Source {
     watch: Vec<PathBuf>,
     watch_stamps: Vec<Stamp>,
     dir_stamp: Stamp,
+    /// Looked at again after this (a decoder may be installed, a library put right, meanwhile).
+    again: Option<Instant>,
+    /// `vendor::times_saved` when it was opened: with another decoder it is opened again.
+    saved: u64,
 }
+
+/// How long the monitor shows a missing or failing decoder before it looks again.
+const LOOK_AGAIN: Duration = Duration::from_secs(5);
 
 /// The RAW side of an engine.
 pub(crate) struct RawState {
@@ -259,6 +275,14 @@ pub(crate) struct RawState {
     bayer_frames: HashMap<(PathBuf, u64, u64), Arc<splice_media::bayer::BayerFrame>>,
     bayer_order: VecDeque<(PathBuf, u64, u64)>,
     pub(crate) cancel: Option<Arc<AtomicBool>>,
+    /// The bridge's clips: the frame shown last and the step to it, for the frames wanted next.
+    steps: HashMap<PathBuf, (u64, i64)>,
+    /// Settings the library did not take, by picture source.
+    pub(crate) refused: HashMap<SourceId, Vec<&'static str>>,
+    /// Clips being opened ahead of their first frame.
+    warmed: HashSet<PathBuf>,
+    /// Pictures the bridge failed to give: a nest drawn with one is not kept.
+    pub(crate) failures: u64,
 }
 
 const VENDOR_FRAMES: usize = 48;
@@ -278,12 +302,19 @@ impl RawState {
             bayer_frames: HashMap::new(),
             bayer_order: VecDeque::new(),
             cancel: None,
+            steps: HashMap::new(),
+            refused: HashMap::new(),
+            warmed: HashSet::new(),
+            failures: 0,
         }
     }
 
     pub fn release(&mut self) {
         self.sources.clear();
         self.detected.clear();
+        self.steps.clear();
+        self.refused.clear();
+        self.warmed.clear();
         self.vendor_frames.clear();
         self.vendor_order.clear();
         self.bayer_frames.clear();
@@ -324,10 +355,15 @@ impl RawState {
         // A folder whose stamp cannot be read counts as changed, never as unchanged.
         let stale = match self.sources.get(path) {
             None => true,
-            Some(s) => dir.is_none() || s.dir_stamp != dir,
+            Some(s) => {
+                dir.is_none()
+                    || s.dir_stamp != dir
+                    || s.again.is_some_and(|t| Instant::now() > t)
+                    || s.saved != vendor::times_saved()
+            }
         };
         if stale {
-            let s = open_source(media, path, format, dir)?;
+            let s = open_source(media, path, format, dir, self.cancel.as_deref())?;
             self.sources.insert(path.to_path_buf(), s);
         }
         Ok(self.sources.get(path).expect("opened"))
@@ -339,14 +375,22 @@ impl RawState {
         if src.watch.is_empty() {
             return Ok(false);
         }
-        let i = (n as usize).min(src.watch.len() - 1);
-        // An unreadable stamp (then or now) counts as changed, never as unchanged.
-        let now = stamp(&src.watch[i]);
-        if now.is_some() && now == src.watch_stamps[i] {
-            return Ok(false);
+        if let Kind::Bridge(_) = src.kind {
+            // The clip, and its settings file (which may not be there).
+            if src.watch.iter().map(|f| stamp(f)).eq(src.watch_stamps.iter().copied()) && src.watch_stamps[0].is_some()
+            {
+                return Ok(false);
+            }
+        } else {
+            let i = (n as usize).min(src.watch.len() - 1);
+            // An unreadable stamp (then or now) counts as changed, never as unchanged.
+            let now = stamp(&src.watch[i]);
+            if now.is_some() && now == src.watch_stamps[i] {
+                return Ok(false);
+            }
         }
         let (format, dir) = (src.format, src.dir_stamp);
-        let s = open_source(media, path, format, dir)?;
+        let s = open_source(media, path, format, dir, self.cancel.as_deref())?;
         self.sources.insert(path.to_path_buf(), s);
         Ok(true)
     }
@@ -415,6 +459,76 @@ impl RawState {
             }
         }
         wanted.ok_or_else(|| EngineError::Plan(format!("{name}: FFmpeg did not deliver ProRes RAW frame {n}")))
+    }
+
+    /// Frame `n` of a clip the bridge has open, at a fraction of its size; the frames after it (the
+    /// way the clip has been going) are developed meanwhile, but for those the caller has.
+    pub fn bridge_frame(
+        &mut self,
+        path: &Path,
+        settings: &RawSettings,
+        scale: u32,
+        n: u64,
+        export: bool,
+        have: impl Fn(u64) -> bool,
+    ) -> Result<bridge::Picture> {
+        let src = self.sources.get(path).ok_or_else(|| EngineError::Plan("RAW source is not open".into()))?;
+        let Kind::Bridge(clip) = &src.kind else {
+            return Err(EngineError::Plan("not a source of the bridge".into()));
+        };
+        let mut ahead = ahead_of(&mut self.steps, path, n, src.frames);
+        ahead.retain(|&k| !have(k));
+        let shot = bridge::Shot { index: n, scale, look: Look::from(settings) };
+        let cancel = self.cancel.clone().unwrap_or_default();
+        bridge::pool().frame(clip, &shot, &ahead, export, &cancel).map_err(|e| {
+            if e == splice_raw::Error::Cancelled {
+                return EngineError::Cancelled;
+            }
+            // What is wrong may be put right while Splice runs.
+            if let Some(s) = self.sources.get_mut(path) {
+                s.again = Some(Instant::now() + LOOK_AGAIN);
+            }
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            EngineError::Plan(format!("{name}: {e}"))
+        })
+    }
+
+    /// The clip's picture is there without asking for it: the next ones are asked for all the same.
+    pub fn bridge_ahead(
+        &mut self,
+        path: &Path,
+        settings: &RawSettings,
+        scale: u32,
+        n: u64,
+        have: impl Fn(u64) -> bool,
+    ) {
+        let Some(src) = self.sources.get(path) else { return };
+        let Kind::Bridge(clip) = &src.kind else { return };
+        if self.steps.get(path).is_some_and(|(last, _)| *last == n) {
+            // Standing still: nothing more is wanted, and the process may end.
+            return;
+        }
+        let mut ahead = ahead_of(&mut self.steps, path, n, src.frames);
+        ahead.retain(|&k| !have(k));
+        if let Some((&index, rest)) = ahead.split_first() {
+            bridge::pool().prefetch(clip, &bridge::Shot { index, scale, look: Look::from(settings) }, rest);
+        }
+    }
+
+    /// Opens a clip of the bridge's that is about to be shown, on another thread.
+    pub fn warm(&mut self, path: &Path, format: RawFormat) -> bool {
+        if format != RawFormat::Braw || self.sources.contains_key(path) {
+            return false;
+        }
+        if self.warmed.insert(path.to_path_buf()) {
+            let path = path.to_path_buf();
+            let _ = std::thread::Builder::new().name("splice-raw-open".into()).spawn(move || {
+                if let Some(b) = vendor::resolve("braw").bridge() {
+                    let _ = bridge::pool().info(&bridge::Clip::of(b, &path), &AtomicBool::new(false));
+                }
+            });
+        }
+        true
     }
 
     /// Frame `n` of a vendor source, decoding a window of frames from it when needed.
@@ -490,6 +604,48 @@ impl RawState {
     }
 }
 
+/// How many frames beyond the one shown are asked for.
+const AHEAD: i64 = 6;
+
+/// The frames after `n` in the direction and speed the clip has been shown at.
+fn ahead_of(steps: &mut HashMap<PathBuf, (u64, i64)>, path: &Path, n: u64, frames: u64) -> Vec<u64> {
+    let step = match steps.get(path) {
+        // A jump says nothing about where it goes on: forwards, most likely.
+        Some(&(last, step)) => match n as i64 - last as i64 {
+            0 => step,
+            d if d.abs() <= 16 => d,
+            _ => 1,
+        },
+        None => 1,
+    };
+    if steps.len() > 256 {
+        steps.clear();
+    }
+    steps.insert(path.to_path_buf(), (n, step));
+    (1..=AHEAD).map(|k| n as i64 + k * step).filter(|&k| k >= 0 && (k as u64) < frames).map(|k| k as u64).collect()
+}
+
+/// How a picture of the bridge's is tagged. Film Gen 5 in Wide Gamut Gen 5 (the default) is a log
+/// picture: read as that input colour it looks right without anybody choosing anything. With an
+/// input LUT, which wants the log picture itself, and for every other choice, it is a finished
+/// BT.709 picture, as every developed RAW is.
+pub(crate) fn bridge_color(s: &RawSettings, refused: &[&str], lut: bool) -> splice_media::ColorInfo {
+    let color = splice_render::debayer::developed_color();
+    let film = s.gamma == "bmd_film_gen5" && s.color_space == "bmd_wide_gamut_gen5";
+    if !film || lut || refused.iter().any(|k| matches!(*k, "gamma" | "colorSpace")) {
+        return color;
+    }
+    let read = splice_media::camera::input_override("blackmagic-film5", true, &color).unwrap_or_default();
+    color.with_override(&read)
+}
+
+/// The bridge's picture as a frame.
+pub(crate) fn bridge_video(p: bridge::Picture, color: splice_media::ColorInfo) -> VideoFrame {
+    let layout = splice_media::frame::layout_of(splice_media::Pixel::RGBA64LE).expect("RGBA64 layout");
+    let plane = MediaPlane { data: p.rgba, width: p.width, height: p.height, row_bytes: p.width as usize * 8 };
+    VideoFrame::from_planes(p.width, p.height, layout, vec![plane], color)
+}
+
 /// 16-bit RGB as an opaque RGBA64 frame tagged as a developed RAW picture.
 pub(crate) fn rgb_frame(w: u32, h: u32, rgb: &[u16]) -> VideoFrame {
     let layout = splice_media::frame::layout_of(splice_media::Pixel::RGBA64LE).expect("RGBA64 layout");
@@ -523,7 +679,13 @@ fn media_size(media: &Media) -> Option<(u32, u32)> {
     ((2..=16384).contains(&w) && (2..=16384).contains(&h)).then_some((w as u32, h as u32))
 }
 
-fn open_source(media: &Media, path: &Path, format: RawFormat, dir_stamp: Stamp) -> Result<Source> {
+fn open_source(
+    media: &Media,
+    path: &Path,
+    format: RawFormat,
+    dir_stamp: Stamp,
+    cancel: Option<&AtomicBool>,
+) -> Result<Source> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let raw_err = |e: splice_raw::Error| EngineError::Plan(e.to_string());
     let default_rate = FrameRate::whole(24).expect("24");
@@ -555,7 +717,30 @@ fn open_source(media: &Media, path: &Path, format: RawFormat, dir_stamp: Stamp) 
             }
         };
         let size = Some((meta.width, meta.height));
-        return Ok(Source { format, kind, rate, frames, still, identity, size, watch, watch_stamps, dir_stamp });
+        return Ok(Source {
+            format,
+            kind,
+            rate,
+            frames,
+            still,
+            identity,
+            size,
+            watch,
+            watch_stamps,
+            dir_stamp,
+            again: None,
+            saved: vendor::times_saved(),
+        });
+    }
+    let mut missing = None;
+    if format == RawFormat::Braw {
+        let r = vendor::resolve("braw");
+        if let Some(b) = r.bridge() {
+            return bridge_source(media, path, format, dir_stamp, b, cancel);
+        }
+        if !r.available {
+            missing = Some(vendor::missing_message(&r, format, &name));
+        }
     }
     // Vendor formats: the container's facts come from the media record the reference's ingest
     // wrote (and the ARRIRAW header).
@@ -599,9 +784,13 @@ fn open_source(media: &Media, path: &Path, format: RawFormat, dir_stamp: Stamp) 
             watch,
             watch_stamps,
             dir_stamp,
+            again: None,
+            saved: vendor::times_saved(),
         });
     }
-    let kind = {
+    let kind = if let Some(message) = missing {
+        Kind::Missing(message)
+    } else {
         let r = vendor::resolve(vendor::backend_for(format).id);
         match r.path {
             Some(exe) if r.available => {
@@ -611,7 +800,71 @@ fn open_source(media: &Media, path: &Path, format: RawFormat, dir_stamp: Stamp) 
             _ => Kind::Missing(vendor::missing_decoder_message(format, &name)),
         }
     };
-    Ok(Source { format, kind, rate, frames, still, identity, size: None, watch, watch_stamps, dir_stamp })
+    let again = matches!(kind, Kind::Missing(_)).then(|| Instant::now() + LOOK_AGAIN);
+    Ok(Source {
+        format,
+        kind,
+        rate,
+        frames,
+        still,
+        identity,
+        size: None,
+        watch,
+        watch_stamps,
+        dir_stamp,
+        again,
+        saved: vendor::times_saved(),
+    })
+}
+
+/// A clip the bridge reads. What the clip itself says of its size and length counts; its rate is the
+/// media item's where that has one (footage may be read at another).
+fn bridge_source(
+    media: &Media,
+    path: &Path,
+    format: RawFormat,
+    dir_stamp: Stamp,
+    b: bridge::Bridge,
+    cancel: Option<&AtomicBool>,
+) -> Result<Source> {
+    let watch = vec![path.to_path_buf(), bridge::settings_file(path)];
+    let watch_stamps: Vec<Stamp> = watch.iter().map(|f| stamp(f)).collect();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&b, &mut hasher);
+    let clip = bridge::Clip::of(b, path);
+    // (Another library is another picture.)
+    let identity = clip.identity ^ std::hash::Hasher::finish(&hasher);
+    let never = AtomicBool::new(false);
+    let (kind, rate, frames, size) = match bridge::pool().info(&clip, cancel.unwrap_or(&never)) {
+        Ok((c, _)) => {
+            let (n, d) = bridge::fraction(c.rate);
+            let rate = media_rate(media).or_else(|| FrameRate::new(n, d));
+            (Kind::Bridge(clip), rate, c.frames, Some((c.width, c.height)))
+        }
+        Err(splice_raw::Error::Cancelled) => return Err(EngineError::Cancelled),
+        Err(e) => {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let rate = media_rate(media);
+            let frames = rate.map_or(1, |r| r.frame_round(media.duration).max(1) as u64);
+            (Kind::Unreadable(format!("{name}: {e}")), rate, frames, None)
+        }
+    };
+    let rate = rate.unwrap_or(FrameRate::whole(24).expect("24"));
+    let again = matches!(kind, Kind::Unreadable(_)).then(|| Instant::now() + LOOK_AGAIN);
+    Ok(Source {
+        format,
+        kind,
+        rate,
+        frames,
+        still: false,
+        identity,
+        size,
+        watch,
+        watch_stamps,
+        dir_stamp,
+        again,
+        saved: vendor::times_saved(),
+    })
 }
 
 /// art-cmd reads a `.ari`/`.arx` sequence through a printf pattern.

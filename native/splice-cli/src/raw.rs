@@ -6,6 +6,7 @@
 //!                                                          one frame developed (GPU unless --cpu) as 16-bit RGB, little-endian
 //! splice raw meta <dng>                                    one frame's metadata, as the reference's parse_dng (JSON)
 //! splice raw decoders                                      where each vendor decoder is (JSON)
+//! splice raw check <braw> [--report FILE]                  a Blackmagic RAW clip with the installed library, tried in one go
 //! splice raw bench <dng> [--frames N] [--scale 1|2|4|8]   a sequence's decode and debayer time per frame (GPU waited for)
 //! ```
 
@@ -80,10 +81,34 @@ pub fn run(args: &Args) -> Result<ExitCode, Fail> {
             println!("{}", serde_json::to_string_pretty(&all).unwrap_or_default());
             Ok(ExitCode::SUCCESS)
         }
+        Some("check") => check(args),
         Some("develop") => develop(args),
         Some("bench") => bench(args),
-        _ => Err(usage("raw: probe, develop, decoders or bench")),
+        _ => Err(usage("raw: probe, develop, decoders, check or bench")),
     }
+}
+
+/// Tries a clip with the library and says each result; the report names no path or file.
+fn check(args: &Args) -> Result<ExitCode, Fail> {
+    let file = args.positional.get(2).ok_or_else(|| usage("raw check needs a .braw file"))?;
+    let to = match args.get("report") {
+        Some(out) => {
+            let mut guard = Guard::default();
+            guard.protect(file.into(), "the RAW file it is about", true);
+            Some(crate::writable(&guard, out)?)
+        }
+        None => None,
+    };
+    let mut lines = String::new();
+    let good = splice_raw::bridge::check::run(Path::new(file), &mut |l| {
+        println!("{l}");
+        lines.push_str(l);
+        lines.push('\n');
+    });
+    if let Some(to) = to {
+        to.write(lines.as_bytes())?;
+    }
+    Ok(if good { ExitCode::SUCCESS } else { ExitCode::from(1) })
 }
 
 fn develop(args: &Args) -> Result<ExitCode, Fail> {

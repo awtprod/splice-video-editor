@@ -250,6 +250,15 @@ pub fn media_in_folder(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// How long a file's sound is (it is read through).
+fn length_of(a: &mut AudioDecoder) -> Time {
+    let (rate, mut end) = (a.info().rate, 0i64);
+    while let Ok(Some(b)) = a.next_block() {
+        end = end.max(b.first_sample + (b.samples.len() / b.channels.max(1) as usize) as i64);
+    }
+    Time::from_ratio_round(i128::from(end), i128::from(rate.max(1))).unwrap_or(Time::ZERO)
+}
+
 /// Probes a camera RAW original (a CinemaDNG frame stands for its whole sequence).
 fn probe_raw(path: &Path, name: String) -> Result<ProbeInfo, String> {
     let p = splice_raw::probe::probe(path, None).map_err(|e| format!("{name}: {e}"))?;
@@ -258,8 +267,13 @@ fn probe_raw(path: &Path, name: String) -> Result<ProbeInfo, String> {
         Some((n.trim().parse::<i64>().ok()?, d.trim().parse::<i64>().ok()?))
     });
     let frames = p.frame_count.unwrap_or(1);
+    // A .braw holds its own sound, which FFmpeg reads.
+    let mut sound = (p.raw_format == "braw").then(|| AudioDecoder::open(path, None).ok()).flatten();
+    let (audio_channels, audio_rate) = sound.as_ref().map_or((0, 0), |a| (u32::from(a.info().channels), a.info().rate));
     let duration = match frame_rate {
         _ if p.still => Time::ZERO,
+        // Nothing here reads its picture yet: as long as its sound, so that it can be cut already.
+        None if sound.is_some() => sound.as_mut().map_or(Time::ZERO, length_of),
         Some((n, d)) if n > 0 && d > 0 => {
             Time::from_ratio_round(frames as i128 * d as i128, n as i128).unwrap_or(Time::ZERO)
         }
@@ -276,8 +290,8 @@ fn probe_raw(path: &Path, name: String) -> Result<ProbeInfo, String> {
         height: p.height.unwrap_or(0),
         display: (p.width.unwrap_or(0), p.height.unwrap_or(0)),
         codec: p.raw_format_label.clone(),
-        audio_channels: 0,
-        audio_rate: 0,
+        audio_channels,
+        audio_rate,
         timecode: p.timecode.clone(),
         colour: None,
         thumb: None,

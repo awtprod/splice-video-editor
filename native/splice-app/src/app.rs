@@ -1704,6 +1704,10 @@ impl SpliceApp {
                     ui.close();
                 }
                 ui.separator();
+                if ui.button("RAW decoders…").clicked() {
+                    self.open_raw_decoders(ui.ctx());
+                    ui.close();
+                }
                 if ui.button("Preferences…").clicked() {
                     if self.audio_devices.is_none() {
                         self.audio_devices = Some(crate::sound::devices());

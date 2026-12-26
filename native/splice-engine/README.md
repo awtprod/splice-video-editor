@@ -469,8 +469,9 @@ RAW media render like any other source, before the colour chain (`src/raw.rs`): 
 sequences and single DNGs are read and unpacked on decode-ahead threads and developed on the
 GPU with each clip's `rawSettings` (`splice-render`'s `Debayer`: Malvar-He-Cutler at full
 resolution, superpixels at the preview debayer); Apple ProRes RAW goes through FFmpeg's
-`prores_raw` decoder and the same GPU develop; Blackmagic RAW, RED, ARRIRAW, Canon, Nikon,
-Sony and still RAW go through the vendor's program (`splice_raw::vendor`). The monitor develops
+`prores_raw` decoder and the same GPU develop; Blackmagic RAW goes through `splice-braw` with the library the user
+installed (`splice_raw::bridge`, frames asked ahead in the direction of play, scrub or step); RED,
+ARRIRAW, Canon, Nikon, Sony and still RAW go through the vendor's program (`splice_raw::vendor`). The monitor develops
 at the clip's debayer quality, the export at full resolution. A missing decoder refuses the
 export with the reference's message (an attached proxy plays instead when the media item has
 one) and slates the monitor with a warning. A changed setting, a repaired frame or a filled gap

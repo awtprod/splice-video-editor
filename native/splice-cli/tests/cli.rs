@@ -401,6 +401,38 @@ fn a_developed_frame_never_joins_its_sequence() {
 }
 
 /// The centre pixel of an export's first frame, decoded to 8-bit RGB by FFmpeg.
+/// `splice raw check` says what is wrong, keeps every path out of its report, and does not write the
+/// report over the clip. (With a library that works it is tested in `splice-braw/tests/bridge.rs`.)
+#[test]
+fn a_raw_check_says_what_is_wrong_without_naming_anybody() {
+    let dir = tm::scratch("cli-raw-check").join("Someone Private");
+    std::fs::create_dir_all(&dir).unwrap();
+    let clip = dir.join("Secret scene.braw");
+    std::fs::write(&clip, "not a clip").unwrap();
+    let library = dir.join(if cfg!(windows) { "BlackmagicRawAPI.dll" } else { "libBlackmagicRawAPI.so" });
+    std::fs::write(&library, "not a library").unwrap();
+    let report = dir.join("report.txt");
+    let run = |to: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_splice"))
+            .args(["raw", "check", &s(&clip), "--report", &s(to)])
+            .env("SPLICE_DATA_DIR", dir.join("data"))
+            .env("SPLICE_BRAW_SDK", &library)
+            .env_remove("SPLICE_RAW_DECODERS")
+            .output()
+            .unwrap()
+    };
+    let out = run(&report);
+    let text = std::fs::read_to_string(&report).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("PROBLEM  no library to use."), "{text}");
+    assert!(text.contains("Install Blackmagic RAW"), "{text}");
+    for name in ["Someone", "Secret"] {
+        assert!(!text.contains(name), "{text}");
+    }
+    assert!(!run(&clip).status.success(), "the report took the clip's place");
+    assert_eq!(std::fs::read(&clip).unwrap(), b"not a clip");
+}
+
 fn centre_rgb(path: &Path, x: u32, y: u32) -> [i32; 3] {
     let raw = tm::ffmpeg_output(&[
         "-i",

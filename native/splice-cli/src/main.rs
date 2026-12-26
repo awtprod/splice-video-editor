@@ -57,6 +57,7 @@ const USAGE: &str = "usage:
   splice stabilize <media> --in SECONDS --out SECONDS [--store DIR]
   splice stabilize --analysis ID [--store DIR]
   splice raw probe <file> | raw decoders
+  splice raw check <braw> [--report FILE]
   splice raw develop <dng> <out.rgb48> [--settings JSON] [--defaults JSON] [--format ID] [--scale 1|2|4|8] [--cpu] [--json]
   splice raw bench <dng> [--frames N] [--scale 1|2|4|8] [--settings JSON]
 options: --sequence ID, --media-root DIR, --blend signal|linear, --json, --report FILE";
