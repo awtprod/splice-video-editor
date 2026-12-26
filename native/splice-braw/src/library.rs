@@ -928,6 +928,10 @@ impl Library {
         if !path.is_absolute() {
             return Err("The Blackmagic RAW library must be named by its full path.".into());
         }
+        // Said the same way on every system, whether the file is gone or its folder is.
+        if std::fs::metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            return Err("The Blackmagic RAW library cannot be loaded: it is not there any more.".into());
+        }
         let (create, clear) = system::load(path)?;
         // SAFETY: the library's documented entry point: no arguments, gives out a factory or null.
         let factory =

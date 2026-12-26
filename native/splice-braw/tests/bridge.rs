@@ -154,8 +154,10 @@ fn a_library_splice_does_not_know_is_refused_in_words() {
     std::fs::write(&not, b"not a library").unwrap();
     let e = hello(&Bridge { program: program.clone(), library: not }).unwrap_err();
     assert!(e.contains("cannot be loaded") && !e.contains("größe"), "{e}");
-    let e = hello(&Bridge { program: program.clone(), library: f.0.join("gone").join("x.so") }).unwrap_err();
-    assert!(e.contains("cannot be loaded") && !e.contains("größe"), "{e}");
+    for gone in [f.0.join("x.so"), f.0.join("gone").join("x.so")] {
+        let e = hello(&Bridge { program: program.clone(), library: gone }).unwrap_err();
+        assert!(e.contains("cannot be loaded: it is not there any more.") && !e.contains("größe"), "{e}");
+    }
     let e = hello(&Bridge { program: f.0.join("no program"), library: f.0.join("x.so") }).unwrap_err();
     assert!(e.contains("Could not start"), "{e}");
 }

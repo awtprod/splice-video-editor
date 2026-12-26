@@ -358,8 +358,15 @@ fn find_handler(buf: &[u8], depth: usize) -> Option<[u8; 4]> {
 // Decoder discovery and validation
 // ---------------------------------------------------------------------------------------------
 
+/// What the reference refuses in a decoder's path, so that a pasted command line fails loudly (no
+/// path goes through a shell). A `~` is an ordinary character of a Windows path: short names have
+/// one (`C:\Users\SOMEON~1\…`), and `TEMP` is often written so.
 fn shell_meta(s: &str) -> bool {
-    s.chars().any(|c| ";&|$`<>{}[]*?~\r\n\0".contains(c))
+    shell_meta_on(cfg!(windows), s)
+}
+
+fn shell_meta_on(windows: bool, s: &str) -> bool {
+    s.chars().any(|c| ";&|$`<>{}[]*?~\r\n\0".contains(c) && !(windows && c == '~'))
 }
 
 /// General interpreters and shells, never RAW decoders (`_INTERPRETER`).
@@ -2125,7 +2132,20 @@ mod tests {
         assert!(!interpreter("REDline") && !interpreter("art-cmd.exe") && !interpreter("dcraw_emu"));
         assert!(traversal(r"/opt/red/..\REDline") && traversal("C:/tools/../x.exe") && !traversal("/opt/..red/x"));
         assert_eq!(file_name_any(r"C:\Windows\System32\cmd.exe"), "cmd.exe");
+        // A `~` is in every Windows short name; elsewhere it is refused as the reference does.
+        assert!(!shell_meta_on(true, r"C:\Users\SOMEON~1\a~b\REDline.exe") && shell_meta_on(false, "~/REDline"));
+        for c in ";&|$`<>{}[]*?\r\n\0".chars() {
+            assert!(shell_meta_on(true, &format!("a{c}b")) && shell_meta_on(false, &format!("a{c}b")), "{c:?}");
+        }
         if cfg!(windows) {
+            assert!(err(r"C:\Users\SOMEON~1\REDline.exe").contains("regular file"));
+            assert!(err(r"C:\TOOLS~1\python.exe").contains("not a RAW decoder"));
+            // A short name does not hide an interpreter: its long one is looked at, too.
+            let short = r"C:\Windows\System32\WINDOW~1\v1.0\POWERS~1.EXE";
+            if Path::new(short).is_file() {
+                assert!(err(short).contains("not a RAW decoder"), "{}", err(short));
+                assert!(usable(short).is_none());
+            }
             assert!(err(r"C:\tools\..\x.exe").contains("traversal"));
             assert!(err("C:/tools/../x.exe").contains("traversal"));
             assert!(err(r"\\server\share\..\x.exe").contains("traversal"));
@@ -2142,6 +2162,7 @@ mod tests {
             assert!(err("/usr/bin/python3").contains("not a RAW decoder"));
             assert!(err("/proc/self/exe").contains("not a RAW decoder"));
             assert!(err("/usr/bin/a;b").contains("disallowed characters"));
+            assert!(err("/opt/red~1/REDline").contains("disallowed characters"));
             assert!(err(r"C:\tools\..\x.exe").contains("absolute"), "not absolute on Unix");
             assert!(err("/opt/RED (x86)/REDline").contains("regular file"));
         }
