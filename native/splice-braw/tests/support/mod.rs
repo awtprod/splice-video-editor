@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use splice_braw_standin::{ClipFile, Release, install};
@@ -11,16 +12,42 @@ use splice_raw::bridge::wire::Look;
 use splice_raw::bridge::{Bridge, Clip, Picture, Shot};
 
 /// A new folder, removed afterwards.
-pub struct Folder(pub PathBuf);
+pub struct Folder(pub PathBuf, Turn);
+
+/// Tests run beside one another, but one that counts on when things happen, or moves gigabytes, has
+/// the computer to itself: on a small one the others would make it late.
+enum Turn {
+    Beside(RwLockReadGuard<'static, ()>),
+    Alone(RwLockWriteGuard<'static, ()>),
+    /// In a process of its own ([`inside`]), which waited before it was started.
+    Had,
+}
+
+static TURNS: RwLock<()> = RwLock::new(());
 
 impl Folder {
     pub fn new(name: &str) -> Folder {
+        Folder::with(name, Turn::Beside(TURNS.read().unwrap_or_else(|e| e.into_inner())))
+    }
+
+    /// For a test that runs alone.
+    pub fn alone(name: &str) -> Folder {
+        Folder::with(name, Turn::Alone(TURNS.write().unwrap_or_else(|e| e.into_inner())))
+    }
+
+    /// `d`, which the process that started this one made.
+    pub fn given(d: PathBuf) -> Folder {
+        std::fs::create_dir_all(&d).unwrap();
+        Folder(d, Turn::Had)
+    }
+
+    fn with(name: &str, turn: Turn) -> Folder {
         static N: AtomicU32 = AtomicU32::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
         // A space, and letters outside ASCII: paths travel to the library as they are.
         let p = std::env::temp_dir().join(format!("splice braw größe {name} {} {n}", std::process::id()));
         std::fs::create_dir_all(&p).unwrap();
-        Folder(p)
+        Folder(p, turn)
     }
 
     pub fn bridge(&self, release: Release) -> Bridge {
@@ -129,10 +156,19 @@ pub fn bridges(folder: &Path) -> Vec<u32> {
 /// Runs a test's body in a process of its own, with the decoder's place in its environment from the
 /// start: nothing writes the environment of a running process.
 pub fn inside(test: &str, release: Release, body: impl FnOnce(&Path)) {
+    run_inside(test, release, false, body)
+}
+
+/// [`inside`], alone.
+pub fn alone_inside(test: &str, release: Release, body: impl FnOnce(&Path)) {
+    run_inside(test, release, true, body)
+}
+
+fn run_inside(test: &str, release: Release, alone: bool, body: impl FnOnce(&Path)) {
     if let Some(d) = std::env::var_os("SPLICE_BRAW_TEST_FOLDER") {
         return body(Path::new(&d));
     }
-    let f = Folder::new(test);
+    let f = if alone { Folder::alone(test) } else { Folder::new(test) };
     let bridge = f.bridge(release);
     let data = f.0.join("data");
     std::fs::create_dir_all(&data).unwrap();
