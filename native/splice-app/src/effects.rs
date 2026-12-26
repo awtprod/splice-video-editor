@@ -219,6 +219,8 @@ pub(crate) struct Drag {
     mask: usize,
     handle: Handle,
     start: ClipFx,
+    /// The project's effects of the clip that `start` was last brought up to.
+    now: ClipFx,
     /// Where it was taken, from the mask's centre (it is moved by any part of it).
     from: (f64, f64),
 }
@@ -239,6 +241,8 @@ pub struct EffectsPanel {
     pub preview: Option<(ClipId, ClipFx)>,
     /// The clip's own effects that `preview` was made from.
     preview_from: ClipFx,
+    /// What the hand held was taken away: it lets go.
+    taken: bool,
     cache: Option<(ValidProject, ClipId, ClipFx, ValidProject)>,
     pub(crate) drag: Option<Drag>,
     /// The stabilisation analyses and their worker (made on first use).
@@ -775,8 +779,7 @@ impl SpliceApp {
 
     /// The project the program monitor shows, with a dragged effect applied (on `shown`).
     pub fn effects_shown(&mut self, shown: ValidProject) -> ValidProject {
-        let clip = self.effects.preview.as_ref().and_then(|(id, _)| self.doc.project().clip(id));
-        let Some((id, fx)) = clip.and_then(|c| Some((c.id.clone(), self.held_fx(c)?))) else {
+        let Some((id, fx)) = self.effects.preview.clone() else {
             self.effects.cache = None;
             return shown;
         };
@@ -819,22 +822,49 @@ impl SpliceApp {
 
     /// The clip as the panel shows it: with a drag in progress applied.
     fn fx_clip(&self, c: &Clip) -> Clip {
-        self.held_fx(c).map_or_else(|| c.clone(), |fx| fx.on(c))
+        match &self.effects.preview {
+            Some((id, fx)) if *id == c.id => fx.on(c),
+            _ => c.clone(),
+        }
     }
 
-    /// The drag in progress on clip `c`, on the clip as it is now.
-    fn held_fx(&self, c: &Clip) -> Option<ClipFx> {
-        let (_, fx) = self.effects.preview.as_ref().filter(|(id, _)| *id == c.id)?;
-        Some(crate::held::changed_on(&self.effects.preview_from, fx, &ClipFx::of(c)))
+    /// Brings the drag in progress up to the clip as it is now, when something came in from
+    /// elsewhere (once: it may be long). A drag of what was taken away is over.
+    pub(crate) fn hold_effects(&mut self) {
+        let Some((id, fx)) = &self.effects.preview else { return };
+        let Some(now) = self.doc.project().clip(id).map(|c| ClipFx::of(c)) else {
+            self.effects.taken = true;
+            self.effects.preview = None;
+            return;
+        };
+        if now == self.effects.preview_from {
+            return;
+        }
+        let both = crate::held::changed_on(&self.effects.preview_from, fx, &now);
+        self.effects.taken = both == now;
+        self.effects.preview = (both != now).then(|| (id.clone(), both));
+        self.effects.preview_from = now;
+    }
+
+    /// After the panels: ends a drag of what is no more, and one whose control went away under it.
+    pub(crate) fn release_effects(&mut self, ctx: &egui::Context) {
+        if std::mem::take(&mut self.effects.taken) {
+            ctx.stop_dragging();
+            (self.effects.preview, self.effects.drag) = (None, None);
+        } else if self.effects.preview.is_some() && !ctx.input(|i| i.pointer.any_down()) {
+            (self.effects.preview, self.effects.drag) = (None, None);
+        }
     }
 
     /// Shows `fx` on the monitor while a control is dragged, or makes it one edit when `done`.
     pub(crate) fn fx_change(&mut self, id: &ClipId, fx: ClipFx, done: bool) {
+        if self.effects.taken {
+            return;
+        }
         if done {
             self.effects.preview = None;
             self.pending.push(Command::SetFx(id.clone(), Box::new(fx)));
         } else {
-            // (`fx` is made from what [`SpliceApp::held_fx`] gave.)
             self.effects.preview_from = self.doc.project().clip(id).map(|c| ClipFx::of(c)).unwrap_or_default();
             self.effects.preview = Some((id.clone(), fx));
         }
@@ -1559,7 +1589,8 @@ impl SpliceApp {
             let handle = best.map(|(h, _)| h).or_else(|| within(p).then_some(Handle::Move));
             if let Some(handle) = handle {
                 let from = (u - m.x / 100.0, v - m.y / 100.0);
-                *drag = Some(Drag { clip: clip0.id.clone(), mask: n, handle, start: ClipFx::of(clip0), from });
+                let start = ClipFx::of(clip0);
+                *drag = Some(Drag { clip: clip0.id.clone(), mask: n, handle, now: start.clone(), start, from });
             }
         }
         let hover = resp
@@ -1568,7 +1599,7 @@ impl SpliceApp {
         if hover || drag.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         }
-        if let Some(d) = &*drag
+        if let Some(d) = &mut *drag
             && d.clip == clip0.id
             && d.mask == n
             && let Some(p) = resp.interact_pointer_pos().or_else(|| ui.ctx().pointer_latest_pos())
@@ -1577,7 +1608,7 @@ impl SpliceApp {
             if d.handle == Handle::Move {
                 (u, v) = (u - d.from.0, v - d.from.1);
             }
-            let fx = drag_mask(
+            let mut fx = drag_mask(
                 &d.start.on(clip0),
                 n,
                 d.handle,
@@ -1587,7 +1618,13 @@ impl SpliceApp {
                 local,
                 self.doc.project().frame_rate.frame(),
             );
-            let fx = crate::held::changed_on(&d.start, &fx, &ClipFx::of(clip0));
+            // (Something came in: what it was dragged from gets it too, so it is looked at once.)
+            let now = ClipFx::of(clip0);
+            if now != d.now {
+                let both = crate::held::changed_on(&d.now, &fx, &now);
+                d.start = crate::held::changed_on(&fx, &d.start, &both);
+                (d.now, fx) = (now, both);
+            }
             let done = resp.drag_stopped();
             if done {
                 *drag = None;

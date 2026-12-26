@@ -414,7 +414,8 @@ and after: 0, 1 or 2, absent 1, and `noise`: what was measured) is planned and f
   hold nothing but noise it says so (`unsure`), and the panel with it: a crowd, foliage, a film that is clean already.
 - **A clip that is on without a `noise` waits to be measured**: the app measures one after the other, each part of a
   file once for all the clips that show it (the pieces of a split, a paste on several), and until then the usual
-  camera's noise is taken, also by an export. What is found is told to every state of the undo history
+  camera's noise is taken. The app's exports wait for the clips they draw (`denoise::unmeasured`); `splice export`
+  measures nothing. What an export drew with a usual camera's noise it names in its notices, on one line. What is found is told to every state of the undo history
   (`Editor::clip_noise`), so it is no undo step of its own. Pasted attributes bring the noise only to clips of the
   same media; the others, a replaced clip and one relinked before it was measured are measured themselves. A clip
   measured before its file was relinked keeps its noise (most often the file has only moved): "Measure again".

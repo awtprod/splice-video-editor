@@ -1388,6 +1388,7 @@ impl SpliceApp {
         self.run_pending();
         self.take_tracking(&ctx);
         self.denoise_housekeeping(&ctx);
+        self.hold_effects();
         self.hold_secondary();
         self.frame_sync();
         phases.mark("input and commands");
@@ -1419,6 +1420,8 @@ impl SpliceApp {
         self.show_dialog(&ctx);
         self.leave_fields(&ctx);
         self.run_pending();
+        self.hold_effects();
+        self.release_effects(&ctx);
         self.hold_secondary();
         self.announce_copy(&ctx);
         phases.mark("dialogs");

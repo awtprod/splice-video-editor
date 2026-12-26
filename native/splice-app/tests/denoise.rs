@@ -166,7 +166,7 @@ fn exported(h: &mut App<'_>, dir: &Path, name: &str) -> Picture {
     s.span = Span::InOut;
     s.mixdown = Mixdown::None;
     h.state_mut().run(Command::Export(Box::new(s))).unwrap();
-    step_until(h, "the export", |a| a.export.is_none());
+    step_until(h, "the export", |a| a.queue.unfinished() == 0);
     if let Some(State::Failed(why, _)) = h.state().queue.jobs.last().map(|j| &j.state) {
         panic!("the export of {name} failed: {why}");
     }

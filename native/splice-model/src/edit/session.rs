@@ -85,6 +85,19 @@ fn tell_noise(p: &mut Project, of: &dyn Fn(&Project, &Clip) -> bool, noise: &Noi
     }
 }
 
+fn with_noise(p: &Project, of: &dyn Fn(&Project, &Clip) -> bool, noise: &Noise) -> Option<Project> {
+    noisy(p, of).then(|| {
+        let mut next = p.clone();
+        tell_noise(&mut next, of, noise);
+        next
+    })
+}
+
+/// `p` told as [`Editor::clip_noise`] tells an editor's states (`None`: it has no such clip).
+pub fn told_noise(p: &ValidProject, of: &dyn Fn(&Project, &Clip) -> bool, noise: &Noise) -> Option<ValidProject> {
+    with_noise(p, of, noise).map(ValidProject::checked_edit)
+}
+
 /// Files by other names. States share their media, and share the renamed ones.
 struct FileNames<'a> {
     name: &'a dyn Fn(&str) -> Option<String>,
@@ -215,13 +228,7 @@ impl Editor {
     /// picks out what was measured, in every state, undone and redone ones too, and in the sequences
     /// nested in them: it joins the step that switched it on. False when there was none.
     pub fn clip_noise(&mut self, of: &dyn Fn(&Project, &Clip) -> bool, noise: &Noise) -> bool {
-        self.revise(&mut |state| {
-            noisy(state, of).then(|| {
-                let mut next = state.clone();
-                tell_noise(&mut next, of, noise);
-                next
-            })
-        })
+        self.revise(&mut |state| with_noise(state, of, noise))
     }
     /// The files of every state, undone and redone ones too, by other names (`None`: as it is):
     /// what they are called is no edit. False when none has another.

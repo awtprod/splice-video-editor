@@ -508,7 +508,30 @@ impl SpliceApp {
                                 *keep = false;
                             }
                         }
-                        None => *keep = false,
+                        // The noise of its clips is measured first.
+                        None => match self.next_export() {
+                            Some(i) => {
+                                ui.heading("Exporting");
+                                ui.label(self.queue.jobs[i].settings.path.display().to_string());
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(crate::queue::waits_for(self.noise_before(i)));
+                                });
+                                if ui.button("Cancel").clicked() {
+                                    self.queue.jobs[i].state = crate::queue::State::Cancelled;
+                                    self.notify("Export cancelled; nothing was written.");
+                                    *keep = false;
+                                }
+                                ui.label(
+                                    RichText::new("Keep editing: the export goes on in the render queue.").small(),
+                                );
+                                if ui.button("Keep editing").clicked() {
+                                    to_queue = true;
+                                    *keep = false;
+                                }
+                            }
+                            None => *keep = false,
+                        },
                     }
                 });
                 if to_queue {
