@@ -91,6 +91,11 @@ const CLOCK_TOLERANCE: f64 = 0.5;
 /// opening and seeking its sources) before it plays on by the wall clock.
 const STARTUP_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// The same for sound that joins a picture which plays already.
+const JOINING_GRACE: std::time::Duration = std::time::Duration::from_millis(750);
+/// Why the picture plays on alone when that is over.
+const NOT_STARTED: &str = "the sound did not start";
+
 /// Playback in progress, for judging the device clock.
 #[derive(Clone, Copy)]
 struct Run {
@@ -98,6 +103,8 @@ struct Run {
     since: Instant,
     from: f64,
     rate: f64,
+    /// How long the picture is held for the sound.
+    grace: std::time::Duration,
 }
 
 /// The realtime mixer as the program's sound (see the module documentation).
@@ -270,7 +277,7 @@ impl MixAudio {
 
     /// Plays from `at` at `rate`: the sound is stopped, moved there, and started again (the
     /// position is kept through a rate change).
-    fn restart(&mut self, at: Time, rate: f64) {
+    fn restart(&mut self, at: Time, rate: f64, grace: std::time::Duration) {
         self.take_played();
         let sample = self.sample(at);
         let Some(engine) = &self.engine else { return };
@@ -282,7 +289,7 @@ impl MixAudio {
             engine.set_rate(rate);
         }
         self.playing = Some(rate);
-        self.run = Some(Run { since: Instant::now(), from: at.as_secs_f64(), rate });
+        self.run = Some(Run { since: Instant::now(), from: at.as_secs_f64(), rate, grace });
         self.sounding.set(None);
         self.clock_note.set(None);
     }
@@ -314,16 +321,21 @@ impl MixAudio {
             // Starting: the picture holds where playback starts until the sound is heard
             // moving from there in the play direction (then both go together).
             let moved = (heard - run.from) * run.rate.signum();
+            // Once the picture has gone on, sound that comes in now is behind it: [`Self::play`]
+            // moves it to where the picture is.
+            if self.clock_note.get() == Some(NOT_STARTED) {
+                return None;
+            }
             if moved > 0.002 && moved < CLOCK_TOLERANCE {
                 self.sounding.set(Some((Instant::now(), heard)));
                 self.clock_note.set(None);
                 return Some(heard);
             }
-            if run.since.elapsed() < STARTUP_GRACE {
+            if run.since.elapsed() < run.grace {
                 self.clock_note.set(None);
                 return Some(run.from);
             }
-            self.clock_note.set(Some("the sound did not start"));
+            self.clock_note.set(Some(NOT_STARTED));
             return None;
         };
         let expected = h0 + t0.elapsed().as_secs_f64() * run.rate;
@@ -381,13 +393,20 @@ impl AudioMonitor for MixAudio {
             // keep time does not make the sound jump on every frame.
             let healthy = self.engine.as_ref().is_some_and(|e| e.health() == Health::Ok && e.error().is_none());
             let due = self.resynced.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(1));
-            if self.clock_note.get().is_some() && healthy && due {
-                self.restart(req.time, rate);
+            // Sound that never came is still being got ready. (Begun again now, it would hold the
+            // picture for the same wait, over and over.)
+            let coming = self.clock_note.get() == Some(NOT_STARTED)
+                && self
+                    .run
+                    .zip(self.engine.as_ref())
+                    .is_some_and(|(r, e)| (e.clock_seconds() - r.from) * r.rate.signum() <= 0.002);
+            if self.clock_note.get().is_some() && healthy && due && !coming {
+                self.restart(req.time, rate, JOINING_GRACE);
                 self.resynced = Some(Instant::now());
             }
             return;
         }
-        self.restart(req.time, rate);
+        self.restart(req.time, rate, STARTUP_GRACE);
         self.resynced = None;
     }
 

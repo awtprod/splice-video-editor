@@ -423,7 +423,7 @@ pub fn fits(m: &Media, original: Option<&Path>, proxy: &Path, over: &AtomicBool)
     let same_camera = braw && i.maker.as_deref() == Some("Blackmagic Design");
     let started = |t: &str| t.chars().filter(char::is_ascii_digit).collect::<String>();
     let together = i.timecode.as_ref().zip(of.and_then(|p| p.timecode.as_ref()));
-    let tail = together.filter(|(a, b)| same_camera && started(&a.text) == started(b));
+    let tail = together.filter(|(a, b)| same_camera && started(&a.text) == started(b) && !started(b).is_empty());
     let tail = tail.map_or(OFF_BY, |_| (rate.as_f64() * TAIL_SECONDS) as u64);
     let pictures = i.frame_count as u64;
     if pictures + OFF_BY < long || pictures > long + tail {

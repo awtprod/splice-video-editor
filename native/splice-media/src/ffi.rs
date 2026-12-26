@@ -891,6 +891,7 @@ pub(crate) struct IndexEntry {
     pub pos: i64,
     pub keyframe: bool,
     pub discard: bool,
+    pub size: i32,
 }
 
 /// The container's own index of a stream (MOV/MP4 sample tables; empty for formats without
@@ -915,6 +916,7 @@ pub(crate) fn stream_index_entries(input: &mut ff::format::context::Input, strea
             out.push(IndexEntry {
                 timestamp: e.timestamp,
                 pos: e.pos,
+                size: e.size(),
                 keyframe: flags & KEYFRAME != 0,
                 discard: flags & DISCARD != 0,
             });

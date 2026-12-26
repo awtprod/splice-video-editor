@@ -188,6 +188,11 @@ fn listed(path: &std::path::Path, stream: usize, codec: ff::codec::Id, options: 
     if entries.is_empty() || entries.len() != later.len() {
         return None;
     }
+    // Cut off, a file lists more than it has.
+    let length = std::fs::metadata(path).ok()?.len();
+    if entries.iter().any(|e| (e.pos.max(0) as u64).saturating_add(e.size.max(0) as u64) > length) {
+        return None;
+    }
     let mut all: Vec<Listed> = (entries.iter().zip(&later))
         .map(|(e, later)| Listed {
             pts: e.timestamp.saturating_add(*later),

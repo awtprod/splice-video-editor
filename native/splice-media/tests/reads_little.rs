@@ -110,6 +110,13 @@ fn a_long_file_is_opened_and_heard_without_reading_it() {
     // Cut without encoding again: the first pictures only serve the ones after them.
     files.push((make("cut.mov", &["-ss", "1.3", "-i", plain, "-t", "3.1", "-c", "copy"]), true));
     files.push((make("cut.mp4", &["-ss", "2.7", "-i", plain, "-c", "copy"]), true));
+    // Cut off: its table, at the front, still lists all of them.
+    let whole = std::fs::read(&files.iter().find(|f| f.0.ends_with("front.mp4")).unwrap().0).unwrap();
+    for percent in [60, 90, 95, 98] {
+        let file = dir.join(format!("cut off at {percent}.mp4"));
+        std::fs::write(&file, &whole[..whole.len() * percent / 100]).unwrap();
+        files.push((file, false));
+    }
     for (file, listed) in &files {
         let name = file.file_name().unwrap().to_string_lossy().into_owned();
         let d = VideoDecoder::open(file, &options).unwrap();
