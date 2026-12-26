@@ -117,7 +117,18 @@ impl SpliceApp {
 
     /// The thumbnail of an item in view: the one it had until one that reads it as it is read
     /// now has been made.
-    fn thumbnail(&mut self, m: &Media) -> Option<egui::TextureHandle> {
+    fn thumbnail(&mut self, m: &std::sync::Arc<Media>) -> Option<egui::TextureHandle> {
+        if splice_model::camera_raw::is_raw(m) {
+            // (Where in the clip: as the probe looks at other films.)
+            let at = splice_model::Time::from_secs_f64((m.duration.as_secs_f64() / 10.0).min(10.0));
+            let (path, of) = self.raw_thumb_of(None, m)?;
+            let reading = Reading::of(self.doc.project(), m);
+            let made = self.strips.raw_thumb(&of, &path, &reading, at.unwrap_or_default(), None, false);
+            if let Some(t) = made {
+                self.thumbs.insert(m.id.clone(), t);
+            }
+            return self.thumbs.get(&m.id).cloned();
+        }
         if let Some(info) = self.probed.get(&m.id)
             && let Some(picture) = &info.thumb
             && let Some(made) = self.strips.probed(&info.path, &Reading::of(self.doc.project(), m), picture)
@@ -284,6 +295,7 @@ impl SpliceApp {
             self.pending.push(Command::Proxies(crate::proxies::Do::Make(ids)));
             ui.close();
         }
+        self.raw_proxy_menu(ui, m, &self.menu_media(m));
         ui.menu_button("Move to bin", |ui| {
             let ids = self.menu_media(m);
             if ui.button("Top of the pool").clicked() {
@@ -396,7 +408,7 @@ impl SpliceApp {
                 let generated = m.native_generator.is_some() || m.adjustment == Some(true);
                 let offline =
                     matches!(resolved, Some(None)) && m.nested_project.is_none() && m.multicam.is_none() && !generated;
-                let made = resolved.as_ref().and_then(|f| f.as_ref()).is_some_and(|f| f.made.is_some());
+                let made = resolved.as_ref().and_then(|f| f.as_ref()).is_some_and(|f| f.has_proxy());
                 let proxy = resolved.flatten().is_some_and(|f| f.proxy);
                 let selected = self.bins.selected.contains(&m.id);
                 let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
@@ -880,11 +892,11 @@ impl SpliceApp {
                 ui.add(egui::Label::new(RichText::new(&state).small().color(theme::WARN)).truncate())
                     .on_hover_text(&state);
             }
-            let notices = self.program.renderer.notices();
-            if let Some(first) = notices.first() {
-                let more = if notices.len() > 1 { format!(" (+{} more)", notices.len() - 1) } else { String::new() };
-                let all: Vec<String> = notices.iter().map(|n| crate::notices::said(&p, n)).collect();
-                let words = RichText::new(format!("{}{more}", crate::notices::said(&p, first)));
+            let notices = self.program.renderer.notices().iter().map(|n| crate::notices::said(&p, n));
+            let all: Vec<String> = self.raw_rests_words().into_iter().chain(notices).collect();
+            if let Some(first) = all.first() {
+                let more = if all.len() > 1 { format!(" (+{} more)", all.len() - 1) } else { String::new() };
+                let words = RichText::new(format!("{first}{more}"));
                 ui.add(egui::Label::new(words.small().color(theme::WARN)).truncate()).on_hover_text(all.join("\n"));
             }
             // What is of interest to nobody but us is what a narrow window cuts off.

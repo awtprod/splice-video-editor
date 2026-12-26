@@ -1,6 +1,6 @@
 //! The settings of camera RAW clips that a maker's program develops (a mock one: this binary under
 //! another name): what it cannot do is off, a dragged value decodes one frame, a decoder whose
-//! settings nobody wants any more is ended, a slow one shows a picture now and then all the same, and one
+//! settings nobody wants any more is ended (for the monitor and for a thumbnail), a slow one shows a picture now and then all the same, and one
 //! that is installed later is found.
 
 mod common;
@@ -60,8 +60,16 @@ fn raw_of(h: &App<'_>) -> Value {
     serde_json::to_value(&h.state().doc.project().clip("c").unwrap().raw_settings).unwrap()
 }
 
-/// One clip of this file, selected, with its section open on the Colour page.
+/// One clip of this file, selected, with its section open on the Colour page, on the monitor and
+/// without thumbnails.
 fn opened<'a>(dir: &Path, name: &str, format: &str) -> Option<App<'a>> {
+    let (mut app, rs) = clip_at(0, dir, name, format)?;
+    app.strips = Default::default();
+    Some(harness(app, Some(rs), [1366.0, 1200.0]))
+}
+
+/// The same with thumbnails, the clip at this second.
+fn clip_at(start: u32, dir: &Path, name: &str, format: &str) -> Option<(SpliceApp, egui_wgpu::RenderState)> {
     let d = dir.join(format);
     std::fs::create_dir_all(&d).unwrap();
     let file = d.join(name);
@@ -69,7 +77,7 @@ fn opened<'a>(dir: &Path, name: &str, format: &str) -> Option<App<'a>> {
     let v = json!({"name": "raw", "width": 64, "height": 48, "fps": 24,
         "media": [{"id": "m", "name": name, "src": file.to_string_lossy(), "type": "video", "duration": 1, "raw": true,
                    "rawFormat": format, "fps": 24, "width": 64, "height": 48}],
-        "clips": [{"id": "c", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0}]});
+        "clips": [{"id": "c", "mediaId": "m", "type": "video", "track": 1, "start": start, "duration": 1, "in": 0}]});
     let project = d.join("raw.splice");
     std::fs::write(&project, v.to_string()).unwrap();
     let (mut app, rs) = gpu_app(&d)?;
@@ -78,7 +86,7 @@ fn opened<'a>(dir: &Path, name: &str, format: &str) -> Option<App<'a>> {
     app.show_tab(Tab::Colour);
     app.run(Command::Select(vec![ClipId::from("c")], SelectMode::Replace)).unwrap();
     app.run(Command::Seek(splice_model::Time::from_secs_f64(0.25).unwrap())).unwrap();
-    Some(harness(app, Some(rs), [1366.0, 1200.0]))
+    Some((app, rs))
 }
 
 fn redline(d: &Path, exe: &Path) {
@@ -144,6 +152,31 @@ fn outdated(d: &Path, slow: &Path) {
     let iso = |a: &[String]| a[a.iter().position(|x| x == "--iso").unwrap() + 1].clone();
     assert_eq!((iso(&calls[0]), iso(calls.last().unwrap())), ("800".to_string(), "400".to_string()));
     drop(second);
+}
+
+/// The same of a thumbnail: the monitor stands before the clip and shows black.
+fn outdated_thumbnail(d: &Path, slow: &Path) {
+    splice_raw::vendor::save_decoder_path("nraw", &slow.to_string_lossy()).unwrap();
+    let Some((app, rs)) = clip_at(1, d, "C001.NEV", "nraw") else { return };
+    let mut h = harness(app, Some(rs), [1366.0, 1200.0]);
+    let folder = slow.parent().unwrap();
+    let first = started(&mut h, folder);
+    h.state_mut().run(Command::Raw(vec!["c".into()], Change::Iso(400.0))).unwrap();
+    let second = started(&mut h, folder);
+    for w in &first {
+        assert!(w.exits_within(Duration::from_secs(2)), "it goes on with settings nobody wants");
+    }
+    let of = |a: &[String], k: &str| a[a.iter().position(|x| x == k).unwrap() + 1].clone();
+    let calls = mock::calls(slow);
+    assert_eq!(calls.iter().map(|a| of(a, "--iso")).collect::<Vec<_>>(), ["800", "400"]);
+    assert!(calls.iter().all(|a| of(a, "--quality") == "eighth" && of(a, "--frames") == "1"), "{calls:?}");
+    // The clip is gone, and so is the last of them.
+    h.state_mut().run(Command::Delete { ids: vec!["c".into()], ripple: false }).unwrap();
+    (0..3).for_each(|_| h.step());
+    for w in &second {
+        assert!(w.exits_within(Duration::from_secs(2)), "it goes on for a clip that is gone");
+    }
+    splice_raw::vendor::save_decoder_path("nraw", "").unwrap();
 }
 
 /// Steps until the slow decoder runs (and its helper), and takes hold of both.
@@ -224,6 +257,7 @@ fn main() {
     let d = mock::scratch("app-raw-vendor");
     let red = mock::install(&d, "red", "REDline");
     let slow = mock::install(&d, "slow", "crm-bridge");
+    let slow_too = mock::install(&d.join("more"), "slow", "nraw-bridge");
     let nikon = mock::install(&d, "plain", "nraw-bridge");
     let late_one = mock::install(&d, "late", "nraw-bridge");
     // SAFETY: nothing else runs yet.
@@ -236,9 +270,10 @@ fn main() {
     }
     std::fs::create_dir_all(d.join("data")).unwrap();
     type Test = (&'static str, fn(&Path, &Path));
-    let tests: [(Test, &Path); 4] = [
+    let tests: [(Test, &Path); 5] = [
         (("redline", redline), &red),
         (("outdated", outdated), &slow),
+        (("outdated_thumbnail", outdated_thumbnail), &slow_too),
         (("late", late), &late_one),
         (("found_later", found_later), &nikon),
     ];

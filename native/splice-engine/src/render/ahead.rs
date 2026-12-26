@@ -376,7 +376,8 @@ impl Engine {
             }
         };
         let m = seq.media_by_id(media).ok_or_else(|| missing(media))?;
-        let Some(path) = self.resolve(m) else { return Ok(None) };
+        let clip = seq.clip(&l.clip).map(|c| c.as_ref());
+        let Some((path, is_raw)) = self.shown_file(clip, m) else { return Ok(None) };
         let shape = match self.ahead.shapes.get(&path) {
             Some(s) => s.clone(),
             None => {
@@ -391,9 +392,19 @@ impl Engine {
                 Arc::new(like)
             }
         };
+        if !is_raw && m.raw == Some(true) && self.options.raw_stand_ins.is_some() {
+            // A proxy of it: read as it is once opened, until then as its settings say.
+            let s = crate::camera_raw::effective(clip, m, crate::camera_raw::format_of(m));
+            let developed = self.sources.get(&path).map(|s| s.developed.clone()).unwrap_or_else(|| {
+                let library = m.extra.get("rawFormat").and_then(|v| v.as_str()) == Some("braw");
+                Some(splice_media::proxy::Developed { space: s.color_space.clone(), gamma: s.gamma.clone(), library })
+            });
+            let read = developed.map(|d| self.developed_reading(&d, clip, m, l)).unwrap_or_default();
+            let shape = Shape { color: shape.color.with_override(&read), ..(*shape).clone() };
+            return Ok(Some(Picture::developed(shape.stand_in(self, gpu, self.reduce)?, (SourceId(0), 0))));
+        }
         // (A developed picture has the colour its settings give it.)
         if let Some(format) = self.raw.format(m, &path) {
-            let clip = seq.clip(&l.clip).map(|c| c.as_ref());
             if let Ok(settings) = crate::raw::settings_for(clip, m, format) {
                 let turned = crate::camera_raw::turned(clip, m, shape.by_clip, &settings);
                 let shape = if shape.by_clip {

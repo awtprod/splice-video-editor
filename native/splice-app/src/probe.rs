@@ -497,11 +497,42 @@ impl Sampled {
         })
     }
 
+    /// R'G'B' of 16 bit (a RAW clip's, as developed).
+    pub(crate) fn of_rgb(width: u32, height: u32, samples: Vec<[u16; 3]>) -> Sampled {
+        let color = splice_render::debayer::developed_color();
+        Sampled { width, height, samples, family: Family::Rgb, depth: 16, color }
+    }
+
+    /// The same as [`Sampled::of_rgb`] makes them.
+    pub(crate) fn to_rgb(&self) -> Sampled {
+        let code = |v: f32| (v.clamp(0.0, 1.0) * 65_535.0).round() as u16;
+        let s = Sampled::of_rgb(self.width, self.height, self.rgb(&self.color).map(|v| v.map(code)).collect());
+        // (What its numbers are stays.)
+        let color = ColorInfo { transfer: self.color.transfer, primaries: self.color.primaries, ..s.color };
+        Sampled { color, ..s }
+    }
+
+    pub(crate) fn codes(&self) -> &[[u16; 3]] {
+        &self.samples
+    }
+
     /// The thumbnail as the monitors show the item: read through its input colour or LUT, in
     /// the monitors' display encoding (BT.1886 light as sRGB).
     pub fn show(&self, reading: &Reading) -> Thumb {
         let color = reading.color(self.color);
         let lut = reading.lut.as_deref().map(splice_engine::colour::render_lut).filter(|l| l.valid());
+        let mut rgba = Vec::with_capacity(self.samples.len() * 4);
+        for rgb in self.rgb(&color) {
+            let rgb = splice_render::input::to_signal(&color, rgb);
+            let rgb = lut.as_ref().map_or(rgb, |l| splice_render::colour::apply_lut(l, 1.0, rgb));
+            let [r, g, b] = rgb.map(display);
+            rgba.extend_from_slice(&[r, g, b, 255]);
+        }
+        Thumb { width: self.width, height: self.height, rgba }
+    }
+
+    /// Its R'G'B' numbers, with the matrix and range of `color`.
+    fn rgb(&self, color: &ColorInfo) -> impl Iterator<Item = [f32; 3]> {
         let depth = u32::from(self.depth.max(1));
         let max = ((1u32 << depth) - 1) as f32;
         let full = color.range == Range::Full;
@@ -509,10 +540,9 @@ impl Sampled {
         let (kr, kb) = color.matrix.coefficients().unwrap_or(of_709);
         let (kr, kb) = (kr as f32, kb as f32);
         let s = (1u32 << depth.saturating_sub(8)) as f32;
-        let mut rgba = Vec::with_capacity(self.samples.len() * 4);
-        for v in &self.samples {
+        self.samples.iter().map(move |v| {
             let v = v.map(f32::from);
-            let rgb = if self.family == Family::Yuv {
+            if self.family == Family::Yuv {
                 let (y, cb, cr) = if full {
                     (v[0] / max, v[1] / max - 0.5, v[2] / max - 0.5)
                 } else {
@@ -523,13 +553,8 @@ impl Sampled {
                 [r, (y - kr * r - kb * b) / (1.0 - kr - kb), b]
             } else {
                 v.map(|v| v / max)
-            };
-            let rgb = splice_render::input::to_signal(&color, rgb);
-            let rgb = lut.as_ref().map_or(rgb, |l| splice_render::colour::apply_lut(l, 1.0, rgb));
-            let [r, g, b] = rgb.map(display);
-            rgba.extend_from_slice(&[r, g, b, 255]);
-        }
-        Thumb { width: self.width, height: self.height, rgba }
+            }
+        })
     }
 }
 

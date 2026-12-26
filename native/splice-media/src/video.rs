@@ -191,6 +191,8 @@ pub struct VideoInfo {
     pub timecode: Option<Timecode>,
     /// The input colour (`splice_model::input_color`) the container's camera tags name, if any.
     pub camera: Option<&'static str>,
+    /// What a camera RAW clip's proxy was developed into ([`crate::proxy::make_of`]).
+    pub developed: Option<crate::proxy::Developed>,
     /// Software decoder threads in use (1 for hardware).
     pub threads: usize,
 }
@@ -624,6 +626,7 @@ impl VideoDecoder {
             Rational::new(props.sample_aspect_ratio.0 as i64, props.sample_aspect_ratio.1 as i64).filter(|r| r.num > 0);
         let own_size = (decoder.width(), decoder.height());
         let stands_for = input.metadata().get("comment").and_then(|c| crate::proxy::Original::of(c, own_size));
+        let developed = stands_for.and(input.metadata().get("comment")).and_then(crate::proxy::Developed::of);
         let (width, height) = stands_for.map_or(own_size, |o| o.size);
         let info = VideoInfo {
             stream_index: stream,
@@ -651,6 +654,7 @@ impl VideoDecoder {
                 &|k| input.metadata().get(k).map(str::to_owned),
                 (props.color_primaries, props.color_trc),
             ),
+            developed,
             threads: if hw.is_some() { 1 } else { threads },
         };
         let hw_status = HwStatus { active: hw.as_ref().map(|h| h.api), attempts, software_seeks: 0 };

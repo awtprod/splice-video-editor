@@ -79,7 +79,7 @@ pub(crate) fn malformed(msg: impl Into<String>) -> Error {
 }
 
 /// FNV-1a, 64-bit: stable across builds and platforms (fingerprints, settings keys).
-pub(crate) fn fnv1a(mut h: u64, bytes: &[u8]) -> u64 {
+pub fn fnv1a(mut h: u64, bytes: &[u8]) -> u64 {
     if h == 0 {
         h = 0xcbf2_9ce4_8422_2325;
     }

@@ -125,6 +125,18 @@ impl SourceMonitor {
         }
     }
 
+    /// The clip the engine draws, when it does.
+    pub fn engine_clip(&self) -> Option<Arc<splice_model::schema::Clip>> {
+        self.engine.as_ref()?.project.clips.get(0).cloned()
+    }
+
+    /// Proxies on or off, where the engine draws the source.
+    pub fn set_proxies(&mut self, view: &Arc<crate::proxies::View>, on: bool) {
+        if let Some(e) = &mut self.engine {
+            e.renderer.set_proxies(view, on);
+        }
+    }
+
     /// Draws the open source through the engine with `project` (a project of that one clip),
     /// or (`None`) through its decoder.
     pub fn use_engine(&mut self, project: Option<splice_model::ValidProject>, base: Option<PathBuf>) {
@@ -153,6 +165,15 @@ impl SourceMonitor {
     pub fn redraw_engine(&mut self) {
         if let Some(e) = &mut self.engine {
             e.renderer.redraw();
+            self.redraw = true;
+        }
+    }
+
+    /// Closes a film the engine drew the source from.
+    pub(crate) fn forget_film(&mut self, film: &std::path::Path) {
+        if let Some(e) = &mut self.engine {
+            e.renderer.forget(film);
+            self.redraw = true;
         }
     }
 

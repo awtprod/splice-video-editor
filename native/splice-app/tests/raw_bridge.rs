@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use common::gui::{harness, shoot, step_until};
 use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable as _;
 use splice_app::app::SpliceApp;
 use splice_app::commands::Command;
 use splice_app::keymap::Action;
@@ -26,7 +27,7 @@ fn main() -> std::process::ExitCode {
     }
     if args.iter().any(|a| a == "--list") {
         println!(
-            "a_clip_recovers_when_its_file_is_good: test\na_clip_inside_an_open_nest_recovers_around_it_too: test\na_clip_being_opened_goes_with_its_project: test"
+            "a_clip_recovers_when_its_file_is_good: test\na_clip_inside_an_open_nest_recovers_around_it_too: test\na_clip_being_opened_goes_with_its_project: test\na_clip_that_comes_back_gets_its_thumbnail_and_its_proxy: test"
         );
         return std::process::ExitCode::SUCCESS;
     }
@@ -45,9 +46,11 @@ fn main() -> std::process::ExitCode {
     a_clip_inside_an_open_nest_recovers_around_it_too(&dir);
     println!("a_clip_being_opened_goes_with_its_project");
     a_clip_being_opened_goes_with_its_project(&dir);
+    println!("a_clip_that_comes_back_gets_its_thumbnail_and_its_proxy");
+    a_clip_that_comes_back_gets_its_thumbnail_and_its_proxy(&dir);
     pool().end_all();
     let _ = std::fs::remove_dir_all(&dir);
-    println!("test result: ok. 3 passed");
+    println!("test result: ok. 4 passed");
     std::process::ExitCode::SUCCESS
 }
 
@@ -205,7 +208,15 @@ fn a_clip_being_opened_goes_with_its_project(dir: &Path) {
     run(&mut h, Command::Place(PlaceMode::Append));
     ClipFile { open: "hang", ..ClipFile::default() }.write(&file);
     let before = pool().started();
-    // The monitors open it, and so does reading it again.
+    // The monitors open it, and so do reading it again, its thumbnails and the RAW section.
+    run(&mut h, Command::Action(Action::SelectAll));
+    h.state_mut().show_tab(splice_app::app::Tab::Inspector);
+    (0..3).for_each(|_| h.step());
+    h.get_by_label_contains("Camera RAW  ·").click();
+    step_until(&mut h, "the section asks", |a| !a.raw.ready());
+    h.state_mut().prefs.bin_thumbnails = true;
+    h.state_mut().forget_media(&file);
+    step_until(&mut h, "its thumbnail is asked for", |a| a.strips.pending() > 0);
     h.state_mut().open_source(&id, None).unwrap();
     h.state_mut().prober.probe(file.clone(), Some(id));
     run(&mut h, Command::Seek(FrameRate::whole(24).unwrap().frames(7)));
@@ -224,4 +235,155 @@ fn a_clip_being_opened_goes_with_its_project(dir: &Path) {
     let t = Instant::now();
     step_until(&mut h, "two seconds", |_| t.elapsed() > Duration::from_secs(2));
     assert_eq!((pool().running(), pool().started()), (vec![], started));
+}
+
+/// (Windows keeps a library's file for a moment after the process that used it has ended.)
+fn moved(from: &Path, to: &Path) {
+    let t = Instant::now();
+    while let Err(e) = std::fs::rename(from, to) {
+        assert!(t.elapsed() < Duration::from_secs(20), "{e}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// What a clip gets when it is imported, one gets that could not be read then: once it can. Its proxy
+/// is what the monitor shows when the library is gone.
+fn a_clip_that_comes_back_gets_its_thumbnail_and_its_proxy(dir: &Path) {
+    use splice_app::proxies::{Do, State};
+    let Some((mut app, rs)) = common::gui::gpu_app(&dir.join("app4")) else { return };
+    app.prefs.proxies_on_import = splice_app::proxies::OnImport::AboveHd;
+    app.prefs.bin_thumbnails = true;
+    let mut h = harness(app, Some(rs), [1366.0, 768.0]);
+    let file = dir.join("C001.braw");
+    ClipFile { width: 2048, height: 1152, iso: 60000, ..ClipFile::default() }.write(&file);
+    let whole = std::fs::read(&file).unwrap();
+    std::fs::write(&file, &whole[..whole.len() / 2]).unwrap();
+    run(&mut h, Command::Import(vec![file.clone()]));
+    common::wait_probes(h.state_mut());
+    let id = common::media_id(h.state(), &file);
+    run(&mut h, Command::Place(PlaceMode::Append));
+    let t = Instant::now();
+    step_until(&mut h, "a moment", |a| t.elapsed() > Duration::from_secs(1) && a.strips.pending() == 0);
+    assert!(h.state().proxies.jobs().is_empty() && !h.state().thumbs.contains_key(&id));
+
+    std::fs::write(&file, &whole).unwrap();
+    step_until(&mut h, "its thumbnail and its proxy", |a| {
+        a.thumbs.contains_key(&id) && a.proxies.jobs().iter().any(|j| j.state == State::Done)
+    });
+    assert_eq!(h.state().proxies.jobs().len(), 1);
+    step_until(&mut h, "nothing is left to do", |a| a.strips.pending() == 0 && a.prober.pending() == 0);
+    shoot(&mut h, "raw-came-back");
+
+    // The library is taken away: with proxies off, too, there is a picture, and no words.
+    let at = FrameRate::whole(24).unwrap().frames(47);
+    run(&mut h, Command::Proxies(Do::Show(false)));
+    run(&mut h, Command::Seek(at));
+    step_until(&mut h, "the original", |a| a.program.last == splice_app::program::Drawn::Picture);
+    let library = std::env::var_os("SPLICE_BRAW_SDK").map(std::path::PathBuf::from).unwrap();
+    let folder = if library.is_file() { library.parent().unwrap().to_path_buf() } else { library };
+    let away = folder.with_file_name("away");
+    pool().end_all();
+    moved(&folder, &away);
+    h.state_mut().forget_media(&file);
+    run(&mut h, Command::Seek(FrameRate::whole(24).unwrap().frames(46)));
+    run(&mut h, Command::Seek(at));
+    step_until(&mut h, "the proxy", |a| {
+        a.program.last == splice_app::program::Drawn::Picture && a.program.renderer.notices().is_empty()
+    });
+    (0..4).for_each(|_| h.step());
+    assert!(lightest(&mut h, |a| a.program_rect.unwrap()) > 200, "frame 47 has its number in white");
+    assert_eq!(pool().running(), []);
+
+    // One imported without the library gets its thumbnail when that is there, though its file is the same
+    // (and no proxy is made and no clip is selected that would bring it along).
+    run(&mut h, Command::Select(Vec::new(), splice_app::commands::SelectMode::Replace));
+    h.state_mut().prefs.proxies_on_import = splice_app::proxies::OnImport::Never;
+    let next = dir.join("D001.braw");
+    ClipFile { width: 2048, height: 1152, ..ClipFile::default() }.write(&next);
+    run(&mut h, Command::Import(vec![next.clone()]));
+    common::wait_probes(h.state_mut());
+    let id = common::media_id(h.state(), &next);
+    let t = Instant::now();
+    step_until(&mut h, "a moment", |a| t.elapsed() > Duration::from_secs(1) && a.strips.pending() == 0);
+    assert!(!h.state().thumbs.contains_key(&id));
+    moved(&away, &folder);
+    step_until(&mut h, "its thumbnail", |a| a.thumbs.contains_key(&id));
+    assert_eq!(h.state().proxies.jobs().len(), 1);
+    // Away again and read then, and back at once: the library is as it was when the clip came back.
+    moved(&folder, &away);
+    run(&mut h, Command::Relink(id.clone(), next.clone()));
+    common::wait_probes(h.state_mut());
+    assert!(h.state().probed[&id].no_picture.is_some());
+    moved(&away, &folder);
+    step_until(&mut h, "it is read again", |a| a.probed[&id].no_picture.is_none());
+    // A project opened without the library: the pictures kept from before; without those none, until the
+    // library is there.
+    let project = dir.join("app4/saved.splice");
+    run(&mut h, Command::SaveAs(project.clone()));
+    common::settle(h.state_mut());
+    let reopened = |h: &mut Harness<'_, SpliceApp>| {
+        moved(&folder, &away);
+        run(h, Command::Open(project.clone()));
+        common::settle(h.state_mut());
+        assert!(!h.state().thumbs.contains_key(&id));
+        let t = Instant::now();
+        step_until(h, "a moment", |a| t.elapsed() > Duration::from_secs(1) && a.strips.pending() == 0);
+    };
+    reopened(&mut h);
+    assert!(h.state().thumbs.contains_key(&id), "kept");
+    moved(&away, &folder);
+    let rate = FrameRate::whole(24).unwrap();
+    run(&mut h, Command::NewProject { name: "N".into(), width: 1920, height: 1080, rate });
+    std::fs::remove_dir_all(dir.join("app4/config/raw-thumbnails")).unwrap();
+    h.state_mut().forget_media(&next);
+    reopened(&mut h);
+    assert!(!h.state().thumbs.contains_key(&id));
+    moved(&away, &folder);
+    step_until(&mut h, "its thumbnail once more", |a| a.thumbs.contains_key(&id));
+    h.state_mut().prefs.proxies_on_import = splice_app::proxies::OnImport::AboveHd;
+
+    // One the library hangs at is given up when it is cancelled, and the next is made.
+    let (hangs, last) = (dir.join("E001.braw"), dir.join("F001.braw"));
+    let slow = (5, splice_braw_standin::Fault::Hang);
+    ClipFile { faults: vec![slow], width: 2048, height: 1152, ..ClipFile::default() }.write(&hangs);
+    ClipFile { width: 2048, height: 1152, frames: 6, ..ClipFile::default() }.write(&last);
+    run(&mut h, Command::Import(vec![hangs]));
+    common::wait_probes(h.state_mut());
+    let job = |a: &SpliceApp, name: &str| a.proxies.jobs().into_iter().find(|j| j.name == name);
+    step_until(&mut h, "it hangs", |a| job(a, "E001.braw").is_some_and(|j| j.state == State::Working));
+    let (mut at, mut t) = (0, Instant::now());
+    step_until(&mut h, "it gets no further", |a| {
+        let now = job(a, "E001.braw").map_or(0, |j| j.progress.0);
+        if std::mem::replace(&mut at, now) != now {
+            t = Instant::now();
+        }
+        now > 0 && t.elapsed() > Duration::from_millis(1500)
+    });
+    let id = job(h.state(), "E001.braw").filter(|j| j.state == State::Working).expect("at work").id;
+    run(&mut h, Command::Import(vec![last]));
+    common::wait_probes(h.state_mut());
+    run(&mut h, Command::Proxies(Do::Cancel(id)));
+    let t = Instant::now();
+    // (Far less than a decoder may be silent.)
+    step_until(&mut h, "the next one's turn", |a| {
+        job(a, "F001.braw").is_some_and(|j| matches!(j.state, State::Working | State::Done))
+    });
+    assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+    step_until(&mut h, "the last one", |a| job(a, "F001.braw").is_some_and(|j| j.state == State::Done));
+
+    // Proxies are not of the open project: one goes on when that is closed while its clip is opened.
+    h.state_mut().prefs.proxies_on_import = splice_app::proxies::OnImport::Never;
+    let slow = dir.join("G001.braw");
+    ClipFile { open: "slow", width: 2048, height: 1152, frames: 6, ..ClipFile::default() }.write(&slow);
+    run(&mut h, Command::Import(vec![slow.clone()]));
+    common::wait_probes(h.state_mut());
+    step_until(&mut h, "its thumbnail", |a| a.strips.pending() == 0);
+    pool().end_all();
+    let id = common::media_id(h.state(), &slow);
+    run(&mut h, Command::Proxies(Do::Make(vec![id])));
+    step_until(&mut h, "it is being opened", |a| {
+        job(a, "G001.braw").is_some_and(|j| j.state == State::Working) && !pool().running().is_empty()
+    });
+    run(&mut h, Command::NewProject { name: "Next".into(), width: 1920, height: 1080, rate });
+    step_until(&mut h, "it is made all the same", |a| job(a, "G001.braw").is_some_and(|j| j.state == State::Done));
 }

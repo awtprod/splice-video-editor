@@ -285,7 +285,7 @@ fn settings_of_the_clip_reach_the_picture_and_misses_are_named() {
         assert!(n[0].contains("shot: Blackmagic's library can't apply ISO, gamma"), "{n:?}");
         // What a panel asks of the file.
         let p = project(json!([media("m", &a, json!({}))]), json!([]));
-        let facts = splice_engine::camera_raw::facts(&p.media[0], &a).unwrap();
+        let facts = splice_engine::camera_raw::facts(&p.media[0], &a, &Default::default()).unwrap();
         assert!(matches!(&facts.decoder, splice_engine::camera_raw::Decoder::Library(v) if !v.is_empty()), "{facts:?}");
         assert!(facts.off("iso").is_none() && facts.no_picker().is_some());
 
@@ -448,6 +448,76 @@ fn a_frame_the_camera_dropped_is_held_over_and_named() {
         let (px, notices) = r.try_draw(&flat, 5, Strictness::Monitor).unwrap();
         assert!(number(&px) == Some(0) && notices[0].contains("dropped every frame"), "{notices:?}");
         assert!(r.try_draw(&flat, 5, Strictness::Export).unwrap_err().contains("dropped every frame"));
+    });
+}
+
+/// A proxy made by the library: every frame in its place, those the camera dropped held over, the
+/// numbers read as the original's are; its process ends with it. A curve the library does not take
+/// is not taken for one either.
+#[test]
+fn a_proxy_shows_what_the_library_would() {
+    inside("a_proxy_shows_what_the_library_would", Release::Six, |d| {
+        use splice_engine::raw_proxy::{self, StandIn, StandInOf};
+        let Some(gpu) = common::gpu() else { return };
+        let turn = splice_model::camera_raw::TRANSFORM;
+        let gone = [0u64, 10, 11, 47];
+        let want = |n: u64| match n {
+            0 => 1,
+            10 | 11 => 9,
+            47 => 46,
+            n => n,
+        };
+        let film = ClipFile { iso: 25155, slow_ms: 2, shuffle: true, ..ClipFile::default() };
+        let cases = [
+            ("film", film.clone(), json!({})),
+            ("own", film.clone(), json!({"decodeUsing": "clip", "iso": 12800, "gamma": "bmd_film_gen5", turn: true})),
+            (
+                "refused",
+                ClipFile { refuses: vec!["gamma"], ..film.clone() },
+                json!({"gamma": "arri_logc3", turn: true}),
+            ),
+            ("holes", ClipFile { faults: gone.map(|n| (n, Fault::Dropped)).to_vec(), ..film }, json!({})),
+        ];
+        for (name, file, settings) in cases {
+            let f = d.join(format!("{name}.braw"));
+            file.write(&f);
+            let p = project(
+                json!([media("m", &f, json!({}))]),
+                json!([clip("shot", "m", 0.0, 2.0, 0.0, json!({"rawSettings": settings}))]),
+            );
+            let (m, c) = (p.media.first().unwrap(), p.clips.first().unwrap());
+            let s = splice_engine::camera_raw::effective(Some(c), m, splice_raw::RawFormat::Braw);
+            let out = d.join(format!("{name}.mov"));
+            pool().end_all();
+            let before = pool().started();
+            let done = raw_proxy::make(m, &f, &s, &out, 1, 2, Arc::default(), &mut |_, _| true);
+            assert_eq!(done, Ok(true), "{name}");
+            assert_eq!((pool().started() - before, pool().running()), (1, vec![]), "{name}: one process, and it ended");
+            let find = move |_: &_, _| Some(StandIn { path: out.clone(), of: StandInOf::Same });
+            let options = EngineOptions { raw_stand_ins: Some(Arc::new(find)), ..Default::default() };
+            let mut monitor = Room { gpu: &gpu, e: Engine::new(&gpu, options) };
+            let mut original = room(&gpu);
+            for n in 0..48i64 {
+                let (px, notices) = monitor.try_draw(&p, n, Strictness::Monitor).unwrap();
+                assert!(notices.is_empty(), "{name} {n}: {notices:?}");
+                let shows = if name == "holes" { want(n as u64) } else { n as u64 };
+                assert_eq!(number(&px), Some(shows), "{name}, frame {n}");
+                if n % 16 == 5 {
+                    let (px2, _) = original.try_draw(&p, n, Strictness::Export).unwrap();
+                    for y in [10, 30, 50, 70, 90, 110] {
+                        let i = ((y * W + 240) * 4) as usize;
+                        for k in i..i + 3 {
+                            assert!((px[k] - px2[k]).abs() < 0.012, "{name} {n} at {y}: {} {}", px[k], px2[k]);
+                        }
+                    }
+                }
+            }
+            assert!(
+                monitor.e.render_frame(&gpu, &p, 3, W, H, Strictness::Monitor).unwrap().2.sources[0]
+                    .1
+                    .ends_with(".mov")
+            );
+        }
     });
 }
 

@@ -120,7 +120,8 @@ pub fn run_if_mock() {
     }
     let a = &args[1..];
     let mut log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("argv.log")).unwrap();
-    writeln!(log, "{}", serde_json::to_string(a).unwrap()).unwrap();
+    // (One write: others may run at the same time.)
+    log.write_all(format!("{}\n", serde_json::to_string(a).unwrap()).as_bytes()).unwrap();
     drop(log);
     let opt = |name: &str| a.iter().position(|x| x == name).map(|i| a[i + 1].clone());
     // A helper outside the decoder's process group (Unix), with no part in its pipes.

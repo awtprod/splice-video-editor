@@ -42,6 +42,8 @@ pub enum Purpose {
     ImportFolder,
     RelinkFolder,
     Relink(MediaId),
+    /// A film to attach to a camera RAW item as its proxy.
+    AttachProxy(MediaId),
     /// A Premiere project (`.prproj`).
     OpenPremiere,
     /// A Resolve project (`.drp`) or a library's `Project.db`.
@@ -82,6 +84,7 @@ impl Purpose {
             Purpose::ImportFolder => "import-folder",
             Purpose::RelinkFolder => "relink-folder",
             Purpose::Relink(_) => "relink",
+            Purpose::AttachProxy(_) => "attach-proxy",
             Purpose::OpenPremiere => "premiere",
             Purpose::OpenResolve => "resolve",
             Purpose::Lut(_) | Purpose::InputLut(_) => "lut",
@@ -105,6 +108,7 @@ impl Purpose {
             Purpose::ImportFolder => "Import a folder",
             Purpose::RelinkFolder => "Relink offline media from a folder",
             Purpose::Relink(_) => "Relink media",
+            Purpose::AttachProxy(_) => "Attach a proxy",
             Purpose::OpenPremiere => "Open a Premiere project",
             Purpose::OpenResolve => "Open a Resolve project or library",
             Purpose::Lut(_) => "Choose a look LUT",
@@ -141,6 +145,9 @@ impl Purpose {
             }
             Purpose::OpenPremiere => "A Premiere Pro project (.prproj).",
             Purpose::ImportTimeline => "An FCPXML, FCP 7 XML, EDL or OTIO timeline.",
+            Purpose::AttachProxy(_) => {
+                "A film of the clip in the same length and rate, as cameras write beside RAW files."
+            }
             Purpose::Import => "Video, sound and still files. Ctrl+click to choose several.",
             Purpose::RawDecoder(id) if id == "braw" => {
                 "Blackmagic's library (BlackmagicRawAPI.dll, libBlackmagicRawAPI.so), or a program that speaks the Splice RAW decoder contract."
@@ -157,7 +164,7 @@ impl Purpose {
         match self {
             Purpose::Open => crate::interchange::OpenAs::of(path).is_some(),
             Purpose::SaveAs => path.extension().is_some_and(|e| e == crate::document::EXTENSION || e == "json"),
-            Purpose::Import | Purpose::Relink(_) => crate::probe::is_media_file(path),
+            Purpose::Import | Purpose::Relink(_) | Purpose::AttachProxy(_) => crate::probe::is_media_file(path),
             Purpose::ImportFolder | Purpose::RelinkFolder | Purpose::LutFolder | Purpose::ProxyFolder => false,
             Purpose::Lut(_) | Purpose::InputLut(_) => path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cube")),
             Purpose::ExportMarkers => {
@@ -983,6 +990,13 @@ impl SpliceApp {
                     return false;
                 };
                 self.pending.push(Command::Relink(id.clone(), p));
+            }
+            Purpose::AttachProxy(id) => {
+                let Some(p) = chosen.into_iter().find(|p| b.entry_kind(p) == Some(false)) else {
+                    b.error = Some("Choose the film.".into());
+                    return false;
+                };
+                self.pending.push(Command::Proxies(crate::proxies::Do::Attach(vec![(id.clone(), p)])));
             }
             Purpose::Lut(_) | Purpose::InputLut(_) => {
                 let Some(p) = chosen.into_iter().find(|p| b.entry_kind(p) == Some(false)) else {
@@ -2113,6 +2127,7 @@ impl SpliceApp {
                     Purpose::ImportFolder => "Import this folder",
                     Purpose::RelinkFolder => "Search this folder",
                     Purpose::Relink(_) => "Relink",
+                    Purpose::AttachProxy(_) => "Attach",
                     Purpose::Import => "Import",
                     Purpose::OpenPremiere | Purpose::OpenResolve => "Read",
                     Purpose::Lut(_) | Purpose::InputLut(_) => "Apply",

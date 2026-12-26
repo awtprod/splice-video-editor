@@ -15,6 +15,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -23,6 +24,10 @@ use splice_model::Time;
 
 use crate::input_colour::Reading;
 use crate::probe::Sampled;
+
+mod raw;
+
+pub use raw::RawOf;
 
 /// Jobs waiting at most; older requests are dropped.
 pub const QUEUE_LIMIT: usize = 96;
@@ -47,6 +52,8 @@ pub struct ThumbKey {
     pub reading: Reading,
     /// The clip hides a part of its picture: so few squares of it that nothing can be made out.
     pub hidden: bool,
+    /// Of a camera RAW clip.
+    pub raw: Option<Arc<RawOf>>,
 }
 
 /// The `ms` of a [`ThumbKey`] that stands for the picture a file was probed with.
@@ -66,16 +73,47 @@ enum Done {
 
 struct Queue {
     jobs: Mutex<(VecDeque<Job>, bool)>,
+    /// RAW: what is being made, while somebody wants it. (Locked under `jobs`.)
+    now: Mutex<Option<ThumbKey>>,
     ready: Condvar,
     repaint: Mutex<Option<egui::Context>>,
+    /// Its jobs wait (RAW: while something plays or is exported), and what is made is given up.
+    held: AtomicBool,
+    cancel: raw::Cancel,
+}
+
+impl Queue {
+    fn new() -> Arc<Queue> {
+        Arc::new(Queue {
+            jobs: Mutex::new((VecDeque::new(), false)),
+            now: Mutex::new(None),
+            ready: Condvar::new(),
+            repaint: Mutex::new(None),
+            held: AtomicBool::new(false),
+            cancel: Default::default(),
+        })
+    }
+
+    fn repaint(&self) {
+        if let Ok(r) = self.repaint.lock()
+            && let Some(ctx) = r.as_ref()
+        {
+            ctx.request_repaint();
+        }
+    }
 }
 
 /// The caches and their workers (see the module documentation).
 pub struct Strips {
     queue: Arc<Queue>,
+    /// Those of camera RAW clips, for a worker of their own ([`Strips::raw_with`] starts it).
+    raw: Option<Arc<Queue>>,
+    tx: Sender<Done>,
     rx: Receiver<Done>,
-    /// Asked for and not back yet.
-    pending: HashSet<ThumbKey>,
+    /// Asked for and not back yet, and in which frame last.
+    pending: HashMap<ThumbKey, u64>,
+    /// Frames drawn.
+    frame: u64,
     pending_waves: HashSet<PathBuf>,
     thumbs: HashMap<ThumbKey, (Option<egui::TextureHandle>, u64)>,
     waves: HashMap<PathBuf, (Option<Peaks>, u64)>,
@@ -94,22 +132,21 @@ impl Default for Strips {
 
 impl Drop for Strips {
     fn drop(&mut self) {
-        if let Ok(mut q) = self.queue.jobs.lock() {
-            q.0.clear();
-            q.1 = true;
+        for queue in std::iter::once(&self.queue).chain(&self.raw) {
+            if let Ok(mut q) = queue.jobs.lock() {
+                q.0.clear();
+                q.1 = true;
+            }
+            queue.cancel.store(true, Ordering::Release);
+            queue.ready.notify_all();
         }
-        self.queue.ready.notify_all();
     }
 }
 
 impl Strips {
     /// Caches with `workers` decoding threads.
     pub fn new(workers: usize) -> Strips {
-        let queue = Arc::new(Queue {
-            jobs: Mutex::new((VecDeque::new(), false)),
-            ready: Condvar::new(),
-            repaint: Mutex::new(None),
-        });
+        let queue = Queue::new();
         let (tx, rx) = channel();
         for i in 0..workers.max(1) {
             let (q, tx) = (queue.clone(), tx.clone());
@@ -117,8 +154,11 @@ impl Strips {
         }
         Strips {
             queue,
+            raw: None,
+            tx,
             rx,
-            pending: HashSet::new(),
+            pending: HashMap::new(),
+            frame: 0,
             pending_waves: HashSet::new(),
             thumbs: HashMap::new(),
             waves: HashMap::new(),
@@ -126,6 +166,31 @@ impl Strips {
             tick: 0,
             results: 0,
         }
+    }
+
+    /// Makes thumbnails of camera RAW clips too, kept in `dir`; `view` knows their files.
+    pub fn raw_with(&mut self, view: Arc<crate::proxies::View>, dir: PathBuf) {
+        let queue = Queue::new();
+        let (q, tx) = (queue.clone(), self.tx.clone());
+        let started =
+            std::thread::Builder::new().name("splice-raw-strips".into()).spawn(move || raw::work(&q, &tx, &view, dir));
+        self.raw = started.ok().map(|_| queue);
+    }
+
+    /// Those of RAW clips wait while `held` (something plays or is exported).
+    pub fn hold(&self, held: bool) {
+        let Some(q) = &self.raw else { return };
+        if q.held.swap(held, Ordering::AcqRel) != held {
+            q.cancel.store(held, Ordering::Release);
+            // (Under the lock: the worker looks at `held` and then waits.)
+            drop(q.jobs.lock());
+            q.ready.notify_all();
+        }
+    }
+
+    /// Asks again for the RAW pictures there were none of: a proxy or a decoder is here now.
+    pub fn raw_again(&mut self) {
+        self.thumbs.retain(|k, (t, _)| k.raw.is_none() || t.is_some());
     }
 
     /// Jobs waiting or running.
@@ -141,13 +206,19 @@ impl Strips {
     /// Queues a job, newest first. Jobs pushed off the end of a full queue are forgotten
     /// (their keys can be asked for again the next time they are drawn).
     fn push(&mut self, job: Job) {
+        let raw = matches!(&job, Job::Thumb(k) if k.raw.is_some());
+        let Some(queue) = (if raw { self.raw.as_ref() } else { Some(&self.queue) }) else { return };
         let dropped: Vec<Job> = {
-            let Ok(mut q) = self.queue.jobs.lock() else { return };
+            let Ok(mut q) = queue.jobs.lock() else { return };
             q.0.push_front(job);
             let keep = q.0.len().min(QUEUE_LIMIT);
             q.0.drain(keep..).collect()
         };
-        self.queue.ready.notify_one();
+        queue.ready.notify_one();
+        if raw {
+            // (The next frame gives up what this one no longer asks for.)
+            queue.repaint();
+        }
         for j in dropped {
             match j {
                 Job::Thumb(k) | Job::Probed(k, _) => {
@@ -163,11 +234,14 @@ impl Strips {
     /// Takes in finished work (call once per frame, before drawing); true when something new
     /// arrived.
     pub fn take(&mut self, ctx: &egui::Context) -> bool {
-        if let Ok(mut r) = self.queue.repaint.lock()
-            && r.is_none()
-        {
-            *r = Some(ctx.clone());
+        for q in std::iter::once(&self.queue).chain(&self.raw) {
+            if let Ok(mut r) = q.repaint.lock()
+                && r.is_none()
+            {
+                *r = Some(ctx.clone());
+            }
         }
+        self.give_up();
         let mut any = false;
         while let Ok(done) = self.rx.try_recv() {
             any = true;
@@ -200,6 +274,33 @@ impl Strips {
         any
     }
 
+    /// Gives up the RAW pictures the last frame did not draw: of settings changed since, or scrolled
+    /// past. Each may be a run of a maker's program.
+    fn give_up(&mut self) {
+        self.frame += 1;
+        self.give_up_asked_before(self.frame - 1);
+    }
+
+    /// The project was closed: no RAW picture of it is made any more.
+    pub fn closed(&mut self) {
+        self.give_up_asked_before(u64::MAX);
+    }
+
+    fn give_up_asked_before(&mut self, frame: u64) {
+        let Some(q) = &self.raw else { return };
+        let gone = |k: &ThumbKey, asked: u64| k.raw.is_some() && asked < frame;
+        if !self.pending.iter().any(|(k, f)| gone(k, *f)) {
+            return;
+        }
+        let (Ok(mut jobs), Ok(mut now)) = (q.jobs.lock(), q.now.lock()) else { return };
+        self.pending.retain(|k, f| !gone(k, *f));
+        jobs.0.retain(|j| !matches!(j, Job::Thumb(k) if !self.pending.contains_key(k)));
+        if now.as_ref().is_some_and(|k| !self.pending.contains_key(k)) {
+            *now = None;
+            q.cancel.store(true, Ordering::Release);
+        }
+    }
+
     fn evict(&mut self) {
         while self.thumbs.len() > THUMB_LIMIT {
             let Some(oldest) = self.thumbs.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| k.clone()) else { break };
@@ -224,12 +325,12 @@ impl Strips {
             }
             None => at_ms,
         };
-        ThumbKey { path: path.to_path_buf(), ms, reading: reading.clone(), hidden }
+        ThumbKey { path: path.to_path_buf(), ms, reading: reading.clone(), hidden, raw: None }
     }
 
     /// Every thumbnail asked for (made or waiting), for tests.
     pub fn keys(&self) -> Vec<ThumbKey> {
-        self.thumbs.keys().chain(self.pending.iter()).cloned().collect()
+        self.thumbs.keys().chain(self.pending.keys()).cloned().collect()
     }
 
     /// The thumbnail of `path` at source time `at` (on a grid of `step`, see
@@ -243,13 +344,38 @@ impl Strips {
         step: Option<Time>,
         hidden: bool,
     ) -> Option<egui::TextureHandle> {
-        let key = Strips::key(path, reading, at, step, hidden);
+        self.made(Strips::key(path, reading, at, step, hidden))
+    }
+
+    /// [`Strips::thumb`] of a camera RAW clip, whose pictures take longer: the grid is of whole
+    /// steps that are twice one another, so that zooming asks for few new ones.
+    pub fn raw_thumb(
+        &mut self,
+        of: &Arc<RawOf>,
+        path: &Path,
+        reading: &Reading,
+        at: Time,
+        step: Option<Time>,
+        hidden: bool,
+    ) -> Option<egui::TextureHandle> {
+        self.raw.as_ref()?;
+        let step = step.map(|s| {
+            let mut whole = 250;
+            while whole < 1 << 24 && f64::from(whole) < s.as_secs_f64() * 1000.0 {
+                whole *= 2;
+            }
+            Time::from_ratio_round(whole.into(), 1000).unwrap_or(s)
+        });
+        self.made(ThumbKey { raw: Some(of.clone()), ..Strips::key(path, reading, at, step, hidden) })
+    }
+
+    fn made(&mut self, key: ThumbKey) -> Option<egui::TextureHandle> {
         self.tick += 1;
         if let Some((tex, used)) = self.thumbs.get_mut(&key) {
             *used = self.tick;
             return tex.clone();
         }
-        if self.pending.insert(key.clone()) {
+        if self.pending.insert(key.clone(), self.frame).is_none() {
             self.push(Job::Thumb(key));
         }
         None
@@ -258,13 +384,13 @@ impl Strips {
     /// The picture `path` was probed with (the bins' thumbnail) as `reading` shows it; made off
     /// the interface thread like the others (`None` until it is).
     pub fn probed(&mut self, path: &Path, reading: &Reading, picture: &Arc<Sampled>) -> Option<egui::TextureHandle> {
-        let key = ThumbKey { path: path.to_path_buf(), ms: PROBED, reading: reading.clone(), hidden: false };
+        let key = ThumbKey { path: path.to_path_buf(), ms: PROBED, reading: reading.clone(), hidden: false, raw: None };
         self.tick += 1;
         if let Some((tex, used)) = self.thumbs.get_mut(&key) {
             *used = self.tick;
             return tex.clone();
         }
-        if self.pending.insert(key.clone()) {
+        if self.pending.insert(key.clone(), self.frame).is_none() {
             self.push(Job::Probed(key, picture.clone()));
         }
         None
@@ -331,11 +457,7 @@ fn work(q: Arc<Queue>, tx: Sender<Done>) {
         if tx.send(done).is_err() {
             return;
         }
-        if let Ok(r) = q.repaint.lock()
-            && let Some(ctx) = r.as_ref()
-        {
-            ctx.request_repaint();
-        }
+        q.repaint();
     }
 }
 
@@ -437,6 +559,27 @@ pub fn waveform(path: &Path) -> Option<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A closed project's RAW pictures are not made any more, neither the one at work nor those waiting.
+    #[test]
+    fn nothing_is_made_for_a_closed_project() {
+        let (mut s, q) = (Strips::new(0), Queue::new());
+        let m = serde_json::json!({"id": "r", "name": "r", "src": "/gone/r.dng", "type": "video", "duration": "1", "raw": true});
+        let m: Arc<splice_model::schema::Media> = Arc::new(serde_json::from_value(m).unwrap());
+        let key = |at: i64| {
+            let raw = Some(Arc::new(RawOf::new(None, m.clone(), None, true, Some(1))));
+            ThumbKey { path: "/gone/r.dng".into(), ms: at, reading: Reading::default(), hidden: false, raw }
+        };
+        let (now, waits) = (key(1), key(2));
+        q.jobs.lock().unwrap().0.push_back(Job::Thumb(waits.clone()));
+        *q.now.lock().unwrap() = Some(now.clone());
+        s.pending.extend([(now, 1), (waits, 1)]);
+        s.raw = Some(q.clone());
+        s.closed();
+        assert!(q.jobs.lock().unwrap().0.is_empty() && q.now.lock().unwrap().is_none());
+        assert_eq!(s.pending(), 0);
+        s.raw = None;
+    }
 
     #[test]
     fn a_hiding_clips_thumbnail_is_covered_as_it_is_made() {

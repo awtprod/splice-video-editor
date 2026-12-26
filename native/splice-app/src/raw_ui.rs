@@ -187,6 +187,24 @@ fn label_of(list: Choices, id: &str) -> &'static str {
     found.map_or("Another", |(_, l)| *l)
 }
 
+/// What a clip's settings change of what the file recorded, in a few words.
+pub(crate) fn look_words(own: Option<&splice_model::schema::RawSettings>, m: &Media) -> String {
+    use splice_engine::camera_raw::settings_of;
+    let (is, was) = (settings_of(own, m), settings_of(None, m));
+    let space = (is.color_space != was.color_space).then(|| label_of(&[], &is.color_space).to_owned());
+    let all = [
+        (is.iso != was.iso).then(|| format!("ISO {:.0}", is.iso)),
+        (is.exposure != was.exposure).then(|| format!("{:+.1} EV", is.exposure)),
+        (is.kelvin != was.kelvin).then(|| format!("{:.0} K", is.kelvin)),
+        (is.tint != was.tint).then(|| format!("tint {:+.0}", is.tint)),
+        space,
+        (is.gamma != was.gamma).then(|| label_of(&[], &is.gamma).to_owned()),
+        (is.highlight_recovery != was.highlight_recovery).then(|| "highlights".to_owned()),
+    ];
+    let all: Vec<String> = all.into_iter().flatten().collect();
+    if all.is_empty() { "the camera's own look".into() } else { all.join(", ") }
+}
+
 /// The settings' keys and their names in a sentence.
 const NAMES: [(&str, &str); 8] = [
     ("iso", "ISO"),
@@ -556,6 +574,7 @@ impl SpliceApp {
                 // Its decoder is here now, or it is another file: the monitor opens it again.
                 self.program.renderer.forget(&path);
                 self.program.renderer.redraw();
+                self.strips.raw_again();
                 self.program_force = true;
             }
         }
@@ -603,12 +622,14 @@ impl SpliceApp {
         }
         let (to, from) = channel();
         let ctx = ctx.clone();
+        let over = splice_raw::bridge::pool().until_ended();
         let spawned = std::thread::Builder::new().name("splice-raw-facts".into()).spawn(move || {
             for (m, path, was) in ask {
                 let now = stamp(&path);
                 let same = was.is_some() && now == was;
-                let looked = (!same).then(|| (engine::facts(&m, &path), now));
-                if to.send((path, looked)).is_err() {
+                let looked = (!same).then(|| (engine::facts(&m, &path, &over), now));
+                // (The project was closed: what is not known of its files is not asked any more.)
+                if over.load(std::sync::atomic::Ordering::Relaxed) || to.send((path, looked)).is_err() {
                     return;
                 }
                 ctx.request_repaint();
@@ -800,20 +821,11 @@ impl SpliceApp {
             warn(ui, format!("{n} frame numbers missing: later frames play early."));
         }
         match &file {
-            Some(f) if f.proxy => warn(
-                ui,
-                "The original is not here: you see the proxy the project came with, in the look it was made with. \
-                 What is set here is kept for the original."
-                    .into(),
-            ),
-            None => quiet(ui, "The original is not here. What is set here is kept for it.".into()),
-            Some(f) if f.made.is_some() && self.prefs.use_proxies => quiet(
-                ui,
-                "The monitor shows this clip's proxy, in the look it was made with. The original with these \
-                 settings is in every export, and here while proxies are off."
-                    .into(),
-            ),
-            _ => {}
+            None => {
+                quiet(ui, "The original is not here. What is set here is kept for it.".into());
+                self.raw_rests_section(ui, m);
+            }
+            Some(f) => self.raw_proxy_words(ui, clip, m, f),
         }
         let others = self.selection.iter().filter(|i| p.clip(i).is_some_and(|c| c.kind == clip.kind)).count();
         if ids.len() > 1 {

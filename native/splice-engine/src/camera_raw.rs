@@ -3,6 +3,7 @@
 //! white balance picked from the sensor's own values.
 
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 use splice_media::camera::{CameraCurve, Levels};
 use splice_media::{ColorInfo, ColorOverride, Primaries, Transfer};
@@ -43,24 +44,24 @@ pub struct Facts {
 }
 
 /// Reads what is to know of the file `path`, which `m` plays (`None`: not camera RAW). It may start a
-/// decoder: not for an interface's thread.
-pub fn facts(m: &Media, path: &Path) -> Option<Facts> {
+/// decoder: not for an interface's thread. Given up with `cancel` (what it says then is not to be kept).
+pub fn facts(m: &Media, path: &Path, cancel: &AtomicBool) -> Option<Facts> {
     let format = crate::raw::RawState::new(0).format(m, path)?;
-    let decoder = match open_source(m, path, format, None, None) {
+    let decoder = match open_source(m, path, format, None, Some(cancel)) {
         Err(e) => Decoder::Failing(e.to_string()),
         Ok(s) => match s.kind {
             Kind::Dng { .. } => Decoder::Splice,
             Kind::Bayer => Decoder::ProresRaw,
             Kind::Vendor { exe, .. } => Decoder::Program(Tool::of(&exe)),
             Kind::Bridge(c) => {
-                let info = splice_raw::bridge::pool().info(&c, &Default::default());
+                let info = splice_raw::bridge::pool().info(&c, cancel);
                 Decoder::Library(info.map(|(_, l)| l.version).unwrap_or_default())
             }
             Kind::Missing(why) => Decoder::Missing(why),
             Kind::Unreadable(why) => Decoder::Failing(why),
         },
     };
-    let p = splice_raw::probe::probe(path, Some(format)).unwrap_or_default();
+    let p = splice_raw::probe::probe_until(path, Some(format), cancel).unwrap_or_default();
     let missing_frames = p.raw_metadata.get("missingFrames").and_then(|v| v.as_u64()).unwrap_or(0);
     Some(Facts { format, decoder, camera: p.camera, missing_frames, estimated: p.raw_estimated })
 }
@@ -135,6 +136,15 @@ const PAIRS: [(&str, &str); 56] = {
     }
     all
 };
+
+/// What RAW settings of an item's clip come to, as they are developed.
+pub fn settings_of(own: Option<&splice_model::schema::RawSettings>, m: &Media) -> RawSettings {
+    let format = format_of(m);
+    let of = |own| crate::raw::settings_from(own, m, format);
+    of(own)
+        .or_else(|_| of(None))
+        .unwrap_or_else(|_| RawSettings::normalize(None, format, None).expect("a format's own settings are in range"))
+}
 
 /// The clip's settings over what its file recorded, as they are developed. Settings no decoder could
 /// read are the file's.

@@ -765,6 +765,19 @@ impl Pool {
         lock(&self.inner).over.clone()
     }
 
+    /// Ends the process of a clip nobody else is using now: who reads many clips one after another
+    /// (thumbnails, proxies) leaves none behind.
+    pub fn end(&self, clip: &Clip) {
+        let gone = {
+            let mut inner = lock(&self.inner);
+            let unused = inner.sessions.get(clip).is_some_and(|s| lock(&s.state).users == 0);
+            unused.then(|| inner.sessions.remove(clip)).flatten()
+        };
+        if let Some(s) = gone {
+            s.end(End::Unused);
+        }
+    }
+
     /// What a clip says about itself, and the library that read it. For the project that is open,
     /// `cancel` is [`Pool::until_ended`]; an export's goes on when that is closed.
     pub fn info(&self, clip: &Clip, cancel: &AtomicBool) -> Result<(ClipInfo, LibraryInfo)> {

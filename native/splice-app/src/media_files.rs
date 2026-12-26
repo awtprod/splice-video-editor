@@ -29,18 +29,63 @@ pub const RECHECK: Duration = Duration::from_secs(3);
 pub struct Names {
     names: [Option<String>; 3],
     base: Option<PathBuf>,
+    /// Camera RAW: its proxies are found by their look ([`crate::raw_proxies`]).
+    #[serde(default)]
+    raw: bool,
+    /// The proxy attached to it.
+    #[serde(default)]
+    attached: Option<crate::raw_attached::Attachment>,
 }
 
 impl Names {
     pub fn of(m: &splice_model::schema::Media, base: Option<&Path>) -> Names {
         let original = crate::document::original_name(m).map(str::to_owned);
-        Names { names: [original, m.path.clone(), Some(m.src.clone())], base: base.map(Path::to_path_buf) }
+        Names {
+            names: [original, m.path.clone(), Some(m.src.clone())],
+            base: base.map(Path::to_path_buf),
+            raw: crate::raw_proxies::is_raw(m),
+            attached: crate::raw_attached::Attachment::of(m),
+        }
+    }
+
+    /// The same whatever is attached to the item: what its file is told by.
+    pub fn of_file(m: &splice_model::schema::Media, base: Option<&Path>) -> Names {
+        Names { attached: None, ..Names::of(m, base) }
+    }
+
+    /// With this one attached.
+    pub(crate) fn with_attached(&self, a: crate::raw_attached::Attachment) -> Names {
+        Names { attached: Some(a), ..self.clone() }
+    }
+
+    pub(crate) fn raw(&self) -> bool {
+        self.raw
+    }
+
+    pub(crate) fn attached(&self) -> Option<&crate::raw_attached::Attachment> {
+        self.attached.as_ref()
+    }
+
+    pub(crate) fn base(&self) -> Option<&Path> {
+        self.base.as_deref()
+    }
+
+    /// The names the original goes by.
+    pub(crate) fn originals(&self) -> impl Iterator<Item = &str> {
+        let [original, path, src] = &self.names;
+        original.as_deref().or(src.as_deref()).into_iter().chain(path.as_deref())
+    }
+
+    /// The file, without a look for proxies.
+    pub(crate) fn file(&self) -> Option<MediaFile> {
+        let [original, path, src] = &self.names;
+        let src = src.as_deref().unwrap_or("");
+        crate::document::resolve_names(original.as_deref(), path.as_deref(), src, self.base())
     }
 
     /// The file now, and its proxy (looks at the disk).
     pub fn resolve(&self, proxies: &View) -> Option<MediaFile> {
-        let [original, path, src] = &self.names;
-        proxies.find_names(original.as_deref(), path.as_deref(), src.as_deref().unwrap_or(""), self.base.as_deref())
+        proxies.find_names(self)
     }
 }
 
@@ -197,7 +242,12 @@ fn work(sh: &Shared, rx: &Receiver<()>) {
                     return;
                 }
             }
-            let file = key.resolve(&sh.proxies);
+            let mut file = key.resolve(&sh.proxies);
+            if let Some(f) = file.as_mut().filter(|f| !f.proxy)
+                && let Some(raw) = &mut f.raw
+            {
+                raw.version = sh.proxies.raw_version(&splice_model::paths::plain(&f.path));
+            }
             checked.insert(key.clone(), Instant::now());
             let before = sh.found.lock().map(|mut f| f.insert(key, file.clone())).unwrap_or(None);
             if before.as_ref() != Some(&file) {

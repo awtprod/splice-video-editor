@@ -588,7 +588,17 @@ impl SpliceApp {
                     lp.rect_stroke(body, 2.0, Stroke::new(1.0, Color32::from_black_alpha(90)), StrokeKind::Inside);
                 }
                 if body.width() > 24.0 {
-                    let source = clip_source(&project, c, &self.timeline.paths);
+                    let mut source = clip_source(&project, c, &self.timeline.paths);
+                    // (A camera RAW clip's pictures are developed with its settings, or its proxy's.)
+                    let item = crate::raw_ui::original(&project, c).and_then(|m| project.media_by_id(&m.id));
+                    let raw = item.and_then(|m| self.raw_thumb_of(Some(c), m));
+                    if let Some((path, _)) = &raw {
+                        source = Some((path.clone(), splice_model::edit::resolve(&project, c).in_shift));
+                    } else if item.is_some() && c.kind == ClipKind::Video {
+                        // (Its file is being looked for. The workers for films would read a camera's
+                        // picture as an ordinary one, and keep it open.)
+                        source = None;
+                    }
                     if c.kind == ClipKind::Video
                         && body.height() >= 24.0
                         && let Some((path, shift)) = &source
@@ -596,7 +606,8 @@ impl SpliceApp {
                         let reading = crate::input_colour::Reading::of_clip(&project, c);
                         let covered = self.hidden.of(&project).contains(&c.id);
                         let strips = &mut self.strips;
-                        draw_filmstrip(&lp, body, c, path, &reading, covered, *shift, &self.timeline, strips, o.x);
+                        let raw = raw.as_ref().map(|(_, of)| of);
+                        draw_filmstrip(&lp, body, c, path, raw, &reading, covered, *shift, &self.timeline, strips, o.x);
                     }
                     if c.kind == ClipKind::Audio {
                         let probed = c.media_id.as_ref().and_then(|m| self.probed.get(m)).and_then(|i| i.peaks.clone());
@@ -684,7 +695,7 @@ impl SpliceApp {
                         text.push_str("OFFLINE ");
                     }
                     if (c.kind == ClipKind::Video || offline)
-                        && media.is_some_and(|m| self.plays_proxy(m, offline, &mut proxies))
+                        && media.is_some_and(|m| self.plays_proxy(c, m, offline, &mut proxies))
                     {
                         text.push_str("PROXY ");
                     }
@@ -1441,6 +1452,7 @@ fn draw_filmstrip(
     body: Rect,
     c: &splice_model::schema::Clip,
     path: &std::path::Path,
+    raw: Option<&std::sync::Arc<crate::strips::RawOf>>,
     reading: &crate::input_colour::Reading,
     covered: bool,
     shift: Time,
@@ -1475,7 +1487,12 @@ fn draw_filmstrip(
         // The clip's first tile is its In point exactly; the rest sit on a grid that scrolling
         // and zooming reuse.
         let grid = (!first_tile).then_some(step);
-        if let Some(tex) = strips.thumb(path, reading, src.max(Time::ZERO), grid, covered) {
+        let at = src.max(Time::ZERO);
+        let tex = match raw {
+            Some(of) => strips.raw_thumb(of, path, reading, at, grid, covered),
+            None => strips.thumb(path, reading, at, grid, covered),
+        };
+        if let Some(tex) = tex {
             let [tw, th] = tex.size();
             let w = (h * tw as f32 / th.max(1) as f32).min(slot - 1.0);
             let img = Rect::from_min_size(r.min, vec2(w, h));

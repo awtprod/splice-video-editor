@@ -15,6 +15,10 @@ use crate::schema::{Clip, ClipKind, Media, RawSettings};
 /// what it did before there was a choice (Blackmagic's Film Gen 5 only).
 pub const TRANSFORM: &str = "spliceTransform";
 
+/// Where an item keeps the proxy attached to it. It names two files: `of`, the item's original when it
+/// was attached, and `path`, the film.
+pub const ATTACHED: &str = "spliceAttachedProxy";
+
 /// ISO's range (`raw-inspector.js`), and what a file that records none has.
 pub const ISO: (f64, f64, f64) = (50.0, 102_400.0, 800.0);
 /// Exposure's.

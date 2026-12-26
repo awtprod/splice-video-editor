@@ -539,6 +539,12 @@ export with the reference's message (an attached proxy plays instead when the me
 one) and slates the monitor with a warning. A changed setting, a repaired frame or a filled gap
 changes the cache key, so nothing stale is shown.
 
+**Proxies of RAW** (`raw_proxy`): `make` develops a clip at half or quarter size through the paths above and hands the pictures to
+`splice_media::proxy::make_of` (ProRes 422 Proxy, 10 bits, video range, as ProRes has no codes below 4 and black would come back as 1 of 255; the numbers the decoder gave, not turned; the file's comment says
+colour space, curve and look). `EngineOptions::raw_stand_ins` names the file a monitor may show for a clip's look, and says whether it is
+the clip's own, an attached one or one in another look. A proxy goes through `reading` as the original does, once. `Reader` gives
+the pictures of a clip one by one, for thumbnails too.
+
 **How a developed picture is read** (`camera_raw::reading`, one rule for every path): `spliceTransform`
 of the clip's `rawSettings`, else of its file's `rawDefaults`, says whether the picture is turned from the
 colour space and curve it was developed into into the sequence's colours, as an input colour is. Where

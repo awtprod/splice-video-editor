@@ -127,12 +127,28 @@ impl Revised<'_> {
     }
 }
 
-/// An item with its files by other names.
-fn renamed(m: &Media, name: &dyn Fn(&str) -> Option<String>) -> Option<Media> {
+/// An item (its nested sequence aside) with its files by other names (`None` from `name`: as it is),
+/// also where its attached proxy names them. `None` when no name is another.
+pub fn renamed(m: &Media, name: &dyn Fn(&str) -> Option<String>) -> Option<Media> {
     let (src, path, original) =
         (name(&m.src), m.path.as_deref().and_then(name), m.original_src.as_deref().and_then(name));
-    (src.is_some() || path.is_some() || original.is_some()).then(|| {
+    let attached = m.extra.get(crate::camera_raw::ATTACHED).and_then(|a| {
+        let mut a = a.clone();
+        let mut any = false;
+        for field in ["of", "path"] {
+            let v = a.get_mut(field);
+            if let (Some(v), Some(new)) = (v.as_deref().and_then(|v| name(v.as_str()?)), v) {
+                *new = v.into();
+                any = true;
+            }
+        }
+        any.then_some(a)
+    });
+    (src.is_some() || path.is_some() || original.is_some() || attached.is_some()).then(|| {
         let mut r = m.clone();
+        if let Some(a) = attached {
+            r.extra.insert(crate::camera_raw::ATTACHED.into(), a);
+        }
         r.src = src.unwrap_or(r.src);
         r.path = path.or(r.path);
         r.original_src = original.or(r.original_src);

@@ -19,6 +19,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
@@ -26,24 +27,27 @@ use egui::{RichText, Ui};
 use serde::{Deserialize, Serialize};
 use splice_media::proxy;
 use splice_model::MediaId;
-use splice_model::schema::{ClipKind, Media, MediaKind, Project};
+use splice_model::schema::{Clip, ClipKind, Media, MediaKind, Project};
 
 use crate::app::SpliceApp;
 use crate::commands::Command;
 use crate::document::MediaFile;
 use crate::engine::SharedBase;
 use crate::media_files::Names;
+use crate::raw_proxies::{RawJob, is_raw, looks_used};
 use crate::theme;
 
 /// Where proxies are.
 #[derive(Debug, Default)]
 pub struct View {
     folder: RwLock<PathBuf>,
+    pub(crate) raw: Arc<Mutex<crate::raw_proxies::Found>>,
+    pub(crate) attached: Arc<Mutex<crate::raw_attached::Known>>,
 }
 
 impl View {
     pub fn new(folder: PathBuf) -> View {
-        View { folder: RwLock::new(folder) }
+        View { folder: RwLock::new(folder), ..Default::default() }
     }
 
     pub fn folder(&self) -> PathBuf {
@@ -58,18 +62,15 @@ impl View {
 
     /// A media item's file and its proxy (looks at the disk).
     pub fn find(&self, m: &Media, base: Option<&Path>) -> Option<MediaFile> {
-        self.find_names(crate::document::original_name(m), m.path.as_deref(), &m.src, base)
+        self.find_names(&Names::of(m, base))
     }
 
-    /// [`View::find`] from the item's names, as [`crate::document::resolve_names`] takes them.
-    pub fn find_names(
-        &self,
-        original: Option<&str>,
-        path: Option<&str>,
-        src: &str,
-        base: Option<&Path>,
-    ) -> Option<MediaFile> {
-        let found = crate::document::resolve_names(original, path, src, base);
+    /// [`View::find`] from the item's names.
+    pub fn find_names(&self, names: &Names) -> Option<MediaFile> {
+        let found = names.file();
+        if names.raw() {
+            return crate::raw_proxies::find(self, names, found);
+        }
         let folder = self.folder();
         if folder.as_os_str().is_empty() {
             return found;
@@ -77,17 +78,17 @@ impl View {
         match found {
             Some(f) if !f.proxy => Some(MediaFile { made: of(&folder, &f.path), ..f }),
             // The original is missing: the last proxy made of it, else the project's own.
-            other => [original.or(Some(src)), path]
-                .into_iter()
-                .flatten()
-                .filter_map(|n| crate::document::named_path(n, base))
+            other => names
+                .originals()
+                .filter_map(|n| crate::document::named_path(n, names.base()))
                 .find_map(|p| last_of(&folder, &p))
-                .map(|p| MediaFile { path: p.clone(), proxy: true, made: Some(p) })
+                .map(|p| MediaFile { path: p.clone(), proxy: true, made: Some(p), raw: None })
                 .or(other),
         }
     }
 
-    /// What a monitor reads: proxies while `on` says so, and for missing originals.
+    /// What a monitor reads: proxies while `on` says so, and for missing originals. (Camera RAW: the
+    /// original, or what the project came with; the engine asks for a clip's proxy itself.)
     pub fn resolver(
         self: &Arc<View>,
         base: SharedBase,
@@ -96,14 +97,17 @@ impl View {
         let view = self.clone();
         Arc::new(move |m: &Media| {
             let base = base.read().ok().and_then(|b| b.clone());
-            view.find(m, base.as_deref()).map(|f| f.seen(on()).to_path_buf())
+            view.find(m, base.as_deref()).filter(MediaFile::own).map(|f| f.seen(on()).to_path_buf())
         })
     }
 
     /// What the sound of a monitor reads: originals, and proxies of the missing ones.
     pub fn sound(self: &Arc<View>, base: SharedBase) -> Arc<dyn splice_audio::source::SourceProvider> {
-        let resolve = self.resolver(base, || false);
-        Arc::new(splice_audio::source::MediaProvider::new(move |m| resolve(m)))
+        let view = self.clone();
+        Arc::new(splice_audio::source::MediaProvider::new(move |m: &Media| {
+            let base = base.read().ok().and_then(|b| b.clone());
+            view.find(m, base.as_deref()).map(|f| f.path)
+        }))
     }
 }
 
@@ -193,6 +197,9 @@ pub struct Job {
     pub name: String,
     media: Names,
     halvings: u8,
+    /// Of a camera RAW clip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    raw: Option<Box<RawJob>>,
     #[serde(skip)]
     pub state: State,
     /// Pictures made, of how many.
@@ -201,6 +208,25 @@ pub struct Job {
 }
 
 impl Job {
+    pub(crate) fn new(m: &Media, base: Option<&Path>, halvings: u8, raw: Option<RawJob>) -> Job {
+        let raw = raw.map(Box::new);
+        Job {
+            id: 0,
+            name: m.name.clone(),
+            media: Names::of_file(m, base),
+            halvings,
+            raw,
+            state: State::Waiting,
+            progress: (0, 0),
+        }
+    }
+
+    /// Of the same file, in the same look.
+    fn same(&self, o: &Job) -> bool {
+        let look = |j: &Job| j.raw.as_ref().map(|r| r.look);
+        look(self) == look(o) && self.media == o.media
+    }
+
     fn unfinished(&self) -> bool {
         matches!(self.state, State::Waiting | State::Working)
     }
@@ -240,6 +266,8 @@ struct Inner {
     /// Counts proxies made and deleted.
     changes: u64,
     usage: Option<(usize, u64)>,
+    /// Ends what the RAW decoder of the one being made is at.
+    cancel: Arc<AtomicBool>,
 }
 
 /// This copy of Splice makes proxies now, and has the list of what is left to do. The file is
@@ -423,17 +451,20 @@ impl Shared {
         let original = job.media.resolve(&View::default()).filter(|f| !f.proxy).ok_or("The original is missing.")?;
         let original = splice_model::paths::plain(&original.path);
         let folder = self.view.folder();
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 4).clamp(1, 4);
+        let mut told = Instant::now();
+        if let Some(raw) = &job.raw {
+            let cancel = self.lock().cancel.clone();
+            let made = raw.make(&original, &folder, job.halvings, threads, cancel, &mut |dest, done, all| {
+                self.step(job.id, dest, (done, all), &mut told)
+            });
+            self.view.look_again();
+            return made;
+        }
         let name = proxy::name(&original, job.halvings).ok_or("The original cannot be read.")?;
         let dest = folder.join(name);
         if !dest.is_file() {
-            let mut new = std::fs::DirBuilder::new();
-            #[cfg(unix)]
-            std::os::unix::fs::DirBuilderExt::mode(&mut new, 0o700);
-            new.recursive(true)
-                .create(&folder)
-                .map_err(|e| format!("The proxy folder cannot be used ({}: {e}).", folder.display()))?;
-            let threads = std::thread::available_parallelism().map_or(1, |n| n.get() / 4).clamp(1, 4);
-            let mut told = Instant::now();
+            make_folder(&folder)?;
             let made = proxy::make(&original, &dest, job.halvings, threads, &mut |done, all| {
                 self.step(job.id, &dest, (done, all), &mut told)
             });
@@ -491,7 +522,9 @@ impl Shared {
                     let held = !mine || g.paused || g.held;
                     if let Some(j) = g.jobs.iter_mut().find(|j| !held && j.state == State::Waiting) {
                         j.state = State::Working;
-                        break Some(j.clone());
+                        let j = j.clone();
+                        g.cancel = Default::default();
+                        break Some(j);
                     }
                     if wants && !mine {
                         drop(self.wake.wait_timeout(g, ASK_AGAIN));
@@ -539,13 +572,20 @@ impl Shared {
     }
 }
 
+pub(crate) fn make_folder(folder: &Path) -> Result<(), String> {
+    let mut new = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut new, 0o700);
+    let made = new.recursive(true).create(folder);
+    made.map_err(|e| format!("The proxy folder cannot be used ({}: {e}).", folder.display()))
+}
+
 /// Puts a job in the list, unless it is there and not finished; replaces a finished one.
 fn add(g: &mut Inner, mut job: Job) -> bool {
-    let same = |j: &Job| j.media == job.media;
-    if g.jobs.iter().any(|j| same(j) && j.halvings == job.halvings && j.unfinished()) {
+    if g.jobs.iter().any(|j| j.same(&job) && j.halvings == job.halvings && j.unfinished()) {
         return false;
     }
-    g.jobs.retain(|j| !same(j) || j.unfinished());
+    g.jobs.retain(|j| !j.same(&job) || j.unfinished());
     g.last_id += 1;
     job.id = g.last_id;
     g.jobs.push(job);
@@ -568,7 +608,11 @@ pub struct Queue {
 
 impl Drop for Queue {
     fn drop(&mut self) {
-        self.shared.lock().stop = true;
+        {
+            let mut g = self.shared.lock();
+            g.stop = true;
+            g.cancel.store(true, Ordering::Relaxed);
+        }
         self.shared.wake.notify_all();
         self.shared.save();
         self.shared.end_turn();
@@ -599,6 +643,19 @@ impl Queue {
         self.shared.lock().jobs.clone()
     }
 
+    /// Puts jobs in the list; how many are new.
+    pub(crate) fn queue(&self, jobs: Vec<Job>) -> usize {
+        let mut n = 0;
+        self.set(|g| n = jobs.into_iter().filter(|j| add(g, j.clone())).count());
+        n
+    }
+
+    /// Whether the proxy of a RAW file in this look is still to be made.
+    pub(crate) fn making(&self, media: &Names, look: u64) -> bool {
+        let of = |j: &Job| j.unfinished() && j.media == *media && j.raw.as_ref().is_some_and(|r| r.look == look);
+        self.shared.lock().jobs.iter().any(of)
+    }
+
     /// Changes what is to be done, and wakes the worker.
     fn set(&self, f: impl FnOnce(&mut Inner)) {
         f(&mut self.shared.lock());
@@ -619,6 +676,7 @@ impl Queue {
             let folder = sh.view.folder();
             if clear {
                 sweep(&folder, true);
+                sh.view.look_again();
             }
             let u = usage(&folder);
             let mut g = sh.lock();
@@ -670,6 +728,11 @@ pub enum Do {
     Show(bool),
     /// Make proxies of these media items.
     Make(Vec<MediaId>),
+    /// Make proxies of these camera RAW clips, with their own RAW settings.
+    MakeFor(Vec<splice_model::ClipId>),
+    /// Attach films as proxies to camera RAW items.
+    Attach(Vec<(MediaId, PathBuf)>),
+    Detach(Vec<MediaId>),
     Pause(bool),
     Cancel(u64),
     Retry(u64),
@@ -685,7 +748,7 @@ pub enum Do {
 }
 
 /// The media items whose files `m` plays that can have proxies; the others are counted.
-fn plays<'a>(p: &'a Project, m: &'a Media, out: &mut Vec<&'a Media>, others: &mut usize) {
+pub(crate) fn plays<'a>(p: &'a Project, m: &'a Media, out: &mut Vec<&'a Media>, others: &mut usize) {
     if let Some(nest) = m.nested_project.as_deref() {
         nest.media.iter().for_each(|m| plays(nest, m, out, others));
     } else if let Some(angles) = &m.multicam {
@@ -694,7 +757,7 @@ fn plays<'a>(p: &'a Project, m: &'a Media, out: &mut Vec<&'a Media>, others: &mu
     } else {
         let m = splice_model::edit::resolve_subclip(p, Some(m)).0.unwrap_or(m);
         let made = m.native_generator.is_some() || m.adjustment == Some(true);
-        if m.kind == MediaKind::Video && m.still != Some(true) && m.raw != Some(true) && !made {
+        if m.kind == MediaKind::Video && m.still != Some(true) && !made {
             out.push(m);
         } else {
             *others += 1;
@@ -704,8 +767,8 @@ fn plays<'a>(p: &'a Project, m: &'a Media, out: &mut Vec<&'a Media>, others: &mu
 
 /// Where proxies go unless told otherwise: with the settings, but on Windows not in the part of
 /// the user's profile that is copied from one computer to the next (`local`: the other part).
-fn usual_folder(config_dir: &Path, local: Option<&Path>) -> PathBuf {
-    local.map_or(config_dir.to_path_buf(), |l| l.join("Splice")).join("proxies")
+fn usual_folder(config_dir: &Path, local: Option<&Path>, name: &str) -> PathBuf {
+    local.map_or(config_dir.to_path_buf(), |l| l.join("Splice")).join(name)
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -715,9 +778,14 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 impl SpliceApp {
     /// The proxies' folder these preferences mean.
     pub(crate) fn proxy_folder(prefs: &crate::prefs::Prefs, config_dir: &Path) -> PathBuf {
+        prefs.proxy_folder.clone().unwrap_or_else(|| SpliceApp::usual_folder(config_dir, "proxies"))
+    }
+
+    /// Where Splice keeps what it can make again, under this name.
+    pub(crate) fn usual_folder(config_dir: &Path, name: &str) -> PathBuf {
         let local = std::env::var_os("LOCALAPPDATA").filter(|d| cfg!(windows) && !d.is_empty());
         let usual = local.filter(|_| config_dir == crate::prefs::config_dir()).map(PathBuf::from);
-        prefs.proxy_folder.clone().unwrap_or_else(|| usual_folder(config_dir, usual.as_deref()))
+        usual_folder(config_dir, usual.as_deref(), name)
     }
 
     /// Whether the program monitor shows proxies now: a paused one shows the originals while
@@ -726,36 +794,50 @@ impl SpliceApp {
         self.prefs.use_proxies && (self.transport.rate != 0.0 || !self.picture_read())
     }
 
-    pub(crate) fn proxies_do(&mut self, what: Do) {
+    pub(crate) fn proxies_do(&mut self, what: Do) -> Result<(), String> {
         match what {
             Do::Show(on) => {
                 self.prefs.use_proxies = on;
                 self.program_rerender();
                 self.reopen_source();
             }
-            Do::Make(ids) => return self.make_proxies(&ids),
+            Do::Make(ids) => {
+                self.make_proxies(&ids);
+                return Ok(());
+            }
+            Do::MakeFor(ids) => return self.raw_proxies_for(&ids),
+            Do::Attach(to) => return self.raw_attach(to),
+            Do::Detach(ids) => return self.raw_detach(&ids),
             Do::Pause(p) => {
-                return self.proxies.set(|g| {
+                self.proxies.set(|g| {
                     g.paused = p;
                     g.unsaved = true;
                 });
+                return Ok(());
             }
             Do::Cancel(id) => {
-                return self.proxies.set(|g| {
+                self.proxies.set(|g| {
                     if let Some(j) = g.jobs.iter_mut().find(|j| j.id == id && j.unfinished()) {
+                        let working = j.state == State::Working;
                         j.state = State::Cancelled;
                         g.unsaved = true;
+                        g.cancel.fetch_or(working, Ordering::Relaxed);
                     }
                 });
+                return Ok(());
             }
             Do::Retry(id) => {
-                return self.proxies.set(|g| {
+                self.proxies.set(|g| {
                     if let Some(j) = g.jobs.iter().find(|j| j.id == id && !j.unfinished()).cloned() {
                         add(g, Job { state: State::Waiting, progress: (0, 0), ..j });
                     }
                 });
+                return Ok(());
             }
-            Do::Tidy => return self.proxies.set(|g| g.jobs.retain(Job::unfinished)),
+            Do::Tidy => {
+                self.proxies.set(|g| g.jobs.retain(Job::unfinished));
+                return Ok(());
+            }
             Do::Folder(f) => {
                 self.prefs.proxy_folder = f.map(|f| splice_model::paths::plain(&f));
                 self.proxies.view().set_folder(Self::proxy_folder(&self.prefs, &self.config_dir));
@@ -763,13 +845,18 @@ impl SpliceApp {
                 self.proxies.set(|g| {
                     g.usage = None;
                     g.changes += 1;
+                    g.cancel.store(true, Ordering::Relaxed);
                 });
             }
             Do::Size(h) => self.prefs.proxy_halvings = h.clamp(1, 2),
             Do::OnImport(w) => self.prefs.proxies_on_import = w,
-            Do::Clear => return self.proxies.measure(true),
+            Do::Clear => {
+                self.proxies.measure(true);
+                return Ok(());
+            }
         }
         self.save_prefs();
+        Ok(())
     }
 
     fn make_proxies(&mut self, ids: &[MediaId]) {
@@ -777,27 +864,30 @@ impl SpliceApp {
         let (mut media, mut others) = (Vec::new(), 0);
         ids.iter().filter_map(|id| p.media_by_id(id)).for_each(|m| plays(&p, m, &mut media, &mut others));
         let (base, halvings) = (self.doc.base_dir(), self.prefs.proxy_halvings.clamp(1, 2));
-        let mut queued = 0;
-        self.proxies.set(|g| {
-            for m in media {
-                let job = Job {
-                    id: 0,
-                    name: m.name.clone(),
-                    media: Names::of(m, base),
-                    halvings,
-                    state: State::Waiting,
-                    progress: (0, 0),
-                };
-                queued += usize::from(add(g, job));
+        let used = if media.iter().any(|m| is_raw(m)) { looks_used(&p, base) } else { HashMap::new() };
+        let mut left = 0;
+        let mut jobs = Vec::new();
+        for m in media {
+            if is_raw(m) {
+                let (raw, more) = crate::raw_proxies::jobs(m, used.get(&Names::of_file(m, base)));
+                left += more;
+                jobs.extend(raw.into_iter().map(|r| Job::new(m, base, halvings, Some(r))));
+            } else {
+                jobs.push(Job::new(m, base, halvings, None));
             }
-        });
+        }
+        let queued = self.proxies.queue(jobs);
         let mut text = match queued {
             0 => "No proxies to make.".into(),
             n => format!("Queued {} (Window > Proxies shows them).", plural(n, "proxy", "proxies")),
         };
         if others > 0 {
             let some = plural(others, "item has", "items have");
-            text.push_str(&format!(" {some} none: stills, sound, camera RAW and generated clips play as they are."));
+            text.push_str(&format!(" {some} none: stills, sound and generated clips play as they are."));
+        }
+        if left > 0 {
+            let some = plural(left, "RAW clip has settings", "RAW clips have settings");
+            text.push_str(&format!(" {some} no proxy is made with: the original is shown there."));
         }
         self.notify(text);
     }
@@ -805,7 +895,11 @@ impl SpliceApp {
     /// Makes proxies of the newly imported items the preferences ask them for.
     pub(crate) fn proxies_on_import(&mut self, ids: &[MediaId]) {
         let when = self.prefs.proxies_on_import;
-        let large = |id: &&MediaId| self.probed.get(*id).is_some_and(|i| i.video && when.wants((i.width, i.height)));
+        // (A clip nothing here reads would only be refused.)
+        let large = |id: &&MediaId| {
+            let large = |i: &crate::probe::ProbeInfo| i.video && when.wants((i.width, i.height));
+            self.probed.get(*id).is_some_and(|i| large(i) && i.no_picture.is_none())
+        };
         let ids: Vec<MediaId> = ids.iter().filter(large).cloned().collect();
         if !ids.is_empty() {
             self.pending.push(Command::Proxies(Do::Make(ids)));
@@ -821,8 +915,13 @@ impl SpliceApp {
 
     /// The source monitor shows what its clip's file is now.
     fn reopen_source(&mut self) {
-        if let Some(id) = self.source.media.clone().filter(|_| self.source.engine.is_none()) {
-            let _ = self.open_source(&id, None);
+        let Some(id) = self.source.media.clone() else { return };
+        if self.source.engine.is_none() || self.source_file_now() != self.source.file {
+            let clip = self.source.engine_clip();
+            let _ = self.open_source_from(&id, None, clip.as_deref());
+        } else {
+            // (The engine finds a RAW clip's proxy itself.)
+            self.source.redraw_engine();
         }
     }
 
@@ -851,8 +950,10 @@ impl SpliceApp {
             (self.proxies.seen, self.proxies.swaps) = (changes, swaps);
             self.program.renderer.redraw();
             self.program_rerender();
+            self.strips.raw_again();
             // (Opening looks at the disk: only for another file.)
-            if self.source.rate == 0.0 && source.is_some() && source != self.source.file {
+            let engine = self.source.engine.is_some();
+            if self.source.rate == 0.0 && source.is_some() && (engine || source != self.source.file) {
                 self.reopen_source();
             }
             if self.proxies.open {
@@ -860,6 +961,7 @@ impl SpliceApp {
             }
         }
         self.media_files.end_frame();
+        self.raw_proxies_frame(ctx);
         self.proxies_window(ctx);
     }
 
@@ -878,8 +980,15 @@ impl SpliceApp {
 
     /// Whether the monitor shows a timeline clip of `m` from a proxy (`known`: asked before this
     /// frame), as last found.
-    pub fn plays_proxy(&self, m: &Media, offline: bool, known: &mut HashMap<MediaId, bool>) -> bool {
+    pub fn plays_proxy(&self, c: &Clip, m: &Media, offline: bool, known: &mut HashMap<MediaId, bool>) -> bool {
         let on = self.proxies_shown();
+        let raw = crate::raw_ui::original(self.doc.project(), c).filter(|m| is_raw(m));
+        if let Some(raw) = raw.filter(|_| c.kind == ClipKind::Video) {
+            // (Each clip has its own.)
+            let file = self.media_files.file(raw, self.doc.base_dir()).flatten();
+            let shown = |f: &MediaFile| f.proxy || self.raw_stand_in(Some(c), raw, f, on).is_some();
+            return file.is_some_and(|f| shown(&f));
+        }
         if !(on || offline) {
             return false;
         }
@@ -974,6 +1083,16 @@ impl SpliceApp {
             }
             ui.add(egui::Label::new(RichText::new(&folder).small()).truncate()).on_hover_text(&folder);
         });
+        let offers = self.raw_offers();
+        if !offers.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label(format!("{} made by the camera beside its RAW files", plural(offers.len(), "proxy", "proxies")));
+                let tip = "The monitors show them while proxies are on, for clips in the camera's own look. Exports use the originals.";
+                if ui.button("Attach").on_hover_text(tip).clicked() {
+                    ask.push(Do::Attach(offers));
+                }
+            });
+        }
         let used = self.proxies.usage();
         ui.horizontal(|ui| {
             let Some((n, bytes)) = used else {
@@ -1048,7 +1167,11 @@ impl SpliceApp {
                 for (n, (j, why)) in rows[shown.clone()].iter().enumerate() {
                     ui.push_id((j.id, shown.start + n), |ui| {
                         ui.horizontal(|ui| match why {
-                            None => job_row(ui, j, ask),
+                            None => {
+                                let twin = |o: &&Job| o.id != j.id && o.media == j.media;
+                                let look = j.raw.as_ref().filter(|_| jobs.iter().any(|o| twin(&o)));
+                                job_row(ui, j, look.map(|r| r.words()), ask);
+                            }
                             Some(line) => {
                                 ui.add_space(8.0);
                                 ui.add(egui::Label::new(RichText::new(line).small().color(theme::WARN)).extend());
@@ -1066,14 +1189,26 @@ impl SpliceApp {
         let (p, t) = (self.doc.project(), self.doc.editor.time);
         let on = self.proxies_shown();
         let (mut media, mut missing) = (Vec::new(), false);
+        let mut raws = false;
         for c in p.clips.iter().filter(|c| c.kind == ClipKind::Video && c.start <= t && t < c.end()) {
             if let Some(m) = c.media_id.as_ref().and_then(|m| p.media_by_id(m)) {
-                plays(p, m, &mut media, &mut 0);
+                match crate::raw_ui::original(p, c).filter(|m| is_raw(m)) {
+                    Some(raw) => {
+                        let file = self.media_files.file(raw, self.doc.base_dir()).flatten();
+                        raws |= file.as_ref().is_some_and(|f| self.raw_stand_in(Some(c), raw, f, on).is_some());
+                        missing |= file.is_some_and(|f| f.proxy);
+                    }
+                    None => plays(p, m, &mut media, &mut 0),
+                }
             }
         }
         let files = media.into_iter().filter_map(|m| self.media_files.file(m, self.doc.base_dir()).flatten());
-        let any = files.filter(|f| f.proxy || on && f.made.is_some()).inspect(|f| missing |= f.proxy).count() > 0;
-        any.then_some(if missing { "Of a proxy: the original is missing" } else { "Of the proxies while it plays" })
+        let any = files.filter(|f| f.proxy || on && f.has_proxy()).inspect(|f| missing |= f.proxy).count() > 0;
+        (any || raws || missing).then_some(if missing {
+            "Of a proxy: the original is missing"
+        } else {
+            "Of the proxies while it plays"
+        })
     }
 }
 
@@ -1081,7 +1216,8 @@ fn percent(j: &Job) -> u64 {
     j.progress.0 * 100 / j.progress.1.max(1)
 }
 
-fn job_row(ui: &mut Ui, j: &Job, ask: &mut Vec<Do>) {
+/// (`look`: what tells it from the clip's others.)
+fn job_row(ui: &mut Ui, j: &Job, look: Option<String>, ask: &mut Vec<Do>) {
     let size = egui::vec2(180.0, ui.spacing().interact_size.y);
     ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
         ui.set_min_width(size.x);
@@ -1114,6 +1250,9 @@ fn job_row(ui: &mut Ui, j: &Job, ask: &mut Vec<Do>) {
     if j.unfinished() && ui.small_button("Cancel").clicked() {
         ask.push(Do::Cancel(j.id));
     }
+    if let Some(look) = look {
+        ui.add(egui::Label::new(RichText::new(&look).small().color(theme::MUTED)).truncate()).on_hover_text(&look);
+    }
 }
 
 #[cfg(test)]
@@ -1123,9 +1262,9 @@ mod tests {
     #[test]
     fn on_windows_proxies_stay_on_the_computer() {
         let settings = Path::new("roaming").join("Splice");
-        assert_eq!(usual_folder(&settings, None), settings.join("proxies"));
+        assert_eq!(usual_folder(&settings, None, "proxies"), settings.join("proxies"));
         assert_eq!(
-            usual_folder(&settings, Some(Path::new("local"))),
+            usual_folder(&settings, Some(Path::new("local")), "proxies"),
             Path::new("local").join("Splice").join("proxies")
         );
     }
@@ -1149,14 +1288,7 @@ mod tests {
         let folder = dir.join("proxies");
         let q = Queue::new(Arc::new(View::new(folder.clone())), &dir);
         let project = crate::document::bench_project(2, Some(&original));
-        let job = Job {
-            id: 0,
-            name: "long.mp4".into(),
-            media: Names::of(&project.media[0], None),
-            halvings: 1,
-            state: State::Waiting,
-            progress: (0, 0),
-        };
+        let job = Job::new(&project.media[0], None, 1, None);
         q.set(|g| {
             add(g, job);
         });
@@ -1184,8 +1316,8 @@ mod tests {
         let mut media = crate::document::bench_project(2, None).media[0].as_ref().clone();
         media.src = format!("/not there/{name}");
         media.path = None;
-        let media = Names::of(&media, None);
-        let job = Job { id: 0, name: name.into(), media, halvings: 1, state: State::Waiting, progress: (0, 0) };
+        media.name = name.into();
+        let job = Job::new(&media, None, 1, None);
         q.set(|g| {
             add(g, job);
         });

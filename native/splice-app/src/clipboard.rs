@@ -472,10 +472,9 @@ pub fn as_key(e: &Event, held: Modifiers) -> Option<(Key, Option<Key>, Modifiers
 /// same files from any project's folder.
 fn name_files_in_full(m: &mut Media, base: Option<&Path>) {
     if let Some(base) = base {
-        for field in [Some(&mut m.src), m.path.as_mut(), m.original_src.as_mut()].into_iter().flatten() {
-            if let Some(full) = crate::document::relative_file(field, base) {
-                *field = full.to_string_lossy().into_owned();
-            }
+        let full = |v: &str| Some(crate::document::relative_file(v, base)?.to_string_lossy().into_owned());
+        if let Some(r) = splice_model::edit::session::renamed(m, &full) {
+            *m = r;
         }
     }
     for inner in m.nested_project.iter_mut().flat_map(|n| &mut n.media) {

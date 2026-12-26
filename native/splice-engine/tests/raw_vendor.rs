@@ -45,10 +45,92 @@ fn code(v: f32) -> i64 {
     (v * 65535.0).round() as i64
 }
 
+/// The picture (of video range) and the sound of a proxy of `file`: the first two numbers of every frame, 0 to 1.
+fn proxied(d: &Path, file: &Path, format: &str, settings: Value) -> (Vec<[f64; 2]>, Vec<u8>) {
+    let p = project(file, format, settings);
+    let (m, c) = (p.media.first().unwrap(), p.clips.first().unwrap());
+    let s = splice_engine::camera_raw::effective(Some(c), m, splice_engine::camera_raw::format_of(m));
+    let out = d.join("proxy.mov");
+    let done = splice_engine::raw_proxy::make(m, file, &s, &out, 1, 2, Default::default(), &mut |_, _| true);
+    assert_eq!(done, Ok(true));
+    let film = out.to_str().unwrap();
+    let to_rgb = ["-vf", "scale=in_color_matrix=bt709:in_range=tv,format=gbrp10le"];
+    let px = splice_testmedia::ffmpeg_output(&[&["-i", film, "-an"], &to_rgb[..], &["-f", "rawvideo", "-"]].concat());
+    let of = |f: &[u8], plane: usize| {
+        let i = (plane * 32 * 24 + 32 * 12 + 16) * 2;
+        f64::from(u16::from_le_bytes([f[i], f[i + 1]])) / 1023.0
+    };
+    let pictures = px.as_chunks::<{ 32 * 24 * 6 }>().0.iter().map(|f| [of(f, 2), of(f, 0)]).collect();
+    let sound = splice_media::AudioDecoder::open(&out, None).is_ok();
+    (
+        pictures,
+        if sound { splice_testmedia::ffmpeg_output(&["-i", film, "-vn", "-f", "f32le", "-"]) } else { Vec::new() },
+    )
+}
+
+/// Proxies through makers' programs: every frame in its place, and the sound of the file.
+fn proxies(d: &Path, contract: &Path, redline: &Path) {
+    let near = |got: &[[f64; 2]], red: &dyn Fn(usize) -> f64, green: f64| {
+        assert_eq!(got.len(), 24);
+        for (n, v) in got.iter().enumerate() {
+            assert!((v[0] - red(n)).abs() < 0.012 && (v[1] - green).abs() < 0.012, "frame {n}: {v:?} {}", red(n));
+        }
+    };
+    let braw = d.join("sound.braw");
+    let film = d.join("sound.mov");
+    let two = ["-f", "lavfi", "-i", "color=s=64x48:r=24:d=1", "-f", "lavfi", "-i", "sine=f=330:r=48000:d=1"];
+    let how = ["-c:v", "prores_ks", "-c:a", "pcm_s24le", film.to_str().unwrap()];
+    splice_testmedia::ffmpeg(&[&two[..], &how[..]].concat());
+    std::fs::rename(&film, &braw).unwrap();
+    let first = f64::from(std::fs::read(&braw).unwrap()[0]);
+    let (pictures, sound) = proxied(d, &braw, "braw", json!({"decodeUsing": "clip", "iso": 1600, "exposure": 0.5}));
+    near(&pictures, &|n| (n as f64 * 2048.0 + first * 16.0) / 65535.0, 0.25 * 2.0 * 2f64.sqrt());
+    let own = splice_testmedia::ffmpeg_output(&["-i", braw.to_str().unwrap(), "-vn", "-f", "f32le", "-"]);
+    assert!(sound == own && own.len() == 48_000 * 4, "{} {}", sound.len(), own.len());
+    let calls = mock::calls(contract);
+    assert_eq!(calls.iter().map(|a| arg(a, "--start-frame")).collect::<Vec<_>>(), ["0", "12"]);
+    assert!(calls.iter().all(|a| arg(a, "--width") == "32" && arg(a, "--iso") == "1600"));
+    // One that FFmpeg cannot open at all, and a program that writes the whole clip each time.
+    let r3d = d.join("mute.R3D");
+    std::fs::write(&r3d, vec![0u8; 1024]).unwrap();
+    let (pictures, sound) = proxied(d, &r3d, "r3d", json!({}));
+    near(&pictures, &|n| n as f64 * 2048.0 / 65535.0, 0.25);
+    assert!(sound.is_empty());
+    mock::calls(redline);
+    #[cfg(unix)]
+    no_room(d, &braw);
+    mock::calls(contract);
+}
+
+/// A disk that takes no more (here: files that may not grow any more) ends it with words, and leaves
+/// nothing.
+#[cfg(unix)]
+fn no_room(d: &Path, file: &Path) {
+    let p = project(file, "braw", json!({"decodeUsing": "clip", "iso": 500}));
+    let (m, c) = (p.media.first().unwrap(), p.clips.first().unwrap());
+    let s = splice_engine::camera_raw::effective(Some(c), m, splice_engine::camera_raw::format_of(m));
+    let out = d.join("full").join("proxy.mov");
+    std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+    let mut was = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: plain calls; `was` lives as long as they do. The signal's default would end the process.
+    unsafe {
+        libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+        libc::getrlimit(libc::RLIMIT_FSIZE, &raw mut was);
+        libc::setrlimit(libc::RLIMIT_FSIZE, &libc::rlimit { rlim_cur: 60_000, ..was });
+    }
+    let done = splice_engine::raw_proxy::make(m, file, &s, &out, 1, 2, Default::default(), &mut |_, _| true);
+    // SAFETY: as above.
+    unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &raw const was) };
+    let why = done.unwrap_err();
+    assert!(why.to_lowercase().contains("too large"), "{why}");
+    assert_eq!(std::fs::read_dir(out.parent().unwrap()).unwrap().count(), 0);
+}
+
 fn body(d: &Path) {
     let contract = d.join("plain").join(format!("braw-bridge{}", std::env::consts::EXE_SUFFIX));
     let slow = d.join("slow").join(format!("crm-bridge{}", std::env::consts::EXE_SUFFIX));
     let redline = d.join("red").join(format!("REDline{}", std::env::consts::EXE_SUFFIX));
+    proxies(d, &contract, &redline);
     let Some(gpu) = common::gpu() else { return };
     let braw = d.join("A001_C002.braw");
     std::fs::write(&braw, [10u8; 64]).unwrap();

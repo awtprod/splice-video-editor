@@ -25,6 +25,7 @@ pub mod multicam;
 pub mod nest;
 pub mod plan;
 mod playback;
+pub mod raw_proxy;
 pub mod reference;
 mod render;
 pub mod roll;
@@ -186,6 +187,9 @@ pub struct EngineOptions {
     /// Finds originals, when `resolver` gives stand-ins for some (proxies on a monitor): what is
     /// known of the original file itself (a stabilisation's analysis) is looked up by it.
     pub originals: Option<MediaResolver>,
+    /// For a monitor: finds what stands for a camera RAW clip, by the clip's own settings, which
+    /// `resolver` does not know. (That one answers with a RAW item's original.)
+    pub raw_stand_ins: Option<raw_proxy::StandIns>,
     /// Where layers blend. `Signal` (the default) mixes the gamma-encoded picture as the
     /// reference and most editors' Rec.709 timelines do; `Linear` mixes light.
     pub blend: BlendSpace,
@@ -229,6 +233,7 @@ impl Default for EngineOptions {
             media_root: None,
             resolver: None,
             originals: None,
+            raw_stand_ins: None,
             blend: BlendSpace::Signal,
             pool: splice_media::PoolConfig { streams: 4, ..Default::default() },
             cache_bytes: 512 << 20,
@@ -247,6 +252,7 @@ impl std::fmt::Debug for EngineOptions {
             .field("media_root", &self.media_root)
             .field("resolver", &self.resolver.is_some())
             .field("originals", &self.originals.is_some())
+            .field("raw_stand_ins", &self.raw_stand_ins.is_some())
             .field("blend", &self.blend)
             .field("cache_bytes", &self.cache_bytes)
             .field("gpu_frames", &self.gpu_frames)

@@ -198,7 +198,7 @@ fn monitors_show_proxies_and_nothing_else_reads_them() {
     assert!(apart(&swapped, &whole) > 60.0, "the monitor reads the proxy");
     step_until(&mut h, "the clip's label", |a| {
         let m = a.doc.project().media[0].clone();
-        a.plays_proxy(&m, false, &mut Default::default())
+        a.plays_proxy(&a.doc.project().clips[0], &m, false, &mut Default::default())
     });
     assert!(h.query_by_label("holiday.mp4 (proxy)").is_some(), "the source monitor says so");
     shoot(&mut h, "proxies-shown");
@@ -324,7 +324,9 @@ fn a_missing_original_plays_from_its_proxy_and_stops_an_export() {
     assert!(
         file.proxy && file.original().is_none() && proxy::is_ours(&file.path.file_name().unwrap().to_string_lossy())
     );
-    step_until(&mut h, "the clip's label", |a| a.plays_proxy(&m, true, &mut Default::default()));
+    step_until(&mut h, "the clip's label", |a| {
+        a.plays_proxy(&a.doc.project().clips[0], &m, true, &mut Default::default())
+    });
     shoot(&mut h, "proxies-original-missing");
 
     let why = exported(&mut h, "refused.mov").map(drop).expect_err("refused: its original is missing");
