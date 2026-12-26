@@ -40,10 +40,13 @@ impl Seen {
     }
 }
 
+/// What one look found.
+type Looks = Vec<(PathBuf, Seen)>;
+
 /// What the last looks found.
 #[derive(Default)]
 pub struct RawAgain {
-    looking: Option<(Instant, Receiver<Vec<(PathBuf, Seen)>>)>,
+    looking: Option<(Instant, Receiver<Looks>)>,
     next: Option<Instant>,
     /// The last look, and the one before it.
     last: HashMap<PathBuf, (Seen, Option<Seen>)>,
@@ -110,7 +113,7 @@ impl SpliceApp {
         program || self.source.rate == 0.0 && self.source.engine.as_ref().is_some_and(|e| e.no_picture.is_some())
     }
 
-    fn raw_looked_at(&mut self, looks: Vec<(PathBuf, Seen)>) {
+    fn raw_looked_at(&mut self, looks: Looks) {
         let mut draw = false;
         for (path, seen) in looks {
             let (last, before) = match self.raw_again.last.remove(&path) {

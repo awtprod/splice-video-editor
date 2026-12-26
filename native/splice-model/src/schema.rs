@@ -805,6 +805,8 @@ pub struct Clip {
     pub effects: Option<Effects>,
     /// Blur, sharpening and film grain ([`crate::finish`]).
     pub finish: Option<crate::finish::Finish>,
+    /// Noise reduction ([`crate::denoise`]).
+    pub denoise: Option<crate::denoise::Denoise>,
     /// Camera RAW decode settings.
     pub raw_settings: Option<RawSettings>,
     /// Clip audio effects.

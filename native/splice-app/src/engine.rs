@@ -131,6 +131,8 @@ pub struct Aux {
     pub matte: Option<splice_model::ClipId>,
     /// Show what this secondary correction of a clip selects (monitor only).
     pub selection: Option<(splice_model::ClipId, u8)>,
+    /// Show what this clip's noise reduction takes out (monitor only).
+    pub noise: Option<splice_model::ClipId>,
 }
 
 impl Aux {
@@ -138,6 +140,7 @@ impl Aux {
         self.scopes == other.scopes
             && self.matte == other.matte
             && self.selection == other.selection
+            && self.noise == other.noise
             && match (&self.extra, &other.extra) {
                 (None, None) => true,
                 (Some(a), Some(b)) => a.same(b),
@@ -790,6 +793,9 @@ fn render_thread(
         engine.stop_raw_on(splice_raw::bridge::pool().until_ended());
         shared.proxies.store(key.proxies, Ordering::Relaxed);
         engine.set_selection_view(key.aux.selection.clone());
+        engine.set_noise_view(key.aux.noise.clone());
+        // (What is drawn beside a playing picture too.)
+        engine.set_quick_denoise(key.playing.is_some());
         engine.set_captions(true);
         let result = match key.playing {
             Some(rate) => {
@@ -841,6 +847,7 @@ fn render_thread(
                         // as the "before" picture it is drawn over black as before.
                         engine.set_matte_view(None);
                         engine.set_selection_view(None);
+                        engine.set_noise_view(None);
                         engine.set_captions(false);
                         let opaque = !engine.transparent_background();
                         engine.set_transparent_background(true);
@@ -894,7 +901,7 @@ fn render_thread(
             // They measure the picture without the captions over it.
             let at = project.frame_rate.frames(project.frame_rate.frame_floor(key.time));
             let over = splice_model::edit::caption_style::on_screen(project, at).next().is_some();
-            let clean = if over && key.aux.matte.is_none() {
+            let clean = if over && key.aux.matte.is_none() && key.aux.noise.is_none() {
                 let Some(t) = pool.get(&gpu, size, &recycle) else { return };
                 engine.set_captions(false);
                 match engine.render(&gpu, project, &SequenceId::Main, key.time, &t) {

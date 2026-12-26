@@ -586,6 +586,15 @@ pub fn check(
     plan(project, selection, settings).map(|_| ())
 }
 
+/// The sequence an export draws, at its size and rate, and its frames.
+pub fn drawn(
+    project: &ValidProject,
+    selection: &[splice_model::ClipId],
+    settings: &ExportSettings,
+) -> Option<(ValidProject, (i64, i64))> {
+    plan(project, selection, settings).ok().map(|(_, _, seq, frames)| (seq, frames))
+}
+
 /// How long the export will be, in seconds (`None` when the range cannot be exported).
 pub fn seconds(project: &ValidProject, selection: &[splice_model::ClipId], settings: &ExportSettings) -> Option<f64> {
     let (a, b) = span_range(project, settings.span, selection).ok()?.unwrap_or((Time::ZERO, project.timeline_end()));

@@ -215,6 +215,8 @@ pub(crate) struct AuxKey {
     matte: Option<ClipId>,
     /// The secondary correction whose selection it shows.
     selection: Option<(ClipId, u8)>,
+    /// The clip whose noise it shows.
+    noise: Option<ClipId>,
 }
 
 impl PartialEq for AuxKey {
@@ -231,6 +233,7 @@ impl PartialEq for AuxKey {
             && same(&self.sample.as_ref().map(|s| s.1.clone()), &o.sample.as_ref().map(|s| s.1.clone()))
             && self.matte == o.matte
             && self.selection == o.selection
+            && self.noise == o.noise
     }
 }
 
@@ -736,6 +739,8 @@ impl SpliceApp {
         self.colour.preview = None;
         self.secondaries.let_go();
         self.tracking.forget();
+        self.effects.preview = None;
+        self.effects.denoise.forget();
         self.generation += 1;
         // What was going on in the old project goes on no more.
         self.status = self.status.take().filter(|s| s.error);
@@ -789,6 +794,7 @@ impl SpliceApp {
         self.program.rendered = None;
         // Stabilisation answers and the bins' files are worked out again.
         self.refresh_analyses();
+        self.effects.denoise.file_changed(path);
         self.media_files.refresh();
     }
 
@@ -1264,6 +1270,7 @@ impl SpliceApp {
             sample: sample.clone(),
             matte: matte.clone(),
             selection: self.selection_shown(),
+            noise: self.noise_shown().filter(|_| effects_open),
         };
         if self.program.aux.as_ref() != Some(&key) {
             let extra = match (multicam, sample, before) {
@@ -1273,8 +1280,8 @@ impl SpliceApp {
                 _ => None,
             };
             self.program.aux_before = key.before.as_ref().map(|_| ());
-            let selection = key.selection.clone();
-            self.program.renderer.set_aux(crate::engine::Aux { scopes, extra, matte, selection });
+            let (selection, noise) = (key.selection.clone(), key.noise.clone());
+            self.program.renderer.set_aux(crate::engine::Aux { scopes, extra, matte, selection, noise });
             self.program.aux = Some(key);
             self.program_force = true;
         }
@@ -1401,6 +1408,8 @@ impl SpliceApp {
         self.handle_keys(&ctx);
         self.run_pending();
         self.take_tracking(&ctx);
+        self.denoise_housekeeping(&ctx);
+        self.hold_effects();
         self.hold_secondary();
         self.frame_sync();
         phases.mark("input and commands");
@@ -1432,6 +1441,8 @@ impl SpliceApp {
         self.show_dialog(&ctx);
         self.leave_fields(&ctx);
         self.run_pending();
+        self.hold_effects();
+        self.release_effects(&ctx);
         self.hold_secondary();
         self.announce_copy(&ctx);
         phases.mark("dialogs");

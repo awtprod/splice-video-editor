@@ -508,6 +508,57 @@ fn a_clip_that_cannot_be_read_yet_is_not_opened_for_every_picture_either() {
     });
 }
 
+/// With its noise reduced (within each frame: a RAW clip's is not measured) every frame is still its
+/// own, on the monitor, in a nest and in an export: also the one that stands for a dropped one, and
+/// after another clip took the file's place; and one without a picture comes back.
+#[test]
+fn a_clip_with_less_noise_shows_its_own_frames() {
+    inside("a_clip_with_less_noise_shows_its_own_frames", Release::Six, |d| {
+        let Some(gpu) = common::gpu() else { return };
+        pool().set_limits(Limits { pause: Duration::ZERO, ..Limits::default() });
+        let f = d.join("a.braw");
+        let holes = |gone: &[u64]| ClipFile {
+            faults: gone.iter().map(|n| (*n, Fault::Dropped)).collect(),
+            ..ClipFile::default()
+        };
+        let m = media("a", &f, json!({}));
+        let c = |more: Value| clip("c", "a", 0.0, 2.0, 0.0, more);
+        let less = json!({"denoise": {"luma": 100, "color": 100}});
+        let flat = project(json!([m.clone()]), json!([c(less.clone())]));
+        let child = json!({"name": "n", "width": W, "height": H, "fps": 24, "media": [m], "clips": [c(less)]});
+        let nested = project(
+            json!([{"id": "n", "name": "n", "src": "", "type": "video", "duration": 2, "nestedSequence": "s-n", "nestedProject": child}]),
+            json!([clip("o", "n", 0.0, 2.0, 0.0, json!({}))]),
+        );
+        assert!(flat.clips.get(0).unwrap().denoise.is_some());
+        for (kind, p) in [("flat", &flat), ("nested", &nested)] {
+            for (reduce, strict) in [(0, Strictness::Monitor), (1, Strictness::Monitor), (0, Strictness::Export)] {
+                let mut r = room(&gpu);
+                r.e.set_reduce(reduce);
+                for (gone, stands) in [(5u64, 4u64), (9, 8)] {
+                    holes(&[gone]).write(&f);
+                    for n in [4u64, 5, 6, 8, 9, 10, 5, 9] {
+                        let (px, notices) = r.try_draw(p, n as i64, strict).unwrap();
+                        let want = if n == gone { stands } else { n };
+                        assert_eq!(number(&px), Some(want), "{kind} {reduce} {strict:?} {n}: {notices:?}");
+                        assert_eq!(notices.len(), usize::from(n == gone), "{notices:?}");
+                    }
+                }
+                assert_ne!(r.e.denoise_held(), (0, 0), "its noise is reduced");
+            }
+            let mut r = room(&gpu);
+            ClipFile { open: "fail", ..ClipFile::default() }.write(&f);
+            let (px, notices) = r.try_draw(p, 7, Strictness::Monitor).unwrap();
+            assert!(number(&px) == Some(0) && notices.iter().any(|n| n.contains("cannot open")), "{notices:?}");
+            holes(&[]).write(&f);
+            soon("it is back", || {
+                let (px, notices) = r.try_draw(p, 7, Strictness::Monitor).unwrap();
+                number(&px) == Some(7) && notices.is_empty()
+            });
+        }
+    });
+}
+
 /// However many frames in a row the camera dropped, the first try finds the one before them.
 #[test]
 fn a_long_hole_is_looked_through_at_once() {
@@ -669,8 +720,8 @@ fn a_cancelled_export_stops_at_once() {
     });
 }
 
-/// A project of every way of playing, with clips graded, read as finished pictures and put through a
-/// look; the files are told ahead as the import tells them, or not at all.
+/// A project of every way of playing, with clips graded, read as finished pictures, put through a
+/// look and with their noise reduced; the files are told ahead as the import tells them, or not at all.
 fn for_a_monitor(d: &Path) -> (splice_model::ValidProject, Vec<u64>, [std::path::PathBuf; 2]) {
     let (mut files, mut clips, mut want) = parts(d);
     // (Inside the nest too, where it is the first to need its shaders.)
@@ -689,8 +740,9 @@ fn for_a_monitor(d: &Path) -> (splice_model::ValidProject, Vec<u64>, [std::path:
             json!({"rawSettings": {"colorSpace": "rec709", "gamma": "rec709", "debayer": "quarter"}}),
         ),
         clip("look", "look", 3.5, 0.25, 0.0, json!({})),
+        clip("less noise", "a", 3.75, 0.25, 0.0, json!({"denoise": {}})),
     ]);
-    want.extend((0..3).flat_map(|_| 0..6));
+    want.extend((0..4).flat_map(|_| 0..6));
     (splice_model::ValidProject::check(project(files, clips)).unwrap(), want, [c, d.join("B001.braw")])
 }
 

@@ -10,6 +10,8 @@
 //!   appeared there meanwhile, stops the job, which then offers to replace it; one
 //!   that appears while the job runs is left alone, as is one the open project has come to read,
 //!   and the finished export goes beside it. Two jobs never write one file.
+//! * A job that draws clips whose noise is still to be measured waits for them, and says so
+//!   ([`SpliceApp::noise_awaited`]); its copy of the project is told what was found.
 //! * A job that has rendered nothing new for [`STALL`] says so (it may still be working).
 //! * The queue is not kept: Quit (and closing the window) with exports unfinished says so and
 //!   asks, and quitting then drops them. A crash, or the system ending the session, drops them
@@ -19,6 +21,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use egui::{RichText, Ui};
+use splice_model::edit::session;
+use splice_model::schema::{Clip, Project};
 use splice_model::{ClipId, ValidProject};
 
 use crate::app::{SpliceApp, Tab};
@@ -65,6 +69,32 @@ impl Job {
     fn writes(&self) -> impl Iterator<Item = &Path> {
         std::iter::once(self.settings.path.as_path())
             .chain(self.settings.caption_targets.iter().map(|t| t.path.as_path()))
+    }
+
+    /// The project it exports.
+    pub(crate) fn project(&self) -> &ValidProject {
+        &self.project
+    }
+
+    /// The folder its project's relative names are against.
+    pub(crate) fn base(&self) -> Option<&Path> {
+        self.base.as_deref()
+    }
+
+    /// The sequence it draws, and the frames of it.
+    pub(crate) fn drawn(&self) -> Option<(ValidProject, (i64, i64))> {
+        crate::export::drawn(&self.project, &self.selection, &self.settings)
+    }
+
+    /// Gives the clips that `of` picks out what was measured ([`splice_model::edit::session::told_noise`]).
+    pub(crate) fn told_noise(
+        &mut self,
+        of: &dyn Fn(Option<&Path>, &Project, &Clip) -> bool,
+        noise: &splice_model::denoise::Noise,
+    ) -> bool {
+        let base = self.base.clone();
+        let next = session::told_noise(&self.project, &|p, c| of(base.as_deref(), p, c), noise);
+        next.map(|p| self.project = p).is_some()
     }
 
     fn unfinished(&self) -> bool {
@@ -192,19 +222,34 @@ impl SpliceApp {
     }
 
     /// Starts an export at once and shows its progress (the dialog's Export button, and tests).
+    /// With clips whose noise is still to be measured, that comes first.
     pub fn start_export(&mut self, settings: ExportSettings) -> Result<(), String> {
-        if self.export.is_some() {
+        self.look_for_noise();
+        if self.export.is_some() || self.next_export().is_some_and(|i| self.noise_before(i) > 0) {
             return Err("An export is already running: add this one to the queue.".into());
         }
         let job = self.new_job(settings)?;
         self.queue.jobs.push(job);
         let i = self.queue.jobs.len() - 1;
-        if let Err(r) = self.launch(i) {
+        self.look_for_noise();
+        if self.noise_before(i) == 0
+            && let Err(r) = self.launch(i)
+        {
             self.queue.jobs.remove(i);
             return Err(r.reason);
         }
         self.dialog = Some(Dialog::ExportRunning);
         Ok(())
+    }
+
+    /// The next job in line.
+    pub(crate) fn next_export(&self) -> Option<usize> {
+        self.queue.jobs.iter().position(|j| j.state == State::Waiting)
+    }
+
+    /// How many clips are measured before job `i` starts.
+    pub(crate) fn noise_before(&self, i: usize) -> usize {
+        self.noise_awaited(self.queue.jobs[i].id)
     }
 
     /// Adds an export to the queue; it starts when those before it are done.
@@ -303,11 +348,16 @@ impl SpliceApp {
                 self.dialog = Some(done);
             }
         }
+        self.look_for_noise();
         if self.export.is_none()
-            && let Some(i) = self.queue.jobs.iter().position(|j| j.state == State::Waiting)
+            && let Some(i) = self.next_export()
+            && self.noise_before(i) == 0
             && let Err(r) = self.launch(i)
         {
             self.notify_failure(format!("Export: {}", r.reason));
+            if matches!(self.dialog, Some(Dialog::ExportRunning)) {
+                self.dialog = Some(Dialog::ExportDone(r.reason.clone(), Vec::new(), false));
+            }
             self.queue.jobs[i].state = State::Failed(r.reason, r.exists);
         }
     }
@@ -406,6 +456,8 @@ impl SpliceApp {
     pub fn queue_ui(&mut self, ui: &mut Ui) {
         enum Act {
             Cancel,
+            /// One that waits.
+            Stop,
             Remove,
             Retry(bool),
             Reveal,
@@ -435,7 +487,7 @@ impl SpliceApp {
                 ui.label(RichText::new(format!("{} · {label}", job.project.name)).small().color(theme::MUTED));
                 match &job.state {
                     State::Waiting => {
-                        ui.label("Waiting");
+                        ui.label(waits_for(self.noise_before(i)));
                     }
                     State::Running => {
                         if let Some(j) = &self.export {
@@ -472,6 +524,7 @@ impl SpliceApp {
                         }
                     };
                     match &job.state {
+                        State::Waiting if self.noise_before(i) > 0 => button(ui, "Cancel export", Act::Stop),
                         State::Waiting => button(ui, "Remove", Act::Remove),
                         State::Running => button(ui, "Cancel export", Act::Cancel),
                         State::Done(..) => {
@@ -497,6 +550,7 @@ impl SpliceApp {
                     j.cancel();
                 }
             }
+            Act::Stop => self.queue.jobs[i].state = State::Cancelled,
             Act::Remove => {
                 self.queue.jobs.remove(i);
             }
@@ -512,6 +566,15 @@ impl SpliceApp {
                 }
             }
         }
+    }
+}
+
+/// What a job that has not started waits for: the noise of `clips` clips, or its turn.
+pub fn waits_for(clips: usize) -> String {
+    match clips {
+        0 => "Waiting".into(),
+        1 => "Measuring the noise of 1 clip first…".into(),
+        n => format!("Measuring the noise of {n} clips first…"),
     }
 }
 

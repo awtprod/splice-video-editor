@@ -10,9 +10,6 @@ use crate::fx::{AdjustWindow, LayerFx};
 const W: u32 = 64;
 const H: u32 = 36;
 
-/// One device at a time, as in the crate's other tests (lavapipe crashes now and then with more).
-static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 struct Alone(Gpu, #[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
 impl std::ops::Deref for Alone {
@@ -33,7 +30,7 @@ impl Drop for Alone {
 }
 
 fn gpu() -> Option<Alone> {
-    let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let one = crate::gpu::one_device();
     let software = std::env::var("SPLICE_TEST_GPU").map(|v| v != "hardware").unwrap_or(true);
     match Gpu::new(&crate::GpuOptions { software, ..Default::default() }) {
         Ok(gpu) => Some(Alone(gpu, one)),
@@ -352,9 +349,9 @@ fn a_pass_with_its_own_target_and_bindings_is_made_like_the_others() {
         @fragment fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> { return textureLoad(t, vec2<i32>(p.xy)); }";
     let own = crate::pipelines::Own {
         label: "own",
-        source: source.into(),
-        format: wgpu::TextureFormat::Rg8Unorm,
-        entries: vec![entry],
+        source: source.to_string().into(),
+        targets: vec![(wgpu::TextureFormat::Rg8Unorm, wgpu::ColorWrites::ALL)],
+        groups: vec![vec![entry]],
     };
     let mut held = crate::pipelines::Held::new();
     held.waits = false;
@@ -363,4 +360,143 @@ fn a_pass_with_its_own_target_and_bindings_is_made_like_the_others() {
     gpu.prepare(ahead, true);
     wait(&gpu);
     assert!(held.get(&gpu, Want::Own(Box::new(own))).unwrap().is_some());
+}
+
+/// A frame of any size and kind, with samples that are not all alike.
+fn sized(gpu: &Gpu, format: splice_media::Pixel, w: u32, h: u32) -> GpuFrame {
+    let layout = splice_media::frame::layout_of(format).unwrap();
+    let planes = layout.planes.iter().map(|p| {
+        let (w, h) = (w.div_ceil(1 << p.log2_w), h.div_ceil(1 << p.log2_h));
+        let row_bytes = w as usize * usize::from(p.channels) * usize::from(p.bytes_per_sample);
+        let wide = usize::from(p.bytes_per_sample);
+        // (No sample of ten bits is past its most.)
+        let at = |i: usize| if wide == 2 && i % 2 == 1 { 1 } else { (i * 7919 % 251) as u8 };
+        let data = (0..row_bytes * h as usize).map(at).collect();
+        splice_media::Plane { data, width: w, height: h, row_bytes }
+    });
+    let planes = planes.collect();
+    let rgb = layout.family == splice_media::Family::Rgb;
+    let raw = splice_media::color::RawColor {
+        space: if rgb { 0 } else { 1 },
+        range: 2,
+        primaries: 1,
+        trc: 1,
+        chroma_location: 1,
+    };
+    let colour = splice_media::ColorInfo::from_raw(raw, rgb, false, 1080);
+    let frame = splice_media::VideoFrame::from_planes(w, h, layout, planes, colour);
+    crate::Uploader::new().upload(gpu, &frame).unwrap()
+}
+
+const KINDS: [splice_media::Pixel; 4] = [
+    splice_media::Pixel::YUV420P,
+    splice_media::Pixel::YUVA444P10LE,
+    splice_media::Pixel::RGBA64LE,
+    splice_media::Pixel::GRAY8,
+];
+
+fn noise(luma: f64, colour: f64) -> crate::Denoise {
+    let of = |level| crate::Noise { level, grain: 0.45 };
+    crate::Denoise { luma: of(luma), colour: of(colour), levels: [1.0; 5], amounts: [1.0; 2] }
+}
+
+/// What the noise reduction says it draws is what it draws, with any number of neighbours,
+/// whatever is taken out and whatever the size; and all of it is made ahead.
+#[test]
+fn noise_is_reduced_with_what_was_made_ahead() {
+    use crate::denoise::{self, Read, Show};
+    let Some(gpu) = gpu() else { return };
+    // (Pyramids of one step and of four, and of odd sizes.)
+    for (w, h) in [(16, 16), (301, 203)] {
+        for kind in KINDS {
+            let f = sized(&gpu, kind, w, h);
+            let near = [&f; denoise::MAX_NEAR];
+            for (n, show) in (0..=near.len()).flat_map(|n| [(n, Show::Picture), (n, Show::Removed)]) {
+                // (There may be fewer neighbours than are asked for.)
+                let mut ahead = [Ahead::default(), Ahead::default()];
+                denoise::ahead(&f, n, show, &mut ahead[0]).unwrap();
+                denoise::ahead(&f, near.len(), show, &mut ahead[1]).unwrap();
+                for (luma, colour) in [(0.02, 0.01), (0.02, 0.0), (0.0, 0.01), (0.0, 0.0)] {
+                    let what = format!("{kind:?} {w}x{h}, {n} beside it, {luma} {colour}, {show:?}");
+                    let mut d = crate::Denoiser::new(&gpu);
+                    d.run(&gpu, &f, &near[..n], &noise(luma, colour), show).unwrap().expect("it waits");
+                    let drawn = std::mem::take(&mut d.drawn);
+                    let named = denoise::passes(&Read::of(&f).unwrap(), n, luma > 0.0, colour > 0.0, show);
+                    assert_eq!(named.len(), named.iter().collect::<std::collections::HashSet<_>>().len());
+                    for p in &named {
+                        assert!(drawn.contains(p), "{what}: {p:?} is made for nothing");
+                    }
+                    for p in &drawn {
+                        assert!(named.contains(p), "{what}: {p:?} is not named");
+                        let there = ahead.iter().all(|a| a.seen.contains(&denoise::want(p.0, p.1)));
+                        assert!(there, "{what}: {p:?} is not made ahead");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One that does not wait makes no picture and keeps none while a shader is missing, asks for all
+/// of them at once, and makes the same picture then as one that waits.
+#[test]
+fn noise_is_not_reduced_by_halves() {
+    use crate::denoise::Show;
+    let Some(gpu) = gpu() else { return };
+    let f = sized(&gpu, KINDS[0], 96, 64);
+    let near = [&f, &f];
+    let d = noise(0.02, 0.01);
+    let codes = |f: &GpuFrame| crate::denoise::read_planes(&gpu, f).unwrap();
+    gpu.slow_pipelines(Duration::from_millis(100));
+    let mut monitor = crate::Denoiser::new(&gpu);
+    monitor.set_waits(false);
+    let started = Instant::now();
+    assert!(monitor.run(&gpu, &f, &near, &d, Show::Picture).unwrap().is_none());
+    assert!(started.elapsed() < Duration::from_millis(90), "it waited: {:?}", started.elapsed());
+    assert!(monitor.unfinished() && !monitor.can_go_on(&gpu) && monitor.held() == 0);
+    let asked = gpu.pipelines().1;
+    assert!(asked > 25, "{asked} asked for");
+    // One that waits: a picture at once, and nothing twice.
+    let mut export = crate::Denoiser::new(&gpu);
+    let whole = codes(&export.run(&gpu, &f, &near, &d, Show::Picture).unwrap().expect("it waits"));
+    assert!(!export.unfinished());
+    wait(&gpu);
+    assert_eq!(gpu.pipelines().0, asked);
+    assert!(monitor.can_go_on(&gpu));
+    monitor.start_over();
+    let made = monitor.run(&gpu, &f, &near, &d, Show::Picture).unwrap().expect("all is there");
+    assert!(!monitor.unfinished() && codes(&made) == whole);
+    // Without neighbours nothing else is needed.
+    assert!(monitor.run(&gpu, &f, &[], &d, Show::Picture).unwrap().is_some());
+}
+
+/// The tiny picture that stands for a cleaned one is drawn with the same shaders as that.
+#[test]
+fn what_stands_for_a_cleaned_picture_is_drawn_like_it() {
+    use crate::denoise::{Show, stand_in};
+    let Some(gpu) = gpu() else { return };
+    for kind in KINDS {
+        let mut was = sized(&gpu, kind, 90, 50);
+        (was.full, was.alpha) = ((180, 100), if was.layout.has_alpha { AlphaMode::Premultiplied } else { was.alpha });
+        was.color.transfer = splice_media::Transfer::Hlg;
+        for show in [Show::Picture, Show::Removed] {
+            let made = crate::Denoiser::new(&gpu).run(&gpu, &was, &[], &noise(0.02, 0.01), show).unwrap().unwrap();
+            let like = stand_in(&gpu, &was, show).unwrap();
+            let said = |f: &GpuFrame| (f.width, f.height, f.full, f.alpha, f.color, f.layout.clone(), f.pack.clone());
+            assert_eq!(said(&made), said(&like), "{kind:?}, {show:?}");
+            assert_eq!(like.textures()[0].width(), 16);
+            for (what, colour) in colours() {
+                for finish in finishes() {
+                    let asks = |f: &GpuFrame| {
+                        let mut l = Layer::new(f, Affine::scale(0.4, 0.4));
+                        (l.colour, l.finish) = (colour.clone(), finish.clone());
+                        let mut ahead = Ahead::default();
+                        compositor(&gpu, settings()[0]).ahead(&gpu, &l, &mut ahead).unwrap();
+                        ahead.list
+                    };
+                    assert_eq!(asks(&made), asks(&like), "{kind:?}, {show:?}, {what}, {finish:?}");
+                }
+            }
+        }
+    }
 }

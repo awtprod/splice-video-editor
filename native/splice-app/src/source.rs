@@ -422,6 +422,7 @@ impl SourceMonitor {
                             self.status.clear();
                         }
                         (self.redraw, self.late) = (false, None);
+                        self.again = Default::default();
                     }
                     Ok(false) => drop(self.late.get_or_insert_with(Instant::now)),
                     Err(e) => {

@@ -252,8 +252,8 @@ fn nest_key(
 /// An uploaded picture and where its top-left goes in sequence pixels (titles; 0 for sources,
 /// which are placed by their transform).
 #[derive(Clone)]
-struct Picture {
-    frame: Arc<GpuFrame>,
+pub(crate) struct Picture {
+    pub(crate) frame: Arc<GpuFrame>,
     origin: (f64, f64),
     /// A title: its pixels to the sequence's one, and where its ink is.
     title: Option<(f64, [f64; 4])>,
@@ -261,23 +261,38 @@ struct Picture {
     rolls: bool,
     /// The file and source frame number it shows (files only; stabilisation looks its
     /// transform up, for that file).
-    number: Option<u64>,
-    path: Option<PathBuf>,
+    pub(crate) number: Option<u64>,
+    pub(crate) path: Option<PathBuf>,
     /// A camera RAW frame (developed): stabilisation is refused for it, as in the reference.
-    raw: bool,
+    pub(crate) raw: bool,
+    /// What the picture is, by its content (the uploaded frame's key; `None`: not known).
+    pub(crate) key: Option<(SourceId, u64)>,
+    /// The colour the file says it has, before the media item's own reading.
+    pub(crate) tags: Option<ColorInfo>,
 }
 
 impl Picture {
     fn at(frame: Arc<GpuFrame>) -> Picture {
-        Picture { frame, origin: (0.0, 0.0), title: None, rolls: false, number: None, path: None, raw: false }
+        Picture {
+            frame,
+            origin: (0.0, 0.0),
+            title: None,
+            rolls: false,
+            number: None,
+            path: None,
+            raw: false,
+            key: None,
+            tags: None,
+        }
     }
 
-    fn source(frame: Arc<GpuFrame>, number: u64, path: &Path) -> Picture {
-        Picture { number: Some(number), path: Some(path.to_path_buf()), ..Picture::at(frame) }
+    fn source(frame: Arc<GpuFrame>, key: (SourceId, u64), path: &Path, tags: ColorInfo) -> Picture {
+        let path = Some(path.to_path_buf());
+        Picture { number: Some(key.1), path, key: Some(key), tags: Some(tags), ..Picture::at(frame) }
     }
 
-    fn developed(frame: Arc<GpuFrame>) -> Picture {
-        Picture { raw: true, ..Picture::at(frame) }
+    fn developed(frame: Arc<GpuFrame>, key: (SourceId, u64)) -> Picture {
+        Picture { raw: true, key: Some(key), ..Picture::at(frame) }
     }
 }
 
@@ -345,13 +360,22 @@ impl TitleCache {
 }
 
 /// Small LRU of uploaded frames.
-struct GpuCache {
+pub(crate) struct GpuCache {
     capacity: usize,
     entries: VecDeque<((SourceId, u64), Arc<GpuFrame>)>,
 }
 
 impl GpuCache {
-    fn get(&mut self, key: (SourceId, u64)) -> Option<Arc<GpuFrame>> {
+    pub(crate) fn new(capacity: usize) -> GpuCache {
+        GpuCache { capacity, entries: VecDeque::new() }
+    }
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+    pub(crate) fn get(&mut self, key: (SourceId, u64)) -> Option<Arc<GpuFrame>> {
         let i = self.entries.iter().position(|(k, _)| *k == key)?;
         let e = self.entries.remove(i)?;
         let f = e.1.clone();
@@ -361,7 +385,7 @@ impl GpuCache {
     fn has(&self, key: (SourceId, u64)) -> bool {
         self.entries.iter().any(|(k, _)| *k == key)
     }
-    fn put(&mut self, key: (SourceId, u64), frame: Arc<GpuFrame>) {
+    pub(crate) fn put(&mut self, key: (SourceId, u64), frame: Arc<GpuFrame>) {
         self.entries.retain(|(k, _)| *k != key);
         self.entries.push_back((key, frame));
         while self.entries.len() > self.capacity.max(1) {
@@ -376,11 +400,11 @@ pub struct Engine {
     pub(crate) options: EngineOptions,
     pub(crate) pool: Arc<DecoderPool>,
     pub(crate) cache: Arc<FrameCache>,
-    uploader: Uploader,
+    pub(crate) uploader: Uploader,
     compositor: Compositor,
     canvas: Canvas,
     sources: HashMap<PathBuf, Source>,
-    gpu_frames: GpuCache,
+    pub(crate) gpu_frames: GpuCache,
     titles: TitleCache,
     black: Option<Arc<GpuFrame>>,
     /// Solid colours (the multicam viewer's tiles and borders).
@@ -432,7 +456,9 @@ pub struct Engine {
     selection_view: Option<(splice_model::ClipId, u8)>,
     captions: bool,
     /// How strictly the frame being drawn is planned (the export waits for analyses).
-    drawing: Strictness,
+    pub(crate) drawing: Strictness,
+    /// Noise reduction (`crate::denoise`).
+    pub(crate) denoise: crate::denoise::State,
     /// How many times the monitor's pictures are halved ([`Engine::set_reduce`]).
     pub(crate) reduce: u8,
     /// Some of `prefetched` stand in for frames that are late: what is drawn from them must not
@@ -491,7 +517,7 @@ impl Engine {
         compositor.settings.tone_map = Some(splice_render::ToneMap::default());
         let nest_frames = options.nest_frames;
         Engine {
-            gpu_frames: GpuCache { capacity: options.gpu_frames, entries: VecDeque::new() },
+            gpu_frames: GpuCache::new(options.gpu_frames),
             options,
             pool,
             cache,
@@ -526,6 +552,7 @@ impl Engine {
             selection_view: None,
             captions: false,
             drawing: Strictness::Monitor,
+            denoise: crate::denoise::State::new(gpu.summary.software),
             reduce: 0,
             standing_in: false,
         }
@@ -582,7 +609,7 @@ impl Engine {
     }
 
     /// The halvings in force for a frame drawn as `strict`.
-    fn reduce_for(&self, strict: Strictness) -> u8 {
+    pub(crate) fn reduce_for(&self, strict: Strictness) -> u8 {
         if strict == Strictness::Export { 0 } else { self.reduce }
     }
 
@@ -660,6 +687,7 @@ impl Engine {
     pub(crate) fn begin_frame(&mut self) {
         self.compositor.begin_frame();
         self.frame.set(self.frame.get() + 1);
+        self.denoise.tick(self.frame.get());
         if self.stamps.borrow().len() > 4096 {
             self.stamps.borrow_mut().clear();
         }
@@ -687,7 +715,8 @@ impl Engine {
         self.nests.entries.clear();
         self.black = None;
         self.solids.clear();
-        self.gpu_frames.entries.clear();
+        self.gpu_frames.clear();
+        self.denoise.clear();
         self.titles.kept.clear();
         self.titles.rolls.clear();
         self.prefetched.clear();
@@ -743,17 +772,30 @@ impl Engine {
     /// at once while they are made elsewhere, and [`Engine::can_go_on`] says when to draw it again.
     pub fn set_waits(&mut self, waits: bool) {
         self.compositor.set_waits(waits);
+        self.denoise.set_waits(waits);
     }
 
     /// Whether what the last frame lacked ([`EngineError::Preparing`]) is made.
     pub fn can_go_on(&self, gpu: &Gpu) -> bool {
-        self.compositor.can_go_on(gpu)
+        self.compositor.can_go_on(gpu) && self.denoise.can_go_on(gpu)
+    }
+
+    /// A picture begins: nothing is missing in it.
+    pub(crate) fn start_over(&mut self) {
+        self.compositor.start_over();
+        self.denoise.start_over();
+    }
+
+    /// Whether anything was missing for what was drawn since then.
+    fn unfinished(&self) -> bool {
+        self.compositor.unfinished() || self.denoise.unfinished()
     }
 
     /// Whether one of the graphics processor's programs could not be made since this was asked last:
     /// a frame drawn again after [`splice_render::PAUSE`] has them tried again.
     pub fn take_refused(&mut self) -> bool {
-        self.compositor.take_refused()
+        // (Both are asked.)
+        self.compositor.take_refused() | self.denoise.take_refused()
     }
 
     /// The decoded pictures held (cached, and queued by playback) and the decoders open.
@@ -880,7 +922,7 @@ impl Engine {
         Ok(())
     }
 
-    fn note(&mut self, notices: &[Notice]) {
+    pub(crate) fn note(&mut self, notices: &[Notice]) {
         for n in notices {
             if self.warned.insert(n.clone()) {
                 log::warn!("{n}");
@@ -902,11 +944,12 @@ impl Engine {
         if !self.in_session {
             self.begin_frame();
         }
-        self.compositor.start_over();
+        self.start_over();
         self.drawing = strict;
         let mut plan = plan::plan_frame(seq, frame, strict)?;
         // (A clip's matte or selection is looked at without them; an export never has one.)
-        let looked_at = self.matte_view.is_some() || self.selection_view.is_some();
+        let looked_at =
+            self.matte_view.is_some() || self.selection_view.is_some() || self.denoise.look_at(&mut plan, strict);
         if self.captions && (!looked_at || strict == Strictness::Export) {
             plan.ops.extend(crate::captions::layers(seq, plan.time).map(Op::Layer));
         }
@@ -919,6 +962,7 @@ impl Engine {
         let mut pictures: Vec<Option<Picture>> = Vec::new();
         for layer in plan.layers() {
             let p = self.picture(gpu, seq, &plan, layer, strict, &mut report)?;
+            let p = self.cleaned(gpu, layer, p, &mut report)?;
             pictures.push(p);
         }
         report.layers = pictures.iter().filter(|p| p.is_some()).count();
@@ -932,7 +976,7 @@ impl Engine {
 
     /// An error if anything is missing in what was drawn.
     pub(crate) fn finished(&self) -> Result<()> {
-        if self.compositor.unfinished() { Err(EngineError::Preparing) } else { Ok(()) }
+        if self.unfinished() { Err(EngineError::Preparing) } else { Ok(()) }
     }
 
     /// A nested sequence's frame (`plan`, of the nest held by `media` in `seq`) drawn at the
@@ -991,6 +1035,8 @@ impl Engine {
             let monitor = self.drawing == Strictness::Monitor;
             let views = monitor.then_some((&self.matte_view, &self.selection_view));
             format!("{:?}|{:?}|{views:?}", self.drawing, self.reduce_for(strict)).hash(&mut h);
+            // (While it plays, noise is reduced otherwise: `crate::denoise`.)
+            (self.quick_denoise() && crate::denoise::inside(plan)).then_some(self.denoise.live).hash(&mut h);
             key = h.finish();
         }
         // The export checks every stabilisation it draws (the analysis may have gone or its file
@@ -1004,13 +1050,14 @@ impl Engine {
             for n in &hit.notices {
                 report.notices.push(crate::nest::from_nest(n, m, &layer.clip));
             }
-            return Ok(Some(Picture::at(hit.frame)));
+            return Ok(Some(Picture { key: Some((SourceId(key), 0)), ..Picture::at(hit.frame) }));
         }
         let mut sub = FrameReport { frame: plan.frame, ..Default::default() };
         let failures = self.raw.failures;
         let mut pictures: Vec<Option<Picture>> = Vec::new();
         for l in plan.layers() {
             let p = self.picture(gpu, child, plan, l, strict, &mut sub)?;
+            let p = self.cleaned(gpu, l, p, &mut sub)?;
             pictures.push(p);
         }
         let t = Instant::now();
@@ -1050,13 +1097,14 @@ impl Engine {
         report.timings.composite_ms += sub.timings.composite_ms;
         report.dissolves += sub.dissolves;
         report.sources.extend(prefix(&sub.sources));
-        // (A title drawn before the fonts were read is drawn again, and so is a RAW clip that could not
-        // be read.)
-        let whole = !self.compositor.unfinished() && self.raw.failures == failures;
-        if cacheable && whole && !crate::title::waiting(&sub.notices) {
+        // (A title drawn before the fonts were read is drawn again, and so are a RAW clip that could not
+        // be read and one whose noise could not be reduced: it may be the next time.)
+        let failed = self.raw.failures != failures || self.denoise.failed;
+        let whole = cacheable && !crate::title::waiting(&sub.notices) && !self.unfinished() && !failed;
+        if whole {
             self.nests.put(key, NestEntry { frame: frame.clone(), sources: sub.sources, notices: sub.notices });
         }
-        Ok(Some(Picture::at(frame)))
+        Ok(Some(Picture { key: whole.then_some((SourceId(key), 0)), ..Picture::at(frame) }))
     }
 
     /// Draws a plan into `target` (or, after a dissolve, into the engine's other working
@@ -1874,6 +1922,7 @@ impl Engine {
                 }
             }
             let t1 = Instant::now();
+            self.run_up(layer, &path, time, pick);
             let (frame, id, n) = self.source_frame(&path, time, pick, self.reduce_for(strict))?;
             report.timings.decode_ms += t1.elapsed().as_secs_f64() * 1e3;
             report.sources.push((layer.clip.to_string(), path.display().to_string(), n));
@@ -1881,15 +1930,16 @@ impl Engine {
             let (color, known) = self.reading(m, layer, frame.color);
             let id = SourceId::with_color(id, &known);
             if let Some(g) = self.gpu_frames.get((id, n)) {
-                return Ok(Some(Picture::source(g, n, &path)));
+                return Ok(Some(Picture::source(g, (id, n), &path, frame.color)));
             }
             let mut frame = frame;
+            let tags = frame.color;
             frame.color = color;
             let t2 = Instant::now();
             let g = Arc::new(self.uploader.upload(gpu, &frame)?);
             report.timings.upload_ms += t2.elapsed().as_secs_f64() * 1e3;
             self.gpu_frames.put((id, n), g.clone());
-            Ok(Some(Picture::source(g, n, &path)))
+            Ok(Some(Picture::source(g, (id, n), &path, tags)))
         }
     }
 
@@ -2030,7 +2080,7 @@ impl Engine {
             }
             report.sources.push((layer.clip.to_string(), path.display().to_string(), n));
             if let Some(g) = self.gpu_frames.get((id, n)) {
-                return Ok(RawPicture::Drawn(Some(Picture::developed(g))));
+                return Ok(RawPicture::Drawn(Some(Picture::developed(g, (id, n)))));
             }
             let frame = self.raw.vendor_frame(path, &settings, quality, n, if export { 24 } else { 12 })?;
             report.timings.decode_ms += t0.elapsed().as_secs_f64() * 1e3;
@@ -2038,14 +2088,14 @@ impl Engine {
             let g = Arc::new(self.uploader.upload(gpu, &frame)?);
             report.timings.upload_ms += t2.elapsed().as_secs_f64() * 1e3;
             self.gpu_frames.put((id, n), g.clone());
-            return Ok(RawPicture::Drawn(Some(Picture::developed(g))));
+            return Ok(RawPicture::Drawn(Some(Picture::developed(g, (id, n)))));
         }
         let step = if export { 1 } else { settings.debayer.scale().max(1 << self.reduce) };
         if format == splice_raw::RawFormat::ProresRaw {
             let id = raw::source_id(identity ^ 0x9e0, &settings, step);
             report.sources.push((layer.clip.to_string(), path.display().to_string(), n));
             if let Some(g) = self.gpu_frames.get((id, n)) {
-                return Ok(RawPicture::Drawn(Some(Picture::developed(g))));
+                return Ok(RawPicture::Drawn(Some(Picture::developed(g, (id, n)))));
             }
             let f = self.raw.bayer_frame(path, n, if export { 24 } else { 12 })?;
             report.timings.decode_ms += t0.elapsed().as_secs_f64() * 1e3;
@@ -2060,7 +2110,7 @@ impl Engine {
             let g = Arc::new(debayer.develop(gpu, &plane, &develop, n)?);
             report.timings.upload_ms += t2.elapsed().as_secs_f64() * 1e3;
             self.gpu_frames.put((id, n), g.clone());
-            return Ok(RawPicture::Drawn(Some(Picture::developed(g))));
+            return Ok(RawPicture::Drawn(Some(Picture::developed(g, (id, n)))));
         }
         // CinemaDNG, decoded and developed here.
         if self.raw.refresh_if_changed(m, path, n, export)? {
@@ -2077,7 +2127,7 @@ impl Engine {
             .collect();
         if let Some(g) = self.gpu_frames.get((id, n)) {
             self.raw.prefetch(path, &ahead);
-            return Ok(RawPicture::Drawn(Some(Picture::developed(g))));
+            return Ok(RawPicture::Drawn(Some(Picture::developed(g, (id, n)))));
         }
         let decoded = self.raw.plane(path, n, &ahead)?;
         let d = decoded.as_ref().as_ref().map_err(|e| EngineError::Plan(e.clone()))?;
@@ -2099,7 +2149,7 @@ impl Engine {
         let g = Arc::new(debayer.develop(gpu, &d.plane, &develop, n)?);
         report.timings.upload_ms += t2.elapsed().as_secs_f64() * 1e3;
         self.gpu_frames.put((id, n), g.clone());
-        Ok(RawPicture::Drawn(Some(Picture::developed(g))))
+        Ok(RawPicture::Drawn(Some(Picture::developed(g, (id, n)))))
     }
 
     /// The monitor's picture for a RAW clip it cannot show, and why.
@@ -2118,11 +2168,11 @@ impl Engine {
         let slate = crate::raw::slate(m);
         let key = (SourceId(0x51a7e ^ u64::from(slate.width) << 32 ^ u64::from(slate.height) << 48), 0);
         if let Some(g) = self.gpu_frames.get(key) {
-            return Ok(RawPicture::Drawn(Some(Picture::developed(g))));
+            return Ok(RawPicture::Drawn(Some(Picture::developed(g, key))));
         }
         let g = Arc::new(self.uploader.upload(gpu, &slate)?);
         self.gpu_frames.put(key, g.clone());
-        Ok(RawPicture::Drawn(Some(Picture::developed(g))))
+        Ok(RawPicture::Drawn(Some(Picture::developed(g, key))))
     }
 
     /// Names the clip's settings its decoder cannot apply.
@@ -2251,7 +2301,7 @@ impl Engine {
             Ok(p) => p,
             Err(there) => {
                 tell(self, known.as_deref().unwrap_or_default(), report);
-                return Ok(RawPicture::Drawn(Some(Picture::developed(there))));
+                return Ok(RawPicture::Drawn(Some(Picture::developed(there, (id, n)))));
             }
         };
         report.timings.decode_ms += t0.elapsed().as_secs_f64() * 1e3;
@@ -2267,8 +2317,9 @@ impl Engine {
         let g = Arc::new(self.uploader.upload(gpu, &video)?);
         raw::bridge_done(video);
         report.timings.upload_ms += t1.elapsed().as_secs_f64() * 1e3;
-        self.gpu_frames.put((key(&color), n), g.clone());
-        Ok(RawPicture::Drawn(Some(Picture::developed(g))))
+        let key = (key(&color), n);
+        self.gpu_frames.put(key, g.clone());
+        Ok(RawPicture::Drawn(Some(Picture::developed(g, key))))
     }
 
     /// What every camera RAW layer of `plan` (nests inside included) develops from: its
@@ -2392,6 +2443,18 @@ impl Engine {
         (self.sources.len(), self.scratch.len())
     }
 
+    /// The key of a file's frames as they are decoded now (halved, for a monitor that asks for it),
+    /// and how many it has.
+    pub(crate) fn frames_of(&mut self, path: &Path) -> Result<(SourceId, u64)> {
+        let reduce = self.reduce_for(self.drawing);
+        self.open(path).map(|s| (SourceId::reduced(s.id, reduce), s.frames))
+    }
+
+    /// Engine frames begun (what is kept for a frame or two goes by it).
+    pub(crate) fn frame_count(&self) -> u64 {
+        self.frame.get()
+    }
+
     /// Whether `path` is open (its index read): [`Engine::locate`] answers without a demux pass.
     pub(crate) fn is_open(&self, path: &Path) -> bool {
         self.sources.contains_key(path)
@@ -2465,7 +2528,8 @@ impl Engine {
                 self.prefetched.retain(|(p, _), _| p != path);
                 // Uploaded frames are keyed with each media item's colour reading: all go (a
                 // rare event; they are uploaded again as they are shown).
-                self.gpu_frames.entries.clear();
+                self.gpu_frames.clear();
+                self.denoise.clear();
             }
         }
         if !self.sources.contains_key(path) {
@@ -2524,8 +2588,13 @@ impl Engine {
             let n = f.frame_number;
             return Ok((f, id, n));
         }
+        Ok((self.frame_numbered(path, id, n, reduce)?, id, n))
+    }
+
+    /// Decodes (or finds) frame `n` of `path`, halved up to `reduce` times, whose key is `id`.
+    pub(crate) fn frame_numbered(&mut self, path: &Path, id: SourceId, n: u64, reduce: u8) -> Result<VideoFrame> {
         if let Some(f) = self.cache.get(id, n) {
-            return Ok((f, id, n));
+            return Ok(f);
         }
         let (cache, pool) = (self.cache.clone(), self.pool.clone());
         let src = self.open(path)?;
@@ -2563,7 +2632,7 @@ impl Engine {
             }
         };
         self.cache.insert(id, &frame);
-        Ok((frame, id, n))
+        Ok(frame)
     }
 
     /// The decoded frame count and length of a source (for the export's handle checks).

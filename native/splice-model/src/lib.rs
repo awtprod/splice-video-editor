@@ -16,6 +16,7 @@
 //! This crate is pure data and logic: no media I/O, no interface, no `unsafe`.
 
 pub mod clips;
+pub mod denoise;
 pub mod edit;
 pub mod editorial;
 pub mod error;

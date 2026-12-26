@@ -8,14 +8,16 @@
 //!
 //! A [`Walk`] goes through a project this way, one frame at a time, from the playhead outwards: the
 //! frames at which what a clip takes can change ([`turns`]). While playing it also looks at each
-//! frame that comes in the next seconds: whatever changes in between is found there.
+//! frame that comes in the next seconds: whatever changes in between is found there. Last of all it
+//! has made what someone may do next to the clips at the playhead.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use splice_media::{AlphaMode, ColorInfo, Pixel, Plane, Time, VideoFrame, frame::layout_of};
+use splice_media::{AlphaMode, ColorInfo, Pixel, Plane, SourceId, Time, VideoFrame, frame::layout_of};
 use splice_model::{ClipId, Project, ValidProject, schema::ClipKind};
+use splice_render::denoise::MAX_NEAR;
 use splice_render::{Affine, Ahead, Gpu, GpuFrame, Layer, LayerColour};
 
 use super::{Engine, Picture, rgba_frame, solid};
@@ -115,17 +117,23 @@ impl Shape {
         let mut f = engine.uploader.upload(gpu, &frame)?;
         (f.alpha, f.width, f.height, f.full) = (self.alpha, width, height, self.full);
         f.sample_aspect_ratio = self.aspect;
-        let f = Arc::new(f);
-        if engine.ahead.stand_ins.len() >= KINDS {
-            engine.ahead.stand_ins.clear();
-        }
-        engine.ahead.stand_ins.insert(key, f.clone());
-        Ok(f)
+        Ok(engine.ahead.keep(key, f))
     }
 }
 
 /// Stand-ins kept.
 const KINDS: usize = 64;
+
+/// What is done next to the clips of a frame that is looked at.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Next {
+    /// They are drawn as they are.
+    Nothing,
+    /// A first grade, a first correction, a first hidden part.
+    Colour,
+    /// Their noise is reduced, or over more frames than it is.
+    Noise,
+}
 
 /// What the engine knows of its files, for pipelines ahead.
 #[derive(Default)]
@@ -143,6 +151,15 @@ impl Known {
     pub(super) fn clear(&mut self) {
         self.stand_ins.clear();
         self.chains.clear();
+    }
+
+    fn keep(&mut self, key: String, f: GpuFrame) -> Arc<GpuFrame> {
+        let f = Arc::new(f);
+        if self.stand_ins.len() >= KINDS {
+            self.stand_ins.clear();
+        }
+        self.stand_ins.insert(key, f.clone());
+        f
     }
 
     fn learn(&mut self, path: &Path, shape: Shape) {
@@ -183,16 +200,16 @@ impl Engine {
     }
 
     /// Adds the pipelines that frame `frame` of a sequence takes on a target of `size` to `into`,
-    /// for `Gpu::prepare`; with `likely` those of a first grade, a first correction and a first
-    /// hidden part of the clips on it instead. Nothing is decoded and nothing drawn. The files
-    /// whose pictures are not known yet: their layers are left out.
+    /// for `Gpu::prepare`, or those that what someone does next to the clips on it will take.
+    /// Nothing is decoded and nothing drawn. The files whose pictures are not known yet: their
+    /// layers are left out.
     fn ahead(
         &mut self,
         gpu: &Gpu,
         seq: &Project,
         frame: i64,
         size: (u32, u32),
-        likely: bool,
+        next: Next,
         into: &mut Ahead,
     ) -> Result<HashSet<PathBuf>> {
         let mut plan = plan::plan_frame(seq, frame, Strictness::Monitor)?;
@@ -200,7 +217,7 @@ impl Engine {
             plan.ops.extend(crate::captions::layers(seq, plan.time).map(Op::Layer));
         }
         std::mem::swap(&mut self.chains, &mut self.ahead.chains);
-        let known = self.ahead_plan(gpu, seq, &plan, size, likely, into);
+        let known = self.ahead_plan(gpu, seq, &plan, size, next, into);
         std::mem::swap(&mut self.chains, &mut self.ahead.chains);
         known
     }
@@ -211,17 +228,23 @@ impl Engine {
         seq: &Project,
         plan: &FramePlan,
         (ow, oh): (u32, u32),
-        likely: bool,
+        next: Next,
         into: &mut Ahead,
     ) -> Result<HashSet<PathBuf>> {
         let mut lacks = HashSet::new();
+        let mut all = Vec::new();
         for l in plan.layers() {
-            let Some(p) = self.stand_in(gpu, seq, plan, l, likely, into, &mut lacks)? else { continue };
+            if let Some(p) = self.stand_in(gpu, seq, plan, l, next, into, &mut lacks)? {
+                self.with_noise_reduced(gpu, l, p, next, into, &mut all)?;
+            }
+        }
+        let likely = next == Next::Colour;
+        for (l, p) in &all {
             let mut colour = self.colour(seq, l, &p.frame)?;
             if l.content == Content::Adjustment {
                 if !likely && l.opacity > 0.0 && (colour.is_some() || l.is_finished()) {
                     let finish = match l.is_finished() {
-                        true => Some(self.finish(seq, l, &p, plan.height)?.unwrap_or_default()),
+                        true => Some(self.finish(seq, l, p, plan.height)?.unwrap_or_default()),
                         false => None,
                     };
                     let windowed = l.adjusts_in_a_window(colour.as_ref());
@@ -229,11 +252,11 @@ impl Engine {
                 }
                 continue;
             }
-            let mut finish = self.finish(seq, l, &p, plan.height)?;
+            let mut finish = self.finish(seq, l, p, plan.height)?;
             if likely && (l.content == Content::Black || p.title.is_some()) {
                 continue;
             }
-            let mut fx = self.layer_masks(seq, l, &p, false);
+            let mut fx = self.layer_masks(seq, l, p, false);
             if let Some(s) = l.fx.as_ref().and_then(|x| x.stabilize.as_ref()).filter(|_| !p.raw)
                 && (self.stab_ready.contains(&s.analysis)
                     || self.stabilizer.as_ref().is_some_and(|z| z.finished(&s.analysis)))
@@ -241,7 +264,7 @@ impl Engine {
                 let inner = Affine::scale(1.01, 1.01);
                 fx.get_or_insert_default().stabilised = Some(splice_render::Stabilised { inner });
             }
-            let mut drawn = Layer { fx, ..self.layer(plan, l, &p, ow, oh) };
+            let mut drawn = Layer { fx, ..self.layer(plan, l, p, ow, oh) };
             for (colour, blurred) in match likely {
                 false => vec![(colour.take(), None)],
                 true => likely_colours(),
@@ -254,6 +277,65 @@ impl Engine {
         Ok(lacks)
     }
 
+    /// The ways a layer whose picture is `p` is drawn, for what noise reduction does to it: as it is
+    /// and cleaned (while playing it may be either, `crate::denoise`), and as what is taken out. Adds
+    /// what the cleaning takes to `into`.
+    fn with_noise_reduced(
+        &mut self,
+        gpu: &Gpu,
+        l: &LayerPlan,
+        p: Picture,
+        next: Next,
+        into: &mut Ahead,
+        all: &mut Vec<(LayerPlan, Picture)>,
+    ) -> Result<()> {
+        use splice_render::denoise::{self, Show};
+        let video = matches!(l.content, Content::Video { .. });
+        let filmed = video || matches!(l.content, Content::Still { .. } | Content::Nested { .. });
+        let on = l.denoise.is_some() && l.content != Content::Black;
+        let sides = match next {
+            Next::Noise if !filmed => return Ok(()),
+            // (As it is when it is switched on, and then as many as there may be.)
+            Next::Noise if video && on => MAX_NEAR / 2,
+            Next::Noise if video => splice_model::denoise::FRAMES.into(),
+            _ => crate::denoise::sides_at_rest(l).into(),
+        };
+        if !on && next != Next::Noise {
+            all.push((l.clone(), p));
+            return Ok(());
+        }
+        let near = if p.raw { 0 } else { 2 * sides };
+        for show in [Show::Picture, Show::Removed] {
+            // (A picture that cannot be cleaned says so when it is drawn.)
+            if denoise::ahead(&p.frame, near, show, into).is_err() {
+                all.push((l.clone(), p));
+                return Ok(());
+            }
+            let f = &p.frame;
+            let key = format!(
+                "{show:?} {} {} {:?} {:?} {:?} {:?} {:?}",
+                f.width, f.height, f.full, f.alpha, f.sample_aspect_ratio, f.color, f.layout
+            );
+            let made = match self.ahead.stand_ins.get(&key) {
+                Some(made) => made.clone(),
+                None => self.ahead.keep(key, denoise::stand_in(gpu, f, show)?),
+            };
+            let mut l = l.clone();
+            if show == Show::Removed {
+                // (Nobody grades it.)
+                if next == Next::Colour {
+                    continue;
+                }
+                crate::denoise::only_noise(&mut l);
+            }
+            if on && self.denoise.too_large(f) {
+                all.push((l.clone(), p.clone()));
+            }
+            all.push((l, Picture { frame: made, ..p.clone() }));
+        }
+        Ok(())
+    }
+
     /// A picture like the layer's (`None`: it has none, or what it is like is not known).
     #[allow(clippy::too_many_arguments)]
     fn stand_in(
@@ -262,7 +344,7 @@ impl Engine {
         seq: &Project,
         plan: &FramePlan,
         l: &LayerPlan,
-        likely: bool,
+        next: Next,
         into: &mut Ahead,
         lacks: &mut HashSet<PathBuf>,
     ) -> Result<Option<Picture>> {
@@ -285,9 +367,9 @@ impl Engine {
                 let by = 1 << self.reduce;
                 let size = (plan.width.div_ceil(by), plan.height.div_ceil(by));
                 if let Some(child) = m.nested_project.as_deref()
-                    && !likely
+                    && next == Next::Nothing
                 {
-                    lacks.extend(self.ahead_plan(gpu, child, plan, size, false, into)?);
+                    lacks.extend(self.ahead_plan(gpu, child, plan, size, next, into)?);
                 }
                 let Some(shape) = Shape::nested(size, (plan.width, plan.height)) else { return Ok(None) };
                 return Ok(Some(Picture::at(shape.stand_in(self, gpu, 0)?)));
@@ -318,9 +400,9 @@ impl Engine {
                 let size = super::bridge_size(shape.size, super::bridge_scale(&settings, self.reduce));
                 let color = super::bridge_reading(&settings, &[], l);
                 let shape = Shape { color, size, full: size, ..(*shape).clone() };
-                return Ok(Some(Picture::developed(shape.stand_in(self, gpu, 0)?)));
+                return Ok(Some(Picture::developed(shape.stand_in(self, gpu, 0)?, (SourceId(0), 0))));
             }
-            return Ok(Some(Picture::developed(shape.stand_in(self, gpu, 0)?)));
+            return Ok(Some(Picture::developed(shape.stand_in(self, gpu, 0)?, (SourceId(0), 0))));
         }
         let (color, _) = self.reading(m, l, shape.color);
         let shape = Shape { color, ..(*shape).clone() };
@@ -442,6 +524,8 @@ pub struct Walk {
     lacking: HashMap<PathBuf, HashSet<i64>>,
     /// The frame whose clips may be changed next.
     likely: Option<i64>,
+    /// (Nobody changes a clip's noise reduction then.)
+    playing: bool,
     /// While playing: frames that come soon, the next one first, and how far that goes.
     coming: VecDeque<i64>,
     reached: Option<i64>,
@@ -459,7 +543,7 @@ impl Walk {
     pub fn follow(&mut self, project: &ValidProject, time: Time, view: ((u32, u32), u8)) {
         let p: &Project = project;
         let here = p.frame_rate.frame_floor(time);
-        self.likely = Some(here);
+        (self.likely, self.playing) = (Some(here), false);
         let before = self.project.replace(project.clone());
         let drawn = self.views.contains(&view);
         self.view = view;
@@ -514,9 +598,14 @@ impl Walk {
             self.look(engine, gpu, f, false);
         } else if let (Some(f), Some(project)) = (self.likely.take(), &self.project) {
             let mut into = Ahead::default();
-            for view in &self.views {
-                // (A frame that cannot be planned says so when it is drawn.)
-                let _ = ahead(engine, gpu, project, f, *view, true, &mut into);
+            for next in [Next::Colour, Next::Noise] {
+                if next == Next::Noise && self.playing {
+                    break;
+                }
+                for view in &self.views {
+                    // (A frame that cannot be planned says so when it is drawn.)
+                    let _ = ahead(engine, gpu, project, f, *view, next, &mut into);
+                }
             }
             gpu.prepare(into, false);
         } else {
@@ -537,7 +626,7 @@ impl Walk {
             if self.seen.contains(&(frame, view.1)) {
                 continue;
             }
-            match ahead(engine, gpu, project, frame, *view, false, &mut into) {
+            match ahead(engine, gpu, project, frame, *view, Next::Nothing, &mut into) {
                 Ok(files) if files.is_empty() => drop(self.seen.insert((frame, view.1))),
                 Ok(files) => files.into_iter().for_each(|f| {
                     self.lacking.entry(f).or_default().insert(frame);
@@ -552,6 +641,7 @@ impl Walk {
     /// [`LOOKAHEAD`] from here take is made before all else. It looks at the last of them now, and
     /// [`Walk::step`] at those before it that nobody has looked at.
     pub fn play(&mut self, engine: &mut Engine, gpu: &Gpu, time: Time, rate: f64) {
+        self.playing = true;
         let Some(p) = self.project.as_deref() else { return };
         let (here, end) = (p.frame_rate.frame_floor(time), p.frame_rate.frame_floor(p.timeline_end()));
         let far = here + (p.frame_rate.as_f64() * LOOKAHEAD * rate) as i64;
@@ -588,11 +678,11 @@ fn ahead(
     project: &Project,
     frame: i64,
     (size, reduce): View,
-    likely: bool,
+    next: Next,
     into: &mut Ahead,
 ) -> Result<HashSet<PathBuf>> {
     let now = std::mem::replace(&mut engine.reduce, reduce);
-    let lacks = engine.ahead(gpu, project, frame, size, likely, into);
+    let lacks = engine.ahead(gpu, project, frame, size, next, into);
     engine.reduce = now;
     lacks
 }

@@ -11,10 +11,11 @@ use std::sync::Arc;
 use super::Ids;
 use super::ops::{Ctx, Outcome};
 use super::project_ops::takes_input;
+use crate::denoise::{Denoise, Noise};
 use crate::error::Result;
 use crate::ids::ClipId;
 use crate::input_color::{InputColor, asks, set_ask, space_name};
-use crate::schema::{Media, Project};
+use crate::schema::{Clip, Media, Project};
 use crate::time::Time;
 use crate::valid::ValidProject;
 
@@ -58,6 +59,43 @@ fn answer(p: &mut Project, plays: &dyn Fn(&Media) -> bool, color: Option<&InputC
             answer(n, plays, color);
         }
     }
+}
+
+/// Whether a clip of `p` or of a sequence nested in it has its noise still to be measured, and is one
+/// that `of` picks out.
+fn noisy(p: &Project, of: &dyn Fn(&Project, &Clip) -> bool) -> bool {
+    let here = |c: &Arc<Clip>| c.denoise.as_ref().is_some_and(Denoise::unmeasured) && of(p, c);
+    p.clips.iter().any(here) || p.media.iter().any(|m| m.nested_project.as_deref().is_some_and(|n| noisy(n, of)))
+}
+
+fn tell_noise(p: &mut Project, of: &dyn Fn(&Project, &Clip) -> bool, noise: &Noise) {
+    let here = |c: &Arc<Clip>| c.denoise.as_ref().is_some_and(Denoise::unmeasured) && of(p, c);
+    let which: Vec<usize> = p.clips.iter().enumerate().filter(|(_, c)| here(c)).map(|(i, _)| i).collect();
+    for i in which {
+        if let Some(d) = &mut p.clips.make_mut(i).denoise {
+            d.noise = Some(noise.clone());
+        }
+    }
+    for item in &mut p.media {
+        if item.nested_project.as_deref().is_some_and(|n| noisy(n, of))
+            && let Some(n) = Arc::make_mut(item).nested_project.as_deref_mut()
+        {
+            tell_noise(n, of, noise);
+        }
+    }
+}
+
+fn with_noise(p: &Project, of: &dyn Fn(&Project, &Clip) -> bool, noise: &Noise) -> Option<Project> {
+    noisy(p, of).then(|| {
+        let mut next = p.clone();
+        tell_noise(&mut next, of, noise);
+        next
+    })
+}
+
+/// `p` told as [`Editor::clip_noise`] tells an editor's states (`None`: it has no such clip).
+pub fn told_noise(p: &ValidProject, of: &dyn Fn(&Project, &Clip) -> bool, noise: &Noise) -> Option<ValidProject> {
+    with_noise(p, of, noise).map(ValidProject::checked_edit)
 }
 
 /// Items changed by what is no edit. States share their media, and share the changed ones.
@@ -192,6 +230,12 @@ impl Editor {
                 next
             })
         })
+    }
+    /// Gives every clip whose noise is still to be measured ([`Denoise::unmeasured`]) and that `of`
+    /// picks out what was measured, in every state, undone and redone ones too, and in the sequences
+    /// nested in them: it joins the step that switched it on. False when there was none.
+    pub fn clip_noise(&mut self, of: &dyn Fn(&Project, &Clip) -> bool, noise: &Noise) -> bool {
+        self.revise(&mut |state| with_noise(state, of, noise))
     }
     /// The files of every state, undone and redone ones too, by other names (`None`: as it is):
     /// what they are called is no edit. False when none has another.

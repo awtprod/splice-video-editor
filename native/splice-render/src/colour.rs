@@ -1084,6 +1084,7 @@ mod tests {
 
     #[test]
     fn the_caches_keep_only_so_many() {
+        let _one = crate::gpu::one_device();
         let Ok(gpu) = Gpu::new(&crate::GpuOptions { software: true, ..Default::default() }) else { return };
         let mut cache = ColourCache::new(&gpu);
         // As a drag of a correction's slider with a gain on the clip does: every picture another.

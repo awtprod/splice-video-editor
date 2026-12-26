@@ -107,6 +107,7 @@ fn every_field() -> Clip {
         title_style: Some(json!({"x": 40, "y": 60, "fontFamily": "DM Sans", "fontSize": 6, "align": "left",
             "color": "#ff0000", "strokeColor": "#00ff00", "strokeWidth": 2, "anything": 1})),
         finish: serde_json::from_value(json!({"blur": {"amount": 1}, "grain": {"amount": 5, "seed": 2}})).unwrap(),
+        denoise: serde_json::from_value(json!({"luma": 80})).unwrap(),
         color: Some(ClipColor {
             brightness: Some(80.0),
             contrast: Some(120.0),
@@ -532,6 +533,7 @@ fn a_new_premiere_project_refuses_what_it_would_drop_too() {
     let secondary = json!([{"id": 1, "name": "Skin", "correction": {"exposure": 1}}]);
     refused(&new(json!({"color": {"secondaries": secondary}})), "Secondary corrections");
     refused(&new(json!({"finish": {"blur": {"amount": 2}}})), ": Its blur, sharpening and grain cannot");
+    refused(&new(json!({"denoise": {"luma": 80}})), ": Its noise reduction cannot");
     // A look Premiere's title has no place for here is named; what is off or as it always is, is
     // nothing to lose.
     let style = json!({"box": true, "boxRadius": 2, "letterSpacing": 10, "fontWeight": 700, "strokeWidth": 2});

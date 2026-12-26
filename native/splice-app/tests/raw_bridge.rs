@@ -24,6 +24,10 @@ fn main() -> std::process::ExitCode {
     {
         return splice_braw::serve::serve(Path::new(library), !more.is_empty());
     }
+    if args.iter().any(|a| a == "--list") {
+        println!("a_clip_recovers_when_its_file_is_good: test\na_clip_being_opened_goes_with_its_project: test");
+        return std::process::ExitCode::SUCCESS;
+    }
     let dir = common::scratch("raw-bridge");
     // SAFETY: nothing else runs yet.
     unsafe {
@@ -56,7 +60,7 @@ fn program(dir: &Path) -> std::path::PathBuf {
             format!("#!/bin/sh\nLD_LIBRARY_PATH=\"$LD_LIBRARY_PATH:{more}\" exec \"{}\" \"$@\"\n", own.display());
         std::fs::write(&script, text).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        return script;
+        script
     }
     #[cfg(not(unix))]
     {
