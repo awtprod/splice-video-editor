@@ -4,7 +4,7 @@
 //! drains every frame.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
@@ -75,6 +75,21 @@ pub struct ProbeInfo {
     /// A camera RAW original (`splice-raw`): its format id and what the file recorded (the
     /// clip's RAW settings default to these).
     pub raw: Option<(String, serde_json::Value)>,
+    /// Why its picture cannot be shown, though it can be imported (camera RAW with no decoder here,
+    /// or one its decoder cannot open).
+    pub no_picture: Option<String>,
+    /// What reading it hung on, where it has no picture: it is read again when that has changed.
+    pub seen: Option<crate::raw_again::Seen>,
+}
+
+/// What the message after an import adds for clips without a picture: the reason, of the first.
+pub fn without_picture<'a>(items: impl IntoIterator<Item = &'a ProbeInfo>) -> Option<String> {
+    let mut why = items.into_iter().filter_map(|i| i.no_picture.as_deref());
+    let first = why.next()?;
+    Some(match why.count() {
+        0 => first.to_owned(),
+        n => format!("{first} (So with {n} more.)"),
+    })
 }
 
 impl ProbeInfo {
@@ -147,12 +162,14 @@ impl Prober {
                         Err(_) => return,
                     };
                     let Ok(job) = job else { return };
+                    // (Before the look at the generation: closing changes that first.)
+                    let over = splice_raw::bridge::pool().until_ended();
                     if job.generation != current.load(Ordering::Acquire) {
                         // Queued for a document that has since been closed.
                         pending.fetch_sub(1, Ordering::AcqRel);
                         continue;
                     }
-                    let result = std::panic::catch_unwind(|| probe(&job.path))
+                    let result = std::panic::catch_unwind(|| probe_until(&job.path, &over))
                         .unwrap_or_else(|_| Err("the probe failed unexpectedly".into()));
                     let r = ProbeResult { media: job.media, path: job.path, generation: job.generation, result };
                     if tx.send(r).is_err() {
@@ -252,20 +269,40 @@ pub fn media_in_folder(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// How long a file's sound is (it is read through).
+fn length_of(a: &mut AudioDecoder) -> Time {
+    let (rate, mut end) = (a.info().rate, 0i64);
+    while let Ok(Some(b)) = a.next_block() {
+        end = end.max(b.first_sample + (b.samples.len() / b.channels.max(1) as usize) as i64);
+    }
+    Time::from_ratio_round(i128::from(end), i128::from(rate.max(1))).unwrap_or(Time::ZERO)
+}
+
 /// Probes a camera RAW original (a CinemaDNG frame stands for its whole sequence).
-fn probe_raw(path: &Path, name: String) -> Result<ProbeInfo, String> {
-    let p = splice_raw::probe::probe(path, None).map_err(|e| format!("{name}: {e}"))?;
+fn probe_raw(path: &Path, name: String, cancel: &AtomicBool) -> Result<ProbeInfo, String> {
+    let seen = crate::raw_again::Seen::of(path);
+    let p = splice_raw::probe::probe_until(path, None, cancel).map_err(|e| format!("{name}: {e}"))?;
     let frame_rate = p.rate.as_deref().and_then(|r| {
         let (n, d) = r.split_once('/')?;
         Some((n.trim().parse::<i64>().ok()?, d.trim().parse::<i64>().ok()?))
     });
     let frames = p.frame_count.unwrap_or(1);
+    // A .braw holds its own sound, which FFmpeg reads.
+    let mut sound = (p.raw_format == "braw").then(|| AudioDecoder::open(path, None).ok()).flatten();
+    let (audio_channels, audio_rate) = sound.as_ref().map_or((0, 0), |a| (u32::from(a.info().channels), a.info().rate));
     let duration = match frame_rate {
         _ if p.still => Time::ZERO,
+        // Nothing here reads its picture yet: as long as its sound, so that it can be cut already.
+        None if sound.is_some() => sound.as_mut().map_or(Time::ZERO, length_of),
         Some((n, d)) if n > 0 && d > 0 => {
             Time::from_ratio_round(frames as i128 * d as i128, n as i128).unwrap_or(Time::ZERO)
         }
         _ => Time::ZERO,
+    };
+    // (Of a .braw the bridge reads, its size is known; what another decoder gives shows when it does.)
+    let shape = match (p.raw_format.as_str(), p.width, p.height) {
+        ("braw", Some(w), Some(h)) => splice_engine::Shape::of_braw((w, h)),
+        _ => None,
     };
     Ok(ProbeInfo {
         path: path.to_path_buf(),
@@ -278,25 +315,32 @@ fn probe_raw(path: &Path, name: String) -> Result<ProbeInfo, String> {
         height: p.height.unwrap_or(0),
         display: (p.width.unwrap_or(0), p.height.unwrap_or(0)),
         codec: p.raw_format_label.clone(),
-        audio_channels: 0,
-        audio_rate: 0,
+        audio_channels,
+        audio_rate,
         timecode: p.timecode.clone(),
         colour: None,
         thumb: None,
-        shape: None,
+        shape,
         recorded_as: None,
         full_range: false,
         peaks: None,
         raw: Some((p.raw_format.clone(), p.raw_defaults.clone())),
+        seen: (!p.raw_decoder_available).then_some(seen),
+        no_picture: p.raw_decoder_message.filter(|_| !p.raw_decoder_available),
     })
 }
 
 /// Probes one file (blocking).
 pub fn probe(path: &Path) -> Result<ProbeInfo, String> {
+    probe_until(path, &AtomicBool::new(false))
+}
+
+/// [`probe`]; what takes a process of its own is given up when `cancel` is set.
+fn probe_until(path: &Path, cancel: &AtomicBool) -> Result<ProbeInfo, String> {
     splice_media::init();
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     if splice_raw::vendor::detect(path).is_some() {
-        return probe_raw(path, name);
+        return probe_raw(path, name, cancel);
     }
     let options = VideoOptions { hw: HwPreference::Software, threads: Some(2), ..Default::default() };
     match VideoDecoder::open(path, &options) {
@@ -350,6 +394,8 @@ pub fn probe(path: &Path) -> Result<ProbeInfo, String> {
                 full_range,
                 peaks: None,
                 raw: None,
+                no_picture: None,
+                seen: None,
             })
         }
         Err(video_error) => {
@@ -408,6 +454,8 @@ pub fn probe(path: &Path) -> Result<ProbeInfo, String> {
                 full_range: false,
                 peaks: Some(Arc::new(peaks)),
                 raw: None,
+                no_picture: None,
+                seen: None,
             })
         }
     }

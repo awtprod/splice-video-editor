@@ -707,6 +707,11 @@ impl SpliceApp {
         if r.clicked() {
             self.focus = Focus::Source;
         }
+        if let (Some(rect), Some(why)) =
+            (self.source_rect, self.source.engine.as_ref().and_then(|e| e.no_picture.as_deref()))
+        {
+            crate::notices::over_picture(ui, rect, why);
+        }
         if !self.source.video && self.source.media.is_some() {
             ui.painter().text(
                 r.rect.center(),
@@ -793,7 +798,8 @@ impl SpliceApp {
                 }
             }
             if !self.source.status.is_empty() {
-                ui.label(RichText::new(&self.source.status).small().color(theme::WARN));
+                let words = RichText::new(&self.source.status).small().color(theme::WARN);
+                ui.add(egui::Label::new(words).truncate()).on_hover_text(&self.source.status);
             } else if let Some(wait) = self.source.preparing() {
                 ui.label(RichText::new(wait).small().color(theme::WARN));
             }
@@ -818,6 +824,9 @@ impl SpliceApp {
         let r = self.monitor_image(ui, true, aspect, 2.0);
         if let Some(rect) = self.program_rect {
             self.draw_split(ui, rect);
+            if let Some(why) = crate::notices::no_picture(self.program.renderer.notices()) {
+                crate::notices::over_picture(ui, rect, why);
+            }
             self.effects_overlay(ui, rect);
             self.secondaries_overlay(ui, rect);
             self.title_overlay(ui, rect);
@@ -865,25 +874,26 @@ impl SpliceApp {
             if let Some(wait) = preparing {
                 ui.label(RichText::new(wait).small().color(theme::WARN));
             }
-            ui.label(
-                RichText::new(format!(
-                    "{} · {} · {:.1} ms",
-                    self.program.renderer.name(),
-                    self.program.audio.status(),
-                    self.program.view.last_ms
-                ))
-                .small()
-                .color(theme::MUTED),
-            );
             if !state.is_empty() {
-                ui.label(RichText::new(state).small().color(theme::WARN));
+                ui.add(egui::Label::new(RichText::new(&state).small().color(theme::WARN)).truncate())
+                    .on_hover_text(&state);
             }
             let notices = self.program.renderer.notices();
             if let Some(first) = notices.first() {
                 let more = if notices.len() > 1 { format!(" (+{} more)", notices.len() - 1) } else { String::new() };
-                let all: Vec<String> = notices.iter().map(ToString::to_string).collect();
-                ui.label(RichText::new(format!("{first}{more}")).small().color(theme::WARN))
-                    .on_hover_text(all.join("\n"));
+                let all: Vec<String> = notices.iter().map(|n| crate::notices::said(&p, n)).collect();
+                let words = RichText::new(format!("{}{more}", crate::notices::said(&p, first)));
+                ui.add(egui::Label::new(words.small().color(theme::WARN)).truncate()).on_hover_text(all.join("\n"));
+            }
+            // What is of interest to nobody but us is what a narrow window cuts off.
+            let ours = format!(
+                "{} · {} · {:.1} ms",
+                self.program.renderer.name(),
+                self.program.audio.status(),
+                self.program.view.last_ms
+            );
+            if ui.available_width() > 40.0 {
+                ui.add(egui::Label::new(RichText::new(ours).small().color(theme::MUTED)).truncate());
             }
         });
     }

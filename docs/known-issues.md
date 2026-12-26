@@ -33,6 +33,13 @@ What is not built at all is listed under [What it lacks](../README.md#what-it-la
   monitor.** The writing cannot be read in it, and the export does not have it. Meanwhile, make the monitor
   larger to judge the picture, or put the correction on the clip itself.
 
+- **Blackmagic RAW has not been tried with a real clip or a real library**, only with a stand-in written for
+  the tests. If a clip has no picture, words over the monitor say why. `splice raw check CLIP.braw --report report.txt`
+  tries your library and one clip and writes a report without paths or serial numbers, which helps if you open
+  an issue. Meanwhile, if it does not work, render the clip to ProRes in DaVinci Resolve.
+- **Blackmagic RAW larger than 16384 pixels a side** (the 17K cameras) is refused with words, and all of it is
+  decoded on the processor: choose a lower quality for the monitor if 6K or 8K does not play smoothly.
+
 ### In both
 
 - **Exports waiting in the render queue are not kept** (the queue is on `dev`). Quitting asks first;

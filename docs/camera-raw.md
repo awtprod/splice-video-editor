@@ -1,5 +1,37 @@
 # Camera RAW
 
+> **This page describes the [reference application](../README.md#the-reference-application), except for the next section.** The native editor develops CinemaDNG and ProRes RAW itself, and finds the other makers' decoders in the same places; it has no Inspector for RAW settings yet.
+
+## Blackmagic RAW in the native editor (after alpha.1)
+
+**You need Blackmagic's own library, once.** Install Blackmagic RAW, free from [blackmagicdesign.com/support](https://www.blackmagicdesign.com/support/), or DaVinci Resolve. Splice finds it by itself; there is nothing to set. If there are several, it uses the newest that works: the one with the latest interface, then the highest version number, or the latest file date where one of them does not tell its version. **File > RAW decoders…** and `splice raw decoders` say whether it was found, where, and which version. Splice contains nothing of Blackmagic's.
+
+> **No real `.braw` file and no real Blackmagic library has been tried yet.** The way to talk to the library comes from Blackmagic's public manual and other people's published programs. Everything around it was tested with a stand-in library written for the tests. To try your own computer and one clip in one go, run `splice raw check CLIP.braw --report report.txt`. The report has no paths, names, timecodes or serial numbers in it, so you can attach it to an issue.
+
+**What happens.** Import a `.braw` like any other file; its sound and length are there even without the library. Splice starts a small program of its own (`splice-braw`) for each open clip, which loads the library and develops frames at the quality of the program monitor, and at full size for the export. If the library crashes or hangs, only that program ends: Splice starts another, and if that does not help the monitor says why in words, and an export stops with the reason. It never exports a wrong frame.
+
+**A clip that cannot be read yet.** You can import a clip while it is still being copied, or before the library is there, and put it on the timeline. While such a clip is in the project, Splice looks at its file and at the library every two seconds. When one of them has changed and then stays as it is, Splice reads the clip again: its length, rate and size come into the bin, and the monitors show it. You need not import it again or restart. The clips already on the timeline keep the length you gave them. A clip that keeps changing is opened three times in five seconds at most, and once more when it has been left alone for a second; until then the monitor shows it as it was and says so.
+
+**A library that hangs.** If one of several libraries does not answer, Splice uses one that works after two seconds. It leaves the other alone for ten minutes. Alone, a library has 30 seconds to load.
+
+**Frames the camera dropped.** If the library says that the camera dropped a frame while it recorded, Splice shows the frame before it (at the start of a clip, the next one), in the monitor and in the export, so picture and sound stay together. The monitor says so, and the export's report names the frames, counted from 0 at the start of the file. This is the only case in which one frame stands for another: any other failure stops the export.
+
+**Colour: leave it alone and it looks right.** Without settings of its own, a clip is developed as *Blackmagic Film Gen 5* in *Blackmagic Wide Gamut Gen 5*, and Splice turns that into the timeline's colours. The combinations:
+
+| You want | Colour space and gamma of the clip | Input colour | Input LUT |
+|---|---|---|---|
+| The normal picture (default) | not set | not set | none |
+| Your own LUT made for Blackmagic Film Gen 5 | not set | not set | your LUT; it gets the log picture |
+| The library's own finished picture | for example `Rec.709` and `Rec.709` | not set | none |
+
+A project whose clips have RAW settings (made in the reference application) keeps them: ISO, exposure, Kelvin, tint, colour space, gamma and highlight recovery, or the camera's own values where the clip says *Camera Metadata*. A `.sidecar` beside the clip is applied by the library itself and counts as the camera's values. What the library refuses is named: "… can't apply … — exported with camera values".
+
+**Your own choice still wins.** A path set in **File > RAW decoders…**, `SPLICE_BRAW_SDK` or `SPLICE_RAW_DECODERS`, and a `braw-decode` on your `PATH` are used before the installed library, in this order. The path can name a program that speaks [the contract below](#the-splice-raw-decoder-contract), or Blackmagic's library (`BlackmagicRawAPI.dll`, `libBlackmagicRawAPI.so`) or its folder. If what you named does not work, Splice says so and does not quietly take another. If it is not there any more, the window says that, too, and Splice looks by itself. It never looks for the library in the current folder or beside the footage.
+
+**Limits.** Library releases 3.0 to 6.0 are known; older ones are refused with the advice to install the current one. What counts is the interface a library names, not its version, which some releases do not tell ("version unknown"). A library with an interface Splice does not know, or one that turns out to answer in another way than that interface does, is refused in words, because calling it wrongly could crash. Decoding uses the processor, not the graphics card. Pictures more than 16384 pixels wide or high (the 17K cameras) are refused. RAW settings cannot be changed in the native editor yet, RAW clips have no thumbnails there, Splice makes no proxies of them, and they cannot be stabilised. If one does not play smoothly, choose a lower quality for the monitor, or render it to ProRes or DNxHR in DaVinci Resolve and edit that. Anamorphic clips are shown as they were recorded, not widened. Clips that play share 384 MB for the pictures they ask for ahead. That is no limit for all of them together: each clip always gets the picture it shows and the next one, 170 MB each at 6K in full size, so nine such clips can take 3 GB (by calculation). Nine 6K clips at half size, with the stand-in library, held 607 MB of pictures at most, and all of Splice took 1.7 GB. Two seconds after you stop, none are held. Windows and Linux only.
+
+## In the reference application
+
 Splice imports camera RAW as RAW: the clip keeps its original file, its real metadata and its own decode settings, and export develops the original at full resolution. What you can do depends on the format:
 
 - **Built in (no install):** CinemaDNG and Apple ProRes RAW.

@@ -112,6 +112,10 @@ pub fn from_nest(n: &Notice, media: &Media, clip: &ClipId) -> Notice {
         kind: match &n.kind {
             NoticeKind::NotRenderedYet(what) => NoticeKind::NotRenderedYet(format!("{what}{place}")),
             NoticeKind::Warning(what) => NoticeKind::Warning(format!("{what}{place}")),
+            NoticeKind::NoPicture(why) => NoticeKind::NoPicture(format!("{why}{place}")),
+            NoticeKind::Dropped { file, first, last, shown } => {
+                NoticeKind::Dropped { file: format!("{file}{place}"), first: *first, last: *last, shown: *shown }
+            }
         },
     }
 }

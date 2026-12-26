@@ -98,14 +98,15 @@ pub fn told_noise(p: &ValidProject, of: &dyn Fn(&Project, &Clip) -> bool, noise:
     with_noise(p, of, noise).map(ValidProject::checked_edit)
 }
 
-/// Files by other names. States share their media, and share the renamed ones.
-struct FileNames<'a> {
-    name: &'a dyn Fn(&str) -> Option<String>,
+/// Items changed by what is no edit. States share their media, and share the changed ones.
+struct Revised<'a> {
+    /// An item (its nested sequence aside) as it is from now on; `None`: as it was.
+    new: &'a dyn Fn(&Media) -> Option<Media>,
     /// By the item's address; the item is kept, so that no other gets it.
     seen: HashMap<*const Media, (Arc<Media>, Arc<Media>)>,
 }
 
-impl FileNames<'_> {
+impl Revised<'_> {
     fn project(&mut self, p: &Project) -> Option<Project> {
         let media: Vec<Arc<Media>> = p.media.iter().map(|m| self.item(m)).collect();
         let changed = media.iter().zip(&p.media).any(|(a, b)| !Arc::ptr_eq(a, b));
@@ -113,30 +114,36 @@ impl FileNames<'_> {
     }
 
     fn item(&mut self, m: &Arc<Media>) -> Arc<Media> {
-        if let Some((_, renamed)) = self.seen.get(&Arc::as_ptr(m)) {
-            return renamed.clone();
+        if let Some((_, new)) = self.seen.get(&Arc::as_ptr(m)) {
+            return new.clone();
         }
-        let of = |v: &str| (self.name)(v);
-        let (src, path, original) =
-            (of(&m.src), m.path.as_deref().and_then(of), m.original_src.as_deref().and_then(of));
         let nested = m.nested_project.as_deref().and_then(|n| self.project(n));
-        let mut renamed = m.clone();
-        if src.is_some() || path.is_some() || original.is_some() || nested.is_some() {
-            let r = Arc::make_mut(&mut renamed);
-            r.src = src.unwrap_or_else(|| m.src.clone());
-            r.path = path.or(r.path.take());
-            r.original_src = original.or(r.original_src.take());
-            r.nested_project = nested.map(Box::new).or(r.nested_project.take());
+        let mut new = (self.new)(m).map_or_else(|| m.clone(), Arc::new);
+        if let Some(n) = nested {
+            Arc::make_mut(&mut new).nested_project = Some(Box::new(n));
         }
-        self.seen.insert(Arc::as_ptr(m), (m.clone(), renamed.clone()));
-        renamed
+        self.seen.insert(Arc::as_ptr(m), (m.clone(), new.clone()));
+        new
     }
+}
+
+/// An item with its files by other names.
+fn renamed(m: &Media, name: &dyn Fn(&str) -> Option<String>) -> Option<Media> {
+    let (src, path, original) =
+        (name(&m.src), m.path.as_deref().and_then(name), m.original_src.as_deref().and_then(name));
+    (src.is_some() || path.is_some() || original.is_some()).then(|| {
+        let mut r = m.clone();
+        r.src = src.unwrap_or(r.src);
+        r.path = path.or(r.path);
+        r.original_src = original.or(r.original_src);
+        r
+    })
 }
 
 /// `p` with its files, and those of the sequences nested in it, by other names (`None` from
 /// `name`: as it is). `None` when no name is another.
 pub fn renamed_files(p: &ValidProject, name: &dyn Fn(&str) -> Option<String>) -> Option<ValidProject> {
-    FileNames { name, seen: HashMap::new() }.project(p).map(ValidProject::checked_edit)
+    Revised { new: &|m| renamed(m, name), seen: HashMap::new() }.project(p).map(ValidProject::checked_edit)
 }
 
 impl Editor {
@@ -233,8 +240,14 @@ impl Editor {
     /// The files of every state, undone and redone ones too, by other names (`None`: as it is):
     /// what they are called is no edit. False when none has another.
     pub fn rename_files(&mut self, name: &dyn Fn(&str) -> Option<String>) -> bool {
-        let mut names = FileNames { name, seen: HashMap::new() };
-        self.revise(&mut |state| names.project(state))
+        self.revise_media(&|m| renamed(m, name))
+    }
+    /// Items as they are from now on (`None`: as they were) in every state, undone and redone ones
+    /// too, and in the sequences nested in them: what a file says of itself, once it can be read, is
+    /// no edit. False when none changed.
+    pub fn revise_media(&mut self, new: &dyn Fn(&Media) -> Option<Media>) -> bool {
+        let mut items = Revised { new, seen: HashMap::new() };
+        self.revise(&mut |state| items.project(state))
     }
     /// Changes something that is no edit in every state, undone and redone ones too.
     fn revise(&mut self, f: &mut dyn FnMut(&Project) -> Option<Project>) -> bool {

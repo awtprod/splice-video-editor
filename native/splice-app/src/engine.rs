@@ -790,6 +790,7 @@ fn render_thread(
         let project: &splice_model::schema::Project = &key.project;
         engine.set_matte_view(key.aux.matte.clone());
         engine.set_reduce(key.halvings);
+        engine.stop_raw_on(splice_raw::bridge::pool().until_ended());
         shared.proxies.store(key.proxies, Ordering::Relaxed);
         engine.set_selection_view(key.aux.selection.clone());
         engine.set_noise_view(key.aux.noise.clone());

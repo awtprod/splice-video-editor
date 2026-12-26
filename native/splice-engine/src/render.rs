@@ -382,6 +382,9 @@ impl GpuCache {
         self.entries.push_back(e);
         Some(f)
     }
+    fn has(&self, key: (SourceId, u64)) -> bool {
+        self.entries.iter().any(|(k, _)| *k == key)
+    }
     pub(crate) fn put(&mut self, key: (SourceId, u64), frame: Arc<GpuFrame>) {
         self.entries.retain(|(k, _)| *k != key);
         self.entries.push_back((key, frame));
@@ -472,6 +475,35 @@ enum RawPicture {
 
 /// Frames of a DNG source read ahead of the one drawn.
 const RAW_AHEAD: i64 = 6;
+
+/// Dropped frames passed over, for one picture, in looking for one the camera has not dropped. Each is
+/// asked for once, takes the library no time, and can be cancelled in between; this many is a file
+/// that lies about its length.
+const MOST_DROPPED: u32 = 1 << 20;
+
+/// At what fraction of its size (1 / this) a monitor has a Blackmagic RAW clip developed.
+fn bridge_scale(settings: &splice_raw::RawSettings, reduce: u8) -> u32 {
+    settings.debayer.scale().max(1 << reduce).min(8)
+}
+
+/// The size of the pictures it then gets.
+fn bridge_size((w, h): (u32, u32), scale: u32) -> (u32, u32) {
+    use splice_raw::bridge::wire::scaled;
+    (scaled(w, scale), scaled(h, scale))
+}
+
+/// How a layer's picture from the installed library is read: as the input colour chosen for it, or
+/// as what its settings (but for those the library `refused`) make of it.
+fn bridge_reading(settings: &splice_raw::RawSettings, refused: &[&str], layer: &LayerPlan) -> ColorInfo {
+    let lut = layer.colour.as_ref().is_some_and(|c| c.input.is_some());
+    match &layer.input {
+        Some(i) => {
+            let plain = splice_render::debayer::developed_color();
+            plain.with_override(&input_reading(i, &plain, &plain))
+        }
+        None => crate::raw::bridge_color(settings, refused, lut),
+    }
+}
 
 impl Engine {
     pub fn new(gpu: &Gpu, options: EngineOptions) -> Engine {
@@ -568,6 +600,12 @@ impl Engine {
     /// [`Strictness::Export`] frames (exports, stills) are always drawn from whole pictures.
     pub fn set_reduce(&mut self, times: u8) {
         self.reduce = times.min(splice_media::reduce::MAX_HALVINGS);
+    }
+
+    /// Camera RAW clips are read no further once `cancel` is set (the project was closed): the frame
+    /// ends with [`EngineError::Cancelled`].
+    pub fn stop_raw_on(&mut self, cancel: Arc<std::sync::atomic::AtomicBool>) {
+        self.raw.cancel = Some(cancel);
     }
 
     /// The halvings in force for a frame drawn as `strict`.
@@ -1015,6 +1053,7 @@ impl Engine {
             return Ok(Some(Picture { key: Some((SourceId(key), 0)), ..Picture::at(hit.frame) }));
         }
         let mut sub = FrameReport { frame: plan.frame, ..Default::default() };
+        let failures = self.raw.failures;
         let mut pictures: Vec<Option<Picture>> = Vec::new();
         for l in plan.layers() {
             let p = self.picture(gpu, child, plan, l, strict, &mut sub)?;
@@ -1058,9 +1097,10 @@ impl Engine {
         report.timings.composite_ms += sub.timings.composite_ms;
         report.dissolves += sub.dissolves;
         report.sources.extend(prefix(&sub.sources));
-        // (A title drawn before the fonts were read is drawn again.)
-        // (Nor is one kept whose noise could not be reduced: it may be the next time.)
-        let whole = cacheable && !crate::title::waiting(&sub.notices) && !self.unfinished() && !self.denoise.failed;
+        // (A title drawn before the fonts were read is drawn again, and so are a RAW clip that could not
+        // be read and one whose noise could not be reduced: it may be the next time.)
+        let failed = self.raw.failures != failures || self.denoise.failed;
+        let whole = cacheable && !crate::title::waiting(&sub.notices) && !self.unfinished() && !failed;
         if whole {
             self.nests.put(key, NestEntry { frame: frame.clone(), sources: sub.sources, notices: sub.notices });
         }
@@ -1867,10 +1907,14 @@ impl Engine {
             };
             let mut path = path;
             if let Some(format) = self.raw.format(m, &path) {
+                let failures = self.raw.failures;
                 match self.raw_picture(gpu, seq, m, layer, &path, format, time, pick, strict, report)? {
                     RawPicture::Drawn(p) => {
                         if let Some(p) = &p {
-                            self.ahead.developed(&path, &p.frame);
+                            match self.raw.bridge_size(&path).filter(|_| self.raw.failures == failures) {
+                                Some(size) => self.ahead.braw(&path, size),
+                                None => self.ahead.developed(&path, &p.frame),
+                            }
                         }
                         return Ok(p);
                     }
@@ -1957,7 +2001,11 @@ impl Engine {
         // A frame whose file changed on disk (a repaired frame, a replaced clip, in place)
         // reopens the source first: its identity, and every cache key, changes with it.
         let shown = raw::frame_at(self.raw.open(m, path, format)?, time, pick);
-        self.raw.refresh_if_changed(m, path, shown)?;
+        self.raw.refresh_if_changed(m, path, shown, export)?;
+        if !export && self.raw.still_changing(path) {
+            let words = format!("{name} is still being written: the picture is of what it was a moment ago.");
+            self.say(layer, &[words], report);
+        }
         let (missing, gaps, tool, identity, still, mut n) = {
             let src = self.raw.open(m, path, format)?;
             let missing = match &src.kind {
@@ -1974,6 +2022,13 @@ impl Engine {
             };
             (missing, gaps, tool, src.identity, src.still, raw::frame_at(src, time, pick))
         };
+        let unreadable = match self.raw.source(path).map(|s| &s.kind) {
+            Some(Kind::Unreadable(why)) => Some(why.clone()),
+            _ => None,
+        };
+        if let Some(why) = unreadable {
+            return if export { Err(EngineError::Plan(why)) } else { self.raw_slate(gpu, m, layer, why, report) };
+        }
         if let Some(message) = missing {
             if let Some(proxy) =
                 m.extra.get("rawAttachedProxy").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).and_then(|s| {
@@ -1989,16 +2044,7 @@ impl Engine {
             if export {
                 return Err(EngineError::Plan(message));
             }
-            let n = Notice { clip: Some(layer.clip.clone()), kind: NoticeKind::Warning(message) };
-            self.note(std::slice::from_ref(&n));
-            report.notices.push(n);
-            let key = (SourceId(identity ^ 0x51a7e), 0);
-            if let Some(g) = self.gpu_frames.get(key) {
-                return Ok(RawPicture::Drawn(Some(Picture::developed(g, key))));
-            }
-            let g = Arc::new(self.uploader.upload(gpu, &raw::slate(m))?);
-            self.gpu_frames.put(key, g.clone());
-            return Ok(RawPicture::Drawn(Some(Picture::developed(g, key))));
+            return self.raw_slate(gpu, m, layer, message, report);
         }
         let settings = match raw::settings_for(clip, m, format) {
             Ok(s) => s,
@@ -2019,36 +2065,13 @@ impl Engine {
             self.note(std::slice::from_ref(&w));
             report.notices.push(w);
         }
+        if matches!(self.raw.source(path).map(|s| &s.kind), Some(Kind::Bridge(_))) {
+            return self.bridge_picture(gpu, m, layer, clip, path, &settings, n, strict, report);
+        }
         if let Some(tool) = tool {
             let ignored = splice_raw::vendor::unapplied(tool, &settings, &raw::present_keys(clip));
             if settings.decode_using_clip && !ignored.is_empty() {
-                let names: Vec<&str> = ignored
-                    .iter()
-                    .map(|k| match *k {
-                        "iso" => "ISO",
-                        "kelvin" => "color temperature",
-                        "colorSpace" => "color space",
-                        "highlightRecovery" => "highlight recovery",
-                        "debayer" => "debayer quality",
-                        other => other,
-                    })
-                    .collect();
-                let who = clip
-                    .and_then(|c| c.extra.get("name").and_then(|v| v.as_str()).map(str::to_owned))
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| {
-                        Path::new(&m.name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
-                    });
-                let w = Notice {
-                    clip: Some(layer.clip.clone()),
-                    kind: NoticeKind::Warning(format!(
-                        "{who}: {} can't apply {} — exported with camera values",
-                        tool.name(),
-                        names.join(", ")
-                    )),
-                };
-                self.note(std::slice::from_ref(&w));
-                report.notices.push(w);
+                self.raw_unapplied(m, layer, clip, tool.name(), &ignored, report);
             }
             let quality = if export { splice_raw::settings::Debayer::Full } else { settings.debayer };
             let id = raw::source_id(identity ^ 0x7e4d, &settings, quality.scale());
@@ -2090,7 +2113,7 @@ impl Engine {
             return Ok(RawPicture::Drawn(Some(Picture::developed(g, (id, n)))));
         }
         // CinemaDNG, decoded and developed here.
-        if self.raw.refresh_if_changed(m, path, n)? {
+        if self.raw.refresh_if_changed(m, path, n, export)? {
             n = n.min(self.raw.source(path).map_or(0, |s| s.frames.saturating_sub(1)));
         }
         let src = self.raw.source(path).ok_or_else(|| EngineError::Plan("RAW source closed".into()))?;
@@ -2129,6 +2152,176 @@ impl Engine {
         Ok(RawPicture::Drawn(Some(Picture::developed(g, (id, n)))))
     }
 
+    /// The monitor's picture for a RAW clip it cannot show, and why.
+    fn raw_slate(
+        &mut self,
+        gpu: &Gpu,
+        m: &splice_model::schema::Media,
+        layer: &LayerPlan,
+        why: String,
+        report: &mut FrameReport,
+    ) -> Result<RawPicture> {
+        let n = Notice { clip: Some(layer.clip.clone()), kind: NoticeKind::NoPicture(why) };
+        self.note(std::slice::from_ref(&n));
+        report.notices.push(n);
+        self.raw.failures += 1;
+        let slate = crate::raw::slate(m);
+        let key = (SourceId(0x51a7e ^ u64::from(slate.width) << 32 ^ u64::from(slate.height) << 48), 0);
+        if let Some(g) = self.gpu_frames.get(key) {
+            return Ok(RawPicture::Drawn(Some(Picture::developed(g, key))));
+        }
+        let g = Arc::new(self.uploader.upload(gpu, &slate)?);
+        self.gpu_frames.put(key, g.clone());
+        Ok(RawPicture::Drawn(Some(Picture::developed(g, key))))
+    }
+
+    /// Names the clip's settings its decoder cannot apply.
+    fn raw_unapplied(
+        &mut self,
+        m: &splice_model::schema::Media,
+        layer: &LayerPlan,
+        clip: Option<&splice_model::schema::Clip>,
+        tool: &str,
+        ignored: &[&str],
+        report: &mut FrameReport,
+    ) {
+        let who = clip
+            .and_then(|c| c.extra.get("name").and_then(|v| v.as_str()).map(str::to_owned))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                Path::new(&m.name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+            });
+        // What Splice switches off for every clip, so that the picture is what the settings say.
+        for (key, what) in [("clipLut", "the clip's own LUT"), ("gamutCompression", "the gamut compression")] {
+            if ignored.contains(&key) {
+                self.say(layer, &[format!("{who}: {tool} does not switch off {what}")], report);
+            }
+        }
+        let ignored: Vec<&str> =
+            ignored.iter().copied().filter(|k| !matches!(*k, "clipLut" | "gamutCompression")).collect();
+        if ignored.is_empty() {
+            return;
+        }
+        let names: Vec<&str> = ignored
+            .iter()
+            .map(|k| match *k {
+                "iso" => "ISO",
+                "kelvin" => "color temperature",
+                "colorSpace" => "color space",
+                "highlightRecovery" => "highlight recovery",
+                "debayer" => "debayer quality",
+                other => other,
+            })
+            .collect();
+        let words = format!("{who}: {tool} can't apply {} — exported with camera values", names.join(", "));
+        self.say(layer, &[words], report);
+    }
+
+    /// A Blackmagic RAW picture, developed by the installed library in the bridge's process.
+    #[allow(clippy::too_many_arguments)]
+    fn bridge_picture(
+        &mut self,
+        gpu: &Gpu,
+        m: &splice_model::schema::Media,
+        layer: &LayerPlan,
+        clip: Option<&splice_model::schema::Clip>,
+        path: &Path,
+        settings: &splice_raw::RawSettings,
+        n: u64,
+        strict: Strictness,
+        report: &mut FrameReport,
+    ) -> Result<RawPicture> {
+        use crate::raw;
+        let export = strict == Strictness::Export;
+        let t0 = Instant::now();
+        let identity = self.raw.source(path).map_or(0, |s| s.identity);
+        let scale = if export { 1 } else { bridge_scale(settings, self.reduce) };
+        let source = raw::source_id(identity ^ 0xb4a3, settings, scale);
+        // The picture's colour is known with the library's answer to the settings, which is the same
+        // for all of a clip's frames.
+        let color_of = |refused: &[&str]| bridge_reading(settings, refused, layer);
+        let key = |c: &ColorInfo| {
+            let known = ColorOverride {
+                matrix: Some(c.matrix),
+                range: Some(c.range),
+                primaries: Some(c.primaries),
+                transfer: Some(c.transfer),
+            };
+            SourceId::with_color(source, &known)
+        };
+        let tell = |e: &mut Engine, refused: &[&str], report: &mut FrameReport| {
+            // (The camera's values are not the user's to miss; the rest is asked for in every clip.)
+            let camera = |k: &str| matches!(k, "iso" | "exposure" | "kelvin" | "tint" | "highlightRecovery");
+            let ignored: Vec<&str> =
+                refused.iter().copied().filter(|k| settings.decode_using_clip || !camera(k)).collect();
+            if !ignored.is_empty() {
+                e.raw_unapplied(m, layer, clip, "Blackmagic's library", &ignored, report);
+            }
+        };
+        let known = self.raw.refused.get(&source).cloned();
+        let id = key(&color_of(known.as_deref().unwrap_or_default()));
+        // The frame itself, or the one that stands for it if the camera dropped it.
+        let (wanted, mut asked) = (n, 0);
+        let (n, picture) = loop {
+            let shown = self.raw.stand_in(path, wanted).filter(|_| asked <= MOST_DROPPED);
+            let Some(shown) = shown else {
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let why = match asked > MOST_DROPPED {
+                    true => {
+                        format!("{name}: the camera dropped frame {wanted} and more than {MOST_DROPPED} beside it.")
+                    }
+                    false => format!("{name}: the camera dropped every frame of this clip."),
+                };
+                return if export { Err(EngineError::Plan(why)) } else { self.raw_slate(gpu, m, layer, why, report) };
+            };
+            if known.is_some()
+                && let Some(g) = self.gpu_frames.get((id, shown))
+            {
+                let have = &self.gpu_frames;
+                self.raw.bridge_ahead(path, settings, scale, wanted, |k| have.has((id, k)));
+                break (shown, Err(g));
+            }
+            let have = &self.gpu_frames;
+            match self.raw.bridge_frame(path, settings, scale, shown, wanted, export, |k| have.has((id, k))) {
+                Ok(Some(p)) => break (shown, Ok(p)),
+                Ok(None) => asked += 1,
+                Err(EngineError::Plan(why)) if !export => return self.raw_slate(gpu, m, layer, why, report),
+                Err(e) => return Err(e),
+            }
+        };
+        report.sources.push((layer.clip.to_string(), path.display().to_string(), n));
+        if n != wanted {
+            let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let kind = NoticeKind::Dropped { file, first: wanted, last: wanted, shown: n };
+            let notice = Notice { clip: Some(layer.clip.clone()), kind };
+            self.note(std::slice::from_ref(&notice));
+            report.notices.push(notice);
+        }
+        let picture = match picture {
+            Ok(p) => p,
+            Err(there) => {
+                tell(self, known.as_deref().unwrap_or_default(), report);
+                return Ok(RawPicture::Drawn(Some(Picture::developed(there, (id, n)))));
+            }
+        };
+        report.timings.decode_ms += t0.elapsed().as_secs_f64() * 1e3;
+        let refused = picture.unapplied.clone();
+        tell(self, &refused, report);
+        let color = color_of(&refused);
+        if self.raw.refused.len() > 256 {
+            self.raw.refused.clear();
+        }
+        self.raw.refused.insert(source, refused);
+        let t1 = Instant::now();
+        let video = raw::bridge_video(picture, color);
+        let g = Arc::new(self.uploader.upload(gpu, &video)?);
+        raw::bridge_done(video);
+        report.timings.upload_ms += t1.elapsed().as_secs_f64() * 1e3;
+        let key = (key(&color), n);
+        self.gpu_frames.put(key, g.clone());
+        Ok(RawPicture::Drawn(Some(Picture::developed(g, key))))
+    }
+
     /// What every camera RAW layer of `plan` (nests inside included) develops from: its
     /// clip's settings, its source's fingerprint (refreshed first if the frame it shows changed
     /// on disk) and the debayer scale `strict` uses. Part of the nest cache key.
@@ -2152,7 +2345,7 @@ impl Engine {
                     let Some(format) = self.raw.format(m, &path) else { continue };
                     let clip = seq.clip(&l.clip).map(|c| c.as_ref());
                     let n = crate::raw::frame_at(self.raw.open(m, &path, format)?, time, pick);
-                    self.raw.refresh_if_changed(m, &path, n)?;
+                    self.raw.refresh_if_changed(m, &path, n, strict == Strictness::Export)?;
                     let identity = self.raw.source(&path).map_or(0, |s| s.identity);
                     let settings = crate::raw::settings_for(clip, m, format).ok();
                     let step = match (&settings, strict) {
@@ -2214,6 +2407,9 @@ impl Engine {
     ) -> Option<()> {
         let format = self.raw.format(m, path)?;
         self.raw_step = if step == 0 { 1 } else { step };
+        if self.raw.warm(path, format) {
+            return Some(());
+        }
         let Ok(src) = self.raw.open(m, path, format) else { return Some(()) };
         let n = crate::raw::frame_at(src, time, pick) as i64;
         let frames = src.frames as i64;

@@ -35,6 +35,10 @@ pub struct Shape {
     size: (u32, u32),
     full: (u32, u32),
     aspect: Option<splice_media::Rational>,
+    /// Of a camera RAW clip that is developed to the clip's settings: the size is the clip's whole
+    /// one, and how large its pictures come and how they are read is each clip's
+    /// ([`super::bridge_reading`]).
+    by_clip: bool,
 }
 
 impl Shape {
@@ -46,7 +50,15 @@ impl Shape {
             size: if f.halvings > 0 { f.full } else { (f.width, f.height) },
             full: f.full,
             aspect: f.sample_aspect_ratio,
+            by_clip: false,
         }
+    }
+
+    /// Of a Blackmagic RAW clip of this size, developed by the installed library.
+    pub fn of_braw(size: (u32, u32)) -> Option<Shape> {
+        let color = splice_render::debayer::developed_color();
+        let layout = layout_of(Pixel::RGBA64LE)?;
+        Some(Shape { layout, color, alpha: AlphaMode::None, size, full: size, aspect: None, by_clip: true })
     }
 
     /// Whether the frame's picture is of this kind.
@@ -64,13 +76,14 @@ impl Shape {
             size: (f.width, f.height),
             full: f.full,
             aspect: f.sample_aspect_ratio,
+            by_clip: false,
         }
     }
 
     /// Of the proxy of a file whose pictures are like this (`splice_media::proxy`).
     fn proxy(&self) -> Option<Shape> {
         let layout = layout_of(Pixel::YUV422P10LE)?;
-        Some(Shape { layout, size: splice_media::proxy::size(self.full, 1), ..self.clone() })
+        Some(Shape { layout, size: splice_media::proxy::size(self.full, 1), by_clip: false, ..self.clone() })
     }
 
     /// Its size when it is asked to be halved `reduce` times.
@@ -85,7 +98,7 @@ impl Shape {
     fn nested(size: (u32, u32), full: (u32, u32)) -> Option<Shape> {
         let color = ColorInfo { range: splice_media::Range::Limited, ..rgba_frame(1, 1, vec![0; 4]).color };
         let layout = layout_of(Pixel::RGBA64LE)?;
-        Some(Shape { layout, color, alpha: AlphaMode::Premultiplied, size, full, aspect: None })
+        Some(Shape { layout, color, alpha: AlphaMode::Premultiplied, size, full, aspect: None, by_clip: false })
     }
 
     /// A picture of 16 by 16 of this kind that says it has this size, halved `reduce` times.
@@ -166,6 +179,16 @@ impl Known {
     pub(super) fn developed(&mut self, path: &Path, frame: &GpuFrame) {
         if !self.shapes.contains_key(path) {
             self.learn(path, Shape::made(frame));
+        }
+    }
+
+    /// One the installed library developed: its clip is of this size, whatever was thought before
+    /// (a slate may have stood for it).
+    pub(super) fn braw(&mut self, path: &Path, size: (u32, u32)) {
+        if !self.shapes.get(path).is_some_and(|s| s.by_clip && s.size == size)
+            && let Some(shape) = Shape::of_braw(size)
+        {
+            self.learn(path, shape);
         }
     }
 }
@@ -369,7 +392,16 @@ impl Engine {
             }
         };
         // (A developed picture has its colour already.)
-        if self.raw.format(m, &path).is_some() {
+        if let Some(format) = self.raw.format(m, &path) {
+            let clip = seq.clip(&l.clip).map(|c| c.as_ref());
+            if shape.by_clip
+                && let Ok(settings) = crate::raw::settings_for(clip, m, format)
+            {
+                let size = super::bridge_size(shape.size, super::bridge_scale(&settings, self.reduce));
+                let color = super::bridge_reading(&settings, &[], l);
+                let shape = Shape { color, size, full: size, ..(*shape).clone() };
+                return Ok(Some(Picture::developed(shape.stand_in(self, gpu, 0)?, (SourceId(0), 0))));
+            }
             return Ok(Some(Picture::developed(shape.stand_in(self, gpu, 0)?, (SourceId(0), 0))));
         }
         let (color, _) = self.reading(m, l, shape.color);

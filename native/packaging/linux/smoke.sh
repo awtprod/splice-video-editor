@@ -41,7 +41,7 @@ version=$(dpkg-query -W -f '${Version}' $name)
 app_version=${version%%+*}
 app_version=${app_version//\~/-}
 echo "installed $name $version"
-for p in splice-app splice splice-audio splice-aaf splice-interchange splice-nleprojects splice-player; do
+for p in splice-app splice splice-audio splice-aaf splice-interchange splice-nleprojects splice-player splice-braw; do
     [ -x "/usr/bin/$p" ] || fail "/usr/bin/$p missing"
     if ldd "/usr/lib/$name/$p" | grep -q 'not found'; then
         ldd "/usr/lib/$name/$p" | grep 'not found'
@@ -78,6 +78,13 @@ done
 splice --version
 splice-app --version | tee "$out/version.txt"
 grep -q "^splice-app $app_version " "$out/version.txt" || fail "splice-app --version does not say $app_version"
+
+# Its own Blackmagic RAW helper runs from the package, and asks for the library the user has to install.
+splice-braw --version
+splice raw decoders | grep -q 'Install Blackmagic RAW' || fail "splice raw decoders does not say what to install for Blackmagic RAW"
+if find "/usr/lib/$name" \( -iname '*standin*' -o -iname '*BlackmagicRawAPI*' \) | grep .; then
+    fail "the package holds a library that must not be in it"
+fi
 
 step "file type and menu entry"
 desktop-file-validate /usr/share/applications/$id.desktop

@@ -22,7 +22,7 @@ sorts before `0.2.0`.
 Every package has the same tree:
 
 ```text
-splice-app  splice  splice-audio  splice-aaf  splice-interchange  splice-nleprojects  splice-player
+splice-app  splice  splice-audio  splice-aaf  splice-interchange  splice-nleprojects  splice-player  splice-braw
 lib/lib{avcodec,avformat,avutil,swresample,swscale}-splice.so.N    Linux ($ORIGIN/lib rpath)
 {avcodec,avformat,avutil,swresample,swscale}-N.dll                 Windows, next to the programs
 README.txt

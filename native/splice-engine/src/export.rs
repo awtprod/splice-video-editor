@@ -745,11 +745,7 @@ fn encode_frames(
             let t0 = Instant::now();
             let (texture, encoding, r) =
                 engine.render_frame(gpu, seq, frame, seq.width, seq.height, Strictness::Export)?;
-            for n in r.notices {
-                if !report.notices.contains(&n) {
-                    report.notices.push(n);
-                }
-            }
+            r.notices.into_iter().for_each(|n| crate::add_notice(&mut report.notices, n));
             let next = engine.planes_submit(gpu, &texture, encoding, color, format)?;
             render_ms += t0.elapsed().as_secs_f64() * 1e3;
             if let Some(previous) = pending.replace(next) {

@@ -1,0 +1,39 @@
+[package]
+name = "splice-braw"
+description = "Splice's Blackmagic RAW bridge: loads the BlackmagicRawAPI library the user has installed, in a process of its own, and hands Splice developed frames. Nothing of Blackmagic's is in it."
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+name = "splice_braw"
+
+[[bin]]
+name = "splice-braw"
+path = "src/main.rs"
+
+[dependencies]
+splice-raw.workspace = true
+
+[target.'cfg(any(unix, windows))'.dependencies]
+# dlopen, dup2, _exit (MIT OR Apache-2.0).
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# LoadLibraryEx with a closed search list, BSTR and VARIANT (MIT OR Apache-2.0).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_LibraryLoader", "Win32_System_Ole", "Win32_System_Threading", "Win32_System_Variant"] }
+
+[dev-dependencies]
+# The library the tests load in Blackmagic's place.
+splice-braw-standin = { path = "../splice-braw-standin" }
+splice-engine.workspace = true
+splice-model.workspace = true
+splice-render.workspace = true
+splice-media.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

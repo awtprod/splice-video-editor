@@ -68,6 +68,8 @@ pub enum Purpose {
     ExportFile,
     /// The FFmpeg program for H.264 and HEVC (goes back to the preferences).
     FfmpegProgram,
+    /// The program or library that reads a camera RAW format (goes back to its window).
+    RawDecoder(String),
 }
 
 impl Purpose {
@@ -92,6 +94,7 @@ impl Purpose {
             Purpose::ExportCaptions => "captions-export",
             Purpose::ExportFile => "export",
             Purpose::FfmpegProgram => "ffmpeg",
+            Purpose::RawDecoder(_) => "raw-decoder",
         }
     }
     fn title(&self) -> &'static str {
@@ -115,6 +118,7 @@ impl Purpose {
             Purpose::ExportCaptions => "Export captions",
             Purpose::ExportFile => "Export to",
             Purpose::FfmpegProgram => "Choose the FFmpeg program",
+            Purpose::RawDecoder(_) => "Choose the RAW decoder",
         }
     }
     /// A file is written under a typed name (asks before replacing one).
@@ -138,6 +142,10 @@ impl Purpose {
             Purpose::OpenPremiere => "A Premiere Pro project (.prproj).",
             Purpose::ImportTimeline => "An FCPXML, FCP 7 XML, EDL or OTIO timeline.",
             Purpose::Import => "Video, sound and still files. Ctrl+click to choose several.",
+            Purpose::RawDecoder(id) if id == "braw" => {
+                "Blackmagic's library (BlackmagicRawAPI.dll, libBlackmagicRawAPI.so), or a program that speaks the Splice RAW decoder contract."
+            }
+            Purpose::RawDecoder(_) => "The maker's decoder program.",
             Purpose::TitleText(_) => "A text file (.txt), or a spreadsheet saved as tab-separated text (.txt or .tsv).",
             _ => return None,
         })
@@ -166,6 +174,11 @@ impl Purpose {
                 path.extension().is_some_and(|e| ["mov", "mp4", "mxf", "mkv"].iter().any(|x| e.eq_ignore_ascii_case(x)))
             }
             Purpose::FfmpegProgram => path.file_stem().is_some_and(|n| n.to_string_lossy().starts_with("ffmpeg")),
+            // Programs have any name, or none that says so.
+            Purpose::RawDecoder(_) => {
+                !cfg!(windows)
+                    || path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("dll"))
+            }
             Purpose::ImportTimeline => path
                 .extension()
                 .is_some_and(|e| ["fcpxml", "xml", "edl", "otio"].iter().any(|x| e.eq_ignore_ascii_case(x))),
@@ -732,6 +745,8 @@ pub enum Dialog {
     Preferences(Box<Prefs>),
     Keymap(String, Option<String>),
     About,
+    /// File → RAW decoders.
+    RawDecoders(Box<crate::raw_decoders::RawDecoders>),
     /// Help → Licences: the licence files installed beside the program.
     Licences(Box<crate::about::LicenceViewer>),
     File(Box<FileBrowser>),
@@ -1103,6 +1118,15 @@ impl SpliceApp {
                 };
                 if let Some(Dialog::Preferences(prefs)) = b.back.as_deref_mut() {
                     prefs.ffmpeg = Some(p);
+                }
+            }
+            Purpose::RawDecoder(id) => {
+                let Some(p) = chosen.into_iter().find(|p| b.entry_kind(p) == Some(false)) else {
+                    b.error = Some("Choose a program or a library.".into());
+                    return false;
+                };
+                if let Some(Dialog::RawDecoders(w)) = b.back.as_deref_mut() {
+                    w.look(Some((id.clone(), p.display().to_string())));
                 }
             }
             Purpose::OpenPremiere | Purpose::OpenResolve => {
@@ -1570,6 +1594,7 @@ impl SpliceApp {
                 }
                 Dialog::About
             }
+            Dialog::RawDecoders(w) => self.raw_decoders_dialog(ctx, w, &mut keep),
             Dialog::Licences(mut viewer) => {
                 egui::Modal::new(Id::unique("licences")).show(ctx, |ui| {
                     ui.heading("Licences");
@@ -2093,7 +2118,7 @@ impl SpliceApp {
                     Purpose::LutFolder => "Browse this folder",
                     Purpose::ProxyFolder => "Use this folder",
                     Purpose::ExportMarkers | Purpose::ExportCaptions => "Export",
-                    Purpose::ExportFile | Purpose::FfmpegProgram => "Choose",
+                    Purpose::ExportFile | Purpose::FfmpegProgram | Purpose::RawDecoder(_) => "Choose",
                     Purpose::ImportCaptions => "Import",
                     Purpose::TitleText(_) => "Load",
                     Purpose::ImportTimeline => "Import",

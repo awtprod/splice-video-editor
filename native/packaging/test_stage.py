@@ -1,5 +1,6 @@
 """The licence files every package stages (stage.stage_licences), from a stand-in FFmpeg SDK:
-Splice's licence (the repository's LICENSE), its NOTICE, FFmpeg's LGPL texts and source.
+Splice's licence (the repository's LICENSE), its NOTICE, FFmpeg's LGPL texts and source;
+and the programs: the Blackmagic RAW helper is in, its test stand-in is out.
 
     python3 native/packaging/test_stage.py
 """
@@ -44,10 +45,38 @@ def main() -> int:
                 print(f"{'ok  ' if ok else 'FAIL'} {platform}: {what}")
                 if not ok:
                     failures.append(f"{platform}: {what}")
+            # The programs: Splice's own Blackmagic RAW helper is there; a test part, or a library of
+            # Blackmagic's, stops the package.
+            exe = ".exe" if platform == "windows" else ""
+            release = t / f"release-{platform}"
+            release.mkdir()
+            for _, binary in stage.PROGRAMS:
+                (release / f"{binary}{exe}").write_text(binary)
+            (release / "libsplice_braw_standin.so").write_text("the build folder may hold it")
+            programs = t / f"programs-{platform}"
+            stage.stage_programs(platform, release, programs)
+            names = sorted(p.name for p in programs.iterdir())
+            checks = {
+                "splice-braw is shipped": f"splice-braw{exe}" in names,
+                "the stand-in library is left behind": not any("standin" in n for n in names),
+            }
+            stage.refuse_test_parts(programs)
+            for bad in ["splice_braw_standin.dll", "libBlackmagicRawAPI.so"]:
+                (programs / bad).write_text("x")
+                try:
+                    stage.refuse_test_parts(programs)
+                    checks[f"{bad} stops the package"] = False
+                except SystemExit:
+                    checks[f"{bad} stops the package"] = True
+                (programs / bad).unlink()
+            for what, ok in checks.items():
+                print(f"{'ok  ' if ok else 'FAIL'} {platform}: {what}")
+                if not ok:
+                    failures.append(f"{platform}: {what}")
         if failures:
             print("test_stage: " + "; ".join(failures), file=sys.stderr)
             return 1
-    print("test_stage: both platforms stage the licence, NOTICE and FFmpeg's LGPL")
+    print("test_stage: both platforms stage the licence, NOTICE and FFmpeg's LGPL, and no test part")
     return 0
 
 

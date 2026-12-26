@@ -1,0 +1,24 @@
+[package]
+name = "splice-braw-standin"
+description = "TEST ONLY, never shipped: a stand-in for the BlackmagicRawAPI library with the same interface and none of its code, which makes numbered pictures and misbehaves when told to."
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "splice_braw_standin"
+# The library the bridge loads, and the tests' helpers for it.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# BSTR and loading a part of itself (MIT OR Apache-2.0).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+
+[lints]
+workspace = true

@@ -4,7 +4,9 @@
 //! is read at import by the reference's ingest, whose media record the engine uses).
 
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
+use crate::bridge::{self, Bridge};
 use crate::sequence::Sequence;
 use crate::settings::RawFormat;
 use crate::vendor::{self, Tool};
@@ -42,6 +44,11 @@ fn name_of(path: &Path) -> String {
 
 /// Probes a RAW file (`format`: detected by the caller for `.mxf`).
 pub fn probe(path: &Path, format: Option<RawFormat>) -> Result<Probe> {
+    probe_until(path, format, &AtomicBool::new(false))
+}
+
+/// [`probe`], given up when `cancel` is set (the project it is for was closed).
+pub fn probe_until(path: &Path, format: Option<RawFormat>, cancel: &AtomicBool) -> Result<Probe> {
     let format = format
         .or_else(|| vendor::detect(path))
         .ok_or_else(|| Error::Unsupported(format!("{} is not a camera RAW file", name_of(path))))?;
@@ -61,18 +68,58 @@ pub fn probe(path: &Path, format: Option<RawFormat>) -> Result<Probe> {
                 raw_format_label: vendor::format_label(f).into(),
                 ..Default::default()
             };
-            decoder_state(&mut p, f, &name_of(path));
+            let bridge = decoder_state(&mut p, f, &name_of(path));
             p.still = f == RawFormat::StillRaw;
+            if let Some(b) = bridge {
+                ask_bridge(&mut p, b, path, cancel);
+            }
             Ok(p)
         }
     }
 }
 
-fn decoder_state(p: &mut Probe, f: RawFormat, name: &str) {
+/// What the vendor's library reads from a clip: its size, rate, length, timecode and camera, and the
+/// values it was filmed (or, with a `.sidecar`, last graded) with.
+fn ask_bridge(p: &mut Probe, b: Bridge, path: &Path, cancel: &AtomicBool) {
+    match bridge::pool().info(&bridge::Clip::of(b, path), cancel) {
+        Ok((c, library)) => {
+            let (num, den) = bridge::fraction(c.rate);
+            p.width = Some(c.width);
+            p.height = Some(c.height);
+            p.rate = Some(format!("{num}/{den}"));
+            p.frame_count = Some(c.frames);
+            // A semicolon before the frames is a drop-frame count, as everywhere.
+            p.drop_frame = c.timecode.as_ref().is_some_and(|t| t.contains(';'));
+            p.timecode = c.timecode;
+            p.camera = c.camera;
+            let mut d = serde_json::Map::new();
+            for (k, v) in [
+                ("iso", c.iso.map(serde_json::Value::from)),
+                ("kelvin", c.kelvin.map(Into::into)),
+                ("tint", c.tint.map(Into::into)),
+                ("exposure", c.exposure.map(Into::into)),
+            ] {
+                if let Some(v) = v {
+                    d.insert(k.into(), v);
+                }
+            }
+            p.raw_defaults = d.into();
+            p.raw_metadata = serde_json::json!({ "library": library.version, "sidecar": c.sidecar });
+        }
+        // The clip comes in all the same; the monitor says the same words where its picture would be.
+        Err(e) => {
+            p.raw_decoder_available = false;
+            p.raw_decoder_message = Some(format!("{}: {e}", name_of(path)));
+        }
+    }
+}
+
+/// Fills in the decoder, and gives the bridge if that is what decodes it.
+fn decoder_state(p: &mut Probe, f: RawFormat, name: &str) -> Option<Bridge> {
     if f == RawFormat::ProresRaw {
         p.raw_decoder_available = true;
         p.raw_decoder = Some("FFmpeg prores_raw".into());
-        return;
+        return None;
     }
     let r = vendor::resolve(vendor::backend_for(f).id);
     p.raw_decoder_available = r.available;
@@ -81,8 +128,14 @@ fn decoder_state(p: &mut Probe, f: RawFormat, name: &str) {
         t => t.name().to_owned(),
     });
     if !r.available {
-        p.raw_decoder_message = Some(vendor::missing_decoder_message(f, name));
+        p.raw_decoder_message = Some(vendor::missing_message(&r, f, name));
     }
+    let bridge = r.bridge();
+    if bridge.is_some() {
+        let version = r.version.filter(|v| !v.is_empty()).unwrap_or_else(|| "(version unknown)".into());
+        p.raw_decoder = Some(format!("Blackmagic RAW library {version}"));
+    }
+    bridge
 }
 
 fn probe_dng(path: &Path) -> Result<Probe> {

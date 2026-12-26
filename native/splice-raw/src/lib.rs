@@ -15,9 +15,12 @@
 //! * [`vendor`]: the other RAW formats, detected by extension and container, decoded by the
 //!   vendor's own program in a separate process (no vendor code is linked), with the reference's
 //!   discovery, validation, arguments and messages.
+//! * [`bridge`]: Blackmagic RAW, whose vendor publishes a library: Splice's own program loads the
+//!   installed one in another process, kept running for each open clip.
 //! * [`probe`]: what a RAW file says about itself, for media records.
 //! * [`fixtures`]: synthetic DNG writers for tests and benchmarks.
 
+pub mod bridge;
 pub mod color;
 pub mod develop;
 pub mod dng;
@@ -49,6 +52,8 @@ pub enum Error {
     Missing(String),
     /// A vendor decoder ran and failed.
     Decoder(String),
+    /// The camera dropped this frame while it recorded: there is no picture, and nothing failed.
+    Dropped(u64),
     /// The caller cancelled.
     Cancelled,
 }
@@ -58,6 +63,7 @@ impl std::fmt::Display for Error {
         match self {
             Error::Malformed(s) | Error::Unsupported(s) | Error::Missing(s) | Error::Decoder(s) => f.write_str(s),
             Error::Io(p, k) => write!(f, "Cannot read {}: {k}", p.display()),
+            Error::Dropped(n) => write!(f, "The camera dropped frame {n} while it recorded."),
             Error::Cancelled => f.write_str("Cancelled"),
         }
     }

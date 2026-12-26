@@ -21,9 +21,10 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::bridge::{self, Bridge, wire::UPDATE_SPLICE};
 use crate::settings::{RawFormat, RawSettings};
 use crate::{Error, Result};
 
@@ -88,7 +89,7 @@ pub const BACKENDS: [Backend; 9] = [
         env_var: Some("SPLICE_CRM_CMD"),
         cli_names: &["crm-decode", "canon-raw-cli"],
         standard_paths: &[],
-        install_hint: "Canon publishes Cinema RAW Development as a desktop app, not a command-line decoder. Point Splice at a command-line bridge that speaks the Splice RAW decoder contract, or attach a proxy.",
+        install_hint: "Canon publishes Cinema RAW Development as a desktop app, not a command-line decoder. Export the clip from it as ProRes or DNxHR and import that, or point Splice at a command-line bridge that speaks the Splice RAW decoder contract.",
     },
     Backend {
         id: "braw",
@@ -96,14 +97,9 @@ pub const BACKENDS: [Backend; 9] = [
         configurable: true,
         env_var: Some("SPLICE_BRAW_SDK"),
         cli_names: &["braw-decode"],
-        standard_paths: &[
-            "/usr/lib/blackmagic/BlackmagicRAWSDK/Linux/Libraries/libBlackmagicRawAPI.so",
-            "/usr/local/lib/libBlackmagicRawAPI.so",
-            "/Applications/Blackmagic RAW/Blackmagic RAW SDK/Mac/Libraries/BlackmagicRawAPI.framework/BlackmagicRawAPI",
-            "/Library/Application Support/Blackmagic Design/Blackmagic RAW/BlackmagicRawAPI.framework/BlackmagicRawAPI",
-            r"C:\Program Files\Blackmagic Design\Blackmagic RAW\Blackmagic RAW SDK\Win\Libraries\BlackmagicRawAPI.dll",
-        ],
-        install_hint: "Download the free Blackmagic RAW SDK (blackmagicdesign.com) and a command-line bridge built on it (braw-decode, or any program speaking the Splice RAW decoder contract); set the bridge's path here.",
+        standard_paths: &[],
+        // (The library Splice's own bridge loads: `bridge::known_libraries`.)
+        install_hint: "Install Blackmagic RAW, free from blackmagicdesign.com/support, or DaVinci Resolve: Splice finds its library by itself.",
     },
     Backend {
         id: "r3d",
@@ -140,7 +136,7 @@ pub const BACKENDS: [Backend; 9] = [
         env_var: Some("SPLICE_NRAW_CMD"),
         cli_names: &["nraw-decode", "ticoraw-decode"],
         standard_paths: &[],
-        install_hint: "Nikon publishes no command-line N-RAW decoder: set a bridge that speaks the Splice RAW decoder contract, or attach a proxy.",
+        install_hint: "Nikon publishes no command-line N-RAW decoder: convert the clip to ProRes or DNxHR with software that reads it and import that, or set a bridge that speaks the Splice RAW decoder contract.",
     },
     Backend {
         id: "xocn",
@@ -149,7 +145,7 @@ pub const BACKENDS: [Backend; 9] = [
         env_var: Some("SPLICE_XOCN_CMD"),
         cli_names: &["xocn-decode", "sony-raw-cli"],
         standard_paths: &[],
-        install_hint: "Sony RAW Viewer is a desktop app: set a command-line bridge that speaks the Splice RAW decoder contract, or attach a proxy.",
+        install_hint: "Sony RAW Viewer is a desktop app: export the clip from it as ProRes or DNxHR and import that, or set a command-line bridge that speaks the Splice RAW decoder contract.",
     },
 ];
 
@@ -180,20 +176,18 @@ pub fn format_label(format: RawFormat) -> &'static str {
 
 /// "… no decoder for its picture is installed …" (`_missing_decoder_message`).
 pub fn missing_decoder_message(format: RawFormat, name: &str) -> String {
-    let hint = backend_for(format).install_hint;
-    format!(
-        "{name} is {} (camera RAW). Its metadata and sound were imported, but no decoder for its picture is installed. {}. Open File > RAW Decoders… to set its path, or attach a ProRes/DNxHR proxy in the Inspector (export keeps pointing at the original).",
-        format_label(format),
-        hint.trim_end_matches('.')
-    )
+    no_decoder(format_label(format), backend_for(format).install_hint, name)
 }
 
 /// The same message for a decoder chosen by backend rather than format (compressed DNG goes to
 /// LibRaw with the label "Camera RAW", as the reference's `_missing_decoder_message('libraw', …)`).
 pub fn missing_decoder_message_for(label: &str, backend_id: &str, name: &str) -> String {
-    let hint = backend(backend_id).map_or("Install the vendor SDK or CLI.", |b| b.install_hint);
+    no_decoder(label, backend(backend_id).map_or("Install the vendor SDK or CLI.", |b| b.install_hint), name)
+}
+
+fn no_decoder(label: &str, hint: &str, name: &str) -> String {
     format!(
-        "{name} is {label} (camera RAW). Its metadata and sound were imported, but no decoder for its picture is installed. {}. Open File > RAW Decoders… to set its path, or attach a ProRes/DNxHR proxy in the Inspector (export keeps pointing at the original).",
+        "{name} is {label} (camera RAW). Its metadata and sound were imported, but no decoder for its picture is installed. {}. File > RAW Decoders… shows what was found and takes a path of your own.",
         hint.trim_end_matches('.')
     )
 }
@@ -364,8 +358,15 @@ fn find_handler(buf: &[u8], depth: usize) -> Option<[u8; 4]> {
 // Decoder discovery and validation
 // ---------------------------------------------------------------------------------------------
 
+/// What the reference refuses in a decoder's path, so that a pasted command line fails loudly (no
+/// path goes through a shell). A `~` is an ordinary character of a Windows path: short names have
+/// one (`C:\Users\SOMEON~1\…`), and `TEMP` is often written so.
 fn shell_meta(s: &str) -> bool {
-    s.chars().any(|c| ";&|$`<>{}[]*?~\r\n\0".contains(c))
+    shell_meta_on(cfg!(windows), s)
+}
+
+fn shell_meta_on(windows: bool, s: &str) -> bool {
+    s.chars().any(|c| ";&|$`<>{}[]*?~\r\n\0".contains(c) && !(windows && c == '~'))
 }
 
 /// General interpreters and shells, never RAW decoders (`_INTERPRETER`).
@@ -476,7 +477,7 @@ fn executable(p: &Path) -> bool {
 
 /// The real path of a file (symbolic links resolved). On Windows `canonicalize` answers in the
 /// verbatim form, turned back into the ordinary one below.
-fn resolve_path(p: &Path) -> PathBuf {
+pub(crate) fn resolve_path(p: &Path) -> PathBuf {
     let r = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     if cfg!(windows) {
         let text = r.to_string_lossy();
@@ -579,6 +580,48 @@ pub fn load_config() -> BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
+static SAVED: AtomicU64 = AtomicU64::new(0);
+
+/// How often a decoder path was saved by this process: what was found before is looked for again.
+pub fn times_saved() -> u64 {
+    SAVED.load(Ordering::Relaxed)
+}
+
+/// Checks and saves one decoder's path (empty: the saved one is forgotten), as the reference does.
+pub fn save_decoder_path(id: &str, value: &str) -> Result<()> {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let checked = validate_decoder_path(id, value)?;
+    let mut all = load_config();
+    match checked {
+        Some(p) => all.insert(id.to_owned(), p.display().to_string()),
+        None => all.remove(id),
+    };
+    let dir = data_directory();
+    let text = serde_json::json!({ "version": 1, "decoders": all });
+    let text = serde_json::to_string_pretty(&text).unwrap_or_default();
+    let (to, part) = (dir.join("raw-decoders.json"), dir.join(format!(".raw-decoders-{}.json", std::process::id())));
+    let write = || {
+        use std::io::Write;
+        std::fs::create_dir_all(&dir)?;
+        let mut options = std::fs::File::options();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut f = options.open(&part)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&part, &to)
+    };
+    write().map_err(|e: std::io::Error| {
+        let _ = std::fs::remove_file(&part);
+        Error::Io(to.clone(), e.kind())
+    })?;
+    SAVED.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
 /// Decoder paths from `SPLICE_RAW_DECODERS` (JSON) and the per-decoder variables.
 pub fn env_decoders() -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
@@ -649,17 +692,23 @@ pub struct Resolved {
     pub id: String,
     pub label: String,
     pub available: bool,
-    /// `builtin`, `ffmpeg` or `cli`.
+    /// `builtin`, `ffmpeg`, `cli`, or `bridge` (Splice's own program with the vendor's library).
     pub active_backend: Option<String>,
     pub path: Option<PathBuf>,
     pub configured_path: Option<String>,
-    /// A vendor SDK library found on its own (reported, not used).
+    /// A vendor SDK library: the one in use (`bridge`), or one found on its own (reported, not used).
     pub sdk_path: Option<PathBuf>,
+    /// The library's release (`bridge`).
+    pub version: Option<String>,
     pub guidance: Option<String>,
+    /// The user's own path, when there is nothing there any more (what is used, if anything, was
+    /// then found by itself).
+    pub chosen_gone: bool,
 }
 
 /// Resolves a backend: saved path, environment, `PATH`, then the vendor's install folders. A
-/// library alone is reported but not available (Splice drives command-line programs).
+/// library alone is reported but not available (Splice drives command-line programs), except
+/// Blackmagic's, which Splice's own program loads ([`bridge`]).
 pub fn resolve(id: &str) -> Resolved {
     let b = backend(id).unwrap_or(&BACKENDS[1]);
     let base = |available: bool, active: Option<&str>| Resolved {
@@ -670,7 +719,9 @@ pub fn resolve(id: &str) -> Resolved {
         path: None,
         configured_path: None,
         sdk_path: None,
+        version: None,
         guidance: None,
+        chosen_gone: false,
     };
     if b.id == "cinemadng" {
         return base(true, Some("builtin"));
@@ -681,6 +732,14 @@ pub fn resolve(id: &str) -> Resolved {
     }
     let configured = load_config().get(b.id).cloned();
     let env = env_decoders().get(b.id).cloned();
+    let chosen_gone = configured.as_deref().map(Path::new).is_some_and(|c| c.is_absolute() && !c.is_file());
+    if b.id == "braw" {
+        return Resolved {
+            chosen_gone,
+            configured_path: configured.clone(),
+            ..resolve_braw(b, configured, env, base(false, None))
+        };
+    }
     let mut candidates: Vec<String> = configured.iter().chain(env.iter()).cloned().collect();
     candidates.extend(b.cli_names.iter().filter_map(|c| which(c)).map(|p| resolve_path(&p).display().to_string()));
     candidates.extend(b.standard_paths.iter().map(|s| s.to_string()));
@@ -707,7 +766,76 @@ pub fn resolve(id: &str) -> Resolved {
         configured_path: configured,
         sdk_path: sdk,
         guidance,
+        chosen_gone,
         ..base(false, None)
+    }
+}
+
+/// Blackmagic RAW: what the user named (a program that speaks the contract, or the library), then a
+/// `braw-decode` on `PATH`, then the installed library with Splice's own bridge. A library the user
+/// named is the one used, or the words say why not: another is not taken in its place.
+fn resolve_braw(b: &Backend, configured: Option<String>, env: Option<String>, none: Resolved) -> Resolved {
+    let cli =
+        |p: PathBuf| Resolved { available: true, active_backend: Some("cli".into()), path: Some(p), ..none.clone() };
+    let mut named = None;
+    for c in configured.iter().chain(&env) {
+        match usable(c) {
+            Some((p, false)) => return cli(p),
+            Some((p, true)) => {
+                named = Some(p);
+                break;
+            }
+            None => {}
+        }
+    }
+    if named.is_none()
+        && let Some(p) = b.cli_names.iter().find_map(|c| which(c))
+    {
+        return cli(resolve_path(&p));
+    }
+    let f = bridge::find(named.as_deref());
+    let guidance = match (&f.bridge, &f.why) {
+        (Some(_), _) => None,
+        (None, Some(why)) => {
+            // (Installing it again would not help where Splice is what is too old, or not whole.)
+            let hint = if why.ends_with(UPDATE_SPLICE) || why.ends_with("install Splice again.") {
+                String::new()
+            } else {
+                format!(" {}", b.install_hint)
+            };
+            // (The system's own words for why a library does not load end anyhow.)
+            let stop = if why.ends_with(['.', '!', '?']) { "" } else { "." };
+            Some(format!("Blackmagic's library is installed, but Splice cannot use it. {why}{stop}{hint}"))
+        }
+        (None, None) => Some(b.install_hint.to_owned()),
+    };
+    Resolved {
+        available: f.bridge.is_some(),
+        active_backend: f.bridge.as_ref().map(|_| "bridge".into()),
+        path: f.bridge.map(|b| b.program),
+        sdk_path: f.library,
+        version: f.info.map(|i| i.version),
+        guidance,
+        ..none
+    }
+}
+
+impl Resolved {
+    /// The bridge and library to use, when that is how this format is decoded.
+    pub fn bridge(&self) -> Option<Bridge> {
+        (self.active_backend.as_deref() == Some("bridge"))
+            .then(|| Some(Bridge { program: self.path.clone()?, library: self.sdk_path.clone()? }))?
+    }
+}
+
+/// [`missing_decoder_message`] with what was found on this machine.
+pub fn missing_message(r: &Resolved, format: RawFormat, name: &str) -> String {
+    match (&r.guidance, format) {
+        // (What to do comes first: the line under the monitor shows as much as there is room for.)
+        (Some(g), RawFormat::Braw) => {
+            format!("{name} has no picture. {g} File > RAW Decoders… shows what was found. Its sound plays.")
+        }
+        _ => missing_decoder_message(format, name),
     }
 }
 
@@ -974,7 +1102,7 @@ fn failure(label: &str, status: std::process::ExitStatus, detail: &str) -> Error
 /// Everything a decoder started: its Unix process group, or a Windows job object that kills
 /// every process in it when closed (so a descendant holding the output pipe cannot outlive a
 /// cancel). Killing it is idempotent; dropping it kills what is left.
-struct ProcessTree {
+pub(crate) struct ProcessTree {
     #[cfg(windows)]
     job: windows_sys::Win32::Foundation::HANDLE,
     #[cfg(unix)]
@@ -1395,7 +1523,7 @@ impl ProcessTree {
         }
     }
 
-    fn kill(&self) {
+    pub(crate) fn kill(&self) {
         #[cfg(windows)]
         if !self.job.is_null() {
             // SAFETY: the job handle is ours and open until `drop`.
@@ -1462,7 +1590,7 @@ impl Drop for ProcessTree {
 /// kept, in a fixed buffer).
 const STDERR_TAIL: usize = 4096;
 
-fn drain_tail(mut r: impl Read) -> Vec<u8> {
+pub(crate) fn drain_tail(mut r: impl Read) -> Vec<u8> {
     let mut tail: std::collections::VecDeque<u8> = std::collections::VecDeque::with_capacity(STDERR_TAIL);
     let mut buf = [0u8; 8192];
     loop {
@@ -1604,24 +1732,8 @@ pub fn staging_dir(parent: &Path) -> Result<PathBuf> {
     Err(Error::Decoder(format!("Cannot make a staging folder in {}", parent.display())))
 }
 
-/// Runs a decoder to completion, polling `cancel`; with `stdout_frames`, reads that many
-/// frames of that many bytes from its standard output. With `watch`, the staging folder is
-/// measured while it runs and the tool is stopped once it holds more than the budget.
-fn run(
-    argv: &[String],
-    label: &str,
-    timeout: Duration,
-    cancel: &Cancel,
-    stdout_frames: Option<(usize, u64)>,
-    watch: Option<(&Path, u64)>,
-) -> Result<Vec<RgbFrame>> {
-    let Some((exe, args)) = argv.split_first() else { return Err(Error::Decoder("no decoder".into())) };
-    let mut cmd = Command::new(exe);
-    cmd.args(args).stdin(Stdio::null()).stderr(Stdio::piped()).stdout(if stdout_frames.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    });
+/// Starts `cmd` so that nothing of it outlives its [`ProcessTree`], nor this process.
+pub(crate) fn spawn_contained(cmd: &mut Command, label: &str) -> Result<(std::process::Child, ProcessTree)> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -1652,7 +1764,8 @@ fn run(
     {
         // Suspended until it is in its job object (`ProcessTree::adopt`).
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
+        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+        cmd.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
     }
     let mut child = cmd.spawn().map_err(|e| Error::Decoder(format!("Could not start {label}: {e}")))?;
     #[allow(unused_mut)]
@@ -1663,6 +1776,28 @@ fn run(
         drop(read);
         tree.cancel = std::sync::Mutex::new(Some(write));
     }
+    Ok((child, tree))
+}
+
+/// Runs a decoder to completion, polling `cancel`; with `stdout_frames`, reads that many
+/// frames of that many bytes from its standard output. With `watch`, the staging folder is
+/// measured while it runs and the tool is stopped once it holds more than the budget.
+fn run(
+    argv: &[String],
+    label: &str,
+    timeout: Duration,
+    cancel: &Cancel,
+    stdout_frames: Option<(usize, u64)>,
+    watch: Option<(&Path, u64)>,
+) -> Result<Vec<RgbFrame>> {
+    let Some((exe, args)) = argv.split_first() else { return Err(Error::Decoder("no decoder".into())) };
+    let mut cmd = Command::new(exe);
+    cmd.args(args).stdin(Stdio::null()).stderr(Stdio::piped()).stdout(if stdout_frames.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    let (mut child, tree) = spawn_contained(&mut cmd, label)?;
     let stderr = child.stderr.take().map(|e| std::thread::spawn(move || drain_tail(e)));
     let deadline = Instant::now() + timeout;
     let mut frames = Vec::new();
@@ -2015,7 +2150,20 @@ mod tests {
         assert!(!interpreter("REDline") && !interpreter("art-cmd.exe") && !interpreter("dcraw_emu"));
         assert!(traversal(r"/opt/red/..\REDline") && traversal("C:/tools/../x.exe") && !traversal("/opt/..red/x"));
         assert_eq!(file_name_any(r"C:\Windows\System32\cmd.exe"), "cmd.exe");
+        // A `~` is in every Windows short name; elsewhere it is refused as the reference does.
+        assert!(!shell_meta_on(true, r"C:\Users\SOMEON~1\a~b\REDline.exe") && shell_meta_on(false, "~/REDline"));
+        for c in ";&|$`<>{}[]*?\r\n\0".chars() {
+            assert!(shell_meta_on(true, &format!("a{c}b")) && shell_meta_on(false, &format!("a{c}b")), "{c:?}");
+        }
         if cfg!(windows) {
+            assert!(err(r"C:\Users\SOMEON~1\REDline.exe").contains("regular file"));
+            assert!(err(r"C:\TOOLS~1\python.exe").contains("not a RAW decoder"));
+            // A short name does not hide an interpreter: its long one is looked at, too.
+            let short = r"C:\Windows\System32\WINDOW~1\v1.0\POWERS~1.EXE";
+            if Path::new(short).is_file() {
+                assert!(err(short).contains("not a RAW decoder"), "{}", err(short));
+                assert!(usable(short).is_none());
+            }
             assert!(err(r"C:\tools\..\x.exe").contains("traversal"));
             assert!(err("C:/tools/../x.exe").contains("traversal"));
             assert!(err(r"\\server\share\..\x.exe").contains("traversal"));
@@ -2032,6 +2180,7 @@ mod tests {
             assert!(err("/usr/bin/python3").contains("not a RAW decoder"));
             assert!(err("/proc/self/exe").contains("not a RAW decoder"));
             assert!(err("/usr/bin/a;b").contains("disallowed characters"));
+            assert!(err("/opt/red~1/REDline").contains("disallowed characters"));
             assert!(err(r"C:\tools\..\x.exe").contains("absolute"), "not absolute on Unix");
             assert!(err("/opt/RED (x86)/REDline").contains("regular file"));
         }

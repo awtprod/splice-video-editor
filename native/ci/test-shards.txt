@@ -15,10 +15,10 @@ splice-app: input_colour secondaries denoise
 
 [app-2]
 splice-app: unit title_design title_motion title_fields integrate sound_fx transitions safety ui paths sound easing adjustment saving nests alpha ramp recovery tracking finish
-splice-app: playback proxies drops typing denoise_waits slow_shaders
+splice-app: playback proxies drops typing denoise_waits slow_shaders raw_decoders raw_bridge
 
 [engine]
-splice-engine splice-media splice-audio splice-render splice-raw splice-cli splice-player splice-testmedia
+splice-engine splice-media splice-audio splice-render splice-raw splice-cli splice-player splice-testmedia splice-braw splice-braw-standin
 
 [model]
 splice-model splice-aaf splice-nleprojects splice-interchange

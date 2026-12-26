@@ -80,6 +80,14 @@ arboard = { version = "3.7", default-features = false, features = ["image-data"]
 egui_kittest = { version = "=0.37.0", features = ["wgpu"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 splice-testmedia.workspace = true
+# A test program that is the bridge itself, and the library it loads in Blackmagic's place
+# (tests/raw_bridge.rs).
+splice-braw = { path = "../splice-braw" }
+splice-braw-standin = { path = "../splice-braw-standin" }
+
+[[test]]
+name = "raw_bridge"
+harness = false
 
 [target.'cfg(unix)'.dev-dependencies]
 # umask(2) in the kept-copies permission test (MIT OR Apache-2.0).

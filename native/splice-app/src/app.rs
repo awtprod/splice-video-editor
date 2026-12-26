@@ -387,6 +387,7 @@ pub struct SpliceApp {
     pub proxies: crate::proxies::Queue,
     pub drops: crate::drops::Drops,
     /// Where each media item's file is, found off the interface thread (the bins read it).
+    pub raw_again: crate::raw_again::RawAgain,
     pub media_files: crate::media_files::MediaFiles,
     pub scopes: crate::scopes::ScopesView,
     /// Trim mode, when on.
@@ -559,6 +560,7 @@ impl SpliceApp {
             sound_fx: Default::default(),
             proxies,
             drops: Default::default(),
+            raw_again: Default::default(),
             media_files: crate::media_files::MediaFiles::with(view),
             scopes: Default::default(),
             trim: None,
@@ -760,12 +762,15 @@ impl SpliceApp {
         self.sound_fx = Default::default();
         self.program.audio.reset_loudness();
         self.source.close();
+        // The old project's clips are open nowhere any more: they can be renamed, their card ejected.
+        splice_raw::bridge::pool().end_all();
         self.timeline = TimelineView::default();
         self.inspector = InspectorState::default();
         self.bins = BinsView::default();
         self.captions = Default::default();
         self.markers.edit_on(None);
         self.probed.clear();
+        self.raw_again = Default::default();
         self.thumbs.clear();
         self.program.rendered = None;
         let media: Vec<(MediaId, PathBuf)> = self
@@ -816,6 +821,10 @@ impl SpliceApp {
         let made = resolved.as_ref().is_some_and(|f| !f.proxy && self.prefs.use_proxies && f.made.is_some());
         let file = resolved.map(|f| f.seen(self.prefs.use_proxies).to_path_buf());
         let info = self.probed.get(&item.id).or_else(|| self.probed.get(id));
+        // (One without a picture is read again when it is asked for: that may have been put right.)
+        if let Some(i) = info.filter(|i| i.no_picture.is_some()) {
+            self.prober.probe(i.path.clone(), Some(item.id.clone()));
+        }
         let rate =
             info.and_then(|i| i.rate()).or_else(|| item.fps.and_then(FrameRate::from_fps)).or(Some(p.frame_rate));
         let video = m.kind == MediaKind::Video && item.still != Some(true) || info.is_some_and(|i| i.video);
@@ -1345,7 +1354,8 @@ impl SpliceApp {
                             id
                         }
                     };
-                    self.probed.insert(id, info);
+                    let before = self.probed.insert(id.clone(), info.clone());
+                    self.raw_read_again(&id, before.as_ref(), &info);
                 }
                 Err(e) => failures.push(format!("{}: {e}", r.path.display())),
             }
@@ -1353,9 +1363,14 @@ impl SpliceApp {
         if !new_items.is_empty() {
             let n = new_items.len();
             let ids: Vec<MediaId> = new_items.iter().map(|m| m.id.clone()).collect();
+            let no_picture = crate::probe::without_picture(ids.iter().filter_map(|i| self.probed.get(i)));
             match self.edit(|p, c, _| splice_model::edit::project_ops::add_media(p, new_items, c)) {
                 Ok(_) => {
-                    self.notify(format!("Imported {n} item{}", if n == 1 { "" } else { "s" }));
+                    let said = format!("Imported {n} item{}", if n == 1 { "" } else { "s" });
+                    match no_picture {
+                        Some(why) => self.notify_error(format!("{said}. {why}")),
+                        None => self.notify(said),
+                    }
                     self.proxies_on_import(&ids);
                     if self.source.media.is_none()
                         && let Some(first) = ids.first()
@@ -1382,6 +1397,7 @@ impl SpliceApp {
         self.take_probes(Some(&ctx));
         phases.mark("probes");
         self.take_background();
+        self.look_at_raw_again(&ctx);
         self.take_writes();
         self.take_export();
         self.take_interchange();
@@ -1723,6 +1739,10 @@ impl SpliceApp {
                     ui.close();
                 }
                 ui.separator();
+                if ui.button("RAW decoders…").clicked() {
+                    self.open_raw_decoders(ui.ctx());
+                    ui.close();
+                }
                 if ui.button("Preferences…").clicked() {
                     if self.audio_devices.is_none() {
                         self.audio_devices = Some(crate::sound::devices());
