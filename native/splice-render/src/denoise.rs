@@ -23,8 +23,9 @@
 //! What changes a sample is added to the sample as it was: a plane whose strength is 0 comes out as it
 //! went in, to the bit. The result depends on the frames and the numbers alone.
 //!
-//! Every pass reads at most some fifty samples, and the work is handed to the GPU in parts, so that a
-//! slow one is never busy with one of them for long.
+//! A pass reads at most some fifty samples for each it makes (the two that solve for a motion some 260,
+//! but they make one for 8 x 8 pixels), and the work is handed to the GPU in parts, so that a slow one is
+//! never busy with one of them for long.
 
 pub mod measure;
 

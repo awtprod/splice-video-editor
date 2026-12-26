@@ -384,3 +384,19 @@ fn the_noise_is_measured_from_the_clip() {
     m.add(&decoded(&flat, 8), Some(&decoded(&flat, 8)));
     assert_eq!(m.done(), None);
 }
+
+/// A frame the file holds twice brings nothing new: beside copies of itself a frame is cleaned as much as
+/// alone, not left with more of its noise because it is taken for averaged.
+#[test]
+fn a_repeated_frame_is_no_new_noise() {
+    let Some(mut c) = ctx() else { return };
+    let (clean, noisy) = film(Scene::Still, &MID, W, H, 1, 14);
+    let f = c.frames(&noisy);
+    let alone = c.run(&f[0], &[], &usual());
+    let beside = c.run(&f[0], &[&f[0], &f[0], &f[0], &f[0]], &usual());
+    for (plane, name) in [(0, "brightness"), (1, "blue"), (2, "red")] {
+        let [a, b] = [&alone, &beside].map(|p| off(&clean[0], p, plane));
+        println!("{name}: {a:.2} dB alone, {b:.2} beside copies");
+        assert!(b > a - 0.3, "{name}: {a:.2} dB alone, {b:.2} beside copies of itself");
+    }
+}
