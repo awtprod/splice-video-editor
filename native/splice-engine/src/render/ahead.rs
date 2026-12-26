@@ -343,7 +343,7 @@ fn turns(p: &Project, c: &splice_model::schema::Clip, nests: &mut Nests) -> Vec<
         keys.sort_unstable();
         match keys[..] {
             [one] => on_the_way(one, one),
-            _ => keys.array_windows().for_each(|[a, b]| on_the_way(*a, *b)),
+            _ => keys.windows(2).for_each(|k| on_the_way(k[0], k[1])),
         }
     }
     let nested = c.media_id.as_deref().and_then(|id| p.media_by_id(id)).and_then(|m| plan::root_media(p, m).ok());

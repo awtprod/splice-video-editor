@@ -397,7 +397,7 @@ impl EngineRenderer {
             let mut d = match told {
                 Told::Done(d) => d,
                 Told::Unmade { epoch, run, frame } => {
-                    after = Some((run, frame)).filter(|_| (epoch, run) == (self.epoch, self.run));
+                    after = ((epoch, run) == (self.epoch, self.run)).then_some((run, frame));
                     continue;
                 }
             };

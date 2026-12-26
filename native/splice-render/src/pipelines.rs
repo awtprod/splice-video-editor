@@ -120,6 +120,8 @@ struct State {
     threads: usize,
     /// One of them is making something ahead.
     ahead_busy: bool,
+    /// So many are refused (tests).
+    refuse: u64,
 }
 
 impl State {
@@ -138,8 +140,6 @@ struct Shared {
     changed: Condvar,
     /// Added to every pipeline's making, ms (tests: a slow compiler).
     slow: AtomicU64,
-    /// So many are refused (tests).
-    refuse: AtomicU64,
 }
 
 /// See the module documentation. Kept by the [`Gpu`].
@@ -154,7 +154,6 @@ impl Pipelines {
             state: Mutex::default(),
             changed: Condvar::new(),
             slow: AtomicU64::new(0),
-            refuse: AtomicU64::new(0),
         }))
     }
 
@@ -320,9 +319,12 @@ impl Shared {
         if slow > 0 {
             std::thread::sleep(Duration::from_millis(slow));
         }
-        let one = |n: u64| n.checked_sub(1);
-        if self.refuse.try_update(Ordering::Relaxed, Ordering::Relaxed, one).is_ok() {
-            return Err(Error::Device("the compiler refused it".into()));
+        {
+            let mut s = self.lock();
+            if s.refuse > 0 {
+                s.refuse -= 1;
+                return Err(Error::Device("the compiler refused it".into()));
+            }
         }
         let started = Instant::now();
         let made = crate::catch_panic(|| {
@@ -481,6 +483,6 @@ impl Gpu {
     /// The next `n` pipelines are refused, as by a compiler that has run out of memory (tests).
     #[doc(hidden)]
     pub fn refuse_pipelines(&self, n: u64) {
-        self.pipelines.0.refuse.store(n, Ordering::Relaxed);
+        self.pipelines.0.lock().refuse = n;
     }
 }
