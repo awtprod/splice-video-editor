@@ -10,9 +10,6 @@ use crate::fx::{AdjustWindow, LayerFx};
 const W: u32 = 64;
 const H: u32 = 36;
 
-/// One device at a time, as in the crate's other tests (lavapipe crashes now and then with more).
-static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 struct Alone(Gpu, #[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
 impl std::ops::Deref for Alone {
@@ -33,7 +30,7 @@ impl Drop for Alone {
 }
 
 fn gpu() -> Option<Alone> {
-    let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let one = crate::gpu::one_device();
     let software = std::env::var("SPLICE_TEST_GPU").map(|v| v != "hardware").unwrap_or(true);
     match Gpu::new(&crate::GpuOptions { software, ..Default::default() }) {
         Ok(gpu) => Some(Alone(gpu, one)),

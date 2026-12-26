@@ -204,3 +204,12 @@ impl Gpu {
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
 }
+
+/// Held by a unit test as long as it has a [`Gpu`]: one at a time. The Vulkan loader looks through
+/// its instances without a lock where wgpu gives a thing its name (builds with debug assertions
+/// do), and crashes when another test makes or drops one meanwhile.
+#[cfg(test)]
+pub(crate) fn one_device() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}

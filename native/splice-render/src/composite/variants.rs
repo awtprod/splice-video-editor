@@ -240,6 +240,7 @@ fn a_store_to_a_chosen_element_is_seen() {
 
 #[test]
 fn every_shader_of_the_finish_compiles() {
+    let _one = crate::gpu::one_device();
     // As in a release: with wgpu's debug flag Direct3D's compiler does not optimise, and takes (and
     // refuses) other things than it does for a user.
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle().with_env();
