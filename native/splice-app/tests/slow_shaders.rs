@@ -100,6 +100,13 @@ fn cut(app: &mut SpliceApp, files: &[PathBuf]) -> ClipId {
     p.clips.iter().filter(|c| c.kind == ClipKind::Video).max_by_key(|c| c.start).unwrap().id.clone()
 }
 
+/// Draws a clip in a mode that no other has.
+fn blend(app: &mut SpliceApp, clip: &ClipId) {
+    let mut fx = ClipFx::of(app.doc.project().clips.iter().find(|c| &c.id == clip).unwrap());
+    fx.effects = Some(serde_json::from_value(serde_json::json!({"blend": "screen"})).unwrap());
+    app.run(Command::SetFx(clip.clone(), Box::new(fx))).unwrap();
+}
+
 /// Hides all of a clip under a mosaic.
 fn hide(app: &mut SpliceApp, clip: &ClipId) {
     let mut c = (**app.doc.project().clips.iter().find(|c| &c.id == clip).unwrap()).clone();
@@ -435,6 +442,10 @@ fn what_is_about_to_play_is_made_before_the_rest() {
     for i in 0..p.clips.len() {
         let c = p.clips[i].clone();
         let n = (c.start.as_secs_f64() / 4.0).round() as usize;
+        if n == modes.len() {
+            // (Over before the frame that is looked at when playing starts.)
+            p.clips.make_mut(i).duration = rate().frames(12);
+        }
         if c.kind == ClipKind::Video && n > 0 {
             p.clips.make_mut(i).effects =
                 Some(serde_json::from_value(serde_json::json!({"blend": modes[n - 1]})).unwrap());
@@ -446,15 +457,19 @@ fn what_is_about_to_play_is_made_before_the_rest() {
     common::wait_probes(&mut app);
     app.run(Command::Seek(Time::ZERO)).unwrap();
     let mut h = harness(app, Some(rs), [1366.0, 768.0]);
-    slow.by(h.state(), 600);
+    slow.by(h.state(), 800);
     step_until(&mut h, "the first picture", shown_at);
     // 2.4 s before the last cut.
     h.state_mut().run(Command::Seek(rate().frames(9 * 96 - 58))).unwrap();
     step_until(&mut h, "the picture there", shown_at);
     h.state_mut().play_program(1.0);
-    while h.state().doc.editor.time < rate().frames(9 * 96 + 30) {
+    let mut over = None;
+    while over.is_none_or(|t: Instant| t.elapsed() < Duration::from_millis(1300)) {
         h.step();
         assert!(h.query_by_label(PREPARING).is_none(), "it waits at {:?}", h.state().doc.editor.time);
+        if h.state().doc.editor.time >= rate().frames(9 * 96) {
+            over.get_or_insert_with(Instant::now);
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(h.state().gpu.as_ref().unwrap().gpu.pipelines().1 > 0, "all was made before: this shows nothing");
@@ -547,14 +562,15 @@ fn the_picture_before_the_grade_waits_with_the_one_after() {
     let dir = common::scratch("slow-before");
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
     let squares = cut(&mut app, &files(&dir));
-    hide(&mut app, &squares);
+    let grade = splice_model::schema::ClipColor { exposure: Some(-0.5), ..Default::default() };
+    app.run(Command::SetColour(squares.clone(), Some(Box::new(grade)))).unwrap();
+    blend(&mut app, &squares);
     app.run(Command::Seek(rate().frames(120))).unwrap();
     app.run(Command::Select(vec![squares], SelectMode::Replace)).unwrap();
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
     rest(&mut h);
     slow.by(h.state(), 700);
     h.state_mut().colour.split = Some(0.5);
-    // (Hidden: its passes are made again. The picture without is a plain layer.)
     let mut late = false;
     let started = Instant::now();
     loop {
@@ -582,7 +598,8 @@ fn proxies_switched_on_are_gone_through_anew() {
     let dir = common::scratch("slow-proxies");
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
     let squares = cut(&mut app, &files(&dir));
-    hide(&mut app, &squares);
+    // (Not what a hidden part would take: that is made for the clip at the playhead.)
+    blend(&mut app, &squares);
     let ids = app.doc.project().media.iter().map(|m| m.id.clone()).collect();
     app.run(Command::Proxies(Do::Make(ids))).unwrap();
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
@@ -599,7 +616,7 @@ fn proxies_switched_on_are_gone_through_anew() {
     let made = gpu.pipelines().0;
     h.state_mut().run(Command::Seek(rate().frames(120))).unwrap();
     step_until(&mut h, "the other clip", shown_at);
-    assert_eq!(seen(h.state()), Seen::Hidden);
+    assert_eq!(seen(h.state()), Seen::Open);
     assert_eq!(gpu.pipelines().0, made, "its proxy's were not made ahead");
 }
 

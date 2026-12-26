@@ -425,19 +425,23 @@ fn playing_looks_ahead_after_the_walk_is_over() {
     p.clips.make_mut(0).effects = Some(serde_json::from_value(json!({"blend": "screen"})).unwrap());
     p.clips.make_mut(0).keyframes = Some(serde_json::from_value(keys).unwrap());
     let p = ValidProject::check(p).unwrap();
-    let mut e = monitor(&gpu, &files);
-    let mut walk = Walk::default();
-    walk.follow(&p, Time::ZERO, (SIZE, 0));
-    while walk.step(&mut e, &gpu) {}
-    wait(&gpu);
-    let made = gpu.pipelines().0;
-    for frame in 0..72 {
-        walk.follow(&p, p.frame_rate.frames(frame), (SIZE, 0));
-        walk.play(&mut e, &gpu, p.frame_rate.frames(frame), 1.0);
+    // From the start, with no time between two pictures; and from 1.75 s before, with time.
+    for (from, frames, between) in [(0, 72, false), (60, 1, true)] {
+        let mut e = monitor(&gpu, &files);
+        let mut walk = Walk::default();
+        walk.follow(&p, Time::ZERO, (SIZE, 0));
+        while walk.step(&mut e, &gpu) {}
+        wait(&gpu);
+        let made = gpu.pipelines().0;
+        for frame in from..from + frames {
+            walk.follow(&p, p.frame_rate.frames(frame), (SIZE, 0));
+            walk.play(&mut e, &gpu, p.frame_rate.frames(frame), 1.0);
+        }
+        while between && walk.step(&mut e, &gpu) {}
+        wait(&gpu);
+        assert_eq!(gpu.pipelines().0, made + 1, "the walk had found it, or playing from {from} did not");
+        draws_at_once(&mut e, &gpu, &p, 0, "a turn");
     }
-    wait(&gpu);
-    assert_eq!(gpu.pipelines().0, made + 1, "the walk had found it, or playing did not");
-    draws_at_once(&mut e, &gpu, &p, 0, "a turn");
 }
 
 /// A clip whose grade moves has one shader from its start to its end, and one whose grade does not
