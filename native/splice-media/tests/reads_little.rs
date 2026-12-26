@@ -71,8 +71,10 @@ fn a_long_file_is_opened_and_heard_without_reading_it() {
     assert!(part < 0.25, "{part}");
 
     // A format no decoder here knows is not gone through to find that out.
+    // (In fragments, so that no table would spare it that.)
+    let whole = big("fragments.mov", &[&x264[..], &["-movflags", "frag_keyframe+empty_moov"]].concat());
     let unknown = dir.join("unknown.mov");
-    let mut bytes = std::fs::read(&film).unwrap();
+    let mut bytes = std::fs::read(whole).unwrap();
     let kinds: Vec<usize> = (0..bytes.len() - 4).filter(|i| &bytes[*i..*i + 4] == b"avc1").collect();
     kinds.into_iter().for_each(|i| bytes[i..i + 4].copy_from_slice(b"brzz"));
     std::fs::write(&unknown, bytes).unwrap();
@@ -100,6 +102,7 @@ fn a_long_file_is_opened_and_heard_without_reading_it() {
         (small("one-key.mp4", &["-c:v", "libx264", "-g", "9999", "-bf", "2"]), true),
         (small("later.mov", &with(&["-bf", "2", "-output_ts_offset", "3.21"])), true),
         (small("front.mp4", &with(&["-bf", "2", "-movflags", "+faststart"])), true),
+        (small("front-one-key.mp4", &["-c:v", "libx264", "-g", "9999", "-bf", "2", "-movflags", "+faststart"]), true),
         (small("mpeg4.mov", &["-c:v", "mpeg4", "-bf", "2", "-g", "12"]), true),
         (small("mpeg2.mov", &["-c:v", "mpeg2video", "-bf", "2", "-g", "12"]), true),
         (small("hevc.mp4", &["-c:v", "libx265", "-g", "24", "-x265-params", "log-level=none"]), true),
@@ -111,11 +114,13 @@ fn a_long_file_is_opened_and_heard_without_reading_it() {
     files.push((make("cut.mov", &["-ss", "1.3", "-i", plain, "-t", "3.1", "-c", "copy"]), true));
     files.push((make("cut.mp4", &["-ss", "2.7", "-i", plain, "-c", "copy"]), true));
     // Cut off: its table, at the front, still lists all of them.
-    let whole = std::fs::read(&files.iter().find(|f| f.0.ends_with("front.mp4")).unwrap().0).unwrap();
-    for percent in [60, 90, 95, 98] {
-        let file = dir.join(format!("cut off at {percent}.mp4"));
-        std::fs::write(&file, &whole[..whole.len() * percent / 100]).unwrap();
-        files.push((file, false));
+    for name in ["front.mp4", "front-one-key.mp4"] {
+        let whole = std::fs::read(&files.iter().find(|f| f.0.ends_with(name)).unwrap().0).unwrap();
+        for percent in [60, 90, 95, 98] {
+            let file = dir.join(format!("{percent} percent of {name}"));
+            std::fs::write(&file, &whole[..whole.len() * percent / 100]).unwrap();
+            files.push((file, false));
+        }
     }
     for (file, listed) in &files {
         let name = file.file_name().unwrap().to_string_lossy().into_owned();

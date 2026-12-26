@@ -20,8 +20,10 @@ Still an **alpha**: work on copies of Premiere and Resolve projects, and keep co
 - **Delivery**: a render queue that works while you edit; presets; quality or bit rate with the size to expect;
   H.264 without a graphics card, by Windows' own encoder or an FFmpeg you installed.
 - **Camera RAW**: Blackmagic RAW with the library you have from DaVinci Resolve or the Blackmagic RAW installer; ISO,
-  exposure, white balance, colour space and gamma of a clip; proxies, cameras' own proxies and thumbnails. **None of
-  this has been tried with a file from a real camera.** Please tell us what happens with yours.
+  exposure, white balance, colour space and gamma of a clip; proxies, cameras' own proxies and thumbnails. **Tried with
+  real clips of one camera only**, a Blackmagic Cinema Camera 6K on Windows. Please tell us what happens with yours.
+- **Long camera files** (H.264 and HEVC in MOV or MP4) open at once the first time, too; before, all of the file was
+  read, minutes for a recording of 100 GB. Sound beside large pictures is read without them.
 
 ### What looks or works differently in your projects
 
@@ -47,6 +49,7 @@ Still an **alpha**: work on copies of Premiere and Resolve projects, and keep co
 - A Premiere project saved back on Windows named added movies by paths beginning with `\\?\`.
 - Clip markers could be on the wrong frame in FCPXML, Final Cut Pro 7 XML, OTIO and EDL files.
 - Text you were still typing could be lost.
+- Play could hold the picture for as long as the sound of a very large file took to begin.
 - Joined DVD files, raw MPEG-2, cut-off MXF and other rarer files show the right picture.
 
 ### If you go back to 0.2.0-alpha.1

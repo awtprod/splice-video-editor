@@ -47,7 +47,7 @@ struct Slow {
     inner: std::sync::Arc<dyn splice_audio::source::SourceProvider>,
     delay: Duration,
     /// So often (a disk that has woken up is quick).
-    times: std::sync::atomic::AtomicU32,
+    times: std::sync::Mutex<u32>,
 }
 
 impl splice_audio::source::SourceProvider for Slow {
@@ -57,8 +57,13 @@ impl splice_audio::source::SourceProvider for Slow {
         stream: Option<usize>,
         rate: u32,
     ) -> Result<Option<Box<dyn splice_audio::source::SourceReader>>, splice_audio::Error> {
-        use std::sync::atomic::Ordering::SeqCst;
-        if self.times.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
+        let slow = {
+            let mut left = self.times.lock().unwrap();
+            let slow = *left > 0;
+            *left = left.saturating_sub(1);
+            slow
+        };
+        if slow {
             std::thread::sleep(self.delay);
         }
         self.inner.open(media, stream, rate)
