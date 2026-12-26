@@ -485,6 +485,44 @@ fn a_monitor_at_a_reduced_resolution_shows_it_too() {
     assert!(alone < 0.75 * before && both < 0.95 * alone, "{before} {alone} {both}");
 }
 
+/// The clips an export draws whose noise is still to be measured: with what a transition shows of one, and
+/// those of a nested sequence.
+#[test]
+fn what_is_not_measured_is_known_of_what_is_drawn() {
+    let own = json!({"noise": {"luma": 1.0, "lumaGrain": 45.0, "color": 1.0, "colorGrain": 40.0, "levels": [1.0, 1.0, 1.0, 1.0, 1.0]}});
+    let of = |id: &str, media: &str, track: u32, start: u32, more: Value| {
+        let mut c = json!({"id": id, "mediaId": media, "type": "video", "track": track, "start": start, "duration": 1, "in": 1, "denoise": {}});
+        c.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        c
+    };
+    let file = |id: &str| json!({"id": id, "name": id, "src": "f.mov", "type": "video", "duration": 9});
+    let mut nest = file("nest");
+    nest["nestedProject"] = json!({"name": "n", "width": 64, "height": 36, "fps": 24, "media": [file("m")], "clips": [of("inner", "m", 1, 0, json!({})), of("done", "m", 1, 1, json!({"denoise": own}))]});
+    let clips = json!([
+        of("before", "m", 1, 0, json!({})),
+        of("mixed", "m", 1, 1, json!({"transition": "dissolve", "transitionDuration": 0.5})),
+        of("off", "m", 1, 2, json!({"enabled": false})),
+        of("none", "m", 1, 3, json!({"denoise": {"enabled": false}})),
+        of("holds", "nest", 1, 4, json!({"denoise": {"luma": 0, "color": 0}})),
+        of("again", "nest", 1, 5, json!({"denoise": null})),
+        of("bypassed", "m", 1, 6, json!({"effects": {"bypass": true}})),
+        of("hidden", "m", 2, 0, json!({})),
+    ]);
+    let mut s = sequence(json!([file("m"), nest]), clips);
+    s["trackState"] = json!({"video:2": {"hidden": true}});
+    let p = project(&s);
+    let rate = p.frame_rate;
+    let at = |from: f64, to: f64| {
+        let [a, b] = [from, to].map(|t| rate.frame_round(Time::from_secs_f64(t).unwrap()));
+        let mut out: Vec<String> = denoise::unmeasured(&p, a, b).iter().map(|(_, c)| c.id.to_string()).collect();
+        out.sort();
+        out.join(" ")
+    };
+    assert_eq!(at(0.0, 9.0), "before inner mixed");
+    assert_eq!(at(1.0, 1.25), "before mixed", "the dissolve shows the one before");
+    assert_eq!([at(1.75, 2.0), at(2.0, 4.0), at(5.0, 6.0)], ["mixed", "", "inner"]);
+}
+
 /// Each clip's noise is measured from its own part of the file.
 #[test]
 fn the_noise_of_a_file_is_measured() {

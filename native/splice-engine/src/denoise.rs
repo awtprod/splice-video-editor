@@ -21,13 +21,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use splice_media::{ColorInfo, SourceId, VideoDecoder, VideoFrame, VideoOptions};
 use splice_model::denoise::{Denoise as Model, Noise as Measurement};
-use splice_model::schema::Clip;
+use splice_model::schema::{Clip, ClipKind, Project, Transition};
 use splice_model::{ClipId, Time};
 use splice_render::denoise::measure::{Measure, usual_levels};
 use splice_render::denoise::{MAX_NEAR, Show};
 use splice_render::{Denoise, Denoiser, GpuFrame, Noise};
 
-use crate::plan::{Content, FramePlan, LayerPlan, Pick, Strictness};
+use crate::plan::{self, Content, FramePlan, LayerPlan, Pick, Strictness};
 use crate::render::{Engine, GpuCache, Picture};
 use crate::{EngineError, FrameReport, Notice, NoticeKind, Result};
 
@@ -69,6 +69,9 @@ pub struct DenoisePlan {
     pub show: Show,
 }
 
+/// How many files [`said`] names.
+const NAMED: usize = 8;
+
 /// A clip's noise reduction (`None`: none).
 pub(crate) fn at(clip: &Clip) -> Option<Box<DenoisePlan>> {
     let d: &Model = clip.denoise.as_ref().filter(|d| d.is_on())?;
@@ -85,6 +88,70 @@ pub(crate) fn at(clip: &Clip) -> Option<Box<DenoisePlan>> {
         amounts: d.amounts(),
     };
     Some(Box::new(DenoisePlan { with, each_side: d.each_side(), width: n.width, show: Show::Picture }))
+}
+
+/// The clips drawn in frames `[first, stop)` of `seq`, and in the sequences they show, whose noise is
+/// reduced by a usual camera's: their own is not measured. Each with the sequence it is in.
+/// (As [`crate::export::check_footage`] has it: with the lead and the tail of a transition, and a
+/// nested sequence whole.)
+pub fn unmeasured(seq: &Project, first: i64, stop: i64) -> Vec<(&Project, &Arc<Clip>)> {
+    let mut out = Vec::new();
+    let mut seen = Vec::new();
+    add_unmeasured(seq, (first, stop), &mut seen, &mut out);
+    out
+}
+
+fn add_unmeasured<'p>(
+    seq: &'p Project,
+    (first, stop): (i64, i64),
+    seen: &mut Vec<*const Project>,
+    out: &mut Vec<(&'p Project, &'p Arc<Clip>)>,
+) {
+    let rate = seq.frame_rate;
+    let (from, to) = (rate.frames(first), rate.frames(stop));
+    let shown = |c: &Clip| c.kind == ClipKind::Video && c.is_enabled() && !seq.track_hidden(&c.kind, c.track);
+    let mixes = |c: &Clip| matches!(c.transition_kind(), Transition::Dissolve | Transition::Wipe | Transition::Native);
+    let mixed: Vec<_> = seq.clips.iter().filter(|c| shown(c) && mixes(c)).collect();
+    for c in seq.clips.iter().filter(|c| shown(c)) {
+        let end = rate.frame_round(c.end());
+        let next = mixed.iter().filter(|n| n.track == c.track && rate.frame_round(n.start) == end && n.id != c.id);
+        let tail = next.map(|n| n.transition_duration.unwrap_or(plan::DEFAULT_TRANSITION)).max().unwrap_or(Time::ZERO);
+        let lead = c.transition_before.filter(|_| mixes(c)).unwrap_or(Time::ZERO).max(Time::ZERO);
+        if c.start - lead >= to || c.end() + tail <= from {
+            continue;
+        }
+        let Some((root, _)) = seq.media_of(c).and_then(|m| plan::root_media(seq, m).ok()) else { continue };
+        if root.adjustment == Some(true) || root.native_generator.is_some() {
+            continue;
+        }
+        if at(c).is_some() && c.denoise.as_ref().is_some_and(Model::unmeasured) {
+            out.push((seq, c));
+        }
+        if let Some(child) = root.nested_project.as_deref().filter(|n| !seen.contains(&std::ptr::from_ref(*n))) {
+            seen.push(child);
+            add_unmeasured(child, (0, crate::nest::nested_frames(root, child)), seen, out);
+        }
+    }
+}
+
+/// What an export says of the clips it drew with a usual camera's noise (`None`: none), on one line.
+pub(crate) fn said(seq: &Project, first: i64, stop: i64) -> Option<Notice> {
+    let mut names: Vec<String> = Vec::new();
+    for (p, c) in unmeasured(seq, first, stop) {
+        let name = p.media_of(c).map_or_else(|| c.id.to_string(), |m| m.name.clone());
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let more = names.len().saturating_sub(NAMED);
+    names.truncate(NAMED);
+    let last = if more > 0 { Some(format!("{more} more")) } else { names.pop() };
+    let list = match (names.join(", "), last?) {
+        (list, last) if list.is_empty() => last,
+        (list, last) => format!("{list} and {last}"),
+    };
+    let text = format!("The noise of {list} is not measured: a usual camera's was taken out");
+    Some(Notice { clip: None, kind: NoticeKind::Warning(text) })
 }
 
 /// Whether a layer of `plan` has some, in the sequences inside it too.
