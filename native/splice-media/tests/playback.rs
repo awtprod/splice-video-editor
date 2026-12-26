@@ -858,6 +858,111 @@ fn a_damaged_group_is_decoded_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What is there at rest is there while it plays, both ways, though what is before it is damaged:
+/// AV1, whose decoder is late with an error and drops the pictures it is at by then, the more the
+/// more threads it has; and open groups, some of whose pictures lean on the damaged group.
+#[test]
+fn intact_pictures_beside_damage_are_not_told_as_lost() {
+    let dir = tm::scratch("ra-beside");
+    const AV1: &[&str] = &["-c:v", "libsvtav1", "-preset", "10", "-g", "24", "-crf", "30", "-pix_fmt", "yuv420p"];
+    const OPEN: &[&str] = &[
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-g",
+        "24",
+        "-x264-params",
+        "log-level=error:open-gop=1:bframes=3:b-pyramid=normal:scenecut=0",
+    ];
+    for (name, codec, threads, holes) in
+        [("AV1", AV1, 20, &[40..46, 66..73, 90..95][..]), ("open groups", OPEN, 2, &[69..95, 71..95, 60..71])]
+    {
+        if !tm::has_encoder(codec[1]) {
+            assert!(std::env::var_os("SPLICE_TEST_REQUIRE_ALL").is_none());
+            continue;
+        }
+        let good = dir.join("good.mp4");
+        let extra = ["-movflags", "+faststart"];
+        tm::numbered(&good, &tm::Numbered { rate: "24", seconds: 7.0, codec, extra: &extra, ..Default::default() });
+        for hole in holes {
+            let bad = dir.join("bad.mp4");
+            let mut bytes = std::fs::read(&good).unwrap();
+            for p in tm::packets(&good).drain(hole.clone()) {
+                // (AV1's begin as they should: else its decoder sees at once that they are damaged.)
+                let left = if codec == AV1 { p.len() / 2 } else { 0 };
+                bytes[p.start + left..p.end].fill(0xaa);
+            }
+            std::fs::write(&bad, bytes).unwrap();
+            let open =
+                |threads| VideoDecoder::open(&bad, &VideoOptions { threads: Some(threads), ..Default::default() });
+            let mut alone = open(2).unwrap();
+            let intact = |f: VideoFrame| picture_number(&f) == f.frame_number;
+            let there: Vec<bool> = (0..168).map(|n| alone.seek_frame(n).is_ok_and(intact)).collect();
+            assert!(there[..36].iter().chain(&there[120..]).all(|t| *t) && there.contains(&false), "{name}, {hole:?}");
+            for direction in [Direction::Forward, Direction::Reverse] {
+                let dec = open(threads).unwrap();
+                let source = SourceId::for_path(&bad).unwrap();
+                let ra = ReadAhead::new(Owned(dec), source, FrameCache::new(64 << 20), 4).unwrap();
+                let at = |i: u64| if direction == Direction::Forward { i } else { 167 - i };
+                let g = ra.play(at(0), direction, 1);
+                let told: Vec<u64> = (0..168)
+                    .map(at)
+                    .filter(|&n| {
+                        let got = ra.wait_due(g, n, direction, WAIT).unwrap_or_else(|| panic!("nothing for {n}"));
+                        there[n as usize] && got.picture().is_none()
+                    })
+                    .collect();
+                assert!(told.is_empty(), "{name}, {hole:?} damaged, {direction:?}: {told:?}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One that did not come, and no word from the decoder, is looked for: that something was damaged
+/// long before says nothing of it.
+#[test]
+fn a_gap_far_from_the_damage_is_looked_into() {
+    /// Leaves out a picture at its 60th use.
+    struct Leaves(VideoDecoder, u32);
+    impl std::ops::Deref for Leaves {
+        type Target = VideoDecoder;
+        fn deref(&self) -> &VideoDecoder {
+            &self.0
+        }
+    }
+    impl std::ops::DerefMut for Leaves {
+        fn deref_mut(&mut self) -> &mut VideoDecoder {
+            self.1 += 1;
+            if self.1 == 60 {
+                self.0.next_frame().unwrap();
+            }
+            &mut self.0
+        }
+    }
+    let dir = tm::scratch("ra-gap");
+    // (One group of pictures: an error in another says nothing in any case.)
+    let (file, Some(plain)) = (dir.join("g.mp4"), grouped(&dir, "plain.mp4", 200, "200")) else { return };
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    tm::ffmpeg(&["-i", &s(&plain), "-c", "copy", "-movflags", "+faststart", &s(&file)]);
+    tm::zero_packets(&file, &file, 60..61);
+    let dec = Leaves(VideoDecoder::open(&file, &VideoOptions::default()).unwrap(), 0);
+    let ra = ReadAhead::new(dec, SourceId::for_path(&file).unwrap(), FrameCache::new(64 << 20), 4).unwrap();
+    let g = ra.play(50, Direction::Forward, 1);
+    let mut lost = Vec::new();
+    for n in 50..150 {
+        match ra.wait_due(g, n, Direction::Forward, WAIT).expect("one or the other") {
+            // (Made from the damaged one, it may look like it.)
+            splice_media::Decoded::Picture(f) => assert_eq!(f.frame_number, n),
+            splice_media::Decoded::Lost(n, _) => lost.push(n),
+        }
+    }
+    assert!(lost.len() == 1 && (55..65).contains(&lost[0]), "{lost:?}");
+    assert_eq!(ra.stats().seeks, 2, "the gap was looked into: {:?}", ra.stats());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// That a picture is lost is said of that one only, and of those left out after it when only every
 /// fourth is played: who comes later gets the last picture there was before it, if any, and can see
 /// how far the decoder is.
@@ -934,6 +1039,11 @@ fn a_seek_to_a_damaged_picture_does_not_go_back_to_the_beginning() {
             }
         }
         assert_eq!(lost, 1);
+        // The picture it came to instead is not given to whoever seeks elsewhere next.
+        assert!((150..200).any(|n| d.seek_frame(n).is_err()));
+        exact(&d.seek_frame(30).unwrap(), 30, "after a seek that failed");
+        assert_eq!(d.last_seek.attempts, 1, "{:?}", d.last_seek);
+        exact(&d.next_frame().unwrap().unwrap(), 31, "after a seek that failed");
         // One that is not there because the file ends before it.
         let bytes = std::fs::read(&file).unwrap();
         std::fs::write(&file, &bytes[..tm::packets(&file)[170].start]).unwrap();
