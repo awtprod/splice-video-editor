@@ -498,12 +498,14 @@ impl SpliceApp {
         Ok(())
     }
 
-    /// A click that is no double click any more is an edit.
-    fn raw_settle(&mut self) {
+    /// Makes a click that waits an edit, of the clips it was made on: it is no double click any more,
+    /// or something else is done, which came after it.
+    pub(crate) fn raw_settle(&mut self) {
         if self.raw.due.take().is_some()
             && let Some((ids, change)) = self.raw.held.take()
+            && let Err(e) = self.run(Command::Raw(ids, change))
         {
-            self.pending.push(Command::Raw(ids, change));
+            self.notify_error(e);
         }
     }
 
@@ -513,7 +515,7 @@ impl SpliceApp {
         let others = shown.is_none_or(|ids| ids != self.raw.holder);
         if let Some(due) = self.raw.due {
             let left = due - ctx.input(|i| i.time);
-            if others || left <= 0.0 {
+            if left <= 0.0 {
                 self.raw_settle();
             } else {
                 ctx.request_repaint_after(Duration::from_secs_f64(left));

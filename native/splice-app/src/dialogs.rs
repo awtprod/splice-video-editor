@@ -873,6 +873,7 @@ impl SpliceApp {
 
     /// New project (asks about unsaved changes first).
     pub fn ask_new_project(&mut self) {
+        self.raw_settle();
         if self.doc.dirty() {
             self.dialog = Some(Dialog::Unsaved(Then::NewProject));
         } else {

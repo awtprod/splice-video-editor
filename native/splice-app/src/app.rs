@@ -1112,6 +1112,7 @@ impl SpliceApp {
 
     /// Asks before quitting with unsaved changes; quits otherwise.
     pub fn request_quit(&mut self) {
+        self.raw_settle();
         if self.doc.dirty() {
             self.dialog = Some(Dialog::Unsaved(crate::dialogs::Then::Quit));
         } else if !self.queue_holds_quit() {
@@ -1553,6 +1554,7 @@ impl SpliceApp {
 
     fn handle_close(&mut self, ctx: &egui::Context) {
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            self.raw_settle();
             if ctx.egui_wants_keyboard_input() || self.marker_typed().is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.typing.after.push(Command::Quit);
