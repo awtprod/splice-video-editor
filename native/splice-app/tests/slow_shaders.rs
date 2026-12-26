@@ -655,7 +655,13 @@ fn a_picture_that_failed_at_rest_comes_by_itself() {
     gpu.refuse_pipelines(1);
     let id = common::media_id(h.state(), &clips[1]);
     h.state_mut().run(Command::OpenSource(id)).unwrap();
-    step_until(&mut h, "the source's error", |a| a.source.status.contains("refused"));
+    // (Seen half a second after it was refused: it can be made that much before it is asked for again.)
+    let opened = Instant::now();
+    while !h.state().source.status.contains("refused") {
+        assert!(opened.elapsed() < Duration::from_secs(60), "the source's error");
+        h.step();
+        std::thread::sleep(Duration::from_millis(500));
+    }
     assert!(h.state().source.tries_again().is_some());
     step_until(&mut h, "the source's picture", |a| look(a, &a.source.view) == Seen::Open);
     assert!(h.state().source.status.is_empty() && h.state().source.tries_again().is_none());
