@@ -657,6 +657,42 @@ impl SpliceApp {
         self.media_files.refresh();
         self.program.renderer.redraw();
         self.program_rerender();
+        self.source.redraw_engine();
+    }
+
+    /// Items relinked to the same clip at another place keep their proxies by its name there. That
+    /// joins the step that relinked them: what a thread found out of the files is no edit.
+    fn raw_attached_moved(&mut self) {
+        let moved: HashMap<Names, Names> = self.proxies.view().attached_moved().into_iter().collect();
+        if moved.is_empty() {
+            return;
+        }
+        let base = self.doc.base_dir().map(Path::to_path_buf);
+        let named = |m: &Media| {
+            let now = moved.get(&Names::of(m, base.as_deref()))?.attached()?;
+            let mut m = m.clone();
+            m.extra.insert(KEY.into(), serde_json::to_value(now).ok()?);
+            Some(m)
+        };
+        self.doc.editor.revise_media(&named);
+        for nest in &mut self.doc.nests {
+            nest.parent.revise_media(&named);
+        }
+    }
+
+    /// The source monitor shows a copy of its item: it is opened again when another proxy is attached
+    /// to that, or none any more.
+    fn raw_source_follows(&mut self) {
+        let Some(shown) = self.source.engine.as_ref().and_then(|e| e.project.media.iter().find(|m| is_raw(m))) else {
+            return;
+        };
+        let p = self.doc.project();
+        let Some(id) = self.source.media.clone() else { return };
+        let Some(now) = splice_model::edit::resolve_subclip(p, p.media_by_id(&id).map(|m| &**m)).0 else { return };
+        if now.extra.get(KEY) != shown.extra.get(KEY) {
+            let clip = self.source.engine_clip();
+            let _ = self.open_source_from(&id, None, clip.as_deref());
+        }
     }
 
     /// Closes attached films that are not shown any more (proxies off, detached, undone, their item
@@ -667,16 +703,25 @@ impl SpliceApp {
         if self.offers.of.as_ref().is_some_and(same) {
             return;
         }
-        let film = |m: &Arc<Media>| match self.proxies.view().attached_known(&Names::of(m, self.doc.base_dir()))? {
-            State::Here(film) => Some(film),
-            _ => None,
+        let film = |m: &Arc<Media>| {
+            let names = Names::of(m, self.doc.base_dir());
+            // (A relinked one is looked at though nothing shows it: its original may be away next time.)
+            if !names.attached()?.names(m) {
+                self.proxies.view().attached(&names);
+            }
+            match self.proxies.view().attached_known(&names)? {
+                State::Here(film) => Some(film),
+                _ => None,
+            }
         };
-        let now = p.media.iter().filter(|_| on).filter_map(film).collect();
+        let now = p.media.iter().filter_map(film).filter(|_| on).collect();
         let turned = self.offers.of.replace((p.clone(), on, turns)).is_none_or(|(_, _, t)| t != turns);
         let before = std::mem::replace(&mut self.offers.in_use, now);
         for gone in before.difference(&self.offers.in_use) {
             self.program.renderer.forget(gone);
+            self.source.forget_film(gone);
         }
+        self.raw_source_follows();
         if turned {
             // (One that rests now is offered another.)
             self.offers.seen = None;
@@ -689,6 +734,7 @@ impl SpliceApp {
     /// Each frame: looks for cameras' proxies of items not looked at, and takes in what was found.
     pub(crate) fn raw_proxies_frame(&mut self, ctx: &egui::Context) {
         use std::sync::mpsc::TryRecvError;
+        self.raw_attached_moved();
         self.raw_attached_let_go();
         let mut done = false;
         while let Some(from) = &self.offers.looking {

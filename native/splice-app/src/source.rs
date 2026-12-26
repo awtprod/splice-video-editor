@@ -169,6 +169,14 @@ impl SourceMonitor {
         }
     }
 
+    /// Closes a film the engine drew the source from.
+    pub(crate) fn forget_film(&mut self, film: &std::path::Path) {
+        if let Some(e) = &mut self.engine {
+            e.renderer.forget(film);
+            self.redraw = true;
+        }
+    }
+
     /// How the item is read now (the same picture is drawn again when that changed).
     pub fn set_reading(&mut self, reading: Reading) {
         if reading != self.reading {

@@ -589,7 +589,11 @@ fn an_attached_film_is_of_one_clip_and_not_of_a_name() {
     common::settle(h.state_mut());
     run(&mut h, Command::Proxies(Do::Show(true)));
     all_of(&mut h, "moved", blue);
-    let kept = h.state().doc.project().media_by_id("r").unwrap().extra["spliceAttachedProxy"].clone();
+    let depth = h.state().doc.editor.undo_depth();
+    let kept = |a: &SpliceApp| a.doc.project().media_by_id("r").unwrap().extra["spliceAttachedProxy"].clone();
+    step_until(&mut h, "it goes by its name there", |a| kept(a)["of"].as_str() == there.to_str());
+    assert_eq!(h.state().doc.editor.undo_depth(), depth, "no step of its own");
+    let kept = kept(h.state());
     assert!(kept["path"].as_str().unwrap().contains("backup"), "{kept}");
     frames(&dir.join("backup/A001"), &dir.join("frames"));
     h.state_mut().forget_media(&there);
@@ -603,6 +607,122 @@ fn an_attached_film_is_of_one_clip_and_not_of_a_name() {
     all_of(&mut h, "another card in its place", is_red);
     said_in_both(&mut h, "The attached proxy A001_000001.mp4 was made for another file");
     assert!(theirs.is_file());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A card relinked from its folder: the interface reads none of its files, and every clip keeps its
+/// film, also those in a closed bin, which nothing shows.
+#[test]
+fn a_card_relinked_with_its_films_is_not_read_by_the_interface() {
+    let _one = serial();
+    let dir = common::scratch("raw-attached-card");
+    let n = 6;
+    let card = dir.join("card");
+    let mut media = Vec::new();
+    for i in 0..n {
+        let file = sequence(&card, &format!("A00{i}"), &DngSpec { iso: Some(100 + i), ..spec() });
+        media.push(json!({"id": format!("r{i}"), "name": format!("A00{i}"), "src": file.to_string_lossy(),
+            "type": "video", "duration": 0.5, "raw": true, "rawFormat": "cinemadng", "fps": 24, "width": 480,
+            "height": 320, "bin": if i > 0 { "Card" } else { "" }}));
+        let own = card.join(format!("A00{i}/Proxy/A00{i}_000001.mp4"));
+        match i {
+            0 => drop(film(&own, "240x160", "24", 12)),
+            _ => {
+                std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+                std::fs::copy(card.join("A000/Proxy/A000_000001.mp4"), &own).unwrap();
+            }
+        }
+    }
+    let v = json!({"name": "raw", "width": 480, "height": 320, "fps": 24, "media": media,
+        "clips": [{"id": "c0", "mediaId": "r0", "type": "video", "track": 1, "start": 0, "duration": 0.5, "in": 0}]});
+    let project = dir.join("raw.splice");
+    std::fs::write(&project, v.to_string()).unwrap();
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    app.prefs.use_proxies = true;
+    app.run(Command::Open(project)).unwrap();
+    common::settle(&mut app);
+    let mut h = harness(app, Some(rs), [1366.0, 768.0]);
+    settle(&mut h);
+    let all = (0..n).map(|i| {
+        let film = card.join(format!("A00{i}/Proxy/A00{i}_000001.mp4"));
+        (MediaId::from(format!("r{i}").as_str()), film)
+    });
+    run(&mut h, Command::Proxies(Do::Attach(all.collect())));
+    step_until(&mut h, "the films are looked at", |a| a.offers.ready());
+    all_of(&mut h, "attached", blue);
+
+    run(&mut h, Command::Proxies(Do::Show(false)));
+    moved(&mut h, &card, &dir.join("there"));
+    let read = splice_app::raw_attached::printed_here();
+    let depth = h.state().doc.editor.undo_depth();
+    let files: Vec<PathBuf> = (0..n).map(|i| dir.join(format!("there/A00{i}/A00{i}_000001.dng"))).collect();
+    // (As the command does once the folder is listed; it asks which are offline.)
+    let gone = |a: &SpliceApp| a.doc.project().media.iter().all(|m| !a.resolve_media(m).is_some_and(|f| !f.proxy));
+    h.state_mut().media_files.refresh();
+    step_until(&mut h, "the card is gone", gone);
+    h.state_mut().relink_from(&files);
+    let known = |a: &SpliceApp| {
+        let there = |m: &splice_model::schema::Media| {
+            let kept = &m.extra["spliceAttachedProxy"];
+            kept["of"].as_str() == Some(&m.src)
+                && kept["path"].as_str().unwrap().starts_with(dir.join("there").to_str().unwrap())
+        };
+        a.doc.project().media.iter().all(|m| there(m))
+    };
+    step_until(&mut h, "each goes by its name there", known);
+    run(&mut h, Command::Proxies(Do::Show(true)));
+    all_of(&mut h, "the film at the new place", blue);
+    assert_eq!(splice_app::raw_attached::printed_here(), read, "read by the interface's thread");
+    // The steps are the relinks; undone they are as they were, and done again as they are now.
+    assert_eq!(h.state().doc.editor.undo_depth(), depth + n as usize);
+    (0..n).for_each(|_| run(&mut h, Command::Action(Action::Undo)));
+    let first = h.state().doc.project().media_by_id("r0").unwrap().extra["spliceAttachedProxy"].clone();
+    assert!(first["of"].as_str().unwrap().starts_with(card.to_str().unwrap()), "{first}");
+    (0..n).for_each(|_| run(&mut h, Command::Action(Action::Redo)));
+    assert!(known(h.state()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The source monitor follows what is attached to its clip, and lets go of a film as the program does.
+#[test]
+fn the_source_monitor_follows_what_is_attached() {
+    let _one = serial();
+    let dir = common::scratch("raw-attached-source");
+    let file = sequence(&dir, "A001", &spec());
+    let own = film(&dir.join("A001/Proxy/A001_000001.mp4"), "240x160", "24", 12);
+    let Some(mut h) = opened(&dir, &file, &[json!({})], |a| a.prefs.use_proxies = true) else { return };
+    let r = || MediaId::from("r");
+    run(&mut h, Command::OpenSource(r()));
+    let at = Time::from_secs_f64(0.25).unwrap();
+    run(&mut h, Command::SourceSeek(at));
+    let source = |h: &mut App, what: &str, film: bool| {
+        let t = Instant::now();
+        loop {
+            h.step();
+            let a = h.state();
+            if a.source.engine.as_ref().unwrap().last == Drawn::Picture && a.source.shown == Some(6) {
+                let got = read_view(h, true);
+                if got.iter().all(blue) == film {
+                    return;
+                }
+            }
+            assert!(t.elapsed() < Duration::from_secs(20), "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    source(&mut h, "the original", false);
+    assert_eq!(attach(&mut h, &own), "");
+    source(&mut h, "attached", true);
+    run(&mut h, Command::Proxies(Do::Show(false)));
+    source(&mut h, "originals", false);
+    closed(&mut h, &dir.join("A001/Proxy"), "originals");
+    run(&mut h, Command::Proxies(Do::Show(true)));
+    source(&mut h, "proxies", true);
+    run(&mut h, Command::Proxies(Do::Detach(vec![r()])));
+    source(&mut h, "detached", false);
+    closed(&mut h, &dir.join("A001/Proxy"), "detached");
+    run(&mut h, Command::Action(Action::Undo));
+    source(&mut h, "undone", true);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -724,6 +844,18 @@ fn an_attached_film_moves_with_the_project() {
     let mut h = open(there.join("b.splice")).unwrap();
     all_of(&mut h, "at another place", blue);
     assert_eq!(said(&h, "attached proxy one.mp4"), 0);
+    // Saved in another folder its files go by other names, and the film is still that of the same one.
+    std::fs::create_dir_all(there.join("versions")).unwrap();
+    run(&mut h, Command::SaveAs(there.join("versions/c.splice")));
+    common::settle(h.state_mut());
+    drop(h);
+    let t = Instant::now();
+    while let Err(e) = std::fs::rename(there.join("media"), there.join("away")) {
+        assert!(t.elapsed() < Duration::from_secs(10), "{e}");
+    }
+    let mut h = open(there.join("versions/c.splice")).unwrap();
+    all_of(&mut h, "saved elsewhere, without the original", blue);
+    assert_eq!(said(&h, "for another file"), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

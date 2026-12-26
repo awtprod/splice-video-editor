@@ -12,7 +12,8 @@
 //! original it was attached for. What nobody can see: a file changed in between the pieces read, its
 //! length kept.
 //!
-//! Reading is for a thread: [`View::attached`] answers with what is known and asks one.
+//! Reading is for a thread: [`View::attached`] answers with what is known and asks one. That thread
+//! also finds that an item was relinked to the same clip at another place ([`moved`]).
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
@@ -33,7 +34,7 @@ use crate::raw_proxies::{camera_proxy, is_raw};
 
 /// Where an item keeps it. (The reference's `rawAttachedProxy` lets an export read it: this one is
 /// never exported.)
-pub(crate) const KEY: &str = "spliceAttachedProxy";
+pub(crate) const KEY: &str = splice_model::camera_raw::ATTACHED;
 
 /// What an item keeps of its proxy.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -72,9 +73,19 @@ pub struct Rests {
 /// As much is read of a file at its start, its middle and its end.
 const PIECE: u64 = 64 << 10;
 
+thread_local! {
+    static PRINTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many files this thread has read for [`print`] (tests check that the interface's does not).
+pub fn printed_here() -> u64 {
+    PRINTED.get()
+}
+
 /// What a file is, wherever it lies and whatever its time: its length and a hash of three pieces of
 /// it; of a clip of frames, their number and that of the first, the middle and the last one.
 pub fn print(path: &Path) -> Option<String> {
+    PRINTED.set(PRINTED.get() + 1);
     let frames = raw_proxy::frames(path);
     let all = frames.as_deref().unwrap_or(std::slice::from_ref(&path.to_path_buf())).to_vec();
     let last = all.len().checked_sub(1)?;
@@ -147,13 +158,9 @@ impl Attachment {
         })
     }
 
-    /// The one `m` keeps when it is relinked to `file`, if that is the same clip at another place.
-    pub(crate) fn relinked(m: &Media, base: Option<&Path>, file: &Path) -> Option<Attachment> {
-        let a = Attachment::of(m)?;
-        (a.original.is_some() && a.original == print(file)).then_some(())?;
-        let film = places(&a, base, Some(file), Some(file)).find(|p| print(p).as_ref() == Some(&a.film));
-        let film = film.and_then(|f| f.to_str().map(str::to_owned));
-        Some(Attachment { of: file.to_str()?.to_owned(), path: film.unwrap_or_else(|| a.path.clone()), ..a })
+    /// Whether it goes by the name `m` has for its original.
+    pub(crate) fn names(&self, m: &Media) -> bool {
+        self.of == original_of(m)
     }
 
     /// The film's name.
@@ -220,6 +227,22 @@ fn look(a: &Attachment, names: &Names, print: &mut dyn FnMut(&Path) -> Option<St
     }
 }
 
+/// The attachment of an item that was relinked to the same clip at another place, by its name there,
+/// with the film where it was found: without the original it is known by that name.
+fn moved(
+    a: &Attachment,
+    names: &Names,
+    state: &State,
+    print: &mut dyn FnMut(&Path) -> Option<String>,
+) -> Option<Names> {
+    let of = names.originals().next().filter(|of| *of != a.of)?;
+    let original = names.file().filter(|f| !f.proxy)?;
+    (a.original.is_some() && a.original == print(&plain(&original.path))).then_some(())?;
+    let film = if let State::Here(film) = state { film.to_str() } else { None };
+    let path = film.unwrap_or(&a.path).to_owned();
+    Some(names.with_attached(Attachment { of: of.to_owned(), path, ..a.clone() }))
+}
+
 /// What is known of the attachments.
 #[derive(Debug, Default)]
 pub(crate) struct Known {
@@ -227,6 +250,8 @@ pub(crate) struct Known {
     /// What each file was when it was last read, by [`raw_proxy::version`].
     prints: HashMap<PathBuf, (u64, String)>,
     queue: VecDeque<Names>,
+    /// Items whose attachment goes by an earlier name of the same clip, and how they are from now on.
+    moved: Vec<(Names, Names)>,
     /// A thread works at the queue.
     working: bool,
     /// How often an attachment turned out another than it was known to be.
@@ -284,7 +309,13 @@ fn work(known: &Mutex<Known>) {
             })
         };
         let state = look(a, &names, &mut print);
+        let now = moved(a, &names, &state, &mut print);
         if let Ok(mut k) = known.lock() {
+            if let Some(now) = now {
+                // (Known by the new name at once: the monitor goes on showing it.)
+                k.answer(now.clone(), state.clone(), t.elapsed());
+                k.moved.push((names.clone(), now));
+            }
             k.answer(names, state, t.elapsed());
         }
     }
@@ -316,6 +347,12 @@ impl View {
         self.attached.lock().ok()?.of.get(names).map(|l| l.state.clone())
     }
 
+    /// Items (before, from now on) that were found to play the same clip by another name, since the
+    /// last question.
+    pub(crate) fn attached_moved(&self) -> Vec<(Names, Names)> {
+        self.attached.lock().map_or_else(|_| Vec::new(), |mut k| std::mem::take(&mut k.moved))
+    }
+
     /// Whether attachments are being looked at, and how often one turned out another than it was.
     pub(crate) fn attached_turns(&self) -> (bool, u64) {
         self.attached.lock().map_or((false, 0), |k| (k.working, k.turns))
@@ -345,6 +382,26 @@ mod tests {
         // (Which is what cannot be seen.)
         assert_eq!(whole, write("b.mp4", 1_000_000, 200_000));
         assert_eq!((write("none.mp4", 0, 0).len(), print(&dir.join("gone.mp4"))), (20, None));
+    }
+
+    /// A clip of frames is told by its first, its middle and its last one, and by how many there are.
+    #[test]
+    fn a_clip_of_frames_is_told_by_more_than_its_first() {
+        let dir = splice_testmedia::scratch("raw-attached-frames");
+        let spec = splice_raw::fixtures::DngSpec { width: 48, height: 32, ..Default::default() };
+        let all = splice_raw::fixtures::write_sequence(&dir, "A_", 9, &spec).unwrap();
+        let whole = print(&all[0]).unwrap();
+        for i in [0, 4, 8] {
+            let was = std::fs::read(&all[i]).unwrap();
+            let mut other = was.clone();
+            *other.last_mut().unwrap() ^= 1;
+            std::fs::write(&all[i], other).unwrap();
+            assert_ne!(print(&all[0]).unwrap(), whole, "frame {i}");
+            std::fs::write(&all[i], was).unwrap();
+        }
+        assert_eq!(print(&all[0]).unwrap(), whole);
+        std::fs::remove_file(&all[8]).unwrap();
+        assert_ne!(print(&all[0]).unwrap(), whole, "one less");
     }
 
     #[test]

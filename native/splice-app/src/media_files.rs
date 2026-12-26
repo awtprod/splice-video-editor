@@ -53,6 +53,11 @@ impl Names {
         Names { attached: None, ..Names::of(m, base) }
     }
 
+    /// With this one attached.
+    pub(crate) fn with_attached(&self, a: crate::raw_attached::Attachment) -> Names {
+        Names { attached: Some(a), ..self.clone() }
+    }
+
     pub(crate) fn raw(&self) -> bool {
         self.raw
     }

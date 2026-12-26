@@ -590,16 +590,8 @@ impl SpliceApp {
                 }
                 let src = path.to_string_lossy().into_owned();
                 let patch = MediaPatch { src: Some(src), ..Default::default() };
-                let base = self.doc.base_dir();
-                let item = self.doc.project().media_by_id(&id);
-                let same = item.and_then(|m| crate::raw_attached::Attachment::relinked(m, base, &path));
-                self.edit(|p, c, _| {
-                    let Some(next) = po::update_media(p, std::slice::from_ref(&id), &patch, c)? else {
-                        return Ok(None);
-                    };
-                    let Some(same) = same else { return Ok(Some(next)) };
-                    Ok(crate::raw_proxies::attached(&next, &[(id.clone(), Some(same))], c)?.or(Some(next)))
-                })?;
+                // (An attached proxy goes along once a thread has looked whether this is the same clip.)
+                self.edit(|p, c, _| po::update_media(p, std::slice::from_ref(&id), &patch, c))?;
                 self.forget_media(&path);
                 self.prober.probe(path, Some(id));
             }
