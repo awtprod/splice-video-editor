@@ -654,25 +654,27 @@ fn same_size(a: &wgpu::Texture, b: &wgpu::Texture) -> Result<()> {
     Ok(())
 }
 
-/// De-interleaves (first, second) pairs into `first` and, when asked, `second`.
-fn split(pairs: &[u16], first: &mut [u16], second: Option<&mut [u16]>) {
+/// De-interleaves a texture's rows of (first, second) codes into `first` and, when asked, `second`:
+/// both without padding, from the memory the graphics card wrote.
+fn split(rows: &[u8], row: usize, w: usize, first: &mut [u16], second: Option<&mut [u16]>) {
+    let code = |b: [u8; 2]| u16::from_le_bytes(b);
+    let rows = rows.chunks(row).map(|r| r[..w * 4].as_chunks::<4>().0);
     match second {
         Some(second) => {
-            for ((p, a), b) in pairs.as_chunks::<2>().0.iter().zip(first.iter_mut()).zip(second.iter_mut()) {
-                *a = p[0];
-                *b = p[1];
+            for ((r, a), b) in rows.zip(first.chunks_exact_mut(w)).zip(second.chunks_exact_mut(w)) {
+                for ((p, a), b) in r.iter().zip(a).zip(b) {
+                    (*a, *b) = (code([p[0], p[1]]), code([p[2], p[3]]));
+                }
             }
         }
         None => {
-            for (p, a) in pairs.as_chunks::<2>().0.iter().zip(first.iter_mut()) {
-                *a = p[0];
+            for (r, a) in rows.zip(first.chunks_exact_mut(w)) {
+                for (p, a) in r.iter().zip(a) {
+                    *a = code([p[0], p[1]]);
+                }
             }
         }
     }
-}
-
-fn split2(pairs: &[u16], first: &mut [u16], second: &mut [u16]) {
-    split(pairs, first, Some(second));
 }
 
 /// Planes being converted and copied for read-back ([`Canvas::to_planes_submit`]).
@@ -688,12 +690,13 @@ impl PendingPlanes {
     pub fn wait(self, gpu: &Gpu) -> Result<Planes> {
         let (w, h, format) = (self.width, self.height, self.format);
         let (cw, ch) = (w.div_ceil(1 << format.log2_chroma_w), h.div_ceil(1 << format.log2_chroma_h));
-        let read = self.read.wait(gpu)?;
         let n = (w * h) as usize;
         let (mut y, mut a) = (vec![0u16; n], vec![0u16; if format.alpha { n } else { 0 }]);
         let (mut cb, mut cr) = (vec![0u16; (cw * ch) as usize], vec![0u16; (cw * ch) as usize]);
-        split(&read.0, &mut y, format.alpha.then_some(&mut a[..]));
-        split2(&read.1, &mut cb, &mut cr);
+        self.read.wait(gpu, |luma, chroma| {
+            split(luma.0, luma.1, w as usize, &mut y, format.alpha.then_some(&mut a[..]));
+            split(chroma.0, chroma.1, cw as usize, &mut cb, Some(&mut cr[..]));
+        })?;
         Ok(Planes { width: w, height: h, format, y, cb, cr, a })
     }
 }
@@ -703,29 +706,24 @@ struct PendingPair {
     buffer: wgpu::Buffer,
     submission: wgpu::SubmissionIndex,
     rx: std::sync::mpsc::Receiver<std::result::Result<(), wgpu::BufferAsyncError>>,
-    /// (width, height, offset, bytes per row) of each texture in the buffer.
-    parts: [(u32, u32, u64, u64); 2],
+    /// (height, offset, bytes per row) of each texture in the buffer.
+    parts: [(u32, u64, u64); 2],
 }
 
 impl PendingPair {
-    fn wait(self, gpu: &Gpu) -> Result<(Vec<u16>, Vec<u16>)> {
+    /// Waits for them, and hands over the bytes of each and how many a row has.
+    fn wait(self, gpu: &Gpu, take: impl FnOnce((&[u8], usize), (&[u8], usize))) -> Result<()> {
         gpu.wait_for(&self.submission)?;
         self.rx.recv().map_err(|e| Error::Map(e.to_string()))?.map_err(|e| Error::Map(e.to_string()))?;
         let slice = self.buffer.slice(..);
         let data = slice.get_mapped_range().map_err(|e| Error::Map(format!("{e:?}")))?;
-        let unpack = |(w, h, offset, row): (u32, u32, u64, u64)| {
-            let (w, h) = (w as usize, h as usize);
-            let mut out = Vec::with_capacity(w * h * 2);
-            for y in 0..h {
-                let start = offset as usize + y * row as usize;
-                out.extend(data[start..start + w * 4].as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)));
-            }
-            out
+        let part = |(height, offset, row): (u32, u64, u64)| {
+            (&data[offset as usize..(offset + row * u64::from(height)) as usize], row as usize)
         };
-        let result = (unpack(self.parts[0]), unpack(self.parts[1]));
+        take(part(self.parts[0]), part(self.parts[1]));
         drop(data);
         self.buffer.unmap();
-        Ok(result)
+        Ok(())
     }
 }
 
@@ -760,10 +758,5 @@ fn submit_rg16_pair(gpu: &Gpu, a: &wgpu::Texture, b: &wgpu::Texture) -> PendingP
     buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
         let _ = tx.send(r);
     });
-    PendingPair {
-        buffer,
-        submission,
-        rx,
-        parts: [(a.width(), a.height(), 0, ra), (b.width(), b.height(), ra * ha, rb)],
-    }
+    PendingPair { buffer, submission, rx, parts: [(a.height(), 0, ra), (b.height(), ra * ha, rb)] }
 }
