@@ -405,12 +405,13 @@ impl PlaybackSession {
             let (owner, layer, speed, reverse) = (l.seq, l.layer, l.speed, l.reverse);
             if let Content::Video { media, time, pick, .. } = &layer.content {
                 let Some(m) = owner.media_by_id(media) else { continue };
-                let Some(path) = engine.resolve(m) else { continue };
+                let clip = owner.clip(&layer.clip).map(|c| c.as_ref());
+                let Some((path, is_raw)) = engine.shown_file(clip, m) else { continue };
                 let step = (speed * self.rate.abs()).round().max(1.0) as u64;
                 let backwards = reverse != (self.rate < 0.0);
                 // Camera RAW reads ahead on its own workers (not the FFmpeg decoder pool).
                 let signed = if backwards { -(step as i64) } else { step as i64 };
-                if engine.is_raw(m, &path) {
+                if is_raw {
                     if raw {
                         engine.raw_ahead(m, &path, *time, *pick, signed);
                     }
@@ -663,9 +664,10 @@ impl PlaybackSession {
                 if root.nested_project.is_some() || plan::is_still(root) || root.native_generator.is_some() {
                     continue;
                 }
-                let Some(path) = engine.resolve(root) else { continue };
+                let Some((path, is_raw)) = engine.shown_file(clip.map(|c| c.as_ref()), root) else { continue };
                 let signed = if backwards { -(step as i64) } else { step as i64 };
-                if engine.raw_ahead(root, &path, t + sub_in, pick, signed).is_some() {
+                if is_raw {
+                    engine.raw_ahead(root, &path, t + sub_in, pick, signed);
                     continue;
                 }
                 let Ok((_, n)) = engine.locate(&path, t + sub_in, pick) else { continue };

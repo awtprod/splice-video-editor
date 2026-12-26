@@ -15,6 +15,10 @@
 //! A proxy appears under its name only when it is finished, on disk, and has as many pictures as
 //! the original; a run that ends early leaves at most a [`PART`] file. Names say which version of
 //! which original a proxy is of ([`name`]), so a changed original has none.
+//!
+//! Camera RAW is developed elsewhere and handed over picture by picture ([`Film`], [`make_of`]).
+//! Such a proxy is of a file in one look: its name says which ([`raw_name`]), and its comment what
+//! its numbers are ([`Developed`]). They are as they were developed, a log picture in log.
 
 use std::path::{Path, PathBuf};
 
@@ -100,6 +104,54 @@ impl Original {
     }
 }
 
+/// What the pictures of a camera RAW clip's proxy were developed into.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct Developed {
+    /// The colour space and the curve, as a project names them ([`NO_PAIR`]: the decoder took no such
+    /// choice, and it is a finished picture).
+    pub space: String,
+    pub gamma: String,
+    /// Blackmagic's library made it, whose log pictures are read as log unless a project says otherwise.
+    pub library: bool,
+}
+
+/// See [`Developed::space`].
+pub const NO_PAIR: &str = "none";
+
+impl Developed {
+    fn words(&self) -> String {
+        format!(" developed {} {} {}", self.space, self.gamma, if self.library { "library" } else { "decoder" })
+    }
+
+    /// What a proxy's comment says of it.
+    pub(crate) fn of(comment: &str) -> Option<Developed> {
+        let (_, tail) = comment.strip_prefix(MARK)?.split_once(" developed ")?;
+        let mut words = tail.split(' ').map(str::to_owned);
+        let mut name = || words.next().filter(|w| w.len() <= 40 && w.bytes().all(is_name));
+        let (space, gamma, by) = (name()?, name()?, name()?);
+        Some(Developed { space, gamma, library: by == "library" })
+    }
+}
+
+fn is_name(b: u8) -> bool {
+    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'
+}
+
+/// A clip whose pictures come from elsewhere than a file FFmpeg reads.
+pub struct Film<'a> {
+    /// The whole size of its pictures, and how many there are.
+    pub size: (u32, u32),
+    pub pictures: u64,
+    pub rate: (u32, u32),
+    pub timecode: Option<String>,
+    /// The file its sound is in.
+    pub sound: Option<&'a Path>,
+    pub developed: Developed,
+    /// The picture of a number, asked for in order, of any size (`None`: the clip has none there, and
+    /// the one before it is held).
+    pub picture: &'a mut dyn FnMut(u64) -> Result<Option<VideoFrame>>,
+}
+
 /// The original's colour as its proxy has it: the samples keep their meaning, those of a matrix
 /// ProRes has no pictures in (R'G'B', constant luminance) are written in the nearest it has.
 fn kept_colour(c: &ColorInfo) -> ColorInfo {
@@ -130,7 +182,41 @@ pub fn prefix(original: &Path) -> String {
         .file_stem()
         .map(|s| s.to_string_lossy().chars().filter(|c| c.is_alphanumeric() || " _.-".contains(*c)).take(60).collect())
         .unwrap_or_default();
-    format!("{stem}-{:016x}-", crate::index_cache::fnv64(original.as_os_str().as_encoded_bytes()))
+    format!("{stem}-{}-", path_part(original))
+}
+
+/// The file name of the proxy of `original`, a camera RAW clip, in the look `look`: `version` is what
+/// the clip's files are now.
+pub fn raw_name(original: &Path, look: u64, version: u64, halvings: u8) -> String {
+    let plain = prefix(original);
+    let (stem, path) = plain.trim_end_matches('-').rsplit_once('-').unwrap_or(("", ""));
+    let version = crate::index_cache::fnv64(&[&version.to_le_bytes()[..], &[VERSION]].concat());
+    format!("{stem}-{look:016x}-{path}-{version:016x}-{}.mov", 1u32 << halvings)
+}
+
+/// The part of the names of `original`'s proxies that stands for its path.
+pub fn path_part(original: &Path) -> String {
+    format!("{:016x}", crate::index_cache::fnv64(original.as_os_str().as_encoded_bytes()))
+}
+
+/// The part that stands for the original's path in a finished proxy's name, where it is one
+/// [`raw_name`] gives.
+pub fn raw_path_part(name: &str) -> Option<&str> {
+    let mut parts = name.rsplitn(5, '-');
+    let path = is_finished(name).then(|| parts.nth(2)).flatten()?;
+    let look = parts.next()?;
+    (look.len() == 16 && look.bytes().all(|b| b.is_ascii_hexdigit())).then_some(path)
+}
+
+/// The look a finished proxy named by [`raw_name`] is in, if it is one of `original`, whichever
+/// version of it.
+pub fn raw_look(name: &str, original: &Path) -> Option<u64> {
+    let plain = prefix(original);
+    let (stem, path) = plain.trim_end_matches('-').rsplit_once('-')?;
+    let rest = is_finished(name).then(|| name.strip_prefix(stem)?.strip_prefix('-')).flatten()?;
+    let (look, rest) = rest.split_once('-')?;
+    let ours = look.len() == 16 && rest.strip_prefix(path)?.starts_with('-');
+    ours.then(|| u64::from_str_radix(look, 16).ok()).flatten()
 }
 
 /// The process writing it, when a file name is one [`make`] gives a proxy being written.
@@ -188,6 +274,65 @@ pub fn make(
     step: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<bool> {
     crate::init();
+    let source = VideoDecoder::open(original, &VideoOptions { threads: Some(threads), ..Default::default() })?;
+    let about = About {
+        index: source.index().clone(),
+        frame_rate: source.info().frame_rate,
+        timecode: source.info().timecode.as_ref().map(|t| t.text.clone()),
+        start_offset: source.info().start_offset,
+        sample_aspect_ratio: source.info().sample_aspect_ratio,
+        sound: Some((original, Some(source.info().start))),
+        developed: None,
+    };
+    finish(Source::File(Box::new(source)), about, dest, halvings, threads, step)
+}
+
+/// [`make`] of pictures developed elsewhere.
+pub fn make_of(
+    film: Film<'_>,
+    dest: &Path,
+    halvings: u8,
+    threads: usize,
+    step: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<bool> {
+    crate::init();
+    let (num, den) = (i64::from(film.rate.0.max(1)), i64::from(film.rate.1.max(1)));
+    let index = crate::FrameIndex {
+        pts: (0..film.pictures as i64).map(|n| n * den).collect(),
+        covered: Vec::new(),
+        keyframes: Vec::new(),
+        time_base: Rational::new(1, num).unwrap_or(Rational::ONE),
+        missing_timestamps: 0,
+        leading_dropped: 0,
+        numbering: crate::index::Numbering::Timestamps,
+        source: crate::index::IndexSource::Container,
+        build_time: Default::default(),
+        cached: false,
+        packet_pictures: Vec::new(),
+        packet_marks: Default::default(),
+        early: Vec::new(),
+    };
+    let about = About {
+        index: index.into(),
+        frame_rate: Rational::new(num, den),
+        timecode: film.timecode,
+        start_offset: Rational::ZERO,
+        sample_aspect_ratio: None,
+        sound: film.sound.map(|s| (s, None)),
+        developed: Some(film.developed),
+    };
+    let source = Source::Film { picture: film.picture, size: film.size, next: 0, pictures: film.pictures };
+    finish(source, about, dest, halvings, threads, step)
+}
+
+fn finish(
+    source: Source<'_>,
+    about: About<'_>,
+    dest: &Path,
+    halvings: u8,
+    threads: usize,
+    step: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<bool> {
     let io = |e: std::io::Error| Error::Io(dest.to_path_buf(), e.kind());
     // (Made before the output, so it is taken away after the output has closed the file.)
     let part = Part(part(dest));
@@ -197,7 +342,7 @@ pub fn make(
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     options.open(&part.0).map_err(io)?;
-    let Some(total) = write(original, &part.0, halvings, threads, step)? else { return Ok(false) };
+    let Some(total) = write(source, &about, &part.0, halvings, threads, step)? else { return Ok(false) };
     std::fs::File::options().write(true).open(&part.0).and_then(|f| f.sync_all()).map_err(io)?;
     let made = VideoDecoder::open(&part.0, &VideoOptions { threads: Some(1), ..Default::default() })?;
     if made.index().len() as u64 != total {
@@ -208,29 +353,46 @@ pub fn make(
     Ok(true)
 }
 
+/// What is known of a proxy's original beside its pictures.
+struct About<'a> {
+    index: std::sync::Arc<crate::FrameIndex>,
+    frame_rate: Option<Rational>,
+    timecode: Option<String>,
+    start_offset: Rational,
+    sample_aspect_ratio: Option<Rational>,
+    /// The file with its sound, and when its picture begins there.
+    sound: Option<(&'a Path, Option<crate::Timestamp>)>,
+    developed: Option<Developed>,
+}
+
+enum Source<'a> {
+    File(Box<VideoDecoder>),
+    Film { picture: &'a mut dyn FnMut(u64) -> Result<Option<VideoFrame>>, size: (u32, u32), next: u64, pictures: u64 },
+}
+
 fn write(
-    original: &Path,
+    mut source: Source<'_>,
+    about: &About<'_>,
     part: &Path,
     halvings: u8,
     threads: usize,
     step: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<Option<u64>> {
-    let mut source = VideoDecoder::open(original, &VideoOptions { threads: Some(threads), ..Default::default() })?;
-    let index = source.index().clone();
+    let index = about.index.clone();
     let total = index.len() as u64;
     if total < 2 {
         return Err(Error::Unsupported("a still picture needs no proxy".into()));
     }
     let mut next = following(&mut source)?;
     let first = next.as_ref().ok_or(Error::NoVideo)?;
-    if first.layout.has_alpha {
+    // (A developed picture is opaque, though it comes with four channels.)
+    if first.layout.has_alpha && about.developed.is_none() {
         return Err(Error::Unsupported("it has transparency, which a proxy would lose".into()));
     }
     if matches!(first.color.matrix, Matrix::YCgCo | Matrix::Unsupported(_)) {
         return Err(Error::Unsupported("this kind of video has no proxies".into()));
     }
     whole_pictures(first)?;
-    let info = source.info().clone();
     let color = kept_colour(&first.color);
     let (w, h) = size(first.full, halvings);
     // MOV counts in whole parts of a second.
@@ -252,7 +414,7 @@ fn write(
         ctx.set_color_range(range);
         ctx.set_color_primaries(primaries);
         ctx.set_color_transfer_characteristic(transfer);
-        if let Some(sar) = first.sample_aspect_ratio.or(info.sample_aspect_ratio) {
+        if let Some(sar) = first.sample_aspect_ratio.or(about.sample_aspect_ratio) {
             ctx.set_aspect_ratio(ff::Rational::new(sar.num as i32, sar.den as i32));
         }
         if global {
@@ -268,20 +430,31 @@ fn write(
         let mut stream = output.add_stream(encoder.codec())?;
         stream.set_parameters(&encoder);
         stream.set_time_base(time_base);
-        if let Some(r) = info.frame_rate.filter(|r| r.num <= i64::from(i32::MAX) && r.den <= i64::from(i32::MAX)) {
+        if let Some(r) = about.frame_rate.filter(|r| r.num <= i64::from(i32::MAX) && r.den <= i64::from(i32::MAX)) {
             stream.set_avg_frame_rate(ff::Rational::new(r.num as i32, r.den as i32));
-            if let Some(tc) = &info.timecode {
+            if let Some(tc) = &about.timecode {
                 let mut meta = ff::Dictionary::new();
-                meta.set("timecode", &tc.text);
+                meta.set("timecode", tc);
                 stream.set_metadata(meta);
             }
         }
         stream.index()
     };
     ffi::set_orientation(&mut output, video, first.orientation)?;
-    let mut sounds = sounds(original, info.start, &mut output)?;
+    let mut sounds = match about.sound {
+        // (A camera RAW file only its maker's program can open has no sound that is heard anywhere.)
+        Some((file, origin)) => match crate::input::open(file, &InputOptions::default()) {
+            Err(e) if about.developed.is_some() => {
+                log::debug!("proxy without sound: {e}");
+                Vec::new()
+            }
+            input => sounds(file, input?, origin, &mut output)?,
+        },
+        None => Vec::new(),
+    };
     let mut meta = ff::Dictionary::new();
-    meta.set("comment", &Original { size: first.full, start_offset: info.start_offset, color }.comment());
+    let said = Original { size: first.full, start_offset: about.start_offset, color }.comment();
+    meta.set("comment", &(said + &about.developed.as_ref().map(Developed::words).unwrap_or_default()));
     output.set_metadata(meta);
     let mut opts = ff::Dictionary::new();
     opts.set("movflags", "+write_colr");
@@ -334,11 +507,23 @@ fn write(
 }
 
 /// The next picture that decodes, `None` at the end.
-fn following(source: &mut VideoDecoder) -> Result<Option<VideoFrame>> {
-    loop {
-        match source.next_frame() {
-            Err(Error::Decode(e)) => log::debug!("proxy: a picture was left out: {e}"),
-            r => return r,
+fn following(source: &mut Source<'_>) -> Result<Option<VideoFrame>> {
+    match source {
+        Source::File(source) => loop {
+            match source.next_frame() {
+                Err(Error::Decode(e)) => log::debug!("proxy: a picture was left out: {e}"),
+                r => return r,
+            }
+        },
+        Source::Film { picture, size, next, pictures } => {
+            while *next < *pictures {
+                let n = std::mem::replace(next, *next + 1);
+                if let Some(mut f) = picture(n)? {
+                    (f.frame_number, f.full) = (n, *size);
+                    return Ok(Some(f));
+                }
+            }
+            Ok(None)
         }
     }
 }
@@ -393,6 +578,10 @@ struct Picture {
 
 impl Picture {
     fn convert(&mut self, f: &VideoFrame) -> Result<()> {
+        if let Some(rgb) = developed_picture(f) {
+            self.frame = Some(self.of_rgb(rgb)?);
+            return Ok(());
+        }
         let from = match &f.pixels {
             crate::Pixels::Cpu(p) => p.frame(),
             crate::Pixels::Hardware(_) => None,
@@ -415,6 +604,65 @@ impl Picture {
     }
 }
 
+impl Picture {
+    /// A developed picture as Y'CbCr of BT.709, full range. Not by FFmpeg's converter, whose colour
+    /// differences come out up to a step low: a log picture turned into a finished one makes a
+    /// green tint of that.
+    fn of_rgb(&mut self, mut rgb: ff::frame::Video) -> Result<ff::frame::Video> {
+        let (w, h) = self.size;
+        let key = (rgb.format(), rgb.width(), rgb.height());
+        if (key.1, key.2) != (w, h) {
+            if self.scaler.as_ref().is_none_or(|(k, _)| *k != key) {
+                let scaler = ffi::Scaler::reducing(key.0, (key.1, key.2), key.0, (w, h))?;
+                self.scaler = Some((key, scaler));
+            }
+            let mut small = ff::frame::Video::empty();
+            self.scaler.as_mut().expect("made above").1.0.run(&rgb, &mut small)?;
+            rgb = small;
+        }
+        let mut out = ff::frame::Video::new(ff::format::Pixel::YUV422P10LE, w, h);
+        let (w, h) = (w as usize, h as usize);
+        let from = rgb.stride(0);
+        let mut line = vec![[0f32; 3]; w];
+        for y in 0..h {
+            let row = &rgb.data(0)[y * from..][..w * 8];
+            for (to, px) in line.iter_mut().zip(row.as_chunks::<8>().0) {
+                let [r, g, b] = [0, 2, 4].map(|i| f32::from(u16::from_le_bytes([px[i], px[i + 1]])) / 65535.0);
+                let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                *to = [y, (b - y) / 1.8556, (r - y) / 1.5748];
+            }
+            let mut put = |plane: usize, at: usize, v: f32| {
+                let i = y * out.stride(plane) + at * 2;
+                let code = (v * 1023.0 + 0.5).clamp(0.0, 1023.0) as u16;
+                out.data_mut(plane)[i..i + 2].copy_from_slice(&code.to_le_bytes());
+            };
+            for (x, v) in line.iter().enumerate() {
+                put(0, x, v[0]);
+            }
+            for x in (0..w).step_by(2) {
+                // (A colour sample lies on the left one of its two pixels.)
+                let (left, right) = (line[x.saturating_sub(1)], line[(x + 1).min(w - 1)]);
+                for c in [1, 2] {
+                    put(c, x / 2, (left[c] + 2.0 * line[x][c] + right[c]) / 4.0 + 512.0 / 1023.0);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// A picture of 16-bit R'G'B'A in memory of its own as FFmpeg has them.
+fn developed_picture(f: &VideoFrame) -> Option<ff::frame::Video> {
+    let format = ff::format::Pixel::RGBA64LE;
+    let plane = f.plane(0).filter(|_| crate::frame::layout_of(format).as_ref() == Some(&f.layout))?;
+    let mut out = ff::frame::Video::new(format, f.width, f.height);
+    let (stride, row) = (out.stride(0), f.width as usize * 8);
+    for (y, line) in out.data_mut(0).chunks_mut(stride).take(f.height as usize).enumerate() {
+        line.get_mut(..row)?.copy_from_slice(plane.row(y as u32).get(..row)?);
+    }
+    Some(out)
+}
+
 /// One sound stream on its way into the proxy.
 struct Sound {
     decoder: AudioDecoder,
@@ -427,16 +675,19 @@ struct Sound {
 }
 
 /// Adds a PCM stream for each of the original's sound streams.
-fn sounds(original: &Path, origin: crate::Timestamp, output: &mut ff::format::context::Output) -> Result<Vec<Sound>> {
-    let input = crate::input::open(original, &InputOptions::default())?;
+fn sounds(
+    original: &Path,
+    input: crate::input::MediaInput,
+    origin: Option<crate::Timestamp>,
+    output: &mut ff::format::context::Output,
+) -> Result<Vec<Sound>> {
     let plays = input.streams().best(ff::media::Type::Audio).map(|s| s.index());
     let streams: Vec<usize> =
         input.streams().filter(|s| s.parameters().medium() == ff::media::Type::Audio).map(|s| s.index()).collect();
     let mut out = Vec::new();
     for from in streams {
         // (A sound stream nothing here decodes is not heard from the original either.)
-        let Ok(decoder) = AudioDecoder::open_stream(original, Some(origin), &InputOptions::default(), Some(from))
-        else {
+        let Ok(decoder) = AudioDecoder::open_stream(original, origin, &InputOptions::default(), Some(from)) else {
             continue;
         };
         let (rate, channels) = (decoder.info().rate, usize::from(decoder.info().channels.max(1)));
@@ -544,6 +795,27 @@ mod tests {
             assert_ne!(other, text);
             assert_eq!(Original::of(&other, (1920, 1080)), None, "{other}");
         }
+    }
+
+    #[test]
+    fn a_raw_proxy_says_what_it_is_of() {
+        let d = Developed { space: "rec2020".into(), gamma: "log3g10".into(), library: true };
+        let raw = RawColor { space: 1, range: 2, primaries: 1, trc: 1, chroma_location: 0 };
+        let color = ColorInfo::from_raw(raw, false, false, 2160);
+        let one = Original { size: (3840, 2160), start_offset: Rational::ZERO, color };
+        let text = one.comment() + &d.words();
+        assert_eq!(Developed::of(&text), Some(d));
+        assert_eq!(Original::of(&text, (1920, 1080)), Some(one), "it is a proxy like any other");
+        assert_eq!(Developed::of(&one.comment()), None);
+        for bad in ["", "rec709", "rec709 rec709", "REC709 rec709 decoder", "a/b c decoder", &"x".repeat(99)] {
+            assert_eq!(Developed::of(&format!("{} developed {bad}", one.comment())), None, "{bad}");
+        }
+        let (a, b) = (Path::new("/x/A-1.braw"), Path::new("/y/A-1.braw"));
+        let name = raw_name(a, 0xab, 7, 1);
+        assert!(is_ours(&name) && raw_look(&name, a) == Some(0xab) && raw_look(&name, b).is_none(), "{name}");
+        assert_ne!(name, raw_name(a, 0xab, 8, 1), "another version of the file");
+        assert_eq!(raw_look(&format!("{name}.12.{PART}"), a), None, "not finished");
+        assert_eq!(raw_look(&format!("{}{:016x}-2.mov", prefix(a), 1), a), None, "of no look");
     }
 
     #[test]

@@ -167,6 +167,9 @@ impl SpliceApp {
             return;
         }
         self.notify(format!("{} can be read now.", info.name));
+        // What it would have had when it was imported.
+        self.strips.raw_again();
+        self.proxies_on_import(std::slice::from_ref(id));
         let shown = self.source.media.as_ref().and_then(|m| self.doc.project().media_by_id(m));
         if shown.is_some_and(|m| {
             splice_model::edit::resolve_subclip(self.doc.project(), Some(m)).0.is_some_and(|r| r.id == *id)

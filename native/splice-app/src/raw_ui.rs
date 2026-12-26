@@ -554,6 +554,7 @@ impl SpliceApp {
                 // Its decoder is here now, or it is another file: the monitor opens it again.
                 self.program.renderer.forget(&path);
                 self.program.renderer.redraw();
+                self.strips.raw_again();
                 self.program_force = true;
             }
         }
@@ -798,20 +799,8 @@ impl SpliceApp {
             warn(ui, format!("{n} frame numbers missing: later frames play early."));
         }
         match &file {
-            Some(f) if f.proxy => warn(
-                ui,
-                "The original is not here: you see the proxy the project came with, in the look it was made with. \
-                 What is set here is kept for the original."
-                    .into(),
-            ),
             None => quiet(ui, "The original is not here. What is set here is kept for it.".into()),
-            Some(f) if f.made.is_some() && self.prefs.use_proxies => quiet(
-                ui,
-                "The monitor shows this clip's proxy, in the look it was made with. The original with these \
-                 settings is in every export, and here while proxies are off."
-                    .into(),
-            ),
-            _ => {}
+            Some(f) => self.raw_proxy_words(ui, clip, m, f),
         }
         let others = self.selection.iter().filter(|i| p.clip(i).is_some_and(|c| c.kind == clip.kind)).count();
         if ids.len() > 1 {

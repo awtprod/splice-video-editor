@@ -117,7 +117,18 @@ impl SpliceApp {
 
     /// The thumbnail of an item in view: the one it had until one that reads it as it is read
     /// now has been made.
-    fn thumbnail(&mut self, m: &Media) -> Option<egui::TextureHandle> {
+    fn thumbnail(&mut self, m: &std::sync::Arc<Media>) -> Option<egui::TextureHandle> {
+        if splice_model::camera_raw::is_raw(m) {
+            // (Where in the clip: as the probe looks at other films.)
+            let at = splice_model::Time::from_secs_f64((m.duration.as_secs_f64() / 10.0).min(10.0));
+            let (path, of) = self.raw_thumb_of(None, m)?;
+            let reading = Reading::of(self.doc.project(), m);
+            let made = self.strips.raw_thumb(&of, &path, &reading, at.unwrap_or_default(), None, false);
+            if let Some(t) = made {
+                self.thumbs.insert(m.id.clone(), t);
+            }
+            return self.thumbs.get(&m.id).cloned();
+        }
         if let Some(info) = self.probed.get(&m.id)
             && let Some(picture) = &info.thumb
             && let Some(made) = self.strips.probed(&info.path, &Reading::of(self.doc.project(), m), picture)
@@ -284,6 +295,7 @@ impl SpliceApp {
             self.pending.push(Command::Proxies(crate::proxies::Do::Make(ids)));
             ui.close();
         }
+        self.raw_proxy_menu(ui, m, &self.menu_media(m));
         ui.menu_button("Move to bin", |ui| {
             let ids = self.menu_media(m);
             if ui.button("Top of the pool").clicked() {
@@ -396,7 +408,7 @@ impl SpliceApp {
                 let generated = m.native_generator.is_some() || m.adjustment == Some(true);
                 let offline =
                     matches!(resolved, Some(None)) && m.nested_project.is_none() && m.multicam.is_none() && !generated;
-                let made = resolved.as_ref().and_then(|f| f.as_ref()).is_some_and(|f| f.made.is_some());
+                let made = resolved.as_ref().and_then(|f| f.as_ref()).is_some_and(|f| f.has_proxy());
                 let proxy = resolved.flatten().is_some_and(|f| f.proxy);
                 let selected = self.bins.selected.contains(&m.id);
                 let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());

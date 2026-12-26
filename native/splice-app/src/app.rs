@@ -380,6 +380,8 @@ pub struct SpliceApp {
     pub tracking: crate::tracking::TrackingPanel,
     /// The settings of camera RAW clips.
     pub raw: crate::raw_ui::RawPanel,
+    /// Cameras' own proxies of RAW clips.
+    pub offers: crate::raw_proxies::Offers,
     /// The selected transition.
     pub joins: crate::transitions::State,
     /// The tracks' volume and pan curves on the timeline.
@@ -492,6 +494,8 @@ impl SpliceApp {
         let mut source = SourceMonitor::new(prefs.cache_mib);
         source.audio_enabled = prefs.audio;
         let proxies = crate::proxies::Queue::new(view.clone(), &config_dir);
+        let mut strips = crate::strips::Strips::default();
+        strips.raw_with(view.clone(), SpliceApp::usual_folder(&config_dir, "raw-thumbnails"));
         let mut app = SpliceApp {
             doc: Document::new("Untitled", 1920, 1080, FrameRate::new(24000, 1001).expect("23.976")),
             prefs,
@@ -520,7 +524,7 @@ impl SpliceApp {
             levels: Levels::default(),
             full_screen: Default::default(),
             window_centre: None,
-            strips: crate::strips::Strips::default(),
+            strips,
             mix_preview: None,
             scrubbed: None,
             audio_devices: None,
@@ -556,6 +560,7 @@ impl SpliceApp {
             effects: Default::default(),
             secondaries: Default::default(),
             raw: Default::default(),
+            offers: Default::default(),
             hidden: Default::default(),
             tracking: Default::default(),
             joins: Default::default(),
@@ -1407,6 +1412,7 @@ impl SpliceApp {
         self.take_export();
         self.take_interchange();
         phases.mark("background results");
+        self.strips.hold(self.transport.rate != 0.0 || self.source.rate != 0.0 || self.export.is_some());
         self.strips.take(&ctx);
         phases.mark("thumbnails and waveforms");
         self.take_clipboard_answers();
@@ -1462,6 +1468,7 @@ impl SpliceApp {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         phases.mark("program monitor");
+        self.source.set_proxies(self.proxies.view(), self.prefs.use_proxies);
         busy |= self.source.update(self.gpu.as_ref());
         for after in [self.program.renderer.tries_again(), self.source.tries_again()].into_iter().flatten() {
             ctx.request_repaint_after(after.max(Duration::from_millis(100)));

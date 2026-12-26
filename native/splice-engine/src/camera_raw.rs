@@ -136,6 +136,15 @@ const PAIRS: [(&str, &str); 56] = {
     all
 };
 
+/// What RAW settings of an item's clip come to, as they are developed.
+pub fn settings_of(own: Option<&splice_model::schema::RawSettings>, m: &Media) -> RawSettings {
+    let format = format_of(m);
+    let of = |own| crate::raw::settings_from(own, m, format);
+    of(own)
+        .or_else(|_| of(None))
+        .unwrap_or_else(|_| RawSettings::normalize(None, format, None).expect("a format's own settings are in range"))
+}
+
 /// The clip's settings over what its file recorded, as they are developed. Settings no decoder could
 /// read are the file's.
 pub fn effective(clip: Option<&Clip>, m: &Media, format: RawFormat) -> RawSettings {

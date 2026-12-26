@@ -414,7 +414,12 @@ impl EngineRenderer {
             let shared = self.shared.clone();
             self.proxies.0.resolver(self.base.clone(), move || shared.proxies.load(Ordering::Relaxed))
         };
+        let stand_ins = {
+            let shared = self.shared.clone();
+            self.proxies.0.stand_ins(self.base.clone(), move || shared.proxies.load(Ordering::Relaxed))
+        };
         let options = EngineOptions {
+            raw_stand_ins: self.resolver.is_none().then_some(stand_ins),
             resolver: Some(self.resolver.clone().unwrap_or(seen)),
             originals: self.resolver.is_none().then(|| resolver(self.base.clone())),
             cache_bytes: self.cache_bytes,

@@ -93,6 +93,10 @@ struct Source {
     id: SourceId,
     start_offset: Time,
     frames: u64,
+    /// A camera RAW clip's proxy: what it was developed into. Of other files the input colour their
+    /// camera names.
+    developed: Option<splice_media::proxy::Developed>,
+    camera: Option<&'static str>,
     last: Option<u64>,
     /// When it was last used (the engine's use counter), for evicting the oldest.
     used: u64,
@@ -1923,9 +1927,18 @@ impl Engine {
         };
         {
             let m = seq.media_by_id(media).ok_or_else(|| EngineError::Plan(format!("missing media {media:?}")))?;
+            let clip = seq.clip(&layer.clip).map(|c| c.as_ref());
+            if strict != Strictness::Export
+                && let Some(p) = self.stand_in_picture(gpu, clip, m, layer, true, time, pick, strict, report)?
+            {
+                return Ok(Some(p));
+            }
             let Some(path) = self.resolve(m) else {
                 if strict == Strictness::Export {
                     return Err(crate::export::unavailable(m));
+                }
+                if let Some(p) = self.stand_in_picture(gpu, clip, m, layer, false, time, pick, strict, report)? {
+                    return Ok(Some(p));
                 }
                 let n = Notice {
                     clip: Some(layer.clip.clone()),
@@ -2056,6 +2069,12 @@ impl Engine {
             Some(Kind::Unreadable(why)) => Some(why.clone()),
             _ => None,
         };
+        if !export
+            && (missing.is_some() || unreadable.is_some())
+            && let Some(p) = self.stand_in_picture(gpu, clip, m, layer, false, time, pick, strict, report)?
+        {
+            return Ok(RawPicture::Drawn(Some(p)));
+        }
         if let Some(why) = unreadable {
             return if export { Err(EngineError::Plan(why)) } else { self.raw_slate(gpu, m, layer, why, report) };
         }
@@ -2187,6 +2206,121 @@ impl Engine {
         report.timings.upload_ms += t2.elapsed().as_secs_f64() * 1e3;
         self.gpu_frames.put((id, n), g.clone());
         Ok(RawPicture::Drawn(Some(Picture::developed(g, (id, n)))))
+    }
+
+    /// What stands for a camera RAW clip of `m` on this monitor.
+    fn raw_stand_in(
+        &self,
+        clip: Option<&splice_model::schema::Clip>,
+        m: &splice_model::schema::Media,
+        readable: bool,
+    ) -> Option<crate::raw_proxy::StandIn> {
+        let find = self.options.raw_stand_ins.as_ref()?;
+        if m.raw != Some(true) || m.still == Some(true) {
+            return None;
+        }
+        let (look, own) = crate::raw_proxy::look_of(clip, m);
+        find(m, crate::raw_proxy::StandInFor { look, own, readable })
+    }
+
+    /// A RAW layer's picture from what stands for it, if something does (`readable`: its original
+    /// could be shown too). A stand-in that cannot be read is none.
+    #[allow(clippy::too_many_arguments)]
+    fn stand_in_picture(
+        &mut self,
+        gpu: &Gpu,
+        clip: Option<&splice_model::schema::Clip>,
+        m: &splice_model::schema::Media,
+        layer: &LayerPlan,
+        readable: bool,
+        time: Time,
+        pick: Pick,
+        strict: Strictness,
+        report: &mut FrameReport,
+    ) -> Result<Option<Picture>> {
+        use crate::raw_proxy::StandInOf;
+        let Some(proxy) = self.raw_stand_in(clip, m, readable) else { return Ok(None) };
+        let path = proxy.path.as_path();
+        let t0 = Instant::now();
+        let (mut frame, id, n) = match self.source_frame(path, time, pick, self.reduce_for(strict)) {
+            Ok(got) => got,
+            Err(e @ (EngineError::Cancelled | EngineError::Preparing)) => return Err(e),
+            Err(e) => {
+                log::warn!("a proxy cannot be read: {e}");
+                return Ok(None);
+            }
+        };
+        report.timings.decode_ms += t0.elapsed().as_secs_f64() * 1e3;
+        report.sources.push((layer.clip.to_string(), path.display().to_string(), n));
+        self.ahead.read(path, &frame);
+        let look = match proxy.of {
+            StandInOf::Same => None,
+            StandInOf::Another => Some("this is a proxy made with other RAW settings"),
+            StandInOf::Attached if crate::raw_proxy::look_of(clip, m).1 => None,
+            StandInOf::Attached => Some("this is the attached proxy, without the clip's RAW settings"),
+        };
+        if let Some(look) = look {
+            self.say(layer, &[format!("{}: its original cannot be shown: {look}", m.name)], report);
+        }
+        let (developed, camera) = self.sources.get(path).map_or((None, None), |s| (s.developed.clone(), s.camera));
+        let read = match &developed {
+            Some(d) => self.developed_reading(d, clip, m, layer),
+            None => {
+                camera.and_then(|c| splice_media::camera::input_override(c, false, &frame.color)).unwrap_or_default()
+            }
+        };
+        if let Some(size) = crate::raw::media_size(m).filter(|_| proxy.of == StandInOf::Attached) {
+            // It is placed as the original is.
+            frame.full = size;
+        }
+        let id = SourceId::with_color(id, &read);
+        if let Some(g) = self.gpu_frames.get((id, n)) {
+            return Ok(Some(Picture::developed(g, (id, n))));
+        }
+        frame.color = frame.color.with_override(&read);
+        let t1 = Instant::now();
+        let g = Arc::new(self.uploader.upload(gpu, &frame)?);
+        report.timings.upload_ms += t1.elapsed().as_secs_f64() * 1e3;
+        self.gpu_frames.put((id, n), g.clone());
+        Ok(Some(Picture::developed(g, (id, n))))
+    }
+
+    /// How a proxy's picture, developed into `d`, is read for a layer: as the original's would be.
+    fn developed_reading(
+        &self,
+        d: &splice_media::proxy::Developed,
+        clip: Option<&splice_model::schema::Clip>,
+        m: &splice_model::schema::Media,
+        layer: &LayerPlan,
+    ) -> ColorOverride {
+        let s = crate::camera_raw::effective(clip, m, crate::camera_raw::format_of(m));
+        let hdr = self.program.is_some();
+        let color = match &layer.input {
+            // (An input colour is read into the library's pictures only, proxy or not.)
+            Some(_) if d.library => bridge_reading(&s, false, &[], layer, hdr),
+            _ => crate::raw_proxy::color_of(d, clip, m, &s, has_input_lut(layer), hdr),
+        };
+        ColorOverride { primaries: Some(color.primaries), transfer: Some(color.transfer), ..Default::default() }
+    }
+
+    /// The file a clip of `m` is shown from, and whether it is camera RAW to develop.
+    pub(crate) fn shown_file(
+        &mut self,
+        clip: Option<&splice_model::schema::Clip>,
+        m: &splice_model::schema::Media,
+    ) -> Option<(PathBuf, bool)> {
+        if let Some(s) = self.raw_stand_in(clip, m, true) {
+            return Some((s.path, false));
+        }
+        let Some(path) = self.resolve(m) else { return self.raw_stand_in(clip, m, false).map(|s| (s.path, false)) };
+        let raw = self.is_raw(m, &path);
+        if raw
+            && self.raw.unreadable(&path)
+            && let Some(s) = self.raw_stand_in(clip, m, false)
+        {
+            return Some((s.path, false));
+        }
+        Some((path, raw))
     }
 
     /// The monitor's picture for a RAW clip it cannot show, and why.
@@ -2381,9 +2515,23 @@ impl Engine {
                         _ => continue,
                     };
                     let Some(m) = seq.media_by_id(media) else { continue };
+                    let clip = seq.clip(&l.clip).map(|c| c.as_ref());
+                    if strict != Strictness::Export
+                        && let Some((path, false)) = self.shown_file(clip, m)
+                        && self.options.raw_stand_ins.is_some()
+                        && m.raw == Some(true)
+                    {
+                        // A proxy: which, and how it is read.
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        let s = crate::camera_raw::effective(clip, m, crate::camera_raw::format_of(m));
+                        let turned = [true, false].map(|l| crate::camera_raw::turned(clip, m, l, &s));
+                        (&path, self.stamp_of(&path), s.key(), turned).hash(&mut h);
+                        out.push(h.finish());
+                        continue;
+                    }
                     let Some(path) = self.resolve(m) else { continue };
                     let Some(format) = self.raw.format(m, &path) else { continue };
-                    let clip = seq.clip(&l.clip).map(|c| c.as_ref());
                     let n = crate::raw::frame_at(self.raw.open(m, &path, format)?, time, pick);
                     self.raw.refresh_if_changed(m, &path, n, strict == Strictness::Export)?;
                     let identity = self.raw.source(&path).map_or(0, |s| s.identity);
@@ -2590,6 +2738,7 @@ impl Engine {
             let frames = info.frame_count as u64;
             let id = decoder.whole_source_id().unwrap_or_else(|| SourceId::for_path(path).unwrap_or(SourceId(0)));
             let (rate, index) = (info.model_frame_rate(), decoder.index().clone());
+            let (developed, camera) = (info.developed.clone(), info.camera);
             self.sources.insert(
                 path.to_path_buf(),
                 Source {
@@ -2599,6 +2748,8 @@ impl Engine {
                     id,
                     start_offset,
                     frames,
+                    developed,
+                    camera,
                     last: None,
                     used: uses,
                     stamp,

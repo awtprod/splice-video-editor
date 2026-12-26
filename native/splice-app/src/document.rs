@@ -934,6 +934,8 @@ pub struct MediaFile {
     pub proxy: bool,
     /// The proxy Splice made of it, if there is one ([`crate::proxies::View::find`]).
     pub made: Option<PathBuf>,
+    /// Camera RAW: what can stand for it, which is another for each clip ([`crate::raw_proxies`]).
+    pub raw: Option<crate::raw_proxies::StandIns>,
 }
 
 impl MediaFile {
@@ -987,7 +989,7 @@ pub fn resolved_on_this_thread() -> u64 {
 pub fn resolve_names(original: Option<&str>, path: Option<&str>, src: &str, base: Option<&Path>) -> Option<MediaFile> {
     RESOLVED.with(|c| c.set(c.get() + 1));
     let as_file = |s: &str| named_path(s, base).filter(|p| p.is_file());
-    let found = |path, proxy| MediaFile { path, proxy, made: None };
+    let found = |path, proxy| MediaFile { path, proxy, made: None, raw: None };
     if let Some(p) = original.and_then(as_file).or_else(|| path.and_then(as_file)) {
         return Some(found(p, false));
     }

@@ -450,6 +450,11 @@ impl RawState {
         self.sources.get(path)
     }
 
+    /// Whether an open clip's pictures cannot be had here.
+    pub fn unreadable(&self, path: &Path) -> bool {
+        self.sources.get(path).is_some_and(|s| matches!(s.kind, Kind::Missing(_) | Kind::Unreadable(_)))
+    }
+
     /// Whether a clip's file is changing all the time, and the pictures are of what it was.
     pub fn still_changing(&self, path: &Path) -> bool {
         let of = |s: &Source| self.changing.get(path).is_some_and(|c| c.stamps != s.watch_stamps);
@@ -752,7 +757,7 @@ pub(crate) fn rgb_frame(w: u32, h: u32, rgb: &[u16]) -> VideoFrame {
     )
 }
 
-fn media_rate(media: &Media) -> Option<FrameRate> {
+pub(crate) fn media_rate(media: &Media) -> Option<FrameRate> {
     if let Some(r) = media.extra.get("rate").and_then(|v| v.as_str())
         && let Ok(fr) = r.parse::<FrameRate>()
     {
@@ -761,7 +766,7 @@ fn media_rate(media: &Media) -> Option<FrameRate> {
     media.fps.and_then(FrameRate::from_fps)
 }
 
-fn media_size(media: &Media) -> Option<(u32, u32)> {
+pub(crate) fn media_size(media: &Media) -> Option<(u32, u32)> {
     let w = media.extra.get("width").and_then(|v| v.as_u64())?;
     let h = media.extra.get("height").and_then(|v| v.as_u64())?;
     ((2..=16384).contains(&w) && (2..=16384).contains(&h)).then_some((w as u32, h as u32))
@@ -979,8 +984,15 @@ pub(crate) fn settings_for(
     media: &Media,
     format: RawFormat,
 ) -> std::result::Result<RawSettings, String> {
-    let input: Option<RawSettingsInput> = clip
-        .and_then(|c| c.raw_settings.as_ref())
+    settings_from(clip.and_then(|c| c.raw_settings.as_ref()), media, format)
+}
+
+pub(crate) fn settings_from(
+    own: Option<&splice_model::schema::RawSettings>,
+    media: &Media,
+    format: RawFormat,
+) -> std::result::Result<RawSettings, String> {
+    let input: Option<RawSettingsInput> = own
         .map(|s| serde_json::to_value(s).and_then(serde_json::from_value).map_err(|e| format!("RAW settings: {e}")))
         .transpose()?;
     let defaults: Option<RawSettingsInput> =

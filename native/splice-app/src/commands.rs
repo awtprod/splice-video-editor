@@ -313,6 +313,7 @@ fn remember_command_paths(c: &Command) {
     use splice_media::redact::remember;
     match c {
         Command::Proxies(crate::proxies::Do::Folder(Some(p))) => splice_media::redact::remember_folder(p),
+        Command::Proxies(crate::proxies::Do::Attach(to)) => to.iter().for_each(|(_, p)| remember(p)),
         // Folders: their whole path, and their own name, are folder names.
         Command::ImportFolder(p) | Command::RelinkFolder(p) | Command::BrowseLuts(p) => {
             splice_media::redact::remember_folder(p)
@@ -521,7 +522,7 @@ impl SpliceApp {
                 self.program_rerender();
                 self.save_prefs();
             }
-            Command::Proxies(what) => self.proxies_do(what),
+            Command::Proxies(what) => self.proxies_do(what)?,
             Command::Files(what) => self.files_do(what)?,
             Command::ShowDropped(on) => {
                 self.prefs.show_dropped = on;
