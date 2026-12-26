@@ -2283,25 +2283,28 @@ impl Engine {
                 camera.and_then(|c| splice_media::camera::input_override(c, false, &frame.color)).unwrap_or_default()
             }
         };
-        if let Some(size) = crate::raw::media_size(m).filter(|_| proxy.of == StandInOf::Attached) {
-            // It is placed as the original is, without the black that a camera puts around a picture of
-            // another shape than its proxies have. (The film itself shows it, elsewhere.)
-            if let Some(b) = border {
-                frame = match frame.without(&b) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        log::warn!("a proxy cannot be read: {e}");
-                        return Ok(None);
-                    }
-                };
-                id = SourceId::without_border(id);
-            }
-            frame.full = size;
+        // An attached one is placed as the original is, without the black that a camera puts around a
+        // picture of another shape than its proxies have. (The film itself shows it, elsewhere.)
+        let size = crate::raw::media_size(m).filter(|_| proxy.of == StandInOf::Attached);
+        let border = border.filter(|_| size.is_some());
+        if border.is_some() {
+            id = SourceId::without_border(id);
         }
         let id = SourceId::with_color(id, &read);
         if let Some(g) = self.gpu_frames.get((id, n)) {
             return Ok(Some(Picture::developed(g, (id, n))));
         }
+        if let Some(b) = border {
+            // (Only now: it is a copy of the picture.)
+            frame = match frame.without(&b) {
+                Ok(f) => f,
+                Err(e) => {
+                    log::warn!("a proxy cannot be read: {e}");
+                    return Ok(None);
+                }
+            };
+        }
+        frame.full = size.unwrap_or(frame.full);
         frame.color = frame.color.with_override(&read);
         let t1 = Instant::now();
         let g = Arc::new(self.uploader.upload(gpu, &frame)?);
