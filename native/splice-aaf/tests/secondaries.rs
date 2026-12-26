@@ -36,6 +36,9 @@ fn the_report_names_a_clips_blur_and_does_not_warn_of_a_picture_it_does_not_hold
     let made = lines(json!({"finish": {"sharpen": {"amount": 80}}}));
     let new: Vec<&String> = made.iter().filter(|l| !plain.contains(l)).collect();
     assert!(new.len() == 1 && new[0].contains("its sharpening is not carried"), "{made:#?}");
+    let made = lines(json!({"denoise": {}}));
+    let new: Vec<&String> = made.iter().filter(|l| !plain.contains(l)).collect();
+    assert!(new.len() == 1 && new[0].contains("its noise reduction is not carried"), "{made:#?}");
     let hidden = report(json!({"secondaries": [{"id": 1, "name": "Face", "correction": {"mosaic": 8}}]}));
     assert!(hidden.iter().any(|l| l.contains("(Face) are not carried")) && !hidden.concat().contains("WARNING"));
 }

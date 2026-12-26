@@ -18,6 +18,7 @@ pub mod composite;
 mod convert;
 /// Camera RAW develop on the GPU (Bayer plane → 16-bit R'G'B').
 pub mod debayer;
+pub mod denoise;
 /// Zero-copy DMA-BUF import (Linux, Vulkan). Behind the off-by-default `zero-copy` feature:
 /// see the module documentation for what is not sound yet.
 #[cfg(all(target_os = "linux", feature = "zero-copy"))]
@@ -42,6 +43,7 @@ pub use composite::{
 };
 pub use convert::{ConvertSettings, ConvertTimings, Converter, Linearize, MAX_PIXELS, Output, read_texture};
 pub use debayer::{Debayer, DebayerTimings};
+pub use denoise::{Denoise, Denoiser, Noise};
 pub use finish::{Blur, Finish, Grain, Sharpen};
 pub use fx::{AdjustWindow, Key, LayerFx, Mask, MaskShape, Stabilised};
 pub use gpu::{AdapterSummary, Gpu, GpuOptions};

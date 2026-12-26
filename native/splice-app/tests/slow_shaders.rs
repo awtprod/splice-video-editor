@@ -533,6 +533,8 @@ fn what_was_hidden_just_now_and_is_still_on_screen_is_said_at_once() {
 
     // At rest the same; hidden otherwise is hidden just now, too, a grade is not.
     let mut again = |h: &mut App<'_>, edit: &dyn Fn(&mut SpliceApp)| {
+        // (What the clip may take next is made quickly.)
+        slow.by(h.state(), 0);
         rest(h);
         slow.by(h.state(), 900);
         edit(h.state_mut());
@@ -653,7 +655,13 @@ fn a_picture_that_failed_at_rest_comes_by_itself() {
     gpu.refuse_pipelines(1);
     let id = common::media_id(h.state(), &clips[1]);
     h.state_mut().run(Command::OpenSource(id)).unwrap();
-    step_until(&mut h, "the source's error", |a| a.source.status.contains("refused"));
+    // (Seen half a second after it was refused: it can be made that much before it is asked for again.)
+    let opened = Instant::now();
+    while !h.state().source.status.contains("refused") {
+        assert!(opened.elapsed() < Duration::from_secs(60), "the source's error");
+        h.step();
+        std::thread::sleep(Duration::from_millis(500));
+    }
     assert!(h.state().source.tries_again().is_some());
     step_until(&mut h, "the source's picture", |a| look(a, &a.source.view) == Seen::Open);
     assert!(h.state().source.status.is_empty() && h.state().source.tries_again().is_none());
@@ -745,4 +753,142 @@ fn a_new_project_does_not_wait_for_the_old_ones_picture() {
         h.step();
         assert!(h.query_by_label(PREPARING).is_none());
     }
+}
+
+/// The project is a clip with noise in it, with the playhead on it.
+fn noisy(app: &mut SpliceApp, dir: &Path) -> ClipId {
+    let path = dir.join("noisy.mp4");
+    // (Shades: on a flat grey ffmpeg's noise, which repeats from line to line, looks like a cut.)
+    let picture = "nullsrc=s=640x360:r=24:d=4,format=yuv420p,geq=lum='90+50*sin(X/90)*cos(Y/70)':cb=118:cr=136,\
+                   noise=alls=16:allf=t";
+    let tags = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"];
+    let sound = ["-f", "lavfi", "-i", "sine=r=48000:f=330:d=4", "-c:v", "libx264", "-crf", "4", "-g", "12"];
+    tm::ffmpeg(&[&["-f", "lavfi", "-i", picture][..], &sound, &tags, &[path.to_str().unwrap()]].concat());
+    cut(app, &[path]);
+    let clip = app.doc.project().clips.iter().find(|c| c.kind == ClipKind::Video).unwrap().id.clone();
+    app.run(Command::Seek(rate().frames(30))).unwrap();
+    clip
+}
+
+/// Its noise is reduced, with so many frames on each side.
+fn reduce(app: &mut SpliceApp, clip: &ClipId, frames: u32) {
+    let noise =
+        serde_json::json!({"luma": 3.0, "lumaGrain": 45, "color": 3.0, "colorGrain": 40, "levels": [1, 1, 1, 1, 1]});
+    let mut fx = ClipFx::of(app.doc.project().clip(clip).unwrap());
+    fx.denoise = Some(serde_json::from_value(serde_json::json!({"noise": noise, "frames": frames})).unwrap());
+    app.run(Command::SetFx(clip.clone(), Box::new(fx))).unwrap();
+}
+
+fn picture(h: &App<'_>) -> Vec<u8> {
+    h.state().program.view.read_display(h.state().gpu.as_ref().unwrap()).unwrap().2
+}
+
+/// Noise reduction switched on where the playhead stands: the picture before stays until the clean one
+/// is there, which is never seen by halves, and the interface goes on. Once all is made, neither
+/// playing nor stopping makes anything or waits.
+#[test]
+fn a_clip_is_cleaned_when_all_it_takes_is_there_and_playing_and_stopping_take_nothing_more() {
+    let mut slow = Slow::new();
+    let dir = common::scratch("slow-noise");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let clip = noisy(&mut app, &dir);
+    let mut h = harness(app, Some(rs), [1366.0, 768.0]);
+    rest(&mut h);
+    let noisy = picture(&h);
+    // Within the frame, which takes another way to draw the clip as well; then with the frames beside
+    // it, which takes nothing but shaders of its own.
+    let (mut before, mut firsts, mut worst) = (noisy, Vec::new(), Duration::ZERO);
+    for frames in [0, 1] {
+        slow.by(h.state(), 120);
+        reduce(h.state_mut(), &clip, frames);
+        let (asked, mut said) = (Instant::now(), None);
+        let first = loop {
+            step(&mut h, &mut worst);
+            if h.query_by_label(PREPARING).is_some() {
+                said.get_or_insert(asked.elapsed());
+            }
+            let now = picture(&h);
+            if now != before {
+                break now;
+            }
+            assert!(asked.elapsed() < Duration::from_secs(60), "it is never cleaned");
+        };
+        println!("{frames}: clean after {:?}, said after {said:?}, slowest step {worst:?}", asked.elapsed());
+        assert!(asked.elapsed() > Duration::from_millis(500), "nothing was slow");
+        // (All its shaders one after the other would take two seconds and more.)
+        assert!(said.expect("it is said") < Duration::from_millis(1200), "said after {said:?}");
+        before = first.clone();
+        firsts.push(first);
+    }
+    assert!(worst < STILL, "the interface stood still for {worst:?}");
+    rest(&mut h);
+    let gpu = h.state().gpu.as_ref().unwrap().gpu.clone();
+    // Two frames each side, though nobody has asked for them yet.
+    let made = gpu.pipelines();
+    reduce(h.state_mut(), &clip, 2);
+    let started = Instant::now();
+    while picture(&h) == firsts[1] {
+        assert!(h.query_by_label(PREPARING).is_none(), "it waits");
+        assert!(started.elapsed() < Duration::from_secs(30), "it never comes");
+        h.step();
+    }
+    rest(&mut h);
+    let clean = picture(&h);
+    for from in [30, 0] {
+        h.state_mut().run(Command::Seek(rate().frames(from))).unwrap();
+        h.state_mut().play_program(1.0);
+        step_until(&mut h, "it plays", |a| {
+            a.program.renderer.shown().is_some_and(|s| s.1 && s.0 > rate().frames(from + 4))
+        });
+        h.state_mut().stop_program();
+        h.state_mut().run(Command::Seek(rate().frames(30))).unwrap();
+        while !shown_at(h.state()) {
+            h.step();
+            assert!(h.query_by_label(PREPARING).is_none(), "stopping waits");
+        }
+        h.step();
+        assert!(picture(&h) == clean, "stopped, played from {from}: another picture");
+    }
+    // As at first: those were the whole pictures.
+    let mut now = clean;
+    for frames in [1, 0] {
+        reduce(h.state_mut(), &clip, frames);
+        let started = Instant::now();
+        while picture(&h) == now {
+            assert!(started.elapsed() < Duration::from_secs(30), "it never comes");
+            h.step();
+        }
+        now = picture(&h);
+        assert!(now == firsts[frames as usize], "{frames}: what was shown first was not the clean picture");
+    }
+    assert_eq!(gpu.pipelines(), made, "something was left to make");
+}
+
+/// A shader of the noise reduction that cannot be made: the clip is shown as it is, that is said, and
+/// it is cleaned by itself a while later.
+#[test]
+fn a_clip_that_could_not_be_cleaned_at_rest_is_cleaned_by_itself() {
+    let mut slow = Slow::new();
+    let dir = common::scratch("slow-noise-refused");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let clip = noisy(&mut app, &dir);
+    // (The rest of the picture has been drawn before: what is asked for next is the noise reduction's.)
+    reduce(&mut app, &clip, 0);
+    let mut h = harness(app, Some(rs), [1366.0, 768.0]);
+    rest(&mut h);
+    slow.by(h.state(), 0);
+    h.state().gpu.as_ref().unwrap().gpu.refuse_pipelines(1);
+    reduce(h.state_mut(), &clip, 1);
+    let said =
+        |a: &SpliceApp| a.program.renderer.notices().iter().any(|n| n.to_string().contains("could not be reduced"));
+    step_until(&mut h, "the notice", said);
+    let since = Instant::now();
+    h.step();
+    let noisy = picture(&h);
+    assert!(h.state().program.renderer.tries_again().is_some(), "the interface is woken for it");
+    step_until(&mut h, "the clean picture", |a| shown_at(a) && !said(a));
+    assert!(since.elapsed() > Duration::from_secs(2), "tried again at once");
+    h.step();
+    assert!(picture(&h) != noisy, "the notice went, the noise did not");
+    assert_eq!(h.state().program.renderer.tries_again(), None);
 }

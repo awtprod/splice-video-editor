@@ -757,6 +757,9 @@ fn a_hidden_part_that_resolve_shows_is_a_warning() {
     let start = "Blur, sharpening and grain";
     let blurred = save("Blurred", json!({"finish": {"blur": {"amount": 2}}}));
     assert!(line(&blurred, start).is_some() && blurred.get("warning").is_none(), "{blurred}");
+    let less = save("Less noise", json!({"denoise": {"luma": 80}}));
+    assert!(line(&less, "Noise reduction").is_some() && line(&less, start).is_none(), "{less}");
+    assert!(line(&blurred, "Noise reduction").is_none(), "{blurred}");
     let face = json!([{"id": 1, "name": "Face", "correction": {"mosaic": 8}}]);
     let hidden = save("Hidden", json!({"color": {"secondaries": face}}));
     let warning = hidden["warning"].as_str().unwrap_or_else(|| panic!("{hidden}"));

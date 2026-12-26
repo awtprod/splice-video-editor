@@ -214,6 +214,39 @@ fn nothing_that_is_read_is_written_over() {
     assert!(serde_json::from_slice::<Value>(&bytes(Path::new(&report))).is_ok());
 }
 
+/// An export says on one line which clips have their noise reduced without having been measured.
+#[test]
+fn an_export_names_the_clips_whose_noise_is_not_measured() {
+    let dir = tm::scratch("cli-noise");
+    let src = source(&dir, 1);
+    let media =
+        |id: &str| json!({"id": id, "name": format!("{id}.mov"), "src": s(&src), "type": "video", "duration": 1});
+    let clip = |id: &str, media: &str, start: f64, denoise: Value| json!({"id": id, "mediaId": media, "type": "video", "track": 1, "start": start, "duration": 0.2, "in": 0, "denoise": denoise});
+    let level = json!([1.0, 1.0, 1.0, 1.0, 1.0]);
+    let own = json!({"noise": {"luma": 1.0, "lumaGrain": 45.0, "color": 1.0, "colorGrain": 40.0, "levels": level}});
+    let clips = json!([
+        clip("1", "a", 0.0, json!({})),
+        clip("2", "b", 0.2, json!({})),
+        clip("3", "a", 0.4, json!({})),
+        clip("4", "c", 0.6, own),
+        clip("5", "d", 0.8, json!({})),
+    ]);
+    let mut v = project(&src, 1.0);
+    (v["media"], v["clips"]) = (json!([media("a"), media("b"), media("c"), media("d")]), clips);
+    let p = write(&dir, "p.json", &v);
+    let said = |range: &str| {
+        let out = dir.join("o.mov");
+        let _ = std::fs::remove_file(&out);
+        let o = splice(&["export", &s(&p), &s(&out), "--codec", "prores_proxy", "--range", range]);
+        assert!(o.status.success());
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        err.lines().filter(|l| l.contains("is not measured")).map(str::to_string).collect::<Vec<_>>()
+    };
+    let lines = said("f:0-f:20");
+    assert!(lines.len() == 1 && lines[0].contains("The noise of a.mov and b.mov is not measured"), "{lines:?}");
+    assert!(said("f:15-f:20").is_empty(), "the clip in the range has its own");
+}
+
 /// A report never takes the exported file's place, by any name; refused before rendering.
 #[test]
 fn a_report_is_never_the_exported_file() {

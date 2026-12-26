@@ -74,6 +74,7 @@ fn same(a: &[wgpu::Texture], b: &[wgpu::Texture]) -> bool {
 
 #[test]
 fn a_layer_that_changes_size_keeps_the_textures_of_a_few_frames() {
+    let _one = crate::gpu::one_device();
     let software = std::env::var("SPLICE_TEST_GPU").map(|v| v != "hardware").unwrap_or(true);
     let options = crate::GpuOptions { software, ..Default::default() };
     let gpu = match Gpu::new(&options) {

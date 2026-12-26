@@ -210,6 +210,9 @@ fn variants(gpu: &Gpu) -> Vec<(String, Variant)> {
             all.push((format!("adjust {windowed} {graded} {next} {kind}, {of}"), Variant::Adjust(key)));
         }
     }
+    for f in &frames {
+        all.extend(crate::denoise::wants(f).into_iter().map(|(name, w)| (format!("denoise {name}"), w)));
+    }
     let mut seen = HashSet::new();
     all.retain(|(_, v)| seen.insert(v.source()));
     all
@@ -237,6 +240,7 @@ fn a_store_to_a_chosen_element_is_seen() {
 
 #[test]
 fn every_shader_of_the_finish_compiles() {
+    let _one = crate::gpu::one_device();
     // As in a release: with wgpu's debug flag Direct3D's compiler does not optimise, and takes (and
     // refuses) other things than it does for a user.
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle().with_env();

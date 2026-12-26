@@ -236,8 +236,9 @@ const CODECS: &[Codec] = &[
 /// each 25th of a second. `None`: the container cannot have it.
 fn make(dir: &Path, codec: &Codec, container: &str, timing: &str) -> Option<(Vec<u64>, Vec<u64>, PathBuf)> {
     let name = format!("{}-{timing}", codec.name).replace([' ', '.'], "-");
-    // (FFmpeg's MPEG encoders take no two pictures at one time.)
-    if timing == "one time" && codec.name.contains("MPEG-") {
+    // (FFmpeg's MPEG encoders take no two pictures at one time. MJPEG's is one of them: it takes them
+    // only when two of its threads happen to have one each.)
+    if timing == "one time" && (codec.name.contains("MPEG-") || codec.name == "MJPEG") {
         return None;
     }
     let file = dir.join(format!("{name}.{container}"));

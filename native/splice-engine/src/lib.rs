@@ -11,6 +11,7 @@
 pub mod caption_marks;
 pub mod captions;
 pub mod colour;
+pub mod denoise;
 pub mod effects;
 pub mod export;
 pub mod finish;
