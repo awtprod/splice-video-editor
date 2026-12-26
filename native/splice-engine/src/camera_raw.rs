@@ -152,8 +152,10 @@ pub fn format_of(m: &Media) -> RawFormat {
 }
 
 /// What a developed picture's numbers are, by the colour space and curve it was asked for in
-/// (`None`: Rec. 709, which is how a developed picture is read anyway).
-fn meaning(space: &str, gamma: &str) -> Option<ColorOverride> {
+/// (`None`: Rec. 709, which is how a developed picture is read anyway). Linear is the light of the
+/// scene, as what the curves encode; in an `hdr` programme a picture tagged linear is the light of a
+/// display.
+fn meaning(space: &str, gamma: &str, hdr: bool) -> Option<ColorOverride> {
     let primaries = match space {
         "rec2020" => Primaries::Bt2020,
         "bmd_wide_gamut_gen5" => Primaries::BmdWideGamut5,
@@ -164,6 +166,7 @@ fn meaning(space: &str, gamma: &str) -> Option<ColorOverride> {
     };
     let log = |c| Transfer::Camera(c, Levels::Signal);
     let transfer = match gamma {
+        "linear" if hdr => log(CameraCurve::Scene),
         "linear" => Transfer::Linear,
         "cinemadng_log" => log(CameraCurve::DngLog),
         "bmd_film_gen5" => log(CameraCurve::BmdFilm5),
@@ -182,25 +185,41 @@ fn meaning(space: &str, gamma: &str) -> Option<ColorOverride> {
 
 /// Whether the pair is anything else than the finished picture of Rec. 709.
 pub fn to_turn(s: &RawSettings) -> bool {
-    meaning(&s.color_space, &s.gamma).is_some()
+    meaning(&s.color_space, &s.gamma, false).is_some()
 }
 
 /// Whether Splice turns the clip's developed picture into the sequence's colours: as clip or file say;
 /// where neither does, only Film Gen 5 in its own colour space of Blackmagic's `library`.
 pub fn turned(clip: Option<&Clip>, m: &Media, library: bool, s: &RawSettings) -> bool {
-    let film = s.gamma == "bmd_film_gen5" && s.color_space == "bmd_wide_gamut_gen5";
-    transform_of(clip, m).unwrap_or(library && film)
+    transform_of(clip, m).unwrap_or(library && film(s))
+}
+
+fn film(s: &RawSettings) -> bool {
+    s.gamma == "bmd_film_gen5" && s.color_space == "bmd_wide_gamut_gen5"
+}
+
+/// What [`turned`] goes by, whatever develops the clip: on, off, or not said where that is one of
+/// the two only with a certain decoder.
+pub(crate) fn turned_key(clip: Option<&Clip>, m: &Media, s: &RawSettings) -> u64 {
+    match transform_of(clip, m) {
+        Some(true) => 1,
+        Some(false) => 0,
+        None if film(s) => 2,
+        None => 0,
+    }
 }
 
 /// How a developed picture is read. Turned ([`turned`]), it is what its settings make of it; otherwise
 /// the decoder's picture as it is, taken for Rec. 709 as the reference does. An input LUT (`lut`)
 /// wants the log picture itself, and does the turning; a pair the decoder `refused` is not there.
+/// `hdr`: for an HDR programme.
 pub(crate) fn reading(
     format: RawFormat,
     s: &RawSettings,
     turned: bool,
     refused: &[&str],
     lut: bool,
+    hdr: bool,
 ) -> Option<ColorOverride> {
     let there = !refused.iter().any(|k| matches!(*k, "gamma" | "colorSpace"));
     // (ProRes RAW is developed into the curves its developer has, in no other colour space.)
@@ -209,13 +228,20 @@ pub(crate) fn reading(
         (RawFormat::ProresRaw, _) => ("rec709", "rec709"),
         (_, g) => (s.color_space.as_str(), g),
     };
-    (turned && there && !lut).then(|| meaning(space, gamma)).flatten()
+    (turned && there && !lut).then(|| meaning(space, gamma, hdr)).flatten()
 }
 
 /// [`reading`] of a developed picture's colour.
-pub(crate) fn read_as(format: RawFormat, s: &RawSettings, turned: bool, refused: &[&str], lut: bool) -> ColorInfo {
+pub(crate) fn read_as(
+    format: RawFormat,
+    s: &RawSettings,
+    turned: bool,
+    refused: &[&str],
+    lut: bool,
+    hdr: bool,
+) -> ColorInfo {
     let color = splice_render::debayer::developed_color();
-    reading(format, s, turned, refused, lut).map_or(color, |r| color.with_override(&r))
+    reading(format, s, turned, refused, lut, hdr).map_or(color, |r| color.with_override(&r))
 }
 
 /// The white balance that makes the place (`u`, `v`: fractions of the picture) of frame `n` grey.
@@ -242,17 +268,19 @@ mod tests {
         for gamma in splice_raw::color::GAMMAS {
             for light in [0.0, 0.002, 0.01, 0.09, 0.18, 0.5, 0.9] {
                 let code = splice_raw::color::transfer_encode(light, gamma);
-                let back = match meaning("rec709", gamma).and_then(|m| m.transfer) {
-                    Some(Transfer::Camera(c, _)) => c.decode(code),
-                    Some(Transfer::Linear) => code,
-                    // (Rec. 709 is, and extended video is a look.)
-                    _ => continue,
-                };
-                assert!((back - light).abs() < 1e-6, "{gamma} {light}: {back}");
+                for hdr in [false, true] {
+                    let back = match meaning("rec709", gamma, hdr).and_then(|m| m.transfer) {
+                        Some(Transfer::Camera(c, _)) => c.decode(code),
+                        Some(Transfer::Linear) => code,
+                        // (Rec. 709 is, and extended video is a look.)
+                        _ => continue,
+                    };
+                    assert!((back - light).abs() < 1e-6, "{gamma} {light}: {back}");
+                }
             }
         }
-        assert_eq!(meaning("rec709", "rec709"), None);
-        assert_eq!(meaning("linear", "bmd_extended_video"), None);
+        assert_eq!(meaning("rec709", "rec709", true), None);
+        assert_eq!(meaning("linear", "bmd_extended_video", false), None);
     }
 
     #[test]

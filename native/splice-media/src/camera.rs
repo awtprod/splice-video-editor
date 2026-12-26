@@ -37,6 +37,9 @@ pub enum CameraCurve {
     Log3G10,
     /// The one Splice itself develops CinemaDNG and ProRes RAW into (`splice_raw::color`).
     DngLog,
+    /// No curve: scene light itself, 1 at white. What a RAW clip developed into linear light is
+    /// where that is not the light of a display (an HDR programme).
+    Scene,
 }
 
 /// How a decoded signal (0 at black, 1 at white) becomes the curve's `x`.
@@ -76,7 +79,7 @@ enum Decode {
 }
 
 impl CameraCurve {
-    pub const ALL: [CameraCurve; 15] = [
+    pub const ALL: [CameraCurve; 16] = [
         CameraCurve::SLog2,
         CameraCurve::SLog3,
         CameraCurve::VLog,
@@ -92,12 +95,13 @@ impl CameraCurve {
         CameraCurve::BmdFilm5,
         CameraCurve::Log3G10,
         CameraCurve::DngLog,
+        CameraCurve::Scene,
     ];
 
     /// The maker defines `x` as the recorded code value (code / 1023), not the video signal.
     pub fn on_code_values(self) -> bool {
-        use CameraCurve::{AppleLog, BmdFilm5, DngLog, Log3G10, LogC3, LogC4};
-        !matches!(self, LogC3 | LogC4 | AppleLog | BmdFilm5 | Log3G10 | DngLog)
+        use CameraCurve::{AppleLog, BmdFilm5, DngLog, Log3G10, LogC3, LogC4, Scene};
+        !matches!(self, LogC3 | LogC4 | AppleLog | BmdFilm5 | Log3G10 | DngLog | Scene)
     }
 
     /// The reading a picture of this range needs.
@@ -237,6 +241,8 @@ impl CameraCurve {
                 s: 4.0 * std::f64::consts::LN_2 / 15.0,
                 t: 0.0,
             },
+            // (The line only: no signal reaches the cut.)
+            CameraCurve::Scene => Decode::Log { cut: 1e9, p: 0.0, q: 0.0, b: 0.0, k: 0.0, s: 1.0, t: 0.0 },
         }
     }
 
@@ -425,6 +431,7 @@ impl CameraCurve {
                 if v < 0.0 { v * 15.1927 } else { 0.224282 * (v * 155.975327 + 1.0).log10() }
             }
             CameraCurve::DngLog => (y.max(0.0) * 15.0 + 1.0).log2() / 4.0,
+            CameraCurve::Scene => y,
         }
     }
 }
@@ -699,8 +706,8 @@ mod tests {
                 assert!(v >= last - 1e-5, "{curve:?} falls at {i}: {last} to {v}");
                 last = last.max(v);
             }
-            // (Splice's own log for developed RAW ends at white.)
-            let least = if curve == CameraCurve::DngLog { 0.999 } else { 7.0 };
+            // (Splice's own log for developed RAW ends at white, and so does light with no curve.)
+            let least = if matches!(curve, CameraCurve::DngLog | CameraCurve::Scene) { 0.999 } else { 7.0 };
             assert!(curve.peak() > least, "{curve:?}: {}", curve.peak());
         }
     }

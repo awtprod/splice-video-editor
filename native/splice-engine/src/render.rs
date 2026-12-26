@@ -469,14 +469,21 @@ fn bridge_size((w, h): (u32, u32), scale: u32) -> (u32, u32) {
 
 /// How a layer's picture from the installed library is read: as the input colour chosen for it, or
 /// as what its settings (but for those the library `refused`) make of it.
-fn bridge_reading(settings: &splice_raw::RawSettings, turned: bool, refused: &[&str], layer: &LayerPlan) -> ColorInfo {
+fn bridge_reading(
+    settings: &splice_raw::RawSettings,
+    turned: bool,
+    refused: &[&str],
+    layer: &LayerPlan,
+    hdr: bool,
+) -> ColorInfo {
     match &layer.input {
         Some(i) => {
             let plain = splice_render::debayer::developed_color();
             plain.with_override(&input_reading(i, &plain, &plain))
         }
         None => {
-            crate::camera_raw::read_as(splice_raw::RawFormat::Braw, settings, turned, refused, has_input_lut(layer))
+            let lut = has_input_lut(layer);
+            crate::camera_raw::read_as(splice_raw::RawFormat::Braw, settings, turned, refused, lut, hdr)
         }
     }
 }
@@ -2037,7 +2044,7 @@ impl Engine {
         let turned = crate::camera_raw::turned(clip, m, false, &settings);
         let pair = tool.map(|t| splice_raw::vendor::unapplied(t, &settings, &["colorSpace", "gamma"]));
         let (pair, lut) = (pair.unwrap_or_default(), has_input_lut(layer));
-        let read = crate::camera_raw::reading(format, &settings, turned, &pair, lut);
+        let read = crate::camera_raw::reading(format, &settings, turned, &pair, lut, self.program.is_some());
         let known = |id| read.map_or(id, |r| SourceId::with_color(id, &r));
         if let Some(tool) = tool {
             let ignored = splice_raw::vendor::unapplied(tool, &settings, &raw::present_keys(clip));
@@ -2212,7 +2219,8 @@ impl Engine {
         // The picture's colour is known with the library's answer to the settings, which is the same
         // for all of a clip's frames.
         let turned = crate::camera_raw::turned(clip, m, true, settings);
-        let color_of = |refused: &[&str]| bridge_reading(settings, turned, refused, layer);
+        let hdr = self.program.is_some();
+        let color_of = |refused: &[&str]| bridge_reading(settings, turned, refused, layer, hdr);
         let key = |c: &ColorInfo| {
             let known = ColorOverride {
                 matrix: Some(c.matrix),
@@ -2325,9 +2333,8 @@ impl Engine {
                         (_, Strictness::Export) | (None, _) => 1,
                         (Some(s), _) => s.debayer.scale().max(1 << self.reduce),
                     };
-                    let key = settings.map_or(0, |s| {
-                        s.key() ^ u64::from(crate::camera_raw::turned(clip, m, true, &s)).rotate_left(23)
-                    });
+                    let key =
+                        settings.map_or(0, |s| s.key() ^ crate::camera_raw::turned_key(clip, m, &s).rotate_left(23));
                     out.push(identity ^ key.rotate_left(17) ^ (step as u64).rotate_left(41));
                 }
                 Content::Nested { media, plan } => {

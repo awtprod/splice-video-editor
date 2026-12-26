@@ -147,11 +147,11 @@ fn a_nest_follows_the_switch() {
     let d = dir("nest");
     let file = write_sequence(&d, "A001_", 1, &DngSpec::default()).unwrap().remove(0);
     let mut e = Engine::new(&gpu, EngineOptions::default());
-    let nested = |on: bool| {
+    let nested = |on: Value| {
         let child = serde_json::to_value(splice_model::migrate::export_reference(&project(
             &file,
             json!({}),
-            look("bmd_wide_gamut_gen5", "bmd_film_gen5", on.into()),
+            look("bmd_wide_gamut_gen5", "bmd_film_gen5", on),
         )))
         .unwrap();
         let v = json!({"name": "parent", "width": 96, "height": 64, "fps": 24,
@@ -160,9 +160,50 @@ fn a_nest_follows_the_switch() {
             "clips": [{"id": "outer", "mediaId": "n", "type": "video", "track": 1, "start": 0, "duration": 0.5, "in": 0}]});
         splice_model::migrate::open_any(&v.to_string()).unwrap().project
     };
-    let on = patches(&mut e, &gpu, &nested(true), Strictness::Export);
-    let off = patches(&mut e, &gpu, &nested(false), Strictness::Export);
-    assert!(apart(&on, &off) > 20.0, "{on:?} {off:?}");
+    // On, off and not said (which here is off), each after each.
+    for strict in [Strictness::Monitor, Strictness::Export] {
+        let mut draw = |on: Value| patches(&mut e, &gpu, &nested(on), strict);
+        let (none, on, off) = (draw(Value::Null), draw(true.into()), draw(false.into()));
+        assert!(apart(&on, &off) > 20.0, "{strict:?}: {on:?} {off:?}");
+        assert!(apart(&none, &off) < 0.1, "{strict:?}: {none:?} {off:?}");
+        assert_eq!(draw(true.into()), on, "{strict:?}");
+        assert_eq!(draw(Value::Null), none, "{strict:?}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// In an HDR programme every curve is the light of the scene, linear too, from the deepest grey to
+/// white: 2 % grey is 0.6 cd/m², 18 % is 23.8.
+#[test]
+fn every_curve_is_the_same_light_in_an_hdr_programme() {
+    let Some(gpu) = common::gpu() else { return };
+    let d = dir("hdr");
+    let patches_of = [0.02, 0.09, 0.18, 0.36, 0.72, 0.95].map(|v| [v; 3]).to_vec();
+    let file =
+        write_sequence(&d, "A001_", 1, &DngSpec { patches: patches_of, ..Default::default() }).unwrap().remove(0);
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let nits = |v: f32| {
+        let (m1, m2) = (2610.0 / 16384.0, 2523.0 / 32.0);
+        let (c1, c2, c3) = (3424.0 / 4096.0, 2413.0 / 128.0, 2392.0 / 128.0);
+        let p = f64::from(v).powf(1.0 / m2);
+        10000.0 * ((p - c1).max(0.0) / (c2 - c3 * p)).powf(1.0 / m1)
+    };
+    for signal in [splice_render::SignalCurve::Pq, splice_render::SignalCurve::Hlg] {
+        e.set_program(Some(splice_engine::colour::Program { signal })).unwrap();
+        let mut draw = |s: Value, strict| patches(&mut e, &gpu, &project(&file, json!({}), s), strict);
+        let plain = draw(json!({}), Strictness::Export);
+        if signal == splice_render::SignalCurve::Pq {
+            for (patch, is) in [(0, 0.6), (1, 9.0), (2, 23.8), (3, 58.3)] {
+                assert!((nits(plain[patch][1]) - is).abs() < 0.1 + is * 0.02, "{patch}: {}", nits(plain[patch][1]));
+            }
+        }
+        for (space, gamma) in SPACES.iter().flat_map(|s| GAMMAS.map(|g| (*s, g))) {
+            for strict in [Strictness::Export, Strictness::Monitor] {
+                let turned = draw(look(space, gamma, true.into()), strict);
+                assert!(apart(&turned, &plain) < 0.6, "{signal:?} {space} {gamma}: {turned:?} {plain:?}");
+            }
+        }
+    }
     let _ = std::fs::remove_dir_all(&d);
 }
 

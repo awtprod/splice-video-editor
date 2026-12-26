@@ -316,10 +316,11 @@ impl Engine {
                 let turned = crate::camera_raw::turned(clip, m, shape.by_clip, &settings);
                 let shape = if shape.by_clip {
                     let size = super::bridge_size(shape.size, super::bridge_scale(&settings, self.reduce));
-                    let color = super::bridge_reading(&settings, turned, &[], l);
+                    let color = super::bridge_reading(&settings, turned, &[], l, self.program.is_some());
                     Shape { color, size, full: size, ..(*shape).clone() }
                 } else {
-                    let color = crate::camera_raw::read_as(format, &settings, turned, &[], super::has_input_lut(l));
+                    let (lut, hdr) = (super::has_input_lut(l), self.program.is_some());
+                    let color = crate::camera_raw::read_as(format, &settings, turned, &[], lut, hdr);
                     Shape { color, ..(*shape).clone() }
                 };
                 return Ok(Some(Picture::developed(shape.stand_in(self, gpu, 0)?)));
