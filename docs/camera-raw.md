@@ -1,5 +1,31 @@
 # Camera RAW
 
+> **This page describes the [reference application](../README.md#the-reference-application), except for the next section.** The native editor develops CinemaDNG and ProRes RAW itself, and finds the other makers' decoders in the same places; it has no Inspector for RAW settings yet.
+
+## Blackmagic RAW in the native editor (after alpha.1)
+
+**You need Blackmagic's own library, once.** Install Blackmagic RAW, free from [blackmagicdesign.com/support](https://www.blackmagicdesign.com/support/), or DaVinci Resolve. Splice finds it by itself; there is nothing to set. **File > RAW decoders…** and `splice raw decoders` say whether it was found, where, and which version. Splice contains nothing of Blackmagic's.
+
+> **No real `.braw` file and no real Blackmagic library has been tried yet.** The way to talk to the library comes from Blackmagic's public manual and other people's published programs. Everything around it was tested with a stand-in library written for the tests. To try your own computer and one clip in one go, run `splice raw check CLIP.braw --report report.txt`. The report has no paths, names, timecodes or serial numbers in it, so you can attach it to an issue.
+
+**What happens.** Import a `.braw` like any other file; its sound and length are there even without the library. Splice starts a small program of its own (`splice-braw`) for each open clip, which loads the library and develops frames at the quality of the program monitor, and at full size for the export. If the library crashes or hangs, only that program ends: Splice starts another, and if that does not help the monitor says why in words, and an export stops with the reason. It never exports a wrong frame, or one frame in place of another.
+
+**Colour: leave it alone and it looks right.** Without settings of its own, a clip is developed as *Blackmagic Film Gen 5* in *Blackmagic Wide Gamut Gen 5*, and Splice turns that into the timeline's colours. The combinations:
+
+| You want | Colour space and gamma of the clip | Input colour | Input LUT |
+|---|---|---|---|
+| The normal picture (default) | not set | not set | none |
+| Your own LUT made for Blackmagic Film Gen 5 | not set | not set | your LUT; it gets the log picture |
+| The library's own finished picture | for example `Rec.709` and `Rec.709` | not set | none |
+
+A project whose clips have RAW settings (made in the reference application) keeps them: ISO, exposure, Kelvin, tint, colour space, gamma and highlight recovery, or the camera's own values where the clip says *Camera Metadata*. A `.sidecar` beside the clip is applied by the library itself and counts as the camera's values. What the library refuses is named: "… can't apply … — exported with camera values".
+
+**Your own choice still wins.** A path set in **File > RAW decoders…**, `SPLICE_BRAW_SDK` or `SPLICE_RAW_DECODERS`, and a `braw-decode` on your `PATH` are used before the installed library, in this order. The path can name a program that speaks [the contract below](#the-splice-raw-decoder-contract), or Blackmagic's library (`BlackmagicRawAPI.dll`, `libBlackmagicRawAPI.so`) or its folder. If what you named does not work, Splice says so and does not quietly take another. It never looks for the library in the current folder or beside the footage.
+
+**Limits.** Library releases 3.0 to 6.0 are known; older ones are refused with the advice to install the current one. A newer one is used only if it names an interface Splice knows and passes a check first; otherwise it is refused in words, because calling it wrongly could crash. Decoding uses the processor, not the graphics card. Pictures more than 16384 pixels wide or high (the 17K cameras) are refused. RAW settings cannot be changed in the native editor yet, and RAW clips cannot be stabilised. Windows and Linux only.
+
+## In the reference application
+
 Splice imports camera RAW as RAW: the clip keeps its original file, its real metadata and its own decode settings, and export develops the original at full resolution. What you can do depends on the format:
 
 - **Built in (no install):** CinemaDNG and Apple ProRes RAW.

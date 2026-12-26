@@ -95,7 +95,7 @@ Step "per-user install of $(Split-Path $Setup -Leaf)"
 Run-Setup $Setup @('/CURRENTUSER', '/TASKS=associate') (Join-Path $Out 'install.log')
 $app = Join-Path $env:LOCALAPPDATA 'Programs\Splice'
 $files = @('splice-app.exe', 'splice.exe', 'splice-audio.exe', 'splice-aaf.exe', 'splice-interchange.exe',
-    'splice-nleprojects.exe', 'splice-player.exe', 'splice.ico', 'README.txt', 'licenses\README.txt',
+    'splice-nleprojects.exe', 'splice-player.exe', 'splice-braw.exe', 'splice.ico', 'README.txt', 'licenses\README.txt',
     'licenses\SPLICE-LICENSE.txt', 'licenses\NOTICE', 'licenses\THIRD-PARTY-RUST.txt', 'licenses\ffmpeg\COPYING.LGPLv2.1',
     'licenses\ffmpeg\REPLACING-FFMPEG.txt', 'licenses\ffmpeg\source\windows-time.patch', 'licenses\fonts\egui-OFL.txt',
     'licenses\fonts\egui-UFL.txt', 'licenses\embedded\py-premiere-LICENSE.txt')
@@ -139,6 +139,12 @@ Write-Host "  UninstallString      = $($entry.UninstallString)"
 if ($entry.'Inno Setup: App Path'.TrimEnd('\') -ne $app) { Fail "the uninstall key records $($entry.'Inno Setup: App Path'), not $app" }
 & (Join-Path $app 'splice.exe') --version
 if ($LASTEXITCODE) { Fail 'splice --version' }
+# Its own Blackmagic RAW helper runs from the package, and asks for the library the user has to install.
+& (Join-Path $app 'splice-braw.exe') --version
+if ($LASTEXITCODE) { Fail 'splice-braw --version' }
+$decoders = (& (Join-Path $app 'splice.exe') raw decoders) -join "`n"
+if ($decoders -notmatch 'Install Blackmagic RAW') { Fail 'splice raw decoders does not say what to install for Blackmagic RAW' }
+if (Get-ChildItem $app -Recurse -File | Where-Object { $_.Name -match 'standin|BlackmagicRawAPI' }) { Fail 'the package holds a library that must not be in it' }
 Run-App (Join-Path $app 'splice-app.exe') @('--version') 'version'
 $v = Get-Content (Join-Path $Out 'version.log.out')
 if ($v -notmatch "^splice-app $([regex]::Escape($Version)) ") { Fail "splice-app --version says '$v'" }

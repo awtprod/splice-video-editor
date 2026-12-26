@@ -235,7 +235,7 @@ jobs:
           set -euo pipefail
           export FFMPEG_DIR=$(cygpath -w "$RUNNER_TEMP/lgpl")
           cargo build --locked --release -p splice-app -p splice-cli -p splice-audio -p splice-aaf \
-            -p splice-interchange -p splice-nleprojects -p splice-player
+            -p splice-interchange -p splice-nleprojects -p splice-player -p splice-braw
       - name: Record the build tools (the runner image's MSVC, LLVM and Windows SDK cannot be pinned)
         run: |
           set -euo pipefail
@@ -253,7 +253,7 @@ jobs:
         working-directory: native
         run: |
           set -euo pipefail
-          for exe in splice-app splice splice-audio splice-aaf splice-interchange splice-nleprojects splice-player; do
+          for exe in splice-app splice splice-audio splice-aaf splice-interchange splice-nleprojects splice-player splice-braw; do
             dlls=$("C:/Program Files/LLVM/bin/llvm-objdump.exe" -p "target/release/$exe.exe" | sed -n 's/.*DLL Name: //p' | tr 'A-Z' 'a-z' | sort -u)
             echo "$exe.exe: $(echo $dlls)"
             if grep -E '^(vcruntime|msvcp|concrt|ucrtbase|api-ms-win-crt)' <<<"$dlls"; then

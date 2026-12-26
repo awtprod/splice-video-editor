@@ -54,7 +54,7 @@ export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$native/target} FFMPEG_DIR=$sdk CARG
 # function names stay for backtraces).
 export RUSTFLAGS='-C link-arg=-Wl,-rpath,$ORIGIN/lib' CARGO_PROFILE_RELEASE_DEBUG=0
 cargo build --locked --release -p splice-app -p splice-cli -p splice-audio -p splice-aaf -p splice-interchange \
-    -p splice-nleprojects -p splice-player
+    -p splice-nleprojects -p splice-player -p splice-braw
 
 stage=$(mktemp -d)/stage
 python3 packaging/stage.py --platform linux --target-dir "$CARGO_TARGET_DIR" --ffmpeg "$sdk" \

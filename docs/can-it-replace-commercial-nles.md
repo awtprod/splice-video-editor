@@ -17,6 +17,7 @@ A realistic way to use it today: **try it on a copy of a project, cut in it, and
 - **Picture.** Keyframes with easing, masks, chroma key, blend modes, speed ramps, stabilisation, titles, captions, adjustment clips. After 0.2.0-alpha.1 also blur, sharpening and film grain on clips and adjustment clips.
 - **Colour.** Wheels, curves, hue against saturation, `.cube` looks and four scopes. After 0.2.0-alpha.1 also secondary corrections on a colour range, a window or both, which can also hide what they select (a face, a number plate) by a blur or a mosaic, and tracking for their windows and for masks. The program monitor and the export are drawn by the same engine.
 - **Delivery.** ProRes, DNxHR and FFV1 on any machine. H.264 and HEVC through the graphics hardware, Windows' own H.264 encoder, or an FFmpeg you installed ([how](../README.md#h264-and-hevc)). Quality or bit rate, ready-made presets, a render queue that works while you edit, HDR masters in PQ and HLG, loudness targets with a true-peak ceiling. (The presets, the quality choice, the queue and your own FFmpeg came after 0.2.0-alpha.1.)
+- **Blackmagic RAW** (after 0.2.0-alpha.1). `.braw` files play and export with the library you have from DaVinci Resolve or the free Blackmagic RAW installer; Splice finds it by itself. It has been tested only with a stand-in library: no real clip and no real library yet. [Camera RAW](camera-raw.md)
 - **Exchange.** Premiere projects open and save back into the original; Resolve projects open read-only and new ones can be added to a disk library; FCPXML, Final Cut Pro 7 XML, EDL and OTIO go both ways; AAF goes to sound post. Each lists what it could not carry.
 - **Your media stays put**, and every write is refused over a file the project reads.
 
@@ -31,6 +32,7 @@ A realistic way to use it today: **try it on a copy of a project, cut in it, and
 
 ## What is missing
 
+- Controls for a RAW clip's ISO, white balance and exposure (settings a project already has are kept and used).
 - Subclips; motion graphics.
 - AV1, image sequences, DCP, IMF, Dolby Vision and embedded CEA-608/708 captions.
 - Titles or pictures that follow a tracked thing, automatic transcription.

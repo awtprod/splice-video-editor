@@ -31,7 +31,9 @@ NATIVE = PACKAGING.parent
 REPO = NATIVE.parent
 
 # The programs a package ships (cargo package -> binary). splice-model's replay tool and the
-# test-media helpers are development tools and stay out.
+# test-media helpers are development tools and stay out, as does splice-braw-standin (a library that
+# plays Blackmagic's part in tests). splice-braw holds nothing of
+# Blackmagic's: it loads the library the user installed.
 PROGRAMS = [
     ("splice-app", "splice-app"),
     ("splice-cli", "splice"),
@@ -40,8 +42,12 @@ PROGRAMS = [
     ("splice-interchange", "splice-interchange"),
     ("splice-nleprojects", "splice-nleprojects"),
     ("splice-player", "splice-player"),
+    ("splice-braw", "splice-braw"),
 ]
-# The programs that load FFmpeg (splice-interchange and splice-nleprojects are pure data).
+# Test parts of the workspace, and libraries of Blackmagic's: never in a package.
+NEVER_SHIPPED = re.compile(r"standin|testmedia|blackmagicraw", re.IGNORECASE)
+# The programs that load FFmpeg (splice-interchange and splice-nleprojects are pure data, and
+# splice-braw loads nothing but the user's Blackmagic RAW library).
 LINKS_FFMPEG = ["splice-app", "splice", "splice-audio", "splice-aaf", "splice-player"]
 FFMPEG_LIBS = ["avcodec", "avformat", "avutil", "swresample", "swscale"]
 PY_PREMIERE_HEADER = """\
@@ -93,6 +99,13 @@ def stage_programs(platform: str, release: Path, out: Path) -> None:
         copy(release / f"{binary}{exe}", out / f"{binary}{exe}")
         if platform == "linux":
             (out / binary).chmod(0o755)
+
+
+def refuse_test_parts(out: Path) -> None:
+    """Fails when the tree holds a test part, or a library of Blackmagic's (neither is ever shipped)."""
+    wrong = sorted(str(p.relative_to(out)) for p in out.rglob("*") if p.is_file() and NEVER_SHIPPED.search(p.name))
+    if wrong:
+        fail(f"these are not to be shipped: {', '.join(wrong)}")
 
 
 def stage_ffmpeg(platform: str, sdk: Path, out: Path) -> None:
@@ -198,7 +211,8 @@ def readme(platform: str, version: str) -> str:
         "splice-aaf          AAF turnover\n"
         "splice-interchange  FCPXML, EDL and OTIO interchange\n"
         "splice-nleprojects  Premiere and Resolve projects\n"
-        "splice-player       a standalone media player\n\n"
+        "splice-player       a standalone media player\n"
+        "splice-braw         reads Blackmagic RAW with the library you installed (Splice starts it by itself)\n\n"
         f"{where}"
         "SPLICE_CONFIG_DIR (or splice-app --config DIR) moves both. Uninstalling Splice leaves them\n"
         "and your projects alone.\n\n"
@@ -226,6 +240,7 @@ def main() -> None:
     if a.platform == "windows":
         copy(PACKAGING / "icons" / "splice.ico", a.out / "splice.ico")
     (a.out / "README.txt").write_text(readme(a.platform, version()), encoding="utf-8", newline="\n")
+    refuse_test_parts(a.out)
     guard = [sys.executable, str(NATIVE / "ci" / "check_ffmpeg_licence.py")]
     if a.platform == "linux":
         # Each program that links FFmpeg must resolve the private libraries beside it ($ORIGIN/lib),
