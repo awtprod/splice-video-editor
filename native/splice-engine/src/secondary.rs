@@ -110,7 +110,7 @@ fn hides_any(p: &FramePlan) -> bool {
 fn covers((o, w): (&LayerPlan, &SecondaryPlan), (l, s): (&LayerPlan, &SecondaryPlan)) -> bool {
     let follows = |l: &LayerPlan, id: u8| {
         let t = l.tracks.iter().find(|t| t.target == Target::Window(id));
-        t.map(|t| (t.file.clone(), t.place.clone(), t.scale, t.rotation))
+        t.map(|t| (t.file.clone(), t.place, t.scale, t.rotation))
     };
     let (a, b) = (&w.drawn, &s.drawn);
     let all = a.qualifier.is_none() && a.window.is_none() && !a.invert;
