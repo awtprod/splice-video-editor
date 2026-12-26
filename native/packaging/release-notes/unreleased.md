@@ -21,6 +21,7 @@ Still an **alpha**: work on copies of Premiere and Resolve projects, and keep co
   automation; loudness and true peak while you listen.
 - **Delivery**: a render queue that works while you edit; presets; quality or bit rate with the size to expect;
   H.264 without a graphics card, by Windows' own encoder or an FFmpeg you installed.
+- **Exports** draw, fetch and encode pictures at the same time, which is faster, most of all in 4K on a graphics card.
 - **Camera RAW**: Blackmagic RAW with the library you have from DaVinci Resolve or the Blackmagic RAW installer; ISO,
   exposure, white balance, colour space and gamma of a clip; proxies, cameras' own proxies and thumbnails. **Tried with
   real clips of one camera only**, a Blackmagic Cinema Camera 6K on Windows. Please tell us what happens with yours.

@@ -431,3 +431,32 @@ fn a_broken_one_frame_clip_that_ended_before_the_range_does_not_stop_the_export(
     o.range = Some((t(0.0), t(0.4)));
     assert!(splice_engine::export(&mut e, &gpu, &p, &dir.join("r.mov"), o).is_err(), "a range that uses it");
 }
+
+/// Drawing goes on beside the encoder: one that stops in the middle ends the export with what it said.
+#[cfg(unix)]
+#[test]
+fn an_encoder_that_fails_in_the_middle_ends_the_export() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("review-encoder-fails");
+    let src = codes(&dir, "a.mkv", 64, 36, 120, 128, 128);
+    let p = project(simple(&src, 3.0));
+    let program = dir.join("ffmpeg");
+    // (Nine pictures of 64 × 36 in 4:2:0; the pipe holds some more.)
+    tm::script(&program, "head -c 31104 > /dev/null; echo 'disk quota' >&2; exit 3");
+    let out = dir.join("out.mp4");
+    let mut o = ExportOptions::picture(VideoCodec::parse("h264_ffmpeg").unwrap());
+    o.external = Some(splice_media::external::ExternalFfmpeg { program, h264: true, hevc: true, hevc_10bit: true });
+    let got = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let seen = got.clone();
+    o.progress = Some(Box::new(move |done, _| {
+        seen.store(done, std::sync::atomic::Ordering::Relaxed);
+        ExportControl::Continue
+    }));
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let said = splice_engine::export(&mut e, &gpu, &p, &out, o).expect_err("the encoder failed").to_string();
+    assert!(said.contains("disk quota"), "{said}");
+    let got = got.load(std::sync::atomic::Ordering::Relaxed);
+    assert!((9..72).contains(&got), "failed after {got} pictures");
+    assert!(!out.exists());
+    no_partials(&dir);
+}

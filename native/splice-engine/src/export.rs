@@ -700,11 +700,17 @@ pub fn export(
 }
 
 /// Frames whose planes are under way at most, between being drawn and being encoded.
-const UNDER_WAY: usize = 3;
+const UNDER_WAY: usize = 4;
 
-/// Renders and encodes `[first, stop)`. A thread of its own collects the planes: while the graphics
-/// processor converts and copies those of frame N, and that thread takes them out of its memory (at
-/// 4K that is as much work as drawing), the frames after it are drawn and those before it encoded.
+fn encode_planes(planes: &splice_render::Planes, encoder: &mut Encoder) -> Result<()> {
+    let mut out = encoder.frame().map_err(EngineError::Encode)?;
+    write_planes(planes, &mut out);
+    encoder.write(out).map_err(EngineError::Encode)
+}
+
+/// Renders and encodes `[first, stop)`: three things at once, each of which can be a third of the
+/// work at 4K. This thread draws; the next one waits until the graphics processor has converted and
+/// copied a frame's planes, and takes them out of its memory; the last one encodes. Frames stay in order.
 fn encode_frames(
     engine: &mut Engine,
     gpu: &Gpu,
@@ -732,20 +738,19 @@ fn encode_frames(
     };
     let (mut render_ms, mut wait_ms, mut encode_ms) = (0.0, 0.0, 0.0);
     let mut done = 0u64;
-    let emit = |planes: splice_render::Planes, encoder: &mut Encoder, encode_ms: &mut f64| -> Result<()> {
-        let t = Instant::now();
-        let mut out = encoder.frame().map_err(EngineError::Encode)?;
-        write_planes(&planes, &mut out);
-        encoder.write(out).map_err(EngineError::Encode)?;
-        *encode_ms += t.elapsed().as_secs_f64() * 1e3;
-        Ok(())
-    };
+    let to_encoder = &mut encoder;
     std::thread::scope(|scope| {
         let (submitted, waiting) = std::sync::mpsc::sync_channel::<splice_render::PendingPlanes>(UNDER_WAY);
-        let (give, ready) = std::sync::mpsc::sync_channel(UNDER_WAY);
+        let (give, fetched) = std::sync::mpsc::sync_channel(UNDER_WAY);
+        let (encoded, finished) = std::sync::mpsc::sync_channel::<Result<f64>>(UNDER_WAY);
+        // (Each ends when one next to it has: no channel can be full, there is room for all under way.)
+        scope.spawn(move || waiting.into_iter().try_for_each(|p| give.send(p.wait(gpu))));
         scope.spawn(move || {
-            for p in waiting {
-                if give.send(p.wait(gpu)).is_err() {
+            for planes in fetched {
+                let t = Instant::now();
+                let done = planes.map_err(EngineError::from).and_then(|p| encode_planes(&p, to_encoder));
+                let failed = done.is_err();
+                if encoded.send(done.map(|()| t.elapsed().as_secs_f64() * 1e3)).is_err() || failed {
                     break;
                 }
             }
@@ -763,18 +768,18 @@ fn encode_frames(
                 r.notices.into_iter().for_each(|n| crate::add_notice(&mut report.notices, n));
                 let next = engine.planes_submit(gpu, &texture, encoding, color, format)?;
                 render_ms += t0.elapsed().as_secs_f64() * 1e3;
-                // (There is room for as many as are ever under way. The thread is gone only if it panicked.)
-                to.send(next).map_err(|_| EngineError::Cancelled)?;
+                // (Refused only when encoding has failed: what went wrong is waiting below.)
+                let refused = to.send(next).is_err();
                 frame += 1;
-                if frame == stop {
+                if refused || frame == stop {
                     submitted = None;
                 }
                 continue;
             }
             let t1 = Instant::now();
-            let planes = ready.recv().map_err(|_| EngineError::Cancelled)??;
+            // (Without an answer a thread has panicked, and so will this one, at the end of the scope.)
+            encode_ms += finished.recv().map_err(|_| EngineError::Cancelled)??;
             wait_ms += t1.elapsed().as_secs_f64() * 1e3;
-            emit(planes, &mut encoder, &mut encode_ms)?;
             done += 1;
             if let Some(p) = options.progress.as_mut()
                 && p(done, total) == ExportControl::Stop
