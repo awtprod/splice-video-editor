@@ -19,6 +19,10 @@ use crate::geometry::{crop_rect, layer_affine, output_map, title_affine};
 use crate::plan::{self, Content, FramePlan, LayerPlan, Op, Pick, SequenceId, Strictness};
 use crate::{EngineError, EngineOptions, Notice, NoticeKind, Result, resolve_media};
 
+mod ahead;
+
+pub use ahead::{Shape, Walk};
+
 /// Frames decoded forward from the last one rather than seeking, when the wanted frame is at
 /// most this far ahead.
 const DECODE_AHEAD: u64 = 48;
@@ -407,6 +411,8 @@ pub struct Engine {
     pub(crate) raw_step: i64,
     /// Colour chains (grade tables, converted LUTs) by what shapes them.
     chains: crate::colour::ChainCache,
+    /// For pipelines made before they are needed.
+    ahead: ahead::Known,
     scopes: Option<splice_render::Scopes>,
     /// An HDR program being exported (`None`: SDR BT.709, HDR sources tone mapped).
     program: Option<crate::colour::Program>,
@@ -444,6 +450,30 @@ enum RawPicture {
 /// Frames of a DNG source read ahead of the one drawn.
 const RAW_AHEAD: i64 = 6;
 
+/// At what fraction of its size (1 / this) a monitor has a Blackmagic RAW clip developed.
+fn bridge_scale(settings: &splice_raw::RawSettings, reduce: u8) -> u32 {
+    settings.debayer.scale().max(1 << reduce).min(8)
+}
+
+/// The size of the pictures it then gets.
+fn bridge_size((w, h): (u32, u32), scale: u32) -> (u32, u32) {
+    use splice_raw::bridge::wire::scaled;
+    (scaled(w, scale), scaled(h, scale))
+}
+
+/// How a layer's picture from the installed library is read: as the input colour chosen for it, or
+/// as what its settings (but for those the library `refused`) make of it.
+fn bridge_reading(settings: &splice_raw::RawSettings, refused: &[&str], layer: &LayerPlan) -> ColorInfo {
+    let lut = layer.colour.as_ref().is_some_and(|c| c.input.is_some());
+    match &layer.input {
+        Some(i) => {
+            let plain = splice_render::debayer::developed_color();
+            plain.with_override(&input_reading(i, &plain, &plain))
+        }
+        None => crate::raw::bridge_color(settings, refused, lut),
+    }
+}
+
 impl Engine {
     pub fn new(gpu: &Gpu, options: EngineOptions) -> Engine {
         let cache_bytes = options.cache_bytes;
@@ -480,6 +510,7 @@ impl Engine {
             raw: crate::raw::RawState::new(cache_bytes),
             raw_step: 1,
             chains: Default::default(),
+            ahead: Default::default(),
             scopes: None,
             program: None,
             stabilizer: None,
@@ -651,6 +682,7 @@ impl Engine {
         self.prefetched.clear();
         self.unopened.clear();
         self.chains.clear();
+        self.ahead.clear();
         self.compositor.release_colour();
         self.stab.clear();
         self.stab_ready.clear();
@@ -693,6 +725,24 @@ impl Engine {
     /// The engine's working texture of a size.
     pub(crate) fn working_texture(&mut self, gpu: &Gpu, w: u32, h: u32) -> Result<wgpu::Texture> {
         Ok(self.scratch(gpu, w, h)?[0].clone())
+    }
+
+    /// Whether a frame waits for the graphics processor's programs that are not made yet (the
+    /// default: an export, a tool). If not (a monitor), drawing it gives [`EngineError::Preparing`]
+    /// at once while they are made elsewhere, and [`Engine::can_go_on`] says when to draw it again.
+    pub fn set_waits(&mut self, waits: bool) {
+        self.compositor.set_waits(waits);
+    }
+
+    /// Whether what the last frame lacked ([`EngineError::Preparing`]) is made.
+    pub fn can_go_on(&self, gpu: &Gpu) -> bool {
+        self.compositor.can_go_on(gpu)
+    }
+
+    /// Whether one of the graphics processor's programs could not be made since this was asked last:
+    /// a frame drawn again after [`splice_render::PAUSE`] has them tried again.
+    pub fn take_refused(&mut self) -> bool {
+        self.compositor.take_refused()
     }
 
     /// The decoded pictures held (cached, and queued by playback) and the decoders open.
@@ -841,6 +891,7 @@ impl Engine {
         if !self.in_session {
             self.begin_frame();
         }
+        self.compositor.start_over();
         self.drawing = strict;
         let mut plan = plan::plan_frame(seq, frame, strict)?;
         // (A clip's matte or selection is looked at without them; an export never has one.)
@@ -864,7 +915,13 @@ impl Engine {
         let [_, spare] = self.scratch(gpu, target.width(), target.height())?;
         let result = self.draw(gpu, seq, &plan, &pictures, target, spare, &mut report)?;
         report.timings.composite_ms = t2.elapsed().as_secs_f64() * 1e3;
+        self.finished()?;
         Ok((report, result))
+    }
+
+    /// An error if anything is missing in what was drawn.
+    pub(crate) fn finished(&self) -> Result<()> {
+        if self.compositor.unfinished() { Err(EngineError::Preparing) } else { Ok(()) }
     }
 
     /// A nested sequence's frame (`plan`, of the nest held by `media` in `seq`) drawn at the
@@ -984,7 +1041,8 @@ impl Engine {
         report.sources.extend(prefix(&sub.sources));
         // (A title drawn before the fonts were read is drawn again, and so is a RAW clip that could not
         // be read.)
-        if cacheable && self.raw.failures == failures && !crate::title::waiting(&sub.notices) {
+        let whole = !self.compositor.unfinished() && self.raw.failures == failures;
+        if cacheable && whole && !crate::title::waiting(&sub.notices) {
             self.nests.put(key, NestEntry { frame: frame.clone(), sources: sub.sources, notices: sub.notices });
         }
         Ok(Some(Picture::at(frame)))
@@ -1092,11 +1150,7 @@ impl Engine {
                     .as_ref()
                     .map(|f| f.masks.iter().map(crate::effects::render_mask).collect())
                     .unwrap_or_default();
-                // (Its secondaries' windows are in the same coordinates.)
-                let windowed = adj.crop.is_some()
-                    || !masks.is_empty()
-                    || adj.is_finished()
-                    || colour.as_ref().is_some_and(|c| c.secondaries.is_some());
+                let windowed = adj.adjusts_in_a_window(colour.as_ref());
                 let window = windowed.then(|| splice_render::AdjustWindow {
                     crop: adj.crop.map(|c| [c.left, c.right, c.top, c.bottom, c.feather]),
                     masks,
@@ -1263,26 +1317,8 @@ impl Engine {
         report: &mut FrameReport,
     ) -> Result<Option<splice_render::LayerFx>> {
         let matte = self.drawing == Strictness::Monitor && self.matte_view.as_ref() == Some(&l.clip);
-        let Some(plan) = l.fx.as_deref() else {
-            return Ok(matte.then(|| splice_render::LayerFx { matte_view: true, ..Default::default() }));
-        };
-        let mut fx = splice_render::LayerFx {
-            masks: plan.masks.iter().map(crate::effects::render_mask).collect(),
-            matte_view: matte,
-            ..Default::default()
-        };
-        if let Some(k) = &plan.key {
-            let media = match &l.content {
-                Content::Video { media, .. } | Content::Still { media, .. } => seq.media_by_id(media),
-                _ => None,
-            };
-            // A nest is keyed as the reference keys its intermediate (BT.709 Y'CbCr).
-            let matrix = match &l.content {
-                Content::Nested { .. } => "bt709",
-                _ => crate::effects::key_matrix(p.frame.color.matrix, media.and_then(|m| m.color_matrix.as_deref())),
-            };
-            fx.key = Some(crate::effects::render_key(k, matrix));
-        }
+        let Some(mut fx) = self.layer_masks(seq, l, p, matte) else { return Ok(None) };
+        let Some(plan) = l.fx.as_deref() else { return Ok(Some(fx)) };
         if plan.stabilize.is_some() && p.raw {
             // The model refuses this when a project opens; a project made in code is refused
             // here, never drawn unstabilised without a word.
@@ -1312,6 +1348,31 @@ impl Engine {
             });
         }
         Ok((!fx.is_empty()).then_some(fx))
+    }
+
+    /// A layer's masks and key at this frame, and whether its matte is looked at.
+    fn layer_masks(&self, seq: &Project, l: &LayerPlan, p: &Picture, matte: bool) -> Option<splice_render::LayerFx> {
+        let Some(plan) = l.fx.as_deref() else {
+            return matte.then(|| splice_render::LayerFx { matte_view: true, ..Default::default() });
+        };
+        let mut fx = splice_render::LayerFx {
+            masks: plan.masks.iter().map(crate::effects::render_mask).collect(),
+            matte_view: matte,
+            ..Default::default()
+        };
+        if let Some(k) = &plan.key {
+            let media = match &l.content {
+                Content::Video { media, .. } | Content::Still { media, .. } => seq.media_by_id(media),
+                _ => None,
+            };
+            // A nest is keyed as the reference keys its intermediate (BT.709 Y'CbCr).
+            let matrix = match &l.content {
+                Content::Nested { .. } => "bt709",
+                _ => crate::effects::key_matrix(p.frame.color.matrix, media.and_then(|m| m.color_matrix.as_deref())),
+            };
+            fx.key = Some(crate::effects::render_key(k, matrix));
+        }
+        Some(fx)
     }
 
     /// Moves a layer's masks (`fx`'s) and its corrections' windows to where what they follow is in
@@ -1739,6 +1800,15 @@ impl Engine {
         }
     }
 
+    fn black(&mut self, gpu: &Gpu) -> Result<Arc<GpuFrame>> {
+        if let Some(f) = &self.black {
+            return Ok(f.clone());
+        }
+        let f = Arc::new(self.uploader.upload(gpu, &solid(2, 2, [0, 0, 0, 255]))?);
+        self.black = Some(f.clone());
+        Ok(f)
+    }
+
     /// The uploaded picture for a layer.
     fn picture(
         &mut self,
@@ -1751,11 +1821,7 @@ impl Engine {
     ) -> Result<Option<Picture>> {
         let (media, time, pick) = match &layer.content {
             Content::Black | Content::Adjustment => {
-                if self.black.is_none() {
-                    let f = solid(2, 2, [0, 0, 0, 255]);
-                    self.black = Some(Arc::new(self.uploader.upload(gpu, &f)?));
-                }
-                return Ok(self.black.clone().map(Picture::at));
+                return Ok(Some(Picture::at(self.black(gpu)?)));
             }
             Content::Title(title) => return self.title_picture(gpu, plan, layer, title, strict, report),
             Content::Roll(roll, step) => return self.roll_picture(gpu, plan, layer, roll, *step, strict, report),
@@ -1782,8 +1848,17 @@ impl Engine {
             };
             let mut path = path;
             if let Some(format) = self.raw.format(m, &path) {
+                let failures = self.raw.failures;
                 match self.raw_picture(gpu, seq, m, layer, &path, format, time, pick, strict, report)? {
-                    RawPicture::Drawn(p) => return Ok(p),
+                    RawPicture::Drawn(p) => {
+                        if let Some(p) = &p {
+                            match self.raw.bridge_size(&path).filter(|_| self.raw.failures == failures) {
+                                Some(size) => self.ahead.braw(&path, size),
+                                None => self.ahead.developed(&path, &p.frame),
+                            }
+                        }
+                        return Ok(p);
+                    }
                     RawPicture::Proxy(proxy) => path = proxy,
                 }
             }
@@ -1791,31 +1866,8 @@ impl Engine {
             let (frame, id, n) = self.source_frame(&path, time, pick, self.reduce_for(strict))?;
             report.timings.decode_ms += t1.elapsed().as_secs_f64() * 1e3;
             report.sources.push((layer.clip.to_string(), path.display().to_string(), n));
-            // The media item's reading of what the stream leaves untagged. Decoding does not
-            // depend on it, so decoders and decoded frames are shared per file; uploaded frames
-            // carry the colour they are converted with and are kept for each, so two
-            // media items reading one file differently never share one.
-            let interpretation = color_interpretation(m);
-            // The reference reads 240M and FCC as BT.601 only on its grade path (any colour
-            // work, or a matrix chosen for the item); ungraded, FFmpeg reads the tag. In an HDR
-            // master a bypassed grade with no input LUT is not that path: `_picture_grade`
-            // returns before it, and the clip is read as an ungraded one.
-            let hdr_bypass =
-                |c: &crate::colour::ColourPlan| self.program.is_some() && c.bypassed() && c.input.is_none();
-            let graded = layer.colour.as_ref().is_some_and(|c| !hdr_bypass(c)) || m.color_matrix.is_some();
-            let forced = if graded { forced_interpretation(m) } else { ColorOverride::default() };
-            let color = read_as(frame.color, &interpretation, &forced);
-            // The item's input colour, over everything the file says.
-            let input = layer.input.as_ref().map(|i| input_reading(i, &frame.color, &color)).unwrap_or_default();
-            let color = color.with_override(&input);
-            // (What is guessed is the same for all of a file's frames.)
-            let g = color.guessed;
-            let known = ColorOverride {
-                matrix: (!g.matrix).then_some(color.matrix),
-                range: (!g.range).then_some(color.range),
-                primaries: (!g.primaries).then_some(color.primaries),
-                transfer: (!g.transfer).then_some(color.transfer),
-            };
+            self.ahead.read(&path, &frame);
+            let (color, known) = self.reading(m, layer, frame.color);
             let id = SourceId::with_color(id, &known);
             if let Some(g) = self.gpu_frames.get((id, n)) {
                 return Ok(Some(Picture::source(g, n, &path)));
@@ -1828,6 +1880,40 @@ impl Engine {
             self.gpu_frames.put((id, n), g.clone());
             Ok(Some(Picture::source(g, n, &path)))
         }
+    }
+
+    /// The colour of a frame (`tagged`: as its stream has it) of media item `m` as a layer reads
+    /// it, and what of it is known, not guessed (that is the same for all of a file's frames).
+    fn reading(
+        &self,
+        m: &splice_model::schema::Media,
+        layer: &LayerPlan,
+        tagged: ColorInfo,
+    ) -> (ColorInfo, ColorOverride) {
+        // The media item's reading of what the stream leaves untagged. Decoding does not
+        // depend on it, so decoders and decoded frames are shared per file; uploaded frames
+        // carry the colour they are converted with and are kept for each, so two
+        // media items reading one file differently never share one.
+        let interpretation = color_interpretation(m);
+        // The reference reads 240M and FCC as BT.601 only on its grade path (any colour
+        // work, or a matrix chosen for the item); ungraded, FFmpeg reads the tag. In an HDR
+        // master a bypassed grade with no input LUT is not that path: `_picture_grade`
+        // returns before it, and the clip is read as an ungraded one.
+        let hdr_bypass = |c: &crate::colour::ColourPlan| self.program.is_some() && c.bypassed() && c.input.is_none();
+        let graded = layer.colour.as_ref().is_some_and(|c| !hdr_bypass(c)) || m.color_matrix.is_some();
+        let forced = if graded { forced_interpretation(m) } else { ColorOverride::default() };
+        let color = read_as(tagged, &interpretation, &forced);
+        // The item's input colour, over everything the file says.
+        let input = layer.input.as_ref().map(|i| input_reading(i, &tagged, &color)).unwrap_or_default();
+        let color = color.with_override(&input);
+        let g = color.guessed;
+        let known = ColorOverride {
+            matrix: (!g.matrix).then_some(color.matrix),
+            range: (!g.range).then_some(color.range),
+            primaries: (!g.primaries).then_some(color.primaries),
+            transfer: (!g.transfer).then_some(color.transfer),
+        };
+        (color, known)
     }
 
     /// A RAW layer's picture: developed on the GPU (CinemaDNG), decoded by its vendor program,
@@ -2071,21 +2157,11 @@ impl Engine {
         let export = strict == Strictness::Export;
         let t0 = Instant::now();
         let identity = self.raw.source(path).map_or(0, |s| s.identity);
-        let scale = if export { 1 } else { settings.debayer.scale().max(1 << self.reduce).min(8) };
+        let scale = if export { 1 } else { bridge_scale(settings, self.reduce) };
         let source = raw::source_id(identity ^ 0xb4a3, settings, scale);
-        let lut = layer.colour.as_ref().is_some_and(|c| c.input.is_some());
         // The picture's colour is known with the library's answer to the settings, which is the same
         // for all of a clip's frames.
-        let color_of = |refused: &[&str]| {
-            let color = raw::bridge_color(settings, refused, lut);
-            match &layer.input {
-                Some(i) => {
-                    let plain = splice_render::debayer::developed_color();
-                    plain.with_override(&input_reading(i, &plain, &plain))
-                }
-                None => color,
-            }
-        };
+        let color_of = |refused: &[&str]| bridge_reading(settings, refused, layer);
         let key = |c: &ColorInfo| {
             let known = ColorOverride {
                 matrix: Some(c.matrix),

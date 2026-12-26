@@ -461,6 +461,11 @@ impl RawState {
         wanted.ok_or_else(|| EngineError::Plan(format!("{name}: FFmpeg did not deliver ProRes RAW frame {n}")))
     }
 
+    /// The whole size of a clip the bridge has open.
+    pub fn bridge_size(&self, path: &Path) -> Option<(u32, u32)> {
+        self.sources.get(path).filter(|s| matches!(s.kind, Kind::Bridge(_)))?.size
+    }
+
     /// Frame `n` of a clip the bridge has open, at a fraction of its size; the frames after it (the
     /// way the clip has been going) are developed meanwhile, but for those the caller has.
     pub fn bridge_frame(

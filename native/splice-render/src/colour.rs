@@ -180,6 +180,9 @@ pub struct ColourChain {
     pub grade: GradeTables,
     /// Grade keyframes: the tables of the next keyframe, mixed by [`LayerColour::mix`].
     pub next: Option<GradeTables>,
+    /// The clip has such keyframes, though this frame may not be between two of them: it is drawn
+    /// with one shader from its start to its end.
+    pub moves: bool,
     /// The creative LUT and its intensity, 0–1.
     pub look: Option<(Arc<Lut>, f32)>,
     /// Clamp the result to 0..1 (the reference clamps every graded picture).
@@ -678,8 +681,11 @@ fn {name}(rgb: vec3<f32>, mix_: f32) -> vec3<f32> {{
 
 /// The WGSL functions of the chain: `colour_chain(w, mix) -> vec3<f32>` on the working signal and
 /// `hdr_primaries(lin, mix) -> vec3<f32>` and `hdr_wheels(lin) -> vec3<f32>` on light.
-/// `secondaries`: each side of the grade goes through [`crate::secondary`]'s functions.
-pub(crate) fn chain_wgsl(secondaries: bool) -> String {
+/// `secondaries`: each side of the grade goes through [`crate::secondary`]'s functions. `graded`:
+/// the chain is more than nothing. `next`: the grade may be on its way to the next keyframe's. What is
+/// not there is left out: Direct3D's compiler needs as long for a function that is never used as
+/// for one that is, and the corrections are in each of the two grades.
+pub(crate) fn chain_wgsl(secondaries: bool, graded: bool, next: bool) -> String {
     let (corrected, shown) =
         if secondaries { ("    v = secondaries(v);\n", "    v = sec_show(v);\n") } else { ("", "") };
     let mut s = String::from(CHAIN_WGSL);
@@ -736,25 +742,33 @@ fn {name}(rgb: vec3<f32>) -> vec3<f32> {{
             m8 = at + 11,
         )
     };
-    s.push_str(&side("grade_a", hdr::A, [F_PRE_A, F_MAT_A, F_POST_A, F_HS_A]));
-    s.push_str(&side("grade_b", hdr::B, [F_PRE_B, F_MAT_B, F_POST_B, F_HS_B]));
-    let _ = write!(
-        s,
-        r#"
+    if !graded {
+        let _ = write!(
+            s,
+            "fn colour_chain(rgb: vec3<f32>, mix_: f32) -> vec3<f32> {{\n    var v = rgb;\n{corrected}{shown}    return v;\n}}\n"
+        );
+    } else {
+        s.push_str(&side("grade_a", hdr::A, [F_PRE_A, F_MAT_A, F_POST_A, F_HS_A]));
+        let mut between = String::new();
+        if next {
+            s.push_str(&side("grade_b", hdr::B, [F_PRE_B, F_MAT_B, F_POST_B, F_HS_B]));
+            let _ = write!(
+                between,
+                "    if (hflag({F_NEXT}u) && mix_ > 0.0) {{\n        let b = grade_b(w);\n        return a + (b - a) * mix_;\n    }}\n"
+            );
+        }
+        let _ = write!(
+            s,
+            r#"
 fn colour_chain(rgb: vec3<f32>, mix_: f32) -> vec3<f32> {{
     var w = rgb;
-    if (hflag({input}u)) {{ w = lut_input(w, 1.0); }}
+    if (hflag({F_INPUT}u)) {{ w = lut_input(w, 1.0); }}
     let a = grade_a(w);
-    if (hflag({next}u) && mix_ > 0.0) {{
-        let b = grade_b(w);
-        return a + (b - a) * mix_;
-    }}
-    return a;
+{between}    return a;
 }}
-"#,
-        input = F_INPUT,
-        next = F_NEXT,
-    );
+"#
+        );
+    }
     let light = |name: &str, h: usize, so: u32, sat: u32| {
         format!(
             r#"
@@ -815,6 +829,13 @@ fn hdr_wheels(lin: vec3<f32>) -> vec3<f32> {{
         o = w + 9,
     );
     s
+}
+
+impl LayerColour {
+    /// Whether the grade goes from keyframe to keyframe (`next` in [`chain_wgsl`]).
+    pub(crate) fn moves(&self) -> bool {
+        (self.chain.moves || (self.chain.next.is_some() && self.mix > 0.0)) && !self.chain.is_identity()
+    }
 }
 
 /// WGSL of a blend mode: `blend_mode(b, s) -> vec3<f32>`.

@@ -63,6 +63,8 @@ pub struct ProbeInfo {
     /// The first picture's colour reading (for the reference colour rule); `None` for sound.
     pub colour: Option<ProbedColour>,
     pub thumb: Option<Arc<Sampled>>,
+    /// What its pictures are like (for what it takes to draw them; `None` for camera RAW).
+    pub shape: Option<splice_engine::Shape>,
     /// The input colour the file's own metadata names for certain (an id of
     /// `splice_model::input_color::SPACES`).
     pub recorded_as: Option<&'static str>,
@@ -279,6 +281,11 @@ fn probe_raw(path: &Path, name: String) -> Result<ProbeInfo, String> {
         }
         _ => Time::ZERO,
     };
+    // (Of a .braw the bridge reads, its size is known; what another decoder gives shows when it does.)
+    let shape = match (p.raw_format.as_str(), p.width, p.height) {
+        ("braw", Some(w), Some(h)) => splice_engine::Shape::of_braw((w, h)),
+        _ => None,
+    };
     Ok(ProbeInfo {
         path: path.to_path_buf(),
         name,
@@ -295,6 +302,7 @@ fn probe_raw(path: &Path, name: String) -> Result<ProbeInfo, String> {
         timecode: p.timecode.clone(),
         colour: None,
         thumb: None,
+        shape,
         recorded_as: None,
         full_range: false,
         peaks: None,
@@ -356,6 +364,7 @@ pub fn probe(path: &Path) -> Result<ProbeInfo, String> {
                 timecode: info.timecode.as_ref().map(|t| t.text.clone()),
                 colour,
                 thumb: thumb.map(Arc::new),
+                shape: frame.as_ref().map(splice_engine::Shape::of),
                 recorded_as: splice_media::camera::recorded_as(path, &info),
                 full_range,
                 peaks: None,
@@ -413,6 +422,7 @@ pub fn probe(path: &Path) -> Result<ProbeInfo, String> {
                 timecode: None,
                 colour: None,
                 thumb: None,
+                shape: None,
                 recorded_as: None,
                 full_range: false,
                 peaks: Some(Arc::new(peaks)),

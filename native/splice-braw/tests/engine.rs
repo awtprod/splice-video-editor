@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use splice_braw_standin::{ClipFile, Fault, Release};
 use splice_engine::encode::VideoCodec;
 use splice_engine::plan::{SequenceId, Strictness};
-use splice_engine::{Engine, EngineOptions, ExportOptions, PlaybackSession};
+use splice_engine::{Engine, EngineError, EngineOptions, ExportOptions, PlaybackSession, Shape, Walk};
 use splice_model::Project;
 use splice_raw::bridge::{Limits, pool};
 use splice_render::Gpu;
@@ -81,6 +81,11 @@ fn room(gpu: &Gpu) -> Room<'_> {
 /// Two clips straight, one reversed, one at double speed, one inside a nest, one as a multicam
 /// angle: what each timeline frame must show, by the rule every other footage follows.
 fn everything(d: &Path) -> (Project, Vec<u64>) {
+    let (media, clips, want) = parts(d);
+    (project(media, clips), want)
+}
+
+fn parts(d: &Path) -> (Value, Value, Vec<u64>) {
     let (a, b) = (d.join("A001.braw"), d.join("B001.braw"));
     let odd = ClipFile { shuffle: true, slow_ms: 2, ..ClipFile::default() };
     odd.write(&a);
@@ -89,7 +94,7 @@ fn everything(d: &Path) -> (Project, Vec<u64>) {
     let mb = media("b", &b, json!({"duration": 2.5}));
     let child = json!({"name": "n", "width": W, "height": H, "fps": 24, "media": [ma.clone()],
         "clips": [clip("in", "a", 0.0, 0.5, 0.5, json!({}))]});
-    let p = project(
+    let (media, clips) = (
         json!([
             ma, mb,
             {"id": "n", "name": "n", "src": "", "type": "video", "duration": 0.5, "nestedSequence": "s-n", "nestedProject": child},
@@ -111,7 +116,7 @@ fn everything(d: &Path) -> (Project, Vec<u64>) {
     want.extend((0..12).map(|n| n * 2));
     want.extend(12..24);
     want.extend(24..36);
-    (p, want)
+    (media, clips, want)
 }
 
 #[test]
@@ -432,5 +437,98 @@ fn a_cancelled_export_stops_at_once() {
         let waited = flag.join().unwrap().elapsed();
         assert!(matches!(r, Err(splice_engine::EngineError::Cancelled)), "{r:?}");
         assert!(waited < Duration::from_secs(5), "{waited:?}");
+    });
+}
+
+/// A project of every way of playing, with clips graded, read as finished pictures and put through a
+/// look; the files are told ahead as the import tells them, or not at all.
+fn for_a_monitor(d: &Path) -> (splice_model::ValidProject, Vec<u64>, [std::path::PathBuf; 2]) {
+    let (mut files, mut clips, mut want) = parts(d);
+    let lut = json!({"size": 2, "data": [0,0,0, 1,0,0, 0,1,0, 1,1,0, 0,0,1, 1,0,1, 0,1,1, 1,1,1]});
+    let c = d.join("A001.braw");
+    files.as_array_mut().unwrap().push(media("look", &c, json!({"inputLut": lut})));
+    clips.as_array_mut().unwrap().extend([
+        clip("graded", "a", 3.0, 0.25, 0.0, json!({"color": {"exposure": 0.1}})),
+        clip(
+            "finished",
+            "a",
+            3.25,
+            0.25,
+            0.0,
+            json!({"rawSettings": {"colorSpace": "rec709", "gamma": "rec709", "debayer": "quarter"}}),
+        ),
+        clip("look", "look", 3.5, 0.25, 0.0, json!({})),
+    ]);
+    want.extend((0..3).flat_map(|_| 0..6));
+    (splice_model::ValidProject::check(project(files, clips)).unwrap(), want, [c, d.join("B001.braw")])
+}
+
+#[test]
+fn a_monitor_that_was_told_of_the_clips_never_waits_for_a_shader() {
+    inside("a_monitor_that_was_told_of_the_clips_never_waits_for_a_shader", Release::Six, |d| {
+        let Some(gpu) = common::gpu() else { return };
+        let (p, want, files) = for_a_monitor(d);
+        let mut e = Engine::new(&gpu, EngineOptions::default());
+        e.set_waits(false);
+        for f in &files {
+            let told = splice_raw::probe::probe(f, None).unwrap();
+            e.know(f, Shape::of_braw((told.width.unwrap(), told.height.unwrap())).unwrap());
+        }
+        let mut walk = Walk::default();
+        for reduce in [0, 1] {
+            let (w, h) = (W >> reduce, H >> reduce);
+            let into = splice_render::Compositor::target(&gpu, w, h).unwrap();
+            e.set_reduce(reduce);
+            walk.follow(&p, splice_model::Time::ZERO, ((w, h), reduce));
+            while walk.step(&mut e, &gpu) {}
+            soon("the shaders are made", || gpu.pipelines().1 == 0);
+            let made = gpu.pipelines().0;
+            for (n, want) in want.iter().enumerate() {
+                let drawn = e.render(&gpu, &p, &SequenceId::Main, p.frame_rate.frames(n as i64), &into);
+                assert!(
+                    drawn.as_ref().is_ok_and(|r| r.notices.is_empty()),
+                    "frame {n} at 1/{}: {drawn:?}",
+                    1 << reduce
+                );
+                if reduce == 0 {
+                    assert_eq!(number(&splice_render::read_texture(&gpu, &into).unwrap().2), Some(*want), "frame {n}");
+                }
+            }
+            assert_eq!(gpu.pipelines().0, made, "drawing at 1/{} made more", 1 << reduce);
+        }
+    });
+}
+
+#[test]
+fn a_monitor_that_waits_for_a_shader_shows_the_right_frame_after() {
+    inside("a_monitor_that_waits_for_a_shader_shows_the_right_frame_after", Release::Five, |d| {
+        let Some(gpu) = common::gpu() else { return };
+        let (p, want, _) = for_a_monitor(d);
+        let mut e = Engine::new(&gpu, EngineOptions::default());
+        e.set_waits(false);
+        let into = splice_render::Compositor::target(&gpu, W, H).unwrap();
+        let mut waited = 0;
+        for (n, want) in want.iter().enumerate() {
+            let at = p.frame_rate.frames(n as i64);
+            loop {
+                match e.render(&gpu, &p, &SequenceId::Main, at, &into) {
+                    Err(EngineError::Preparing) => waited += 1,
+                    r => {
+                        assert!(r.as_ref().is_ok_and(|r| r.notices.is_empty()), "frame {n}: {r:?}");
+                        break;
+                    }
+                }
+                soon("it can go on", || e.can_go_on(&gpu));
+            }
+            // (Nothing half made is kept either: a nest is drawn once more from what was kept.)
+            for again in [false, true] {
+                if again {
+                    e.render(&gpu, &p, &SequenceId::Main, at, &into).unwrap();
+                }
+                let got = number(&splice_render::read_texture(&gpu, &into).unwrap().2);
+                assert_eq!(got, Some(*want), "frame {n}, again: {again}");
+            }
+        }
+        assert!(waited > 0, "nothing had to be made: the test tests nothing");
     });
 }

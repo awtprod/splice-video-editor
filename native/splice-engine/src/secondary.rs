@@ -4,11 +4,15 @@
 
 use std::sync::{Arc, LazyLock};
 
+use splice_model::Time;
 use splice_model::edit::curves::{self, Point};
-use splice_model::schema::{Clip, ClipColor, Grade};
+use splice_model::schema::{Clip, ClipColor, Grade, Project};
 use splice_model::secondary::{self as model, PREFIX};
+use splice_model::track::Target;
 use splice_render::ColourChain;
 use splice_render::secondary::{Correction, Qualifier, Range, Secondaries, Secondary};
+
+use crate::plan::{Content, FramePlan, LayerPlan, Strictness, plan_frame};
 
 /// One secondary correction of a layer at one frame. (Its `Debug` form is part of a nested
 /// sequence's cache key, through the frame plan.)
@@ -56,6 +60,62 @@ pub fn hides(clip: &Clip) -> bool {
         let hides = |f: &str| keyed(s.id, f).unwrap_or_else(|| s.value(f).is_some_and(|v| v > 0.0));
         s.is_on() && (hides("mosaic") || hides("blur"))
     })
+}
+
+/// Whether the picture of `before` at `time` shows a part that `now` hides in it: one that was not
+/// hidden, or not as much, or elsewhere. By what is drawn there, in nested sequences too.
+pub fn hides_more(before: &Project, now: &Project, time: Time) -> bool {
+    let plan = |p: &Project| plan_frame(p, p.frame_rate.frame_floor(time), Strictness::Monitor).ok();
+    matches!((plan(before), plan(now)), (Some(was), Some(is)) if more(&was, &is))
+}
+
+fn hidden(l: &LayerPlan) -> impl Iterator<Item = &SecondaryPlan> {
+    l.secondaries.iter().filter(|s| s.on && s.drawn.hides())
+}
+
+fn more(was: &FramePlan, is: &FramePlan) -> bool {
+    let seen = |p: &FramePlan| p.layers().filter(|l| l.opacity > 0.0).cloned().collect::<Vec<_>>();
+    let (was, is) = (seen(was), seen(is));
+    let before = |l: &LayerPlan| was.iter().position(|o| o.clip == l.clip);
+    is.iter().enumerate().any(|(i, l)| {
+        let adjusts = l.content == Content::Adjustment;
+        // An adjustment hides what is below it.
+        let below: Vec<usize> = is[..i].iter().filter_map(before).collect();
+        if was.is_empty() || (adjusts && below.is_empty()) {
+            return false;
+        }
+        let old = before(l).filter(|&j| {
+            let o = &was[j];
+            let same = o.opacity >= l.opacity && (&o.crop, &o.fx) == (&l.crop, &l.fx);
+            !adjusts || (same && below.iter().all(|&b| b < j))
+        });
+        let old = old.map(|j| &was[j]);
+        hidden(l).any(|s| !old.is_some_and(|o| hidden(o).any(|w| covers((o, w), (l, s)))))
+            || match (&l.content, old.map(|o| &o.content)) {
+                (Content::Nested { plan, .. }, Some(Content::Nested { plan: o, .. })) => more(o, plan),
+                (Content::Nested { plan, .. }, _) => hides_any(plan),
+                _ => false,
+            }
+    })
+}
+
+fn hides_any(p: &FramePlan) -> bool {
+    p.layers().any(|l| {
+        let inside = matches!(&l.content, Content::Nested { plan, .. } if hides_any(plan));
+        l.opacity > 0.0 && (inside || hidden(l).next().is_some())
+    })
+}
+
+/// Whether all that `s` hides was hidden as much by `w`.
+fn covers((o, w): (&LayerPlan, &SecondaryPlan), (l, s): (&LayerPlan, &SecondaryPlan)) -> bool {
+    let follows = |l: &LayerPlan, id: u8| {
+        let t = l.tracks.iter().find(|t| t.target == Target::Window(id));
+        t.map(|t| (t.file.clone(), t.place, t.scale, t.rotation))
+    };
+    let (a, b) = (&w.drawn, &s.drawn);
+    let all = a.qualifier.is_none() && a.window.is_none() && !a.invert;
+    let place = (&a.qualifier, &a.window, a.invert) == (&b.qualifier, &b.window, b.invert);
+    a.mosaic >= b.mosaic && a.blur >= b.blur && (all || (place && follows(o, w.id) == follows(l, s.id)))
 }
 
 /// A clip's secondaries at clip-local `local` seconds, the switched-off and the neutral too (the

@@ -203,6 +203,20 @@ impl Count {
         }
     }
 
+    /// The picture due for timeline frame `frame` was not drawn, for want of the graphics
+    /// processor's programs. It counts as dropped as it passes, but a smaller one would have waited
+    /// as long: Automatic begins its second anew.
+    pub fn unmade(&mut self, now: Instant, run: u64, frame: i64) {
+        if run != self.run || self.last.is_none() {
+            (self.run, self.shown, self.dropped) = (run, 0, 1);
+            (self.room, self.smooth) = (0, 0);
+        } else {
+            self.dropped += self.last.map_or(0, |l| frame.abs_diff(l));
+        }
+        self.last = Some(frame);
+        self.second = Some((now + SETTLING, self.shown, self.dropped));
+    }
+
     /// What Automatic makes of a second in which `shown` pictures reached the screen and
     /// `dropped` did not. Whether it changed the resolution.
     fn judge(&mut self, now: Instant, shown: u64, dropped: u64) -> bool {
@@ -379,6 +393,26 @@ mod tests {
         // Chosen anew, it starts from the whole picture in any case.
         c.choose();
         assert_eq!(c.automatic, 0);
+    }
+
+    /// Half a second without a picture each second, for want of the graphics processor's programs:
+    /// counted, but no reason for a smaller picture.
+    #[test]
+    fn automatic_does_not_mind_what_is_being_prepared() {
+        for (prepared, automatic) in [(true, 0), (false, 2)] {
+            let t = Instant::now();
+            let mut c = Count::default();
+            c.play(t, 1);
+            for f in (0..250).filter(|f| f % 25 < 13) {
+                let now = t + Duration::from_millis(f * 40);
+                if prepared && f % 25 == 0 {
+                    (f.saturating_sub(12)..f).for_each(|f| c.unmade(now, 1, f as i64));
+                }
+                c.picture(now, 1, 1.0, f as i64, false, true);
+            }
+            assert_eq!(c.automatic, automatic);
+            assert!(c.dropped > 100, "{}", c.dropped);
+        }
     }
 
     /// On a machine that never manages the whole picture, though a half leaves it room, each try

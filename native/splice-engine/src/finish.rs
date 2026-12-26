@@ -95,6 +95,15 @@ impl LayerPlan {
         self.finish.is_some() || self.secondaries.iter().any(|s| s.on && s.drawn.hides())
     }
 
+    /// Whether this adjustment is drawn in a window in frame coordinates (its corrections' windows
+    /// are in them too).
+    pub(crate) fn adjusts_in_a_window(&self, colour: Option<&splice_render::LayerColour>) -> bool {
+        self.crop.is_some()
+            || self.fx.as_ref().is_some_and(|f| !f.masks.is_empty())
+            || self.is_finished()
+            || colour.is_some_and(|c| c.secondaries.is_some())
+    }
+
     /// The layer a bypassed grade's hidden parts are selected on.
     pub(crate) fn selecting(&self) -> Option<LayerPlan> {
         if !self.secondaries.iter().any(|s| s.bypassed) {
