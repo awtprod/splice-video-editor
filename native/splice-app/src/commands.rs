@@ -217,6 +217,9 @@ pub enum Command {
     PickSecondary(ClipId, u8, crate::secondary_monitor::Pick, [f32; 2]),
     /// A clip's effects and keyframes (one edit: the effect controls, a dragged mask handle).
     SetFx(ClipId, Box<crate::effects::ClipFx>),
+    /// A clip's noise reduction on (its noise is measured) or off.
+    SwitchDenoise(ClipId, bool),
+    MeasureNoise(ClipId),
     /// The eyedropper's click, at fractions of the frame: the clip's key colour.
     PickKey {
         clip: ClipId,
@@ -783,6 +786,8 @@ impl SpliceApp {
                     })
                 })?;
             }
+            Command::SwitchDenoise(id, on) => self.switch_denoise(&id, on)?,
+            Command::MeasureNoise(id) => self.measure_noise(&id)?,
             Command::PickKey { clip, at } => self.pick_key(&clip, at)?,
             Command::Raw(ids, change) => self.raw_edit(&ids, &change)?,
             Command::PickNeutral(id, at) => self.pick_neutral(&id, at)?,

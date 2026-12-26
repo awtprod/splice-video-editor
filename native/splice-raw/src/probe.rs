@@ -44,6 +44,11 @@ fn name_of(path: &Path) -> String {
 
 /// Probes a RAW file (`format`: detected by the caller for `.mxf`).
 pub fn probe(path: &Path, format: Option<RawFormat>) -> Result<Probe> {
+    probe_until(path, format, &AtomicBool::new(false))
+}
+
+/// [`probe`], given up when `cancel` is set (the project it is for was closed).
+pub fn probe_until(path: &Path, format: Option<RawFormat>, cancel: &AtomicBool) -> Result<Probe> {
     let format = format
         .or_else(|| vendor::detect(path))
         .ok_or_else(|| Error::Unsupported(format!("{} is not a camera RAW file", name_of(path))))?;
@@ -66,7 +71,7 @@ pub fn probe(path: &Path, format: Option<RawFormat>) -> Result<Probe> {
             let bridge = decoder_state(&mut p, f, &name_of(path));
             p.still = f == RawFormat::StillRaw;
             if let Some(b) = bridge {
-                ask_bridge(&mut p, b, path);
+                ask_bridge(&mut p, b, path, cancel);
             }
             Ok(p)
         }
@@ -75,8 +80,8 @@ pub fn probe(path: &Path, format: Option<RawFormat>) -> Result<Probe> {
 
 /// What the vendor's library reads from a clip: its size, rate, length, timecode and camera, and the
 /// values it was filmed (or, with a `.sidecar`, last graded) with.
-fn ask_bridge(p: &mut Probe, b: Bridge, path: &Path) {
-    match bridge::pool().info(&bridge::Clip::of(b, path), &AtomicBool::new(false)) {
+fn ask_bridge(p: &mut Probe, b: Bridge, path: &Path, cancel: &AtomicBool) {
+    match bridge::pool().info(&bridge::Clip::of(b, path), cancel) {
         Ok((c, library)) => {
             let (num, den) = bridge::fraction(c.rate);
             p.width = Some(c.width);

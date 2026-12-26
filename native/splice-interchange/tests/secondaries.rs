@@ -100,5 +100,9 @@ fn blur_sharpening_and_grain_are_named_as_not_carried() {
         let new: Vec<&String> = made.iter().filter(|l| !plain.contains(l)).collect();
         assert!(new.len() == 1 && new[0].ends_with("its blur and grain are not carried."), "{format}: {new:?}");
         assert_eq!(lines(json!({"finish": {"blur": {"amount": 0}}}), format), plain);
+        let made = lines(json!({"denoise": {"luma": 80}}), format);
+        let new: Vec<&String> = made.iter().filter(|l| !plain.contains(l)).collect();
+        assert!(new.len() == 1 && new[0].ends_with("its noise reduction is not carried."), "{format}: {new:?}");
+        assert_eq!(lines(json!({"denoise": {"enabled": false}}), format), plain);
     }
 }

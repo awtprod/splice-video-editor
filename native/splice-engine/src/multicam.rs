@@ -91,7 +91,7 @@ impl Engine {
         if !self.in_session {
             self.begin_frame();
         }
-        self.compositor_mut().start_over();
+        self.start_over();
         let seq = plan::sequence(project, sequence)?;
         let media = seq
             .media_by_id(&position.media)
@@ -158,6 +158,7 @@ impl Engine {
                         // stabilisation of the multicam clip).
                         fx: None,
                         finish: None,
+                        denoise: None,
                     };
                     let before = frame_report.sources.len();
                     let p = self.picture_for(gpu, seq, &frame_plan, &layer, &mut frame_report)?;

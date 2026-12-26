@@ -17,6 +17,7 @@
 
 pub mod camera_raw;
 pub mod clips;
+pub mod denoise;
 pub mod edit;
 pub mod editorial;
 pub mod error;

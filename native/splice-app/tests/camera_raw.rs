@@ -649,6 +649,7 @@ fn looking_at_the_other_panels_numbers_edits_nothing() {
                     "qualifier": {"luma": {"low": 10.123_45, "high": 50.987_65}}}]},
             "audioFx": {"boost": 1.234_567,
                 "eq": {"bands": [{"type": "peak", "freq": 1000.123, "q": 1.234_567, "gain": 3.456_789}]}},
+            "denoise": {"luma": 66.666_666, "color": 223.456_7},
             "effects": {"key": {"color": "#00ff00", "similarity": 20.5, "choke": 1.25},
                 "crop": {"left": 10.123_456}}})
         .as_object()
@@ -670,7 +671,7 @@ fn looking_at_the_other_panels_numbers_edits_nothing() {
             h.state_mut().run(Command::OpenSoundFx(Some(FxTarget::Clip("c".into())))).unwrap();
         }
         if tab == Tab::Effects {
-            ["Chroma key  ·  on", "Crop  ·  on"].iter().for_each(|g| click(&mut h, g));
+            ["Noise reduction  ·  on", "Chroma key  ·  on", "Crop  ·  on"].iter().for_each(|g| click(&mut h, g));
         }
         let names = into_every_number(&mut h, &format!("{tab:?}"));
         assert!(names.len() >= least, "{tab:?}: {names:#?}");

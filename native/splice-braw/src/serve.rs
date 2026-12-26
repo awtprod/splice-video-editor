@@ -32,7 +32,8 @@ fn write_all(out: std::fs::File, answers: Receiver<Out>) -> ! {
     }
 }
 
-pub fn serve(path: &Path) -> ExitCode {
+/// `silent`: this library is known not to answer [`Library::load`]'s question.
+pub fn serve(path: &Path, silent: bool) -> ExitCode {
     let out = match library::take_output() {
         Ok(o) => o,
         Err(e) => {
@@ -57,7 +58,7 @@ pub fn serve(path: &Path) -> ExitCode {
             });
         }
     });
-    let library = match Library::load(path, done) {
+    let library = match Library::load(path, done, silent) {
         Ok(l) => l,
         Err(why) => {
             let _ = answer.send((Answer::Error { id: 0, why }, Vec::new()));

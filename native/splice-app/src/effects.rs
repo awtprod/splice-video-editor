@@ -154,23 +154,31 @@ const FEATHER_GAP: f64 = 0.02;
 
 /// What an effect edit replaces on a clip: its effects and its keyframes (removing a mask
 /// renumbers the later masks' keyframes, so both change together).
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct ClipFx {
     pub effects: Option<Effects>,
     /// Blur, sharpening and grain ([`crate::finish_ui`]).
     pub finish: Option<splice_model::finish::Finish>,
+    /// Noise reduction ([`crate::denoise_ui`]).
+    pub denoise: Option<splice_model::denoise::Denoise>,
     pub keyframes: Option<Keyframes>,
 }
 
 impl ClipFx {
     pub fn of(c: &Clip) -> ClipFx {
-        ClipFx { effects: c.effects.clone(), finish: c.finish.clone(), keyframes: c.keyframes.clone() }
+        ClipFx {
+            effects: c.effects.clone(),
+            finish: c.finish.clone(),
+            denoise: c.denoise.clone(),
+            keyframes: c.keyframes.clone(),
+        }
     }
 
     /// Puts these effects and keyframes on `c` (empty effects are no effects).
     pub fn apply(&self, c: &mut Clip) {
         c.effects = self.effects.clone().filter(|e| *e != Effects::default());
         c.finish = self.finish.clone().filter(|f| *f != Default::default());
+        c.denoise = self.denoise.clone();
         c.keyframes = self.keyframes.clone().filter(|k| !k.is_empty());
     }
 
@@ -212,6 +220,8 @@ pub(crate) struct Drag {
     mask: usize,
     handle: Handle,
     start: ClipFx,
+    /// The project's effects of the clip that `start` was last brought up to.
+    now: ClipFx,
     /// Where it was taken, from the mask's centre (it is moved by any part of it).
     from: (f64, f64),
 }
@@ -225,9 +235,15 @@ pub struct EffectsPanel {
     pub picking: bool,
     /// The selected clip's alpha matte on the monitor.
     pub matte: bool,
+    /// The noise reduction's group.
+    pub denoise: crate::denoise_ui::DenoisePanel,
     /// A control or handle being dragged: the clip's effects as they are so far (on the monitor,
     /// not an edit yet).
     pub preview: Option<(ClipId, ClipFx)>,
+    /// The clip's own effects that `preview` was made from.
+    preview_from: ClipFx,
+    /// What the hand held was taken away: it lets go.
+    taken: bool,
     cache: Option<(ValidProject, ClipId, ClipFx, ValidProject)>,
     pub(crate) drag: Option<Drag>,
     /// The stabilisation analyses and their worker (made on first use).
@@ -237,9 +253,9 @@ pub struct EffectsPanel {
     /// The colour the eyedropper took last (`#rrggbb`).
     pub picked: Option<String>,
     /// The panel's right edge (rows are laid out to it).
-    panel_right: f32,
+    pub(crate) panel_right: f32,
     /// The interface (to watch running analyses).
-    repaint_ctx: Option<egui::Context>,
+    pub(crate) repaint_ctx: Option<egui::Context>,
     /// The keyframe easing group's property and segment (key i to key i + 1).
     pub easing_key: Option<String>,
     pub easing_index: usize,
@@ -642,6 +658,7 @@ pub fn remove_mask(fx: &mut ClipFx, n: usize) {
 pub fn reset_effects(fx: &mut ClipFx) {
     fx.effects = None;
     fx.finish = None;
+    fx.denoise = None;
     if let Some(k) = fx.keyframes.as_mut() {
         let own = ["crop.", "mask.", splice_model::finish::PREFIX];
         k.retain(|name, _| !own.iter().any(|p| name.starts_with(p)));
@@ -751,7 +768,7 @@ impl SpliceApp {
     }
 
     /// The selected clip's media file (the original's path).
-    fn clip_path(&self, c: &Clip) -> Option<PathBuf> {
+    pub(crate) fn clip_path(&self, c: &Clip) -> Option<PathBuf> {
         let m = self.doc.project().media_of(c)?;
         self.resolve_media(m)?.original().map(std::path::Path::to_path_buf)
     }
@@ -812,12 +829,44 @@ impl SpliceApp {
         }
     }
 
+    /// Brings the drag in progress up to the clip as it is now, when something came in from
+    /// elsewhere (once: it may be long). A drag of what was taken away is over.
+    pub(crate) fn hold_effects(&mut self) {
+        let Some((id, fx)) = &self.effects.preview else { return };
+        let Some(now) = self.doc.project().clip(id).map(|c| ClipFx::of(c)) else {
+            self.effects.taken = true;
+            self.effects.preview = None;
+            return;
+        };
+        if now == self.effects.preview_from {
+            return;
+        }
+        let both = crate::held::changed_on(&self.effects.preview_from, fx, &now);
+        self.effects.taken = both == now;
+        self.effects.preview = (both != now).then(|| (id.clone(), both));
+        self.effects.preview_from = now;
+    }
+
+    /// After the panels: ends a drag of what is no more, and one whose control went away under it.
+    pub(crate) fn release_effects(&mut self, ctx: &egui::Context) {
+        if std::mem::take(&mut self.effects.taken) {
+            ctx.stop_dragging();
+            (self.effects.preview, self.effects.drag) = (None, None);
+        } else if self.effects.preview.is_some() && !ctx.input(|i| i.pointer.any_down()) {
+            (self.effects.preview, self.effects.drag) = (None, None);
+        }
+    }
+
     /// Shows `fx` on the monitor while a control is dragged, or makes it one edit when `done`.
     pub(crate) fn fx_change(&mut self, id: &ClipId, fx: ClipFx, done: bool) {
+        if self.effects.taken {
+            return;
+        }
         if done {
             self.effects.preview = None;
             self.pending.push(Command::SetFx(id.clone(), Box::new(fx)));
         } else {
+            self.effects.preview_from = self.doc.project().clip(id).map(|c| ClipFx::of(c)).unwrap_or_default();
             self.effects.preview = Some((id.clone(), fx));
         }
     }
@@ -879,6 +928,9 @@ impl SpliceApp {
                     self.key_ui(ui, &clip, &fx);
                 }
                 self.blend_ui(ui, &clip, &fx);
+            }
+            if !adjustment && !title {
+                self.denoise_ui(ui, &clip, &fx);
             }
             self.finish_ui(ui, &clip, &fx);
             if !adjustment && !title {
@@ -1540,7 +1592,8 @@ impl SpliceApp {
             let handle = best.map(|(h, _)| h).or_else(|| within(p).then_some(Handle::Move));
             if let Some(handle) = handle {
                 let from = (u - m.x / 100.0, v - m.y / 100.0);
-                *drag = Some(Drag { clip: clip0.id.clone(), mask: n, handle, start: ClipFx::of(clip0), from });
+                let start = ClipFx::of(clip0);
+                *drag = Some(Drag { clip: clip0.id.clone(), mask: n, handle, now: start.clone(), start, from });
             }
         }
         let hover = resp
@@ -1549,7 +1602,7 @@ impl SpliceApp {
         if hover || drag.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         }
-        if let Some(d) = &*drag
+        if let Some(d) = &mut *drag
             && d.clip == clip0.id
             && d.mask == n
             && let Some(p) = resp.interact_pointer_pos().or_else(|| ui.ctx().pointer_latest_pos())
@@ -1558,7 +1611,7 @@ impl SpliceApp {
             if d.handle == Handle::Move {
                 (u, v) = (u - d.from.0, v - d.from.1);
             }
-            let fx = drag_mask(
+            let mut fx = drag_mask(
                 &d.start.on(clip0),
                 n,
                 d.handle,
@@ -1568,6 +1621,13 @@ impl SpliceApp {
                 local,
                 self.doc.project().frame_rate.frame(),
             );
+            // (Something came in: what it was dragged from gets it too, so it is looked at once.)
+            let now = ClipFx::of(clip0);
+            if now != d.now {
+                let both = crate::held::changed_on(&d.now, &fx, &now);
+                d.start = crate::held::changed_on(&fx, &d.start, &both);
+                (d.now, fx) = (now, both);
+            }
             let done = resp.drag_stopped();
             if done {
                 *drag = None;

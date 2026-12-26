@@ -343,6 +343,7 @@ fn the_eyedropper_sees_what_the_ranges_are_compared_with() {
         }))
         .unwrap(),
         finish: None,
+        denoise: None,
         keyframes: None,
     };
     h.state_mut().run(Command::SetFx(clip.clone(), Box::new(fx))).unwrap();
@@ -422,6 +423,7 @@ fn the_eyedropper_sees_through_a_blur_and_a_mosaic() {
         effects: None,
         finish: serde_json::from_value(serde_json::json!({"blur": {"amount": 25.0}, "grain": {"amount": 100.0}}))
             .unwrap(),
+        denoise: None,
         keyframes: None,
     };
     h.state_mut().run(Command::SetFx(clip.clone(), Box::new(fx))).unwrap();

@@ -690,6 +690,7 @@ pub fn export(
         Some(c) if c.load(Ordering::Acquire) => EngineError::Cancelled,
         _ => e,
     })?;
+    report.notices.extend(crate::denoise::said(seq, first, stop));
     report.timecode = timecode;
     report.encode = encode;
     report.frames = report.encode.frames;

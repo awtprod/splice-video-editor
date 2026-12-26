@@ -11,7 +11,7 @@ use splice_braw_standin::api::Seen;
 use splice_braw_standin::{ClipFile, Fault, Release};
 use splice_raw::RawSettings;
 use splice_raw::bridge::wire::{Look, MAX_SIDE};
-use splice_raw::bridge::{Bridge, HELD_BYTES, Limits, Pool, find_in, hello, pool};
+use splice_raw::bridge::{Bridge, HELD_BYTES, Limits, Picture, Pool, find_in, hello, pool};
 use splice_raw::settings::{RawFormat, RawSettingsInput};
 use support::{Folder, alive, bands, camera, never, number, shot, soon};
 
@@ -438,6 +438,188 @@ fn a_clip_that_does_not_open_says_so() {
     assert!(pool.info(&clip, &never()).unwrap_err().to_string().contains("cannot open this clip"));
 }
 
+/// Every picture is developed once, however many clips play and however large they are: no more is
+/// asked for than is kept.
+#[test]
+fn a_picture_is_developed_once() {
+    let f = Folder::new("once");
+    let bridge = f.bridge(Release::Six);
+    for (width, height, scale, clips, frames) in [
+        (1920, 1080, 1, 1, 48),
+        (3840, 2160, 1, 1, 24),
+        (6144, 3456, 1, 1, 8),
+        (6144, 3456, 2, 1, 24),
+        (3840, 2160, 1, 3, 24),
+        (6144, 3456, 2, 4, 24),
+        (6144, 3456, 2, 9, 12),
+        (3840, 2160, 2, 9, 24),
+    ] {
+        let c = ClipFile { width, height, frames, slow_ms: 2, shuffle: true, ..ClipFile::default() };
+        let clips: Vec<_> = (0..clips).map(|i| f.clip(&bridge, &format!("{width} {scale} {i}.braw"), &c)).collect();
+        let pool = Pool::new(Limits::default());
+        for n in 0..frames {
+            let ahead: Vec<u64> = (n + 1..frames).take(8).collect();
+            for c in &clips {
+                assert_eq!(number(&pool.frame(c, &shot(n, scale), &ahead, false, &never()).unwrap()), Some(n));
+            }
+            // (Shown slowly: what was asked for has come. What the first clip has for itself until the
+            // others play is let go.)
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let shown = frames * clips.len() as u64;
+        let each = pool.asked() as f64 / shown as f64;
+        println!("{} x {width} at 1/{scale}: {each:.2} developed for each shown", clips.len());
+        assert!(each <= 1.15, "{} x {width} at 1/{scale}: {each:.2} developed for each shown", clips.len());
+    }
+}
+
+/// The share of a clip that stopped goes back to those that play, and what was asked for and shown
+/// is held no longer than anything else.
+#[test]
+fn a_clip_has_the_memory_of_those_at_rest() {
+    let f = Folder::new("share");
+    let bridge = f.bridge(Release::Six);
+    let pool = Pool::new(Limits::default());
+    // 42 MB a picture.
+    let c = ClipFile { width: 3072, height: 1728, frames: 60, ..ClipFile::default() };
+    let clips: Vec<_> = (0..9).map(|i| f.clip(&bridge, &format!("{i}.braw"), &c)).collect();
+    let next = |n: u64| (n + 1..n + 12).collect::<Vec<u64>>();
+    let ask = |c: &_, n: u64| {
+        assert_eq!(number(&pool.frame(c, &shot(n, 1), &next(n), false, &never()).unwrap()), Some(n));
+    };
+    let one = 3072 * 1728 * 8;
+    let fits = HELD_BYTES / one;
+    let rests = || std::thread::sleep(Duration::from_millis(500));
+    // Alone: as many as fit, counted before they have come.
+    ask(&clips[0], 0);
+    soon("one has room for many", || pool.held() >= fits * one);
+    rests();
+    assert_eq!((pool.held(), pool.asked()), (fits * one, 1 + fits));
+    // All that was shown is wanted again afterwards.
+    for n in 1..12 {
+        ask(&clips[0], n);
+    }
+    ask(&clips[0], 0);
+    rests();
+    assert_eq!(pool.held(), fits * one);
+    // Beside eight others each has a ninth, though these pictures were all shown before.
+    for n in 1..4 {
+        clips.iter().for_each(|c| ask(c, n));
+    }
+    soon("each has its next one", || pool.held() >= 9 * one);
+    rests();
+    assert_eq!(pool.held(), 9 * one, "and no more");
+    // They stop, and one goes on.
+    soon("the pictures are let go", || pool.held() == 0);
+    ask(&clips[0], 20);
+    soon("it has room for many again", || pool.held() >= fits * one);
+}
+
+/// The memory kept for the next pictures goes too, when nobody plays.
+#[test]
+fn nothing_is_kept_when_nobody_plays() {
+    support::inside("nothing_is_kept_when_nobody_plays", Release::Six, |d| {
+        let f = Folder(d.join("clips"));
+        std::fs::create_dir_all(&f.0).unwrap();
+        let clip =
+            f.clip(&f.bridge(Release::Six), "a.braw", &ClipFile { width: 3840, height: 2160, ..ClipFile::default() });
+        for n in 0..3 {
+            Picture::done(pool().frame(&clip, &shot(n, 1), &[], false, &never()).unwrap().rgba);
+        }
+        assert!(Picture::spare() > 50 << 20);
+        soon("it is given back", || Picture::spare() == 0);
+        assert_eq!(pool().running().len(), 1, "the clip stays open");
+    });
+}
+
+/// Closed while clips are being opened, by an import, by a monitor, ahead of the playhead: their
+/// processes go at once, and none is started again.
+#[test]
+fn clips_being_opened_go_too() {
+    support::inside("clips_being_opened_go_too", Release::Six, |d| {
+        let f = Folder(d.join("clips"));
+        std::fs::create_dir_all(&f.0).unwrap();
+        let bridge = f.bridge(Release::Six);
+        let clips: Vec<_> = (0..6)
+            .map(|i| f.clip(&bridge, &format!("{i}.braw"), &ClipFile { open: "hang", ..ClipFile::default() }))
+            .collect();
+        let pool = Pool::new(Limits::default());
+        let of_this_project = pool.until_ended();
+        std::thread::scope(|s| {
+            let mut waits = Vec::new();
+            for (i, c) in clips.iter().enumerate() {
+                let pool = &pool;
+                waits.push(s.spawn(move || match i % 2 {
+                    0 => pool.info(c, &never()).map(|_| ()),
+                    _ => pool.frame(c, &shot(1, 1), &[2, 3], false, &never()).map(|_| ()),
+                }));
+            }
+            soon("all are being opened", || pool.running().len() == 6);
+            let pids: Vec<u32> = pool.running().iter().map(|r| r.0).collect();
+            let t = Instant::now();
+            pool.end_all();
+            for w in waits {
+                assert_eq!(w.join().unwrap(), Err(splice_raw::Error::Cancelled));
+            }
+            assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+            soon("the processes are gone", || pids.iter().all(|p| !alive(*p)));
+        });
+        // What was about to be opened for the project that is closed is not opened now.
+        pool.prefetch(&clips[0], &shot(0, 1), &[], &of_this_project);
+        assert_eq!(pool.info(&clips[1], &of_this_project).unwrap_err(), splice_raw::Error::Cancelled);
+        assert_eq!((pool.running(), pool.started()), (vec![], 6));
+        // For the next one it is.
+        let good = f.clip(&bridge, "good.braw", &ClipFile::default());
+        assert!(pool.info(&good, &pool.until_ended()).is_ok());
+        // Closed at any moment while the process is being started: none is left (looked for from
+        // outside), and nobody waits.
+        for round in 0..25u64 {
+            std::thread::scope(|s| {
+                let waits = [0, 1, 2].map(|i| {
+                    let (c, pool) = (&clips[i], &pool);
+                    s.spawn(move || pool.info(c, &never()).map(|_| ()))
+                });
+                std::thread::sleep(Duration::from_micros(400 * round));
+                pool.end_all();
+                // (One that had not begun yet begins after it, for the next project.)
+                std::thread::sleep(Duration::from_millis(20));
+                pool.end_all();
+                for w in waits {
+                    assert_eq!(w.join().unwrap(), Err(splice_raw::Error::Cancelled));
+                }
+            });
+        }
+        #[cfg(target_os = "linux")]
+        soon("no process is left", || support::bridges(&f.0).is_empty());
+        assert!(pool.running().is_empty());
+    });
+}
+
+/// A newer library that says nothing to the bridge's question is waited for once, not with every
+/// clip; one that answers late, and in the wrong place, gives no picture after that.
+#[test]
+fn a_newer_librarys_silence_costs_a_second_once() {
+    let f = Folder::new("silent");
+    let bridge = f.bridge(Release::Mute);
+    let pool = Pool::new(Limits::default());
+    let open = |n: u32| {
+        let c = f.clip(&bridge, &format!("{n}.braw"), &ClipFile::default());
+        let t = Instant::now();
+        pool.info(&c, &never()).unwrap();
+        t.elapsed()
+    };
+    assert!(open(0) > Duration::from_secs(1));
+    let next = (1..6).map(open).min().unwrap();
+    assert!(next < Duration::from_millis(900), "{next:?}");
+    // (The same for one that answers: nothing is said of it.)
+    let late = f.bridge(Release::MovedLate);
+    let c = f.clip(&late, "late.braw", &ClipFile::default());
+    pool.info(&c, &never()).unwrap();
+    std::thread::sleep(Duration::from_millis(1200));
+    let e = pool.frame(&c, &shot(3, 1), &[], false, &never()).unwrap_err().to_string();
+    assert!(e.contains("is of a version Splice does not know"), "{e}");
+}
+
 #[test]
 fn processes_are_few_and_end_when_nobody_needs_them() {
     let f = Folder::new("pool");
@@ -488,7 +670,10 @@ fn processes_are_few_and_end_when_nobody_needs_them() {
     // Nobody asks for anything: they end by themselves.
     pool.set_limits(Limits { idle: Duration::from_millis(100), ..Limits::default() });
     soon("the idle ones end", || pool.running().is_empty());
-    soon("and are gone", || seen.iter().all(|p| !alive(*p)));
+    soon("and are gone", || {
+        seen.retain(|p| alive(*p));
+        seen.is_empty()
+    });
     // And one is started again when it is needed.
     assert_eq!(number(&pool.frame(&clips[0], &shot(1, 4), &[], false, &never()).unwrap()), Some(1));
 }
@@ -637,6 +822,13 @@ fn what_the_user_chose_wins() {
         assert!(!r.available && r.path.is_none(), "the variable's is not taken in its place: {r:?}");
         let g = r.guidance.unwrap();
         assert!(g.contains("before version 3.0") && g.contains("blackmagicdesign.com"), "{g}");
+        // One that is no library: the system's words for it end before the advice begins.
+        let not = d.join("not").join(splice_braw_standin::file_name());
+        std::fs::create_dir_all(not.parent().unwrap()).unwrap();
+        std::fs::write(&not, b"not a library").unwrap();
+        save_decoder_path("braw", not.to_str().unwrap()).unwrap();
+        let g = resolve("braw").guidance.unwrap();
+        assert!(g.contains("cannot be loaded") && g.contains(". Install Blackmagic RAW") && !g.contains(".."), "{g}");
         // One that is too new: installing it again would change nothing.
         let new = splice_braw_standin::install(&d.join("new"), Release::Unknown);
         save_decoder_path("braw", new.to_str().unwrap()).unwrap();
@@ -686,6 +878,21 @@ fn the_newest_library_found_is_used() {
     });
 }
 
+/// One whose loading never ends holds up one that works for a moment, once; alone it is waited for.
+#[test]
+fn a_library_that_hangs_does_not_hold_up_one_that_works() {
+    support::inside("a_library_that_hangs_does_not_hold_up_one_that_works", Release::Hanging, |d| {
+        let hangs = std::path::PathBuf::from(std::env::var_os("SPLICE_BRAW_SDK").unwrap());
+        let six = splice_braw_standin::install(&d.join("six"), Release::Six);
+        for (places, most) in [([&hangs, &six], 10), ([&six, &hangs], 1), ([&hangs, &six], 1)] {
+            let t = Instant::now();
+            let f = find_in(places.into_iter().cloned().collect());
+            assert_eq!((f.library.as_ref(), f.why), (Some(&six), None));
+            assert!(t.elapsed() < Duration::from_secs(most), "{:?}", t.elapsed());
+        }
+    });
+}
+
 /// A library lying where Splice, the clip or the program is started is never loaded.
 #[test]
 fn a_library_beside_the_clip_or_in_the_current_folder_is_not_loaded() {
@@ -724,7 +931,7 @@ fn a_hanging_bridge_goes_with_its_watcher() {
     let f = Folder::new("watcher");
     let clip = f.clip(&f.bridge(Release::Six), "a.braw", &ClipFile { open: "hang", ..ClipFile::default() });
     let pool = Pool::new(Limits::default());
-    pool.prefetch(&clip, &shot(0, 4), &[]);
+    pool.prefetch(&clip, &shot(0, 4), &[], &never());
     soon("the library hangs", || support::bridges(&f.0).len() == 1 && pool.running().len() == 1);
     std::thread::sleep(Duration::from_millis(200));
     kill(pool.running()[0].0);

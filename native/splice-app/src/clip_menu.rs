@@ -385,7 +385,11 @@ impl SpliceApp {
                         (&mut what.title, "Title style (typeface, colours, outline, shadow, box)", title),
                         (&mut what.motion, "Motion (position, scale, rotation)", picture),
                         (&mut what.opacity, "Opacity", picture),
-                        (&mut what.effects, "Crop, masks, chroma key, blend mode, blur, sharpening and grain", picture),
+                        (
+                            &mut what.effects,
+                            "Crop, masks, chroma key, blend mode, blur, sharpening, grain, noise reduction",
+                            picture,
+                        ),
                         (&mut what.colour, "Colour", picture),
                         (&mut what.raw, "Camera RAW settings (ISO, exposure, white balance, colour space)", raw),
                         (&mut what.speed, "Speed (changes the clips' lengths)", true),

@@ -149,6 +149,13 @@ impl SourceMonitor {
         self.redraw = true;
     }
 
+    /// Draws the engine's picture again: what it is made from may have changed.
+    pub fn redraw_engine(&mut self) {
+        if let Some(e) = &mut self.engine {
+            e.renderer.redraw();
+        }
+    }
+
     /// How the item is read now (the same picture is drawn again when that changed).
     pub fn set_reading(&mut self, reading: Reading) {
         if reading != self.reading {
@@ -415,6 +422,7 @@ impl SourceMonitor {
                             self.status.clear();
                         }
                         (self.redraw, self.late) = (false, None);
+                        self.again = Default::default();
                     }
                     Ok(false) => drop(self.late.get_or_insert_with(Instant::now)),
                     Err(e) => {
@@ -460,7 +468,8 @@ impl SourceMonitor {
         let drawn = e.renderer.render(ctx, &req, &mut self.view);
         match &drawn {
             Drawn::Unavailable(w) => self.status = w.clone(),
-            Drawn::Picture => {
+            // (Black: its length is not known yet, or it ends before this.)
+            Drawn::Picture | Drawn::Black => {
                 let notices = e.renderer.notices();
                 e.no_picture = crate::notices::no_picture(notices).map(str::to_owned);
                 self.status =

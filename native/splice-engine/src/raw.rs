@@ -387,8 +387,10 @@ impl RawState {
         let stale = match self.sources.get(path) {
             None => true,
             Some(s) => {
-                dir.is_none()
-                    || s.dir_stamp != dir
+                // (A clip that could not be opened is tried again at its time: files being copied into
+                // its folder change that all the time.)
+                let folder = dir.is_none() || s.dir_stamp != dir;
+                folder && !matches!(s.kind, Kind::Unreadable(_))
                     || s.again.is_some_and(|t| Instant::now() > t)
                     || s.saved != vendor::times_saved()
             }
@@ -410,7 +412,7 @@ impl RawState {
         if src.watch.is_empty() {
             return Ok(false);
         }
-        if let Kind::Bridge(_) = src.kind {
+        if let Kind::Bridge(_) | Kind::Unreadable(_) = src.kind {
             // The clip, and its settings file (which may not be there).
             let now: Vec<Stamp> = src.watch.iter().map(|f| stamp(f)).collect();
             if now == src.watch_stamps && now[0].is_some() {
@@ -599,7 +601,9 @@ impl RawState {
         let gone = self.dropped.get(&src.identity);
         ahead.retain(|&k| !have(k) && !gone.is_some_and(|g| g.contains(&k)));
         if let Some((&index, rest)) = ahead.split_first() {
-            bridge::pool().prefetch(clip, &bridge::Shot { index, scale, look: Look::from(settings) }, rest);
+            let shot = bridge::Shot { index, scale, look: Look::from(settings) };
+            let cancel = self.cancel.clone().unwrap_or_default();
+            bridge::pool().prefetch(clip, &shot, rest, &cancel);
         }
     }
 
@@ -609,10 +613,10 @@ impl RawState {
             return false;
         }
         if self.warmed.insert(path.to_path_buf()) {
-            let path = path.to_path_buf();
+            let (path, over) = (path.to_path_buf(), bridge::pool().until_ended());
             let _ = std::thread::Builder::new().name("splice-raw-open".into()).spawn(move || {
                 if let Some(b) = vendor::resolve("braw").bridge() {
-                    let _ = bridge::pool().info(&bridge::Clip::of(b, &path), &AtomicBool::new(false));
+                    let _ = bridge::pool().info(&bridge::Clip::of(b, &path), &over);
                 }
             });
         }
@@ -668,7 +672,7 @@ impl RawState {
         };
         // Each decode gets its own new folder under this one (`vendor::staging_dir`).
         let staging = std::env::temp_dir().join("splice-raw");
-        let cancel = self.cancel.clone().or_else(|| self.outdated.clone()).unwrap_or_default();
+        let cancel: Vec<_> = [&self.cancel, &self.outdated].into_iter().flatten().cloned().collect();
         let still = src.still;
         let total = src.frames;
         let limits = vendor::Limits::default();

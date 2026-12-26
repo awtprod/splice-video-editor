@@ -517,6 +517,7 @@ fn callback_places() -> (usize, usize) {
     match release().0 {
         Release::Five | Release::FiveUnnamed | Release::Two => (5, 10),
         Release::Moved => (7, 12),
+        Release::MovedLate => (6, 12),
         _ => (6, 11),
     }
 }
@@ -944,6 +945,9 @@ unsafe extern "system" fn codec_prepare(p: P, pipeline: u32, context: P, queue: 
     if release().0 != Release::Mute {
         let user = user as usize;
         std::thread::spawn(move || {
+            if release().0 == Release::MovedLate {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+            }
             // SAFETY: this place takes the caller's pointer and a result.
             unsafe { call(callback_places().1, user as P, OK, std::ptr::null_mut()) }
         });
@@ -1035,6 +1039,9 @@ fn loads_its_part() -> bool {
 pub extern "C" fn CreateBlackmagicRawFactoryInstance() -> *mut c_void {
     if release().0 == Release::Broken {
         die("told to go down when loaded");
+    }
+    while release().0 == Release::Hanging {
+        std::thread::sleep(std::time::Duration::from_secs(60));
     }
     if !loads_its_part() {
         return std::ptr::null_mut();

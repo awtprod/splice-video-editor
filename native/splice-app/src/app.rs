@@ -215,6 +215,8 @@ pub(crate) struct AuxKey {
     matte: Option<ClipId>,
     /// The secondary correction whose selection it shows.
     selection: Option<(ClipId, u8)>,
+    /// The clip whose noise it shows.
+    noise: Option<ClipId>,
 }
 
 impl PartialEq for AuxKey {
@@ -231,6 +233,7 @@ impl PartialEq for AuxKey {
             && same(&self.sample.as_ref().map(|s| s.1.clone()), &o.sample.as_ref().map(|s| s.1.clone()))
             && self.matte == o.matte
             && self.selection == o.selection
+            && self.noise == o.noise
     }
 }
 
@@ -386,6 +389,7 @@ pub struct SpliceApp {
     pub proxies: crate::proxies::Queue,
     pub drops: crate::drops::Drops,
     /// Where each media item's file is, found off the interface thread (the bins read it).
+    pub raw_again: crate::raw_again::RawAgain,
     pub media_files: crate::media_files::MediaFiles,
     pub scopes: crate::scopes::ScopesView,
     /// Trim mode, when on.
@@ -559,6 +563,7 @@ impl SpliceApp {
             sound_fx: Default::default(),
             proxies,
             drops: Default::default(),
+            raw_again: Default::default(),
             media_files: crate::media_files::MediaFiles::with(view),
             scopes: Default::default(),
             trim: None,
@@ -738,6 +743,8 @@ impl SpliceApp {
         self.secondaries.let_go();
         self.raw.let_go();
         self.tracking.forget();
+        self.effects.preview = None;
+        self.effects.denoise.forget();
         self.generation += 1;
         // What was going on in the old project goes on no more.
         self.status = self.status.take().filter(|s| s.error);
@@ -767,6 +774,7 @@ impl SpliceApp {
         self.captions = Default::default();
         self.markers.edit_on(None);
         self.probed.clear();
+        self.raw_again = Default::default();
         self.thumbs.clear();
         self.program.rendered = None;
         let media: Vec<(MediaId, PathBuf)> = self
@@ -790,6 +798,7 @@ impl SpliceApp {
         self.program.rendered = None;
         // Stabilisation answers and the bins' files are worked out again.
         self.refresh_analyses();
+        self.effects.denoise.file_changed(path);
         self.media_files.refresh();
     }
 
@@ -816,6 +825,10 @@ impl SpliceApp {
         let made = resolved.as_ref().is_some_and(|f| !f.proxy && self.prefs.use_proxies && f.made.is_some());
         let file = resolved.map(|f| f.seen(self.prefs.use_proxies).to_path_buf());
         let info = self.probed.get(&item.id).or_else(|| self.probed.get(id));
+        // (One without a picture is read again when it is asked for: that may have been put right.)
+        if let Some(i) = info.filter(|i| i.no_picture.is_some()) {
+            self.prober.probe(i.path.clone(), Some(item.id.clone()));
+        }
         let rate =
             info.and_then(|i| i.rate()).or_else(|| item.fps.and_then(FrameRate::from_fps)).or(Some(p.frame_rate));
         let video = m.kind == MediaKind::Video && item.still != Some(true) || info.is_some_and(|i| i.video);
@@ -1261,6 +1274,7 @@ impl SpliceApp {
             sample: sample.clone(),
             matte: matte.clone(),
             selection: self.selection_shown(),
+            noise: self.noise_shown().filter(|_| effects_open),
         };
         if self.program.aux.as_ref() != Some(&key) {
             let extra = match (multicam, sample, before) {
@@ -1270,8 +1284,8 @@ impl SpliceApp {
                 _ => None,
             };
             self.program.aux_before = key.before.as_ref().map(|_| ());
-            let selection = key.selection.clone();
-            self.program.renderer.set_aux(crate::engine::Aux { scopes, extra, matte, selection });
+            let (selection, noise) = (key.selection.clone(), key.noise.clone());
+            self.program.renderer.set_aux(crate::engine::Aux { scopes, extra, matte, selection, noise });
             self.program.aux = Some(key);
             self.program_force = true;
         }
@@ -1344,7 +1358,8 @@ impl SpliceApp {
                             id
                         }
                     };
-                    self.probed.insert(id, info);
+                    let before = self.probed.insert(id.clone(), info.clone());
+                    self.raw_read_again(&id, before.as_ref(), &info);
                 }
                 Err(e) => failures.push(format!("{}: {e}", r.path.display())),
             }
@@ -1387,6 +1402,7 @@ impl SpliceApp {
         self.raw_frame(&ctx);
         phases.mark("probes");
         self.take_background();
+        self.look_at_raw_again(&ctx);
         self.take_writes();
         self.take_export();
         self.take_interchange();
@@ -1397,6 +1413,8 @@ impl SpliceApp {
         self.handle_keys(&ctx);
         self.run_pending();
         self.take_tracking(&ctx);
+        self.denoise_housekeeping(&ctx);
+        self.hold_effects();
         self.hold_secondary();
         self.frame_sync();
         phases.mark("input and commands");
@@ -1428,6 +1446,8 @@ impl SpliceApp {
         self.show_dialog(&ctx);
         self.leave_fields(&ctx);
         self.run_pending();
+        self.hold_effects();
+        self.release_effects(&ctx);
         self.hold_secondary();
         self.announce_copy(&ctx);
         phases.mark("dialogs");

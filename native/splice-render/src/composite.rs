@@ -31,6 +31,14 @@ pub const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Bind group 0 of every pipeline: four plane textures (unused slots repeat plane 0) and the
 /// nearest sampler used for gathers.
 pub(crate) fn frame_bind_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("frame planes"),
+        entries: &frame_bind_entries(),
+    })
+}
+
+/// What [`frame_bind_layout`] binds.
+pub(crate) fn frame_bind_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
     let tex = |binding| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,
@@ -41,21 +49,18 @@ pub(crate) fn frame_bind_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout 
         },
         count: None,
     };
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("frame planes"),
-        entries: &[
-            tex(0),
-            tex(1),
-            tex(2),
-            tex(3),
-            wgpu::BindGroupLayoutEntry {
-                binding: 4,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
-                count: None,
-            },
-        ],
-    })
+    [
+        tex(0),
+        tex(1),
+        tex(2),
+        tex(3),
+        wgpu::BindGroupLayoutEntry {
+            binding: 4,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+            count: None,
+        },
+    ]
 }
 
 /// A 2-D affine map from source luma pixels to output pixels:
@@ -1044,10 +1049,10 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 "    let x{pl} = clamp(vec2<i32>(round(q)), vec2<i32>(0), vec2<i32>(l.plane_size[{pl}].zw) - vec2<i32>(1));"
             );
             if pack > 1 {
-                let _ = writeln!(s, "    let t{pl} = textureLoad(p{pl}, vec2<i32>(x{pl}.x / {pack}, x{pl}.y), 0);");
+                let _ = writeln!(s, "    let l{pl} = textureLoad(p{pl}, vec2<i32>(x{pl}.x / {pack}, x{pl}.y), 0);");
                 let _ = writeln!(s, "    let r{pl} = (x{pl}.x % {pack}) * {};", k.channels);
             } else {
-                let _ = writeln!(s, "    let t{pl} = textureLoad(p{pl}, x{pl}, 0);");
+                let _ = writeln!(s, "    let l{pl} = textureLoad(p{pl}, x{pl}, 0);");
             }
         } else {
             let fx = (1u32 << k.lw) as f32;
@@ -1087,6 +1092,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         }
     }
     // Taps per component (`t{k}`, canonical order, normalised) or the value itself (`c{k}`, 1:1).
+    // (A plane's own texel is `l{pl}`: a component may have another plane's number.)
     for (k, slot) in key.slots.iter().enumerate() {
         let Some(c) = slot else { continue };
         let mask = (1u32 << c.depth) - 1;
@@ -1096,9 +1102,9 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let (sh, kc) = (c.shift, CHANNEL[k]);
         if direct(pl) {
             let texel = if pack > 1 {
-                format!("t{pl}[r{pl} + {}]", c.channel)
+                format!("l{pl}[r{pl} + {}]", c.channel)
             } else {
-                format!("t{pl}.{}", CHANNEL[c.channel as usize])
+                format!("l{pl}.{}", CHANNEL[c.channel as usize])
             };
             let _ = writeln!(s, "    let c{k} = (f32(({texel} >> {sh}u) & {mask}u) - l.offset.{kc}) * l.scale.{kc};");
             continue;

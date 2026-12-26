@@ -136,7 +136,7 @@ fn closing_a_project_ends_its_bridges(dir: &std::path::Path) {
     let bridge = Bridge { program, library: dir.join("library.so") };
     let clip = Clip { bridge, path: dir.join("x.braw"), identity: 1 };
     let mut app = common::app(&dir.join("closing"));
-    pool().prefetch(&clip, &Shot { index: 0, scale: 1, look: Look::default() }, &[]);
+    pool().prefetch(&clip, &Shot { index: 0, scale: 1, look: Look::default() }, &[], &Default::default());
     let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while pool().running().is_empty() {
         assert!(std::time::Instant::now() < until, "the bridge starts");

@@ -91,6 +91,10 @@ pub struct LibraryInfo {
     /// The same as a number that grows: the first release with this interface.
     #[serde(default)]
     pub generation: u32,
+    /// It is later than the releases Splice knows, and did not answer the question that would show
+    /// whether it calls back as they do: the bridge need not wait for that again (`--silent`).
+    #[serde(default)]
+    pub silent: bool,
 }
 
 impl LibraryInfo {
@@ -155,6 +159,11 @@ impl Spare {
         while pieces.len() > self.most || pieces.iter().map(Vec::capacity).sum::<usize>() > SPARE_BYTES {
             pieces.remove(0);
         }
+    }
+
+    /// The bytes kept.
+    pub fn held(&self) -> usize {
+        self.pieces().iter().map(Vec::capacity).sum()
     }
 
     /// Gives everything back to the system.
@@ -376,7 +385,7 @@ mod tests {
         ] {
             assert_eq!(release_number(v), want, "{v:?}");
         }
-        let l = LibraryInfo { version: String::new(), interface: "6.0".into(), generation: 6 };
+        let l = LibraryInfo { version: String::new(), interface: "6.0".into(), generation: 6, silent: false };
         assert_eq!(l.release(), "(version unknown, interface 6.0)");
     }
 

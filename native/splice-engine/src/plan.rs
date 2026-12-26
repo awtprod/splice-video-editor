@@ -311,6 +311,8 @@ pub struct LayerPlan {
     pub fx: Option<Box<crate::effects::EffectsPlan>>,
     /// Blur, sharpening and grain at this frame.
     pub finish: Option<Box<crate::finish::FinishPlan>>,
+    /// Its noise reduction (the same at every frame).
+    pub denoise: Option<Box<crate::denoise::DenoisePlan>>,
 }
 
 /// One step of a composite, bottom first.
@@ -344,6 +346,13 @@ impl FramePlan {
         self.ops.iter().flat_map(|op| match op {
             Op::Layer(l) => vec![l],
             Op::Dissolve { outgoing, incoming, .. } => outgoing.iter().chain(incoming.iter()).collect(),
+        })
+    }
+
+    pub(crate) fn layers_mut(&mut self) -> impl Iterator<Item = &mut LayerPlan> {
+        self.ops.iter_mut().flat_map(|op| match op {
+            Op::Layer(l) => vec![l],
+            Op::Dissolve { outgoing, incoming, .. } => outgoing.iter_mut().chain(incoming.iter_mut()).collect(),
         })
     }
 }
@@ -841,6 +850,7 @@ pub fn plan_frame_in(
                 mode: crate::colour::blend_mode(clip),
                 fx: fx.map(Box::new),
                 finish: crate::finish::at(clip, &[], local, rate.frame_round(time - clip.start)),
+                denoise: None,
             }));
         }
     }
@@ -1114,6 +1124,7 @@ fn layer(
         mode: crate::colour::blend_mode(clip),
         fx: crate::effects::effects_at(clip, local, rate.frame().as_secs_f64()).map(Box::new),
         finish: crate::finish::at(clip, &chain, local, rate.frame_round(time - clip.start)),
+        denoise: crate::denoise::at(clip),
     }))
 }
 

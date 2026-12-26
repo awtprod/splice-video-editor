@@ -32,16 +32,8 @@ fn contract_frames_and_arguments(d: &std::path::Path) {
     let exe = mock::install(d, "plain", "braw-bridge");
     let input = d.join("A001.braw");
     std::fs::write(&input, [7u8; 16]).unwrap();
-    let frames = vendor::decode(
-        &job(&exe, &input, 5, 3),
-        &d.join("stage"),
-        24,
-        false,
-        None,
-        &Arc::default(),
-        &Limits::default(),
-    )
-    .unwrap();
+    let frames =
+        vendor::decode(&job(&exe, &input, 5, 3), &d.join("stage"), 24, false, None, &[], &Limits::default()).unwrap();
     assert_eq!(frames.len(), 3);
     assert_eq!(frames[1].rgb[0], 6 * 2048 + 7 * 16);
     let a = &mock::calls(&exe)[0];
@@ -67,7 +59,15 @@ fn cancel_ends_tree(d: &std::path::Path, role: &str) {
         flag.store(true, Ordering::Relaxed);
         (Instant::now(), watches)
     });
-    let r = vendor::decode(&job(&exe, &input, 0, 24), &d.join("stage"), 24, false, None, &cancel, &Limits::default());
+    let r = vendor::decode(
+        &job(&exe, &input, 0, 24),
+        &d.join("stage"),
+        24,
+        false,
+        None,
+        std::slice::from_ref(&cancel),
+        &Limits::default(),
+    );
     let (cancelled_at, watches) = watcher.join().unwrap();
     assert!(matches!(r, Err(splice_raw::Error::Cancelled)), "{r:?}");
     assert!(cancelled_at.elapsed() < Duration::from_secs(5), "returned {:?} after the cancel", cancelled_at.elapsed());
@@ -138,8 +138,15 @@ fn an_exited_helper_is_reaped_while_the_decoder_runs(d: &std::path::Path) {
             flag.store(true, Ordering::Relaxed);
             (last, running)
         });
-        let r =
-            vendor::decode(&job(&exe, &input, 0, 24), &d.join("stage"), 24, false, None, &cancel, &Limits::default());
+        let r = vendor::decode(
+            &job(&exe, &input, 0, 24),
+            &d.join("stage"),
+            24,
+            false,
+            None,
+            std::slice::from_ref(&cancel),
+            &Limits::default(),
+        );
         let (last, running) = watcher.join().unwrap();
         assert!(matches!(r, Err(splice_raw::Error::Cancelled)), "{r:?}");
         assert!(running, "the decoder was still running");
@@ -175,7 +182,15 @@ fn cancel_spares_an_unrelated_process_with_a_copied_environment(d: &std::path::P
         flag.store(true, Ordering::Relaxed);
         (decoder, bystander)
     });
-    let r = vendor::decode(&job(&exe, &input, 0, 24), &d.join("stage"), 24, false, None, &cancel, &Limits::default());
+    let r = vendor::decode(
+        &job(&exe, &input, 0, 24),
+        &d.join("stage"),
+        24,
+        false,
+        None,
+        std::slice::from_ref(&cancel),
+        &Limits::default(),
+    );
     let (decoder, mut bystander) = watcher.join().unwrap();
     assert!(matches!(r, Err(splice_raw::Error::Cancelled)), "{r:?}");
     assert!(decoder.exits_within(Duration::from_secs(2)), "the decoder outlived the cancel");
@@ -212,7 +227,15 @@ fn cancel_races_leave_nothing_running(d: &std::path::Path) {
             });
             let mut j = job(&exe, &input, 0, 100_000);
             (j.width, j.height) = (640, 360);
-            let r = vendor::decode(&j, &run.join("stage"), 24, false, None, &cancel, &Limits::default());
+            let r = vendor::decode(
+                &j,
+                &run.join("stage"),
+                24,
+                false,
+                None,
+                std::slice::from_ref(&cancel),
+                &Limits::default(),
+            );
             watcher.join().unwrap();
             assert!(matches!(r, Err(splice_raw::Error::Cancelled)), "{role} {i}: {r:?}");
             let until = Instant::now() + Duration::from_secs(2);
@@ -239,17 +262,9 @@ fn standard_error_is_a_bounded_tail(d: &std::path::Path) {
     let exe = mock::install(d, "chatty", "braw-bridge");
     let input = d.join("A001.braw");
     std::fs::write(&input, [1u8; 16]).unwrap();
-    let e = vendor::decode(
-        &job(&exe, &input, 0, 2),
-        &d.join("stage"),
-        24,
-        false,
-        None,
-        &Arc::default(),
-        &Limits::default(),
-    )
-    .unwrap_err()
-    .to_string();
+    let e = vendor::decode(&job(&exe, &input, 0, 2), &d.join("stage"), 24, false, None, &[], &Limits::default())
+        .unwrap_err()
+        .to_string();
     assert!(e.contains("licence expired"), "{e}");
     assert!(e.len() < 1000, "the message carries the tail only ({} bytes)", e.len());
 }
@@ -261,9 +276,7 @@ fn staging_is_stopped_at_its_budget(d: &std::path::Path) {
     let stage = d.join("stage-flood");
     let limits = Limits { staging_bytes: Some(24 << 20), free_bytes: None };
     let started = Instant::now();
-    let e = vendor::decode(&job(&exe, &input, 0, 4), &stage, 4, false, None, &Arc::default(), &limits)
-        .unwrap_err()
-        .to_string();
+    let e = vendor::decode(&job(&exe, &input, 0, 4), &stage, 4, false, None, &[], &limits).unwrap_err().to_string();
     assert!(e.contains("into its staging folder") && e.contains("it was stopped"), "{e}");
     assert!(started.elapsed() < Duration::from_secs(30));
     // The private folder is gone, with what the tool wrote.
@@ -275,22 +288,14 @@ fn free_space_is_checked_before_the_tool_runs(d: &std::path::Path) {
     let input = d.join("A001.R3D");
     std::fs::write(&input, [0u8; 64]).unwrap();
     let limits = Limits { staging_bytes: None, free_bytes: Some(1 << 20) };
-    let e = vendor::decode(&job(&exe, &input, 0, 4), &d.join("stage"), 24, false, None, &Arc::default(), &limits)
+    let e = vendor::decode(&job(&exe, &input, 0, 4), &d.join("stage"), 24, false, None, &[], &limits)
         .unwrap_err()
         .to_string();
     assert!(e.starts_with("Not enough free disk space for REDline's 16-bit TIFF frames"), "{e}");
     assert!(mock::calls(&exe).is_empty(), "nothing was decoded");
     // With room, the whole-clip output is trimmed to the window.
-    let ok = vendor::decode(
-        &job(&exe, &input, 12, 6),
-        &d.join("stage"),
-        24,
-        false,
-        None,
-        &Arc::default(),
-        &Limits::default(),
-    )
-    .unwrap();
+    let ok =
+        vendor::decode(&job(&exe, &input, 12, 6), &d.join("stage"), 24, false, None, &[], &Limits::default()).unwrap();
     assert_eq!(ok.iter().map(|f| f.rgb[0] / 2048).collect::<Vec<_>>(), [12, 13, 14, 15, 16, 17]);
 }
 
