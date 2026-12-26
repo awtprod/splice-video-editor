@@ -15,9 +15,12 @@
 //! * [`vendor`]: the other RAW formats, detected by extension and container, decoded by the
 //!   vendor's own program in a separate process (no vendor code is linked), with the reference's
 //!   discovery, validation, arguments and messages.
+//! * [`bridge`]: Blackmagic RAW, whose vendor publishes a library: Splice's own program loads the
+//!   installed one in another process, kept running for each open clip.
 //! * [`probe`]: what a RAW file says about itself, for media records.
 //! * [`fixtures`]: synthetic DNG writers for tests and benchmarks.
 
+pub mod bridge;
 pub mod color;
 pub mod develop;
 pub mod dng;

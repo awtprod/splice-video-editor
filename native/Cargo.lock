@@ -3714,6 +3714,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "splice-braw"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "libc",
+ "serde_json",
+ "splice-braw-standin",
+ "splice-engine",
+ "splice-media",
+ "splice-model",
+ "splice-raw",
+ "splice-render",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "splice-braw-standin"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "serde_json",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "splice-cli"
 version = "0.2.0-alpha.1"
 dependencies = [
