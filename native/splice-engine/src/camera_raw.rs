@@ -61,7 +61,7 @@ pub fn facts(m: &Media, path: &Path, cancel: &AtomicBool) -> Option<Facts> {
             Kind::Unreadable(why) => Decoder::Failing(why),
         },
     };
-    let p = splice_raw::probe::probe(path, Some(format)).unwrap_or_default();
+    let p = splice_raw::probe::probe_until(path, Some(format), cancel).unwrap_or_default();
     let missing_frames = p.raw_metadata.get("missingFrames").and_then(|v| v.as_u64()).unwrap_or(0);
     Some(Facts { format, decoder, camera: p.camera, missing_frames, estimated: p.raw_estimated })
 }

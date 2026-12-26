@@ -499,6 +499,17 @@ fn green(c: &[u8; 3]) -> bool {
     c[1] > 150 && c[0] < 90 && c[2] < 90
 }
 
+/// Moves the frames of a clip, not its folder.
+fn frames(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for f in std::fs::read_dir(from).unwrap().flatten().filter(|f| f.path().is_file()) {
+        let t = Instant::now();
+        while let Err(e) = std::fs::rename(f.path(), to.join(f.file_name())) {
+            assert!(t.elapsed() < Duration::from_secs(10), "{e}");
+        }
+    }
+}
+
 /// The RAW section of the first clip.
 fn section(h: &mut App) {
     select(h, "c0");
@@ -551,6 +562,14 @@ fn an_attached_film_is_of_one_clip_and_not_of_a_name() {
     section(&mut h);
     said_in_both(&mut h, "The attached proxy A001_000001.mp4 was made for another file");
     shoot(&mut h, "raw-attached-other-card");
+    // Its frames gone, too, it is no more the clip's than before.
+    frames(&dir.join("card2/A001"), &dir.join("off"));
+    h.state_mut().forget_media(&two);
+    said_in_both(&mut h, "The proxy A001_000001.mp4 was attached for another file");
+    assert!(!patches(&mut h, 0).iter().any(blue));
+    frames(&dir.join("off"), &dir.join("card2/A001"));
+    h.state_mut().forget_media(&two);
+    all_of(&mut h, "the second card's clip is back", is_red);
     step_until(&mut h, "the offer", |a| a.offers.ready());
     (0..3).for_each(|_| h.step());
     h.get_by_label("Attach A001_000001.mp4").click();
@@ -572,10 +591,7 @@ fn an_attached_film_is_of_one_clip_and_not_of_a_name() {
     all_of(&mut h, "moved", blue);
     let kept = h.state().doc.project().media_by_id("r").unwrap().extra["spliceAttachedProxy"].clone();
     assert!(kept["path"].as_str().unwrap().contains("backup"), "{kept}");
-    let frames = || std::fs::read_dir(dir.join("backup/A001")).unwrap().flatten().map(|e| e.path());
-    let frames: Vec<PathBuf> = frames().filter(|p| p.is_file()).collect();
-    std::fs::create_dir(dir.join("frames")).unwrap();
-    frames.iter().for_each(|f| std::fs::rename(f, dir.join("frames").join(f.file_name().unwrap())).unwrap());
+    frames(&dir.join("backup/A001"), &dir.join("frames"));
     h.state_mut().forget_media(&there);
     all_of(&mut h, "its original gone", blue);
 
@@ -721,7 +737,7 @@ fn a_film_of_24_is_no_proxy_of_a_clip_of_23_976() {
     let m: splice_model::schema::Media = serde_json::from_value(m).unwrap();
     let fits = |rate: &str| {
         let film = film(&dir.join(format!("{}.mp4", rate.replace('/', "-"))), "240x160", rate, 12);
-        splice_app::raw_proxies::fits(&m, Some(&file), &film)
+        splice_app::raw_proxies::fits(&m, Some(&file), &film, &Default::default())
     };
     assert_eq!(fits("24000/1001"), Ok(()));
     let why = fits("24").unwrap_err();

@@ -368,7 +368,7 @@ pub fn make(
     }) else {
         return Err("None of its frames could be read.".into());
     };
-    let timecode = splice_raw::probe::probe(path, Some(clip.format)).ok().and_then(|p| p.timecode);
+    let timecode = splice_raw::probe::probe_until(path, Some(clip.format), &cancel).ok().and_then(|p| p.timecode);
     let (frames, rate) = (clip.frames, clip.rate);
     let mut first = Some(first);
     let mut why = None;

@@ -66,9 +66,9 @@ In an HDR sequence every colour space and gamma gives greys the same light, and 
 
 > **No real camera file has been tried here, either**: only synthetic CinemaDNG files, mock decoders and the stand-in for Blackmagic's library. No proxy from a real camera has been attached.
 
-**Proxies.** Right-click clips in a bin, or the bin itself, then **Create proxies**; or let **Window > Proxies** make them on import. They are made as for other clips: half or quarter size, one at a time, while nothing plays or exports, with pause, cancel and try again, and after a restart Splice goes on where it was. **Proxies** at the program monitor shows them, **Originals** the original files. Exports always develop the original.
+**Proxies.** Right-click clips in a bin, or the bin itself, then **Create proxies**; or let **Window > Proxies** make them on import. They are made as for other clips: half or quarter size, one at a time, while nothing plays or exports, with pause, cancel and try again, and after a restart Splice goes on where it was. **Proxies** at the program monitor shows them, **Originals** the original files. Exports always develop the original. (One exception: a project of the reference app to which a proxy was attached there still exports that proxy where nothing develops the clip, as that app does.)
 
-**A proxy belongs to the RAW settings it was made with.** So what you see on a proxy is what you export, within the small differences a compressed copy has.
+**A proxy belongs to the RAW settings it was made with.** So what you see on a proxy is what you export, within the small differences a compressed copy has: on our test pictures at most 1.4 of the screen's 255 steps, and 2.6 in one strong colour of an ARRI LogC3 clip. A grade that lifts the picture lifts these, too. Black stays black.
 
 | You do this | The monitor shows |
 |---|---|
@@ -77,11 +77,22 @@ In an HDR sequence every colour space and gamma gives greys the same light, and 
 | Change the monitor's quality, the input colour, the input LUT, the grade or **Turn into the sequence's colours** | The proxy. These are applied to it as to the original |
 | Remove the original, or the program that develops it | The proxy. If there is only one with other settings, that one, and it is said |
 
-If clips of one file have different settings, **Create proxies** makes one for each of the four most used; **Make a proxy** makes the one the selected clip needs. If the file changes while its proxy is made, the list says so and nothing is kept. Two kinds of clip have no proxy, and the list says why: one that nothing here can develop, and one with the gamma *Linear*, whose dark parts would show steps.
+If clips of one file have different settings, **Create proxies** makes one for each of the four most used; **Make a proxy** makes the one the selected clip needs. Proxies with settings no clip has any more stay on disk, so that going back to them costs nothing; **Clear…** deletes all proxies. If the file changes while its proxy is made, the list says so and nothing is kept. Two kinds of clip have no proxy, and the list says why: one that nothing here can develop, and one with the gamma *Linear*, whose dark parts would show steps.
 
 **A proxy your camera made.** If a film with the clip's name (`.mp4`, `.mov` or `.mxf`) lies beside the RAW file or in a folder `Proxy` there, Splice offers it: **Attach** in **Window > Proxies** for all of them, or **Attach the camera's proxy** in the clip's menu. **Attach a proxy…** takes any other film. It must have as many pictures as the clip (one more or less is allowed), the same rate and the same shape; if not, Splice says what does not fit. It shows the camera's own look, so it is only used for clips whose RAW settings you have not changed, and it may look a little different from the export. **Detach the proxy** undoes it; the film stays where it is.
 
-**Thumbnails.** RAW clips have them in the bins and on the timeline, with the clip's own settings. They are made one after another while nothing plays or exports, and kept on disk (256 MB at most), so a project opened again has them at once. A clip that could not be read and comes back gets its thumbnail then, and its proxy if you have them made on import.
+Cards repeat their file names, so Splice does not go by names. It remembers what the clip and the film are (their length and pieces from the start, the middle and the end), and shows the film only while both are the same files:
+
+| You … | What happens |
+|---|---|
+| Move the card's folder with its `Proxy` folder and relink, or move the whole project, also to another computer | The proxy stays attached |
+| Relink the clip to another card's file, or put another card in the same place | The proxy is not shown any more. The **Camera RAW** section and the program monitor say so, and the section offers the film the camera made beside the new file |
+| Replace the film, or attach it while the original is away and bring that back | It is not shown until you press **Attach** in the section; length, rate and shape are checked again |
+| Move or delete the film | The section says that it is not where it was, and offers what lies beside the clip |
+
+What this cannot notice: a file changed only between those pieces, its length unchanged. Without the original, Splice trusts the name the project has for it. A change on disk is noticed within a few seconds.
+
+**Thumbnails.** RAW clips have them in the bins and on the timeline, with the clip's own settings. They are made one after another while nothing plays or exports, and kept on disk (256 MB at most), so a project opened again has them at once. A clip that could not be read and comes back (its file, or its decoder) gets its thumbnail then, and its proxy if you have them made on import.
 
 **Time and space.** Measured with synthetic CinemaDNG of 6144 × 3456 at 24 pictures a second, on the shared 20-thread test computer without a graphics card. Making a proxy of one minute took 3.4 minutes at half size and 2.5 to 2.9 at quarter size. The files were 81 to 95 MB and 21 to 23 MB a minute, but these pictures were simple: ProRes aims at up to about 700 MB and 170 MB a minute at these sizes, so plan for that. Formats with a decoder of their own maker take as long as that decoder does.
 

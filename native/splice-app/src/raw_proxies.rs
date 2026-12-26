@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -299,7 +300,7 @@ impl RawJob {
         folder: &Path,
         halvings: u8,
         threads: usize,
-        cancel: Arc<std::sync::atomic::AtomicBool>,
+        cancel: Arc<AtomicBool>,
         step: &mut dyn FnMut(&Path, u64, u64) -> bool,
     ) -> Result<bool, String> {
         let settings = splice_engine::camera_raw::settings_of(self.settings.as_ref(), &self.media);
@@ -383,8 +384,8 @@ pub(crate) fn jobs(m: &Media, used: Option<&Vec<(Option<RawSettings>, u64, usize
 const OFF_BY: u64 = 1;
 
 /// Whether the file `proxy` can stand for the RAW item `m`, whose original is at `original` when
-/// that is here: the same length, rate and shape of picture.
-pub fn fits(m: &Media, original: Option<&Path>, proxy: &Path) -> Result<(), String> {
+/// that is here: the same length, rate and shape of picture. (`over`: the project was closed.)
+pub fn fits(m: &Media, original: Option<&Path>, proxy: &Path, over: &AtomicBool) -> Result<(), String> {
     let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let it = name(proxy);
     if original.is_some_and(|o| same_file(o, proxy)) {
@@ -399,7 +400,7 @@ pub fn fits(m: &Media, original: Option<&Path>, proxy: &Path) -> Result<(), Stri
     if i.developed.is_some() {
         return Err(format!("{it} is a proxy Splice made: it finds those by itself."));
     }
-    let of = original.map(|o| splice_raw::probe::probe(o, None)).and_then(Result::ok);
+    let of = original.map(|o| splice_raw::probe::probe_until(o, None, over)).and_then(Result::ok);
     let of = of.as_ref();
     let rate = of.and_then(|p| p.rate.as_deref()?.parse().ok()).or_else(|| raw_proxy::rate(m));
     let Some::<splice_model::FrameRate>(rate) = rate else {
@@ -476,6 +477,12 @@ pub struct Offers {
 }
 
 impl Offers {
+    /// Another project: what its closing broke off is looked for again.
+    pub(crate) fn look_anew(&mut self) {
+        self.asked.clear();
+        self.seen = None;
+    }
+
     /// Nothing is being looked for or checked (tests).
     pub fn ready(&self) -> bool {
         self.looking.is_none() && self.checking.is_none()
@@ -603,6 +610,7 @@ impl SpliceApp {
             return Err("Proxies are attached to camera RAW clips only.".into());
         }
         let (to, from) = std::sync::mpsc::channel();
+        let over = splice_raw::bridge::pool().until_ended();
         let check = move || {
             let (mut good, mut bad) = (Vec::new(), Vec::new());
             for (m, names, film) in all {
@@ -615,7 +623,12 @@ impl SpliceApp {
                         &film,
                     )
                 };
-                match fits(&m, original.as_deref(), &film).and_then(|()| new().ok_or("It cannot be read.".into())) {
+                if over.load(Ordering::Relaxed) {
+                    return;
+                }
+                match fits(&m, original.as_deref(), &film, &over)
+                    .and_then(|()| new().ok_or("It cannot be read.".into()))
+                {
                     Ok(a) => good.push((m.id.clone(), names, a)),
                     Err(why) => bad.push(why),
                 }
@@ -767,12 +780,13 @@ impl SpliceApp {
         }
         let (to, from) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
+        let over = splice_raw::bridge::pool().until_ended();
         let look = move || {
             for (m, names) in new {
                 let original = names.file().filter(|f| !f.proxy).map(|f| f.path);
                 let film = original.as_ref().and_then(|o| {
                     let film = camera_proxy(o)?;
-                    match fits(&m, Some(o), &film) {
+                    match fits(&m, Some(o), &film, &over) {
                         Ok(()) => Some(film),
                         Err(why) => {
                             log::info!("a film beside a RAW clip is no proxy of it: {why}");
@@ -780,7 +794,7 @@ impl SpliceApp {
                         }
                     }
                 });
-                if to.send((names, film)).is_err() {
+                if over.load(Ordering::Relaxed) || to.send((names, film)).is_err() {
                     return;
                 }
             }

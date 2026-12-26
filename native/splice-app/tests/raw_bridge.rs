@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use common::gui::{harness, shoot, step_until};
 use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable as _;
 use splice_app::app::SpliceApp;
 use splice_app::commands::Command;
 use splice_app::keymap::Action;
@@ -209,6 +210,10 @@ fn a_clip_being_opened_goes_with_its_project(dir: &Path) {
     let before = pool().started();
     // The monitors open it, and so do reading it again, its thumbnails and the RAW section.
     run(&mut h, Command::Action(Action::SelectAll));
+    h.state_mut().show_tab(splice_app::app::Tab::Inspector);
+    (0..3).for_each(|_| h.step());
+    h.get_by_label_contains("Camera RAW  ·").click();
+    step_until(&mut h, "the section asks", |a| !a.raw.ready());
     h.state_mut().open_source(&id, None).unwrap();
     h.state_mut().prober.probe(file.clone(), Some(id));
     run(&mut h, Command::Seek(FrameRate::whole(24).unwrap().frames(7)));

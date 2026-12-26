@@ -781,6 +781,7 @@ impl SpliceApp {
         self.markers.edit_on(None);
         self.probed.clear();
         self.raw_again = Default::default();
+        self.offers.look_anew();
         self.thumbs.clear();
         self.program.rendered = None;
         let media: Vec<(MediaId, PathBuf)> = self
