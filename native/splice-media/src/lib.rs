@@ -57,7 +57,7 @@ pub use color::{ChromaLocation, ColorInfo, ColorOverride, Matrix, Primaries, Ran
 pub use ffi::{DmabufFrame, DmabufPlane};
 pub use ffi::{HwApi, LibraryInfo, LibraryLicence, library_info};
 pub use frame::{
-    AlphaMode, AudioBlock, Component, ContentLight, CpuPicture, D3d11Texture, DecoderKind, Family, FieldOrder,
+    AlphaMode, AudioBlock, Border, Component, ContentLight, CpuPicture, D3d11Texture, DecoderKind, Family, FieldOrder,
     HwSurface, MasteringDisplay, Orientation, PixelLayout, Pixels, Plane, PlaneLayout, PlaneRef, ScanType, VideoFrame,
     picture_allocations,
 };

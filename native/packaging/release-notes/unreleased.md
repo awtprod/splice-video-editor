@@ -13,6 +13,8 @@ Still an **alpha**: work on copies of Premiere and Resolve projects, and keep co
 - **Colour**: input colour for camera log, HLG and PQ footage; up to 8 secondary corrections a clip, on a colour
   range, a window or both; tracking for windows and masks; hide a face or a number plate by a blur or a mosaic.
 - **Picture**: blur, sharpening and film grain; noise reduction set by measuring the clip.
+- **Blackmagic cameras' ProRes films in Film Gen 5** are recognised when you import them, and turned into the
+  sequence's colours.
 - **Playback**: full, half, quarter or automatic resolution; a full-screen picture; proxies made in the
   background.
 - **Sound**: fades by handle; boost, de-noise, gate, EQ and compressor on clips and tracks; volume and pan

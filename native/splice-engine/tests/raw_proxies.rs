@@ -406,6 +406,75 @@ fn a_proxy_in_another_look_is_never_shown_without_a_word() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Blackmagic's cameras write a proxy beside a RAW clip: in the log of the clip, which the file names in
+/// tags of theirs only, and with black around a picture of another shape, which it says, too. It is
+/// shown as the clip would be: in its colours, and edge to edge.
+#[test]
+fn a_cameras_own_proxy_is_shown_as_its_clip_would_be() {
+    let Some(gpu) = common::gpu() else { return };
+    let d = dir("camera");
+    // The clip's shape is 3:2: 1620 × 1080 of the proxy's pictures.
+    let film = |name: &str, border: bool, science: &str| {
+        let mut picture = String::from("color=c=0x606060:s=1620x1080:r=24:d=0.5,format=yuv444p");
+        for (i, c) in ["808080", "a07060", "506070", "406040", "9090b0", "303030"].iter().enumerate() {
+            picture += &format!(",drawbox={}:{}:540:540:0x{c}:fill", i % 3 * 540, i / 3 * 540);
+        }
+        if border {
+            picture += ",pad=1920:1080:150:0:black";
+        }
+        let science = format!("com.blackmagic-design.camera.colorScience=Blackmagic Cinema Camera 6K, {science}");
+        let mut args = vec!["-f", "lavfi", "-i", &picture, "-c:v", "libx264", "-qp", "4", "-pix_fmt", "yuv420p"];
+        args.extend(["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]);
+        args.extend(["-metadata", "com.apple.proapps.customgamma=com.blackmagic-design.camera.filmlog"]);
+        args.extend(["-metadata", &science, "-movflags", "use_metadata_tags"]);
+        let to = d.join(name);
+        args.push(to.to_str().unwrap());
+        splice_testmedia::ffmpeg(&args);
+        if border {
+            splice_testmedia::clean_aperture(&to, 1620, 1080, (1920, 1080));
+        }
+        to
+    };
+    let braw = json!({"name": "B001.braw", "rawFormat": "braw"});
+    let clip = |settings: Value| project(&d.join("B001.braw"), braw.clone(), settings);
+    let ordinary = |film: &Path, input: &str| {
+        let m = json!({"raw": false, "rawFormat": null, "inputColor": {"space": input}});
+        project(film, m, json!({}))
+    };
+    let plain = film("plain.mp4", false, "Color Science Gen 5");
+    let (mut e, shelf) = (Engine::new(&gpu, EngineOptions::default()), Arc::new(Shelf::default()));
+    let log = patches(&mut e, &gpu, &ordinary(&plain, "blackmagic-film5"), 1, Strictness::Monitor).0;
+    let flat = patches(&mut e, &gpu, &ordinary(&plain, "rec709"), 1, Strictness::Monitor).0;
+    assert!(apart(&log, &flat) > 20.0, "{log:?} {flat:?}");
+    let mut shown = with_proxies(&gpu, &shelf);
+    let own = film("B001.mp4", true, "Color Science Gen 5");
+    let older = film("older.mp4", true, "Color Science Gen 4");
+    for (film, settings, want) in [
+        (&own, json!({}), &log),
+        // Not turned into the sequence's colours: as its own log pictures are then.
+        (&own, json!({TRANSFORM: false}), &flat),
+        // Another curve, that nobody here knows: as it is.
+        (&older, json!({}), &flat),
+    ] {
+        *shelf.other.lock().unwrap() = Some(StandIn { path: film.clone(), of: StandInOf::Attached });
+        let p = clip(settings.clone());
+        let (got, notices) = patches(&mut shown, &gpu, &p, 1, Strictness::Monitor);
+        assert!(apart(&got, want) < 2.5 && notices.is_empty(), "{film:?} {settings}: {got:?} {want:?} {notices:?}");
+        let (tex, _, _) = shown.render_frame(&gpu, &p, 1, W, H, Strictness::Monitor).unwrap();
+        let (w, _, px) = splice_render::read_texture(&gpu, &tex).unwrap();
+        for (x, i) in [(1, 0), (2, 0), (W - 3, 2), (W - 2, 2)] {
+            let at = ((80 * w + x) * 4) as usize;
+            assert!(apart(&[[px[at], px[at + 1], px[at + 2]]], &[want[i]]) < 6.0, "no black at column {x}");
+        }
+    }
+    // The film itself, on the same timeline as it were, still has its black.
+    let (tex, _, _) =
+        shown.render_frame(&gpu, &ordinary(&own, "blackmagic-film5"), 1, W, H, Strictness::Monitor).unwrap();
+    let (w, _, px) = splice_render::read_texture(&gpu, &tex).unwrap();
+    assert!(px[((128 * w + 5) * 4) as usize] < 0.02);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A thumbnail's picture is small, and read as the monitors read the clip.
 #[test]
 fn a_thumbnail_is_a_small_picture_of_the_look() {

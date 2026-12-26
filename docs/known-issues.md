@@ -49,7 +49,8 @@ What is not built at all is listed under [What it lacks](../README.md#what-it-la
 - **Changing one RAW value can shift the whole picture** where the file does not record the others, or was
   filmed at another ISO than 800 (CinemaDNG and ProRes RAW). The section names both; set the values you want.
 - **A proxy made by a camera can look different from the export.** Nobody but the camera knows how it was
-  developed. Check colours with proxies off, or let Splice make the proxy: that one has the export's colours.
+  developed; those of a Blackmagic Cinema Camera 6K come close, others have not been tried. Check colours with
+  proxies off, or let Splice make the proxy: that one has the export's colours.
 
 ### In both
 

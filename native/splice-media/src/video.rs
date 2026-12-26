@@ -193,6 +193,9 @@ pub struct VideoInfo {
     pub camera: Option<&'static str>,
     /// Who made the camera that wrote it, where the file says.
     pub maker: Option<String>,
+    /// What the file says is not part of its pictures. They have it all the same, and nothing here
+    /// takes it off but [`VideoFrame::without`].
+    pub border: Option<crate::frame::Border>,
     /// What a camera RAW clip's proxy was developed into ([`crate::proxy::make_of`]).
     pub developed: Option<crate::proxy::Developed>,
     /// Software decoder threads in use (1 for hardware).
@@ -660,6 +663,7 @@ impl VideoDecoder {
                 &|k| input.metadata().get(k).map(str::to_owned),
                 (props.color_primaries, props.color_trc),
             ),
+            border: props.border.filter(|b| stands_for.is_none() && b.inside(own_size).is_some()),
             maker: input.metadata().get("com.apple.proapps.manufacturer").map(str::to_owned),
             developed,
             threads: if hw.is_some() { 1 } else { threads },

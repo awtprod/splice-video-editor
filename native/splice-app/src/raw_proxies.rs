@@ -417,8 +417,7 @@ pub fn fits(m: &Media, original: Option<&Path>, proxy: &Path, over: &AtomicBool)
     }
     let known = of.and_then(|p| p.frame_count).filter(|n| *n > 0);
     let long = known.unwrap_or(rate.frame_round(m.duration).max(0) as u64);
-    // Blackmagic's cameras write a proxy themselves, always 1920 × 1080: the whole of a wider picture,
-    // squeezed. (It is shown in the place and shape of the original's.)
+    // Blackmagic's cameras write a proxy themselves, and at times it goes on a little after the clip.
     let braw = original.is_some_and(|o| splice_raw::vendor::detect(o) == Some(splice_raw::RawFormat::Braw));
     let same_camera = braw && i.maker.as_deref() == Some("Blackmagic Design");
     let started = |t: &str| t.chars().filter(char::is_ascii_digit).collect::<String>();
@@ -431,10 +430,11 @@ pub fn fits(m: &Media, original: Option<&Path>, proxy: &Path, over: &AtomicBool)
     }
     let size = of.and_then(|p| p.width.zip(p.height)).or_else(|| raw_proxy::size(m));
     if let Some((w, h)) = size {
-        let (a, b) = (f64::from(w) / f64::from(h.max(1)), f64::from(i.width) / f64::from(i.height.max(1)));
-        let squeezed = same_camera && (i.width, i.height) == (1920, 1080);
-        if (a / b - 1.0).abs() > if squeezed { 0.1 } else { 0.02 } {
-            return Err(format!("{it} has pictures of another shape ({} × {}, not as {w} × {h}).", i.width, i.height));
+        // (Without the black such a camera puts above and below a wider picture, and says so.)
+        let (pw, ph) = i.border.and_then(|b| b.inside((i.width, i.height))).unwrap_or((i.width, i.height));
+        let (a, b) = (f64::from(w) / f64::from(h.max(1)), f64::from(pw) / f64::from(ph.max(1)));
+        if (a / b - 1.0).abs() > 0.02 {
+            return Err(format!("{it} has pictures of another shape ({pw} × {ph}, not as {w} × {h})."));
         }
     }
     Ok(())

@@ -27,7 +27,7 @@ fn main() -> std::process::ExitCode {
     }
     if args.iter().any(|a| a == "--list") {
         println!(
-            "a_clip_recovers_when_its_file_is_good: test\na_clip_inside_an_open_nest_recovers_around_it_too: test\na_clip_being_opened_goes_with_its_project: test\na_clip_that_comes_back_gets_its_thumbnail_and_its_proxy: test\na_cameras_squeezed_proxy_is_attached_and_shown_in_shape: test"
+            "a_clip_recovers_when_its_file_is_good: test\na_clip_inside_an_open_nest_recovers_around_it_too: test\na_clip_being_opened_goes_with_its_project: test\na_clip_that_comes_back_gets_its_thumbnail_and_its_proxy: test\na_cameras_own_proxy_is_attached_and_shown_in_shape: test"
         );
         return std::process::ExitCode::SUCCESS;
     }
@@ -48,8 +48,8 @@ fn main() -> std::process::ExitCode {
     a_clip_being_opened_goes_with_its_project(&dir);
     println!("a_clip_that_comes_back_gets_its_thumbnail_and_its_proxy");
     a_clip_that_comes_back_gets_its_thumbnail_and_its_proxy(&dir);
-    println!("a_cameras_squeezed_proxy_is_attached_and_shown_in_shape");
-    a_cameras_squeezed_proxy_is_attached_and_shown_in_shape(&dir);
+    println!("a_cameras_own_proxy_is_attached_and_shown_in_shape");
+    a_cameras_own_proxy_is_attached_and_shown_in_shape(&dir);
     pool().end_all();
     let _ = std::fs::remove_dir_all(&dir);
     println!("test result: ok. 5 passed");
@@ -397,9 +397,9 @@ fn a_clip_that_comes_back_gets_its_thumbnail_and_its_proxy(dir: &Path) {
     step_until(&mut h, "it is made all the same", |a| job(a, "G001.braw").is_some_and(|j| j.state == State::Done));
 }
 
-/// Blackmagic's cameras write a 1920 × 1080 proxy of a wider clip: all of the picture, squeezed, and at
-/// times going on a little after the clip has ended.
-fn a_cameras_squeezed_proxy_is_attached_and_shown_in_shape(dir: &Path) {
+/// Blackmagic's cameras write a 1920 × 1080 proxy of a wider clip, with black above and below that the
+/// file says is not part of the picture, and at times going on a little after the clip has ended.
+fn a_cameras_own_proxy_is_attached_and_shown_in_shape(dir: &Path) {
     use splice_app::proxies::Do;
     let Some((mut app, rs)) = common::gui::gpu_app(&dir.join("app5")) else { return };
     app.prefs.use_proxies = true;
@@ -408,20 +408,27 @@ fn a_cameras_squeezed_proxy_is_attached_and_shown_in_shape(dir: &Path) {
     std::fs::create_dir_all(folder.join("Proxy")).unwrap();
     let file = folder.join("E001.braw");
     ClipFile { width: 4096, height: 2160, ..ClipFile::default() }.write(&file);
-    // Green, with a red line all around it.
+    // Green, with a red line all around it. (Of the camera's: with black above and below.)
     let film = |to: &Path, size: &str, pictures: u32, maker: &str, timecode: &str| {
         let (w, h) = size.split_once('x').unwrap();
-        let line = format!("color=c=0x20c040:s={size}:r=24,drawbox=0:0:{w}:{h}:0xe02020:40");
+        let bars = maker == "A camera of theirs";
+        let inside = if bars { "1013" } else { h };
+        let mut line = format!("color=c=0x20c040:s={w}x{inside}:r=24,drawbox=0:0:{w}:{inside}:0xe02020:40");
+        line += if bars { ",format=yuv444p,pad=1920:1080:0:33:black" } else { "" };
+        let maker = if bars { "Blackmagic Design" } else { maker };
         let (n, maker) = (pictures.to_string(), format!("com.apple.proapps.manufacturer={maker}"));
         let mut args = vec!["-f", "lavfi", "-i", &line, "-frames:v", &n, "-c:v", "libx264", "-pix_fmt", "yuv420p"];
         args.extend(["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]);
         args.extend(["-metadata", &maker, "-movflags", "use_metadata_tags", "-timecode", timecode]);
         args.push(to.to_str().unwrap());
         splice_testmedia::ffmpeg(&args);
+        if bars {
+            splice_testmedia::clean_aperture(to, 1920, 1013, (1920, 1080));
+        }
         to.to_path_buf()
     };
     let (black, starts) = ("Blackmagic Design", "01:00:00:00");
-    let own = film(&folder.join("Proxy/E001.mp4"), "1920x1080", 48 + 7, black, starts);
+    let own = film(&folder.join("Proxy/E001.mp4"), "1920x1080", 48 + 7, "A camera of theirs", starts);
     run(&mut h, Command::Import(vec![file.clone()]));
     common::wait_probes(h.state_mut());
     let id = common::media_id(h.state(), &file);
@@ -434,7 +441,7 @@ fn a_cameras_squeezed_proxy_is_attached_and_shown_in_shape(dir: &Path) {
         h.state().status.as_ref().filter(|s| s.error).map(|s| s.text.clone()).unwrap_or_default()
     };
     for (n, (size, pictures, maker, timecode, why)) in [
-        ("1920x1080", 48, "Somebody", starts, "another shape"),
+        ("1920x1080", 48, black, starts, "another shape"),
         ("1440x1080", 48, black, starts, "another shape"),
         ("1920x1080", 48 + 7, black, "02:00:00:00", "55 pictures"),
         ("1920x1080", 48 + 300, black, starts, "348 pictures"),
@@ -464,5 +471,5 @@ fn a_cameras_squeezed_proxy_is_attached_and_shown_in_shape(dir: &Path) {
         }
         assert!(Instant::now() < until, "the proxy in the clip's shape: {seen:?}");
     }
-    shoot(&mut h, "raw-squeezed-proxy");
+    shoot(&mut h, "raw-cameras-proxy");
 }
