@@ -8,7 +8,8 @@
 //!   nobody asks anything of ends after [`Limits::idle`]. All of them end with Splice, however it
 //!   ends (`vendor::spawn_contained`).
 //! * **Several frames at once**: the frames wanted next are asked for while one is waited for, as
-//!   many as [`IN_FLIGHT_BYTES`] and [`READY_BYTES`] allow.
+//!   many as fit: all clips together hold at most [`HELD_BYTES`] of them, and none a moment after the
+//!   last was asked for ([`REST`]).
 //! * **Nothing is believed**: every size, count and length an answer has is checked against what was
 //!   asked ([`wire`]); a bridge that says anything else is stopped.
 //! * **A crash** is answered with a new process, a few times; a frame it happened on is then asked
@@ -21,19 +22,24 @@ pub mod wire;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::vendor::{ProcessTree, drain_tail, spawn_contained};
 use crate::{Error, Result};
-use wire::{Answer, Ask, ClipInfo, LibraryInfo, Look, MAX_SIDE, PROTOCOL, fits, plain, scaled};
+use wire::{Answer, Ask, ClipInfo, LibraryInfo, Look, MAX_SIDE, PROTOCOL, Spare, fits, plain, release_number, scaled};
 
-/// Pictures being developed at once, together at most this large (one at least, four at most).
-pub const IN_FLIGHT_BYTES: u64 = 384 << 20;
-/// Finished pictures kept for a clip, together at most this large (two at least, twelve at most).
-pub const READY_BYTES: u64 = 384 << 20;
+/// Pictures of all clips together that are being developed or lie ready, in bytes. Each clip at work
+/// has an equal share, half for the one and half for the other; a clip always gets the picture it is
+/// asked for, however large.
+pub const HELD_BYTES: u64 = 768 << 20;
+/// A clip asked for nothing for this long holds no pictures any more.
+pub const REST: Duration = Duration::from_secs(2);
+/// Pictures developed at once and finished ones kept, for one clip, however small they are.
+const MOST_AT_ONCE: u64 = 4;
+const MOST_READY: usize = 12;
 /// Frames asked for and not answered, whatever happens (cancelled ones count until answered).
 const MOST_WAITING: usize = 16;
 
@@ -130,6 +136,26 @@ impl Default for Limits {
     }
 }
 
+/// The memory of the pictures that have been drawn ([`Picture::done`]).
+static SPARE: Spare = Spare::new(4);
+
+impl Picture {
+    /// Gives back the memory of a picture nobody needs any more, for the next ones.
+    pub fn done(rgba: Vec<u8>) {
+        SPARE.give(rgba);
+    }
+}
+
+/// How many clips are at work, which is what the memory is divided by.
+#[derive(Debug, Default)]
+struct Share(AtomicU64);
+
+impl Share {
+    fn bytes(&self) -> u64 {
+        HELD_BYTES / self.0.load(Ordering::Relaxed).max(1)
+    }
+}
+
 const CRASHES: usize = 5;
 const CRASH_WINDOW: Duration = Duration::from_secs(60);
 
@@ -169,6 +195,13 @@ struct State {
     ready: VecDeque<(Shot, Finished)>,
     /// Pictures to ask for when there is room.
     wishes: VecDeque<Shot>,
+    /// The frames wanted next, nearest first, and the pictures somebody is waiting for: what has to
+    /// go for want of room is something else, if there is anything else.
+    next_wanted: Vec<u64>,
+    calls: Vec<Shot>,
+    /// Counted in `share`.
+    at_work: bool,
+    share: Arc<Share>,
     /// Frames a process of this clip went down with: only asked for when really wanted.
     suspects: HashSet<u64>,
     next: u64,
@@ -204,7 +237,18 @@ impl State {
     fn pump(&mut self) {
         while let Some(shot) = self.wishes.front() {
             let Some((clip, _)) = &self.open else { return };
-            if self.waiting.len() >= at_once(clip, shot.scale) {
+            let (share, one) = (self.share.bytes(), frame_bytes(clip, shot.scale));
+            let on_its_way: u64 = self.waiting.iter().map(|w| frame_bytes(clip, w.shot.scale)).sum();
+            if self.waiting.len() >= at_once(clip, shot.scale, share) {
+                return;
+            }
+            let (ready, held) = self.held();
+            let full = ready >= MOST_READY || held + on_its_way + one > share;
+            if full && ready + self.waiting.len() > 0 {
+                // Room is made of what nobody wants any more, never of what is wanted sooner.
+                if self.let_go(false) {
+                    continue;
+                }
                 return;
             }
             let skip = shot.index >= clip.frames || self.suspects.contains(&shot.index) || self.known(shot);
@@ -217,11 +261,66 @@ impl State {
     }
 
     fn finish(&mut self, shot: Shot, done: Finished) {
-        let keep = self.open.as_ref().map_or(2, |(c, _)| kept(c, shot.scale));
         self.ready.push_back((shot, done));
-        while self.ready.len() > keep {
+        self.trim();
+    }
+
+    /// The finished pictures: how many, and how many bytes.
+    fn held(&self) -> (usize, u64) {
+        self.ready
+            .iter()
+            .filter_map(|(_, p)| p.as_ref().ok())
+            .fold((0, 0), |(n, b), p| (n + 1, b + p.rgba.len() as u64))
+    }
+
+    /// Lets go of finished pictures until they fit: first those nobody asked for lately, the oldest
+    /// first, then the one wanted last. What a caller is waiting for stays.
+    fn trim(&mut self) {
+        let room = self.share.bytes() / 2;
+        loop {
+            let (n, bytes) = self.held();
+            if n <= 1 || (bytes <= room && n <= MOST_READY) {
+                break;
+            }
+            if !self.let_go(true) {
+                break;
+            }
+        }
+        // (Reasons are small, but not for ever.)
+        while self.ready.len() > 64 {
             self.ready.pop_front();
         }
+    }
+
+    /// Lets go of one finished picture: the oldest nobody asked for lately, or (`even_wanted`) the
+    /// one wanted last. False: there is none.
+    fn let_go(&mut self, even_wanted: bool) -> bool {
+        let free = |(s, p): &(Shot, Finished)| p.is_ok() && !self.calls.contains(s);
+        let after = |s: &Shot| self.next_wanted.iter().position(|k| *k == s.index);
+        let unwanted = self.ready.iter().position(|r| free(r) && after(&r.0).is_none());
+        let last = || {
+            let all = self.ready.iter().enumerate().filter(|(_, r)| free(r));
+            all.max_by_key(|(_, r)| after(&r.0)).map(|(i, _)| i).filter(|_| even_wanted)
+        };
+        let Some((_, Ok(p))) = unwanted.or_else(last).and_then(|i| self.ready.remove(i)) else { return false };
+        Picture::done(p.rgba);
+        true
+    }
+
+    fn work(&mut self) {
+        if self.end.is_none() && !std::mem::replace(&mut self.at_work, true) {
+            self.share.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Lets go of every picture: nobody is asking.
+    fn rest(&mut self) {
+        if std::mem::take(&mut self.at_work) {
+            self.share.0.fetch_sub(1, Ordering::Relaxed);
+        }
+        self.wishes.clear();
+        self.next_wanted.clear();
+        self.ready.retain(|(_, p)| p.is_err());
     }
 }
 
@@ -229,13 +328,9 @@ fn frame_bytes(clip: &ClipInfo, scale: u32) -> u64 {
     (u64::from(scaled(clip.width, scale)) * u64::from(scaled(clip.height, scale)) * 8).max(1)
 }
 
-/// How many pictures of this size are developed at once.
-pub fn at_once(clip: &ClipInfo, scale: u32) -> usize {
-    (IN_FLIGHT_BYTES / frame_bytes(clip, scale)).clamp(1, 4) as usize
-}
-
-fn kept(clip: &ClipInfo, scale: u32) -> usize {
-    (READY_BYTES / frame_bytes(clip, scale)).clamp(2, 12) as usize
+/// How many pictures of this size are developed at once in a share of the memory.
+fn at_once(clip: &ClipInfo, scale: u32, share: u64) -> usize {
+    (share / 2 / frame_bytes(clip, scale)).clamp(1, MOST_AT_ONCE) as usize
 }
 
 struct Session {
@@ -270,7 +365,7 @@ fn start(bridge: &Bridge) -> Result<(std::process::Child, ProcessTree)> {
 }
 
 impl Session {
-    fn new(clip: Clip, suspects: HashSet<u64>) -> (Arc<Session>, Receiver<(Ask, Vec<u8>)>) {
+    fn new(clip: Clip, suspects: HashSet<u64>, share: Arc<Share>) -> (Arc<Session>, Receiver<(Ask, Vec<u8>)>) {
         let (to, asks) = channel();
         let now = Instant::now();
         let _ = to.send((Ask::Open { id: 1 }, wire::path_bytes(&clip.path)));
@@ -280,6 +375,10 @@ impl Session {
             waiting: Vec::new(),
             ready: VecDeque::new(),
             wishes: VecDeque::new(),
+            next_wanted: Vec::new(),
+            calls: Vec::new(),
+            at_work: false,
+            share,
             suspects,
             next: 2,
             heard: now,
@@ -310,8 +409,8 @@ impl Session {
                 st.end = Some(why);
             }
             st.to = None;
+            st.rest();
             st.ready.clear();
-            st.wishes.clear();
             st.tree.take()
         };
         self.changed.notify_all();
@@ -375,7 +474,7 @@ impl Session {
                 }
                 _ => 0,
             };
-            let (answer, body) = match wire::read::<Answer>(out, room) {
+            let (answer, body) = match wire::read_with::<Answer>(out, room, |n| SPARE.take(n)) {
                 Ok(Some(a)) => a,
                 Ok(None) => return End::Crash("Blackmagic's library stopped working while it read this clip.".into()),
                 Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
@@ -413,6 +512,15 @@ impl Session {
                     let shot = st.waiting.swap_remove(at).shot;
                     let unapplied = KEYS.iter().copied().filter(|k| unapplied.iter().any(|u| u == k)).collect();
                     st.finish(shot, Ok(Picture { width, height, rgba: body, unapplied }));
+                    st.pump();
+                }
+                Answer::Dropped { id } => {
+                    let Some(at) = st.waiting.iter().position(|w| w.id == id) else {
+                        return End::Crash(format!("{LABEL} answered what was not asked."));
+                    };
+                    let shot = st.waiting.swap_remove(at).shot;
+                    let index = shot.index;
+                    st.finish(shot, Err(Error::Dropped(index)));
                     st.pump();
                 }
                 Answer::Error { id, why } => {
@@ -469,7 +577,10 @@ impl Session {
     }
 }
 
-const KEYS: [&str; 7] = ["iso", "exposure", "kelvin", "tint", "colorSpace", "gamma", "highlightRecovery"];
+/// What a library may answer that it did not take: [`crate::RawSettings`]'s names, and the switching
+/// off of what else would change the picture's colours.
+const KEYS: [&str; 9] =
+    ["iso", "exposure", "kelvin", "tint", "colorSpace", "gamma", "highlightRecovery", "clipLut", "gamutCompression"];
 
 fn other_protocol(theirs: u32) -> String {
     format!(
@@ -478,7 +589,7 @@ fn other_protocol(theirs: u32) -> String {
 }
 
 fn tidy(l: LibraryInfo) -> LibraryInfo {
-    LibraryInfo { version: plain(&l.version), interface: plain(&l.interface) }
+    LibraryInfo { version: plain(&l.version), interface: plain(&l.interface), ..l }
 }
 
 /// What a clip says about itself, if it can be so.
@@ -513,6 +624,7 @@ struct Inner {
     limits: Limits,
     sessions: HashMap<Clip, Arc<Session>>,
     trouble: HashMap<Clip, Trouble>,
+    share: Arc<Share>,
     tending: bool,
 }
 
@@ -540,7 +652,8 @@ pub fn pool() -> &'static Pool {
 
 impl Pool {
     pub fn new(limits: Limits) -> Pool {
-        let inner = Inner { limits, sessions: HashMap::new(), trouble: HashMap::new(), tending: false };
+        let (sessions, trouble) = (HashMap::new(), HashMap::new());
+        let inner = Inner { limits, sessions, trouble, share: Arc::default(), tending: false };
         Pool { inner: Arc::new(Mutex::new(inner)) }
     }
 
@@ -562,12 +675,19 @@ impl Pool {
             .collect()
     }
 
-    /// Ends every process now.
+    /// The bytes of pictures all clips hold now.
+    pub fn held(&self) -> u64 {
+        lock(&self.inner).sessions.values().map(|s| lock(&s.state).held().1).sum()
+    }
+
+    /// Ends every process now: no clip is open any more. (One that is wanted after that, by an
+    /// export say, starts again.)
     pub fn end_all(&self) {
         let all: Vec<_> = lock(&self.inner).sessions.drain().map(|(_, s)| s).collect();
         for s in all {
             s.end(End::Unused);
         }
+        SPARE.clear();
     }
 
     /// What a clip says about itself, and the library that read it.
@@ -579,7 +699,7 @@ impl Pool {
     /// `export`: waits longer, and tries again where the monitor would pause.
     pub fn frame(&self, clip: &Clip, shot: &Shot, ahead: &[u64], export: bool, cancel: &AtomicBool) -> Result<Picture> {
         let mut told = false;
-        self.with(clip, export, cancel, Some(shot.index), |fresh, st| {
+        self.with(clip, export, cancel, Some(shot), |fresh, st| {
             if fresh {
                 told = false;
             }
@@ -591,15 +711,20 @@ impl Pool {
                 st.ask(shot.clone());
             }
             if !std::mem::replace(&mut told, true) {
+                st.work();
+                st.calls.push(shot.clone());
                 wish(st, shot, ahead);
+                st.trim();
                 st.pump();
             }
             let at = st.ready.iter().position(|(s, _)| s == shot)?;
             // A picture is the caller's now (it is large); why there is none stays known here.
-            match &st.ready[at].1 {
+            let taken = match &st.ready[at].1 {
                 Err(e) => Some(Err(e.clone())),
                 Ok(_) => st.ready.remove(at).map(|(_, p)| p),
-            }
+            };
+            st.pump();
+            taken
         })
     }
 
@@ -607,8 +732,11 @@ impl Pool {
     pub fn prefetch(&self, clip: &Clip, shot: &Shot, ahead: &[u64]) {
         if let Ok(Some(s)) = self.session(clip, false) {
             let mut st = lock(&s.0.state);
+            st.work();
             wish(&mut st, shot, ahead);
+            st.next_wanted.insert(0, shot.index);
             st.wishes.push_front(shot.clone());
+            st.trim();
             st.pump();
         }
     }
@@ -620,7 +748,7 @@ impl Pool {
         clip: &Clip,
         export: bool,
         cancel: &AtomicBool,
-        wanted: Option<u64>,
+        wanted: Option<&Shot>,
         mut done: impl FnMut(bool, &mut State) -> Option<Result<T>>,
     ) -> Result<T> {
         let limits = lock(&self.inner).limits;
@@ -641,13 +769,20 @@ impl Pool {
                 continue;
             };
             let mut fresh = true;
-            match s.0.wait(silence, limits.start, cancel, |st| done(std::mem::take(&mut fresh), st)) {
+            let got = s.0.wait(silence, limits.start, cancel, |st| done(std::mem::take(&mut fresh), st));
+            if let Some(shot) = wanted {
+                let mut st = lock(&s.0.state);
+                if let Some(at) = st.calls.iter().position(|c| c == shot) {
+                    st.calls.swap_remove(at);
+                }
+            }
+            match got {
                 Ok(r) => return r,
                 Err(None) => return Err(Error::Cancelled),
                 Err(Some(End::Unused)) => {}
                 Err(Some(End::Crash(why))) => {
                     if std::mem::replace(&mut again, true) {
-                        let at = wanted.map(|n| format!(" (frame {n})")).unwrap_or_default();
+                        let at = wanted.map(|s| format!(" (frame {})", s.index)).unwrap_or_default();
                         return Err(Error::Decoder(format!("{}{at}", why.trim_end_matches('.'))));
                     }
                 }
@@ -701,7 +836,7 @@ impl Pool {
                 (None, None)
             } else {
                 let suspects = inner.trouble.get(clip).map(|t| t.suspects.clone()).unwrap_or_default();
-                let (s, asks) = Session::new(clip.clone(), suspects);
+                let (s, asks) = Session::new(clip.clone(), suspects, inner.share.clone());
                 lock(&s.state).users = 1;
                 inner.sessions.insert(clip.clone(), s.clone());
                 if !std::mem::replace(&mut inner.tending, true) {
@@ -720,11 +855,10 @@ impl Pool {
     }
 }
 
-/// What to ask for next: `ahead`, as many as are kept beside the one shown.
+/// What to ask for next: `ahead`, as many as may be kept beside the one shown.
 fn wish(st: &mut State, shot: &Shot, ahead: &[u64]) {
-    let most = st.open.as_ref().map_or(2, |(c, _)| kept(c, shot.scale)) - 1;
-    st.wishes =
-        ahead.iter().filter(|&&n| n != shot.index).take(most).map(|&index| Shot { index, ..shot.clone() }).collect();
+    st.next_wanted = ahead.iter().copied().filter(|n| *n != shot.index).take(MOST_READY - 1).collect();
+    st.wishes = st.next_wanted.iter().map(|&index| Shot { index, ..shot.clone() }).collect();
 }
 
 impl Inner {
@@ -766,9 +900,16 @@ fn tend(pool: Weak<Mutex<Inner>>) {
                 let mut inner = lock(&p);
                 let idle = inner.limits.idle;
                 gone.extend(inner.sessions.extract_if(|_, s| {
-                    let st = lock(&s.state);
-                    st.users == 0 && st.used.elapsed() > idle
+                    let mut st = lock(&s.state);
+                    let unused = st.used.elapsed();
+                    if st.users == 0 && unused > REST.min(idle) {
+                        st.rest();
+                    }
+                    st.users == 0 && unused > idle
                 }));
+                if inner.share.0.load(Ordering::Relaxed) == 0 {
+                    SPARE.clear();
+                }
                 if inner.sessions.is_empty() {
                     inner.tending = false;
                 }
@@ -862,25 +1003,29 @@ pub fn known_libraries() -> Vec<PathBuf> {
     out.iter().map(|d| d.join("libBlackmagicRawAPI.so")).collect()
 }
 
-/// Whether Splice can use a library: starts the bridge with it, once per version of either file.
+/// Whether Splice can use a library: starts the bridge with it, once per version of either file. (A
+/// second caller waits for the same answer; another library's is not held up.)
 pub fn hello(bridge: &Bridge) -> std::result::Result<LibraryInfo, String> {
     type Key = (Bridge, Option<crate::sequence::Stamp>, Option<crate::sequence::Stamp>);
-    type Known = HashMap<Key, (Instant, std::result::Result<LibraryInfo, String>)>;
-    static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
+    type Told = Arc<Mutex<Option<(Instant, std::result::Result<LibraryInfo, String>)>>>;
+    static KNOWN: Mutex<Option<HashMap<Key, Told>>> = Mutex::new(None);
     let key = (bridge.clone(), crate::sequence::stamp(&bridge.program), crate::sequence::stamp(&bridge.library));
-    // (Held while it is asked: a second caller waits for the same answer.)
-    let mut known = lock(&KNOWN);
-    let known = known.get_or_insert_default();
-    if let Some((at, r)) = known.get(&key)
+    let told = {
+        let mut known = lock(&KNOWN);
+        let known = known.get_or_insert_default();
+        if known.len() >= 64 && !known.contains_key(&key) {
+            known.clear();
+        }
+        known.entry(key).or_default().clone()
+    };
+    let mut told = lock(&told);
+    if let Some((at, r)) = &*told
         && (r.is_ok() || at.elapsed() < Duration::from_secs(60))
     {
         return r.clone();
     }
     let r = ask_hello(bridge);
-    if known.len() >= 64 {
-        known.clear();
-    }
-    known.insert(key, (Instant::now(), r.clone()));
+    *told = Some((Instant::now(), r.clone()));
     r
 }
 
@@ -921,11 +1066,33 @@ pub struct Found {
     pub why: Option<String>,
 }
 
-/// Looks for a library Splice can use: `named` alone (one the user chose), else the first of the
-/// known places' that works.
+/// The newest of several libraries that work: those with the latest interface, of these the highest
+/// release. If one of these names no release, the numbers do not tell them apart, and the latest
+/// file date does (installers keep the publisher's). Of equals the first.
+fn newest(all: &[(LibraryInfo, Option<SystemTime>)]) -> usize {
+    let generation = all.iter().map(|a| a.0.generation).max().unwrap_or(0);
+    let numbers: Vec<_> = all.iter().map(|a| release_number(&a.0.version)).collect();
+    let of_it = || (0..all.len()).filter(|&i| all[i].0.generation == generation);
+    let told = of_it().all(|i| numbers[i].is_some());
+    let rank = |i: usize| (numbers[i].as_ref().filter(|_| told), all[i].1);
+    of_it().reduce(|best, i| if rank(i) > rank(best) { i } else { best }).unwrap_or(0)
+}
+
+/// Looks for a library Splice can use: `named` alone (one the user chose), else the newest of the
+/// known places' that work.
 pub fn find(named: Option<&Path>) -> Found {
-    let places = named.map_or_else(known_libraries, |n| vec![n.to_path_buf()]);
-    let there: Vec<PathBuf> = places.into_iter().filter(|p| p.is_file()).collect();
+    find_in(named.map_or_else(known_libraries, |n| vec![n.to_path_buf()]))
+}
+
+/// [`find`], in these places.
+pub fn find_in(places: Vec<PathBuf>) -> Found {
+    let mut there: Vec<PathBuf> = Vec::new();
+    for p in places.into_iter().filter(|p| p.is_file()) {
+        // (One file under two names, as a linked folder gives, is one library.)
+        if !there.iter().any(|t| crate::vendor::resolve_path(t) == crate::vendor::resolve_path(&p)) {
+            there.push(p);
+        }
+    }
     let mut found = Found { library: there.first().cloned(), ..Found::default() };
     if there.is_empty() {
         return found;
@@ -935,14 +1102,34 @@ pub fn find(named: Option<&Path>) -> Found {
             Some("The splice-braw program, which belongs beside Splice, is missing: install Splice again.".into());
         return found;
     };
-    for library in there {
-        let bridge = Bridge { program: program.clone(), library: library.clone() };
-        match hello(&bridge) {
-            Ok(info) => return Found { bridge: Some(bridge), info: Some(info), library: Some(library), why: None },
+    let bridges: Vec<Bridge> = there.into_iter().map(|library| Bridge { program: program.clone(), library }).collect();
+    // Side by side: one that takes long does not hold up the others.
+    let answers: Vec<_> = std::thread::scope(|s| {
+        let asked: Vec<_> = bridges.iter().map(|b| s.spawn(|| hello(b))).collect();
+        asked.into_iter().map(|a| a.join().unwrap_or_else(|_| Err("It could not be asked.".into()))).collect()
+    });
+    let (mut works, mut info) = (Vec::new(), Vec::new());
+    for (bridge, answer) in bridges.into_iter().zip(answers) {
+        match answer {
+            Ok(i) => {
+                let date = std::fs::metadata(&bridge.library).and_then(|m| m.modified()).ok();
+                works.push(bridge);
+                info.push((i, date));
+            }
             Err(why) => found.why = found.why.or(Some(why)),
         }
     }
-    found
+    if works.is_empty() {
+        return found;
+    }
+    let best = newest(&info);
+    let bridge = works.swap_remove(best);
+    Found {
+        library: Some(bridge.library.clone()),
+        bridge: Some(bridge),
+        info: Some(info.swap_remove(best).0),
+        why: None,
+    }
 }
 
 #[cfg(test)]
@@ -982,10 +1169,101 @@ mod tests {
     #[test]
     fn as_many_pictures_at_once_as_there_is_room_for() {
         let c = |width, height| ClipInfo { width, height, ..ClipInfo::default() };
-        assert_eq!((at_once(&c(1920, 1080), 1), kept(&c(1920, 1080), 1)), (4, 12));
-        assert_eq!((at_once(&c(3840, 2160), 1), kept(&c(3840, 2160), 1)), (4, 6));
-        assert_eq!((at_once(&c(6144, 3456), 1), kept(&c(6144, 3456), 1)), (2, 2));
-        assert_eq!((at_once(&c(6144, 3456), 2), kept(&c(6144, 3456), 2)), (4, 9));
-        assert_eq!((at_once(&c(16384, 16384), 1), kept(&c(16384, 16384), 1)), (1, 2));
+        let (one, nine) = (HELD_BYTES, HELD_BYTES / 9);
+        assert_eq!(at_once(&c(1920, 1080), 1, one), 4);
+        assert_eq!((at_once(&c(3840, 2160), 1, one), at_once(&c(3840, 2160), 1, nine)), (4, 1));
+        assert_eq!((at_once(&c(6144, 3456), 1, one), at_once(&c(6144, 3456), 2, nine)), (2, 1));
+        assert_eq!(at_once(&c(16384, 16384), 1, one), 1);
+    }
+
+    #[test]
+    fn the_newest_library_is_taken() {
+        let l = |version: &str, generation, date: u64| {
+            let info = LibraryInfo { version: version.into(), interface: String::new(), generation };
+            (info, Some(SystemTime::UNIX_EPOCH + Duration::from_secs(date)))
+        };
+        for (all, want, why) in [
+            (vec![l("3.4", 3, 9), l("6.0.1", 6, 1), l("5.1", 3, 5)], 1, "the highest number"),
+            (vec![l("4.10", 3, 1), l("4.9", 3, 9)], 0, "numbers, not letters"),
+            (vec![l("5.1", 3, 9), l("", 6, 1)], 1, "the later interface, though it names no release"),
+            (vec![l("6.0", 6, 5), l("", 6, 9), l("6.0.1", 6, 1)], 1, "the file's date, when a number is missing"),
+            (vec![l("6.0", 6, 1), l("6.0", 6, 9)], 1, "the same number: the date"),
+            (vec![l("6.0", 6, 1), l("6.0", 6, 1)], 0, "equals: the first"),
+        ] {
+            assert_eq!(newest(&all), want, "{why}");
+        }
+    }
+
+    /// Hears `wire` as a bridge's whole output, with pictures 0 to 3 of a 640 × 360 clip asked for.
+    fn hear(wire: &[u8]) -> (End, usize) {
+        let clip = Clip { bridge: Bridge { program: "p".into(), library: "l".into() }, path: "c".into(), identity: 1 };
+        let (s, _asks) = Session::new(clip, HashSet::new(), Arc::default());
+        for index in 0..4 {
+            lock(&s.state).ask(Shot { index, scale: 1, look: Look::default() });
+        }
+        let end = s.answers(&mut &*wire);
+        let n = lock(&s.state).held().0;
+        (end, n)
+    }
+
+    fn told(heads: &[(Answer, usize)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (a, len) in heads {
+            wire::write(&mut out, a, &vec![7; *len]).unwrap();
+        }
+        out
+    }
+
+    /// A bridge that lies about anything is stopped, in words, and no picture of the lie is kept.
+    #[test]
+    fn a_bridge_that_lies_is_not_believed() {
+        let ready = || (Answer::Ready { protocol: PROTOCOL, library: LibraryInfo::default() }, 0);
+        let info = ClipInfo { width: 640, height: 360, rate: 24.0, frames: 48, ..ClipInfo::default() };
+        let clip = |c: ClipInfo| (Answer::Clip { id: 1, clip: c }, 0);
+        let whole = 640 * 360 * 8;
+        let frame =
+            |id, index, width, height, len| (Answer::Frame { id, index, width, height, unapplied: vec![] }, len);
+        // The truth first. (Questions are numbered from 2.)
+        let good = [ready(), clip(info.clone()), frame(2, 0, 640, 360, whole), frame(4, 2, 640, 360, whole)];
+        let (end, n) = hear(&told(&good));
+        assert!(matches!(&end, End::Crash(w) if w.contains("stopped working")) && n == 2, "{end:?} {n}");
+
+        for wrong in [
+            ClipInfo { width: 0, ..info.clone() },
+            ClipInfo { height: MAX_SIDE + 1, ..info.clone() },
+            ClipInfo { frames: 0, ..info.clone() },
+            ClipInfo { frames: 1 << 63, ..info.clone() },
+            ClipInfo { rate: -24.0, ..info.clone() },
+            ClipInfo { rate: 0.0, ..info.clone() },
+            ClipInfo { rate: 1e9, ..info.clone() },
+        ] {
+            let (end, _) = hear(&told(&[ready(), clip(wrong.clone())]));
+            assert!(matches!(&end, End::Refused(w) if w.contains("nothing usable")), "{wrong:?}: {end:?}");
+        }
+        let c = || clip(info.clone());
+        for (what, lie) in [
+            ("a clip before the library", vec![c()]),
+            ("a second clip", vec![ready(), c(), c()]),
+            ("another number", vec![ready(), c(), frame(2, 1, 640, 360, whole)]),
+            ("a question nobody asked", vec![ready(), c(), frame(9, 0, 640, 360, whole)]),
+            ("another size", vec![ready(), c(), frame(2, 0, 656, 360, 656 * 360 * 8)]),
+            ("too short", vec![ready(), c(), frame(2, 0, 640, 360, whole - 8)]),
+            ("none at all", vec![ready(), c(), frame(2, 0, 640, 360, 0)]),
+            ("too long", vec![ready(), c(), frame(2, 0, 640, 360, whole + 8)]),
+            ("dropped, unasked", vec![ready(), c(), (Answer::Dropped { id: 9 }, 0)]),
+            ("an error, unasked", vec![ready(), c(), (Answer::Error { id: 9, why: "x".into() }, 0)]),
+        ] {
+            let (end, n) = hear(&told(&lie));
+            assert!(matches!(&end, End::Crash(w) if !w.contains("stopped working")), "{what}: {end:?}");
+            assert_eq!(n, 0, "{what}");
+        }
+        // Twice the same.
+        let twice = [ready(), c(), frame(2, 0, 640, 360, whole), frame(2, 0, 640, 360, whole)];
+        assert!(
+            matches!(hear(&told(&twice)), (End::Crash(w), 1) if w.contains("cannot use") || w.contains("not asked"))
+        );
+        // Another protocol.
+        let other = (Answer::Ready { protocol: PROTOCOL + 1, library: LibraryInfo::default() }, 0);
+        assert!(matches!(hear(&told(&[other])).0, End::Refused(w) if w.contains("another version")));
     }
 }

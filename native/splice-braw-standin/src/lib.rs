@@ -28,23 +28,30 @@ pub enum Release {
     Seven,
     /// 7.0 that names 6.0's interface but calls back through another table: refused.
     Moved,
-    /// 7.0 that never answers the proof: refused.
+    /// 7.0 that never answers the proof, which says nothing against it: used.
     Mute,
+    /// 6.0's and 5.x's interface, and no usable number from either method: used.
+    SixUnnamed,
+    FiveUnnamed,
     /// 8.0 with an interface nobody knows: refused.
     Unknown,
     /// Goes down as soon as it is loaded.
     Broken,
 }
 
-const RELEASES: [(Release, &str); 8] = [
-    (Release::Six, "6.0.1"),
-    (Release::Five, "5.1"),
-    (Release::Two, "2.8"),
-    (Release::Seven, "7.0"),
-    (Release::Moved, "7.0"),
-    (Release::Mute, "7.0"),
-    (Release::Unknown, "8.0"),
-    (Release::Broken, "6.0"),
+/// What each answers `GetVersion` and `GetCameraSupportVersion` with. The real 5.0 and 6.0 are said to
+/// answer the first with "0.0" (braw-rs).
+const RELEASES: [(Release, &str, &str); 10] = [
+    (Release::Six, "0.0", "6.0.1"),
+    (Release::Five, "0.0", "5.1"),
+    (Release::Two, "2.8", ""),
+    (Release::Seven, "7.0", "0.0"),
+    (Release::Moved, "0.0", "7.0"),
+    (Release::Mute, "0.0", "7.0"),
+    (Release::Unknown, "0.0", "8.0"),
+    (Release::Broken, "6.0", "6.0"),
+    (Release::SixUnnamed, "0.0", "0.0"),
+    (Release::FiveUnnamed, "0.0", ""),
 ];
 
 /// What this crate is made from, as a number: [`install`] takes the library built from the same.
@@ -74,7 +81,7 @@ static MARK: [u8; 33] = {
     m
 };
 
-fn release() -> (Release, &'static str) {
+fn release() -> (Release, &'static str, &'static str) {
     // (Read so that it is the file's byte, not one the compiler knows.)
     let at = std::hint::black_box(&MARK)[32].wrapping_sub(b'0');
     RELEASES[usize::from(at).min(RELEASES.len() - 1)]
@@ -110,15 +117,22 @@ pub fn file_name() -> &'static str {
     if cfg!(windows) { "BlackmagicRawAPI.dll" } else { "libBlackmagicRawAPI.so" }
 }
 
-/// Puts the library into `folder` under its real name, as `release`.
+/// The part it loads by its bare name when it starts, as the real one loads its decoders.
+pub fn part_name() -> &'static str {
+    if cfg!(windows) { "DecoderStandin.dll" } else { "libDecoderStandin.so" }
+}
+
+/// Puts the library into `folder` under its real name, as `release`, with its part beside it.
 pub fn install(folder: &Path, release: Release) -> PathBuf {
     let (mut bytes, at) = built();
-    let number = RELEASES.iter().position(|(r, _)| *r == release).expect("listed") as u8;
+    let number = RELEASES.iter().position(|(r, ..)| *r == release).expect("listed") as u8;
     for i in at {
         bytes[i] = b'0' + number;
     }
     std::fs::create_dir_all(folder).expect("a folder for the stand-in");
     let to = folder.join(file_name());
+    // (Any library will do as the part.)
+    std::fs::write(folder.join(part_name()), &bytes).expect("the stand-in's part");
     std::fs::write(&to, bytes).expect("a copy of the stand-in");
     to
 }
@@ -146,11 +160,13 @@ pub enum Fault {
     Index,
     /// Success, and no picture.
     Null,
+    /// Developing fails with the code that means a dropped frame when reading.
+    Odd,
     /// Called back twice.
     Twice,
 }
 
-const FAULTS: [(Fault, &str); 11] = [
+const FAULTS: [(Fault, &str); 12] = [
     (Fault::Read, "read"),
     (Fault::Dropped, "dropped"),
     (Fault::Develop, "develop"),
@@ -161,6 +177,7 @@ const FAULTS: [(Fault, &str); 11] = [
     (Fault::Format, "format"),
     (Fault::Index, "index"),
     (Fault::Null, "null"),
+    (Fault::Odd, "odd"),
     (Fault::Twice, "twice"),
 ];
 
@@ -181,7 +198,7 @@ pub struct ClipFile {
     pub chatty: bool,
     pub faults: Vec<(u64, Fault)>,
     /// Frame settings it refuses, and ones it takes but changes ("iso", "exposure", …).
-    /// "smaller": every size but the full one.
+    /// "smaller": every size but the full one. "clipLut", "gamutCompression": switching them off.
     pub refuses: Vec<&'static str>,
     pub bends: Vec<&'static str>,
     /// "", "fail", "hang" or "crash".

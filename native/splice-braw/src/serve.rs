@@ -3,24 +3,33 @@
 use std::io::BufWriter;
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::time::Duration;
 
 use splice_raw::bridge::wire::{self, Answer, Ask, MAX_PATH, PROTOCOL};
 
-use crate::library::{self, Done, Library};
+use crate::library::{self, Done, Library, Miss, SPARE};
 
 type Out = (Answer, Vec<u8>);
 
 /// Writes answers one after the other until nobody is left to give any.
 fn write_all(out: std::fs::File, answers: Receiver<Out>) -> ! {
     let mut out = BufWriter::with_capacity(1 << 16, out);
-    for (answer, body) in answers {
+    loop {
+        let (answer, body) = match answers.recv_timeout(Duration::from_secs(2)) {
+            Ok(a) => a,
+            Err(RecvTimeoutError::Timeout) => {
+                SPARE.clear();
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => library::leave(0),
+        };
         if wire::write(&mut out, &answer, &body).is_err() {
             // Splice has gone.
             library::leave(0);
         }
+        SPARE.give(body);
     }
-    library::leave(0)
 }
 
 pub fn serve(path: &Path) -> ExitCode {
@@ -43,7 +52,8 @@ pub fn serve(path: &Path) -> ExitCode {
                     let (index, width, height, unapplied) = (p.index, p.width, p.height, p.unapplied);
                     (Answer::Frame { id, index, width, height, unapplied }, p.rgba)
                 }
-                Err(why) => (Answer::Error { id, why }, Vec::new()),
+                Err(Miss::Dropped) => (Answer::Dropped { id }, Vec::new()),
+                Err(Miss::Failed(why)) => (Answer::Error { id, why }, Vec::new()),
             });
         }
     });

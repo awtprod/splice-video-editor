@@ -12,9 +12,10 @@
 //! | 3.0 to 5.x | `558ABA39…` | |
 //! | 6.0 | `C25C15E2…` | the codec's methods after the fourth, and the callback's |
 //!
-//! The callback's own identifier did not change with its table, which is why the codec's decides. A
-//! release newer than those known, with a codec of a known kind, must first prove where it calls:
-//! [`Library::prove`].
+//! The callback's own identifier did not change with its table, which is why the codec's decides: it
+//! changed whenever either table did. The release's *number* decides nothing by itself, because
+//! real libraries are known to answer `GetVersion` with "0.0" ([`version_of`]). Only a library that
+//! names a number above those known is asked, too, where it calls: [`Library::prove`].
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -25,7 +26,9 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use splice_raw::bridge::wire::{ClipInfo, LibraryInfo, Look, MAX_SIDE, fits, plain};
+use splice_raw::bridge::wire::{
+    ClipInfo, LibraryInfo, Look, MAX_SIDE, Spare, UPDATE_SPLICE, fits, plain, release_number,
+};
 
 /// A result code: below zero is a failure (the numbers differ between systems).
 type Code = i32;
@@ -63,8 +66,10 @@ struct Kind {
     name: &'static str,
     codec: u128,
     clip_look: u128,
-    /// Releases (their first number) seen with this interface: no proof is asked of these.
-    known: (u32, u32),
+    /// The first release with this interface, and the last known to have it (its first two numbers;
+    /// any second one for `u32::MAX`).
+    generation: u32,
+    last: (u32, u32),
     set_callback: usize,
     prepare: usize,
     /// Where the callback is called for a finished picture, and for a prepared pipeline.
@@ -77,7 +82,8 @@ const KINDS: [Kind; 2] = [
         name: "6.0",
         codec: CODEC_6,
         clip_look: CLIP_LOOK_6,
-        known: (6, 0),
+        generation: 6,
+        last: (6, 0),
         set_callback: 7,
         prepare: 8,
         process_complete: 6,
@@ -87,7 +93,8 @@ const KINDS: [Kind; 2] = [
         name: "3.0 to 5.x",
         codec: CODEC_3,
         clip_look: CLIP_LOOK_3,
-        known: (3, 5),
+        generation: 3,
+        last: (5, u32::MAX),
         set_callback: 5,
         prepare: 6,
         process_complete: 5,
@@ -96,16 +103,10 @@ const KINDS: [Kind; 2] = [
 ];
 
 impl Kind {
-    /// Whether this interface was published with release `version`.
-    fn knows(&self, version: &str) -> bool {
-        let mut n = version.split(|c: char| !c.is_ascii_digit()).map(|n| n.parse::<u32>().unwrap_or(u32::MAX));
-        let (major, minor) = (n.next().unwrap_or(u32::MAX), n.next().unwrap_or(0));
-        // 6.0 alone; 3.0 up to the last 5.
-        if self.codec == CODEC_6 {
-            (major, minor) == self.known
-        } else {
-            (self.known.0..=self.known.1).contains(&major)
-        }
+    /// Whether a library names a release later than the last known with this interface. One that
+    /// names none does not: its codec's identifier says which interface it has.
+    fn is_newer(&self, version: &str) -> bool {
+        release_number(version).is_some_and(|n| (n[0], n.get(1).copied().unwrap_or(0)) > self.last)
     }
 }
 
@@ -114,6 +115,7 @@ const CREATE_CODEC: usize = 3;
 const OPEN_CLIP: usize = 3;
 const CONFIG_SET_PIPELINE: usize = 3;
 const CONFIG_VERSION: usize = 12;
+const CONFIG_CAMERA_VERSION: usize = 13;
 const CLIP_WIDTH: usize = 3;
 const CLIP_HEIGHT: usize = 4;
 const CLIP_RATE: usize = 5;
@@ -437,7 +439,15 @@ pub struct Picture {
 }
 
 /// A frame asked for with [`Clip::ask`] is finished: its number there, and the picture or why not.
-pub type Done = (u64, Result<Picture, String>);
+pub type Done = (u64, Result<Picture, Miss>);
+
+/// Why there is no picture.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Miss {
+    /// The camera dropped the frame: nothing has failed.
+    Dropped,
+    Failed(String),
+}
 
 /// What the first frame is developed with when nothing is chosen.
 #[derive(Clone, Debug, Default)]
@@ -483,8 +493,19 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Jobs {
     fn fail(&self, w: Wanted, why: String) {
         if let Purpose::Picture { id, .. } = w.purpose {
-            let _ = self.done.send((id, Err(why)));
+            let _ = self.done.send((id, Err(Miss::Failed(why))));
         }
+    }
+
+    fn dropped(&self, w: Wanted) {
+        if let Purpose::Picture { id, .. } = w.purpose {
+            let _ = self.done.send((id, Err(Miss::Dropped)));
+        }
+    }
+
+    /// Whether the library has called back where this kind of it does not ([`Library::prove`]).
+    fn elsewhere(&self, kind: &Kind) -> bool {
+        lock(&self.proof).is_some_and(|at| at != kind.prepared)
     }
 }
 
@@ -583,12 +604,11 @@ unsafe extern "system" fn cb_read(this: Raw, job: Raw, result: Code, frame: Raw)
     let _read = w.job.take();
     let index = w.index;
     if result < 0 || frame.is_null() {
-        let why = if result == UNEXPECTED {
-            format!("Frame {index} was dropped by the camera while it recorded: the clip has no picture there.")
-        } else {
-            format!("Frame {index} could not be read from the clip ({}).", code(result))
-        };
-        return cb.jobs.fail(w, why);
+        // (Only this answer, to reading, means a dropped frame: everything else is a failure.)
+        if result == UNEXPECTED {
+            return cb.jobs.dropped(w);
+        }
+        return cb.jobs.fail(w, format!("Frame {index} could not be read from the clip ({}).", code(result)));
     }
     // SAFETY: a live frame, borrowed for this call; it is asked for the interface first.
     let Some(frame) = (unsafe { query(frame, FRAME) }) else {
@@ -711,7 +731,7 @@ unsafe extern "system" fn cb_processed(this: Raw, job: Raw, result: Code, image:
         unsafe { copy(image, &w.clip, scale, w.index) }
     };
     let unapplied = std::mem::take(&mut w.unapplied);
-    let _ = cb.jobs.done.send((id, picture.map(|p| Picture { unapplied, ..p })));
+    let _ = cb.jobs.done.send((id, picture.map(|p| Picture { unapplied, ..p }).map_err(Miss::Failed)));
 }
 
 /// Copies a finished picture out, once everything it says about itself is what was asked for.
@@ -750,11 +770,14 @@ unsafe fn copy(image: Raw, clip: &ClipInfo, scale: u32, index: u64) -> Result<Pi
     Ok(Picture { index, width: w, height: h, rgba: opaque(rgb), unapplied: Vec::new() })
 }
 
+/// The memory of the pictures that have been sent.
+pub static SPARE: Spare = Spare::new(2);
+
 /// 16-bit RGB with a full alpha beside it. A large picture is shared between a few threads: at 6K
 /// this is the time of a frame on one.
 fn opaque(rgb: &[u8]) -> Vec<u8> {
     const PART: usize = 1 << 20;
-    let mut rgba = vec![0u8; rgb.len() / 6 * 8];
+    let mut rgba = SPARE.take(rgb.len() / 6 * 8);
     let fill = |to: &mut [u8], from: &[u8]| {
         for (to, from) in to.as_chunks_mut::<8>().0.iter_mut().zip(from.as_chunks::<6>().0) {
             to[..6].copy_from_slice(from);
@@ -885,11 +908,12 @@ fn develop(jobs: &Jobs, look: Object, want: &Look) -> Developed {
         Some(Got::Number(n)) if n != 0.0 && want.gamma == "bmd_film_gen5" => set(b"gace", Value::U16(0)),
         _ => true,
     };
-    if !space_set || !squeeze {
-        unapplied.push("colorSpace".to_owned());
-    }
-    if !curve_set || !table {
-        unapplied.push("gamma".to_owned());
+    for (taken, name) in
+        [(space_set, "colorSpace"), (curve_set, "gamma"), (table, "clipLut"), (squeeze, "gamutCompression")]
+    {
+        if !taken {
+            unapplied.push(name.to_owned());
+        }
     }
     if want.clip && !set(b"hlry", Value::U16(u16::from(want.highlight_recovery))) {
         unapplied.push("highlightRecovery".to_owned());
@@ -979,18 +1003,29 @@ impl Library {
         if c < 0 {
             return Err(format!("The Blackmagic RAW library did not start ({}).", code(c)));
         }
-        let library =
-            Library { codec, kind, jobs, info: LibraryInfo { version: plain(&version), interface: kind.name.into() } };
-        if !kind.knows(&version) {
-            library.prove().map_err(|()| unknown(&version))?;
+        let info = LibraryInfo { version: plain(&version), interface: kind.name.into(), generation: kind.generation };
+        let library = Library { codec, kind, jobs, info };
+        if kind.is_newer(&version) {
+            library.prove();
+            if library.jobs.elsewhere(&kind) {
+                return Err(unknown(&version));
+            }
         }
         Ok(library)
     }
 
-    /// A release Splice has not heard of answers a harmless question first: preparing the processor
-    /// (documented: nothing to pass) is answered through the callback's last method. Anything but
-    /// that method, at once, and the library is not used.
-    fn prove(&self) -> Result<(), ()> {
+    /// A release later than those known is asked a harmless question first: preparing the processor
+    /// (documented: nothing to pass) is answered through the callback's last method. An answer in any
+    /// other place means that the callback's table has changed: [`Jobs::elsewhere`], and the library
+    /// is not used.
+    ///
+    /// No answer, or a refusal, says nothing about the table, so it refuses nothing: the method is
+    /// described for graphics processors, and no public program is known that calls it for this
+    /// one. What stands against a changed table then is the codec's identifier, which has changed
+    /// with every change so far; that every place of the callback's table has a function of ours
+    /// which touches nothing; and that a picture is only taken for a job Splice has asked for. What
+    /// is left to go wrong is a clip that gives no pictures, which is said, never a wrong one.
+    fn prove(&self) {
         *lock(&self.jobs.proof) = None;
         // SAFETY: `PreparePipeline` at this kind's slot, with the codec's current pipeline and null
         // for the context and queue, as documented; the last argument is only handed back.
@@ -1002,15 +1037,11 @@ impl Library {
                 )(self.codec.0, CPU, null_mut(), null_mut(), &raw const TOKEN)
             };
         if c < 0 {
-            return Err(());
+            return;
         }
         let seen = lock(&self.jobs.proof);
-        let (seen, _) = self
-            .jobs
-            .proved
-            .wait_timeout_while(seen, Duration::from_secs(5), |s| s.is_none())
-            .unwrap_or_else(PoisonError::into_inner);
-        if *seen == Some(self.kind.prepared) { Ok(()) } else { Err(()) }
+        // (An answer that comes later still counts: every frame looks at it.)
+        drop(self.jobs.proved.wait_timeout_while(seen, Duration::from_secs(1), |s| s.is_none()));
     }
 
     /// Opens a clip. Its `.sidecar`, if there is one beside it, is read by the library itself.
@@ -1071,13 +1102,21 @@ fn unknown(version: &str) -> String {
     let v = plain(version);
     let what = if v.is_empty() { String::new() } else { format!(" ({v})") };
     format!(
-        "This Blackmagic RAW library{what} is of a version Splice does not know yet, so it is not used. Splice knows 3.0 to 6.0."
+        "This Blackmagic RAW library{what} is of a version Splice does not know yet, so it is not used. Splice knows 3.0 to 6.0. {UPDATE_SPLICE}"
     )
 }
 
+/// The release a library names, for people; empty when it names none. `GetVersion` is said to be
+/// answered with "0.0" by the real 5.0 and 6.0 libraries (braw-rs, `src/lib.rs`), which is no
+/// release: then the version of its camera support, whose number is the release's, counts.
 fn version_of(config: &Object) -> String {
-    // SAFETY: a slot of the configuration's interface, which writes a string.
-    unsafe { config.get::<usize>(CONFIG_VERSION).map(|s| text::take(s as text::Str)) }.unwrap_or_default()
+    let named = |slot| {
+        // SAFETY: a slot of the configuration's interface, which writes a string; both methods are
+        // the same in every release from 3.0 on.
+        let v = unsafe { config.get::<usize>(slot).map(|s| text::take(s as text::Str)) }.unwrap_or_default();
+        release_number(&v).is_some().then_some(v)
+    };
+    named(CONFIG_VERSION).or_else(|| named(CONFIG_CAMERA_VERSION)).unwrap_or_default()
 }
 
 /// The callback's functions, in the places this kind of library calls them at.
@@ -1135,6 +1174,9 @@ impl Clip {
     pub fn ask(&mut self, id: u64, index: u64, scale: u32, look: &Look) -> Result<(), String> {
         if index >= self.info.frames {
             return Err(format!("The clip has no frame {index}."));
+        }
+        if self.jobs.elsewhere(&self.kind) {
+            return Err(unknown(""));
         }
         if ![1, 2, 4, 8].contains(&scale) {
             return Err("There is no such picture size.".into());
@@ -1360,19 +1402,22 @@ mod tests {
     }
 
     #[test]
-    fn only_published_releases_go_without_a_proof() {
+    fn only_a_release_above_the_known_ones_is_asked_for_a_proof() {
         for (version, six, three) in [
-            ("6.0", true, false),
-            ("6.0.1", true, false),
-            ("6.1", false, false),
-            ("7.0", false, false),
-            ("5.1", false, true),
-            ("3.0.1", false, true),
+            ("6.0", false, true),
+            ("6.0.1", false, true),
+            ("6.1", true, true),
+            ("7.0", true, true),
+            ("5.1", false, false),
+            ("5.99", false, false),
+            ("3.0.1", false, false),
             ("2.8", false, false),
+            // No number: the codec's identifier is what is believed.
             ("", false, false),
+            ("0.0", false, false),
             ("beta", false, false),
         ] {
-            assert_eq!((KINDS[0].knows(version), KINDS[1].knows(version)), (six, three), "{version:?}");
+            assert_eq!((KINDS[0].is_newer(version), KINDS[1].is_newer(version)), (six, three), "{version:?}");
         }
     }
 }

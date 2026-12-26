@@ -17,8 +17,8 @@ crate-type = ["cdylib", "rlib"]
 serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-# BSTR (MIT OR Apache-2.0).
-windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
+# BSTR and loading a part of itself (MIT OR Apache-2.0).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
 
 [lints]
 workspace = true
