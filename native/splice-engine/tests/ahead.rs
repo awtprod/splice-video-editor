@@ -335,6 +335,12 @@ fn changes(dir: &Path) -> (Vec<(&'static str, ValidProject)>, Vec<PathBuf>) {
         ),
         ("cuts in a nested sequence", make(nested.clone(), clips(json!({})), json!({}))),
         ("cuts in one that plays faster", make(nested.clone(), clips(fast), json!({}))),
+        ("a cut in one before it begins", {
+            // (Its second look is over when the transition to it is.)
+            let begins = json!({"in": 4.2, "transition": "dissolve", "transitionDuration": 1, "transitionBefore": 0.5});
+            let clips = vec![long("c", "a", 0.0, 4.0, json!({})), long("d", "n", 4.0, 1.5, begins)];
+            make(nested.clone(), clips, json!({}))
+        }),
         ("cuts in one that plays backwards", make(nested, clips(json!({"reverse": true})), json!({}))),
         ("cuts in one in another", make(twice, vec![long("c", "m", 0.0, 6.0, json!({}))], json!({}))),
     ];

@@ -1170,11 +1170,9 @@ pub(crate) fn lead_and_tail(project: &Project, clip: &Clip) -> (Time, Time) {
     (of(clip).before, next.map_or(Time::ZERO, |t| (t.duration - t.before).max(Time::ZERO)))
 }
 
-/// When the clip's transition begins and ends (the same time: it has none).
-pub(crate) fn transition_span(clip: &Clip) -> (Time, Time) {
-    let t = transition_of(clip, &mut Vec::new());
-    let start = clip.start - t.before;
-    (start, if t.kind == Kind::None { start } else { start + t.duration })
+/// How much earlier than its start a clip draws.
+pub(crate) fn lead(clip: &Clip) -> Time {
+    transition_of(clip, &mut Vec::new()).before
 }
 
 /// The number of the frame shown at `time` (on the container's clock) of a file whose pictures

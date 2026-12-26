@@ -322,19 +322,18 @@ fn likely_colours() -> Vec<(Option<LayerColour>, Option<splice_render::Finish>)>
     ]
 }
 
-/// The frames of a sequence at which what one of its clips takes can change: where it begins and
-/// ends and its transition does, at its keyframes, right after them and on the way from one to the
-/// next, and, for a nested sequence, where that is so inside it. `nests`: those of the nested
+/// The frames of a sequence at which what one of its clips takes can change: where it (or the
+/// transition to it, which itself takes nothing) begins and where it ends, at its keyframes, right
+/// after them and on the way from one to the next, and, for a nested sequence, where that is so
+/// inside it. `nests`: those of the nested
 /// sequences looked at already.
 fn turns(p: &Project, c: &splice_model::schema::Clip, nests: &mut Nests) -> Vec<i64> {
     let rate = p.frame_rate;
-    let (from, to) = plan::transition_span(c);
-    let (first, last) = (rate.frame_ceil(from.min(c.start)), (rate.frame_ceil(c.end()) - 1).max(0));
-    let mut at = vec![rate.frame_ceil(c.start), (rate.frame_ceil(c.start) + last) / 2, last];
+    let lead = plan::lead(c);
+    let start = rate.frame_ceil(c.start);
+    let (first, last) = (rate.frame_ceil(c.start - lead), (rate.frame_ceil(c.end()) - 1).max(0));
+    let mut at = vec![first, start, (start + last) / 2, last];
     let mut on_the_way = |a: i64, b: i64| at.extend([a, a + 1, (a + b) / 2, b, b + 1]);
-    if to > from {
-        on_the_way(rate.frame_ceil(from), rate.frame_ceil(to) - 1);
-    }
     for (name, keys) in c.keyframes.iter().flatten() {
         // (These move something that is there anyway, or are heard.)
         if name.starts_with("mask.") || name.contains(".window.") || name == "volume" || name == "pan" {
@@ -353,7 +352,7 @@ fn turns(p: &Project, c: &splice_model::schema::Clip, nests: &mut Nests) -> Vec<
     {
         // The frame of the nested sequence at one of this: they run the same way, or the other.
         let shown = |f: i64| {
-            let (t, pick) = plan::source_at(c, c.start - from.min(c.start), rate.frames(f));
+            let (t, pick) = plan::source_at(c, lead, rate.frames(f));
             crate::nest::nested_frame(root, child, t + inside, pick)
         };
         let (a, b) = (shown(first), shown(last));
