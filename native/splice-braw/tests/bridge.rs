@@ -566,7 +566,7 @@ fn clips_being_opened_go_too() {
             .map(|i| f.clip(&bridge, &format!("{i}.braw"), &ClipFile { open: "hang", ..ClipFile::default() }))
             .collect();
         // (A computer that starts six processes slowly is not taken for a library that hangs.)
-        let pool = Pool::new(Limits { start: Duration::from_secs(600), ..Limits::default() });
+        let pool = Pool::new(Limits { start: Duration::from_secs(120), ..Limits::default() });
         let of_this_project = pool.until_ended();
         std::thread::scope(|s| {
             let mut waits = Vec::new();
@@ -604,9 +604,12 @@ fn clips_being_opened_go_too() {
                 });
                 std::thread::sleep(Duration::from_micros(400 * round));
                 pool.end_all();
-                // (One that had not begun yet begins after it, for the next project.)
-                std::thread::sleep(Duration::from_millis(20));
-                pool.end_all();
+                // (One that had not begun yet begins after it, for the next project, however late its
+                // thread comes to run.)
+                soon("nobody waits", || {
+                    pool.end_all();
+                    waits.iter().all(|w| w.is_finished())
+                });
                 for w in waits {
                     assert_eq!(w.join().unwrap(), Err(splice_raw::Error::Cancelled));
                 }
