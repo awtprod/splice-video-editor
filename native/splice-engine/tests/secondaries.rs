@@ -852,6 +852,20 @@ fn a_picture_shows_what_was_hidden_since_only_if_that_part_was_not_hidden_in_it(
     let none = || json!({});
     let one = || with(&[part(1, 25.0, mosaic(15.0))]);
     let two = |by: Value| with(&[part(1, 25.0, mosaic(15.0)), part(2, 75.0, by)]);
+    let follows = |right: f64| {
+        let path = splice_model::track::Samples::new(
+            &[(0, 0.5), (4_000_000, right)].map(|(time, x)| splice_model::track::Sample {
+                time,
+                at: [x, 0.5],
+                scale: 1.0,
+                rotation: 0.0,
+            }),
+        );
+        let run = splice_model::track::Run { anchor: [0.5; 2], path: path.unwrap() };
+        let mut j = one();
+        j["color"]["secondaries"][0]["window"]["track"] = json!({"file": "f", "runs": [run]});
+        j
+    };
     let masked = |x: f64| {
         let mut j = with(&[all(mosaic(15.0))]);
         j["effects"]["masks"] = json!([{"shape": "ellipse", "x": x, "y": 50, "width": 40, "height": 40, "feather": 0}]);
@@ -872,6 +886,7 @@ fn a_picture_shows_what_was_hidden_since_only_if_that_part_was_not_hidden_in_it(
         ("a blur beside the mosaic", b(one()), b(with(&[part(1, 25.0, json!({"mosaic": 15, "blur": 5}))]))),
         ("another place", b(one()), b(with(&[part(1, 60.0, mosaic(15.0))]))),
         ("a second part", b(one()), b(two(mosaic(10.0)))),
+        ("a part that follows something now", b(one()), b(follows(0.8))),
         ("on an adjustment that is there", over(Some(none())), over(Some(one()))),
         ("on a new adjustment", over(None), over(Some(one()))),
         ("on an adjustment switched on", over(Some(off(one()))), over(Some(one()))),
@@ -895,6 +910,15 @@ fn a_picture_shows_what_was_hidden_since_only_if_that_part_was_not_hidden_in_it(
     let open = [
         ("a correction beside it", b(one()), b(two(json!({"exposure": 1})))),
         ("a grade", b(one()), b(bright)),
+        (
+            "a grade on one that follows",
+            b(follows(0.8)),
+            b({
+                let mut j = follows(0.8);
+                j["color"]["exposure"] = json!(1);
+                j
+            }),
+        ),
         ("a weaker one", b(one()), b(with(&[part(1, 25.0, mosaic(5.0))]))),
         ("a part of what was hidden whole", b(with(&[all(mosaic(15.0))])), b(one())),
         ("one of two taken away", b(two(json!({"blur": 10}))), b(one())),
