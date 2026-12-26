@@ -18,6 +18,7 @@ use splice_app::commands::{Command, SelectMode};
 use splice_app::effects::ClipFx;
 use splice_app::engine::{NOT_HIDDEN, PREPARING};
 use splice_app::export::{ExportSettings, Mixdown};
+use splice_app::full_screen::Screen;
 use splice_app::monitor::MonitorView;
 use splice_app::program::Drawn;
 use splice_app::proxies::{Do, State};
@@ -38,6 +39,7 @@ impl Drop for Slow {
     fn drop(&mut self) {
         if let Some(gpu) = &self.0 {
             gpu.slow_pipelines(Duration::ZERO);
+            gpu.refuse_pipelines(0);
             let until = Instant::now() + Duration::from_secs(20);
             while gpu.pipelines().1 > 0 && Instant::now() < until {
                 std::thread::sleep(Duration::from_millis(10));
@@ -151,9 +153,12 @@ fn shown_at(a: &SpliceApp) -> bool {
     a.program.last != Drawn::Waiting && a.program.renderer.shown() == Some((a.doc.editor.time, false))
 }
 
-/// Steps until the monitor at rest shows the playhead's frame and nothing is left to be made.
+/// Steps until the monitor at rest shows the playhead's frame, the project has been gone through and
+/// nothing is left to be made.
 fn rest(h: &mut App<'_>) {
-    step_until(h, "the picture at rest", |a| shown_at(a) && a.program.renderer.warmed());
+    h.step();
+    let still = |a: &SpliceApp| shown_at(a) && a.program.renderer.warmed() && a.program.renderer.idle();
+    step_until(h, "the picture at rest", still);
     let gpu = h.state().gpu.as_ref().unwrap().gpu.clone();
     step_until(h, "what is made ahead", |_| gpu.pipelines().1 == 0);
     h.step();
@@ -271,25 +276,27 @@ fn what_was_made_while_nothing_else_happened_is_not_waited_for() {
     h.state_mut().run(Command::Seek(rate().frames(84))).unwrap();
     rest(&mut h);
     let gpu = h.state().gpu.as_ref().unwrap().gpu.clone();
-    let made = gpu.pipelines();
+    // (Not how many were made: what someone may do next to the clip at the playhead is, too.)
+    let lacked = gpu.lacked();
     // From here on it would be felt.
     h.state_mut().play_program(1.0);
     step_until(&mut h, "the cut", |a| a.doc.editor.time > rate().frames(110));
     // (Not the frames dropped: a busy computer drops some without waiting for a pipeline.)
     let dropped = h.state().program.renderer.counted().1;
-    assert_eq!(gpu.pipelines(), made, "something was left to make ({dropped} frames dropped)");
+    assert_eq!(gpu.lacked(), lacked, "a picture had to wait ({dropped} frames dropped)");
     assert_eq!(seen(h.state()), Seen::Hidden);
     h.state_mut().stop_program();
     // An edit elsewhere is gone through as well: the playhead is not on that clip.
     h.state_mut().run(Command::Seek(Time::ZERO)).unwrap();
     rest(&mut h);
     let grain = Some(Grain { amount: Some(20.0), ..Default::default() });
+    let (made, lacked) = (gpu.pipelines().0, gpu.lacked());
     finish(h.state_mut(), &squares, Finish { grain, ..Default::default() });
-    step_until(&mut h, "the edited clip's", |_| gpu.pipelines().0 > made.0 && gpu.pipelines().1 == 0);
-    let made = gpu.pipelines();
+    rest(&mut h);
+    assert!(gpu.pipelines().0 > made, "it takes nothing new: this shows nothing");
     h.state_mut().run(Command::Seek(rate().frames(120))).unwrap();
     step_until(&mut h, "the edited clip", shown_at);
-    assert_eq!(gpu.pipelines().0, made.0, "the edit's pipelines were there");
+    assert_eq!(gpu.lacked(), lacked, "the edited clip had to wait");
 }
 
 #[test]
@@ -413,10 +420,10 @@ fn a_grade_that_begins_in_the_middle_of_a_clip_does_not_stop_the_picture() {
     let mut h = harness(app, Some(rs), [1366.0, 768.0]);
     rest(&mut h);
     let gpu = h.state().gpu.as_ref().unwrap().gpu.clone();
-    let made = gpu.pipelines();
+    let lacked = gpu.lacked();
     h.state_mut().play_program(1.0);
     step_until(&mut h, "the last keyframe", |a| a.doc.editor.time > rate().frames(60));
-    assert_eq!(gpu.pipelines(), made, "something was left to make");
+    assert_eq!(gpu.lacked(), lacked, "a picture had to wait");
     h.state_mut().stop_program();
 }
 
@@ -553,6 +560,103 @@ fn what_was_hidden_just_now_and_is_still_on_screen_is_said_at_once() {
         app.run(Command::SetColour(squares.clone(), Some(Box::new(c)))).unwrap();
     };
     assert_eq!(again(&mut h, &softer), (true, false));
+    // A correction beside it hides nothing.
+    let beside = |app: &mut SpliceApp| {
+        let mut c = (**app.doc.project().clip(&squares).unwrap()).clone();
+        let correction = Some(Correction { exposure: Some(-0.5), ..Default::default() });
+        secondary::add(&mut c, Secondary { correction, ..Default::default() }).unwrap();
+        app.run(Command::SetColour(squares.clone(), c.color.map(Box::new))).unwrap();
+    };
+    assert_eq!(again(&mut h, &beside), (false, true));
+    // An adjustment over it that is switched on does.
+    let at = rate().frames(96);
+    h.state_mut().run(Command::NewAdjustment { lane: None, at }).unwrap();
+    let over = h.state().doc.editor.selected.clone().expect("the adjustment");
+    h.state_mut().run(Command::SetEnabled(over.clone(), false)).unwrap();
+    hide(h.state_mut(), &over);
+    let on = |app: &mut SpliceApp| app.run(Command::SetEnabled(over.clone(), true)).unwrap();
+    assert_eq!(again(&mut h, &on), (true, false));
+}
+
+/// The picture alone on the screen says so itself when the editor, which does, is behind it. On
+/// another screen than the editor's there is the picture and nothing else.
+#[test]
+fn full_screen_says_so_where_the_editor_cannot_be_seen() {
+    let mut slow = Slow::new();
+    let dir = common::scratch("slow-full");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let squares = cut(&mut app, &files(&dir));
+    app.run(Command::Seek(rate().frames(120))).unwrap();
+    let mut h = harness(app, Some(rs), [1366.0, 768.0]);
+    let screen = |name: &str, x| Screen { name: name.into(), position: (x, 0), size: (1920, 1080) };
+    h.state().full_screen.screens.set(vec![screen("left", 0), screen("right", 1920)]);
+    // (Where the editor's window is comes from the window system.)
+    let place = egui::Rect::from_min_size(egui::pos2(2000.0, 100.0), egui::vec2(1366.0, 768.0));
+    h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().outer_rect = Some(place);
+    for (on, times) in [(1, 2), (0, 1)] {
+        h.state_mut().run(Command::FullScreenOn(on)).unwrap();
+        step_until(&mut h, "the window", |a| a.full_screen.size().is_some());
+        rest(&mut h);
+        slow.by(h.state(), 1200);
+        if on == 1 {
+            hide(h.state_mut(), &squares)
+        } else {
+            blend(h.state_mut(), &squares)
+        }
+        let said = if on == 1 { NOT_HIDDEN } else { PREPARING };
+        let mut most = 0;
+        h.step();
+        while !shown_at(h.state()) {
+            h.step();
+            let now = h.query_all_by_label(said).count();
+            if now > most && on == 1 {
+                shoot(&mut h, "slow-04-full-screen");
+            }
+            most = most.max(now);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(most, times, "in the editor, and in the window over it (screen {on})");
+        h.step();
+        h.step();
+        assert_eq!(h.query_all_by_label(said).count(), 0, "nothing is said any more");
+    }
+}
+
+/// A program that cannot be made is the picture's error at rest, and nobody has to touch anything
+/// for it to be tried again.
+#[test]
+fn a_picture_that_failed_at_rest_comes_by_itself() {
+    let mut slow = Slow::new();
+    let dir = common::scratch("slow-refused");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let clips = files(&dir);
+    let squares = cut(&mut app, &clips);
+    app.run(Command::Seek(rate().frames(120))).unwrap();
+    let mut h = harness(app, Some(rs), [1366.0, 768.0]);
+    rest(&mut h);
+    slow.by(h.state(), 0);
+    let gpu = h.state().gpu.as_ref().unwrap().gpu.clone();
+    gpu.refuse_pipelines(1);
+    hide(h.state_mut(), &squares);
+    let failed = |a: &SpliceApp| matches!(&a.program.last, Drawn::Unavailable(e) if e.contains("refused"));
+    step_until(&mut h, "the error", failed);
+    let since = Instant::now();
+    assert_eq!(seen(h.state()), Seen::Nothing);
+    assert!(h.state().program.renderer.tries_again().is_some(), "the interface is woken for it");
+    step_until(&mut h, "the picture", |a| shown_at(a) && !failed(a));
+    println!("there {:?} after the error", since.elapsed());
+    assert!(since.elapsed() > Duration::from_secs(2), "tried again at once");
+    assert_eq!(seen(h.state()), Seen::Hidden);
+    assert_eq!(h.state().program.renderer.tries_again(), None);
+    // The source monitor, whose pictures of a file are drawn by the interface.
+    slow.by(h.state(), 0);
+    gpu.refuse_pipelines(1);
+    let id = common::media_id(h.state(), &clips[1]);
+    h.state_mut().run(Command::OpenSource(id)).unwrap();
+    step_until(&mut h, "the source's error", |a| a.source.status.contains("refused"));
+    assert!(h.state().source.tries_again().is_some());
+    step_until(&mut h, "the source's picture", |a| look(a, &a.source.view) == Seen::Open);
+    assert!(h.state().source.status.is_empty() && h.state().source.tries_again().is_none());
 }
 
 /// The colour page's picture without the grade is not shown unfinished either, and is no error.
@@ -611,13 +715,13 @@ fn proxies_switched_on_are_gone_through_anew() {
     let gpu = h.state().gpu.as_ref().unwrap().gpu.clone();
     let before = gpu.pipelines().0;
     h.state_mut().run(Command::Proxies(Do::Show(true))).unwrap();
-    step_until(&mut h, "the proxies' programs", |_| gpu.pipelines().0 > before);
     rest(&mut h);
-    let made = gpu.pipelines().0;
+    assert!(gpu.pipelines().0 > before, "proxies take nothing new: this shows nothing");
+    let lacked = gpu.lacked();
     h.state_mut().run(Command::Seek(rate().frames(120))).unwrap();
     step_until(&mut h, "the other clip", shown_at);
     assert_eq!(seen(h.state()), Seen::Open);
-    assert_eq!(gpu.pipelines().0, made, "its proxy's were not made ahead");
+    assert_eq!(gpu.lacked(), lacked, "its proxy had to wait");
 }
 
 /// Nothing is said in a new project of a picture that the old one was waiting for.

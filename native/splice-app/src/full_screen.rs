@@ -3,13 +3,16 @@
 //! The window shows the monitor's own texture (nothing is drawn twice; the monitor is composed
 //! at the screen's size while it is open) and is painted only when a new picture arrives, so a
 //! second screen with another refresh rate does not hold the editor up. Keys pressed in it go
-//! through the editor's keymap; Escape closes it.
+//! through the editor's keymap; Escape closes it. If it covers the editor, it says at its lower edge
+//! that the picture is not the one asked for yet, as the editor does under the monitor.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use egui::{Color32, Event, Key, Modifiers, Rect, Ui, ViewportBuilder, ViewportId, pos2};
+use egui::{
+    Align, Color32, Event, Key, Layout, Modifiers, Rect, RichText, Ui, UiBuilder, ViewportBuilder, ViewportId, pos2,
+};
 
 use crate::app::SpliceApp;
 use crate::commands::Command;
@@ -64,6 +67,8 @@ struct Shared {
     leave: bool,
     /// When the pointer last moved over it (it is hidden when it rests).
     moved: f64,
+    /// What is said over the picture.
+    words: Option<&'static str>,
 }
 
 /// The full-screen picture's state in the editor.
@@ -190,6 +195,15 @@ impl SpliceApp {
             builder = builder.with_monitor(n);
         }
         let id = FullScreen::viewport();
+        // That the picture is an old one is said under the monitor. Over the picture it is said
+        // only where that cannot be seen: on another screen, which others may be looking at, there
+        // is the picture and nothing else.
+        let screens = self.full_screen.screens.list();
+        let elsewhere = screen.zip(screen_at(&screens, self.window_centre)).is_some_and(|(a, b)| a != b);
+        let words = if elsewhere { None } else { self.program.renderer.preparing() };
+        if std::mem::replace(&mut self.full_screen.lock().words, words) != words {
+            ctx.request_repaint_of(id);
+        }
         let shared = self.full_screen.shared.clone();
         ctx.show_viewport_deferred(id, builder, move |ui, _| picture(ui, &shared));
         // Painted for a new picture, not with every frame of the editor.
@@ -220,6 +234,13 @@ fn picture(ui: &mut Ui, shared: &Mutex<Shared>) {
     if let Some(t) = s.texture {
         let rect = Rect::from_center_size(area.center(), egui::vec2(size.0, size.1));
         ui.painter().image(t, rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    }
+    if let Some(words) = s.words {
+        let edge = UiBuilder::new().max_rect(area.shrink(12.0)).layout(Layout::bottom_up(Align::Min));
+        let words = RichText::new(words).size(14.0).color(crate::theme::WARN);
+        ui.scope_builder(edge, |ui| {
+            egui::Frame::new().fill(Color32::from_black_alpha(180)).inner_margin(6.0).show(ui, |ui| ui.label(words))
+        });
     }
     // Where windows cannot be opened it is drawn inside the editor's, which has the keys already.
     let own = ctx.viewport_id() != ViewportId::ROOT;

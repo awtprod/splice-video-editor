@@ -806,3 +806,124 @@ fn a_soft_edge_has_no_step() {
     }
     assert!(n > 15, "{n} of them do something");
 }
+
+/// What is on screen shows a part that was hidden since: only that is "not hidden yet".
+#[test]
+fn a_picture_shows_what_was_hidden_since_only_if_that_part_was_not_hidden_in_it() {
+    use splice_engine::secondary::hides_more;
+    let part = |id: u8, x: f64, by: Value| {
+        json!({"id": id, "correction": by,
+               "window": {"shape": "rectangle", "x": x, "y": 50, "width": 40, "height": 100, "feather": 0}})
+    };
+    let all = |by: Value| json!({"id": 1, "correction": by});
+    let mosaic = |m: f64| json!({"mosaic": m});
+    let with = |list: &[Value]| json!({"color": {"secondaries": list}});
+    let clip = |id: &str, media: &str, track: u8, start: f64, more: Value| {
+        let mut c = json!({"id": id, "mediaId": media, "type": "video", "track": track, "start": start,
+                           "duration": 4, "in": 0});
+        c.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        c
+    };
+    let of = |clips: Vec<Value>, inside: Option<Vec<Value>>| {
+        let mut media = vec![
+            json!({"id": "f", "name": "f", "src": "f.mov", "type": "video", "duration": 8}),
+            json!({"id": "adj", "name": "adj", "src": "", "type": "video", "duration": 8, "adjustment": true}),
+        ];
+        let whole = |media: &Vec<Value>, clips: Vec<Value>| json!({"name": "p", "width": 160, "height": 90, "fps": 24, "media": media, "clips": clips});
+        if let Some(clips) = inside {
+            let nested = whole(&media, clips);
+            media.push(
+                json!({"id": "n", "name": "n", "src": "", "type": "video", "duration": 8, "nestedProject": nested}),
+            );
+        }
+        project(&whole(&media, clips))
+    };
+    // Clip a, then b, which is on screen.
+    let b = |more: Value| of(vec![clip("a", "f", 1, 0.0, json!({})), clip("b", "f", 1, 4.0, more)], None);
+    let over = |adjustment: Option<Value>| {
+        let adjustment = adjustment.map(|more| clip("j", "adj", 2, 4.0, more));
+        of([Some(clip("b", "f", 1, 4.0, json!({}))), adjustment].into_iter().flatten().collect(), None)
+    };
+    let nest = |a: Value, b: Value| {
+        let mut n = clip("k", "n", 1, 0.0, json!({}));
+        n["duration"] = json!(8);
+        of(vec![n], Some(vec![clip("a", "f", 1, 0.0, a), clip("b", "f", 1, 4.0, b)]))
+    };
+    let none = || json!({});
+    let one = || with(&[part(1, 25.0, mosaic(15.0))]);
+    let two = |by: Value| with(&[part(1, 25.0, mosaic(15.0)), part(2, 75.0, by)]);
+    let masked = |x: f64| {
+        let mut j = with(&[all(mosaic(15.0))]);
+        j["effects"]["masks"] = json!([{"shape": "ellipse", "x": x, "y": 50, "width": 40, "height": 40, "feather": 0}]);
+        j
+    };
+    let off = |mut j: Value| {
+        j["enabled"] = json!(false);
+        j
+    };
+    let faint = |mut j: Value| {
+        j["opacity"] = json!(30);
+        j
+    };
+    let hidden = [
+        ("a mosaic", b(none()), b(with(&[all(mosaic(15.0))]))),
+        ("a blur", b(none()), b(with(&[all(json!({"blur": 10}))]))),
+        ("a stronger one", b(one()), b(with(&[part(1, 25.0, mosaic(25.0))]))),
+        ("a blur beside the mosaic", b(one()), b(with(&[part(1, 25.0, json!({"mosaic": 15, "blur": 5}))]))),
+        ("another place", b(one()), b(with(&[part(1, 60.0, mosaic(15.0))]))),
+        ("a second part", b(one()), b(two(mosaic(10.0)))),
+        ("on an adjustment that is there", over(Some(none())), over(Some(one()))),
+        ("on a new adjustment", over(None), over(Some(one()))),
+        ("on an adjustment switched on", over(Some(off(one()))), over(Some(one()))),
+        ("on an adjustment that was faint", over(Some(faint(one()))), over(Some(one()))),
+        ("inside another mask of an adjustment", over(Some(masked(20.0))), over(Some(masked(70.0)))),
+        (
+            "on a new clip over it",
+            over(None),
+            of(vec![clip("b", "f", 1, 4.0, none()), clip("c", "f", 2, 4.0, one())], None),
+        ),
+        ("in a nested sequence", nest(none(), none()), nest(none(), one())),
+        ("in a new nested sequence", b(none()), nest(none(), one())),
+        (
+            "under an adjustment that was below it",
+            of(vec![clip("b", "f", 3, 4.0, none()), clip("j", "adj", 2, 4.0, one())], None),
+            of(vec![clip("b", "f", 1, 4.0, none()), clip("j", "adj", 2, 4.0, one())], None),
+        ),
+    ];
+    let mut bright = one();
+    bright["color"]["exposure"] = json!(0.5);
+    let open = [
+        ("a correction beside it", b(one()), b(two(json!({"exposure": 1})))),
+        ("a grade", b(one()), b(bright)),
+        ("a weaker one", b(one()), b(with(&[part(1, 25.0, mosaic(5.0))]))),
+        ("a part of what was hidden whole", b(with(&[all(mosaic(15.0))])), b(one())),
+        ("one of two taken away", b(two(json!({"blur": 10}))), b(one())),
+        ("both taken away", b(two(json!({"blur": 10}))), b(none())),
+        (
+            "on a clip that is not on screen",
+            b(none()),
+            of(vec![clip("a", "f", 1, 0.0, one()), clip("b", "f", 1, 4.0, none())], None),
+        ),
+        ("in a nested sequence, not on screen", nest(none(), none()), nest(one(), none())),
+        ("in a nested sequence, a correction", nest(none(), one()), nest(none(), two(json!({"exposure": 1})))),
+        ("on an adjustment switched off", over(Some(none())), over(Some(off(one())))),
+        ("over nothing", of(vec![clip("a", "f", 1, 0.0, none())], None), over(Some(one()))),
+        (
+            "an adjustment that grades",
+            over(Some(one())),
+            over(Some({
+                let mut j = one();
+                j["color"]["exposure"] = json!(1);
+                j
+            })),
+        ),
+    ];
+    let at = splice_model::Time::from_secs(5);
+    for (what, before, now) in &hidden {
+        assert!(hides_more(before, now, at), "{what}: was open");
+        assert!(!hides_more(now, now, at), "{what}: the same");
+    }
+    for (what, before, now) in &open {
+        assert!(!hides_more(before, now, at), "{what}: nothing was hidden");
+    }
+}

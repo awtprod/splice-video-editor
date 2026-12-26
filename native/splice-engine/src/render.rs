@@ -712,6 +712,12 @@ impl Engine {
         self.compositor.can_go_on(gpu)
     }
 
+    /// Whether one of the graphics processor's programs could not be made since this was asked last:
+    /// a frame drawn again after [`splice_render::PAUSE`] has them tried again.
+    pub fn take_refused(&mut self) -> bool {
+        self.compositor.take_refused()
+    }
+
     /// The decoded pictures held (cached, and queued by playback) and the decoders open.
     pub fn decoding_stats(&self) -> (splice_media::CacheStats, splice_media::PoolStats) {
         (self.cache.stats(), self.pool.stats())
