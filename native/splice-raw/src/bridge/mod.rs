@@ -742,8 +742,9 @@ impl Pool {
         lock(&self.inner).share.started.load(Ordering::Relaxed)
     }
 
-    /// Ends every process now (the project was closed): no clip is open any more. What a monitor or
-    /// an import waits for is given up ([`Error::Cancelled`]); an export goes on with a new process.
+    /// Ends every process now (the project was closed): no clip is open any more. A picture a monitor
+    /// waits for, and what was asked with [`Pool::until_ended`], is given up ([`Error::Cancelled`]);
+    /// an export goes on with a new process, also one that is only opening its clips.
     pub fn end_all(&self) {
         let all: Vec<_> = {
             let mut inner = lock(&self.inner);
@@ -764,7 +765,8 @@ impl Pool {
         lock(&self.inner).over.clone()
     }
 
-    /// What a clip says about itself, and the library that read it.
+    /// What a clip says about itself, and the library that read it. For the project that is open,
+    /// `cancel` is [`Pool::until_ended`]; an export's goes on when that is closed.
     pub fn info(&self, clip: &Clip, cancel: &AtomicBool) -> Result<(ClipInfo, LibraryInfo)> {
         self.with(clip, false, cancel, None, |_, st| st.open.clone().map(Ok))
     }
@@ -829,7 +831,8 @@ impl Pool {
             let inner = lock(&self.inner);
             (inner.limits, inner.over.clone())
         };
-        let stops: &[&AtomicBool] = if export { &[cancel] } else { &[cancel, &over] };
+        // (A clip's own answers are asked for by exports too: who asks for a project gives `cancel`.)
+        let stops: &[&AtomicBool] = if export || wanted.is_none() { &[cancel] } else { &[cancel, &over] };
         let silence = if export { limits.export_silence } else { limits.silence };
         let since = Instant::now();
         let mut again = false;

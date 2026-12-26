@@ -25,7 +25,9 @@ fn main() -> std::process::ExitCode {
         return splice_braw::serve::serve(Path::new(library), !more.is_empty());
     }
     if args.iter().any(|a| a == "--list") {
-        println!("a_clip_recovers_when_its_file_is_good: test\na_clip_being_opened_goes_with_its_project: test");
+        println!(
+            "a_clip_recovers_when_its_file_is_good: test\na_clip_inside_an_open_nest_recovers_around_it_too: test\na_clip_being_opened_goes_with_its_project: test"
+        );
         return std::process::ExitCode::SUCCESS;
     }
     let dir = common::scratch("raw-bridge");
@@ -39,11 +41,13 @@ fn main() -> std::process::ExitCode {
     std::fs::create_dir_all(dir.join("data")).unwrap();
     println!("a_clip_recovers_when_its_file_is_good");
     a_clip_recovers_when_its_file_is_good(&dir);
+    println!("a_clip_inside_an_open_nest_recovers_around_it_too");
+    a_clip_inside_an_open_nest_recovers_around_it_too(&dir);
     println!("a_clip_being_opened_goes_with_its_project");
     a_clip_being_opened_goes_with_its_project(&dir);
     pool().end_all();
     let _ = std::fs::remove_dir_all(&dir);
-    println!("test result: ok. 2 passed");
+    println!("test result: ok. 3 passed");
     std::process::ExitCode::SUCCESS
 }
 
@@ -155,6 +159,38 @@ fn a_clip_recovers_when_its_file_is_good(dir: &Path) {
     step_until(&mut h, "it is gone", |a| said(a)[1]);
     std::fs::write(&file, &whole).unwrap();
     step_until(&mut h, "it is back", |a| said(a) == [false, false]);
+    // What an item says already stays, whatever the file says when it is read again.
+    ClipFile { frames: 24, rate: 12.0, ..good }.write(&file);
+    let had = item(h.state());
+    h.state_mut().prober.probe(file, Some(id.clone()));
+    common::wait_probes(h.state_mut());
+    assert!(item(h.state()) == had);
+}
+
+/// Good again while the sequence with the clip is stepped into: the sequences around it learn its
+/// length as well, and stepping out is no edit.
+fn a_clip_inside_an_open_nest_recovers_around_it_too(dir: &Path) {
+    let Some((app, rs)) = common::gui::gpu_app(&dir.join("app3")) else { return };
+    let mut h = harness(app, Some(rs), [1366.0, 768.0]);
+    let file = dir.join("B001.braw");
+    ClipFile { open: "fail", ..ClipFile::default() }.write(&file);
+    run(&mut h, Command::Import(vec![file.clone()]));
+    common::wait_probes(h.state_mut());
+    let id = common::media_id(h.state(), &file);
+    h.state_mut().open_source(&id, None).unwrap();
+    run(&mut h, Command::Place(PlaceMode::Append));
+    run(&mut h, Command::Action(Action::SelectAll));
+    run(&mut h, Command::Nest("Inner".into()));
+    let nest = h.state().doc.project().media.iter().find(|m| m.nested_project.is_some()).unwrap().id.clone();
+    run(&mut h, Command::EnterNest(nest.clone()));
+    assert_eq!(h.state().doc.nests.len(), 1);
+    ClipFile::default().write(&file);
+    let rate = |p: &splice_model::schema::Project| p.media.iter().find(|m| m.id == id).map(|m| m.fps);
+    step_until(&mut h, "its rate comes", |a| rate(a.doc.project()) == Some(Some(24.0)));
+    let around = h.state().doc.nests[0].parent.project().clone();
+    assert_eq!(rate(&around), Some(Some(24.0)), "the item in the bins");
+    let inner = around.media_by_id(&nest).and_then(|m| m.nested_project.clone()).unwrap();
+    assert_eq!(rate(&inner), Some(Some(24.0)), "the item in the nest");
 }
 
 /// A clip whose opening hangs: a new project ends its process at once, and nothing starts it again.

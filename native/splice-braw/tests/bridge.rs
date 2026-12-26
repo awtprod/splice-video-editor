@@ -335,6 +335,28 @@ fn closing_ends_everything_but_an_export() {
     assert!(left.len() == 1 && left[0].1 == b.path, "{left:?}");
 }
 
+/// Nor an export that is only opening its clips: it asks what they are before their first picture.
+#[test]
+fn closing_does_not_end_an_export_that_opens_its_clips() {
+    let f = Folder::new("opening");
+    let bridge = f.bridge(Release::Six);
+    let pool = Pool::new(Limits::default());
+    let clip = f.clip(&bridge, "a.braw", &ClipFile { open: "slow", ..ClipFile::default() });
+    std::thread::scope(|s| {
+        let export = s.spawn(|| {
+            let (info, _) = pool.info(&clip, &never())?;
+            pool.frame(&clip, &shot(1, 4), &[2, 3], true, &never()).map(|p| (info.frames, number(&p)))
+        });
+        // The project is closed, and the next one, each time while the clip is being opened.
+        for n in 1..=2 {
+            soon("it is being opened", || pool.started() == n && pool.running().len() == 1);
+            pool.end_all();
+        }
+        assert_eq!(export.join().unwrap().unwrap(), (48, Some(1)));
+        assert_eq!(pool.started(), 3);
+    });
+}
+
 /// The time nobody asks for anything is not a library's silence.
 #[test]
 fn a_rest_between_two_pictures_is_no_hang() {
@@ -572,8 +594,9 @@ fn clips_being_opened_go_too() {
             let mut waits = Vec::new();
             for (i, c) in clips.iter().enumerate() {
                 let pool = &pool;
+                let of_this_project = &of_this_project;
                 waits.push(s.spawn(move || match i % 2 {
-                    0 => pool.info(c, &never()).map(|_| ()),
+                    0 => pool.info(c, of_this_project).map(|_| ()),
                     _ => pool.frame(c, &shot(1, 1), &[2, 3], false, &never()).map(|_| ()),
                 }));
             }
@@ -599,8 +622,8 @@ fn clips_being_opened_go_too() {
         for round in 0..25u64 {
             std::thread::scope(|s| {
                 let waits = [0, 1, 2].map(|i| {
-                    let (c, pool) = (&clips[i], &pool);
-                    s.spawn(move || pool.info(c, &never()).map(|_| ()))
+                    let (c, pool, of_this_project) = (&clips[i], &pool, pool.until_ended());
+                    s.spawn(move || pool.info(c, &of_this_project).map(|_| ()))
                 });
                 std::thread::sleep(Duration::from_micros(400 * round));
                 pool.end_all();
@@ -890,6 +913,10 @@ fn the_newest_library_found_is_used() {
         let (unnamed, moved) = (put("d", Release::SixUnnamed), put("e", Release::Moved));
         let gone = d.join("nothing").join(splice_braw_standin::file_name());
         let version = |f: &splice_raw::bridge::Found| f.info.as_ref().map(|i| i.version.clone());
+        // (Each is asked alone first: beside one that works, a slow machine's would not be waited for.)
+        for one in [&five, &six, &unnamed] {
+            assert_eq!(find_in(vec![one.clone()]).library.as_ref(), Some(one));
+        }
         for all in [[&two, &five, &six, &gone, &moved], [&moved, &six, &gone, &five, &two]] {
             let f = find_in(all.into_iter().cloned().collect());
             assert_eq!((f.library.as_ref(), version(&f).as_deref()), (Some(&six), Some("6.0.1")));

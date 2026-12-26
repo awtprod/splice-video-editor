@@ -207,7 +207,7 @@ pub struct ClipFile {
     /// "smaller": every size but the full one. "clipLut", "gamutCompression": switching them off.
     pub refuses: Vec<&'static str>,
     pub bends: Vec<&'static str>,
-    /// "", "fail", "hang" or "crash".
+    /// "", "slow", "fail", "hang" or "crash".
     pub open: &'static str,
 }
 
