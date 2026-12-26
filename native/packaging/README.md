@@ -57,6 +57,7 @@ use. Uninstalling (Windows uninstaller, `apt remove`) never touches them or the 
 | `licenses/check_allowlist.py` | fails when `about.toml` and `deny.toml` accept different licences |
 | `licenses/SPLICE-LICENSE.txt` | Splice's own licence, the Apache License 2.0 (the repository's `LICENSE`) |
 | `release-notes/<version>.md` | the notes a release of that version carries (required for a pre-release, which is published at once) |
+| `release-notes/unreleased.md` | what changed on `dev` since the last version. For a release, rename it to `<version>.md`, add the install and bug report sections of the last one, and start it again |
 | `icons/` | the icon (from `assets/icon.svg`) as PNGs and `.ico`; `make_icons.py` regenerates them |
 | `linux/build-release.sh` | the Linux build inside Debian 12 (pinned rustup, the toolchain in `rust-toolchain.toml`), then staging and packaging |
 | `linux/build-packages.sh` | the .deb and tarball from a staged tree; derives `Depends` from the programs |

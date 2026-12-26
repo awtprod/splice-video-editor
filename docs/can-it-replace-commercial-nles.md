@@ -4,27 +4,32 @@ A short, candid answer for independent filmmakers, based on what has been built 
 
 ## The short answer
 
-**Not yet, and not on a deadline.** The native editor is an alpha. You can cut a scene, grade it with primaries, balance and clean up the sound and deliver ProRes, DNxHR, H.264 or HEVC, all from the camera originals. But the colour of 0.2.0-alpha.1 stops at primaries, it has few titles and transitions, and it has hardly been used on real desktops by anyone but its tests.
+**Not yet as your only tool, and not on a deadline.** The native editor is an alpha. On `dev` you can take a short film from camera files to a master: cut it, bring log footage into the sequence's colours, grade it with primaries and with corrections that follow a face or a window, balance and clean up the sound, set titles and a credit roll, and deliver ProRes, DNxHR, H.264 or HEVC. Heavy 4K has a reduced playback resolution and proxies.
+
+What keeps it from being the one tool you rely on is mostly **proof**: hardly anyone but its tests has used it on a real desktop, nobody has judged its sound by ear, and few of its files have been opened in the programs they are made for. Then there are things you would miss: plug-ins, recording, more transitions, titles that follow a moving thing. And 0.2.0-alpha.1, the version you can download, has much less than `dev`: primaries only, basic titles, no proxies. What came later is marked.
 
 A realistic way to use it today: **try it on a copy of a project, cut in it, and finish or check in Resolve or Premiere** through the interchange routes.
 
 ## Where it is ready (with stated limits)
 
 - **Cutting.** Source monitor with marks, insert, overwrite and append; ripple, roll, slip, slide and a trim mode; linked sound, locks, sync locks, snapping, markers, match frame; nested sequences and multicam with up to 9 angles.
-- **Everyday edits** (after 0.2.0-alpha.1). Copy, paste, duplicate and paste attributes, also between projects; right-click menus; freeze, reverse and replace; dissolves, dips and a wipe edited on the timeline; sequence settings that can change later.
+- **Everyday edits** (after 0.2.0-alpha.1). Copy, paste, duplicate and paste attributes, also between projects; right-click menus; freeze, reverse and replace; dissolves, dips and a wipe edited on the timeline; sequence settings that can change later; files dropped from the file manager.
 - **Dialogue and mix** (the controls came after 0.2.0-alpha.1). Fades, boost, de-noise, gate, EQ and compressor on clips and tracks, volume and pan automation, a loudness meter. Playback and export share the same processing.
-- **Speed.** Media are decoded in the program and drawn on the graphics card, with no proxies to build. On the test machine three layers of graded 1080p ProRes played with about 9 frames in 10 shown; the limit was decoding on a shared processor. [Measurements](../native/README.md)
+- **Speed.** Media are decoded in the program and drawn on the graphics card, so most footage plays from the originals. On the test machine three layers of graded 1080p ProRes played with about 9 frames in 10 shown; the limit was decoding on a shared processor. [Measurements](../native/README.md)
+- **Heavy footage** (after 0.2.0-alpha.1). For 4K from phones and mirrorless cameras: playback at full, half or quarter resolution, or chosen automatically; and proxies made in the background, in half or quarter size, with one switch between them and the originals. Exports always use the originals.
 - **Picture.** Keyframes with easing, masks, chroma key, blend modes, speed ramps, stabilisation, titles, captions, adjustment clips. After 0.2.0-alpha.1 also blur, sharpening and film grain on clips and adjustment clips, and noise reduction on clips: it measures the clip, works within the frame and over the frames next to it, and beat FFmpeg's two denoisers on nearly all test films ([how much](../native/splice-engine/README.md#noise-reduction)).
-- **Colour.** Wheels, curves, hue against saturation, `.cube` looks and four scopes. After 0.2.0-alpha.1 also secondary corrections on a colour range, a window or both, which can also hide what they select (a face, a number plate) by a blur or a mosaic, and tracking for their windows and for masks. The program monitor and the export are drawn by the same engine.
+- **Titles and captions** (after 0.2.0-alpha.1). Any typeface on the computer, with outline, shadow and box; titles move, scale and fade with keyframes like any clip; credit rolls and crawls, in two columns, from a text file or a spreadsheet; looks to save and use again, with fields to fill in; captions burned into an export in a look of your own.
+- **Colour.** Wheels, curves, hue against saturation, `.cube` looks and four scopes. After 0.2.0-alpha.1 also an input colour for log footage (Sony, Panasonic, Canon, ARRI, Apple, Blackmagic, Fujifilm, Nikon and DJI), HLG and PQ, applied before the grade; secondary corrections on a colour range, a window or both, which can also hide what they select (a face, a number plate) by a blur or a mosaic, and tracking for their windows and for masks. The program monitor and the export are drawn by the same engine.
 - **Delivery.** ProRes, DNxHR and FFV1 on any machine. H.264 and HEVC through the graphics hardware, Windows' own H.264 encoder, or an FFmpeg you installed ([how](../README.md#h264-and-hevc)). Quality or bit rate, ready-made presets, a render queue that works while you edit, HDR masters in PQ and HLG, loudness targets with a true-peak ceiling. (The presets, the quality choice, the queue and your own FFmpeg came after 0.2.0-alpha.1.)
 - **Blackmagic RAW** (after 0.2.0-alpha.1). `.braw` files play and export with the library you have from DaVinci Resolve or the free Blackmagic RAW installer; Splice finds it by itself. It has been tested only with a stand-in library: no real clip and no real library yet. [Camera RAW](camera-raw.md)
-- **RAW settings** (after 0.2.0-alpha.1). ISO, exposure, white balance, tint, colour space, gamma and highlight recovery of a RAW clip, as far as its decoder takes them; a white balance picker for CinemaDNG. Tested with synthetic files only. [Camera RAW](camera-raw.md#raw-settings-in-the-native-editor-after-alpha1)
+- **RAW settings** (after 0.2.0-alpha.1). ISO, exposure, white balance, tint, colour space, gamma and highlight recovery of a RAW clip, as far as its decoder takes them; a white balance picker for CinemaDNG; proxies made with a clip's own settings, and the camera's own proxies. Tested with synthetic files only. [Camera RAW](camera-raw.md#raw-settings-in-the-native-editor-after-alpha1)
 - **Exchange.** Premiere projects open and save back into the original; Resolve projects open read-only and new ones can be added to a disk library; FCPXML, Final Cut Pro 7 XML, EDL and OTIO go both ways; AAF goes to sound post. Each lists what it could not carry.
 - **Your media stays put**, and every write is refused over a file the project reads.
 
 ## Where it is behind
 
-- **Verification.** Windows is tested by CI on a software graphics card, not on a real desktop with a real card and speakers. No Splice AAF has been opened in Pro Tools, Fairlight or Nuendo, no Premiere project saved back by the native editor has been checked in Premiere, and no vendor camera RAW file has been tried.
+- **Verification.** This is the largest gap. Windows is tested by CI on a software graphics card, not on a real desktop with a real card and speakers. No Splice AAF has been opened in Pro Tools, Fairlight or Nuendo, no Premiere project saved back by the native editor has been checked in Premiere, and no camera RAW file from a real camera has been tried.
+- **4K without proxies on a modest computer** drops frames at full resolution, and 4K at 60 frames a second does not play in full on the test machine, which has only integrated graphics. Use a reduced playback resolution or proxies.
 - **Sound.** No recording and no plug-ins, and a changed effect is heard only when its control is let go. This is the least tested area: it is checked by measurement, not yet by ear.
 - **Tracking is young** (after 0.2.0-alpha.1; before it, keyframes only). It follows place, size and rotation, stops and says so when it loses the thing, and is corrected by hand from the frame where it went wrong. A quiet talking head is followed from one start. In a conversation with turning heads expect to start again every 1.5 to 3 seconds, in lively shots every 0.5 to 1 second; the last 0.2 to 0.4 seconds before it stops are often off, by up to 40 % of the window. Players, runners, turning wheels and water are lost after a few frames. On 89 windows in real footage none was followed wrongly without a word, but it can happen: with a look-alike, or a pattern that jumps by one repeat. Check a cover that follows a face to its last frame. No planar or perspective tracking, no automatic outline of a person. No ACES. HDR is previewed on an SDR display.
 - **Transitions.** Cross dissolve, dip to black and one wipe (a hard edge, left to right).
@@ -33,7 +38,7 @@ A realistic way to use it today: **try it on a copy of a project, cut in it, and
 
 ## What is missing
 
-- Subclips; motion graphics.
+- Making subclips (those in an opened project are kept); motion graphics beyond moving titles.
 - AV1, image sequences, DCP, IMF, Dolby Vision and embedded CEA-608/708 captions.
 - Titles or pictures that follow a tracked thing, automatic transcription.
 - Plug-ins (OpenFX, VST), output to a reference monitor, control surfaces.
