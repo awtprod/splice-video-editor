@@ -1,6 +1,6 @@
 # Camera RAW
 
-> **This page describes the [reference application](../README.md#the-reference-application), except for the next two sections.** The native editor develops CinemaDNG and ProRes RAW itself, and finds the other makers' decoders in the same places.
+> **This page describes the [reference application](../README.md#the-reference-application), except for the next three sections.** The native editor develops CinemaDNG and ProRes RAW itself, and finds the other makers' decoders in the same places.
 
 ## Blackmagic RAW in the native editor (after alpha.1)
 
@@ -28,7 +28,7 @@ A project whose clips have RAW settings (made in the reference application) keep
 
 **Your own choice still wins.** A path set in **File > RAW decoders…**, `SPLICE_BRAW_SDK` or `SPLICE_RAW_DECODERS`, and a `braw-decode` on your `PATH` are used before the installed library, in this order. The path can name a program that speaks [the contract below](#the-splice-raw-decoder-contract), or Blackmagic's library (`BlackmagicRawAPI.dll`, `libBlackmagicRawAPI.so`) or its folder. If what you named does not work, Splice says so and does not quietly take another. If it is not there any more, the window says that, too, and Splice looks by itself. It never looks for the library in the current folder or beside the footage.
 
-**Limits.** Library releases 3.0 to 6.0 are known; older ones are refused with the advice to install the current one. What counts is the interface a library names, not its version, which some releases do not tell ("version unknown"). A library with an interface Splice does not know, or one that turns out to answer in another way than that interface does, is refused in words, because calling it wrongly could crash. Decoding uses the processor, not the graphics card. Pictures more than 16384 pixels wide or high (the 17K cameras) are refused. RAW clips have no thumbnails in the native editor yet, Splice makes no proxies of them, and they cannot be stabilised. If one does not play smoothly, choose a lower quality for the monitor, or render it to ProRes or DNxHR in DaVinci Resolve and edit that. Anamorphic clips are shown as they were recorded, not widened. Clips that play share 384 MB for the pictures they ask for ahead. That is no limit for all of them together: each clip always gets the picture it shows and the next one, 170 MB each at 6K in full size, so nine such clips can take 3 GB (by calculation). Nine 6K clips at half size, with the stand-in library, held 607 MB of pictures at most, and all of Splice took 1.7 GB. Two seconds after you stop, none are held. Windows and Linux only.
+**Limits.** Library releases 3.0 to 6.0 are known; older ones are refused with the advice to install the current one. What counts is the interface a library names, not its version, which some releases do not tell ("version unknown"). A library with an interface Splice does not know, or one that turns out to answer in another way than that interface does, is refused in words, because calling it wrongly could crash. Decoding uses the processor, not the graphics card. Pictures more than 16384 pixels wide or high (the 17K cameras) are refused. RAW clips cannot be stabilised. If one does not play smoothly, choose a lower quality for the monitor, or [make a proxy](#raw-proxies-and-thumbnails-in-the-native-editor-after-alpha1). Anamorphic clips are shown as they were recorded, not widened. Clips that play share 384 MB for the pictures they ask for ahead. That is no limit for all of them together: each clip always gets the picture it shows and the next one, 170 MB each at 6K in full size, so nine such clips can take 3 GB (by calculation). Nine 6K clips at half size, with the stand-in library, held 607 MB of pictures at most, and all of Splice took 1.7 GB. Two seconds after you stop, none are held. Windows and Linux only.
 
 ## RAW settings in the native editor (after alpha.1)
 
@@ -60,7 +60,32 @@ In an HDR sequence every colour space and gamma gives the same light, *Linear* t
 
 - *Estimated* values are not in the file. Once you change any value, all of them are used, so the picture can shift: for a CinemaDNG file that records no colour temperature, from the camera's own white balance to 5600 K. The section says so right under the two buttons, and which values these are.
 - The camera's own look of a CinemaDNG or ProRes RAW clip is developed as ISO 800 whatever ISO was recorded (the reference application does the same). A clip filmed at ISO 3200 gets two stops brighter once you change a value; the section says so, and by how much.
-- **Proxies** are finished pictures: RAW settings do not change them. Where the monitor shows one, because the original is missing or because proxies are on, the section says so. Exports use the original.
+- **A proxy** is only shown for the settings it was made with; see the next section. Exports use the original.
+
+## RAW proxies and thumbnails in the native editor (after alpha.1)
+
+> **No real camera file has been tried here, either**: only synthetic CinemaDNG files, mock decoders and the stand-in for Blackmagic's library. No proxy from a real camera has been attached.
+
+**Proxies.** Right-click clips in a bin, or the bin itself, then **Create proxies**; or let **Window > Proxies** make them on import. They are made as for other clips: half or quarter size, one at a time, while nothing plays or exports, with pause, cancel and try again, and after a restart Splice goes on where it was. **Proxies** at the program monitor shows them, **Originals** the original files. Exports always develop the original.
+
+**A proxy belongs to the RAW settings it was made with.** So what you see on a proxy is what you export, within the small differences a compressed copy has.
+
+| You do this | The monitor shows |
+|---|---|
+| Make a proxy, change nothing | The proxy |
+| Change ISO, exposure, white balance, tint, highlight recovery, colour space or gamma | The original again. The **Camera RAW** section says so and has the button **Make a proxy** for the new settings. Going back to the earlier settings brings back their proxy |
+| Change the monitor's quality, the input colour, the input LUT, the grade or **Turn into the sequence's colours** | The proxy. These are applied to it as to the original |
+| Remove the original, or the program that develops it | The proxy. If there is only one with other settings, that one, and it is said |
+
+If clips of one file have different settings, **Create proxies** makes one for each of the four most used; **Make a proxy** makes the one the selected clip needs. If the file changes while its proxy is made, the list says so and nothing is kept. Two kinds of clip have no proxy, and the list says why: one that nothing here can develop, and one with the gamma *Linear*, whose dark parts would show steps.
+
+**A proxy your camera made.** If a film with the clip's name (`.mp4`, `.mov` or `.mxf`) lies beside the RAW file or in a folder `Proxy` there, Splice offers it: **Attach** in **Window > Proxies** for all of them, or **Attach the camera's proxy** in the clip's menu. **Attach a proxy…** takes any other film. It must have as many pictures as the clip (one more or less is allowed), the same rate and the same shape; if not, Splice says what does not fit. It shows the camera's own look, so it is only used for clips whose RAW settings you have not changed, and it may look a little different from the export. **Detach the proxy** undoes it; the film stays where it is.
+
+**Thumbnails.** RAW clips have them in the bins and on the timeline, with the clip's own settings. They are made one after another while nothing plays or exports, and kept on disk (256 MB at most), so a project opened again has them at once. A clip that could not be read and comes back gets its thumbnail then, and its proxy if you have them made on import.
+
+**Time and space.** Measured with synthetic CinemaDNG of 6144 × 3456 at 24 pictures a second, on the shared 20-thread test computer without a graphics card. Making a proxy of one minute took 3.4 minutes at half size and 2.5 to 2.9 at quarter size. The files were 81 to 95 MB and 21 to 23 MB a minute, but these pictures were simple: ProRes aims at up to about 700 MB and 170 MB a minute at these sizes, so plan for that. Formats with a decoder of their own maker take as long as that decoder does.
+
+**Why ten bits.** A proxy is ProRes 422 Proxy, never 8-bit H.264. A clip developed into a camera's log curve is turned into the sequence's colours afterwards, and that pulls its steps apart. With Blackmagic Film Gen 5, one step of an 8-bit proxy became 2.7 of the screen's 255 steps at middle grey and 5 two stops above it: bands in a sky. With 10 bits it is 0.7 and 1.2.
 
 ## In the reference application
 

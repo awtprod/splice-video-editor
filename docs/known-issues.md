@@ -44,6 +44,9 @@ What is not built at all is listed under [What it lacks](../README.md#what-it-la
   wrong thing, "Back to the camera's" undoes it; meanwhile use the grade.
 - **Changing one RAW value can shift the whole picture** where the file does not record the others, or was
   filmed at another ISO than 800 (CinemaDNG and ProRes RAW). The section names both; set the values you want.
+- **A proxy made by a camera can look different from the export.** Nobody but the camera knows how it was
+  developed. Check colours with proxies off, or let Splice make the proxy: that one has the export's colours.
+- **0.2.0-alpha.1 does not know attached proxies**, and shows the original. The project keeps them.
 
 ### In both
 
