@@ -1,6 +1,7 @@
 //! The settings of camera RAW clips through scripted interface sessions on the software GPU: a value
 //! dragged, typed and undone, several clips, copied attributes, the white balance picker, formats
-//! nothing reads, and proxies a project came with. (Synthetic CinemaDNG files.)
+//! nothing reads, and proxies a project came with; looking at a clip changes nothing, in this section
+//! and in the other panels' numbers. (Synthetic CinemaDNG files.)
 
 mod common;
 
@@ -19,6 +20,7 @@ use splice_app::commands::{Command, SelectMode};
 use splice_app::keymap::Action;
 use splice_app::monitor::{GpuContext, MonitorView};
 use splice_app::program::{Drawn, ProgramRenderer, RenderRequest};
+use splice_app::sound_fx::FxTarget;
 use splice_model::camera_raw::{Change, TRANSFORM};
 use splice_model::edit::attributes::Attributes;
 use splice_model::{ClipId, ValidProject};
@@ -58,13 +60,18 @@ fn click_at(h: &mut App<'_>, pos: Pos2) {
     point(h, pos, false);
 }
 
+/// The control of that name (on the Colour page the section stands above the grade's own).
+fn control<'a>(h: &'a App<'_>, role: Role, label: &'a str) -> egui_kittest::Node<'a> {
+    h.get_all_by_role_and_label(role, label).next().unwrap()
+}
+
 /// Scrolls the panel until the control is in view and still.
 fn reveal(h: &mut App<'_>, role: Role, label: &str) {
-    h.get_by_role_and_label(role, label).scroll_to_me();
+    control(h, role, label).scroll_to_me();
     let (mut at, mut still) = (egui::Rect::NOTHING, 0);
     while still < 3 {
         h.step();
-        let now = h.get_by_role_and_label(role, label).rect();
+        let now = control(h, role, label).rect();
         still = if now == at { still + 1 } else { 0 };
         at = now;
     }
@@ -73,7 +80,7 @@ fn reveal(h: &mut App<'_>, role: Role, label: &str) {
 /// Drags the slider `label` to a part of its length; `during` looks while it is held.
 fn slide(h: &mut App<'_>, label: &str, to: f32, during: impl FnOnce(&mut App<'_>)) {
     reveal(h, Role::Slider, label);
-    let r = h.get_by_role_and_label(Role::Slider, label).rect();
+    let r = control(h, Role::Slider, label).rect();
     let at = |x: f32| pos2(r.min.x + 6.0 + (r.width() - 12.0) * x, r.center().y);
     h.event(Event::PointerMoved(at(0.5)));
     h.step();
@@ -89,7 +96,7 @@ fn slide(h: &mut App<'_>, label: &str, to: f32, during: impl FnOnce(&mut App<'_>
 
 fn enter(h: &mut App<'_>, label: &str, text: &str) {
     reveal(h, Role::SpinButton, label);
-    h.get_by_role_and_label(Role::SpinButton, label).click();
+    control(h, Role::SpinButton, label).click();
     h.step();
     h.step();
     press(h, Modifiers::COMMAND, Key::A);
@@ -152,7 +159,12 @@ fn clip(id: &str, media: &str, start: f64) -> Value {
 
 /// The application with this project saved and opened, at the size of a small laptop's screen.
 fn opened<'a>(dir: &Path, media: Value, clips: Value) -> Option<App<'a>> {
-    let v = json!({"name": "raw", "width": 480, "height": 320, "fps": 24, "media": media, "clips": clips});
+    opened_with(dir, media, clips, json!({}))
+}
+
+fn opened_with<'a>(dir: &Path, media: Value, clips: Value, more: Value) -> Option<App<'a>> {
+    let mut v = json!({"name": "raw", "width": 480, "height": 320, "fps": 24, "media": media, "clips": clips});
+    v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
     let file = dir.join("raw.splice");
     std::fs::write(&file, v.to_string()).unwrap();
     let (mut app, rs) = gpu_app(dir)?;
@@ -289,7 +301,7 @@ fn the_newest_of_many_values_is_what_stays_and_a_vanished_control_leaves_nothing
     let camera = patches(&h);
     // Fast, up and down, with no time for a picture in between.
     reveal(&mut h, Role::Slider, "Exposure");
-    let r = h.get_by_role_and_label(Role::Slider, "Exposure").rect();
+    let r = control(&h, Role::Slider, "Exposure").rect();
     let at = |x: f32| pos2(r.min.x + 6.0 + (r.width() - 12.0) * x, r.center().y);
     h.event(Event::PointerMoved(at(0.5)));
     h.step();
@@ -315,7 +327,7 @@ fn the_newest_of_many_values_is_what_stays_and_a_vanished_control_leaves_nothing
     undo(&mut h);
     assert!(far(&patches(&h), &camera) <= 1);
     reveal(&mut h, Role::Slider, "Exposure");
-    let r = h.get_by_role_and_label(Role::Slider, "Exposure").rect();
+    let r = control(&h, Role::Slider, "Exposure").rect();
     let at = r.center();
     h.event(Event::PointerMoved(at));
     h.step();
@@ -512,6 +524,421 @@ fn a_format_nothing_reads_and_an_older_proxy_say_so() {
     enter(&mut h, "Exposure", "2");
     assert_eq!(raw_of(&h, "old")["exposure"], 2.0);
     assert!(far(&patches(&h), &before) <= 1, "the proxy is a finished picture");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn status(h: &App<'_>) -> String {
+    h.state().status.as_ref().map(|s| s.text.clone()).unwrap_or_default()
+}
+
+/// Presses the slider `label` in the middle and drags it to a part of its length: it is held then.
+fn grab(h: &mut App<'_>, label: &str, to: f32) -> Pos2 {
+    reveal(h, Role::Slider, label);
+    let r = control(h, Role::Slider, label).rect();
+    let at = |x: f32| pos2(r.min.x + 6.0 + (r.width() - 12.0) * x, r.center().y);
+    h.event(Event::PointerMoved(at(0.5)));
+    h.step();
+    point(h, at(0.5), true);
+    for x in [0.55, to] {
+        h.event(Event::PointerMoved(at(x)));
+        h.step();
+    }
+    at(to)
+}
+
+#[test]
+fn looking_at_a_clip_edits_nothing() {
+    let _one = serial();
+    let dir = common::scratch("raw-look");
+    let a = sequence(&dir, "A001", &spec());
+    // (0.3 as a library's 32-bit number, a third, more decimals than are shown, out of range.)
+    let (third, single) = (1.0 / 3.0, f64::from(0.3f32));
+    let files = [
+        json!({"iso": 800, "exposure": single}),
+        json!({"iso": 800, "exposure": f64::from(-0.7f32), "tint": 7.25}),
+        json!({"iso": 25, "kelvin": 20000}),
+        json!({}),
+    ];
+    let media: Vec<Value> =
+        (0..4).map(|i| item(&format!("m{i}"), &a, "cinemadng", json!({"rawDefaults": files[i].clone()}))).collect();
+    let mut clips: Vec<Value> = (0..4).map(|i| clip(&format!("c{i}"), &format!("m{i}"), f64::from(i) * 0.5)).collect();
+    clips[3]["rawSettings"] = json!({"decodeUsing": "clip", "exposure": third, "tint": 7.25, "kelvin": 5601.5});
+    let Some(mut h) = opened(&dir, media.into(), clips.into()) else { return };
+    let before = h.state().doc.project().clone();
+    for tab in [Tab::Inspector, Tab::Colour] {
+        h.state_mut().show_tab(tab);
+        for ids in [&["c0"][..], &["c1"], &["c2"], &["c3"], &["c0", "c1", "c2", "c3"]] {
+            select(&mut h, ids);
+            if tab == Tab::Inspector && ids == ["c0"] {
+                h.get_by_label("Camera RAW  ·  CinemaDNG").click();
+            }
+            (0..20).for_each(|_| h.step());
+            // Into every number and out again, with nothing typed; a touch of a handle's middle.
+            for leave in [Key::Enter, Key::Escape] {
+                for name in ["ISO", "Exposure", "White balance", "Tint"] {
+                    // (With a star where the selected clips differ.)
+                    let star = format!("{name} *");
+                    let label = if h.query_all_by_label(&star).count() > 0 { &star } else { name };
+                    reveal(&mut h, Role::SpinButton, label);
+                    control(&h, Role::SpinButton, label).click();
+                    h.step();
+                    h.step();
+                    press(&mut h, Modifiers::NONE, leave);
+                    (0..3).for_each(|_| h.step());
+                    if h.state().selection.is_empty() {
+                        select(&mut h, ids);
+                    }
+                }
+            }
+            settle(&mut h);
+            assert_eq!(depth(&h), 0, "{tab:?} {ids:?}: {:?}", h.state().doc.project().clips);
+        }
+    }
+    assert!(ValidProject::ptr_eq(&before, h.state().doc.project()));
+    // Taken back, the value is the file's own.
+    select(&mut h, &["c0"]);
+    slide(&mut h, "Exposure", 0.8, |_| {});
+    enter(&mut h, "Exposure", "0.3");
+    assert_eq!(raw_of(&h, "c0"), json!({"decodeUsing": "clip"}));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Goes into every number field in sight and leaves it again; returns their names.
+fn into_every_number(h: &mut App<'_>, what: &str) -> Vec<String> {
+    (0..10).for_each(|_| h.step());
+    let n = h.get_all_by_role(Role::SpinButton).count();
+    let mut names = Vec::new();
+    for i in 0..n {
+        let Some(field) = h.get_all_by_role(Role::SpinButton).nth(i) else { break };
+        field.scroll_to_me();
+        (0..6).for_each(|_| h.step());
+        let Some(field) = h.get_all_by_role(Role::SpinButton).nth(i) else { break };
+        let name = format!("{field:?}");
+        field.click();
+        h.step();
+        press(h, Modifiers::NONE, Key::Enter);
+        (0..2).for_each(|_| h.step());
+        assert_eq!(depth(h), 0, "{what} {name}: {:?}", h.state().doc.project().clips);
+        names.push(name);
+    }
+    names
+}
+
+fn click(h: &mut App<'_>, label: &str) {
+    h.get_by_label(label).scroll_to_me();
+    (0..6).for_each(|_| h.step());
+    h.get_by_label(label).click();
+    (0..12).for_each(|_| h.step());
+}
+
+/// The same fault in the panels beside it: grades, keys, looks and sounds with more decimals than
+/// their fields show, or outside of them.
+#[test]
+fn looking_at_the_other_panels_numbers_edits_nothing() {
+    let _one = serial();
+    let dir = common::scratch("raw-others");
+    let film = common::media(&dir).h264;
+    let long = [0.012_345_6, 0.0, 0.0, 0.112_345_6];
+    let mut c = clip("c", "f", 0.0);
+    c.as_object_mut().unwrap().extend(
+        json!({"opacity": 66.666_666, "volume": 33.333_333,
+            "color": {"exposure": 1.0 / 3.0, "temperature": 12.345_678, "saturation": 101.234_5, "lutIntensity": 55.555_5,
+                "lut": {"name": "l", "size": 2, "data": [0,0,0, 1,0,0, 0,1,0, 1,1,0, 0,0,1, 1,0,1, 0,1,1, 1,1,1]},
+                "grade": {"pivot": 0.512_345_678, "lift": long},
+                "secondaries": [{"id": 1, "correction": {"lift": long, "saturation": 88.123_456},
+                    "qualifier": {"luma": {"low": 10.123_45, "high": 50.987_65}}}]},
+            "audioFx": {"boost": 1.234_567,
+                "eq": {"bands": [{"type": "peak", "freq": 1000.123, "q": 1.234_567, "gain": 3.456_789}]}},
+            "effects": {"key": {"color": "#00ff00", "similarity": 20.5, "choke": 1.25},
+                "crop": {"left": 10.123_456}}})
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    let media =
+        json!([{"id": "f", "name": "f", "src": film.to_string_lossy(), "type": "video", "duration": 2, "fps": 24}]);
+    // The mixer: a fader and a pan between their steps.
+    let more = json!({"trackMix": {"-1": {"gain": 66.666_666, "pan": -12.345_6}}});
+    let Some(mut h) = opened_with(&dir, media, json!([c]), more) else { return };
+    let before = h.state().doc.project().clone();
+    for (tab, least) in [(Tab::Colour, 40), (Tab::Effects, 10), (Tab::Inspector, 8), (Tab::SoundFx, 6), (Tab::Mixer, 3)]
+    {
+        h.state_mut().show_tab(tab);
+        select(&mut h, &["c"]);
+        h.state_mut().secondaries.open = Some(1);
+        if tab == Tab::SoundFx {
+            h.state_mut().run(Command::OpenSoundFx(Some(FxTarget::Clip("c".into())))).unwrap();
+        }
+        if tab == Tab::Effects {
+            ["Chroma key  ·  on", "Crop  ·  on"].iter().for_each(|g| click(&mut h, g));
+        }
+        let names = into_every_number(&mut h, &format!("{tab:?}"));
+        assert!(names.len() >= least, "{tab:?}: {names:#?}");
+    }
+    assert!(ValidProject::ptr_eq(&before, h.state().doc.project()));
+    // Dragged, also finely, they go in the steps they show.
+    for label in ["%", "A1 pan", "Boost"] {
+        h.state_mut().run(Command::OpenSoundFx(Some(FxTarget::Clip("c".into())))).unwrap();
+        reveal(&mut h, Role::SpinButton, label);
+        let at = control(&h, Role::SpinButton, label).rect().center();
+        h.event(Event::PointerMoved(at));
+        h.step();
+        point(&mut h, at, true);
+        for i in 1..=7 {
+            h.event_modifiers(Event::PointerMoved(at + egui::vec2(9.0 * i as f32 - 2.0, 0.0)), Modifiers::SHIFT);
+            h.step();
+        }
+        point(&mut h, at + egui::vec2(61.0, 0.0), false);
+        settle(&mut h);
+    }
+    assert_eq!(depth(&h), 3);
+    let p = h.state().doc.project();
+    let mix = &p.track_mix.as_ref().unwrap()["-1"];
+    let boost = p.clips[0].audio_fx.as_ref().unwrap().boost.unwrap();
+    for (v, was) in [(mix.gain.unwrap(), 66.666_666), (mix.pan.unwrap(), -12.345_6), (boost * 10.0, 12.345_67)] {
+        assert!((v - v.round()).abs() < 1e-9 && v > was, "{v} of {was}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// And in those of titles, captions and curves.
+#[test]
+fn looking_at_titles_captions_and_curves_edits_nothing() {
+    let _one = serial();
+    let dir = common::scratch("raw-titles");
+    let film = common::media(&dir).h264;
+    let media =
+        json!([{"id": "f", "name": "f", "src": film.to_string_lossy(), "type": "video", "duration": 2, "fps": 24}]);
+    let with = |mut c: Value, more: Value| {
+        c.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        c
+    };
+    let title = json!({"id": "t", "type": "title", "title": "One\nTwo", "track": 2, "start": 0, "duration": 1,
+        "in": 0, "titleStyle": {"fontSize": 8.123_456, "x": 33.333_333, "shadowBlur": 1.234_567,
+            "lines": [{"size": 120.123_4}, {"size": 80}]}});
+    let key = |at: f64, value: f64| {
+        json!({"time": at, "value": value, "interp": "bezier",
+        "outHandle": [0.123_456, 0.234_567], "inHandle": [0.654_321, 0.876_543]})
+    };
+    let eased = with(clip("e", "f", 0.0), json!({"keyframes": {"opacity": [key(0.0, 90.0), key(0.4, 10.0)]}}));
+    let ramped = with(
+        clip("r", "f", 0.5),
+        json!({"speed": 1.5, "keyframes": {"speed": [{"time": 0, "value": 133.333_333}, {"time": 0.5, "value": 166.666_667}]}}),
+    );
+    let more = json!({"captions": [{"id": "s", "text": "Hello", "start": 1.0 / 24.0, "duration": 1.0 / 3.0}]});
+    let Some(mut h) = opened_with(&dir, media, json!([title, eased, ramped]), more) else { return };
+    let before = h.state().doc.project().clone();
+    for (tab, id, least) in
+        [(Tab::Inspector, "t", 18), (Tab::Effects, "e", 6), (Tab::Effects, "r", 4), (Tab::Captions, "t", 4)]
+    {
+        h.state_mut().show_tab(tab);
+        select(&mut h, &[id]);
+        if id == "e" {
+            click(&mut h, "Keyframe easing");
+        }
+        let names = into_every_number(&mut h, &format!("{tab:?} {id}"));
+        assert!(names.len() >= least, "{tab:?} {id}: {names:#?}");
+    }
+    assert!(ValidProject::ptr_eq(&before, h.state().doc.project()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_jump_is_said_beside_the_buttons_and_a_reset_of_nothing_is_nothing() {
+    let _one = serial();
+    let dir = common::scratch("raw-jump");
+    let file = sequence(&dir, "A001", &DngSpec { iso: Some(3200), ..spec() });
+    let m = item("m", &file, "cinemadng", json!({"rawDefaults": {"iso": 3200}}));
+    let Some(mut h) = opened(&dir, json!([m]), json!([clip("c", "m", 0.0)])) else { return };
+    h.ctx.options_mut(|o| o.input_options.max_double_click_delay = 1.0);
+    let camera = patches(&h);
+    // In sight in both panels as they open, nothing scrolled.
+    for tab in [Tab::Inspector, Tab::Colour] {
+        h.state_mut().show_tab(tab);
+        if tab == Tab::Inspector {
+            section(&mut h, &["c"], "CinemaDNG");
+        }
+        settle(&mut h);
+        let panel = h.state().panel_rects.iter().find(|(t, _)| **t == tab).unwrap().1.to_owned();
+        let line = h.get_by_label_contains("2.0 stops brighter").rect();
+        assert!(panel.contains_rect(line), "{tab:?}: {line} in {panel}");
+        let buttons = h.get_by_label("This clip's").rect();
+        assert!(line.top() >= buttons.bottom() && line.top() < buttons.bottom() + 12.0, "{line} {buttons}");
+        shoot(&mut h, if tab == Tab::Colour { "raw-jump" } else { "raw-jump-inspector" });
+    }
+
+    // A touch of the handle, and a double click on it or beside it: nothing.
+    let click = |h: &mut App<'_>, label: &str, x: f32, times: usize| {
+        reveal(h, Role::Slider, label);
+        let r = control(h, Role::Slider, label).rect();
+        let at = pos2(r.min.x + 6.0 + (r.width() - 12.0) * x, r.center().y);
+        h.event(Event::PointerMoved(at));
+        h.step();
+        for _ in 0..times {
+            point(h, at, true);
+            point(h, at, false);
+        }
+        settle(h);
+    };
+    for (label, x, times) in
+        [("Exposure", 0.5, 1), ("Exposure", 0.5, 2), ("Exposure", 0.8, 2), ("Tint", 0.2, 2), ("ISO", 0.1, 2)]
+    {
+        click(&mut h, label, x, times);
+        assert_eq!((raw_of(&h, "c"), depth(&h)), (Value::Null, 0), "{times} on {label} at {x}");
+        assert!(far(&patches(&h), &camera) <= 1);
+    }
+    (0..6).for_each(|_| h.step());
+    // One click beside it goes there, one step; a double click takes one value back, one step more.
+    click(&mut h, "Exposure", 0.75, 1);
+    let ev = raw_of(&h, "c")["exposure"].as_f64().unwrap();
+    assert!((ev - 2.0).abs() < 0.3 && depth(&h) == 1, "{ev}");
+    assert!(h.query_by_label_contains("stops brighter").is_none(), "it has happened");
+    enter(&mut h, "Tint", "5");
+    (0..6).for_each(|_| h.step());
+    click(&mut h, "Exposure", 0.2, 2);
+    assert_eq!((raw_of(&h, "c"), depth(&h)), (json!({"decodeUsing": "clip", "tint": 5.0}), 3));
+    // Dragged and brought back is nothing either.
+    enter(&mut h, "Exposure", "1");
+    let r = control(&h, Role::Slider, "Exposure").rect();
+    let steps = depth(&h);
+    let at = |x: f32| pos2(r.min.x + 6.0 + (r.width() - 12.0) * x, r.center().y);
+    h.event(Event::PointerMoved(at(0.625)));
+    h.step();
+    point(&mut h, at(0.625), true);
+    for x in [0.9, 0.625] {
+        h.event(Event::PointerMoved(at(x)));
+        h.step();
+    }
+    point(&mut h, at(0.625), false);
+    settle(&mut h);
+    assert_eq!((raw_of(&h, "c")["exposure"].as_f64(), depth(&h)), (Some(1.0), steps));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn what_is_typed_is_understood_or_refused_and_arrow_keys_go_evenly() {
+    let _one = serial();
+    let dir = common::scratch("raw-typed");
+    let file = sequence(&dir, "A001", &spec());
+    let Some(mut h) = opened(&dir, json!([item("m", &file, "cinemadng", json!({}))]), json!([clip("c", "m", 0.0)]))
+    else {
+        return;
+    };
+    h.state_mut().show_tab(Tab::Colour);
+    select(&mut h, &["c"]);
+    for (label, key, text, is) in [
+        ("Exposure", "exposure", "1,5", 1.5),
+        ("White balance", "kelvin", "3200K", 3200.0),
+        ("ISO", "iso", "12,800", 12_800.0),
+        ("ISO", "iso", "1e9", 102_400.0),
+        ("Tint", "tint", "-12.5", -12.5),
+    ] {
+        enter(&mut h, label, text);
+        assert_eq!(raw_of(&h, "c")[key], is, "{text}");
+    }
+    let (now, steps) = (raw_of(&h, "c"), depth(&h));
+    for text in ["nan", "inf", "abc", "--"] {
+        h.state_mut().status = None;
+        enter(&mut h, "ISO", text);
+        assert_eq!((raw_of(&h, "c"), depth(&h)), (now.clone(), steps), "{text}");
+        assert_eq!(status(&h), format!("“{text}” is no number."));
+    }
+    // Escape takes it back, here and in the fields of the secondaries and the sound.
+    h.state_mut().status = None;
+    reveal(&mut h, Role::SpinButton, "ISO");
+    control(&h, Role::SpinButton, "ISO").click();
+    h.step();
+    press(&mut h, Modifiers::COMMAND, Key::A);
+    "3200".chars().for_each(|c| type_text(&mut h, &c.to_string()));
+    press(&mut h, Modifiers::NONE, Key::Escape);
+    (0..4).for_each(|_| h.step());
+    settle(&mut h);
+    assert_eq!((raw_of(&h, "c"), depth(&h), status(&h)), (now, steps, String::new()));
+
+    h.state_mut().run(Command::Raw(vec!["c".into()], Change::Reset)).unwrap();
+    settle(&mut h);
+    for (label, key, is) in [
+        ("ISO", "iso", 1000.0),
+        ("Exposure", "exposure", 0.2),
+        ("White balance", "kelvin", 5700.0),
+        ("Tint", "tint", 2.0),
+    ] {
+        reveal(&mut h, Role::Slider, label);
+        control(&h, Role::Slider, label).focus();
+        h.step();
+        for _ in 0..if key == "iso" { 11 } else { 2 } {
+            press(&mut h, Modifiers::NONE, Key::ArrowRight);
+        }
+        if key == "iso" {
+            // (800, 810 … 890, 900, 910.)
+            assert_eq!(raw_of(&h, "c")[key], 910.0);
+            (0..9).for_each(|_| press(&mut h, Modifiers::NONE, Key::ArrowRight));
+        }
+        settle(&mut h);
+        assert_eq!(raw_of(&h, "c")[key], is, "{label}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_locked_track_another_selection_and_another_file() {
+    let _one = serial();
+    let dir = common::scratch("raw-where");
+    let file = sequence(&dir, "A001", &spec());
+    let clips = json!([clip("c", "m", 0.0), clip("d", "m", 0.5)]);
+    let Some(mut h) = opened(&dir, json!([item("m", &file, "cinemadng", json!({}))]), clips) else { return };
+    h.state_mut().show_tab(Tab::Colour);
+    select(&mut h, &["c"]);
+    let camera = patches(&h);
+
+    // The selection changes in mid-drag: the drag ends for both.
+    let at = grab(&mut h, "Exposure", 0.8);
+    settle(&mut h);
+    assert!(far(&patches(&h), &camera) > 50 && h.state().raw.held.is_some());
+    h.state_mut().run(Command::Select(vec!["d".into()], SelectMode::Replace)).unwrap();
+    settle(&mut h);
+    assert!(h.state().raw.held.is_none() && far(&patches(&h), &camera) <= 1);
+    for x in [10.0, 25.0] {
+        h.event(Event::PointerMoved(at - egui::vec2(x, 0.0)));
+        h.step();
+    }
+    assert!(h.state().raw.held.is_none(), "the new clip is not dragged");
+    point(&mut h, at, false);
+    settle(&mut h);
+    assert_eq!((raw_of(&h, "c"), raw_of(&h, "d"), depth(&h)), (Value::Null, Value::Null, 0));
+
+    // On a locked track all of it is off from the start, and says why.
+    use egui_kittest::kittest::NodeT as _;
+    let off = |h: &App<'_>, role, label: &str| control(h, role, label).accesskit_node().is_disabled();
+    let track = h.state().doc.project().clip("d").unwrap().track;
+    for locked in [false, true] {
+        h.state_mut().run(Command::TrackLock(track, locked)).unwrap();
+        settle(&mut h);
+        for (role, label) in [
+            (Role::Button, "This clip's"),
+            (Role::Slider, "ISO"),
+            (Role::SpinButton, "Tint"),
+            (Role::Button, "Pick a neutral"),
+            (Role::CheckBox, "Highlight recovery"),
+        ] {
+            assert_eq!(off(&h, role, label), locked, "{label}");
+        }
+        assert_eq!(h.query_by_label("Unlock video track 1 before editing.").is_some(), locked);
+    }
+    h.state_mut().run(Command::TrackLock(track, false)).unwrap();
+
+    // Another camera's file in its place: its name, and its picture, with nothing pressed.
+    h.state_mut().run(Command::Seek(splice_model::Time::ZERO)).unwrap();
+    settle(&mut h);
+    h.get_by_label_contains("Splice Synthetic CinemaDNG");
+    let dark = splice_raw::fixtures::DEFAULT_PATCHES.map(|p| p.map(|v| v * 0.3)).to_vec();
+    sequence(&dir, "A001", &DngSpec { camera: "Another Camera".into(), patches: dark, ..spec() });
+    step_until(&mut h, "the other camera", |a| {
+        a.raw.facts(&file).and_then(|f| f.camera.as_deref()).is_some_and(|c| c.contains("Another Camera"))
+    });
+    settle(&mut h);
+    h.get_by_label_contains("Another Camera");
+    assert!(far(&patches(&h), &camera) > 30);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

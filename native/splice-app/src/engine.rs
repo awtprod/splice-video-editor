@@ -231,9 +231,13 @@ struct Asks {
     /// What files' pictures are like.
     known: Vec<(PathBuf, Shape)>,
     quit: bool,
-    /// The project being drawn, and since when a frame with other camera RAW settings waits.
+    /// The project being drawn, and since when a frame with other camera RAW settings waits (and
+    /// which).
     drawing: Option<ValidProject>,
-    outdated: Option<Instant>,
+    outdated: Option<(Instant, ValidProject)>,
+    /// The drawing before this one was ended for that: this one may go on for as long as the
+    /// settings go on changing. A decoder slower than they are still shows a picture now and then.
+    patient: bool,
 }
 
 /// How long a maker's program goes on with RAW settings nobody wants any more: the monitor follows a
@@ -440,7 +444,12 @@ impl EngineRenderer {
         if a.outdated.is_none() && !raw_differs(drawing, &wanted.project) {
             return;
         }
-        let since = *a.outdated.get_or_insert_with(Instant::now);
+        let wanted = wanted.project.clone();
+        let again = a.patient && a.outdated.as_ref().is_some_and(|(_, p)| raw_differs(p, &wanted));
+        if again || a.outdated.is_none() {
+            a.outdated = Some((Instant::now(), wanted));
+        }
+        let since = a.outdated.as_ref().map_or_else(Instant::now, |(at, _)| *at);
         let left = OUTDATED.saturating_sub(since.elapsed());
         if left.is_zero() {
             self.shared.outdated.store(true, Ordering::Relaxed);
@@ -784,7 +793,7 @@ fn render_thread(
                 if let Some(k) = a.frame.take() {
                     again = None;
                     (a.drawing, a.outdated) = (Some(k.project.clone()), None);
-                    shared.outdated.store(false, Ordering::Relaxed);
+                    a.patient = shared.outdated.swap(false, Ordering::Relaxed);
                     break k;
                 }
                 if again.is_some() {

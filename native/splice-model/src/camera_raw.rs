@@ -122,7 +122,13 @@ fn begun(c: &Clip) -> RawSettings {
 pub fn change(c: &mut Clip, m: &Media, change: &Change) {
     let mut s = begun(c);
     let own = |s: &mut RawSettings| s.decode_using = Some("clip".into());
-    let within = |v: f64, (low, high, _): (f64, f64, f64)| v.clamp(low, high);
+    // (To so many a unit; a value that is the file's but for that is the file's.)
+    let r = recorded(m);
+    let within = |v: f64, (low, high, none): (f64, f64, f64), steps: f64, file: Option<f64>| {
+        let near = |v: f64| (v * steps).round() / steps;
+        let (v, file) = (near(v.clamp(low, high)), file.unwrap_or(none));
+        if v == near(file) { file } else { v }
+    };
     let picked = |s: &mut RawSettings, on: bool| {
         s.extra.insert(TRANSFORM.into(), on.into());
     };
@@ -141,24 +147,24 @@ pub fn change(c: &mut Clip, m: &Media, change: &Change) {
         }
         Change::Iso(v) => {
             own(&mut s);
-            s.iso = Some(within(*v, ISO).round());
+            s.iso = Some(within(*v, ISO, 1.0, r.iso));
         }
         Change::Exposure(v) => {
             own(&mut s);
-            s.exposure = Some((within(*v, EXPOSURE) * 100.0).round() / 100.0);
+            s.exposure = Some(within(*v, EXPOSURE, 100.0, r.exposure));
         }
         Change::Kelvin(v) => {
             own(&mut s);
-            s.kelvin = Some(within(*v, KELVIN).round());
+            s.kelvin = Some(within(*v, KELVIN, 1.0, r.kelvin));
         }
         Change::Tint(v) => {
             own(&mut s);
-            s.tint = Some((within(*v, TINT) * 10.0).round() / 10.0);
+            s.tint = Some(within(*v, TINT, 10.0, r.tint));
         }
         Change::Neutral(k, t) => {
             own(&mut s);
-            s.kelvin = Some(within(*k, KELVIN).round());
-            s.tint = Some((within(*t, TINT) * 10.0).round() / 10.0);
+            s.kelvin = Some(within(*k, KELVIN, 1.0, r.kelvin));
+            s.tint = Some(within(*t, TINT, 10.0, r.tint));
         }
         // What is picked here comes out right: it is turned into the sequence's colours, unless
         // that was switched off.
@@ -294,6 +300,26 @@ mod tests {
         change(&mut c, &m, &Change::Debayer("full".into()));
         change(&mut c, &m, &Change::Transform(false));
         assert_eq!(of(&c), json!({"debayer": "full", TRANSFORM: false}));
+    }
+
+    /// The library's exposure is a 32-bit number, 0.300000012: 0.3 typed, and a value taken back, is
+    /// the file's.
+    #[test]
+    fn a_value_that_is_the_files_but_for_rounding_is_the_files() {
+        let m = media("braw", json!({"iso": 800, "exposure": f64::from(0.3f32), "tint": 7.25, "kelvin": 5600.4}));
+        for back in [
+            Change::Exposure(0.3),
+            Change::Exposure(f64::from(0.3f32)),
+            Change::Tint(7.25),
+            Change::Neutral(5600.0, 7.3),
+        ] {
+            let mut c = clip(json!({"decodeUsing": "clip", "iso": 400}));
+            change(&mut c, &m, &back);
+            assert_eq!(of(&c), json!({"decodeUsing": "clip", "iso": 400.0}), "{back:?}");
+        }
+        let mut c = clip(Value::Null);
+        change(&mut c, &m, &Change::Exposure(0.31));
+        assert_eq!(of(&c), json!({"decodeUsing": "clip", "exposure": 0.31}));
     }
 
     #[test]

@@ -2,36 +2,41 @@
 //! its look (the camera's own or the clip's), and a white balance picked from the picture.
 //!
 //! A control that is held shows its value on the monitor only ([`SpliceApp::raw_shown`]); let go, it
-//! is one edit of every selected RAW clip that takes it. What a clip's decoder cannot do is asked
+//! is one edit of every selected RAW clip that takes it. Only what a hand does is one: the sliders
+//! show a file's values as they are ([`crate::number`]). What a clip's decoder cannot do is asked
 //! on a thread ([`splice_engine::camera_raw::facts`]) and off here, with why.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use egui::{Rect, RichText, Sense, Ui, vec2};
+use egui::{Key, PointerButton, Pos2, Rect, RichText, Sense, Ui, vec2};
 use splice_engine::camera_raw::{self as engine, Decoder, Facts, RawFormat, RawSettings};
 use splice_model::camera_raw::{self as model, Change, EXPOSURE, ISO, KELVIN, TINT};
 use splice_model::edit::ops::{Ctx, Outcome};
 use splice_model::schema::{Clip, Media};
 use splice_model::{ClipId, ValidProject};
+use splice_raw::sequence::{Stamp, stamp};
 use splice_raw::vendor;
 
 use crate::app::SpliceApp;
 use crate::commands::Command;
+use crate::number::{ByHand as _, Typed};
 use crate::theme;
 
-/// How often a decoder that was not found is looked for again while a clip that needs it is shown.
+/// How often a file, and a decoder that was not found, is looked at again while its clip is shown.
 const LOOK_AGAIN: Duration = Duration::from_secs(5);
 /// The most files of a selection whose decoders are asked for.
 const ASKED: usize = 64;
 
 /// What is known of a file (`None`: it is no camera RAW after all), and since when (`None`: it has
-/// to be asked again).
+/// to be asked again), of the file as it was then.
 struct Known {
     facts: Option<Facts>,
     at: Option<Instant>,
+    stamp: Option<Stamp>,
 }
 
 impl Known {
@@ -41,9 +46,17 @@ impl Known {
     }
 
     fn old(&self) -> bool {
-        self.at.is_none_or(|at| self.unread() && at.elapsed() >= LOOK_AGAIN)
+        self.at.is_none_or(|at| at.elapsed() >= LOOK_AGAIN)
+    }
+
+    /// The file it is of, where all that can make it wrong is another file.
+    fn settled(&self) -> Option<Stamp> {
+        self.stamp.filter(|_| self.at.is_some() && !self.unread())
     }
 }
+
+/// What a file turned out to be; `None`: the one it was.
+type Looked = (PathBuf, Option<(Option<Facts>, Option<Stamp>)>);
 
 /// A white balance being worked out: the clip it was picked for, and the answer.
 type Picked = (ClipId, Receiver<Result<(f64, f64), String>>);
@@ -53,13 +66,18 @@ type Picked = (ClipId, Receiver<Result<(f64, f64), String>>);
 pub struct RawPanel {
     /// A control being held: whose, and its value so far.
     pub held: Option<(Vec<ClipId>, Change)>,
+    /// The clips the panel showed then: with others the drag ends.
+    holder: Vec<ClipId>,
+    /// A click on a slider's rail is an edit from this time on: it may be the first half of a double
+    /// click, which takes the value back.
+    due: Option<f64>,
     /// The project the held value was applied to, and what it makes.
     cache: Option<(ValidProject, Vec<ClipId>, Change, ValidProject)>,
     /// The button was up a frame ago with a value still held: its control is gone.
     left: bool,
     known: HashMap<PathBuf, Known>,
     /// The files being looked at, answered one by one.
-    asking: Option<Receiver<(PathBuf, Option<Facts>)>>,
+    asking: Option<Receiver<Looked>>,
     /// How often a decoder's path had been saved when the answers were asked for.
     saved: u64,
     /// The clip whose picture the white balance picker waits for a click on.
@@ -75,11 +93,12 @@ impl RawPanel {
     /// Another document or sequence is shown.
     pub(crate) fn let_go(&mut self) {
         (self.held, self.cache, self.picking, self.picked, self.several) = (None, None, None, None, None);
+        self.due = None;
     }
 
-    /// Whether nothing is being looked for (tests).
+    /// Whether nothing is being looked for or waited for (tests).
     pub fn ready(&self) -> bool {
-        self.asking.is_none() && self.picked.is_none()
+        self.asking.is_none() && self.picked.is_none() && self.due.is_none()
     }
 
     /// What is known of the file `path`.
@@ -269,48 +288,132 @@ fn row<R>(ui: &mut Ui, label: &str, note: &Note, add: impl FnOnce(&mut Ui, f32, 
     .inner
 }
 
-/// A dragged ISO, on a value one would dial: two digits and noughts.
-fn iso_step(v: f64) -> f64 {
-    let step = 10f64.powf(v.log10().floor() - 1.0).max(1.0);
-    (v / step).round() * step
+/// How far apart the values are that a hand sets at `v`: two digits and noughts for an ISO.
+fn iso_grid(v: f64) -> f64 {
+    10f64.powf(v.max(1.0).log10().floor() - 1.0).max(1.0)
 }
 
-/// A value's slider: where it goes, and how a dragged one is rounded.
+/// A value's slider: where it goes, and the values a dragged one or an arrow key goes to.
 struct Dial {
     range: (f64, f64, f64),
     suffix: &'static str,
     log: bool,
-    round: fn(f64) -> f64,
+    grid: fn(f64) -> f64,
     decimals: usize,
 }
 
-const ISO_DIAL: Dial = Dial { range: ISO, suffix: "", log: true, round: iso_step, decimals: 0 };
-const EXPOSURE_DIAL: Dial =
-    Dial { range: EXPOSURE, suffix: " EV", log: false, round: |v| (v * 10.0).round() / 10.0, decimals: 2 };
-const KELVIN_DIAL: Dial =
-    Dial { range: KELVIN, suffix: " K", log: true, round: |v| (v / 50.0).round() * 50.0, decimals: 0 };
-const TINT_DIAL: Dial = Dial { range: TINT, suffix: "", log: false, round: f64::round, decimals: 1 };
+const ISO_DIAL: Dial = Dial { range: ISO, suffix: "", log: true, grid: iso_grid, decimals: 0 };
+const EXPOSURE_DIAL: Dial = Dial { range: EXPOSURE, suffix: " EV", log: false, grid: |_| 0.1, decimals: 2 };
+const KELVIN_DIAL: Dial = Dial { range: KELVIN, suffix: " K", log: true, grid: |_| 50.0, decimals: 0 };
+const TINT_DIAL: Dial = Dial { range: TINT, suffix: "", log: false, grid: |_| 1.0, decimals: 1 };
 
-/// The slider with its value to type in: what was set, and whether it stays (it is no longer held).
-fn dial(ui: &mut Ui, width: f32, label: egui::Id, now: f64, back: f64, d: &Dial) -> Option<(f64, bool)> {
+impl Dial {
+    /// `v` as it is kept: 0.3, not 0.30000000000000004.
+    fn kept(&self, v: f64) -> f64 {
+        let tens = 10f64.powi(self.decimals as i32);
+        ((v * tens).round() / tens).clamp(self.range.0, self.range.1)
+    }
+
+    fn round(&self, v: f64) -> f64 {
+        let grid = (self.grid)(v);
+        self.kept((v / grid).round() * grid)
+    }
+
+    /// The next value of the grid, up or down.
+    fn step(&self, v: f64, up: bool) -> f64 {
+        // (Under 1,000 the hundreds are tens.)
+        let grid = (self.grid)(if up { v } else { v * (1.0 - 1e-9) });
+        let n = v / grid;
+        self.kept(if up { (n + 1e-6).floor() + 1.0 } else { (n - 1e-6).ceil() - 1.0 } * grid)
+    }
+
+    /// Where along its slider's way `v` is.
+    fn along(&self, v: f64) -> f64 {
+        let (low, high, _) = self.range;
+        let on = |v: f64| if self.log { v.ln() } else { v };
+        (on(v.clamp(low, high)) - on(low)) / (on(high) - on(low))
+    }
+}
+
+/// What a hand did to a control.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Act {
+    /// It holds it.
+    Held,
+    /// It clicked: an edit, unless that becomes a double click.
+    Clicked,
+    /// That is the value.
+    Done,
+}
+
+/// A press on a slider: where, and whether the pointer has moved since.
+type Press = (Pos2, bool);
+
+/// The slider with its value to type in: what was set, if anything was. `held`: `now` is a value that
+/// is held.
+fn dial(
+    ui: &mut Ui,
+    width: f32,
+    label: egui::Id,
+    (now, held): (f64, bool),
+    back: f64,
+    d: &Dial,
+    typed: &Rc<Typed>,
+) -> Option<(f64, Act)> {
     let mut v = now;
-    ui.spacing_mut().slider_width = (width - VALUE_W - ui.spacing().item_spacing.x).max(24.0);
+    let long = (width - VALUE_W - ui.spacing().item_spacing.x).max(24.0);
+    ui.spacing_mut().slider_width = long;
     let slider = egui::Slider::new(&mut v, d.range.0..=d.range.1)
         .logarithmic(d.log)
         .smallest_positive(d.range.0.max(0.01))
         .smart_aim(false)
         .max_decimals(d.decimals)
-        .suffix(d.suffix)
+        .telling(ui, d.suffix, typed)
         .update_while_editing(false);
     let r = ui.add(slider).labelled_by(label);
-    if r.double_clicked() {
-        return Some((back, true));
+    let let_go = r.drag_stopped();
+    if !r.dragged() && !let_go {
+        let keys = |up, down| ui.input(|i| i.num_presses(up) as i32 - i.num_presses(down) as i32);
+        let steps = keys(Key::ArrowRight, Key::ArrowLeft) + keys(Key::ArrowUp, Key::ArrowDown);
+        if r.changed() && steps != 0 {
+            v = (0..steps.abs().min(100)).fold(now, |v, _| d.step(v, steps > 0));
+        }
+        return (r.changed() && v != now).then_some((v, Act::Done));
     }
-    let held = r.dragged();
-    if r.changed() && held {
-        v = (d.round)(v).clamp(d.range.0, d.range.1);
+    let at = r.interact_pointer_pos()?;
+    let press = label.with("press");
+    let (from, mut moved): Press = ui.data(|d| d.get_temp(press)).filter(|_| !r.drag_started()).unwrap_or((at, false));
+    moved |= from.distance(at) > 2.0;
+    ui.data_mut(|d| d.insert_temp::<Press>(press, (from, moved)));
+    let end = if let_go { Act::Done } else { Act::Held };
+    if from.x > r.rect.left() + long {
+        // The number is what is dragged.
+        return Some((if r.changed() { d.round(v) } else { now }, end));
     }
-    (r.changed() || r.drag_stopped()).then_some((v, !held))
+    if !moved {
+        if let_go && ui.input(|i| i.pointer.button_double_clicked(PointerButton::Primary)) {
+            return Some((back, Act::Done));
+        }
+        // The handle was only touched.
+        let radius = r.rect.height() / 2.5;
+        let handle = r.rect.left() + radius + d.along(now) as f32 * (long - 2.0 * radius);
+        if !held && (at.x - handle).abs() <= radius + 1.0 {
+            return None;
+        }
+    }
+    Some((d.round(v), if let_go && !moved { Act::Clicked } else { end }))
+}
+
+/// Whether settings have the value `change` sets already.
+fn has(s: &RawSettings, change: &Change) -> bool {
+    let near = |a: f64, b: f64, d: &Dial| (a - b).abs() < 0.5 / 10f64.powi(d.decimals as i32);
+    match change {
+        Change::Iso(v) => near(*v, s.iso as f64, &ISO_DIAL),
+        Change::Exposure(v) => near(*v, s.exposure, &EXPOSURE_DIAL),
+        Change::Kelvin(v) => near(*v, s.kelvin as f64, &KELVIN_DIAL),
+        Change::Tint(v) => near(*v, s.tint, &TINT_DIAL),
+        _ => false,
+    }
 }
 
 /// The camera RAW original clip `c` shows.
@@ -395,10 +498,32 @@ impl SpliceApp {
         Ok(())
     }
 
+    /// A click that is no double click any more is an edit.
+    fn raw_settle(&mut self) {
+        if self.raw.due.take().is_some()
+            && let Some((ids, change)) = self.raw.held.take()
+        {
+            self.pending.push(Command::Raw(ids, change));
+        }
+    }
+
     /// Each frame, before the panels: takes in what was looked for.
     pub(crate) fn raw_frame(&mut self, ctx: &egui::Context) {
+        let shown = self.raw.held.is_some().then(|| self.primary_clip().map(|id| self.raw_targets(&id))).flatten();
+        let others = shown.is_none_or(|ids| ids != self.raw.holder);
+        if let Some(due) = self.raw.due {
+            let left = due - ctx.input(|i| i.time);
+            if others || left <= 0.0 {
+                self.raw_settle();
+            } else {
+                ctx.request_repaint_after(Duration::from_secs_f64(left));
+            }
+        } else if others {
+            // Other clips are selected in mid-drag: they keep their values, and so do these.
+            self.raw.held = None;
+        }
         // A held value whose control went away with the panel is let go.
-        let up = !ctx.input(|i| i.pointer.any_down() || i.pointer.any_released());
+        let up = self.raw.due.is_none() && !ctx.input(|i| i.pointer.any_down() || i.pointer.any_released());
         if up && self.raw.held.is_some() && std::mem::replace(&mut self.raw.left, true) {
             self.raw.held = None;
         }
@@ -416,11 +541,17 @@ impl SpliceApp {
                 }
             }
         }
-        for (path, facts) in found {
-            let now = Known { facts, at: Some(Instant::now()) };
+        for (path, looked) in found {
+            let at = Some(Instant::now());
+            let Some((facts, stamp)) = looked else {
+                self.raw.known.entry(path).and_modify(|k| k.at = at);
+                continue;
+            };
+            let now = Known { facts, at, stamp };
             let here = !now.unread();
-            if self.raw.known.insert(path.clone(), now).is_some_and(|was| was.unread()) && here {
-                // Its decoder is here now: the monitor opens the file again.
+            let was = self.raw.known.insert(path.clone(), now);
+            if was.is_some_and(|was| was.unread() || was.stamp != stamp) && here {
+                // Its decoder is here now, or it is another file: the monitor opens it again.
                 self.program.renderer.forget(&path);
                 self.program.renderer.redraw();
                 self.program_force = true;
@@ -455,17 +586,27 @@ impl SpliceApp {
         if self.raw.asking.is_some() {
             return;
         }
-        let ask: Vec<(Media, PathBuf)> =
-            files.into_iter().filter(|(_, f)| self.raw.known.get(f).is_none_or(Known::old)).take(ASKED).collect();
+        let known = |f: &PathBuf| self.raw.known.get(f);
+        let ask: Vec<(Media, PathBuf, Option<Stamp>)> = files
+            .into_iter()
+            .filter(|(_, f)| known(f).is_none_or(Known::old))
+            .take(ASKED)
+            .map(|(m, f)| {
+                let was = known(&f).and_then(Known::settled);
+                (m, f, was)
+            })
+            .collect();
         if ask.is_empty() {
             return;
         }
         let (to, from) = channel();
         let ctx = ctx.clone();
         let spawned = std::thread::Builder::new().name("splice-raw-facts".into()).spawn(move || {
-            for (m, path) in ask {
-                let facts = engine::facts(&m, &path);
-                if to.send((path, facts)).is_err() {
+            for (m, path, was) in ask {
+                let now = stamp(&path);
+                let same = was.is_some() && now == was;
+                let looked = (!same).then(|| (engine::facts(&m, &path), now));
+                if to.send((path, looked)).is_err() {
                     return;
                 }
                 ctx.request_repaint();
@@ -594,13 +735,22 @@ impl SpliceApp {
             .show(ui, |ui| {
                 // (The inspector's other rows are wider than it is, and it scrolls sideways.)
                 ui.set_max_width(ui.available_width().min(ui.clip_rect().width() - 34.0).max(120.0));
-                self.raw_section(ui, &p, &clip, &m, format);
+                // (By the clips it is for: a drag does not go on with others.)
+                let ids = self.raw_targets(id);
+                ui.push_id(ids.clone(), |ui| self.raw_section(ui, &p, &clip, &m, format, ids));
             });
         ui.add_space(4.0);
     }
 
-    fn raw_section(&mut self, ui: &mut Ui, p: &ValidProject, clip: &Clip, m: &Media, format: RawFormat) {
-        let ids = self.raw_targets(&clip.id);
+    fn raw_section(
+        &mut self,
+        ui: &mut Ui,
+        p: &ValidProject,
+        clip: &Clip,
+        m: &Media,
+        format: RawFormat,
+        ids: Vec<ClipId>,
+    ) {
         let file = self.raw_file(m);
         let items = ids.iter().filter_map(|i| original(p, p.clip(i)?));
         let mut asked = HashSet::new();
@@ -610,6 +760,8 @@ impl SpliceApp {
             .take(ASKED)
             .collect();
         self.raw_ask(ui.ctx(), files);
+        // (Files and decoders are looked at again, and found without anything being pressed.)
+        ui.ctx().request_repaint_after(LOOK_AGAIN);
         let facts = self.raw_facts(m).cloned();
         let differ = self.raw_differ(p, &ids);
 
@@ -641,8 +793,6 @@ impl SpliceApp {
                 self.open_raw_decoders(ui.ctx());
             }
             quiet(ui, "What is set here is kept, and is used once the clip can be read.".into());
-            // (It is looked for again, and found without anything being pressed.)
-            ui.ctx().request_repaint_after(LOOK_AGAIN);
         }
         if let Some(n) = facts.as_ref().map(|f| f.missing_frames).filter(|n| *n > 0) {
             warn(ui, format!("{n} frame numbers missing: later frames play early."));
@@ -675,6 +825,14 @@ impl SpliceApp {
             quiet(ui, format!("{} RAW clips: what you change here changes in all of them{star}.{left}", ids.len()));
         }
 
+        // (The words of the refusal of an edit.)
+        let locked = ids.iter().filter_map(|i| p.clip(i)).find(|c| p.track_locked(&c.kind, c.track));
+        if let Some(c) = locked {
+            warn(ui, format!("Unlock {} track {} before editing.", c.kind.as_str(), c.track.index()));
+            self.raw.picking = None;
+            ui.disable();
+        }
+
         // The values, with one being held.
         let mut to = clip.clone();
         if let Some((held, change)) = &self.raw.held
@@ -704,31 +862,61 @@ impl SpliceApp {
             guess.then(|| ("estimated", "Not recorded in the file: Splice shows a usual value.".into()))
         };
         let off = |key: &str| facts.as_ref().and_then(|f| f.off(key));
-        let mut set: Option<(Change, bool)> = None;
+        let mut set: Option<(Change, Act)> = None;
+        let typed = Rc::<Typed>::default();
 
         ui.horizontal(|ui| {
             for (own, label) in [(false, "Camera's own"), (true, "This clip's")] {
                 let r = ui.selectable_label(s.decode_using_clip == own, label);
                 if r.clicked() && s.decode_using_clip != own {
-                    set = Some((Change::ByClip(own), true));
+                    set = Some((Change::ByClip(own), Act::Done));
                 }
             }
             if let Some((_, why)) = note("look") {
                 ui.label("*").on_hover_text(why);
             }
         });
+        // What the first change does besides: under the two buttons, where it is in sight. (It goes by
+        // what the clip has, not by what is held: nothing moves under the pointer.)
+        if !model::by_clip(clip.raw_settings.as_ref()) {
+            let developed = matches!(facts.as_ref().map(|f| &f.decoder), Some(Decoder::Splice | Decoder::ProresRaw));
+            let stops = recorded.iso.map(|i| (i / ISO.2).log2()).filter(|s| developed && s.abs() > 0.05);
+            if let (Some(iso), Some(stops)) = (recorded.iso, stops) {
+                let way = if stops > 0.0 { "brighter" } else { "darker" };
+                warn(
+                    ui,
+                    format!(
+                        "Changing a value makes the picture {:.1} stops {way}: filmed at ISO {iso:.0}, the camera's \
+                         own look is developed as ISO 800.",
+                        stops.abs()
+                    ),
+                );
+            }
+            if !estimated.is_empty() {
+                let keys: Vec<&str> = estimated.iter().map(String::as_str).collect();
+                quiet(
+                    ui,
+                    format!(
+                        "* Estimated: {}. The file does not say. Once a value is changed the picture is developed \
+                         with all of these, so it can shift.",
+                        sentence(&keys)
+                    ),
+                );
+            }
+        }
+        let held = self.raw.held.is_some();
         let mut value =
             |ui: &mut Ui, key: &'static str, name: &str, now: f64, back: f64, d: &Dial, make: fn(f64) -> Change| {
                 let why = off(key);
                 let r = row(ui, name, &note(key), |ui, w, label| {
-                    let r = ui.add_enabled_ui(why.is_none(), |ui| dial(ui, w, label, now, back, d));
+                    let r = ui.add_enabled_ui(why.is_none(), |ui| dial(ui, w, label, (now, held), back, d, &typed));
                     if let Some(why) = &why {
                         r.response.on_hover_text(why);
                     }
                     r.inner
                 });
-                if let Some((v, stays)) = r {
-                    set = Some((make(v), stays));
+                if let Some((v, act)) = r {
+                    set = Some((make(v), act));
                 }
             };
         value(ui, "iso", "ISO", s.iso as f64, recorded.iso.unwrap_or(ISO.2), &ISO_DIAL, Change::Iso);
@@ -810,11 +998,11 @@ impl SpliceApp {
                     Some(g) if g != s.gamma => Change::Colour(space, g.to_owned()),
                     _ => Change::ColorSpace(space),
                 },
-                true,
+                Act::Done,
             ));
         }
         if let Some(gamma) = choice(ui, "gamma", "Gamma", &s.gamma, gamma_list, &|g| pair(&s.color_space, g)) {
-            set = Some((Change::Gamma(gamma), true));
+            set = Some((Change::Gamma(gamma), Act::Done));
         }
         if engine::to_turn(&s) {
             let lut = crate::input_colour::Reading::of_clip(p, clip).lut.is_some();
@@ -824,7 +1012,7 @@ impl SpliceApp {
                 "On: Splice turns this colour space and gamma into the sequence's, before the grade. Off: the picture stays as the decoder made it, for a LUT or a transform of your own.",
             );
             if r.on_disabled_hover_text("The clip's input LUT does it.").changed() {
-                set = Some((Change::Transform(on), true));
+                set = Some((Change::Transform(on), Act::Done));
             }
             if lut {
                 quiet(ui, "The clip's input LUT gets this picture as it is.".into());
@@ -835,11 +1023,11 @@ impl SpliceApp {
         let mut on = s.highlight_recovery;
         let r = ui.add_enabled(why.is_none(), egui::Checkbox::new(&mut on, "Highlight recovery"));
         if r.on_disabled_hover_text(why.unwrap_or_default()).changed() {
-            set = Some((Change::HighlightRecovery(on), true));
+            set = Some((Change::HighlightRecovery(on), Act::Done));
         }
         let qualities: Choices = &[("full", "Full"), ("half", "Half"), ("quarter", "Quarter")];
         if let Some(q) = choice(ui, "debayer", "Quality", s.debayer.name(), qualities, &|_| true) {
-            set = Some((Change::Debayer(q), true));
+            set = Some((Change::Debayer(q), Act::Done));
         }
         quiet(ui, "Quality is the monitor's: exports always develop the whole picture.".into());
 
@@ -862,54 +1050,45 @@ impl SpliceApp {
                 ),
             );
         }
-        if !s.decode_using_clip && !estimated.is_empty() {
-            let keys: Vec<&str> = estimated.iter().map(String::as_str).collect();
-            quiet(
-                ui,
-                format!(
-                    "* Estimated: {}. The file does not say. Once a value is changed the picture is developed with \
-                     all of these, so it can shift.",
-                    sentence(&keys)
-                ),
-            );
-        }
-        let developed = matches!(facts.as_ref().map(|f| &f.decoder), Some(Decoder::Splice | Decoder::ProresRaw));
-        if developed
-            && !s.decode_using_clip
-            && let Some(iso) = recorded.iso.filter(|i| (i / ISO.2).log2().abs() > 0.05)
-        {
-            let stops = (iso / ISO.2).log2();
-            let way = if stops > 0.0 { "brighter" } else { "darker" };
-            quiet(
-                ui,
-                format!(
-                    "Filmed at ISO {iso:.0}. The camera's own look is developed as ISO 800; with this clip's own \
-                     values the picture gets {:.1} stops {way}.",
-                    stops.abs()
-                ),
-            );
-        }
         let own = clip.raw_settings.is_some() || !differ.is_empty();
         if ui.add_enabled(own, egui::Button::new("Back to the camera's")).clicked() {
-            set = Some((Change::Reset, true));
+            set = Some((Change::Reset, Act::Done));
         }
-        match set {
-            Some((change, true)) => {
-                self.raw.held = None;
+        if let Some(text) = typed.nonsense() {
+            self.notify_error(format!("“{text}” is no number."));
+        }
+        let Some((change, act)) = set else { return };
+        // A value they all have is no change: under the camera's own look it would be, for the picture.
+        let idle = ids
+            .iter()
+            .filter_map(|i| p.clip(i))
+            .all(|c| original(p, c).is_none_or(|m| has(&engine::effective(Some(c), m, self.raw_format(m)), &change)));
+        // (A click that waits is another control's, or what this one goes on from.)
+        let waits = self.raw.held.as_ref().is_some_and(|(_, c)| needs(c) != needs(&change));
+        if waits {
+            self.raw_settle();
+        }
+        self.raw.due = None;
+        if act == Act::Done || (idle && (act == Act::Clicked || self.raw.held.is_none())) {
+            self.raw.held = None;
+            if !idle {
                 self.pending.push(Command::Raw(ids, change));
             }
-            Some((change, false)) => {
-                let takes = |i: &ClipId| {
-                    let c = p.clip(i)?;
-                    let m = original(p, c)?;
-                    let f = self.raw_format(m);
-                    takes(&change, f, &engine::effective(Some(c), m, f), self.raw_facts(m)).ok()
-                };
-                let ids = ids.into_iter().filter(|i| takes(i).is_some()).collect();
-                self.raw.held = Some((ids, change));
-            }
-            None => {}
+            return;
         }
+        if act == Act::Clicked {
+            let wait = ui.ctx().options(|o| o.input_options.max_double_click_delay);
+            self.raw.due = Some(ui.input(|i| i.time) + wait);
+        }
+        self.raw.holder.clone_from(&ids);
+        let takes = |i: &ClipId| {
+            let c = p.clip(i)?;
+            let m = original(p, c)?;
+            let f = self.raw_format(m);
+            takes(&change, f, &engine::effective(Some(c), m, f), self.raw_facts(m)).ok()
+        };
+        let ids = ids.into_iter().filter(|i| takes(i).is_some()).collect();
+        self.raw.held = Some((ids, change));
     }
 }
 
@@ -929,8 +1108,28 @@ mod tests {
     #[test]
     fn a_dragged_iso_lands_on_values_one_would_dial() {
         for (v, is) in [(53.2, 53.0), (803.0, 800.0), (846.0, 850.0), (3222.0, 3200.0), (12_840.0, 13_000.0)] {
-            assert_eq!(iso_step(v), is, "{v}");
+            assert_eq!(ISO_DIAL.round(v), is, "{v}");
         }
+    }
+
+    #[test]
+    fn an_arrow_key_goes_to_the_next_value_a_drag_has() {
+        let run = |d: &Dial, v: f64, up: bool| {
+            (0..3)
+                .scan(v, |v, _| {
+                    *v = d.step(*v, up);
+                    Some(*v)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(run(&ISO_DIAL, 980.0, true), [990.0, 1000.0, 1100.0]);
+        assert_eq!(run(&ISO_DIAL, 1100.0, false), [1000.0, 990.0, 980.0]);
+        assert_eq!(run(&ISO_DIAL, 1241.0, true), [1300.0, 1400.0, 1500.0]);
+        assert_eq!(run(&EXPOSURE_DIAL, f64::from(0.3f32), true), [0.4, 0.5, 0.6]);
+        assert_eq!(run(&EXPOSURE_DIAL, 0.1, false), [0.0, -0.1, -0.2]);
+        assert_eq!(run(&KELVIN_DIAL, 5600.0, true), [5650.0, 5700.0, 5750.0]);
+        assert_eq!(run(&TINT_DIAL, 7.25, false), [7.0, 6.0, 5.0]);
+        assert_eq!(run(&TINT_DIAL, 99.0, true), [100.0, 100.0, 100.0]);
     }
 
     #[test]

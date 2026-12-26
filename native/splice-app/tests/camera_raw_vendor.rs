@@ -1,6 +1,7 @@
 //! The settings of camera RAW clips that a maker's program develops (a mock one: this binary under
 //! another name): what it cannot do is off, a dragged value decodes one frame, a decoder whose
-//! settings nobody wants any more is ended, and one that is installed later is found.
+//! settings nobody wants any more is ended, a slow one shows a picture now and then all the same, and one
+//! that is installed later is found.
 
 mod common;
 #[path = "../../splice-raw/tests/support/mock_decoder.rs"]
@@ -184,12 +185,47 @@ fn found_later(d: &Path, exe: &Path) {
     wait(&mut h, "the decoder is gone", |a| a.raw.facts(&file).is_some_and(none));
 }
 
+/// One that takes over a second a frame: in a drag that never rests a picture comes now and then,
+/// and the value let go is the one that stays.
+fn late(d: &Path, exe: &Path) {
+    splice_raw::vendor::save_decoder_path("nraw", &exe.to_string_lossy()).unwrap();
+    let Some(mut h) = opened(d, "A001.NEV", "nraw") else { return };
+    settle(&mut h);
+    let r = h.get_by_role_and_label(Role::Slider, "ISO").rect();
+    let at = |x: f32| pos2(r.min.x + 6.0 + (r.width() - 12.0) * x, r.center().y);
+    h.event(Event::PointerMoved(at(0.1)));
+    h.step();
+    point(&mut h, at(0.1), true);
+    let (began, mut seen, mut i) = (Instant::now(), vec![middle(&h)], 0);
+    while began.elapsed() < Duration::from_secs(8) {
+        i += 1;
+        h.event(Event::PointerMoved(at(0.2 + 0.3 * ((i % 41) as f32 / 41.0))));
+        h.step();
+        let now = middle(&h);
+        if seen.last() != Some(&now) {
+            seen.push(now);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(seen.len() >= 3, "pictures in 8 s of dragging: {seen:?}");
+    point(&mut h, at(0.02), false);
+    settle(&mut h);
+    let last = middle(&h);
+    let iso = raw_of(&h)["iso"].as_f64().unwrap();
+    h.state_mut().run(Command::Raw(vec!["c".into()], Change::Iso(100.0))).unwrap();
+    settle(&mut h);
+    let hundred = middle(&h);
+    assert!(iso < 100.0 && last[1] < hundred[1], "ISO {iso}: {last:?}, at 100 {hundred:?}");
+    splice_raw::vendor::save_decoder_path("nraw", "").unwrap();
+}
+
 fn main() {
     mock::run_if_mock();
     let d = mock::scratch("app-raw-vendor");
     let red = mock::install(&d, "red", "REDline");
     let slow = mock::install(&d, "slow", "crm-bridge");
     let nikon = mock::install(&d, "plain", "nraw-bridge");
+    let late_one = mock::install(&d, "late", "nraw-bridge");
     // SAFETY: nothing else runs yet.
     unsafe {
         std::env::set_var("SPLICE_REDLINE", &red);
@@ -200,8 +236,12 @@ fn main() {
     }
     std::fs::create_dir_all(d.join("data")).unwrap();
     type Test = (&'static str, fn(&Path, &Path));
-    let tests: [(Test, &Path); 3] =
-        [(("redline", redline), &red), (("outdated", outdated), &slow), (("found_later", found_later), &nikon)];
+    let tests: [(Test, &Path); 4] = [
+        (("redline", redline), &red),
+        (("outdated", outdated), &slow),
+        (("late", late), &late_one),
+        (("found_later", found_later), &nikon),
+    ];
     let mut failed = false;
     for ((name, test), exe) in tests {
         let ok = std::panic::catch_unwind(|| test(&d, exe)).is_ok();
