@@ -452,7 +452,13 @@ fn masked<'a>(dir: &Path, denoise: Value) -> Option<App<'a>> {
     run(&mut h, Command::SetFx("c".into(), Box::new(fx)));
     h.state_mut().effects.mask = Some(0);
     group(&mut h, "Masks");
-    step_until(&mut h, "the handles", |a| a.program_rect.is_some());
+    // (They are where the picture is: there are none before the first one is drawn.)
+    let mut left = 2000;
+    while h.state_mut().mask_handles().is_none() {
+        assert!(left > 0, "the mask's handles");
+        left -= 1;
+        steps(&mut h, 1);
+    }
     Some(h)
 }
 
