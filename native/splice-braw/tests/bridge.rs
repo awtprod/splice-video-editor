@@ -331,7 +331,8 @@ fn closing_ends_everything_but_an_export() {
         assert_eq!(number(&export.join().unwrap().unwrap()), Some(1));
         soon("the processes are gone", || before.iter().all(|p| !alive(*p)));
     });
-    assert_eq!(pool.running().iter().map(|r| r.1.clone()).collect::<Vec<_>>(), [b.path.clone()]);
+    let left = pool.running();
+    assert!(left.len() == 1 && left[0].1 == b.path, "{left:?}");
 }
 
 /// The time nobody asks for anything is not a library's silence.
