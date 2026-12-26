@@ -214,6 +214,9 @@ fn a_clip_being_opened_goes_with_its_project(dir: &Path) {
     (0..3).for_each(|_| h.step());
     h.get_by_label_contains("Camera RAW  ·").click();
     step_until(&mut h, "the section asks", |a| !a.raw.ready());
+    h.state_mut().prefs.bin_thumbnails = true;
+    h.state_mut().forget_media(&file);
+    step_until(&mut h, "its thumbnail is asked for", |a| a.strips.pending() > 0);
     h.state_mut().open_source(&id, None).unwrap();
     h.state_mut().prober.probe(file.clone(), Some(id));
     run(&mut h, Command::Seek(FrameRate::whole(24).unwrap().frames(7)));
