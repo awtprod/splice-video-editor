@@ -594,6 +594,10 @@ impl SpliceApp {
                     let raw = item.and_then(|m| self.raw_thumb_of(Some(c), m));
                     if let Some((path, _)) = &raw {
                         source = Some((path.clone(), splice_model::edit::resolve(&project, c).in_shift));
+                    } else if item.is_some() && c.kind == ClipKind::Video {
+                        // (Its file is being looked for. The workers for films would read a camera's
+                        // picture as an ordinary one, and keep it open.)
+                        source = None;
                     }
                     if c.kind == ClipKind::Video
                         && body.height() >= 24.0

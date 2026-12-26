@@ -467,6 +467,9 @@ pub struct Offers {
     new: usize,
     /// Films being checked, and the ones that fit with why others do not.
     checking: Option<std::sync::mpsc::Receiver<(Vec<Attaching>, Vec<String>)>>,
+    /// The attached films a monitor may have open, in this project with proxies on or off.
+    in_use: std::collections::HashSet<String>,
+    of: Option<(splice_model::ValidProject, bool)>,
 }
 
 impl Offers {
@@ -612,9 +615,26 @@ impl SpliceApp {
         self.program_rerender();
     }
 
+    /// Closes attached films that are not shown any more (proxies off, detached, undone, their item
+    /// removed): they lie in the camera's folder, which Windows moves only while nothing in it is open.
+    fn raw_attached_let_go(&mut self) {
+        let (p, on) = (self.doc.project(), self.prefs.use_proxies);
+        if self.offers.of.as_ref().is_some_and(|(q, was)| *was == on && splice_model::ValidProject::ptr_eq(p, q)) {
+            return;
+        }
+        let now = p.media.iter().filter(|_| on).filter_map(|m| attached_name(m)).map(str::to_string).collect();
+        self.offers.of = Some((p.clone(), on));
+        let before = std::mem::replace(&mut self.offers.in_use, now);
+        if let Some(gone) = before.difference(&self.offers.in_use).next() {
+            self.program.renderer.forget(Path::new(gone));
+            self.program_rerender();
+        }
+    }
+
     /// Each frame: looks for cameras' proxies of items not looked at, and takes in what was found.
     pub(crate) fn raw_proxies_frame(&mut self, ctx: &egui::Context) {
         use std::sync::mpsc::TryRecvError;
+        self.raw_attached_let_go();
         let mut done = false;
         while let Some(from) = &self.offers.looking {
             match from.try_recv() {

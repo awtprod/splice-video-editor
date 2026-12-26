@@ -286,6 +286,38 @@ fn a_clip_is_shown_from_a_proxy_with_its_own_settings_only() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The files under `d` this process has open (Linux).
+fn open_under(d: &Path) -> Vec<PathBuf> {
+    let Ok(all) = std::fs::read_dir("/proc/self/fd") else { return Vec::new() };
+    let of = |e: std::io::Result<std::fs::DirEntry>| std::fs::read_link(e.ok()?.path()).ok();
+    all.filter_map(of).filter(|p| p.starts_with(d)).collect()
+}
+
+/// Nothing under `d` stays open (Linux).
+fn closed(h: &mut App, d: &Path, when: &str) {
+    let t = Instant::now();
+    while !open_under(d).is_empty() {
+        assert!(t.elapsed() < Duration::from_secs(10), "{when}: {:?}", open_under(d));
+        h.step();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Moves a folder whose clips were looked at, as a user does in another program: on Windows that
+/// needs all of its files closed. (Looks at them, and a thumbnail's film, take a moment.)
+fn moved(h: &mut App, from: &Path, to: &Path) {
+    let t = Instant::now();
+    loop {
+        h.step();
+        let open = open_under(from);
+        let done =
+            if open.is_empty() { std::fs::rename(from, to) } else { Err(std::io::ErrorKind::ResourceBusy.into()) };
+        let Err(e) = done else { return };
+        assert!(t.elapsed() < Duration::from_secs(10), "{e}: {open:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn without_the_original_it_is_said_which_proxy_is_shown() {
     let _one = serial();
@@ -297,7 +329,7 @@ fn without_the_original_it_is_said_which_proxy_is_shown() {
     made(&mut h, 2);
     std::fs::remove_file(proxy_of(&h, &file, "c1")).unwrap();
     let away = dir.join("away");
-    std::fs::rename(dir.join("A001"), &away).unwrap();
+    moved(&mut h, &dir.join("A001"), &away);
     h.state_mut().forget_media(&file);
     // Proxies are off: a missing original is shown from one all the same.
     shows(&mut h, 0, &whole, 4, "the proxy of its settings");
@@ -316,7 +348,7 @@ fn without_the_original_it_is_said_which_proxy_is_shown() {
     let why = exported(&mut h, "none.mov").map(drop).expect_err("refused: its original is missing");
     assert!(why.contains("A001_000001.dng"), "{why}");
     // It is back: the original with the clip's own settings.
-    std::fs::rename(&away, dir.join("A001")).unwrap();
+    moved(&mut h, &away, &dir.join("A001"));
     h.state_mut().forget_media(&file);
     step_until(&mut h, "the notice goes", |a| a.program.renderer.notices().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
@@ -385,7 +417,7 @@ fn a_cameras_own_proxy_is_offered_checked_attached_and_taken_away() {
     assert!(far(&patches(&mut h, 0), &whole[0]) == 0);
     assert_eq!(exported(&mut h, "plain.mov").unwrap(), pixels, "an export reads the original");
     // Its original gone, both clips are shown from it, the second with a word.
-    std::fs::rename(dir.join("A001"), dir.join("away")).unwrap();
+    moved(&mut h, &dir.join("A001"), &dir.join("away"));
     std::fs::create_dir_all(own.parent().unwrap()).unwrap();
     std::fs::copy(dir.join("away/Proxy/A001_000001.mp4"), &own).unwrap();
     h.state_mut().forget_media(&file);
@@ -397,8 +429,12 @@ fn a_cameras_own_proxy_is_offered_checked_attached_and_taken_away() {
     assert!(words(&h).contains("without the clip's RAW settings"), "{}", words(&h));
     patches(&mut h, 0);
     assert_eq!(words(&h), "[]");
-    std::fs::remove_dir_all(dir.join("A001")).unwrap();
-    std::fs::rename(dir.join("away"), dir.join("A001")).unwrap();
+    let t = Instant::now();
+    while let Err(e) = std::fs::remove_dir_all(dir.join("A001")) {
+        assert!(t.elapsed() < Duration::from_secs(10), "{e}");
+        h.step();
+    }
+    moved(&mut h, &dir.join("away"), &dir.join("A001"));
     h.state_mut().forget_media(&file);
     run(&mut h, Command::Proxies(Do::Show(true)));
     step_until(&mut h, "it is back", |a| a.program.renderer.notices().is_empty());
@@ -407,6 +443,7 @@ fn a_cameras_own_proxy_is_offered_checked_attached_and_taken_away() {
     run(&mut h, Command::Proxies(Do::Detach(vec![MediaId::from("r")])));
     shows(&mut h, 0, &whole[0], 0, "the original again");
     assert!(own.is_file());
+    closed(&mut h, &dir.join("A001"), "detached");
     run(&mut h, Command::Action(Action::Undo));
     let until = Instant::now() + Duration::from_secs(20);
     while !blue(&patches(&mut h, 0)) {
@@ -417,6 +454,16 @@ fn a_cameras_own_proxy_is_offered_checked_attached_and_taken_away() {
     run(&mut h, Command::Relink(MediaId::from("r"), other));
     common::settle(h.state_mut());
     shows(&mut h, 0, &whole[0], 0, "the other take's original");
+    closed(&mut h, &dir.join("A001"), "another take");
+    // Undone, the film is shown again; the project closed, nothing of it stays open.
+    run(&mut h, Command::Action(Action::Undo));
+    let until = Instant::now() + Duration::from_secs(20);
+    while !blue(&patches(&mut h, 0)) {
+        assert!(Instant::now() < until, "the first take again");
+    }
+    let rate = h.state().doc.project().frame_rate;
+    run(&mut h, Command::NewProject { name: "After".into(), width: 640, height: 360, rate });
+    closed(&mut h, &dir, "another project");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
