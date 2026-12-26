@@ -37,12 +37,12 @@ A project whose clips have RAW settings (made in the reference application) keep
 Select a RAW clip. **Camera RAW** is at the top of the **Inspector** (folded) and of the **Colour** page. It says what develops the clip and which camera filmed it, where the file names one.
 
 - **Camera's own** or **This clip's.** With the camera's own look, ISO, exposure, white balance and tint are the camera's. Change one of them and the look becomes this clip's; its other values begin as what the file recorded. **Back to the camera's** takes everything back, a double click on a slider one value. Looking at a clip changes nothing, also where its file has more decimals than the section shows.
-- **Drag or type.** The monitor follows a slider while you drag it; letting go is one undo step. A click on a slider's rail goes there; the arrow keys go to the next round value. A number may have its unit or a comma (`3200K`, `1,5`); what is no number is said and changes nothing, and Escape leaves the value as it was. Several selected RAW clips change together, and only in what you changed; a star marks a value that is not the same in all of them. **Paste attributes** has a row for RAW settings.
+- **Drag or type.** The monitor follows a slider while you drag it; letting go is one undo step. A click on a slider's rail goes there (one undo step, also if you undo, save or quit at once); the arrow keys go to the next round value. A number may have its unit or a comma (`3200K`, `1,5`); what is no number is said and changes nothing, and Escape leaves the value as it was. Several selected RAW clips change together, and only in what you changed; a star marks a value that is not the same in all of them. **Paste attributes** has a row for RAW settings.
 - **What a decoder cannot do is off**, with the reason. REDline takes no highlight recovery, ARRI's `art-cmd` no exposure and only certain pairs of colour space and gamma, LibRaw no white balance, and ProRes RAW comes without its camera's colour matrix, so it has no choice of colour space and its white balance is relative (5600 K changes nothing). Blackmagic's library only says with a picture whether it took a value: then the value is marked, and you can choose another.
 - **Nothing reads the format:** the section says so and leads to **RAW decoders…**. What you set is kept. A decoder installed or set meanwhile is found by itself.
 - **Pick a neutral** (CinemaDNG only): click something grey or white on the program monitor, and the white balance and tint that make it so are set. For the other formats only the decoder knows how the camera sees colour, so there is no picker.
 - **A locked track:** the section is off and says which track to unlock.
-- **A file replaced by another** is noticed within some five seconds.
+- **A file replaced by another** is noticed within some five seconds; of a CinemaDNG sequence, the first frame is looked at.
 - **Quality** is the monitor's. Exports always develop the whole picture.
 - RAW settings cannot have keyframes: they are of the whole clip. Use the grade for a change over time.
 
@@ -54,7 +54,7 @@ Select a RAW clip. **Camera RAW** is at the top of the **Inspector** (folded) an
 | From a project made before, Blackmagic Film Gen 5 through the library | The same |
 | From a project made before, any other log | As before: the flat log picture, until you turn the switch on |
 
-In an HDR sequence every colour space and gamma gives the same light, *Linear* too. *BMD Extended Video* is a finished look and is left as it is. In an SDR sequence the brightest parts of a camera's log are rolled off softly, as with an input colour. *ARRI LogC3* is read as at EI 800.
+In an HDR sequence every colour space and gamma gives greys the same light, and *Linear* gives colours the light the logs do; strong colours differ a little with the *Rec.709* gamma. *BMD Extended Video* is a finished look and is left as it is. In an SDR sequence the brightest parts of a camera's log are rolled off softly, as with an input colour. *ARRI LogC3* is read as at EI 800.
 
 **Things to know.**
 

@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use splice_app::app::{SpliceApp, Tab};
 use splice_app::clipboard::ClipEdit;
 use splice_app::commands::{Command, SelectMode};
+use splice_app::dialogs::Dialog;
 use splice_app::keymap::Action;
 use splice_app::monitor::{GpuContext, MonitorView};
 use splice_app::program::{Drawn, ProgramRenderer, RenderRequest};
@@ -989,5 +990,102 @@ fn an_imported_camera_log_comes_out_in_the_sequences_colours() {
     common::wait_probes(&mut app);
     let m = app.doc.project().media.iter().find(|m| m.raw == Some(true)).cloned().expect("imported as RAW");
     assert_eq!(m.extra["rawDefaults"][TRANSFORM], true);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A click on a slider's rail may be half of a double click, so it is an edit a moment later: or at
+/// once, when something else is done. What comes after it finds it done.
+#[test]
+fn what_comes_after_a_click_finds_it_done() {
+    let _one = serial();
+    let dir = common::scratch("raw-after-click");
+    let file = sequence(&dir, "A001", &spec());
+    let clips = json!([clip("c", "m", 0.0), clip("d", "m", 0.5)]);
+    let Some(mut h) = opened(&dir, json!([item("m", &file, "cinemadng", json!({}))]), clips) else { return };
+    // (Twelve frames: it surely still waits.)
+    h.ctx.options_mut(|o| o.input_options.max_double_click_delay = 3.0);
+    h.state_mut().show_tab(Tab::Colour);
+    let own = dir.join("mine.splice");
+    h.state_mut().run(Command::SaveAs(own.clone())).unwrap();
+    common::settle(h.state_mut());
+    select(&mut h, &["c"]);
+    let click = |h: &mut App<'_>| {
+        reveal(h, Role::Slider, "Exposure");
+        let r = control(h, Role::Slider, "Exposure").rect();
+        let at = pos2(r.min.x + 6.0 + (r.width() - 12.0) * 0.75, r.center().y);
+        let before = depth(h);
+        h.event(Event::PointerMoved(at));
+        h.step();
+        // (Far from the click before.)
+        (0..14).for_each(|_| h.step());
+        point(h, at, true);
+        point(h, at, false);
+        h.step();
+        let now = (raw_of(h, "c"), &h.state().raw.held, depth(h), before, status(h));
+        assert!(now.1.is_some() && now.2 == before, "it waits: {now:?}");
+    };
+    let exposure = |v: Value| v["exposure"].as_f64().is_some_and(|v| (v - 2.0).abs() < 0.3);
+
+    // Undo takes back the click, not what was before it; redo has it.
+    h.state_mut().run(Command::Raw(vec!["c".into()], Change::Iso(1600.0))).unwrap();
+    let iso = raw_of(&h, "c");
+    for before in [1, 0] {
+        assert_eq!(depth(&h), before);
+        let was = raw_of(&h, "c");
+        click(&mut h);
+        press(&mut h, Modifiers::COMMAND, Key::Z);
+        h.step();
+        assert_eq!((raw_of(&h, "c"), depth(&h)), (was, before));
+        assert!(h.state().raw.held.is_none(), "it does not come back");
+        h.state_mut().run(Command::Action(Action::Redo)).unwrap();
+        assert!(exposure(raw_of(&h, "c")));
+        (0..=before).for_each(|_| h.state_mut().run(Command::Action(Action::Undo)).unwrap());
+        h.step();
+    }
+    assert_ne!(iso, Value::Null);
+
+    // Whatever ends the project asks, as the click is not saved.
+    let ways: [(&str, fn(&mut App<'_>)); 4] = [
+        ("Quit", |h| h.state_mut().run(Command::Quit).unwrap()),
+        ("File > Quit", |h| h.state_mut().request_quit()),
+        ("File > New", |h| h.state_mut().ask_new_project()),
+        ("the window", |h| {
+            let id = egui::ViewportId::ROOT;
+            h.input_mut().viewports.get_mut(&id).unwrap().events.push(egui::ViewportEvent::Close);
+            h.step();
+            h.input_mut().viewports.get_mut(&id).unwrap().events.clear();
+        }),
+    ];
+    for (way, close) in ways {
+        assert!(!h.state().doc.dirty(), "{way}");
+        click(&mut h);
+        close(&mut h);
+        assert!(matches!(h.state().dialog, Some(Dialog::Unsaved(_))), "{way}");
+        assert!(exposure(raw_of(&h, "c")));
+        h.state_mut().dialog = None;
+        h.state_mut().run(Command::Action(Action::Undo)).unwrap();
+        (0..3).for_each(|_| h.step());
+    }
+
+    // Another clip selected: it is the first one's.
+    click(&mut h);
+    select(&mut h, &["d"]);
+    assert_eq!((exposure(raw_of(&h, "c")), raw_of(&h, "d"), depth(&h)), (true, Value::Null, 1));
+    // Deleted: it is an edit of what was there, and nothing complains.
+    click(&mut h);
+    h.state_mut().run(Command::Action(Action::Delete)).unwrap();
+    (0..3).for_each(|_| h.step());
+    assert_eq!((h.state().doc.project().clips.len(), depth(&h), status(&h).contains("Select")), (1, 3, false));
+    (0..2).for_each(|_| h.state_mut().run(Command::Action(Action::Undo)).unwrap());
+
+    // Saved: it is in the file.
+    select(&mut h, &["d"]);
+    click(&mut h);
+    press(&mut h, Modifiers::COMMAND, Key::S);
+    common::settle(h.state_mut());
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&own).unwrap()).unwrap();
+    let clips = saved["clips"].as_array().unwrap();
+    assert!(clips.iter().all(|c| exposure(c["rawSettings"].clone())), "{clips:?}");
+    assert!(!h.state().doc.dirty());
     let _ = std::fs::remove_dir_all(&dir);
 }

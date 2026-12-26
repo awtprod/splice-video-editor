@@ -3,8 +3,9 @@
 //! project's 0.30000001 would become 0.3 by being looked at. A slider or a field set up with
 //! [`ByHand::by_hand`] shows such a value and leaves it alone.
 //!
-//! What is typed may have its unit with it (`3200K`), and a comma for the point (`1,5`); Escape
-//! takes back what was typed.
+//! What is typed may have a comma for the point (`1,5`), and the unit given to
+//! [`ByHand::by_hand`] with it (`3200K`). Escape takes back what was typed where a field takes its
+//! text only when it is left (`update_while_editing(false)`); the others take every key.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;

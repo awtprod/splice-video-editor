@@ -456,6 +456,7 @@ impl SpliceApp {
 
     /// Runs one command.
     pub fn run(&mut self, cmd: Command) -> Result<(), String> {
+        self.raw_settle();
         // The paths it names: logged from now on by their file names only.
         remember_command_paths(&cmd);
         // For crash reports: the kind of command only (an action's name), nothing of the project.
