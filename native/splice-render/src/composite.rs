@@ -381,7 +381,7 @@ pub(crate) struct ShaderKey {
     secondaries: bool,
     /// It has colour work besides them.
     graded: bool,
-    /// That work is on its way to the next keyframe's.
+    /// That work goes from keyframe to keyframe.
     next: bool,
     /// PQ/HLG tone mapped to SDR.
     tone_map: bool,
@@ -558,7 +558,7 @@ impl ShaderKey {
             colour: !fx_matte && layer.colour.as_ref().is_some_and(|c| !c.is_identity()),
             secondaries: !fx_matte && layer.colour.as_ref().is_some_and(|c| c.secondaries.is_some()),
             graded: !fx_matte && layer.colour.as_ref().is_some_and(|c| !c.chain.is_identity()),
-            next: !fx_matte && layer.colour.as_ref().is_some_and(LayerColour::between),
+            next: !fx_matte && layer.colour.as_ref().is_some_and(LayerColour::moves),
             camera: !fx_matte && settings.output == OutputMode::Linear && color.transfer.is_camera(),
             tone_map: !fx_matte
                 && settings.signal == SignalCurve::Sdr
@@ -1718,7 +1718,7 @@ pub(crate) struct AdjustKey {
     secondaries: bool,
     /// It has colour work besides them.
     graded: bool,
-    /// That work is on its way to the next keyframe's.
+    /// That work goes from keyframe to keyframe.
     next: bool,
     mattes: bool,
 }
@@ -2081,7 +2081,7 @@ impl Compositor {
             windowed,
             secondaries: colour.secondaries.is_some(),
             graded: !colour.chain.is_identity(),
-            next: colour.between(),
+            next: colour.moves(),
             mattes: colour.secondaries.as_ref().is_some_and(|s| s.mattes.is_some()),
         }
     }

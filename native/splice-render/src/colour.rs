@@ -180,6 +180,9 @@ pub struct ColourChain {
     pub grade: GradeTables,
     /// Grade keyframes: the tables of the next keyframe, mixed by [`LayerColour::mix`].
     pub next: Option<GradeTables>,
+    /// The clip has such keyframes, though this frame may not be between two of them: it is drawn
+    /// with one shader from its start to its end.
+    pub moves: bool,
     /// The creative LUT and its intensity, 0–1.
     pub look: Option<(Arc<Lut>, f32)>,
     /// Clamp the result to 0..1 (the reference clamps every graded picture).
@@ -679,7 +682,7 @@ fn {name}(rgb: vec3<f32>, mix_: f32) -> vec3<f32> {{
 /// The WGSL functions of the chain: `colour_chain(w, mix) -> vec3<f32>` on the working signal and
 /// `hdr_primaries(lin, mix) -> vec3<f32>` and `hdr_wheels(lin) -> vec3<f32>` on light.
 /// `secondaries`: each side of the grade goes through [`crate::secondary`]'s functions. `graded`:
-/// the chain is more than nothing. `next`: the grade is on its way to the next keyframe's. What is
+/// the chain is more than nothing. `next`: the grade may be on its way to the next keyframe's. What is
 /// not there is left out: Direct3D's compiler needs as long for a function that is never used as
 /// for one that is, and the corrections are in each of the two grades.
 pub(crate) fn chain_wgsl(secondaries: bool, graded: bool, next: bool) -> String {
@@ -829,9 +832,9 @@ fn hdr_wheels(lin: vec3<f32>) -> vec3<f32> {{
 }
 
 impl LayerColour {
-    /// Whether the grade is between two keyframes' (see [`chain_wgsl`]).
-    pub(crate) fn between(&self) -> bool {
-        self.chain.next.is_some() && self.mix > 0.0
+    /// Whether the grade goes from keyframe to keyframe (`next` in [`chain_wgsl`]).
+    pub(crate) fn moves(&self) -> bool {
+        (self.chain.moves || (self.chain.next.is_some() && self.mix > 0.0)) && !self.chain.is_identity()
     }
 }
 

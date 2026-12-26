@@ -407,10 +407,10 @@ impl SourceMonitor {
         self.rate != 0.0 || waiting || self.late.is_some()
     }
 
-    /// Whether a picture has been waiting for a while as [`Self::late`] says.
-    pub fn preparing(&self) -> bool {
-        self.late.is_some_and(|t| t.elapsed() > crate::engine::A_WHILE)
-            || self.engine.as_ref().is_some_and(|e| e.renderer.preparing())
+    /// What to say of a picture that has been waiting for a while as [`Self::late`] says.
+    pub fn preparing(&self) -> Option<&'static str> {
+        let late = self.late.is_some_and(|t| t.elapsed() > crate::engine::A_WHILE);
+        late.then_some(crate::engine::PREPARING).or_else(|| self.engine.as_ref()?.renderer.preparing())
     }
 
     /// The engine-drawn source: the position follows the wall clock while playing, and the

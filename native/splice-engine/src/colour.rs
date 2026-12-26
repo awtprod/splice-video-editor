@@ -737,10 +737,16 @@ pub fn build_chain(
         grade: grade_tables(&a),
         // A log source's keyframes are all in its primaries.
         next: p.b.as_ref().filter(|_| source != SourceLight::Camera).map(|(b, _)| grade_tables(&side(b))),
+        moves: moves(clip, source),
         look,
         clamp: true,
     };
     Ok(chain)
+}
+
+/// Whether the clip's grade goes from keyframe to keyframe ([`ColourChain::moves`]).
+fn moves(clip: &Clip, source: SourceLight) -> bool {
+    source != SourceLight::Camera && key_times(clip).len() > 1
 }
 
 /// Model LUTs converted for the compositor, by identity of the model's shared LUT (the `Arc` is
@@ -849,9 +855,10 @@ fn signature(clip: &Clip, p: &ColourPlan, source: SourceLight) -> String {
         Vec::new()
     };
     format!(
-        "{}#{}#{}#{source:?}#{keyed:?}",
+        "{}#{}#{}#{source:?}#{keyed:?}#{}",
         strip(&p.a),
         p.b.as_ref().map(|(b, _)| strip(b)).unwrap_or_default(),
-        p.input.as_ref().map_or(0, |l| Arc::as_ptr(l) as usize)
+        p.input.as_ref().map_or(0, |l| Arc::as_ptr(l) as usize),
+        moves(clip, source)
     )
 }

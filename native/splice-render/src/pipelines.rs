@@ -13,6 +13,9 @@
 //! * [`Gpu::prepare`] takes a list of what will be needed ([`Ahead`]). One thread at a time works on
 //!   it; what a picture is waiting for goes first, on threads beside it.
 //!
+//! What could not be made is an error for whoever draws with it, and is tried again: by one that
+//! waits always, by one that does not once [`PAUSE`] is over, and at once if it was only made ahead.
+//!
 //! The threads start when there is something to make and end when there is not.
 //!
 //! Nothing is kept on disk between two starts of the program: wgpu 30 has a pipeline cache for
@@ -31,6 +34,8 @@ use crate::{Error, Gpu, Result};
 const THREADS: usize = 3;
 /// What waits to be made ahead, at most.
 const AHEAD: usize = 512;
+/// What could not be made is not tried again before, for a monitor that asks at every frame.
+pub(crate) const PAUSE: Duration = Duration::from_secs(3);
 
 /// What a pipeline is for: everything that changes it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -43,6 +48,20 @@ pub(crate) enum Want {
     Adjust(AdjustKey),
     /// The last pass of an adjustment with a finish.
     AdjustFinished(Code),
+    /// A pass with its own target and bindings.
+    #[cfg_attr(not(test), expect(dead_code, reason = "for the next pass that is not in light"))]
+    Own(Box<Own>),
+}
+
+/// A pass over the whole target, described by itself: whoever draws with it needs no place in
+/// [`Want`] or [`Layouts`]. Its shader has `vs` and `fs`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Own {
+    pub label: &'static str,
+    pub source: String,
+    pub format: wgpu::TextureFormat,
+    /// What group 0 binds. (A bind group for it is made with a layout of the same entries.)
+    pub entries: Vec<wgpu::BindGroupLayoutEntry>,
 }
 
 /// The pipeline layouts, made by the first compositor (another one's are equal to them, and wgpu
@@ -80,16 +99,36 @@ impl Ahead {
     }
 }
 
+/// Why a pipeline could not be made.
+struct Failed {
+    why: String,
+    at: Instant,
+    /// Nobody was waiting for it.
+    ahead: bool,
+}
+
 #[derive(Default)]
 struct State {
-    made: HashMap<Want, std::result::Result<wgpu::RenderPipeline, String>>,
+    made: HashMap<Want, wgpu::RenderPipeline>,
+    failed: HashMap<Want, Failed>,
     making: HashSet<Want>,
     /// What a picture is waiting for.
     now: VecDeque<Want>,
+    /// What will be needed in a moment.
+    soon: VecDeque<Want>,
     ahead: VecDeque<Want>,
     threads: usize,
     /// One of them is making something ahead.
     ahead_busy: bool,
+}
+
+impl State {
+    /// It is asked for elsewhere now.
+    fn unlist(&mut self, want: &Want) {
+        for list in [&mut self.now, &mut self.soon, &mut self.ahead] {
+            list.retain(|w| w != want);
+        }
+    }
 }
 
 struct Shared {
@@ -99,6 +138,8 @@ struct Shared {
     changed: Condvar,
     /// Added to every pipeline's making, ms (tests: a slow compiler).
     slow: AtomicU64,
+    /// So many are refused (tests).
+    refuse: AtomicU64,
 }
 
 /// See the module documentation. Kept by the [`Gpu`].
@@ -113,6 +154,7 @@ impl Pipelines {
             state: Mutex::default(),
             changed: Condvar::new(),
             slow: AtomicU64::new(0),
+            refuse: AtomicU64::new(0),
         }))
     }
 
@@ -126,12 +168,22 @@ impl Pipelines {
         let mut s = shared.lock();
         loop {
             if let Some(made) = s.made.get(want) {
-                return made.clone().map(Some).map_err(Error::Device);
+                return Ok(Some(made.clone()));
             }
             let making = s.making.contains(want);
             if !waits {
-                if !making && !s.now.contains(want) {
-                    s.ahead.retain(|w| w != want);
+                // (Whoever makes it: it is there when it is.)
+                if making {
+                    return Ok(None);
+                }
+                if let Some(f) = s.failed.get(want) {
+                    if !f.ahead && f.at.elapsed() < PAUSE {
+                        return Err(Error::Device(f.why.clone()));
+                    }
+                    s.failed.remove(want);
+                }
+                if !s.now.contains(want) {
+                    s.unlist(want);
                     s.now.push_back(want.clone());
                     shared.start(&mut s);
                 }
@@ -144,13 +196,13 @@ impl Pipelines {
                 s = shared.changed.wait(s).unwrap_or_else(|e| e.into_inner());
                 continue;
             }
-            s.now.retain(|w| w != want);
-            s.ahead.retain(|w| w != want);
+            // (What another could not make is tried once more here.)
+            s.unlist(want);
             s.making.insert(want.clone());
             drop(s);
             let made = shared.make(want);
-            s = shared.lock();
-            shared.done(&mut s, want, made);
+            shared.done(&mut shared.lock(), want, &made, false);
+            return made.map(Some);
         }
     }
 
@@ -171,32 +223,30 @@ impl Pipelines {
     pub(crate) fn stop(&self) {
         let mut s = self.0.lock();
         s.now.clear();
+        s.soon.clear();
         s.ahead.clear();
     }
 
-    fn is_made(&self, want: &Want) -> bool {
-        self.0.lock().made.contains_key(want)
+    /// Whether it is made, or could not be.
+    fn is_done(&self, want: &Want) -> bool {
+        let s = self.0.lock();
+        s.made.contains_key(want) || s.failed.contains_key(want)
     }
 
     fn ahead(&self, ahead: Ahead, first: bool) {
         let mut s = self.0.lock();
-        let new: Vec<Want> = ahead
-            .list
-            .into_iter()
-            .filter(|w| !s.made.contains_key(w) && !s.making.contains(w) && !s.now.contains(w))
-            .collect();
-        if first {
-            s.ahead.retain(|w| !new.contains(w));
-            new.into_iter().rev().for_each(|w| s.ahead.push_front(w));
-        } else {
-            for w in new {
-                if !s.ahead.contains(&w) {
-                    s.ahead.push_back(w);
-                }
+        for w in ahead.list {
+            let listed = s.now.contains(&w) || s.soon.contains(&w) || (!first && s.ahead.contains(&w));
+            let failed = s.failed.get(&w).is_some_and(|f| f.at.elapsed() < PAUSE);
+            if listed || failed || s.made.contains_key(&w) || s.making.contains(&w) {
+                continue;
             }
+            s.unlist(&w);
+            if first { &mut s.soon } else { &mut s.ahead }.push_back(w);
         }
+        s.soon.truncate(AHEAD);
         s.ahead.truncate(AHEAD);
-        if !s.ahead.is_empty() && s.threads == 0 {
+        if s.threads == 0 && !(s.soon.is_empty() && s.ahead.is_empty()) {
             self.0.start(&mut s);
         }
     }
@@ -226,7 +276,7 @@ impl Shared {
                 let next = match s.now.pop_front() {
                     Some(w) => Some((w, false)),
                     None if s.ahead_busy => None,
-                    None => s.ahead.pop_front().map(|w| (w, true)),
+                    None => s.soon.pop_front().or_else(|| s.ahead.pop_front()).map(|w| (w, true)),
                 };
                 let Some((want, ahead)) = next else {
                     s.threads -= 1;
@@ -243,13 +293,24 @@ impl Shared {
             if ahead {
                 s.ahead_busy = false;
             }
-            self.done(&mut s, &want, made);
+            self.done(&mut s, &want, &made, ahead);
         }
     }
 
-    fn done(&self, s: &mut State, want: &Want, made: Result<wgpu::RenderPipeline>) {
+    fn done(&self, s: &mut State, want: &Want, made: &Result<wgpu::RenderPipeline>, ahead: bool) {
         s.making.remove(want);
-        s.made.insert(want.clone(), made.map_err(|e| e.to_string()));
+        s.failed.remove(want);
+        match made {
+            Ok(p) => drop(s.made.insert(want.clone(), p.clone())),
+            Err(e) => {
+                let why = match e {
+                    Error::Device(why) => why.clone(),
+                    e => e.to_string(),
+                };
+                log::warn!("a pipeline ({}) could not be made: {why}", want.label());
+                s.failed.insert(want.clone(), Failed { why, at: Instant::now(), ahead });
+            }
+        }
         self.changed.notify_all();
     }
 
@@ -258,6 +319,10 @@ impl Shared {
         let slow = self.slow.load(Ordering::Relaxed);
         if slow > 0 {
             std::thread::sleep(Duration::from_millis(slow));
+        }
+        let one = |n: u64| n.checked_sub(1);
+        if self.refuse.try_update(Ordering::Relaxed, Ordering::Relaxed, one).is_ok() {
+            return Err(Error::Device("the compiler refused it".into()));
         }
         let started = Instant::now();
         let made = crate::catch_panic(|| {
@@ -279,6 +344,7 @@ impl Want {
             Want::Layer(_) => "layer",
             Want::Pass(..) => "finish",
             Want::Adjust(_) | Want::AdjustFinished(_) => "adjust",
+            Want::Own(o) => o.label,
         }
     }
 
@@ -288,15 +354,24 @@ impl Want {
             Want::Pass(p, c) => crate::finish::shader(*p, *c),
             Want::Adjust(k) => k.source(),
             Want::AdjustFinished(c) => crate::composite::adjust_finished_shader(c),
+            Want::Own(o) => o.source.clone(),
         }
     }
 
     fn make(&self, device: &wgpu::Device, layouts: &Layouts) -> wgpu::RenderPipeline {
-        let (layout, blend) = match self {
-            Want::Layer(k) => k.fixed(layouts),
-            Want::Pass(..) => (&layouts.pass, None),
-            Want::Adjust(_) => (&layouts.adjust, None),
-            Want::AdjustFinished(_) => (&layouts.adjust_finished, None),
+        let own;
+        let (layout, blend, format) = match self {
+            Want::Layer(k) => {
+                let (layout, blend) = k.fixed(layouts);
+                (layout, blend, TARGET_FORMAT)
+            }
+            Want::Pass(..) => (&layouts.pass, None, TARGET_FORMAT),
+            Want::Adjust(_) => (&layouts.adjust, None, TARGET_FORMAT),
+            Want::AdjustFinished(_) => (&layouts.adjust_finished, None, TARGET_FORMAT),
+            Want::Own(o) => {
+                own = o.layout(device);
+                (&own, None, o.format)
+            }
         };
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some(self.label()),
@@ -315,7 +390,7 @@ impl Want {
                 module: &module,
                 entry_point: Some("fs"),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format: TARGET_FORMAT,
+                    format,
                     blend,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -326,6 +401,20 @@ impl Want {
             multisample: Default::default(),
             multiview_mask: None,
             cache: None,
+        })
+    }
+}
+
+impl Own {
+    fn layout(&self, device: &wgpu::Device) -> wgpu::PipelineLayout {
+        let label = Some(self.label);
+        let group =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label, entries: &self.entries });
+        let groups = &[Some(&group)];
+        device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label,
+            bind_group_layouts: groups,
+            immediate_size: 0,
         })
     }
 }
@@ -356,28 +445,30 @@ impl Held {
         Ok(made)
     }
 
-    /// Whether all that was missing is there now.
+    /// Whether all that was missing is there now (or an error).
     pub(crate) fn arrived(&self, gpu: &Gpu) -> bool {
-        self.missing.iter().all(|w| gpu.pipelines.is_made(w))
+        self.missing.iter().all(|w| gpu.pipelines.is_done(w))
     }
 }
 
 impl Gpu {
     /// Has pipelines made before they are needed, after those asked for earlier (`first`: before
-    /// them). Returns at once.
+    /// all that were not). Returns at once.
     pub fn prepare(&self, ahead: Ahead, first: bool) {
         self.pipelines.ahead(ahead, first);
     }
 
     /// Forgets what was to be made ahead (a project closes). What is being made is finished.
     pub fn prepare_none(&self) {
-        self.pipelines.0.lock().ahead.clear();
+        let mut s = self.pipelines.0.lock();
+        s.soon.clear();
+        s.ahead.clear();
     }
 
     /// Pipelines made for this device, and those asked for or being made.
     pub fn pipelines(&self) -> (usize, usize) {
         let s = self.pipelines.0.lock();
-        (s.made.len(), s.making.len() + s.now.len() + s.ahead.len())
+        (s.made.len(), s.making.len() + s.now.len() + s.soon.len() + s.ahead.len())
     }
 
     /// Makes every pipeline take this much longer from now on, as a slow shader compiler does, and
@@ -387,6 +478,14 @@ impl Gpu {
         let mut s = self.pipelines.0.lock();
         self.pipelines.0.slow.store(by.as_millis() as u64, Ordering::Relaxed);
         s.made.clear();
+        s.failed.clear();
+        s.soon.clear();
         s.ahead.clear();
+    }
+
+    /// The next `n` pipelines are refused, as by a compiler that has run out of memory (tests).
+    #[doc(hidden)]
+    pub fn refuse_pipelines(&self, n: u64) {
+        self.pipelines.0.refuse.store(n, Ordering::Relaxed);
     }
 }

@@ -6,10 +6,12 @@
 //! like ([`Shape`]) comes from whoever has read it ([`Engine::know`]: the application reads every
 //! file of a project when it opens), or from the first picture the engine draws of it.
 //!
-//! A [`Walk`] goes through a project this way, one frame at a time, from the playhead outwards.
+//! A [`Walk`] goes through a project this way, one frame at a time, from the playhead outwards: the
+//! frames at which what a clip takes can change ([`turns`]). While playing it also looks at each
+//! frame that comes in the next seconds: whatever changes in between is found there.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use splice_media::{AlphaMode, ColorInfo, Pixel, Plane, Time, VideoFrame, frame::layout_of};
@@ -115,7 +117,9 @@ const KINDS: usize = 64;
 /// What the engine knows of its files, for pipelines ahead.
 #[derive(Default)]
 pub(super) struct Known {
-    shapes: HashMap<std::path::PathBuf, Arc<Shape>>,
+    shapes: HashMap<PathBuf, Arc<Shape>>,
+    /// Those that a [`Walk`] has not heard of.
+    news: HashSet<PathBuf>,
     stand_ins: HashMap<String, Arc<GpuFrame>>,
     /// Grades of clips far from the playhead, not to push out those that are drawn.
     chains: crate::colour::ChainCache,
@@ -128,17 +132,23 @@ impl Known {
         self.chains.clear();
     }
 
+    fn learn(&mut self, path: &Path, shape: Shape) {
+        if self.shapes.insert(path.to_path_buf(), Arc::new(shape)).is_none() {
+            self.news.insert(path.to_path_buf());
+        }
+    }
+
     /// A picture of a file as it was read.
     pub(super) fn read(&mut self, path: &Path, frame: &VideoFrame) {
         if !self.shapes.get(path).is_some_and(|s| s.is_of(frame)) {
-            self.shapes.insert(path.to_path_buf(), Arc::new(Shape::of(frame)));
+            self.learn(path, Shape::of(frame));
         }
     }
 
     /// One developed from a camera's RAW file.
     pub(super) fn developed(&mut self, path: &Path, frame: &GpuFrame) {
         if !self.shapes.contains_key(path) {
-            self.shapes.insert(path.to_path_buf(), Arc::new(Shape::made(frame)));
+            self.learn(path, Shape::made(frame));
         }
     }
 }
@@ -146,14 +156,14 @@ impl Known {
 impl Engine {
     /// Tells the engine what a file's pictures are like, before it opens it.
     pub fn know(&mut self, path: &Path, shape: Shape) {
-        self.ahead.shapes.insert(path.to_path_buf(), Arc::new(shape));
+        self.ahead.learn(path, shape);
     }
 
     /// Adds the pipelines that frame `frame` of a sequence takes on a target of `size` to `into`,
     /// for `Gpu::prepare`; with `likely` those of a first grade, a first correction and a first
-    /// hidden part of the clips on it instead. Nothing is decoded and nothing drawn. False if what
-    /// some file's pictures are like is not known yet: their layers are left out.
-    pub fn ahead(
+    /// hidden part of the clips on it instead. Nothing is decoded and nothing drawn. The files
+    /// whose pictures are not known yet: their layers are left out.
+    fn ahead(
         &mut self,
         gpu: &Gpu,
         seq: &Project,
@@ -161,7 +171,7 @@ impl Engine {
         size: (u32, u32),
         likely: bool,
         into: &mut Ahead,
-    ) -> Result<bool> {
+    ) -> Result<HashSet<PathBuf>> {
         let mut plan = plan::plan_frame(seq, frame, Strictness::Monitor)?;
         if self.captions {
             plan.ops.extend(crate::captions::layers(seq, plan.time).map(Op::Layer));
@@ -180,10 +190,10 @@ impl Engine {
         (ow, oh): (u32, u32),
         likely: bool,
         into: &mut Ahead,
-    ) -> Result<bool> {
-        let mut all = true;
+    ) -> Result<HashSet<PathBuf>> {
+        let mut lacks = HashSet::new();
         for l in plan.layers() {
-            let Some(p) = self.stand_in(gpu, seq, plan, l, likely, into, &mut all)? else { continue };
+            let Some(p) = self.stand_in(gpu, seq, plan, l, likely, into, &mut lacks)? else { continue };
             let mut colour = self.colour(seq, l, &p.frame)?;
             if l.content == Content::Adjustment {
                 if !likely && l.opacity > 0.0 && (colour.is_some() || l.is_finished()) {
@@ -218,7 +228,7 @@ impl Engine {
                 self.compositor.ahead(gpu, &drawn, into)?;
             }
         }
-        Ok(all)
+        Ok(lacks)
     }
 
     /// A picture like the layer's (`None`: it has none, or what it is like is not known).
@@ -231,7 +241,7 @@ impl Engine {
         l: &LayerPlan,
         likely: bool,
         into: &mut Ahead,
-        all: &mut bool,
+        lacks: &mut HashSet<PathBuf>,
     ) -> Result<Option<Picture>> {
         let missing = |media: &splice_model::MediaId| EngineError::Plan(format!("missing media {media:?}"));
         let text = |engine: &mut Engine, detail: f64, rolls| {
@@ -254,7 +264,7 @@ impl Engine {
                 if let Some(child) = m.nested_project.as_deref()
                     && !likely
                 {
-                    *all &= self.ahead_plan(gpu, child, plan, size, false, into)?;
+                    lacks.extend(self.ahead_plan(gpu, child, plan, size, false, into)?);
                 }
                 let Some(shape) = Shape::nested(size, (plan.width, plan.height)) else { return Ok(None) };
                 return Ok(Some(Picture::at(shape.stand_in(self, gpu, 0)?)));
@@ -265,11 +275,14 @@ impl Engine {
         let shape = match self.ahead.shapes.get(&path) {
             Some(s) => s.clone(),
             None => {
-                *all = false;
                 // A proxy nobody has read yet: what its original says of it.
                 let original = self.original_of(m).filter(|o| *o != path);
-                let like = original.and_then(|o| self.ahead.shapes.get(&o)?.proxy());
-                let Some(like) = like else { return Ok(None) };
+                let like = original.as_ref().and_then(|o| self.ahead.shapes.get(o)?.proxy());
+                lacks.insert(path.clone());
+                let Some(like) = like else {
+                    lacks.extend(original);
+                    return Ok(None);
+                };
                 Arc::new(like)
             }
         };
@@ -309,6 +322,80 @@ fn likely_colours() -> Vec<(Option<LayerColour>, Option<splice_render::Finish>)>
     ]
 }
 
+/// The frames of a sequence at which what one of its clips takes can change: where it begins and
+/// ends and its transition does, at its keyframes, right after them and on the way from one to the
+/// next, and, for a nested sequence, where that is so inside it. `nests`: those of the nested
+/// sequences looked at already.
+fn turns(p: &Project, c: &splice_model::schema::Clip, nests: &mut Nests) -> Vec<i64> {
+    let rate = p.frame_rate;
+    let (from, to) = plan::transition_span(c);
+    let (first, last) = (rate.frame_ceil(from.min(c.start)), (rate.frame_ceil(c.end()) - 1).max(0));
+    let mut at = vec![rate.frame_ceil(c.start), (rate.frame_ceil(c.start) + last) / 2, last];
+    let mut on_the_way = |a: i64, b: i64| at.extend([a, a + 1, (a + b) / 2, b, b + 1]);
+    if to > from {
+        on_the_way(rate.frame_ceil(from), rate.frame_ceil(to) - 1);
+    }
+    for (name, keys) in c.keyframes.iter().flatten() {
+        // (These move something that is there anyway, or are heard.)
+        if name.starts_with("mask.") || name.contains(".window.") || name == "volume" || name == "pan" {
+            continue;
+        }
+        let mut keys: Vec<i64> = keys.iter().map(|k| rate.frame_floor(c.start + k.time)).collect();
+        keys.sort_unstable();
+        match keys[..] {
+            [one] => on_the_way(one, one),
+            _ => keys.array_windows().for_each(|[a, b]| on_the_way(*a, *b)),
+        }
+    }
+    let nested = c.media_id.as_deref().and_then(|id| p.media_by_id(id)).and_then(|m| plan::root_media(p, m).ok());
+    if let Some((root, inside)) = nested
+        && let Some(child) = root.nested_project.as_deref()
+    {
+        // The frame of the nested sequence at one of this: they run the same way, or the other.
+        let shown = |f: i64| {
+            let (t, pick) = plan::source_at(c, c.start - from.min(c.start), rate.frames(f));
+            crate::nest::nested_frame(root, child, t + inside, pick)
+        };
+        let (a, b) = (shown(first), shown(last));
+        let inner = all_turns(child, nests);
+        for &f in inner.iter().filter(|f| (a.min(b)..=a.max(b)).contains(f)) {
+            // (The first that shows it, or what is after it.)
+            let (mut low, mut high) = (first, last);
+            while low < high {
+                let middle = (low + high) / 2;
+                let there = if a <= b { shown(middle) >= f } else { shown(middle) <= f };
+                if there { high = middle } else { low = middle + 1 }
+            }
+            at.push(low);
+        }
+    }
+    at.retain(|f| (first..=last).contains(f));
+    at.sort_unstable();
+    at.dedup();
+    // (Playing finds what is left out.)
+    let step = at.len().div_ceil(TURNS).max(1);
+    at.into_iter().step_by(step).collect()
+}
+
+/// [`turns`] of one clip, at most.
+const TURNS: usize = 2000;
+
+type Nests = HashMap<*const Project, Arc<Vec<i64>>>;
+
+/// [`turns`] of all of a nested sequence's clips.
+fn all_turns(p: &Project, nests: &mut Nests) -> Arc<Vec<i64>> {
+    if let Some(t) = nests.get(&std::ptr::from_ref(p)) {
+        return t.clone();
+    }
+    let mut all: Vec<i64> =
+        p.clips.iter().filter(|c| c.kind != ClipKind::Audio).flat_map(|c| turns(p, c, nests)).collect();
+    all.sort_unstable();
+    all.dedup();
+    let all = Arc::new(all);
+    nests.insert(p, all.clone());
+    all
+}
+
 /// Goes through a project and has made what its frames will need, the nearest to the playhead
 /// first. Small steps: whoever has something to draw does that in between.
 #[derive(Default)]
@@ -320,11 +407,15 @@ pub struct Walk {
     views: Vec<View>,
     /// Frames to look at, the nearest first.
     frames: VecDeque<i64>,
-    /// Frames with files nobody had read, and how many files were known then.
-    lacking: Vec<i64>,
-    known: usize,
+    /// Frames with files nobody had read, by file.
+    lacking: HashMap<PathBuf, HashSet<i64>>,
     /// The frame whose clips may be changed next.
     likely: Option<i64>,
+    /// While playing: frames that come soon, the next one first, and how far that goes.
+    coming: VecDeque<i64>,
+    reached: Option<i64>,
+    /// Frames of the project as it is that need no other look, with how often they are halved.
+    seen: HashSet<(i64, u8)>,
 }
 
 /// A size a monitor is drawn at, and [`Engine::set_reduce`].
@@ -348,6 +439,8 @@ impl Walk {
         if before.as_ref().is_some_and(|b| ValidProject::ptr_eq(b, project)) && drawn {
             return;
         }
+        self.seen.clear();
+        (self.coming, self.reached) = Default::default();
         let same = before.as_deref().filter(|b| {
             drawn
                 && (b.width, b.height, b.frame_rate) == (p.width, p.height, p.frame_rate)
@@ -357,67 +450,96 @@ impl Walk {
         let old: HashMap<&ClipId, &Arc<splice_model::schema::Clip>> =
             same.iter().flat_map(|b| b.clips.iter()).map(|c| (&c.id, c)).collect();
         let last = p.frame_rate.frame_floor(p.timeline_end());
-        let mut seen: HashSet<i64> = if same.is_some() { self.frames.drain(..).collect() } else { HashSet::new() };
-        self.lacking.retain(|_| same.is_some());
+        let mut frames: HashSet<i64> = if same.is_some() { self.frames.drain(..).collect() } else { HashSet::new() };
+        if same.is_none() {
+            self.lacking.clear();
+        }
+        let mut nests = Nests::new();
         for c in p.clips.iter().filter(|c| c.kind != ClipKind::Audio) {
             if old.get(&c.id).is_some_and(|o| Arc::ptr_eq(o, c)) {
                 continue;
             }
-            // (Its first and its last frame may be in a transition, and a grade is on its way
-            // between two of its keyframes in the middle.)
-            let (a, b) = (p.frame_rate.frame_floor(c.start), p.frame_rate.frame_floor(c.end()) - 1);
-            seen.extend([a, a + (b - a) / 2, b.max(a)].map(|f| f.clamp(0, last)));
+            frames.extend(turns(p, c, &mut nests).iter().map(|f| f.clamp(&0, &last)));
         }
-        let mut frames: Vec<i64> = seen.into_iter().collect();
+        // (All captions are drawn alike.)
+        if same.is_none_or(|b| b.captions != p.captions)
+            && let Some(c) = p.captions.iter().flatten().find(|c| !c.text.trim().is_empty())
+        {
+            frames.insert(p.frame_rate.frame_ceil(c.start).clamp(0, last));
+        }
+        let mut frames: Vec<i64> = frames.into_iter().collect();
         frames.sort_by_key(|f| ((f - here).unsigned_abs(), *f));
         self.frames = frames.into();
     }
 
     /// Looks at one frame. False when there is nothing left to look at.
     pub fn step(&mut self, engine: &mut Engine, gpu: &Gpu) -> bool {
-        let known = engine.ahead.shapes.len();
-        if known != self.known {
-            self.known = known;
-            self.frames.extend(self.lacking.drain(..));
+        for path in std::mem::take(&mut engine.ahead.news) {
+            self.frames.extend(self.lacking.remove(&path).into_iter().flatten());
         }
-        let Some(project) = &self.project else { return false };
-        let (frame, likely) = match self.frames.pop_front() {
-            Some(f) => (f, false),
-            None => match self.likely.take() {
-                Some(f) => (f, true),
-                None => return false,
-            },
-        };
-        let mut into = Ahead::default();
-        let mut lacks = false;
-        for view in &self.views {
-            match look(engine, gpu, project, frame, *view, likely, &mut into) {
-                Ok(all) => lacks |= !all && !likely,
+        if let Some(f) = self.coming.pop_front() {
+            self.look(engine, gpu, f, true);
+        } else if let Some(f) = self.frames.pop_front() {
+            self.look(engine, gpu, f, false);
+        } else if let (Some(f), Some(project)) = (self.likely.take(), &self.project) {
+            let mut into = Ahead::default();
+            for view in &self.views {
                 // (A frame that cannot be planned says so when it is drawn.)
-                Err(e) => log::debug!("nothing is made ahead for frame {frame}: {e}"),
+                let _ = ahead(engine, gpu, project, f, *view, true, &mut into);
             }
+            gpu.prepare(into, false);
+        } else {
+            return false;
         }
-        if lacks {
-            self.lacking.push(frame);
-        }
-        gpu.prepare(into, false);
         true
     }
 
-    /// While playing, looks at the frame the playhead reaches in [`LOOKAHEAD`] and puts what it
-    /// takes before all else that is made ahead.
-    pub fn play(&mut self, engine: &mut Engine, gpu: &Gpu, project: &ValidProject, time: Time, rate: f64) {
-        if self.frames.is_empty() && gpu.pipelines().1 == 0 {
-            return;
-        }
-        let far = (project.frame_rate.as_f64() * LOOKAHEAD * rate) as i64;
-        let frame = project.frame_rate.frame_floor(time) + far;
-        if frame < 0 || frame > project.frame_rate.frame_floor(project.timeline_end()) {
-            return;
+    /// Has made what a frame takes, `soon`: before all that is made ahead for later.
+    fn look(&mut self, engine: &mut Engine, gpu: &Gpu, frame: i64, soon: bool) {
+        let Some(project) = &self.project else { return };
+        if self.seen.len() >= SEEN {
+            self.seen.clear();
         }
         let mut into = Ahead::default();
-        if look(engine, gpu, project, frame, self.view, false, &mut into).is_ok() {
-            gpu.prepare(into, true);
+        // (What comes soon is drawn as it is now.)
+        for view in self.views.iter().filter(|v| !soon || **v == self.view) {
+            if self.seen.contains(&(frame, view.1)) {
+                continue;
+            }
+            match ahead(engine, gpu, project, frame, *view, false, &mut into) {
+                Ok(files) if files.is_empty() => drop(self.seen.insert((frame, view.1))),
+                Ok(files) => files.into_iter().for_each(|f| {
+                    self.lacking.entry(f).or_default().insert(frame);
+                }),
+                Err(e) => log::debug!("nothing is made ahead for frame {frame}: {e}"),
+            }
+        }
+        gpu.prepare(into, soon);
+    }
+
+    /// While playing, at each of its frames after [`Walk::follow`]: what the frames up to
+    /// [`LOOKAHEAD`] from here take is made before all else. It looks at the last of them now, and
+    /// [`Walk::step`] at those before it that nobody has looked at.
+    pub fn play(&mut self, engine: &mut Engine, gpu: &Gpu, time: Time, rate: f64) {
+        let Some(p) = self.project.as_deref() else { return };
+        let (here, end) = (p.frame_rate.frame_floor(time), p.frame_rate.frame_floor(p.timeline_end()));
+        let far = here + (p.frame_rate.as_f64() * LOOKAHEAD * rate) as i64;
+        // (At twice the speed every second frame is shown.)
+        let stride = rate.abs().round().max(1.0) as i64 * if rate < 0.0 { -1 } else { 1 };
+        let to_come = |f: i64| (f - here) * stride.signum() > 0;
+        let from = match self.reached {
+            Some(r) if r == here || (to_come(r) && (far - r) * stride.signum() >= 0) => r,
+            _ => {
+                self.coming.clear();
+                here
+            }
+        };
+        let steps = ((far - from) / stride).max(0);
+        self.coming.extend((1..=steps).map(|n| from + n * stride).filter(|f| (0..=end).contains(f)));
+        self.reached = Some(from + steps * stride);
+        self.coming.retain(|f| to_come(*f));
+        if let Some(f) = self.coming.pop_back() {
+            self.look(engine, gpu, f, true);
         }
     }
 
@@ -429,7 +551,7 @@ impl Walk {
 }
 
 /// [`Engine::ahead`] for one of the ways a monitor is drawn.
-fn look(
+fn ahead(
     engine: &mut Engine,
     gpu: &Gpu,
     project: &Project,
@@ -437,12 +559,14 @@ fn look(
     (size, reduce): View,
     likely: bool,
     into: &mut Ahead,
-) -> Result<bool> {
+) -> Result<HashSet<PathBuf>> {
     let now = std::mem::replace(&mut engine.reduce, reduce);
-    let known = engine.ahead(gpu, project, frame, size, likely, into);
+    let lacks = engine.ahead(gpu, project, frame, size, likely, into);
     engine.reduce = now;
-    known
+    lacks
 }
 
 /// Seconds of playing at normal speed.
 const LOOKAHEAD: f64 = 3.0;
+/// Frames remembered as looked at.
+const SEEN: usize = 100_000;

@@ -223,3 +223,144 @@ fn what_is_needed_now_goes_first() {
     wait(&gpu);
     assert!(gpu.pipelines().0 < many);
 }
+
+/// What could not be made is an error for a while, not at once tried again at every frame, and is
+/// tried again after it. Whoever waits tries again itself, and what was only made ahead is tried
+/// by the first who needs it.
+#[test]
+fn what_could_not_be_made_is_tried_again() {
+    let Some(gpu) = gpu() else { return };
+    let frames = frames(&gpu);
+    let layer = || Layer::new(&frames[0], Affine::IDENTITY);
+    let target = Compositor::target(&gpu, W, H).unwrap();
+    let mut monitor = compositor(&gpu, settings()[0]);
+    monitor.set_waits(false);
+    // Draws until it is whole or an error: whether it is whole.
+    let mut draws = || loop {
+        monitor.start_over();
+        if let Err(e) = monitor.compose(&gpu, &target, &[layer()]) {
+            assert!(e.to_string().contains("refused"), "{e}");
+            return false;
+        }
+        if !monitor.unfinished() {
+            return true;
+        }
+        let started = Instant::now();
+        while !monitor.can_go_on(&gpu) {
+            assert!(started.elapsed() < Duration::from_secs(60), "it waits for ever");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    gpu.refuse_pipelines(2);
+    assert!(!draws());
+    for _ in 0..20 {
+        assert!(!draws(), "tried again at once");
+    }
+    // (It would have been the second refusal.)
+    let mut export = compositor(&gpu, settings()[0]);
+    let whole = Compositor::target(&gpu, W, H).unwrap();
+    assert!(export.compose(&gpu, &whole, &[layer()]).is_err());
+    export.compose(&gpu, &whole, &[layer()]).expect("an export tries again");
+    assert!(draws(), "and the monitor has it");
+
+    gpu.slow_pipelines(Duration::ZERO);
+    monitor = compositor(&gpu, settings()[0]);
+    monitor.set_waits(false);
+    let mut draws = || {
+        monitor.start_over();
+        let drawn = monitor.compose(&gpu, &target, &[layer()]);
+        wait(&gpu);
+        drawn.map(|_| !monitor.unfinished())
+    };
+    gpu.refuse_pipelines(1);
+    assert!(!draws().unwrap());
+    assert!(draws().is_err());
+    std::thread::sleep(crate::pipelines::PAUSE);
+    assert!(!draws().expect("asked for again"));
+    assert!(draws().unwrap());
+
+    // Made ahead, and refused: whoever needs it does not hear of that.
+    gpu.slow_pipelines(Duration::ZERO);
+    let mut c = compositor(&gpu, settings()[0]);
+    c.set_waits(false);
+    let mut ahead = Ahead::default();
+    c.ahead(&gpu, &layer(), &mut ahead).unwrap();
+    gpu.refuse_pipelines(1);
+    gpu.prepare(ahead.clone(), false);
+    wait(&gpu);
+    assert_eq!(gpu.pipelines().0, 0);
+    gpu.prepare(ahead, false);
+    assert_eq!(gpu.pipelines().1, 0, "made ahead again and again");
+    c.compose(&gpu, &target, &[layer()]).expect("tried again");
+    assert!(c.unfinished());
+    wait(&gpu);
+    c.start_over();
+    c.compose(&gpu, &target, &[layer()]).unwrap();
+    assert!(!c.unfinished());
+}
+
+/// A monitor does not wait for a pipeline that an export is making where it stands.
+#[test]
+fn a_monitor_does_not_wait_for_what_an_export_is_making() {
+    let Some(gpu) = gpu() else { return };
+    let gpu: &Gpu = &gpu;
+    let frames = frames(gpu);
+    let layer = || Layer::new(&frames[0], Affine::IDENTITY);
+    let mut c = compositor(gpu, settings()[0]);
+    c.set_waits(false);
+    gpu.slow_pipelines(Duration::from_millis(1500));
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let target = Compositor::target(gpu, W, H).unwrap();
+            compositor(gpu, settings()[0]).compose(gpu, &target, &[layer()]).unwrap();
+        });
+        while gpu.pipelines().1 == 0 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let target = Compositor::target(gpu, W, H).unwrap();
+        let started = Instant::now();
+        c.compose(gpu, &target, &[layer()]).unwrap();
+        assert!(c.unfinished());
+        assert!(started.elapsed() < Duration::from_millis(700), "it waited: {:?}", started.elapsed());
+        wait(gpu);
+        c.start_over();
+        c.compose(gpu, &target, &[layer()]).unwrap();
+        assert!(!c.unfinished());
+        assert_eq!(gpu.pipelines().0, 1, "made once for both");
+    });
+}
+
+/// A pass that is not one of the compositor's is described where it is used.
+#[test]
+fn a_pass_with_its_own_target_and_bindings_is_made_like_the_others() {
+    let Some(gpu) = gpu() else { return };
+    let _ = compositor(&gpu, settings()[0]);
+    let entry = wgpu::BindGroupLayoutEntry {
+        binding: 3,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::ReadOnly,
+            format: wgpu::TextureFormat::R32Float,
+            view_dimension: wgpu::TextureViewDimension::D2,
+        },
+        count: None,
+    };
+    let source = "@group(0) @binding(3) var t: texture_storage_2d<r32float, read>;
+        @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+            return vec4<f32>(f32(i % 2u) * 4.0 - 1.0, f32(i / 2u) * 4.0 - 1.0, 0.0, 1.0);
+        }
+        @fragment fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> { return textureLoad(t, vec2<i32>(p.xy)); }";
+    let own = crate::pipelines::Own {
+        label: "own",
+        source: source.into(),
+        format: wgpu::TextureFormat::Rg8Unorm,
+        entries: vec![entry],
+    };
+    let mut held = crate::pipelines::Held::new();
+    held.waits = false;
+    let mut ahead = Ahead::default();
+    ahead.add(Want::Own(Box::new(own.clone())));
+    gpu.prepare(ahead, true);
+    wait(&gpu);
+    assert!(held.get(&gpu, Want::Own(Box::new(own))).unwrap().is_some());
+}

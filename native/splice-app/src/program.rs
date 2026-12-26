@@ -56,10 +56,10 @@ pub trait ProgramRenderer {
     fn halvings(&self) -> u8 {
         0
     }
-    /// The picture asked for has been waiting for a while because the graphics processor's
-    /// programs for it are still being made.
-    fn preparing(&self) -> bool {
-        false
+    /// What to say while the picture asked for waits for the graphics processor's programs, once it
+    /// has for a while, or shows what was hidden meanwhile.
+    fn preparing(&self) -> Option<&'static str> {
+        None
     }
     /// What the pictures of a media file are like, from whoever has read it: what it takes to draw
     /// them is made ahead.

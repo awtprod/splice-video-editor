@@ -16,9 +16,10 @@
 //!   ahead, the playback path's pipelines), so the first play does not start cold.
 //!   [`ProgramRenderer::warmed`] says when that is done.
 //! * The thread never waits for the GPU driver's compiler either. A frame that lacks a pipeline is
-//!   not shown: the picture before it stays (while playing it counts as dropped, though not
-//!   against the playback resolution: [`Count::prepared`]), at rest it is drawn as soon as it can be, and after
-//!   [`A_WHILE`] the monitor says so ([`ProgramRenderer::preparing`]). When it has nothing to
+//!   not shown: the picture before it stays (while playing it counts as dropped as it passes, though
+//!   not against the playback resolution: [`Count::unmade`]), at rest it is drawn as soon as it can
+//!   be, and after [`A_WHILE`] the monitor says so ([`ProgramRenderer::preparing`]); at once if
+//!   something was hidden meanwhile that the picture before still shows. When it has nothing to
 //!   draw the thread goes through the project ([`splice_engine::Walk`]) and has made ahead what
 //!   its frames take.
 //! * Media files are found as the application finds them ([`crate::proxies::View`]).
@@ -63,10 +64,12 @@ pub fn resolver(base: SharedBase) -> splice_engine::MediaResolver {
 /// While playing, scopes are measured at most this often (measuring waits for the GPU).
 pub const SCOPES_EVERY: Duration = Duration::from_millis(100);
 
-/// A picture at rest that is not there after this is said to be on its way.
+/// A picture that is not there after this is said to be on its way.
 pub const A_WHILE: Duration = Duration::from_millis(500);
 /// What is said then.
 pub const PREPARING: &str = "preparing the picture…";
+/// What is said at once when the picture on screen still shows what was hidden just now.
+pub const NOT_HIDDEN: &str = "not hidden yet: preparing the picture…";
 
 /// A second picture drawn with the program frame.
 #[derive(Clone, Debug)]
@@ -158,6 +161,17 @@ impl Key {
     }
 }
 
+/// What comes from the render thread.
+enum Told {
+    Done(Box<Done>),
+    /// Playing: this timeline frame of a document's playback was not drawn, for want of a pipeline.
+    Unmade {
+        epoch: u64,
+        run: u64,
+        frame: i64,
+    },
+}
+
 /// A finished frame from the render thread.
 struct Done {
     key: Key,
@@ -166,8 +180,6 @@ struct Done {
     ms: f64,
     /// Playing: its sources were ahead, and drawing it took little of its time on screen.
     room: bool,
-    /// Playing: those before it lacked a pipeline.
-    unmade: bool,
     stats: Option<PlaybackStats>,
     scopes: Option<Arc<ScopeData>>,
     extra: Option<ExtraFrame>,
@@ -199,7 +211,7 @@ struct Shared {
     asks: Mutex<Asks>,
     wake: Condvar,
     warmed: AtomicBool,
-    /// Since when the frame asked for at rest lacks a pipeline.
+    /// Since when the frames asked for lack a pipeline.
     preparing: Mutex<Option<Instant>>,
     /// Whether the frame being drawn shows proxies (set by the render thread, for its resolver).
     proxies: AtomicBool,
@@ -233,7 +245,7 @@ pub struct EngineRenderer {
     ahead: bool,
     /// Whether a frame has been shown yet (the start-up time is logged once).
     first_shown: bool,
-    done_rx: Option<Receiver<Done>>,
+    done_rx: Option<Receiver<Told>>,
     recycle_tx: Option<Sender<wgpu::Texture>>,
     /// The frame on screen (its texture is handed back when a newer one is shown).
     shown: Option<Done>,
@@ -377,9 +389,19 @@ impl EngineRenderer {
     /// Takes in finished frames: the newest is shown, older ones go back to the pool.
     fn take(&mut self, ctx: &GpuContext, view: &mut MonitorView, extra_view: Option<&mut MonitorView>) {
         let Some(rx) = &self.done_rx else { return };
-        let mut newest: Option<Done> = None;
+        let mut newest: Option<Box<Done>> = None;
         let mut olds = Vec::new();
-        while let Ok(mut d) = rx.try_recv() {
+        // The last frame that was not drawn, before the newest one that was, and after it.
+        let (mut before, mut after) = (None, None);
+        while let Ok(told) = rx.try_recv() {
+            let mut d = match told {
+                Told::Done(d) => d,
+                Told::Unmade { epoch, run, frame } => {
+                    after = Some((run, frame)).filter(|_| (epoch, run) == (self.epoch, self.run));
+                    continue;
+                }
+            };
+            before = after.take().or(before);
             // A frame of an earlier document (asked before New or Open) is never shown.
             let current = d.key.epoch == self.epoch;
             if current && let Some(s) = d.scopes.take() {
@@ -397,14 +419,18 @@ impl EngineRenderer {
                 self.recycle(x.texture);
             }
         }
+        let now = Instant::now();
+        if let Some((run, frame)) = before.or(after.filter(|_| newest.is_none())) {
+            self.count.unmade(now, run, frame);
+        }
         let Some(mut done) = newest else { return };
         if let (Some(rate), Ok(r)) = (done.key.playing, &done.report)
             && done.key.run == self.run
         {
-            if done.unmade {
-                self.count.prepared(Instant::now());
-            }
-            self.count.picture(Instant::now(), self.run, rate, r.frame, r.repeated, done.room);
+            self.count.picture(now, self.run, rate, r.frame, r.repeated, done.room);
+        }
+        if let Some((run, frame)) = after {
+            self.count.unmade(now, run, frame);
         }
         if let Some(x) = done.extra.take() {
             match extra_view {
@@ -433,7 +459,7 @@ impl EngineRenderer {
         }
         self.notices = done.report.as_ref().map(|r| r.notices.clone()).unwrap_or_default();
         // The display pass that reads the old frame is submitted: its texture can be reused.
-        if let Some(old) = self.shown.replace(done) {
+        if let Some(old) = self.shown.replace(*done) {
             self.recycle(old.texture);
         }
     }
@@ -606,7 +632,7 @@ fn render_thread(
     gpu: Arc<splice_render::Gpu>,
     options: EngineOptions,
     shared: Arc<Shared>,
-    done: Sender<Done>,
+    done: Sender<Told>,
     recycle: Receiver<wgpu::Texture>,
     ahead: bool,
 ) {
@@ -616,8 +642,6 @@ fn render_thread(
     let mut proxies = false;
     // The frame asked for last, if it lacked a pipeline and is at rest.
     let mut again: Option<Key> = None;
-    // Pictures of the playback in progress were left out for want of one, and nothing drawn since.
-    let mut unmade = false;
     let mut session: Option<PlaybackSession> = None;
     let mut pool = Pool { sizes: Default::default() };
     let mut last_scopes: Option<Instant> = None;
@@ -766,17 +790,19 @@ fn render_thread(
         if late {
             pool.put(texture);
             extra.into_iter().for_each(|x| pool.put(x.texture));
-            match key.playing {
-                Some(_) => {
-                    shared.prepares(None);
-                    unmade = true;
+            shared.prepares(Some(started));
+            if key.playing.is_some() {
+                let frame = project.frame_rate.frame_floor(key.time);
+                if done.send(Told::Unmade { epoch: key.epoch, run: key.run, frame }).is_err() {
+                    return;
                 }
-                None => {
-                    shared.prepares(Some(started));
-                    again = Some(key);
-                    shared.repaint();
+                if ahead {
+                    look_ahead(&mut walk, &mut engine, &gpu, &key);
                 }
+            } else {
+                again = Some(key);
             }
+            shared.repaint();
             continue;
         }
         shared.prepares(None);
@@ -829,12 +855,11 @@ fn render_thread(
             report: result.map_err(|e| e.to_string()),
             ms,
             room,
-            unmade: std::mem::take(&mut unmade) && key.playing.is_some(),
             stats,
             scopes,
             extra,
         };
-        if done.send(frame).is_err() {
+        if done.send(Told::Done(Box::new(frame))).is_err() {
             return;
         }
         shared.repaint();
@@ -843,10 +868,7 @@ fn render_thread(
                 // (Other files.)
                 walk = Walk::default();
             }
-            walk.follow(&key.project, key.time, (size, key.halvings));
-            if let Some(rate) = key.playing {
-                walk.play(&mut engine, &gpu, &key.project, key.time, rate);
-            }
+            look_ahead(&mut walk, &mut engine, &gpu, &key);
         }
         if ok && !shared.warmed.load(Ordering::Acquire) {
             // Warm the playback path once, on a texture of its own (dropped after).
@@ -858,6 +880,13 @@ fn render_thread(
             shared.warmed.store(true, Ordering::Release);
             shared.repaint();
         }
+    }
+}
+
+fn look_ahead(walk: &mut Walk, engine: &mut Engine, gpu: &splice_render::Gpu, key: &Key) {
+    walk.follow(&key.project, key.time, (key.size, key.halvings));
+    if let Some(rate) = key.playing {
+        walk.play(engine, gpu, key.time, rate);
     }
 }
 
@@ -980,8 +1009,16 @@ impl ProgramRenderer for EngineRenderer {
         &self.notices
     }
 
-    fn preparing(&self) -> bool {
-        self.shared.preparing.lock().is_ok_and(|p| p.is_some_and(|since| since.elapsed() > A_WHILE))
+    fn preparing(&self) -> Option<&'static str> {
+        let since = (*self.shared.preparing.lock().ok()?)?;
+        if let (Some(d), Some(asked)) = (&self.shown, &self.asked)
+            && !ValidProject::ptr_eq(&d.key.project, &asked.project)
+            && let Ok(r) = &d.report
+            && r.placed.iter().any(|p| splice_engine::secondary::hides_more(&d.key.project, &asked.project, &p.clip))
+        {
+            return Some(NOT_HIDDEN);
+        }
+        (since.elapsed() > A_WHILE).then_some(PREPARING)
     }
 
     fn know(&mut self, path: &Path, shape: &Shape) {

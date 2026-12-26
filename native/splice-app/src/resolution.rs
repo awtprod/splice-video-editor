@@ -203,13 +203,18 @@ impl Count {
         }
     }
 
-    /// The pictures missing before the one that comes now waited for the graphics processor's
-    /// programs. They count as dropped, but a smaller picture would have waited as long: Automatic
-    /// begins its second anew.
-    pub fn prepared(&mut self, now: Instant) {
-        if self.second.is_some() {
-            self.second = Some((now + SETTLING, self.shown, self.dropped));
+    /// The picture due for timeline frame `frame` was not drawn, for want of the graphics
+    /// processor's programs. It counts as dropped as it passes, but a smaller one would have waited
+    /// as long: Automatic begins its second anew.
+    pub fn unmade(&mut self, now: Instant, run: u64, frame: i64) {
+        if run != self.run || self.last.is_none() {
+            (self.run, self.shown, self.dropped) = (run, 0, 1);
+            (self.room, self.smooth) = (0, 0);
+        } else {
+            self.dropped += self.last.map_or(0, |l| frame.abs_diff(l));
         }
+        self.last = Some(frame);
+        self.second = Some((now + SETTLING, self.shown, self.dropped));
     }
 
     /// What Automatic makes of a second in which `shown` pictures reached the screen and
@@ -401,7 +406,7 @@ mod tests {
             for f in (0..250).filter(|f| f % 25 < 13) {
                 let now = t + Duration::from_millis(f * 40);
                 if prepared && f % 25 == 0 {
-                    c.prepared(now);
+                    (f.saturating_sub(12)..f).for_each(|f| c.unmade(now, 1, f as i64));
                 }
                 c.picture(now, 1, 1.0, f as i64, false, true);
             }
