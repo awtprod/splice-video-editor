@@ -193,6 +193,83 @@ fn a_cut_in_the_file_is_the_end() {
     }
 }
 
+/// One frame on each side is the next one and the one before, and two are the next two: what another frame
+/// holds changes nothing.
+#[test]
+fn only_the_frames_beside_it_take_part() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("denoise-beside");
+    let (_, noisy) = film(Scene::Still, &HIGH, W, H, 9, 5);
+    let (_, other) = film(Scene::Still, &HIGH, W, H, 9, 77);
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let mut at = |changed: Option<usize>, each_side: u8| {
+        let mut f = noisy.clone();
+        changed.into_iter().for_each(|k| f[k] = other[k].clone());
+        let path = dir.join(format!("{changed:?}.mkv"));
+        if !path.exists() {
+            write(&path, &f);
+        }
+        exported(&mut e, &gpu, &single(&path, with(on(json!({"frames": each_side})), json!({"duration": 0.36}))), 4)
+    };
+    for each_side in [0u8, 1, 2] {
+        let as_it_is = at(None, each_side);
+        for k in (0usize..9).filter(|k| *k != 4) {
+            let takes_part = k.abs_diff(4) <= usize::from(each_side);
+            assert_eq!(at(Some(k), each_side) != as_it_is, takes_part, "{each_side} on each side, frame {k}");
+        }
+    }
+}
+
+/// A file whose colour tags change on the way, read by a matrix chosen by hand: the frames beyond the change
+/// are left out, whether they were shown before (and are on the GPU) or not.
+#[test]
+fn frames_of_other_colour_tags_are_left_out_whatever_was_shown() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("denoise-tags");
+    let (_, noisy) = film(Scene::Still, &HIGH, W, H, 12, 5);
+    let part = |name: &str, frames: &[Frame], matrix: &str| {
+        let path = dir.join(name);
+        let codec = ["-c:v", "libx264", "-qp", "4", "-bf", "0", "-x264-params", matrix];
+        record(&path, frames, 8, &codec);
+        std::fs::read(&path).unwrap()
+    };
+    let tags = |m: &str| format!("keyint=1:colormatrix={m}:colorprim=bt709:transfer=bt709");
+    let mut both = part("a.h264", &noisy[..6], &tags("bt709"));
+    both.extend(part("b.h264", &noisy[6..], &tags("smpte170m")));
+    std::fs::write(dir.join("both.h264"), both).unwrap();
+    let path = dir.join("tags.mkv");
+    let args = ["-r", "25", "-i", dir.join("both.h264").to_str().unwrap(), "-c", "copy", path.to_str().unwrap()]
+        .map(String::from);
+    tm::ffmpeg(&args.each_ref().map(|a| a.as_str()));
+    // The first six frames in a file of their own.
+    let first = dir.join("first.mkv");
+    tm::ffmpeg(&["-r", "25", "-i", dir.join("a.h264").to_str().unwrap(), "-c", "copy", first.to_str().unwrap()]);
+    let of = |path: &Path, sides: u8| {
+        let mut m = media(path);
+        (m["colorMatrix"], m["colorMatrixOverride"], m["duration"]) = (json!("bt709"), json!("bt709"), json!(0.48));
+        let c = clip(with(on(json!({"frames": sides})), json!({"duration": 0.48})));
+        project(&sequence(json!([m]), json!([c])))
+    };
+    let p = of(&path, 2);
+    let new = || Engine::new(&gpu, EngineOptions::default());
+    for f in [5, 6, 4, 7] {
+        let alone = exported(&mut new(), &gpu, &p, f);
+        let mut e = new();
+        for g in [7, 6, 5, 4, 8, 3] {
+            paused(&mut e, &gpu, &p, g);
+        }
+        assert!(paused(&mut e, &gpu, &p, f) == alone, "frame {f}");
+        if f < 6 {
+            assert!(
+                alone == exported(&mut new(), &gpu, &of(&first, 2), f),
+                "frame {f}: nothing from beyond the change"
+            );
+        }
+    }
+    // (And they do take part up to there.)
+    assert!(exported(&mut new(), &gpu, &p, 5) != exported(&mut new(), &gpu, &of(&path, 0), 5));
+}
+
 /// A clip that asks for nothing is drawn as one that says nothing, and costs nothing.
 #[test]
 fn without_it_nothing_changes_and_nothing_is_kept() {
@@ -356,6 +433,11 @@ fn what_is_taken_out_is_shown_on_the_monitor_alone() {
     let spread = off(&seen, &vec![[0.5; 4]; seen.len()]);
     assert!((0..3).all(|k| (mean(k) - 0.5).abs() < 0.02) && (4.0..30.0).contains(&spread), "{spread}");
     assert!(drawn(&mut e, &gpu, &p, 3, Strictness::Export) == usual, "an export has the picture");
+    // A key, a mask and a grade cut nothing out of it.
+    let holes = json!({"effects": {"key": {"color": "#4fa656", "similarity": 30, "smoothness": 6, "spill": 0},
+        "masks": [{"shape": "rectangle", "x": 50, "y": 50, "width": 20, "height": 20}]}});
+    let cut = single(&path, with(on(json!({})), holes));
+    assert!(paused(&mut e, &gpu, &cut, 3) == seen, "the same view, whatever the clip's looks are");
     e.set_noise_view(None);
     assert!(paused(&mut e, &gpu, &p, 3) == usual);
 }
@@ -413,7 +495,7 @@ fn the_noise_of_a_file_is_measured() {
     let path = dir.join("two.mkv");
     write(&path, &frames);
     let t = |s: f64| Time::from_secs_f64(s).unwrap();
-    let at = |from: f64, to: f64| denoise::measure(&path, (t(from), t(to)), &go).unwrap().unwrap().0;
+    let at = |from: f64, to: f64| denoise::measure(&path, (t(from), t(to)), &go).unwrap().unwrap();
     let [low, high] = [at(0.0, 0.4), at(0.52, 0.94)];
     assert!((0.3..1.4).contains(&low.luma) && (2.0..4.5).contains(&high.luma), "{low:?} {high:?}");
     assert_eq!(low.width, Some(W as f64));

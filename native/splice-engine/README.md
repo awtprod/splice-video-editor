@@ -403,14 +403,21 @@ and after: 0, 1 or 2, absent 1, and `noise`: what was measured) is planned and f
   attributes on the clips instead. The multicam viewer, the bins and the source monitor show the footage as it is.
 - **Over time** a frame's neighbours are the *file's*, whatever the clip's ends, speed or direction, so a paused
   frame, an export and a reversed clip get the same bits, whatever was shown before. They end at a cut in the
-  file (the brightness of 16 by 9 patches); one that cannot be decoded is left out. Older ones that are missing are decoded
+  file (the brightness of 16 by 9 patches) and where its colour tags change; one that cannot be decoded is left out. Older ones that are missing are decoded
   forwards first; going backwards, twelve at a time.
 - **Playing**: within the frame only, up to 1920×1200 as decoded (so UHD on a monitor at half resolution too), and not at
   all on larger pictures or without a graphics card. The paused picture is the exported one.
 - **The measurement** (`denoise::measure`) looks at sixteen frames of the part of the file the clip shows:
   small windows that hold nothing but noise say how strong it is, how coarse, and how it goes with the
   brightness. Camera RAW and compound clips are not measured; a usual camera's noise is taken. A picture smaller than the
-  measured one (a proxy, a reduced monitor) has less noise in its larger pixels, and less is taken out.
+  measured one (a proxy, a reduced monitor) has less noise in its larger pixels, and less is taken out. Where few places
+  hold nothing but noise it says so (`unsure`), and the panel with it: a crowd, foliage, a film that is clean already.
+- **A clip that is on without a `noise` waits to be measured**: the app measures one after the other, each part of a
+  file once for all the clips that show it (the pieces of a split, a paste on several), and until then the usual
+  camera's noise is taken, also by an export. What is found is told to every state of the undo history
+  (`Editor::clip_noise`), so it is no undo step of its own. Pasted attributes bring the noise only to clips of the
+  same media; the others, a replaced clip and one relinked before it was measured are measured themselves. A clip
+  measured before its file was relinked keeps its noise (most often the file has only moved): "Measure again".
 - **Memory**: working textures of one size at a time (HD 80 MB within the frame, 164 and 224 MB with one and two frames
   on each side; UHD 319, 655 and 896), the last 4 finished frames; all but the shaders let go after two
   frames without it. A clip without noise reduction does not come near any of this.

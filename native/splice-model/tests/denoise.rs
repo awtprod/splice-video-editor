@@ -2,11 +2,13 @@
 //! what edits do with it, and what an exchange report says of it.
 
 use serde_json::{Value, json};
-use splice_model::denoise::{self, Denoise};
+use splice_model::denoise::{self, Denoise, Noise};
 use splice_model::edit::Ids;
 use splice_model::edit::attributes::{Attributes, paste_attributes};
 use splice_model::edit::clipboard::copy_clips;
 use splice_model::edit::ops::{Ctx, split_clip_at};
+use splice_model::edit::replace::replace_clip;
+use splice_model::edit::session::Editor;
 use splice_model::migrate::{export_reference, open_any, open_native, save_native};
 use splice_model::{Time, ValidProject};
 
@@ -29,7 +31,7 @@ fn open(denoise: Value) -> Result<ValidProject, String> {
 fn all() -> Value {
     json!({"enabled": true, "luma": 80.0, "color": 150.0, "frames": 2.0, "later": 1,
         "noise": {"luma": 1.5, "lumaGrain": 45.0, "color": 1.1, "colorGrain": 40.0,
-            "levels": [1.3, 1.1, 0.9, 0.85, 0.8], "width": 1920.0, "more": "x"}})
+            "levels": [1.3, 1.1, 0.9, 0.85, 0.8], "width": 1920.0, "unsure": true, "more": "x"}})
 }
 
 #[test]
@@ -80,6 +82,7 @@ fn damaged_values_are_refused_with_the_reason() {
         (noise("levels", json!([1, 1, 1, 1, 0])), "use 5 numbers from 0.05 to 20"),
         (noise("levels", json!([1, 1, 1, 1, "1"])), "use 5 numbers from 0.05 to 20"),
         (noise("width", json!(0)), "width"),
+        (noise("unsure", json!("no")), "unsure must be true or false"),
     ] {
         let e = open(bad.clone()).expect_err(&bad.to_string());
         assert!(e.contains(says), "{bad}: {e}");
@@ -120,4 +123,84 @@ fn a_report_names_it_when_it_is_on() {
     assert_eq!(says(json!({"luma": 0, "color": 0})), None);
     assert_eq!(says(json!(null)), None);
     assert_eq!(denoise::not_carried(&json!({})), None);
+}
+
+fn noise(luma: f64) -> Noise {
+    Noise { luma, luma_grain: 45.0, color: 1.0, color_grain: 40.0, levels: [1.0; 5], ..Default::default() }
+}
+
+/// Clips of two files, each with this `denoise`: `a` and `b` of one, `c` and `d` of the other; `n` holds `a` again.
+fn two_files([a, b, c, d]: [Value; 4]) -> ValidProject {
+    let clip = |id: &str, media: &str, start: u32, denoise: &Value| {
+        let mut c = json!({"id": id, "mediaId": media, "type": "video", "track": 1, "start": start, "duration": 4, "in": start});
+        if !denoise.is_null() {
+            c["denoise"] = denoise.clone();
+        }
+        c
+    };
+    let file = |id: &str| json!({"id": id, "name": id, "src": format!("/{id}.mov"), "type": "video", "duration": 30});
+    let nested = json!({"name": "in", "width": 1280, "height": 720, "fps": 25, "media": [file("m")], "clips": [clip("a", "m", 0, &a)]});
+    let nest = json!({"id": "n", "name": "n", "src": "", "type": "video", "duration": 4, "nestedProject": nested});
+    let project = json!({"name": "t", "width": 1280, "height": 720, "fps": 25, "media": [file("m"), file("k"), nest],
+        "clips": [clip("a", "m", 0, &a), clip("b", "m", 4, &b), clip("c", "k", 8, &c), clip("d", "k", 12, &d)]});
+    ValidProject::check(open_any(&project.to_string()).unwrap().project).unwrap()
+}
+
+/// Settings are pasted; what was measured goes along to clips of the same file only.
+#[test]
+fn a_measured_noise_stays_with_its_file() {
+    let own = json!({"luma": 50.0, "noise": serde_json::to_value(noise(4.0)).unwrap()});
+    let theirs = json!({"noise": serde_json::to_value(noise(0.5)).unwrap()});
+    let p = two_files([own, json!(null), json!(null), theirs]);
+    let set = copy_clips(&p, &["a".into()], false).unwrap();
+    let what = Attributes { effects: true, ..Default::default() };
+    let now = paste_attributes(&p, &set, &["b".into(), "c".into(), "d".into()], what, CTX).unwrap().unwrap();
+    let of = |id: &str| now.clip(id).unwrap().denoise.clone().unwrap();
+    let told = |id: &str| of(id).noise.map(|n| n.luma);
+    assert_eq!(["b", "c", "d"].map(|id| of(id).luma), [Some(50.0); 3]);
+    assert_eq!(["b", "c", "d"].map(told), [Some(4.0), None, Some(0.5)]);
+    assert!(of("c").unmeasured() && !of("d").unmeasured());
+    // Another file in the clip's place.
+    let now = replace_clip(&p, "a", &"k".into(), CTX, &mut false).unwrap().unwrap();
+    let d = now.clip("a").unwrap().denoise.clone().unwrap();
+    assert!(d.luma == Some(50.0) && d.unmeasured());
+}
+
+/// What was measured joins the step that switched it on: in every state, undone ones and nested sequences too,
+/// and nowhere else.
+#[test]
+fn a_measurement_is_told_to_every_state() {
+    let off = json!({"enabled": false});
+    let known = json!({"noise": serde_json::to_value(noise(0.5)).unwrap()});
+    let mut e = Editor::new(two_files([json!({}), off, json!({}), known]));
+    let rename = |e: &mut Editor, name: &str| {
+        let edit = |p: &ValidProject| {
+            let mut n = p.to_project();
+            n.name = name.into();
+            ValidProject::check(n).unwrap()
+        };
+        e.apply(|p, _, _| Ok(Some(edit(p)))).unwrap();
+    };
+    rename(&mut e, "second");
+    rename(&mut e, "third");
+    e.undo();
+    let of = |p: &splice_model::schema::Project, c: &splice_model::schema::Clip| {
+        p.media_of(c).is_some_and(|m| m.src == "/m.mov")
+    };
+    assert!(e.clip_noise(&of, &noise(4.0)));
+    let depths = (e.undo_depth(), e.redo_depth());
+    e.undo();
+    for state in ["t", "second", "third"] {
+        let p = e.project().clone();
+        assert_eq!(p.name, state);
+        let told = |p: &splice_model::schema::Project, id: &str| {
+            p.clip(id).unwrap().denoise.as_ref().unwrap().noise.as_ref().map(|n| n.luma)
+        };
+        assert_eq!(["a", "b", "c", "d"].map(|id| told(&p, id)), [Some(4.0), None, None, Some(0.5)], "{state}");
+        let nested = p.media_by_id("n").unwrap().nested_project.clone().unwrap();
+        assert_eq!(told(&nested, "a"), Some(4.0), "{state}, nested");
+        e.redo();
+    }
+    assert_eq!(depths, (1, 1), "it is no step");
+    assert!(!e.clip_noise(&of, &noise(4.0)), "nothing is left to tell");
 }

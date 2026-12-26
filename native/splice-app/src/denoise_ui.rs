@@ -1,9 +1,13 @@
 //! A clip's noise reduction in the effect controls ([`splice_engine::denoise`]).
 //!
 //! Switched on, it works with a usual camera's noise at once, and the clip's own is measured beside
-//! the interface (a second or so: a thread with its own decoder). What was found takes the usual
-//! one's place in the same undo step, or in one of its own if something else was edited meanwhile.
+//! the interface (a second or so: a thread with its own decoder). That a clip is still to be measured is
+//! in the project: it is on and has no number ([`Denoise::unmeasured`]). So it does not matter how it
+//! came to that: switched on, pasted on, cut from one, its file replaced, or saved before it was
+//! through. What was found joins the step that did it, in every state of the undo history.
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -11,7 +15,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use egui::{RichText, Ui};
 use splice_engine::EngineError;
 use splice_model::denoise::{Denoise, Noise};
-use splice_model::schema::Clip;
+use splice_model::schema::{Clip, ClipKind, Media, Project};
 use splice_model::{ClipId, Time, ValidProject};
 
 use crate::app::SpliceApp;
@@ -19,16 +23,42 @@ use crate::commands::Command;
 use crate::effects::{ClipFx, Part, clip_source_range, labelled};
 use crate::theme;
 
-/// What a measurement found: the noise and whether that is sure; `None`: nothing to measure.
-type Found = Result<Option<(Noise, bool)>, EngineError>;
+/// A part of a file, in seconds: what a clip shows of it.
+#[derive(Clone, Debug, PartialEq)]
+struct Shot {
+    file: PathBuf,
+    from: f64,
+    to: f64,
+}
 
-/// A clip's noise being measured.
-struct Job {
+impl Shot {
+    /// Whether `other` is all of this, or a piece of it.
+    fn holds(&self, other: &Shot) -> bool {
+        self.file == other.file && self.holds_time((other.from, other.to))
+    }
+
+    /// (Cutting a clip puts its ends on frames of the sequence.)
+    fn holds_time(&self, (from, to): (f64, f64)) -> bool {
+        from > self.from - 0.1 && to < self.to + 0.1
+    }
+}
+
+/// A clip whose noise is still to be measured.
+struct Open {
     clip: ClipId,
+    /// It is in the open sequence (not in one around it or nested in it).
+    here: bool,
+    shot: Shot,
+}
+
+/// What a measurement found; `None`: nothing to measure.
+type Found = Result<Option<Noise>, EngineError>;
+
+/// The part of a file being measured.
+struct Job {
+    shot: Shot,
     cancel: Arc<AtomicBool>,
     found: Receiver<Found>,
-    /// The project as switching it on left it (`None`: it was asked for by itself).
-    switched: Option<ValidProject>,
 }
 
 impl Drop for Job {
@@ -42,117 +72,247 @@ impl Drop for Job {
 pub struct DenoisePanel {
     /// What is taken out of the selected clip is shown on the monitor.
     pub removed: bool,
+    /// The clips still to be measured in the sequences `seen`, as they are in time.
+    open: Vec<Open>,
+    seen: Vec<ValidProject>,
+    /// What was asked for by name, the first first: it goes first, and has an answer of its own.
+    asked: Vec<Shot>,
+    /// What could not be measured: not tried again until it is asked for.
+    failed: Vec<Shot>,
+    /// (One at a time: one decoder.)
     job: Option<Job>,
 }
 
-impl SpliceApp {
-    /// Why clip `c`'s own noise cannot be measured (`None`: it can).
-    fn no_measure(&self, c: &Clip) -> Option<&'static str> {
-        let m = self.doc.project().media_of(c)?;
-        if m.raw == Some(true) {
-            return Some("Camera RAW is not measured: a usual camera's noise is taken, within each frame.");
+impl DenoisePanel {
+    /// Another project is open.
+    pub(crate) fn forget(&mut self) {
+        *self = DenoisePanel { job: self.job.take(), ..Default::default() };
+        self.stop();
+    }
+
+    /// The file `path` is another one than it was.
+    pub(crate) fn file_changed(&mut self, path: &Path) {
+        self.failed.retain(|s| s.file != path);
+        self.seen.clear();
+        if self.job.as_ref().is_some_and(|j| j.shot.file == path) {
+            self.stop();
         }
-        let nest = m.nested_project.is_some() || m.multicam.is_some();
-        nest.then_some("A compound clip is not measured: a usual camera's noise is taken, within each frame. Better: the clips in it.")
     }
 
-    /// Whether clip `id`'s noise is being measured.
-    pub fn measuring_noise(&self, id: &ClipId) -> bool {
-        self.effects.denoise.job.as_ref().is_some_and(|j| j.clip == *id)
+    /// (The job stays until its thread is through: the next one waits for it.)
+    fn stop(&self) {
+        self.job.iter().for_each(|j| j.cancel.store(true, Ordering::Relaxed));
     }
 
+    fn ask(&mut self, shot: Shot) {
+        self.failed.retain(|s| *s != shot);
+        self.asked.retain(|s| *s != shot);
+        self.asked.push(shot);
+        self.seen.clear();
+    }
+}
+
+/// Why the noise of what plays `m` cannot be measured (`None`: it can).
+fn unmeasurable(m: &Media) -> Option<&'static str> {
+    if m.raw == Some(true) {
+        return Some("Camera RAW is not measured: a usual camera's noise is taken, within each frame.");
+    }
+    let nest = m.nested_project.is_some() || m.multicam.is_some();
+    nest.then_some(
+        "A compound clip is not measured: a usual camera's noise is taken, within each frame. Better: the clips in it.",
+    )
+}
+
+fn unmeasured(c: &Clip) -> bool {
+    c.kind == ClipKind::Video && c.denoise.as_ref().is_some_and(Denoise::unmeasured)
+}
+
+/// Whether anything in `p` is still to be measured.
+fn any_unmeasured(p: &Project) -> bool {
+    let nested = |m: &Arc<Media>| m.nested_project.as_deref().is_some_and(any_unmeasured);
+    p.clips.iter().any(|c| unmeasured(c)) || p.media.iter().any(nested)
+}
+
+impl SpliceApp {
     /// The clip whose noise the monitor shows.
     pub(crate) fn noise_shown(&self) -> Option<ClipId> {
         let on = |c: &Arc<Clip>| c.denoise.as_ref().is_some_and(Denoise::is_on) && !self.is_adjustment(c);
         self.effects_clip().filter(|_| self.effects.denoise.removed).filter(on).map(|c| c.id.clone())
     }
 
-    /// Switches clip `id`'s noise reduction on or off.
-    pub(crate) fn switch_denoise(&mut self, id: &ClipId, on: bool) -> Result<(), String> {
-        let c = self.doc.project().clip(id).cloned().ok_or("That clip is gone.")?;
-        let mut fx = ClipFx::of(&c);
-        let d = fx.denoise.get_or_insert_with(Default::default);
-        d.enabled = (!on).then_some(false);
-        let measured = d.noise.is_some();
-        self.effects.denoise.job = None;
-        self.edit(|p, ctx, _| crate::grade::edit_clip(p, id, ctx, |clip| fx.apply(clip)))?;
-        // (Offline, or something that is not measured: the usual noise stays.)
-        if on && !measured && self.no_measure(&c).is_none() && self.start_measuring(&c).is_ok() {
-            let now = self.doc.project().clone();
-            self.effects.denoise.job.iter_mut().for_each(|j| j.switched = Some(now.clone()));
+    /// The part of its file that clip `c` of `p` shows (`None`: it is not measured, or offline).
+    fn shot(&self, p: &Project, c: &Clip, files: &mut HashMap<*const Media, Option<PathBuf>>) -> Option<Shot> {
+        let m = p.media_of(c).filter(|m| m.adjustment != Some(true) && unmeasurable(m).is_none())?;
+        let file = files
+            .entry(Arc::as_ptr(m))
+            .or_insert_with(|| self.resolve_media(m)?.original().map(Path::to_path_buf))
+            .clone()?;
+        let (a, b) = clip_source_range(c);
+        Some(Shot { file, from: a.min(b).max(0.0), to: a.max(b).max(0.0) })
+    }
+
+    /// The clips still to be measured, in the open sequence, those around it and those nested in them.
+    fn clips_to_measure(&self) -> Vec<Open> {
+        let mut files = HashMap::new();
+        let mut out = Vec::new();
+        let around = self.doc.nests.iter().map(|n| (&**n.parent.project(), Some(&n.media)));
+        // (What an open one was before it was opened is not asked.)
+        let mut left: Vec<(&Project, Option<_>, bool)> = vec![(&**self.doc.project(), None, true)];
+        left.extend(around.map(|(p, opened)| (p, opened, false)));
+        while let Some((p, opened, here)) = left.pop() {
+            for c in p.clips.iter().filter(|c| unmeasured(c)) {
+                let shot = self.shot(p, c, &mut files);
+                out.extend(shot.map(|shot| Open { clip: c.id.clone(), here, shot }));
+            }
+            let nested = p.media.iter().filter(|m| opened != Some(&m.id));
+            let nested = nested.filter_map(|m| m.nested_project.as_deref()).filter(|n| any_unmeasured(n));
+            left.extend(nested.map(|n| (n, None, false)));
         }
+        out
+    }
+
+    /// Whether the clips in [`DenoisePanel::open`] are of the project as it is.
+    fn noise_known(&self) -> bool {
+        let seen = &self.effects.denoise.seen;
+        let now = self.doc.nests.iter().map(|n| n.parent.project()).chain([self.doc.project()]);
+        seen.len() == self.doc.nests.len() + 1 && seen.iter().zip(now).all(|(a, b)| ValidProject::ptr_eq(a, b))
+    }
+
+    /// Whether clip `id`'s noise is being measured, or waits for it.
+    pub fn measuring_noise(&self, id: &ClipId) -> bool {
+        let of = |open: &[Open]| {
+            open.iter().any(|o| o.here && o.clip == *id && !self.effects.denoise.failed.contains(&o.shot))
+        };
+        if self.noise_known() { of(&self.effects.denoise.open) } else { of(&self.clips_to_measure()) }
+    }
+
+    /// Switches clip `id`'s noise reduction on or off. (A clip that is on and has no number is
+    /// measured: [`SpliceApp::denoise_housekeeping`].)
+    pub(crate) fn switch_denoise(&mut self, id: &ClipId, on: bool) -> Result<(), String> {
+        self.edit(|p, ctx, _| {
+            crate::grade::edit_clip(p, id, ctx, |c| {
+                c.denoise.get_or_insert_with(Default::default).enabled = (!on).then_some(false);
+            })
+        })?;
+        self.ask_for_noise(id);
         Ok(())
     }
 
-    /// Measures clip `id`'s noise.
+    /// Clip `id` is asked for by name, if it is to be measured.
+    fn ask_for_noise(&mut self, id: &ClipId) {
+        let p = self.doc.project();
+        let shot = p.clip(id).filter(|c| unmeasured(c)).and_then(|c| self.shot(p, c, &mut HashMap::new()));
+        shot.into_iter().for_each(|s| self.effects.denoise.ask(s));
+    }
+
+    /// Measures clip `id`'s noise (again).
     pub(crate) fn measure_noise(&mut self, id: &ClipId) -> Result<(), String> {
-        let c = self.doc.project().clip(id).cloned().ok_or("That clip is gone.")?;
-        if let Some(why) = self.no_measure(&c) {
+        let p = self.doc.project();
+        let c = p.clip(id).cloned().ok_or("That clip is gone.")?;
+        if let Some(why) = p.media_of(&c).and_then(|m| unmeasurable(m)) {
             return Err(why.into());
         }
-        self.start_measuring(&c)
-    }
-
-    fn start_measuring(&mut self, c: &Clip) -> Result<(), String> {
-        let path = self.clip_path(c).ok_or("This clip's media is offline.")?;
-        let (a, b) = clip_source_range(c);
-        let time = |s: f64| Time::from_secs_f64(s.max(0.0)).unwrap_or(Time::ZERO);
-        let range = (time(a.min(b)), time(a.max(b)));
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (tx, found) = channel();
-        let (stop, ctx) = (cancel.clone(), self.effects.repaint_ctx.clone());
-        let work = move || {
-            let _ = tx.send(splice_engine::denoise::measure(&path, range, &stop));
-            ctx.iter().for_each(egui::Context::request_repaint);
-        };
-        std::thread::Builder::new().name("splice-noise".into()).spawn(work).map_err(|e| e.to_string())?;
-        self.effects.denoise.job = Some(Job { clip: c.id.clone(), cancel, found, switched: None });
+        if self.shot(p, &c, &mut HashMap::new()).is_none() {
+            return Err("This clip's media is offline.".into());
+        }
+        if c.denoise.as_ref().is_some_and(|d| d.noise.is_some()) {
+            let forget = |c: &mut Clip| c.denoise.iter_mut().for_each(|d| d.noise = None);
+            self.edit(|p, ctx, _| crate::grade::edit_clip(p, id, ctx, forget))?;
+        }
+        self.ask_for_noise(id);
         Ok(())
     }
 
-    /// Each frame: puts what a measurement found on its clip.
-    pub fn denoise_housekeeping(&mut self) {
-        let Some(job) = &self.effects.denoise.job else { return };
-        let found = match job.found.try_recv() {
-            Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err(EngineError::Cancelled),
-            Ok(f) => f,
-        };
-        let Some(job) = self.effects.denoise.job.take() else { return };
-        let noise = match found {
-            Ok(Some((noise, sure))) => {
-                if noise.luma < 0.15 && noise.color < 0.15 {
-                    self.notify("This clip has hardly any noise.");
-                } else if !sure {
-                    self.notify("The clip's noise is hard to tell from its detail. Check the strengths by eye.");
-                }
-                noise
+    /// Each frame: measures the clips that are switched on and have no number yet, one part of a file
+    /// after the other, and gives what was found to every clip it is for.
+    pub(crate) fn denoise_housekeeping(&mut self, ctx: &egui::Context) {
+        self.look_for_noise();
+        if let Some(job) = &self.effects.denoise.job {
+            // (Switched off, removed, undone, or another file.)
+            if !self.effects.denoise.open.iter().any(|o| job.shot.holds(&o.shot)) {
+                self.effects.denoise.stop();
             }
-            Ok(None) => return self.notify("The clip's noise could not be measured. A usual camera's is taken."),
-            Err(EngineError::Cancelled) => return,
-            Err(e) => return self.notify_failure(format!("The clip's noise could not be measured: {e}")),
-        };
-        // (Undone, removed or gone meanwhile.)
-        if self.doc.project().clip(&job.clip).is_none_or(|c| c.denoise.is_none()) {
+            let found = match job.found.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => Err(EngineError::Cancelled),
+                Ok(f) => f,
+            };
+            if let Some(job) = self.effects.denoise.job.take() {
+                self.noise_found(&job.shot, found);
+                self.look_for_noise();
+            }
+        }
+        let d = &self.effects.denoise;
+        let next = |s: &&Shot| !d.failed.contains(s) && d.open.iter().any(|o| o.shot == **s);
+        let shot = d.asked.iter().find(next).or_else(|| d.open.iter().map(|o| &o.shot).find(next)).cloned();
+        shot.into_iter().for_each(|s| self.start_measuring(s, ctx));
+    }
+
+    /// Looks for clips to measure when the project has changed.
+    fn look_for_noise(&mut self) {
+        if self.noise_known() {
             return;
         }
-        let before = self.doc.project().clone();
-        let last = job.switched.as_ref().is_some_and(|p| ValidProject::ptr_eq(p, &before));
-        if last {
-            self.doc.editor.undo();
-        }
-        let set = |c: &mut Clip| {
-            let d = c.denoise.get_or_insert_with(Default::default);
-            d.noise = Some(noise.clone());
-            if last {
-                d.enabled = None;
-            }
+        let open = self.clips_to_measure();
+        let levels = self.doc.nests.iter().map(|n| n.parent.project()).chain([self.doc.project()]);
+        self.effects.denoise.seen = levels.cloned().collect();
+        self.effects.denoise.asked.retain(|s| open.iter().any(|o| o.shot == *s));
+        self.effects.denoise.open = open;
+    }
+
+    fn start_measuring(&mut self, shot: Shot, ctx: &egui::Context) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, found) = channel();
+        let (stop, ctx, of) = (cancel.clone(), ctx.clone(), shot.clone());
+        let work = move || {
+            let time = |s: f64| Time::from_secs_f64(s).unwrap_or(Time::ZERO);
+            let _ = tx.send(splice_engine::denoise::measure(&of.file, (time(of.from), time(of.to)), &stop));
+            ctx.request_repaint();
         };
-        if let Err(e) = self.edit(|p, ctx, _| crate::grade::edit_clip(p, &job.clip, ctx, set)) {
-            if last {
-                self.doc.editor.redo();
-            }
-            self.notify_error(e);
+        match std::thread::Builder::new().name("splice-noise".into()).spawn(work) {
+            Ok(_) => self.effects.denoise.job = Some(Job { shot, cancel, found }),
+            Err(e) => self.noise_found(&shot, Err(EngineError::Plan(e.to_string()))),
+        }
+    }
+
+    /// What was measured of `shot` goes to every clip it was for, the pieces of one that was cut
+    /// meanwhile included, in the step that switched it on.
+    fn noise_found(&mut self, shot: &Shot, found: Found) {
+        let name = shot.file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let failed = match &found {
+            Ok(Some(_)) => None,
+            Err(EngineError::Cancelled) => return,
+            Ok(None) => Some(String::new()),
+            Err(e) => Some(format!(": {e}")),
+        };
+        if let Some(why) = failed {
+            self.effects.denoise.failed.push(shot.clone());
+            self.notify_failure(format!("The noise of {name} could not be measured. A usual camera's is taken{why}."));
+        }
+        let Ok(Some(noise)) = found else { return };
+        let base = self.doc.base_dir().map(Path::to_path_buf);
+        let others: Vec<Shot> = self.effects.denoise.asked.iter().filter(|s| *s != shot).cloned().collect();
+        let of = |p: &Project, c: &Clip| {
+            let (a, b) = clip_source_range(c);
+            let range = (a.min(b).max(0.0), a.max(b).max(0.0));
+            unmeasured(c)
+                && shot.holds_time(range)
+                && !others.iter().any(|s| s.file == shot.file && (s.from, s.to) == range)
+                && p.media_of(c).is_some_and(|m| {
+                    unmeasurable(m).is_none() && crate::input_colour::names(m, &shot.file, base.as_deref())
+                })
+        };
+        let mut told = self.doc.editor.clip_noise(&of, &noise);
+        for nest in &mut self.doc.nests {
+            told |= nest.parent.clip_noise(&of, &noise);
+        }
+        if !told {
+            return;
+        }
+        if noise.luma < 0.15 && noise.color < 0.15 {
+            self.notify(format!("{name} has hardly any noise."));
+        } else if noise.unsure == Some(true) {
+            self.notify(format!("The noise of {name} is hard to tell from its detail. Check the strengths by eye."));
         }
     }
 
@@ -170,18 +330,17 @@ impl SpliceApp {
                     self.pending.push(Command::SwitchDenoise(clip.id.clone(), now));
                 }
                 let Some(d) = &d else { return };
-                let can = self.no_measure(clip);
+                let can = self.doc.project().media_of(clip).and_then(|m| unmeasurable(m));
                 let tip = can.unwrap_or("Look at the clip again: after it was trimmed, or its file was replaced");
                 let again = egui::Button::new("Measure again");
-                if ui.add_enabled(can.is_none() && !measuring, again).on_hover_text(tip).clicked() {
+                if ui.add_enabled(on && can.is_none() && !measuring, again).on_hover_text(tip).clicked() {
                     self.pending.push(Command::MeasureNoise(clip.id.clone()));
                 }
                 if ui.button("Reset noise reduction").clicked() {
-                    self.effects.denoise.job = None;
                     self.fx_change(&clip.id, ClipFx { denoise: None, ..fx.clone() }, true);
                 }
                 say = match (&d.noise, measuring, can) {
-                    (_, true, _) => "Measuring the clip's noise…".into(),
+                    (_, true, _) => "Measuring the clip's noise… Until then a usual camera's is taken.".into(),
                     (Some(n), ..) => {
                         format!("Measured: {:.1} % in the brightness, {:.1} % in the colours.", n.luma, n.color)
                     }
@@ -195,10 +354,16 @@ impl SpliceApp {
             if !say.is_empty() {
                 muted(ui, &say);
             }
+            let own = d.unwrap_or_default();
+            // (Fine detail that a camera's codec has smeared looks like faint noise.)
+            if own.noise.as_ref().is_some_and(|n| n.unsure == Some(true)) {
+                let text = "Hard to tell from the picture's own detail: it may do more harm than good here. Compare \
+                            by eye, and turn the strengths down.";
+                ui.add(egui::Label::new(RichText::new(text).color(theme::WARN)).wrap());
+            }
             if !on {
                 return;
             }
-            let own = d.unwrap_or_default();
             let change = |s: &mut Self, done: bool, f: &dyn Fn(&mut Denoise)| {
                 let mut fx = fx.clone();
                 f(fx.denoise.get_or_insert_with(Default::default));
@@ -223,7 +388,7 @@ impl SpliceApp {
             }
             // (What has no frames before and after has no choice of them.)
             let still = self.doc.project().media_of(clip).is_none_or(|m| splice_engine::plan::is_still(m));
-            if !still && self.no_measure(clip).is_none() {
+            if !still && self.doc.project().media_of(clip).and_then(|m| unmeasurable(m)).is_none() {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Over time").on_hover_text(
                         "Also averages the frames before and after, where nothing else changed: far cleaner in what \

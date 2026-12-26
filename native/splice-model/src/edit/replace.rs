@@ -86,6 +86,10 @@ pub fn replace_clip(p: &ValidProject, id: &str, media: &MediaId, ctx: Ctx, silen
         if let Some(fx) = &mut c.effects {
             fx.stabilize = None;
         }
+        // (Another picture has another noise.)
+        if let Some(d) = &mut c.denoise {
+            d.noise = None;
+        }
     }
     commit(p, next, if *silent { ctx.without_links() } else { ctx })
 }

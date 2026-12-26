@@ -12,9 +12,12 @@ use egui::accesskit::Role;
 use egui::{Key, Modifiers};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
+use serde_json::{Value, json};
 use splice_app::app::{Focus, SpliceApp, Tab};
 use splice_app::clipboard::ClipEdit;
 use splice_app::commands::{Command, SelectMode};
+use splice_app::document::Document;
+use splice_app::effects::ClipFx;
 use splice_app::export::{ExportSettings, Mixdown, Span};
 use splice_app::keymap::Action;
 use splice_app::program::Drawn;
@@ -23,7 +26,7 @@ use splice_model::denoise::Denoise;
 use splice_model::edit::attributes::Attributes;
 use splice_model::edit::ops::PlaceMode;
 use splice_model::schema::ClipKind;
-use splice_model::{ClipId, FrameRate, Time};
+use splice_model::{ClipId, FrameRate, Time, ValidProject};
 use splice_testmedia as tm;
 
 type App<'a> = Harness<'a, SpliceApp>;
@@ -38,11 +41,11 @@ fn rate() -> FrameRate {
 }
 
 /// Soft shades with noise, new on every frame.
-fn noisy(dir: &Path) -> PathBuf {
-    let path = dir.join("night.mov");
+fn noisy(dir: &Path, name: &str, strength: u32) -> PathBuf {
+    let path = dir.join(name);
     let shades =
         "nullsrc=s=640x360:r=24:d=2,format=yuv444p,geq=lum='90+50*sin(X/90)*cos(Y/70)':cb='118+10*sin(Y/80)':cr=136";
-    let picture = format!("{shades},noise=alls=16:allf=t,format=yuv420p");
+    let picture = format!("{shades},noise=alls={strength}:allf=t,format=yuv420p");
     let mut args = vec!["-f", "lavfi", "-i", &picture, "-c:v", "libx264", "-qp", "8", "-pix_fmt", "yuv420p"];
     args.extend(["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]);
     args.push(path.to_str().unwrap());
@@ -53,7 +56,7 @@ fn noisy(dir: &Path) -> PathBuf {
 /// The film once on V1, selected, with the effect controls' group open.
 fn opened<'a>(name: &str) -> Option<(App<'a>, ClipId, PathBuf)> {
     let dir = common::scratch(name);
-    let media = noisy(&dir);
+    let media = noisy(&dir, "night.mov", 16);
     let (mut app, rs) = gpu_app(&dir)?;
     app.run(Command::NewProject { name: "Night".into(), width: 640, height: 360, rate: rate() }).unwrap();
     app.run(Command::Import(vec![media.clone()])).unwrap();
@@ -240,26 +243,33 @@ fn it_is_switched_on_measured_set_and_exported() {
 fn a_measurement_never_undoes_or_revives_anything() {
     let _serial = serial();
     let Some((mut h, clip, _)) = opened("denoise-meanwhile") else { return };
-    // Another edit first: what is found is a step of its own, after it.
+    // Another edit first: what is found joins the step that switched it on, and the edit stays.
     let steps = depth(&h);
     let app = h.state_mut();
     app.run(Command::SwitchDenoise(clip.clone(), true)).unwrap();
     assert!(app.measuring_noise(&clip) && app.doc.project().clip(&clip).unwrap().denoise == Some(Denoise::default()));
     app.run(Command::Action(Action::AddMarker)).unwrap();
-    let marked = app.doc.project().clone();
+    let markers = app.doc.project().markers.iter().flatten().count();
     measured(&mut h, &clip);
-    assert!(denoise(&h, &clip).unwrap().noise.is_some());
-    let now = depth(&h);
-    assert_eq!(now, steps + 3);
+    let own = denoise(&h, &clip).unwrap().noise.expect("measured");
+    assert_eq!((depth(&h), h.state().doc.project().markers.iter().flatten().count()), (steps + 2, markers));
     undo(&mut h);
-    assert_eq!(*h.state().doc.project(), marked, "the other edit is still there");
-    // Undone meanwhile: it stays undone.
-    let app = h.state_mut();
-    (0..2).for_each(|_| app.run(Command::Action(Action::Undo)).unwrap());
-    app.run(Command::SwitchDenoise(clip.clone(), true)).unwrap();
-    app.run(Command::Action(Action::Undo)).unwrap();
-    measured(&mut h, &clip);
+    assert!(
+        h.state().doc.project().markers.iter().flatten().count() < markers
+            && denoise(&h, &clip).unwrap().noise == Some(own.clone())
+    );
+    undo(&mut h);
     assert!(denoise(&h, &clip).is_none());
+    // Undone meanwhile: it stays undone, and is measured when it is done again.
+    let app = h.state_mut();
+    app.run(Command::SwitchDenoise(clip.clone(), true)).unwrap();
+    h.step();
+    undo(&mut h);
+    assert!(!h.state().measuring_noise(&clip) && denoise(&h, &clip).is_none());
+    h.state_mut().run(Command::Action(Action::Redo)).unwrap();
+    measured(&mut h, &clip);
+    assert!(denoise(&h, &clip).unwrap().noise == Some(own) && depth(&h) == steps + 1);
+    undo(&mut h);
     // Switched off meanwhile: nothing is measured on.
     let app = h.state_mut();
     app.run(Command::SwitchDenoise(clip.clone(), true)).unwrap();
@@ -268,6 +278,179 @@ fn a_measurement_never_undoes_or_revives_anything() {
     settle(&mut h);
     let d = denoise(&h, &clip).unwrap();
     assert!(!d.is_on() && d.noise.is_none());
+}
+
+/// A second file after the clip on V1; both clips, and the second file.
+fn beside(h: &mut App<'_>, dir: &Path, name: &str, strength: u32) -> (ClipId, PathBuf) {
+    let media = noisy(dir, name, strength);
+    let app = h.state_mut();
+    app.run(Command::Import(vec![media.clone()])).unwrap();
+    common::wait_probes(app);
+    let id = common::media_id(app, &media);
+    app.run(Command::OpenSource(id)).unwrap();
+    app.run(Command::Place(PlaceMode::Append)).unwrap();
+    let clips = app.doc.project().clips.iter().filter(|c| c.kind == ClipKind::Video);
+    let last = clips.max_by_key(|c| c.start).unwrap().id.clone();
+    app.run(Command::Seek(rate().frames(10))).unwrap();
+    settle(h);
+    (last, media)
+}
+
+fn luma(h: &App<'_>, id: &ClipId) -> Option<f64> {
+    denoise(h, id)?.noise.map(|n| n.luma)
+}
+
+/// Waits until nothing in the open sequence is being measured.
+fn all_measured(h: &mut App<'_>) {
+    let none = |a: &SpliceApp| !a.doc.project().clips.iter().any(|c| a.measuring_noise(&c.id));
+    step_until(h, "all to be measured", none);
+    settle(h);
+}
+
+/// Several clips are measured one after the other, each by its own file; the pieces of one that is cut
+/// meanwhile get what it was measured for, and one that is switched off leaves the others alone.
+#[test]
+fn every_clip_that_waits_is_measured() {
+    let _serial = serial();
+    let Some((mut h, clip, dir)) = opened("denoise-queue") else { return };
+    let (quiet, _) = beside(&mut h, &dir, "quiet.mov", 4);
+    let (third, _) = beside(&mut h, &dir, "third.mov", 10);
+    let steps = depth(&h);
+    for id in [&clip, &quiet, &third] {
+        h.state_mut().run(Command::SwitchDenoise(id.clone(), true)).unwrap();
+        h.step();
+    }
+    assert!([&clip, &quiet, &third].iter().all(|id| luma(&h, id).is_some() || h.state().measuring_noise(id)));
+    h.state_mut().run(Command::Select(vec![clip.clone()], SelectMode::Replace)).unwrap();
+    h.state_mut().run(Command::Action(Action::AddEdit)).unwrap();
+    h.state_mut().run(Command::SwitchDenoise(third.clone(), false)).unwrap();
+    all_measured(&mut h);
+    let of = |media: &str| {
+        let p = h.state().doc.project().clone();
+        let mut own: Vec<_> = p.clips.iter().filter(|c| c.kind == ClipKind::Video).cloned().collect();
+        own.retain(|c| p.media_of(c).unwrap().name == media);
+        own.iter().map(|c| c.denoise.as_ref().unwrap().noise.as_ref().map(|n| n.luma)).collect::<Vec<_>>()
+    };
+    let (night, soft) = (of("night.mov"), of("quiet.mov"));
+    assert!(night.len() == 2 && night[0] == night[1], "both pieces: {night:?}");
+    let (loud, soft) = (night[0].expect("measured"), soft[0].expect("measured"));
+    assert!(loud > 2.0 * soft && soft > 0.1, "each its own: {loud} {soft}");
+    assert!(of("third.mov") == [None], "it was switched off");
+    assert_eq!(depth(&h), steps + 5, "what was found makes no steps");
+}
+
+/// A slider held while the measurement ends changes itself alone.
+#[test]
+fn a_held_slider_keeps_what_was_measured() {
+    let _serial = serial();
+    let Some((mut h, clip, _)) = opened("denoise-held") else { return };
+    h.get_by_label("Reduce noise").click();
+    h.step();
+    h.step();
+    assert!(h.state().measuring_noise(&clip));
+    let row = h.get_by_label("Brightness").rect();
+    let below = |n: &egui_kittest::Node<'_>| n.rect().center().y - row.center().y;
+    let slider =
+        h.get_all_by_role(Role::Slider).filter(|n| below(n) > -6.0).min_by(|a, b| below(a).total_cmp(&below(b)));
+    let slider = slider.unwrap().rect();
+    let (at, to) = (slider.center(), slider.center() + egui::vec2(slider.width() * -0.25, 0.0));
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    h.event(egui::Event::PointerMoved(at));
+    h.event(button(at, true));
+    h.step();
+    h.event(egui::Event::PointerMoved(at + egui::vec2(-3.0, 0.0)));
+    h.step();
+    assert!(h.state().effects.preview.is_some(), "the slider is held");
+    step_until(&mut h, "the noise to be measured", |a| !a.measuring_noise(&clip));
+    let own = denoise(&h, &clip).unwrap().noise.expect("measured while the slider was held");
+    h.event(egui::Event::PointerMoved(to));
+    h.step();
+    h.event(button(to, false));
+    h.step();
+    settle(&mut h);
+    let d = denoise(&h, &clip).unwrap();
+    assert!(d.noise == Some(own) && d.amounts()[0] < 0.9 && d.color.is_none(), "{d:?}");
+}
+
+/// A measurement never lands on another file, or in a project opened meanwhile; the view of what is taken out
+/// ends with the project too.
+#[test]
+fn a_measurement_is_for_its_own_file() {
+    let _serial = serial();
+    let Some((mut h, clip, dir)) = opened("denoise-elsewhere") else { return };
+    let quiet = noisy(&dir, "quiet.mov", 4);
+    let media = common::media_id(h.state(), &dir.join("night.mov"));
+    h.state_mut().run(Command::SwitchDenoise(clip.clone(), true)).unwrap();
+    h.step();
+    h.state_mut().run(Command::Relink(media, quiet)).unwrap();
+    common::wait_probes(h.state_mut());
+    assert!(h.state().measuring_noise(&clip), "the new file is measured");
+    all_measured(&mut h);
+    let soft = luma(&h, &clip).expect("measured");
+    assert!((0.1..1.0).contains(&soft), "the noise of the new file: {soft}");
+    // Undone, the clip plays the first file again, which has its own.
+    undo(&mut h);
+    all_measured(&mut h);
+    let loud = luma(&h, &clip).expect("measured");
+    assert!(loud > 2.0 * soft, "{loud} {soft}");
+    // Another project whose clip has the same name, and is measured already.
+    let other = h.state().doc.project().clone();
+    let file = dir.join("other.splice");
+    std::fs::write(&file, splice_model::migrate::save_native(&other).replace("night.mov", "quiet.mov")).unwrap();
+    h.state_mut().run(Command::MeasureNoise(clip.clone())).unwrap();
+    h.state_mut().effects.denoise.removed = true;
+    h.step();
+    assert!(h.state().measuring_noise(&clip));
+    h.state_mut().replace_document(Document::open(&file).unwrap());
+    assert!(!h.state().effects.denoise.removed);
+    let opened = h.state().doc.project().clone();
+    for _ in 0..200 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(ValidProject::ptr_eq(h.state().doc.project(), &opened), "nothing came into it");
+    assert!(h.state().doc.editor.undo_depth() == 0 && !h.state().doc.dirty());
+}
+
+/// Pasted on a clip of another file, the settings go along and the noise is measured, in the paste's own step.
+#[test]
+fn a_paste_on_another_file_is_measured() {
+    let _serial = serial();
+    let Some((mut h, clip, dir)) = opened("denoise-paste") else { return };
+    let (quiet, _) = beside(&mut h, &dir, "quiet.mov", 4);
+    h.state_mut().run(Command::SwitchDenoise(clip.clone(), true)).unwrap();
+    all_measured(&mut h);
+    let steps = depth(&h);
+    h.state_mut().run(ClipEdit::Copy(vec![clip.clone()]).into()).unwrap();
+    let what = Attributes { effects: true, ..Attributes::default() };
+    h.state_mut().run(ClipEdit::Attributes(vec![quiet.clone()], what).into()).unwrap();
+    h.state_mut().run(Command::Select(vec![quiet.clone()], SelectMode::Replace)).unwrap();
+    assert!(luma(&h, &quiet).is_none() && h.state().measuring_noise(&quiet));
+    h.step();
+    assert!(h.query_by_label_contains("Until then a usual camera's is taken").is_some());
+    assert!(h.query_by_label_contains("Measured:").is_none());
+    all_measured(&mut h);
+    let (loud, soft) = (luma(&h, &clip).unwrap(), luma(&h, &quiet).expect("measured"));
+    assert!(loud > 2.0 * soft && depth(&h) == steps + 1, "{loud} {soft}");
+    undo(&mut h);
+    assert!(denoise(&h, &quiet).is_none());
+    // One that could not be told well says so for as long as it is so.
+    let mut fx = ClipFx::of(h.state().doc.project().clip(&clip).unwrap());
+    fx.denoise.as_mut().unwrap().noise.as_mut().unwrap().unsure = Some(true);
+    h.state_mut().run(Command::SetFx(clip.clone(), Box::new(fx))).unwrap();
+    h.state_mut().run(Command::Select(vec![clip.clone()], SelectMode::Replace)).unwrap();
+    settle(&mut h);
+    h.get_by_label_contains("Hard to tell from the picture's own detail").scroll_to_me();
+    settle(&mut h);
+    shoot(&mut h, "denoise-04-unsure");
+    h.state_mut().run(Command::Select(vec![quiet], SelectMode::Replace)).unwrap();
+    settle(&mut h);
+    assert!(h.query_by_label_contains("Hard to tell").is_none());
 }
 
 /// It goes along with the effects as attributes; it is a clip's own, so an adjustment clip and a title
@@ -313,4 +496,47 @@ fn it_is_pasted_and_offered_where_there_is_a_picture_to_clean() {
     assert!(h.query_by_label_contains("Noise reduction").is_none() && h.query_by_label("Blur").is_some());
     h.state_mut().run(Command::Seek(Time::ZERO)).unwrap();
     settle(&mut h);
+}
+
+/// A project saved before the measurement was through is measured when it is opened, inside its compound clips
+/// too; what cannot be measured is said once and not tried again and again.
+#[test]
+fn what_was_left_is_measured_and_what_cannot_be_is_let_be() {
+    let _serial = serial();
+    let dir = common::scratch("denoise-left");
+    let media = noisy(&dir, "night.mov", 16);
+    let black = dir.join("black.mov");
+    let args = ["-f", "lavfi", "-i", "color=black:s=640x360:r=24:d=1", "-c:v", "libx264", "-pix_fmt", "yuv420p"];
+    tm::ffmpeg(&[&args[..], &[black.to_str().unwrap()]].concat());
+    let Some((app, rs)) = gpu_app(&dir) else { return };
+    let file = |id: &str, path: &Path| json!({"id": id, "name": id, "src": path, "type": "video", "duration": 1});
+    let clip = |id: &str, media: &str, start: u32| json!({"id": id, "mediaId": media, "type": "video", "track": 1, "start": start, "duration": 1, "in": 0, "denoise": {}});
+    let sequence = |media: Value, clips: Value| json!({"name": "s", "width": 640, "height": 360, "fps": 24, "media": media, "clips": clips});
+    let mut nest = file("n", Path::new(""));
+    nest["nestedProject"] = sequence(json!([file("m", &media)]), json!([clip("in", "m", 0)]));
+    let mut holds = clip("holds", "n", 0);
+    holds["denoise"] = json!({"enabled": false});
+    let whole = sequence(json!([nest, file("k", &black)]), json!([holds, clip("dark", "k", 1)]));
+    let p = splice_model::migrate::open_any(&whole.to_string()).unwrap().project;
+    let mut h = harness(app, Some(rs), [1600.0, 1000.0]);
+    h.state_mut().replace_document(Document::from_valid(ValidProject::check(p).unwrap()));
+    let nested = |a: &SpliceApp| {
+        let m = a.doc.project().media_by_id("n").unwrap().nested_project.clone().unwrap();
+        m.clip("in").unwrap().denoise.clone().unwrap().noise
+    };
+    let dark = ClipId::from("dark");
+    step_until(&mut h, "both to be tried", |a| nested(a).is_some() && !a.measuring_noise(&dark));
+    assert!((1.0..5.0).contains(&nested(h.state()).unwrap().luma) && depth(&h) == 0);
+    let said = |h: &App<'_>| h.state().status.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+    assert!(said(&h).contains("The noise of black.mov could not be measured"), "{}", said(&h));
+    let tried = |h: &mut App<'_>| {
+        (0..100).any(|_| {
+            h.step();
+            std::thread::sleep(Duration::from_millis(5));
+            h.state().measuring_noise(&dark)
+        })
+    };
+    assert!(!tried(&mut h) && denoise(&h, &dark) == Some(Denoise::default()));
+    h.state_mut().run(Command::MeasureNoise(dark.clone())).unwrap();
+    assert!(tried(&mut h), "asked for, it is tried again");
 }

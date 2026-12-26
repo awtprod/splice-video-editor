@@ -5,7 +5,8 @@
 //! was does not change with the time of a clip.
 //!
 //! What is measured from the clip (`noise`) and what the user asks for (`luma`, `color`) are two
-//! things: 100 % takes out what was measured.
+//! things: 100 % takes out what was measured. A clip that is switched on without a measurement gets a
+//! usual camera's, until its own is known ([`Editor::clip_noise`](crate::edit::session::Editor::clip_noise)).
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -59,6 +60,8 @@ pub struct Noise {
     pub levels: [f64; LEVELS],
     /// How many samples wide the pictures were that it was measured on.
     pub width: Option<f64>,
+    /// It could not be told well from the picture's detail (absent: it could).
+    pub unsure: Option<bool>,
     /// Unknown fields.
     #[serde(flatten)]
     pub extra: Extra,
@@ -68,6 +71,11 @@ impl Denoise {
     /// Whether it takes anything out.
     pub fn is_on(&self) -> bool {
         self.enabled != Some(false) && self.amounts() != [0.0; 2]
+    }
+
+    /// Whether the clip's own noise is still to be measured: it is switched on, and none is known.
+    pub fn unmeasured(&self) -> bool {
+        self.enabled != Some(false) && self.noise.is_none()
     }
 
     /// How much of the noise goes, of the brightness and of the colours, 0-3.
@@ -128,6 +136,9 @@ pub fn validate(denoise: &Value) -> Result<(), String> {
     }
     if has(noise, "width") {
         within(noise, "width", 1.0, 65536.0)?;
+    }
+    if has(noise, "unsure") && js::boolean(get(noise, "unsure")).is_none() {
+        return bad("unsure must be true or false".into());
     }
     let level = |v: &Value| finite(Some(v)).is_some_and(|n| (0.05..=20.0).contains(&n));
     if !array(get(noise, "levels")).is_some_and(|l| l.len() == LEVELS && l.iter().all(level)) {

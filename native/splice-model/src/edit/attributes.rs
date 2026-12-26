@@ -9,6 +9,7 @@ use super::curves::{Point, float_time, ramp_points, ramp_source, source_delta};
 use super::ops::{ClipPatch, Ctx, Outcome, ensure_unblocked, set_clip_speed, update_clip};
 use super::ramp::set_speed_ramp;
 use super::{PRIMARY_COLOR_KEYS, commit, is_still, linked_clips};
+use crate::denoise::Denoise;
 use crate::error::{Code, Result, fail};
 use crate::ids::ClipId;
 use crate::schema::{Clip, ClipKind, Effects, Keyframe};
@@ -141,8 +142,13 @@ pub fn paste_attributes(p: &ValidProject, set: &ClipSet, to: &[ClipId], what: At
                 };
                 c.effects = (fx != Effects::default()).then_some(fx);
                 c.finish = f.finish.clone();
-                // (A title has no noise.)
-                c.denoise = f.denoise.clone().filter(|_| c.kind != ClipKind::Title);
+                // (A title has no noise. What was measured is one file's: another clip keeps its own, or
+                // has it still to be measured.)
+                let own = c.denoise.take().and_then(|d| d.noise);
+                c.denoise = f.denoise.clone().filter(|_| c.kind != ClipKind::Title).map(|d| {
+                    let noise = if foreign.is_some() { own } else { d.noise.or(own) };
+                    Denoise { noise, ..d }
+                });
             }
         }
         if let Some(f) = from_sound {

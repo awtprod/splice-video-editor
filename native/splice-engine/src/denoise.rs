@@ -19,7 +19,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use splice_media::{SourceId, VideoDecoder, VideoFrame, VideoOptions};
+use splice_media::{ColorInfo, SourceId, VideoDecoder, VideoFrame, VideoOptions};
 use splice_model::denoise::{Denoise as Model, Noise as Measurement};
 use splice_model::schema::Clip;
 use splice_model::{ClipId, Time};
@@ -51,6 +51,7 @@ pub fn usual() -> Measurement {
         color_grain: 40.0,
         levels: usual_levels().map(|v| (v * 100.0).round() / 100.0),
         width: None,
+        unsure: None,
         extra: Default::default(),
     }
 }
@@ -159,9 +160,9 @@ impl State {
     }
 }
 
-/// A frame as sixteen by nine patches of brightness.
+/// A frame as sixteen by nine patches of brightness, and the colour the file says it has.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Look([f32; 144]);
+pub(crate) struct Look([f32; 144], ColorInfo);
 
 impl Look {
     fn of(frame: &VideoFrame) -> Option<Look> {
@@ -177,19 +178,22 @@ impl Look {
         let which = usize::from(rgb);
         let most = ((1u64 << frame.layout.components.get(which)?.depth) - 1) as f32;
         let (w, h) = (frame.width, frame.height);
-        Some(Look(std::array::from_fn(|i| {
-            let (x, y) = (i as u32 % 16, i as u32 / 16);
-            let sum: u32 = (0..64)
-                .map(|k| {
-                    let at = |cell: u32, k: u32, cells: u32, size: u32| {
-                        let i = u64::from(cell * 8 + k) * 2 + 1;
-                        (i * u64::from(size) / u64::from(cells * 16)) as u32
-                    };
-                    frame.sample(which, at(x, k % 8, 16, w), at(y, k / 8, 9, h))
-                })
-                .sum();
-            sum as f32 / 64.0 / most
-        })))
+        Some(Look(
+            std::array::from_fn(|i| {
+                let (x, y) = (i as u32 % 16, i as u32 / 16);
+                let sum: u32 = (0..64)
+                    .map(|k| {
+                        let at = |cell: u32, k: u32, cells: u32, size: u32| {
+                            let i = u64::from(cell * 8 + k) * 2 + 1;
+                            (i * u64::from(size) / u64::from(cells * 16)) as u32
+                        };
+                        frame.sample(which, at(x, k % 8, 16, w), at(y, k / 8, 9, h))
+                    })
+                    .sum();
+                sum as f32 / 64.0 / most
+            }),
+            frame.color,
+        ))
     }
 
     /// How much its patches differ from one another.
@@ -295,7 +299,10 @@ impl Engine {
                     break;
                 }
                 before = look;
-                list.push(m);
+                // (Frames the file says other things of are not of one shot.)
+                if Some(look.1) == p.tags {
+                    list.push(m);
+                }
             }
         }
         list.sort_unstable();
@@ -305,11 +312,7 @@ impl Engine {
                 near.push(g);
                 continue;
             }
-            // (Frames the file says other things of are not of one shot.)
             let Ok(mut frame) = self.decoded(path, file, m) else { continue };
-            if Some(frame.color) != p.tags {
-                continue;
-            }
             frame.color = p.frame.color;
             let g = Arc::new(self.uploader.upload(gpu, &frame)?);
             self.gpu_frames.put((id, m), g.clone());
@@ -394,8 +397,8 @@ impl Engine {
 }
 
 /// What the noise of a file is, looked at in eight places of its part `from` to `to` (source time).
-/// `None`: there is nothing to measure. The answer's second part: whether it is sure.
-pub fn measure(path: &Path, (from, to): (Time, Time), cancel: &AtomicBool) -> Result<Option<(Measurement, bool)>> {
+/// `None`: there is nothing to measure.
+pub fn measure(path: &Path, (from, to): (Time, Time), cancel: &AtomicBool) -> Result<Option<Measurement>> {
     let err = |e| EngineError::Media(path.display().to_string(), e);
     let mut d = VideoDecoder::open(path, &VideoOptions::default()).map_err(err)?;
     let frames = d.info().frame_count as u64;
@@ -428,7 +431,8 @@ pub fn measure(path: &Path, (from, to): (Time, Time), cancel: &AtomicBool) -> Re
         color_grain: round(n.colour.grain * 100.0).clamp(10.0, 200.0),
         levels: n.levels.map(|v| round(v).clamp(0.05, 20.0)),
         width: Some(f64::from(width)),
+        unsure: (!found.sure).then_some(true),
         extra: Default::default(),
     };
-    Ok(Some((noise, found.sure)))
+    Ok(Some(noise))
 }

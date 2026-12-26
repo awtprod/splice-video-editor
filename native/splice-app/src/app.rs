@@ -737,6 +737,8 @@ impl SpliceApp {
         self.colour.preview = None;
         self.secondaries.let_go();
         self.tracking.forget();
+        self.effects.preview = None;
+        self.effects.denoise.forget();
         self.generation += 1;
         // What was going on in the old project goes on no more.
         self.status = self.status.take().filter(|s| s.error);
@@ -787,6 +789,7 @@ impl SpliceApp {
         self.program.rendered = None;
         // Stabilisation answers and the bins' files are worked out again.
         self.refresh_analyses();
+        self.effects.denoise.file_changed(path);
         self.media_files.refresh();
     }
 
@@ -1227,7 +1230,6 @@ impl SpliceApp {
         let stabilizer = self.shared_stabilizer();
         self.program.renderer.set_stabilizer(&stabilizer);
         self.effects_housekeeping();
-        self.denoise_housekeeping();
         // The eyedropper reads the second picture's alpha.
         let pick = self.secondary_picking();
         self.program.extra_view.keep_alpha = self.effects.picking || pick.is_some();
@@ -1385,6 +1387,7 @@ impl SpliceApp {
         self.handle_keys(&ctx);
         self.run_pending();
         self.take_tracking(&ctx);
+        self.denoise_housekeeping(&ctx);
         self.hold_secondary();
         self.frame_sync();
         phases.mark("input and commands");
