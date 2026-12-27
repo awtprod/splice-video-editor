@@ -233,6 +233,11 @@ pub fn remove(c: &mut Clip, part: &str) {
     }
 }
 
+/// The parts a title has no use for (its picture is its text).
+pub const NOT_ON_TITLES: [&str; 4] = ["flip", "lens", "lumaKey", "vignette"];
+/// The parts an adjustment clip has no use for (it has no picture).
+pub const NOT_ON_ADJUSTMENTS: [&str; 4] = ["flip", "lens", "lumaKey", "shadow"];
+
 /// Whether a clip has keyframes of `part`.
 pub fn is_keyed(k: Option<&Keyframes>, part: &str) -> bool {
     k.into_iter()

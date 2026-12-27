@@ -102,7 +102,8 @@ architecture document's evidence (`docs/native/architecture.md`, "Phase 2").
   rest; `pictureDip` retimes it. A disabled side dissolves or wipes against what is below.
   `transitionClock` retimes dissolves and wipes. `transitionStyle` beside them says which way a wipe
   goes, how soft its edge is (% of the way), whether it is a *push* (both pictures move) or a *slide*
-  (the incoming one moves over the other), and a dip's colour (`sweep.rs`); at both ends the picture is one
+  (the incoming one moves over the other); where the incoming clip is transparent the track below shows,
+  as it does after the transition; and a dip's colour (`sweep.rs`); at both ends the picture is one
   clip's, to the bit. Premiere transitions the editor cannot
   reproduce (`native`) play as dissolves, with a notice.
 - **Titles** (`title.rs`, `text.rs`, `fonts.rs`, `glyphs.rs`): any typeface the computer has, by

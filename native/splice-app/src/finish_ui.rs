@@ -100,10 +100,6 @@ pub(crate) const KEY: std::ops::Range<usize> = 0..1;
 pub(crate) const MIDDLE: std::ops::Range<usize> = 1..4;
 pub(crate) const LAST: std::ops::Range<usize> = 4..10;
 
-/// What a title has no use for (its picture is its text), and an adjustment clip (it has none).
-const NOT_ON_TITLES: [&str; 4] = ["flip", "lens", "lumaKey", "vignette"];
-const NOT_ON_ADJUSTMENTS: [&str; 4] = ["flip", "lens", "lumaKey", "shadow"];
-
 /// The keyframeable values, as the interface's properties.
 pub(crate) fn props() -> impl Iterator<Item = (&'static str, &'static str, (f64, f64, f64))> {
     ROWS.iter().filter_map(|(field, label, ..)| Some((*field, *label, finish::field(field)?)))
@@ -167,9 +163,10 @@ impl Hidden {
 }
 
 fn covered(p: &ValidProject) -> HashSet<ClipId> {
-    let hiding: Vec<_> = p.clips.iter().filter(|c| c.is_enabled() && splice_engine::secondary::hides(c)).collect();
+    // (A clip that is switched off has its thumbnails too; an adjustment clip that is covers nothing.)
+    let hiding: Vec<_> = p.clips.iter().filter(|c| splice_engine::secondary::hides(c)).collect();
     let mut out: HashSet<ClipId> = hiding.iter().map(|c| c.id.clone()).collect();
-    let above = hiding.iter().filter(|c| p.media_of(c).is_some_and(|m| m.adjustment == Some(true)));
+    let above = hiding.iter().filter(|c| c.is_enabled() && p.media_of(c).is_some_and(|m| m.adjustment == Some(true)));
     for a in above {
         let under = |c: &Clip| {
             c.track.index() < a.track.index() && c.start < a.start + a.duration && a.start < c.start + c.duration
@@ -232,10 +229,15 @@ fn still_under_squares(before: &Clip, after: &Clip) -> bool {
         let keys = c.keyframes.as_ref().and_then(|k| k.get(&format!("{}mosaic.amount", finish::PREFIX)));
         let keys = keys.filter(|k| on && !k.is_empty()).cloned();
         let value = c.finish.as_ref().and_then(|f| f.value("mosaic.amount")).filter(|_| on).unwrap_or(0.0);
-        (keys, value)
+        match keys {
+            Some(k) if k.iter().any(|k| k.value > 0.0) => (Some(k), value),
+            Some(_) => (None, 0.0),
+            None => (None, value),
+        }
     };
     let ((was, much), (is, now)) = (squares(before), squares(after));
-    was == is && (is.is_some() || now >= much)
+    let nothing = was.is_none() && much <= 0.0;
+    nothing || (was == is && (is.is_some() || now >= much))
 }
 
 /// Whether a clip's group of these is in use.
@@ -257,8 +259,8 @@ impl SpliceApp {
     /// Some of the effect controls' groups ([`GROUPS`]).
     pub(crate) fn finish_ui(&mut self, ui: &mut Ui, clip: &Clip, fx: &ClipFx, which: std::ops::Range<usize>) {
         let none: &[&str] = match clip.kind {
-            ClipKind::Title => &NOT_ON_TITLES,
-            _ if self.is_adjustment(clip) => &NOT_ON_ADJUSTMENTS,
+            ClipKind::Title => &finish::NOT_ON_TITLES,
+            _ if self.is_adjustment(clip) => &finish::NOT_ON_ADJUSTMENTS,
             _ => &[],
         };
         for (title, part, about) in GROUPS[which].iter().copied().filter(|g| !none.contains(&g.1)) {
@@ -436,7 +438,7 @@ impl SpliceApp {
         let which = if clips.len() == 1 { "a clip".into() } else { format!("{} clips", clips.len()) };
         let gone = |c: &&Clip| now.clip(&c.id).is_some_and(|c| !splice_engine::secondary::hides(c));
         self.notify_error(if clips.iter().any(gone) {
-            format!("What {which} hid is visible now: the hiding went with the old grade. Undo to have it back.")
+            format!("What {which} hid is visible now. Undo to have it back.")
         } else {
             format!(
                 "What {which} hid may be visible now: another place is hidden, or less of it. Undo to have it back."
@@ -455,6 +457,61 @@ mod tests {
         for (field, _, (low, high), _) in ROWS {
             let (min, max, neutral) = finish::field(field).unwrap();
             assert!(low >= min && high <= max && (low..=high).contains(&neutral), "{field}");
+        }
+    }
+
+    fn clips(finish: &serde_json::Value, more: &serde_json::Value) -> ValidProject {
+        let clip = |id: &str, media: &str, track: u32| serde_json::json!({"id": id, "mediaId": media, "type": "video", "track": track, "start": 0, "duration": 4, "in": 0});
+        let mut top = clip("top", "m", 2);
+        top["finish"] = finish.clone();
+        for (k, v) in more.as_object().unwrap() {
+            top[k] = v.clone();
+        }
+        let p = serde_json::json!({"name": "t", "width": 1280, "height": 720, "fps": 25, "media": [
+            {"id": "m", "name": "m", "src": "/m.mov", "type": "video", "duration": 30},
+            {"id": "adj", "name": "adj", "src": "", "type": "video", "duration": 30, "adjustment": true}],
+            "clips": [clip("low", "m", 1), top]});
+        ValidProject::check(splice_model::migrate::open_any(&p.to_string()).unwrap().project).unwrap()
+    }
+
+    /// The timeline draws the thumbnails of a clip that is switched off as well.
+    #[test]
+    fn a_hiding_clip_that_is_switched_off_keeps_its_thumbnails_covered() {
+        let mosaic = serde_json::json!({"mosaic": {"amount": 5}});
+        let of = |more: serde_json::Value| {
+            let mut v: Vec<_> = covered(&clips(&mosaic, &more)).into_iter().map(|c| c.to_string()).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(of(serde_json::json!({})), ["top"]);
+        assert_eq!(of(serde_json::json!({"enabled": false})), ["top"]);
+        assert_eq!(of(serde_json::json!({"mediaId": "adj"})), ["low", "top"]);
+        assert_eq!(of(serde_json::json!({"mediaId": "adj", "enabled": false})), ["top"], "it covers nothing");
+    }
+
+    /// A mosaic whose keyframes are all nothing hides nothing, and neither its going nor another's
+    /// coming is a warning.
+    #[test]
+    fn a_mosaic_of_nothing_hides_nothing() {
+        let of = |finish: serde_json::Value| {
+            clips(&finish, &serde_json::json!({})).clip(&ClipId::from("top")).unwrap().clone()
+        };
+        let keyed = |v: f64| {
+            of(serde_json::json!({"mosaic": {"amount": 5},
+                "keyframes": {"finish.mosaic.amount": [{"time": 0, "value": v}, {"time": 1, "value": 0}]}}))
+        };
+        let (none, still) = (of(serde_json::json!({})), of(serde_json::json!({"mosaic": {"amount": 5}})));
+        for (before, after, hidden) in [
+            (&keyed(0.0), &none, true),
+            (&none, &keyed(3.0), true),
+            (&none, &still, true),
+            (&still, &still, true),
+            (&keyed(3.0), &keyed(3.0), true),
+            (&keyed(3.0), &none, false),
+            (&still, &none, false),
+            (&still, &keyed(0.0), false),
+        ] {
+            assert_eq!(still_hides(before, after), hidden, "{:?} {:?}", before.keyframes, after.keyframes);
         }
     }
 }

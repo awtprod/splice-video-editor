@@ -261,6 +261,63 @@ fn a_dip_goes_through_its_colour() {
     }
 }
 
+/// Where the incoming clip is transparent the edge uncovers the track below, not the outgoing clip:
+/// that is what is there after the transition, so nothing jumps at its end.
+#[test]
+fn what_the_incoming_clip_leaves_open_is_what_is_below_as_after_the_transition() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("sweeps-open");
+    let (a, b, below) = (map(&dir, 30), map(&dir, 220), map(&dir, 120));
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    for (motion, soft) in [("push", 0), ("slide", 0), ("wipe", 10)] {
+        let look = json!({"motion": motion, "direction": "right", "softness": soft});
+        let small = json!({"track": 2, "transitionStyle": look,
+            "transform": {"x": 0, "y": 0, "scale": 50, "rotation": 0}});
+        let mut v = pair(&a, &b, small);
+        v["clips"][0]["track"] = json!(2);
+        v["media"].as_array_mut().unwrap().push(media("low", &below));
+        v["clips"].as_array_mut().unwrap().push(
+            json!({"id": "low", "mediaId": "low", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 0}),
+        );
+        let p = project(&v);
+        let (mid, last, after) = (
+            draw(&mut e, &gpu, &p, CUT),
+            draw(&mut e, &gpu, &p, CUT + LONG / 2 - 1),
+            draw(&mut e, &gpu, &p, CUT + LONG / 2),
+        );
+        for (x, y) in [(20, 10), (100, 20), (20, 170)] {
+            assert!((mid.at(x, y)[0] - 120.0).abs() < 1.0, "{motion}: {:?}", mid.at(x, y));
+            assert!((last.at(x, y)[0] - after.at(x, y)[0]).abs() < 1.0, "{motion}: a jump at the end");
+        }
+        assert!((mid.at(300, 10)[0] - 30.0).abs() < 1.0, "{motion}: ahead of the edge {:?}", mid.at(300, 10));
+    }
+}
+
+/// A clip and its shadow are one picture: they dip together, through any colour.
+#[test]
+fn a_shadow_dips_with_its_clip() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("sweeps-dip-shadow");
+    let (a, b) = (map(&dir, 30), map(&dir, 220));
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    // The clip is x 80..240; its shadow a tenth of the height further right.
+    let mut at = |look: Value, frame: i64| {
+        let more = json!({"transition": "fade", "transitionStyle": look,
+            "finish": {"shadow": {"opacity": 100, "distance": 10, "angle": 90, "blur": 0, "color": "#ff0000"}},
+            "transform": {"x": 0, "y": 0, "scale": 50, "rotation": 0}});
+        draw(&mut e, &gpu, &project(&pair(&a, &b, more)), frame).at(249, 90)
+    };
+    for (hex, colour) in [("#ffffff", [255.0; 3]), ("#000000", [0.0; 3]), ("#0000ff", [0.0, 0.0, 255.0])] {
+        for (frame, left) in [(CUT, 0.0), (CUT + 5, 0.5), (CUT + 10, 1.0)] {
+            let got = at(json!({"color": hex}), frame);
+            for i in 0..3 {
+                let want = [255.0, 0.0, 0.0][i] * left + colour[i] * (1.0 - left);
+                assert!((got[i] - want).abs() < 1.0, "{hex} {frame}: {got:?}");
+            }
+        }
+    }
+}
+
 /// What a dip mixes in lies over a blur and grain, and a scaled clip's surroundings stay black.
 #[test]
 fn a_dip_covers_the_clips_own_effects_and_nothing_beside_the_clip() {

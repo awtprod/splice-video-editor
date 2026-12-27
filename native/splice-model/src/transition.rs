@@ -87,7 +87,9 @@ pub(crate) fn clear(c: &mut Clip) {
 pub fn not_carried(clip: &Value) -> Option<String> {
     let style = get(clip, "transitionStyle").filter(|s| plain_object(Some(s)).is_some())?;
     let kind = Transition::parse(string(get(clip, "transition"))?);
-    let style = serde_json::from_value::<TransitionStyle>(style.clone()).ok()?.tidy(&kind)?;
+    let style = serde_json::from_value::<TransitionStyle>(style.clone()).ok()?;
+    // (A field this version does not know says nothing it could name.)
+    let style = TransitionStyle { extra: Extra::default(), ..style }.tidy(&kind)?;
     let way = |d: &str| match d {
         "left" => "to the left",
         "down" => "downwards",

@@ -516,6 +516,24 @@ fn a_shadow_is_where_its_angle_says_in_its_colour_under_the_clip() {
     assert!(apart(&full, &none) < 0.01, "{}", apart(&full, &none));
 }
 
+/// The monitor's view of a clip's matte is the matte alone: no shadow beside it.
+#[test]
+fn the_matte_view_has_no_shadow() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("looks-shadow-matte");
+    let (path, below) = (flat(&dir, 90), flat(&dir, 220));
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let shadow =
+        finish(json!({"shadow": {"opacity": 100, "distance": 10, "angle": 90, "blur": 0, "color": "#00ff00"}}));
+    let p = over(&below, &path, with(json!({"transform": {"scale": 50}}), shadow));
+    assert!(draw(&mut e, &gpu, &p).at(249, 90)[1] > 254.0, "there is one");
+    e.set_matte_view(Some("c".into()));
+    let pic = draw(&mut e, &gpu, &p);
+    let (beside, away) = (pic.at(249, 90), pic.at(20, 20));
+    assert!((0..3).all(|i| (beside[i] - away[i]).abs() < 1.0), "{beside:?} {away:?}");
+    assert!(pic.at(160, 90)[0] > 254.0, "the matte");
+}
+
 #[test]
 fn a_luma_key_keeps_the_brightness_it_says() {
     let Some(gpu) = common::gpu() else { return };
