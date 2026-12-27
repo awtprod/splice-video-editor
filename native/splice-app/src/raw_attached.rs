@@ -185,6 +185,17 @@ fn places<'a>(
         .filter(|p| p.is_file())
 }
 
+/// The files of the proxy attached to `m`, wherever it may be now (all its frames, where it has one
+/// file for each): none of them may be written over.
+pub(crate) fn files(m: &Media, base: Option<&Path>) -> Vec<PathBuf> {
+    let Some(a) = Attachment::of(m) else { return Vec::new() };
+    let here = crate::document::resolve_media(m, base).filter(|f| !f.proxy).map(|f| plain(&f.path));
+    let named = here.clone().or_else(|| named_path(original_of(m), base));
+    places(&a, base, named.as_deref(), here.as_deref())
+        .flat_map(|p| raw_proxy::frames(&p).unwrap_or_else(|| vec![p]))
+        .collect()
+}
+
 /// Looks whether attachment `a` of the item with these names counts (reads both files, unless they
 /// are as they were: `print`).
 fn look(a: &Attachment, names: &Names, print: &mut dyn FnMut(&Path) -> Option<String>) -> State {
@@ -402,6 +413,27 @@ mod tests {
         assert_eq!(print(&all[0]).unwrap(), whole);
         std::fs::remove_file(&all[8]).unwrap();
         assert_ne!(print(&all[0]).unwrap(), whole, "one less");
+    }
+
+    /// The files of an attached proxy are found where the project now is, the original there or not.
+    #[test]
+    fn the_files_of_an_attached_proxy_are_known_after_a_move() {
+        let dir = splice_testmedia::scratch("raw-attached-files");
+        std::fs::create_dir_all(dir.join("small")).unwrap();
+        let film = dir.join("small").join("A001.mp4");
+        std::fs::write(&film, "film").unwrap();
+        let was =
+            serde_json::json!({"path": "/gone/small/A001.mp4", "beside": "../small/A001.mp4", "of": "o", "film": "f"});
+        let item = serde_json::json!({"id": "r", "name": "r", "src": dir.join("card/A001.braw"), "type": "video", "duration": 1,
+            "raw": true, KEY: was});
+        let project =
+            serde_json::json!({"name": "p", "width": 64, "height": 36, "fps": 25, "media": [item], "clips": []});
+        let options = splice_model::migrate::ImportOptions { validate: false, rate: None };
+        let project = splice_model::migrate::import_reference(&project, options).unwrap().project;
+        assert_eq!(files(&project.media[0], None), std::slice::from_ref(&film));
+        std::fs::create_dir_all(dir.join("card")).unwrap();
+        std::fs::write(dir.join("card/A001.braw"), "original").unwrap();
+        assert_eq!(files(&project.media[0], None), [film]);
     }
 
     #[test]

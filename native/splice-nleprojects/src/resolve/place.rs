@@ -385,6 +385,45 @@ pub fn move_no_replace(folder: &Path, target: &Path) -> Result<(), MoveError> {
     claim_then_rename(folder, target)
 }
 
+/// [`move_no_replace`] for a file: `from` is given the name `target` only if nothing has it
+/// (`Exists` otherwise, `from` stays). Where the file system has no no-replace rename, a hard link
+/// (which fails when the name is taken) and then removing `from`; where it has no links either, a
+/// rename right after a fresh look.
+pub fn move_file_no_replace(from: &Path, target: &Path) -> Result<(), MoveError> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        use rustix::io::Errno;
+        match renameat_with(CWD, from, CWD, target, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            Err(e) if e == Errno::EXIST => return Err(MoveError::Exists),
+            Err(e) if [Errno::NOSYS, Errno::INVAL, Errno::PERM, Errno::OPNOTSUPP].contains(&e) => {}
+            Err(e) => return Err(MoveError::Os(std::io::Error::from_raw_os_error(e.raw_os_error()))),
+        }
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_FILE_EXISTS: i32 = 80;
+        const ERROR_ALREADY_EXISTS: i32 = 183;
+        match super::win::move_no_replace(from, target) {
+            Ok(()) => Ok(()),
+            Err(e) if matches!(e.raw_os_error(), Some(ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS)) => {
+                Err(MoveError::Exists)
+            }
+            Err(e) => Err(MoveError::Os(e)),
+        }
+    }
+    #[cfg(not(windows))]
+    match fs::hard_link(from, target) {
+        Ok(()) => {
+            let _ = fs::remove_file(from);
+            Ok(())
+        }
+        Err(_) if fs::symlink_metadata(target).is_ok() => Err(MoveError::Exists),
+        Err(_) => fs::rename(from, target).map_err(MoveError::Os),
+    }
+}
+
 /// The no-replace rename without a no-replace system call: `target` is claimed by creating it (an
 /// exclusive `mkdir`, which fails if anything is there), then `folder` is renamed onto that empty
 /// folder of ours. Anything that appeared at `target` first makes the claim fail; anything put
@@ -627,6 +666,32 @@ pub struct Staging {
     pub cleaned: Vec<String>,
     /// Notes.
     pub notes: Vec<String>,
+    /// The user's Projects folder as it was when the save began.
+    projects_id: DirId,
+    /// That folder, held open: the last rename goes into it, not into whatever the path names then.
+    #[cfg(target_os = "linux")]
+    anchor: Option<rustix::fd::OwnedFd>,
+}
+
+/// Which folder a path named, without following a link: (device, inode) where there are such
+/// things, the resolved path elsewhere.
+#[derive(Debug, PartialEq, Eq, Clone)]
+struct DirId(Vec<u64>, Option<PathBuf>);
+
+fn dir_id(path: &Path) -> std::io::Result<DirId> {
+    let info = fs::symlink_metadata(path)?;
+    if info.file_type().is_symlink() || !info.is_dir() {
+        return Err(std::io::Error::other("not a plain folder"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(DirId(vec![info.dev(), info.ino()], None))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(DirId(Vec::new(), Some(fs::canonicalize(path)?)))
+    }
 }
 
 impl Staging {
@@ -642,6 +707,18 @@ impl Staging {
         }
         let staging = root.join(STAGING);
         let cleaned = clean_stale(&root, None, None);
+        let projects_id = dir_id(&projects)
+            .map_err(|e| place_err(format!("The Projects folder of the library cannot be read ({}).", strerror(&e))))?;
+        #[cfg(target_os = "linux")]
+        let anchor = rustix::fs::open(
+            &projects,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .ok();
         let mut s = Staging {
             name: name.clone(),
             library,
@@ -655,6 +732,9 @@ impl Staging {
             placed: None,
             cleaned,
             notes: Vec::new(),
+            projects_id,
+            #[cfg(target_os = "linux")]
+            anchor,
         };
         let build = format!("build-{}", &super::uuid4().replace('-', "")[..16]);
         let made = (|| -> Result<(), Result<SaveError, std::io::Error>> {
@@ -791,11 +871,20 @@ impl Staging {
         {
             let _ = (&folder_info, &db_info);
         }
-        library_users(&self.library.to_string_lossy())?;
+        // The user's Projects folder must still be the folder the save began with: a folder moved
+        // aside and replaced by a link would take the project out of the library.
+        let (_, _, users) = library_users(&self.library.to_string_lossy())?;
+        if !users.iter().any(|(_, p)| *p == self.projects)
+            || dir_id(&self.projects).ok().as_ref() != Some(&self.projects_id)
+        {
+            return Err(place_err(
+                "The library's Projects folder was replaced while the project was being saved; nothing was placed.",
+            ));
+        }
         check_new(&self.projects, &self.name)?;
         let target = self.projects.join(&self.name);
         before_move(&self.folder)?;
-        match move_no_replace(&self.folder, &target) {
+        match self.move_in(&target) {
             Ok(()) => {}
             Err(MoveError::Exists) => {
                 return Err(place_err(format!(
@@ -809,6 +898,22 @@ impl Staging {
         }
         self.placed = Some(target.clone());
         Ok(target)
+    }
+
+    /// The last rename: into the folder held open where the system can, else by path.
+    fn move_in(&self, target: &Path) -> Result<(), MoveError> {
+        #[cfg(target_os = "linux")]
+        if let Some(anchor) = &self.anchor {
+            use rustix::fs::{CWD, RenameFlags, renameat_with};
+            use rustix::io::Errno;
+            match renameat_with(CWD, &self.folder, anchor, self.name.as_str(), RenameFlags::NOREPLACE) {
+                Ok(()) => return Ok(()),
+                Err(e) if e == Errno::EXIST || e == Errno::NOTEMPTY => return Err(MoveError::Exists),
+                Err(e) if [Errno::NOSYS, Errno::INVAL, Errno::PERM, Errno::OPNOTSUPP].contains(&e) => {}
+                Err(e) => return Err(MoveError::Os(std::io::Error::from_raw_os_error(e.raw_os_error()))),
+            }
+        }
+        move_no_replace(&self.folder, target)
     }
 
     /// Remove the build folder, the lock and an empty staging folder; returns what could not be
@@ -919,6 +1024,34 @@ mod tests {
         assert!(!dir.join("Resolve Projects").join(STAGING).exists());
         let again = Staging::new(&lib, "RACE", None);
         assert!(again.as_ref().err().is_some_and(|e| e.message.contains("already has a project")));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The user's Projects folder moved aside and replaced by a link while the project is built:
+    /// the save is refused and nothing lands behind the link (or anywhere else).
+    #[cfg(unix)]
+    #[test]
+    fn a_projects_folder_swapped_while_saving_is_refused() {
+        let dir = library();
+        // A second user keeps the library valid, as in a library with several.
+        let other = dir.join("Resolve Projects/Users/other");
+        fs::create_dir_all(other.join("Projects")).unwrap();
+        let conn = rusqlite::Connection::open(other.join("User.db")).unwrap();
+        conn.execute_batch("CREATE TABLE SM_User (SM_User_id TEXT)").unwrap();
+        drop(conn);
+        let lib = dir.to_string_lossy().into_owned();
+        let mut s = Staging::new(&lib, "Mine", Some("guest")).unwrap();
+        fs::write(s.db(), b"x").unwrap();
+        let projects = dir.join("Resolve Projects/Users/guest/Projects");
+        let outside = dir.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::rename(&projects, dir.join("moved-aside")).unwrap();
+        std::os::unix::fs::symlink(&outside, &projects).unwrap();
+        let e = s.finish().unwrap_err();
+        assert!(e.message.contains("was replaced while"), "{}", e.message);
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+        assert!(!dir.join("moved-aside/Mine").exists());
+        s.close();
         fs::remove_dir_all(dir).unwrap();
     }
 

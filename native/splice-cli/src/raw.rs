@@ -144,7 +144,10 @@ fn develop(args: &Args) -> Result<ExitCode, Fail> {
 /// does) and debayer (GPU, waited for).
 fn bench(args: &Args) -> Result<ExitCode, Fail> {
     let file = args.positional.get(2).ok_or_else(|| usage("raw bench needs a DNG"))?;
-    let frames: usize = args.get("frames").map_or(Ok(48), |f| f.parse().map_err(|_| usage("--frames N")))?;
+    let frames = args.get("frames").map_or(Ok(48), |f| f.parse().map_err(|_| usage("--frames N")))?;
+    if frames == 0usize {
+        return Err(usage("--frames is at least 1"));
+    }
     let step = scale(args)?;
     let seq = splice_raw::Sequence::detect(Path::new(file)).map_err(raw_err)?;
     let s = settings(args)?;

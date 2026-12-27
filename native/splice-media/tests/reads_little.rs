@@ -25,6 +25,38 @@ fn says(i: &FrameIndex) -> impl PartialEq + std::fmt::Debug + use<> {
     (i.pts.clone(), i.covered.clone(), keys, i.time_base, i.missing_timestamps, i.leading_dropped, i.numbering)
 }
 
+/// `mp4`, 25 pictures a second with its table at the end, with these edits: how many pictures are
+/// shown, from which (none for `-1`: nothing is shown for so long).
+fn with_edits(mp4: &[u8], edits: &[(u32, i32)]) -> Vec<u8> {
+    let find = |d: &[u8], kind: &[u8; 4]| d.windows(4).rposition(|w| w == kind).unwrap();
+    let get = |d: &[u8], at: usize| u32::from_be_bytes(d[at..at + 4].try_into().unwrap());
+    let mut d = mp4.to_vec();
+    let (movie, media) = (get(&d, find(&d, b"mvhd") + 16), get(&d, find(&d, b"mdhd") + 16));
+    let at = find(&d, b"elst") + 8;
+    assert_eq!(get(&d, at), 1, "one edit to begin with");
+    // (The first picture is shown so much later than it is decoded.)
+    let begin = get(&d, at + 8) as i32;
+    let mut list = (edits.len() as u32).to_be_bytes().to_vec();
+    for (pictures, from) in edits {
+        let from = if *from < 0 { -1 } else { begin + from * (media / 25) as i32 };
+        list.extend((pictures * movie / 25).to_be_bytes());
+        list.extend(from.to_be_bytes());
+        list.extend(0x10000u32.to_be_bytes());
+    }
+    d.splice(at..at + 16, list);
+    for kind in [b"moov", b"trak", b"edts", b"elst"] {
+        let size = find(&d, kind) - 4;
+        let grown = get(&d, size) + (edits.len() as u32 - 1) * 12;
+        d[size..size + 4].copy_from_slice(&grown.to_be_bytes());
+    }
+    let long: u32 = edits.iter().map(|e| e.0 * movie / 25).sum();
+    for (kind, by) in [(b"mvhd", 20), (b"tkhd", 24)] {
+        let at = find(&d, kind) + by;
+        d[at..at + 4].copy_from_slice(&long.to_be_bytes());
+    }
+    d
+}
+
 #[test]
 fn a_long_file_is_opened_and_heard_without_reading_it() {
     let dir = std::env::temp_dir().join(format!("splice-reads-little-{}", std::process::id()));
@@ -99,10 +131,12 @@ fn a_long_file_is_opened_and_heard_without_reading_it() {
         (small("open.mp4", &with(&["-bf", "3", "-x264-params", "open-gop=1:b-pyramid=normal"])), true),
         (small("below.mp4", &with(&["-bf", "3", "-movflags", "negative_cts_offsets"])), true),
         (small("none.mov", &with(&["-bf", "0"])), true),
-        (small("one-key.mp4", &["-c:v", "libx264", "-g", "9999", "-bf", "2"]), true),
+        // (Of one key frame there is nowhere to look further on whether the table is right.)
+        (small("one-key.mp4", &["-c:v", "libx264", "-g", "9999", "-bf", "2"]), false),
+        (small("two-keys.mp4", &["-c:v", "libx264", "-g", "90", "-keyint_min", "90", "-bf", "2"]), true),
         (small("later.mov", &with(&["-bf", "2", "-output_ts_offset", "3.21"])), true),
         (small("front.mp4", &with(&["-bf", "2", "-movflags", "+faststart"])), true),
-        (small("front-one-key.mp4", &["-c:v", "libx264", "-g", "9999", "-bf", "2", "-movflags", "+faststart"]), true),
+        (small("front-one-key.mp4", &["-c:v", "libx264", "-g", "9999", "-bf", "2", "-movflags", "+faststart"]), false),
         (small("mpeg4.mov", &["-c:v", "mpeg4", "-bf", "2", "-g", "12"]), true),
         (small("mpeg2.mov", &["-c:v", "mpeg2video", "-bf", "2", "-g", "12"]), true),
         (small("hevc.mp4", &["-c:v", "libx265", "-g", "24", "-x265-params", "log-level=none"]), true),
@@ -122,6 +156,31 @@ fn a_long_file_is_opened_and_heard_without_reading_it() {
             files.push((file, false));
         }
     }
+    // Edited: what is left out at either end is not in FFmpeg's table, and of several edits it can lose a
+    // picture where they meet.
+    let whole = std::fs::read(plain).unwrap();
+    for (name, edits, listed) in [
+        ("trimmed end.mp4", &[(100, 0)][..], false),
+        ("trimmed both.mp4", &[(70, 31)], false),
+        ("trimmed beginning.mp4", &[(119, 31)], false),
+        ("begins later.mp4", &[(20, -1), (150, 0)], true),
+        ("a piece left out.mp4", &[(50, 0), (60, 80)], false),
+        ("in three.mp4", &[(25, 0), (25, 25), (94, 56)], false),
+        ("one piece twice.mp4", &[(50, 20), (50, 20)], false),
+    ] {
+        let file = dir.join(name);
+        std::fs::write(&file, with_edits(&whole, edits)).unwrap();
+        files.push((file, listed));
+    }
+    // No key frame is listed at the beginning: whether the pictures there can be decoded is in them.
+    let file = dir.join("no first key.mp4");
+    let mut bytes = whole;
+    let at = bytes.windows(4).rposition(|w| w == b"stss").unwrap() + 8;
+    let keys = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+    bytes[at..at + 4].copy_from_slice(&(keys - 1).to_be_bytes());
+    bytes.copy_within(at + 8..at + 4 + keys as usize * 4, at + 4);
+    std::fs::write(&file, bytes).unwrap();
+    files.push((file, false));
     // Sony's cameras list only every second of the key frames their packets say they are.
     let open = files.iter().find(|f| f.0.ends_with("open.mp4")).unwrap().0.clone();
     let mut bytes = std::fs::read(&open).unwrap();

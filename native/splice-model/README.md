@@ -193,6 +193,7 @@ before-state that removes the cause.
 | literal rate | a project storing a literal 23.976 / 29.97 / 59.94 measures with its float frame, 1 ppm off | reads the rational rate, the timeline rescaled (frames kept) | the recorded JavaScript edit on the migrated rational-rate project |
 | literal rate with a fade at a cut | both causes above and below | both | the same, the fade kept |
 | fade at a cut | a cut exactly at a fade's end bakes the fade into volume keys (its offset a hair short) | keeps the fade | the reference's state with the fade kept |
+| separated sound | a picture's own sound separated from it (Ctrl/Cmd+L) is switched on though the clip is disabled, and loses the crossfade or dip it came in with | the sound stays off, and comes in as it did | the reference's state with the picture's switch and transition on the sound |
 | clip marker at a clip's edge | a playhead exactly on a clip's edge: its float decides which clip is under it | picks by the exact time | the reference's marker on the clip splice-model picks, at that clip's source time |
 | ripple of an unmoved edge | a ripple trim that moves no edge still ripples by the clamped sliver, snapping synced sound onto the frame grid | no change | no change |
 | sub-tick keyframe time | interpolates with a key time that is not a whole tick (9/26 s) | keeps the key at its nearest tick | the same interpolation with the key at that tick |

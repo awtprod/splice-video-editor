@@ -548,7 +548,14 @@ pub fn span_range(
             if b <= a {
                 return Err("The Out point is before the In point.".into());
             }
-            Ok(Some((a, b.min(project.timeline_end()))))
+            // Marks past the end of the sequence leave nothing to export (not a negative length).
+            let b = b.min(project.timeline_end());
+            if b <= a {
+                return Err(
+                    "There is nothing between the In and Out points: they are past the end of the sequence.".into()
+                );
+            }
+            Ok(Some((a, b)))
         }
         Span::Selection => {
             let clips: Vec<_> = project.clips.iter().filter(|c| selection.contains(&c.id)).collect();
@@ -743,4 +750,39 @@ pub fn start(
         })
         .map_err(|e| format!("Could not start the export: {e}"))?;
     Ok(job)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// In and Out points past the end of the sequence leave nothing to export: said so, not a
+    /// negative length.
+    #[test]
+    fn marks_past_the_end_leave_nothing_to_export() {
+        let v = serde_json::json!({
+            "name": "Short", "width": 320, "height": 240, "fps": 24,
+            "media": [{"id": "m1", "name": "c", "src": "/none.mov", "type": "video", "duration": 3.0}],
+            "clips": [{"id": "c1", "mediaId": "m1", "type": "video", "track": 1, "start": 0.0, "duration": 3.0, "in": 0.0}]
+        });
+        let mut p = splice_model::migrate::open_any(&v.to_string()).unwrap().project;
+        let marks = |a: f64, b: f64| splice_model::schema::Marks {
+            mark_in: Time::from_secs_f64(a),
+            mark_out: Time::from_secs_f64(b),
+            extra: Default::default(),
+        };
+        let mut s = ExportSettings::new("x", Path::new("/tmp"));
+        s.span = Span::InOut;
+        p.marks = Some(marks(5.0, 10.0));
+        let past = ValidProject::check(p.clone()).unwrap();
+        let why = span_range(&past, Span::InOut, &[]).unwrap_err();
+        assert!(why.contains("nothing") && why.contains("past the end"), "{why}");
+        assert_eq!(seconds(&past, &[], &s), None);
+        // Starting at the very end is just as empty; a range that is in the sequence is not.
+        p.marks = Some(marks(3.0, 10.0));
+        assert!(span_range(&ValidProject::check(p.clone()).unwrap(), Span::InOut, &[]).is_err());
+        p.marks = Some(marks(1.0, 10.0));
+        let inside = ValidProject::check(p).unwrap();
+        assert_eq!(seconds(&inside, &[], &s), Some(2.0));
+    }
 }

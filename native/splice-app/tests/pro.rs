@@ -1495,6 +1495,8 @@ fn kept_resolve_projects_are_bounded_at_startup_and_shown_in_about() {
     std::fs::create_dir_all(config.join("autosave")).unwrap();
     std::fs::write(config.join("autosave/x.splice"), serde_json::json!({"resolveSource": {"sha256": c}}).to_string())
         .unwrap();
+    // What lies beside the autosaves (the mark of a run) is no project that cannot be read.
+    std::fs::write(config.join("autosave/live-1a2b.lock"), "").unwrap();
     let prefs = splice_app::prefs::Prefs { recent: vec![recent], ..Default::default() };
     prefs.save(&config).unwrap();
     let app = common::app(&dir);

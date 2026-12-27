@@ -2,6 +2,7 @@
 //! does not represent is listed in `compatibilityWarnings` with the timeline, track and clip it
 //! belongs to.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Map, Value as Json, json};
@@ -11,6 +12,24 @@ use super::source::Source;
 use crate::py;
 use crate::xml::Element;
 use crate::{Error, Result};
+
+thread_local! {
+    static NATIVE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `open`, reading Resolve projects as the native editor shows them: it has a switch for a
+/// disabled clip, so a clip disabled in Resolve opens disabled with its own opacity (the reference
+/// has no such switch and makes it transparent).
+pub fn for_native<T>(open: impl FnOnce() -> T) -> T {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            NATIVE.set(self.0);
+        }
+    }
+    let _back = Back(NATIVE.replace(true));
+    open()
+}
 
 /// Most tracks of each kind.
 pub const MAX_TRACKS: usize = 64;
@@ -214,9 +233,9 @@ pub fn fps_label(num: i64, den: i64) -> String {
 
 /// `timecode`.
 pub fn timecode(frame: i64, num: i64, den: i64) -> String {
-    let nominal = (py::round(num as f64 / den as f64, 0) as i64).max(1);
+    let nominal = (py::round(num as f64 / den as f64, 0) as u64).max(1);
     let sign = if frame < 0 { "-" } else { "" };
-    let frame = frame.abs();
+    let frame = frame.unsigned_abs();
     let (seconds, frames) = (frame / nominal, frame % nominal);
     format!("{sign}{:02}:{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60, frames)
 }
@@ -293,6 +312,8 @@ pub struct Model<'a> {
     handle_order: Vec<String>,
     /// Media some timeline uses.
     pub used_media: HashSet<String>,
+    /// Read for the native editor ([`for_native`]).
+    pub native: bool,
 }
 
 impl<'a> Model<'a> {
@@ -616,6 +637,7 @@ pub fn read(source: &Source) -> Result<Model<'_>> {
         name: String::new(),
         handle_order: vec![],
         used_media: HashSet::new(),
+        native: NATIVE.get(),
     };
     let project = &source.project;
     m.name = text(Some(project), "ProjectName").unwrap_or_else(|| "Resolve project".into());
@@ -808,7 +830,8 @@ impl Warnings {
         }
         g.count += 1;
         g.variants.insert(what);
-        if self.kept < MAX_DETAILS * 4 {
+        // (Past the budget, a group still keeps its first example: its line is built from it.)
+        if self.kept < MAX_DETAILS * 4 || g.texts.is_empty() {
             self.kept += 1;
             g.seen.insert(text.clone());
             g.texts.push((place, text));
@@ -1448,14 +1471,14 @@ pub fn to_splice(
                                 place,
                                 kind: kind.clone(),
                                 track: splice_track,
-                                start: start - start_frame,
+                                start: start.saturating_sub(start_frame),
                                 duration: duration as f64 + duration_fraction,
                                 style: text(Some(item), "PrettyType").or(Some(name.clone()).filter(|n| !n.is_empty())),
                                 id: item.get("DbId").map(str::to_string),
                             });
                             continue;
                         }
-                        let relative = start - start_frame;
+                        let relative = start.saturating_sub(start_frame);
                         if relative < 0 {
                             w.add(format!("{place}: the clip starts before the timeline start and is not imported."));
                             continue;
@@ -1641,13 +1664,15 @@ pub fn to_splice(
                         }
                         if disabled {
                             clip.insert("enabled".into(), Json::Bool(false));
-                            let before = clip.get("opacity").and_then(Json::as_f64).unwrap_or(100.0);
-                            clip.insert("opacity".into(), Json::from(0));
                             bump(&mut states, "disabled clips");
-                            w.add(format!(
+                            if !model.native {
+                                let before = clip.get("opacity").and_then(Json::as_f64).unwrap_or(100.0);
+                                clip.insert("opacity".into(), Json::from(0));
+                                w.add(format!(
                                 "{place}: the clip is disabled in Resolve. It opens marked disabled (exports leave it out or mark it off) and transparent, as Splice has no disabled switch yet; set its opacity back to {} % to show it.",
                                 py::fmt_g(before)
                             ));
+                            }
                         }
                         let partners = item_links(model, item)?;
                         let rid = item.get("DbId").filter(|r| !r.is_empty()).map(str::to_string);
@@ -2016,10 +2041,11 @@ fn transition(t: &Transition, clips: &mut [Map<String, Json>], seconds: &dyn Fn(
         return;
     };
     let cut = frames_of(&clips[incoming], 0);
-    let outgoing = same.iter().any(|&i| i != incoming && frames_of(&clips[i], 0) + frames_of(&clips[i], 1) == cut);
+    let outgoing =
+        same.iter().any(|&i| i != incoming && frames_of(&clips[i], 0).saturating_add(frames_of(&clips[i], 1)) == cut);
     let c = &mut clips[incoming];
     c.insert("transitionDuration".into(), py::num(seconds(length)));
-    c.insert("transitionBefore".into(), py::num(seconds((cut - start) as f64)));
+    c.insert("transitionBefore".into(), py::num(seconds(cut.saturating_sub(start) as f64)));
     if !outgoing {
         if t.kind == "video" && cut == start {
             c.insert("transition".into(), Json::from("fade"));

@@ -374,6 +374,114 @@ pub fn check_unwritten(
     Ok(())
 }
 
+/// A nested sequence's contents as the app holds them: through the same import and export the
+/// editor does, so snapped times, added defaults and the like cannot tell two reads apart. A
+/// child that does not import is compared as it is.
+fn settled(child: &Json, cuts: bool) -> Json {
+    let mut v = child.clone();
+    if cuts {
+        super::sounds::mark_cuts(&mut v);
+    }
+    if let Some(o) = v.as_object_mut() {
+        o.remove("premiereOriginal");
+        o.remove("premiereManaged");
+    }
+    let mut v = match splice_model::migrate::import_reference(&v, Default::default()) {
+        Ok(i) => splice_model::migrate::export_reference(&i.project),
+        Err(_) => v,
+    };
+    only_what_is_edited(&mut v);
+    v
+}
+
+/// Leaves of a nest (and the nests in it) what is an edit of its sequence. Its length follows from
+/// its clips, and of a media item only which one it is counts, as for the open sequence: Splice
+/// itself writes there what it finds out about a file (its colour, its length, a proxy).
+fn only_what_is_edited(nest: &mut Json) {
+    let Some(o) = nest.as_object_mut() else { return };
+    o.remove("duration");
+    let used: std::collections::HashSet<String> = (o.get("clips").and_then(Json::as_array).into_iter().flatten())
+        .filter_map(|c| c.get("mediaId").and_then(Json::as_str).map(str::to_owned))
+        .collect();
+    let Some(media) = o.get_mut("media").and_then(Json::as_array_mut) else { return };
+    media.retain(|m| m.get("id").and_then(Json::as_str).is_some_and(|id| used.contains(id)));
+    for m in media.iter_mut() {
+        if let Some(m) = m.as_object_mut() {
+            m.retain(|k, _| {
+                ["id", "name", "premiereItemUID", "path", "nestedSequence", "nestedProject"].contains(&k.as_str())
+            });
+        }
+        if let Some(inner) = m.get_mut("nestedProject") {
+            only_what_is_edited(inner);
+        }
+    }
+}
+
+fn close(a: &Json, b: &Json) -> bool {
+    match (a, b) {
+        (Json::Number(x), Json::Number(y)) => match (x.as_f64(), y.as_f64()) {
+            (Some(x), Some(y)) => (x - y).abs() < 1e-9,
+            _ => x == y,
+        },
+        (Json::Object(x), Json::Object(y)) => x.keys().chain(y.keys()).all(|k| match (x.get(k), y.get(k)) {
+            (Some(a), Some(b)) => close(a, b),
+            (a, b) => neutral(a) && neutral(b),
+        }),
+        (Json::Array(x), Json::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(a, b)| close(a, b)),
+        _ => a == b,
+    }
+}
+
+/// The name of the deepest nested sequence of `now` that is not what either of `was` has for the
+/// same sequence number, if any (all settled).
+fn changed_nest(now: &Json, was: [&Json; 2]) -> Option<String> {
+    let media = |p: &Json| p.get("media").and_then(Json::as_array).cloned().unwrap_or_default();
+    let was = was.map(media);
+    for m in media(now) {
+        let (Some(child), Some(n)) = (m.get("nestedProject").filter(|c| c.is_object()), m.get("nestedSequence")) else {
+            continue;
+        };
+        let [Some(a), Some(b)] = was.each_ref().map(|w| {
+            let same = w.iter().find(|w| w.get("nestedSequence") == Some(n));
+            same.and_then(|w| w.get("nestedProject")).filter(|c| c.is_object())
+        }) else {
+            continue;
+        };
+        if let Some(name) = changed_nest(child, [a, b]) {
+            return Some(name);
+        }
+        if !close(child, a) && !close(child, b) {
+            let name = m.get("name").and_then(Json::as_str).or_else(|| child.get("name").and_then(Json::as_str));
+            return Some(name.unwrap_or("").to_owned());
+        }
+    }
+    None
+}
+
+/// Refuse a save whose nested sequences were edited: the writer writes the one sequence open,
+/// so a change inside a nest would be dropped without a word. Each nest of `p` is compared, at
+/// every depth, with the same sequence of the `original` as opened (a project saved as
+/// `.splice` and opened again holds it the same way).
+pub fn check_nests(p: &Map<String, Json>, original: &Json) -> Result<()> {
+    // The nests of a project, settled one by one: the rest is checked by the other rules.
+    let settle = |media: Option<&Json>, cuts: bool| -> Json {
+        let nests = media.and_then(Json::as_array).into_iter().flatten();
+        let nests = nests.filter(|m| m.get("nestedProject").is_some_and(Json::is_object)).map(|m| {
+            let mut m = m.clone();
+            m["nestedProject"] = settled(&m["nestedProject"], cuts);
+            m
+        });
+        serde_json::json!({ "media": nests.collect::<Vec<_>>() })
+    };
+    let now = settle(p.get("media"), false);
+    let [plain, cut] = [false, true].map(|cuts| settle(original.get("media"), cuts));
+    // (Opened by the app, a sound that follows its picture's transition is marked "cut".)
+    match changed_nest(&now, [&plain, &cut]) {
+        Some(name) => Err(unwritten(&format!("Changes inside the nested sequence \"{name}\""))),
+        None => Ok(()),
+    }
+}
+
 /// Refuse any clip setting the writer would drop: on a clip of the `original` project, one that
 /// no longer reads as it did; on any other clip, one that is not at its default.
 pub fn check_clips(

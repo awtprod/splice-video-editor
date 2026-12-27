@@ -96,6 +96,110 @@ pub fn open_project(data: &[u8], index: i64, options: &OpenOptions) -> Result<Js
     open_parsed(&doc, &graph, data, index, &[], options)
 }
 
+/// A transition that belongs to the end of one clip alone (a fade out): neither the reference nor
+/// Splice reads it, since a transition is read from the clip it leads into.
+#[derive(Clone, Debug)]
+pub(super) struct Tail {
+    pub transition: usize,
+    pub clip: TrackItem,
+    /// Its track: sound or picture, and the number.
+    pub track: (bool, usize),
+}
+
+/// Every [`Tail`] of a sequence. (Where another clip starts at that cut, the transition is read as
+/// the one into it.)
+pub(super) fn tails(v: &View, sequence: &model::Sequence) -> Result<Vec<Tail>> {
+    let mut found = Vec::new();
+    for (audio, tracks) in [(false, &sequence.video), (true, &sequence.audio)] {
+        for (n, track) in tracks.iter().enumerate() {
+            for &transition in &track.transitions {
+                let e = v.obj(transition);
+                let tick = |p: &str| e.find_text(p).filter(|t| !t.is_empty()).map_or(Ok(0), model::py_int);
+                let cut = secs(tick("TransitionTrackItem/TrackItem/Start")? + tick("TransitionTrackItem/Alignment")?);
+                let mut clip = None;
+                let mut read = false;
+                for c in &track.clips {
+                    read |= (secs(v.start(c)?) - cut).abs() < 0.05;
+                    if (secs(v.end(c)?) - cut).abs() < 0.05 {
+                        clip = Some(c.clone());
+                    }
+                }
+                if let Some(clip) = clip.filter(|_| !read) {
+                    found.push(Tail { transition, clip, track: (audio, n) });
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The transitions in Premiere, of the sequence a project was opened on, that Splice does not show
+/// (those of titles, and those at the end of a clip), as lines for the reader of the project. They
+/// stay on a save back.
+pub fn unseen_transitions(project: &Json) -> Vec<String> {
+    let Some(raw) = project
+        .get("premiereOriginal")
+        .and_then(Json::as_str)
+        .and_then(|o| base64::engine::general_purpose::STANDARD.decode(o.as_bytes()).ok())
+    else {
+        return vec![];
+    };
+    // (The project is read a second time for it: only one that can have any.)
+    let mut clips = project.get("clips").and_then(Json::as_array).into_iter().flatten();
+    let titles = clips.any(|c| c.get("type").and_then(Json::as_str) == Some("title"));
+    let ends = |xml: &[u8]| std::str::from_utf8(xml).is_ok_and(|x| x.contains("<HasIncomingClip>false<"));
+    if !titles && !super::document::decompress(&raw).is_ok_and(|(xml, _)| ends(&xml)) {
+        return vec![];
+    }
+    let Ok(mut doc) = Document::from_bytes(&raw) else { return vec![] };
+    let Ok(graph) = model::parse(&mut doc) else { return vec![] };
+    let index = project.get("premiereSequence").and_then(Json::as_i64).unwrap_or(0);
+    let Some(sequence) = usize::try_from(index).ok().and_then(|i| graph.sequences.get(i)) else { return vec![] };
+    let ctx = Ctx { v: View { doc: &doc, g: &graph }, project_name: "source.prproj".into(), data: &raw };
+    let mut found = Vec::new();
+    for track in &sequence.video {
+        for item in &track.clips {
+            let source = graph.project_item(&doc, item);
+            if source.and_then(|s| graph.items[s].media_path.clone()).is_some() {
+                continue;
+            }
+            let Some(text) = ctx.v.component(item, "AE.ADBE Text") else { continue };
+            let mut probe = Map::new();
+            probe.insert("type".into(), Json::from("title"));
+            probe.insert("transition".into(), Json::from("none"));
+            if ctx.transition(track, item, &mut probe).is_err() || probe["transition"] == "none" {
+                continue;
+            }
+            let name = text
+                .params
+                .iter()
+                .find(|&&p| ctx.v.param_name(p) == "Source Text")
+                .and_then(|&p| ctx.v.param(p).text())
+                .unwrap_or_default();
+            let at = secs(ctx.v.start(item).unwrap_or(0));
+            found.push(format!(
+                "The title \"{name}\" (at {at:.2} s) has a transition in Premiere that Splice does not show. It \
+                 stays as it is when you save back; to change it, do it in Premiere."
+            ));
+        }
+    }
+    let ends: Vec<String> = (tails(&ctx.v, sequence).unwrap_or_default().iter())
+        .map(|t| {
+            let at = secs(ctx.v.end(&t.clip).unwrap_or(0));
+            format!("{}{} at {at:.2} s", if t.track.0 { 'A' } else { 'V' }, t.track.1 + 1)
+        })
+        .collect();
+    if !ends.is_empty() {
+        let more = if ends.len() > 5 { format!(" and {} more", ends.len() - 5) } else { String::new() };
+        found.push(format!(
+            "Transitions at the end of a clip (a fade out) are in Premiere, and Splice does not show them: {}{more}. \
+             Each stays at the end of its clip when you save back; to change one, do it in Premiere.",
+            ends[..ends.len().min(5)].join(", ")
+        ));
+    }
+    found
+}
+
 pub(crate) fn open_parsed(
     doc: &Document,
     graph: &Graph,

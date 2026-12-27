@@ -143,6 +143,20 @@ pub struct Prober {
 /// Peaks per second of sound.
 pub const PEAKS_PER_SECOND: u32 = 100;
 
+/// The most peaks kept for a file: a day of sound. A time stamp far past the end of a damaged or
+/// hostile file would otherwise make room for every second before it.
+pub const MOST_PEAKS: usize = 24 * 3600 * PEAKS_PER_SECOND as usize;
+
+/// The peak slot of sample `at` (`per_peak` samples to a slot): none before the start or past
+/// [`MOST_PEAKS`].
+pub(crate) fn peak_slot(at: i64, per_peak: i64) -> Option<usize> {
+    if at < 0 {
+        return None;
+    }
+    let slot = usize::try_from(at / per_peak.max(1)).ok()?;
+    (slot < MOST_PEAKS).then_some(slot)
+}
+
 impl Prober {
     /// Starts `workers` probe threads.
     pub fn new(workers: usize) -> Prober {
@@ -273,7 +287,7 @@ pub fn media_in_folder(dir: &Path) -> Vec<PathBuf> {
 fn length_of(a: &mut AudioDecoder) -> Time {
     let (rate, mut end) = (a.info().rate, 0i64);
     while let Ok(Some(b)) = a.next_block() {
-        end = end.max(b.first_sample + (b.samples.len() / b.channels.max(1) as usize) as i64);
+        end = end.max(b.first_sample.saturating_add(b.frames() as i64));
     }
     Time::from_ratio_round(i128::from(end), i128::from(rate.max(1))).unwrap_or(Time::ZERO)
 }
@@ -412,11 +426,8 @@ fn probe_until(path: &Path, cancel: &AtomicBool) -> Result<ProbeInfo, String> {
                         errors = 0;
                         let ch = b.channels.max(1) as usize;
                         for (i, frame) in b.samples.chunks_exact(ch).enumerate() {
-                            let at = b.first_sample + i as i64;
-                            if at < 0 {
-                                continue;
-                            }
-                            let slot = (at / per_peak) as usize;
+                            let at = b.first_sample.saturating_add(i as i64);
+                            let Some(slot) = peak_slot(at, per_peak) else { continue };
                             if slot >= peaks.len() {
                                 peaks.resize(slot + 1, 0.0);
                             }
@@ -425,7 +436,7 @@ fn probe_until(path: &Path, cancel: &AtomicBool) -> Result<ProbeInfo, String> {
                                 peaks[slot] = v.min(1.0);
                             }
                         }
-                        end = end.max(b.first_sample + b.frames() as i64);
+                        end = end.max(b.first_sample.saturating_add(b.frames() as i64));
                     }
                     Ok(None) => break,
                     Err(e) if !e.is_fatal() && errors < 64 => errors += 1,
@@ -568,6 +579,21 @@ fn display(v: f32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A time stamp far past the end of a sound file does not make room for every second before
+    /// it: peaks are kept for a day at most.
+    #[test]
+    fn peaks_are_bounded_whatever_the_time_stamps_say() {
+        let (rate, per_peak) = (48_000_i64, 480_i64);
+        assert_eq!(peak_slot(0, per_peak), Some(0));
+        assert_eq!(peak_slot(-1, per_peak), None);
+        assert_eq!(peak_slot(10 * rate, per_peak), Some(1000));
+        assert_eq!(peak_slot(3600 * rate, per_peak), Some(360_000));
+        for at in [24 * 3600 * rate, 1_000_000 * rate, i64::MAX] {
+            assert_eq!(peak_slot(at, per_peak), None, "at sample {at}");
+        }
+        assert_eq!(peak_slot(24 * 3600 * rate - 1, per_peak), Some(MOST_PEAKS - 1));
+    }
 
     /// A CinemaDNG folder is one item per sequence (it was one per frame, each the whole
     /// sequence); other media, single DNG stills and sequences in other folders stay separate.

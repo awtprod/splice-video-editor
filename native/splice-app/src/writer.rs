@@ -46,8 +46,9 @@ pub enum JobKind {
         /// Where to record the saved generation (read at startup to ignore stale recoveries).
         record: PathBuf,
     },
-    /// The recovery file, with its marker.
-    Autosave { marker: Recovery },
+    /// The recovery file, with its marker. `obsolete` are this run's recovery files that the
+    /// project written here replaces: deleted once it is on disk, never before.
+    Autosave { marker: Recovery, obsolete: Vec<PathBuf> },
 }
 
 /// One write.
@@ -241,7 +242,7 @@ fn run(jobs: Receiver<Envelope>) {
                         then,
                     });
                 }
-                JobKind::Autosave { marker } => {
+                JobKind::Autosave { marker, obsolete } => {
                     let result = result.and_then(|()| {
                         let marker_path = job.path.with_extension("json");
                         write_file(
@@ -253,6 +254,9 @@ fn run(jobs: Receiver<Envelope>) {
                     });
                     if result.is_ok() {
                         last.insert(job.path.clone(), job.generation);
+                        for file in obsolete {
+                            remove_recovery_if_not_newer(&file, job.generation);
+                        }
                     }
                     let result = result.map_err(|e| format!("autosave to {}: {e}", job.path.display()));
                     let _ = reply.send(WriteDone::Autosaved { generation: job.generation, result });
@@ -267,7 +271,7 @@ fn run(jobs: Receiver<Envelope>) {
 pub fn write_now(job: &WriteJob) -> Result<(), String> {
     let bytes = save_native(&job.project);
     write_file(&job.path, bytes.as_bytes(), job.generation, None)?;
-    if let JobKind::Autosave { marker } = &job.kind {
+    if let JobKind::Autosave { marker, .. } = &job.kind {
         let marker_path = job.path.with_extension("json");
         write_file(&marker_path, serde_json::to_string(marker).unwrap_or_default().as_bytes(), job.generation, None)?;
     }

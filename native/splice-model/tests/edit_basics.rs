@@ -857,6 +857,52 @@ fn an_inserted_freeze_makes_room_on_every_track_and_keeps_the_look_of_its_frame(
     assert_eq!(secs(next.clip("t").unwrap().start), 3.0);
 }
 
+/// A frozen frame shows every animated property as it was at that moment: the grade controls
+/// between two keys, before the first key and after the last, and the picture's other keys.
+#[test]
+fn an_inserted_freeze_holds_every_keyed_value_as_it_was_at_that_frame() {
+    let t = |s: f64, v: f64| json!({"time": s, "value": v});
+    let mut v = base();
+    v["clips"] = json!([v["clips"][0].clone()]);
+    v["clips"][0]["duration"] = json!(4);
+    v["clips"][0].as_object_mut().unwrap().remove("linkGroup");
+    v["clips"][0].as_object_mut().unwrap().remove("embeddedAudio");
+    v["clips"][0]["color"] = json!({"brightness": 100, "contrast": 100, "saturation": 100});
+    v["clips"][0]["keyframes"] = json!({
+        "brightness": [t(0.0, 100.0), t(4.0, 200.0)],
+        "contrast": [t(3.0, 180.0)],
+        "saturation": [t(0.0, 20.0), t(1.0, 60.0)],
+        "exposure": [t(1.0, -1.0), t(3.0, 1.0), t(3.5, 2.0)],
+        "temperature": [{"time": 0, "value": 10, "interp": "hold"}, t(3.0, 50.0)],
+        "opacity": [t(0.0, 100.0), t(4.0, 0.0)],
+        "x": [t(3.0, 25.0)],
+        "scale": [t(0.0, 100.0), t(1.0, 150.0), t(4.0, 50.0)],
+        "rotation": [t(0.0, 0.0), t(4.0, 90.0)]
+    });
+    let p = open(&v);
+    let before = &p.clip("v1").unwrap().keyframes.clone().unwrap();
+    let local = Time::from_secs(2);
+    let mut held = None;
+    let next = insert_freeze(&p, "v1", local, Time::from_secs(1), at(0.0), &mut Ids::counter("f"), &mut held)
+        .unwrap()
+        .unwrap();
+    let frozen = next.clip(&held.unwrap()).unwrap().keyframes.clone().unwrap();
+    let points = |keys: &[splice_model::schema::Keyframe]| -> Vec<_> {
+        keys.iter().map(splice_model::edit::curves::Point::of).collect()
+    };
+    for (name, keys) in before {
+        if name == "volume" || name == "speed" {
+            continue;
+        }
+        let wanted = curve_value(&points(keys), 2.0, f64::NAN);
+        let list = frozen.get(name).unwrap_or_else(|| panic!("{name}: no keys on the frozen clip"));
+        for t in [0.0, 0.5, 1.0] {
+            let got = curve_value(&points(list), t, f64::NAN);
+            assert!((got - wanted).abs() < 1e-9, "{name} at {t} s: {got} but the frame shows {wanted}");
+        }
+    }
+}
+
 #[test]
 fn a_replaced_clip_keeps_its_place_and_look_and_plays_the_new_source_from_its_in() {
     let mut v = base();

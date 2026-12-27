@@ -412,6 +412,12 @@ pub fn read_back(path: &Path, plan: &Plan, scratch: Option<&Path>) -> SResult<Ve
                     if want.disabled { "True" } else { "False" }
                 ));
             }
+            if let (Some(row), Some(media)) = (seed.row("Sm2TiItem", item_id)?, &want.media)
+                && !matches!(media, rows::Value::Null)
+                && rows::get(&row, "MediaRef") != media
+            {
+                differences.push(format!("{place}: points to other media than meant"));
+            }
             if let Some(row) = seed.row("Sm2TiItem", item_id)?
                 && matches!(rows::text(&row, "DbType"), Some(items::PICTURE) | Some(items::SOUND))
                 && let Some(partners) = &want.partners
@@ -419,6 +425,28 @@ pub fn read_back(path: &Path, plan: &Plan, scratch: Option<&Path>) -> SResult<Ve
                 let links: BTreeSet<String> = items::links_of(&row)?.into_iter().collect();
                 if links != *partners {
                     differences.push(format!("{place}: linked to {links:?}, meant {partners:?}"));
+                }
+                // Every link written goes to an item that is still there and links back (a link left as
+                // it was in the seed is the seed's own).
+                let seeds: Option<BTreeSet<String>> = exp
+                    .timeline
+                    .item(item_id)
+                    .and_then(|i| items::links_of(&i.3).ok())
+                    .map(|l| l.into_iter().collect());
+                for partner in links.iter().filter(|_| seeds.as_ref() != Some(&links)) {
+                    let there = seed.row("Sm2TiItem", partner)?;
+                    match there {
+                        None if exp.timeline.item(partner).is_some() => {
+                            differences.push(format!("{place}: linked to an item that is no longer there"));
+                        }
+                        Some(other)
+                            if exp.items.iter().any(|(i, _)| i == partner)
+                                && !items::links_of(&other)?.contains(item_id) =>
+                        {
+                            differences.push(format!("{place}: linked to an item that does not link back"));
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -545,6 +573,10 @@ impl<'h> Measurer<'h> {
 }
 
 impl FactsFor for Measurer<'_> {
+    fn plays(&self, media: &Map<String, Json>) -> Option<PathBuf> {
+        self.local(media).filter(|p| p.is_file())
+    }
+
     fn facts(&mut self, media: &Map<String, Json>, template: bool) -> (Option<Facts>, String) {
         let (local, resolve_path) = if template {
             let Some(entry) = self.local_of.get(&super::json::key(media.get("resolveMediaId"))).cloned() else {
@@ -791,6 +823,13 @@ fn stage_seed(
         return Err(SaveError::resolve(
             "Saving a project opened from a .drp needs a Resolve 21 project in this library to take the database layout \
              from.",
+        ));
+    }
+    // As for a library: the bytes held, not their name, say which version they are.
+    if source::file_sha256(kept).map_err(|e| SaveError::os(&e))? != sha {
+        return Err(SaveError::resolve(
+            "Splice's copy of the .drp this timeline came from is damaged or is not the version that was opened. Open \
+             the .drp again.",
         ));
     }
     let donor = schema_donor(projects)?;
