@@ -1186,7 +1186,7 @@ impl SpliceApp {
             }
             Action::SlipBack | Action::SlipForward => {
                 let id = self.primary().ok_or("Select a clip to slip.")?;
-                let speed = p.clip(&id).map_or(1.0, |c| c.speed());
+                let speed = p.clip(&id).map_or(1.0, |c| crate::timeline::slip_way(c) * c.speed());
                 let sign = if a == Action::SlipForward { 1.0 } else { -1.0 };
                 let delta = Time::from_secs_f64(sign * speed / rate.as_f64()).unwrap_or(Time::ZERO);
                 self.edit(|p, c, _| ops::slip_clip(p, &id, delta, c))?;

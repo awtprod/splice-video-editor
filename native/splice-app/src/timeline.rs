@@ -1381,7 +1381,7 @@ impl SpliceApp {
             Some(Drag::Fade(d)) => self.fade_release(d),
             Some(Drag::Automation(d)) => self.automation_release(d, project),
             Some(Drag::Slip { id, delta, .. }) if delta != Time::ZERO => {
-                let speed = project.clip(&id).map_or(1.0, |c| c.speed());
+                let speed = project.clip(&id).map_or(1.0, |c| slip_way(c) * c.speed());
                 let source = Time::from_secs_f64(-delta.as_secs_f64() * speed).unwrap_or(Time::ZERO);
                 self.pending.push(Command::Slip { id, delta: source });
             }
@@ -1416,6 +1416,13 @@ impl SpliceApp {
             _ => {}
         }
     }
+}
+
+/// Which way a change of a clip's source In moves its picture on the timeline: later source
+/// moves a forward clip's picture to the left, a reversed clip's to the right (so slipping goes
+/// the other way for it).
+pub(crate) fn slip_way(c: &splice_model::schema::Clip) -> f64 {
+    if c.is_reverse() { -1.0 } else { 1.0 }
 }
 
 /// The row a clip lands on when the grabbed clip moved `dr` rows (picture rows count upwards
