@@ -131,6 +131,17 @@ pub fn set_speed_ramp(p: &ValidProject, id: &str, keys: Option<Vec<Point>>, ripp
             ),
         );
     }
+    // Keys in time order, whatever order they came in: the length is worked out from them.
+    let keys = match keys {
+        Some(mut points) => {
+            if points.is_empty() || points.iter().any(|k| !k.time.is_finite() || !k.value.is_finite()) {
+                return fail(Code::InvalidSpeed, "A speed ramp needs keys with a time and a speed.");
+            }
+            points.sort_by(|a, b| a.time.total_cmp(&b.time));
+            Some(points)
+        }
+        None => None,
+    };
     let span = source_delta(clip, Time::ZERO, clip.duration).as_secs_f64();
     let ids: HashSet<&ClipId> = group.iter().map(|m| &m.id).collect();
     let old_end = clip.start + clip.duration;
@@ -165,8 +176,7 @@ pub fn set_speed_ramp(p: &ValidProject, id: &str, keys: Option<Vec<Point>>, ripp
                     Some(l) if l >= 1.0 / fps => l,
                     _ => return fail(Code::InvalidSpeed, "This ramp never plays the clip's source to its Out point."),
                 };
-                let mut ordered = points.clone();
-                ordered.sort_by(|a, b| a.time.total_cmp(&b.time));
+                let ordered = points.clone();
                 // Keys kept where they were (an edit of one key's speed or easing moves none).
                 let old = c.keyframes.as_ref().and_then(|k| k.get("speed")).cloned().unwrap_or_default();
                 let keys = super::curves::keys_keeping_times(&ordered, &old, rate);

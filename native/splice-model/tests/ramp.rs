@@ -121,3 +121,23 @@ fn a_ramp_and_its_removal_are_one_undo_step_each() {
     assert!(ed.project().clip("v").unwrap().ramp().is_none());
     assert_eq!(ed.project().clip("next").unwrap().start.as_secs_f64(), 4.0);
 }
+
+/// Keys that come in out of order, or not at all, give the same ramp as the same keys in order,
+/// or an error: never a panic and never a length worked out from the wrong key first.
+#[test]
+fn ramp_keys_given_out_of_order_or_empty_are_dealt_with() {
+    let p = open(&base());
+    let key = |t: f64, v: f64| ramp::point(t, v, None);
+    let sorted = vec![key(0.0, 100.0), key(4.0, 200.0)];
+    let unsorted = vec![key(4.0, 200.0), key(0.0, 100.0)];
+    let a = ramp::set_speed_ramp(&p, "v", Some(sorted), false, ctx()).unwrap().unwrap();
+    let b = ramp::set_speed_ramp(&p, "v", Some(unsorted), false, ctx()).unwrap().unwrap();
+    assert_eq!(a.clip("v").unwrap().duration, b.clip("v").unwrap().duration);
+    assert_eq!(a.clip("v").unwrap().keyframes, b.clip("v").unwrap().keyframes);
+    let none = ramp::set_speed_ramp(&p, "v", Some(vec![]), false, ctx()).unwrap_err();
+    assert_eq!(none.code, Code::InvalidSpeed);
+    let nan = ramp::set_speed_ramp(&p, "v", Some(vec![key(0.0, f64::NAN)]), false, ctx()).unwrap_err();
+    assert_eq!(nan.code, Code::InvalidSpeed);
+    // No keys at all play no source, whoever asks.
+    assert_eq!(ramp_source(&[], 3.0), 0.0);
+}
