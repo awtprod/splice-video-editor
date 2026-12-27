@@ -771,3 +771,32 @@ fn a_hidden_part_that_resolve_shows_is_a_warning() {
     let off = save("Off", json!({"color": {"secondaries": face}, "enabled": false}));
     assert!(off.get("warning").is_none(), "{off}");
 }
+
+/// A file in a Linux or macOS folder is written to the timeline with slashes all through,
+/// never a backslash in the middle (Resolve would read that as part of the file name).
+#[cfg(unix)]
+#[test]
+fn a_new_clip_from_a_posix_folder_is_written_with_a_posix_path() {
+    let Some(fx) = fixture("posix-path", false) else { return };
+    let mut project = fx.project();
+    let fps = project["fps"].as_f64().unwrap();
+    let new = fx.dir.join("new.wav");
+    std::fs::copy(&fx.snd, &new).unwrap();
+    project["media"].as_array_mut().unwrap().push(json!({"id": "mnew", "name": "new.wav",
+        "src": format!("file:{}", new.display()), "type": "audio"}));
+    project["clips"].as_array_mut().unwrap().push(json!({"id": "n1", "type": "audio", "track": -2, "start": 0.0,
+        "duration": 15.0 / fps, "in": 0, "mediaId": "mnew", "speed": 1}));
+    let mut payload = fx.payload(&project, "Posix", true);
+    payload["pathMap"] = json!([]);
+    payload["allow"] = json!({"unverifiedMedia": true});
+    let report = fx.save(&payload, Hooks::default()).unwrap();
+    let conn = Connection::open(path_of(&report)).unwrap();
+    let paths: Vec<String> = conn
+        .prepare("SELECT MediaFilePath FROM Sm2TiItem WHERE MediaFilePath LIKE '%new.wav'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(paths, vec![new.to_string_lossy().into_owned()]);
+}

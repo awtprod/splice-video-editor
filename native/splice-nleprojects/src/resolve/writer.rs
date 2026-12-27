@@ -1290,10 +1290,9 @@ impl<'w, 's> Writer<'w, 's> {
 
     fn facts_for_template(&mut self, clip: &ClipRows) -> Option<Facts> {
         let (folder, name) = mediapool::clip_name(clip).ok()?;
-        let sep = if folder.contains('\\') || (folder.len() > 1 && folder.as_bytes()[1] == b':') { "\\" } else { "/" };
         let mut m = Map::new();
         m.insert("resolveMediaId".into(), Json::from(clip.media_id()));
-        m.insert("templatePath".into(), Json::from(format!("{folder}{sep}{name}")));
+        m.insert("templatePath".into(), Json::from(items::media_path(&folder, &name)));
         self.facts_for.facts(&m, true).0
     }
 
