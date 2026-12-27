@@ -692,6 +692,18 @@ pub fn set_animated(c: &mut Clip, p: &Prop, on: bool, local: Time, frame: Time) 
     }
 }
 
+/// Puts a picture's scale, position and rotation back, with their keyframes (opacity is left).
+pub fn reset_position(c: &mut Clip) {
+    for name in ["scale", "x", "y", "rotation"] {
+        let p = prop_named(name).expect("a property of every picture");
+        if let Some(k) = c.keyframes.as_mut() {
+            k.shift_remove(name);
+        }
+        drop_empty(c, p);
+        set_static(c, p, p.neutral);
+    }
+}
+
 /// Sets a property at `local`: a keyframe once it is animated, the clip's own value otherwise.
 pub fn set_value(c: &mut Clip, p: &Prop, local: Time, value: f64, frame: Time) {
     if animated(c, p) {

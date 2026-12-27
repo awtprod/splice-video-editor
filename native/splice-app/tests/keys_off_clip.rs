@@ -109,3 +109,35 @@ fn an_animated_value_is_not_changed_with_the_playhead_off_the_clip() {
     at(&mut app, &b, 10);
     key(&mut app, &b, "exposure", KeyEdit::Value(1.5)).unwrap();
 }
+
+/// "Reset position" puts scale, position and rotation back and takes their keyframes, in one step;
+/// opacity and other keys stay.
+#[test]
+fn reset_position_takes_the_keys_of_the_position_and_leaves_opacity() {
+    let (mut app, _a, b) = two_clips("reset-position");
+    at(&mut app, &b, 5);
+    app.run(Command::SetLook(
+        b.clone(),
+        splice_model::edit::project_ops::ClipLook {
+            opacity: Some(40.0),
+            scale: Some(150.0),
+            rotation: Some(10.0),
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    for prop in ["x", "scale"] {
+        key(&mut app, &b, prop, KeyEdit::Animate(true)).unwrap();
+        at(&mut app, &b, 15);
+        key(&mut app, &b, prop, KeyEdit::Value(30.0)).unwrap();
+        at(&mut app, &b, 5);
+    }
+    key(&mut app, &b, "exposure", KeyEdit::Animate(true)).unwrap();
+    let depth = app.doc.editor.undo_depth();
+    app.run(Command::ResetPosition(b.clone())).unwrap();
+    let c = app.doc.project().clip(&b).unwrap().clone();
+    assert_eq!((c.opacity, c.transform.is_none()), (Some(40.0), true));
+    let left: Vec<&str> = c.keyframes.iter().flatten().map(|k| k.0.as_str()).collect();
+    assert_eq!(left, ["exposure"]);
+    assert_eq!(app.doc.editor.undo_depth(), depth + 1, "one step");
+}

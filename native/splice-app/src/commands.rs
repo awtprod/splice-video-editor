@@ -191,6 +191,8 @@ pub enum Command {
     AddTrack(TrackKind),
     RemoveTrack(TrackKind),
     SetLook(ClipId, ClipLook),
+    /// Scale, position and rotation back to neutral, their keyframes removed (opacity stays).
+    ResetPosition(ClipId),
     SetSpeed(ClipId, f64),
     /// A clip's speed ramp keys on it and its link group (`None`: the ramp removed); its length
     /// follows (rippling the clips after it when ripple mode is on).
@@ -786,6 +788,12 @@ impl SpliceApp {
             }
             Command::SetLook(id, look) => {
                 self.edit(|p, c, _| po::set_clip_look(p, &id, &look, c))?;
+            }
+            Command::ResetPosition(id) => {
+                if self.doc.project().clip(&id).is_some_and(|c| c.kind == ClipKind::Audio) {
+                    return Err("Sound clips have no picture to position.".into());
+                }
+                self.edit(|p, c, _| crate::grade::edit_clip(p, &id, c, crate::grade::reset_position))?;
             }
             Command::SetSpeed(id, speed) => {
                 self.edit(|p, c, _| ops::set_clip_speed(p, &id, speed, c))?;
