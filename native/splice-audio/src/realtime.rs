@@ -204,6 +204,8 @@ pub struct Shared {
     /// the blocks still queued when it was swapped in, and the switches built too late to play
     /// from their first block (feeder).
     build_us: AtomicU64,
+    /// Mixes made off the feeder.
+    builds: AtomicU64,
     lead_us: AtomicU64,
     queued_at_switch: AtomicU64,
     late_switches: AtomicU64,
@@ -310,6 +312,7 @@ impl Shared {
             switch_handed_ns: AtomicI64::new(0),
             switch_late_ns: AtomicI64::new(0),
             build_us: AtomicU64::new(0),
+            builds: AtomicU64::new(0),
             lead_us: AtomicU64::new(0),
             queued_at_switch: AtomicU64::new(0),
             late_switches: AtomicU64::new(0),
@@ -1000,6 +1003,8 @@ pub struct Stats {
     pub switch_lead_us: u64,
     pub queued_at_switch: u64,
     pub late_switches: u64,
+    /// Mixes built off the feeder; a change taken up in place ([`Engine::set_live`]) needs none.
+    pub builds: u64,
     /// Blocks the feeder rendered to bring a late mix up to its queue (0 unless the builder
     /// could not catch up after several tries).
     pub feeder_catch_up: u64,
@@ -1509,6 +1514,7 @@ impl Engine {
         s.underruns = self.shared.underruns.load(Ordering::Relaxed);
         s.switches = self.shared.switches.load(Ordering::Relaxed);
         s.switch_underruns = self.shared.switch_underruns.load(Ordering::Relaxed);
+        s.builds = self.shared.builds.load(Ordering::Relaxed);
         s.last_build_us = self.shared.build_us.load(Ordering::Relaxed);
         s.switch_lead_us = self.shared.lead_us.load(Ordering::Relaxed);
         s.queued_at_switch = self.shared.queued_at_switch.load(Ordering::Relaxed);
@@ -1643,6 +1649,7 @@ fn spawn_builder(
             if ok.is_ok() {
                 mark_rendered(&shared, ask.number);
             }
+            shared.builds.fetch_add(1, Ordering::Relaxed);
             let built = Built {
                 mixer,
                 number: ask.number,
