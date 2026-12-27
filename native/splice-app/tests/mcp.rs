@@ -551,7 +551,14 @@ fn a_project_is_edited_and_saved_without_a_window() {
     let export = |to: &Path| json!({ "preset": "prores_master", "path": to.display().to_string(), "range": "whole" });
     let said = c.call("export_video", export(&one)).expect("queued").to_string();
     assert!(said.contains("wait_for_exports"), "{said}");
-    let v = c.call("wait_for_exports", json!({})).expect("waited");
+    // (Each call waits 45 s at most: on a slow computer it is made again, as it says.)
+    let until = Instant::now() + Duration::from_secs(300);
+    let v = loop {
+        let v = c.call("wait_for_exports", json!({})).expect("waited");
+        if !["waiting", "running"].iter().any(|s| v["exports"][0]["state"] == *s) || Instant::now() > until {
+            break v;
+        }
+    };
     assert_eq!((&v["exports"][0]["state"], one.is_file()), (&json!("done"), true), "{v}");
     c.call("export_video", export(&two)).expect("queued");
     c.call("set_color", json!({ "clips": [clip], "changes": { "exposure": 0.2 } })).expect("graded");
