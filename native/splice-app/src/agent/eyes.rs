@@ -18,6 +18,7 @@ use splice_model::{ClipId, MediaId, Time, ValidProject};
 use splice_render::{Encoding, Gpu, ScopeData, ScopeSettings};
 
 use super::http::Wake;
+use super::tools::without_folders;
 use super::wire::Picture;
 
 /// Between the frames of a sheet, pixels.
@@ -26,6 +27,9 @@ const GAP: u32 = 4;
 const MEASURED: u32 = 960;
 /// Sound is looked at in steps of this many samples (10 ms).
 const STEP: usize = 480;
+
+/// The most quiet stretches that are listed.
+const STRETCHES: usize = 300;
 
 /// What is asked.
 pub enum Look {
@@ -152,7 +156,7 @@ fn draw(
             splice_engine::fonts::fonts().wait(Duration::from_secs(10));
             continue;
         }
-        let notes = report.notices.iter().map(|n| crate::notices::said(p, n)).collect();
+        let notes = report.notices.iter().map(|n| without_folders(&crate::notices::said(p, n))).collect();
         return Ok((texture, encoding, notes));
     }
 }
@@ -291,7 +295,7 @@ fn listen(
     let provider: Arc<dyn splice_audio::source::SourceProvider> =
         Arc::new(splice_audio::source::MediaProvider::new(move |m| resolver(m)));
     let mut mix = splice_audio::render::mixed(p, &provider, Some((from, to))).map_err(|e| e.to_string())?;
-    let warnings = mix.mixer().warnings.clone();
+    let warnings: Vec<String> = mix.mixer().warnings.iter().take(20).map(|w| without_folders(w)).collect();
     let m = loudness::measure(&mut mix, 0.0).map_err(|e| e.to_string())?;
     mix.rewind().map_err(|e| e.to_string())?;
     // The loudest sample of every step.
@@ -309,10 +313,8 @@ fn listen(
     let quiet_ones = silences(&peaks, 10f32.powf(quiet as f32 / 20.0), step, least.as_secs_f64());
     let start = from.as_secs_f64();
     let end = to.as_secs_f64();
-    let list: Vec<Value> =
-        quiet_ones.iter().map(|(a, b)| json!([round(start + a, 3), round((start + b).min(end), 3)])).collect();
     let level = |v: f64| if v.is_finite() { json!(round(v, 1)) } else { json!("silent") };
-    let v = json!({
+    let mut v = json!({
         "from": round(start, 3),
         "to": round(end, 3),
         "integratedLUFS": level(m.integrated),
@@ -320,10 +322,22 @@ fn listen(
         "loudnessRangeLU": level(m.range),
         "truePeakDBTP": level(m.true_peak),
         "quieterThanDBFS": quiet,
-        "quietStretches": list,
         "warnings": warnings,
     });
+    list_quiet(&mut v, &quiet_ones, start, end);
     Ok(Seen { text: v.to_string(), picture: None })
+}
+
+/// Puts the quiet stretches (in seconds after `start`) into the answer: as many as can be read, and
+/// where to listen on from for the others.
+fn list_quiet(v: &mut Value, all: &[(f64, f64)], start: f64, end: f64) {
+    let list = all.iter().take(STRETCHES);
+    let list: Vec<Value> = list.map(|(a, b)| json!([round(start + a, 3), round((start + b).min(end), 3)])).collect();
+    v["quietStretches"] = list.into();
+    if let Some((a, _)) = all.get(STRETCHES) {
+        v["quietStretchesInAll"] = json!(all.len());
+        v["goOnWith"] = json!({ "from": round(start + a, 3) });
+    }
 }
 
 /// The stretches of steps under `limit`, in seconds, that last `least` or more.
@@ -359,5 +373,17 @@ mod tests {
         assert_eq!(silences(&peaks, 0.01, 0.01, 0.3), [(0.0, 0.5), (0.85, 1.45)]);
         assert_eq!(silences(&peaks, 0.01, 0.01, 0.1).len(), 3);
         assert_eq!(silences(&[], 0.01, 0.01, 0.1), []);
+    }
+
+    #[test]
+    fn many_quiet_stretches_are_listed_in_parts() {
+        let all: Vec<(f64, f64)> = (0..5000).map(|i| (f64::from(i), f64::from(i) + 0.5)).collect();
+        let mut v = json!({});
+        list_quiet(&mut v, &all, 10.0, 5010.0);
+        assert_eq!(v["quietStretches"].as_array().map(Vec::len), Some(STRETCHES));
+        assert_eq!((&v["quietStretchesInAll"], &v["goOnWith"]["from"]), (&json!(5000), &json!(310.0)));
+        assert!(v.to_string().len() < 20_000);
+        list_quiet(&mut v, &all[..2], 10.0, 11.25);
+        assert_eq!(v["quietStretches"], json!([[10.0, 10.5], [11.0, 11.25]]));
     }
 }

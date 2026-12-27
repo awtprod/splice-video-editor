@@ -319,9 +319,10 @@ fn trouble(e: &ureq::Error, address: &Address) -> String {
     }
 }
 
-/// `text` without the key.
+/// A service's reason without the key, and not too long.
 fn hide(text: &str, key: Option<&str>) -> String {
-    key.filter(|k| !k.is_empty()).map_or_else(|| text.into(), |k| text.replace(k, "…"))
+    let text = key.filter(|k| !k.is_empty()).map_or_else(|| text.into(), |k| text.replace(k, "…"));
+    if text.chars().count() > 300 { text.chars().take(299).chain(['…']).collect() } else { text }
 }
 
 #[cfg(test)]
@@ -352,5 +353,14 @@ mod tests {
     fn an_error_is_shown_without_the_key() {
         assert_eq!(hide("Incorrect key sk-123 given", Some("sk-123")), "Incorrect key … given");
         assert_eq!(hide("Incorrect key", Some("")), "Incorrect key");
+    }
+
+    /// Cut to length first, the beginning of a key would be left in it.
+    #[test]
+    fn a_reason_is_cut_without_leaving_half_a_key() {
+        let key = "sk-0123456789abcdefghijklmnopqrstuvwxyz";
+        let body = serde_json::json!({ "error": { "message": format!("{} {key} is no key", "x".repeat(285)) } });
+        let said = hide(&error_text(&body).unwrap(), Some(key));
+        assert!(!said.contains("sk-") && said.chars().count() <= 300, "{said}");
     }
 }

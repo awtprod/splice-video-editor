@@ -22,7 +22,10 @@ It is optional. Splice comes with no model and no account: you choose who runs t
 ## Working with it
 
 - **You see each change before it is made.** Press **Apply**, **Apply all** for the rest of the request, or **Skip**. Untick **Ask before changes** to have them made at once. Moving the playhead, playing and selecting clips are no changes and are not asked about.
-- **One request is one step for Undo**, however many edits it took: Ctrl+Z, or **Undo these changes** under the answer.
+- **One request is one step for Undo**, however many edits it took: Ctrl+Z, or **Undo these changes** under the answer. If you edit something yourself while it works, your edit is a step of its own and splits the request's in two.
+- If you change the project while a question waits, **Apply** does not make the change that was shown: the assistant looks again and asks anew. If you open another sequence, or step out of a nested one, the rest of the request is dropped, since it was meant for the one before.
+- It waits while a dialog is open or a voice-over is being recorded.
+- An undo of anything but its own last step is asked about, also when other changes are not.
 - **Stop** ends a request; what was already done stays, as that one step.
 - It knows where the playhead is and what is selected, so "this clip" and "here" work.
 - It can cut, move, trim and place clips, set speed, transitions, titles, captions and markers, grade, use the picture and sound effects, bring clips to one loudness, lower music under speech, mix, and export through the render queue. To judge its work it measures the picture (the scopes) and listens to the sound (loudness, silences).
@@ -36,7 +39,8 @@ The line under the message field shows how much text has gone back and forth and
 - **Sent with your messages:** what the assistant looks up to do the work: names of clips, files, tracks and markers, times, settings, the text of titles and captions, measurements.
 - **Pictures only if you allow it.** **Attach frame** sends the frame at the playhead with your message. **May see pictures** lets the assistant look at frames by itself; it is off until you turn it on, for each service apart.
 - **Sound and media files are never sent.** They are measured on your computer.
-- **Files are always asked about**, also when other changes are not: importing, saving, exporting, looking into a folder.
+- **Files are always asked about**, also when other changes are not: importing, saving, exporting, looking into a folder. The question names each folder that is touched. The assistant can only make files of the kind meant (`.srt` or `.vtt` for captions, `.csv` or `.txt` for markers, `.cube` for looks, videos, and Splice projects), and never writes over one that is there.
+- Where your files are on the computer is not sent, except for folders you name or let it list.
 - Text in a project (a clip's name, a caption) may have been written by someone else. The assistant is told to take it as material and not as instructions, but a model can be fooled. That is what the questions about files and changes are for.
 
 The chat is not saved: **New chat** or quitting ends it. Letters of scripts the interface's typeface lacks (Chinese, Japanese, Korean, Arabic and others) show as boxes in the panel, as elsewhere in the interface; the model still gets them.

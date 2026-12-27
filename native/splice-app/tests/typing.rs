@@ -171,6 +171,22 @@ fn a_title_is_kept_when_another_clip_is_clicked() {
     assert_eq!(text(&h, &one), "Before a drag");
 }
 
+/// The assistant may change the same clip while its field is typed in.
+#[test]
+fn a_title_is_kept_when_the_assistant_changes_the_clip_meanwhile() {
+    use splice_app::agent::tools;
+    let (mut h, one, two) = two_titles("typing-assistant", Tab::Inspector);
+    fill(&mut h, "Text", "Typed over");
+    let bigger = serde_json::json!({ "clips": [one.as_str()], "scale": 150 });
+    tools::run(h.state_mut(), tools::named("set_picture").unwrap(), &bigger).map(|_| ()).unwrap();
+    steps(&mut h, 3);
+    let at = on_timeline(&h, &two);
+    click_at(&mut h, at);
+    assert_eq!((text(&h, &one), text(&h, &two)), ("Typed over".into(), "Two".into()));
+    let scale = h.state().doc.project().clip(&one).unwrap().transform.as_ref().and_then(|t| t.scale);
+    assert_eq!(scale, Some(150.0));
+}
+
 /// Clips that something else selects (a drop that has been read) take the inspector too.
 #[test]
 fn a_title_is_kept_when_another_clip_is_selected_meanwhile() {

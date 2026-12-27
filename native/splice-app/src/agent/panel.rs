@@ -5,7 +5,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use egui::{Align, Button, Key, KeyboardShortcut, Layout, Modifiers, RichText, TextEdit, Ui};
 
-use super::http::{Failure, list_models};
+use super::http::{Address, Failure, list_models};
 use super::keys::{Key as ApiKey, Known};
 use super::service::Service;
 use super::{Entry, Step, dollars, wire};
@@ -40,6 +40,8 @@ pub struct View {
     /// The key being typed, and the address and model being changed.
     key: String,
     address: Option<String>,
+    /// What is wrong with the address last given, which is not kept.
+    bad_address: Option<String>,
     model: Option<String>,
     models: Models,
     /// What `models` was asked of.
@@ -191,7 +193,14 @@ impl SpliceApp {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         let keys = self.keymap.keys_of(crate::keymap::Action::Undo);
-                        let r = ui.add_enabled(undoes, Button::new("Undo these changes").shortcut_text(keys));
+                        let parts = self.agent.in_parts();
+                        let text = if parts { "Undo the last of these changes" } else { "Undo these changes" };
+                        let mut r = ui.add_enabled(undoes, Button::new(text).shortcut_text(keys));
+                        if parts {
+                            r = r.on_hover_text(
+                                "You changed something in between. Undo again for what was before that.",
+                            );
+                        }
                         undo |= r.on_disabled_hover_text("The project has changed since.").clicked();
                     });
                 }
@@ -352,7 +361,7 @@ impl SpliceApp {
             let tokens = format!("{} tokens", thousands(usage.total() - usage.cached));
             let text = cost.map_or(tokens.clone(), |c| format!("{tokens}, {}", dollars(c)));
             ui.label(muted(&format!("This chat: {text}"))).on_hover_text(format!(
-                "{} read, {} written, and {} read again from the service's cache.",
+                "{} read, {} written, and {} read again from the service's cache. An answer that was stopped is not counted.",
                 thousands(usage.input + usage.stored),
                 thousands(usage.output),
                 thousands(usage.cached)
@@ -396,7 +405,7 @@ impl SpliceApp {
             });
         if self.prefs.assistant.service != before.service {
             let v = &mut self.agent.view;
-            (v.address, v.model, v.models) = (None, None, Models::None);
+            (v.address, v.model, v.models, v.bad_address) = (None, None, Models::None, None);
             v.key.clear();
         }
         ui.add_space(6.0);
@@ -422,6 +431,7 @@ impl SpliceApp {
             let other = a.service != before.service || a.model() != before.model() || a.address() != before.address();
             if other && !self.agent.log().is_empty() {
                 // (What one model said is not another's to go on from.)
+                self.stop_assistant();
                 self.agent.new_chat();
             }
             self.save_prefs();
@@ -444,12 +454,20 @@ impl SpliceApp {
         if r.lost_focus()
             && let Some(t) = self.agent.view.address.take()
         {
-            self.prefs.assistant.set_address(&t);
-            self.agent.view.models = Models::None;
+            // (What is no address is not kept: there may be a name and a password in it.)
+            self.agent.view.bad_address = Address::parse(&t).err().filter(|_| !t.trim().is_empty());
+            if self.agent.view.bad_address.is_none() {
+                self.prefs.assistant.set_address(&t);
+                self.agent.view.models = Models::None;
+            }
+        }
+        if let Some(e) = &self.agent.view.bad_address {
+            ui.add(egui::Label::new(RichText::new(e).color(theme::WARN)).wrap());
         }
         let own = service != Service::Other && self.prefs.assistant.address() != service.address();
         if own && ui.link("Back to the usual address").clicked() {
             self.prefs.assistant.set_address("");
+            self.agent.view.bad_address = None;
             self.agent.view.models = Models::None;
         }
         ui.add_space(6.0);

@@ -1370,9 +1370,11 @@ impl SpliceApp {
             return;
         }
         let results = self.take_dropped(results);
-        let mut new_items: Vec<Media> = Vec::new();
+        // (Those brought in for the assistant or another program apart from the user's.)
+        let mut new_items: [Vec<Media>; 2] = Default::default();
         let mut failures = Vec::new();
         for r in results {
+            let for_agent = r.media.is_none() && self.agent.coming.take(&r.path);
             match r.result {
                 Ok(info) => {
                     self.raw_again.answered(&r.path);
@@ -1396,23 +1398,39 @@ impl SpliceApp {
                         }
                         None => {
                             let id: MediaId = self.doc.editor.ids.fresh();
-                            new_items.push(media_item(&id, &info, self.bins.current.clone()));
+                            new_items[usize::from(!for_agent)].push(media_item(&id, &info, self.bins.current.clone()));
                             id
                         }
                     };
                     let before = self.probed.insert(id.clone(), info.clone());
                     self.raw_read_again(&id, before.as_ref(), &info);
                 }
-                Err(e) => failures.push(format!("{}: {e}", r.path.display())),
+                Err(e) => {
+                    if for_agent {
+                        let name = r.path.file_name().unwrap_or_default().to_string_lossy();
+                        self.agent.coming.failed.push(format!("{name}: {e}"));
+                    }
+                    failures.push(format!("{}: {e}", r.path.display()));
+                }
             }
         }
-        if !new_items.is_empty() {
+        for (i, new_items) in new_items.into_iter().enumerate().filter(|(_, n)| !n.is_empty()) {
             let n = new_items.len();
             let ids: Vec<MediaId> = new_items.iter().map(|m| m.id.clone()).collect();
             let no_picture = crate::probe::without_picture(ids.iter().filter_map(|i| self.probed.get(i)));
-            self.doc.editor.join(self.agent.importing());
-            let added = self.edit(|p, c, _| splice_model::edit::project_ops::add_media(p, new_items, c));
-            self.doc.editor.join(false);
+            let add =
+                |app: &mut SpliceApp| app.edit(|p, c, _| splice_model::edit::project_ops::add_media(p, new_items, c));
+            let added = if i > 0 {
+                add(self)
+            } else {
+                self.agent.coming.items.extend(ids.iter().cloned());
+                self.as_assistant(|app| {
+                    app.doc.editor.join(true);
+                    let added = add(app);
+                    app.doc.editor.join(false);
+                    added
+                })
+            };
             match added {
                 Ok(_) => {
                     let said = format!("Imported {n} item{}", if n == 1 { "" } else { "s" });

@@ -44,6 +44,9 @@ pub struct Editor {
     joined: Option<ValidProject>,
     /// What could be redone when that step began: it can again if the step is taken back.
     undone: Vec<ValidProject>,
+    /// The oldest step, gone for that one: it is back if the step is taken back.
+    dropped: Option<ValidProject>,
+    state: Arc<()>,
 }
 
 fn asked(p: &Project, plays: &dyn Fn(&Media) -> bool) -> bool {
@@ -185,7 +188,14 @@ impl Editor {
             joining: false,
             joined: None,
             undone: Vec::new(),
+            dropped: None,
+            state: Arc::default(),
         }
+    }
+    /// The same as long as nothing is edited, undone or redone. (What a file or a measurement
+    /// says of a clip changes the project, and is no edit.)
+    pub fn state(&self) -> &Arc<()> {
+        &self.state
     }
     /// The current project.
     pub fn project(&self) -> &ValidProject {
@@ -216,6 +226,7 @@ impl Editor {
             Some(next) => {
                 self.remember();
                 self.project = next;
+                self.state = Arc::default();
                 self.joined = self.joining.then(|| self.project.clone());
                 self.clamp_time();
                 Ok(true)
@@ -247,6 +258,9 @@ impl Editor {
         if began {
             self.history.pop();
             self.future = std::mem::take(&mut self.undone);
+            if let Some(oldest) = self.dropped.take() {
+                self.history.insert(0, oldest);
+            }
         }
         self.joined = (!began).then(|| before.clone());
         self.project = before.clone();
@@ -258,12 +272,11 @@ impl Editor {
             return;
         }
         self.history.push(self.project.clone());
-        if self.history.len() > HISTORY_LIMIT {
-            self.history.remove(0);
-        }
+        self.dropped = (self.history.len() > HISTORY_LIMIT).then(|| self.history.remove(0));
         self.undone = std::mem::take(&mut self.future);
         if !self.joining {
             self.undone.clear();
+            self.dropped = None;
         }
     }
     fn clamp_time(&mut self) {
@@ -315,8 +328,11 @@ impl Editor {
     /// Changes something that is no edit in every state, undone and redone ones too.
     fn revise(&mut self, f: &mut dyn FnMut(&Project) -> Option<Project>) -> bool {
         let (joined, mut any) = (self.at_joined(), false);
-        for state in
-            std::iter::once(&mut self.project).chain(&mut self.history).chain(&mut self.future).chain(&mut self.undone)
+        for state in std::iter::once(&mut self.project)
+            .chain(&mut self.history)
+            .chain(&mut self.future)
+            .chain(&mut self.undone)
+            .chain(&mut self.dropped)
         {
             if let Some(next) = f(state) {
                 *state = ValidProject::checked_edit(next);
@@ -364,6 +380,7 @@ impl Editor {
     pub fn undo(&mut self) -> bool {
         let Some(previous) = self.history.pop() else { return false };
         self.future.push(std::mem::replace(&mut self.project, previous));
+        self.state = Arc::default();
         self.clamp_time();
         true
     }
@@ -371,6 +388,7 @@ impl Editor {
     pub fn redo(&mut self) -> bool {
         let Some(next) = self.future.pop() else { return false };
         self.history.push(std::mem::replace(&mut self.project, next));
+        self.state = Arc::default();
         self.clamp_time();
         true
     }

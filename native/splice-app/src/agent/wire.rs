@@ -526,14 +526,14 @@ fn join_call(have: &mut Map<String, Value>, part: &Map<String, Value>) {
     }
 }
 
-/// The reason in a service's error, in its own words, on one line and not too long.
+/// The reason in a service's error, in its own words, on one line. (It is [`short`]ened where the
+/// key has been taken out of it: half a key would not be found.)
 pub fn error_text(body: &Value) -> Option<String> {
     // (Google's compatible service wraps it in a list.)
     let e = body.get(0).unwrap_or(body);
     let e = e.get("error").unwrap_or(e);
     let text = e.get("message").and_then(Value::as_str).or(e.as_str())?;
-    let line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    Some(if line.chars().count() > 300 { line.chars().take(299).chain(['…']).collect() } else { line })
+    Some(text.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 /// The models a service lists.
