@@ -236,6 +236,11 @@ pub fn range_profiles(
                 continue;
             }
             let inner = range_profiles(engine, child, lo, hi + 1, space, codec)?;
+            // Only titles, stills and other made pictures: they take the master's colour, as they do
+            // outside a nest.
+            if inner.is_empty() {
+                continue;
+            }
             let profile = match choose_program(space, codec, &inner)? {
                 Some(p) if p.signal == splice_render::SignalCurve::Hlg => (
                     splice_media::Transfer::Hlg,
@@ -453,9 +458,17 @@ pub fn check_footage_with(
         clips.into_iter().filter(|c| c.kind == ClipKind::Video && !seq.track_hidden(&c.kind, c.track)).collect();
     // A nest is rendered whole, as the reference renders its intermediate: its own clips are
     // checked over its whole length, once per nest an enabled clip in the range shows.
+    // How long before its start a clip is drawn: its dissolve's or wipe's part before the cut (what
+    // is left of one that was taken off says nothing), never before the timeline.
+    let lead = |clip: &splice_model::schema::Clip| match clip.transition_kind() {
+        Transition::Dissolve | Transition::Wipe | Transition::Native => {
+            clip.transition_before.unwrap_or(Time::ZERO).clamp(Time::ZERO, clip.start.max(Time::ZERO))
+        }
+        _ => Time::ZERO,
+    };
     let mut nests: Vec<&splice_model::schema::Media> = Vec::new();
     for clip in &picture {
-        if !clip.is_enabled() || !overlaps(clip.start - clip.transition_before.unwrap_or(Time::ZERO), clip.end()) {
+        if !clip.is_enabled() || !overlaps(clip.start - lead(clip), clip.end()) {
             continue;
         }
         let Some(m) = clip.media_id.as_deref().and_then(|id| seq.media_by_id(id)) else { continue };
@@ -490,12 +503,7 @@ pub fn check_footage_with(
         Ok(Some((end.as_secs_f64(), root.name.clone(), sub_in.as_secs_f64())))
     };
     for clip in &picture {
-        let before_time = match clip.transition_kind() {
-            Transition::Dissolve | Transition::Wipe | Transition::Native => {
-                clip.transition_before.unwrap_or(Time::ZERO).max(Time::ZERO).min(clip.start.max(Time::ZERO))
-            }
-            _ => Time::ZERO,
-        };
+        let before_time = lead(clip);
         // The clip draws from its transition's lead to its end; a tail it plays past its end for
         // the next clip's dissolve or wipe is checked with that clip (below), as the prior.
         // A switched-off clip draws nothing (not even as a transition's side), so its footage
@@ -516,7 +524,7 @@ pub fn check_footage_with(
         }
         let Some((actual, name, sub_in)) = length(clip)? else { continue };
         let speed = clip.speed();
-        let before = clip.transition_before.unwrap_or(Time::ZERO).as_secs_f64();
+        let before = before_time.as_secs_f64();
         let required = sub_in
             + clip.source_in.as_secs_f64()
             + match splice_model::edit::curves::ramp_points(clip) {
@@ -529,7 +537,6 @@ pub fn check_footage_with(
         if !matches!(clip.transition_kind(), Transition::Dissolve | Transition::Wipe | Transition::Native) {
             continue;
         }
-        let before = before.min(clip.start.as_secs_f64());
         let duration = clip
             .transition_duration
             .unwrap_or(plan::DEFAULT_TRANSITION)
@@ -928,6 +935,26 @@ mod tests {
         let mut on = p;
         on["clips"][0]["enabled"] = true.into();
         let err = checked(on, &[("m1", 1.0)]).unwrap_err();
+        assert!(err.to_string().contains("ends before this clip's out point"), "{err}");
+    }
+
+    /// The part before the cut of a dissolve that was taken off, or that is a fade now, is not drawn:
+    /// a reversed clip that reads up to its file's end needs no more of it.
+    #[test]
+    fn what_is_left_of_a_transition_that_was_taken_off_needs_no_footage() {
+        let p = |transition: &str, start: f64| {
+            serde_json::json!({
+                "name": "t", "width": 64, "height": 36, "fps": 24,
+                "media": [{"id": "m1", "name": "a.mov", "src": "/fake/a.mov", "type": "video", "duration": 10}],
+                "clips": [{"id": "c1", "mediaId": "m1", "type": "video", "track": 1, "start": start, "duration": 2,
+                    "in": 0, "reverse": true, "transition": transition, "transitionDuration": 1,
+                    "transitionBefore": 0.5}]
+            })
+        };
+        for (transition, start) in [("none", 2.0), ("fade", 2.0), ("dissolve", 0.0)] {
+            checked(p(transition, start), &[("m1", 2.0)]).unwrap_or_else(|e| panic!("{transition}: {e}"));
+        }
+        let err = checked(p("dissolve", 2.0), &[("m1", 2.0)]).unwrap_err();
         assert!(err.to_string().contains("ends before this clip's out point"), "{err}");
     }
 

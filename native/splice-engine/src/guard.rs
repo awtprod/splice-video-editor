@@ -29,7 +29,9 @@ use splice_model::schema::{Media, Project};
 /// What a write may replace.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Dest {
-    /// Nothing is there: the file to write (the path as the operating system resolves it).
+    /// Nothing is there, or only the file the operation is meant to write (`own` of
+    /// [`Guard::check`], which its own writer replaces; [`publish`] does not): the file to write (the
+    /// path as the operating system resolves it).
     New(PathBuf),
     /// Another file is there: replace it only after the user confirms.
     Replaces(PathBuf),
@@ -356,10 +358,11 @@ impl Guard {
         if f.ancestors().any(|d| d.join("Project.db").exists()) {
             return Err(format!("{} is inside a Resolve project: choose the library folder.", library.display()));
         }
-        for (p, what) in &self.protected {
-            if same_file(&f, p) {
-                return Err(format!("{} is {what}, not a Resolve library.", library.display()));
-            }
+        if let Some((_, what)) = self.held_by(&f) {
+            return Err(format!(
+                "{} holds {what}, so it is no Resolve library: choose the library folder.",
+                library.display()
+            ));
         }
         Ok(f)
     }
@@ -372,22 +375,27 @@ impl Guard {
         if f.ancestors().any(|d| d.join("Project.db").exists()) {
             return Err(format!("{} is part of a Resolve library, which Splice never writes.", folder.display()));
         }
-        for (p, what) in &self.protected {
-            let Some(dir) = resolve(p).ok().and_then(|r| r.parent().map(Path::to_path_buf)) else { continue };
-            let same = if dir.exists() && f.exists() {
-                same_file::is_same_file(&dir, &f).unwrap_or(false)
-            } else {
-                same_name(&dir, &f)
-            };
-            if same {
-                return Err(format!(
-                    "{} holds {what} ({}): choose another media folder, Splice will not write files beside the media it reads.",
-                    folder.display(),
-                    p.display()
-                ));
-            }
+        if let Some((p, what)) = self.held_by(&f) {
+            return Err(format!(
+                "{} holds {what} ({}): choose another media folder, Splice will not write files beside the media it reads.",
+                folder.display(),
+                p.display()
+            ));
         }
         Ok(f)
+    }
+
+    /// A protected file that is directly in `folder` (resolved), and what it is.
+    fn held_by(&self, folder: &Path) -> Option<(&Path, &str)> {
+        let in_it = |p: &Path| {
+            let Some(dir) = resolve(p).ok().and_then(|r| r.parent().map(Path::to_path_buf)) else { return false };
+            if dir.exists() && folder.exists() {
+                same_file::is_same_file(&dir, folder).unwrap_or(false)
+            } else {
+                same_name(&dir, folder)
+            }
+        };
+        self.protected.iter().find(|(p, _)| in_it(p)).map(|(p, what)| (p.as_path(), what.as_str()))
     }
 }
 
@@ -411,6 +419,26 @@ mod tests {
         publish(&Dest::Replaces(out.clone()), b"new").unwrap();
         assert_eq!((std::fs::read(&out).unwrap(), out.metadata().unwrap().mode() & 0o777), (b"new".to_vec(), 0o600));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A folder that holds what the project reads is no library to write into, by whatever name it is
+    /// given; one beside it is.
+    #[test]
+    fn a_folder_that_holds_the_projects_media_is_no_library() {
+        let dir = std::env::temp_dir().join(format!("splice-library-{}", std::process::id()));
+        let (footage, library) = (dir.join("footage"), dir.join("library"));
+        for d in [&footage, &library] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let clip = footage.join("clip.mov");
+        std::fs::write(&clip, "x").unwrap();
+        let mut guard = Guard::default();
+        guard.protect(clip, "the project's media clip.mov", false);
+        let refused = guard.check_library(&library.join("../footage"));
+        let taken = guard.check_library(&library);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(refused.unwrap_err().contains("holds the project's media clip.mov"));
+        assert!(taken.is_ok());
     }
 
     #[test]

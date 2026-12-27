@@ -1175,6 +1175,43 @@ fn a_mask_that_is_not_drawn_does_not_refuse_an_export_for_its_file() {
     let mut bypassed = p.clone();
     change(&mut bypassed, |c| c.effects.as_mut().unwrap().bypass = Some(true));
     assert_eq!(export(&bypassed), Ok(()), "effects bypassed");
+    // The window of a correction the same way, though the window itself is on.
+    let two = p.media[0].clone();
+    let mut w = f.project(0, json!({}));
+    f.follow(&mut w, WINDOW, 0, Way::Forward).unwrap();
+    w.media[0] = two;
+    assert_eq!(export(&w), Err(track::OTHER_FILE.to_string()), "a correction that is drawn");
+    let with = |f: &dyn Fn(&mut splice_model::secondary::Secondary)| {
+        let mut q = w.clone();
+        change(&mut q, |c| f(&mut c.color.as_mut().unwrap().secondaries.as_mut().unwrap()[0]));
+        q
+    };
+    assert_eq!(export(&with(&|s| s.enabled = Some(false))), Ok(()), "a correction switched off");
+    assert_eq!(export(&with(&|s| s.correction = None)), Ok(()), "a correction that changes nothing");
+}
+
+/// A mask tracked in the file that was under the clip before stays where it is, with one notice; a
+/// window tracked in the file there now follows it all the same.
+#[test]
+fn a_track_of_another_file_does_not_stop_the_clips_other_tracks() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("track-one-of-two");
+    let path = |t: f64| [120.0 + 9.0 * t, 180.0, 1.0, 0.0];
+    let slow = |t: f64| [120.0 + 4.0 * t, 180.0, 1.0, 0.0];
+    let f = film(&dir, "one.mp4", Moving { thing: &path, frames: 24, ..Default::default() }, &camera());
+    let g = film(&dir, "two.mp4", Moving { thing: &slow, frames: 24, ..Default::default() }, &camera());
+    let mut p = f.project(0, json!({}));
+    f.follow(&mut p, MASK, 0, Way::Forward).unwrap();
+    let mut on = g.project(0, json!({}));
+    g.follow(&mut on, WINDOW, 0, Way::Forward).unwrap();
+    let mut stale = None;
+    change(&mut p, |c| stale = MASK.of_mut(c).unwrap().track.clone());
+    set(&mut on, MASK, stale);
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let r = e.render_frame(&gpu, &on, 20, 640, 360, Strictness::Monitor).unwrap().2;
+    let moved: Vec<_> = r.placed[0].tracks.iter().map(|(t, a)| (*t, (a.apply(0.0, 0.0).0 * 640.0).round())).collect();
+    assert_eq!(moved, [(WINDOW, 80.0)]);
+    assert_eq!(r.notices.iter().filter(|n| n.to_string().contains(track::OTHER_FILE)).count(), 1);
 }
 
 /// A proxy that was refused for climbing out of the media root is no proxy: the original is the

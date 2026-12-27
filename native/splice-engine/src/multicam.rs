@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use splice_model::Project;
-use splice_render::{Affine, BlendSpace, Encoding, Gpu, GpuFrame, Layer};
+use splice_render::{Affine, BlendSpace, Gpu, GpuFrame, Layer};
 
 use crate::nest::{MulticamPosition, Nesting};
 use crate::plan::{self, Content, FramePlan, LayerPlan, Pick, SequenceId, Strictness, TransformValues};
@@ -92,6 +92,8 @@ impl Engine {
             self.begin_frame();
         }
         self.start_over();
+        // (Not as the engine's last picture was drawn, which may have been an export's.)
+        self.drawing = crate::Strictness::Monitor;
         let seq = plan::sequence(project, sequence)?;
         let media = seq
             .media_by_id(&position.media)
@@ -211,7 +213,8 @@ impl Engine {
                 let work = self.working_texture(gpu, w, h)?;
                 self.compositor_mut().compose(gpu, &work, &layers)?;
                 drop(layers);
-                self.to_linear(gpu, &work, target, Encoding::Signal)?;
+                let encoding = self.monitor_encoding();
+                self.to_linear(gpu, &work, target, encoding)?;
             }
         }
         self.finished()?;

@@ -815,3 +815,40 @@ fn a_cut_to_the_same_frame_does_not_keep_a_late_picture() {
     assert_eq!(r.sources[0].2, 44);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The resolution goes down while a clip plays and its last whole picture stays up until the first
+/// smaller one is there: it is not kept as the smaller one, which is what that frame shows at rest.
+#[test]
+fn a_whole_picture_that_stands_in_is_not_kept_as_a_reduced_one() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("play-stands-in");
+    let file = bars(&dir);
+    let p = project(json!({"name": "one", "width": 1920, "height": 1080, "fps": 24,
+        "media": [{"id": "m", "name": "m", "src": s(&file), "type": "video", "duration": 1}],
+        "clips": [{"id": "a", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0}]}));
+    let target = Compositor::target(&gpu, 960, 540).unwrap();
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let mut session = PlaybackSession::new(SequenceId::Main, 1.0);
+    session.hold_late = true;
+    for f in 0..6 {
+        session.render(&mut e, &gpu, &p, p.frame_rate.frames(f), &target).unwrap();
+    }
+    e.set_reduce(1);
+    session.wait = std::time::Duration::ZERO;
+    let r = session.render(&mut e, &gpu, &p, p.frame_rate.frames(6), &target).unwrap();
+    let up = r.sources[0].2;
+    assert!(up < 6, "the picture before stands in: {up}");
+    drop(session);
+    let at_rest = |e: &mut Engine| {
+        e.render(&gpu, &p, &SequenceId::Main, p.frame_rate.frames(up as i64), &target).unwrap();
+        texture(&gpu, &target)
+    };
+    let after = at_rest(&mut e);
+    let mut alone = Engine::new(&gpu, EngineOptions::default());
+    let whole = at_rest(&mut alone);
+    alone.set_reduce(1);
+    let reduced = at_rest(&mut alone);
+    assert!(whole != reduced, "the two sizes look different");
+    assert!(after == reduced, "frame {up} at rest is the reduced one");
+    let _ = std::fs::remove_dir_all(&dir);
+}

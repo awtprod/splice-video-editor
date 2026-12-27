@@ -1062,4 +1062,19 @@ fn nests_and_multicam_angles_decide_the_programme_as_the_reference_does() {
         "clips": [{"id": "c", "mediaId": "n", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0}]}));
     assert_eq!(program(&nested_hlg, hlg_space, 25).unwrap(), hlg_program, "HLG inside a nest");
     assert_eq!(program(&nested_hlg, source, 25).unwrap(), hlg_program);
+
+    // A nest of titles only has no colour of its own, as a title outside one: the HLG or PQ picture
+    // under it decides.
+    let titles = json!({"name": "titles", "width": 64, "height": 36, "fps": 25, "media": [],
+        "clips": [{"id": "t", "mediaId": null, "type": "title", "track": 1, "start": 0, "duration": 1, "in": 0,
+                   "title": "NAME"}]});
+    for (file_of, space, want) in
+        [(&hlg, hlg_space, hlg_program), (&hlg, source, hlg_program), (&pq, source, pq_program)]
+    {
+        let p = project(json!({"name": "e", "width": 64, "height": 36, "fps": 25,
+            "media": [file("m", file_of), nest_item("n", titles.clone(), 1.0)],
+            "clips": [{"id": "a", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0},
+                      {"id": "b", "mediaId": "n", "type": "video", "track": 2, "start": 0, "duration": 1, "in": 0}]}));
+        assert_eq!(program(&p, space, 25).unwrap(), want, "titles in a nest over HDR");
+    }
 }

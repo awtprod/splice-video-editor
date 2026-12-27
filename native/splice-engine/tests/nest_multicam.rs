@@ -523,3 +523,48 @@ fn the_viewer_shows_the_programs_frame_at_other_rates_speeds_and_reversed() {
         }
     }
 }
+
+/// The viewer shows an angle in the light the program shows it in, whatever the monitor is given,
+/// and by a monitor's rules also after an export used the engine.
+#[test]
+fn the_multicam_viewer_shows_an_angle_as_the_program_does() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("multicam-light");
+    let file = flat(&dir, "mid.mov", "0x506070", 64, 36);
+    let item = |id: &str| json!({"id": id, "name": id, "src": s(&file), "type": "video", "duration": 8});
+    // (A nest whose clip was never analysed: a notice on the monitor, a refusal in an export.)
+    let child = json!({"name": "child", "width": 64, "height": 36, "fps": 25, "media": [item("k")],
+        "clips": [{"id": "k", "mediaId": "k", "type": "video", "track": 1, "start": 0, "duration": 8, "in": 0,
+            "effects": {"stabilize": {"analysis": "0123456789abcdef0123456789abcdef", "tripod": true}}}]});
+    let p = project(json!({"name": "mc", "width": 64, "height": 36, "fps": 25,
+        "media": [item("m"), {"id": "n", "name": "n", "src": "", "type": "video", "duration": 8, "nestedSequence": "s-n",
+                      "nestedProject": child},
+                  {"id": "mc", "name": "MC", "src": "", "type": "video", "duration": 8,
+                      "multicam": {"angles": [{"mediaId": "m"}, {"mediaId": "n"}]}}],
+        "clips": [{"id": "a", "mediaId": "mc", "type": "video", "track": 1, "start": 0, "duration": 4, "in": 0,
+            "multicamAngle": 0}]}));
+    let time = splice_model::Time::from_secs(1);
+    let at = splice_engine::multicam_at(&p, None, time).expect("on the multicam clip");
+    let mut seen = Vec::new();
+    for monitor in [splice_engine::MonitorLight::Scene, splice_engine::MonitorLight::Display] {
+        let options = EngineOptions { monitor, stabilize_store: Some(dir.join("store")), ..Default::default() };
+        let mut e = Engine::new(&gpu, options);
+        let program = splice_render::Compositor::target(&gpu, 64, 36).unwrap();
+        e.render(&gpu, &p, &SequenceId::Main, time, &program).unwrap();
+        let (w, _, px) = splice_render::read_texture(&gpu, &program).unwrap();
+        let want = pixel(&px, w, 32, 18);
+        e.render_frame(&gpu, &p, 25, 64, 36, Strictness::Export).expect("the first angle exports");
+        let grid = splice_render::Compositor::target(&gpu, 640, 360).unwrap();
+        let report = e.render_multicam(&gpu, &p, &SequenceId::Main, &at, false, &grid).expect("a monitor's rules");
+        let (w, _, px) = splice_render::read_texture(&gpu, &grid).unwrap();
+        for tile in &report.tiles {
+            let [x, y, rw, rh] = tile.rect;
+            let is = pixel(&px, w, (x + rw / 2.0) as u32, (y + rh / 2.0) as u32);
+            for c in 0..3 {
+                assert!((is[c] - want[c]).abs() < 2e-3, "{monitor:?}, angle {}: {is:?} for {want:?}", tile.angle);
+            }
+        }
+        seen.push(want);
+    }
+    assert!((seen[0][0] - seen[1][0]).abs() > 0.01, "the two lights differ: {seen:?}");
+}

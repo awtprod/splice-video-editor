@@ -298,8 +298,11 @@ pub(crate) fn src_path(src: &str, media_root: Option<&std::path::Path>) -> Optio
     if let Some(rest) = decoded.strip_prefix("file://") {
         Some(rest.into())
     } else if let (Some(rest), Some(root)) = (decoded.strip_prefix("/media/"), media_root) {
-        // Stay inside the media root.
-        (!rest.split('/').any(|c| c == "..")).then(|| root.join(rest))
+        // Stay inside the media root: names under it, no way up, no root or drive of its own (which
+        // `join` would go to instead).
+        use std::path::Component;
+        let inside = |c: Component| matches!(c, Component::Normal(_) | Component::CurDir);
+        std::path::Path::new(rest).components().all(inside).then(|| root.join(rest))
     } else {
         Some(decoded.into())
     }
@@ -345,6 +348,22 @@ mod tests {
         }
         let found = media_paths(&media(serde_json::json!({"src": "/tmp/a%20b%C3%A9.mov"})), None);
         assert_eq!(found, vec![PathBuf::from("/tmp/a bé.mov")]);
+    }
+
+    #[test]
+    fn a_media_url_names_nothing_outside_the_media_root() {
+        let root = std::path::Path::new("/srv/media");
+        for src in ["/media/a.mov", "/media/day%201/a..b.mov", "/media/./a.mov"] {
+            assert!(src_path(src, Some(root)).is_some_and(|p| p.starts_with(root)), "{src}");
+        }
+        for src in ["/media/../x", "/media/a/../../x", "/media//etc/passwd", "/media/%2fetc/passwd", "/media/%2e%2e/x"]
+        {
+            assert_eq!(src_path(src, Some(root)), None, "{src}");
+        }
+        #[cfg(windows)]
+        for src in ["/media/..\\..\\x.mov", "/media/C:\\x.mov", "/media/C:x.mov", "/media/\\\\server\\share\\x.mov"] {
+            assert_eq!(src_path(src, Some(root)), None, "{src}");
+        }
     }
 
     #[test]
