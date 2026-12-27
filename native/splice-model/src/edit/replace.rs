@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::curves::{clip_keyframe_window, float_time, source_delta};
+use super::curves::{PRIMARY_COLOR_KEYS, Point, clip_keyframe_window, curve_value, float_time, source_delta};
 use super::ops::{
     Ctx, Outcome, base_clip, ensure_linked_editable, ensure_unblocked, has_sound, insert_space, source_at,
     source_selection, split_clips,
@@ -203,6 +203,24 @@ pub fn insert_freeze(
         k.shift_remove("volume");
         for list in k.values_mut() {
             list.retain(|key| key.time <= float_time(0.0, rate));
+        }
+        // A grade control keeps keys either side of the cut so a blend between graded pictures
+        // is right; a held frame has one value, the one the control had at that time.
+        for (name, list) in clip.keyframes.iter().flatten() {
+            if PRIMARY_COLOR_KEYS.contains(&name.as_str()) && !list.is_empty() {
+                let points: Vec<Point> = list.iter().map(Point::of).collect();
+                let value = curve_value(&points, local.as_secs_f64(), 0.0);
+                let key = Keyframe {
+                    time: Time::ZERO,
+                    value,
+                    interp: None,
+                    in_handle: None,
+                    out_handle: None,
+                    ease: None,
+                    extra: Extra::new(),
+                };
+                k.insert(name.clone(), vec![key]);
+            }
         }
         k.retain(|_, list| !list.is_empty());
         k
