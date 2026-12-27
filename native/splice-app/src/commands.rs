@@ -4,12 +4,13 @@
 //! the status bar. Tests and the edit fuzzer drive the application through this same layer.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use splice_model::edit::ops::{self, Ctx, Move, Outcome, PlaceMode, Placement, TrackPatch};
 use splice_model::edit::project_ops::{self as po, ClipLook, MediaPatch, MixPatch};
 use splice_model::edit::{Edge, Ids};
 use splice_model::editorial;
-use splice_model::schema::{ClipKind, MediaKind, SourceMarks, TrackKind, TrackRef};
+use splice_model::schema::{ClipKind, Media, MediaKind, SourceMarks, TrackKind, TrackRef};
 use splice_model::track;
 use splice_model::{ClipId, FrameRate, MediaId, ModelError, Time, ValidProject};
 
@@ -190,6 +191,8 @@ pub enum Command {
     AddTrack(TrackKind),
     RemoveTrack(TrackKind),
     SetLook(ClipId, ClipLook),
+    /// Scale, position and rotation back to neutral, their keyframes removed (opacity stays).
+    ResetPosition(ClipId),
     SetSpeed(ClipId, f64),
     /// A clip's speed ramp keys on it and its link group (`None`: the ramp removed); its length
     /// follows (rippling the clips after it when ripple mode is on).
@@ -638,7 +641,14 @@ impl SpliceApp {
                 let src = path.to_string_lossy().into_owned();
                 let patch = MediaPatch { src: Some(src), ..Default::default() };
                 // (An attached proxy goes along once a thread has looked whether this is the same clip.)
+                let old = po::source_of(self.doc.project().project(), &id);
                 self.edit(|p, c, _| po::update_media(p, std::slice::from_ref(&id), &patch, c))?;
+                // The sequences around an open nest hold copies too; they are no edit of theirs.
+                if let (Some(old), Some(new)) = (old, &patch.src) {
+                    for frame in &mut self.doc.nests {
+                        frame.parent.revise_media(&|m| po::relinked_copy(m, &id, &old, new));
+                    }
+                }
                 self.forget_media(&path);
                 self.prober.probe(path, Some(id));
             }
@@ -786,6 +796,12 @@ impl SpliceApp {
             Command::SetLook(id, look) => {
                 self.edit(|p, c, _| po::set_clip_look(p, &id, &look, c))?;
             }
+            Command::ResetPosition(id) => {
+                if self.doc.project().clip(&id).is_some_and(|c| c.kind == ClipKind::Audio) {
+                    return Err("Sound clips have no picture to position.".into());
+                }
+                self.edit(|p, c, _| crate::grade::edit_clip(p, &id, c, crate::grade::reset_position))?;
+            }
             Command::SetSpeed(id, speed) => {
                 self.edit(|p, c, _| ops::set_clip_speed(p, &id, speed, c))?;
             }
@@ -822,6 +838,7 @@ impl SpliceApp {
                 self.note_uncovered(&before);
             }
             Command::SetGrade(id, g) => {
+                self.refuse_keys_off_clip(&id, |clip| crate::grade::paste_grade(clip, &g))?;
                 let at = self.moving_at(&id);
                 self.edit(|p, c, _| {
                     crate::grade::edit_clip(p, &id, c, |clip| {
@@ -834,6 +851,7 @@ impl SpliceApp {
             Command::PickSecondary(id, correction, pick, at) => self.pick_secondary(&id, correction, pick, at)?,
             Command::Key { clip, prop, edit } => self.key_edit(&clip, prop, edit)?,
             Command::SetFx(id, fx) => {
+                self.refuse_keys_off_clip(&id, |clip| fx.apply(clip))?;
                 let at = self.moving_at(&id);
                 self.edit(|p, c, _| {
                     crate::grade::edit_clip(p, &id, c, |clip| {
@@ -954,11 +972,10 @@ impl SpliceApp {
         }
         let frame = self.doc.project().frame_rate.frame();
         let local = self.clip_local(&clip);
-        let inside = self.doc.editor.time >= clip.start && self.doc.editor.time < clip.start + clip.duration;
         let keying = matches!(edit, KeyEdit::Add | KeyEdit::Animate(true))
             || (matches!(edit, KeyEdit::Value(_)) && grade::animated(&clip, p));
-        if keying && !inside && p.group != grade::Group::Grade {
-            return Err("Move the playhead over the clip to set a keyframe there.".into());
+        if keying && !self.playhead_over(&clip) {
+            return Err(grade::KEY_OFF_CLIP.into());
         }
         let mut missing = false;
         self.edit(|pr, c, _| {
@@ -1539,7 +1556,21 @@ impl SpliceApp {
         let p = self.doc.project().clone();
         let mut relinked = 0;
         let mut ask = Vec::new();
-        for m in p.media.iter() {
+        // Every item of the pool, and those that only a nest holds (made while it was open): the
+        // first copy of each id speaks for the others that name the same file.
+        let mut items: Vec<Arc<Media>> = p.media.to_vec();
+        let mut at = 0;
+        while at < items.len() {
+            if let Some(nest) = items[at].nested_project.clone() {
+                for m in &nest.media {
+                    if !items.iter().any(|i| i.id == m.id) {
+                        items.push(m.clone());
+                    }
+                }
+            }
+            at += 1;
+        }
+        for m in &items {
             if self.resolve_media(m).is_some_and(|f| !f.proxy) || m.nested_project.is_some() || m.multicam.is_some() {
                 continue;
             }

@@ -18,6 +18,7 @@ use splice_app::monitor::MonitorView;
 use splice_app::program::Drawn;
 use splice_model::edit::ops::PlaceMode;
 use splice_model::edit::project_ops::{MediaPatch, update_media};
+use splice_model::input_color::InputColor;
 use splice_model::{FrameRate, MediaId, Time};
 use splice_testmedia as tm;
 
@@ -563,19 +564,19 @@ fn a_relinked_files_colour_outlives_what_happens_before_it_is_read() {
     let steps = app.doc.editor.undo_depth();
     common::wait_probes(&mut app);
     assert_eq!(inside(&app), "sony-slog3-cine");
-    // The two share an id: what is known of it is of the file the open sequence plays.
-    assert_eq!(app.probed[&ids[0]].path, wide, "outside");
+    // The two share an id and named the same file, so the relink inside reached the one outside.
+    assert_eq!(app.probed[&ids[0]].path, cine, "outside");
     app.run(Command::EnterNest(nest.clone())).unwrap();
     common::wait_probes(&mut app);
     assert_eq!((&app.doc.project().media[0].id, &app.probed[&ids[0]].path), (&ids[0], &cine), "inside");
     app.run(Command::ExitNest(0)).unwrap();
     common::wait_probes(&mut app);
-    assert_eq!(app.probed[&ids[0]].path, wide, "outside again");
-    relink(&mut app, &cine);
+    assert_eq!(app.probed[&ids[0]].path, cine, "outside again");
+    relink(&mut app, &wide);
     app.run(Command::EnterNest(nest.clone())).unwrap();
     common::wait_probes(&mut app);
     app.run(Command::ExitNest(0)).unwrap();
-    assert!(inputs(&app).contains(&"sony-slog3-cine (file)".to_string()), "{:?}", inputs(&app));
+    assert!(inputs(&app).contains(&"sony-slog3 (file)".to_string()), "{:?}", inputs(&app));
     assert_eq!(app.doc.editor.undo_depth(), steps + 1, "the relink's step alone");
 
     // Saved and closed before the answers, one of them inside the nest: asked again when opened.
@@ -591,7 +592,8 @@ fn a_relinked_files_colour_outlives_what_happens_before_it_is_read() {
     app.run(Command::Open(saved)).unwrap();
     common::settle(&mut app);
     assert!(inputs(&app).contains(&"sony-slog3-cine (file)".to_string()), "{:?}", inputs(&app));
-    assert_eq!(inside(&app), "sony-slog3");
+    // (The nest's copy was relinked with the one outside, to a copy of the cine file.)
+    assert_eq!(inside(&app), "sony-slog3-cine");
 }
 
 /// A nest copied before a file inside it has been read, and pasted into another project: the
@@ -854,7 +856,16 @@ fn a_file_chosen_for_a_lost_original_is_the_original() {
                 let m = &p.media[1].nested_project.as_ref().unwrap().media[0];
                 (m.src.clone(), m.original_src.clone(), m.input_color.clone())
             };
-            assert_eq!(inside(app.doc.project()), inside(&before), "{what}: a nest's copy is relinked in the nest");
+            let found_name = found.to_string_lossy().into_owned();
+            assert_eq!(
+                inside(app.doc.project()),
+                (
+                    found_name.clone(),
+                    Some(found_name),
+                    Some(InputColor { detected: true, ..InputColor::new("sony-slog3") })
+                ),
+                "{what}: a nest's copy is relinked with it"
+            );
             std::fs::copy(&proxy, &lost).unwrap();
             assert_eq!(playing(&app), Some((found.clone(), false)), "{what}: the lost one is back");
             std::fs::remove_file(&lost).unwrap();

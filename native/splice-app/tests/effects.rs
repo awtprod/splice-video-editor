@@ -1373,3 +1373,41 @@ fn an_idle_status_worker_with_a_finished_analysis_touches_no_file() {
     let (disk, _) = idle(&mut h);
     assert_eq!(disk, 0, "asked again more than once");
 }
+
+/// A running analysis belongs to its clip wherever the clip is in the document: stepping the clip
+/// into a compound clip (or into a nest, which leaves the open sequence) does not cancel it.
+#[test]
+fn an_analysis_of_a_clip_in_a_nest_is_not_cancelled() {
+    let _serial = serial();
+    let dir = common::scratch("fx-stab-nest");
+    let shaky = shaky(&dir);
+    let mut app = common::app(&dir);
+    let clip = one_clip(&mut app, &shaky);
+    app.run(Command::Analyse(clip.clone())).unwrap();
+    let id = app
+        .doc
+        .project()
+        .clip(&clip)
+        .and_then(|c| c.effects.clone())
+        .and_then(|e| e.stabilize)
+        .unwrap()
+        .analysis
+        .unwrap();
+    let started = Instant::now();
+    while app.analyses_running().is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(30), "the analysis did not start");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.analyses_running(), vec![id.clone()]);
+    app.run(Command::Nest("Compound".into())).unwrap();
+    assert!(app.doc.project().clip(&clip).is_none(), "the clip is in the nest now");
+    // Each frame, for as long as the analysis takes.
+    let deadline = Instant::now() + Duration::from_secs(300);
+    while !app.analyses_running().is_empty() {
+        app.effects_housekeeping();
+        assert!(Instant::now() < deadline, "the analysis did not end");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let store = app.stabilize_store();
+    assert!(store.join(&id).join("native-motion.json").is_file(), "it ran to its end");
+}

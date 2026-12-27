@@ -204,7 +204,10 @@ pub fn parse_srt(text: &str, mut fresh: impl FnMut() -> String) -> Result<Vec<Ca
         if times.len() != 2 {
             return fail(Code::InvalidCaptions, format!("Invalid timing in caption {}", i + 1));
         }
-        let (Some(start), Some(end)) = (srt_seconds(times[0]), srt_seconds(times[1])) else {
+        // Some tools put picture coordinates after the end time (`X1:63 X2:223 ...`): the end is the
+        // first word.
+        let end_word = times[1].split_whitespace().next().unwrap_or("");
+        let (Some(start), Some(end)) = (srt_seconds(times[0]), srt_seconds(end_word)) else {
             return fail(Code::InvalidCaptions, format!("Invalid SRT timecode in caption {}", i + 1));
         };
         let value = lines.join("\n").trim().to_string();
@@ -225,7 +228,10 @@ pub fn to_srt(p: &ValidProject) -> String {
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            format!("{}\n{} --> {}\n{}\n", i + 1, srt_timecode(c.start), srt_timecode(c.start + c.duration), c.text)
+            // A blank line would end the cue, so the text goes without them (as WebVTT's does).
+            let text =
+                c.text.replace('\r', "").split('\n').filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n");
+            format!("{}\n{} --> {}\n{}\n", i + 1, srt_timecode(c.start), srt_timecode(c.start + c.duration), text)
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -353,5 +359,28 @@ mod tests {
             "WEBVTT\n\n1\n00:00:00.500 --> 00:00:01.250\na → b\n\n2\n00:00:02.000 --> 00:00:03.000\none\ntwo\n\n"
         );
         assert_eq!(srt_timecode(Time::from_secs(3723)), "01:02:03,000");
+    }
+
+    /// A blank line ends a cue, so Export SRT leaves them out and the file reads back as written.
+    #[test]
+    fn exported_subrip_with_a_blank_line_in_a_caption_reads_back() {
+        let ctx = Ctx { time: Time::ZERO, selected: None, linking: true, block: None };
+        let v = serde_json::json!({"name": "t", "width": 1920, "height": 1080, "fps": 25, "media": [], "clips": []});
+        let p = crate::migrate::import_reference(&v, Default::default()).unwrap().valid().unwrap();
+        let p = add_caption(&p, "c".into(), Time::ZERO, ctx).unwrap().unwrap();
+        let patch = CaptionPatch { text: Some("one\n \ntwo".into()), ..Default::default() };
+        let p = update_caption(&p, "c", &patch, ctx).unwrap().unwrap();
+        let file = to_srt(&p);
+        assert_eq!(file, "1\n00:00:00,000 --> 00:00:02,000\none\ntwo\n");
+        let back = parse_srt(&file, || "b".into()).unwrap();
+        assert_eq!((back.len(), back[0].text.as_str()), (1, "one\ntwo"));
+    }
+
+    #[test]
+    fn coordinates_after_the_end_time_are_ignored() {
+        let file = "1\n00:00:01,000 --> 00:00:02,000 X1:63 X2:223 Y1:10 Y2:20\nHi\n";
+        let cues = parse_srt(file, || "a".into()).unwrap();
+        assert_eq!((cues[0].text.as_str(), cues[0].start), ("Hi", Time::from_secs(1)));
+        assert!((cues[0].duration.as_secs_f64() - 1.0).abs() < 1e-9);
     }
 }

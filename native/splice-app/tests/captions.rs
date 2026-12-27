@@ -319,3 +319,25 @@ fn keeping_existing_caption_files_writes_no_caption_file_at_all() {
     assert!(!vtt.exists(), "no WebVTT written: Keep means no caption files");
     assert!(h.query_by_label_contains("no caption files were written").is_some(), "the report says so");
 }
+
+/// At 29.97 fps one frame is 33.367 ms: the length field can be set to exactly that, though the
+/// field is read to the millisecond.
+#[test]
+fn a_caption_can_be_one_frame_long_at_29_97_fps() {
+    let _serial = serial();
+    let dir = common::scratch("captions-one-frame");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let rate = FrameRate::new(30000, 1001).unwrap();
+    app.run(Command::NewProject { name: "Frame".into(), width: 640, height: 360, rate }).unwrap();
+    app.run(Command::NewTitle { at: Time::ZERO }).unwrap();
+    app.run(Command::AddCaption).unwrap();
+    app.show_tab(Tab::Captions);
+    let mut h = harness(app, Some(rs), [1600.0, 1000.0]);
+    for _ in 0..4 {
+        h.step();
+    }
+    let frame = rate.frames(1).as_secs_f64();
+    set_number(&mut h, "Caption duration", 0, "0.01");
+    let got = cues(h.state())[0].1;
+    assert!((got - frame).abs() < 1e-9, "one frame, not 0.033 s: {got} (a frame is {frame})");
+}

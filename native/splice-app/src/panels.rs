@@ -1110,14 +1110,7 @@ impl SpliceApp {
         }
         self.sound_ui(ui, &clip);
         if ui.button("Reset position").clicked() {
-            look = ClipLook {
-                scale: Some(100.0),
-                x: Some(0.0),
-                y: Some(0.0),
-                rotation: Some(0.0),
-                opacity: Some(100.0),
-                ..Default::default()
-            };
+            self.pending.push(Command::ResetPosition(id.clone()));
             self.inspector.clip = None;
         }
         if look != ClipLook::default() {

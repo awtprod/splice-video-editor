@@ -91,7 +91,11 @@ impl SpliceApp {
                     self.knot_rows(ui, clip, keys, fps);
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("Add speed key at playhead").clicked() {
-                            self.add_speed_key(clip, Some(keys), local, fps);
+                            if self.playhead_over(clip) {
+                                self.add_speed_key(clip, Some(keys), local, fps);
+                            } else {
+                                self.notify_error(crate::grade::KEY_OFF_CLIP);
+                            }
                         }
                         if ui.button("Remove ramp").clicked() {
                             self.pending.push(Command::SetRamp(clip.id.clone(), None));

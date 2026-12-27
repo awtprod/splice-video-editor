@@ -71,11 +71,76 @@ enum Done {
     Wave(PathBuf, Option<Arc<Vec<f32>>>),
 }
 
+/// A result and the [`Forgotten`] generation its job began in; one that is not of the file any
+/// more is not shown ([`u64::MAX`]: nothing a forgotten file can change).
+type Sent = (Done, u64);
+
+/// The most files [`Forgotten`] remembers; a worker that missed more drops every decoder.
+const FORGOTTEN_KEPT: usize = 256;
+
+/// Files that changed or were let go, for the workers that keep decoders open: each worker looks
+/// at it before every job and drops the decoders that are out of date.
+#[derive(Default)]
+struct Forgotten {
+    /// Counts the changes.
+    generation: u64,
+    /// The files, each with the generation it brought.
+    files: VecDeque<(u64, PathBuf)>,
+    /// The generation that let every file go (the project was closed), and the oldest one that
+    /// [`Forgotten::files`] still tells of.
+    all: u64,
+    floor: u64,
+}
+
+/// What a worker is to drop.
+enum Release {
+    Nothing,
+    Some(Vec<PathBuf>),
+    All,
+}
+
+impl Forgotten {
+    fn file(&mut self, path: &Path) {
+        self.generation += 1;
+        self.files.push_back((self.generation, path.to_path_buf()));
+        while self.files.len() > FORGOTTEN_KEPT {
+            if let Some((g, _)) = self.files.pop_front() {
+                self.floor = g;
+            }
+        }
+    }
+
+    fn everything(&mut self) {
+        self.generation += 1;
+        self.all = self.generation;
+        self.files.clear();
+        self.floor = self.generation;
+    }
+
+    /// What a worker that has seen generation `seen` is to drop, and the generation it has seen then.
+    fn since(&self, seen: u64) -> (u64, Release) {
+        let what = if seen >= self.generation {
+            Release::Nothing
+        } else if seen < self.all.max(self.floor) {
+            Release::All
+        } else {
+            Release::Some(self.files.iter().filter(|(g, _)| *g > seen).map(|(_, p)| p.clone()).collect())
+        };
+        (self.generation, what)
+    }
+
+    /// Whether `path` was forgotten after a job began in generation `began`.
+    fn after(&self, path: &Path, began: u64) -> bool {
+        self.all > began || self.floor > began || self.files.iter().any(|(g, p)| *g > began && p == path)
+    }
+}
+
 struct Queue {
     jobs: Mutex<(VecDeque<Job>, bool)>,
     /// RAW: what is being made, while somebody wants it. (Locked under `jobs`.)
     now: Mutex<Option<ThumbKey>>,
     ready: Condvar,
+    forgotten: Mutex<Forgotten>,
     repaint: Mutex<Option<egui::Context>>,
     /// Its jobs wait (RAW: while something plays or is exported), and what is made is given up.
     held: AtomicBool,
@@ -88,6 +153,7 @@ impl Queue {
             jobs: Mutex::new((VecDeque::new(), false)),
             now: Mutex::new(None),
             ready: Condvar::new(),
+            forgotten: Mutex::new(Forgotten::default()),
             repaint: Mutex::new(None),
             held: AtomicBool::new(false),
             cancel: Default::default(),
@@ -108,8 +174,8 @@ pub struct Strips {
     queue: Arc<Queue>,
     /// Those of camera RAW clips, for a worker of their own ([`Strips::raw_with`] starts it).
     raw: Option<Arc<Queue>>,
-    tx: Sender<Done>,
-    rx: Receiver<Done>,
+    tx: Sender<Sent>,
+    rx: Receiver<Sent>,
     /// Asked for and not back yet, and in which frame last.
     pending: HashMap<ThumbKey, u64>,
     /// Frames drawn.
@@ -243,11 +309,20 @@ impl Strips {
         }
         self.give_up();
         let mut any = false;
-        while let Ok(done) = self.rx.try_recv() {
+        let queue = self.queue.clone();
+        while let Ok((done, began)) = self.rx.try_recv() {
             any = true;
             self.results += 1;
             self.tick += 1;
+            // What was decoded from a file that was forgotten meanwhile is not shown: asked again.
+            let old = |path: &Path| queue.forgotten.lock().is_ok_and(|f| f.after(path, began));
             match done {
+                Done::Thumb(key, _) if old(&key.path) => {
+                    self.pending.remove(&key);
+                }
+                Done::Wave(path, _) if old(&path) => {
+                    self.pending_waves.remove(&path);
+                }
                 Done::Thumb(key, thumb) => {
                     self.pending.remove(&key);
                     let tex = thumb.map(|t| {
@@ -284,6 +359,21 @@ impl Strips {
     /// The project was closed: no RAW picture of it is made any more.
     pub fn closed(&mut self) {
         self.give_up_asked_before(u64::MAX);
+        self.let_go(None);
+    }
+
+    /// Tells the workers that `path` (`None`: every file) is not to be read from open decoders
+    /// any more: each drops them before its next picture.
+    fn let_go(&self, path: Option<&Path>) {
+        if let Ok(mut f) = self.queue.forgotten.lock() {
+            match path {
+                Some(p) => f.file(p),
+                None => f.everything(),
+            }
+        }
+        // (Idle workers wake and let go.)
+        drop(self.queue.jobs.lock());
+        self.queue.ready.notify_all();
     }
 
     fn give_up_asked_before(&mut self, frame: u64) {
@@ -412,6 +502,7 @@ impl Strips {
 
     /// Forgets a file (relinked or changed).
     pub fn forget(&mut self, path: &Path) {
+        self.let_go(Some(path));
         self.thumbs.retain(|k, _| k.path != path);
         if let Some((Some(p), _)) = self.waves.remove(path) {
             self.wave_bytes -= p.len() * 4;
@@ -422,23 +513,60 @@ impl Strips {
 /// Decoders a worker keeps open.
 const OPEN_DECODERS: usize = 3;
 
-fn work(q: Arc<Queue>, tx: Sender<Done>) {
+/// How long an idle worker keeps its decoders (a file stays open while they are).
+const KEEP: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// What a worker does next.
+enum Step {
+    Job(Job, u64),
+    Release(Release),
+    Idle,
+}
+
+fn work(q: Arc<Queue>, tx: Sender<Sent>) {
     let mut decoders: Vec<(PathBuf, VideoDecoder)> = Vec::new();
+    // The [`Forgotten`] generation this worker has acted on.
+    let mut seen = 0;
     loop {
-        let job = {
+        let step = {
             let Ok(mut jobs) = q.jobs.lock() else { return };
             loop {
                 if jobs.1 {
                     return;
                 }
-                if let Some(j) = jobs.0.pop_front() {
-                    break j;
+                let (now, what) = q.forgotten.lock().map_or((seen, Release::Nothing), |f| f.since(seen));
+                seen = now;
+                if !matches!(what, Release::Nothing) {
+                    break Step::Release(what);
                 }
-                jobs = match q.ready.wait(jobs) {
-                    Ok(j) => j,
-                    Err(_) => return,
-                };
+                if let Some(j) = jobs.0.pop_front() {
+                    break Step::Job(j, now);
+                }
+                if decoders.is_empty() {
+                    jobs = match q.ready.wait(jobs) {
+                        Ok(j) => j,
+                        Err(_) => return,
+                    };
+                } else {
+                    let Ok((j, waited)) = q.ready.wait_timeout(jobs, KEEP) else { return };
+                    jobs = j;
+                    if waited.timed_out() && jobs.0.is_empty() {
+                        break Step::Idle;
+                    }
+                }
             }
+        };
+        let (job, began) = match step {
+            Step::Release(Release::All) | Step::Idle => {
+                decoders.clear();
+                continue;
+            }
+            Step::Release(Release::Some(files)) => {
+                decoders.retain(|(p, _)| !files.contains(p));
+                continue;
+            }
+            Step::Release(Release::Nothing) => continue,
+            Step::Job(job, began) => (job, began),
         };
         let done = match job {
             Job::Thumb(key) => {
@@ -454,7 +582,7 @@ fn work(q: Arc<Queue>, tx: Sender<Done>) {
                 Done::Wave(path, peaks)
             }
         };
-        if tx.send(done).is_err() {
+        if tx.send((done, began)).is_err() {
             return;
         }
         q.repaint();
@@ -576,6 +704,34 @@ mod tests {
         assert!(q.jobs.lock().unwrap().0.is_empty() && q.now.lock().unwrap().is_none());
         assert_eq!(s.pending(), 0);
         s.raw = None;
+    }
+
+    /// A picture decoded from a file that was forgotten meanwhile (relinked, or changed) is not shown;
+    /// one decoded after is.
+    #[test]
+    fn a_picture_of_a_forgotten_file_is_not_shown() {
+        let mut s = Strips::new(0);
+        let ctx = egui::Context::default();
+        let thumb = || crate::probe::Thumb { width: 1, height: 1, rgba: vec![255, 0, 0, 255] };
+        let key = |path: &str| Strips::key(Path::new(path), &Reading::default(), Time::ZERO, None, false);
+        let (old, other) = (key("/a/old.mp4"), key("/a/other.mp4"));
+        s.pending.extend([(old.clone(), 0), (other.clone(), 0)]);
+        s.tx.send((Done::Thumb(old.clone(), Some(thumb())), 0)).unwrap();
+        s.tx.send((Done::Thumb(other.clone(), Some(thumb())), 0)).unwrap();
+        s.forget(&old.path);
+        let began = s.queue.forgotten.lock().unwrap().generation;
+        s.tx.send((Done::Thumb(old.clone(), Some(thumb())), began)).unwrap();
+        s.pending.insert(old.clone(), 0);
+        s.take(&ctx);
+        assert!(s.thumbs.contains_key(&other), "another file's picture is kept");
+        assert!(s.thumbs.contains_key(&old), "the one decoded after the change is shown");
+        // Before the change only: dropped, and asked for again at the next draw.
+        s.forget(&old.path);
+        s.tx.send((Done::Thumb(old.clone(), Some(thumb())), began)).unwrap();
+        s.pending.insert(old.clone(), 0);
+        s.thumbs.remove(&old);
+        s.take(&ctx);
+        assert!(!s.thumbs.contains_key(&old) && !s.pending.contains_key(&old));
     }
 
     #[test]

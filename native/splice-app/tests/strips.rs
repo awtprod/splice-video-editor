@@ -86,3 +86,85 @@ fn a_worker_that_dies_is_reported_not_waited_for_forever() {
         "a dead worker is reported as failed"
     );
 }
+
+/// How many of this process's open files are `path`, and how many are such a file that was
+/// replaced (the system names those "(deleted)"). Linux only.
+#[cfg(target_os = "linux")]
+fn open_files(path: &std::path::Path) -> (usize, usize) {
+    let links: Vec<String> = std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
+        .map(|l| l.to_string_lossy().into_owned())
+        .collect();
+    let name = path.to_string_lossy().into_owned();
+    let same = links.iter().filter(|l| **l == name).count();
+    let replaced = links.iter().filter(|l| **l == format!("{name} (deleted)")).count();
+    (same, replaced)
+}
+
+#[cfg(target_os = "linux")]
+fn picture(path: &std::path::Path, colour: &str) {
+    let tmp = path.with_extension("new.mp4");
+    let source = format!("color=c={colour}:s=320x180:r=24:d=1");
+    splice_testmedia::ffmpeg(&["-f", "lavfi", "-i", &source, "-c:v", "libx264", tmp.to_str().unwrap()]);
+    std::fs::rename(&tmp, path).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+fn made(strips: &mut Strips, path: &std::path::Path) {
+    let ctx = egui::Context::default();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        strips.take(&ctx);
+        if strips.thumb(path, &Reading::default(), Time::ZERO, None, false).is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("no thumbnail");
+}
+
+/// A file replaced under the same name, and told so (`forget`), is not read from the decoder a
+/// worker kept: the old file is let go before the next picture.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_forgotten_file_is_let_go_by_the_workers() {
+    let dir = common::scratch("strips-forget");
+    let path = dir.join("clip.mp4");
+    picture(&path, "red");
+    let mut strips = Strips::new(1);
+    made(&mut strips, &path);
+    assert_eq!(open_files(&path), (1, 0), "the worker keeps its decoder");
+    picture(&path, "blue");
+    assert_eq!(open_files(&path), (0, 1), "the old file is still held");
+    strips.forget(&path);
+    made(&mut strips, &path);
+    assert_eq!(open_files(&path), (1, 0), "the new file is read, the old one let go");
+}
+
+/// A closed project's footage is not held open by the workers, and a worker with nothing to do
+/// lets its decoders go after a few seconds.
+#[cfg(target_os = "linux")]
+#[test]
+fn workers_do_not_hold_files_open_when_closed_or_idle() {
+    let dir = common::scratch("strips-idle");
+    let (a, b) = (dir.join("a.mp4"), dir.join("b.mp4"));
+    picture(&a, "red");
+    picture(&b, "green");
+    let mut strips = Strips::new(1);
+    made(&mut strips, &a);
+    assert_eq!(open_files(&a).0, 1);
+    strips.closed();
+    let until = Instant::now() + Duration::from_millis(1500);
+    while open_files(&a).0 > 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(open_files(&a).0, 0, "let go when the project is closed");
+    made(&mut strips, &b);
+    assert_eq!(open_files(&b).0, 1);
+    let until = Instant::now() + Duration::from_secs(10);
+    while open_files(&b).0 > 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(open_files(&b).0, 0, "let go when idle");
+}

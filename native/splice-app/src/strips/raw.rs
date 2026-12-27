@@ -177,7 +177,7 @@ struct Open {
     films: Vec<(PathBuf, VideoDecoder)>,
 }
 
-pub(super) fn work(q: &Queue, tx: &Sender<Done>, view: &View, dir: PathBuf) {
+pub(super) fn work(q: &Queue, tx: &Sender<super::Sent>, view: &View, dir: PathBuf) {
     let mut store = Store { dir, written: 0 };
     let mut open = Open { reader: None, films: Vec::new() };
     loop {
@@ -222,7 +222,7 @@ pub(super) fn work(q: &Queue, tx: &Sender<Done>, view: &View, dir: PathBuf) {
             }
             continue;
         }
-        if tx.send(Done::Thumb(key, thumb)).is_err() {
+        if tx.send((Done::Thumb(key, thumb), u64::MAX)).is_err() {
             return;
         }
         q.repaint();
