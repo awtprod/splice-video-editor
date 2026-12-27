@@ -1060,6 +1060,10 @@ impl SpliceApp {
                     let f = crate::sound_fx::field(ui, ui.scope_id().with(&id), v, crate::mixer::percent_db);
                     f.response.labelled_by(l.id);
                     v = f.live;
+                    if let Some(v) = f.held {
+                        let edit = crate::commands::KeyEdit::Value(v);
+                        self.hear(&Command::Key { clip: id.clone(), prop: prop.name, edit });
+                    }
                     f.set.is_some()
                 } else {
                     let r = ui

@@ -52,6 +52,10 @@ pub struct Prefs {
     pub use_proxies: bool,
     /// Where proxies go (`None`: beside these preferences).
     pub proxy_folder: Option<PathBuf>,
+    /// The input voice-overs are recorded from, by name (`None`: the default), and where to
+    /// (`None`: beside the project).
+    pub voice_input: Option<String>,
+    pub voice_folder: Option<PathBuf>,
     /// How often a proxy's width and height are halved.
     pub proxy_halvings: u8,
     pub proxies_on_import: crate::proxies::OnImport,
@@ -89,6 +93,8 @@ impl Default for Prefs {
             full_screen_on: None,
             use_proxies: false,
             proxy_folder: None,
+            voice_input: None,
+            voice_folder: None,
             proxy_halvings: 1,
             proxies_on_import: Default::default(),
             title_looks: Vec::new(),

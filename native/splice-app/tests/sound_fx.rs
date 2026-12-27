@@ -20,7 +20,7 @@ use splice_model::edit::Edge;
 use splice_model::edit::ops::PlaceMode;
 use splice_model::edit::project_ops::ClipSound;
 use splice_model::schema::{AudioFx, ChannelMap, Clip};
-use splice_model::{FrameRate, Time};
+use splice_model::{FrameRate, Time, ValidProject};
 
 /// One software GPU: one test at a time (Windows' is slow enough for a wait to time out).
 fn serial() -> std::sync::MutexGuard<'static, ()> {
@@ -236,6 +236,7 @@ fn the_panel_shapes_a_clip_a_track_and_the_master_in_the_export() {
     h.step();
     h.step();
     assert!(h.state().visible.contains(&Tab::SoundFx));
+    reveal(&mut h, Role::Button, "Add band");
     h.get_by_label("Add band").click();
     h.step();
     h.step();
@@ -601,6 +602,135 @@ fn an_effect_changed_while_playing_is_heard_without_a_gap() {
     assert!((boosted - start - 12.0).abs() < 0.3 && (lowered - boosted + 24.0).abs() < 0.5);
     assert_eq!(after.switch_underruns, stats.switch_underruns, "no gap");
     assert!(h.state().transport.rate == 1.0, "still playing");
+    h.state_mut().stop_program();
+}
+
+/// Every setting of every effect is inside the panel as wide as it opens.
+#[test]
+fn no_setting_is_cut_off_at_the_panels_edge() {
+    use egui_kittest::kittest::NodeT;
+    let _serial = serial();
+    let Some((mut h, _dir)) = sounding("fx-edge", SINE, SINE, 2) else { return };
+    let set = serde_json::json!({
+        "hum": {"strength": 30}, "denoise": {}, "gate": {}, "pitch": {"semitones": -12}, "deess": {"amount": 24},
+        "comp": {"makeup": 36}, "echo": {"amount": 100, "time": 2000}, "reverb": {"amount": 100, "predelay": 200},
+        "limiter": {"ceiling": -24, "release": 1000}
+    });
+    let id = clip(&h).id;
+    let fx: AudioFx = serde_json::from_value(set).unwrap();
+    h.state_mut().run(Command::SoundFx(FxTarget::Clip(id), Some(Box::new(fx)))).unwrap();
+    h.state_mut().show_tab(Tab::SoundFx);
+    h.step();
+    h.step();
+    let right = h.ctx.content_rect().right();
+    let mut seen = 0;
+    for n in h.get_all_by_role(Role::SpinButton) {
+        let r = n.rect();
+        assert!(r.right() <= right, "{:?} ends at {} of {right}", n.accesskit_node().label(), r.right());
+        seen += 1;
+    }
+    assert!(seen >= 29, "{seen} settings are shown");
+}
+
+/// A control held while the program plays is heard where it stands, before it is let go; the
+/// project does not change until it is, and then once; let go with Escape, all is as it was.
+#[test]
+fn a_control_held_while_playing_is_heard_before_it_is_let_go() {
+    let _serial = serial();
+    let Some((mut h, _dir)) = sounding("fx-held", SINE, SINE, 60) else { return };
+    let set = serde_json::json!({
+        "eq": {"bands": [{"type": "peak", "freq": 1000, "q": 1, "gain": 0.5}]},
+        "limiter": {"ceiling": 0}, "reverb": {"amount": 0, "size": 20}
+    });
+    let fx: AudioFx = serde_json::from_value(set).unwrap();
+    let id = clip(&h).id;
+    h.state_mut().run(Command::SoundFx(FxTarget::Clip(id), Some(Box::new(fx)))).unwrap();
+    h.state_mut().show_tab(Tab::SoundFx);
+    h.state_mut().play_program(1.0);
+    step_until(&mut h, "the sound", |a| a.levels.tracks.get(&-1).is_some_and(|l| *l > 0.05));
+    let run = |h: &mut Harness<'_, SpliceApp>, s: f64| {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs_f64(s) {
+            h.step();
+        }
+    };
+    let level = |h: &Harness<'_, SpliceApp>| h.state().sound_fx.loudness.unwrap().momentary;
+    // The level once the meter stands still: it is over the last 400 ms, and what is changed is
+    // heard after what the device has been handed.
+    let settled = |h: &mut Harness<'_, SpliceApp>| {
+        run(h, 0.7);
+        let mut last = level(h);
+        for _ in 0..10 {
+            run(h, 0.2);
+            let now = level(h);
+            if (now - last).abs() < 0.05 {
+                return now;
+            }
+            last = now;
+        }
+        panic!("the level does not come to rest: {last:.1} LUFS");
+    };
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    run(&mut h, 0.8);
+    // Each: the control, which way it is dragged, how much louder the sound must get.
+    let controls = [
+        (Tab::SoundFx, "Band 1 gain", 60.0, (3.0, 9.0)),
+        (Tab::SoundFx, "Ceiling", -230.0, (-30.0, -3.0)),
+        (Tab::Inspector, "Boost", 50.0, (2.0, 9.0)),
+        (Tab::Inspector, "Volume", -120.0, (-20.0, -3.0)),
+    ];
+    for (tab, label, by, (least, most)) in controls {
+        h.state_mut().show_tab(tab);
+        h.step();
+        reveal(&mut h, Role::SpinButton, label);
+        let at = h.get_by_role_and_label(Role::SpinButton, label).rect().center();
+        let (stored, start) = (h.state().doc.project().clone(), settled(&mut h));
+        let before = h.state().program.audio.engine_stats().unwrap();
+        for keep in [false, true] {
+            h.event(Event::PointerMoved(at));
+            h.step();
+            h.event(button(at, true));
+            h.step();
+            for i in 1..=30 {
+                h.event(Event::PointerMoved(at + vec2(by * i as f32 / 30.0, 0.0)));
+                h.step();
+            }
+            // Held still: heard, and nothing stored.
+            let held = settled(&mut h) - start;
+            println!("{label}: {held:+.1} LU while it is held");
+            assert!((least..most).contains(&held), "{label}: {held:.1} LU while it is held");
+            assert!(
+                ValidProject::ptr_eq(h.state().doc.project(), &stored),
+                "{label}: nothing is stored while it is held"
+            );
+            if !keep {
+                press(&mut h, Modifiers::NONE, Key::Escape);
+            }
+            h.event(button(at + vec2(by, 0.0), false));
+            h.step();
+            let after = settled(&mut h) - start;
+            if keep {
+                assert!((after - held).abs() < 0.3, "{label}: {held:.1} LU held, {after:.1} let go");
+                assert!(!ValidProject::ptr_eq(h.state().doc.project(), &stored), "{label}: stored");
+            } else {
+                assert!(ValidProject::ptr_eq(h.state().doc.project(), &stored), "{label}: Escape stores nothing");
+                assert!(after.abs() < 0.3, "{label}: after Escape {after:.1} LU from where it was");
+            }
+        }
+        let after = h.state().program.audio.engine_stats().unwrap();
+        // (Not asserted: a busy machine leaves gaps here with nothing dragged as well. That a drag
+        // leaves none is `splice-audio`'s test, on a clock of its own.)
+        println!("{label}: {} blocks came late", after.underruns - before.underruns);
+        assert_eq!(after.builds, before.builds, "{label}: no other mix was built");
+        h.state_mut().run(Command::Action(splice_app::keymap::Action::Undo)).unwrap();
+        assert_eq!(**h.state().doc.project(), *stored, "{label}: one undo takes the drag back");
+        run(&mut h, 0.5);
+    }
     h.state_mut().stop_program();
 }
 

@@ -211,7 +211,7 @@ fn try_call(app: &mut SpliceApp, name: &str, args: &Value) -> Result<Value, Stri
             common::wait_probes(app);
             Ok(Value::Null)
         }
-        Did::Balancing(_) => panic!("balancing has a test of its own"),
+        Did::Measuring(..) => panic!("what is measured first has tests of its own"),
     }
 }
 
@@ -650,6 +650,66 @@ fn a_balance_is_waited_for_and_is_part_of_the_step() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The same with what has to be listened to first.
+#[test]
+fn clips_are_levelled_and_music_ducked_in_one_step() {
+    let dir = common::scratch("assistant-listens");
+    let mut app = with_clips(&dir);
+    let tone = common::media_id(&app, &dir.join("tone.wav"));
+    call(&mut app, "add_clip", json!({ "media": tone.as_str(), "at": 1.0, "track": "A2", "mode": "overwrite" }));
+    let speech = clips(&app, "A1");
+    // (Speech with pauses: only the clip in the middle of the three.)
+    call(&mut app, "delete_clips", json!({ "clips": [speech[0], speech[2]], "ripple": false }));
+    let clip = &speech[1];
+    let s = Stand::start(
+        Form::Claude,
+        vec![
+            Says::Answer(
+                "",
+                vec![
+                    ("normalize_sound", json!({ "clips": [clip], "loudness": -16 })),
+                    ("duck_music", json!({ "music": "A2", "speech": "A1", "by": 10 })),
+                    (
+                        "set_sound_effects",
+                        json!({ "target": "A1", "changes": { "hum": {}, "pitch": {}, "deess": { "amount": 4 }, "echo": {}, "reverb": {}, "limiter": {} } }),
+                    ),
+                    ("normalize_sound", json!({ "clips": [clip] })),
+                ],
+            ),
+            Says::Answer("Done.", vec![]),
+            Says::Answer("", vec![("normalize_sound", json!({ "clips": [clip], "peak": -3 }))]),
+        ],
+    );
+    talk_to(&mut app, &s, Form::Claude);
+    app.prefs.assistant.at_once = true;
+    app.doc.editor.end_joined();
+    let (before, depth) = (app.doc.project().clone(), app.doc.editor.undo_depth());
+    app.tell_assistant("Clear speech, please.", false).expect("sent");
+    app.wait_assistant(SOON);
+    assert!(!app.agent.busy(), "{:?}", app.agent.log());
+    let said: Vec<String> = s.answers().iter().map(|a| a.to_string()).collect();
+    assert!(said[0].contains("The clip is at -16"), "{}", said[0]);
+    assert!(said[1].contains("A2 goes down once under the speech on A1"), "{}", said[1]);
+    assert!(said[2].contains("done"), "{}", said[2]);
+    assert!(said[3].contains("Give either a loudness or a peak"), "{}", said[3]);
+    let mix = app.doc.project().track_mix.clone().expect("a mix");
+    assert_eq!(mix["-1"].fx.as_ref().and_then(|f| f.deess.as_ref()).map(|d| &d.settings["amount"]), Some(&json!(4)));
+    assert!(!splice_app::automation::Curve::Volume.points(app.doc.project(), 2).is_empty());
+    assert_eq!(app.doc.editor.undo_depth(), depth + 1);
+    undo(&mut app);
+    assert!(ValidProject::ptr_eq(app.doc.project(), &before));
+
+    app.tell_assistant("Again.", false).expect("sent");
+    let began = Instant::now();
+    while app.sound_jobs.progress().is_none() && began.elapsed() < SOON {
+        app.take_assistant(None, false);
+    }
+    app.stop_assistant();
+    assert!(app.sound_jobs.progress().is_none(), "the listening ends too");
+    assert!(ValidProject::ptr_eq(app.doc.project(), &before));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn what_it_brings_in_and_places_is_one_step() {
     let dir = common::scratch("assistant-import");
@@ -937,7 +997,8 @@ fn every_editing_tool_does_its_work() {
     assert!(refused.borrow().is_empty(), "{:#?}", refused.borrow());
     let all: std::collections::HashSet<&str> =
         tools::tools().iter().filter(|t| t.kind == tools::Kind::Change).map(|t| t.name).collect();
-    used.insert("balance_color");
+    // (What is measured first has tests of its own.)
+    used.extend(["balance_color", "normalize_sound", "duck_music"]);
     let missing: Vec<_> = all.difference(&used).collect();
     assert!(missing.is_empty(), "not tried here: {missing:?}");
     let _ = std::fs::remove_dir_all(&dir);

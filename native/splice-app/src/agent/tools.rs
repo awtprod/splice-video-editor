@@ -43,8 +43,17 @@ pub enum Did {
     Soon(Receiver<Result<Seen, String>>),
     /// Files on their way into the project, which had these items.
     Importing(Vec<MediaId>),
-    /// A clip's colour is being measured; the project as it was.
-    Balancing(ValidProject),
+    /// Something is measured first; the project as it was.
+    Measuring(Measure, ValidProject),
+}
+
+/// What is measured on a thread of its own before the change is made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Measure {
+    /// A clip's colour ([`crate::balance_ui`]).
+    Colour,
+    /// Clips' loudness, or where there is speech ([`crate::sound_jobs`]).
+    Sound,
 }
 
 pub struct Tool {
@@ -428,6 +437,15 @@ pub fn offered(c: &Command) -> Offer {
         Command::SetSound(..) => Tool("set_sound"),
         Command::SetAutomation(..) => Tool("set_automation"),
         Command::SoundFx(..) => Tool("set_sound_effects"),
+        Command::Sound(what) => {
+            use crate::sound_jobs::Do;
+            match what {
+                Do::Normalise { .. } | Do::Levels(_) => Tool("normalize_sound"),
+                Do::Duck { .. } | Do::RemoveDucking(_) => Tool("duck_music"),
+                Do::Cancel | Do::Show(_) | Do::Close => VIEW,
+            }
+        }
+        Command::Voice(_) => No("a recording of the user's own voice begins with the user"),
         Command::TrimMode(_) | Command::TrimCycle | Command::TrimBy(_) | Command::TrimNext(_) => {
             No("trimming by keys: trim_clip and roll_cut do it")
         }

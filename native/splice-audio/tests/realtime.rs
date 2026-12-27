@@ -965,6 +965,34 @@ fn mix_changes_are_sample_continuous_at_every_output_latency_and_period() {
 fn an_export_delivers_what_playback_sounds_like() {
     let dir = splice_testmedia::scratch("audio-played");
     let json = serde_json::from_str(&splice_testmedia::sound_tools(&dir)).unwrap();
+    exported_as_played(json);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The same with every native effect on every clip and track, and a limiter on the master: what
+/// looks ahead, what rings on past its clip, and what holds a ceiling.
+#[test]
+fn an_export_delivers_what_playback_sounds_like_through_the_native_effects() {
+    let dir = splice_testmedia::scratch("audio-played-native");
+    let mut json: serde_json::Value = serde_json::from_str(&splice_testmedia::sound_tools(&dir)).unwrap();
+    let native = serde_json::json!({
+        "hum": {"strength": 30}, "pitch": {"semitones": 3}, "deess": {"amount": 9, "threshold": -40},
+        "echo": {"time": 180, "amount": 40}, "reverb": {"amount": 30, "size": 60}, "limiter": {"ceiling": -6}
+    });
+    let with = |fx: &mut serde_json::Value| {
+        if !fx.is_object() {
+            *fx = serde_json::json!({});
+        }
+        fx.as_object_mut().unwrap().extend(native.as_object().unwrap().clone());
+    };
+    json["clips"].as_array_mut().unwrap().iter_mut().for_each(|c| with(&mut c["audioFx"]));
+    json["trackMix"].as_object_mut().unwrap().values_mut().for_each(|t| with(&mut t["fx"]));
+    json["masterFx"]["limiter"] = serde_json::json!({"ceiling": -3});
+    exported_as_played(json);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn exported_as_played(json: serde_json::Value) {
     let options = splice_model::migrate::ImportOptions { validate: false, rate: None };
     let p = splice_model::migrate::import_reference(&json, options).unwrap().project;
     let files = || Arc::new(splice_audio::source::MediaProvider::new(|m| Some(std::path::PathBuf::from(&m.src))));
@@ -996,7 +1024,6 @@ fn an_export_delivers_what_playback_sounds_like() {
             }
         }
     }
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// The checks above on a clock that no busy machine moves still hear what the engine does wrong:
@@ -1862,6 +1889,159 @@ fn a_fader_drag_ramps_each_trim_change_and_never_steps_the_signal() {
     // A full-range ramp moves at most level / 256 a sample; a step would be up to the level.
     assert!(level > 0.3, "the signal plays: {level}");
     assert!(worst <= 0.01, "a step of {worst} at sample {at} (level {level}): a click");
+}
+
+/// [`plan_with_mix`]'s clip with its own settings, and the master's.
+fn plan_of(clip: serde_json::Value, mix: serde_json::Value, master: serde_json::Value) -> Arc<Plan> {
+    let mut c = serde_json::json!({"id": "c", "type": "audio", "mediaId": "t", "track": -1, "start": 0, "duration": 20, "in": 0});
+    for (k, v) in clip.as_object().unwrap() {
+        c[k] = v.clone();
+    }
+    let project = serde_json::json!({
+        "name": "rt", "width": 32, "height": 18, "fps": 25,
+        "media": [{"id": "t", "name": "t", "type": "audio", "duration": 30, "src": ""}],
+        "clips": [c], "trackMix": {"-1": mix}, "masterFx": master
+    });
+    let options = splice_model::migrate::ImportOptions { validate: true, rate: None };
+    let project = splice_model::migrate::import_reference(&project, options).unwrap().project;
+    Arc::new(Plan::new(&project, &PlanOptions::default()).unwrap())
+}
+
+/// Every control of the sound dragged while it plays, a move every 16 ms: heard within the ring's
+/// lead, with no gap, no second mix built and no step in the sound; and it ends as loud as a mix made with the settings it was let go at.
+#[test]
+fn controls_dragged_while_playing_are_heard_at_once_without_a_click_or_a_gap() {
+    let json = |s: String| serde_json::from_str::<serde_json::Value>(&s).unwrap();
+    type Control = (&'static str, Box<dyn Fn(f64) -> Arc<Plan>>);
+    let nothing = || serde_json::json!({});
+    let fx = move |name: &'static str, on: &'static str, f: Box<dyn Fn(f64) -> String>| -> Control {
+        let plan = move |k: f64| {
+            let fx = json(f(k));
+            match on {
+                "clip" => plan_of(serde_json::json!({"audioFx": fx}), nothing(), nothing()),
+                "track" => plan_of(nothing(), serde_json::json!({"fx": fx}), nothing()),
+                _ => plan_of(nothing(), nothing(), fx),
+            }
+        };
+        (name, Box::new(plan))
+    };
+    let controls: Vec<Control> = vec![
+        (
+            "clip volume",
+            Box::new(move |k| plan_of(serde_json::json!({"volume": 10.0 + 90.0 * k}), nothing(), nothing())),
+        ),
+        ("clip pan", Box::new(move |k| plan_of(serde_json::json!({"pan": -100.0 * (1.0 - k)}), nothing(), nothing()))),
+        fx(
+            "EQ band",
+            "clip",
+            Box::new(|k| {
+                format!(r#"{{"eq": {{"bands": [{{"type": "peak", "freq": 100, "gain": {}}}]}}}}"#, -18.0 + 24.0 * k)
+            }),
+        ),
+        fx(
+            "compressor",
+            "track",
+            Box::new(|k| format!(r#"{{"comp": {{"threshold": {}, "ratio": 10}}}}"#, -50.0 + 40.0 * k)),
+        ),
+        fx("reverb", "track", Box::new(|k| format!(r#"{{"reverb": {{"amount": {}}}}}"#, 100.0 * (1.0 - k)))),
+        fx("limiter", "master", Box::new(|k| format!(r#"{{"limiter": {{"ceiling": {}}}}}"#, -24.0 + 20.0 * k))),
+    ];
+    let tone: Vec<f32> = (0..RATE as usize * 30)
+        .map(|i| 0.4 * (std::f64::consts::TAU * 100.0 * i as f64 / RATE as f64).sin() as f32)
+        .collect();
+    let provider = || {
+        let mut m = MemoryProvider::new();
+        m.insert("t", RATE, 1, tone.clone());
+        Arc::new(m)
+    };
+    for (what, plan) in controls {
+        let (device, out) = Capture::new(512, 10);
+        let options = EngineOptions { layout: Layout::Stereo, ring_blocks: 32, fit_period: false };
+        let engine = Engine::start(plan(0.0), provider(), Box::new(device), options).unwrap();
+        engine.play();
+        wait(600);
+        let before = engine.stats();
+        for i in 0..=30 {
+            engine.set_live(plan(i as f64 / 30.0));
+            wait(16);
+        }
+        let (asked, _) = engine.plan_generations();
+        // The ring's 171 ms, a device period and the output latency.
+        wait(200);
+        assert_eq!(engine.plan_generations(), (asked, asked), "{what}: the last move is heard");
+        wait(400);
+        let after = engine.stats();
+        drop(engine);
+        assert_eq!(after.builds, 0, "{what}: no other mix was built");
+        assert_eq!(after.underruns, before.underruns, "{what}: no gap");
+        let out = out.lock().unwrap().clone();
+        let first = out.iter().position(|&x| x != 0.0).expect("sound");
+        let bend = |x: &[f32]| x.windows(3).map(|w| (w[2] - 2.0 * w[1] + w[0]).abs()).fold(0f32, f32::max);
+        // The tone itself bends 0.4·(2π·100/48000)² = 7e-5; its loudest setting is twice that.
+        let worst = bend(&out[first + 4800..]);
+        let power = |x: &[f32]| (x.iter().map(|x| x * x).sum::<f32>() / x.len() as f32).sqrt();
+        let (start, end) =
+            (power(&out[first + 19_200..first + 24_000]), power(&out[out.len() - 9600..out.len() - 4800]));
+        let mut want = vec![vec![0f32; RATE as usize * 2]; 2];
+        let opts = splice_audio::mixer::MixerOptions { rate: RATE, ..Default::default() };
+        let mut mixer = splice_audio::mixer::Mixer::new(plan(1.0), provider(), opts);
+        mixer.render(0, &mut want, RATE as usize * 2).unwrap();
+        let want = power(&want[0][RATE as usize + 38_400..RATE as usize + 43_200]);
+        println!("{what}: {start:.4} -> {end:.4} (a mix made so: {want:.4}), roughest {worst:.6}");
+        assert!((start / end - 1.0).abs() > 0.1, "{what}: the drag is heard");
+        assert!((end / want - 1.0).abs() < 0.02, "{what}: it arrives");
+        assert!(worst < 4e-4, "{what}: a step of {worst}");
+    }
+}
+
+/// A clip cut elsewhere, handed over as a live change, is built as a new mix like any other edit;
+/// and a fader let go of (its trim's place taken by the plan's gain) does not move the level.
+#[test]
+fn a_live_change_that_is_another_mix_is_built_and_a_released_fader_does_not_jump() {
+    let mut dc = MemoryProvider::new();
+    dc.insert("t", RATE, 1, vec![0.25; RATE as usize * 30]);
+    let gain = |g: f64| plan_of(serde_json::json!({}), serde_json::json!({"gain": g}), serde_json::json!({}));
+    let (device, out) = Capture::new(512, 10);
+    let options = EngineOptions { layout: Layout::Stereo, ring_blocks: 32, fit_period: false };
+    let engine = Engine::start(gain(100.0), Arc::new(dc), Box::new(device), options).unwrap();
+    engine.play();
+    wait(300);
+    for g in [1.2f32, 1.5, 1.8] {
+        engine.set_track_trim(-1, g, g);
+        wait(16);
+    }
+    wait(100);
+    engine.set_live(gain(180.0));
+    wait(300);
+    assert_eq!(engine.stats().builds, 0, "no other mix was built");
+    engine.set_live(plan_of(serde_json::json!({"in": 3}), serde_json::json!({"gain": 180}), serde_json::json!({})));
+    wait(500);
+    assert_eq!(engine.plan_generations(), (2, 2));
+    assert_eq!(engine.stats().builds, 1);
+    drop(engine);
+    let out = out.lock().unwrap().clone();
+    let first = out.iter().position(|&x| x != 0.0).expect("sound");
+    let level = 0.25 * std::f32::consts::FRAC_1_SQRT_2;
+    let up = out[first..].iter().position(|x| *x >= level * 1.799).expect("the drag is heard") + first;
+    let off = out[up..].iter().map(|x| (x / level - 1.8).abs()).fold(0f32, f32::max);
+    assert!(off < 0.001, "the level moves by {off} when the fader is let go of");
+}
+
+/// The device's thread allocates nothing while settings change under it.
+#[test]
+fn live_changes_allocate_nothing_on_the_device_thread() {
+    let (engine, calls) = start(Layout::Stereo, 2, 480);
+    engine.play();
+    wait(200);
+    let before = DEVICE_ALLOCS.load(Ordering::Relaxed);
+    for i in 0..30 {
+        let fx = serde_json::json!({"reverb": {"amount": i}, "comp": {"threshold": -i}});
+        engine.set_live(plan_of(serde_json::json!({}), serde_json::json!({"fx": fx}), serde_json::json!({})));
+        wait(16);
+    }
+    wait(200);
+    assert!(calls.load(Ordering::Relaxed) > 0, "the device's thread is counted");
+    assert_eq!(DEVICE_ALLOCS.load(Ordering::Relaxed), before);
 }
 
 /// A device whose callback the test calls itself (stalls, any period).

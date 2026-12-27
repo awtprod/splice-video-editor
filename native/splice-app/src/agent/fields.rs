@@ -3,7 +3,9 @@
 //! tables the rest of the application goes by, where there are such tables.
 
 use serde_json::{Map, Value, json};
-use splice_audio::dsp::fx::{COMPRESSOR, DENOISE, EQ_GAIN, EQ_Q, GATE, Stage};
+use splice_audio::dsp::fx::{
+    COMPRESSOR, DEESS, DENOISE, ECHO, EQ_GAIN, EQ_Q, GATE, HUM, LIMITER, PITCH, REVERB, Stage,
+};
 use splice_model::edit::titles::{Rule, STYLE};
 
 use super::schema::{choice, flag, list, number, object, or_null, text, whole};
@@ -426,13 +428,40 @@ pub fn effects() -> Value {
 fn stage(s: &Stage, about: &str) -> Value {
     let mut fields = vec![("enabled", or_null(flag("On (it is unless this is false).")))];
     for p in s.params {
-        let about =
-            format!("The {}, {}; {} unless given.", p.name, if p.unit == ":1" { "to 1" } else { p.unit }, p.default);
+        let about = match p.unit {
+            "" => format!("The {}; {} unless given.", p.name, p.default),
+            unit => {
+                format!("The {}, {}; {} unless given.", p.name, if unit == ":1" { "to 1" } else { unit }, p.default)
+            }
+        };
         fields.push((p.key, or_null(number(p.min, p.max, &about))));
     }
     let mut o = object(&fields, &[]);
     o["description"] = about.into();
     or_null(o)
+}
+
+/// The stages with settings of their own, by their keys.
+const STAGES: [(&str, &Stage); 9] = [
+    ("hum", &HUM),
+    ("denoise", &DENOISE),
+    ("gate", &GATE),
+    ("pitch", &PITCH),
+    ("deess", &DEESS),
+    ("comp", &COMPRESSOR),
+    ("echo", &ECHO),
+    ("reverb", &REVERB),
+    ("limiter", &LIMITER),
+];
+
+/// Gives the stages in `fx` the settings nobody gave.
+pub fn complete_sound(fx: &mut Value) {
+    for (key, stage) in STAGES {
+        let Some(o) = fx.get_mut(key).and_then(Value::as_object_mut) else { continue };
+        for p in stage.params {
+            o.entry(p.key).or_insert_with(|| json!(p.default));
+        }
+    }
 }
 
 /// The sound effects of a clip, a track or the master.
@@ -464,10 +493,22 @@ pub fn sound() -> Value {
                     "dB added before everything else, for a recording that is too quiet. Not on the master.",
                 )),
             ),
+            (
+                "hum",
+                stage(
+                    &HUM,
+                    "Takes the hum of the mains out: 50 Hz in most of the world, 60 Hz in the Americas. Not on the master.",
+                ),
+            ),
             ("denoise", stage(&DENOISE, "Takes steady noise (hiss, hum, air conditioning) down. Not on the master.")),
             ("gate", stage(&GATE, "Quietens what is under its threshold. Not on the master.")),
+            ("pitch", stage(&PITCH, "Higher or lower at the same length. Not on the master.")),
             ("eq", or_null(eq)),
+            ("deess", stage(&DEESS, "Takes harsh esses down. Not on the master.")),
             ("comp", stage(&COMPRESSOR, "Evens out loud and quiet.")),
+            ("echo", stage(&ECHO, "Repeats that die away. Not on the master.")),
+            ("reverb", stage(&REVERB, "The sound of a room. Not on the master.")),
+            ("limiter", stage(&LIMITER, "Keeps peaks under a ceiling.")),
         ],
         &[],
     )

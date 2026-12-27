@@ -228,6 +228,8 @@ pub struct AutomationPoint {
     pub value: f64,
     /// Eased (smoothstep) into the next point rather than linear.
     pub ease: Option<bool>,
+    /// Written by ducking, which replaces its own points when it is done again and no others.
+    pub duck: Option<bool>,
     /// Unknown fields.
     #[serde(flatten)]
     pub extra: Extra,
@@ -718,7 +720,7 @@ pub struct Dynamics {
     /// Switched on.
     pub enabled: Option<bool>,
     /// Settings: compressor `threshold ratio attack release knee makeup`; gate `threshold ratio
-    /// attack release range`; de-noise `amount floor`.
+    /// attack release range`; de-noise `amount floor`; the native stages' are named at [`AudioFx`].
     #[serde(flatten)]
     pub settings: Map<String, Value>,
 }
@@ -738,6 +740,22 @@ pub struct AudioFx {
     pub gate: Option<Dynamics>,
     /// De-noise (not on the master bus).
     pub denoise: Option<Dynamics>,
+    /// Hum removal (native, not on the master bus): `frequency` 50 or 60 Hz, `strength` 0 to 60 dB,
+    /// `harmonics` 1 to 20.
+    pub hum: Option<Dynamics>,
+    /// Pitch (native, not on the master bus): `semitones` -12 to 12, the length kept.
+    pub pitch: Option<Dynamics>,
+    /// De-esser (native, not on the master bus): `frequency` 2000 to 12000 Hz, `threshold` -60 to
+    /// 0 dBFS, `amount` 0 to 24 dB.
+    pub deess: Option<Dynamics>,
+    /// Echo (native, not on the master bus): `time` 20 to 2000 ms, `feedback` 0 to 90 %, `amount`
+    /// 0 to 100 %.
+    pub echo: Option<Dynamics>,
+    /// Reverb (native, not on the master bus): `amount`, `size`, `damping` 0 to 100 %, `predelay`
+    /// 0 to 200 ms.
+    pub reverb: Option<Dynamics>,
+    /// Limiter (native, also on the master bus): `ceiling` -24 to 0 dBTP, `release` 1 to 2000 ms.
+    pub limiter: Option<Dynamics>,
     /// Unknown fields.
     #[serde(flatten)]
     pub extra: Extra,
