@@ -800,3 +800,44 @@ fn a_new_clip_from_a_posix_folder_is_written_with_a_posix_path() {
         .collect();
     assert_eq!(paths, vec![new.to_string_lossy().into_owned()]);
 }
+
+/// A `.drp` whose members are XML of `spaces` blanks each, the first declaring a size of `declared`.
+fn big_drp(path: &Path, members: usize, spaces: usize, declared: Option<u32>) {
+    let mut body = b"<SM_Project DbId=\"x\">".to_vec();
+    body.resize(body.len() + spaces, b' ');
+    body.extend(b"</SM_Project>");
+    let names: Vec<String> = (0..members).map(|i| format!("m{i}.xml")).collect();
+    let entries: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &body[..])).collect();
+    let mut zip = splice_nleprojects::zip::write(&entries);
+    if let Some(size) = declared {
+        // The central directory entry of the first member: its uncompressed size is 24 bytes in.
+        let at = zip.windows(4).position(|w| w == [0x50, 0x4b, 0x01, 0x02]).unwrap();
+        zip[at + 24..at + 28].copy_from_slice(&size.to_le_bytes());
+    }
+    std::fs::write(path, zip).unwrap();
+}
+
+fn seed_from(fx: &Fx, drp: &Path) -> Result<(), SaveError> {
+    let mut report = writer::Report::default();
+    splice_nleprojects::resolve::drp_seed::make_seed(drp, &fx.db, &fx.dir.join("seeded.db"), &mut report, true)
+}
+
+/// The size a member declares can be false; what comes out of it is what is held to the limit.
+#[test]
+fn a_drp_member_that_expands_past_its_declared_size_is_refused() {
+    let Some(fx) = fixture("drp-spoof", false) else { return };
+    let drp = fx.dir.join("spoof.drp");
+    big_drp(&drp, 1, 129 << 20, Some(100));
+    let e = seed_from(&fx, &drp).unwrap_err();
+    assert!(e.message.contains("larger than Splice reads"), "{}", e.message);
+}
+
+/// Members that are each within the limit but together past the XML total are refused too.
+#[test]
+fn a_drp_whose_members_together_hold_too_much_xml_is_refused() {
+    let Some(fx) = fixture("drp-total", false) else { return };
+    let drp = fx.dir.join("total.drp");
+    big_drp(&drp, 4, 100 << 20, None);
+    let e = seed_from(&fx, &drp).unwrap_err();
+    assert!(e.message.contains("larger than Splice reads"), "{}", e.message);
+}

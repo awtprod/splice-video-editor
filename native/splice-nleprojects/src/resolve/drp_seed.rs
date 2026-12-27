@@ -20,7 +20,7 @@ use std::path::Path;
 use rusqlite::Connection;
 
 use super::rows::{Row, Value};
-use super::source::{self, MAX_DRP_BYTES, MAX_ELEMENTS, MAX_MEMBER_BYTES};
+use super::source::{self, MAX_DRP_BYTES, MAX_ELEMENTS, MAX_MEMBER_BYTES, MAX_XML_BYTES};
 use super::writer::{OPT_IN, Report, SResult, SaveError};
 use crate::xml::Element;
 
@@ -294,6 +294,7 @@ fn read_members(drp: &Path) -> SResult<Vec<(String, Element)>> {
     let members = crate::zip::members(&data, source::MAX_MEMBERS)
         .map_err(|_| SaveError::resolve("This is not a DaVinci Resolve project (.drp) file."))?;
     let mut budget = MAX_ELEMENTS;
+    let mut xml_left = source::lim("MAX_XML_BYTES", MAX_XML_BYTES);
     let mut out = Vec::new();
     for m in &members {
         if m.is_dir() || !m.name.ends_with(".xml") {
@@ -302,8 +303,15 @@ fn read_members(drp: &Path) -> SResult<Vec<(String, Element)>> {
         if m.size as usize > MAX_MEMBER_BYTES {
             return Err(SaveError::resolve("A .drp member is larger than Splice reads."));
         }
-        let raw = crate::zip::read(&data, m, MAX_MEMBER_BYTES)
+        // The size the archive declares can be false: what is read is what counts, member by
+        // member and all together (`read` hands back one byte more than the limit when over it).
+        let limit = source::lim("MAX_MEMBER_BYTES", MAX_MEMBER_BYTES).min(xml_left);
+        let raw = crate::zip::read(&data, m, limit)
             .map_err(|e| SaveError::resolve(format!("{} cannot be read from the archive ({}).", m.name, e.0)))?;
+        if raw.len() > limit {
+            return Err(SaveError::resolve("A .drp member is larger than Splice reads."));
+        }
+        xml_left -= raw.len();
         out.push((m.name.clone(), source::parse_xml(&raw, &m.name, &mut budget)?));
     }
     Ok(out)
