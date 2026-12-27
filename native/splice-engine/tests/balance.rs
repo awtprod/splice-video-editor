@@ -163,6 +163,39 @@ fn a_cast_and_a_wrong_exposure_are_found() {
     );
 }
 
+/// What is nearest to grey need not be the grey: under a lamp's light a blue sky is, and a face is
+/// not far from it. The lit wall is meant, and by day the little grey behind a face.
+#[test]
+fn neither_a_sky_nor_a_face_is_taken_for_the_grey() {
+    let Some(mut r) = Rig::new() else { return };
+    let dir = tm::scratch("balance-sky-face");
+    let of = |n: usize, a: [f64; 3], b: [f64; 3]| -> Vec<[f64; 3]> {
+        let at = |i: usize| i as f64 / (n - 1) as f64;
+        (0..n).map(|i| [0, 1, 2].map(|c| a[c] + (b[c] - a[c]) * at(i))).collect()
+    };
+    let (sky, wall) = (of(8, [0.47, 0.63, 0.84], [0.7, 0.8, 0.88]), of(5, [0.12; 3], [0.65; 3]));
+    let skin = [0.88, 0.67, 0.56];
+    let face = |n: usize| of(n, skin.map(|v| v * 0.3), skin);
+    let things = vec![[0.67, 0.16, 0.17], [0.27, 0.45, 0.19], skin];
+    // A filter in the light, on the signal.
+    let warm = |p: [f64; 3]| [0, 1, 2].map(|c| p[c] * [0.525, 0.4, 0.23f64][c].powf(1.0 / 2.2));
+    let street: Vec<_> = [wall, sky, things].concat().into_iter().map(warm).collect();
+    let f = file(&dir, "street.mkv", &street);
+    let p = project(&[(&f, json!({}))]);
+    let found = r.auto(&p, "0").unwrap();
+    let after = r.shown(&put(&p, "0", &found), "0");
+    for (i, v) in after.iter().enumerate().take(5) {
+        assert!(!found.no_grey && spread(*v) < 0.03, "wall {i} is {v:?} ({found:?})");
+    }
+    let near = [of(4, [0.15; 3], [0.7; 3]), face(10), vec![[0.1, 0.12, 0.3]; 2]].concat();
+    let f = file(&dir, "near.mkv", &near);
+    let found = r.auto(&project(&[(&f, json!({}))]), "0").unwrap();
+    assert!(value(&found, "temperature").abs() < 8.0 && value(&found, "tint").abs() < 8.0, "{found:?}");
+    let f = file(&dir, "face.mkv", &face(16));
+    let found = r.auto(&project(&[(&f, json!({}))]), "0").unwrap();
+    assert!(found.no_grey, "a face alone is no grey: {found:?}");
+}
+
 /// The wheels, the look and the secondaries are the user's own: they are not judged and stay.
 #[test]
 fn auto_looks_under_what_is_the_users_own() {

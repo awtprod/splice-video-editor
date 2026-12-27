@@ -16,8 +16,9 @@
 //!   as another one does, each as it is shown, with all of its grade.
 //!
 //! What is nearly grey is looked for on the pictures as they are: the colour that many pixels lie
-//! round, of different brightnesses, not farther from grey than a light can make it ([`REACH`]). A
-//! green wood or a blue wall has none, and its colours are left alone.
+//! round, of different brightnesses, that an ordinary light would make of grey ([`likely`]) and not
+//! farther from it than [`REACH`]. A green wood, a blue wall or a face alone has none, and the colours
+//! are left alone.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -65,6 +66,11 @@ const FRAMES: usize = 7;
 const REACH: f64 = 0.4;
 /// A pixel is one of the nearly grey ones within this of their middle.
 const NEAR: f64 = 0.07;
+/// Colours are counted in cells of this size, so many to each side of grey.
+const CELL: f64 = 0.02;
+const CELLS: i32 = 21;
+/// A colour less likely than this to be a light's ([`likely`]) is a thing's own.
+const UNLIKELY: f64 = 0.3;
 /// The part of the picture they have to be for the cast to count in full.
 const ENOUGH: f64 = 0.06;
 /// A picture whose brightest parts are under this is black.
@@ -193,6 +199,12 @@ pub fn auto(engine: &mut Engine, gpu: &Gpu, p: &Project, id: &str, control: &Con
     let start = shot.pictures(engine, gpu, control, &[0.0; AUTO])?;
     let looked = Looked::new(&start, shot.size)?;
     let grey = looked.grey(&start);
+    let mut halves = [Vec::new(), Vec::new()];
+    if let Some(g) = &grey {
+        halves[0] = g.pixels.clone();
+        halves[0].sort_by(|a, b| luma(start[a.0][a.1]).total_cmp(&luma(start[b.0][b.1])));
+        halves[1] = halves[0].split_off(g.pixels.len() / 2);
+    }
     let aim = |now: &[Picture]| {
         let light = looked.brightness(now);
         let middle = light.part(0.5);
@@ -204,12 +216,15 @@ pub fn auto(engine: &mut Engine, gpu: &Gpu, p: &Project, id: &str, control: &Con
             0.5 * (MIDDLE.0 - middle).max(0.0),
         ];
         if let Some(g) = &grey {
-            r.extend(looked.cast(now, &g.pixels).map(|v| v * g.sure));
+            // (The dark ones and the light ones by themselves: contrast works before the white balance, so
+            // it can pull them apart, and against haze it brings them together.)
+            for half in &halves {
+                r.extend(looked.cast(now, half).map(|v| v * g.sure * 2.0));
+            }
         }
         r
     };
-    // (Contrast is for haze only: it works before the white balance, so it pulls greys apart.)
-    let hold = [0.04, 0.02, 0.02, 0.06, 0.06, 0.35];
+    let hold = [0.04, 0.02, 0.02, 0.06, 0.06, 0.2];
     let x = search(engine, gpu, control, &mut shot, start.clone(), &hold, &aim)?;
     let mut found = found(&x);
     found.no_grey = grey.is_none();
@@ -458,39 +473,84 @@ impl Looked {
     }
 
     /// The nearly grey pixels (`None`: there are none to speak of).
+    ///
+    /// Colours in groups, each as likely as it is big, as the light that would make a grey of it is
+    /// ordinary ([`likely`]), and as it has light and dark in it. The nearest to grey need not be it:
+    /// under a lamp's light a blue sky is.
     fn grey(&self, pictures: &[Picture]) -> Option<Grey> {
         let all = self.coloured(pictures);
         let colours: Vec<[f64; 2]> = all.iter().map(|(i, at)| ratios(pictures[*i][*at])).collect();
-        // From grey itself to the middle of those round it, looking wide first and then closely.
-        let mut middle = [0.0f64; 2];
-        for step in 0..24 {
-            let wide = (0.2 * 0.85f64.powi(step)).max(NEAR);
-            let (mut sum, mut weight) = ([0.0; 2], 0.0);
-            for c in &colours {
-                let (a, b) = (c[0] - middle[0], c[1] - middle[1]);
-                if c[0].hypot(c[1]) < REACH {
-                    let w = (-(a * a + b * b) / (2.0 * wide * wide)).exp();
-                    sum = [sum[0] + w * c[0], sum[1] + w * c[1]];
-                    weight += w;
+        let middle = |i: i32| f64::from(i) * CELL;
+        let mut cells = vec![0u32; (2 * CELLS + 1).pow(2) as usize];
+        let cell = |x: i32, y: i32| ((y + CELLS) * (2 * CELLS + 1) + x + CELLS) as usize;
+        for c in &colours {
+            let [x, y] = c.map(|v| (v / CELL).round() as i32);
+            if x.abs() <= CELLS && y.abs() <= CELLS {
+                cells[cell(x, y)] += 1;
+            }
+        }
+        let reach = (NEAR / CELL) as i32;
+        let count = |x: i32, y: i32| -> u32 {
+            let part = |dy: i32| {
+                let wide = f64::from(reach * reach - dy * dy).sqrt() as i32;
+                (-wide..=wide)
+                    .filter(|dx| (x + dx).abs() <= CELLS && (y + dy).abs() <= CELLS)
+                    .map(|dx| cells[cell(x + dx, y + dy)])
+                    .sum::<u32>()
+            };
+            (-reach..=reach).map(part).sum()
+        };
+        let mut groups: Vec<(f64, [f64; 2])> = Vec::new();
+        for y in -CELLS..=CELLS {
+            for x in -CELLS..=CELLS {
+                let at = [middle(x), middle(y)];
+                let light = likely(at);
+                if at[0].hypot(at[1]) < REACH && light > UNLIKELY {
+                    groups.push((f64::from(count(x, y)) * light, at));
                 }
             }
-            if weight < 1.0 {
+        }
+        groups.sort_by(|a, b| b.0.total_cmp(&a.0));
+        // The best few that are not the same one.
+        let mut best: Vec<(f64, [f64; 2])> = Vec::new();
+        for g in groups {
+            if best.len() < 4 && best.iter().all(|b| (b.1[0] - g.1[0]).hypot(b.1[1] - g.1[1]) > 2.0 * NEAR) {
+                best.push(g);
+            }
+        }
+        let round = |at: [f64; 2]| {
+            let is = move |c: &[f64; 2]| (c[0] - at[0]).hypot(c[1] - at[1]) < NEAR;
+            all.iter().zip(&colours).filter(move |(_, c)| is(c))
+        };
+        let of = |(weight, at): (f64, [f64; 2])| {
+            // (The cell may be at the edge of a group: its middle is what counts.)
+            let (n, sum) = round(at).fold((0usize, [0.0; 2]), |(n, s), (_, c)| (n + 1, [s[0] + c[0], s[1] + c[1]]));
+            let at = sum.map(|v| v / n.max(1) as f64);
+            if likely(at) <= UNLIKELY {
                 return None;
             }
-            middle = sum.map(|v| v / weight);
-        }
-        let is = |c: &[f64; 2]| (c[0] - middle[0]).hypot(c[1] - middle[1]) < NEAR;
-        let pixels: Vec<_> = all.iter().zip(&colours).filter(|(_, c)| is(c)).map(|(p, _)| *p).collect();
-        if pixels.len() < 64 {
-            return None;
-        }
-        let part = pixels.len() as f64 / self.pixels.len() as f64;
-        // Greys are light and dark ones; a painted wall is one of them.
-        let light = Looked { pixels: pixels.clone() }.brightness(pictures);
-        let range = light.part(0.95) - light.part(0.05);
-        let sure = (part / ENOUGH).min(1.0) * ((range - 0.04) / 0.1).clamp(0.0, 1.0);
-        (sure > 0.1).then_some(Grey { pixels, sure })
+            let pixels: Vec<_> = round(at).map(|(p, _)| *p).collect();
+            if pixels.len() < 64 {
+                return None;
+            }
+            let part = pixels.len() as f64 / self.pixels.len() as f64;
+            // Greys are light and dark ones; a painted wall is one of them.
+            let light = Looked { pixels: pixels.clone() }.brightness(pictures);
+            let varied = ((light.part(0.95) - light.part(0.05) - 0.04) / 0.1).clamp(0.0, 1.0);
+            let sure = (part / ENOUGH).min(1.0) * varied;
+            (sure > 0.1).then_some((weight * varied, Grey { pixels, sure }))
+        };
+        best.into_iter().filter_map(of).max_by(|a, b| a.0.total_cmp(&b.0)).map(|g| g.1)
     }
+}
+
+/// How ordinary a light is that shows a grey as this colour, 1 for one that shows it grey. Lamps and
+/// shade go from amber to blue; tubes a way to green. To the other side, red and pink, lie faces.
+fn likely(c: [f64; 2]) -> f64 {
+    let along = 0.45 * c[0] - 0.89 * c[1];
+    let across = 0.89 * c[0] + 0.45 * c[1];
+    let wide = if across > 0.0 { 0.09 } else { 0.2 };
+    (-0.5 * ((along / 0.35).powi(2) + (across / wide).powi(2))).exp()
 }
 
 fn ratios(p: [f32; 3]) -> [f64; 2] {
