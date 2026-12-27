@@ -446,7 +446,7 @@ pub fn offered(c: &Command) -> Offer {
         Command::NewTitle { .. } => Tool("add_title"),
         Command::SetTitle(..) | Command::TitleLength(..) => Tool("set_title"),
         Command::TitleText(..) => No("the text goes in with set_title"),
-        Command::MovePicture(..) | Command::SetLook(..) => Tool("set_picture"),
+        Command::MovePicture(..) | Command::SetLook(..) | Command::ResetPosition(_) => Tool("set_picture"),
         Command::Nest(_) => Tool("nest_clips"),
         Command::EnterNest(_) | Command::ExitNest(_) => No("which sequence is open is the user's to say"),
         Command::AddCaption => Tool("add_captions"),
