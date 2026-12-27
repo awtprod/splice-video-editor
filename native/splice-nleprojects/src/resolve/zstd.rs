@@ -143,6 +143,10 @@ pub fn decompress(frame: &[u8], max_output: usize) -> Result<Vec<u8>, ZstdError>
         return err("zstd: frame is larger than Splice decodes");
     }
     let end = frame_end(frame, offset, checksum)?;
+    // One frame and nothing after it, as `frame_length` (the writer's check) holds.
+    if end != frame.len() {
+        return err(format!("{} byte(s) follow the zstd frame", frame.len() - end));
+    }
     let mut source = Cursor::new(&frame[..end]);
     let mut decoder = FrameDecoder::new();
     decoder.init(&mut source).map_err(|e| ZstdError(format!("zstd: {e}")))?;
@@ -240,5 +244,10 @@ mod tests {
         let mut longer = f.clone();
         longer.push(0);
         assert!(frame_length(&longer).is_err());
+        // The decoder holds to it too: a second frame is not silently dropped.
+        let mut two = f.clone();
+        two.extend(raw_frame(b"more").unwrap());
+        assert!(decompress(&two, 100).unwrap_err().0.contains("follow the zstd frame"));
+        assert!(decompress(&longer, 100).is_err());
     }
 }

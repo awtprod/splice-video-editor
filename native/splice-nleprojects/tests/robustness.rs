@@ -419,3 +419,50 @@ fn a_comment_holding_the_end_marker_does_not_hide_the_archive() {
     assert_eq!(contents(&stored_zip(&entries, false, b"", &comment)).unwrap(), want);
     assert_eq!(contents(&stored_zip(&entries, true, b"", &comment)).unwrap(), want);
 }
+
+/// The project `name` with a chain of `levels` effect components below one of its own, each
+/// naming the next one twice: a small file that expands to 2^levels components if every reference
+/// is followed.
+fn doubling_effects(name: &str, levels: usize) -> Vec<u8> {
+    use std::io::Read;
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let mut xml = String::new();
+    flate2::read::GzDecoder::new(&std::fs::read(dir.join(name)).unwrap()[..]).read_to_string(&mut xml).unwrap();
+    let refs = |next: usize| {
+        format!(
+            "<SubComponents Version=\"1\"><SubComponent Index=\"0\" ObjectRef=\"{next}\"/>\
+             <SubComponent Index=\"1\" ObjectRef=\"{next}\"/></SubComponents>"
+        )
+    };
+    // Component 150 (a clip's opacity) gets the first of the chain.
+    let start = xml.find("<VideoFilterComponent ObjectID=\"150\"").expect("a component to start from");
+    let end = start + xml[start..].find("</Component>").expect("its end") + "</Component>".len();
+    xml.insert_str(end, &refs(9001));
+    let mut chain = String::new();
+    for n in 0..levels {
+        let sub = if n + 1 < levels { refs(9002 + n) } else { String::new() };
+        chain.push_str(&format!(
+            "<VideoFilterComponent ObjectID=\"{}\" ClassID=\"d10da199-beea-4dd1-b941-ed3a78766d50\" Version=\"9\">\
+             <Component Version=\"7\"><Params Version=\"1\"/><ID>2</ID><DisplayName>Opacity</DisplayName></Component>\
+             {sub}<MatchName>AE.ADBE Opacity</MatchName><VideoFilterType>2</VideoFilterType></VideoFilterComponent>",
+            9001 + n
+        ));
+    }
+    let close = xml.rfind("</PremiereData>").expect("the end");
+    xml.insert_str(close, &chain);
+    gzip(xml.as_bytes())
+}
+
+#[test]
+fn effects_that_double_at_every_level_are_refused_not_expanded() {
+    // Small ones still open (and the chain is really read: 2^8 components).
+    assert!(open_project(&doubling_effects("09_keyframes.prproj", 8), 0, &OpenOptions::default()).is_ok());
+    // 2^22 components is far past any project: refused with a plain reason, in bounded time.
+    let hostile = doubling_effects("09_keyframes.prproj", 22);
+    assert!(hostile.len() < 20_000, "{} bytes", hostile.len());
+    let started = std::time::Instant::now();
+    let e = open_project(&hostile, 0, &OpenOptions::default()).expect_err("refused");
+    assert!(e.message.contains("effects expand to far more than a real project"), "{}", e.message);
+    assert!(!e.message.contains('`'));
+    assert!(started.elapsed() < std::time::Duration::from_secs(60));
+}

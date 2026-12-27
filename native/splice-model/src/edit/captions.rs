@@ -51,6 +51,7 @@ pub fn ordered(p: &ValidProject) -> Vec<&Caption> {
 pub fn add_caption(p: &ValidProject, id: String, at: Time, ctx: Ctx) -> Outcome {
     ensure_unblocked(&ctx)?;
     let start = at.max(Time::ZERO);
+    ends_in_a_day(start, secs(CAPTION_SECONDS)?)?;
     let mut next = p.to_project();
     next.captions.get_or_insert_with(Vec::new).push(caption(id, CAPTION_TEXT.into(), start, secs(CAPTION_SECONDS)?));
     commit(p, next, ctx)
@@ -65,6 +66,13 @@ pub struct CaptionPatch {
     pub start: Option<Time>,
     /// The length.
     pub duration: Option<Time>,
+}
+
+fn ends_in_a_day(start: Time, duration: Time) -> Result<()> {
+    if start.as_secs_f64() + duration.as_secs_f64() > CAPTION_END_LIMIT {
+        return fail(Code::InvalidCaptions, "A caption ends within a day of the start.");
+    }
+    Ok(())
 }
 
 /// Edits caption `id`: blank text, a start before zero, a length under a frame or an end past a
@@ -85,6 +93,10 @@ pub fn update_caption(p: &ValidProject, id: &str, patch: &CaptionPatch, ctx: Ctx
     }
     if patch.duration.is_some_and(|d| d < frame || d.as_secs_f64() > CAPTION_END_LIMIT) {
         return fail(Code::InvalidCaptions, "A caption lasts a frame at least.");
+    }
+    if patch.start.is_some() || patch.duration.is_some() {
+        let was = &p.captions.as_ref().expect("found above")[i];
+        ends_in_a_day(patch.start.unwrap_or(was.start), patch.duration.unwrap_or(was.duration))?;
     }
     ensure_unblocked(&ctx)?;
     let mut next = p.to_project();

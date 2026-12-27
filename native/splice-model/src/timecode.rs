@@ -47,7 +47,8 @@ pub fn label_count(frames: i64, rate: FrameRate, drop_frame: bool) -> i64 {
         let per_minute = nominal * 60 - dropped;
         let tens = count / per_ten;
         let rest = count % per_ten;
-        count += dropped * 9 * tens + if rest > dropped { dropped * ((rest - dropped) / per_minute) } else { 0 };
+        let added = dropped * 9 * tens + if rest > dropped { dropped * ((rest - dropped) / per_minute) } else { 0 };
+        count = count.saturating_add(added);
     }
     count
 }

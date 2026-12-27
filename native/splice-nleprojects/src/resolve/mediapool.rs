@@ -252,7 +252,9 @@ fn rational_text(s: &str) -> bool {
 /// `TIMECODE_TAG`: `HH:MM:SS[:;.]FF` (two or three frame digits).
 pub fn timecode_tag_ok(s: &str) -> bool {
     let b = s.as_bytes();
-    (b.len() == 11 || b.len() == 12)
+    // (ASCII first: the slices below must not cut through a character.)
+    s.is_ascii()
+        && (b.len() == 11 || b.len() == 12)
         && digits(&s[0..2], 2, 2)
         && b[2] == b':'
         && digits(&s[3..5], 2, 2)

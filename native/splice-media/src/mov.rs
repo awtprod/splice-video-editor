@@ -96,10 +96,17 @@ fn parse_elst(d: &[u8]) -> Option<Vec<Edit>> {
     Some(edits)
 }
 
+/// Opens a file on a disk to look into it beside FFmpeg, and nothing else: what is in a pipe can be
+/// read only once, and opening it again waits for a writer that is gone.
+pub(crate) fn open_plain(path: &Path) -> Option<std::fs::File> {
+    std::fs::metadata(path).ok().filter(|m| m.is_file())?;
+    std::fs::File::open(path).ok()
+}
+
 /// The body of the first top-level box of `kind` (`None`: none, larger than `max`, or a box that
 /// claims more than the file holds comes first).
 fn top_box(path: &Path, kind: &[u8; 4], max: u64) -> Option<Vec<u8>> {
-    let mut f = std::fs::File::open(path).ok()?;
+    let mut f = open_plain(path)?;
     let len = f.metadata().ok()?.len();
     let mut at = 0u64;
     let mut head = [0u8; 16];
@@ -135,6 +142,19 @@ fn top_box(path: &Path, kind: &[u8; 4], max: u64) -> Option<Vec<u8>> {
 }
 
 const MAX_XML: u64 = 1 << 20;
+
+/// Whether this is a file on a disk that begins as a MOV or MP4 file does. (Nothing else is opened to
+/// find out: what is in a pipe can be read only once.)
+pub(crate) fn begins_as_one(path: &Path) -> bool {
+    let kind = || {
+        let mut head = [0u8; 8];
+        open_plain(path)?.read_exact(&mut head).ok()?;
+        head[4..].try_into().ok()
+    };
+    kind().is_some_and(|k: [u8; 4]| {
+        [b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip", b"pnot", b"styp", b"uuid"].contains(&&k)
+    })
+}
 
 /// Whether the file is written in fragments, its samples listed piece by piece.
 pub(crate) fn is_fragmented(path: &Path) -> bool {
