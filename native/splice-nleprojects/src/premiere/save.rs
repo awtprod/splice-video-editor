@@ -1651,6 +1651,8 @@ fn write_clips(
             linked_placements.insert(v, pv);
             linked_placements.insert(a, pa);
         }
+        // What Splice read from the clip when it opened (for what the user took off).
+        let mut opened: Option<Map<String, Json>> = None;
         let clip = if let Some(c) = linked_placements.get(&n) {
             c.clone()
         } else if is_original && has_index(&item) {
@@ -1660,6 +1662,7 @@ fn write_clips(
             }
             let clip =
                 original.get(&key).cloned().ok_or_else(|| Error::invalid("Original Premiere clip is unavailable"))?;
+            opened = Some(ed.view().read_extended(&clip)?);
             let (_, cur_track, _) =
                 locate(ed, clip.elem).ok_or_else(|| Error::invalid("Original Premiere clip is unavailable"))?;
             if index as usize != cur_track {
@@ -1963,6 +1966,9 @@ fn write_clips(
         }
         let empty = Map::new();
         let color = item.get("color").and_then(Json::as_object).unwrap_or(&empty);
+        if let Some(opened) = &opened {
+            super::effects_write::take_off(ed_parts(ed), &clip, opened, &item)?;
+        }
         super::effects_write::apply(ed_parts(ed), &clip, color, num(item.get("volume"), 100.0)?)?;
         let clip_now = locate(ed, clip.elem).and_then(|(a, t, i)| find_clip(ed, a, t, i)).unwrap_or(clip.clone());
         super::effects_write::apply_extended(ed_parts(ed), &clip_now, &item)?;

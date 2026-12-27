@@ -213,6 +213,74 @@ fn set_color_parameter(p: &mut Parts, comp: &Component, name: &str, value: f64) 
     set_value(&mut p.doc.root.children[param], StaticValue::Num(value))
 }
 
+/// Makes a parameter static again: its keys go and `value` is written.
+fn clear_keys(p: &mut Parts, param: usize, shown: usize, value: f64) -> Result<()> {
+    // Only a curve Splice read in full can be called "taken off" by the user.
+    if view(p).param(param).keys()?.len() != shown {
+        return Err(Error::invalid(
+            "Splice could only show part of an animation on this clip, so it cannot tell what was taken off. Change it in Premiere instead.",
+        ));
+    }
+    let e = &mut p.doc.root.children[param];
+    e.remove_named("Keyframes");
+    e.remove_named("IsTimeVarying");
+    set_value(e, StaticValue::Num(value))
+}
+
+/// What the user took off a clip. `original` is what Splice read from the clip when it opened
+/// (`read_extended`); a fade or keyframes that read back then and are missing from `item` now were
+/// removed, so they go from the Premiere clip and the static value is written. Animation Splice
+/// could not read is not in `original` and is left exactly as it is.
+pub fn take_off(mut p: Parts, clip: &TrackItem, original: &Map<String, Json>, item: &Map<String, Json>) -> Result<()> {
+    let empty = Map::new();
+    let automation = match item.get("keyframes") {
+        Some(Json::Object(m)) => m,
+        _ => &empty,
+    };
+    let was = |k: &str| -> usize {
+        original.get("keyframes").and_then(|o| o.get(k)).and_then(Json::as_array).map_or(0, Vec::len)
+    };
+    let transform = item.get("transform").and_then(Json::as_object).cloned().unwrap_or_default();
+    let clip = current(&p, clip.elem);
+    for (key, name, neutral) in [("scale", "Scale", 100.0), ("rotation", "Rotation", 0.0)] {
+        if was(key) == 0 || py::truthy(automation.get(key)) {
+            continue;
+        }
+        let motion = view(&p).component(&clip, "AE.ADBE Motion").cloned();
+        let Some(param) = param_of(&p, motion.as_ref(), name).filter(|&q| time_varying(&p, q)) else { continue };
+        clear_keys(&mut p, param, was(key), num(transform.get(key), neutral)?)?;
+    }
+    if was("opacity") > 0 && !py::truthy(automation.get("opacity")) {
+        let opacity = num(item.get("opacity"), 100.0)?;
+        if !opacity.is_finite() || !(0.0..=100.0).contains(&opacity) {
+            return Err(Error::invalid("Invalid clip opacity"));
+        }
+        let component = view(&p).component(&clip, "AE.ADBE Opacity").cloned();
+        if let Some(param) = param_of(&p, component.as_ref(), "Opacity").filter(|&q| time_varying(&p, q)) {
+            clear_keys(&mut p, param, was("opacity"), opacity)?;
+        }
+    }
+    // The sound envelope: a fade, or gain keys, and neither is left.
+    let faded = py::truthy(original.get("fadeIn")) || py::truthy(original.get("fadeOut"));
+    if (faded || was("volume") > 0)
+        && !py::truthy(automation.get("volume"))
+        && num(item.get("fadeIn"), 0.0)? == 0.0
+        && num(item.get("fadeOut"), 0.0)? == 0.0
+    {
+        let volume = num(item.get("volume"), 100.0)?;
+        if !volume.is_finite() || !(0.0..=200.0).contains(&volume) {
+            return Err(Error::invalid("Invalid clip volume"));
+        }
+        let comp = view(&p).volume_component(&clip).cloned();
+        if let Some(level) = param_of(&p, comp.as_ref(), "Level").filter(|&q| time_varying(&p, q)) {
+            // A fade is read from the whole curve, so every key of it was shown.
+            let shown = if faded { view(&p).param(level).keys()?.len() } else { was("volume") };
+            clear_keys(&mut p, level, shown, volume / 100.0)?;
+        }
+    }
+    Ok(())
+}
+
 /// `premiere_effects.apply`.
 pub fn apply(mut p: Parts, clip: &TrackItem, color: &Map<String, Json>, volume: f64) -> Result<()> {
     let clip = current(&p, clip.elem);
