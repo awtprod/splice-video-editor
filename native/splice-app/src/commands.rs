@@ -1133,7 +1133,12 @@ impl SpliceApp {
             }
             Action::GoIn | Action::GoOut => {
                 if let Some(m) = &p.marks {
-                    let t = if a == Action::GoIn { m.mark_in } else { m.mark_out };
+                    // (The Out mark is the end of its frame: the playhead goes to that frame.)
+                    let t = if a == Action::GoIn {
+                        m.mark_in
+                    } else {
+                        m.mark_out.map(|o| (o - rate.frame()).max(Time::ZERO))
+                    };
                     if let Some(t) = t {
                         self.seek(t);
                     }

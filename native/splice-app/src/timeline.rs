@@ -1321,7 +1321,9 @@ impl SpliceApp {
         let (escape, blurred) = ctx.input(|i| {
             let escape =
                 i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, .. }));
-            let blurred = !i.focused || i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)));
+            // (The event, not `focused`: that is false until a window manager says otherwise, and
+            // without one no drag would live.)
+            let blurred = i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)));
             (escape, blurred)
         });
         if !(escape || blurred) {

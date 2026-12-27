@@ -48,6 +48,8 @@ fn first(p: &splice_model::Project) -> splice_model::schema::Clip {
 enum Way {
     Escape,
     Blur,
+    /// Not at all.
+    Never,
 }
 
 /// A drag from `from` to `to` that is given up half way, and let go at `to`.
@@ -83,6 +85,7 @@ fn drag_and_give_up(h: &mut App, from: Pos2, to: Pos2, mods: Modifiers, way: Way
                     });
                     h.step();
                 }
+                Way::Never => {}
                 Way::Blur => {
                     h.input_mut().events.push(Event::WindowFocused(false));
                     h.step();
@@ -212,4 +215,16 @@ fn a_scrub_just_ends() {
     let from = Pos2::new(s.x_of(Time::from_secs(2)), tl.min.y + 8.0);
     drag_and_give_up(&mut s.h, from, from + egui::vec2(s.pps * 3.0, 0.0), Modifiers::NONE, Way::Escape);
     assert!(s.h.state().timeline.drag.is_none());
+}
+
+/// Without a window manager nothing ever tells the window that it has the keyboard: a drag is
+/// carried out there as anywhere.
+#[test]
+fn a_window_never_told_that_it_has_the_keyboard_still_drags() {
+    let mut s = spot("cancel-no-manager");
+    s.h.input_mut().focused = false;
+    let end = Pos2::new(s.x_of(s.c.end()) - 2.0, s.y);
+    drag_and_give_up(&mut s.h, end, end - egui::vec2(s.pps, 0.0), Modifiers::NONE, Way::Never);
+    assert!(!s.h.input_mut().focused);
+    assert_eq!(s.h.state().doc.editor.undo_depth(), s.depth + 1, "the trim was made");
 }

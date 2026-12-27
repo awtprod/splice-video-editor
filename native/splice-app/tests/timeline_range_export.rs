@@ -54,3 +54,18 @@ fn exporting_in_to_out_has_exactly_the_marked_frames() {
     // 100 frames at 25 a second are 4 s; a frame more would be 101/25 s.
     assert!(xml.contains(r#"<sequence format="r1" duration="4s""#), "{xml}");
 }
+
+/// Go to Out goes to the frame the mark was made on, so marking there again changes nothing.
+#[test]
+fn go_to_out_goes_to_the_marked_frame() {
+    let (mut app, _dir, rate) = app("range-go-out");
+    mark(&mut app, rate);
+    let marks = app.doc.project().marks.clone();
+    app.run(Command::Seek(Time::ZERO)).unwrap();
+    app.run(Command::Action(Action::GoOut)).unwrap();
+    assert_eq!(app.doc.editor.time, rate.frames(99));
+    app.run(Command::Action(Action::MarkOut)).unwrap();
+    assert_eq!(app.doc.project().marks, marks);
+    app.run(Command::Action(Action::GoIn)).unwrap();
+    assert_eq!(app.doc.editor.time, Time::ZERO);
+}
