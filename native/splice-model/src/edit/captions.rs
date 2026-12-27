@@ -204,7 +204,10 @@ pub fn parse_srt(text: &str, mut fresh: impl FnMut() -> String) -> Result<Vec<Ca
         if times.len() != 2 {
             return fail(Code::InvalidCaptions, format!("Invalid timing in caption {}", i + 1));
         }
-        let (Some(start), Some(end)) = (srt_seconds(times[0]), srt_seconds(times[1])) else {
+        // Some tools put picture coordinates after the end time (`X1:63 X2:223 ...`): the end is the
+        // first word.
+        let end_word = times[1].split_whitespace().next().unwrap_or("");
+        let (Some(start), Some(end)) = (srt_seconds(times[0]), srt_seconds(end_word)) else {
             return fail(Code::InvalidCaptions, format!("Invalid SRT timecode in caption {}", i + 1));
         };
         let value = lines.join("\n").trim().to_string();
@@ -353,5 +356,13 @@ mod tests {
             "WEBVTT\n\n1\n00:00:00.500 --> 00:00:01.250\na → b\n\n2\n00:00:02.000 --> 00:00:03.000\none\ntwo\n\n"
         );
         assert_eq!(srt_timecode(Time::from_secs(3723)), "01:02:03,000");
+    }
+
+    #[test]
+    fn coordinates_after_the_end_time_are_ignored() {
+        let file = "1\n00:00:01,000 --> 00:00:02,000 X1:63 X2:223 Y1:10 Y2:20\nHi\n";
+        let cues = parse_srt(file, || "a".into()).unwrap();
+        assert_eq!((cues[0].text.as_str(), cues[0].start), ("Hi", Time::from_secs(1)));
+        assert!((cues[0].duration.as_secs_f64() - 1.0).abs() < 1e-9);
     }
 }
