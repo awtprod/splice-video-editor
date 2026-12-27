@@ -272,8 +272,8 @@ pub fn cues_in(p: &ValidProject, from: Time, to: Time) -> Vec<(f64, f64, String)
     v
 }
 
-/// SubRip or WebVTT text for `cues` (`_caption_text`). WebVTT drops blank lines (a blank line
-/// would end the cue); both turn `-->` in the text into an arrow.
+/// SubRip or WebVTT text for `cues` (`_caption_text`). Blank lines are dropped (a blank line would
+/// end the cue; the reference leaves them in SubRip); both turn `-->` in the text into an arrow.
 pub fn sidecar_text(cues: &[(f64, f64, String)], kind: CaptionFile) -> String {
     match kind {
         CaptionFile::Vtt => {
@@ -298,6 +298,7 @@ pub fn sidecar_text(cues: &[(f64, f64, String)], kind: CaptionFile) -> String {
             .enumerate()
             .map(|(i, (a, b, t))| {
                 let text = t.replace('\r', " ").replace("-->", "→");
+                let text = text.split('\n').filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n");
                 format!("{}\n{} --> {}\n{}\n\n", i + 1, stamp(*a, ','), stamp(*b, ','), text.trim())
             })
             .collect(),
@@ -348,11 +349,11 @@ mod tests {
     }
 
     #[test]
-    fn sidecars_are_written_as_the_reference_writes_them() {
+    fn sidecars_are_written_as_the_reference_writes_them_but_for_blank_lines() {
         let cues = vec![(0.5, 1.25, "a --> b".to_string()), (2.0, 3.0, "one\n\ntwo".to_string())];
         assert_eq!(
             sidecar_text(&cues, CaptionFile::Srt),
-            "1\n00:00:00,500 --> 00:00:01,250\na → b\n\n2\n00:00:02,000 --> 00:00:03,000\none\n\ntwo\n\n"
+            "1\n00:00:00,500 --> 00:00:01,250\na → b\n\n2\n00:00:02,000 --> 00:00:03,000\none\ntwo\n\n"
         );
         assert_eq!(
             sidecar_text(&cues, CaptionFile::Vtt),

@@ -107,8 +107,8 @@ A review of the whole program found these, too:
     replaced by another; the folder of Blackmagic's library can be chosen.
   - A proxy made for a clip with a camera's own proxy lost the clip's RAW settings.
 - **Captions and other programs' timelines**
-  - Export SRT wrote blank lines inside a caption, which break it. SRT files with coordinates after the times can be
-    imported.
+  - SRT files were written with blank lines inside a caption, which break them. SRT files with coordinates after
+    the times can be imported.
   - AAF: a mono sound before a stereo one stopped the export; fades longer than their clip are written as clip gain.
   - EDL: a drop-frame list read at 25 fps put clips up to 3.6 seconds late per hour.
   - FCPXML and Final Cut Pro 7 XML: one position key that could not be read shifted the others; centred transitions of
