@@ -378,7 +378,7 @@ pub enum RampAudio {
 }
 
 /// How the source is read for an event.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Speed {
     /// Speed 1 (forward or reversed).
     Normal,
@@ -391,7 +391,7 @@ pub enum Speed {
 
 /// One piece of a ramp clock (`effects_engine.JoinedRamp`): from clip-local `start`, having
 /// played `offset` source seconds, with its own speed keys (percent).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RampPiece {
     pub start: f64,
     pub offset: f64,
@@ -459,6 +459,10 @@ pub struct Event {
     /// Static level: clip volume (unless keyframed) × track fader (unless automated) × nested
     /// stages, to 6 decimals as the reference's `volume` filter is given it.
     pub gain: f64,
+    /// The part of `gain` that is the clip's own (before its echo, reverb and limiter), and the
+    /// track's (after them). Read only for a clip that has one of those.
+    pub level: f64,
+    pub outer: f64,
     pub pan: Pan,
     pub envelope: Vec<Envelope>,
     /// Nested output stage pans (stereo, after the clip's pan).
@@ -482,6 +486,46 @@ impl Event {
     #[inline]
     pub fn gain_at(&self, n: i64, rate: f64) -> f64 {
         self.envelope.iter().fold(self.gain, |g, e| g * e.at(n, rate))
+    }
+
+    /// How long the clip's effects ring on after the event, in samples at `rate`.
+    pub fn tail_samples(&self, rate: u32) -> i64 {
+        (self.fx.tail() * rate as f64).ceil() as i64
+    }
+
+    /// The clip's own part of [`Event::gain_at`]: its level, fades and transitions.
+    pub fn level_at(&self, n: i64, rate: f64) -> f64 {
+        let own = |e: &&Envelope| !matches!(e, Envelope::TrackKeys { .. });
+        self.envelope.iter().filter(own).fold(self.level, |g, e| g * e.at(n, rate))
+    }
+
+    /// The track's part: its fader or automation, and the nested stages.
+    pub fn outer_at(&self, n: i64, rate: f64) -> f64 {
+        let track = |e: &&Envelope| matches!(e, Envelope::TrackKeys { .. });
+        self.envelope.iter().filter(track).fold(self.outer, |g, e| g * e.at(n, rate))
+    }
+
+    /// Whether `other` is this event with other levels or effect settings: the same source, read
+    /// the same way at the same times, so a mixer playing one can go on with the other.
+    pub fn same_source(&self, other: &Event, rate: u32) -> bool {
+        let (a, b) = (self, other);
+        let delays = |e: &Event| {
+            let (before, after) = e.fx.split();
+            (before.latency(rate), after.map(|f| f.latency(rate)))
+        };
+        a.clip == b.clip
+            && a.track == b.track
+            && (Arc::ptr_eq(&a.media, &b.media) || a.media == b.media)
+            && a.start == b.start
+            && a.length == b.length
+            && a.source == b.source
+            && a.speed == b.speed
+            && a.nominal_speed == b.nominal_speed
+            && a.reverse == b.reverse
+            && a.mapping == b.mapping
+            && a.track_mono == b.track_mono
+            && a.stream == b.stream
+            && delays(a) == delays(b)
     }
 
     /// A stateful event (stretch or effects) must be processed from its start, or pre-rolled.
@@ -756,6 +800,11 @@ impl Plan {
                 notes.push(format!("Clip {}: the sound of a subclip of a multicam clip is not mixed", clip.id));
                 continue;
             }
+            // A clip's pan is one setting; only a track's pan can be automated.
+            if clip.keyframes.as_ref().and_then(|k| k.get("pan")).is_some_and(|k| !k.is_empty()) {
+                notes
+                    .push(format!("Clip {}: its pan keyframes are not played; only its pan setting is heard", clip.id));
+            }
             let parts: Vec<&Clip> = match pieces {
                 Some(p) => p.iter().map(|c| &**c).collect(),
                 None => vec![&clip],
@@ -764,6 +813,13 @@ impl Plan {
         }
         events.sort_by_key(|e| e.start);
         Ok(Plan { events, tracks, master_fx, end: project.clips.end(), frame_rate: fps, notes })
+    }
+
+    /// How long, in seconds, sound can ring on in this plan after what made it: the longest clip's
+    /// tail, the longest track's after it.
+    pub fn tail(&self) -> f64 {
+        let clips = self.events.iter().map(|e| e.fx.tail()).fold(0.0, f64::max);
+        clips + self.tracks.values().map(|t| t.fx.tail()).fold(0.0, f64::max)
     }
 
     /// Tracks in the order the reference sums dynamic buses: by track number.
@@ -880,8 +936,9 @@ fn event(
     }
     let volume_keys = clip_keys(clip, "volume", 0.0, 200.0)?;
     let volume = number(clip.volume.unwrap_or(100.0), "volume", 0.0, 200.0)?;
-    let mut gain = (if volume_keys.is_empty() { volume / 100.0 } else { 1.0 })
-        * (if plan.volume_keys.is_empty() { plan.gain } else { 1.0 });
+    let level = if volume_keys.is_empty() { volume / 100.0 } else { 1.0 };
+    let outer = (if plan.volume_keys.is_empty() { plan.gain } else { 1.0 }) * plan.stage_gain;
+    let mut gain = level * (if plan.volume_keys.is_empty() { plan.gain } else { 1.0 });
     gain *= plan.stage_gain;
     let gain = (gain * 1e6).round() / 1e6;
     let clip_pan = number(clip.pan.unwrap_or(0.0), "pan", -100.0, 100.0)?;
@@ -1009,6 +1066,8 @@ fn event(
         track_mono: plan.mono,
         fx,
         gain,
+        level,
+        outer,
         pan,
         envelope,
         stage_pans: plan.stage_pans.clone(),

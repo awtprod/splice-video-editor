@@ -336,8 +336,22 @@ pub fn report_json(f: &Finish, opts: &ExportOptions) -> Value {
 /// over it when complete, so a source being read is never truncated by its own output. A file it
 /// replaces keeps its permissions, while this is written too (with the `media` feature).
 pub fn write_wav(source: &mut dyn Program, path: &Path, format: SampleFormat) -> Result<u64, Error> {
+    write_wav_checked(source, path, format, &mut |_| Ok(()))
+}
+
+/// As `write_wav`, but `check` looks at the finished partial file first. When it refuses, the
+/// partial file is removed and the file at `path` (a previous export) is left as it was.
+pub fn write_wav_checked(
+    source: &mut dyn Program,
+    path: &Path,
+    format: SampleFormat,
+    check: &mut dyn FnMut(&Path) -> Result<(), Error>,
+) -> Result<u64, Error> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let partial = path.with_file_name(format!(".{name}.{}.partial", std::process::id()));
+    // (Two exports to one name at a time each write a file of their own.)
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nth = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let partial = path.with_file_name(format!(".{name}.{}.{nth}.partial", std::process::id()));
     #[cfg(feature = "media")]
     {
         let _ = std::fs::remove_file(&partial);
@@ -347,7 +361,7 @@ pub fn write_wav(source: &mut dyn Program, path: &Path, format: SampleFormat) ->
     use splice_media::place::replace;
     #[cfg(not(feature = "media"))]
     use std::fs::rename as replace;
-    let result = write_wav_to(source, &partial, format);
+    let result = write_wav_to(source, &partial, format).and_then(|frames| check(&partial).map(|()| frames));
     match result {
         Ok(frames) => match replace(&partial, path) {
             Ok(()) => Ok(frames),
@@ -361,6 +375,17 @@ pub fn write_wav(source: &mut dyn Program, path: &Path, format: SampleFormat) ->
             Err(e)
         }
     }
+}
+
+/// The ceiling the limiter aims at for a sample format: a hair under the promised one for the
+/// whole-number formats, so rounding the samples cannot carry a peak that just fitted over it.
+fn aimed_ceiling(ceiling: Option<f64>, format: SampleFormat) -> Option<f64> {
+    let hair = match format {
+        SampleFormat::Float32 => 0.0,
+        SampleFormat::Pcm24 => 0.001,
+        SampleFormat::Pcm16 => 0.01,
+    };
+    ceiling.map(|c| c - hair)
 }
 
 fn write_wav_to(source: &mut dyn Program, path: &Path, format: SampleFormat) -> Result<u64, Error> {
@@ -388,7 +413,8 @@ fn mix_source(
     let full = Plan::new(project, &PlanOptions::default())?;
     let (start, end) = export_span(&full, opts.rate, opts.range)?;
     let plan = if tracks.is_some() { Plan::new(project, &PlanOptions { tracks })? } else { full };
-    let preroll = (opts.preroll_seconds * opts.rate as f64) as usize;
+    // A range that starts while an echo or a reverb rings hears it: 12 s covers all but the longest.
+    let preroll = (opts.preroll_seconds.max(plan.tail().min(12.0)) * opts.rate as f64) as usize;
     let mixer = Mixer::new(Arc::new(plan), provider.clone(), opts.delivery.mixer(opts.rate, master, preroll));
     Ok(MixSource::new(mixer, start, end).with_pull(opts.pull_frames))
 }
@@ -410,29 +436,39 @@ pub fn export_wav(
     path: &Path,
 ) -> Result<Exported, Error> {
     let mut mix = mix_source(project, &provider, opts, None, Master::Full)?;
-    let finish = loudness::finish(&mut mix, opts.ceiling, opts.normalization)?;
+    let finish = loudness::finish(&mut mix, aimed_ceiling(opts.ceiling, opts.format), opts.normalization)?;
     let mut finish = finish;
-    let warnings = mix.mixer().warnings.clone();
-    let frames =
-        write_wav(&mut loudness::Finished::new(&mut mix, finish.runs.clone(), finish.gain_db), path, opts.format)?;
+    let mut warnings = mix.mixer().warnings.clone();
     // The report describes the file as delivered: measured from the samples written, after
-    // every gain stage and the sample format's rounding. A file over its ceiling is not delivered.
-    let delivered = loudness::measure(&mut crate::wav::WavReader::open(path)?, 0.0)?;
-    if let Some(c) = opts.ceiling
-        && delivered.true_peak.is_finite()
-        && delivered.true_peak > c
-    {
-        let _ = std::fs::remove_file(path);
-        return Err(Error::Invalid(format!(
-            "The delivered file measured {:.2} dBTP, over its {c} dBTP ceiling; it was removed",
-            delivered.true_peak
-        )));
-    }
+    // every gain stage and the sample format's rounding. A file over its ceiling is not
+    // delivered, and it is judged before it replaces anything: a previous file stays.
+    let mut delivered = None;
+    let frames = write_wav_checked(
+        &mut loudness::Finished::new(&mut mix, finish.runs.clone(), finish.gain_db),
+        path,
+        opts.format,
+        &mut |written| {
+            let measured = loudness::measure(&mut crate::wav::WavReader::open(written)?, 0.0)?;
+            if let Some(c) = opts.ceiling
+                && measured.true_peak.is_finite()
+                && measured.true_peak > c
+            {
+                return Err(Error::Invalid(format!(
+                    "The delivered file measured {:.2} dBTP, over its {c} dBTP ceiling; it was not saved",
+                    measured.true_peak
+                )));
+            }
+            delivered = Some(measured);
+            Ok(())
+        },
+    )?;
+    let delivered = delivered.expect("the check ran before the file was placed");
     finish.report.delivered(opts.normalization, &delivered);
     let mut report = report_json(&finish, opts);
     let (largest, reads) = mix.reads();
     report["reads"] = json!({"pullFrames": opts.pull_frames, "largestRead": largest, "count": reads});
-    report["warnings"] = json!(warnings.iter().chain(mix.mixer().plan().notes.iter()).collect::<Vec<_>>());
+    warnings.extend(mix.mixer().plan().notes.iter().cloned());
+    report["warnings"] = json!(&warnings);
     Ok(Exported { frames, finish, report, warnings })
 }
 
@@ -508,14 +544,18 @@ pub fn export_stems(
             iso_files.push(json!({"track": track_label(key), "file": file}));
         }
     }
-    let master_comp = plan.master_fx.comp.is_some();
-    let sums = !master_comp && !mixed.finish.report.limiter_acted;
+    let master = match (&plan.master_fx.comp, &plan.master_fx.limiter) {
+        (Some(_), _) => Some("the master compressor"),
+        (None, Some(_)) => Some("the master limiter"),
+        _ => None,
+    };
+    let sums = master.is_none() && !mixed.finish.report.limiter_acted;
     let mut report = mixed.report.clone();
     report["stems"] = json!(stems);
     report["isos"] = json!(iso_files);
     report["stemsSumToMix"] = json!(sums);
     if !sums {
-        let why = if master_comp { "the master compressor" } else { "the true-peak limiter" };
+        let why = master.unwrap_or("the true-peak limiter");
         report["stemsNote"] =
             json!(format!("The stems are taken before {why}, so they do not sum exactly to the finished mix."));
     }

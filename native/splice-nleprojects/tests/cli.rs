@@ -252,3 +252,182 @@ fn what_a_killed_write_left_is_removed_by_the_next_one() {
     assert!(live.exists() && other.exists(), "a live writer's and another file's are kept");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The last look before a file is replaced: a refusal there leaves it as it was, and the new
+/// file is not left beside it.
+#[test]
+fn a_refusal_right_before_the_replace_leaves_the_file_and_no_temporary() {
+    use splice_nleprojects::Error;
+    use splice_nleprojects::cli::{Output, write_output_checked};
+    let dir = splice_testmedia::scratch("cli-before-replace");
+    let dest = dir.join("a.prproj");
+    std::fs::write(&dest, [0x1f, 0x8b, 1, 2, 3]).unwrap();
+    let check = |_: &[u8]| Ok(());
+    let e = write_output_checked(&dest, b"<?xml?>", &[], Output::Premiere, &check, &|| {
+        Err(Error::invalid("changed just now"))
+    })
+    .unwrap_err();
+    assert_eq!(e.message, "changed just now");
+    assert_eq!(std::fs::read(&dest).unwrap(), [0x1f, 0x8b, 1, 2, 3]);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file");
+    write_output_checked(&dest, b"<?xml?>", &[], Output::Premiere, &check, &|| Ok(())).unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"<?xml?>");
+}
+
+/// What `import` is pointed at: it is never an existing file, unless `--replace` is given and
+/// that file is a Splice project.
+#[test]
+fn import_never_replaces_an_existing_file_unless_told_and_it_is_a_splice_project() {
+    let dir = scratch("no-clobber");
+    let db = library(&dir);
+    let movie = {
+        // A movie's first bytes: a `ftyp` box.
+        let mut b = vec![0, 0, 0, 0x18];
+        b.extend_from_slice(b"ftypmp42");
+        b.extend_from_slice(&[0; 200]);
+        b
+    };
+    let others: [(&str, Vec<u8>); 5] = [
+        ("shot.mp4", movie),
+        ("notes.txt", b"my notes".to_vec()),
+        ("xml.prproj", b"<?xml version=\"1.0\"?><PremiereData/>".to_vec()),
+        ("object.json", br#"{"hello": 1}"#.to_vec()),
+        ("list.json", b"[1, 2, 3]".to_vec()),
+    ];
+    for replace in [false, true] {
+        for (name, bytes) in &others {
+            let out = dir.join(name);
+            std::fs::write(&out, bytes).unwrap();
+            let mut args = vec!["import", s(&db), s(&out)];
+            args.extend(replace.then_some("--replace"));
+            let r = run(&args, b"");
+            assert_eq!(r.status.code(), Some(1), "{name} {replace}: {}", String::from_utf8_lossy(&r.stderr));
+            let e = String::from_utf8_lossy(&r.stderr).into_owned();
+            assert!(if replace { e.contains("not a Splice project") } else { e.contains("already exists") }, "{e}");
+            assert_eq!(&std::fs::read(&out).unwrap(), bytes, "{name} {replace}: left as it was");
+        }
+    }
+    // A new name is written; the project written can be replaced, and only with --replace.
+    let out = dir.join("new.splice.json");
+    let r = run(&["import", s(&db), s(&out)], b"");
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let first = std::fs::read(&out).unwrap();
+    let r = run(&["import", s(&db), s(&out)], b"");
+    assert_eq!(r.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&r.stderr).contains("--replace"), "{}", String::from_utf8_lossy(&r.stderr));
+    assert_eq!(std::fs::read(&out).unwrap(), first);
+    // (Still a Splice project, but not the one the import makes.)
+    let mut edited: serde_json::Value = serde_json::from_slice(&first).unwrap();
+    edited["name"] = "changed".into();
+    std::fs::write(&out, serde_json::to_vec(&edited).unwrap()).unwrap();
+    let changed = std::fs::read(&out).unwrap();
+    let r = run(&["import", s(&db), s(&out), "--replace"], b"");
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    assert_ne!(changed, first, "the file was changed first");
+    assert_eq!(std::fs::read(&out).unwrap(), first, "replaced by the import");
+    let leftovers: Vec<String> = files(&dir).into_iter().filter(|n| n.contains(".tmp")).collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+/// A file that appears at the name while the new one is being written is not replaced.
+#[test]
+fn a_file_that_appears_while_the_output_is_written_is_not_replaced() {
+    use splice_nleprojects::cli::{Output, write_output_checked};
+    let dir = scratch("late-file");
+    let dest = dir.join("out.splice.json");
+    let check = |_: &[u8]| Ok(());
+    let e = write_output_checked(&dest, b"{}", &[], Output::SpliceJson, &check, &|| {
+        std::fs::write(&dest, b"somebody's footage").unwrap();
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(e.message.contains("appeared while it was being written"), "{}", e.message);
+    assert_eq!(std::fs::read(&dest).unwrap(), b"somebody's footage");
+    assert_eq!(files(&dir), ["out.splice.json"], "no temporary file");
+}
+
+/// Runs the binary, killing it after `seconds`: `None` when it had to be killed (it hung).
+#[cfg(unix)]
+fn run_for(args: &[&str], seconds: u64) -> Option<Output> {
+    let mut child = Command::new(exe())
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return Some(child.wait_with_output().unwrap());
+        }
+        if std::time::Instant::now() > end {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[cfg(unix)]
+fn fifo(path: &Path) {
+    let made = Command::new("mkfifo").arg(path).status().expect("mkfifo");
+    assert!(made.success());
+}
+
+/// A pipe, as input or as output, is refused with a reason instead of waiting for the other end;
+/// a link to a regular file still works.
+#[cfg(unix)]
+#[test]
+fn a_pipe_or_other_special_file_is_refused_not_waited_for() {
+    let dir = scratch("fifo");
+    let db = library(&dir);
+    let pipe = dir.join("pipe.prproj");
+    fifo(&pipe);
+    for args in [vec!["inspect", s(&pipe)], vec!["library-open", s(&pipe)], vec!["import", s(&pipe), "x.json"]] {
+        let r = run_for(&args, 10).unwrap_or_else(|| panic!("{args:?} hung on a pipe"));
+        let e = String::from_utf8_lossy(&r.stderr).into_owned();
+        assert_eq!(r.status.code(), Some(1), "{args:?}: {e}");
+        assert!(e.contains("not a regular file"), "{args:?}: {e}");
+    }
+    for kind in [false, true] {
+        let out = dir.join("out.splice.json");
+        let _ = std::fs::remove_file(&out);
+        fifo(&out);
+        let mut args = vec!["import", s(&db), s(&out)];
+        args.extend(kind.then_some("--replace"));
+        let r = run_for(&args, 10).unwrap_or_else(|| panic!("{args:?} hung on an output pipe"));
+        let e = String::from_utf8_lossy(&r.stderr).into_owned();
+        assert_eq!(r.status.code(), Some(1), "{e}");
+        assert!(e.contains("not a regular file"), "{e}");
+        use std::os::unix::fs::FileTypeExt;
+        assert!(std::fs::symlink_metadata(&out).unwrap().file_type().is_fifo(), "left as it was");
+    }
+    // A link to a regular file is followed, as before.
+    let link = dir.join("link.db");
+    std::os::unix::fs::symlink(&db, &link).unwrap();
+    let r = run_for(&["inspect", s(&link)], 20).expect("no hang");
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    // And a device is no project either.
+    let r = run_for(&["inspect", "/dev/null"], 10).expect("no hang");
+    assert_eq!(r.status.code(), Some(1));
+}
+
+/// A project that was not there when it was looked at is new: one that appears in the last moment
+/// is never replaced.
+#[test]
+fn a_premiere_project_that_appears_while_it_is_written_is_not_replaced() {
+    use splice_nleprojects::cli::{Output, write_output_checked};
+    let dir = splice_testmedia::scratch("cli-appears");
+    let dest = dir.join("cut.prproj");
+    let appears = || {
+        std::fs::write(&dest, b"theirs").unwrap();
+        Ok(())
+    };
+    let e = write_output_checked(&dest, b"ours", &[], Output::Premiere, &|_| Ok(()), &appears).expect_err("refused");
+    assert!(e.message.contains("appeared while it was being written"), "{}", e.message);
+    assert_eq!(std::fs::read(&dest).unwrap(), b"theirs");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing is left beside it");
+    let _ = std::fs::remove_dir_all(&dir);
+}

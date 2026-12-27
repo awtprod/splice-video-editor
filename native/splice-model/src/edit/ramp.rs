@@ -94,10 +94,10 @@ pub fn preset_ramp(id: &str, span: f64) -> Result<Vec<Point>> {
     Ok(make(span / unit))
 }
 
-/// A clip and the clips of its link group.
-fn members<'a>(p: &'a ValidProject, clip: &'a Arc<Clip>) -> Vec<&'a Arc<Clip>> {
+/// A clip and, with linked selection on, the clips of its link group.
+fn members<'a>(p: &'a ValidProject, clip: &'a Arc<Clip>, linking: bool) -> Vec<&'a Arc<Clip>> {
     let mut v = vec![clip];
-    if let Some(g) = &clip.link_group {
+    if let Some(g) = clip.link_group.as_ref().filter(|_| linking) {
         v.extend(p.clips.iter().filter(|o| o.id != clip.id && o.link_group.as_ref() == Some(g)));
     }
     v
@@ -116,7 +116,7 @@ pub fn set_speed_ramp(p: &ValidProject, id: &str, keys: Option<Vec<Point>>, ripp
     }
     let rate = p.frame_rate;
     let fps = rate.as_f64();
-    let group = members(p, clip);
+    let group = members(p, clip, ctx.linking);
     let half = 0.5 / fps;
     let split = group.iter().skip(1).find(|m| {
         (m.start.as_secs_f64() - clip.start.as_secs_f64()).abs() > half
@@ -131,6 +131,17 @@ pub fn set_speed_ramp(p: &ValidProject, id: &str, keys: Option<Vec<Point>>, ripp
             ),
         );
     }
+    // Keys in time order, whatever order they came in: the length is worked out from them.
+    let keys = match keys {
+        Some(mut points) => {
+            if points.is_empty() || points.iter().any(|k| !k.time.is_finite() || !k.value.is_finite()) {
+                return fail(Code::InvalidSpeed, "A speed ramp needs keys with a time and a speed.");
+            }
+            points.sort_by(|a, b| a.time.total_cmp(&b.time));
+            Some(points)
+        }
+        None => None,
+    };
     let span = source_delta(clip, Time::ZERO, clip.duration).as_secs_f64();
     let ids: HashSet<&ClipId> = group.iter().map(|m| &m.id).collect();
     let old_end = clip.start + clip.duration;
@@ -165,16 +176,34 @@ pub fn set_speed_ramp(p: &ValidProject, id: &str, keys: Option<Vec<Point>>, ripp
                     Some(l) if l >= 1.0 / fps => l,
                     _ => return fail(Code::InvalidSpeed, "This ramp never plays the clip's source to its Out point."),
                 };
-                let mut ordered = points.clone();
-                ordered.sort_by(|a, b| a.time.total_cmp(&b.time));
+                let ordered = points.clone();
                 // Keys kept where they were (an edit of one key's speed or easing moves none).
                 let old = c.keyframes.as_ref().and_then(|k| k.get("speed")).cloned().unwrap_or_default();
                 let keys = super::curves::keys_keeping_times(&ordered, &old, rate);
                 c.keyframes.get_or_insert_with(Default::default).insert("speed".to_string(), keys);
-                c.duration = rate.frames(((length * fps).round() as i64).max(1));
+                let frames = ((length * fps).round() as i64).max(1);
+                c.duration = rate.frames(frames);
+                // Rounded up to a whole frame it may read past the source's end, by half a frame at
+                // the ramp's last speed: a frame less then.
+                if frames > 1
+                    && source_limit(p, m).is_some_and(|l| c.source_in + source_delta(&c, Time::ZERO, c.duration) > l)
+                {
+                    c.duration = rate.frames(frames - 1);
+                }
                 if m.id == clip.id {
                     new_length = c.duration;
                 }
+            }
+        }
+    }
+    // A picture and its sound last as long as each other: where rounding made them a frame apart,
+    // both have the shorter length (which neither source ends before).
+    if keys.is_some() {
+        let lengths = group.iter().filter_map(|m| Some(next.clips[next.clips.position(&m.id)?].duration));
+        new_length = lengths.min().unwrap_or(new_length);
+        for m in &group {
+            if let Some(i) = next.clips.position(&m.id) {
+                next.clips.make_mut(i).duration = new_length;
             }
         }
     }
@@ -215,7 +244,7 @@ pub fn set_speed_audio(p: &ValidProject, id: &str, mode: &str, ctx: Ctx) -> Outc
     }
     let Some(clip) = p.clips.iter().find(|c| c.id.as_str() == id) else { return Ok(None) };
     let mut next = p.to_project();
-    for m in members(p, clip) {
+    for m in members(p, clip, ctx.linking) {
         let Some(i) = next.clips.position(&m.id) else { continue };
         let mut c = next.clips.make_mut(i);
         c.effects.get_or_insert_with(Effects::default).speed_audio = Some(mode.to_string());

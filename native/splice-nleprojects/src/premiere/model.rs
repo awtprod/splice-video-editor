@@ -213,7 +213,16 @@ fn is_digits(s: &str) -> bool {
 struct Builder<'a> {
     doc: &'a Document,
     depth: usize,
+    /// What is left of the budget of effect components (and their parameters) that may be
+    /// materialised for the whole project ([`MAX_COMPONENTS`]).
+    components_left: std::cell::Cell<usize>,
 }
+
+/// The components and parameters all the effects of a project may expand to, together: far above
+/// any real project (a long film with every clip carrying effects holds some hundreds of
+/// thousands), and what keeps a small file that names the same child twice at every level from
+/// expanding to billions.
+const MAX_COMPONENTS: usize = 2_000_000;
 
 const MAX_ITEM_DEPTH: usize = 200;
 const MAX_ITEMS: usize = 200_000;
@@ -327,17 +336,31 @@ impl Builder<'_> {
             return Err(Error::invalid("Premiere effect masks nest too deeply"));
         }
         let e = &self.doc.root.children[elem];
+        // Each visit is paid for before it is expanded.
+        let spend = |n: usize| -> Result<()> {
+            let left = self.components_left.get();
+            if n > left {
+                return Err(Error::invalid(
+                    "This Premiere project's effects expand to far more than a real project holds (an effect that \
+                     contains the same effects again and again); Splice does not open it.",
+                ));
+            }
+            self.components_left.set(left - n);
+            Ok(())
+        };
+        spend(1)?;
         let mut subs = Vec::new();
         for r in e.find_all("SubComponents/SubComponent") {
             subs.push(self.component(self.doc.resolve_index(r)?, depth + 1)?);
         }
         let inner = e.find("Component").or_else(|| e.find("AudioComponent/Component"));
-        let params = match inner {
+        let params: Vec<usize> = match inner {
             Some(inner) => {
                 inner.find_all("Params/Param").into_iter().map(|r| self.doc.resolve_index(r)).collect::<Result<_>>()?
             }
             None => vec![],
         };
+        spend(params.len())?;
         Ok(Component { elem, params, subs })
     }
 
@@ -470,7 +493,7 @@ pub fn parse(doc: &mut Document) -> Result<Graph> {
     doc.warm_payloads();
     let doc: &Document = doc;
     let mut g = Graph::default();
-    let mut b = Builder { doc, depth: 0 };
+    let mut b = Builder { doc, depth: 0, components_left: std::cell::Cell::new(MAX_COMPONENTS) };
     if let Some(stub) = doc.root.find("Project") {
         let project = doc.resolve(stub)?;
         if let Some(root_ref) = project.find("RootProjectItem") {

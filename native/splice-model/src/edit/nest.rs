@@ -104,6 +104,7 @@ fn automation_window(points: &[AutomationPoint], from: Time, span: Time) -> Vec<
         time,
         value,
         ease: ease.then_some(true),
+        duck: None,
         extra: Default::default(),
     };
     let tiny = Time::from_secs_f64(1e-9).unwrap_or(Time::ZERO);
@@ -228,16 +229,19 @@ pub fn nest_selection(
     let name = Some(name.trim()).filter(|n| !n.is_empty()).map_or_else(|| next_nest_name(p), str::to_string);
     let rate = p.frame_rate;
     let snap = |t: Time| rate.frames(rate.frame_round(t));
-    let first = selected.iter().map(|c| c.start).min().expect("some");
+    // The nest is whole frames around all of it: a sound may start and end between two frames, and
+    // stays where it is against the picture.
+    let first = rate.frames(rate.frame_floor(selected.iter().map(|c| c.start).min().expect("some")));
     let last = selected.iter().map(|c| c.end()).max().expect("some");
-    let span = snap((last - first).max(rate.frames(1))).max(rate.frames(1));
+    let span = rate.frames(rate.frame_ceil(last - first)).max(rate.frames(1));
     // The nest: the clips from its start, the media they use, the tracks' settings (automation
     // moved onto its clock with the clips).
     let child_clips: Vec<Arc<Clip>> = selected
         .iter()
         .map(|c| {
             let mut copy = (***c).clone();
-            copy.start = snap(c.start - first).max(Time::ZERO);
+            copy.start =
+                if c.kind == ClipKind::Audio { c.start - first } else { snap(c.start - first) }.max(Time::ZERO);
             copy.premiere_index = None;
             copy.premiere_track = None;
             Arc::new(copy)
@@ -334,6 +338,7 @@ pub fn nest_selection(
             let fx = m.fx.as_ref().is_some_and(|f| {
                 f.eq.as_ref().is_some_and(|s| on(s.enabled))
                     || [&f.comp, &f.gate, &f.denoise].into_iter().flatten().any(|s| on(s.enabled))
+                    || f.boost.is_some_and(|b| b != 0.0)
             });
             let keys = m.keyframes.as_ref().is_some_and(|k| {
                 k.volume.as_ref().is_some_and(|v| !v.is_empty()) || k.pan.as_ref().is_some_and(|v| !v.is_empty())
@@ -365,7 +370,7 @@ pub fn nest_selection(
     let mut created: Vec<Arc<Clip>> = Vec::new();
     let base = |kind: &str, track: TrackRef, id: ClipId| {
         json!({
-            "id": id, "mediaId": media_id, "type": kind, "track": track, "start": snap(first),
+            "id": id, "mediaId": media_id, "type": kind, "track": track, "start": first,
             "duration": span, "in": Time::ZERO, "title": "", "volume": 100, "transition": "none",
             "nestedSequence": seq
         })

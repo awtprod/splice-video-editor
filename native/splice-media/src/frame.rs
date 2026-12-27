@@ -653,17 +653,28 @@ impl VideoFrame {
     /// samples of every plane, so up to a pixel more than that is taken off. As it is where nothing
     /// would be left.
     pub fn without(&self, border: &Border) -> Result<VideoFrame> {
-        let even = |n: u32| n.div_ceil(1 << self.halvings).next_multiple_of(2);
-        let b = Border {
-            left: even(border.left),
-            top: even(border.top),
-            right: even(border.right),
-            bottom: even(border.bottom),
+        // (To pairs at least, and to what the planes with the fewest samples take.)
+        let step = |log2: fn(&PlaneLayout) -> u8| {
+            1u32.checked_shl(self.layout.planes.iter().map(|p| log2(p).into()).max().unwrap_or(0).max(1))
+        };
+        let whole = |n: u32, step: Option<u32>| {
+            n.div_ceil(1u32.checked_shl(self.halvings.into())?).checked_next_multiple_of(step?)
+        };
+        let (across, down) = (step(|p| p.log2_w), step(|p| p.log2_h));
+        let taken = || {
+            Some(Border {
+                left: whole(border.left, across)?,
+                top: whole(border.top, down)?,
+                right: whole(border.right, across)?,
+                bottom: whole(border.bottom, down)?,
+            })
         };
         let mut f = self.to_cpu()?;
-        let (Some((w, h)), Some((fw, fh))) = (b.inside((f.width, f.height)), border.inside(f.full)) else {
-            return Ok(f);
+        let left = || {
+            let b = taken()?;
+            Some((b, b.inside((f.width, f.height))?, border.inside(f.full)?))
         };
+        let Some((b, (w, h), (fw, fh))) = left() else { return Ok(f) };
         if let Pixels::Cpu(p) = &f.pixels {
             f.pixels = Pixels::Cpu(p.without(&b, &f.layout)?);
             (f.width, f.height, f.full) = (w, h, (fw, fh));

@@ -13,7 +13,7 @@ general `splice` command can take it over.
 ```sh
 cargo test -p splice-nleprojects
 cargo run -p splice-nleprojects -- inspect project.prproj            # or .drp, or Project.db
-cargo run -p splice-nleprojects -- import project.drp out.splice.json --index 1
+cargo run -p splice-nleprojects -- import project.drp out.splice.json --index 1   # out must not exist; --replace: an old Splice project may be replaced
 cargo run -p splice-nleprojects -- premiere-open --index 0 < project.prproj > project.json
 cargo run -p splice-nleprojects -- premiere-save --output project.prproj < project.json
 cargo run -p splice-nleprojects -- drp-open --timeline-id ID < project.drp
@@ -27,7 +27,10 @@ Exit status: 0 done, 1 refused (the reason on stderr), 2 usage.
 Writing is safe by construction: `import` and `premiere-save --output` write a new file beside the
 destination, flush it, check it (the native project parses; the Premiere project reads back) and
 rename it into place, so a refusal or failure leaves an existing destination byte for byte as it
-was; a replaced file keeps its mode, and its owner and group where permitted. An output that is the input (by any path: `..`, symbolic or hard link, letter case) is
+was. `import` never replaces an existing file: its output must not exist, unless `--replace` is
+given and the file is a Splice project (a JSON object with a schema version and its clips); a file
+that appears at the name while the project is written is not replaced either (the new file is
+placed with a rename that fails when the name is taken); a replaced file keeps its mode, and its owner and group where permitted. An output that is the input (by any path: `..`, symbolic or hard link, letter case) is
 refused, and so is anything a Resolve library is made of (`Project.db`, `-wal`, `-shm`,
 `-journal`, an existing SQLite file): `--output` never writes into a Resolve library, and
 `resolve-save` (below) only ever adds a new project folder to one. Without
