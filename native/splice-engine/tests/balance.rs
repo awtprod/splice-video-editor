@@ -230,11 +230,20 @@ fn a_picture_without_grey_keeps_its_colours() {
     for (name, patches) in [("wood", wood), ("red", red), ("sand", sand), ("wall", wall)] {
         let f = file(&dir, &format!("{name}.mkv"), &patches);
         let found = r.auto(&project(&[(&f, json!({}))]), "0").unwrap();
-        assert!(
-            found.no_grey && value(&found, "temperature") == 0.0 && value(&found, "tint") == 0.0,
-            "{name} {found:?}"
-        );
+        let white_balance = found.values.iter().any(|v| ["temperature", "tint"].contains(&v.0));
+        assert!(found.no_grey && !white_balance, "{name} {found:?}");
         assert!(value(&found, "exposure") > 0.1, "{name} {found:?}");
+        // The user's own white balance stays, and the brightness is right with it.
+        let own = project(&[(&f, json!({"color": {"temperature": 50, "tint": -20, "exposure": -1}}))]);
+        let plain = found.values;
+        let found = r.auto(&own, "0").unwrap();
+        assert!(found.no_grey && found.values != plain, "{name} {found:?} and {plain:?}");
+        let after = put(&own, "0", &found);
+        let color = after.clip("0").unwrap().color.clone().unwrap();
+        assert_eq!((color.temperature, color.tint), (Some(50.0), Some(-20.0)), "{name}");
+        let light = r.shown(&after, "0").into_iter().map(|p| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]);
+        let light = light.fold(0.0, f32::max);
+        assert!((0.5..1.0).contains(&light), "{name}: {light} {found:?}");
     }
 }
 
