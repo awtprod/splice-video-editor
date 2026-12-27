@@ -1053,6 +1053,9 @@ fn the_panel_takes_a_key_a_request_and_a_yes() {
     let mut h = harness(app, rs, [1500.0, 1000.0]);
     press(&mut h, egui::Modifiers::COMMAND, egui::Key::J);
     h.step();
+    // (The keychain is asked on a thread of its own.)
+    step_until(&mut h, "the keychain's answer", |a| !a.agent.keys.busy());
+    h.step();
     assert!(h.query_by_label("Done").is_some(), "the settings, for want of a key");
     h.step();
     h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("assistant-key")));
