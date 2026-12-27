@@ -18,6 +18,7 @@
 //! - [`render`]: offline render of a program, stems and track isolations to WAV, and the pull
 //!   API an encoder reads ([`render::PcmSource`]).
 //! - `deliver`: the finished program as the sound of an export (`media` feature).
+//! - [`record`]: an input device to a 48 kHz, 24-bit WAV, with the time each sample was taken.
 //! - [`realtime`]: playback through a device ([`realtime::Engine`]): a lock-free device
 //!   callback that never allocates, a clock for the picture to follow, scrub, shuttle rates and
 //!   meters.
@@ -40,6 +41,7 @@ pub mod loudness;
 pub mod mixer;
 pub mod plan;
 pub mod realtime;
+pub mod record;
 pub mod render;
 pub mod source;
 pub mod wav;

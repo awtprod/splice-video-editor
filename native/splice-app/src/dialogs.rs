@@ -56,6 +56,7 @@ pub enum Purpose {
     LutFolder,
     /// Where proxies go.
     ProxyFolder,
+    VoiceFolder,
     /// Where to write the markers list.
     ExportMarkers,
     /// A timeline file to import (FCPXML, FCP 7 XML, EDL, OTIO).
@@ -90,6 +91,7 @@ impl Purpose {
             Purpose::Lut(_) | Purpose::InputLut(_) => "lut",
             Purpose::LutFolder => "lut-folder",
             Purpose::ProxyFolder => "proxy-folder",
+            Purpose::VoiceFolder => "voice-folder",
             Purpose::ExportMarkers => "markers",
             Purpose::ImportTimeline => "timeline",
             Purpose::ImportCaptions => "captions-import",
@@ -115,6 +117,7 @@ impl Purpose {
             Purpose::InputLut(_) => "Choose an input LUT",
             Purpose::LutFolder => "Choose a folder of LUTs",
             Purpose::ProxyFolder => "Choose a folder for proxies",
+            Purpose::VoiceFolder => "Choose a folder for recordings",
             Purpose::ExportMarkers => "Export markers",
             Purpose::ImportTimeline => "Import a timeline",
             Purpose::ImportCaptions => "Import SubRip captions",
@@ -158,14 +161,25 @@ impl Purpose {
         })
     }
     fn folders_only(&self) -> bool {
-        matches!(self, Purpose::ImportFolder | Purpose::RelinkFolder | Purpose::LutFolder | Purpose::ProxyFolder)
+        matches!(
+            self,
+            Purpose::ImportFolder
+                | Purpose::RelinkFolder
+                | Purpose::LutFolder
+                | Purpose::ProxyFolder
+                | Purpose::VoiceFolder
+        )
     }
     fn shows(&self, path: &Path) -> bool {
         match self {
             Purpose::Open => crate::interchange::OpenAs::of(path).is_some(),
             Purpose::SaveAs => path.extension().is_some_and(|e| e == crate::document::EXTENSION || e == "json"),
             Purpose::Import | Purpose::Relink(_) | Purpose::AttachProxy(_) => crate::probe::is_media_file(path),
-            Purpose::ImportFolder | Purpose::RelinkFolder | Purpose::LutFolder | Purpose::ProxyFolder => false,
+            Purpose::ImportFolder
+            | Purpose::RelinkFolder
+            | Purpose::LutFolder
+            | Purpose::ProxyFolder
+            | Purpose::VoiceFolder => false,
             Purpose::Lut(_) | Purpose::InputLut(_) => path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cube")),
             Purpose::ExportMarkers => {
                 path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("txt"))
@@ -1016,6 +1030,10 @@ impl SpliceApp {
             Purpose::ProxyFolder => {
                 let dir = chosen.into_iter().find(|p| b.entry_kind(p) == Some(true)).unwrap_or_else(|| b.dir.clone());
                 self.pending.push(Command::Proxies(crate::proxies::Do::Folder(Some(dir))));
+            }
+            Purpose::VoiceFolder => {
+                let dir = chosen.into_iter().find(|p| b.entry_kind(p) == Some(true)).unwrap_or_else(|| b.dir.clone());
+                self.pending.push(Command::Voice(crate::voice::Do::Folder(Some(dir))));
             }
             Purpose::ImportTimeline => {
                 let Some(p) = chosen.into_iter().find(|p| b.entry_kind(p) == Some(false)) else {
@@ -2132,7 +2150,7 @@ impl SpliceApp {
                     Purpose::OpenPremiere | Purpose::OpenResolve => "Read",
                     Purpose::Lut(_) | Purpose::InputLut(_) => "Apply",
                     Purpose::LutFolder => "Browse this folder",
-                    Purpose::ProxyFolder => "Use this folder",
+                    Purpose::ProxyFolder | Purpose::VoiceFolder => "Use this folder",
                     Purpose::ExportMarkers | Purpose::ExportCaptions => "Export",
                     Purpose::ExportFile | Purpose::FfmpegProgram | Purpose::RawDecoder(_) => "Choose",
                     Purpose::ImportCaptions => "Import",

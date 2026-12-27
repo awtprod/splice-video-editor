@@ -136,7 +136,7 @@ pub enum Focus {
 pub struct Transport {
     /// 0 paused; otherwise sequence seconds per second (±1, 2, 4, 8).
     pub rate: f64,
-    anchor: Option<(Instant, Time)>,
+    pub(crate) anchor: Option<(Instant, Time)>,
     /// Pictures shown and dropped since playback started
     /// ([`crate::program::ProgramRenderer::counted`]).
     pub shown: u64,
@@ -322,6 +322,7 @@ pub struct SpliceApp {
     /// until the drag ends and the change is made (one undo step).
     pub mix_preview: Option<(u16, splice_model::edit::project_ops::MixPatch)>,
     pub sound_jobs: crate::sound_jobs::State,
+    pub voice: crate::voice::State,
     /// The sound of a control being dragged ([`Self::hear`]).
     pub(crate) hearing: Option<crate::hear::Hearing>,
     /// The playhead time the sound last heard while paused (a change scrubs).
@@ -530,6 +531,7 @@ impl SpliceApp {
             strips,
             mix_preview: None,
             sound_jobs: Default::default(),
+            voice: Default::default(),
             hearing: None,
             scrubbed: None,
             audio_devices: None,
@@ -1458,6 +1460,7 @@ impl SpliceApp {
         self.proxies_frame(&ctx);
         self.drops_frame(&ctx);
         self.sound_jobs_frame(&ctx);
+        self.voice_frame(&ctx);
         phases.mark("panels");
         self.show_dialog(&ctx);
         self.leave_fields(&ctx);

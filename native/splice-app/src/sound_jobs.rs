@@ -337,6 +337,10 @@ impl SpliceApp {
                 ui.close();
             }
         }
+        if ui.button("Record voice-over…").clicked() {
+            self.pending.push(Command::Voice(crate::voice::Do::Show(true)));
+            ui.close();
+        }
     }
 
     /// The selected clips that make sound.
