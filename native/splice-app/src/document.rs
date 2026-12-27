@@ -456,7 +456,7 @@ impl Document {
     }
 
     /// The sequences open, outermost (the main sequence) first, as they are now.
-    fn levels(&self) -> Vec<ValidProject> {
+    pub(crate) fn levels(&self) -> Vec<ValidProject> {
         self.nests.iter().map(|f| f.parent.project().clone()).chain([self.project().clone()]).collect()
     }
 
