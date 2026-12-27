@@ -182,7 +182,8 @@ SPLICE_AUDIO_RENDERER=native/target/release/splice-audio python3 -m unittest tes
 - **Delivery reports**: a normalization that cannot converge under its ceiling keeps the last
   gain, envelope and measurement that were verified together (or fails the export if none held
   the ceiling); the report is then measured from the WAV as written, and a file over its
-  ceiling is removed with an error. Tested at reachable and unreachable targets, in both modes,
+  ceiling is refused with an error before it replaces any earlier file (the limiter aims a hair under
+  the ceiling for 16 and 24 bit, so rounding cannot tip a peak over). Tested at reachable and unreachable targets, in both modes,
   with ceilings from 0 to −24 dBTP (`loudness::tests::the_returned_gain_envelope_and_measurement_belong_together`,
   `export::the_report_describes_the_file_written_even_when_the_target_cannot_be_reached`).
 - **Loudness by speaker**: channels are weighted by their speakers (BS.1770: LFE not measured,

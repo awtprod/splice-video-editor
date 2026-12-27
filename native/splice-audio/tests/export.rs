@@ -423,3 +423,79 @@ fn positions_out_of_range_are_errors_not_panics() {
     assert!(mixer.render(0, &mut out, 4096).is_err(), "a buffer smaller than asked");
     assert!(mixer.render(0, &mut out, 1024).is_ok());
 }
+
+/// A finished file the export then refuses (over its ceiling, say) must not take the previous
+/// export with it: the old file stays, and no partial file is left beside it.
+#[test]
+fn a_refused_export_leaves_the_previous_file_and_no_partial() {
+    struct Silence(u64);
+    impl splice_audio::loudness::Program for Silence {
+        fn channels(&self) -> usize {
+            2
+        }
+        fn rate(&self) -> u32 {
+            RATE
+        }
+        fn frames(&self) -> u64 {
+            4800
+        }
+        fn rewind(&mut self) -> Result<(), splice_audio::Error> {
+            self.0 = 0;
+            Ok(())
+        }
+        fn read(&mut self, out: &mut [Vec<f32>]) -> Result<usize, splice_audio::Error> {
+            let n = out[0].len().min(4800 - self.0 as usize);
+            self.0 += n as u64;
+            Ok(n)
+        }
+    }
+    let dir = splice_testmedia::scratch("audio-refused");
+    let out = dir.join("mix.wav");
+    std::fs::write(&out, b"THE PREVIOUS MIX").unwrap();
+    let refused = render::write_wav_checked(&mut Silence(0), &out, SampleFormat::Pcm24, &mut |_| {
+        Err(splice_audio::Error::Invalid("refused".into()))
+    });
+    assert!(refused.is_err());
+    assert_eq!(std::fs::read(&out).unwrap(), b"THE PREVIOUS MIX");
+    let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(names.len(), 1, "a partial file was left: {names:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Rounding to whole 16 or 24 bit samples may not carry a program that sat just under the
+/// ceiling over it: the limiter aims a hair lower for those formats.
+#[test]
+fn rounding_to_whole_samples_keeps_the_promised_ceiling() {
+    let dir = splice_testmedia::scratch("audio-rounding");
+    let p = one_clip(audio_media(""), 0.2);
+    // A tone whose peak sample rounds up by nearly half a 16 bit step (and 24 bit samples
+    // always round down in value, so a negative peak grows).
+    let level = (20000.9f64 / 32768.0) as f32;
+    let tone = || -> Vec<f32> {
+        (0..48000)
+            .flat_map(|n| {
+                let v = [level, 0.0, -level, 0.0][n % 4];
+                [v, v]
+            })
+            .collect()
+    };
+    let measured = |format: SampleFormat, ceiling: Option<f64>| {
+        let mut mem = MemoryProvider::new();
+        mem.insert("m", RATE, 2, tone());
+        let out = dir.join("mix.wav");
+        let opts = ExportOptions { ceiling, format, ..Default::default() };
+        render::export_wav(&p, Arc::new(mem), &opts, &out).map(|_| {
+            splice_audio::loudness::measure(&mut splice_audio::wav::WavReader::open(&out).unwrap(), 0.0)
+                .unwrap()
+                .true_peak
+        })
+    };
+    // The ceiling the tone already meets, to the last digit.
+    let met = measured(SampleFormat::Float32, None).unwrap();
+    let ceiling = met + 1e-9;
+    for format in [SampleFormat::Pcm16, SampleFormat::Pcm24] {
+        let delivered = measured(format, Some(ceiling)).unwrap_or_else(|e| panic!("{format:?}: {e}"));
+        assert!(delivered <= ceiling, "{format:?} delivered {delivered} over {ceiling}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
