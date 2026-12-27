@@ -557,7 +557,7 @@ fn search(
         if !better {
             break;
         }
-        log::debug!("round {round}: {x:?}, {:.5}", cost(&r));
+        log::debug!("balance round {round}: {:.5} left", cost(&r));
     }
     control.done.store(1000, Ordering::Relaxed);
     Ok(x)

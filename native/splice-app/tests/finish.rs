@@ -512,6 +512,8 @@ fn the_panel_says_what_a_cover_needs() {
     let Some((mut h, clip, _)) = opened("finish-words", Tab::Colour) else { return };
     // As the page opens, with everything over the corrections unfolded.
     for group in ["Basic", "Wheels", "Curves"] {
+        h.get_all_by_label_contains(group).next().unwrap().scroll_to_me();
+        settle(&mut h);
         h.get_all_by_label_contains(group).next().unwrap().click();
         settle(&mut h);
     }
