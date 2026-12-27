@@ -371,6 +371,100 @@ pub fn check_unwritten(
     Ok(())
 }
 
+/// A nested sequence's contents as the app holds them: through the same import and export the
+/// editor does, so snapped times, added defaults and the like cannot tell two reads apart. A
+/// child that does not import is compared as it is.
+fn settled(child: &Json, cuts: bool) -> Json {
+    let mut v = child.clone();
+    if cuts {
+        super::sounds::mark_cuts(&mut v);
+    }
+    if let Some(o) = v.as_object_mut() {
+        o.remove("premiereOriginal");
+        o.remove("premiereManaged");
+    }
+    match splice_model::migrate::import_reference(&v, Default::default()) {
+        Ok(i) => splice_model::migrate::export_reference(&i.project),
+        Err(_) => v,
+    }
+}
+
+fn close(a: &Json, b: &Json) -> bool {
+    match (a, b) {
+        (Json::Number(x), Json::Number(y)) => match (x.as_f64(), y.as_f64()) {
+            (Some(x), Some(y)) => (x - y).abs() < 1e-9,
+            _ => x == y,
+        },
+        (Json::Object(x), Json::Object(y)) => x.keys().chain(y.keys()).all(|k| match (x.get(k), y.get(k)) {
+            (Some(a), Some(b)) => close(a, b),
+            (a, b) => neutral(a) && neutral(b),
+        }),
+        (Json::Array(x), Json::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(a, b)| close(a, b)),
+        _ => a == b,
+    }
+}
+
+/// The name of the deepest nested sequence of `now` that is not what `was` has for the same
+/// sequence number, if any (both settled).
+fn changed_nest(now: &Json, was: &Json) -> Option<String> {
+    let list = |p: &Json| p.get("media").and_then(Json::as_array).cloned().unwrap_or_default();
+    let was_media = list(was);
+    for m in list(now) {
+        let (Some(child), Some(n)) = (m.get("nestedProject").filter(|c| c.is_object()), m.get("nestedSequence")) else {
+            continue;
+        };
+        let Some(was_child) = was_media
+            .iter()
+            .find(|w| w.get("nestedSequence") == Some(n))
+            .and_then(|w| w.get("nestedProject"))
+            .filter(|c| c.is_object())
+        else {
+            continue;
+        };
+        if let Some(name) = changed_nest(child, was_child) {
+            return Some(name);
+        }
+        if !close(child, was_child) {
+            let name = m.get("name").and_then(Json::as_str).or_else(|| child.get("name").and_then(Json::as_str));
+            return Some(name.unwrap_or("").to_owned());
+        }
+    }
+    None
+}
+
+/// Refuse a save whose nested sequences were edited: the writer writes the one sequence open,
+/// so a change inside a nest would be dropped without a word. Each nest of `p` is compared, at
+/// every depth, with the same sequence of the `original` as opened (a project saved as
+/// `.splice` and opened again holds it the same way).
+pub fn check_nests(p: &Map<String, Json>, original: &Json) -> Result<()> {
+    let mut now = Json::Object(p.clone());
+    let mut was = original.clone();
+    for v in [&mut now, &mut was] {
+        // Only the nests are compared here: the rest is checked by the other rules.
+        if let Some(o) = v.as_object_mut() {
+            o.retain(|k, _| k == "media");
+        }
+    }
+    // The nests of both, settled one by one (a nest that is not a project is left as it is).
+    let settle = |v: &Json, cuts: bool| -> Json {
+        let mut v = v.clone();
+        for m in v.get_mut("media").and_then(Json::as_array_mut).into_iter().flatten() {
+            if let Some(c) = m.get_mut("nestedProject").filter(|c| c.is_object()) {
+                *c = settled(c, cuts);
+            }
+        }
+        v
+    };
+    let now = settle(&now, false);
+    let [plain, cut] = [false, true].map(|cuts| settle(&was, cuts));
+    // Opened by the app, a sound that follows its picture's transition is marked "cut".
+    let a = changed_nest(&now, &plain);
+    match (a, changed_nest(&now, &cut)) {
+        (Some(name), Some(_)) => Err(unwritten(&format!("Changes inside the nested sequence \"{name}\""))),
+        _ => Ok(()),
+    }
+}
+
 /// Refuse any clip setting the writer would drop: on a clip of the `original` project, one that
 /// no longer reads as it did; on any other clip, one that is not at its default.
 pub fn check_clips(

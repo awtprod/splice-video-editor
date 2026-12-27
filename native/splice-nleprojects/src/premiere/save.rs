@@ -568,6 +568,7 @@ pub fn save_project_in(data: &Json, roots: &Roots, local: Option<&LocalFiles>) -
         }
         sounds = super::sounds::settle(p, &mut clips, original_project.as_object());
         super::audit::check_unwritten(p, &clips, &original_project, &mut sounds.refused)?;
+        super::audit::check_nests(p, &original_project)?;
         original_clips
             .extend(original_project["clips"].as_array().into_iter().flatten().filter_map(|c| c.as_object().cloned()));
         let mut ed = Ed { doc, g, seq: index as usize };
