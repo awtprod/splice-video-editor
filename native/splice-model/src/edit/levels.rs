@@ -42,7 +42,9 @@ impl Level {
         // (A thousandth of a percent, a hundredth of a decibel: what is stored reads well.)
         let boost = (over.clamp(0.0, MAX_BOOST) * 100.0).round() / 100.0;
         let rest = 10f64.powf((over - boost) / 20.0).min(1.001);
-        Level { volume: ((volume * rest).min(MAX_VOLUME) * 1000.0).round() / 1000.0, boost }
+        let volume = ((volume * rest).min(MAX_VOLUME) * 1000.0).round() / 1000.0;
+        // (However quiet it is to be, it is not switched off.)
+        Level { volume: if all > 0.0 { volume.max(0.001) } else { volume }, boost }
     }
 
     /// Puts it into a clip: every volume keyframe in proportion.

@@ -351,6 +351,11 @@ impl SpliceApp {
                 if curve.is_pan() { v.range(-100.0..=100.0).speed(0.5).max_decimals(0) } else { percent_db(v) }
             });
             f.response.labelled_by(l.id);
+            if let Some(value) = f.held {
+                let mut to = points.to_vec();
+                to[i].value = value;
+                self.hear(&Command::SetAutomation(track, curve, to));
+            }
             if let Some(value) = f.set {
                 changed = Some(AutomationPoint { value, ..point.clone() });
             }

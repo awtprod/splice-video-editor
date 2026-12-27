@@ -26,6 +26,7 @@ use splice_model::{Time, ValidProject};
 
 use crate::app::SpliceApp;
 use crate::commands::Command;
+use crate::dialogs::{Dialog, Then};
 use crate::number::ByHand as _;
 use crate::probe::ProbeInfo;
 use crate::theme;
@@ -80,8 +81,8 @@ struct Session {
     /// Where the clip begins.
     start: Time,
     track: Option<u16>,
-    /// The sequence it belongs to: its file and how deep in nests.
-    of: (Option<PathBuf>, usize),
+    /// The project it belongs to (`SpliceApp::generation`; its nests are not left meanwhile).
+    of: u64,
     /// Where in the sequence the first sample lies, as each frame saw it, in seconds.
     at: Vec<f64>,
     level: f32,
@@ -91,7 +92,7 @@ struct Session {
 struct Closing {
     start: Time,
     track: Option<u16>,
-    of: (Option<PathBuf>, usize),
+    of: u64,
     /// Where the first sample lies.
     at: f64,
     done: Recorded,
@@ -102,12 +103,16 @@ struct Closing {
 /// The window's state and the recording.
 pub struct State {
     shown: bool,
+    /// The inputs, and how many channels each has; those of the default one.
     inputs: Vec<(String, usize)>,
+    default: usize,
     channels: Channels,
     count_in: f64,
     track: Option<u16>,
     session: Option<Session>,
     closing: Option<Closing>,
+    /// What waits for the recording to be in its place.
+    then: Option<Then>,
     #[doc(hidden)]
     pub open: InputOpener,
 }
@@ -117,11 +122,13 @@ impl Default for State {
         State {
             shown: false,
             inputs: Vec::new(),
+            default: 2,
             channels: Channels::Mono(0),
             count_in: 3.0,
             track: None,
             session: None,
             closing: None,
+            then: None,
             open: Box::new(|name| {
                 let device = splice_audio::record::CpalInput::open(name).map_err(|e| e.to_string())?;
                 Ok(Box::new(device) as Box<dyn Input>)
@@ -131,6 +138,22 @@ impl Default for State {
 }
 
 impl State {
+    /// How many channels the input of this name has (`None`: the default one).
+    fn channels_of(&self, input: Option<&str>) -> usize {
+        let of = |name| self.inputs.iter().find(|(n, _)| n == name).map(|(_, c)| *c);
+        input.map_or(Some(self.default), of).unwrap_or(2).clamp(1, 32)
+    }
+
+    /// Keeps to channels that input has.
+    fn fit(&mut self, input: Option<&str>) {
+        let has = self.channels_of(input);
+        let (Channels::Mono(last) | Channels::Stereo(last)) = self.channels;
+        let last = usize::from(last) + usize::from(matches!(self.channels, Channels::Stereo(_)));
+        if last >= has {
+            self.channels = Channels::Mono(0);
+        }
+    }
+
     /// Whether something is recorded, or is being put in its place.
     pub fn recording(&self) -> bool {
         self.session.is_some() || self.closing.is_some()
@@ -195,11 +218,14 @@ impl SpliceApp {
                 if on && !self.voice.shown {
                     self.voice.inputs =
                         splice_audio::record::inputs().into_iter().map(|d| (d.name, d.max_channels)).collect();
+                    self.voice.default = splice_audio::record::default_channels().unwrap_or(2);
+                    self.voice.fit(self.prefs.voice_input.as_deref());
                 }
                 self.voice.shown = on;
                 Ok(())
             }
             Do::Input(name) => {
+                self.voice.fit(name.as_deref());
                 self.prefs.voice_input = name;
                 self.save_prefs();
                 Ok(())
@@ -222,13 +248,34 @@ impl SpliceApp {
         self.prefs.voice_folder.clone().or_else(|| self.doc.base_dir().map(Path::to_path_buf))
     }
 
-    fn voice_of(&self) -> (Option<PathBuf>, usize) {
-        (self.doc.path.clone(), self.doc.nests.len())
+    /// Whether the open sequence can be left: not while a voice-over is recorded on it.
+    pub(crate) fn voice_lets_go(&self) -> Result<(), String> {
+        if self.voice.recording() {
+            return Err("A voice-over is being recorded. Stop it first.".into());
+        }
+        Ok(())
+    }
+
+    /// Goes on with `then` (which leaves the open project), after a voice-over being recorded is
+    /// ended and in its place, and after asking about unsaved work.
+    pub fn leave_for(&mut self, then: Then) {
+        self.raw_settle();
+        self.stop_voice(None);
+        if self.voice.recording() {
+            self.voice.then = Some(then);
+        } else if self.doc.dirty() {
+            self.dialog = Some(Dialog::Unsaved(then));
+        } else {
+            self.continue_with(then);
+        }
     }
 
     fn record_voice(&mut self, count_in: f64, track: Option<u16>) -> Result<(), String> {
         if self.voice.recording() {
             return Err("A voice-over is being recorded already.".into());
+        }
+        if let Some(why) = &self.doc.editor.edit_block {
+            return Err(why.clone());
         }
         if !(0.0..=MAX_COUNT_IN).contains(&count_in) {
             return Err(format!("The count-in is 0 to {MAX_COUNT_IN} s."));
@@ -256,7 +303,7 @@ impl SpliceApp {
             phase: Phase::Opening(Instant::now()),
             start: self.doc.editor.time,
             track,
-            of: self.voice_of(),
+            of: self.generation,
             at: Vec::new(),
             level: 0.0,
         });
@@ -380,7 +427,10 @@ impl SpliceApp {
         };
         let Some(c) = self.voice.closing.take() else { return };
         let name = c.done.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let (mut text, mut good) = match answer.and_then(|info| self.place_voice(&c, &info)) {
+        let placed = answer.and_then(|info| self.place_voice(&c, &info));
+        // (Not where the take is missing on the timeline: that has to be seen.)
+        let then = self.voice.then.take().filter(|_| placed.is_ok());
+        let (mut text, mut good) = match placed {
             Ok(track) => match c.track.filter(|t| *t != track) {
                 Some(full) => {
                     (format!("{name} is on A{track}, a new track: A{full} is locked or has clips there."), true)
@@ -397,13 +447,20 @@ impl SpliceApp {
             text += &format!(" {:.2} s did not reach the disk in time and are silent.", c.done.lost);
             good = false;
         }
-        if good { self.notify(text) } else { self.notify_failure(text) }
+        if good {
+            self.notify(text)
+        } else {
+            self.notify_failure(text)
+        }
+        if let Some(then) = then {
+            self.leave_for(then);
+        }
     }
 
     /// Puts a finished recording on the timeline (one edit): the track it is on.
     fn place_voice(&mut self, c: &Closing, info: &ProbeInfo) -> Result<u16, String> {
-        if c.of != self.voice_of() {
-            return Err("another sequence is open now.".into());
+        if c.of != self.generation {
+            return Err("another project is open now.".into());
         }
         let rate = self.doc.project().frame_rate;
         let long = c.done.frames as f64 / f64::from(splice_audio::record::RATE);
@@ -503,7 +560,7 @@ impl SpliceApp {
             }
             ui.end_row();
             let l = ui.label("Channels");
-            let has = self.voice.inputs.iter().find(|(n, _)| Some(n) == now.as_ref()).map_or(2, |(_, c)| *c).min(32);
+            let has = self.voice.channels_of(now.as_deref());
             let name = |c: Channels| match c {
                 Channels::Mono(c) => format!("Channel {}, mono", c + 1),
                 Channels::Stereo(c) => format!("Channels {} and {}, stereo", c + 1, c + 2),

@@ -111,6 +111,11 @@ impl Default for State {
 }
 
 impl State {
+    /// Stops listening; whether it was. What would be found is not of the sequence open now.
+    pub(crate) fn forget(&mut self) -> bool {
+        self.job.take().is_some()
+    }
+
     /// How much has been listened to, while something is.
     pub fn progress(&self) -> Option<f64> {
         self.job.as_ref().map(|j| f64::from_bits(j.done.load(Ordering::Relaxed)))
@@ -128,14 +133,20 @@ fn same(a: &Clip, b: &Clip) -> bool {
     *a == Clip { start: a.start, track: a.track, link_group: a.link_group.clone(), ..b.clone() }
 }
 
-/// Whether the sound of sound track `n` is the same in both.
 /// A clip over the threshold from end to end for at least this long is not taken for speech
 /// without a word, seconds.
 const NO_PAUSE: f64 = 10.0;
 
+/// The file a clip's sound is read from.
+fn file_of(p: &Project, c: &Clip) -> Option<String> {
+    p.media_of(c).map(|m| m.src.clone())
+}
+
+/// Whether the sound of sound track `n` is the same in both.
 fn same_track(a: &Project, b: &Project, n: u16) -> bool {
-    let of = |p: &Project| -> Vec<Arc<Clip>> {
-        p.clips.iter().filter(|c| c.track.signed() == -i32::from(n)).cloned().collect()
+    let of = |p: &Project| -> Vec<(Arc<Clip>, Option<String>)> {
+        let on = p.clips.iter().filter(|c| c.track.signed() == -i32::from(n));
+        on.map(|c| (c.clone(), file_of(p, c))).collect()
     };
     let mix = |p: &Project| p.track_mix.as_ref().and_then(|m| m.get(&format!("-{n}"))).cloned();
     of(a) == of(b) && mix(a) == mix(b)
@@ -183,7 +194,7 @@ impl SpliceApp {
                 self.edit_sound(|p, c, _| set_track_automation(p, track, false, own, c)).map(|_| ())
             }
             Do::Cancel => {
-                if self.sound_jobs.job.take().is_some() {
+                if self.sound_jobs.forget() {
                     self.notify("Cancelled: the sound is as it was.");
                 }
                 Ok(())
@@ -261,7 +272,9 @@ impl SpliceApp {
         match (&job.asked, found) {
             (Asked::Normalise { clips, to }, Found::Levels(all)) => {
                 let kept = |id: &ClipId| {
-                    now.clip(id).zip(job.project.clip(id)).is_some_and(|(a, b)| same(a, b) && self.sounds(a))
+                    now.clip(id).zip(job.project.clip(id)).is_some_and(|(a, b)| {
+                        same(a, b) && file_of(&now, a) == file_of(&job.project, b) && self.sounds(a)
+                    })
                 };
                 let (all, other): (Vec<Levelled>, Vec<Levelled>) = all.into_iter().partition(|l| kept(&l.clip));
                 let set: Vec<(ClipId, Level)> = all.iter().filter_map(|l| Some((l.clip.clone(), l.set?))).collect();
