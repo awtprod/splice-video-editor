@@ -1062,6 +1062,11 @@ pub fn program() -> Option<PathBuf> {
     named.or_else(own).filter(|p| p.is_file())
 }
 
+/// What Blackmagic's library is called here.
+pub fn library_name() -> &'static str {
+    if cfg!(windows) { "BlackmagicRawAPI.dll" } else { "libBlackmagicRawAPI.so" }
+}
+
 /// Where Blackmagic's installers put the library: their own folders, which take an administrator to
 /// write to. Never the current folder, a clip's, or `PATH`.
 pub fn known_libraries() -> Vec<PathBuf> {
@@ -1083,7 +1088,7 @@ pub fn known_libraries() -> Vec<PathBuf> {
                 r"Blackmagic RAW",
                 r"DaVinci Resolve",
             ] {
-                let p = vendor.join(folder).join("BlackmagicRawAPI.dll");
+                let p = vendor.join(folder).join(library_name());
                 if !out.contains(&p) {
                     out.push(p);
                 }
@@ -1107,7 +1112,7 @@ pub fn known_libraries() -> Vec<PathBuf> {
     out.extend(
         ["/opt/resolve/libs", "/opt/resolve/BlackmagicRAWPlayer/BlackmagicRawAPI", "/usr/local/lib"].map(PathBuf::from),
     );
-    out.iter().map(|d| d.join("libBlackmagicRawAPI.so")).collect()
+    out.iter().map(|d| d.join(library_name())).collect()
 }
 
 /// What a library answers when it is loaded, for as long as neither its file nor the bridge's changes.
