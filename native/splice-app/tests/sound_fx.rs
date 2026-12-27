@@ -655,6 +655,21 @@ fn a_control_held_while_playing_is_heard_before_it_is_let_go() {
         }
     };
     let level = |h: &Harness<'_, SpliceApp>| h.state().sound_fx.loudness.unwrap().momentary;
+    // The level once the meter stands still: it is over the last 400 ms, and what is changed is
+    // heard after what the device has been handed.
+    let settled = |h: &mut Harness<'_, SpliceApp>| {
+        run(h, 0.7);
+        let mut last = level(h);
+        for _ in 0..10 {
+            run(h, 0.2);
+            let now = level(h);
+            if (now - last).abs() < 0.05 {
+                return now;
+            }
+            last = now;
+        }
+        panic!("the level does not come to rest: {last:.1} LUFS");
+    };
     let button = |pos, pressed| Event::PointerButton {
         pos,
         button: PointerButton::Primary,
@@ -674,8 +689,7 @@ fn a_control_held_while_playing_is_heard_before_it_is_let_go() {
         h.step();
         reveal(&mut h, Role::SpinButton, label);
         let at = h.get_by_role_and_label(Role::SpinButton, label).rect().center();
-        run(&mut h, 0.6);
-        let (stored, start) = (h.state().doc.project().clone(), level(&h));
+        let (stored, start) = (h.state().doc.project().clone(), settled(&mut h));
         let before = h.state().program.audio.engine_stats().unwrap();
         for keep in [false, true] {
             h.event(Event::PointerMoved(at));
@@ -687,8 +701,7 @@ fn a_control_held_while_playing_is_heard_before_it_is_let_go() {
                 h.step();
             }
             // Held still: heard, and nothing stored.
-            run(&mut h, 0.7);
-            let held = level(&h) - start;
+            let held = settled(&mut h) - start;
             println!("{label}: {held:+.1} LU while it is held");
             assert!((least..most).contains(&held), "{label}: {held:.1} LU while it is held");
             assert!(
@@ -700,8 +713,7 @@ fn a_control_held_while_playing_is_heard_before_it_is_let_go() {
             }
             h.event(button(at + vec2(by, 0.0), false));
             h.step();
-            run(&mut h, 0.7);
-            let after = level(&h) - start;
+            let after = settled(&mut h) - start;
             if keep {
                 assert!((after - held).abs() < 0.3, "{label}: {held:.1} LU held, {after:.1} let go");
                 assert!(!ValidProject::ptr_eq(h.state().doc.project(), &stored), "{label}: stored");
