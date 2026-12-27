@@ -268,7 +268,8 @@ impl<'a> Layer<'a> {
 
     /// The shadow it has, if any of it shows.
     fn shadowed(&self) -> Option<&Shadow> {
-        self.shadow.as_ref().filter(|s| s.opacity > 0.0 && self.opacity > 0.0)
+        let matte = self.fx.as_ref().is_some_and(|f| f.matte_view);
+        self.shadow.as_ref().filter(|s| s.opacity > 0.0 && self.opacity > 0.0 && !matte)
     }
 
     /// What gives its shape: all of it that covers anything, at full opacity, placed by `after`.
@@ -284,10 +285,12 @@ impl<'a> Layer<'a> {
         }
     }
 
-    /// What its shadow is drawn as, from a picture of the target. (A wipe cuts both.)
+    /// What its shadow is drawn as, from a picture of the target. (A wipe cuts both, and they dip as
+    /// one.)
     fn under(&self) -> Layer<'a> {
         let finish = Some(Finish { alone: true, ..Default::default() });
-        Layer { edge: self.edge, finish, ..Layer::new(self.frame, Affine::IDENTITY) }
+        let whole = Layer::new(self.frame, Affine::IDENTITY);
+        Layer { edge: self.edge, gain: self.gain, dip: self.dip, finish, ..whole }
     }
 }
 

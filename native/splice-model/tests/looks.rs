@@ -2,9 +2,14 @@
 //! what is taken and refused, what both forms of a file keep, and what a report says of them.
 
 use serde_json::{Value, json};
-use splice_model::ValidProject;
+use splice_model::edit::attributes::{Attributes, paste_attributes};
+use splice_model::edit::clipboard::copy_clips;
+use splice_model::edit::ops::Ctx;
 use splice_model::finish::{self, FIELDS, PARTS};
 use splice_model::migrate::{export_reference, open_any, open_native, save_native};
+use splice_model::{ClipId, Time, ValidProject};
+
+const CTX: Ctx = Ctx { time: Time::ZERO, selected: None, linking: false, block: None };
 
 fn open(finish: Value) -> Result<ValidProject, String> {
     let file = json!({"name": "t", "width": 1280, "height": 720, "fps": 25,
@@ -111,4 +116,49 @@ fn a_report_names_what_shows_and_knows_what_hides() {
     assert!(hides(keys(4.0)) && !hides(keys(0.0)));
     assert!(!hides(json!({"finish": {"mosaic": {"amount": 3}}, "effects": {"bypass": true}})));
     assert!(!hides(json!({"finish": {"glow": {"amount": 3}}})) && !hides(json!({})));
+}
+
+/// Pasted effects leave nothing on a title or an adjustment clip that it does not show: nobody could
+/// see it there, and reports would speak of it.
+#[test]
+fn pasted_effects_leave_out_what_a_kind_of_clip_does_not_show() {
+    let mut finish = all();
+    for (part, v) in [
+        ("blur", json!({"amount": 2.0})),
+        ("sharpen", json!({"amount": 50.0})),
+        ("grain", json!({"amount": 20.0})),
+        (
+            "keyframes",
+            json!({"finish.lens.amount": [{"time": 0, "value": 20}], "finish.shadow.opacity": [{"time": 0, "value": 50}]}),
+        ),
+    ] {
+        finish[part] = v;
+    }
+    let clip = |id: &str, media: &str, start: u32| json!({"id": id, "mediaId": media, "type": "video", "track": 1, "start": start, "duration": 4, "in": 0});
+    let mut from = clip("a", "m", 0);
+    from["finish"] = finish;
+    let title = json!({"id": "t", "type": "title", "title": "T", "track": 2, "start": 0, "duration": 4, "in": 0});
+    let project = json!({"name": "t", "width": 1280, "height": 720, "fps": 25, "media": [
+        {"id": "m", "name": "m", "src": "/m.mov", "type": "video", "duration": 30},
+        {"id": "adj", "name": "adj", "src": "", "type": "video", "duration": 30, "adjustment": true}],
+        "clips": [from, clip("b", "m", 4), clip("j", "adj", 8), title]});
+    let p = ValidProject::check(open_any(&project.to_string()).unwrap().project).unwrap();
+    let set = copy_clips(&p, &["a".into()], false).unwrap();
+    let what = Attributes { effects: true, ..Default::default() };
+    let now = paste_attributes(&p, &set, &["b".into(), "j".into(), "t".into()], what, CTX).unwrap().unwrap();
+    let parts = |id: &str| {
+        let c = now.clip(&ClipId::from(id)).unwrap();
+        let has = |part: &str| {
+            let field = finish::FIELDS.iter().find(|f| f.0.split('.').next() == Some(part));
+            let own = field.is_some_and(|f| c.finish.as_ref().is_some_and(|x| x.value(f.0).is_some()));
+            let flips = part == "flip" && c.finish.as_ref().is_some_and(|f| f.flip.is_some());
+            own || flips || finish::is_keyed(c.keyframes.as_ref(), part)
+        };
+        finish::PARTS.iter().map(|p| p.0).filter(|p| has(p)).collect::<Vec<_>>()
+    };
+    let but = |not: &[&str]| finish::PARTS.iter().map(|p| p.0).filter(|p| !not.contains(p)).collect::<Vec<_>>();
+    assert_eq!(parts("b"), parts("a"), "a picture takes them all");
+    assert_eq!(parts("a"), but(&[]));
+    assert_eq!(parts("t"), but(&finish::NOT_ON_TITLES));
+    assert_eq!(parts("j"), but(&finish::NOT_ON_ADJUSTMENTS));
 }
