@@ -2,6 +2,7 @@
 report of what is not written, the safety rules of placing a project, framing and hostile seeds."""
 import copy
 import errno
+import hashlib
 import os
 import re
 import shutil
@@ -74,7 +75,8 @@ class SaveCase(unittest.TestCase):
 
     def payload(self, project, name='Splice cut', **extra):
         out = {'library': str(self.library), 'name': name, 'timelines': [project],
-               'seed': {'kind': 'library', 'sha256': project['resolveSource']['sha256'],
+               # (The project as opened is the kept copy, whatever a test did to it.)
+               'seed': {'kind': 'library', 'sha256': hashlib.sha256(self.kept.read_bytes()).hexdigest(),
                         'path': project['resolveSource']['path']},
                'pathMap': [{'from': str(self.dir), 'to': 'E:\\Show'}], 'confirm': True}
         out.update(extra)

@@ -23,7 +23,7 @@ use super::document::Document;
 use super::model::{self, Graph, TICKS_PER_SECOND, TrackItem, View, secs, ticks_of};
 use super::params::{Param, Value};
 use super::read::{DROP_FRAME_DISPLAY, MARKER_COLORS, MARKER_PACKED, TRANSITIONS, static_audio_value};
-use crate::cli::Roots;
+use crate::cli::{LocalFiles, Roots};
 use crate::py;
 use crate::xml::Element;
 use crate::{Error, Result};
@@ -420,6 +420,12 @@ pub fn uuid4() -> String {
 
 /// Save `data` (a reference-shaped project) to `.prproj` bytes.
 pub fn save_project(data: &Json, roots: &Roots) -> Result<Vec<u8>> {
+    save_project_in(data, roots, None)
+}
+
+/// [`save_project`], for the desktop editor when `local` is given: a media item's own file path
+/// is its file ([`LocalFiles`]), where `roots` takes only `/media/` and `/assets/` URLs.
+pub fn save_project_in(data: &Json, roots: &Roots, local: Option<&LocalFiles>) -> Result<Vec<u8>> {
     // A new caption needs an SRT import into the project; refused until it is ported.
     let Some(p) = data.as_object() else { return Err(Error::invalid("Invalid project")) };
     super::audit::validate_shape(p)?;
@@ -540,6 +546,10 @@ pub fn save_project(data: &Json, roots: &Roots) -> Result<Vec<u8>> {
         }
     };
     let is_original = original.is_some();
+    // Where each media item of the original pointed (by its id), to see a relink.
+    let mut original_paths: HashMap<String, String> = HashMap::new();
+    // The original's clips as Splice read them, to see what was changed or taken off.
+    let mut original_clips: Vec<Map<String, Json>> = Vec::new();
     let mut sounds;
     let mut ed = if is_original && !g.sequences.is_empty() {
         let index = num(p.get("premiereSequence"), 0.0)? as i64;
@@ -549,8 +559,17 @@ pub fn save_project(data: &Json, roots: &Roots) -> Result<Vec<u8>> {
         // Every field the writer does not write must still read as the original does.
         let original_project =
             super::read::open_parsed(&doc, &g, &raw, index, &[], &super::read::OpenOptions::default())?;
+        for m in original_project.get("media").and_then(Json::as_array).into_iter().flatten() {
+            if let (Some(id), Some(path)) =
+                (s(m.as_object().unwrap_or(&Map::new()), "id"), m.get("path").and_then(Json::as_str))
+            {
+                original_paths.insert(id.to_string(), path.to_string());
+            }
+        }
         sounds = super::sounds::settle(p, &mut clips, original_project.as_object());
         super::audit::check_unwritten(p, &clips, &original_project, &mut sounds.refused)?;
+        original_clips
+            .extend(original_project["clips"].as_array().into_iter().flatten().filter_map(|c| c.as_object().cloned()));
         let mut ed = Ed { doc, g, seq: index as usize };
         let timebase = ed.sequence().timebase.ok_or_else(|| Error::invalid("Premiere sequence has no frame rate"))?;
         let current = ed.view().sequence_name(ed.sequence());
@@ -620,6 +639,9 @@ pub fn save_project(data: &Json, roots: &Roots) -> Result<Vec<u8>> {
         &media_by_id,
         &camera_mix,
         roots,
+        local,
+        &original_paths,
+        &original_clips,
         requested_fps,
         is_original,
         &mut refused,
@@ -636,6 +658,16 @@ pub fn save_project(data: &Json, roots: &Roots) -> Result<Vec<u8>> {
     model::parse(&mut check)
         .map_err(|e| Error::invalid(format!("The saved project does not read back ({e}); nothing was written.")))?;
     Ok(bytes)
+}
+
+/// Whether two file names are one file's, spelt alike: as Windows or as Linux writes the folder
+/// marks, a verbatim `\\?\` prefix or not, and a drive's letter in either case.
+fn same_name(a: &str, b: &str) -> bool {
+    let key = |s: &str| {
+        let s = splice_model::paths::plain_text(s.strip_prefix("file://").unwrap_or(s)).replace('\\', "/");
+        if s.as_bytes().get(1) == Some(&b':') { s.to_lowercase() } else { s }
+    };
+    key(a) == key(b)
 }
 
 fn json_str(v: &Json) -> String {
@@ -1362,6 +1394,9 @@ fn write_clips(
     media_by_id: &HashMap<String, &Map<String, Json>>,
     camera_mix: &HashMap<i64, f64>,
     roots: &Roots,
+    local: Option<&LocalFiles>,
+    original_paths: &HashMap<String, String>,
+    original_clips: &[Map<String, Json>],
     fps: f64,
     is_original: bool,
     refused: &mut Vec<super::sounds::Refusal>,
@@ -1401,6 +1436,8 @@ fn write_clips(
     let id_of = |c: &Map<String, Json>| c.get("id").map(json_str).unwrap_or_default();
     let incoming: HashMap<(bool, i64, i64), &Map<String, Json>> =
         clips.iter().filter_map(|c| key_of(c).map(|k| (k, c))).collect();
+    let as_read: HashMap<(bool, i64, i64), &Map<String, Json>> =
+        original_clips.iter().filter_map(|c| key_of(c).map(|k| (k, c))).collect();
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     for (n, c) in clips.iter().enumerate() {
         if let Some(g) = s(c, "linkGroup").filter(|g| !g.is_empty()) {
@@ -1480,7 +1517,21 @@ fn write_clips(
         }
         let id = m.get("id").map(json_str).unwrap_or_default();
         let src = s(m, "src").unwrap_or("");
+        let shown = s(m, "name").filter(|n| !n.is_empty()).unwrap_or(src).to_string();
+        // What the item names as its own file (the original's, never an attached proxy).
+        let own = match local {
+            Some(_) => LocalFiles::own_name(m),
+            None => Some(src.to_string()).filter(|s| !s.is_empty()),
+        };
+        let relinked = || super::not_saved(&format!("Media relinked to another file ({shown})"));
         if let Some(&item) = s(m, "premiereItemUID").and_then(|u| existing_uid.get(u)) {
+            // Found by its Premiere id, which has no file of its own (a nest, a generator): a
+            // file named now is a relink, which Premiere would not get.
+            if let Some(own) = &own
+                && !ed.g.items[item].media_path.as_deref().is_some_and(|old| same_name(old, own))
+            {
+                return Err(relinked());
+            }
             // Found by its Premiere id: a bin move is still a bin move (refused, not dropped).
             if let Some(bin) = m.get("bin")
                 && json_str(bin) != ed.view().bin_path(item, "source.prproj")
@@ -1492,11 +1543,25 @@ fn write_clips(
             }
             continue;
         }
-        if let Some(&item) = s(m, "path").and_then(|p| existing_path.get(p)) {
-            if src.starts_with("/media/") {
+        let mut found = s(m, "path").and_then(|p| existing_path.get(p)).copied();
+        if found.is_none()
+            && local.is_some()
+            && let Some(old) = original_paths.get(&id)
+        {
+            // The same item as the original had, by its id: another spelling of its file is
+            // still it, another file is a relink.
+            if let Some(own) = &own
+                && !same_name(old, own)
+            {
+                return Err(relinked());
+            }
+            found = existing_path.get(old.as_str()).copied();
+        }
+        if let Some(item) = found {
+            if local.is_none() && src.starts_with("/media/") {
                 let updated = roots.media_path(src)?.to_string_lossy().into_owned();
                 if Some(updated) != s(m, "path").map(splice_model::paths::plain_text) {
-                    return refuse("Media relinked to another file");
+                    return Err(relinked());
                 }
             }
             if let Some(bin) = m.get("bin")
@@ -1509,11 +1574,18 @@ fn write_clips(
             }
             continue;
         }
-        if src.is_empty() {
+        if own.is_none() {
             continue;
         }
-        let path = roots.media_path(src)?;
-        let imported = build::import_movie(&mut ed.doc, &path)?;
+        let path = match local {
+            Some(l) => l.file(m)?,
+            None => roots.media_path(src)?,
+        };
+        let imported = build::import_movie_in(&mut ed.doc, &path, local.and_then(|l| l.project_dir.as_deref()))
+            .map_err(|mut e| {
+                e.message = format!("{shown}: {}", e.message);
+                e
+            })?;
         if py::truthy(m.get("bin")) {
             return refuse("New media filed in a bin");
         }
@@ -1651,6 +1723,10 @@ fn write_clips(
             linked_placements.insert(v, pv);
             linked_placements.insert(a, pa);
         }
+        // What Splice read from the clip when it opened: only what differs from that is the user's.
+        // (Of a nested sequence or a generator that is little: its levels, colour and animation in
+        // Premiere are not read, and stay.)
+        let mut opened: Option<&Map<String, Json>> = None;
         let clip = if let Some(c) = linked_placements.get(&n) {
             c.clone()
         } else if is_original && has_index(&item) {
@@ -1660,6 +1736,7 @@ fn write_clips(
             }
             let clip =
                 original.get(&key).cloned().ok_or_else(|| Error::invalid("Original Premiere clip is unavailable"))?;
+            opened = as_read.get(&key).copied();
             let (_, cur_track, _) =
                 locate(ed, clip.elem).ok_or_else(|| Error::invalid("Original Premiere clip is unavailable"))?;
             if index as usize != cur_track {
@@ -1939,7 +2016,7 @@ fn write_clips(
                     "Premiere export cannot combine this camera clip and track gain above 200%.",
                 ));
             }
-            super::effects_write::apply(ed_parts(ed), &comp, &Map::new(), vol)?;
+            super::effects_write::apply(ed_parts(ed), &comp, &Map::new(), vol, None)?;
             let comp_now = locate(ed, comp.elem).and_then(|(a, t, i)| find_clip(ed, a, t, i)).unwrap_or(comp.clone());
             super::effects_write::apply_extended(ed_parts(ed), &comp_now, &audio_item)?;
             item.insert("fadeIn".into(), Json::from(0));
@@ -1963,7 +2040,10 @@ fn write_clips(
         }
         let empty = Map::new();
         let color = item.get("color").and_then(Json::as_object).unwrap_or(&empty);
-        super::effects_write::apply(ed_parts(ed), &clip, color, num(item.get("volume"), 100.0)?)?;
+        if let Some(opened) = opened {
+            super::effects_write::take_off(ed_parts(ed), &clip, opened, &item)?;
+        }
+        super::effects_write::apply(ed_parts(ed), &clip, color, num(item.get("volume"), 100.0)?, opened)?;
         let clip_now = locate(ed, clip.elem).and_then(|(a, t, i)| find_clip(ed, a, t, i)).unwrap_or(clip.clone());
         super::effects_write::apply_extended(ed_parts(ed), &clip_now, &item)?;
         let style = s(&item, "transition").unwrap_or("none");

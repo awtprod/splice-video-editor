@@ -248,7 +248,7 @@ Tests (`splice-engine/tests/engine.rs`, lavapipe/WARP): every timeline frame of 
 
 ## Licences
 
-Splice's own code is licensed under the **Apache License 2.0** (the repository's `LICENSE` and `NOTICE`; every crate here declares `license = "Apache-2.0"`). `cargo-deny` runs on Linux and Windows CI with **advisories**, licences, bans and sources: only MIT, Apache-2.0 (with the LLVM exception), BSD-2/3, ISC, Zlib, WTFPL and Unicode-3.0, only crates.io, and no crate with a RustSec advisory or a yanked version.
+Splice's own code is licensed under the **Apache License 2.0** (the repository's `LICENSE` and `NOTICE`; every crate here declares `license = "Apache-2.0"`). `cargo-deny` runs on Linux and Windows CI with **advisories**, licences, bans and sources: only MIT, Apache-2.0 (with the LLVM exception), BSD-2/3, ISC, Zlib, WTFPL and Unicode-3.0, only crates.io, and no crate with a yanked version or a RustSec advisory, except the ones `deny.toml` names with a reason (one now: `zbus`, Linux only, no fix for the version `eframe` needs).
 
 The Windows installer and the Linux packages carry every licence file: the Rust crates' texts (cargo-about, under the same allow list), FFmpeg's notices with its full source, and the fonts' licences, with Splice's own licence (`licenses/SPLICE-LICENSE.txt`). See [packaging](packaging/README.md).
 

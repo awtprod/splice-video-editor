@@ -377,6 +377,13 @@ pub fn snapshot(path: &Path, folder: &Path, attempts: usize, pause: Duration) ->
     Err(Error::invalid("Resolve is saving this project right now. Wait for the save to finish, then open it again."))
 }
 
+/// The SHA-256 of a file's bytes, as [`snapshot`] gives it.
+pub fn file_sha256(path: &Path) -> std::io::Result<String> {
+    let mut digest = Sha256::new();
+    std::io::copy(&mut std::fs::File::open(path)?, &mut digest)?;
+    Ok(digest.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
 pub fn io_text(e: &std::io::Error) -> String {
     match e.kind() {
         std::io::ErrorKind::NotFound => "No such file or directory".into(),
