@@ -1085,6 +1085,9 @@ fn event_of(
                     "{label}: adjustment clip: its grade of the tracks beneath is not carried; export that grade as a .cube LUT from the Color section to rebuild it."
                 ),
             );
+            if let Some(note) = splice_model::grade::not_carried(get(clip, "color")) {
+                report_note(cut, format!("{label}: {note}"));
+            }
             return Ok(None);
         }
         if source.nested || source.generator {

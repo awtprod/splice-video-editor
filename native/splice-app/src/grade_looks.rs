@@ -1,20 +1,21 @@
 //! Saved looks for grades, and a grade written as a `.cube`.
 //!
 //! A look is what Copy grade copies (the colour with its keyframes) under a name, without the
-//! tracks of its windows: they follow one file's picture. Looks are in the preferences, so every
-//! project has them. The look LUT of one may be megabytes, and the preferences are written often: it
-//! is a `.cube` of its own in the folder `looks` beside them, named by what is in it.
+//! tracks of its windows: they follow one file's picture. Every project has them: each is a file of
+//! its own in the folder `looks` beside the preferences, named by its name. The first line is the
+//! grade, the second its look LUT, which may be megabytes. So a look is written, replaced and
+//! removed whole, and windows with the same settings do not write over each other's.
 //!
 //! A `.cube` holds one colour for each colour. So it takes the primary grade, the curves and the look
 //! LUT as they are at the playhead, reading the Rec. 709 picture; what it cannot hold is said
 //! when it is written, and in the file.
 
 use std::fmt::Write as _;
+use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 
 use egui::Ui;
-use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
 use splice_engine::colour::{ChainCache, SourceLight};
 use splice_model::schema::{Clip, ClipColor, ClipKind, Keyframe, Lut};
 use splice_model::{ClipId, secondary, track};
@@ -24,14 +25,17 @@ use crate::commands::Command;
 use crate::grade::{self, GradeCopy};
 use crate::guard::Dest;
 use crate::input_colour::{Reading, file_of};
-use crate::prefs::Prefs;
 use crate::system_clipboard::{Limited, field_limit};
 
 /// Saved looks at the most, and a name's letters.
 pub const MAX_LOOKS: usize = 100;
 pub const MAX_NAME: usize = 60;
+/// The largest file of one: the largest LUT there can be, twice.
+const MAX_FILE: usize = 48 << 20;
 /// Points of an exported cube along each side.
 pub const POINTS: usize = 33;
+/// Greys at which it is compared with the grade.
+const GREYS: usize = 8192;
 
 /// A grade the user has saved.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -41,28 +45,84 @@ pub struct GradeLook {
     pub color: ClipColor,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub keys: Vec<(String, Vec<Keyframe>)>,
-    /// The file of its look LUT in the folder `looks`, without `.cube`, and what the LUT is called.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub lut: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub lut_name: Option<String>,
+    /// Its look LUT ([`load`]; not in a list).
+    #[serde(skip)]
+    pub lut: Option<Lut>,
 }
 
-/// The saved looks of a preferences file: the ones that can be read (one bad entry must not cost
-/// the user the rest of the preferences). Their values are checked when one is applied, as any
-/// edit is.
-pub fn read<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<GradeLook>, D::Error> {
-    let Value::Array(list) = Value::deserialize(d)? else { return Ok(Vec::new()) };
-    let mut out: Vec<GradeLook> = Vec::new();
-    for mut look in list.into_iter().filter_map(|v| serde_json::from_value::<GradeLook>(v).ok()) {
-        look.name = tidy(&look.name);
-        // (It becomes a file name.)
-        look.lut = look.lut.filter(|l| (1..=40).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_hexdigit()));
-        if out.len() < MAX_LOOKS && !look.name.is_empty() && !out.iter().any(|l| l.name == look.name) {
-            out.push(look);
-        }
+/// The file of the look `name` (by a hash of it: a name may have letters a file's cannot).
+fn file_of_look(folder: &Path, name: &str) -> PathBuf {
+    // (FNV-1a.)
+    let hash =
+        name.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3));
+    folder.join(format!("{hash:016x}.look"))
+}
+
+/// The saved looks in `folder` by their names, without their LUTs. A file that is not one is left out.
+pub fn list(folder: &Path) -> Vec<GradeLook> {
+    let files = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|f| f.path());
+    let mut looks: Vec<GradeLook> =
+        files.filter(|f| f.extension().is_some_and(|e| e == "look")).filter_map(|f| list_one(folder, &f)).collect();
+    looks.sort_by_cached_key(|l| (l.name.to_lowercase(), l.name.clone()));
+    looks
+}
+
+fn list_one(folder: &Path, f: &Path) -> Option<GradeLook> {
+    let mut line = String::new();
+    std::io::BufReader::new(std::fs::File::open(f).ok()?).take(4 << 20).read_line(&mut line).ok()?;
+    let look: GradeLook = serde_json::from_str(&line).ok()?;
+    (!look.name.is_empty() && tidy(&look.name) == look.name && f == file_of_look(folder, &look.name)).then_some(look)
+}
+
+/// One saved look with its LUT. Its values are checked when it is applied, as any edit is.
+pub fn load(folder: &Path, name: &str) -> Result<GradeLook, String> {
+    let bad = |e: String| format!("The look {name} cannot be read: {e}. Remove it and save it again.");
+    let file = match std::fs::File::open(file_of_look(folder, name)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(format!("There is no look called {name}.")),
+        f => f.map_err(|e| bad(e.to_string()))?,
+    };
+    let mut text = String::new();
+    file.take(MAX_FILE as u64 + 1).read_to_string(&mut text).map_err(|e| bad(e.to_string()))?;
+    if text.len() > MAX_FILE {
+        return Err(bad("it is too large".into()));
     }
-    Ok(out)
+    let (grade, lut) = text.split_once('\n').ok_or_else(|| bad("it is cut short".into()))?;
+    let look: GradeLook = serde_json::from_str(grade).map_err(|e| bad(e.to_string()))?;
+    let lut: Option<Lut> = serde_json::from_str(lut).map_err(|e| bad(e.to_string()))?;
+    if look.name != name || name.is_empty() {
+        return Err(bad("it is another one".into()));
+    }
+    if let Some((key, _)) = look.keys.iter().find(|(key, _)| !grade::is_grade_key(key)) {
+        return Err(bad(format!("it has keyframes of {key}, which is not a grade's")));
+    }
+    Ok(GradeLook { lut, ..look })
+}
+
+/// Writes a look; `replace`: over the one of that name.
+fn store(folder: &Path, look: &GradeLook, replace: bool) -> Result<(), String> {
+    let name = &look.name;
+    let json = |r: serde_json::Result<String>| r.map_err(|e| format!("The look could not be saved: {e}"));
+    let text = json(serde_json::to_string(look))? + "\n" + &json(serde_json::to_string(&look.lut))? + "\n";
+    if text.len() > MAX_FILE {
+        return Err("The look could not be saved: it is too large.".into());
+    }
+    let at = file_of_look(folder, name);
+    if !replace && at.exists() {
+        if list_one(folder, &at).is_some() {
+            return Err(taken(name));
+        }
+        // It is in no list, so the name is free to the person: what is there steps aside.
+        let aside = at.with_extension("look-damaged");
+        std::fs::rename(&at, aside).map_err(|e| format!("The look could not be saved: {e}"))?;
+    }
+    std::fs::create_dir_all(folder).map_err(|e| format!("The look could not be saved: {e}"))?;
+    let dest = if replace { Dest::Replaces(at) } else { Dest::New(at) };
+    // (A new one takes no place that was filled meanwhile.)
+    crate::guard::publish(&dest, text.as_bytes()).map(|_| ()).map_err(|e| format!("The look could not be saved: {e}"))
+}
+
+fn taken(name: &str) -> String {
+    format!("There is a look called {name} already.")
 }
 
 fn tidy(name: &str) -> String {
@@ -98,17 +158,6 @@ pub fn cube_text(title: &str, lut: &Lut, notes: &[String]) -> String {
     out
 }
 
-/// Where the look `name` is.
-fn place(looks: &[GradeLook], name: &str) -> Result<usize, String> {
-    looks.iter().position(|l| l.name == name).ok_or_else(|| format!("There is no look called {name}."))
-}
-
-/// A name for a file by what is in it (FNV-1a).
-fn named(text: &str) -> String {
-    let hash = |seed: u64| text.bytes().fold(seed, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3));
-    format!("{:016x}{:08x}", hash(0xcbf2_9ce4_8422_2325), text.len())
-}
-
 /// A clip's grade as a cube, and what is not in it.
 #[derive(Debug)]
 pub struct Cube {
@@ -118,8 +167,9 @@ pub struct Cube {
 }
 
 /// The primary grade, curves and look of `clip` at its own time `local`; `input`: what it plays has
-/// an input colour or LUT; `hdr`: that is an HDR picture by its own tag.
-pub fn cube_of(clip: &Clip, input: bool, hdr: bool, local: f64) -> Result<Cube, String> {
+/// an input colour or LUT; `hdr`: that is an HDR picture by its own tag; `light`: it is graded in
+/// light, before it becomes a Rec. 709 picture.
+pub fn cube_of(clip: &Clip, (input, hdr, light): (bool, bool, bool), local: f64) -> Result<Cube, String> {
     let color = clip.color.clone().unwrap_or_default();
     if color.grade.as_ref().is_some_and(|g| g.bypass == Some(true)) {
         return Err("The clip's grade is bypassed. Switch Bypass off first.".into());
@@ -146,6 +196,9 @@ pub fn cube_of(clip: &Clip, input: bool, hdr: bool, local: f64) -> Result<Cube, 
             }
         }
     }
+    if data.iter().any(|v| !v.is_finite()) {
+        return Err("This grade has a curve that cannot be written as a cube.".into());
+    }
     let mut notes = Vec::new();
     if !corrections.is_empty() {
         let names: Vec<String> = corrections.iter().map(|s| crate::secondaries::name_of(s)).collect();
@@ -170,17 +223,25 @@ pub fn cube_of(clip: &Clip, input: bool, hdr: bool, local: f64) -> Result<Cube, 
                 .into(),
         );
     }
-    // Half way between the points, where a cube is farthest from the grade.
+    if light {
+        notes.push(
+            "a log or HDR picture is graded in its light and a cube works on the finished picture: brightness, contrast, \
+             tone and colour come out differently, in the middle tones too"
+                .into(),
+        );
+    }
+    // Half way between the points, and closely along the greys, where a LUT or a curve may have more
+    // points than the cube.
     let flat: Vec<f32> = data.iter().map(|v| *v as f32).collect();
     let mut far = 0f32;
-    for i in 0..(POINTS - 1).pow(3) {
-        let n = POINTS - 1;
-        let v = [i % n, i / n % n, i / n / n].map(|i| (i as f32 + 0.5) / n as f32);
+    let n = POINTS - 1;
+    let between = (0..n.pow(3)).map(|i| [i % n, i / n % n, i / n / n].map(|i| (i as f32 + 0.5) / n as f32));
+    for v in between.chain((0..=GREYS).map(|i| [i as f32 / GREYS as f32; 3])) {
         let (a, b) = (chain.evaluate(v, mix), splice_render::colour::trilinear(&flat, POINTS as u32, v));
         far = (0..3).map(|c| (a[c] - b[c]).abs()).fold(far, f32::max);
     }
     if far > 0.03 {
-        notes.push(format!("some colours differ by up to {:.0} %, for the grade turns sharply there", far * 100.0));
+        notes.push(format!("some colours differ by {:.0} % or more, for the grade turns sharply there", far * 100.0));
     }
     let lut =
         Lut { size: POINTS as u32, data, domain_min: None, domain_max: None, curve: None, extra: Default::default() };
@@ -201,8 +262,23 @@ impl SpliceApp {
         self.config_dir.join("looks")
     }
 
-    /// Saves a clip's grade as `name` (over the look of that name).
-    pub(crate) fn save_look(&mut self, id: &ClipId, name: &str) -> Result<(), String> {
+    /// The saved looks as they are on the disk, where another window may have changed them.
+    pub(crate) fn read_looks(&mut self) {
+        self.colour.looks = Some(list(&self.looks_folder()));
+    }
+
+    /// The saved looks, without their LUTs.
+    pub fn looks(&mut self) -> &[GradeLook] {
+        let folder = self.looks_folder();
+        self.colour.looks.get_or_insert_with(|| list(&folder))
+    }
+
+    fn has_look(&mut self, name: &str) -> bool {
+        self.looks().iter().any(|l| l.name == name)
+    }
+
+    /// Saves a clip's grade as `name`; `replace`: over the look of that name.
+    pub(crate) fn save_look(&mut self, id: &ClipId, name: &str, replace: bool) -> Result<(), String> {
         let name = tidy(name);
         if name.is_empty() {
             return Err("Name the look first.".into());
@@ -217,83 +293,22 @@ impl SpliceApp {
         if !splice_engine::colour::has_colour_work(&kept, false) && secondary::list(&kept).is_empty() {
             return Err("This clip has no grade to save.".into());
         }
-        let (mut lut, mut lut_name) = (None, None);
-        if let Some(l) = color.lut.take() {
-            let text = cube_text(&grade::lut_title(&l), &l, &[]);
-            let file = named(&text);
-            let path = self.looks_folder().join(format!("{file}.cube"));
-            if !path.is_file() {
-                crate::prefs::write_atomic(&path, text.as_bytes())
-                    .map_err(|e| format!("The look's LUT could not be saved: {e}"))?;
-            }
-            (lut, lut_name) = (Some(file), Some(grade::lut_title(&l)));
+        self.read_looks();
+        if !self.has_look(&name) && self.looks().len() >= MAX_LOOKS {
+            return Err(format!("There are {MAX_LOOKS} saved looks: remove one first."));
         }
-        let look = GradeLook { name: name.clone(), color, keys, lut: lut.clone(), lut_name };
-        let kept = self.change_looks(|looks| match place(looks, &name) {
-            Ok(i) => Ok(std::mem::replace(&mut looks[i], look).lut),
-            Err(_) if looks.len() >= MAX_LOOKS => Err(format!("There are {MAX_LOOKS} saved looks: remove one first.")),
-            Err(_) => {
-                looks.push(look);
-                Ok(None)
-            }
-        });
-        if kept.is_err() {
-            self.forget_lut(lut);
-        }
-        kept?;
+        let lut = color.lut.take().map(|l| (*l).clone());
+        store(&self.looks_folder(), &GradeLook { name: name.clone(), color, keys, lut }, replace)?;
+        self.read_looks();
         self.notify(format!("Saved the look {name}."));
         Ok(())
     }
 
-    /// Changes the looks as they are on the disk, where another window may have changed them, and
-    /// writes them; when that fails they are as before. Only then the LUT file goes that `change`
-    /// says a look had: the preferences on the disk must not name one that is gone.
-    fn change_looks(
-        &mut self,
-        change: impl FnOnce(&mut Vec<GradeLook>) -> Result<Option<String>, String>,
-    ) -> Result<(), String> {
-        let before = self.prefs.grade_looks.clone();
-        self.take_kept_looks();
-        let done = change(&mut self.prefs.grade_looks).and_then(|lut| {
-            let written = self.prefs.save(&self.config_dir);
-            written.map(|()| lut).map_err(|e| format!("The looks could not be saved for the next start: {e}"))
-        });
-        match done {
-            Ok(lut) => {
-                self.forget_lut(lut);
-                Ok(())
-            }
-            Err(e) => {
-                self.prefs.grade_looks = before;
-                Err(e)
-            }
-        }
-    }
-
-    /// The looks as they are in the preferences on the disk: every change of them is written at once.
-    pub(crate) fn take_kept_looks(&mut self) {
-        if let Some(kept) = Prefs::kept(&self.config_dir) {
-            self.prefs.grade_looks = kept.grade_looks;
-        }
-    }
-
-    /// Removes a look's LUT file when no look has it any more.
-    fn forget_lut(&self, lut: Option<String>) {
-        let Some(lut) = lut.filter(|l| !self.prefs.grade_looks.iter().any(|k| k.lut.as_ref() == Some(l))) else {
-            return;
-        };
-        let _ = std::fs::remove_file(self.looks_folder().join(format!("{lut}.cube")));
-    }
-
     /// Puts a look on clips, in place of their grades (one undo step).
     pub(crate) fn apply_look(&mut self, ids: Vec<ClipId>, name: &str) -> Result<(), String> {
-        let look = self.prefs.grade_looks[place(&self.prefs.grade_looks, name)?].clone();
+        let look = load(&self.looks_folder(), name)?;
         let mut color = look.color;
-        if let Some(file) = &look.lut {
-            let text = std::fs::read_to_string(self.looks_folder().join(format!("{file}.cube")))
-                .map_err(|_| format!("The LUT of the look {name} is gone. Remove the look and save it again."))?;
-            color.lut = Some(grade::shared(grade::parse_cube(&text, look.lut_name.as_deref().unwrap_or_default())?));
-        }
+        color.lut = look.lut.map(grade::shared);
         // (What comes out of hiding with the old grade is said last, and stays.)
         if !self.put_grade(ids, &GradeCopy { color: Some(color), keys: look.keys }, None)? {
             self.notify(format!("Put the look {name} on."));
@@ -338,18 +353,28 @@ impl SpliceApp {
         if to.is_empty() {
             return Err("Name the look first.".into());
         }
-        self.change_looks(|looks| {
-            if to != from && place(looks, &to).is_ok() {
-                return Err(format!("There is a look called {to} already."));
+        let folder = self.looks_folder();
+        let look = load(&folder, from)?;
+        if to != from {
+            store(&folder, &GradeLook { name: to, ..look }, false)?;
+            self.remove_look(from)?;
+        }
+        self.read_looks();
+        Ok(())
+    }
+
+    fn remove_look(&mut self, name: &str) -> Result<(), String> {
+        match std::fs::remove_file(file_of_look(&self.looks_folder(), name)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(format!("The look {name} could not be removed: {e}"))
             }
-            let i = place(looks, from)?;
-            looks[i].name = to;
-            Ok(None)
-        })
+            _ => Ok(()),
+        }
     }
 
     pub(crate) fn delete_look(&mut self, name: &str) -> Result<(), String> {
-        self.change_looks(|looks| Ok(looks.remove(place(looks, name)?).lut))?;
+        self.remove_look(name)?;
+        self.read_looks();
         self.notify(format!("Removed the look {name}."));
         Ok(())
     }
@@ -362,7 +387,8 @@ impl SpliceApp {
         let read = Reading::of_clip(&p, &clip);
         let input = read.color.is_some() || read.lut.is_some();
         let hdr = file_of(&p, &clip).and_then(|m| self.known(m)?.tagged_hdr()).is_some();
-        let cube = cube_of(&clip, input, hdr, self.clip_local(&clip).as_secs_f64())?;
+        let light = read.color.is_some() || hdr;
+        let cube = cube_of(&clip, (input, hdr, light), self.clip_local(&clip).as_secs_f64())?;
         let dest = match self.guard().check(path, None)? {
             Dest::Replaces(p) if !replace.is_some_and(|r| crate::guard::same_file(r, &p)) => {
                 return Err(format!("{} already exists: confirm to replace it.", p.display()));
@@ -394,6 +420,7 @@ impl SpliceApp {
                         .on_hover_text("Keep this clip's grade under a name, for other clips and projects")
                         .clicked()
                     {
+                        self.read_looks();
                         self.colour.naming = Some(Naming { of: None, text: String::new(), given: false });
                     }
                 }
@@ -411,12 +438,13 @@ impl SpliceApp {
 
     fn grade_looks_menu(&mut self, ui: &mut Ui) {
         let mut ask = None;
+        let looks = self.looks().to_vec();
         let menu = ui.menu_button("Looks", |ui| {
-            if self.prefs.grade_looks.is_empty() {
+            if looks.is_empty() {
                 ui.label("None saved yet.");
             }
             egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                for l in &self.prefs.grade_looks {
+                for l in &looks {
                     ui.horizontal(|ui| {
                         if ui.button(&l.name).clicked() {
                             let on = self.selection.iter().cloned().collect();
@@ -443,6 +471,9 @@ impl SpliceApp {
                 }
             });
         });
+        if menu.response.clicked() {
+            self.read_looks();
+        }
         menu.response.on_hover_text("Put a saved grade on the selected clips, in place of theirs");
         self.pending.extend(ask);
     }
@@ -459,15 +490,16 @@ impl SpliceApp {
             r.request_focus();
         }
         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let replace = self.has_look(&tidy(&naming.text));
         let label = match &naming.of {
             Some(_) => "Rename",
-            None if place(&self.prefs.grade_looks, &tidy(&naming.text)).is_ok() => "Replace",
+            None if replace => "Replace",
             None => "Save",
         };
         if ui.button(label).clicked() || enter {
             let done = match &naming.of {
                 Some(of) => self.run(Command::RenameLook { from: of.clone(), to: naming.text.clone() }),
-                None => self.run(Command::SaveLook { clip: clip.id.clone(), name: naming.text.clone() }),
+                None => self.run(Command::SaveLook { clip: clip.id.clone(), name: naming.text.clone(), replace }),
             };
             if let Err(e) = done {
                 self.notify_error(e);
@@ -482,23 +514,45 @@ impl SpliceApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
-    fn damaged_looks_are_left_out_and_the_other_preferences_stay() {
-        let text = json!({"autosaveSeconds": 7, "gradeLooks": [
-            {"name": "Good", "color": {"exposure": 1, "vibrance": 20}, "lut": "../../secret"},
-            {"name": "Good", "color": {}}, {"name": " \n "}, 7, {"name": "Bad", "color": 5}, null
-        ]});
-        let p: crate::prefs::Prefs = serde_json::from_value(text).unwrap();
-        assert_eq!((p.autosave_seconds, p.grade_looks.len()), (7, 1));
-        let look = &p.grade_looks[0];
-        assert!(look.color.vibrance == Some(20.0) && look.lut.is_none(), "no file but one of its own");
-        let many: Vec<Value> = (0..300).map(|i| json!({"name": format!("n{i}")})).collect();
-        let p: crate::prefs::Prefs = serde_json::from_value(json!({"gradeLooks": many})).unwrap();
-        assert_eq!(p.grade_looks.len(), MAX_LOOKS);
-        let p: crate::prefs::Prefs = serde_json::from_value(json!({"gradeLooks": "x"})).unwrap();
-        assert!(p.grade_looks.is_empty());
+    fn damaged_looks_are_left_out_and_none_takes_the_place_of_another() {
+        let dir = std::env::temp_dir().join(format!("splice-looks-{}", std::process::id()));
+        let look = |name: &str, exposure: f64| GradeLook {
+            name: name.into(),
+            color: ClipColor { exposure: Some(exposure), ..Default::default() },
+            ..Default::default()
+        };
+        assert!(list(&dir).is_empty());
+        store(&dir, &look("Night / 夜", 1.0), false).unwrap();
+        // Another window, which does not know of it, does not write over it.
+        assert!(store(&dir, &look("Night / 夜", 2.0), false).unwrap_err().contains("already"));
+        assert_eq!(load(&dir, "Night / 夜").unwrap(), look("Night / 夜", 1.0));
+        store(&dir, &look("Night / 夜", 2.0), true).unwrap();
+        assert_eq!(load(&dir, "Night / 夜").unwrap(), look("Night / 夜", 2.0));
+        store(&dir, &look("Bad", 1.0), false).unwrap();
+        let bad = file_of_look(&dir, "Bad");
+        for text in ["", "{", "{}\nnull\n", "7\nnull\n"] {
+            std::fs::write(&bad, text).unwrap();
+            assert_eq!(list(&dir).iter().map(|l| &*l.name).collect::<Vec<_>>(), ["Night / 夜"], "{text}");
+            assert!(load(&dir, "Bad").unwrap_err().contains("cannot be read"), "{text}");
+        }
+        // The file of one under another's name is neither.
+        std::fs::copy(file_of_look(&dir, "Night / 夜"), &bad).unwrap();
+        assert!(list(&dir).len() == 1 && load(&dir, "Bad").is_err());
+        // Its name is free to the person, and what was there is kept beside it.
+        let there = std::fs::read(&bad).unwrap();
+        store(&dir, &look("Bad", 3.0), false).unwrap();
+        assert_eq!(load(&dir, "Bad").unwrap(), look("Bad", 3.0));
+        assert_eq!(std::fs::read(bad.with_extension("look-damaged")).unwrap(), there);
+        assert_eq!(list(&dir).len(), 2);
+        // One with no name, and one that would move the clip.
+        std::fs::write(file_of_look(&dir, ""), "{}\nnull\n").unwrap();
+        assert!(list(&dir).len() == 2 && load(&dir, "").is_err());
+        let moves = GradeLook { keys: vec![("opacity".into(), Vec::new())], ..look("Moves", 1.0) };
+        store(&dir, &moves, false).unwrap();
+        assert!(load(&dir, "Moves").unwrap_err().contains("keyframes of opacity"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -324,6 +324,14 @@ fn first_track(info: &Row) -> MResult<Vec<(String, Kd)>> {
     }
 }
 
+/// A file's full path from its folder and name: a Windows folder joins with a backslash, any other
+/// with a slash, and a folder that already ends in the separator (the root) is not given a second.
+pub fn media_path(folder: &str, name: &str) -> String {
+    let windows = folder.contains('\\') || (folder.len() > 1 && folder.as_bytes()[1] == b':');
+    let sep = if windows { '\\' } else { '/' };
+    if folder.ends_with(sep) { format!("{folder}{name}") } else { format!("{folder}{sep}{name}") }
+}
+
 /// The values an item takes from `clip`.
 pub fn media_view(clip: &ClipRows) -> MResult<MediaView> {
     guarded(
@@ -339,7 +347,7 @@ pub fn media_view(clip: &ClipRows) -> MResult<MediaView> {
             let text = |b: Vec<u8>| {
                 String::from_utf8(b).map_err(|e| MediaPoolError::from(CodecError(format!("UnicodeDecodeError: {e}"))))
             };
-            let path = format!("{}\\{}", text(folder)?, text(name)?);
+            let path = media_path(&text(folder)?, &text(name)?);
             let mut channels = Vec::new();
             for info in &clip.audio {
                 channels.push(whole(kget(&first_track(info)?, "NumChannels"), "NumChannels")?);
@@ -894,6 +902,16 @@ pub fn transition_payload_ok() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_is_joined_with_the_separator_of_its_folder() {
+        assert_eq!(media_path("/mnt/media", "clip.mov"), "/mnt/media/clip.mov");
+        assert_eq!(media_path("/", "clip.mov"), "/clip.mov");
+        assert_eq!(media_path("E:\\Show", "clip.mov"), "E:\\Show\\clip.mov");
+        assert_eq!(media_path("E:\\", "clip.mov"), "E:\\clip.mov");
+        assert_eq!(media_path("E:", "clip.mov"), "E:\\clip.mov");
+        assert_eq!(media_path("\\\\server\\share", "clip.mov"), "\\\\server\\share\\clip.mov");
+    }
 
     #[test]
     fn links_round_trip_and_the_transition_constant_inflates() {

@@ -210,6 +210,8 @@ pub enum Command {
     Turnover(Box<crate::interchange::AafSettings>),
     /// A clip's whole grade (`None`: no grade).
     SetColour(ClipId, Option<Box<splice_model::schema::ClipColor>>),
+    /// Takes a clip's grade off, with its keyframes.
+    ResetGrade(ClipId),
     /// A clip's colour with its keyframes (one edit: a change of its secondary corrections).
     SetGrade(ClipId, Box<crate::grade::GradeCopy>),
     /// The secondary corrections' eyedropper: the colour at fractions of the frame, for the
@@ -251,10 +253,11 @@ pub enum Command {
     },
     /// Stops either.
     StopBalance,
-    /// Keeps a clip's grade in the preferences under a name ([`crate::grade_looks`]).
+    /// Keeps a clip's grade under a name ([`crate::grade_looks`]); `replace`: over the look of that name.
     SaveLook {
         clip: ClipId,
         name: String,
+        replace: bool,
     },
     /// Puts a saved look on these clips (one undo step).
     ApplyLook(Vec<ClipId>, String),
@@ -796,6 +799,13 @@ impl SpliceApp {
                 })?;
                 self.note_uncovered(&before);
             }
+            Command::ResetGrade(id) => {
+                let before = self.doc.project().clone();
+                let none = crate::grade::GradeCopy { color: None, keys: Vec::new() };
+                self.edit(|p, c, _| crate::grade::edit_clip(p, &id, c, |clip| crate::grade::paste_grade(clip, &none)))?;
+                self.secondaries.let_go();
+                self.note_uncovered(&before);
+            }
             Command::SetGrade(id, g) => {
                 let at = self.moving_at(&id);
                 self.edit(|p, c, _| {
@@ -829,7 +839,7 @@ impl SpliceApp {
             Command::AutoColour(id) => self.auto_colour(&id)?,
             Command::MatchColour { clip, to } => self.match_colour(&clip, &to)?,
             Command::StopBalance => self.stop_balance(),
-            Command::SaveLook { clip, name } => self.save_look(&clip, &name)?,
+            Command::SaveLook { clip, name, replace } => self.save_look(&clip, &name, replace)?,
             Command::ApplyLook(ids, name) => self.apply_look(ids, &name)?,
             Command::RenameLook { from, to } => self.rename_look(&from, &to)?,
             Command::DeleteLook(name) => self.delete_look(&name)?,

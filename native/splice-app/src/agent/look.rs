@@ -187,6 +187,8 @@ fn get_project(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         }
     }
     let marks = p.marks.clone().unwrap_or_default();
+    app.read_looks();
+    let looks: Vec<String> = app.looks().iter().map(|l| l.name.clone()).collect();
     let mut v = json!({
         "sequence": p.name,
         "width": p.width,
@@ -202,7 +204,7 @@ fn get_project(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         "markers": p.markers.iter().flatten().count(),
         "bins": p.bins.iter().flatten().take(100).collect::<Vec<_>>(),
         "tracks": tracks,
-        "savedLooks": app.prefs.grade_looks.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
+        "savedLooks": looks,
         "savedOnDisk": app.doc.path.is_some(),
         "unsavedChanges": app.doc.dirty(),
     });

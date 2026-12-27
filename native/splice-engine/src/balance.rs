@@ -281,8 +281,32 @@ pub fn near(
     let as_is = Shot::as_it_is(p, id)?.pictures(engine, gpu, control, &[])?;
     let x = search(engine, gpu, control, &mut shot, start.clone(), &hold, &aim)?;
     let found = found(&x);
-    let last = shot.pictures(engine, gpu, control, &x)?;
+    shot.edit(|c| found.put(c.color.get_or_insert_with(Default::default)));
+    let last = shot.pictures(engine, gpu, control, &[])?;
+    // (Behind a LUT with steps the search may see no slope. It never makes a clip worse than it was.)
+    let off = |now: &[Picture]| aim(now).iter().map(|v| v * v).sum::<f64>();
+    if off(&last) >= off(&as_is) {
+        let own = p.clip(id).and_then(|c| c.color.clone()).unwrap_or_default();
+        let values = CONTROLS.iter().map(|k| (k.name, value_of(&own, k))).collect();
+        return Ok(Found { values, left: far(&as_is), before: far(&as_is), ..found });
+    }
     Ok(Found { left: far(&last), before: far(&as_is), ..found })
+}
+
+/// What a clip's colour has a control at.
+fn value_of(c: &ClipColor, k: &Knob) -> f64 {
+    let v = match k.name {
+        "contrast" => c.contrast,
+        "exposure" => c.exposure,
+        "temperature" => c.temperature,
+        "tint" => c.tint,
+        name => splice_model::grade::TONE
+            .iter()
+            .any(|t| t.0 == name)
+            .then(|| c.clone().tone_mut(name).and_then(|v| *v))
+            .flatten(),
+    };
+    v.unwrap_or(k.neutral)
 }
 
 fn of_the_other(p: &Project, id: &str, e: Refusal) -> Refusal {

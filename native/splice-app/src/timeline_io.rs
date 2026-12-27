@@ -350,9 +350,26 @@ impl SpliceApp {
             .and_then(|s| s.get("sha256").and_then(Json::as_str))
             .and_then(|sha| crate::interchange::kept_original(&self.resolve_originals(), sha))
             .filter(|p| p.is_file());
+        // The same for a `.drp`: its copy, which the save seeds from.
+        let kept_drp = source
+            .as_ref()
+            .filter(|_| drp)
+            .and_then(|s| s.get("sha256").and_then(Json::as_str))
+            .and_then(|sha| crate::interchange::kept_drp(&self.resolve_originals(), sha))
+            .filter(|p| p.is_file());
+        if drp && !s.allow_unproven {
+            return Err("A project opened from a .drp can be saved to Resolve only with \"Allow changes not yet \
+                        proven against Resolve\" ticked: that way of saving is not proven against Resolve yet."
+                .into());
+        }
+        if drp && kept_drp.is_none() {
+            return Err("Splice no longer holds the .drp this project was opened from (its copy was removed); open \
+                        the .drp again."
+                .into());
+        }
         Ok(json!({
             "payload": payload,
-            "originals": {"library": kept.map(|p| Json::from(p.display().to_string())).unwrap_or(Json::Null), "drp": Json::Null},
+            "originals": {"library": kept.map(|p| Json::from(p.display().to_string())).unwrap_or(Json::Null), "drp": kept_drp.map(|p| Json::from(p.display().to_string())).unwrap_or(Json::Null)},
             "scratch": scratch.display().to_string(),
             "media": media,
             "drpSeed": drp && s.allow_unproven,
@@ -379,6 +396,13 @@ impl SpliceApp {
         let what = if confirm { "Saving to the Resolve library" } else { "Checking the Resolve save" };
         self.notify(format!("{what}…"));
         self.interchange = Some(crate::interchange::Job::spawn(what, move || {
+            // The kept .drp is the version the project carries, before anything is made from it.
+            let sha = request.pointer("/payload/seed/sha256").and_then(Json::as_str).unwrap_or_default();
+            if let Some(kept) = request.pointer("/originals/drp").and_then(Json::as_str)
+                && let Err(e) = crate::interchange::verify_kept_drp(Path::new(kept), sha)
+            {
+                return Outcome::ResolveSaved(Err(e), confirm, asked);
+            }
             let r = splice_nleprojects::cli::resolve_save(&request).map_err(|e| e.message.clone());
             Outcome::ResolveSaved(r, confirm, asked)
         }));
@@ -547,7 +571,7 @@ impl SpliceApp {
                             .labelled_by(l.id);
                         ui.end_row();
                     });
-                    ui.checkbox(&mut s.allow_unverified, "Allow media Splice could not measure");
+                    ui.checkbox(&mut s.allow_unverified, "Allow media kinds Resolve has not been verified to take");
                     ui.checkbox(&mut s.allow_unproven, "Allow changes not yet proven against Resolve (track flags, position X, a .drp seed)");
                     // The check is for these settings only.
                     let current = self.resolve_request(&s, false);

@@ -117,6 +117,7 @@ fn a_report_names_what_is_set_and_nothing_else() {
     assert_eq!(
         all,
         "its highlights, shadows, whites, blacks, vibrance, hue vs hue curve, hue vs brightness curve, brightness vs \
-         saturation curve and saturation vs saturation curve (with keyframes) are not carried."
+         saturation curve and saturation vs saturation curve (with keyframes; a .cube \
+         holds them at one moment) are not carried."
     );
 }
