@@ -2778,9 +2778,13 @@ impl<'w, 's> Writer<'w, 's> {
                 match (s, d) {
                     (Some(s), Some(d)) => neighbours.iter().any(|&e| {
                         let es = placed[e].s as f64;
-                        es <= s + d
-                            && s <= es
-                            && neighbours.iter().any(|&o| o != e && (placed[o].s + placed[o].d) as f64 == es)
+                        // A fade at the head or the foot of a clip has one side only: it stays while
+                        // that clip edge stays where it was.
+                        es == s
+                            || (placed[e].s + placed[e].d) as f64 == s + d
+                            || (es <= s + d
+                                && s <= es
+                                && neighbours.iter().any(|&o| o != e && (placed[o].s + placed[o].d) as f64 == es))
                     }),
                     _ => false,
                 }

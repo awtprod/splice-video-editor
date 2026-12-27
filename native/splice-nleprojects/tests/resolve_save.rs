@@ -1008,3 +1008,54 @@ fn shots_and_transitions_on_tracks_splice_did_not_import_stay() {
     assert!(after.contains(&picture) && after.contains(&transition), "{after:?}");
     assert_eq!(after, item_ids(&fx.db));
 }
+
+/// A transition on the first video track: `(start, duration)` in frames, listed first or last.
+fn put_a_picture_transition(fx: &Fx, start: i64, first: bool) -> String {
+    let id = new_id(9100);
+    let v1 = fx.ids["v1"].as_str().unwrap().to_string();
+    fx.change_seed(|c| {
+        let seed = fx.ids["transition"].as_str().unwrap();
+        clone_row(
+            c,
+            "Sm2TiItem",
+            "Sm2TiItem_id",
+            seed,
+            &id,
+            &format!(", Sm2TiTrack_id = '{v1}', Start = '{start}', Duration = '4', PrettyType = 'Cross Dissolve'"),
+        );
+        if first {
+            c.execute("UPDATE Sm2TiItem_Sm2TiTrack SET DbIndex = DbIndex + 1 WHERE DbOwner = ?", [&v1]).unwrap();
+        }
+        let at: i64 = if first { 0 } else { 3 };
+        c.execute("INSERT INTO Sm2TiItem_Sm2TiTrack VALUES (?, ?, 'Items', ?)", rusqlite::params![v1, id, at]).unwrap();
+    });
+    id
+}
+
+fn start_of(db: &Path, id: &str) -> Option<String> {
+    let conn = Connection::open(db).unwrap();
+    conn.query_row("SELECT Start FROM Sm2TiItem WHERE Sm2TiItem_id = ?", [id], |r| r.get(0)).ok()
+}
+
+/// A fade at the head of a clip, or at the foot of one, that nobody changed stays on a save, also
+/// when the whole timeline's start moved.
+#[test]
+fn an_unchanged_fade_at_the_edge_of_a_clip_stays() {
+    for (tag, start, first, moved) in [
+        ("fade-in", 108000, true, false),
+        ("fade-in-moved", 108000, true, true),
+        ("fade-out", 108020, false, false),
+        ("fade-out-moved", 108020, false, true),
+    ] {
+        let Some(fx) = fixture(tag, false) else { return };
+        let id = put_a_picture_transition(&fx, start, first);
+        let mut project = fx.project();
+        let shift = if moved { 108000 } else { 0 };
+        if moved {
+            project["startTimecode"] = json!(216000);
+        }
+        let report = fx.save(&fx.payload(&project, "Untouched", true), Hooks::default()).unwrap();
+        assert!(line(&report, "Transitions removed").is_none(), "{tag}: {report}");
+        assert_eq!(start_of(&path_of(&report), &id), Some((start + shift).to_string()), "{tag}");
+    }
+}
