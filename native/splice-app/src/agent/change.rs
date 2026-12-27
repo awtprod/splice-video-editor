@@ -515,7 +515,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         tool(
             "set_effects",
-            "Changes clips' effects: crop, masks, green screen key, luma key, blend mode, flip, lens correction, blur, sharpening, mosaic, glow, vignette, film grain, drop shadow. On an adjustment clip flip, lens, lumaKey and shadow do nothing; on a title only mosaic, glow and shadow work. Only the fields given change, and null takes one away.",
+            "Changes clips' effects. In changes.effects: crop, masks, key (green screen), blend mode. In changes.finish: flip, lens correction, lumaKey, blur, sharpen, mosaic, glow, vignette, grain, shadow. On an adjustment clip flip, lens, lumaKey and shadow do nothing; on a title only mosaic, glow and shadow work. Only the fields given change, and null takes one away.",
             object(&[("clips", clips()), ("changes", fields::effects())], &["clips", "changes"]),
             set_effects,
             |p, a| {
