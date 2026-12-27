@@ -757,6 +757,13 @@ fn stage_seed(
     if kind == "library" {
         if let Some(kept) = &ctx.original_library {
             copy_seed(kept, target, ctx.hooks)?;
+            // What was copied, not the name it had, says which version it is.
+            if source::file_sha256(target).map_err(|e| SaveError::os(&e))? != sha {
+                return Err(SaveError::resolve(
+                    "Splice's copy of the project this timeline came from is damaged or is not the version that was \
+                     opened. Open the project again from the library.",
+                ));
+            }
             return Ok(label("library", "the original project"));
         }
         let live = request.seed.get("path").and_then(Json::as_str).filter(|s| !s.is_empty());
