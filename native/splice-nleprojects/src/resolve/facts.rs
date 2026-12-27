@@ -318,6 +318,10 @@ fn rule_day(c: &mut Cursor, year: i64) -> Option<i64> {
             let w = c.number()?;
             c.i += 1;
             let wd = c.number()?;
+            // A rule that names no real month, week or weekday is no rule at all.
+            if !(1..=12).contains(&m) || !(1..=5).contains(&w) || !(0..=6).contains(&wd) {
+                return None;
+            }
             let first = super::rows::days_from_civil(year, m, 1);
             let first_wd = (first + 4).rem_euclid(7);
             let mut day = 1 + (wd - first_wd).rem_euclid(7) + 7 * (w - 1);
@@ -476,6 +480,23 @@ pub fn measure(local: &Path, resolve_path: &str) -> MResult<Facts> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_time_zone_rule_with_no_such_month_week_or_day_is_not_a_rule() {
+        let t = 1_780_000_000;
+        assert!(posix_offset("EST5EDT,M3.2.0,M11.1.0", t).is_some());
+        for rule in [
+            "EST5EDT,M0.1.0,M11.1.0",
+            "EST5EDT,M13.1.0,M11.1.0",
+            "EST5EDT,M3.2.0,M0.1.0",
+            "EST5EDT,M3.0.0,M11.1.0",
+            "EST5EDT,M3.6.0,M11.1.0",
+            "EST5EDT,M3.2.7,M11.1.0",
+            "EST5EDT,M99999999999.1.0,M11.1.0",
+        ] {
+            assert_eq!(posix_offset(rule, t), None, "{rule}");
+        }
+    }
 
     #[test]
     fn the_longest_rule_wins_whatever_the_order() {
