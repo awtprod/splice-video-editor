@@ -226,6 +226,7 @@ pub fn read_texture(gpu: &Gpu, tex: &wgpu::Texture) -> Result<(u32, u32, Vec<f32
     }
     let (w, h) = (tex.width(), tex.height());
     let row = (w as u64 * 8).div_ceil(256) * 256;
+    gpu.check_buffer(row * h as u64, "reading this picture back")?;
     let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("readback"),
         size: row * h as u64,

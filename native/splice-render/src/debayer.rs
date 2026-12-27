@@ -500,6 +500,7 @@ pub fn read_developed(gpu: &Gpu, frame: &GpuFrame) -> Result<Vec<u16>> {
     }
     let (w, h) = (tex.width(), tex.height());
     let row = (w as u64 * 8).div_ceil(256) * 256;
+    gpu.check_buffer(row * h as u64, "reading this picture back")?;
     let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("developed readback"),
         size: row * h as u64,

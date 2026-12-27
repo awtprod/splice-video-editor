@@ -573,6 +573,7 @@ impl Uploader {
         {
             return Ok(i);
         }
+        gpu.check_buffer(size.next_multiple_of(1 << 20), "this picture")?;
         if self.ring.len() < RING {
             let staging = self.new_staging(gpu, size);
             self.ring.push(staging);

@@ -620,6 +620,10 @@ fn q(v: f32) -> u32 {{ return u32(clamp(round(v), 0.0, e.m.x)); }}"
             q: [yo as f32, ys as f32, co as f32, cs as f32],
             m: [max as f32, w as f32, h as f32, mode],
         };
+        // Both planes are read back into one buffer: say so now if the card cannot make it.
+        let rows = |tw: u32| (u64::from(tw) * 4).div_ceil(256) * 256;
+        let (cw, ch) = (w.div_ceil(1 << format.log2_chroma_w), h.div_ceil(1 << format.log2_chroma_h));
+        gpu.check_buffer(rows(w) * u64::from(h) + rows(cw) * u64::from(ch), "reading these planes back")?;
         let scopes = crate::convert::Scopes::push(gpu);
         let result = {
             let uniform = gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -635,7 +639,6 @@ fn q(v: f32) -> u32 {{ return u32(clamp(round(v), 0.0, e.m.x)); }}"
                 entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
             });
             let sbind = self.source(gpu, src);
-            let (cw, ch) = (w.div_ceil(1 << format.log2_chroma_w), h.div_ceil(1 << format.log2_chroma_h));
             let target = |tw, th| {
                 gpu.device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("planes"),
