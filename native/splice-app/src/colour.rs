@@ -208,6 +208,8 @@ pub struct ColourPage {
     pub balance: crate::balance_ui::Balance,
     /// The name of a look being typed.
     pub naming: Option<crate::grade_looks::Naming>,
+    /// The saved looks, once they have been read.
+    pub(crate) looks: Option<Vec<crate::grade_looks::GradeLook>>,
     pub curve: CurveKind,
     /// The curve point being dragged.
     point: Option<usize>,
@@ -289,6 +291,9 @@ impl SpliceApp {
         }
         let ctx =
             splice_model::edit::ops::Ctx { time: self.doc.editor.time, selected: None, linking: false, block: None };
+        if crate::finish_ui::hidden_by_colour(shown, shown.clip(&id)?) {
+            return None;
+        }
         let made = grade::edit_clip(shown, &id, ctx, crate::finish_ui::without_grade).ok().flatten()?;
         self.colour.before_cache = Some((shown.clone(), id, made.clone()));
         Some(made)
@@ -358,7 +363,8 @@ impl SpliceApp {
                 self.pending.push(Command::PasteGrade(targets));
             }
             if ui.button("Reset grade").clicked() {
-                commit = Some(None);
+                self.colour.preview = None;
+                self.pending.push(Command::ResetGrade(id.clone()));
             }
             let mut split = self.colour.split.is_some();
             if ui
@@ -373,6 +379,11 @@ impl SpliceApp {
         // (On a line of its own: a slider does not wrap, it would widen the panel past its edge.)
         if let Some(s) = self.colour.split.as_mut() {
             ui.add(egui::Slider::new(s, 0.0..=1.0).show_value(false));
+            if crate::finish_ui::hidden_by_colour(&p, &clip) {
+                let why = "No \"before\" is shown: an adjustment clip above hides a part of this clip by its colours, \
+                           and would not find them without the grade.";
+                ui.add(egui::Label::new(RichText::new(why).color(theme::WARN)).wrap());
+            }
         }
         ui.separator();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -740,8 +751,8 @@ impl SpliceApp {
             && let Some(i) = near(pos, &points)
         {
             points.remove(i);
-            // A one-point curve is refused by the model: one left goes too.
-            if points.len() < 2 {
+            // One point of a channel's curve is refused by the model: it goes too.
+            if points.len() < 2 && kind.key().is_some() {
                 points.clear();
             }
             changed = Some((points.clone(), true));

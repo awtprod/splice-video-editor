@@ -94,10 +94,7 @@ pub fn tools() -> Vec<Tool> {
             run: |app, a| {
                 let clip = clip_of(app.doc.project(), &a["clip"])?;
                 let name = a["name"].as_str().unwrap_or_default().trim().to_string();
-                if app.prefs.grade_looks.iter().any(|l| l.name == name) {
-                    return Err(format!("There is a look called {name} already: choose another name."));
-                }
-                app.run(Command::SaveLook { clip, name })?;
+                app.run(Command::SaveLook { clip, name, replace: false })?;
                 Ok(Did::Said("The look is kept.".into()))
             },
             says: |p, a| {

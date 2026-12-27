@@ -9,7 +9,8 @@
 //! * any other: first of the grade's stages ([`crate::GradeTables::tone`]). Exposure and white
 //!   balance are gains on the signal there and come later, in a table that cuts, so the stage works
 //!   on the signal *times* those gains and divides them out again ([`Tone::gains`]). Where a gain is
-//!   under 1 that can be over 1, so the tables after it then reach further ([`Tone::fit`]).
+//!   under 1 that can be over 1, so the tables after it then reach further ([`Tone::fit`]). What they
+//!   cut without a tone is cut here, before vibrance ([`Tone::most`]): none of it comes back.
 //!
 //! **What it does.** Four curves one after the other, the same for each channel, as the grade's own
 //! curves are. Every one of them rises everywhere at every setting, so no channel of a brighter
@@ -31,6 +32,9 @@ pub struct Tone {
     /// What the result is multiplied with, for the tables after it, which end at 1: over 1 it holds
     /// what the gains bring under it.
     pub fit: f32,
+    /// Where the tables after it cut (before `fit`, after `gains` are divided out): vibrance finds
+    /// nothing over it.
+    pub most: f32,
     /// How far black is moved, as a part of white.
     pub blacks: f32,
     /// The natural logarithm of the deepest shadows' gain.
@@ -44,7 +48,12 @@ pub struct Tone {
 }
 
 /// Floats of a tone stage in a chain's table buffer.
-pub(crate) const FLOATS: usize = 9;
+pub(crate) const FLOATS: usize = 10;
+
+/// [`Tone::most`] where nothing is cut: over any light there is.
+pub const NO_END: f32 = 1e6;
+/// The most vibrance strengthens the brightest channel, as a part of it: `t²(1 - t)` at most.
+pub const MOST_VIBRANT: f64 = 4.0 / 27.0;
 
 /// The blacks reach up to here.
 const BLACKS_END: f32 = 0.4;
@@ -76,11 +85,19 @@ fn ease(t: f32) -> f32 {
 
 impl Tone {
     /// Changes nothing (a chain has none then).
-    pub const NEUTRAL: Tone =
-        Tone { gains: [1.0; 3], fit: 1.0, blacks: 0.0, shadows: 0.0, highlights: 0.0, whites: 0.0, vibrance: 0.0 };
+    pub const NEUTRAL: Tone = Tone {
+        gains: [1.0; 3],
+        fit: 1.0,
+        most: NO_END,
+        blacks: 0.0,
+        shadows: 0.0,
+        highlights: 0.0,
+        whites: 0.0,
+        vibrance: 0.0,
+    };
 
     pub fn is_neutral(&self) -> bool {
-        Tone { gains: [1.0; 3], fit: 1.0, ..*self } == Tone::NEUTRAL
+        Tone { gains: [1.0; 3], fit: 1.0, most: NO_END, ..*self } == Tone::NEUTRAL
     }
 
     /// The four curves on one channel.
@@ -94,7 +111,7 @@ impl Tone {
 
     /// One pixel, on the CPU, as the shader does it.
     pub fn apply(&self, rgb: [f32; 3]) -> [f32; 3] {
-        let v = [0, 1, 2].map(|c| self.curve(rgb[c] * self.gains[c]));
+        let v = [0, 1, 2].map(|c| self.curve(rgb[c] * self.gains[c]).min(self.most * self.gains[c]));
         let v = self.vibrant(v);
         [0, 1, 2].map(|c| v[c] / self.gains[c] * self.fit)
     }
@@ -118,7 +135,7 @@ impl Tone {
 
     pub(crate) fn floats(&self) -> [f32; FLOATS] {
         let g = self.gains;
-        [g[0], g[1], g[2], self.blacks, self.shadows, self.highlights, self.whites, self.vibrance, self.fit]
+        [g[0], g[1], g[2], self.blacks, self.shadows, self.highlights, self.whites, self.vibrance, self.fit, self.most]
     }
 }
 
@@ -152,6 +169,7 @@ fn tone(v: vec3<f32>, at: u32) -> vec3<f32> {{
     x = x * exp(tb[at + 4u] * (one - tone_ease(x / {SHADOWS_END:?})));
     x = x * exp(tb[at + 5u] * tone_ease((x - vec3<f32>({h0:?})) / {h1:?}));
     x = x * exp(tb[at + 6u] * tone_ease((x - vec3<f32>({w0:?})) / {w1:?}));
+    x = min(x, gains * tb[at + 9u]);
     let vibrance = tb[at + 7u];
     let p = max(x, vec3<f32>(0.0));
     let high = max(max(p.r, p.g), p.b);

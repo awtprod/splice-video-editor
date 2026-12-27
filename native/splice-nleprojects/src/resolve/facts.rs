@@ -275,12 +275,21 @@ impl Cursor<'_> {
         (self.i - start >= 3).then_some(())
     }
 
+    /// Past the mark that must be here.
+    fn after(&mut self, mark: u8) -> Option<&mut Self> {
+        (self.peek()? == mark).then(|| {
+            self.i += 1;
+            self
+        })
+    }
+
     fn number(&mut self) -> Option<i64> {
         let start = self.i;
         while self.peek().is_some_and(|c| c.is_ascii_digit()) {
             self.i += 1;
         }
-        std::str::from_utf8(&self.s[start..self.i]).ok()?.parse().ok()
+        // (No hour, day or month is larger: what is worked out from it cannot overflow.)
+        std::str::from_utf8(&self.s[start..self.i]).ok()?.parse().ok().filter(|n| *n < 100_000)
     }
 
     /// `[+-]hh[:mm[:ss]]` in seconds.
@@ -314,10 +323,12 @@ fn rule_day(c: &mut Cursor, year: i64) -> Option<i64> {
         b'M' => {
             c.i += 1;
             let m = c.number()?;
-            c.i += 1;
-            let w = c.number()?;
-            c.i += 1;
-            let wd = c.number()?;
+            let w = c.after(b'.')?.number()?;
+            let wd = c.after(b'.')?.number()?;
+            // A rule that names no real month, week or weekday is no rule at all.
+            if !(1..=12).contains(&m) || !(1..=5).contains(&w) || !(0..=6).contains(&wd) {
+                return None;
+            }
             let first = super::rows::days_from_civil(year, m, 1);
             let first_wd = (first + 4).rem_euclid(7);
             let mut day = 1 + (wd - first_wd).rem_euclid(7) + 7 * (w - 1);
@@ -476,6 +487,32 @@ pub fn measure(local: &Path, resolve_path: &str) -> MResult<Facts> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_time_zone_rule_with_no_such_month_week_or_day_is_not_a_rule() {
+        let t = 1_780_000_000;
+        assert!(posix_offset("EST5EDT,M3.2.0,M11.1.0", t).is_some());
+        for rule in [
+            "EST5EDT,M0.1.0,M11.1.0",
+            "EST5EDT,M13.1.0,M11.1.0",
+            "EST5EDT,M3.2.0,M0.1.0",
+            "EST5EDT,M3.0.0,M11.1.0",
+            "EST5EDT,M3.6.0,M11.1.0",
+            "EST5EDT,M3.2.7,M11.1.0",
+            "EST5EDT,M99999999999.1.0,M11.1.0",
+            "EST5EDT,M",
+            "EST5EDT,M3",
+            "EST5EDT,M3.",
+            "EST5EDT,M3.2",
+            "EST5EDT,M3.2.",
+            "EST5EDT,M3x2y0,M11x1y0",
+            "EST5EDT,M3.2.0,M11",
+            "EST5EDT,M3.2.0,J",
+            "EST5EDT,M3.2.0/,M11.1.0/",
+        ] {
+            assert_eq!(posix_offset(rule, t), None, "{rule}");
+        }
+    }
 
     #[test]
     fn the_longest_rule_wins_whatever_the_order() {

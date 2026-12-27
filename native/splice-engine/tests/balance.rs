@@ -371,3 +371,29 @@ fn what_cannot_be_judged_is_refused_in_words() {
     control.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(auto(&mut r.engine, &r.gpu, &p, "2", &control), Err(Refusal::Cancelled));
 }
+
+/// Behind a LUT with steps the search sees no slope: what matched before is not made worse.
+#[test]
+fn a_match_never_leaves_a_clip_worse_than_it_was() {
+    let Some(mut r) = Rig::new() else { return };
+    let dir = tm::scratch("balance-steps");
+    let halves: Vec<[f64; 3]> = (0..SCENE.len()).map(|i| [if i < SCENE.len() / 2 { 0.4 } else { 0.8 }; 3]).collect();
+    let shot = file(&dir, "halves.mkv", &halves);
+    let steps: Vec<f64> = (0..17)
+        .flat_map(|i| {
+            [if i < 5 {
+                0.125
+            } else if i < 9 {
+                0.375
+            } else {
+                0.75
+            }; 3]
+        })
+        .collect();
+    let color = json!({"color": {"exposure": -1, "shadows": 3.3,
+        "lut": {"size": 2, "data": vec![0.0; 24], "curve": {"size": 17, "data": steps}}}});
+    let p = project(&[(&shot, color.clone()), (&shot, color)]);
+    let found = r.near(&p, "1", "0").unwrap();
+    assert!(put(&p, "1", &found) == p, "{found:?}");
+    assert!(found.left < 1e-6, "{found:?}");
+}

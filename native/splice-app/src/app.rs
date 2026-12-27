@@ -751,25 +751,13 @@ impl SpliceApp {
         ));
     }
 
-    /// Writes the preferences.
+    /// Writes the preferences (without a window they stay as the user has them).
     pub fn save_prefs(&mut self) {
-        // (Another window may have saved a look since this one read them.)
-        self.take_kept_looks();
         if self.agent.outside.alone.is_none()
-            && let Err(e) = self.write_prefs()
+            && let Err(e) = self.prefs.save(&self.config_dir)
         {
             log::warn!("preferences: {e}");
         }
-    }
-
-    /// Writes the preferences with the looks as they are here. Without a window the others are left
-    /// as the user has them by now.
-    pub(crate) fn write_prefs(&self) -> std::io::Result<()> {
-        if self.agent.outside.alone.is_none() {
-            return self.prefs.save(&self.config_dir);
-        }
-        let looks = self.prefs.grade_looks.clone();
-        Prefs { grade_looks: looks, ..Prefs::load(&self.config_dir) }.save(&self.config_dir)
     }
 
     /// Writes the layout and keymap if they changed.

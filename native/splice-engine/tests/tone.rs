@@ -256,12 +256,13 @@ fn what_is_darker_and_lifted_is_not_cut_below_white() {
         for (i, name) in TONES.iter().enumerate() {
             color[*name] = json!(if bits >> i & 1 == 1 { 100 } else { -100 });
         }
-        let of = evaluate(&color);
-        // To the brightest code of the file.
+        let (of, plain) = (evaluate(&color), evaluate(base));
+        // To the brightest code of the file; where it is cut without them, it may be with them.
         let v: Vec<[f32; 3]> = (0..=273).map(|i| of(i as f32 / 250.0)).collect();
         for (i, w) in v.windows(2).enumerate() {
+            let [low, high] = [i, i + 1].map(|i| plain(i as f32 / 250.0));
             for c in 0..3 {
-                let cut = w[1][c] < 0.002 || w[1][c] > 0.998;
+                let cut = w[1][c] < 0.002 || w[1][c] > 0.998 || high[c] <= low[c];
                 assert!(
                     cut || w[1][c] > w[0][c],
                     "{color}: channel {c} stays at {} from {}",
@@ -282,6 +283,111 @@ fn what_is_darker_and_lifted_is_not_cut_below_white() {
             assert!(far < 0.006, "{base}: {far} at {x}");
         }
     }
+}
+
+/// Vibrance leaves a grey alone, also where brightness and contrast cut it off under a lowered
+/// exposure; and there too the first tick of a tone control changes next to nothing.
+#[test]
+fn the_first_tick_brings_back_nothing_that_was_cut() {
+    let at = |color: Value, x: f32| {
+        let clip = single(Path::new("none.mkv"), json!({"color": color})).clips[0].clone();
+        let plan = splice_engine::colour::plan(&clip, &[], 0.0).expect("graded");
+        ChainCache::default().chain(&clip, &plan, SourceLight::Sdr).unwrap().evaluate([x; 3], 0.0)[1]
+    };
+    for base in
+        [json!({"exposure": -1, "brightness": 200}), json!({"exposure": -2, "contrast": 180}), json!({"exposure": -1})]
+    {
+        for x in [0.3, 0.8, 0.95, 1.08] {
+            let was = at(base.clone(), x);
+            for v in [1, 100, -100] {
+                let now = at(with(base.clone(), json!({"vibrance": v})), x);
+                assert!((was - now).abs() < 1e-3, "{base} at {x}, vibrance {v}: {was} {now}");
+            }
+            for name in TONES {
+                let now = at(with(base.clone(), json!({name: 0.1})), x);
+                assert!((was - now).abs() < 4e-3, "{base} at {x}, {name}: {was} {now}");
+                // Nor does the whole of it: down is darker, or as it was.
+                for v in [-10, -50, -100] {
+                    let now = at(with(base.clone(), json!({name: v})), x);
+                    assert!(now < was + 1e-3, "{base} at {x}, {name} {v}: {was} {now}");
+                }
+            }
+        }
+    }
+}
+
+/// What vibrance strengthens in a picture made darker is under white: nothing of it is cut.
+#[test]
+fn vibrance_under_white_cuts_no_colour() {
+    let at = |color: &Value, v: [f32; 3]| {
+        let clip = single(Path::new("none.mkv"), json!({"color": color})).clips[0].clone();
+        let plan = splice_engine::colour::plan(&clip, &[], 0.0).expect("graded");
+        let chain = ChainCache::default().chain(&clip, &plan, SourceLight::Sdr).unwrap();
+        (0..=250).map(|i| chain.evaluate(v.map(|c| c * i as f32 / 250.0), 0.0)).collect::<Vec<_>>()
+    };
+    let bases = [
+        json!({"exposure": -2}),
+        json!({"temperature": 100}),
+        json!({"exposure": -2, "contrast": 150}),
+        json!({"exposure": -1, "brightness": 140, "shadows": 60}),
+    ];
+    for (base, ramp) in
+        bases.iter().flat_map(|b| [[1.0, 0.5, 0.5], [0.3, 0.3, 1.0], [0.6, 1.0, 0.7], [1.0, 0.8, 0.3]].map(|r| (b, r)))
+    {
+        let (plain, vivid) = (at(base, ramp), at(&with(base.clone(), json!({"vibrance": 100})), ramp));
+        let strong = (0..3).max_by(|a, b| ramp[*a].total_cmp(&ramp[*b])).unwrap();
+        let of = |v: &[[f32; 3]], i: usize| (v[i][strong], v[i + 1][strong]);
+        for i in 0..250 {
+            let ((a, b), (c, d)) = (of(&plain, i), of(&vivid, i));
+            assert!(b <= a || d > c || d > 0.998 || d < 0.002, "{base} {ramp:?}: stays at {d} from {i}");
+        }
+    }
+}
+
+/// A curve all but level beside a steep one: a slope over it is more than a number holds.
+#[test]
+fn a_curve_as_good_as_level_is_drawn() {
+    let bits = [
+        json!({"grade": {"brightnessSat": [[0, 0], [0.5, 1e-310], [1, 2]]}}),
+        json!({"grade": {"curves": {"master": [[0, 0], [0.5, 1e-310], [1, 1]]}}}),
+        json!({"grade": {"curves": {"red": [[0, 0], [0.5, 1e-200], [1, 1]]}}}),
+    ];
+    for color in bits {
+        let clip = single(Path::new("none.mkv"), json!({"color": color})).clips[0].clone();
+        let plan = splice_engine::colour::plan(&clip, &[], 0.0).expect("graded");
+        let chain = ChainCache::default().chain(&clip, &plan, SourceLight::Sdr).unwrap();
+        for x in [0.1, 0.4, 0.6, 0.9] {
+            let v = chain.evaluate([x, x / 2.0, x / 2.0], 0.0);
+            assert!(v.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)), "{color} at {x}: {v:?}");
+        }
+    }
+}
+
+/// A stopwatch on a control that stays at 0 changes no pixel of a fade between other keyframes.
+#[test]
+fn neutral_keyframes_do_not_touch_the_others() {
+    let fade = json!({"exposure": [{"time": 0, "value": -1}, {"time": 2, "value": 1}]});
+    let at = |keys: &Value, color: Value, t: f64, x: f32| {
+        let clip = single(Path::new("none.mkv"), json!({"color": color, "keyframes": keys})).clips[0].clone();
+        let plan = splice_engine::colour::plan(&clip, &[], t).expect("graded");
+        let mix = plan.b.as_ref().map_or(0.0, |b| b.1 as f32);
+        ChainCache::default().chain(&clip, &plan, SourceLight::Sdr).unwrap().evaluate([x; 3], mix)
+    };
+    for name in ["vibrance", "shadows"] {
+        let keyed = with(fade.clone(), json!({name: [{"time": 1, "value": 0}]}));
+        for t in [0.0, 0.5, 1.0, 1.4, 2.0] {
+            assert_eq!(at(&keyed, json!({}), t, 0.4), at(&fade, json!({}), t, 0.4), "{name} at {t}");
+        }
+        // They still stand over the control's own value.
+        let over = at(&keyed, json!({name: 80}), 0.5, 0.4);
+        assert_eq!(over, at(&fade, json!({}), 0.5, 0.4), "{name}");
+        // And with one that is not neutral all count.
+        let moving = with(fade.clone(), json!({name: [{"time": 1, "value": 0}, {"time": 2, "value": 60}]}));
+        assert_ne!(at(&moving, json!({}), 1.0, 0.4), at(&fade, json!({}), 1.0, 0.4), "{name}");
+    }
+    // Alone they are no colour work at all.
+    let clip = single(Path::new("none.mkv"), json!({"keyframes": {"vibrance": [{"time": 1, "value": 0}]}}));
+    assert!(splice_engine::colour::plan(&clip.clips[0], &[], 0.5).is_none());
 }
 
 /// Each control moves its own part of the ramp in its own direction, and what is over white in the

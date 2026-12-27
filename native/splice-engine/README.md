@@ -233,7 +233,8 @@ monitor and the export (`splice-render` `colour`).
   before anything is cut, so what the file holds over white comes back: for a camera's log, PQ or HLG
   in light, after exposure and white balance and before the roll-off, also in an HDR master; for the
   others right after the input LUT, on the signal times the gains of the exposure and white balance,
-  which are divided out again because those come later, in a table that cuts. Blacks, shadows,
+  which are divided out again because those come later, in a table that cuts. What brightness, contrast and
+  the file's end cut off without a tone stays cut; what the tone itself lifts is not. Blacks, shadows,
   highlights and whites are four curves one after the other, the same for each channel. Each rises
   everywhere at every setting (nothing brighter comes out darker) and has no corner in its slope (no
   edge in a ramp); each looks at one pixel only (no halo), and goes on past 0 and 1. Vibrance scales a
@@ -254,7 +255,8 @@ monitor and the export (`splice-render` `colour`).
   pixels that are nearly grey at several brightnesses: the group of colours that is big and that an
   ordinary light (amber to blue, a way to green) would make of grey, so neither a sky that a lamp's
   light turns grey nor a face is taken for it; without such pixels the colours are left alone.
-  `balance::near`: the brightnesses in seven parts and the cast of another clip as it is shown. Always
+  `balance::near`: the brightnesses in seven parts and the cast of another clip as it is shown; where
+  that comes no nearer, the clip keeps its own values. Always
   from the same start, so the answer does not depend on what the controls stood at. Black pictures and
   bars do not count. Refused in words: black, even or offline pictures, titles, adjustment clips,
   keyframes of a control that would be set, a bypassed grade.

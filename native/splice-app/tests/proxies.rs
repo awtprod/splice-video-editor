@@ -334,6 +334,14 @@ fn a_missing_original_plays_from_its_proxy_and_stops_an_export() {
     let json = splice_app::interchange::reference_json(h.state().doc.project(), None);
     assert_eq!(json["media"][0]["path"].as_str(), original.to_str(), "the original's own place");
 
+    // Nor is a grade found by its proxy's colours.
+    let clip = h.state().doc.project().clips[0].id.clone();
+    let depth = h.state().doc.editor.undo_depth();
+    h.state_mut().run(Command::AutoColour(clip)).unwrap();
+    step_until(&mut h, "the search", |a| !a.colour.balance.busy());
+    let said = h.state().status.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+    assert!(said.contains("cannot be measured") && h.state().doc.editor.undo_depth() == depth, "{said}");
+
     // A search for lost originals finds it, though its proxy plays.
     let found = dir.join("found");
     std::fs::create_dir(&found).unwrap();

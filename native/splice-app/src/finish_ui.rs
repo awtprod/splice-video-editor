@@ -176,24 +176,55 @@ fn covered(p: &ValidProject) -> HashSet<ClipId> {
     out
 }
 
+/// Whether an adjustment clip over `c` hides what it finds by its colour: it reads the picture with
+/// `c`'s grade.
+pub(crate) fn hidden_by_colour(p: &ValidProject, c: &Clip) -> bool {
+    p.clips.iter().any(|a| {
+        a.track.index() > c.track.index()
+            && a.start < c.start + c.duration
+            && c.start < a.start + a.duration
+            && a.is_enabled()
+            && p.media_of(a).is_some_and(|m| m.adjustment == Some(true))
+            && secondary::list(a).iter().any(|s| s.qualifier.is_some() && covers_some(a, s))
+    })
+}
+
+fn keys_of(c: &Clip, s: &Secondary, field: &str) -> Option<Vec<splice_model::schema::Keyframe>> {
+    let list = c.keyframes.as_ref().and_then(|k| k.get(&secondary::key(s.id, field)));
+    list.filter(|k| !k.is_empty()).cloned()
+}
+
+/// Whether a correction of `c` hides its selection at some time.
+fn covers_some(c: &Clip, s: &Secondary) -> bool {
+    let some = |f: &str| match keys_of(c, s, f) {
+        Some(k) => k.iter().any(|k| k.value > 0.0),
+        None => s.value(f).is_some_and(|v| v > 0.0),
+    };
+    s.is_on() && (some("blur") || some("mosaic"))
+}
+
+/// A clip's grade as its own colour ranges read the picture (bypassed or not: that changes nothing of
+/// what they hide).
+fn graded(c: &Clip) -> grade::GradeCopy {
+    let mut g = grade::copy_grade(c);
+    if let Some(c) = g.color.as_mut() {
+        c.grade.iter_mut().for_each(|g| g.bypass = None);
+        c.grade = c.grade.take().filter(|g| *g != Default::default());
+    }
+    grade::GradeCopy { color: grade::tidy(g.color), keys: g.keys }
+}
+
+/// A clip's grade as an adjustment clip over it reads the picture: none while it is bypassed.
+fn shown(c: &Clip) -> Option<grade::GradeCopy> {
+    let bypassed = c.color.as_ref().and_then(|c| c.grade.as_ref()).is_some_and(|g| g.bypass == Some(true));
+    (!bypassed).then(|| graded(c))
+}
+
 /// Whether everything `before` hides is certainly hidden in `after` too: each of its corrections
 /// that hide has one there of the same selection that hides as much. (What only looks different is
 /// taken for a difference.)
 fn still_hides(before: &Clip, after: &Clip) -> bool {
-    let keys = |c: &Clip, s: &Secondary, field: &str| {
-        let list = c.keyframes.as_ref().and_then(|k| k.get(&secondary::key(s.id, field)));
-        list.filter(|k| !k.is_empty()).cloned()
-    };
-    // A colour range selects on the graded picture: then it is the whole grade that must be the same
-    // (bypassed or not: that changes nothing of what is hidden).
-    let graded = |c: &Clip| {
-        let mut g = grade::copy_grade(c);
-        if let Some(c) = g.color.as_mut() {
-            c.grade.iter_mut().for_each(|g| g.bypass = None);
-            c.grade = c.grade.take().filter(|g| *g != Default::default());
-        }
-        (grade::tidy(g.color), g.keys)
-    };
+    let keys = keys_of;
     let covers = |a: &Secondary, b: &Secondary| {
         let mut placed = secondary::FIELDS.iter().map(|f| f.0).filter(|f| f.starts_with("window."));
         let window = |s: &Secondary| s.window.clone().filter(|w| w.enabled != Some(false));
@@ -209,16 +240,10 @@ fn still_hides(before: &Clip, after: &Clip) -> bool {
             && placed.all(|f| keys(before, a, f) == keys(after, b, f))
             && as_much("blur")
             && as_much("mosaic")
+            // (A colour range selects on the graded picture: then the whole grade must be the same.)
             && (a.qualifier.is_none() || graded(before) == graded(after))
     };
-    let hiding = |s: &&Secondary| {
-        let some = |f: &str| match keys(before, s, f) {
-            Some(k) => k.iter().any(|k| k.value > 0.0),
-            None => s.value(f).is_some_and(|v| v > 0.0),
-        };
-        s.is_on() && (some("blur") || some("mosaic"))
-    };
-    let mut hidden = secondary::list(before).iter().filter(hiding);
+    let mut hidden = secondary::list(before).iter().filter(|s| covers_some(before, s));
     hidden.all(|a| secondary::list(after).iter().any(|b| covers(a, b))) && still_under_squares(before, after)
 }
 
@@ -427,16 +452,22 @@ impl SpliceApp {
     }
 
     /// Says so when clips that hid a part of their picture in `before` show it, or may show it,
-    /// after an edit that was about something else (a pasted or a reset grade, a look).
+    /// after an edit that was about something else (a pasted or a reset grade, a look, a balance). Also
+    /// when an adjustment clip above hid it by a colour that this edit has changed.
     pub(crate) fn note_uncovered(&mut self, before: &ValidProject) -> bool {
         let now = self.doc.project();
-        let shown = |c: &&Clip| now.clip(&c.id).is_some_and(|after| !still_hides(c, after));
+        let shown = |c: &&Clip| {
+            now.clip(&c.id).is_some_and(|after| {
+                !still_hides(c, after) || (hidden_by_colour(before, c) && self::shown(c) != self::shown(after))
+            })
+        };
         let clips: Vec<&Clip> = before.clips.iter().map(|c| &**c).filter(shown).collect();
         if clips.is_empty() {
             return false;
         }
         let which = if clips.len() == 1 { "a clip".into() } else { format!("{} clips", clips.len()) };
-        let gone = |c: &&Clip| now.clip(&c.id).is_some_and(|c| !splice_engine::secondary::hides(c));
+        let hides = splice_engine::secondary::hides;
+        let gone = |c: &&Clip| hides(c) && now.clip(&c.id).is_some_and(|c| !hides(c));
         self.notify_error(if clips.iter().any(gone) {
             format!("What {which} hid is visible now. Undo to have it back.")
         } else {

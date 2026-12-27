@@ -118,8 +118,8 @@ impl SpliceApp {
         let like = if let For::Match(to) = &what { project.clip(to).cloned() } else { None };
         let base: crate::engine::SharedBase =
             Arc::new(std::sync::RwLock::new(self.doc.base_dir().map(std::path::Path::to_path_buf)));
-        // (Originals, and the proxies of those that are offline.)
-        let resolver = self.proxies.view().resolver(base, || false);
+        // (Never a proxy, not even of a missing original: its colours are not the ones that are exported.)
+        let resolver = crate::engine::resolver(base);
         let control = Arc::new(Control::default());
         let (tx, found) = channel();
         let (stop, id, of) = (control.clone(), id.clone(), what.clone());
@@ -146,7 +146,12 @@ impl SpliceApp {
         // (What the assistant asked for, it takes: it is part of its undo step.)
         if !self.agent.measuring(crate::agent::tools::Measure::Colour) {
             match self.take_balance() {
-                Some(Ok(said)) => self.notify(said),
+                // (Else a warning stands there.)
+                Some(Ok((said, good))) => {
+                    if good {
+                        self.notify(said);
+                    }
+                }
                 Some(Err(why)) => self.notify_failure(why),
                 None => {}
             }
@@ -157,8 +162,14 @@ impl SpliceApp {
         }
     }
 
-    /// What a search came to, once it is done: put on the clip, and said; or why not.
-    pub(crate) fn take_balance(&mut self) -> Option<Result<String, String>> {
+    /// What a search came to, once it is done: put on the clip, and said, and whether nothing was
+    /// uncovered by it (that is in the status bar then); or why not.
+    pub(crate) fn take_balance(&mut self) -> Option<Result<(String, bool), String>> {
+        // A grade that is being dragged would be put over what is found, and a dialog may be about to
+        // leave a project that had nothing to save.
+        if self.colour.preview.is_some() || self.secondaries.preview.is_some() || self.dialog.is_some() {
+            return None;
+        }
         let found = match self.colour.balance.job.as_ref()?.found.try_recv() {
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Disconnected) => Err(Refusal::Cannot("Measuring stopped (see the log).".into())),
@@ -172,7 +183,7 @@ impl SpliceApp {
         }
     }
 
-    fn balanced(&mut self, job: &Job, found: &Found) -> Result<String, String> {
+    fn balanced(&mut self, job: &Job, found: &Found) -> Result<(String, bool), String> {
         let id = &job.clip.id;
         if !same(&job.clip, &job.project, self.doc.project()) {
             return Err("The clip was changed while it was measured. Ask again.".into());
@@ -196,7 +207,7 @@ impl SpliceApp {
             .filter(|(n, v)| *v != crate::grade::prop_named(n).map_or(0.0, |p| p.neutral))
             .map(|(n, v)| signed(n, *v))
             .collect();
-        let values = if set.is_empty() { "nothing to change".into() } else { set.join(", ") };
+        let values = if set.is_empty() { "its Basic controls are back at their middle".into() } else { set.join(", ") };
         let mut said = match &job.what {
             _ if !changed => format!("{name} is as near as it gets: nothing to change."),
             For::Auto => format!("Balanced {name}: {values}."),
@@ -208,7 +219,12 @@ impl SpliceApp {
         if matches!(job.what, For::Match(_)) && found.left > 0.06 {
             said.push_str(" They still differ: check by eye.");
         }
-        Ok(said)
+        // (What came out of hiding is what has to be seen.)
+        let uncovered = self.note_uncovered(&before);
+        if let Some(warning) = self.status.as_ref().filter(|_| uncovered) {
+            said = format!("{said} {}", warning.text);
+        }
+        Ok((said, !uncovered))
     }
 
     /// A clip selected while another is chosen is the one to match to; the selection goes back.

@@ -409,7 +409,7 @@ pub fn offered(c: &Command) -> Offer {
         Command::Turnover(_) | Command::ExportTimeline(_) => {
             No("a hand-over to another program has a dialog with its choices")
         }
-        Command::SetColour(..) | Command::SetGrade(..) => Tool("set_color"),
+        Command::SetColour(..) | Command::SetGrade(..) | Command::ResetGrade(_) => Tool("set_color"),
         Command::PickSecondary(..) | Command::PickKey { .. } | Command::PickNeutral(..) => PICKS,
         Command::SetFx(..) => Tool("set_effects"),
         Command::SwitchDenoise(..) => Tool("reduce_noise"),

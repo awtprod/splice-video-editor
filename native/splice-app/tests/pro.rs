@@ -1536,6 +1536,11 @@ fn kept_resolve_copies_are_the_users_alone_whatever_the_umask() {
     assert_eq!(copies.len(), 1, "{copies:?}");
     assert_eq!(mode(&kept), 0o700, "the kept-copies folder");
     assert_eq!(mode(&copies[0]), 0o600, "the copy");
+    // A damaged copy is made again when the project is opened again.
+    std::fs::write(&copies[0], b"not the project").unwrap();
+    splice_app::interchange::open(&db, 0, Some(&kept)).unwrap();
+    assert_eq!(std::fs::read(&copies[0]).unwrap(), std::fs::read(&db).unwrap());
+    assert_eq!(std::fs::read_dir(&kept).unwrap().count(), 1, "nothing else is left there");
     // Copies an earlier version left readable by others are made the user's alone at startup.
     std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::set_permissions(&copies[0], std::fs::Permissions::from_mode(0o644)).unwrap();

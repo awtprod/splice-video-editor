@@ -712,7 +712,9 @@ impl SpliceApp {
             Later::Measuring(what, before) => {
                 self.doc.editor.join(true);
                 let (found, busy) = match what {
-                    Measure::Colour => (self.take_balance(), self.colour.balance.busy()),
+                    Measure::Colour => {
+                        (self.take_balance().map(|r| r.map(|(said, _)| said)), self.colour.balance.busy())
+                    }
                     Measure::Sound => {
                         (self.take_sound().map(|r| r.map(|(said, _)| said)), self.sound_jobs.progress().is_some())
                     }

@@ -552,5 +552,6 @@ fn a_project_is_edited_and_saved_without_a_window() {
 
     let after = splice_app::prefs::Prefs::load(&config);
     assert_eq!(after.ripple, changed.ripple);
-    assert_eq!(after.grade_looks.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Warm"]);
+    let looks = splice_app::grade_looks::list(&config.join("looks"));
+    assert_eq!(looks.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Warm"]);
 }
