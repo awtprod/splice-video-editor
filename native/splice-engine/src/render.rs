@@ -1742,7 +1742,8 @@ impl Engine {
     ) -> Result<Option<Picture>> {
         use crate::title;
         let mut title = title.clone();
-        if self.matte_view.as_ref() == Some(&layer.clip) && !title.framed {
+        // (Only the monitor looks at a matte; an export draws the text as it is.)
+        if self.drawing == Strictness::Monitor && self.matte_view.as_ref() == Some(&layer.clip) && !title.framed {
             // The matte is of the frame, black where there is no text.
             Arc::make_mut(&mut title).framed = true;
         }
@@ -1804,7 +1805,7 @@ impl Engine {
     ) -> Result<Option<Picture>> {
         use crate::roll::Roll;
         let mut roll = roll.clone();
-        if self.matte_view.as_ref() == Some(&layer.clip) {
+        if self.drawing == Strictness::Monitor && self.matte_view.as_ref() == Some(&layer.clip) {
             Arc::make_mut(&mut roll).title.framed = true;
         }
         let (w, h) = (plan.width, plan.height);
