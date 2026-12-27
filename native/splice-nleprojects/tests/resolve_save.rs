@@ -1238,3 +1238,21 @@ fn a_new_file_that_maps_to_a_pool_path_is_refused() {
     assert!(e.message.contains("the path of the media"), "{e:?}");
     assert_eq!(fx.tree(), before);
 }
+
+/// A wipe (or any picture transition style that is not written) is named in the report.
+#[test]
+fn a_wipe_is_named_in_the_report() {
+    let Some(fx) = fixture("wipe", false) else { return };
+    let mut project = fx.project();
+    let fps = project["fps"].as_f64().unwrap();
+    let second = fx.pictures()[1].clone();
+    let clip =
+        project["clips"].as_array_mut().unwrap().iter_mut().find(|c| c["resolveItemId"] == json!(second)).unwrap();
+    clip["transition"] = json!("wipe");
+    clip["transitionDuration"] = json!(6.0 / fps);
+    clip["transitionBefore"] = json!(3.0 / fps);
+    let report = fx.save(&fx.payload(&project, "Wipe", true), Hooks::default()).unwrap();
+    let l = line(&report, "Picture transitions other than").expect("the wipe is named");
+    assert_eq!(l["status"], json!("not written"));
+    assert!(l["examples"][0].as_str().unwrap().contains("(wipe)"), "{l}");
+}

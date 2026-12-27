@@ -2930,6 +2930,26 @@ impl<'w, 's> Writer<'w, 's> {
         for (n, p) in placed.iter().enumerate() {
             let style = json::s(p.clip.get("transition"));
             let dur = json::number_or_bool(p.clip.get("transitionDuration")).unwrap_or(0.0);
+            if let Some(other) =
+                style.filter(|s| !matches!(*s, "dissolve" | "fade" | "none") && !dur.is_nan() && dur > 0.0)
+            {
+                // A style Resolve is not written (a wipe, a dip...) is said, not dropped.
+                let what = if p.kind == "video" {
+                    "Picture transitions other than a dissolve or a fade (Resolve gets a cut)"
+                } else {
+                    "Sound transitions other than a crossfade (Resolve gets a cut)"
+                };
+                self.report.at(
+                    NOT_WRITTEN,
+                    what,
+                    format!(
+                        "{name} · {} at {:.2} s ({other})",
+                        if truthy(p.clip.get("title")) { json::show(&p.clip["title"]) } else { "Clip".into() },
+                        json::number_or_bool(p.clip.get("start")).unwrap_or(0.0)
+                    ),
+                );
+                continue;
+            }
             if !matches!(style, Some("dissolve") | Some("fade")) || dur.is_nan() || dur <= 0.0 {
                 continue;
             }
