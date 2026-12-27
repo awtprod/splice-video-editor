@@ -70,7 +70,8 @@ MinVersion=10.0.17763
 OutputDir={#OutDir}
 OutputBaseFilename=Splice-{#AppVersion}-windows-x64-setup
 SetupIconFile={#Stage}\splice.ico
-UninstallDisplayIcon={app}\splice-app.exe
+; (splice-app.exe has no icon of its own; splice.ico is installed by [Files].)
+UninstallDisplayIcon={app}\splice.ico
 UninstallDisplayName={#AppName}
 Compression=lzma2/max
 SolidCompression=yes

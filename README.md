@@ -61,7 +61,7 @@ The `splice` command does the same work without a window (`splice export`, `rend
 - **Colour and effects:** tracking follows one flat thing's place, size and rotation, not its perspective or its outline, and titles and pictures cannot follow it yet; noise reduction leaves out the frames before and after while playing. In 0.2.0-alpha.1 primaries only: no input colour for log footage, no secondaries, qualifiers or tracking, no blur or sharpening. HDR is previewed tone-mapped on an SDR display.
 - **Delivery:** no AV1, image sequences, DCP, IMF, Dolby Vision or embedded broadcast captions. Exports waiting in the render queue are dropped, after a warning, when you quit.
 - **Also missing:** plug-ins, control surfaces, output to a reference monitor, shared projects, macOS.
-- **Not proven:** a real Windows desktop with a real graphics card and speakers (automated tests run there, on a software one); Splice's AAF files in Pro Tools, Fairlight or Nuendo; a Premiere project saved back by the native editor, in Premiere; vendor camera RAW with real files.
+- **Not proven:** more than one real Windows desktop (one has been tried with a real graphics card, where nobody could judge the sound; the automated tests run on a software one); Splice's AAF files in Pro Tools, Fairlight or Nuendo; a Premiere project saved back by the native editor, in Premiere; vendor camera RAW with real files.
 
 Known problems and what to do about them: [docs/known-issues.md](docs/known-issues.md).
 

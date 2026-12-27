@@ -224,7 +224,7 @@ What the numbers say:
 - **Long-GOP seeks cost a GOP**. A 120-frame GOP means up to 2 s of decode at UHD, which is why editors cache. Intra-only codecs seek in 33–490 ms.
 - **Memory** is mostly FFmpeg's frame-thread pool: 21 threads, each holding a frame, and two decoders are open during the benchmark (measured before the default was capped at 8 threads per decoder).
 
-What ran where: decode, tests and benchmarks on real hardware (the CPU and the UHD 630, through VAAPI and ANV). Colour and alpha tests ran on lavapipe locally and in CI, and on WARP on Windows CI. The windowed runs used lavapipe under Xvfb, because Xvfb has no DRI3 and Mesa cannot present a hardware Vulkan device to it. **Not verified:** a real Windows GPU, D3D11VA/D3D12VA decoding (CI has no GPU, so only the fallback is tested), NVDEC, HDR display output, Wayland, a physical display and an audio device.
+What ran where: decode, tests and benchmarks on real hardware (the CPU and the UHD 630, through VAAPI and ANV). Colour and alpha tests ran on lavapipe locally and in CI, and on WARP on Windows CI. The windowed runs used lavapipe under Xvfb, because Xvfb has no DRI3 and Mesa cannot present a hardware Vulkan device to it. **Not verified:** Windows on more than one real desktop (one has been tried with a real graphics card, where nobody could judge the sound), D3D11VA/D3D12VA decoding (CI has no GPU, so only the fallback is tested), NVDEC, HDR display output, Wayland, a physical display and an audio device.
 
 ### Render engine (Phase 2)
 

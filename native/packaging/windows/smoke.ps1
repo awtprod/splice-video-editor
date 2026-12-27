@@ -130,6 +130,9 @@ $target = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk).TargetPath
 if ($target -ne (Join-Path $app 'splice-app.exe')) { Fail "the shortcut points at $target" }
 $entry = Get-ItemProperty (Uninstall-Key 'HKCU')
 if ($entry.DisplayVersion -ne $Version) { Fail "Add/Remove Programs says $($entry.DisplayVersion)" }
+# Apps & features shows this icon: it must be a file that was installed (the programs carry none).
+$shownIcon = ([string] $entry.DisplayIcon).Trim('"')
+if ($shownIcon -ne (Join-Path $app 'splice.ico') -or !(Test-Path $shownIcon)) { Fail "Add/Remove Programs shows the icon '$shownIcon', not the installed splice.ico" }
 Write-Host "installed $($entry.DisplayName) $($entry.DisplayVersion) in $app (per user)"
 # What the next installer's folder check reads to recognise this installation.
 Write-Host "uninstall key: $(Uninstall-Key 'HKCU')"
