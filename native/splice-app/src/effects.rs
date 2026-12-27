@@ -1,10 +1,11 @@
 //! The effect controls panel: a clip's crop, masks, chroma key, blend mode and stabilisation, as
 //! the reference lays them out (`effects-ui.js`), and their handles on the program monitor.
 //!
-//! - **Panel** (top to bottom, the reference's order): bypass and reset; crop; masks; chroma key;
-//!   blend mode; blur, sharpening and grain ([`crate::finish_ui`]); stabilisation. Adjustment
-//!   clips have crop and masks (in frame coordinates: a window on what they do), blur, sharpening
-//!   and grain only. Every change is one edit (undo, save); a slider or a
+//! - **Panel** (top to bottom, the reference's order): bypass and reset; crop; masks; chroma key and
+//!   luma key; blend mode; blur, sharpening and grain; stabilisation; flip, lens correction, mosaic,
+//!   glow, vignette and drop shadow (those the reference has not: [`crate::finish_ui`]). Adjustment
+//!   clips have crop and masks (in frame coordinates: a window on what they do), blur, sharpening,
+//!   grain, mosaic, glow and vignette only. Every change is one edit (undo, save); a slider or a
 //!   handle being dragged shows on the monitor and becomes one edit when it is let go.
 //! - **Keyframes**: crop and mask values have the inspector's keyframe buttons (`mask.N.*`
 //!   names the N-th mask, as the reference numbers them). A dragged handle or slider of an
@@ -37,6 +38,7 @@ use splice_render::looks::Lens;
 
 use crate::app::SpliceApp;
 use crate::commands::Command;
+use crate::finish_ui;
 use crate::grade::{self, Prop};
 use crate::number::ByHand as _;
 pub use crate::stabilise::StabiliseState;
@@ -933,16 +935,18 @@ impl SpliceApp {
             if !adjustment {
                 if !title {
                     self.key_ui(ui, &clip, &fx);
+                    self.finish_ui(ui, &clip, &fx, finish_ui::KEY);
                 }
                 self.blend_ui(ui, &clip, &fx);
             }
             if !adjustment && !title {
                 self.denoise_ui(ui, &clip, &fx);
             }
-            self.finish_ui(ui, &clip, &fx);
+            self.finish_ui(ui, &clip, &fx, finish_ui::MIDDLE);
             if !adjustment && !title {
                 self.stabilise_ui(ui, &clip, &fx);
             }
+            self.finish_ui(ui, &clip, &fx, finish_ui::LAST);
         });
     }
 

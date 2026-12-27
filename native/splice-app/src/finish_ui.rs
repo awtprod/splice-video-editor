@@ -48,14 +48,9 @@ const ROWS: [Row; 22] = [
     ("shadow.blur", "Shadow blur", (0.0, 10.0), 0.05),
 ];
 
-/// Each group's title, the model's name of it, and what its numbers mean.
+/// Each group's title, the model's name of it, and what its numbers mean, in the panel's order: the
+/// first is beside the key on colour, and the stabiliser is between [`MIDDLE`] and the rest.
 const GROUPS: [(&str, &str, &str); 10] = [
-    ("Flip", "flip", "Masks, windows and the crop turn over with the picture: what they cover stays covered."),
-    (
-        "Lens correction",
-        "lens",
-        "Over 0 straightens lines that bulge outwards (a wide lens). Under 0 straightens lines that bend inwards.",
-    ),
     (
         "Luma key",
         "lumaKey",
@@ -68,6 +63,13 @@ const GROUPS: [(&str, &str, &str); 10] = [
         "sharpen",
         "Detail size: how fine the detail is that is sharpened. Threshold: differences up to this are left alone, so \
          that noise is not sharpened.",
+    ),
+    ("Grain", "grain", "Film grain, new on every frame and the same in every export."),
+    ("Flip", "flip", "Masks, windows and the crop turn over with the picture: what they cover stays covered."),
+    (
+        "Lens correction",
+        "lens",
+        "Over 0 straightens lines that bulge outwards (a wide lens). Under 0 straightens lines that bend inwards.",
     ),
     (
         "Mosaic",
@@ -86,13 +88,17 @@ const GROUPS: [(&str, &str, &str); 10] = [
         "Under 0 darkens the edges, over 0 lightens them. Size 100 is the corners. Roundness 100 is a circle, -100 \
          nearly a rectangle.",
     ),
-    ("Grain", "grain", "Film grain, new on every frame and the same in every export."),
     (
         "Drop shadow",
         "shadow",
         "Shows where the clip is transparent or smaller than the frame. 0\u{b0} is up and 90\u{b0} to the right.",
     ),
 ];
+
+/// Which of [`GROUPS`] are where in the panel.
+pub(crate) const KEY: std::ops::Range<usize> = 0..1;
+pub(crate) const MIDDLE: std::ops::Range<usize> = 1..4;
+pub(crate) const LAST: std::ops::Range<usize> = 4..10;
 
 /// What a title has no use for (its picture is its text), and an adjustment clip (it has none).
 const NOT_ON_TITLES: [&str; 4] = ["flip", "lens", "lumaKey", "vignette"];
@@ -235,14 +241,14 @@ fn used(c: &Clip, part: &str) -> bool {
 }
 
 impl SpliceApp {
-    /// The effect controls' groups from "Flip" to "Drop shadow" ([`GROUPS`]).
-    pub(crate) fn finish_ui(&mut self, ui: &mut Ui, clip: &Clip, fx: &ClipFx) {
+    /// Some of the effect controls' groups ([`GROUPS`]).
+    pub(crate) fn finish_ui(&mut self, ui: &mut Ui, clip: &Clip, fx: &ClipFx, which: std::ops::Range<usize>) {
         let none: &[&str] = match clip.kind {
             ClipKind::Title => &NOT_ON_TITLES,
             _ if self.is_adjustment(clip) => &NOT_ON_ADJUSTMENTS,
             _ => &[],
         };
-        for (title, part, about) in GROUPS.into_iter().filter(|g| !none.contains(&g.1)) {
+        for (title, part, about) in GROUPS[which].iter().copied().filter(|g| !none.contains(&g.1)) {
             let badge = used(clip, part).then(|| "on".to_string());
             Self::fx_group(ui, title, badge, false, |ui| {
                 for (field, _, range, step) in ROWS.iter().filter(|r| r.0.split('.').next() == Some(part)) {

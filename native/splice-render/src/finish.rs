@@ -1,10 +1,11 @@
 //! Finishing: what is done to a layer's picture after its colour and needs a pixel's neighbours
-//! (sharpen, the blur and the mosaic of a selection, blur), and grain.
+//! (sharpen, the blur and the mosaic of a selection, mosaic, blur, glow), vignette and grain.
 //!
 //! **Order.** The whole colour chain, then sharpen, then the selections that are hidden (in the
-//! order of the corrections, a correction's mosaic before its blur), then the layer's own blur,
-//! then grain. Sharpen stands before what hides, so that nothing after a hidden face can bring any
-//! of it back; the blur may only spread it further. Grain is last, over all of it.
+//! order of the corrections, a correction's mosaic before its blur), then the layer's own mosaic, its
+//! blur, its glow and its vignette, then grain. Sharpen stands before what hides, so that nothing
+//! after a hidden face can bring any of it back; the blur may only spread it further, and the glow is
+//! made from the picture that hides it. Grain is last, over all of it.
 //!
 //! **Light.** A blur and a mosaic mix *light* (linear, reference white at 1), as a lens out of
 //! focus does: a lamp stays bright and a red beside a green does not go dark between them. Sharpen

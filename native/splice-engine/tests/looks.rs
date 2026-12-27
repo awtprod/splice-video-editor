@@ -616,11 +616,8 @@ fn an_edge_leaves_no_seam_and_what_is_transparent_does_not_come_in() {
 fn a_mosaic_of_the_whole_clip_counts_as_hiding() {
     use splice_engine::secondary::{hides, hides_more};
     let of = |f: Value| single(Path::new("/none.mov"), f);
-    let (plain, small, large) = (
-        of(json!({})),
-        of(finish(json!({"mosaic": {"amount": 4}}))),
-        of(finish(json!({"mosaic": {"amount": 9}}))),
-    );
+    let (plain, small, large) =
+        (of(json!({})), of(finish(json!({"mosaic": {"amount": 4}}))), of(finish(json!({"mosaic": {"amount": 9}}))));
     let at = splice_model::Time::ZERO;
     assert!(!hides(&plain.clips[0]) && hides(&small.clips[0]));
     assert!(hides_more(&plain, &small, at) && hides_more(&small, &large, at));

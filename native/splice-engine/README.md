@@ -100,7 +100,10 @@ architecture document's evidence (`docs/native/architecture.md`, "Phase 2").
   hard edge moving left to right across the frame (`X < W·p`). *Dip to black* (`fade`): a gain on
   each clip's own picture, the outgoing clip over `transitionBefore`, the incoming over the
   rest; `pictureDip` retimes it. A disabled side dissolves or wipes against what is below.
-  `transitionClock` retimes dissolves and wipes. Premiere transitions the editor cannot
+  `transitionClock` retimes dissolves and wipes. `transitionStyle` beside them says which way a wipe
+  goes, how soft its edge is (% of the way), whether it is a *push* (both pictures move) or a *slide*
+  (the incoming one moves over the other), and a dip's colour (`sweep.rs`); at both ends the picture is one
+  clip's, to the bit. Premiere transitions the editor cannot
   reproduce (`native`) play as dissolves, with a notice.
 - **Titles** (`title.rs`, `text.rs`, `fonts.rs`, `glyphs.rs`): any typeface the computer has, by
   family, weight and italic; DM Sans and IBM Plex Mono are bundled. Size in percent of the frame
@@ -305,7 +308,7 @@ draw on the GPU in f32 (`splice-render` `fx`), the same for the monitor and the 
 nested sequences and multicam angles too. This is what the reference has: crop, masks,
 chroma key, blend modes, stabilisation and speed ramps (no blur, glow or other filters exist in
 the reference or come from Premiere: `premiere_effects.py` maps only Lumetri, motion, opacity,
-volume and text). Blur, sharpening and grain, which it has not, are the next section.
+volume and text). Blur, sharpening, grain, glow and the like, which it has not, are the next sections.
 
 - **What draws**: nothing of a clip whose effects are bypassed; a mask, the key or stabilisation
   only when switched on; stabilisation only with an analysis.
@@ -511,6 +514,38 @@ for comparing with each other only; `tests/finish_bench.rs`):
 | Grain | 53 | 7 |
 | All three | 554 | 85 |
 | A window hidden by a mosaic / a blur | 186 / 246 | 67 / 131 |
+
+### Flip, lens, luma key, glow, vignette and shadow
+
+Also in `finish`, keyframes and all (`finish.<part>.<field>`); a new one is a part of that list, not of
+`effects`, which the reference application checks field by field.
+
+- **Order**: lens correction (where the picture is read) → stabiliser, masks and windows on the picture as it was
+  taken → luma key and chroma key → colour → sharpening → hidden selections → the mosaic of the whole clip →
+  blur → glow → crop, masks, flip, transform → vignette → grain. The drop shadow is drawn under all of it.
+- **What is hidden stays hidden**: masks and windows turn over with a flip and bend with a lens correction, the glow
+  is made from the picture that hides it, and the shadow has the shape of the finished picture. `tests/looks.rs`
+  looks for writing under a window with each of them, at four sizes, in a nest and with the grade bypassed.
+- **Flip** (`flip.horizontal`, `flip.vertical`) mirrors the clip about its own middle, to the pixel. It is
+  where the clip is, as its position is: *Bypass effects* leaves it.
+- **Lens correction** (`lens.amount`, -100 to 100): over 0 a point at the distance `r` from the middle (half a diagonal
+  is 1) is read at `atan(r·t)/t`, under 0 at `tan(r·t)/tan(t)`. It never reads further out than `r`, so no edge
+  comes into view.
+- **Luma key** (`lumaKey.low`, `.high`, `.softness`, `.invert`): keeps the source's own signal between the two, before
+  its grade. The softness is inside the range. 0 and 100 keep everything.
+- **Glow** (`glow.amount`, `.size`, `.threshold`): linear light over the threshold (it comes in over a tenth of the
+  signal), blurred by `size` % of the height and added. A large one is made on a smaller picture, as a blur is.
+  What is transparent does not shine. It ends at the clip's own edge; a title's goes past its letters.
+- **Vignette** (`vignette.amount`, `.size`, `.softness`, `.roundness`): on the signal at 1/2.4. The corners are at
+  100 %, whatever the proportions. It is on the clip's whole picture, not on what a crop leaves.
+- **Drop shadow** (`shadow.opacity`, `.distance`, `.angle`, `.blur`, `.color`): parts of the *program's* height, so
+  it does not grow with the clip's scale. The angle is clockwise from up. Clip and shadow are one picture: at half
+  opacity what is below shows through both, and the shadow does not show through the clip.
+- **Adjustment clips** have the mosaic, the glow and the vignette. The others need a picture of the clip's own and
+  do nothing there. Titles have the mosaic, the glow and the shadow.
+- **Cost**, as in the table above but on a busier machine, UHD / 960×540, the least of 8 frames in ms: nothing 46 / 4, flip
+  81 / 6, lens correction 61 / 4, luma key 51 / 5, vignette 61 / 38, mosaic 136 / 45, glow of 3 % 217 / 43 and of 25 %
+  179 / 42, shadow 293 / 58.
 
 ## Not rendered yet
 
