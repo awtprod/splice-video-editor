@@ -826,3 +826,20 @@ fn a_projects_equal_luts_are_one_after_opening() {
     );
     assert_ne!(e.code, Code::Refused);
 }
+
+/// A bin named `A/B` where `A` does not exist makes `A` too, in one undo step: a bin without its
+/// parent is listed nowhere.
+#[test]
+fn a_bin_with_a_missing_parent_makes_the_parent() {
+    let mut ed = Editor::new(open(&base()));
+    assert!(ed.apply(|p, c, _| po::add_bin(p, "Day1/Takes/Wide", c)).unwrap());
+    assert_eq!(
+        ed.project().bins.as_deref(),
+        Some(&["Day1".to_string(), "Day1/Takes".into(), "Day1/Takes/Wide".into()][..])
+    );
+    reopens(ed.project());
+    // A bin that exists changes nothing.
+    assert!(!ed.apply(|p, c, _| po::add_bin(p, "Day1/Takes", c)).unwrap());
+    assert!(ed.undo());
+    assert!(ed.project().bins.as_ref().is_none_or(|b| b.is_empty()));
+}

@@ -263,11 +263,15 @@ pub fn add_bin(p: &ValidProject, name: &str, ctx: Ctx) -> Outcome {
     if name.is_empty() || name.split('/').any(|part| part.trim().is_empty()) {
         return fail(Code::InvalidBins, "Name the bin.");
     }
-    if p.bins.iter().flatten().any(|b| b == name) {
+    // `A/B` where `A` is missing makes `A` too: a bin without its parent is not listed anywhere.
+    let parts: Vec<&str> = name.split('/').collect();
+    let wanted: Vec<String> = (1..=parts.len()).map(|n| parts[..n].join("/")).collect();
+    let missing: Vec<String> = wanted.into_iter().filter(|w| !p.bins.iter().flatten().any(|b| b == w)).collect();
+    if missing.is_empty() {
         return Ok(None);
     }
     let mut next = p.to_project();
-    next.bins.get_or_insert_with(Vec::new).push(name.to_owned());
+    next.bins.get_or_insert_with(Vec::new).extend(missing);
     commit_media_header(p, next, ctx)
 }
 
