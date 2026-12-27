@@ -56,7 +56,8 @@ const NAME: &str = "Voice-over";
 const OPENING: Duration = Duration::from_secs(5);
 /// Recorded on after a stop: what was said until then is still on its way.
 const AFTER: Duration = Duration::from_millis(300);
-/// The playhead was moved when it is this far, in seconds, from where it would have been.
+/// The playhead was moved (or the input lost sound) when it is this far, in seconds, from where it
+/// would have been.
 const MOVED: f64 = 0.3;
 
 /// Opens an input device by name (`None`: the default).
@@ -327,7 +328,7 @@ impl SpliceApp {
                         if h > s.start.as_secs_f64() + 0.1 {
                             let first = s.at.len() < 2;
                             if !first && middle(&s.at[1..]).is_some_and(|m| (h - t - m).abs() > MOVED) {
-                                stop = Some(Some("the playhead was moved"));
+                                stop = Some(Some("the playhead was moved, or the input skipped"));
                             } else if s.at.len() < 20_000 {
                                 s.at.push(h - t);
                             }
@@ -468,7 +469,7 @@ impl SpliceApp {
         let db = 20.0 * f64::from(s.level.max(1e-6)).log10();
         let color = if s.level >= 0.999 { theme::WARN } else { theme::ACCENT };
         ui.add(ProgressBar::new(((db + 60.0) / 60.0).clamp(0.0, 1.0) as f32).desired_width(300.0).fill(color));
-        ui.label(RichText::new(format!("{} dBFS", if db < -90.0 { "−∞".into() } else { format!("{db:.0}") })).small());
+        ui.label(RichText::new(if db < -90.0 { "silent".into() } else { format!("{db:.0} dBFS") }).small());
         if ui.button("Stop").clicked() {
             self.pending.push(Command::Voice(Do::Stop));
         }

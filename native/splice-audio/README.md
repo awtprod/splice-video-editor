@@ -279,8 +279,8 @@ SPLICE_AUDIO_RENDERER=native/target/release/splice-audio python3 -m unittest tes
 - **Not verified on real devices**: no sound hardware on the development host (WASAPI,
   PipeWire, JACK, multichannel interfaces, latency figures on hardware, ASIO). Windows is
   built and its tests run in CI only.
-- **Recording from a real microphone**: `CpalInput` is built for Linux and Windows and has never
-  met one (none on the host). The placement is measured in a stand-in room: a loudspeaker heard by
+- **Recording from a real microphone**: `CpalInput` is built for Linux and Windows and has
+  never met one (none could be used where it was made; it has run only on ALSA's `null` device). The placement is measured in a stand-in room: a loudspeaker heard by
   a microphone, 65 ms of delay between them, 0.02 ms off. macOS asks for leave to use a microphone
   only for a bundle that says why (`NSMicrophoneUsageDescription`), and there is no bundle yet.
 - **Clocks of two devices**: a microphone whose clock runs apart from the output's by 50 parts in a
