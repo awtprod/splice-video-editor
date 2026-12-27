@@ -103,9 +103,20 @@ fn parse_properties(stream: &[u8]) -> Result<Vec<Entry>, AafError> {
 /// Names of properties by pid: the baseline's, then the file's own definitions.
 struct Names {
     by_pid: HashMap<u16, String>,
+    /// Class AUID text → class name, from the file's MetaDictionary.
+    by_class: HashMap<String, String>,
 }
 
 impl Names {
+    /// The name of the class with this AUID: the baseline's, else the file's own; the AUID text
+    /// when neither knows it.
+    fn class(&self, auid: String) -> String {
+        match model().class_by_auid(&auid).map(String::from).or_else(|| self.by_class.get(&auid).cloned()) {
+            Some(name) => name,
+            None => auid,
+        }
+    }
+
     fn name(&self, pid: u16) -> String {
         if let Some(n) = self.by_pid.get(&pid) {
             return n.clone();
@@ -127,7 +138,7 @@ impl Aaf {
             cfb.child(0, "properties").ok_or_else(|| AafError("the root has no properties stream".into()))?;
         let entries = parse_properties(&cfb.stream(root_props)?)?;
         let mut aaf = Aaf { objects: Vec::new(), header: usize::MAX, parents: HashMap::new() };
-        let mut names = Names { by_pid: HashMap::new() };
+        let mut names = Names { by_pid: HashMap::new(), by_class: HashMap::new() };
         let mut visited = vec![false; cfb.entries.len()];
         let mut budget = MAX_PROPERTIES;
         // the MetaDictionary first (pid 1), with baseline pids, to learn the file's own pids
@@ -172,7 +183,10 @@ impl Aaf {
         }
         for &c in &classes {
             let name = self.string(c, "Name").unwrap_or_default();
-            if let Some(parent) = self.auid(c, "ParentClass").and_then(|a| by_auid.get(&a).cloned())
+            // (A parent the file does not redeclare is a baseline class.)
+            if let Some(parent) = self
+                .auid(c, "ParentClass")
+                .and_then(|a| by_auid.get(&a).cloned().or_else(|| model().class_by_auid(&a).map(String::from)))
                 && parent != name
             {
                 self.parents.insert(name.clone(), parent);
@@ -189,6 +203,8 @@ impl Aaf {
                 obj.class = n.clone();
             }
         }
+        // (and the ones walked later)
+        names.by_class = by_auid;
     }
 
     /// Reads the object in storage `storage` and everything it strongly references.
@@ -210,7 +226,7 @@ impl Aaf {
             visited[st] = true;
             let clsid = cfb.entries[st].clsid;
             let class_auid = auid_text(&clsid);
-            let class = model().class_by_auid(&class_auid).map(String::from).unwrap_or(class_auid);
+            let class = names.class(class_auid);
             let Some(props_stream) = cfb.child(st, "properties") else {
                 return fail(format!("object storage {:?} has no properties", cfb.entries[st].name));
             };
@@ -439,5 +455,46 @@ impl Aaf {
     /// The mob whose MobID is `id`.
     pub fn mob(&self, id: &[u8; 32]) -> Option<usize> {
         self.content_mobs().into_iter().find(|&m| self.mob_id(m, "MobID").as_ref() == Some(id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::auid;
+
+    fn text(s: &str) -> Vec<u8> {
+        s.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect()
+    }
+
+    fn prop(name: &str, value: Stored) -> Property {
+        Property { pid: 0, name: name.into(), value }
+    }
+
+    /// A class the file defines under a baseline class it does not declare again: an object of it
+    /// is named by the file's definition, and is a kind of its baseline parent.
+    #[test]
+    fn a_class_the_file_defines_is_named_and_derives_from_its_baseline_parent() {
+        let custom = "12345678-1234-4234-8234-123456789abc";
+        let source_mob = model().class("SourceMob").expect("baseline class").auid;
+        let definition = Object {
+            class: "ClassDefinition".into(),
+            props: vec![
+                prop("Identification", Stored::Data(auid(custom).to_vec())),
+                prop("Name", Stored::Data(text("CustomSourceMob"))),
+                prop("ParentClass", Stored::Data(auid(source_mob).to_vec())),
+            ],
+        };
+        let dictionary =
+            Object { class: "MetaDictionary".into(), props: vec![prop("ClassDefinitions", Stored::Strongs(vec![1]))] };
+        let mut aaf = Aaf { objects: vec![dictionary, definition], header: 0, parents: HashMap::new() };
+        let mut names = Names { by_pid: HashMap::new(), by_class: HashMap::new() };
+        aaf.learn(0, &mut names);
+        // an object of that class under the Header, read after the MetaDictionary
+        let class = names.class(custom.to_string());
+        assert_eq!(class, "CustomSourceMob");
+        aaf.objects.push(Object { class, props: Vec::new() });
+        assert!(aaf.is_a(2, "SourceMob") && aaf.is_a(2, "Mob"));
+        assert_eq!(names.class("87654321-1234-4234-8234-123456789abc".into()), "87654321-1234-4234-8234-123456789abc");
     }
 }

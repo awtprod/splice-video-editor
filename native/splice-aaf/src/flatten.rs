@@ -291,6 +291,18 @@ fn flatten_nested_once(project: &mut Json, notes: &mut Vec<String>) -> Result<bo
                 })?;
                 out.insert("keyframes".into(), json!({ "volume": sliced }));
             }
+            // The nested clip's own level applies to the keys as it does to the clip's volume.
+            if has_volume_keys
+                && (level - 1.0).abs() > 1e-9
+                && let Some(points) =
+                    out.get_mut("keyframes").and_then(|k| k.get_mut("volume")).and_then(Json::as_array_mut)
+            {
+                for point in points {
+                    if let Some(value) = point.get("value").and_then(Json::as_f64) {
+                        point["value"] = json!(value * level);
+                    }
+                }
+            }
             let nest_id = item.get("id").cloned().unwrap_or(Json::Null);
             let Some(new_id) = copy_child_media(project, &nest_id, &child_media, inner.get("mediaId"), &mut Vec::new())
             else {
