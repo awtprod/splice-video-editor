@@ -406,6 +406,20 @@ fn what_is_hidden_stays_hidden_everywhere_it_is_shown() {
     let what = Attributes { colour: true, ..Attributes::default() };
     h.state_mut().run(ClipEdit::Attributes(vec![clip.clone()], what).into()).unwrap();
     assert!(told(&h).contains("What a clip hid is visible now"), "{}", told(&h));
+
+    // So with a mosaic over the whole clip, when the other clip's effects take its place.
+    let set = |h: &mut App<'_>, finish: serde_json::Value| {
+        let mut fx = splice_app::effects::ClipFx::of(h.state().doc.project().clip(&clip).unwrap());
+        fx.finish = serde_json::from_value(finish).unwrap();
+        h.state_mut().run(Command::SetFx(clip.clone(), Box::new(fx))).unwrap();
+    };
+    let what = Attributes { effects: true, ..Attributes::default() };
+    for (finish, says) in [(serde_json::json!({"mosaic": {"amount": 8}}), true), (serde_json::json!({}), false)] {
+        set(&mut h, finish);
+        h.state_mut().status = None;
+        h.state_mut().run(ClipEdit::Attributes(vec![clip.clone()], what).into()).unwrap();
+        assert_eq!(told(&h).contains("What a clip hid is visible now"), says, "{}", told(&h));
+    }
 }
 
 /// A grade, pasted attributes and a look that hide another place than before, or less, say so; those

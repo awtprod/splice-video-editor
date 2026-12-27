@@ -222,7 +222,20 @@ fn still_hides(before: &Clip, after: &Clip) -> bool {
         s.is_on() && (some("blur") || some("mosaic"))
     };
     let mut hidden = secondary::list(before).iter().filter(hiding);
-    hidden.all(|a| secondary::list(after).iter().any(|b| covers(a, b)))
+    hidden.all(|a| secondary::list(after).iter().any(|b| covers(a, b))) && still_under_squares(before, after)
+}
+
+/// Whether a mosaic over the whole of `before` is as large in `after`.
+fn still_under_squares(before: &Clip, after: &Clip) -> bool {
+    let squares = |c: &Clip| {
+        let on = c.effects.as_ref().is_none_or(|e| e.bypass != Some(true));
+        let keys = c.keyframes.as_ref().and_then(|k| k.get(&format!("{}mosaic.amount", finish::PREFIX)));
+        let keys = keys.filter(|k| on && !k.is_empty()).cloned();
+        let value = c.finish.as_ref().and_then(|f| f.value("mosaic.amount")).filter(|_| on).unwrap_or(0.0);
+        (keys, value)
+    };
+    let ((was, much), (is, now)) = (squares(before), squares(after));
+    was == is && (is.is_some() || now >= much)
 }
 
 /// Whether a clip's group of these is in use.
