@@ -107,3 +107,29 @@ fn a_link_without_members_is_left_alone() {
     fewer["clips"].as_array_mut().unwrap().pop();
     assert!(save_project(&fewer, &Roots::default()).is_ok());
 }
+
+/// A project with no sequence opens as a name for the one a save back will make (the reference
+/// does the same): the first save adds that sequence with its master clip, once. A second save
+/// from the same original adds nothing more, and the saved project, opened and saved again, is
+/// as it was.
+#[test]
+fn a_project_without_a_sequence_gets_one_on_its_first_save_and_no_more_after() {
+    let made = fixture("18_proxy.prproj");
+    let count = |bytes: &[u8], what: &str| unzipped(bytes).matches(what).count();
+    let sequences = |b: &[u8]| count(b, "<Sequence ObjectUID=");
+    let masters = |b: &[u8]| count(b, "<MasterClip ObjectUID=");
+    assert_eq!(sequences(&made), 0);
+    let opened = open(&made);
+    assert!(opened["clips"].as_array().unwrap().is_empty());
+    let first = save_project(&opened, &Roots::default()).expect("saves");
+    assert_eq!(sequences(&first), 1, "the sequence the project was shown with");
+    assert_eq!(masters(&first), masters(&made) + 1, "the sequence's own master clip");
+    // Saved again from the same original: the same, not another sequence.
+    let again = save_project(&opened, &Roots::default()).expect("saves");
+    assert_eq!((sequences(&again), masters(&again)), (sequences(&first), masters(&first)));
+    // And the saved project, opened and saved, adds nothing.
+    let reopened = open(&first);
+    let third = save_project(&reopened, &Roots::default()).expect("saves");
+    assert_eq!((sequences(&third), masters(&third)), (sequences(&first), masters(&first)));
+    assert_eq!(count(&third, "ObjectID="), count(&first, "ObjectID="), "no object is added");
+}
