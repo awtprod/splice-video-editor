@@ -182,22 +182,30 @@ fn map(v: Value) -> Map<String, Value> {
 #[test]
 fn a_media_items_own_path_is_the_file() {
     let dir = splice_testmedia::scratch("media-files-names");
-    let folder = dir.join("a b %41 #x ?y é");
+    // (Windows takes no `?` in a name.)
+    let inner = if cfg!(windows) { "a b %41 #x é" } else { "a b %41 #x ?y é" };
+    let folder = dir.join(inner);
     std::fs::create_dir_all(&folder).unwrap();
     let file = folder.join("100%.mp4");
     std::fs::write(&file, b"x").unwrap();
     let item = map(media_item("clip", file.to_str().unwrap()));
     assert_eq!(files(None).file(&item).unwrap(), file);
     // Relative to the project's folder.
-    let relative = map(media_item("clip", "a b %41 #x ?y é/100%.mp4"));
+    let relative = map(media_item("clip", &format!("{inner}/100%.mp4")));
     assert_eq!(files(Some(dir.to_str().unwrap())).file(&relative).unwrap(), file);
     let e = files(None).file(&relative).unwrap_err().message;
     assert!(e.contains("\"clip\"") && e.contains("100%.mp4"), "{e}");
     // `file://` and a verbatim prefix go; a Linux `/media/` path stays.
     let url = map(media_item("clip", &format!("file://{}", file.display())));
     assert_eq!(files(None).file(&url).unwrap(), file);
-    assert_eq!(files(Some("/b")).path_of(r"\\?\C:\x\a.mp4").unwrap(), PathBuf::from(r"/b/C:\x\a.mp4"));
-    let usb = map(media_item("usb clip", "/media/usb-stick-that-is-not-here/a.mp4"));
+    let plain = if cfg!(windows) { r"C:\x\a.mp4" } else { r"/b/C:\x\a.mp4" };
+    assert_eq!(files(Some("/b")).path_of(r"\\?\C:\x\a.mp4").unwrap(), PathBuf::from(plain));
+    let gone = if cfg!(windows) {
+        r"C:\media\usb-stick-that-is-not-here\a.mp4"
+    } else {
+        "/media/usb-stick-that-is-not-here/a.mp4"
+    };
+    let usb = map(media_item("usb clip", gone));
     let e = files(None).file(&usb).unwrap_err().message;
     assert!(e.contains("\"usb clip\"") && e.contains("is missing") && !e.contains("uploaded"), "{e}");
     // The proxy a project came with: the original is the file, also when it is missing.

@@ -60,8 +60,16 @@ fn place(app: &mut SpliceApp, file: &Path) {
 fn a_movie_added_in_the_editor_is_in_the_premiere_project_saved_back() {
     let work = common::scratch("pm-added");
     // Folders whose names hold what a URL would take for something else.
-    for (n, folder) in
-        ["plain", "with spaces", "pct %41 x", "hash # tag", "ünïcödé 日本", "a%2Fb ?q"].iter().enumerate()
+    for (n, folder) in [
+        "plain",
+        "with spaces",
+        "pct %41 x",
+        "hash # tag",
+        "ünïcödé 日本",
+        if cfg!(windows) { "a%2Fb q" } else { "a%2Fb ?q" },
+    ]
+    .iter()
+    .enumerate()
     {
         let dir = work.join(format!("case{n}"));
         std::fs::create_dir_all(&dir).unwrap();
