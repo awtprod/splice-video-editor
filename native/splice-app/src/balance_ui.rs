@@ -24,8 +24,9 @@ enum For {
 }
 
 struct Job {
-    /// The clip as it was measured.
+    /// The clip as it was measured, and the one it is matched to.
     clip: Arc<Clip>,
+    like: Option<Arc<Clip>>,
     what: For,
     control: Arc<Control>,
     found: Receiver<Result<Found, Refusal>>,
@@ -101,6 +102,7 @@ impl SpliceApp {
         let gpu = self.gpu.as_ref().ok_or("There is no graphics processor to measure the picture with.")?.gpu.clone();
         let project = self.doc.project().clone();
         let clip = project.clip(id).cloned().ok_or("That clip is gone.")?;
+        let like = if let For::Match(to) = &what { project.clip(to).cloned() } else { None };
         let base: crate::engine::SharedBase =
             Arc::new(std::sync::RwLock::new(self.doc.base_dir().map(std::path::Path::to_path_buf)));
         // (Originals, and the proxies of those that are offline.)
@@ -116,7 +118,7 @@ impl SpliceApp {
             });
         };
         // (One at a time: the one before is stopped.)
-        self.colour.balance.job = Some(Job { clip, what, control, found });
+        self.colour.balance.job = Some(Job { clip, like, what, control, found });
         std::thread::Builder::new()
             .name("splice-balance".into())
             .spawn(work)
@@ -150,6 +152,11 @@ impl SpliceApp {
         let id = &job.clip.id;
         if !self.doc.project().clip(id).is_some_and(|c| same(c, &job.clip)) {
             return Err("The clip was changed while it was measured. Ask again.".into());
+        }
+        if let Some(like) = &job.like
+            && !self.doc.project().clip(&like.id).is_some_and(|c| same(c, like))
+        {
+            return Err("The clip to match to was changed while it was measured. Ask again.".into());
         }
         let before = self.doc.project().clone();
         self.edit(|p, ctx, _| {
