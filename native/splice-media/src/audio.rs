@@ -118,7 +118,7 @@ fn open_sound(
         crate::input::open_with_options(path, options, &crate::input::Interrupter::default(), extra)
     };
     // (Read before it is opened: what is found out must not be kept under a file that replaces it now.)
-    let id = if wanted.is_none() { FileIdentity::of(path).ok() } else { None };
+    let id = if wanted.is_none() { crate::video::identity_of(path) } else { None };
     if !options.whole_probe {
         let mut extra = extra.to_vec();
         // (And without the pictures it reads to guess their rate.)

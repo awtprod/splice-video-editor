@@ -431,7 +431,7 @@ fn timecode_of(input: &ff::format::context::Input, stream: usize) -> Option<Time
 
 /// The identity of a regular file (`None` for anything else: opening a FIFO to hash it would
 /// block, and the input layer refuses non-files anyway).
-fn identity_of(path: &Path) -> Option<crate::index_cache::FileIdentity> {
+pub(crate) fn identity_of(path: &Path) -> Option<crate::index_cache::FileIdentity> {
     if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
         return None;
     }
