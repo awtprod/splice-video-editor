@@ -267,12 +267,26 @@ pub struct Status {
 /// Frame-time samples of the interface (ms), for the frame-time measurements.
 #[derive(Default)]
 pub struct FrameStats {
+    /// The latest samples only ([`FrameStats::MOST`]): a session can run for days.
     pub ui_ms: Vec<f64>,
     last: Option<Instant>,
     pub intervals_ms: Vec<f64>,
     /// Where the last frame's time went (phase, ms), and the slowest frame's.
     pub phases: Vec<(&'static str, f64)>,
     pub slowest: (f64, Vec<(&'static str, f64)>),
+}
+
+impl FrameStats {
+    /// How many samples of each kind are kept.
+    pub const MOST: usize = 10_000;
+
+    /// Adds a sample, dropping the oldest half when full.
+    fn keep(samples: &mut Vec<f64>, ms: f64) {
+        if samples.len() >= Self::MOST {
+            samples.drain(..Self::MOST / 2);
+        }
+        samples.push(ms);
+    }
 }
 
 /// Times the phases of one frame.
@@ -1404,7 +1418,7 @@ impl SpliceApp {
         let started = Instant::now();
         let ctx = ui.ctx().clone();
         if let Some(last) = self.frame_stats.last.replace(started) {
-            self.frame_stats.intervals_ms.push(last.elapsed().as_secs_f64() * 1e3);
+            FrameStats::keep(&mut self.frame_stats.intervals_ms, last.elapsed().as_secs_f64() * 1e3);
         }
         let mut phases = Phases::new();
         self.take_probes(Some(&ctx));
@@ -1503,7 +1517,7 @@ impl SpliceApp {
         self.note_typing(&ctx);
         phases.mark("end of frame");
         let total = started.elapsed().as_secs_f64() * 1e3;
-        self.frame_stats.ui_ms.push(total);
+        FrameStats::keep(&mut self.frame_stats.ui_ms, total);
         if total > self.frame_stats.slowest.0 {
             self.frame_stats.slowest = (total, phases.out.clone());
         }
@@ -2050,5 +2064,23 @@ impl TabViewer for Tabs<'_> {
             Tab::SoundFx => self.app.sound_fx_ui(ui),
             Tab::Queue => self.app.queue_ui(ui),
         }
+    }
+}
+
+#[cfg(test)]
+mod frame_stats_tests {
+    use super::FrameStats;
+
+    /// The frame-time samples are the latest ones, however long the session runs.
+    #[test]
+    fn frame_times_keep_only_the_latest_samples() {
+        let mut v = Vec::new();
+        for i in 0..3 * FrameStats::MOST {
+            FrameStats::keep(&mut v, i as f64);
+            assert!(v.len() <= FrameStats::MOST);
+        }
+        assert_eq!(v.last(), Some(&((3 * FrameStats::MOST - 1) as f64)), "the newest is kept");
+        assert!(v.len() > FrameStats::MOST / 2, "most of the recent ones are there");
+        assert!(v.windows(2).all(|w| w[1] == w[0] + 1.0), "in order, none missing between");
     }
 }
