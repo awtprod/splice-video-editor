@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! splice-nleprojects inspect <file>                       what a project holds, as JSON
-//! splice-nleprojects import <file> <out.splice.json>      the native project (versioned) and warnings
+//! splice-nleprojects import <file> <out.splice.json> [--replace]   the native project (versioned) and warnings;
+//!                                                         out must not exist (--replace: it may be a Splice project)
 //! splice-nleprojects premiere-open [--index N] [roots]    stdin .prproj -> reference project JSON
 //! splice-nleprojects premiere-save [roots]                stdin reference JSON -> .prproj bytes
 //! splice-nleprojects drp-open [--index N | --timeline-id ID]   stdin .drp -> reference JSON
@@ -437,8 +438,11 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// What a command writes, to check the destination against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Output {
-    /// A Splice project (JSON).
+    /// A new Splice project (JSON): nothing is replaced, and a file that appears at the name
+    /// while it is written is not replaced either.
     SpliceJson,
+    /// A Splice project (JSON) that may replace an existing Splice project (and nothing else).
+    SpliceJsonReplacing,
     /// A Premiere project.
     Premiere,
 }
@@ -448,7 +452,8 @@ fn is_library_name(name: &str) -> bool {
     n == "project.db" || n.ends_with("-wal") || n.ends_with("-shm") || n.ends_with("-journal")
 }
 
-/// Write `bytes` to `dest` safely: refused when `dest` is (or resolves to, through a symbolic
+/// Write `bytes` to `dest` safely: a [`Output::SpliceJson`] file is new (an existing one is
+/// refused); refused when `dest` is (or resolves to, through a symbolic
 /// link, a hard link, `..` or letter case) any of `inputs`; refused for anything a Resolve library
 /// is made of (this crate never writes libraries) and for an existing file of another kind;
 /// `validate` runs first; the bytes go to a new file beside `dest`, flushed, and replace it with
@@ -509,7 +514,7 @@ pub fn write_output_checked(
         let head = &head[..n];
         let refused = head.starts_with(crate::resolve::source::SQLITE_MAGIC)
             || head.starts_with(b"PK")
-            || (kind == Output::SpliceJson && head.starts_with(&[0x1f, 0x8b]))
+            || (kind != Output::Premiere && head.starts_with(&[0x1f, 0x8b]))
             || (kind == Output::Premiere
                 && !head.is_empty()
                 && !head.starts_with(&[0x1f, 0x8b])
@@ -518,6 +523,20 @@ pub fn write_output_checked(
             return Err(Error::invalid(format!(
                 "{shown} already holds another kind of file; Splice will not replace it"
             )));
+        }
+        match kind {
+            Output::SpliceJson => {
+                return Err(Error::invalid(format!(
+                    "{shown} already exists; Splice will not replace it. Choose a name that is not used (or give \
+                     --replace to replace a Splice project)"
+                )));
+            }
+            Output::SpliceJsonReplacing if !is_splice_project(dest) => {
+                return Err(Error::invalid(format!(
+                    "{shown} is not a Splice project; --replace only replaces one. Choose another name"
+                )));
+            }
+            _ => {}
         }
     }
     validate(bytes)?;
@@ -560,6 +579,19 @@ pub fn write_output_checked(
             refused = Some(e);
             return Ok(());
         }
+        // A new file takes its name only if nothing has it (not one that appeared meanwhile).
+        if kind == Output::SpliceJson {
+            return match crate::resolve::place::move_file_no_replace(&temp, dest) {
+                Ok(()) => Ok(()),
+                Err(crate::resolve::place::MoveError::Exists) => {
+                    refused = Some(Error::invalid(format!(
+                        "{shown} appeared while it was being written; Splice did not replace it. Choose another name"
+                    )));
+                    Ok(())
+                }
+                Err(crate::resolve::place::MoveError::Os(e)) => Err(e),
+            };
+        }
         std::fs::rename(&temp, dest)
     })();
     if let Some(e) = refused {
@@ -571,6 +603,14 @@ pub fn write_output_checked(
         return Err(Error::invalid(format!("cannot write {shown}: {e}; nothing was changed")));
     }
     Ok(())
+}
+
+/// Whether `path` holds a Splice project: a JSON object with a schema version and its clips.
+fn is_splice_project(path: &Path) -> bool {
+    let Ok(bytes) = read_file(path, 1 << 30) else { return false };
+    serde_json::from_slice::<Json>(&bytes).is_ok_and(|v| {
+        v.get("schemaVersion").is_some_and(Json::is_number) && v.get("clips").is_some_and(Json::is_array)
+    })
 }
 
 const TEMP_TAG: &str = ".splice-";

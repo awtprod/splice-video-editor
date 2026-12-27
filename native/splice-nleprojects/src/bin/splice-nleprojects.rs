@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use splice_nleprojects::cli;
 
-const USAGE: &str = "usage: splice-nleprojects <command> [options]\n  inspect <file>\n  import <file> <out.splice.json> [--index N | --timeline-id ID]\n  premiere-open [--index N] [--media-root DIR] [--assets-root DIR]   (stdin .prproj)\n  premiere-save [--output FILE] [--media-root DIR] [--assets-root DIR] (stdin project JSON)\n  drp-open [--index N | --timeline-id ID]                             (stdin .drp)\n  library-open <Project.db> [--index N | --timeline-id ID]\n  library-list <folder>\n  resolve-save                                                        (stdin request JSON)\n  zstd-decompress --index MAX_BYTES                                   (stdin frame)";
+const USAGE: &str = "usage: splice-nleprojects <command> [options]\n  inspect <file>\n  import <file> <out.splice.json> [--index N | --timeline-id ID] [--replace]   (out must not exist; --replace: it may be a Splice project)\n  premiere-open [--index N] [--media-root DIR] [--assets-root DIR]   (stdin .prproj)\n  premiere-save [--output FILE] [--media-root DIR] [--assets-root DIR] (stdin project JSON)\n  drp-open [--index N | --timeline-id ID]                             (stdin .drp)\n  library-open <Project.db> [--index N | --timeline-id ID]\n  library-list <folder>\n  resolve-save                                                        (stdin request JSON)\n  zstd-decompress --index MAX_BYTES                                   (stdin frame)";
 
 fn stdin_bytes(limit: u64) -> Result<Vec<u8>, splice_nleprojects::Error> {
     let mut out = Vec::new();
@@ -139,6 +139,9 @@ fn main() -> ExitCode {
             Err(c) => return c,
         },
         "import" => {
+            // `--replace`: an existing Splice project may be replaced (nothing else, ever).
+            let replace = options.positional.iter().any(|a| a == "--replace");
+            options.positional.retain(|a| a != "--replace");
             let (Some(input), Some(output)) = (options.positional.first().cloned(), options.positional.get(1).cloned())
             else {
                 eprintln!("{USAGE}");
@@ -155,7 +158,7 @@ fn main() -> ExitCode {
                     std::path::Path::new(&output),
                     text.as_bytes(),
                     &[input],
-                    cli::Output::SpliceJson,
+                    if replace { cli::Output::SpliceJsonReplacing } else { cli::Output::SpliceJson },
                     &json_ok,
                 )?;
                 Ok(notes)

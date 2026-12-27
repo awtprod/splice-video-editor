@@ -385,6 +385,45 @@ pub fn move_no_replace(folder: &Path, target: &Path) -> Result<(), MoveError> {
     claim_then_rename(folder, target)
 }
 
+/// [`move_no_replace`] for a file: `from` is given the name `target` only if nothing has it
+/// (`Exists` otherwise, `from` stays). Where the file system has no no-replace rename, a hard link
+/// (which fails when the name is taken) and then removing `from`; where it has no links either, a
+/// rename right after a fresh look.
+pub fn move_file_no_replace(from: &Path, target: &Path) -> Result<(), MoveError> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        use rustix::io::Errno;
+        match renameat_with(CWD, from, CWD, target, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            Err(e) if e == Errno::EXIST => return Err(MoveError::Exists),
+            Err(e) if [Errno::NOSYS, Errno::INVAL, Errno::PERM, Errno::OPNOTSUPP].contains(&e) => {}
+            Err(e) => return Err(MoveError::Os(std::io::Error::from_raw_os_error(e.raw_os_error()))),
+        }
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_FILE_EXISTS: i32 = 80;
+        const ERROR_ALREADY_EXISTS: i32 = 183;
+        return match super::win::move_no_replace(from, target) {
+            Ok(()) => Ok(()),
+            Err(e) if matches!(e.raw_os_error(), Some(ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS)) => {
+                Err(MoveError::Exists)
+            }
+            Err(e) => Err(MoveError::Os(e)),
+        };
+    }
+    #[cfg(not(windows))]
+    match fs::hard_link(from, target) {
+        Ok(()) => {
+            let _ = fs::remove_file(from);
+            Ok(())
+        }
+        Err(_) if fs::symlink_metadata(target).is_ok() => Err(MoveError::Exists),
+        Err(_) => fs::rename(from, target).map_err(MoveError::Os),
+    }
+}
+
 /// The no-replace rename without a no-replace system call: `target` is claimed by creating it (an
 /// exclusive `mkdir`, which fails if anything is there), then `folder` is renamed onto that empty
 /// folder of ours. Anything that appeared at `target` first makes the claim fail; anything put

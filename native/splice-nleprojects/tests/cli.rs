@@ -273,3 +273,75 @@ fn a_refusal_right_before_the_replace_leaves_the_file_and_no_temporary() {
     write_output_checked(&dest, b"<?xml?>", &[], Output::Premiere, &check, &|| Ok(())).unwrap();
     assert_eq!(std::fs::read(&dest).unwrap(), b"<?xml?>");
 }
+
+/// What `import` is pointed at: it is never an existing file, unless `--replace` is given and
+/// that file is a Splice project.
+#[test]
+fn import_never_replaces_an_existing_file_unless_told_and_it_is_a_splice_project() {
+    let dir = scratch("no-clobber");
+    let db = library(&dir);
+    let movie = {
+        // A movie's first bytes: a `ftyp` box.
+        let mut b = vec![0, 0, 0, 0x18];
+        b.extend_from_slice(b"ftypmp42");
+        b.extend_from_slice(&[0; 200]);
+        b
+    };
+    let others: [(&str, Vec<u8>); 5] = [
+        ("shot.mp4", movie),
+        ("notes.txt", b"my notes".to_vec()),
+        ("xml.prproj", b"<?xml version=\"1.0\"?><PremiereData/>".to_vec()),
+        ("object.json", br#"{"hello": 1}"#.to_vec()),
+        ("list.json", b"[1, 2, 3]".to_vec()),
+    ];
+    for replace in [false, true] {
+        for (name, bytes) in &others {
+            let out = dir.join(name);
+            std::fs::write(&out, bytes).unwrap();
+            let mut args = vec!["import", s(&db), s(&out)];
+            args.extend(replace.then_some("--replace"));
+            let r = run(&args, b"");
+            assert_eq!(r.status.code(), Some(1), "{name} {replace}: {}", String::from_utf8_lossy(&r.stderr));
+            let e = String::from_utf8_lossy(&r.stderr).into_owned();
+            assert!(if replace { e.contains("not a Splice project") } else { e.contains("already exists") }, "{e}");
+            assert_eq!(&std::fs::read(&out).unwrap(), bytes, "{name} {replace}: left as it was");
+        }
+    }
+    // A new name is written; the project written can be replaced, and only with --replace.
+    let out = dir.join("new.splice.json");
+    let r = run(&["import", s(&db), s(&out)], b"");
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let first = std::fs::read(&out).unwrap();
+    let r = run(&["import", s(&db), s(&out)], b"");
+    assert_eq!(r.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&r.stderr).contains("--replace"), "{}", String::from_utf8_lossy(&r.stderr));
+    assert_eq!(std::fs::read(&out).unwrap(), first);
+    // (Still a Splice project, but not the one the import makes.)
+    let mut edited: serde_json::Value = serde_json::from_slice(&first).unwrap();
+    edited["name"] = "changed".into();
+    std::fs::write(&out, serde_json::to_vec(&edited).unwrap()).unwrap();
+    let changed = std::fs::read(&out).unwrap();
+    let r = run(&["import", s(&db), s(&out), "--replace"], b"");
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    assert_ne!(changed, first, "the file was changed first");
+    assert_eq!(std::fs::read(&out).unwrap(), first, "replaced by the import");
+    let leftovers: Vec<String> = files(&dir).into_iter().filter(|n| n.contains(".tmp")).collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+/// A file that appears at the name while the new one is being written is not replaced.
+#[test]
+fn a_file_that_appears_while_the_output_is_written_is_not_replaced() {
+    use splice_nleprojects::cli::{Output, write_output_checked};
+    let dir = scratch("late-file");
+    let dest = dir.join("out.splice.json");
+    let check = |_: &[u8]| Ok(());
+    let e = write_output_checked(&dest, b"{}", &[], Output::SpliceJson, &check, &|| {
+        std::fs::write(&dest, b"somebody's footage").unwrap();
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(e.message.contains("appeared while it was being written"), "{}", e.message);
+    assert_eq!(std::fs::read(&dest).unwrap(), b"somebody's footage");
+    assert_eq!(files(&dir), ["out.splice.json"], "no temporary file");
+}
