@@ -493,7 +493,9 @@ impl Roll {
         self.strip = STRIP * (self.pad + STRIP - 1).div_euclid(STRIP).max(1);
         // The frame, and a pixel more where it is between two.
         let frame = (side.ceil() as i64 + 2 + self.strip - 1) / self.strip;
-        let most = i64::from(MAX_SIDE).min(MAX_WINDOW / wide) / self.strip;
+        // (A shadow that reaches further than a window is wide leaves room for none at this size;
+        // the text is made smaller, not left out.)
+        let most = (i64::from(MAX_SIDE).min(MAX_WINDOW / wide) / self.strip).max(1);
         self.onward = ((side / 4.0) as i64 / self.strip).clamp(1, (most - frame).max(1));
         self.window = frame + self.onward;
         let fit = |have: i64, need: i64| have as f64 / need as f64;

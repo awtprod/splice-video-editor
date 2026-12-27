@@ -158,6 +158,9 @@ struct Worker {
     shown: Option<Decoded>,
     /// The last picture there was, for when the one after a lost one is late.
     picture: Option<VideoFrame>,
+    /// How many times that picture is halved, when another decoder made it (the resolution went
+    /// down since): it is not kept as one of this decoder's.
+    lent: Option<u8>,
     /// How far its decoder has come: the last frame it handed out or left out. Not what is shown,
     /// which may be older or a message.
     reached: u64,
@@ -618,6 +621,7 @@ impl PlaybackSession {
             from: w.n,
             shown: None,
             picture: None,
+            lent: None,
             reached: w.n,
             used: None,
         };
@@ -753,7 +757,9 @@ impl PlaybackSession {
                         let on = if same_clip(o.due, w) { o.off(o.due, w, o.reduce).is_some() } else { o.goes_on(w) };
                         o.reduce < engine.reduce && on
                     });
+                    let lent = shown.map(|o| o.lent.unwrap_or(o.reduce));
                     let shown = shown.and_then(|o| o.shown.clone());
+                    self.workers[k].lent = lent;
                     self.workers[k].picture = shown.clone().and_then(Decoded::picture);
                     self.workers[k].shown = shown;
                     k
@@ -818,6 +824,9 @@ impl PlaybackSession {
                     |f: &Decoded| matches!(f, Decoded::Lost(n, _) if readahead::stands_for(*n, w.n, direction, step));
                 let still = worker.shown.as_ref().is_some_and(told);
                 let picture = || worker.picture.clone().filter(|_| !still).map(Decoded::Picture);
+                if matches!(got, Some(Decoded::Picture(_))) {
+                    worker.lent = None;
+                }
                 worker.shown = got.or_else(picture).or(worker.shown.take());
                 if let Some(Decoded::Picture(f)) = &worker.shown {
                     worker.picture = Some(f.clone());
@@ -842,7 +851,8 @@ impl PlaybackSession {
             if let Some(f) = &worker.shown
                 && (self.hold_late || f.number() == w.n)
             {
-                engine.prefetched.insert((w.path.clone(), w.n), (f.clone(), worker.stamp));
+                let halved = worker.lent.unwrap_or(worker.reduce);
+                engine.prefetched.insert((w.path.clone(), w.n), (f.clone(), worker.stamp, halved));
             }
         }
         // Workers no longer read stop, and those prepared for a clip that was not reached.
@@ -935,6 +945,7 @@ mod tests {
             from: n,
             shown: None,
             picture: None,
+            lent: None,
             reached: n,
             used: None,
         }

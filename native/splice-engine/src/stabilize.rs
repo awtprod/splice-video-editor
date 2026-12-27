@@ -69,6 +69,8 @@ pub const MOSTLY_OUT: &str =
 pub const UNREADABLE: &str =
     "This clip's file cannot be checked against its stabilization analysis: analyze the clip again";
 pub const OUTDATED: &str = "This clip's stabilization analysis is outdated: analyze the clip again";
+pub const CHANGES_SIZE: &str =
+    "The picture of this clip changes size part-way through, so it cannot be stabilized: cut it where the size changes";
 pub const OTHER_FILE: &str = "This clip's stabilization analysis was made from another file: analyze the clip again";
 
 /// A clip's stabilisation settings (`effects_engine.STABILIZE_PROPS`).
@@ -767,6 +769,7 @@ pub fn analyze(path: &Path, source_in: f64, source_out: f64, progress: Progress<
     let mut tripod = Vec::with_capacity(total);
     let mut previous: Option<Vec<Grey>> = None;
     let mut reference: Option<Vec<Grey>> = None;
+    let mut size = None;
     let mut pose = [0.0f64; 3];
     let mut pose_sure = true;
     let mut frame = dec.seek_frame(first as u64).map_err(|e| e.to_string())?;
@@ -778,6 +781,10 @@ pub fn analyze(path: &Path, source_in: f64, source_out: f64, progress: Progress<
             };
         }
         let g = grey(&frame, k)?;
+        // Frames are compared with each other, so the picture cannot change size on the way.
+        if *size.get_or_insert((g.w, g.h)) != (g.w, g.h) {
+            return Err(CHANGES_SIZE.into());
+        }
         let levels = pyramid(if width < 480 { g.double() } else { g });
         let (mut s, sure) = match &previous {
             Some(p) => step(p, &levels, &[]),

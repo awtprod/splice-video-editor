@@ -149,7 +149,7 @@ pub(crate) fn mask_at(clip: &Clip, index: usize, m: &ModelMask, local: f64, step
 
 fn hex(text: Option<&str>) -> [u8; 3] {
     let t = text.and_then(|t| t.strip_prefix('#')).filter(|t| t.len() == 6);
-    let byte = |i: usize| t.and_then(|t| u8::from_str_radix(&t[i..i + 2], 16).ok());
+    let byte = |i: usize| t.and_then(|t| u8::from_str_radix(t.get(i..i + 2)?, 16).ok());
     match (byte(0), byte(2), byte(4)) {
         (Some(r), Some(g), Some(b)) => [r, g, b],
         _ => [0, 255, 0],
@@ -284,5 +284,12 @@ mod tests {
         // Between two knots of an eased segment: a straight line, inside the bounds.
         let between = masks_at(&c, 0.5 + 0.5 / 24.0, 1.0 / 24.0)[0].rotation;
         assert!((-360.0..=360.0).contains(&between), "{between}");
+    }
+
+    #[test]
+    fn a_colour_with_wide_letters_falls_back_instead_of_panicking() {
+        assert_eq!(hex(Some("#€abc")), [0, 255, 0]);
+        assert_eq!(hex(Some("#12é456")), [0, 255, 0]);
+        assert_eq!(hex(Some("#ff8000")), [255, 128, 0]);
     }
 }

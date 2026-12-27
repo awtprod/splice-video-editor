@@ -558,3 +558,24 @@ fn cost_of_a_long_roll_at_4k() {
     );
     println!("memory before, after one frame and after 400 (now, most; MB): {before:?} {early:?} {after:?}");
 }
+
+#[test]
+fn a_huge_shadow_makes_a_roll_smaller_not_gone() {
+    let Some(mut s) = Stage::new() else { return };
+    // A 4K roll at 400%, whose shadow reaches further than the largest picture is wide.
+    let text = "DIRECTED BY\nALICE SMITH\nPRODUCED BY\nBOB JONES";
+    let look = |blur: f64| {
+        json!({"fontSize": 6, "color": "#ffffff", "shadow": true, "shadowBlur": blur,
+        "shadowX": 20, "shadowY": 20, "shadowColor": "#000000"})
+    };
+    let mut at = |blur: f64| {
+        let p = sized(3840, 2160, text, 48, look(blur), json!({"transform": {"scale": 400}}));
+        let (tex, _, report) = s.engine.render_frame(&s.gpu, &p, 24, 320, 180, Strictness::Export).expect("renders");
+        let (_, _, px) = splice_render::read_texture(&s.gpu, &tex).expect("read back");
+        (report, px.as_chunks::<4>().0.iter().filter(|q| q[0] > 0.5).count())
+    };
+    let (_, plain) = at(0.0);
+    assert!(plain > 0, "the roll without that shadow is on the frame");
+    let (report, soft) = at(100.0);
+    assert!(report.layers == 1 && soft > 0, "the roll is drawn: {} layers, {soft} bright pixels", report.layers);
+}

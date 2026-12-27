@@ -1148,3 +1148,139 @@ fn nothing_outside_the_marks_changes() {
         }
     }
 }
+
+/// A mask that is switched off, or whose clip's effects are bypassed, draws nothing, so what it
+/// was tracked in does not stop an export; a mask that is drawn still does.
+#[test]
+fn a_mask_that_is_not_drawn_does_not_refuse_an_export_for_its_file() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("track-off");
+    let path = |t: f64| [120.0 + 9.0 * t, 180.0, 1.0, 0.0];
+    let still = |_: f64| [120.0, 180.0, 1.0, 0.0];
+    let f = film(&dir, "one.mp4", Moving { thing: &path, frames: 24, ..Default::default() }, &camera());
+    film(&dir, "two.mp4", Moving { thing: &still, frames: 24, ..Default::default() }, &camera());
+    let mut p = f.project(0, json!({}));
+    f.follow(&mut p, MASK, 0, Way::Forward).unwrap();
+    // The file under the clip is another one than the mask was tracked in.
+    let m = std::sync::Arc::make_mut(&mut p.media[0]);
+    let two = dir.join("two.mp4").display().to_string();
+    (m.path, m.src) = (Some(two.clone()), two);
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let mut export =
+        |p: &Project| e.render_frame(&gpu, p, 20, 640, 360, Strictness::Export).map(|_| ()).map_err(|e| e.to_string());
+    assert_eq!(export(&p), Err(track::OTHER_FILE.to_string()), "drawn: refused");
+    let mut off = p.clone();
+    change(&mut off, |c| c.effects.as_mut().unwrap().masks.as_mut().unwrap()[0].enabled = Some(false));
+    assert_eq!(export(&off), Ok(()), "switched off");
+    let mut bypassed = p.clone();
+    change(&mut bypassed, |c| c.effects.as_mut().unwrap().bypass = Some(true));
+    assert_eq!(export(&bypassed), Ok(()), "effects bypassed");
+    // The window of a correction the same way, though the window itself is on.
+    let two = p.media[0].clone();
+    let mut w = f.project(0, json!({}));
+    f.follow(&mut w, WINDOW, 0, Way::Forward).unwrap();
+    w.media[0] = two;
+    assert_eq!(export(&w), Err(track::OTHER_FILE.to_string()), "a correction that is drawn");
+    let with = |f: &dyn Fn(&mut splice_model::secondary::Secondary)| {
+        let mut q = w.clone();
+        change(&mut q, |c| f(&mut c.color.as_mut().unwrap().secondaries.as_mut().unwrap()[0]));
+        q
+    };
+    assert_eq!(export(&with(&|s| s.enabled = Some(false))), Ok(()), "a correction switched off");
+    assert_eq!(export(&with(&|s| s.correction = None)), Ok(()), "a correction that changes nothing");
+    // A bypassed grade: its look is not drawn, what it hides is.
+    let grade = |hides: bool| {
+        let mut q = w.clone();
+        change(&mut q, |c| {
+            let color = c.color.as_mut().unwrap();
+            color.grade.get_or_insert_default().bypass = Some(true);
+            color.secondaries.as_mut().unwrap()[0].correction.as_mut().unwrap().mosaic = hides.then_some(10.0);
+        });
+        q
+    };
+    assert_eq!(export(&grade(false)), Ok(()), "a correction of a bypassed grade");
+    assert_eq!(export(&grade(true)), Err(track::OTHER_FILE.to_string()), "a bypassed grade hides all the same");
+}
+
+/// A mask tracked in the file that was under the clip before stays where it is, with one notice; a
+/// window tracked in the file there now follows it all the same.
+#[test]
+fn a_track_of_another_file_does_not_stop_the_clips_other_tracks() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("track-one-of-two");
+    let path = |t: f64| [120.0 + 9.0 * t, 180.0, 1.0, 0.0];
+    let slow = |t: f64| [120.0 + 4.0 * t, 180.0, 1.0, 0.0];
+    let f = film(&dir, "one.mp4", Moving { thing: &path, frames: 24, ..Default::default() }, &camera());
+    let g = film(&dir, "two.mp4", Moving { thing: &slow, frames: 24, ..Default::default() }, &camera());
+    let mut p = f.project(0, json!({}));
+    f.follow(&mut p, MASK, 0, Way::Forward).unwrap();
+    let mut on = g.project(0, json!({}));
+    g.follow(&mut on, WINDOW, 0, Way::Forward).unwrap();
+    let mut stale = None;
+    change(&mut p, |c| stale = MASK.of_mut(c).unwrap().track.clone());
+    set(&mut on, MASK, stale);
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let r = e.render_frame(&gpu, &on, 20, 640, 360, Strictness::Monitor).unwrap().2;
+    let moved: Vec<_> = r.placed[0].tracks.iter().map(|(t, a)| (*t, (a.apply(0.0, 0.0).0 * 640.0).round())).collect();
+    assert_eq!(moved, [(WINDOW, 80.0)]);
+    assert_eq!(r.notices.iter().filter(|n| n.to_string().contains(track::OTHER_FILE)).count(), 1);
+}
+
+/// A proxy that was refused for climbing out of the media root is no proxy: the original is the
+/// file the pictures are of.
+#[test]
+fn an_original_is_the_file_when_its_proxy_was_refused() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("track-refused-proxy");
+    let path = |t: f64| [120.0 + 9.0 * t, 180.0, 1.0, 0.0];
+    let still = |_: f64| [120.0, 180.0, 1.0, 0.0];
+    let f = film(&dir, "one.mp4", Moving { thing: &path, frames: 24, ..Default::default() }, &camera());
+    film(&dir, "two.mp4", Moving { thing: &still, frames: 24, ..Default::default() }, &camera());
+    let mut p = f.project(0, json!({}));
+    f.follow(&mut p, MASK, 0, Way::Forward).unwrap();
+    let m = std::sync::Arc::make_mut(&mut p.media[0]);
+    m.path = None;
+    m.original_src = Some(dir.join("two.mp4").display().to_string());
+    m.src = "/media/../escaped_proxy.mp4".into();
+    let root = dir.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    let options = EngineOptions { media_root: Some(root), ..Default::default() };
+    let drawn = Engine::new(&gpu, options).render_frame(&gpu, &p, 20, 640, 360, Strictness::Export);
+    assert_eq!(drawn.map(|_| ()).map_err(|e| e.to_string()), Err(track::OTHER_FILE.to_string()));
+}
+
+/// A file whose pictures change size part-way is followed up to there, with a sentence.
+#[test]
+fn a_picture_that_changes_size_in_the_file_ends_the_track_there() {
+    let dir = tm::scratch("track-size");
+    let piece = |i: usize, size: &str| {
+        let path = dir.join(format!("{i}.ts"));
+        tm::ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("testsrc2=size={size}:rate=24:duration=0.5"),
+            "-c:v",
+            "mpeg2video",
+            "-q:v",
+            "4",
+            "-f",
+            "mpegts",
+            &path.display().to_string(),
+        ]);
+        std::fs::read(path).unwrap()
+    };
+    let both = dir.join("both.ts");
+    std::fs::write(&both, [piece(0, "1280x720"), piece(1, "320x180")].concat()).unwrap();
+    let p = open(&json!({"name": "s", "width": 1280, "height": 720, "fps": RATE,
+        "media": [{"id": "m", "name": "m", "src": both, "path": both, "type": "video", "duration": 1}],
+        "clips": [{"id": "c", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0,
+                   "effects": {"masks": [{"shape": "ellipse", "x": 30, "y": 30, "width": 40, "height": 40}]}}]}));
+    let job = track::prepare(&p, "c", MASK, 0, Way::Forward, None).unwrap();
+    let found = track::run(&job, &both, None, &mut |_, _| Go::On);
+    let said = match found {
+        Ok(f) => format!("{:?}", f.on),
+        Err(e) => e,
+    };
+    assert!(said.contains("changes size"), "{said}");
+}
