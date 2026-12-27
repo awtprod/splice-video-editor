@@ -411,6 +411,11 @@ fn convert(drp: &Path, donor: &Path) -> SResult<(Conversion, Schema)> {
     Ok((conv, schema))
 }
 
+/// A table or column name as SQLite takes it inside double quotes.
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
 fn write(conv: &mut Conversion, schema: &Schema, target: &Path) -> SResult<()> {
     let (statements, _tables, page, encoding, _version, carried) = schema;
     let conn = Connection::open(target)?;
@@ -428,7 +433,10 @@ fn write(conv: &mut Conversion, schema: &Schema, target: &Path) -> SResult<()> {
         for (table, list) in carried {
             for row in list {
                 let marks = vec!["?"; row.len()].join(",");
-                conn.execute(&format!("INSERT INTO \"{table}\" VALUES ({marks})"), rusqlite::params_from_iter(row))?;
+                conn.execute(
+                    &format!("INSERT INTO {} VALUES ({marks})", quoted(table)),
+                    rusqlite::params_from_iter(row),
+                )?;
             }
         }
         for (table, list) in &conv.rows {
@@ -436,8 +444,9 @@ fn write(conv: &mut Conversion, schema: &Schema, target: &Path) -> SResult<()> {
                 let names: Vec<&String> = row.keys().collect();
                 conn.execute(
                     &format!(
-                        "INSERT INTO \"{table}\" ({}) VALUES ({})",
-                        names.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(","),
+                        "INSERT INTO {} ({}) VALUES ({})",
+                        quoted(table),
+                        names.iter().map(|n| quoted(n)).collect::<Vec<_>>().join(","),
                         vec!["?"; names.len()].join(",")
                     ),
                     rusqlite::params_from_iter(names.iter().map(|n| &row[*n])),
@@ -452,7 +461,8 @@ fn write(conv: &mut Conversion, schema: &Schema, target: &Path) -> SResult<()> {
             for row in list {
                 conn.execute(
                     &format!(
-                        "INSERT INTO \"{table}\" (DbOwner, DbAssociate, DbPropertyName, DbIndex) VALUES (?,?,?,?)"
+                        "INSERT INTO {} (DbOwner, DbAssociate, DbPropertyName, DbIndex) VALUES (?,?,?,?)",
+                        quoted(table)
                     ),
                     rusqlite::params![row["DbOwner"], row["DbAssociate"], row["DbPropertyName"], row["DbIndex"]],
                 )?;
@@ -523,4 +533,70 @@ pub fn make_seed(drp: &Path, donor: &Path, target: &Path, report: &mut Report, a
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_with_a_double_quote_is_written_as_the_name_it_is() {
+        let dir = std::env::temp_dir().join(format!("splice-drp-quote-{}", super::super::uuid4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("Project.db");
+        let (table, column, joined) = ("odd\"table", "odd\"column", "odd\"join");
+        let statements = vec![
+            (
+                "table".to_string(),
+                table.to_string(),
+                "CREATE TABLE \"odd\"\"table\" (\"odd\"\"column\" TEXT)".to_string(),
+            ),
+            (
+                "table".to_string(),
+                joined.to_string(),
+                "CREATE TABLE \"odd\"\"join\" (DbOwner TEXT, DbAssociate TEXT, DbPropertyName TEXT, DbIndex INTEGER)"
+                    .to_string(),
+            ),
+        ];
+        let join_columns: Columns = JOIN_COLUMNS.iter().map(|c| (c.to_string(), String::new(), None)).collect();
+        let tables = vec![
+            (table.to_string(), vec![(column.to_string(), "TEXT".to_string(), None)]),
+            (joined.to_string(), join_columns),
+        ];
+        let schema: Schema = (
+            statements,
+            tables.clone(),
+            4096,
+            "UTF-8".into(),
+            17,
+            vec![(table.to_string(), vec![vec![Value::Text("kept".into())]])],
+        );
+        let mut row = Row::new();
+        row.insert(column.to_string(), Value::Text("written".into()));
+        let join: Row = JOIN_COLUMNS
+            .iter()
+            .map(|c| (c.to_string(), if *c == "DbIndex" { Value::Integer(0) } else { Value::Text("x".into()) }))
+            .collect();
+        let mut conv = Conversion {
+            tables,
+            rows: vec![(table.to_string(), vec![("r".into(), row)])],
+            joins: vec![(joined.to_string(), vec![join])],
+            unplaced: Vec::new(),
+            pending: Vec::new(),
+        };
+        write(&mut conv, &schema, &target).unwrap();
+        let conn = Connection::open(&target).unwrap();
+        let held: Vec<String> = conn
+            .prepare("SELECT \"odd\"\"column\" FROM \"odd\"\"table\" ORDER BY 1")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(held, ["kept", "written"]);
+        let joins: i64 = conn.query_row("SELECT COUNT(*) FROM \"odd\"\"join\"", [], |r| r.get(0)).unwrap();
+        assert_eq!(joins, 1);
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
