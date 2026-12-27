@@ -168,6 +168,8 @@ pub fn read_header(path: &Path) -> Result<WavHeader, String> {
     }
     let mut chunks = head.to_vec();
     let mut fmt: Option<[u8; 16]> = None;
+    // The sample format an extensible `fmt ` chunk names (its `SubFormat`), when it is that long.
+    let mut sub_format: Option<[u8; 16]> = None;
     let mut reference = None;
     let mut data_size = None;
     for _ in 0..64 {
@@ -189,6 +191,7 @@ pub fn read_header(path: &Path) -> Result<WavHeader, String> {
         file.read_exact(&mut body).map_err(|_| format!("{shown} ends inside a chunk"))?;
         if &top[..4] == b"fmt " && body.len() >= 16 {
             fmt = body[..16].try_into().ok();
+            sub_format = (size >= 40).then(|| body[24..40].try_into().ok()).flatten();
             chunks.extend_from_slice(&top);
             chunks.extend_from_slice(&body[..size as usize]);
         } else if &top[..4] == b"bext" && body.len() >= 346 {
@@ -205,7 +208,10 @@ pub fn read_header(path: &Path) -> Result<WavHeader, String> {
     let rate = u32::from_le_bytes(fmt[4..8].try_into().unwrap_or([0; 4]));
     let block = u16::from_le_bytes([fmt[12], fmt[13]]);
     let bits = u16::from_le_bytes([fmt[14], fmt[15]]);
-    if !(tag == 1 || tag == 0xFFFE) || channels == 0 || block == 0 {
+    // KSDATAFORMAT_SUBTYPE_PCM
+    const PCM: [u8; 16] = [1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
+    let pcm = tag == 1 || (tag == 0xFFFE && sub_format == Some(PCM));
+    if !pcm || channels == 0 || block == 0 {
         return Err(format!("{shown} is not PCM"));
     }
     Ok(WavHeader {
@@ -237,6 +243,49 @@ mod tests {
         assert_eq!(s.len(), 44);
         assert_eq!((&s[..4], &s[8..16], &s[36..40]), (&b"RIFF"[..], &b"WAVEfmt "[..], &b"data"[..]));
         assert_eq!(u32::from_le_bytes(s[40..44].try_into().unwrap()), 30);
+    }
+
+    /// A WAV file of one sample whose `fmt ` chunk is `fmt`.
+    fn wav_with(name: &str, fmt: &[u8]) -> std::path::PathBuf {
+        let mut body = b"WAVE".to_vec();
+        body.extend_from_slice(b"fmt ");
+        body.extend_from_slice(&(fmt.len() as u32).to_le_bytes());
+        body.extend_from_slice(fmt);
+        body.extend_from_slice(b"data");
+        body.extend_from_slice(&4u32.to_le_bytes());
+        body.extend_from_slice(&[0; 4]);
+        let mut file = b"RIFF".to_vec();
+        file.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        file.extend_from_slice(&body);
+        let path = std::env::temp_dir().join(format!("splice-aaf-bwf-{name}-{}.wav", std::process::id()));
+        std::fs::write(&path, file).unwrap();
+        path
+    }
+
+    #[test]
+    fn an_extensible_wav_must_hold_pcm() {
+        let extensible = |sub_format: u8| {
+            let mut fmt = Vec::new();
+            fmt.extend_from_slice(&0xFFFEu16.to_le_bytes());
+            fmt.extend_from_slice(&2u16.to_le_bytes());
+            fmt.extend_from_slice(&48000u32.to_le_bytes());
+            fmt.extend_from_slice(&(48000u32 * 8).to_le_bytes());
+            fmt.extend_from_slice(&[4, 0, 16, 0]);
+            fmt.extend_from_slice(&[22, 0, 16, 0, 3, 0, 0, 0]);
+            fmt.extend_from_slice(&[sub_format, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71]);
+            fmt
+        };
+        let pcm = wav_with("pcm", &extensible(1));
+        assert_eq!(read_header(&pcm).unwrap().channels, 2);
+        let float = wav_with("float", &extensible(3));
+        let error = read_header(&float).unwrap_err();
+        assert!(error.ends_with("is not PCM"), "{error}");
+        // (the extension is missing altogether)
+        let short = wav_with("short", &extensible(1)[..16]);
+        assert!(read_header(&short).is_err());
+        for p in [pcm, float, short] {
+            let _ = std::fs::remove_file(p);
+        }
     }
 
     #[test]

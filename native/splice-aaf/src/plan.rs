@@ -363,10 +363,7 @@ pub fn build(mut cut: Cut, options: &PlanOptions, notes: Vec<String>) -> Result<
                     power: false,
                 });
             }
-            let first = infos[entries[0]].as_ref().expect("grouped events have info");
-            let mut channel_label =
-                if width > 1 { plan.media[first.media].label(first.channels[lane]) } else { String::new() };
-            if width > 1 {
+            let channel_label = if width > 1 {
                 let mut labels: Vec<String> = Vec::new();
                 for &e in entries {
                     let ch = &infos[e].as_ref().expect("info").channels;
@@ -380,8 +377,10 @@ pub fn build(mut cut: Cut, options: &PlanOptions, notes: Vec<String>) -> Result<
                         }
                     }
                 }
-                channel_label = if labels.len() == 1 { labels.remove(0) } else { (lane + 1).to_string() };
-            }
+                if labels.len() == 1 { labels.remove(0) } else { (lane + 1).to_string() }
+            } else {
+                String::new()
+            };
             let surround =
                 width == 6 && entries.iter().all(|&e| infos[e].as_ref().is_some_and(|i| i.channels.len() == 6));
             clips.sort_by_key(|c| c.record);
@@ -481,7 +480,13 @@ fn crossfades(plan: &mut Plan, track: &mut Track) {
             // (A nested sequence placed twice in a row: its first sound comes in by itself.)
             let butted =
                 butted && previous.is_some_and(|p| plan.cut.events[track.clips[p].event].nested_in == event.nested_in);
-            let fits = butted && {
+            // The clip before must hold this transition and the one into it (AAF 1.1: a segment is at
+            // least as long as its adjacent transitions together).
+            let crowded = butted && {
+                let p = &track.clips[previous.expect("butted has a previous clip")];
+                p.crossfade.is_some_and(|(into, _)| into > p.length - cut_point)
+            };
+            let fits = butted && !crowded && {
                 let p = &track.clips[previous.expect("butted has a previous clip")];
                 let c = &track.clips[i];
                 (0..=length).contains(&cut_point)
@@ -513,6 +518,11 @@ fn crossfades(plan: &mut Plan, track: &mut Track) {
                          with its own curve plays it up to 3 dB lower at the middle."
                     ));
                 }
+            } else if crowded {
+                let label = plan.cut.label(&event);
+                plan.note(format!(
+                    "{label}: the clip before it is too short for this crossfade beside its own; written as a cut."
+                ));
             } else if !butted {
                 let inside = (length - cut_point).max(0);
                 let c = &mut track.clips[i];
@@ -636,6 +646,14 @@ fn levels(plan: &mut Plan, clip: &mut Clip, origin: Q, tail: Option<(i64, bool)>
                 gain_in = clip.fade_in;
                 gain_out = clip.fade_out;
                 reasons.push("its fade-in and fade-out overlap");
+            }
+            // A crossfade at one end and a fade at the other must fit in the clip together too.
+            let head = clip.crossfade.map_or(clip.fade_in - gain_in, |(length, _)| length);
+            let end = tail.map_or(clip.fade_out - gain_out, |(length, _)| length);
+            if head + end > clip.length {
+                gain_in = clip.fade_in;
+                gain_out = clip.fade_out;
+                reasons.push("its crossfade and a fade overlap");
             }
             if !reasons.is_empty() {
                 let label = plan.cut.label(&event);

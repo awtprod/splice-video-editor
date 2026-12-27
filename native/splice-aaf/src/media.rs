@@ -317,13 +317,21 @@ pub struct Resolver {
 
 impl Resolver {
     fn managed(&self, src: &str) -> Option<PathBuf> {
-        let rel = src.strip_prefix("/media/")?;
-        if rel.starts_with("linked/") || rel.split('/').any(|p| p == ".." || p.is_empty()) {
+        let rel = unquote(src.strip_prefix("/media/")?);
+        let bytes = rel.as_bytes();
+        let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        if rel.starts_with("linked/")
+            || rel.starts_with('/')
+            || rel.contains('\\')
+            || drive
+            || rel.split('/').any(|p| p == ".." || p == "." || p.is_empty())
+        {
             return None;
         }
-        let root = self.media_root.as_ref()?;
-        let path = root.join(unquote(rel));
-        path.is_file().then_some(path)
+        // A link inside the root can still lead out of it: compare the real locations.
+        let root = self.media_root.as_ref()?.canonicalize().ok()?;
+        let path = root.join(&rel).canonicalize().ok()?;
+        (path.is_file() && path.starts_with(&root)).then_some(path)
     }
 }
 
@@ -697,6 +705,39 @@ mod tests {
         let rules = path_rules(Some(&serde_json::json!([{"from": "/Volumes/A", "to": "X:\\Media"}]))).unwrap();
         assert_eq!(map_path("/Volumes/A/day1/c.mov", &rules), ("X:\\Media\\day1\\c.mov".into(), Some(0)));
         assert!(invalid_on_target("/Volumes/A/a:b.mov", Some(&rules[0])).is_some());
+    }
+
+    #[test]
+    fn managed_media_stays_inside_the_root() {
+        let base = std::env::temp_dir().join(format!("splice-aaf-managed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("media");
+        std::fs::create_dir_all(root.join("linked")).unwrap();
+        std::fs::create_dir_all(root.join("ab")).unwrap();
+        std::fs::write(base.join("secret.wav"), b"x").unwrap();
+        std::fs::write(root.join("ab/a b%c.wav"), b"x").unwrap();
+        std::fs::write(root.join("linked/x.wav"), b"x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&base, root.join("out")).unwrap();
+        let resolver = Resolver { media_root: Some(root.clone()) };
+        // A file inside the root whose name has encoded characters is found.
+        let found = resolver.managed("/media/ab/a%20b%25c.wav").expect("a file inside the root");
+        assert!(found.starts_with(root.canonicalize().unwrap()));
+        for src in [
+            "/media/%2e%2e/secret.wav",
+            "/media/ab/%2e%2e/%2e%2e/secret.wav",
+            "/media/%2fetc/passwd",
+            "/media/%5c%5cserver%5cshare%5cx.wav",
+            "/media/ab%5c..%5c..%5csecret.wav",
+            "/media/c%3a/x.wav",
+            "/media/%6cinked/x.wav",
+            "/media/linked/x.wav",
+            "/media/ab//a b%c.wav",
+            "/media/out/secret.wav",
+        ] {
+            assert_eq!(resolver.managed(src), None, "{src}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

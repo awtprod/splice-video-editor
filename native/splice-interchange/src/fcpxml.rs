@@ -1798,19 +1798,28 @@ impl<'a> Reader<'a> {
             for param in transform.findall("param") {
                 match param.get("name") {
                     Some("position") => {
-                        let pairs = Self::keyframes(param, start, &first_word);
-                        let xs: Vec<(f64, f64)> =
-                            pairs.iter().map(|(t, v)| (*t, py::round_to(v / aspect, 6))).collect();
-                        let all = param.findall("keyframeAnimation/keyframe");
-                        let mut ys = Vec::new();
-                        for (index, (t, _)) in pairs.iter().enumerate() {
-                            let Some(key) = all.get(index) else { break };
-                            let value = key.get_or("value", "0 0");
-                            let second = value
-                                .split_whitespace()
-                                .nth(1)
-                                .ok_or_else(|| InterchangeError("list index out of range".into()))?;
-                            ys.push((*t, -py::float_text(second)?));
+                        // X and Y are read from the same key, so that a key that cannot be read is
+                        // skipped for both.
+                        let (mut xs, mut ys, mut skipped) = (Vec::new(), Vec::new(), 0);
+                        for key in param.findall("keyframeAnimation/keyframe") {
+                            let at = time(key, "time", None).ok();
+                            let mut words = key.get_or("value", "").split_whitespace();
+                            let both = words.next().zip(words.next());
+                            match (at, both.map(|(x, y)| (py::float_text(x), py::float_text(y)))) {
+                                (Some(at), Some((Ok(x), Ok(y)))) if x.is_finite() && y.is_finite() => {
+                                    let t = float_q(&(at - start));
+                                    xs.push((t, py::round_to(x / aspect, 6)));
+                                    ys.push((t, -y));
+                                }
+                                _ => skipped += 1,
+                            }
+                        }
+                        if skipped > 0 {
+                            self.warnings.push(format!(
+                                "{name}: {skipped} position keyframe{} could not be read and {} skipped.",
+                                if skipped == 1 { "" } else { "s" },
+                                if skipped == 1 { "was" } else { "were" }
+                            ));
                         }
                         set_key(&mut keys, "x", xs);
                         set_key(&mut keys, "y", ys);

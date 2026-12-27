@@ -920,12 +920,10 @@ fn media_for(
         duration: None,
         label: None,
     };
-    let head: String = path.chars().take(3).collect();
-    let local = !path.is_empty() && media::is_absolute_path(path) && !path.starts_with("\\\\") && !head.contains(':');
-    if !local {
+    let Some(local) = media::local_path_text(path, cfg!(windows)) else {
         return record;
-    }
-    let file = std::path::Path::new(path);
+    };
+    let file = std::path::Path::new(&local);
     if !file.is_file() || probing.left <= 0 {
         return record;
     }
@@ -1102,12 +1100,13 @@ pub fn read(
             return Ok((tc_start, None));
         }
         let whole = ratio::round_half_even(&rate).to_i64().unwrap_or(0);
-        let per_hour = whole * 3600 - if record_drop { (108 * whole).div_euclid(30) } else { 0 };
+        // Only a drop-frame rate drops frame numbers; `FCM: DROP FRAME` at 25 fps is plain counting.
+        let shown_drop = record_drop && drop_rate;
+        let per_hour = whole * 3600 - if shown_drop { (108 * whole).div_euclid(30) } else { 0 };
         if per_hour == 0 {
             return Err("integer division or modulo by zero".into());
         }
         let tc_start = first_record.div_euclid(per_hour) * per_hour;
-        let shown_drop = record_drop && drop_rate;
         let warning = format!(
             "A CMX3600 EDL does not record its sequence start, so Splice started the timeline at {}, the whole hour at or \
              before the first event ({}). If the sequence started elsewhere, import again with its start timecode.",
