@@ -389,6 +389,16 @@ fn every_way_to_paste_clips_takes_effect_before_the_next_key() {
                 desktop.hang();
             }
             let from = Instant::now();
+            // (The keys of the round before are let go: held down, the system sends their repeats,
+            // which do not act.)
+            let release = [Key::Home, Key::V].map(|key| Event::Key {
+                key,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+            at_once(&mut h, release);
             at_once(&mut h, paste.into_iter().chain([home()]));
             if let Some(ms) = delay {
                 run_for(&mut h, Duration::from_millis(ms));
@@ -425,7 +435,24 @@ fn every_way_to_paste_clips_takes_effect_before_the_next_key() {
     // Two in one frame are two pastes, and the keys around them keep their places.
     let end = down(Modifiers::NONE, Key::End);
     h.state_mut().dialog = None;
-    at_once(&mut h, [end.clone(), down(shift, Key::V), end, down(shift, Key::V), home()]);
+    let release =
+        |key| Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE };
+    // (Each key is let go before it is pressed again: held down, the system sends repeats, which do
+    // not act.)
+    at_once(&mut h, [Key::Home, Key::V, Key::End, Key::Escape].map(release));
+    at_once(
+        &mut h,
+        [
+            end.clone(),
+            down(shift, Key::V),
+            release(Key::V),
+            release(Key::End),
+            end,
+            down(shift, Key::V),
+            release(Key::V),
+            home(),
+        ],
+    );
     for _ in 0..3 {
         h.step();
     }

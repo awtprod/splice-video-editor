@@ -1654,29 +1654,36 @@ impl SpliceApp {
             i.events
                 .iter()
                 .filter_map(|e| match e {
-                    egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
-                        Some(((*key, *physical_key, *modifiers), None))
+                    egui::Event::Key { key, physical_key, pressed: true, repeat, modifiers } => {
+                        Some(((*key, *physical_key, *modifiers, *repeat), None))
                     }
-                    egui::Event::Paste(text) => {
-                        crate::clipboard::as_key(e, i.modifiers).map(|k| (k, Some(crate::clipboard::clips_id(text))))
-                    }
-                    e => crate::clipboard::as_key(e, i.modifiers).map(|k| (k, None)),
+                    egui::Event::Paste(text) => crate::clipboard::as_key(e, i.modifiers)
+                        .map(|(k, p, m)| ((k, p, m, false), Some(crate::clipboard::clips_id(text)))),
+                    e => crate::clipboard::as_key(e, i.modifiers).map(|(k, p, m)| ((k, p, m, false), None)),
                 })
                 .collect()
         });
         // Escape in a field only leaves it: what was typed is still to be taken from it.
         let presses = presses.into_iter().filter(|p| !(left && p.0.0 == egui::Key::Escape)).map(|p| (p, typing));
-        for (((key, physical, mods), read), typing) in presses.chain(full.into_iter().map(|k| ((k, None), false))) {
+        let full = full.into_iter().map(|(k, p, m)| (((k, p, m, false), None), false));
+        for (((key, physical, mods, repeat), read), typing) in presses.chain(full) {
             // Keys of a mode (multicam angles, trim mode) come first.
             if !typing
                 && !dialog
                 && let Some(c) = self.mode_key(key, mods)
             {
-                self.pending.push(c);
+                // (A held key goes on trimming by frames; the rest of a mode's keys act once.)
+                if !repeat || matches!(c, Command::TrimBy(_)) {
+                    self.pending.push(c);
+                }
                 continue;
             }
             let Some(action) = self.keymap.lookup(key, physical, mods) else { continue };
             if !self.dialog_allows(action) {
+                continue;
+            }
+            // A key held down acts once, except where doing it again is the point.
+            if repeat && !action.repeats() {
                 continue;
             }
             // While a text field has the keyboard only the project commands with Ctrl work.

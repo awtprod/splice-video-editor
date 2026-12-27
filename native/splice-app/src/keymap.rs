@@ -344,6 +344,35 @@ pub fn key_name(key: Key) -> &'static str {
 }
 
 impl Action {
+    /// Whether holding its key goes on doing it: stepping and seeking, nudges, slips and slides
+    /// by frame, zoom, undo and redo. Everything else (toggles, play and pause, inserts, markers,
+    /// delete, split, dialogs, saves) acts once for each press.
+    pub fn repeats(self) -> bool {
+        matches!(
+            self,
+            Action::StepBack
+                | Action::StepForward
+                | Action::StepBack5
+                | Action::StepForward5
+                | Action::PrevEdit
+                | Action::NextEdit
+                | Action::PrevMarker
+                | Action::NextMarker
+                | Action::Nudge1Back
+                | Action::Nudge1Forward
+                | Action::Nudge5Back
+                | Action::Nudge5Forward
+                | Action::SlipBack
+                | Action::SlipForward
+                | Action::SlideBack
+                | Action::SlideForward
+                | Action::ZoomIn
+                | Action::ZoomOut
+                | Action::Undo
+                | Action::Redo
+        )
+    }
+
     /// Whether it pastes the copied clips, and so waits for the clipboard first.
     pub(crate) fn pastes_clips(self) -> bool {
         matches!(self, Action::Paste | Action::PasteInsert | Action::PasteAttributes)
