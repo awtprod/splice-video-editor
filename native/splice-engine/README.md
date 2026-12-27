@@ -250,7 +250,8 @@ monitor and the export (`splice-render` `colour`).
   pixels that are nearly grey at several brightnesses: the group of colours that is big and that an
   ordinary light (amber to blue, a way to green) would make of grey, so neither a sky that a lamp's
   light turns grey nor a face is taken for it; without such pixels the colours are left alone.
-  `balance::near`: the brightnesses in seven parts and the cast of another clip as it is shown. Always
+  `balance::near`: the brightnesses in seven parts and the cast of another clip as it is shown; where
+  that comes no nearer, the clip keeps its own values. Always
   from the same start, so the answer does not depend on what the controls stood at. Black pictures and
   bars do not count. Refused in words: black, even or offline pictures, titles, adjustment clips,
   keyframes of a control that would be set, a bypassed grade.
