@@ -1452,11 +1452,21 @@ impl SpliceApp {
                                 Ok(k) => {
                                     self.keymap = Arc::new(k);
                                     self.keymap_text = text.clone();
-                                    let _ = crate::prefs::write_atomic(
+                                    match crate::prefs::write_atomic(
                                         &self.config_dir.join("keymap.txt"),
                                         text.as_bytes(),
-                                    );
-                                    keep = false;
+                                    ) {
+                                        Ok(()) => keep = false,
+                                        Err(e) => {
+                                            // (They work now; they would be gone at the next start.)
+                                            let why = format!(
+                                                "The shortcuts are in use now, but could not be saved, so they \
+                                                 will be gone when Splice is closed: {e}. Apply again to retry."
+                                            );
+                                            self.notify_failure(why.clone());
+                                            error = Some(why);
+                                        }
+                                    }
                                 }
                                 Err(e) => error = Some(e),
                             }

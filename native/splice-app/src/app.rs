@@ -360,6 +360,8 @@ pub struct SpliceApp {
     /// until the drag ends and the change is made (one undo step).
     pub mix_preview: Option<(u16, splice_model::edit::project_ops::MixPatch)>,
     pub sound_jobs: crate::sound_jobs::State,
+    /// A multicam sound sync being listened to.
+    pub multicam_listening: Option<crate::multicam::Listening>,
     pub voice: crate::voice::State,
     /// The sound of a control being dragged ([`Self::hear`]).
     pub(crate) hearing: Option<crate::hear::Hearing>,
@@ -512,11 +514,16 @@ impl SpliceApp {
         let config_dir = startup.config_dir.unwrap_or_else(crate::prefs::config_dir);
         let _ = std::fs::create_dir_all(&config_dir);
         let prefs = Prefs::load(&config_dir);
-        let keymap_text = std::fs::read_to_string(config_dir.join("keymap.txt"))
-            .ok()
-            .filter(|t| Keymap::parse(t).is_ok())
-            .map(crate::keymap::with_added_actions)
-            .unwrap_or_else(|| crate::keymap::DEFAULT_KEYMAP.to_string());
+        // A shortcuts file that cannot be read is not replaced here: it stays as it is until the
+        // user applies new shortcuts, and they are told once.
+        let (keymap_text, keymap_problem) = match std::fs::read_to_string(config_dir.join("keymap.txt")) {
+            Ok(t) => match Keymap::parse(&t) {
+                Ok(_) => (crate::keymap::with_added_actions(t), None),
+                Err(e) => (crate::keymap::DEFAULT_KEYMAP.to_string(), Some(e)),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (crate::keymap::DEFAULT_KEYMAP.to_string(), None),
+            Err(e) => (crate::keymap::DEFAULT_KEYMAP.to_string(), Some(e.to_string())),
+        };
         let keymap = Keymap::parse(&keymap_text).unwrap_or_default();
         let dock = std::fs::read_to_string(config_dir.join("layout.ron"))
             .ok()
@@ -575,6 +582,7 @@ impl SpliceApp {
             strips,
             mix_preview: None,
             sound_jobs: Default::default(),
+            multicam_listening: None,
             voice: Default::default(),
             hearing: None,
             scrubbed: None,
@@ -649,6 +657,15 @@ impl SpliceApp {
                 app.dialog = Some(Dialog::Recover);
             }
             app.offer_crash_report();
+        }
+        if let Some(why) = keymap_problem {
+            app.show_error(
+                "Your keyboard shortcuts could not be read",
+                format!(
+                    "{why}. The standard shortcuts are used. The file is left as it is until you apply new \
+                     shortcuts in Keyboard shortcuts."
+                ),
+            );
         }
         if let Some(p) = startup.project
             && let Err(e) = app.run(Command::Open(p))
@@ -812,6 +829,7 @@ impl SpliceApp {
         self.colour.balance = Default::default();
         self.hearing = None;
         self.sound_jobs.forget();
+        self.multicam_listening = None;
         self.generation += 1;
         // What was going on in the old project goes on no more.
         self.status = self.status.take().filter(|s| s.error);
@@ -1535,6 +1553,7 @@ impl SpliceApp {
         self.proxies_frame(&ctx);
         self.drops_frame(&ctx);
         self.sound_jobs_frame(&ctx);
+        self.multicam_frame(&ctx);
         self.voice_frame(&ctx);
         phases.mark("panels");
         self.show_dialog(&ctx);
@@ -1702,6 +1721,8 @@ impl SpliceApp {
         if !self.hold_keys(ctx) {
             return;
         }
+        // (Escape that gives up a drag is not for deselecting as well.)
+        let gave_up = self.cancel_timeline_drag(ctx);
         let mut full = self.full_screen.take_keys();
         let dialog = self.dialog.is_some();
         if dialog {
@@ -1722,29 +1743,37 @@ impl SpliceApp {
             i.events
                 .iter()
                 .filter_map(|e| match e {
-                    egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
-                        Some(((*key, *physical_key, *modifiers), None))
+                    egui::Event::Key { key, physical_key, pressed: true, repeat, modifiers } => {
+                        Some(((*key, *physical_key, *modifiers, *repeat), None))
                     }
-                    egui::Event::Paste(text) => {
-                        crate::clipboard::as_key(e, i.modifiers).map(|k| (k, Some(crate::clipboard::clips_id(text))))
-                    }
-                    e => crate::clipboard::as_key(e, i.modifiers).map(|k| (k, None)),
+                    egui::Event::Paste(text) => crate::clipboard::as_key(e, i.modifiers)
+                        .map(|(k, p, m)| ((k, p, m, false), Some(crate::clipboard::clips_id(text)))),
+                    e => crate::clipboard::as_key(e, i.modifiers).map(|(k, p, m)| ((k, p, m, false), None)),
                 })
                 .collect()
         });
         // Escape in a field only leaves it: what was typed is still to be taken from it.
-        let presses = presses.into_iter().filter(|p| !(left && p.0.0 == egui::Key::Escape)).map(|p| (p, typing));
-        for (((key, physical, mods), read), typing) in presses.chain(full.into_iter().map(|k| ((k, None), false))) {
+        let presses =
+            presses.into_iter().filter(|p| !((left || gave_up) && p.0.0 == egui::Key::Escape)).map(|p| (p, typing));
+        let full = full.into_iter().map(|(k, p, m)| (((k, p, m, false), None), false));
+        for (((key, physical, mods, repeat), read), typing) in presses.chain(full) {
             // Keys of a mode (multicam angles, trim mode) come first.
             if !typing
                 && !dialog
                 && let Some(c) = self.mode_key(key, mods)
             {
-                self.pending.push(c);
+                // (A held key goes on trimming by frames; the rest of a mode's keys act once.)
+                if !repeat || matches!(c, Command::TrimBy(_)) {
+                    self.pending.push(c);
+                }
                 continue;
             }
             let Some(action) = self.keymap.lookup(key, physical, mods) else { continue };
             if !self.dialog_allows(action) {
+                continue;
+            }
+            // A key held down acts once, except where doing it again is the point.
+            if repeat && !action.repeats() {
                 continue;
             }
             // While a text field has the keyboard only the project commands with Ctrl work.

@@ -117,7 +117,7 @@ pub enum Drag {
     Roll { left: ClipId, right: ClipId, at: Time },
     Slip { id: ClipId, from_x: f32, delta: Time },
     Slide { id: ClipId, from_x: f32, delta: Time },
-    Height { lane: TrackRef, from_y: f32, from_h: f32 },
+    Height { lane: TrackRef, from_y: f32, from_h: f32, was: Option<f32> },
     Transition(crate::transitions::TransitionDrag),
     Fade(crate::sound_fx::FadeDrag),
     Automation(crate::automation::PointDrag),
@@ -1084,6 +1084,13 @@ impl SpliceApp {
         });
     }
 
+    /// `delta` for the moving clips, held so that the earliest of them stops at the start of the
+    /// sequence: they all stop together and keep the spacing between them.
+    fn limit_move(&self, project: &Project, delta: Time) -> Time {
+        let earliest = self.moving_ids(project).iter().filter_map(|id| project.clip(id)).map(|c| c.start).min();
+        earliest.map_or(delta, |first| delta.max(-first))
+    }
+
     /// Clips that a move of the selection carries (the selection and, with linked selection,
     /// their link partners).
     pub fn moving_ids(&self, project: &Project) -> Vec<ClipId> {
@@ -1170,7 +1177,8 @@ impl SpliceApp {
             if let Some((lane, top)) =
                 rows.iter().zip(tops).find(|(lane, t)| (l.y - (**t + self.timeline.height(**lane))).abs() < 3.0)
             {
-                self.timeline.drag = Some(Drag::Height { lane: *lane, from_y: l.y, from_h: l.y - top });
+                let was = self.timeline.heights.get(lane).copied();
+                self.timeline.drag = Some(Drag::Height { lane: *lane, from_y: l.y, from_h: l.y - top, was });
             }
             return;
         }
@@ -1244,7 +1252,7 @@ impl SpliceApp {
                 let t = project.frame_rate.snap(self.timeline.time_at(l.x));
                 self.pending.push(Command::Seek(t));
             }
-            Drag::Height { lane, from_y, from_h } => {
+            Drag::Height { lane, from_y, from_h, .. } => {
                 let h = (from_h + l.y - from_y).clamp(MIN_TRACK_H, 240.0);
                 self.timeline.heights.insert(lane, h);
             }
@@ -1266,6 +1274,7 @@ impl SpliceApp {
                         project.frame_rate.snap(raw)
                     }
                 };
+                let delta = self.limit_move(project, delta);
                 let tops = self.timeline.row_tops(rows);
                 let row = tops
                     .iter()
@@ -1302,6 +1311,34 @@ impl SpliceApp {
         }
     }
 
+    /// Escape, or the window losing the keyboard, during a drag on the timeline: the drag is given
+    /// up and nothing is committed (a track's height goes back; a scrub just ends). Whether there
+    /// was one; the Escape that did it is then not for anything else.
+    pub(crate) fn cancel_timeline_drag(&mut self, ctx: &egui::Context) -> bool {
+        if self.timeline.drag.is_none() {
+            return false;
+        }
+        let (escape, blurred) = ctx.input(|i| {
+            let escape =
+                i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, .. }));
+            // (The event, not `focused`: that is false until a window manager says otherwise, and
+            // without one no drag would live.)
+            let blurred = i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)));
+            (escape, blurred)
+        });
+        if !(escape || blurred) {
+            return false;
+        }
+        self.timeline.snap_x = None;
+        if let Some(Drag::Height { lane, was, .. }) = self.timeline.drag.take() {
+            match was {
+                Some(h) => self.timeline.heights.insert(lane, h),
+                None => self.timeline.heights.remove(&lane),
+            };
+        }
+        escape
+    }
+
     fn timeline_release(&mut self, l: egui::Vec2, project: &Project, rows: &[TrackRef], tops: &[f32]) {
         let drag = self.timeline.drag.take();
         self.timeline.snap_x = None;
@@ -1310,6 +1347,7 @@ impl SpliceApp {
         }
         match drag {
             Some(Drag::Move { delta, rows: dr, .. }) => {
+                let delta = self.limit_move(project, delta);
                 if delta == Time::ZERO && dr == 0 {
                     return;
                 }
@@ -1345,7 +1383,7 @@ impl SpliceApp {
             Some(Drag::Fade(d)) => self.fade_release(d),
             Some(Drag::Automation(d)) => self.automation_release(d, project),
             Some(Drag::Slip { id, delta, .. }) if delta != Time::ZERO => {
-                let speed = project.clip(&id).map_or(1.0, |c| c.speed());
+                let speed = project.clip(&id).map_or(1.0, |c| slip_way(c) * c.speed());
                 let source = Time::from_secs_f64(-delta.as_secs_f64() * speed).unwrap_or(Time::ZERO);
                 self.pending.push(Command::Slip { id, delta: source });
             }
@@ -1380,6 +1418,13 @@ impl SpliceApp {
             _ => {}
         }
     }
+}
+
+/// Which way a change of a clip's source In moves its picture on the timeline: later source
+/// moves a forward clip's picture to the left, a reversed clip's to the right (so slipping goes
+/// the other way for it).
+pub(crate) fn slip_way(c: &splice_model::schema::Clip) -> f64 {
+    if c.is_reverse() { -1.0 } else { 1.0 }
 }
 
 /// The row a clip lands on when the grabbed clip moved `dr` rows (picture rows count upwards
