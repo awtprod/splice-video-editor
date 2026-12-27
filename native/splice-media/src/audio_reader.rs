@@ -280,6 +280,13 @@ impl AudioReader {
         }
     }
 
+    /// The sample (at the output rate) the stream's sound ends at, once a read has come to it: from
+    /// there on `read` gives silence that is not in the file.
+    pub fn sound_end(&self) -> Option<i64> {
+        let end = i128::from(self.src.end?) * i128::from(self.out_rate);
+        i64::try_from((end + i128::from(self.in_rate) - 1).div_euclid(i128::from(self.in_rate))).ok()
+    }
+
     /// Fills `out` (interleaved, [`AudioReader::channels`] per frame) with the next samples and
     /// advances. Always fills the whole buffer: silence before the stream starts and after it
     /// ends. Returns whether any of it was past the stream's end (not: whether the file is read to
