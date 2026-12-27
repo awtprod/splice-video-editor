@@ -1160,3 +1160,53 @@ fn three_hundred_clips_of_6k() {
     assert!(slowest < Duration::from_millis(400), "{slowest:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A queued proxy of a RAW clip that has a camera's proxy attached still has the clip's own RAW
+/// settings (the look asked for was dropped: the attachment changed the key it was looked up by).
+#[test]
+fn a_queued_proxy_keeps_the_clips_raw_settings_when_a_proxy_is_attached() {
+    use splice_app::proxies::Do as ProxiesDo;
+    let _one = serial();
+    let dir = common::scratch("raw-looks-attached");
+    let raw_file = dir.join("A001.braw");
+    let cam_proxy = dir.join("A001_proxy.mov");
+    std::fs::write(&raw_file, b"fake braw").unwrap();
+    std::fs::write(&cam_proxy, b"fake proxy").unwrap();
+    let v = json!({
+        "name": "RawShow", "width": 1920, "height": 1080, "fps": 24,
+        "media": [{
+            "id": "m1", "name": "A001.braw",
+            "src": raw_file.to_string_lossy(), "path": raw_file.to_string_lossy(),
+            "type": "video", "duration": 2.0, "raw": true,
+            "spliceAttachedProxy": {
+                "path": cam_proxy.to_string_lossy(),
+                "of": "A001.braw", "original": "9-0-00", "film": "10-0-00"
+            }
+        }],
+        "clips": [{
+            "id": "c1", "mediaId": "m1", "type": "video", "track": 1,
+            "start": 0.0, "duration": 2.0, "in": 0.0,
+            "rawSettings": {"iso": 1600}
+        }]
+    });
+    let project =
+        splice_model::ValidProject::check(splice_model::migrate::open_any(&v.to_string()).unwrap().project).unwrap();
+    let file = dir.join("raw.splice");
+    splice_app::document::write_project(&file, &project).unwrap();
+    let mut app = common::app(&dir);
+    app.run(Command::Open(file)).unwrap();
+    app.run(Command::Proxies(ProxiesDo::Pause(true))).unwrap();
+    app.run(Command::Proxies(ProxiesDo::Make(vec![MediaId::from("m1")]))).unwrap();
+    // Dropping the app writes the paused queue beside the settings.
+    drop(app);
+    let mut queued = String::new();
+    for entry in std::fs::read_dir(dir.join("config")).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("proxies") && name.ends_with(".json") {
+            queued += &std::fs::read_to_string(entry.path()).unwrap();
+        }
+    }
+    assert!(queued.contains("A001.braw"), "a job is queued: {queued}");
+    assert!(queued.contains("spliceAttachedProxy"), "the proxy is attached to the item: {queued}");
+    assert!(queued.contains("1600"), "with the clip's own ISO: {queued}");
+}
