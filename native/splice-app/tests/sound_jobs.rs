@@ -301,6 +301,15 @@ fn music_is_ducked_by_the_window_and_ducked_again_in_place_of_it() {
     let first = now.iter().find(|p| p.time > secs(2.9)).unwrap();
     let line = 80.0 - 60.0 * first.time.as_secs_f64() / 14.0;
     assert!(first.time <= secs(3.0) && (first.value - line * 10f64.powf(-0.3)).abs() < 0.01, "{first:?}");
+    // The speech changed while it is listened to: it is not ducked by where it was.
+    click(&mut h, Role::Button, "Duck again");
+    let speech = h.state().doc.project().clips.iter().find(|c| c.track.signed() == -1).unwrap().id.clone();
+    h.state_mut().run(Command::MoveClips(vec![Move { id: speech, start: secs(2.0), track: -1 }])).unwrap();
+    listen(&mut h);
+    let said = h.state().status.as_ref().unwrap().text.clone();
+    assert!(said.contains("A1 was changed while it was listened to. Duck again."), "{said}");
+    assert_eq!(points(&h), now);
+    h.state_mut().run(Command::Action(Action::Undo)).unwrap();
     click(&mut h, Role::Button, "Remove ducking");
     assert_eq!(points(&h).len(), 2);
     for _ in 0..4 {

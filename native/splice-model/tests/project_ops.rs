@@ -390,6 +390,17 @@ fn track_automation_is_kept_in_order_and_in_range() {
     assert_eq!(keys.volume, Some(vec![at(0, 100.0), at(2, 50.0)]));
     assert_eq!(keys.pan, Some(vec![at(1, -100.0)]));
     reopens(&set);
+    // Which points ducking made is kept in the file, and is true or false there.
+    let made = AutomationPoint { duck: Some(true), ..at(3, 10.0) };
+    let ducked = po::set_track_automation(&set, 1, false, vec![at(0, 100.0), made], ctx()).unwrap().unwrap();
+    reopens(&ducked);
+    let mut v = base();
+    v["trackMix"] = json!({"-1": {"keyframes": {"volume": [{"time": 1, "value": 50, "duck": true}]}}});
+    let read = open(&v).track_mix.as_ref().unwrap()["-1"].keyframes.clone().unwrap().volume.unwrap();
+    assert_eq!(read[0].duck, Some(true));
+    v["trackMix"]["-1"]["keyframes"]["volume"][0]["duck"] = json!("yes");
+    let e = import_reference(&v, ImportOptions::default()).and_then(|i| i.valid()).unwrap_err();
+    assert_eq!(e.message, "In track volume keyframes, \"duck\" is true or false.");
     let none = po::set_track_automation(&set, 1, true, Vec::new(), ctx()).unwrap().unwrap();
     let none = po::set_track_automation(&none, 1, false, Vec::new(), ctx()).unwrap().unwrap();
     assert!(none.track_mix.is_none(), "no points: the fader and the pan apply again");
