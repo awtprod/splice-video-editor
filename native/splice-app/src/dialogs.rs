@@ -906,12 +906,7 @@ impl SpliceApp {
 
     /// New project (asks about unsaved changes first).
     pub fn ask_new_project(&mut self) {
-        self.raw_settle();
-        if self.doc.dirty() {
-            self.dialog = Some(Dialog::Unsaved(Then::NewProject));
-        } else {
-            self.continue_with(Then::NewProject);
-        }
+        self.leave_for(Then::NewProject);
     }
 
     /// Carries on after the unsaved-changes prompt.
@@ -1059,11 +1054,7 @@ impl SpliceApp {
                     b.error = Some("Choose an .fcpxml, .xml, .edl or .otio timeline file.".into());
                     return false;
                 };
-                if self.doc.dirty() {
-                    self.dialog = Some(Dialog::Unsaved(Then::ImportTimeline(p)));
-                } else {
-                    self.pending.push(Command::ImportTimeline(p));
-                }
+                self.leave_for(Then::ImportTimeline(p));
             }
             Purpose::ImportCaptions => {
                 let Some(p) = chosen.into_iter().find(|p| b.entry_kind(p) == Some(false)) else {
@@ -1484,11 +1475,7 @@ impl SpliceApp {
                         }
                     }
                     if let Some(i) = chosen {
-                        if self.doc.dirty() {
-                            self.dialog = Some(Dialog::Unsaved(Then::Recover(i)));
-                        } else {
-                            self.pending.push(Command::Recover(i));
-                        }
+                        self.leave_for(Then::Recover(i));
                         keep = false;
                     }
                     ui.horizontal(|ui| {

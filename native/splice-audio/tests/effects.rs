@@ -539,3 +539,90 @@ fn only_levels_and_settings_are_taken_in_place() {
         assert!(m.retune(plan, |_| (1.0, 1.0)), "{what}: taken in place");
     }
 }
+
+/// Up drifts to one side and down to the other: changed from down to up in the middle of a jump,
+/// the reader would run past the newest sound into what was written a tenth of a second before.
+#[test]
+fn pitch_changed_from_down_to_up_plays_nothing_old() {
+    use splice_audio::dsp::pitch::{Pitch, PitchSettings};
+    let (down, up) = (PitchSettings { semitones: -12.0 }, PitchSettings { semitones: 12.0 });
+    // (The burst is over in what comes out after its length, the delay and a jump's reach back.)
+    for (from, to, first) in [(down, up, 4600), (up, down, 5200)] {
+        for low in [20.0, 27.0, 35.0] {
+            // (Low, so that a jump goes far: to where the same part of the wave comes again.)
+            let mut x = tone(4000.0, 0.9, 0.2);
+            x[2200..].copy_from_slice(&tone(low, 0.05, 0.2)[2200..]);
+            let x: Vec<f64> = x.iter().map(|x| *x as f64).collect();
+            let mut p = Pitch::new(&from, R, 1);
+            p.process(&mut [x[..first].to_vec()], first);
+            for change in (first..6400).step_by(40) {
+                let mut after = [x[change..change + 1500].to_vec()];
+                p.retuned(&to, R).process(&mut after, 1500);
+                let most = after[0].iter().fold(0f64, |m, x| m.max(x.abs()));
+                assert!(most < 0.08, "{} to {} at {change}, {low} Hz: {most:.3}", from.semitones, to.semitones);
+                p.process(&mut [x[change..change + 40].to_vec()], 40);
+            }
+        }
+    }
+}
+
+/// Pitch reads ahead, but not into what was trimmed off after the clip's end.
+#[test]
+fn pitch_plays_nothing_of_what_was_trimmed_off() {
+    let mut x = tone(200.0, 0.01, 2.0);
+    let end = at(1.0);
+    x[end..].copy_from_slice(&tone(1000.0, 0.8, 1.0));
+    for more in [json!({}), json!({"speed": 1.5})] {
+        for semitones in [-12.0, -3.0, 5.0] {
+            let mut c = clip(0.0, 1.0, json!({"pitch": {"semitones": semitones}}));
+            c.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            let mut x = x.clone();
+            if more.get("speed").is_some() {
+                // (The clip then ends 1.5 s into its source.)
+                x[end..at(1.5)].copy_from_slice(&tone(200.0, 0.01, 0.5));
+            }
+            let y = render(plan(json!([c]), json!({}), Value::Null), x, 1.0);
+            let most = y.iter().fold(0f32, |m, x| m.max(x.abs()));
+            assert!(most < 0.03, "{semitones} semitones, {more}: {most}");
+            // And the clip's own sound goes on to its end.
+            assert!(rms(&y[at(0.9)..at(0.97)]) > 0.004, "{semitones} semitones, {more}");
+        }
+    }
+}
+
+/// A fader that is held (a trim) while other settings are taken in place: the trim is of the new
+/// sound once, and what fades out is as loud as it was.
+#[test]
+fn a_change_in_place_under_a_held_fader_steps_nowhere() {
+    let level = |v: f64, fx: Value| {
+        let mut c = clip(0.0, 2.0, fx);
+        c["volume"] = json!(v);
+        plan(json!([c]), json!({}), Value::Null)
+    };
+    let steady = vec![0.2f32; at(2.0)];
+    // (A limiter that does nothing: the clip then has a tail's way through the mix.)
+    for fx in [json!({}), json!({"limiter": {"ceiling": 0}})] {
+        for (was, now) in [(2.0, 2.0), (2.0, 0.0), (0.0, 1.0), (1.0, 1.5)] {
+            let mut m = mixer(level(100.0, fx.clone()), steady.clone());
+            let mut out = vec![vec![0f32; 256]; 2];
+            m.set_trims(&[(was, was)]);
+            (0..40).for_each(|i| m.render(i * 256, &mut out, 256).unwrap());
+            assert!((out[0][255] - 0.2 * was).abs() < 1e-3, "{}", out[0][255]);
+            assert!(m.retune(level(50.0, fx.clone()), |_| (now, now)));
+            let mut y = vec![out[0][255]];
+            for i in 40..60 {
+                m.render(i * 256, &mut out, 256).unwrap();
+                y.extend_from_slice(&out[0]);
+            }
+            let (a, b) = (0.2 * was, 0.1 * now);
+            assert!((y[y.len() - 1] - b).abs() < 1e-3, "{fx} {was} to {now}: ends at {}", y[y.len() - 1]);
+            let step = y.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+            assert!(step < 0.003, "{fx} {was} to {now}: a step of {step}");
+            // (What is in the limiter still has the clip's old level, under the new fader.)
+            let within = if fx.get("limiter").is_some() { 0.2 * now } else { b };
+            let (low, high) = (a.min(b) - 1e-3, a.max(b).max(within) + 1e-3);
+            let far = y.iter().fold((f32::MAX, f32::MIN), |f, x| (f.0.min(*x), f.1.max(*x)));
+            assert!(far.0 > low && far.1 < high, "{fx} {was} to {now}: from {} to {}", far.0, far.1);
+        }
+    }
+}

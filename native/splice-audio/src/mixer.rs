@@ -284,6 +284,9 @@ struct TrackBus {
     /// Lines the track up with the one whose effects delay it most.
     lag: Option<[std::collections::VecDeque<f32>; 2]>,
     buf: [Vec<f32>; 2],
+    /// While a [`Mixer::retune`] fades: what is left of the sound before it, at the trim it was
+    /// heard with (`buf` gets the new trim).
+    was: [Vec<f32>; 2],
     /// The largest absolute sample of the track's sum (after its effects) since
     /// [`Mixer::take_track_peaks`] last read it.
     peak: f32,
@@ -379,6 +382,7 @@ impl Mixer {
                     fx: FxChain::new(t.fx.clone(), rate, 2, BLOCK),
                     lag: lag_line(lags[&key]),
                     buf: [vec![0.0; BLOCK], vec![0.0; BLOCK]],
+                    was: [vec![0.0; BLOCK], vec![0.0; BLOCK]],
                     peak: 0.0,
                     trim: (1.0, 1.0),
                     applied: (1.0, 1.0),
@@ -668,8 +672,9 @@ impl Mixer {
             }
         }
         for t in self.tracks.values_mut() {
-            t.buf[0][..n].fill(0.0);
-            t.buf[1][..n].fill(0.0);
+            for c in t.buf.iter_mut().chain(&mut t.was) {
+                c[..n].fill(0.0);
+            }
         }
         let provider = self.provider.clone();
         let fade = self.fade.map(|at| Fade { at, of: fade_samples(rate) });
@@ -684,7 +689,7 @@ impl Mixer {
             let m = k1 - k0;
             let Some(bus) = self.tracks.get_mut(&a.ev.track) else { continue };
             let made = if a.after.is_some() {
-                ring(a, &*provider, rate, k0 as i64, m, fade, &mut bus.buf, off)
+                ring(a, &*provider, rate, k0 as i64, m, fade, (&mut bus.buf, &mut bus.was), off)
             } else {
                 produce(a, &*provider, rate, k0 as i64, m, fade)
             };
@@ -702,7 +707,7 @@ impl Mixer {
                 warnings.extend(span.reader.take_warnings());
             }
             if a.after.is_none() {
-                mix_event(a, k0 as i64, m, rate as f64, &mut bus.buf, off, fade);
+                mix_event(a, k0 as i64, m, rate as f64, (&mut bus.buf, &mut bus.was), off, fade);
             }
         }
         self.warnings.extend(warnings);
@@ -730,6 +735,11 @@ impl Mixer {
                 let (tl, tr) = bus.trim;
                 bus.buf[0][..n].iter_mut().for_each(|x| *x *= tl);
                 bus.buf[1][..n].iter_mut().for_each(|x| *x *= tr);
+            }
+            if fade.is_some() {
+                for (x, was) in bus.buf.iter_mut().zip(&bus.was) {
+                    x[..n].iter_mut().zip(was).for_each(|(x, was)| *x += was);
+                }
             }
             {
                 let [l, r] = &mut bus.buf;
@@ -876,6 +886,11 @@ fn feed(a: &mut Active, k0: i64, m: usize, fade: Option<Fade>) -> Result<(), Err
         }
     }
     if let Some(fx) = &mut a.fx {
+        // Pitch plays from up to its reach ahead: not what was trimmed off after the clip's end.
+        if fx.settings().pitch.is_some() {
+            let live = (a.stop - a.first - k0).clamp(0, m as i64) as usize;
+            a.sig.iter_mut().for_each(|c| c[live..m].fill(0.0));
+        }
         let place = fade.map_or(usize::MAX - BLOCK, |f| f.at);
         let (l, r) = a.sig.split_at_mut(1);
         if ch == 1 {
@@ -932,6 +947,9 @@ impl Gains<'_> {
     }
 }
 
+/// A track's sum, and what a [`Mixer::retune`] still fades out of it.
+type Sum<'a> = (&'a mut [Vec<f32>; 2], &'a mut [Vec<f32>; 2]);
+
 /// `old` into `new`, `at` samples into the fade.
 #[inline]
 fn faded(old: (f64, f64), new: (f64, f64), part: f64) -> (f64, f64) {
@@ -939,7 +957,7 @@ fn faded(old: (f64, f64), new: (f64, f64), part: f64) -> (f64, f64) {
 }
 
 /// Level, envelope and pan; adds the event into the track bus at `off`.
-fn mix_event(a: &Active, k0: i64, m: usize, rate: f64, bus: &mut [Vec<f32>; 2], off: usize, fade: Option<Fade>) {
+fn mix_event(a: &Active, k0: i64, m: usize, rate: f64, (bus, was): Sum, off: usize, fade: Option<Fade>) {
     let mono = a.span.as_ref().is_some_and(|s| s.channels == 1);
     let new = Gains::new(&a.ev, mono, rate);
     let old = a.old.as_ref().zip(fade).map(|((ev, trim), f)| (Gains::new(ev, mono, rate), *trim, f));
@@ -948,9 +966,11 @@ fn mix_event(a: &Active, k0: i64, m: usize, rate: f64, bus: &mut [Vec<f32>; 2], 
         let x = (a.sig[0][i], if mono { 0.0 } else { a.sig[1][i] });
         let (mut l, mut r) = new.whole(k, x);
         if let Some((old, trim, f)) = &old {
+            let part = fade_part(f.at + i, f.of);
             let (ol, or) = old.whole(k, x);
-            let was = (ol * trim.0 as f64, or * trim.1 as f64);
-            (l, r) = faded(was, (l, r), fade_part(f.at + i, f.of));
+            was[0][off + i] += (ol * trim.0 as f64 * (1.0 - part)) as f32;
+            was[1][off + i] += (or * trim.1 as f64 * (1.0 - part)) as f32;
+            (l, r) = (l * part, r * part);
         }
         bus[0][off + i] += l as f32;
         bus[1][off + i] += r as f32;
@@ -968,7 +988,7 @@ fn ring(
     k0: i64,
     m: usize,
     fade: Option<Fade>,
-    bus: &mut [Vec<f32>; 2],
+    (bus, was): Sum,
     off: usize,
 ) -> Result<bool, Error> {
     let Some(mut after) = a.after.take() else { return Ok(false) };
@@ -1012,8 +1032,11 @@ fn ring(
         let x = (a.sig[0][i], if mono { 0.0 } else { a.sig[1][i] });
         let (mut l, mut r) = one(&new, k, x);
         if let Some((old, trim, f)) = &old {
+            let part = fade_part(f.at + i, f.of);
             let (ol, or) = one(old, k, x);
-            (l, r) = faded((ol * trim.0 as f64, or * trim.1 as f64), (l, r), fade_part(f.at + i, f.of));
+            was[0][off + i] += (ol * trim.0 as f64 * (1.0 - part)) as f32;
+            was[1][off + i] += (or * trim.1 as f64 * (1.0 - part)) as f32;
+            (l, r) = (l * part, r * part);
         }
         bus[0][off + i] += l as f32;
         bus[1][off + i] += r as f32;
