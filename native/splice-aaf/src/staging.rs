@@ -331,10 +331,12 @@ const JOURNAL: &str = "journal";
 /// to `beside` (best effort: it only makes a later report clearer).
 fn note(root: &Path, n: usize, destination: &Path, beside: Option<&Path>) {
     use std::io::Write;
+    // (From the root: the export that reads this may run in another folder.)
+    let full = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()).display().to_string();
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(root.join(JOURNAL)) {
         let line = match beside {
-            Some(b) => format!("{n}\t{}\t{}", destination.display(), b.display()),
-            None => format!("{n}\t{}", destination.display()),
+            Some(b) => format!("{n}\t{}\t{}", full(destination), full(b)),
+            None => format!("{n}\t{}", full(destination)),
         };
         let _ = writeln!(f, "{line}").and_then(|_| f.sync_all());
     }

@@ -20,7 +20,8 @@ says how it counts them is expected at its place in files with clip markers, and
 An EDL that declares ``FCM: DROP FRAME`` and is read at a rate without drop frames is another
 recorded divergence: the reference starts its sequence at the hour less the frames a drop-frame
 count would skip (every clip 3.6 s late at 25 fps), the native import counts plainly. Such an import
-that differs is counted as recorded.
+that differs is read again by the reference as ``NON-DROP FRAME``; only when that is what the native
+import gave is it counted as recorded.
 """
 import json
 import math
@@ -148,6 +149,13 @@ def drop_frame_at_plain_rate(request):
         return sequence_rate(request['options'].get('fps', 25)) not in DROP_FRAME_RATES
     except (ValueError, TypeError, ArithmeticError, ZeroDivisionError):
         return False
+
+
+def plainly_counted(request):
+    """What the reference reads from an EDL whose ``FCM`` lines say non-drop."""
+    from interchange import api
+    text = re.sub(r'^FCM:.*$', 'FCM: NON-DROP FRAME', request['text'], flags=re.M | re.I)
+    return reference(lambda: api.import_timeline(request['filename'], text, request['options']))
 
 
 def first_difference(a, b, path='$'):
@@ -423,7 +431,7 @@ def main():
         for name, ref, nat, request in zip(names, refs, results, requests):
             checked += 1
             if not same(ref, nat, request["text"]):
-                if drop_frame_at_plain_rate(request):
+                if drop_frame_at_plain_rate(request) and same(plainly_counted(request), nat, request["text"]):
                     recorded_edl.append(name)
                     continue
                 differences.append((name, (first_difference(ref, nat) or f'{ref.get("error")!r}\n    != {nat.get("error")!r}')
