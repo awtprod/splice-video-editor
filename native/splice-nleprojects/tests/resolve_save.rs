@@ -1096,3 +1096,53 @@ fn deleting_one_half_of_a_link_unlinks_the_other() {
         assert_eq!(links_in(&out, kept), Vec::<String>::new(), "{tag}: {report}");
     }
 }
+
+/// The reference's retime map for a clip at `speed`, made by its own fixture module.
+fn retime_map(speed: f64) -> Vec<u8> {
+    let code = format!(
+        "import sys; sys.path.insert(0, sys.argv[1]); import resolve_fixtures as f; sys.stdout.buffer.write(f.retimed({speed}))"
+    );
+    let out = Command::new(if cfg!(windows) { "python" } else { "python3" })
+        .args(["-c", &code])
+        .arg(repo().join("tests"))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    out.stdout
+}
+
+fn in_of(db: &Path, id: &str) -> Option<String> {
+    let conn = Connection::open(db).unwrap();
+    conn.query_row("SELECT \"In\" FROM Sm2TiItem WHERE Sm2TiItem_id = ?", [id], |r| r.get(0)).unwrap()
+}
+
+/// A slip (the in point changed, the length kept) of a clip whose retime map is an identity map of
+/// any length is written; of a clip that is really retimed it is named, not dropped.
+#[test]
+fn a_slip_is_written_for_an_identity_map_and_named_for_a_retime() {
+    let long_identity: Vec<u8> = std::iter::once(2u8).chain([0u8; 16]).collect();
+    for (tag, map, written) in [("slip-identity", long_identity, true), ("slip-retimed", retime_map(2.0), false)] {
+        let Some(fx) = fixture(tag, false) else { return };
+        let item = fx.pictures()[0].clone();
+        let before = in_of(&fx.db, &item);
+        fx.change_seed(|c| {
+            c.execute("UPDATE Sm2TiItem SET MediaTimemapBA = ? WHERE Sm2TiItem_id = ?", rusqlite::params![map, item])
+                .unwrap();
+        });
+        let mut project = fx.project();
+        let fps = project["fps"].as_f64().unwrap();
+        let clip =
+            project["clips"].as_array_mut().unwrap().iter_mut().find(|c| c["resolveItemId"] == json!(item)).unwrap();
+        // Only the in point moves; a retimed clip is not asked for a speed change.
+        clip["in"] = json!(clip["in"].as_f64().unwrap() + 1.0 / fps);
+        let report = fx.save(&fx.payload(&project, "Slip", true), Hooks::default()).unwrap();
+        let now = in_of(&path_of(&report), &item);
+        if written {
+            assert_ne!(now, before, "{report}");
+            assert!(line(&report, "Changes to the in point").is_none(), "{report}");
+        } else {
+            assert_eq!(now, before);
+            assert!(line(&report, "Changes to the in point of retimed").is_some(), "{report}");
+        }
+    }
+}

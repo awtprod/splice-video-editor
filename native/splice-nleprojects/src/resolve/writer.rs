@@ -1913,8 +1913,7 @@ impl<'w, 's> Writer<'w, 's> {
                 num("duration") * rate,
                 (if truthy(clip.get("in")) { num("in") } else { 0.0 }) * rate,
             );
-            let timemap = rows::get(&row, "MediaTimemapBA");
-            let retimed = *timemap != Value::Null && !matches!(timemap, Value::Blob(b) if b.len() == 9);
+            let retimed = is_retimed(&row);
             if old.0.is_none_or(|o| ((o - timeline.start as f64) - exact.0).abs() > EPSILON) || start != timeline.start
             {
                 update.insert("Start".into(), Value::Text((start + rel).to_string()));
@@ -1940,7 +1939,14 @@ impl<'w, 's> Writer<'w, 's> {
             if let Some(o) = old.2 {
                 if (o - exact.2).abs() > EPSILON {
                     if retimed || !media_item {
-                        if !retimed {
+                        if retimed {
+                            self.report.at(
+                                NOT_WRITTEN,
+                                "Changes to the in point of retimed (speed-changed) Resolve clips (the clip keeps \
+                                 Resolve's in point)",
+                                place.clone(),
+                            );
+                        } else {
                             self.report.at(
                                 NOT_WRITTEN,
                                 "Changes to the in point of generators and titles",
@@ -2140,10 +2146,7 @@ impl<'w, 's> Writer<'w, 's> {
         let changed = |field: &str, default: Option<Json>| !same(&now(field, default.clone()), &was(field, default));
         let mut lines: Vec<(String, String)> = Vec::new();
         let mut add = |what: &str, p: String| lines.push((what.to_string(), p));
-        let retimed_seed = seed.is_some_and(|r| {
-            let t = rows::get(r, "MediaTimemapBA");
-            *t != Value::Null && !matches!(t, Value::Blob(b) if b.len() == 9)
-        });
+        let retimed_seed = seed.is_some_and(is_retimed);
         if seed.is_some() && !retimed_seed && (changed("speed", None) || changed("reverse", None)) {
             add("Speed changes and reversed clips", place.into());
         } else if seed.is_some() && retimed_seed && (changed("speed", None) || changed("reverse", None)) {
@@ -3408,6 +3411,17 @@ fn components(placed: &[Placed]) -> HashMap<String, BTreeSet<String>> {
         out.insert((*i).clone(), groups[&r].clone());
     }
     out
+}
+
+/// Whether a clip's retime map really retimes it: the importer's own decoder tells (a map of any
+/// length that is an identity map plays at full speed), and one it cannot read counts as a retime.
+fn is_retimed(row: &Row) -> bool {
+    match rows::get(row, "MediaTimemapBA") {
+        Value::Null => false,
+        Value::Blob(b) if b.is_empty() => false,
+        Value::Blob(b) => !matches!(blobs::timemap(b), Ok(blobs::Timemap::Identity)),
+        _ => true,
+    }
 }
 
 fn imported_item(row: &Row, timeline: &Timeline) -> bool {
