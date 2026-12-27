@@ -77,6 +77,28 @@ pub struct Foreign {
     pub path: PathBuf,
     /// The sequence or timeline opened.
     pub index: i64,
+    /// What the Premiere project's file held when Splice last read or wrote it.
+    pub disk: Option<OnDisk>,
+}
+
+/// What a Premiere project's file held when Splice last read or wrote it: a save back replaces
+/// only that, never a version another program saved since.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OnDisk {
+    /// The SHA-256 of the file's bytes (lower-case hex).
+    pub sha256: String,
+    /// Whether this document wrote those bytes itself: replacing them needs no new copy.
+    pub ours: bool,
+    /// The copy that holds the file as it was when it was opened, once one is kept.
+    pub backup: Option<PathBuf>,
+}
+
+/// What a save back wrote.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Saved {
+    pub path: PathBuf,
+    /// What the file holds now (and the copy of the version it replaced).
+    pub disk: OnDisk,
 }
 
 /// What a foreign project holds, to choose from.
@@ -103,7 +125,7 @@ pub struct Opened {
 pub enum Outcome {
     Inspected(Result<Inspected, String>),
     Opened(Result<Opened, String>),
-    PremiereSaved(Result<PathBuf, String>),
+    PremiereSaved(Result<Saved, String>),
     Turnover(Result<TurnoverReport, String>),
     /// A timeline export made in memory (written once checked).
     TimelineExported(Result<Box<crate::timeline_io::Made>, String>),
@@ -320,6 +342,11 @@ pub fn open(path: &Path, index: i64, keep: Option<&Path>) -> Result<Opened, Stri
     let kind = kind_of(path)?;
     let mut value =
         splice_nleprojects::cli::open_any(path, &options(index)).map_err(|e| format!("{}: {e}", path.display()))?;
+    // The file as it was read (the project carries those very bytes).
+    let disk = (kind == Kind::Premiere)
+        .then(|| splice_nleprojects::premiere::original_sha256(&value))
+        .flatten()
+        .map(|sha256| OnDisk { sha256, ours: false, backup: None });
     if kind == Kind::Premiere {
         splice_nleprojects::premiere::mark_cuts(&mut value);
     }
@@ -346,7 +373,7 @@ pub fn open(path: &Path, index: i64, keep: Option<&Path>) -> Result<Opened, Stri
     }
     notes.extend(imported.report.notes.iter().cloned());
     let project = imported.valid().map_err(|e| format!("{}: {}", path.display(), e.message))?;
-    Ok(Opened { foreign: Foreign { kind, path: path.to_path_buf(), index }, project, notes })
+    Ok(Opened { foreign: Foreign { kind, path: path.to_path_buf(), index, disk }, project, notes })
 }
 
 /// The reference-shaped project the interchange crates read, with every media item's file
@@ -370,59 +397,85 @@ pub fn reference_json(project: &ValidProject, base: Option<&Path>) -> Json {
     v
 }
 
-/// Makes sure a usable copy of `dest` as it was is kept before it is replaced: an existing
-/// backup must be a file that reads as a Premiere project; otherwise one is written beside it
-/// (synced, renamed into place, for the same users as `dest`) and read back equal to `dest`. Any
-/// doubt refuses the save.
-fn ensure_backup(dest: &Path) -> Result<(), String> {
-    let backup = premiere_backup(dest);
-    let shown = backup.display();
-    if backup.symlink_metadata().is_ok() {
-        let usable = backup.is_file()
-            && std::fs::read(&backup)
-                .ok()
-                .is_some_and(|b| splice_nleprojects::premiere::open_project(&b, 0, &Default::default()).is_ok());
-        if !usable {
-            return Err(format!(
-                "{shown} is in the way of the backup and is not a readable Premiere project (a folder, or an \
-                 incomplete copy): move it away and save back again. {} was not changed.",
-                dest.display()
-            ));
+/// How many copies of earlier versions are kept beside a Premiere project, the first one named
+/// by [`premiere_backup`].
+pub const BACKUP_COPIES: u32 = 99;
+
+/// Holds `current`, the bytes of `dest` about to be replaced, in a copy beside it, and returns
+/// that copy: the first `<name>.before-splice.prproj`, `-2`, `-3`... that already holds exactly
+/// these bytes, or else the first that is free (written synced, renamed into place, for the same
+/// users as `dest`, and read back equal). Never overwrites or deletes a copy; one that is not a
+/// readable Premiere project (a folder, an incomplete copy) refuses the save, `dest` untouched.
+fn keep_replaced(dest: &Path, current: &[u8]) -> Result<PathBuf, String> {
+    for n in 1..=BACKUP_COPIES {
+        let backup = premiere_backup_numbered(dest, n);
+        let shown = backup.display();
+        if backup.symlink_metadata().is_ok() {
+            let held = if backup.is_file() { std::fs::read(&backup).ok() } else { None };
+            match held {
+                Some(b) if b == current => return Ok(backup),
+                Some(b) if splice_nleprojects::premiere::open_project(&b, 0, &Default::default()).is_ok() => continue,
+                _ => {
+                    return Err(format!(
+                        "{shown} is in the way of the backup and is not a readable Premiere project (a folder, or \
+                         an incomplete copy): move it away and save back again. {} was not changed.",
+                        dest.display()
+                    ));
+                }
+            }
         }
-        return Ok(());
+        let name = backup.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let temp = backup.with_file_name(format!(".{name}.{}.partial", std::process::id()));
+        let written = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = splice_media::place::create(&temp, dest)?;
+            f.write_all(current)?;
+            f.sync_all()?;
+            drop(f);
+            splice_media::place::like(&temp, dest);
+            // A copy that appeared meanwhile is never replaced.
+            splice_media::place::place_new(&temp, &backup)
+        })();
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&temp);
+            if backup.symlink_metadata().is_ok() {
+                // Taken by another program since it was looked at: look again from this one.
+                return keep_replaced(dest, current);
+            }
+            return Err(format!("Could not keep a copy of {} first ({e}); it was not changed.", dest.display()));
+        }
+        if std::fs::read(&backup).ok().as_deref() != Some(current) {
+            return Err(format!("The copy {shown} does not read back as written; {} was not changed.", dest.display()));
+        }
+        return Ok(backup);
     }
-    let original = std::fs::read(dest).map_err(|e| format!("Could not read {}: {e}", dest.display()))?;
-    let name = backup.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let temp = backup.with_file_name(format!(".{name}.{}.partial", std::process::id()));
-    let written = (|| -> std::io::Result<()> {
-        use std::io::Write;
-        let mut f = splice_media::place::create(&temp, dest)?;
-        f.write_all(&original)?;
-        f.sync_all()?;
-        drop(f);
-        splice_media::place::like(&temp, dest);
-        std::fs::rename(&temp, &backup)
-    })();
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&temp);
-        return Err(format!("Could not keep a copy of {} first ({e}); it was not changed.", dest.display()));
-    }
-    if std::fs::read(&backup).ok().as_deref() != Some(original.as_slice()) {
-        return Err(format!("The copy {shown} does not read back as written; {} was not changed.", dest.display()));
-    }
-    Ok(())
+    Err(format!(
+        "{} already has {BACKUP_COPIES} copies of earlier versions beside it: move some away and save back again. It \
+         was not changed.",
+        dest.display()
+    ))
 }
 
 /// The copy a first save back keeps of the Premiere project as it was.
 pub fn premiere_backup(path: &Path) -> PathBuf {
+    premiere_backup_numbered(path, 1)
+}
+
+/// Copy `n` of the earlier versions kept beside a Premiere project: `<name>.before-splice.prproj`,
+/// then `<name>.before-splice-2.prproj`, `-3`...
+pub fn premiere_backup_numbered(path: &Path, n: u32) -> PathBuf {
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    path.with_file_name(format!("{stem}.before-splice.prproj"))
+    if n <= 1 {
+        path.with_file_name(format!("{stem}.before-splice.prproj"))
+    } else {
+        path.with_file_name(format!("{stem}.before-splice-{n}.prproj"))
+    }
 }
 
 /// Saves `project` back into the Premiere project `dest` it was opened from (blocking): the
 /// original carried in the project is edited, checked to read back, and replaces `dest` in one
-/// rename; the first time, `dest` is copied aside first ([`premiere_backup`]). A refusal writes
-/// nothing.
+/// rename; the version replaced is kept beside it first ([`premiere_backup`]). A refusal writes
+/// nothing. The file must still be as the project was opened from it.
 pub fn save_premiere(project: &ValidProject, dest: &Path, index: i64) -> Result<PathBuf, String> {
     save_premiere_in(project, dest, index, None)
 }
@@ -436,6 +489,20 @@ pub fn save_premiere_in(
     index: i64,
     base: Option<&Path>,
 ) -> Result<PathBuf, String> {
+    save_premiere_checked(project, dest, index, base, None).map(|s| s.path)
+}
+
+/// [`save_premiere_in`] for a document that remembers what the file held when it last read or
+/// wrote it (`disk`; none: the file the project carries). The save is refused, nothing changed,
+/// when `dest` holds anything else (another program saved it since); a `dest` that is gone is
+/// written; the version replaced is held by a copy beside it first, unless this document wrote it.
+pub fn save_premiere_checked(
+    project: &ValidProject,
+    dest: &Path,
+    index: i64,
+    base: Option<&Path>,
+    disk: Option<&OnDisk>,
+) -> Result<Saved, String> {
     let value = splice_model::migrate::export_reference(project);
     let folder = std::path::absolute(dest).ok().and_then(|d| d.parent().map(Path::to_path_buf));
     let local = splice_nleprojects::cli::LocalFiles {
@@ -445,11 +512,55 @@ pub fn save_premiere_in(
     let bytes =
         splice_nleprojects::premiere::save_project_in(&value, &splice_nleprojects::cli::Roots::default(), Some(&local))
             .map_err(|e| format!("Premiere cannot take this project: {e}"))?;
-    ensure_backup(dest)?;
+    let expected = match disk {
+        Some(d) => Some(d.sha256.clone()),
+        None => splice_nleprojects::premiere::original_sha256(&value),
+    };
+    // What is there now: nothing (written fresh), or the very bytes Splice last saw.
+    let shown = dest.display();
+    let exists = dest.try_exists().map_err(|e| format!("Could not look at {shown}: {e}; it was not changed."))?;
+    let (current, backup) = if exists {
+        if !dest.metadata().is_ok_and(|m| m.is_file()) {
+            return Err(format!("{shown} is not a file; it was not changed."));
+        }
+        let current = std::fs::read(dest).map_err(|e| format!("Could not read {shown}: {e}"))?;
+        let digest = splice_nleprojects::cli::sha256_hex(&current);
+        if expected.as_ref().is_some_and(|e| *e != digest) {
+            return Err(format!(
+                "{shown} was changed by another program since Splice opened it, so saving back would lose that \
+                 work. Nothing was written. Open the project again, or move that file away and save back."
+            ));
+        }
+        let ours = disk.is_some_and(|d| d.ours && Some(&d.sha256) == Some(&digest));
+        let backup = if ours { disk.and_then(|d| d.backup.clone()) } else { Some(keep_replaced(dest, &current)?) };
+        (Some(digest), backup)
+    } else {
+        (None, disk.and_then(|d| d.backup.clone()))
+    };
     let check = |b: &[u8]| splice_nleprojects::premiere::open_project(b, index, &Default::default()).map(|_| ());
-    splice_nleprojects::cli::write_output(dest, &bytes, &[], splice_nleprojects::cli::Output::Premiere, &check)
-        .map_err(|e| format!("Could not save {}: {e}", dest.display()))?;
-    Ok(dest.to_path_buf())
+    // Once more, right before the rename: nothing else wrote the file meanwhile.
+    let unchanged = || -> splice_nleprojects::Result<()> {
+        let now = std::fs::read(dest).ok().map(|b| splice_nleprojects::cli::sha256_hex(&b));
+        if now == current {
+            Ok(())
+        } else {
+            Err(splice_nleprojects::Error::invalid(format!(
+                "{shown} was changed by another program just now. Nothing was written. Open the project again, or \
+                 move that file away and save back."
+            )))
+        }
+    };
+    splice_nleprojects::cli::write_output_checked(
+        dest,
+        &bytes,
+        &[],
+        splice_nleprojects::cli::Output::Premiere,
+        &check,
+        &unchanged,
+    )
+    .map_err(|e| format!("Could not save {shown}: {e}"))?;
+    let sha256 = splice_nleprojects::cli::sha256_hex(&bytes);
+    Ok(Saved { path: dest.to_path_buf(), disk: OnDisk { sha256, ours: true, backup } })
 }
 
 /// How fades travel in an AAF.

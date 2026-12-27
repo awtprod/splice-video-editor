@@ -428,6 +428,12 @@ pub fn premiere_not_carried(json: &[u8]) -> Vec<String> {
     out
 }
 
+/// The SHA-256 of `bytes`, in lower-case hex.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// What a command writes, to check the destination against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Output {
@@ -454,6 +460,20 @@ pub fn write_output(
     inputs: &[&Path],
     kind: Output,
     validate: &dyn Fn(&[u8]) -> Result<()>,
+) -> Result<()> {
+    write_output_checked(dest, bytes, inputs, kind, validate, &|| Ok(()))
+}
+
+/// [`write_output`], and `before_replace` runs once the new file is complete, right before it is
+/// renamed over `dest`: a refusal there leaves `dest` as it is (the last look at what is about
+/// to be replaced).
+pub fn write_output_checked(
+    dest: &Path,
+    bytes: &[u8],
+    inputs: &[&Path],
+    kind: Output,
+    validate: &dyn Fn(&[u8]) -> Result<()>,
+    before_replace: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
     use std::io::Write;
     let shown = dest.display();
@@ -509,6 +529,7 @@ pub fn write_output(
     let previous = std::fs::metadata(dest).ok();
     let (mut f, temp) = create_temp(&dir, &name)
         .map_err(|e| Error::invalid(format!("cannot write {shown}: {e}; nothing was changed")))?;
+    let mut refused: Option<Error> = None;
     let result = (|| -> std::io::Result<()> {
         f.write_all(bytes)?;
         f.sync_all()?;
@@ -535,8 +556,16 @@ pub fn write_output(
             f.set_permissions(old.permissions())?;
         }
         drop(f);
+        if let Err(e) = before_replace() {
+            refused = Some(e);
+            return Ok(());
+        }
         std::fs::rename(&temp, dest)
     })();
+    if let Some(e) = refused {
+        let _ = std::fs::remove_file(&temp);
+        return Err(e);
+    }
     if let Err(e) = result {
         let _ = std::fs::remove_file(&temp);
         return Err(Error::invalid(format!("cannot write {shown}: {e}; nothing was changed")));

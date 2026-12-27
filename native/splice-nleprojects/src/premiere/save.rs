@@ -418,6 +418,14 @@ pub fn uuid4() -> String {
     format!("{}-{}-{}-{}-{}", &x[..8], &x[8..12], &x[12..16], &x[16..20], &x[20..])
 }
 
+/// The SHA-256 of the `.prproj` file a project was opened from (the original it carries), when it
+/// carries one.
+pub fn original_sha256(project: &Json) -> Option<String> {
+    let text = project.get("premiereOriginal")?.as_str().filter(|o| !o.is_empty())?;
+    let raw = base64::engine::general_purpose::STANDARD.decode(text.as_bytes()).ok()?;
+    Some(crate::cli::sha256_hex(&raw))
+}
+
 /// Save `data` (a reference-shaped project) to `.prproj` bytes.
 pub fn save_project(data: &Json, roots: &Roots) -> Result<Vec<u8>> {
     save_project_in(data, roots, None)

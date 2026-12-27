@@ -1,6 +1,8 @@
 //! Saving back to a Premiere project through the application's own path: what an untouched
 //! project does, and (below) what happens to the file and its backups.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 
 use splice_app::document::Document;
@@ -63,4 +65,145 @@ fn an_untouched_project_saves_back_for_every_fixture_and_sequence() {
         }
     }
     assert!(saved >= 40 && nests >= 20, "{saved} saved, {nests} with nests");
+}
+
+// ---- the file changing underneath, and the copies kept of what was replaced
+
+use splice_app::interchange::{
+    OnDisk, Opened, Saved, premiere_backup, premiere_backup_numbered, save_premiere_checked,
+};
+
+const FIXTURE: &str = "13_track_mute.prproj";
+
+fn project_in(dir: &Path, name: &str, from: &str) -> PathBuf {
+    let prproj = dir.join(name);
+    std::fs::copy(fixtures().join(from), &prproj).unwrap();
+    prproj
+}
+
+/// The project as an editing session has it, with one edit (a muted track) so a save is a change.
+fn session(prproj: &Path) -> Opened {
+    open(prproj, 0, None).expect("opens")
+}
+
+fn save(opened: &Opened, prproj: &Path, disk: Option<&OnDisk>) -> Result<Saved, String> {
+    save_premiere_checked(&opened.project, prproj, 0, None, disk)
+}
+
+fn copies(dir: &Path) -> Vec<String> {
+    let mut found: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains("before-splice") || n.contains(".partial") || n.contains(".tmp"))
+        .collect();
+    found.sort();
+    found
+}
+
+#[test]
+fn a_version_saved_by_another_program_is_not_overwritten() {
+    let dir = scratch("two-writers");
+    let prproj = project_in(&dir, "cut.prproj", FIXTURE);
+    let first = fs_bytes(&prproj);
+    let opened = session(&prproj);
+    let saved = save(&opened, &prproj, opened.foreign.disk.as_ref()).expect("saves");
+    assert_eq!(std::fs::read(premiere_backup(&prproj)).unwrap(), first, "the version replaced is kept");
+    // Premiere saves a newer version (here: another project's bytes) to the same path.
+    let theirs = std::fs::read(fixtures().join("07_transitions.prproj")).unwrap();
+    std::fs::write(&prproj, &theirs).unwrap();
+    let e = save(&opened, &prproj, Some(&saved.disk)).expect_err("refused");
+    assert!(e.contains("changed by another program") && e.contains("Open the project again"), "{e}");
+    assert!(!e.contains('`'), "{e}");
+    assert_eq!(std::fs::read(&prproj).unwrap(), theirs, "their version is untouched");
+    assert_eq!(copies(&dir), ["cut.before-splice.prproj"], "nothing was written beside it either");
+    // Moving that file away is the way out: the save writes the project again.
+    std::fs::rename(&prproj, dir.join("theirs.prproj")).unwrap();
+    let again = save(&opened, &prproj, Some(&saved.disk)).expect("written where there is nothing");
+    assert!(prproj.is_file());
+    assert_eq!(copies(&dir), ["cut.before-splice.prproj"], "nothing to copy");
+    assert_eq!(again.disk.backup, saved.disk.backup, "the notice still names the copy of the opened version");
+}
+
+#[test]
+fn a_second_save_in_one_session_needs_no_new_copy() {
+    let dir = scratch("second-save");
+    let prproj = project_in(&dir, "cut.prproj", FIXTURE);
+    let first = fs_bytes(&prproj);
+    let opened = session(&prproj);
+    let one = save(&opened, &prproj, opened.foreign.disk.as_ref()).expect("saves");
+    let two = save(&opened, &prproj, Some(&one.disk)).expect("saves again");
+    assert_eq!(copies(&dir), ["cut.before-splice.prproj"]);
+    assert_eq!(two.disk.backup, Some(premiere_backup(&prproj)));
+    assert_eq!(std::fs::read(premiere_backup(&prproj)).unwrap(), first, "still the version that was opened");
+    assert_eq!(two.disk.sha256, splice_nleprojects::cli::sha256_hex(&std::fs::read(&prproj).unwrap()));
+}
+
+#[test]
+fn a_second_session_over_a_changed_project_keeps_a_numbered_copy() {
+    let dir = scratch("second-session");
+    let prproj = project_in(&dir, "cut.prproj", FIXTURE);
+    let first = fs_bytes(&prproj);
+    let opened = session(&prproj);
+    save(&opened, &prproj, opened.foreign.disk.as_ref()).expect("saves");
+    // Premiere saves something else; a new session opens that and saves back.
+    let theirs = std::fs::read(fixtures().join("07_transitions.prproj")).unwrap();
+    std::fs::write(&prproj, &theirs).unwrap();
+    let later = session(&prproj);
+    let saved = save(&later, &prproj, later.foreign.disk.as_ref()).expect("saves");
+    assert_eq!(std::fs::read(premiere_backup(&prproj)).unwrap(), first, "the older copy is never overwritten");
+    let numbered = premiere_backup_numbered(&prproj, 2);
+    assert_eq!(std::fs::read(&numbered).unwrap(), theirs, "the version replaced is held by the next copy");
+    assert_eq!(saved.disk.backup, Some(numbered.clone()), "the notice names the copy that holds it");
+    // A third time: the copy that already holds the version is used, not a third.
+    std::fs::write(&prproj, &theirs).unwrap();
+    let third = session(&prproj);
+    let saved = save(&third, &prproj, third.foreign.disk.as_ref()).expect("saves");
+    assert_eq!(saved.disk.backup, Some(numbered));
+    assert_eq!(copies(&dir), ["cut.before-splice-2.prproj", "cut.before-splice.prproj"]);
+}
+
+#[test]
+fn an_unreadable_thing_in_the_next_backups_place_refuses_the_save() {
+    let dir = scratch("backup-in-the-way");
+    let prproj = project_in(&dir, "cut.prproj", FIXTURE);
+    let opened = session(&prproj);
+    // The first copy holds another version, and the next place is a folder.
+    std::fs::copy(fixtures().join("07_transitions.prproj"), premiere_backup(&prproj)).unwrap();
+    std::fs::create_dir(premiere_backup_numbered(&prproj, 2)).unwrap();
+    let before = fs_bytes(&prproj);
+    let e = save(&opened, &prproj, opened.foreign.disk.as_ref()).expect_err("refused");
+    assert!(e.contains("in the way of the backup"), "{e}");
+    assert_eq!(std::fs::read(&prproj).unwrap(), before);
+}
+
+fn fs_bytes(p: &Path) -> Vec<u8> {
+    std::fs::read(p).unwrap()
+}
+
+#[test]
+fn the_application_refuses_a_save_back_over_a_newer_save_and_says_how_to_go_on() {
+    let dir = scratch("app-two-writers");
+    let prproj = project_in(&dir, "cut.prproj", FIXTURE);
+    let mut app = common::app(&dir);
+    app.run(splice_app::commands::Command::OpenForeign(prproj.clone(), 0)).unwrap();
+    app.wait_background(std::time::Duration::from_secs(120));
+    app.dialog = None;
+    app.run(splice_app::commands::Command::TrackMute(1, true)).unwrap();
+    app.save_premiere_now().unwrap();
+    app.wait_background(std::time::Duration::from_secs(120));
+    let status = app.status.clone().expect("a notice");
+    assert!(!status.error, "{}", status.text);
+    assert!(status.text.contains("cut.before-splice.prproj"), "{}", status.text);
+    // A newer version appears at the path; saving back again must not replace it.
+    let theirs = std::fs::read(fixtures().join("07_transitions.prproj")).unwrap();
+    std::fs::write(&prproj, &theirs).unwrap();
+    app.status = None;
+    app.save_premiere_now().unwrap();
+    app.wait_background(std::time::Duration::from_secs(120));
+    assert_eq!(std::fs::read(&prproj).unwrap(), theirs);
+    let shown = match &app.dialog {
+        Some(splice_app::dialogs::Dialog::Error(_, text)) => text.clone(),
+        _ => app.status.as_ref().map(|s| s.text.clone()).unwrap_or_default(),
+    };
+    assert!(shown.contains("changed by another program"), "{shown:?}");
 }

@@ -252,3 +252,24 @@ fn what_a_killed_write_left_is_removed_by_the_next_one() {
     assert!(live.exists() && other.exists(), "a live writer's and another file's are kept");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The last look before a file is replaced: a refusal there leaves it as it was, and the new
+/// file is not left beside it.
+#[test]
+fn a_refusal_right_before_the_replace_leaves_the_file_and_no_temporary() {
+    use splice_nleprojects::Error;
+    use splice_nleprojects::cli::{Output, write_output_checked};
+    let dir = splice_testmedia::scratch("cli-before-replace");
+    let dest = dir.join("a.prproj");
+    std::fs::write(&dest, [0x1f, 0x8b, 1, 2, 3]).unwrap();
+    let check = |_: &[u8]| Ok(());
+    let e = write_output_checked(&dest, b"<?xml?>", &[], Output::Premiere, &check, &|| {
+        Err(Error::invalid("changed just now"))
+    })
+    .unwrap_err();
+    assert_eq!(e.message, "changed just now");
+    assert_eq!(std::fs::read(&dest).unwrap(), [0x1f, 0x8b, 1, 2, 3]);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file");
+    write_output_checked(&dest, b"<?xml?>", &[], Output::Premiere, &check, &|| Ok(())).unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), b"<?xml?>");
+}

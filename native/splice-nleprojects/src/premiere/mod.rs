@@ -14,7 +14,7 @@ pub mod save;
 pub mod sounds;
 
 pub use read::{OpenOptions, open_project};
-pub use save::{save_project, save_project_in};
+pub use save::{original_sha256, save_project, save_project_in};
 pub use sounds::mark_cuts;
 
 /// The refusal of something this writer does not write, named as the application shows it.
