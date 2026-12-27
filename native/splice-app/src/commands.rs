@@ -4,12 +4,13 @@
 //! the status bar. Tests and the edit fuzzer drive the application through this same layer.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use splice_model::edit::ops::{self, Ctx, Move, Outcome, PlaceMode, Placement, TrackPatch};
 use splice_model::edit::project_ops::{self as po, ClipLook, MediaPatch, MixPatch};
 use splice_model::edit::{Edge, Ids};
 use splice_model::editorial;
-use splice_model::schema::{ClipKind, MediaKind, SourceMarks, TrackKind, TrackRef};
+use splice_model::schema::{ClipKind, Media, MediaKind, SourceMarks, TrackKind, TrackRef};
 use splice_model::track;
 use splice_model::{ClipId, FrameRate, MediaId, ModelError, Time, ValidProject};
 
@@ -631,7 +632,14 @@ impl SpliceApp {
                 let src = path.to_string_lossy().into_owned();
                 let patch = MediaPatch { src: Some(src), ..Default::default() };
                 // (An attached proxy goes along once a thread has looked whether this is the same clip.)
+                let old = po::source_of(self.doc.project().project(), &id);
                 self.edit(|p, c, _| po::update_media(p, std::slice::from_ref(&id), &patch, c))?;
+                // The sequences around an open nest hold copies too; they are no edit of theirs.
+                if let (Some(old), Some(new)) = (old, &patch.src) {
+                    for frame in &mut self.doc.nests {
+                        frame.parent.revise_media(&|m| po::relinked_copy(m, &id, &old, new));
+                    }
+                }
                 self.forget_media(&path);
                 self.prober.probe(path, Some(id));
             }
@@ -1525,7 +1533,21 @@ impl SpliceApp {
         let p = self.doc.project().clone();
         let mut relinked = 0;
         let mut ask = Vec::new();
-        for m in p.media.iter() {
+        // Every item of the pool, and those that only a nest holds (made while it was open): the
+        // first copy of each id speaks for the others that name the same file.
+        let mut items: Vec<Arc<Media>> = p.media.to_vec();
+        let mut at = 0;
+        while at < items.len() {
+            if let Some(nest) = items[at].nested_project.clone() {
+                for m in &nest.media {
+                    if !items.iter().any(|i| i.id == m.id) {
+                        items.push(m.clone());
+                    }
+                }
+            }
+            at += 1;
+        }
+        for m in &items {
             if self.resolve_media(m).is_some_and(|f| !f.proxy) || m.nested_project.is_some() || m.multicam.is_some() {
                 continue;
             }

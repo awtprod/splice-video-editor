@@ -140,26 +140,15 @@ pub fn update_media(p: &ValidProject, ids: &[MediaId], patch: &MediaPatch, ctx: 
     ensure_unblocked(&ctx)?;
     let mut next = p.to_project();
     let mut changed = false;
+    // The old file of each item relinked: the copies in nests that name it are relinked too.
+    let relinks: Vec<(MediaId, String)> = match &patch.src {
+        Some(_) => ids.iter().filter_map(|id| Some((id.clone(), source_of(&next, id)?))).collect(),
+        None => Vec::new(),
+    };
     for item in next.media.iter_mut().filter(|m| ids.contains(&m.id)) {
         let mut m = (**item).clone();
         if let Some(src) = &patch.src {
-            // What the old file said of itself goes, and the new one is to be asked; a chosen
-            // colour stays, with the new file's own range.
-            if m.input_color.as_ref().is_some_and(|c| c.detected) {
-                m.input_color = None;
-                set_ask(&mut m, true);
-            }
-            if let Some(c) = &mut m.input_color {
-                c.full_range = false;
-            }
-            m.src = src.clone();
-            // The chosen file is the original now: a lost one still named would make it that
-            // one's proxy, and be played instead of it once found again.
-            if let Some(original) = &mut m.original_src {
-                original.clone_from(src);
-            }
-            m.path = None;
-            m.offline = None;
+            relink(&mut m, src);
         }
         if let Some(offline) = patch.offline {
             m.offline = offline.then_some(true);
@@ -182,10 +171,79 @@ pub fn update_media(p: &ValidProject, ids: &[MediaId], patch: &MediaPatch, ctx: 
             changed = true;
         }
     }
+    if let Some(src) = &patch.src {
+        for item in next.media.iter_mut() {
+            changed |= relink_nested(item, &relinks, src);
+        }
+    }
     if !changed {
         return Ok(None);
     }
     commit(p, next, ctx)
+}
+
+/// What a media item names now: `src` is the file chosen, and what the old file said of itself
+/// goes (the new one is to be asked; a chosen colour stays, with the new file's own range).
+fn relink(m: &mut Media, src: &str) {
+    if m.input_color.as_ref().is_some_and(|c| c.detected) {
+        m.input_color = None;
+        set_ask(m, true);
+    }
+    if let Some(c) = &mut m.input_color {
+        c.full_range = false;
+    }
+    m.src = src.to_owned();
+    // The chosen file is the original now: a lost one still named would make it that
+    // one's proxy, and be played instead of it once found again.
+    if let Some(original) = &mut m.original_src {
+        original.clone_from(&m.src);
+    }
+    m.path = None;
+    m.offline = None;
+}
+
+/// The file item `id` names: the pool's, else that of its first copy inside a nest (an item made
+/// while a nest was open lives only there).
+pub fn source_of(p: &Project, id: &MediaId) -> Option<String> {
+    fn find(p: &Project, id: &MediaId) -> Option<String> {
+        p.media
+            .iter()
+            .find(|m| m.id == *id)
+            .map(|m| m.src.clone())
+            .or_else(|| p.media.iter().filter_map(|m| m.nested_project.as_deref()).find_map(|n| find(n, id)))
+    }
+    find(p, id)
+}
+
+/// `m` relinked to `src` when it is a copy of item `id` that names `old` (`None`: it is not).
+/// What the application uses for the sequences around an open nest, which are no edit.
+pub fn relinked_copy(m: &Media, id: &MediaId, old: &str, src: &str) -> Option<Media> {
+    (m.id == *id && m.src == old).then(|| {
+        let mut m = m.clone();
+        relink(&mut m, src);
+        m
+    })
+}
+
+/// [`relink`] on the copies, in the sequence nested in `item` and in those inside it, of the
+/// `relinks` items (id, old file): a copy that names another file is left alone.
+fn relink_nested(item: &mut Arc<Media>, relinks: &[(MediaId, String)], src: &str) -> bool {
+    if item.nested_project.is_none() {
+        return false;
+    }
+    let mut copy = item.clone();
+    let mut changed = false;
+    for m in Arc::make_mut(&mut copy).nested_project.iter_mut().flat_map(|n| &mut n.media) {
+        if let Some(new) = relinks.iter().find_map(|(id, old)| relinked_copy(m, id, old, src)) {
+            *m = Arc::new(new);
+            changed = true;
+        }
+        changed |= relink_nested(m, relinks, src);
+    }
+    if changed {
+        *item = copy;
+    }
+    changed
 }
 
 /// Sets what sits in the input slot of media items, all in one step. An item holds an input
