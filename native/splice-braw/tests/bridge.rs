@@ -916,11 +916,53 @@ fn what_the_user_chose_wins() {
         save_decoder_path("braw", program).unwrap();
         let r = resolve("braw");
         assert_eq!((r.available, r.active_backend.as_deref(), r.version), (true, Some("cli"), None));
+        // The library's folder names the library; a folder without it is refused.
+        save_decoder_path("braw", five.parent().unwrap().to_str().unwrap()).unwrap();
+        let r = resolve("braw");
+        assert_eq!((r.version.as_deref(), r.chosen_gone), (Some("5.1"), false), "{r:?}");
+        let e = save_decoder_path("braw", d.to_str().unwrap()).unwrap_err().to_string();
+        assert!(e.contains(splice_braw_standin::file_name()) && e.contains("not in this folder"), "{e}");
         // Relative names, and a library in the current folder, are not taken.
         assert!(save_decoder_path("braw", splice_braw_standin::file_name()).is_err());
         save_decoder_path("braw", "").unwrap();
         assert_eq!(resolve("braw").version.as_deref(), Some("6.0.1"));
         assert!(!std::fs::read_to_string(d.join("data").join("raw-decoders.json")).unwrap().contains("braw"));
+    });
+}
+
+/// What the variable names is there and cannot be used: said, and no other is taken in its place.
+#[test]
+fn what_the_variable_names_is_not_replaced() {
+    support::inside("what_the_variable_names_is_not_replaced", Release::Six, |d| {
+        use splice_raw::vendor::resolve;
+        // SAFETY: this process runs this one test, and no other of its threads reads the environment.
+        let set = |p: &std::path::Path| unsafe { std::env::set_var("SPLICE_BRAW_SDK", p) };
+        let six = std::path::PathBuf::from(std::env::var_os("SPLICE_BRAW_SDK").unwrap());
+        // A program on the PATH that would be found by itself.
+        let bin = d.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let cli = bin.join(format!("braw-decode{}", std::env::consts::EXE_SUFFIX));
+        std::fs::copy(env!("CARGO_BIN_EXE_splice-braw"), &cli).unwrap();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let all = std::iter::once(bin).chain(std::env::split_paths(&path));
+        // SAFETY: as above.
+        unsafe { std::env::set_var("PATH", std::env::join_paths(all).unwrap()) };
+        set(six.parent().unwrap());
+        assert_eq!(resolve("braw").version.as_deref(), Some("6.0.1"), "the library's folder");
+        let empty = d.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let text = d.join("notes.txt");
+        std::fs::write(&text, b"no decoder").unwrap();
+        for p in [&empty, &text] {
+            set(p);
+            let r = resolve("braw");
+            assert!(!r.available && r.path.is_none(), "{r:?}");
+            let g = r.guidance.unwrap();
+            assert!(g.contains("cannot be used") && g.contains(p.to_str().unwrap()), "{g}");
+        }
+        // Nothing there: what is found by itself.
+        set(&d.join("gone"));
+        assert_eq!(resolve("braw").active_backend.as_deref(), Some("cli"));
     });
 }
 

@@ -68,12 +68,16 @@ impl<'a> Bits<'a> {
                 let b = *self.data.get(self.pos).ok_or_else(|| malformed("Truncated lossless JPEG data"))?;
                 self.pos += 1;
                 if b == 0xFF {
-                    let next = *self.data.get(self.pos).ok_or_else(|| malformed("Truncated lossless JPEG data"))?;
-                    if next == 0x00 {
+                    // (Before a marker there may be any number of 0xFF as filling.)
+                    let next = loop {
+                        let next = *self.data.get(self.pos).ok_or_else(|| malformed("Truncated lossless JPEG data"))?;
                         self.pos += 1;
-                    } else {
+                        if next != 0xFF {
+                            break next;
+                        }
+                    };
+                    if next != 0x00 {
                         self.marker = Some(next);
-                        self.pos += 1;
                         // The marker's bytes are not data.
                         continue;
                     }
@@ -480,6 +484,37 @@ mod tests {
             let mut out = Vec::new();
             let r = decode_into(&short, samples.len(), &mut out);
             assert!(r.is_err(), "cut at {cut} of {}: decoded {} samples", good.len(), out.len());
+        }
+    }
+
+    /// Restart markers, with filling bytes before them (T.81, B.1.1.2) as without.
+    #[test]
+    fn a_restart_marker_may_have_filling_before_it() {
+        let (cols, rows) = (16, 12);
+        let samples: Vec<u16> = (0..cols * rows).map(|i| (i * 397 % 4096) as u16).collect();
+        for filling in 0..3 {
+            let mut data = Vec::new();
+            // Each line as a picture of its own: every interval begins anew.
+            for (y, line) in samples.chunks(cols).enumerate() {
+                let one = encode(line, cols, 1, 1, 12);
+                let sos = one.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+                if y == 0 {
+                    data.extend(&one[..sos]);
+                    let sof = data.windows(2).position(|w| w == [0xFF, 0xC3]).unwrap();
+                    data[sof + 5..sof + 7].copy_from_slice(&(rows as u16).to_be_bytes());
+                    data.extend([0xFF, 0xDD, 0, 4]);
+                    data.extend((cols as u16).to_be_bytes());
+                    data.extend(&one[sos..sos + 10]);
+                } else {
+                    data.extend(vec![0xFF; filling]);
+                    data.extend([0xFF, 0xD0 + ((y - 1) % 8) as u8]);
+                }
+                data.extend(&one[sos + 10..one.len() - 2]);
+            }
+            data.extend([0xFF, 0xD9]);
+            let mut out = Vec::new();
+            decode_into(&data, samples.len(), &mut out).unwrap_or_else(|e| panic!("{filling} bytes: {e}"));
+            assert_eq!(out, samples, "{filling} bytes of filling");
         }
     }
 

@@ -491,6 +491,12 @@ pub(crate) fn resolve_path(p: &Path) -> PathBuf {
     r
 }
 
+/// Blackmagic's library in the folder the user named; every other path as it is.
+fn in_folder(id: &str, p: &Path) -> PathBuf {
+    let library = p.join(bridge::library_name());
+    if id == "braw" && p.is_absolute() && library.is_file() { library } else { p.to_path_buf() }
+}
+
 /// Validates a decoder path the user saves (`validate_decoder_path`): `Ok(None)` clears it.
 pub fn validate_decoder_path(id: &str, value: &str) -> Result<Option<PathBuf>> {
     let bad = |m: String| Error::Unsupported(m);
@@ -519,12 +525,15 @@ pub fn validate_decoder_path(id: &str, value: &str) -> Result<Option<PathBuf>> {
     if traversal(value) {
         return Err(bad("Decoder path cannot contain parent directory traversal (..)".into()));
     }
-    let resolved = resolve_path(p);
+    let resolved = resolve_path(&in_folder(id, p));
     if not_a_decoder(value, &resolved) {
         return Err(bad(format!(
             "{} is a system program or interpreter, not a RAW decoder: {value}",
             file_name_any(value)
         )));
+    }
+    if id == "braw" && resolved.is_dir() {
+        return Err(bad(format!("{} is not in this folder: {value}", bridge::library_name())));
     }
     if !resolved.is_file() {
         return Err(bad(format!("Decoder path does not point to a regular file: {value}")));
@@ -732,7 +741,10 @@ pub fn resolve(id: &str) -> Resolved {
     }
     let configured = load_config().get(b.id).cloned();
     let env = env_decoders().get(b.id).cloned();
-    let chosen_gone = configured.as_deref().map(Path::new).is_some_and(|c| c.is_absolute() && !c.is_file());
+    let chosen_gone = configured.as_deref().map(Path::new).is_some_and(|c| {
+        // (Blackmagic's may be a folder.)
+        c.is_absolute() && !(c.is_file() || b.id == "braw" && c.exists())
+    });
     if b.id == "braw" {
         return Resolved {
             chosen_gone,
@@ -779,11 +791,20 @@ fn resolve_braw(b: &Backend, configured: Option<String>, env: Option<String>, no
         |p: PathBuf| Resolved { available: true, active_backend: Some("cli".into()), path: Some(p), ..none.clone() };
     let mut named = None;
     for c in configured.iter().chain(&env) {
-        match usable(c) {
+        let p = Path::new(c);
+        // (A device path is never looked at.)
+        let there = p.is_absolute() && (device_form(c) || p.exists());
+        match if device_form(c) { None } else { usable(&in_folder(b.id, p).to_string_lossy()) } {
             Some((p, false)) => return cli(p),
             Some((p, true)) => {
                 named = Some(p);
                 break;
+            }
+            None if there => {
+                let why = validate_decoder_path(b.id, c).err().map(|e| e.to_string());
+                let why = why.unwrap_or_else(|| format!("Splice cannot use it: {c}"));
+                let guidance = Some(format!("The decoder you chose cannot be used. {why}"));
+                return Resolved { guidance, ..none };
             }
             None => {}
         }
