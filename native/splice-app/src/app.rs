@@ -402,6 +402,8 @@ pub struct SpliceApp {
     saved_layout: Option<String>,
     /// Set when the window may close (after the unsaved-changes prompt).
     pub allow_close: bool,
+    /// This frame's request to close was dealt with before the frame was drawn.
+    pub(crate) close_heard: bool,
     /// Close the window at the end of this frame.
     pub close_now: bool,
     /// Draw the program picture again on the next update.
@@ -601,6 +603,7 @@ impl SpliceApp {
             frame_stats: FrameStats::default(),
             saved_layout: None,
             allow_close: false,
+            close_heard: false,
             close_now: false,
             program_force: true,
             panel_rects: HashMap::new(),
@@ -641,6 +644,7 @@ impl SpliceApp {
             writer: crate::writer::Writer::new(None),
         };
         app.agent.outside.alone = startup.alone;
+        app.agent.outside.switch = app.prefs.assistant.outside;
         app.program.audio.set_enabled(app.prefs.audio);
         app.doc.autosave_dir = app.config_dir.join("autosave");
         if !startup.no_recovery {
@@ -767,9 +771,17 @@ impl SpliceApp {
 
     /// Writes the preferences (without a window they stay as the user has them).
     pub fn save_prefs(&mut self) {
-        if self.agent.outside.alone.is_none()
-            && let Err(e) = self.prefs.save(&self.config_dir)
-        {
+        if self.agent.outside.alone.is_some() {
+            return;
+        }
+        let mut prefs = self.prefs.clone();
+        let o = &mut prefs.assistant.outside;
+        if *o == self.agent.outside.switch {
+            // (Another window may have switched it since: what is saved here is no word on it.)
+            *o = crate::prefs::Prefs::load(&self.config_dir).assistant.outside;
+        }
+        self.agent.outside.switch = self.prefs.assistant.outside;
+        if let Err(e) = prefs.save(&self.config_dir) {
             log::warn!("preferences: {e}");
         }
     }
@@ -813,6 +825,8 @@ impl SpliceApp {
         self.hearing = None;
         self.sound_jobs.forget();
         self.generation += 1;
+        // (Files on their way to the other project.)
+        self.agent.coming = Default::default();
         // What was going on in the old project goes on no more.
         self.status = self.status.take().filter(|s| s.error);
         // The old writer finishes what it was given; the new document gets its own.
@@ -1569,7 +1583,8 @@ impl SpliceApp {
         if ctx.input(|i| i.pointer.any_released()) {
             self.save_layout();
         }
-        self.keep_work(&ctx);
+        let heard = std::mem::take(&mut self.close_heard);
+        self.keep_work(&ctx, !heard);
         let title = format!("{} — Splice", self.doc.title());
         if title != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
@@ -1586,8 +1601,8 @@ impl SpliceApp {
     }
 
     /// What unsaved work needs of every frame, also of one that is not drawn: autosaves, and the
-    /// question before the editor closes.
-    pub(crate) fn keep_work(&mut self, ctx: &egui::Context) {
+    /// question before the editor closes (`asks`: unless this frame has heard it already).
+    pub(crate) fn keep_work(&mut self, ctx: &egui::Context, asks: bool) {
         let every = Duration::from_secs(u64::from(self.prefs.autosave_seconds));
         if self.doc.autosave_due(every) {
             self.start_autosave();
@@ -1597,7 +1612,10 @@ impl SpliceApp {
             ctx.request_repaint_after(every);
         }
         self.session_end(ctx);
-        self.handle_close(ctx);
+        if asks {
+            self.handle_close(ctx);
+        }
+        self.close_if_done(ctx);
     }
 
     /// The Windows session ending, or an installer closing the editor (`session_end`): kept up
@@ -1659,6 +1677,9 @@ impl SpliceApp {
                 self.on_exit();
             }
         }
+    }
+
+    fn close_if_done(&mut self, ctx: &egui::Context) {
         if self.close_now {
             self.close_now = false;
             self.allow_close = true;

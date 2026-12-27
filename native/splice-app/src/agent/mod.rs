@@ -198,7 +198,7 @@ pub struct Agent {
     /// The project's state as the assistant last saw it or left it.
     seen: Option<Arc<()>>,
     /// The user has changed the project themself since the model was last told.
-    theirs: bool,
+    pub(crate) theirs: bool,
     /// The sequence the request is about: the nests that were open, from the outside in.
     open: Vec<MediaId>,
     /// The request has changed something, or tried to: its undo step is begun.
@@ -210,7 +210,7 @@ pub struct Agent {
     /// Why nothing is changed just now.
     held: Option<&'static str>,
     /// Files of a request that was stopped are still coming in.
-    arriving: bool,
+    pub(crate) arriving: bool,
     generation: u64,
     /// Other programs that use the same tools.
     pub outside: crate::mcp::Outside,
@@ -438,9 +438,16 @@ impl SpliceApp {
             Some("Waiting until the open dialog is closed…")
         } else if self.voice.recording() {
             Some("Waiting until the voice-over is recorded…")
+        } else if self.leaving() {
+            Some("Waiting…")
         } else {
             None
         }
+    }
+
+    /// Whether the editor closes or runs commands next, one of which may open another project.
+    pub(crate) fn leaving(&self) -> bool {
+        self.close_now || !self.pending.is_empty()
     }
 
     /// Sends the conversation for the next answer.
@@ -586,7 +593,6 @@ impl SpliceApp {
         if self.agent.generation != self.generation {
             // (Its ids and all it knows are the other project's.)
             self.agent.generation = self.generation;
-            self.agent.coming = Coming::default();
             if !self.agent.log.is_empty() {
                 self.agent.new_chat();
                 self.agent.note("Another project is open: this is a new chat.", false);

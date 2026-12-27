@@ -34,8 +34,9 @@ use protocol::Server;
 /// The port, unless another program has it.
 const PORT: u16 = 24873;
 
-/// How long until it is tried again to listen on a port that was taken.
-const AGAIN: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long until it is tried again to listen on a port that was taken, and until it is looked at
+/// what other windows have written.
+const AGAIN: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// How often it is looked how far things are while nothing is drawn.
 const UNSEEN: std::time::Duration = std::time::Duration::from_millis(50);
@@ -144,6 +145,8 @@ pub struct Outside {
     pub access: Option<Access>,
     /// Why nobody can get in, though they should.
     pub trouble: Option<String>,
+    /// The switch as it is in the preferences file, as far as this window knows.
+    pub(crate) switch: bool,
     /// When it was last tried.
     tried: Option<Instant>,
     /// There is no window ([`alone`]): whether pictures may be shown.
@@ -164,6 +167,7 @@ impl Default for Outside {
             access: None,
             trouble: None,
             tried: None,
+            switch: false,
             alone: None,
             own: Own::default(),
             open: None,
@@ -204,6 +208,11 @@ impl SpliceApp {
         if o.alone.is_some() {
             return;
         }
+        if self.prefs.assistant.outside != o.switch {
+            // (For the other windows, too.)
+            self.save_prefs();
+        }
+        let o = &mut self.agent.outside;
         if !self.prefs.assistant.outside {
             (o.trouble, o.tried) = (None, None);
             self.shut_outside();
@@ -212,14 +221,15 @@ impl SpliceApp {
         if o.tried.is_some_and(|t| t.elapsed() <= AGAIN) {
             return;
         }
-        if o.listening.is_some() {
+        let listens = o.listening.is_some();
+        // (Switched off in another window, it is off in all.)
+        if !crate::prefs::Prefs::load(&self.config_dir).assistant.outside {
+            (o.switch, self.prefs.assistant.outside) = (false, false);
+            self.shut_outside();
+        } else if listens {
             o.tried = Some(Instant::now());
-            return self.look_at_access();
-        }
-        // (Again and again: the window that has the port may have closed. But the user may have
-        // switched it off there, for all windows.)
-        if o.tried.is_some() && !crate::prefs::Prefs::load(&self.config_dir).assistant.outside {
-            self.prefs.assistant.outside = false;
+            self.look_at_access();
+        // (Again and again: the window that has the port may have closed.)
         } else if let Err(e) = self.open_outside(false) {
             self.agent.outside.trouble = Some(e);
         }
@@ -291,9 +301,9 @@ impl SpliceApp {
     pub fn renew_outside(&mut self) -> Result<(), String> {
         let Some(mut a) = self.agent.outside.access.clone() else { return Ok(()) };
         a.token = new_token()?;
-        // (Which writes down the old one.)
-        self.shut_outside();
+        // (First: if it cannot be kept, the old one stays, and the user is told.)
         a.save(&self.config_dir)?;
+        self.shut_outside();
         self.open_outside(false)
     }
 
@@ -301,7 +311,7 @@ impl SpliceApp {
     /// assistant: nothing while the user is in the middle of a drag.
     pub fn take_outside(&mut self, hands_off: bool) {
         self.attend_outside();
-        if hands_off {
+        if hands_off || (self.leaving() && self.agent.outside.alone.is_none()) {
             return;
         }
         let began = Instant::now();
@@ -310,7 +320,10 @@ impl SpliceApp {
                 if job.gone.load(Ordering::Acquire) {
                     match later {
                         Later::Measuring(what) => self.stop_measuring(what),
-                        Later::Seen(_) | Later::Exporting(_) => continue,
+                        Later::Seen(_) | Later::Exporting(_) => {
+                            self.agent.outside.own.acting = false;
+                            continue;
+                        }
                         Later::Importing => {}
                     }
                 } else if matches!(later, Later::Measuring(_)) && self.hands_full().is_some() {
@@ -342,11 +355,11 @@ impl SpliceApp {
         }
         let kind = job.tool.kind;
         let here = (self.generation, self.open_sequence());
-        let before = self.agent.outside.open.replace(here.clone());
         if matches!(kind, Kind::Look | Kind::Picture) || self.agent.outside.alone.is_some() {
+            self.agent.outside.open = Some(here);
             return None;
         }
-        if self.agent.busy() {
+        if self.agent.busy() || (self.agent.arriving && kind == Kind::Files) {
             let e =
                 "The user is working with the assistant in Splice's own panel just now. Try again when that is done.";
             return Some(e.into());
@@ -355,8 +368,9 @@ impl SpliceApp {
             let e = "The user is in the middle of something in Splice: a dialog is open, or a voice-over is being recorded. Try again when that is done.";
             return Some(e.into());
         }
-        if kind == Kind::Change && before.is_some_and(|b| b != here) {
-            let e = "Another project or sequence is open than at your last call, so nothing was changed. Look at this one first (get_project, list_clips): what you read before may not be in it.";
+        // (A file saved or brought in is as much for that project as a cut is.)
+        if self.agent.outside.open.replace(here.clone()).is_some_and(|b| b != here) {
+            let e = "Another project or sequence is open than at your last call, so nothing was done. Look at this one first (get_project, list_clips): what you read before may not be in it.";
             return Some(e.into());
         }
         if job.tool.name == "undo" {
@@ -376,6 +390,8 @@ impl SpliceApp {
 
     fn do_outside(&mut self, mut job: Job) {
         let kind = job.tool.kind;
+        // (A click of the user's that waits to become an edit is a step of theirs.)
+        self.raw_settle();
         if let Some(e) = self.not_now(&job) {
             return self.outside_did(&job, Err(e));
         }
@@ -408,6 +424,7 @@ impl SpliceApp {
             };
             (*from, *to) = (from.saturating_sub(n), *to + n);
             own.at = Some(state);
+            self.agent.theirs = true;
         }
         match did {
             Ok(Did::Said(text)) => self.outside_did(&job, Ok(crate::agent::eyes::Seen { text, picture: None })),
@@ -436,7 +453,11 @@ impl SpliceApp {
     /// What goes on also when no frame is drawn, as while the window is hidden or minimised:
     /// other programs work in it all the same, exports go on, and the work is kept.
     pub fn unseen_frame(&mut self, ctx: &egui::Context, hands_off: bool) {
-        if self.agent.outside.listening.is_some() || self.queue.unfinished() > 0 {
+        let on = self.prefs.assistant.outside && self.agent.outside.alone.is_none();
+        if on {
+            ctx.request_repaint_after(AGAIN);
+        }
+        if on || self.agent.outside.listening.is_some() || self.queue.unfinished() > 0 {
             self.take_probes(None);
             self.take_background();
             self.take_writes();
@@ -448,10 +469,12 @@ impl SpliceApp {
                 ctx.request_repaint_after(UNSEEN);
             }
         }
-        // (A frame that is drawn does it itself.)
-        if ctx.input(|i| i.viewport().visible()) == Some(false) {
+        // (A frame that is drawn does it itself. Not every system says whether this one will be:
+        // Wayland never does.)
+        self.close_heard = ctx.input(|i| i.viewport().visible()) != Some(true);
+        if self.close_heard {
             let closing = ctx.input(|i| i.viewport().close_requested());
-            self.keep_work(ctx);
+            self.keep_work(ctx, true);
             if closing && !self.allow_close && (self.dialog.is_some() || !self.typing.after.is_empty()) {
                 // There is a question to answer first.
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
