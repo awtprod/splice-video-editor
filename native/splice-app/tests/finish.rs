@@ -485,6 +485,9 @@ fn a_grade_that_hides_another_place_says_what_is_no_longer_hidden() {
     ];
     let told = |h: &App<'_>| h.state().status.as_ref().map(|s| s.text.clone()).unwrap_or_default();
     let set = |h: &mut App<'_>, id: &ClipId, g: &GradeCopy| {
+        // (The grade's keys are set with the playhead over the clip: a key is not set off it.)
+        let start = h.state().doc.project().clip(id).unwrap().start;
+        h.state_mut().run(Command::Seek(start)).unwrap();
         h.state_mut().run(Command::SetGrade(id.clone(), Box::new(g.clone()))).unwrap();
         assert!(!told(h).contains("visible now"), "one's own work on a grade says nothing: {}", told(h));
     };
