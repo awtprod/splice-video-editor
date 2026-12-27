@@ -56,6 +56,8 @@ pub struct Document {
     /// The generation of level writes sent to the writer and not yet answered.
     levels_pending: Option<u64>,
     last_autosave: Instant,
+    /// When the recovery files were last looked for on disk (see [`Document::autosave_due`]).
+    looked: std::cell::Cell<Option<Instant>>,
     /// The last generation handed out (each snapshot for a write gets a new, higher one).
     next_generation: u64,
     /// The generation of the state on disk in the project file.
@@ -133,6 +135,7 @@ impl Document {
             autosaved_levels: Vec::new(),
             levels_pending: None,
             last_autosave: Instant::now(),
+            looked: Default::default(),
             next_generation: 0,
             saved_generation: 0,
             autosaved_generation: 0,
@@ -368,22 +371,36 @@ impl Document {
 
     /// Whether an autosave is due (`every` passed with unsaved, not yet autosaved changes).
     pub fn autosave_due(&self, every: Duration) -> bool {
-        !every.is_zero() && self.last_autosave.elapsed() >= every && self.needs_autosave()
+        if every.is_zero() || self.last_autosave.elapsed() < every {
+            return false;
+        }
+        // (Asked on every frame: whether the files are still there is looked at now and then.)
+        let look = self.looked.get().is_none_or(|t| t.elapsed() >= every.min(Duration::from_secs(5)));
+        if look {
+            self.looked.set(Some(Instant::now()));
+        }
+        self.needs_autosave_if(look)
     }
 
     fn needs_autosave(&self) -> bool {
+        self.needs_autosave_if(true)
+    }
+
+    /// [`Document::needs_autosave`], where files already written are taken to be there unless
+    /// `look` says to look on disk.
+    fn needs_autosave_if(&self, look: bool) -> bool {
         match self.root_project() {
             Ok(root) => {
                 let same = |s: &Option<ValidProject>| s.as_ref().is_some_and(|a| ValidProject::ptr_eq(a, &root));
                 // (An autosave of this state counts only while its files are there: another
                 // program, or an older Splice, may have removed them since.)
-                self.dirty() && !same(&self.saving) && (!same(&self.autosaved) || self.recovery_gone())
+                self.dirty() && !same(&self.saving) && (!same(&self.autosaved) || look && self.recovery_gone())
             }
             // The open nests do not write back: every level is kept, unless exactly these levels
             // are in their recovery files on disk now (whatever removed or replaced them since).
             Err(_) => {
                 !(same_levels(&self.autosaved_levels, &self.levels())
-                    && (self.levels_pending.is_some() || self.recovery_files_present()))
+                    && (!look || self.levels_pending.is_some() || self.recovery_files_present()))
             }
         }
     }
@@ -838,10 +855,15 @@ pub fn find_recoveries(dir: &Path) -> Vec<RecoveryEntry> {
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e == EXTENSION))
         .map(|file| {
-            let info = std::fs::read_to_string(file.with_extension("json"))
+            let mut info = std::fs::read_to_string(file.with_extension("json"))
                 .ok()
                 .and_then(|t| serde_json::from_str::<Recovery>(&t).ok())
                 .unwrap_or_default();
+            // (Another copy of Splice writes its marker just after the file: until then the
+            // file's own name says whose it is.)
+            if info.session.is_empty() {
+                info.session = tag_of(&file);
+            }
             let record = std::fs::read_to_string(file.with_extension("saved.json"))
                 .ok()
                 .and_then(|t| serde_json::from_str::<crate::writer::SavedRecord>(&t).ok());
@@ -919,10 +941,10 @@ fn hold_live(dir: &Path) {
 /// Whether another running copy of Splice wrote the autosaves of `session`: its lock is held.
 /// When in doubt (no lock, or it cannot be tried) it is not: the work is offered.
 fn is_live(dir: &Path, session: &str) -> bool {
-    if session.is_empty() || session == session_id() {
+    let file = live_file(dir, session);
+    if session.is_empty() || file == live_file(dir, session_id()) {
         return false;
     }
-    let file = live_file(dir, session);
     let Ok(f) = std::fs::File::options().write(true).open(&file) else { return false };
     match f.try_lock() {
         Err(std::fs::TryLockError::WouldBlock) => true,
@@ -970,6 +992,12 @@ fn is_level_file(f: &Path) -> bool {
 /// Whether a recovery file was written by this run (its name carries this run's tag).
 pub fn is_own(file: &Path) -> bool {
     file.file_stem().is_some_and(|s| s.to_string_lossy().ends_with(&format!("-{}", session_tag())))
+}
+
+/// The tag of the run that wrote a recovery file, from its name (see [`autosave_key`]).
+fn tag_of(file: &Path) -> String {
+    let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    stem.rsplit_once('-').map(|(_, tag)| tag.to_owned()).unwrap_or_default()
 }
 
 /// Deletes an autosave and its marker.

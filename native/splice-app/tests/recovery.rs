@@ -250,6 +250,23 @@ fn a_second_window_neither_offers_nor_deletes_a_running_windows_autosave() {
     assert_eq!(app.recoveries[0].file, file);
 }
 
+/// A running window writes its autosave, then the marker beside it: in between, the file's name
+/// says whose it is.
+#[test]
+fn a_running_windows_first_autosave_is_its_own_before_the_marker_is_there() {
+    let dir = common::scratch("rec-live-first");
+    let (written, lock) = live_session(&dir);
+    let autosaves = dir.join("config").join("autosave");
+    let file = autosaves.join("autosave-00000000000000aa-4242abc123.splice");
+    std::fs::rename(&written, &file).unwrap();
+    std::fs::remove_file(written.with_extension("json")).unwrap();
+    assert!(splice_app::document::find_recoveries(&autosaves).is_empty(), "the running window's work was offered");
+    drop(lock);
+    // That window is gone, its marker never written: crashed work, offered.
+    let found = splice_app::document::find_recoveries(&autosaves);
+    assert_eq!(found.iter().map(|e| &e.file).collect::<Vec<_>>(), [&file]);
+}
+
 #[test]
 fn discarding_never_deletes_a_running_windows_autosave() {
     let dir = common::scratch("rec-live-discard");
