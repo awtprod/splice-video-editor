@@ -67,12 +67,93 @@ fn format_channels(f: wgpu::TextureFormat) -> u8 {
 
 type TextureKey = (wgpu::TextureFormat, u32, u32);
 
-/// Plane textures by format and size, waiting to be reused.
-#[derive(Default)]
+/// Spare texture memory a pool may hold before it lets go of sizes it has not used lately.
+const SPARE_CAP: u64 = 512 << 20;
+/// The sizes used last are never let go of (a frame's own planes), whatever the cap.
+const KEEP_KEYS: usize = 8;
+
+/// Plane textures by format and size, waiting to be reused. The spares are bounded: when their
+/// bytes pass a cap, the sizes used longest ago go first (a session with many photo and title
+/// sizes would otherwise keep a texture of every size until the app closes).
 pub(crate) struct TexturePool {
     free: HashMap<TextureKey, Vec<wgpu::Texture>>,
     /// Textures created so far (diagnostics: flat in steady state).
     created: u64,
+    /// Bytes of the spares in `free`.
+    spare_bytes: u64,
+    spare_cap: u64,
+    /// When each size was last taken or returned (a counter, not a time).
+    used: HashMap<TextureKey, u64>,
+    clock: u64,
+}
+
+impl Default for TexturePool {
+    fn default() -> Self {
+        TexturePool {
+            free: HashMap::new(),
+            created: 0,
+            spare_bytes: 0,
+            spare_cap: SPARE_CAP,
+            used: HashMap::new(),
+            clock: 0,
+        }
+    }
+}
+
+fn texture_bytes(t: &wgpu::Texture) -> u64 {
+    let texel = t.format().block_copy_size(None).unwrap_or(16) as u64;
+    texel * t.width() as u64 * t.height() as u64
+}
+
+impl TexturePool {
+    fn touch(&mut self, key: TextureKey) {
+        self.clock += 1;
+        self.used.insert(key, self.clock);
+    }
+
+    /// A spare of this size, if there is one. (Taking or missing counts as using the size.)
+    fn take(&mut self, key: TextureKey) -> Option<wgpu::Texture> {
+        self.touch(key);
+        let t = self.free.get_mut(&key).and_then(|v| v.pop())?;
+        self.spare_bytes -= texture_bytes(&t);
+        Some(t)
+    }
+
+    /// Keeps a returned texture as a spare, then lets go of the oldest sizes if over the cap.
+    fn give(&mut self, texture: wgpu::Texture) {
+        let key = (texture.format(), texture.width(), texture.height());
+        self.touch(key);
+        let list = self.free.entry(key).or_default();
+        // Keep a bounded number of spares per size.
+        if list.len() < 2 * RING + 8 {
+            self.spare_bytes += texture_bytes(&texture);
+            list.push(texture);
+        }
+        self.trim();
+    }
+
+    fn trim(&mut self) {
+        if self.spare_bytes <= self.spare_cap && self.used.len() <= 4 * KEEP_KEYS {
+            return;
+        }
+        // The newest sizes are safe.
+        let mut by_age: Vec<(u64, TextureKey)> = self.used.iter().map(|(k, t)| (*t, *k)).collect();
+        by_age.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        let old = by_age.split_off(KEEP_KEYS.min(by_age.len()));
+        // Oldest first.
+        for (_, key) in old.into_iter().rev() {
+            if self.spare_bytes > self.spare_cap
+                && let Some(list) = self.free.remove(&key)
+            {
+                self.spare_bytes -= list.iter().map(texture_bytes).sum::<u64>();
+            }
+            // A size with nothing spare needs no entry (it is added again when used).
+            if self.free.get(&key).is_none_or(|l| l.is_empty()) {
+                self.free.remove(&key);
+                self.used.remove(&key);
+            }
+        }
+    }
 }
 
 /// A plane texture that goes back to its pool when dropped (or an imported texture that does
@@ -87,12 +168,7 @@ impl Drop for PlaneTexture {
         if let Some(pool) = &self.pool
             && let Ok(mut p) = pool.lock()
         {
-            let key = (self.texture.format(), self.texture.width(), self.texture.height());
-            let list = p.free.entry(key).or_default();
-            // Keep a bounded number of spares per size.
-            if list.len() < 2 * RING + 8 {
-                list.push(self.texture.clone());
-            }
+            p.give(self.texture.clone());
         }
     }
 }
@@ -263,7 +339,7 @@ pub(crate) fn pooled_texture(
     usage: wgpu::TextureUsages,
 ) -> PlaneTexture {
     let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
-    let texture = match p.free.get_mut(&key).and_then(|v| v.pop()) {
+    let texture = match p.take(key) {
         Some(t) => t,
         None => {
             p.created += 1;
@@ -295,7 +371,7 @@ pub(crate) fn render_texture(
     let key = (format, width, height);
     let texture = {
         let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
-        match p.free.get_mut(&key).and_then(|v| v.pop()) {
+        match p.take(key) {
             Some(t) => t,
             None => {
                 p.created += 1;
@@ -392,6 +468,8 @@ pub struct UploadCounters {
     pub uploads: u64,
     pub staging_buffers_created: u64,
     pub textures_created: u64,
+    /// Bytes of plane textures waiting to be reused.
+    pub spare_texture_bytes: u64,
 }
 
 /// Uploads frames into plane textures through a ring of staging buffers.
@@ -449,15 +527,25 @@ impl Uploader {
         }
     }
 
+    /// Lets the pool of spare plane textures hold at most `bytes` (the default is 512 MiB; the
+    /// sizes used last are kept whatever the cap).
+    pub fn with_spare_limit(self, bytes: u64) -> Uploader {
+        self.textures.lock().unwrap_or_else(|e| e.into_inner()).spare_cap = bytes;
+        self
+    }
+
     pub fn counters(&self) -> UploadCounters {
         let mut c = self.counters;
-        c.textures_created = self.textures.lock().map(|p| p.created).unwrap_or(0);
+        if let Ok(p) = self.textures.lock() {
+            c.textures_created = p.created;
+            c.spare_texture_bytes = p.spare_bytes;
+        }
         c
     }
 
     fn texture(&self, gpu: &Gpu, key: TextureKey) -> PlaneTexture {
         let mut pool = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        let texture = match pool.free.get_mut(&key).and_then(|v| v.pop()) {
+        let texture = match pool.take(key) {
             Some(t) => t,
             None => {
                 pool.created += 1;
