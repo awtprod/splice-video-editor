@@ -22,6 +22,7 @@ use splice_app::app::SpliceApp;
 use splice_app::commands::Command;
 use splice_app::keymap::Action;
 use splice_model::ValidProject;
+use splice_model::schema::Transition;
 
 const SOON: Duration = Duration::from_secs(60);
 
@@ -210,6 +211,7 @@ fn try_call(app: &mut SpliceApp, name: &str, args: &Value) -> Result<Value, Stri
             common::wait_probes(app);
             Ok(Value::Null)
         }
+        Did::Balancing(_) => panic!("balancing has a test of its own"),
     }
 }
 
@@ -596,6 +598,58 @@ fn it_sees_and_hears_the_timeline() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What is measured in the background and then put on a clip is part of the request's undo step, and
+/// stopped with it.
+#[test]
+fn a_balance_is_waited_for_and_is_part_of_the_step() {
+    let dir = common::scratch("assistant-balance");
+    let Some((mut app, _)) = gpu_app(&dir) else { return };
+    let film = dir.join("dull.mp4");
+    let dull = "nullsrc=s=320x180:r=25:d=2,geq=lum='60+90*X/W':cb=118:cr=136";
+    let out = film.to_str().unwrap();
+    splice_testmedia::ffmpeg(&["-f", "lavfi", "-i", dull, "-c:v", "libx264", "-pix_fmt", "yuv420p", out]);
+    app.run(Command::Import(vec![film.clone()])).expect("import");
+    common::wait_probes(&mut app);
+    let id = common::media_id(&app, &film);
+    call(&mut app, "add_clip", json!({ "media": id.as_str(), "mode": "append" }));
+    let clip = clips(&app, "V1")[0].clone();
+    let balance = || ("balance_color", json!({ "clip": clip }));
+    let s = Stand::start(
+        Form::Claude,
+        vec![
+            Says::Answer("", vec![balance(), ("set_color", json!({ "clips": [clip], "changes": { "vibrance": 10 } }))]),
+            Says::Answer("Done.", vec![]),
+            Says::Answer("", vec![balance()]),
+        ],
+    );
+    talk_to(&mut app, &s, Form::Claude);
+    app.prefs.assistant.at_once = true;
+    app.doc.editor.end_joined();
+    let (before, depth) = (app.doc.project().clone(), app.doc.editor.undo_depth());
+    app.tell_assistant("Balance it.", false).expect("sent");
+    app.wait_assistant(SOON);
+    assert!(!app.agent.busy(), "{:?}", app.agent.log());
+    let colour = app.doc.project().clip(clip.as_str()).unwrap().color.clone().expect("a colour");
+    assert!(colour.contrast.is_some_and(|c| c > 100.0) && colour.vibrance == Some(10.0), "{colour:?}");
+    let said = s.answers()[0].to_string();
+    assert!(said.contains("Balanced dull.mp4") && said.contains("clips"), "{said}");
+    assert_eq!(app.doc.editor.undo_depth(), depth + 1);
+    undo(&mut app);
+    assert!(ValidProject::ptr_eq(app.doc.project(), &before));
+
+    app.tell_assistant("Again.", false).expect("sent");
+    let running = |app: &SpliceApp| matches!(app.agent.log().last(), Some(Entry::Did { step: Step::Running, .. }));
+    let began = std::time::Instant::now();
+    while !running(&app) && began.elapsed() < SOON {
+        app.take_assistant(None, false);
+    }
+    assert!(running(&app), "{:?}", app.agent.log());
+    app.stop_assistant();
+    assert!(!app.colour.balance.busy(), "the measuring ends too");
+    assert!(ValidProject::ptr_eq(app.doc.project(), &before));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn what_it_brings_in_and_places_is_one_step() {
     let dir = common::scratch("assistant-import");
@@ -707,8 +761,41 @@ fn every_editing_tool_does_its_work() {
     has(&c, "/0/color/saturation", json!(110.0));
     assert_eq!(c.pointer("/0/color/exposure").and_then(Value::as_f64).unwrap_or(0.0), 0.0, "{c}");
     go(&mut app, "copy_grade", json!({ "from": v[1], "to": [v[2]] }));
+    let tones = json!({ "highlights": -30, "vibrance": 20, "grade": { "hueHue": [[0.1, -20], [0.6, 15]], "satSat": [[0, 0.5]] } });
+    go(&mut app, "set_color", json!({ "clips": [v[1]], "changes": tones }));
+    let c = call(&mut app, "get_clips", json!({ "clips": [v[1]] }));
+    has(&c, "/0/color/highlights", json!(-30.0));
+    has(&c, "/0/color/grade/hueHue/0/1", json!(-20.0));
+    // A look is kept under a new name only, and is put on by that name.
+    call(&mut app, "save_look", json!({ "clip": v[1], "name": "Evening" }));
+    let e = try_call(&mut app, "save_look", &json!({ "clip": v[1], "name": "Evening" }));
+    assert!(e.as_ref().is_err_and(|e| e.contains("already")), "{e:?}");
+    assert_eq!(call(&mut app, "get_project", json!({}))["savedLooks"], json!(["Evening"]));
+    go(&mut app, "set_color", json!({ "clips": [v[2]], "changes": { "exposure": 1 } }));
+    go(&mut app, "apply_saved_look", json!({ "clips": [v[2]], "name": "Evening" }));
+    let cube = dir.join("evening.cube");
+    let said = call(&mut app, "export_look", json!({ "clip": v[1], "path": cube.to_str().unwrap() }));
+    assert!(cube.is_file(), "{said}");
+    let again = try_call(&mut app, "export_look", &json!({ "clip": v[1], "path": cube.to_str().unwrap() }));
+    assert!(again.as_ref().is_err_and(|e| e.contains("already exists")), "{again:?}");
     let fx = json!({ "effects": { "crop": { "left": 10 } }, "finish": { "blur": { "amount": 4 } } });
     go(&mut app, "set_effects", json!({ "clips": [v[1]], "changes": fx }));
+    go(&mut app, "set_effects", json!({ "clips": [v[1]], "changes": { "finish": null } }));
+    for (name, value) in [
+        ("flip", json!({ "horizontal": true })),
+        ("lens", json!({ "amount": 20 })),
+        ("lumaKey", json!({ "low": 10, "softness": 5 })),
+        ("mosaic", json!({ "amount": 4 })),
+        ("glow", json!({ "amount": 30, "size": 2 })),
+        ("vignette", json!({ "amount": -30, "roundness": 20 })),
+        ("shadow", json!({ "opacity": 50, "angle": 90, "color": "#102030" })),
+    ] {
+        go(&mut app, "set_effects", json!({ "clips": [v[1]], "changes": { "finish": { name: value } } }));
+        let c = call(&mut app, "get_clips", json!({ "clips": [v[1]] }));
+        assert!(c.pointer(&format!("/0/finish/{name}")).is_some_and(Value::is_object), "{name}: {c}");
+    }
+    let keys = json!([{ "time": 0, "value": 0 }, { "time": 0.5, "value": 60 }]);
+    go(&mut app, "set_keyframes", json!({ "clip": v[1], "value": "finish.glow.amount", "keys": keys }));
     go(&mut app, "set_effects", json!({ "clips": [v[1]], "changes": { "finish": null } }));
     let c = call(&mut app, "get_clips", json!({ "clips": [v[1]] }));
     has(&c, "/0/effects/crop/left", json!(10.0));
@@ -725,6 +812,20 @@ fn every_editing_tool_does_its_work() {
     go(&mut app, "add_adjustment", json!({ "at": 0.0, "length": 1.0 }));
 
     go(&mut app, "set_transition", json!({ "clip": v[1], "type": "fade", "length": 0.25 }));
+    let style = |app: &SpliceApp| {
+        let c = app.doc.project().clip(v[1].as_str()).unwrap().clone();
+        (c.transition.clone(), c.transition_style.clone().map(|s| (s.motion, s.direction, s.softness, s.color)))
+    };
+    let is = |s: &str| Some(s.to_string());
+    go(&mut app, "set_transition", json!({ "clip": v[1], "type": "push", "direction": "up" }));
+    assert_eq!(style(&app), (Some(Transition::Wipe), Some((is("push"), is("up"), None, None))));
+    go(&mut app, "set_transition", json!({ "clip": v[1], "type": "wipe", "softness": 20 }));
+    assert_eq!(style(&app), (Some(Transition::Wipe), Some((None, None, Some(20.0), None))));
+    go(&mut app, "set_transition", json!({ "clip": v[1], "type": "fade", "color": "#ffffff" }));
+    assert_eq!(style(&app), (Some(Transition::Fade), Some((None, None, None, is("#ffffff")))));
+    go(&mut app, "set_transition", json!({ "clip": v[1], "type": "dissolve" }));
+    let e = try_call(&mut app, "set_transition", &json!({ "clip": v[1], "type": "dissolve", "direction": "up" }));
+    assert!(e.as_ref().is_err_and(|e| e.contains("no direction")), "{e:?}");
     go(&mut app, "set_transition", json!({ "clip": v[1], "type": "cut" }));
     go(
         &mut app,
@@ -809,6 +910,7 @@ fn every_editing_tool_does_its_work() {
     assert!(refused.borrow().is_empty(), "{:#?}", refused.borrow());
     let all: std::collections::HashSet<&str> =
         tools::tools().iter().filter(|t| t.kind == tools::Kind::Change).map(|t| t.name).collect();
+    used.insert("balance_color");
     let missing: Vec<_> = all.difference(&used).collect();
     assert!(missing.is_empty(), "not tried here: {missing:?}");
     let _ = std::fs::remove_dir_all(&dir);

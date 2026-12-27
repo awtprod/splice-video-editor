@@ -24,6 +24,14 @@ fn curve(max: f64, about: &str) -> Value {
     or_null(list(list(number(0.0, max, ""), 2, 2, ""), 0, 16, about))
 }
 
+/// One of the curves that read a colour ([`splice_model::grade::CURVES`]).
+fn over(field: &'static str, about: &str) -> (&'static str, Value) {
+    let c = splice_model::grade::Curve::of(field).expect("a curve");
+    let point = list(number(c.low.min(0.0), c.high.max(1.0), ""), 2, 2, "");
+    let about = format!("{about} {} changes nothing. In order of the first number.", c.neutral);
+    (field, or_null(list(point, 0, 16, &about)))
+}
+
 fn mask() -> Vec<(&'static str, Value)> {
     vec![
         ("shape", choice(&["rectangle", "ellipse", "polygon"], "Its shape.")),
@@ -153,6 +161,10 @@ pub fn colour() -> Value {
                     "Saturation by hue: points [hue 0 to 1 (red 0, green 0.333, blue 0.667), saturation 0 to 2 (1 changes nothing)].",
                 ),
             ),
+            over("hueHue", "Turns hues: points [hue 0 to 1, degrees -180 to 180]."),
+            over("hueBrightness", "Brightness by hue: points [hue 0 to 1, factor 0 to 2]."),
+            over("brightnessSat", "Saturation by brightness: points [brightness 0 to 1, factor 0 to 2]."),
+            over("satSat", "Saturation by saturation: points [saturation 0 to 1, factor 0 to 2]."),
         ],
         &[],
     );
@@ -163,6 +175,11 @@ pub fn colour() -> Value {
             ("tint", prop("tint", "White balance: greener below 0, more magenta above.")),
             ("contrast", prop("contrast", "Percent.")),
             ("saturation", prop("saturation", "Percent; 0 is black and white.")),
+            ("vibrance", prop("vibrance", "Saturation that goes to weak colours first and spares skin.")),
+            ("highlights", prop("highlights", "The bright part: below 0 brings a sky back.")),
+            ("shadows", prop("shadows", "The dark part: above 0 opens it.")),
+            ("whites", prop("whites", "The end next to white.")),
+            ("blacks", prop("blacks", "The end next to black.")),
             ("brightness", prop("brightness", "Percent. Prefer exposure.")),
             ("grade", or_null(grade)),
             ("lutIntensity", or_null(number(0.0, 100.0, "How much of the loaded look (LUT) is mixed in, percent."))),
@@ -184,6 +201,11 @@ pub fn colour() -> Value {
 pub fn effects() -> Value {
     let percent = |about: &str| or_null(number(0.0, 100.0, about));
     let on = || or_null(flag("On (it is unless this is false)."));
+    let part = |name: &'static str, fields: &[(&str, Value)], about: &str| {
+        let mut o = object(fields, &[]);
+        o["description"] = about.into();
+        (name, or_null(o))
+    };
     let finish = |field: &str, about: &str| prop(&format!("{}{field}", splice_model::finish::PREFIX), about);
     object(
         &[
@@ -286,6 +308,111 @@ pub fn effects() -> Value {
                                 ],
                                 &[],
                             )),
+                        ),
+                        part(
+                            "flip",
+                            &[
+                                ("horizontal", or_null(flag("Left and right change places."))),
+                                ("vertical", or_null(flag("Top and bottom change places."))),
+                            ],
+                            "Mirrors the picture.",
+                        ),
+                        part(
+                            "lens",
+                            &[(
+                                "amount",
+                                finish("lens.amount", "Above 0 straightens lines that bulge outwards (a wide lens)."),
+                            )],
+                            "Lens correction.",
+                        ),
+                        part(
+                            "lumaKey",
+                            &[
+                                ("low", finish("lumaKey.low", "What is darker becomes transparent, percent.")),
+                                ("high", finish("lumaKey.high", "What is brighter becomes transparent, percent.")),
+                                ("softness", or_null(number(0.0, 100.0, "How gradually; 10 unless set."))),
+                                ("invert", or_null(flag("The range goes and the rest stays."))),
+                            ],
+                            "Keeps a range of brightness.",
+                        ),
+                        part(
+                            "mosaic",
+                            &[("amount", finish("mosaic.amount", "How large the squares are, percent of the height."))],
+                            "Hides the whole picture under squares.",
+                        ),
+                        part(
+                            "glow",
+                            &[
+                                ("amount", finish("glow.amount", "Percent; 30 is gentle.")),
+                                (
+                                    "size",
+                                    or_null(number(
+                                        0.1,
+                                        25.0,
+                                        "How far it reaches, percent of the height; 3 unless set.",
+                                    )),
+                                ),
+                                (
+                                    "threshold",
+                                    or_null(number(
+                                        0.0,
+                                        100.0,
+                                        "What is darker does not shine, percent; 60 unless set.",
+                                    )),
+                                ),
+                            ],
+                            "Bright parts shine over what is round them.",
+                        ),
+                        part(
+                            "vignette",
+                            &[
+                                (
+                                    "amount",
+                                    finish(
+                                        "vignette.amount",
+                                        "-100 (black edges) to 100 (white edges); -30 is gentle.",
+                                    ),
+                                ),
+                                (
+                                    "size",
+                                    or_null(number(
+                                        0.0,
+                                        150.0,
+                                        "Where it lies, percent of the way to the corners; 75 unless set.",
+                                    )),
+                                ),
+                                ("softness", or_null(number(0.0, 100.0, "How wide the slope is; 50 unless set."))),
+                                (
+                                    "roundness",
+                                    or_null(number(
+                                        -100.0,
+                                        100.0,
+                                        "From nearly a rectangle to a circle; 0 has the picture's shape.",
+                                    )),
+                                ),
+                            ],
+                            "Darker or lighter edges.",
+                        ),
+                        part(
+                            "shadow",
+                            &[
+                                ("opacity", finish("shadow.opacity", "Percent; 50 is usual.")),
+                                (
+                                    "distance",
+                                    or_null(number(0.0, 25.0, "Percent of the frame's height; 1.5 unless set.")),
+                                ),
+                                (
+                                    "angle",
+                                    or_null(number(
+                                        0.0,
+                                        360.0,
+                                        "Degrees clockwise from straight up; 135, down to the right, unless set.",
+                                    )),
+                                ),
+                                ("blur", or_null(number(0.0, 10.0, "Percent of the frame's height; 1 unless set."))),
+                                ("color", or_null(text("Like #000000."))),
+                            ],
+                            "A shadow on what is beneath: for a picture in a picture, a cut-out or a title.",
                         ),
                     ],
                     &[],

@@ -196,6 +196,7 @@ fn get_project(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         "markers": p.markers.iter().flatten().count(),
         "bins": p.bins.iter().flatten().take(100).collect::<Vec<_>>(),
         "tracks": tracks,
+        "savedLooks": app.prefs.grade_looks.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
         "savedOnDisk": app.doc.path.is_some(),
         "unsavedChanges": app.doc.dirty(),
     });

@@ -10,7 +10,7 @@ use splice_model::ValidProject;
 
 use super::eyes::Seen;
 use super::schema::{choice, flag, list, number, object, or_null, text};
-use super::tools::{Did, Kind, Tool, clips_of, media_of, these};
+use super::tools::{Did, Kind, Tool, clip_of, clips_of, media_of, these};
 use crate::app::SpliceApp;
 use crate::commands::Command;
 use crate::export::{ExportSettings, Span};
@@ -82,6 +82,42 @@ pub fn tools() -> Vec<Tool> {
                 Ok(Did::Said("The look is on.".into()))
             },
             says: |p, a| format!("Put the look {} on {}", shown(&a["path"]), these(p, &a["clips"])),
+        },
+        Tool {
+            name: "save_look",
+            kind: Kind::Files,
+            about: "Keeps a clip's colour under a name in the user's own looks, for every project. They are asked first.",
+            schema: object(
+                &[("clip", text("The clip's id.")), ("name", text("A new name, up to 60 letters."))],
+                &["clip", "name"],
+            ),
+            run: |app, a| {
+                let clip = clip_of(app.doc.project(), &a["clip"])?;
+                let name = a["name"].as_str().unwrap_or_default().trim().to_string();
+                if app.prefs.grade_looks.iter().any(|l| l.name == name) {
+                    return Err(format!("There is a look called {name} already: choose another name."));
+                }
+                app.run(Command::SaveLook { clip, name })?;
+                Ok(Did::Said("The look is kept.".into()))
+            },
+            says: |p, a| {
+                format!("Keep the colour of {} as the look {}", these(p, &a["clip"]), a["name"].as_str().unwrap_or("?"))
+            },
+        },
+        Tool {
+            name: "export_look",
+            kind: Kind::Files,
+            about: "Writes a clip's colour, as it is at the playhead, as a .cube LUT for other programs. The answer says what a cube cannot hold.",
+            schema: object(
+                &[("clip", text("The clip's id.")), ("path", path("Where: a new file ending in .cube."))],
+                &["clip", "path"],
+            ),
+            run: |app, a| {
+                let clip = clip_of(app.doc.project(), &a["clip"])?;
+                app.run(Command::ExportCube(clip, path_of(&a["path"])?, None))?;
+                Ok(Did::Said(app.status.as_ref().map_or_else(|| "Written.".into(), |s| s.text.clone())))
+            },
+            says: |p, a| format!("Write the colour of {} to {}", these(p, &a["clip"]), shown(&a["path"])),
         },
         Tool {
             name: "import_captions",

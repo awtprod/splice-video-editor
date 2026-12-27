@@ -25,6 +25,8 @@ use crate::commands::{Command, SelectMode};
 use crate::effects::ClipFx;
 use crate::grade::{Group, Prop, prop_named};
 use crate::sound_fx::FxTarget;
+use splice_model::transition::TransitionStyle;
+
 use crate::transitions::TransitionEdit;
 
 type Run = Result<Did, String>;
@@ -368,11 +370,27 @@ pub fn tools() -> Vec<Tool> {
         ),
         tool(
             "set_transition",
-            "Sets how a clip begins: a dissolve or wipe from the clip before it on the same track, a fade (a dip to black; from black where nothing is before it), or a plain cut. To fade a last clip out, use set_keyframes on its opacity. Sound clips crossfade the same way.",
+            "Sets how a clip begins: a dissolve, wipe, push (both clips move) or slide (it moves in over the other) from the clip before it on the same track, a fade (a dip to black or another colour; from it where nothing is before the clip), or a plain cut. To fade a last clip out, use set_keyframes on its opacity. Sound clips crossfade the same way.",
             object(
                 &[
                     ("clip", text("The id of the clip that comes in.")),
                     ("type", choice(&KINDS, "Which; cut takes the transition away.")),
+                    (
+                        "direction",
+                        choice(
+                            &splice_model::transition::DIRECTIONS,
+                            "Which way a wipe, push or slide goes; right unless given.",
+                        ),
+                    ),
+                    (
+                        "softness",
+                        number(
+                            0.0,
+                            splice_model::transition::MAX_SOFTNESS,
+                            "How soft a wipe's edge is, percent of the frame's height; hard unless given.",
+                        ),
+                    ),
+                    ("color", text("What a fade goes through, like #ffffff; black unless given.")),
                     ("length", seconds("Seconds; 1 if not given, less where the clips have little unused footage.")),
                     (
                         "place",
@@ -449,6 +467,41 @@ pub fn tools() -> Vec<Tool> {
             |p, a| format!("Copy the colour of {} to {}", these(p, &a["from"]), these(p, &a["to"])),
         ),
         tool(
+            "balance_color",
+            "Measures a clip and sets its exposure, contrast, whites, blacks, temperature and tint: so that it reaches from black to white and greys are grey, or, with like, so that it comes near to another clip's look. A good first step before set_color. Say so when the answer says the clips still differ, and look at the result.",
+            object(
+                &[("clip", clip()), ("like", text("The id of the clip it is to match; none for a neutral balance."))],
+                &["clip"],
+            ),
+            |app, a| {
+                if app.colour.balance.busy() {
+                    return Err("Another clip is being balanced for the user. Try again in a moment.".into());
+                }
+                let p = app.doc.project().clone();
+                let clip = clip_of(&p, &a["clip"])?;
+                app.run(match a["like"].is_string() {
+                    true => Command::MatchColour { clip, to: clip_of(&p, &a["like"])? },
+                    false => Command::AutoColour(clip),
+                })?;
+                Ok(Did::Balancing(p))
+            },
+            |p, a| match a["like"].is_string() {
+                true => format!("Match the colour of {} to {}", these(p, &a["clip"]), these(p, &a["like"])),
+                false => format!("Balance the colour of {}", these(p, &a["clip"])),
+            },
+        ),
+        tool(
+            "apply_saved_look",
+            "Puts one of the user's saved looks (get_project lists them) on clips, in place of their colour.",
+            object(&[("clips", clips()), ("name", text("The look's name."))], &["clips", "name"]),
+            |app, a| {
+                let ids = clips_of(app.doc.project(), &a["clips"])?;
+                app.run(Command::ApplyLook(ids, a["name"].as_str().unwrap_or_default().into()))?;
+                done()
+            },
+            |p, a| format!("Put the look {} on {}", a["name"].as_str().unwrap_or("?"), these(p, &a["clips"])),
+        ),
+        tool(
             "add_adjustment",
             "Adds an adjustment clip above the picture: colour and effects on it go to everything beneath it for its length.",
             object(&[("at", seconds(SECONDS)), ("length", seconds("Seconds."))], &["at"]),
@@ -462,7 +515,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         tool(
             "set_effects",
-            "Changes clips' effects: crop, masks, green screen key, blend mode, blur, sharpening, film grain. Only the fields given change, and null takes one away.",
+            "Changes clips' effects: crop, masks, green screen key, luma key, blend mode, flip, lens correction, blur, sharpening, mosaic, glow, vignette, film grain, drop shadow. On an adjustment clip flip, lens, lumaKey and shadow do nothing; on a title only mosaic, glow and shadow work. Only the fields given change, and null takes one away.",
             object(&[("clips", clips()), ("changes", fields::effects())], &["clips", "changes"]),
             set_effects,
             |p, a| {
@@ -511,7 +564,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         tool(
             "set_keyframes",
-            "Animates one value of a clip: the keys given replace those it had. No keys stops the animation at the value of its first key. Values: opacity, scale, x, y, rotation, volume, exposure, temperature, tint, brightness, contrast, saturation, crop.left (right, top, bottom, feather), mask.0.x (y, width, height, rotation, feather, expansion, opacity; masks count from 0), finish.blur.amount, finish.sharpen.amount, finish.grain.amount, secondary.1.exposure and the like. A volume fade: 0 to 100 on the sound clip.",
+            "Animates one value of a clip: the keys given replace those it had. No keys stops the animation at the value of its first key. Values: opacity, scale, x, y, rotation, volume, exposure, temperature, tint, brightness, contrast, saturation, vibrance, highlights, shadows, whites, blacks, crop.left (right, top, bottom, feather), mask.0.x (y, width, height, rotation, feather, expansion, opacity; masks count from 0), finish.blur.amount, finish.glow.amount, finish.shadow.opacity and set_effects' other numbers likewise, secondary.1.exposure and the like. A volume fade: 0 to 100 on the sound clip.",
             object(
                 &[
                     ("clip", clip()),
@@ -969,7 +1022,7 @@ pub fn tools() -> Vec<Tool> {
     ]
 }
 
-const KINDS: [&str; 4] = ["dissolve", "wipe", "fade", "cut"];
+const KINDS: [&str; 6] = ["dissolve", "wipe", "push", "slide", "fade", "cut"];
 
 /// The names of what a change sets, in words.
 fn changed(v: &Value, but: &[&str]) -> String {
@@ -1156,8 +1209,26 @@ fn transition(app: &mut SpliceApp, a: &Value) -> Run {
             edit(app, TransitionEdit::Remove)?;
         }
     } else {
-        let kind = Transition::parse(kind);
-        if !has {
+        let of = |k: &str| a[k].as_str().map(String::from);
+        let style = TransitionStyle {
+            motion: matches!(kind, "push" | "slide").then(|| kind.into()),
+            direction: of("direction"),
+            softness: a["softness"].as_f64(),
+            color: of("color"),
+            ..Default::default()
+        };
+        let kind = Transition::parse(if style.motion.is_some() { "wipe" } else { kind });
+        if c.kind != ClipKind::Audio && matches!(kind, Transition::Wipe | Transition::Fade) {
+            edit(app, TransitionEdit::Style(kind, style))?;
+        } else if style != TransitionStyle::default() {
+            return Err(match c.kind {
+                ClipKind::Audio => {
+                    "A sound has no direction, softness or colour, and is not pushed: use dissolve or fade."
+                }
+                _ => "A dissolve has no direction, softness or colour.",
+            }
+            .into());
+        } else if !has {
             app.run(Command::AddTransition(id.clone(), kind))?;
         } else if c.kind != ClipKind::Audio && c.transition.as_ref() != Some(&kind) {
             edit(app, TransitionEdit::Kind(kind))?;

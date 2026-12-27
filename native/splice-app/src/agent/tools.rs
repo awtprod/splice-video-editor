@@ -43,6 +43,8 @@ pub enum Did {
     Soon(Receiver<Result<Seen, String>>),
     /// Files on their way into the project, which had these items.
     Importing(Vec<MediaId>),
+    /// A clip's colour is being measured; the project as it was.
+    Balancing(ValidProject),
 }
 
 pub struct Tool {
@@ -134,7 +136,7 @@ pub fn cut(mut text: String) -> String {
 
 /// What a change did, from the two states: the clips it made and changed as they are now, and
 /// those that are gone. (The model finds new clips' ids here.)
-fn outcome(before: &ValidProject, now: &ValidProject, said: String, note: Option<String>) -> String {
+pub(super) fn outcome(before: &ValidProject, now: &ValidProject, said: String, note: Option<String>) -> String {
     let mut out = json!({ "done": true });
     if ValidProject::ptr_eq(before, now) {
         out = json!({ "done": true, "changed": "nothing: it was like that already" });
@@ -405,6 +407,12 @@ pub fn offered(c: &Command) -> Offer {
         Command::CancelAnalysis(_) => No("a progress bar's button"),
         Command::Key { .. } => Tool("set_keyframes"),
         Command::Track(_) => No("it begins with a point on the picture that the user gives"),
+        Command::AutoColour(_) | Command::MatchColour { .. } => Tool("balance_color"),
+        Command::StopBalance => No("a progress bar's button"),
+        Command::SaveLook { .. } => Tool("save_look"),
+        Command::ApplyLook(..) => Tool("apply_saved_look"),
+        Command::RenameLook { .. } | Command::DeleteLook(_) => No("the user's looks are theirs to sort"),
+        Command::ExportCube(..) => Tool("export_look"),
         Command::CopyGrade(_) | Command::Paste(..) | Command::PasteGrade(_) => Tool("copy_grade"),
         Command::LoadLut(..) => Tool("load_look"),
         Command::BrowseLuts(_) => Tool("find_files"),

@@ -134,6 +134,8 @@ enum Later {
     Seen(Receiver<Result<Seen, String>>),
     /// Files coming in; the project had these items.
     Importing(Vec<MediaId>),
+    /// A clip's colour being measured ([`crate::balance_ui`]); the project as it was.
+    Balancing(ValidProject),
 }
 
 /// The calls of one answer, run in their order.
@@ -210,6 +212,11 @@ impl Agent {
     /// Whether files are on their way in for it: their items join the request's undo step.
     pub(crate) fn importing(&self) -> bool {
         matches!(&self.phase, Phase::Round(Round { later: Some(Later::Importing(_)), .. }))
+    }
+
+    /// Whether a clip's colour is measured for it: what is found is its to put in.
+    pub(crate) fn balancing(&self) -> bool {
+        matches!(&self.phase, Phase::Round(Round { later: Some(Later::Balancing(_)), .. }))
     }
 
     /// What it is doing, in a few words.
@@ -404,6 +411,9 @@ impl SpliceApp {
 
     /// Stops the request; what was done stays, as one undo step.
     pub fn stop_assistant(&mut self) {
+        if self.agent.balancing() {
+            self.colour.balance.stop();
+        }
         match std::mem::take(&mut self.agent.phase) {
             Phase::Idle => return,
             Phase::Attaching(..) | Phase::Asking(_) => {}
@@ -632,6 +642,7 @@ impl SpliceApp {
                 Ok(Did::Said(text)) => self.done(entry, Ok(Seen { text, picture: None })),
                 Ok(Did::Soon(rx)) => self.wait_for(Later::Seen(rx)),
                 Ok(Did::Importing(before)) => self.wait_for(Later::Importing(before)),
+                Ok(Did::Balancing(before)) => self.wait_for(Later::Balancing(before)),
                 Err(e) => self.done(entry, Err(e)),
             }
         }
@@ -652,6 +663,20 @@ impl SpliceApp {
                 Err(TryRecvError::Empty) => Err(Later::Seen(rx)),
                 Err(TryRecvError::Disconnected) => Ok(Err("It could not be done.".into())),
             },
+            Later::Balancing(before) => {
+                self.doc.editor.join(true);
+                let found = self.take_balance();
+                self.doc.editor.join(false);
+                Ok(match found {
+                    Some(Ok(said)) => {
+                        let text = tools::outcome(&before, self.doc.project(), said, None);
+                        Ok(Seen { text, picture: None })
+                    }
+                    Some(Err(e)) => Err(e),
+                    None if self.colour.balance.busy() => return Err(Later::Balancing(before)),
+                    None => Err("The measuring was stopped: the colour is as it was.".into()),
+                })
+            }
             Later::Importing(before) => {
                 if self.prober.pending() > 0 {
                     return Err(Later::Importing(before));
