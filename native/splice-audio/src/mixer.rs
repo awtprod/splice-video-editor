@@ -62,6 +62,9 @@ pub enum Master {
     Off,
 }
 
+/// A gain left and right for each track.
+type Trims = BTreeMap<TrackKey, (f32, f32)>;
+
 /// How the mixer renders.
 #[derive(Debug, Clone)]
 pub struct MixerOptions {
@@ -317,7 +320,7 @@ pub struct Mixer {
     /// Samples into the cross-fade of the last [`Mixer::retune`].
     fade: Option<usize>,
     /// A plan (and its tracks' trims) that came during that cross-fade: taken when it is over.
-    pending: Option<(Arc<Plan>, BTreeMap<TrackKey, (f32, f32)>)>,
+    pending: Option<(Arc<Plan>, Trims)>,
 }
 
 /// What the master bus runs of the plan's.

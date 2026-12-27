@@ -415,7 +415,8 @@ fn settings_changed_while_they_sound_step_nowhere_and_arrive() {
         let mix = json!({"-1": {"fx": everything(k), "gain": 150.0 * k, "pan": 40.0 * k}});
         plan(json!([clip(0.0, 8.0, json!({}))]), mix, json!({"comp": {"threshold": -5.0 - 40.0 * k}}))
     };
-    let shapes: [(&str, &dyn Fn(f64) -> Arc<Plan>); 2] = [("clip", &at_clip), ("track", &on_track)];
+    type Shape<'a> = &'a dyn Fn(f64) -> Arc<Plan>;
+    let shapes: [(&str, Shape); 2] = [("clip", &at_clip), ("track", &on_track)];
     for (what, shape) in shapes {
         let mut m = mixer(shape(0.4), sound.clone());
         let mut out = vec![vec![0f32; 256]; 2];
