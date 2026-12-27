@@ -818,8 +818,8 @@ fn a_file_chosen_for_a_lost_original_is_the_original() {
     let dir = common::scratch("input-lost");
     let wide = camera_file(&dir.join("wide.mp4"), Some(("s-log3", "s-gamut3")));
     let proxy = camera_file(&dir.join("proxy.mp4"), None);
-    let lost = dir.join("card/A001.mp4");
-    let found = dir.join("copy/A001.mp4");
+    let lost = dir.join("card").join("A001.mp4");
+    let found = dir.join("copy").join("A001.mp4");
     for f in [&lost, &found] {
         std::fs::create_dir(f.parent().unwrap()).unwrap();
     }
