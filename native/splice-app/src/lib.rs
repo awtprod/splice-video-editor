@@ -75,6 +75,7 @@ pub mod sequence_ui;
 pub mod session_end;
 pub mod sound;
 pub mod sound_fx;
+pub mod sound_jobs;
 pub mod source;
 pub mod stabilise;
 pub mod strips;

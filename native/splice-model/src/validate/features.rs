@@ -659,6 +659,9 @@ pub fn validate_automation(points: Option<&Value>, low: f64, high: f64, limit: u
                 js::number_text(high)
             ));
         }
+        if get(point, "duck").is_some_and(|d| !d.is_boolean()) {
+            return fail(format!("In {label} keyframes, \"duck\" is true or false."));
+        }
         times.push(time.expect("checked"));
     }
     Ok(())

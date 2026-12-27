@@ -181,7 +181,7 @@ impl SpliceApp {
             let time = rate.snap(self.timeline.time_at(l.x));
             // On the curve, so that adding a point alone changes nothing that is heard.
             let value = value_at(points, curve, time, curve.fixed(project, track)).round();
-            AutomationPoint { time, value, ease: None, extra: Default::default() }
+            AutomationPoint { time, value, ease: None, duck: None, extra: Default::default() }
         });
         if near.is_none() && points.iter().any(|k| k.time == point.time) {
             return true;

@@ -321,6 +321,7 @@ pub struct SpliceApp {
     /// A track fader or pan being dragged: the project with it applied, which the sound plays
     /// until the drag ends and the change is made (one undo step).
     pub mix_preview: Option<(u16, splice_model::edit::project_ops::MixPatch)>,
+    pub sound_jobs: crate::sound_jobs::State,
     /// The sound of a control being dragged ([`Self::hear`]).
     pub(crate) hearing: Option<crate::hear::Hearing>,
     /// The playhead time the sound last heard while paused (a change scrubs).
@@ -528,6 +529,7 @@ impl SpliceApp {
             window_centre: None,
             strips,
             mix_preview: None,
+            sound_jobs: Default::default(),
             hearing: None,
             scrubbed: None,
             audio_devices: None,
@@ -1455,6 +1457,7 @@ impl SpliceApp {
         });
         self.proxies_frame(&ctx);
         self.drops_frame(&ctx);
+        self.sound_jobs_frame(&ctx);
         phases.mark("panels");
         self.show_dialog(&ctx);
         self.leave_fields(&ctx);
@@ -1838,6 +1841,8 @@ impl SpliceApp {
                         ui.close();
                     }
                 }
+                ui.separator();
+                self.sound_menu(ui);
                 ui.separator();
                 let mut snap = self.prefs.snapping;
                 if ui.checkbox(&mut snap, "Snapping").changed() {

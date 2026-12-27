@@ -228,6 +228,8 @@ pub struct AutomationPoint {
     pub value: f64,
     /// Eased (smoothstep) into the next point rather than linear.
     pub ease: Option<bool>,
+    /// Written by ducking, which replaces its own points when it is done again and no others.
+    pub duck: Option<bool>,
     /// Unknown fields.
     #[serde(flatten)]
     pub extra: Extra,

@@ -296,6 +296,8 @@ pub enum Command {
     SetAutomation(u16, crate::automation::Curve, Vec<splice_model::schema::AutomationPoint>),
     /// The sound effects of a clip, a track or the master bus (`None`: none).
     SoundFx(crate::sound_fx::FxTarget, Option<Box<splice_model::schema::AudioFx>>),
+    /// Bringing clips to a level, and music ducked under speech.
+    Sound(crate::sound_jobs::Do),
     /// Trim mode on (at the cut nearest the playhead) or off.
     TrimMode(bool),
     /// Trim mode's next trim type.
@@ -862,6 +864,7 @@ impl SpliceApp {
                 self.edit_sound(|p, c, _| po::set_track_automation(p, track, curve.is_pan(), points, c))?;
             }
             Command::SoundFx(target, fx) => self.set_sound_fx(&target, fx.map(|f| *f))?,
+            Command::Sound(what) => self.sound_job(what)?,
             Command::TrimMode(on) => {
                 if on {
                     self.enter_trim()?;

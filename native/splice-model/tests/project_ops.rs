@@ -377,7 +377,13 @@ fn track_and_master_effects_are_stored_and_removed_and_only_tracks_boost() {
 #[test]
 fn track_automation_is_kept_in_order_and_in_range() {
     let p = open(&base());
-    let at = |t: i64, value: f64| AutomationPoint { time: secs(t), value, ease: None, extra: Default::default() };
+    let at = |t: i64, value: f64| AutomationPoint {
+        time: secs(t),
+        value,
+        ease: None,
+        duck: None,
+        extra: Default::default(),
+    };
     let set = po::set_track_automation(&p, 1, false, vec![at(2, 50.0), at(0, 100.0)], ctx()).unwrap().unwrap();
     let set = po::set_track_automation(&set, 1, true, vec![at(1, -100.0)], ctx()).unwrap().unwrap();
     let keys = set.track_mix.as_ref().unwrap()["-1"].keyframes.clone().unwrap();
