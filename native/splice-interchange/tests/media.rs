@@ -175,8 +175,7 @@ fn an_edl_source_on_a_drive_is_probed_on_windows() {
         let spy = Spy(Mutex::new(Vec::new()));
         let env = Env { roots: &roots, prober: &spy, written: None };
         api::import_timeline("t.edl", &edl(source), &json!({"fps": 25}), &env).unwrap();
-        let seen = spy.0.lock().unwrap().len();
-        seen
+        spy.0.lock().unwrap().len()
     };
     assert_eq!(probed(&clip.to_string_lossy()), 1);
     assert_eq!(probed(&format!(r"\\?\{}", clip.display())), 1);
