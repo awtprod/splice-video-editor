@@ -370,3 +370,27 @@ fn what_cannot_be_done_is_said_and_changes_nothing() {
     assert_eq!(e, "Unlock audio track 1 before editing.");
     assert!(h.state().sound_jobs.progress().is_none());
 }
+
+/// What is listened to is of the sequence that was open: another one is not changed by it.
+#[test]
+fn another_project_or_nest_ends_the_listening() {
+    let _serial = serial();
+    let Some((mut h, _dir, ids)) = app("jobs-left", &[(LOUD, 60, 1), (LOUD, 60, 2)]) else { return };
+    h.state_mut().run(Command::Select(ids[1..].to_vec(), SelectMode::Replace)).unwrap();
+    h.state_mut().nest_selection("Nest").unwrap();
+    let start = h.state().doc.project().clone();
+    let nest = start.media.iter().find(|m| m.nested_project.is_some()).unwrap().id.clone();
+    let normalise = Command::Sound(Do::Normalise { clips: ids[..1].to_vec(), to: Target::Peak(-9.0) });
+    h.state_mut().run(normalise.clone()).unwrap();
+    h.state_mut().run(Command::EnterNest(nest)).unwrap();
+    assert!(h.state().sound_jobs.progress().is_none());
+    assert!(h.state().status.as_ref().unwrap().text.contains("not listened to any more"));
+    h.state_mut().run(Command::ExitNest(0)).unwrap();
+    // A copy of the project has clips of the same names.
+    h.state_mut().run(normalise).unwrap();
+    let copy = splice_app::document::Document::from_valid(start.clone());
+    h.state_mut().replace_document(copy);
+    assert!(h.state().sound_jobs.progress().is_none());
+    (0..20).for_each(|_| h.step());
+    assert!(ValidProject::ptr_eq(h.state().doc.project(), &start));
+}

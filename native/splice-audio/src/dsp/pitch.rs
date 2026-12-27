@@ -88,11 +88,12 @@ impl Pitch {
         }
     }
 
-    /// The same with other settings, on the sound it has.
+    /// The same with other settings, on the sound it has (the caller fades from the one to the other).
     pub fn retuned(&self, s: &PitchSettings, rate: f64) -> Pitch {
         let mut p = Pitch::with(s, rate, self.buf.clone(), self.taken);
-        // From 0 semitones (exactly in place) or to it, the reader starts in place.
-        if self.ratio != 1.0 && p.ratio != 1.0 {
+        // Up and down drift to opposite sides, each with room on its own only: from one to the
+        // other (and from 0 semitones or to it) the reader starts in place.
+        if (self.ratio - 1.0) * (p.ratio - 1.0) > 0.0 {
             p.at = self.at;
             p.from = self.from;
         }

@@ -445,6 +445,14 @@ pub fn inputs() -> Vec<crate::realtime::DeviceInfo> {
     out
 }
 
+/// The channels of the input [`CpalInput::open`] opens without a name.
+#[cfg(feature = "device")]
+pub fn default_channels() -> Option<usize> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    let device = cpal::default_host().default_input_device()?;
+    device.supported_input_configs().ok()?.map(|r| usize::from(r.channels())).max()
+}
+
 /// A `cpal` input device.
 #[cfg(feature = "device")]
 pub struct CpalInput {

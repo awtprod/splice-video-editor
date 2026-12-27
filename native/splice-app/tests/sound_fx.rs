@@ -846,3 +846,75 @@ fn a_layout_from_before_the_panel_keeps_its_places() {
     h.step();
     assert!(h.state().visible.contains(&Tab::Markers), "the tab in front stays");
 }
+
+/// A point of the EQ's curve let go with Escape is where it was; a track's automation point is
+/// heard while its value is dragged in the inspector.
+#[test]
+fn the_curves_points_and_an_automation_point_are_held_as_the_numbers_are() {
+    let _serial = serial();
+    let Some((mut h, _dir)) = sounding("fx-points", SINE, SINE, 20) else { return };
+    let set = serde_json::json!({"eq": {"bands": [{"type": "peak", "freq": 1000, "q": 1, "gain": 3}]}});
+    let id = clip(&h).id;
+    let fx: AudioFx = serde_json::from_value(set).unwrap();
+    h.state_mut().run(Command::SoundFx(FxTarget::Clip(id), Some(Box::new(fx)))).unwrap();
+    h.state_mut().show_tab(Tab::SoundFx);
+    h.step();
+    reveal(&mut h, Role::Slider, "EQ band 1 point");
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let stored = h.state().doc.project().clone();
+    for keep in [false, true] {
+        let at = h.get_by_role_and_label(Role::Slider, "EQ band 1 point").rect().center();
+        let to = at + vec2(20.0, -20.0);
+        for e in [Event::PointerMoved(at), button(at, true), Event::PointerMoved(to), Event::PointerMoved(to)] {
+            h.event(e);
+            h.step();
+        }
+        if !keep {
+            press(&mut h, Modifiers::NONE, Key::Escape);
+        }
+        h.event(button(to, false));
+        h.step();
+        h.step();
+        assert_eq!(ValidProject::ptr_eq(h.state().doc.project(), &stored), !keep, "kept: {keep}");
+    }
+    // The track's curve, one point, selected by a click on it.
+    h.get_by_label("Show A1 volume and pan automation").click();
+    h.step();
+    h.step();
+    let point = h.state().automation_pos(1, Time::from_secs(1), 100.0).expect("shown");
+    drag(&mut h, point, point);
+    let stored = h.state().doc.project().clone();
+    let points = |p: &ValidProject| splice_app::automation::Curve::Volume.points(p, 1).to_vec();
+    assert_eq!(points(&stored).len(), 1);
+    h.state_mut().show_tab(Tab::Inspector);
+    h.state_mut().play_program(1.0);
+    step_until(&mut h, "the sound", |a| a.levels.tracks.get(&-1).is_some_and(|l| *l > 0.05));
+    let loud = h.state().levels.tracks[&-1];
+    let at = h.get_by_role_and_label(Role::SpinButton, "Volume").rect().center();
+    for e in [Event::PointerMoved(at), button(at, true)] {
+        h.event(e);
+        h.step();
+    }
+    for i in 1..=30 {
+        h.event(Event::PointerMoved(at - vec2(10.0 * i as f32, 0.0)));
+        h.step();
+    }
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_millis(1500) {
+        h.step();
+    }
+    let held = h.state().levels.tracks[&-1];
+    println!("{loud} before, {held} while it is held");
+    assert!(held < loud * 0.8 && h.state().transport.rate == 1.0, "{loud} before, {held} while it is held");
+    assert!(ValidProject::ptr_eq(h.state().doc.project(), &stored), "nothing is stored while it is held");
+    h.event(button(at - vec2(300.0, 0.0), false));
+    h.step();
+    h.step();
+    assert!(points(h.state().doc.project())[0].value < 90.0);
+    h.state_mut().stop_program();
+}

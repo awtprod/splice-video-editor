@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
 use splice_audio::duck::{Ducking, duck, speech};
-use splice_audio::level::{Levelled, Target, level_clips};
+use splice_audio::level::{Level, Levelled, Target, level_clips};
 use splice_audio::loudness::{Meter, MonoWeighting};
 use splice_audio::mixer::{Mixer, MixerOptions};
 use splice_audio::plan::{Plan, PlanOptions};
@@ -178,6 +178,11 @@ fn a_clip_whose_effects_answer_to_level_gets_there_and_one_that_cannot_says_so()
     assert!(got[2].note.as_deref().unwrap().contains("with all of its volume and boost"));
     assert_eq!(got[3].note.as_deref(), Some("is disabled"));
     assert_eq!((got[4].note.as_deref(), got[4].set), (Some("is silent"), None));
+    // Nearly no volume and all of the boost: down is not off, and not left as it is.
+    let faint = Level { volume: 0.04, boost: 36.0 };
+    let to = faint.louder(-40.0);
+    assert_eq!((to.volume, to.boost), (0.001, 36.0));
+    assert_eq!(Level { volume: 0.0, boost: 0.0 }.louder(-3.0).volume, 0.0);
     assert_eq!(Target::Loudness(0.0).check().unwrap_err(), "The loudness to reach is -36 to -8 LUFS.");
     assert_eq!(Target::Peak(1.0).check().unwrap_err(), "The peak to reach is -40 to 0 dBFS.");
 }

@@ -506,6 +506,14 @@ impl SpliceApp {
 
     fn run_command(&mut self, cmd: Command) -> Result<(), String> {
         let frame = self.doc.project().frame_rate.frame();
+        if let Command::NewProject { .. }
+        | Command::Open(_)
+        | Command::OpenForeign(..)
+        | Command::ImportTimeline(_)
+        | Command::Recover(_) = cmd
+        {
+            self.voice_lets_go()?;
+        }
         match cmd {
             Command::Action(a) => return self.action(a),
             Command::NewProject { name, width, height, rate } => {

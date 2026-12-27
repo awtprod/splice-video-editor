@@ -260,7 +260,7 @@ fn curve_ui(ui: &mut Ui, eq: &mut Equalizer, on: bool) -> bool {
         }
         if !r.dragged() && held.is_some() {
             ui.data_mut(|d| d.remove_temp::<Pos2>(id));
-            store |= r.drag_stopped();
+            store |= r.drag_stopped() && !crate::number::left_with_escape(ui.ctx());
         }
         dots.push((i, at(b), b.enabled != Some(false)));
         r.on_hover_text(format!("Band {}: drag for frequency and gain", i + 1));

@@ -786,6 +786,8 @@ impl SpliceApp {
         self.effects.preview = None;
         self.effects.denoise.forget();
         self.colour.balance = Default::default();
+        self.hearing = None;
+        self.sound_jobs.forget();
         self.generation += 1;
         // What was going on in the old project goes on no more.
         self.status = self.status.take().filter(|s| s.error);
@@ -1149,12 +1151,7 @@ impl SpliceApp {
 
     /// Asks before quitting with unsaved changes; quits otherwise.
     pub fn request_quit(&mut self) {
-        self.raw_settle();
-        if self.doc.dirty() {
-            self.dialog = Some(Dialog::Unsaved(crate::dialogs::Then::Quit));
-        } else if !self.queue_holds_quit() {
-            self.close_now = true;
-        }
+        self.leave_for(crate::dialogs::Then::Quit);
     }
 
     /// Brings per-frame state in line with the project: the source monitor shows its item's
@@ -1589,7 +1586,7 @@ impl SpliceApp {
                 self.request_quit();
             }
         }
-        if self.session_prompt && self.dialog.is_none() {
+        if self.session_prompt && self.dialog.is_none() && !self.voice.recording() {
             // The prompt was dismissed (or saved and quitting): the veto is over.
             self.session_prompt = false;
             end.release();
@@ -1603,9 +1600,9 @@ impl SpliceApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.typing.after.push(Command::Quit);
                 ctx.request_repaint();
-            } else if self.doc.dirty() {
+            } else if self.doc.dirty() || self.voice.recording() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.dialog = Some(Dialog::Unsaved(crate::dialogs::Then::Quit));
+                self.request_quit();
             } else if self.queue_holds_quit() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             } else {
@@ -1997,11 +1994,7 @@ impl SpliceApp {
             Some(p) => crate::dialogs::Then::Open(p),
             None => crate::dialogs::Then::OpenDialog,
         };
-        if self.doc.dirty() {
-            self.dialog = Some(Dialog::Unsaved(then));
-        } else {
-            self.continue_with(then);
-        }
+        self.leave_for(then);
     }
 }
 
