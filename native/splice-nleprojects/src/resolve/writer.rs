@@ -1137,8 +1137,16 @@ impl<'w, 's> Writer<'w, 's> {
             return self.refuse_media(key, refusal, place);
         }
         let bin_id = self.timeline_bin()?;
-        let index = self.seed.rows("Sm2MpFolder_Sm2MpMedia", "DbOwner = ?", &[&bin_id])?.len() as i64
-            + self.authored.iter().filter(|(_, a)| a.is_some()).count() as i64;
+        // Only the bin's own media list counts, and the clips already authored into this bin.
+        let index =
+            self.seed.rows("Sm2MpFolder_Sm2MpMedia", "DbOwner = ? AND DbPropertyName = 'MediaVec'", &[&bin_id])?.len()
+                as i64
+                + self
+                    .authored
+                    .iter()
+                    .filter_map(|(_, a)| a.as_ref())
+                    .filter(|a| authored_folder(a) == Some(&bin_id))
+                    .count() as i64;
         let maps = self.seed.all("BtLockableBlobMap")?;
         let placement = mediapool::Placement {
             folder_id: bin_id,
@@ -1290,10 +1298,9 @@ impl<'w, 's> Writer<'w, 's> {
 
     fn facts_for_template(&mut self, clip: &ClipRows) -> Option<Facts> {
         let (folder, name) = mediapool::clip_name(clip).ok()?;
-        let sep = if folder.contains('\\') || (folder.len() > 1 && folder.as_bytes()[1] == b':') { "\\" } else { "/" };
         let mut m = Map::new();
         m.insert("resolveMediaId".into(), Json::from(clip.media_id()));
-        m.insert("templatePath".into(), Json::from(format!("{folder}{sep}{name}")));
+        m.insert("templatePath".into(), Json::from(items::media_path(&folder, &name)));
         self.facts_for.facts(&m, true).0
     }
 
@@ -3191,6 +3198,8 @@ impl<'w, 's> Writer<'w, 's> {
                     }
                 }
             }
+            // Only now is every bin's list final: what was taken out and what was put in.
+            self.renumber_media()?;
             for item_id in &self.deletes {
                 conn.execute("DELETE FROM Sm2TiItem WHERE Sm2TiItem_id = ?", [item_id])?;
                 conn.execute("DELETE FROM Sm2TiItem_Sm2TiTrack WHERE DbAssociate = ?", [item_id])?;
@@ -3292,9 +3301,16 @@ impl<'w, 's> Writer<'w, 's> {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Every bin whose media list changed counts 0..n again, in the order it had (new clips last).
+    fn renumber_media(&self) -> SResult<()> {
+        let conn = &self.seed.conn;
         let mut folders: Vec<String> = Vec::new();
-        for c in &self.removed_media {
-            let f = rows::pystr(rows::get(&c.folder_link, "DbOwner"));
+        let moved = self.removed_media.iter().map(|c| rows::pystr(rows::get(&c.folder_link, "DbOwner")));
+        for f in moved.chain(self.authored.iter().filter_map(|(_, a)| a.as_ref()).filter_map(authored_folder).cloned())
+        {
             if !folders.contains(&f) {
                 folders.push(f);
             }
@@ -3302,7 +3318,7 @@ impl<'w, 's> Writer<'w, 's> {
         for folder in folders {
             let links = self.seed.rows(
                 "Sm2MpFolder_Sm2MpMedia",
-                "DbOwner = ? AND DbPropertyName = 'MediaVec' ORDER BY DbIndex",
+                "DbOwner = ? AND DbPropertyName = 'MediaVec' ORDER BY DbIndex, rowid",
                 &[&folder],
             )?;
             for (index, link) in links.iter().enumerate() {
@@ -3316,6 +3332,15 @@ impl<'w, 's> Writer<'w, 's> {
             }
         }
         Ok(())
+    }
+}
+
+/// The bin an authored clip is placed in.
+fn authored_folder(a: &AuthoredClip) -> Option<&String> {
+    let (_, rows) = a.rows.iter().find(|(t, _)| *t == "Sm2MpFolder_Sm2MpMedia")?;
+    match rows.first()?.get("DbOwner")? {
+        Value::Text(t) => Some(t),
+        _ => None,
     }
 }
 

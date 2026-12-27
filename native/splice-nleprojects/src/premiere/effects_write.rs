@@ -213,11 +213,101 @@ fn set_color_parameter(p: &mut Parts, comp: &Component, name: &str, value: f64) 
     set_value(&mut p.doc.root.children[param], StaticValue::Num(value))
 }
 
-/// `premiere_effects.apply`.
-pub fn apply(mut p: Parts, clip: &TrackItem, color: &Map<String, Json>, volume: f64) -> Result<()> {
+/// Makes a parameter static again: its keys go and `value` is written.
+fn clear_keys(p: &mut Parts, param: usize, shown: usize, value: f64) -> Result<()> {
+    // Only a curve Splice read in full can be called "taken off" by the user.
+    if view(p).param(param).keys()?.len() != shown {
+        return Err(Error::invalid(
+            "Splice could only show part of an animation on this clip, so it cannot tell what was taken off. Change it in Premiere instead.",
+        ));
+    }
+    let e = &mut p.doc.root.children[param];
+    e.remove_named("Keyframes");
+    e.remove_named("IsTimeVarying");
+    set_value(e, StaticValue::Num(value))
+}
+
+/// What the user took off a clip. `original` is what Splice read from the clip when it opened
+/// (`read_extended`); a fade or keyframes that read back then and are missing from `item` now were
+/// removed, so they go from the Premiere clip and the static value is written. Animation Splice
+/// could not read is not in `original` and is left exactly as it is.
+pub fn take_off(mut p: Parts, clip: &TrackItem, original: &Map<String, Json>, item: &Map<String, Json>) -> Result<()> {
+    let empty = Map::new();
+    let automation = match item.get("keyframes") {
+        Some(Json::Object(m)) => m,
+        _ => &empty,
+    };
+    let was = |k: &str| -> usize {
+        original.get("keyframes").and_then(|o| o.get(k)).and_then(Json::as_array).map_or(0, Vec::len)
+    };
+    let transform = item.get("transform").and_then(Json::as_object).cloned().unwrap_or_default();
+    let clip = current(&p, clip.elem);
+    for (key, name, neutral) in [("scale", "Scale", 100.0), ("rotation", "Rotation", 0.0)] {
+        if was(key) == 0 || py::truthy(automation.get(key)) {
+            continue;
+        }
+        let motion = view(&p).component(&clip, "AE.ADBE Motion").cloned();
+        let Some(param) = param_of(&p, motion.as_ref(), name).filter(|&q| time_varying(&p, q)) else { continue };
+        clear_keys(&mut p, param, was(key), num(transform.get(key), neutral)?)?;
+    }
+    if was("opacity") > 0 && !py::truthy(automation.get("opacity")) {
+        let opacity = num(item.get("opacity"), 100.0)?;
+        if !opacity.is_finite() || !(0.0..=100.0).contains(&opacity) {
+            return Err(Error::invalid("Invalid clip opacity"));
+        }
+        let component = view(&p).component(&clip, "AE.ADBE Opacity").cloned();
+        if let Some(param) = param_of(&p, component.as_ref(), "Opacity").filter(|&q| time_varying(&p, q)) {
+            clear_keys(&mut p, param, was("opacity"), opacity)?;
+        }
+    }
+    // The sound envelope: a fade, or gain keys, and neither is left.
+    let faded = py::truthy(original.get("fadeIn")) || py::truthy(original.get("fadeOut"));
+    if (faded || was("volume") > 0)
+        && !py::truthy(automation.get("volume"))
+        && num(item.get("fadeIn"), 0.0)? == 0.0
+        && num(item.get("fadeOut"), 0.0)? == 0.0
+    {
+        let volume = num(item.get("volume"), 100.0)?;
+        if !volume.is_finite() || !(0.0..=200.0).contains(&volume) {
+            return Err(Error::invalid("Invalid clip volume"));
+        }
+        let comp = view(&p).volume_component(&clip).cloned();
+        if let Some(level) = param_of(&p, comp.as_ref(), "Level").filter(|&q| time_varying(&p, q)) {
+            // A fade is read from the whole curve, so every key of it was shown.
+            let shown = if faded { view(&p).param(level).keys()?.len() } else { was("volume") };
+            clear_keys(&mut p, level, shown, volume / 100.0)?;
+        }
+    }
+    Ok(())
+}
+
+/// `premiere_effects.apply`. A colour or volume that is as it was in `opened` (the clip as Splice read
+/// it) is not written: nobody changed it, and what Premiere has may be something Splice did not read.
+pub fn apply(
+    mut p: Parts,
+    clip: &TrackItem,
+    color: &Map<String, Json>,
+    volume: f64,
+    opened: Option<&Map<String, Json>>,
+) -> Result<()> {
     let clip = current(&p, clip.elem);
     let (cur, old_volume) = view(&p).read_effects(&clip)?;
     let get = |k: &str, d: f64| -> Result<f64> { num(color.get(k).or(None), d) };
+    let mut same = Vec::new();
+    for (k, d) in [
+        ("exposure", 0.0),
+        ("brightness", 100.0),
+        ("contrast", 100.0),
+        ("saturation", 100.0),
+        ("temperature", 0.0),
+        ("tint", 0.0),
+    ] {
+        let Some(opened) = opened else { break };
+        if num(opened.get("color").and_then(|c| c.get(k)), d)? == get(k, d)? {
+            same.push(k);
+        }
+    }
+    let changed = |k: &str| !same.contains(&k);
     let exposure = get("exposure", 0.0)?;
     if !exposure.is_finite() || !(-4.0..=4.0).contains(&exposure) {
         return Err(Error::invalid("Invalid exposure"));
@@ -231,7 +321,7 @@ pub fn apply(mut p: Parts, clip: &TrackItem, color: &Map<String, Json>, volume: 
             return Err(Error::invalid("Invalid brightness"));
         }
         let current_brightness = cur.get("brightness").and_then(Json::as_f64).unwrap_or(0.0);
-        if (brightness - current_brightness).abs() > 1e-5 {
+        if changed("brightness") && (brightness - current_brightness).abs() > 1e-5 {
             let layer = match layer {
                 Some(l) => l,
                 None => attach(&mut p, clip.elem, "lumetri", Some(BRIGHTNESS_NAME), lumetri.as_ref().map(|l| l.elem))?,
@@ -244,13 +334,16 @@ pub fn apply(mut p: Parts, clip: &TrackItem, color: &Map<String, Json>, volume: 
             ("Saturation", get("saturation", 100.0)?, 100.0),
             ("Temperature", get("temperature", 0.0)?, 0.0),
             ("Tint", get("tint", 0.0)?, 0.0),
-        ];
-        if lumetri.is_some() || values.iter().any(|(_, v, d)| (v - d).abs() > 1e-5) {
-            if lumetri.is_none() {
+        ]
+        .map(|(name, value, default)| (name, value, default, changed(&name.to_lowercase())));
+        if lumetri.is_some() || values.iter().any(|(_, v, d, changed)| *changed && (v - d).abs() > 1e-5) {
+            // (An effect that is only now put on has values of its own: all of them are written.)
+            let new = lumetri.is_none();
+            if new {
                 lumetri = Some(attach(&mut p, clip.elem, "lumetri", None, None)?);
             }
             let l = lumetri.expect("set");
-            for (name, value, default) in values {
+            for (name, value, default, _) in values.into_iter().filter(|(.., changed)| new || *changed) {
                 let now = view(&p).value(Some(&l), name, N::F(default))?.f();
                 if (now - value).abs() > 1e-5 {
                     set_color_parameter(&mut p, &l, name, value)?;
@@ -259,6 +352,9 @@ pub fn apply(mut p: Parts, clip: &TrackItem, color: &Map<String, Json>, volume: 
         }
     }
     let old_volume = old_volume.as_f64().unwrap_or(100.0);
+    if opened.is_some_and(|o| num(o.get("volume"), 100.0).is_ok_and(|was| was == volume)) {
+        return Ok(());
+    }
     if p.doc.root.children[clip.elem].tag == "AudioClipTrackItem" && (volume - old_volume).abs() > 0.00001 {
         let clip = current(&p, clip.elem);
         let comp = match view(&p).volume_component(&clip).cloned() {
