@@ -388,7 +388,8 @@ fn mix_source(
     let full = Plan::new(project, &PlanOptions::default())?;
     let (start, end) = export_span(&full, opts.rate, opts.range)?;
     let plan = if tracks.is_some() { Plan::new(project, &PlanOptions { tracks })? } else { full };
-    let preroll = (opts.preroll_seconds * opts.rate as f64) as usize;
+    // A range that starts while an echo or a reverb rings hears it: 12 s covers all but the longest.
+    let preroll = (opts.preroll_seconds.max(plan.tail().min(12.0)) * opts.rate as f64) as usize;
     let mixer = Mixer::new(Arc::new(plan), provider.clone(), opts.delivery.mixer(opts.rate, master, preroll));
     Ok(MixSource::new(mixer, start, end).with_pull(opts.pull_frames))
 }
@@ -508,14 +509,18 @@ pub fn export_stems(
             iso_files.push(json!({"track": track_label(key), "file": file}));
         }
     }
-    let master_comp = plan.master_fx.comp.is_some();
-    let sums = !master_comp && !mixed.finish.report.limiter_acted;
+    let master = match (&plan.master_fx.comp, &plan.master_fx.limiter) {
+        (Some(_), _) => Some("the master compressor"),
+        (None, Some(_)) => Some("the master limiter"),
+        _ => None,
+    };
+    let sums = master.is_none() && !mixed.finish.report.limiter_acted;
     let mut report = mixed.report.clone();
     report["stems"] = json!(stems);
     report["isos"] = json!(iso_files);
     report["stemsSumToMix"] = json!(sums);
     if !sums {
-        let why = if master_comp { "the master compressor" } else { "the true-peak limiter" };
+        let why = master.unwrap_or("the true-peak limiter");
         report["stemsNote"] =
             json!(format!("The stems are taken before {why}, so they do not sum exactly to the finished mix."));
     }

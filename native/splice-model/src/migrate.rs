@@ -408,6 +408,7 @@ fn automation(list: Option<Vec<Value>>, ctx: &mut Ctx) -> Option<Vec<AutomationP
                 time: ctx.timeline_exact(f.f64("time")?, "trackMix"),
                 value: f.f64("value")?,
                 ease: f.bool("ease"),
+                duck: f.bool("duck"),
                 extra: f.extra(),
             })
         })

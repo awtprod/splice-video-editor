@@ -114,6 +114,17 @@ pub struct State {
 }
 
 impl State {
+    /// The state of a filter that joins a running sound where `before` (the filter ahead of it in
+    /// the chain, or the one it replaces) is: as if it had passed that sound unchanged so far.
+    pub fn joining(before: &State) -> State {
+        State { i1: before.o1, i2: before.o2, o1: before.o1, o2: before.o2 }
+    }
+
+    /// The state of a filter put ahead of the one at `after`.
+    pub fn before(after: &State) -> State {
+        State { i1: after.i1, i2: after.i2, o1: after.i1, o2: after.i2 }
+    }
+
     /// One sample through `c`.
     #[inline]
     pub fn tick(&mut self, c: &Coefficients, x: f64) -> f64 {

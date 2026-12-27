@@ -47,6 +47,7 @@ impl SpliceApp {
     /// Steps into nest `media` (`enter`): its sequence is edited from its start, with its own
     /// undo history.
     pub fn enter_nest(&mut self, media: &MediaId) -> Result<(), String> {
+        self.voice_lets_go()?;
         let p = self.doc.project().clone();
         let Some(item) = p.media.iter().find(|m| &m.id == media).filter(|m| nest::is_nest(m)) else {
             return Err("This media item is not an editable nested sequence.".into());
@@ -91,6 +92,7 @@ impl SpliceApp {
         if self.doc.nests.is_empty() {
             return Ok(false);
         }
+        self.voice_lets_go()?;
         if let Some(why) = &self.doc.editor.edit_block {
             return Err(why.clone());
         }
@@ -135,6 +137,10 @@ impl SpliceApp {
         self.secondaries.let_go();
         self.raw.let_go();
         self.effects.preview = None;
+        self.hearing = None;
+        if self.sound_jobs.forget() {
+            self.notify("The sound is not listened to any more: another sequence is open. Nothing was changed.");
+        }
         self.inspector = Default::default();
         self.captions = Default::default();
         self.markers.edit_on(None);

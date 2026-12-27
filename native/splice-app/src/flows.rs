@@ -253,10 +253,10 @@ impl SpliceApp {
                         if ui.button("Open").clicked() {
                             let then = crate::dialogs::Then::OpenForeign(found.path.clone(), chosen as i64);
                             let settled = self.open_settled.take().is_some_and(|p| p == found.path);
-                            if self.doc.dirty() && !settled {
-                                self.dialog = Some(Dialog::Unsaved(then));
-                            } else {
+                            if settled {
                                 self.continue_with(then);
+                            } else {
+                                self.leave_for(then);
                             }
                             *keep = false;
                         }

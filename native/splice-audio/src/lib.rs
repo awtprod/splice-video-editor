@@ -13,9 +13,12 @@
 //!   Massberg and Reiss 2012), de-noise, and the reference's time-stretch (WSOLA) and
 //!   varispeed. Each module states where its maths comes from.
 //! - [`loudness`]: BS.1770 / EBU R128 measurement, normalization and the true-peak limiter.
+//! - [`level`]: the volume and boost that bring clips to a loudness or a peak.
+//! - [`duck`]: volume automation that turns a track down while there is speech on another.
 //! - [`render`]: offline render of a program, stems and track isolations to WAV, and the pull
 //!   API an encoder reads ([`render::PcmSource`]).
 //! - `deliver`: the finished program as the sound of an export (`media` feature).
+//! - [`record`]: an input device to a 48 kHz, 24-bit WAV, with the time each sample was taken.
 //! - [`realtime`]: playback through a device ([`realtime::Engine`]): a lock-free device
 //!   callback that never allocates, a clock for the picture to follow, scrub, shuttle rates and
 //!   meters.
@@ -30,12 +33,15 @@ pub mod clock;
 #[cfg(feature = "media")]
 pub mod deliver;
 pub mod dsp;
+pub mod duck;
 pub mod follow;
 pub mod layout;
+pub mod level;
 pub mod loudness;
 pub mod mixer;
 pub mod plan;
 pub mod realtime;
+pub mod record;
 pub mod render;
 pub mod source;
 pub mod wav;
