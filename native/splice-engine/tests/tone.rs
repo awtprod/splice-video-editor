@@ -160,6 +160,12 @@ fn the_shader_draws_what_the_chain_says() {
     for (what, more, frame) in [
         ("still", json!({"color": all()}), 0),
         ("tone alone", json!({"color": {"shadows": 80, "blacks": 50}}), 0),
+        (
+            "darker, then lifted",
+            json!({"color": {"exposure": -1.5, "temperature": -60, "contrast": 115, "saturation": 120,
+            "shadows": 100, "whites": 60, "vibrance": 40}}),
+            0,
+        ),
         ("curves alone", json!({"color": {"grade": {"hueHue": [[0.0, 60], [0.5, 0]]}}}), 0),
         ("keyframes", json!({"color": one, "keyframes": keys}), 3),
         ("keyframes alone", json!({"keyframes": keys}), 6),
@@ -224,6 +230,56 @@ fn a_ramp_stays_a_ramp() {
         if bits % 3 != 0 {
             let edge = slope.windows(17).map(|w| (w[16] - w[0]).abs()).fold(0.0, f32::max);
             assert!(edge < 0.35, "{color}: an edge of {edge}");
+        }
+    }
+}
+
+/// A picture made darker or warmer and then lifted keeps its light parts apart: only what comes
+/// over white is cut there.
+#[test]
+fn what_is_darker_and_lifted_is_not_cut_below_white() {
+    let bases = [
+        json!({"exposure": -0.7}),
+        json!({"exposure": -2.0}),
+        json!({"exposure": -4.0, "contrast": 120}),
+        json!({"temperature": 100}),
+        json!({"exposure": -1.0, "temperature": -80, "tint": 60, "brightness": 90}),
+    ];
+    let evaluate = |color: &Value| {
+        let clip = single(Path::new("none.mkv"), json!({"color": color})).clips[0].clone();
+        let plan = splice_engine::colour::plan(&clip, &[], 0.0).expect("graded");
+        let chain = ChainCache::default().chain(&clip, &plan, SourceLight::Sdr).unwrap();
+        move |x: f32| chain.evaluate([x; 3], 0.0)
+    };
+    for (base, bits) in bases.iter().flat_map(|b| (0..16).map(move |bits| (b, bits))) {
+        let mut color = base.clone();
+        for (i, name) in TONES.iter().enumerate() {
+            color[*name] = json!(if bits >> i & 1 == 1 { 100 } else { -100 });
+        }
+        let of = evaluate(&color);
+        // To the brightest code of the file.
+        let v: Vec<[f32; 3]> = (0..=273).map(|i| of(i as f32 / 250.0)).collect();
+        for (i, w) in v.windows(2).enumerate() {
+            for c in 0..3 {
+                let cut = w[1][c] < 0.002 || w[1][c] > 0.998;
+                assert!(
+                    cut || w[1][c] > w[0][c],
+                    "{color}: channel {c} stays at {} from {}",
+                    w[1][c],
+                    i as f32 / 250.0
+                );
+            }
+        }
+    }
+    // Next to neutral the tone changes next to nothing.
+    for base in bases {
+        let mut touched = base.clone();
+        touched["shadows"] = json!(1);
+        let (a, b) = (evaluate(&base), evaluate(&touched));
+        for i in 0..=200 {
+            let x = i as f32 / 250.0;
+            let far = (0..3).map(|c| (a(x)[c] - b(x)[c]).abs()).fold(0.0, f32::max);
+            assert!(far < 0.006, "{base}: {far} at {x}");
         }
     }
 }

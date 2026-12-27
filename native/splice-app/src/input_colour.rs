@@ -43,6 +43,22 @@ pub struct Reading {
     pub lut: Option<Arc<Lut>>,
 }
 
+/// The item the picture clip `c` plays (a multicam clip: its angle's).
+fn played<'a>(p: &'a Project, c: &Clip) -> Option<&'a Media> {
+    let m = p.media_of(c)?;
+    let angle = m.multicam.as_ref().and_then(|mc| {
+        let i = c.multicam_angle.map_or(0, |i| i as usize).min(mc.angles.len().checked_sub(1)?);
+        p.media_by_id(&mc.angles[i].media_id)
+    });
+    Some(angle.unwrap_or(m))
+}
+
+/// The item whose file the picture clip `c` plays (a subclip's: its parent).
+pub(crate) fn file_of<'a>(p: &'a Project, c: &Clip) -> Option<&'a Media> {
+    let m = played(p, c)?;
+    Some(splice_engine::plan::media_chain(p, m).last().copied().unwrap_or(m))
+}
+
 impl Reading {
     /// The reading of `m` in `p` (a subclip without its own takes its parent's).
     pub fn of(p: &Project, m: &Media) -> Reading {
@@ -63,12 +79,7 @@ impl Reading {
 
     /// The reading of the picture clip `c` plays (a multicam clip: its angle's).
     pub fn of_clip(p: &Project, c: &Clip) -> Reading {
-        let Some(m) = p.media_of(c) else { return Reading::default() };
-        let angle = m.multicam.as_ref().and_then(|mc| {
-            let i = c.multicam_angle.map_or(0, |i| i as usize).min(mc.angles.len().checked_sub(1)?);
-            p.media_by_id(&mc.angles[i].media_id)
-        });
-        Reading::of(p, angle.unwrap_or(m))
+        played(p, c).map_or_else(Reading::default, |m| Reading::of(p, m))
     }
 
     /// A decoded frame's colour as the item is read.
@@ -256,7 +267,7 @@ impl SpliceApp {
 
     /// What is known of the file an item plays; `None` until it has been read (what is known is
     /// of the file before a relink then, or of the item's copy in another sequence).
-    fn known(&self, m: &Media) -> Option<&ProbeInfo> {
+    pub(crate) fn known(&self, m: &Media) -> Option<&ProbeInfo> {
         self.probed.get(&m.id).filter(|i| names(m, &i.path, self.doc.base_dir()))
     }
 

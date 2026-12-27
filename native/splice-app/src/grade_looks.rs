@@ -16,13 +16,14 @@ use egui::Ui;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use splice_engine::colour::{ChainCache, SourceLight};
-use splice_model::schema::{Clip, ClipColor, ClipKind, Keyframe, Lut, Media};
+use splice_model::schema::{Clip, ClipColor, ClipKind, Keyframe, Lut};
 use splice_model::{ClipId, secondary, track};
 
 use crate::app::SpliceApp;
 use crate::commands::Command;
 use crate::grade::{self, GradeCopy};
 use crate::guard::Dest;
+use crate::input_colour::{Reading, file_of};
 use crate::system_clipboard::{Limited, field_limit};
 
 /// Saved looks at the most, and a name's letters.
@@ -106,9 +107,9 @@ pub struct Cube {
     pub notes: Vec<String>,
 }
 
-/// The primary grade, curves and look of `clip` at its own time `local`; `media`: what it plays;
-/// `hdr`: that is an HDR picture by its own tag.
-pub fn cube_of(clip: &Clip, media: Option<&Media>, hdr: bool, local: f64) -> Result<Cube, String> {
+/// The primary grade, curves and look of `clip` at its own time `local`; `input`: what it plays has
+/// an input colour or LUT; `hdr`: that is an HDR picture by its own tag.
+pub fn cube_of(clip: &Clip, input: bool, hdr: bool, local: f64) -> Result<Cube, String> {
     let color = clip.color.clone().unwrap_or_default();
     if color.grade.as_ref().is_some_and(|g| g.bypass == Some(true)) {
         return Err("The clip's grade is bypassed. Switch Bypass off first.".into());
@@ -146,7 +147,6 @@ pub fn cube_of(clip: &Clip, media: Option<&Media>, hdr: bool, local: f64) -> Res
     if splice_engine::colour::key_times(clip).len() > 1 {
         notes.push("the grade's keyframes are not in it: it holds the grade at the playhead".into());
     }
-    let input = media.is_some_and(|m| m.input_color.is_some() || m.input_lut.is_some());
     if input {
         notes.push(
             "it goes on the Rec. 709 picture, after the file's input colour or LUT, which is not in it; highlights over \
@@ -208,7 +208,8 @@ impl SpliceApp {
         track::drop_windows(&mut color);
         color.grade.iter_mut().for_each(|g| g.bypass = None);
         color.grade = color.grade.filter(|g| *g != Default::default());
-        if !splice_engine::colour::has_colour_work(&clip, false) && secondary::list(&clip).is_empty() {
+        let kept = Clip { color: Some(color.clone()), ..(*clip).clone() };
+        if !splice_engine::colour::has_colour_work(&kept, false) && secondary::list(&kept).is_empty() {
             return Err("This clip has no grade to save.".into());
         }
         let looks = &self.prefs.grade_looks;
@@ -321,9 +322,10 @@ impl SpliceApp {
     pub(crate) fn export_cube(&mut self, id: &ClipId, path: &Path, replace: Option<&Path>) -> Result<(), String> {
         let p = self.doc.project().clone();
         let clip = p.clip(id).cloned().ok_or("That clip is gone.")?;
-        let media = p.media_of(&clip).map(|m| &**m);
-        let hdr = media.and_then(|m| self.probed.get(&m.id)?.tagged_hdr()).is_some();
-        let cube = cube_of(&clip, media, hdr, self.clip_local(&clip).as_secs_f64())?;
+        let read = Reading::of_clip(&p, &clip);
+        let input = read.color.is_some() || read.lut.is_some();
+        let hdr = file_of(&p, &clip).and_then(|m| self.known(m)?.tagged_hdr()).is_some();
+        let cube = cube_of(&clip, input, hdr, self.clip_local(&clip).as_secs_f64())?;
         let dest = match self.guard().check(path, None)? {
             Dest::Replaces(p) if !replace.is_some_and(|r| crate::guard::same_file(r, &p)) => {
                 return Err(format!("{} already exists: confirm to replace it.", p.display()));

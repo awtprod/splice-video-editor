@@ -131,6 +131,7 @@ impl SpliceApp {
     fn sequence_swapped(&mut self) {
         self.trim = None;
         self.colour.preview = None;
+        self.colour.balance = Default::default();
         self.secondaries.let_go();
         self.raw.let_go();
         self.effects.preview = None;
