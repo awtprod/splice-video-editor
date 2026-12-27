@@ -299,8 +299,8 @@ impl SpliceApp {
                 }
                 continue;
             }
-            c.effects = None;
             crate::finish_ui::unfinished(&mut c);
+            c.effects = None;
             c.opacity = None;
             if let Some(color) = c.color.as_mut() {
                 (color.lut, color.lut_intensity) = (None, None);

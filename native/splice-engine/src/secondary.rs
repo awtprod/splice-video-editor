@@ -49,8 +49,8 @@ pub fn works(clip: &Clip) -> bool {
         })
 }
 
-/// Whether one of a clip's secondaries hides a part of the picture, at some time; a bypassed
-/// grade's too.
+/// Whether one of a clip's secondaries hides a part of the picture, at some time (a bypassed
+/// grade's too), or a mosaic all of it.
 pub fn hides(clip: &Clip) -> bool {
     let keyed = |id: u8, field: &str| {
         let keys = clip.keyframes.as_ref().and_then(|k| k.get(&model::key(id, field)));
@@ -59,7 +59,7 @@ pub fn hides(clip: &Clip) -> bool {
     model::list(clip).iter().any(|s| {
         let hides = |f: &str| keyed(s.id, f).unwrap_or_else(|| s.value(f).is_some_and(|v| v > 0.0));
         s.is_on() && (hides("mosaic") || hides("blur"))
-    })
+    }) || crate::finish::hides(clip)
 }
 
 /// Whether the picture of `before` at `time` shows a part that `now` hides in it: one that was not
@@ -90,7 +90,9 @@ fn more(was: &FramePlan, is: &FramePlan) -> bool {
             !adjusts || (same && below.iter().all(|&b| b < j))
         });
         let old = old.map(|j| &was[j]);
-        hidden(l).any(|s| !old.is_some_and(|o| hidden(o).any(|w| covers((o, w), (l, s)))))
+        let squares = |l: &LayerPlan| l.finish.as_ref().map_or(0.0, |f| f.mosaic);
+        squares(l) > old.map_or(0.0, squares)
+            || hidden(l).any(|s| !old.is_some_and(|o| hidden(o).any(|w| covers((o, w), (l, s)))))
             || match (&l.content, old.map(|o| &o.content)) {
                 (Content::Nested { plan, .. }, Some(Content::Nested { plan: o, .. })) => more(o, plan),
                 (Content::Nested { plan, .. }, _) => hides_any(plan),
@@ -102,7 +104,7 @@ fn more(was: &FramePlan, is: &FramePlan) -> bool {
 fn hides_any(p: &FramePlan) -> bool {
     p.layers().any(|l| {
         let inside = matches!(&l.content, Content::Nested { plan, .. } if hides_any(plan));
-        l.opacity > 0.0 && (inside || hidden(l).next().is_some())
+        l.opacity > 0.0 && (inside || hidden(l).next().is_some() || l.finish.as_ref().is_some_and(|f| f.mosaic > 0.0))
     })
 }
 

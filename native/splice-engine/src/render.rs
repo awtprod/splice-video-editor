@@ -78,6 +78,9 @@ pub struct Placement {
     /// The part of the picture that shows something, in its pixels (left, top, right, bottom):
     /// a title's letters and their box; the whole picture otherwise.
     pub ink: [f64; 4],
+    /// Its lens correction, done before `to_output`: what is said in fractions of the picture (a
+    /// mask, a window, `tracks`) is on the picture as it was taken.
+    pub lens: Option<splice_render::looks::Lens>,
     /// Where the masks and windows that follow something are drawn: a place of each as the user
     /// set it to its place now, fractions of the picture.
     pub tracks: Vec<(splice_model::track::Target, splice_render::Affine)>,
@@ -1241,6 +1244,7 @@ impl Engine {
                 output: (ow, oh),
                 aspect: f64::from(plan.width) / f64::from(plan.height.max(1)),
                 ink: [0.0, 0.0, f64::from(plan.width), f64::from(plan.height)],
+                lens: None,
                 tracks: Vec::new(),
             });
             let colour = self.colour(seq, &adj, &frame.frame)?;
@@ -1324,6 +1328,7 @@ impl Engine {
                     output: (ow, oh),
                     aspect: fw / fh.max(1.0),
                     ink,
+                    lens: None,
                     tracks: Vec::new(),
                 },
                 None => Placement {
@@ -1333,6 +1338,7 @@ impl Engine {
                     output: (ow, oh),
                     aspect: w * par / h.max(1.0),
                     ink: [0.0, 0.0, w, h],
+                    lens: l.finish.as_ref().and_then(|f| f.lens),
                     tracks,
                 },
             };
@@ -1370,7 +1376,8 @@ impl Engine {
             _ => {
                 let par = frame.sample_aspect_ratio.map_or(1.0, |r| r.to_f64()).clamp(0.01, 100.0);
                 let (iw, ih) = frame.full;
-                to_full(frame).then(layer_affine(iw, ih, par, w, h, &l.transform, ow, oh))
+                let flip = l.finish.as_ref().map_or([false; 2], |f| f.flip);
+                to_full(frame).then(mirror(flip, iw, ih)).then(layer_affine(iw, ih, par, w, h, &l.transform, ow, oh))
             }
         };
         let transform = match l.shift {
@@ -1383,6 +1390,12 @@ impl Engine {
         layer.graphic = matches!(l.content, Content::Still { .. }) && frame.color.guessed.transfer;
         layer.opacity = l.opacity as f32;
         layer.gain = l.gain as f32;
+        layer.shadow = l.finish.as_ref().and_then(|f| f.shadow).map(|s| {
+            // (Pixels of the output, wherever the clip is and however large.)
+            let high = f64::from(h) * out.e.abs();
+            let (offset, blur) = (s.offset.map(|v| v * high), s.blur * high);
+            splice_render::looks::Shadow { offset, blur, opacity: s.opacity, colour: s.colour }
+        });
         layer.dip = l.dip.map(|(c, much)| (c.map(|c| c as f32), much as f32));
         if picture.rolls {
             // It is cut where the frame is, wherever its own picture ends.
@@ -1458,10 +1471,16 @@ impl Engine {
 
     /// A layer's masks and key at this frame, and whether its matte is looked at.
     fn layer_masks(&self, seq: &Project, l: &LayerPlan, p: &Picture, matte: bool) -> Option<splice_render::LayerFx> {
-        let Some(plan) = l.fx.as_deref() else {
-            return matte.then(|| splice_render::LayerFx { matte_view: true, ..Default::default() });
+        let (lens, luma) = l.finish.as_deref().map(|f| (f.lens, f.luma)).unwrap_or_default();
+        let none = crate::effects::EffectsPlan::default();
+        let plan = match l.fx.as_deref() {
+            Some(plan) => plan,
+            None if matte || lens.is_some() || luma.is_some() => &none,
+            None => return None,
         };
         let mut fx = splice_render::LayerFx {
+            lens,
+            luma,
             masks: plan.masks.iter().map(crate::effects::render_mask).collect(),
             matte_view: matte,
             ..Default::default()
@@ -2876,6 +2895,13 @@ impl Engine {
         let one = src.rate.map(|r| r.frame()).unwrap_or(Time::ZERO);
         Ok((src.frames, src.start_offset + end + one))
     }
+}
+
+/// A picture of `w`×`h` turned over: left and right, top and bottom.
+fn mirror([across, up]: [bool; 2], w: u32, h: u32) -> splice_render::Affine {
+    let of = |on: bool, n: u32| if on { (-1.0, f64::from(n)) } else { (1.0, 0.0) };
+    let ((a, c), (e, f)) = (of(across, w), of(up, h));
+    splice_render::Affine { a, c, e, f, ..splice_render::Affine::IDENTITY }
 }
 
 /// From the samples of a frame to the pixels of the picture it shows, and back.

@@ -27,6 +27,7 @@ pub mod finish;
 pub mod fx;
 mod gpu;
 pub mod input;
+pub mod looks;
 mod pipelines;
 mod present;
 pub mod scopes;

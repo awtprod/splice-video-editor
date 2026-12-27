@@ -863,7 +863,8 @@ pub fn plan_frame_in(
                 tracks: Vec::new(),
                 mode: crate::colour::blend_mode(clip),
                 fx: fx.map(Box::new),
-                finish: crate::finish::at(clip, &[], local, rate.frame_round(time - clip.start)),
+                finish: crate::finish::at(clip, &[], local, rate.frame_round(time - clip.start))
+                    .and_then(crate::finish::of_text),
                 denoise: None,
             }));
         }
@@ -1135,6 +1136,11 @@ fn layer(
         Content::Video { time, pick, .. } => crate::track::plans(clip, *time, *pick),
         _ => Vec::new(),
     };
+    let finish = crate::finish::at(clip, &chain, local, rate.frame_round(time - clip.start));
+    let finish = match content {
+        Content::Adjustment => finish.and_then(crate::finish::of_adjustment),
+        _ => finish,
+    };
     Ok(Some(LayerPlan {
         clip: clip.id.clone(),
         track,
@@ -1152,7 +1158,7 @@ fn layer(
         tracks,
         mode: crate::colour::blend_mode(clip),
         fx: crate::effects::effects_at(clip, local, rate.frame().as_secs_f64()).map(Box::new),
-        finish: crate::finish::at(clip, &chain, local, rate.frame_round(time - clip.start)),
+        finish,
         denoise: crate::denoise::at(clip),
     }))
 }

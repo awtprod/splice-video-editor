@@ -1804,7 +1804,8 @@ impl<'w, 's> Writer<'w, 's> {
             return Ok(None);
         }
         if clip.get("enabled") != Some(&Json::Bool(false))
-            && clip.get("color").is_some_and(|c| !splice_model::secondary::hiding(c).is_empty())
+            && (splice_model::finish::hides(&Json::Object(clip.clone()))
+                || clip.get("color").is_some_and(|c| !splice_model::secondary::hiding(c).is_empty()))
         {
             self.report.uncovered.push(place.clone());
         }
@@ -2152,8 +2153,10 @@ impl<'w, 's> Writer<'w, 's> {
                 add(line, format!("{place} ({name})"));
             }
         }
-        if splice_model::finish::not_carried(&Json::Object(clip.clone())).is_some() {
-            add("Blur, sharpening and grain (Resolve effects are not written)", place.into());
+        let finish = splice_model::finish::shown(&Json::Object(clip.clone()));
+        if !finish.is_empty() {
+            let what = "Blur, glow, flip and the like (Resolve effects are not written)";
+            add(what, format!("{place} ({})", finish.join(", ")));
         }
         if splice_model::transition::not_carried(&Json::Object(clip.clone())).is_some() {
             add("The way a wipe goes, its soft edge and a dip's colour", place.into());

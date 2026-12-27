@@ -307,7 +307,7 @@ pub fn prop_named(name: &str) -> Option<&'static Prop> {
         .or_else(|| finish_props().iter().find(|p| p.name == name))
 }
 
-/// The keyframeable values of a clip's blur, sharpening and grain.
+/// The keyframeable values of a clip's blur, sharpening, grain and the other effects beside them.
 fn finish_props() -> &'static [Prop] {
     static TABLE: std::sync::OnceLock<Vec<Prop>> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| {
@@ -315,7 +315,7 @@ fn finish_props() -> &'static [Prop] {
             .map(|(field, label, (min, max, neutral))| {
                 // A fixed table, made once: the names live as long as the program.
                 let name: &'static str = Box::leak(format!("{}{field}", splice_model::finish::PREFIX).into_boxed_str());
-                prop(name, label, min, max, neutral, " %", Group::Finish)
+                prop(name, label, min, max, neutral, if field == "shadow.angle" { "°" } else { " %" }, Group::Finish)
             })
             .collect()
     })

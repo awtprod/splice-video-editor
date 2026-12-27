@@ -1,4 +1,5 @@
-//! A clip's blur, sharpening and grain in the effect controls, and what a secondary correction
+//! A clip's flip, lens correction, luma key, blur, sharpening, mosaic, glow, vignette, grain and drop
+//! shadow in the effect controls, and what a secondary correction
 //! hides (a face, a number plate) on the colour page.
 //!
 //! What is hidden stays hidden wherever the program shows a clip: with the grade bypassed, on the
@@ -8,7 +9,7 @@
 use std::collections::HashSet;
 
 use egui::{RichText, Ui};
-use splice_model::schema::Clip;
+use splice_model::schema::{Clip, ClipKind};
 use splice_model::secondary::{self, Secondary};
 use splice_model::{ClipId, ValidProject, finish};
 
@@ -21,18 +22,46 @@ use crate::theme;
 /// slider's range and step.
 type Row = (&'static str, &'static str, (f64, f64), f64);
 
-/// Every value, in the panel's order. (The numbers beside the sliders take the model's full range.)
-const ROWS: [Row; 6] = [
+/// Every value, in the model's order. (The numbers beside the sliders take the model's full range.)
+const ROWS: [Row; 22] = [
+    ("lens.amount", "Lens correction", (-100.0, 100.0), 1.0),
+    ("lumaKey.low", "Darkest kept", (0.0, 100.0), 0.5),
+    ("lumaKey.high", "Brightest kept", (0.0, 100.0), 0.5),
+    ("lumaKey.softness", "Key softness", (0.0, 100.0), 0.5),
     ("blur.amount", "Blur", (0.0, 10.0), 0.05),
     ("sharpen.amount", "Sharpen", (0.0, 300.0), 1.0),
     ("sharpen.radius", "Detail size", (0.02, 0.5), 0.01),
     ("sharpen.threshold", "Threshold", (0.0, 10.0), 0.1),
+    ("mosaic.amount", "Mosaic", (0.0, 25.0), 0.1),
+    ("glow.amount", "Glow", (0.0, 200.0), 1.0),
+    ("glow.size", "Glow size", (0.1, 25.0), 0.1),
+    ("glow.threshold", "Glow threshold", (0.0, 100.0), 1.0),
+    ("vignette.amount", "Vignette", (-100.0, 100.0), 1.0),
+    ("vignette.size", "Vignette size", (0.0, 150.0), 1.0),
+    ("vignette.softness", "Vignette softness", (0.0, 100.0), 1.0),
+    ("vignette.roundness", "Vignette roundness", (-100.0, 100.0), 1.0),
     ("grain.amount", "Grain", (0.0, 100.0), 1.0),
     ("grain.size", "Grain size", (0.05, 1.0), 0.01),
+    ("shadow.opacity", "Shadow opacity", (0.0, 100.0), 1.0),
+    ("shadow.distance", "Shadow distance", (0.0, 25.0), 0.1),
+    ("shadow.angle", "Shadow angle", (0.0, 360.0), 1.0),
+    ("shadow.blur", "Shadow blur", (0.0, 10.0), 0.05),
 ];
 
 /// Each group's title, the model's name of it, and what its numbers mean.
-const GROUPS: [(&str, &str, &str); 3] = [
+const GROUPS: [(&str, &str, &str); 10] = [
+    ("Flip", "flip", "Masks, windows and the crop turn over with the picture: what they cover stays covered."),
+    (
+        "Lens correction",
+        "lens",
+        "Over 0 straightens lines that bulge outwards (a wide lens). Under 0 straightens lines that bend inwards.",
+    ),
+    (
+        "Luma key",
+        "lumaKey",
+        "Keeps what is as bright as these say and makes the rest transparent. Raise the darkest to take out a black \
+         background, lower the brightest to take out a white one.",
+    ),
     ("Blur", "blur", "The size is a part of the picture's height: it looks the same in HD and in UHD."),
     (
         "Sharpen",
@@ -40,8 +69,34 @@ const GROUPS: [(&str, &str, &str); 3] = [
         "Detail size: how fine the detail is that is sharpened. Threshold: differences up to this are left alone, so \
          that noise is not sharpened.",
     ),
+    (
+        "Mosaic",
+        "mosaic",
+        "Squares over the whole picture. To hide a face or a number plate only, use a correction with a window on the \
+         colour page.",
+    ),
+    (
+        "Glow",
+        "glow",
+        "What is brighter than the threshold shines over what is round it. The size is a part of the picture's height.",
+    ),
+    (
+        "Vignette",
+        "vignette",
+        "Under 0 darkens the edges, over 0 lightens them. Size 100 is the corners. Roundness 100 is a circle, -100 \
+         nearly a rectangle.",
+    ),
     ("Grain", "grain", "Film grain, new on every frame and the same in every export."),
+    (
+        "Drop shadow",
+        "shadow",
+        "Shows where the clip is transparent or smaller than the frame. 0\u{b0} is up and 90\u{b0} to the right.",
+    ),
 ];
+
+/// What a title has no use for (its picture is its text), and an adjustment clip (it has none).
+const NOT_ON_TITLES: [&str; 4] = ["flip", "lens", "lumaKey", "vignette"];
+const NOT_ON_ADJUSTMENTS: [&str; 4] = ["flip", "lens", "lumaKey", "shadow"];
 
 /// The keyframeable values, as the interface's properties.
 pub(crate) fn props() -> impl Iterator<Item = (&'static str, &'static str, (f64, f64, f64))> {
@@ -53,10 +108,13 @@ pub(crate) fn field_of(prop: &str) -> Option<&'static str> {
     finish::parse_key(prop)
 }
 
-/// Takes off a clip what a colour picked from it must not have in it: its blur, sharpening and
-/// grain, and what its corrections hide (they select on the picture under it).
+/// Takes off a clip what a colour picked from it must not have in it: its blur, glow, grain and so
+/// on, and what its corrections hide (they select on the picture under it). Where its picture is
+/// stays: its flip and its lens correction.
 pub(crate) fn unfinished(c: &mut Clip) {
-    finish::PARTS.iter().for_each(|p| finish::remove(c, p));
+    let bypassed = c.effects.as_ref().is_some_and(|e| e.bypass == Some(true));
+    let stays = |part: &str| part == "flip" || (part == "lens" && !bypassed);
+    finish::PARTS.iter().filter(|p| !stays(p.0)).for_each(|p| finish::remove(c, p.0));
     for s in c.color.iter_mut().flat_map(|c| &mut c.secondaries).flatten() {
         s.set("blur", None);
         s.set("mosaic", None);
@@ -163,20 +221,28 @@ fn still_hides(before: &Clip, after: &Clip) -> bool {
 
 /// Whether a clip's group of these is in use.
 fn used(c: &Clip, part: &str) -> bool {
-    let amount = format!("{part}.amount");
+    let value = |field: &str| {
+        let own = c.finish.as_ref().and_then(|f| f.value(field));
+        own.or(finish::field(field).map(|f| f.2)).unwrap_or(0.0)
+    };
     finish::is_keyed(c.keyframes.as_ref(), part)
-        || c.finish.as_ref().and_then(|f| f.value(&amount)).is_some_and(|v| v > 0.0)
+        || match part {
+            "flip" => c.finish.as_ref().is_some_and(|f| f.flips() != [false; 2]),
+            "lumaKey" => value("lumaKey.low") > 0.0 || value("lumaKey.high") < 100.0,
+            "shadow" => value("shadow.opacity") > 0.0,
+            _ => value(&format!("{part}.amount")) != 0.0,
+        }
 }
 
 impl SpliceApp {
-    /// The effect controls' groups "Blur", "Sharpen" and "Grain".
+    /// The effect controls' groups from "Flip" to "Drop shadow" ([`GROUPS`]).
     pub(crate) fn finish_ui(&mut self, ui: &mut Ui, clip: &Clip, fx: &ClipFx) {
-        for (title, part, about) in GROUPS {
-            let there = clip.finish.as_ref().is_some_and(|f| match part {
-                "blur" => f.blur.is_some(),
-                "sharpen" => f.sharpen.is_some(),
-                _ => f.grain.is_some(),
-            });
+        let none: &[&str] = match clip.kind {
+            ClipKind::Title => &NOT_ON_TITLES,
+            _ if self.is_adjustment(clip) => &NOT_ON_ADJUSTMENTS,
+            _ => &[],
+        };
+        for (title, part, about) in GROUPS.into_iter().filter(|g| !none.contains(&g.1)) {
             let badge = used(clip, part).then(|| "on".to_string());
             Self::fx_group(ui, title, badge, false, |ui| {
                 for (field, _, range, step) in ROWS.iter().filter(|r| r.0.split('.').next() == Some(part)) {
@@ -205,6 +271,40 @@ impl SpliceApp {
                             }
                         }
                     }
+                    if part == "flip" {
+                        for (upright, label) in [(false, "Flip horizontally"), (true, "Flip vertically")] {
+                            let mut flips = own.flips();
+                            let tip =
+                                if upright { "Top and bottom change places" } else { "Left and right change places" };
+                            if ui.checkbox(&mut flips[usize::from(upright)], label).on_hover_text(tip).changed() {
+                                change(&|c| finish::edit(c, |f| f.set_flip(flips)));
+                            }
+                        }
+                    }
+                    if part == "lumaKey" {
+                        let mut on = own.luma_key.as_ref().is_some_and(|k| k.invert == Some(true));
+                        let tip = "What is as bright as this goes and the rest stays";
+                        if ui.checkbox(&mut on, "Reverse the key").on_hover_text(tip).changed() {
+                            change(&|c| {
+                                finish::edit(c, |f| {
+                                    f.luma_key.get_or_insert_with(Default::default).invert = on.then_some(true);
+                                });
+                            });
+                        }
+                    }
+                    if part == "shadow" {
+                        let now = own.shadow.as_ref().and_then(|s| s.color.as_deref());
+                        let now = now.and_then(splice_model::transition::hex).unwrap_or_default();
+                        let label = ui.label("Shadow colour").id;
+                        if let Some([r, g, b]) = crate::transition_look::colour_field(ui, "shadow-colour", now, label) {
+                            let to = Some(format!("#{r:02x}{g:02x}{b:02x}")).filter(|c| c != "#000000");
+                            change(&|c| {
+                                finish::edit(c, |f| {
+                                    f.shadow.get_or_insert_with(Default::default).color = to.clone();
+                                });
+                            });
+                        }
+                    }
                     if part == "grain" {
                         let grain = own.grain.clone().unwrap_or_default();
                         let mut colour = grain.color == Some(true);
@@ -225,8 +325,9 @@ impl SpliceApp {
                         }
                     }
                     let reset = egui::Button::new(format!("Reset {}", title.to_lowercase()));
-                    let keyed = finish::is_keyed(clip.keyframes.as_ref(), part);
-                    if ui.add_enabled(there || keyed, reset).clicked() {
+                    let mut bare = clip.clone();
+                    finish::remove(&mut bare, part);
+                    if ui.add_enabled(bare != *clip, reset).clicked() {
                         change(&|c| finish::remove(c, part));
                     }
                 });

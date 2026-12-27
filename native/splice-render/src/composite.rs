@@ -20,7 +20,8 @@ use splice_media::{AlphaMode, Family, Matrix, Primaries, Range, Transfer};
 
 use crate::colour::{BlendMode, ColourCache, LayerColour, ToneMap};
 use crate::convert::Linearize;
-use crate::finish::{Code, Finish, Finisher, Grid, Work};
+use crate::finish::{Code, Finish, Finisher, Grid, Pass, Take, Work};
+use crate::looks::Shadow;
 use crate::pipelines::{Ahead, Layouts, Want};
 use crate::upload::GpuFrame;
 use crate::{Error, Gpu, Result};
@@ -240,6 +241,8 @@ pub struct Layer<'a> {
     pub fx: Option<crate::fx::LayerFx>,
     /// Sharpen, blur and grain, and what the hidden selections need ([`crate::finish`]).
     pub finish: Option<Finish>,
+    /// The shadow under it ([`crate::looks`]).
+    pub shadow: Option<Shadow>,
 }
 
 impl<'a> Layer<'a> {
@@ -259,7 +262,32 @@ impl<'a> Layer<'a> {
             graphic: false,
             fx: None,
             finish: None,
+            shadow: None,
         }
+    }
+
+    /// The shadow it has, if any of it shows.
+    fn shadowed(&self) -> Option<&Shadow> {
+        self.shadow.as_ref().filter(|s| s.opacity > 0.0 && self.opacity > 0.0)
+    }
+
+    /// What gives its shape: all of it that covers anything, at full opacity, placed by `after`.
+    fn shape(&self, after: Affine) -> Layer<'a> {
+        let finish = self.finish.as_ref();
+        let finish = finish.map(|f| Finish { height: f.height, alone: f.alone, ..Default::default() });
+        Layer {
+            crop: self.crop,
+            crop_feather: self.crop_feather,
+            fx: self.fx.clone().map(|f| crate::fx::LayerFx { matte_view: false, ..f }),
+            finish,
+            ..Layer::new(self.frame, self.transform.then(after))
+        }
+    }
+
+    /// What its shadow is drawn as, from a picture of the target. (A wipe cuts both.)
+    fn under(&self) -> Layer<'a> {
+        let finish = Some(Finish { alone: true, ..Default::default() });
+        Layer { edge: self.edge, finish, ..Layer::new(self.frame, Affine::IDENTITY) }
     }
 }
 
@@ -412,6 +440,9 @@ pub(crate) struct ShaderKey {
     fx_masks: bool,
     /// Reads through a stabilised picture's per-frame transform.
     fx_stab: bool,
+    /// Reads through a lens correction (a finished layer: places its masks through it).
+    fx_lens: bool,
+    fx_luma: bool,
     /// Draws the alpha as opaque grey.
     fx_matte: bool,
     /// Draws what the hiding corrections select.
@@ -419,6 +450,7 @@ pub(crate) struct ShaderKey {
     /// Read from what [`crate::finish`] made of it, in the blend space.
     finished: bool,
     grain: bool,
+    vignette: bool,
     /// See [`Layer::dip`].
     dip: bool,
     /// What a finished layer, grain and a dip are computed in.
@@ -442,8 +474,8 @@ impl ShaderKey {
         let key = ShaderKey::plain(layer, settings)?;
         Ok(match stage {
             Stage::Layer => key,
-            Stage::Develop { .. } => ShaderKey { grain: false, dip: false, code: None, ..key },
-            Stage::Mattes => ShaderKey { mattes: true, grain: false, dip: false, code: None, ..key },
+            Stage::Develop { .. } => ShaderKey { grain: false, vignette: false, dip: false, code: None, ..key },
+            Stage::Mattes => ShaderKey { mattes: true, grain: false, vignette: false, dip: false, code: None, ..key },
             Stage::Finished(f) => key.finished(f.grid.exact, settings),
         })
     }
@@ -452,7 +484,8 @@ impl ShaderKey {
     fn finished(self, exact: bool, settings: &ComposeSettings) -> ShaderKey {
         ShaderKey {
             finished: true,
-            code: (self.grain || self.dip || self.blend_space == BlendSpace::Linear).then_some(Code::of(settings)),
+            code: (self.grain || self.vignette || self.dip || self.blend_space == BlendSpace::Linear)
+                .then_some(Code::of(settings)),
             family: 3,
             slots: [None; 4],
             planes: Vec::new(),
@@ -470,6 +503,9 @@ impl ShaderKey {
             passthrough: false,
             fx_key: 0,
             fx_stab: false,
+            // (Its pixels are where the correction put them; its masks are still to be placed.)
+            fx_lens: self.fx_lens && self.fx_masks,
+            fx_luma: false,
             ..self
         }
     }
@@ -549,6 +585,10 @@ impl ShaderKey {
         let grain = !fx_matte
             && settings.output == OutputMode::Linear
             && layer.finish.as_ref().is_some_and(|f| f.grain().is_some());
+        let fx_lens = fx.is_some_and(|f| f.lens.is_some_and(|l| l.amount != 0.0));
+        let vignette = !fx_matte
+            && settings.output == OutputMode::Linear
+            && layer.finish.as_ref().is_some_and(|f| f.vignette().is_some());
         let dip = !fx_matte && settings.output == OutputMode::Linear && layer.dip.is_some_and(|d| d.1 > 0.0);
         let stab_exact = fx.and_then(|f| f.stabilised).is_none_or(|s| s.inner.is_pixel_exact());
         Ok(ShaderKey {
@@ -560,7 +600,7 @@ impl ShaderKey {
                 .zip(&frame.pack)
                 .map(|(p, &pack)| PlaneKey { lw: p.log2_w, lh: p.log2_h, pack, channels: p.channels })
                 .collect(),
-            pixel_exact: transform.is_pixel_exact() && stab_exact,
+            pixel_exact: transform.is_pixel_exact() && stab_exact && !fx_lens,
             premultiplied: frame.alpha == AlphaMode::Premultiplied,
             transfer: color.transfer,
             display: settings.linearize == Linearize::Display,
@@ -594,12 +634,15 @@ impl ShaderKey {
             },
             fx_masks: fx.is_some_and(|f| !f.masks.is_empty()),
             fx_stab,
+            fx_lens,
+            fx_luma: fx.is_some_and(|f| f.luma.is_some()),
             fx_matte,
             mattes: false,
             finished: false,
             grain,
+            vignette,
             dip,
-            code: (grain || dip).then(|| Code::of(settings)),
+            code: (grain || vignette || dip).then(|| Code::of(settings)),
         })
     }
 }
@@ -630,7 +673,9 @@ struct LayerParams {
     hlg_lw: f32,
     ref_white: f32,
     gain: f32,
-    _pad: [f32; 2],
+    /// The picture's display width / height.
+    aspect: f32,
+    _pad: f32,
     /// Edge mask: normal x, normal y, offset, softness (normal (0, 0): none).
     edge: [f32; 4],
     /// Soft crop: feather (0: none), display aspect of the picture.
@@ -649,6 +694,7 @@ struct LayerParams {
     /// A dip's colour (the blend's signal; an HDR program: light in the target's primaries), and
     /// how much of it there is.
     dip: [f32; 4],
+    vignette: [f32; 4],
     /// Masks, key and stabilisation ([`crate::fx`]).
     fx: crate::fx::FxParams,
 }
@@ -724,6 +770,7 @@ fn params(
         opacity: layer.opacity.clamp(0.0, 1.0),
         hlg_lw: settings.hlg_peak,
         ref_white: settings.ref_white,
+        aspect: picture_aspect(frame) as f32,
         gain: if layer.gain.is_finite() { layer.gain.max(0.0) } else { 1.0 },
         ..Default::default()
     };
@@ -748,6 +795,12 @@ fn params(
         }
         if let Some(s) = &fx.stabilised {
             p.fx.stabilised(s);
+        }
+        if let Some(l) = &fx.lens {
+            p.fx.lens = l.params(picture_aspect(frame));
+        }
+        if let Some(k) = &fx.luma {
+            p.fx.luma = k.params();
         }
     }
     let hdr_graded = settings.signal != SignalCurve::Sdr && layer.colour.as_ref().is_some_and(|c| !c.is_identity());
@@ -821,6 +874,9 @@ fn params(
     let m = source_primaries.conversion_to(settings.target_primaries);
     p.prim = m.map(|r| [r[0] as f32, r[1] as f32, r[2] as f32, 0.0]);
     p.plain = p.prim;
+    if let Some(v) = layer.finish.as_ref().and_then(Finish::vignette) {
+        p.vignette = v.params();
+    }
     if let Some((finish, g)) = layer.finish.as_ref().and_then(|f| Some((f, f.grain()?))) {
         let height = if finish.height > 0.0 { finish.height } else { h };
         (p.grain, p.grain_seed) = crate::finish::grain_params(g);
@@ -926,6 +982,7 @@ pub(crate) fn generate(key: &ShaderKey) -> String {
     hlg_lw: f32,
     ref_white: f32,
     gain: f32,
+    aspect: f32,
     edge: vec4<f32>,
     soft: vec4<f32>,
     tm: vec4<f32>,
@@ -935,6 +992,7 @@ pub(crate) fn generate(key: &ShaderKey) -> String {
     grain_seed: vec4<u32>,
     grain_at: vec4<f32>,
     dip: vec4<f32>,
+    vignette: vec4<f32>,
     fx: F,
 }
 @group(0) @binding(0) var p0: texture_2d<u32>;
@@ -1014,6 +1072,13 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     if let Some(code) = &key.code {
         s.push_str(&code.wgsl());
         s.push_str(crate::finish::GRAIN_FNS);
+        s.push_str(crate::looks::VIGNETTE_FN);
+    }
+    if key.fx_lens {
+        s.push_str(crate::looks::LENS_FN);
+    }
+    if key.fx_luma {
+        s.push_str(crate::looks::LUMA_FN);
     }
     let _ = writeln!(s, "const MATTE_VIEW: bool = {};", key.fx_matte);
     s.push_str(
@@ -1044,13 +1109,19 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     }
 "#,
     );
+    // Where the picture is read, and its masks and windows lie: through the lens correction.
+    s.push_str(if key.fx_lens {
+        "    let whole = vec2<f32>(l.plane_size[0].z, l.plane_size[0].w);\n    let lp = fx_lens(sp / whole, l.fx.lens) * whole;\n"
+    } else {
+        "    let lp = sp;\n"
+    });
     if key.fx_stab {
         // Through the frame's stabilising transform into the source; outside it, opaque black.
         s.push_str(
-            "    let s = vec2<f32>(dot(l.fx.stab0.xyz, vec3<f32>(sp, 1.0)), dot(l.fx.stab1.xyz, vec3<f32>(sp, 1.0)));\n    let outside = s.x < 0.0 || s.y < 0.0 || s.x > l.plane_size[0].z || s.y > l.plane_size[0].w;\n",
+            "    let s = vec2<f32>(dot(l.fx.stab0.xyz, vec3<f32>(lp, 1.0)), dot(l.fx.stab1.xyz, vec3<f32>(lp, 1.0)));\n    let outside = s.x < 0.0 || s.y < 0.0 || s.x > l.plane_size[0].z || s.y > l.plane_size[0].w;\n",
         );
     } else {
-        s.push_str("    let s = sp;\n");
+        s.push_str("    let s = lp;\n");
     }
     s.push_str("    // Sample-index coordinates: sample i sits at q = i.\n    let q = s - vec2<f32>(0.5);\n");
     // Per plane: either a direct load (1:1 and not subsampled) or the coordinates of a 2×2
@@ -1268,12 +1339,22 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             s.push_str("    let kr = fx_key_rgb(rgb);\n    keyed = kr.w;\n    rgb = kr.xyz;\n");
         }
     }
+    if key.fx_luma {
+        // On the source's own signal, as the key on colour.
+        s.push_str(match (key.family, key.premultiplied && key.slots[3].is_some()) {
+            (0, _) => "    keyed = keyed * fx_luma(ycc.x, l.fx.luma);\n",
+            (_, true) => {
+                "    keyed = keyed * fx_luma(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)) / max(c3, 1e-6), l.fx.luma);\n"
+            }
+            _ => "    keyed = keyed * fx_luma(dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), l.fx.luma);\n",
+        });
+    }
     let base = if key.fx_stab { format!("select({a3}, 1.0, outside)") } else { a3.to_owned() };
     // The source's own alpha: a premultiplied source's colour is divided by it (not by the
     // coverage, crop feather, masks or key, which multiply the alpha only).
     s.push_str(&format!("    let src_a = {base};\n"));
     if key.fx_masks {
-        s.push_str("    let uv = sp / vec2<f32>(l.plane_size[0].z, l.plane_size[0].w);\n");
+        s.push_str("    let uv = lp / vec2<f32>(l.plane_size[0].z, l.plane_size[0].w);\n");
         s.push_str(&format!("    let alpha = {base} * cov * keyed * fx_masks(uv);\n"));
     } else {
         s.push_str(&format!("    let alpha = {base} * cov * keyed;\n"));
@@ -1329,8 +1410,17 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         s.push_str("    return sec_hidden;\n}\n");
         return s;
     }
-    if key.grain {
-        s.push_str("    let ungrained = out;\n    {\n    let out = fin_grain(ungrained, sp * l.grain_at.xy, l.grain, l.grain_seed.xy);\n");
+    if key.grain || key.vignette {
+        let uv = "sp / vec2<f32>(l.plane_size[0].z, l.plane_size[0].w)";
+        let shaded = match key.vignette {
+            true => format!("fin_vignette(inner, {uv}, l.aspect, l.vignette)"),
+            false => "inner".into(),
+        };
+        let _ = write!(s, "    let inner = out;\n    {{\n    let shaded = {shaded};\n");
+        s.push_str(match key.grain {
+            true => "    let out = fin_grain(shaded, sp * l.grain_at.xy, l.grain, l.grain_seed.xy);\n",
+            false => "    let out = shaded;\n",
+        });
         blend_out(&mut s, key);
         s.push_str("}\n");
         return s;
@@ -1380,7 +1470,7 @@ fn chain_fns(s: &mut String, key: &ShaderKey) {
 }
 
 /// Where a pixel is in its picture (0..1), for the secondaries' windows: where the masks are.
-const SECONDARY_UV: &str = "    sec_uv = sp / vec2<f32>(l.plane_size[0].z, l.plane_size[0].w);\n";
+const SECONDARY_UV: &str = "    sec_uv = lp / vec2<f32>(l.plane_size[0].z, l.plane_size[0].w);\n";
 
 /// The HDR working signals' curves (light with reference white at 1.0 in, code values out).
 const HDR_SIGNAL_FNS: &str = r#"
@@ -1632,6 +1722,7 @@ struct A {
     grain: vec4<f32>,
     grain_seed: vec4<u32>,
     grain_at: vec4<f32>,
+    vignette: vec4<f32>,
     fx: F,
 }
 @group(1) @binding(0) var<uniform> adj: A;
@@ -1649,6 +1740,7 @@ pub(crate) fn adjust_finished_shader(code: &Code) -> String {
     let mut s = String::from(TRANSFER_FNS);
     s.push_str(&code.wgsl());
     s.push_str(crate::finish::GRAIN_FNS);
+    s.push_str(crate::looks::VIGNETTE_FN);
     s.push_str(crate::fx::FX_STRUCT);
     s.push_str(&crate::fx::fx_fns("adj.fx"));
     s.push_str(ADJUST_HEAD);
@@ -1661,6 +1753,9 @@ pub(crate) fn adjust_finished_shader(code: &Code) -> String {
     let n = vec2<i32>(textureDimensions(fin));
     if (much <= 0.0 || at.x < 0 || at.y < 0 || at.x >= n.x || at.y >= n.y) { return bd; }
     var now = textureLoad(fin, at, 0);
+    if (adj.vignette.x != 0.0 && now.a > 0.0) {
+        now = vec4<f32>(fin_vignette(now.rgb / now.a, uv, adj.frame.x / adj.frame.y, adj.vignette) * now.a, now.a);
+    }
     if (adj.grain.w > 0.5 && now.a > 0.0) {
         now = vec4<f32>(fin_grain(now.rgb / now.a, fp * adj.grain_at.xy, adj.grain, adj.grain_seed.xy) * now.a, now.a);
     }
@@ -1752,6 +1847,7 @@ struct AdjustParams {
     grain_seed: [u32; 4],
     /// Heights per frame pixel; where the frame begins in the target.
     grain_at: [f32; 4],
+    vignette: [f32; 4],
     fx: crate::fx::FxParams,
 }
 
@@ -1989,11 +2085,59 @@ impl Compositor {
         self.finisher.tick();
         let finished: Vec<Option<Finished>> =
             layers.iter().map(|l| self.finish_layer(gpu, l)).collect::<Result<_>>()?;
-        let stages: Vec<(&Layer<'_>, Stage<'_>)> =
-            layers.iter().zip(&finished).map(|(l, f)| (l, f.as_ref().map_or(Stage::Layer, Stage::Finished))).collect();
+        let size = (target.width(), target.height());
+        let shadows = layers.iter().zip(&finished).map(|(l, f)| self.shadow(gpu, l, f.as_ref(), size));
+        let shadows: Vec<Option<(Layer<'_>, Finished)>> = shadows.collect::<Result<_>>()?;
+        let mut stages: Vec<(&Layer<'_>, Stage<'_>)> = Vec::new();
+        for ((l, f), s) in layers.iter().zip(&finished).zip(&shadows) {
+            stages.extend(s.as_ref().map(|(l, f)| (l, Stage::Finished(f))));
+            stages.push((l, f.as_ref().map_or(Stage::Layer, Stage::Finished)));
+        }
         let drawn = self.draw_stages(gpu, target, &stages, clear.then_some(self.settings.background));
+        shadows.into_iter().flatten().for_each(|(_, f)| self.finisher.give(f.texture));
         finished.into_iter().flatten().for_each(|f| self.finisher.give(f.texture));
         drawn
+    }
+
+    /// The shadow of a layer on a target of `size`: what it is drawn as, and its picture.
+    fn shadow<'a>(
+        &mut self,
+        gpu: &Gpu,
+        layer: &Layer<'a>,
+        finished: Option<&Finished>,
+        size: (u32, u32),
+    ) -> Result<Option<(Layer<'a>, Finished)>> {
+        let Some(shadow) = layer.shadowed().filter(|_| self.settings.output == OutputMode::Linear).copied() else {
+            return Ok(None);
+        };
+        let (times, pad) = shadow.plan();
+        let most = gpu.device.limits().max_texture_dimension_2d;
+        let side = |n: u32| (n + 2 * pad).div_ceil(times).min(most);
+        let draw = |this: &mut Self, after: Affine, (w, h): (u32, u32), exact: bool| -> Result<wgpu::Texture> {
+            let shape = layer.shape(after);
+            let grid = finished.map(|f| Grid { exact: f.grid.exact && exact, ..f.grid });
+            let from =
+                finished.zip(grid).map(|(f, grid)| Finished { texture: f.texture.clone(), bind: f.bind.clone(), grid });
+            let picture = this.finisher.take(gpu, w, h)?;
+            let stage = from.as_ref().map_or(Stage::Layer, Stage::Finished);
+            this.draw_stages(gpu, &picture, &[(&shape, stage)], Some([0.0; 4]))?;
+            Ok(picture)
+        };
+        let shape = draw(self, shadow.shape(), (side(size.0), side(size.1)), times == 1)?;
+        let own = (layer.opacity < 1.0).then(|| draw(self, Affine::IDENTITY, size, true)).transpose()?;
+        let [r, g, b, _] = dip_colour(shadow.colour, &self.settings, 1.0);
+        let sdr = self.settings.signal == SignalCurve::Sdr;
+        let colour = [r, g, b].map(|c| if sdr { c } else { c.max(0.0).powf(1.0 / 2.4) });
+        let scopes = crate::convert::Scopes::push(gpu);
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("shadow") });
+        let (own, code) = (own.map(|o| (o, layer.opacity)), Code::of(&self.settings));
+        let texture = self.finisher.shade(gpu, &mut encoder, shape, own, &shadow, colour, size, code);
+        gpu.submit([encoder.finish()]);
+        scopes.pop()?;
+        let texture = texture?;
+        let bind = self.finisher.bind_drawn(gpu, &texture);
+        let grid = Grid { w: size.0, h: size.1, to: Affine::IDENTITY, exact: true };
+        Ok(Some((layer.under(), Finished { texture, bind, grid })))
     }
 
     /// A layer's picture with what needs its neighbours done ([`crate::finish`]; `None`: nothing
@@ -2059,6 +2203,8 @@ impl Compositor {
         alone.fx = layer.fx.as_ref().map(|f| crate::fx::LayerFx {
             key: f.key,
             stabilised: f.stabilised,
+            luma: f.luma,
+            lens: f.lens,
             ..Default::default()
         });
         (alone, grid, unit)
@@ -2068,7 +2214,7 @@ impl Compositor {
     /// layer's pixels (`None`: not at all).
     fn finer(grid: &Grid, work: &Work<'_>, unit: (f64, f64), most: u32) -> Option<u32> {
         let times = crate::finish::finer(grid);
-        let needed = times > 0 && (!work.hides.is_empty() || work.blurs_calm(unit));
+        let needed = times > 0 && (!work.hides.is_empty() || work.wants_calm(unit));
         let (w, h) = ((grid.w << times).min(most), (grid.h << times).min(most));
         (needed && (w, h) == (grid.w << times, grid.h << times)).then_some(times)
     }
@@ -2077,15 +2223,31 @@ impl Compositor {
     /// kind counts (its size, its layout and its colour), of its numbers only which there are.
     pub fn ahead(&self, gpu: &Gpu, layer: &Layer<'_>, ahead: &mut Ahead) -> Result<()> {
         let of = |layer: &Layer<'_>, stage| ShaderKey::of(layer, stage, &self.settings);
-        let mut add = |key| ahead.add(Want::Layer(Box::new(key)));
+        let code = Code::of(&self.settings);
         let none = Finish::default();
         let finish = layer.finish.as_ref().unwrap_or(&none);
-        let Some(work) = Work::of(finish, layer.colour.as_ref()) else {
+        let most = gpu.device.limits().max_texture_dimension_2d;
+        let work = Work::of(finish, layer.colour.as_ref()).map(|w| (Self::alone(layer, finish, &w, most), w));
+        if let Some(shadow) = layer.shadowed() {
+            let exact = work.as_ref().map(|((_, grid, _), _)| grid.exact);
+            let key = |after, whole: bool| -> Result<ShaderKey> {
+                let key = of(&layer.shape(after), Stage::Layer)?;
+                Ok(exact.map_or(key.clone(), |e| key.finished(e && whole, &self.settings)))
+            };
+            let mut add = |key| ahead.add(Want::Layer(Box::new(key)));
+            add(key(shadow.shape(), shadow.plan().0 == 1)?);
+            if layer.opacity < 1.0 {
+                add(key(Affine::IDENTITY, true)?);
+            }
+            add(of(&layer.under(), Stage::Layer)?.finished(true, &self.settings));
+            ahead.add(Want::Pass(Pass::Sum(Take::Plain), code));
+            ahead.add(Want::Pass(Pass::Shade { own: layer.opacity < 1.0 }, code));
+        }
+        let mut add = |key| ahead.add(Want::Layer(Box::new(key)));
+        let Some(((mut alone, grid, unit), work)) = work else {
             add(of(layer, Stage::Layer)?);
             return Ok(());
         };
-        let most = gpu.device.limits().max_texture_dimension_2d;
-        let (mut alone, grid, unit) = Self::alone(layer, finish, &work, most);
         add(of(&alone, Stage::Develop { whole: !finish.alone })?);
         alone.blend = Blend::Replace;
         for colour in work.mattes() {
@@ -2093,7 +2255,6 @@ impl Compositor {
             add(of(&alone, Stage::Mattes)?);
         }
         add(of(layer, Stage::Layer)?.finished(grid.exact, &self.settings));
-        let code = Code::of(&self.settings);
         let passes = work.passes(unit, Self::finer(&grid, &work, unit, most).is_some());
         passes.into_iter().for_each(|p| ahead.add(Want::Pass(p, code)));
         Ok(())
@@ -2111,7 +2272,7 @@ impl Compositor {
     ) {
         let empty = LayerColour { chain: Default::default(), mix: 0.0, secondaries: None };
         let work = finish.and_then(|f| Work::of(f, colour));
-        if work.is_none() && finish.and_then(Finish::grain).is_none() {
+        if work.is_none() && finish.is_none_or(Finish::is_bare) {
             ahead.add(Want::Adjust(self.adjust_key(colour.unwrap_or(&empty), windowed)));
             return;
         }
@@ -2377,7 +2538,7 @@ impl Compositor {
         finish: &Finish,
     ) -> Result<wgpu::SubmissionIndex> {
         let work = Work::of(finish, colour);
-        if work.is_none() && finish.grain().is_none() {
+        if work.is_none() && finish.is_bare() {
             let empty = LayerColour { chain: Default::default(), mix: 0.0, secondaries: None };
             return self.adjust_in(gpu, target, colour.unwrap_or(&empty), opacity, Some(window));
         }
@@ -2448,6 +2609,9 @@ impl Compositor {
         let mut p = AdjustParams::of(target, opacity, 0.0, Some(window));
         if let Some(g) = finish.grain() {
             (p.grain, p.grain_seed) = crate::finish::grain_params(g);
+        }
+        if let Some(v) = finish.vignette() {
+            p.vignette = v.params();
         }
         let per = 1.0 / window.frame.1.max(1) as f32;
         p.grain_at = [per, per, at.0 as f32, at.1 as f32];
@@ -2575,6 +2739,7 @@ impl AdjustParams {
             grain: [0.0; 4],
             grain_seed: [0; 4],
             grain_at: [0.0; 4],
+            vignette: [0.0; 4],
             fx: Default::default(),
         };
         if let Some(win) = window {

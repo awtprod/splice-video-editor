@@ -574,6 +574,13 @@ fn clip(value: Value, ctx: &mut Ctx, index: usize, prefix: &str) -> Result<Clip>
         blur: f.typed("blur"),
         sharpen: f.typed("sharpen"),
         grain: f.typed("grain"),
+        flip: f.typed("flip"),
+        lens: f.typed("lens"),
+        luma_key: f.typed("lumaKey"),
+        mosaic: f.typed("mosaic"),
+        glow: f.typed("glow"),
+        vignette: f.typed("vignette"),
+        shadow: f.typed("shadow"),
         extra: f.extra(),
     });
     // (Only for its keyframes: they are the clip's now.)
@@ -1186,6 +1193,13 @@ fn clip_value(c: &Clip, project: &Project) -> Value {
         fo.opt("blur", &finish.blur);
         fo.opt("sharpen", &finish.sharpen);
         fo.opt("grain", &finish.grain);
+        fo.opt("flip", &finish.flip);
+        fo.opt("lens", &finish.lens);
+        fo.opt("lumaKey", &finish.luma_key);
+        fo.opt("mosaic", &finish.mosaic);
+        fo.opt("glow", &finish.glow);
+        fo.opt("vignette", &finish.vignette);
+        fo.opt("shadow", &finish.shadow);
         if let Some(k) = &finishing {
             fo.put(crate::finish::REFERENCE_KEYS, keys(k));
         }
