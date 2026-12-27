@@ -582,13 +582,11 @@ pub fn save_project_in(data: &Json, roots: &Roots, local: Option<&LocalFiles>) -
         let mut ed = Ed { doc, g, seq: index as usize };
         let timebase = ed.sequence().timebase.ok_or_else(|| Error::invalid("Premiere sequence has no frame rate"))?;
         let current = ed.view().sequence_name(ed.sequence());
+        // A name over 120 characters is cut when it is given, never one that is still what it was.
         let name: String = match p.get("name") {
-            Some(n) if py::truthy(Some(n)) => json_str(n),
+            Some(n) if py::truthy(Some(n)) && json_str(n) != current => json_str(n).chars().take(120).collect(),
             _ => current,
-        }
-        .chars()
-        .take(120)
-        .collect();
+        };
         let elem = ed.sequence().elem;
         match ed.obj(elem).find_mut("Name") {
             Some(e) => e.text = Some(name),
@@ -1072,7 +1070,10 @@ fn write_markers(ed: &mut Ed, p: &Map<String, Json>) -> Result<()> {
                     b.insert("mStartTime".into(), serde_json::json!({"ticks": when}));
                     changed = true;
                 }
-                if b.get("mComment").and_then(Json::as_str).unwrap_or("") != note {
+                // The note Splice shows is cut at 4000 characters: one that is still what it was
+                // leaves the whole comment as it is.
+                let kept = b.get("mComment").and_then(Json::as_str).unwrap_or("");
+                if kept != note && kept.chars().take(4000).collect::<String>() != note {
                     b.insert("mComment".into(), Json::from(note.clone()));
                     changed = true;
                 }
