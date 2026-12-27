@@ -36,10 +36,11 @@ impl SourceId {
         SourceId(hash.finish())
     }
 
-    /// The frames without their border ([`crate::VideoFrame::without`]).
-    pub fn without_border(base: SourceId) -> SourceId {
+    /// The frames taken for a whole picture of `size`, with their border or without it
+    /// ([`crate::VideoFrame::without`]).
+    pub fn shown_as(base: SourceId, size: (u32, u32), bordered: bool) -> SourceId {
         let mut hash = std::collections::hash_map::DefaultHasher::new();
-        ("without border", base).hash(&mut hash);
+        ("shown as", base, size, bordered).hash(&mut hash);
         SourceId(hash.finish())
     }
 
@@ -235,5 +236,21 @@ impl FrameCache {
         inner.frames.clear();
         inner.order.clear();
         inner.bytes = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SourceId;
+
+    #[test]
+    fn frames_shown_at_another_size_are_other_frames() {
+        let base = SourceId(7);
+        let one = SourceId::shown_as(base, (1920, 1080), false);
+        assert_eq!(one, SourceId::shown_as(base, (1920, 1080), false));
+        for other in [base, SourceId::shown_as(base, (1920, 1013), false), SourceId::shown_as(base, (1920, 1080), true)]
+        {
+            assert_ne!(one, other);
+        }
     }
 }

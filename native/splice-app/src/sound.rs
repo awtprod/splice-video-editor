@@ -323,7 +323,8 @@ impl MixAudio {
         let Some((t0, h0)) = self.sounding.get() else {
             // Starting: the picture holds where playback starts until the sound is heard
             // moving from there in the play direction (then both go together).
-            let moved = (heard - run.from) * run.rate.signum();
+            // (Until then the clock says where the sound was before it was asked to play here.)
+            let moved = if engine.heard_since_asked() { (heard - run.from) * run.rate.signum() } else { 0.0 };
             // Once the picture has gone on, sound that comes in now is behind it: [`Self::play`]
             // moves it to where the picture is.
             if self.clock_note.get() == Some(NOT_STARTED) {
@@ -399,10 +400,7 @@ impl AudioMonitor for MixAudio {
             // Sound that never came is still being got ready. (Begun again now, it would hold the
             // picture for the same wait, over and over.)
             let coming = self.clock_note.get() == Some(NOT_STARTED)
-                && self
-                    .run
-                    .zip(self.engine.as_ref())
-                    .is_some_and(|(r, e)| (e.clock_seconds() - r.from) * r.rate.signum() <= 0.002);
+                && self.engine.as_ref().is_some_and(|e| !e.heard_since_asked());
             if self.clock_note.get().is_some() && healthy && due && !coming {
                 self.restart(req.time, rate, JOINING_GRACE);
                 let rest = match self.resynced {

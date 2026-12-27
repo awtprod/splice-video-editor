@@ -61,3 +61,38 @@ fn a_clean_aperture_is_known_and_taken_off_on_request() {
     assert_eq!((all.width, all.height, all.full), (1920, 1080, (1920, 1080)));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Whatever sizes a file claims, nothing overflows; and the border comes off in whole samples of
+/// every plane, also where one chroma sample is for four pixels.
+#[test]
+fn a_border_of_any_size_and_chroma_is_taken_off_whole_or_not_at_all() {
+    let dir = splice_testmedia::scratch("border-any");
+    for (pix, name) in [("yuv411p", "one-in-four across"), ("yuv410p", "one-in-four both ways"), ("yuv420p", "half")] {
+        let file = dir.join(format!("{pix}.nut"));
+        let picture = "testsrc2=s=64x48:r=5:d=1";
+        let args = ["-f", "lavfi", "-i", picture, "-c:v", "ffv1", "-pix_fmt", pix, file.to_str().unwrap()];
+        splice_testmedia::ffmpeg(&args);
+        let f = VideoDecoder::open(&file, &VideoOptions::default()).unwrap().seek_frame(2).unwrap();
+        let g = f.without(&Border { left: 1, top: 1, right: 5, bottom: 0 }).unwrap();
+        let (across, down) =
+            f.layout.planes.iter().fold((2, 2), |(w, h), p| (w.max(1u32 << p.log2_w), h.max(1u32 << p.log2_h)));
+        println!("{name}: steps of {across} × {down}, {} × {} left", g.width, g.height);
+        assert_eq!((g.width, g.height), (64 - across - 5u32.next_multiple_of(across), 48 - down), "{name}");
+        for (x, y) in (0..g.width).flat_map(|x| (0..g.height).map(move |y| (x, y))) {
+            for c in 0..3 {
+                assert_eq!(g.sample(c, x, y), f.sample(c, x + across, y + down), "{name}: {c} at {x}, {y}");
+            }
+        }
+        for huge in [u32::MAX, u32::MAX - 1, 1 << 31] {
+            for b in [
+                Border { left: huge, ..Default::default() },
+                Border { top: huge, bottom: huge, ..Default::default() },
+                Border { right: huge, left: 1, ..Default::default() },
+            ] {
+                let g = f.without(&b).unwrap();
+                assert_eq!((g.width, g.height, g.full), (64, 48, (64, 48)), "{name}: {b:?}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

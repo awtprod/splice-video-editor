@@ -136,6 +136,20 @@ fn top_box(path: &Path, kind: &[u8; 4], max: u64) -> Option<Vec<u8>> {
 
 const MAX_XML: u64 = 1 << 20;
 
+/// Whether this is a file on a disk that begins as a MOV or MP4 file does. (Nothing else is opened to
+/// find out: what is in a pipe can be read only once.)
+pub(crate) fn begins_as_one(path: &Path) -> bool {
+    let kind = || {
+        std::fs::metadata(path).ok().filter(|m| m.is_file())?;
+        let mut head = [0u8; 8];
+        std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
+        head[4..].try_into().ok()
+    };
+    kind().is_some_and(|k: [u8; 4]| {
+        [b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip", b"pnot", b"styp", b"uuid"].contains(&&k)
+    })
+}
+
 /// Whether the file is written in fragments, its samples listed piece by piece.
 pub(crate) fn is_fragmented(path: &Path) -> bool {
     top_box(path, b"moov", MAX_MOOV).is_some_and(|m| child(&m, b"mvex").is_some())

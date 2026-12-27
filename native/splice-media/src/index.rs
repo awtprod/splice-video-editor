@@ -171,7 +171,10 @@ struct Listed {
 /// pictures of a camera's file can be a hundred gigabytes). FFmpeg has the table, its edits applied,
 /// but does not give the time a picture is shown at: the file says how far that is from the time it
 /// is decoded at. Some packets are then read, at the beginning and at three places further on, and
-/// must be exactly what is listed; else, and for whatever is out of the ordinary, there is no list.
+/// must be exactly what is listed; else, and for whatever is out of the ordinary, there is no list
+/// (of several edits FFmpeg's table can leave a picture out; a table that has no key frame at the
+/// beginning would leave out all before its first; with a single one there is nowhere to look
+/// further on).
 /// (A packet may say it is a key frame where none is listed: Sony's cameras list the closed groups'
 /// only. Seeking goes by what is listed, so that is what counts.)
 fn listed(path: &std::path::Path, stream: usize, codec: ff::codec::Id, options: &InputOptions) -> Option<Vec<Listed>> {
@@ -186,24 +189,33 @@ fn listed(path: &std::path::Path, stream: usize, codec: ff::codec::Id, options: 
     ffi::read_only(&mut input, stream);
     let entries = ffi::stream_index_entries(&mut input, stream);
     let later = crate::mov::composition_offsets(path, stream)?;
+    let edits = crate::mov::read_tracks(path)?.into_iter().nth(stream)?.edits;
+    if edits.iter().filter(|e| e.media_time >= 0).count() > 1 {
+        return None;
+    }
     // (An edit list can leave some out, or have some twice.)
     if entries.is_empty() || entries.len() != later.len() {
         return None;
     }
     // Cut off, a file lists more than it has.
     let length = std::fs::metadata(path).ok()?.len();
-    if entries.iter().any(|e| (e.pos.max(0) as u64).saturating_add(e.size.max(0) as u64) > length) {
+    let within = |pos: i64, size: i64| {
+        let end = u64::try_from(pos).ok()?.checked_add(u64::try_from(size).ok()?);
+        Some(end? <= length)
+    };
+    if !entries.iter().all(|e| within(e.pos, i64::from(e.size)) == Some(true)) {
         return None;
     }
     let mut all: Vec<Listed> = (entries.iter().zip(&later))
-        .map(|(e, later)| Listed {
-            pts: e.timestamp.saturating_add(*later),
-            dts: e.timestamp,
-            pos: e.pos,
-            key: e.keyframe,
-            discard: e.discard,
+        .map(|(e, later)| {
+            let pts = e.timestamp.checked_add(*later)?;
+            Some(Listed { pts, dts: e.timestamp, pos: e.pos, key: e.keyframe, discard: e.discard })
         })
-        .collect();
+        .collect::<Option<_>>()?;
+    let keys: Vec<usize> = (0..all.len()).filter(|i| all[*i].key).collect();
+    if keys.len() < 2 || keys[0] != 0 {
+        return None;
+    }
     let next = |input: &mut MediaInput| {
         loop {
             input.arm();
@@ -224,11 +236,12 @@ fn listed(path: &std::path::Path, stream: usize, codec: ff::codec::Id, options: 
     // Where a file counts from is the demuxer's affair: the first packet says it.
     let first = next(&mut input)?;
     let by = first.pts.checked_sub(all[0].pts)?;
-    all.iter_mut().for_each(|l| l.pts = l.pts.saturating_add(by));
+    for l in &mut all {
+        l.pts = l.pts.checked_add(by)?;
+    }
     if !is(Some(first), &all[0]) || !all.iter().take(24).skip(1).all(|l| is(next(&mut input), l)) {
         return None;
     }
-    let keys: Vec<usize> = (0..all.len()).filter(|i| all[*i].key).collect();
     for part in 1..=3 {
         let at = *keys.get((keys.len() * part / 3).max(1) - 1)?;
         input.arm();
