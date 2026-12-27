@@ -14,9 +14,12 @@
 //!
 //! ```text
 //! [HDR pre-tone-map primaries] → tone map →            (HDR sources on SDR timelines only)
-//! input LUT → pre (1D) → saturation (3×3) → post (1D ×3) → hue vs saturation (3D) →
-//! secondary corrections ([`crate::secondary`]) → look LUT (mixed by its intensity) → clamp to 0..1
+//! input LUT → [tone, vibrance] → pre (1D) → saturation (3×3) → post (1D ×3) →
+//! hue vs saturation (3D) → [the other hue curves] → secondary corrections ([`crate::secondary`]) → look LUT (mixed by its intensity) → clamp to 0..1
 //! ```
+//!
+//! What is in brackets is Splice's own ([`crate::tone`], [`crate::hue_curves`]): formulas that cut
+//! nothing, and in the shader of those layers only that have them ([`ColourChain::has_more`]).
 //!
 //! With grade keyframes the chain runs twice, once with each neighbouring keyframe's tables, and
 //! the two results are mixed by the (eased) weight the engine passes per frame, as the reference
@@ -37,7 +40,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::secondary::{Params, Secondaries};
-use crate::{Gpu, Result};
+use crate::{Gpu, HueCurves, Result, Tone};
 
 /// Entries of each 1D grade table (`color-grade.js` `TABLE`).
 pub const TABLE: usize = 4096;
@@ -89,6 +92,8 @@ impl Lut {
 /// The reference's grade at one set of control values, as tables (`color-grade.js` `tables`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GradeTables {
+    /// Tone and vibrance, before all the rest: nothing is cut yet.
+    pub tone: Option<Tone>,
     /// Brightness and contrast about the pivot ([`TABLE`] entries, all channels).
     pub pre: Option<Vec<f32>>,
     /// Saturation about Rec. 709 luma (rows).
@@ -97,11 +102,18 @@ pub struct GradeTables {
     pub post: Option<[Vec<f32>; 3]>,
     /// Hue vs saturation: a [`HUE_SAT_SIZE`]³ lattice.
     pub hue_sat: Option<Vec<f32>>,
+    /// The other curves of hue, brightness and saturation.
+    pub hue_curves: Option<HueCurves>,
 }
 
 impl GradeTables {
     pub fn is_identity(&self) -> bool {
-        self.pre.is_none() && self.matrix.is_none() && self.post.is_none() && self.hue_sat.is_none()
+        self.tone.is_none()
+            && self.pre.is_none()
+            && self.matrix.is_none()
+            && self.post.is_none()
+            && self.hue_sat.is_none()
+            && self.hue_curves.is_none()
     }
 }
 
@@ -117,11 +129,14 @@ pub struct HdrPrimaries {
     pub saturation: Option<[[f32; 3]; 3]>,
     /// Linear gains per channel.
     pub gains: [f32; 3],
+    /// Tone and vibrance, on the light's 2.4-encoded value.
+    pub tone: Option<Tone>,
 }
 
 impl HdrPrimaries {
     /// Changes nothing (one side of a pair of grade keyframes may be neutral).
-    pub const NEUTRAL: HdrPrimaries = HdrPrimaries { slope_offset: None, saturation: None, gains: [1.0; 3] };
+    pub const NEUTRAL: HdrPrimaries =
+        HdrPrimaries { slope_offset: None, saturation: None, gains: [1.0; 3], tone: None };
 }
 
 /// The colour wheels in an HDR program: the formula of the SDR wheels on the light's 2.4-encoded
@@ -169,7 +184,8 @@ impl Default for ToneMap {
 pub struct ColourChain {
     /// HDR sources: primaries before the tone map.
     pub hdr: Option<HdrPrimaries>,
-    /// Grade keyframes of a source graded in light (a camera's log, or any in an HDR program):
+    /// Grade keyframes of a source graded in light (a camera's log, or any in an HDR program; of
+    /// another HDR source the tone's):
     /// the primaries of the next keyframe, mixed in light by [`LayerColour::mix`]. Needs `hdr`.
     pub hdr_next: Option<HdrPrimaries>,
     /// HDR programs: the colour wheels.
@@ -183,6 +199,9 @@ pub struct ColourChain {
     /// The clip has such keyframes, though this frame may not be between two of them: it is drawn
     /// with one shader from its start to its end.
     pub moves: bool,
+    /// The clip has tone, vibrance or hue curves at some time, though maybe not at this frame: as
+    /// `moves`.
+    pub more: bool,
     /// The creative LUT and its intensity, 0–1.
     pub look: Option<(Arc<Lut>, f32)>,
     /// Clamp the result to 0..1 (the reference clamps every graded picture).
@@ -199,6 +218,17 @@ impl ColourChain {
             && self.next.as_ref().is_none_or(GradeTables::is_identity)
             && self.look.is_none()
             && !self.clamp
+    }
+
+    /// Whether it needs the stages of [`crate::tone`] and [`crate::hue_curves`] in its shader.
+    pub fn has_more(&self) -> bool {
+        let tables = |t: &GradeTables| t.tone.is_some() || t.hue_curves.is_some();
+        let light = |p: &Option<HdrPrimaries>| p.is_some_and(|p| p.tone.is_some());
+        self.more
+            || tables(&self.grade)
+            || self.next.as_ref().is_some_and(tables)
+            || light(&self.hdr)
+            || light(&self.hdr_next)
     }
 
     /// A content hash of the tables (not the LUTs, which are cached by their own fingerprint).
@@ -229,6 +259,14 @@ impl ColourChain {
                 4u8.hash(h);
                 floats(h, s);
             }
+            if let Some(t) = &t.tone {
+                8u8.hash(h);
+                floats(h, &t.floats());
+            }
+            if let Some(c) = &t.hue_curves {
+                9u8.hash(h);
+                c.tables().iter().for_each(|t| floats(h, t));
+            }
             5u8.hash(h);
         };
         tables(&mut h, &self.grade);
@@ -244,6 +282,10 @@ impl ColourChain {
                 floats(&mut h, &m.concat());
             }
             floats(&mut h, &p.gains);
+            if let Some(t) = &p.tone {
+                10u8.hash(&mut h);
+                floats(&mut h, &t.floats());
+            }
         }
         if let Some(w) = &self.wheels {
             7u8.hash(&mut h);
@@ -335,7 +377,7 @@ pub fn apply_lut(l: &Lut, mix: f32, rgb: [f32; 3]) -> [f32; 3] {
 }
 
 fn apply_tables(t: &GradeTables, rgb: [f32; 3]) -> [f32; 3] {
-    let mut v = rgb;
+    let mut v = t.tone.map_or(rgb, |t| t.apply(rgb));
     if let Some(p) = &t.pre {
         v = v.map(|x| lookup_1d(p, x));
     }
@@ -347,6 +389,9 @@ fn apply_tables(t: &GradeTables, rgb: [f32; 3]) -> [f32; 3] {
     }
     if let Some(h) = &t.hue_sat {
         v = trilinear(h, HUE_SAT_SIZE, v);
+    }
+    if let Some(c) = &t.hue_curves {
+        v = c.apply(v);
     }
     v
 }
@@ -500,7 +545,9 @@ mod hdr {
     pub const HDR: usize = 42; // slope, offset, gains xyz, matrix 9, flags
     pub const NEXT: usize = 56; // the next keyframe's, as HDR
     pub const WHEELS: usize = 70; // lift, power, gain, offset: 3 each
-    pub const LEN: usize = 82;
+    pub const TONE: usize = 82; // the grade's, the next one's, and on light the same two
+    pub const HUE: usize = TONE + 4 * crate::tone::FLOATS; // offsets: the grade's, the next one's
+    pub const LEN: usize = HUE + 2;
 }
 
 const F_PRE_A: u32 = 1;
@@ -521,6 +568,10 @@ const F_HDR_NEXT: u32 = 16384;
 const F_NEXT_SO: u32 = 32768;
 const F_NEXT_SAT: u32 = 65536;
 const F_WHEELS: u32 = 131072;
+/// Tone stages, as [`hdr::TONE`] has them, and hue curves. (The flags are kept in one f32: 2²³ is
+/// the last.)
+const F_TONE: [u32; 4] = [1 << 18, 1 << 19, 1 << 20, 1 << 21];
+const F_HUE: [u32; 2] = [1 << 22, 1 << 23];
 
 /// The f32 contents of a chain's table buffer.
 fn table_buffer(chain: &ColourChain) -> Vec<f32> {
@@ -600,6 +651,20 @@ fn table_buffer(chain: &ColourChain) -> Vec<f32> {
     if let Some(w) = &chain.wheels {
         out[hdr::WHEELS..hdr::WHEELS + 12].copy_from_slice(&[w.lift, w.power, w.gain, w.offset].concat());
         flags |= F_WHEELS;
+    }
+    let light = [&chain.hdr, &chain.hdr_next].map(|p| p.as_ref().and_then(|p| p.tone));
+    let next = chain.next.as_ref();
+    for (i, t) in [chain.grade.tone, next.and_then(|n| n.tone), light[0], light[1]].iter().enumerate() {
+        let Some(t) = t else { continue };
+        let at = hdr::TONE + i * crate::tone::FLOATS;
+        out[at..at + crate::tone::FLOATS].copy_from_slice(&t.floats());
+        flags |= F_TONE[i];
+    }
+    for (i, c) in [chain.grade.hue_curves.as_ref(), next.and_then(|n| n.hue_curves.as_ref())].iter().enumerate() {
+        let Some(c) = c else { continue };
+        out[hdr::HUE + i] = out.len() as f32;
+        c.tables().iter().for_each(|t| out.extend_from_slice(t));
+        flags |= F_HUE[i];
     }
     out[hdr::FLAGS] = flags as f32;
     out
@@ -684,8 +749,8 @@ fn {name}(rgb: vec3<f32>, mix_: f32) -> vec3<f32> {{
 /// `secondaries`: each side of the grade goes through [`crate::secondary`]'s functions. `graded`:
 /// the chain is more than nothing. `next`: the grade may be on its way to the next keyframe's. What is
 /// not there is left out: Direct3D's compiler needs as long for a function that is never used as
-/// for one that is, and the corrections are in each of the two grades.
-pub(crate) fn chain_wgsl(secondaries: bool, graded: bool, next: bool) -> String {
+/// for one that is, and the corrections are in each of the two grades. `more`: [`ColourChain::has_more`].
+pub(crate) fn chain_wgsl(secondaries: bool, graded: bool, next: bool, more: bool) -> String {
     let (corrected, shown) =
         if secondaries { ("    v = secondaries(v);\n", "    v = sec_show(v);\n") } else { ("", "") };
     let mut s = String::from(CHAIN_WGSL);
@@ -694,12 +759,31 @@ pub(crate) fn chain_wgsl(secondaries: bool, graded: bool, next: bool) -> String 
     s.push_str(&trilinear_fn("tri_lk", "kv"));
     s.push_str(&lut_fn("lut_input", "li", "tri_li", hdr::INPUT));
     s.push_str(&lut_fn("lut_look", "lk", "tri_lk", hdr::LOOK));
+    if more {
+        s.push_str(crate::tone::HUE_FN);
+        s.push_str(&crate::tone::wgsl());
+        s.push_str(&crate::hue_curves::wgsl());
+    }
+    let toned = |i: usize, v: &str| match more {
+        true => {
+            format!("    if (hflag({}u)) {{ {v} = tone({v}, {}u); }}\n", F_TONE[i], hdr::TONE + i * crate::tone::FLOATS)
+        }
+        false => String::new(),
+    };
     let side = |name: &str, at: usize, f: [u32; 4]| {
+        let next = usize::from(at == hdr::B);
+        let toned = toned(next, "v");
+        let curved = match more {
+            true => {
+                format!("    if (hflag({}u)) {{ v = hue_curves(v, u32(tb[{}u])); }}\n", F_HUE[next], hdr::HUE + next)
+            }
+            false => String::new(),
+        };
         format!(
             r#"
 fn {name}(rgb: vec3<f32>) -> vec3<f32> {{
     var v = rgb;
-    if (hflag({pre}u)) {{
+{toned}    if (hflag({pre}u)) {{
         let o = u32(tb[{a0}u]);
         v = vec3<f32>(t1(o, v.r), t1(o, v.g), t1(o, v.b));
     }}
@@ -716,7 +800,7 @@ fn {name}(rgb: vec3<f32>) -> vec3<f32> {{
     if (hflag({hs}u)) {{
         v = tri_tb(u32(tb[{a2}u]), 33u, v);
     }}
-{corrected}    if (hflag({look}u)) {{ v = lut_look(v, tb[{lm}u]); }}
+{curved}{corrected}    if (hflag({look}u)) {{ v = lut_look(v, tb[{lm}u]); }}
     if (hflag({clamp}u)) {{ v = clamp(v, vec3<f32>(0.0), vec3<f32>(1.0)); }}
 {shown}    return v;
 }}
@@ -770,6 +854,16 @@ fn colour_chain(rgb: vec3<f32>, mix_: f32) -> vec3<f32> {{
         );
     }
     let light = |name: &str, h: usize, so: u32, sat: u32| {
+        // (Colours outside Rec. 709 are below zero in its light: they stay so.)
+        let next = usize::from(h == hdr::NEXT);
+        let toned = match more {
+            true => format!(
+                "    if (hflag({}u)) {{\n        var e = sign(lin) * pow(abs(lin), vec3<f32>(1.0 / 2.4));\n    {}        lin = sign(e) * pow(abs(e), vec3<f32>(2.4));\n    }}\n",
+                F_TONE[2 + next],
+                toned(2 + next, "e"),
+            ),
+            false => String::new(),
+        };
         format!(
             r#"
 fn {name}(lin_in: vec3<f32>) -> vec3<f32> {{
@@ -787,7 +881,8 @@ fn {name}(lin_in: vec3<f32>) -> vec3<f32> {{
         }}
         lin = pow(max(g, vec3<f32>(0.0)), vec3<f32>(2.4));
     }}
-    return lin * vec3<f32>(tb[{g0}u], tb[{g1}u], tb[{g2}u]);
+    lin = lin * vec3<f32>(tb[{g0}u], tb[{g1}u], tb[{g2}u]);
+{toned}    return lin;
 }}
 "#,
             h0 = h,
@@ -856,7 +951,9 @@ pub fn hdr_primaries(p: &HdrPrimaries, lin: [f32; 3]) -> [f32; 3] {
         }
         lin = g.map(|v| v.max(0.0).powf(2.4));
     }
-    [lin[0] * p.gains[0], lin[1] * p.gains[1], lin[2] * p.gains[2]]
+    let lin = [lin[0] * p.gains[0], lin[1] * p.gains[1], lin[2] * p.gains[2]];
+    let signed = |v: f32, by: f32| v.signum() * v.abs().powf(by);
+    p.tone.map_or(lin, |t| t.apply(lin.map(|v| signed(v, 1.0 / 2.4))).map(|v| signed(v, 2.4)))
 }
 
 /// GPU buffers for chains and LUTs, cached by content (a few frames' worth: keyframed grades

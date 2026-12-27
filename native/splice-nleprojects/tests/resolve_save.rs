@@ -743,6 +743,25 @@ fn secondary_corrections_are_named_as_not_written() {
     assert_eq!(line(&report, colours), line(&plain, colours), "the primary's words are as they were");
 }
 
+/// Nor are tone, vibrance and the curves over hue: they are among the colour adjustments, in words.
+#[test]
+fn tone_is_named_as_not_written() {
+    let Some(fx) = fixture("tone", false) else { return };
+    let start = "Splice color adjustments";
+    let report = |name: &str, color: Json| {
+        let mut project = fx.project();
+        let clip = project["clips"].as_array_mut().unwrap().iter_mut().find(|c| c["type"] == "video").unwrap();
+        clip["color"] = color;
+        fx.save(&fx.payload(&project, name, false), Hooks::default()).unwrap()
+    };
+    let none = report("None", json!({"highlights": 0, "vibrance": 0.0}));
+    assert!(line(&none, start).is_none(), "{none}");
+    let keys = json!({"shadows": [{"time": 0.0, "value": 5.0}]});
+    let some = report("Some", json!({"highlights": -20, "toneKeyframes": keys, "grade": {"hueHue": [[0.1, 20]]}}));
+    let said = line(&some, start).expect("named");
+    assert!(["highlights", "keyframes of the tone", "grade"].iter().all(|w| said.to_string().contains(w)), "{some}");
+}
+
 /// Blur, sharpening and grain are named; a part Splice hides lies open in Resolve, which is a
 /// warning of its own.
 #[test]

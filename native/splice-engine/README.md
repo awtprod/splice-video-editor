@@ -224,6 +224,25 @@ monitor and the export (`splice-render` `colour`).
   master and R/G/B curves (Fritsch–Carlson; 4,096-entry tables per channel) → hue vs saturation
   (33³ lattice) → look LUT at its intensity → clamp to 0..1. `grade.bypass` keeps only the input
   LUT. Clips without colour work are not touched (no clamp).
+- **Tone and vibrance** (`color.highlights`, `shadows`, `whites`, `blacks`, `vibrance`, -100 to 100;
+  `splice-render` `tone`; the reference has none) stand on the exposed and white-balanced picture
+  before anything is cut, so what the file holds over white comes back: for a camera's log, PQ or HLG
+  in light, after exposure and white balance and before the roll-off, also in an HDR master; for the
+  others right after the input LUT, on the signal times the gains of the exposure and white balance,
+  which are divided out again because those come later, in a table that cuts. Blacks, shadows,
+  highlights and whites are four curves one after the other, the same for each channel. Each rises
+  everywhere at every setting (nothing brighter comes out darker) and has no corner in its slope (no
+  edge in a ramp); each looks at one pixel only (no halo), and goes on past 0 and 1. Vibrance scales a
+  colour about its luma by the square of what it lacks to being pure, and hues of skin by 30 % of
+  that. At 0 the stage is not there: the shader is the one it was.
+- **The curves over hue, brightness and saturation** (`color.grade.hueHue`, `hueBrightness`,
+  `brightnessSat`, `satSat`; `splice-render` `hue_curves`) stand right after hue vs saturation: after
+  everything that makes the picture, so the colour picked on the curve is the one seen, and before the
+  secondaries and the look. All four read the same pixel, so none moves what another selects. A hue is
+  turned at the same luma, brightness is a gain that comes in over the first 0.3 of saturation (greys
+  have no hue), and the two saturations multiply. Over a hue a curve goes straight from point to point
+  and round from the last to the first, as hue vs saturation does; the other two are smooth, as the
+  R/G/B curves are. In an HDR master they are refused as hue vs saturation is.
 - **Secondary corrections** (`color.secondaries`, `secondary`; the reference has none): up to 8, in
   the list's order, after hue vs saturation and before the look LUT, so a look stays the last
   word. `grade.bypass` skips them.
@@ -290,7 +309,7 @@ monitor and the export (`splice-render` `colour`).
   luminance, as the reference converts graphics), blended on the PQ or HLG signal; HLG sources
   pass into HLG untouched. An HDR source keeps its static primaries (linear light) and its LUT
   with the headroom kept; exposure, white balance, wheels and their keyframes on an HDR or log
-  source work without a clip. Still refused, with the reason: curves, hue vs saturation and an
+  source, and their tone and vibrance, work without a clip. Still refused, with the reason: curves, those over hue, brightness and saturation, and an
   input LUT on such a source, a grade of an SDR clip, adjustment clips ("Export this timeline as
   Rec. 709"). A log source rolls off to 1000 cd/m², also
   with its exposure turned up; the wheels, which come after, can pass it.

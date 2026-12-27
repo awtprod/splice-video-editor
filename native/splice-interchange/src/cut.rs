@@ -1295,6 +1295,9 @@ fn event_of(
     if !keyed.is_empty() {
         cut.report.note(format!("{label}: its grade keyframes ({}) are not carried.", keyed.join(", ")));
     }
+    if let Some(note) = splice_model::grade::not_carried(color) {
+        cut.report.note(format!("{label}: {note}"));
+    }
     if let Some(note) = splice_model::secondary::not_carried(color) {
         cut.report.note(format!("{label}: {note}"));
     }

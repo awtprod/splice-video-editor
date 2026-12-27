@@ -46,6 +46,22 @@ fn every_report_names_the_corrections_a_timeline_cannot_carry() {
     }
 }
 
+/// Nor has any a place for tone, vibrance and the curves over hue, brightness and saturation.
+#[test]
+fn every_report_names_the_tone_and_the_curves() {
+    for format in ["fcpxml", "xmeml", "edl", "otio"] {
+        let plain = report(json!({"exposure": 1}), format);
+        let color = json!({"exposure": 1, "shadows": 20, "vibrance": 0, "grade": {"satSat": [[0, 1.5]]},
+            "toneKeyframes": {"highlights": [{"time": 0, "value": 5}]}});
+        let with = report(color, format);
+        let new: Vec<&String> = with.iter().filter(|l| !plain.contains(l)).collect();
+        let note = "its highlights, shadows and saturation vs saturation curve (with keyframes) are not carried.";
+        assert!(new.len() == 1 && new[0].ends_with(note), "{format}: {new:?}");
+        let flat = json!({"exposure": 1, "shadows": 0, "grade": {"hueHue": [[0, 0]]}});
+        assert_eq!(report(flat, format), plain);
+    }
+}
+
 /// What Splice hides (a face, a number plate) lies open in the other program: that is said before
 /// anything else, once, with the clip's name.
 #[test]
