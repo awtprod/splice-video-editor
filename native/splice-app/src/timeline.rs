@@ -1084,6 +1084,13 @@ impl SpliceApp {
         });
     }
 
+    /// `delta` for the moving clips, held so that the earliest of them stops at the start of the
+    /// sequence: they all stop together and keep the spacing between them.
+    fn limit_move(&self, project: &Project, delta: Time) -> Time {
+        let earliest = self.moving_ids(project).iter().filter_map(|id| project.clip(id)).map(|c| c.start).min();
+        earliest.map_or(delta, |first| delta.max(-first))
+    }
+
     /// Clips that a move of the selection carries (the selection and, with linked selection,
     /// their link partners).
     pub fn moving_ids(&self, project: &Project) -> Vec<ClipId> {
@@ -1267,6 +1274,7 @@ impl SpliceApp {
                         project.frame_rate.snap(raw)
                     }
                 };
+                let delta = self.limit_move(project, delta);
                 let tops = self.timeline.row_tops(rows);
                 let row = tops
                     .iter()
@@ -1337,6 +1345,7 @@ impl SpliceApp {
         }
         match drag {
             Some(Drag::Move { delta, rows: dr, .. }) => {
+                let delta = self.limit_move(project, delta);
                 if delta == Time::ZERO && dr == 0 {
                     return;
                 }
