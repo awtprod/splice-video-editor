@@ -1972,7 +1972,7 @@ fn controls_dragged_while_playing_are_heard_at_once_without_a_click_or_a_gap() {
         wait(400);
         let after = engine.stats();
         drop(engine);
-        assert_eq!(after.last_build_us, 0, "{what}: no other mix was built");
+        assert_eq!((after.last_build_us, after.joins), (0, 0), "{what}: no other mix was built");
         assert_eq!(after.underruns, before.underruns, "{what}: no gap");
         let out = out.lock().unwrap().clone();
         let first = out.iter().position(|&x| x != 0.0).expect("sound");
@@ -2013,7 +2013,8 @@ fn a_live_change_that_is_another_mix_is_built_and_a_released_fader_does_not_jump
     wait(100);
     engine.set_live(gain(180.0));
     wait(300);
-    assert_eq!(engine.stats().last_build_us, 0);
+    let s = engine.stats();
+    assert_eq!((s.last_build_us, s.joins), (0, 0), "no other mix was built: {s:?}");
     engine.set_live(plan_of(serde_json::json!({"in": 3}), serde_json::json!({"gain": 180}), serde_json::json!({})));
     wait(500);
     assert_eq!(engine.plan_generations(), (2, 2));

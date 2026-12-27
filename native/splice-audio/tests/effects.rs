@@ -334,6 +334,14 @@ fn a_tail_rings_on_past_the_clip_and_does_not_leak_past_a_seek() {
     m.render(0, &mut out, at(1.2)).unwrap();
     m.render(at(1.6) as i64, &mut out, 4800).unwrap();
     assert!(out[0][..4800].iter().all(|x| *x == 0.0), "the tail leaks past a seek");
+    // (A track's effects are run in before the place: what they hold is that and no more.)
+    let track = plan(json!([clip(0.0, 3.0, json!({}))]), json!({"-1": {"fx": fx.clone()}}), Value::Null);
+    let mut played = mixer(track.clone(), x.clone());
+    played.render(at(1.0) as i64, &mut out, at(1.2)).unwrap();
+    played.render(at(2.5) as i64, &mut out, 4800).unwrap();
+    let mut fresh = vec![vec![0f32; 4800]; 2];
+    mixer(track, x.clone()).render(at(2.5) as i64, &mut fresh, 4800).unwrap();
+    same(&out[0][..4800], &fresh[0], "a track after a seek");
     // Cut in two, the clip rings as it did whole: each half's tail runs on under the other.
     let cut = plan(json!([clip(0.0, 0.48, fx.clone()), clip(0.48, 0.52, fx)]), json!({}), Value::Null);
     let halves = render(cut, x, 5.0);
@@ -477,6 +485,19 @@ fn a_change_of_settings_keeps_what_the_effects_know() {
     m.render(at(0.6) as i64, &mut out, at(0.1)).unwrap();
     let change = db(rms(&out[0][at(0.02)..at(0.07)])) - db(ringing);
     assert!((-9.0..-5.0).contains(&change), "half the reverb is 6 dB less of the same tail: {change:.1} dB");
+    // An echo still to come is not lost: turned down before it comes, it comes that much lower.
+    let echo =
+        |a: f64| plan(json!([clip(0.0, 0.2, json!({"echo": {"time": 300, "amount": a}}))]), json!({}), Value::Null);
+    let first = |then: f64| {
+        let mut m = mixer(echo(80.0), noise(0.3, 0.5));
+        let mut out = vec![vec![0f32; at(0.25)]; 2];
+        m.render(0, &mut out, at(0.25)).unwrap();
+        assert!(m.retune(echo(then), |_| (1.0, 1.0)));
+        m.render(at(0.25) as i64, &mut out, at(0.25)).unwrap();
+        rms(&out[0][at(0.1)..at(0.2)])
+    };
+    let change = db(first(40.0)) - db(first(80.0));
+    assert!(first(80.0) > 0.03 && (change + 6.02).abs() < 0.05, "half the echo is 6 dB less of it: {change:.2} dB");
 }
 
 #[test]
