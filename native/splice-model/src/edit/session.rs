@@ -42,6 +42,8 @@ pub struct Editor {
     joining: bool,
     /// What the last joined edit left.
     joined: Option<ValidProject>,
+    /// What could be redone when that step began: it can again if the step is taken back.
+    undone: Vec<ValidProject>,
 }
 
 fn asked(p: &Project, plays: &dyn Fn(&Media) -> bool) -> bool {
@@ -182,6 +184,7 @@ impl Editor {
             edit_block: None,
             joining: false,
             joined: None,
+            undone: Vec::new(),
         }
     }
     /// The current project.
@@ -243,6 +246,7 @@ impl Editor {
         let began = self.history.last().is_some_and(|p| ValidProject::ptr_eq(p, before));
         if began {
             self.history.pop();
+            self.future = std::mem::take(&mut self.undone);
         }
         self.joined = (!began).then(|| before.clone());
         self.project = before.clone();
@@ -257,7 +261,10 @@ impl Editor {
         if self.history.len() > HISTORY_LIMIT {
             self.history.remove(0);
         }
-        self.future.clear();
+        self.undone = std::mem::take(&mut self.future);
+        if !self.joining {
+            self.undone.clear();
+        }
     }
     fn clamp_time(&mut self) {
         self.time = self.time.clamp_to(Time::ZERO, self.project.timeline_end());
@@ -308,7 +315,9 @@ impl Editor {
     /// Changes something that is no edit in every state, undone and redone ones too.
     fn revise(&mut self, f: &mut dyn FnMut(&Project) -> Option<Project>) -> bool {
         let (joined, mut any) = (self.at_joined(), false);
-        for state in std::iter::once(&mut self.project).chain(&mut self.history).chain(&mut self.future) {
+        for state in
+            std::iter::once(&mut self.project).chain(&mut self.history).chain(&mut self.future).chain(&mut self.undone)
+        {
             if let Some(next) = f(state) {
                 *state = ValidProject::checked_edit(next);
                 any = true;

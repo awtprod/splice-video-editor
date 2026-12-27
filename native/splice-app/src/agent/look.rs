@@ -165,7 +165,13 @@ pub fn tools() -> Vec<Tool> {
                 &["what"],
             ),
             run: undo,
-            says: |_, a| if a["what"] == "redo" { "Redo".into() } else { "Undo".into() },
+            says: |_, a| {
+                let what = if a["what"] == "redo" { "Redo" } else { "Undo" };
+                match a["steps"].as_u64() {
+                    Some(n) if n > 1 => format!("{what} the last {n} steps, your own among them"),
+                    _ => format!("{what} the last step"),
+                }
+            },
         },
     ]
 }
@@ -446,7 +452,8 @@ fn look(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     }
     let p = app.doc.project().clone();
     let given: Vec<f64> = a["times"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
-    let mut times: Vec<Time> = given.iter().filter_map(|t| Time::from_secs_f64(*t)).collect();
+    let time = |t: &f64| Time::from_secs_f64(*t).ok_or_else(|| format!("{t} s is no time on the timeline."));
+    let mut times: Vec<Time> = given.iter().map(time).collect::<Result<_, _>>()?;
     let mut on = p.clone();
     if !a["media"].is_null() {
         let id = media_of(&p, &a["media"])?.pop().ok_or("Name a media item.")?;

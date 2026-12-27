@@ -21,7 +21,7 @@ It is optional. Splice comes with no model and no account: you choose who runs t
 
 ## Working with it
 
-- **You see each change before it is made.** Press **Apply**, **Apply all** for the rest of the request, or **Skip**. Untick **Ask before changes** to have them made at once.
+- **You see each change before it is made.** Press **Apply**, **Apply all** for the rest of the request, or **Skip**. Untick **Ask before changes** to have them made at once. Moving the playhead, playing and selecting clips are no changes and are not asked about.
 - **One request is one step for Undo**, however many edits it took: Ctrl+Z, or **Undo these changes** under the answer.
 - **Stop** ends a request; what was already done stays, as that one step.
 - It knows where the playhead is and what is selected, so "this clip" and "here" work.

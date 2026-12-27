@@ -260,7 +260,12 @@ pub struct Reader {
     calls: Vec<Map<String, Value>>,
     stopped: Option<String>,
     ended: bool,
+    /// Bytes so far.
+    size: usize,
 }
+
+/// More than any answer: a service that never stops is left.
+const LONGEST: usize = 32 << 20;
 
 impl Reader {
     pub fn new(form: Form) -> Reader {
@@ -273,11 +278,16 @@ impl Reader {
             calls: Vec::new(),
             stopped: None,
             ended: false,
+            size: 0,
         }
     }
 
     /// Takes in what arrived; `text` hears the answer's words as they come.
     pub fn take(&mut self, bytes: &[u8], text: &mut dyn FnMut(&str)) -> Result<(), Trouble> {
+        self.size += bytes.len();
+        if self.size > LONGEST {
+            return Err(Trouble { text: "The answer does not end.".into(), busy: false });
+        }
         for b in bytes {
             if *b != b'\n' {
                 self.line.push(*b);
@@ -342,7 +352,8 @@ impl Reader {
                     self.reply.text.push_str("\n\n");
                     text("\n\n");
                 }
-                self.blocks.push((v["content_block"].clone(), String::new()));
+                let block = Some(&v["content_block"]).filter(|b| b.is_object()).cloned();
+                self.blocks.push((block.unwrap_or_else(|| json!({})), String::new()));
             }
             "content_block_delta" => {
                 let at = v["index"].as_u64().map_or(usize::MAX, |i| i as usize);
@@ -459,12 +470,12 @@ impl Reader {
                     c.remove("index");
                     c.entry("type").or_insert_with(|| "function".into());
                     let id = c.entry("id").or_insert_with(|| format!("call-{i}").into()).as_str().unwrap_or("").into();
-                    let f = &c["function"];
+                    let f = c.entry("function").or_insert_with(|| json!({ "name": "", "arguments": "" }));
                     let arguments = f["arguments"].as_str().unwrap_or_default().to_string();
                     let name = f["name"].as_str().unwrap_or_default().to_string();
                     let input = parse(&arguments);
                     if input.is_err() || arguments.trim().is_empty() {
-                        c["function"]["arguments"] = "{}".into();
+                        f["arguments"] = "{}".into();
                     }
                     reply.calls.push(Call { id, name, input });
                     calls.push(Value::Object(c));
@@ -506,6 +517,7 @@ fn join_call(have: &mut Map<String, Value>, part: &Map<String, Value>) {
                     }
                 }
             }
+            ("function", None) => {}
             _ if v == "" => {}
             _ => {
                 have.insert(k.clone(), v.clone());
@@ -646,6 +658,37 @@ data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"outpu
 data: {"type":"message_stop"}
 
 "#;
+
+    #[test]
+    fn a_service_that_sends_nonsense_is_no_trouble_but_its_own() {
+        let done = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n";
+        for call in [
+            r#"{"index":0,"id":"x"}"#,
+            r#"{"index":0,"id":"x","function":"split"}"#,
+            r#"{"index":0,"function":{"name":5,"arguments":7}}"#,
+            r#"{"index":0,"id":7,"type":[],"function":null}"#,
+        ] {
+            let part = format!("data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{call}]}}}}]}}\n\n");
+            let (reply, _) = read(Form::Completions, &format!("{part}{part}{done}"), 64);
+            assert!(!reply.expect("an answer").calls.is_empty(), "{call}");
+        }
+        let odd = r#"data: {"type":"content_block_start","index":0,"content_block":5}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}
+
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}
+
+data: {"type":"message_stop"}
+
+data: 7
+
+"#;
+        assert_eq!(read(Form::Messages, odd, 64).0.expect("an answer").text, "Hi");
+        // One that never stops is left.
+        let mut r = Reader::new(Form::Completions);
+        let much = vec![b'a'; 1 << 20];
+        assert!((0..100).any(|_| r.take(&much, &mut |_| {}).is_err()));
+    }
 
     #[test]
     fn claude_streams_words_thinking_and_calls_whatever_the_packets() {
