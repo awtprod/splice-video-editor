@@ -82,3 +82,28 @@ fn a_sequence_name_over_the_limit_is_kept_by_an_untouched_save() {
     let saved = save_project(&renamed, &Roots::default()).expect("saves");
     assert_eq!(open(&saved)["name"], json!("R".repeat(120)));
 }
+
+/// A link in Premiere that holds no clips (their references removed) opens as no link, and a save
+/// leaves it in the project instead of failing.
+#[test]
+fn a_link_without_members_is_left_alone() {
+    let xml = unzipped(&fixture("13_track_mute.prproj"));
+    // The members' references go, the (now empty) list and the link stay.
+    let members =
+        "\n\t\t\t\t<TrackItem Index=\"0\" ObjectRef=\"94\"/>\n\t\t\t\t<TrackItem Index=\"1\" ObjectRef=\"95\"/>";
+    assert_eq!(xml.matches(members).count(), 1, "the one link of the project");
+    let emptied = xml.replace(members, "");
+    let made = zipped(&emptied);
+    assert_eq!(emptied.matches("<TrackItemGroup").count(), xml.matches("<TrackItemGroup").count());
+    let opened = open_project(&made, 1, &OpenOptions::default()).expect("opens");
+    let saved = save_project(&opened, &Roots::default()).expect("an empty link does not stop the save");
+    assert_eq!(
+        unzipped(&saved).matches("<TrackItemGroup").count(),
+        emptied.matches("<TrackItemGroup").count(),
+        "the link is still in the project"
+    );
+    // The same save with a clip taken off still works.
+    let mut fewer = opened.clone();
+    fewer["clips"].as_array_mut().unwrap().pop();
+    assert!(save_project(&fewer, &Roots::default()).is_ok());
+}

@@ -1474,7 +1474,8 @@ fn write_clips(
                 .iter()
                 .map(|r| r.get("ObjectRef").and_then(|id| by_object.get(id).copied()))
                 .collect();
-            if keys.iter().any(Option::is_none) {
+            // A link of clips Splice does not hold, or of none at all, is not Splice's to change.
+            if keys.is_empty() || keys.iter().any(Option::is_none) {
                 continue;
             }
             let present: Vec<Option<&&Map<String, Json>>> =
