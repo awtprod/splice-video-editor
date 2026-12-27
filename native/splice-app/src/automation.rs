@@ -218,6 +218,10 @@ impl SpliceApp {
             d.point.value = d.value;
         }
         d.moved |= was != (d.point.time, d.point.value);
+        if d.moved || d.from.is_none() {
+            let points = with_point(d.curve.points(project, d.track), d.from, &d.point);
+            self.hear(&Command::SetAutomation(d.track, d.curve, points));
+        }
         self.timeline.drag = Some(Drag::Automation(d));
     }
 

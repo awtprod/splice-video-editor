@@ -389,6 +389,8 @@ pub fn set_clip_look(p: &ValidProject, id: &str, look: &ClipLook, ctx: Ctx) -> O
 pub struct ClipSound {
     /// Volume in percent, 0 to 200.
     pub volume: Option<f64>,
+    /// Pan, -100 (left) to 100 (right).
+    pub pan: Option<f64>,
     /// Fade in, from 0 to the clip's length.
     pub fade_in: Option<Time>,
     /// Fade out, from 0 to the clip's length.
@@ -418,6 +420,9 @@ pub fn set_clip_sound(p: &ValidProject, id: &str, sound: &ClipSound, ctx: Ctx) -
     if sound.volume.is_some_and(|v| !(0.0..=200.0).contains(&v)) {
         return fail(Code::InvalidArgument, "Clip volume is 0 to 200 %.");
     }
+    if sound.pan.is_some_and(|v| !(-100.0..=100.0).contains(&v)) {
+        return fail(Code::InvalidArgument, "Clip pan is -100 to 100.");
+    }
     for (name, fade) in [("in", sound.fade_in), ("out", sound.fade_out)] {
         if fade.is_some_and(|t| t < Time::ZERO || t > clip.duration) {
             return fail(Code::InvalidArgument, format!("A fade {name} is at most as long as its clip."));
@@ -435,6 +440,9 @@ pub fn set_clip_sound(p: &ValidProject, id: &str, sound: &ClipSound, ctx: Ctx) -
         let mut c = next.clips.make_mut(i);
         if let Some(v) = sound.volume {
             c.volume = Some(v);
+        }
+        if let Some(v) = sound.pan {
+            c.pan = (v != 0.0).then_some(v);
         }
         if sound.fade_in.is_some() || sound.fade_out.is_some() {
             super::fades::set_fades(&mut c, sound.fade_in, sound.fade_out)?;

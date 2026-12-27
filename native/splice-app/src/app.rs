@@ -321,6 +321,8 @@ pub struct SpliceApp {
     /// A track fader or pan being dragged: the project with it applied, which the sound plays
     /// until the drag ends and the change is made (one undo step).
     pub mix_preview: Option<(u16, splice_model::edit::project_ops::MixPatch)>,
+    /// The sound of a control being dragged ([`Self::hear`]).
+    pub(crate) hearing: Option<crate::hear::Hearing>,
     /// The playhead time the sound last heard while paused (a change scrubs).
     scrubbed: Option<Time>,
     /// Sound output devices (listed when the preferences are first opened).
@@ -526,6 +528,7 @@ impl SpliceApp {
             window_centre: None,
             strips,
             mix_preview: None,
+            hearing: None,
             scrubbed: None,
             audio_devices: None,
             export: None,
@@ -1175,6 +1178,7 @@ impl SpliceApp {
 
     /// Advances the program playhead during playback.
     pub fn tick_transport(&mut self) {
+        let sound = self.heard_project();
         let Some((at, from)) = self.transport.anchor else { return };
         let p = self.doc.project().clone();
         // The sound device's clock leads when the audio monitor has one; else the wall clock.
@@ -1199,7 +1203,6 @@ impl SpliceApp {
             self.timeline.reveal(t);
         }
         let base = self.doc.base_dir().map(Path::to_path_buf);
-        let sound = p.clone();
         let req = RenderRequest { project: &sound, time: t, playing: Some(self.transport.rate), base: base.as_deref() };
         self.program.audio.play(&req);
         self.scrubbed = Some(t);
@@ -1614,7 +1617,9 @@ impl SpliceApp {
             full.clear();
         }
         let typing = ctx.egui_wants_keyboard_input();
-        let left = self.typing.keyboard && !typing;
+        // (And a control let go with it: that takes back the drag, not the selection as well.)
+        let left =
+            (self.typing.keyboard && !typing) || (self.timeline.drag.is_none() && ctx.drag_stopped_id().is_some());
         if !full.is_empty() {
             // What they are meant for is the picture they were pressed over.
             self.focus = Focus::Program;
