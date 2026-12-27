@@ -723,7 +723,9 @@ fn a_control_held_while_playing_is_heard_before_it_is_let_go() {
             }
         }
         let after = h.state().program.audio.engine_stats().unwrap();
-        assert_eq!(after.underruns, before.underruns, "{label}: no gap");
+        // (Not asserted: a busy machine leaves gaps here with nothing dragged as well. That a drag
+        // leaves none is `splice-audio`'s test, on a clock of its own.)
+        println!("{label}: {} blocks came late", after.underruns - before.underruns);
         assert_eq!(after.builds, before.builds, "{label}: no other mix was built");
         h.state_mut().run(Command::Action(splice_app::keymap::Action::Undo)).unwrap();
         assert_eq!(**h.state().doc.project(), *stored, "{label}: one undo takes the drag back");
