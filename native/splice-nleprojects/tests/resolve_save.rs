@@ -1088,16 +1088,14 @@ fn other_sound_track(c: &Connection, sound: &str) -> String {
 fn row_of(conn: &Connection, id: &str) -> Row {
     let mut st = conn.prepare("SELECT * FROM Sm2TiItem WHERE Sm2TiItem_id = ?").unwrap();
     let names: Vec<String> = st.column_names().map(str::to_string).collect();
-    let row = st
-        .query_row([id], |r| {
-            let mut row = Row::new();
-            for (i, n) in names.iter().enumerate() {
-                row.insert(n.clone(), r.get::<_, rusqlite::types::Value>(i)?);
-            }
-            Ok(row)
-        })
-        .unwrap();
-    row
+    st.query_row([id], |r| {
+        let mut row = Row::new();
+        for (i, n) in names.iter().enumerate() {
+            row.insert(n.clone(), r.get::<_, rusqlite::types::Value>(i)?);
+        }
+        Ok(row)
+    })
+    .unwrap()
 }
 
 /// Deleting one half of a link leaves no link to nothing, whichever half goes.
