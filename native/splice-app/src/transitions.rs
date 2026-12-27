@@ -988,7 +988,7 @@ fn paint(p: &egui::Painter, b: Rect, s: &Shown, selected: bool, hovered: bool) {
         inner.text(
             i.left_top() + vec2(3.0, 0.0),
             egui::Align2::LEFT_TOP,
-            s.look.name(),
+            s.name(),
             FontId::proportional(10.0),
             theme::TEXT,
         );
@@ -998,6 +998,32 @@ fn paint(p: &egui::Painter, b: Rect, s: &Shown, selected: bool, hovered: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The box on the timeline says what the inspector says.
+    #[test]
+    fn a_box_on_the_timeline_says_which_way_it_goes() {
+        let s = Shown {
+            clip: "c".into(),
+            look: Look::Wipe,
+            style: TransitionStyle {
+                motion: Some("push".into()),
+                direction: Some("left".into()),
+                ..Default::default()
+            },
+            before: Time::ZERO,
+            length: Time::from_secs(1),
+            follows: None,
+        };
+        let ctx = egui::Context::default();
+        let b = Rect::from_min_size(pos2(10.0, 10.0), vec2(150.0, 20.0));
+        let mut out = ctx.run_ui(Default::default(), |ui| paint(ui.painter(), b, &s, false, false));
+        out.textures_delta.clear();
+        let texts = out.shapes.iter().filter_map(|s| match &s.shape {
+            Shape::Text(t) => Some(t.galley.text().to_string()),
+            _ => None,
+        });
+        assert_eq!(texts.collect::<Vec<_>>(), ["Push to the left"]);
+    }
 
     fn drag(edge: Option<Edge>, from: (i64, i64), most: (i64, i64), centred: bool) -> TransitionDrag {
         TransitionDrag {
