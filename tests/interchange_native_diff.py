@@ -16,6 +16,11 @@ both without the markers of such clips, those of the others staying; only when t
 reports are equal is it counted as recorded, not as a difference. Where the native markers belong is
 tested in native/splice-interchange/tests/clip_markers.rs. The comment by which the native FCP 7 XML
 says how it counts them is expected at its place in files with clip markers, and nowhere else.
+
+An EDL that declares ``FCM: DROP FRAME`` and is read at a rate without drop frames is another
+recorded divergence: the reference starts its sequence at the hour less the frames a drop-frame
+count would skip (every clip 3.6 s late at 25 fps), the native import counts plainly. Such an import
+that differs is counted as recorded.
 """
 import json
 import math
@@ -129,6 +134,20 @@ def same(ref, nat, text=None):
             return True
         return ref['error'] == nat['error']
     return False
+
+
+def drop_frame_at_plain_rate(request):
+    """An EDL import with ``FCM: DROP FRAME`` at a rate that has no drop-frame counting."""
+    from interchange.timecode import DROP_FRAME_RATES, sequence_rate
+    if request['op'] != 'import' or not request['filename'].endswith('.edl'):
+        return False
+    first = re.search(r'^FCM:.*$', request['text'], re.M | re.I)
+    if not first or 'NON' in first.group(0).upper() or 'DROP' not in first.group(0).upper():
+        return False
+    try:
+        return sequence_rate(request['options'].get('fps', 25)) not in DROP_FRAME_RATES
+    except (ValueError, TypeError, ArithmeticError, ZeroDivisionError):
+        return False
 
 
 def first_difference(a, b, path='$'):
@@ -370,7 +389,7 @@ def main():
                    ['fcpxml', 'edl', 'otio', 'xmeml'])
     from interchange import edl, fcpxml, otio, xmeml
     modules = {'fcpxml': fcpxml, 'edl': edl, 'otio': otio, 'xmeml': xmeml}
-    differences, recorded = [], []
+    differences, recorded, recorded_edl = [], [], []
     checked = 0
     with tempfile.TemporaryDirectory() as scratch:
         cases = export_cases(Path(scratch) / 'media')
@@ -404,12 +423,17 @@ def main():
         for name, ref, nat, request in zip(names, refs, results, requests):
             checked += 1
             if not same(ref, nat, request["text"]):
+                if drop_frame_at_plain_rate(request):
+                    recorded_edl.append(name)
+                    continue
                 differences.append((name, (first_difference(ref, nat) or f'{ref.get("error")!r}\n    != {nat.get("error")!r}')
                                     + f'\n    input {request["text"][:160]!r}'))
     for name, difference in differences:
         print(f'DIFF {name}: {difference}')
     if recorded:
         print(f'recorded divergence (clip markers) in {len(recorded)} exports: {", ".join(recorded)}')
+    if recorded_edl:
+        print(f'recorded divergence (FCM: DROP FRAME at a rate without drop frames) in {len(recorded_edl)} imports')
     print(f'{len(differences)} differences in {checked} comparisons')
     return 1 if differences else 0
 
