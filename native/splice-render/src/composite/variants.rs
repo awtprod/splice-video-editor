@@ -106,12 +106,26 @@ pub(super) fn colours() -> Vec<(&'static str, Option<LayerColour>)> {
         Some(LayerColour { chain: chain.clone(), mix: 0.0, secondaries: Option::clone(secondaries) })
     };
     let plain = Arc::default();
+    let tone = Some(crate::Tone { shadows: 0.5, highlights: -0.3, vibrance: 0.7, ..crate::Tone::NEUTRAL });
+    let flat = |v: f32| vec![v; crate::colour::TABLE];
+    let curves = crate::HueCurves {
+        turn: flat(30.0),
+        brightness: flat(0.8),
+        by_brightness: flat(1.5),
+        by_saturation: flat(0.9),
+    };
+    let full = Arc::new(crate::ColourChain {
+        hdr: Some(crate::HdrPrimaries { tone, ..crate::HdrPrimaries::NEUTRAL }),
+        grade: crate::GradeTables { tone, hue_curves: Some(curves), ..Default::default() },
+        ..(*moving).clone()
+    });
     vec![
         ("plain", None),
         ("graded", of(&grade, &None)),
         ("corrected", of(&plain, &secondaries)),
         ("graded, corrected", of(&grade, &secondaries)),
         ("moving, corrected", of(&moving, &secondaries).map(|c| LayerColour { mix: 0.5, ..c })),
+        ("full, corrected", of(&full, &secondaries).map(|c| LayerColour { mix: 0.5, ..c })),
     ]
 }
 
@@ -194,7 +208,9 @@ fn variants(gpu: &Gpu) -> Vec<(String, Variant)> {
                 for (how, stage, grain) in stages {
                     l.finish = Some(Finish { grain, ..Default::default() });
                     // (Masks go before the colour, whatever the source's curve.)
-                    for masks in 0..=usize::from(transfer == Transfer::Bt709 && !what.starts_with("moving")) {
+                    for masks in 0..=usize::from(
+                        transfer == Transfer::Bt709 && !what.starts_with("moving") && !what.starts_with("full"),
+                    ) {
                         l.fx = Some(LayerFx { masks: vec![window(); masks], ..Default::default() });
                         let key = ShaderKey::of(&l, stage, &s).unwrap();
                         let name = format!("layer {what} {how} {masks} {transfer:?}, {of}");
@@ -203,10 +219,12 @@ fn variants(gpu: &Gpu) -> Vec<(String, Variant)> {
                 }
             }
         }
-        for n in 0..18 {
-            let (windowed, graded, next, kind) = (n % 2 == 0, n / 2 % 3 > 0, n / 2 % 3 == 2, n / 6);
+        for n in 0..24 {
+            let (windowed, graded, kind) = (n % 2 == 0, n / 2 % 4 > 0, n / 8);
+            let (next, more) = (n / 2 % 4 > 1, n / 2 % 4 == 3);
             let (space, display) = (s.blend_space, s.linearize == Linearize::Display);
-            let key = AdjustKey { space, display, windowed, secondaries: kind > 0, graded, next, mattes: kind == 2 };
+            let key =
+                AdjustKey { space, display, windowed, secondaries: kind > 0, graded, next, more, mattes: kind == 2 };
             all.push((format!("adjust {windowed} {graded} {next} {kind}, {of}"), Variant::Adjust(key)));
         }
     }

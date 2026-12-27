@@ -14,6 +14,7 @@ use std::sync::Arc;
 use splice_model::edit::Ids;
 use splice_model::edit::curves::{Point, curve_value};
 use splice_model::edit::ops::{Ctx, Outcome};
+use splice_model::grade::{TONE_MAX, TONE_MIN};
 use splice_model::schema::{Clip, ClipColor, Keyframe, Lut, LutCurve, Transform};
 use splice_model::{Time, ValidProject, secondary};
 
@@ -281,7 +282,7 @@ const fn prop(
 
 /// The keyframeable properties of the inspector and the colour page (the grade's are
 /// `splice_engine::colour::ANIMATED`).
-pub const PROPS: [Prop; 12] = [
+pub const PROPS: [Prop; 17] = [
     prop("opacity", "Opacity", 0.0, 100.0, 100.0, " %", Group::Picture),
     prop("scale", "Scale", 10.0, 400.0, 100.0, " %", Group::Picture),
     prop("x", "Horizontal", -100.0, 100.0, 0.0, " %", Group::Picture),
@@ -294,6 +295,11 @@ pub const PROPS: [Prop; 12] = [
     prop("brightness", "Brightness", 0.0, 200.0, 100.0, " %", Group::Grade),
     prop("contrast", "Contrast", 0.0, 200.0, 100.0, " %", Group::Grade),
     prop("saturation", "Saturation", 0.0, 200.0, 100.0, " %", Group::Grade),
+    prop("vibrance", "Vibrance", TONE_MIN, TONE_MAX, 0.0, "", Group::Grade),
+    prop("highlights", "Highlights", TONE_MIN, TONE_MAX, 0.0, "", Group::Grade),
+    prop("shadows", "Shadows", TONE_MIN, TONE_MAX, 0.0, "", Group::Grade),
+    prop("whites", "Whites", TONE_MIN, TONE_MAX, 0.0, "", Group::Grade),
+    prop("blacks", "Blacks", TONE_MIN, TONE_MAX, 0.0, "", Group::Grade),
 ];
 
 /// The property called `name` (the inspector's, the grade's, an effect's or a secondary
@@ -503,6 +509,7 @@ pub fn static_value(c: &Clip, p: &Prop) -> f64 {
         "brightness" => g.and_then(|g| g.brightness),
         "contrast" => g.and_then(|g| g.contrast),
         "saturation" => g.and_then(|g| g.saturation),
+        name if splice_model::grade::is_key(name) => g.and_then(|g| g.tone(name)),
         name if p.group == Group::Effect => effect_value(c, name),
         name if p.group == Group::Secondary => {
             secondary::parse_key(name).and_then(|(id, field)| secondary::find(c, id)?.value(field))
@@ -559,7 +566,12 @@ pub fn set_static(c: &mut Clip, p: &Prop, v: f64) {
                 "tint" => g.tint = stored,
                 "brightness" => g.brightness = stored,
                 "contrast" => g.contrast = stored,
-                _ => g.saturation = stored,
+                "saturation" => g.saturation = stored,
+                name => {
+                    if let Some(v) = g.tone_mut(name) {
+                        *v = stored;
+                    }
+                }
             }
             c.color = tidy(Some(g));
         }

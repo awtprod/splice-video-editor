@@ -61,6 +61,9 @@ pub struct Prefs {
     /// Which model the assistant talks to, and what it may do.
     #[serde(deserialize_with = "crate::agent::service::read")]
     pub assistant: crate::agent::service::Settings,
+    /// Looks saved for grades.
+    #[serde(deserialize_with = "crate::grade_looks::read")]
+    pub grade_looks: Vec<crate::grade_looks::GradeLook>,
 }
 
 impl Default for Prefs {
@@ -90,6 +93,7 @@ impl Default for Prefs {
             proxies_on_import: Default::default(),
             title_looks: Vec::new(),
             assistant: Default::default(),
+            grade_looks: Vec::new(),
         }
     }
 }

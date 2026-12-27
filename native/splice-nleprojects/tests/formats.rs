@@ -335,7 +335,7 @@ fn every_edit_is_written_or_refused_never_dropped() {
     let mut wheels = base.clone();
     for c in wheels["clips"].as_array_mut().unwrap() {
         if c["type"] == "video" {
-            c["color"]["highlights"] = json!(20);
+            c["color"]["clarity"] = json!(20);
         }
     }
     let audio_only = wheels["clips"].as_array().unwrap().iter().all(|c| c["type"] != "video");

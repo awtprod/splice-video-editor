@@ -391,6 +391,15 @@ pub fn validate_grade(grade: Option<&Value>) -> Msg {
     Ok(())
 }
 
+/// The distinct times of the grade keyframes the reference has (of a list it would take).
+pub(crate) fn grade_key_times(keyframes: Option<&Value>) -> Vec<f64> {
+    let lists = ANIMATED.iter().filter_map(|a| array(keyframes.and_then(|k| get(k, a.0))));
+    let mut times: Vec<f64> = lists.flatten().filter_map(|p| finite(get(p, "time"))).collect();
+    times.sort_by(f64::total_cmp);
+    times.dedup();
+    times
+}
+
 /// `keyTimes`: at most 16 keyframes per grade control and 16 distinct grade keyframe times.
 pub fn validate_grade_key_times(keyframes: Option<&Value>) -> Msg {
     let mut times: Vec<f64> = Vec::new();

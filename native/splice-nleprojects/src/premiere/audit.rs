@@ -201,6 +201,8 @@ fn on_screen(key: &str) -> Option<&'static str> {
         "brightness" => "Brightness",
         "contrast" => "Contrast",
         "saturation" => "Saturation",
+        "toneKeyframes" => "Keyframes of the tone",
+        name if splice_model::grade::is_key(name) => splice_model::grade::TONE.iter().find(|t| t.0 == name)?.1,
         "x" => "Horizontal",
         "y" => "Vertical",
         "scale" => "Scale",

@@ -797,6 +797,9 @@ fn make_event(
     if !keyed.is_empty() {
         report.note(format!("{label}: its grade keyframes ({}) are not carried.", keyed.join(", ")));
     }
+    if let Some(note) = clip.get("color").and_then(splice_model::grade::not_carried) {
+        report.note(format!("{label}: {note}"));
+    }
     if let Some(note) = clip.get("color").and_then(splice_model::secondary::not_carried) {
         report.note(format!("{label}: {note}"));
     }

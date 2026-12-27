@@ -29,6 +29,14 @@ fn the_report_names_the_corrections_an_aaf_cannot_carry() {
     assert_eq!(plain.len() + 1, with.len());
 }
 
+#[test]
+fn the_report_names_the_tone_an_aaf_cannot_carry() {
+    let plain = report(json!({"exposure": 1}));
+    let with = report(json!({"exposure": 1, "whites": 10, "vibrance": -5}));
+    let new: Vec<&String> = with.iter().filter(|l| !plain.contains(l)).collect();
+    assert!(new.len() == 1 && new[0].contains("its whites and vibrance are not carried."), "{with:#?}");
+}
+
 /// Named too: blur, sharpening and grain. A hidden part is no alarm here: an AAF has no picture.
 #[test]
 fn the_report_names_a_clips_blur_and_does_not_warn_of_a_picture_it_does_not_hold() {
