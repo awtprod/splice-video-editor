@@ -58,6 +58,9 @@ pub struct Prefs {
     /// Looks saved for titles.
     #[serde(deserialize_with = "crate::title_looks::read")]
     pub title_looks: Vec<crate::title_looks::Look>,
+    /// Looks saved for grades.
+    #[serde(deserialize_with = "crate::grade_looks::read")]
+    pub grade_looks: Vec<crate::grade_looks::GradeLook>,
 }
 
 impl Default for Prefs {
@@ -86,6 +89,7 @@ impl Default for Prefs {
             proxy_halvings: 1,
             proxies_on_import: Default::default(),
             title_looks: Vec::new(),
+            grade_looks: Vec::new(),
         }
     }
 }

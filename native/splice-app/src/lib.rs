@@ -34,6 +34,7 @@ pub mod finish_ui;
 pub mod flows;
 pub mod full_screen;
 pub mod grade;
+pub mod grade_looks;
 pub mod guard;
 pub mod held;
 pub mod icons;

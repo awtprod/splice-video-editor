@@ -206,6 +206,8 @@ pub struct ColourPage {
     before_cache: Option<(ValidProject, ClipId, ValidProject)>,
     /// Auto balance and shot match.
     pub balance: crate::balance_ui::Balance,
+    /// The name of a look being typed.
+    pub naming: Option<crate::grade_looks::Naming>,
     pub curve: CurveKind,
     /// The curve point being dragged.
     point: Option<usize>,
@@ -367,6 +369,7 @@ impl SpliceApp {
                 self.colour.split = split.then_some(0.5);
             }
         });
+        self.grade_looks_ui(ui, &clip);
         // (On a line of its own: a slider does not wrap, it would widen the panel past its edge.)
         if let Some(s) = self.colour.split.as_mut() {
             ui.add(egui::Slider::new(s, 0.0..=1.0).show_value(false));

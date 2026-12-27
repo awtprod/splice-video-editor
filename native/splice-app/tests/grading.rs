@@ -387,3 +387,170 @@ fn a_shot_is_matched_to_one_chosen_on_the_timeline() {
     let no = h.state_mut().run(Command::MatchColour { clip: clips[0].clone(), to: clips[0].clone() }).unwrap_err();
     assert!(no.contains("another clip"), "{no}");
 }
+
+fn color(v: serde_json::Value) -> Option<Box<splice_model::schema::ClipColor>> {
+    Some(Box::new(serde_json::from_value(v).unwrap()))
+}
+
+fn looks(h: &App<'_>) -> Vec<String> {
+    h.state().prefs.grade_looks.iter().map(|l| l.name.clone()).collect()
+}
+
+fn invert() -> serde_json::Value {
+    let data: Vec<f64> = (0..8).flat_map(|i| [1 - (i & 1), 1 - (i >> 1 & 1), 1 - (i >> 2)].map(f64::from)).collect();
+    serde_json::json!({"size": 2, "data": data, "title": "Invert"})
+}
+
+#[test]
+fn a_grade_is_saved_renamed_put_on_another_clip_and_removed() {
+    let _serial = serial();
+    let dir = common::scratch("grading-looks");
+    let files = [tiles(&dir, "a.mkv", &TILES), tiles(&dir, "b.mkv", &TILES)];
+    let Some((mut h, clips)) = opened(&dir, &files) else { return };
+    let [a, b] = [&clips[0], &clips[1]];
+    let refused = |h: &mut App<'_>, c: Command| h.state_mut().run(c).unwrap_err();
+    let save = |clip: &ClipId, name: &str| Command::SaveLook { clip: clip.clone(), name: name.into() };
+    let no = refused(&mut h, save(a, "Nothing"));
+    assert!(no.contains("no grade to save"), "{no}");
+    let graded = serde_json::json!({"vibrance": 40, "lut": invert(), "lutIntensity": 80,
+        "grade": {"satSat": [[0, 1.5]], "bypass": true},
+        "secondaries": [{"id": 2, "name": "Face", "window": {"shape": "ellipse"}, "correction": {"mosaic": 6}}]});
+    // Its window follows a face of this file: another clip's look is without that.
+    let mut graded = color(graded).unwrap();
+    let window = graded.secondaries.as_mut().unwrap()[0].window.as_mut().unwrap();
+    let still = |time| splice_model::track::Sample { time, at: [0.5, 0.5], scale: 1.0, rotation: 0.0 };
+    let path = splice_model::track::Samples::new(&[still(0), still(41_667)]).unwrap();
+    window.track = Some(splice_model::track::Track {
+        file: "9-a-b".into(),
+        scale: None,
+        rotation: None,
+        runs: vec![splice_model::track::Run { anchor: [0.5, 0.5], path }],
+        moved: None,
+        extra: Default::default(),
+    });
+    h.state_mut().run(Command::SetColour(a.clone(), Some(graded))).unwrap();
+    h.state_mut().run(Command::Key { clip: a.clone(), prop: "shadows", edit: KeyEdit::Animate(true) }).unwrap();
+    settle(&mut h);
+    // By its button and a name typed.
+    let steps = depth(&h);
+    button(&mut h, "Save look…");
+    type_text(&mut h, " Night ");
+    press(&mut h, Modifiers::NONE, Key::Enter);
+    settle(&mut h);
+    assert_eq!((looks(&h), depth(&h)), (vec!["Night".to_string()], steps), "{:?}", said(&h));
+    assert!(refused(&mut h, save(a, "  ")).contains("Name the look"));
+    // Kept: another start of the program has it, and its LUT is a file beside the preferences.
+    let config = h.state().config_dir.clone();
+    let luts = |c: &Path| std::fs::read_dir(c.join("looks")).map_or(0, |d| d.count());
+    let kept = splice_app::prefs::Prefs::load(&config);
+    assert_eq!((kept.grade_looks.clone(), luts(&config)), (h.state().prefs.grade_looks.clone(), 1));
+    let without_data = serde_json::to_string(&kept).unwrap();
+    assert!(!without_data.contains("\"data\"") && without_data.len() < 20_000, "{}", without_data.len());
+    // Put on the other clip from the menu: the grade, its LUT and its keyframes; one step.
+    h.state_mut().run(Command::Select(vec![b.clone()], SelectMode::Replace)).unwrap();
+    settle(&mut h);
+    button(&mut h, "Looks");
+    button(&mut h, "Night");
+    settle(&mut h);
+    let (ca, cb) = (clip_of(&h, a).color.unwrap(), clip_of(&h, b).color.unwrap());
+    assert_eq!(depth(&h), steps + 1, "{:?}", said(&h));
+    assert_eq!(cb.lut.as_ref().unwrap().data, ca.lut.as_ref().unwrap().data);
+    assert_eq!(grade::lut_title(cb.lut.as_ref().unwrap()), "Invert");
+    assert!(cb.vibrance == Some(40.0) && cb.lut_intensity == Some(80.0));
+    let mut untracked = ca.clone();
+    splice_model::track::drop_windows(&mut untracked);
+    assert!(cb.secondaries == untracked.secondaries && ca.secondaries != untracked.secondaries);
+    assert_eq!(cb.grade.unwrap().bypass, None, "a look that is put on is seen");
+    assert_eq!(clip_of(&h, b).keyframes.unwrap()["shadows"].len(), 1);
+    // Renamed; not to a name that is taken.
+    h.state_mut()
+        .run(Command::SetColour(b.clone(), color(serde_json::json!({"exposure": 1, "lut": invert()}))))
+        .unwrap();
+    h.state_mut().run(save(b, "Day")).unwrap();
+    assert_eq!(luts(&config), 1, "one LUT, one file");
+    let rename = |from: &str, to: &str| Command::RenameLook { from: from.into(), to: to.into() };
+    assert!(refused(&mut h, rename("Day", "Night")).contains("already"));
+    button(&mut h, "Looks");
+    button(&mut h, "Rename the look Day");
+    press(&mut h, Modifiers::COMMAND, Key::A);
+    type_text(&mut h, "Noon");
+    press(&mut h, Modifiers::NONE, Key::Enter);
+    settle(&mut h);
+    assert_eq!(looks(&h), ["Night", "Noon"], "{:?}", said(&h));
+    // Saved under the same name it is another one; the file goes with the last look that has it.
+    h.state_mut().run(Command::SetColour(b.clone(), color(serde_json::json!({"exposure": 2})))).unwrap();
+    h.state_mut().run(save(b, "Noon")).unwrap();
+    assert_eq!((h.state().prefs.grade_looks[1].color.exposure, luts(&config)), (Some(2.0), 1));
+    button(&mut h, "Looks");
+    button(&mut h, "Remove the look Night");
+    settle(&mut h);
+    assert_eq!((looks(&h), luts(&config)), (vec!["Noon".to_string()], 0));
+    let no = refused(&mut h, Command::ApplyLook(vec![b.clone()], "Night".into()));
+    assert!(no.contains("no look called Night"), "{no}");
+    let no = refused(&mut h, Command::ApplyLook(vec![], "Noon".into()));
+    assert!(no.contains("Select picture clips"), "{no}");
+}
+
+/// The cube of a grade does to a picture what the grade does.
+#[test]
+fn a_grade_is_written_as_a_cube_that_looks_the_same() {
+    let _serial = serial();
+    let dir = common::scratch("grading-cube");
+    let files = [tiles(&dir, "a.mkv", &TILES), tiles(&dir, "b.mkv", &TILES)];
+    let Some((mut h, clips)) = opened(&dir, &files) else { return };
+    let [a, b] = [&clips[0], &clips[1]];
+    let out = dir.join("grade.cube");
+    let export = |clip: &ClipId, replace: Option<PathBuf>| Command::ExportCube(clip.clone(), out.clone(), replace);
+    let no = h.state_mut().run(export(a, None)).unwrap_err();
+    assert!(no.contains("no grade to export") && !out.exists(), "{no}");
+    let hidden = serde_json::json!({"secondaries": [{"id": 1, "name": "Face", "correction": {"mosaic": 8},
+        "window": {"shape": "ellipse", "x": 90, "y": 90, "width": 2, "height": 2}}]});
+    h.state_mut().run(Command::SetColour(a.clone(), color(hidden.clone()))).unwrap();
+    let no = h.state_mut().run(export(a, None)).unwrap_err();
+    assert!(no.contains("only secondary corrections"), "{no}");
+    let mut graded = serde_json::json!({"exposure": 0.3, "contrast": 112, "vibrance": 60, "highlights": -40, "shadows": 35,
+        "lut": invert(), "lutIntensity": 30,
+        "grade": {"gamma": [0.1, 0, -0.1, 0], "hueHue": [[0.0, 25], [0.5, -10]], "satSat": [[0, 1.3], [1, 0.8]]}});
+    graded["secondaries"] = hidden["secondaries"].clone();
+    h.state_mut().run(Command::SetColour(a.clone(), color(graded))).unwrap();
+    settle(&mut h);
+    let want = shown(&h);
+    // Through the browser.
+    button(&mut h, "Export .cube…");
+    common::gui::browse_to(&mut h, &dir);
+    h.get_by_label("Export").click();
+    h.step();
+    h.step();
+    let (text, bad) = said(&h);
+    let written = dir.join("a grade.cube");
+    assert!(written.is_file() && !bad, "{text}");
+    assert!(text.contains("WARNING: what the clip hides") && text.contains("secondary corrections (Face)"), "{text}");
+    let head: String = std::fs::read_to_string(&written).unwrap().chars().take(600).collect();
+    assert!(head.starts_with("# WARNING") && head.contains("LUT_3D_SIZE 33\n"), "{head}");
+    // Read as a look on the clip without a grade it is the graded picture.
+    h.state_mut().run(Command::LoadLut(b.clone(), written)).unwrap();
+    h.state_mut().run(Command::Seek(Time::from_secs_f64(5.0).unwrap())).unwrap();
+    settle(&mut h);
+    let got = shown(&h);
+    for (g, w) in got.iter().zip(&want) {
+        assert!((0..3).all(|c| (g[c] - w[c]).abs() <= 3), "{got:?} for {want:?}");
+    }
+    // A file is replaced only when that was confirmed, and never one of the project's.
+    h.state_mut().run(export(a, None)).unwrap();
+    assert!(h.state_mut().run(export(a, None)).unwrap_err().contains("confirm to replace"));
+    h.state_mut().run(export(a, Some(out.clone()))).unwrap();
+    let media = Command::ExportCube(a.clone(), files[0].clone(), Some(files[0].clone()));
+    assert!(h.state_mut().run(media).is_err());
+    // Its keyframes and an input colour are said.
+    for (at, v) in [(0.0, 0.0), (2.0, 1.0)] {
+        h.state_mut().run(Command::Seek(Time::from_secs_f64(at).unwrap())).unwrap();
+        let edit = if at == 0.0 { KeyEdit::Animate(true) } else { KeyEdit::Value(v) };
+        h.state_mut().run(Command::Key { clip: a.clone(), prop: "exposure", edit }).unwrap();
+    }
+    let id = common::media_id(h.state(), &files[0]);
+    let input = splice_app::input_colour::InputChoice::Space("sony-slog3");
+    h.state_mut().run(Command::SetInput(vec![id], input)).unwrap();
+    h.state_mut().run(export(a, Some(out.clone()))).unwrap();
+    let text = said(&h).0;
+    assert!(text.contains("grade at the playhead") && text.contains("input colour or LUT"), "{text}");
+}
