@@ -531,13 +531,16 @@ impl SpliceApp {
                 }
                 return;
             }
+            // An animated value is set by a keyframe at the playhead: off the clip there is none.
+            let off = animated && !self.playhead_over(clip0);
             let slider = egui::Slider::new(&mut v, range.0..=range.1)
                 .trailing_fill(true)
                 .show_value(false)
                 .clamping(egui::SliderClamping::Never);
-            let bar = ui.add(slider);
+            let bar = ui.add_enabled(!off, slider).on_disabled_hover_text(grade::KEY_OFF_CLIP);
             say(&bar, egui::Role::Slider, v, &text);
-            let number = ui.add(
+            let number = ui.add_enabled(
+                !off,
                 egui::DragValue::new(&mut v)
                     .range(prop.min..=prop.max)
                     .speed((range.1 - range.0) / 400.0)

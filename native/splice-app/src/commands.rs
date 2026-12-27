@@ -823,6 +823,7 @@ impl SpliceApp {
                 self.note_uncovered(&before);
             }
             Command::SetGrade(id, g) => {
+                self.refuse_keys_off_clip(&id, |clip| crate::grade::paste_grade(clip, &g))?;
                 let at = self.moving_at(&id);
                 self.edit(|p, c, _| {
                     crate::grade::edit_clip(p, &id, c, |clip| {
@@ -835,6 +836,7 @@ impl SpliceApp {
             Command::PickSecondary(id, correction, pick, at) => self.pick_secondary(&id, correction, pick, at)?,
             Command::Key { clip, prop, edit } => self.key_edit(&clip, prop, edit)?,
             Command::SetFx(id, fx) => {
+                self.refuse_keys_off_clip(&id, |clip| fx.apply(clip))?;
                 let at = self.moving_at(&id);
                 self.edit(|p, c, _| {
                     crate::grade::edit_clip(p, &id, c, |clip| {
@@ -954,11 +956,10 @@ impl SpliceApp {
         }
         let frame = self.doc.project().frame_rate.frame();
         let local = self.clip_local(&clip);
-        let inside = self.doc.editor.time >= clip.start && self.doc.editor.time < clip.start + clip.duration;
         let keying = matches!(edit, KeyEdit::Add | KeyEdit::Animate(true))
             || (matches!(edit, KeyEdit::Value(_)) && grade::animated(&clip, p));
-        if keying && !inside && p.group != grade::Group::Grade {
-            return Err("Move the playhead over the clip to set a keyframe there.".into());
+        if keying && !self.playhead_over(&clip) {
+            return Err(grade::KEY_OFF_CLIP.into());
         }
         let mut missing = false;
         self.edit(|pr, c, _| {

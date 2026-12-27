@@ -1014,13 +1014,14 @@ impl SpliceApp {
                 }
                 return;
             }
-            let r = ui.add(
-                egui::Slider::new(&mut v, range.0..=range.1)
-                    .trailing_fill(true)
-                    .step_by(step)
-                    .by_hand(ui, prop.suffix)
-                    .clamping(egui::SliderClamping::Never),
-            );
+            // An animated value is set by a keyframe at the playhead: off the clip there is none.
+            let off = animated && !self.playhead_over(clip);
+            let slider = egui::Slider::new(&mut v, range.0..=range.1)
+                .trailing_fill(true)
+                .step_by(step)
+                .by_hand(ui, prop.suffix)
+                .clamping(egui::SliderClamping::Never);
+            let r = ui.add_enabled(!off, slider).on_disabled_hover_text(grade::KEY_OFF_CLIP);
             if r.changed() || r.drag_stopped() {
                 let mut c = shown.clone();
                 grade::set_value(&mut c, prop, local, v, frame);

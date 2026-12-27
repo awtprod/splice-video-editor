@@ -584,6 +584,19 @@ pub fn keys<'a>(c: &'a Clip, p: &Prop) -> &'a [Keyframe] {
     c.keyframes.as_ref().and_then(|k| k.get(p.name)).map(Vec::as_slice).unwrap_or(&[])
 }
 
+/// What is said when a keyframe would be set while the playhead is not over the clip.
+pub const KEY_OFF_CLIP: &str = "Move the playhead over the clip to set a keyframe there.";
+
+/// Whether `after` has a keyframe that `before` has not (a key added, or one moved or changed in
+/// value; its easing is no new key): a key written by clip-local time.
+pub fn keys_written(before: &Clip, after: &Clip) -> bool {
+    let Some(now) = after.keyframes.as_ref() else { return false };
+    now.iter().any(|(name, list)| {
+        let old = before.keyframes.as_ref().and_then(|k| k.get(name)).map(Vec::as_slice).unwrap_or(&[]);
+        list.iter().any(|k| !old.iter().any(|o| o.time == k.time && o.value == k.value))
+    })
+}
+
 /// Whether the property is animated.
 pub fn animated(c: &Clip, p: &Prop) -> bool {
     !keys(c, p).is_empty()
