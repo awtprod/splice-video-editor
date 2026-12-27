@@ -1,5 +1,7 @@
 //! Media added in the editor reaches a Premiere project saved back (the desktop takes a media
-//! item's own file path as the file), and a relink of media Premiere has is refused by name.
+//! item's own file path as the file), and a relink of media Premiere has is refused by name;
+//! and a project opened from a `.drp` is checked and saved to a Resolve library from the copy
+//! kept when it was opened.
 
 mod common;
 
@@ -145,4 +147,116 @@ fn media_relinked_to_another_file_is_refused_by_name() {
         assert_eq!(std::fs::read(&prproj).unwrap(), before, "{name}: nothing was written");
         println!("{name}: {e}");
     }
+}
+
+/// The reference's synthetic Resolve library (Python 3 and FFmpeg), or `None` (skipped unless
+/// the fixtures are required).
+fn resolve_library(dir: &Path) -> Option<serde_json::Value> {
+    let out = std::process::Command::new(if cfg!(windows) { "python" } else { "python3" })
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/resolve_fixtures.py"))
+        .arg("show")
+        .arg(dir.join("library"))
+        .arg(dir.join("media"))
+        .output();
+    match out {
+        Ok(o) if o.status.success() => Some(serde_json::from_slice(&o.stdout).unwrap()),
+        other => {
+            assert!(
+                std::env::var_os("SPLICE_REQUIRE_FIXTURES").is_none(),
+                "the Resolve fixture could not be made: {other:?}"
+            );
+            eprintln!("skipped: the Resolve fixture needs Python 3 and FFmpeg");
+            None
+        }
+    }
+}
+
+fn sha_of(drp: &Path) -> String {
+    let v = splice_nleprojects::cli::open_any(drp, &Default::default()).unwrap();
+    v["resolveSource"]["sha256"].as_str().unwrap().to_string()
+}
+
+/// A project opened from a `.drp` keeps a private copy of it (as a library's Project.db is
+/// kept), and can then be checked and saved to a Resolve library with the unproven changes
+/// allowed; without that, the refusal says what to tick. Only the repo's synthetic library.
+#[test]
+fn a_project_opened_from_a_drp_is_checked_and_saved_to_a_resolve_library() {
+    use splice_app::dialogs::Dialog;
+    use splice_app::timeline_io::ResolveSave;
+    let dir = common::scratch("pm-drp");
+    let Some(made) = resolve_library(&dir) else { return };
+    let drp = PathBuf::from(made["drp"].as_str().unwrap());
+    let library = dir.join("library");
+    let mut app = common::app(&dir);
+    app.run(Command::OpenForeign(drp.clone(), 0)).unwrap();
+    app.wait_background(Duration::from_secs(120));
+    assert!(app.doc.foreign.is_some(), "opened");
+    app.dialog = None;
+    // The copy: named by the sha the project carries, the user's alone, the bytes opened.
+    let sha = sha_of(&drp);
+    let kept = splice_app::interchange::kept_drp(&app.resolve_originals(), &sha).unwrap();
+    assert_eq!(std::fs::read(&kept).unwrap(), std::fs::read(&drp).unwrap());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&kept).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(kept.parent().unwrap()).unwrap().permissions().mode() & 0o777, 0o700);
+    }
+    // It is bounded as the others are: pruned when nothing refers to it any more.
+    let pruned = splice_app::kept::prune(
+        &app.resolve_originals(),
+        &Default::default(),
+        false,
+        std::time::SystemTime::now() + Duration::from_secs(90 * 86_400),
+        Duration::from_secs(30 * 86_400),
+        u64::MAX,
+    );
+    assert_eq!(pruned.removed, vec![kept.clone()], "an old copy no project refers to goes");
+    app.run(Command::OpenForeign(drp.clone(), 0)).unwrap();
+    app.wait_background(Duration::from_secs(120));
+    app.dialog = None;
+    assert!(kept.is_file(), "kept again when opened again");
+
+    let mut s = ResolveSave { library: library.display().to_string(), name: "From drp".into(), ..Default::default() };
+    // Without the tick: in words, naming what to tick.
+    let e = app.resolve_request(&s, false).unwrap_err();
+    assert!(e.contains("Allow changes not yet proven against Resolve") && !e.contains("on the server"), "{e}");
+    s.allow_unproven = true;
+    app.dialog = Some(Dialog::ResolveSave(Box::new(s.clone())));
+    app.start_resolve_save(&s, false).unwrap();
+    app.wait_background(Duration::from_secs(120));
+    let checked = match &app.dialog {
+        Some(Dialog::ResolveSave(d)) => (**d).clone(),
+        _ => panic!("the dialog stays"),
+    };
+    let report = checked.checked.clone().expect("checked").1.unwrap_or_else(|e| panic!("the check was refused: {e}"));
+    assert_eq!(report["written"], serde_json::json!(false));
+    app.start_resolve_save(&checked, true).unwrap();
+    app.wait_background(Duration::from_secs(120));
+    let saved = match &app.dialog {
+        Some(Dialog::ResolveSave(d)) => d.saved.clone().expect("saved"),
+        _ => panic!("the dialog stays"),
+    };
+    let report = saved.unwrap_or_else(|e| panic!("the save was refused: {e}"));
+    assert_eq!(report["written"], serde_json::json!(true));
+    let path = PathBuf::from(report["project"]["path"].as_str().unwrap());
+    assert!(path.ends_with("From drp/Project.db") && path.is_file(), "{path:?}");
+
+    // A copy that is not the version opened is refused, in words, before anything is made.
+    std::fs::write(&kept, b"not the project").unwrap();
+    let mut again = checked.clone();
+    again.name = "Other".into();
+    again.checked = None;
+    app.dialog = Some(Dialog::ResolveSave(Box::new(again.clone())));
+    app.start_resolve_save(&again, false).unwrap();
+    app.wait_background(Duration::from_secs(120));
+    let e = match &app.dialog {
+        Some(Dialog::ResolveSave(d)) => d.checked.clone().expect("answered").1.unwrap_err(),
+        _ => panic!("the dialog stays"),
+    };
+    assert!(e.contains("damaged") && e.contains("Open the .drp again"), "{e}");
+    // A copy that is gone: asked to open it again.
+    std::fs::remove_file(&kept).unwrap();
+    let e = app.resolve_request(&again, false).unwrap_err();
+    assert!(e.contains("open the .drp again") && !e.contains("on the server"), "{e}");
 }

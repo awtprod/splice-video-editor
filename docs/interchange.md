@@ -153,6 +153,8 @@ What comes in:
 
 **File → Save to Resolve library…** writes your cut as **a new project** in a Resolve disk library, for the colorist to open from Resolve's Project Manager. There is no `.drp` export; use FCPXML to reach other editors.
 
+A project opened from a `.drp` is saved from a private copy of the `.drp` that Splice keeps when you open it (in Splice's settings folder, readable by you alone; a copy no recent project refers to goes after 30 days, and the folder is held under 2 GB, as for library projects). That way of saving is not proven against Resolve yet, so **Check** and **Save new project** need **Allow changes not yet proven against Resolve** ticked, and the library must hold one Resolve 21 project to take the database layout from. If the copy is gone or is not the version you opened, open the `.drp` again.
+
 Safety rules (each has a test):
 
 - **An existing project is never modified or replaced.** The name must be new (compared the way Windows compares names) and valid on Windows.
@@ -165,7 +167,7 @@ What is written:
 | Written | Written only if you allow it (reported) | Reported, not written |
 |---|---|---|
 | Trims, moves, reorders, deletions; inserted clips from pool media; picture–sound links | New media of kinds Resolve has not been verified to take (**Allow media kinds Resolve has not been verified to take**) | Titles and other Splice-only clips; copies of Resolve generators, titles, compound and multicam clips |
-| New media of verified kinds: H.264 MP4 with PCM, 24-bit WAV, ProRes 422 HQ, RGBA PNG, MP3 44.1 kHz | Track lock / hide / mute, Position X, and a project converted from a `.drp` (**Allow changes whose bytes are not proven**) | Speed changes, ramps, reverse, keyframes, Splice grades and LUTs, zoom, Y, rotation, opacity, clip fades, clip pan, effects |
+| New media of verified kinds: H.264 MP4 with PCM, 24-bit WAV, ProRes 422 HQ, RGBA PNG, MP3 44.1 kHz | Track lock / hide / mute, Position X, and a project converted from a `.drp` (**Allow changes not yet proven against Resolve**) | Speed changes, ramps, reverse, keyframes, Splice grades and LUTs, zoom, Y, rotation, opacity, clip fades, clip pan, effects |
 | Disabled picture clips; clip volume in dB | | Picture transitions and fades; sound crossfades outside the tested range |
 | Sound crossfades: Cross Fade 0 dB / +3 dB, centred, 2–16 frames, at 29.97 fps | | New tracks; markers; captions; resolution and frame-rate changes; In/Out marks; track gain, pan and solo; renames of clips and media |
 | Timeline and track renames; start timecode | | Deleting a clip that carries Resolve work (grade, Fusion, effects, markers): the clip is kept and reported |
