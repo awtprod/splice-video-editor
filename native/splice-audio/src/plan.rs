@@ -756,6 +756,11 @@ impl Plan {
                 notes.push(format!("Clip {}: the sound of a subclip of a multicam clip is not mixed", clip.id));
                 continue;
             }
+            // A clip's pan is one setting; only a track's pan can be automated.
+            if clip.keyframes.as_ref().and_then(|k| k.get("pan")).is_some_and(|k| !k.is_empty()) {
+                notes
+                    .push(format!("Clip {}: its pan keyframes are not played; only its pan setting is heard", clip.id));
+            }
             let parts: Vec<&Clip> = match pieces {
                 Some(p) => p.iter().map(|c| &**c).collect(),
                 None => vec![&clip],

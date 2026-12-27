@@ -491,3 +491,19 @@ fn separated_sound_sounds_as_it_did_in_the_picture() {
         assert!(now[0].iter().any(|v| v.abs() > 0.01), "{name}: silent");
     }
 }
+
+/// Pan keyframes on a clip are not played (only a track's pan can be automated); the plan says
+/// so rather than leaving the sound to differ from the file without a word.
+#[test]
+fn pan_keys_on_a_clip_are_reported_as_not_played() {
+    let clip = |keys: Value| {
+        json!([{"id": "a", "type": "audio", "mediaId": "x", "track": -1, "start": 0, "duration": 2, "in": 0,
+            "keyframes": keys}])
+    };
+    let keyed = open(clip(json!({"pan": [{"time": 0, "value": -100}, {"time": 2, "value": 100}]})), media());
+    let notes = Plan::new(&keyed, &PlanOptions::default()).unwrap().notes;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("Clip a") && notes[0].contains("pan keyframes are not played"), "{notes:?}");
+    let plain = open(clip(json!({"volume": [{"time": 0, "value": 50}]})), media());
+    assert!(Plan::new(&plain, &PlanOptions::default()).unwrap().notes.is_empty());
+}

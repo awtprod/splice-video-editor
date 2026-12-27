@@ -50,7 +50,8 @@ export options: `codec` (`wav`, `stems`, `loudness`), `limiter`, `limiterCeiling
   fader; the static level is rounded to 6 decimals as the reference's `volume` filter is given it.
 - Pan is the Web Audio `StereoPannerNode` law: a mono signal at `(p + 1)·π/4` (−3 dB a side in
   the centre), a stereo signal balanced (unity in the centre). Clip pan plus track pan (or the
-  track's pan automation), clamped.
+  track's pan automation), clamped. Pan keyframes on a clip (a file can carry them) are not played, as
+  in the reference, and the plan's notes (the export report's warnings) say so.
 - Transitions: dissolve and wipe crossfade (the incoming clip pre-rolled by the part before the
   cut, the outgoing one playing on under it), a dip fades out before the cut and in after it;
   `audioTransition` overrides. Linear (constant gain) or `sin(π·x/2)` (constant power).
