@@ -485,11 +485,16 @@ impl SpliceApp {
         let config_dir = startup.config_dir.unwrap_or_else(crate::prefs::config_dir);
         let _ = std::fs::create_dir_all(&config_dir);
         let prefs = Prefs::load(&config_dir);
-        let keymap_text = std::fs::read_to_string(config_dir.join("keymap.txt"))
-            .ok()
-            .filter(|t| Keymap::parse(t).is_ok())
-            .map(crate::keymap::with_added_actions)
-            .unwrap_or_else(|| crate::keymap::DEFAULT_KEYMAP.to_string());
+        // A shortcuts file that cannot be read is not replaced here: it stays as it is until the
+        // user applies new shortcuts, and they are told once.
+        let (keymap_text, keymap_problem) = match std::fs::read_to_string(config_dir.join("keymap.txt")) {
+            Ok(t) => match Keymap::parse(&t) {
+                Ok(_) => (crate::keymap::with_added_actions(t), None),
+                Err(e) => (crate::keymap::DEFAULT_KEYMAP.to_string(), Some(e)),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (crate::keymap::DEFAULT_KEYMAP.to_string(), None),
+            Err(e) => (crate::keymap::DEFAULT_KEYMAP.to_string(), Some(e.to_string())),
+        };
         let keymap = Keymap::parse(&keymap_text).unwrap_or_default();
         let dock = std::fs::read_to_string(config_dir.join("layout.ron"))
             .ok()
@@ -620,6 +625,15 @@ impl SpliceApp {
                 app.dialog = Some(Dialog::Recover);
             }
             app.offer_crash_report();
+        }
+        if let Some(why) = keymap_problem {
+            app.show_error(
+                "Your keyboard shortcuts could not be read",
+                format!(
+                    "{why}. The standard shortcuts are used. The file is left as it is until you apply new \
+                     shortcuts in Keyboard shortcuts."
+                ),
+            );
         }
         if let Some(p) = startup.project
             && let Err(e) = app.run(Command::Open(p))
