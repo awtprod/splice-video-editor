@@ -52,6 +52,11 @@ Still an **alpha**: work on copies of Premiere and Resolve projects, and keep co
 - `splice export` wrote a silent sound track.
 - A Premiere project saved back on Windows named added movies by paths beginning with `\\?\`.
 - Clip markers could be on the wrong frame in FCPXML, Final Cut Pro 7 XML, OTIO and EDL files.
+- A fade, or keyframes for size, rotation, opacity or volume, that you took off a clip stayed in the Premiere project
+  you saved back to.
+- Saving back to Premiere was refused once you had added a movie from this computer.
+- A project opened from a `.drp` could not be saved to a Resolve library. New clips from a Linux or macOS folder were
+  given a wrong path there.
 - Text you were still typing could be lost.
 - Play could hold the picture for as long as the sound of a very large file took to begin.
 - Joined DVD files, raw MPEG-2, cut-off MXF and other rarer files show the right picture.
