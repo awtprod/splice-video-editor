@@ -1286,6 +1286,23 @@ fn a_file_at_the_path_of_an_offline_pool_item_is_compared_with_what_resolve_know
     let fps = fx.project()["fps"].as_f64().unwrap();
     let other = fx.dir.join("other");
     std::fs::create_dir_all(&other).unwrap();
+    let save = |name: &str, kind: &str| {
+        let mut project = fx.project();
+        for m in project["media"].as_array_mut().unwrap() {
+            if m["path"] == "E:\\Show\\snd.wav" {
+                (m["src"], m["offline"]) = (json!(""), json!(true));
+            }
+        }
+        project["media"].as_array_mut().unwrap().push(json!({"id": "take", "name": "snd.wav",
+            "src": format!("file:{}", other.join("snd.wav").display()), "type": kind}));
+        let track = if kind == "audio" { -2 } else { 2 };
+        project["clips"].as_array_mut().unwrap().push(json!({"id": "n", "type": kind, "track": track, "start": 0.0,
+            "duration": 15.0 / fps, "in": 0, "mediaId": "take", "speed": 1}));
+        let mut payload = fx.payload(&project, name, true);
+        payload["allow"] = json!({"unverifiedMedia": true, "unprovenMedia": true});
+        payload["pathMap"] = json!([{"from": other.to_string_lossy(), "to": "E:\\Show"}]);
+        fx.save(&payload, Hooks::default())
+    };
     let take = |seconds: f64| {
         let bytes = std::fs::read(&fx.snd).unwrap();
         let rate = u32::from_le_bytes(bytes[28..32].try_into().unwrap()) as f64;
@@ -1299,25 +1316,16 @@ fn a_file_at_the_path_of_an_offline_pool_item_is_compared_with_what_resolve_know
         long[4..8].copy_from_slice(&riff.to_le_bytes());
         long[data + 4..data + 8].copy_from_slice(&held.to_le_bytes());
         std::fs::write(other.join("snd.wav"), long).unwrap();
-        let mut project = fx.project();
-        for m in project["media"].as_array_mut().unwrap() {
-            if m["path"] == "E:\\Show\\snd.wav" {
-                (m["src"], m["offline"]) = (json!(""), json!(true));
-            }
-        }
-        project["media"].as_array_mut().unwrap().push(json!({"id": "take", "name": "snd.wav",
-            "src": format!("file:{}", other.join("snd.wav").display()), "type": "audio"}));
-        project["clips"].as_array_mut().unwrap().push(json!({"id": "n", "type": "audio", "track": -2, "start": 0.0,
-            "duration": 15.0 / fps, "in": 0, "mediaId": "take", "speed": 1}));
-        let mut payload = fx.payload(&project, &format!("Offline {seconds}"), true);
-        payload["allow"] = json!({"unverifiedMedia": true, "unprovenMedia": true});
-        payload["pathMap"] = json!([{"from": other.to_string_lossy(), "to": "E:\\Show"}]);
-        fx.save(&payload, Hooks::default())
+        save(&format!("Offline {seconds}"), "audio")
     };
     let report = take(0.0).expect("saves");
     let l = line(&report, "New files at the path of media").unwrap_or_else(|| panic!("it is said: {report}"));
     assert!(l["examples"][0].as_str().unwrap().contains("E:\\Show\\snd.wav"), "{l}");
     let e = take(3.0).expect_err("another take");
+    assert!(e.message.contains("the path of the media"), "{e:?}");
+    // A picture is not the sound, whatever it is called.
+    std::fs::copy(&fx.pic, other.join("snd.wav")).unwrap();
+    let e = save("Picture", "video").expect_err("a picture");
     assert!(e.message.contains("the path of the media"), "{e:?}");
 }
 

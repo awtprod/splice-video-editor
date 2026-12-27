@@ -3537,8 +3537,8 @@ fn components(placed: &[Placed]) -> HashMap<String, BTreeSet<String>> {
     out
 }
 
-/// Whether what Resolve knows of a pool item is not true of a measured file: another picture size
-/// (however it is turned), or a length that is more than half a second off. (What either does not
+/// Whether what Resolve knows of a pool item is not true of a measured file: a picture for a sound,
+/// another picture size (however it is turned), or a length that is more than half a second off. (What either does not
 /// say, says nothing.)
 fn unlike(m: &super::importer::MediaInfo, facts: &Facts) -> bool {
     let of = |kind: &str| facts.streams.iter().find(|s| !s.attached_picture && s.t("codec_type") == Some(kind));
@@ -3556,7 +3556,8 @@ fn unlike(m: &super::importer::MediaInfo, facts: &Facts) -> bool {
         None => m.audio_seconds.filter(|s| *s > 0.0),
     };
     let measured = video.or_else(|| of("audio")).and_then(seconds);
-    known.zip(size).is_some_and(|(a, b)| turned(a) != turned(b))
+    let kind = matches!(m.kind, "video" | "audio") && (m.kind == "video") != video.is_some();
+    kind || known.zip(size).is_some_and(|(a, b)| turned(a) != turned(b))
         || length.zip(measured).is_some_and(|(a, b)| (a - b).abs() > 0.5)
 }
 
