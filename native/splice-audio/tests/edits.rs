@@ -507,3 +507,96 @@ fn pan_keys_on_a_clip_are_reported_as_not_played() {
     let plain = open(clip(json!({"volume": [{"time": 0, "value": 50}]})), media());
     assert!(Plan::new(&plain, &PlanOptions::default()).unwrap().notes.is_empty());
 }
+
+/// Two shots with their own sound and a transition between them: `extra` on the second.
+fn two_shots(extra: Value) -> Value {
+    let mut b = json!({"id": "b", "type": "video", "mediaId": "y", "track": 1, "start": 2, "duration": 2, "in": 1});
+    b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    json!([{"id": "a", "type": "video", "mediaId": "x", "track": 1, "start": 0, "duration": 2, "in": 1}, b])
+}
+
+/// Separating (or unlinking) a shot's sound changes nothing that is heard: not the crossfade or
+/// dip it came in with, nor that the shot is switched off.
+#[test]
+fn separated_sound_keeps_its_crossfade_and_stays_off_with_its_shot() {
+    let lasts = json!({"transitionDuration": 0.4, "transitionBefore": 0.2});
+    let with = |more: Value| {
+        let mut v = lasts.clone();
+        v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        v
+    };
+    let shots = [
+        ("dissolve", with(json!({"transition": "dissolve"}))),
+        ("wipe", with(json!({"transition": "wipe"}))),
+        ("dip", with(json!({"transition": "fade"}))),
+        ("equal power", with(json!({"transition": "dissolve", "transitionMatchName": "Constant Power"}))),
+        ("cut sound", with(json!({"transition": "dissolve", "audioTransition": "cut"}))),
+        ("off", json!({"enabled": false})),
+    ];
+    for (name, extra) in shots {
+        let p = open(two_shots(extra), media());
+        let before = heard(&p, 4);
+        let (after, _) =
+            splice_model::edit::ops::toggle_link(&p, &[ClipId::from("b")], at(0.0), &mut Ids::counter("n"))
+                .expect("separates")
+                .expect("changes");
+        let sound = after.clips.iter().find(|c| c.kind == ClipKind::Audio).expect("a sound clip");
+        assert_eq!(sound.is_enabled(), p.clip("b").unwrap().is_enabled(), "{name}");
+        for (i, (a, b)) in before.iter().zip(&heard(&after, 4)).enumerate() {
+            assert!((a - b).abs() < 1e-5, "{name}: differs at frame {i}: {a} against {b}");
+        }
+    }
+    // A linked pair that is unlinked: a constant-power dissolve on a clock of its own.
+    let cut = json!({"transition": "dissolve", "transitionDuration": 0.4, "transitionBefore": 0.2,
+        "transitionMatchName": "Constant Power",
+        "transitionClock": {"origin": 0.1, "rate": 1, "duration": 0.6}});
+    let [a, b] = pair("one", "x", 0.0, 2.0, 1.0, json!({}), json!({}));
+    let [c, d] = pair("two", "y", 2.0, 2.0, 1.0, cut, json!({}));
+    let p = open(json!([a, b, c, d]), media());
+    let before = heard(&p, 4);
+    let (after, _) =
+        splice_model::edit::ops::toggle_link(&p, &[ClipId::from("two-audio")], at(0.0), &mut Ids::counter("n"))
+            .expect("unlinks")
+            .expect("changes");
+    for (i, (a, b)) in before.iter().zip(&heard(&after, 4)).enumerate() {
+        assert!((a - b).abs() < 1e-5, "unlinked: differs at frame {i}: {a} against {b}");
+    }
+}
+
+/// A nest sounds as the clips in it did: a track's boost once, and a sound that starts between two
+/// frames where it was, though another clip ends just before it.
+#[test]
+fn a_nest_sounds_as_its_clips_did() {
+    let clips = json!([
+        {"id": "p", "type": "video", "mediaId": "x", "track": 1, "start": 1, "duration": 2, "in": 0, "embeddedAudio": false},
+        {"id": "s", "type": "audio", "mediaId": "y", "track": -1, "start": 1.013, "duration": 1.501, "in": 1},
+        {"id": "o", "type": "audio", "mediaId": "z", "track": -1, "start": 0, "duration": 1.013, "in": 1}
+    ]);
+    for (name, mix, chosen) in
+        [("boost", json!({"-1": {"fx": {"boost": 6}}}), vec!["p", "s"]), ("between frames", json!({}), vec!["s"])]
+    {
+        let doc = json!({"name": "E", "width": 64, "height": 36, "fps": 25, "media": media(), "clips": clips,
+            "trackMix": mix});
+        let p = import_reference(&doc, ImportOptions::default()).and_then(|i| i.valid()).expect("valid");
+        let chosen: Vec<ClipId> = chosen.into_iter().map(ClipId::from).collect();
+        let mut fresh = Ids::counter("n");
+        let (taken, mut made) = (Default::default(), None);
+        let nested = splice_model::edit::nest::nest_selection(
+            &p,
+            &chosen,
+            false,
+            "N",
+            0,
+            &taken,
+            &mut fresh,
+            &mut made,
+            at(0.0),
+        )
+        .expect("nests")
+        .expect("changes");
+        let (before, after) = (heard(&p, 4), heard(&nested, 4));
+        for (i, (a, b)) in before.iter().zip(&after).enumerate() {
+            assert!((a - b).abs() < 1e-4, "{name}: differs at frame {i}: {a} against {b}");
+        }
+    }
+}

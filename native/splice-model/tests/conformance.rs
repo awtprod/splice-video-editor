@@ -43,6 +43,8 @@
 //!   cut: the same, the fade kept.
 //! - **half-frame speed tie**, **fade at a cut**, **clip marker at a clip's edge**: an exact
 //!   boundary, where the reference's float picks a side; the prediction is computed exactly.
+//! - **separated sound**: a picture's own sound, separated, stays switched off with its clip and
+//!   keeps the transition it came in with; exactly the picture's, on the one new clip.
 //! - **float noise**: the reference rewrote times by float noise only; no change.
 //! - **ripple of an unmoved edge**: no change, where the reference snaps synced sound.
 //! - **sub-tick keyframe time**: the same interpolation with the key at its nearest tick.
@@ -891,6 +893,7 @@ const REASONS: &[&str] = &[
     "literal rate",
     "literal rate with a fade at a cut",
     "fade at a cut",
+    "separated sound",
     "clip marker at a clip's edge",
     "ripple of an unmoved edge",
     "sub-tick keyframe time",
@@ -1079,6 +1082,13 @@ fn predict(r: &Record) -> Vec<(&'static str, Expect)> {
     if !fade.is_empty() {
         out.push(("fade at a cut", Expect::Patch(fade.clone())));
     }
+    // A picture's own sound separated from it (Ctrl/Cmd+L): the reference switches a disabled
+    // clip's sound on and drops the crossfade or dip it came in with; splice-model's sound is heard
+    // as it was in the picture.
+    let sound = separated_sound_patch(r);
+    if !sound.is_empty() {
+        out.push(("separated sound", Expect::Patch(sound)));
+    }
     // A project storing a literal 23.976 / 29.97 / 59.94: the reference measures with its float
     // frame, 1 ppm off the rational. When the reference's own logic at exactly that float rate
     // reproduces its outcome (to that rate's resolution: its frames are not whole ticks),
@@ -1161,6 +1171,37 @@ fn fade_patch(r: &Record) -> Vec<(String, Option<Value>)> {
         if baked {
             out.push((format!(".clips[{}].fadeIn", c.id), Some(time_value(fade, rate))));
             out.push((format!(".clips[{}].keyframes", c.id), None));
+        }
+    }
+    out
+}
+
+/// What the sound clip the reference made of a picture's own sound lacks of the picture: that it is
+/// switched off, and the transition the sound came in with.
+fn separated_sound_patch(r: &Record) -> Vec<(String, Option<Value>)> {
+    let ids = strings(&r.args["ids"]);
+    let (Some(theirs), true) = (r.theirs_project(), r.op == "toggleLink" && ids.len() == 1) else { return Vec::new() };
+    let Some(b) = r.before.clip(&ids[0]).filter(|b| b.kind == ClipKind::Video && b.link_group.is_none()) else {
+        return Vec::new();
+    };
+    if theirs.clips.len() != r.before.clips.len() + 1 {
+        return Vec::new();
+    }
+    let path = |f: &str| format!(".clips[new#0].{f}");
+    let was = |f: &str| value_at(r.before_shape(), &format!(".clips[{}].{f}", b.id)).cloned();
+    let mut out = Vec::new();
+    if !b.is_enabled() {
+        out.push((path("enabled"), Some(Value::from(false))));
+    }
+    let comes_in = match b.transition_kind() {
+        Transition::Dissolve | Transition::Wipe => "dissolve",
+        Transition::Fade => "fade",
+        _ => return out,
+    };
+    out.push((path("transition"), Some(Value::from(comes_in))));
+    for f in ["transitionDuration", "transitionBefore", "transitionClock"] {
+        if let Some(v) = was(f) {
+            out.push((path(f), Some(v)));
         }
     }
     out
@@ -1729,7 +1770,8 @@ fn unchanged_but_changed(r: &Record, ours_shape: &Value) -> Vec<String> {
 /// The fields a rule's cause may change where the reference changed nothing: the clip-marker tie
 /// puts the marker on another clip; the source allowance shortens the clip the operation names
 /// (or a partner) to stay inside the source; at a literal rate, the clip the operation names may
-/// move by the room the rational rate leaves and the float rate does not.
+/// move by the room the rational rate leaves and the float rate does not; a separated sound has a
+/// switch and a transition the reference gave it none of.
 fn cause_may_change(r: &Record, rule: &str, path: &str) -> bool {
     let named = || clip_field(path).is_some_and(|(c, _)| r.touched().contains(c));
     match rule {
@@ -1738,6 +1780,9 @@ fn cause_may_change(r: &Record, rule: &str, path: &str) -> bool {
             named() && clip_field(path).is_some_and(|(_, f)| matches!(f, "duration" | "start" | "in"))
         }
         "literal rate" => named() && clip_field(path).is_some_and(|(_, f)| f == "in"),
+        "separated sound" => {
+            clip_field(path).is_some_and(|(c, f)| c == "new#0" && (f == "enabled" || f.starts_with("transition")))
+        }
         _ => false,
     }
 }

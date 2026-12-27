@@ -499,3 +499,33 @@ fn rounding_to_whole_samples_keeps_the_promised_ceiling() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Exports to one name at the same time each write a file of their own first: whichever is last, the
+/// file is a whole one, and none is refused or left behind.
+#[test]
+fn exports_to_one_name_at_a_time_do_not_disturb_each_other() {
+    let dir = splice_testmedia::scratch("audio-same-name");
+    let out = dir.join("mix.wav");
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                let mut mem = MemoryProvider::new();
+                mem.insert("m", RATE, 2, vec![0.25f32; RATE as usize * 2 * 3]);
+                let mut media = audio_media("");
+                media["audioChannels"] = json!(2);
+                let p = project(json!({
+                    "name": "t", "width": 32, "height": 18, "fps": 25, "media": [media],
+                    "clips": [{"id": "c", "type": "audio", "mediaId": "m", "track": -1, "start": 0, "duration": 3,
+                        "in": 0, "keyframes": {"pan": [{"time": 0, "value": -50}]}}]
+                }));
+                let done = render::export_wav(&p, Arc::new(mem), &ExportOptions::default(), &out).expect("exports");
+                // What the mix has to say is in the result as it is in the report.
+                assert!(done.warnings.iter().any(|w| w.contains("pan keyframes")), "{:?}", done.warnings);
+                assert_eq!(done.report["warnings"], json!(done.warnings));
+            });
+        }
+    });
+    assert_eq!(splice_audio::wav::read(&out).unwrap().data[0].len(), RATE as usize * 3);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}

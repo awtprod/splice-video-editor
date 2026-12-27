@@ -348,7 +348,10 @@ pub fn write_wav_checked(
     check: &mut dyn FnMut(&Path) -> Result<(), Error>,
 ) -> Result<u64, Error> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let partial = path.with_file_name(format!(".{name}.{}.partial", std::process::id()));
+    // (Two exports to one name at a time each write a file of their own.)
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nth = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let partial = path.with_file_name(format!(".{name}.{}.{nth}.partial", std::process::id()));
     #[cfg(feature = "media")]
     {
         let _ = std::fs::remove_file(&partial);
@@ -434,7 +437,7 @@ pub fn export_wav(
     let mut mix = mix_source(project, &provider, opts, None, Master::Full)?;
     let finish = loudness::finish(&mut mix, aimed_ceiling(opts.ceiling, opts.format), opts.normalization)?;
     let mut finish = finish;
-    let warnings = mix.mixer().warnings.clone();
+    let mut warnings = mix.mixer().warnings.clone();
     // The report describes the file as delivered: measured from the samples written, after
     // every gain stage and the sample format's rounding. A file over its ceiling is not
     // delivered, and it is judged before it replaces anything: a previous file stays.
@@ -463,7 +466,8 @@ pub fn export_wav(
     let mut report = report_json(&finish, opts);
     let (largest, reads) = mix.reads();
     report["reads"] = json!({"pullFrames": opts.pull_frames, "largestRead": largest, "count": reads});
-    report["warnings"] = json!(warnings.iter().chain(mix.mixer().plan().notes.iter()).collect::<Vec<_>>());
+    warnings.extend(mix.mixer().plan().notes.iter().cloned());
+    report["warnings"] = json!(&warnings);
     Ok(Exported { frames, finish, report, warnings })
 }
 

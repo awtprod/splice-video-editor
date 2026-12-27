@@ -1971,7 +1971,10 @@ fn feed(
                             build_transport = transport_gen;
                             ready = None;
                         } else {
-                            // Paused: nothing is playing, so the new mix simply replaces the old.
+                            // Paused: nothing is playing, so the new mix simply replaces the old, and
+                            // one built before it that was still waiting for room.
+                            ready = None;
+                            building = false;
                             mixer = Mixer::new(p, provider.clone(), opts);
                             mixer_plan = plan_gen;
                             mark_rendered(&shared, plan_gen);
@@ -2433,13 +2436,19 @@ impl CpalDevice {
         let def = device.default_output_config().map_err(|e| Error::Device(format!("{name}: {e}")))?;
         let mut config: cpal::StreamConfig = def.config();
         let mut format = def.sample_format();
-        if rate.is_some() || channels.is_some() {
+        // How well a sample format of the device serves (`start` plays these and no others).
+        let serves = |f: cpal::SampleFormat| {
+            use cpal::SampleFormat::{F32, I16, I32, U16};
+            [F32, I32, I16, U16].iter().position(|x| *x == f)
+        };
+        if rate.is_some() || channels.is_some() || serves(format).is_none() {
             let want_rate = rate.unwrap_or(config.sample_rate);
             let want_ch = channels.map(|c| c as u16).unwrap_or(config.channels);
             let ranges = device.supported_output_configs().map_err(|e| Error::Device(format!("{name}: {e}")))?;
             let pick = ranges
-                .filter(|r| r.channels() == want_ch)
-                .find_map(|r| r.try_with_sample_rate(want_rate))
+                .filter(|r| r.channels() == want_ch && serves(r.sample_format()).is_some())
+                .filter_map(|r| r.try_with_sample_rate(want_rate))
+                .min_by_key(|c| serves(c.sample_format()))
                 .ok_or_else(|| Error::Device(format!("{name} cannot play {want_ch} channels at {want_rate} Hz")))?;
             format = pick.sample_format();
             config = pick.config();

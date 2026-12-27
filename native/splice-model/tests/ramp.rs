@@ -141,3 +141,44 @@ fn ramp_keys_given_out_of_order_or_empty_are_dealt_with() {
     // No keys at all play no source, whoever asks.
     assert_eq!(ramp_source(&[], 3.0), 0.0);
 }
+
+/// A ramp whose length rounds up to a whole frame does not read past the source's end (which a film
+/// export refuses).
+#[test]
+fn a_ramp_to_the_end_of_the_source_stays_inside_it() {
+    for frames in 100..200 {
+        let length = f64::from(frames) / 25.0;
+        let mut v = base();
+        v["media"][0]["duration"] = json!(1.0 + length);
+        for i in 0..2 {
+            v["clips"][i]["duration"] = json!(length);
+        }
+        v["clips"][2]["in"] = json!(0);
+        v["clips"][2]["duration"] = json!(1);
+        v["clips"][2]["start"] = json!(10);
+        let p = open(&v);
+        for keys in [[(0.0, 100.0), (0.5, 1600.0)], [(0.0, 100.0), (1.0, 400.0)]] {
+            let keys = keys.map(|(time, value)| ramp::point(time, value, None)).to_vec();
+            let r = ramp::set_speed_ramp(&p, "v", Some(keys), true, ctx()).unwrap().unwrap();
+            for id in ["v", "a"] {
+                let over = span(&r, id) - length;
+                assert!(over < 1e-6, "{length} s: {id} reads {over} s past the end");
+                assert!(over > -16.0 / 25.0, "{length} s: {id} leaves {over} s");
+            }
+            assert_eq!(r.clip("v").unwrap().duration, r.clip("a").unwrap().duration);
+        }
+    }
+}
+
+/// With linked selection off a ramp and its sound mode are the chosen clip's alone.
+#[test]
+fn a_ramp_with_linked_selection_off_is_the_clips_alone() {
+    let p = open(&base());
+    let alone = Ctx { linking: false, ..ctx() };
+    let keys = ramp::preset_ramp("smoothSlowMo", 4.0).unwrap();
+    let r = ramp::set_speed_ramp(&p, "v", Some(keys), true, alone).unwrap().unwrap();
+    assert!(r.clip("v").unwrap().ramp().is_some());
+    assert_eq!(r.clip("a").unwrap(), p.clip("a").unwrap());
+    let r = ramp::set_speed_audio(&p, "a", "varispeed", alone).unwrap().unwrap();
+    assert_eq!(r.clip("v").unwrap(), p.clip("v").unwrap());
+}

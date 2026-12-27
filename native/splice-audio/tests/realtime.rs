@@ -1938,3 +1938,34 @@ fn a_device_that_stalls_and_comes_back_with_a_much_longer_period_hears_no_silenc
     }
     assert_eq!(e.stats().fill_bound_hits, 0);
 }
+
+/// A mix that was built while playing and still waits for its turn is not the mix after the user has
+/// paused and changed it again.
+#[test]
+fn a_mix_still_waiting_when_playing_stops_does_not_replace_a_newer_one() {
+    let (device, out) = Capture::new(512, 10);
+    let engine = Engine::start(
+        plan_with_mix(serde_json::json!({"route": "center"})),
+        Arc::new(noise()),
+        Box::new(device),
+        EngineOptions { layout: Layout::Stereo, ring_blocks: 32, fit_period: false },
+    )
+    .unwrap();
+    system_timing(&engine);
+    engine.play();
+    wait(300);
+    engine.hold_pickups(1, Duration::from_millis(400));
+    engine.set_plan(plan_with_mix(serde_json::json!({"route": "center", "gain": 200})));
+    wait(150);
+    engine.pause();
+    engine.set_plan(plan_with_mix(serde_json::json!({"route": "center", "gain": 10})));
+    wait(600);
+    let from = out.lock().unwrap().len();
+    engine.play();
+    wait(400);
+    drop(engine);
+    let loudest = out.lock().unwrap()[from..].iter().fold(0.0f32, |a, v| a.max(v.abs()));
+    let plain = offline(plan_with_mix(serde_json::json!({"route": "center", "gain": 10})), 2);
+    let most = plain.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+    assert!(loudest > most * 0.5 && loudest < most * 1.5, "peaks at {loudest}, the newest mix at {most}");
+}
