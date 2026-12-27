@@ -625,3 +625,27 @@ impl SpliceApp {
 fn time(seconds: f64) -> Time {
     Time::from_secs_f64(seconds).unwrap_or(Time::ZERO)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_channels_are_the_inputs() {
+        let mut s = State { inputs: vec![("Four".into(), 4), ("One".into(), 1)], default: 1, ..Default::default() };
+        assert_eq!((s.channels_of(None), s.channels_of(Some("Four")), s.channels_of(Some("gone"))), (1, 4, 2));
+        s.channels = Channels::Mono(2);
+        s.fit(Some("Four"));
+        assert_eq!(s.channels, Channels::Mono(2));
+        s.fit(Some("One"));
+        assert_eq!(s.channels, Channels::Mono(0));
+        s.channels = Channels::Stereo(0);
+        s.fit(Some("One"));
+        assert_eq!(s.channels, Channels::Mono(0));
+        s.channels = Channels::Stereo(2);
+        s.fit(Some("Four"));
+        assert_eq!(s.channels, Channels::Stereo(2));
+        s.fit(None);
+        assert_eq!(s.channels, Channels::Mono(0));
+    }
+}

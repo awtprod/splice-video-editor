@@ -349,3 +349,72 @@ fn a_recording_that_cannot_be_made_is_refused_and_leaves_no_file() {
     h.state_mut().run(Command::NewProject { name: "New".into(), width: 640, height: 360, rate }).unwrap();
     assert!(voice(&mut h, record(0.0, None)).unwrap_err().starts_with("Save the project first"));
 }
+
+/// Whatever leaves the project while a voice-over is recorded has it on the timeline first, or is
+/// refused; Save as is no such thing.
+#[test]
+fn a_recording_is_in_its_place_before_the_project_is_left() {
+    use splice_app::dialogs::{Dialog, Then};
+    let _serial = serial();
+    let Some((mut h, dir, _, _)) = room("voice-leave", 12) else { return };
+    let start = h.state().doc.project().clone();
+    let id = start.clips[0].id.clone();
+    let record = |h: &mut H| {
+        h.state_mut().run(Command::Seek(secs(1.0))).unwrap();
+        h.state_mut().run(Command::Voice(Do::Record { count_in: 0.0, track: None })).unwrap();
+        step_until(h, "the start", |a| a.voice.rolling());
+        run_for(h, 0.6);
+    };
+    // Quit, with nothing else to save: the take is there, and is asked about.
+    assert!(!h.state().doc.dirty());
+    record(&mut h);
+    h.state_mut().run(Command::Quit).unwrap();
+    assert!(!h.state().close_now && h.state().voice.recording());
+    step_until(&mut h, "the clip", |a| !a.voice.recording());
+    assert_eq!(status(&h), "Voice-over 1.wav is on A4.");
+    assert!(matches!(h.state().dialog, Some(Dialog::Unsaved(Then::Quit))) && !h.state().close_now);
+    h.state_mut().dialog = None;
+    // Opening another project, the same; and by a command that does not ask, not at all.
+    record(&mut h);
+    let rate = FrameRate::new(25, 1).unwrap();
+    let new = Command::NewProject { name: "Other".into(), width: 640, height: 360, rate };
+    let others = [new, Command::Open(dir.join("project.splice")), Command::ImportTimeline(dir.join("a.edl"))];
+    for c in others {
+        assert_eq!(h.state_mut().run(c).unwrap_err(), "A voice-over is being recorded. Stop it first.");
+    }
+    h.state_mut().request_open(Some(dir.join("project.splice")));
+    step_until(&mut h, "the clip", |a| !a.voice.recording());
+    assert!(matches!(h.state().dialog, Some(Dialog::Unsaved(Then::Open(_)))));
+    h.state_mut().dialog = None;
+    assert_eq!(h.state().doc.project().clips.len(), start.clips.len() + 2);
+    // Into a nest, not while it runs.
+    h.state_mut().run(Command::Select(vec![id], splice_app::commands::SelectMode::Replace)).unwrap();
+    h.state_mut().nest_selection("Nest").unwrap();
+    let nest = h.state().doc.project().media.iter().find(|m| m.nested_project.is_some()).unwrap().id.clone();
+    record(&mut h);
+    let e = h.state_mut().run(Command::EnterNest(nest.clone())).unwrap_err();
+    assert_eq!(e, "A voice-over is being recorded. Stop it first.");
+    // Saved under another name meanwhile: it is the same project.
+    h.state_mut().run(Command::SaveAs(dir.join("renamed.splice"))).unwrap();
+    h.state_mut().run(Command::Voice(Do::Stop)).unwrap();
+    step_until(&mut h, "the clip", |a| !a.voice.recording());
+    assert!(status(&h).starts_with("Voice-over 3.wav is on A"), "{}", status(&h));
+    // In the nest it is recorded in the nest, which is not left meanwhile.
+    h.state_mut().run(Command::EnterNest(nest)).unwrap();
+    record(&mut h);
+    let e = h.state_mut().run(Command::ExitNest(0)).unwrap_err();
+    assert_eq!(e, "A voice-over is being recorded. Stop it first.");
+    h.state_mut().run(Command::Voice(Do::Stop)).unwrap();
+    step_until(&mut h, "the clip", |a| !a.voice.recording());
+    assert!(status(&h).starts_with("Voice-over 4.wav is on A"), "{}", status(&h));
+    h.state_mut().run(Command::ExitNest(0)).unwrap();
+    // In the count-in nothing was said: it goes on at once, and leaves no file.
+    common::settle(h.state_mut());
+    h.state_mut().run(Command::SaveAs(dir.join("renamed.splice"))).unwrap();
+    common::settle(h.state_mut());
+    h.state_mut().run(Command::Voice(Do::Record { count_in: 9.0, track: None })).unwrap();
+    run_for(&mut h, 0.3);
+    assert!(dir.join("Voice-over 5.wav").exists());
+    h.state_mut().run(Command::Quit).unwrap();
+    assert!(h.state().close_now && !dir.join("Voice-over 5.wav").exists());
+}
