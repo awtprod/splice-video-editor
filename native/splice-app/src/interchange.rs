@@ -187,7 +187,8 @@ impl Job {
 pub fn kind_of(path: &Path) -> Result<Kind, String> {
     use std::io::Read;
     let mut head = [0u8; 16];
-    let n = std::fs::File::open(path)
+    // (A pipe or a device is refused, never waited for.)
+    let n = splice_nleprojects::cli::open_regular(path)
         .and_then(|mut f| f.read(&mut head))
         .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
     Ok(match splice_nleprojects::cli::sniff(&head[..n]) {
@@ -303,7 +304,7 @@ pub fn keep_drp(drp: &Path, sha256: &str, folder: &Path) -> Result<(), String> {
     let copy = folder.join(format!("resolve-{}-drp.drp", std::process::id()));
     let _ = std::fs::remove_file(&copy);
     let made = (|| -> Result<(), String> {
-        let mut from = std::fs::File::open(drp).map_err(|e| e.to_string())?;
+        let mut from = splice_nleprojects::cli::open_regular(drp).map_err(|e| e.to_string())?;
         let mut to = std::fs::File::create(&copy).map_err(|e| e.to_string())?;
         crate::kept::private_file(&copy).map_err(|e| e.to_string())?;
         // Bounded: the file may be growing while it is read.
@@ -397,6 +398,14 @@ pub fn reference_json(project: &ValidProject, base: Option<&Path>) -> Json {
     v
 }
 
+/// A whole regular file (a pipe or a device is refused, never waited for), as far as 1 GiB.
+fn read_plain(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    splice_nleprojects::cli::open_regular(path)?.take(1 << 30).read_to_end(&mut out)?;
+    Ok(out)
+}
+
 /// How many copies of earlier versions are kept beside a Premiere project, the first one named
 /// by [`premiere_backup`].
 pub const BACKUP_COPIES: u32 = 99;
@@ -411,7 +420,7 @@ fn keep_replaced(dest: &Path, current: &[u8]) -> Result<PathBuf, String> {
         let backup = premiere_backup_numbered(dest, n);
         let shown = backup.display();
         if backup.symlink_metadata().is_ok() {
-            let held = if backup.is_file() { std::fs::read(&backup).ok() } else { None };
+            let held = if backup.is_file() { read_plain(&backup).ok() } else { None };
             match held {
                 Some(b) if b == current => return Ok(backup),
                 Some(b) if splice_nleprojects::premiere::open_project(&b, 0, &Default::default()).is_ok() => continue,
@@ -444,7 +453,7 @@ fn keep_replaced(dest: &Path, current: &[u8]) -> Result<PathBuf, String> {
             }
             return Err(format!("Could not keep a copy of {} first ({e}); it was not changed.", dest.display()));
         }
-        if std::fs::read(&backup).ok().as_deref() != Some(current) {
+        if read_plain(&backup).ok().as_deref() != Some(current) {
             return Err(format!("The copy {shown} does not read back as written; {} was not changed.", dest.display()));
         }
         return Ok(backup);
@@ -523,7 +532,7 @@ pub fn save_premiere_checked(
         if !dest.metadata().is_ok_and(|m| m.is_file()) {
             return Err(format!("{shown} is not a file; it was not changed."));
         }
-        let current = std::fs::read(dest).map_err(|e| format!("Could not read {shown}: {e}"))?;
+        let current = read_plain(dest).map_err(|e| format!("Could not read {shown}: {e}"))?;
         let digest = splice_nleprojects::cli::sha256_hex(&current);
         if expected.as_ref().is_some_and(|e| *e != digest) {
             return Err(format!(
@@ -540,7 +549,7 @@ pub fn save_premiere_checked(
     let check = |b: &[u8]| splice_nleprojects::premiere::open_project(b, index, &Default::default()).map(|_| ());
     // Once more, right before the rename: nothing else wrote the file meanwhile.
     let unchanged = || -> splice_nleprojects::Result<()> {
-        let now = std::fs::read(dest).ok().map(|b| splice_nleprojects::cli::sha256_hex(&b));
+        let now = read_plain(dest).ok().map(|b| splice_nleprojects::cli::sha256_hex(&b));
         if now == current {
             Ok(())
         } else {

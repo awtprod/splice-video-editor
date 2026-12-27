@@ -223,10 +223,33 @@ pub fn premiere_open(data: &[u8], o: &Options) -> Result<Json> {
     crate::premiere::open_project(data, o.index, &crate::premiere::OpenOptions { playback_url: &url })
 }
 
+/// Opens `path` for reading, only if it is a regular file (a link to one is followed). Looked at
+/// before it is opened, and opened without waiting (Unix: `O_NONBLOCK`) and looked at again once
+/// open, so a pipe, a device or a socket, also one put in the place of the file meanwhile, is
+/// refused and never waited for.
+pub fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
+    let not_regular = || std::io::Error::other("it is not a regular file (a pipe, a device or a folder?)");
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(not_regular());
+    }
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let f = o.open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(not_regular());
+    }
+    Ok(f)
+}
+
 /// Read a whole file, bounded.
 pub fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
     use std::io::Read;
-    let f = std::fs::File::open(path).map_err(|e| Error::invalid(format!("cannot read {}: {e}", path.display())))?;
+    let f = open_regular(path).map_err(|e| Error::invalid(format!("cannot read {}: {e}", path.display())))?;
     let mut out = Vec::new();
     f.take(limit + 1)
         .read_to_end(&mut out)
@@ -335,7 +358,7 @@ pub fn sniff(data: &[u8]) -> &'static str {
 /// At most `limit` bytes of a file (a reader past them refuses it in its own words).
 fn read_up_to(path: &Path, limit: u64) -> Result<Vec<u8>> {
     use std::io::Read;
-    let f = std::fs::File::open(path).map_err(|e| Error::invalid(format!("cannot read {}: {e}", path.display())))?;
+    let f = open_regular(path).map_err(|e| Error::invalid(format!("cannot read {}: {e}", path.display())))?;
     let mut out = Vec::new();
     f.take(limit).read_to_end(&mut out).map_err(|e| Error::invalid(format!("cannot read {}: {e}", path.display())))?;
     Ok(out)
@@ -351,8 +374,14 @@ fn head_of(path: &Path) -> Result<Vec<u8>> {
 /// kind's own words, without being read, and any other is read only up to the limit (a library
 /// database is not read whole at all).
 pub fn open_any(path: &Path, o: &Options) -> Result<Json> {
-    let size =
-        std::fs::metadata(path).map_err(|e| Error::invalid(format!("cannot read {}: {e}", path.display())))?.len();
+    let meta = std::fs::metadata(path).map_err(|e| Error::invalid(format!("cannot read {}: {e}", path.display())))?;
+    if !meta.is_file() {
+        return Err(Error::invalid(format!(
+            "cannot read {}: it is not a regular file (a pipe, a device or a folder?)",
+            path.display()
+        )));
+    }
+    let size = meta.len();
     match sniff(&head_of(path)?) {
         "library" => library_open(path, o, &Linking::None, None),
         "drp" => {
@@ -493,8 +522,15 @@ pub fn write_output_checked(
     let exists = dest
         .try_exists()
         .map_err(|e| Error::invalid(format!("{shown} cannot be inspected ({e}); Splice will not replace it")))?;
+    // Looked at, never opened, before it is known to be a plain file: opening a pipe waits for
+    // the other end.
+    if exists && !std::fs::metadata(dest).is_ok_and(|m| m.is_file()) {
+        return Err(Error::invalid(format!(
+            "{shown} is not a regular file (a pipe, a device or a folder); Splice will not replace it"
+        )));
+    }
     if exists {
-        for input in inputs {
+        for input in inputs.iter().filter(|i| std::fs::metadata(i).is_ok_and(|m| m.is_file())) {
             if same_file::is_same_file(dest, input).unwrap_or(true) {
                 return Err(Error::invalid(format!(
                     "{shown} is the input file ({}); choose another output",
@@ -508,7 +544,7 @@ pub fn write_output_checked(
     }
     if exists {
         let mut head = [0u8; 16];
-        let n = std::fs::File::open(dest)
+        let n = open_regular(dest)
             .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
             .map_err(|e| Error::invalid(format!("{shown} cannot be read ({e}); Splice will not replace it")))?;
         let head = &head[..n];

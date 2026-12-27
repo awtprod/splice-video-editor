@@ -207,3 +207,36 @@ fn the_application_refuses_a_save_back_over_a_newer_save_and_says_how_to_go_on()
     };
     assert!(shown.contains("changed by another program"), "{shown:?}");
 }
+
+/// A pipe put where the project is (or where a copy goes) is refused, never waited for.
+#[cfg(unix)]
+#[test]
+fn a_pipe_in_place_of_the_project_or_its_copy_is_refused_not_waited_for() {
+    let dir = scratch("pipe");
+    let prproj = project_in(&dir, "cut.prproj", FIXTURE);
+    let opened = session(&prproj);
+    let pipe = |path: &Path| {
+        let _ = std::fs::remove_file(path);
+        assert!(std::process::Command::new("mkfifo").arg(path).status().unwrap().success());
+    };
+    let bounded = |opened: &Opened, prproj: &Path| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (project, prproj, disk) = (opened.project.clone(), prproj.to_path_buf(), opened.foreign.disk.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(save_premiere_checked(&project, &prproj, 0, None, disk.as_ref()));
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the save waited for a pipe")
+    };
+    let original = fs_bytes(&prproj);
+    // In place of the first copy.
+    pipe(&premiere_backup(&prproj));
+    let e = bounded(&opened, &prproj).expect_err("refused");
+    assert!(e.contains("in the way of the backup"), "{e}");
+    assert_eq!(std::fs::read(&prproj).unwrap(), original);
+    std::fs::remove_file(premiere_backup(&prproj)).unwrap();
+    // In place of the project itself.
+    std::fs::remove_file(&prproj).unwrap();
+    pipe(&prproj);
+    let e = bounded(&opened, &prproj).expect_err("refused");
+    assert!(e.contains("not a file"), "{e}");
+}

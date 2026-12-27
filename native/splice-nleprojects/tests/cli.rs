@@ -345,3 +345,71 @@ fn a_file_that_appears_while_the_output_is_written_is_not_replaced() {
     assert_eq!(std::fs::read(&dest).unwrap(), b"somebody's footage");
     assert_eq!(files(&dir), ["out.splice.json"], "no temporary file");
 }
+
+/// Runs the binary, killing it after `seconds`: `None` when it had to be killed (it hung).
+#[cfg(unix)]
+fn run_for(args: &[&str], seconds: u64) -> Option<Output> {
+    let mut child = Command::new(exe())
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(seconds);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return Some(child.wait_with_output().unwrap());
+        }
+        if std::time::Instant::now() > end {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[cfg(unix)]
+fn fifo(path: &Path) {
+    let made = Command::new("mkfifo").arg(path).status().expect("mkfifo");
+    assert!(made.success());
+}
+
+/// A pipe, as input or as output, is refused with a reason instead of waiting for the other end;
+/// a link to a regular file still works.
+#[cfg(unix)]
+#[test]
+fn a_pipe_or_other_special_file_is_refused_not_waited_for() {
+    let dir = scratch("fifo");
+    let db = library(&dir);
+    let pipe = dir.join("pipe.prproj");
+    fifo(&pipe);
+    for args in [vec!["inspect", s(&pipe)], vec!["library-open", s(&pipe)], vec!["import", s(&pipe), "x.json"]] {
+        let r = run_for(&args, 10).unwrap_or_else(|| panic!("{args:?} hung on a pipe"));
+        let e = String::from_utf8_lossy(&r.stderr).into_owned();
+        assert_eq!(r.status.code(), Some(1), "{args:?}: {e}");
+        assert!(e.contains("not a regular file"), "{args:?}: {e}");
+    }
+    for kind in [false, true] {
+        let out = dir.join("out.splice.json");
+        let _ = std::fs::remove_file(&out);
+        fifo(&out);
+        let mut args = vec!["import", s(&db), s(&out)];
+        args.extend(kind.then_some("--replace"));
+        let r = run_for(&args, 10).unwrap_or_else(|| panic!("{args:?} hung on an output pipe"));
+        let e = String::from_utf8_lossy(&r.stderr).into_owned();
+        assert_eq!(r.status.code(), Some(1), "{e}");
+        assert!(e.contains("not a regular file"), "{e}");
+        use std::os::unix::fs::FileTypeExt;
+        assert!(std::fs::symlink_metadata(&out).unwrap().file_type().is_fifo(), "left as it was");
+    }
+    // A link to a regular file is followed, as before.
+    let link = dir.join("link.db");
+    std::os::unix::fs::symlink(&db, &link).unwrap();
+    let r = run_for(&["inspect", s(&link)], 20).expect("no hang");
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    // And a device is no project either.
+    let r = run_for(&["inspect", "/dev/null"], 10).expect("no hang");
+    assert_eq!(r.status.code(), Some(1));
+}
