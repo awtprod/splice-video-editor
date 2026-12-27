@@ -62,7 +62,7 @@ The other program then starts `splice-app --mcp-window`, which hands its calls o
 - Pictures only if you tick **They may see pictures**: they go to that program and the service it uses. Sound is never handed out.
 - Only programs on this computer can connect, and only with the token, which is kept in a file in the settings folder that only you can read (`mcp.json`). Web pages are turned away. **New token** shuts out whoever has the old one. `--mcp-window` sends the token only to a window that has shown it has it already.
 - While you are working with the assistant in the panel, a dialog is open or a voice-over is being recorded, other programs can look but not change anything.
-- With two Splice windows, the first has the other programs until it is closed. **Use another port** in the second lets them into that one, with a new token.
+- With two Splice windows, the first has the other programs until it is closed. **Use another port** in the second lets them into that one, with a new token. Switched off in one window, it is off in all.
 
 ### Without a window
 

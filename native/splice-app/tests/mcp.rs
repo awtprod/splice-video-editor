@@ -198,6 +198,19 @@ fn only_who_has_the_token_gets_in_and_no_web_page() {
         assert_eq!(post(&new, "POST /mcp", &head(&new, &body), &body).0, 200);
     });
 
+    // One that cannot be kept is none: the old one stays, and the user hears of it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let lock = |mode| std::fs::set_permissions(&app.config_dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        lock(0o500);
+        let got = app.renew_outside();
+        let got = got.err().map(|_| app.agent.outside.access.clone());
+        let lock = |mode| std::fs::set_permissions(&app.config_dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        lock(0o700);
+        assert_eq!(got, Some(Some(renewed)));
+    }
+
     // Switched off, nobody is there; and the window that closed says so to `--mcp-window`.
     app.prefs.assistant.outside = false;
     app.take_outside(false);
@@ -582,9 +595,14 @@ fn send(a: &Access, body: &Value) -> TcpStream {
 
 /// A frame of a minimised window, which is not drawn, and what the window is told in it.
 fn unseen(app: &mut SpliceApp, closing: bool) -> Vec<egui::ViewportCommand> {
+    pass(app, Some(true), closing)
+}
+
+/// The same where the system says that it is minimised, or does not know.
+fn pass(app: &mut SpliceApp, minimised: Option<bool>, closing: bool) -> Vec<egui::ViewportCommand> {
     let mut input = egui::RawInput::default();
     let v = input.viewports.entry(egui::ViewportId::ROOT).or_default();
-    v.minimized = Some(true);
+    v.minimized = minimised;
     v.events.extend(closing.then_some(egui::ViewportEvent::Close));
     let mut out = egui::Context::default().run_ui(input, |ui| app.unseen_frame(ui.ctx(), false));
     out.textures_delta.clear();
@@ -612,7 +630,11 @@ fn what_is_done_in_a_minimised_window_is_kept() {
         unseen(&mut app, false);
         std::thread::sleep(Duration::from_millis(20));
     }
-    // Closed from the taskbar: the question is asked, where it can be seen.
+    // Closed from the taskbar: the question is asked, where it can be seen; also where the system
+    // does not say what is seen (Wayland).
+    let told = pass(&mut app, None, true);
+    assert!(told.contains(&egui::ViewportCommand::CancelClose), "{told:?}");
+    app.dialog = None;
     let told = unseen(&mut app, true);
     assert!(told.contains(&egui::ViewportCommand::CancelClose), "{told:?}");
     assert!(told.contains(&egui::ViewportCommand::Minimized(false)), "{told:?}");
@@ -622,6 +644,15 @@ fn what_is_done_in_a_minimised_window_is_kept() {
     assert!(e.contains("a dialog is open"), "{e}");
     one(&mut app, &a, "get_project", json!({})).expect("a look");
     app.dialog = None;
+    // Nor between the answer to that question and what it leads to.
+    app.pending.push(Command::Save);
+    let b = a.clone();
+    let t = std::thread::spawn(move || call(&b, "add_marker", marker("Two")));
+    std::thread::sleep(Duration::from_millis(300));
+    unseen(&mut app, false);
+    assert_eq!(markers(&app), 1);
+    app.pending.clear();
+    meanwhile(&mut app, move || t.join().unwrap()).expect("made");
 
     // Ended with nothing asked, by the system: the last change is kept too.
     app.prefs.autosave_seconds = 0;
@@ -679,7 +710,7 @@ fn windows_that_share_the_settings_do_not_shut_each_other_out() {
     let status = |a: &Access| post(a, "POST /mcp", &head(a, &ping), &ping).0;
     assert_eq!(status(&b), 200);
 
-    // A third that waits for a port, and the switch is turned off elsewhere meanwhile.
+    // A third that waits for a port.
     let mut third = common::app(&dir);
     third.prefs.assistant.outside = true;
     third.agent.outside.access = None;
@@ -693,24 +724,37 @@ fn windows_that_share_the_settings_do_not_shut_each_other_out() {
     assert!(third.agent.outside.trouble.is_some());
     drop(taken);
     std::fs::write(third.config_dir.join("mcp.json"), serde_json::to_vec(&b).unwrap()).unwrap();
-    let mut prefs = splice_app::prefs::Prefs::load(&third.config_dir);
-    prefs.assistant.outside = false;
-    prefs.save(&third.config_dir).unwrap();
 
     // The first lets in who has the new token, and nobody with the old one.
-    std::thread::sleep(Duration::from_millis(5_100));
+    // (Looked at every few seconds.)
+    std::thread::sleep(Duration::from_millis(3_100));
     first.take_outside(false);
     assert_eq!((status(&a), status(&Access { token: b.token.clone(), ..a.clone() })), (401, 200));
-    third.take_outside(false);
-    assert!(!third.agent.outside.is_open() && !third.prefs.assistant.outside);
 
-    // The first closes: the file goes on naming the second, until that closes as well.
-    first.prefs.assistant.outside = false;
-    first.take_outside(false);
-    assert_eq!(Access::load(&first.config_dir), Some(b));
-    second.prefs.assistant.outside = false;
-    second.take_outside(false);
+    // The first closes: the file goes on naming the second, until that closes as well. Then the
+    // third is there, though it is minimised and does nothing else.
+    first.on_exit();
+    assert_eq!(Access::load(&first.config_dir), Some(b.clone()));
+    second.on_exit();
     assert!(!Access::load(&second.config_dir).unwrap().open);
+    let until = Instant::now() + SOON;
+    while !third.agent.outside.is_open() {
+        assert!(Instant::now() < until, "nobody has taken over");
+        unseen(&mut third, false);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(Access::load(&third.config_dir).unwrap().open);
+
+    // Switched off in one window it is off in all, and what they save about other things does
+    // not switch it on again.
+    let mut fourth = common::app(&dir);
+    fourth.prefs.assistant.outside = false;
+    fourth.take_outside(false);
+    third.save_prefs();
+    assert!(!splice_app::prefs::Prefs::load(&third.config_dir).assistant.outside);
+    std::thread::sleep(Duration::from_millis(3_100));
+    unseen(&mut third, false);
+    assert!(!third.agent.outside.is_open() && !third.prefs.assistant.outside);
 }
 
 #[test]
@@ -762,6 +806,9 @@ fn an_undo_takes_back_only_what_the_program_did() {
     let rate = splice_model::FrameRate::new(24, 1).unwrap();
     app.run(Command::NewProject { name: "New".into(), width: 640, height: 360, rate }).unwrap();
     app.dialog = None;
+    app.replace_document(splice_app::document::Document::from_valid(app.doc.project().clone()));
+    let e = one(&mut app, &a, "save_project", json!({ "path": dir.join("wrong.splice").display().to_string() }));
+    assert!(e.unwrap_err().contains("Another project or sequence is open") && !dir.join("wrong.splice").exists());
     app.replace_document(splice_app::document::Document::from_valid(app.doc.project().clone()));
     let e = one(&mut app, &a, "add_marker", marker("Lost")).unwrap_err();
     assert!(e.contains("Another project or sequence is open"), "{e}");
