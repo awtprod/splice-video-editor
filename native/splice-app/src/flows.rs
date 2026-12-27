@@ -139,9 +139,15 @@ impl SpliceApp {
         guard.check(&crate::interchange::premiere_backup(&foreign.path), None)?;
         // A project is saved whole, whatever nest is open.
         let project = self.doc.root_project()?;
+        let base = self.doc.base_dir().map(Path::to_path_buf);
         let shown = foreign.path.display().to_string();
         self.interchange = Some(crate::interchange::Job::spawn(format!("Saving {shown}"), move || {
-            Outcome::PremiereSaved(crate::interchange::save_premiere(&project, &foreign.path, foreign.index))
+            Outcome::PremiereSaved(crate::interchange::save_premiere_in(
+                &project,
+                &foreign.path,
+                foreign.index,
+                base.as_deref(),
+            ))
         }));
         self.notify(format!("Saving back to {shown}…"));
         Ok(())

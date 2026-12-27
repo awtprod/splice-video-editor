@@ -42,16 +42,21 @@ fn quote(path: &str) -> String {
     out
 }
 
+fn hex_digit(b: u8) -> Option<u8> {
+    (b as char).to_digit(16).map(|d| d as u8)
+}
+
 fn unquote(path: &str) -> String {
     let b = path.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
+        // The two digits are read as bytes: a `%` before a multi-byte letter is not a cut in it.
         if b[i] == b'%'
             && i + 3 <= b.len()
-            && let Ok(v) = u8::from_str_radix(&path[i + 1..i + 3], 16)
+            && let (Some(hi), Some(lo)) = (hex_digit(b[i + 1]), hex_digit(b[i + 2]))
         {
-            out.push(v);
+            out.push(hi << 4 | lo);
             i += 3;
             continue;
         }
@@ -59,6 +64,54 @@ fn unquote(path: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// How the desktop editor saves a Premiere project: a media item's own file path is the file
+/// (the web server and the command line instead take only `/media/` and `/assets/` URLs inside
+/// their roots, see [`Roots`]). A name is never decoded or cut at `?`, `#` or `%`: those are
+/// legal in file names, and a Linux path that begins `/media/` (where USB drives are mounted) is
+/// an ordinary one.
+#[derive(Debug, Clone, Default)]
+pub struct LocalFiles {
+    /// The folder relative media paths are under: the project's.
+    pub base: Option<PathBuf>,
+    /// The folder of the Premiere project written: new media gets its path relative to it.
+    pub project_dir: Option<PathBuf>,
+}
+
+impl LocalFiles {
+    /// The name a media item gives its own file: the original's when `src` is a proxy it came
+    /// with, else `path`, else `src`. An attached proxy is never the file written.
+    pub fn own_name(m: &serde_json::Map<String, Json>) -> Option<String> {
+        let text = |k: &str| m.get(k).and_then(Json::as_str).filter(|s| !s.is_empty());
+        let src = text("src");
+        let original = text("originalSrc").filter(|o| Some(*o) != src);
+        original.or(text("path")).or(src).map(str::to_string)
+    }
+
+    /// `name` as a path: `file://` and the `\\?\` of Windows verbatim paths go, a relative one is
+    /// under the project's folder. `None` when it is relative and no folder is known.
+    pub fn path_of(&self, name: &str) -> Option<PathBuf> {
+        let name = name.strip_prefix("file://").unwrap_or(name);
+        let p = PathBuf::from(splice_model::paths::plain_text(name));
+        if p.is_absolute() { Some(p) } else { self.base.as_ref().map(|b| b.join(p)) }
+    }
+
+    /// The file media item `m` stands for, refused by name when it has none or it is missing.
+    pub fn file(&self, m: &serde_json::Map<String, Json>) -> Result<PathBuf> {
+        let name = m.get("name").and_then(Json::as_str).filter(|n| !n.is_empty()).unwrap_or("A media item");
+        let own = Self::own_name(m).ok_or_else(|| Error::invalid(format!("\"{name}\" has no file to save")))?;
+        let path = self.path_of(&own).ok_or_else(|| {
+            Error::invalid(format!(
+                "\"{name}\": the file is named {own}, relative to a project folder that is not known; save the \
+                 project first or relink it"
+            ))
+        })?;
+        if !path.is_file() {
+            return Err(Error::invalid(format!("\"{name}\": the file {} is missing", path.display())));
+        }
+        Ok(path)
+    }
 }
 
 impl Roots {
@@ -411,7 +464,11 @@ pub fn write_output(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .ok_or_else(|| Error::invalid(format!("{shown} names no file")))?;
-    if dest.exists() {
+    // A file that cannot even be looked at is not known to be Splice's to replace.
+    let exists = dest
+        .try_exists()
+        .map_err(|e| Error::invalid(format!("{shown} cannot be inspected ({e}); Splice will not replace it")))?;
+    if exists {
         for input in inputs {
             if same_file::is_same_file(dest, input).unwrap_or(true) {
                 return Err(Error::invalid(format!(
@@ -424,9 +481,11 @@ pub fn write_output(
     if is_library_name(&name) {
         return Err(Error::invalid(format!("{shown} is part of a Resolve library, which Splice does not write")));
     }
-    if dest.exists() {
+    if exists {
         let mut head = [0u8; 16];
-        let n = std::fs::File::open(dest).and_then(|mut f| std::io::Read::read(&mut f, &mut head)).unwrap_or(0);
+        let n = std::fs::File::open(dest)
+            .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
+            .map_err(|e| Error::invalid(format!("{shown} cannot be read ({e}); Splice will not replace it")))?;
         let head = &head[..n];
         let refused = head.starts_with(crate::resolve::source::SQLITE_MAGIC)
             || head.starts_with(b"PK")

@@ -768,39 +768,50 @@ pub struct Movie {
     pub timecode_format: i64,
 }
 
+fn damaged() -> Error {
+    Error::invalid("malformed box in movie container")
+}
+
+/// `a + b` for offsets read from a movie file: a hostile one is an error, never a wrap.
+fn plus(a: usize, b: usize) -> Result<usize> {
+    a.checked_add(b).ok_or_else(damaged)
+}
+
+fn bytes_at(d: &[u8], at: usize, n: usize) -> Result<&[u8]> {
+    d.get(at..plus(at, n)?).ok_or_else(damaged)
+}
+
 fn be32(d: &[u8], at: usize) -> Result<u32> {
-    d.get(at..at + 4)
-        .map(|b| u32::from_be_bytes(b.try_into().expect("4")))
-        .ok_or_else(|| Error::invalid("malformed box in movie container"))
+    Ok(u32::from_be_bytes(bytes_at(d, at, 4)?.try_into().expect("4")))
 }
 
 fn be16(d: &[u8], at: usize) -> Result<u16> {
-    d.get(at..at + 2)
-        .map(|b| u16::from_be_bytes(b.try_into().expect("2")))
-        .ok_or_else(|| Error::invalid("malformed box in movie container"))
+    Ok(u16::from_be_bytes(bytes_at(d, at, 2)?.try_into().expect("2")))
 }
 
+fn be64(d: &[u8], at: usize) -> Result<u64> {
+    Ok(u64::from_be_bytes(bytes_at(d, at, 8)?.try_into().expect("8")))
+}
+
+/// The boxes in `d[start..end]`: kind, where the body starts and where the box ends.
 fn boxes(d: &[u8], start: usize, end: usize) -> Result<Vec<([u8; 4], usize, usize)>> {
     let mut out = Vec::new();
     let mut off = start;
-    while off + 8 <= end {
-        let mut size = be32(d, off)? as u64;
-        let kind: [u8; 4] = d[off + 4..off + 8].try_into().expect("4");
-        let mut body = off + 8;
-        if size == 1 {
-            size = d
-                .get(body..body + 8)
-                .map(|b| u64::from_be_bytes(b.try_into().expect("8")))
-                .ok_or_else(|| Error::invalid("malformed box in movie container"))?;
-            body += 8;
-        } else if size == 0 {
-            size = (end - off) as u64;
+    while plus(off, 8)? <= end {
+        let size = be32(d, off)? as u64;
+        let kind: [u8; 4] = bytes_at(d, off + 4, 4)?.try_into().expect("4");
+        // The header is 8 bytes, 16 when the size is a 64-bit number after the kind.
+        let (size, header) = match size {
+            1 => (be64(d, off + 8)?, 16u64),
+            0 => ((end - off) as u64, 8),
+            n => (n, 8),
+        };
+        if size < header {
+            return Err(damaged());
         }
-        if size < 8 || off as u64 + size > end as u64 {
-            return Err(Error::invalid("malformed box in movie container"));
-        }
-        out.push((kind, body, off + size as usize));
-        off += size as usize;
+        let box_end = (off as u64).checked_add(size).filter(|e| *e <= end as u64).ok_or_else(damaged)? as usize;
+        out.push((kind, off + header as usize, box_end));
+        off = box_end;
         if out.len() > 100_000 {
             return Err(Error::invalid("too many boxes in movie container"));
         }
@@ -817,6 +828,58 @@ fn find_box(d: &[u8], start: usize, end: usize, path: &[&[u8; 4]]) -> Result<Opt
         }
     }
     Ok(Some(span))
+}
+
+/// The most of a movie file that is read: its `moov` box (the sample tables), which is a few
+/// megabytes for hours of picture. The pictures and sound are never read.
+const MAX_MOOV: u64 = 256 << 20;
+
+/// The body of the first top-level `moov` box of `file`, walking the top-level boxes by seeking
+/// past each one.
+fn read_moov(file: &mut std::fs::File, len: u64) -> Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let unreadable = |e: std::io::Error| Error::invalid(format!("Media file is unavailable ({e})"));
+    let mut pos = 0u64;
+    for _ in 0..100_000 {
+        let left = len.saturating_sub(pos);
+        if left < 8 {
+            break;
+        }
+        let mut head = [0u8; 16];
+        file.seek(SeekFrom::Start(pos)).map_err(unreadable)?;
+        file.read_exact(&mut head[..8]).map_err(unreadable)?;
+        let mut size = u32::from_be_bytes(head[..4].try_into().expect("4")) as u64;
+        let mut header = 8u64;
+        if size == 1 {
+            if left < 16 {
+                return Err(damaged());
+            }
+            file.read_exact(&mut head[8..]).map_err(unreadable)?;
+            size = u64::from_be_bytes(head[8..].try_into().expect("8"));
+            header = 16;
+        } else if size == 0 {
+            size = left;
+        }
+        if size < header || size > left {
+            return Err(damaged());
+        }
+        if &head[4..8] == b"moov" {
+            let body = size - header;
+            if body > MAX_MOOV {
+                return Err(Error::invalid(format!(
+                    "the movie's index is {} MiB, more than the {} MiB Splice reads",
+                    body >> 20,
+                    MAX_MOOV >> 20
+                )));
+            }
+            let mut out = vec![0u8; body as usize];
+            file.seek(SeekFrom::Start(pos + header)).map_err(unreadable)?;
+            file.read_exact(&mut out).map_err(unreadable)?;
+            return Ok(out);
+        }
+        pos += size;
+    }
+    Err(Error::invalid("not an MP4/MOV file"))
 }
 
 struct Trak {
@@ -853,27 +916,27 @@ fn read_trak(d: &[u8], start: usize, end: usize) -> Result<Trak> {
     };
     let media = find_box(d, start, end, &[b"mdia"])?.ok_or_else(|| Error::invalid("movie track has no mdia box"))?;
     if let Some(h) = find_box(d, media.0, media.1, &[b"hdlr"])? {
-        t.handler = d.get(h.0 + 8..h.0 + 12).ok_or_else(|| Error::invalid("malformed hdlr"))?.try_into().expect("4");
+        t.handler = bytes_at(d, plus(h.0, 8)?, 4)?.try_into().expect("4");
     }
     if let Some(m) = find_box(d, media.0, media.1, &[b"mdhd"])? {
         let v = *d.get(m.0).ok_or_else(|| Error::invalid("malformed mdhd"))?;
-        t.timescale = be32(d, m.0 + if v != 0 { 20 } else { 12 })?;
+        t.timescale = be32(d, plus(m.0, if v != 0 { 20 } else { 12 })?)?;
     }
     let table = find_box(d, media.0, media.1, &[b"minf", b"stbl"])?
         .ok_or_else(|| Error::invalid("movie track has no sample table"))?;
     if let Some(stsd) = find_box(d, table.0, table.1, &[b"stsd"])? {
-        let entry = stsd.0 + 8;
-        let entry_end = entry + be32(d, entry)? as usize;
-        t.format = d.get(entry + 4..entry + 8).ok_or_else(|| Error::invalid("malformed stsd"))?.try_into().expect("4");
+        let entry = plus(stsd.0, 8)?;
+        let entry_end = plus(entry, be32(d, entry)? as usize)?;
+        t.format = bytes_at(d, plus(entry, 4)?, 4)?.try_into().expect("4");
         match &t.handler {
             b"vide" => {
-                t.width = be16(d, entry + 32)?;
-                t.height = be16(d, entry + 34)?;
-                for (k, body, _) in boxes(d, entry + 86, entry_end.min(d.len()))? {
+                t.width = be16(d, plus(entry, 32)?)?;
+                t.height = be16(d, plus(entry, 34)?)?;
+                for (k, body, _) in boxes(d, plus(entry, 86)?, entry_end.min(d.len()))? {
                     if &k != b"fiel" {
                         continue;
                     }
-                    let (fields, detail) = (*d.get(body).unwrap_or(&0), *d.get(body + 1).unwrap_or(&0));
+                    let (fields, detail) = (*d.get(body).unwrap_or(&0), *d.get(plus(body, 1)?).unwrap_or(&0));
                     t.field_order = if fields != 2 {
                         0
                     } else if [1, 9].contains(&detail) {
@@ -887,27 +950,27 @@ fn read_trak(d: &[u8], start: usize, end: usize) -> Result<Trak> {
                 }
             }
             b"soun" => {
-                if be16(d, entry + 16)? == 2 {
+                if be16(d, plus(entry, 16)?)? == 2 {
                     return Err(Error::invalid("version 2 audio sample descriptions are not supported"));
                 }
-                t.channels = be16(d, entry + 24)?;
-                t.rate = be16(d, entry + 32)?;
+                t.channels = be16(d, plus(entry, 24)?)?;
+                t.rate = be16(d, plus(entry, 32)?)?;
             }
-            b"tmcd" => t.drop = be32(d, entry + 20)? & 1 != 0,
+            b"tmcd" => t.drop = be32(d, plus(entry, 20)?)? & 1 != 0,
             _ => {}
         }
     }
     if let Some(s) = find_box(d, table.0, table.1, &[b"stts"])? {
-        t.runs = be32(d, s.0 + 4)?;
-        t.delta = be32(d, s.0 + 12)?;
+        t.runs = be32(d, plus(s.0, 4)?)?;
+        t.delta = be32(d, plus(s.0, 12)?)?;
     }
     if let Some(s) = find_box(d, table.0, table.1, &[b"stsz"])? {
-        t.samples = be32(d, s.0 + 8)?;
+        t.samples = be32(d, plus(s.0, 8)?)?;
     }
     if let Some(c) = find_box(d, table.0, table.1, &[b"stco"])? {
-        t.first_chunk = be32(d, c.0 + 8)? as u64;
+        t.first_chunk = be32(d, plus(c.0, 8)?)? as u64;
     } else if let Some(c) = find_box(d, table.0, table.1, &[b"co64"])? {
-        t.first_chunk = d.get(c.0 + 8..c.0 + 16).map(|b| u64::from_be_bytes(b.try_into().expect("8"))).unwrap_or(0);
+        t.first_chunk = be64(d, plus(c.0, 8)?).unwrap_or(0);
     }
     Ok(t)
 }
@@ -934,16 +997,17 @@ fn timecode_format(frame_rate: i64, drop: bool) -> Option<i64> {
 pub fn probe_movie(path: &Path) -> Result<Movie> {
     let suffix = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     if suffix != "mp4" && suffix != "mov" {
-        return Err(super::not_saved(&format!("New .{suffix} media")));
+        return Err(super::not_saved(&format!(
+            "New .{suffix} media ({})",
+            path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
+        )));
     }
-    let meta = std::fs::metadata(path).map_err(|e| Error::invalid(format!("Media file is unavailable ({e})")))?;
-    if meta.len() > 64 << 30 {
-        return Err(Error::invalid("media file is too large to read"));
-    }
-    let d = std::fs::read(path).map_err(|e| Error::invalid(format!("Media file is unavailable ({e})")))?;
-    let moov = find_box(&d, 0, d.len(), &[b"moov"])?.ok_or_else(|| Error::invalid("not an MP4/MOV file"))?;
+    let unavailable = |e: std::io::Error| Error::invalid(format!("Media file is unavailable ({e})"));
+    let mut file = std::fs::File::open(path).map_err(unavailable)?;
+    let len = file.metadata().map_err(unavailable)?.len();
+    let d = read_moov(&mut file, len)?;
     let (mut video, mut audio, mut start_tc, mut drop) = (None, None, 0u32, false);
-    for (k, body, end) in boxes(&d, moov.0, moov.1)? {
+    for (k, body, end) in boxes(&d, 0, d.len())? {
         if &k != b"trak" {
             continue;
         }
@@ -953,7 +1017,16 @@ pub fn probe_movie(path: &Path) -> Result<Movie> {
         } else if &t.handler == b"soun" && audio.is_none() {
             audio = Some(t);
         } else if &t.handler == b"tmcd" && t.first_chunk != 0 {
-            start_tc = be32(&d, t.first_chunk as usize)?;
+            // The timecode is the 4 bytes of the track's first sample, far from the index.
+            use std::io::{Read, Seek, SeekFrom};
+            if t.first_chunk.checked_add(4).is_none_or(|e| e > len) {
+                return Err(damaged());
+            }
+            let mut sample = [0u8; 4];
+            file.seek(SeekFrom::Start(t.first_chunk))
+                .and_then(|_| file.read_exact(&mut sample))
+                .map_err(unavailable)?;
+            start_tc = u32::from_be_bytes(sample);
             drop = t.drop;
         }
     }
@@ -968,20 +1041,25 @@ pub fn probe_movie(path: &Path) -> Result<Movie> {
     if (tps * v.delta as i128) % v.timescale as i128 != 0 {
         return Err(Error::invalid(format!("frame rate {}/{} is not a whole number of ticks", v.timescale, v.delta)));
     }
-    let frame_rate = (tps * v.delta as i128 / v.timescale as i128) as i64;
+    let frame_rate = i64::try_from(tps * v.delta as i128 / v.timescale as i128)
+        .map_err(|_| Error::invalid("movie video track has an impossible frame duration"))?;
     let tc = timecode_format(frame_rate, drop)
         .ok_or_else(|| Error::invalid(format!("no verified timecode format for a {frame_rate}-tick frame")))?;
     let codec = String::from_utf8_lossy(&v.format).into_owned();
+    let too_long = || Error::invalid("movie is longer than Premiere can hold");
+    let duration = (v.samples as i64).checked_mul(frame_rate).ok_or_else(too_long)?;
+    let start_ticks = (start_tc as i64).checked_mul(frame_rate).ok_or_else(too_long)?;
+    start_ticks.checked_add(duration).ok_or_else(too_long)?;
     Ok(Movie {
         width: v.width as i64,
         height: v.height as i64,
         frame_rate,
-        duration: v.samples as i64 * frame_rate,
+        duration,
         container: "mov",
         codec,
         audio: audio.map(|a| (a.rate as i64, a.channels as i64)),
         field_order: v.field_order,
-        start_ticks: start_tc as i64 * frame_rate,
+        start_ticks,
         timecode_format: tc,
     })
 }
@@ -1026,6 +1104,12 @@ pub struct Imported {
 
 /// `Project._import_video` for MP4/MOV: synthesize Premiere's object graph for a movie file.
 pub fn import_movie(doc: &mut Document, path: &Path) -> Result<Imported> {
+    import_movie_in(doc, path, None)
+}
+
+/// [`import_movie`] with the folder the Premiere project is in, which the media's relative
+/// path is given from (else the folder this program runs in).
+pub fn import_movie_in(doc: &mut Document, path: &Path, project_dir: Option<&Path>) -> Result<Imported> {
     const STREAM: &str = "a36e4719-3ec6-4a0c-ab11-8b4aab377aa5";
     let m = probe_movie(path)?;
     let (label_index, label_color) = if m.audio.is_none() { (0, 11405886) } else { (1, 6769408) };
@@ -1034,7 +1118,10 @@ pub fn import_movie(doc: &mut Document, path: &Path) -> Result<Imported> {
         std::fs::canonicalize(path).map_err(|e| Error::invalid(format!("Media file is unavailable ({e})")))?;
     // As Premiere writes it (`C:\x`), not as Windows resolves it (`\\?\C:\x`).
     let file_path = splice_model::paths::plain(&resolved).to_string_lossy().into_owned();
-    let project_dir = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_else(|_| "/".into());
+    let project_dir = match project_dir {
+        Some(d) => splice_model::paths::plain_text(&d.to_string_lossy()),
+        None => std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_else(|_| "/".into()),
+    };
     let content_state = uuid4();
     // VideoStream (MOVIE_STREAM_PROFILES).
     let movie_cs = "{\"baseColorProfile\":{\"colorProfileData\":\"AQAAAP////8=\",\"colorProfileName\":\"BT.709,32f,Display-Referred\"},\"baseProfileType\":1}";

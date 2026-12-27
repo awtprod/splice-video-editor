@@ -347,9 +347,27 @@ pub fn premiere_backup(path: &Path) -> PathBuf {
 /// rename; the first time, `dest` is copied aside first ([`premiere_backup`]). A refusal writes
 /// nothing.
 pub fn save_premiere(project: &ValidProject, dest: &Path, index: i64) -> Result<PathBuf, String> {
+    save_premiere_in(project, dest, index, None)
+}
+
+/// [`save_premiere`] for a project whose folder is `base` (relative media paths are under it;
+/// else the Premiere project's own folder). A media item's own file is the file written, as the
+/// desktop editor holds it (nothing is written beside it: the project only names the file).
+pub fn save_premiere_in(
+    project: &ValidProject,
+    dest: &Path,
+    index: i64,
+    base: Option<&Path>,
+) -> Result<PathBuf, String> {
     let value = splice_model::migrate::export_reference(project);
-    let bytes = splice_nleprojects::premiere::save_project(&value, &splice_nleprojects::cli::Roots::default())
-        .map_err(|e| format!("Premiere cannot take this project: {e}"))?;
+    let folder = std::path::absolute(dest).ok().and_then(|d| d.parent().map(Path::to_path_buf));
+    let local = splice_nleprojects::cli::LocalFiles {
+        base: base.map(Path::to_path_buf).or_else(|| folder.clone()),
+        project_dir: folder,
+    };
+    let bytes =
+        splice_nleprojects::premiere::save_project_in(&value, &splice_nleprojects::cli::Roots::default(), Some(&local))
+            .map_err(|e| format!("Premiere cannot take this project: {e}"))?;
     ensure_backup(dest)?;
     let check = |b: &[u8]| splice_nleprojects::premiere::open_project(b, index, &Default::default()).map(|_| ());
     splice_nleprojects::cli::write_output(dest, &bytes, &[], splice_nleprojects::cli::Output::Premiere, &check)
