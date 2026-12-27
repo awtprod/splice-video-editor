@@ -40,7 +40,8 @@ impl Reads {
         let mut guard = Guard::default();
         for (i, p) in self.levels.iter().enumerate() {
             guard.add(&Guard::since(before.map(|b| &*b.levels[i]), p, base, &self.open, &|m| {
-                crate::document::resolve_media(m, base).map(|f| f.path).into_iter().collect()
+                let plays = crate::document::resolve_media(m, base).map(|f| f.path);
+                plays.into_iter().chain(crate::raw_attached::files(m, base)).collect()
             }));
         }
         guard

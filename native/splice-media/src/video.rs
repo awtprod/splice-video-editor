@@ -1323,6 +1323,11 @@ impl VideoDecoder {
         }
     }
 
+    /// How large a picture of `size` is shown: a proxy's are as large as what they stand for.
+    fn shown_as(&self, size: (u32, u32)) -> (u32, u32) {
+        self.stands_for.filter(|_| size == self.own_size).map_or(size, |o| o.size)
+    }
+
     fn convert(&mut self, frame: ff::frame::Video, frame_number: u64, pts: i64) -> Result<VideoFrame> {
         let props = ffi::frame_props(&frame);
         let api = self.hw.as_ref().map(|h| h.api).unwrap_or(HwApi::Vaapi);
@@ -1342,7 +1347,7 @@ impl VideoDecoder {
                 layout,
                 decoded_format,
                 (width, height),
-                (0, (width, height)),
+                (0, self.shown_as((width, height))),
                 &props,
                 frame_number,
                 pts,
@@ -1374,8 +1379,7 @@ impl VideoDecoder {
         } else {
             (picture, size)
         };
-        // A proxy's pictures are as large as what they stand for.
-        let whole = (halvings, self.stands_for.filter(|_| size == self.own_size).map_or(size, |o| o.size));
+        let whole = (halvings, self.shown_as(size));
         Ok(self.finish(Pixels::Cpu(picture), layout, decoded_format, small, whole, &props, frame_number, pts, decoder))
     }
 

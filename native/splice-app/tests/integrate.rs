@@ -514,6 +514,14 @@ fn aaf_turnover_from_the_dialog_linked_and_consolidated() {
     let json = splice_aaf::inspect::to_json(&comp);
     let tracks = json["tracks"].as_array().map_or(0, Vec::len);
     assert!(tracks >= 2, "sound tracks in the AAF: {json}");
+    // A file that came to be there after the name was chosen is not replaced.
+    let late = dir.join("late.aaf");
+    std::fs::write(&late, b"somebody's").unwrap();
+    let project = h.state().doc.project().clone();
+    let settings = splice_app::interchange::AafSettings { path: late.clone(), ..s.clone() };
+    let e = splice_app::interchange::turnover(&project, None, &settings).unwrap_err();
+    assert!(e.contains("appeared"), "{e}");
+    assert_eq!(std::fs::read(&late).unwrap(), b"somebody's");
     // Consolidated with handles: mono WAVs beside it.
     h.state_mut().dialog = None;
     s.consolidate = true;
@@ -996,6 +1004,14 @@ fn a_sound_that_cuts_in_premiere_under_its_pictures_transition_opens_as_a_cut() 
     }
 }
 
+/// Every save of a different version leaves a copy of it beside the file (as many as the
+/// editor keeps): this test saves hundreds over one file, and clears them as it goes.
+fn forget_copies(file: &Path) {
+    for n in 1..=splice_app::interchange::BACKUP_COPIES {
+        let _ = std::fs::remove_file(splice_app::interchange::premiere_backup_numbered(file, n));
+    }
+}
+
 #[test]
 fn a_premiere_project_saved_back_untouched_keeps_every_transition() {
     const TICK: i64 = 254_016_000_000 * 1001 / 30000;
@@ -1045,6 +1061,7 @@ fn a_premiere_project_saved_back_untouched_keeps_every_transition() {
             marked += opened.clips.iter().filter(|c| c.audio_transition.is_some()).count();
             let what = format!("“{picture}” at {at:?} over “{sound}” at {under:?}");
             splice_app::interchange::save_premiere(&opened, &file, 1).unwrap_or_else(|e| panic!("{what}: {e}"));
+            forget_copies(&file);
             let saved = xml_of(&std::fs::read(&file).unwrap());
             for (kind, one) in [("Audio", sound), ("Video", picture)] {
                 let had = premiere_transitions(&xml, kind);
@@ -1067,6 +1084,7 @@ fn a_premiere_project_saved_back_untouched_keeps_every_transition() {
             std::fs::copy(&made, &file).unwrap();
             let opened = splice_app::interchange::open(&file, index, None).unwrap().project;
             splice_app::interchange::save_premiere(&opened, &file, index).unwrap_or_else(|e| panic!("{what}: {e}"));
+            forget_copies(&file);
             let [had, has] = [&made, &file].map(|f| xml_of(&std::fs::read(f).unwrap()));
             for kind in ["Audio", "Video"] {
                 assert_eq!(premiere_transitions(&has, kind), premiere_transitions(&had, kind), "{what}: {kind}");

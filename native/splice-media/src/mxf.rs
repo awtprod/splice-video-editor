@@ -133,7 +133,7 @@ fn parse_segment(v: &[u8]) -> Option<Segment> {
 
 /// Reads the index tables of an MXF file. `None` if it has none we can use.
 pub(crate) fn read_index(path: &Path) -> Option<MxfIndex> {
-    let mut f = std::fs::File::open(path).ok()?;
+    let mut f = crate::mov::open_plain(path)?;
     let size = f.metadata().ok()?.len();
     if size < 64 {
         return None;
@@ -157,7 +157,7 @@ pub(crate) fn read_index(path: &Path) -> Option<MxfIndex> {
         return None;
     }
     let (len, used) = ber(&rip[16..])?;
-    let body = rip.get(16 + used..16 + used + len as usize)?;
+    let body = rip.get(16 + used..)?.get(..usize::try_from(len).ok()?)?;
     // (BodySID u32, ByteOffset u64) pairs, then the overall length u32.
     let pairs = body.len().saturating_sub(4) / 12;
     let mut segments = Vec::new();
@@ -207,11 +207,12 @@ pub(crate) fn read_index(path: &Path) -> Option<MxfIndex> {
                 break;
             }
             let Some((l, u)) = ber(&data[at + 16..]) else { break };
-            let Some(v) = data.get(at + 16 + u..at + 16 + u + l as usize) else { break };
+            let value = usize::try_from(l).ok().and_then(|l| data.get(at + 16 + u..)?.get(..l));
+            let Some(v) = value else { break };
             if is_index_segment(key) {
                 segments.push(parse_segment(v)?);
             }
-            at += 16 + u + l as usize;
+            at += 16 + u + v.len();
         }
         partitions.push((offset, body_sid, essence));
     }

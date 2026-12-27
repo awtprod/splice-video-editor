@@ -44,6 +44,8 @@ struct Source {
     first: i64,
     /// The decoder has no more blocks.
     eof: bool,
+    /// The timeline sample after the stream's last one, once the decoder has come to it.
+    end: Option<i64>,
     /// A decoded block not yet (fully) placed, and how many of its frames are.
     pending: Option<(crate::frame::AudioBlock, usize)>,
 }
@@ -61,6 +63,7 @@ impl Source {
         self.buf.clear();
         self.first = at;
         self.eof = false;
+        self.end = None;
         self.pending = None;
         Ok(())
     }
@@ -82,6 +85,7 @@ impl Source {
                     Ok(Some(b)) => (b, 0),
                     Ok(None) => {
                         self.eof = true;
+                        self.end = Some(self.first + self.frames());
                         continue;
                     }
                     // One bad packet: its samples become silence (the next block's position
@@ -208,7 +212,7 @@ impl AudioReader {
                 out: Vec::new(),
             })
         };
-        let src = Source { dec, channels, buf: Vec::new(), first: 0, eof: false, pending: None };
+        let src = Source { dec, channels, buf: Vec::new(), first: 0, eof: false, end: None, pending: None };
         let mut r = AudioReader { src, in_rate, out_rate, resampling, pos: 0, ready: Vec::new() };
         r.seek(0)?;
         Ok(r)
@@ -276,9 +280,17 @@ impl AudioReader {
         }
     }
 
+    /// The sample (at the output rate) the stream's sound ends at, once a read has come to it: from
+    /// there on `read` gives silence that is not in the file.
+    pub fn sound_end(&self) -> Option<i64> {
+        let end = i128::from(self.src.end?) * i128::from(self.out_rate);
+        i64::try_from((end + i128::from(self.in_rate) - 1).div_euclid(i128::from(self.in_rate))).ok()
+    }
+
     /// Fills `out` (interleaved, [`AudioReader::channels`] per frame) with the next samples and
     /// advances. Always fills the whole buffer: silence before the stream starts and after it
-    /// ends. Returns whether any of it was past the stream's end.
+    /// ends. Returns whether any of it was past the stream's end (not: whether the file is read to
+    /// its end, which a resampler is well before the last of its sound comes out).
     pub fn read(&mut self, out: &mut [f32]) -> Result<bool> {
         let ch = self.src.channels;
         let frames = out.len() / ch;
@@ -289,9 +301,7 @@ impl AudioReader {
                 let at = (self.pos - src.first) as usize * ch;
                 out[..frames * ch].copy_from_slice(&src.buf[at..at + frames * ch]);
                 self.pos += frames as i64;
-                let ended = src.eof;
                 src.consume_to(self.pos);
-                Ok(ended)
             }
             Some(r) => {
                 while self.ready.len() < frames * ch {
@@ -318,9 +328,10 @@ impl AudioReader {
                 out[..frames * ch].copy_from_slice(&self.ready[..frames * ch]);
                 self.ready.drain(..frames * ch);
                 self.pos += frames as i64;
-                Ok(self.src.eof)
             }
         }
+        let (now, end) = (i128::from(self.pos) * i128::from(self.in_rate), self.src.end);
+        Ok(end.is_some_and(|end| now > i128::from(end) * i128::from(self.out_rate)))
     }
 }
 

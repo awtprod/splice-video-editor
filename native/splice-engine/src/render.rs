@@ -2317,8 +2317,9 @@ impl Engine {
         // picture of another shape than its proxies have. (The film itself shows it, elsewhere.)
         let size = crate::raw::media_size(m).filter(|_| proxy.of == StandInOf::Attached);
         let border = border.filter(|_| size.is_some());
-        if border.is_some() {
-            id = SourceId::without_border(id);
+        if let Some(size) = size {
+            // (One file can be attached to clips of different sizes.)
+            id = SourceId::shown_as(id, size, border.is_none());
         }
         let id = SourceId::with_color(id, &read);
         if let Some(g) = self.gpu_frames.get((id, n)) {

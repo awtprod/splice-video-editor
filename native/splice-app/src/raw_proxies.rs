@@ -345,7 +345,8 @@ pub(crate) fn looks_used(p: &Project, base: Option<&Path>) -> HashMap<Names, Vec
         for c in p.clips.iter().filter(|c| c.kind == ClipKind::Video) {
             let Some(m) = c.media_id.as_ref().and_then(|m| p.media_by_id(m)) else { continue };
             for m in files_of(p, m) {
-                let of = || is_raw(m).then(|| (Names::of(m, base), m));
+                // (The file's names, whatever is attached: the queue looks them up so.)
+                let of = || is_raw(m).then(|| (Names::of_file(m, base), m));
                 let Some((names, m)) = names.entry(m.id.as_str()).or_insert_with(of) else { continue };
                 let (look, _) = raw_proxy::look_of(Some(c), m);
                 let looks = all.entry(names.clone()).or_default();

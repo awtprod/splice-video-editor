@@ -266,3 +266,22 @@ fn a_roll_is_called_by_its_first_words() {
     assert_eq!(of(&"é".repeat(61), "roll"), Some("é".repeat(60) + "…"));
     assert_eq!((of("", "roll").as_deref(), of("Cast", "none"), roll_name("Cast", None)), (Some(""), None, None));
 }
+
+/// A caption ends within a day of the start, whichever of its start and length is changed.
+#[test]
+fn a_caption_ends_within_a_day() {
+    use splice_model::edit::captions::{CaptionPatch, add_caption, update_caption};
+    let ctx = CTX;
+    let secs = |s: f64| Time::from_secs_f64(s).unwrap();
+    let p = project(&[]);
+    let p = add_caption(&p, "c".into(), secs(10.0), ctx).unwrap().unwrap();
+    let patch = |start: Option<f64>, duration: Option<f64>| CaptionPatch {
+        text: None,
+        start: start.map(secs),
+        duration: duration.map(secs),
+    };
+    let late = update_caption(&p, "c", &patch(Some(86_000.0), Some(400.0)), ctx).unwrap().unwrap();
+    assert!(update_caption(&late, "c", &patch(None, Some(1000.0)), ctx).is_err());
+    assert!(update_caption(&late, "c", &patch(Some(86_200.0), None), ctx).is_err());
+    assert!(add_caption(&p, "d".into(), secs(86_399.0), ctx).is_err());
+}
