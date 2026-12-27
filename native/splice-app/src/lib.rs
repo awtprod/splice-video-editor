@@ -12,6 +12,7 @@ pub mod about;
 pub mod app;
 pub mod automation;
 pub mod background;
+pub mod balance_ui;
 pub mod caption_look;
 pub mod captions;
 pub mod clip_menu;

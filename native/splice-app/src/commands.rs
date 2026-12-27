@@ -242,6 +242,15 @@ pub enum Command {
     Paste(Action, Option<u64>),
     /// Paste the copied grade on these clips (one undo step).
     PasteGrade(Vec<ClipId>),
+    /// Finds values of a clip's Basic controls that balance its picture ([`crate::balance_ui`]).
+    AutoColour(ClipId),
+    /// Finds values that bring `clip` near to how `to` looks.
+    MatchColour {
+        clip: ClipId,
+        to: ClipId,
+    },
+    /// Stops either.
+    StopBalance,
     /// Read a `.cube` file as a clip's look.
     LoadLut(ClipId, PathBuf),
     /// A change of these clips' camera RAW settings (one undo step).
@@ -797,6 +806,9 @@ impl SpliceApp {
             Command::Analyse(id) => self.analyse(&id)?,
             Command::CancelAnalysis(id) => self.cancel_analysis(&id)?,
             Command::Track(e) => self.track_edit(e)?,
+            Command::AutoColour(id) => self.auto_colour(&id)?,
+            Command::MatchColour { clip, to } => self.match_colour(&clip, &to)?,
+            Command::StopBalance => self.stop_balance(),
             Command::CopyGrade(id) => {
                 let p = self.doc.project();
                 let c = p.clip(&id).cloned().ok_or("That clip is gone.")?;

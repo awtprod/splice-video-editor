@@ -204,6 +204,8 @@ pub struct ColourPage {
     /// The before/after split's position (0..1 across the monitor), when on.
     pub split: Option<f32>,
     before_cache: Option<(ValidProject, ClipId, ValidProject)>,
+    /// Auto balance and shot match.
+    pub balance: crate::balance_ui::Balance,
     pub curve: CurveKind,
     /// The curve point being dragged.
     point: Option<usize>,
@@ -375,6 +377,9 @@ impl SpliceApp {
             self.colour_order_ui(ui, &clip);
             // Basic controls, keyframeable.
             egui::CollapsingHeader::new("Basic").default_open(true).show(ui, |ui| {
+                if !self.is_adjustment(&clip) {
+                    self.balance_ui(ui, &clip);
+                }
                 ui.spacing_mut().slider_width = (ui.available_width() - 250.0).clamp(80.0, 220.0);
                 egui::Grid::new("colour-basic").num_columns(3).spacing([8.0, 4.0]).show(ui, |ui| {
                     for prop in PROPS.iter().filter(|p| p.group == Group::Grade) {

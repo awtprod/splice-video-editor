@@ -243,6 +243,15 @@ monitor and the export (`splice-render` `colour`).
   have no hue), and the two saturations multiply. Over a hue a curve goes straight from point to point
   and round from the last to the first, as hue vs saturation does; the other two are smooth, as the
   R/G/B curves are. In an HDR master they are refused as hue vs saturation is.
+- **Auto balance and shot match** (`balance`) measure up to 7 pictures over the part of a clip in use,
+  drawn small by an engine of their own without what is not the clip's grade, and look for ordinary
+  values of the Basic controls (damped least squares, by drawing again). `balance::auto`: black, white
+  and the middle of the picture under the clip's wheels, curves, secondaries and look, and a cast by the
+  pixels that are nearly grey at several brightnesses; without such pixels the colours are left alone.
+  `balance::near`: the brightnesses in seven parts and the cast of another clip as it is shown. Always
+  from the same start, so the answer does not depend on what the controls stood at. Black pictures and
+  bars do not count. Refused in words: black, even or offline pictures, titles, adjustment clips,
+  keyframes of a control that would be set, a bypassed grade.
 - **Secondary corrections** (`color.secondaries`, `secondary`; the reference has none): up to 8, in
   the list's order, after hue vs saturation and before the look LUT, so a look stays the last
   word. `grade.bypass` skips them.

@@ -272,3 +272,118 @@ fn an_adjustment_clip_tones_what_is_under_it() {
     assert_eq!(tone(&h, &over, "shadows"), Some(90.0));
     assert!(shown(&h)[0][1] > plain[0][1] + 10, "{plain:?} {:?}", shown(&h));
 }
+
+/// The tiles dark, flat and through a warm filter.
+fn spoilt() -> Vec<[f64; 3]> {
+    TILES.iter().map(|p| [0, 1, 2].map(|c| p[c] * [0.68, 0.55, 0.44][c])).collect()
+}
+
+fn wait_for_balance(h: &mut App<'_>) {
+    common::gui::step_until(h, "the search", |a| !a.colour.balance.busy());
+    settle(h);
+}
+
+fn said(h: &App<'_>) -> (String, bool) {
+    h.state().status.as_ref().map(|s| (s.text.clone(), s.error)).unwrap_or_default()
+}
+
+fn button(h: &mut App<'_>, label: &str) {
+    reveal(h, Role::Button, label);
+    h.get_by_role_and_label(Role::Button, label).click();
+    h.step();
+    h.step();
+}
+
+#[test]
+fn auto_balance_is_one_step_and_can_be_stopped() {
+    let _serial = serial();
+    let dir = common::scratch("grading-auto");
+    let file = tiles(&dir, "warm.mkv", &spoilt());
+    let Some((mut h, clips)) = opened(&dir, &[file]) else { return };
+    let clip = &clips[0];
+    // The user's own on top stays.
+    let own = splice_model::schema::ClipColor {
+        grade: serde_json::from_str(r#"{"gamma": [0, 0, 0.1, 0]}"#).unwrap(),
+        ..Default::default()
+    };
+    h.state_mut().run(Command::SetColour(clip.clone(), Some(Box::new(own.clone())))).unwrap();
+    settle(&mut h);
+    let (was, before) = (clip_of(&h, clip), depth(&h));
+    // Stopped, nothing is done.
+    button(&mut h, "Auto balance");
+    assert!(h.state().colour.balance.busy());
+    button(&mut h, "Stop");
+    assert!(!h.state().colour.balance.busy() && said(&h).0.starts_with("Stopped"), "{:?}", said(&h));
+    assert_eq!((clip_of(&h, clip), depth(&h)), (was.clone(), before));
+    // Let run: one step, greys are grey and the picture is brighter.
+    button(&mut h, "Auto balance");
+    wait_for_balance(&mut h);
+    assert!(said(&h).0.starts_with("Balanced warm.mkv: exposure +"), "{:?}", said(&h));
+    let color = clip_of(&h, clip).color.unwrap();
+    assert!(color.exposure.unwrap() > 0.4 && color.temperature.unwrap() < -10.0, "{color:?}");
+    assert_eq!((color.grade.clone(), depth(&h)), (own.grade, before + 1));
+    // Again: nothing to do, no step.
+    h.state_mut().run(Command::AutoColour(clip.clone())).unwrap();
+    wait_for_balance(&mut h);
+    assert!(said(&h).0.contains("nothing to change") && depth(&h) == before + 1, "{:?}", said(&h));
+    h.state_mut().run(Command::Action(Action::Undo)).unwrap();
+    assert_eq!(clip_of(&h, clip), was);
+    // A change of the clip meanwhile is not written over.
+    h.state_mut().run(Command::AutoColour(clip.clone())).unwrap();
+    h.state_mut().run(Command::Key { clip: clip.clone(), prop: "tint", edit: KeyEdit::Value(9.0) }).unwrap();
+    wait_for_balance(&mut h);
+    assert!(said(&h).1 && said(&h).0.contains("changed while"), "{:?}", said(&h));
+    assert_eq!(clip_of(&h, clip).color.unwrap().exposure, None);
+    // What cannot be: in words, and nothing starts.
+    h.state_mut().run(Command::Key { clip: clip.clone(), prop: "exposure", edit: KeyEdit::Animate(true) }).unwrap();
+    let no = h.state_mut().run(Command::AutoColour(clip.clone())).unwrap_err();
+    assert!(no.contains("keyframes of its exposure") && !h.state().colour.balance.busy(), "{no}");
+    h.state_mut().run(Command::NewAdjustment { lane: None, at: Time::ZERO }).unwrap();
+    let over = h.state().doc.project().clips.iter().find(|c| !clips.contains(&c.id)).unwrap().id.clone();
+    let no = h.state_mut().run(Command::MatchColour { clip: clip.clone(), to: over }).unwrap_err();
+    assert!(no.contains("keyframes of its exposure") || no.contains("no picture of its own"), "{no}");
+}
+
+#[test]
+fn a_shot_is_matched_to_one_chosen_on_the_timeline() {
+    let _serial = serial();
+    let dir = common::scratch("grading-match");
+    let files = [tiles(&dir, "warm.mkv", &spoilt()), tiles(&dir, "good.mkv", &TILES)];
+    let Some((mut h, clips)) = opened(&dir, &files) else { return };
+    let warm = shown(&h);
+    h.state_mut().run(Command::Seek(Time::from_secs_f64(5.0).unwrap())).unwrap();
+    settle(&mut h);
+    let good = shown(&h);
+    h.state_mut().run(Command::Seek(Time::ZERO)).unwrap();
+    settle(&mut h);
+    let far = |a: &[[i32; 3]]| {
+        (0..4).flat_map(|i| (0..3).map(move |c| (i, c))).map(|(i, c)| (a[i][c] - good[i][c]).abs()).max()
+    };
+    let before = depth(&h);
+    for way in ["The clip after", "Choose on the timeline…"] {
+        button(&mut h, "Match to");
+        button(&mut h, way);
+        if way.starts_with("Choose") {
+            assert!(h.query_by_label("Click the clip to match to on the timeline.").is_some());
+            h.state_mut().run(Command::Select(vec![clips[1].clone()], SelectMode::Replace)).unwrap();
+            h.step();
+        }
+        assert!(h.state().colour.balance.busy(), "{way}: {:?}", said(&h));
+        assert_eq!(h.state().primary_clip().as_ref(), Some(&clips[0]), "{way}: the selection is back");
+        wait_for_balance(&mut h);
+        assert!(said(&h).0.starts_with("Matched warm.mkv to good.mkv: "), "{:?}", said(&h));
+        assert_eq!(depth(&h), before + 1, "{way}");
+        assert!(far(&shown(&h)) < Some(16) && far(&warm) > Some(40), "{way}: {:?} for {good:?}", shown(&h));
+        h.state_mut().run(Command::Action(Action::Undo)).unwrap();
+        settle(&mut h);
+    }
+    // Given up.
+    button(&mut h, "Match to");
+    button(&mut h, "Choose on the timeline…");
+    button(&mut h, "Cancel");
+    h.state_mut().run(Command::Select(vec![clips[1].clone()], SelectMode::Replace)).unwrap();
+    settle(&mut h);
+    assert!(!h.state().colour.balance.busy());
+    let no = h.state_mut().run(Command::MatchColour { clip: clips[0].clone(), to: clips[0].clone() }).unwrap_err();
+    assert!(no.contains("another clip"), "{no}");
+}
