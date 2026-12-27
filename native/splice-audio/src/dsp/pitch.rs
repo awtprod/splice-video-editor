@@ -6,8 +6,8 @@
 //! interpolation, its cutoff lowered when `r` is over 1 so nothing folds back). It therefore
 //! drifts away from where it should be; when it is [`DRIFT`] off, it jumps back to the place, near
 //! where it should be, that sounds most like where it is (the largest normalized cross-correlation
-//! over 10 ms, as WSOLA aligns its grains: W. Verhelst and S. Roucos, "High quality time-scale
-//! modification for speech", ICASSP 1986), with an 8 ms cross-fade between two parts that match.
+//! over 10 ms, after S. Roucos and A. Wilgus, "High quality time-scale modification for speech",
+//! ICASSP 1985, and WSOLA), with an 8 ms cross-fade between two parts that match.
 //!
 //! All channels jump together, so the image holds. The delay is fixed ([`latency`]) and the mixer
 //! makes it good; the sound itself is within [`DRIFT`] and the jump's reach (25 ms) of its time.
