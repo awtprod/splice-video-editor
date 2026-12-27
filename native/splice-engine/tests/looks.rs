@@ -48,6 +48,16 @@ fn writing(dir: &Path) -> PathBuf {
     plate(dir, "writing", [f, f, f])
 }
 
+/// The writing in a corner, larger (squares of 8 pixels): a lens correction moves it far.
+/// The second: nothing written there, and as much light (half of white is code 180).
+fn cornered(dir: &Path) -> (PathBuf, PathBuf) {
+    let of = |name, inside| {
+        let f = format!("if(between(X,48,127)*between(Y,28,75),{inside},110)");
+        plate(dir, name, [&f, &f, &f])
+    };
+    (of("cornered", "255*mod(floor(X/8)+floor((Y+4)/8),2)"), of("blank", "180"))
+}
+
 /// One grey all over.
 fn flat(dir: &Path, grey: u8) -> PathBuf {
     let g = grey.to_string();
@@ -226,32 +236,43 @@ fn each() -> Vec<(&'static str, Value)> {
 fn what_is_hidden_stays_hidden_under_every_one_of_them() {
     let Some(gpu) = common::gpu() else { return };
     let dir = tm::scratch("looks-hidden");
-    let (path, below) = (writing(&dir), flat(&dir, 60));
+    let ((path, blank), below) = (cornered(&dir), flat(&dir, 60));
     let mut e = Engine::new(&gpu, EngineOptions::default());
-    let window = json!({"shape": "rectangle", "x": 50, "y": 50, "width": 40, "height": 44, "feather": 0});
-    for (what, f) in each() {
+    // Two pixels larger than the writing all round.
+    let (x, y) = (100.0 * 88.0 / 320.0, 100.0 * 52.0 / 180.0);
+    let window = json!({"shape": "rectangle", "x": x, "y": y, "width": 100.0 * 84.0 / 320.0,
+        "height": 100.0 * 52.0 / 180.0, "feather": 0});
+    let wide = ("a wide glow", json!({"glow": {"amount": 200, "size": 3, "threshold": 0}}));
+    for (what, f) in each().into_iter().chain([wide]) {
         let open = read(&draw(&mut e, &gpu, &over(&below, &path, finish(f.clone()))));
-        assert!(what == "mosaic" || open > 0.03, "{what}: the writing itself: {open}");
+        assert!(open > 0.005, "{what}: the writing itself: {open}");
         for by in [json!({"mosaic": 25}), json!({"blur": 12})] {
             for bypass in [false, true] {
                 let color = json!({"grade": {"bypass": bypass},
                     "secondaries": [{"id": 1, "window": window, "correction": by}]});
                 let more = with(finish(f.clone()), json!({"color": color}));
-                let p = over(&below, &path, more);
-                for (w, h) in [(W, H), (W / 2, H / 2), (2 * W, 2 * H)] {
-                    let left = read(&sized(&mut e, &gpu, &p, 12, (w, h), Strictness::Monitor));
-                    assert!(left < 0.004, "{what}, {by}, bypassed {bypass}, {w}x{h}: {left} of {open}");
+                let (p, bare) = (over(&below, &path, more.clone()), over(&below, &blank, more));
+                for (w, h) in [(W, H), (W / 2, H / 2), (W / 4, H / 4), (2 * W, 2 * H)] {
+                    let mut at = |p| read(&sized(&mut e, &gpu, p, 12, (w, h), Strictness::Monitor));
+                    // (More than where nothing is written: a vignette and a square have edges.)
+                    let left = at(&p) - at(&bare);
+                    assert!(left < 0.0011, "{what}, {by}, bypassed {bypass}, {w}x{h}: {left} of {open}");
                 }
             }
         }
         // As a nest's own, and on the nest.
         let hidden = json!({"color": {"secondaries": [{"id": 1, "window": window, "correction": {"mosaic": 25}}]}});
-        let inside = sequence(json!([media("m", &path)]), json!([clip(with(finish(f.clone()), hidden.clone()))]));
-        let mut outside = nested(sequence(json!([media("m", &path)]), json!([clip(hidden)])));
-        outside["clips"][0]["finish"] = f.clone();
-        for (where_, p) in [("in a nest", nested(inside)), ("on a nest", outside)] {
-            let left = read(&draw(&mut e, &gpu, &project(&p)));
-            assert!(left < 0.004, "{what}, {where_}: {left} of {open}");
+        let mut left = |path: &Path, on: bool| {
+            let own = if on { json!({}) } else { finish(f.clone()) };
+            let mut p = nested(sequence(json!([media("m", path)]), json!([clip(with(own, hidden.clone()))])));
+            if on {
+                p["clips"][0]["finish"] = f.clone();
+            }
+            read(&draw(&mut e, &gpu, &project(&p)))
+        };
+        for on in [false, true] {
+            let left = left(&path, on) - left(&blank, on);
+            assert!(left < 0.0011, "{what}, a nest's own {}: {left} of {open}", !on);
         }
     }
 }
