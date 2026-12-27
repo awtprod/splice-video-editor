@@ -6,8 +6,8 @@
 //! symbolic or hard link, `..`, letter case on a case-insensitive file system), any file the
 //! open project reads or was opened from:
 //!
-//! * a media file of the project (every path a media item names: the original, the proxy, the
-//!   relative and absolute forms; nested sequences' media too),
+//! * a media file of the project (every path a media item names: the original, the proxy, one
+//!   attached to it, the relative and absolute forms; nested sequences' media too),
 //! * the open project's file, the reference project it was migrated from, the Premiere or
 //!   Resolve project it was opened from,
 //! * anything a Resolve library is made of (`Project.db` and its `-wal`, `-shm`, `-journal`
@@ -37,7 +37,15 @@ pub enum Dest {
 
 /// Whether two versions of a media item name the same files.
 fn same_files(a: &Arc<Media>, b: &Arc<Media>) -> bool {
-    Arc::ptr_eq(a, b) || (&a.src, &a.path, &a.original_src, a.raw) == (&b.src, &b.path, &b.original_src, b.raw)
+    Arc::ptr_eq(a, b)
+        || (&a.src, &a.path, &a.original_src, a.raw) == (&b.src, &b.path, &b.original_src, b.raw)
+            && attached(a) == attached(b)
+}
+
+/// The proxies attached to a media item: the one Splice keeps, and the reference's.
+fn attached(m: &Media) -> [Option<&str>; 2] {
+    let ours = m.extra.get(splice_model::camera_raw::ATTACHED).and_then(|a| a.get("path"));
+    [ours, m.extra.get("rawAttachedProxy")].map(|v| v.and_then(|v| v.as_str()))
 }
 
 /// Whether `project` reads a file that `before` did not: what [`Guard::since`] would look up. No
@@ -249,8 +257,11 @@ impl Guard {
             }
             let what = format!("the media file of \"{}\"", m.name);
             let named = [Some(m.src.as_str()), m.path.as_deref(), m.original_src.as_deref()];
-            for s in
-                named.into_iter().flatten().filter(|s| !s.is_empty() && !s.contains("://") || s.starts_with("file://"))
+            for s in named
+                .into_iter()
+                .chain(attached(m))
+                .flatten()
+                .filter(|s| !s.is_empty() && !s.contains("://") || s.starts_with("file://"))
             {
                 let s = s.strip_prefix("file://").unwrap_or(s);
                 if s.is_empty() {
@@ -440,6 +451,20 @@ mod tests {
         assert!(reads_more(&before, &now) && !reads_more(&now, &now.clone()));
         assert!(!reads_more(&now, &of(vec![item("kept", &at("kept.mov"))], vec![])), "less is not more");
         assert!(reads_more(&before, &of(vec![], vec![item("in3", &at("in3.mov"))])), "in a nest only");
+        // A proxy attached to a camera's clip is a file of the project too.
+        for key in [splice_model::camera_raw::ATTACHED, "rawAttachedProxy"] {
+            let film = at("film.mov");
+            let mut raw = item("raw", &at("raw.braw"));
+            let without = of(vec![raw.clone()], vec![]);
+            let is_ours = key == splice_model::camera_raw::ATTACHED;
+            raw[key] = if is_ours { serde_json::json!({"path": film}) } else { serde_json::json!(film) };
+            let with = of(vec![raw], vec![]);
+            assert!(reads_more(&without, &with), "{key}");
+            for before in [None, Some(&without)] {
+                let guard = Guard::since(before, &with, None, &[], &|_| Vec::new());
+                assert!(guard.check(Path::new(&film), None).is_err(), "{key}");
+            }
+        }
         let since = Guard::since(Some(&before), &now, None, &[], &|_| Vec::new());
         let all = Guard::new(&now, None, &[], &|_| Vec::new());
         for (name, changed) in
