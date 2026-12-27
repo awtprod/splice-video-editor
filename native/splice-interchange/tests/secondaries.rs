@@ -102,7 +102,7 @@ fn a_hidden_part_that_comes_to_light_is_the_first_line_of_the_report() {
         assert!(first.starts_with("WARNING") && first.contains("Adjustment (V2"), "{}", made.report);
     }
     // Its own tone is named as a clip's is.
-    let mut toned = project(Value::Null);
+    let mut toned = project(json!({"kind": "adjustment"}));
     toned["clips"][1]["color"] =
         json!({"toneKeyframes": {"highlights": [{"time": 0, "value": 0}, {"time": 1, "value": -90}]}});
     let made = api::export_timeline(&toned, &options, &common::env(&roots)).unwrap();
