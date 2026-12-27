@@ -364,10 +364,11 @@ impl SpliceApp {
             let all = if job.args["what"] == "redo" { own.undone } else { own.steps };
             let all = if own.left(self.doc.editor.state()) { all } else { 0 };
             if steps(job) > all {
-                let what = if all == 0 { "The last step is" } else { "Not all of these steps are" };
-                return Some(format!(
-                    "{what} not yours: the user or the assistant in Splice made it. Yours to take back here: {all}. The user can undo the others in Splice."
-                ));
+                let whose = "the user, or the assistant in Splice, made";
+                return Some(match all {
+                    0 => format!("The last step is not yours: {whose} it. The user can undo it in Splice."),
+                    _ => format!("Of these steps only the last {all} are yours: {whose} the others."),
+                });
             }
         }
         None

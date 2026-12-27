@@ -744,7 +744,7 @@ fn an_undo_takes_back_only_what_the_program_did() {
     assert!(e.contains("not yours"), "the import was the user's: {e}");
     one(&mut app, &a, "add_marker", marker("One")).expect("made");
     one(&mut app, &a, "add_marker", marker("Two")).expect("made");
-    assert!(undo(&mut app, "undo", 3).unwrap_err().contains("Yours to take back here: 2"));
+    assert!(undo(&mut app, "undo", 3).unwrap_err().contains("only the last 2 are yours"));
     undo(&mut app, "undo", 2).expect("its own");
     assert_eq!(markers(&app), 0);
     assert!(undo(&mut app, "undo", 1).is_err());
@@ -754,7 +754,7 @@ fn an_undo_takes_back_only_what_the_program_did() {
     app.run(Command::AddTrack(splice_model::schema::TrackKind::Video)).unwrap();
     assert!(undo(&mut app, "undo", 1).is_err(), "the user's");
     one(&mut app, &a, "add_marker", marker("Three")).expect("made");
-    assert!(undo(&mut app, "undo", 2).unwrap_err().contains("Yours to take back here: 1"));
+    assert!(undo(&mut app, "undo", 2).unwrap_err().contains("only the last 1 are yours"));
     undo(&mut app, "undo", 1).expect("its own");
     assert_eq!(markers(&app), 1);
 
