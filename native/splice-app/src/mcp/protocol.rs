@@ -148,8 +148,8 @@ impl Server {
     fn told(&self) -> Vec<Value> {
         let row = |t: &Tool| {
             let title = t.name.replace('_', " ");
-            // (No tool writes over a file. An edit can be undone, but is what a client should ask
-            // its user about.)
+            // (An edit can be undone, but is what a client should ask its user about. No tool
+            // writes over a file but save_project over the project's own.)
             let looks = matches!(t.kind, Kind::Look | Kind::Picture);
             json!({
                 "name": t.name,
@@ -159,7 +159,7 @@ impl Server {
                 "annotations": {
                     "title": title,
                     "readOnlyHint": looks,
-                    "destructiveHint": t.kind == Kind::Change,
+                    "destructiveHint": t.kind == Kind::Change || ["undo", "save_project", "open_project"].contains(&t.name),
                     "idempotentHint": looks,
                     "openWorldHint": false,
                 },
@@ -233,7 +233,7 @@ impl Server {
         };
         let (tx, rx) = channel();
         let gone = Arc::new(AtomicBool::new(false));
-        (self.send)(Job { tool, args, answer: tx, gone: gone.clone() });
+        (self.send)(Job { tool, args, says: String::new(), answer: tx, gone: gone.clone() });
         Reaction::Later(Pending { id: id.clone(), modern, answer: rx, gone })
     }
 }

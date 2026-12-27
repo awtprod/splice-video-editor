@@ -284,7 +284,8 @@ fn main() {
     let log_dir = splice_app::crashlog::logs_dir_for(args.config.as_deref());
     splice_app::crashlog::init(&log_dir);
     splice_app::crashlog::install_panic_hook(log_dir.clone());
-    let crash_test = args.crash_test;
+    // (Without a window nobody is there to read a message box.)
+    let quietly = args.crash_test || args.mcp;
     if args.mcp_window {
         let folder = args.config.unwrap_or_else(splice_app::prefs::config_dir);
         let server = splice_app::mcp::stdio::window(folder);
@@ -294,7 +295,7 @@ fn main() {
     // A panic that unwinds out of the editor ends it: then, on Windows (no console), a message
     // box names the crash report the hook wrote.
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(args, log_dir))).is_err() {
-        if !crash_test {
+        if !quietly {
             splice_app::crashlog::fatal_alert();
         }
         std::process::exit(101);
@@ -312,6 +313,7 @@ fn alone(args: Args, log_dir: PathBuf) {
         no_recovery: true,
         audio: None,
         log_dir: Some(log_dir),
+        alone: None,
     };
     let input = std::io::BufReader::new(std::io::stdin());
     if let Err(e) = splice_app::mcp::alone::run(startup, gpu, args.mcp_pictures, input, std::io::stdout()) {
@@ -394,6 +396,7 @@ fn run(args: Args, log_dir: PathBuf) {
                 no_recovery: args.no_recovery || args.bench_clips.is_some(),
                 audio: None,
                 log_dir: Some(log_dir.clone()),
+                alone: None,
             };
             let mut app = SpliceApp::new(startup, Some(ctx));
             app.full_screen.screens = app_screens;

@@ -53,11 +53,11 @@ Programs that speak the [Model Context Protocol](https://modelcontextprotocol.io
 The other program then starts `splice-app --mcp-window`, which hands its calls on to the window. Programs that take an address instead (Streamable HTTP) find it and the token under **By address**.
 
 - Every change is a step of its own for Undo, and the status bar says what was done.
-- **Splice does not ask before a change here; the other program does**, unless you told it not to. It is told of each tool whether it changes anything. As in the panel, no tool writes over a file that is there.
+- **Splice does not ask before a change here; the other program does**, unless you told it not to. It is told of each tool whether it changes anything. No tool writes over a file that is there, but for saving the open project.
 - Pictures only if you tick **They may see pictures**: they go to that program and the service it uses. Sound is never handed out.
 - Only programs on this computer can connect, and only with the token, which is kept in a file in the settings folder that only you can read (`mcp.json`). Web pages are turned away. **New token** shuts out whoever has the old one.
 - While you are working with the assistant in the panel, other programs can look but not change anything.
-- With two Splice windows, the first has the other programs.
+- With two Splice windows, the first has the other programs until it is closed.
 
 ### Without a window
 

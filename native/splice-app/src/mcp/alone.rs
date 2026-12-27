@@ -121,8 +121,10 @@ pub fn run(
     let gpu = gpu.map(setup).transpose()?;
     let project = startup.project.clone();
     let quiet = Some(crate::sound::null_opener(48_000, 2));
-    let mut app = SpliceApp::new(Startup { project: None, no_recovery: true, audio: quiet, ..startup }, gpu);
-    app.agent.outside.alone = Some(pictures);
+    let mut app = SpliceApp::new(
+        Startup { project: None, no_recovery: true, audio: quiet, alone: Some(pictures), ..startup },
+        gpu,
+    );
     if let Some(p) = project {
         open(&mut app, &std::path::absolute(&p).unwrap_or(p.clone())).map_err(|e| format!("{}: {e}", p.display()))?;
     }

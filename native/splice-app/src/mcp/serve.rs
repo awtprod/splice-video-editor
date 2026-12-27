@@ -8,7 +8,7 @@ use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -20,7 +20,7 @@ pub const PATH: &str = "/mcp";
 const MOST: usize = 32;
 const HEAD: usize = 16 << 10;
 const BODY: usize = 8 << 20;
-/// How long a client may take over its own words.
+/// How long a client may take over all its words.
 const PATIENCE: Duration = Duration::from_secs(10);
 /// How often it is looked at whether a client that waits is still there.
 const LOOK: Duration = Duration::from_millis(250);
@@ -92,7 +92,6 @@ impl Request {
 }
 
 fn attend(mut s: TcpStream, port: u16, token: &str, server: &Server, shut: &AtomicBool) {
-    let _ = s.set_read_timeout(Some(PATIENCE));
     let _ = s.set_write_timeout(Some(PATIENCE));
     let _ = s.set_nodelay(true);
     let Reply(status, body) = match asked(&mut s, port, token) {
@@ -129,18 +128,29 @@ fn attend(mut s: TcpStream, port: u16, token: &str, server: &Server, shut: &Atom
     let _ = s.write_all(head.as_bytes()).and_then(|()| s.write_all(body.as_bytes())).and_then(|()| s.flush());
     // (What the client still says is read, or the system may throw the answer away with it.)
     let _ = s.shutdown(Shutdown::Write);
-    let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
-    let mut rest = [0u8; 4096];
-    let mut left = 64;
-    while left > 0 && matches!(s.read(&mut rest), Ok(n) if n > 0) {
-        left -= 1;
-    }
+    let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+    let (until, mut rest) = (Instant::now() + Duration::from_secs(1), [0u8; 16 << 10]);
+    while Instant::now() < until && matches!(s.read(&mut rest), Ok(n) if n > 0) {}
 }
 
 /// Reads a request, as far as it may be.
 fn asked(s: &mut TcpStream, port: u16, token: &str) -> Result<(Request, Value), Reply> {
     let bad = || Reply(400, None);
-    let (mut all, mut buffer) = (Vec::new(), [0u8; 16 << 10]);
+    // (Until then: one that sends a letter now and then must not keep others out.)
+    let until = Instant::now() + PATIENCE;
+    let hear = |s: &mut TcpStream, all: &mut Vec<u8>| -> Result<(), Reply> {
+        let left = until.saturating_duration_since(Instant::now());
+        let mut buffer = [0u8; 16 << 10];
+        if left.is_zero() || s.set_read_timeout(Some(left)).is_err() {
+            return Err(Reply(400, None));
+        }
+        match s.read(&mut buffer) {
+            Ok(n) if n > 0 => all.extend_from_slice(&buffer[..n]),
+            _ => return Err(Reply(400, None)),
+        }
+        Ok(())
+    };
+    let mut all = Vec::new();
     let end = loop {
         if let Some(at) = all.windows(4).position(|w| w == b"\r\n\r\n") {
             break at;
@@ -148,10 +158,7 @@ fn asked(s: &mut TcpStream, port: u16, token: &str) -> Result<(Request, Value), 
         if all.len() > HEAD {
             return Err(Reply(413, None));
         }
-        match s.read(&mut buffer) {
-            Ok(n) if n > 0 => all.extend_from_slice(&buffer[..n]),
-            _ => return Err(bad()),
-        }
+        hear(s, &mut all)?;
     };
     let head = std::str::from_utf8(&all[..end]).map_err(|_| bad())?;
     let mut lines = head.split("\r\n");
@@ -192,10 +199,7 @@ fn asked(s: &mut TcpStream, port: u16, token: &str) -> Result<(Request, Value), 
     }
     let mut body = all.split_off(end + 4);
     while body.len() < long {
-        match s.read(&mut buffer) {
-            Ok(n) if n > 0 => body.extend_from_slice(&buffer[..n]),
-            _ => return Err(bad()),
-        }
+        hear(s, &mut body)?;
     }
     body.truncate(long);
     let message = serde_json::from_slice(&body)

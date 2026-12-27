@@ -161,6 +161,43 @@ fn only_who_has_the_token_gets_in_and_no_web_page() {
         assert_eq!(raw(a.port, &long).0, 413);
     });
 
+    // Somebody who sends a letter now and then does not keep the others out for ever.
+    let slow: Vec<_> = (0..32).map(|_| TcpStream::connect(("127.0.0.1", a.port)).expect("connect")).collect();
+    let b = a.clone();
+    let quick = move || {
+        for s in &slow {
+            let _ = (&*s).write_all(b"P");
+        }
+        let (began, body) = (Instant::now(), json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }).to_string());
+        loop {
+            let headers: String = head(&b, &body).iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+            let mut s = TcpStream::connect(("127.0.0.1", b.port)).expect("connect");
+            s.set_read_timeout(Some(SOON)).unwrap();
+            let mut all = String::new();
+            let sent = write!(s, "POST /mcp HTTP/1.1\r\n{headers}\r\n{body}");
+            if sent.and_then(|()| s.read_to_string(&mut all).map(|_| ())).is_ok() && all.starts_with("HTTP/1.1 200") {
+                return;
+            }
+            for s in &slow {
+                let _ = (&*s).write_all(b"O");
+            }
+            assert!(began.elapsed() < Duration::from_secs(25), "kept out");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    };
+    meanwhile(&mut app, quick);
+
+    // A new token keeps out who has the old one, and a window that opens later finds it.
+    app.renew_outside().expect("a new token");
+    let renewed = Access::load(&app.config_dir).expect("kept");
+    assert!(renewed.open && renewed.token != a.token && renewed.port == a.port);
+    let (old, new) = (a.clone(), renewed.clone());
+    meanwhile(&mut app, move || {
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }).to_string();
+        assert_eq!(post(&old, "POST /mcp", &head(&old, &body), &body).0, 401);
+        assert_eq!(post(&new, "POST /mcp", &head(&new, &body), &body).0, 200);
+    });
+
     // Switched off, nobody is there; and the window that closed says so to `--mcp-window`.
     app.prefs.assistant.outside = false;
     app.take_outside(false);
@@ -199,7 +236,9 @@ fn both_forms_of_the_protocol_are_spoken() {
         for n in ["delete_clips", "import_files", "find_files", "undo", "go_to"] {
             assert_eq!(hints(n)["readOnlyHint"], false, "{n}");
         }
-        assert_eq!(hints("delete_clips")["destructiveHint"], true);
+        for n in ["delete_clips", "undo", "save_project"] {
+            assert_eq!(hints(n)["destructiveHint"], true, "{n}");
+        }
 
         let send = |m: &Value, headers: &[(&str, &str)]| {
             let body = m.to_string();
@@ -295,6 +334,19 @@ fn a_call_is_an_undo_step_of_its_own_and_pictures_need_leave() {
     let b = a.clone();
     let e = meanwhile(&mut app, move || call(&b, "look", json!({ "times": [0.5] })).unwrap_err());
     assert!(!e.contains("not allowed"), "{e}");
+
+    // Nothing is done while the user is in the middle of a drag.
+    let b = a.clone();
+    let t = std::thread::spawn(move || call(&b, "add_marker", json!({ "at": 0, "name": "Later" })).expect("made"));
+    for _ in 0..100 {
+        app.unseen_frame(true);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!t.is_finished() && app.doc.project().markers.iter().flatten().count() == 0);
+    meanwhile(&mut app, move || t.join().expect("the answer"));
+    assert_eq!(app.doc.project().markers.iter().flatten().count(), 1);
+    assert_eq!(app.status.as_ref().unwrap().text, "Another program: Add the marker “Later” at 01:00:00:00");
+    app.run(Command::Action(Action::Undo)).expect("undo");
 
     // A client that went away before its turn gets nothing done.
     let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "delete_clips", "arguments": { "clips": [clip], "ripple": false } } });

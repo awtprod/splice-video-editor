@@ -474,6 +474,9 @@ pub struct Startup {
     pub audio: Option<crate::sound::DeviceOpener>,
     /// The logs folder (default: [`crate::crashlog::logs_dir_for`] the settings folder).
     pub log_dir: Option<PathBuf>,
+    /// Without a window, for another program ([`crate::mcp::alone`]): whether that may be shown
+    /// pictures.
+    pub alone: Option<bool>,
 }
 
 impl SpliceApp {
@@ -616,6 +619,7 @@ impl SpliceApp {
             write_hook: None,
             writer: crate::writer::Writer::new(None),
         };
+        app.agent.outside.alone = startup.alone;
         app.program.audio.set_enabled(app.prefs.audio);
         app.doc.autosave_dir = app.config_dir.join("autosave");
         if !startup.no_recovery {
@@ -631,7 +635,10 @@ impl SpliceApp {
             app.show_error("Could not open the project", e);
         }
         // Kept Resolve projects no project refers to any more are bounded in age and size.
-        app.prune_kept();
+        // (Not without a window, where the project to be opened is not known yet.)
+        if startup.alone.is_none() {
+            app.prune_kept();
+        }
         app
     }
 

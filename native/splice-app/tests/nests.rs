@@ -394,6 +394,7 @@ fn work_that_cannot_be_written_back_is_kept_in_recovery_level_by_level() {
             no_recovery: false,
             audio: Some(splice_app::sound::null_opener(48_000, 2)),
             log_dir: None,
+            alone: None,
         },
         None,
     );
@@ -573,6 +574,7 @@ fn restart(dir: &std::path::Path) -> SpliceApp {
             no_recovery: false,
             audio: Some(splice_app::sound::null_opener(48_000, 2)),
             log_dir: None,
+            alone: None,
         },
         None,
     )

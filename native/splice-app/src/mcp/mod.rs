@@ -34,10 +34,15 @@ use protocol::Server;
 /// The port, unless another program has it.
 const PORT: u16 = 24873;
 
+/// How long until it is tried again to listen on a port that was taken.
+const AGAIN: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// A call of a tool, its arguments checked, and where its answer goes.
 pub struct Job {
     pub tool: &'static Tool,
     pub args: Value,
+    /// What the user is told of it, once it is done.
+    pub says: String,
     pub answer: Sender<Value>,
     /// Nobody waits for it any more.
     pub gone: Arc<AtomicBool>,
@@ -92,6 +97,8 @@ pub struct Outside {
     pub access: Option<Access>,
     /// Why nobody can get in, though they should.
     pub trouble: Option<String>,
+    /// When it was last tried.
+    tried: Option<Instant>,
     /// There is no window ([`alone`]): whether pictures may be shown.
     pub alone: Option<bool>,
 }
@@ -99,7 +106,7 @@ pub struct Outside {
 impl Default for Outside {
     fn default() -> Self {
         let (ask, asked) = channel();
-        Outside { ask, asked, now: None, listening: None, access: None, trouble: None, alone: None }
+        Outside { ask, asked, now: None, listening: None, access: None, trouble: None, tried: None, alone: None }
     }
 }
 
@@ -141,10 +148,11 @@ impl SpliceApp {
             return;
         }
         if !self.prefs.assistant.outside {
-            o.trouble = None;
+            (o.trouble, o.tried) = (None, None);
             self.shut_outside();
         } else if o.listening.is_none()
-            && o.trouble.is_none()
+            // (Again and again: the window that has the port may have closed.)
+            && o.tried.is_none_or(|t| t.elapsed() > AGAIN)
             && let Err(e) = self.open_outside(false)
         {
             self.agent.outside.trouble = Some(e);
@@ -154,6 +162,7 @@ impl SpliceApp {
     /// Listens, on any free port if `elsewhere`.
     pub(crate) fn open_outside(&mut self, elsewhere: bool) -> Result<(), String> {
         self.shut_outside();
+        self.agent.outside.tried = Some(Instant::now());
         let kept = Access::load(&self.config_dir);
         let mut access = match kept {
             Some(a) => a,
@@ -189,9 +198,11 @@ impl SpliceApp {
     }
 
     /// Another token: programs that have the old one are kept out.
-    pub(crate) fn renew_outside(&mut self) -> Result<(), String> {
+    pub fn renew_outside(&mut self) -> Result<(), String> {
         let Some(mut a) = self.agent.outside.access.clone() else { return Ok(()) };
         a.token = new_token()?;
+        // (Which writes down the old one.)
+        self.shut_outside();
         a.save(&self.config_dir)?;
         self.open_outside(false)
     }
@@ -200,11 +211,18 @@ impl SpliceApp {
     /// assistant: nothing while the user is in the middle of a drag.
     pub fn take_outside(&mut self, hands_off: bool) {
         self.attend_outside();
+        if hands_off {
+            return;
+        }
         let began = Instant::now();
         while began.elapsed() < A_WHILE {
             if let Some((job, later)) = self.agent.outside.now.take() {
-                if matches!(later, Later::Balancing(_)) && job.gone.load(Ordering::Acquire) {
-                    self.colour.balance.stop();
+                if job.gone.load(Ordering::Acquire) {
+                    match later {
+                        Later::Balancing(_) => self.colour.balance.stop(),
+                        Later::Seen(_) => continue,
+                        Later::Importing(_) => {}
+                    }
                 }
                 match self.come(later) {
                     Ok(got) => self.outside_did(&job, got),
@@ -215,9 +233,6 @@ impl SpliceApp {
                 }
                 continue;
             }
-            if hands_off {
-                return;
-            }
             let Ok(job) = self.agent.outside.asked.try_recv() else { return };
             if !job.gone.load(Ordering::Acquire) {
                 self.do_outside(job);
@@ -226,7 +241,7 @@ impl SpliceApp {
         self.agent.wake()();
     }
 
-    fn do_outside(&mut self, job: Job) {
+    fn do_outside(&mut self, mut job: Job) {
         let kind = job.tool.kind;
         if !matches!(kind, Kind::Look | Kind::Picture) && self.agent.busy() {
             let e =
@@ -248,6 +263,8 @@ impl SpliceApp {
             // (Each call is a step of its own.)
             self.doc.editor.end_joined();
         }
+        // (Of the project as it still is: what a call deletes has no name afterwards.)
+        job.says = (job.tool.says)(self.doc.project(), &job.args);
         match tools::run(self, job.tool, &job.args) {
             Ok(Did::Said(text)) => self.outside_did(&job, Ok(crate::agent::eyes::Seen { text, picture: None })),
             Ok(Did::Soon(rx)) => self.agent.outside.now = Some((job, Later::Seen(rx))),
@@ -261,8 +278,7 @@ impl SpliceApp {
         if matches!(job.tool.kind, Kind::Change | Kind::Files) {
             self.doc.editor.end_joined();
             if got.is_ok() && self.agent.outside.alone.is_none() {
-                let says = (job.tool.says)(self.doc.project(), &job.args);
-                self.notify(format!("Another program: {says}"));
+                self.notify(format!("Another program: {}", job.says));
             }
         }
         let _ = job.answer.send(protocol::answer(got));
