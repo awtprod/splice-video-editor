@@ -104,6 +104,7 @@ fn automation_window(points: &[AutomationPoint], from: Time, span: Time) -> Vec<
         time,
         value,
         ease: ease.then_some(true),
+        duck: None,
         extra: Default::default(),
     };
     let tiny = Time::from_secs_f64(1e-9).unwrap_or(Time::ZERO);

@@ -157,13 +157,14 @@ impl Stretcher {
 
 // ------------------------------------------------------------------------------- varispeed
 
-struct SincTable {
-    half: i64,
+#[derive(Clone)]
+pub(super) struct SincTable {
+    pub(super) half: i64,
     /// `SINC_PHASES` kernels of `2·half` taps, as `f32` (the reference stores them so).
-    kernels: Vec<Vec<f32>>,
+    pub(super) kernels: Vec<Vec<f32>>,
 }
 
-fn sinc_table(step: u32) -> SincTable {
+pub(super) fn sinc_table(step: u32) -> SincTable {
     let cutoff = 0.95 / 2f64.powf(step as f64 / SINC_STEPS);
     let half = (SINC_ZEROS / cutoff).ceil() as i64;
     let mut kernels = Vec::with_capacity(SINC_PHASES);

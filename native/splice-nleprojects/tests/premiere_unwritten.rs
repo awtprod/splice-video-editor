@@ -80,6 +80,10 @@ fn new_clip(p: &mut Value) -> &mut Map<String, Value> {
         .unwrap()
 }
 
+fn sound(v: Value) -> Option<splice_model::schema::Dynamics> {
+    serde_json::from_value(v).ok()
+}
+
 /// A clip with every field set, away from its default. Deliberately without `..`: a field added
 /// to the schema stops this compiling until it has a value here, and the test below then
 /// checks that Premiere gets it or the save says that it does not.
@@ -180,6 +184,12 @@ fn every_field() -> Clip {
             comp: None,
             gate: None,
             denoise: None,
+            hum: sound(json!({"strength": 20})),
+            pitch: sound(json!({"semitones": 2})),
+            deess: sound(json!({"amount": 6})),
+            echo: sound(json!({"amount": 20})),
+            reverb: sound(json!({"amount": 20})),
+            limiter: sound(json!({"ceiling": -1})),
             extra: Extra::new(),
         }),
         channel_map: Some(ChannelMap::Left),

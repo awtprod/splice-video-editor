@@ -136,7 +136,7 @@ pub enum Focus {
 pub struct Transport {
     /// 0 paused; otherwise sequence seconds per second (±1, 2, 4, 8).
     pub rate: f64,
-    anchor: Option<(Instant, Time)>,
+    pub(crate) anchor: Option<(Instant, Time)>,
     /// Pictures shown and dropped since playback started
     /// ([`crate::program::ProgramRenderer::counted`]).
     pub shown: u64,
@@ -321,6 +321,10 @@ pub struct SpliceApp {
     /// A track fader or pan being dragged: the project with it applied, which the sound plays
     /// until the drag ends and the change is made (one undo step).
     pub mix_preview: Option<(u16, splice_model::edit::project_ops::MixPatch)>,
+    pub sound_jobs: crate::sound_jobs::State,
+    pub voice: crate::voice::State,
+    /// The sound of a control being dragged ([`Self::hear`]).
+    pub(crate) hearing: Option<crate::hear::Hearing>,
     /// The playhead time the sound last heard while paused (a change scrubs).
     scrubbed: Option<Time>,
     /// Sound output devices (listed when the preferences are first opened).
@@ -526,6 +530,9 @@ impl SpliceApp {
             window_centre: None,
             strips,
             mix_preview: None,
+            sound_jobs: Default::default(),
+            voice: Default::default(),
+            hearing: None,
             scrubbed: None,
             audio_devices: None,
             export: None,
@@ -750,6 +757,8 @@ impl SpliceApp {
         self.tracking.forget();
         self.effects.preview = None;
         self.effects.denoise.forget();
+        self.hearing = None;
+        self.sound_jobs.forget();
         self.generation += 1;
         // What was going on in the old project goes on no more.
         self.status = self.status.take().filter(|s| s.error);
@@ -1113,12 +1122,7 @@ impl SpliceApp {
 
     /// Asks before quitting with unsaved changes; quits otherwise.
     pub fn request_quit(&mut self) {
-        self.raw_settle();
-        if self.doc.dirty() {
-            self.dialog = Some(Dialog::Unsaved(crate::dialogs::Then::Quit));
-        } else if !self.queue_holds_quit() {
-            self.close_now = true;
-        }
+        self.leave_for(crate::dialogs::Then::Quit);
     }
 
     /// Brings per-frame state in line with the project: the source monitor shows its item's
@@ -1175,6 +1179,7 @@ impl SpliceApp {
 
     /// Advances the program playhead during playback.
     pub fn tick_transport(&mut self) {
+        let sound = self.heard_project();
         let Some((at, from)) = self.transport.anchor else { return };
         let p = self.doc.project().clone();
         // The sound device's clock leads when the audio monitor has one; else the wall clock.
@@ -1199,7 +1204,6 @@ impl SpliceApp {
             self.timeline.reveal(t);
         }
         let base = self.doc.base_dir().map(Path::to_path_buf);
-        let sound = p.clone();
         let req = RenderRequest { project: &sound, time: t, playing: Some(self.transport.rate), base: base.as_deref() };
         self.program.audio.play(&req);
         self.scrubbed = Some(t);
@@ -1452,6 +1456,8 @@ impl SpliceApp {
         });
         self.proxies_frame(&ctx);
         self.drops_frame(&ctx);
+        self.sound_jobs_frame(&ctx);
+        self.voice_frame(&ctx);
         phases.mark("panels");
         self.show_dialog(&ctx);
         self.leave_fields(&ctx);
@@ -1546,7 +1552,7 @@ impl SpliceApp {
                 self.request_quit();
             }
         }
-        if self.session_prompt && self.dialog.is_none() {
+        if self.session_prompt && self.dialog.is_none() && !self.voice.recording() {
             // The prompt was dismissed (or saved and quitting): the veto is over.
             self.session_prompt = false;
             end.release();
@@ -1560,9 +1566,9 @@ impl SpliceApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.typing.after.push(Command::Quit);
                 ctx.request_repaint();
-            } else if self.doc.dirty() {
+            } else if self.doc.dirty() || self.voice.recording() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.dialog = Some(Dialog::Unsaved(crate::dialogs::Then::Quit));
+                self.request_quit();
             } else if self.queue_holds_quit() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             } else {
@@ -1614,7 +1620,9 @@ impl SpliceApp {
             full.clear();
         }
         let typing = ctx.egui_wants_keyboard_input();
-        let left = self.typing.keyboard && !typing;
+        // (And a control let go with it: that takes back the drag, not the selection as well.)
+        let left =
+            (self.typing.keyboard && !typing) || (self.timeline.drag.is_none() && ctx.drag_stopped_id().is_some());
         if !full.is_empty() {
             // What they are meant for is the picture they were pressed over.
             self.focus = Focus::Program;
@@ -1834,6 +1842,8 @@ impl SpliceApp {
                     }
                 }
                 ui.separator();
+                self.sound_menu(ui);
+                ui.separator();
                 let mut snap = self.prefs.snapping;
                 if ui.checkbox(&mut snap, "Snapping").changed() {
                     self.prefs.snapping = snap;
@@ -1950,11 +1960,7 @@ impl SpliceApp {
             Some(p) => crate::dialogs::Then::Open(p),
             None => crate::dialogs::Then::OpenDialog,
         };
-        if self.doc.dirty() {
-            self.dialog = Some(Dialog::Unsaved(then));
-        } else {
-            self.continue_with(then);
-        }
+        self.leave_for(then);
     }
 }
 

@@ -222,8 +222,27 @@ pub fn effects_named(fx: Option<&Json>) -> Vec<&'static str> {
     if fx.get("boost").and_then(Json::as_f64).is_some_and(|b| b != 0.0) {
         out.push("boost");
     }
+    for (key, main, name) in NATIVE_SOUND {
+        if let Some(Json::Object(effect)) = fx.get(key)
+            && effect.get("enabled") != Some(&Json::Bool(false))
+            && (main.is_empty() || effect.get(main).and_then(Json::as_f64) != Some(0.0))
+        {
+            out.push(name);
+        }
+    }
     out
 }
+
+/// The sound effects the reference does not have: key, the setting that at 0 leaves the sound as
+/// it is ("" for none), name.
+const NATIVE_SOUND: [(&str, &str, &str); 6] = [
+    ("hum", "strength", "hum removal"),
+    ("pitch", "semitones", "pitch"),
+    ("deess", "amount", "de-esser"),
+    ("echo", "amount", "echo"),
+    ("reverb", "amount", "reverb"),
+    ("limiter", "", "limiter"),
+];
 
 fn str_id(v: &Json) -> String {
     match v {
@@ -1096,6 +1115,19 @@ mod tests {
         let fx = serde_json::json!({"boost": 24, "comp": {"enabled": true}});
         assert_eq!(effects_named(Some(&fx)), ["compressor", "boost"]);
         let fx = serde_json::json!({"boost": 0});
+        assert!(effects_named(Some(&fx)).is_empty());
+    }
+
+    #[test]
+    fn the_native_sound_effects_are_named_among_the_effects_left_out() {
+        let fx = serde_json::json!({
+            "hum": {"strength": 20}, "pitch": {"semitones": -2}, "deess": {"amount": 6}, "echo": {"amount": 10},
+            "reverb": {"amount": 25}, "limiter": {"ceiling": 0}, "gate": {}
+        });
+        let all = ["gate", "hum removal", "pitch", "de-esser", "echo", "reverb", "limiter"];
+        assert_eq!(effects_named(Some(&fx)), all);
+        // Off, or set to do nothing: nothing is lost.
+        let fx = serde_json::json!({"echo": {"amount": 0}, "limiter": {"ceiling": -1, "enabled": false}});
         assert!(effects_named(Some(&fx)).is_empty());
     }
 }
