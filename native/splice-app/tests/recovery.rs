@@ -338,3 +338,23 @@ fn a_nest_level_recovery_file_goes_after_the_whole_project_is_written() {
     app.doc.discard_autosave();
     assert!(splice_app::document::find_recoveries(&autosaves).is_empty(), "nothing is left to offer");
 }
+
+/// The lock files of runs that are over do not pile up; one that is held stays, however old.
+#[test]
+fn old_lock_files_of_ended_runs_are_removed() {
+    let dir = common::scratch("rec-locks");
+    let lock = |name: &str, days: u64| {
+        let path = dir.join(name);
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(days * 24 * 3600)).unwrap();
+        (path, f)
+    };
+    let (ended, f) = lock("live-1a.lock", 3);
+    drop(f);
+    let (new, f) = lock("live-2b.lock", 0);
+    drop(f);
+    let (running, held) = lock("live-3c.lock", 3);
+    held.try_lock().unwrap();
+    assert!(splice_app::document::find_recoveries(&dir).is_empty());
+    assert_eq!([ended.exists(), new.exists(), running.exists()], [false, true, true]);
+}

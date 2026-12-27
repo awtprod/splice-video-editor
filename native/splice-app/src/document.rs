@@ -849,6 +849,7 @@ pub fn find_recoveries(dir: &Path) -> Vec<RecoveryEntry> {
             RecoveryEntry { file, info, older_than_saved }
         })
         .collect::<Vec<_>>();
+    sweep_locks(dir);
     // Another copy of Splice that is running still owns its autosaves: they are not crashed work.
     let out: Vec<RecoveryEntry> = out.into_iter().filter(|e| !is_live(dir, &e.info.session)).collect();
     // A main project kept with open nest levels (a set that could not be written back) is
@@ -932,6 +933,22 @@ fn is_live(dir: &Path, session: &str) -> bool {
             false
         }
         Err(_) => false,
+    }
+}
+
+/// Removes the lock files of runs that are over. (Only day-old ones: a copy that starts this moment
+/// may have made its file and not hold it yet.)
+fn sweep_locks(dir: &Path) {
+    let day = std::time::Duration::from_secs(24 * 3600);
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let old = || e.metadata().ok()?.modified().ok()?.elapsed().ok().map(|t| t > day);
+        if name.starts_with("live-") && name.ends_with(".lock") && old() == Some(true) {
+            let free = std::fs::File::options().write(true).open(e.path()).is_ok_and(|f| f.try_lock().is_ok());
+            if free {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
     }
 }
 
