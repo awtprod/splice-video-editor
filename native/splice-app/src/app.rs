@@ -711,14 +711,11 @@ impl SpliceApp {
 
     /// Writes the preferences.
     pub fn save_prefs(&mut self) {
-        if let Err(e) = self.try_save_prefs() {
+        // (Another window may have saved a look since this one read them.)
+        self.take_kept_looks();
+        if let Err(e) = self.prefs.save(&self.config_dir) {
             log::warn!("preferences: {e}");
         }
-    }
-
-    /// As [`SpliceApp::save_prefs`], for what the user must know was not kept.
-    pub(crate) fn try_save_prefs(&self) -> std::io::Result<()> {
-        self.prefs.save(&self.config_dir)
     }
 
     /// Writes the layout and keymap if they changed.

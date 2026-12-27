@@ -306,12 +306,12 @@ impl SpliceApp {
 
     /// Says so when clips that hid a part of their picture in `before` show it, or may show it,
     /// after an edit that was about something else (a pasted or a reset grade, a look).
-    pub(crate) fn note_uncovered(&mut self, before: &ValidProject) {
+    pub(crate) fn note_uncovered(&mut self, before: &ValidProject) -> bool {
         let now = self.doc.project();
         let shown = |c: &&Clip| now.clip(&c.id).is_some_and(|after| !still_hides(c, after));
         let clips: Vec<&Clip> = before.clips.iter().map(|c| &**c).filter(shown).collect();
         if clips.is_empty() {
-            return;
+            return false;
         }
         let which = if clips.len() == 1 { "a clip".into() } else { format!("{} clips", clips.len()) };
         let gone = |c: &&Clip| now.clip(&c.id).is_some_and(|c| !splice_engine::secondary::hides(c));
@@ -322,6 +322,7 @@ impl SpliceApp {
                 "What {which} hid may be visible now: another place is hidden, or less of it. Undo to have it back."
             )
         });
+        true
     }
 }
 

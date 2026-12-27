@@ -536,12 +536,28 @@ fn a_grade_is_saved_renamed_put_on_another_clip_and_removed() {
     let (file, aside) = (config.join("preferences.json"), config.join("aside.json"));
     std::fs::rename(&file, &aside).unwrap();
     std::fs::create_dir_all(file.join("in the way")).unwrap();
-    let night = h.state().prefs.grade_looks[0].clone();
-    let no = refused(&mut h, Command::DeleteLook("Night".into()));
-    assert!(no.contains("could not be saved") && luts(&config) == 1, "{no}");
+    let was = h.state().prefs.grade_looks.clone();
+    for c in [Command::DeleteLook("Night".into()), rename("Night", "Dusk"), save(b, "Night"), save(a, "Other")] {
+        let no = refused(&mut h, c);
+        assert!(no.contains("could not be saved") && luts(&config) == 1, "{no}");
+        assert_eq!(h.state().prefs.grade_looks, was, "what was not saved is not done later either");
+    }
     std::fs::remove_dir_all(&file).unwrap();
     std::fs::rename(&aside, &file).unwrap();
-    h.state_mut().prefs.grade_looks.insert(0, night);
+    // Another window with the same settings: neither takes away what the other has saved.
+    let mut other = splice_app::prefs::Prefs::load(&config);
+    other.grade_looks.push(splice_app::grade_looks::GradeLook { name: "Theirs".into(), ..Default::default() });
+    other.save(&config).unwrap();
+    h.state_mut().save_prefs();
+    assert_eq!(splice_app::prefs::Prefs::load(&config).grade_looks, other.grade_looks);
+    other.grade_looks.pop();
+    other.save(&config).unwrap();
+    // Put over a covered face it says that this is visible now, and says it last.
+    let mosaic =
+        serde_json::json!({"secondaries": [{"id": 1, "correction": {"mosaic": 8}, "window": {"shape": "ellipse"}}]});
+    h.state_mut().run(Command::SetColour(b.clone(), color(mosaic))).unwrap();
+    h.state_mut().run(Command::ApplyLook(vec![b.clone()], "Noon".into())).unwrap();
+    assert!(said(&h).1 && said(&h).0.contains("is visible now"), "{:?}", said(&h));
     h.step();
     button(&mut h, "Looks");
     button(&mut h, "Remove the look Night");
@@ -551,6 +567,18 @@ fn a_grade_is_saved_renamed_put_on_another_clip_and_removed() {
     assert!(no.contains("no look called Night"), "{no}");
     let no = refused(&mut h, Command::ApplyLook(vec![], "Noon".into()));
     assert!(no.contains("Select picture clips"), "{no}");
+}
+
+/// The largest LUT there can be, of values next to nothing, comes back from what is saved of it.
+#[test]
+fn a_saved_lut_is_never_too_large_to_read() {
+    for v in [1e-20, 0.123_456_78, -3.123_456_7, 0.000_123_456_78, 0.0] {
+        let n = 65usize.pow(3) * 3;
+        let lut: splice_model::schema::Lut =
+            serde_json::from_value(serde_json::json!({"size": 65, "data": vec![v; n]})).unwrap();
+        let back = grade::parse_cube(&splice_app::grade_looks::cube_text("x", &lut, &[]), "x").unwrap();
+        assert!(back.data.len() == n && back.data.iter().all(|b| *b as f32 == v as f32), "{v}: {}", back.data[0]);
+    }
 }
 
 /// The cube of a grade does to a picture what the grade does.
