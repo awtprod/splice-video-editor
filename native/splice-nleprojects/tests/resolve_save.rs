@@ -1392,8 +1392,8 @@ fn a_link_of_three_that_loses_one_keeps_the_other_two() {
     let report = fx.save(&fx.payload(&project, "Two of three", true), Hooks::default()).unwrap();
     let out = path_of(&report);
     assert!(!item_ids(&out).contains(&second));
-    assert_eq!(links_in(&out, &picture), [sound.clone()], "{report}");
-    assert_eq!(links_in(&out, &sound), [picture]);
+    assert_eq!(links_in(&out, &picture), std::slice::from_ref(&sound), "{report}");
+    assert_eq!(links_in(&out, &sound), std::slice::from_ref(&picture));
 }
 
 /// A dissolve between two shots goes with either of them: it does not become a fade of the other.
