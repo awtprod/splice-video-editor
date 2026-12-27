@@ -397,6 +397,13 @@ fn a_shot_is_matched_to_one_chosen_on_the_timeline() {
     assert!(!h.state().colour.balance.busy());
     let no = h.state_mut().run(Command::MatchColour { clip: clips[0].clone(), to: clips[0].clone() }).unwrap_err();
     assert!(no.contains("another clip"), "{no}");
+    // The one it is matched to is changed meanwhile: what was measured holds no longer.
+    let to = clips[1].clone();
+    h.state_mut().run(Command::MatchColour { clip: clips[0].clone(), to: to.clone() }).unwrap();
+    h.state_mut().run(Command::Key { clip: to, prop: "exposure", edit: KeyEdit::Value(-2.0) }).unwrap();
+    wait_for_balance(&mut h);
+    assert!(said(&h).1 && said(&h).0.contains("to match to was changed"), "{:?}", said(&h));
+    assert_eq!(clip_of(&h, &clips[0]).color.unwrap().exposure, None);
 }
 
 fn color(v: serde_json::Value) -> Option<Box<splice_model::schema::ClipColor>> {
@@ -490,10 +497,27 @@ fn a_grade_is_saved_renamed_put_on_another_clip_and_removed() {
     press(&mut h, Modifiers::NONE, Key::Enter);
     settle(&mut h);
     assert_eq!(looks(&h), ["Night", "Noon"], "{:?}", said(&h));
-    // Saved under the same name it is another one; the file goes with the last look that has it.
+    // Saved under the same name (the button says so) it is another one; the file goes with the last
+    // look that has it.
     h.state_mut().run(Command::SetColour(b.clone(), color(serde_json::json!({"exposure": 2})))).unwrap();
-    h.state_mut().run(save(b, "Noon")).unwrap();
+    settle(&mut h);
+    button(&mut h, "Save look…");
+    type_text(&mut h, "Noon");
+    h.step();
+    button(&mut h, "Replace");
+    settle(&mut h);
     assert_eq!((h.state().prefs.grade_looks[1].color.exposure, luts(&config)), (Some(2.0), 1));
+    // Where the preferences cannot be written, that is said, and the LUT the ones on the disk name stays.
+    let (file, aside) = (config.join("preferences.json"), config.join("aside.json"));
+    std::fs::rename(&file, &aside).unwrap();
+    std::fs::create_dir_all(file.join("in the way")).unwrap();
+    let night = h.state().prefs.grade_looks[0].clone();
+    let no = refused(&mut h, Command::DeleteLook("Night".into()));
+    assert!(no.contains("could not be saved") && luts(&config) == 1, "{no}");
+    std::fs::remove_dir_all(&file).unwrap();
+    std::fs::rename(&aside, &file).unwrap();
+    h.state_mut().prefs.grade_looks.insert(0, night);
+    h.step();
     button(&mut h, "Looks");
     button(&mut h, "Remove the look Night");
     settle(&mut h);
@@ -566,4 +590,12 @@ fn a_grade_is_written_as_a_cube_that_looks_the_same() {
     h.state_mut().run(export(a, Some(out.clone()))).unwrap();
     let text = said(&h).0;
     assert!(text.contains("grade at the playhead") && text.contains("input colour or LUT"), "{text}");
+
+    // Nor is what an HDR file holds over white in it.
+    let film = dir.join("hlg.mkv");
+    tm::chart(&film, &TILES, false, 96, "color_trc=arib-std-b67:color_primaries=bt2020:colorspace=bt2020nc");
+    let Some((mut h, clips)) = opened(&dir, &[film]) else { return };
+    h.state_mut().run(Command::SetColour(clips[0].clone(), color(serde_json::json!({"highlights": -40})))).unwrap();
+    h.state_mut().run(Command::ExportCube(clips[0].clone(), dir.join("hlg.cube"), None)).unwrap();
+    assert!(said(&h).0.contains("not on the file's own HDR picture"), "{:?}", said(&h));
 }

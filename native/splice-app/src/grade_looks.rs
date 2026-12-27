@@ -106,8 +106,9 @@ pub struct Cube {
     pub notes: Vec<String>,
 }
 
-/// The primary grade, curves and look of `clip` at its own time `local`; `media`: what it plays.
-pub fn cube_of(clip: &Clip, media: Option<&Media>, local: f64) -> Result<Cube, String> {
+/// The primary grade, curves and look of `clip` at its own time `local`; `media`: what it plays;
+/// `hdr`: that is an HDR picture by its own tag.
+pub fn cube_of(clip: &Clip, media: Option<&Media>, hdr: bool, local: f64) -> Result<Cube, String> {
     let color = clip.color.clone().unwrap_or_default();
     if color.grade.as_ref().is_some_and(|g| g.bypass == Some(true)) {
         return Err("The clip's grade is bypassed. Switch Bypass off first.".into());
@@ -150,6 +151,12 @@ pub fn cube_of(clip: &Clip, media: Option<&Media>, local: f64) -> Result<Cube, S
         notes.push(
             "it goes on the Rec. 709 picture, after the file's input colour or LUT, which is not in it; highlights over \
              white come out differently"
+                .into(),
+        );
+    } else if hdr {
+        notes.push(
+            "it goes on the Rec. 709 picture, not on the file's own HDR picture; highlights over white come out \
+             differently"
                 .into(),
         );
     }
@@ -227,9 +234,16 @@ impl SpliceApp {
                 None
             }
         };
-        self.forget_lut(was);
-        self.save_prefs();
+        self.keep_looks(was)?;
         self.notify(format!("Saved the look {name}."));
+        Ok(())
+    }
+
+    /// Writes the looks, and only then removes the LUT file no look has any more: the preferences on
+    /// the disk must not name one that is gone.
+    fn keep_looks(&mut self, lut: Option<String>) -> Result<(), String> {
+        self.try_save_prefs().map_err(|e| format!("The looks could not be saved for the next start: {e}"))?;
+        self.forget_lut(lut);
         Ok(())
     }
 
@@ -291,15 +305,13 @@ impl SpliceApp {
             return Err(format!("There is a look called {to} already."));
         }
         self.prefs.grade_looks[i].name = to;
-        self.save_prefs();
-        Ok(())
+        self.keep_looks(None)
     }
 
     pub(crate) fn delete_look(&mut self, name: &str) -> Result<(), String> {
         let i = self.look(name)?;
         let was = self.prefs.grade_looks.remove(i);
-        self.forget_lut(was.lut);
-        self.save_prefs();
+        self.keep_looks(was.lut)?;
         self.notify(format!("Removed the look {name}."));
         Ok(())
     }
@@ -309,7 +321,9 @@ impl SpliceApp {
     pub(crate) fn export_cube(&mut self, id: &ClipId, path: &Path, replace: Option<&Path>) -> Result<(), String> {
         let p = self.doc.project().clone();
         let clip = p.clip(id).cloned().ok_or("That clip is gone.")?;
-        let cube = cube_of(&clip, p.media_of(&clip).map(|m| &**m), self.clip_local(&clip).as_secs_f64())?;
+        let media = p.media_of(&clip).map(|m| &**m);
+        let hdr = media.and_then(|m| self.probed.get(&m.id)?.tagged_hdr()).is_some();
+        let cube = cube_of(&clip, media, hdr, self.clip_local(&clip).as_secs_f64())?;
         let dest = match self.guard().check(path, None)? {
             Dest::Replaces(p) if !replace.is_some_and(|r| crate::guard::same_file(r, &p)) => {
                 return Err(format!("{} already exists: confirm to replace it.", p.display()));
@@ -406,7 +420,11 @@ impl SpliceApp {
             r.request_focus();
         }
         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        let label = if naming.of.is_some() { "Rename" } else { "Save" };
+        let label = match &naming.of {
+            Some(_) => "Rename",
+            None if self.look(&tidy(&naming.text)).is_ok() => "Replace",
+            None => "Save",
+        };
         if ui.button(label).clicked() || enter {
             let done = match &naming.of {
                 Some(of) => self.run(Command::RenameLook { from: of.clone(), to: naming.text.clone() }),
