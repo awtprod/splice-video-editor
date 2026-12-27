@@ -256,6 +256,22 @@ fn a_failure_at_apply_copy_or_read_back_leaves_nothing_in_the_library() {
     assert_eq!(fx.save(&payload, Hooks::default()).unwrap()["written"], json!(true));
 }
 
+/// The kept copy is taken for the project that was opened by what it holds, not by its name.
+#[test]
+fn a_kept_copy_that_is_not_the_version_opened_is_refused() {
+    let Some(fx) = fixture("other-revision", false) else { return };
+    let payload = fx.payload(&fx.project(), "Splice cut", true);
+    // Another revision of the same project, its timeline as it was: a track has another name.
+    let conn = Connection::open(&fx.kept).unwrap();
+    let named = conn.execute("UPDATE Sm2TiTrack SET UserDefinedName = 'Another revision'", []).unwrap();
+    assert!(named > 0);
+    conn.close().unwrap();
+    let before = fx.tree();
+    let e = fx.save(&payload, Hooks::default()).unwrap_err();
+    assert!(e.message.contains("not the version that was opened"), "{}", e.message);
+    assert_eq!(fx.tree(), before);
+}
+
 #[test]
 fn a_full_disk_while_copying_the_seed_is_a_clean_refusal() {
     let Some(fx) = fixture("full", false) else { return };
@@ -455,7 +471,10 @@ fn inserts_from_media_with_two_starts_are_refused_and_reported_per_clip() {
     .unwrap();
     drop(conn);
     let hooks = Hooks { media_view: Some(&two_starts), ..Default::default() };
-    let report = fx.save(&fx.payload(&project, "Splice cut", false), hooks).unwrap();
+    // (The project opened is the one changed here.)
+    let mut payload = fx.payload(&project, "Splice cut", false);
+    payload["seed"]["sha256"] = json!(splice_nleprojects::resolve::source::file_sha256(&fx.kept).unwrap());
+    let report = fx.save(&payload, hooks).unwrap();
     let l = line(&report, "New clips from media whose picture").unwrap();
     assert_eq!((l["status"].as_str().unwrap(), l["count"].as_i64().unwrap()), ("not written", 1));
     assert!(l["all"][0].as_str().unwrap().contains("different starts"));
@@ -789,4 +808,144 @@ fn a_hidden_part_that_resolve_shows_is_a_warning() {
     assert!(line(&hidden, start).is_none());
     let off = save("Off", json!({"color": {"secondaries": face}, "enabled": false}));
     assert!(off.get("warning").is_none(), "{off}");
+}
+
+/// A file in a Linux or macOS folder is written to the timeline with slashes all through,
+/// never a backslash in the middle (Resolve would read that as part of the file name).
+#[cfg(unix)]
+#[test]
+fn a_new_clip_from_a_posix_folder_is_written_with_a_posix_path() {
+    let Some(fx) = fixture("posix-path", false) else { return };
+    let mut project = fx.project();
+    let fps = project["fps"].as_f64().unwrap();
+    let new = fx.dir.join("new.wav");
+    std::fs::copy(&fx.snd, &new).unwrap();
+    project["media"].as_array_mut().unwrap().push(json!({"id": "mnew", "name": "new.wav",
+        "src": format!("file:{}", new.display()), "type": "audio"}));
+    project["clips"].as_array_mut().unwrap().push(json!({"id": "n1", "type": "audio", "track": -2, "start": 0.0,
+        "duration": 15.0 / fps, "in": 0, "mediaId": "mnew", "speed": 1}));
+    let mut payload = fx.payload(&project, "Posix", true);
+    payload["pathMap"] = json!([]);
+    payload["allow"] = json!({"unverifiedMedia": true});
+    let report = fx.save(&payload, Hooks::default()).unwrap();
+    let conn = Connection::open(path_of(&report)).unwrap();
+    let paths: Vec<String> = conn
+        .prepare("SELECT MediaFilePath FROM Sm2TiItem WHERE MediaFilePath LIKE '%new.wav'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(paths, vec![new.to_string_lossy().into_owned()]);
+}
+
+/// A `.drp` whose members are XML of `spaces` blanks each, the first declaring a size of `declared`.
+fn big_drp(path: &Path, members: usize, spaces: usize, declared: Option<u32>) {
+    let mut body = b"<SM_Project DbId=\"x\">".to_vec();
+    body.resize(body.len() + spaces, b' ');
+    body.extend(b"</SM_Project>");
+    let names: Vec<String> = (0..members).map(|i| format!("m{i}.xml")).collect();
+    let entries: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &body[..])).collect();
+    let mut zip = splice_nleprojects::zip::write(&entries);
+    if let Some(size) = declared {
+        // The central directory entry of the first member: its uncompressed size is 24 bytes in.
+        let at = zip.windows(4).position(|w| w == [0x50, 0x4b, 0x01, 0x02]).unwrap();
+        zip[at + 24..at + 28].copy_from_slice(&size.to_le_bytes());
+    }
+    std::fs::write(path, zip).unwrap();
+}
+
+fn seed_from(fx: &Fx, drp: &Path) -> Result<(), SaveError> {
+    let mut report = writer::Report::default();
+    splice_nleprojects::resolve::drp_seed::make_seed(drp, &fx.db, &fx.dir.join("seeded.db"), &mut report, true)
+}
+
+/// The size a member declares can be false; what comes out of it is what is held to the limit.
+#[test]
+fn a_drp_member_that_expands_past_its_declared_size_is_refused() {
+    let Some(fx) = fixture("drp-spoof", false) else { return };
+    let drp = fx.dir.join("spoof.drp");
+    big_drp(&drp, 1, 129 << 20, Some(100));
+    let e = seed_from(&fx, &drp).unwrap_err();
+    assert!(e.message.contains("larger than Splice reads"), "{}", e.message);
+}
+
+/// Members that are each within the limit but together past the XML total are refused too.
+#[test]
+fn a_drp_whose_members_together_hold_too_much_xml_is_refused() {
+    let Some(fx) = fixture("drp-total", false) else { return };
+    let drp = fx.dir.join("total.drp");
+    big_drp(&drp, 4, 100 << 20, None);
+    let e = seed_from(&fx, &drp).unwrap_err();
+    assert!(e.message.contains("larger than Splice reads"), "{}", e.message);
+}
+
+/// Each bin's media list as written: `(bin, [(index, clip)])` in index order.
+#[cfg(unix)]
+fn media_lists(db: &Path) -> BTreeMap<String, Vec<(i64, String)>> {
+    let conn = Connection::open(db).unwrap();
+    let mut st = conn
+        .prepare(
+            "SELECT DbOwner, DbIndex, DbAssociate FROM Sm2MpFolder_Sm2MpMedia WHERE DbPropertyName = 'MediaVec' \
+             ORDER BY DbOwner, DbIndex",
+        )
+        .unwrap();
+    let mut lists: BTreeMap<String, Vec<(i64, String)>> = BTreeMap::new();
+    for row in st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap() {
+        let (bin, index, clip): (String, i64, String) = row.unwrap();
+        lists.entry(bin).or_default().push((index, clip));
+    }
+    lists
+}
+
+/// A template whose own clips share the timeline's bin: they go (`keepTemplateMedia` off), the new
+/// clip comes in, and every bin's list counts 0, 1, 2... with what stayed in its old order.
+#[cfg(unix)]
+#[test]
+fn a_template_save_leaves_every_media_list_without_gaps() {
+    let Some(fx) = fixture("template-gap", false) else { return };
+    // Move the template's two clips from their own bin into the timeline's.
+    let lists = media_lists(&fx.db);
+    let (timeline_bin, own) = (lists.keys().next().unwrap().clone(), lists.keys().nth(1).unwrap().clone());
+    let conn = Connection::open(&fx.db).unwrap();
+    for (index, (_, clip)) in lists[&own].iter().enumerate() {
+        conn.execute(
+            "UPDATE Sm2MpFolder_Sm2MpMedia SET DbOwner = ?, DbIndex = ? WHERE DbAssociate = ? AND DbPropertyName = 'MediaVec'",
+            rusqlite::params![timeline_bin, index as i64 + 1, clip],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE Sm2MpMedia SET MpFolder = ?1, Sm2MpFolder_id = ?1 WHERE Sm2MpMedia_id = ?2",
+            rusqlite::params![timeline_bin, clip],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    let before = media_lists(&fx.db);
+    assert_eq!(before[&timeline_bin].len(), 3, "{before:?}");
+    let mut project = fx.project();
+    let fps = project["fps"].as_f64().unwrap();
+    let new = fx.dir.join("brand_new.wav");
+    std::fs::copy(&fx.snd, &new).unwrap();
+    project["media"] =
+        json!([{"id": "mnew", "name": "brand_new.wav", "src": format!("file:{}", new.display()), "type": "audio"}]);
+    project["clips"] = json!([{"id": "n1", "type": "audio", "track": -1, "start": 0.0, "duration": 15.0 / fps, "in": 0,
+        "mediaId": "mnew", "speed": 1}]);
+    let mut payload = fx.payload(&project, "From template", true);
+    payload["pathMap"] = json!([]);
+    payload["allow"] = json!({"unverifiedMedia": true});
+    payload["seed"] = json!({"kind": "template", "path": fx.db.to_string_lossy()});
+    let report = fx.save(&payload, Hooks::default()).unwrap();
+    let after = media_lists(&path_of(&report));
+    for (bin, list) in &after {
+        let indexes: Vec<i64> = list.iter().map(|(i, _)| *i).collect();
+        assert_eq!(indexes, (0..list.len() as i64).collect::<Vec<_>>(), "bin {bin}: {list:?}");
+        // What was there before and is still there keeps its order.
+        let was: Vec<&String> = before.get(bin).map(|l| l.iter().map(|(_, c)| c).collect()).unwrap_or_default();
+        let kept: Vec<&String> = list.iter().map(|(_, c)| c).filter(|c| was.contains(c)).collect();
+        let expect: Vec<&String> = was.iter().copied().filter(|c| kept.contains(c)).collect();
+        assert_eq!(kept, expect, "bin {bin}");
+    }
+    // The timeline itself and the new clip are all that is left in its bin.
+    assert_eq!(after[&timeline_bin].len(), 2, "{after:?}");
 }
