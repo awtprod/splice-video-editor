@@ -821,6 +821,13 @@ fn stage_seed(
              from.",
         ));
     }
+    // As for a library: the bytes held, not their name, say which version they are.
+    if source::file_sha256(kept).map_err(|e| SaveError::os(&e))? != sha {
+        return Err(SaveError::resolve(
+            "Splice's copy of the .drp this timeline came from is damaged or is not the version that was opened. Open \
+             the .drp again.",
+        ));
+    }
     let donor = schema_donor(projects)?;
     super::drp_seed::make_seed(kept, &donor, target, report, request.allow_unproven)?;
     Ok(label("drp", "the original .drp"))

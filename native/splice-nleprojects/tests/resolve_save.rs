@@ -679,6 +679,16 @@ fn a_drp_seed_needs_the_callers_converter_as_the_reference_does() {
     }
     let report = splice_nleprojects::cli::resolve_save(&request(Some(json!(true)))).unwrap();
     assert_eq!(report["written"], json!(true));
+    // A kept .drp that is not the version the project carries is refused before anything is made.
+    // (Another real .drp, so only its version is wrong.)
+    let other = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/sample.drp");
+    let mut wrong = request(Some(json!(true)));
+    wrong["originals"]["drp"] = json!(other.to_string_lossy());
+    wrong["payload"]["name"] = json!("Wrong version");
+    let before = fx.tree();
+    let e = splice_nleprojects::cli::resolve_save(&wrong).unwrap_err();
+    assert!(e.message.contains("damaged or is not the version"), "{}", e.message);
+    assert_eq!(fx.tree(), before);
 }
 
 #[test]
