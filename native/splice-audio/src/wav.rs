@@ -155,6 +155,10 @@ impl WavWriter {
         let data = self.frames * (self.channels * self.format.bytes()) as u64;
         let f = self.out.get_mut();
         let end = f.stream_position()?;
+        if data % 2 == 1 {
+            // (The sizes count it; the next samples go over it.)
+            f.write_all(&[0])?;
+        }
         sizes(f, data)?;
         f.seek(SeekFrom::Start(end))?;
         Ok(())
@@ -398,6 +402,24 @@ impl crate::loudness::Program for WavReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_kept_while_it_is_written_is_whole() {
+        let p = std::env::temp_dir().join(format!("splice-audio-wav-kept-{}.wav", std::process::id()));
+        let mut w = WavWriter::create(&p, 48000, 1, SampleFormat::Pcm24).unwrap();
+        for n in 1..=4usize {
+            w.write_planar(&[vec![0.25 * n as f32 - 0.01]], 1).unwrap();
+            w.keep().unwrap();
+            let bytes = std::fs::read(&p).unwrap();
+            let riff = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+            assert_eq!(bytes.len(), riff as usize + 8, "{n} samples of 3 bytes");
+            assert_eq!(read(&p).unwrap().data[0].len(), n);
+        }
+        w.finish().unwrap();
+        let back = read(&p).unwrap();
+        assert!((0..4).all(|i| (back.data[0][i] - (0.25 * (i + 1) as f32 - 0.01)).abs() < 2e-7), "{:?}", back.data);
+        std::fs::remove_file(&p).unwrap();
+    }
 
     #[test]
     fn round_trips_float_and_24_bit() {
