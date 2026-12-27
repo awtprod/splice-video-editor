@@ -749,6 +749,13 @@ impl Timeline {
         self.tracks.iter().flat_map(|(_, l)| l.iter().map(|t| rows::pystr(rows::get(t, "Sm2TiTrack_id")))).collect()
     }
 
+    /// Whether the import reads this track (it takes the first `MAX_TRACKS` of each kind).
+    pub fn imported_track(&self, track_id: &str) -> bool {
+        self.tracks.iter().any(|(_, list)| {
+            list.iter().take(importer::MAX_TRACKS).any(|t| rows::pystr(rows::get(t, "Sm2TiTrack_id")) == track_id)
+        })
+    }
+
     /// An item by id.
     pub fn item(&self, id: &str) -> Option<&(String, &'static str, String, Row)> {
         self.index.get(id).map(|&i| &self.items[i])
@@ -1422,6 +1429,8 @@ impl<'w, 's> Writer<'w, 's> {
                 !claimed.contains(id)
                     && rows::text(row, "DbType") != Some(items::TRANSITION)
                     && imported_item(row, &timeline)
+                    // Only what this import gave to Splice can have been deleted in it.
+                    && self.base_clips.contains_key(id)
             })
             .map(|(id, _, _, row)| (id.clone(), row.clone()))
             .collect();
@@ -2776,6 +2785,12 @@ impl<'w, 's> Writer<'w, 's> {
                     _ => false,
                 }
             };
+            // A transition the import never showed (a track past the limit, an unreadable position)
+            // is not Splice's to remove.
+            if !timeline.imported_track(track_id) || s.is_none() || d.is_none() {
+                keep!(item_id, *kind, track_id, row, s.unwrap_or(0.0), d.unwrap_or(0.0));
+                continue;
+            }
             let carrier = carriers.get(item_id).copied();
             let removed = carrier.is_some_and(|c| {
                 let t = placed[c].clip.get("transition");

@@ -930,3 +930,81 @@ fn a_template_save_leaves_every_media_list_without_gaps() {
     // The timeline itself and the new clip are all that is left in its bin.
     assert_eq!(after[&timeline_bin].len(), 2, "{after:?}");
 }
+
+// --------------------------------------------------------------------------- what Splice never showed
+
+impl Fx {
+    /// Change the seed project, then keep a copy of it as the version that is opened.
+    fn change_seed(&self, f: impl FnOnce(&Connection)) {
+        let conn = Connection::open(&self.db).unwrap();
+        f(&conn);
+        conn.close().unwrap();
+        std::fs::copy(&self.db, &self.kept).unwrap();
+    }
+}
+
+/// A copy of a row of one table under a new id (and the given column values).
+fn clone_row(conn: &Connection, table: &str, id_col: &str, id: &str, new: &str, set: &str) {
+    conn.execute_batch(&format!(
+        "CREATE TEMP TABLE one AS SELECT * FROM {table} WHERE {id_col} = '{id}';
+         UPDATE one SET {id_col} = '{new}'{set};
+         INSERT INTO {table} SELECT * FROM one; DROP TABLE one;"
+    ))
+    .unwrap();
+}
+
+fn new_id(n: u32) -> String {
+    format!("ff{n:06x}-5eed-4000-8000-{n:012x}")
+}
+
+fn item_ids(db: &Path) -> Vec<String> {
+    let conn = Connection::open(db).unwrap();
+    let mut st = conn.prepare("SELECT Sm2TiItem_id FROM Sm2TiItem ORDER BY Sm2TiItem_id").unwrap();
+    st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+/// The seed with 65 picture tracks: the third picture, and a transition of its own, are on the last.
+fn with_a_65th_track(fx: &Fx) -> (String, String) {
+    let v2 = fx.ids["v2"].as_str().unwrap().to_string();
+    let container = "00000008-5eed-4000-8000-000000000008";
+    let (picture, transition) = (fx.pictures()[2].clone(), new_id(9000));
+    let mut last = String::new();
+    fx.change_seed(|c| {
+        for n in 3..=65u32 {
+            last = new_id(n);
+            clone_row(c, "Sm2TiTrack", "Sm2TiTrack_id", &v2, &last, "");
+            c.execute(
+                "INSERT INTO Sm2SequenceContainer_Sm2TiTrack VALUES (?, ?, 'VideoTrackVec', ?)",
+                rusqlite::params![container, last, n as i64 - 1],
+            )
+            .unwrap();
+        }
+        c.execute("UPDATE Sm2TiItem_Sm2TiTrack SET DbOwner = ? WHERE DbAssociate = ?", [&last, &picture]).unwrap();
+        c.execute("UPDATE Sm2TiItem SET Sm2TiTrack_id = ? WHERE Sm2TiItem_id = ?", [&last, &picture]).unwrap();
+        // A picture transition on that track too.
+        let seed = fx.ids["transition"].as_str().unwrap();
+        clone_row(
+            c,
+            "Sm2TiItem",
+            "Sm2TiItem_id",
+            seed,
+            &transition,
+            &format!(", Sm2TiTrack_id = '{last}', Start = '108018'"),
+        );
+        c.execute("INSERT INTO Sm2TiItem_Sm2TiTrack VALUES (?, ?, 'Items', 1)", [&last, &transition]).unwrap();
+    });
+    (picture, transition)
+}
+
+#[test]
+fn shots_and_transitions_on_tracks_splice_did_not_import_stay() {
+    let Some(fx) = fixture("past-the-limit", false) else { return };
+    let (picture, transition) = with_a_65th_track(&fx);
+    let project = fx.project();
+    assert!(project["clips"].as_array().unwrap().iter().all(|c| c["resolveItemId"] != json!(picture)));
+    let report = fx.save(&fx.payload(&project, "Untouched", true), Hooks::default()).unwrap();
+    assert!(line(&report, "Clips deleted").is_none(), "{report}");
+    let after = item_ids(&path_of(&report));
+    assert!(after.contains(&picture) && after.contains(&transition), "{after:?}");
+    assert_eq!(after, item_ids(&fx.db));
+}
