@@ -660,6 +660,7 @@ fn resolve_report(ui: &mut Ui, r: &Result<Json, String>, saved: bool) {
             ui.label(RichText::new("Written").strong());
             for l in &written {
                 ui.label(RichText::new(line_text(l)).small());
+                every_place(ui, l);
             }
             let needs = v.get("needs").and_then(Json::as_array).cloned().unwrap_or_default();
             if !needs.is_empty() {
@@ -678,6 +679,7 @@ fn resolve_report(ui: &mut Ui, r: &Result<Json, String>, saved: bool) {
                         format!("{s}: {}", line_text(l))
                     };
                     ui.label(RichText::new(text).small().color(theme::WARN));
+                    every_place(ui, l);
                 }
             }
             for n in v.get("notes").and_then(Json::as_array).cloned().unwrap_or_default() {
@@ -687,9 +689,62 @@ fn resolve_report(ui: &mut Ui, r: &Result<Json, String>, saved: bool) {
     }
 }
 
+/// Every place of a report line, when the line shows only its first few: the whole list, and a
+/// note when the list itself was cut short. None when the line shows them all.
+fn all_places(l: &Json) -> Option<(Vec<String>, Option<String>)> {
+    let strings = |k: &str| -> Vec<String> {
+        l.get(k)
+            .and_then(Json::as_array)
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default()
+    };
+    let (shown, all) = (strings("examples"), strings("all"));
+    if all.len() <= shown.len() {
+        return None;
+    }
+    let count = l.get("count").and_then(Json::as_u64).unwrap_or(0) as usize;
+    let capped = (count > all.len()).then(|| format!("Only the first {} of {count} are listed here.", all.len()));
+    Some((all, capped))
+}
+
+/// A folded, scrolling list of every place of a report line that shows only the first few.
+fn every_place(ui: &mut Ui, l: &Json) {
+    let Some((all, capped)) = all_places(l) else { return };
+    let what = l.get("what").and_then(Json::as_str).unwrap_or_default().to_string();
+    let status = l.get("status").and_then(Json::as_str).unwrap_or_default().to_string();
+    ui.push_id((status, what), |ui| {
+        egui::CollapsingHeader::new(RichText::new(format!("Show all {}", all.len())).small()).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                for place in &all {
+                    ui.label(RichText::new(theme::shown(place)).small());
+                }
+            });
+            if let Some(note) = &capped {
+                ui.label(RichText::new(note).small().color(theme::MUTED));
+            }
+        });
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_place_of_a_report_line_can_be_reached() {
+        let places: Vec<String> = (1..=8).map(|n| format!("Cut 1 · shot {n} at 0:0{n}")).collect();
+        let line = json!({"status": "not written", "what": "Grades", "count": 8,
+            "examples": places[..5], "all": places});
+        let (all, capped) = all_places(&line).unwrap();
+        assert_eq!(all.last(), places.last(), "the eighth shot is in the list");
+        assert!(capped.is_none());
+        // A line that shows all of them needs no list.
+        let small = json!({"status": "written", "what": "x", "count": 2, "examples": ["a", "b"], "all": ["a", "b"]});
+        assert!(all_places(&small).is_none());
+        // A list the writer cut short says so.
+        let cut = json!({"status": "not written", "what": "y", "count": 2500, "examples": places[..5], "all": places});
+        assert!(all_places(&cut).unwrap().1.unwrap().contains("first 8 of 2500"));
+    }
 
     #[test]
     fn path_map_lines() {
