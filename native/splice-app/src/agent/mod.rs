@@ -137,6 +137,8 @@ pub(crate) enum Later {
     Importing(Vec<MediaId>),
     /// Something being measured; the project as it was.
     Measuring(Measure, ValidProject),
+    /// The exports, or this moment.
+    Exporting(std::time::Instant),
 }
 
 /// The calls of one answer, run in their order.
@@ -686,6 +688,7 @@ impl SpliceApp {
                 Ok(Did::Soon(rx)) => self.wait_for(Later::Seen(rx)),
                 Ok(Did::Importing(before)) => self.wait_for(Later::Importing(before)),
                 Ok(Did::Measuring(what, before)) => self.wait_for(Later::Measuring(what, before)),
+                Ok(Did::Exporting(until)) => self.wait_for(Later::Exporting(until)),
                 Err(e) => self.done(entry, Err(e)),
             }
         }
@@ -724,6 +727,12 @@ impl SpliceApp {
                     None if busy => return Err(Later::Measuring(what, before)),
                     None => Err("The measuring was stopped: nothing was changed.".into()),
                 })
+            }
+            Later::Exporting(until) => {
+                if self.queue.unfinished() > 0 && std::time::Instant::now() < until {
+                    return Err(Later::Exporting(until));
+                }
+                Ok(Ok(Seen { text: json!({ "exports": look::exports(self) }).to_string(), picture: None }))
             }
             Later::Importing(before) => {
                 if self.prober.pending() > 0 {

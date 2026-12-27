@@ -45,6 +45,8 @@ pub enum Did {
     Importing(Vec<MediaId>),
     /// Something is measured first; the project as it was.
     Measuring(Measure, ValidProject),
+    /// It waits for the exports until then.
+    Exporting(std::time::Instant),
 }
 
 /// What is measured on a thread of its own before the change is made.

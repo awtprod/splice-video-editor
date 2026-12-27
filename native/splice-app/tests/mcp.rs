@@ -510,7 +510,9 @@ fn a_project_is_edited_and_saved_without_a_window() {
     let folder = config.clone();
     let t = std::thread::spawn(move || {
         let startup = Startup { config_dir: Some(folder), ..Startup::default() };
-        alone::run(startup, None, false, input, output)
+        // (Exporting needs one.)
+        let gpu = splice_render::Gpu::new(&splice_render::GpuOptions { software: true, ..Default::default() });
+        alone::run(startup, Some(std::sync::Arc::new(gpu.expect("a GPU"))), false, input, output)
     });
 
     let names = c.ask("tools/list", json!({}))["result"]["tools"].clone();
@@ -528,6 +530,14 @@ fn a_project_is_edited_and_saved_without_a_window() {
     let path = project.display().to_string();
     assert_eq!(c.call("save_project", json!({ "path": path })), Ok(json!("Saved.")));
     assert!(project.is_file(), "saved when it says so");
+    // An export is waited for, and one still running is finished when the client only goes away.
+    let (one, two) = (dir.join("one.mp4"), dir.join("two.mp4"));
+    let export = |to: &Path| json!({ "preset": "youtube_1080p", "path": to.display().to_string(), "range": "whole" });
+    let said = c.call("export_video", export(&one)).expect("queued").to_string();
+    assert!(said.contains("wait_for_exports"), "{said}");
+    let v = c.call("wait_for_exports", json!({})).expect("waited");
+    assert_eq!((&v["exports"][0]["state"], one.is_file()), (&json!("done"), true), "{v}");
+    c.call("export_video", export(&two)).expect("queued");
     c.call("set_color", json!({ "clips": [clip], "changes": { "exposure": 0.2 } })).expect("graded");
     c.call("save_look", json!({ "clip": clip, "name": "Warm" })).expect("kept");
 
@@ -538,6 +548,7 @@ fn a_project_is_edited_and_saved_without_a_window() {
     assert_ne!(c.call("get_project", json!({})).unwrap()["clips"], 0);
     drop(c);
     t.join().unwrap().expect("a clean end");
+    assert!(two.is_file());
 
     let after = splice_app::prefs::Prefs::load(&config);
     assert_eq!(after.ripple, changed.ripple);

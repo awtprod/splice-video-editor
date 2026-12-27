@@ -211,6 +211,7 @@ fn try_call(app: &mut SpliceApp, name: &str, args: &Value) -> Result<Value, Stri
             common::wait_probes(app);
             Ok(Value::Null)
         }
+        Did::Exporting(_) => panic!("only without a window"),
         Did::Measuring(..) => panic!("what is measured first has tests of its own"),
     }
 }

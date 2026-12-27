@@ -51,10 +51,10 @@ const IN_WINDOW: &str = "\
 
 const ALONE: &str = "\
 - There is no window. The project is empty until open_project opens one; nothing is on disk before \
-save_project, and an export runs only as long as this server does: get_project says how far it is.";
+save_project, and an export runs only while you are connected: call wait_for_exports until it is done.";
 
-/// The tool only a Splice without a window has.
-static OPEN: LazyLock<Tool> = LazyLock::new(super::alone::open_tool);
+/// The tools only a Splice without a window has.
+static MORE: LazyLock<[Tool; 2]> = LazyLock::new(super::alone::tools);
 
 pub struct Server {
     /// Has a call done.
@@ -138,7 +138,7 @@ pub fn unknown_version(id: &Value, asked: &str) -> Value {
 
 impl Server {
     fn tools(&self) -> impl Iterator<Item = &'static Tool> {
-        tools::tools().iter().chain(self.alone.then(|| &*OPEN))
+        tools::tools().iter().chain(self.alone.then(|| &*MORE).into_iter().flatten())
     }
 
     fn about(&self) -> String {

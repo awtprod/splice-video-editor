@@ -215,7 +215,7 @@ fn get_project(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     if !app.doc.nests.is_empty() {
         v["inside"] = json!("a nested sequence: edits are made in it");
     }
-    let exports: Vec<Value> = app.queue.jobs.iter().rev().take(8).map(|j| export_row(app, j)).collect();
+    let exports = exports(app);
     if !exports.is_empty() {
         v["exports"] = exports.into();
     }
@@ -230,6 +230,11 @@ fn get_project(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         v["timecodes"] = turned.into();
     }
     Ok(Did::Said(v.to_string()))
+}
+
+/// The newest exports and how far they are.
+pub(crate) fn exports(app: &SpliceApp) -> Vec<Value> {
+    app.queue.jobs.iter().rev().take(8).map(|j| export_row(app, j)).collect()
 }
 
 fn export_row(app: &SpliceApp, j: &crate::queue::Job) -> Value {

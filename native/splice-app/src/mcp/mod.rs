@@ -220,7 +220,7 @@ impl SpliceApp {
                 if job.gone.load(Ordering::Acquire) {
                     match later {
                         Later::Measuring(what, _) => self.stop_measuring(what),
-                        Later::Seen(_) => continue,
+                        Later::Seen(_) | Later::Exporting(_) => continue,
                         Later::Importing(_) => {}
                     }
                 }
@@ -270,6 +270,7 @@ impl SpliceApp {
             Ok(Did::Soon(rx)) => self.agent.outside.now = Some((job, Later::Seen(rx))),
             Ok(Did::Importing(before)) => self.agent.outside.now = Some((job, Later::Importing(before))),
             Ok(Did::Measuring(what, before)) => self.agent.outside.now = Some((job, Later::Measuring(what, before))),
+            Ok(Did::Exporting(until)) => self.agent.outside.now = Some((job, Later::Exporting(until))),
             Err(e) => self.outside_did(&job, Err(e)),
         }
     }

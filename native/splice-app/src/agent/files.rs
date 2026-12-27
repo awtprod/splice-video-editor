@@ -268,7 +268,12 @@ fn export_video(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     s.burn_captions = a["burn_captions"] == true;
     let to = s.path.clone();
     app.queue_export(s)?;
-    Ok(Did::Said(format!("In the render queue: {}. It goes on by itself.", to.display())))
+    let then = if app.agent.outside.alone.is_some() {
+        "It is made only while you are here: call wait_for_exports until it is done."
+    } else {
+        "It goes on by itself."
+    };
+    Ok(Did::Said(format!("In the render queue: {}. {then}", to.display())))
 }
 
 fn save_project(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {

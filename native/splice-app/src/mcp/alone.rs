@@ -23,8 +23,20 @@ const FRAME: Duration = Duration::from_millis(8);
 /// A frame comes this often even when nothing asks for one (autosaves).
 const IDLE: Duration = Duration::from_secs(5);
 
-pub fn open_tool() -> Tool {
-    Tool {
+/// The longest one call waits for the exports: a client may give up a call it hears nothing of.
+const AT_MOST: Duration = Duration::from_secs(45);
+
+/// The tools only a Splice without a window has.
+pub fn tools() -> [Tool; 2] {
+    let wait = Tool {
+        name: "wait_for_exports",
+        kind: Kind::Look,
+        about: "Waits until every export is done, 45 seconds at most, and says how far each is. After export_video, call it until none is waiting or running: they stop when you leave.",
+        schema: object(&[], &[]),
+        run: |_, _| Ok(Did::Exporting(Instant::now() + AT_MOST)),
+        says: |_, _| "Wait for the exports".into(),
+    };
+    let open = Tool {
         name: "open_project",
         kind: Kind::Files,
         about: "Opens a Splice project (.splice), or begins a new, empty one when no path is given. Not one the user has open in a window: the last to save would win.",
@@ -52,7 +64,8 @@ pub fn open_tool() -> Tool {
             Ok(Did::Said("It is open: get_project says what it is.".into()))
         },
         says: |_, a| format!("Open {}", a["path"].as_str().unwrap_or("a new project")),
-    }
+    };
+    [open, wait]
 }
 
 fn open(app: &mut SpliceApp, path: &Path) -> Result<(), String> {
@@ -148,15 +161,22 @@ pub fn run(
         .map_err(|e| e.to_string())?;
 
     let began = Instant::now();
-    while !over.load(std::sync::atomic::Ordering::Acquire) {
-        frame(&mut app, &ctx, began, &next);
+    let turn = |app: &mut SpliceApp| {
+        frame(app, &ctx, began, &next);
         std::thread::sleep(FRAME);
         next.come();
+    };
+    while !over.load(std::sync::atomic::Ordering::Acquire) {
+        turn(&mut app);
     }
     if app.doc.dirty() {
         // (The editor offers it the next time it starts.)
         eprintln!("splice-app: the project was not saved; its changes are kept for recovery");
         app.start_autosave();
+    }
+    // What it was to export is still made, unless the client also ends this program.
+    while app.queue.unfinished() > 0 {
+        turn(&mut app);
     }
     app.on_exit();
     Ok(())
