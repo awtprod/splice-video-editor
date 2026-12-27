@@ -1173,7 +1173,7 @@ impl Engine {
                         pending.push((l.clone(), p));
                     }
                 }
-                Op::Dissolve { outgoing, incoming, progress } => {
+                Op::Dissolve { outgoing, incoming, progress, sweep } => {
                     let o = outgoing.as_ref().and_then(|l| take().map(|p| (l.clone(), p)));
                     let i = incoming.as_ref().and_then(|l| take().map(|p| (l.clone(), p)));
                     // B = below + incoming (in `other`), A = below + outgoing (in `cur`). With
@@ -1187,8 +1187,14 @@ impl Engine {
                     let (mut ca, mut cb) = (below, below);
                     self.flush(gpu, seq, plan, &cur, &mut a, &mut ca, ow, oh, report)?;
                     self.flush(gpu, seq, plan, &other, &mut b, &mut cb, ow, oh, report)?;
-                    self.canvas.mix(gpu, &other, &cur, 1.0 - progress)?;
-                    std::mem::swap(&mut cur, &mut other);
+                    if let Some(sweep) = sweep {
+                        let frame = (plan.width, plan.height);
+                        let edge = sweep.edge(*progress, frame, &output_map(frame.0, frame.1, ow, oh));
+                        self.canvas.sweep(gpu, &cur, &other, &edge)?;
+                    } else {
+                        self.canvas.mix(gpu, &other, &cur, 1.0 - progress)?;
+                        std::mem::swap(&mut cur, &mut other);
+                    }
                     cleared = true;
                     report.dissolves += 1;
                 }
@@ -1367,12 +1373,17 @@ impl Engine {
                 to_full(frame).then(layer_affine(iw, ih, par, w, h, &l.transform, ow, oh))
             }
         };
+        let transform = match l.shift {
+            [0.0, 0.0] => transform,
+            by => transform.then(crate::sweep::moved(by, (w, h), &out)),
+        };
         let mut layer = Layer::new(frame, transform);
         layer.mode = l.mode;
         // A picture file with no transfer tag is read as the reference reads pictures.
         layer.graphic = matches!(l.content, Content::Still { .. }) && frame.color.guessed.transfer;
         layer.opacity = l.opacity as f32;
         layer.gain = l.gain as f32;
+        layer.dip = l.dip.map(|(c, much)| (c.map(|c| c as f32), much as f32));
         if picture.rolls {
             // It is cut where the frame is, wherever its own picture ends.
             let all = crate::plan::CropValues { left: 0.0, right: 0.0, top: 0.0, bottom: 0.0, feather: 0.0 };

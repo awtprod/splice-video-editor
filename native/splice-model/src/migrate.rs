@@ -607,6 +607,7 @@ fn clip(value: Value, ctx: &mut Ctx, index: usize, prefix: &str) -> Result<Clip>
         transition_duration: f.timeline_exact("transitionDuration", ctx),
         transition_before: f.timeline_exact("transitionBefore", ctx),
         transition_match_name: f.string("transitionMatchName"),
+        transition_style: f.typed("transitionStyle"),
         transition_clock,
         picture_dip,
         fade_clock,
@@ -1149,6 +1150,7 @@ fn clip_value(c: &Clip, project: &Project) -> Value {
     o.source("transitionDuration", c.transition_duration);
     o.source("transitionBefore", c.transition_before);
     o.opt("transitionMatchName", &c.transition_match_name);
+    o.opt("transitionStyle", &c.transition_style);
     for (key, clock) in
         [("transitionClock", &c.transition_clock), ("pictureDip", &c.picture_dip), ("fadeClock", &c.fade_clock)]
     {

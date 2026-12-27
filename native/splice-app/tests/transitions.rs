@@ -165,7 +165,7 @@ fn the_inspector_sets_type_length_and_alignment() {
     let v = second(&h, ClipKind::Video).id;
     let (at, _) = h.state().transition_center(&v).unwrap();
     click(&mut h, at, PointerButton::Primary);
-    choose(&mut h, "Type", "Wipe left to right");
+    choose(&mut h, "Type", "Wipe");
     assert_eq!(second(&h, ClipKind::Video).transition, Some(Transition::Wipe));
     // 24 frames before the cut are more than the 12 unused there: refused, and it says so.
     choose(&mut h, "Alignment", "Ends at the cut");
@@ -585,7 +585,7 @@ fn the_menu_of_a_cut_adds_changes_and_removes() {
             .collect::<Vec<_>>()
     };
     let start = of(&h, &v.id, Edge::Start);
-    assert_eq!(start.len(), 3, "{start:?}");
+    assert_eq!(start.len(), 6, "{start:?}");
     assert_eq!(start, of(&h, &first, Edge::End));
     assert!(of(&h, &v.id, Edge::End).is_empty(), "nothing comes in at the last clip's end");
     let wipe = transitions::menu_items(h.state().doc.project(), &first, Edge::End).remove(1);
@@ -593,7 +593,7 @@ fn the_menu_of_a_cut_adds_changes_and_removes() {
     h.state_mut().run(wipe.command).unwrap();
     assert_eq!(second(&h, ClipKind::Video).transition, Some(Transition::Wipe));
     let now = of(&h, &v.id, Edge::Start);
-    assert_eq!((now.len(), &now[1]), (4, &("Wipe left to right".into(), true)), "and Remove transition");
+    assert_eq!((now.len(), &now[1]), (7, &("Wipe left to right".into(), true)), "and Remove transition");
     // The transition's own menu, by the right button.
     h.step();
     let (at, _) = h.state().transition_center(&v.id).unwrap();
@@ -689,7 +689,7 @@ fn the_clip_menu_greys_a_transition_that_cannot_be_made_and_says_why() {
     shoot(&mut h, "tr-07-clip-menu-why");
     assert_eq!(seen(&h, ["have no unused footage for a transition"]), [1]);
     // A dip needs no spare footage.
-    let dip = transitions::menu_items(h.state().doc.project(), &v, Edge::Start).remove(2);
+    let dip = transitions::menu_items(h.state().doc.project(), &v, Edge::Start).remove(4);
     assert!(!off(&h, &dip.label));
     h.get_by_label(&dip.label).click();
     h.step();

@@ -221,6 +221,9 @@ pub struct Layer<'a> {
     /// Multiplies the layer's R'G'B' signal before it is linearised: 1 leaves it, 0 is black. A
     /// dip to black is a gain on the layer's own picture (it does not reveal what is below).
     pub gain: f32,
+    /// A dip through another colour than black: its R'G'B' codes (sRGB, 0..1), and how much of the
+    /// layer's own picture is that colour (0..1). Over all of the layer's effects.
+    pub dip: Option<([f32; 3], f32)>,
     /// Keeps only one side of a straight edge (wipes).
     pub edge: Option<EdgeMask>,
     pub blend: Blend,
@@ -248,6 +251,7 @@ impl<'a> Layer<'a> {
             crop: None,
             crop_feather: 0.0,
             gain: 1.0,
+            dip: None,
             edge: None,
             blend: Blend::Over,
             colour: None,
@@ -415,7 +419,9 @@ pub(crate) struct ShaderKey {
     /// Read from what [`crate::finish`] made of it, in the blend space.
     finished: bool,
     grain: bool,
-    /// What a finished layer and grain are computed in.
+    /// See [`Layer::dip`].
+    dip: bool,
+    /// What a finished layer, grain and a dip are computed in.
     code: Option<Code>,
 }
 
@@ -436,8 +442,8 @@ impl ShaderKey {
         let key = ShaderKey::plain(layer, settings)?;
         Ok(match stage {
             Stage::Layer => key,
-            Stage::Develop { .. } => ShaderKey { grain: false, code: None, ..key },
-            Stage::Mattes => ShaderKey { mattes: true, grain: false, code: None, ..key },
+            Stage::Develop { .. } => ShaderKey { grain: false, dip: false, code: None, ..key },
+            Stage::Mattes => ShaderKey { mattes: true, grain: false, dip: false, code: None, ..key },
             Stage::Finished(f) => key.finished(f.grid.exact, settings),
         })
     }
@@ -446,7 +452,7 @@ impl ShaderKey {
     fn finished(self, exact: bool, settings: &ComposeSettings) -> ShaderKey {
         ShaderKey {
             finished: true,
-            code: (self.grain || self.blend_space == BlendSpace::Linear).then_some(Code::of(settings)),
+            code: (self.grain || self.dip || self.blend_space == BlendSpace::Linear).then_some(Code::of(settings)),
             family: 3,
             slots: [None; 4],
             planes: Vec::new(),
@@ -543,6 +549,7 @@ impl ShaderKey {
         let grain = !fx_matte
             && settings.output == OutputMode::Linear
             && layer.finish.as_ref().is_some_and(|f| f.grain().is_some());
+        let dip = !fx_matte && settings.output == OutputMode::Linear && layer.dip.is_some_and(|d| d.1 > 0.0);
         let stab_exact = fx.and_then(|f| f.stabilised).is_none_or(|s| s.inner.is_pixel_exact());
         Ok(ShaderKey {
             family,
@@ -591,7 +598,8 @@ impl ShaderKey {
             mattes: false,
             finished: false,
             grain,
-            code: grain.then(|| Code::of(settings)),
+            dip,
+            code: (grain || dip).then(|| Code::of(settings)),
         })
     }
 }
@@ -638,6 +646,9 @@ struct LayerParams {
     grain: [f32; 4],
     grain_seed: [u32; 4],
     grain_at: [f32; 4],
+    /// A dip's colour (the blend's signal; an HDR program: light in the target's primaries), and
+    /// how much of it there is.
+    dip: [f32; 4],
     /// Masks, key and stabilisation ([`crate::fx`]).
     fx: crate::fx::FxParams,
 }
@@ -649,6 +660,19 @@ const _: () = assert!(std::mem::size_of::<LayerParams>() as u64 <= PARAM_STRIDE)
 fn picture_aspect(frame: &GpuFrame) -> f64 {
     let par = frame.sample_aspect_ratio.map_or(1.0, |r| r.to_f64()).clamp(0.01, 100.0);
     frame.width as f64 * par / frame.height as f64
+}
+
+/// A dip's colour as [`LayerParams::dip`] has it.
+fn dip_colour(codes: [f32; 3], settings: &ComposeSettings, much: f32) -> [f32; 4] {
+    let codes = codes.map(|c| f64::from(c.clamp(0.0, 1.0)));
+    let [r, g, b] = if settings.signal == SignalCurve::Sdr {
+        codes
+    } else {
+        // sRGB light, as a title's colour is read.
+        let light = codes.map(|c| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) });
+        Primaries::Bt709.conversion_to(settings.target_primaries).map(|m| (0..3).map(|i| m[i] * light[i]).sum())
+    };
+    [r as f32, g as f32, b as f32, much]
 }
 
 fn params(
@@ -706,6 +730,9 @@ fn params(
     if matches!(stage, Stage::Develop { whole: true } | Stage::Mattes) {
         p.quad = [[-1.0, 1.0, 1.0, 1.0], [-1.0, -1.0, 1.0, -1.0]];
         p.crop = [-1e9, -1e9, 1e9, 1e9];
+    }
+    if let Some((colour, much)) = layer.dip {
+        p.dip = dip_colour(colour, settings, much.clamp(0.0, 1.0));
     }
     if let Some(e) = layer.edge {
         p.edge = [e.normal[0] as f32, e.normal[1] as f32, e.offset as f32, e.softness.max(0.0) as f32];
@@ -907,6 +934,7 @@ pub(crate) fn generate(key: &ShaderKey) -> String {
     grain: vec4<f32>,
     grain_seed: vec4<u32>,
     grain_at: vec4<f32>,
+    dip: vec4<f32>,
     fx: F,
 }
 @group(0) @binding(0) var p0: texture_2d<u32>;
@@ -1546,6 +1574,19 @@ fn working_out(s: &mut String, key: &ShaderKey) {
 
 /// The end of the working path: a blend mode against the backdrop, or over / replace.
 fn blend_out(s: &mut String, key: &ShaderKey) {
+    s.push_str(match (key.dip, key.signal) {
+        (false, _) => "    let shown = out;\n",
+        // (All of it is the colour itself, to the bit.)
+        (true, SignalCurve::Sdr) => {
+            "    let shown = select(fin_unsig(mix(fin_sig(out), l.dip.rgb, l.dip.a)), fin_unsig(l.dip.rgb), l.dip.a >= 1.0);\n"
+        }
+        (true, SignalCurve::Hlg) => {
+            "    let shown = fin_unsig(mix(fin_sig(out), fin_sig(encode_hlg_sdr(l.dip.rgb)), l.dip.a));\n"
+        }
+        (true, SignalCurve::Pq) => {
+            "    let shown = fin_unsig(mix(fin_sig(out), fin_root(l.dip.rgb), l.dip.a));\n"
+        }
+    });
     if key.mode != BlendMode::Normal {
         // W3C compositing with a blend function, premultiplied backdrop.
         s.push_str(
@@ -1553,7 +1594,7 @@ fn blend_out(s: &mut String, key: &ShaderKey) {
     let bd = textureLoad(backdrop, vec2<i32>(pos.xy), 0);
     let ab = bd.a;
     let cb = select(vec3<f32>(0.0), bd.rgb / ab, ab > 0.0);
-    let mixed = (1.0 - ab) * out + ab * blend_mode(cb, out);
+    let mixed = (1.0 - ab) * shown + ab * blend_mode(cb, shown);
     return vec4<f32>(as_ * mixed + (1.0 - as_) * bd.rgb, as_ + ab * (1.0 - as_));
 }
 "#,
@@ -1561,8 +1602,8 @@ fn blend_out(s: &mut String, key: &ShaderKey) {
         return;
     }
     match key.blend {
-        Blend::Over => s.push_str("    let a = alpha * l.opacity;\n    return vec4<f32>(out * a, a);\n}\n"),
-        Blend::Replace => s.push_str("    return vec4<f32>(out, alpha * l.opacity);\n}\n"),
+        Blend::Over => s.push_str("    let a = alpha * l.opacity;\n    return vec4<f32>(shown * a, a);\n}\n"),
+        Blend::Replace => s.push_str("    return vec4<f32>(shown, alpha * l.opacity);\n}\n"),
     }
 }
 

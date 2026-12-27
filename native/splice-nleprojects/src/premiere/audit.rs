@@ -183,6 +183,7 @@ fn on_screen(key: &str) -> Option<&'static str> {
         "markers" => "Its markers",
         "effects" => "Its picture effects",
         "finish" => "Its blur, sharpening and grain",
+        "transitionStyle" => "The direction, soft edge or colour of its transition",
         "denoise" => "Its noise reduction",
         "rawSettings" => "Its Camera RAW settings",
         "colorLabel" => "Its colour label",

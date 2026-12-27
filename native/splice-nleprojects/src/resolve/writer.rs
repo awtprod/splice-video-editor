@@ -2155,6 +2155,9 @@ impl<'w, 's> Writer<'w, 's> {
         if splice_model::finish::not_carried(&Json::Object(clip.clone())).is_some() {
             add("Blur, sharpening and grain (Resolve effects are not written)", place.into());
         }
+        if splice_model::transition::not_carried(&Json::Object(clip.clone())).is_some() {
+            add("The way a wipe goes, its soft edge and a dip's colour", place.into());
+        }
         if splice_model::denoise::not_carried(&Json::Object(clip.clone())).is_some() {
             add("Noise reduction (Resolve's own is not written)", place.into());
         }

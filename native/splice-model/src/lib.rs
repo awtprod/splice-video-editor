@@ -33,6 +33,7 @@ pub mod secondary;
 pub mod time;
 pub mod timecode;
 pub mod track;
+pub mod transition;
 pub mod valid;
 pub mod validate;
 

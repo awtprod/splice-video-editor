@@ -969,6 +969,9 @@ fn note_finish(cut: &mut Cut, clip: &Value, label: &str) {
     if let Some(note) = splice_model::finish::not_carried(clip) {
         cut.report.note(format!("{label}: {note}"));
     }
+    if let Some(note) = splice_model::transition::not_carried(clip) {
+        cut.report.note(format!("{label}: {note}"));
+    }
     if let Some(note) = splice_model::denoise::not_carried(clip) {
         cut.report.note(format!("{label}: {note}"));
     }

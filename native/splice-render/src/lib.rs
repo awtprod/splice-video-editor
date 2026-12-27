@@ -32,6 +32,7 @@ mod present;
 pub mod scopes;
 pub mod secondary;
 mod submit_gate;
+mod sweep;
 pub mod text;
 mod timer;
 pub mod upload;
