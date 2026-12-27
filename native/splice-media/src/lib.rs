@@ -57,7 +57,7 @@ pub use color::{ChromaLocation, ColorInfo, ColorOverride, Matrix, Primaries, Ran
 pub use ffi::{DmabufFrame, DmabufPlane};
 pub use ffi::{HwApi, LibraryInfo, LibraryLicence, library_info};
 pub use frame::{
-    AlphaMode, AudioBlock, Component, ContentLight, CpuPicture, D3d11Texture, DecoderKind, Family, FieldOrder,
+    AlphaMode, AudioBlock, Border, Component, ContentLight, CpuPicture, D3d11Texture, DecoderKind, Family, FieldOrder,
     HwSurface, MasteringDisplay, Orientation, PixelLayout, Pixels, Plane, PlaneLayout, PlaneRef, ScanType, VideoFrame,
     picture_allocations,
 };
@@ -67,7 +67,9 @@ pub use input::{InputOptions, Interrupter};
 pub use pool::{DecoderPool, PoolConfig, PoolStats, PooledDecoder};
 pub use readahead::{Decoded, Direction, ReadAhead, ReadAheadStats};
 pub use time::{FrameRate, InexactTime, Rational, Time, Timestamp};
-pub use video::{HwPreference, HwStatus, SeekStats, ThreadKind, Timecode, VideoDecoder, VideoInfo, VideoOptions};
+pub use video::{
+    HwPreference, HwStatus, SeekStats, ThreadKind, Timecode, VideoDecoder, VideoInfo, VideoOptions, known_start,
+};
 
 /// FFmpeg's pixel-format enum, for building frames by hand (tests, tools).
 pub use ffmpeg_next::format::Pixel;

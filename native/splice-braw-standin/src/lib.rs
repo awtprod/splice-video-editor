@@ -209,6 +209,9 @@ pub struct ClipFile {
     pub bends: Vec<&'static str>,
     /// "", "slow", "fail", "hang" or "crash".
     pub open: &'static str,
+    /// It has an eighth. Asked for one of another clip the library gives a quarter, as Blackmagic's
+    /// does (6.0, clips of a Cinema Camera 6K in 1080, 4K and 6K).
+    pub eighth: bool,
 }
 
 impl Default for ClipFile {
@@ -227,6 +230,7 @@ impl Default for ClipFile {
             refuses: Vec::new(),
             bends: Vec::new(),
             open: "",
+            eighth: false,
         }
     }
 }
@@ -242,6 +246,7 @@ impl ClipFile {
             "standin": 1, "width": self.width, "height": self.height, "rate": self.rate, "frames": self.frames,
             "iso": self.iso, "kelvin": self.kelvin, "slowMs": self.slow_ms, "shuffle": self.shuffle,
             "chatty": self.chatty, "faults": faults, "refuses": self.refuses, "bends": self.bends, "open": self.open,
+            "eighth": self.eighth,
         });
         std::fs::write(path, v.to_string()).expect("a stand-in clip");
     }

@@ -353,8 +353,8 @@ pub struct ExportReport {
     /// Frames written per second of wall time.
     pub fps: f64,
     /// Mean milliseconds per frame: render (plan, decode, upload, composite and plane conversion
-    /// submitted), planes (waiting for a frame's read-back, which overlaps the next frame's
-    /// render), encode (hand-over and encoding).
+    /// submitted), planes (all the render then waited for, with as many frames under way as may be),
+    /// encode (hand-over and encoding, on a thread of its own).
     pub render_ms: f64,
     pub planes_ms: f64,
     pub encode_ms: f64,
@@ -699,8 +699,18 @@ pub fn export(
     Ok(report)
 }
 
-/// Renders and encodes `[first, stop)`. Read-back is double-buffered: frame N's planes are
-/// converted and copied on the GPU while the CPU renders frame N + 1, and N is encoded after.
+/// Frames whose planes are under way at most, between being drawn and being encoded.
+const UNDER_WAY: usize = 4;
+
+fn encode_planes(planes: &splice_render::Planes, encoder: &mut Encoder) -> Result<()> {
+    let mut out = encoder.frame().map_err(EngineError::Encode)?;
+    write_planes(planes, &mut out);
+    encoder.write(out).map_err(EngineError::Encode)
+}
+
+/// Renders and encodes `[first, stop)`: three things at once, each of which can be a third of the
+/// work at 4K. This thread draws; the next one waits until the graphics processor has converted and
+/// copied a frame's planes, and takes them out of its memory; the last one encodes. Frames stay in order.
 fn encode_frames(
     engine: &mut Engine,
     gpu: &Gpu,
@@ -727,48 +737,58 @@ fn encode_frames(
         ..Default::default()
     };
     let (mut render_ms, mut wait_ms, mut encode_ms) = (0.0, 0.0, 0.0);
-    let mut pending: Option<splice_render::PendingPlanes> = None;
     let mut done = 0u64;
-    let emit = |planes: splice_render::Planes, encoder: &mut Encoder, encode_ms: &mut f64| -> Result<()> {
-        let t = Instant::now();
-        let mut out = encoder.frame().map_err(EngineError::Encode)?;
-        write_planes(&planes, &mut out);
-        encoder.write(out).map_err(EngineError::Encode)?;
-        *encode_ms += t.elapsed().as_secs_f64() * 1e3;
-        Ok(())
-    };
-    for frame in first..=stop {
-        if frame < stop {
-            if options.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+    let to_encoder = &mut encoder;
+    std::thread::scope(|scope| {
+        let (submitted, waiting) = std::sync::mpsc::sync_channel::<splice_render::PendingPlanes>(UNDER_WAY);
+        let (give, fetched) = std::sync::mpsc::sync_channel(UNDER_WAY);
+        let (encoded, finished) = std::sync::mpsc::sync_channel::<Result<f64>>(UNDER_WAY);
+        // (Each ends when one next to it has: no channel can be full, there is room for all under way.)
+        scope.spawn(move || waiting.into_iter().try_for_each(|p| give.send(p.wait(gpu))));
+        scope.spawn(move || {
+            for planes in fetched {
+                let t = Instant::now();
+                let done = planes.map_err(EngineError::from).and_then(|p| encode_planes(&p, to_encoder));
+                let failed = done.is_err();
+                if encoded.send(done.map(|()| t.elapsed().as_secs_f64() * 1e3)).is_err() || failed {
+                    break;
+                }
+            }
+        });
+        let mut submitted = Some(submitted);
+        let mut frame = first;
+        while done < total {
+            if let Some(to) = submitted.as_ref().filter(|_| ((frame - first) as u64) < done + UNDER_WAY as u64) {
+                if options.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err(EngineError::Cancelled);
+                }
+                let t0 = Instant::now();
+                let (texture, encoding, r) =
+                    engine.render_frame(gpu, seq, frame, seq.width, seq.height, Strictness::Export)?;
+                r.notices.into_iter().for_each(|n| crate::add_notice(&mut report.notices, n));
+                let next = engine.planes_submit(gpu, &texture, encoding, color, format)?;
+                render_ms += t0.elapsed().as_secs_f64() * 1e3;
+                // (Refused only when encoding has failed: what went wrong is waiting below.)
+                let refused = to.send(next).is_err();
+                frame += 1;
+                if refused || frame == stop {
+                    submitted = None;
+                }
+                continue;
+            }
+            let t1 = Instant::now();
+            // (Without an answer a thread has panicked, and so will this one, at the end of the scope.)
+            encode_ms += finished.recv().map_err(|_| EngineError::Cancelled)??;
+            wait_ms += t1.elapsed().as_secs_f64() * 1e3;
+            done += 1;
+            if let Some(p) = options.progress.as_mut()
+                && p(done, total) == ExportControl::Stop
+            {
                 return Err(EngineError::Cancelled);
             }
-            let t0 = Instant::now();
-            let (texture, encoding, r) =
-                engine.render_frame(gpu, seq, frame, seq.width, seq.height, Strictness::Export)?;
-            r.notices.into_iter().for_each(|n| crate::add_notice(&mut report.notices, n));
-            let next = engine.planes_submit(gpu, &texture, encoding, color, format)?;
-            render_ms += t0.elapsed().as_secs_f64() * 1e3;
-            if let Some(previous) = pending.replace(next) {
-                let t1 = Instant::now();
-                let planes = previous.wait(gpu)?;
-                wait_ms += t1.elapsed().as_secs_f64() * 1e3;
-                emit(planes, &mut encoder, &mut encode_ms)?;
-                done += 1;
-            }
-        } else if let Some(last) = pending.take() {
-            let t1 = Instant::now();
-            let planes = last.wait(gpu)?;
-            wait_ms += t1.elapsed().as_secs_f64() * 1e3;
-            emit(planes, &mut encoder, &mut encode_ms)?;
-            done += 1;
         }
-        if frame > first
-            && let Some(p) = options.progress.as_mut()
-            && p(done, total) == ExportControl::Stop
-        {
-            return Err(EngineError::Cancelled);
-        }
-    }
+        Ok(())
+    })?;
     // A cancel is honoured until the moment the finished file would be put in place.
     let cancel = options.cancel.clone();
     let encode = encoder

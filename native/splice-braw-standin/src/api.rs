@@ -387,6 +387,7 @@ struct Clip {
     faults: HashMap<u64, Fault>,
     refuses: Vec<String>,
     bends: Vec<String>,
+    eighth: bool,
 }
 
 fn open(path: &std::path::Path) -> Option<&'static Clip> {
@@ -427,6 +428,7 @@ fn open(path: &std::path::Path) -> Option<&'static Clip> {
         faults: faults.collect(),
         refuses: list("refuses"),
         bends: list("bends"),
+        eighth: v["eighth"].as_bool().unwrap_or(false),
     })))
 }
 
@@ -589,7 +591,8 @@ fn picture(clip: &Clip, index: u64, scale: u32, format: u32, seen: &Seen, fault:
     let divide = [(b"full", 1), (b"half", 2), (b"qrtr", 4), (b"eith", 8)]
         .iter()
         .find(|(n, _)| cc(n) == scale)
-        .map_or_else(|| die("a size that is none"), |x| x.1);
+        .map_or_else(|| die("a size that is none"), |x| x.1)
+        .min(if clip.eighth { 8 } else { 4 });
     let mut width = clip.width.div_ceil(divide);
     let height = clip.height.div_ceil(divide);
     if fault == Some(Fault::Size) {

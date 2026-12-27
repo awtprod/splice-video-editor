@@ -3,7 +3,9 @@
 //! Positions are integer sample counts at the stream's rate. A frame's first sample is its
 //! timestamp minus the timeline origin, rescaled to 1/rate with integer rounding.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Mutex;
 
 use ffmpeg_next as ff;
 use serde::Serialize;
@@ -26,6 +28,8 @@ pub struct AudioInfo {
     /// Samples from the timeline origin to the audio stream's first sample (positive: audio
     /// starts after the origin).
     pub start_offset: i64,
+    /// The speakers of its channels, as FFmpeg's channel mask (0: not told).
+    pub speakers: u64,
 }
 
 pub struct AudioDecoder {
@@ -91,6 +95,60 @@ fn edit_segments(path: &Path, stream: usize) -> Option<Vec<Segment>> {
     (!out.is_empty()).then_some(out)
 }
 
+fn is_mov(input: &MediaInput) -> bool {
+    input.format().name().split(',').any(|n| n == "mov" || n == "mp4")
+}
+
+/// Opens `path` for its sound: the stream `wanted`, or the best one.
+///
+/// FFmpeg's probe decodes pictures until it knows all about them. Nothing of that is asked here, and
+/// it takes half a second for a film in 4K H.264, for every clip whose sound begins. So a film whose
+/// header describes its streams (MOV/MP4) is probed without the decoders for pictures. Which of
+/// several streams is the best one depends on what the probe saw of each: that is found out the
+/// ordinary way, once for a file.
+fn open_sound(
+    path: &Path,
+    options: &InputOptions,
+    wanted: Option<usize>,
+    extra: &[(&str, &str)],
+) -> Result<(MediaInput, usize)> {
+    use crate::index_cache::FileIdentity;
+    static BEST: Mutex<Option<HashMap<FileIdentity, usize>>> = Mutex::new(None);
+    let open = |extra: &[(&str, &str)]| {
+        crate::input::open_with_options(path, options, &crate::input::Interrupter::default(), extra)
+    };
+    // (Read before it is opened: what is found out must not be kept under a file that replaces it now.)
+    let id = if wanted.is_none() { crate::video::identity_of(path) } else { None };
+    if !options.whole_probe {
+        let mut extra = extra.to_vec();
+        // (And without the pictures it reads to guess their rate.)
+        extra.extend([("codec_whitelist", crate::ffi::sound_decoders()), ("fpsprobesize", "0")]);
+        let input = open(&extra)?;
+        let sounds = || input.streams().filter(|s| s.parameters().medium() == ff::media::Type::Audio);
+        let known = || BEST.lock().ok()?.as_ref()?.get(&id?).copied();
+        let stream = match (wanted, sounds().count()) {
+            (None, 0) if is_mov(&input) => return Err(Error::NoAudio),
+            (Some(i), _) => Some(i),
+            (None, 1) => sounds().next().map(|s| s.index()),
+            (None, _) => known(),
+        };
+        // (Where the first packet was needed to know the start, there may have been none yet.)
+        let told = |i: usize| input.stream(i).is_some_and(|s| s.start_time() != ff::ffi::AV_NOPTS_VALUE);
+        if let Some(i) = stream.filter(|&i| is_mov(&input) && told(i)) {
+            return Ok((input, i));
+        }
+    }
+    let input = open(extra)?;
+    let stream = match wanted {
+        Some(i) => i,
+        None => input.streams().best(ff::media::Type::Audio).ok_or(Error::NoAudio)?.index(),
+    };
+    if let (Some(id), Ok(mut best)) = (id, BEST.lock()) {
+        best.get_or_insert_default().insert(id, stream);
+    }
+    Ok((input, stream))
+}
+
 impl AudioDecoder {
     /// Opens the best audio stream. `origin` is the timeline origin, normally the first video
     /// frame ([`crate::VideoInfo::start`]); `None` uses the audio stream's own first timestamp.
@@ -113,27 +171,17 @@ impl AudioDecoder {
         options: &InputOptions,
         wanted: Option<usize>,
     ) -> Result<AudioDecoder> {
-        let choose = |input: &MediaInput| match wanted {
-            Some(i) => Ok(i),
-            None => input.streams().best(ff::media::Type::Audio).map(|s| s.index()).ok_or(Error::NoAudio),
-        };
         crate::init();
-        crate::redact::remember(path.as_ref());
-        let mut input = crate::input::open(path.as_ref(), options)?;
-        let mut stream = choose(&input)?;
+        let path = path.as_ref();
+        crate::redact::remember(path);
+        let (mut input, mut stream) = open_sound(path, options, wanted, &[])?;
         // MOV/MP4 edit lists are applied here, to the sample: FFmpeg applies them to whole
         // packets (up to a packet early or late for audio). Reopen without FFmpeg's handling.
-        let is_mov = input.format().name().split(',').any(|n| n == "mov" || n == "mp4");
-        let edits = if is_mov { edit_segments(path.as_ref(), stream) } else { None };
+        let edits = if is_mov(&input) { edit_segments(path, stream) } else { None };
         if edits.is_some() {
-            input = crate::input::open_with_options(
-                path.as_ref(),
-                options,
-                &crate::input::Interrupter::default(),
-                &[("ignore_editlist", "1")],
-            )?;
-            stream = choose(&input)?;
+            (input, stream) = open_sound(path, options, Some(stream), &[("ignore_editlist", "1")])?;
         }
+        crate::ffi::read_only(&mut input, stream);
         let st = input.stream(stream).ok_or(Error::NoAudio)?;
         let ff_tb = st.time_base();
         let time_base = Rational::from_ff(ff_tb).ok_or(Error::Unsupported("zero audio time base".into()))?;
@@ -163,6 +211,7 @@ impl AudioDecoder {
             time_base,
             origin,
             start_offset: stream_start.since(origin).mul_int_round(rate as i64),
+            speakers: decoder.channel_layout().bits(),
         };
         Ok(AudioDecoder {
             input,

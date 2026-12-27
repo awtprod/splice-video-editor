@@ -277,6 +277,38 @@ pub fn numbered(path: &Path, spec: &Numbered) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Writes into a MOV or MP4 file (its tables behind its media, as FFmpeg writes them) that only
+/// `w` × `h` in the middle of its pictures are the picture: a clean aperture. The odd line is below.
+pub fn clean_aperture(file: &Path, w: u32, h: u32, of: (u32, u32)) {
+    let mut bytes = std::fs::read(file).unwrap();
+    let number = |b: &[u8], at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap());
+    // Where the boxes that hold the sample entry begin, down to it.
+    let (mut around, mut from, mut to) = (Vec::new(), 0, bytes.len());
+    for (kind, skip) in
+        [(&b"moov"[..], 8), (b"trak", 8), (b"mdia", 8), (b"minf", 8), (b"stbl", 8), (b"stsd", 16), (b"", 0)]
+    {
+        let mut at = from;
+        while !kind.is_empty() && &bytes[at + 4..at + 8] != kind {
+            at += number(&bytes, at) as usize;
+            assert!(at < to, "no {}", String::from_utf8_lossy(kind));
+        }
+        around.push(at);
+        (from, to) = (at + skip, at + number(&bytes, at) as usize);
+    }
+    let mut clap = 40u32.to_be_bytes().to_vec();
+    clap.extend(b"clap");
+    // Its width and height, and how far its middle is from the picture's: a number over another each.
+    for n in [w as i32, 1, h as i32, 1, 0, 1, -(((of.1 - h) % 2) as i32), 2] {
+        clap.extend(n.to_be_bytes());
+    }
+    for at in &around {
+        let grown = number(&bytes, *at) + 40;
+        bytes[*at..at + 4].copy_from_slice(&grown.to_be_bytes());
+    }
+    bytes.splice(to..to, clap);
+    std::fs::write(file, bytes).unwrap();
+}
+
 /// Where the video packets of `file` are, and their lengths, in the order they are decoded.
 pub fn packets(file: &Path) -> Vec<std::ops::Range<usize>> {
     let probe = ["-select_streams", "v:0", "-show_entries", "packet=pos,size", "-of", "json"];

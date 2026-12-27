@@ -334,15 +334,16 @@ fn automatic_draws_the_larger_picture_again_once_there_is_room() {
     h.state_mut().stop_program();
     h.state_mut().run(Command::Seek(Time::ZERO)).unwrap();
     h.state_mut().play_program(0.1);
-    // The wait after coming down, and three smooth seconds (and the first half) twice over.
+    // The wait after coming down, and three smooth seconds (and the first half) twice over; and as
+    // long as a computer without a graphics card needs to show some pictures.
     let mut shown = 0;
-    while down.elapsed() < Duration::from_secs(17) {
+    while down.elapsed() < Duration::from_secs(17) || shown <= 10 {
+        assert!(down.elapsed() < Duration::from_secs(90), "it does play: {shown}");
         h.step();
         std::thread::sleep(Duration::from_millis(10));
         assert_eq!(halvings(&h), 2, "no room: it stays, {:?} after coming down", down.elapsed());
         shown = shown.max(h.state().transport.shown);
     }
-    assert!(shown > 10, "it did play: {shown}");
     slow.store(false, std::sync::atomic::Ordering::Release);
     step_until(&mut h, "a step up", |a| a.program.renderer.halvings() < 2);
     assert_eq!(halvings(&h), 1, "a step at a time");

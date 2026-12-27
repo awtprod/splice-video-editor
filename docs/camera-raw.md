@@ -6,7 +6,7 @@
 
 **You need Blackmagic's own library, once.** Install Blackmagic RAW, free from [blackmagicdesign.com/support](https://www.blackmagicdesign.com/support/), or DaVinci Resolve. Splice finds it by itself; there is nothing to set. If there are several, it uses the newest that works: the one with the latest interface, then the highest version number, or the latest file date where one of them does not tell its version. **File > RAW decoders…** and `splice raw decoders` say whether it was found, where, and which version. Splice contains nothing of Blackmagic's.
 
-> **No real `.braw` file and no real Blackmagic library has been tried yet.** The way to talk to the library comes from Blackmagic's public manual and other people's published programs. Everything around it was tested with a stand-in library written for the tests. To try your own computer and one clip in one go, run `splice raw check CLIP.braw --report report.txt`. The report has no paths, names, timecodes or serial numbers in it, so you can attach it to an issue.
+> **Tried with real clips of one camera.** On one Windows 11 computer, with the library 6.0 that DaVinci Resolve installs, clips of a Blackmagic Cinema Camera 6K (1920 × 1080, 4096 × 2160 and 6048 × 3200) opened, played and exported, and every setting was taken. Other cameras, other releases of the library and Linux have only been tested with a stand-in library written for the tests. To try your own computer and one clip in one go, run `splice raw check CLIP.braw --report report.txt`. The report has no paths, names, timecodes or serial numbers in it, so you can attach it to an issue.
 
 **What happens.** Import a `.braw` like any other file; its sound and length are there even without the library. Splice starts a small program of its own (`splice-braw`) for each open clip, which loads the library and develops frames at the quality of the program monitor, and at full size for the export. If the library crashes or hangs, only that program ends: Splice starts another, and if that does not help the monitor says why in words, and an export stops with the reason. It never exports a wrong frame.
 
@@ -32,7 +32,7 @@ A project whose clips have RAW settings (made in the reference application) keep
 
 ## RAW settings in the native editor (after alpha.1)
 
-> **No real camera file has been tried**, of any format: these controls were tested with synthetic CinemaDNG files, mock decoders and the stand-in for Blackmagic's library. For ProRes RAW only the rules were tested, not a picture.
+> **Tried with real Blackmagic RAW clips only**, of one camera: each setting is taken and changes the picture. Nobody has compared the result with DaVinci Resolve's. For the other formats these controls were tested with synthetic CinemaDNG files and mock decoders; for ProRes RAW only the rules were tested, not a picture.
 
 Select a RAW clip. **Camera RAW** is at the top of the **Inspector** (folded) and of the **Colour** page. It says what develops the clip and which camera filmed it, where the file names one.
 
@@ -64,7 +64,7 @@ In an HDR sequence every colour space and gamma gives greys the same light, and 
 
 ## RAW proxies and thumbnails in the native editor (after alpha.1)
 
-> **No real camera file has been tried here, either**: only synthetic CinemaDNG files, mock decoders and the stand-in for Blackmagic's library. No proxy from a real camera has been attached.
+> **Tried with clips and proxies of one real camera**, a Blackmagic Cinema Camera 6K. The other formats were tested with synthetic CinemaDNG files and mock decoders.
 
 **Proxies.** Right-click clips in a bin, or the bin itself, then **Create proxies**; or let **Window > Proxies** make them on import. They are made as for other clips: half or quarter size, one at a time, while nothing plays or exports, with pause, cancel and try again, and after a restart Splice goes on where it was. **Proxies** at the program monitor shows them, **Originals** the original files. Exports always develop the original. (One exception: a project of the reference app to which a proxy was attached there still exports that proxy where nothing develops the clip, as that app does.)
 
@@ -79,7 +79,7 @@ In an HDR sequence every colour space and gamma gives greys the same light, and 
 
 If clips of one file have different settings, **Create proxies** makes one for each of the four most used; **Make a proxy** makes the one the selected clip needs. Proxies with settings no clip has any more stay on disk, so that going back to them costs nothing; **Clear…** deletes all proxies. If the file changes while its proxy is made, the list says so and nothing is kept. Two kinds of clip have no proxy, and the list says why: one that nothing here can develop, and one with the gamma *Linear*, whose dark parts would show steps.
 
-**A proxy your camera made.** If a film with the clip's name (`.mp4`, `.mov` or `.mxf`) lies beside the RAW file or in a folder `Proxy` there, Splice offers it: **Attach** in **Window > Proxies** for all of them, or **Attach the camera's proxy** in the clip's menu. **Attach a proxy…** takes any other film. It must have as many pictures as the clip (one more or less is allowed), the same rate and the same shape; if not, Splice says what does not fit. It shows the camera's own look, so it is only used for clips whose RAW settings you have not changed, and it may look a little different from the export. **Detach the proxy** undoes it; the film stays where it is.
+**A proxy your camera made.** If a film with the clip's name (`.mp4`, `.mov` or `.mxf`) lies beside the RAW file or in a folder `Proxy` there, Splice offers it: **Attach** in **Window > Proxies** for all of them, or **Attach the camera's proxy** in the clip's menu. **Attach a proxy…** takes any other film. It must have as many pictures as the clip (one more or less is allowed), the same rate and the same shape; if not, Splice says what does not fit. A Blackmagic camera's own proxy of a `.braw` is shown as the clip is. It is always 1920 × 1080, with black above and below a wider picture: the file says so, and Splice takes the black off. It is in the camera's log: Splice turns it into the sequence's colours as it does the clip (where the file names colour science generation 5; an older one is shown as it is). And it may go on for some seconds after the clip's end, if both begin at the same timecode. It shows the camera's own look, so it is only used for clips whose RAW settings you have not changed, and it may look a little different from the export. **Detach the proxy** undoes it; the film stays where it is.
 
 Cards repeat their file names, so Splice does not go by names. It remembers what the clip and the film are (their length and pieces from the start, the middle and the end), and shows the film only while both are the same files:
 
@@ -105,7 +105,7 @@ Splice imports camera RAW as RAW: the clip keeps its original file, its real met
 - **Built in (no install):** CinemaDNG and Apple ProRes RAW.
 - **Other cinema RAW:** imports with its sound, timecode and reel without any install. To see and export its picture you need the vendor's decoder (or a bridge program), or you attach a proxy.
 
-> **How much of this has been tested with real camera files?** Not much yet. The built-in CinemaDNG developer was tested with synthetic DNG files. The ProRes RAW path was tested on a Bayer stand-in, because no ProRes RAW sample was available. The vendor decoders (`REDline`, `art-cmd`, `dcraw_emu`, `braw-decode`) were **not run**: their support was tested against mock decoders and against header fixtures laid out as FFmpeg and LibRaw read them. No real `.braw`, `.r3d`, `.ari` or camera `.dng` file has been run through Splice. Treat vendor RAW support as unproven until you have tried your own footage.
+> **How much of this has been tested with real camera files?** Not much yet. The built-in CinemaDNG developer was tested with synthetic DNG files. The ProRes RAW path was tested on a Bayer stand-in, because no ProRes RAW sample was available. The vendor decoders (`REDline`, `art-cmd`, `dcraw_emu`, `braw-decode`) were **not run**: their support was tested against mock decoders and against header fixtures laid out as FFmpeg and LibRaw read them. No real `.r3d`, `.ari` or camera `.dng` file has been run through Splice. Treat vendor RAW support as unproven until you have tried your own footage. (The native editor has played real `.braw` clips of one camera: [see above](#blackmagic-raw-in-the-native-editor-after-alpha1).)
 
 ## What each format gets
 
@@ -200,7 +200,7 @@ FCPXML, FCP 7 XML, EDL and OTIO keep the original RAW path, reel and timecode. O
 
 ## Known limits
 
-- **Vendor decoders and real camera files are untested** (see the note at the top).
+- **Vendor decoders are untested, and so are real camera files** other than the `.braw` clips of one camera in the native editor.
 - RAW clips cannot be stabilized yet: export a copy and stabilize that.
 - The pure-Python CinemaDNG developer is slow.
 - ProRes RAW primaries stay camera-native.

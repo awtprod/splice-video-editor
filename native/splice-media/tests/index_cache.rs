@@ -81,7 +81,7 @@ fn a_file_seen_before_opens_from_the_cache_and_seeks_exactly() {
     let cache = Arc::new(IndexCache::new(dir.join("cache")));
     let first = VideoDecoder::open(&file, &options(&cache)).unwrap();
     assert!(!first.index().cached);
-    assert_eq!(first.index().source, IndexSource::PacketScan);
+    assert_eq!(first.index().source, IndexSource::Container);
     assert_eq!((cache.stats().misses, cache.stats().stores), (1, 1));
     let started = std::time::Instant::now();
     let mut second = VideoDecoder::open(&file, &options(&cache)).unwrap();

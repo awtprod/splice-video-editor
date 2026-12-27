@@ -36,6 +36,13 @@ impl SourceId {
         SourceId(hash.finish())
     }
 
+    /// The frames without their border ([`crate::VideoFrame::without`]).
+    pub fn without_border(base: SourceId) -> SourceId {
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        ("without border", base).hash(&mut hash);
+        SourceId(hash.finish())
+    }
+
     /// The key of the same frames decoded at a fraction of their size ([`crate::reduce`]).
     pub fn reduced(base: SourceId, halvings: u8) -> SourceId {
         if halvings == 0 {

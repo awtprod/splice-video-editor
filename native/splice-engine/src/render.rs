@@ -97,6 +97,8 @@ struct Source {
     /// camera names.
     developed: Option<splice_media::proxy::Developed>,
     camera: Option<&'static str>,
+    /// What the file says is not part of its pictures.
+    border: Option<splice_media::Border>,
     last: Option<u64>,
     /// When it was last used (the engine's use counter), for evicting the oldest.
     used: u64,
@@ -2242,7 +2244,7 @@ impl Engine {
         let Some(proxy) = self.raw_stand_in(clip, m, readable) else { return Ok(None) };
         let path = proxy.path.as_path();
         let t0 = Instant::now();
-        let (mut frame, id, n) = match self.source_frame(path, time, pick, self.reduce_for(strict)) {
+        let (mut frame, mut id, n) = match self.source_frame(path, time, pick, self.reduce_for(strict)) {
             Ok(got) => got,
             Err(e @ (EngineError::Cancelled | EngineError::Preparing)) => return Err(e),
             Err(e) => {
@@ -2262,21 +2264,47 @@ impl Engine {
         if let Some(look) = look {
             self.say(layer, &[format!("{}: its original cannot be shown: {look}", m.name)], report);
         }
-        let (developed, camera) = self.sources.get(path).map_or((None, None), |s| (s.developed.clone(), s.camera));
+        let own = self.sources.get(path).map(|s| (s.developed.clone(), s.camera, s.border));
+        let (mut developed, camera, border) = own.unwrap_or_default();
+        if proxy.of == StandInOf::Attached
+            && camera == Some("blackmagic-film5")
+            && crate::camera_raw::format_of(m) == splice_raw::RawFormat::Braw
+        {
+            // The camera's own, in the log the library develops the clip into: read as that is.
+            developed = Some(splice_media::proxy::Developed {
+                space: "bmd_wide_gamut_gen5".into(),
+                gamma: "bmd_film_gen5".into(),
+                library: true,
+            });
+        }
         let read = match &developed {
             Some(d) => self.developed_reading(d, clip, m, layer),
             None => {
                 camera.and_then(|c| splice_media::camera::input_override(c, false, &frame.color)).unwrap_or_default()
             }
         };
-        if let Some(size) = crate::raw::media_size(m).filter(|_| proxy.of == StandInOf::Attached) {
-            // It is placed as the original is.
-            frame.full = size;
+        // An attached one is placed as the original is, without the black that a camera puts around a
+        // picture of another shape than its proxies have. (The film itself shows it, elsewhere.)
+        let size = crate::raw::media_size(m).filter(|_| proxy.of == StandInOf::Attached);
+        let border = border.filter(|_| size.is_some());
+        if border.is_some() {
+            id = SourceId::without_border(id);
         }
         let id = SourceId::with_color(id, &read);
         if let Some(g) = self.gpu_frames.get((id, n)) {
             return Ok(Some(Picture::developed(g, (id, n))));
         }
+        if let Some(b) = border {
+            // (Only now: it is a copy of the picture.)
+            frame = match frame.without(&b) {
+                Ok(f) => f,
+                Err(e) => {
+                    log::warn!("a proxy cannot be read: {e}");
+                    return Ok(None);
+                }
+            };
+        }
+        frame.full = size.unwrap_or(frame.full);
         frame.color = frame.color.with_override(&read);
         let t1 = Instant::now();
         let g = Arc::new(self.uploader.upload(gpu, &frame)?);
@@ -2738,7 +2766,7 @@ impl Engine {
             let frames = info.frame_count as u64;
             let id = decoder.whole_source_id().unwrap_or_else(|| SourceId::for_path(path).unwrap_or(SourceId(0)));
             let (rate, index) = (info.model_frame_rate(), decoder.index().clone());
-            let (developed, camera) = (info.developed.clone(), info.camera);
+            let (developed, camera, border) = (info.developed.clone(), info.camera, info.border);
             self.sources.insert(
                 path.to_path_buf(),
                 Source {
@@ -2750,6 +2778,7 @@ impl Engine {
                     frames,
                     developed,
                     camera,
+                    border,
                     last: None,
                     used: uses,
                     stamp,

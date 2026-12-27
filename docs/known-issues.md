@@ -35,18 +35,22 @@ What is not built at all is listed under [What it lacks](../README.md#what-it-la
 - **Under an adjustment clip that hides or blurs, very fine writing can show a coarse pattern on a small
   monitor.** The writing cannot be read in it, and the export does not have it. Meanwhile, make the monitor
   larger to judge the picture, or put the correction on the clip itself.
-- **Blackmagic RAW has not been tried with a real clip or a real library**, only with a stand-in written for
+- **Blackmagic RAW has been tried with one camera's clips only**: a Blackmagic Cinema Camera 6K, on one Windows
+  computer, with the library DaVinci Resolve installs. Other cameras and Linux have only seen a stand-in written for
   the tests. If a clip has no picture, words over the monitor say why. `splice raw check CLIP.braw --report report.txt`
   tries your library and one clip and writes a report without paths or serial numbers, which helps if you open
   an issue. Meanwhile, if it does not work, render the clip to ProRes in DaVinci Resolve.
 - **Blackmagic RAW larger than 16384 pixels a side** (the 17K cameras) is refused with words, and all of it is
   decoded on the processor: choose a lower quality for the monitor if 6K or 8K does not play smoothly.
-- **RAW settings have not been tried with a real camera file**, only with synthetic ones. If a value does the
-  wrong thing, "Back to the camera's" undoes it; meanwhile use the grade.
+- **RAW settings have not been compared with DaVinci Resolve's.** On real Blackmagic RAW clips every one of them is
+  taken and changes the picture; whether by the same amount as in Resolve, nobody has checked. For CinemaDNG and
+  ProRes RAW they have only been tried with synthetic files. If a value does the wrong thing, "Back to the camera's"
+  undoes it; meanwhile use the grade.
 - **Changing one RAW value can shift the whole picture** where the file does not record the others, or was
   filmed at another ISO than 800 (CinemaDNG and ProRes RAW). The section names both; set the values you want.
 - **A proxy made by a camera can look different from the export.** Nobody but the camera knows how it was
-  developed. Check colours with proxies off, or let Splice make the proxy: that one has the export's colours.
+  developed; those of a Blackmagic Cinema Camera 6K come close, others have not been tried. Check colours with
+  proxies off, or let Splice make the proxy: that one has the export's colours.
 
 ### In both
 

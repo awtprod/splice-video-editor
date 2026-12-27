@@ -1,7 +1,8 @@
 //! Video decoding with frame-exact seeking and optional hardware decode.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ffmpeg_next as ff;
@@ -191,6 +192,11 @@ pub struct VideoInfo {
     pub timecode: Option<Timecode>,
     /// The input colour (`splice_model::input_color`) the container's camera tags name, if any.
     pub camera: Option<&'static str>,
+    /// Who made the camera that wrote it, where the file says.
+    pub maker: Option<String>,
+    /// What the file says is not part of its pictures. They have it all the same, and nothing here
+    /// takes it off but [`VideoFrame::without`].
+    pub border: Option<crate::frame::Border>,
     /// What a camera RAW clip's proxy was developed into ([`crate::proxy::make_of`]).
     pub developed: Option<crate::proxy::Developed>,
     /// Software decoder threads in use (1 for hardware).
@@ -425,11 +431,27 @@ fn timecode_of(input: &ff::format::context::Input, stream: usize) -> Option<Time
 
 /// The identity of a regular file (`None` for anything else: opening a FIFO to hash it would
 /// block, and the input layer refuses non-files anyway).
-fn identity_of(path: &Path) -> Option<crate::index_cache::FileIdentity> {
+pub(crate) fn identity_of(path: &Path) -> Option<crate::index_cache::FileIdentity> {
     if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
         return None;
     }
     crate::index_cache::FileIdentity::of(path).ok()
+}
+
+/// Where the pictures of the files opened so far begin.
+static STARTS: Mutex<Option<HashMap<crate::index_cache::FileIdentity, Timestamp>>> = Mutex::new(None);
+
+fn remember_start(identity: Option<&crate::index_cache::FileIdentity>, info: &VideoInfo) {
+    if let (Some(id), Ok(mut starts)) = (identity, STARTS.lock()) {
+        starts.get_or_insert_default().insert(*id, info.start);
+    }
+}
+
+/// [`VideoInfo::start`] of a file whose pictures this process has opened before (this version of
+/// it): what its sound is placed by, without opening them again.
+pub fn known_start(path: &Path) -> Option<Timestamp> {
+    let id = identity_of(path)?;
+    STARTS.lock().ok()?.as_ref()?.get(&id).copied()
 }
 
 fn is_field_codec(id: ff::codec::Id) -> bool {
@@ -453,6 +475,7 @@ impl VideoDecoder {
             let before = identity_of(&path);
             let mut dec = Self::open_once(path.clone(), options, before.as_ref())?;
             if before.is_none() || identity_of(&path) == before {
+                remember_start(before.as_ref(), &dec.info);
                 dec.identity = before;
                 return Ok(dec);
             }
@@ -510,6 +533,10 @@ impl VideoDecoder {
         let st = input.streams().best(ff::media::Type::Video).ok_or(Error::NoVideo)?;
         let stream = st.index();
         let codec_id = st.parameters().id();
+        // Before the file is gone through: a camera's own format can be a hundred gigabytes of it.
+        if ff::codec::decoder::find(codec_id).is_none() {
+            return Err(ff::Error::DecoderNotFound.into());
+        }
         let intra_only = ffi::codec_intra_only(codec_id);
         let mut index = FrameIndex::build(&path, stream, intra_only, &options.input)?;
         let mut field_coded = false;
@@ -556,6 +583,7 @@ impl VideoDecoder {
         if identity_of(&path).as_ref() != Some(identity) {
             return Err(Error::Changed(path));
         }
+        remember_start(Some(identity), &dec.info);
         dec.identity = Some(*identity);
         Ok(dec)
     }
@@ -654,6 +682,8 @@ impl VideoDecoder {
                 &|k| input.metadata().get(k).map(str::to_owned),
                 (props.color_primaries, props.color_trc),
             ),
+            border: props.border.filter(|b| stands_for.is_none() && b.inside(own_size).is_some()),
+            maker: input.metadata().get("com.apple.proapps.manufacturer").map(str::to_owned),
             developed,
             threads: if hw.is_some() { 1 } else { threads },
         };

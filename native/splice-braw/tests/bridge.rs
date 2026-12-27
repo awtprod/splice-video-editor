@@ -209,6 +209,27 @@ fn a_bad_frame_says_why_and_the_next_one_plays() {
     assert_eq!(pool.running().len(), 1, "none of it needed another process");
 }
 
+/// Asked for an eighth, Blackmagic's library gives a quarter of today's cameras' clips: the picture is
+/// an eighth all the same.
+#[test]
+fn an_eighth_is_one_where_the_library_has_none() {
+    let f = Folder::new("eighth");
+    let bridge = f.bridge(Release::Six);
+    let pool = Pool::new(Limits::default());
+    for (width, height) in [(1920, 1080), (4096, 2160), (6048, 3200), (1998, 1078)] {
+        for eighth in [false, true] {
+            let c = ClipFile { width, height, eighth, ..ClipFile::default() };
+            let clip = f.clip(&bridge, &format!("{width} {eighth}.braw"), &c);
+            let full = pool.frame(&clip, &shot(37, 1), &[], false, &never()).unwrap();
+            let p = pool.frame(&clip, &shot(37, 8), &[], false, &never()).unwrap();
+            let near = |got: u32, side: u32| got.abs_diff(side.div_ceil(8)) <= 1;
+            assert!(near(p.width, width) && near(p.height, height), "{width}: {} × {}", p.width, p.height);
+            assert_eq!(p.rgba.len(), p.width as usize * p.height as usize * 8);
+            assert_eq!((number(&p), bands(&p)), (Some(37), bands(&full)), "{width}, an eighth: {eighth}");
+        }
+    }
+}
+
 #[test]
 fn a_crash_costs_its_own_frame_and_no_other() {
     let f = Folder::new("crash");

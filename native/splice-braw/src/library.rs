@@ -754,12 +754,15 @@ unsafe fn copy(image: Raw, clip: &ClipInfo, scale: u32, index: u64) -> Result<Pi
             image.get::<usize>(IMAGE_RESOURCE).unwrap_or(0) as *const u8,
         )
     };
-    if !fits(clip, scale, w, h) {
+    // It can be larger than asked: from today's cameras there is no eighth, and the library gives a
+    // quarter for it, without a word. (So say real clips; its documentation does not.)
+    let by = [1, 2, 4, 8].into_iter().filter(|by| scale.is_multiple_of(*by)).find(|by| fits(clip, scale / by, w, h));
+    let Some(by) = by else {
         return Err(format!(
             "Frame {index} came as a picture of {w}×{h}, which is not this clip's ({}×{}) at 1/{scale}.",
             clip.width, clip.height
         ));
-    }
+    };
     let need = u64::from(w) * u64::from(h) * 6;
     if kind != CPU || format != RGB_16 || at.is_null() || u64::from(bytes) < need {
         return Err(format!("Frame {index} came in a form Splice did not ask for."));
@@ -767,7 +770,31 @@ unsafe fn copy(image: Raw, clip: &ClipInfo, scale: u32, index: u64) -> Result<Pi
     // SAFETY: the library says its picture has at least `need` bytes there, in ordinary memory, and
     // it lives until this call ends.
     let rgb = unsafe { std::slice::from_raw_parts(at, need as usize) };
-    Ok(Picture { index, width: w, height: h, rgba: opaque(rgb), unapplied: Vec::new() })
+    let (width, height) = (w.div_ceil(by), h.div_ceil(by));
+    let rgba = if by == 1 { opaque(rgb) } else { opaque(&smaller(rgb, w as usize, by as usize)) };
+    Ok(Picture { index, width, height, rgba, unapplied: Vec::new() })
+}
+
+/// 16-bit RGB, `width` across, with each square of `by` pixels a side (at the right and at the bottom
+/// what there is of one) made one pixel, their mean.
+fn smaller(rgb: &[u8], width: usize, by: usize) -> Vec<u8> {
+    let rows: Vec<&[u8]> = rgb.chunks_exact(width * 6).collect();
+    let mut out = Vec::with_capacity(rows.len().div_ceil(by) * width.div_ceil(by) * 6);
+    for rows in rows.chunks(by) {
+        for x in (0..width).step_by(by) {
+            let (across, mut sum) = ((width - x).min(by), [0u32; 3]);
+            for row in rows {
+                for pixel in row[x * 6..(x + across) * 6].as_chunks::<6>().0 {
+                    for (sum, v) in sum.iter_mut().zip(pixel.as_chunks::<2>().0) {
+                        *sum += u32::from(u16::from_le_bytes(*v));
+                    }
+                }
+            }
+            let of = (across * rows.len()) as u32;
+            sum.iter().for_each(|s| out.extend_from_slice(&(((s + of / 2) / of) as u16).to_le_bytes()));
+        }
+    }
+    out
 }
 
 /// The memory of the pictures that have been sent.

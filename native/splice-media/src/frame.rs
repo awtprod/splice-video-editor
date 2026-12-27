@@ -192,6 +192,23 @@ pub struct Plane {
     pub row_bytes: usize,
 }
 
+/// How much of a picture's edges a file says is not part of it, in pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Border {
+    pub left: u32,
+    pub top: u32,
+    pub right: u32,
+    pub bottom: u32,
+}
+
+impl Border {
+    /// What is left of a picture of this size, if anything is.
+    pub fn inside(&self, (w, h): (u32, u32)) -> Option<(u32, u32)> {
+        let left = |all: u32, a: u32, b: u32| all.checked_sub(a.checked_add(b)?).filter(|n| *n > 0);
+        Some((left(w, self.left, self.right)?, left(h, self.top, self.bottom)?))
+    }
+}
+
 /// Size of one plane of a picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PlaneGeom {
@@ -234,6 +251,27 @@ impl CpuPicture {
             planes.push(PlaneGeom { width, height, row_bytes, stride });
         }
         Ok(CpuPicture(Arc::new(CpuInner { storage: Storage::Av(frame), planes })))
+    }
+
+    /// This picture without `b`, whose sizes divide by the layout's subsampling.
+    fn without(&self, b: &Border, layout: &PixelLayout) -> Result<CpuPicture> {
+        let planes = match &self.0.storage {
+            Storage::Av(f) => {
+                let f = ffi::without(f, b).ok_or_else(|| Error::Unsupported("a picture's border".into()))?;
+                return CpuPicture::wrap(f, layout);
+            }
+            Storage::Owned(p) => p,
+        };
+        let part = |(p, l): (&Plane, &crate::frame::PlaneLayout)| {
+            let sample = l.channels as usize * l.bytes_per_sample as usize;
+            let (width, height) =
+                (p.width - ((b.left + b.right) >> l.log2_w), p.height - ((b.top + b.bottom) >> l.log2_h));
+            let (from, row_bytes) = ((b.left >> l.log2_w) as usize * sample, width as usize * sample);
+            let rows = p.data.chunks_exact(p.row_bytes).skip((b.top >> l.log2_h) as usize).take(height as usize);
+            let data = rows.flat_map(|r| &r[from..from + row_bytes]).copied().collect();
+            Plane { data, width, height, row_bytes }
+        };
+        Ok(CpuPicture::owned(planes.iter().zip(&layout.planes).map(part).collect()))
     }
 
     fn owned(planes: Vec<Plane>) -> CpuPicture {
@@ -609,6 +647,28 @@ impl VideoFrame {
             Pixels::Cpu(_) => Ok(self.clone()),
             Pixels::Hardware(h) => Ok(VideoFrame { pixels: Pixels::Cpu(h.download()?), ..self.clone() }),
         }
+    }
+
+    /// The picture without its border (of the whole picture: a halved one has less of it). To whole
+    /// samples of every plane, so up to a pixel more than that is taken off. As it is where nothing
+    /// would be left.
+    pub fn without(&self, border: &Border) -> Result<VideoFrame> {
+        let even = |n: u32| n.div_ceil(1 << self.halvings).next_multiple_of(2);
+        let b = Border {
+            left: even(border.left),
+            top: even(border.top),
+            right: even(border.right),
+            bottom: even(border.bottom),
+        };
+        let mut f = self.to_cpu()?;
+        let (Some((w, h)), Some((fw, fh))) = (b.inside((f.width, f.height)), border.inside(f.full)) else {
+            return Ok(f);
+        };
+        if let Pixels::Cpu(p) = &f.pixels {
+            f.pixels = Pixels::Cpu(p.without(&b, &f.layout)?);
+            (f.width, f.height, f.full) = (w, h, (fw, fh));
+        }
+        Ok(f)
     }
 
     /// Reads one sample (already shifted down to its `depth` bits): for tests and tools. A
