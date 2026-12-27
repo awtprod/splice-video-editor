@@ -2,8 +2,8 @@
 //! does not represent is listed in `compatibilityWarnings` with the timeline, track and clip it
 //! belongs to.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Map, Value as Json, json};
 
@@ -13,13 +13,22 @@ use crate::py;
 use crate::xml::Element;
 use crate::{Error, Result};
 
-static NATIVE_OPEN: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static NATIVE: Cell<bool> = const { Cell::new(false) };
+}
 
-/// Open for the native editor, which has a switch for a disabled clip: a clip disabled in Resolve
-/// opens disabled with its own opacity (the reference has no such switch and makes it transparent).
-/// Off unless the application turns it on; the comparison scripts run with it off.
-pub fn set_native_open(on: bool) {
-    NATIVE_OPEN.store(on, Ordering::Relaxed);
+/// Runs `open`, reading Resolve projects as the native editor shows them: it has a switch for a
+/// disabled clip, so a clip disabled in Resolve opens disabled with its own opacity (the reference
+/// has no such switch and makes it transparent).
+pub fn for_native<T>(open: impl FnOnce() -> T) -> T {
+    struct Back(bool);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            NATIVE.set(self.0);
+        }
+    }
+    let _back = Back(NATIVE.replace(true));
+    open()
 }
 
 /// Most tracks of each kind.
@@ -303,7 +312,7 @@ pub struct Model<'a> {
     handle_order: Vec<String>,
     /// Media some timeline uses.
     pub used_media: HashSet<String>,
-    /// Read for the native editor ([`set_native_open`]).
+    /// Read for the native editor ([`for_native`]).
     pub native: bool,
 }
 
@@ -628,7 +637,7 @@ pub fn read(source: &Source) -> Result<Model<'_>> {
         name: String::new(),
         handle_order: vec![],
         used_media: HashSet::new(),
-        native: NATIVE_OPEN.load(Ordering::Relaxed),
+        native: NATIVE.get(),
     };
     let project = &source.project;
     m.name = text(Some(project), "ProjectName").unwrap_or_else(|| "Resolve project".into());
@@ -1656,9 +1665,7 @@ pub fn to_splice(
                         if disabled {
                             clip.insert("enabled".into(), Json::Bool(false));
                             bump(&mut states, "disabled clips");
-                            if model.native {
-                                // Splice has the switch: the clip is disabled and keeps its own opacity.
-                            } else {
+                            if !model.native {
                                 let before = clip.get("opacity").and_then(Json::as_f64).unwrap_or(100.0);
                                 clip.insert("opacity".into(), Json::from(0));
                                 w.add(format!(

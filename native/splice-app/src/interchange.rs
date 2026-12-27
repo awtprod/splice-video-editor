@@ -318,10 +318,9 @@ pub fn verify_kept_drp(kept: &Path, sha256: &str) -> Result<(), String> {
 /// kept as it was opened in `keep` (see [`kept_original`], [`kept_drp`]).
 pub fn open(path: &Path, index: i64, keep: Option<&Path>) -> Result<Opened, String> {
     let kind = kind_of(path)?;
-    // The editor has a switch for a disabled clip: Resolve's disabled shots keep their opacity.
-    splice_nleprojects::resolve::importer::set_native_open(true);
     let mut value =
-        splice_nleprojects::cli::open_any(path, &options(index)).map_err(|e| format!("{}: {e}", path.display()))?;
+        splice_nleprojects::resolve::importer::for_native(|| splice_nleprojects::cli::open_any(path, &options(index)))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
     if kind == Kind::Premiere {
         splice_nleprojects::premiere::mark_cuts(&mut value);
     }

@@ -13,7 +13,7 @@
 #![allow(clippy::type_complexity)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 use serde_json::{Map, Value as Json};
@@ -756,6 +756,18 @@ impl Timeline {
         })
     }
 
+    /// Whether a transition of this track lies over a cut between two clips (else it fades one).
+    fn joins_two(&self, track_id: &str, transition: &Row) -> bool {
+        let (Some(s), Some(d)) = (seed_frames(transition, "Start"), seed_frames(transition, "Duration")) else {
+            return true;
+        };
+        let clips: Vec<(f64, f64)> = (self.items.iter())
+            .filter(|(_, _, t, row)| t == track_id && rows::text(row, "DbType") != Some(items::TRANSITION))
+            .filter_map(|(.., row)| Some((seed_frames(row, "Start")?, seed_frames(row, "Duration")?)))
+            .collect();
+        clips.iter().any(|(cut, _)| s <= *cut && *cut <= s + d && clips.iter().any(|(at, len)| at + len == *cut))
+    }
+
     /// An item by id.
     pub fn item(&self, id: &str) -> Option<&(String, &'static str, String, Row)> {
         self.index.get(id).map(|&i| &self.items[i])
@@ -930,6 +942,10 @@ pub struct Hooks<'h> {
 pub trait FactsFor {
     /// `(facts or None, the local file or why it could not be measured)`.
     fn facts(&mut self, media: &Map<String, Json>, template: bool) -> (Option<Facts>, String);
+    /// The file Splice plays for a media item, when it is on this computer.
+    fn plays(&self, _media: &Map<String, Json>) -> Option<PathBuf> {
+        None
+    }
 }
 
 type Refusal = (&'static str, String, String, Option<&'static str>);
@@ -1120,8 +1136,17 @@ impl<'w, 's> Writer<'w, 's> {
             Some(_) => {}
             None => {
                 let removed: HashSet<String> = self.removed_media.iter().map(ClipRows::media_id).collect();
+                // (The same file brought in once more is no other file; nor is one that is not here
+                // known to be.)
+                let another = |id: &str| {
+                    let entry = self.current_media.values().find(|m| json::key(m.get("resolveMediaId")) == id);
+                    let file = entry.and_then(|m| self.facts_for.plays(m));
+                    file.is_some_and(|f| !same_file(&f.to_string_lossy(), &local))
+                };
                 if let Some(other) = self.model.media.iter().find(|m| {
-                    !removed.contains(&m.id) && m.path.as_deref().is_some_and(|p| path_key(p, windows) == name_key)
+                    !removed.contains(&m.id)
+                        && m.path.as_deref().is_some_and(|p| path_key(p, windows) == name_key)
+                        && another(&m.id)
                 }) {
                     return Err(SaveError::write(format!(
                         "The file {local} would be saved as {key} in Resolve, the path of the media {} that the \
@@ -1133,10 +1158,9 @@ impl<'w, 's> Writer<'w, 's> {
                 self.authored_from.insert(name_key.clone(), local.clone());
             }
         }
-        if let Some((_, existing)) = self.authored.iter().find(|(k, _)| path_key(k, windows) == name_key) {
-            let existing = existing.clone();
-            if existing.is_none() {
-                let r = self.refusals[&key].clone();
+        if let Some((k, existing)) = self.authored.iter().find(|(k, _)| path_key(k, windows) == name_key) {
+            let (refused, existing) = (self.refusals.get(k).cloned(), existing.clone());
+            if let Some(r) = refused.filter(|_| existing.is_none()) {
                 self.media_refused(&r, place);
             }
             return Ok(existing);
@@ -1415,7 +1439,7 @@ impl<'w, 's> Writer<'w, 's> {
             }
         }
         self.current_media = media.clone();
-        let base = self.baseline(entry_index);
+        let base = self.baseline(entry_index)?;
         self.base_clips = HashMap::new();
         for c in base.get("clips").and_then(Json::as_array).into_iter().flatten() {
             if let Some(c) = c.as_object()
@@ -1500,7 +1524,7 @@ impl<'w, 's> Writer<'w, 's> {
         Ok(())
     }
 
-    fn baseline(&mut self, entry_index: usize) -> Map<String, Json> {
+    fn baseline(&mut self, entry_index: usize) -> SResult<Map<String, Json>> {
         let mut source = Map::new();
         source.insert("format".into(), Json::from("library"));
         // Read as the native editor reads it: a disabled clip keeps its own opacity there.
@@ -1508,8 +1532,10 @@ impl<'w, 's> Writer<'w, 's> {
         let read = importer::to_splice(self.model, entry_index as i64, None, source);
         self.model.native = was;
         match read {
-            Ok(Json::Object(m)) => m,
-            _ => Map::new(),
+            Ok(Json::Object(m)) => Ok(m),
+            // Without it nothing says what was changed, or deleted.
+            Ok(_) => Err(SaveError::write("The timeline as it was opened could not be read again.")),
+            Err(e) => Err(SaveError::write(format!("The timeline as it was opened could not be read again: {e}"))),
         }
     }
 
@@ -2844,6 +2870,7 @@ impl<'w, 's> Writer<'w, 's> {
                 at.filter(|&a| a > 0).map(|a| order[a - 1].clone()),
                 at.filter(|&a| a + 1 < order.len()).map(|a| order[a + 1].clone()),
             ];
+            let fade = !timeline.joins_two(track_id, row);
             let placed_ids: HashSet<&String> = neighbours.iter().map(|&n| &placed[n].item_id).collect();
             let meets = if delta == 0
                 && around.iter().all(|n| n.as_ref().is_some_and(|n| placed_ids.contains(n) && !touched.contains(n)))
@@ -2854,9 +2881,8 @@ impl<'w, 's> Writer<'w, 's> {
                     (Some(s), Some(d)) => neighbours.iter().any(|&e| {
                         let es = placed[e].s as f64;
                         // A fade at the head or the foot of a clip has one side only: it stays while
-                        // that clip edge stays where it was.
-                        es == s
-                            || (placed[e].s + placed[e].d) as f64 == s + d
+                        // that clip edge stays where it was. (A dissolve that lost a side does not.)
+                        fade && (es == s || (placed[e].s + placed[e].d) as f64 == s + d)
                             || (es <= s + d
                                 && s <= es
                                 && neighbours.iter().any(|&o| o != e && (placed[o].s + placed[o].d) as f64 == es))

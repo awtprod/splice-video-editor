@@ -573,6 +573,10 @@ impl<'h> Measurer<'h> {
 }
 
 impl FactsFor for Measurer<'_> {
+    fn plays(&self, media: &Map<String, Json>) -> Option<PathBuf> {
+        self.local(media).filter(|p| p.is_file())
+    }
+
     fn facts(&mut self, media: &Map<String, Json>, template: bool) -> (Option<Facts>, String) {
         let (local, resolve_path) = if template {
             let Some(entry) = self.local_of.get(&super::json::key(media.get("resolveMediaId"))).cloned() else {

@@ -1249,6 +1249,40 @@ fn a_new_file_that_maps_to_a_pool_path_is_refused() {
     assert_eq!(fx.tree(), before);
 }
 
+/// The very file a pool item plays, brought in once more, is no clash.
+#[test]
+fn a_file_the_project_already_holds_can_be_added_again() {
+    let Some(fx) = fixture("pool-again", false) else { return };
+    let mut project = fx.project();
+    let fps = project["fps"].as_f64().unwrap();
+    project["media"].as_array_mut().unwrap().push(json!({"id": "take", "name": "snd.wav",
+        "src": format!("file:{}", fx.snd.display()), "type": "audio"}));
+    project["clips"].as_array_mut().unwrap().push(json!({"id": "n", "type": "audio", "track": -2, "start": 0.0,
+        "duration": 15.0 / fps, "in": 0, "mediaId": "take", "speed": 1}));
+    let mut payload = fx.payload(&project, "Again", true);
+    payload["allow"] = json!({"unverifiedMedia": true});
+    assert_eq!(fx.save(&payload, Hooks::default()).unwrap()["written"], json!(true));
+}
+
+/// A dissolve between two shots goes with either of them: it does not become a fade of the other.
+#[test]
+fn a_dissolve_that_lost_a_shot_does_not_stay_as_a_fade() {
+    for (tag, gone) in [("lost-out", 0), ("lost-in", 1)] {
+        let Some(fx) = fixture(tag, false) else { return };
+        // Over the cut between the first two pictures, all of it on the side that stays.
+        let project = fx.project();
+        let fps = project["fps"].as_f64().unwrap();
+        let ids = [fx.pictures()[0].clone(), fx.pictures()[1].clone()];
+        let second = project["clips"].as_array().unwrap().iter().find(|c| c["resolveItemId"] == json!(ids[1])).unwrap();
+        let cut = 108000 + (second["start"].as_f64().unwrap() * fps).round() as i64;
+        let id = put_a_picture_transition(&fx, if gone == 0 { cut } else { cut - 4 }, true);
+        let mut project = fx.project();
+        project["clips"].as_array_mut().unwrap().retain(|c| c["resolveItemId"] != json!(ids[gone]));
+        let report = fx.save(&fx.payload(&project, "Lost", true), Hooks::default()).unwrap();
+        assert_eq!(start_of(&path_of(&report), &id), None, "{tag}: {report}");
+    }
+}
+
 /// A wipe (or any picture transition style that is not written) is named in the report.
 #[test]
 fn a_wipe_is_named_in_the_report() {

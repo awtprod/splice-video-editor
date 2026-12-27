@@ -305,6 +305,7 @@ impl SpliceApp {
         // A project is saved whole, whatever nest is open.
         let p = self.doc.root_project()?;
         let mut timeline = crate::interchange::reference_json(&p, self.doc.base_dir());
+        unlink_lone(&mut timeline);
         let source = timeline.get("resolveSource").cloned();
         let seed = match &source {
             Some(src) if src.get("sha256").is_some() => json!({
@@ -689,6 +690,22 @@ fn resolve_report(ui: &mut Ui, r: &Result<Json, String>, saved: bool) {
     }
 }
 
+/// Takes the link off a clip whose partners are all gone (the picture whose sound was deleted): the
+/// writer then takes Resolve's link to them off too.
+fn unlink_lone(timeline: &mut Json) {
+    let group = |c: &Json| c.get("linkGroup").and_then(Json::as_str).filter(|g| !g.is_empty()).map(str::to_owned);
+    let Some(clips) = timeline.get_mut("clips").and_then(Json::as_array_mut) else { return };
+    let mut members = std::collections::HashMap::new();
+    for g in clips.iter().filter_map(group) {
+        *members.entry(g).or_insert(0) += 1;
+    }
+    for c in clips.iter_mut().filter(|c| group(c).is_some_and(|g| members[&g] == 1)) {
+        if let Some(c) = c.as_object_mut() {
+            c.remove("linkGroup");
+        }
+    }
+}
+
 /// Every place of a report line, when the line shows only its first few: the whole list, and a
 /// note when the list itself was cut short. None when the line shows them all.
 fn all_places(l: &Json) -> Option<(Vec<String>, Option<String>)> {
@@ -729,6 +746,17 @@ fn every_place(ui: &mut Ui, l: &Json) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clip_whose_partners_are_gone_is_sent_without_its_link() {
+        let mut t = json!({"clips": [{"id": "a", "linkGroup": "one"}, {"id": "b", "linkGroup": "two"},
+            {"id": "c", "linkGroup": "two"}, {"id": "d"}]});
+        unlink_lone(&mut t);
+        assert_eq!(
+            t["clips"],
+            json!([{"id": "a"}, {"id": "b", "linkGroup": "two"}, {"id": "c", "linkGroup": "two"}, {"id": "d"}])
+        );
+    }
 
     #[test]
     fn every_place_of_a_report_line_can_be_reached() {
