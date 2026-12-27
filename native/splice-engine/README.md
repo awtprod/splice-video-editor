@@ -247,7 +247,9 @@ monitor and the export (`splice-render` `colour`).
   drawn small by an engine of their own without what is not the clip's grade, and look for ordinary
   values of the Basic controls (damped least squares, by drawing again). `balance::auto`: black, white
   and the middle of the picture under the clip's wheels, curves, secondaries and look, and a cast by the
-  pixels that are nearly grey at several brightnesses; without such pixels the colours are left alone.
+  pixels that are nearly grey at several brightnesses: the group of colours that is big and that an
+  ordinary light (amber to blue, a way to green) would make of grey, so neither a sky that a lamp's
+  light turns grey nor a face is taken for it; without such pixels the colours are left alone.
   `balance::near`: the brightnesses in seven parts and the cast of another clip as it is shown. Always
   from the same start, so the answer does not depend on what the controls stood at. Black pictures and
   bars do not count. Refused in words: black, even or offline pictures, titles, adjustment clips,

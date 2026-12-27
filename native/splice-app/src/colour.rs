@@ -420,7 +420,8 @@ impl SpliceApp {
                                 edit: KeyEdit::Value(v),
                             });
                         }
-                        self.key_buttons(ui, &id, &clip, prop, local);
+                        // (Buttons that wrap keep their lines: in the row itself they would lie over the next one.)
+                        ui.vertical(|ui| self.key_buttons(ui, &id, &clip, prop, local));
                         ui.end_row();
                     }
                 });

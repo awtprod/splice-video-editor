@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use common::gui::{gpu_app, harness, press, type_text};
 use egui::accesskit::Role;
-use egui::{Event, Key, Modifiers, PointerButton, Pos2, pos2};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
 use splice_app::app::{SpliceApp, Tab};
@@ -201,6 +201,17 @@ fn the_tones_are_typed_dragged_keyframed_and_shown() {
     let keys: Vec<f64> = clip_of(&h, clip).keyframes.unwrap()["shadows"].iter().map(|k| k.value).collect();
     assert_eq!(keys, [v, -60.0]);
     assert!(shown(&h)[0][1] < dark - 5);
+    // In a narrow panel the buttons of a row with keyframes wrap, and lie on no other row's.
+    let size = h.ctx.content_rect().size();
+    h.set_size(vec2(1366.0, 768.0));
+    settle(&mut h);
+    let whites = h.get_by_label("Animate whites").rect();
+    for own in ["Previous shadows keyframe", "Remove the shadows keyframe at the playhead", "Next shadows keyframe"] {
+        let own = h.get_by_label(own).rect();
+        assert!(own.max.y <= whites.min.y + 0.5, "{own:?} over {whites:?}");
+    }
+    h.set_size(size);
+    settle(&mut h);
     // A pasted grade brings them along.
     let copy = grade::copy_grade(&clip_of(&h, clip));
     assert_eq!(copy.keys.len(), 1);
