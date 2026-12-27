@@ -841,3 +841,72 @@ fn a_drp_whose_members_together_hold_too_much_xml_is_refused() {
     let e = seed_from(&fx, &drp).unwrap_err();
     assert!(e.message.contains("larger than Splice reads"), "{}", e.message);
 }
+
+/// Each bin's media list as written: `(bin, [(index, clip)])` in index order.
+fn media_lists(db: &Path) -> BTreeMap<String, Vec<(i64, String)>> {
+    let conn = Connection::open(db).unwrap();
+    let mut st = conn
+        .prepare(
+            "SELECT DbOwner, DbIndex, DbAssociate FROM Sm2MpFolder_Sm2MpMedia WHERE DbPropertyName = 'MediaVec' \
+             ORDER BY DbOwner, DbIndex",
+        )
+        .unwrap();
+    let mut lists: BTreeMap<String, Vec<(i64, String)>> = BTreeMap::new();
+    for row in st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap() {
+        let (bin, index, clip): (String, i64, String) = row.unwrap();
+        lists.entry(bin).or_default().push((index, clip));
+    }
+    lists
+}
+
+/// A template whose own clips share the timeline's bin: they go (`keepTemplateMedia` off), the new
+/// clip comes in, and every bin's list counts 0, 1, 2... with what stayed in its old order.
+#[cfg(unix)]
+#[test]
+fn a_template_save_leaves_every_media_list_without_gaps() {
+    let Some(fx) = fixture("template-gap", false) else { return };
+    // Move the template's two clips from their own bin into the timeline's.
+    let lists = media_lists(&fx.db);
+    let (timeline_bin, own) = (lists.keys().next().unwrap().clone(), lists.keys().nth(1).unwrap().clone());
+    let conn = Connection::open(&fx.db).unwrap();
+    for (index, (_, clip)) in lists[&own].iter().enumerate() {
+        conn.execute(
+            "UPDATE Sm2MpFolder_Sm2MpMedia SET DbOwner = ?, DbIndex = ? WHERE DbAssociate = ? AND DbPropertyName = 'MediaVec'",
+            rusqlite::params![timeline_bin, index as i64 + 1, clip],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE Sm2MpMedia SET MpFolder = ?1, Sm2MpFolder_id = ?1 WHERE Sm2MpMedia_id = ?2",
+            rusqlite::params![timeline_bin, clip],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    let before = media_lists(&fx.db);
+    assert_eq!(before[&timeline_bin].len(), 3, "{before:?}");
+    let mut project = fx.project();
+    let fps = project["fps"].as_f64().unwrap();
+    let new = fx.dir.join("brand_new.wav");
+    std::fs::copy(&fx.snd, &new).unwrap();
+    project["media"] =
+        json!([{"id": "mnew", "name": "brand_new.wav", "src": format!("file:{}", new.display()), "type": "audio"}]);
+    project["clips"] = json!([{"id": "n1", "type": "audio", "track": -1, "start": 0.0, "duration": 15.0 / fps, "in": 0,
+        "mediaId": "mnew", "speed": 1}]);
+    let mut payload = fx.payload(&project, "From template", true);
+    payload["pathMap"] = json!([]);
+    payload["allow"] = json!({"unverifiedMedia": true});
+    payload["seed"] = json!({"kind": "template", "path": fx.db.to_string_lossy()});
+    let report = fx.save(&payload, Hooks::default()).unwrap();
+    let after = media_lists(&path_of(&report));
+    for (bin, list) in &after {
+        let indexes: Vec<i64> = list.iter().map(|(i, _)| *i).collect();
+        assert_eq!(indexes, (0..list.len() as i64).collect::<Vec<_>>(), "bin {bin}: {list:?}");
+        // What was there before and is still there keeps its order.
+        let was: Vec<&String> = before.get(bin).map(|l| l.iter().map(|(_, c)| c).collect()).unwrap_or_default();
+        let kept: Vec<&String> = list.iter().map(|(_, c)| c).filter(|c| was.contains(c)).collect();
+        let expect: Vec<&String> = was.iter().copied().filter(|c| kept.contains(c)).collect();
+        assert_eq!(kept, expect, "bin {bin}");
+    }
+    // The timeline itself and the new clip are all that is left in its bin.
+    assert_eq!(after[&timeline_bin].len(), 2, "{after:?}");
+}
