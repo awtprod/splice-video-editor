@@ -284,6 +284,59 @@ fn what_is_darker_and_lifted_is_not_cut_below_white() {
     }
 }
 
+/// Vibrance leaves a grey alone, also where brightness and contrast cut it off under a lowered
+/// exposure; and there too the first tick of a tone control changes next to nothing.
+#[test]
+fn the_first_tick_brings_back_nothing_that_was_cut() {
+    let at = |color: Value, x: f32| {
+        let clip = single(Path::new("none.mkv"), json!({"color": color})).clips[0].clone();
+        let plan = splice_engine::colour::plan(&clip, &[], 0.0).expect("graded");
+        ChainCache::default().chain(&clip, &plan, SourceLight::Sdr).unwrap().evaluate([x; 3], 0.0)[1]
+    };
+    for base in
+        [json!({"exposure": -1, "brightness": 200}), json!({"exposure": -2, "contrast": 180}), json!({"exposure": -1})]
+    {
+        for x in [0.3, 0.8, 0.95, 1.08] {
+            let was = at(base.clone(), x);
+            for v in [1, 100, -100] {
+                let now = at(with(base.clone(), json!({"vibrance": v})), x);
+                assert!((was - now).abs() < 1e-3, "{base} at {x}, vibrance {v}: {was} {now}");
+            }
+            for name in TONES {
+                let now = at(with(base.clone(), json!({name: 0.1})), x);
+                assert!((was - now).abs() < 4e-3, "{base} at {x}, {name}: {was} {now}");
+            }
+        }
+    }
+}
+
+/// A stopwatch on a control that stays at 0 changes no pixel of a fade between other keyframes.
+#[test]
+fn neutral_keyframes_do_not_touch_the_others() {
+    let fade = json!({"exposure": [{"time": 0, "value": -1}, {"time": 2, "value": 1}]});
+    let at = |keys: &Value, color: Value, t: f64, x: f32| {
+        let clip = single(Path::new("none.mkv"), json!({"color": color, "keyframes": keys})).clips[0].clone();
+        let plan = splice_engine::colour::plan(&clip, &[], t).expect("graded");
+        let mix = plan.b.as_ref().map_or(0.0, |b| b.1 as f32);
+        ChainCache::default().chain(&clip, &plan, SourceLight::Sdr).unwrap().evaluate([x; 3], mix)
+    };
+    for name in ["vibrance", "shadows"] {
+        let keyed = with(fade.clone(), json!({name: [{"time": 1, "value": 0}]}));
+        for t in [0.0, 0.5, 1.0, 1.4, 2.0] {
+            assert_eq!(at(&keyed, json!({}), t, 0.4), at(&fade, json!({}), t, 0.4), "{name} at {t}");
+        }
+        // They still stand over the control's own value.
+        let over = at(&keyed, json!({name: 80}), 0.5, 0.4);
+        assert_eq!(over, at(&fade, json!({}), 0.5, 0.4), "{name}");
+        // And with one that is not neutral all count.
+        let moving = with(fade.clone(), json!({name: [{"time": 1, "value": 0}, {"time": 2, "value": 60}]}));
+        assert_ne!(at(&moving, json!({}), 1.0, 0.4), at(&fade, json!({}), 1.0, 0.4), "{name}");
+    }
+    // Alone they are no colour work at all.
+    let clip = single(Path::new("none.mkv"), json!({"keyframes": {"vibrance": [{"time": 1, "value": 0}]}}));
+    assert!(splice_engine::colour::plan(&clip.clips[0], &[], 0.5).is_none());
+}
+
 /// Each control moves its own part of the ramp in its own direction, and what is over white in the
 /// file comes under it.
 #[test]

@@ -244,17 +244,25 @@ pub fn curve_function(points: Option<&Vec<[f64; 2]>>) -> Option<impl Fn(f64) -> 
 
 /// The curve itself, whatever it does (`None`: fewer than two points).
 fn smooth(p: &[[f64; 2]]) -> Option<impl Fn(f64) -> f64 + use<>> {
-    let x: Vec<f64> = p.iter().map(|q| q[0]).collect();
-    let y: Vec<f64> = p.iter().map(|q| q[1]).collect();
-    let n = x.len();
-    if n < 2 {
+    if p.len() < 2 {
         return None;
     }
+    // (Points that all but lie over each other are one: a slope between them has no end.)
+    let mut points: Vec<[f64; 2]> = Vec::with_capacity(p.len());
+    for q in p {
+        if points.last().is_none_or(|l| q[0] - l[0] > 1e-9) {
+            points.push(*q);
+        }
+    }
+    let (x, y): (Vec<f64>, Vec<f64>) = points.iter().map(|q| (q[0], q[1])).unzip();
+    let n = x.len();
     let delta: Vec<f64> = (0..n - 1).map(|i| (y[i + 1] - y[i]) / (x[i + 1] - x[i])).collect();
     let mut slope = vec![0.0; n];
-    slope[0] = delta[0];
-    slope[n - 1] = delta[n - 2];
-    for i in 1..n - 1 {
+    if let (Some(first), Some(last)) = (delta.first(), delta.last()) {
+        slope[0] = *first;
+        slope[n - 1] = *last;
+    }
+    for i in 1..n.saturating_sub(1) {
         slope[i] = if delta[i - 1] * delta[i] <= 0.0 { 0.0 } else { (delta[i - 1] + delta[i]) / 2.0 };
     }
     for i in 0..n - 1 {
@@ -411,8 +419,7 @@ fn tone(c: &ClipColor, gains: [f64; 3]) -> Option<Tone> {
 /// Whether a clip has any of that at some time ([`ColourChain::more`]).
 fn has_more(clip: &Clip) -> bool {
     let colour = clip.color.as_ref();
-    let keyed =
-        |(name, _): (&str, _)| clip.keyframes.as_ref().is_some_and(|k| k.get(name).is_some_and(|l| !l.is_empty()));
+    let keyed = |(name, _): (&str, _)| counted(clip, name).is_some_and(|l| !l.is_empty());
     colour.is_some_and(|c| c.has_tone() || c.grade.as_ref().is_some_and(Grade::has_curves))
         || splice_model::grade::TONE.into_iter().any(keyed)
 }
@@ -442,9 +449,17 @@ pub fn grade_tables(c: &ClipColor) -> GradeTables {
     let channels = [curve("red"), curve("green"), curve("blue")];
     let active = grade_active(grade);
     // The tables end at 1. A picture made darker and then lifted by its tone is over that before
-    // the gains here: the tables are then over what comes to white, `reach`.
+    // the gains here: the tables are then over as much as the tone needs of what comes to white,
+    // `reach`. It grows with the settings, or the first tick of one would bring back all at once
+    // what brightness, contrast and the file's end cut off. Vibrance alone leaves that cut.
     let mut tone = tone(c, gain);
-    let reach = tone.map_or(1.0, |_| gain.iter().fold(1.0, |r, g| f64::max(r, 1.0 / g)));
+    let reach = tone.map_or(1.0, |t| {
+        let whole = gain.iter().fold(1.0, |r, g| f64::max(r, 1.0 / g));
+        let lift = gain.iter().fold(1.0, |r, g| f64::max(r, f64::from(t.curve(*g as f32)) / g));
+        let set = [c.blacks, c.shadows, c.highlights, c.whites].into_iter().flatten().filter(|v| v.is_finite());
+        let set = set.fold(0.0, |m, v| f64::max(m, v.abs())) / 50.0;
+        f64::max(lift, 1.0 + (whole - 1.0) * set.min(1.0)).min(whole)
+    });
     tone.iter_mut().for_each(|t| t.fit = (1.0 / reach) as f32);
     let cut = |v: f64| v.clamp(0.0, reach);
     let pre = ((brightness, contrast) != (1.0, 1.0))
@@ -550,12 +565,19 @@ pub fn has_colour_work(clip: &Clip, input: bool) -> bool {
     legacy || look || curves || grade_active(c.grade.as_ref()) || !key_times(clip).is_empty() || bypassed(c) || input
 }
 
+/// The keyframes of a grade property that count. Splice's own controls with none but neutral ones
+/// change nothing, and so not when the other controls' keyframes are mixed either.
+fn counted<'a>(clip: &'a Clip, name: &str) -> Option<&'a Vec<splice_model::schema::Keyframe>> {
+    let list = clip.keyframes.as_ref()?.get(name)?;
+    let own = splice_model::grade::TONE.iter().any(|t| t.0 == name);
+    (!own || list.iter().any(|k| k.value != 0.0)).then_some(list)
+}
+
 /// Clip-local times of the clip's grade keyframes (`color_grade.key_times`), sorted, distinct.
 pub fn key_times(clip: &Clip) -> Vec<f64> {
-    let Some(k) = &clip.keyframes else { return Vec::new() };
     let mut times: Vec<f64> = ANIMATED
         .iter()
-        .filter_map(|(name, ..)| k.get(*name))
+        .filter_map(|(name, ..)| counted(clip, name))
         .flatten()
         .map(|p| p.time.as_secs_f64())
         .filter(|t| t.is_finite())
@@ -620,7 +642,7 @@ pub fn colour_at(clip: &Clip, local: f64) -> ClipColor {
 /// (`effects_engine.grade_segment_kind`), as the model's keyframe curves evaluate it.
 fn segment_weight(clip: &Clip, start: f64, u: f64) -> f64 {
     for (name, ..) in ANIMATED {
-        let p = ordered(clip, name);
+        let p = if counted(clip, name).is_some() { ordered(clip, name) } else { Vec::new() };
         if let Some(i) = p.iter().position(|q| q.time == start)
             && i + 1 < p.len()
         {
@@ -649,7 +671,8 @@ pub fn plan(clip: &Arc<Clip>, media: &[&Media], local: f64) -> Option<ColourPlan
     }
     let times = key_times(clip);
     let (a, b) = match times.as_slice() {
-        [] => (own, None),
+        // (With the neutral keyframes that are not counted.)
+        [] => (colour_at(clip, local), None),
         [t] => (colour_at(clip, *t), None),
         _ => {
             if local <= times[0] {

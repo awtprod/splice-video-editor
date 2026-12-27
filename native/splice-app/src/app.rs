@@ -711,8 +711,6 @@ impl SpliceApp {
 
     /// Writes the preferences.
     pub fn save_prefs(&mut self) {
-        // (Another window may have saved a look since this one read them.)
-        self.take_kept_looks();
         if let Err(e) = self.prefs.save(&self.config_dir) {
             log::warn!("preferences: {e}");
         }

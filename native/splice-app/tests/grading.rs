@@ -259,10 +259,13 @@ fn the_curves_take_points_like_hue_against_saturation() {
         let now = shown(&h);
         let far = (0..5).flat_map(|i| (0..3).map(move |k| (i, k))).map(|(i, k)| (now[i][k] - plain[i][k]).abs()).max();
         assert!(far.unwrap() > 8, "{label}: {plain:?} {now:?}");
-        // Double-clicked away; the last two go together.
+        // Double-clicked away, one by one: the last one is a curve still.
         click_at(&mut h, at(0.6, 0.02), 2);
         assert_eq!(points(&h, c.field).len(), 2, "{label}");
         click_at(&mut h, at(0.01, 0.9), 2);
+        let last = points(&h, c.field);
+        assert!(last.len() == 1 && last[0][0] > 0.9, "{label}: {last:?}");
+        click_at(&mut h, at(0.99, 0.9), 2);
         assert_eq!(clip_of(&h, clip).color.unwrap().grade, None, "{label}: nothing left of it");
     }
 }
@@ -431,7 +434,7 @@ fn color(v: serde_json::Value) -> Option<Box<splice_model::schema::ClipColor>> {
 }
 
 fn looks(h: &App<'_>) -> Vec<String> {
-    h.state().prefs.grade_looks.iter().map(|l| l.name.clone()).collect()
+    splice_app::grade_looks::list(&h.state().config_dir.join("looks")).into_iter().map(|l| l.name).collect()
 }
 
 fn invert() -> serde_json::Value {
@@ -447,7 +450,7 @@ fn a_grade_is_saved_renamed_put_on_another_clip_and_removed() {
     let Some((mut h, clips)) = opened(&dir, &files) else { return };
     let [a, b] = [&clips[0], &clips[1]];
     let refused = |h: &mut App<'_>, c: Command| h.state_mut().run(c).unwrap_err();
-    let save = |clip: &ClipId, name: &str| Command::SaveLook { clip: clip.clone(), name: name.into() };
+    let save = |clip: &ClipId, name: &str| Command::SaveLook { clip: clip.clone(), name: name.into(), replace: false };
     let no = refused(&mut h, save(a, "Nothing"));
     assert!(no.contains("no grade to save"), "{no}");
     // Nor is a bypass alone one.
@@ -482,15 +485,14 @@ fn a_grade_is_saved_renamed_put_on_another_clip_and_removed() {
     settle(&mut h);
     assert_eq!((looks(&h), depth(&h)), (vec!["Night".to_string()], steps), "{:?}", said(&h));
     assert!(refused(&mut h, save(a, "  ")).contains("Name the look"));
-    // Kept: another start of the program has it, and its LUT is a file beside the preferences.
+    // Kept, with its LUT, in a file beside the preferences: another start of the program has it.
     let config = h.state().config_dir.clone();
-    let luts = |c: &Path| std::fs::read_dir(c.join("looks")).map_or(0, |d| d.count());
-    let kept = splice_app::prefs::Prefs::load(&config);
-    assert_eq!((kept.grade_looks.clone(), luts(&config)), (h.state().prefs.grade_looks.clone(), 1));
-    let mut follows = kept.grade_looks[0].color.secondaries.iter().flatten().filter_map(|s| s.window.as_ref());
-    assert!(follows.next().is_some_and(|w| w.track.is_none()), "no track of a file in the preferences");
-    let without_data = serde_json::to_string(&kept).unwrap();
-    assert!(!without_data.contains("\"data\"") && without_data.len() < 20_000, "{}", without_data.len());
+    let folder = config.join("looks");
+    let files = || std::fs::read_dir(&folder).map_or(0, |d| d.count());
+    let kept = splice_app::grade_looks::load(&folder, "Night").unwrap();
+    assert_eq!((files(), kept.lut.as_ref().map(|l| l.data.len())), (1, Some(24)));
+    let mut follows = kept.color.secondaries.iter().flatten().filter_map(|s| s.window.as_ref());
+    assert!(follows.next().is_some_and(|w| w.track.is_none()), "no track of a file in a look");
     // Put on the other clip from the menu: the grade, its LUT and its keyframes; one step.
     h.state_mut().run(Command::Select(vec![b.clone()], SelectMode::Replace)).unwrap();
     settle(&mut h);
@@ -512,7 +514,6 @@ fn a_grade_is_saved_renamed_put_on_another_clip_and_removed() {
         .run(Command::SetColour(b.clone(), color(serde_json::json!({"exposure": 1, "lut": invert()}))))
         .unwrap();
     h.state_mut().run(save(b, "Day")).unwrap();
-    assert_eq!(luts(&config), 1, "one LUT, one file");
     let rename = |from: &str, to: &str| Command::RenameLook { from: from.into(), to: to.into() };
     assert!(refused(&mut h, rename("Day", "Night")).contains("already"));
     button(&mut h, "Looks");
@@ -522,8 +523,7 @@ fn a_grade_is_saved_renamed_put_on_another_clip_and_removed() {
     press(&mut h, Modifiers::NONE, Key::Enter);
     settle(&mut h);
     assert_eq!(looks(&h), ["Night", "Noon"], "{:?}", said(&h));
-    // Saved under the same name (the button says so) it is another one; the file goes with the last
-    // look that has it.
+    // Saved under the same name (the button says so) it is another one.
     h.state_mut().run(Command::SetColour(b.clone(), color(serde_json::json!({"exposure": 2})))).unwrap();
     settle(&mut h);
     button(&mut h, "Save look…");
@@ -531,27 +531,37 @@ fn a_grade_is_saved_renamed_put_on_another_clip_and_removed() {
     h.step();
     button(&mut h, "Replace");
     settle(&mut h);
-    assert_eq!((h.state().prefs.grade_looks[1].color.exposure, luts(&config)), (Some(2.0), 1));
-    // Where the preferences cannot be written, that is said, and the LUT the ones on the disk name stays.
-    let (file, aside) = (config.join("preferences.json"), config.join("aside.json"));
-    std::fs::rename(&file, &aside).unwrap();
-    std::fs::create_dir_all(file.join("in the way")).unwrap();
-    let was = h.state().prefs.grade_looks.clone();
-    for c in [Command::DeleteLook("Night".into()), rename("Night", "Dusk"), save(b, "Night"), save(a, "Other")] {
-        let no = refused(&mut h, c);
-        assert!(no.contains("could not be saved") && luts(&config) == 1, "{no}");
-        assert_eq!(h.state().prefs.grade_looks, was, "what was not saved is not done later either");
+    let noon = splice_app::grade_looks::load(&folder, "Noon").unwrap();
+    assert!(noon.color.exposure == Some(2.0) && noon.lut.is_none() && files() == 2);
+    // Where they cannot be written that is said, and the ones there are stay.
+    let aside = config.join("aside");
+    std::fs::rename(&folder, &aside).unwrap();
+    std::fs::write(&folder, "in the way").unwrap();
+    for c in [rename("Night", "Dusk"), save(a, "Other")] {
+        refused(&mut h, c);
     }
-    std::fs::remove_dir_all(&file).unwrap();
-    std::fs::rename(&aside, &file).unwrap();
-    // Another window with the same settings: neither takes away what the other has saved.
-    let mut other = splice_app::prefs::Prefs::load(&config);
-    other.grade_looks.push(splice_app::grade_looks::GradeLook { name: "Theirs".into(), ..Default::default() });
-    other.save(&config).unwrap();
-    h.state_mut().save_prefs();
-    assert_eq!(splice_app::prefs::Prefs::load(&config).grade_looks, other.grade_looks);
-    other.grade_looks.pop();
-    other.save(&config).unwrap();
+    std::fs::remove_file(&folder).unwrap();
+    std::fs::rename(&aside, &folder).unwrap();
+    assert_eq!(looks(&h), ["Night", "Noon"]);
+    // Another window with the same settings saves a look: this one does not write over it unasked,
+    // whatever name is typed, and shows it from then on.
+    let theirs = std::fs::read_dir(&folder).unwrap().map(|f| f.unwrap().path());
+    let theirs = theirs.into_iter().find(|f| std::fs::read_to_string(f).unwrap().contains("Noon")).unwrap();
+    std::fs::rename(&theirs, &aside).unwrap();
+    button(&mut h, "Looks");
+    h.step();
+    assert!(h.query_by_role_and_label(Role::Button, "Noon").is_none());
+    button(&mut h, "Looks");
+    settle(&mut h);
+    button(&mut h, "Save look…");
+    std::fs::rename(&aside, &theirs).unwrap();
+    type_text(&mut h, "Noon");
+    h.step();
+    button(&mut h, "Save");
+    settle(&mut h);
+    assert!(said(&h).1 && said(&h).0.contains("called Noon already"), "{:?}", said(&h));
+    assert!(h.query_by_role_and_label(Role::Button, "Replace").is_some(), "now it is known here");
+    button(&mut h, "Cancel");
     // Put over a covered face it says that this is visible now, and says it last.
     let mosaic =
         serde_json::json!({"secondaries": [{"id": 1, "correction": {"mosaic": 8}, "window": {"shape": "ellipse"}}]});
@@ -562,23 +572,170 @@ fn a_grade_is_saved_renamed_put_on_another_clip_and_removed() {
     button(&mut h, "Looks");
     button(&mut h, "Remove the look Night");
     settle(&mut h);
-    assert_eq!((looks(&h), luts(&config)), (vec!["Noon".to_string()], 0));
+    assert_eq!((looks(&h), files()), (vec!["Noon".to_string()], 1));
     let no = refused(&mut h, Command::ApplyLook(vec![b.clone()], "Night".into()));
     assert!(no.contains("no look called Night"), "{no}");
     let no = refused(&mut h, Command::ApplyLook(vec![], "Noon".into()));
     assert!(no.contains("Select picture clips"), "{no}");
 }
 
-/// The largest LUT there can be, of values next to nothing, comes back from what is saved of it.
+/// The largest LUT there can be comes back from a look as it was.
 #[test]
-fn a_saved_lut_is_never_too_large_to_read() {
-    for v in [1e-20, 0.123_456_78, -3.123_456_7, 0.000_123_456_78, 0.0] {
-        let n = 65usize.pow(3) * 3;
-        let lut: splice_model::schema::Lut =
-            serde_json::from_value(serde_json::json!({"size": 65, "data": vec![v; n]})).unwrap();
-        let back = grade::parse_cube(&splice_app::grade_looks::cube_text("x", &lut, &[]), "x").unwrap();
-        assert!(back.data.len() == n && back.data.iter().all(|b| *b as f32 == v as f32), "{v}: {}", back.data[0]);
+fn a_look_keeps_its_lut_to_the_last_digit() {
+    let _serial = serial();
+    let dir = common::scratch("grading-look-lut");
+    let Some((mut h, clips)) = opened(&dir, &[tiles(&dir, "a.mkv", &TILES)]) else { return };
+    let clip = &clips[0];
+    let data: Vec<f64> = (0..65usize.pow(3) * 3).map(|i| (i as f64 * 0.77).sin() / 3.0).collect();
+    let lut =
+        serde_json::json!({"size": 65, "data": data, "domainMin": [0.1, 0, -1e-7], "domainMax": [1, 1.0000002, 1]});
+    h.state_mut().run(Command::SetColour(clip.clone(), color(serde_json::json!({"lut": lut})))).unwrap();
+    let was = clip_of(&h, clip).color;
+    let (clip, name) = (clip.clone(), "Large".to_string());
+    h.state_mut().run(Command::SaveLook { clip: clip.clone(), name: name.clone(), replace: false }).unwrap();
+    h.state_mut().run(Command::ResetGrade(clip.clone())).unwrap();
+    h.state_mut().run(Command::ApplyLook(vec![clip.clone()], name)).unwrap();
+    assert!(clip_of(&h, &clip).color == was);
+}
+
+/// What an adjustment clip hides by its colour depends on the grade of the clip under it.
+#[test]
+fn a_grade_under_a_hidden_colour_is_warned_of_and_has_no_before() {
+    let _serial = serial();
+    let dir = common::scratch("grading-under");
+    let files = [tiles(&dir, "a.mkv", &spoilt()), tiles(&dir, "b.mkv", &TILES)];
+    let Some((mut h, clips)) = opened(&dir, &files) else { return };
+    let [a, b] = [&clips[0], &clips[1]];
+    let set = |h: &mut App<'_>, id: &ClipId, v| h.state_mut().run(Command::SetColour(id.clone(), color(v))).unwrap();
+    set(&mut h, b, serde_json::json!({"exposure": 1}));
+    h.state_mut().run(Command::SaveLook { clip: b.clone(), name: "Up".into(), replace: false }).unwrap();
+    set(&mut h, a, serde_json::json!({"exposure": -2}));
+    h.state_mut().run(Command::NewAdjustment { lane: None, at: Time::ZERO }).unwrap();
+    let over = h.state().doc.project().clips.iter().find(|c| !clips.contains(&c.id)).unwrap().id.clone();
+    h.state_mut().run(Command::Select(vec![a.clone()], SelectMode::Replace)).unwrap();
+    h.state_mut().colour.split = Some(0.5);
+    let apply = |h: &mut App<'_>| {
+        h.state_mut().run(Command::ApplyLook(vec![a.clone()], "Up".into())).unwrap();
+        let told = said(h);
+        h.state_mut().run(Command::Action(Action::Undo)).unwrap();
+        let p = h.state_mut().shown_project();
+        (told.1 && told.0.contains("may be visible now"), h.state_mut().before_project(&p).is_some())
+    };
+    let mosaic = |more: serde_json::Value| {
+        let mut one = serde_json::json!({"id": 1, "correction": {"mosaic": 12}});
+        one.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        serde_json::json!({"secondaries": [one]})
+    };
+    let luma = serde_json::json!({"qualifier": {"luma": {"low": 0, "high": 25}}});
+    // (Warned of, and a "before" is shown.)
+    set(&mut h, &over, mosaic(serde_json::json!({})));
+    assert_eq!(apply(&mut h), (false, true), "all of it is hidden, whatever its colour");
+    set(&mut h, &over, mosaic(luma.clone()));
+    assert_eq!(apply(&mut h), (true, false), "{:?}", said(&h));
+    settle(&mut h);
+    assert!(h.query_by_label_contains("No \"before\" is shown").is_some());
+    let mut off = luma.clone();
+    off["enabled"] = serde_json::json!(false);
+    set(&mut h, &over, mosaic(off));
+    assert_eq!(apply(&mut h), (false, true));
+    // A balance changes the colour that a clip's own mosaic goes by.
+    let mut own = mosaic(luma);
+    own["exposure"] = serde_json::json!(-1);
+    set(&mut h, a, own);
+    h.state_mut().run(Command::MatchColour { clip: a.clone(), to: b.clone() }).unwrap();
+    wait_for_balance(&mut h);
+    assert!(said(&h).1 && said(&h).0.contains("may be visible now"), "{:?}", said(&h));
+}
+
+/// What a search finds waits for a control that is being dragged, and for a dialog.
+#[test]
+fn a_balance_waits_for_the_hand_and_for_a_dialog() {
+    let _serial = serial();
+    let dir = common::scratch("grading-wait");
+    let Some((mut h, clips)) = opened(&dir, &[tiles(&dir, "warm.mkv", &spoilt())]) else { return };
+    let clip = clips[0].clone();
+    let ready = |h: &mut App<'_>| {
+        for _ in 0..2000 {
+            h.step();
+            if h.query_by_label_contains("100 %").is_some() {
+                (0..20).for_each(|_| h.step());
+                return assert!(h.state().colour.balance.busy(), "it waits");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the search did not end");
+    };
+    let r = reveal(&mut h, Role::Slider, "Saturation");
+    let at = |x: f32| pos2(r.min.x + 6.0 + (r.width() - 12.0) * x, r.center().y);
+    h.state_mut().run(Command::AutoColour(clip.clone())).unwrap();
+    h.step();
+    let r2 = h.get_by_role_and_label(Role::Slider, "Saturation").rect();
+    let at = |x: f32| at(x) + (r2.min - r.min);
+    drag_with(&mut h, at(0.33), at(0.6), ready);
+    wait_for_balance(&mut h);
+    let color = clip_of(&h, &clip).color.unwrap();
+    assert!(color.saturation.unwrap() > 110.0 && color.exposure.is_none(), "{color:?}");
+    assert!(said(&h).1 && said(&h).0.contains("changed while"), "{:?}", said(&h));
+    // The project may be left behind the dialog: nothing is changed until it is closed.
+    let before = depth(&h);
+    h.state_mut().run(Command::AutoColour(clip.clone())).unwrap();
+    h.state_mut().open_file_dialog(splice_app::dialogs::Purpose::ExportCube(clip.clone()));
+    ready(&mut h);
+    assert_eq!(depth(&h), before);
+    h.state_mut().dialog = None;
+    wait_for_balance(&mut h);
+    assert!(depth(&h) == before + 1 && said(&h).0.starts_with("Balanced"), "{:?}", said(&h));
+}
+
+/// Reset takes the keyframes of the grade too, and no others.
+#[test]
+fn a_reset_grade_is_reset_all_through() {
+    let _serial = serial();
+    let dir = common::scratch("grading-reset");
+    let Some((mut h, clips)) = opened(&dir, &[tiles(&dir, "a.mkv", &TILES)]) else { return };
+    let plain = shown(&h);
+    for (prop, v) in [("shadows", -90.0), ("exposure", -1.0), ("opacity", 90.0)] {
+        for edit in [KeyEdit::Animate(true), KeyEdit::Value(v)] {
+            h.state_mut().run(Command::Key { clip: clips[0].clone(), prop, edit }).unwrap();
+        }
     }
+    h.state_mut().run(Command::Key { clip: clips[0].clone(), prop: "opacity", edit: KeyEdit::Value(100.0) }).unwrap();
+    settle(&mut h);
+    let before = depth(&h);
+    assert_ne!(shown(&h), plain);
+    button(&mut h, "Reset grade");
+    settle(&mut h);
+    let c = clip_of(&h, &clips[0]);
+    let left: Vec<String> = c.keyframes.iter().flatten().map(|k| k.0.clone()).collect();
+    assert!(c.color.is_none() && left == ["opacity"], "{left:?}");
+    assert_eq!((shown(&h), depth(&h)), (plain, before + 1));
+}
+
+fn cube(v: serde_json::Value, light: bool) -> Result<splice_app::grade_looks::Cube, String> {
+    let clip = serde_json::json!({"name": "s", "width": 64, "height": 64, "fps": 24,
+        "media": [{"id": "m", "name": "m", "src": "m.mkv", "type": "video", "duration": 1}],
+        "clips": [{"id": "c", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0, "color": v}]});
+    let p = splice_model::migrate::open_any(&clip.to_string()).unwrap().project;
+    splice_app::grade_looks::cube_of(&p.clips[0], (light, false, light), 0.0)
+}
+
+/// What a cube does not hold is said also when it lies between the points that were looked at first,
+/// or in the light a log or HDR picture is graded in; and no cube has a colour that is no number.
+#[test]
+fn a_cube_says_where_it_is_not_the_grade() {
+    let mut spike = vec![0.0; 129 * 3];
+    spike[65 * 3..65 * 3 + 3].fill(1.0);
+    let lut = serde_json::json!({"lut": {"size": 2, "data": vec![0.0; 24], "curve": {"size": 129, "data": spike}}});
+    let notes = cube(lut, false).unwrap().notes;
+    assert!(notes.iter().any(|n| n.contains("some colours differ by")), "{notes:?}");
+    let plain = cube(serde_json::json!({"exposure": 0.2}), false).unwrap().notes;
+    assert!(plain.is_empty(), "{plain:?}");
+    let light = cube(serde_json::json!({"exposure": 0.2}), true).unwrap().notes;
+    assert!(light.iter().any(|n| n.contains("in the middle tones too")), "{light:?}");
+    // Points that all but lie over each other.
+    let near = serde_json::json!({"grade": {"brightnessSat": [[0, 0], [1e-310, 1], [1, 2]]}});
+    let made = cube(near, false).unwrap().lut;
+    assert!(made.data.iter().all(|v| v.is_finite()));
 }
 
 /// The cube of a grade does to a picture what the grade does.

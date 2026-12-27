@@ -113,8 +113,8 @@ impl SpliceApp {
         let like = if let For::Match(to) = &what { project.clip(to).cloned() } else { None };
         let base: crate::engine::SharedBase =
             Arc::new(std::sync::RwLock::new(self.doc.base_dir().map(std::path::Path::to_path_buf)));
-        // (Originals, and the proxies of those that are offline.)
-        let resolver = self.proxies.view().resolver(base, || false);
+        // (Never a proxy, not even of a missing original: its colours are not the ones that are exported.)
+        let resolver = crate::engine::resolver(base);
         let control = Arc::new(Control::default());
         let (tx, found) = channel();
         let (stop, id, of) = (control.clone(), id.clone(), what.clone());
@@ -139,6 +139,11 @@ impl SpliceApp {
     pub(crate) fn balance_housekeeping(&mut self, ctx: &egui::Context) {
         self.take_chosen();
         let Some(job) = &self.colour.balance.job else { return };
+        // A grade that is being dragged would be put over what is found, and a dialog may be about to
+        // leave a project that had nothing to save.
+        if self.colour.preview.is_some() || self.secondaries.preview.is_some() || self.dialog.is_some() {
+            return ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        }
         let found = match job.found.try_recv() {
             // (The bar moves.)
             Err(TryRecvError::Empty) => return ctx.request_repaint_after(std::time::Duration::from_millis(60)),
@@ -181,7 +186,7 @@ impl SpliceApp {
             .filter(|(n, v)| *v != crate::grade::prop_named(n).map_or(0.0, |p| p.neutral))
             .map(|(n, v)| signed(n, *v))
             .collect();
-        let values = if set.is_empty() { "nothing to change".into() } else { set.join(", ") };
+        let values = if set.is_empty() { "its Basic controls are back at their middle".into() } else { set.join(", ") };
         let mut said = match &job.what {
             _ if !changed => format!("{name} is as near as it gets: nothing to change."),
             For::Auto => format!("Balanced {name}: {values}."),
@@ -193,7 +198,10 @@ impl SpliceApp {
         if matches!(job.what, For::Match(_)) && found.left > 0.06 {
             said.push_str(" They still differ: check by eye.");
         }
-        self.notify(said);
+        // (What came out of hiding is said last, and stays.)
+        if !self.note_uncovered(&before) {
+            self.notify(said);
+        }
         Ok(())
     }
 

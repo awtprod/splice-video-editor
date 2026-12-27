@@ -190,8 +190,12 @@ pub fn not_carried(color: &Value) -> Option<String> {
     let words = listed(&names.iter().map(String::as_str).collect::<Vec<_>>());
     let are = if names.len() == 1 { "is" } else { "are" };
     let keyed = TONE.iter().any(|t| keyed(t.0));
-    (!names.is_empty())
-        .then(|| format!("its {words}{} {are} not carried.", if keyed { " (with keyframes)" } else { "" }))
+    (!names.is_empty()).then(|| {
+        format!(
+            "its {words}{} {are} not carried.",
+            if keyed { " (with keyframes; a .cube holds them at one moment)" } else { "" }
+        )
+    })
 }
 
 /// Checks a clip's `color` in the reference's form: tone and vibrance, their keyframes together with

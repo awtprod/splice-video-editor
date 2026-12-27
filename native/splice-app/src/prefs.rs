@@ -58,9 +58,6 @@ pub struct Prefs {
     /// Looks saved for titles.
     #[serde(deserialize_with = "crate::title_looks::read")]
     pub title_looks: Vec<crate::title_looks::Look>,
-    /// Looks saved for grades.
-    #[serde(deserialize_with = "crate::grade_looks::read")]
-    pub grade_looks: Vec<crate::grade_looks::GradeLook>,
 }
 
 impl Default for Prefs {
@@ -89,7 +86,6 @@ impl Default for Prefs {
             proxy_halvings: 1,
             proxies_on_import: Default::default(),
             title_looks: Vec::new(),
-            grade_looks: Vec::new(),
         }
     }
 }
@@ -119,12 +115,7 @@ impl Prefs {
 
     /// Reads the preferences (defaults when missing or unreadable).
     pub fn load(dir: &Path) -> Prefs {
-        Self::kept(dir).unwrap_or_default()
-    }
-
-    /// The preferences on the disk, when there are any that can be read.
-    pub(crate) fn kept(dir: &Path) -> Option<Prefs> {
-        std::fs::read_to_string(Self::path(dir)).ok().and_then(|t| serde_json::from_str(&t).ok())
+        std::fs::read_to_string(Self::path(dir)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
     }
 
     /// Writes the preferences (atomically).

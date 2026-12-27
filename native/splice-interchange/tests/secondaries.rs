@@ -55,7 +55,8 @@ fn every_report_names_the_tone_and_the_curves() {
             "toneKeyframes": {"highlights": [{"time": 0, "value": 5}]}});
         let with = report(color, format);
         let new: Vec<&String> = with.iter().filter(|l| !plain.contains(l)).collect();
-        let note = "its highlights, shadows and saturation vs saturation curve (with keyframes) are not carried.";
+        let note = "its highlights, shadows and saturation vs saturation curve (with keyframes; a .cube holds them at one moment) are not \
+                    carried.";
         assert!(new.len() == 1 && new[0].ends_with(note), "{format}: {new:?}");
         let flat = json!({"exposure": 1, "shadows": 0, "grade": {"hueHue": [[0, 0]]}});
         assert_eq!(report(flat, format), plain);
@@ -100,6 +101,12 @@ fn a_hidden_part_that_comes_to_light_is_the_first_line_of_the_report() {
         let first = made.report.lines().next().unwrap();
         assert!(first.starts_with("WARNING") && first.contains("Adjustment (V2"), "{}", made.report);
     }
+    // Its own tone is named as a clip's is.
+    let mut toned = project(Value::Null);
+    toned["clips"][1]["color"] =
+        json!({"toneKeyframes": {"highlights": [{"time": 0, "value": 0}, {"time": 1, "value": -90}]}});
+    let made = api::export_timeline(&toned, &options, &common::env(&roots)).unwrap();
+    assert!(made.report.contains("its highlights (with keyframes; a .cube holds"), "{}", made.report);
     // Nothing is hidden: by a clip that is off, a correction that is off, or one that only colours.
     let title = "Splice timeline turnover report";
     assert!(first(json!({"color": {"secondaries": hidden("mosaic")}, "enabled": false})).starts_with(title));

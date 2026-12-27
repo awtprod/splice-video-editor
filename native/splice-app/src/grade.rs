@@ -182,7 +182,8 @@ pub fn parse_cube(text: &str, title: &str) -> Result<Lut, String> {
             }
         }
     }
-    if (0..3).any(|i| domain_min[i] >= domain_max[i]) {
+    // (As the picture is drawn, with single precision.)
+    if (0..3).any(|i| domain_min[i] as f32 >= domain_max[i] as f32) {
         return Err("The LUT domain has no usable range.".into());
     }
     if size == 0 || data.len() / 3 != expected {
@@ -795,6 +796,9 @@ mod tests {
         assert_eq!(bad("LUT_1D_SIZE 2\n0 0 9\n1 1 1\n"), "Invalid LUT color sample.");
         assert_eq!(bad("LUT_1D_SIZE 2\nLUT_3D_SIZE 2\n"), "Use one LUT_3D_SIZE or LUT_1D_SIZE line.");
         assert_eq!(bad("DOMAIN_MIN 1 1 1\nLUT_1D_SIZE 2\n0 0 0\n1 1 1\n"), "The LUT domain has no usable range.");
+        // (No range left with the precision the picture is drawn with.)
+        let close = "LUT_1D_SIZE 2\nDOMAIN_MIN 1 0 0\nDOMAIN_MAX 1.00000001 1 1\n0 0 0\n1 1 1\n";
+        assert_eq!(bad(close), "The LUT domain has no usable range.");
         assert_eq!(bad("LUT_1D_SIZE 2\n0 0 0\n1 1 1\n1 1 1\n"), "The LUT has too many samples.");
         assert!(number("inf").is_none() && number("0x10").is_none() && number("").is_none() && number(".").is_none());
         assert_eq!(number("-1.5e-2"), Some(-0.015));
