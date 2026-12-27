@@ -78,7 +78,8 @@ fn listing(folder: &Path) -> (Vec<KeptCopy>, Vec<(PathBuf, SystemTime)>) {
         }
         let modified = m.modified().unwrap_or(SystemTime::UNIX_EPOCH);
         let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        match name.strip_suffix(".db") {
+        // `<sha256>.db` (a library project) or `<sha256>.drp` (a Resolve archive).
+        match name.strip_suffix(".db").or_else(|| name.strip_suffix(".drp")) {
             Some(stem) if is_sha(stem) => kept.push((stem.to_string(), p, m.len(), modified)),
             // `resolve-<pid>-<n>.db`: a snapshot that was never renamed into place.
             Some(stem) if stem.starts_with("resolve-") => stray.push((p, modified)),
