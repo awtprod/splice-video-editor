@@ -344,6 +344,76 @@ fn vibrance_under_white_cuts_no_colour() {
     }
 }
 
+/// Whatever the controls say, a ramp of any colour stands still only where it does without the tone
+/// (cut by brightness, contrast or the file's end), at white, or in the crushed blacks.
+#[test]
+fn no_tone_makes_a_flat_patch_under_white() {
+    const STEPS: usize = 125;
+    let ramp = |color: &Value, of: [f32; 3]| {
+        let clip = single(Path::new("none.mkv"), json!({"color": color})).clips[0].clone();
+        let plan = splice_engine::colour::plan(&clip, &[], 0.0);
+        let chain = plan.map(|p| ChainCache::default().chain(&clip, &p, SourceLight::Sdr).unwrap());
+        let at = |i: usize| of.map(|c| c * i as f32 / STEPS as f32);
+        (0..=STEPS).map(|i| chain.as_ref().map_or(at(i), |c| c.evaluate(at(i), 0.0))).collect::<Vec<_>>()
+    };
+    let check = |base: &Value, tone: &Value, of: [f32; 3]| {
+        let (plain, toned) = (ramp(base, of), ramp(&with(base.clone(), tone.clone()), of));
+        for c in 0..3 {
+            let still = |i: usize| toned[i][c] == toned[i + 1][c] && toned[i + 1][c] == toned[i + 2][c];
+            // (With room for a cut that the two reach at the same place, but for rounding.)
+            let cut = |i: usize| plain[i + 2][c] - plain[i][c] < 1e-4;
+            let dark = (0..=STEPS).take_while(|i| toned[*i][c] == toned[0][c]).count();
+            for (i, v) in toned.iter().enumerate().take(STEPS - 1).skip(dark) {
+                assert!(
+                    !still(i) || cut(i) || v[c] > 0.998,
+                    "{base} {tone} {of:?}: channel {c} stays at {} from {}",
+                    v[c],
+                    i as f32 / STEPS as f32
+                );
+            }
+        }
+    };
+    // Darkened by brightness or contrast after the tone; a weak channel drawn up to the luma.
+    for (base, tone, of) in [
+        (json!({"brightness": 50}), json!({"highlights": 100, "whites": 100}), [1.0; 3]),
+        (json!({"contrast": 40}), json!({"highlights": 100, "whites": 100}), [1.0; 3]),
+        (json!({"brightness": 50}), json!({"vibrance": 100}), [1.0, 0.5, 0.5]),
+        (json!({"exposure": -2, "temperature": 100, "tint": 100}), json!({"vibrance": -100}), [1.0; 3]),
+        (json!({"temperature": 100}), json!({"vibrance": -100}), [0.6, 1.0, 0.95]),
+    ] {
+        check(&base, &tone, of);
+    }
+    // And a few hundred settings drawn by lot, the same ones each time.
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut lot = |low: f64, high: f64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (low + (high - low) * (seed >> 11) as f64 / (1u64 << 53) as f64).round()
+    };
+    for _ in 0..600 {
+        let (mut base, mut tone) = (json!({}), json!({}));
+        for (name, low, high) in [
+            ("exposure", -4.0, 2.0),
+            ("temperature", -100.0, 100.0),
+            ("tint", -100.0, 100.0),
+            ("brightness", 20.0, 200.0),
+            ("contrast", 20.0, 200.0),
+        ] {
+            if lot(0.0, 1.0) == 1.0 {
+                base[name] = json!(lot(low, high));
+            }
+        }
+        for name in TONES.into_iter().chain(["vibrance"]) {
+            if lot(0.0, 1.0) == 1.0 {
+                tone[name] = json!(lot(-100.0, 100.0));
+            }
+        }
+        let of = [0; 3].map(|_| lot(2.0, 10.0) as f32 / 10.0);
+        check(&base, &tone, if lot(0.0, 2.0) == 0.0 { [1.0; 3] } else { of });
+    }
+}
+
 /// A curve all but level beside a steep one: a slope over it is more than a number holds.
 #[test]
 fn a_curve_as_good_as_level_is_drawn() {

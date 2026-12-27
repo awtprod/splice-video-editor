@@ -11,6 +11,8 @@
 //!   on the signal *times* those gains and divides them out again ([`Tone::gains`]). Where a gain is
 //!   under 1 that can be over 1, so the tables after it then reach further ([`Tone::fit`]). What they
 //!   cut without a tone is cut here, before vibrance ([`Tone::most`]): none of it comes back.
+//!   Over white after the gains is white, as with exposure: the wheels and curves come later and
+//!   find nothing over it.
 //!
 //! **What it does.** Four curves one after the other, the same for each channel, as the grade's own
 //! curves are. Every one of them rises everywhere at every setting, so no channel of a brighter
