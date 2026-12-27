@@ -533,19 +533,26 @@ fn clip(value: Value, ctx: &mut Ctx, index: usize, prefix: &str) -> Result<Clip>
         let length_s = f.f64("duration").ok_or_else(bad)?;
         let start = ctx.timeline_exact(start_s, &f.at("start"));
         let end = ctx.timeline_exact(start_s + length_s, &f.at("duration"));
-        (start, end - start)
+        // A sound too short for the time grid to tell its ends apart still has a length.
+        (start, if length_s > 0.0 { (end - start).max(Time::TICK) } else { end - start })
     } else {
         let (start_s, length_s) =
             (f.map.get("start").and_then(Value::as_f64), f.map.get("duration").and_then(Value::as_f64));
         let path = f.at("start");
         let start = f.timeline_time("start", ctx).ok_or_else(bad)?;
-        let duration = f.timeline_time("duration", ctx).ok_or_else(bad)?;
+        let mut duration = f.timeline_time("duration", ctx).ok_or_else(bad)?;
+        // A length under half a frame rounds to none; a clip is at least one frame long.
+        if duration <= Time::ZERO && length_s.is_some_and(|l| l > 0.0) {
+            duration = ctx.rate.frame();
+        }
         // The reference checks the 24-hour limit on its unsnapped floats: a clip within it must
         // stay within it, so a start that rounding would carry past it is snapped down instead.
         let day = Time::from_secs(86_400);
         match (start_s, length_s) {
             (Some(s), Some(l)) if start + duration > day && s + l <= crate::validate::MAX_TIMELINE_SECONDS => {
-                let down = ctx.rate.frames(ctx.rate.frame_floor(day - duration));
+                // (A length that alone rounds past the day is cut to the day's last whole frame.)
+                duration = duration.min(ctx.rate.frames(ctx.rate.frame_floor(day)));
+                let down = ctx.rate.frames(ctx.rate.frame_floor(day - duration).max(0));
                 ctx.report.notes.push(format!(
                     "{path}: snapped down to frame {} (to {down} s) to stay within 24 hours, where rounding put it past.",
                     ctx.rate.frame_round(down)
@@ -943,7 +950,8 @@ pub fn normalize_timecode_settings(value: &mut Value, depth: usize) {
         object.insert("startTimecode".into(), Value::from(round_half_up(n).max(0.0) as i64));
     }
     if fps.is_finite() && fps > 0.0 {
-        let day = 24 * 3600 * fps.ceil() as i64;
+        // (A rate too large for a day's frames to count is left for the rate checks to refuse.)
+        let day = (24 * 3600_i64).saturating_mul(fps.ceil() as i64);
         if let Some(n) = object.get("startTimecode").and_then(Value::as_i64).filter(|n| *n >= day) {
             object.insert("startTimecode".into(), Value::from(n % day));
         }
