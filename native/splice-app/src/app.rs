@@ -46,11 +46,13 @@ pub enum Tab {
     SoundFx,
     /// The render queue.
     Queue,
+    /// The chat that edits.
+    Assistant,
 }
 
 impl Tab {
     /// Every panel.
-    pub const ALL: [Tab; 14] = [
+    pub const ALL: [Tab; 15] = [
         Tab::Bins,
         Tab::Source,
         Tab::Program,
@@ -65,6 +67,7 @@ impl Tab {
         Tab::Effects,
         Tab::SoundFx,
         Tab::Queue,
+        Tab::Assistant,
     ];
     /// The panel's title.
     pub fn title(self) -> &'static str {
@@ -83,6 +86,7 @@ impl Tab {
             Tab::Effects => "Effect controls",
             Tab::SoundFx => "Sound effects",
             Tab::Queue => "Render queue",
+            Tab::Assistant => "Assistant",
         }
     }
 }
@@ -99,7 +103,16 @@ pub fn default_layout() -> DockState<Tab> {
     s.split_right(
         right,
         0.68,
-        vec![Tab::Inspector, Tab::Effects, Tab::Colour, Tab::Markers, Tab::Captions, Tab::Mixer, Tab::SoundFx],
+        vec![
+            Tab::Inspector,
+            Tab::Assistant,
+            Tab::Effects,
+            Tab::Colour,
+            Tab::Markers,
+            Tab::Captions,
+            Tab::Mixer,
+            Tab::SoundFx,
+        ],
     );
     s.split_left(bottom, 0.26, vec![Tab::Bins, Tab::Queue]);
     d
@@ -113,6 +126,17 @@ fn with_sound_fx(mut d: DockState<Tab>) -> DockState<Tab> {
     {
         // (Behind the tab the user left in front.)
         leaf.tabs.push(Tab::SoundFx);
+    }
+    d
+}
+
+/// A layout saved before the assistant existed gets it beside the inspector.
+fn with_assistant(mut d: DockState<Tab>) -> DockState<Tab> {
+    if d.find_tab(&Tab::Assistant).is_none()
+        && let Some(at) = d.find_tab(&Tab::Inspector)
+        && let Ok(leaf) = d.leaf_mut(at.node_path())
+    {
+        leaf.tabs.push(Tab::Assistant);
     }
     d
 }
@@ -388,6 +412,8 @@ pub struct SpliceApp {
     pub automation: crate::automation::State,
     /// The sound effects panel and the loudness meter.
     pub sound_fx: crate::sound_fx::State,
+    /// The chat that edits.
+    pub agent: crate::agent::Agent,
     pub proxies: crate::proxies::Queue,
     pub drops: crate::drops::Drops,
     /// Where each media item's file is, found off the interface thread (the bins read it).
@@ -476,6 +502,7 @@ impl SpliceApp {
             .and_then(|t| ron::from_str::<DockState<Tab>>(&t).ok())
             .map(with_sound_fx)
             .map(crate::queue::with_panel)
+            .map(with_assistant)
             .filter(|d| Tab::ALL.iter().all(|t| d.find_tab(t).is_some()))
             .unwrap_or_else(default_layout);
         let renderer: Box<dyn ProgramRenderer> = if gpu.is_some() {
@@ -566,6 +593,7 @@ impl SpliceApp {
             joins: Default::default(),
             automation: Default::default(),
             sound_fx: Default::default(),
+            agent: Default::default(),
             proxies,
             drops: Default::default(),
             raw_again: Default::default(),
@@ -1377,7 +1405,10 @@ impl SpliceApp {
             let n = new_items.len();
             let ids: Vec<MediaId> = new_items.iter().map(|m| m.id.clone()).collect();
             let no_picture = crate::probe::without_picture(ids.iter().filter_map(|i| self.probed.get(i)));
-            match self.edit(|p, c, _| splice_model::edit::project_ops::add_media(p, new_items, c)) {
+            self.doc.editor.join(self.agent.importing());
+            let added = self.edit(|p, c, _| splice_model::edit::project_ops::add_media(p, new_items, c));
+            self.doc.editor.join(false);
+            match added {
                 Ok(_) => {
                     let said = format!("Imported {n} item{}", if n == 1 { "" } else { "s" });
                     match no_picture {
@@ -1415,6 +1446,7 @@ impl SpliceApp {
         self.take_writes();
         self.take_export();
         self.take_interchange();
+        self.take_assistant(Some(&ctx), ctx.input(|i| i.pointer.any_down()));
         phases.mark("background results");
         self.strips.hold(self.transport.rate != 0.0 || self.source.rate != 0.0 || self.export.is_some());
         self.strips.take(&ctx);
@@ -2026,6 +2058,7 @@ impl TabViewer for Tabs<'_> {
             Tab::Inspector | Tab::Markers | Tab::Captions | Tab::SoundFx | Tab::Queue => [false, true],
             // The effect controls scroll themselves.
             Tab::Effects => [false, false],
+            Tab::Assistant => [false, false],
             Tab::Mixer => [true, false],
             _ => [false, false],
         }
@@ -2049,6 +2082,7 @@ impl TabViewer for Tabs<'_> {
             Tab::Effects => self.app.effects_ui(ui),
             Tab::SoundFx => self.app.sound_fx_ui(ui),
             Tab::Queue => self.app.queue_ui(ui),
+            Tab::Assistant => self.app.assistant_ui(ui),
         }
     }
 }

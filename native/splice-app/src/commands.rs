@@ -1247,6 +1247,7 @@ impl SpliceApp {
             Action::DefaultTransition => self.default_transition(false)?,
             Action::DefaultAudioTransition => self.default_transition(true)?,
             Action::FullScreen => self.toggle_full_screen(),
+            Action::Assistant => self.show_assistant(),
             Action::ToggleSnap => self.prefs.snapping = !self.prefs.snapping,
             Action::ToggleRipple => self.prefs.ripple = !self.prefs.ripple,
             Action::ToolSelect => self.tool = Tool::Select,

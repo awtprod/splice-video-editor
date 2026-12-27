@@ -1,0 +1,417 @@
+//! What a clip's colour, effects and sound effects are made of, as the assistant is told and as
+//! what it sends is checked: every field with its range and what it does. Ranges come from the
+//! tables the rest of the application goes by, where there are such tables.
+
+use serde_json::{Map, Value, json};
+use splice_audio::dsp::fx::{COMPRESSOR, DENOISE, EQ_GAIN, EQ_Q, GATE, Stage};
+use splice_model::edit::titles::{Rule, STYLE};
+
+use super::schema::{choice, flag, list, number, object, or_null, text, whole};
+use crate::grade::prop_named;
+
+/// A field with a keyframeable property's range.
+fn prop(name: &str, about: &str) -> Value {
+    let p = prop_named(name).expect("a property");
+    let about = format!("{about} {} changes nothing.", p.neutral);
+    or_null(number(p.min, p.max, &about))
+}
+
+fn wheel(min: f64, max: f64, about: &str) -> Value {
+    or_null(list(number(min, max, ""), 4, 4, about))
+}
+
+fn curve(max: f64, about: &str) -> Value {
+    or_null(list(list(number(0.0, max, ""), 2, 2, ""), 0, 16, about))
+}
+
+fn mask() -> Vec<(&'static str, Value)> {
+    vec![
+        ("shape", choice(&["rectangle", "ellipse", "polygon"], "Its shape.")),
+        ("x", or_null(number(-100.0, 200.0, "Its centre, percent of the frame's width (50 is the middle)."))),
+        ("y", or_null(number(-100.0, 200.0, "Its centre, percent of the frame's height."))),
+        ("width", or_null(number(0.0, 400.0, "Percent of the frame's width."))),
+        ("height", or_null(number(0.0, 400.0, "Percent of the frame's height."))),
+        ("rotation", or_null(number(-360.0, 360.0, "Degrees."))),
+        ("feather", or_null(number(0.0, 100.0, "How soft its edge is."))),
+        ("expansion", or_null(number(-100.0, 100.0, "Larger or smaller."))),
+        ("opacity", or_null(number(0.0, 100.0, "Percent."))),
+        ("invert", or_null(flag("Everything but the shape."))),
+        ("enabled", or_null(flag("On (it is unless this is false)."))),
+        (
+            "points",
+            or_null(list(
+                list(number(-200.0, 200.0, ""), 2, 2, ""),
+                3,
+                16,
+                "A polygon's corners, [x, y] in percent of the shape's box.",
+            )),
+        ),
+    ]
+}
+
+/// A clip's colour, as far as the assistant changes it.
+pub fn colour() -> Value {
+    let range = |about: &str, max: f64| {
+        let limits = [
+            ("low", number(0.0, max, "")),
+            ("high", number(0.0, max, "")),
+            ("soft", or_null(number(0.0, max, "How far beyond either end it fades out."))),
+        ];
+        let mut r = object(&limits, &["low", "high"]);
+        r["description"] = about.into();
+        or_null(r)
+    };
+    let correction = object(
+        &[
+            ("exposure", or_null(number(-4.0, 4.0, "Stops."))),
+            ("temperature", or_null(number(-100.0, 100.0, "Cooler below 0, warmer above."))),
+            ("tint", or_null(number(-100.0, 100.0, "Greener below 0, more magenta above."))),
+            ("contrast", or_null(number(0.0, 200.0, "Percent, 100 changes nothing."))),
+            ("pivot", or_null(number(0.05, 0.95, "What contrast turns about."))),
+            ("saturation", or_null(number(0.0, 200.0, "Percent, 100 changes nothing."))),
+            ("hue", or_null(number(-180.0, 180.0, "Degrees the hue is turned."))),
+            ("lift", wheel(-1.0, 1.0, "As the main grade's.")),
+            ("gamma", wheel(-1.0, 1.0, "As the main grade's.")),
+            ("gain", wheel(0.0, 4.0, "As the main grade's.")),
+            ("offset", wheel(-1.0, 1.0, "As the main grade's.")),
+            (
+                "mosaic",
+                or_null(number(0.0, 25.0, "Hides the selection under squares this large, percent of the height.")),
+            ),
+            ("blur", or_null(number(0.0, 25.0, "Hides the selection under a blur, percent of the height."))),
+        ],
+        &[],
+    );
+    let secondary = object(
+        &[
+            ("id", whole(1, 8, "Its own number on the clip.")),
+            ("name", or_null(text("What to call it."))),
+            ("enabled", or_null(flag("On (it is unless this is false)."))),
+            ("invert", or_null(flag("Corrects everything but the selection."))),
+            (
+                "qualifier",
+                or_null(object(
+                    &[
+                        (
+                            "hue",
+                            range(
+                                "Degrees: red 0, yellow 60, green 120, cyan 180, blue 240, magenta 300. A low above the high goes round through red. Skin is about 10 to 45.",
+                                360.0,
+                            ),
+                        ),
+                        ("saturation", range("Percent.", 100.0)),
+                        ("luma", range("Percent.", 100.0)),
+                    ],
+                    &[],
+                )),
+            ),
+            ("window", or_null(object(&mask(), &["shape"]))),
+            ("correction", or_null(correction)),
+        ],
+        &["id"],
+    );
+    let grade = object(
+        &[
+            (
+                "lift",
+                wheel(
+                    -1.0,
+                    1.0,
+                    "The shadows: [red, green, blue, all three]; 0 changes nothing. Small steps: 0.02 is visible, 0.1 is strong.",
+                ),
+            ),
+            ("gamma", wheel(-1.0, 1.0, "The midtones, as lift.")),
+            (
+                "gain",
+                wheel(0.0, 4.0, "The highlights: [red, green, blue, all three]; 1 changes nothing. 1.05 is visible."),
+            ),
+            ("offset", wheel(-1.0, 1.0, "The whole picture, as lift.")),
+            ("pivot", or_null(number(0.05, 0.95, "What contrast turns about (0.5 unless set)."))),
+            ("bypass", or_null(flag("Switches the wheels and curves off, keeping them."))),
+            (
+                "curves",
+                or_null(object(
+                    &[
+                        (
+                            "master",
+                            curve(
+                                1.0,
+                                "Points [in, out] from 0 to 1, in order of in; at least two. [[0,0],[1,1]] changes nothing.",
+                            ),
+                        ),
+                        ("red", curve(1.0, "As master.")),
+                        ("green", curve(1.0, "As master.")),
+                        ("blue", curve(1.0, "As master.")),
+                    ],
+                    &[],
+                )),
+            ),
+            (
+                "hueSat",
+                curve(
+                    2.0,
+                    "Saturation by hue: points [hue 0 to 1 (red 0, green 0.333, blue 0.667), saturation 0 to 2 (1 changes nothing)].",
+                ),
+            ),
+        ],
+        &[],
+    );
+    object(
+        &[
+            ("exposure", prop("exposure", "Stops.")),
+            ("temperature", prop("temperature", "White balance: cooler below 0, warmer above.")),
+            ("tint", prop("tint", "White balance: greener below 0, more magenta above.")),
+            ("contrast", prop("contrast", "Percent.")),
+            ("saturation", prop("saturation", "Percent; 0 is black and white.")),
+            ("brightness", prop("brightness", "Percent. Prefer exposure.")),
+            ("grade", or_null(grade)),
+            ("lutIntensity", or_null(number(0.0, 100.0, "How much of the loaded look (LUT) is mixed in, percent."))),
+            (
+                "secondaries",
+                or_null(list(
+                    secondary,
+                    0,
+                    8,
+                    "Corrections of a part of the picture, chosen by colour (qualifier), by place (window) or both. The list given replaces the clip's.",
+                )),
+            ),
+        ],
+        &[],
+    )
+}
+
+/// A clip's picture effects.
+pub fn effects() -> Value {
+    let percent = |about: &str| or_null(number(0.0, 100.0, about));
+    let on = || or_null(flag("On (it is unless this is false)."));
+    let finish = |field: &str, about: &str| prop(&format!("{}{field}", splice_model::finish::PREFIX), about);
+    object(
+        &[
+            (
+                "effects",
+                or_null(object(
+                    &[
+                        (
+                            "crop",
+                            or_null(object(
+                                &[
+                                    ("left", percent("Percent cut off.")),
+                                    ("right", percent("Percent cut off.")),
+                                    ("top", percent("Percent cut off.")),
+                                    ("bottom", percent("Percent cut off.")),
+                                    ("feather", percent("How soft the edges are.")),
+                                    ("enabled", on()),
+                                ],
+                                &[],
+                            )),
+                        ),
+                        (
+                            "masks",
+                            or_null(list(
+                                object(&mask(), &["shape"]),
+                                0,
+                                8,
+                                "The clip shows only inside these shapes. The list given replaces the clip's.",
+                            )),
+                        ),
+                        (
+                            "key",
+                            or_null(object(
+                                &[
+                                    ("color", text("The colour made transparent, like #00b140.")),
+                                    ("similarity", percent("How near a colour must be to it.")),
+                                    ("smoothness", percent("How softly the key ends.")),
+                                    ("spill", percent("How much of its light on the subject is taken out.")),
+                                    ("choke", percent("Draws the edge in.")),
+                                    ("feather", percent("Softens the edge.")),
+                                    ("invert", or_null(flag("Keeps the colour and removes the rest."))),
+                                    ("enabled", on()),
+                                ],
+                                &[],
+                            )),
+                        ),
+                        (
+                            "blend",
+                            or_null(choice(
+                                &splice_model::validate::features::BLEND_MODES,
+                                "How it mixes with the tracks below.",
+                            )),
+                        ),
+                        ("bypass", or_null(flag("Switches these effects off, keeping them."))),
+                    ],
+                    &[],
+                )),
+            ),
+            (
+                "finish",
+                or_null(object(
+                    &[
+                        (
+                            "blur",
+                            or_null(object(
+                                &[
+                                    (
+                                        "amount",
+                                        finish(
+                                            "blur.amount",
+                                            "Percent of the picture's height; 1 is soft, 5 is strong.",
+                                        ),
+                                    ),
+                                    ("direction", or_null(choice(&splice_model::finish::DIRECTIONS, "Which way."))),
+                                ],
+                                &[],
+                            )),
+                        ),
+                        (
+                            "sharpen",
+                            or_null(object(
+                                &[
+                                    ("amount", finish("sharpen.amount", "Percent; 50 to 100 is usual.")),
+                                    ("radius", finish("sharpen.radius", "Percent of the height.")),
+                                    (
+                                        "threshold",
+                                        finish("sharpen.threshold", "Differences up to this are left alone."),
+                                    ),
+                                ],
+                                &[],
+                            )),
+                        ),
+                        (
+                            "grain",
+                            or_null(object(
+                                &[
+                                    ("amount", finish("grain.amount", "Film grain; 10 to 30 is usual.")),
+                                    ("size", finish("grain.size", "Percent of the height.")),
+                                    ("color", or_null(flag("Grain in every colour by itself."))),
+                                ],
+                                &[],
+                            )),
+                        ),
+                    ],
+                    &[],
+                )),
+            ),
+        ],
+        &[],
+    )
+}
+
+fn stage(s: &Stage, about: &str) -> Value {
+    let mut fields = vec![("enabled", or_null(flag("On (it is unless this is false).")))];
+    for p in s.params {
+        let about =
+            format!("The {}, {}; {} unless given.", p.name, if p.unit == ":1" { "to 1" } else { p.unit }, p.default);
+        fields.push((p.key, or_null(number(p.min, p.max, &about))));
+    }
+    let mut o = object(&fields, &[]);
+    o["description"] = about.into();
+    or_null(o)
+}
+
+/// The sound effects of a clip, a track or the master.
+pub fn sound() -> Value {
+    let band = object(
+        &[
+            ("type", choice(&["highpass", "lowpass", "lowshelf", "highshelf", "peak"], "What it does.")),
+            ("freq", number(20.0, 20_000.0, "Hz.")),
+            ("q", or_null(number(EQ_Q.0, EQ_Q.1, "How narrow; 0.7071 unless given."))),
+            ("gain", or_null(number(EQ_GAIN.0, EQ_GAIN.1, "dB, for shelves and peaks."))),
+            ("enabled", or_null(flag("On (it is unless this is false)."))),
+        ],
+        &["type", "freq"],
+    );
+    let eq = object(
+        &[
+            ("bands", list(band, 0, 8, "The list given replaces the bands there are.")),
+            ("enabled", or_null(flag("On (it is unless this is false)."))),
+        ],
+        &["bands"],
+    );
+    object(
+        &[
+            (
+                "boost",
+                or_null(number(
+                    0.0,
+                    36.0,
+                    "dB added before everything else, for a recording that is too quiet. Not on the master.",
+                )),
+            ),
+            ("denoise", stage(&DENOISE, "Takes steady noise (hiss, hum, air conditioning) down. Not on the master.")),
+            ("gate", stage(&GATE, "Quietens what is under its threshold. Not on the master.")),
+            ("eq", or_null(eq)),
+            ("comp", stage(&COMPRESSOR, "Evens out loud and quiet.")),
+        ],
+        &[],
+    )
+}
+
+/// How a title or the captions look: [`STYLE`]. A roll's and the lines' own are left to the user.
+pub fn title_style() -> Value {
+    let mut fields: Vec<(&str, Value)> = Vec::new();
+    for (key, rule, what) in &STYLE {
+        let about = match *key {
+            "fontFamily" => "A typeface installed on this computer.".into(),
+            "fontSize" => "Percent of the frame's height; 8 is large, 5 is usual.".into(),
+            "x" => "Where the lines are anchored, percent of the frame's width; 50 is the middle.".into(),
+            "y" => "The middle of the lines, percent of the frame's height; 78 is a lower third, 50 the middle.".into(),
+            "motion" => "\"roll\" for credits, or a crawl; null for none.".into(),
+            _ => format!("Sets {what}."),
+        };
+        let v = match rule {
+            Rule::Family => text(&about),
+            Rule::Number(min, max, _) => number(*min, *max, &about),
+            Rule::Colour(_) => text(&format!("{about} Like #ffcc00.")),
+            Rule::Choice(of) => choice(of, &about),
+            Rule::Flag(_) => flag(&about),
+            Rule::Lines => continue,
+        };
+        fields.push((key, v));
+    }
+    object(&fields, &[])
+}
+
+/// A title style's fields as a change takes them.
+pub fn style_values(v: &Value) -> Vec<(&'static str, Value)> {
+    let Some(o) = v.as_object() else { return Vec::new() };
+    STYLE.iter().filter_map(|(k, ..)| Some((*k, o.get(*k)?.clone()))).collect()
+}
+
+/// `v` without what is only for the program, or too much to read: a look's samples, and what a
+/// track or a noise measurement keeps.
+pub fn readable(v: &mut Value) {
+    match v {
+        Value::Object(o) => {
+            for (k, v) in o.iter_mut() {
+                match k.as_str() {
+                    "lut" | "inputLut" => {
+                        let name = v.get("title").and_then(Value::as_str).unwrap_or("LUT").to_string();
+                        *v = json!({ "name": name });
+                    }
+                    "track" if v.is_object() => *v = json!("follows a tracked thing"),
+                    _ => readable(v),
+                }
+            }
+        }
+        Value::Array(list) => {
+            let n = list.len();
+            list.truncate(200);
+            list.iter_mut().for_each(readable);
+            if n > 200 {
+                list.push(json!(format!("… and {} more", n - 200)));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The part of `v` that `schema` describes (what a change may send back).
+pub fn described(schema: &Value, v: &Value) -> Value {
+    match (schema["properties"].as_object(), v.as_object()) {
+        (Some(fields), Some(o)) => {
+            let kept = o.iter().filter_map(|(k, v)| Some((k.clone(), described(fields.get(k)?, v))));
+            Value::Object(kept.collect::<Map<_, _>>())
+        }
+        _ => v.clone(),
+    }
+}

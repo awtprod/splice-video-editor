@@ -9,6 +9,7 @@
 //! tests and the edit fuzzer drive directly.
 
 pub mod about;
+pub mod agent;
 pub mod app;
 pub mod automation;
 pub mod background;

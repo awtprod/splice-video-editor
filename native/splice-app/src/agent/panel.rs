@@ -1,0 +1,675 @@
+//! The assistant's panel: the chat, what it asks leave for, the field to write in, and the
+//! settings of the model it talks to.
+
+use std::sync::mpsc::{Receiver, TryRecvError};
+
+use egui::{Align, Button, Key, KeyboardShortcut, Layout, Modifiers, RichText, TextEdit, Ui};
+
+use super::http::{Failure, list_models};
+use super::keys::{Key as ApiKey, Known};
+use super::service::Service;
+use super::{Entry, Step, dollars, wire};
+use crate::app::{SpliceApp, Tab};
+use crate::theme;
+
+/// What to begin with, when nothing has been said.
+const IDEAS: [&str; 4] = [
+    "Tell me what is on my timeline.",
+    "Cut the long pauses out of the selected clip.",
+    "Match the colour of all clips to the first one.",
+    "Bring the whole mix to -14 LUFS with clear speech.",
+];
+
+/// The models a service has, for the address and key they were asked with.
+#[derive(Default)]
+enum Models {
+    #[default]
+    None,
+    Coming(Receiver<Result<Vec<String>, Failure>>),
+    Here(Vec<String>),
+    Failed(String),
+}
+
+/// What the panel keeps between frames.
+#[derive(Default)]
+pub struct View {
+    /// What is being written.
+    pub draft: String,
+    attach: bool,
+    settings: bool,
+    /// The key being typed, and the address and model being changed.
+    key: String,
+    address: Option<String>,
+    model: Option<String>,
+    models: Models,
+    /// What `models` was asked of.
+    asked_of: String,
+    /// The field takes the keyboard next frame.
+    focus: bool,
+    /// How long the chat was when the changes asked about were last brought into view.
+    shown: usize,
+    /// Why the last message was not sent.
+    trouble: Option<String>,
+}
+
+impl View {
+    pub(super) fn take_models(&mut self) {
+        if let Models::Coming(rx) = &self.models {
+            self.models = match rx.try_recv() {
+                Ok(Ok(m)) => Models::Here(m),
+                Ok(Err(f)) => Models::Failed(f.text),
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => Models::Failed("The models could not be listed.".into()),
+            };
+        }
+    }
+}
+
+impl SpliceApp {
+    /// Brings the assistant to the front, ready to be written to.
+    pub fn show_assistant(&mut self) {
+        self.show_tab(Tab::Assistant);
+        self.agent.view.focus = true;
+    }
+
+    /// The assistant's panel.
+    pub fn assistant_ui(&mut self, ui: &mut Ui) {
+        let missing = self.assistant_missing();
+        let waits = matches!(missing.as_deref(), Some("Looking for the key…"));
+        // (Open until "Done": where a key went is said there.)
+        self.agent.view.settings |= missing.is_some() && !waits;
+        let settings = self.agent.view.settings;
+        egui::Panel::top("assistant-head").show_separator_line(false).show(ui, |ui| {
+            self.assistant_head(ui, settings, missing.is_none());
+        });
+        if settings {
+            egui::ScrollArea::vertical().id_salt("assistant-settings").auto_shrink([false, true]).show(ui, |ui| {
+                self.assistant_settings(ui, missing.as_deref().filter(|_| !waits));
+            });
+            return;
+        }
+        egui::Panel::bottom("assistant-field").show(ui, |ui| self.assistant_field(ui));
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("assistant-log")
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    ui.add_space(4.0);
+                    // (Clear of the bar that comes up at the side.)
+                    ui.set_max_width(ui.available_width() - 8.0);
+                    self.assistant_log(ui);
+                    ui.add_space(6.0);
+                });
+        });
+    }
+
+    fn assistant_head(&mut self, ui: &mut Ui, settings: bool, ready: bool) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if settings {
+                    let done = Button::new(RichText::new("Done").strong()).fill(theme::ACCENT_DARK);
+                    if ui.add_enabled(ready, done).clicked() {
+                        self.agent.view.settings = false;
+                        self.agent.view.focus = true;
+                    }
+                } else if ui.add_enabled(!self.agent.log().is_empty(), Button::new("New chat")).clicked() {
+                    // (What is under way is ended as Stop does: its undo step is closed.)
+                    self.stop_assistant();
+                    self.agent.new_chat();
+                    self.agent.view.focus = true;
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    if settings {
+                        ui.strong("Assistant");
+                        return;
+                    }
+                    let s = &self.prefs.assistant;
+                    let model = Button::new(s.model()).truncate();
+                    let r = ui.add_enabled(!self.agent.busy(), model);
+                    if r.on_hover_text(format!("{}: the model and its settings", s.service.name())).clicked() {
+                        self.agent.view.settings = true;
+                    }
+                });
+            });
+        });
+        ui.add_space(2.0);
+    }
+
+    // The chat.
+
+    fn assistant_log(&mut self, ui: &mut Ui) {
+        if self.agent.log().is_empty() {
+            self.assistant_welcome(ui);
+        }
+        let mut undo = false;
+        let mut settings = false;
+        let last_change = self.agent.log().iter().rposition(|e| *e == Entry::Changed);
+        let undoes = self.assistant_undoes();
+        let log = self.agent.log();
+        // How many of the same step in a row are behind this one.
+        let mut same = 0;
+        for (i, e) in log.iter().enumerate() {
+            if let Entry::Did { step, .. } = e {
+                // (What waits for a word is in the question below.)
+                if *step == Step::Waiting {
+                    continue;
+                }
+                if *step == Step::Done && log.get(i + 1) == Some(e) {
+                    same += 1;
+                    continue;
+                }
+            }
+            let times = std::mem::take(&mut same) + 1;
+            ui.push_id(i, |ui| match e {
+                Entry::You { text, picture } => {
+                    ui.add_space(8.0);
+                    egui::Frame::new().fill(theme::PANEL2).corner_radius(6).inner_margin(8).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(egui::Label::new(RichText::new(text).color(theme::TEXT)).wrap());
+                        if *picture {
+                            ui.label(RichText::new("With the frame at the playhead").small().color(theme::MUTED));
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+                Entry::Said(text) => {
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(RichText::new(plain(text)).color(theme::TEXT)).wrap());
+                    ui.add_space(2.0);
+                }
+                Entry::Did { says, step } if times > 1 => step_line(ui, &format!("{says} ({times} times)"), step),
+                Entry::Did { says, step } => step_line(ui, says, step),
+                Entry::Note { text, error, settings: go } => {
+                    ui.add_space(4.0);
+                    let color = if *error { theme::WARN } else { theme::MUTED };
+                    ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
+                    settings |= *go && ui.button("Settings").clicked();
+                }
+                Entry::Changed if Some(i) == last_change => {
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let keys = self.keymap.keys_of(crate::keymap::Action::Undo);
+                        let r = ui.add_enabled(undoes, Button::new("Undo these changes").shortcut_text(keys));
+                        undo |= r.on_disabled_hover_text("The project has changed since.").clicked();
+                    });
+                }
+                Entry::Changed => {}
+            });
+        }
+        if let Some(doing) = self.agent.doing() {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.add(egui::Label::new(RichText::new(doing).color(theme::MUTED)).wrap());
+            });
+        }
+        self.assistant_asks(ui);
+        if undo {
+            self.pending.push(crate::commands::Command::Action(crate::keymap::Action::Undo));
+        }
+        self.agent.view.settings |= settings;
+    }
+
+    fn assistant_welcome(&mut self, ui: &mut Ui) {
+        ui.add_space(8.0);
+        ui.label(RichText::new("What should be done?").strong());
+        ui.add(
+            egui::Label::new(muted(
+                "It edits the open project with you: cuts, colour, effects, sound, titles, export.",
+            ))
+            .wrap(),
+        );
+        ui.add_space(6.0);
+        for idea in IDEAS {
+            if ui.add(Button::new(idea).wrap().min_size(egui::vec2(ui.available_width(), 0.0))).clicked() {
+                self.agent.view.draft = idea.into();
+                self.agent.view.focus = true;
+            }
+        }
+        ui.add_space(6.0);
+    }
+
+    /// The changes that wait for the user's word.
+    fn assistant_asks(&mut self, ui: &mut Ui) {
+        let asked: Vec<(String, bool)> = self.agent.asked().into_iter().map(|(s, f)| (s.to_string(), f)).collect();
+        if asked.is_empty() {
+            return;
+        }
+        let files = asked.iter().any(|a| a.1);
+        let mut word = None;
+        ui.add_space(6.0);
+        let frame = egui::Frame::new().stroke(egui::Stroke::new(1.0, theme::ACCENT)).corner_radius(6).inner_margin(8);
+        let shown = frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.strong(match (files, asked.len()) {
+                (true, _) => "Is this all right with your files?",
+                (_, 1) => "Make this change?",
+                _ => "Make these changes?",
+            });
+            for (says, _) in &asked {
+                ui.add(egui::Label::new(format!("• {says}")).wrap());
+            }
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(
+                        Button::new(RichText::new(if files { "Allow" } else { "Apply" }).strong())
+                            .fill(theme::ACCENT_DARK),
+                    )
+                    .clicked()
+                {
+                    word = Some((true, false));
+                }
+                let all = "Apply all";
+                if !files && ui.button(all).on_hover_text("And do not ask again until this request is done.").clicked()
+                {
+                    word = Some((true, true));
+                }
+                if ui.button("Skip").clicked() {
+                    word = Some((false, false));
+                }
+            });
+        });
+        // (Brought into view once, when it appears.)
+        let now = self.agent.log().len();
+        if self.agent.view.shown != now {
+            self.agent.view.shown = now;
+            shown.response.scroll_to_me(Some(Align::BOTTOM));
+        }
+        if let Some((make, all)) = word {
+            self.answer_assistant(make, all);
+        }
+    }
+
+    // The field.
+
+    fn assistant_field(&mut self, ui: &mut Ui) {
+        ui.add_space(6.0);
+        let busy = self.agent.busy();
+        let newline = KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter);
+        let field = TextEdit::multiline(&mut self.agent.view.draft)
+            .id(egui::Id::unique("assistant-draft"))
+            .hint_text("Ask for an edit…")
+            .desired_width(f32::INFINITY)
+            .desired_rows(2)
+            .return_key(newline);
+        let r = egui::ScrollArea::vertical()
+            .id_salt("assistant-draft-scroll")
+            .max_height(140.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| ui.add(field))
+            .inner;
+        if std::mem::take(&mut self.agent.view.focus) {
+            r.request_focus();
+        }
+        let enter = r.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) && i.modifiers.is_none());
+        let mut send = enter && !busy;
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.checkbox(&mut self.agent.view.attach, "Attach frame").on_hover_text(format!(
+                    "Sends the frame at the playhead with your message to {}.",
+                    self.assistant_host()
+                ));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if busy {
+                    if ui.button("Stop").on_hover_text("What is done stays, as one undo step.").clicked() {
+                        self.stop_assistant();
+                    }
+                } else {
+                    let some = !self.agent.view.draft.trim().is_empty();
+                    let b = Button::new(RichText::new("Send").strong()).fill(theme::ACCENT_DARK);
+                    send |= ui.add_enabled(some, b).on_hover_text("Enter. Shift+Enter starts a new line.").clicked();
+                }
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            let mut ask = !self.prefs.assistant.at_once;
+            let r = ui.checkbox(&mut ask, "Ask before changes");
+            if r.on_hover_text("Shows each change before it is made. Files are always asked about.").changed() {
+                self.prefs.assistant.at_once = !ask;
+                self.save_prefs();
+            }
+            let mut see = self.prefs.assistant.may_see();
+            let r = ui.checkbox(&mut see, "May see pictures");
+            let about = format!(
+                "Lets it look at frames of your project whenever it needs to. They are sent to {}.",
+                self.assistant_host()
+            );
+            if r.on_hover_text(about).changed() {
+                self.prefs.assistant.let_see(see);
+                self.save_prefs();
+            }
+        });
+        if let Some(t) = &self.agent.view.trouble {
+            ui.add(egui::Label::new(RichText::new(t).color(theme::WARN)).wrap());
+        }
+        let (usage, cost) = self.agent.usage();
+        if usage.total() > 0 {
+            // (What is read again from the service's cache costs a fraction, and is most of it.)
+            let tokens = format!("{} tokens", thousands(usage.total() - usage.cached));
+            let text = cost.map_or(tokens.clone(), |c| format!("{tokens}, {}", dollars(c)));
+            ui.label(muted(&format!("This chat: {text}"))).on_hover_text(format!(
+                "{} read, {} written, and {} read again from the service's cache.",
+                thousands(usage.input + usage.stored),
+                thousands(usage.output),
+                thousands(usage.cached)
+            ));
+        }
+        ui.add_space(2.0);
+        if send {
+            let (text, attach) = (self.agent.view.draft.trim().to_string(), self.agent.view.attach);
+            self.agent.view.trouble = self.tell_assistant(&text, attach).err();
+            if self.agent.view.trouble.is_none() {
+                self.agent.view.draft.clear();
+                self.agent.view.attach = false;
+            }
+            self.agent.view.focus = true;
+        }
+    }
+
+    fn assistant_host(&self) -> String {
+        self.prefs.assistant.at().map_or("the service".into(), |a| a.host().to_string())
+    }
+
+    // The settings.
+
+    fn assistant_settings(&mut self, ui: &mut Ui, missing: Option<&str>) {
+        let before = self.prefs.assistant.clone();
+        ui.add(egui::Label::new(muted("Chat with a model of your choice, and it does the editing you ask for. You bring the key, or run a model on this computer.")).wrap());
+        if let Some(m) = missing {
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(m).wrap());
+        }
+        ui.add_space(8.0);
+
+        ui.label("Service");
+        egui::ComboBox::from_id_salt("assistant-service")
+            .selected_text(self.prefs.assistant.service.name())
+            .width(ui.available_width())
+            .show_ui(ui, |ui| {
+                for s in Service::ALL {
+                    ui.selectable_value(&mut self.prefs.assistant.service, s, s.name());
+                }
+            });
+        if self.prefs.assistant.service != before.service {
+            let v = &mut self.agent.view;
+            (v.address, v.model, v.models) = (None, None, Models::None);
+            v.key.clear();
+        }
+        ui.add_space(6.0);
+
+        let at = &self.prefs.assistant;
+        let usual = at.service != Service::Other && at.address() == at.service.address();
+        if !usual {
+            self.assistant_address(ui);
+        }
+        self.assistant_key(ui);
+        self.assistant_model(ui);
+        if usual {
+            // (What few change is out of the way of the others.)
+            ui.collapsing("Another address", |ui| self.assistant_address(ui));
+        }
+
+        ui.separator();
+        let host = self.assistant_host();
+        ui.add(egui::Label::new(muted(&format!("What you write goes to {host}, with what the assistant looks up in your project: names, times, settings, captions. Pictures only when you attach a frame or allow it. Sound never."))).wrap());
+        ui.add_space(8.0);
+        if self.prefs.assistant != before {
+            let a = &self.prefs.assistant;
+            let other = a.service != before.service || a.model() != before.model() || a.address() != before.address();
+            if other && !self.agent.log().is_empty() {
+                // (What one model said is not another's to go on from.)
+                self.agent.new_chat();
+            }
+            self.save_prefs();
+        }
+    }
+
+    fn assistant_address(&mut self, ui: &mut Ui) {
+        let service = self.prefs.assistant.service;
+        let mut text = self.agent.view.address.clone().unwrap_or_else(|| self.prefs.assistant.address().to_string());
+        ui.label("Address");
+        let r = ui.add(
+            TextEdit::singleline(&mut text)
+                .id(egui::Id::unique("assistant-address"))
+                .hint_text("https://example.com/v1")
+                .desired_width(f32::INFINITY),
+        );
+        if r.changed() {
+            self.agent.view.address = Some(text);
+        }
+        if r.lost_focus()
+            && let Some(t) = self.agent.view.address.take()
+        {
+            self.prefs.assistant.set_address(&t);
+            self.agent.view.models = Models::None;
+        }
+        let own = service != Service::Other && self.prefs.assistant.address() != service.address();
+        if own && ui.link("Back to the usual address").clicked() {
+            self.prefs.assistant.set_address("");
+            self.agent.view.models = Models::None;
+        }
+        ui.add_space(6.0);
+    }
+
+    fn assistant_key(&mut self, ui: &mut Ui) {
+        let service = self.prefs.assistant.service;
+        let Ok(address) = self.prefs.assistant.at() else { return };
+        if service == Service::Ollama && address.is_here() {
+            return;
+        }
+        let wake = self.agent.wake();
+        let known = self.agent.keys.of(&address.origin, &wake);
+        ui.label(if service.needs_key() { "Key" } else { "Key, if it asks for one" });
+        let mut typed = false;
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let some = !self.agent.view.key.trim().is_empty();
+                typed = some && ui.button("Save").clicked();
+                let hint = if known.key().is_some() { "Another key" } else { "Paste it here" };
+                let r = ui.add(
+                    TextEdit::singleline(&mut self.agent.view.key)
+                        .id(egui::Id::unique("assistant-key"))
+                        .password(true)
+                        .hint_text(hint)
+                        .desired_width(f32::INFINITY),
+                );
+                typed |= some && r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            });
+        });
+        if typed {
+            // (Out of the field in any case: a key is not to stay on a screen's memory.)
+            let text = std::mem::take(&mut self.agent.view.key);
+            match ApiKey::new(&text) {
+                Some(k) => {
+                    self.agent.keys.set(&address.origin, Some(k), &wake);
+                    self.agent.view.models = Models::None;
+                }
+                None => self.agent.keys.trouble = Some("That is no key: it has a space or a line break in it.".into()),
+            }
+        }
+        match &known {
+            Known::Kept(_) => ui.label(muted("Kept in this computer's keychain.")),
+            Known::Session(_) if self.agent.keys.busy() => ui.label(muted("Saving it…")),
+            Known::Session(_) => {
+                let why = self.agent.keys.trouble.as_ref().map_or(String::new(), |w| format!("{w} "));
+                let text = format!("{why}The key is not saved: it is good until Splice is closed.");
+                ui.add(egui::Label::new(RichText::new(text).color(theme::WARN)).wrap())
+            }
+            Known::Given(_, from) => ui.label(muted(&format!("From {from}."))),
+            _ => ui.scope(|_| ()).response,
+        };
+        if let Some(t) = self.agent.keys.trouble.clone().filter(|_| !matches!(known, Known::Session(_))) {
+            ui.add(egui::Label::new(RichText::new(t).color(theme::WARN)).wrap());
+        }
+        ui.horizontal(|ui| {
+            if matches!(known, Known::Kept(_) | Known::Session(_)) && ui.button("Forget the key").clicked() {
+                self.agent.keys.set(&address.origin, None, &wake);
+            }
+            let own = self.prefs.assistant.address() == service.address();
+            if let Some(page) = service.key_page().filter(|_| own && known.key().is_none())
+                && ui.link("Get a key").on_hover_text(page).clicked()
+            {
+                self.open_external(page);
+            }
+        });
+        ui.add_space(6.0);
+    }
+
+    fn assistant_model(&mut self, ui: &mut Ui) {
+        ui.label("Model");
+        self.want_models();
+        let now = self.prefs.assistant.model().to_string();
+        let mut text = self.agent.view.model.clone().unwrap_or_else(|| now.clone());
+        let r = ui.add(
+            TextEdit::singleline(&mut text)
+                .id(egui::Id::unique("assistant-model"))
+                .hint_text("Its name")
+                .desired_width(f32::INFINITY),
+        );
+        if r.changed() {
+            self.agent.view.model = Some(text.clone());
+        }
+        if r.lost_focus()
+            && let Some(t) = self.agent.view.model.take()
+        {
+            self.prefs.assistant.set_model(&t);
+        }
+        match &self.agent.view.models {
+            Models::None => {}
+            Models::Coming(_) => {
+                ui.label(muted("Asking which there are…"));
+            }
+            Models::Failed(e) => {
+                let again = ui.horizontal_wrapped(|ui| {
+                    ui.add(egui::Label::new(muted(&format!("The models could not be listed. {e}"))).wrap());
+                    ui.button("Try again").clicked()
+                });
+                if again.inner {
+                    self.agent.view.models = Models::None;
+                }
+            }
+            Models::Here(all) => {
+                let mut picked = None;
+                egui::ScrollArea::vertical().id_salt("assistant-models").max_height(150.0).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    for m in all {
+                        if ui.selectable_label(*m == now, m).clicked() {
+                            picked = Some(m.clone());
+                        }
+                    }
+                });
+                if let Some(m) = picked {
+                    self.agent.view.model = None;
+                    self.prefs.assistant.set_model(&m);
+                }
+            }
+        }
+        ui.add_space(6.0);
+    }
+
+    /// Asks the service which models it has, once for an address and a key.
+    fn want_models(&mut self) {
+        let s = &self.prefs.assistant;
+        let Ok(address) = s.at() else { return };
+        let (form, needs, wake) = (s.service.form(), s.service.needs_key(), self.agent.wake());
+        let known = self.agent.keys.of(&address.origin, &wake);
+        if matches!(known, Known::Unread | Known::Reading) || (needs && known.key().is_none()) {
+            return;
+        }
+        if self.agent.view.asked_of == address.origin && !matches!(self.agent.view.models, Models::None) {
+            return;
+        }
+        let key = known.key().map(|k| k.text().to_string());
+        self.agent.view.asked_of = address.origin.clone();
+        let headers = wire::headers(form, key.as_deref());
+        self.agent.view.models = Models::Coming(list_models(address, headers, key, form, wake));
+    }
+}
+
+fn step_line(ui: &mut Ui, says: &str, step: &Step) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        step_mark(ui, step);
+        let text = match step {
+            Step::Skipped => RichText::new(format!("{says} (not done)")).color(theme::MUTED),
+            _ => RichText::new(says).color(theme::MUTED),
+        };
+        let r = ui.add(egui::Label::new(text).wrap());
+        if let Step::Failed(why) = step {
+            r.on_hover_text(why);
+        }
+    });
+}
+
+/// A tick, a cross, a dash or a dot. (Drawn: the interface's font has none of the first two.)
+fn step_mark(ui: &mut Ui, step: &Step) {
+    let side = ui.text_style_height(&egui::TextStyle::Body);
+    let (r, _) = ui.allocate_exact_size(egui::vec2(10.0, side), egui::Sense::hover());
+    let (c, p) = (r.center(), ui.painter());
+    let line = |a: (f32, f32), b: (f32, f32), color| {
+        p.line_segment([c + egui::vec2(a.0, a.1), c + egui::vec2(b.0, b.1)], egui::Stroke::new(1.5, color));
+    };
+    match step {
+        Step::Waiting | Step::Running => {
+            p.circle_filled(c, 1.5, theme::MUTED);
+        }
+        Step::Done => {
+            line((-4.0, 0.0), (-1.0, 3.5), theme::ACCENT);
+            line((-1.0, 3.5), (4.5, -3.5), theme::ACCENT);
+        }
+        Step::Failed(_) => {
+            line((-3.5, -3.5), (3.5, 3.5), theme::WARN);
+            line((-3.5, 3.5), (3.5, -3.5), theme::WARN);
+        }
+        Step::Skipped => line((-3.5, 0.0), (3.5, 0.0), theme::MUTED),
+    }
+}
+
+fn muted(text: &str) -> RichText {
+    RichText::new(text).small().color(theme::MUTED)
+}
+
+/// The words without the marks of Markdown some models cannot leave out.
+fn plain(text: &str) -> String {
+    let lines = text.trim().lines().map(|l| {
+        let l = l.trim_end();
+        l.trim_start_matches('#').strip_prefix(' ').filter(|_| l.starts_with('#')).unwrap_or(l).replace("**", "")
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markdown_reads_as_plain_text() {
+        assert_eq!(
+            plain("## Done\nThe **first** clip\n\n- a\n#1 is best \n"),
+            "Done\nThe first clip\n\n- a\n#1 is best"
+        );
+    }
+
+    #[test]
+    fn long_numbers_are_grouped() {
+        for (n, t) in [(0, "0"), (999, "999"), (1000, "1,000"), (1_234_567, "1,234,567")] {
+            assert_eq!(thousands(n), t);
+        }
+    }
+}

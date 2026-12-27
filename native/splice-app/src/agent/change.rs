@@ -1,0 +1,1544 @@
+//! The tools that change the project. Each runs the interface's own commands; what the interface
+//! gives by pointing (a playhead, a selection) is given here by name and put back by
+//! [`super::tools::run`].
+
+use serde_json::{Value, json};
+use splice_model::edit::captions::{self, CaptionPatch};
+use splice_model::edit::curves::Point;
+use splice_model::edit::ops::{self, Ctx, MarkerPatch, Move, PlaceMode, Placement};
+use splice_model::edit::project_ops::{self as po, ClipLook, ClipSound};
+use splice_model::edit::sequence::SequenceSettings;
+use splice_model::edit::titles::TitlePatch;
+use splice_model::edit::{Edge, commit};
+use splice_model::schema::{
+    AudioFx, AudioMode, AudioTransition, AutomationPoint, ChannelMap, ClipColor, ClipKind, MARKER_COLORS, Marks,
+    MediaKind, SourceMarks, TrackKind, Transition,
+};
+use splice_model::{ClipId, FrameRate, Time, ValidProject};
+
+use super::fields;
+use super::schema::{choice, flag, list, merge, number, object, or_null, seconds, text, whole};
+use super::tools::{Did, Kind, Tool, at, clip_of, clips_of, media_of, secs, these, time_of, track_of};
+use crate::app::SpliceApp;
+use crate::clipboard::ClipEdit;
+use crate::commands::{Command, SelectMode};
+use crate::effects::ClipFx;
+use crate::grade::{Group, Prop, prop_named};
+use crate::sound_fx::FxTarget;
+use crate::transitions::TransitionEdit;
+
+type Run = Result<Did, String>;
+
+fn done() -> Run {
+    Ok(Did::Said(String::new()))
+}
+
+const SECONDS: &str = "Seconds on the timeline.";
+const EASINGS: [&str; 5] = ["linear", "hold", "easeIn", "easeOut", "easeInOut"];
+const LABELS: usize = 500;
+
+pub fn tools() -> Vec<Tool> {
+    let clip = || text("The clip's id.");
+    let clips = || list(text("A clip's id."), 1, LABELS, "Their ids.");
+    let track = |about: &str| text(&format!("{about} Like V1 or A1."));
+    let ripple = "Close the gap: everything after moves earlier. False leaves the gap.";
+    let tool = |name, about, schema, run, says| Tool { name, kind: Kind::Change, about, schema, run, says };
+    vec![
+        tool(
+            "add_clip",
+            "Places a media item on the timeline, a video with its sound. \"insert\" moves what is there later, \"overwrite\" replaces it, \"append\" puts it after the last clip on its track.",
+            object(
+                &[
+                    ("media", text("The media item's id.")),
+                    ("mode", choice(&["insert", "overwrite", "append"], "How.")),
+                    ("at", seconds("Where it starts, seconds; not for append.")),
+                    ("source_in", seconds("The first moment used, seconds in the source; its start if not given.")),
+                    ("source_out", seconds("Where the part used ends, seconds in the source; its end if not given.")),
+                    ("track", track("The picture's track (for a sound file its sound track); V1 or A1 if not given.")),
+                    (
+                        "sound_track",
+                        or_null(track("Where a video's sound goes: the track with the picture's number if not given.")),
+                    ),
+                    ("without_sound", flag("Only the picture.")),
+                ],
+                &["media", "mode"],
+            ),
+            add_clip,
+            |p, a| {
+                let name =
+                    a["media"].as_str().and_then(|m| p.media_by_id(m)).map_or("media".into(), |m| m.name.clone());
+                match a["mode"].as_str() {
+                    Some("append") => format!("Put “{name}” at the end"),
+                    Some("insert") => format!("Insert “{name}” at {}", at(p, &a["at"])),
+                    _ => format!("Put “{name}” at {}", at(p, &a["at"])),
+                }
+            },
+        ),
+        tool(
+            "move_clips",
+            "Moves clips to other times or tracks (what they land on is overwritten). Linked sound and picture go along.",
+            object(
+                &[(
+                    "moves",
+                    list(
+                        object(
+                            &[
+                                ("clip", clip()),
+                                ("start", seconds("Its new start.")),
+                                ("track", track("Its new track.")),
+                            ],
+                            &["clip"],
+                        ),
+                        1,
+                        LABELS,
+                        "Which, and where to.",
+                    ),
+                )],
+                &["moves"],
+            ),
+            move_clips,
+            |p, a| {
+                let moves = a["moves"].as_array().cloned().unwrap_or_default();
+                match moves.as_slice() {
+                    [m] => {
+                        let to = m["track"].as_str().map(|t| format!(" on {t}")).unwrap_or_default();
+                        let when =
+                            if m["start"].is_number() { format!(" to {}", at(p, &m["start"])) } else { String::new() };
+                        format!("Move {}{when}{to}", these(p, &m["clip"]))
+                    }
+                    all => format!("Move {} clips", all.len()),
+                }
+            },
+        ),
+        tool(
+            "trim_clip",
+            "Moves a clip's start or end to a time. Its linked sound or picture is trimmed with it.",
+            object(
+                &[
+                    ("clip", clip()),
+                    ("edge", choice(&["start", "end"], "Which end.")),
+                    ("to", seconds("Where that edge goes, seconds on the timeline.")),
+                    ("ripple", flag(ripple)),
+                    ("alone", flag("Without its linked clips: for a sound that runs under the next picture.")),
+                ],
+                &["clip", "edge", "to"],
+            ),
+            |app, a| {
+                let p = app.doc.project().clone();
+                let (id, to) = (clip_of(&p, &a["clip"])?, time_of(&p, &a["to"])?.unwrap_or(Time::ZERO));
+                let edge = if a["edge"] == "start" { Edge::Start } else { Edge::End };
+                let (ripple, linked) = (a["ripple"] == true, a["alone"] != true);
+                app.run(Command::Trim { id, edge, at: to, ripple, linked })?;
+                done()
+            },
+            |p, a| {
+                format!(
+                    "Trim the {} of {} to {}",
+                    a["edge"].as_str().unwrap_or("end"),
+                    these(p, &a["clip"]),
+                    at(p, &a["to"])
+                )
+            },
+        ),
+        tool(
+            "roll_cut",
+            "Moves the cut between two clips that touch: one gets longer as the other gets shorter, and nothing else moves.",
+            object(
+                &[("left", clip()), ("right", clip()), ("to", seconds("Where the cut goes."))],
+                &["left", "right", "to"],
+            ),
+            |app, a| {
+                let p = app.doc.project().clone();
+                let (left, right) = (clip_of(&p, &a["left"])?, clip_of(&p, &a["right"])?);
+                app.run(Command::Roll { left, right, at: time_of(&p, &a["to"])?.unwrap_or(Time::ZERO) })?;
+                done()
+            },
+            |p, a| format!("Move the cut before {} to {}", these(p, &a["right"]), at(p, &a["to"])),
+        ),
+        tool(
+            "slip_clip",
+            "\"slip\" shows a later (or, below 0, an earlier) part of the source in the same place on the timeline. \"slide\" moves the clip itself, its neighbours giving way.",
+            object(
+                &[
+                    ("clip", clip()),
+                    ("how", choice(&["slip", "slide"], "Which.")),
+                    ("by", number(-86_400.0, 86_400.0, "Seconds.")),
+                ],
+                &["clip", "how", "by"],
+            ),
+            |app, a| {
+                let p = app.doc.project().clone();
+                let id = clip_of(&p, &a["clip"])?;
+                let delta = Time::from_secs_f64(a["by"].as_f64().unwrap_or(0.0)).ok_or("That is too far.")?;
+                app.run(if a["how"] == "slide" {
+                    Command::Slide { id, delta: p.frame_rate.snap(delta) }
+                } else {
+                    Command::Slip { id, delta }
+                })?;
+                done()
+            },
+            |p, a| {
+                format!(
+                    "{} {} by {} s",
+                    if a["how"] == "slide" { "Slide" } else { "Slip" },
+                    these(p, &a["clip"]),
+                    a["by"]
+                )
+            },
+        ),
+        tool(
+            "split",
+            "Cuts at one or more times: the clips named (and what is linked to them), or without any every clip there on all unlocked tracks. The part before the cut keeps its id.",
+            object(&[("at", list(seconds(SECONDS), 1, 500, "Where.")), ("clips", clips())], &["at"]),
+            split,
+            |p, a| {
+                let times = a["at"].as_array().cloned().unwrap_or_default();
+                let what = if a["clips"].is_array() { these(p, &a["clips"]) } else { "every track".into() };
+                match times.as_slice() {
+                    [t] => format!("Cut {what} at {}", at(p, t)),
+                    all => format!("Cut {what} in {} places", all.len()),
+                }
+            },
+        ),
+        tool(
+            "delete_clips",
+            "Removes clips, with what is linked to them.",
+            object(&[("clips", clips()), ("ripple", flag(ripple))], &["clips", "ripple"]),
+            |app, a| {
+                let ids = clips_of(app.doc.project(), &a["clips"])?;
+                app.run(Command::Delete { ids, ripple: a["ripple"] == true })?;
+                done()
+            },
+            |p, a| {
+                let gap = if a["ripple"] == true { " and close the gap" } else { "" };
+                format!("Delete {}{gap}", these(p, &a["clips"]))
+            },
+        ),
+        tool(
+            "remove_ranges",
+            "Cuts stretches of time out of every unlocked track at once, for pauses, mistakes and sections. Give all of them in one call, in the times of the timeline as it is now. When cutting pauses, leave 0.1 to 0.2 s of quiet at either side so that no word is clipped.",
+            object(
+                &[
+                    (
+                        "ranges",
+                        list(
+                            object(&[("from", seconds(SECONDS)), ("to", seconds(SECONDS))], &["from", "to"]),
+                            1,
+                            1000,
+                            "The stretches.",
+                        ),
+                    ),
+                    ("ripple", flag(ripple)),
+                ],
+                &["ranges", "ripple"],
+            ),
+            remove_ranges,
+            |p, a| {
+                let r = a["ranges"].as_array().cloned().unwrap_or_default();
+                let all: f64 =
+                    r.iter().map(|r| r["to"].as_f64().unwrap_or(0.0) - r["from"].as_f64().unwrap_or(0.0)).sum();
+                let gap = if a["ripple"] == true { " and close the gaps" } else { "" };
+                match r.as_slice() {
+                    [r] => format!("Cut out {} to {}{gap}", at(p, &r["from"]), at(p, &r["to"])),
+                    r => format!("Cut out {} stretches, {all:.1} s in all{gap}", r.len()),
+                }
+            },
+        ),
+        tool(
+            "duplicate_clips",
+            "Copies clips to right after them.",
+            object(&[("clips", clips())], &["clips"]),
+            |app, a| {
+                let ids = clips_of(app.doc.project(), &a["clips"])?;
+                app.run(Command::Clip(ClipEdit::Duplicate(ids)))?;
+                done()
+            },
+            |p, a| format!("Duplicate {}", these(p, &a["clips"])),
+        ),
+        tool(
+            "link_clips",
+            "Links clips so that they are moved and trimmed together, or takes the links away.",
+            object(&[("clips", clips()), ("linked", flag("Linked, or not."))], &["clips", "linked"]),
+            |app, a| {
+                let p = app.doc.project().clone();
+                let ids = clips_of(&p, &a["clips"])?;
+                let group = |id: &ClipId| p.clip(id).and_then(|c| c.link_group.clone());
+                let first = group(&ids[0]);
+                let linked = ids.len() > 1 && first.is_some() && ids.iter().all(|i| group(i) == first);
+                let any = ids.iter().any(|i| group(i).is_some());
+                if a["linked"] == true && !linked || a["linked"] == false && any {
+                    app.edit(|p, c, i| ops::toggle_link(p, &ids, c, i).map(|r| r.map(|(p, _)| p)))?;
+                }
+                done()
+            },
+            |p, a| format!("{} {}", if a["linked"] == true { "Link" } else { "Unlink" }, these(p, &a["clips"])),
+        ),
+        tool(
+            "set_enabled",
+            "Switches clips off (they stay on the timeline and play nothing) or on again.",
+            object(&[("clips", clips()), ("on", flag("On, or off."))], &["clips", "on"]),
+            |app, a| {
+                for id in clips_of(app.doc.project(), &a["clips"])? {
+                    app.run(Command::SetEnabled(id, a["on"] == true))?;
+                }
+                done()
+            },
+            |p, a| format!("Switch {} {}", these(p, &a["clips"]), if a["on"] == true { "on" } else { "off" }),
+        ),
+        tool(
+            "set_speed",
+            "Plays a clip at a constant speed, forwards or backwards. Its length changes with it.",
+            object(
+                &[
+                    ("clip", clip()),
+                    ("speed", number(0.1, 16.0, "1 is normal, 0.5 half speed, 2 double.")),
+                    ("reverse", flag("Backwards.")),
+                ],
+                &["clip", "speed"],
+            ),
+            |app, a| {
+                let id = clip_of(app.doc.project(), &a["clip"])?;
+                let speed = a["speed"].as_f64().unwrap_or(1.0);
+                app.run(Command::Clip(ClipEdit::Speed(id, speed, a["reverse"] == true)))?;
+                done()
+            },
+            |p, a| {
+                let back = if a["reverse"] == true { ", backwards" } else { "" };
+                format!("Play {} at {}×{back}", these(p, &a["clip"]), a["speed"])
+            },
+        ),
+        tool(
+            "set_speed_ramp",
+            "Changes a clip's speed over its length, from key to key. No keys takes the ramp away.",
+            object(
+                &[
+                    ("clip", clip()),
+                    (
+                        "keys",
+                        list(
+                            object(
+                                &[
+                                    ("time", seconds("Seconds from the clip's start.")),
+                                    ("speed", number(0.0, 16.0, "1 is normal.")),
+                                    ("easing", choice(&EASINGS, "How it goes on to the next key.")),
+                                ],
+                                &["time", "speed"],
+                            ),
+                            0,
+                            100,
+                            "In order of time.",
+                        ),
+                    ),
+                    (
+                        "sound",
+                        choice(
+                            &["pitch", "varispeed", "mute"],
+                            "The sound keeps its pitch, changes with the speed, or is silent.",
+                        ),
+                    ),
+                ],
+                &["clip", "keys"],
+            ),
+            speed_ramp,
+            |p, a| format!("Ramp the speed of {}", these(p, &a["clip"])),
+        ),
+        tool(
+            "freeze_frame",
+            "Holds the frame shown at a time: from there to the clip's end, or as two seconds put in, the rest moving later.",
+            object(
+                &[
+                    ("clip", clip()),
+                    ("at", seconds(SECONDS)),
+                    ("how", choice(&["to_the_end", "insert_2_seconds"], "Which.")),
+                ],
+                &["clip", "at", "how"],
+            ),
+            |app, a| {
+                let p = app.doc.project().clone();
+                let id = clip_of(&p, &a["clip"])?;
+                app.doc.editor.time = time_of(&p, &a["at"])?.unwrap_or(Time::ZERO);
+                app.run(Command::Clip(if a["how"] == "to_the_end" {
+                    ClipEdit::Freeze(id)
+                } else {
+                    ClipEdit::InsertFreeze(id)
+                }))?;
+                done()
+            },
+            |p, a| format!("Freeze {} at {}", these(p, &a["clip"]), at(p, &a["at"])),
+        ),
+        tool(
+            "set_transition",
+            "Sets how a clip begins: a dissolve or wipe from the clip before it on the same track, a fade (a dip to black; from black where nothing is before it), or a plain cut. To fade a last clip out, use set_keyframes on its opacity. Sound clips crossfade the same way.",
+            object(
+                &[
+                    ("clip", text("The id of the clip that comes in.")),
+                    ("type", choice(&KINDS, "Which; cut takes the transition away.")),
+                    ("length", seconds("Seconds; 1 if not given, less where the clips have little unused footage.")),
+                    (
+                        "place",
+                        choice(&["center", "start", "end"], "Around the cut (unless given), from it on, or up to it."),
+                    ),
+                    (
+                        "sound",
+                        choice(
+                            &["auto", "cut", "crossfade", "dip"],
+                            "How the sound changes over: as the picture does (auto), or by itself.",
+                        ),
+                    ),
+                ],
+                &["clip", "type"],
+            ),
+            transition,
+            |p, a| match a["type"].as_str() {
+                Some("cut") => format!("Take the transition off {}", these(p, &a["clip"])),
+                t => format!("Begin {} with a {}", these(p, &a["clip"]), t.unwrap_or("dissolve")),
+            },
+        ),
+        tool(
+            "set_picture",
+            "Places clips and titles in the frame, sets how see-through they are, or renames them. Only what is given changes.",
+            object(
+                &[
+                    ("clips", clips()),
+                    ("scale", number(10.0, 400.0, "Percent; 100 fits the frame.")),
+                    ("x", number(-100.0, 100.0, "Percent of the frame's width to the right of the middle.")),
+                    ("y", number(-100.0, 100.0, "Percent of the frame's height below the middle.")),
+                    ("rotation", number(-180.0, 180.0, "Degrees.")),
+                    ("opacity", number(0.0, 100.0, "Percent.")),
+                    ("name", text("The clip's own name on the timeline.")),
+                ],
+                &["clips"],
+            ),
+            |app, a| {
+                let n = |k: &str| a[k].as_f64();
+                let look = ClipLook {
+                    name: a["name"].as_str().map(Into::into),
+                    opacity: n("opacity"),
+                    scale: n("scale"),
+                    x: n("x"),
+                    y: n("y"),
+                    rotation: n("rotation"),
+                };
+                for id in clips_of(app.doc.project(), &a["clips"])? {
+                    app.run(Command::SetLook(id, look.clone()))?;
+                }
+                done()
+            },
+            |p, a| format!("Set {} of {}", changed(a, &["clips"]), these(p, &a["clips"])),
+        ),
+        tool(
+            "set_color",
+            "Changes clips' colour. Only the fields given change, and null puts one back to nothing done; get_clips shows what a clip has. Order of work: white balance and exposure, contrast, then saturation, then the wheels and curves. Measure and look before and after, and keep changes modest.",
+            object(&[("clips", clips()), ("changes", fields::colour())], &["clips", "changes"]),
+            set_color,
+            |p, a| format!("Change the colour of {} ({})", these(p, &a["clips"]), changed(&a["changes"], &[])),
+        ),
+        tool(
+            "copy_grade",
+            "Gives clips the whole colour (and look) of another clip.",
+            object(&[("from", clip()), ("to", clips())], &["from", "to"]),
+            |app, a| {
+                let p = app.doc.project().clone();
+                let (from, to) = (clip_of(&p, &a["from"])?, clips_of(&p, &a["to"])?);
+                let kept = app.colour.clipboard.take();
+                let r = app.run(Command::CopyGrade(from)).and_then(|_| app.run(Command::PasteGrade(to)));
+                app.colour.clipboard = kept;
+                r?;
+                done()
+            },
+            |p, a| format!("Copy the colour of {} to {}", these(p, &a["from"]), these(p, &a["to"])),
+        ),
+        tool(
+            "add_adjustment",
+            "Adds an adjustment clip above the picture: colour and effects on it go to everything beneath it for its length.",
+            object(&[("at", seconds(SECONDS)), ("length", seconds("Seconds."))], &["at"]),
+            |app, a| {
+                let p = app.doc.project().clone();
+                let start = time_of(&p, &a["at"])?.unwrap_or(Time::ZERO);
+                app.run(Command::NewAdjustment { lane: None, at: start })?;
+                made_as_long(app, &p, start, time_of(&p, &a["length"])?)
+            },
+            |p, a| format!("Add an adjustment clip at {}", at(p, &a["at"])),
+        ),
+        tool(
+            "set_effects",
+            "Changes clips' effects: crop, masks, green screen key, blend mode, blur, sharpening, film grain. Only the fields given change, and null takes one away.",
+            object(&[("clips", clips()), ("changes", fields::effects())], &["clips", "changes"]),
+            set_effects,
+            |p, a| {
+                let part = |k: &str| a["changes"][k].as_object().map(|o| o.keys().cloned().collect::<Vec<_>>());
+                let names: Vec<String> = ["effects", "finish"].iter().filter_map(|k| part(k)).flatten().collect();
+                format!(
+                    "Change {} on {}",
+                    if names.is_empty() { "the effects".into() } else { names.join(", ") },
+                    these(p, &a["clips"])
+                )
+            },
+        ),
+        tool(
+            "stabilize",
+            "Steadies a shaky clip. Its motion is analysed first, in the background, which takes a while for a long clip.",
+            object(
+                &[
+                    ("clip", clip()),
+                    ("on", flag("On, or off again.")),
+                    ("smoothing", whole(1, 120, "How many frames are smoothed over; 15 unless set.")),
+                    ("tripod", flag("As if the camera had not moved at all.")),
+                ],
+                &["clip", "on"],
+            ),
+            stabilize,
+            |p, a| {
+                format!("{} {}", if a["on"] == true { "Stabilize" } else { "Stop stabilizing" }, these(p, &a["clip"]))
+            },
+        ),
+        tool(
+            "reduce_noise",
+            "Takes picture noise (from high ISO, low light) out of a clip, or stops. The noise is measured in the background. For noise in the sound use set_sound_effects.",
+            object(&[("clip", clip()), ("on", flag("On, or off."))], &["clip", "on"]),
+            |app, a| {
+                let id = clip_of(app.doc.project(), &a["clip"])?;
+                app.run(Command::SwitchDenoise(id, a["on"] == true))?;
+                done()
+            },
+            |p, a| {
+                format!(
+                    "{} picture noise in {}",
+                    if a["on"] == true { "Reduce" } else { "Stop reducing" },
+                    these(p, &a["clip"])
+                )
+            },
+        ),
+        tool(
+            "set_keyframes",
+            "Animates one value of a clip: the keys given replace those it had. No keys stops the animation at the value of its first key. Values: opacity, scale, x, y, rotation, volume, exposure, temperature, tint, brightness, contrast, saturation, crop.left (right, top, bottom, feather), mask.0.x (y, width, height, rotation, feather, expansion, opacity; masks count from 0), finish.blur.amount, finish.sharpen.amount, finish.grain.amount, secondary.1.exposure and the like. A volume fade: 0 to 100 on the sound clip.",
+            object(
+                &[
+                    ("clip", clip()),
+                    ("value", text("Which value, as named above.")),
+                    (
+                        "keys",
+                        list(
+                            object(
+                                &[
+                                    ("time", seconds("Seconds from the clip's start.")),
+                                    ("value", number(-1000.0, 20_000.0, "In the value's own unit.")),
+                                    (
+                                        "easing",
+                                        choice(&EASINGS, "How it goes on to the next key; linear unless given."),
+                                    ),
+                                ],
+                                &["time", "value"],
+                            ),
+                            0,
+                            100,
+                            "In any order.",
+                        ),
+                    ),
+                ],
+                &["clip", "value", "keys"],
+            ),
+            set_keyframes,
+            |p, a| match a["keys"].as_array().map_or(0, Vec::len) {
+                0 => {
+                    format!("Stop animating the {} of {}", a["value"].as_str().unwrap_or("value"), these(p, &a["clip"]))
+                }
+                n => format!(
+                    "Animate the {} of {} with {n} keyframes",
+                    a["value"].as_str().unwrap_or("value"),
+                    these(p, &a["clip"])
+                ),
+            },
+        ),
+        tool(
+            "set_sound",
+            "Sets clips' volume, fades and channels. Only what is given changes.",
+            object(
+                &[
+                    ("clips", clips()),
+                    (
+                        "volume",
+                        number(
+                            0.0,
+                            200.0,
+                            "Percent; 50 is 6 dB quieter, 200 is 6 dB louder. For more use set_sound_effects' boost.",
+                        ),
+                    ),
+                    ("fade_in", seconds("Seconds.")),
+                    ("fade_out", seconds("Seconds.")),
+                    (
+                        "channels",
+                        choice(
+                            &["stereo", "left", "right", "mono", "swap"],
+                            "As recorded, or the left or right one on both sides, both mixed, or swapped.",
+                        ),
+                    ),
+                ],
+                &["clips"],
+            ),
+            set_sound,
+            |p, a| format!("Set {} of {}", changed(a, &["clips"]), these(p, &a["clips"])),
+        ),
+        tool(
+            "set_sound_effects",
+            "Changes the sound effects of a clip, a track (A1) or the whole mix (master): boost, noise reduction, gate, equaliser, compressor. Only the fields given change, and null takes one away. For clear speech: denoise if there is a steady noise, a highpass at 80 Hz, a peak of +2 to +3 dB near 3500 Hz, a compressor of 3 to 1.",
+            object(
+                &[("target", text("A clip's id, a track like A1, or master.")), ("changes", fields::sound())],
+                &["target", "changes"],
+            ),
+            sound_effects,
+            |p, a| {
+                let t = a["target"].as_str().unwrap_or_default();
+                let on = if p.clip(t).is_some() {
+                    these(p, &a["target"])
+                } else if t == "master" {
+                    "the whole mix".into()
+                } else {
+                    format!("track {t}")
+                };
+                format!("Change the sound of {on} ({})", changed(&a["changes"], &[]))
+            },
+        ),
+        tool(
+            "set_automation",
+            "Rides a sound track's volume or pan along the timeline: the points given replace those it had (none takes them away). To lower music under speech: a point just before the speech at the usual level, one as it starts at the lower level, and the same the other way round after it.",
+            object(
+                &[
+                    ("track", track("The sound track.")),
+                    ("what", choice(&["volume", "pan"], "Which.")),
+                    (
+                        "points",
+                        list(
+                            object(
+                                &[
+                                    ("time", seconds(SECONDS)),
+                                    (
+                                        "value",
+                                        number(
+                                            -100.0,
+                                            200.0,
+                                            "Volume in percent (0 to 200, 100 changes nothing) or pan (-100 left to 100 right).",
+                                        ),
+                                    ),
+                                ],
+                                &["time", "value"],
+                            ),
+                            0,
+                            500,
+                            "In order of time.",
+                        ),
+                    ),
+                ],
+                &["track", "what", "points"],
+            ),
+            automation,
+            |_, a| {
+                format!(
+                    "Automate the {} of {}",
+                    a["what"].as_str().unwrap_or("volume"),
+                    a["track"].as_str().unwrap_or("a track")
+                )
+            },
+        ),
+        tool(
+            "set_track",
+            "Sets a track's switches and mixer. Only what is given changes.",
+            object(
+                &[
+                    ("track", track("Which.")),
+                    ("locked", flag("No edit may change it.")),
+                    ("ripples", flag("It moves along when others are inserted into or rippled.")),
+                    ("hidden", flag("A picture track that is not shown.")),
+                    ("mute", flag("A sound track that is not heard.")),
+                    ("solo", flag("Only it, and others that are solo, are heard.")),
+                    ("gain", number(0.0, 200.0, "A sound track's fader, percent.")),
+                    ("pan", number(-100.0, 100.0, "A sound track's place, left to right.")),
+                ],
+                &["track"],
+            ),
+            set_track,
+            |_, a| format!("Set {} of track {}", changed(a, &["track"]), a["track"].as_str().unwrap_or("?")),
+        ),
+        tool(
+            "set_track_count",
+            "Adds empty tracks at the top (video) or bottom (sound), or takes empty ones away there.",
+            object(
+                &[
+                    ("kind", choice(&["video", "audio"], "Which.")),
+                    ("count", whole(1, 64, "How many there should be.")),
+                ],
+                &["kind", "count"],
+            ),
+            |app, a| {
+                let kind = if a["kind"] == "audio" { TrackKind::Audio } else { TrackKind::Video };
+                let n = a["count"].as_u64().unwrap_or(1) as u32;
+                app.edit(|p, c, _| po::set_track_count(p, kind, n, c))?;
+                done()
+            },
+            |_, a| format!("Have {} {} tracks", a["count"], a["kind"].as_str().unwrap_or("video")),
+        ),
+        tool(
+            "add_title",
+            "Puts a title over the picture.",
+            object(
+                &[
+                    ("text", text("Its words; lines end with a newline.")),
+                    ("at", seconds(SECONDS)),
+                    ("length", seconds("Seconds; 3 or more to be read.")),
+                    ("style", fields::title_style()),
+                ],
+                &["text", "at"],
+            ),
+            add_title,
+            |p, a| format!("Add the title “{}” at {}", short(&a["text"]), at(p, &a["at"])),
+        ),
+        tool(
+            "set_title",
+            "Changes a title's words, look or length. Only what is given changes.",
+            object(
+                &[
+                    ("clip", clip()),
+                    ("text", text("Its words.")),
+                    ("length", seconds("Seconds.")),
+                    ("style", fields::title_style()),
+                ],
+                &["clip"],
+            ),
+            |app, a| {
+                let p = app.doc.project().clone();
+                let id = clip_of(&p, &a["clip"])?;
+                app.run(Command::SetTitle(id.clone(), Box::new(title(a))))?;
+                if let Some(t) = time_of(&p, &a["length"])? {
+                    app.run(Command::TitleLength(id, p.frame_rate.frame_round(t).max(1)))?;
+                }
+                done()
+            },
+            |p, a| format!("Change the title {}", these(p, &a["clip"])),
+        ),
+        tool(
+            "add_captions",
+            "Adds captions (subtitles). You cannot hear words: the text must come from the user or the project.",
+            object(
+                &[(
+                    "captions",
+                    list(
+                        object(
+                            &[("text", text("Its words.")), ("start", seconds(SECONDS)), ("end", seconds(SECONDS))],
+                            &["text", "start", "end"],
+                        ),
+                        1,
+                        1000,
+                        "In order.",
+                    ),
+                )],
+                &["captions"],
+            ),
+            add_captions,
+            |_, a| format!("Add {} captions", a["captions"].as_array().map_or(0, Vec::len)),
+        ),
+        tool(
+            "change_caption",
+            "Changes a caption's text or times, or removes it.",
+            object(
+                &[
+                    ("caption", text("Its id, from list_markers_and_captions.")),
+                    ("text", text("Its words.")),
+                    ("start", seconds(SECONDS)),
+                    ("end", seconds(SECONDS)),
+                    ("remove", flag("Take it away.")),
+                ],
+                &["caption"],
+            ),
+            change_caption,
+            |_, a| if a["remove"] == true { "Remove a caption".into() } else { "Change a caption".into() },
+        ),
+        tool(
+            "set_caption_style",
+            "Sets how all the captions look; \"plain\" goes back to the usual look first.",
+            object(&[("plain", flag("Back to the usual look.")), ("style", fields::title_style())], &[]),
+            |app, a| {
+                if a["plain"] == true {
+                    app.run(Command::CaptionStyle(None))?;
+                }
+                if a["style"].is_object() {
+                    app.run(Command::CaptionStyle(Some(Box::new(title(&json!({ "style": a["style"] }))))))?;
+                }
+                done()
+            },
+            |_, _| "Change how the captions look".into(),
+        ),
+        tool(
+            "add_marker",
+            "Puts a marker on the timeline: a note at a time.",
+            object(
+                &[
+                    ("at", seconds(SECONDS)),
+                    ("name", text("Short.")),
+                    ("note", text("Longer.")),
+                    ("color", choice(&MARKER_COLORS, "Its colour.")),
+                    ("length", seconds("Seconds, for a stretch.")),
+                ],
+                &["at", "name"],
+            ),
+            add_marker,
+            |p, a| format!("Add the marker “{}” at {}", short(&a["name"]), at(p, &a["at"])),
+        ),
+        tool(
+            "change_marker",
+            "Changes or removes a marker.",
+            object(
+                &[
+                    ("marker", text("Its id, from list_markers_and_captions.")),
+                    ("name", text("Short.")),
+                    ("note", text("Longer.")),
+                    ("color", choice(&MARKER_COLORS, "Its colour.")),
+                    ("remove", flag("Take it away.")),
+                ],
+                &["marker"],
+            ),
+            |app, a| {
+                let id = a["marker"].as_str().unwrap_or_default().to_string();
+                let p = app.doc.project().clone();
+                if !crate::markers::rows(&p).iter().any(|m| m.id == id) {
+                    return Err(format!("There is no marker {id}."));
+                }
+                let s = |k: &str| a[k].as_str().map(str::to_string);
+                let patch = MarkerPatch { name: s("name"), note: s("note"), color: s("color"), ..Default::default() };
+                app.run(Command::EditMarker(id, (a["remove"] != true).then(|| Box::new(patch))))?;
+                done()
+            },
+            |_, a| if a["remove"] == true { "Remove a marker".into() } else { "Change a marker".into() },
+        ),
+        tool(
+            "set_marks",
+            "Sets the timeline's In and Out marks (for an export of a part), or clears them when neither is given.",
+            object(&[("in", or_null(seconds(SECONDS))), ("out", or_null(seconds(SECONDS)))], &[]),
+            |app, a| {
+                let p = app.doc.project().clone();
+                let (from, to) = (time_of(&p, &a["in"])?, time_of(&p, &a["out"])?);
+                app.edit(|p, c, _| ops::clear_marks(p, c))?;
+                // (An Out mark is on the last frame in, and is given here as the end.)
+                let frame = p.frame_rate.frame();
+                for (edge, t) in [(Edge::Start, from), (Edge::End, to.map(|t| (t - frame).max(Time::ZERO)))] {
+                    if t.is_some() {
+                        app.edit(|p, c, _| ops::set_mark(p, edge, t, c))?;
+                    }
+                }
+                done()
+            },
+            |p, a| {
+                if a["in"].is_number() || a["out"].is_number() {
+                    format!("Mark {} to {}", at(p, &a["in"]), at(p, &a["out"]))
+                } else {
+                    "Clear the marks".into()
+                }
+            },
+        ),
+        tool(
+            "nest_clips",
+            "Makes clips one: a sequence of its own in their place.",
+            object(&[("clips", clips()), ("name", text("What to call it."))], &["clips", "name"]),
+            |app, a| {
+                let ids = clips_of(app.doc.project(), &a["clips"])?;
+                app.select(ids, SelectMode::Replace);
+                app.run(Command::Nest(a["name"].as_str().unwrap_or_default().into()))?;
+                done()
+            },
+            |p, a| format!("Nest {} as “{}”", these(p, &a["clips"]), short(&a["name"])),
+        ),
+        tool(
+            "create_multicam",
+            "Makes a multicam item in the bins from 2 to 9 recordings of the same event. Place it with add_clip, then switch_angle.",
+            object(
+                &[
+                    ("media", list(text("A media item's id."), 2, 9, "The cameras, angle 1 first.")),
+                    (
+                        "sync",
+                        choice(
+                            &["sound", "timecode", "in_points", "marker"],
+                            "What lines them up; sound is right for most.",
+                        ),
+                    ),
+                    (
+                        "heard",
+                        choice(
+                            &["camera1", "follow", "all"],
+                            "Whose sound: the first one's, the one on screen's, or all mixed.",
+                        ),
+                    ),
+                    ("name", text("What to call it.")),
+                ],
+                &["media", "sync"],
+            ),
+            create_multicam,
+            |_, a| format!("Make a multicam item of {} recordings", a["media"].as_array().map_or(0, Vec::len)),
+        ),
+        tool(
+            "switch_angle",
+            "Shows another camera of a multicam clip from a time on (a cut there), or in the whole clip that is there.",
+            object(
+                &[("at", seconds(SECONDS)), ("angle", whole(1, 9, "Which camera.")), ("whole_clip", flag("No cut."))],
+                &["at", "angle"],
+            ),
+            |app, a| {
+                let p = app.doc.project().clone();
+                app.doc.editor.time = time_of(&p, &a["at"])?.unwrap_or(Time::ZERO);
+                app.selection.clear();
+                app.doc.editor.selected = None;
+                let angle = a["angle"].as_u64().unwrap_or(1) as usize - 1;
+                app.run(Command::SwitchAngle { angle, cut: a["whole_clip"] != true })?;
+                done()
+            },
+            |p, a| format!("Switch to camera {} at {}", a["angle"], at(p, &a["at"])),
+        ),
+        tool(
+            "organize_media",
+            "Files media items in a bin (made if it is not there), renames one, or removes an empty bin.",
+            object(
+                &[
+                    ("media", list(text("A media item's id."), 1, 1000, "Which items.")),
+                    (
+                        "bin",
+                        or_null(text("The bin, like Interviews or Day 1/Interviews; null takes them out of theirs.")),
+                    ),
+                    ("name", text("A new name, for one item.")),
+                    ("remove_bin", text("A bin to remove; its items stay.")),
+                ],
+                &[],
+            ),
+            organize,
+            |p, a| {
+                let n = a["media"].as_array().map_or(0, Vec::len);
+                match (a["bin"].as_str(), a["name"].as_str(), a["remove_bin"].as_str()) {
+                    (Some(b), ..) if n > 0 => format!("File {n} item{} in “{b}”", if n == 1 { "" } else { "s" }),
+                    (Some(b), ..) => format!("Make the bin “{b}”"),
+                    (_, Some(name), _) => {
+                        let old = a["media"][0].as_str().and_then(|m| p.media_by_id(m)).map_or("an item", |m| &m.name);
+                        format!("Rename “{old}” to “{name}”")
+                    }
+                    (_, _, Some(b)) => format!("Remove the bin “{b}”"),
+                    _ => "File media".into(),
+                }
+            },
+        ),
+        tool(
+            "remove_media",
+            "Removes items from the project's bins; the files stay on the disk. An item that is on the timeline is refused: delete its clips first.",
+            object(&[("media", list(text("A media item's id."), 1, 1000, "Which."))], &["media"]),
+            |app, a| {
+                let ids = media_of(app.doc.project(), &a["media"])?;
+                app.run(Command::RemoveMedia(ids))?;
+                done()
+            },
+            |_, a| {
+                let n = a["media"].as_array().map_or(0, Vec::len);
+                format!("Remove {n} media item{} from the project", if n == 1 { "" } else { "s" })
+            },
+        ),
+        tool(
+            "set_sequence",
+            "Changes the sequence's size or frame rate: 1080 by 1920 for an upright video. Clips are fitted into the new frame; set_picture's scale fills it.",
+            object(
+                &[
+                    ("width", whole(16, 8192, "Pixels, even.")),
+                    ("height", whole(16, 8192, "Pixels, even.")),
+                    ("frames_per_second", number(1.0, 240.0, "Like 23.976, 25 or 29.97.")),
+                ],
+                &[],
+            ),
+            |app, a| {
+                let mut s = SequenceSettings::of(app.doc.project());
+                if let Some(w) = a["width"].as_u64() {
+                    s.width = w as u32;
+                }
+                if let Some(h) = a["height"].as_u64() {
+                    s.height = h as u32;
+                }
+                if let Some(f) = a["frames_per_second"].as_f64() {
+                    s.rate = FrameRate::from_fps(f).ok_or("That frame rate cannot be used.")?;
+                }
+                app.run(Command::Clip(ClipEdit::Sequence(Box::new(s))))?;
+                done()
+            },
+            |p, a| {
+                let n = |k: &str, was: u32| a[k].as_u64().unwrap_or(u64::from(was));
+                let fps = a["frames_per_second"].as_f64().unwrap_or(p.frame_rate.as_f64());
+                format!("Make the sequence {} by {} at {fps:.3} fps", n("width", p.width), n("height", p.height))
+            },
+        ),
+    ]
+}
+
+const KINDS: [&str; 4] = ["dissolve", "wipe", "fade", "cut"];
+
+/// The names of what a change sets, in words.
+fn changed(v: &Value, but: &[&str]) -> String {
+    let word = |k: &String| match k.as_str() {
+        "lutIntensity" => "look strength".into(),
+        "secondaries" => "secondary corrections".into(),
+        "grade" => "wheels and curves".into(),
+        "comp" => "compressor".into(),
+        "eq" => "equaliser".into(),
+        "denoise" => "noise reduction".into(),
+        k => k.replace('_', " "),
+    };
+    let names: Vec<String> =
+        v.as_object().into_iter().flatten().map(|(k, _)| k).filter(|k| !but.contains(&k.as_str())).map(word).collect();
+    if names.is_empty() { "nothing".into() } else { names.join(", ") }
+}
+
+fn short(v: &Value) -> String {
+    let line = v.as_str().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() > 40 { line.chars().take(39).chain(['…']).collect() } else { line }
+}
+
+fn add_clip(app: &mut SpliceApp, a: &Value) -> Run {
+    let p = app.doc.project().clone();
+    let id = media_of(&p, &a["media"])?.pop().ok_or("Name a media item.")?;
+    let item = p.media_by_id(&id).expect("looked up");
+    let sound = item.kind == MediaKind::Audio;
+    let track = track_of(&a["track"])?;
+    if track.is_some_and(|t| t.is_audio() != sound) {
+        return Err(if sound {
+            "A sound file goes on a sound track, like A1."
+        } else {
+            "A picture goes on a video track, like V1."
+        }
+        .into());
+    }
+    let track = track.map_or(if sound { -1 } else { 1 }, |t| i64::from(t.signed()));
+    let sound_track = match track_of(&a["sound_track"])? {
+        Some(t) if !t.is_audio() => return Err("Sound goes on a sound track, like A1.".into()),
+        Some(t) => i64::from(t.signed()),
+        None => -track,
+    };
+    let source =
+        |k: &str| a[k].as_f64().map(|s| Time::from_secs_f64(s).ok_or("That time is too far away.")).transpose();
+    let marks =
+        SourceMarks { mark_in: source("source_in")?, mark_out: source("source_out")?, extra: Default::default() };
+    let mode = match a["mode"].as_str() {
+        Some("insert") => PlaceMode::Insert,
+        Some("append") => PlaceMode::Append,
+        _ => PlaceMode::Overwrite,
+    };
+    let place = if mode == PlaceMode::Append {
+        None
+    } else {
+        Some(time_of(&p, &a["at"])?.ok_or("Say where: \"at\" is missing.")?)
+    };
+    let how = Placement {
+        mode,
+        track: Some(track),
+        audio_track: (!sound && a["without_sound"] != true).then_some(sound_track),
+        marks: Some(marks),
+        at: place,
+    };
+    app.edit(|p, c, i| ops::place_source(p, &id, &how, c, i))?;
+    done()
+}
+
+fn move_clips(app: &mut SpliceApp, a: &Value) -> Run {
+    let p = app.doc.project().clone();
+    let mut moves: Vec<Move> = Vec::new();
+    let mut along: Vec<Move> = Vec::new();
+    for m in a["moves"].as_array().into_iter().flatten() {
+        let id = clip_of(&p, &m["clip"])?;
+        let c = p.clip(&id).expect("looked up");
+        let start = time_of(&p, &m["start"])?.unwrap_or(c.start);
+        let track = track_of(&m["track"])?.unwrap_or(c.track);
+        if track.is_audio() != c.track.is_audio() {
+            return Err(format!("{id} cannot go on {track}: sound and picture have their own tracks."));
+        }
+        // (What is linked keeps its track and goes as far.)
+        for o in c.link_group.iter().flat_map(|g| p.clips.in_group(g)).filter(|o| o.id != id) {
+            along.push(Move { id: o.id.clone(), start: o.start + (start - c.start), track: o.track.signed() });
+        }
+        moves.push(Move { id, start, track: track.signed() });
+    }
+    for m in along {
+        if !moves.iter().any(|o| o.id == m.id) {
+            moves.push(m);
+        }
+    }
+    app.run(Command::MoveClips(moves))?;
+    done()
+}
+
+fn split(app: &mut SpliceApp, a: &Value) -> Run {
+    let p = app.doc.project().clone();
+    let mut times: Vec<Time> = Vec::new();
+    for t in a["at"].as_array().into_iter().flatten() {
+        times.extend(time_of(&p, t)?);
+    }
+    // (Backwards: the part before a cut keeps the clip's id for the next.)
+    times.sort();
+    times.dedup();
+    let ids = clips_of(&p, &a["clips"])?;
+    for t in times.iter().rev() {
+        if ids.is_empty() {
+            app.edit(|p, c, i| ops::add_edit_all(p, Ctx { time: *t, ..c }, i))?;
+        }
+        for id in &ids {
+            let there = app.doc.project().clip(id).is_some_and(|c| c.start < *t && c.end() > *t);
+            if there {
+                app.run(Command::Razor { id: id.clone(), at: *t, linked: true })?;
+            }
+        }
+    }
+    done()
+}
+
+fn remove_ranges(app: &mut SpliceApp, a: &Value) -> Run {
+    let p = app.doc.project().clone();
+    let mut ranges: Vec<(Time, Time)> = Vec::new();
+    for r in a["ranges"].as_array().into_iter().flatten() {
+        let (Some(from), Some(to)) = (time_of(&p, &r["from"])?, time_of(&p, &r["to"])?) else { continue };
+        if to <= from {
+            return Err(format!("{} to {} is no stretch of time.", secs(from), secs(to)));
+        }
+        ranges.push((from, to));
+    }
+    ranges.sort();
+    if let Some(w) = ranges.windows(2).find(|w| w[1].0 < w[0].1) {
+        return Err(format!("The stretches at {} s and {} s overlap.", secs(w[0].0), secs(w[1].0)));
+    }
+    let close = a["ripple"] == true;
+    let marks = p.marks.clone();
+    app.edit(|p, c, ids| {
+        // From the last to the first, whose times then still hold. One edit.
+        let mut now = p.clone();
+        for (from, to) in ranges.iter().rev() {
+            let mut q = now.to_project();
+            q.marks = Some(Marks { mark_in: Some(*from), mark_out: Some(*to), extra: Default::default() });
+            let q = ValidProject::check(q)?;
+            now = ops::lift_range(&q, close, c, ids)?.unwrap_or(now);
+        }
+        let mut next = now.to_project();
+        next.marks = marks;
+        commit(p, next, c)
+    })?;
+    done()
+}
+
+fn speed_ramp(app: &mut SpliceApp, a: &Value) -> Run {
+    let id = clip_of(app.doc.project(), &a["clip"])?;
+    let keys: Vec<Point> = a["keys"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|k| Point {
+            time: k["time"].as_f64().unwrap_or(0.0),
+            // (Percent, as the ramp's other keys.)
+            value: k["speed"].as_f64().unwrap_or(1.0) * 100.0,
+            interp: k["easing"].as_str().map(Into::into),
+            in_handle: None,
+            out_handle: None,
+            ease: None,
+            extra: Default::default(),
+        })
+        .collect();
+    app.run(Command::SetRamp(id.clone(), (!keys.is_empty()).then_some(keys)))?;
+    if let Some(s) = a["sound"].as_str() {
+        app.run(Command::SetSpeedAudio(id, s.into()))?;
+    }
+    done()
+}
+
+fn transition(app: &mut SpliceApp, a: &Value) -> Run {
+    let p = app.doc.project().clone();
+    let id = clip_of(&p, &a["clip"])?;
+    let c = p.clip(&id).expect("looked up");
+    let kind = a["type"].as_str().unwrap_or("dissolve");
+    let has = c.transition.as_ref().is_some_and(|t| *t != Transition::None);
+    let edit = |app: &mut SpliceApp, e| app.run(Command::EditTransition(id.clone(), e));
+    if kind == "cut" {
+        if has {
+            edit(app, TransitionEdit::Remove)?;
+        }
+    } else {
+        let kind = Transition::parse(kind);
+        if !has {
+            app.run(Command::AddTransition(id.clone(), kind))?;
+        } else if c.kind != ClipKind::Audio && c.transition.as_ref() != Some(&kind) {
+            edit(app, TransitionEdit::Kind(kind))?;
+        }
+        if let Some(t) = time_of(&p, &a["length"])? {
+            edit(app, TransitionEdit::Length(p.frame_rate.frame_round(t).max(1)))?;
+        }
+        let place = ["center", "start", "end"].into_iter().find(|n| a["place"] == *n);
+        if let Some(place) = place {
+            edit(app, TransitionEdit::Align(place))?;
+        }
+    }
+    if let Some(s) = a["sound"].as_str() {
+        edit(app, TransitionEdit::Sound(AudioTransition::parse(s)))?;
+    }
+    done()
+}
+
+fn set_color(app: &mut SpliceApp, a: &Value) -> Run {
+    for id in clips_of(app.doc.project(), &a["clips"])? {
+        let p = app.doc.project().clone();
+        let c = p.clip(&id).expect("looked up");
+        if c.kind == ClipKind::Audio {
+            return Err(format!("{id} is a sound clip: it has no colour."));
+        }
+        let mut now = c.color.clone().unwrap_or_default();
+        let lut = now.lut.take();
+        let mut v = serde_json::to_value(&now).map_err(|e| e.to_string())?;
+        merge(&mut v, &a["changes"]);
+        // (A window that follows something keeps on when only its correction changes.)
+        keep_tracks(&serde_json::to_value(&now).unwrap_or_default()["secondaries"], &mut v["secondaries"]);
+        if v["secondaries"].is_null() {
+            v.as_object_mut().expect("an object").remove("secondaries");
+        }
+        let mut next: ClipColor = serde_json::from_value(v).map_err(|e| e.to_string())?;
+        next.lut = lut;
+        app.run(Command::SetColour(id, Some(Box::new(next))))?;
+    }
+    done()
+}
+
+/// Puts back what a list of windows or masks followed, where the one with its number (or in its
+/// place) still has the same shape and place.
+fn keep_tracks(was: &Value, now: &mut Value) {
+    let Some(list) = now.as_array_mut() else { return };
+    for (i, n) in list.iter_mut().enumerate() {
+        let same = |w: &&Value| if n["id"].is_null() { true } else { w["id"] == n["id"] };
+        let w = if n["id"].is_null() { was.get(i) } else { was.as_array().into_iter().flatten().find(same) };
+        let Some(w) = w else { continue };
+        let (w, n) = if n["window"].is_object() { (&w["window"], &mut n["window"]) } else { (w, n) };
+        let place = ["shape", "x", "y", "width", "height"].iter().all(|k| w[*k] == n[*k]);
+        if place && w["track"].is_object() && n["track"].is_null() {
+            n["track"] = w["track"].clone();
+        }
+    }
+}
+
+fn set_effects(app: &mut SpliceApp, a: &Value) -> Run {
+    for id in clips_of(app.doc.project(), &a["clips"])? {
+        let p = app.doc.project().clone();
+        let c = p.clip(&id).expect("looked up");
+        if c.kind == ClipKind::Audio {
+            return Err(format!("{id} is a sound clip: use set_sound_effects."));
+        }
+        let was = ClipFx::of(c);
+        let before = serde_json::to_value(&was).map_err(|e| e.to_string())?;
+        let mut v = before.clone();
+        merge(&mut v, &a["changes"]);
+        if v["effects"]["masks"].is_array() {
+            keep_tracks(&before["effects"]["masks"], &mut v["effects"]["masks"]);
+        }
+        let mut next: ClipFx = serde_json::from_value(v).map_err(|e| e.to_string())?;
+        // A mask that is gone takes its keyframes along.
+        let masks = next.effects.as_ref().and_then(|e| e.masks.as_ref()).map_or(0, Vec::len);
+        if let Some(k) = next.keyframes.as_mut() {
+            k.retain(|name, _| {
+                let n = name.strip_prefix("mask.").and_then(|r| r.split('.').next()?.parse::<usize>().ok());
+                n.is_none_or(|n| n < masks)
+            });
+        }
+        app.run(Command::SetFx(id, Box::new(next)))?;
+    }
+    done()
+}
+
+fn stabilize(app: &mut SpliceApp, a: &Value) -> Run {
+    let p = app.doc.project().clone();
+    let id = clip_of(&p, &a["clip"])?;
+    let mut fx = ClipFx::of(p.clip(&id).expect("looked up"));
+    let on = a["on"] == true;
+    let has = fx.effects.as_ref().is_some_and(|e| e.stabilize.is_some());
+    if on || has {
+        let s = fx.effects.get_or_insert_with(Default::default).stabilize.get_or_insert_with(Default::default);
+        s.enabled = (!on).then_some(false);
+        s.smoothing = a["smoothing"].as_f64().or(s.smoothing);
+        s.tripod = a["tripod"].as_bool().or(s.tripod);
+        app.run(Command::SetFx(id.clone(), Box::new(fx)))?;
+    }
+    if on {
+        app.run(Command::Analyse(id))?;
+        return Ok(Did::Said("Its motion is being analysed; the picture is steady once that is done.".into()));
+    }
+    done()
+}
+
+/// The names of the values that can be keyframed; of the masks' and the secondary corrections',
+/// which are many, the first one's as an example.
+fn animatable() -> String {
+    let props = crate::grade::PROPS.iter().chain(crate::grade::effect_props()).chain(crate::grade::finish_props());
+    let one = |n: &&str| !n.starts_with("mask.") || n.starts_with("mask.0.");
+    let mut names: Vec<&str> = props.map(|p| p.name).filter(one).collect();
+    names.push("secondary.1.exposure");
+    names.join(", ")
+}
+
+fn set_keyframes(app: &mut SpliceApp, a: &Value) -> Run {
+    let p = app.doc.project().clone();
+    let id = clip_of(&p, &a["clip"])?;
+    let c = p.clip(&id).expect("looked up").clone();
+    let name = a["value"].as_str().unwrap_or_default();
+    let prop: &'static Prop =
+        prop_named(name).ok_or_else(|| format!("\"{name}\" cannot be animated. Use: {}.", animatable()))?;
+    let sound = c.kind == ClipKind::Audio;
+    if (prop.group == Group::Sound) != sound {
+        let other = if sound {
+            "a sound clip: only its volume can be animated"
+        } else {
+            "a picture: its sound's volume is on the sound clip linked to it"
+        };
+        return Err(format!("{id} is {other}."));
+    }
+    let (rate, frame) = (p.frame_rate, p.frame_rate.frame());
+    let mut keys: Vec<(Time, f64, Option<&str>)> = Vec::new();
+    for k in a["keys"].as_array().into_iter().flatten() {
+        let (t, v) = (time_of(&p, &k["time"])?.unwrap_or(Time::ZERO), k["value"].as_f64().unwrap_or(0.0));
+        if v < prop.min || v > prop.max {
+            return Err(format!("{name} goes from {} to {}, not {v}.", prop.min, prop.max));
+        }
+        // (A key at the very end is on the last frame.)
+        let last = (c.duration - frame).max(Time::ZERO);
+        if t > c.duration + rate.frame() {
+            return Err(format!(
+                "{} s is after the clip's end: its times go from 0 to {} s.",
+                secs(t),
+                secs(c.duration)
+            ));
+        }
+        keys.push((t.min(last), v, k["easing"].as_str().filter(|e| *e != "linear")));
+    }
+    app.edit(|p, ctx, _| {
+        crate::grade::edit_clip(p, &id, ctx, |c| {
+            let first =
+                c.keyframes.as_ref().and_then(|k| k.get(prop.name)?.first().map(|k| k.time)).unwrap_or(Time::ZERO);
+            crate::grade::set_animated(c, prop, false, first, frame);
+            for (t, v, _) in &keys {
+                crate::grade::set_key(c, prop, *t, *v, frame);
+            }
+            for (t, _, e) in &keys {
+                crate::grade::set_easing(c, prop, *t, frame, *e);
+            }
+        })
+    })?;
+    done()
+}
+
+fn set_sound(app: &mut SpliceApp, a: &Value) -> Run {
+    let p = app.doc.project().clone();
+    let sound = ClipSound {
+        volume: a["volume"].as_f64(),
+        fade_in: time_of(&p, &a["fade_in"])?,
+        fade_out: time_of(&p, &a["fade_out"])?,
+        channel_map: a["channels"].as_str().map(ChannelMap::parse),
+        transition: None,
+        fx: None,
+    };
+    for id in clips_of(&p, &a["clips"])? {
+        app.run(Command::SetSound(id, Box::new(sound.clone())))?;
+    }
+    done()
+}
+
+fn sound_effects(app: &mut SpliceApp, a: &Value) -> Run {
+    let p = app.doc.project().clone();
+    let t = a["target"].as_str().unwrap_or_default();
+    let (target, now) = if t.eq_ignore_ascii_case("master") {
+        (FxTarget::Master, p.master_fx.clone())
+    } else if let Some(c) = p.clip(t) {
+        (FxTarget::Clip(c.id.clone()), c.audio_fx.clone())
+    } else {
+        let track = track_of(&a["target"]).ok().flatten().filter(|t| t.is_audio());
+        let track = track.ok_or_else(|| format!("\"{t}\" is no clip, no sound track (like A1) and not master."))?;
+        let mix = p.track_mix.as_ref().and_then(|m| m.get(&track.signed().to_string()));
+        (FxTarget::Track(track.index()), mix.and_then(|m| m.fx.clone()))
+    };
+    let mut v = serde_json::to_value(now.unwrap_or_default()).map_err(|e| e.to_string())?;
+    merge(&mut v, &a["changes"]);
+    let fx: AudioFx = serde_json::from_value(v).map_err(|e| e.to_string())?;
+    app.run(Command::SoundFx(target, (fx != AudioFx::default()).then(|| Box::new(fx))))?;
+    done()
+}
+
+fn automation(app: &mut SpliceApp, a: &Value) -> Run {
+    let p = app.doc.project().clone();
+    let track = track_of(&a["track"])?.filter(|t| t.is_audio()).ok_or("Name a sound track, like A1.")?;
+    let curve = if a["what"] == "pan" { crate::automation::Curve::Pan } else { crate::automation::Curve::Volume };
+    let mut points = Vec::new();
+    for k in a["points"].as_array().into_iter().flatten() {
+        let time = time_of(&p, &k["time"])?.unwrap_or(Time::ZERO);
+        points.push(AutomationPoint {
+            time,
+            value: k["value"].as_f64().unwrap_or(0.0),
+            ease: None,
+            extra: Default::default(),
+        });
+    }
+    points.sort_by_key(|k| k.time);
+    app.run(Command::SetAutomation(track.index(), curve, points))?;
+    done()
+}
+
+fn set_track(app: &mut SpliceApp, a: &Value) -> Run {
+    let t = track_of(&a["track"])?.ok_or("Name a track.")?;
+    let sound = t.is_audio();
+    let only = |k: &str, for_sound: bool| {
+        if a[k].is_null() || sound == for_sound {
+            return Ok(());
+        }
+        Err(format!("{t} has no \"{k}\": that is for {} tracks.", if for_sound { "sound" } else { "picture" }))
+    };
+    only("hidden", false)?;
+    ["mute", "solo", "gain", "pan"].iter().try_for_each(|k| only(k, true))?;
+    let n = t.index();
+    let mut all: Vec<Command> = Vec::new();
+    // (Unlocked first, or locked last.)
+    all.extend(a["ripples"].as_bool().map(|on| Command::TrackSync(t, on)));
+    all.extend(a["hidden"].as_bool().map(|on| Command::TrackHide(t, on)));
+    all.extend(a["mute"].as_bool().map(|on| Command::TrackMute(n, on)));
+    all.extend(a["solo"].as_bool().map(|on| Command::TrackSolo(n, on)));
+    all.extend(a["gain"].as_f64().map(|v| Command::TrackGain(n, v)));
+    all.extend(a["pan"].as_f64().map(|v| Command::TrackPan(n, v)));
+    all.extend(a["locked"].as_bool().map(|on| Command::TrackLock(t, on)));
+    for c in all {
+        app.run(c)?;
+    }
+    done()
+}
+
+fn title(a: &Value) -> TitlePatch {
+    TitlePatch {
+        text: a["text"].as_str().map(Into::into),
+        more: fields::style_values(&a["style"]),
+        ..Default::default()
+    }
+}
+
+/// The clip made at `start` since `before` was the project.
+fn made_at(app: &SpliceApp, before: &ValidProject, start: Time) -> Result<ClipId, String> {
+    let now = app.doc.project();
+    let new = now.clips.iter().find(|c| before.clip(&c.id).is_none() && c.start == start);
+    new.map(|c| c.id.clone()).ok_or_else(|| "Nothing was made.".into())
+}
+
+fn made_as_long(app: &mut SpliceApp, before: &ValidProject, start: Time, length: Option<Time>) -> Run {
+    let id = made_at(app, before, start)?;
+    if let Some(l) = length {
+        app.run(Command::Trim { id, edge: Edge::End, at: start + l, ripple: false, linked: false })?;
+    }
+    done()
+}
+
+fn add_title(app: &mut SpliceApp, a: &Value) -> Run {
+    let p = app.doc.project().clone();
+    let start = time_of(&p, &a["at"])?.unwrap_or(Time::ZERO);
+    app.run(Command::NewTitle { at: start })?;
+    let id = made_at(app, &p, start)?;
+    app.run(Command::SetTitle(id.clone(), Box::new(title(a))))?;
+    if let Some(l) = time_of(&p, &a["length"])? {
+        app.run(Command::TitleLength(id, p.frame_rate.frame_round(l).max(1)))?;
+    }
+    done()
+}
+
+fn add_captions(app: &mut SpliceApp, a: &Value) -> Run {
+    let p = app.doc.project().clone();
+    let mut all = Vec::new();
+    for c in a["captions"].as_array().into_iter().flatten() {
+        let (from, to) =
+            (time_of(&p, &c["start"])?.unwrap_or(Time::ZERO), time_of(&p, &c["end"])?.unwrap_or(Time::ZERO));
+        if to <= from {
+            return Err(format!("The caption at {} s ends before it begins.", secs(from)));
+        }
+        all.push((from, to - from, c["text"].as_str().unwrap_or_default().to_string()));
+    }
+    app.edit(|p, ctx, ids| {
+        let mut now = p.clone();
+        for (start, duration, text) in all {
+            let id: String = ids.fresh();
+            now = captions::add_caption(&now, id.clone(), start, ctx)?.unwrap_or(now);
+            let patch = CaptionPatch { text: Some(text), start: Some(start), duration: Some(duration) };
+            now = captions::update_caption(&now, &id, &patch, ctx)?.unwrap_or(now);
+        }
+        Ok(Some(now))
+    })?;
+    Ok(Did::Said("The captions are on the timeline.".into()))
+}
+
+fn change_caption(app: &mut SpliceApp, a: &Value) -> Run {
+    let p = app.doc.project().clone();
+    let id = a["caption"].as_str().unwrap_or_default().to_string();
+    let c = p.captions.iter().flatten().find(|c| c.id.as_deref() == Some(id.as_str()));
+    let c = c.ok_or_else(|| format!("There is no caption {id}."))?;
+    if a["remove"] == true {
+        app.run(Command::EditCaption(id, None))?;
+        return Ok(Did::Said("Removed.".into()));
+    }
+    let start = time_of(&p, &a["start"])?;
+    let end = time_of(&p, &a["end"])?;
+    let from = start.unwrap_or(c.start);
+    let to = end.unwrap_or(c.start + c.duration);
+    if to <= from {
+        return Err("A caption ends after it begins.".into());
+    }
+    let patch = CaptionPatch { text: a["text"].as_str().map(Into::into), start, duration: Some(to - from) };
+    app.run(Command::EditCaption(id, Some(Box::new(patch))))?;
+    Ok(Did::Said("Changed.".into()))
+}
+
+fn add_marker(app: &mut SpliceApp, a: &Value) -> Run {
+    let p = app.doc.project().clone();
+    let time = time_of(&p, &a["at"])?.unwrap_or(Time::ZERO);
+    let known: std::collections::HashSet<String> =
+        p.markers.iter().flatten().filter_map(|m| Some(m.id.clone()?.to_string())).collect();
+    let s = |k: &str| a[k].as_str().map(str::to_string);
+    let patch = MarkerPatch {
+        name: s("name"),
+        note: s("note"),
+        color: s("color"),
+        duration: time_of(&p, &a["length"])?,
+        time: None,
+    };
+    app.edit(|p, c, ids| {
+        let Some(now) = ops::add_marker(p, Ctx { time, ..c }, ids)? else { return Ok(None) };
+        let new = now.markers.iter().flatten().find_map(|m| m.id.clone().filter(|i| !known.contains(&i.to_string())));
+        let Some(id) = new else { return Ok(Some(now)) };
+        Ok(Some(ops::update_marker(&now, id.as_str(), Some(&patch), c)?.unwrap_or(now)))
+    })
+    .and_then(|made| if made { done() } else { Err("There is a marker on that frame already.".into()) })
+}
+
+fn create_multicam(app: &mut SpliceApp, a: &Value) -> Run {
+    use crate::multicam::SyncBy;
+    let media = media_of(app.doc.project(), &a["media"])?;
+    let sync = match a["sync"].as_str() {
+        Some("timecode") => SyncBy::Timecode,
+        Some("in_points") => SyncBy::InPoints,
+        Some("marker") => SyncBy::Marker,
+        _ => SyncBy::Sound,
+    };
+    let audio = AudioMode::parse(a["heard"].as_str().unwrap_or("camera1"));
+    let id = app.create_multicam(&media, sync, audio, a["name"].as_str().map(Into::into))?;
+    Ok(Did::Said(format!("The multicam item is {id}.")))
+}
+
+fn organize(app: &mut SpliceApp, a: &Value) -> Run {
+    let ids = media_of(app.doc.project(), &a["media"])?;
+    if let Some(name) = a["name"].as_str() {
+        let [id] = ids.as_slice() else { return Err("Name one item to rename.".into()) };
+        app.run(Command::RenameMedia(id.clone(), name.into()))?;
+    }
+    if let Some(bin) = a["bin"].as_str() {
+        if !app.doc.project().bins.iter().flatten().any(|b| b == bin) {
+            app.edit(|p, c, _| po::add_bin(p, bin, c))?;
+        }
+        if !ids.is_empty() {
+            app.run(Command::FileMedia(ids, Some(bin.into())))?;
+        }
+    } else if a.get("bin").is_some() && !ids.is_empty() {
+        app.run(Command::FileMedia(ids, None))?;
+    }
+    if let Some(b) = a["remove_bin"].as_str() {
+        app.run(Command::RemoveBin(b.into()))?;
+    }
+    Ok(Did::Said("Done.".into()))
+}

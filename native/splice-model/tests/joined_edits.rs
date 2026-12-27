@@ -1,0 +1,84 @@
+//! Edits that are one undo step (`Editor::join`): what one request of the assistant's changes.
+
+use serde_json::json;
+use splice_model::edit::ops;
+use splice_model::edit::session::Editor;
+use splice_model::migrate::{ImportOptions, import_reference};
+use splice_model::schema::Media;
+use splice_model::{Time, ValidProject};
+
+fn editor() -> Editor {
+    let v = json!({"name": "P", "width": 1920, "height": 1080, "fps": 25,
+        "media": [{"id": "m", "name": "A", "src": "/a.mov", "type": "video", "duration": 60}],
+        "clips": [{"id": "v", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 9, "in": 1}]});
+    Editor::new(import_reference(&v, ImportOptions::default()).and_then(|i| i.valid()).expect("valid"))
+}
+
+fn mark(e: &mut Editor, t: i64) {
+    e.time = Time::from_secs(t);
+    assert!(e.apply(ops::add_marker).expect("a marker"));
+}
+
+fn markers(e: &Editor) -> usize {
+    e.project().markers.iter().flatten().count()
+}
+
+#[test]
+fn joined_edits_are_one_step_until_something_else_comes_between() {
+    let mut e = editor();
+    let start = e.project().clone();
+    mark(&mut e, 1);
+    assert!(!e.at_joined(), "nothing is joined unasked");
+    e.join(true);
+    mark(&mut e, 2);
+    mark(&mut e, 3);
+    e.join(false);
+    assert_eq!((markers(&e), e.undo_depth()), (3, 2));
+    assert!(e.at_joined());
+    // What a file says of itself is no edit, and does not end the step.
+    assert!(e.revise_media(&|m| Some(Media { name: "B".into(), ..m.clone() })));
+    assert!(e.at_joined());
+    e.join(true);
+    mark(&mut e, 4);
+    e.join(false);
+    assert_eq!(e.undo_depth(), 2);
+
+    // The user's own edit is a step of its own, and so is what is joined after it.
+    mark(&mut e, 5);
+    e.join(true);
+    mark(&mut e, 6);
+    e.join(false);
+    assert_eq!(e.undo_depth(), 4);
+    e.end_joined();
+    e.join(true);
+    mark(&mut e, 7);
+    e.join(false);
+    assert_eq!(e.undo_depth(), 5);
+    let depths: Vec<usize> = std::iter::from_fn(|| e.undo().then(|| markers(&e))).collect();
+    assert_eq!(depths, [6, 5, 4, 1, 0]);
+    assert_eq!(e.project().clips, start.clips);
+    while e.redo() {}
+    assert_eq!(markers(&e), 7);
+}
+
+#[test]
+fn half_a_change_is_taken_back_without_a_trace() {
+    let mut e = editor();
+    let start = e.project().clone();
+    e.join(true);
+    mark(&mut e, 1);
+    mark(&mut e, 2);
+    e.take_back(&start);
+    assert_eq!((e.undo_depth(), e.redo_depth()), (0, 0));
+    assert!(ValidProject::ptr_eq(e.project(), &start) && !e.at_joined());
+    // With a change of the same step before it: that one stays, and its step goes on.
+    mark(&mut e, 3);
+    let before = e.project().clone();
+    mark(&mut e, 4);
+    e.take_back(&before);
+    assert!(ValidProject::ptr_eq(e.project(), &before) && e.at_joined());
+    mark(&mut e, 5);
+    assert_eq!((markers(&e), e.undo_depth()), (2, 1));
+    e.undo();
+    assert!(ValidProject::ptr_eq(e.project(), &start));
+}

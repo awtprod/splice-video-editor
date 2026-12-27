@@ -38,6 +38,10 @@ pub struct Editor {
     pub ids: Ids,
     /// While set (the engine stopped), every edit, undo and redo is refused with this message.
     pub edit_block: Option<String>,
+    /// While set, edits that follow one another are one undo step ([`Editor::join`]).
+    joining: bool,
+    /// What the last joined edit left.
+    joined: Option<ValidProject>,
 }
 
 fn asked(p: &Project, plays: &dyn Fn(&Media) -> bool) -> bool {
@@ -176,6 +180,8 @@ impl Editor {
             linked_selection: true,
             ids,
             edit_block: None,
+            joining: false,
+            joined: None,
         }
     }
     /// The current project.
@@ -207,12 +213,46 @@ impl Editor {
             Some(next) => {
                 self.remember();
                 self.project = next;
+                self.joined = self.joining.then(|| self.project.clone());
                 self.clamp_time();
                 Ok(true)
             }
         }
     }
+    /// Makes the edits from here on one undo step (`true`), until it is called with `false`: an
+    /// edit that finds the project as the last joined one left it adds to that one's step. After
+    /// anything else (another edit, an undo) a new step begins.
+    pub fn join(&mut self, on: bool) {
+        self.joining = on;
+    }
+    /// Ends the step that joined edits were added to: the next begins another.
+    pub fn end_joined(&mut self) {
+        self.joined = None;
+    }
+    /// Whether the project is still as the last joined edit left it, so that one undo takes
+    /// back all of them.
+    pub fn at_joined(&self) -> bool {
+        self.joined.as_ref().is_some_and(|p| ValidProject::ptr_eq(p, &self.project))
+    }
+    /// Takes back joined edits made since the project was `before`, with no trace in the undo
+    /// history (a change of several edits of which one was refused).
+    pub fn take_back(&mut self, before: &ValidProject) {
+        if ValidProject::ptr_eq(before, &self.project) {
+            return;
+        }
+        let began = self.history.last().is_some_and(|p| ValidProject::ptr_eq(p, before));
+        if began {
+            self.history.pop();
+        }
+        self.joined = (!began).then(|| before.clone());
+        self.project = before.clone();
+        self.clamp_time();
+    }
     fn remember(&mut self) {
+        if self.joining && self.at_joined() {
+            self.future.clear();
+            return;
+        }
         self.history.push(self.project.clone());
         if self.history.len() > HISTORY_LIMIT {
             self.history.remove(0);
@@ -267,12 +307,15 @@ impl Editor {
     }
     /// Changes something that is no edit in every state, undone and redone ones too.
     fn revise(&mut self, f: &mut dyn FnMut(&Project) -> Option<Project>) -> bool {
-        let mut any = false;
+        let (joined, mut any) = (self.at_joined(), false);
         for state in std::iter::once(&mut self.project).chain(&mut self.history).chain(&mut self.future) {
             if let Some(next) = f(state) {
                 *state = ValidProject::checked_edit(next);
                 any = true;
             }
+        }
+        if joined {
+            self.joined = Some(self.project.clone());
         }
         any
     }

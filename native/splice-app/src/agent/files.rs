@@ -1,0 +1,251 @@
+//! The tools that read and write files on the computer. The user is asked about each, whatever
+//! they said about changes: a file's name in a project could say anything to a model, and none
+//! of these can be undone. None writes over a file that is there.
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::channel;
+
+use serde_json::{Value, json};
+use splice_model::ValidProject;
+
+use super::eyes::Seen;
+use super::schema::{choice, flag, list, number, object, or_null, text};
+use super::tools::{Did, Kind, Tool, clips_of, media_of, these};
+use crate::app::SpliceApp;
+use crate::commands::Command;
+use crate::export::{ExportSettings, Span};
+
+/// The exports by a short name, in the order of [`crate::recipe::PRESETS`].
+const EXPORTS: [&str; 4] = ["youtube_1080p", "youtube_4k", "review_copy", "prores_master"];
+/// The most files named to the user before the rest are counted.
+const NAMED: usize = 8;
+/// The most files listed.
+const LISTED: usize = 300;
+
+pub fn tools() -> Vec<Tool> {
+    let path = |about: &str| text(&format!("{about} The whole path."));
+    vec![
+        Tool {
+            name: "find_files",
+            kind: Kind::Files,
+            about: "Lists the media files, and the .cube looks, in a folder of the user's computer and its subfolders. Only folders the user named.",
+            schema: object(&[("folder", path("The folder."))], &["folder"]),
+            run: find_files,
+            says: |_, a| format!("List the media files in {}", shown(&a["folder"])),
+        },
+        Tool {
+            name: "import_files",
+            kind: Kind::Files,
+            about: "Brings media files into the project's bins. They can then be placed with add_clip.",
+            schema: object(&[("paths", list(path("A file."), 1, 500, "The files."))], &["paths"]),
+            run: import_files,
+            says: |_, a| {
+                let paths: Vec<PathBuf> =
+                    a["paths"].as_array().into_iter().flatten().map(|p| shown(p).into()).collect();
+                let folder = paths[0].parent().filter(|f| paths.iter().all(|p| p.parent() == Some(f)));
+                let names = paths.iter().take(NAMED).map(|p| match folder {
+                    Some(f) => p.strip_prefix(f).unwrap_or(p).display().to_string(),
+                    None => p.display().to_string(),
+                });
+                let names = names.collect::<Vec<_>>().join(", ");
+                let more = paths.len().saturating_sub(NAMED);
+                let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+                let from = folder.map(|f| format!(" from {}", f.display())).unwrap_or_default();
+                format!("Import {names}{more}{from}")
+            },
+        },
+        Tool {
+            name: "relink_media",
+            kind: Kind::Files,
+            about: "Points a media item whose file is missing (or has moved) to another file.",
+            schema: object(&[("media", text("The item's id.")), ("path", path("The file."))], &["media", "path"]),
+            run: |app, a| {
+                let id = media_of(app.doc.project(), &a["media"])?.pop().ok_or("Name a media item.")?;
+                app.run(Command::Relink(id, path_of(&a["path"])?))?;
+                Ok(Did::Said("Relinked.".into()))
+            },
+            says: |_, a| format!("Use the file {}", shown(&a["path"])),
+        },
+        Tool {
+            name: "load_look",
+            kind: Kind::Files,
+            about: "Puts a look from a .cube LUT file on clips. set_color's lutIntensity sets how strong it is, and takes it down to nothing.",
+            schema: object(
+                &[("clips", list(text("A clip's id."), 1, 500, "The clips.")), ("path", path("The .cube file."))],
+                &["clips", "path"],
+            ),
+            run: |app, a| {
+                let path = path_of(&a["path"])?;
+                for id in clips_of(app.doc.project(), &a["clips"])? {
+                    app.run(Command::LoadLut(id, path.clone()))?;
+                }
+                Ok(Did::Said("The look is on.".into()))
+            },
+            says: |p, a| format!("Put the look {} on {}", shown(&a["path"]), these(p, &a["clips"])),
+        },
+        Tool {
+            name: "import_captions",
+            kind: Kind::Files,
+            about: "Adds the captions of a SubRip (.srt) file to the timeline.",
+            schema: object(&[("path", path("The .srt file."))], &["path"]),
+            run: |app, a| {
+                let n = app.import_captions(&path_of(&a["path"])?)?;
+                Ok(Did::Said(format!("{n} captions came in.")))
+            },
+            says: |_, a| format!("Import the captions in {}", shown(&a["path"])),
+        },
+        Tool {
+            name: "export_captions",
+            kind: Kind::Files,
+            about: "Writes the captions to a new .srt or .vtt file.",
+            schema: object(&[("path", path("The new file."))], &["path"]),
+            run: |app, a| {
+                let to = app.export_captions(&path_of(&a["path"])?, None)?;
+                Ok(Did::Said(format!("Wrote {}.", to.display())))
+            },
+            says: |_, a| format!("Write the captions to {}", shown(&a["path"])),
+        },
+        Tool {
+            name: "export_markers",
+            kind: Kind::Files,
+            about: "Writes the list of markers to a new .csv or .txt file.",
+            schema: object(&[("path", path("The new file."))], &["path"]),
+            run: |app, a| {
+                let to = app.export_markers(&path_of(&a["path"])?, None)?;
+                Ok(Did::Said(format!("Wrote {}.", to.display())))
+            },
+            says: |_, a| format!("Write the markers to {}", shown(&a["path"])),
+        },
+        Tool {
+            name: "export_video",
+            kind: Kind::Files,
+            about: "Exports the sequence to a new video file, in the render queue; it goes on in the background, and get_project says how far it is. Without a path it goes beside the project.",
+            schema: object(
+                &[
+                    (
+                        "preset",
+                        choice(
+                            &EXPORTS,
+                            "youtube_1080p and youtube_4k are H.264 for online video, review_copy is small, prores_master is for further work.",
+                        ),
+                    ),
+                    ("path", or_null(path("The new file. Its ending follows the preset."))),
+                    ("range", choice(&["whole", "marks"], "All of it (unless given), or from the In to the Out mark.")),
+                    (
+                        "loudness",
+                        or_null(number(
+                            -36.0,
+                            -8.0,
+                            "Bring the sound to this loudness, LUFS; -14 for online video. As mixed if not given.",
+                        )),
+                    ),
+                    ("burn_captions", flag("Make the captions part of the picture.")),
+                ],
+                &["preset"],
+            ),
+            run: export_video,
+            says: |_, a| {
+                let i = EXPORTS.iter().position(|e| a["preset"] == *e).unwrap_or(0);
+                let to = if a["path"].is_string() { format!(" to {}", shown(&a["path"])) } else { String::new() };
+                let what = if a["range"] == "marks" { "the marked part" } else { "the sequence" };
+                format!("Export {what} as {}{to}", crate::recipe::PRESETS[i].name)
+            },
+        },
+        Tool {
+            name: "save_project",
+            kind: Kind::Files,
+            about: "Saves the project. A project that has not been saved yet needs a path for its file.",
+            schema: object(&[("path", path("A new file for the project; not needed when it has one."))], &[]),
+            run: save_project,
+            says: |_, a| match a["path"].as_str() {
+                Some(_) => format!("Save the project as {}", shown(&a["path"])),
+                None => "Save the project".into(),
+            },
+        },
+    ]
+}
+
+fn shown(v: &Value) -> String {
+    v.as_str().unwrap_or("?").to_string()
+}
+
+/// A path written out in full (what a relative one is relative to, nobody here can know).
+fn path_of(v: &Value) -> Result<PathBuf, String> {
+    let text = v.as_str().unwrap_or_default().trim();
+    let path = PathBuf::from(text);
+    if !path.is_absolute() {
+        return Err(format!("\"{text}\" is not a whole path."));
+    }
+    Ok(path)
+}
+
+fn find_files(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
+    let folder = path_of(&a["folder"])?;
+    let ((tx, rx), wake) = (channel(), app.agent.wake());
+    splice_media::redact::remember_folder(&folder);
+    let spawned = std::thread::Builder::new().name("splice-assistant-files".into()).spawn(move || {
+        let _ = tx.send(listing(&folder).map(|text| Seen { text, picture: None }));
+        wake();
+    });
+    spawned.map_err(|e| e.to_string())?;
+    Ok(Did::Soon(rx))
+}
+
+fn listing(folder: &Path) -> Result<String, String> {
+    if !folder.is_dir() {
+        return Err(format!("There is no folder {}.", folder.display()));
+    }
+    let mut files = crate::probe::media_in_folder(folder);
+    let looks = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path());
+    files.extend(looks.filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("cube"))));
+    let all = files.len();
+    let names: Vec<String> =
+        files.iter().take(LISTED).map(|f| f.strip_prefix(folder).unwrap_or(f).display().to_string()).collect();
+    Ok(json!({ "folder": folder.display().to_string(), "inAll": all, "files": names }).to_string())
+}
+
+fn import_files(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
+    let paths: Vec<PathBuf> = a["paths"].as_array().into_iter().flatten().map(path_of).collect::<Result<_, _>>()?;
+    if let Some(p) = paths.iter().find(|p| !p.is_file()) {
+        return Err(format!("{} is not a file.", p.display()));
+    }
+    let before = app.doc.project().media.iter().map(|m| m.id.clone()).collect();
+    app.run(Command::Import(paths))?;
+    Ok(Did::Importing(before))
+}
+
+fn export_video(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
+    let p: ValidProject = app.doc.project().clone();
+    let i = EXPORTS.iter().position(|e| a["preset"] == *e).ok_or("There is no such preset.")?;
+    let folder = match (app.doc.base_dir(), a["path"].is_string()) {
+        (Some(d), _) => d.to_path_buf(),
+        (None, true) => PathBuf::new(),
+        (None, false) => return Err("The project has no folder yet: give a path for the video.".into()),
+    };
+    let mut s = ExportSettings::new(&p.name, &folder);
+    if a["path"].is_string() {
+        s.path = path_of(&a["path"])?;
+    }
+    crate::recipe::PRESETS[i].apply(&mut s, &p);
+    s.span = if a["range"] == "marks" { Span::InOut } else { Span::Whole };
+    s.loudness = a["loudness"].as_f64();
+    s.burn_captions = a["burn_captions"] == true;
+    let to = s.path.clone();
+    app.queue_export(s)?;
+    Ok(Did::Said(format!("In the render queue: {}. It goes on by itself.", to.display())))
+}
+
+fn save_project(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
+    if a["path"].is_string() {
+        let to = app.doc.save_target(Some(&path_of(&a["path"])?))?;
+        if to.exists() {
+            return Err(format!("{} is there already: choose another name.", to.display()));
+        }
+        app.run(Command::SaveAs(to))?;
+    } else if app.doc.path.is_some() {
+        app.run(Command::Save)?;
+    } else {
+        return Err("The project has no file yet: ask the user where to save it.".into());
+    }
+    Ok(Did::Said("Saving it.".into()))
+}
