@@ -13,7 +13,7 @@ pub mod read;
 pub mod save;
 pub mod sounds;
 
-pub use read::{OpenOptions, open_project};
+pub use read::{OpenOptions, open_project, titles_with_unseen_transitions};
 pub use save::{original_sha256, save_project, save_project_in};
 pub use sounds::mark_cuts;
 

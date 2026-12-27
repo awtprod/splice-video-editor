@@ -240,3 +240,22 @@ fn a_pipe_in_place_of_the_project_or_its_copy_is_refused_not_waited_for() {
     let e = bounded(&opened, &prproj).expect_err("refused");
     assert!(e.contains("not a file"), "{e}");
 }
+
+/// A title with a transition into it: Splice does not show it, says so when the project opens, and
+/// a save back leaves it where it is.
+#[test]
+fn a_titles_transition_is_announced_and_survives_a_save_back() {
+    let dir = scratch("title-transition");
+    let made = serde_json::json!({"name": "T", "width": 1920, "height": 1080, "fps": 25, "media": [],
+        "clips": [{"id": "t", "type": "title", "mediaId": null, "title": "Hello", "start": 0.52, "duration": 1.0,
+            "track": 2, "transition": "dissolve", "transitionDuration": 0.2, "transitionBefore": 0}]});
+    let bytes = splice_nleprojects::premiere::save_project(&made, &splice_nleprojects::cli::Roots::default()).unwrap();
+    let prproj = dir.join("title.prproj");
+    std::fs::write(&prproj, bytes).unwrap();
+    let opened = open(&prproj, 0, None).expect("opens");
+    let told = |o: &Opened| o.notes.iter().any(|n| n.contains("\"Hello\"") && n.contains("does not show"));
+    assert!(told(&opened), "{:?}", opened.notes);
+    save_premiere_checked(&opened.project, &prproj, 0, None, opened.foreign.disk.as_ref()).expect("saves");
+    let again = open(&prproj, 0, None).expect("opens again");
+    assert!(told(&again), "the transition is still there: {:?}", again.notes);
+}

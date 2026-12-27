@@ -96,6 +96,52 @@ pub fn open_project(data: &[u8], index: i64, options: &OpenOptions) -> Result<Js
     open_parsed(&doc, &graph, data, index, &[], options)
 }
 
+/// The titles of the sequence a project was opened on that carry a transition in Premiere which
+/// Splice does not show (a title's transition is not read, as the reference does not read it),
+/// each as a line for the reader of the project. They stay as they are on a save back.
+pub fn titles_with_unseen_transitions(project: &Json) -> Vec<String> {
+    let Some(raw) = project
+        .get("premiereOriginal")
+        .and_then(Json::as_str)
+        .and_then(|o| base64::engine::general_purpose::STANDARD.decode(o.as_bytes()).ok())
+    else {
+        return vec![];
+    };
+    let Ok(mut doc) = Document::from_bytes(&raw) else { return vec![] };
+    let Ok(graph) = model::parse(&mut doc) else { return vec![] };
+    let index = project.get("premiereSequence").and_then(Json::as_i64).unwrap_or(0);
+    let Some(sequence) = usize::try_from(index).ok().and_then(|i| graph.sequences.get(i)) else { return vec![] };
+    let ctx = Ctx { v: View { doc: &doc, g: &graph }, project_name: "source.prproj".into(), data: &raw };
+    let mut found = Vec::new();
+    for track in &sequence.video {
+        for item in &track.clips {
+            let source = graph.project_item(&doc, item);
+            if source.and_then(|s| graph.items[s].media_path.clone()).is_some() {
+                continue;
+            }
+            let Some(text) = ctx.v.component(item, "AE.ADBE Text") else { continue };
+            let mut probe = Map::new();
+            probe.insert("type".into(), Json::from("title"));
+            probe.insert("transition".into(), Json::from("none"));
+            if ctx.transition(track, item, &mut probe).is_err() || probe["transition"] == "none" {
+                continue;
+            }
+            let name = text
+                .params
+                .iter()
+                .find(|&&p| ctx.v.param_name(p) == "Source Text")
+                .and_then(|&p| ctx.v.param(p).text())
+                .unwrap_or_default();
+            let at = secs(ctx.v.start(item).unwrap_or(0));
+            found.push(format!(
+                "The title \"{name}\" (at {at:.2} s) has a transition in Premiere that Splice does not show. It \
+                 stays as it is when you save back; to change it, do it in Premiere."
+            ));
+        }
+    }
+    found
+}
+
 pub(crate) fn open_parsed(
     doc: &Document,
     graph: &Graph,

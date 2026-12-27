@@ -367,6 +367,9 @@ pub fn open(path: &Path, index: i64, keep: Option<&Path>) -> Result<Opened, Stri
         }
     }
     let mut notes = strings(value.get("compatibilityWarnings"));
+    if kind == Kind::Premiere {
+        notes.extend(splice_nleprojects::premiere::titles_with_unseen_transitions(&value));
+    }
     let imported = splice_model::migrate::import_reference(&value, splice_model::migrate::ImportOptions::default())
         .map_err(|e| format!("{}: {}", path.display(), e.message))?;
     if !imported.report.off_grid.is_empty() {

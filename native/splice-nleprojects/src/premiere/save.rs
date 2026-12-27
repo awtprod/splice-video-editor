@@ -1748,6 +1748,22 @@ fn write_clips(
             opened = as_read.get(&key).copied();
             let (_, cur_track, _) =
                 locate(ed, clip.elem).ok_or_else(|| Error::invalid("Original Premiere clip is unavailable"))?;
+            // A title's transition is not read (it opens as "none"), so a title that says "none"
+            // may be one that never had a say: its transition stays, and a title that is moved or
+            // sent to another track, which would take it away unseen, is refused.
+            let is_title = s(&item, "type") == Some("title");
+            let unseen = is_title
+                && s(&item, "transition") == Some("none")
+                && !ed.transitions_near((audio, cur_track), secs(ed.view().start(&clip)?), 0.05)?.is_empty();
+            if unseen
+                && (index as usize != cur_track
+                    || (num(item.get("start"), 0.0)? - secs(ed.view().start(&clip)?)).abs() > 0.001)
+            {
+                return Err(super::not_saved(&format!(
+                    "Moving the title \"{}\", which has a transition in Premiere that Splice does not show,",
+                    s(&item, "title").unwrap_or("")
+                )));
+            }
             if index as usize != cur_track {
                 let (s0, e0) = (secs(ed.view().start(&clip)?), secs(ed.view().end(&clip)?));
                 for t in ed.transitions_near((audio, cur_track), s0, 0.05)?.into_iter().chain(ed.transitions_near(
@@ -1770,7 +1786,7 @@ fn write_clips(
             }
             let start_now = secs(ed.view().start(&clip)?);
             let want_start = num(item.get("start"), 0.0)?;
-            if s(&item, "transition") == Some("none") || (want_start - start_now).abs() > 0.001 {
+            if (s(&item, "transition") == Some("none") && !is_title) || (want_start - start_now).abs() > 0.001 {
                 for t in ed.transitions_near(pos, start_now, 0.05)? {
                     ed.remove_transition(pos, t)?;
                 }
