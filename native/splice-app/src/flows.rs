@@ -136,17 +136,21 @@ impl SpliceApp {
         // The .prproj is this operation's own file; nothing else the project reads may be.
         let guard = self.guard();
         guard.check(&foreign.path, Some(&foreign.path))?;
-        guard.check(&crate::interchange::premiere_backup(&foreign.path), None)?;
+        // Every copy of an earlier version it may keep beside the file.
+        for n in 1..=crate::interchange::BACKUP_COPIES {
+            guard.check(&crate::interchange::premiere_backup_numbered(&foreign.path, n), None)?;
+        }
         // A project is saved whole, whatever nest is open.
         let project = self.doc.root_project()?;
         let base = self.doc.base_dir().map(Path::to_path_buf);
         let shown = foreign.path.display().to_string();
         self.interchange = Some(crate::interchange::Job::spawn(format!("Saving {shown}"), move || {
-            Outcome::PremiereSaved(crate::interchange::save_premiere_in(
+            Outcome::PremiereSaved(crate::interchange::save_premiere_checked(
                 &project,
                 &foreign.path,
                 foreign.index,
                 base.as_deref(),
+                foreign.disk.as_ref(),
             ))
         }));
         self.notify(format!("Saving back to {shown}…"));
@@ -190,12 +194,16 @@ impl SpliceApp {
                         Some(Dialog::Notes(format!("What did not carry over from {}", kind.name()), opened.notes));
                 }
             }
-            Outcome::PremiereSaved(Ok(path)) => {
-                self.notify(format!(
-                    "Saved back to {} (the project as it was is kept as {})",
-                    path.display(),
-                    crate::interchange::premiere_backup(&path).display()
-                ));
+            Outcome::PremiereSaved(Ok(saved)) => {
+                let kept = match &saved.disk.backup {
+                    Some(b) => format!(" (the project as it was is kept as {})", b.display()),
+                    None => String::new(),
+                };
+                self.notify(format!("Saved back to {}{kept}", saved.path.display()));
+                // What the file holds now is what the next save back may replace.
+                if let Some(f) = self.doc.foreign.as_mut().filter(|f| f.path == saved.path) {
+                    f.disk = Some(saved.disk);
+                }
                 let lost = self.inputs_not_carried();
                 if !lost.is_empty() {
                     self.dialog = Some(Dialog::Notes("What Premiere does not get".into(), lost));
@@ -672,7 +680,9 @@ impl SpliceApp {
                     ui.heading("Save back to Premiere?");
                     ui.label(format!("This replaces {} with the project as it is now.", path.display()));
                     ui.label(format!(
-                        "The first time, the file as it was is kept as {}.",
+                        "The file as it is now is kept first as {} (or beside it under another number, when that \
+                         name already holds a different version). If another program saved the project since you \
+                         opened it, nothing is replaced.",
                         crate::interchange::premiere_backup(&path).display()
                     ));
                     ui.horizontal(|ui| {

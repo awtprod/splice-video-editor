@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! splice-nleprojects inspect <file>                       what a project holds, as JSON
-//! splice-nleprojects import <file> <out.splice.json>      the native project (versioned) and warnings
+//! splice-nleprojects import <file> <out.splice.json> [--replace]   the native project (versioned) and warnings;
+//!                                                         out must not exist (--replace: it may be a Splice project)
 //! splice-nleprojects premiere-open [--index N] [roots]    stdin .prproj -> reference project JSON
 //! splice-nleprojects premiere-save [roots]                stdin reference JSON -> .prproj bytes
 //! splice-nleprojects drp-open [--index N | --timeline-id ID]   stdin .drp -> reference JSON
@@ -222,10 +223,33 @@ pub fn premiere_open(data: &[u8], o: &Options) -> Result<Json> {
     crate::premiere::open_project(data, o.index, &crate::premiere::OpenOptions { playback_url: &url })
 }
 
+/// Opens `path` for reading, only if it is a regular file (a link to one is followed). Looked at
+/// before it is opened, and opened without waiting (Unix: `O_NONBLOCK`) and looked at again once
+/// open, so a pipe, a device or a socket, also one put in the place of the file meanwhile, is
+/// refused and never waited for.
+pub fn open_regular(path: &Path) -> std::io::Result<std::fs::File> {
+    let not_regular = || std::io::Error::other("it is not a regular file (a pipe, a device or a folder?)");
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(not_regular());
+    }
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let f = o.open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(not_regular());
+    }
+    Ok(f)
+}
+
 /// Read a whole file, bounded.
 pub fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
     use std::io::Read;
-    let f = std::fs::File::open(path).map_err(|e| Error::invalid(format!("cannot read {}: {e}", path.display())))?;
+    let f = open_regular(path).map_err(|e| Error::invalid(format!("cannot read {}: {e}", path.display())))?;
     let mut out = Vec::new();
     f.take(limit + 1)
         .read_to_end(&mut out)
@@ -334,7 +358,7 @@ pub fn sniff(data: &[u8]) -> &'static str {
 /// At most `limit` bytes of a file (a reader past them refuses it in its own words).
 fn read_up_to(path: &Path, limit: u64) -> Result<Vec<u8>> {
     use std::io::Read;
-    let f = std::fs::File::open(path).map_err(|e| Error::invalid(format!("cannot read {}: {e}", path.display())))?;
+    let f = open_regular(path).map_err(|e| Error::invalid(format!("cannot read {}: {e}", path.display())))?;
     let mut out = Vec::new();
     f.take(limit).read_to_end(&mut out).map_err(|e| Error::invalid(format!("cannot read {}: {e}", path.display())))?;
     Ok(out)
@@ -350,8 +374,14 @@ fn head_of(path: &Path) -> Result<Vec<u8>> {
 /// kind's own words, without being read, and any other is read only up to the limit (a library
 /// database is not read whole at all).
 pub fn open_any(path: &Path, o: &Options) -> Result<Json> {
-    let size =
-        std::fs::metadata(path).map_err(|e| Error::invalid(format!("cannot read {}: {e}", path.display())))?.len();
+    let meta = std::fs::metadata(path).map_err(|e| Error::invalid(format!("cannot read {}: {e}", path.display())))?;
+    if !meta.is_file() {
+        return Err(Error::invalid(format!(
+            "cannot read {}: it is not a regular file (a pipe, a device or a folder?)",
+            path.display()
+        )));
+    }
+    let size = meta.len();
     match sniff(&head_of(path)?) {
         "library" => library_open(path, o, &Linking::None, None),
         "drp" => {
@@ -428,11 +458,20 @@ pub fn premiere_not_carried(json: &[u8]) -> Vec<String> {
     out
 }
 
+/// The SHA-256 of `bytes`, in lower-case hex.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// What a command writes, to check the destination against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Output {
-    /// A Splice project (JSON).
+    /// A new Splice project (JSON): nothing is replaced, and a file that appears at the name
+    /// while it is written is not replaced either.
     SpliceJson,
+    /// A Splice project (JSON) that may replace an existing Splice project (and nothing else).
+    SpliceJsonReplacing,
     /// A Premiere project.
     Premiere,
 }
@@ -442,7 +481,8 @@ fn is_library_name(name: &str) -> bool {
     n == "project.db" || n.ends_with("-wal") || n.ends_with("-shm") || n.ends_with("-journal")
 }
 
-/// Write `bytes` to `dest` safely: refused when `dest` is (or resolves to, through a symbolic
+/// Write `bytes` to `dest` safely: a [`Output::SpliceJson`] file is new (an existing one is
+/// refused); refused when `dest` is (or resolves to, through a symbolic
 /// link, a hard link, `..` or letter case) any of `inputs`; refused for anything a Resolve library
 /// is made of (this crate never writes libraries) and for an existing file of another kind;
 /// `validate` runs first; the bytes go to a new file beside `dest`, flushed, and replace it with
@@ -454,6 +494,20 @@ pub fn write_output(
     inputs: &[&Path],
     kind: Output,
     validate: &dyn Fn(&[u8]) -> Result<()>,
+) -> Result<()> {
+    write_output_checked(dest, bytes, inputs, kind, validate, &|| Ok(()))
+}
+
+/// [`write_output`], and `before_replace` runs once the new file is complete, right before it is
+/// renamed over `dest`: a refusal there leaves `dest` as it is (the last look at what is about
+/// to be replaced).
+pub fn write_output_checked(
+    dest: &Path,
+    bytes: &[u8],
+    inputs: &[&Path],
+    kind: Output,
+    validate: &dyn Fn(&[u8]) -> Result<()>,
+    before_replace: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
     use std::io::Write;
     let shown = dest.display();
@@ -468,8 +522,15 @@ pub fn write_output(
     let exists = dest
         .try_exists()
         .map_err(|e| Error::invalid(format!("{shown} cannot be inspected ({e}); Splice will not replace it")))?;
+    // Looked at, never opened, before it is known to be a plain file: opening a pipe waits for
+    // the other end.
+    if exists && !std::fs::metadata(dest).is_ok_and(|m| m.is_file()) {
+        return Err(Error::invalid(format!(
+            "{shown} is not a regular file (a pipe, a device or a folder); Splice will not replace it"
+        )));
+    }
     if exists {
-        for input in inputs {
+        for input in inputs.iter().filter(|i| std::fs::metadata(i).is_ok_and(|m| m.is_file())) {
             if same_file::is_same_file(dest, input).unwrap_or(true) {
                 return Err(Error::invalid(format!(
                     "{shown} is the input file ({}); choose another output",
@@ -483,13 +544,13 @@ pub fn write_output(
     }
     if exists {
         let mut head = [0u8; 16];
-        let n = std::fs::File::open(dest)
+        let n = open_regular(dest)
             .and_then(|mut f| std::io::Read::read(&mut f, &mut head))
             .map_err(|e| Error::invalid(format!("{shown} cannot be read ({e}); Splice will not replace it")))?;
         let head = &head[..n];
         let refused = head.starts_with(crate::resolve::source::SQLITE_MAGIC)
             || head.starts_with(b"PK")
-            || (kind == Output::SpliceJson && head.starts_with(&[0x1f, 0x8b]))
+            || (kind != Output::Premiere && head.starts_with(&[0x1f, 0x8b]))
             || (kind == Output::Premiere
                 && !head.is_empty()
                 && !head.starts_with(&[0x1f, 0x8b])
@@ -498,6 +559,20 @@ pub fn write_output(
             return Err(Error::invalid(format!(
                 "{shown} already holds another kind of file; Splice will not replace it"
             )));
+        }
+        match kind {
+            Output::SpliceJson => {
+                return Err(Error::invalid(format!(
+                    "{shown} already exists; Splice will not replace it. Choose a name that is not used (or give \
+                     --replace to replace a Splice project)"
+                )));
+            }
+            Output::SpliceJsonReplacing if !is_splice_project(dest) => {
+                return Err(Error::invalid(format!(
+                    "{shown} is not a Splice project; --replace only replaces one. Choose another name"
+                )));
+            }
+            _ => {}
         }
     }
     validate(bytes)?;
@@ -509,6 +584,7 @@ pub fn write_output(
     let previous = std::fs::metadata(dest).ok();
     let (mut f, temp) = create_temp(&dir, &name)
         .map_err(|e| Error::invalid(format!("cannot write {shown}: {e}; nothing was changed")))?;
+    let mut refused: Option<Error> = None;
     let result = (|| -> std::io::Result<()> {
         f.write_all(bytes)?;
         f.sync_all()?;
@@ -535,13 +611,42 @@ pub fn write_output(
             f.set_permissions(old.permissions())?;
         }
         drop(f);
+        if let Err(e) = before_replace() {
+            refused = Some(e);
+            return Ok(());
+        }
+        // A new file takes its name only if nothing has it (not one that appeared meanwhile).
+        if kind == Output::SpliceJson || !exists {
+            return match crate::resolve::place::move_file_no_replace(&temp, dest) {
+                Ok(()) => Ok(()),
+                Err(crate::resolve::place::MoveError::Exists) => {
+                    refused = Some(Error::invalid(format!(
+                        "{shown} appeared while it was being written; Splice did not replace it. Choose another name"
+                    )));
+                    Ok(())
+                }
+                Err(crate::resolve::place::MoveError::Os(e)) => Err(e),
+            };
+        }
         std::fs::rename(&temp, dest)
     })();
+    if let Some(e) = refused {
+        let _ = std::fs::remove_file(&temp);
+        return Err(e);
+    }
     if let Err(e) = result {
         let _ = std::fs::remove_file(&temp);
         return Err(Error::invalid(format!("cannot write {shown}: {e}; nothing was changed")));
     }
     Ok(())
+}
+
+/// Whether `path` holds a Splice project: a JSON object with a schema version and its clips.
+fn is_splice_project(path: &Path) -> bool {
+    let Ok(bytes) = read_file(path, 1 << 30) else { return false };
+    serde_json::from_slice::<Json>(&bytes).is_ok_and(|v| {
+        v.get("schemaVersion").is_some_and(Json::is_number) && v.get("clips").is_some_and(Json::is_array)
+    })
 }
 
 const TEMP_TAG: &str = ".splice-";

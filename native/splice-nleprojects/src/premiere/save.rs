@@ -44,6 +44,9 @@ struct Ed {
     doc: Document,
     g: Graph,
     seq: usize,
+    /// Transitions at the end of one clip alone, while they wait for that clip's new end:
+    /// [`Ed::transitions_near`] does not find them.
+    tails: HashSet<usize>,
 }
 
 impl Ed {
@@ -288,7 +291,7 @@ impl Ed {
 
     fn transitions_near(&self, track: (bool, usize), at: f64, tolerance: f64) -> Result<Vec<usize>> {
         let mut out = Vec::new();
-        for &t in &self.track(track).transitions {
+        for &t in self.track(track).transitions.iter().filter(|t| !self.tails.contains(t)) {
             let e = &self.doc.root.children[t];
             let tick = |p: &str| -> Result<i64> {
                 match e.find_text(p) {
@@ -302,6 +305,56 @@ impl Ed {
             }
         }
         Ok(out)
+    }
+
+    /// Puts a transition at the end of one clip to where the end is now: `to` is the clip that
+    /// carries it on.
+    fn move_tail(&mut self, tail: &super::read::Tail, old_end: i64, to: (bool, usize), clip: &TrackItem) -> Result<()> {
+        let (start, end) = (self.view().start(clip)?, self.view().end(clip)?);
+        let id = self.doc.root.children[tail.transition].get("ObjectID").unwrap_or("").to_string();
+        let tick = |ed: &Ed, p: &str| -> Result<i64> {
+            ed.doc.root.children[tail.transition].find_text(p).filter(|t| !t.is_empty()).map_or(Ok(0), model::py_int)
+        };
+        let from = tick(self, "TransitionTrackItem/TrackItem/Start")? + end - old_end;
+        let until = tick(self, "TransitionTrackItem/TrackItem/End")? + end - old_end;
+        // A clip that is shorter now than its fade is faded all of it.
+        let cut = (start - from).max(0);
+        let alignment = (tick(self, "TransitionTrackItem/Alignment")? - cut).max(0);
+        if end != old_end || cut > 0 {
+            let inner = self
+                .obj(tail.transition)
+                .find_mut("TransitionTrackItem")
+                .ok_or_else(|| Error::invalid("missing <TransitionTrackItem>"))?;
+            if let Some(a) = inner.find_mut("Alignment") {
+                a.text = Some(alignment.to_string());
+            }
+            let item = inner.find_mut("TrackItem").ok_or_else(|| Error::invalid("missing <TrackItem> element"))?;
+            item.remove_named("Start");
+            if from + cut != 0 {
+                item.insert_leaf_before("End", "Start", &(from + cut).to_string())?;
+            }
+            item.find_mut("End").ok_or_else(|| Error::invalid("missing <End> element"))?.text = Some(until.to_string());
+        }
+        if clip.elem != tail.clip.elem {
+            let core = self.obj(tail.clip.elem).find_mut("ClipTrackItem");
+            if let Some(core) = core
+                && let Some(i) = core
+                    .children
+                    .iter()
+                    .position(|e| e.tag == "TailTransition" && e.get("ObjectRef") == Some(id.as_str()))
+            {
+                core.remove_child_at(i);
+            }
+            super::build::attach_transition_ref(self.obj(clip.elem), "TailTransition", &id)?;
+        }
+        if to != tail.track {
+            let (old, new) = (self.track(tail.track).elem, self.track(to).elem);
+            self.detach_track_item_ref(old, &id, "TransitionItems");
+            super::build::add_track_item_ref(&mut self.doc, new, &id, "TransitionItems")?;
+            self.track_mut(tail.track).transitions.retain(|&t| t != tail.transition);
+            self.track_mut(to).transitions.push(tail.transition);
+        }
+        Ok(())
     }
 
     fn remove_clip(&mut self, track_pos: (bool, usize), clip_index: usize) -> Result<()> {
@@ -416,6 +469,14 @@ pub fn uuid4() -> String {
     b[8] = (b[8] & 0x3f) | 0x80;
     let x: String = b.iter().map(|v| format!("{v:02x}")).collect();
     format!("{}-{}-{}-{}-{}", &x[..8], &x[8..12], &x[12..16], &x[16..20], &x[20..])
+}
+
+/// The SHA-256 of the `.prproj` file a project was opened from (the original it carries), when it
+/// carries one.
+pub fn original_sha256(project: &Json) -> Option<String> {
+    let text = project.get("premiereOriginal")?.as_str().filter(|o| !o.is_empty())?;
+    let raw = base64::engine::general_purpose::STANDARD.decode(text.as_bytes()).ok()?;
+    Some(crate::cli::sha256_hex(&raw))
 }
 
 /// Save `data` (a reference-shaped project) to `.prproj` bytes.
@@ -568,18 +629,17 @@ pub fn save_project_in(data: &Json, roots: &Roots, local: Option<&LocalFiles>) -
         }
         sounds = super::sounds::settle(p, &mut clips, original_project.as_object());
         super::audit::check_unwritten(p, &clips, &original_project, &mut sounds.refused)?;
+        super::audit::check_nests(p, &original_project)?;
         original_clips
             .extend(original_project["clips"].as_array().into_iter().flatten().filter_map(|c| c.as_object().cloned()));
-        let mut ed = Ed { doc, g, seq: index as usize };
+        let mut ed = Ed { doc, g, seq: index as usize, tails: HashSet::new() };
         let timebase = ed.sequence().timebase.ok_or_else(|| Error::invalid("Premiere sequence has no frame rate"))?;
         let current = ed.view().sequence_name(ed.sequence());
+        // A name over 120 characters is cut when it is given, never one that is still what it was.
         let name: String = match p.get("name") {
-            Some(n) if py::truthy(Some(n)) => json_str(n),
+            Some(n) if py::truthy(Some(n)) && json_str(n) != current => json_str(n).chars().take(120).collect(),
             _ => current,
-        }
-        .chars()
-        .take(120)
-        .collect();
+        };
         let elem = ed.sequence().elem;
         match ed.obj(elem).find_mut("Name") {
             Some(e) => e.text = Some(name),
@@ -622,7 +682,7 @@ pub fn save_project_in(data: &Json, roots: &Roots, local: Option<&LocalFiles>) -
         super::build::add_sequence(&mut doc, &name, &fmt)?;
         let g = model::parse(&mut doc)?;
         let seq = g.sequences.len() - 1;
-        Ed { doc, g, seq }
+        Ed { doc, g, seq, tails: HashSet::new() }
     };
     let timebase = ed.sequence().timebase.ok_or_else(|| Error::invalid("Premiere sequence has no frame rate"))?;
     write_sequence_timecode(&mut ed, p, timebase)?;
@@ -1063,7 +1123,10 @@ fn write_markers(ed: &mut Ed, p: &Map<String, Json>) -> Result<()> {
                     b.insert("mStartTime".into(), serde_json::json!({"ticks": when}));
                     changed = true;
                 }
-                if b.get("mComment").and_then(Json::as_str).unwrap_or("") != note {
+                // The note Splice shows is cut at 4000 characters: one that is still what it was
+                // leaves the whole comment as it is.
+                let kept = b.get("mComment").and_then(Json::as_str).unwrap_or("");
+                if kept != note && kept.chars().take(4000).collect::<String>() != note {
                     b.insert("mComment".into(), Json::from(note.clone()));
                     changed = true;
                 }
@@ -1428,6 +1491,12 @@ fn write_clips(
             }
         }
     }
+    // What is at the end of a clip alone goes where that end goes, below; until then nothing else
+    // that is done at a cut touches it.
+    let tails = if is_original { super::read::tails(&ed.view(), ed.sequence())? } else { Vec::new() };
+    let tails: Vec<(super::read::Tail, i64)> =
+        tails.into_iter().map(|t| ed.view().end(&t.clip).map(|end| (t, end))).collect::<Result<_>>()?;
+    ed.tails = tails.iter().map(|(t, _)| t.transition).collect();
     let has_index = |c: &Map<String, Json>| c.contains_key("premiereIndex");
     let key_of = |c: &Map<String, Json>| -> Option<(bool, i64, i64)> {
         let index = c.get("premiereIndex").filter(|v| !v.is_null())?.as_i64()?;
@@ -1464,7 +1533,8 @@ fn write_clips(
                 .iter()
                 .map(|r| r.get("ObjectRef").and_then(|id| by_object.get(id).copied()))
                 .collect();
-            if keys.iter().any(Option::is_none) {
+            // A link of clips Splice does not hold, or of none at all, is not Splice's to change.
+            if keys.is_empty() || keys.iter().any(Option::is_none) {
                 continue;
             }
             let present: Vec<Option<&&Map<String, Json>>> =
@@ -1739,6 +1809,26 @@ fn write_clips(
             opened = as_read.get(&key).copied();
             let (_, cur_track, _) =
                 locate(ed, clip.elem).ok_or_else(|| Error::invalid("Original Premiere clip is unavailable"))?;
+            // A title's transition is not read (it opens as "none"), so a title that says "none"
+            // may be one that never had a say: its transition stays, and a title that is moved or
+            // sent to another track, which would take it away unseen, is refused.
+            let is_title = s(&item, "type") == Some("title");
+            let unseen = is_title
+                && s(&item, "transition").unwrap_or("none") == "none"
+                && !ed.transitions_near((audio, cur_track), secs(ed.view().start(&clip)?), 0.05)?.is_empty();
+            let was_at = secs(ed.view().start(&clip)?);
+            let shift = (num(item.get("start"), 0.0)? - was_at).abs();
+            // (Splice puts a title that lies between two frames on one of them when it opens the
+            // project: nobody moved it, and it stays where it is.)
+            if unseen && shift < 0.5001 / fps {
+                item.insert("start".into(), Json::from(was_at));
+            }
+            if unseen && (index as usize != cur_track || shift >= 0.5001 / fps) {
+                return Err(super::not_saved(&format!(
+                    "Moving the title \"{}\", which has a transition in Premiere that Splice does not show,",
+                    s(&item, "title").unwrap_or("")
+                )));
+            }
             if index as usize != cur_track {
                 let (s0, e0) = (secs(ed.view().start(&clip)?), secs(ed.view().end(&clip)?));
                 for t in ed.transitions_near((audio, cur_track), s0, 0.05)?.into_iter().chain(ed.transitions_near(
@@ -1761,7 +1851,7 @@ fn write_clips(
             }
             let start_now = secs(ed.view().start(&clip)?);
             let want_start = num(item.get("start"), 0.0)?;
-            if s(&item, "transition") == Some("none") || (want_start - start_now).abs() > 0.001 {
+            if (s(&item, "transition") == Some("none") && !is_title) || (want_start - start_now).abs() > 0.001 {
                 for t in ed.transitions_near(pos, start_now, 0.05)? {
                     ed.remove_transition(pos, t)?;
                 }
@@ -2121,6 +2211,51 @@ fn write_clips(
     }
     // Transitions: kept where one of the same kind, length and alignment is there; else written.
     let half = 0.5 / fps;
+    for (tail, old_end) in &tails {
+        let Some((key, _)) = original.iter().find(|(_, c)| c.elem == tail.clip.elem) else { continue };
+        // (A clip Splice does not hold is as it was.)
+        let Some(was) = as_read.get(key) else { continue };
+        // Where the sound or picture the clip ended with is now: a clip that was cut in two ends
+        // with its last piece.
+        let last = |c: &Map<String, Json>| -> Result<f64> {
+            let length = if py::truthy(c.get("reverse")) { 0.0 } else { num(c.get("duration"), 0.0)? };
+            Ok(num(c.get("in"), 0.0)? + length * num(c.get("speed"), 1.0)?)
+        };
+        let ends_as_it_did = |c: &Map<String, Json>| -> Result<bool> {
+            let text = |c: &Map<String, Json>| s(c, "title").unwrap_or("").to_owned();
+            let same = ["mediaId", "type"].iter().all(|k| c.get(*k) == was.get(*k)) && text(c) == text(was);
+            Ok(same && (last(c)? - last(was)?).abs() < half * num(c.get("speed"), 1.0)?.max(1.0))
+        };
+        let kept = clips.iter().position(|c| key_of(c).as_ref() == Some(key));
+        let mut to = kept;
+        if !kept.map_or(Ok(false), |n| ends_as_it_did(&clips[n]))? {
+            for (n, c) in clips.iter().enumerate().filter(|(_, c)| !has_index(c)) {
+                if ends_as_it_did(c)? {
+                    to = Some(n);
+                    break;
+                }
+            }
+        }
+        let Some(to) = to else {
+            // Deleted with its clip.
+            ed.remove_transition(tail.track, tail.transition)?;
+            continue;
+        };
+        let Some((audio, t, i)) = placed.get(&id_of(&clips[to])).and_then(|&e| locate(ed, e)) else { continue };
+        let clip = find_clip(ed, audio, t, i).expect("located");
+        ed.move_tail(tail, *old_end, (audio, t), &clip)?;
+        // One that was put into the cut there takes its place.
+        let end = secs(ed.view().end(&clip)?);
+        for pt in &pending {
+            let there = locate(ed, pt.clip).filter(|(a, u, _)| (*a, *u) == (audio, t));
+            let next = there.and_then(|(a, u, i)| find_clip(ed, a, u, i));
+            if next.map_or(Ok(false), |c| Ok::<_, Error>((secs(ed.view().start(&c)?) - end).abs() < half))? {
+                ed.remove_transition((audio, t), tail.transition)?;
+                break;
+            }
+        }
+    }
+    ed.tails.clear();
     let missing: Vec<(usize, f64)> = (left_out.iter())
         .map(|&n| Ok((n, num(clips[n].get("start"), 0.0)? + num(clips[n].get("duration"), 0.0)?)))
         .collect::<Result<_>>()?;
