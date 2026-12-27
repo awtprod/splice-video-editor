@@ -245,8 +245,71 @@ pub fn keep_original(db: &Path, sha256: &str, folder: &Path) -> Result<(), Strin
     })
 }
 
-/// Opens sequence or timeline `index` of a project (blocking). A library project is kept as it
-/// was opened in `keep` (see [`kept_original`]).
+/// Where the copy of an opened `.drp` goes: named by the SHA-256 it was opened with, beside the
+/// copies of library projects (the same folder, bounds and clean-up: see [`crate::kept`]).
+pub fn kept_drp(folder: &Path, sha256: &str) -> Option<PathBuf> {
+    kept_original(folder, sha256).map(|p| p.with_extension("drp"))
+}
+
+/// The SHA-256 of the `.drp` at `path`, as opening it reports it.
+fn drp_sha256(path: &Path) -> Result<String, String> {
+    let v = splice_nleprojects::cli::open_any(path, &options(0)).map_err(|e| e.to_string())?;
+    v.pointer("/resolveSource/sha256").and_then(Json::as_str).map(str::to_string).ok_or("not a Resolve project".into())
+}
+
+/// Keeps a copy of the `.drp` `drp` as it was opened (`sha256`), in `folder`, for the Resolve save
+/// to seed from. Like [`keep_original`]: private to the user, never rewritten once named, and
+/// not kept when the file is not the version that was opened.
+pub fn keep_drp(drp: &Path, sha256: &str, folder: &Path) -> Result<(), String> {
+    let dest = kept_drp(folder, sha256).ok_or("not a SHA-256")?;
+    if dest.is_file() {
+        return Ok(());
+    }
+    let limit = splice_nleprojects::resolve::source::drp_limit() as u64;
+    let meta = std::fs::metadata(drp).map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() > limit {
+        return Err("not a project file of a size Splice opens".into());
+    }
+    crate::kept::private_folder(folder).map_err(|e| e.to_string())?;
+    // `resolve-<pid>-<n>.drp` until it is checked and named: a leftover is cleaned up with the rest.
+    let copy = folder.join(format!("resolve-{}-drp.drp", std::process::id()));
+    let _ = std::fs::remove_file(&copy);
+    let made = (|| -> Result<(), String> {
+        let mut from = std::fs::File::open(drp).map_err(|e| e.to_string())?;
+        let mut to = std::fs::File::create(&copy).map_err(|e| e.to_string())?;
+        crate::kept::private_file(&copy).map_err(|e| e.to_string())?;
+        // Bounded: the file may be growing while it is read.
+        let copied =
+            std::io::copy(&mut std::io::Read::take(&mut from, limit + 1), &mut to).map_err(|e| e.to_string())?;
+        if copied > limit {
+            return Err("the project file grew past the size Splice opens".into());
+        }
+        to.sync_all().map_err(|e| e.to_string())?;
+        if drp_sha256(&copy)? != sha256 {
+            return Err("the project changed since it was read".into());
+        }
+        std::fs::rename(&copy, &dest).map_err(|e| e.to_string())
+    })();
+    if made.is_err() {
+        let _ = std::fs::remove_file(&copy);
+    }
+    made
+}
+
+/// Checks the kept `.drp` `kept` is the version the project carries (`sha256`).
+pub fn verify_kept_drp(kept: &Path, sha256: &str) -> Result<(), String> {
+    let same = drp_sha256(kept).is_ok_and(|d| d == sha256);
+    if same {
+        Ok(())
+    } else {
+        Err("Splice's copy of the .drp this project was opened from is damaged or is not the version that was \
+             opened. Open the .drp again."
+            .into())
+    }
+}
+
+/// Opens sequence or timeline `index` of a project (blocking). A library project, or a `.drp`, is
+/// kept as it was opened in `keep` (see [`kept_original`], [`kept_drp`]).
 pub fn open(path: &Path, index: i64, keep: Option<&Path>) -> Result<Opened, String> {
     let kind = kind_of(path)?;
     let mut value =
@@ -255,11 +318,19 @@ pub fn open(path: &Path, index: i64, keep: Option<&Path>) -> Result<Opened, Stri
         splice_nleprojects::premiere::mark_cuts(&mut value);
     }
     if let (Kind::Resolve, Some(folder)) = (kind, keep)
-        && path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("project.db"))
         && let Some(sha) = value.pointer("/resolveSource/sha256").and_then(Json::as_str)
-        && let Err(e) = keep_original(path, sha, folder)
     {
-        log::warn!("no copy of {} kept for a Resolve save: {e}", splice_media::redact::Redacted(path));
+        let name_is = |n: &str| path.file_name().is_some_and(|f| f.eq_ignore_ascii_case(n));
+        let kept = if name_is("project.db") {
+            Some(keep_original(path, sha, folder))
+        } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("drp")) {
+            Some(keep_drp(path, sha, folder))
+        } else {
+            None
+        };
+        if let Some(Err(e)) = kept {
+            log::warn!("no copy of {} kept for a Resolve save: {e}", splice_media::redact::Redacted(path));
+        }
     }
     let mut notes = strings(value.get("compatibilityWarnings"));
     let imported = splice_model::migrate::import_reference(&value, splice_model::migrate::ImportOptions::default())
@@ -347,9 +418,27 @@ pub fn premiere_backup(path: &Path) -> PathBuf {
 /// rename; the first time, `dest` is copied aside first ([`premiere_backup`]). A refusal writes
 /// nothing.
 pub fn save_premiere(project: &ValidProject, dest: &Path, index: i64) -> Result<PathBuf, String> {
+    save_premiere_in(project, dest, index, None)
+}
+
+/// [`save_premiere`] for a project whose folder is `base` (relative media paths are under it;
+/// else the Premiere project's own folder). A media item's own file is the file written, as the
+/// desktop editor holds it (nothing is written beside it: the project only names the file).
+pub fn save_premiere_in(
+    project: &ValidProject,
+    dest: &Path,
+    index: i64,
+    base: Option<&Path>,
+) -> Result<PathBuf, String> {
     let value = splice_model::migrate::export_reference(project);
-    let bytes = splice_nleprojects::premiere::save_project(&value, &splice_nleprojects::cli::Roots::default())
-        .map_err(|e| format!("Premiere cannot take this project: {e}"))?;
+    let folder = std::path::absolute(dest).ok().and_then(|d| d.parent().map(Path::to_path_buf));
+    let local = splice_nleprojects::cli::LocalFiles {
+        base: base.map(Path::to_path_buf).or_else(|| folder.clone()),
+        project_dir: folder,
+    };
+    let bytes =
+        splice_nleprojects::premiere::save_project_in(&value, &splice_nleprojects::cli::Roots::default(), Some(&local))
+            .map_err(|e| format!("Premiere cannot take this project: {e}"))?;
     ensure_backup(dest)?;
     let check = |b: &[u8]| splice_nleprojects::premiere::open_project(b, index, &Default::default()).map(|_| ());
     splice_nleprojects::cli::write_output(dest, &bytes, &[], splice_nleprojects::cli::Output::Premiere, &check)

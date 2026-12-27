@@ -19,7 +19,8 @@ Whatever the route, **nothing is dropped silently**. Every route produces a repo
 - Splice reads and writes Premiere's gzip-compressed project graph. Open a multi-sequence project and pick a sequence in the sequence selector.
 - When it saves an existing project, Splice keeps the original graph and changes only what you edited. Native objects that Splice cannot edit or render survive the round trip; **File → Project compatibility…** lists the effects and sources it flags.
 - The Linux test suite compares timing with Adobe-authored reference data and checks that unchanged native objects survive round trips in projects with multicam, nested sequences, proxies, titles, wipes, audio automation and retiming. The bundled sample project was opened, edited and saved in Premiere Pro 27.0 on macOS, and Splice reopened Adobe's saved copy.
-- For newly placed media with several audio streams, choose a stream or the default stereo routing in the source monitor. The Premiere save keeps the camera picture and creates linked 24-bit PCM audio; move that generated audio with the originals.
+- Media you add in Splice and place can be saved back into the Premiere project when it is an H.264, HEVC or ProRes `.mp4` or `.mov` movie. The Premiere project names the file where it is (as a path relative to the project and an absolute one); Splice writes nothing beside your media and no audio files. Names with spaces, `%`, `#`, `?` or other alphabets are taken as they are. Only the movie's index is read, so a camera original of any size is quick to add. A file Splice cannot add (a sound file, a still, another codec, a movie with several audio streams, or a file that is missing) refuses the save and names the file and the reason; nothing is written. A proxy attached to a clip is never written in place of its original.
+- Linking media Premiere already has to another file is not saved: the save is refused naming the media. Relink it in Premiere.
 - Multicam clips must be flattened before a Premiere save (Splice refuses otherwise). When a Premiere save reports a setting it cannot write, save a Splice working project to keep the edit.
 
 ## Exporting a timeline
@@ -152,6 +153,8 @@ What comes in:
 
 **File → Save to Resolve library…** writes your cut as **a new project** in a Resolve disk library, for the colorist to open from Resolve's Project Manager. There is no `.drp` export; use FCPXML to reach other editors.
 
+A project opened from a `.drp` is saved from a private copy of the `.drp` that Splice keeps when you open it (in Splice's settings folder, readable by you alone; a copy no recent project refers to goes after 30 days, and the folder is held under 2 GB, as for library projects). That way of saving is not proven against Resolve yet, so **Check** and **Save new project** need **Allow changes not yet proven against Resolve** ticked, and the library must hold one Resolve 21 project to take the database layout from. If the copy is gone or is not the version you opened, open the `.drp` again.
+
 Safety rules (each has a test):
 
 - **An existing project is never modified or replaced.** The name must be new (compared the way Windows compares names) and valid on Windows.
@@ -164,7 +167,7 @@ What is written:
 | Written | Written only if you allow it (reported) | Reported, not written |
 |---|---|---|
 | Trims, moves, reorders, deletions; inserted clips from pool media; picture–sound links | New media of kinds Resolve has not been verified to take (**Allow media kinds Resolve has not been verified to take**) | Titles and other Splice-only clips; copies of Resolve generators, titles, compound and multicam clips |
-| New media of verified kinds: H.264 MP4 with PCM, 24-bit WAV, ProRes 422 HQ, RGBA PNG, MP3 44.1 kHz | Track lock / hide / mute, Position X, and a project converted from a `.drp` (**Allow changes whose bytes are not proven**) | Speed changes, ramps, reverse, keyframes, Splice grades and LUTs, zoom, Y, rotation, opacity, clip fades, clip pan, effects |
+| New media of verified kinds: H.264 MP4 with PCM, 24-bit WAV, ProRes 422 HQ, RGBA PNG, MP3 44.1 kHz | Track lock / hide / mute, Position X, and a project converted from a `.drp` (**Allow changes not yet proven against Resolve**) | Speed changes, ramps, reverse, keyframes, Splice grades and LUTs, zoom, Y, rotation, opacity, clip fades, clip pan, effects |
 | Disabled picture clips; clip volume in dB | | Picture transitions and fades; sound crossfades outside the tested range |
 | Sound crossfades: Cross Fade 0 dB / +3 dB, centred, 2–16 frames, at 29.97 fps | | New tracks; markers; captions; resolution and frame-rate changes; In/Out marks; track gain, pan and solo; renames of clips and media |
 | Timeline and track renames; start timecode | | Deleting a clip that carries Resolve work (grade, Fusion, effects, markers): the clip is kept and reported |
