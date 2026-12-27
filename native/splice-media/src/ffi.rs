@@ -976,7 +976,6 @@ pub(crate) fn read_only(input: &mut ff::format::context::Input, keep: usize) {
     }
 }
 
-/// Whether the codec is intra-only (every frame a keyframe: ProRes, DNxHR, ...).
 /// The names of FFmpeg's sound decoders, as its `codec_whitelist` takes them.
 pub(crate) fn sound_decoders() -> &'static str {
     static NAMES: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -999,6 +998,7 @@ pub(crate) fn sound_decoders() -> &'static str {
     })
 }
 
+/// Whether the codec is intra-only (every frame a keyframe: ProRes, DNxHR, ...).
 pub(crate) fn codec_intra_only(id: ff::codec::Id) -> bool {
     codec_has(id, 1 << 0) // AV_CODEC_PROP_INTRA_ONLY
 }

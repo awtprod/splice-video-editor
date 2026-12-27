@@ -117,13 +117,15 @@ fn open_sound(
     let open = |extra: &[(&str, &str)]| {
         crate::input::open_with_options(path, options, &crate::input::Interrupter::default(), extra)
     };
+    // (Read before it is opened: what is found out must not be kept under a file that replaces it now.)
+    let id = if wanted.is_none() { FileIdentity::of(path).ok() } else { None };
     if !options.whole_probe {
         let mut extra = extra.to_vec();
         // (And without the pictures it reads to guess their rate.)
         extra.extend([("codec_whitelist", crate::ffi::sound_decoders()), ("fpsprobesize", "0")]);
         let input = open(&extra)?;
         let sounds = || input.streams().filter(|s| s.parameters().medium() == ff::media::Type::Audio);
-        let known = || FileIdentity::of(path).ok().and_then(|id| BEST.lock().ok()?.as_ref()?.get(&id).copied());
+        let known = || BEST.lock().ok()?.as_ref()?.get(&id?).copied();
         let stream = match (wanted, sounds().count()) {
             (None, 0) if is_mov(&input) => return Err(Error::NoAudio),
             (Some(i), _) => Some(i),
@@ -141,9 +143,7 @@ fn open_sound(
         Some(i) => i,
         None => input.streams().best(ff::media::Type::Audio).ok_or(Error::NoAudio)?.index(),
     };
-    if wanted.is_none()
-        && let (Ok(id), Ok(mut best)) = (FileIdentity::of(path), BEST.lock())
-    {
+    if let (Some(id), Ok(mut best)) = (id, BEST.lock()) {
         best.get_or_insert_default().insert(id, stream);
     }
     Ok((input, stream))

@@ -353,8 +353,8 @@ pub struct ExportReport {
     /// Frames written per second of wall time.
     pub fps: f64,
     /// Mean milliseconds per frame: render (plan, decode, upload, composite and plane conversion
-    /// submitted), planes (waiting for a frame's read-back, which overlaps the next frame's
-    /// render), encode (hand-over and encoding).
+    /// submitted), planes (all the render then waited for, with as many frames under way as may be),
+    /// encode (hand-over and encoding, on a thread of its own).
     pub render_ms: f64,
     pub planes_ms: f64,
     pub encode_ms: f64,
