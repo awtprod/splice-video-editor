@@ -75,10 +75,12 @@ fn cp437(bytes: &[u8]) -> String {
 /// so the record is also looked for where it normally sits, just before the locator.
 fn zip64_end(data: &[u8], e: usize) -> Result<usize, ZipError> {
     let locator = e - 20;
+    // (The record is 56 bytes at least, and what it says of its size reaches the locator exactly.)
     let fits = |at: usize| {
-        u32_at(data, at) == Some(0x0606_4b50)
-            && u64_at(data, at + 4).and_then(|n| usize::try_from(n).ok()).and_then(|n| n.checked_add(12))
-                == locator.checked_sub(at)
+        locator
+            .checked_sub(at)
+            .filter(|&span| span >= 56)
+            .is_some_and(|span| u32_at(data, at) == Some(0x0606_4b50) && u64_at(data, at + 4) == Some(span as u64 - 12))
     };
     let declared = u64_at(data, e - 12).and_then(|z| usize::try_from(z).ok());
     declared

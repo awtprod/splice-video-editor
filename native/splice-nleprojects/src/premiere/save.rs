@@ -548,6 +548,8 @@ pub fn save_project_in(data: &Json, roots: &Roots, local: Option<&LocalFiles>) -
     let is_original = original.is_some();
     // Where each media item of the original pointed (by its id), to see a relink.
     let mut original_paths: HashMap<String, String> = HashMap::new();
+    // The original's clips as Splice read them, to see what was changed or taken off.
+    let mut original_clips: Vec<Map<String, Json>> = Vec::new();
     let mut sounds;
     let mut ed = if is_original && !g.sequences.is_empty() {
         let index = num(p.get("premiereSequence"), 0.0)? as i64;
@@ -566,6 +568,8 @@ pub fn save_project_in(data: &Json, roots: &Roots, local: Option<&LocalFiles>) -
         }
         sounds = super::sounds::settle(p, &mut clips, original_project.as_object());
         super::audit::check_unwritten(p, &clips, &original_project, &mut sounds.refused)?;
+        original_clips
+            .extend(original_project["clips"].as_array().into_iter().flatten().filter_map(|c| c.as_object().cloned()));
         let mut ed = Ed { doc, g, seq: index as usize };
         let timebase = ed.sequence().timebase.ok_or_else(|| Error::invalid("Premiere sequence has no frame rate"))?;
         let current = ed.view().sequence_name(ed.sequence());
@@ -637,6 +641,7 @@ pub fn save_project_in(data: &Json, roots: &Roots, local: Option<&LocalFiles>) -
         roots,
         local,
         &original_paths,
+        &original_clips,
         requested_fps,
         is_original,
         &mut refused,
@@ -1391,6 +1396,7 @@ fn write_clips(
     roots: &Roots,
     local: Option<&LocalFiles>,
     original_paths: &HashMap<String, String>,
+    original_clips: &[Map<String, Json>],
     fps: f64,
     is_original: bool,
     refused: &mut Vec<super::sounds::Refusal>,
@@ -1430,6 +1436,8 @@ fn write_clips(
     let id_of = |c: &Map<String, Json>| c.get("id").map(json_str).unwrap_or_default();
     let incoming: HashMap<(bool, i64, i64), &Map<String, Json>> =
         clips.iter().filter_map(|c| key_of(c).map(|k| (k, c))).collect();
+    let as_read: HashMap<(bool, i64, i64), &Map<String, Json>> =
+        original_clips.iter().filter_map(|c| key_of(c).map(|k| (k, c))).collect();
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     for (n, c) in clips.iter().enumerate() {
         if let Some(g) = s(c, "linkGroup").filter(|g| !g.is_empty()) {
@@ -1715,8 +1723,10 @@ fn write_clips(
             linked_placements.insert(v, pv);
             linked_placements.insert(a, pa);
         }
-        // What Splice read from the clip when it opened (for what the user took off).
-        let mut opened: Option<Map<String, Json>> = None;
+        // What Splice read from the clip when it opened: only what differs from that is the user's.
+        // (Of a nested sequence or a generator that is little: its levels, colour and animation in
+        // Premiere are not read, and stay.)
+        let mut opened: Option<&Map<String, Json>> = None;
         let clip = if let Some(c) = linked_placements.get(&n) {
             c.clone()
         } else if is_original && has_index(&item) {
@@ -1726,7 +1736,7 @@ fn write_clips(
             }
             let clip =
                 original.get(&key).cloned().ok_or_else(|| Error::invalid("Original Premiere clip is unavailable"))?;
-            opened = Some(ed.view().read_extended(&clip)?);
+            opened = as_read.get(&key).copied();
             let (_, cur_track, _) =
                 locate(ed, clip.elem).ok_or_else(|| Error::invalid("Original Premiere clip is unavailable"))?;
             if index as usize != cur_track {
@@ -2006,7 +2016,7 @@ fn write_clips(
                     "Premiere export cannot combine this camera clip and track gain above 200%.",
                 ));
             }
-            super::effects_write::apply(ed_parts(ed), &comp, &Map::new(), vol)?;
+            super::effects_write::apply(ed_parts(ed), &comp, &Map::new(), vol, None)?;
             let comp_now = locate(ed, comp.elem).and_then(|(a, t, i)| find_clip(ed, a, t, i)).unwrap_or(comp.clone());
             super::effects_write::apply_extended(ed_parts(ed), &comp_now, &audio_item)?;
             item.insert("fadeIn".into(), Json::from(0));
@@ -2030,10 +2040,10 @@ fn write_clips(
         }
         let empty = Map::new();
         let color = item.get("color").and_then(Json::as_object).unwrap_or(&empty);
-        if let Some(opened) = &opened {
+        if let Some(opened) = opened {
             super::effects_write::take_off(ed_parts(ed), &clip, opened, &item)?;
         }
-        super::effects_write::apply(ed_parts(ed), &clip, color, num(item.get("volume"), 100.0)?)?;
+        super::effects_write::apply(ed_parts(ed), &clip, color, num(item.get("volume"), 100.0)?, opened)?;
         let clip_now = locate(ed, clip.elem).and_then(|(a, t, i)| find_clip(ed, a, t, i)).unwrap_or(clip.clone());
         super::effects_write::apply_extended(ed_parts(ed), &clip_now, &item)?;
         let style = s(&item, "transition").unwrap_or("none");

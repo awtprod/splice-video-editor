@@ -281,11 +281,33 @@ pub fn take_off(mut p: Parts, clip: &TrackItem, original: &Map<String, Json>, it
     Ok(())
 }
 
-/// `premiere_effects.apply`.
-pub fn apply(mut p: Parts, clip: &TrackItem, color: &Map<String, Json>, volume: f64) -> Result<()> {
+/// `premiere_effects.apply`. A colour or volume that is as it was in `opened` (the clip as Splice read
+/// it) is not written: nobody changed it, and what Premiere has may be something Splice did not read.
+pub fn apply(
+    mut p: Parts,
+    clip: &TrackItem,
+    color: &Map<String, Json>,
+    volume: f64,
+    opened: Option<&Map<String, Json>>,
+) -> Result<()> {
     let clip = current(&p, clip.elem);
     let (cur, old_volume) = view(&p).read_effects(&clip)?;
     let get = |k: &str, d: f64| -> Result<f64> { num(color.get(k).or(None), d) };
+    let mut same = Vec::new();
+    for (k, d) in [
+        ("exposure", 0.0),
+        ("brightness", 100.0),
+        ("contrast", 100.0),
+        ("saturation", 100.0),
+        ("temperature", 0.0),
+        ("tint", 0.0),
+    ] {
+        let Some(opened) = opened else { break };
+        if num(opened.get("color").and_then(|c| c.get(k)), d)? == get(k, d)? {
+            same.push(k);
+        }
+    }
+    let changed = |k: &str| !same.contains(&k);
     let exposure = get("exposure", 0.0)?;
     if !exposure.is_finite() || !(-4.0..=4.0).contains(&exposure) {
         return Err(Error::invalid("Invalid exposure"));
@@ -299,7 +321,7 @@ pub fn apply(mut p: Parts, clip: &TrackItem, color: &Map<String, Json>, volume: 
             return Err(Error::invalid("Invalid brightness"));
         }
         let current_brightness = cur.get("brightness").and_then(Json::as_f64).unwrap_or(0.0);
-        if (brightness - current_brightness).abs() > 1e-5 {
+        if changed("brightness") && (brightness - current_brightness).abs() > 1e-5 {
             let layer = match layer {
                 Some(l) => l,
                 None => attach(&mut p, clip.elem, "lumetri", Some(BRIGHTNESS_NAME), lumetri.as_ref().map(|l| l.elem))?,
@@ -312,13 +334,16 @@ pub fn apply(mut p: Parts, clip: &TrackItem, color: &Map<String, Json>, volume: 
             ("Saturation", get("saturation", 100.0)?, 100.0),
             ("Temperature", get("temperature", 0.0)?, 0.0),
             ("Tint", get("tint", 0.0)?, 0.0),
-        ];
-        if lumetri.is_some() || values.iter().any(|(_, v, d)| (v - d).abs() > 1e-5) {
-            if lumetri.is_none() {
+        ]
+        .map(|(name, value, default)| (name, value, default, changed(&name.to_lowercase())));
+        if lumetri.is_some() || values.iter().any(|(_, v, d, changed)| *changed && (v - d).abs() > 1e-5) {
+            // (An effect that is only now put on has values of its own: all of them are written.)
+            let new = lumetri.is_none();
+            if new {
                 lumetri = Some(attach(&mut p, clip.elem, "lumetri", None, None)?);
             }
             let l = lumetri.expect("set");
-            for (name, value, default) in values {
+            for (name, value, default, _) in values.into_iter().filter(|(.., changed)| new || *changed) {
                 let now = view(&p).value(Some(&l), name, N::F(default))?.f();
                 if (now - value).abs() > 1e-5 {
                     set_color_parameter(&mut p, &l, name, value)?;
@@ -327,6 +352,9 @@ pub fn apply(mut p: Parts, clip: &TrackItem, color: &Map<String, Json>, volume: 
         }
     }
     let old_volume = old_volume.as_f64().unwrap_or(100.0);
+    if opened.is_some_and(|o| num(o.get("volume"), 100.0).is_ok_and(|was| was == volume)) {
+        return Ok(());
+    }
     if p.doc.root.children[clip.elem].tag == "AudioClipTrackItem" && (volume - old_volume).abs() > 0.00001 {
         let clip = current(&p, clip.elem);
         let comp = match view(&p).volume_component(&clip).cloned() {

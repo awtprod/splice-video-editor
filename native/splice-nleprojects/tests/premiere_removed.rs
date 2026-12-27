@@ -273,3 +273,69 @@ fn keyframes_taken_off_a_clip_that_was_moved_are_gone_too() {
     assert!(c.get("keyframes").is_none_or(|k| k.get("scale").is_none() && k.get("opacity").is_none()), "{c}");
     assert!(near(&c["transform"]["scale"], 140.0) && near(&c["opacity"], 80.0), "{c}");
 }
+
+fn save_bytes(p: &Value) -> Vec<u8> {
+    let project = import_reference(p, ImportOptions::default()).and_then(|i| i.valid()).expect("valid");
+    save_project(&export_reference(&project), &Roots::default()).expect("saves")
+}
+
+/// Nested sequences and generators are read without their levels, colour and animation: what
+/// Premiere has there was not "taken off" by anybody, and an unchanged save leaves it.
+#[test]
+fn what_splice_does_not_show_of_nested_sequences_and_generators_is_left_as_it_is() {
+    let settings: [(&str, &str, Value); 9] = [
+        ("video", "opacity keys", json!({"keyframes": {"opacity": keys(&[(0.1, 20.0), (0.5, 90.0)])}})),
+        ("video", "scale keys", json!({"keyframes": {"scale": keys(&[(0.1, 120.0), (0.5, 90.0)])}})),
+        ("video", "opacity", json!({"opacity": 40})),
+        ("video", "scale", json!({"transform": {"scale": 130}})),
+        ("video", "colour", json!({"color": {"exposure": 1, "contrast": 120}})),
+        ("video", "brightness", json!({"color": {"brightness": 140}})),
+        ("audio", "volume", json!({"volume": 60})),
+        ("audio", "fades", json!({"fadeIn": 0.3, "fadeOut": 0.2})),
+        ("audio", "volume keys", json!({"keyframes": {"volume": keys(&[(0.0, 50.0), (0.4, 80.0)])}})),
+    ];
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let read = |bytes: &[u8], index| open_project(bytes, index, &OpenOptions::default()).expect("opens");
+    // A nested sequence that is there, and a generator placed on the timeline.
+    let nested = (std::fs::read(dir.join("74_subsequence.prproj")).unwrap(), 1);
+    let generator = {
+        let mut p = read(&std::fs::read(dir.join("34_generators.prproj")).unwrap(), 0);
+        let made =
+            p["media"].as_array().unwrap().iter().find(|m| !m["nativeGenerator"].is_null()).unwrap()["id"].clone();
+        p["clips"].as_array_mut().unwrap().push(json!({"id": "made", "mediaId": made, "type": "video", "track": 3,
+            "start": 0, "duration": 2, "in": 0, "title": "", "color": {}, "volume": 100, "transition": "none"}));
+        (save_bytes(&p), 0)
+    };
+    let mut wrong = Vec::new();
+    let mut tried = 0;
+    for (name, (project, index)) in [("nested", &nested), ("generator", &generator)] {
+        for (kind, what, set) in &settings {
+            let mut p = read(project, *index);
+            let media = p["media"].clone();
+            let bare = |c: &Value| {
+                let m = media.as_array().unwrap().iter().find(|m| m["id"] == c["mediaId"]);
+                c["type"] == **kind
+                    && m.is_some_and(|m| !m["nestedSequence"].is_null() || !m["nativeGenerator"].is_null())
+            };
+            let mut some = false;
+            for c in p["clips"].as_array_mut().unwrap().iter_mut().filter(|c| bare(c)) {
+                some = true;
+                for (k, v) in set.as_object().unwrap() {
+                    c[k] = v.clone();
+                }
+            }
+            if !some {
+                continue;
+            }
+            tried += 1;
+            let bytes = save_bytes(&p);
+            let before = animation_lines(&bytes);
+            assert_ne!(before, animation_lines(project), "{name}, {what}: it was written");
+            let after = animation_lines(&save_bytes(&read(&bytes, *index)));
+            if before != after {
+                wrong.push(format!("{name}: {what}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty() && tried == 15, "{tried} tried, changed by an unchanged save: {wrong:?}");
+}

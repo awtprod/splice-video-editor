@@ -391,6 +391,15 @@ fn a_hostile_zip64_locator_is_refused_without_a_panic() {
     let record = locator - 56;
     d[record..record + 4].copy_from_slice(&[0; 4]);
     assert!(zip::members(&d, 100).is_err());
+    // A whole archive in the comment, its record past the locator: that is none of this one.
+    for size in [u64::MAX, u64::MAX - 11, 44, 0] {
+        let mut comment = good[..record + 56].to_vec();
+        comment[record + 4..record + 12].copy_from_slice(&size.to_le_bytes());
+        let mut d = stored_zip(&entries, true, b"", &comment);
+        d[record..record + 4].copy_from_slice(&[0; 4]);
+        d[locator + 8..locator + 16].copy_from_slice(&((good.len() + record) as u64).to_le_bytes());
+        assert!(zip::members(&d, 100).is_err(), "a record after the locator, of {size}");
+    }
     // Hostile numbers inside the record.
     for field in [32usize, 40, 48] {
         for hostile in [u64::MAX, u64::MAX - 40, 1 << 63] {
