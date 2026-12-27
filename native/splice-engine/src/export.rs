@@ -628,11 +628,24 @@ pub fn export(
     gpu: &Gpu,
     project: &Project,
     path: &Path,
+    options: ExportOptions,
+) -> Result<ExportReport> {
+    // A vendor RAW decoder running for this export stops with it, and the engine's own stop
+    // (the player's) is back as it was when the export is over, whichever way it ends.
+    let before = std::mem::replace(&mut engine.raw.cancel, options.cancel.clone());
+    let result = export_to(engine, gpu, project, path, options);
+    engine.raw.cancel = before;
+    result
+}
+
+fn export_to(
+    engine: &mut Engine,
+    gpu: &Gpu,
+    project: &Project,
+    path: &Path,
     mut options: ExportOptions,
 ) -> Result<ExportReport> {
     let started = Instant::now();
-    // A vendor RAW decoder running for this export stops with it.
-    engine.raw.cancel = options.cancel.clone();
     let seq = plan::sequence(project, &options.sequence)?;
     let (first, stop) = export_range(seq, options.range)?;
     check_footage(engine, seq, first, stop)?;
