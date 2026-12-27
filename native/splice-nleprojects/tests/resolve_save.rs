@@ -1261,6 +1261,7 @@ fn a_file_the_project_already_holds_can_be_added_again() {
         "duration": 15.0 / fps, "in": 0, "mediaId": "take", "speed": 1}));
     let mut payload = fx.payload(&project, "Again", true);
     payload["allow"] = json!({"unverifiedMedia": true});
+    payload["pathMap"] = json!([{"from": fx.snd.parent().unwrap().to_string_lossy(), "to": "E:\\Show"}]);
     assert_eq!(fx.save(&payload, Hooks::default()).unwrap()["written"], json!(true));
 }
 
