@@ -425,16 +425,19 @@ fn replace_non_finite(text: &str) -> String {
     while i < bytes.len() {
         let b = bytes[i];
         if in_string {
-            out.push(b as char);
-            if b == b'\\' && i + 1 < bytes.len() {
-                out.push(bytes[i + 1] as char);
-                i += 2;
+            // whole characters, so that text outside ASCII is copied as it is
+            let len = utf8_len(b);
+            out.push_str(&text[i..i + len]);
+            i += len;
+            if b == b'\\' && i < bytes.len() {
+                let escaped = utf8_len(bytes[i]);
+                out.push_str(&text[i..i + escaped]);
+                i += escaped;
                 continue;
             }
             if b == b'"' {
                 in_string = false;
             }
-            i += 1;
             continue;
         }
         if b == b'"' {
@@ -1264,5 +1267,12 @@ mod tests {
         let v = loads(r#"{"a": NaN, "b": [Infinity, -Infinity], "c": "NaN in text"}"#).unwrap();
         assert!(number(&v["a"], 7.0, f64::NEG_INFINITY, f64::INFINITY) == 7.0);
         assert_eq!(v["c"], "NaN in text");
+    }
+
+    #[test]
+    fn text_outside_ascii_survives_beside_non_finite_literals() {
+        let v = loads(r#"{"name": "Café \\ 🎬 \" NaN é", "x": NaN}"#).unwrap();
+        assert_eq!(v["name"], "Café \\ 🎬 \" NaN é");
+        assert_eq!(v["x"], "NaN");
     }
 }

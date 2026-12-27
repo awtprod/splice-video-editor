@@ -1416,6 +1416,21 @@ pub fn write(cut: &mut Cut) -> Result<String> {
 
 // -- import -----------------------------------------------------------------------------------
 
+/// The frames from the start of a transition to its cut: the cut point the file records, else the
+/// one its alignment says (the middle of an odd length is its lower frame), within the transition.
+/// The outgoing clip's end and the incoming clip's start both use this, so they meet.
+fn transition_before(cut_ticks: Option<i64>, alignment: &str, length: i128, rate: &Q) -> BigInt {
+    let before = match cut_ticks {
+        Some(ticks) => ratio::round_half_even(&(qr(ticks, TICKS) * rate)),
+        None => BigInt::from(match alignment {
+            "start" | "start-black" => 0,
+            "end" | "end-black" => length,
+            _ => length.div_euclid(2),
+        }),
+    };
+    std::cmp::min(BigInt::from(length), std::cmp::max(BigInt::zero(), before))
+}
+
 /// `_int(element, tag)`: `None` for a missing or blank value, else `int(float(text))` within ±10^18.
 fn int_in(element: &Element, tag: &str) -> Result<Option<i64>> {
     let Some(value) = element.findtext(tag) else {
@@ -1815,15 +1830,7 @@ impl<'a, 'b> Reader<'a, 'b> {
                 let alignment = py::strip(or(&lead.findtext("alignment"), "center")).to_string();
                 let length = std::cmp::max(1, lead_end - lead_start);
                 let length_q = Q::from_integer(BigInt::from(length));
-                let before = match cut_ticks {
-                    Some(ticks) => qi(&ratio::round_half_even(&(qr(ticks, TICKS) * &self.rate))),
-                    None => match alignment.as_str() {
-                        "start" | "start-black" => Q::zero(),
-                        "end" | "end-black" => length_q.clone(),
-                        _ => &length_q / q(2),
-                    },
-                };
-                let before = ratio::min(&length_q, &ratio::max(&Q::zero(), &before));
+                let before = qi(&transition_before(cut_ticks, &alignment, length, &self.rate));
                 let cut = Q::from_integer(BigInt::from(lead_start)) + &before;
                 let frames = cut - q(start);
                 self.trim_head(at, &frames);
@@ -1852,16 +1859,7 @@ impl<'a, 'b> Reader<'a, 'b> {
                 let cut_ticks = int_in(trail, "cutPointTicks")?;
                 let length = std::cmp::max(1, trail_end - trail_start);
                 let alignment = py::strip(or(&trail.findtext("alignment"), "center")).to_string();
-                let before: BigInt = match cut_ticks {
-                    Some(ticks) => ratio::round_half_even(&(qr(ticks, TICKS) * &self.rate)),
-                    None => BigInt::from(match alignment.as_str() {
-                        "start" => 0,
-                        "end" | "end-black" => length,
-                        _ => length.div_euclid(2),
-                    }),
-                };
-                let length_big = BigInt::from(length);
-                let bounded = std::cmp::min(length_big, std::cmp::max(BigInt::zero(), before));
+                let bounded = transition_before(cut_ticks, &alignment, length, &self.rate);
                 let cut = BigInt::from(trail_start) + bounded;
                 let frames = BigInt::from(end) - cut;
                 self.trim_tail(at, &qi(&frames));

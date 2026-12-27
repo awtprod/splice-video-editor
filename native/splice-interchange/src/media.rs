@@ -657,23 +657,17 @@ impl MediaRoots {
 
     /// `_playable(path)`: the Splice URL of a file inside Splice's own media folders, else empty.
     pub fn playable(&self, path: &str) -> String {
-        if path.is_empty()
-            || !is_absolute_path(path)
-            || path.starts_with("\\\\")
-            || path.chars().take(3).any(|c| c == ':')
-        {
-            return String::new();
-        }
-        let normal = normalize(path);
+        let windows = cfg!(windows);
+        let Some(path) = local_path_text(path, windows) else { return String::new() };
         for (prefix, base) in
             [("/assets/", self.app_root.as_ref().map(|r| r.join("assets"))), ("/media/", self.media_root.clone())]
         {
             let Some(base) = base else { continue };
-            let base_text = base.to_string_lossy().into_owned();
-            if !normal.starts_with(&format!("{base_text}{}", std::path::MAIN_SEPARATOR)) {
+            // Only a path that names the folder is looked at, so a path on a slow mount is never touched.
+            if !lexically_inside(&path, &splice_model::paths::plain(&base).to_string_lossy(), windows) {
                 continue;
             }
-            let Some(resolved) = resolve(Path::new(path)) else { continue };
+            let Some(resolved) = resolve(Path::new(&path)) else { continue };
             let Some(root) = resolve(&base) else { continue };
             if resolved.is_file()
                 && let Ok(relative) = resolved.strip_prefix(&root)
@@ -684,6 +678,37 @@ impl MediaRoots {
             }
         }
         String::new()
+    }
+}
+
+/// `path` as the text to compare and open, when it can name a file on this machine: absolute, not
+/// a network share (`\\server\share`), and a drive path (`C:\x`) only on Windows, where a verbatim
+/// path (`\\?\C:\x`) is taken in its ordinary form. `windows` is the system's, a parameter so that
+/// either rule can be tested anywhere.
+pub fn local_path_text(path: &str, windows: bool) -> Option<String> {
+    let shown = if windows { splice_model::paths::plain_text(path) } else { path.to_string() };
+    if shown.is_empty() || !is_absolute_path(&shown) || shown.starts_with("\\\\") {
+        return None;
+    }
+    let colon = shown.chars().take(3).any(|c| c == ':');
+    (!colon || (windows && drive_match(&shown).is_some())).then_some(shown)
+}
+
+/// Whether `path` lies under folder `base`, by name only (nothing is read): separators and `..`
+/// resolved, and on Windows, whose drive letters and names ignore letter case, case ignored.
+fn lexically_inside(path: &str, base: &str, windows: bool) -> bool {
+    let (path, base) = (comparable(path, windows), comparable(base, windows));
+    path.starts_with(&format!("{}/", base.trim_end_matches('/')))
+}
+
+fn comparable(path: &str, windows: bool) -> String {
+    if !windows {
+        return normalize(path);
+    }
+    let text = path.replace('\\', "/");
+    match drive_match(&text) {
+        Some((letter, rest)) => format!("{}:{}", letter.to_lowercase(), normalize(&format!("/{rest}")).to_lowercase()),
+        None => normalize(&text).to_lowercase(),
     }
 }
 
@@ -1323,4 +1348,46 @@ pub fn invalid_on_target(path: &str, rule: Option<&(String, String)>) -> Option<
 /// A source's duration floored to whole frames of `grid`.
 pub fn floor_frames(duration: &Q, grid: &Q) -> BigInt {
     ratio::floor(&(duration * grid))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Which paths may be looked at on a machine of each kind (either is tested here).
+    #[test]
+    fn local_paths_by_system() {
+        // Windows: a drive path is local, in any spelling; a share never is.
+        for path in [r"C:\Data\a.mov", "C:/Data/a.mov", r"\\?\C:\Data\a.mov", "d:\\x"] {
+            assert!(local_path_text(path, true).is_some(), "{path}");
+        }
+        assert_eq!(local_path_text(r"\\?\C:\Data\a.mov", true).as_deref(), Some(r"C:\Data\a.mov"));
+        for path in
+            [r"\\server\share\a.mov", r"\\?\UNC\server\share\a.mov", r"\\?\Volume{1234}\a.mov", r"C:a.mov", "a.mov", ""]
+        {
+            assert_eq!(local_path_text(path, true), None, "{path}");
+        }
+        // Elsewhere a drive path names nothing on this machine.
+        for path in [r"C:\Data\a.mov", "C:/Data/a.mov", r"\\?\C:\Data\a.mov", r"\\server\share\a.mov"] {
+            assert_eq!(local_path_text(path, false), None, "{path}");
+        }
+        assert_eq!(local_path_text("/Data/a:b.mov", false).as_deref(), Some("/Data/a:b.mov"));
+    }
+
+    #[test]
+    fn folders_by_name_only() {
+        // Windows: separators, `..` and letter case do not matter; a sibling or an escape is not inside.
+        let inside = |path: &str, base: &str| lexically_inside(path, base, true);
+        assert!(inside(r"C:\Data\Media\a b.mov", r"c:\data\media"));
+        assert!(inside("C:/Data/Media/sub/../a.mov", r"C:\Data\Media\"));
+        assert!(inside(r"c:\data\media\a.mov", r"C:\"));
+        assert!(!inside(r"C:\Data\Media\..\Other\a.mov", r"C:\Data\Media"));
+        assert!(!inside(r"C:\Data\MediaX\a.mov", r"C:\Data\Media"));
+        assert!(!inside(r"D:\Data\Media\a.mov", r"C:\Data\Media"));
+        assert!(!inside(r"C:\Data\Media", r"C:\Data\Media"));
+        // POSIX: as before, and letter case matters.
+        assert!(lexically_inside("/data/media/a/../b.mov", "/data/media", false));
+        assert!(!lexically_inside("/data/Media/b.mov", "/data/media", false));
+        assert!(!lexically_inside("/data/media/../x.mov", "/data/media", false));
+    }
 }
