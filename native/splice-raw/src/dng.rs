@@ -85,6 +85,7 @@ impl TagPolicy for DngTags {
             | TAG_TILE_WIDTH
             | TAG_TILE_LENGTH
             | TAG_SUB_IFDS
+            | TAG_CFA_REPEAT_DIM
             | TAG_CFA_PATTERN
             | TAG_BLACK_LEVEL
             | TAG_WHITE_LEVEL
@@ -362,13 +363,14 @@ pub fn parse(data: &[u8], name: &str) -> Result<DngMeta> {
     let samples = scalar_int(&merged, TAG_SAMPLES_PER_PIXEL, name, false)?.unwrap_or(1);
 
     let cfa_raw = int_list(&merged, TAG_CFA_PATTERN, name)?;
-    let cfa: [u8; 4] = if cfa_raw.len() == 4 && cfa_raw.iter().all(|v| (0..=255).contains(v)) {
-        [cfa_raw[0] as u8, cfa_raw[1] as u8, cfa_raw[2] as u8, cfa_raw[3] as u8]
-    } else if cfa_raw.len() == 4 {
-        // Not a byte pattern: unsupported (refused when developing, as the reference's).
-        [255, 255, 255, 255]
-    } else {
-        [0, 1, 1, 2]
+    let repeat = int_list(&merged, TAG_CFA_REPEAT_DIM, name)?;
+    let cfa: [u8; 4] = match cfa_raw[..] {
+        [] => [0, 1, 1, 2],
+        [a, b, c, d] if (repeat.is_empty() || repeat == [2, 2]) && cfa_raw.iter().all(|v| (0..=255).contains(v)) => {
+            [a as u8, b as u8, c as u8, d as u8]
+        }
+        // Another layout than two by two (X-Trans, Quad Bayer), or no byte pattern: unsupported.
+        _ => [255, 255, 255, 255],
     };
 
     let black_level = match merged.get(&TAG_BLACK_LEVEL) {
@@ -479,6 +481,7 @@ pub fn parse(data: &[u8], name: &str) -> Result<DngMeta> {
         && samples == 1
         && (compression == 7 || [8, 10, 12, 14, 16].contains(&bps))
         && (1..=16).contains(&bps)
+        && cfa_name(cfa).is_some()
         && has_data;
     let (kelvin, tint) = crate::color::as_shot_to_kelvin_tint(as_shot_neutral, cm1, cm2, illum1, illum2);
     Ok(DngMeta {
@@ -490,7 +493,7 @@ pub fn parse(data: &[u8], name: &str) -> Result<DngMeta> {
         photometric: photometric.clamp(0, u32::MAX as i64) as u32,
         samples_per_pixel: samples.clamp(0, u32::MAX as i64) as u32,
         cfa_pattern: cfa,
-        cfa_name: cfa_name(cfa).unwrap_or("RGGB"),
+        cfa_name: cfa_name(cfa).unwrap_or("not Bayer"),
         black_level,
         white_level,
         color_matrix_1: cm1,
