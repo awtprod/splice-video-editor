@@ -181,3 +181,36 @@ fn a_change_one_level_deeper_names_the_deeper_nest() {
     let e = check_nests(nearer.as_object().unwrap(), &was).expect_err("refused").message;
     assert!(e.contains("\"Middle\""), "{e}");
 }
+
+/// Opened by the app, a sound that follows its picture's transition says "cut" in every nest: the
+/// nest that was edited is named, not the first one that has such a sound.
+#[test]
+fn the_nest_that_was_changed_is_named_not_an_earlier_one() {
+    let clip = |id: &str, kind: &str, track: i64, start: i64, transition: &str, group: &str| {
+        json!({"id": id, "type": kind, "track": track, "start": start, "duration": 2, "in": 0, "title": "",
+            "color": {}, "volume": 100, "transition": transition, "transitionDuration": 0.4,
+            "transitionBefore": 0.2, "linkGroup": group, "mediaId": if kind == "audio" { "s" } else { "v" }})
+    };
+    let nest = |name: &str| {
+        json!({"name": name, "width": 1920, "height": 1080, "fps": 25,
+            "media": [{"id": "v", "name": "v", "src": "", "path": "/x/v.mov", "type": "video", "duration": 60},
+                {"id": "s", "name": "s", "src": "", "path": "/x/s.wav", "type": "audio", "duration": 60}],
+            "clips": [clip("a", "video", 1, 0, "none", "g1"), clip("b", "video", 1, 2, "dissolve", "g2"),
+                clip("c", "audio", -1, 0, "none", "g1"), clip("d", "audio", -1, 2, "none", "g2")]})
+    };
+    let item = |id: &str, n: i64, name: &str| {
+        json!({"id": id, "name": name, "src": "", "type": "video", "duration": 4, "nestedSequence": n,
+            "nestedProject": nest(name)})
+    };
+    let was = json!({"name": "Top", "width": 1920, "height": 1080, "fps": 25, "clips": [],
+        "media": [item("n1", 1, "First"), item("n2", 2, "Second")]});
+    let mut now = was.clone();
+    for n in nests(&mut now) {
+        mark_cuts(n);
+        assert_eq!(n["clips"][3]["audioTransition"], "cut", "else this shows nothing");
+    }
+    assert!(check_nests(now.as_object().unwrap(), &was).is_ok());
+    nests(&mut now)[1]["clips"][0]["volume"] = json!(50);
+    let e = check_nests(now.as_object().unwrap(), &was).expect_err("refused").message;
+    assert!(e.contains("\"Second\""), "{e}");
+}

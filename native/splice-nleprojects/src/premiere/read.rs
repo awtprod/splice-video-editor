@@ -96,15 +96,47 @@ pub fn open_project(data: &[u8], index: i64, options: &OpenOptions) -> Result<Js
     open_parsed(&doc, &graph, data, index, &[], options)
 }
 
-/// The titles of the sequence a project was opened on that carry a transition in Premiere which
-/// Splice does not show (a title's transition is not read, as the reference does not read it),
-/// each as a line for the reader of the project. They stay as they are on a save back.
-pub fn titles_with_unseen_transitions(project: &Json) -> Vec<String> {
-    // (The project is read a second time for it: not one without titles.)
-    let mut clips = project.get("clips").and_then(Json::as_array).into_iter().flatten();
-    if !clips.any(|c| c.get("type").and_then(Json::as_str) == Some("title")) {
-        return vec![];
+/// A transition that belongs to the end of one clip alone (a fade out): neither the reference nor
+/// Splice reads it, since a transition is read from the clip it leads into.
+#[derive(Clone, Debug)]
+pub(super) struct Tail {
+    pub transition: usize,
+    pub clip: TrackItem,
+    /// Its track: sound or picture, and the number.
+    pub track: (bool, usize),
+}
+
+/// Every [`Tail`] of a sequence. (Where another clip starts at that cut, the transition is read as
+/// the one into it.)
+pub(super) fn tails(v: &View, sequence: &model::Sequence) -> Result<Vec<Tail>> {
+    let mut found = Vec::new();
+    for (audio, tracks) in [(false, &sequence.video), (true, &sequence.audio)] {
+        for (n, track) in tracks.iter().enumerate() {
+            for &transition in &track.transitions {
+                let e = v.obj(transition);
+                let tick = |p: &str| e.find_text(p).filter(|t| !t.is_empty()).map_or(Ok(0), model::py_int);
+                let cut = secs(tick("TransitionTrackItem/TrackItem/Start")? + tick("TransitionTrackItem/Alignment")?);
+                let mut clip = None;
+                let mut read = false;
+                for c in &track.clips {
+                    read |= (secs(v.start(c)?) - cut).abs() < 0.05;
+                    if (secs(v.end(c)?) - cut).abs() < 0.05 {
+                        clip = Some(c.clone());
+                    }
+                }
+                if let Some(clip) = clip.filter(|_| !read) {
+                    found.push(Tail { transition, clip, track: (audio, n) });
+                }
+            }
+        }
     }
+    Ok(found)
+}
+
+/// The transitions in Premiere, of the sequence a project was opened on, that Splice does not show
+/// (those of titles, and those at the end of a clip), as lines for the reader of the project. They
+/// stay on a save back.
+pub fn unseen_transitions(project: &Json) -> Vec<String> {
     let Some(raw) = project
         .get("premiereOriginal")
         .and_then(Json::as_str)
@@ -112,6 +144,13 @@ pub fn titles_with_unseen_transitions(project: &Json) -> Vec<String> {
     else {
         return vec![];
     };
+    // (The project is read a second time for it: only one that can have any.)
+    let mut clips = project.get("clips").and_then(Json::as_array).into_iter().flatten();
+    let titles = clips.any(|c| c.get("type").and_then(Json::as_str) == Some("title"));
+    let ends = |xml: &[u8]| std::str::from_utf8(xml).is_ok_and(|x| x.contains("<HasIncomingClip>false<"));
+    if !titles && !super::document::decompress(&raw).is_ok_and(|(xml, _)| ends(&xml)) {
+        return vec![];
+    }
     let Ok(mut doc) = Document::from_bytes(&raw) else { return vec![] };
     let Ok(graph) = model::parse(&mut doc) else { return vec![] };
     let index = project.get("premiereSequence").and_then(Json::as_i64).unwrap_or(0);
@@ -143,6 +182,20 @@ pub fn titles_with_unseen_transitions(project: &Json) -> Vec<String> {
                  stays as it is when you save back; to change it, do it in Premiere."
             ));
         }
+    }
+    let ends: Vec<String> = (tails(&ctx.v, sequence).unwrap_or_default().iter())
+        .map(|t| {
+            let at = secs(ctx.v.end(&t.clip).unwrap_or(0));
+            format!("{}{} at {at:.2} s", if t.track.0 { 'A' } else { 'V' }, t.track.1 + 1)
+        })
+        .collect();
+    if !ends.is_empty() {
+        let more = if ends.len() > 5 { format!(" and {} more", ends.len() - 5) } else { String::new() };
+        found.push(format!(
+            "Transitions at the end of a clip (a fade out) are in Premiere, and Splice does not show them: {}{more}. \
+             Each stays at the end of its clip when you save back; to change one, do it in Premiere.",
+            ends[..ends.len().min(5)].join(", ")
+        ));
     }
     found
 }

@@ -368,7 +368,7 @@ pub fn open(path: &Path, index: i64, keep: Option<&Path>) -> Result<Opened, Stri
     }
     let mut notes = strings(value.get("compatibilityWarnings"));
     if kind == Kind::Premiere {
-        notes.extend(splice_nleprojects::premiere::titles_with_unseen_transitions(&value));
+        notes.extend(splice_nleprojects::premiere::unseen_transitions(&value));
     }
     let imported = splice_model::migrate::import_reference(&value, splice_model::migrate::ImportOptions::default())
         .map_err(|e| format!("{}: {}", path.display(), e.message))?;
@@ -552,8 +552,12 @@ pub fn save_premiere_checked(
     let check = |b: &[u8]| splice_nleprojects::premiere::open_project(b, index, &Default::default()).map(|_| ());
     // Once more, right before the rename: nothing else wrote the file meanwhile.
     let unchanged = || -> splice_nleprojects::Result<()> {
-        let now = read_plain(dest).ok().map(|b| splice_nleprojects::cli::sha256_hex(&b));
-        if now == current {
+        let same = match &current {
+            Some(was) => read_plain(dest).is_ok_and(|b| splice_nleprojects::cli::sha256_hex(&b) == *was),
+            // (Not: anything that cannot be read.)
+            None => dest.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+        };
+        if same {
             Ok(())
         } else {
             Err(splice_nleprojects::Error::invalid(format!(

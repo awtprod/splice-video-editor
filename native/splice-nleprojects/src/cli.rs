@@ -616,7 +616,7 @@ pub fn write_output_checked(
             return Ok(());
         }
         // A new file takes its name only if nothing has it (not one that appeared meanwhile).
-        if kind == Output::SpliceJson {
+        if kind == Output::SpliceJson || !exists {
             return match crate::resolve::place::move_file_no_replace(&temp, dest) {
                 Ok(()) => Ok(()),
                 Err(crate::resolve::place::MoveError::Exists) => {

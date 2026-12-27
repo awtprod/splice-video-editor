@@ -577,7 +577,7 @@ fn an_untouched_title_keeps_its_transition_and_the_reader_is_told_of_it() {
     let opened = open(&bytes);
     // (Opening shows what the reference shows: a title has no transition there.)
     assert_eq!(opened["clips"][0]["transition"], "none");
-    let notes = splice_nleprojects::premiere::titles_with_unseen_transitions(&opened);
+    let notes = splice_nleprojects::premiere::unseen_transitions(&opened);
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert!(notes[0].contains("\"Hello\"") && notes[0].contains("transition in Premiere that Splice does not show"));
     for p in [opened.clone(), through_the_editor(&bytes)] {
@@ -591,7 +591,7 @@ fn an_untouched_title_keeps_its_transition_and_the_reader_is_told_of_it() {
     let plain = save_project(&json!({"name": "T", "width": 1920, "height": 1080, "fps": 25, "media": [],
         "clips": [{"id": "t", "type": "title", "mediaId": null, "title": "Hi", "start": 0.52, "duration": 1.0, "track": 2}]}),
         &Roots::default()).unwrap();
-    assert!(splice_nleprojects::premiere::titles_with_unseen_transitions(&open(&plain)).is_empty());
+    assert!(splice_nleprojects::premiere::unseen_transitions(&open(&plain)).is_empty());
 }
 
 #[test]

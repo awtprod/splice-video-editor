@@ -413,3 +413,21 @@ fn a_pipe_or_other_special_file_is_refused_not_waited_for() {
     let r = run_for(&["inspect", "/dev/null"], 10).expect("no hang");
     assert_eq!(r.status.code(), Some(1));
 }
+
+/// A project that was not there when it was looked at is new: one that appears in the last moment
+/// is never replaced.
+#[test]
+fn a_premiere_project_that_appears_while_it_is_written_is_not_replaced() {
+    use splice_nleprojects::cli::{Output, write_output_checked};
+    let dir = splice_testmedia::scratch("cli-appears");
+    let dest = dir.join("cut.prproj");
+    let appears = || {
+        std::fs::write(&dest, b"theirs").unwrap();
+        Ok(())
+    };
+    let e = write_output_checked(&dest, b"ours", &[], Output::Premiere, &|_| Ok(()), &appears).expect_err("refused");
+    assert!(e.message.contains("appeared while it was being written"), "{}", e.message);
+    assert_eq!(std::fs::read(&dest).unwrap(), b"theirs");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing is left beside it");
+    let _ = std::fs::remove_dir_all(&dir);
+}

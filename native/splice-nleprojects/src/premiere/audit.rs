@@ -429,27 +429,25 @@ fn close(a: &Json, b: &Json) -> bool {
     }
 }
 
-/// The name of the deepest nested sequence of `now` that is not what `was` has for the same
-/// sequence number, if any (both settled).
-fn changed_nest(now: &Json, was: &Json) -> Option<String> {
-    let list = |p: &Json| p.get("media").and_then(Json::as_array).cloned().unwrap_or_default();
-    let was_media = list(was);
-    for m in list(now) {
+/// The name of the deepest nested sequence of `now` that is not what either of `was` has for the
+/// same sequence number, if any (all settled).
+fn changed_nest(now: &Json, was: [&Json; 2]) -> Option<String> {
+    let media = |p: &Json| p.get("media").and_then(Json::as_array).cloned().unwrap_or_default();
+    let was = was.map(media);
+    for m in media(now) {
         let (Some(child), Some(n)) = (m.get("nestedProject").filter(|c| c.is_object()), m.get("nestedSequence")) else {
             continue;
         };
-        let Some(was_child) = was_media
-            .iter()
-            .find(|w| w.get("nestedSequence") == Some(n))
-            .and_then(|w| w.get("nestedProject"))
-            .filter(|c| c.is_object())
-        else {
+        let [Some(a), Some(b)] = was.each_ref().map(|w| {
+            let same = w.iter().find(|w| w.get("nestedSequence") == Some(n));
+            same.and_then(|w| w.get("nestedProject")).filter(|c| c.is_object())
+        }) else {
             continue;
         };
-        if let Some(name) = changed_nest(child, was_child) {
+        if let Some(name) = changed_nest(child, [a, b]) {
             return Some(name);
         }
-        if !close(child, was_child) {
+        if !close(child, a) && !close(child, b) {
             let name = m.get("name").and_then(Json::as_str).or_else(|| child.get("name").and_then(Json::as_str));
             return Some(name.unwrap_or("").to_owned());
         }
@@ -474,11 +472,10 @@ pub fn check_nests(p: &Map<String, Json>, original: &Json) -> Result<()> {
     };
     let now = settle(p.get("media"), false);
     let [plain, cut] = [false, true].map(|cuts| settle(original.get("media"), cuts));
-    // Opened by the app, a sound that follows its picture's transition is marked "cut".
-    let a = changed_nest(&now, &plain);
-    match (a, changed_nest(&now, &cut)) {
-        (Some(name), Some(_)) => Err(unwritten(&format!("Changes inside the nested sequence \"{name}\""))),
-        _ => Ok(()),
+    // (Opened by the app, a sound that follows its picture's transition is marked "cut".)
+    match changed_nest(&now, [&plain, &cut]) {
+        Some(name) => Err(unwritten(&format!("Changes inside the nested sequence \"{name}\""))),
+        None => Ok(()),
     }
 }
 
