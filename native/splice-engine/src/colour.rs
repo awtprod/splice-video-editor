@@ -456,20 +456,26 @@ pub fn grade_tables(c: &ClipColor) -> GradeTables {
     // brings back nothing that brightness, contrast or the file's end cut off.
     let mut tone = tone(c, gain);
     let pre_at = |v: f64| f64::max(v * brightness, (v * brightness - pivot) * contrast + pivot);
-    // The largest value that `pre` leaves under `end`.
-    let cut_at = |end: f64| {
-        let bright = |v: f64| if brightness > 0.0 { v / brightness } else { f64::INFINITY };
-        let sharp = if contrast > 0.0 { (end - pivot) / contrast + pivot } else { f64::INFINITY };
-        end.min(bright(end)).min(bright(sharp)).max(0.0)
-    };
+    // The way back through `pre`: before its contrast, and before its brightness. `cut_at`: the
+    // largest value that is under `end` all the way through it.
+    let soft = |end: f64| if contrast > 0.0 { (end - pivot) / contrast + pivot } else { f64::INFINITY };
+    let dark = |v: f64| if brightness > 0.0 { v / brightness } else { f64::INFINITY };
+    let cut_at = |end: f64| end.min(dark(end)).min(dark(soft(end))).max(0.0);
     let reach = tone.as_mut().map_or(1.0, |t| {
         let white = cut_at(1.0);
         let lifted = gain.iter().map(|g| f64::from(t.curve((white * g) as f32)) / g).fold(0.0, f64::max);
         let reach = lifted.max(pre_at(lifted)).max(1.0);
         let most = cut_at(reach);
-        let vivid = most * (1.0 + splice_render::tone::MOST_VIBRANT * f64::from(t.vibrance.max(0.0)));
-        // (Over the last of these every channel is white.)
-        let whole = gain.iter().fold(1.0, |r, g| f64::max(r, 1.0 / g));
+        // Vibrance up strengthens the brightest channel; down it draws a channel to the luma, and
+        // one that white balance made weak is under it: by its small gain that is a lot here.
+        let vibrance = f64::from(t.vibrance);
+        let luma: f64 = LUMA.iter().zip(gain).map(|(l, g)| l * g).sum();
+        let drawn = |g: &f64| 1.0 - vibrance.min(0.0) * (luma / g - 1.0);
+        let vivid = 1.0 + splice_render::tone::MOST_VIBRANT * vibrance.max(0.0);
+        let vivid = most * gain.iter().map(drawn).fold(vivid, f64::max);
+        // (Over the last of these every channel is white, also where `pre` darkens it.)
+        let white = gain.iter().fold(1.0, |r, g| f64::max(r, 1.0 / g));
+        let whole = white.max(soft(white)).max(dark(soft(white)));
         let reach = reach.max(vivid).max(pre_at(vivid)).min(whole);
         (t.most, t.fit) = (most as f32, (1.0 / reach) as f32);
         reach
