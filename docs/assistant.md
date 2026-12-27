@@ -56,12 +56,13 @@ Programs that speak the [Model Context Protocol](https://modelcontextprotocol.io
 
 The other program then starts `splice-app --mcp-window`, which hands its calls on to the window. Programs that take an address instead (Streamable HTTP) find it and the token under **By address**.
 
-- Every change is a step of its own for Undo, and the status bar says what was done.
+- Every change is a step of its own for Undo, and the status bar says what was done. The other program can take back only what it did itself, and only until somebody else changes something.
+- It works on while the window is minimised. Your work is kept for recovery meanwhile as always, and closing the window from the taskbar asks about unsaved changes.
 - **Splice does not ask before a change here; the other program does**, unless you told it not to. It is told of each tool whether it changes anything. No tool writes over a file that is there, but for saving the open project.
 - Pictures only if you tick **They may see pictures**: they go to that program and the service it uses. Sound is never handed out.
-- Only programs on this computer can connect, and only with the token, which is kept in a file in the settings folder that only you can read (`mcp.json`). Web pages are turned away. **New token** shuts out whoever has the old one.
-- While you are working with the assistant in the panel, other programs can look but not change anything.
-- With two Splice windows, the first has the other programs until it is closed.
+- Only programs on this computer can connect, and only with the token, which is kept in a file in the settings folder that only you can read (`mcp.json`). Web pages are turned away. **New token** shuts out whoever has the old one. `--mcp-window` sends the token only to a window that has shown it has it already.
+- While you are working with the assistant in the panel, a dialog is open or a voice-over is being recorded, other programs can look but not change anything.
+- With two Splice windows, the first has the other programs until it is closed. **Use another port** in the second lets them into that one, with a new token.
 
 ### Without a window
 
@@ -69,4 +70,4 @@ The other program then starts `splice-app --mcp-window`, which hands its calls o
 splice mcp [project.splice] [--pictures]
 ```
 
-(or `splice-app --mcp`) edits a project with no window, for scripts and for computers without a screen: `{ "command": "splice", "args": ["mcp"] }`. It has two tools more, `open_project` and `wait_for_exports`. Nothing is saved until the program calls `save_project`; unsaved changes are kept for recovery, which the editor offers at its next start. An export is finished when the program goes away without stopping the server, but many programs stop it at once: they should call `wait_for_exports` first. It leaves your settings as they are, except that a look it saves joins yours. Do not open a project there that is open in a window: the last to save wins.
+(or `splice-app --mcp`) edits a project with no window, for scripts and for computers without a screen: `{ "command": "splice", "args": ["mcp"] }`. It has two tools more, `open_project` and `wait_for_exports`. Nothing is saved until the program calls `save_project`; each change is kept for recovery as it is made, which the editor offers at its next start. An export is finished when the program goes away without stopping the server, but many programs stop it at once: they should call `wait_for_exports` first. It leaves your settings as they are, except that a look it saves joins yours. Do not open a project there that is open in a window: the last to save wins.
