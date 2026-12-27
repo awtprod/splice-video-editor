@@ -2334,6 +2334,21 @@ impl<'w, 's> Writer<'w, 's> {
             }
         }
         let component = components(placed);
+        // A partner this save deletes is no partner: a link to it is a link to nothing.
+        let present: HashSet<&String> = placed.iter().map(|p| &p.item_id).collect();
+        let doomed: HashSet<String> = self
+            .cur()
+            .items
+            .iter()
+            .filter(|(id, _, _, row)| {
+                !present.contains(id)
+                    && rows::text(row, "DbType") != Some(items::TRANSITION)
+                    && imported_item(row, self.cur())
+                    && self.base_clips.contains_key(id)
+                    && self.work(id, row).is_ok_and(|w| w.is_empty())
+            })
+            .map(|(id, ..)| id.clone())
+            .collect();
         for n in 0..placed.len() {
             let p = placed[n].clone();
             let title = if truthy(p.clip.get("title")) { json::show(&p.clip["title"]) } else { "Clip".into() };
@@ -2349,7 +2364,11 @@ impl<'w, 's> Writer<'w, 's> {
             };
             let members: BTreeSet<String> = group.iter().map(|&i| placed[i].item_id.clone()).collect();
             let current = p.partners.clone();
-            if p.new.is_none() && current.is_some() && component.get(&p.item_id) == Some(&members) {
+            // (A clip that keeps its link group is saved as the reference saves it, with Resolve's link as
+            // it was; only a clip unlinked in Splice is rebuilt when its partner goes.)
+            let orphaned = !truthy(p.clip.get("linkGroup"))
+                && current.as_ref().is_some_and(|c| c.iter().any(|x| doomed.contains(x)));
+            if p.new.is_none() && current.is_some() && !orphaned && component.get(&p.item_id) == Some(&members) {
                 continue;
             }
             let Some(current) = current else {

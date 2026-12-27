@@ -420,6 +420,28 @@ pub fn read_back(path: &Path, plan: &Plan, scratch: Option<&Path>) -> SResult<Ve
                 if links != *partners {
                     differences.push(format!("{place}: linked to {links:?}, meant {partners:?}"));
                 }
+                // Every link written goes to an item that is still there and links back (a link left as
+                // it was in the seed is the seed's own).
+                let seeds: Option<BTreeSet<String>> = exp
+                    .timeline
+                    .item(item_id)
+                    .and_then(|i| items::links_of(&i.3).ok())
+                    .map(|l| l.into_iter().collect());
+                for partner in links.iter().filter(|_| seeds.as_ref() != Some(&links)) {
+                    let there = seed.row("Sm2TiItem", partner)?;
+                    match there {
+                        None if exp.timeline.item(partner).is_some() => {
+                            differences.push(format!("{place}: linked to an item that is no longer there"));
+                        }
+                        Some(other)
+                            if exp.items.iter().any(|(i, _)| i == partner)
+                                && !items::links_of(&other)?.contains(item_id) =>
+                        {
+                            differences.push(format!("{place}: linked to an item that does not link back"));
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
         let expected_ids: HashSet<&String> = exp.items.iter().map(|(i, _)| i).collect();

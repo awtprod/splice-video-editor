@@ -1059,3 +1059,40 @@ fn an_unchanged_fade_at_the_edge_of_a_clip_stays() {
         assert_eq!(start_of(&path_of(&report), &id), Some((start + shift).to_string()), "{tag}");
     }
 }
+
+fn links_in(db: &Path, id: &str) -> Vec<String> {
+    let conn = Connection::open(db).unwrap();
+    let mut st = conn.prepare("SELECT * FROM Sm2TiItem WHERE Sm2TiItem_id = ?").unwrap();
+    let names: Vec<String> = st.column_names().map(str::to_string).collect();
+    let row = st
+        .query_row([id], |r| {
+            let mut row = Row::new();
+            for (i, n) in names.iter().enumerate() {
+                row.insert(n.clone(), r.get::<_, rusqlite::types::Value>(i)?);
+            }
+            Ok(row)
+        })
+        .unwrap();
+    items::links_of(&row).unwrap()
+}
+
+/// Deleting one half of a link leaves no link to nothing, whichever half goes.
+#[test]
+fn deleting_one_half_of_a_link_unlinks_the_other() {
+    for (tag, delete_sound) in [("unlink-sound", true), ("unlink-picture", false)] {
+        let Some(fx) = fixture(tag, false) else { return };
+        let (picture, sound) = (fx.pictures()[2].clone(), fx.ids["sounds"][2].as_str().unwrap().to_string());
+        assert_eq!(links_in(&fx.db, &picture), std::slice::from_ref(&sound));
+        let mut project = fx.project();
+        let (gone, kept) = if delete_sound { (&sound, &picture) } else { (&picture, &sound) };
+        let all = project["clips"].as_array_mut().unwrap();
+        all.retain(|c| c["resolveItemId"] != json!(gone));
+        for c in all.iter_mut().filter(|c| c["resolveItemId"] == json!(kept)) {
+            c.as_object_mut().unwrap().remove("linkGroup");
+        }
+        let report = fx.save(&fx.payload(&project, "Half", true), Hooks::default()).unwrap();
+        let out = path_of(&report);
+        assert!(!item_ids(&out).contains(gone), "{tag}");
+        assert_eq!(links_in(&out, kept), Vec::<String>::new(), "{tag}: {report}");
+    }
+}
