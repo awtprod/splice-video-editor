@@ -321,7 +321,9 @@ fn a_call_is_an_undo_step_of_its_own_and_pictures_need_leave() {
     let clip = meanwhile(&mut app, move || {
         let a = b;
         let v = call(&a, "list_media", json!({})).expect("media");
-        let media = v["media"][0]["id"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+        // (Whichever file was read first is the first.)
+        let film = v["media"].as_array().and_then(|all| all.iter().find(|m| m["kind"] == "video"));
+        let media = film.unwrap_or_else(|| panic!("{v}"))["id"].as_str().unwrap().to_string();
         call(&a, "add_clip", json!({ "media": media, "mode": "append" })).expect("placed");
         let v = call(&a, "add_clip", json!({ "media": media, "mode": "append" })).expect("placed");
         assert_eq!(v["done"], true, "{v}");
@@ -544,8 +546,9 @@ fn a_project_is_edited_and_saved_without_a_window() {
     assert_eq!(c.call("save_project", json!({ "path": path })), Ok(json!("Saved.")));
     assert!(project.is_file(), "saved when it says so");
     // An export is waited for, and one still running is finished when the client only goes away.
-    let (one, two) = (dir.join("one.mp4"), dir.join("two.mp4"));
-    let export = |to: &Path| json!({ "preset": "youtube_1080p", "path": to.display().to_string(), "range": "whole" });
+    // (ProRes: nothing but Splice is needed for it.)
+    let (one, two) = (dir.join("one.mov"), dir.join("two.mov"));
+    let export = |to: &Path| json!({ "preset": "prores_master", "path": to.display().to_string(), "range": "whole" });
     let said = c.call("export_video", export(&one)).expect("queued").to_string();
     assert!(said.contains("wait_for_exports"), "{said}");
     let v = c.call("wait_for_exports", json!({})).expect("waited");
