@@ -500,7 +500,7 @@ fn segment_integral(kind: Kind, v0: f64, dv: f64, u: f64) -> f64 {
 }
 
 fn offset_at(points: &[Point], local: f64) -> f64 {
-    let first = &points[0];
+    let Some(first) = points.first() else { return 0.0 };
     if local <= first.time {
         return first.value / 100.0 * (local - first.time);
     }
