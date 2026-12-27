@@ -47,3 +47,11 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 
 [advisories]
 yanked = "deny"
+# An exception that is no longer needed fails the check, so that it is taken out.
+unused-ignored-advisory = "deny"
+ignore = [
+    # Linux only: a malformed D-Bus message from another program on the same computer can cut
+    # Splice off from desktop services, such as accessibility, until it is started again. It
+    # gives no access to anything. The only fix is zbus 6.9, and eframe's accesskit needs zbus 5.
+    { id = "RUSTSEC-2026-0724", reason = "no fix for zbus 5; take out when accesskit moves to zbus 6.9 or later" },
+]
