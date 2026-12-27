@@ -358,3 +358,23 @@ fn a_destination_that_cannot_be_inspected_is_refused() {
     // Control: a new file is written.
     write(&dir.join("new.prproj")).unwrap();
 }
+
+/// A camera movie with several sound streams is refused by name: only one could be written, and
+/// which of them is the programme's sound is not known.
+#[test]
+fn a_movie_with_several_sound_streams_is_refused() {
+    let dir = splice_testmedia::scratch("media-files-streams");
+    let make = |name: &str, streams: usize| {
+        let path = dir.join(name);
+        let picture = "testsrc2=s=320x180:r=24000/1001:d=1";
+        let mut args = vec!["-f", "lavfi", "-i", picture];
+        args.extend(["-f", "lavfi", "-i", "sine=440:d=1", "-f", "lavfi", "-i", "sine=880:d=1", "-map", "0:v"]);
+        args.extend(["-map", "1:a", "-map", "2:a"].into_iter().take(streams * 2));
+        args.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", path.to_str().unwrap()]);
+        splice_testmedia::ffmpeg(&args);
+        path
+    };
+    assert!(probe_movie(&make("one.mov", 1)).unwrap().audio.is_some());
+    let e = probe_movie(&make("two.mov", 2)).expect_err("refused").message;
+    assert!(e.contains("several sound streams"), "{e}");
+}

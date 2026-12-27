@@ -256,6 +256,22 @@ fn a_failure_at_apply_copy_or_read_back_leaves_nothing_in_the_library() {
     assert_eq!(fx.save(&payload, Hooks::default()).unwrap()["written"], json!(true));
 }
 
+/// The kept copy is taken for the project that was opened by what it holds, not by its name.
+#[test]
+fn a_kept_copy_that_is_not_the_version_opened_is_refused() {
+    let Some(fx) = fixture("other-revision", false) else { return };
+    let payload = fx.payload(&fx.project(), "Splice cut", true);
+    // Another revision of the same project, its timeline as it was: a track has another name.
+    let conn = Connection::open(&fx.kept).unwrap();
+    let named = conn.execute("UPDATE Sm2TiTrack SET UserDefinedName = 'Another revision'", []).unwrap();
+    assert!(named > 0);
+    conn.close().unwrap();
+    let before = fx.tree();
+    let e = fx.save(&payload, Hooks::default()).unwrap_err();
+    assert!(e.message.contains("not the version that was opened"), "{}", e.message);
+    assert_eq!(fx.tree(), before);
+}
+
 #[test]
 fn a_full_disk_while_copying_the_seed_is_a_clean_refusal() {
     let Some(fx) = fixture("full", false) else { return };
@@ -455,7 +471,10 @@ fn inserts_from_media_with_two_starts_are_refused_and_reported_per_clip() {
     .unwrap();
     drop(conn);
     let hooks = Hooks { media_view: Some(&two_starts), ..Default::default() };
-    let report = fx.save(&fx.payload(&project, "Splice cut", false), hooks).unwrap();
+    // (The project opened is the one changed here.)
+    let mut payload = fx.payload(&project, "Splice cut", false);
+    payload["seed"]["sha256"] = json!(splice_nleprojects::resolve::source::file_sha256(&fx.kept).unwrap());
+    let report = fx.save(&payload, hooks).unwrap();
     let l = line(&report, "New clips from media whose picture").unwrap();
     assert_eq!((l["status"].as_str().unwrap(), l["count"].as_i64().unwrap()), ("not written", 1));
     assert!(l["all"][0].as_str().unwrap().contains("different starts"));

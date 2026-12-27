@@ -263,6 +263,11 @@ fn a_project_opened_from_a_drp_is_checked_and_saved_to_a_resolve_library() {
         _ => panic!("the dialog stays"),
     };
     assert!(e.contains("damaged") && e.contains("Open the .drp again"), "{e}");
+    // Doing as it says mends the copy.
+    app.dialog = None;
+    app.run(Command::OpenForeign(drp.clone(), 0)).unwrap();
+    app.wait_background(Duration::from_secs(120));
+    assert_eq!(std::fs::read(&kept).unwrap(), std::fs::read(&drp).unwrap(), "the damaged copy was made again");
     // A copy that is gone: asked to open it again.
     std::fs::remove_file(&kept).unwrap();
     let e = app.resolve_request(&again, false).unwrap_err();

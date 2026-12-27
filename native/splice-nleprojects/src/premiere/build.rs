@@ -1014,7 +1014,11 @@ pub fn probe_movie(path: &Path) -> Result<Movie> {
         let t = read_trak(&d, body, end)?;
         if &t.handler == b"vide" && video.is_none() {
             video = Some(t);
-        } else if &t.handler == b"soun" && audio.is_none() {
+        } else if &t.handler == b"soun" {
+            // Only one can be written, and which of them is the programme's is not known here.
+            if audio.is_some() {
+                return Err(super::not_saved("New media with several sound streams"));
+            }
             audio = Some(t);
         } else if &t.handler == b"tmcd" && t.first_chunk != 0 {
             // The timecode is the 4 bytes of the track's first sample, far from the index.

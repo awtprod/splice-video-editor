@@ -215,10 +215,16 @@ pub fn kept_original(folder: &Path, sha256: &str) -> Option<PathBuf> {
     ok.then(|| folder.join(format!("{sha256}.db")))
 }
 
-/// Keeps a copy of the library project `db` as it was opened (`sha256`), in `folder`.
+/// Whether the kept library project `kept` is, byte for byte, the version opened (`sha256`).
+fn is_original(kept: &Path, sha256: &str) -> bool {
+    splice_nleprojects::resolve::source::file_sha256(kept).is_ok_and(|d| d == sha256)
+}
+
+/// Keeps a copy of the library project `db` as it was opened (`sha256`), in `folder`. A copy
+/// already there is checked, and made again when it is damaged.
 pub fn keep_original(db: &Path, sha256: &str, folder: &Path) -> Result<(), String> {
     let dest = kept_original(folder, sha256).ok_or("not a SHA-256")?;
-    if dest.is_file() {
+    if dest.is_file() && is_original(&dest, sha256) {
         return Ok(());
     }
     // The user's own project: a folder only the user can enter, files only the user can read.
@@ -231,7 +237,7 @@ pub fn keep_original(db: &Path, sha256: &str, folder: &Path) -> Result<(), Strin
         let _ = std::fs::remove_file(&copy);
         return Err("the project changed since it was read".into());
     }
-    // Private and on disk before it takes its name (a copy is never rewritten once named).
+    // Private and on disk before it takes its name.
     let settled = crate::kept::private_file(&copy)
         .and_then(|_| std::fs::OpenOptions::new().read(true).write(true).open(&copy))
         .and_then(|f| f.sync_all());
@@ -258,11 +264,11 @@ fn drp_sha256(path: &Path) -> Result<String, String> {
 }
 
 /// Keeps a copy of the `.drp` `drp` as it was opened (`sha256`), in `folder`, for the Resolve save
-/// to seed from. Like [`keep_original`]: private to the user, never rewritten once named, and
-/// not kept when the file is not the version that was opened.
+/// to seed from. Like [`keep_original`]: private to the user, made again only when it is
+/// damaged, and not kept when the file is not the version that was opened.
 pub fn keep_drp(drp: &Path, sha256: &str, folder: &Path) -> Result<(), String> {
     let dest = kept_drp(folder, sha256).ok_or("not a SHA-256")?;
-    if dest.is_file() {
+    if dest.is_file() && verify_kept_drp(&dest, sha256).is_ok() {
         return Ok(());
     }
     let limit = splice_nleprojects::resolve::source::drp_limit() as u64;
