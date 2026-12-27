@@ -15,6 +15,8 @@ use serde_json::Value;
 use super::protocol::{self, Pending, Reaction, Server};
 
 pub const PATH: &str = "/mcp";
+/// Where a window shows that it is the one that has the token, before anyone sends it.
+const PROOF: &str = "/mcp/proof";
 
 /// The most connections at once, and the most of a request.
 const MOST: usize = 32;
@@ -29,6 +31,7 @@ const LOOK: Duration = Duration::from_millis(250);
 pub struct Listening {
     pub port: u16,
     shut: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Listening {
@@ -36,7 +39,11 @@ impl Drop for Listening {
         self.shut.store(true, Ordering::Release);
         // (Wakes the thread that waits for the next connection, which then lets the port go.)
         let here = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
-        let _ = TcpStream::connect_timeout(&here, Duration::from_millis(500));
+        if TcpStream::connect_timeout(&here, Duration::from_millis(500)).is_ok()
+            && let Some(t) = self.thread.take()
+        {
+            let _ = t.join();
+        }
     }
 }
 
@@ -44,9 +51,9 @@ impl Drop for Listening {
 pub fn listen(port: u16, token: &str, server: Arc<Server>) -> std::io::Result<Listening> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
     let port = listener.local_addr()?.port();
-    let shut = Arc::new(AtomicBool::new(false));
+    let shut = server.shut.clone();
     let (stop, open, token) = (shut.clone(), Arc::new(AtomicUsize::new(0)), Arc::<str>::from(token));
-    std::thread::Builder::new().name("splice-mcp".into()).spawn(move || {
+    let thread = std::thread::Builder::new().name("splice-mcp".into()).spawn(move || {
         for s in listener.incoming() {
             if stop.load(Ordering::Acquire) {
                 return;
@@ -69,7 +76,7 @@ pub fn listen(port: u16, token: &str, server: Arc<Server>) -> std::io::Result<Li
             }
         }
     })?;
-    Ok(Listening { port, shut })
+    Ok(Listening { port, shut, thread: Some(thread) })
 }
 
 /// What goes back: a status, and what is said with it.
@@ -96,6 +103,8 @@ fn attend(mut s: TcpStream, port: u16, token: &str, server: &Server, shut: &Atom
     let _ = s.set_nodelay(true);
     let Reply(status, body) = match asked(&mut s, port, token) {
         Err(reply) => reply,
+        // (Switched off, or given a new token, while it was still speaking.)
+        Ok(_) if shut.load(Ordering::Acquire) => Reply(401, None),
         Ok((request, message)) => match answered(&request, &message, server, &s, shut) {
             Some(reply) => reply,
             // (It went away.)
@@ -174,6 +183,10 @@ fn asked(s: &mut TcpStream, port: u16, token: &str) -> Result<(Request, Value), 
     if ![format!("127.0.0.1:{port}"), format!("localhost:{port}")].contains(&host) || r.header("origin")?.is_some() {
         return Err(Reply(403, None));
     }
+    if r.path == PROOF {
+        let nonce = r.header("splice-nonce")?.filter(|n| (32..=128).contains(&n.len())).ok_or_else(bad)?;
+        return Err(Reply(200, Some(super::hex(proof(token, port, nonce).as_ref()).into())));
+    }
     if r.path.split('?').next() != Some(PATH) {
         return Err(Reply(404, None));
     }
@@ -205,6 +218,31 @@ fn asked(s: &mut TcpStream, port: u16, token: &str) -> Result<(Request, Value), 
     let message = serde_json::from_slice(&body)
         .map_err(|_| Reply(400, Some(protocol::refuse(&Value::Null, -32700, "This is not valid JSON."))))?;
     Ok((r, message))
+}
+
+/// What only one who has the token can say to `nonce`, and only at this port.
+fn proof(token: &str, port: u16, nonce: &str) -> ring::hmac::Tag {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, token.as_bytes());
+    ring::hmac::sign(&key, format!("splice-mcp-window {port} {nonce}").as_bytes())
+}
+
+/// Whether who listens there is the window whose token this is. (After a crash another program
+/// may have its port, and would be handed the token.)
+pub fn is_window(access: &super::Access) -> std::io::Result<bool> {
+    let nonce = super::new_token().map_err(std::io::Error::other)?;
+    let mut s = connect(access.port)?;
+    s.set_read_timeout(Some(PATIENCE))?;
+    write!(s, "GET {PROOF} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nSplice-Nonce: {nonce}\r\n\r\n", access.port)?;
+    let mut all = String::new();
+    s.take(HEAD as u64).read_to_string(&mut all)?;
+    let said = all.split_once("\r\n\r\n").map_or("", |a| a.1.trim_matches('"'));
+    Ok(same(said, &super::hex(proof(&access.token, access.port, &nonce).as_ref())))
+}
+
+fn connect(port: u16) -> std::io::Result<TcpStream> {
+    let s = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), Duration::from_secs(5))?;
+    let _ = s.set_nodelay(true);
+    Ok(s)
 }
 
 /// Compares all of it, so that how long it takes tells nothing.
@@ -301,9 +339,7 @@ fn wait(p: &Pending, s: &TcpStream, shut: &AtomicBool) -> Option<Value> {
 /// Sends a message to a window that listens, and gives back its response. `reach` gets the
 /// connection, so that the call can be given up.
 pub fn send(access: &super::Access, message: &Value, reach: impl FnOnce(TcpStream)) -> std::io::Result<Option<Value>> {
-    let here = SocketAddr::from((Ipv4Addr::LOCALHOST, access.port));
-    let mut s = TcpStream::connect_timeout(&here, Duration::from_secs(5))?;
-    let _ = s.set_nodelay(true);
+    let mut s = connect(access.port)?;
     reach(s.try_clone()?);
     let body = message.to_string();
     let mut head = format!(

@@ -37,6 +37,17 @@ const PORT: u16 = 24873;
 /// How long until it is tried again to listen on a port that was taken.
 const AGAIN: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How often it is looked how far things are while nothing is drawn.
+const UNSEEN: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// The most letters the user is told of a call.
+const SAYS: usize = 200;
+
+/// How many steps an `undo` is about.
+fn steps(job: &Job) -> u64 {
+    job.args["steps"].as_u64().unwrap_or(1)
+}
+
 /// A call of a tool, its arguments checked, and where its answer goes.
 pub struct Job {
     pub tool: &'static Tool,
@@ -46,6 +57,8 @@ pub struct Job {
     pub answer: Sender<Value>,
     /// Nobody waits for it any more.
     pub gone: Arc<AtomicBool>,
+    /// The door it came in by has been shut.
+    pub shut: Arc<AtomicBool>,
 }
 
 /// How other programs get in: kept in the settings folder in a file only the user can read.
@@ -84,7 +97,41 @@ fn new_token() -> Result<String, String> {
     let mut bytes = [0u8; 32];
     let random = crate::agent::http::provider().secure_random;
     random.fill(&mut bytes).map_err(|_| "This computer gives no random numbers for a token.".to_string())?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+    Ok(hex(&bytes))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What other programs did last with nobody's edit in between: theirs to undo and to redo.
+#[derive(Default)]
+pub(crate) struct Own {
+    /// The project as they left it.
+    at: Option<Arc<()>>,
+    steps: u64,
+    undone: u64,
+    /// One of their calls is under way.
+    acting: bool,
+}
+
+impl Own {
+    /// The project went from `before` to `now`, which may have made a new step. Whether it was
+    /// theirs.
+    pub(crate) fn did(&mut self, before: &Arc<()>, now: &Arc<()>, step: bool) -> bool {
+        if self.acting {
+            if !self.left(before) {
+                self.steps = 0;
+            }
+            self.steps += u64::from(step);
+            (self.undone, self.at) = (0, Some(now.clone()));
+        }
+        self.acting
+    }
+
+    fn left(&self, state: &Arc<()>) -> bool {
+        self.at.as_ref().is_some_and(|a| Arc::ptr_eq(a, state))
+    }
 }
 
 /// What other programs want of the open project.
@@ -101,12 +148,26 @@ pub struct Outside {
     tried: Option<Instant>,
     /// There is no window ([`alone`]): whether pictures may be shown.
     pub alone: Option<bool>,
+    pub(crate) own: Own,
+    /// The project and the sequence that were open at the last call.
+    open: Option<(u64, crate::drops::Sequence)>,
 }
 
 impl Default for Outside {
     fn default() -> Self {
         let (ask, asked) = channel();
-        Outside { ask, asked, now: None, listening: None, access: None, trouble: None, tried: None, alone: None }
+        Outside {
+            ask,
+            asked,
+            now: None,
+            listening: None,
+            access: None,
+            trouble: None,
+            tried: None,
+            alone: None,
+            own: Own::default(),
+            open: None,
+        }
     }
 }
 
@@ -119,7 +180,7 @@ impl Outside {
             let _ = ask.send(job);
             wake();
         };
-        Server { send: Box::new(send), alone: self.alone.is_some() }
+        Server { send: Box::new(send), alone: self.alone.is_some(), shut: Arc::default() }
     }
 
     /// Something is under way: what the interface does by itself goes on for it.
@@ -127,12 +188,8 @@ impl Outside {
         self.now.is_some()
     }
 
-    pub(crate) fn importing(&self) -> bool {
-        matches!(self.now, Some((_, Later::Importing(_))))
-    }
-
     pub(crate) fn measuring(&self, what: Measure) -> bool {
-        matches!(self.now, Some((_, Later::Measuring(w, _))) if w == what)
+        matches!(self.now, Some((_, Later::Measuring(w))) if w == what)
     }
 
     pub fn is_open(&self) -> bool {
@@ -150,23 +207,56 @@ impl SpliceApp {
         if !self.prefs.assistant.outside {
             (o.trouble, o.tried) = (None, None);
             self.shut_outside();
-        } else if o.listening.is_none()
-            // (Again and again: the window that has the port may have closed.)
-            && o.tried.is_none_or(|t| t.elapsed() > AGAIN)
-            && let Err(e) = self.open_outside(false)
-        {
+            return;
+        }
+        if o.tried.is_some_and(|t| t.elapsed() <= AGAIN) {
+            return;
+        }
+        if o.listening.is_some() {
+            o.tried = Some(Instant::now());
+            return self.look_at_access();
+        }
+        // (Again and again: the window that has the port may have closed. But the user may have
+        // switched it off there, for all windows.)
+        if o.tried.is_some() && !crate::prefs::Prefs::load(&self.config_dir).assistant.outside {
+            self.prefs.assistant.outside = false;
+        } else if let Err(e) = self.open_outside(false) {
             self.agent.outside.trouble = Some(e);
         }
     }
 
-    /// Listens, on any free port if `elsewhere`.
-    pub(crate) fn open_outside(&mut self, elsewhere: bool) -> Result<(), String> {
+    /// Another window writes the same file: a new token made there is this one's as well, and
+    /// when that one has closed, `--mcp-window` finds this one.
+    fn look_at_access(&mut self) {
+        let Some(mine) = self.agent.outside.access.clone() else { return };
+        let Some(kept) = Access::load(&self.config_dir).filter(|k| *k != mine) else { return };
+        if kept.token != mine.token {
+            let server = Arc::new(self.agent.outside.server(self.agent.wake()));
+            // (Which lets the port go first.)
+            self.agent.outside.listening = None;
+            match serve::listen(mine.port, &kept.token, server) {
+                Ok(l) => {
+                    self.agent.outside.listening = Some(l);
+                    self.agent.outside.access = Some(Access { token: kept.token, ..mine });
+                }
+                Err(e) => self.agent.outside.trouble = Some(format!("Splice cannot listen any more: {e}.")),
+            }
+        } else if !kept.open
+            && let Err(e) = mine.save(&self.config_dir)
+        {
+            log::warn!("{e}");
+        }
+    }
+
+    /// Listens, on any free port and with a new token if `elsewhere`: whoever has the port may
+    /// have been sent the old one.
+    pub fn open_outside(&mut self, elsewhere: bool) -> Result<(), String> {
         self.shut_outside();
         self.agent.outside.tried = Some(Instant::now());
         let kept = Access::load(&self.config_dir);
         let mut access = match kept {
-            Some(a) => a,
-            None => Access { port: PORT, token: new_token()?, open: false },
+            Some(a) if !elsewhere => a,
+            _ => Access { port: PORT, token: new_token()?, open: false },
         };
         let server = Arc::new(self.agent.outside.server(self.agent.wake()));
         let port = if elsewhere { 0 } else { access.port };
@@ -189,11 +279,11 @@ impl SpliceApp {
         if o.listening.take().is_none() {
             return;
         }
-        if let Some(mut a) = o.access.take() {
-            a.open = false;
-            if let Err(e) = a.save(&self.config_dir) {
-                log::warn!("{e}");
-            }
+        // (Unless the file speaks of another window by now.)
+        if let Some(a) = o.access.take().filter(|a| Access::load(&self.config_dir).as_ref() == Some(a))
+            && let Err(e) = (Access { open: false, ..a }).save(&self.config_dir)
+        {
+            log::warn!("{e}");
         }
     }
 
@@ -219,10 +309,14 @@ impl SpliceApp {
             if let Some((job, later)) = self.agent.outside.now.take() {
                 if job.gone.load(Ordering::Acquire) {
                     match later {
-                        Later::Measuring(what, _) => self.stop_measuring(what),
+                        Later::Measuring(what) => self.stop_measuring(what),
                         Later::Seen(_) | Later::Exporting(_) => continue,
-                        Later::Importing(_) => {}
+                        Later::Importing => {}
                     }
+                } else if matches!(later, Later::Measuring(_)) && self.hands_full().is_some() {
+                    // (What it found would go into a project that may be left.)
+                    self.agent.outside.now = Some((job, later));
+                    return;
                 }
                 match self.come(later) {
                     Ok(got) => self.outside_did(&job, got),
@@ -241,12 +335,48 @@ impl SpliceApp {
         self.agent.wake()();
     }
 
-    fn do_outside(&mut self, mut job: Job) {
+    /// Why a call is not done now, if so.
+    fn not_now(&mut self, job: &Job) -> Option<String> {
+        if job.shut.load(Ordering::Acquire) {
+            return Some("The user no longer lets other programs in, or made a new token.".into());
+        }
         let kind = job.tool.kind;
-        if !matches!(kind, Kind::Look | Kind::Picture) && self.agent.busy() {
+        let here = (self.generation, self.open_sequence());
+        let before = self.agent.outside.open.replace(here.clone());
+        if matches!(kind, Kind::Look | Kind::Picture) || self.agent.outside.alone.is_some() {
+            return None;
+        }
+        if self.agent.busy() {
             let e =
                 "The user is working with the assistant in Splice's own panel just now. Try again when that is done.";
-            return self.outside_did(&job, Err(e.into()));
+            return Some(e.into());
+        }
+        if self.hands_full().is_some() {
+            let e = "The user is in the middle of something in Splice: a dialog is open, or a voice-over is being recorded. Try again when that is done.";
+            return Some(e.into());
+        }
+        if kind == Kind::Change && before.is_some_and(|b| b != here) {
+            let e = "Another project or sequence is open than at your last call, so nothing was changed. Look at this one first (get_project, list_clips): what you read before may not be in it.";
+            return Some(e.into());
+        }
+        if job.tool.name == "undo" {
+            let own = &self.agent.outside.own;
+            let all = if job.args["what"] == "redo" { own.undone } else { own.steps };
+            let all = if own.left(self.doc.editor.state()) { all } else { 0 };
+            if steps(job) > all {
+                let what = if all == 0 { "The last step is" } else { "Not all of these steps are" };
+                return Some(format!(
+                    "{what} not yours: the user or the assistant in Splice made it. Yours to take back here: {all}. The user can undo the others in Splice."
+                ));
+            }
+        }
+        None
+    }
+
+    fn do_outside(&mut self, mut job: Job) {
+        let kind = job.tool.kind;
+        if let Some(e) = self.not_now(&job) {
+            return self.outside_did(&job, Err(e));
         }
         let may_see = self.agent.outside.alone.unwrap_or(self.prefs.assistant.outside_pictures);
         if kind == Kind::Picture && !may_see {
@@ -264,12 +394,25 @@ impl SpliceApp {
             self.doc.editor.end_joined();
         }
         // (Of the project as it still is: what a call deletes has no name afterwards.)
-        job.says = (job.tool.says)(self.doc.project(), &job.args);
-        match tools::run(self, job.tool, &job.args) {
+        job.says = tools::one_line(&(job.tool.says)(self.doc.project(), &job.args)).chars().take(SAYS).collect();
+        self.agent.outside.own.acting = changes;
+        let did = self.as_assistant(|app| tools::run(app, job.tool, &job.args));
+        if job.tool.name == "undo" && did.is_ok() {
+            let state = self.doc.editor.state().clone();
+            let (own, n) = (&mut self.agent.outside.own, steps(&job));
+            let (from, to) = if job.args["what"] == "redo" {
+                (&mut own.undone, &mut own.steps)
+            } else {
+                (&mut own.steps, &mut own.undone)
+            };
+            (*from, *to) = (from.saturating_sub(n), *to + n);
+            own.at = Some(state);
+        }
+        match did {
             Ok(Did::Said(text)) => self.outside_did(&job, Ok(crate::agent::eyes::Seen { text, picture: None })),
             Ok(Did::Soon(rx)) => self.agent.outside.now = Some((job, Later::Seen(rx))),
-            Ok(Did::Importing(before)) => self.agent.outside.now = Some((job, Later::Importing(before))),
-            Ok(Did::Measuring(what, before)) => self.agent.outside.now = Some((job, Later::Measuring(what, before))),
+            Ok(Did::Importing) => self.agent.outside.now = Some((job, Later::Importing)),
+            Ok(Did::Measuring(what)) => self.agent.outside.now = Some((job, Later::Measuring(what))),
             Ok(Did::Exporting(until)) => self.agent.outside.now = Some((job, Later::Exporting(until))),
             Err(e) => self.outside_did(&job, Err(e)),
         }
@@ -278,27 +421,41 @@ impl SpliceApp {
     fn outside_did(&mut self, job: &Job, got: Result<crate::agent::eyes::Seen, String>) {
         if matches!(job.tool.kind, Kind::Change | Kind::Files) {
             self.doc.editor.end_joined();
-            if got.is_ok() && self.agent.outside.alone.is_none() {
+            self.agent.outside.own.acting = false;
+            if got.is_ok() && self.agent.outside.alone.is_some() {
+                // (The client may end this program at any time.)
+                self.start_autosave();
+            } else if got.is_ok() {
                 self.notify(format!("Another program: {}", job.says));
             }
         }
-        let _ = job.answer.send(protocol::answer(got));
+        let _ = job.answer.send(protocol::answer(got.map_err(|e| tools::without_folders(&e))));
     }
 
-    /// What goes on when no frame is drawn, as while the window is hidden or minimised: other
-    /// programs work in it all the same.
-    pub fn unseen_frame(&mut self, hands_off: bool) {
-        if self.agent.outside.listening.is_none() {
-            return;
+    /// What goes on also when no frame is drawn, as while the window is hidden or minimised:
+    /// other programs work in it all the same, exports go on, and the work is kept.
+    pub fn unseen_frame(&mut self, ctx: &egui::Context, hands_off: bool) {
+        if self.agent.outside.listening.is_some() || self.queue.unfinished() > 0 {
+            self.take_probes(None);
+            self.take_background();
+            self.take_writes();
+            self.take_export();
+            self.take_outside(hands_off);
+            // (An export waits for the noise of its clips to be measured.)
+            self.denoise_housekeeping(ctx);
+            if self.agent.outside.busy() || self.writer.pending > 0 || self.queue.unfinished() > 0 {
+                ctx.request_repaint_after(UNSEEN);
+            }
         }
-        self.take_probes(None);
-        self.take_background();
-        self.take_writes();
-        self.take_export();
-        self.take_outside(hands_off);
-        let writing = self.writer.pending > 0 || self.queue.unfinished() > 0;
-        if self.agent.outside.busy() || writing {
-            self.agent.wake()();
+        // (A frame that is drawn does it itself.)
+        if ctx.input(|i| i.viewport().visible()) == Some(false) {
+            let closing = ctx.input(|i| i.viewport().close_requested());
+            self.keep_work(ctx);
+            if closing && !self.allow_close && (self.dialog.is_some() || !self.typing.after.is_empty()) {
+                // There is a question to answer first.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
         }
     }
 }

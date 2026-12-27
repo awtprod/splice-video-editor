@@ -1380,9 +1380,11 @@ impl SpliceApp {
             return;
         }
         let results = self.take_dropped(results);
-        let mut new_items: Vec<Media> = Vec::new();
+        // (Those brought in for the assistant or another program apart from the user's.)
+        let mut new_items: [Vec<Media>; 2] = Default::default();
         let mut failures = Vec::new();
         for r in results {
+            let for_agent = r.media.is_none() && self.agent.coming.take(&r.path);
             match r.result {
                 Ok(info) => {
                     self.raw_again.answered(&r.path);
@@ -1406,23 +1408,39 @@ impl SpliceApp {
                         }
                         None => {
                             let id: MediaId = self.doc.editor.ids.fresh();
-                            new_items.push(media_item(&id, &info, self.bins.current.clone()));
+                            new_items[usize::from(!for_agent)].push(media_item(&id, &info, self.bins.current.clone()));
                             id
                         }
                     };
                     let before = self.probed.insert(id.clone(), info.clone());
                     self.raw_read_again(&id, before.as_ref(), &info);
                 }
-                Err(e) => failures.push(format!("{}: {e}", r.path.display())),
+                Err(e) => {
+                    if for_agent {
+                        let name = r.path.file_name().unwrap_or_default().to_string_lossy();
+                        self.agent.coming.failed.push(format!("{name}: {e}"));
+                    }
+                    failures.push(format!("{}: {e}", r.path.display()));
+                }
             }
         }
-        if !new_items.is_empty() {
+        for (i, new_items) in new_items.into_iter().enumerate().filter(|(_, n)| !n.is_empty()) {
             let n = new_items.len();
             let ids: Vec<MediaId> = new_items.iter().map(|m| m.id.clone()).collect();
             let no_picture = crate::probe::without_picture(ids.iter().filter_map(|i| self.probed.get(i)));
-            self.doc.editor.join(self.agent.importing());
-            let added = self.edit(|p, c, _| splice_model::edit::project_ops::add_media(p, new_items, c));
-            self.doc.editor.join(false);
+            let add =
+                |app: &mut SpliceApp| app.edit(|p, c, _| splice_model::edit::project_ops::add_media(p, new_items, c));
+            let added = if i > 0 {
+                add(self)
+            } else {
+                self.agent.coming.items.extend(ids.iter().cloned());
+                self.as_assistant(|app| {
+                    app.doc.editor.join(true);
+                    let added = add(app);
+                    app.doc.editor.join(false);
+                    added
+                })
+            };
             match added {
                 Ok(_) => {
                     let said = format!("Imported {n} item{}", if n == 1 { "" } else { "s" });
@@ -1537,16 +1555,7 @@ impl SpliceApp {
         if ctx.input(|i| i.pointer.any_released()) {
             self.save_layout();
         }
-        let every = Duration::from_secs(u64::from(self.prefs.autosave_seconds));
-        if self.doc.autosave_due(every) {
-            self.start_autosave();
-        }
-        self.keep_unmergeable_work();
-        if self.prefs.autosave_seconds != 0 && self.doc.dirty() {
-            ctx.request_repaint_after(every);
-        }
-        self.session_end(&ctx);
-        self.handle_close(&ctx);
+        self.keep_work(&ctx);
         let title = format!("{} — Splice", self.doc.title());
         if title != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
@@ -1560,6 +1569,21 @@ impl SpliceApp {
             self.frame_stats.slowest = (total, phases.out.clone());
         }
         self.frame_stats.phases = phases.out;
+    }
+
+    /// What unsaved work needs of every frame, also of one that is not drawn: autosaves, and the
+    /// question before the editor closes.
+    pub(crate) fn keep_work(&mut self, ctx: &egui::Context) {
+        let every = Duration::from_secs(u64::from(self.prefs.autosave_seconds));
+        if self.doc.autosave_due(every) {
+            self.start_autosave();
+        }
+        self.keep_unmergeable_work();
+        if self.prefs.autosave_seconds != 0 && self.doc.dirty() {
+            ctx.request_repaint_after(every);
+        }
+        self.session_end(ctx);
+        self.handle_close(ctx);
     }
 
     /// The Windows session ending, or an installer closing the editor (`session_end`): kept up
@@ -1646,6 +1670,10 @@ impl SpliceApp {
             if job.wait(Duration::from_secs(60)).is_none() {
                 log::warn!("the export did not stop within a minute");
             }
+        }
+        // (Closed by something that asks nothing: the work is offered at the next start.)
+        if self.doc.dirty() && !self.discard_on_exit {
+            self.start_autosave();
         }
         // Saves still being written finish first.
         self.wait_background(Duration::from_secs(20));

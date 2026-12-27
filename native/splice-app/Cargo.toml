@@ -52,6 +52,7 @@ raw-window-handle = "0.6"
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 keyring = "4.2"
+ring = "0.17"
 
 # eframe runs on the editor's own event loop, so surface reconfigures can be guarded
 # (src/surface_guard.rs); the same winit eframe uses.

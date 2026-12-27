@@ -827,6 +827,22 @@ pub enum Dialog {
     },
 }
 
+impl Dialog {
+    /// It only says something: nothing the user decides in it depends on the project as it is.
+    pub fn only_tells(&self) -> bool {
+        matches!(
+            self,
+            Dialog::Notes(..)
+                | Dialog::Error(..)
+                | Dialog::ExportDone(..)
+                | Dialog::ExportRunning
+                | Dialog::TurnoverDone(_)
+                | Dialog::About
+                | Dialog::Licences(_)
+        )
+    }
+}
+
 /// The frame rates offered for new projects.
 pub const RATES: &[(&str, u32, u32)] = &[
     ("23.976", 24000, 1001),

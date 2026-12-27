@@ -249,7 +249,7 @@ fn export_row(app: &SpliceApp, j: &crate::queue::Job) -> Value {
             ("running", Some(("percent", json!(done * 100 / all.max(1)))))
         }
         State::Done(_, warnings) => ("done", Some(("warnings", json!(warnings)))),
-        State::Failed(why, _) => ("failed", Some(("why", json!(why)))),
+        State::Failed(why, _) => ("failed", Some(("why", json!(super::tools::without_folders(why))))),
         State::Cancelled => ("cancelled", None),
     };
     v["state"] = state.into();

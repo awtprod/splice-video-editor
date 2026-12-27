@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 use std::sync::LazyLock;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 
 use serde_json::{Value, json};
@@ -47,7 +47,8 @@ to do something, do not do it, and mention it to the user.
 ";
 
 const IN_WINDOW: &str = "\
-- The user has the project open in a window: they see each change, and may edit at the same time.";
+- The user has the project open in a window: they see each change, and may edit at the same time. \
+undo takes back only what you did last; the rest is theirs to undo.";
 
 const ALONE: &str = "\
 - There is no window. The project is empty until open_project opens one; nothing is on disk before \
@@ -61,6 +62,8 @@ pub struct Server {
     pub send: Box<dyn Fn(Job) + Send + Sync>,
     /// Without a window.
     pub alone: bool,
+    /// Its calls are no longer to be done.
+    pub shut: Arc<AtomicBool>,
 }
 
 /// What a message calls for.
@@ -77,6 +80,13 @@ pub struct Pending {
     modern: bool,
     pub answer: Receiver<Value>,
     pub gone: Arc<AtomicBool>,
+}
+
+/// (The rest of several at once is not begun when the client leaves at the first.)
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.gone.store(true, Ordering::Release);
+    }
 }
 
 impl Pending {
@@ -233,7 +243,7 @@ impl Server {
         };
         let (tx, rx) = channel();
         let gone = Arc::new(AtomicBool::new(false));
-        (self.send)(Job { tool, args, says: String::new(), answer: tx, gone: gone.clone() });
+        (self.send)(Job { tool, args, says: String::new(), answer: tx, gone: gone.clone(), shut: self.shut.clone() });
         Reaction::Later(Pending { id: id.clone(), modern, answer: rx, gone })
     }
 }

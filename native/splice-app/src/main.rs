@@ -196,7 +196,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         // (Of a hidden window the pointer is as it was when it was last shown.)
         let hands_off = ctx.input(|i| i.viewport().visible() != Some(false) && i.pointer.any_down());
-        self.app.unseen_frame(hands_off);
+        self.app.unseen_frame(ctx, hands_off);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -209,7 +209,7 @@ impl eframe::App for App {
             && st.step(&mut self.app, ui.ctx(), self.frames, &self.guard)
         {
             self.stress = None;
-            self.app.allow_close = true;
+            (self.app.allow_close, self.app.discard_on_exit) = (true, true);
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.frames += 1;
@@ -219,7 +219,7 @@ impl eframe::App for App {
                 b.finish(&self.app);
                 self.bench = None;
                 // A measurement's edits are not work to keep: close without asking.
-                self.app.allow_close = true;
+                (self.app.allow_close, self.app.discard_on_exit) = (true, true);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             } else {
                 ctx.request_repaint();

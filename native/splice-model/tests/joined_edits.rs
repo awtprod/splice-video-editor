@@ -91,3 +91,29 @@ fn half_a_change_is_taken_back_without_a_trace() {
     assert!(e.redo());
     assert_eq!(markers(&e), 2);
 }
+
+/// A refused change costs no step at the end of what is remembered, and what is an edit and what
+/// is not can be told apart.
+#[test]
+fn a_change_taken_back_costs_no_step_when_the_history_is_full() {
+    let mut e = editor();
+    for t in 0..60 {
+        mark(&mut e, t);
+    }
+    let full = e.undo_depth();
+    let (before, state) = (e.project().clone(), e.state().clone());
+    e.join(true);
+    mark(&mut e, 70);
+    assert!(!std::sync::Arc::ptr_eq(&state, e.state()));
+    e.take_back(&before);
+    e.join(false);
+    let state = e.state().clone();
+    assert!(e.revise_media(&|m| Some(Media { name: "B".into(), ..m.clone() })));
+    assert!(std::sync::Arc::ptr_eq(&state, e.state()), "that is no edit");
+    let mut steps = 0;
+    while e.undo() {
+        steps += 1;
+    }
+    assert!(!std::sync::Arc::ptr_eq(&state, e.state()));
+    assert_eq!((steps, markers(&e)), (full, 60 - full));
+}

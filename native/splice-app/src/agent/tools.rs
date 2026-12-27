@@ -3,6 +3,7 @@
 //! [`offered`] says of every command which tool has it, or why none has: one added later does
 //! not compile until that is said.
 
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::mpsc::Receiver;
 
@@ -41,12 +42,30 @@ pub enum Did {
     Said(String),
     /// It comes in later.
     Soon(Receiver<Result<Seen, String>>),
-    /// Files on their way into the project, which had these items.
-    Importing(Vec<MediaId>),
-    /// Something is measured first; the project as it was.
-    Measuring(Measure, ValidProject),
+    /// Files on their way into the project ([`Coming`]).
+    Importing,
+    /// Something is measured first.
+    Measuring(Measure),
     /// It waits for the exports until then.
     Exporting(std::time::Instant),
+}
+
+/// Files that a tool brings in: their items are its doing, and one step with what else it did.
+#[derive(Default)]
+pub struct Coming {
+    /// What is still being read.
+    pub paths: Vec<PathBuf>,
+    pub items: Vec<MediaId>,
+    /// Those that could not be read, and why.
+    pub failed: Vec<String>,
+}
+
+impl Coming {
+    /// Whether this file was waited for (once: the same file may come in twice).
+    pub fn take(&mut self, path: &Path) -> bool {
+        let at = self.paths.iter().position(|p| p == path);
+        at.map(|i| self.paths.swap_remove(i)).is_some()
+    }
 }
 
 /// What is measured on a thread of its own before the change is made.
@@ -96,17 +115,63 @@ pub fn checked(tool: &Tool, args: &Value) -> Result<Value, String> {
     Ok(args)
 }
 
+/// The longest question, in characters: what is asked about more than that cannot be read.
+const QUESTION: usize = 4000;
+
+/// What a call will do, as the user is asked about it: on one line, so that no name in it looks
+/// like another question, and all of it.
+pub fn question(p: &ValidProject, tool: &Tool, args: &Value) -> Result<String, String> {
+    let says = one_line(&(tool.says)(p, args));
+    if says.chars().count() > QUESTION {
+        return Err("That is too much to ask the user about at once. Give fewer or shorter names at a time.".into());
+    }
+    Ok(says)
+}
+
+/// Characters that are not seen, or turn round what stands beside them. (Not the joiner that
+/// emoji are made with.)
+pub fn unseen(c: char) -> bool {
+    matches!(c, '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+}
+
+/// `text` on one line, without what cannot be seen.
+pub fn one_line(text: &str) -> String {
+    let clean: String = text
+        .chars()
+        .map(|c| {
+            if c.is_control() {
+                ' '
+            } else if unseen(c) {
+                '\u{fffd}'
+            } else {
+                c
+            }
+        })
+        .collect();
+    clean.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `text` with the files Splice has opened by their names alone: where they are on this
+/// computer is nothing a model needs.
+pub fn without_folders(text: &str) -> String {
+    splice_media::redact::scrub_person(&splice_media::redact::scrub_known(text))
+}
+
 /// Runs a tool (its arguments are [`checked`]). Changes are one undo step with those the same
 /// request made before; a refused one leaves nothing half done. The playhead and the selection
 /// stay the user's, but for the tools that are there to move them.
 pub fn run(app: &mut SpliceApp, tool: &Tool, args: &Value) -> Result<Did, String> {
+    // (A click of the user's that waits to become an edit is a step of their own.)
+    app.raw_settle();
     let before = app.doc.project().clone();
+    let open = app.doc.nests.len();
     let (time, selected, selection) = (app.doc.editor.time, app.doc.editor.selected.clone(), app.selection.clone());
     let status = app.status.take();
     app.doc.editor.join(true);
     let mut did = (tool.run)(app, args);
     app.doc.editor.join(false);
-    if did.is_err() && matches!(tool.kind, Kind::Change | Kind::Files) {
+    // (Saving under a new name may have stepped out of a nest before it failed.)
+    if did.is_err() && matches!(tool.kind, Kind::Change | Kind::Files) && app.doc.nests.len() == open {
         app.doc.editor.take_back(&before);
         app.after_change();
     }
@@ -119,9 +184,8 @@ pub fn run(app: &mut SpliceApp, tool: &Tool, args: &Value) -> Result<Did, String
     app.selection = selection;
     app.selection.retain(|id| now.clip(id).is_some());
     app.doc.editor.selected = selected.filter(|id| app.selection.contains(id));
-    app.inspector.clip = None;
     if let Ok(Did::Said(said)) = &mut did {
-        let note = app.status.as_ref().map(|s| s.text.clone());
+        let note = app.status.as_ref().map(|s| without_folders(&s.text));
         *said = outcome(&before, &now, std::mem::take(said), note);
     }
     app.status = app.status.take().or(status);
@@ -197,7 +261,7 @@ pub fn secs(t: Time) -> f64 {
 pub fn clip_name(p: &ValidProject, c: &Clip) -> String {
     let title = c.title.clone().filter(|t| !t.trim().is_empty());
     let name = title.or_else(|| p.media_of(c).map(|m| m.name.clone())).unwrap_or_else(|| "clip".into());
-    let line = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let line = one_line(&name);
     if line.chars().count() > 60 { line.chars().take(59).chain(['…']).collect() } else { line }
 }
 
@@ -218,8 +282,11 @@ pub fn clip_row(p: &ValidProject, c: &Clip) -> Value {
     if let Some(m) = &c.media_id {
         v["media"] = m.as_str().into();
     }
-    if c.speed() != 1.0 || c.is_reverse() {
-        v["speed"] = json!(if c.is_reverse() { -c.speed() } else { c.speed() });
+    if c.speed() != 1.0 {
+        v["speed"] = json!(c.speed());
+    }
+    if c.is_reverse() {
+        v["reversed"] = json!(true);
     }
     if !c.is_enabled() {
         v["off"] = json!(true);

@@ -370,6 +370,7 @@ fn a_recording_is_in_its_place_before_the_project_is_left() {
     record(&mut h);
     h.state_mut().run(Command::Quit).unwrap();
     assert!(!h.state().close_now && h.state().voice.recording());
+    assert!(h.state().hands_full().is_some(), "the assistant leaves it alone");
     step_until(&mut h, "the clip", |a| !a.voice.recording());
     assert_eq!(status(&h), "Voice-over 1.wav is on A4.");
     assert!(matches!(h.state().dialog, Some(Dialog::Unsaved(Then::Quit))) && !h.state().close_now);

@@ -91,7 +91,7 @@ pub fn talk(server: &Server, mut input: impl BufRead, output: impl Write + Send 
 
 /// A server whose calls are done by the window that is open, found by its settings folder.
 pub fn window(folder: PathBuf) -> Server {
-    Server { send: Box::new(move |job| hand_on(job, folder.clone())), alone: false }
+    Server { send: Box::new(move |job| hand_on(job, folder.clone())), alone: false, shut: Arc::default() }
 }
 
 fn hand_on(job: Job, folder: PathBuf) {
@@ -104,6 +104,13 @@ fn hand_on(job: Job, folder: PathBuf) {
 fn ask(job: &Job, folder: &Path) -> Result<Value, String> {
     let closed = "Splice is not open, or it does not let other programs in: ask the user to open Splice and to switch on \"Let other programs edit here\" (Assistant, the model's name, Other programs).";
     let access = Access::load(folder).filter(|a| a.open).ok_or(closed)?;
+    let lost = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::ConnectionRefused => closed.to_string(),
+        _ => format!("The connection to Splice was lost: {e}."),
+    };
+    if !serve::is_window(&access).map_err(lost)? {
+        return Err("Another program answers at Splice's address, so nothing was sent to it: ask the user to open Splice and to choose \"Use another port\" (Assistant, the model's name, Other programs).".into());
+    }
     let message = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -134,8 +141,7 @@ fn ask(job: &Job, folder: &Path) -> Result<Value, String> {
     });
     done.store(true, Ordering::Release);
     let mut response = match got {
-        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return Err(closed.into()),
-        Err(e) => return Err(format!("The connection to Splice was lost: {e}.")),
+        Err(e) => return Err(lost(e)),
         Ok(None) => return Err("Splice did not accept the call: its access may have been renewed. Try again.".into()),
         Ok(Some(v)) => v,
     };

@@ -40,7 +40,7 @@ fn meanwhile<T: Send + 'static>(app: &mut SpliceApp, client: impl FnOnce() -> T 
     let until = Instant::now() + SOON;
     while !t.is_finished() {
         assert!(Instant::now() < until, "the client is still waiting");
-        app.unseen_frame(false);
+        app.unseen_frame(&egui::Context::default(), false);
         std::thread::sleep(Duration::from_millis(2));
     }
     t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
@@ -352,7 +352,7 @@ fn a_call_is_an_undo_step_of_its_own_and_pictures_need_leave() {
     let b = a.clone();
     let t = std::thread::spawn(move || call(&b, "add_marker", json!({ "at": 0, "name": "Later" })).expect("made"));
     for _ in 0..100 {
-        app.unseen_frame(true);
+        app.unseen_frame(&egui::Context::default(), true);
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(!t.is_finished() && app.doc.project().markers.iter().flatten().count() == 0);
@@ -554,4 +554,247 @@ fn a_project_is_edited_and_saved_without_a_window() {
     assert_eq!(after.ripple, changed.ripple);
     let looks = splice_app::grade_looks::list(&config.join("looks"));
     assert_eq!(looks.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Warm"]);
+}
+
+/// (Each at a second of its own.)
+fn marker(name: &str) -> Value {
+    json!({ "at": name.bytes().map(u32::from).sum::<u32>() % 100, "name": name })
+}
+
+fn markers(app: &SpliceApp) -> usize {
+    app.doc.project().markers.iter().flatten().count()
+}
+
+/// Asks for one tool while the application runs.
+fn one(app: &mut SpliceApp, a: &Access, name: &'static str, args: Value) -> Result<Value, String> {
+    let a = a.clone();
+    meanwhile(app, move || call(&a, name, args))
+}
+
+/// Sends a request without waiting for what is said to it.
+fn send(a: &Access, body: &Value) -> TcpStream {
+    let text = body.to_string();
+    let head: String = head(a, &text).iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+    let mut s = TcpStream::connect(("127.0.0.1", a.port)).unwrap();
+    write!(s, "POST /mcp HTTP/1.1\r\n{head}\r\n{text}").unwrap();
+    s
+}
+
+/// A frame of a minimised window, which is not drawn, and what the window is told in it.
+fn unseen(app: &mut SpliceApp, closing: bool) -> Vec<egui::ViewportCommand> {
+    let mut input = egui::RawInput::default();
+    let v = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+    v.minimized = Some(true);
+    v.events.extend(closing.then_some(egui::ViewportEvent::Close));
+    let mut out = egui::Context::default().run_ui(input, |ui| app.unseen_frame(ui.ctx(), false));
+    out.textures_delta.clear();
+    out.viewport_output[&egui::ViewportId::ROOT].commands.clone()
+}
+
+/// The projects kept for recovery.
+fn recovery(config: &Path) -> usize {
+    let files = std::fs::read_dir(config.join("autosave")).into_iter().flatten().flatten();
+    files.filter(|f| f.path().extension().is_some_and(|e| e == "splice")).count()
+}
+
+#[test]
+fn what_is_done_in_a_minimised_window_is_kept() {
+    let dir = common::scratch("mcp-minimised");
+    let (mut app, a) = open_app(&dir);
+    app.run(Command::SaveAs(dir.join("saved.splice"))).unwrap();
+    common::settle(&mut app);
+    assert!(!app.doc.dirty());
+    one(&mut app, &a, "add_marker", marker("One")).expect("made");
+    app.prefs.autosave_seconds = 1;
+    let until = Instant::now() + SOON;
+    while recovery(&app.config_dir) == 0 {
+        assert!(Instant::now() < until, "nothing is kept");
+        unseen(&mut app, false);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Closed from the taskbar: the question is asked, where it can be seen.
+    let told = unseen(&mut app, true);
+    assert!(told.contains(&egui::ViewportCommand::CancelClose), "{told:?}");
+    assert!(told.contains(&egui::ViewportCommand::Minimized(false)), "{told:?}");
+    assert!(app.dialog.is_some() && !app.allow_close);
+    // While it is open, nothing is changed behind it; looking is no harm.
+    let e = one(&mut app, &a, "add_marker", marker("Two")).unwrap_err();
+    assert!(e.contains("a dialog is open"), "{e}");
+    one(&mut app, &a, "get_project", json!({})).expect("a look");
+    app.dialog = None;
+
+    // Ended with nothing asked, by the system: the last change is kept too.
+    app.prefs.autosave_seconds = 0;
+    app.run(Command::Save).unwrap();
+    common::settle(&mut app);
+    assert_eq!((app.doc.dirty(), recovery(&app.config_dir)), (false, 0));
+    one(&mut app, &a, "add_marker", marker("Three")).expect("made");
+    app.on_exit();
+    assert_eq!(recovery(&app.config_dir), 1);
+}
+
+#[test]
+fn the_token_goes_to_the_window_and_to_nobody_else() {
+    let dir = common::scratch("mcp-impostor");
+    // The window came to grief, and another program has its port.
+    let other = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let access = Access { port: other.local_addr().unwrap().port(), token: "0123456789abcdef".repeat(4), open: true };
+    std::fs::write(dir.join("mcp.json"), serde_json::to_vec(&access).unwrap()).unwrap();
+    let heard = std::thread::spawn(move || {
+        let (mut s, _) = other.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (mut all, mut part) = (Vec::new(), [0; 4096]);
+        while !all.windows(4).any(|w| w == b"\r\n\r\n") {
+            match s.read(&mut part) {
+                Ok(n) if n > 0 => all.extend_from_slice(&part[..n]),
+                _ => break,
+            }
+        }
+        let said = format!("\"{}\"", "0".repeat(64));
+        write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{said}", said.len()).unwrap();
+        String::from_utf8_lossy(&all).into_owned()
+    });
+    let (mut c, input, output) = Client::new();
+    let server = stdio::window(dir);
+    std::thread::spawn(move || stdio::talk(&server, input, output));
+    let e = c.call("add_marker", marker("Secret")).unwrap_err();
+    assert!(e.contains("Another program answers"), "{e}");
+    let heard = heard.join().unwrap();
+    assert!(heard.starts_with("GET /mcp/proof ") && !heard.contains(&access.token) && !heard.contains("Secret"));
+}
+
+#[test]
+fn windows_that_share_the_settings_do_not_shut_each_other_out() {
+    let dir = common::scratch("mcp-two");
+    let (mut first, a) = open_app(&dir);
+    let mut second = common::app(&dir);
+    second.prefs.assistant.outside = true;
+    second.take_outside(false);
+    assert!(second.agent.outside.trouble.as_ref().is_some_and(|t| t.contains("is taken")));
+    // Elsewhere, and with a new token: whoever has the old port may have been sent the old one.
+    second.open_outside(true).expect("another port");
+    let b = Access::load(&second.config_dir).unwrap();
+    assert!(b.open && b.port != a.port && b.token != a.token);
+    let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }).to_string();
+    let status = |a: &Access| post(a, "POST /mcp", &head(a, &ping), &ping).0;
+    assert_eq!(status(&b), 200);
+
+    // A third that waits for a port, and the switch is turned off elsewhere meanwhile.
+    let mut third = common::app(&dir);
+    third.prefs.assistant.outside = true;
+    third.agent.outside.access = None;
+    let taken = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    std::fs::write(
+        third.config_dir.join("mcp.json"),
+        serde_json::to_vec(&Access { port: taken.local_addr().unwrap().port(), ..b.clone() }).unwrap(),
+    )
+    .unwrap();
+    third.take_outside(false);
+    assert!(third.agent.outside.trouble.is_some());
+    drop(taken);
+    std::fs::write(third.config_dir.join("mcp.json"), serde_json::to_vec(&b).unwrap()).unwrap();
+    let mut prefs = splice_app::prefs::Prefs::load(&third.config_dir);
+    prefs.assistant.outside = false;
+    prefs.save(&third.config_dir).unwrap();
+
+    // The first lets in who has the new token, and nobody with the old one.
+    std::thread::sleep(Duration::from_millis(5_100));
+    first.take_outside(false);
+    assert_eq!((status(&a), status(&Access { token: b.token.clone(), ..a.clone() })), (401, 200));
+    third.take_outside(false);
+    assert!(!third.agent.outside.is_open() && !third.prefs.assistant.outside);
+
+    // The first closes: the file goes on naming the second, until that closes as well.
+    first.prefs.assistant.outside = false;
+    first.take_outside(false);
+    assert_eq!(Access::load(&first.config_dir), Some(b));
+    second.prefs.assistant.outside = false;
+    second.take_outside(false);
+    assert!(!Access::load(&second.config_dir).unwrap().open);
+}
+
+#[test]
+fn what_waits_is_not_done_once_the_door_is_shut_or_the_client_has_left() {
+    let dir = common::scratch("mcp-shut");
+    let (mut app, a) = open_app(&dir);
+    let ask = |id: u32, name: &str| json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": "add_marker", "arguments": marker(name) } });
+    // Two at once from a client that leaves before the first is done: neither is.
+    let s = send(&a, &json!([ask(1, "One"), ask(2, "Two")]));
+    std::thread::sleep(Duration::from_millis(400));
+    drop(s);
+    std::thread::sleep(Duration::from_millis(700));
+    one(&mut app, &a, "get_project", json!({})).expect("still there");
+    assert_eq!(markers(&app), 0);
+
+    let s = send(&a, &ask(3, "Three"));
+    std::thread::sleep(Duration::from_millis(400));
+    app.prefs.assistant.outside = false;
+    app.take_outside(false);
+    assert_eq!(markers(&app), 0, "switched off, and done all the same");
+    drop(s);
+}
+
+#[test]
+fn an_undo_takes_back_only_what_the_program_did() {
+    let dir = common::scratch("mcp-undo");
+    let (mut app, a) = open_app(&dir);
+    let undo =
+        |app: &mut SpliceApp, what: &str, steps: u64| one(app, &a, "undo", json!({ "what": what, "steps": steps }));
+    let e = undo(&mut app, "undo", 1).unwrap_err();
+    assert!(e.contains("not yours"), "the import was the user's: {e}");
+    one(&mut app, &a, "add_marker", marker("One")).expect("made");
+    one(&mut app, &a, "add_marker", marker("Two")).expect("made");
+    assert!(undo(&mut app, "undo", 3).unwrap_err().contains("Yours to take back here: 2"));
+    undo(&mut app, "undo", 2).expect("its own");
+    assert_eq!(markers(&app), 0);
+    assert!(undo(&mut app, "undo", 1).is_err());
+    undo(&mut app, "redo", 1).expect("its own");
+    assert_eq!(markers(&app), 1);
+
+    app.run(Command::AddTrack(splice_model::schema::TrackKind::Video)).unwrap();
+    assert!(undo(&mut app, "undo", 1).is_err(), "the user's");
+    one(&mut app, &a, "add_marker", marker("Three")).expect("made");
+    assert!(undo(&mut app, "undo", 2).unwrap_err().contains("Yours to take back here: 1"));
+    undo(&mut app, "undo", 1).expect("its own");
+    assert_eq!(markers(&app), 1);
+
+    // The user opens another project: what it read before is not of this one.
+    let rate = splice_model::FrameRate::new(24, 1).unwrap();
+    app.run(Command::NewProject { name: "New".into(), width: 640, height: 360, rate }).unwrap();
+    app.dialog = None;
+    app.replace_document(splice_app::document::Document::from_valid(app.doc.project().clone()));
+    let e = one(&mut app, &a, "add_marker", marker("Lost")).unwrap_err();
+    assert!(e.contains("Another project or sequence is open"), "{e}");
+    let before = markers(&app);
+    one(&mut app, &a, "add_marker", marker("Known")).expect("told once");
+    assert_eq!(markers(&app), before + 1);
+
+    // Where things are on this computer is not told in a refusal either.
+    let hidden = dir.join("nothing-here.mov");
+    splice_media::redact::remember(&hidden);
+    let e = one(&mut app, &a, "import_files", json!({ "paths": [hidden.display().to_string()] })).unwrap_err();
+    assert!(!e.contains(&dir.display().to_string()), "{e}");
+}
+
+#[test]
+fn without_a_window_each_change_is_kept_at_once() {
+    let dir = common::scratch("mcp-killed");
+    let config = dir.join("config");
+    let (mut c, input, output) = Client::new();
+    let folder = config.clone();
+    let t = std::thread::spawn(move || {
+        let startup = Startup { config_dir: Some(folder), ..Startup::default() };
+        alone::run(startup, None, false, input, output)
+    });
+    c.call("add_marker", marker("One")).expect("made");
+    // (Long before the half minute after which the editor would.)
+    let until = Instant::now() + Duration::from_secs(10);
+    while recovery(&config) == 0 {
+        assert!(Instant::now() < until, "nothing is kept");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // (There everything is its own to undo.)
+    c.call("undo", json!({ "what": "undo" })).expect("undone");
+    drop(c);
+    t.join().unwrap().expect("a clean end");
 }
