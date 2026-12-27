@@ -313,7 +313,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [app-1, app-2, engine, model]
+        shard: [app-1, app-2, engine, render-raw, model]
     name: linux-tests (${{ matrix.shard }})
     env:
       GPL_SHA256: 41e9c565594c390622cf968d82fa4135d9e9a11d06c1515644288cbc844e3380
@@ -779,7 +779,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [app-1, app-2, engine, model]
+        shard: [app-1, app-2, engine, render-raw, model]
     name: windows-tests (${{ matrix.shard }})
     env:
       GPL_SHA256: 401dffcf14c301082e1fc03b0bc876b92ea676bfc521fc56e80a1537d137034f

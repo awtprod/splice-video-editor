@@ -43,15 +43,24 @@ fn err<T>(m: &str) -> Result<T, ZipError> {
 }
 
 fn u16_at(d: &[u8], at: usize) -> Option<u16> {
-    d.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]))
+    d.get(at..at.checked_add(2)?).map(|b| u16::from_le_bytes([b[0], b[1]]))
 }
 
 fn u32_at(d: &[u8], at: usize) -> Option<u32> {
-    d.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    d.get(at..at.checked_add(4)?).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
 fn u64_at(d: &[u8], at: usize) -> Option<u64> {
-    d.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().expect("8")))
+    d.get(at..at.checked_add(8)?).map(|b| u64::from_le_bytes(b.try_into().expect("8")))
+}
+
+fn truncated() -> ZipError {
+    ZipError("truncated".into())
+}
+
+/// `a + b` for offsets read from the archive, which may be anything.
+fn plus(a: usize, b: usize) -> Result<usize, ZipError> {
+    a.checked_add(b).ok_or_else(truncated)
 }
 
 const CP437_HIGH: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{a0}";
@@ -61,63 +70,78 @@ fn cp437(bytes: &[u8]) -> String {
     bytes.iter().map(|&b| if b < 0x80 { b as char } else { high[(b - 0x80) as usize] }).collect()
 }
 
+/// The Zip64 end record the locator before the end record at `e` points to (its position in `data`).
+/// The locator's own offset counts from the start of the archive, which data in front of it shifts,
+/// so the record is also looked for where it normally sits, just before the locator.
+fn zip64_end(data: &[u8], e: usize) -> Result<usize, ZipError> {
+    let locator = e - 20;
+    // (The record is 56 bytes at least, and what it says of its size reaches the locator exactly.)
+    let fits = |at: usize| {
+        locator
+            .checked_sub(at)
+            .filter(|&span| span >= 56)
+            .is_some_and(|span| u32_at(data, at) == Some(0x0606_4b50) && u64_at(data, at + 4) == Some(span as u64 - 12))
+    };
+    let declared = u64_at(data, e - 12).and_then(|z| usize::try_from(z).ok());
+    declared
+        .filter(|&z| fits(z))
+        .or_else(|| locator.checked_sub(56).filter(|&z| fits(z)))
+        .ok_or_else(|| ZipError("damaged zip64 directory".into()))
+}
+
 /// The archive's members, from its central directory.
 pub fn members(data: &[u8], max_members: usize) -> Result<Vec<Member>, ZipError> {
     if data.len() < 22 {
         return err("not a zip archive");
     }
+    // The end record is the last one whose comment runs exactly to the end of the file (a comment
+    // may itself hold the signature).
     let lowest = data.len().saturating_sub(22 + 65535);
-    let mut eocd = None;
-    let mut i = data.len() - 22;
-    loop {
-        if u32_at(data, i) == Some(0x0605_4b50) {
-            eocd = Some(i);
-            break;
-        }
-        if i == lowest {
-            break;
-        }
-        i -= 1;
-    }
-    let Some(e) = eocd else { return err("not a zip archive") };
+    let e = (lowest..=data.len() - 22).rev().find(|&i| {
+        u32_at(data, i) == Some(0x0605_4b50) && u16_at(data, i + 20).map(|c| i + 22 + c as usize) == Some(data.len())
+    });
+    let Some(e) = e else { return err("not a zip archive") };
     let mut count = u16_at(data, e + 10).unwrap_or(0) as u64;
     let mut cd_size = u32_at(data, e + 12).unwrap_or(0) as u64;
     let mut cd_offset = u32_at(data, e + 16).unwrap_or(0) as u64;
-    // Zip64: the locator sits just before the end record.
+    // Where the central directory ends: at the end record, or at the Zip64 record before it.
+    let mut after = e;
     if e >= 20 && u32_at(data, e - 20) == Some(0x0706_4b50) {
-        let at = u64_at(data, e - 12).unwrap_or(u64::MAX) as usize;
-        if u32_at(data, at) != Some(0x0606_4b50) {
-            return err("damaged zip64 directory");
-        }
-        count = u64_at(data, at + 32).unwrap_or(0);
-        cd_size = u64_at(data, at + 40).unwrap_or(0);
-        cd_offset = u64_at(data, at + 48).unwrap_or(0);
+        let at = zip64_end(data, e)?;
+        count = u64_at(data, at + 32).ok_or_else(truncated)?;
+        cd_size = u64_at(data, at + 40).ok_or_else(truncated)?;
+        cd_offset = u64_at(data, at + 48).ok_or_else(truncated)?;
+        after = at;
     }
     if count > max_members as u64 {
         return err(TOO_MANY);
     }
     // Data before the archive (a self-extractor stub) shifts every offset.
-    let concat = (e as u64).checked_sub(cd_size + cd_offset).ok_or_else(|| ZipError("damaged zip directory".into()))?;
-    let mut at = (cd_offset + concat) as usize;
+    let damaged = || ZipError("damaged zip directory".into());
+    let directory_end = cd_offset.checked_add(cd_size).ok_or_else(damaged)?;
+    let concat = (after as u64).checked_sub(directory_end).ok_or_else(damaged)?;
+    let mut at = usize::try_from(cd_offset.checked_add(concat).ok_or_else(damaged)?).map_err(|_| damaged())?;
     let mut out = Vec::new();
     for _ in 0..count {
         if u32_at(data, at) != Some(0x0201_4b50) {
             return err("damaged zip directory");
         }
-        let flags = u16_at(data, at + 8).ok_or(ZipError("truncated".into()))?;
-        let method = u16_at(data, at + 10).ok_or(ZipError("truncated".into()))?;
-        let crc = u32_at(data, at + 16).ok_or(ZipError("truncated".into()))?;
-        let mut compressed = u32_at(data, at + 20).ok_or(ZipError("truncated".into()))? as u64;
-        let mut size = u32_at(data, at + 24).ok_or(ZipError("truncated".into()))? as u64;
-        let n = u16_at(data, at + 28).ok_or(ZipError("truncated".into()))? as usize;
-        let x = u16_at(data, at + 30).ok_or(ZipError("truncated".into()))? as usize;
-        let c = u16_at(data, at + 32).ok_or(ZipError("truncated".into()))? as usize;
-        let mut offset = u32_at(data, at + 42).ok_or(ZipError("truncated".into()))? as u64;
-        let name_bytes = data.get(at + 46..at + 46 + n).ok_or(ZipError("truncated".into()))?;
+        let flags = u16_at(data, plus(at, 8)?).ok_or_else(truncated)?;
+        let method = u16_at(data, plus(at, 10)?).ok_or_else(truncated)?;
+        let crc = u32_at(data, plus(at, 16)?).ok_or_else(truncated)?;
+        let mut compressed = u32_at(data, plus(at, 20)?).ok_or_else(truncated)? as u64;
+        let mut size = u32_at(data, plus(at, 24)?).ok_or_else(truncated)? as u64;
+        let n = u16_at(data, plus(at, 28)?).ok_or_else(truncated)? as usize;
+        let x = u16_at(data, plus(at, 30)?).ok_or_else(truncated)? as usize;
+        let c = u16_at(data, plus(at, 32)?).ok_or_else(truncated)? as usize;
+        let mut offset = u32_at(data, plus(at, 42)?).ok_or_else(truncated)? as u64;
+        let name_at = plus(at, 46)?;
+        let name_bytes = data.get(name_at..plus(name_at, n)?).ok_or_else(truncated)?;
         let name =
             if flags & 0x800 != 0 { String::from_utf8_lossy(name_bytes).into_owned() } else { cp437(name_bytes) };
         // Zip64 extra field: sizes and offset that overflowed 32 bits.
-        let extra = data.get(at + 46 + n..at + 46 + n + x).ok_or(ZipError("truncated".into()))?;
+        let extra_at = plus(name_at, n)?;
+        let extra = data.get(extra_at..plus(extra_at, x)?).ok_or_else(truncated)?;
         let mut j = 0;
         while j + 4 <= extra.len() {
             let id = u16_at(extra, j).unwrap_or(0);
@@ -140,9 +164,9 @@ pub fn members(data: &[u8], max_members: usize) -> Result<Vec<Member>, ZipError>
             crc,
             compressed,
             size,
-            offset: offset + concat,
+            offset: offset.checked_add(concat).ok_or_else(damaged)?,
         });
-        at += 46 + n + x + c;
+        at = plus(plus(extra_at, x)?, c)?;
     }
     Ok(out)
 }
@@ -152,14 +176,14 @@ pub fn read(data: &[u8], m: &Member, limit: usize) -> Result<Vec<u8>, ZipError> 
     if m.flags & 1 != 0 {
         return err("the member is encrypted");
     }
-    let at = m.offset as usize;
+    let at = usize::try_from(m.offset).map_err(|_| truncated())?;
     if u32_at(data, at) != Some(0x0403_4b50) {
         return err("Bad magic number for file header");
     }
-    let n = u16_at(data, at + 26).ok_or(ZipError("truncated".into()))? as usize;
-    let x = u16_at(data, at + 28).ok_or(ZipError("truncated".into()))? as usize;
-    let start = at + 30 + n + x;
-    let end = start.checked_add(m.compressed as usize).ok_or(ZipError("truncated".into()))?;
+    let n = u16_at(data, plus(at, 26)?).ok_or_else(truncated)? as usize;
+    let x = u16_at(data, plus(at, 28)?).ok_or_else(truncated)? as usize;
+    let start = plus(plus(plus(at, 30)?, n)?, x)?;
+    let end = plus(start, usize::try_from(m.compressed).map_err(|_| truncated())?)?;
     let body = data.get(start..end).ok_or(ZipError("the member runs past the end of the archive".into()))?;
     let mut out = Vec::new();
     match m.method {
