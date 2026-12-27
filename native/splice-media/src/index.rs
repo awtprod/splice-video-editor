@@ -167,6 +167,13 @@ struct Listed {
     discard: bool,
 }
 
+/// Whether the file holds every packet its table lists. (Cut off, it lists more than it has.)
+fn all_there(path: &std::path::Path, entries: &[ffi::IndexEntry]) -> bool {
+    let Ok(length) = std::fs::metadata(path).map(|m| m.len()) else { return false };
+    let end = |e: &ffi::IndexEntry| u64::try_from(e.pos).ok()?.checked_add(u64::try_from(e.size).ok()?);
+    entries.iter().all(|e| end(e).is_some_and(|end| end <= length))
+}
+
 /// The packets of a stream from the sample table of a MOV or MP4 file, without reading them (the
 /// pictures of a camera's file can be a hundred gigabytes). FFmpeg has the table, its edits applied,
 /// but does not give the time a picture is shown at: the file says how far that is from the time it
@@ -197,13 +204,7 @@ fn listed(path: &std::path::Path, stream: usize, codec: ff::codec::Id, options: 
     if entries.is_empty() || entries.len() != later.len() {
         return None;
     }
-    // Cut off, a file lists more than it has.
-    let length = std::fs::metadata(path).ok()?.len();
-    let within = |pos: i64, size: i64| {
-        let end = u64::try_from(pos).ok()?.checked_add(u64::try_from(size).ok()?);
-        Some(end? <= length)
-    };
-    if !entries.iter().all(|e| within(e.pos, i64::from(e.size)) == Some(true)) {
+    if !all_there(path, &entries) {
         return None;
     }
     let mut all: Vec<Listed> = (entries.iter().zip(&later))
@@ -367,7 +368,9 @@ impl FrameIndex {
             _ if ffi::input_is(&input, "avi") => entries.len() as i64 == st.frames(),
             _ => mov && !fragmented,
         };
-        let complete = complete && !entries.is_empty();
+        // (A pipe has no length to compare with.)
+        let whole = || !mov || !std::fs::metadata(path).is_ok_and(|m| m.is_file()) || all_there(path, &entries);
+        let complete = complete && !entries.is_empty() && whole();
         if !complete || entries.iter().any(|e| !e.discard && !e.keyframe) {
             return Ok(None);
         }

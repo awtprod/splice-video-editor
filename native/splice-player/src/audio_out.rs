@@ -15,14 +15,21 @@ use std::time::Duration;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use splice_media::{AudioReader, Timestamp};
 
+/// What is read ahead, and where from: a seek changes all of it in one go, so the feeder never
+/// sees that there was one without seeing where to.
+#[derive(Default)]
+struct Queue {
+    samples: VecDeque<f32>,
+    /// Bumped by every seek so the decode thread restarts.
+    generation: u64,
+    seek_to: i64,
+}
+
 struct Shared {
-    queue: Mutex<VecDeque<f32>>,
+    queue: Mutex<Queue>,
     /// Timeline sample (device rate) of the first sample in `queue`.
     head: AtomicI64,
     playing: AtomicBool,
-    /// Bumped by every seek so the decode thread restarts.
-    generation: AtomicU64,
-    seek_to: AtomicI64,
     stop: AtomicBool,
     underruns: AtomicU64,
 }
@@ -50,11 +57,9 @@ impl AudioOut {
         let channels = supported.channels();
         let config = cpal::StreamConfig { channels, sample_rate: rate, buffer_size: cpal::BufferSize::Default };
         let shared = Arc::new(Shared {
-            queue: Mutex::new(VecDeque::new()),
+            queue: Mutex::default(),
             head: AtomicI64::new(0),
             playing: AtomicBool::new(false),
-            generation: AtomicU64::new(0),
-            seek_to: AtomicI64::new(0),
             stop: AtomicBool::new(false),
             underruns: AtomicU64::new(0),
         });
@@ -94,10 +99,10 @@ impl AudioOut {
         // Under the queue lock, so the feeder (which checks the generation under the same lock
         // before pushing) can never add samples from before the seek.
         if let Ok(mut q) = self.shared.queue.lock() {
-            self.shared.generation.fetch_add(1, Ordering::AcqRel);
-            self.shared.seek_to.store(sample, Ordering::Release);
+            q.generation += 1;
+            q.seek_to = sample;
+            q.samples.clear();
             self.shared.head.store(sample, Ordering::Release);
-            q.clear();
         }
     }
 
@@ -125,9 +130,9 @@ fn fill<T: Copy + Default>(shared: &Shared, out: &mut [T], channels: usize, conv
         return;
     };
     let frames = out.len() / channels.max(1);
-    let available = q.len() / channels.max(1);
+    let available = q.samples.len() / channels.max(1);
     let take = frames.min(available);
-    for (o, s) in out.iter_mut().zip(q.drain(..take * channels)) {
+    for (o, s) in out.iter_mut().zip(q.samples.drain(..take * channels)) {
         *o = convert(s);
     }
     for o in &mut out[take * channels..] {
@@ -146,21 +151,23 @@ fn feed(file: PathBuf, origin: Timestamp, rate: u32, channels: u16, shared: Arc<
     let Ok(mut reader) = AudioReader::open(&file, Some(origin), rate) else { return };
     let src_ch = reader.channels().max(1) as usize;
     let ch = channels as usize;
-    let mut generation = u64::MAX;
+    let mut generation = None;
     let block = 1024;
     let mut src = vec![0f32; block * src_ch];
     let mut out = Vec::with_capacity(block * ch);
     let ahead = rate as usize * ch / 2;
     while !shared.stop.load(Ordering::Acquire) {
-        let g = shared.generation.load(Ordering::Acquire);
-        if g != generation {
-            generation = g;
-            if reader.seek(shared.seek_to.load(Ordering::Acquire)).is_err() {
+        let Ok((g, to, queued)) = shared.queue.lock().map(|q| (q.generation, q.seek_to, q.samples.len())) else {
+            return;
+        };
+        if Some(g) != generation {
+            // (Tried again until it is there: from any other place the sound would be out of step.)
+            if reader.seek(to).is_err() {
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
             }
+            generation = Some(g);
         }
-        let queued = shared.queue.lock().map(|q| q.len()).unwrap_or(0);
         if queued > ahead {
             std::thread::sleep(Duration::from_millis(10));
             continue;
@@ -176,9 +183,9 @@ fn feed(file: PathBuf, origin: Timestamp, rate: u32, channels: u16, shared: Arc<
             }
         }
         if let Ok(mut q) = shared.queue.lock()
-            && shared.generation.load(Ordering::Acquire) == generation
+            && Some(q.generation) == generation
         {
-            q.extend(out.iter().copied());
+            q.samples.extend(out.iter().copied());
         }
     }
 }

@@ -319,12 +319,15 @@ impl MixAudio {
                 return None;
             }
         }
+        // (Asked first: the clock read after it is then the one of what was asked for. The other way
+        // round, the old place could be taken for the new one.)
+        let begun = engine.heard_since_asked();
         let heard = engine.clock_seconds();
         let Some((t0, h0)) = self.sounding.get() else {
             // Starting: the picture holds where playback starts until the sound is heard
             // moving from there in the play direction (then both go together).
             // (Until then the clock says where the sound was before it was asked to play here.)
-            let moved = if engine.heard_since_asked() { (heard - run.from) * run.rate.signum() } else { 0.0 };
+            let moved = if begun { (heard - run.from) * run.rate.signum() } else { 0.0 };
             // Once the picture has gone on, sound that comes in now is behind it: [`Self::play`]
             // moves it to where the picture is.
             if self.clock_note.get() == Some(NOT_STARTED) {

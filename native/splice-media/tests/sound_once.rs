@@ -5,16 +5,10 @@ use std::time::Duration;
 
 use splice_media::{AudioDecoder, InputOptions};
 
-#[test]
-fn sound_in_a_pipe_is_opened_once() {
-    let dir = splice_testmedia::scratch("sound-once");
-    let (file, pipe) = (dir.join("tone.wav"), dir.join("pipe"));
-    let args = ["-f", "lavfi", "-i", "sine=f=300:r=48000:d=2", "-c:a", "pcm_s16le", file.to_str().unwrap()];
-    splice_testmedia::ffmpeg(&args);
+/// The frames heard from what is written once into a pipe: who opens it again waits for ever.
+fn heard_through_a_pipe(pipe: std::path::PathBuf, sound: Vec<u8>) -> Result<usize, String> {
     assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
-    let sound = std::fs::read(&file).unwrap();
     let to = pipe.clone();
-    // It is written once: who opens it again waits for ever.
     std::thread::spawn(move || std::fs::write(to, sound));
     let (done, heard) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -29,7 +23,21 @@ fn sound_in_a_pipe_is_opened_once() {
         });
         let _ = done.send(r.map(|()| frames).map_err(|e| e.to_string()));
     });
-    let heard = heard.recv_timeout(Duration::from_secs(20)).expect("it is not waited for again");
-    assert_eq!(heard, Ok(96_000));
+    heard.recv_timeout(Duration::from_secs(20)).expect("it is not waited for again")
+}
+
+#[test]
+fn sound_in_a_pipe_is_opened_once() {
+    let dir = splice_testmedia::scratch("sound-once");
+    let tone = ["-f", "lavfi", "-i", "sine=f=300:r=48000:d=2"];
+    let file = dir.join("tone.wav");
+    splice_testmedia::ffmpeg(&[&tone[..], &["-c:a", "pcm_s16le", file.to_str().unwrap()]].concat());
+    assert_eq!(heard_through_a_pipe(dir.join("pipe"), std::fs::read(&file).unwrap()), Ok(96_000));
+    // An MP4 file in fragments can be read so too. (Its edit list is looked for in a file only.)
+    let file = dir.join("tone.mp4");
+    let how = ["-c:a", "aac", "-movflags", "frag_keyframe+empty_moov", file.to_str().unwrap()];
+    splice_testmedia::ffmpeg(&[&tone[..], &how].concat());
+    let heard = heard_through_a_pipe(dir.join("pipe2"), std::fs::read(&file).unwrap()).unwrap();
+    assert!((96_000..98_100).contains(&heard), "{heard}");
     let _ = std::fs::remove_dir_all(&dir);
 }
