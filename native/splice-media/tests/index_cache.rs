@@ -245,3 +245,43 @@ fn intra_only_mxf_opens_from_its_index_tables() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Every picture of these is a key frame, and the sample table is taken as it is: not that of a
+/// file that was cut off (a copy that broke off), which lists pictures that are not there.
+#[test]
+fn a_cut_off_intra_only_film_has_the_pictures_it_holds() {
+    let dir = tm::scratch("cut-off-intra");
+    let (whole, cut) = (dir.join("whole.mov"), dir.join("cut.mov"));
+    let codec = ["-c:v", "prores_ks", "-profile:v", "0", "-movflags", "faststart"];
+    tm::numbered(&whole, &tm::Numbered { rate: "24", seconds: 2.0, codec: &codec, ..Default::default() });
+    let dec = VideoDecoder::open(&whole, &VideoOptions::default()).unwrap();
+    assert_eq!((dec.index().source, dec.info().frame_count), (IndexSource::Container, 48));
+    let bytes = std::fs::read(&whole).unwrap();
+    std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
+    let mut dec = VideoDecoder::open(&cut, &VideoOptions::default()).unwrap();
+    let n = dec.info().frame_count;
+    assert!((15..35).contains(&n), "{n} pictures in half the file");
+    assert_eq!(dec.index().source, IndexSource::PacketScan);
+    // (The last one may be cut through.)
+    let last = n as u64 - 2;
+    assert_eq!(frame_number(&dec.seek_frame(last).unwrap()), last);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Lengths in an MXF file that no file can have are no index, not an overflow.
+#[test]
+fn an_mxf_length_beyond_all_bounds_is_no_index() {
+    let dir = tm::scratch("mxf-length");
+    let file = dir.join("a.mxf");
+    let codec = ["-c:v", "prores_ks", "-profile:v", "0"];
+    tm::numbered(&file, &tm::Numbered { rate: "25", seconds: 1.0, codec: &codec, ..Default::default() });
+    let mut bytes = std::fs::read(&file).unwrap();
+    let n = bytes.len();
+    let rip = n - u32::from_be_bytes(bytes[n - 4..].try_into().unwrap()) as usize;
+    bytes[rip + 16] = 0x88;
+    bytes[rip + 17..rip + 25].fill(0xff);
+    std::fs::write(&file, bytes).unwrap();
+    let dec = VideoDecoder::open(&file, &VideoOptions::default()).unwrap();
+    assert_eq!((dec.index().source, dec.info().frame_count), (IndexSource::PacketScan, 25));
+    let _ = std::fs::remove_dir_all(&dir);
+}
