@@ -534,11 +534,8 @@ pub fn waveform(path: &Path) -> Option<Vec<f32>> {
                 errors = 0;
                 let ch = b.channels.max(1) as usize;
                 for (i, frame) in b.samples.chunks_exact(ch).enumerate() {
-                    let at = b.first_sample + i as i64;
-                    if at < 0 {
-                        continue;
-                    }
-                    let slot = (at / per_peak) as usize;
+                    let at = b.first_sample.saturating_add(i as i64);
+                    let Some(slot) = crate::probe::peak_slot(at, per_peak) else { continue };
                     if slot >= peaks.len() {
                         peaks.resize(slot + 1, 0.0);
                     }

@@ -122,6 +122,8 @@ impl Count {
             self.go_up(now, 0);
         }
         (self.run, self.last) = (run, None);
+        // (Not only from its first picture: until then the last playback's would be shown as this one's.)
+        (self.shown, self.dropped) = (0, 0);
     }
 
     /// What the playback before `now` says when it ended before it was judged: often nothing, but
@@ -341,6 +343,10 @@ mod tests {
         assert_eq!((c.shown, c.dropped), (2, 0), "a new playback, at 4x backwards");
         c.picture(t, 2, -4.0, 90, false, true);
         assert_eq!((c.shown, c.dropped), (3, 2));
+        c.play(t, 3);
+        assert_eq!((c.shown, c.dropped), (0, 0), "from nothing, before its first picture is there too");
+        c.picture(t, 3, 1.0, 5, false, true);
+        assert_eq!((c.shown, c.dropped), (1, 0));
     }
 
     /// Plays from second `from` to second `to` at 25 frames a second on a machine that keeps up

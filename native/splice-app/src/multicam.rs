@@ -294,7 +294,10 @@ fn envelope(path: &Path) -> Result<Vec<f32>, String> {
             break;
         }
     }
-    energy.truncate(limit);
+    // (The silence a read is filled up with after the end is no sound of the source: it would match
+    // the end of any other.)
+    let heard = reader.sound_end().map_or(limit, |end| usize::try_from(end).unwrap_or(0) / window);
+    energy.truncate(limit.min(heard));
     if energy.len() < (ENV_RATE * 2.0) as usize {
         return Err(format!("{} has too little sound to sync on.", path.display()));
     }
@@ -792,6 +795,24 @@ mod tests {
         let s = timecode_seconds("00:01:00;02", 29.97).unwrap();
         assert!((s - 1800.0 / 29.97).abs() < 1e-9);
         assert_eq!(timecode_seconds("bad", 25.0), None);
+    }
+
+    /// Only what a file holds is measured, however its length falls on the reads: a steady tone has
+    /// no onset, and none is made of the silence after its end.
+    #[test]
+    fn the_silence_after_a_file_is_not_its_sound() {
+        let dir = std::env::temp_dir().join(format!("splice-envelope-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (length, windows) in [("2", 200), ("2.2", 220), ("2.999", 299)] {
+            let file = dir.join(format!("{length}.wav"));
+            let tone = format!("sine=r=48000:f=220:d={length}");
+            splice_testmedia::ffmpeg(&["-f", "lavfi", "-i", &tone, file.to_str().unwrap()]);
+            let e = envelope(&file).unwrap();
+            assert_eq!(e.len(), windows, "{length} s");
+            let most = e.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+            assert!(most < 3.0, "a steady tone, {length} s: {most} dB");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

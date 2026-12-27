@@ -17,7 +17,7 @@ splice-app: transition_looks looks input_colour secondaries camera_raw camera_ra
 
 [app-2]
 splice-app: unit title_design title_motion title_fields integrate sound_fx safety ui paths sound easing adjustment saving nests alpha ramp recovery finish
-splice-app: playback proxies drops typing denoise_waits raw_decoders raw_bridge premiere_media
+splice-app: playback proxies drops typing denoise_waits raw_decoders raw_bridge premiere_media resolve_disabled premiere_saving
 
 [app-3]
 splice-app: transitions slow_shaders tracking raw_proxies system_clipboard queue assistant grading sound_jobs voice

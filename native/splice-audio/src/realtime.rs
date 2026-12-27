@@ -1062,6 +1062,8 @@ pub const SCRUB_SECONDS: f64 = 0.06;
 pub struct Engine {
     shared: Arc<Shared>,
     tx: mpsc::Sender<Command>,
+    /// Transport commands sent: the epoch the feeder is in once it has taken them all.
+    asked: AtomicU64,
     feeder: Option<std::thread::JoinHandle<()>>,
     device: Box<dyn Device>,
     stats: Arc<Mutex<Stats>>,
@@ -1226,6 +1228,7 @@ impl Engine {
         Ok(Engine {
             shared,
             tx,
+            asked: AtomicU64::new(0),
             feeder: Some(feeder),
             device,
             stats,
@@ -1258,26 +1261,40 @@ impl Engine {
         self.shared.time.sent();
     }
 
+    /// Sends what starts a transport epoch of its own in the feeder, and counts it as the feeder
+    /// does.
+    fn transport(&self, c: Command) {
+        self.asked.fetch_add(1, Ordering::AcqRel);
+        self.send(c);
+    }
+
+    /// Whether the device has been given sound of what was asked for last (play, a seek, a rate, a
+    /// scrub): the clock says where that is. Before, it says where the sound was, however far from
+    /// what was asked for that is.
+    pub fn heard_since_asked(&self) -> bool {
+        self.shared.clock_epoch.load(Ordering::Acquire) == self.asked.load(Ordering::Acquire)
+    }
+
     pub fn play(&self) {
-        self.send(Command::Play);
+        self.transport(Command::Play);
     }
     pub fn pause(&self) {
-        self.send(Command::Pause);
+        self.transport(Command::Pause);
     }
     /// Moves the playhead to output-rate timeline sample `sample`.
     pub fn seek(&self, sample: i64) {
-        self.send(Command::Seek(sample));
+        self.transport(Command::Seek(sample));
     }
     /// Shuttle rate (J/K/L): 1 normal, 2/4/8 faster, negative backwards, 0 stops. Values that
     /// are not finite are ignored; others are held to ±16.
     pub fn set_rate(&self, rate: f64) {
         if rate.is_finite() {
-            self.send(Command::Rate(rate));
+            self.transport(Command::Rate(rate));
         }
     }
     /// Plays a short grain at `sample` (dragging the playhead).
     pub fn scrub(&self, sample: i64) {
-        self.send(Command::Scrub(sample));
+        self.transport(Command::Scrub(sample));
     }
     /// Test hook (feature `test-hooks`, off by default): the next `count` mixes built off the
     /// feeder wait `each` before the feeder takes them (the old mix plays on meanwhile), as if the
@@ -2023,7 +2040,10 @@ fn feed(
                             build_transport = transport_gen;
                             ready = None;
                         } else {
-                            // Paused: nothing is playing, so the new mix simply replaces the old.
+                            // Paused: nothing is playing, so the new mix simply replaces the old, and
+                            // one built before it that was still waiting for room.
+                            ready = None;
+                            building = false;
                             mixer = Mixer::new(p, provider.clone(), opts);
                             mixer_plan = plan_gen;
                             mark_rendered(&shared, plan_gen);
@@ -2485,13 +2505,19 @@ impl CpalDevice {
         let def = device.default_output_config().map_err(|e| Error::Device(format!("{name}: {e}")))?;
         let mut config: cpal::StreamConfig = def.config();
         let mut format = def.sample_format();
-        if rate.is_some() || channels.is_some() {
+        // How well a sample format of the device serves (`start` plays these and no others).
+        let serves = |f: cpal::SampleFormat| {
+            use cpal::SampleFormat::{F32, I16, I32, U16};
+            [F32, I32, I16, U16].iter().position(|x| *x == f)
+        };
+        if rate.is_some() || channels.is_some() || serves(format).is_none() {
             let want_rate = rate.unwrap_or(config.sample_rate);
             let want_ch = channels.map(|c| c as u16).unwrap_or(config.channels);
             let ranges = device.supported_output_configs().map_err(|e| Error::Device(format!("{name}: {e}")))?;
             let pick = ranges
-                .filter(|r| r.channels() == want_ch)
-                .find_map(|r| r.try_with_sample_rate(want_rate))
+                .filter(|r| r.channels() == want_ch && serves(r.sample_format()).is_some())
+                .filter_map(|r| r.try_with_sample_rate(want_rate))
+                .min_by_key(|c| serves(c.sample_format()))
                 .ok_or_else(|| Error::Device(format!("{name} cannot play {want_ch} channels at {want_rate} Hz")))?;
             format = pick.sample_format();
             config = pick.config();

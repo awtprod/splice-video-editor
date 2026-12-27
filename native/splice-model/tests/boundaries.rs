@@ -298,3 +298,43 @@ fn non_finite_speed_keys_are_rejected_without_changing_the_edit_session() {
     assert_eq!(editor.project().clip("v").unwrap().speed, Some(1.5));
     assert_eq!(editor.undo_depth(), 1);
 }
+
+/// Numbers in a file that no editor would write: an error or a sane value, never a panic.
+#[test]
+fn hostile_timecode_and_rate_numbers_do_not_panic() {
+    for text in [
+        r#"{"fps": 144115188075855872, "startTimecode": 0}"#,
+        r#"{"fps": 29.97, "dropFrame": true, "startTimecode": "bad", "startFrame": 1e30}"#,
+        r#"{"fps": 59.94, "dropFrame": true, "startTimecode": "bad", "startFrame": 9.2e18}"#,
+        r#"{"fps": 1e300, "startTimecode": 100000000000}"#,
+        r#"{"fps": 30, "startTimecode": 9223372036854775807}"#,
+    ] {
+        // Opening may refuse the file or take it; it must not panic.
+        let _ = splice_model::migrate::open_any(text);
+    }
+    let frames = splice_model::timecode::label_count(i64::MAX, FrameRate::from_fps(29.97).unwrap(), true);
+    assert!(frames >= i64::MAX - 1);
+}
+
+/// A clip too short for the frame grid keeps a length, and a clip as long as the day at a rate
+/// that rounds it past the day is cut to fit: the file opens, saves and reopens.
+#[test]
+fn tiny_and_day_long_clips_come_in_with_a_length_and_a_start() {
+    let one = |fps: f64, kind: &str, track: i32, start: f64, length: f64| {
+        json!({"name": "Z", "width": 1920, "height": 1080, "fps": fps,
+        "media": [{"id": "m", "name": "m", "src": "m.mp4", "type": "video", "duration": 90000, "audioChannels": 2}],
+        "clips": [{"id": "c", "mediaId": "m", "type": kind, "track": track, "start": start, "duration": length, "in": 0}]})
+    };
+    for (v, what) in [
+        (one(25.0, "video", 1, 0.0, 0.001), "a millisecond picture"),
+        (one(25.0, "audio", -1, 0.0, 1e-12), "a sound of a picosecond"),
+        (one(30000.0 / 1001.0, "video", 1, 0.0, 86_400.0), "a day at 29.97"),
+        (one(30000.0 / 1001.0, "video", 1, 86_399.9, 0.1), "the last tenth of the day at 29.97"),
+    ] {
+        let p = import_reference(&v, ImportOptions::default()).unwrap_or_else(|e| panic!("{what}: {e:?}")).project;
+        let c = p.clip("c").unwrap();
+        assert!(c.duration > Time::ZERO && c.start >= Time::ZERO, "{what}: {} + {}", c.start, c.duration);
+        assert!(c.end() <= Time::from_secs(86_400), "{what}");
+        open_native(&save_native(&p)).unwrap_or_else(|e| panic!("{what}: reopens: {e:?}"));
+    }
+}

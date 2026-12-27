@@ -679,6 +679,16 @@ fn a_drp_seed_needs_the_callers_converter_as_the_reference_does() {
     }
     let report = splice_nleprojects::cli::resolve_save(&request(Some(json!(true)))).unwrap();
     assert_eq!(report["written"], json!(true));
+    // A kept .drp that is not the version the project carries is refused before anything is made.
+    // (Another real .drp, so only its version is wrong.)
+    let other = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/sample.drp");
+    let mut wrong = request(Some(json!(true)));
+    wrong["originals"]["drp"] = json!(other.to_string_lossy());
+    wrong["payload"]["name"] = json!("Wrong version");
+    let before = fx.tree();
+    let e = splice_nleprojects::cli::resolve_save(&wrong).unwrap_err();
+    assert!(e.message.contains("damaged or is not the version"), "{}", e.message);
+    assert_eq!(fx.tree(), before);
 }
 
 #[test]
@@ -951,4 +961,527 @@ fn a_template_save_leaves_every_media_list_without_gaps() {
     }
     // The timeline itself and the new clip are all that is left in its bin.
     assert_eq!(after[&timeline_bin].len(), 2, "{after:?}");
+}
+
+// --------------------------------------------------------------------------- what Splice never showed
+
+impl Fx {
+    /// Change the seed project, then keep a copy of it as the version that is opened.
+    fn change_seed(&self, f: impl FnOnce(&Connection)) {
+        let conn = Connection::open(&self.db).unwrap();
+        f(&conn);
+        conn.close().unwrap();
+        std::fs::copy(&self.db, &self.kept).unwrap();
+    }
+}
+
+/// A copy of a row of one table under a new id (and the given column values).
+fn clone_row(conn: &Connection, table: &str, id_col: &str, id: &str, new: &str, set: &str) {
+    conn.execute_batch(&format!(
+        "CREATE TEMP TABLE one AS SELECT * FROM {table} WHERE {id_col} = '{id}';
+         UPDATE one SET {id_col} = '{new}'{set};
+         INSERT INTO {table} SELECT * FROM one; DROP TABLE one;"
+    ))
+    .unwrap();
+}
+
+fn new_id(n: u32) -> String {
+    format!("ff{n:06x}-5eed-4000-8000-{n:012x}")
+}
+
+fn item_ids(db: &Path) -> Vec<String> {
+    let conn = Connection::open(db).unwrap();
+    let mut st = conn.prepare("SELECT Sm2TiItem_id FROM Sm2TiItem ORDER BY Sm2TiItem_id").unwrap();
+    st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+}
+
+/// The seed with 65 picture tracks: the third picture, and a transition of its own, are on the last.
+fn with_a_65th_track(fx: &Fx) -> (String, String) {
+    let v2 = fx.ids["v2"].as_str().unwrap().to_string();
+    let container = "00000008-5eed-4000-8000-000000000008";
+    let (picture, transition) = (fx.pictures()[2].clone(), new_id(9000));
+    let mut last = String::new();
+    fx.change_seed(|c| {
+        for n in 3..=65u32 {
+            last = new_id(n);
+            clone_row(c, "Sm2TiTrack", "Sm2TiTrack_id", &v2, &last, "");
+            c.execute(
+                "INSERT INTO Sm2SequenceContainer_Sm2TiTrack VALUES (?, ?, 'VideoTrackVec', ?)",
+                rusqlite::params![container, last, n as i64 - 1],
+            )
+            .unwrap();
+        }
+        c.execute("UPDATE Sm2TiItem_Sm2TiTrack SET DbOwner = ? WHERE DbAssociate = ?", [&last, &picture]).unwrap();
+        c.execute("UPDATE Sm2TiItem SET Sm2TiTrack_id = ? WHERE Sm2TiItem_id = ?", [&last, &picture]).unwrap();
+        // A picture transition on that track too.
+        let seed = fx.ids["transition"].as_str().unwrap();
+        clone_row(
+            c,
+            "Sm2TiItem",
+            "Sm2TiItem_id",
+            seed,
+            &transition,
+            &format!(", Sm2TiTrack_id = '{last}', Start = '108018'"),
+        );
+        c.execute("INSERT INTO Sm2TiItem_Sm2TiTrack VALUES (?, ?, 'Items', 1)", [&last, &transition]).unwrap();
+    });
+    (picture, transition)
+}
+
+#[test]
+fn shots_and_transitions_on_tracks_splice_did_not_import_stay() {
+    let Some(fx) = fixture("past-the-limit", false) else { return };
+    let (picture, transition) = with_a_65th_track(&fx);
+    let project = fx.project();
+    assert!(project["clips"].as_array().unwrap().iter().all(|c| c["resolveItemId"] != json!(picture)));
+    let report = fx.save(&fx.payload(&project, "Untouched", true), Hooks::default()).unwrap();
+    assert!(line(&report, "Clips deleted").is_none(), "{report}");
+    let after = item_ids(&path_of(&report));
+    assert!(after.contains(&picture) && after.contains(&transition), "{after:?}");
+    assert_eq!(after, item_ids(&fx.db));
+}
+
+/// A transition on the first video track: `(start, duration)` in frames, listed first or last.
+fn put_a_picture_transition(fx: &Fx, start: i64, first: bool) -> String {
+    let id = new_id(9100);
+    let v1 = fx.ids["v1"].as_str().unwrap().to_string();
+    fx.change_seed(|c| {
+        let seed = fx.ids["transition"].as_str().unwrap();
+        clone_row(
+            c,
+            "Sm2TiItem",
+            "Sm2TiItem_id",
+            seed,
+            &id,
+            &format!(", Sm2TiTrack_id = '{v1}', Start = '{start}', Duration = '4', PrettyType = 'Cross Dissolve'"),
+        );
+        if first {
+            c.execute("UPDATE Sm2TiItem_Sm2TiTrack SET DbIndex = DbIndex + 1 WHERE DbOwner = ?", [&v1]).unwrap();
+        }
+        let at: i64 = if first { 0 } else { 3 };
+        c.execute("INSERT INTO Sm2TiItem_Sm2TiTrack VALUES (?, ?, 'Items', ?)", rusqlite::params![v1, id, at]).unwrap();
+    });
+    id
+}
+
+fn start_of(db: &Path, id: &str) -> Option<String> {
+    let conn = Connection::open(db).unwrap();
+    conn.query_row("SELECT Start FROM Sm2TiItem WHERE Sm2TiItem_id = ?", [id], |r| r.get(0)).ok()
+}
+
+/// A fade at the head of a clip, or at the foot of one, that nobody changed stays on a save, also
+/// when the whole timeline's start moved.
+#[test]
+fn an_unchanged_fade_at_the_edge_of_a_clip_stays() {
+    for (tag, start, first, moved) in [
+        ("fade-in", 108000, true, false),
+        ("fade-in-moved", 108000, true, true),
+        ("fade-out", 108020, false, false),
+        ("fade-out-moved", 108020, false, true),
+    ] {
+        let Some(fx) = fixture(tag, false) else { return };
+        let id = put_a_picture_transition(&fx, start, first);
+        let mut project = fx.project();
+        let shift = if moved { 108000 } else { 0 };
+        if moved {
+            project["startTimecode"] = json!(216000);
+        }
+        let report = fx.save(&fx.payload(&project, "Untouched", true), Hooks::default()).unwrap();
+        assert!(line(&report, "Transitions removed").is_none(), "{tag}: {report}");
+        assert_eq!(start_of(&path_of(&report), &id), Some((start + shift).to_string()), "{tag}");
+    }
+}
+
+fn links_in(db: &Path, id: &str) -> Vec<String> {
+    items::links_of(&row_of(&Connection::open(db).unwrap(), id)).unwrap()
+}
+
+/// A sound track other than the one `sound` is on.
+fn other_sound_track(c: &Connection, sound: &str) -> String {
+    c.query_row(
+        "SELECT t.Sm2TiTrack_id FROM Sm2TiTrack t, Sm2TiTrack o, Sm2TiItem i WHERE i.Sm2TiItem_id = ? AND \
+         o.Sm2TiTrack_id = i.Sm2TiTrack_id AND t.Type = o.Type AND t.Sm2TiTrack_id <> o.Sm2TiTrack_id LIMIT 1",
+        [sound],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+fn row_of(conn: &Connection, id: &str) -> Row {
+    let mut st = conn.prepare("SELECT * FROM Sm2TiItem WHERE Sm2TiItem_id = ?").unwrap();
+    let names: Vec<String> = st.column_names().map(str::to_string).collect();
+    st.query_row([id], |r| {
+        let mut row = Row::new();
+        for (i, n) in names.iter().enumerate() {
+            row.insert(n.clone(), r.get::<_, rusqlite::types::Value>(i)?);
+        }
+        Ok(row)
+    })
+    .unwrap()
+}
+
+/// Deleting one half of a link leaves no link to nothing, whichever half goes.
+#[test]
+fn deleting_one_half_of_a_link_unlinks_the_other() {
+    for (tag, delete_sound) in [("unlink-sound", true), ("unlink-picture", false)] {
+        let Some(fx) = fixture(tag, false) else { return };
+        let (picture, sound) = (fx.pictures()[2].clone(), fx.ids["sounds"][2].as_str().unwrap().to_string());
+        assert_eq!(links_in(&fx.db, &picture), std::slice::from_ref(&sound));
+        let mut project = fx.project();
+        let (gone, kept) = if delete_sound { (&sound, &picture) } else { (&picture, &sound) };
+        let all = project["clips"].as_array_mut().unwrap();
+        all.retain(|c| c["resolveItemId"] != json!(gone));
+        for c in all.iter_mut().filter(|c| c["resolveItemId"] == json!(kept)) {
+            c.as_object_mut().unwrap().remove("linkGroup");
+        }
+        let report = fx.save(&fx.payload(&project, "Half", true), Hooks::default()).unwrap();
+        let out = path_of(&report);
+        assert!(!item_ids(&out).contains(gone), "{tag}");
+        assert_eq!(links_in(&out, kept), Vec::<String>::new(), "{tag}: {report}");
+    }
+}
+
+/// The reference's retime map for a clip at `speed`, made by its own fixture module.
+fn retime_map(speed: f64) -> Vec<u8> {
+    let code = format!(
+        "import sys; sys.path.insert(0, sys.argv[1]); import resolve_fixtures as f; sys.stdout.buffer.write(f.retimed({speed}))"
+    );
+    let out = Command::new(if cfg!(windows) { "python" } else { "python3" })
+        .args(["-c", &code])
+        .arg(repo().join("tests"))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    out.stdout
+}
+
+fn in_of(db: &Path, id: &str) -> Option<String> {
+    let conn = Connection::open(db).unwrap();
+    conn.query_row("SELECT \"In\" FROM Sm2TiItem WHERE Sm2TiItem_id = ?", [id], |r| r.get(0)).unwrap()
+}
+
+/// A slip (the in point changed, the length kept) of a clip whose retime map is an identity map of
+/// any length is written; of a clip that is really retimed it is named, not dropped.
+#[test]
+fn a_slip_is_written_for_an_identity_map_and_named_for_a_retime() {
+    let long_identity: Vec<u8> = std::iter::once(2u8).chain([0u8; 16]).collect();
+    for (tag, map, written) in [("slip-identity", long_identity, true), ("slip-retimed", retime_map(2.0), false)] {
+        let Some(fx) = fixture(tag, false) else { return };
+        let item = fx.pictures()[0].clone();
+        let before = in_of(&fx.db, &item);
+        fx.change_seed(|c| {
+            c.execute("UPDATE Sm2TiItem SET MediaTimemapBA = ? WHERE Sm2TiItem_id = ?", rusqlite::params![map, item])
+                .unwrap();
+        });
+        let mut project = fx.project();
+        let fps = project["fps"].as_f64().unwrap();
+        let clip =
+            project["clips"].as_array_mut().unwrap().iter_mut().find(|c| c["resolveItemId"] == json!(item)).unwrap();
+        // Only the in point moves; a retimed clip is not asked for a speed change.
+        clip["in"] = json!(clip["in"].as_f64().unwrap() + 1.0 / fps);
+        let report = fx.save(&fx.payload(&project, "Slip", true), Hooks::default()).unwrap();
+        let now = in_of(&path_of(&report), &item);
+        if written {
+            assert_ne!(now, before, "{report}");
+            assert!(line(&report, "Changes to the in point").is_none(), "{report}");
+        } else {
+            assert_eq!(now, before);
+            assert!(line(&report, "Changes to the in point of retimed").is_some(), "{report}");
+        }
+    }
+}
+
+/// Replace Clip puts new media on a clip that keeps its Resolve item: the save writes the new
+/// media, not the old shot.
+#[test]
+fn a_clip_given_other_media_is_written_with_that_media() {
+    let Some(fx) = fixture("replaced", false) else { return };
+    let mut project = fx.project();
+    let sound = fx.ids["sounds"][0].as_str().unwrap().to_string();
+    let new = fx.dir.join("other.wav");
+    std::fs::copy(&fx.snd, &new).unwrap();
+    project["media"].as_array_mut().unwrap().push(json!({"id": "mnew", "name": "other.wav",
+        "src": format!("file:{}", new.display()), "type": "audio"}));
+    let clip =
+        project["clips"].as_array_mut().unwrap().iter_mut().find(|c| c["resolveItemId"] == json!(sound)).unwrap();
+    clip["mediaId"] = json!("mnew");
+    let mut payload = fx.payload(&project, "Replaced", true);
+    payload["allow"] = json!({"unverifiedMedia": true});
+    let report = fx.save(&payload, Hooks::default()).unwrap();
+    let conn = Connection::open(path_of(&report)).unwrap();
+    let paths: Vec<Option<String>> = conn
+        .prepare("SELECT MediaFilePath FROM Sm2TiItem WHERE DbType = 'Sm2TiAudioClip' ORDER BY Start")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(paths.iter().flatten().any(|p| p.ends_with("other.wav")), "{paths:?} {report}");
+}
+
+/// Two different local sounds with one name, mapped to one folder of Resolve, are two takes in one
+/// place: refused with both named, before anything is written.
+#[test]
+fn two_files_that_map_to_one_name_are_refused() {
+    let Some(fx) = fixture("same-name", false) else { return };
+    let mut project = fx.project();
+    let fps = project["fps"].as_f64().unwrap();
+    let (one, two) = (fx.dir.join("roll1"), fx.dir.join("roll2"));
+    std::fs::create_dir_all(&one).unwrap();
+    std::fs::create_dir_all(&two).unwrap();
+    std::fs::copy(&fx.snd, one.join("same.wav")).unwrap();
+    let mut other = std::fs::read(&fx.snd).unwrap();
+    *other.last_mut().unwrap() ^= 0x55;
+    std::fs::write(two.join("same.wav"), other).unwrap();
+    for (n, dir) in [&one, &two].into_iter().enumerate() {
+        project["media"].as_array_mut().unwrap().push(json!({"id": format!("take{n}"), "name": "same.wav",
+            "src": format!("file:{}", dir.join("same.wav").display()), "type": "audio"}));
+        project["clips"].as_array_mut().unwrap().push(json!({"id": format!("n{n}"), "type": "audio", "track": -2,
+            "start": n as f64, "duration": 15.0 / fps, "in": 0, "mediaId": format!("take{n}"), "speed": 1}));
+    }
+    let payload = |second: &str| {
+        let mut p = fx.payload(&project, "Takes", true);
+        p["allow"] = json!({"unverifiedMedia": true});
+        p["pathMap"] = json!([
+            {"from": one.to_string_lossy(), "to": "E:\\Sound"},
+            {"from": two.to_string_lossy(), "to": second},
+        ]);
+        p
+    };
+    let before = fx.tree();
+    let e = fx.save(&payload("E:\\SOUND\\"), Hooks::default()).unwrap_err();
+    assert!(
+        e.message.contains("Two different files") && e.message.contains("roll1") && e.message.contains("roll2"),
+        "{e:?}"
+    );
+    assert_eq!(fx.tree(), before);
+    // The control: another folder in Resolve is another place.
+    assert_eq!(fx.save(&payload("E:\\Sound2"), Hooks::default()).unwrap()["written"], json!(true));
+}
+
+/// A new file that would be saved at the path of a file the project already holds is refused too.
+#[test]
+fn a_new_file_that_maps_to_a_pool_path_is_refused() {
+    let Some(fx) = fixture("pool-path", false) else { return };
+    let mut project = fx.project();
+    let fps = project["fps"].as_f64().unwrap();
+    let other = fx.dir.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let mut bytes = std::fs::read(&fx.snd).unwrap();
+    *bytes.last_mut().unwrap() ^= 0x55;
+    std::fs::write(other.join("snd.wav"), bytes).unwrap();
+    project["media"].as_array_mut().unwrap().push(json!({"id": "take", "name": "snd.wav",
+        "src": format!("file:{}", other.join("snd.wav").display()), "type": "audio"}));
+    project["clips"].as_array_mut().unwrap().push(json!({"id": "n", "type": "audio", "track": -2, "start": 0.0,
+        "duration": 15.0 / fps, "in": 0, "mediaId": "take", "speed": 1}));
+    let mut payload = fx.payload(&project, "Pool path", true);
+    payload["allow"] = json!({"unverifiedMedia": true});
+    payload["pathMap"] = json!([{"from": other.to_string_lossy(), "to": "E:\\Show"}]);
+    let before = fx.tree();
+    let e = fx.save(&payload, Hooks::default()).unwrap_err();
+    assert!(e.message.contains("the path of the media"), "{e:?}");
+    assert_eq!(fx.tree(), before);
+}
+
+/// The very file a pool item plays, brought in once more, is no clash.
+#[test]
+fn a_file_the_project_already_holds_can_be_added_again() {
+    let Some(fx) = fixture("pool-again", false) else { return };
+    let mut project = fx.project();
+    let fps = project["fps"].as_f64().unwrap();
+    project["media"].as_array_mut().unwrap().push(json!({"id": "take", "name": "snd.wav",
+        "src": format!("file:{}", fx.snd.display()), "type": "audio"}));
+    project["clips"].as_array_mut().unwrap().push(json!({"id": "n", "type": "audio", "track": -2, "start": 0.0,
+        "duration": 15.0 / fps, "in": 0, "mediaId": "take", "speed": 1}));
+    let mut payload = fx.payload(&project, "Again", true);
+    payload["allow"] = json!({"unverifiedMedia": true});
+    payload["pathMap"] = json!([{"from": fx.snd.parent().unwrap().to_string_lossy(), "to": "E:\\Show"}]);
+    assert_eq!(fx.save(&payload, Hooks::default()).unwrap()["written"], json!(true));
+}
+
+/// The path of a pool item whose own file is not known here (it is offline, or only used in another
+/// timeline): what Resolve knows of it tells another take from the same file, and what is taken to be
+/// the same file is said.
+#[test]
+fn a_file_at_the_path_of_an_offline_pool_item_is_compared_with_what_resolve_knows() {
+    let Some(fx) = fixture("pool-offline", false) else { return };
+    let fps = fx.project()["fps"].as_f64().unwrap();
+    let other = fx.dir.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let save = |name: &str, kind: &str| {
+        let mut project = fx.project();
+        for m in project["media"].as_array_mut().unwrap() {
+            if m["path"] == "E:\\Show\\snd.wav" {
+                (m["src"], m["offline"]) = (json!(""), json!(true));
+            }
+        }
+        project["media"].as_array_mut().unwrap().push(json!({"id": "take", "name": "snd.wav",
+            "src": format!("file:{}", other.join("snd.wav").display()), "type": kind}));
+        let track = if kind == "audio" { -2 } else { 2 };
+        project["clips"].as_array_mut().unwrap().push(json!({"id": "n", "type": kind, "track": track, "start": 0.0,
+            "duration": 15.0 / fps, "in": 0, "mediaId": "take", "speed": 1}));
+        let mut payload = fx.payload(&project, name, true);
+        payload["allow"] = json!({"unverifiedMedia": true, "unprovenMedia": true});
+        payload["pathMap"] = json!([{"from": other.to_string_lossy(), "to": "E:\\Show"}]);
+        fx.save(&payload, Hooks::default())
+    };
+    let take = |seconds: f64| {
+        let bytes = std::fs::read(&fx.snd).unwrap();
+        let rate = u32::from_le_bytes(bytes[28..32].try_into().unwrap()) as f64;
+        let mut long = bytes.clone();
+        // (Longer by silence, with the lengths in the header to match.)
+        let more = ((seconds * rate) as usize) & !7;
+        long.extend(std::iter::repeat_n(0u8, more));
+        let data = long.windows(4).position(|w| w == b"data").unwrap();
+        let riff = (long.len() - 8) as u32;
+        let held = (long.len() - data - 8) as u32;
+        long[4..8].copy_from_slice(&riff.to_le_bytes());
+        long[data + 4..data + 8].copy_from_slice(&held.to_le_bytes());
+        std::fs::write(other.join("snd.wav"), long).unwrap();
+        save(&format!("Offline {seconds}"), "audio")
+    };
+    let report = take(0.0).expect("saves");
+    let l = line(&report, "New files at the path of media").unwrap_or_else(|| panic!("it is said: {report}"));
+    assert!(l["examples"][0].as_str().unwrap().contains("E:\\Show\\snd.wav"), "{l}");
+    let e = take(3.0).expect_err("another take");
+    assert!(e.message.contains("the path of the media"), "{e:?}");
+    // A picture is not the sound, whatever it is called.
+    std::fs::copy(&fx.pic, other.join("snd.wav")).unwrap();
+    let e = save("Picture", "video").expect_err("a picture");
+    assert!(e.message.contains("the path of the media"), "{e:?}");
+}
+
+/// A generator has no media: footage put in its place is a new shot, never the generator kept
+/// without a word. (Whether a file Resolve does not hold is written or refused hangs on what this
+/// FFmpeg says of it; the report names it either way.)
+#[test]
+fn footage_in_the_place_of_a_generator_is_not_the_generator() {
+    let Some(fx) = fixture("generator", false) else { return };
+    let id = fx.pictures()[0].clone();
+    fx.change_seed(|c| {
+        c.execute(
+            "UPDATE Sm2TiItem SET DbType = 'Sm2TiGenerator', PrettyType = 'Solid Color', MediaRef = NULL, \
+             MediaFilePath = NULL WHERE Sm2TiItem_id = ?",
+            [&id],
+        )
+        .unwrap();
+    });
+    let mut project = fx.project();
+    let new = fx.dir.join("new.mov");
+    std::fs::copy(&fx.pic, &new).unwrap();
+    let all = project["media"].as_array_mut().unwrap();
+    let pool = all.iter().find(|m| m["path"] == "E:\\Show\\pic.mov").unwrap()["id"].clone();
+    all.push(json!({"id": "mnew", "name": "new.mov", "src": format!("file:{}", new.display()), "type": "video"}));
+    for (name, media) in [("Pool", pool), ("New", json!("mnew"))] {
+        let mut p = project.clone();
+        let clip = p["clips"].as_array_mut().unwrap().iter_mut().find(|c| c["resolveItemId"] == json!(id)).unwrap();
+        assert!(clip["nativeUnsupported"].as_str().unwrap().contains("generator"), "{clip}");
+        clip["mediaId"] = media;
+        clip.as_object_mut().unwrap().remove("nativeUnsupported");
+        let mut payload = fx.payload(&p, name, true);
+        payload["allow"] = json!({"unverifiedMedia": true});
+        let report = fx.save(&payload, Hooks::default()).unwrap();
+        let conn = Connection::open(path_of(&report)).unwrap();
+        let of = |kind: &str| -> i64 {
+            conn.query_row("SELECT count(*) FROM Sm2TiItem WHERE DbType = ?", [kind], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(of("Sm2TiGenerator"), 0, "{name}: {report}");
+        assert!(name == "New" || of("Sm2TiVideoClip") == 3, "{name}: {report}");
+        assert_eq!(report.to_string().contains("new.mov"), name == "New", "{report}");
+    }
+}
+
+/// A picture with two sounds that loses one of them stays linked to the other, and to nothing that
+/// is gone.
+#[test]
+fn a_link_of_three_that_loses_one_keeps_the_other_two() {
+    let Some(fx) = fixture("three", false) else { return };
+    let picture = fx.pictures()[2].clone();
+    let sound = fx.ids["sounds"][2].as_str().unwrap().to_string();
+    let second = new_id(77);
+    fx.change_seed(|c| {
+        // A second sound under the same picture, on the other sound track, linked to it.
+        let track = other_sound_track(c, &sound);
+        clone_row(c, "Sm2TiItem", "Sm2TiItem_id", &sound, &second, &format!(", Sm2TiTrack_id = '{track}'"));
+        c.execute("INSERT INTO Sm2TiItem_Sm2TiTrack VALUES (?, ?, 'Items', 90)", [&track, &second]).unwrap();
+        for (item, partners) in [(&picture, vec![sound.clone(), second.clone()]), (&second, vec![picture.clone()])] {
+            let blob = items::relink(&row_of(c, item), &partners).unwrap();
+            c.execute("UPDATE Sm2TiItem SET FieldsBlob = ? WHERE Sm2TiItem_id = ?", rusqlite::params![blob, item])
+                .unwrap();
+        }
+    });
+    let mut project = fx.project();
+    let held = |p: &Json| p["clips"].as_array().unwrap().iter().filter(|c| !c["linkGroup"].is_null()).count();
+    let before = held(&project);
+    let all = project["clips"].as_array_mut().unwrap();
+    let count = all.len();
+    all.retain(|c| c["resolveItemId"] != json!(second));
+    assert_eq!(all.len(), count - 1);
+    assert_eq!(held(&project), before - 1, "the three were one group");
+    let report = fx.save(&fx.payload(&project, "Two of three", true), Hooks::default()).unwrap();
+    let out = path_of(&report);
+    assert!(!item_ids(&out).contains(&second));
+    assert_eq!(links_in(&out, &picture), std::slice::from_ref(&sound), "{report}");
+    assert_eq!(links_in(&out, &sound), std::slice::from_ref(&picture));
+}
+
+/// A dissolve between two shots goes with either of them: it does not become a fade of the other.
+#[test]
+fn a_dissolve_that_lost_a_shot_does_not_stay_as_a_fade() {
+    for (tag, gone) in [("lost-out", 0), ("lost-in", 1)] {
+        let Some(fx) = fixture(tag, false) else { return };
+        // Over the cut between the first two pictures, all of it on the side that stays.
+        let project = fx.project();
+        let fps = project["fps"].as_f64().unwrap();
+        let ids = [fx.pictures()[0].clone(), fx.pictures()[1].clone()];
+        let second = project["clips"].as_array().unwrap().iter().find(|c| c["resolveItemId"] == json!(ids[1])).unwrap();
+        let cut = 108000 + (second["start"].as_f64().unwrap() * fps).round() as i64;
+        let id = put_a_picture_transition(&fx, if gone == 0 { cut } else { cut - 4 }, true);
+        let mut project = fx.project();
+        project["clips"].as_array_mut().unwrap().retain(|c| c["resolveItemId"] != json!(ids[gone]));
+        let report = fx.save(&fx.payload(&project, "Lost", true), Hooks::default()).unwrap();
+        assert_eq!(start_of(&path_of(&report), &id), None, "{tag}: {report}");
+    }
+}
+
+/// A wipe (or any picture transition style that is not written) is named in the report.
+#[test]
+fn a_wipe_is_named_in_the_report() {
+    let Some(fx) = fixture("wipe", false) else { return };
+    let mut project = fx.project();
+    let fps = project["fps"].as_f64().unwrap();
+    let second = fx.pictures()[1].clone();
+    let clip =
+        project["clips"].as_array_mut().unwrap().iter_mut().find(|c| c["resolveItemId"] == json!(second)).unwrap();
+    clip["transition"] = json!("wipe");
+    clip["transitionDuration"] = json!(6.0 / fps);
+    clip["transitionBefore"] = json!(3.0 / fps);
+    let report = fx.save(&fx.payload(&project, "Wipe", true), Hooks::default()).unwrap();
+    let l = line(&report, "Picture transitions other than").expect("the wipe is named");
+    assert_eq!(l["status"], json!("not written"));
+    assert!(l["examples"][0].as_str().unwrap().contains("(wipe)"), "{l}");
+}
+
+/// A shot disabled in Resolve opens in the editor with its own opacity; saved back, that is not an
+/// opacity change (a save never writes Resolve's opacity, so it stays as it was).
+#[test]
+fn a_disabled_shot_with_its_own_opacity_saves_without_an_opacity_change() {
+    let Some(fx) = fixture("disabled-opacity", false) else { return };
+    let picture = fx.pictures()[0].clone();
+    fx.change_seed(|c| {
+        c.execute("UPDATE Sm2TiItem SET Flags = 2 WHERE Sm2TiItem_id = ?", [&picture]).unwrap();
+    });
+    let mut project = fx.project();
+    let clip =
+        project["clips"].as_array_mut().unwrap().iter_mut().find(|c| c["resolveItemId"] == json!(picture)).unwrap();
+    assert_eq!((clip["enabled"].clone(), clip["opacity"].clone()), (json!(false), json!(0)));
+    // As the editor opens it: disabled, at the opacity it had.
+    clip["opacity"] = json!(100);
+    let report = fx.save(&fx.payload(&project, "Disabled", true), Hooks::default()).unwrap();
+    assert!(line(&report, "Opacity changes").is_none(), "{report}");
+    // The reference's own opening (transparent) is no change either.
+    project["clips"].as_array_mut().unwrap().iter_mut().find(|c| c["resolveItemId"] == json!(picture)).unwrap()["opacity"] =
+        json!(0);
+    let report = fx.save(&fx.payload(&project, "Disabled again", true), Hooks::default()).unwrap();
+    assert!(line(&report, "Opacity changes").is_none(), "{report}");
 }

@@ -372,3 +372,114 @@ fn a_picture_whose_sound_is_always_late_is_seldom_held() {
     println!("held at {holds:.2?}");
     assert!((1..=4).contains(&holds.len()), "held at {holds:.2?}");
 }
+
+/// Sources whose next read or move takes this many milliseconds, once.
+#[derive(Clone)]
+struct SlowNext(std::sync::Arc<dyn splice_audio::source::SourceProvider>, std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+struct SlowNextReader(Box<dyn splice_audio::source::SourceReader>, std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl SlowNextReader {
+    fn wait(&self) {
+        std::thread::sleep(Duration::from_millis(self.1.swap(0, std::sync::atomic::Ordering::SeqCst)));
+    }
+}
+
+impl splice_audio::source::SourceReader for SlowNextReader {
+    fn channels(&self) -> usize {
+        self.0.channels()
+    }
+    fn seek(&mut self, sample: i64) -> Result<(), splice_audio::Error> {
+        self.wait();
+        self.0.seek(sample)
+    }
+    fn position(&self) -> i64 {
+        self.0.position()
+    }
+    fn read(&mut self, out: &mut [f32]) -> Result<(), splice_audio::Error> {
+        self.wait();
+        self.0.read(out)
+    }
+    fn layout(&self) -> splice_audio::layout::SourceLayout {
+        self.0.layout()
+    }
+}
+
+impl splice_audio::source::SourceProvider for SlowNext {
+    fn open(
+        &self,
+        media: &splice_model::schema::Media,
+        stream: Option<usize>,
+        rate: u32,
+    ) -> Result<Option<Box<dyn splice_audio::source::SourceReader>>, splice_audio::Error> {
+        let inner = self.0.open(media, stream, rate)?;
+        Ok(inner.map(|inner| Box::new(SlowNextReader(inner, self.1.clone())) as _))
+    }
+}
+
+/// Plays on for `long` from now and says when, since then, the picture had stood still for longer
+/// than 0.4 s once it had begun to move, and for how long.
+fn holds(app: &mut SpliceApp, long: Duration) -> Vec<(f64, f64)> {
+    let from = app.doc.editor.time.as_secs_f64();
+    let (started, mut last, mut held, mut holds) = (Instant::now(), from, Instant::now(), Vec::new());
+    while started.elapsed() < long {
+        app.tick_transport();
+        let shown = app.doc.editor.time.as_secs_f64();
+        if shown != last {
+            if (last - from).abs() > 0.1 && held.elapsed() > Duration::from_millis(400) {
+                holds.push((held.duration_since(started).as_secs_f64(), held.elapsed().as_secs_f64()));
+            }
+            (last, held) = (shown, Instant::now());
+        }
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    holds
+}
+
+/// Backwards, too, a picture whose sound comes late is not stopped for it over and over before it is
+/// there: where the sound was before says nothing about that.
+#[test]
+fn a_picture_going_backwards_is_not_held_for_sound_that_is_still_coming() {
+    let (mut app, _control) = tone_app("snd-late-backwards");
+    let base: splice_app::engine::SharedBase = Default::default();
+    let resolve = splice_app::engine::resolver(base.clone());
+    let media = std::sync::Arc::new(splice_audio::source::MediaProvider::new(move |m| resolve(m)));
+    let slow = std::sync::Arc::new(Slow { inner: media, delay: Duration::from_millis(6000), times: 1.into() });
+    app.program.audio = Box::new(MixAudio::with_provider(base, splice_app::sound::null_opener(48_000, 2), slow));
+    app.run(Command::Seek(Time::from_secs_f64(7.9).unwrap())).unwrap();
+    app.play_program(-1.0);
+    let held = holds(&mut app, Duration::from_millis(8000));
+    println!("held at {held:.2?}, now at {:.2}", app.doc.editor.time.as_secs_f64());
+    // (Only where it is joined by the sound, if at all.)
+    assert!(held.len() <= 1 && held.iter().all(|(at, _)| *at > 5.0), "held at {held:.2?}");
+    assert!(app.doc.editor.time.as_secs_f64() < 4.5, "it went on");
+}
+
+/// The same where the sound had been further on when playing began again.
+#[test]
+fn a_picture_begun_again_further_back_is_not_held_for_sound_that_is_still_coming() {
+    let (mut app, _control) = tone_app("snd-late-again");
+    let base: splice_app::engine::SharedBase = Default::default();
+    let resolve = splice_app::engine::resolver(base.clone());
+    let media = std::sync::Arc::new(splice_audio::source::MediaProvider::new(move |m| resolve(m)));
+    let wait = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let slow = std::sync::Arc::new(SlowNext(media, wait.clone()));
+    app.program.audio = Box::new(MixAudio::with_provider(base, splice_app::sound::null_opener(48_000, 2), slow));
+    app.run(Command::Seek(Time::from_secs_f64(5.0).unwrap())).unwrap();
+    app.play_program(1.0);
+    let begun = Instant::now();
+    while app.program.audio.position().is_none_or(|p| p < 5.3) {
+        assert!(begun.elapsed() < Duration::from_secs(20), "the sound does not begin");
+        app.tick_transport();
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    app.stop_program();
+    wait.store(6000, std::sync::atomic::Ordering::SeqCst);
+    app.run(Command::Seek(Time::ZERO)).unwrap();
+    app.play_program(1.0);
+    let held = holds(&mut app, Duration::from_millis(8000));
+    println!("held at {held:.2?}, now at {:.2}", app.doc.editor.time.as_secs_f64());
+    assert!(held.len() <= 1 && held.iter().all(|(at, _)| *at > 5.0), "held at {held:.2?}");
+    let (heard, shown) = (app.program.audio.position().unwrap(), app.doc.editor.time.as_secs_f64());
+    assert!(shown > 3.5 && (heard - shown).abs() < 0.15, "together: heard {heard}, shown {shown}");
+}

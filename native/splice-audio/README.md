@@ -53,7 +53,8 @@ export options: `codec` (`wav`, `stems`, `loudness`), `limiter`, `limiterCeiling
   fader; the static level is rounded to 6 decimals as the reference's `volume` filter is given it.
 - Pan is the Web Audio `StereoPannerNode` law: a mono signal at `(p + 1)·π/4` (−3 dB a side in
   the centre), a stereo signal balanced (unity in the centre). Clip pan plus track pan (or the
-  track's pan automation), clamped.
+  track's pan automation), clamped. Pan keyframes on a clip (a file can carry them) are not played, as
+  in the reference, and the plan's notes (the export report's warnings) say so.
 - Transitions: dissolve and wipe crossfade (the incoming clip pre-rolled by the part before the
   cut, the outgoing one playing on under it), a dip fades out before the cut and in after it;
   `audioTransition` overrides. Linear (constant gain) or `sin(π·x/2)` (constant power).
@@ -222,7 +223,8 @@ SPLICE_AUDIO_RENDERER=native/target/release/splice-audio python3 -m unittest tes
 - **Delivery reports**: a normalization that cannot converge under its ceiling keeps the last
   gain, envelope and measurement that were verified together (or fails the export if none held
   the ceiling); the report is then measured from the WAV as written, and a file over its
-  ceiling is removed with an error. Tested at reachable and unreachable targets, in both modes,
+  ceiling is refused with an error before it replaces any earlier file (the limiter aims a hair under
+  the ceiling for 16 and 24 bit, so rounding cannot tip a peak over). Tested at reachable and unreachable targets, in both modes,
   with ceilings from 0 to −24 dBTP (`loudness::tests::the_returned_gain_envelope_and_measurement_belong_together`,
   `export::the_report_describes_the_file_written_even_when_the_target_cannot_be_reached`).
 - **Loudness by speaker**: channels are weighted by their speakers (BS.1770: LFE not measured,
