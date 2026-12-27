@@ -474,6 +474,126 @@ fn dsp_check(section: Option<&Value>, bounds: &[(&str, f64, f64)], label: &str) 
 /// The most a clip or track is boosted, dB ([`crate::schema::AudioFx::boost`]).
 pub const MAX_BOOST_DB: f64 = 36.0;
 
+/// A setting of a native sound effect: its key in the project, what a person calls it, its unit,
+/// and its bounds. `needed`: the stage says how much it does, so it is refused without it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FxField {
+    /// Its key in the project.
+    pub key: &'static str,
+    /// What a person calls it.
+    pub name: &'static str,
+    /// Its unit.
+    pub unit: &'static str,
+    /// The least it can be.
+    pub min: f64,
+    /// The most it can be.
+    pub max: f64,
+    /// The stage is refused without it.
+    pub needed: bool,
+}
+
+const fn fx_field(
+    key: &'static str,
+    name: &'static str,
+    unit: &'static str,
+    range: (f64, f64),
+    needed: bool,
+) -> FxField {
+    FxField { key, name, unit, min: range.0, max: range.1, needed }
+}
+
+/// The sound effects only Splice has (the reference knows neither their keys nor their messages):
+/// key in `audioFx`, name, settings. The limiter is on the master bus too.
+pub const NATIVE_FX: [(&str, &str, &[FxField]); 6] = [
+    (
+        "hum",
+        "Hum removal",
+        &[
+            fx_field("frequency", "frequency", "Hz", (50.0, 60.0), false),
+            fx_field("strength", "strength", "dB", (0.0, 60.0), true),
+            fx_field("harmonics", "number of harmonics", "", (1.0, 20.0), false),
+        ],
+    ),
+    ("pitch", "Pitch", &[fx_field("semitones", "shift", "semitones", (-12.0, 12.0), true)]),
+    (
+        "deess",
+        "De-esser",
+        &[
+            fx_field("frequency", "frequency", "Hz", (2000.0, 12000.0), false),
+            fx_field("threshold", "threshold", "dBFS", (-60.0, 0.0), false),
+            fx_field("amount", "amount", "dB", (0.0, 24.0), true),
+        ],
+    ),
+    (
+        "echo",
+        "Echo",
+        &[
+            fx_field("time", "time", "ms", (20.0, 2000.0), false),
+            fx_field("feedback", "feedback", "%", (0.0, 90.0), false),
+            fx_field("amount", "amount", "%", (0.0, 100.0), true),
+        ],
+    ),
+    (
+        "reverb",
+        "Reverb",
+        &[
+            fx_field("amount", "amount", "%", (0.0, 100.0), true),
+            fx_field("size", "size", "%", (0.0, 100.0), false),
+            fx_field("damping", "damping", "%", (0.0, 100.0), false),
+            fx_field("predelay", "pre-delay", "ms", (0.0, 200.0), false),
+        ],
+    ),
+    (
+        "limiter",
+        "Limiter",
+        &[
+            fx_field("ceiling", "ceiling", "dBTP", (-24.0, 0.0), true),
+            fx_field("release", "release", "ms", (1.0, 2000.0), false),
+        ],
+    ),
+];
+
+/// Whether the native effect `kind` can sit on the master bus.
+pub fn native_on_master(kind: &str) -> bool {
+    kind == "limiter"
+}
+
+/// Checks one native effect's settings.
+fn native_fx(kind: &str, label: &str, fields: &[FxField], section: &Value) -> Msg {
+    let Some(object) = plain_object(Some(section)) else {
+        return fail(format!("{label} settings must be an object."));
+    };
+    if get(section, "enabled").is_some() && js::boolean(get(section, "enabled")).is_none() {
+        return fail(format!("{label}: enabled is true or false."));
+    }
+    if let Some(k) = object.keys().find(|k| *k != "enabled" && !fields.iter().any(|f| f.key == *k)) {
+        let known: Vec<&str> = fields.iter().map(|f| f.key).collect();
+        return fail(format!("{label} has no setting {k:?}: use {}.", known.join(", ")));
+    }
+    for f in fields {
+        let value = get(section, f.key);
+        let unit = if f.unit.is_empty() { String::new() } else { format!(" {}", f.unit) };
+        let range = match (kind, f.key) {
+            ("hum", "frequency") => "50 or 60 Hz".to_string(),
+            _ => format!("{} to {}{unit}", js::number_text(f.min), js::number_text(f.max)),
+        };
+        if value.is_none() && f.needed {
+            return fail(format!("{label} needs its {} ({:?}): {range}.", f.name, f.key));
+        }
+        let whole = value.and_then(Value::as_f64).is_none_or(|v| v.fract() == 0.0);
+        let bad = value.is_some() && !in_range(value, f.min, f.max)
+            || kind == "hum" && f.key == "harmonics" && !whole
+            || kind == "hum"
+                && f.key == "frequency"
+                && !value.and_then(Value::as_f64).is_none_or(|v| v == 50.0 || v == 60.0);
+        if bad {
+            let whole = if f.key == "harmonics" { ", a whole number" } else { "" };
+            return fail(format!("{label} {} is {range}{whole}.", f.name));
+        }
+    }
+    Ok(())
+}
+
 /// `validateFx(fx, kinds)`, and the native `boost` of clips and tracks (which the reference does
 /// not know: its message names its own kinds).
 pub fn validate_fx(fx: Option<&Value>, kinds: &[&str]) -> Msg {
@@ -481,8 +601,9 @@ pub fn validate_fx(fx: Option<&Value>, kinds: &[&str]) -> Msg {
         return Ok(());
     }
     let boosts = kinds.contains(&"gate");
-    let ok =
-        plain_object(fx).is_some_and(|o| o.keys().all(|k| kinds.contains(&k.as_str()) || (boosts && k == "boost")));
+    let native = |k: &str| NATIVE_FX.iter().any(|(kind, ..)| *kind == k) && (boosts || native_on_master(k));
+    let ok = plain_object(fx)
+        .is_some_and(|o| o.keys().all(|k| kinds.contains(&k.as_str()) || (boosts && k == "boost") || native(k)));
     if !ok {
         return fail(format!("Invalid audio effects: use {}", kinds.join(", ")));
     }
@@ -510,6 +631,11 @@ pub fn validate_fx(fx: Option<&Value>, kinds: &[&str]) -> Msg {
             dsp_check(Some(section), dsp_bounds(kind), label)?;
         }
     }
+    for (kind, label, fields) in NATIVE_FX {
+        if let Some(section) = get(fx, kind) {
+            native_fx(kind, label, fields, section)?;
+        }
+    }
     Ok(())
 }
 
@@ -532,6 +658,9 @@ pub fn validate_automation(points: Option<&Value>, low: f64, high: f64, limit: u
                 js::number_text(low),
                 js::number_text(high)
             ));
+        }
+        if get(point, "duck").is_some_and(|d| !d.is_boolean()) {
+            return fail(format!("In {label} keyframes, \"duck\" is true or false."));
         }
         times.push(time.expect("checked"));
     }
@@ -708,6 +837,44 @@ mod tests {
             );
         }
         assert_eq!(validate_fx(Some(&json!({"boost": 3})), &MASTER_FX), fail("Invalid audio effects: use eq, comp"));
+    }
+
+    #[test]
+    fn native_sound_effects_say_what_is_allowed() {
+        let ok = json!({
+            "hum": {"frequency": 60, "strength": 0, "harmonics": 20}, "pitch": {"semitones": -12},
+            "deess": {"amount": 24, "enabled": false}, "echo": {"amount": 0, "time": 20, "feedback": 90},
+            "reverb": {"amount": 100, "size": 0, "damping": 100, "predelay": 200}, "limiter": {"ceiling": -24, "release": 1}
+        });
+        assert_eq!(validate_fx(Some(&ok), &ALL_FX), Ok(()));
+        for (fx, message) in [
+            (json!({"reverb": {"amount": 101}}), "Reverb amount is 0 to 100 %."),
+            (json!({"reverb": {}}), "Reverb needs its amount (\"amount\"): 0 to 100 %."),
+            (json!({"reverb": 3}), "Reverb settings must be an object."),
+            (
+                json!({"reverb": {"amount": 1, "room": 2}}),
+                "Reverb has no setting \"room\": use amount, size, damping, predelay.",
+            ),
+            (json!({"pitch": {"semitones": 12.5}}), "Pitch shift is -12 to 12 semitones."),
+            (json!({"pitch": {"semitones": "2"}}), "Pitch shift is -12 to 12 semitones."),
+            (json!({"hum": {"strength": 9, "frequency": 55}}), "Hum removal frequency is 50 or 60 Hz."),
+            (
+                json!({"hum": {"strength": 9, "harmonics": 2.5}}),
+                "Hum removal number of harmonics is 1 to 20, a whole number.",
+            ),
+            (json!({"limiter": {"ceiling": 1}}), "Limiter ceiling is -24 to 0 dBTP."),
+            (json!({"limiter": {"ceiling": 0, "enabled": 1}}), "Limiter: enabled is true or false."),
+            (json!({"deess": {"amount": 3, "frequency": 100}}), "De-esser frequency is 2000 to 12000 Hz."),
+            (json!({"echo": {"amount": 3, "feedback": 91}}), "Echo feedback is 0 to 90 %."),
+        ] {
+            assert_eq!(validate_fx(Some(&fx), &ALL_FX), fail(message));
+        }
+        // The master bus takes the limiter, none of the others.
+        assert_eq!(validate_fx(Some(&json!({"limiter": {"ceiling": -1}})), &MASTER_FX), Ok(()));
+        for (kind, ..) in NATIVE_FX.iter().filter(|(k, ..)| *k != "limiter") {
+            let fx = json!({ *kind: {} });
+            assert_eq!(validate_fx(Some(&fx), &MASTER_FX), fail("Invalid audio effects: use eq, comp"));
+        }
         assert_eq!(validate_lut(&json!({"size": 2, "data": vec![0; 24]}), 100.0), Ok(()));
         assert_eq!(validate_lut(&json!({"size": 2, "data": vec![9; 24]}), 100.0), fail("Invalid 3D LUT sample."));
         assert_eq!(

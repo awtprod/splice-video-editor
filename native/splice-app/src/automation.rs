@@ -181,7 +181,7 @@ impl SpliceApp {
             let time = rate.snap(self.timeline.time_at(l.x));
             // On the curve, so that adding a point alone changes nothing that is heard.
             let value = value_at(points, curve, time, curve.fixed(project, track)).round();
-            AutomationPoint { time, value, ease: None, extra: Default::default() }
+            AutomationPoint { time, value, ease: None, duck: None, extra: Default::default() }
         });
         if near.is_none() && points.iter().any(|k| k.time == point.time) {
             return true;
@@ -218,6 +218,10 @@ impl SpliceApp {
             d.point.value = d.value;
         }
         d.moved |= was != (d.point.time, d.point.value);
+        if d.moved || d.from.is_none() {
+            let points = with_point(d.curve.points(project, d.track), d.from, &d.point);
+            self.hear(&Command::SetAutomation(d.track, d.curve, points));
+        }
         self.timeline.drag = Some(Drag::Automation(d));
     }
 
@@ -347,6 +351,11 @@ impl SpliceApp {
                 if curve.is_pan() { v.range(-100.0..=100.0).speed(0.5).max_decimals(0) } else { percent_db(v) }
             });
             f.response.labelled_by(l.id);
+            if let Some(value) = f.held {
+                let mut to = points.to_vec();
+                to[i].value = value;
+                self.hear(&Command::SetAutomation(track, curve, to));
+            }
             if let Some(value) = f.set {
                 changed = Some(AutomationPoint { value, ..point.clone() });
             }
