@@ -719,27 +719,16 @@ impl SpliceApp {
     /// Each frame: makes the multicam item a finished listening was for, and shows how far it is
     /// with a Cancel.
     pub(crate) fn multicam_frame(&mut self, ctx: &egui::Context) {
-        let answer = self.multicam_listening.as_ref().map(|l| l.found.try_recv());
-        match answer {
-            None => return,
-            Some(Err(TryRecvError::Empty)) => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
-            Some(answer) => {
-                let Some(job) = self.multicam_listening.take() else { return };
-                // (A project opened meanwhile has none of these sources.)
-                if job.generation != self.generation {
-                    return;
-                }
-                let made = match answer {
-                    Ok(Ok(offsets)) => self.finish_multicam(job, offsets),
-                    Ok(Err(e)) => Err(e),
-                    Err(_) => Err("it stopped without an answer".into()),
-                };
-                if let Err(e) = made {
-                    self.notify_failure(format!("No multicam clip was made: {e}"));
-                }
-                return;
-            }
+        // (What the assistant asked for, it takes: it is part of its undo step.)
+        if !self.agent.measuring(crate::agent::tools::Measure::Multicam)
+            && let Some(Err(why)) = self.take_multicam()
+        {
+            self.notify_failure(why);
         }
+        if self.multicam_listening.is_none() {
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
         let mut cancel = false;
         let progress = self.multicam_listening.as_ref().map_or(0.0, Listening::progress);
         egui::Window::new("Listening to the sound")
@@ -758,13 +747,32 @@ impl SpliceApp {
         }
     }
 
+    /// What listening came to, once it is done: the item made, or why there is none.
+    pub(crate) fn take_multicam(&mut self) -> Option<Result<MediaId, String>> {
+        let answer = match self.multicam_listening.as_ref()?.found.try_recv() {
+            Err(TryRecvError::Empty) => return None,
+            answer => answer,
+        };
+        let job = self.multicam_listening.take()?;
+        // (A project opened meanwhile has none of these sources.)
+        if job.generation != self.generation {
+            return None;
+        }
+        let made = match answer {
+            Ok(Ok(offsets)) => self.finish_multicam(job, offsets),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err("it stopped without an answer".into()),
+        };
+        Some(made.map_err(|e| format!("No multicam clip was made: {e}")))
+    }
+
     /// The item for a finished listening, when the sources are still the ones listened to.
-    fn finish_multicam(&mut self, job: Listening, offsets: Vec<f64>) -> Result<(), String> {
+    fn finish_multicam(&mut self, job: Listening, offsets: Vec<f64>) -> Result<MediaId, String> {
         let items = self.multicam_items(&job.media).map_err(|_| "a source was removed while it was listened to.")?;
         if self.sound_sources(&items).ok().as_ref() != Some(&job.paths) {
             return Err("a source was changed while it was listened to.".into());
         }
-        self.build_multicam(items, SyncBy::Sound, job.audio.clone(), job.name.clone(), Some(offsets)).map(|_| ())
+        self.build_multicam(items, SyncBy::Sound, job.audio.clone(), job.name.clone(), Some(offsets))
     }
 
     /// Switches the multicam clip at the playhead to `angle`: a cut there (`cut`), or the whole

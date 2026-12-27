@@ -75,6 +75,8 @@ pub enum Measure {
     Colour,
     /// Clips' loudness, or where there is speech ([`crate::sound_jobs`]).
     Sound,
+    /// Where cameras' sounds match ([`crate::multicam`]).
+    Multicam,
 }
 
 pub struct Tool {
@@ -496,7 +498,7 @@ pub fn offered(c: &Command) -> Offer {
         Command::BrowseLuts(_) => Tool("find_files"),
         Command::Raw(..) => No("camera RAW settings depend on the camera: the RAW panel lists them"),
         Command::SetInput(..) => No("what a camera recorded in is for the user to say"),
-        Command::CreateMulticam { .. } => Tool("create_multicam"),
+        Command::CreateMulticam { .. } | Command::ListenForMulticam { .. } => Tool("create_multicam"),
         Command::SwitchAngle { .. } => Tool("switch_angle"),
         Command::MulticamAudio { .. } => No("set_track and set_sound do it on the timeline"),
         Command::EditMarker(..) => Tool("change_marker"),

@@ -499,7 +499,7 @@ impl SpliceApp {
     }
 
     fn stop_because(&mut self, why: &str, note: &str) {
-        for what in [Measure::Colour, Measure::Sound] {
+        for what in [Measure::Colour, Measure::Sound, Measure::Multicam] {
             if self.agent.chat_measures(what) {
                 self.stop_measuring(what);
             }
@@ -857,6 +857,11 @@ impl SpliceApp {
                         Measure::Sound => {
                             (app.take_sound().map(|r| r.map(|(said, _)| said)), app.sound_jobs.progress().is_some())
                         }
+                        Measure::Multicam => {
+                            let made = app.take_multicam();
+                            let said = |id: MediaId| format!("The multicam item is {id}.");
+                            (made.map(|r| r.map(said)), app.multicam_listening.is_some())
+                        }
                     };
                     app.doc.editor.join(false);
                     got
@@ -906,6 +911,7 @@ impl SpliceApp {
         match what {
             Measure::Colour => self.colour.balance.stop(),
             Measure::Sound => self.sound_jobs.stop(),
+            Measure::Multicam => self.multicam_listening = None,
         }
     }
 
