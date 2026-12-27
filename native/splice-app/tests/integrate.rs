@@ -514,6 +514,14 @@ fn aaf_turnover_from_the_dialog_linked_and_consolidated() {
     let json = splice_aaf::inspect::to_json(&comp);
     let tracks = json["tracks"].as_array().map_or(0, Vec::len);
     assert!(tracks >= 2, "sound tracks in the AAF: {json}");
+    // A file that came to be there after the name was chosen is not replaced.
+    let late = dir.join("late.aaf");
+    std::fs::write(&late, b"somebody's").unwrap();
+    let project = h.state().doc.project().clone();
+    let settings = splice_app::interchange::AafSettings { path: late.clone(), ..s.clone() };
+    let e = splice_app::interchange::turnover(&project, None, &settings).unwrap_err();
+    assert!(e.contains("appeared"), "{e}");
+    assert_eq!(std::fs::read(&late).unwrap(), b"somebody's");
     // Consolidated with handles: mono WAVs beside it.
     h.state_mut().dialog = None;
     s.consolidate = true;

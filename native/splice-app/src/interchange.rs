@@ -21,6 +21,8 @@ use std::sync::mpsc::{Receiver, channel};
 use serde_json::Value as Json;
 use splice_model::{Time, ValidProject};
 
+use crate::guard::Dest;
+
 /// Which application a project came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -458,8 +460,14 @@ pub fn turnover(project: &ValidProject, base: Option<&Path>, s: &AafSettings) ->
         Ok(TurnoverReport { aaf: s.path.clone(), wavs, text: turnover::report_text(&plan, &files) })
     } else {
         let (data, plan) = turnover::linked(&json, &export).map_err(|e| e.0)?;
-        crate::writer::write_file(&s.path, &data, 0, None)
-            .map_err(|e| format!("Could not write {}: {e}", s.path.display()))?;
+        let failed = |e: &dyn std::fmt::Display| format!("Could not write the AAF: {e}");
+        if let Some(folder) = s.path.parent() {
+            std::fs::create_dir_all(folder).map_err(|e| failed(&e))?;
+        }
+        // A file that appeared since the user chose the name is never replaced unasked.
+        let agreed = s.replace.as_ref().is_some_and(|r| crate::guard::same_file(r, &s.path));
+        let dest = if agreed { Dest::Replaces(s.path.clone()) } else { Dest::New(s.path.clone()) };
+        crate::guard::publish(&dest, &data).map_err(|e| failed(&e))?;
         Ok(TurnoverReport { aaf: s.path.clone(), wavs: Vec::new(), text: turnover::report_text(&plan, &[name]) })
     }
 }

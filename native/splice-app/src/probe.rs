@@ -287,7 +287,7 @@ pub fn media_in_folder(dir: &Path) -> Vec<PathBuf> {
 fn length_of(a: &mut AudioDecoder) -> Time {
     let (rate, mut end) = (a.info().rate, 0i64);
     while let Ok(Some(b)) = a.next_block() {
-        end = end.max(b.first_sample + (b.samples.len() / b.channels.max(1) as usize) as i64);
+        end = end.max(b.first_sample.saturating_add(b.frames() as i64));
     }
     Time::from_ratio_round(i128::from(end), i128::from(rate.max(1))).unwrap_or(Time::ZERO)
 }
@@ -436,7 +436,7 @@ fn probe_until(path: &Path, cancel: &AtomicBool) -> Result<ProbeInfo, String> {
                                 peaks[slot] = v.min(1.0);
                             }
                         }
-                        end = end.max(b.first_sample + b.frames() as i64);
+                        end = end.max(b.first_sample.saturating_add(b.frames() as i64));
                     }
                     Ok(None) => break,
                     Err(e) if !e.is_fatal() && errors < 64 => errors += 1,

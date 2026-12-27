@@ -757,3 +757,9 @@ fn h264_through_the_users_ffmpeg_carries_picture_sound_and_timecode() {
     let o = splice(&["export", &s(&p), &s(&out), "--codec", "h264_ffmpeg", "--ffmpeg", "off"]);
     assert_eq!(o.status.code(), Some(1), "{}", String::from_utf8_lossy(&o.stderr));
 }
+
+#[test]
+fn a_raw_bench_of_no_frames_is_a_usage_error() {
+    let o = splice(&["raw", "bench", "none.dng", "--frames", "0"]);
+    assert_eq!(o.status.code(), Some(2), "{}", String::from_utf8_lossy(&o.stderr));
+}

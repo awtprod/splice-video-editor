@@ -409,6 +409,8 @@ fn a_cameras_own_proxy_is_offered_checked_attached_and_taken_away() {
     while !blue(&patches(&mut h, 0)) {
         assert!(Instant::now() < until, "the monitor shows it");
     }
+    // It is a file of the project now: nothing is written over it.
+    assert!(h.state().guard().check(&own, None).is_err());
     // Not for a clip with settings of its own, and not in an export.
     assert!(far(&patches(&mut h, 1), &whole[1]) == 0);
     select(&mut h, "c0");

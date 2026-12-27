@@ -217,7 +217,10 @@ impl crate::app::SpliceApp {
         let mut files: Vec<PathBuf> = self.prefs.recent.clone();
         let mut unlisted = None;
         match std::fs::read_dir(&self.doc.autosave_dir) {
-            Ok(rd) => files.extend(rd.flatten().map(|e| e.path()).filter(|p| p.is_file())),
+            // (Only the autosaves: the marks and locks beside them refer to nothing.)
+            Ok(rd) => files.extend(rd.flatten().map(|e| e.path()).filter(|p| {
+                p.extension().is_some_and(|e| e.eq_ignore_ascii_case(crate::document::EXTENSION)) && p.is_file()
+            })),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => unlisted = Some(self.doc.autosave_dir.clone()),
         }
