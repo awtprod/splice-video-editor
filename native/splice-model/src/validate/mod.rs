@@ -487,6 +487,9 @@ pub fn check_clip(clip: &Value, taken: bool, has_media: &dyn Fn(&str) -> bool, m
     if kind == Some("title") && !nullish(get(clip, "title")) && string(get(clip, "title")).is_none() {
         return fail(Code::InvalidTitle, "A title in this project has invalid text.");
     }
+    if let Some(style) = get(clip, "transitionStyle") {
+        crate::transition::validate(style).map_err(wrap(Code::InvalidEffects))?;
+    }
     let transition_clock = get(clip, "transitionClock");
     if truthy(transition_clock) && !finite(transition_clock.and_then(|c| get(c, "rate"))).is_some_and(|r| r == 1.0) {
         return fail(Code::InvalidClock, "This project file has an invalid transition clock.");

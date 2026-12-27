@@ -82,6 +82,8 @@ pub struct Canvas {
     /// Y'(A) and C'bC'r pipelines per (alpha, chroma subsampling) key.
     encode: std::collections::HashMap<(bool, u8, u8, bool), wgpu::RenderPipeline>,
     enc_pipeline_layout: wgpu::PipelineLayout,
+    /// A moving edge between two composites.
+    sweep: crate::sweep::Sweep,
     /// Composite → 16-bit R'G'B'A frame, [from linear light, from the signal].
     to_frame: [wgpu::RenderPipeline; 2],
     /// Textures of frames made by [`Canvas::to_frame`], reused once those frames drop.
@@ -257,6 +259,7 @@ impl Canvas {
             })
         };
         Canvas {
+            sweep: crate::sweep::Sweep::new(gpu),
             to_frame: [to_frame(true), to_frame(false)],
             frames: Default::default(),
             mix,
@@ -331,6 +334,19 @@ impl Canvas {
         let s = Self::pass(gpu, dst, &self.mix, &[&bind], Some(weight.clamp(0.0, 1.0)), true);
         scopes.pop()?;
         Ok(s)
+    }
+
+    /// Replaces `dst` by `src` where `edge` keeps it (behind a moving edge): a wipe, a push or a
+    /// slide between two composites. Where the edge does not reach, nothing changes, to the bit.
+    pub fn sweep(
+        &self,
+        gpu: &Gpu,
+        dst: &wgpu::Texture,
+        src: &wgpu::Texture,
+        edge: &crate::composite::EdgeMask,
+    ) -> Result<()> {
+        same_size(dst, src)?;
+        self.sweep.run(gpu, dst, src, edge)
     }
 
     /// Copies `src` into `dst` (same size and format).

@@ -293,6 +293,10 @@ pub struct LayerPlan {
     pub opacity: f64,
     /// Multiplies the picture's R'G'B' (dips to black); 1 leaves it.
     pub gain: f64,
+    /// A dip through another colour: its codes (0..1) and how much of it there is.
+    pub dip: Option<([f64; 3], f64)>,
+    /// How far a push or a slide has moved it, in frames.
+    pub shift: [f64; 2],
     pub crop: Option<CropValues>,
     pub wipe: Option<Wipe>,
     /// What the picture is recorded in, when its media item says so instead of the file
@@ -324,7 +328,13 @@ pub enum Op {
     Layer(LayerPlan),
     /// `A = below + outgoing`, `B = below + incoming`, result `A·(1 − p) + B·p`. Either side
     /// may be empty (a disabled clip): the other then dissolves against what is below.
-    Dissolve { outgoing: Option<LayerPlan>, incoming: Option<LayerPlan>, progress: f64 },
+    /// With a `sweep` it is not mixed: `B` is behind the moving edge, `A` ahead of it.
+    Dissolve {
+        outgoing: Option<LayerPlan>,
+        incoming: Option<LayerPlan>,
+        progress: f64,
+        sweep: Option<crate::sweep::Sweep>,
+    },
 }
 
 /// What a sequence shows at one frame.
@@ -743,6 +753,8 @@ struct Item<'a> {
     next: Option<usize>,
     /// The lead of a dip to black on the next clip: this clip fades to black over it.
     dip_out: Time,
+    /// The clip that dip belongs to.
+    dip_of: Option<&'a Clip>,
     /// Notices about this clip's transition, reported when the clip is drawn.
     notes: Vec<Notice>,
 }
@@ -841,6 +853,8 @@ pub fn plan_frame_in(
                 transform: title_transform(project, clip, local),
                 opacity: opacity_at(clip, local),
                 gain: 1.0,
+                dip: None,
+                shift: [0.0; 2],
                 crop,
                 wipe: None,
                 input: None,
@@ -849,7 +863,8 @@ pub fn plan_frame_in(
                 tracks: Vec::new(),
                 mode: crate::colour::blend_mode(clip),
                 fx: fx.map(Box::new),
-                finish: crate::finish::at(clip, &[], local, rate.frame_round(time - clip.start)),
+                finish: crate::finish::at(clip, &[], local, rate.frame_round(time - clip.start))
+                    .and_then(crate::finish::of_text),
                 denoise: None,
             }));
         }
@@ -886,6 +901,7 @@ fn plan_track(
                 prior: None,
                 next: None,
                 dip_out: Time::ZERO,
+                dip_of: None,
                 notes,
             }
         })
@@ -915,6 +931,7 @@ fn plan_track(
             }
             if t.kind == Kind::Dip {
                 items[i].dip_out = t.stored_before;
+                items[i].dip_of = Some(items[n].clip);
             }
         }
     }
@@ -968,7 +985,7 @@ fn plan_track(
                     } else if p >= 1.0 {
                         ops.extend(incoming.map(Op::Layer));
                     } else {
-                        ops.push(Op::Dissolve { outgoing, incoming, progress: p });
+                        ops.push(Op::Dissolve { outgoing, incoming, progress: p, sweep: None });
                     }
                 }
                 Kind::Dissolve => {
@@ -981,7 +998,16 @@ fn plan_track(
                 _ => {
                     // Wipe: a hard edge moving left to right.
                     let w = if clock >= duration - 1e-6 { 1.0 } else { (clock / duration).clamp(0.0, 1.0) };
+                    let sweep = crate::sweep::Sweep::of(it.clip.transition_style.as_ref());
                     match (outgoing, incoming) {
+                        (mut outgoing, mut incoming) if sweep.is_some() && w > 0.0 && w < 1.0 => {
+                            let shifts = sweep.expect("checked").shifts(w);
+                            for (l, shift) in [&mut outgoing, &mut incoming].into_iter().zip(shifts) {
+                                l.iter_mut().for_each(|l| l.shift = shift);
+                            }
+                            ops.push(Op::Dissolve { outgoing, incoming, progress: w, sweep });
+                        }
+                        (o, i) if sweep.is_some() => ops.extend(if w > 0.0 { i } else { o }.map(Op::Layer)),
                         (o, Some(mut l)) => {
                             ops.extend(o.map(Op::Layer));
                             if w < 1.0 {
@@ -1086,7 +1112,8 @@ fn layer(
     // Dips to black: a gain on this clip's own picture.
     // A retimed dip (`pictureDip`, kept by cuts, trims and multicam angle windows) applies with
     // or without a dip transition, as in the reference; otherwise a dip transition's head.
-    let mut gain = 1.0;
+    // (Through another colour, not a gain: `crate::sweep::dip`.)
+    let (mut gain, mut going) = (1.0, 1.0);
     let t = it.transition;
     let clock = (time - clip.start).as_secs_f64();
     match &clip.picture_dip {
@@ -1101,12 +1128,18 @@ fn layer(
     }
     // The clip before a dip fades out over the dip's lead.
     if it.dip_out > Time::ZERO {
-        gain *= ((clip.end() - time).as_secs_f64() / it.dip_out.as_secs_f64()).clamp(0.0, 1.0);
+        going = ((clip.end() - time).as_secs_f64() / it.dip_out.as_secs_f64()).clamp(0.0, 1.0);
     }
+    let (gain, dip) = crate::sweep::dip(clip, gain, it.dip_of, going);
     let opacity = opacity_at(clip, local);
     let tracks = match &content {
         Content::Video { time, pick, .. } => crate::track::plans(clip, *time, *pick),
         _ => Vec::new(),
+    };
+    let finish = crate::finish::at(clip, &chain, local, rate.frame_round(time - clip.start));
+    let finish = match content {
+        Content::Adjustment => finish.and_then(crate::finish::of_adjustment),
+        _ => finish,
     };
     Ok(Some(LayerPlan {
         clip: clip.id.clone(),
@@ -1115,6 +1148,8 @@ fn layer(
         transform: transform_at(clip, local),
         opacity,
         gain,
+        dip,
+        shift: [0.0; 2],
         crop: crop_at(clip, local),
         wipe: None,
         input: input_color(&chain),
@@ -1123,7 +1158,7 @@ fn layer(
         tracks,
         mode: crate::colour::blend_mode(clip),
         fx: crate::effects::effects_at(clip, local, rate.frame().as_secs_f64()).map(Box::new),
-        finish: crate::finish::at(clip, &chain, local, rate.frame_round(time - clip.start)),
+        finish,
         denoise: crate::denoise::at(clip),
     }))
 }

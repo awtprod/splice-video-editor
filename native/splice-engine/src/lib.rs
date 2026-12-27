@@ -32,6 +32,7 @@ mod render;
 pub mod roll;
 pub mod secondary;
 pub mod stabilize;
+pub mod sweep;
 mod text;
 pub mod title;
 pub mod track;

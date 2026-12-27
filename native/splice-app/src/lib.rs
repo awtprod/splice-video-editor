@@ -90,6 +90,7 @@ pub mod title_lines;
 pub mod title_looks;
 pub mod title_ui;
 pub mod tracking;
+mod transition_look;
 pub mod transitions;
 pub mod trim;
 pub mod typing;

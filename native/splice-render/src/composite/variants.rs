@@ -15,7 +15,7 @@ use splice_media::color::RawColor;
 use splice_media::{ColorInfo, Pixel, Plane, VideoFrame, frame::layout_of};
 
 use super::*;
-use crate::finish::{Blur, Grain, Pass, Take};
+use crate::finish::{Blur, Grain};
 use crate::fx::{LayerFx, Mask, MaskShape};
 use crate::secondary::{Correction, Secondaries, Secondary};
 use crate::{ToneMap, Uploader};
@@ -139,7 +139,7 @@ fn variants(gpu: &Gpu) -> Vec<(String, Variant)> {
     for s in settings() {
         let code = Code::of(&s);
         let of = format!("{:?} {:?} {:?} {:?}", s.signal, s.blend_space, s.linearize, s.target_primaries);
-        for take in [Take::Plain, Take::Light, Take::Luma] {
+        for take in [Take::Plain, Take::Light, Take::Luma, Take::Bright] {
             all.push((format!("sum {take:?}, {of}"), Variant::Pass(Pass::Sum(take), code)));
         }
         for take in [Take::Plain, Take::Light] {
@@ -148,7 +148,9 @@ fn variants(gpu: &Gpu) -> Vec<(String, Variant)> {
         for (cells, matte) in [(false, false), (false, true), (true, false), (true, true)] {
             all.push((format!("mix {cells} {matte}, {of}"), Variant::Pass(Pass::Mix { cells, matte }, code)));
         }
-        all.push((format!("sharpen, {of}"), Variant::Pass(Pass::Sharpen, code)));
+        for pass in [Pass::Sharpen, Pass::Glow, Pass::Shade { own: false }, Pass::Shade { own: true }] {
+            all.push((format!("{pass:?}, {of}"), Variant::Pass(pass, code)));
+        }
         all.push((format!("adjust finished, {of}"), Variant::AdjustFinished(code)));
 
         // What is drawn from the passes.
@@ -169,6 +171,15 @@ fn variants(gpu: &Gpu) -> Vec<(String, Variant)> {
                 l.fx = Some(LayerFx { masks: vec![window(); masks], matte_view, ..Default::default() });
                 let key = ShaderKey::of(&l, Stage::Finished(&finished), &s).unwrap();
                 all.push((format!("finished {what} {exact} {grained}, {of}"), Variant::Layer(Box::new(key))));
+                // Its masks through a lens correction, a vignette, a dip to a colour.
+                if let Some(fx) = &mut l.fx {
+                    fx.lens = Some(crate::looks::Lens { amount: 0.5 });
+                }
+                l.dip = Some(([0.2, 0.4, 0.6], 0.5));
+                let vignette = crate::looks::Vignette { amount: -0.5, size: 0.7, softness: 0.4, roundness: 0.2 };
+                l.finish = l.finish.take().map(|f| Finish { vignette: Some(vignette), ..f });
+                let key = ShaderKey::of(&l, Stage::Finished(&finished), &s).unwrap();
+                all.push((format!("shaped {what} {exact} {grained}, {of}"), Variant::Layer(Box::new(key))));
             }
         }
 
@@ -217,6 +228,16 @@ fn variants(gpu: &Gpu) -> Vec<(String, Variant)> {
                         all.push((name, Variant::Layer(Box::new(key))));
                     }
                 }
+                // Read through a lens correction and keyed on its brightness, dipping to a colour.
+                l.finish = None;
+                l.dip = Some(([0.2, 0.4, 0.6], 0.5));
+                let (lens, luma) = (
+                    Some(crate::looks::Lens { amount: 0.5 }),
+                    Some(crate::looks::LumaKey { low: 0.1, high: 0.9, softness: 0.1, invert: false }),
+                );
+                l.fx = Some(LayerFx { masks: vec![window()], lens, luma, ..Default::default() });
+                let key = ShaderKey::of(&l, Stage::Layer, &s).unwrap();
+                all.push((format!("shaped layer {what} {transfer:?}, {of}"), Variant::Layer(Box::new(key))));
             }
         }
         for n in 0..24 {

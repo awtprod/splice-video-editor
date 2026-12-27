@@ -141,6 +141,8 @@ impl Engine {
                         transform: TransformValues::IDENTITY,
                         opacity: 1.0,
                         gain: 1.0,
+                        dip: None,
+                        shift: [0.0; 2],
                         crop: None,
                         wipe: None,
                         // The viewer shows each angle's source, read as the program reads it

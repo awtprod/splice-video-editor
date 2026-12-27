@@ -144,6 +144,7 @@ fn every_field() -> Clip {
             extra: object(json!({"anchor": 3})),
         }),
         transition: Some(Transition::Dissolve),
+        transition_style: serde_json::from_value(json!({"direction": "up", "softness": 20})).unwrap(),
         transition_duration: Some(t(0.2)),
         transition_before: Some(t(0.1)),
         transition_match_name: Some("Constant Power".into()),
@@ -538,7 +539,10 @@ fn a_new_premiere_project_refuses_what_it_would_drop_too() {
     let secondary = json!([{"id": 1, "name": "Skin", "correction": {"exposure": 1}}]);
     refused(&new(json!({"color": {"secondaries": secondary}})), "Secondary corrections");
     refused(&new(json!({"color": {"vibrance": 20}})), ": Vibrance cannot");
-    refused(&new(json!({"finish": {"blur": {"amount": 2}}})), ": Its blur, sharpening and grain cannot");
+    refused(
+        &new(json!({"finish": {"blur": {"amount": 2}}})),
+        ": Its flip, lens correction, luma key, blur, sharpening, mosaic, glow, vignette, grain or shadow cannot",
+    );
     refused(&new(json!({"denoise": {"luma": 80}})), ": Its noise reduction cannot");
     // A look Premiere's title has no place for here is named; what is off or as it always is, is
     // nothing to lose.

@@ -787,6 +787,8 @@ pub struct Clip {
     pub transition_before: Option<Time>,
     /// Premiere's transition identifier.
     pub transition_match_name: Option<String>,
+    /// Which way it goes, how soft and in what colour ([`crate::transition`]).
+    pub transition_style: Option<crate::transition::TransitionStyle>,
     /// A retimed transition's clock.
     pub transition_clock: Option<Clock>,
     /// A picture dip's clock.

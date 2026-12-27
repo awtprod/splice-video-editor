@@ -762,7 +762,7 @@ fn tone_is_named_as_not_written() {
     assert!(["highlights", "keyframes of the tone", "grade"].iter().all(|w| said.to_string().contains(w)), "{some}");
 }
 
-/// Blur, sharpening and grain are named; a part Splice hides lies open in Resolve, which is a
+/// Blur, glow and so on are named; a part Splice hides lies open in Resolve, which is a
 /// warning of its own.
 #[test]
 fn a_hidden_part_that_resolve_shows_is_a_warning() {
@@ -773,7 +773,7 @@ fn a_hidden_part_that_resolve_shows_is_a_warning() {
         clip.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         fx.save(&fx.payload(&project, name, false), Hooks::default()).unwrap()
     };
-    let start = "Blur, sharpening and grain";
+    let start = "Blur, glow, flip and the like";
     let blurred = save("Blurred", json!({"finish": {"blur": {"amount": 2}}}));
     assert!(line(&blurred, start).is_some() && blurred.get("warning").is_none(), "{blurred}");
     let less = save("Less noise", json!({"denoise": {"luma": 80}}));
@@ -787,6 +787,9 @@ fn a_hidden_part_that_resolve_shows_is_a_warning() {
         "{warning}"
     );
     assert!(line(&hidden, start).is_none());
+    let squares = save("Squares", json!({"finish": {"mosaic": {"amount": 8}}}));
+    assert_eq!(squares["warning"].as_str().map(|w| w.starts_with("WARNING: hidden parts")), Some(true), "{squares}");
+    assert!(line(&squares, start).is_some());
     let off = save("Off", json!({"color": {"secondaries": face}, "enabled": false}));
     assert!(off.get("warning").is_none(), "{off}");
 }
