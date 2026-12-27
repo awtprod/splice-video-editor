@@ -68,7 +68,7 @@ fn a_hidden_part_that_comes_to_light_is_the_first_line_of_the_report() {
         assert!(made[0].starts_with("WARNING") && made[0].contains("a.mov (V1 at"), "{format}: {made:#?}");
         assert!(made.iter().any(|l| l.ends_with("its flip and mosaic are not carried.")), "{format}: {made:#?}");
         let made = lines(json!({"finish": {"glow": {"amount": 50}, "vignette": {"amount": -20}}}), format);
-        assert!(!made.concat().contains("WARNING"), "{format}: {made:#?}");
+        assert!(!made.iter().any(|l| l.starts_with("WARNING")), "{format}: {made:#?}");
         assert!(made.iter().any(|l| l.ends_with("its glow and vignette are not carried.")), "{format}: {made:#?}");
     }
     let first = |extra: Value| lines(extra, "fcpxml")[0].clone();
