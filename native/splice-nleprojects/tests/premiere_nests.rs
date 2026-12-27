@@ -117,6 +117,31 @@ fn only_the_nests_name_markers_or_track_states_changed_is_refused() {
     refused_naming(&locked, "Seq A");
 }
 
+/// What Splice finds out about a file of the nest while it plays (its colour, its length, a proxy)
+/// is written into the nest's media by Splice itself: no edit, so nothing to refuse.
+#[test]
+fn what_splice_learns_of_a_nests_media_is_no_edit() {
+    let mut p = opened("13_track_mute.prproj", 1);
+    for n in nests(&mut p) {
+        n["duration"] = json!(99.0);
+        let media = n["media"].as_array_mut().unwrap();
+        assert!(!media.is_empty());
+        for m in media.iter_mut() {
+            m["duration"] = json!(98.0);
+            m["inputColor"] = json!({"space": "slog3"});
+            m["offline"] = json!(true);
+            m["audioChannels"] = json!(4);
+        }
+        // Imported into the bin, on no track.
+        media.push(json!({"id": "extra", "name": "B-roll", "src": "/x/b.mov", "type": "video", "duration": 3}));
+    }
+    save(&p).expect("saves");
+    // Another file for the same item is an edit, as in the open sequence.
+    let mut swapped = opened("13_track_mute.prproj", 1);
+    nests(&mut swapped)[0]["media"][0]["path"] = json!("/x/other.mov");
+    refused_naming(&swapped, "Seq A");
+}
+
 #[test]
 fn a_change_in_the_open_sequence_alone_still_saves() {
     let mut p = opened("13_track_mute.prproj", 1);
@@ -131,7 +156,9 @@ fn a_change_one_level_deeper_names_the_deeper_nest() {
     let inner = json!({"name": "Inner", "width": 1920, "height": 1080, "fps": 25, "media": [],
         "clips": [{"id": "i1", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 0, "title": "",
             "color": {}, "volume": 100, "transition": "none"}]});
-    let middle = json!({"name": "Middle", "width": 1920, "height": 1080, "fps": 25, "clips": [],
+    let middle = json!({"name": "Middle", "width": 1920, "height": 1080, "fps": 25,
+        "clips": [{"id": "m1", "type": "video", "mediaId": "n2", "track": 1, "start": 0, "duration": 2, "in": 0,
+            "title": "", "color": {}, "volume": 100, "transition": "none"}],
         "media": [{"id": "n2", "name": "Inner", "src": "", "type": "video", "duration": 2,
             "nestedSequence": 2, "nestedProject": inner}]});
     let project = |middle: &Value| {

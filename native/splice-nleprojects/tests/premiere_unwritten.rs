@@ -613,6 +613,12 @@ fn a_title_given_a_transition_of_its_own_has_that_one_and_a_moved_one_is_refused
         "{e}"
     );
     assert!(!e.contains('`'), "{e}");
+    // Put on the nearest frame by the opening, not by the user: saves, and keeps its transition.
+    let mut snapped = open(&bytes);
+    snapped["clips"][0]["start"] = json!(0.52 + 0.018);
+    let saved = save_project(&snapped, &Roots::default()).expect("saves");
+    assert_eq!(transitions_in(&saved), 1);
+    assert_eq!(open(&saved)["clips"][0]["start"], open(&bytes)["clips"][0]["start"]);
     let mut other_track = open(&bytes);
     other_track["clips"][0]["track"] = json!(3);
     assert!(save_project(&other_track, &Roots::default()).is_err());

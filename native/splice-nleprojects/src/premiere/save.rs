@@ -1757,10 +1757,14 @@ fn write_clips(
             let unseen = is_title
                 && s(&item, "transition") == Some("none")
                 && !ed.transitions_near((audio, cur_track), secs(ed.view().start(&clip)?), 0.05)?.is_empty();
-            if unseen
-                && (index as usize != cur_track
-                    || (num(item.get("start"), 0.0)? - secs(ed.view().start(&clip)?)).abs() > 0.001)
-            {
+            let was_at = secs(ed.view().start(&clip)?);
+            let shift = (num(item.get("start"), 0.0)? - was_at).abs();
+            // (Splice puts a title that lies between two frames on one of them when it opens the
+            // project: nobody moved it, and it stays where it is.)
+            if unseen && shift < 0.5001 / fps {
+                item.insert("start".into(), Json::from(was_at));
+            }
+            if unseen && (index as usize != cur_track || shift >= 0.5001 / fps) {
                 return Err(super::not_saved(&format!(
                     "Moving the title \"{}\", which has a transition in Premiere that Splice does not show,",
                     s(&item, "title").unwrap_or("")

@@ -100,6 +100,11 @@ pub fn open_project(data: &[u8], index: i64, options: &OpenOptions) -> Result<Js
 /// Splice does not show (a title's transition is not read, as the reference does not read it),
 /// each as a line for the reader of the project. They stay as they are on a save back.
 pub fn titles_with_unseen_transitions(project: &Json) -> Vec<String> {
+    // (The project is read a second time for it: not one without titles.)
+    let mut clips = project.get("clips").and_then(Json::as_array).into_iter().flatten();
+    if !clips.any(|c| c.get("type").and_then(Json::as_str) == Some("title")) {
+        return vec![];
+    }
     let Some(raw) = project
         .get("premiereOriginal")
         .and_then(Json::as_str)

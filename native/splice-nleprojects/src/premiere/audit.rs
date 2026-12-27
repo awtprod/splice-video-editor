@@ -383,9 +383,34 @@ fn settled(child: &Json, cuts: bool) -> Json {
         o.remove("premiereOriginal");
         o.remove("premiereManaged");
     }
-    match splice_model::migrate::import_reference(&v, Default::default()) {
+    let mut v = match splice_model::migrate::import_reference(&v, Default::default()) {
         Ok(i) => splice_model::migrate::export_reference(&i.project),
         Err(_) => v,
+    };
+    only_what_is_edited(&mut v);
+    v
+}
+
+/// Leaves of a nest (and the nests in it) what is an edit of its sequence. Its length follows from
+/// its clips, and of a media item only which one it is counts, as for the open sequence: Splice
+/// itself writes there what it finds out about a file (its colour, its length, a proxy).
+fn only_what_is_edited(nest: &mut Json) {
+    let Some(o) = nest.as_object_mut() else { return };
+    o.remove("duration");
+    let used: std::collections::HashSet<String> = (o.get("clips").and_then(Json::as_array).into_iter().flatten())
+        .filter_map(|c| c.get("mediaId").and_then(Json::as_str).map(str::to_owned))
+        .collect();
+    let Some(media) = o.get_mut("media").and_then(Json::as_array_mut) else { return };
+    media.retain(|m| m.get("id").and_then(Json::as_str).is_some_and(|id| used.contains(id)));
+    for m in media.iter_mut() {
+        if let Some(m) = m.as_object_mut() {
+            m.retain(|k, _| {
+                ["id", "name", "premiereItemUID", "path", "nestedSequence", "nestedProject"].contains(&k.as_str())
+            });
+        }
+        if let Some(inner) = m.get_mut("nestedProject") {
+            only_what_is_edited(inner);
+        }
     }
 }
 
@@ -437,26 +462,18 @@ fn changed_nest(now: &Json, was: &Json) -> Option<String> {
 /// every depth, with the same sequence of the `original` as opened (a project saved as
 /// `.splice` and opened again holds it the same way).
 pub fn check_nests(p: &Map<String, Json>, original: &Json) -> Result<()> {
-    let mut now = Json::Object(p.clone());
-    let mut was = original.clone();
-    for v in [&mut now, &mut was] {
-        // Only the nests are compared here: the rest is checked by the other rules.
-        if let Some(o) = v.as_object_mut() {
-            o.retain(|k, _| k == "media");
-        }
-    }
-    // The nests of both, settled one by one (a nest that is not a project is left as it is).
-    let settle = |v: &Json, cuts: bool| -> Json {
-        let mut v = v.clone();
-        for m in v.get_mut("media").and_then(Json::as_array_mut).into_iter().flatten() {
-            if let Some(c) = m.get_mut("nestedProject").filter(|c| c.is_object()) {
-                *c = settled(c, cuts);
-            }
-        }
-        v
+    // The nests of a project, settled one by one: the rest is checked by the other rules.
+    let settle = |media: Option<&Json>, cuts: bool| -> Json {
+        let nests = media.and_then(Json::as_array).into_iter().flatten();
+        let nests = nests.filter(|m| m.get("nestedProject").is_some_and(Json::is_object)).map(|m| {
+            let mut m = m.clone();
+            m["nestedProject"] = settled(&m["nestedProject"], cuts);
+            m
+        });
+        serde_json::json!({ "media": nests.collect::<Vec<_>>() })
     };
-    let now = settle(&now, false);
-    let [plain, cut] = [false, true].map(|cuts| settle(&was, cuts));
+    let now = settle(p.get("media"), false);
+    let [plain, cut] = [false, true].map(|cuts| settle(original.get("media"), cuts));
     // Opened by the app, a sound that follows its picture's transition is marked "cut".
     let a = changed_nest(&now, &plain);
     match (a, changed_nest(&now, &cut)) {
