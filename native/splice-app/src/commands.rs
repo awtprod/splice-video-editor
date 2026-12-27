@@ -843,7 +843,7 @@ impl SpliceApp {
             Command::Paste(a, others) => self.paste(a, others)?,
             Command::PasteGrade(ids) => {
                 let (g, footage) = self.colour.clipboard.clone().ok_or("Copy a grade first.")?;
-                self.put_grade(ids, &g, footage)?;
+                let _ = self.put_grade(ids, &g, footage)?;
             }
             Command::LoadLut(id, path) => {
                 let lut = crate::grade::shared(crate::grade::read_cube(&path)?);

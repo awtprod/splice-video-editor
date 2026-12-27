@@ -129,7 +129,12 @@ impl Prefs {
 
     /// Reads the preferences (defaults when missing or unreadable).
     pub fn load(dir: &Path) -> Prefs {
-        std::fs::read_to_string(Self::path(dir)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+        Self::kept(dir).unwrap_or_default()
+    }
+
+    /// The preferences on the disk, when there are any that can be read.
+    pub(crate) fn kept(dir: &Path) -> Option<Prefs> {
+        std::fs::read_to_string(Self::path(dir)).ok().and_then(|t| serde_json::from_str(&t).ok())
     }
 
     /// Writes the preferences (atomically).

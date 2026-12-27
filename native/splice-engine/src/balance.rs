@@ -47,16 +47,18 @@ const fn knob(name: &'static str, neutral: f64, unit: f64, most: f64, step: f64)
 
 const CONTROLS: [Knob; 8] = [
     knob("exposure", 0.0, 1.0, 2.0, 0.01),
-    knob("temperature", 0.0, 100.0, 1.0, 0.5),
-    knob("tint", 0.0, 100.0, 1.0, 0.5),
     knob("whites", 0.0, 100.0, 1.0, 0.5),
     knob("blacks", 0.0, 100.0, 1.0, 0.5),
     knob("contrast", 100.0, 100.0, 0.6, 0.5),
+    knob("temperature", 0.0, 100.0, 1.0, 0.5),
+    knob("tint", 0.0, 100.0, 1.0, 0.5),
     knob("highlights", 0.0, 100.0, 1.0, 0.5),
     knob("shadows", 0.0, 100.0, 1.0, 0.5),
 ];
 /// How many of them [`auto`] sets (the first ones).
 const AUTO: usize = 6;
+/// And how many when nothing is grey: not the white balance.
+const BRIGHTNESS: usize = 4;
 /// The width the pictures are measured at.
 const WIDTH: u32 = 128;
 /// How many pictures, at most.
@@ -86,7 +88,8 @@ const LUMA: [f64; 3] = [0.2126, 0.7152, 0.0722];
 /// What was found.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Found {
-    /// The controls' values by name. Every other setting of the clip is to stay.
+    /// The controls' values by name. Every other setting of the clip is to stay (its white balance
+    /// too, when [`Found::no_grey`]).
     pub values: Vec<(&'static str, f64)>,
     /// The cast could not be judged: nothing in the picture is nearly grey ([`auto`]).
     pub no_grey: bool,
@@ -196,9 +199,16 @@ pub fn auto(engine: &mut Engine, gpu: &Gpu, p: &Project, id: &str, control: &Con
             color.secondaries = None;
         }
     })?;
-    let start = shot.pictures(engine, gpu, control, &[0.0; AUTO])?;
-    let looked = Looked::new(&start, shot.size)?;
+    let mut start = shot.pictures(engine, gpu, control, &[0.0; AUTO])?;
+    let mut looked = Looked::new(&start, shot.size)?;
     let grey = looked.grey(&start);
+    if grey.is_none() {
+        // Its colours stay as they are, white balance and all, and it is balanced as it looks with them.
+        let own = p.clip(id).and_then(|c| c.color.as_ref()).map(|c| (c.temperature, c.tint));
+        shot.edit(|c| (c.color.iter_mut()).for_each(|c| (c.temperature, c.tint) = own.unwrap_or_default()));
+        start = shot.pictures(engine, gpu, control, &[0.0; BRIGHTNESS])?;
+        looked = Looked::new(&start, shot.size)?;
+    }
     let mut halves = [Vec::new(), Vec::new()];
     if let Some(g) = &grey {
         halves[0] = g.pixels.clone();
@@ -224,14 +234,10 @@ pub fn auto(engine: &mut Engine, gpu: &Gpu, p: &Project, id: &str, control: &Con
         }
         r
     };
-    let hold = [0.04, 0.02, 0.02, 0.06, 0.06, 0.2];
-    let x = search(engine, gpu, control, &mut shot, start.clone(), &hold, &aim)?;
-    let mut found = found(&x);
-    found.no_grey = grey.is_none();
-    if found.no_grey {
-        found.values.iter_mut().filter(|v| ["temperature", "tint"].contains(&v.0)).for_each(|v| v.1 = 0.0);
-    }
-    Ok(found)
+    let hold: [f64; AUTO] = [0.04, 0.06, 0.06, 0.2, 0.02, 0.02];
+    let hold = if grey.is_some() { &hold[..] } else { &hold[..BRIGHTNESS] };
+    let x = search(engine, gpu, control, &mut shot, start.clone(), hold, &aim)?;
+    Ok(Found { no_grey: grey.is_none(), ..found(&x) })
 }
 
 /// Values that bring clip `id` of `p` near to how clip `to` looks.
@@ -270,7 +276,7 @@ pub fn near(
         r
     };
     let far = |now: &[Picture]| aim(now).iter().map(|v| v.abs()).fold(0.0, f64::max);
-    let hold = [0.02, 0.01, 0.01, 0.03, 0.03, 0.15, 0.05, 0.05];
+    let hold = [0.02, 0.03, 0.03, 0.15, 0.01, 0.01, 0.05, 0.05];
     // (As the clip is now, for the report.)
     let as_is = Shot::as_it_is(p, id)?.pictures(engine, gpu, control, &[])?;
     let x = search(engine, gpu, control, &mut shot, start.clone(), &hold, &aim)?;

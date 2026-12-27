@@ -24,6 +24,7 @@ use crate::commands::Command;
 use crate::grade::{self, GradeCopy};
 use crate::guard::Dest;
 use crate::input_colour::{Reading, file_of};
+use crate::prefs::Prefs;
 use crate::system_clipboard::{Limited, field_limit};
 
 /// Saved looks at the most, and a name's letters.
@@ -70,7 +71,7 @@ fn tidy(name: &str) -> String {
 }
 
 /// A LUT as the text of a `.cube` that [`grade::parse_cube`] reads back, to the digits the picture
-/// is drawn with. `notes` are written as comments.
+/// is drawn with (and never too large for it). `notes` are written as comments.
 pub fn cube_text(title: &str, lut: &Lut, notes: &[String]) -> String {
     let clean = |s: &str| s.chars().filter(|c| !c.is_control() && *c != '"').collect::<String>();
     let mut out = String::new();
@@ -84,13 +85,22 @@ pub fn cube_text(title: &str, lut: &Lut, notes: &[String]) -> String {
     };
     let _ = writeln!(out, "LUT_{kind}_SIZE {size}");
     let mut row = |name: &str, v: &[f64]| {
-        let [r, g, b] = [0, 1, 2].map(|c| v[c] as f32);
-        let _ = writeln!(out, "{name}{r} {g} {b}");
+        out.push_str(name);
+        for (c, end) in [' ', ' ', '\n'].into_iter().enumerate() {
+            let v = v[c] as f32;
+            // (Next to nothing would be a long row of zeros.)
+            let _ = if v == 0.0 || v.abs() >= 1e-4 { write!(out, "{v}{end}") } else { write!(out, "{v:e}{end}") };
+        }
     };
     row("DOMAIN_MIN ", &lut.domain_min.unwrap_or([0.0; 3]));
     row("DOMAIN_MAX ", &lut.domain_max.unwrap_or([1.0; 3]));
     data.as_chunks::<3>().0.iter().for_each(|v| row("", v));
     out
+}
+
+/// Where the look `name` is.
+fn place(looks: &[GradeLook], name: &str) -> Result<usize, String> {
+    looks.iter().position(|l| l.name == name).ok_or_else(|| format!("There is no look called {name}."))
 }
 
 /// A name for a file by what is in it (FNV-1a).
@@ -191,11 +201,6 @@ impl SpliceApp {
         self.config_dir.join("looks")
     }
 
-    fn look(&self, name: &str) -> Result<usize, String> {
-        let found = self.prefs.grade_looks.iter().position(|l| l.name == name);
-        found.ok_or_else(|| format!("There is no look called {name}."))
-    }
-
     /// Saves a clip's grade as `name` (over the look of that name).
     pub(crate) fn save_look(&mut self, id: &ClipId, name: &str) -> Result<(), String> {
         let name = tidy(name);
@@ -212,10 +217,6 @@ impl SpliceApp {
         if !splice_engine::colour::has_colour_work(&kept, false) && secondary::list(&kept).is_empty() {
             return Err("This clip has no grade to save.".into());
         }
-        let looks = &self.prefs.grade_looks;
-        if looks.len() >= MAX_LOOKS && !looks.iter().any(|l| l.name == name) {
-            return Err(format!("There are {MAX_LOOKS} saved looks: remove one first."));
-        }
         let (mut lut, mut lut_name) = (None, None);
         if let Some(l) = color.lut.take() {
             let text = cube_text(&grade::lut_title(&l), &l, &[]);
@@ -227,25 +228,53 @@ impl SpliceApp {
             }
             (lut, lut_name) = (Some(file), Some(grade::lut_title(&l)));
         }
-        let look = GradeLook { name: name.clone(), color, keys, lut, lut_name };
-        let was = match self.prefs.grade_looks.iter_mut().find(|l| l.name == name) {
-            Some(l) => std::mem::replace(l, look).lut,
-            None => {
-                self.prefs.grade_looks.push(look);
-                None
+        let look = GradeLook { name: name.clone(), color, keys, lut: lut.clone(), lut_name };
+        let kept = self.change_looks(|looks| match place(looks, &name) {
+            Ok(i) => Ok(std::mem::replace(&mut looks[i], look).lut),
+            Err(_) if looks.len() >= MAX_LOOKS => Err(format!("There are {MAX_LOOKS} saved looks: remove one first.")),
+            Err(_) => {
+                looks.push(look);
+                Ok(None)
             }
-        };
-        self.keep_looks(was)?;
+        });
+        if kept.is_err() {
+            self.forget_lut(lut);
+        }
+        kept?;
         self.notify(format!("Saved the look {name}."));
         Ok(())
     }
 
-    /// Writes the looks, and only then removes the LUT file no look has any more: the preferences on
-    /// the disk must not name one that is gone.
-    fn keep_looks(&mut self, lut: Option<String>) -> Result<(), String> {
-        self.try_save_prefs().map_err(|e| format!("The looks could not be saved for the next start: {e}"))?;
-        self.forget_lut(lut);
-        Ok(())
+    /// Changes the looks as they are on the disk, where another window may have changed them, and
+    /// writes them; when that fails they are as before. Only then the LUT file goes that `change`
+    /// says a look had: the preferences on the disk must not name one that is gone.
+    fn change_looks(
+        &mut self,
+        change: impl FnOnce(&mut Vec<GradeLook>) -> Result<Option<String>, String>,
+    ) -> Result<(), String> {
+        let before = self.prefs.grade_looks.clone();
+        self.take_kept_looks();
+        let done = change(&mut self.prefs.grade_looks).and_then(|lut| {
+            let written = self.write_prefs();
+            written.map(|()| lut).map_err(|e| format!("The looks could not be saved for the next start: {e}"))
+        });
+        match done {
+            Ok(lut) => {
+                self.forget_lut(lut);
+                Ok(())
+            }
+            Err(e) => {
+                self.prefs.grade_looks = before;
+                Err(e)
+            }
+        }
+    }
+
+    /// The looks as they are in the preferences on the disk: every change of them is written at once.
+    pub(crate) fn take_kept_looks(&mut self) {
+        if let Some(kept) = Prefs::kept(&self.config_dir) {
+            self.prefs.grade_looks = kept.grade_looks;
+        }
     }
 
     /// Removes a look's LUT file when no look has it any more.
@@ -258,20 +287,28 @@ impl SpliceApp {
 
     /// Puts a look on clips, in place of their grades (one undo step).
     pub(crate) fn apply_look(&mut self, ids: Vec<ClipId>, name: &str) -> Result<(), String> {
-        let look = self.prefs.grade_looks[self.look(name)?].clone();
+        let look = self.prefs.grade_looks[place(&self.prefs.grade_looks, name)?].clone();
         let mut color = look.color;
         if let Some(file) = &look.lut {
             let text = std::fs::read_to_string(self.looks_folder().join(format!("{file}.cube")))
                 .map_err(|_| format!("The LUT of the look {name} is gone. Remove the look and save it again."))?;
             color.lut = Some(grade::shared(grade::parse_cube(&text, look.lut_name.as_deref().unwrap_or_default())?));
         }
-        self.put_grade(ids, &GradeCopy { color: Some(color), keys: look.keys }, None)?;
-        self.notify(format!("Put the look {name} on."));
+        // (What comes out of hiding with the old grade is said last, and stays.)
+        if !self.put_grade(ids, &GradeCopy { color: Some(color), keys: look.keys }, None)? {
+            self.notify(format!("Put the look {name} on."));
+        }
         Ok(())
     }
 
-    /// Puts a grade on clips; `footage`: the file its tracks are of ([`track::footage`]).
-    pub(crate) fn put_grade(&mut self, ids: Vec<ClipId>, g: &GradeCopy, footage: Option<String>) -> Result<(), String> {
+    /// Puts a grade on clips; `footage`: the file its tracks are of ([`track::footage`]). `true`: the
+    /// user was told of something that was hidden and may be visible now.
+    pub(crate) fn put_grade(
+        &mut self,
+        ids: Vec<ClipId>,
+        g: &GradeCopy,
+        footage: Option<String>,
+    ) -> Result<bool, String> {
         // (A track is of one file's picture.)
         let mut still = g.clone();
         still.color.iter_mut().for_each(track::drop_windows);
@@ -293,26 +330,26 @@ impl SpliceApp {
         })?;
         // (Another correction may have the number of the one in hand.)
         self.secondaries.let_go();
-        self.note_uncovered(&p0);
-        Ok(())
+        Ok(self.note_uncovered(&p0))
     }
 
     pub(crate) fn rename_look(&mut self, from: &str, to: &str) -> Result<(), String> {
-        let (i, to) = (self.look(from)?, tidy(to));
+        let to = tidy(to);
         if to.is_empty() {
             return Err("Name the look first.".into());
         }
-        if to != from && self.look(&to).is_ok() {
-            return Err(format!("There is a look called {to} already."));
-        }
-        self.prefs.grade_looks[i].name = to;
-        self.keep_looks(None)
+        self.change_looks(|looks| {
+            if to != from && place(looks, &to).is_ok() {
+                return Err(format!("There is a look called {to} already."));
+            }
+            let i = place(looks, from)?;
+            looks[i].name = to;
+            Ok(None)
+        })
     }
 
     pub(crate) fn delete_look(&mut self, name: &str) -> Result<(), String> {
-        let i = self.look(name)?;
-        let was = self.prefs.grade_looks.remove(i);
-        self.keep_looks(was.lut)?;
+        self.change_looks(|looks| Ok(looks.remove(place(looks, name)?).lut))?;
         self.notify(format!("Removed the look {name}."));
         Ok(())
     }
@@ -424,7 +461,7 @@ impl SpliceApp {
         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         let label = match &naming.of {
             Some(_) => "Rename",
-            None if self.look(&tidy(&naming.text)).is_ok() => "Replace",
+            None if place(&self.prefs.grade_looks, &tidy(&naming.text)).is_ok() => "Replace",
             None => "Save",
         };
         if ui.button(label).clicked() || enter {
