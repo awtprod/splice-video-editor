@@ -3,6 +3,7 @@
 //! belongs to.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Map, Value as Json, json};
 
@@ -11,6 +12,15 @@ use super::source::Source;
 use crate::py;
 use crate::xml::Element;
 use crate::{Error, Result};
+
+static NATIVE_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// Open for the native editor, which has a switch for a disabled clip: a clip disabled in Resolve
+/// opens disabled with its own opacity (the reference has no such switch and makes it transparent).
+/// Off unless the application turns it on; the comparison scripts run with it off.
+pub fn set_native_open(on: bool) {
+    NATIVE_OPEN.store(on, Ordering::Relaxed);
+}
 
 /// Most tracks of each kind.
 pub const MAX_TRACKS: usize = 64;
@@ -293,6 +303,8 @@ pub struct Model<'a> {
     handle_order: Vec<String>,
     /// Media some timeline uses.
     pub used_media: HashSet<String>,
+    /// Read for the native editor ([`set_native_open`]).
+    pub native: bool,
 }
 
 impl<'a> Model<'a> {
@@ -616,6 +628,7 @@ pub fn read(source: &Source) -> Result<Model<'_>> {
         name: String::new(),
         handle_order: vec![],
         used_media: HashSet::new(),
+        native: NATIVE_OPEN.load(Ordering::Relaxed),
     };
     let project = &source.project;
     m.name = text(Some(project), "ProjectName").unwrap_or_else(|| "Resolve project".into());
@@ -1642,13 +1655,17 @@ pub fn to_splice(
                         }
                         if disabled {
                             clip.insert("enabled".into(), Json::Bool(false));
-                            let before = clip.get("opacity").and_then(Json::as_f64).unwrap_or(100.0);
-                            clip.insert("opacity".into(), Json::from(0));
                             bump(&mut states, "disabled clips");
-                            w.add(format!(
+                            if model.native {
+                                // Splice has the switch: the clip is disabled and keeps its own opacity.
+                            } else {
+                                let before = clip.get("opacity").and_then(Json::as_f64).unwrap_or(100.0);
+                                clip.insert("opacity".into(), Json::from(0));
+                                w.add(format!(
                                 "{place}: the clip is disabled in Resolve. It opens marked disabled (exports leave it out or mark it off) and transparent, as Splice has no disabled switch yet; set its opacity back to {} % to show it.",
                                 py::fmt_g(before)
                             ));
+                            }
                         }
                         let partners = item_links(model, item)?;
                         let rid = item.get("DbId").filter(|r| !r.is_empty()).map(str::to_string);

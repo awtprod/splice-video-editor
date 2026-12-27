@@ -1256,3 +1256,27 @@ fn a_wipe_is_named_in_the_report() {
     assert_eq!(l["status"], json!("not written"));
     assert!(l["examples"][0].as_str().unwrap().contains("(wipe)"), "{l}");
 }
+
+/// A shot disabled in Resolve opens in the editor with its own opacity; saved back, that is not an
+/// opacity change (a save never writes Resolve's opacity, so it stays as it was).
+#[test]
+fn a_disabled_shot_with_its_own_opacity_saves_without_an_opacity_change() {
+    let Some(fx) = fixture("disabled-opacity", false) else { return };
+    let picture = fx.pictures()[0].clone();
+    fx.change_seed(|c| {
+        c.execute("UPDATE Sm2TiItem SET Flags = 2 WHERE Sm2TiItem_id = ?", [&picture]).unwrap();
+    });
+    let mut project = fx.project();
+    let clip =
+        project["clips"].as_array_mut().unwrap().iter_mut().find(|c| c["resolveItemId"] == json!(picture)).unwrap();
+    assert_eq!((clip["enabled"].clone(), clip["opacity"].clone()), (json!(false), json!(0)));
+    // As the editor opens it: disabled, at the opacity it had.
+    clip["opacity"] = json!(100);
+    let report = fx.save(&fx.payload(&project, "Disabled", true), Hooks::default()).unwrap();
+    assert!(line(&report, "Opacity changes").is_none(), "{report}");
+    // The reference's own opening (transparent) is no change either.
+    project["clips"].as_array_mut().unwrap().iter_mut().find(|c| c["resolveItemId"] == json!(picture)).unwrap()["opacity"] =
+        json!(0);
+    let report = fx.save(&fx.payload(&project, "Disabled again", true), Hooks::default()).unwrap();
+    assert!(line(&report, "Opacity changes").is_none(), "{report}");
+}

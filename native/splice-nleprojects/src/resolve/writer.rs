@@ -1503,7 +1503,11 @@ impl<'w, 's> Writer<'w, 's> {
     fn baseline(&mut self, entry_index: usize) -> Map<String, Json> {
         let mut source = Map::new();
         source.insert("format".into(), Json::from("library"));
-        match importer::to_splice(self.model, entry_index as i64, None, source) {
+        // Read as the native editor reads it: a disabled clip keeps its own opacity there.
+        let was = std::mem::replace(&mut self.model.native, true);
+        let read = importer::to_splice(self.model, entry_index as i64, None, source);
+        self.model.native = was;
+        match read {
             Ok(Json::Object(m)) => m,
             _ => Map::new(),
         }
