@@ -14,6 +14,7 @@ use std::sync::Arc;
 use splice_model::edit::Ids;
 use splice_model::edit::curves::{Point, curve_value};
 use splice_model::edit::ops::{Ctx, Outcome};
+use splice_model::grade::{TONE_MAX, TONE_MIN};
 use splice_model::schema::{Clip, ClipColor, Keyframe, Lut, LutCurve, Transform};
 use splice_model::{Time, ValidProject, secondary};
 
@@ -181,7 +182,8 @@ pub fn parse_cube(text: &str, title: &str) -> Result<Lut, String> {
             }
         }
     }
-    if (0..3).any(|i| domain_min[i] >= domain_max[i]) {
+    // (As the picture is drawn, with single precision.)
+    if (0..3).any(|i| domain_min[i] as f32 >= domain_max[i] as f32) {
         return Err("The LUT domain has no usable range.".into());
     }
     if size == 0 || data.len() / 3 != expected {
@@ -281,7 +283,7 @@ const fn prop(
 
 /// The keyframeable properties of the inspector and the colour page (the grade's are
 /// `splice_engine::colour::ANIMATED`).
-pub const PROPS: [Prop; 12] = [
+pub const PROPS: [Prop; 17] = [
     prop("opacity", "Opacity", 0.0, 100.0, 100.0, " %", Group::Picture),
     prop("scale", "Scale", 10.0, 400.0, 100.0, " %", Group::Picture),
     prop("x", "Horizontal", -100.0, 100.0, 0.0, " %", Group::Picture),
@@ -294,6 +296,11 @@ pub const PROPS: [Prop; 12] = [
     prop("brightness", "Brightness", 0.0, 200.0, 100.0, " %", Group::Grade),
     prop("contrast", "Contrast", 0.0, 200.0, 100.0, " %", Group::Grade),
     prop("saturation", "Saturation", 0.0, 200.0, 100.0, " %", Group::Grade),
+    prop("vibrance", "Vibrance", TONE_MIN, TONE_MAX, 0.0, "", Group::Grade),
+    prop("highlights", "Highlights", TONE_MIN, TONE_MAX, 0.0, "", Group::Grade),
+    prop("shadows", "Shadows", TONE_MIN, TONE_MAX, 0.0, "", Group::Grade),
+    prop("whites", "Whites", TONE_MIN, TONE_MAX, 0.0, "", Group::Grade),
+    prop("blacks", "Blacks", TONE_MIN, TONE_MAX, 0.0, "", Group::Grade),
 ];
 
 /// The property called `name` (the inspector's, the grade's, an effect's or a secondary
@@ -503,6 +510,7 @@ pub fn static_value(c: &Clip, p: &Prop) -> f64 {
         "brightness" => g.and_then(|g| g.brightness),
         "contrast" => g.and_then(|g| g.contrast),
         "saturation" => g.and_then(|g| g.saturation),
+        name if splice_model::grade::is_key(name) => g.and_then(|g| g.tone(name)),
         name if p.group == Group::Effect => effect_value(c, name),
         name if p.group == Group::Secondary => {
             secondary::parse_key(name).and_then(|(id, field)| secondary::find(c, id)?.value(field))
@@ -559,7 +567,12 @@ pub fn set_static(c: &mut Clip, p: &Prop, v: f64) {
                 "tint" => g.tint = stored,
                 "brightness" => g.brightness = stored,
                 "contrast" => g.contrast = stored,
-                _ => g.saturation = stored,
+                "saturation" => g.saturation = stored,
+                name => {
+                    if let Some(v) = g.tone_mut(name) {
+                        *v = stored;
+                    }
+                }
             }
             c.color = tidy(Some(g));
         }
@@ -721,7 +734,7 @@ pub struct GradeCopy {
 }
 
 /// Whether a keyframe list is the grade's: a primary control's or a secondary correction's.
-fn is_grade_key(name: &str) -> bool {
+pub(crate) fn is_grade_key(name: &str) -> bool {
     name.starts_with(secondary::PREFIX) || PROPS.iter().any(|p| p.group == Group::Grade && p.name == name)
 }
 
@@ -783,6 +796,9 @@ mod tests {
         assert_eq!(bad("LUT_1D_SIZE 2\n0 0 9\n1 1 1\n"), "Invalid LUT color sample.");
         assert_eq!(bad("LUT_1D_SIZE 2\nLUT_3D_SIZE 2\n"), "Use one LUT_3D_SIZE or LUT_1D_SIZE line.");
         assert_eq!(bad("DOMAIN_MIN 1 1 1\nLUT_1D_SIZE 2\n0 0 0\n1 1 1\n"), "The LUT domain has no usable range.");
+        // (No range left with the precision the picture is drawn with.)
+        let close = "LUT_1D_SIZE 2\nDOMAIN_MIN 1 0 0\nDOMAIN_MAX 1.00000001 1 1\n0 0 0\n1 1 1\n";
+        assert_eq!(bad(close), "The LUT domain has no usable range.");
         assert_eq!(bad("LUT_1D_SIZE 2\n0 0 0\n1 1 1\n1 1 1\n"), "The LUT has too many samples.");
         assert!(number("inf").is_none() && number("0x10").is_none() && number("").is_none() && number(".").is_none());
         assert_eq!(number("-1.5e-2"), Some(-0.015));

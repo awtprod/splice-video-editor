@@ -59,6 +59,8 @@ pub enum Purpose {
     VoiceFolder,
     /// Where to write the markers list.
     ExportMarkers,
+    /// A clip's grade as a `.cube`.
+    ExportCube(splice_model::ClipId),
     /// A timeline file to import (FCPXML, FCP 7 XML, EDL, OTIO).
     ImportTimeline,
     /// A SubRip file of captions to add.
@@ -93,6 +95,7 @@ impl Purpose {
             Purpose::ProxyFolder => "proxy-folder",
             Purpose::VoiceFolder => "voice-folder",
             Purpose::ExportMarkers => "markers",
+            Purpose::ExportCube(_) => "lut",
             Purpose::ImportTimeline => "timeline",
             Purpose::ImportCaptions => "captions-import",
             Purpose::TitleText(_) => "title-text",
@@ -119,6 +122,7 @@ impl Purpose {
             Purpose::ProxyFolder => "Choose a folder for proxies",
             Purpose::VoiceFolder => "Choose a folder for recordings",
             Purpose::ExportMarkers => "Export markers",
+            Purpose::ExportCube(_) => "Export the grade as a LUT",
             Purpose::ImportTimeline => "Import a timeline",
             Purpose::ImportCaptions => "Import SubRip captions",
             Purpose::TitleText(_) => "Load a title's text",
@@ -130,7 +134,14 @@ impl Purpose {
     }
     /// A file is written under a typed name (asks before replacing one).
     pub fn saves(&self) -> bool {
-        matches!(self, Purpose::SaveAs | Purpose::ExportMarkers | Purpose::ExportCaptions | Purpose::ExportFile)
+        matches!(
+            self,
+            Purpose::SaveAs
+                | Purpose::ExportMarkers
+                | Purpose::ExportCube(_)
+                | Purpose::ExportCaptions
+                | Purpose::ExportFile
+        )
     }
     /// Whether a folder that is a Resolve library project (it holds a `Project.db`) is offered
     /// as that project.
@@ -180,7 +191,9 @@ impl Purpose {
             | Purpose::LutFolder
             | Purpose::ProxyFolder
             | Purpose::VoiceFolder => false,
-            Purpose::Lut(_) | Purpose::InputLut(_) => path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cube")),
+            Purpose::Lut(_) | Purpose::InputLut(_) | Purpose::ExportCube(_) => {
+                path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cube"))
+            }
             Purpose::ExportMarkers => {
                 path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("txt"))
             }
@@ -859,6 +872,12 @@ impl SpliceApp {
         if b.purpose == Purpose::ExportMarkers {
             b.name = format!("{} markers.csv", self.doc.project().name);
         }
+        if let Purpose::ExportCube(id) = &b.purpose {
+            let p = self.doc.project();
+            let name = p.clip(id).and_then(|c| p.media_of(c)).map(|m| m.name.clone()).unwrap_or_default();
+            let name = Path::new(&name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            b.name = format!("{} grade.cube", name.replace(['/', '\\'], " "));
+        }
         if b.purpose == Purpose::ExportCaptions {
             b.name = format!("{}.srt", self.doc.project().name);
         }
@@ -1089,7 +1108,7 @@ impl SpliceApp {
                     return false;
                 }
             }
-            Purpose::ExportMarkers => {
+            Purpose::ExportMarkers | Purpose::ExportCube(_) => {
                 let name = b.name.trim();
                 if name.is_empty() {
                     b.error = Some("Type a file name.".into());
@@ -1097,7 +1116,7 @@ impl SpliceApp {
                 }
                 let mut target = b.dir.join(name);
                 if target.extension().is_none() {
-                    target.set_extension("csv");
+                    target.set_extension(if b.purpose == Purpose::ExportMarkers { "csv" } else { "cube" });
                 }
                 let target = match self.guard().check(&target, None) {
                     Ok(crate::guard::Dest::New(t)) => t,
@@ -1116,7 +1135,11 @@ impl SpliceApp {
                     }
                 };
                 let consent = b.confirm_replace.take().filter(|_| replace);
-                if let Err(e) = self.run(Command::ExportMarkers(target, consent)) {
+                let command = match &b.purpose {
+                    Purpose::ExportCube(id) => Command::ExportCube(id.clone(), target, consent),
+                    _ => Command::ExportMarkers(target, consent),
+                };
+                if let Err(e) = self.run(command) {
                     b.error = Some(e);
                     return false;
                 }
@@ -2138,7 +2161,7 @@ impl SpliceApp {
                     Purpose::Lut(_) | Purpose::InputLut(_) => "Apply",
                     Purpose::LutFolder => "Browse this folder",
                     Purpose::ProxyFolder | Purpose::VoiceFolder => "Use this folder",
-                    Purpose::ExportMarkers | Purpose::ExportCaptions => "Export",
+                    Purpose::ExportMarkers | Purpose::ExportCube(_) | Purpose::ExportCaptions => "Export",
                     Purpose::ExportFile | Purpose::FfmpegProgram | Purpose::RawDecoder(_) => "Choose",
                     Purpose::ImportCaptions => "Import",
                     Purpose::TitleText(_) => "Load",

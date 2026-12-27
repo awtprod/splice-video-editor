@@ -757,6 +757,7 @@ impl SpliceApp {
         self.tracking.forget();
         self.effects.preview = None;
         self.effects.denoise.forget();
+        self.colour.balance = Default::default();
         self.hearing = None;
         self.sound_jobs.forget();
         self.generation += 1;
@@ -1428,6 +1429,7 @@ impl SpliceApp {
         self.run_pending();
         self.take_tracking(&ctx);
         self.denoise_housekeeping(&ctx);
+        self.balance_housekeeping(&ctx);
         self.hold_effects();
         self.hold_secondary();
         self.frame_sync();

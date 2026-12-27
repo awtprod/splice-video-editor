@@ -423,6 +423,8 @@ pub(crate) struct ShaderKey {
     graded: bool,
     /// That work goes from keyframe to keyframe.
     next: bool,
+    /// It has tone, vibrance or hue curves.
+    more: bool,
     /// PQ/HLG tone mapped to SDR.
     tone_map: bool,
     /// A camera's log curve ([`crate::input`]).
@@ -499,6 +501,7 @@ impl ShaderKey {
             secondaries: false,
             graded: false,
             next: false,
+            more: false,
             tone_map: false,
             camera: false,
             graphic: false,
@@ -614,6 +617,7 @@ impl ShaderKey {
             secondaries: !fx_matte && layer.colour.as_ref().is_some_and(|c| c.secondaries.is_some()),
             graded: !fx_matte && layer.colour.as_ref().is_some_and(|c| !c.chain.is_identity()),
             next: !fx_matte && layer.colour.as_ref().is_some_and(LayerColour::moves),
+            more: !fx_matte && layer.colour.as_ref().is_some_and(|c| c.chain.has_more()),
             camera: !fx_matte && settings.output == OutputMode::Linear && color.transfer.is_camera(),
             tone_map: !fx_matte
                 && settings.signal == SignalCurve::Sdr
@@ -1466,7 +1470,7 @@ fn layer_out(s: &mut String, key: &ShaderKey) {
 
 /// The colour chain's functions, with the secondaries' when the layer has them.
 fn chain_fns(s: &mut String, key: &ShaderKey) {
-    s.push_str(&crate::colour::chain_wgsl(key.secondaries, key.graded, key.next));
+    s.push_str(&crate::colour::chain_wgsl(key.secondaries, key.graded, key.next, key.more));
     if key.secondaries {
         s.push_str(&crate::secondary::wgsl(key.fx_key != 0 || key.fx_masks, key.mattes));
     }
@@ -1622,7 +1626,8 @@ fn working_out(s: &mut String, key: &ShaderKey) {
     var w = pow(max(lin, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4));
 "#;
         *s = s.replace("HDR_IS_PQ", pq);
-        s.push_str(body);
+        // (Of an HDR source's keyframes only the tone's are in light.)
+        s.push_str(&if key.more { body.replace("(lin, 0.0)", "(lin, l.tm.w)") } else { body.into() });
     } else if key.camera {
         *s = s.replace("HDR_IS_PQ", "false");
         s.push_str(CAMERA_LIGHT);
@@ -1778,7 +1783,7 @@ fn adjust_shader(
     display: bool,
     windowed: bool,
     secondaries: bool,
-    (graded, next): (bool, bool),
+    (graded, next, more): (bool, bool, bool),
     mattes: bool,
 ) -> String {
     let mut s = String::from(TRANSFER_FNS);
@@ -1787,7 +1792,7 @@ fn adjust_shader(
     } else {
         "fn encode_w(l: f32) -> f32 { let a = abs(l); if (a < 0.018) { return l * 4.5; } return sgn(l) * (1.099 * pow(a, 0.45) - 0.099); }\nfn decode_w(e: f32) -> f32 { return sgn(e) * bt709_inverse_oetf(abs(e)); }\n"
     });
-    s.push_str(&crate::colour::chain_wgsl(secondaries, graded, next));
+    s.push_str(&crate::colour::chain_wgsl(secondaries, graded, next, more));
     if secondaries {
         s.push_str(&crate::secondary::wgsl(windowed, mattes));
     }
@@ -1866,12 +1871,15 @@ pub(crate) struct AdjustKey {
     graded: bool,
     /// That work goes from keyframe to keyframe.
     next: bool,
+    /// It has tone, vibrance or hue curves.
+    more: bool,
     mattes: bool,
 }
 
 impl AdjustKey {
     pub(crate) fn source(&self) -> String {
-        adjust_shader(self.space, self.display, self.windowed, self.secondaries, (self.graded, self.next), self.mattes)
+        let work = (self.graded, self.next, self.more);
+        adjust_shader(self.space, self.display, self.windowed, self.secondaries, work, self.mattes)
     }
 }
 
@@ -2298,6 +2306,7 @@ impl Compositor {
             secondaries: colour.secondaries.is_some(),
             graded: !colour.chain.is_identity(),
             next: colour.moves(),
+            more: colour.chain.has_more(),
             mattes: colour.secondaries.as_ref().is_some_and(|s| s.mattes.is_some()),
         }
     }

@@ -130,7 +130,12 @@ fn every_field() -> Clip {
             })),
             lut_intensity: Some(40.0),
             secondaries: Some(vec![Secondary { id: 1, ..Default::default() }]),
-            extra: object(json!({"highlights": 20})),
+            highlights: Some(20.0),
+            shadows: Some(-20.0),
+            whites: Some(5.0),
+            blacks: Some(-5.0),
+            vibrance: Some(30.0),
+            extra: object(json!({"clarity": 20})),
         }),
         volume: Some(60.0),
         pan: Some(-30.0),
@@ -171,7 +176,7 @@ fn every_field() -> Clip {
             extra: Extra::new(),
         }]),
         keyframes: Some(
-            ["x", "y", "scale", "rotation", "opacity", "volume", "exposure"]
+            ["x", "y", "scale", "rotation", "opacity", "volume", "exposure", "vibrance"]
                 .into_iter()
                 .map(|k| (k.to_string(), vec![key(0.0, 20.0), key(0.2, 60.0)]))
                 .collect(),
@@ -543,6 +548,7 @@ fn a_new_premiere_project_refuses_what_it_would_drop_too() {
     refused(&new(json!({"colorLabel": "blue"})), ": Its colour label cannot");
     let secondary = json!([{"id": 1, "name": "Skin", "correction": {"exposure": 1}}]);
     refused(&new(json!({"color": {"secondaries": secondary}})), "Secondary corrections");
+    refused(&new(json!({"color": {"vibrance": 20}})), ": Vibrance cannot");
     refused(
         &new(json!({"finish": {"blur": {"amount": 2}}})),
         ": Its flip, lens correction, luma key, blur, sharpening, mosaic, glow, vignette, grain or shadow cannot",

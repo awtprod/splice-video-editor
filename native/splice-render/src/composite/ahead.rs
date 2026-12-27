@@ -152,7 +152,7 @@ fn a_shorter_shader_draws_the_same() {
             let mut c = compositor(&gpu, settings()[0]);
             let key = c.adjust_key(&colour, true);
             if longer {
-                let long = AdjustKey { graded: true, next: true, ..key };
+                let long = AdjustKey { graded: true, next: true, more: true, ..key };
                 assert!(long == key || long.source().len() > key.source().len());
                 let made = gpu.pipelines.make(&Want::Adjust(long)).unwrap();
                 c.finisher.held.map.insert(Want::Adjust(key), made);
@@ -169,7 +169,7 @@ fn a_shorter_shader_draws_the_same() {
         assert!(short == drawn(true), "{what}: another picture");
         compared += 1;
     }
-    assert_eq!(compared, 4);
+    assert_eq!(compared, 5);
 }
 
 /// A picture whose pipelines are not there is unfinished, says when it can go on, and is whole

@@ -170,6 +170,11 @@ fn default_of(field: &str) -> Option<Json> {
     })
 }
 
+/// A colour setting's name in a report.
+fn in_words(key: &str) -> &str {
+    if key == splice_model::grade::REFERENCE_KEYS { "keyframes of the tone" } else { key }
+}
+
 fn effect_line(label: &str) -> &'static str {
     match label {
         "crop" => "Crop (Resolve sizing crops are not written)",
@@ -2191,6 +2196,7 @@ impl<'w, 's> Writer<'w, 's> {
             .filter(|k| {
                 let neutral = match COLOR_FIELDS.iter().find(|(f, _)| f == k) {
                     Some((_, v)) => Json::from(*v),
+                    None if splice_model::grade::is_key(k) => Json::from(0.0),
                     None => Json::Null,
                 };
                 !same(&color[*k], before_color.get(*k).unwrap_or(&neutral))
@@ -2206,7 +2212,7 @@ impl<'w, 's> Writer<'w, 's> {
         if !tone.is_empty() {
             add(
                 "Splice color adjustments (Resolve grades are not written)",
-                format!("{place} ({})", tone.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")),
+                format!("{place} ({})", tone.iter().map(|s| in_words(s)).collect::<Vec<_>>().join(", ")),
             );
         }
         if truthy(color.get("lut")) && !same(&color["lut"], before_color.get("lut").unwrap_or(&Json::Null)) {

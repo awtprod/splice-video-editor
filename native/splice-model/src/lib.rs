@@ -22,6 +22,7 @@ pub mod edit;
 pub mod editorial;
 pub mod error;
 pub mod finish;
+pub mod grade;
 pub mod ids;
 pub mod input_color;
 pub mod js;

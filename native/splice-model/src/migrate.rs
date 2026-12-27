@@ -567,6 +567,9 @@ fn clip(value: Value, ctx: &mut Ctx, index: usize, prefix: &str) -> Result<Clip>
     if let Some(secondary) = color.as_mut().and_then(|c| self::keyframes(c, crate::secondary::REFERENCE_KEYS, ctx)) {
         keyframes.get_or_insert_with(Default::default).extend(secondary);
     }
+    if let Some(tone) = color.as_mut().and_then(|c| self::keyframes(c, crate::grade::REFERENCE_KEYS, ctx)) {
+        keyframes.get_or_insert_with(Default::default).extend(tone);
+    }
     let mut finish = f.object("finish");
     if let Some(keys) = finish.as_mut().and_then(|c| self::keyframes(c, crate::finish::REFERENCE_KEYS, ctx)) {
         keyframes.get_or_insert_with(Default::default).extend(keys);
@@ -593,6 +596,11 @@ fn clip(value: Value, ctx: &mut Ctx, index: usize, prefix: &str) -> Result<Clip>
         exposure: c.f64("exposure"),
         temperature: c.f64("temperature"),
         tint: c.f64("tint"),
+        highlights: c.f64("highlights"),
+        shadows: c.f64("shadows"),
+        whites: c.f64("whites"),
+        blacks: c.f64("blacks"),
+        vibrance: c.f64("vibrance"),
         grade: c.typed("grade"),
         lut: c.typed::<Lut>("lut").map(Arc::new),
         lut_intensity: c.f64("lutIntensity"),
@@ -1118,21 +1126,26 @@ fn clip_value(c: &Clip, project: &Project) -> Value {
     o.source("in", Some(c.source_in));
     o.opt("title", &c.title);
     o.opt("titleStyle", &c.title_style);
-    // The reference refuses keyframes it does not know: the secondaries' go with their colour, the
-    // blur's, sharpening's and grain's with those.
+    // The reference refuses keyframes it does not know: the secondaries' and the tone's go with
+    // their colour, the blur's, sharpening's and grain's with those.
     let keys = |k: &Keyframes| keyframes_value(k, project.frame_rate.as_f64(), project.frame_rate);
-    let of = |prefix: &str| {
-        let k = c.keyframes.as_ref()?.iter().filter(|(n, _)| n.starts_with(prefix));
+    let of = |own: &dyn Fn(&str) -> bool| {
+        let k = c.keyframes.as_ref()?.iter().filter(|(n, _)| own(n));
         let k: Keyframes = k.map(|(n, l)| (n.clone(), l.clone())).collect();
         (!k.is_empty()).then_some(k)
     };
-    let (secondary, finishing) = (of(crate::secondary::PREFIX), of(crate::finish::PREFIX));
-    let known = (secondary.is_some() || finishing.is_some()).then(|| {
-        let own = |n: &str| n.starts_with(crate::secondary::PREFIX) || n.starts_with(crate::finish::PREFIX);
+    let (secondary, finishing) =
+        (of(&|n| n.starts_with(crate::secondary::PREFIX)), of(&|n| n.starts_with(crate::finish::PREFIX)));
+    let tone = of(&crate::grade::is_key);
+    let known = (secondary.is_some() || finishing.is_some() || tone.is_some()).then(|| {
+        let own = |n: &str| {
+            n.starts_with(crate::secondary::PREFIX) || n.starts_with(crate::finish::PREFIX) || crate::grade::is_key(n)
+        };
         let k = c.keyframes.iter().flatten().filter(|(n, _)| !own(n));
         k.map(|(n, l)| (n.clone(), l.clone())).collect::<Keyframes>()
     });
-    let bare = secondary.as_ref().filter(|_| c.color.is_none()).map(|_| ClipColor::default());
+    let keyed = secondary.is_some() || tone.is_some();
+    let bare = (keyed && c.color.is_none()).then(ClipColor::default);
     if let Some(color) = c.color.as_ref().or(bare.as_ref()) {
         let mut co = Out::new(project, &color.extra);
         co.f64("brightness", color.brightness);
@@ -1141,12 +1154,20 @@ fn clip_value(c: &Clip, project: &Project) -> Value {
         co.f64("exposure", color.exposure);
         co.f64("temperature", color.temperature);
         co.f64("tint", color.tint);
+        co.f64("highlights", color.highlights);
+        co.f64("shadows", color.shadows);
+        co.f64("whites", color.whites);
+        co.f64("blacks", color.blacks);
+        co.f64("vibrance", color.vibrance);
         co.opt("grade", &color.grade);
         co.opt("lut", &color.lut);
         co.f64("lutIntensity", color.lut_intensity);
         co.opt("secondaries", &color.secondaries);
         if let Some(secondary) = &secondary {
             co.put(crate::secondary::REFERENCE_KEYS, keys(secondary));
+        }
+        if let Some(tone) = &tone {
+            co.put(crate::grade::REFERENCE_KEYS, keys(tone));
         }
         o.put("color", co.finish());
     }
