@@ -1071,7 +1071,21 @@ fn an_unchanged_fade_at_the_edge_of_a_clip_stays() {
 }
 
 fn links_in(db: &Path, id: &str) -> Vec<String> {
-    let conn = Connection::open(db).unwrap();
+    items::links_of(&row_of(&Connection::open(db).unwrap(), id)).unwrap()
+}
+
+/// A sound track other than the one `sound` is on.
+fn other_sound_track(c: &Connection, sound: &str) -> String {
+    c.query_row(
+        "SELECT t.Sm2TiTrack_id FROM Sm2TiTrack t, Sm2TiTrack o, Sm2TiItem i WHERE i.Sm2TiItem_id = ? AND \
+         o.Sm2TiTrack_id = i.Sm2TiTrack_id AND t.Type = o.Type AND t.Sm2TiTrack_id <> o.Sm2TiTrack_id LIMIT 1",
+        [sound],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+fn row_of(conn: &Connection, id: &str) -> Row {
     let mut st = conn.prepare("SELECT * FROM Sm2TiItem WHERE Sm2TiItem_id = ?").unwrap();
     let names: Vec<String> = st.column_names().map(str::to_string).collect();
     let row = st
@@ -1083,7 +1097,7 @@ fn links_in(db: &Path, id: &str) -> Vec<String> {
             Ok(row)
         })
         .unwrap();
-    items::links_of(&row).unwrap()
+    row
 }
 
 /// Deleting one half of a link leaves no link to nothing, whichever half goes.
@@ -1263,6 +1277,123 @@ fn a_file_the_project_already_holds_can_be_added_again() {
     payload["allow"] = json!({"unverifiedMedia": true});
     payload["pathMap"] = json!([{"from": fx.snd.parent().unwrap().to_string_lossy(), "to": "E:\\Show"}]);
     assert_eq!(fx.save(&payload, Hooks::default()).unwrap()["written"], json!(true));
+}
+
+/// The path of a pool item whose own file is not known here (it is offline, or only used in another
+/// timeline): what Resolve knows of it tells another take from the same file, and what is taken to be
+/// the same file is said.
+#[test]
+fn a_file_at_the_path_of_an_offline_pool_item_is_compared_with_what_resolve_knows() {
+    let Some(fx) = fixture("pool-offline", false) else { return };
+    let fps = fx.project()["fps"].as_f64().unwrap();
+    let other = fx.dir.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let take = |seconds: f64| {
+        let bytes = std::fs::read(&fx.snd).unwrap();
+        let rate = u32::from_le_bytes(bytes[28..32].try_into().unwrap()) as f64;
+        let mut long = bytes.clone();
+        // (Longer by silence, with the lengths in the header to match.)
+        let more = ((seconds * rate) as usize) & !7;
+        long.extend(std::iter::repeat_n(0u8, more));
+        let data = long.windows(4).position(|w| w == b"data").unwrap();
+        let riff = (long.len() - 8) as u32;
+        let held = (long.len() - data - 8) as u32;
+        long[4..8].copy_from_slice(&riff.to_le_bytes());
+        long[data + 4..data + 8].copy_from_slice(&held.to_le_bytes());
+        std::fs::write(other.join("snd.wav"), long).unwrap();
+        let mut project = fx.project();
+        for m in project["media"].as_array_mut().unwrap() {
+            if m["path"] == "E:\\Show\\snd.wav" {
+                (m["src"], m["offline"]) = (json!(""), json!(true));
+            }
+        }
+        project["media"].as_array_mut().unwrap().push(json!({"id": "take", "name": "snd.wav",
+            "src": format!("file:{}", other.join("snd.wav").display()), "type": "audio"}));
+        project["clips"].as_array_mut().unwrap().push(json!({"id": "n", "type": "audio", "track": -2, "start": 0.0,
+            "duration": 15.0 / fps, "in": 0, "mediaId": "take", "speed": 1}));
+        let mut payload = fx.payload(&project, &format!("Offline {seconds}"), true);
+        payload["allow"] = json!({"unverifiedMedia": true, "unprovenMedia": true});
+        payload["pathMap"] = json!([{"from": other.to_string_lossy(), "to": "E:\\Show"}]);
+        fx.save(&payload, Hooks::default())
+    };
+    let report = take(0.0).expect("saves");
+    let l = line(&report, "New files at the path of media").unwrap_or_else(|| panic!("it is said: {report}"));
+    assert!(l["examples"][0].as_str().unwrap().contains("E:\\Show\\snd.wav"), "{l}");
+    let e = take(3.0).expect_err("another take");
+    assert!(e.message.contains("the path of the media"), "{e:?}");
+}
+
+/// A generator has no media: footage put in its place is a new shot, never the generator kept
+/// without a word. (The fixture's picture has no colour range, so a file Resolve does not hold is one
+/// the report refuses by name.)
+#[test]
+fn footage_in_the_place_of_a_generator_is_not_the_generator() {
+    let Some(fx) = fixture("generator", false) else { return };
+    let id = fx.pictures()[0].clone();
+    fx.change_seed(|c| {
+        c.execute(
+            "UPDATE Sm2TiItem SET DbType = 'Sm2TiGenerator', PrettyType = 'Solid Color', MediaRef = NULL, \
+             MediaFilePath = NULL WHERE Sm2TiItem_id = ?",
+            [&id],
+        )
+        .unwrap();
+    });
+    let mut project = fx.project();
+    let new = fx.dir.join("new.mov");
+    std::fs::copy(&fx.pic, &new).unwrap();
+    let all = project["media"].as_array_mut().unwrap();
+    let pool = all.iter().find(|m| m["path"] == "E:\\Show\\pic.mov").unwrap()["id"].clone();
+    all.push(json!({"id": "mnew", "name": "new.mov", "src": format!("file:{}", new.display()), "type": "video"}));
+    for (name, media, pictures) in [("Pool", pool, 3), ("New", json!("mnew"), 2)] {
+        let mut p = project.clone();
+        let clip = p["clips"].as_array_mut().unwrap().iter_mut().find(|c| c["resolveItemId"] == json!(id)).unwrap();
+        assert!(clip["nativeUnsupported"].as_str().unwrap().contains("generator"), "{clip}");
+        clip["mediaId"] = media;
+        clip.as_object_mut().unwrap().remove("nativeUnsupported");
+        let mut payload = fx.payload(&p, name, true);
+        payload["allow"] = json!({"unverifiedMedia": true});
+        let report = fx.save(&payload, Hooks::default()).unwrap();
+        let conn = Connection::open(path_of(&report)).unwrap();
+        let of = |kind: &str| -> i64 {
+            conn.query_row("SELECT count(*) FROM Sm2TiItem WHERE DbType = ?", [kind], |r| r.get(0)).unwrap()
+        };
+        assert_eq!((of("Sm2TiGenerator"), of("Sm2TiVideoClip")), (0, pictures), "{name}: {report}");
+        assert_eq!(report.to_string().contains("new.mov"), name == "New", "{report}");
+    }
+}
+
+/// A picture with two sounds that loses one of them stays linked to the other, and to nothing that
+/// is gone.
+#[test]
+fn a_link_of_three_that_loses_one_keeps_the_other_two() {
+    let Some(fx) = fixture("three", false) else { return };
+    let picture = fx.pictures()[2].clone();
+    let sound = fx.ids["sounds"][2].as_str().unwrap().to_string();
+    let second = new_id(77);
+    fx.change_seed(|c| {
+        // A second sound under the same picture, on the other sound track, linked to it.
+        let track = other_sound_track(c, &sound);
+        clone_row(c, "Sm2TiItem", "Sm2TiItem_id", &sound, &second, &format!(", Sm2TiTrack_id = '{track}'"));
+        c.execute("INSERT INTO Sm2TiItem_Sm2TiTrack VALUES (?, ?, 'Items', 90)", [&track, &second]).unwrap();
+        for (item, partners) in [(&picture, vec![sound.clone(), second.clone()]), (&second, vec![picture.clone()])] {
+            let blob = items::relink(&row_of(c, item), &partners).unwrap();
+            c.execute("UPDATE Sm2TiItem SET FieldsBlob = ? WHERE Sm2TiItem_id = ?", rusqlite::params![blob, item])
+                .unwrap();
+        }
+    });
+    let mut project = fx.project();
+    let held = |p: &Json| p["clips"].as_array().unwrap().iter().filter(|c| !c["linkGroup"].is_null()).count();
+    let before = held(&project);
+    let all = project["clips"].as_array_mut().unwrap();
+    let count = all.len();
+    all.retain(|c| c["resolveItemId"] != json!(second));
+    assert_eq!(all.len(), count - 1);
+    assert_eq!(held(&project), before - 1, "the three were one group");
+    let report = fx.save(&fx.payload(&project, "Two of three", true), Hooks::default()).unwrap();
+    let out = path_of(&report);
+    assert!(!item_ids(&out).contains(&second));
+    assert_eq!(links_in(&out, &picture), [sound.clone()], "{report}");
+    assert_eq!(links_in(&out, &sound), [picture]);
 }
 
 /// A dissolve between two shots goes with either of them: it does not become a fade of the other.

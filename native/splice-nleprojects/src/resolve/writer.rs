@@ -1136,24 +1136,42 @@ impl<'w, 's> Writer<'w, 's> {
             Some(_) => {}
             None => {
                 let removed: HashSet<String> = self.removed_media.iter().map(ClipRows::media_id).collect();
-                // (The same file brought in once more is no other file; nor is one that is not here
-                // known to be.)
-                let another = |id: &str| {
-                    let entry = self.current_media.values().find(|m| json::key(m.get("resolveMediaId")) == id);
-                    let file = entry.and_then(|m| self.facts_for.plays(m));
-                    file.is_some_and(|f| !same_file(&f.to_string_lossy(), &local))
+                // The same file brought in once more is no other file. Of a pool item whose own file
+                // is not known here (it is used elsewhere in the project, or offline) what Resolve
+                // knows of it is compared: the same path, by the folders the user mapped, is taken to
+                // be the same file unless that says otherwise, and the report says so.
+                let mut taken = false;
+                let mut another = |m: &super::importer::MediaInfo| {
+                    let entry = self.current_media.values().find(|e| json::key(e.get("resolveMediaId")) == m.id);
+                    match entry.and_then(|e| self.facts_for.plays(e)) {
+                        Some(f) => !same_file(&f.to_string_lossy(), &local),
+                        None => {
+                            let unlike = unlike(m, &facts);
+                            taken |= !unlike;
+                            unlike
+                        }
+                    }
                 };
-                if let Some(other) = self.model.media.iter().find(|m| {
+                let other = self.model.media.iter().find(|m| {
                     !removed.contains(&m.id)
                         && m.path.as_deref().is_some_and(|p| path_key(p, windows) == name_key)
-                        && another(&m.id)
-                }) {
+                        && another(m)
+                });
+                if let Some(other) = other {
                     return Err(SaveError::write(format!(
                         "The file {local} would be saved as {key} in Resolve, the path of the media {} that the \
                          project already holds. Give it another name, or map its folder to another place. Nothing was \
                          written.",
                         other.name.as_deref().unwrap_or("of the pool")
                     )));
+                }
+                if taken {
+                    self.report.at(
+                        EXACT,
+                        "New files at the path of media the Resolve project already holds, taken to be the same file \
+                         (check that they are)",
+                        format!("{place} ({key})"),
+                    );
                 }
                 self.authored_from.insert(name_key.clone(), local.clone());
             }
@@ -1944,12 +1962,12 @@ impl<'w, 's> Writer<'w, 's> {
                 .as_ref()
                 .and_then(|r| self.base_clips.get(r))
                 .is_some_and(|b| json::key(b.get("mediaId")) != json::key(clip.get("mediaId")));
-            let wanted = match media.get("resolveMediaId") {
-                Some(v) if truthy(Some(v)) => Some(json::show(v)),
-                _ if replaced => None,
-                _ => media_ref.clone(),
+            // (A generator or a Fusion title has no media: whatever is in its place now is another.)
+            let other = match media.get("resolveMediaId") {
+                Some(v) if truthy(Some(v)) => media_ref != Some(json::show(v)),
+                _ => replaced,
             };
-            if *skind != kind || media_ref != wanted {
+            if *skind != kind || other {
                 seed = None;
             }
         }
@@ -2441,9 +2459,10 @@ impl<'w, 's> Writer<'w, 's> {
             };
             let members: BTreeSet<String> = group.iter().map(|&i| placed[i].item_id.clone()).collect();
             let current = p.partners.clone();
-            // (A clip that keeps its link group is saved as the reference saves it, with Resolve's link as
-            // it was; only a clip unlinked in Splice is rebuilt when its partner goes.)
-            let orphaned = !truthy(p.clip.get("linkGroup"))
+            // (A clip that is alone in the link group it keeps is saved as the reference saves it, with
+            // Resolve's link as it was; the editor takes such a group off. Any other is rebuilt when a
+            // partner of it goes.)
+            let orphaned = (!truthy(p.clip.get("linkGroup")) || group.len() > 1)
                 && current.as_ref().is_some_and(|c| c.iter().any(|x| doomed.contains(x)));
             if p.new.is_none() && current.is_some() && !orphaned && component.get(&p.item_id) == Some(&members) {
                 continue;
@@ -2456,17 +2475,23 @@ impl<'w, 's> Writer<'w, 's> {
                 );
                 continue;
             };
+            // Nothing but the partners that go: what is left of the link stays as Resolve has it.
+            let left = orphaned && p.new.is_none() && component.get(&p.item_id) == Some(&members);
             let mut ordered = group.clone();
             ordered.sort_by(|&a, &b| {
                 let (x, y) = (&placed[a], &placed[b]);
                 (x.kind != "video").cmp(&(y.kind != "video")).then(x.s.cmp(&y.s)).then(x.track_id.cmp(&y.track_id))
             });
-            let partners: Vec<String> = ordered
-                .iter()
-                .filter(|&&i| placed[i].item_id != p.item_id && placed[i].kind != p.kind)
-                .map(|&i| placed[i].item_id.clone())
-                .collect();
-            if group.iter().any(|&i| placed[i].kind == p.kind && placed[i].item_id != p.item_id) {
+            let partners: Vec<String> = if left {
+                current.iter().filter(|x| !doomed.contains(*x)).cloned().collect()
+            } else {
+                ordered
+                    .iter()
+                    .filter(|&&i| placed[i].item_id != p.item_id && placed[i].kind != p.kind)
+                    .map(|&i| placed[i].item_id.clone())
+                    .collect()
+            };
+            if !left && group.iter().any(|&i| placed[i].kind == p.kind && placed[i].item_id != p.item_id) {
                 self.report.at(
                     NOT_WRITTEN,
                     "Links between two pictures or two sounds (Resolve links a picture with its sound)",
@@ -3510,6 +3535,29 @@ fn components(placed: &[Placed]) -> HashMap<String, BTreeSet<String>> {
         out.insert((*i).clone(), groups[&r].clone());
     }
     out
+}
+
+/// Whether what Resolve knows of a pool item is not true of a measured file: another picture size
+/// (however it is turned), or a length that is more than half a second off. (What either does not
+/// say, says nothing.)
+fn unlike(m: &super::importer::MediaInfo, facts: &Facts) -> bool {
+    let of = |kind: &str| facts.streams.iter().find(|s| !s.attached_picture && s.t("codec_type") == Some(kind));
+    let seconds = |s: &super::mediapool::Stream| {
+        let (num, den) = s.t("time_base")?.split_once('/')?;
+        let unit = num.parse::<f64>().ok()? / den.parse::<f64>().ok()?;
+        s.i("duration_ts").filter(|t| *t > 0).map(|t| t as f64 * unit).filter(|t| t.is_finite())
+    };
+    let turned = |(w, h): (i64, i64)| (w.min(h), w.max(h));
+    let video = of("video");
+    let size = video.and_then(|s| Some((s.i("width")?, s.i("height")?)));
+    let known = m.resolution.map(|(w, h)| (i64::from(w), i64::from(h)));
+    let length = match video {
+        Some(_) => m.frames.zip(m.rate).filter(|(n, r)| *n > 0 && *r > 0.0).map(|(n, r)| n as f64 / r),
+        None => m.audio_seconds.filter(|s| *s > 0.0),
+    };
+    let measured = video.or_else(|| of("audio")).and_then(seconds);
+    known.zip(size).is_some_and(|(a, b)| turned(a) != turned(b))
+        || length.zip(measured).is_some_and(|(a, b)| (a - b).abs() > 0.5)
 }
 
 /// A path as the system that owns it compares names: Windows ignores case and takes `/` for `\`,
