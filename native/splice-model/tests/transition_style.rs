@@ -131,4 +131,9 @@ fn a_report_names_what_other_programs_do_not_get() {
         assert_eq!(says(kind, s), None);
     }
     assert_eq!(not_carried(&json!({"transition": "wipe"})), None);
+    // A field of a later version is kept, and is nothing this one can name.
+    for kind in ["wipe", "dissolve", "fade"] {
+        assert_eq!(says(kind, json!({"later": 1})), None, "{kind}");
+    }
+    assert!(says("wipe", json!({"later": 1, "direction": "up"})).unwrap().contains("wipe upwards"));
 }
