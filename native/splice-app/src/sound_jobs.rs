@@ -503,7 +503,9 @@ impl SpliceApp {
             let ready = music != speech && music.max(speech) <= tracks;
             let name = if made > 0 { "Duck again" } else { "Duck" };
             let why = "Choose two tracks this sequence has.";
-            if ui.add_enabled(ready, egui::Button::new(name)).on_disabled_hover_text(why).clicked() {
+            let duck = ui.add_enabled(ready, egui::Button::new(name)).on_disabled_hover_text(why);
+            let again = "Makes the ducking's points anew, also those you have moved. Points you added stay.";
+            if (if made > 0 { duck.on_hover_text(again) } else { duck }).clicked() {
                 self.pending.push(Command::Sound(Do::Duck { music, speech, how }));
             }
             if ui.add_enabled(made > 0, egui::Button::new("Remove ducking")).clicked() {
