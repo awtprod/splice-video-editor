@@ -1188,6 +1188,18 @@ fn a_mask_that_is_not_drawn_does_not_refuse_an_export_for_its_file() {
     };
     assert_eq!(export(&with(&|s| s.enabled = Some(false))), Ok(()), "a correction switched off");
     assert_eq!(export(&with(&|s| s.correction = None)), Ok(()), "a correction that changes nothing");
+    // A bypassed grade: its look is not drawn, what it hides is.
+    let grade = |hides: bool| {
+        let mut q = w.clone();
+        change(&mut q, |c| {
+            let color = c.color.as_mut().unwrap();
+            color.grade.get_or_insert_default().bypass = Some(true);
+            color.secondaries.as_mut().unwrap()[0].correction.as_mut().unwrap().mosaic = hides.then_some(10.0);
+        });
+        q
+    };
+    assert_eq!(export(&grade(false)), Ok(()), "a correction of a bypassed grade");
+    assert_eq!(export(&grade(true)), Err(track::OTHER_FILE.to_string()), "a bypassed grade hides all the same");
 }
 
 /// A mask tracked in the file that was under the clip before stays where it is, with one notice; a

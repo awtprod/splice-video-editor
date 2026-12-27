@@ -1510,13 +1510,16 @@ impl Engine {
                 Target::Mask(_) => (t.nth.and_then(|n| fx.as_mut()?.masks.get_mut(n)), true),
                 Target::Window(id) => {
                     let of = l.secondaries.iter_mut().find(|s| s.id == id);
-                    let drawn = of.as_ref().is_some_and(|s| crate::secondary::is_drawn(s, selected));
+                    let drawn = of.as_ref().is_some_and(|s| {
+                        // (What hides a part of the picture is drawn though the grade is bypassed.)
+                        crate::secondary::is_drawn(s, selected) || s.on && s.drawn.hides()
+                    });
                     (of.and_then(|s| s.drawn.window.as_mut()), drawn)
                 }
             };
             if file.as_ref().is_some_and(|f| *f != t.file) {
                 // A mask or window that is not drawn (it or its correction switched off, a correction
-                // that changes nothing, or its clip's effects or grade bypassed) follows nothing, so
+                // that changes nothing, its clip's effects or a grade's look bypassed) follows nothing, so
                 // another file's track is no matter.
                 if mask.is_none() || !drawn || told {
                     continue;
