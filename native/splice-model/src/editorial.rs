@@ -233,6 +233,7 @@ fn angle_clip(
                 out.transition_before = None;
                 out.transition_duration = None;
                 out.transition_clock = None;
+                crate::transition::clear(&mut out);
             } else if head > Time::ZERO || out.duration < span_t - before {
                 let lead = if head > Time::ZERO { Time::ZERO } else { before };
                 let (origin, duration) = match &base.transition_clock {

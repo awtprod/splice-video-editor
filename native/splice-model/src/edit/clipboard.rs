@@ -108,6 +108,7 @@ pub fn copy_clips(p: &ValidProject, ids: &[ClipId], linking: bool) -> Result<Cli
             c.transition_duration = None;
             c.transition_match_name = None;
             c.transition_clock = None;
+            crate::transition::clear(c);
         }
     }
     // What was chosen for the sound of such a transition stays behind with it.

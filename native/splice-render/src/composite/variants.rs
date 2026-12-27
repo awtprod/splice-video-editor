@@ -15,7 +15,7 @@ use splice_media::color::RawColor;
 use splice_media::{ColorInfo, Pixel, Plane, VideoFrame, frame::layout_of};
 
 use super::*;
-use crate::finish::{Blur, Grain, Pass, Take};
+use crate::finish::{Blur, Grain};
 use crate::fx::{LayerFx, Mask, MaskShape};
 use crate::secondary::{Correction, Secondaries, Secondary};
 use crate::{ToneMap, Uploader};
@@ -106,12 +106,26 @@ pub(super) fn colours() -> Vec<(&'static str, Option<LayerColour>)> {
         Some(LayerColour { chain: chain.clone(), mix: 0.0, secondaries: Option::clone(secondaries) })
     };
     let plain = Arc::default();
+    let tone = Some(crate::Tone { shadows: 0.5, highlights: -0.3, vibrance: 0.7, ..crate::Tone::NEUTRAL });
+    let flat = |v: f32| vec![v; crate::colour::TABLE];
+    let curves = crate::HueCurves {
+        turn: flat(30.0),
+        brightness: flat(0.8),
+        by_brightness: flat(1.5),
+        by_saturation: flat(0.9),
+    };
+    let full = Arc::new(crate::ColourChain {
+        hdr: Some(crate::HdrPrimaries { tone, ..crate::HdrPrimaries::NEUTRAL }),
+        grade: crate::GradeTables { tone, hue_curves: Some(curves), ..Default::default() },
+        ..(*moving).clone()
+    });
     vec![
         ("plain", None),
         ("graded", of(&grade, &None)),
         ("corrected", of(&plain, &secondaries)),
         ("graded, corrected", of(&grade, &secondaries)),
         ("moving, corrected", of(&moving, &secondaries).map(|c| LayerColour { mix: 0.5, ..c })),
+        ("full, corrected", of(&full, &secondaries).map(|c| LayerColour { mix: 0.5, ..c })),
     ]
 }
 
@@ -125,7 +139,7 @@ fn variants(gpu: &Gpu) -> Vec<(String, Variant)> {
     for s in settings() {
         let code = Code::of(&s);
         let of = format!("{:?} {:?} {:?} {:?}", s.signal, s.blend_space, s.linearize, s.target_primaries);
-        for take in [Take::Plain, Take::Light, Take::Luma] {
+        for take in [Take::Plain, Take::Light, Take::Luma, Take::Bright] {
             all.push((format!("sum {take:?}, {of}"), Variant::Pass(Pass::Sum(take), code)));
         }
         for take in [Take::Plain, Take::Light] {
@@ -134,7 +148,9 @@ fn variants(gpu: &Gpu) -> Vec<(String, Variant)> {
         for (cells, matte) in [(false, false), (false, true), (true, false), (true, true)] {
             all.push((format!("mix {cells} {matte}, {of}"), Variant::Pass(Pass::Mix { cells, matte }, code)));
         }
-        all.push((format!("sharpen, {of}"), Variant::Pass(Pass::Sharpen, code)));
+        for pass in [Pass::Sharpen, Pass::Glow, Pass::Shade { own: false }, Pass::Shade { own: true }] {
+            all.push((format!("{pass:?}, {of}"), Variant::Pass(pass, code)));
+        }
         all.push((format!("adjust finished, {of}"), Variant::AdjustFinished(code)));
 
         // What is drawn from the passes.
@@ -155,6 +171,15 @@ fn variants(gpu: &Gpu) -> Vec<(String, Variant)> {
                 l.fx = Some(LayerFx { masks: vec![window(); masks], matte_view, ..Default::default() });
                 let key = ShaderKey::of(&l, Stage::Finished(&finished), &s).unwrap();
                 all.push((format!("finished {what} {exact} {grained}, {of}"), Variant::Layer(Box::new(key))));
+                // Its masks through a lens correction, a vignette, a dip to a colour.
+                if let Some(fx) = &mut l.fx {
+                    fx.lens = Some(crate::looks::Lens { amount: 0.5 });
+                }
+                l.dip = Some(([0.2, 0.4, 0.6], 0.5));
+                let vignette = crate::looks::Vignette { amount: -0.5, size: 0.7, softness: 0.4, roundness: 0.2 };
+                l.finish = l.finish.take().map(|f| Finish { vignette: Some(vignette), ..f });
+                let key = ShaderKey::of(&l, Stage::Finished(&finished), &s).unwrap();
+                all.push((format!("shaped {what} {exact} {grained}, {of}"), Variant::Layer(Box::new(key))));
             }
         }
 
@@ -194,19 +219,33 @@ fn variants(gpu: &Gpu) -> Vec<(String, Variant)> {
                 for (how, stage, grain) in stages {
                     l.finish = Some(Finish { grain, ..Default::default() });
                     // (Masks go before the colour, whatever the source's curve.)
-                    for masks in 0..=usize::from(transfer == Transfer::Bt709 && !what.starts_with("moving")) {
+                    for masks in 0..=usize::from(
+                        transfer == Transfer::Bt709 && !what.starts_with("moving") && !what.starts_with("full"),
+                    ) {
                         l.fx = Some(LayerFx { masks: vec![window(); masks], ..Default::default() });
                         let key = ShaderKey::of(&l, stage, &s).unwrap();
                         let name = format!("layer {what} {how} {masks} {transfer:?}, {of}");
                         all.push((name, Variant::Layer(Box::new(key))));
                     }
                 }
+                // Read through a lens correction and keyed on its brightness, dipping to a colour.
+                l.finish = None;
+                l.dip = Some(([0.2, 0.4, 0.6], 0.5));
+                let (lens, luma) = (
+                    Some(crate::looks::Lens { amount: 0.5 }),
+                    Some(crate::looks::LumaKey { low: 0.1, high: 0.9, softness: 0.1, invert: false }),
+                );
+                l.fx = Some(LayerFx { masks: vec![window()], lens, luma, ..Default::default() });
+                let key = ShaderKey::of(&l, Stage::Layer, &s).unwrap();
+                all.push((format!("shaped layer {what} {transfer:?}, {of}"), Variant::Layer(Box::new(key))));
             }
         }
-        for n in 0..18 {
-            let (windowed, graded, next, kind) = (n % 2 == 0, n / 2 % 3 > 0, n / 2 % 3 == 2, n / 6);
+        for n in 0..24 {
+            let (windowed, graded, kind) = (n % 2 == 0, n / 2 % 4 > 0, n / 8);
+            let (next, more) = (n / 2 % 4 > 1, n / 2 % 4 == 3);
             let (space, display) = (s.blend_space, s.linearize == Linearize::Display);
-            let key = AdjustKey { space, display, windowed, secondaries: kind > 0, graded, next, mattes: kind == 2 };
+            let key =
+                AdjustKey { space, display, windowed, secondaries: kind > 0, graded, next, more, mattes: kind == 2 };
             all.push((format!("adjust {windowed} {graded} {next} {kind}, {of}"), Variant::Adjust(key)));
         }
     }

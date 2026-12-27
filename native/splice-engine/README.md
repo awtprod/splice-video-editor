@@ -100,7 +100,11 @@ architecture document's evidence (`docs/native/architecture.md`, "Phase 2").
   hard edge moving left to right across the frame (`X < W·p`). *Dip to black* (`fade`): a gain on
   each clip's own picture, the outgoing clip over `transitionBefore`, the incoming over the
   rest; `pictureDip` retimes it. A disabled side dissolves or wipes against what is below.
-  `transitionClock` retimes dissolves and wipes. Premiere transitions the editor cannot
+  `transitionClock` retimes dissolves and wipes. `transitionStyle` beside them says which way a wipe
+  goes, how soft its edge is (% of the way), whether it is a *push* (both pictures move) or a *slide*
+  (the incoming one moves over the other); where the incoming clip is transparent the track below shows,
+  as it does after the transition; and a dip's colour (`sweep.rs`); at both ends the picture is one
+  clip's, to the bit. Premiere transitions the editor cannot
   reproduce (`native`) play as dissolves, with a notice.
 - **Titles** (`title.rs`, `text.rs`, `fonts.rs`, `glyphs.rs`): any typeface the computer has, by
   family, weight and italic; DM Sans and IBM Plex Mono are bundled. Size in percent of the frame
@@ -224,6 +228,38 @@ monitor and the export (`splice-render` `colour`).
   master and R/G/B curves (Fritsch–Carlson; 4,096-entry tables per channel) → hue vs saturation
   (33³ lattice) → look LUT at its intensity → clamp to 0..1. `grade.bypass` keeps only the input
   LUT. Clips without colour work are not touched (no clamp).
+- **Tone and vibrance** (`color.highlights`, `shadows`, `whites`, `blacks`, `vibrance`, -100 to 100;
+  `splice-render` `tone`; the reference has none) stand on the exposed and white-balanced picture
+  before anything is cut, so what the file holds over white comes back: for a camera's log, PQ or HLG
+  in light, after exposure and white balance and before the roll-off, also in an HDR master; for the
+  others right after the input LUT, on the signal times the gains of the exposure and white balance,
+  which are divided out again because those come later, in a table that cuts. What brightness, contrast and
+  the file's end cut off without a tone stays cut; what the tone itself lifts is not. Blacks, shadows,
+  highlights and whites are four curves one after the other, the same for each channel. Each rises
+  everywhere at every setting (nothing brighter comes out darker) and has no corner in its slope (no
+  edge in a ramp); each looks at one pixel only (no halo), and goes on past 0 and 1. Vibrance scales a
+  colour about its luma by the square of what it lacks to being pure, and hues of skin by 30 % of
+  that. At 0 the stage is not there: the shader is the one it was.
+- **The curves over hue, brightness and saturation** (`color.grade.hueHue`, `hueBrightness`,
+  `brightnessSat`, `satSat`; `splice-render` `hue_curves`) stand right after hue vs saturation: after
+  everything that makes the picture, so the colour picked on the curve is the one seen, and before the
+  secondaries and the look. All four read the same pixel, so none moves what another selects. A hue is
+  turned at the same luma, brightness is a gain that comes in over the first 0.3 of saturation (greys
+  have no hue), and the two saturations multiply. Over a hue a curve goes straight from point to point
+  and round from the last to the first, as hue vs saturation does; the other two are smooth, as the
+  R/G/B curves are. In an HDR master they are refused as hue vs saturation is.
+- **Auto balance and shot match** (`balance`) measure up to 7 pictures over the part of a clip in use,
+  drawn small by an engine of their own without what is not the clip's grade, and look for ordinary
+  values of the Basic controls (damped least squares, by drawing again). `balance::auto`: black, white
+  and the middle of the picture under the clip's wheels, curves, secondaries and look, and a cast by the
+  pixels that are nearly grey at several brightnesses: the group of colours that is big and that an
+  ordinary light (amber to blue, a way to green) would make of grey, so neither a sky that a lamp's
+  light turns grey nor a face is taken for it; without such pixels the colours are left alone.
+  `balance::near`: the brightnesses in seven parts and the cast of another clip as it is shown; where
+  that comes no nearer, the clip keeps its own values. Always
+  from the same start, so the answer does not depend on what the controls stood at. Black pictures and
+  bars do not count. Refused in words: black, even or offline pictures, titles, adjustment clips,
+  keyframes of a control that would be set, a bypassed grade.
 - **Secondary corrections** (`color.secondaries`, `secondary`; the reference has none): up to 8, in
   the list's order, after hue vs saturation and before the look LUT, so a look stays the last
   word. `grade.bypass` skips them.
@@ -290,7 +326,7 @@ monitor and the export (`splice-render` `colour`).
   luminance, as the reference converts graphics), blended on the PQ or HLG signal; HLG sources
   pass into HLG untouched. An HDR source keeps its static primaries (linear light) and its LUT
   with the headroom kept; exposure, white balance, wheels and their keyframes on an HDR or log
-  source work without a clip. Still refused, with the reason: curves, hue vs saturation and an
+  source, and their tone and vibrance, work without a clip. Still refused, with the reason: curves, those over hue, brightness and saturation, and an
   input LUT on such a source, a grade of an SDR clip, adjustment clips ("Export this timeline as
   Rec. 709"). A log source rolls off to 1000 cd/m², also
   with its exposure turned up; the wheels, which come after, can pass it.
@@ -305,7 +341,7 @@ draw on the GPU in f32 (`splice-render` `fx`), the same for the monitor and the 
 nested sequences and multicam angles too. This is what the reference has: crop, masks,
 chroma key, blend modes, stabilisation and speed ramps (no blur, glow or other filters exist in
 the reference or come from Premiere: `premiere_effects.py` maps only Lumetri, motion, opacity,
-volume and text). Blur, sharpening and grain, which it has not, are the next section.
+volume and text). Blur, sharpening, grain, glow and the like, which it has not, are the next sections.
 
 - **What draws**: nothing of a clip whose effects are bypassed; a mask, the key or stabilisation
   only when switched on; stabilisation only with an analysis.
@@ -511,6 +547,38 @@ for comparing with each other only; `tests/finish_bench.rs`):
 | Grain | 53 | 7 |
 | All three | 554 | 85 |
 | A window hidden by a mosaic / a blur | 186 / 246 | 67 / 131 |
+
+### Flip, lens, luma key, glow, vignette and shadow
+
+Also in `finish`, keyframes and all (`finish.<part>.<field>`); a new one is a part of that list, not of
+`effects`, which the reference application checks field by field.
+
+- **Order**: lens correction (where the picture is read) → stabiliser, masks and windows on the picture as it was
+  taken → luma key and chroma key → colour → sharpening → hidden selections → the mosaic of the whole clip →
+  blur → glow → crop, masks, flip, transform → vignette → grain. The drop shadow is drawn under all of it.
+- **What is hidden stays hidden**: masks and windows turn over with a flip and bend with a lens correction, the glow
+  is made from the picture that hides it, and the shadow has the shape of the finished picture. `tests/looks.rs`
+  looks for writing under a window with each of them, at four sizes, in a nest and with the grade bypassed.
+- **Flip** (`flip.horizontal`, `flip.vertical`) mirrors the clip about its own middle, to the pixel. It is
+  where the clip is, as its position is: *Bypass effects* leaves it.
+- **Lens correction** (`lens.amount`, -100 to 100): over 0 a point at the distance `r` from the middle (half a diagonal
+  is 1) is read at `atan(r·t)/t`, under 0 at `tan(r·t)/tan(t)`. It never reads further out than `r`, so no edge
+  comes into view.
+- **Luma key** (`lumaKey.low`, `.high`, `.softness`, `.invert`): keeps the source's own signal between the two, before
+  its grade. The softness is inside the range. 0 and 100 keep everything.
+- **Glow** (`glow.amount`, `.size`, `.threshold`): linear light over the threshold (it comes in over a tenth of the
+  signal), blurred by `size` % of the height and added. A large one is made on a smaller picture, as a blur is.
+  What is transparent does not shine. It ends at the clip's own edge; a title's goes past its letters.
+- **Vignette** (`vignette.amount`, `.size`, `.softness`, `.roundness`): on the signal at 1/2.4. The corners are at
+  100 %, whatever the proportions. It is on the clip's whole picture, not on what a crop leaves.
+- **Drop shadow** (`shadow.opacity`, `.distance`, `.angle`, `.blur`, `.color`): parts of the *program's* height, so
+  it does not grow with the clip's scale. The angle is clockwise from up. Clip and shadow are one picture: at half
+  opacity what is below shows through both, and the shadow does not show through the clip.
+- **Adjustment clips** have the mosaic, the glow and the vignette. The others need a picture of the clip's own and
+  do nothing there. Titles have the mosaic, the glow and the shadow.
+- **Cost**, as in the table above but on a busier machine, UHD / 960×540, the least of 8 frames in ms: nothing 46 / 4, flip
+  81 / 6, lens correction 61 / 4, luma key 51 / 5, vignette 61 / 38, mosaic 136 / 45, glow of 3 % 217 / 43 and of 25 %
+  179 / 42, shadow 293 / 58.
 
 ## Not rendered yet
 

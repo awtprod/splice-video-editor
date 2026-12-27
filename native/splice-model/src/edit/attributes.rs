@@ -11,6 +11,7 @@ use super::ramp::set_speed_ramp;
 use super::{PRIMARY_COLOR_KEYS, commit, is_still, linked_clips};
 use crate::denoise::Denoise;
 use crate::error::{Code, Result, fail};
+use crate::finish;
 use crate::ids::ClipId;
 use crate::schema::{Clip, ClipKind, Effects, Keyframe};
 use crate::time::Time;
@@ -179,6 +180,15 @@ pub fn paste_attributes(p: &ValidProject, set: &ClipSet, to: &[ClipId], what: At
             }
         }
         c.keyframes = (!keys.is_empty()).then_some(keys);
+        if what.effects && from_picture.is_some() {
+            // What this kind of clip does not show would stay on it unseen.
+            let none: &[&str] = match c.kind {
+                ClipKind::Title => &finish::NOT_ON_TITLES,
+                _ if p.media_of(t).is_some_and(|m| m.adjustment == Some(true)) => &finish::NOT_ON_ADJUSTMENTS,
+                _ => &[],
+            };
+            none.iter().for_each(|part| finish::remove(&mut c, part));
+        }
     }
     commit(p, next, ctx)
 }

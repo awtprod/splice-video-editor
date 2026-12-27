@@ -8,6 +8,7 @@
 //! same frames at sequence size and hands them to `splice-media`'s encoder. See the crate README
 //! for the API and for what is not rendered yet.
 
+pub mod balance;
 pub mod camera_raw;
 pub mod caption_marks;
 pub mod captions;
@@ -31,6 +32,7 @@ mod render;
 pub mod roll;
 pub mod secondary;
 pub mod stabilize;
+pub mod sweep;
 mod text;
 pub mod title;
 pub mod track;

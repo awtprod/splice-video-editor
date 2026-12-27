@@ -170,6 +170,11 @@ fn default_of(field: &str) -> Option<Json> {
     })
 }
 
+/// A colour setting's name in a report.
+fn in_words(key: &str) -> &str {
+    if key == splice_model::grade::REFERENCE_KEYS { "keyframes of the tone" } else { key }
+}
+
 fn effect_line(label: &str) -> &'static str {
     match label {
         "crop" => "Crop (Resolve sizing crops are not written)",
@@ -1905,7 +1910,8 @@ impl<'w, 's> Writer<'w, 's> {
             return Ok(None);
         }
         if clip.get("enabled") != Some(&Json::Bool(false))
-            && clip.get("color").is_some_and(|c| !splice_model::secondary::hiding(c).is_empty())
+            && (splice_model::finish::hides(&Json::Object(clip.clone()))
+                || clip.get("color").is_some_and(|c| !splice_model::secondary::hiding(c).is_empty()))
         {
             self.report.uncovered.push(place.clone());
         }
@@ -2263,8 +2269,13 @@ impl<'w, 's> Writer<'w, 's> {
                 add(line, format!("{place} ({name})"));
             }
         }
-        if splice_model::finish::not_carried(&Json::Object(clip.clone())).is_some() {
-            add("Blur, sharpening and grain (Resolve effects are not written)", place.into());
+        let finish = splice_model::finish::shown(&Json::Object(clip.clone()));
+        if !finish.is_empty() {
+            let what = "Blur, glow, flip and the like (Resolve effects are not written)";
+            add(what, format!("{place} ({})", finish.join(", ")));
+        }
+        if splice_model::transition::not_carried(&Json::Object(clip.clone())).is_some() {
+            add("The way a wipe goes, its soft edge and a dip's colour", place.into());
         }
         if splice_model::denoise::not_carried(&Json::Object(clip.clone())).is_some() {
             add("Noise reduction (Resolve's own is not written)", place.into());
@@ -2289,6 +2300,7 @@ impl<'w, 's> Writer<'w, 's> {
             .filter(|k| {
                 let neutral = match COLOR_FIELDS.iter().find(|(f, _)| f == k) {
                     Some((_, v)) => Json::from(*v),
+                    None if splice_model::grade::is_key(k) => Json::from(0.0),
                     None => Json::Null,
                 };
                 !same(&color[*k], before_color.get(*k).unwrap_or(&neutral))
@@ -2304,7 +2316,7 @@ impl<'w, 's> Writer<'w, 's> {
         if !tone.is_empty() {
             add(
                 "Splice color adjustments (Resolve grades are not written)",
-                format!("{place} ({})", tone.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")),
+                format!("{place} ({})", tone.iter().map(|s| in_words(s)).collect::<Vec<_>>().join(", ")),
             );
         }
         if truthy(color.get("lut")) && !same(&color["lut"], before_color.get("lut").unwrap_or(&Json::Null)) {

@@ -210,6 +210,8 @@ pub enum Command {
     Turnover(Box<crate::interchange::AafSettings>),
     /// A clip's whole grade (`None`: no grade).
     SetColour(ClipId, Option<Box<splice_model::schema::ClipColor>>),
+    /// Takes a clip's grade off, with its keyframes.
+    ResetGrade(ClipId),
     /// A clip's colour with its keyframes (one edit: a change of its secondary corrections).
     SetGrade(ClipId, Box<crate::grade::GradeCopy>),
     /// The secondary corrections' eyedropper: the colour at fractions of the frame, for the
@@ -242,6 +244,31 @@ pub enum Command {
     Paste(Action, Option<u64>),
     /// Paste the copied grade on these clips (one undo step).
     PasteGrade(Vec<ClipId>),
+    /// Finds values of a clip's Basic controls that balance its picture ([`crate::balance_ui`]).
+    AutoColour(ClipId),
+    /// Finds values that bring `clip` near to how `to` looks.
+    MatchColour {
+        clip: ClipId,
+        to: ClipId,
+    },
+    /// Stops either.
+    StopBalance,
+    /// Keeps a clip's grade under a name ([`crate::grade_looks`]); `replace`: over the look of that name.
+    SaveLook {
+        clip: ClipId,
+        name: String,
+        replace: bool,
+    },
+    /// Puts a saved look on these clips (one undo step).
+    ApplyLook(Vec<ClipId>, String),
+    RenameLook {
+        from: String,
+        to: String,
+    },
+    DeleteLook(String),
+    /// Writes a clip's grade as it is at the playhead as a `.cube`; the second path is the file whose
+    /// replacement was confirmed.
+    ExportCube(ClipId, PathBuf, Option<PathBuf>),
     /// Read a `.cube` file as a clip's look.
     LoadLut(ClipId, PathBuf),
     /// A change of these clips' camera RAW settings (one undo step).
@@ -338,7 +365,7 @@ fn remember_command_paths(c: &Command) {
                 remember(q);
             }
         }
-        Command::ExportMarkers(p, q) => {
+        Command::ExportMarkers(p, q) | Command::ExportCube(_, p, q) => {
             remember(p);
             if let Some(q) = q {
                 remember(q);
@@ -780,6 +807,13 @@ impl SpliceApp {
                 })?;
                 self.note_uncovered(&before);
             }
+            Command::ResetGrade(id) => {
+                let before = self.doc.project().clone();
+                let none = crate::grade::GradeCopy { color: None, keys: Vec::new() };
+                self.edit(|p, c, _| crate::grade::edit_clip(p, &id, c, |clip| crate::grade::paste_grade(clip, &none)))?;
+                self.secondaries.let_go();
+                self.note_uncovered(&before);
+            }
             Command::SetGrade(id, g) => {
                 let at = self.moving_at(&id);
                 self.edit(|p, c, _| {
@@ -810,6 +844,14 @@ impl SpliceApp {
             Command::Analyse(id) => self.analyse(&id)?,
             Command::CancelAnalysis(id) => self.cancel_analysis(&id)?,
             Command::Track(e) => self.track_edit(e)?,
+            Command::AutoColour(id) => self.auto_colour(&id)?,
+            Command::MatchColour { clip, to } => self.match_colour(&clip, &to)?,
+            Command::StopBalance => self.stop_balance(),
+            Command::SaveLook { clip, name, replace } => self.save_look(&clip, &name, replace)?,
+            Command::ApplyLook(ids, name) => self.apply_look(ids, &name)?,
+            Command::RenameLook { from, to } => self.rename_look(&from, &to)?,
+            Command::DeleteLook(name) => self.delete_look(&name)?,
+            Command::ExportCube(id, path, replace) => self.export_cube(&id, &path, replace.as_deref())?,
             Command::CopyGrade(id) => {
                 let p = self.doc.project();
                 let c = p.clip(&id).cloned().ok_or("That clip is gone.")?;
@@ -819,28 +861,7 @@ impl SpliceApp {
             Command::Paste(a, others) => self.paste(a, others)?,
             Command::PasteGrade(ids) => {
                 let (g, footage) = self.colour.clipboard.clone().ok_or("Copy a grade first.")?;
-                // (A track is of one file's picture.)
-                let mut still = g.clone();
-                still.color.iter_mut().for_each(track::drop_windows);
-                let p0 = self.doc.project().clone();
-                let ids: Vec<ClipId> =
-                    ids.into_iter().filter(|i| p0.clip(i).is_some_and(|c| c.kind != ClipKind::Audio)).collect();
-                if ids.is_empty() {
-                    return Err("Select picture clips to paste the grade on.".into());
-                }
-                self.edit(|p, c, _| {
-                    let mut next = p.to_project();
-                    for id in &ids {
-                        if let Some(i) = next.clips.position(id) {
-                            let same = footage.is_some() && track::footage(p, &next.clips[i]) == footage;
-                            crate::grade::paste_grade(&mut next.clips.make_mut(i), if same { &g } else { &still });
-                        }
-                    }
-                    splice_model::edit::commit(p, next, c)
-                })?;
-                // (Another correction may have the number of the one in hand.)
-                self.secondaries.let_go();
-                self.note_uncovered(&p0);
+                let _ = self.put_grade(ids, &g, footage)?;
             }
             Command::LoadLut(id, path) => {
                 let lut = crate::grade::shared(crate::grade::read_cube(&path)?);

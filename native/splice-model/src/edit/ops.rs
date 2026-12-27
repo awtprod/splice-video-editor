@@ -211,6 +211,7 @@ pub fn split_clip_at(
     right.transition_duration = None;
     right.transition_match_name = None;
     right.transition_clock = None;
+    crate::transition::clear(&mut right);
     // How the sound comes in was chosen for the clip's cut, not for the one made here.
     if sound_choice(&right) {
         right.audio_transition = None;
@@ -554,6 +555,7 @@ pub(super) fn clear_range(
             c.transition_duration = None;
             c.transition_clock = None;
             c.transition_match_name = None;
+            crate::transition::clear(&mut c);
         }
     }
     drop_choices(base, source, &lost);
@@ -876,6 +878,7 @@ pub(super) fn base_clip(
         transition_duration: None,
         transition_before: None,
         transition_match_name: None,
+        transition_style: None,
         transition_clock: None,
         picture_dip: None,
         fade_clock: None,
@@ -1247,6 +1250,8 @@ pub struct ClipPatch {
     pub reverse: Option<bool>,
     /// New transition.
     pub transition: Option<Transition>,
+    /// The new transition's look (only with `transition`; without it, the plain one).
+    pub transition_style: Option<crate::transition::TransitionStyle>,
     /// New transition length.
     pub transition_duration: Option<Time>,
     /// New lead of the transition before the cut.
@@ -1270,13 +1275,17 @@ pub fn update_clip(p: &ValidProject, id: &str, patch: &ClipPatch, ctx: Ctx) -> O
     ensure_editable(p, clip, destination)?;
     let clear_dip = (clip.picture_dip.is_some() || clip.transition_clock.is_some())
         && (patch.transition.is_some() || patch.transition_duration.is_some());
+    let look = patch.transition.as_ref().and_then(|t| patch.transition_style.clone()?.tidy(t));
     let all_same = patch.start.is_none_or(|v| v == clip.start)
         && patch.duration.is_none_or(|v| v == clip.duration)
         && patch.source_in.is_none_or(|v| v == clip.source_in)
         && patch.track.is_none_or(|v| v == i64::from(clip.track.signed()))
         && patch.speed.is_none_or(|v| Some(v) == clip.speed)
         && patch.reverse.is_none_or(|v| Some(v) == clip.reverse)
-        && patch.transition.as_ref().is_none_or(|v| Some(v) == clip.transition.as_ref())
+        && patch
+            .transition
+            .as_ref()
+            .is_none_or(|v| Some(v) == clip.transition.as_ref() && look == clip.transition_style)
         && patch.transition_duration.is_none_or(|v| Some(v) == clip.transition_duration)
         && patch.transition_before.is_none_or(|v| Some(v) == clip.transition_before)
         && patch.color_label.as_ref().is_none_or(|v| Some(v) == clip.color_label.as_ref())
@@ -1346,6 +1355,7 @@ pub fn update_clip(p: &ValidProject, id: &str, patch: &ClipPatch, ctx: Ctx) -> O
         }
         if let Some(v) = &change.transition {
             target.transition = Some(v.clone());
+            target.transition_style = look.clone();
         }
         if let Some(v) = change.transition_duration {
             target.transition_duration = Some(v);
@@ -2111,6 +2121,7 @@ fn detach_audio(source: &mut Project, index: usize, ids: &mut Ids) -> Result<Cli
         transition_duration: None,
         transition_before: None,
         transition_match_name: None,
+        transition_style: None,
         transition_clock: None,
         picture_dip: None,
         keyframes: None,

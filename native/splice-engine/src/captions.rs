@@ -85,6 +85,8 @@ pub(crate) fn layers(seq: &Project, time: Time) -> impl Iterator<Item = LayerPla
             transform: TransformValues::IDENTITY,
             opacity: 1.0,
             gain: 1.0,
+            dip: None,
+            shift: [0.0; 2],
             crop: None,
             wipe: None,
             input: None,

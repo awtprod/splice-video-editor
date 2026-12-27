@@ -646,6 +646,9 @@ fn make_event(
                 "{label}: adjustment clip: its grade of the tracks beneath is not carried; export that grade as a .cube \
                  LUT from the Color section to rebuild it."
             ));
+            if let Some(note) = clip.get("color").and_then(splice_model::grade::not_carried) {
+                report.note(format!("{label}: {note}"));
+            }
             return None;
         }
         if s.nested || s.generator {
@@ -816,11 +819,17 @@ fn make_event(
     if !keyed.is_empty() {
         report.note(format!("{label}: its grade keyframes ({}) are not carried.", keyed.join(", ")));
     }
+    if let Some(note) = clip.get("color").and_then(splice_model::grade::not_carried) {
+        report.note(format!("{label}: {note}"));
+    }
     if let Some(note) = clip.get("color").and_then(splice_model::secondary::not_carried) {
         report.note(format!("{label}: {note}"));
     }
     // (An AAF holds sound, and a rendered movie as its picture: nothing hidden shows in it.)
     if let Some(note) = splice_model::finish::not_carried(&Json::Object(clip.clone())) {
+        report.note(format!("{label}: {note}"));
+    }
+    if let Some(note) = splice_model::transition::not_carried(&Json::Object(clip.clone())) {
         report.note(format!("{label}: {note}"));
     }
     if let Some(note) = splice_model::denoise::not_carried(&Json::Object(clip.clone())) {

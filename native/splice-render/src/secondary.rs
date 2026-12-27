@@ -115,7 +115,7 @@ fn arc(r: &Range) -> Option<(f32, f32)> {
 }
 
 /// Hue in turns of a colour with `max` and `max − min > 0`.
-fn hue(p: [f32; 3], high: f32, d: f32) -> f32 {
+pub(crate) fn hue(p: [f32; 3], high: f32, d: f32) -> f32 {
     let h = if high == p[0] {
         (p[1] - p[2]) / d
     } else if high == p[1] {

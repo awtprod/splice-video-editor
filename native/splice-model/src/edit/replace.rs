@@ -194,6 +194,7 @@ pub fn insert_freeze(
     held.transition_duration = None;
     held.transition_match_name = None;
     held.transition_clock = None;
+    crate::transition::clear(&mut held);
     held.markers = None;
     held.premiere_index = None;
     held.premiere_track = None;

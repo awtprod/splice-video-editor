@@ -1,4 +1,5 @@
-//! A clip's blur, sharpening and grain in the effect controls, and what a secondary correction
+//! A clip's flip, lens correction, luma key, blur, sharpening, mosaic, glow, vignette, grain and drop
+//! shadow in the effect controls, and what a secondary correction
 //! hides (a face, a number plate) on the colour page.
 //!
 //! What is hidden stays hidden wherever the program shows a clip: with the grade bypassed, on the
@@ -8,7 +9,7 @@
 use std::collections::HashSet;
 
 use egui::{RichText, Ui};
-use splice_model::schema::Clip;
+use splice_model::schema::{Clip, ClipKind};
 use splice_model::secondary::{self, Secondary};
 use splice_model::{ClipId, ValidProject, finish};
 
@@ -21,18 +22,41 @@ use crate::theme;
 /// slider's range and step.
 type Row = (&'static str, &'static str, (f64, f64), f64);
 
-/// Every value, in the panel's order. (The numbers beside the sliders take the model's full range.)
-const ROWS: [Row; 6] = [
+/// Every value, in the model's order. (The numbers beside the sliders take the model's full range.)
+const ROWS: [Row; 22] = [
+    ("lens.amount", "Lens correction", (-100.0, 100.0), 1.0),
+    ("lumaKey.low", "Darkest kept", (0.0, 100.0), 0.5),
+    ("lumaKey.high", "Brightest kept", (0.0, 100.0), 0.5),
+    ("lumaKey.softness", "Key softness", (0.0, 100.0), 0.5),
     ("blur.amount", "Blur", (0.0, 10.0), 0.05),
     ("sharpen.amount", "Sharpen", (0.0, 300.0), 1.0),
     ("sharpen.radius", "Detail size", (0.02, 0.5), 0.01),
     ("sharpen.threshold", "Threshold", (0.0, 10.0), 0.1),
+    ("mosaic.amount", "Mosaic", (0.0, 25.0), 0.1),
+    ("glow.amount", "Glow", (0.0, 200.0), 1.0),
+    ("glow.size", "Glow size", (0.1, 25.0), 0.1),
+    ("glow.threshold", "Glow threshold", (0.0, 100.0), 1.0),
+    ("vignette.amount", "Vignette", (-100.0, 100.0), 1.0),
+    ("vignette.size", "Vignette size", (0.0, 150.0), 1.0),
+    ("vignette.softness", "Vignette softness", (0.0, 100.0), 1.0),
+    ("vignette.roundness", "Vignette roundness", (-100.0, 100.0), 1.0),
     ("grain.amount", "Grain", (0.0, 100.0), 1.0),
     ("grain.size", "Grain size", (0.05, 1.0), 0.01),
+    ("shadow.opacity", "Shadow opacity", (0.0, 100.0), 1.0),
+    ("shadow.distance", "Shadow distance", (0.0, 25.0), 0.1),
+    ("shadow.angle", "Shadow angle", (0.0, 360.0), 1.0),
+    ("shadow.blur", "Shadow blur", (0.0, 10.0), 0.05),
 ];
 
-/// Each group's title, the model's name of it, and what its numbers mean.
-const GROUPS: [(&str, &str, &str); 3] = [
+/// Each group's title, the model's name of it, and what its numbers mean, in the panel's order: the
+/// first is beside the key on colour, and the stabiliser is between [`MIDDLE`] and the rest.
+const GROUPS: [(&str, &str, &str); 10] = [
+    (
+        "Luma key",
+        "lumaKey",
+        "Keeps what is as bright as these say and makes the rest transparent. Raise the darkest to take out a black \
+         background, lower the brightest to take out a white one.",
+    ),
     ("Blur", "blur", "The size is a part of the picture's height: it looks the same in HD and in UHD."),
     (
         "Sharpen",
@@ -41,7 +65,40 @@ const GROUPS: [(&str, &str, &str); 3] = [
          that noise is not sharpened.",
     ),
     ("Grain", "grain", "Film grain, new on every frame and the same in every export."),
+    ("Flip", "flip", "Masks, windows and the crop turn over with the picture: what they cover stays covered."),
+    (
+        "Lens correction",
+        "lens",
+        "Over 0 straightens lines that bulge outwards (a wide lens). Under 0 straightens lines that bend inwards.",
+    ),
+    (
+        "Mosaic",
+        "mosaic",
+        "Squares over the whole picture. To hide a face or a number plate only, use a correction with a window on the \
+         colour page.",
+    ),
+    (
+        "Glow",
+        "glow",
+        "What is brighter than the threshold shines over what is round it. The size is a part of the picture's height.",
+    ),
+    (
+        "Vignette",
+        "vignette",
+        "Under 0 darkens the edges, over 0 lightens them. Size 100 is the corners. Roundness 100 is a circle, -100 \
+         nearly a rectangle.",
+    ),
+    (
+        "Drop shadow",
+        "shadow",
+        "Shows where the clip is transparent or smaller than the frame. 0\u{b0} is up and 90\u{b0} to the right.",
+    ),
 ];
+
+/// Which of [`GROUPS`] are where in the panel.
+pub(crate) const KEY: std::ops::Range<usize> = 0..1;
+pub(crate) const MIDDLE: std::ops::Range<usize> = 1..4;
+pub(crate) const LAST: std::ops::Range<usize> = 4..10;
 
 /// The keyframeable values, as the interface's properties.
 pub(crate) fn props() -> impl Iterator<Item = (&'static str, &'static str, (f64, f64, f64))> {
@@ -53,10 +110,13 @@ pub(crate) fn field_of(prop: &str) -> Option<&'static str> {
     finish::parse_key(prop)
 }
 
-/// Takes off a clip what a colour picked from it must not have in it: its blur, sharpening and
-/// grain, and what its corrections hide (they select on the picture under it).
+/// Takes off a clip what a colour picked from it must not have in it: its blur, glow, grain and so
+/// on, and what its corrections hide (they select on the picture under it). Where its picture is
+/// stays: its flip and its lens correction.
 pub(crate) fn unfinished(c: &mut Clip) {
-    finish::PARTS.iter().for_each(|p| finish::remove(c, p));
+    let bypassed = c.effects.as_ref().is_some_and(|e| e.bypass == Some(true));
+    let stays = |part: &str| part == "flip" || (part == "lens" && !bypassed);
+    finish::PARTS.iter().filter(|p| !stays(p.0)).for_each(|p| finish::remove(c, p.0));
     for s in c.color.iter_mut().flat_map(|c| &mut c.secondaries).flatten() {
         s.set("blur", None);
         s.set("mosaic", None);
@@ -103,9 +163,10 @@ impl Hidden {
 }
 
 fn covered(p: &ValidProject) -> HashSet<ClipId> {
-    let hiding: Vec<_> = p.clips.iter().filter(|c| c.is_enabled() && splice_engine::secondary::hides(c)).collect();
+    // (A clip that is switched off has its thumbnails too; an adjustment clip that is covers nothing.)
+    let hiding: Vec<_> = p.clips.iter().filter(|c| splice_engine::secondary::hides(c)).collect();
     let mut out: HashSet<ClipId> = hiding.iter().map(|c| c.id.clone()).collect();
-    let above = hiding.iter().filter(|c| p.media_of(c).is_some_and(|m| m.adjustment == Some(true)));
+    let above = hiding.iter().filter(|c| c.is_enabled() && p.media_of(c).is_some_and(|m| m.adjustment == Some(true)));
     for a in above {
         let under = |c: &Clip| {
             c.track.index() < a.track.index() && c.start < a.start + a.duration && a.start < c.start + c.duration
@@ -115,24 +176,55 @@ fn covered(p: &ValidProject) -> HashSet<ClipId> {
     out
 }
 
+/// Whether an adjustment clip over `c` hides what it finds by its colour: it reads the picture with
+/// `c`'s grade.
+pub(crate) fn hidden_by_colour(p: &ValidProject, c: &Clip) -> bool {
+    p.clips.iter().any(|a| {
+        a.track.index() > c.track.index()
+            && a.start < c.start + c.duration
+            && c.start < a.start + a.duration
+            && a.is_enabled()
+            && p.media_of(a).is_some_and(|m| m.adjustment == Some(true))
+            && secondary::list(a).iter().any(|s| s.qualifier.is_some() && covers_some(a, s))
+    })
+}
+
+fn keys_of(c: &Clip, s: &Secondary, field: &str) -> Option<Vec<splice_model::schema::Keyframe>> {
+    let list = c.keyframes.as_ref().and_then(|k| k.get(&secondary::key(s.id, field)));
+    list.filter(|k| !k.is_empty()).cloned()
+}
+
+/// Whether a correction of `c` hides its selection at some time.
+fn covers_some(c: &Clip, s: &Secondary) -> bool {
+    let some = |f: &str| match keys_of(c, s, f) {
+        Some(k) => k.iter().any(|k| k.value > 0.0),
+        None => s.value(f).is_some_and(|v| v > 0.0),
+    };
+    s.is_on() && (some("blur") || some("mosaic"))
+}
+
+/// A clip's grade as its own colour ranges read the picture (bypassed or not: that changes nothing of
+/// what they hide).
+fn graded(c: &Clip) -> grade::GradeCopy {
+    let mut g = grade::copy_grade(c);
+    if let Some(c) = g.color.as_mut() {
+        c.grade.iter_mut().for_each(|g| g.bypass = None);
+        c.grade = c.grade.take().filter(|g| *g != Default::default());
+    }
+    grade::GradeCopy { color: grade::tidy(g.color), keys: g.keys }
+}
+
+/// A clip's grade as an adjustment clip over it reads the picture: none while it is bypassed.
+fn shown(c: &Clip) -> Option<grade::GradeCopy> {
+    let bypassed = c.color.as_ref().and_then(|c| c.grade.as_ref()).is_some_and(|g| g.bypass == Some(true));
+    (!bypassed).then(|| graded(c))
+}
+
 /// Whether everything `before` hides is certainly hidden in `after` too: each of its corrections
 /// that hide has one there of the same selection that hides as much. (What only looks different is
 /// taken for a difference.)
 fn still_hides(before: &Clip, after: &Clip) -> bool {
-    let keys = |c: &Clip, s: &Secondary, field: &str| {
-        let list = c.keyframes.as_ref().and_then(|k| k.get(&secondary::key(s.id, field)));
-        list.filter(|k| !k.is_empty()).cloned()
-    };
-    // A colour range selects on the graded picture: then it is the whole grade that must be the same
-    // (bypassed or not: that changes nothing of what is hidden).
-    let graded = |c: &Clip| {
-        let mut g = grade::copy_grade(c);
-        if let Some(c) = g.color.as_mut() {
-            c.grade.iter_mut().for_each(|g| g.bypass = None);
-            c.grade = c.grade.take().filter(|g| *g != Default::default());
-        }
-        (grade::tidy(g.color), g.keys)
-    };
+    let keys = keys_of;
     let covers = |a: &Secondary, b: &Secondary| {
         let mut placed = secondary::FIELDS.iter().map(|f| f.0).filter(|f| f.starts_with("window."));
         let window = |s: &Secondary| s.window.clone().filter(|w| w.enabled != Some(false));
@@ -148,35 +240,55 @@ fn still_hides(before: &Clip, after: &Clip) -> bool {
             && placed.all(|f| keys(before, a, f) == keys(after, b, f))
             && as_much("blur")
             && as_much("mosaic")
+            // (A colour range selects on the graded picture: then the whole grade must be the same.)
             && (a.qualifier.is_none() || graded(before) == graded(after))
     };
-    let hiding = |s: &&Secondary| {
-        let some = |f: &str| match keys(before, s, f) {
-            Some(k) => k.iter().any(|k| k.value > 0.0),
-            None => s.value(f).is_some_and(|v| v > 0.0),
-        };
-        s.is_on() && (some("blur") || some("mosaic"))
+    let mut hidden = secondary::list(before).iter().filter(|s| covers_some(before, s));
+    hidden.all(|a| secondary::list(after).iter().any(|b| covers(a, b))) && still_under_squares(before, after)
+}
+
+/// Whether a mosaic over the whole of `before` is as large in `after`.
+fn still_under_squares(before: &Clip, after: &Clip) -> bool {
+    let squares = |c: &Clip| {
+        let on = c.effects.as_ref().is_none_or(|e| e.bypass != Some(true));
+        let keys = c.keyframes.as_ref().and_then(|k| k.get(&format!("{}mosaic.amount", finish::PREFIX)));
+        let keys = keys.filter(|k| on && !k.is_empty()).cloned();
+        let value = c.finish.as_ref().and_then(|f| f.value("mosaic.amount")).filter(|_| on).unwrap_or(0.0);
+        match keys {
+            Some(k) if k.iter().any(|k| k.value > 0.0) => (Some(k), value),
+            Some(_) => (None, 0.0),
+            None => (None, value),
+        }
     };
-    let mut hidden = secondary::list(before).iter().filter(hiding);
-    hidden.all(|a| secondary::list(after).iter().any(|b| covers(a, b)))
+    let ((was, much), (is, now)) = (squares(before), squares(after));
+    let nothing = was.is_none() && much <= 0.0;
+    nothing || (was == is && (is.is_some() || now >= much))
 }
 
 /// Whether a clip's group of these is in use.
 fn used(c: &Clip, part: &str) -> bool {
-    let amount = format!("{part}.amount");
+    let value = |field: &str| {
+        let own = c.finish.as_ref().and_then(|f| f.value(field));
+        own.or(finish::field(field).map(|f| f.2)).unwrap_or(0.0)
+    };
     finish::is_keyed(c.keyframes.as_ref(), part)
-        || c.finish.as_ref().and_then(|f| f.value(&amount)).is_some_and(|v| v > 0.0)
+        || match part {
+            "flip" => c.finish.as_ref().is_some_and(|f| f.flips() != [false; 2]),
+            "lumaKey" => value("lumaKey.low") > 0.0 || value("lumaKey.high") < 100.0,
+            "shadow" => value("shadow.opacity") > 0.0,
+            _ => value(&format!("{part}.amount")) != 0.0,
+        }
 }
 
 impl SpliceApp {
-    /// The effect controls' groups "Blur", "Sharpen" and "Grain".
-    pub(crate) fn finish_ui(&mut self, ui: &mut Ui, clip: &Clip, fx: &ClipFx) {
-        for (title, part, about) in GROUPS {
-            let there = clip.finish.as_ref().is_some_and(|f| match part {
-                "blur" => f.blur.is_some(),
-                "sharpen" => f.sharpen.is_some(),
-                _ => f.grain.is_some(),
-            });
+    /// Some of the effect controls' groups ([`GROUPS`]).
+    pub(crate) fn finish_ui(&mut self, ui: &mut Ui, clip: &Clip, fx: &ClipFx, which: std::ops::Range<usize>) {
+        let none: &[&str] = match clip.kind {
+            ClipKind::Title => &finish::NOT_ON_TITLES,
+            _ if self.is_adjustment(clip) => &finish::NOT_ON_ADJUSTMENTS,
+            _ => &[],
+        };
+        for (title, part, about) in GROUPS[which].iter().copied().filter(|g| !none.contains(&g.1)) {
             let badge = used(clip, part).then(|| "on".to_string());
             Self::fx_group(ui, title, badge, false, |ui| {
                 for (field, _, range, step) in ROWS.iter().filter(|r| r.0.split('.').next() == Some(part)) {
@@ -205,6 +317,40 @@ impl SpliceApp {
                             }
                         }
                     }
+                    if part == "flip" {
+                        for (upright, label) in [(false, "Flip horizontally"), (true, "Flip vertically")] {
+                            let mut flips = own.flips();
+                            let tip =
+                                if upright { "Top and bottom change places" } else { "Left and right change places" };
+                            if ui.checkbox(&mut flips[usize::from(upright)], label).on_hover_text(tip).changed() {
+                                change(&|c| finish::edit(c, |f| f.set_flip(flips)));
+                            }
+                        }
+                    }
+                    if part == "lumaKey" {
+                        let mut on = own.luma_key.as_ref().is_some_and(|k| k.invert == Some(true));
+                        let tip = "What is as bright as this goes and the rest stays";
+                        if ui.checkbox(&mut on, "Reverse the key").on_hover_text(tip).changed() {
+                            change(&|c| {
+                                finish::edit(c, |f| {
+                                    f.luma_key.get_or_insert_with(Default::default).invert = on.then_some(true);
+                                });
+                            });
+                        }
+                    }
+                    if part == "shadow" {
+                        let now = own.shadow.as_ref().and_then(|s| s.color.as_deref());
+                        let now = now.and_then(splice_model::transition::hex).unwrap_or_default();
+                        let label = ui.label("Shadow colour").id;
+                        if let Some([r, g, b]) = crate::transition_look::colour_field(ui, "shadow-colour", now, label) {
+                            let to = Some(format!("#{r:02x}{g:02x}{b:02x}")).filter(|c| c != "#000000");
+                            change(&|c| {
+                                finish::edit(c, |f| {
+                                    f.shadow.get_or_insert_with(Default::default).color = to.clone();
+                                });
+                            });
+                        }
+                    }
                     if part == "grain" {
                         let grain = own.grain.clone().unwrap_or_default();
                         let mut colour = grain.color == Some(true);
@@ -225,8 +371,9 @@ impl SpliceApp {
                         }
                     }
                     let reset = egui::Button::new(format!("Reset {}", title.to_lowercase()));
-                    let keyed = finish::is_keyed(clip.keyframes.as_ref(), part);
-                    if ui.add_enabled(there || keyed, reset).clicked() {
+                    let mut bare = clip.clone();
+                    finish::remove(&mut bare, part);
+                    if ui.add_enabled(bare != *clip, reset).clicked() {
                         change(&|c| finish::remove(c, part));
                     }
                 });
@@ -305,23 +452,30 @@ impl SpliceApp {
     }
 
     /// Says so when clips that hid a part of their picture in `before` show it, or may show it,
-    /// after an edit that was about something else (a pasted or a reset grade, a look).
-    pub(crate) fn note_uncovered(&mut self, before: &ValidProject) {
+    /// after an edit that was about something else (a pasted or a reset grade, a look, a balance). Also
+    /// when an adjustment clip above hid it by a colour that this edit has changed.
+    pub(crate) fn note_uncovered(&mut self, before: &ValidProject) -> bool {
         let now = self.doc.project();
-        let shown = |c: &&Clip| now.clip(&c.id).is_some_and(|after| !still_hides(c, after));
+        let shown = |c: &&Clip| {
+            now.clip(&c.id).is_some_and(|after| {
+                !still_hides(c, after) || (hidden_by_colour(before, c) && self::shown(c) != self::shown(after))
+            })
+        };
         let clips: Vec<&Clip> = before.clips.iter().map(|c| &**c).filter(shown).collect();
         if clips.is_empty() {
-            return;
+            return false;
         }
         let which = if clips.len() == 1 { "a clip".into() } else { format!("{} clips", clips.len()) };
-        let gone = |c: &&Clip| now.clip(&c.id).is_some_and(|c| !splice_engine::secondary::hides(c));
+        let hides = splice_engine::secondary::hides;
+        let gone = |c: &&Clip| hides(c) && now.clip(&c.id).is_some_and(|c| !hides(c));
         self.notify_error(if clips.iter().any(gone) {
-            format!("What {which} hid is visible now: the hiding went with the old grade. Undo to have it back.")
+            format!("What {which} hid is visible now. Undo to have it back.")
         } else {
             format!(
                 "What {which} hid may be visible now: another place is hidden, or less of it. Undo to have it back."
             )
         });
+        true
     }
 }
 
@@ -335,6 +489,61 @@ mod tests {
         for (field, _, (low, high), _) in ROWS {
             let (min, max, neutral) = finish::field(field).unwrap();
             assert!(low >= min && high <= max && (low..=high).contains(&neutral), "{field}");
+        }
+    }
+
+    fn clips(finish: &serde_json::Value, more: &serde_json::Value) -> ValidProject {
+        let clip = |id: &str, media: &str, track: u32| serde_json::json!({"id": id, "mediaId": media, "type": "video", "track": track, "start": 0, "duration": 4, "in": 0});
+        let mut top = clip("top", "m", 2);
+        top["finish"] = finish.clone();
+        for (k, v) in more.as_object().unwrap() {
+            top[k] = v.clone();
+        }
+        let p = serde_json::json!({"name": "t", "width": 1280, "height": 720, "fps": 25, "media": [
+            {"id": "m", "name": "m", "src": "/m.mov", "type": "video", "duration": 30},
+            {"id": "adj", "name": "adj", "src": "", "type": "video", "duration": 30, "adjustment": true}],
+            "clips": [clip("low", "m", 1), top]});
+        ValidProject::check(splice_model::migrate::open_any(&p.to_string()).unwrap().project).unwrap()
+    }
+
+    /// The timeline draws the thumbnails of a clip that is switched off as well.
+    #[test]
+    fn a_hiding_clip_that_is_switched_off_keeps_its_thumbnails_covered() {
+        let mosaic = serde_json::json!({"mosaic": {"amount": 5}});
+        let of = |more: serde_json::Value| {
+            let mut v: Vec<_> = covered(&clips(&mosaic, &more)).into_iter().map(|c| c.to_string()).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(of(serde_json::json!({})), ["top"]);
+        assert_eq!(of(serde_json::json!({"enabled": false})), ["top"]);
+        assert_eq!(of(serde_json::json!({"mediaId": "adj"})), ["low", "top"]);
+        assert_eq!(of(serde_json::json!({"mediaId": "adj", "enabled": false})), ["top"], "it covers nothing");
+    }
+
+    /// A mosaic whose keyframes are all nothing hides nothing, and neither its going nor another's
+    /// coming is a warning.
+    #[test]
+    fn a_mosaic_of_nothing_hides_nothing() {
+        let of = |finish: serde_json::Value| {
+            clips(&finish, &serde_json::json!({})).clip(&ClipId::from("top")).unwrap().clone()
+        };
+        let keyed = |v: f64| {
+            of(serde_json::json!({"mosaic": {"amount": 5},
+                "keyframes": {"finish.mosaic.amount": [{"time": 0, "value": v}, {"time": 1, "value": 0}]}}))
+        };
+        let (none, still) = (of(serde_json::json!({})), of(serde_json::json!({"mosaic": {"amount": 5}})));
+        for (before, after, hidden) in [
+            (&keyed(0.0), &none, true),
+            (&none, &keyed(3.0), true),
+            (&none, &still, true),
+            (&still, &still, true),
+            (&keyed(3.0), &keyed(3.0), true),
+            (&keyed(3.0), &none, false),
+            (&still, &none, false),
+            (&still, &keyed(0.0), false),
+        ] {
+            assert_eq!(still_hides(before, after), hidden, "{:?} {:?}", before.keyframes, after.keyframes);
         }
     }
 }

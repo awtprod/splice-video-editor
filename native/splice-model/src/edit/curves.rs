@@ -445,7 +445,19 @@ pub fn window_points(points: &[Point], from: f64, to: f64) -> Vec<Point> {
 
 /// The grade controls, whose keys keep their endpoints when a clip is cut (the monitor blends
 /// graded pictures).
-pub const PRIMARY_COLOR_KEYS: [&str; 6] = ["brightness", "contrast", "saturation", "exposure", "temperature", "tint"];
+pub const PRIMARY_COLOR_KEYS: [&str; 11] = [
+    "brightness",
+    "contrast",
+    "saturation",
+    "exposure",
+    "temperature",
+    "tint",
+    "highlights",
+    "shadows",
+    "whites",
+    "blacks",
+    "vibrance",
+];
 
 /// `clipKeyframeWindow(keys, from, to)`: every property's keys for the window, re-based.
 pub fn clip_keyframe_window(keys: &Keyframes, from: Time, to: Time, rate: FrameRate) -> Keyframes {

@@ -6,6 +6,7 @@ use super::variants::{colours, frames, settings, window};
 use super::*;
 use crate::finish::{Blur, Grain, Sharpen};
 use crate::fx::{AdjustWindow, LayerFx};
+use crate::looks::{Glow, Lens, LumaKey, Vignette};
 
 const W: u32 = 64;
 const H: u32 = 36;
@@ -53,12 +54,17 @@ fn finishes() -> Vec<Option<Finish>> {
     let blur = Some(Blur { across: 0.1, up: 0.05 });
     let grain = Some(Grain { amount: 0.1, size: 0.05, colour: true, seed: [1, 2] });
     let sharpen = Some(Sharpen { amount: 1.0, radius: 0.05, threshold: 0.0 });
+    let glow = Some(Glow { amount: 0.5, size: 0.1, threshold: 0.5 });
+    let vignette = Some(Vignette { amount: -0.5, size: 0.7, softness: 0.4, roundness: 0.2 });
     vec![
         None,
         Some(Finish { blur, ..Default::default() }),
         Some(Finish { grain, ..Default::default() }),
         Some(Finish { sharpen, grain, ..Default::default() }),
         Some(Finish { sharpen, blur, ..Default::default() }),
+        Some(Finish { mosaic: 0.2, vignette, ..Default::default() }),
+        Some(Finish { blur, glow, grain, vignette, ..Default::default() }),
+        Some(Finish { sharpen, glow, ..Default::default() }),
     ]
 }
 
@@ -86,11 +92,21 @@ fn what_is_made_ahead_is_what_is_drawn_with() {
     for s in settings() {
         for (frame, scale) in [(&frames[0], 2.0), (&frames[1], 1.0), (&frames[0], 0.3), (&frames[2], 0.05)] {
             for (what, colour) in colours() {
-                for finish in finishes() {
+                for (n, finish) in finishes().into_iter().enumerate() {
                     let mut l = Layer::new(frame, Affine::scale(scale, scale));
                     l.colour = colour.clone();
                     l.finish = finish.clone();
                     l.fx = Some(LayerFx { masks: vec![window()], ..Default::default() });
+                    // Every other one with a shadow, at full opacity or less, and shaped.
+                    if n % 2 == 1 {
+                        let blur = if n % 4 == 1 { 0.5 } else { 8.0 };
+                        l.shadow = Some(Shadow { offset: [3.0, 2.0], blur, opacity: 0.5, colour: [0.1, 0.2, 0.3] });
+                        l.opacity = if n % 4 == 1 { 0.5 } else { 1.0 };
+                        l.dip = Some(([1.0; 3], 0.4));
+                        let fx = l.fx.as_mut().unwrap();
+                        fx.lens = Some(Lens { amount: 0.4 });
+                        fx.luma = Some(LumaKey { low: 0.1, high: 1.0, softness: 0.1, invert: false });
+                    }
                     let mut c = compositor(&gpu, s);
                     c.set_waits(false);
                     let mut ahead = Ahead::default();
@@ -136,7 +152,7 @@ fn a_shorter_shader_draws_the_same() {
             let mut c = compositor(&gpu, settings()[0]);
             let key = c.adjust_key(&colour, true);
             if longer {
-                let long = AdjustKey { graded: true, next: true, ..key };
+                let long = AdjustKey { graded: true, next: true, more: true, ..key };
                 assert!(long == key || long.source().len() > key.source().len());
                 let made = gpu.pipelines.make(&Want::Adjust(long)).unwrap();
                 c.finisher.held.map.insert(Want::Adjust(key), made);
@@ -153,7 +169,7 @@ fn a_shorter_shader_draws_the_same() {
         assert!(short == drawn(true), "{what}: another picture");
         compared += 1;
     }
-    assert_eq!(compared, 4);
+    assert_eq!(compared, 5);
 }
 
 /// A picture whose pipelines are not there is unfinished, says when it can go on, and is whole

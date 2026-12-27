@@ -12,9 +12,11 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use splice_model::edit::curves::{self, Point};
+use splice_model::grade::{TONE_MAX, TONE_MIN};
 use splice_model::schema::{Clip, ClipColor, ClipKind, Grade, Lut as ModelLut, Media};
 use splice_render::colour::{self as rc, GradeTables, HUE_SAT_SIZE, TABLE};
-use splice_render::{BlendMode, ColourChain, HdrPrimaries, HdrWheels, SignalCurve};
+use splice_render::tone::{MOST_BLACKS, MOST_HIGHLIGHTS, MOST_SHADOWS, MOST_WHITES};
+use splice_render::{BlendMode, ColourChain, HdrPrimaries, HdrWheels, HueCurves, SignalCurve, Tone};
 
 /// An HDR program: what an HDR master is written in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,7 +80,7 @@ pub fn hdr_master_check(
     let input = l.colour.as_ref().is_some_and(|c| c.input.is_some());
     if source != SourceLight::Sdr {
         let grade = clip.color.as_ref().and_then(|c| c.grade.as_ref());
-        if input || (!bypass && shaped(grade)) {
+        if input || (!bypass && (shaped(grade) || grade.is_some_and(Grade::has_curves))) {
             return Err(format!("Curves, hue vs saturation and input LUTs are graded in Rec. 709 SDR. {SDR}"));
         }
         return Ok(());
@@ -95,14 +97,20 @@ pub fn hdr_master_check(
 /// The legacy saturation matrix's luma weights (`color_grade.LUMA`).
 pub(crate) const LUMA: [f64; 3] = [0.213, 0.715, 0.072];
 /// Grade keyframe properties with their limits and defaults (`color_grade.ANIMATED`), in the
-/// order the reference looks for a segment's easing (`effects_engine.GRADE_KEYS`).
-pub const ANIMATED: [(&str, f64, f64, f64); 6] = [
+/// order the reference looks for a segment's easing (`effects_engine.GRADE_KEYS`), then Splice's own
+/// ([`splice_model::grade::TONE`]).
+pub const ANIMATED: [(&str, f64, f64, f64); 11] = [
     ("exposure", -4.0, 4.0, 0.0),
     ("temperature", -100.0, 100.0, 0.0),
     ("tint", -100.0, 100.0, 0.0),
     ("brightness", 0.0, 200.0, 100.0),
     ("contrast", 0.0, 200.0, 100.0),
     ("saturation", 0.0, 200.0, 100.0),
+    ("highlights", TONE_MIN, TONE_MAX, 0.0),
+    ("shadows", TONE_MIN, TONE_MAX, 0.0),
+    ("whites", TONE_MIN, TONE_MAX, 0.0),
+    ("blacks", TONE_MIN, TONE_MAX, 0.0),
+    ("vibrance", TONE_MIN, TONE_MAX, 0.0),
 ];
 /// Distinct grade keyframe times a clip may have (`color_grade.MAX_KEY_TIMES`).
 pub const MAX_KEY_TIMES: usize = 16;
@@ -231,29 +239,42 @@ pub fn curve_function(points: Option<&Vec<[f64; 2]>>) -> Option<impl Fn(f64) -> 
     if identity_curve(points) {
         return None;
     }
-    let p = points?;
-    let x: Vec<f64> = p.iter().map(|q| q[0]).collect();
-    let y: Vec<f64> = p.iter().map(|q| q[1]).collect();
-    let n = x.len();
-    if n < 2 {
+    smooth(points?)
+}
+
+/// The curve itself, whatever it does (`None`: fewer than two points).
+fn smooth(p: &[[f64; 2]]) -> Option<impl Fn(f64) -> f64 + use<>> {
+    if p.len() < 2 {
         return None;
     }
+    // (Points that all but lie over each other are one: a slope between them has no end.)
+    let mut points: Vec<[f64; 2]> = Vec::with_capacity(p.len());
+    for q in p {
+        if points.last().is_none_or(|l| q[0] - l[0] > 1e-9) {
+            points.push(*q);
+        }
+    }
+    let (x, y): (Vec<f64>, Vec<f64>) = points.iter().map(|q| (q[0], q[1])).unzip();
+    let n = x.len();
     let delta: Vec<f64> = (0..n - 1).map(|i| (y[i + 1] - y[i]) / (x[i + 1] - x[i])).collect();
     let mut slope = vec![0.0; n];
-    slope[0] = delta[0];
-    slope[n - 1] = delta[n - 2];
-    for i in 1..n - 1 {
+    if let (Some(first), Some(last)) = (delta.first(), delta.last()) {
+        slope[0] = *first;
+        slope[n - 1] = *last;
+    }
+    for i in 1..n.saturating_sub(1) {
         slope[i] = if delta[i - 1] * delta[i] <= 0.0 { 0.0 } else { (delta[i - 1] + delta[i]) / 2.0 };
     }
     for i in 0..n - 1 {
-        if delta[i] == 0.0 {
+        let a = slope[i] / delta[i];
+        let b = slope[i + 1] / delta[i];
+        let h = a * a + b * b;
+        // (Level, or as good as: the slopes over it are more than a number holds.)
+        if !h.is_finite() {
             slope[i] = 0.0;
             slope[i + 1] = 0.0;
             continue;
         }
-        let a = slope[i] / delta[i];
-        let b = slope[i + 1] / delta[i];
-        let h = a * a + b * b;
         if h > 9.0 {
             let t = 3.0 / h.sqrt();
             slope[i] = t * a * delta[i];
@@ -321,8 +342,14 @@ pub fn hue_of(r: f64, g: f64, b: f64) -> f64 {
 }
 
 fn hue_sat_function(points: Option<&Vec<[f64; 2]>>) -> Option<Box<dyn Fn(f64) -> f64>> {
-    let p = points?.clone();
-    if p.is_empty() || p.iter().all(|q| q[1] == 1.0) {
+    round(points.filter(|p| p.iter().any(|q| q[1] != 1.0))?)
+}
+
+/// A curve over the hues: straight from point to point, and from the last round to the first
+/// (`None`: no points).
+fn round(points: &[[f64; 2]]) -> Option<Box<dyn Fn(f64) -> f64>> {
+    let p = points.to_vec();
+    if p.is_empty() {
         return None;
     }
     if p.len() == 1 {
@@ -345,6 +372,58 @@ fn hue_sat_function(points: Option<&Vec<[f64; 2]>>) -> Option<Box<dyn Fn(f64) ->
         }
         p[0][1]
     }))
+}
+
+/// One of [`splice_model::grade::CURVES`] as it is drawn and shown (`None`: it changes nothing).
+pub fn grade_curve(c: &splice_model::grade::Curve, points: &[[f64; 2]]) -> Option<Box<dyn Fn(f64) -> f64>> {
+    match points {
+        _ if !c.works(points) => None,
+        _ if c.is_hue => round(points),
+        [one] => {
+            let v = one[1];
+            Some(Box::new(move |_| v))
+        }
+        _ => smooth(points).map(|f| Box::new(f) as Box<dyn Fn(f64) -> f64>),
+    }
+}
+
+/// The curves beside hue against saturation (`None`: they change nothing).
+fn hue_curves(g: Option<&Grade>) -> Option<HueCurves> {
+    let g = g.filter(|g| g.has_curves())?;
+    let made = |c: &splice_model::grade::Curve| {
+        let f = g.curve(c.field).and_then(|p| grade_curve(c, p));
+        table(|v| f.as_ref().map_or(c.neutral, |f| f(v)))
+    };
+    let [turn, brightness, by_brightness, by_saturation] = splice_model::grade::CURVES.each_ref().map(made);
+    Some(HueCurves { turn, brightness, by_brightness, by_saturation })
+}
+
+/// Tone and vibrance (`None`: neutral). `gains`: the exposure and white balance the signal still
+/// gets ([`Tone::gains`]).
+fn tone(c: &ClipColor, gains: [f64; 3]) -> Option<Tone> {
+    let v = |x: Option<f64>| x.filter(|v| v.is_finite()).unwrap_or(0.0).clamp(TONE_MIN, TONE_MAX) as f32 / 100.0;
+    let (highlights, vibrance) = (v(c.highlights), v(c.vibrance));
+    let (down, up) = MOST_HIGHLIGHTS;
+    let t = Tone {
+        gains: gains.map(|g| g as f32),
+        fit: 1.0,
+        most: splice_render::tone::NO_END,
+        blacks: v(c.blacks) * MOST_BLACKS,
+        shadows: v(c.shadows) * MOST_SHADOWS,
+        highlights: highlights * if highlights < 0.0 { down } else { up },
+        whites: v(c.whites) * MOST_WHITES,
+        // (Down it stops short: the last tenth is the saturation's.)
+        vibrance: vibrance * if vibrance < 0.0 { 0.9 } else { 1.0 },
+    };
+    (!t.is_neutral()).then_some(t)
+}
+
+/// Whether a clip has any of that at some time ([`ColourChain::more`]).
+fn has_more(clip: &Clip) -> bool {
+    let colour = clip.color.as_ref();
+    let keyed = |(name, _): (&str, _)| counted(clip, name).is_some_and(|l| !l.is_empty());
+    colour.is_some_and(|c| c.has_tone() || c.grade.as_ref().is_some_and(Grade::has_curves))
+        || splice_model::grade::TONE.into_iter().any(keyed)
 }
 
 fn clamp01(v: f64) -> f64 {
@@ -371,11 +450,42 @@ pub fn grade_tables(c: &ClipColor) -> GradeTables {
     let master = curve("master");
     let channels = [curve("red"), curve("green"), curve("blue")];
     let active = grade_active(grade);
+    // The tables end at 1. A picture made darker and then lifted by its tone is over that before
+    // the gains here, and is not to be cut for it: the tables then end at `reach`. That is where the
+    // tone and vibrance put what these tables cut without them (`cut_at`), and no further: a tone
+    // brings back nothing that brightness, contrast or the file's end cut off.
+    let mut tone = tone(c, gain);
+    let pre_at = |v: f64| f64::max(v * brightness, (v * brightness - pivot) * contrast + pivot);
+    // The way back through `pre`: before its contrast, and before its brightness. `cut_at`: the
+    // largest value that is under `end` all the way through it.
+    let soft = |end: f64| if contrast > 0.0 { (end - pivot) / contrast + pivot } else { f64::INFINITY };
+    let dark = |v: f64| if brightness > 0.0 { v / brightness } else { f64::INFINITY };
+    let cut_at = |end: f64| end.min(dark(end)).min(dark(soft(end))).max(0.0);
+    let reach = tone.as_mut().map_or(1.0, |t| {
+        let white = cut_at(1.0);
+        let lifted = gain.iter().map(|g| f64::from(t.curve((white * g) as f32)) / g).fold(0.0, f64::max);
+        let reach = lifted.max(pre_at(lifted)).max(1.0);
+        let most = cut_at(reach);
+        // Vibrance up strengthens the brightest channel; down it draws a channel to the luma, and
+        // one that white balance made weak is under it: by its small gain that is a lot here.
+        let vibrance = f64::from(t.vibrance);
+        let luma: f64 = LUMA.iter().zip(gain).map(|(l, g)| l * g).sum();
+        let drawn = |g: &f64| 1.0 - vibrance.min(0.0) * (luma / g - 1.0);
+        let vivid = 1.0 + splice_render::tone::MOST_VIBRANT * vibrance.max(0.0);
+        let vivid = most * gain.iter().map(drawn).fold(vivid, f64::max);
+        // (Over the last of these every channel is white, also where `pre` darkens it.)
+        let white = gain.iter().fold(1.0, |r, g| f64::max(r, 1.0 / g));
+        let whole = white.max(soft(white)).max(dark(soft(white)));
+        let reach = reach.max(vivid).max(pre_at(vivid)).min(whole);
+        (t.most, t.fit) = (most as f32, (1.0 / reach) as f32);
+        reach
+    });
+    let cut = |v: f64| v.clamp(0.0, reach);
     let pre = ((brightness, contrast) != (1.0, 1.0))
-        .then(|| table(|v| clamp01((clamp01(v * brightness) - pivot) * contrast + pivot)));
+        .then(|| table(|v| cut((cut(v * reach * brightness) - pivot) * contrast + pivot) / reach));
     let post_for = |ch: usize| -> Option<Vec<f32>> {
         let g = gain[ch];
-        if !active && g == 1.0 {
+        if !active && g == 1.0 && reach == 1.0 {
             return None;
         }
         let l = lift[ch] + lift[3];
@@ -385,7 +495,7 @@ pub fn grade_tables(c: &ClipColor) -> GradeTables {
         let curve = channels[ch].as_ref();
         let master = master.as_ref();
         Some(table(|value| {
-            let mut v = clamp01(value * g);
+            let mut v = clamp01(value * reach * g);
             if !active {
                 return v;
             }
@@ -426,7 +536,7 @@ pub fn grade_tables(c: &ClipColor) -> GradeTables {
         }
         out
     });
-    GradeTables { pre, matrix, post, hue_sat }
+    GradeTables { tone, pre, matrix, post, hue_sat, hue_curves: hue_curves(grade) }
 }
 
 pub(crate) fn saturation_matrix(s: f64) -> [[f32; 3]; 3] {
@@ -467,17 +577,26 @@ pub fn render_lut(l: &ModelLut) -> rc::Lut {
 pub fn has_colour_work(clip: &Clip, input: bool) -> bool {
     let Some(c) = &clip.color else { return input || !key_times(clip).is_empty() };
     let legacy = [c.brightness, c.contrast, c.saturation].iter().any(|v| v.is_some_and(|v| v != 100.0))
-        || [c.exposure, c.temperature, c.tint].iter().any(|v| v.is_some_and(|v| v != 0.0));
+        || [c.exposure, c.temperature, c.tint].iter().any(|v| v.is_some_and(|v| v != 0.0))
+        || c.has_tone();
     let look = c.lut.is_some() && c.lut_intensity.is_none_or(|i| i != 0.0);
-    legacy || look || grade_active(c.grade.as_ref()) || !key_times(clip).is_empty() || bypassed(c) || input
+    let curves = c.grade.as_ref().is_some_and(Grade::has_curves);
+    legacy || look || curves || grade_active(c.grade.as_ref()) || !key_times(clip).is_empty() || bypassed(c) || input
+}
+
+/// The keyframes of a grade property that count. Splice's own controls with none but neutral ones
+/// change nothing, and so not when the other controls' keyframes are mixed either.
+fn counted<'a>(clip: &'a Clip, name: &str) -> Option<&'a Vec<splice_model::schema::Keyframe>> {
+    let list = clip.keyframes.as_ref()?.get(name)?;
+    let own = splice_model::grade::TONE.iter().any(|t| t.0 == name);
+    (!own || list.iter().any(|k| k.value != 0.0)).then_some(list)
 }
 
 /// Clip-local times of the clip's grade keyframes (`color_grade.key_times`), sorted, distinct.
 pub fn key_times(clip: &Clip) -> Vec<f64> {
-    let Some(k) = &clip.keyframes else { return Vec::new() };
     let mut times: Vec<f64> = ANIMATED
         .iter()
-        .filter_map(|(name, ..)| k.get(*name))
+        .filter_map(|(name, ..)| counted(clip, name))
         .flatten()
         .map(|p| p.time.as_secs_f64())
         .filter(|t| t.is_finite())
@@ -528,7 +647,8 @@ pub fn colour_at(clip: &Clip, local: f64) -> ClipColor {
             "tint" => &mut c.tint,
             "brightness" => &mut c.brightness,
             "contrast" => &mut c.contrast,
-            _ => &mut c.saturation,
+            "saturation" => &mut c.saturation,
+            tone => c.tone_mut(tone).expect("one of the tone's"),
         };
         let own = field.filter(|v| v.is_finite()).unwrap_or(base);
         *field = Some(value_at(&p, local, own).clamp(low, high));
@@ -541,7 +661,7 @@ pub fn colour_at(clip: &Clip, local: f64) -> ClipColor {
 /// (`effects_engine.grade_segment_kind`), as the model's keyframe curves evaluate it.
 fn segment_weight(clip: &Clip, start: f64, u: f64) -> f64 {
     for (name, ..) in ANIMATED {
-        let p = ordered(clip, name);
+        let p = if counted(clip, name).is_some() { ordered(clip, name) } else { Vec::new() };
         if let Some(i) = p.iter().position(|q| q.time == start)
             && i + 1 < p.len()
         {
@@ -570,7 +690,8 @@ pub fn plan(clip: &Arc<Clip>, media: &[&Media], local: f64) -> Option<ColourPlan
     }
     let times = key_times(clip);
     let (a, b) = match times.as_slice() {
-        [] => (own, None),
+        // (With the neutral keyframes that are not counted.)
+        [] => (colour_at(clip, local), None),
         [t] => (colour_at(clip, *t), None),
         _ => {
             if local <= times[0] {
@@ -605,7 +726,8 @@ pub fn blend_mode(clip: &Clip) -> BlendMode {
 
 /// The reference's primary grade of an HDR source before its tone map: its static (not
 /// keyframed) brightness, contrast, saturation, exposure and white balance
-/// (`render_movie._hdr_static_color`, `_hdr_grade` with an SDR delivery).
+/// (`render_movie._hdr_static_color`, `_hdr_grade` with an SDR delivery). With Splice's tone and
+/// vibrance, keyframed or not: they are to have what the tone map takes away.
 pub fn hdr_primaries(clip: &Clip, c: &ClipColor) -> Option<HdrPrimaries> {
     if bypassed(c) {
         return None;
@@ -623,7 +745,9 @@ pub fn hdr_primaries(clip: &Clip, c: &ClipColor) -> Option<HdrPrimaries> {
     };
     let (b, k, sat) = legacy(&s);
     let g = gains(&s);
-    if (b, k, sat) == (1.0, 1.0, 1.0) && g == [1.0; 3] {
+    // (An exposure with keyframes comes after the tone map.)
+    let tone = tone(c, gains(&without_static_primaries(clip, c)));
+    if (b, k, sat) == (1.0, 1.0, 1.0) && g == [1.0; 3] && tone.is_none() {
         return None;
     }
     let slope_offset = ((b, k) != (1.0, 1.0)).then_some([(b * k) as f32, ((1.0 - k) * 0.5) as f32]);
@@ -631,6 +755,7 @@ pub fn hdr_primaries(clip: &Clip, c: &ClipColor) -> Option<HdrPrimaries> {
         slope_offset,
         saturation: (sat != 1.0).then(|| saturation_matrix(sat)),
         gains: g.map(|v| v as f32),
+        tone,
     })
 }
 
@@ -646,13 +771,18 @@ fn light_primaries(c: &ClipColor) -> HdrPrimaries {
         slope_offset: ((b, k) != (1.0, 1.0)).then_some([(b * k) as f32, ((1.0 - k) * pivot) as f32]),
         saturation: (sat != 1.0).then(|| saturation_matrix(sat)),
         gains: gains(c).map(|v| v as f32),
+        tone: tone(c, [1.0; 3]),
     }
 }
 
 /// The primaries of both keyframes for [`ColourChain::hdr`] and [`ColourChain::hdr_next`].
 fn light_pair(p: &ColourPlan) -> (Option<HdrPrimaries>, Option<HdrPrimaries>) {
-    let a = light_primaries(&p.a);
-    match p.b.as_ref().map(|(b, _)| light_primaries(b)) {
+    pair(p, light_primaries)
+}
+
+fn pair(p: &ColourPlan, of: impl Fn(&ClipColor) -> HdrPrimaries) -> (Option<HdrPrimaries>, Option<HdrPrimaries>) {
+    let a = of(&p.a);
+    match p.b.as_ref().map(|(b, _)| of(b)) {
         Some(b) if b != a => (Some(a), Some(b)),
         _ => ((a != HdrPrimaries::NEUTRAL).then_some(a), None),
     }
@@ -673,8 +803,8 @@ pub(crate) fn hdr_wheels(g: Option<&Grade>) -> Option<HdrWheels> {
     })
 }
 
-/// Removes the static primaries from an HDR source's grade (they run before the tone map; the
-/// keyframed ones run after it, with the rest of the grade).
+/// Removes the static primaries and the tone from an HDR source's grade (they run before the tone
+/// map; the keyframed primaries run after it, with the rest of the grade).
 fn without_static_primaries(clip: &Clip, c: &ClipColor) -> ClipColor {
     let keyed = |k: &str| clip.keyframes.as_ref().is_some_and(|m| m.get(k).is_some_and(|v| !v.is_empty()));
     let keep = |k: &str, v: Option<f64>| if keyed(k) { v } else { None };
@@ -685,6 +815,11 @@ fn without_static_primaries(clip: &Clip, c: &ClipColor) -> ClipColor {
         exposure: keep("exposure", c.exposure),
         temperature: keep("temperature", c.temperature),
         tint: keep("tint", c.tint),
+        highlights: None,
+        shadows: None,
+        whites: None,
+        blacks: None,
+        vibrance: None,
         ..c.clone()
     }
 }
@@ -726,7 +861,7 @@ pub fn build_chain(
     };
     let (hdr, hdr_next) = match source {
         SourceLight::Sdr => (None, None),
-        SourceLight::Hdr => (hdr_primaries(clip, &p.a), None),
+        SourceLight::Hdr => pair(p, |c| hdr_primaries(clip, c).unwrap_or(HdrPrimaries::NEUTRAL)),
         SourceLight::Camera => light_pair(p),
     };
     let chain = ColourChain {
@@ -738,6 +873,7 @@ pub fn build_chain(
         // A log source's keyframes are all in its primaries.
         next: p.b.as_ref().filter(|_| source != SourceLight::Camera).map(|(b, _)| grade_tables(&side(b))),
         moves: moves(clip, source),
+        more: has_more(clip),
         look,
         clamp: true,
     };
@@ -825,7 +961,8 @@ impl ChainCache {
         };
         let (hdr, hdr_next) = light_pair(p);
         let wheels = hdr_wheels(p.a.grade.as_ref());
-        let chain = ColourChain { hdr, hdr_next, wheels, look, clamp: false, ..Default::default() };
+        let chain =
+            ColourChain { hdr, hdr_next, wheels, look, clamp: false, more: has_more(clip), ..Default::default() };
         if chain.is_identity() {
             return Ok(None);
         }

@@ -1,5 +1,5 @@
 //! The colour page: the selected clip's grade (basic controls, lift/gamma/gain/offset wheels,
-//! curves, hue against saturation), its look LUT with intensity and a folder browser, bypass,
+//! curves, the curves over hue, brightness and saturation), its look LUT with intensity and a folder browser, bypass,
 //! copy and paste, grade keyframes, and a before/after split on the program monitor.
 //!
 //! A control being dragged shows its grade on the program monitor at once
@@ -10,6 +10,7 @@
 use std::path::PathBuf;
 
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Ui, vec2};
+use splice_model::grade::{CURVES, Curve};
 use splice_model::schema::{Clip, ClipColor, Grade};
 use splice_model::{ClipId, Time, ValidProject};
 
@@ -28,11 +29,30 @@ pub enum CurveKind {
     Green,
     Blue,
     HueSat,
+    /// One of `splice_model::grade::CURVES`.
+    Of(usize),
 }
 
 impl CurveKind {
-    pub const ALL: [CurveKind; 5] =
-        [CurveKind::Master, CurveKind::Red, CurveKind::Green, CurveKind::Blue, CurveKind::HueSat];
+    pub const ALL: [CurveKind; 9] = [
+        CurveKind::Master,
+        CurveKind::Red,
+        CurveKind::Green,
+        CurveKind::Blue,
+        CurveKind::HueSat,
+        CurveKind::Of(0),
+        CurveKind::Of(1),
+        CurveKind::Of(2),
+        CurveKind::Of(3),
+    ];
+    /// The model's description of a curve that reads a hue, brightness or saturation, but for hue
+    /// against saturation.
+    pub fn curve(self) -> Option<&'static Curve> {
+        match self {
+            CurveKind::Of(i) => CURVES.get(i),
+            _ => None,
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             CurveKind::Master => "Master",
@@ -40,6 +60,10 @@ impl CurveKind {
             CurveKind::Green => "Green",
             CurveKind::Blue => "Blue",
             CurveKind::HueSat => "Hue vs sat",
+            CurveKind::Of(0) => "Hue vs hue",
+            CurveKind::Of(1) => "Hue vs bright",
+            CurveKind::Of(2) => "Bright vs sat",
+            CurveKind::Of(_) => "Sat vs sat",
         }
     }
     /// The project's name for an RGB curve.
@@ -49,7 +73,7 @@ impl CurveKind {
             CurveKind::Red => Some("red"),
             CurveKind::Green => Some("green"),
             CurveKind::Blue => Some("blue"),
-            CurveKind::HueSat => None,
+            CurveKind::HueSat | CurveKind::Of(_) => None,
         }
     }
     fn colour(self) -> Color32 {
@@ -58,9 +82,53 @@ impl CurveKind {
             CurveKind::Red => Color32::from_rgb(232, 90, 90),
             CurveKind::Green => Color32::from_rgb(90, 200, 110),
             CurveKind::Blue => Color32::from_rgb(100, 140, 240),
-            CurveKind::HueSat => Color32::from_rgb(240, 196, 60),
+            CurveKind::HueSat | CurveKind::Of(_) => Color32::from_rgb(240, 196, 60),
         }
     }
+    /// What it does, for the button's tip.
+    fn tip(self) -> &'static str {
+        match self {
+            CurveKind::Master | CurveKind::Red | CurveKind::Green | CurveKind::Blue => {
+                "From left to right the picture's values, dark to bright; upwards what they become"
+            }
+            CurveKind::HueSat => "Make some colours stronger or weaker: the middle line changes nothing",
+            CurveKind::Of(0) => "Turn some colours into others, up to half way round the colour circle",
+            CurveKind::Of(1) => "Make some colours brighter or darker. Greys stay as they are",
+            CurveKind::Of(2) => "Make the dark or the bright parts of the picture more or less colourful",
+            CurveKind::Of(_) => "Make the pale or the strong colours more or less colourful",
+        }
+    }
+    /// A point in words: "hue 210°, 1.25 ×".
+    fn words(self, p: [f64; 2]) -> String {
+        let hue = |x: f64| format!("hue {:.0}°", x * 360.0);
+        match self.curve() {
+            _ if self == CurveKind::HueSat => format!("{}, {:.2} ×", hue(p[0]), p[1]),
+            Some(c) if c.changes == "degrees" => format!("{}, {:+.0}°", hue(p[0]), p[1]),
+            Some(c) if c.is_hue => format!("{}, {:.2} ×", hue(p[0]), p[1]),
+            Some(c) => format!("{} {:.2}, {:.2} ×", c.reads, p[0], p[1]),
+            None => format!("{:.2} to {:.2}", p[0], p[1]),
+        }
+    }
+}
+
+/// The hues along the bottom of a curve that reads them.
+fn hue_strip(painter: &egui::Painter, rect: Rect) {
+    const STEPS: usize = 60;
+    let top = rect.bottom() - 5.0;
+    let mut mesh = egui::Mesh::default();
+    for i in 0..=STEPS {
+        let t = i as f32 / STEPS as f32;
+        let colour: Color32 = egui::ecolor::Hsva::new(t.min(0.999), 0.75, 0.75, 1.0).into();
+        let x = rect.left() + rect.width() * t;
+        mesh.colored_vertex(Pos2::new(x, top), colour);
+        mesh.colored_vertex(Pos2::new(x, rect.bottom()), colour);
+        if i > 0 {
+            let n = 2 * i as u32;
+            mesh.add_triangle(n - 2, n - 1, n);
+            mesh.add_triangle(n - 1, n, n + 1);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 /// A wheel: (label, field, neutral, range, how far the wheel's edge moves a channel).
@@ -136,6 +204,12 @@ pub struct ColourPage {
     /// The before/after split's position (0..1 across the monitor), when on.
     pub split: Option<f32>,
     before_cache: Option<(ValidProject, ClipId, ValidProject)>,
+    /// Auto balance and shot match.
+    pub balance: crate::balance_ui::Balance,
+    /// The name of a look being typed.
+    pub naming: Option<crate::grade_looks::Naming>,
+    /// The saved looks, once they have been read.
+    pub(crate) looks: Option<Vec<crate::grade_looks::GradeLook>>,
     pub curve: CurveKind,
     /// The curve point being dragged.
     point: Option<usize>,
@@ -217,6 +291,9 @@ impl SpliceApp {
         }
         let ctx =
             splice_model::edit::ops::Ctx { time: self.doc.editor.time, selected: None, linking: false, block: None };
+        if crate::finish_ui::hidden_by_colour(shown, shown.clip(&id)?) {
+            return None;
+        }
         let made = grade::edit_clip(shown, &id, ctx, crate::finish_ui::without_grade).ok().flatten()?;
         self.colour.before_cache = Some((shown.clone(), id, made.clone()));
         Some(made)
@@ -286,7 +363,8 @@ impl SpliceApp {
                 self.pending.push(Command::PasteGrade(targets));
             }
             if ui.button("Reset grade").clicked() {
-                commit = Some(None);
+                self.colour.preview = None;
+                self.pending.push(Command::ResetGrade(id.clone()));
             }
             let mut split = self.colour.split.is_some();
             if ui
@@ -297,9 +375,15 @@ impl SpliceApp {
                 self.colour.split = split.then_some(0.5);
             }
         });
+        self.grade_looks_ui(ui, &clip);
         // (On a line of its own: a slider does not wrap, it would widen the panel past its edge.)
         if let Some(s) = self.colour.split.as_mut() {
             ui.add(egui::Slider::new(s, 0.0..=1.0).show_value(false));
+            if crate::finish_ui::hidden_by_colour(&p, &clip) {
+                let why = "No \"before\" is shown: an adjustment clip above hides a part of this clip by its colours, \
+                           and would not find them without the grade.";
+                ui.add(egui::Label::new(RichText::new(why).color(theme::WARN)).wrap());
+            }
         }
         ui.separator();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -307,6 +391,9 @@ impl SpliceApp {
             self.colour_order_ui(ui, &clip);
             // Basic controls, keyframeable.
             egui::CollapsingHeader::new("Basic").default_open(true).show(ui, |ui| {
+                if !self.is_adjustment(&clip) {
+                    self.balance_ui(ui, &clip);
+                }
                 ui.spacing_mut().slider_width = (ui.available_width() - 250.0).clamp(80.0, 220.0);
                 egui::Grid::new("colour-basic").num_columns(3).spacing([8.0, 4.0]).show(ui, |ui| {
                     for prop in PROPS.iter().filter(|p| p.group == Group::Grade) {
@@ -344,7 +431,8 @@ impl SpliceApp {
                                 edit: KeyEdit::Value(v),
                             });
                         }
-                        self.key_buttons(ui, &id, &clip, prop, local);
+                        // (Buttons that wrap keep their lines: in the row itself they would lie over the next one.)
+                        ui.vertical(|ui| self.key_buttons(ui, &id, &clip, prop, local));
                         ui.end_row();
                     }
                 });
@@ -370,13 +458,19 @@ impl SpliceApp {
             egui::CollapsingHeader::new("Curves").default_open(true).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for k in CurveKind::ALL {
-                        ui.selectable_value(&mut self.colour.curve, k, k.label());
+                        ui.selectable_value(&mut self.colour.curve, k, k.label()).on_hover_text(k.tip());
                     }
                 });
                 let g = grade_of(shown.as_ref());
                 if let Some((points, done)) = self.curve_ui(ui, &g) {
                     let mut g2 = g.clone();
-                    match self.colour.curve.key() {
+                    let kind = self.colour.curve;
+                    match kind.key() {
+                        None if let Some(c) = kind.curve() => {
+                            if let Some(list) = g2.curve_mut(c.field) {
+                                *list = (!points.is_empty()).then_some(points);
+                            }
+                        }
                         Some(key) => {
                             let mut curves = g2.curves.clone().unwrap_or_default();
                             if points.is_empty() {
@@ -557,13 +651,19 @@ impl SpliceApp {
     /// The curve editor. Returns the curve's new points and whether the change is finished.
     fn curve_ui(&mut self, ui: &mut Ui, g: &Grade) -> Option<(Vec<[f64; 2]>, bool)> {
         let kind = self.colour.curve;
-        let hue = kind == CurveKind::HueSat;
-        let mut points: Vec<[f64; 2]> = match kind.key() {
-            Some(k) => g.curves.as_ref().and_then(|c| c.get(k)).cloned().unwrap_or_default(),
-            None => g.hue_sat.clone().unwrap_or_default(),
+        let of = kind.curve();
+        // Those with a line in the middle that changes nothing; and those that read a hue.
+        let flat = kind == CurveKind::HueSat || of.is_some();
+        let hue = kind == CurveKind::HueSat || of.is_some_and(|c| c.is_hue);
+        let mut points: Vec<[f64; 2]> = match (kind.key(), of) {
+            (Some(k), _) => g.curves.as_ref().and_then(|c| c.get(k)).cloned().unwrap_or_default(),
+            (_, Some(c)) => g.curve(c.field).cloned().unwrap_or_default(),
+            _ => g.hue_sat.clone().unwrap_or_default(),
         };
         let side = ui.available_width().clamp(120.0, 260.0);
-        let (rect, r) = ui.allocate_exact_size(vec2(side, side * if hue { 0.6 } else { 1.0 }), Sense::click_and_drag());
+        let (rect, r) =
+            ui.allocate_exact_size(vec2(side, side * if flat { 0.6 } else { 1.0 }), Sense::click_and_drag());
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, format!("Curve {}", kind.label())));
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 2.0, theme::PANEL2);
         for i in 1..4 {
@@ -572,20 +672,31 @@ impl SpliceApp {
             painter.line_segment([rect.lerp_inside(vec2(f, 0.0)), rect.lerp_inside(vec2(f, 1.0))], gl);
             painter.line_segment([rect.lerp_inside(vec2(0.0, f)), rect.lerp_inside(vec2(1.0, f))], gl);
         }
-        // Screen <-> curve: y is output (0..1) or saturation (0..2).
-        let ymax = if hue { 2.0 } else { 1.0 };
-        let to_screen = |p: [f64; 2]| rect.lerp_inside(vec2(p[0] as f32, 1.0 - (p[1] / ymax) as f32));
+        if hue {
+            hue_strip(&painter, rect);
+        }
+        // Screen <-> curve: y is output (0..1), a factor (0..2) or a turn of the hue.
+        let (low, high) = of.map_or((0.0, if hue { 2.0 } else { 1.0 }), |c| (c.low, c.high));
+        let neutral = of.map_or(1.0, |c| c.neutral);
+        let to_screen = |p: [f64; 2]| rect.lerp_inside(vec2(p[0] as f32, 1.0 - ((p[1] - low) / (high - low)) as f32));
         let from_screen = |s: Pos2| {
             let v = (s - rect.min) / rect.size();
-            [f64::from(v.x.clamp(0.0, 1.0)), f64::from((1.0 - v.y).clamp(0.0, 1.0)) * ymax]
+            [f64::from(v.x.clamp(0.0, 1.0)), low + f64::from((1.0 - v.y).clamp(0.0, 1.0)) * (high - low)]
         };
         // The drawn curve.
         let base: Vec<[f64; 2]> = if points.is_empty() {
-            if hue { vec![[0.0, 1.0], [0.999, 1.0]] } else { vec![[0.0, 0.0], [1.0, 1.0]] }
+            match (flat, hue) {
+                (true, true) => vec![[0.0, neutral], [0.999, neutral]],
+                (true, false) => vec![[0.0, neutral], [1.0, neutral]],
+                _ => vec![[0.0, 0.0], [1.0, 1.0]],
+            }
         } else {
             points.clone()
         };
-        let shape: Vec<Pos2> = if hue || points.len() < 2 {
+        let shape: Vec<Pos2> = if let Some(f) = of.and_then(|c| splice_engine::colour::grade_curve(c, &points)) {
+            // (More steps than the others: a turned hue may go from edge to edge.)
+            (0..=128).map(|i| f64::from(i) / 128.0).map(|x| to_screen([x, f(x).clamp(low, high)])).collect()
+        } else if flat || points.len() < 2 {
             base.iter().map(|p| to_screen(*p)).collect()
         } else {
             let f = splice_engine::colour::curve_function(Some(&points));
@@ -600,10 +711,17 @@ impl SpliceApp {
         for p in &points {
             painter.circle_filled(to_screen(*p), 4.0, kind.colour());
         }
+        if flat && let Some(pos) = r.hover_pos().or(r.interact_pointer_pos()) {
+            let at = self.colour.point.and_then(|i| points.get(i).copied()).unwrap_or_else(|| from_screen(pos));
+            let font = egui::FontId::proportional(11.0);
+            let corner = rect.left_top() + vec2(6.0, 4.0);
+            painter.text(corner, egui::Align2::LEFT_TOP, kind.words(at), font, theme::MUTED);
+        }
         let near = |pos: Pos2, pts: &[[f64; 2]]| pts.iter().position(|p| to_screen(*p).distance(pos) < 8.0);
         let mut changed = None;
+        // (Where the button went down: a quick hand is past the point when the drag is one.)
         if r.drag_started()
-            && let Some(pos) = r.interact_pointer_pos()
+            && let Some(pos) = ui.input(|i| i.pointer.press_origin())
         {
             self.colour.point = near(pos, &points);
         }
@@ -633,8 +751,8 @@ impl SpliceApp {
             && let Some(i) = near(pos, &points)
         {
             points.remove(i);
-            // A one-point curve is refused by the model: one left goes too.
-            if points.len() < 2 {
+            // One point of a channel's curve is refused by the model: it goes too.
+            if points.len() < 2 && kind.key().is_some() {
                 points.clear();
             }
             changed = Some((points.clone(), true));

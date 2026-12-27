@@ -416,6 +416,16 @@ pub struct ClipColor {
     pub temperature: Option<f64>,
     /// White balance tint, -100 to 100.
     pub tint: Option<f64>,
+    /// The bright part of the picture darker or lighter, -100 to 100 ([`crate::grade`]).
+    pub highlights: Option<f64>,
+    /// The dark part darker or lighter, -100 to 100.
+    pub shadows: Option<f64>,
+    /// The end next to white, -100 to 100.
+    pub whites: Option<f64>,
+    /// The end next to black, -100 to 100.
+    pub blacks: Option<f64>,
+    /// Saturation that goes to weak colours first and spares skin, -100 to 100.
+    pub vibrance: Option<f64>,
     /// The primary grade (wheels, curves, hue vs saturation).
     pub grade: Option<Grade>,
     /// A creative LUT.
@@ -450,6 +460,14 @@ pub struct Grade {
     pub curves: Option<indexmap::IndexMap<String, Vec<[f64; 2]>>>,
     /// Hue vs saturation: up to 16 `[hue 0-1, saturation 0-2]` points.
     pub hue_sat: Option<Vec<[f64; 2]>>,
+    /// Hue vs hue: up to 16 `[hue 0-1, degrees -180 to 180]` points ([`crate::grade::CURVES`]).
+    pub hue_hue: Option<Vec<[f64; 2]>>,
+    /// Hue vs brightness: `[hue 0-1, factor 0-2]`.
+    pub hue_brightness: Option<Vec<[f64; 2]>>,
+    /// Brightness vs saturation: `[brightness 0-1, factor 0-2]`.
+    pub brightness_sat: Option<Vec<[f64; 2]>>,
+    /// Saturation vs saturation: `[saturation 0-1, factor 0-2]`.
+    pub sat_sat: Option<Vec<[f64; 2]>>,
     /// Unknown fields.
     #[serde(flatten)]
     pub extra: Extra,
@@ -787,6 +805,8 @@ pub struct Clip {
     pub transition_before: Option<Time>,
     /// Premiere's transition identifier.
     pub transition_match_name: Option<String>,
+    /// Which way it goes, how soft and in what colour ([`crate::transition`]).
+    pub transition_style: Option<crate::transition::TransitionStyle>,
     /// A retimed transition's clock.
     pub transition_clock: Option<Clock>,
     /// A picture dip's clock.

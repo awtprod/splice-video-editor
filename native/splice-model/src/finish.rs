@@ -1,4 +1,4 @@
-//! A clip's blur, sharpening and film grain.
+//! A clip's blur, sharpening and film grain, and its other effects ([`parts`]).
 //!
 //! The reference application has none, and refuses an effect or a keyframe it does not know. They
 //! are therefore in a field of their own beside the clip's effects (`finish`), which it leaves as
@@ -17,6 +17,9 @@ use crate::js::{self, array, finite, get, has, nullish, plain_object, string};
 use crate::schema::{Clip, Extra, Keyframes};
 use crate::validate::features;
 
+mod parts;
+pub use parts::{Flip, Glow, Lens, LumaKey, Mosaic, Shadow, Vignette};
+
 /// What a keyframe list's name begins with.
 pub const PREFIX: &str = "finish.";
 /// Where a project in the reference's form keeps the keyframes, in `finish`.
@@ -24,9 +27,10 @@ pub const REFERENCE_KEYS: &str = "keyframes";
 /// Keyframes of one value (as the effects').
 const MAX_KEYS: usize = 100;
 
-/// Blur, sharpening and grain.
+/// Blur, sharpening, grain and the other effects.
 #[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Finish {
     /// Blur of the whole picture.
     pub blur: Option<Blur>,
@@ -34,6 +38,20 @@ pub struct Finish {
     pub sharpen: Option<Sharpen>,
     /// Film grain.
     pub grain: Option<Grain>,
+    /// Mirrored.
+    pub flip: Option<Flip>,
+    /// Lens correction.
+    pub lens: Option<Lens>,
+    /// The key on brightness.
+    pub luma_key: Option<LumaKey>,
+    /// Squares over the whole picture.
+    pub mosaic: Option<Mosaic>,
+    /// Glow.
+    pub glow: Option<Glow>,
+    /// Darker or lighter edges.
+    pub vignette: Option<Vignette>,
+    /// Drop shadow.
+    pub shadow: Option<Shadow>,
     /// Unknown fields.
     #[serde(flatten)]
     pub extra: Extra,
@@ -90,17 +108,44 @@ pub struct Grain {
 
 /// The values that can be keyframed: (name, low, high, default). The names are the keyframe
 /// lists', without [`PREFIX`].
-pub const FIELDS: [(&str, f64, f64, f64); 6] = [
+pub const FIELDS: [(&str, f64, f64, f64); 22] = [
+    ("lens.amount", -100.0, 100.0, 0.0),
+    ("lumaKey.low", 0.0, 100.0, 0.0),
+    ("lumaKey.high", 0.0, 100.0, 100.0),
+    ("lumaKey.softness", 0.0, 100.0, 10.0),
     ("blur.amount", 0.0, 25.0, 0.0),
     ("sharpen.amount", 0.0, 500.0, 0.0),
     ("sharpen.radius", 0.02, 2.0, 0.1),
     ("sharpen.threshold", 0.0, 25.0, 1.0),
+    ("mosaic.amount", 0.0, 25.0, 0.0),
+    ("glow.amount", 0.0, 200.0, 0.0),
+    ("glow.size", 0.1, 25.0, 3.0),
+    ("glow.threshold", 0.0, 100.0, 60.0),
+    ("vignette.amount", -100.0, 100.0, 0.0),
+    ("vignette.size", 0.0, 150.0, 75.0),
+    ("vignette.softness", 0.0, 100.0, 50.0),
+    ("vignette.roundness", -100.0, 100.0, 0.0),
     ("grain.amount", 0.0, 100.0, 0.0),
     ("grain.size", 0.05, 2.0, 0.15),
+    ("shadow.opacity", 0.0, 100.0, 0.0),
+    ("shadow.distance", 0.0, 25.0, 1.5),
+    ("shadow.angle", 0.0, 360.0, 135.0),
+    ("shadow.blur", 0.0, 10.0, 1.0),
 ];
 
-/// The parts, each reset by itself.
-pub const PARTS: [&str; 3] = ["blur", "sharpen", "grain"];
+/// The parts, each reset by itself: (name in a file, what it is called).
+pub const PARTS: [(&str, &str); 10] = [
+    ("flip", "flip"),
+    ("lens", "lens correction"),
+    ("lumaKey", "luma key"),
+    ("blur", "blur"),
+    ("sharpen", "sharpening"),
+    ("mosaic", "mosaic"),
+    ("glow", "glow"),
+    ("vignette", "vignette"),
+    ("grain", "grain"),
+    ("shadow", "drop shadow"),
+];
 
 /// The field a keyframe list's name says (`None`: not one of these).
 pub fn parse_key(name: &str) -> Option<&'static str> {
@@ -137,7 +182,7 @@ impl Finish {
             ("sharpen", "threshold") => &mut self.sharpen.get_or_insert_with(Default::default).threshold,
             ("grain", "amount") => &mut self.grain.get_or_insert_with(Default::default).amount,
             ("grain", "size") => &mut self.grain.get_or_insert_with(Default::default).size,
-            _ => return None,
+            _ => return self.part_slot(part, name),
         })
     }
 
@@ -146,6 +191,13 @@ impl Finish {
         self.blur = self.blur.take().filter(|p| *p != Blur::default());
         self.sharpen = self.sharpen.take().filter(|p| *p != Sharpen::default());
         self.grain = self.grain.take().filter(|p| *p != Grain::default());
+        self.flip = self.flip.take().filter(|p| *p != Flip::default());
+        self.lens = self.lens.take().filter(|p| *p != Lens::default());
+        self.luma_key = self.luma_key.take().filter(|p| *p != LumaKey::default());
+        self.mosaic = self.mosaic.take().filter(|p| *p != Mosaic::default());
+        self.glow = self.glow.take().filter(|p| *p != Glow::default());
+        self.vignette = self.vignette.take().filter(|p| *p != Vignette::default());
+        self.shadow = self.shadow.take().filter(|p| *p != Shadow::default());
     }
 }
 
@@ -164,6 +216,13 @@ pub fn remove(c: &mut Clip, part: &str) {
         "blur" => f.blur = None,
         "sharpen" => f.sharpen = None,
         "grain" => f.grain = None,
+        "flip" => f.flip = None,
+        "lens" => f.lens = None,
+        "lumaKey" => f.luma_key = None,
+        "mosaic" => f.mosaic = None,
+        "glow" => f.glow = None,
+        "vignette" => f.vignette = None,
+        "shadow" => f.shadow = None,
         _ => {}
     });
     if let Some(k) = c.keyframes.as_mut() {
@@ -174,6 +233,11 @@ pub fn remove(c: &mut Clip, part: &str) {
     }
 }
 
+/// The parts a title has no use for (its picture is its text).
+pub const NOT_ON_TITLES: [&str; 4] = ["flip", "lens", "lumaKey", "vignette"];
+/// The parts an adjustment clip has no use for (it has no picture).
+pub const NOT_ON_ADJUSTMENTS: [&str; 4] = ["flip", "lens", "lumaKey", "shadow"];
+
 /// Whether a clip has keyframes of `part`.
 pub fn is_keyed(k: Option<&Keyframes>, part: &str) -> bool {
     k.into_iter()
@@ -181,20 +245,55 @@ pub fn is_keyed(k: Option<&Keyframes>, part: &str) -> bool {
         .any(|(n, l)| !l.is_empty() && parse_key(n).is_some_and(|f| f.split('.').next() == Some(part)))
 }
 
-/// What an exchange report says of a clip's blur, sharpening and grain, after the clip's name
-/// (`None`: the clip, in the reference's form, has none that show).
-pub fn not_carried(clip: &Value) -> Option<String> {
-    let finish = get(clip, "finish").filter(|f| plain_object(Some(f)).is_some())?;
+/// Whether a field alone makes its part show (the others say how).
+fn shows_by(field: &str) -> bool {
+    field.ends_with(".amount") || matches!(field, "lumaKey.low" | "lumaKey.high" | "shadow.opacity")
+}
+
+/// Whether a part in the reference's form does anything.
+fn shows(p: &Value, part: &str) -> bool {
+    let of = |name: &str| finite(get(p, name));
+    match part {
+        "flip" => ["horizontal", "vertical"].iter().any(|n| js::boolean(get(p, n)) == Some(true)),
+        "lumaKey" => of("low").is_some_and(|n| n > 0.0) || of("high").is_some_and(|n| n < 100.0),
+        "shadow" => of("opacity").is_some_and(|n| n > 0.0),
+        _ => of("amount").is_some_and(|n| n != 0.0),
+    }
+}
+
+/// Whether a clip in the reference's form hides its whole picture under a mosaic: an exchange report
+/// says so first, as it does of the parts a correction hides.
+pub fn hides(clip: &Value) -> bool {
+    let Some(finish) = get(clip, "finish").filter(|f| plain_object(Some(f)).is_some()) else { return false };
+    let keys = get(finish, REFERENCE_KEYS).and_then(|k| array(get(k, "finish.mosaic.amount")));
+    let bypass = get(clip, "effects").and_then(|e| js::boolean(get(e, "bypass"))) == Some(true);
+    !bypass
+        && match keys.filter(|k| !k.is_empty()) {
+            Some(k) => k.iter().any(|p| finite(get(p, "value")).is_some_and(|n| n > 0.0)),
+            None => get(finish, "mosaic").is_some_and(|p| shows(p, "mosaic")),
+        }
+}
+
+/// What of these a clip in the reference's form shows, as [`PARTS`] calls them.
+pub fn shown(clip: &Value) -> Vec<&'static str> {
+    let Some(finish) = get(clip, "finish").filter(|f| plain_object(Some(f)).is_some()) else { return Vec::new() };
     let keys = get(finish, REFERENCE_KEYS).and_then(|k| plain_object(Some(k)));
-    let used: Vec<&str> = [("blur", "blur"), ("sharpen", "sharpening"), ("grain", "grain")]
+    PARTS
         .into_iter()
         .filter(|(part, _)| {
-            let own = get(finish, part).and_then(|p| finite(get(p, "amount"))).is_some_and(|n| n > 0.0);
-            let name = format!("{PREFIX}{part}.amount");
-            own || keys.and_then(|k| array(k.get(&name))).is_some_and(|l| !l.is_empty())
+            let own = get(finish, part).is_some_and(|p| shows(p, part));
+            let keyed = |f: &&(&str, f64, f64, f64)| f.0.split('.').next() == Some(part) && shows_by(f.0);
+            let mut keyed = FIELDS.iter().filter(keyed).map(|f| format!("{PREFIX}{}", f.0));
+            own || keyed.any(|name| keys.and_then(|k| array(k.get(&name))).is_some_and(|l| !l.is_empty()))
         })
         .map(|(_, word)| word)
-        .collect();
+        .collect()
+}
+
+/// What an exchange report says of a clip's effects of this list, after the clip's name (`None`: the
+/// clip, in the reference's form, has none that show).
+pub fn not_carried(clip: &Value) -> Option<String> {
+    let used = shown(clip);
     let (last, first) = used.split_last()?;
     let words = if first.is_empty() { (*last).to_string() } else { format!("{} and {last}", first.join(", ")) };
     Some(format!("its {words} {} not carried.", if first.is_empty() { "is" } else { "are" }))
@@ -208,9 +307,9 @@ pub fn validate(finish: &Value) -> Result<(), String> {
         return Ok(());
     }
     if plain_object(Some(finish)).is_none() {
-        return Err("Invalid blur, sharpening and grain: not an object.".into());
+        return Err("Invalid effects of a clip: its finish is not an object.".into());
     }
-    for (part, word) in [("blur", "blur"), ("sharpen", "sharpening"), ("grain", "grain")] {
+    for (part, word) in PARTS {
         let bad = |m: String| Err(format!("Invalid {word}: {m}."));
         let Some(p) = get(finish, part).filter(|p| !p.is_null()) else { continue };
         if plain_object(Some(p)).is_none() {
@@ -225,8 +324,14 @@ pub fn validate(finish: &Value) -> Result<(), String> {
         if has(p, "direction") && !string(get(p, "direction")).is_some_and(|d| DIRECTIONS.contains(&d)) {
             return bad("the direction is both, across or up".into());
         }
-        if has(p, "color") && js::boolean(get(p, "color")).is_none() {
-            return bad("color must be true or false".into());
+        if part == "shadow" {
+            if has(p, "color") && string(get(p, "color")).and_then(crate::transition::hex).is_none() {
+                return bad("the color is written #rrggbb".into());
+            }
+        } else if let Some(name) =
+            ["color", "invert", "horizontal", "vertical"].iter().find(|n| has(p, n) && js::boolean(get(p, n)).is_none())
+        {
+            return bad(format!("{name} must be true or false"));
         }
         let whole = |n: f64| n.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&n);
         if has(p, "seed") && !finite(get(p, "seed")).is_some_and(whole) {
@@ -237,7 +342,7 @@ pub fn validate(finish: &Value) -> Result<(), String> {
     if nullish(keys) {
         return Ok(());
     }
-    let bad = |m: &str| Err(format!("Invalid blur, sharpening and grain: {m}."));
+    let bad = |m: &str| Err(format!("Invalid effects of a clip (finish): {m}."));
     let Some(object) = plain_object(keys) else { return bad("its keyframes") };
     for (name, points) in object {
         let Some((low, high, _)) = parse_key(name).and_then(field) else {

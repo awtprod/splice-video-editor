@@ -426,7 +426,7 @@ impl Engine {
     }
 }
 
-/// What someone may well do next to a clip: grade it, correct a part of it, hide a part.
+/// What someone may well do next to a clip: grade it (with tone or hue curves too), correct a part of it, hide a part.
 fn likely_colours() -> Vec<(Option<LayerColour>, Option<splice_render::Finish>)> {
     use splice_render::secondary::{Correction, Secondaries, Secondary};
     let some = Secondary {
@@ -443,8 +443,10 @@ fn likely_colours() -> Vec<(Option<LayerColour>, Option<splice_render::Finish>)>
         let secondaries = one.map(|s| Arc::new(Secondaries { list: vec![s], ..Default::default() }));
         (Some(LayerColour { chain, mix: 0.0, secondaries }), None)
     };
+    let more = Arc::new(splice_render::ColourChain { clamp: true, more: true, ..Default::default() });
     vec![
         of(true, None),
+        (Some(LayerColour { chain: more, mix: 0.0, secondaries: None }), None),
         of(false, Some(some.clone())),
         of(true, Some(some)),
         of(false, Some(hides.clone())),

@@ -389,6 +389,8 @@ fn the_eyedropper_sees_what_the_ranges_are_compared_with() {
     h.state_mut().colour.split = Some(0.5);
     settle(&mut h);
     assert!(h.state().program.aux_before.is_some(), "the split shows");
+    h.get_by_label("Pick colour").scroll_to_me();
+    settle(&mut h);
     click(&mut h, "Pick colour");
     settle(&mut h);
     assert!(h.state().program.aux_before.is_none(), "the split waits");
