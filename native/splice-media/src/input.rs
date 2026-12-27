@@ -34,11 +34,15 @@ pub struct InputOptions {
     /// Protocols allowed besides `file` (e.g. `["http", "tcp"]`). Empty by default. When this
     /// is not empty, non-regular inputs and URLs (`scheme://...`) are passed to FFmpeg as given.
     pub extra_protocols: Vec<String>,
+    /// Sound is opened as pictures are: with a probe that decodes some of the film's pictures,
+    /// half a second for a 4K one. (For tests, which compare what the two ways say.)
+    #[doc(hidden)]
+    pub whole_probe: bool,
 }
 
 impl Default for InputOptions {
     fn default() -> Self {
-        InputOptions { io_timeout: Duration::from_secs(20), extra_protocols: Vec::new() }
+        InputOptions { io_timeout: Duration::from_secs(20), extra_protocols: Vec::new(), whole_probe: false }
     }
 }
 

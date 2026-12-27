@@ -26,7 +26,8 @@ Still an **alpha**: work on copies of Premiere and Resolve projects, and keep co
   exposure, white balance, colour space and gamma of a clip; proxies, cameras' own proxies and thumbnails. **Tried with
   real clips of one camera only**, a Blackmagic Cinema Camera 6K on Windows. Please tell us what happens with yours.
 - **Long camera files** (H.264 and HEVC in MOV or MP4) open at once the first time, too; before, all of the file was
-  read, minutes for a recording of 100 GB. Sound beside large pictures is read without them.
+  read, minutes for a recording of 100 GB. Sound beside large pictures is read without them. A clip's
+  sound starts sooner, too: no picture is decoded for it.
 
 ### What looks or works differently in your projects
 

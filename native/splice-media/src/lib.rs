@@ -67,7 +67,9 @@ pub use input::{InputOptions, Interrupter};
 pub use pool::{DecoderPool, PoolConfig, PoolStats, PooledDecoder};
 pub use readahead::{Decoded, Direction, ReadAhead, ReadAheadStats};
 pub use time::{FrameRate, InexactTime, Rational, Time, Timestamp};
-pub use video::{HwPreference, HwStatus, SeekStats, ThreadKind, Timecode, VideoDecoder, VideoInfo, VideoOptions};
+pub use video::{
+    HwPreference, HwStatus, SeekStats, ThreadKind, Timecode, VideoDecoder, VideoInfo, VideoOptions, known_start,
+};
 
 /// FFmpeg's pixel-format enum, for building frames by hand (tests, tools).
 pub use ffmpeg_next::format::Pixel;

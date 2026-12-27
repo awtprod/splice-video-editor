@@ -159,8 +159,10 @@ impl MediaProvider {
         if let Some(o) = self.origins.lock().ok().and_then(|m| m.get(path).copied()) {
             return o;
         }
-        let options = splice_media::VideoOptions { hw: splice_media::HwPreference::Software, ..Default::default() };
-        let origin = splice_media::VideoDecoder::open(path, &options).ok().map(|d| d.info().start);
+        let origin = splice_media::known_start(path).or_else(|| {
+            let options = splice_media::VideoOptions { hw: splice_media::HwPreference::Software, ..Default::default() };
+            splice_media::VideoDecoder::open(path, &options).ok().map(|d| d.info().start)
+        });
         if let Ok(mut m) = self.origins.lock() {
             m.insert(path.to_path_buf(), origin);
         }
@@ -174,32 +176,22 @@ struct MediaReader {
     layout: SourceLayout,
 }
 
-/// The speakers of `path`'s default audio stream (the one `splice-media` decodes): its channel
-/// mask when that names exactly as many speakers as the decoder has channels, else FFmpeg's
-/// default layout for the count, else an error.
+/// The speakers of a file's sound: its channel mask when that names exactly as many speakers as the
+/// decoder has channels, else FFmpeg's default layout for the count, else an error.
 #[cfg(feature = "media")]
-fn probe_layout(path: &std::path::Path, channels: usize) -> Result<SourceLayout, Error> {
-    use ffmpeg_next as ff;
-    splice_media::init();
-    let unknown = || Error::Source(format!("{}: {channels} channels whose speakers are not known", path.display()));
-    let input = ff::format::input(&path).map_err(|e| Error::Source(format!("{}: {e}", path.display())))?;
-    let stream = input.streams().best(ff::media::Type::Audio).ok_or_else(unknown)?;
-    let decoder = ff::codec::Context::from_parameters(stream.parameters())
-        .and_then(|c| c.decoder().audio())
-        .map_err(|e| Error::Source(format!("{}: {e}", path.display())))?;
-    let mask = decoder.channel_layout().bits();
+fn layout_of(info: &splice_media::AudioInfo, path: &std::path::Path) -> Result<SourceLayout, Error> {
+    let (mask, channels) = (info.speakers, info.channels.max(1) as usize);
     if mask != 0 && mask.count_ones() as usize == channels {
         return Ok(SourceLayout { mask });
     }
     if channels == 1 || channels == 2 {
         return Ok(SourceLayout::default_for(channels).expect("mono and stereo have defaults"));
     }
-    let default = ff::ChannelLayout::default(channels as i32).bits();
+    let default = ffmpeg_next::ChannelLayout::default(channels as i32).bits();
     if default != 0 && default.count_ones() as usize == channels {
-        Ok(SourceLayout { mask: default })
-    } else {
-        Err(unknown())
+        return Ok(SourceLayout { mask: default });
     }
+    Err(Error::Source(format!("{}: {channels} channels whose speakers are not known", path.display())))
 }
 
 #[cfg(feature = "media")]
@@ -237,7 +229,7 @@ impl SourceProvider for MediaProvider {
         let origin = if media.kind == splice_model::schema::MediaKind::Video { self.origin(&path) } else { None };
         match splice_media::AudioReader::open(&path, origin, rate) {
             Ok(reader) => {
-                let layout = probe_layout(&path, reader.channels().max(1) as usize)?;
+                let layout = layout_of(reader.info(), &path)?;
                 layout.fold().map_err(|e| Error::Source(format!("{}: {e}", media.name)))?;
                 Ok(Some(Box::new(MediaReader { reader, layout })))
             }

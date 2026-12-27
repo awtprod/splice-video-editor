@@ -1,7 +1,8 @@
 //! Video decoding with frame-exact seeking and optional hardware decode.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ffmpeg_next as ff;
@@ -437,6 +438,22 @@ fn identity_of(path: &Path) -> Option<crate::index_cache::FileIdentity> {
     crate::index_cache::FileIdentity::of(path).ok()
 }
 
+/// Where the pictures of the files opened so far begin.
+static STARTS: Mutex<Option<HashMap<crate::index_cache::FileIdentity, Timestamp>>> = Mutex::new(None);
+
+fn remember_start(identity: Option<&crate::index_cache::FileIdentity>, info: &VideoInfo) {
+    if let (Some(id), Ok(mut starts)) = (identity, STARTS.lock()) {
+        starts.get_or_insert_default().insert(*id, info.start);
+    }
+}
+
+/// [`VideoInfo::start`] of a file whose pictures this process has opened before (this version of
+/// it): what its sound is placed by, without opening them again.
+pub fn known_start(path: &Path) -> Option<Timestamp> {
+    let id = identity_of(path)?;
+    STARTS.lock().ok()?.as_ref()?.get(&id).copied()
+}
+
 fn is_field_codec(id: ff::codec::Id) -> bool {
     // FFmpeg's HEVC and VVC decoders output one picture per field for field-coded streams.
     matches!(id, ff::codec::Id::HEVC | ff::codec::Id::VVC)
@@ -458,6 +475,7 @@ impl VideoDecoder {
             let before = identity_of(&path);
             let mut dec = Self::open_once(path.clone(), options, before.as_ref())?;
             if before.is_none() || identity_of(&path) == before {
+                remember_start(before.as_ref(), &dec.info);
                 dec.identity = before;
                 return Ok(dec);
             }
@@ -565,6 +583,7 @@ impl VideoDecoder {
         if identity_of(&path).as_ref() != Some(identity) {
             return Err(Error::Changed(path));
         }
+        remember_start(Some(identity), &dec.info);
         dec.identity = Some(*identity);
         Ok(dec)
     }
