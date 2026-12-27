@@ -13,7 +13,7 @@
 #![allow(clippy::type_complexity)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 use serde_json::{Map, Value as Json};
@@ -749,6 +749,25 @@ impl Timeline {
         self.tracks.iter().flat_map(|(_, l)| l.iter().map(|t| rows::pystr(rows::get(t, "Sm2TiTrack_id")))).collect()
     }
 
+    /// Whether the import reads this track (it takes the first `MAX_TRACKS` of each kind).
+    pub fn imported_track(&self, track_id: &str) -> bool {
+        self.tracks.iter().any(|(_, list)| {
+            list.iter().take(importer::MAX_TRACKS).any(|t| rows::pystr(rows::get(t, "Sm2TiTrack_id")) == track_id)
+        })
+    }
+
+    /// Whether a transition of this track lies over a cut between two clips (else it fades one).
+    fn joins_two(&self, track_id: &str, transition: &Row) -> bool {
+        let (Some(s), Some(d)) = (seed_frames(transition, "Start"), seed_frames(transition, "Duration")) else {
+            return true;
+        };
+        let clips: Vec<(f64, f64)> = (self.items.iter())
+            .filter(|(_, _, t, row)| t == track_id && rows::text(row, "DbType") != Some(items::TRANSITION))
+            .filter_map(|(.., row)| Some((seed_frames(row, "Start")?, seed_frames(row, "Duration")?)))
+            .collect();
+        clips.iter().any(|(cut, _)| s <= *cut && *cut <= s + d && clips.iter().any(|(at, len)| at + len == *cut))
+    }
+
     /// An item by id.
     pub fn item(&self, id: &str) -> Option<&(String, &'static str, String, Row)> {
         self.index.get(id).map(|&i| &self.items[i])
@@ -859,6 +878,8 @@ pub struct Expect {
     pub partners: Option<BTreeSet<String>>,
     /// Disabled.
     pub disabled: bool,
+    /// The media pool entry it points to.
+    pub media: Option<Value>,
 }
 
 /// One written timeline's expectations.
@@ -921,6 +942,10 @@ pub struct Hooks<'h> {
 pub trait FactsFor {
     /// `(facts or None, the local file or why it could not be measured)`.
     fn facts(&mut self, media: &Map<String, Json>, template: bool) -> (Option<Facts>, String);
+    /// The file Splice plays for a media item, when it is on this computer.
+    fn plays(&self, _media: &Map<String, Json>) -> Option<PathBuf> {
+        None
+    }
 }
 
 type Refusal = (&'static str, String, String, Option<&'static str>);
@@ -977,6 +1002,8 @@ pub struct Writer<'w, 's> {
     width: i64,
     kept_decorated: HashSet<String>,
     seed_stills: Option<Vec<(ClipRows, Option<Facts>)>>,
+    /// The local file each new media path was first made for (by name key).
+    authored_from: HashMap<String, String>,
 }
 
 impl<'w, 's> Writer<'w, 's> {
@@ -1035,6 +1062,7 @@ impl<'w, 's> Writer<'w, 's> {
             width: 1920,
             kept_decorated: HashSet::new(),
             seed_stills: None,
+            authored_from: HashMap::new(),
         })
     }
 
@@ -1093,10 +1121,64 @@ impl<'w, 's> Writer<'w, 's> {
             return Ok(None);
         };
         let key = facts.path.clone();
-        if let Some((_, existing)) = self.authored.iter().find(|(k, _)| *k == key) {
-            let existing = existing.clone();
-            if existing.is_none() {
-                let r = self.refusals[&key].clone();
+        // One destination path is one file: two different local files that land on the same name
+        // (as the system that owns the path compares names), or on a pool item's path, would be one
+        // take in Resolve.
+        let windows = facts.style == "windows";
+        let name_key = path_key(&key, windows);
+        match self.authored_from.get(&name_key) {
+            Some(first) if !same_file(first, &local) => {
+                return Err(SaveError::write(format!(
+                    "Two different files would both be saved as {key} in Resolve: {first} and {local}. Give one of \
+                     them another name, or map their folders to different places. Nothing was written."
+                )));
+            }
+            Some(_) => {}
+            None => {
+                let removed: HashSet<String> = self.removed_media.iter().map(ClipRows::media_id).collect();
+                // The same file brought in once more is no other file. Of a pool item whose own file
+                // is not known here (it is used elsewhere in the project, or offline) what Resolve
+                // knows of it is compared: the same path, by the folders the user mapped, is taken to
+                // be the same file unless that says otherwise, and the report says so.
+                let mut taken = false;
+                let mut another = |m: &super::importer::MediaInfo| {
+                    let entry = self.current_media.values().find(|e| json::key(e.get("resolveMediaId")) == m.id);
+                    match entry.and_then(|e| self.facts_for.plays(e)) {
+                        Some(f) => !same_file(&f.to_string_lossy(), &local),
+                        None => {
+                            let unlike = unlike(m, &facts);
+                            taken |= !unlike;
+                            unlike
+                        }
+                    }
+                };
+                let other = self.model.media.iter().find(|m| {
+                    !removed.contains(&m.id)
+                        && m.path.as_deref().is_some_and(|p| path_key(p, windows) == name_key)
+                        && another(m)
+                });
+                if let Some(other) = other {
+                    return Err(SaveError::write(format!(
+                        "The file {local} would be saved as {key} in Resolve, the path of the media {} that the \
+                         project already holds. Give it another name, or map its folder to another place. Nothing was \
+                         written.",
+                        other.name.as_deref().unwrap_or("of the pool")
+                    )));
+                }
+                if taken {
+                    self.report.at(
+                        EXACT,
+                        "New files at the path of media the Resolve project already holds, taken to be the same file \
+                         (check that they are)",
+                        format!("{place} ({key})"),
+                    );
+                }
+                self.authored_from.insert(name_key.clone(), local.clone());
+            }
+        }
+        if let Some((k, existing)) = self.authored.iter().find(|(k, _)| path_key(k, windows) == name_key) {
+            let (refused, existing) = (self.refusals.get(k).cloned(), existing.clone());
+            if let Some(r) = refused.filter(|_| existing.is_none()) {
                 self.media_refused(&r, place);
             }
             return Ok(existing);
@@ -1375,7 +1457,7 @@ impl<'w, 's> Writer<'w, 's> {
             }
         }
         self.current_media = media.clone();
-        let base = self.baseline(entry_index);
+        let base = self.baseline(entry_index)?;
         self.base_clips = HashMap::new();
         for c in base.get("clips").and_then(Json::as_array).into_iter().flatten() {
             if let Some(c) = c.as_object()
@@ -1422,6 +1504,8 @@ impl<'w, 's> Writer<'w, 's> {
                 !claimed.contains(id)
                     && rows::text(row, "DbType") != Some(items::TRANSITION)
                     && imported_item(row, &timeline)
+                    // Only what this import gave to Splice can have been deleted in it.
+                    && self.base_clips.contains_key(id)
             })
             .map(|(id, _, _, row)| (id.clone(), row.clone()))
             .collect();
@@ -1442,6 +1526,10 @@ impl<'w, 's> Writer<'w, 's> {
                     disabled: p.kind == "video"
                         && p.clip.get("enabled") == Some(&Json::Bool(false))
                         && !p.skip_disabled,
+                    media: match p.new {
+                        Some(ix) => self.inserts.get(ix).map(|(_, r)| rows::get(r, "MediaRef").clone()),
+                        None => timeline.item(&p.item_id).map(|i| rows::get(&i.3, "MediaRef").clone()),
+                    },
                 },
             ));
         }
@@ -1454,12 +1542,18 @@ impl<'w, 's> Writer<'w, 's> {
         Ok(())
     }
 
-    fn baseline(&mut self, entry_index: usize) -> Map<String, Json> {
+    fn baseline(&mut self, entry_index: usize) -> SResult<Map<String, Json>> {
         let mut source = Map::new();
         source.insert("format".into(), Json::from("library"));
-        match importer::to_splice(self.model, entry_index as i64, None, source) {
-            Ok(Json::Object(m)) => m,
-            _ => Map::new(),
+        // Read as the native editor reads it: a disabled clip keeps its own opacity there.
+        let was = std::mem::replace(&mut self.model.native, true);
+        let read = importer::to_splice(self.model, entry_index as i64, None, source);
+        self.model.native = was;
+        match read {
+            Ok(Json::Object(m)) => Ok(m),
+            // Without it nothing says what was changed, or deleted.
+            Ok(_) => Err(SaveError::write("The timeline as it was opened could not be read again.")),
+            Err(e) => Err(SaveError::write(format!("The timeline as it was opened could not be read again: {e}"))),
         }
     }
 
@@ -1862,11 +1956,18 @@ impl<'w, 's> Writer<'w, 's> {
         }
         if let Some((_, skind, _, srow)) = &seed {
             let media_ref = rows::filled(srow, "MediaRef").map(str::to_string);
-            let wanted = match media.get("resolveMediaId") {
-                Some(v) if truthy(Some(v)) => Some(json::show(v)),
-                _ => media_ref.clone(),
+            // A clip whose media is no longer the item's own (Replace Clip, or a media made up in
+            // Splice) is a new item with its own media, not the old shot.
+            let replaced = rid
+                .as_ref()
+                .and_then(|r| self.base_clips.get(r))
+                .is_some_and(|b| json::key(b.get("mediaId")) != json::key(clip.get("mediaId")));
+            // (A generator or a Fusion title has no media: whatever is in its place now is another.)
+            let other = match media.get("resolveMediaId") {
+                Some(v) if truthy(Some(v)) => media_ref != Some(json::show(v)),
+                _ => replaced,
             };
-            if *skind != kind || media_ref != wanted {
+            if *skind != kind || other {
                 seed = None;
             }
         }
@@ -1904,8 +2005,7 @@ impl<'w, 's> Writer<'w, 's> {
                 num("duration") * rate,
                 (if truthy(clip.get("in")) { num("in") } else { 0.0 }) * rate,
             );
-            let timemap = rows::get(&row, "MediaTimemapBA");
-            let retimed = *timemap != Value::Null && !matches!(timemap, Value::Blob(b) if b.len() == 9);
+            let retimed = is_retimed(&row);
             if old.0.is_none_or(|o| ((o - timeline.start as f64) - exact.0).abs() > EPSILON) || start != timeline.start
             {
                 update.insert("Start".into(), Value::Text((start + rel).to_string()));
@@ -1931,7 +2031,14 @@ impl<'w, 's> Writer<'w, 's> {
             if let Some(o) = old.2 {
                 if (o - exact.2).abs() > EPSILON {
                     if retimed || !media_item {
-                        if !retimed {
+                        if retimed {
+                            self.report.at(
+                                NOT_WRITTEN,
+                                "Changes to the in point of retimed (speed-changed) Resolve clips (the clip keeps \
+                                 Resolve's in point)",
+                                place.clone(),
+                            );
+                        } else {
                             self.report.at(
                                 NOT_WRITTEN,
                                 "Changes to the in point of generators and titles",
@@ -2131,10 +2238,7 @@ impl<'w, 's> Writer<'w, 's> {
         let changed = |field: &str, default: Option<Json>| !same(&now(field, default.clone()), &was(field, default));
         let mut lines: Vec<(String, String)> = Vec::new();
         let mut add = |what: &str, p: String| lines.push((what.to_string(), p));
-        let retimed_seed = seed.is_some_and(|r| {
-            let t = rows::get(r, "MediaTimemapBA");
-            *t != Value::Null && !matches!(t, Value::Blob(b) if b.len() == 9)
-        });
+        let retimed_seed = seed.is_some_and(is_retimed);
         if seed.is_some() && !retimed_seed && (changed("speed", None) || changed("reverse", None)) {
             add("Speed changes and reversed clips", place.into());
         } else if seed.is_some() && retimed_seed && (changed("speed", None) || changed("reverse", None)) {
@@ -2325,6 +2429,21 @@ impl<'w, 's> Writer<'w, 's> {
             }
         }
         let component = components(placed);
+        // A partner this save deletes is no partner: a link to it is a link to nothing.
+        let present: HashSet<&String> = placed.iter().map(|p| &p.item_id).collect();
+        let doomed: HashSet<String> = self
+            .cur()
+            .items
+            .iter()
+            .filter(|(id, _, _, row)| {
+                !present.contains(id)
+                    && rows::text(row, "DbType") != Some(items::TRANSITION)
+                    && imported_item(row, self.cur())
+                    && self.base_clips.contains_key(id)
+                    && self.work(id, row).is_ok_and(|w| w.is_empty())
+            })
+            .map(|(id, ..)| id.clone())
+            .collect();
         for n in 0..placed.len() {
             let p = placed[n].clone();
             let title = if truthy(p.clip.get("title")) { json::show(&p.clip["title"]) } else { "Clip".into() };
@@ -2340,7 +2459,12 @@ impl<'w, 's> Writer<'w, 's> {
             };
             let members: BTreeSet<String> = group.iter().map(|&i| placed[i].item_id.clone()).collect();
             let current = p.partners.clone();
-            if p.new.is_none() && current.is_some() && component.get(&p.item_id) == Some(&members) {
+            // (A clip that is alone in the link group it keeps is saved as the reference saves it, with
+            // Resolve's link as it was; the editor takes such a group off. Any other is rebuilt when a
+            // partner of it goes.)
+            let orphaned = (!truthy(p.clip.get("linkGroup")) || group.len() > 1)
+                && current.as_ref().is_some_and(|c| c.iter().any(|x| doomed.contains(x)));
+            if p.new.is_none() && current.is_some() && !orphaned && component.get(&p.item_id) == Some(&members) {
                 continue;
             }
             let Some(current) = current else {
@@ -2351,17 +2475,23 @@ impl<'w, 's> Writer<'w, 's> {
                 );
                 continue;
             };
+            // Nothing but the partners that go: what is left of the link stays as Resolve has it.
+            let left = orphaned && p.new.is_none() && component.get(&p.item_id) == Some(&members);
             let mut ordered = group.clone();
             ordered.sort_by(|&a, &b| {
                 let (x, y) = (&placed[a], &placed[b]);
                 (x.kind != "video").cmp(&(y.kind != "video")).then(x.s.cmp(&y.s)).then(x.track_id.cmp(&y.track_id))
             });
-            let partners: Vec<String> = ordered
-                .iter()
-                .filter(|&&i| placed[i].item_id != p.item_id && placed[i].kind != p.kind)
-                .map(|&i| placed[i].item_id.clone())
-                .collect();
-            if group.iter().any(|&i| placed[i].kind == p.kind && placed[i].item_id != p.item_id) {
+            let partners: Vec<String> = if left {
+                current.iter().filter(|x| !doomed.contains(*x)).cloned().collect()
+            } else {
+                ordered
+                    .iter()
+                    .filter(|&&i| placed[i].item_id != p.item_id && placed[i].kind != p.kind)
+                    .map(|&i| placed[i].item_id.clone())
+                    .collect()
+            };
+            if !left && group.iter().any(|&i| placed[i].kind == p.kind && placed[i].item_id != p.item_id) {
                 self.report.at(
                     NOT_WRITTEN,
                     "Links between two pictures or two sounds (Resolve links a picture with its sound)",
@@ -2698,7 +2828,12 @@ impl<'w, 's> Writer<'w, 's> {
                 "An item of the timeline has an unreadable start, so the start timecode cannot be changed.",
             ));
         };
-        let moved = format!("{}{}", w + self.delta, rest.map(|f| format!("|{f}")).unwrap_or_default());
+        let Some(w) = w.checked_add(self.delta) else {
+            return Err(SaveError::write(
+                "An item of the timeline starts too far out for the start timecode to be changed.",
+            ));
+        };
+        let moved = format!("{}{}", w, rest.map(|f| format!("|{f}")).unwrap_or_default());
         self.update("Sm2TiItem", item_id, "Start", Value::Text(moved));
         Ok(())
     }
@@ -2760,6 +2895,7 @@ impl<'w, 's> Writer<'w, 's> {
                 at.filter(|&a| a > 0).map(|a| order[a - 1].clone()),
                 at.filter(|&a| a + 1 < order.len()).map(|a| order[a + 1].clone()),
             ];
+            let fade = !timeline.joins_two(track_id, row);
             let placed_ids: HashSet<&String> = neighbours.iter().map(|&n| &placed[n].item_id).collect();
             let meets = if delta == 0
                 && around.iter().all(|n| n.as_ref().is_some_and(|n| placed_ids.contains(n) && !touched.contains(n)))
@@ -2769,13 +2905,22 @@ impl<'w, 's> Writer<'w, 's> {
                 match (s, d) {
                     (Some(s), Some(d)) => neighbours.iter().any(|&e| {
                         let es = placed[e].s as f64;
-                        es <= s + d
-                            && s <= es
-                            && neighbours.iter().any(|&o| o != e && (placed[o].s + placed[o].d) as f64 == es)
+                        // A fade at the head or the foot of a clip has one side only: it stays while
+                        // that clip edge stays where it was. (A dissolve that lost a side does not.)
+                        fade && (es == s || (placed[e].s + placed[e].d) as f64 == s + d)
+                            || (es <= s + d
+                                && s <= es
+                                && neighbours.iter().any(|&o| o != e && (placed[o].s + placed[o].d) as f64 == es))
                     }),
                     _ => false,
                 }
             };
+            // A transition the import never showed (a track past the limit, an unreadable position)
+            // is not Splice's to remove.
+            if !timeline.imported_track(track_id) || s.is_none() || d.is_none() {
+                keep!(item_id, *kind, track_id, row, s.unwrap_or(0.0), d.unwrap_or(0.0));
+                continue;
+            }
             let carrier = carriers.get(item_id).copied();
             let removed = carrier.is_some_and(|c| {
                 let t = placed[c].clip.get("transition");
@@ -2845,6 +2990,26 @@ impl<'w, 's> Writer<'w, 's> {
         for (n, p) in placed.iter().enumerate() {
             let style = json::s(p.clip.get("transition"));
             let dur = json::number_or_bool(p.clip.get("transitionDuration")).unwrap_or(0.0);
+            if let Some(other) =
+                style.filter(|s| !matches!(*s, "dissolve" | "fade" | "none") && !dur.is_nan() && dur > 0.0)
+            {
+                // A style Resolve is not written (a wipe, a dip...) is said, not dropped.
+                let what = if p.kind == "video" {
+                    "Picture transitions other than a dissolve or a fade (Resolve gets a cut)"
+                } else {
+                    "Sound transitions other than a crossfade (Resolve gets a cut)"
+                };
+                self.report.at(
+                    NOT_WRITTEN,
+                    what,
+                    format!(
+                        "{name} · {} at {:.2} s ({other})",
+                        if truthy(p.clip.get("title")) { json::show(&p.clip["title"]) } else { "Clip".into() },
+                        json::number_or_bool(p.clip.get("start")).unwrap_or(0.0)
+                    ),
+                );
+                continue;
+            }
             if !matches!(style, Some("dissolve") | Some("fade")) || dur.is_nan() || dur <= 0.0 {
                 continue;
             }
@@ -3370,6 +3535,59 @@ fn components(placed: &[Placed]) -> HashMap<String, BTreeSet<String>> {
         out.insert((*i).clone(), groups[&r].clone());
     }
     out
+}
+
+/// Whether what Resolve knows of a pool item is not true of a measured file: a picture for a sound,
+/// another picture size (however it is turned), or a length that is more than half a second off. (What either does not
+/// say, says nothing.)
+fn unlike(m: &super::importer::MediaInfo, facts: &Facts) -> bool {
+    let of = |kind: &str| facts.streams.iter().find(|s| !s.attached_picture && s.t("codec_type") == Some(kind));
+    let seconds = |s: &super::mediapool::Stream| {
+        let (num, den) = s.t("time_base")?.split_once('/')?;
+        let unit = num.parse::<f64>().ok()? / den.parse::<f64>().ok()?;
+        s.i("duration_ts").filter(|t| *t > 0).map(|t| t as f64 * unit).filter(|t| t.is_finite())
+    };
+    let turned = |(w, h): (i64, i64)| (w.min(h), w.max(h));
+    let video = of("video");
+    let size = video.and_then(|s| Some((s.i("width")?, s.i("height")?)));
+    let known = m.resolution.map(|(w, h)| (i64::from(w), i64::from(h)));
+    let length = match video {
+        Some(_) => m.frames.zip(m.rate).filter(|(n, r)| *n > 0 && *r > 0.0).map(|(n, r)| n as f64 / r),
+        None => m.audio_seconds.filter(|s| *s > 0.0),
+    };
+    let measured = video.or_else(|| of("audio")).and_then(seconds);
+    let kind = matches!(m.kind, "video" | "audio") && (m.kind == "video") != video.is_some();
+    kind || known.zip(size).is_some_and(|(a, b)| turned(a) != turned(b))
+        || length.zip(measured).is_some_and(|(a, b)| (a - b).abs() > 0.5)
+}
+
+/// A path as the system that owns it compares names: Windows ignores case and takes `/` for `\`,
+/// and does not keep dots or spaces at the end of a name.
+fn path_key(path: &str, windows: bool) -> String {
+    if !windows {
+        return path.to_string();
+    }
+    path.replace('/', "\\")
+        .split('\\')
+        .map(|part| part.trim_end_matches(['.', ' ']).to_lowercase())
+        .collect::<Vec<_>>()
+        .join("\\")
+}
+
+/// Whether two local paths are the one file.
+fn same_file(a: &str, b: &str) -> bool {
+    a == b || std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(b).ok()).is_some_and(|(x, y)| x == y)
+}
+
+/// Whether a clip's retime map really retimes it: the importer's own decoder tells (a map of any
+/// length that is an identity map plays at full speed), and one it cannot read counts as a retime.
+fn is_retimed(row: &Row) -> bool {
+    match rows::get(row, "MediaTimemapBA") {
+        Value::Null => false,
+        Value::Blob(b) if b.is_empty() => false,
+        Value::Blob(b) => !matches!(blobs::timemap(b), Ok(blobs::Timemap::Identity)),
+        _ => true,
+    }
 }
 
 fn imported_item(row: &Row, timeline: &Timeline) -> bool {
