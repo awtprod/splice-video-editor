@@ -781,6 +781,21 @@ pub fn shared(l: Lut) -> Arc<Lut> {
 mod tests {
     use super::*;
 
+    /// Reset (a paste of an empty grade) takes the keys of the primary controls and of the
+    /// secondary corrections, and no others.
+    #[test]
+    fn an_empty_grade_pasted_takes_every_grade_key_and_no_other() {
+        let key = |v: f64| serde_json::json!([{"time": "0", "value": v}, {"time": "1", "value": v + 1.0}]);
+        let mut c: Clip = serde_json::from_value(serde_json::json!({
+            "id": "c", "mediaId": "m", "type": "video", "track": 1, "start": "0", "duration": "2", "in": "0",
+            "keyframes": {"exposure": key(0.0), "secondary.1.exposure": key(0.0), "opacity": key(50.0), "crop.left": key(5.0)}
+        }))
+        .unwrap();
+        paste_grade(&mut c, &GradeCopy { color: None, keys: Vec::new() });
+        let left: Vec<&str> = c.keyframes.iter().flatten().map(|k| k.0.as_str()).collect();
+        assert_eq!(left, ["opacity", "crop.left"]);
+    }
+
     #[test]
     fn cube_3d_and_1d() {
         let text = "TITLE \"x\"\n# c\nLUT_3D_SIZE 2\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 1 1 1\n\
