@@ -62,6 +62,15 @@ fn a_hidden_part_that_comes_to_light_is_the_first_line_of_the_report() {
             assert_eq!(made.iter().filter(|l| l.starts_with("WARNING")).count(), 1, "{format}: {made:#?}");
         }
     }
+    for format in ["fcpxml", "xmeml", "edl", "otio"] {
+        // A mosaic over all of the clip is one too; what else is lost is named, with no alarm.
+        let made = lines(json!({"finish": {"mosaic": {"amount": 8}, "flip": {"horizontal": true}}}), format);
+        assert!(made[0].starts_with("WARNING") && made[0].contains("a.mov (V1 at"), "{format}: {made:#?}");
+        assert!(made.iter().any(|l| l.ends_with("its flip and mosaic are not carried.")), "{format}: {made:#?}");
+        let made = lines(json!({"finish": {"glow": {"amount": 50}, "vignette": {"amount": -20}}}), format);
+        assert!(!made.concat().contains("WARNING"), "{format}: {made:#?}");
+        assert!(made.iter().any(|l| l.ends_with("its glow and vignette are not carried.")), "{format}: {made:#?}");
+    }
     let first = |extra: Value| lines(extra, "fcpxml")[0].clone();
     // Hidden for a part of the clip only.
     let keys = json!({"secondary.1.mosaic": [{"time": 0, "value": 0}, {"time": 1, "value": 8}]});

@@ -139,6 +139,7 @@ fn every_field() -> Clip {
             extra: object(json!({"anchor": 3})),
         }),
         transition: Some(Transition::Dissolve),
+        transition_style: serde_json::from_value(json!({"direction": "up", "softness": 20})).unwrap(),
         transition_duration: Some(t(0.2)),
         transition_before: Some(t(0.1)),
         transition_match_name: Some("Constant Power".into()),
