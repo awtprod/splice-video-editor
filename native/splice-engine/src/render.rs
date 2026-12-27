@@ -1498,7 +1498,18 @@ impl Engine {
             crate::track::pose_of(&inner, w, h)
         });
         for t in std::mem::take(&mut l.tracks) {
+            let mask = match t.target {
+                Target::Mask(_) => t.nth.and_then(|n| fx.as_mut()?.masks.get_mut(n)),
+                Target::Window(id) => {
+                    l.secondaries.iter_mut().find(|s| s.id == id).and_then(|s| s.drawn.window.as_mut())
+                }
+            };
             if file.as_ref().is_some_and(|f| *f != t.file) {
+                // A mask or window that is not drawn (switched off, or its clip's effects
+                // bypassed) follows nothing, so another file's track is no matter.
+                if mask.is_none() {
+                    continue;
+                }
                 if self.drawing == Strictness::Export {
                     return Err(EngineError::Plan(crate::track::OTHER_FILE.into()));
                 }
@@ -1509,12 +1520,6 @@ impl Engine {
                 break;
             }
             let pose = t.drawn(held.as_ref(), aspect);
-            let mask = match t.target {
-                Target::Mask(_) => t.nth.and_then(|n| fx.as_mut()?.masks.get_mut(n)),
-                Target::Window(id) => {
-                    l.secondaries.iter_mut().find(|s| s.id == id).and_then(|s| s.drawn.window.as_mut())
-                }
-            };
             if let Some(mask) = mask {
                 crate::track::move_mask(mask, &pose, aspect);
             }
@@ -1529,8 +1534,9 @@ impl Engine {
             Some(find) => find(m),
             None => self.resolve(m),
         }?;
-        let own = crate::media_paths(m, self.options.media_root.as_deref());
-        let proxy = m.original_src.as_deref().is_some_and(|o| !o.is_empty() && o != m.src) && own.last() == Some(&path);
+        // (A `src` that was refused, for climbing out of the media root, is no proxy of anything.)
+        let src = crate::src_path(&m.src, self.options.media_root.as_deref());
+        let proxy = m.original_src.as_deref().is_some_and(|o| !o.is_empty() && o != m.src) && src == Some(path.clone());
         (!proxy).then_some(path)
     }
 

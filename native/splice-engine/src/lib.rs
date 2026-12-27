@@ -290,7 +290,7 @@ pub fn media_paths(media: &splice_model::schema::Media, media_root: Option<&std:
 
 /// The file one `src` names (a path, a `file://` URL or `/media/...` under the root), or `None`
 /// when it is empty or climbs out of the media root.
-fn src_path(src: &str, media_root: Option<&std::path::Path>) -> Option<PathBuf> {
+pub(crate) fn src_path(src: &str, media_root: Option<&std::path::Path>) -> Option<PathBuf> {
     if src.is_empty() {
         return None;
     }

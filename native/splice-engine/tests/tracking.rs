@@ -1148,3 +1148,54 @@ fn nothing_outside_the_marks_changes() {
         }
     }
 }
+
+/// A mask that is switched off, or whose clip's effects are bypassed, draws nothing, so what it
+/// was tracked in does not stop an export; a mask that is drawn still does.
+#[test]
+fn a_mask_that_is_not_drawn_does_not_refuse_an_export_for_its_file() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("track-off");
+    let path = |t: f64| [120.0 + 9.0 * t, 180.0, 1.0, 0.0];
+    let still = |_: f64| [120.0, 180.0, 1.0, 0.0];
+    let f = film(&dir, "one.mp4", Moving { thing: &path, frames: 24, ..Default::default() }, &camera());
+    film(&dir, "two.mp4", Moving { thing: &still, frames: 24, ..Default::default() }, &camera());
+    let mut p = f.project(0, json!({}));
+    f.follow(&mut p, MASK, 0, Way::Forward).unwrap();
+    // The file under the clip is another one than the mask was tracked in.
+    let m = std::sync::Arc::make_mut(&mut p.media[0]);
+    let two = dir.join("two.mp4").display().to_string();
+    (m.path, m.src) = (Some(two.clone()), two);
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let mut export =
+        |p: &Project| e.render_frame(&gpu, p, 20, 640, 360, Strictness::Export).map(|_| ()).map_err(|e| e.to_string());
+    assert_eq!(export(&p), Err(track::OTHER_FILE.to_string()), "drawn: refused");
+    let mut off = p.clone();
+    change(&mut off, |c| c.effects.as_mut().unwrap().masks.as_mut().unwrap()[0].enabled = Some(false));
+    assert_eq!(export(&off), Ok(()), "switched off");
+    let mut bypassed = p.clone();
+    change(&mut bypassed, |c| c.effects.as_mut().unwrap().bypass = Some(true));
+    assert_eq!(export(&bypassed), Ok(()), "effects bypassed");
+}
+
+/// A proxy that was refused for climbing out of the media root is no proxy: the original is the
+/// file the pictures are of.
+#[test]
+fn an_original_is_the_file_when_its_proxy_was_refused() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("track-refused-proxy");
+    let path = |t: f64| [120.0 + 9.0 * t, 180.0, 1.0, 0.0];
+    let still = |_: f64| [120.0, 180.0, 1.0, 0.0];
+    let f = film(&dir, "one.mp4", Moving { thing: &path, frames: 24, ..Default::default() }, &camera());
+    film(&dir, "two.mp4", Moving { thing: &still, frames: 24, ..Default::default() }, &camera());
+    let mut p = f.project(0, json!({}));
+    f.follow(&mut p, MASK, 0, Way::Forward).unwrap();
+    let m = std::sync::Arc::make_mut(&mut p.media[0]);
+    m.path = None;
+    m.original_src = Some(dir.join("two.mp4").display().to_string());
+    m.src = "/media/../escaped_proxy.mp4".into();
+    let root = dir.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    let options = EngineOptions { media_root: Some(root), ..Default::default() };
+    let drawn = Engine::new(&gpu, options).render_frame(&gpu, &p, 20, 640, 360, Strictness::Export);
+    assert_eq!(drawn.map(|_| ()).map_err(|e| e.to_string()), Err(track::OTHER_FILE.to_string()));
+}
