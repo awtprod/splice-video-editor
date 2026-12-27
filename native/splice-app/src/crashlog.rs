@@ -526,7 +526,9 @@ fn delimiter(c: char) -> bool {
 
 /// `file://` (any case) then a separator: a local file as a web address.
 fn file_url(s: &str) -> bool {
-    s.len() > 6 && s[..5].eq_ignore_ascii_case("file:") && s[5..].starts_with('/')
+    // (Bytes, not a slice: byte 5 may be inside a character.)
+    let b = s.as_bytes();
+    b.len() > 6 && b[..5].eq_ignore_ascii_case(b"file:") && b[5] == b'/'
 }
 
 /// A rooted path starts here: `/a`, `~/`, `C:\\`, `\\\\x`, `%VAR%\\`, `$VAR/`, `${VAR}/`, `file:///a`.
@@ -842,6 +844,25 @@ mod tests {
         ] {
             assert_eq!(shorten_paths(line), want, "from {line:?}");
         }
+    }
+
+    /// Words that are not ASCII must never stop a report being redacted (it runs at start).
+    #[test]
+    fn non_ascii_words_do_not_panic_the_redaction() {
+        for line in [
+            "error: 日本語/clip.mov",
+            "日本語日本語/clip.mov",
+            "é:é/é é",
+            "file:é/a",
+            "ファイル://x",
+            "Öffnen(\"/Müller/Ärger/ü.mov\")",
+            "C:\\Ünï\\ö.mov",
+            "%é%/a $é/a ${é}/a",
+        ] {
+            let _ = redact_fresh(line, Some("/home/é"), Some("é"));
+        }
+        assert_eq!(redact_fresh("error: 日本語/clip.mov", None, None), "error: clip.mov");
+        assert!(!file_url("file:é/a") && file_url("file:///a") && file_url("FILE:/a"));
     }
 
     fn scratch(name: &str) -> PathBuf {
