@@ -142,8 +142,8 @@ fn covers_some(c: &Clip, s: &Secondary) -> bool {
     s.is_on() && (some("blur") || some("mosaic"))
 }
 
-/// A clip's grade as a colour range reads the picture (bypassed or not: that changes nothing of what
-/// is hidden).
+/// A clip's grade as its own colour ranges read the picture (bypassed or not: that changes nothing of
+/// what they hide).
 fn graded(c: &Clip) -> grade::GradeCopy {
     let mut g = grade::copy_grade(c);
     if let Some(c) = g.color.as_mut() {
@@ -151,6 +151,12 @@ fn graded(c: &Clip) -> grade::GradeCopy {
         c.grade = c.grade.take().filter(|g| *g != Default::default());
     }
     grade::GradeCopy { color: grade::tidy(g.color), keys: g.keys }
+}
+
+/// A clip's grade as an adjustment clip over it reads the picture: none while it is bypassed.
+fn shown(c: &Clip) -> Option<grade::GradeCopy> {
+    let bypassed = c.color.as_ref().and_then(|c| c.grade.as_ref()).is_some_and(|g| g.bypass == Some(true));
+    (!bypassed).then(|| graded(c))
 }
 
 /// Whether everything `before` hides is certainly hidden in `after` too: each of its corrections
@@ -330,7 +336,7 @@ impl SpliceApp {
         let now = self.doc.project();
         let shown = |c: &&Clip| {
             now.clip(&c.id).is_some_and(|after| {
-                !still_hides(c, after) || (hidden_by_colour(before, c) && graded(c) != graded(after))
+                !still_hides(c, after) || (hidden_by_colour(before, c) && self::shown(c) != self::shown(after))
             })
         };
         let clips: Vec<&Clip> = before.clips.iter().map(|c| &**c).filter(shown).collect();

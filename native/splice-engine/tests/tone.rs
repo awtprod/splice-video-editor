@@ -256,12 +256,13 @@ fn what_is_darker_and_lifted_is_not_cut_below_white() {
         for (i, name) in TONES.iter().enumerate() {
             color[*name] = json!(if bits >> i & 1 == 1 { 100 } else { -100 });
         }
-        let of = evaluate(&color);
-        // To the brightest code of the file.
+        let (of, plain) = (evaluate(&color), evaluate(base));
+        // To the brightest code of the file; where it is cut without them, it may be with them.
         let v: Vec<[f32; 3]> = (0..=273).map(|i| of(i as f32 / 250.0)).collect();
         for (i, w) in v.windows(2).enumerate() {
+            let [low, high] = [i, i + 1].map(|i| plain(i as f32 / 250.0));
             for c in 0..3 {
-                let cut = w[1][c] < 0.002 || w[1][c] > 0.998;
+                let cut = w[1][c] < 0.002 || w[1][c] > 0.998 || high[c] <= low[c];
                 assert!(
                     cut || w[1][c] > w[0][c],
                     "{color}: channel {c} stays at {} from {}",
@@ -305,7 +306,59 @@ fn the_first_tick_brings_back_nothing_that_was_cut() {
             for name in TONES {
                 let now = at(with(base.clone(), json!({name: 0.1})), x);
                 assert!((was - now).abs() < 4e-3, "{base} at {x}, {name}: {was} {now}");
+                // Nor does the whole of it: down is darker, or as it was.
+                for v in [-10, -50, -100] {
+                    let now = at(with(base.clone(), json!({name: v})), x);
+                    assert!(now < was + 1e-3, "{base} at {x}, {name} {v}: {was} {now}");
+                }
             }
+        }
+    }
+}
+
+/// What vibrance strengthens in a picture made darker is under white: nothing of it is cut.
+#[test]
+fn vibrance_under_white_cuts_no_colour() {
+    let at = |color: &Value, v: [f32; 3]| {
+        let clip = single(Path::new("none.mkv"), json!({"color": color})).clips[0].clone();
+        let plan = splice_engine::colour::plan(&clip, &[], 0.0).expect("graded");
+        let chain = ChainCache::default().chain(&clip, &plan, SourceLight::Sdr).unwrap();
+        (0..=250).map(|i| chain.evaluate(v.map(|c| c * i as f32 / 250.0), 0.0)).collect::<Vec<_>>()
+    };
+    let bases = [
+        json!({"exposure": -2}),
+        json!({"temperature": 100}),
+        json!({"exposure": -2, "contrast": 150}),
+        json!({"exposure": -1, "brightness": 140, "shadows": 60}),
+    ];
+    for (base, ramp) in
+        bases.iter().flat_map(|b| [[1.0, 0.5, 0.5], [0.3, 0.3, 1.0], [0.6, 1.0, 0.7], [1.0, 0.8, 0.3]].map(|r| (b, r)))
+    {
+        let (plain, vivid) = (at(base, ramp), at(&with(base.clone(), json!({"vibrance": 100})), ramp));
+        let strong = (0..3).max_by(|a, b| ramp[*a].total_cmp(&ramp[*b])).unwrap();
+        let of = |v: &[[f32; 3]], i: usize| (v[i][strong], v[i + 1][strong]);
+        for i in 0..250 {
+            let ((a, b), (c, d)) = (of(&plain, i), of(&vivid, i));
+            assert!(b <= a || d > c || d > 0.998 || d < 0.002, "{base} {ramp:?}: stays at {d} from {i}");
+        }
+    }
+}
+
+/// A curve all but level beside a steep one: a slope over it is more than a number holds.
+#[test]
+fn a_curve_as_good_as_level_is_drawn() {
+    let bits = [
+        json!({"grade": {"brightnessSat": [[0, 0], [0.5, 1e-310], [1, 2]]}}),
+        json!({"grade": {"curves": {"master": [[0, 0], [0.5, 1e-310], [1, 1]]}}}),
+        json!({"grade": {"curves": {"red": [[0, 0], [0.5, 1e-200], [1, 1]]}}}),
+    ];
+    for color in bits {
+        let clip = single(Path::new("none.mkv"), json!({"color": color})).clips[0].clone();
+        let plan = splice_engine::colour::plan(&clip, &[], 0.0).expect("graded");
+        let chain = ChainCache::default().chain(&clip, &plan, SourceLight::Sdr).unwrap();
+        for x in [0.1, 0.4, 0.6, 0.9] {
+            let v = chain.evaluate([x, x / 2.0, x / 2.0], 0.0);
+            assert!(v.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)), "{color} at {x}: {v:?}");
         }
     }
 }

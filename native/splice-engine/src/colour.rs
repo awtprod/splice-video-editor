@@ -266,14 +266,15 @@ fn smooth(p: &[[f64; 2]]) -> Option<impl Fn(f64) -> f64 + use<>> {
         slope[i] = if delta[i - 1] * delta[i] <= 0.0 { 0.0 } else { (delta[i - 1] + delta[i]) / 2.0 };
     }
     for i in 0..n - 1 {
-        if delta[i] == 0.0 {
+        let a = slope[i] / delta[i];
+        let b = slope[i + 1] / delta[i];
+        let h = a * a + b * b;
+        // (Level, or as good as: the slopes over it are more than a number holds.)
+        if !h.is_finite() {
             slope[i] = 0.0;
             slope[i + 1] = 0.0;
             continue;
         }
-        let a = slope[i] / delta[i];
-        let b = slope[i + 1] / delta[i];
-        let h = a * a + b * b;
         if h > 9.0 {
             let t = 3.0 / h.sqrt();
             slope[i] = t * a * delta[i];
@@ -406,6 +407,7 @@ fn tone(c: &ClipColor, gains: [f64; 3]) -> Option<Tone> {
     let t = Tone {
         gains: gains.map(|g| g as f32),
         fit: 1.0,
+        most: splice_render::tone::NO_END,
         blacks: v(c.blacks) * MOST_BLACKS,
         shadows: v(c.shadows) * MOST_SHADOWS,
         highlights: highlights * if highlights < 0.0 { down } else { up },
@@ -449,18 +451,29 @@ pub fn grade_tables(c: &ClipColor) -> GradeTables {
     let channels = [curve("red"), curve("green"), curve("blue")];
     let active = grade_active(grade);
     // The tables end at 1. A picture made darker and then lifted by its tone is over that before
-    // the gains here: the tables are then over as much as the tone needs of what comes to white,
-    // `reach`. It grows with the settings, or the first tick of one would bring back all at once
-    // what brightness, contrast and the file's end cut off. Vibrance alone leaves that cut.
+    // the gains here, and is not to be cut for it: the tables then end at `reach`. That is where the
+    // tone and vibrance put what these tables cut without them (`cut_at`), and no further: a tone
+    // brings back nothing that brightness, contrast or the file's end cut off.
     let mut tone = tone(c, gain);
-    let reach = tone.map_or(1.0, |t| {
+    let pre_at = |v: f64| f64::max(v * brightness, (v * brightness - pivot) * contrast + pivot);
+    // The largest value that `pre` leaves under `end`.
+    let cut_at = |end: f64| {
+        let bright = |v: f64| if brightness > 0.0 { v / brightness } else { f64::INFINITY };
+        let sharp = if contrast > 0.0 { (end - pivot) / contrast + pivot } else { f64::INFINITY };
+        end.min(bright(end)).min(bright(sharp)).max(0.0)
+    };
+    let reach = tone.as_mut().map_or(1.0, |t| {
+        let white = cut_at(1.0);
+        let lifted = gain.iter().map(|g| f64::from(t.curve((white * g) as f32)) / g).fold(0.0, f64::max);
+        let reach = lifted.max(pre_at(lifted)).max(1.0);
+        let most = cut_at(reach);
+        let vivid = most * (1.0 + splice_render::tone::MOST_VIBRANT * f64::from(t.vibrance.max(0.0)));
+        // (Over the last of these every channel is white.)
         let whole = gain.iter().fold(1.0, |r, g| f64::max(r, 1.0 / g));
-        let lift = gain.iter().fold(1.0, |r, g| f64::max(r, f64::from(t.curve(*g as f32)) / g));
-        let set = [c.blacks, c.shadows, c.highlights, c.whites].into_iter().flatten().filter(|v| v.is_finite());
-        let set = set.fold(0.0, |m, v| f64::max(m, v.abs())) / 50.0;
-        f64::max(lift, 1.0 + (whole - 1.0) * set.min(1.0)).min(whole)
+        let reach = reach.max(vivid).max(pre_at(vivid)).min(whole);
+        (t.most, t.fit) = (most as f32, (1.0 / reach) as f32);
+        reach
     });
-    tone.iter_mut().for_each(|t| t.fit = (1.0 / reach) as f32);
     let cut = |v: f64| v.clamp(0.0, reach);
     let pre = ((brightness, contrast) != (1.0, 1.0))
         .then(|| table(|v| cut((cut(v * reach * brightness) - pivot) * contrast + pivot) / reach));

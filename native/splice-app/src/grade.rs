@@ -734,7 +734,7 @@ pub struct GradeCopy {
 }
 
 /// Whether a keyframe list is the grade's: a primary control's or a secondary correction's.
-fn is_grade_key(name: &str) -> bool {
+pub(crate) fn is_grade_key(name: &str) -> bool {
     name.starts_with(secondary::PREFIX) || PROPS.iter().any(|p| p.group == Group::Grade && p.name == name)
 }
 

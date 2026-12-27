@@ -229,7 +229,8 @@ monitor and the export (`splice-render` `colour`).
   before anything is cut, so what the file holds over white comes back: for a camera's log, PQ or HLG
   in light, after exposure and white balance and before the roll-off, also in an HDR master; for the
   others right after the input LUT, on the signal times the gains of the exposure and white balance,
-  which are divided out again because those come later, in a table that cuts. Blacks, shadows,
+  which are divided out again because those come later, in a table that cuts. What brightness, contrast and
+  the file's end cut off without a tone stays cut; what the tone itself lifts is not. Blacks, shadows,
   highlights and whites are four curves one after the other, the same for each channel. Each rises
   everywhere at every setting (nothing brighter comes out darker) and has no corner in its slope (no
   edge in a ramp); each looks at one pixel only (no halo), and goes on past 0 and 1. Vibrance scales a

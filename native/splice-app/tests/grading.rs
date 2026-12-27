@@ -634,6 +634,15 @@ fn a_grade_under_a_hidden_colour_is_warned_of_and_has_no_before() {
     assert_eq!(apply(&mut h), (true, false), "{:?}", said(&h));
     settle(&mut h);
     assert!(h.query_by_label_contains("No \"before\" is shown").is_some());
+    // Bypassed, or no longer, the picture under it is another one too.
+    let bypass = |on: bool| serde_json::json!({"exposure": -2, "grade": {"bypass": on}});
+    for on in [true, false] {
+        h.state_mut().status = None;
+        set(&mut h, a, bypass(on));
+        let told = h.state().status.as_ref().is_some_and(|s| s.error && s.text.contains("may be visible now"));
+        assert!(told, "bypassed: {on}");
+    }
+    set(&mut h, a, serde_json::json!({"exposure": -2}));
     let mut off = luma.clone();
     off["enabled"] = serde_json::json!(false);
     set(&mut h, &over, mosaic(off));

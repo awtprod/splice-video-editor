@@ -61,18 +61,17 @@ fn file_of_look(folder: &Path, name: &str) -> PathBuf {
 /// The saved looks in `folder` by their names, without their LUTs. A file that is not one is left out.
 pub fn list(folder: &Path) -> Vec<GradeLook> {
     let files = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|f| f.path());
-    let mut looks: Vec<GradeLook> = files
-        .filter(|f| f.extension().is_some_and(|e| e == "look"))
-        .filter_map(|f| {
-            let mut line = String::new();
-            std::io::BufReader::new(std::fs::File::open(&f).ok()?).take(4 << 20).read_line(&mut line).ok()?;
-            let look: GradeLook = serde_json::from_str(&line).ok()?;
-            (tidy(&look.name) == look.name && f == file_of_look(folder, &look.name)).then_some(look)
-        })
-        .collect();
+    let mut looks: Vec<GradeLook> =
+        files.filter(|f| f.extension().is_some_and(|e| e == "look")).filter_map(|f| list_one(folder, &f)).collect();
     looks.sort_by_cached_key(|l| (l.name.to_lowercase(), l.name.clone()));
-    looks.truncate(MAX_LOOKS);
     looks
+}
+
+fn list_one(folder: &Path, f: &Path) -> Option<GradeLook> {
+    let mut line = String::new();
+    std::io::BufReader::new(std::fs::File::open(f).ok()?).take(4 << 20).read_line(&mut line).ok()?;
+    let look: GradeLook = serde_json::from_str(&line).ok()?;
+    (!look.name.is_empty() && tidy(&look.name) == look.name && f == file_of_look(folder, &look.name)).then_some(look)
 }
 
 /// One saved look with its LUT. Its values are checked when it is applied, as any edit is.
@@ -90,8 +89,11 @@ pub fn load(folder: &Path, name: &str) -> Result<GradeLook, String> {
     let (grade, lut) = text.split_once('\n').ok_or_else(|| bad("it is cut short".into()))?;
     let look: GradeLook = serde_json::from_str(grade).map_err(|e| bad(e.to_string()))?;
     let lut: Option<Lut> = serde_json::from_str(lut).map_err(|e| bad(e.to_string()))?;
-    if look.name != name {
+    if look.name != name || name.is_empty() {
         return Err(bad("it is another one".into()));
+    }
+    if let Some((key, _)) = look.keys.iter().find(|(key, _)| !grade::is_grade_key(key)) {
+        return Err(bad(format!("it has keyframes of {key}, which is not a grade's")));
     }
     Ok(GradeLook { lut, ..look })
 }
@@ -106,7 +108,12 @@ fn store(folder: &Path, look: &GradeLook, replace: bool) -> Result<(), String> {
     }
     let at = file_of_look(folder, name);
     if !replace && at.exists() {
-        return Err(taken(name));
+        if list_one(folder, &at).is_some() {
+            return Err(taken(name));
+        }
+        // It is in no list, so the name is free to the person: what is there steps aside.
+        let aside = at.with_extension("look-damaged");
+        std::fs::rename(&at, aside).map_err(|e| format!("The look could not be saved: {e}"))?;
     }
     std::fs::create_dir_all(folder).map_err(|e| format!("The look could not be saved: {e}"))?;
     let dest = if replace { Dest::Replaces(at) } else { Dest::New(at) };
@@ -533,6 +540,18 @@ mod tests {
         // The file of one under another's name is neither.
         std::fs::copy(file_of_look(&dir, "Night / 夜"), &bad).unwrap();
         assert!(list(&dir).len() == 1 && load(&dir, "Bad").is_err());
+        // Its name is free to the person, and what was there is kept beside it.
+        let there = std::fs::read(&bad).unwrap();
+        store(&dir, &look("Bad", 3.0), false).unwrap();
+        assert_eq!(load(&dir, "Bad").unwrap(), look("Bad", 3.0));
+        assert_eq!(std::fs::read(bad.with_extension("look-damaged")).unwrap(), there);
+        assert_eq!(list(&dir).len(), 2);
+        // One with no name, and one that would move the clip.
+        std::fs::write(file_of_look(&dir, ""), "{}\nnull\n").unwrap();
+        assert!(list(&dir).len() == 2 && load(&dir, "").is_err());
+        let moves = GradeLook { keys: vec![("opacity".into(), Vec::new())], ..look("Moves", 1.0) };
+        store(&dir, &moves, false).unwrap();
+        assert!(load(&dir, "Moves").unwrap_err().contains("keyframes of opacity"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
