@@ -399,3 +399,95 @@ fn a_sound_goes_out_under_what_comes_in_after_it_on_its_track() {
     assert_eq!(out(next(dip.clone(), json!({}))), [Some((2, false)), Some((3, false))]);
     assert_eq!(out(next(json!({}), dip)), [None, Some((3, false))]);
 }
+
+/// What the mix of `p` sounds like, both sides, from a source that rises and falls so that a
+/// different speed, direction or place in the source is heard at once.
+fn heard_both(p: &ValidProject, seconds: usize) -> Vec<Vec<f32>> {
+    let mut sources = MemoryProvider::new();
+    let n = 20 * RATE as usize;
+    let tone: Vec<f32> = (0..n)
+        .flat_map(|i| {
+            let x = i as f32 / n as f32;
+            [0.1 + 0.8 * x, 0.9 - 0.7 * (x * 7.0).fract()]
+        })
+        .collect();
+    sources.insert("x", RATE, 2, tone);
+    let plan = Arc::new(Plan::new(p, &PlanOptions::default()).expect("plans"));
+    let frames = seconds * RATE as usize;
+    let mut out = vec![vec![0f32; frames]; 2];
+    let options = MixerOptions { rate: RATE, layout: Layout::Stereo, ..Default::default() };
+    Mixer::new(plan, Arc::new(sources), options).render(0, &mut out, frames).expect("renders");
+    out
+}
+
+/// Ctrl+L on a picture with its own sound: the sound it is given sounds exactly as it did
+/// inside the picture, whatever the clip carries (the same fields the sound engine reads).
+#[test]
+fn separated_sound_sounds_as_it_did_in_the_picture() {
+    let keys = json!({
+        "volume": [{"time": 0, "value": 50}, {"time": 3, "value": 150}],
+        "pan": [{"time": 0, "value": -80}, {"time": 3, "value": 80}],
+        "speed": [{"time": 0, "value": 50}, {"time": 4, "value": 200}]
+    });
+    let loaded = json!({
+        "volume": 80, "pan": 30, "fadeIn": 0.3, "fadeOut": 0.4, "keyframes": keys,
+        "audioFx": {"boost": 6}, "channelMap": "left", "audioStream": 0,
+        "effects": {"speedAudio": "varispeed"}
+    });
+    let reversed = json!({
+        "volume": 90, "pan": -40, "speed": 2, "reverse": true, "fadeIn": 0.2, "fadeOut": 0.5,
+        "audioFx": {"boost": 3}, "channelMap": "swap",
+        "keyframes": {"volume": [{"time": 0, "value": 120}, {"time": 1, "value": 60}]}
+    });
+    let steady = json!({"speed": 1.5, "volume": 70});
+    let remapped = {
+        let mut c = steady.clone();
+        c["nativeTimeRemap"] = json!({"curve": [1, 2, 3]});
+        c
+    };
+    for (name, fields) in [("loaded", loaded), ("reversed", reversed), ("steady", steady), ("remapped", remapped)] {
+        let mut clip =
+            json!({"id": "v", "type": "video", "mediaId": "x", "track": 1, "start": 0, "duration": 4, "in": 1});
+        clip.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+        let p = open(json!([clip]), media());
+        let before = heard_both(&p, 5);
+        let (after, _) =
+            splice_model::edit::ops::toggle_link(&p, &[ClipId::from("v")], at(0.0), &mut Ids::counter("n"))
+                .expect("separates")
+                .expect("changes");
+        let sound = after.clips.iter().find(|c| c.kind == ClipKind::Audio).expect("a sound clip");
+        let picture = after.clip("v").unwrap();
+        // The sound clip has what the sound engine reads from the clip it came from.
+        let mut was = p.clip("v").unwrap().as_ref().clone();
+        let keyed = |c: &Clip, k: &str| c.keyframes.as_ref().and_then(|keys| keys.get(k).cloned());
+        for k in ["volume", "pan", "speed"] {
+            assert_eq!(keyed(sound, k), keyed(&was, k), "{name}: {k} keys of the sound");
+        }
+        assert_eq!(keyed(picture, "speed"), keyed(&was, "speed"), "{name}: the picture keeps its ramp");
+        assert!(keyed(picture, "volume").is_none() && keyed(picture, "pan").is_none(), "{name}");
+        was.keyframes = None;
+        assert_eq!(sound.volume, Some(was.volume.unwrap_or(100.0)), "{name}");
+        assert_eq!(sound.pan, was.pan, "{name}");
+        assert_eq!(sound.speed, picture.speed, "{name}");
+        assert_eq!(sound.reverse, was.reverse, "{name}");
+        assert_eq!(sound.fade_in, was.fade_in, "{name}");
+        assert_eq!(sound.fade_out, was.fade_out, "{name}");
+        assert_eq!(sound.audio_fx, was.audio_fx, "{name}");
+        assert_eq!(sound.channel_map, was.channel_map, "{name}");
+        assert_eq!(sound.audio_stream, was.audio_stream, "{name}");
+        assert_eq!(sound.native_time_remap, was.native_time_remap, "{name}");
+        assert_eq!(
+            sound.effects.as_ref().and_then(|e| e.speed_audio.clone()),
+            was.effects.and_then(|e| e.speed_audio),
+            "{name}"
+        );
+        // And it is heard the same.
+        let now = heard_both(&after, 5);
+        for side in 0..2 {
+            for (i, (a, b)) in before[side].iter().zip(&now[side]).enumerate() {
+                assert!((a - b).abs() < 1e-5, "{name}: side {side} differs at frame {i}: {a} against {b}");
+            }
+        }
+        assert!(now[0].iter().any(|v| v.abs() > 0.01), "{name}: silent");
+    }
+}

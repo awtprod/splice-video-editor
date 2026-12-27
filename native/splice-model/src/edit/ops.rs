@@ -2142,11 +2142,25 @@ fn detach_audio(source: &mut Project, index: usize, ids: &mut Ids) -> Result<Cli
         }
     }
     let mut picture = (*clip).clone();
-    if let Some(volume) = picture.keyframes.as_mut().and_then(|k| k.shift_remove("volume")) {
-        let mut keys = Keyframes::new();
-        keys.insert("volume".into(), volume);
+    let mut keys = Keyframes::new();
+    // The sound's own levels move to it; the picture keeps its speed ramp and the sound gets a
+    // copy, so the two stay in step and the sound is heard as it was.
+    for name in ["volume", "pan"] {
+        if let Some(moved) = picture.keyframes.as_mut().and_then(|k| k.shift_remove(name)) {
+            keys.insert(name.into(), moved);
+        }
+    }
+    if let Some(ramp) = picture.keyframes.as_ref().and_then(|k| k.get("speed")) {
+        keys.insert("speed".into(), ramp.clone());
+    }
+    if !keys.is_empty() {
         sound.keyframes = Some(keys);
     }
+    // How a ramp sounds and a Premiere speed curve belong to the sound too.
+    if let Some(mode) = clip.effects.as_ref().and_then(|e| e.speed_audio.clone()) {
+        sound.effects = Some(Effects { speed_audio: Some(mode), ..Effects::default() });
+    }
+    sound.native_time_remap = clip.native_time_remap.clone();
     sound.audio_transition = clip.audio_transition.clone();
     sound.channel_map = clip.channel_map.clone();
     sound.audio_fx = clip.audio_fx.clone();
