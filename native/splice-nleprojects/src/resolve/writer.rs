@@ -866,6 +866,8 @@ pub struct Expect {
     pub partners: Option<BTreeSet<String>>,
     /// Disabled.
     pub disabled: bool,
+    /// The media pool entry it points to.
+    pub media: Option<Value>,
 }
 
 /// One written timeline's expectations.
@@ -1451,6 +1453,10 @@ impl<'w, 's> Writer<'w, 's> {
                     disabled: p.kind == "video"
                         && p.clip.get("enabled") == Some(&Json::Bool(false))
                         && !p.skip_disabled,
+                    media: match p.new {
+                        Some(ix) => self.inserts.get(ix).map(|(_, r)| rows::get(r, "MediaRef").clone()),
+                        None => timeline.item(&p.item_id).map(|i| rows::get(&i.3, "MediaRef").clone()),
+                    },
                 },
             ));
         }
@@ -1871,8 +1877,15 @@ impl<'w, 's> Writer<'w, 's> {
         }
         if let Some((_, skind, _, srow)) = &seed {
             let media_ref = rows::filled(srow, "MediaRef").map(str::to_string);
+            // A clip whose media is no longer the item's own (Replace Clip, or a media made up in
+            // Splice) is a new item with its own media, not the old shot.
+            let replaced = rid
+                .as_ref()
+                .and_then(|r| self.base_clips.get(r))
+                .is_some_and(|b| json::key(b.get("mediaId")) != json::key(clip.get("mediaId")));
             let wanted = match media.get("resolveMediaId") {
                 Some(v) if truthy(Some(v)) => Some(json::show(v)),
+                _ if replaced => None,
                 _ => media_ref.clone(),
             };
             if *skind != kind || media_ref != wanted {

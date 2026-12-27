@@ -1146,3 +1146,31 @@ fn a_slip_is_written_for_an_identity_map_and_named_for_a_retime() {
         }
     }
 }
+
+/// Replace Clip puts new media on a clip that keeps its Resolve item: the save writes the new
+/// media, not the old shot.
+#[test]
+fn a_clip_given_other_media_is_written_with_that_media() {
+    let Some(fx) = fixture("replaced", false) else { return };
+    let mut project = fx.project();
+    let sound = fx.ids["sounds"][0].as_str().unwrap().to_string();
+    let new = fx.dir.join("other.wav");
+    std::fs::copy(&fx.snd, &new).unwrap();
+    project["media"].as_array_mut().unwrap().push(json!({"id": "mnew", "name": "other.wav",
+        "src": format!("file:{}", new.display()), "type": "audio"}));
+    let clip =
+        project["clips"].as_array_mut().unwrap().iter_mut().find(|c| c["resolveItemId"] == json!(sound)).unwrap();
+    clip["mediaId"] = json!("mnew");
+    let mut payload = fx.payload(&project, "Replaced", true);
+    payload["allow"] = json!({"unverifiedMedia": true});
+    let report = fx.save(&payload, Hooks::default()).unwrap();
+    let conn = Connection::open(path_of(&report)).unwrap();
+    let paths: Vec<Option<String>> = conn
+        .prepare("SELECT MediaFilePath FROM Sm2TiItem WHERE DbType = 'Sm2TiAudioClip' ORDER BY Start")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(paths.iter().flatten().any(|p| p.ends_with("other.wav")), "{paths:?} {report}");
+}

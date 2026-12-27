@@ -412,6 +412,12 @@ pub fn read_back(path: &Path, plan: &Plan, scratch: Option<&Path>) -> SResult<Ve
                     if want.disabled { "True" } else { "False" }
                 ));
             }
+            if let (Some(row), Some(media)) = (seed.row("Sm2TiItem", item_id)?, &want.media)
+                && !matches!(media, rows::Value::Null)
+                && rows::get(&row, "MediaRef") != media
+            {
+                differences.push(format!("{place}: points to other media than meant"));
+            }
             if let Some(row) = seed.row("Sm2TiItem", item_id)?
                 && matches!(rows::text(&row, "DbType"), Some(items::PICTURE) | Some(items::SOUND))
                 && let Some(partners) = &want.partners
