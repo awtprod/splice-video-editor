@@ -2773,7 +2773,12 @@ impl<'w, 's> Writer<'w, 's> {
                 "An item of the timeline has an unreadable start, so the start timecode cannot be changed.",
             ));
         };
-        let moved = format!("{}{}", w + self.delta, rest.map(|f| format!("|{f}")).unwrap_or_default());
+        let Some(w) = w.checked_add(self.delta) else {
+            return Err(SaveError::write(
+                "An item of the timeline starts too far out for the start timecode to be changed.",
+            ));
+        };
+        let moved = format!("{}{}", w, rest.map(|f| format!("|{f}")).unwrap_or_default());
         self.update("Sm2TiItem", item_id, "Start", Value::Text(moved));
         Ok(())
     }

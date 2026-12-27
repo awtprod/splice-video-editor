@@ -214,9 +214,9 @@ pub fn fps_label(num: i64, den: i64) -> String {
 
 /// `timecode`.
 pub fn timecode(frame: i64, num: i64, den: i64) -> String {
-    let nominal = (py::round(num as f64 / den as f64, 0) as i64).max(1);
+    let nominal = (py::round(num as f64 / den as f64, 0) as u64).max(1);
     let sign = if frame < 0 { "-" } else { "" };
-    let frame = frame.abs();
+    let frame = frame.unsigned_abs();
     let (seconds, frames) = (frame / nominal, frame % nominal);
     format!("{sign}{:02}:{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60, frames)
 }
@@ -808,7 +808,8 @@ impl Warnings {
         }
         g.count += 1;
         g.variants.insert(what);
-        if self.kept < MAX_DETAILS * 4 {
+        // (Past the budget, a group still keeps its first example: its line is built from it.)
+        if self.kept < MAX_DETAILS * 4 || g.texts.is_empty() {
             self.kept += 1;
             g.seen.insert(text.clone());
             g.texts.push((place, text));
@@ -1448,14 +1449,14 @@ pub fn to_splice(
                                 place,
                                 kind: kind.clone(),
                                 track: splice_track,
-                                start: start - start_frame,
+                                start: start.saturating_sub(start_frame),
                                 duration: duration as f64 + duration_fraction,
                                 style: text(Some(item), "PrettyType").or(Some(name.clone()).filter(|n| !n.is_empty())),
                                 id: item.get("DbId").map(str::to_string),
                             });
                             continue;
                         }
-                        let relative = start - start_frame;
+                        let relative = start.saturating_sub(start_frame);
                         if relative < 0 {
                             w.add(format!("{place}: the clip starts before the timeline start and is not imported."));
                             continue;
@@ -2016,10 +2017,11 @@ fn transition(t: &Transition, clips: &mut [Map<String, Json>], seconds: &dyn Fn(
         return;
     };
     let cut = frames_of(&clips[incoming], 0);
-    let outgoing = same.iter().any(|&i| i != incoming && frames_of(&clips[i], 0) + frames_of(&clips[i], 1) == cut);
+    let outgoing =
+        same.iter().any(|&i| i != incoming && frames_of(&clips[i], 0).saturating_add(frames_of(&clips[i], 1)) == cut);
     let c = &mut clips[incoming];
     c.insert("transitionDuration".into(), py::num(seconds(length)));
-    c.insert("transitionBefore".into(), py::num(seconds((cut - start) as f64)));
+    c.insert("transitionBefore".into(), py::num(seconds(cut.saturating_sub(start) as f64)));
     if !outgoing {
         if t.kind == "video" && cut == start {
             c.insert("transition".into(), Json::from("fade"));
