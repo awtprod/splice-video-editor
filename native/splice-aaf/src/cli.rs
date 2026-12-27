@@ -342,7 +342,7 @@ fn internal(args: &[String]) -> Result<(), Failure> {
                         storage.stream(name, data).map_err(|e| refused(e.0))?;
                     } else if let Some(hex) = c.get("stream").and_then(Json::as_str) {
                         let data: Vec<u8> = (0..hex.len() / 2)
-                            .filter_map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok())
+                            .filter_map(|i| u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok())
                             .collect();
                         storage.stream(name, data).map_err(|e| refused(e.0))?;
                     } else {
@@ -369,7 +369,7 @@ fn internal(args: &[String]) -> Result<(), Failure> {
         Some("bwf-summary") => {
             let Some(hex) = args.get(1) else { return usage("internal bwf-summary <hex>") };
             let data: Vec<u8> =
-                (0..hex.len() / 2).filter_map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()).collect();
+                (0..hex.len() / 2).filter_map(|i| u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()).collect();
             let summary = crate::bwf::summary(&data).map_err(refused)?;
             println!("{}", summary.iter().map(|x| format!("{x:02x}")).collect::<String>());
             Ok(())
@@ -408,5 +408,15 @@ mod tests {
             std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o640)).unwrap();
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod hex_tests {
+    #[test]
+    fn hex_with_wide_letters_is_refused_not_a_crash() {
+        // Four bytes is two pairs; the second pair would cut the euro sign in half.
+        let args = ["internal".to_string(), "bwf-summary".to_string(), "00€0".to_string()];
+        assert!(super::run(&args).is_err());
     }
 }

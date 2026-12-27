@@ -270,7 +270,11 @@ impl std::fmt::Debug for EngineOptions {
 pub fn resolve_media(media: &splice_model::schema::Media, media_root: Option<&std::path::Path>) -> Option<PathBuf> {
     let mut paths = media_paths(media, media_root);
     if media.original_src.as_deref().is_some_and(|o| !o.is_empty() && o != media.src) && !media.src.is_empty() {
-        paths.pop();
+        // Drop the proxy's path, if it gave one: a proxy that was refused (it climbs out of the
+        // media root) left nothing to drop, and the original before it must stay.
+        if src_path(&media.src, media_root).is_some() {
+            paths.pop();
+        }
     }
     paths.into_iter().find(|p| p.is_file())
 }
@@ -279,22 +283,26 @@ pub fn resolve_media(media: &splice_model::schema::Media, media_root: Option<&st
 pub fn media_paths(media: &splice_model::schema::Media, media_root: Option<&std::path::Path>) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = media.path.iter().filter(|p| !p.is_empty()).map(PathBuf::from).collect();
     for src in [media.original_src.as_deref(), Some(media.src.as_str())].into_iter().flatten() {
-        if src.is_empty() {
-            continue;
-        }
-        let decoded = percent_decode(src.split('?').next().unwrap_or(src));
-        if let Some(rest) = decoded.strip_prefix("file://") {
-            paths.push(rest.into());
-        } else if let (Some(rest), Some(root)) = (decoded.strip_prefix("/media/"), media_root) {
-            // Stay inside the media root.
-            if !rest.split('/').any(|c| c == "..") {
-                paths.push(root.join(rest));
-            }
-        } else {
-            paths.push(decoded.into());
-        }
+        paths.extend(src_path(src, media_root));
     }
     paths
+}
+
+/// The file one `src` names (a path, a `file://` URL or `/media/...` under the root), or `None`
+/// when it is empty or climbs out of the media root.
+fn src_path(src: &str, media_root: Option<&std::path::Path>) -> Option<PathBuf> {
+    if src.is_empty() {
+        return None;
+    }
+    let decoded = percent_decode(src.split('?').next().unwrap_or(src));
+    if let Some(rest) = decoded.strip_prefix("file://") {
+        Some(rest.into())
+    } else if let (Some(rest), Some(root)) = (decoded.strip_prefix("/media/"), media_root) {
+        // Stay inside the media root.
+        (!rest.split('/').any(|c| c == "..")).then(|| root.join(rest))
+    } else {
+        Some(decoded.into())
+    }
 }
 
 fn percent_decode(s: &str) -> String {
@@ -304,7 +312,9 @@ fn percent_decode(s: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
-            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+            // The two bytes after the `%` may be part of a letter, so look at bytes, not text.
+            && let Some(v) =
+                bytes.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok()).and_then(|h| u8::from_str_radix(h, 16).ok())
         {
             out.push(v);
             i += 3;
@@ -314,4 +324,47 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn media(extra: serde_json::Value) -> splice_model::schema::Media {
+        let mut item = serde_json::json!({"id": "m1", "name": "clip", "type": "video", "duration": 1});
+        item.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let p = serde_json::json!({"name": "t", "width": 64, "height": 36, "fps": 24, "media": [item], "clips": []});
+        splice_model::migrate::open_any(&p.to_string()).expect("opens").project.media[0].as_ref().clone()
+    }
+
+    #[test]
+    fn a_percent_sign_before_a_wide_letter_is_kept_as_it_is() {
+        for src in ["/tmp/100%€uro.mov", "/tmp/50%é.mov", "/tmp/%€", "/tmp/a%"] {
+            let found = media_paths(&media(serde_json::json!({"src": src})), None);
+            assert_eq!(found, vec![PathBuf::from(src)], "{src}");
+        }
+        let found = media_paths(&media(serde_json::json!({"src": "/tmp/a%20b%C3%A9.mov"})), None);
+        assert_eq!(found, vec![PathBuf::from("/tmp/a bé.mov")]);
+    }
+
+    #[test]
+    fn a_proxy_refused_for_leaving_the_media_root_does_not_take_the_original_with_it() {
+        let dir = std::env::temp_dir().join(format!("splice-resolve-{}", std::process::id()));
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let original = dir.join("original.mov");
+        std::fs::write(&original, b"x").unwrap();
+        let item = media(serde_json::json!({
+            "originalSrc": original.to_string_lossy(), "src": "/media/../escaped_proxy.mov"
+        }));
+        let found = resolve_media(&item, Some(&root));
+        // The proxy, when it is allowed, still never stands for a missing original.
+        let proxied = media(serde_json::json!({
+            "originalSrc": dir.join("gone.mov").to_string_lossy(), "src": original.to_string_lossy()
+        }));
+        let stood_in = resolve_media(&proxied, Some(&root));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found, Some(original));
+        assert_eq!(stood_in, None);
+    }
 }

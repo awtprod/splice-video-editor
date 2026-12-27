@@ -474,7 +474,7 @@ fn crop_at(clip: &Clip, local: f64) -> Option<CropValues> {
 
 fn hex_color(text: Option<&str>, default: [u8; 3]) -> [u8; 3] {
     let Some(t) = text.and_then(|t| t.strip_prefix('#')).filter(|t| t.len() == 6) else { return default };
-    let byte = |i: usize| u8::from_str_radix(&t[i..i + 2], 16).ok();
+    let byte = |i: usize| u8::from_str_radix(t.get(i..i + 2)?, 16).ok();
     match (byte(0), byte(2), byte(4)) {
         (Some(r), Some(g), Some(b)) => [r, g, b],
         _ => default,
@@ -1195,4 +1195,16 @@ pub(crate) fn frame_shown(index: &splice_media::FrameIndex, start: Time, time: T
         Pick::AtOrBefore => time - start + SAMPLE_TOLERANCE,
     };
     if t < Time::ZERO { 0 } else { index.frame_at_time(t) }
+}
+
+#[cfg(test)]
+mod colour_tests {
+    use super::hex_color;
+
+    #[test]
+    fn a_title_colour_with_wide_letters_falls_back_instead_of_panicking() {
+        assert_eq!(hex_color(Some("#€abc"), [1, 2, 3]), [1, 2, 3]);
+        assert_eq!(hex_color(Some("#12é456"), [1, 2, 3]), [1, 2, 3]);
+        assert_eq!(hex_color(Some("#ff8000"), [1, 2, 3]), [255, 128, 0]);
+    }
 }
