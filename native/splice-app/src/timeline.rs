@@ -117,7 +117,7 @@ pub enum Drag {
     Roll { left: ClipId, right: ClipId, at: Time },
     Slip { id: ClipId, from_x: f32, delta: Time },
     Slide { id: ClipId, from_x: f32, delta: Time },
-    Height { lane: TrackRef, from_y: f32, from_h: f32 },
+    Height { lane: TrackRef, from_y: f32, from_h: f32, was: Option<f32> },
     Transition(crate::transitions::TransitionDrag),
     Fade(crate::sound_fx::FadeDrag),
     Automation(crate::automation::PointDrag),
@@ -1170,7 +1170,8 @@ impl SpliceApp {
             if let Some((lane, top)) =
                 rows.iter().zip(tops).find(|(lane, t)| (l.y - (**t + self.timeline.height(**lane))).abs() < 3.0)
             {
-                self.timeline.drag = Some(Drag::Height { lane: *lane, from_y: l.y, from_h: l.y - top });
+                let was = self.timeline.heights.get(lane).copied();
+                self.timeline.drag = Some(Drag::Height { lane: *lane, from_y: l.y, from_h: l.y - top, was });
             }
             return;
         }
@@ -1244,7 +1245,7 @@ impl SpliceApp {
                 let t = project.frame_rate.snap(self.timeline.time_at(l.x));
                 self.pending.push(Command::Seek(t));
             }
-            Drag::Height { lane, from_y, from_h } => {
+            Drag::Height { lane, from_y, from_h, .. } => {
                 let h = (from_h + l.y - from_y).clamp(MIN_TRACK_H, 240.0);
                 self.timeline.heights.insert(lane, h);
             }
@@ -1300,6 +1301,32 @@ impl SpliceApp {
             Drag::Automation(_) => self.automation_drag(l, project, rows),
             Drag::Marquee { .. } => {}
         }
+    }
+
+    /// Escape, or the window losing the keyboard, during a drag on the timeline: the drag is given
+    /// up and nothing is committed (a track's height goes back; a scrub just ends). Whether there
+    /// was one; the Escape that did it is then not for anything else.
+    pub(crate) fn cancel_timeline_drag(&mut self, ctx: &egui::Context) -> bool {
+        if self.timeline.drag.is_none() {
+            return false;
+        }
+        let (escape, blurred) = ctx.input(|i| {
+            let escape =
+                i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, .. }));
+            let blurred = !i.focused || i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)));
+            (escape, blurred)
+        });
+        if !(escape || blurred) {
+            return false;
+        }
+        self.timeline.snap_x = None;
+        if let Some(Drag::Height { lane, was, .. }) = self.timeline.drag.take() {
+            match was {
+                Some(h) => self.timeline.heights.insert(lane, h),
+                None => self.timeline.heights.remove(&lane),
+            };
+        }
+        escape
     }
 
     fn timeline_release(&mut self, l: egui::Vec2, project: &Project, rows: &[TrackRef], tops: &[f32]) {

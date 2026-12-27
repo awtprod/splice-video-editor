@@ -1634,6 +1634,8 @@ impl SpliceApp {
         if !self.hold_keys(ctx) {
             return;
         }
+        // (Escape that gives up a drag is not for deselecting as well.)
+        let gave_up = self.cancel_timeline_drag(ctx);
         let mut full = self.full_screen.take_keys();
         let dialog = self.dialog.is_some();
         if dialog {
@@ -1664,7 +1666,8 @@ impl SpliceApp {
                 .collect()
         });
         // Escape in a field only leaves it: what was typed is still to be taken from it.
-        let presses = presses.into_iter().filter(|p| !(left && p.0.0 == egui::Key::Escape)).map(|p| (p, typing));
+        let presses =
+            presses.into_iter().filter(|p| !((left || gave_up) && p.0.0 == egui::Key::Escape)).map(|p| (p, typing));
         let full = full.into_iter().map(|(k, p, m)| (((k, p, m, false), None), false));
         for (((key, physical, mods, repeat), read), typing) in presses.chain(full) {
             // Keys of a mode (multicam angles, trim mode) come first.
