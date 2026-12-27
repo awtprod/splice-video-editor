@@ -287,3 +287,126 @@ fn refusals_name_the_cause_as_the_reference_does() {
         assert!(zstd::decompress(&f, 100).unwrap_err().0.contains("does not match"), "size {size}");
     }
 }
+
+/// A zip of stored members built by hand: `zip64` writes the Zip64 end record and locator between
+/// the directory and the end record, `prefix` data in front, `comment` after the end record.
+fn stored_zip(entries: &[(&str, &[u8])], zip64: bool, prefix: &[u8], comment: &[u8]) -> Vec<u8> {
+    let mut out = prefix.to_vec();
+    let mut central = Vec::new();
+    for (name, body) in entries {
+        let mut crc = flate2::Crc::new();
+        crc.update(body);
+        let offset = (out.len() - prefix.len()) as u32;
+        out.extend(0x0403_4b50u32.to_le_bytes());
+        out.extend([20u8, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        out.extend(crc.sum().to_le_bytes());
+        out.extend((body.len() as u32).to_le_bytes());
+        out.extend((body.len() as u32).to_le_bytes());
+        out.extend((name.len() as u16).to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out.extend(name.as_bytes());
+        out.extend(*body);
+        central.extend(0x0201_4b50u32.to_le_bytes());
+        central.extend([20u8, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        central.extend(crc.sum().to_le_bytes());
+        central.extend((body.len() as u32).to_le_bytes());
+        central.extend((body.len() as u32).to_le_bytes());
+        central.extend((name.len() as u16).to_le_bytes());
+        central.extend([0u8; 12]);
+        central.extend(offset.to_le_bytes());
+        central.extend(name.as_bytes());
+    }
+    let cd_offset = (out.len() - prefix.len()) as u64;
+    out.extend(&central);
+    if zip64 {
+        let z64_at = (out.len() - prefix.len()) as u64;
+        out.extend(0x0606_4b50u32.to_le_bytes());
+        out.extend(44u64.to_le_bytes());
+        out.extend([45u8, 0, 45, 0]);
+        out.extend([0u8; 8]);
+        out.extend((entries.len() as u64).to_le_bytes());
+        out.extend((entries.len() as u64).to_le_bytes());
+        out.extend((central.len() as u64).to_le_bytes());
+        out.extend(cd_offset.to_le_bytes());
+        out.extend(0x0706_4b50u32.to_le_bytes());
+        out.extend([0u8; 4]);
+        out.extend(z64_at.to_le_bytes());
+        out.extend(1u32.to_le_bytes());
+    }
+    out.extend(0x0605_4b50u32.to_le_bytes());
+    out.extend([0u8; 4]);
+    let (n, size, at) = if zip64 {
+        (0xFFFFu16, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32)
+    } else {
+        (entries.len() as u16, central.len() as u32, cd_offset as u32)
+    };
+    out.extend(n.to_le_bytes());
+    out.extend(n.to_le_bytes());
+    out.extend(size.to_le_bytes());
+    out.extend(at.to_le_bytes());
+    out.extend((comment.len() as u16).to_le_bytes());
+    out.extend(comment);
+    out
+}
+
+fn contents(archive: &[u8]) -> Result<Vec<(String, Vec<u8>)>, zip::ZipError> {
+    zip::members(archive, 100)?.iter().map(|m| Ok((m.name.clone(), zip::read(archive, m, 1000)?))).collect()
+}
+
+#[test]
+fn a_valid_zip64_archive_opens_with_or_without_data_before_it() {
+    let entries: [(&str, &[u8]); 2] = [("a.xml", b"<a/>"), ("b/c.xml", b"<c>text</c>")];
+    let want: Vec<(String, Vec<u8>)> = entries.iter().map(|(n, b)| (n.to_string(), b.to_vec())).collect();
+    for prefix in [&b""[..], &b"MZ stub that is not part of the archive"[..]] {
+        assert_eq!(
+            contents(&stored_zip(&entries, true, prefix, b"")).unwrap(),
+            want,
+            "zip64, {} bytes before",
+            prefix.len()
+        );
+        assert_eq!(
+            contents(&stored_zip(&entries, false, prefix, b"")).unwrap(),
+            want,
+            "zip, {} bytes before",
+            prefix.len()
+        );
+    }
+}
+
+#[test]
+fn a_hostile_zip64_locator_is_refused_without_a_panic() {
+    let entries: [(&str, &[u8]); 1] = [("a.xml", b"<a/>")];
+    let good = stored_zip(&entries, true, b"", b"");
+    // The locator sits 20 bytes before the end record; its offset field is 8 bytes into it.
+    let locator = good.len() - 22 - 20;
+    for hostile in [u64::MAX, u64::MAX - 3, 1 << 63, good.len() as u64, 0] {
+        let mut d = good.clone();
+        d[locator + 8..locator + 16].copy_from_slice(&hostile.to_le_bytes());
+        // (A locator that is wrong but whose record is where records go is still read.)
+        let _ = zip::members(&d, 100);
+    }
+    let mut d = good.clone();
+    d[locator + 8..locator + 16].copy_from_slice(&u64::MAX.to_le_bytes());
+    // Break the record the standard place holds too: nothing is left to find.
+    let record = locator - 56;
+    d[record..record + 4].copy_from_slice(&[0; 4]);
+    assert!(zip::members(&d, 100).is_err());
+    // Hostile numbers inside the record.
+    for field in [32usize, 40, 48] {
+        for hostile in [u64::MAX, u64::MAX - 40, 1 << 63] {
+            let mut d = good.clone();
+            d[record + field..record + field + 8].copy_from_slice(&hostile.to_le_bytes());
+            assert!(contents(&d).is_err(), "field {field} = {hostile}");
+        }
+    }
+}
+
+#[test]
+fn a_comment_holding_the_end_marker_does_not_hide_the_archive() {
+    let entries: [(&str, &[u8]); 1] = [("a.xml", b"<a/>")];
+    let mut comment = b"see PK\x05\x06".to_vec();
+    comment.extend([0u8; 30]);
+    let want = vec![("a.xml".to_string(), b"<a/>".to_vec())];
+    assert_eq!(contents(&stored_zip(&entries, false, b"", &comment)).unwrap(), want);
+    assert_eq!(contents(&stored_zip(&entries, true, b"", &comment)).unwrap(), want);
+}
