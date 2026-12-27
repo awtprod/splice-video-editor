@@ -94,7 +94,12 @@ impl Gpu {
         if options.timestamps && adapter.features().contains(timestamps) {
             features |= timestamps;
         }
-        let limits = wgpu::Limits::default().using_resolution(adapter.limits());
+        // wgpu's defaults hold buffers to 256 MiB (storage bindings 128 MiB), which an 8K 4:4:4
+        // read-back passes: ask for what the adapter offers.
+        let offered = adapter.limits();
+        let mut limits = wgpu::Limits::default().using_resolution(offered.clone());
+        limits.max_buffer_size = offered.max_buffer_size;
+        limits.max_storage_buffer_binding_size = offered.max_storage_buffer_binding_size;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("splice"),
             required_features: features,
@@ -134,7 +139,8 @@ impl Gpu {
     /// Wraps a device someone else made (the application's window toolkit), so the engine
     /// renders on the same device and its textures can be shown without a copy. The device
     /// should have been created with `Limits::default().using_resolution(adapter.limits())` or
-    /// larger.
+    /// larger (and the adapter's own `max_buffer_size`, or large pictures are refused with a
+    /// message about the card's buffer limit).
     pub fn from_device(
         instance: wgpu::Instance,
         adapter: wgpu::Adapter,
@@ -188,6 +194,21 @@ impl Gpu {
             min_filter: wgpu::FilterMode::Nearest,
             ..Default::default()
         })
+    }
+
+    /// Refuses a single buffer of `bytes` that the graphics card cannot make, in plain words
+    /// (instead of wgpu's validation text).
+    pub(crate) fn check_buffer(&self, bytes: u64, what: &str) -> Result<()> {
+        let most = self.device.limits().max_buffer_size;
+        if bytes > most {
+            const MIB: u64 = 1 << 20;
+            return Err(Error::TooLarge(format!(
+                "{what} needs {} MiB of graphics memory in one piece, and this graphics card allows {} MiB",
+                bytes.div_ceil(MIB),
+                most / MIB
+            )));
+        }
+        Ok(())
     }
 
     /// Blocks until `submission` (and everything before it) is done; a lost device or a poll

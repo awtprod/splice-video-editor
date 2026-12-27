@@ -63,7 +63,7 @@ The `splice` command does the same work without a window (`splice export`, `rend
 - **Assistant:** it works from no transcript, so it cannot cut by what is said unless there are captions; the chat is not saved.
 - **Delivery:** no AV1, image sequences, DCP, IMF, Dolby Vision or embedded broadcast captions. Exports waiting in the render queue are dropped, after a warning, when you quit.
 - **Also missing:** plug-ins, control surfaces, output to a reference monitor, shared projects, macOS.
-- **Not proven:** a real Windows desktop with a real graphics card and speakers (automated tests run there, on a software one); Splice's AAF files in Pro Tools, Fairlight or Nuendo; a Premiere project saved back by the native editor, in Premiere; vendor camera RAW with real files.
+- **Not proven:** more than one real Windows desktop (one has been tried with a real graphics card, where nobody could judge the sound; the automated tests run on a software one); Splice's AAF files in Pro Tools, Fairlight or Nuendo; a Premiere project saved back by the native editor, in Premiere; vendor camera RAW with real files.
 
 Known problems and what to do about them: [docs/known-issues.md](docs/known-issues.md).
 

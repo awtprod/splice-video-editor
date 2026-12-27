@@ -654,6 +654,7 @@ pub fn read_planes(gpu: &Gpu, frame: &GpuFrame) -> Result<Vec<Vec<u16>>> {
         }
         let texel = t.format().block_copy_size(None).unwrap_or(2);
         let (line, row) = (t.width() * texel, (t.width() * texel).next_multiple_of(256));
+        gpu.check_buffer(u64::from(row) * u64::from(t.height()), "reading this picture back")?;
         let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback"),
             size: u64::from(row) * u64::from(t.height()),

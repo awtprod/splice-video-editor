@@ -142,7 +142,10 @@ fn every_frame_that_passes_is_shown_or_counted_as_dropped() {
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
     settle(&mut h);
     h.state_mut().play_program(1.0);
-    let shown = |a: &SpliceApp| a.program.renderer.shown().filter(|s| s.1).map(|s| rate.frame_floor(s.0));
+    let shown = |a: &SpliceApp| {
+        assert!(!matches!(a.program.last, Drawn::Unavailable(_)), "a frame was not drawn: {:?}", a.program.last);
+        a.program.renderer.shown().filter(|s| s.1).map(|s| rate.frame_floor(s.0))
+    };
     step_until(&mut h, "the first picture", |a| shown(a).is_some());
     let first = shown(h.state()).unwrap();
     let mut said = false;
