@@ -68,7 +68,7 @@ fn a_clean_aperture_is_known_and_taken_off_on_request() {
 fn a_border_of_any_size_and_chroma_is_taken_off_whole_or_not_at_all() {
     let dir = splice_testmedia::scratch("border-any");
     for (pix, name) in [("yuv411p", "one-in-four across"), ("yuv410p", "one-in-four both ways"), ("yuv420p", "half")] {
-        let file = dir.join(format!("{pix}.nut"));
+        let file = dir.join(format!("{pix}.mkv"));
         let picture = "testsrc2=s=64x48:r=5:d=1";
         let args = ["-f", "lavfi", "-i", picture, "-c:v", "ffv1", "-pix_fmt", pix, file.to_str().unwrap()];
         splice_testmedia::ffmpeg(&args);
