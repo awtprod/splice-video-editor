@@ -478,7 +478,11 @@ pub fn check_footage_with(
             let end = crate::nest::nested_length(root, child).as_secs_f64();
             return Ok(Some((end, root.name.clone(), sub_in.as_secs_f64())));
         }
-        if plan::is_still(root) || root.native_generator.is_some() || root.multicam.is_some() {
+        if plan::is_still(root)
+            || root.native_generator.is_some()
+            || root.multicam.is_some()
+            || root.adjustment == Some(true)
+        {
             return Ok(None);
         }
         let Some(path) = resolve(root) else { return Ok(None) };
@@ -494,14 +498,18 @@ pub fn check_footage_with(
         };
         // The clip draws from its transition's lead to its end; a tail it plays past its end for
         // the next clip's dissolve or wipe is checked with that clip (below), as the prior.
-        if !overlaps(clip.start - before_time, clip.end()) {
+        // A switched-off clip draws nothing (not even as a transition's side), so its footage
+        // does not matter.
+        if !clip.is_enabled() || !overlaps(clip.start - before_time, clip.end()) {
             continue;
         }
-        if clip.is_enabled()
-            && let Some(m) = clip.media_id.as_deref().and_then(|id| seq.media_by_id(id))
-        {
+        if let Some(m) = clip.media_id.as_deref().and_then(|id| seq.media_by_id(id)) {
             let (root, _) = plan::root_media(seq, m)?;
-            let made = root.nested_project.is_some() || root.native_generator.is_some() || root.multicam.is_some();
+            // An adjustment clip, like any made picture, has no file.
+            let made = root.nested_project.is_some()
+                || root.native_generator.is_some()
+                || root.multicam.is_some()
+                || root.adjustment == Some(true);
             if !made && resolve(root).is_none() {
                 return Err(unavailable(root));
             }
@@ -539,6 +547,10 @@ pub fn check_footage_with(
         else {
             continue;
         };
+        // A switched-off clip before the transition plays no tail, so it needs no footage.
+        if !prior.is_enabled() {
+            continue;
+        }
         let Some((actual, _, sub_in)) = length(prior)? else { continue };
         let ps = prior.speed();
         let available = if prior.is_reverse() {
@@ -851,5 +863,66 @@ mod tests {
         assert_eq!(frame_half_even(r, t(0.75)), 2);
         assert_eq!(frame_half_even(r, t(1.25)), 2);
         assert_eq!(frame_half_even(r, t(1.3)), 3);
+    }
+
+    fn checked(project: serde_json::Value, lengths: &[(&str, f64)]) -> Result<()> {
+        let project = splice_model::migrate::open_any(&project.to_string()).expect("opens").project;
+        let frames = project.frame_rate.frame_round(Time::from_secs_f64(10.0).unwrap());
+        check_footage_with(&project, 0, frames, &|m| Some(std::path::PathBuf::from(&m.src)), &mut |m, _| {
+            let secs = lengths.iter().find(|(id, _)| *id == m.id).map_or(10.0, |(_, s)| *s);
+            Ok((240, Time::from_secs_f64(secs).unwrap()))
+        })
+    }
+
+    fn two_clips(first_enabled: bool) -> serde_json::Value {
+        serde_json::json!({
+            "name": "t", "width": 64, "height": 36, "fps": 24,
+            "media": [
+                {"id": "m1", "name": "a.mov", "src": "/fake/a.mov", "type": "video", "duration": 2},
+                {"id": "m2", "name": "b.mov", "src": "/fake/b.mov", "type": "video", "duration": 4}
+            ],
+            "clips": [
+                {"id": "c1", "mediaId": "m1", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 0,
+                 "enabled": first_enabled},
+                {"id": "c2", "mediaId": "m2", "type": "video", "track": 1, "start": 2, "duration": 2, "in": 1,
+                 "transition": "dissolve", "transitionDuration": 1.0, "transitionBefore": 0.5}
+            ]
+        })
+    }
+
+    #[test]
+    fn an_adjustment_clip_needs_no_file() {
+        let p = serde_json::json!({
+            "name": "t", "width": 64, "height": 36, "fps": 24,
+            "media": [{"id": "adj", "name": "Grade", "src": "", "type": "video", "duration": 10, "adjustment": true}],
+            "clips": [{"id": "c1", "mediaId": "adj", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 0}]
+        });
+        let project = splice_model::migrate::open_any(&p.to_string()).expect("opens").project;
+        let none = |_: &splice_model::schema::Media| None;
+        check_footage_with(&project, 0, 48, &none, &mut |_, _| panic!("no file to measure")).unwrap();
+    }
+
+    #[test]
+    fn a_switched_off_clip_is_not_checked_for_footage() {
+        let p = serde_json::json!({
+            "name": "t", "width": 64, "height": 36, "fps": 24,
+            "media": [{"id": "m1", "name": "short.mov", "src": "/fake/short.mov", "type": "video", "duration": 10}],
+            "clips": [{"id": "c1", "mediaId": "m1", "type": "video", "track": 1, "start": 0, "duration": 5, "in": 0,
+                       "enabled": false}]
+        });
+        checked(p.clone(), &[("m1", 1.0)]).unwrap();
+        // The same clip switched on is still refused.
+        let mut on = p;
+        on["clips"][0]["enabled"] = true.into();
+        let err = checked(on, &[("m1", 1.0)]).unwrap_err();
+        assert!(err.to_string().contains("ends before this clip's out point"), "{err}");
+    }
+
+    #[test]
+    fn a_transition_needs_no_tail_from_a_switched_off_neighbour() {
+        // Nothing of the switched-off clip is drawn, so it has no tail to run short of.
+        checked(two_clips(false), &[("m1", 2.0), ("m2", 4.0)]).unwrap();
+        let err = checked(two_clips(true), &[("m1", 2.0), ("m2", 4.0)]).unwrap_err();
+        assert!(err.to_string().contains("unused outgoing footage"), "{err}");
     }
 }
