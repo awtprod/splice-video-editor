@@ -8,7 +8,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use egui::{Color32, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 use splice_engine::MulticamPosition;
@@ -576,8 +577,61 @@ pub struct CreateMulticam {
     pub audio: usize,
 }
 
+/// A sound sync listening on a thread of its own, for the multicam clip it will make.
+pub struct Listening {
+    cancel: Arc<AtomicBool>,
+    /// How much is listened to, from 0 to 1 (an `f64`'s bits).
+    done: Arc<AtomicU64>,
+    found: Receiver<Result<Vec<f64>, String>>,
+    /// The document it was started for.
+    generation: u64,
+    media: Vec<MediaId>,
+    /// The files listened to (a source that is another file by then is not the one).
+    paths: Vec<(String, PathBuf)>,
+    audio: AudioMode,
+    name: Option<String>,
+}
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Listening {
+    /// How much has been listened to, 0 to 1.
+    pub fn progress(&self) -> f64 {
+        f64::from_bits(self.done.load(Ordering::Relaxed))
+    }
+}
+
 impl SpliceApp {
-    /// Makes a multicam media item from sources (one undo step).
+    /// The files whose sound a sound sync listens to, by the name of their media item.
+    fn sound_sources(&self, items: &[Arc<Media>]) -> Result<Vec<(String, PathBuf)>, String> {
+        let base = self.doc.base_dir().map(Path::to_path_buf);
+        items
+            .iter()
+            .map(|m| {
+                let f = crate::document::resolve_media(m, base.as_deref())
+                    .filter(|f| !f.proxy)
+                    .ok_or(format!("\"{}\" is offline.", m.name))?;
+                Ok((m.name.clone(), f.path))
+            })
+            .collect()
+    }
+
+    fn multicam_items(&self, media: &[MediaId]) -> Result<Vec<Arc<Media>>, String> {
+        let p = self.doc.project();
+        let items: Vec<Arc<Media>> =
+            media.iter().filter_map(|id| p.media.iter().find(|m| &m.id == id).cloned()).collect();
+        if items.len() != media.len() {
+            return Err("One of the selected media items is missing.".into());
+        }
+        Ok(items)
+    }
+
+    /// Makes a multicam media item from sources (one undo step). A sound sync listens to the
+    /// sources on this thread, and waits for it: the window uses [`SpliceApp::listen_for_multicam`].
     pub fn create_multicam(
         &mut self,
         media: &[MediaId],
@@ -585,27 +639,27 @@ impl SpliceApp {
         audio: AudioMode,
         name: Option<String>,
     ) -> Result<MediaId, String> {
-        let p = self.doc.project().clone();
-        let items: Vec<Arc<Media>> =
-            media.iter().filter_map(|id| p.media.iter().find(|m| &m.id == id).cloned()).collect();
-        if items.len() != media.len() {
-            return Err("One of the selected media items is missing.".into());
-        }
-        let timecodes: HashMap<MediaId, String> =
-            self.probed.iter().filter_map(|(id, i)| i.timecode.clone().map(|t| (id.clone(), t))).collect();
+        let items = self.multicam_items(media)?;
         let sound = if sync == SyncBy::Sound && items.len() >= 2 && items.len() <= 9 {
-            let base = self.doc.base_dir().map(Path::to_path_buf);
-            let mut paths = Vec::new();
-            for m in &items {
-                let f = crate::document::resolve_media(m, base.as_deref())
-                    .filter(|f| !f.proxy)
-                    .ok_or(format!("\"{}\" is offline.", m.name))?;
-                paths.push((m.name.clone(), f.path));
-            }
-            Some(sound_offsets(&paths)?)
+            Some(sound_offsets(&self.sound_sources(&items)?)?)
         } else {
             None
         };
+        self.build_multicam(items, sync, audio, name, sound)
+    }
+
+    /// The multicam item for `items`, once any sound sync is listened to.
+    fn build_multicam(
+        &mut self,
+        items: Vec<Arc<Media>>,
+        sync: SyncBy,
+        audio: AudioMode,
+        name: Option<String>,
+        sound: Option<Vec<f64>>,
+    ) -> Result<MediaId, String> {
+        let p = self.doc.project().clone();
+        let timecodes: HashMap<MediaId, String> =
+            self.probed.iter().filter_map(|(id, i)| i.timecode.clone().map(|t| (id.clone(), t))).collect();
         let angles = compute_angles(&p, &items, sync, &timecodes, sound.as_deref())?;
         let id: MediaId = self.doc.editor.ids.fresh();
         let name = name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| next_name(&p));
@@ -618,6 +672,99 @@ impl SpliceApp {
             sync.label().to_lowercase()
         ));
         Ok(id)
+    }
+
+    /// Makes a multicam item synced by sound, listening on a thread of its own: the window keeps
+    /// drawing, and the item is made when it is done (see [`SpliceApp::multicam_frame`]).
+    pub fn listen_for_multicam(
+        &mut self,
+        media: &[MediaId],
+        audio: AudioMode,
+        name: Option<String>,
+    ) -> Result<(), String> {
+        if self.multicam_listening.is_some() {
+            return Err("The sound is being listened to already: wait for it, or cancel it.".into());
+        }
+        let items = self.multicam_items(media)?;
+        if items.len() < 2 || items.len() > 9 {
+            self.create_multicam(media, SyncBy::Sound, audio, name)?;
+            return Ok(());
+        }
+        let paths = self.sound_sources(&items)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicU64::new(0));
+        let (tx, found) = channel();
+        let (listen, stop, told, files) = (cancel.clone(), cancel.clone(), done.clone(), paths.clone());
+        std::thread::Builder::new()
+            .name("splice-multicam".into())
+            .spawn(move || {
+                let tell = move |f: f64| told.store(f.to_bits(), Ordering::Relaxed);
+                let found = envelopes(&files, &listen, &tell).and_then(|e| offsets_of(&files, &e, &listen));
+                let _ = tx.send(found);
+            })
+            .map_err(|e| e.to_string())?;
+        self.multicam_listening = Some(Listening {
+            cancel: stop,
+            done,
+            found,
+            generation: self.generation,
+            media: media.to_vec(),
+            paths,
+            audio,
+            name,
+        });
+        Ok(())
+    }
+
+    /// Each frame: makes the multicam item a finished listening was for, and shows how far it is
+    /// with a Cancel.
+    pub(crate) fn multicam_frame(&mut self, ctx: &egui::Context) {
+        let answer = self.multicam_listening.as_ref().map(|l| l.found.try_recv());
+        match answer {
+            None => return,
+            Some(Err(TryRecvError::Empty)) => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
+            Some(answer) => {
+                let Some(job) = self.multicam_listening.take() else { return };
+                // (A project opened meanwhile has none of these sources.)
+                if job.generation != self.generation {
+                    return;
+                }
+                let made = match answer {
+                    Ok(Ok(offsets)) => self.finish_multicam(job, offsets),
+                    Ok(Err(e)) => Err(e),
+                    Err(_) => Err("it stopped without an answer".into()),
+                };
+                if let Err(e) = made {
+                    self.notify_failure(format!("No multicam clip was made: {e}"));
+                }
+                return;
+            }
+        }
+        let mut cancel = false;
+        let progress = self.multicam_listening.as_ref().map_or(0.0, Listening::progress);
+        egui::Window::new("Listening to the sound")
+            .collapsible(false)
+            .resizable(false)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
+            .show(ctx, |ui| {
+                ui.label("Lining the angles up by their sound.");
+                ui.add(egui::ProgressBar::new(progress as f32).desired_width(280.0).show_percentage());
+                cancel = ui.button("Cancel").clicked();
+            });
+        if cancel {
+            self.multicam_listening = None;
+            self.notify("Cancelled: no multicam clip was made.");
+        }
+    }
+
+    /// The item for a finished listening, when the sources are still the ones listened to.
+    fn finish_multicam(&mut self, job: Listening, offsets: Vec<f64>) -> Result<(), String> {
+        let items = self.multicam_items(&job.media).map_err(|_| "a source was removed while it was listened to.")?;
+        if self.sound_sources(&items).ok().as_ref() != Some(&job.paths) {
+            return Err("a source was changed while it was listened to.".into());
+        }
+        self.build_multicam(items, SyncBy::Sound, job.audio.clone(), job.name.clone(), Some(offsets)).map(|_| ())
     }
 
     /// Switches the multicam clip at the playhead to `angle`: a cut there (`cut`), or the whole
@@ -877,12 +1024,14 @@ impl SpliceApp {
                     ui.horizontal(|ui| {
                         if ui.button("Create").clicked() {
                             let audio = AUDIO_MODES[d.audio].0.clone();
-                            match self.run(Command::CreateMulticam {
-                                media: d.media.clone(),
-                                sync: d.sync,
-                                audio,
-                                name: Some(d.name.clone()),
-                            }) {
+                            let name = Some(d.name.clone());
+                            // (Listening to the sound takes a while: it is done on its own thread.)
+                            let command = if d.sync == SyncBy::Sound {
+                                Command::ListenForMulticam { media: d.media.clone(), audio, name }
+                            } else {
+                                Command::CreateMulticam { media: d.media.clone(), sync: d.sync, audio, name }
+                            };
+                            match self.run(command) {
                                 Ok(()) => *keep = false,
                                 Err(e) => self.notify_error(e),
                             }

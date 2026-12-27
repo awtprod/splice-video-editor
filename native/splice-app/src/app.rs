@@ -336,6 +336,8 @@ pub struct SpliceApp {
     /// until the drag ends and the change is made (one undo step).
     pub mix_preview: Option<(u16, splice_model::edit::project_ops::MixPatch)>,
     pub sound_jobs: crate::sound_jobs::State,
+    /// A multicam sound sync being listened to.
+    pub multicam_listening: Option<crate::multicam::Listening>,
     pub voice: crate::voice::State,
     /// The sound of a control being dragged ([`Self::hear`]).
     pub(crate) hearing: Option<crate::hear::Hearing>,
@@ -545,6 +547,7 @@ impl SpliceApp {
             strips,
             mix_preview: None,
             sound_jobs: Default::default(),
+            multicam_listening: None,
             voice: Default::default(),
             hearing: None,
             scrubbed: None,
@@ -774,6 +777,7 @@ impl SpliceApp {
         self.colour.balance = Default::default();
         self.hearing = None;
         self.sound_jobs.forget();
+        self.multicam_listening = None;
         self.generation += 1;
         // What was going on in the old project goes on no more.
         self.status = self.status.take().filter(|s| s.error);
@@ -1473,6 +1477,7 @@ impl SpliceApp {
         self.proxies_frame(&ctx);
         self.drops_frame(&ctx);
         self.sound_jobs_frame(&ctx);
+        self.multicam_frame(&ctx);
         self.voice_frame(&ctx);
         phases.mark("panels");
         self.show_dialog(&ctx);

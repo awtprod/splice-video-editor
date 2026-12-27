@@ -286,6 +286,13 @@ pub enum Command {
         audio: splice_model::schema::AudioMode,
         name: Option<String>,
     },
+    /// Make a multicam clip synced by sound, listening on a thread of its own (the window's
+    /// Create; [`Command::CreateMulticam`] waits for it).
+    ListenForMulticam {
+        media: Vec<MediaId>,
+        audio: splice_model::schema::AudioMode,
+        name: Option<String>,
+    },
     /// The multicam clip at the playhead to `angle`: a cut there, or (`cut == false`) the
     /// whole clip.
     SwitchAngle {
@@ -882,6 +889,7 @@ impl SpliceApp {
             Command::CreateMulticam { media, sync, audio, name } => {
                 self.create_multicam(&media, sync, audio, name)?;
             }
+            Command::ListenForMulticam { media, audio, name } => self.listen_for_multicam(&media, audio, name)?,
             Command::SwitchAngle { angle, cut } => self.switch_angle(angle, cut)?,
             Command::MulticamAudio { media, mode, angle } => self.set_multicam_audio(&media, mode, angle)?,
             Command::SelectTransition(id) => self.select_transition(id),
