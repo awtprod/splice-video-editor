@@ -397,6 +397,7 @@ fn tone(c: &ClipColor, gains: [f64; 3]) -> Option<Tone> {
     let (down, up) = MOST_HIGHLIGHTS;
     let t = Tone {
         gains: gains.map(|g| g as f32),
+        fit: 1.0,
         blacks: v(c.blacks) * MOST_BLACKS,
         shadows: v(c.shadows) * MOST_SHADOWS,
         highlights: highlights * if highlights < 0.0 { down } else { up },
@@ -440,11 +441,17 @@ pub fn grade_tables(c: &ClipColor) -> GradeTables {
     let master = curve("master");
     let channels = [curve("red"), curve("green"), curve("blue")];
     let active = grade_active(grade);
+    // The tables end at 1. A picture made darker and then lifted by its tone is over that before
+    // the gains here: the tables are then over what comes to white, `reach`.
+    let mut tone = tone(c, gain);
+    let reach = tone.map_or(1.0, |_| gain.iter().fold(1.0, |r, g| f64::max(r, 1.0 / g)));
+    tone.iter_mut().for_each(|t| t.fit = (1.0 / reach) as f32);
+    let cut = |v: f64| v.clamp(0.0, reach);
     let pre = ((brightness, contrast) != (1.0, 1.0))
-        .then(|| table(|v| clamp01((clamp01(v * brightness) - pivot) * contrast + pivot)));
+        .then(|| table(|v| cut((cut(v * reach * brightness) - pivot) * contrast + pivot) / reach));
     let post_for = |ch: usize| -> Option<Vec<f32>> {
         let g = gain[ch];
-        if !active && g == 1.0 {
+        if !active && g == 1.0 && reach == 1.0 {
             return None;
         }
         let l = lift[ch] + lift[3];
@@ -454,7 +461,7 @@ pub fn grade_tables(c: &ClipColor) -> GradeTables {
         let curve = channels[ch].as_ref();
         let master = master.as_ref();
         Some(table(|value| {
-            let mut v = clamp01(value * g);
+            let mut v = clamp01(value * reach * g);
             if !active {
                 return v;
             }
@@ -495,7 +502,7 @@ pub fn grade_tables(c: &ClipColor) -> GradeTables {
         }
         out
     });
-    GradeTables { tone: tone(c, gain), pre, matrix, post, hue_sat, hue_curves: hue_curves(grade) }
+    GradeTables { tone, pre, matrix, post, hue_sat, hue_curves: hue_curves(grade) }
 }
 
 pub(crate) fn saturation_matrix(s: f64) -> [[f32; 3]; 3] {

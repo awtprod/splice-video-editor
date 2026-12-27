@@ -14,6 +14,7 @@ use egui_kittest::kittest::Queryable as _;
 use splice_app::app::{SpliceApp, Tab};
 use splice_app::commands::{Command, KeyEdit, SelectMode};
 use splice_app::grade;
+use splice_app::input_colour::InputChoice;
 use splice_app::keymap::Action;
 use splice_app::program::Drawn;
 use splice_model::edit::ops::PlaceMode;
@@ -310,7 +311,7 @@ fn auto_balance_is_one_step_and_can_be_stopped() {
     let _serial = serial();
     let dir = common::scratch("grading-auto");
     let file = tiles(&dir, "warm.mkv", &spoilt());
-    let Some((mut h, clips)) = opened(&dir, &[file]) else { return };
+    let Some((mut h, clips)) = opened(&dir, std::slice::from_ref(&file)) else { return };
     let clip = &clips[0];
     // The user's own on top stays.
     let own = splice_model::schema::ClipColor {
@@ -345,6 +346,25 @@ fn auto_balance_is_one_step_and_can_be_stopped() {
     wait_for_balance(&mut h);
     assert!(said(&h).1 && said(&h).0.contains("changed while"), "{:?}", said(&h));
     assert_eq!(clip_of(&h, clip).color.unwrap().exposure, None);
+    // Nor when its file is read another way meanwhile.
+    h.state_mut().run(Command::AutoColour(clip.clone())).unwrap();
+    let item = common::media_id(h.state(), &file);
+    let input = |space| Command::SetInput(vec![item.clone()], space);
+    h.state_mut().run(input(InputChoice::Space("sony-slog3"))).unwrap();
+    wait_for_balance(&mut h);
+    assert!(said(&h).1 && said(&h).0.contains("changed while"), "{:?}", said(&h));
+    assert_eq!(clip_of(&h, clip).color.unwrap().exposure, None);
+    h.state_mut().run(input(InputChoice::Automatic)).unwrap();
+    // It ends with the sequence it is in.
+    h.state_mut().run(Command::Nest("Inside".into())).unwrap();
+    let p = h.state().doc.project().clone();
+    let nest = p.media.iter().find(|m| m.nested_project.is_some()).unwrap().id.clone();
+    let outer = p.clips.iter().find(|c| c.kind != ClipKind::Audio).unwrap().id.clone();
+    h.state_mut().run(Command::AutoColour(outer)).unwrap();
+    h.state_mut().run(Command::EnterNest(nest)).unwrap();
+    assert!(!h.state().colour.balance.busy());
+    h.state_mut().run(Command::ExitNest(0)).unwrap();
+    h.state_mut().run(Command::Action(Action::Undo)).unwrap();
     // What cannot be: in words, and nothing starts.
     h.state_mut().run(Command::Key { clip: clip.clone(), prop: "exposure", edit: KeyEdit::Animate(true) }).unwrap();
     let no = h.state_mut().run(Command::AutoColour(clip.clone())).unwrap_err();
@@ -428,6 +448,11 @@ fn a_grade_is_saved_renamed_put_on_another_clip_and_removed() {
     let [a, b] = [&clips[0], &clips[1]];
     let refused = |h: &mut App<'_>, c: Command| h.state_mut().run(c).unwrap_err();
     let save = |clip: &ClipId, name: &str| Command::SaveLook { clip: clip.clone(), name: name.into() };
+    let no = refused(&mut h, save(a, "Nothing"));
+    assert!(no.contains("no grade to save"), "{no}");
+    // Nor is a bypass alone one.
+    let off = color(serde_json::json!({"grade": {"bypass": true}}));
+    h.state_mut().run(Command::SetColour(a.clone(), off)).unwrap();
     let no = refused(&mut h, save(a, "Nothing"));
     assert!(no.contains("no grade to save"), "{no}");
     let graded = serde_json::json!({"vibrance": 40, "lut": invert(), "lutIntensity": 80,
@@ -585,11 +610,15 @@ fn a_grade_is_written_as_a_cube_that_looks_the_same() {
         h.state_mut().run(Command::Key { clip: a.clone(), prop: "exposure", edit }).unwrap();
     }
     let id = common::media_id(h.state(), &files[0]);
-    let input = splice_app::input_colour::InputChoice::Space("sony-slog3");
+    let input = InputChoice::Space("sony-slog3");
     h.state_mut().run(Command::SetInput(vec![id], input)).unwrap();
     h.state_mut().run(export(a, Some(out.clone()))).unwrap();
     let text = said(&h).0;
     assert!(text.contains("grade at the playhead") && text.contains("input colour or LUT"), "{text}");
+    // Also of a subclip, which has it from its parent.
+    through_subclips(&mut h, &dir);
+    h.state_mut().run(export(a, Some(out.clone()))).unwrap();
+    assert!(said(&h).0.contains("input colour or LUT"), "{:?}", said(&h));
 
     // Nor is what an HDR file holds over white in it.
     let film = dir.join("hlg.mkv");
@@ -598,4 +627,27 @@ fn a_grade_is_written_as_a_cube_that_looks_the_same() {
     h.state_mut().run(Command::SetColour(clips[0].clone(), color(serde_json::json!({"highlights": -40})))).unwrap();
     h.state_mut().run(Command::ExportCube(clips[0].clone(), dir.join("hlg.cube"), None)).unwrap();
     assert!(said(&h).0.contains("not on the file's own HDR picture"), "{:?}", said(&h));
+    through_subclips(&mut h, &dir);
+    h.state_mut().run(Command::ExportCube(clips[0].clone(), dir.join("sub.cube"), None)).unwrap();
+    assert!(said(&h).0.contains("not on the file's own HDR picture"), "{:?}", said(&h));
+}
+
+/// Has every clip play a subclip of its item, in the project opened anew.
+fn through_subclips(h: &mut App<'_>, dir: &Path) {
+    let mut p = serde_json::to_value(h.state().doc.project().to_project()).unwrap();
+    let items = p["media"].as_array().unwrap().clone();
+    for m in &items {
+        let mut sub = m.clone();
+        sub["id"] = serde_json::json!(format!("sub-{}", m["id"].as_str().unwrap()));
+        sub["parentMediaId"] = m["id"].clone();
+        sub.as_object_mut().unwrap().remove("inputColor");
+        p["media"].as_array_mut().unwrap().push(sub);
+    }
+    for c in p["clips"].as_array_mut().unwrap() {
+        c["mediaId"] = serde_json::json!(format!("sub-{}", c["mediaId"].as_str().unwrap()));
+    }
+    let file = dir.join("subclips.splice");
+    std::fs::write(&file, p.to_string()).unwrap();
+    h.state_mut().run(Command::Open(file)).unwrap();
+    common::wait_probes(h.state_mut());
 }

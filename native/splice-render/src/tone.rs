@@ -8,7 +8,8 @@
 //!   ([`crate::HdrPrimaries::tone`]), on the light's 2.4-encoded value with reference white at 1;
 //! * any other: first of the grade's stages ([`crate::GradeTables::tone`]). Exposure and white
 //!   balance are gains on the signal there and come later, in a table that cuts, so the stage works
-//!   on the signal *times* those gains and divides them out again ([`Tone::gains`]).
+//!   on the signal *times* those gains and divides them out again ([`Tone::gains`]). Where a gain is
+//!   under 1 that can be over 1, so the tables after it then reach further ([`Tone::fit`]).
 //!
 //! **What it does.** Four curves one after the other, the same for each channel, as the grade's own
 //! curves are. Every one of them rises everywhere at every setting, so no channel of a brighter
@@ -27,6 +28,9 @@ pub struct Tone {
     /// What the signal is multiplied with later on (exposure and white balance; 1 when it was
     /// already).
     pub gains: [f32; 3],
+    /// What the result is multiplied with, for the tables after it, which end at 1: over 1 it holds
+    /// what the gains bring under it.
+    pub fit: f32,
     /// How far black is moved, as a part of white.
     pub blacks: f32,
     /// The natural logarithm of the deepest shadows' gain.
@@ -40,7 +44,7 @@ pub struct Tone {
 }
 
 /// Floats of a tone stage in a chain's table buffer.
-pub(crate) const FLOATS: usize = 8;
+pub(crate) const FLOATS: usize = 9;
 
 /// The blacks reach up to here.
 const BLACKS_END: f32 = 0.4;
@@ -73,10 +77,10 @@ fn ease(t: f32) -> f32 {
 impl Tone {
     /// Changes nothing (a chain has none then).
     pub const NEUTRAL: Tone =
-        Tone { gains: [1.0; 3], blacks: 0.0, shadows: 0.0, highlights: 0.0, whites: 0.0, vibrance: 0.0 };
+        Tone { gains: [1.0; 3], fit: 1.0, blacks: 0.0, shadows: 0.0, highlights: 0.0, whites: 0.0, vibrance: 0.0 };
 
     pub fn is_neutral(&self) -> bool {
-        Tone { gains: [1.0; 3], ..*self } == Tone::NEUTRAL
+        Tone { gains: [1.0; 3], fit: 1.0, ..*self } == Tone::NEUTRAL
     }
 
     /// The four curves on one channel.
@@ -92,7 +96,7 @@ impl Tone {
     pub fn apply(&self, rgb: [f32; 3]) -> [f32; 3] {
         let v = [0, 1, 2].map(|c| self.curve(rgb[c] * self.gains[c]));
         let v = self.vibrant(v);
-        [0, 1, 2].map(|c| v[c] / self.gains[c])
+        [0, 1, 2].map(|c| v[c] / self.gains[c] * self.fit)
     }
 
     fn vibrant(&self, v: [f32; 3]) -> [f32; 3] {
@@ -114,7 +118,7 @@ impl Tone {
 
     pub(crate) fn floats(&self) -> [f32; FLOATS] {
         let g = self.gains;
-        [g[0], g[1], g[2], self.blacks, self.shadows, self.highlights, self.whites, self.vibrance]
+        [g[0], g[1], g[2], self.blacks, self.shadows, self.highlights, self.whites, self.vibrance, self.fit]
     }
 }
 
@@ -159,7 +163,7 @@ fn tone(v: vec3<f32>, at: u32) -> vec3<f32> {{
         let y = dot(x, vec3<f32>({kr:?}, {kg:?}, {kb:?}));
         x = vec3<f32>(y) + (x - vec3<f32>(y)) * (1.0 + vibrance * weak * weak * left);
     }}
-    return x / gains;
+    return x / gains * tb[at + 8u];
 }}
 "#,
         h0 = h.0,

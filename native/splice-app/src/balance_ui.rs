@@ -9,11 +9,12 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use egui::{RichText, Ui};
 use splice_engine::balance::{self, Control, Found, Refusal};
 use splice_engine::{Engine, EngineOptions};
-use splice_model::ClipId;
-use splice_model::schema::{Clip, ClipKind};
+use splice_model::schema::{Clip, ClipKind, Project};
+use splice_model::{ClipId, ValidProject};
 
 use crate::app::SpliceApp;
 use crate::commands::{Command, SelectMode};
+use crate::input_colour::{Reading, file_of};
 use crate::theme;
 
 /// What a search is for.
@@ -24,9 +25,10 @@ enum For {
 }
 
 struct Job {
-    /// The clip as it was measured, and the one it is matched to.
+    /// The clip as it was measured, and the one it is matched to, in the project they were in.
     clip: Arc<Clip>,
     like: Option<Arc<Clip>>,
+    project: ValidProject,
     what: For,
     control: Arc<Control>,
     found: Receiver<Result<Found, Refusal>>,
@@ -52,10 +54,16 @@ impl Balance {
     }
 }
 
-/// Whether two states of a clip have the same picture and grade (it may have been moved).
-fn same(a: &Clip, b: &Clip) -> bool {
+/// Whether the clip `a` has the same picture and grade in two states of a project (it may have
+/// been moved).
+fn same(a: &Clip, was: &Project, now: &Project) -> bool {
     let still = |c: &Clip| Clip { start: Default::default(), track: a.track, title: None, ..c.clone() };
-    still(a) == still(b)
+    // (What the item is read as and the file or sequence it plays; not its name or its bin.)
+    let shows = |p: &Project, c: &Clip| {
+        let file = file_of(p, c).map(|m| (m.src.clone(), m.nested_project.clone()));
+        (Reading::of_clip(p, c), file)
+    };
+    now.clip(&a.id).is_some_and(|b| still(a) == still(b) && shows(was, a) == shows(now, b))
 }
 
 fn signed(name: &str, v: f64) -> String {
@@ -110,6 +118,7 @@ impl SpliceApp {
         let control = Arc::new(Control::default());
         let (tx, found) = channel();
         let (stop, id, of) = (control.clone(), id.clone(), what.clone());
+        let measured = project.clone();
         let work = move || {
             let mut engine = Engine::new(&gpu, EngineOptions { resolver: Some(resolver), ..Default::default() });
             let _ = tx.send(match &of {
@@ -118,7 +127,7 @@ impl SpliceApp {
             });
         };
         // (One at a time: the one before is stopped.)
-        self.colour.balance.job = Some(Job { clip, like, what, control, found });
+        self.colour.balance.job = Some(Job { clip, like, project: measured, what, control, found });
         std::thread::Builder::new()
             .name("splice-balance".into())
             .spawn(work)
@@ -150,11 +159,11 @@ impl SpliceApp {
 
     fn balanced(&mut self, job: &Job, found: &Found) -> Result<(), String> {
         let id = &job.clip.id;
-        if !self.doc.project().clip(id).is_some_and(|c| same(c, &job.clip)) {
+        if !same(&job.clip, &job.project, self.doc.project()) {
             return Err("The clip was changed while it was measured. Ask again.".into());
         }
         if let Some(like) = &job.like
-            && !self.doc.project().clip(&like.id).is_some_and(|c| same(c, like))
+            && !same(like, &job.project, self.doc.project())
         {
             return Err("The clip to match to was changed while it was measured. Ask again.".into());
         }
@@ -167,7 +176,7 @@ impl SpliceApp {
             })
         })?;
         let name = self.clip_name(id);
-        let changed = !splice_model::ValidProject::ptr_eq(&before, self.doc.project());
+        let changed = !ValidProject::ptr_eq(&before, self.doc.project());
         let set: Vec<String> = (found.values.iter())
             .filter(|(n, v)| *v != crate::grade::prop_named(n).map_or(0.0, |p| p.neutral))
             .map(|(n, v)| signed(n, *v))
