@@ -45,6 +45,11 @@ impl Denoise {
         }
     }
 
+    /// The same with other settings, going on from where this one is.
+    pub fn retuned(&self, s: &DenoiseSettings, rate: f64) -> Denoise {
+        Denoise { state: self.state.clone(), ..Denoise::new(s, rate, self.state.len()) }
+    }
+
     /// Processes channel `ch` in place.
     pub fn process(&mut self, ch: usize, samples: &mut [f64]) {
         let Some(state) = self.state.get_mut(ch) else { return };

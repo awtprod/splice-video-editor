@@ -135,7 +135,7 @@ impl SpliceApp {
     pub(crate) fn balance_housekeeping(&mut self, ctx: &egui::Context) {
         self.take_chosen();
         // (What the assistant asked for, it takes: it is part of its undo step.)
-        if !self.agent.balancing() {
+        if !self.agent.measuring(crate::agent::tools::Measure::Colour) {
             match self.take_balance() {
                 Some(Ok(said)) => self.notify(said),
                 Some(Err(why)) => self.notify_failure(why),

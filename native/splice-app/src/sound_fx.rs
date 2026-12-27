@@ -1,21 +1,20 @@
 //! What a clip, a track and the master bus do to sound, beside the mixer's faders:
 //!
-//! * the sound effects panel ([`SpliceApp::sound_fx_ui`]): boost, de-noise, gate, EQ and
-//!   compressor of the selected clip, a track or the master bus, and a clip's channels;
+//! * the sound effects panel ([`SpliceApp::sound_fx_ui`]): every effect of the selected clip, a
+//!   track or the master bus in the order the sound goes through them, and a clip's channels;
 //! * the inspector's Sound section;
 //! * the fade handles at the top corners of the timeline's sound clips.
 //!
 //! The settings, their bounds and their processing are `splice-audio`'s ([`fx`]); the project
 //! holds them as the reference does (`audioFx`, `trackMix[n].fx`, `masterFx`). A changed setting
-//! is one edit, made when the control is let go, and a changed project is a new mix for the
-//! sound being played, taken up without a gap.
+//! is one edit, made when the control is let go; while it is held it is heard ([`crate::hear`]).
 
 use egui::{Color32, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use splice_audio::dsp::biquad;
 use splice_audio::dsp::fx::{self, FxSettings, Param};
 use splice_model::edit::Edge;
 use splice_model::edit::ops::{Ctx, Outcome};
-use splice_model::edit::project_ops::{self as po, ClipSound, track_count};
+use splice_model::edit::project_ops::{ClipSound, track_count};
 use splice_model::schema::{
     AudioFx, ChannelMap, Clip, ClipKind, Dynamics, EqBand, Equalizer, Project, TrackKind, TrackRef,
 };
@@ -83,6 +82,8 @@ pub(crate) struct Field {
     pub response: egui::Response,
     pub live: f64,
     pub set: Option<f64>,
+    /// Where it stands while it is dragged.
+    pub held: Option<f64>,
 }
 
 /// Adds a [`Field`] showing `now`, set up by `build`.
@@ -103,7 +104,8 @@ pub(crate) fn field(
     let done = r.drag_stopped() || (r.changed() && !r.dragged());
     // (Those with a reading of their own, decibels, too.)
     let done = done && !crate::number::left_with_escape(ui.ctx());
-    Field { set: (done && v != now).then_some(v), live: v, response: r }
+    let held = (r.dragged() && !r.drag_stopped()).then_some(v);
+    Field { set: (done && v != now).then_some(v), live: v, held, response: r }
 }
 
 /// The part of a stage's switch, heading and Reset; returns (switched, reset).
@@ -162,15 +164,36 @@ fn stage_ui(ui: &mut Ui, title: &str, stage: &fx::Stage, slot: &mut Option<Dynam
                 name[..1].make_ascii_uppercase();
                 let l = ui.label(name);
                 let now = value(d, p);
+                if p.key == "frequency" && p.max == 60.0 {
+                    // Mains: one or the other, on a row of its own (there is no room for more in a
+                    // panel as narrow as it opens).
+                    ui.horizontal(|ui| {
+                        for hz in [50.0, 60.0] {
+                            if ui.selectable_label(now == hz, format!("{hz:.0} Hz")).clicked() && now != hz {
+                                d.settings.insert(p.key.into(), serde_json::json!(hz));
+                                store = true;
+                            }
+                        }
+                    });
+                    ui.end_row();
+                    continue;
+                }
                 let f = field(ui, ui.scope_id().with(("setting", title, p.key)), now, |v| {
-                    let v = v.range(p.min..=p.max).max_decimals(if p.unit == "ms" { 2 } else { 1 });
+                    let v = v.range(p.min..=p.max).max_decimals(match p.unit {
+                        "ms" => 2,
+                        "semitones" => 2,
+                        "Hz" | "" => 0,
+                        _ => 1,
+                    });
                     // Times and ratios run over decades: a drag is proportional to the value.
                     let speed = if p.unit == "ms" || p.unit == ":1" { (now.abs() * 0.01).max(0.01) } else { 0.1 };
+                    let speed = if p.unit == "Hz" { (now * 0.01).max(1.0) } else { speed };
                     v.speed(speed).suffix(if p.unit == ":1" { ":1".into() } else { format!(" {}", p.unit) })
                 });
                 f.response.labelled_by(l.id);
                 if f.live != now {
-                    d.settings.insert(p.key.into(), serde_json::json!(f.live));
+                    let v = if p.unit.is_empty() { f.live.round() } else { f.live };
+                    d.settings.insert(p.key.into(), serde_json::json!(v));
                 }
                 store |= f.set.is_some();
                 if i % 2 == 1 {
@@ -376,10 +399,11 @@ fn eq_ui(ui: &mut Ui, slot: &mut Option<Equalizer>) -> bool {
             eq.bands.remove(i);
             changed = true;
         }
-        if changed {
+        // (A band held is in what the panel shows, to be heard; one of an EQ there is.)
+        if changed || slot.as_ref().is_some_and(|s| *s != eq) {
             *slot = Some(eq);
-            store = true;
         }
+        store |= changed;
     });
     store
 }
@@ -399,8 +423,8 @@ fn boost_ui(ui: &mut Ui, boost: &mut Option<f64>) -> bool {
          +6 dB)",
         fx::MAX_BOOST_DB
     ));
-    if let Some(v) = f.set {
-        *boost = (v != 0.0).then_some(v);
+    if f.live != boost.unwrap_or(0.0) {
+        *boost = (f.live != 0.0).then_some(f.live);
     }
     f.set.is_some()
 }
@@ -434,6 +458,17 @@ pub struct FadeDrag {
     from_x: f32,
     from: Time,
     pub length: Time,
+}
+
+/// The command that sets a dragged fade.
+fn fade_set(d: &FadeDrag) -> Command {
+    let (length, start) = (Some(d.length), d.edge == Edge::Start);
+    let sound = if start {
+        ClipSound { fade_in: length, ..Default::default() }
+    } else {
+        ClipSound { fade_out: length, ..Default::default() }
+    };
+    Command::SetSound(d.clip.clone(), Box::new(sound))
 }
 
 /// A clip's fade at an edge.
@@ -482,11 +517,7 @@ impl SpliceApp {
     /// Stores the sound effects of a clip, a track or the master bus (one edit).
     pub fn set_sound_fx(&mut self, target: &FxTarget, fx: Option<AudioFx>) -> Result<(), String> {
         FxSettings::from_model(fx.as_ref(), *target == FxTarget::Master).map_err(|e| e.to_string())?;
-        self.edit_sound(|p, c, _| match target {
-            FxTarget::Clip(id) => po::set_clip_sound(p, id, &ClipSound { fx: Some(fx), ..Default::default() }, c),
-            FxTarget::Track(n) => po::set_track_fx(p, *n, fx, c),
-            FxTarget::Master => po::set_master_fx(p, fx, c),
-        })?;
+        self.edit_sound(|p, c, _| crate::hear::store_fx(p, target, fx, c))?;
         Ok(())
     }
 
@@ -563,6 +594,13 @@ impl SpliceApp {
                 store |= ui.horizontal(|ui| boost_ui(ui, &mut fx.boost)).inner;
                 store |= stage_ui(
                     ui,
+                    "Hum removal",
+                    &fx::HUM,
+                    &mut fx.hum,
+                    "Takes out mains hum and its harmonics, and leaves what lies between them.",
+                );
+                store |= stage_ui(
+                    ui,
                     "De-noise",
                     &fx::DENOISE,
                     &mut fx.denoise,
@@ -570,8 +608,18 @@ impl SpliceApp {
                 );
                 store |=
                     stage_ui(ui, "Gate", &fx::GATE, &mut fx.gate, "Turns the sound down while it is under a level.");
+                store |= stage_ui(ui, "Pitch", &fx::PITCH, &mut fx.pitch, "Higher or lower, at the same length.");
             }
             store |= eq_ui(ui, &mut fx.eq);
+            if !master {
+                store |= stage_ui(
+                    ui,
+                    "De-esser",
+                    &fx::DEESS,
+                    &mut fx.deess,
+                    "Turns down harsh esses, and only while they last.",
+                );
+            }
             store |= stage_ui(
                 ui,
                 "Compressor",
@@ -579,14 +627,22 @@ impl SpliceApp {
                 &mut fx.comp,
                 "Evens out loud and quiet: turns down what is over a level.",
             );
+            if !master {
+                store |= stage_ui(ui, "Echo", &fx::ECHO, &mut fx.echo, "Repeats the sound, each time quieter.");
+                store |= stage_ui(ui, "Reverb", &fx::REVERB, &mut fx.reverb, "Puts the sound in a room.");
+            }
+            store |= stage_ui(ui, "Limiter", &fx::LIMITER, &mut fx.limiter, "Holds every peak under a ceiling.");
             if ui.add_enabled(stored.is_some(), egui::Button::new("Remove all effects")).clicked() {
                 fx = AudioFx::default();
                 store = true;
             }
         });
+        let held = fx != stored.unwrap_or_default();
+        let set = Command::SoundFx(target, (fx != AudioFx::default()).then(|| Box::new(fx)));
         if store {
-            let fx = (fx != AudioFx::default()).then(|| Box::new(fx));
-            self.pending.push(Command::SoundFx(target, fx));
+            self.pending.push(set);
+        } else if held {
+            self.hear(&set);
         }
     }
 
@@ -597,6 +653,8 @@ impl SpliceApp {
         }
         let p = self.doc.project().clone();
         let mut sound = ClipSound::default();
+        // What a control being dragged stands at.
+        let mut heard = ClipSound::default();
         let mut fx = None;
         let mut open = false;
         ui.add_space(6.0);
@@ -608,11 +666,23 @@ impl SpliceApp {
                 let f = field(ui, ui.scope_id().with("volume"), clip.volume.unwrap_or(100.0), crate::mixer::percent_db);
                 f.response.labelled_by(l.id);
                 sound.volume = f.set;
+                heard.volume = f.held;
                 ui.end_row();
             }
+            let l = ui.label("Pan");
+            let now = clip.pan.unwrap_or(0.0);
+            let f = field(ui, ui.scope_id().with("pan"), now, crate::mixer::pan_field);
+            f.response
+                .labelled_by(l.id)
+                .on_hover_text("Left or right in the picture's sound, before the track's own pan");
+            sound.pan = f.set.map(f64::round);
+            heard.pan = f.held.map(f64::round);
+            ui.end_row();
             let mut set = clip.audio_fx.clone().unwrap_or_default();
             if boost_ui(ui, &mut set.boost) {
                 fx = Some(set);
+            } else if set.boost != clip.audio_fx.as_ref().and_then(|f| f.boost) {
+                heard.fx = Some(Some(set));
             }
             ui.end_row();
             for (edge, name) in [(Edge::Start, "Fade in"), (Edge::End, "Fade out")] {
@@ -623,9 +693,12 @@ impl SpliceApp {
                     v.range(0.0..=most.as_secs_f64()).speed(0.02).max_decimals(3).suffix(" s")
                 });
                 f.response.labelled_by(l.id);
-                if let Some(v) = f.set {
-                    let t = p.frame_rate.snap(Time::from_secs_f64(v).unwrap_or(Time::ZERO)).clamp_to(Time::ZERO, most);
-                    if edge == Edge::Start { sound.fade_in = Some(t) } else { sound.fade_out = Some(t) }
+                let at =
+                    |v: f64| p.frame_rate.snap(Time::from_secs_f64(v).unwrap_or(Time::ZERO)).clamp_to(Time::ZERO, most);
+                for (to, v) in [(&mut sound, f.set), (&mut heard, f.held)] {
+                    if let Some(t) = v.map(at) {
+                        if edge == Edge::Start { to.fade_in = Some(t) } else { to.fade_out = Some(t) }
+                    }
                 }
                 ui.end_row();
             }
@@ -646,6 +719,9 @@ impl SpliceApp {
         });
         if open {
             self.pending.push(Command::OpenSoundFx(None));
+        }
+        if heard != ClipSound::default() {
+            self.hear(&Command::SetSound(clip.id.clone(), Box::new(heard)));
         }
         if sound != ClipSound::default() {
             self.pending.push(Command::SetSound(clip.id.clone(), Box::new(sound)));
@@ -715,17 +791,14 @@ impl SpliceApp {
         let most = (c.duration - fade_of(c, other(d.edge))).max(Time::ZERO);
         let to = d.from + Time::from_secs_f64(dx).unwrap_or(Time::ZERO);
         d.length = project.frame_rate.snap(to.max(Time::ZERO)).clamp_to(Time::ZERO, most);
+        let set = fade_set(d);
+        self.hear(&set);
     }
 
     /// A held fade handle let go: one edit when it changed.
     pub(crate) fn fade_release(&mut self, d: FadeDrag) {
         if d.length != d.from {
-            let sound = if d.edge == Edge::Start {
-                ClipSound { fade_in: Some(d.length), ..Default::default() }
-            } else {
-                ClipSound { fade_out: Some(d.length), ..Default::default() }
-            };
-            self.pending.push(Command::SetSound(d.clip, Box::new(sound)));
+            self.pending.push(fade_set(&d));
         }
     }
 

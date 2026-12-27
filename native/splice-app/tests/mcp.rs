@@ -329,6 +329,19 @@ fn a_call_is_an_undo_step_of_its_own_and_pictures_need_leave() {
     app.run(Command::Action(Action::Undo)).expect("undo");
     assert_eq!(video(&app), 1, "one call, one step");
 
+    // What is measured first is answered when it is done, and is one step as well.
+    let (b, before) = (a.clone(), app.doc.project().clone());
+    let v = meanwhile(&mut app, move || {
+        let v = call(&b, "list_clips", json!({})).expect("clips");
+        let heard = v["clips"].as_array().unwrap().iter().find(|c| c["track"] == "A1");
+        let id = heard.unwrap_or_else(|| panic!("{v}"))["id"].clone();
+        call(&b, "normalize_sound", json!({ "clips": [id], "peak": -12 })).expect("levelled").to_string()
+    });
+    assert!(v.contains("The clip is at -12"), "{v}");
+    assert_ne!(app.doc.project().to_project(), before.to_project());
+    app.run(Command::Action(Action::Undo)).expect("undo");
+    assert_eq!(app.doc.project().to_project(), before.to_project());
+
     // With leave the question goes on (to be told that there is no graphics processor here).
     app.prefs.assistant.outside_pictures = true;
     let b = a.clone();

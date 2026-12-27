@@ -3,6 +3,8 @@
 //! [`super::tools::run`].
 
 use serde_json::{Value, json};
+use splice_audio::duck::{BOUNDS, Ducking};
+use splice_audio::level::Target;
 use splice_model::edit::captions::{self, CaptionPatch};
 use splice_model::edit::curves::Point;
 use splice_model::edit::ops::{self, Ctx, MarkerPatch, Move, PlaceMode, Placement};
@@ -14,19 +16,19 @@ use splice_model::schema::{
     AudioFx, AudioMode, AudioTransition, AutomationPoint, ChannelMap, ClipColor, ClipKind, MARKER_COLORS, Marks,
     MediaKind, SourceMarks, TrackKind, Transition,
 };
+use splice_model::transition::TransitionStyle;
 use splice_model::{ClipId, FrameRate, Time, ValidProject};
 
 use super::fields;
 use super::schema::{choice, flag, list, merge, number, object, or_null, seconds, text, whole};
-use super::tools::{Did, Kind, Tool, at, clip_of, clips_of, media_of, secs, these, time_of, track_of};
+use super::tools::{Did, Kind, Measure, Tool, at, clip_of, clips_of, media_of, secs, these, time_of, track_of};
 use crate::app::SpliceApp;
 use crate::clipboard::ClipEdit;
 use crate::commands::{Command, SelectMode};
 use crate::effects::ClipFx;
 use crate::grade::{Group, Prop, prop_named};
 use crate::sound_fx::FxTarget;
-use splice_model::transition::TransitionStyle;
-
+use crate::sound_jobs::Do;
 use crate::transitions::TransitionEdit;
 
 type Run = Result<Did, String>;
@@ -483,7 +485,7 @@ pub fn tools() -> Vec<Tool> {
                     true => Command::MatchColour { clip, to: clip_of(&p, &a["like"])? },
                     false => Command::AutoColour(clip),
                 })?;
-                Ok(Did::Balancing(p))
+                Ok(Did::Measuring(Measure::Colour, p))
             },
             |p, a| match a["like"].is_string() {
                 true => format!("Match the colour of {} to {}", these(p, &a["clip"]), these(p, &a["like"])),
@@ -605,7 +607,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         tool(
             "set_sound",
-            "Sets clips' volume, fades and channels. Only what is given changes.",
+            "Sets clips' volume, pan, fades and channels. Only what is given changes.",
             object(
                 &[
                     ("clips", clips()),
@@ -617,6 +619,7 @@ pub fn tools() -> Vec<Tool> {
                             "Percent; 50 is 6 dB quieter, 200 is 6 dB louder. For more use set_sound_effects' boost.",
                         ),
                     ),
+                    ("pan", number(-100.0, 100.0, "-100 is left, 0 the middle, 100 right.")),
                     ("fade_in", seconds("Seconds.")),
                     ("fade_out", seconds("Seconds.")),
                     (
@@ -634,7 +637,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         tool(
             "set_sound_effects",
-            "Changes the sound effects of a clip, a track (A1) or the whole mix (master): boost, noise reduction, gate, equaliser, compressor. Only the fields given change, and null takes one away. For clear speech: denoise if there is a steady noise, a highpass at 80 Hz, a peak of +2 to +3 dB near 3500 Hz, a compressor of 3 to 1.",
+            "Changes the sound effects of a clip, a track (A1) or the whole mix (master): boost, hum removal, noise reduction, gate, pitch, equaliser, de-esser, compressor, echo, reverb, limiter. Only the fields given change, and null takes one away. For clear speech: denoise if there is a steady noise, a highpass at 80 Hz, a peak of +2 to +3 dB near 3500 Hz, a compressor of 3 to 1.",
             object(
                 &[("target", text("A clip's id, a track like A1, or master.")), ("changes", fields::sound())],
                 &["target", "changes"],
@@ -653,8 +656,73 @@ pub fn tools() -> Vec<Tool> {
             },
         ),
         tool(
+            "normalize_sound",
+            "Listens to clips and brings each by itself to a loudness or a peak, with its volume and boost. For speech that is louder in one clip than in the next. The whole mix is brought to a loudness when it is exported.",
+            object(
+                &[
+                    ("clips", clips()),
+                    ("loudness", number(-36.0, -8.0, "LUFS; -16 is usual for speech. Give this or a peak.")),
+                    ("peak", number(-40.0, 0.0, "dBFS, for the loudest sample.")),
+                ],
+                &["clips"],
+            ),
+            |app, a| {
+                let to = match (a["loudness"].as_f64(), a["peak"].as_f64()) {
+                    (Some(v), None) => Target::Loudness(v),
+                    (None, Some(v)) => Target::Peak(v),
+                    _ => return Err("Give either a loudness or a peak.".into()),
+                };
+                let p = app.doc.project().clone();
+                let clips = clips_of(&p, &a["clips"])?;
+                app.run(Command::Sound(Do::Normalise { clips, to }))?;
+                Ok(Did::Measuring(Measure::Sound, p))
+            },
+            |p, a| {
+                let to = match a["peak"].as_f64() {
+                    Some(v) => format!("a peak of {v} dBFS"),
+                    None => format!("{} LUFS", a["loudness"].as_f64().unwrap_or_default()),
+                };
+                format!("Bring {} to {to}", these(p, &a["clips"]))
+            },
+        ),
+        tool(
+            "duck_music",
+            "Turns the music on one sound track down while there is speech on another, with volume points of its own. Done again it replaces those and keeps the user's; remove takes them away. The answer says when noise was taken for speech: then raise speech_over.",
+            object(
+                &[
+                    ("music", track("The track with the music.")),
+                    ("speech", track("The track with the speech.")),
+                    ("by", number(BOUNDS[0].2, BOUNDS[0].3, "How far down, dB; 12 unless given.")),
+                    ("fade_down", number(BOUNDS[1].2, BOUNDS[1].3, "Seconds; 0.25 unless given.")),
+                    ("fade_up", number(BOUNDS[2].2, BOUNDS[2].3, "Seconds; 0.6 unless given.")),
+                    (
+                        "speech_over",
+                        number(BOUNDS[3].2, BOUNDS[3].3, "Over this there is speech, dBFS; -40 unless given."),
+                    ),
+                    (
+                        "bridge",
+                        number(
+                            BOUNDS[4].2,
+                            BOUNDS[4].3,
+                            "It stays down in pauses shorter than this, seconds; 0.8 unless given.",
+                        ),
+                    ),
+                    ("remove", flag("Take the ducking of the music's track away instead.")),
+                ],
+                &["music"],
+            ),
+            duck_music,
+            |_, a| {
+                let of = |k: &str| a[k].as_str().unwrap_or("?").to_string();
+                match a["remove"] == true {
+                    true => format!("Take the ducking of {} away", of("music")),
+                    false => format!("Turn {} down under the speech on {}", of("music"), of("speech")),
+                }
+            },
+        ),
+        tool(
             "set_automation",
-            "Rides a sound track's volume or pan along the timeline: the points given replace those it had (none takes them away). To lower music under speech: a point just before the speech at the usual level, one as it starts at the lower level, and the same the other way round after it.",
+            "Rides a sound track's volume or pan along the timeline: the points given replace those it had (none takes them away). To lower music under speech use duck_music.",
             object(
                 &[
                     ("track", track("The sound track.")),
@@ -1033,6 +1101,8 @@ fn changed(v: &Value, but: &[&str]) -> String {
         "comp" => "compressor".into(),
         "eq" => "equaliser".into(),
         "denoise" => "noise reduction".into(),
+        "hum" => "hum removal".into(),
+        "deess" => "de-esser".into(),
         k => k.replace('_', " "),
     };
     let names: Vec<String> =
@@ -1398,6 +1468,7 @@ fn set_sound(app: &mut SpliceApp, a: &Value) -> Run {
     let p = app.doc.project().clone();
     let sound = ClipSound {
         volume: a["volume"].as_f64(),
+        pan: a["pan"].as_f64(),
         fade_in: time_of(&p, &a["fade_in"])?,
         fade_out: time_of(&p, &a["fade_out"])?,
         channel_map: a["channels"].as_str().map(ChannelMap::parse),
@@ -1425,9 +1496,37 @@ fn sound_effects(app: &mut SpliceApp, a: &Value) -> Run {
     };
     let mut v = serde_json::to_value(now.unwrap_or_default()).map_err(|e| e.to_string())?;
     merge(&mut v, &a["changes"]);
+    fields::complete_sound(&mut v);
     let fx: AudioFx = serde_json::from_value(v).map_err(|e| e.to_string())?;
     app.run(Command::SoundFx(target, (fx != AudioFx::default()).then(|| Box::new(fx))))?;
     done()
+}
+
+fn duck_music(app: &mut SpliceApp, a: &Value) -> Run {
+    let on = |k: &str| {
+        let t = track_of(&a[k])?
+            .filter(|t| t.is_audio())
+            .ok_or_else(|| format!("Name the sound track with the {k}, like A2."))?;
+        Ok::<u16, String>(t.index())
+    };
+    let music = on("music")?;
+    if a["remove"] == true {
+        app.run(Command::Sound(Do::RemoveDucking(music)))?;
+        return done();
+    }
+    let speech = on("speech")?;
+    let usual = Ducking::default();
+    let or = |k: &str, usual: f64| a[k].as_f64().unwrap_or(usual);
+    let how = Ducking {
+        amount: or("by", usual.amount),
+        down: or("fade_down", usual.down),
+        up: or("fade_up", usual.up),
+        threshold: or("speech_over", usual.threshold),
+        pause: or("bridge", usual.pause),
+    };
+    let p = app.doc.project().clone();
+    app.run(Command::Sound(Do::Duck { music, speech, how }))?;
+    Ok(Did::Measuring(Measure::Sound, p))
 }
 
 fn automation(app: &mut SpliceApp, a: &Value) -> Run {
@@ -1441,6 +1540,7 @@ fn automation(app: &mut SpliceApp, a: &Value) -> Run {
             time,
             value: k["value"].as_f64().unwrap_or(0.0),
             ease: None,
+            duck: None,
             extra: Default::default(),
         });
     }

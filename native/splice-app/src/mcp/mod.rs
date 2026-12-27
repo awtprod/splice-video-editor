@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::agent::http::Wake;
-use crate::agent::tools::{self, Did, Kind, Tool};
+use crate::agent::tools::{self, Did, Kind, Measure, Tool};
 use crate::agent::{A_WHILE, Later};
 use crate::app::SpliceApp;
 use protocol::Server;
@@ -131,8 +131,8 @@ impl Outside {
         matches!(self.now, Some((_, Later::Importing(_))))
     }
 
-    pub(crate) fn balancing(&self) -> bool {
-        matches!(self.now, Some((_, Later::Balancing(_))))
+    pub(crate) fn measuring(&self, what: Measure) -> bool {
+        matches!(self.now, Some((_, Later::Measuring(w, _))) if w == what)
     }
 
     pub fn is_open(&self) -> bool {
@@ -219,7 +219,7 @@ impl SpliceApp {
             if let Some((job, later)) = self.agent.outside.now.take() {
                 if job.gone.load(Ordering::Acquire) {
                     match later {
-                        Later::Balancing(_) => self.colour.balance.stop(),
+                        Later::Measuring(what, _) => self.stop_measuring(what),
                         Later::Seen(_) => continue,
                         Later::Importing(_) => {}
                     }
@@ -269,7 +269,7 @@ impl SpliceApp {
             Ok(Did::Said(text)) => self.outside_did(&job, Ok(crate::agent::eyes::Seen { text, picture: None })),
             Ok(Did::Soon(rx)) => self.agent.outside.now = Some((job, Later::Seen(rx))),
             Ok(Did::Importing(before)) => self.agent.outside.now = Some((job, Later::Importing(before))),
-            Ok(Did::Balancing(before)) => self.agent.outside.now = Some((job, Later::Balancing(before))),
+            Ok(Did::Measuring(what, before)) => self.agent.outside.now = Some((job, Later::Measuring(what, before))),
             Err(e) => self.outside_did(&job, Err(e)),
         }
     }

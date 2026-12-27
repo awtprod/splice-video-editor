@@ -36,7 +36,7 @@ use crate::app::SpliceApp;
 use eyes::Seen;
 use http::{Ask, Asking, Event, Failure, Wake};
 use keys::{Keys, Known};
-use tools::{Did, Kind, Tool};
+use tools::{Did, Kind, Measure, Tool};
 use wire::{Answer, Call, Message, Reply, Stop, Usage};
 
 /// The most rounds of tools for one request.
@@ -135,8 +135,8 @@ pub(crate) enum Later {
     Seen(Receiver<Result<Seen, String>>),
     /// Files coming in; the project had these items.
     Importing(Vec<MediaId>),
-    /// A clip's colour being measured ([`crate::balance_ui`]); the project as it was.
-    Balancing(ValidProject),
+    /// Something being measured; the project as it was.
+    Measuring(Measure, ValidProject),
 }
 
 /// The calls of one answer, run in their order.
@@ -221,13 +221,13 @@ impl Agent {
             || matches!(&self.phase, Phase::Round(Round { later: Some(Later::Importing(_)), .. }))
     }
 
-    /// Whether a clip's colour is measured for it: what is found is its to put in.
-    pub(crate) fn balancing(&self) -> bool {
-        self.outside.balancing() || self.chat_balances()
+    /// Whether this is being measured for it: what is found is its to put in.
+    pub(crate) fn measuring(&self, what: Measure) -> bool {
+        self.outside.measuring(what) || self.chat_measures(what)
     }
 
-    fn chat_balances(&self) -> bool {
-        matches!(&self.phase, Phase::Round(Round { later: Some(Later::Balancing(_)), .. }))
+    fn chat_measures(&self, what: Measure) -> bool {
+        matches!(&self.phase, Phase::Round(Round { later: Some(Later::Measuring(w, _)), .. }) if *w == what)
     }
 
     /// What it is doing, in a few words.
@@ -423,8 +423,10 @@ impl SpliceApp {
 
     /// Stops the request; what was done stays, as one undo step.
     pub fn stop_assistant(&mut self) {
-        if self.agent.chat_balances() {
-            self.colour.balance.stop();
+        for what in [Measure::Colour, Measure::Sound] {
+            if self.agent.chat_measures(what) {
+                self.stop_measuring(what);
+            }
         }
         match std::mem::take(&mut self.agent.phase) {
             Phase::Idle => return,
@@ -683,7 +685,7 @@ impl SpliceApp {
                 Ok(Did::Said(text)) => self.done(entry, Ok(Seen { text, picture: None })),
                 Ok(Did::Soon(rx)) => self.wait_for(Later::Seen(rx)),
                 Ok(Did::Importing(before)) => self.wait_for(Later::Importing(before)),
-                Ok(Did::Balancing(before)) => self.wait_for(Later::Balancing(before)),
+                Ok(Did::Measuring(what, before)) => self.wait_for(Later::Measuring(what, before)),
                 Err(e) => self.done(entry, Err(e)),
             }
         }
@@ -704,9 +706,14 @@ impl SpliceApp {
                 Err(TryRecvError::Empty) => Err(Later::Seen(rx)),
                 Err(TryRecvError::Disconnected) => Ok(Err("It could not be done.".into())),
             },
-            Later::Balancing(before) => {
+            Later::Measuring(what, before) => {
                 self.doc.editor.join(true);
-                let found = self.take_balance();
+                let (found, busy) = match what {
+                    Measure::Colour => (self.take_balance(), self.colour.balance.busy()),
+                    Measure::Sound => {
+                        (self.take_sound().map(|r| r.map(|(said, _)| said)), self.sound_jobs.progress().is_some())
+                    }
+                };
                 self.doc.editor.join(false);
                 Ok(match found {
                     Some(Ok(said)) => {
@@ -714,8 +721,8 @@ impl SpliceApp {
                         Ok(Seen { text, picture: None })
                     }
                     Some(Err(e)) => Err(e),
-                    None if self.colour.balance.busy() => return Err(Later::Balancing(before)),
-                    None => Err("The measuring was stopped: the colour is as it was.".into()),
+                    None if busy => return Err(Later::Measuring(what, before)),
+                    None => Err("The measuring was stopped: nothing was changed.".into()),
                 })
             }
             Later::Importing(before) => {
@@ -732,6 +739,13 @@ impl SpliceApp {
                 };
                 Ok(Ok(Seen { text: tools::cut(text), picture: None }))
             }
+        }
+    }
+
+    pub(crate) fn stop_measuring(&mut self, what: Measure) {
+        match what {
+            Measure::Colour => self.colour.balance.stop(),
+            Measure::Sound => self.sound_jobs.stop(),
         }
     }
 

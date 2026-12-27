@@ -71,7 +71,16 @@ impl WavWriter {
         format: SampleFormat,
         speakers: u32,
     ) -> Result<WavWriter, Error> {
-        let mut out = BufWriter::new(File::create(path)?);
+        WavWriter::on(File::create(path)?, rate, channels, format, speakers)
+    }
+
+    /// A writer into a new file: one that is there is refused, not written over.
+    pub fn create_new(path: &Path, rate: u32, channels: usize, format: SampleFormat) -> Result<WavWriter, Error> {
+        WavWriter::on(File::create_new(path)?, rate, channels, format, mask(channels))
+    }
+
+    fn on(file: File, rate: u32, channels: usize, format: SampleFormat, speakers: u32) -> Result<WavWriter, Error> {
+        let mut out = BufWriter::new(file);
         let bytes = format.bytes();
         let block = (channels * bytes) as u16;
         let mut h = Vec::with_capacity(80);
@@ -134,15 +143,38 @@ impl WavWriter {
         if data % 2 == 1 {
             self.out.write_all(&[0])?;
         }
-        let riff = 4 + 48 + 8 + data + data % 2;
         let mut f = self.out.into_inner().map_err(|e| Error::Io(e.into_error()))?;
-        f.seek(SeekFrom::Start(4))?;
-        f.write_all(&(riff as u32).to_le_bytes())?;
-        f.seek(SeekFrom::Start(64))?;
-        f.write_all(&(data as u32).to_le_bytes())?;
-        f.flush()?;
+        sizes(&mut f, data)?;
         Ok(self.frames)
     }
+
+    /// Puts what was written so far on disk with its sizes, so the file is whole up to here
+    /// whatever happens next (a recording).
+    pub fn keep(&mut self) -> Result<(), Error> {
+        self.out.flush()?;
+        let data = self.frames * (self.channels * self.format.bytes()) as u64;
+        let f = self.out.get_mut();
+        let end = f.stream_position()?;
+        sizes(f, data)?;
+        f.seek(SeekFrom::Start(end))?;
+        Ok(())
+    }
+
+    /// Frames written.
+    pub fn frames(&self) -> u64 {
+        self.frames
+    }
+}
+
+/// The sizes in the header of a file with `data` bytes of samples.
+fn sizes(f: &mut File, data: u64) -> Result<(), Error> {
+    let riff = 4 + 48 + 8 + data + data % 2;
+    f.seek(SeekFrom::Start(4))?;
+    f.write_all(&(riff as u32).to_le_bytes())?;
+    f.seek(SeekFrom::Start(64))?;
+    f.write_all(&(data as u32).to_le_bytes())?;
+    f.flush()?;
+    Ok(())
 }
 
 /// A decoded WAV: planar `f32`.
