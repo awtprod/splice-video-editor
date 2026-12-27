@@ -446,6 +446,8 @@ struct Reader {
     index: Arc<FrameIndex>,
     start: Time,
     by: f64,
+    /// The size of the pictures followed (of the first one, once it is read).
+    size: Option<(usize, usize)>,
     /// The frame the decoder gives next.
     next: usize,
 }
@@ -466,7 +468,12 @@ impl Reader {
             None => self.decoder.seek_frame(n as u64).map_err(|e| e.to_string())?,
         };
         self.next = n + 1;
-        Luma::of(&frame, self.by)
+        let luma = Luma::of(&frame, self.by)?;
+        // A file whose pictures change size part-way is followed up to there, not across.
+        if self.size.is_some_and(|s| s != (luma.w, luma.h)) {
+            return Err("the picture changes size here".into());
+        }
+        Ok(luma)
     }
 }
 
@@ -516,7 +523,7 @@ fn follow(
     let aspect = f64::from(w) * par / f64::from(h);
     let rate = (index.len() - 1) as f64
         / index.time_of_model(index.pts[index.len() - 1]).map_or(0.0, |t| t.as_secs_f64()).max(1e-3);
-    let mut reader = Reader { decoder, index: index.clone(), start, by: 1.0, next: here + 1 };
+    let mut reader = Reader { decoder, index: index.clone(), start, by: 1.0, size: None, next: here + 1 };
 
     // Where the mask is drawn at this frame, and what of the file that is.
     let held = job.stabilised.as_ref().and_then(|s| held_at(s, store?, path, here, w, h)).unwrap_or(Pose::IDENTITY);
@@ -551,6 +558,7 @@ fn follow(
     drop(frame);
     let part = [one.w as f64 * by / f64::from(w), one.h as f64 * by / f64::from(h)];
     reader.by = by;
+    reader.size = Some((one.w, one.h));
 
     let pixels = [one.w as f64 / part[0], one.h as f64 / part[1]];
     let sample = |time: i64, s: &Similar, turned: f64| {

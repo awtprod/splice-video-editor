@@ -1199,3 +1199,39 @@ fn an_original_is_the_file_when_its_proxy_was_refused() {
     let drawn = Engine::new(&gpu, options).render_frame(&gpu, &p, 20, 640, 360, Strictness::Export);
     assert_eq!(drawn.map(|_| ()).map_err(|e| e.to_string()), Err(track::OTHER_FILE.to_string()));
 }
+
+/// A file whose pictures change size part-way is followed up to there, with a sentence.
+#[test]
+fn a_picture_that_changes_size_in_the_file_ends_the_track_there() {
+    let dir = tm::scratch("track-size");
+    let piece = |i: usize, size: &str| {
+        let path = dir.join(format!("{i}.ts"));
+        tm::ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("testsrc2=size={size}:rate=24:duration=0.5"),
+            "-c:v",
+            "mpeg2video",
+            "-q:v",
+            "4",
+            "-f",
+            "mpegts",
+            &path.display().to_string(),
+        ]);
+        std::fs::read(path).unwrap()
+    };
+    let both = dir.join("both.ts");
+    std::fs::write(&both, [piece(0, "1280x720"), piece(1, "320x180")].concat()).unwrap();
+    let p = open(&json!({"name": "s", "width": 1280, "height": 720, "fps": RATE,
+        "media": [{"id": "m", "name": "m", "src": both, "path": both, "type": "video", "duration": 1}],
+        "clips": [{"id": "c", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0,
+                   "effects": {"masks": [{"shape": "ellipse", "x": 30, "y": 30, "width": 40, "height": 40}]}}]}));
+    let job = track::prepare(&p, "c", MASK, 0, Way::Forward, None).unwrap();
+    let found = track::run(&job, &both, None, &mut |_, _| Go::On);
+    let said = match found {
+        Ok(f) => format!("{:?}", f.on),
+        Err(e) => e,
+    };
+    assert!(said.contains("changes size"), "{said}");
+}
