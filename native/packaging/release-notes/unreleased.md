@@ -80,7 +80,8 @@ A review of the whole program found these, too:
 - **Editing**
   - Syncing cameras by sound could match unrelated short clips, and froze the window while it listened.
   - Escape now gives up a drag on the timeline. Several clips dragged past the start keep their spacing. A reversed clip
-    slips the way you drag it. A held key no longer repeats inserts, markers or switches.
+    slips the way you drag it. A held key no longer repeats inserts from the source, markers
+    or switches.
   - Relinking a file reaches its copies inside nested sequences.
   - In to Out in a timeline export had a frame too many, and Go to Out went a frame too far.
   - Separating a clip's sound lost its speed ramp or crossfade.

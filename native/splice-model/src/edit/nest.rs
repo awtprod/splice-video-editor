@@ -416,6 +416,9 @@ pub fn with_nest(parent: &Project, media: &MediaId, child: &Project) -> Project 
     let mut next = parent.clone();
     let rate = parent.frame_rate;
     let Some(i) = next.media.iter().position(|m| &m.id == media) else { return next };
+    if let Some(before) = parent.media[i].nested_project.as_deref() {
+        super::project_ops::carry_relinks(&mut next, before, child);
+    }
     let mut child = child.clone();
     let length = child.timeline_end().max(rate.frames(1));
     child.duration = Some(length);

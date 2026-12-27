@@ -3,7 +3,7 @@
 //! (a clip's name, opacity and transform). Each goes through [`commit`] (or the header check for
 //! header-only changes), so it is validated like every other edit and is one undo step.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use super::commit;
@@ -141,8 +141,8 @@ pub fn update_media(p: &ValidProject, ids: &[MediaId], patch: &MediaPatch, ctx: 
     let mut next = p.to_project();
     let mut changed = false;
     // The old file of each item relinked: the copies in nests that name it are relinked too.
-    let relinks: Vec<(MediaId, String)> = match &patch.src {
-        Some(_) => ids.iter().filter_map(|id| Some((id.clone(), source_of(&next, id)?))).collect(),
+    let relinks: Vec<Relink> = match &patch.src {
+        Some(src) => ids.iter().filter_map(|id| Some((id.clone(), source_of(&next, id)?, src.clone()))).collect(),
         None => Vec::new(),
     };
     for item in next.media.iter_mut().filter(|m| ids.contains(&m.id)) {
@@ -171,10 +171,8 @@ pub fn update_media(p: &ValidProject, ids: &[MediaId], patch: &MediaPatch, ctx: 
             changed = true;
         }
     }
-    if let Some(src) = &patch.src {
-        for item in next.media.iter_mut() {
-            changed |= relink_nested(item, &relinks, src);
-        }
+    for item in next.media.iter_mut() {
+        changed |= relink_nested(item, &relinks);
     }
     if !changed {
         return Ok(None);
@@ -204,7 +202,7 @@ fn relink(m: &mut Media, src: &str) {
 
 /// The file item `id` names: the pool's, else that of its first copy inside a nest (an item made
 /// while a nest was open lives only there).
-pub fn source_of(p: &Project, id: &MediaId) -> Option<String> {
+fn source_of(p: &Project, id: &MediaId) -> Option<String> {
     fn find(p: &Project, id: &MediaId) -> Option<String> {
         p.media
             .iter()
@@ -215,30 +213,65 @@ pub fn source_of(p: &Project, id: &MediaId) -> Option<String> {
     find(p, id)
 }
 
-/// `m` relinked to `src` when it is a copy of item `id` that names `old` (`None`: it is not).
-/// What the application uses for the sequences around an open nest, which are no edit.
-pub fn relinked_copy(m: &Media, id: &MediaId, old: &str, src: &str) -> Option<Media> {
-    (m.id == *id && m.src == old).then(|| {
-        let mut m = m.clone();
-        relink(&mut m, src);
-        m
-    })
+/// An item relinked: its id, the file it named and the one it names now.
+type Relink = (MediaId, String, String);
+
+/// `m` relinked when it is a copy of one of the `relinks` items that names the old file.
+fn relinked_copy(m: &Media, relinks: &[Relink]) -> Option<Media> {
+    let (_, _, src) = relinks.iter().find(|(id, old, _)| m.id == *id && m.src == *old)?;
+    let mut m = m.clone();
+    relink(&mut m, src);
+    Some(m)
+}
+
+/// The items relinked between two states of a nest are relinked in `around`, the sequence that
+/// holds it, too: stepping out of a nest is the edit that takes its relinks along (and undoing
+/// one inside, before that, leaves nothing behind outside).
+pub(super) fn carry_relinks(around: &mut Project, before: &Project, now: &Project) {
+    fn files<'a>(p: &'a Project, out: &mut HashMap<&'a MediaId, &'a str>) {
+        for m in &p.media {
+            if !m.src.is_empty() {
+                out.entry(&m.id).or_insert(&m.src);
+            }
+            if let Some(n) = m.nested_project.as_deref() {
+                files(n, out);
+            }
+        }
+    }
+    let (mut old, mut new) = (HashMap::new(), HashMap::new());
+    files(before, &mut old);
+    files(now, &mut new);
+    let relinks: Vec<Relink> = old
+        .into_iter()
+        .filter_map(|(id, was)| Some((id, was, *new.get(id)?)))
+        .filter(|(_, was, is)| was != is)
+        .map(|(id, was, is)| (id.clone(), was.to_owned(), is.to_owned()))
+        .collect();
+    if relinks.is_empty() {
+        return;
+    }
+    for item in around.media.iter_mut() {
+        if let Some(m) = relinked_copy(item, &relinks) {
+            *item = Arc::new(m);
+        }
+        relink_nested(item, &relinks);
+    }
 }
 
 /// [`relink`] on the copies, in the sequence nested in `item` and in those inside it, of the
-/// `relinks` items (id, old file): a copy that names another file is left alone.
-fn relink_nested(item: &mut Arc<Media>, relinks: &[(MediaId, String)], src: &str) -> bool {
-    if item.nested_project.is_none() {
+/// `relinks` items: a copy that names another file is left alone.
+fn relink_nested(item: &mut Arc<Media>, relinks: &[Relink]) -> bool {
+    if relinks.is_empty() || item.nested_project.is_none() {
         return false;
     }
     let mut copy = item.clone();
     let mut changed = false;
     for m in Arc::make_mut(&mut copy).nested_project.iter_mut().flat_map(|n| &mut n.media) {
-        if let Some(new) = relinks.iter().find_map(|(id, old)| relinked_copy(m, id, old, src)) {
+        if let Some(new) = relinked_copy(m, relinks) {
             *m = Arc::new(new);
             changed = true;
         }
-        changed |= relink_nested(m, relinks, src);
+        changed |= relink_nested(m, relinks);
     }
     if changed {
         *item = copy;

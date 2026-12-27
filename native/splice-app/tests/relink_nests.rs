@@ -90,12 +90,36 @@ fn a_relink_inside_a_nest_reaches_the_sequence_around_it() {
     app.run(Command::Relink("m".into(), found.join("m.mp4"))).unwrap();
     app.run(Command::Relink("x".into(), found.join("x.mp4"))).unwrap();
     common::wait_probes(&mut app);
-    let outside = app.doc.nests[0].parent.project().clone();
     let at = |name: &str| found.join(name).to_string_lossy().into_owned();
-    assert_eq!(srcs(outside.project(), "m"), [at("m.mp4"), at("m.mp4")], "the pool's copy and the one in the nest");
-    assert_eq!(srcs(outside.project(), "x"), ["lost/other.mp4".to_string(), at("x.mp4")], "another file stays");
+    // What would be saved now has them.
+    let whole = app.doc.root_project().unwrap();
+    assert_eq!(srcs(whole.project(), "m"), [at("m.mp4"), at("m.mp4")], "the pool's copy and the one in the nest");
+    assert_eq!(srcs(whole.project(), "x"), ["lost/other.mp4".to_string(), at("x.mp4")], "another file stays");
     app.run(Command::ExitNest(0)).unwrap();
     let p = app.doc.project().project();
     assert_eq!(srcs(p, "m"), [at("m.mp4"), at("m.mp4")]);
     assert_eq!(srcs(p, "x"), ["lost/other.mp4".to_string(), at("x.mp4")]);
+}
+
+/// A relink made and undone inside a nest is undone everywhere; one kept is one step outside.
+#[test]
+fn a_relink_undone_inside_a_nest_leaves_nothing_outside() {
+    let dir = common::scratch("relink-nest-undo");
+    clip(&dir.join("m.mp4"));
+    let mut app = open(&dir);
+    let before = srcs(app.doc.project().project(), "m");
+    app.run(Command::EnterNest(MediaId::from("n"))).unwrap();
+    app.run(Command::Relink("m".into(), dir.join("m.mp4"))).unwrap();
+    common::wait_probes(&mut app);
+    app.run(Command::Action(splice_app::keymap::Action::Undo)).unwrap();
+    app.run(Command::ExitNest(0)).unwrap();
+    assert_eq!(srcs(app.doc.project().project(), "m"), before);
+
+    app.run(Command::EnterNest(MediaId::from("n"))).unwrap();
+    app.run(Command::Relink("m".into(), dir.join("m.mp4"))).unwrap();
+    app.run(Command::ExitNest(0)).unwrap();
+    common::wait_probes(&mut app);
+    assert_ne!(srcs(app.doc.project().project(), "m"), before);
+    app.run(Command::Action(splice_app::keymap::Action::Undo)).unwrap();
+    assert_eq!(srcs(app.doc.project().project(), "m"), before);
 }

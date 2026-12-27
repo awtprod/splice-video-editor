@@ -641,14 +641,8 @@ impl SpliceApp {
                 let src = path.to_string_lossy().into_owned();
                 let patch = MediaPatch { src: Some(src), ..Default::default() };
                 // (An attached proxy goes along once a thread has looked whether this is the same clip.)
-                let old = po::source_of(self.doc.project().project(), &id);
                 self.edit(|p, c, _| po::update_media(p, std::slice::from_ref(&id), &patch, c))?;
-                // The sequences around an open nest hold copies too; they are no edit of theirs.
-                if let (Some(old), Some(new)) = (old, &patch.src) {
-                    for frame in &mut self.doc.nests {
-                        frame.parent.revise_media(&|m| po::relinked_copy(m, &id, &old, new));
-                    }
-                }
+                // (The copies in the sequences around an open nest follow when it is stepped out of.)
                 self.forget_media(&path);
                 self.prober.probe(path, Some(id));
             }
