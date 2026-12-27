@@ -129,6 +129,10 @@ fn same(a: &Clip, b: &Clip) -> bool {
 }
 
 /// Whether the sound of sound track `n` is the same in both.
+/// A clip over the threshold from end to end for at least this long is not taken for speech
+/// without a word, seconds.
+const NO_PAUSE: f64 = 10.0;
+
 fn same_track(a: &Project, b: &Project, n: u16) -> bool {
     let of = |p: &Project| -> Vec<Arc<Clip>> {
         p.clips.iter().filter(|c| c.track.signed() == -i32::from(n)).cloned().collect()
@@ -311,7 +315,24 @@ impl SpliceApp {
                     1 => " One of your own points is where it is down, and was left as it is.".into(),
                     n => format!(" {n} of your own points are where it is down, and were left as they are."),
                 };
-                self.notify(format!("A{track} goes down {times} under the speech on A{speech}.{own}"));
+                // Nobody speaks for so long without a breath: that is its noise.
+                let all_through = now.clips.iter().any(|c| {
+                    let (from, to) = (c.start.as_secs_f64(), (c.start + c.duration).as_secs_f64());
+                    c.track.signed() == -i32::from(*speech)
+                        && c.is_enabled()
+                        && to - from >= NO_PAUSE
+                        && words.iter().any(|(a, b)| *a <= from + 0.1 && *b >= to - 0.1)
+                });
+                let noise = if all_through {
+                    format!(
+                        " A{speech} is never under {:.0} dBFS for a whole clip: if that is noise and not speech, \
+                         raise \"Speech is over\" and duck again.",
+                        how.threshold
+                    )
+                } else {
+                    String::new()
+                };
+                self.notify(format!("A{track} goes down {times} under the speech on A{speech}.{own}{noise}"));
                 Ok(())
             }
             _ => Ok(()),

@@ -318,6 +318,25 @@ fn music_is_ducked_by_the_window_and_ducked_again_in_place_of_it() {
     assert_eq!(**h.state().doc.project(), *plain);
 }
 
+/// A room's hum over the threshold is taken for speech from end to end: that is said, with what to
+/// do about it, and doing it ducks under the speech.
+#[test]
+fn noise_that_is_taken_for_speech_is_said() {
+    let _serial = serial();
+    let words = "0.03*sin(2*PI*60*t)+0.2*sin(2*PI*300*t)*between(t,4,6)";
+    let Some((mut h, _dir, _)) = app("jobs-noise", &[(words, 12, 1), (LOUD, 12, 2)]) else { return };
+    let mut duck = |threshold: f64| {
+        let how = Ducking { threshold, ..Default::default() };
+        h.state_mut().run(Command::Sound(Do::Duck { music: 2, speech: 1, how })).unwrap();
+        listen(&mut h);
+        let points = Curve::Volume.points(h.state().doc.project(), 2).len();
+        (h.state().status.as_ref().unwrap().text.clone(), points)
+    };
+    let (said, _) = duck(-40.0);
+    assert!(said.contains("never under -40 dBFS for a whole clip") && said.contains("\"Speech is over\""), "{said}");
+    assert_eq!(duck(-25.0), ("A2 goes down once under the speech on A1.".into(), 4));
+}
+
 #[test]
 fn what_cannot_be_done_is_said_and_changes_nothing() {
     let _serial = serial();
