@@ -978,6 +978,8 @@ enum Command {
     Rate(f64),
     Scrub(i64),
     Plan(Arc<Plan>),
+    /// A plan to go on with in place where that can be done ([`Engine::set_live`]).
+    Live(Arc<Plan>),
     Stop,
 }
 
@@ -1356,6 +1358,18 @@ impl Engine {
 
     /// Swaps in an edited plan at the current position.
     pub fn set_plan(&self, plan: Arc<Plan>) {
+        self.ask_plan(plan, false);
+    }
+
+    /// As [`Engine::set_plan`] for a plan that may differ only in levels, pans, automation and
+    /// effect settings (a control being dragged, or let go of): the running mix takes it in place
+    /// from the next block it renders, every effect keeping its state, the old sound fading into
+    /// the new over 10 ms ([`Mixer::retune`]). Any other plan takes the way of `set_plan`.
+    pub fn set_live(&self, plan: Arc<Plan>) {
+        self.ask_plan(plan, true);
+    }
+
+    fn ask_plan(&self, plan: Arc<Plan>, live: bool) {
         self.shared.underruns_at_ask.store(self.shared.underruns.load(Ordering::Relaxed), Ordering::Relaxed);
         self.shared.asked_ns.store(self.shared.now_ns(), Ordering::Relaxed);
         self.shared.plan_asked.fetch_add(1, Ordering::Release);
@@ -1364,7 +1378,7 @@ impl Engine {
         if let Ok(mut o) = self.track_order.lock() {
             *o = order;
         }
-        self.send(Command::Plan(plan));
+        self.send(if live { Command::Live(plan) } else { Command::Plan(plan) });
     }
 
     /// A realtime trim on track `key`'s sum (linear gain left and right, before its effects),
@@ -1707,6 +1721,20 @@ fn apply_trims(shared: &Shared, (mixer, plan): (&mut Mixer, u64), seen: &mut u64
     trims_to(shared, (mixer, plan), seen, false);
 }
 
+/// [`Mixer::retune`] with the trims set since plan number `plan` was asked for; whether the mixer
+/// took it.
+fn retune_live(shared: &Shared, mixer: &mut Mixer, plan: &Arc<Plan>, number: u64, seen: &mut u64) -> bool {
+    let Ok(trims) = shared.trims.lock() else { return false };
+    let took = mixer.retune(plan.clone(), |key| match trims.get(&key) {
+        Some(t) if t.plan >= number => (t.left, t.right),
+        _ => (1.0, 1.0),
+    });
+    if took {
+        *seen = shared.trim_gen.load(Ordering::Acquire);
+    }
+    took
+}
+
 /// As [`apply_trims`] for a trim changed while playing: the next block ramps to it.
 fn ramp_trims(shared: &Shared, (mixer, plan): (&mut Mixer, u64), seen: &mut u64) {
     trims_to(shared, (mixer, plan), seen, true);
@@ -1853,6 +1881,7 @@ fn feed(
         };
         match next {
             Ok(cmd) => {
+                let mut live = matches!(cmd, Command::Live(_));
                 match cmd {
                     Command::Play => {
                         // A transport change starts a generation of its own (a mix being built
@@ -1922,12 +1951,17 @@ fn feed(
                         bump(&mut generation, &shared, pos, transport_gen);
                         shared.playing.store(true, Ordering::Release);
                     }
-                    Command::Plan(mut p) => {
+                    Command::Plan(mut p) | Command::Live(mut p) => {
                         // Latest wins: plans queued behind this one replace it (a fader drag
                         // released several times), and only the newest mixer is built.
                         while let Ok(next) = rx.try_recv() {
                             match next {
                                 Command::Plan(q) => {
+                                    plan_gen += 1;
+                                    p = q;
+                                    live = false;
+                                }
+                                Command::Live(q) => {
                                     plan_gen += 1;
                                     p = q;
                                 }
@@ -1943,7 +1977,18 @@ fn feed(
                             shared.time.sleep(Duration::from_micros(stall));
                         }
                         let opts = mixer.options().clone();
-                        if playing {
+                        // Only levels and settings changed, and no other mix is on its way: the
+                        // running one goes on with it. (With one on its way, what is running is
+                        // already the past: the newest plan is built as a whole.)
+                        let alone = !building && ready.is_none() && join.is_none();
+                        if live && alone && retune_live(&shared, &mut mixer, &p, plan_gen, &mut trims_seen) {
+                            mixer_plan = plan_gen;
+                            mark_rendered(&shared, plan_gen);
+                            chunk_start = i64::MIN;
+                            if !playing && scrub.is_none() {
+                                bump(&mut generation, &shared, pos, transport_gen);
+                            }
+                        } else if playing {
                             // Gapless and off this thread: the builder makes the new mixer and
                             // renders its first block at what will be heard by then, while this
                             // thread keeps the device fed with the old mix.
