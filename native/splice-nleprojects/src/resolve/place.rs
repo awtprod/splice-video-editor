@@ -405,13 +405,13 @@ pub fn move_file_no_replace(from: &Path, target: &Path) -> Result<(), MoveError>
     {
         const ERROR_FILE_EXISTS: i32 = 80;
         const ERROR_ALREADY_EXISTS: i32 = 183;
-        return match super::win::move_no_replace(from, target) {
+        match super::win::move_no_replace(from, target) {
             Ok(()) => Ok(()),
             Err(e) if matches!(e.raw_os_error(), Some(ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS)) => {
                 Err(MoveError::Exists)
             }
             Err(e) => Err(MoveError::Os(e)),
-        };
+        }
     }
     #[cfg(not(windows))]
     match fs::hard_link(from, target) {
