@@ -603,12 +603,22 @@ pub struct Layout<'c> {
     joins: HashMap<String, Joins>,
     placed: HashSet<(&'static str, String)>,
     elements: usize,
+    /// What the expanded tree may still hold: a row that many rows refer to is copied into the tree
+    /// once for each of them.
+    tree_left: i64,
 }
 
 impl<'c> Layout<'c> {
     /// Over a connection's rows.
     pub fn new(rows: Rows<'c>) -> Layout<'c> {
-        Layout { rows, index: HashMap::new(), joins: HashMap::new(), placed: HashSet::new(), elements: 0 }
+        Layout {
+            rows,
+            index: HashMap::new(),
+            joins: HashMap::new(),
+            placed: HashSet::new(),
+            elements: 0,
+            tree_left: super::limits::get("MAX_LOAD_BYTES", MAX_LOAD_BYTES),
+        }
     }
 
     fn table(&mut self, name: &str, required: bool) -> Result<&Vec<(String, Row)>> {
@@ -699,6 +709,13 @@ impl<'c> Layout<'c> {
                 Cell::Blob(b) => child.raw = Some(b.clone()),
                 Cell::Null => {}
                 other => child.text = other.text(),
+            }
+            self.tree_left -=
+                child.raw.as_ref().map_or(0, Vec::len) as i64 + child.text.as_ref().map_or(0, String::len) as i64 + 16;
+            if self.tree_left < 0 {
+                return Err(Error::invalid(
+                    "The project refers to the same data so often that Splice would hold more of it than it reads; it may be damaged.",
+                ));
             }
             node.children.push(child);
         }
