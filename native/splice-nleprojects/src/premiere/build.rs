@@ -1805,7 +1805,7 @@ pub fn add_transition(
     Ok(())
 }
 
-fn attach_transition_ref(item: &mut Element, tag: &str, id: &str) -> Result<()> {
+pub(super) fn attach_transition_ref(item: &mut Element, tag: &str, id: &str) -> Result<()> {
     let core = item.find_mut("ClipTrackItem").ok_or_else(|| Error::invalid("clip has no ClipTrackItem"))?;
     let mut r = Element::new(tag);
     r.set("ObjectRef", id);

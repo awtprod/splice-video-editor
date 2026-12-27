@@ -408,6 +408,7 @@ fn automation(list: Option<Vec<Value>>, ctx: &mut Ctx) -> Option<Vec<AutomationP
                 time: ctx.timeline_exact(f.f64("time")?, "trackMix"),
                 value: f.f64("value")?,
                 ease: f.bool("ease"),
+                duck: f.bool("duck"),
                 extra: f.extra(),
             })
         })
@@ -533,19 +534,26 @@ fn clip(value: Value, ctx: &mut Ctx, index: usize, prefix: &str) -> Result<Clip>
         let length_s = f.f64("duration").ok_or_else(bad)?;
         let start = ctx.timeline_exact(start_s, &f.at("start"));
         let end = ctx.timeline_exact(start_s + length_s, &f.at("duration"));
-        (start, end - start)
+        // A sound too short for the time grid to tell its ends apart still has a length.
+        (start, if length_s > 0.0 { (end - start).max(Time::TICK) } else { end - start })
     } else {
         let (start_s, length_s) =
             (f.map.get("start").and_then(Value::as_f64), f.map.get("duration").and_then(Value::as_f64));
         let path = f.at("start");
         let start = f.timeline_time("start", ctx).ok_or_else(bad)?;
-        let duration = f.timeline_time("duration", ctx).ok_or_else(bad)?;
+        let mut duration = f.timeline_time("duration", ctx).ok_or_else(bad)?;
+        // A length under half a frame rounds to none; a clip is at least one frame long.
+        if duration <= Time::ZERO && length_s.is_some_and(|l| l > 0.0) {
+            duration = ctx.rate.frame();
+        }
         // The reference checks the 24-hour limit on its unsnapped floats: a clip within it must
         // stay within it, so a start that rounding would carry past it is snapped down instead.
         let day = Time::from_secs(86_400);
         match (start_s, length_s) {
             (Some(s), Some(l)) if start + duration > day && s + l <= crate::validate::MAX_TIMELINE_SECONDS => {
-                let down = ctx.rate.frames(ctx.rate.frame_floor(day - duration));
+                // (A length that alone rounds past the day is cut to the day's last whole frame.)
+                duration = duration.min(ctx.rate.frames(ctx.rate.frame_floor(day)));
+                let down = ctx.rate.frames(ctx.rate.frame_floor(day - duration).max(0));
                 ctx.report.notes.push(format!(
                     "{path}: snapped down to frame {} (to {down} s) to stay within 24 hours, where rounding put it past.",
                     ctx.rate.frame_round(down)
@@ -566,6 +574,9 @@ fn clip(value: Value, ctx: &mut Ctx, index: usize, prefix: &str) -> Result<Clip>
     if let Some(secondary) = color.as_mut().and_then(|c| self::keyframes(c, crate::secondary::REFERENCE_KEYS, ctx)) {
         keyframes.get_or_insert_with(Default::default).extend(secondary);
     }
+    if let Some(tone) = color.as_mut().and_then(|c| self::keyframes(c, crate::grade::REFERENCE_KEYS, ctx)) {
+        keyframes.get_or_insert_with(Default::default).extend(tone);
+    }
     let mut finish = f.object("finish");
     if let Some(keys) = finish.as_mut().and_then(|c| self::keyframes(c, crate::finish::REFERENCE_KEYS, ctx)) {
         keyframes.get_or_insert_with(Default::default).extend(keys);
@@ -574,6 +585,13 @@ fn clip(value: Value, ctx: &mut Ctx, index: usize, prefix: &str) -> Result<Clip>
         blur: f.typed("blur"),
         sharpen: f.typed("sharpen"),
         grain: f.typed("grain"),
+        flip: f.typed("flip"),
+        lens: f.typed("lens"),
+        luma_key: f.typed("lumaKey"),
+        mosaic: f.typed("mosaic"),
+        glow: f.typed("glow"),
+        vignette: f.typed("vignette"),
+        shadow: f.typed("shadow"),
         extra: f.extra(),
     });
     // (Only for its keyframes: they are the clip's now.)
@@ -585,6 +603,11 @@ fn clip(value: Value, ctx: &mut Ctx, index: usize, prefix: &str) -> Result<Clip>
         exposure: c.f64("exposure"),
         temperature: c.f64("temperature"),
         tint: c.f64("tint"),
+        highlights: c.f64("highlights"),
+        shadows: c.f64("shadows"),
+        whites: c.f64("whites"),
+        blacks: c.f64("blacks"),
+        vibrance: c.f64("vibrance"),
         grade: c.typed("grade"),
         lut: c.typed::<Lut>("lut").map(Arc::new),
         lut_intensity: c.f64("lutIntensity"),
@@ -607,6 +630,7 @@ fn clip(value: Value, ctx: &mut Ctx, index: usize, prefix: &str) -> Result<Clip>
         transition_duration: f.timeline_exact("transitionDuration", ctx),
         transition_before: f.timeline_exact("transitionBefore", ctx),
         transition_match_name: f.string("transitionMatchName"),
+        transition_style: f.typed("transitionStyle"),
         transition_clock,
         picture_dip,
         fade_clock,
@@ -943,7 +967,8 @@ pub fn normalize_timecode_settings(value: &mut Value, depth: usize) {
         object.insert("startTimecode".into(), Value::from(round_half_up(n).max(0.0) as i64));
     }
     if fps.is_finite() && fps > 0.0 {
-        let day = 24 * 3600 * fps.ceil() as i64;
+        // (A rate too large for a day's frames to count is left for the rate checks to refuse.)
+        let day = (24 * 3600_i64).saturating_mul(fps.ceil() as i64);
         if let Some(n) = object.get("startTimecode").and_then(Value::as_i64).filter(|n| *n >= day) {
             object.insert("startTimecode".into(), Value::from(n % day));
         }
@@ -1109,21 +1134,26 @@ fn clip_value(c: &Clip, project: &Project) -> Value {
     o.source("in", Some(c.source_in));
     o.opt("title", &c.title);
     o.opt("titleStyle", &c.title_style);
-    // The reference refuses keyframes it does not know: the secondaries' go with their colour, the
-    // blur's, sharpening's and grain's with those.
+    // The reference refuses keyframes it does not know: the secondaries' and the tone's go with
+    // their colour, the blur's, sharpening's and grain's with those.
     let keys = |k: &Keyframes| keyframes_value(k, project.frame_rate.as_f64(), project.frame_rate);
-    let of = |prefix: &str| {
-        let k = c.keyframes.as_ref()?.iter().filter(|(n, _)| n.starts_with(prefix));
+    let of = |own: &dyn Fn(&str) -> bool| {
+        let k = c.keyframes.as_ref()?.iter().filter(|(n, _)| own(n));
         let k: Keyframes = k.map(|(n, l)| (n.clone(), l.clone())).collect();
         (!k.is_empty()).then_some(k)
     };
-    let (secondary, finishing) = (of(crate::secondary::PREFIX), of(crate::finish::PREFIX));
-    let known = (secondary.is_some() || finishing.is_some()).then(|| {
-        let own = |n: &str| n.starts_with(crate::secondary::PREFIX) || n.starts_with(crate::finish::PREFIX);
+    let (secondary, finishing) =
+        (of(&|n| n.starts_with(crate::secondary::PREFIX)), of(&|n| n.starts_with(crate::finish::PREFIX)));
+    let tone = of(&crate::grade::is_key);
+    let known = (secondary.is_some() || finishing.is_some() || tone.is_some()).then(|| {
+        let own = |n: &str| {
+            n.starts_with(crate::secondary::PREFIX) || n.starts_with(crate::finish::PREFIX) || crate::grade::is_key(n)
+        };
         let k = c.keyframes.iter().flatten().filter(|(n, _)| !own(n));
         k.map(|(n, l)| (n.clone(), l.clone())).collect::<Keyframes>()
     });
-    let bare = secondary.as_ref().filter(|_| c.color.is_none()).map(|_| ClipColor::default());
+    let keyed = secondary.is_some() || tone.is_some();
+    let bare = (keyed && c.color.is_none()).then(ClipColor::default);
     if let Some(color) = c.color.as_ref().or(bare.as_ref()) {
         let mut co = Out::new(project, &color.extra);
         co.f64("brightness", color.brightness);
@@ -1132,12 +1162,20 @@ fn clip_value(c: &Clip, project: &Project) -> Value {
         co.f64("exposure", color.exposure);
         co.f64("temperature", color.temperature);
         co.f64("tint", color.tint);
+        co.f64("highlights", color.highlights);
+        co.f64("shadows", color.shadows);
+        co.f64("whites", color.whites);
+        co.f64("blacks", color.blacks);
+        co.f64("vibrance", color.vibrance);
         co.opt("grade", &color.grade);
         co.opt("lut", &color.lut);
         co.f64("lutIntensity", color.lut_intensity);
         co.opt("secondaries", &color.secondaries);
         if let Some(secondary) = &secondary {
             co.put(crate::secondary::REFERENCE_KEYS, keys(secondary));
+        }
+        if let Some(tone) = &tone {
+            co.put(crate::grade::REFERENCE_KEYS, keys(tone));
         }
         o.put("color", co.finish());
     }
@@ -1149,6 +1187,7 @@ fn clip_value(c: &Clip, project: &Project) -> Value {
     o.source("transitionDuration", c.transition_duration);
     o.source("transitionBefore", c.transition_before);
     o.opt("transitionMatchName", &c.transition_match_name);
+    o.opt("transitionStyle", &c.transition_style);
     for (key, clock) in
         [("transitionClock", &c.transition_clock), ("pictureDip", &c.picture_dip), ("fadeClock", &c.fade_clock)]
     {
@@ -1184,6 +1223,13 @@ fn clip_value(c: &Clip, project: &Project) -> Value {
         fo.opt("blur", &finish.blur);
         fo.opt("sharpen", &finish.sharpen);
         fo.opt("grain", &finish.grain);
+        fo.opt("flip", &finish.flip);
+        fo.opt("lens", &finish.lens);
+        fo.opt("lumaKey", &finish.luma_key);
+        fo.opt("mosaic", &finish.mosaic);
+        fo.opt("glow", &finish.glow);
+        fo.opt("vignette", &finish.vignette);
+        fo.opt("shadow", &finish.shadow);
         if let Some(k) = &finishing {
             fo.put(crate::finish::REFERENCE_KEYS, keys(k));
         }

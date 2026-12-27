@@ -893,7 +893,25 @@ pub fn effects_named(fx: &Value) -> Vec<&'static str> {
         })
         .map(|(_, name)| name)
         .chain(boost)
+        .chain(NATIVE_SOUND.iter().filter(|(key, main, _)| native_on(get(fx, key), main)).map(|(_, _, name)| *name))
         .collect()
+}
+
+/// The sound effects the reference does not have: key, the setting that at 0 leaves the sound as
+/// it is ("" for none), name.
+const NATIVE_SOUND: [(&str, &str, &str); 6] = [
+    ("hum", "strength", "hum removal"),
+    ("pitch", "semitones", "pitch"),
+    ("deess", "amount", "de-esser"),
+    ("echo", "amount", "echo"),
+    ("reverb", "amount", "reverb"),
+    ("limiter", "", "limiter"),
+];
+
+fn native_on(effect: &Value, main: &str) -> bool {
+    effect.is_object()
+        && !py::is_false(get(effect, "enabled"))
+        && (main.is_empty() || get(effect, main).as_f64() != Some(0.0))
 }
 
 /// `effects_engine.describe(effects)`: names of a clip's configured picture effects.
@@ -964,16 +982,21 @@ fn signed_g(x: f64) -> String {
     if text.starts_with('-') || x.is_nan() { text } else { format!("+{text}") }
 }
 
-/// Notes a clip's blur, sharpening, grain and noise reduction, and the parts of the picture it hides.
+/// Notes a clip's blur, glow, flip and so on, its noise reduction, and the picture it hides (a part
+/// or all of it).
 fn note_finish(cut: &mut Cut, clip: &Value, label: &str) {
     if let Some(note) = splice_model::finish::not_carried(clip) {
+        cut.report.note(format!("{label}: {note}"));
+    }
+    if let Some(note) = splice_model::transition::not_carried(clip) {
         cut.report.note(format!("{label}: {note}"));
     }
     if let Some(note) = splice_model::denoise::not_carried(clip) {
         cut.report.note(format!("{label}: {note}"));
     }
     let shows = !py::is_false(get(clip, "enabled")) && !py::is_true(get(clip, "disabled"));
-    if shows && !splice_model::secondary::hiding(get(clip, "color")).is_empty() {
+    let hides = splice_model::finish::hides(clip) || !splice_model::secondary::hiding(get(clip, "color")).is_empty();
+    if shows && hides {
         cut.report.uncovered.push(label.to_string());
     }
 }
@@ -1062,6 +1085,9 @@ fn event_of(
                     "{label}: adjustment clip: its grade of the tracks beneath is not carried; export that grade as a .cube LUT from the Color section to rebuild it."
                 ),
             );
+            if let Some(note) = splice_model::grade::not_carried(get(clip, "color")) {
+                report_note(cut, format!("{label}: {note}"));
+            }
             return Ok(None);
         }
         if source.nested || source.generator {
@@ -1294,6 +1320,9 @@ fn event_of(
         .collect();
     if !keyed.is_empty() {
         cut.report.note(format!("{label}: its grade keyframes ({}) are not carried.", keyed.join(", ")));
+    }
+    if let Some(note) = splice_model::grade::not_carried(color) {
+        cut.report.note(format!("{label}: {note}"));
     }
     if let Some(note) = splice_model::secondary::not_carried(color) {
         cut.report.note(format!("{label}: {note}"));
@@ -1722,6 +1751,19 @@ mod tests {
         let fx = serde_json::json!({"boost": 24, "comp": {"enabled": true}});
         assert_eq!(effects_named(&fx), ["compressor", "boost"]);
         let fx = serde_json::json!({"boost": 0});
+        assert!(effects_named(&fx).is_empty());
+    }
+
+    #[test]
+    fn the_native_sound_effects_are_named_among_the_effects_left_out() {
+        let fx = serde_json::json!({
+            "hum": {"strength": 20}, "pitch": {"semitones": -2}, "deess": {"amount": 6}, "echo": {"amount": 10},
+            "reverb": {"amount": 25}, "limiter": {"ceiling": 0}, "gate": {}
+        });
+        let all = ["gate", "hum removal", "pitch", "de-esser", "echo", "reverb", "limiter"];
+        assert_eq!(effects_named(&fx), all);
+        // Off, or set to do nothing: nothing is lost.
+        let fx = serde_json::json!({"echo": {"amount": 0}, "limiter": {"ceiling": -1, "enabled": false}});
         assert!(effects_named(&fx).is_empty());
     }
 }

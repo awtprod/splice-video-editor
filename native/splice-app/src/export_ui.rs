@@ -149,7 +149,11 @@ impl SpliceApp {
             Some((t, bytes)) => {
                 RichText::new(format!("About {:.0} MB for {}", (bytes as f64 / 1e6).max(1.0), length_text(t)))
             }
-            None => RichText::new("Depends on the picture: set a bit rate to know it beforehand.").weak(),
+            None => match crate::export::span_range(self.doc.project(), s.span, &selection) {
+                // (Nothing in the range: said as it is, not as a size that cannot be known.)
+                Err(why) => RichText::new(why).color(theme::WARN),
+                Ok(_) => RichText::new("Depends on the picture: set a bit rate to know it beforehand.").weak(),
+            },
         });
         ui.end_row();
         let l = ui.label("Sound bit rate");

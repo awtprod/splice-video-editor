@@ -211,6 +211,7 @@ pub fn split_clip_at(
     right.transition_duration = None;
     right.transition_match_name = None;
     right.transition_clock = None;
+    crate::transition::clear(&mut right);
     // How the sound comes in was chosen for the clip's cut, not for the one made here.
     if sound_choice(&right) {
         right.audio_transition = None;
@@ -554,6 +555,7 @@ pub(super) fn clear_range(
             c.transition_duration = None;
             c.transition_clock = None;
             c.transition_match_name = None;
+            crate::transition::clear(&mut c);
         }
     }
     drop_choices(base, source, &lost);
@@ -876,6 +878,7 @@ pub(super) fn base_clip(
         transition_duration: None,
         transition_before: None,
         transition_match_name: None,
+        transition_style: None,
         transition_clock: None,
         picture_dip: None,
         fade_clock: None,
@@ -1247,6 +1250,8 @@ pub struct ClipPatch {
     pub reverse: Option<bool>,
     /// New transition.
     pub transition: Option<Transition>,
+    /// The new transition's look (only with `transition`; without it, the plain one).
+    pub transition_style: Option<crate::transition::TransitionStyle>,
     /// New transition length.
     pub transition_duration: Option<Time>,
     /// New lead of the transition before the cut.
@@ -1270,13 +1275,17 @@ pub fn update_clip(p: &ValidProject, id: &str, patch: &ClipPatch, ctx: Ctx) -> O
     ensure_editable(p, clip, destination)?;
     let clear_dip = (clip.picture_dip.is_some() || clip.transition_clock.is_some())
         && (patch.transition.is_some() || patch.transition_duration.is_some());
+    let look = patch.transition.as_ref().and_then(|t| patch.transition_style.clone()?.tidy(t));
     let all_same = patch.start.is_none_or(|v| v == clip.start)
         && patch.duration.is_none_or(|v| v == clip.duration)
         && patch.source_in.is_none_or(|v| v == clip.source_in)
         && patch.track.is_none_or(|v| v == i64::from(clip.track.signed()))
         && patch.speed.is_none_or(|v| Some(v) == clip.speed)
         && patch.reverse.is_none_or(|v| Some(v) == clip.reverse)
-        && patch.transition.as_ref().is_none_or(|v| Some(v) == clip.transition.as_ref())
+        && patch
+            .transition
+            .as_ref()
+            .is_none_or(|v| Some(v) == clip.transition.as_ref() && look == clip.transition_style)
         && patch.transition_duration.is_none_or(|v| Some(v) == clip.transition_duration)
         && patch.transition_before.is_none_or(|v| Some(v) == clip.transition_before)
         && patch.color_label.as_ref().is_none_or(|v| Some(v) == clip.color_label.as_ref())
@@ -1346,6 +1355,7 @@ pub fn update_clip(p: &ValidProject, id: &str, patch: &ClipPatch, ctx: Ctx) -> O
         }
         if let Some(v) = &change.transition {
             target.transition = Some(v.clone());
+            target.transition_style = look.clone();
         }
         if let Some(v) = change.transition_duration {
             target.transition_duration = Some(v);
@@ -2111,6 +2121,7 @@ fn detach_audio(source: &mut Project, index: usize, ids: &mut Ids) -> Result<Cli
         transition_duration: None,
         transition_before: None,
         transition_match_name: None,
+        transition_style: None,
         transition_clock: None,
         picture_dip: None,
         keyframes: None,
@@ -2118,7 +2129,6 @@ fn detach_audio(source: &mut Project, index: usize, ids: &mut Ids) -> Result<Cli
         finish: None,
         denoise: None,
         raw_settings: None,
-        enabled: None,
         embedded_audio: None,
         color_label: None,
         markers: None,
@@ -2142,11 +2152,25 @@ fn detach_audio(source: &mut Project, index: usize, ids: &mut Ids) -> Result<Cli
         }
     }
     let mut picture = (*clip).clone();
-    if let Some(volume) = picture.keyframes.as_mut().and_then(|k| k.shift_remove("volume")) {
-        let mut keys = Keyframes::new();
-        keys.insert("volume".into(), volume);
+    let mut keys = Keyframes::new();
+    // The sound's own levels move to it; the picture keeps its speed ramp and the sound gets a
+    // copy, so the two stay in step and the sound is heard as it was.
+    for name in ["volume", "pan"] {
+        if let Some(moved) = picture.keyframes.as_mut().and_then(|k| k.shift_remove(name)) {
+            keys.insert(name.into(), moved);
+        }
+    }
+    if let Some(ramp) = picture.keyframes.as_ref().and_then(|k| k.get("speed")) {
+        keys.insert("speed".into(), ramp.clone());
+    }
+    if !keys.is_empty() {
         sound.keyframes = Some(keys);
     }
+    // How a ramp sounds and a Premiere speed curve belong to the sound too.
+    if let Some(mode) = clip.effects.as_ref().and_then(|e| e.speed_audio.clone()) {
+        sound.effects = Some(Effects { speed_audio: Some(mode), ..Effects::default() });
+    }
+    sound.native_time_remap = clip.native_time_remap.clone();
     sound.audio_transition = clip.audio_transition.clone();
     sound.channel_map = clip.channel_map.clone();
     sound.audio_fx = clip.audio_fx.clone();
@@ -2160,6 +2184,36 @@ fn detach_audio(source: &mut Project, index: usize, ids: &mut Ids) -> Result<Cli
     source.clips.set(index, Arc::new(picture));
     source.clips.push(Arc::new(sound));
     Ok(sound_id)
+}
+
+/// A sound that is unlinked from its picture still comes in as it did with it: the crossfade or dip
+/// it followed is its own now (its length, its part before the cut, its curve and its clock).
+fn keep_sound_in(sound: &mut Clip, picture: &Clip) {
+    let heard = |t: &Transition| matches!(t, Transition::Dissolve | Transition::Wipe | Transition::Fade);
+    if sound.kind != ClipKind::Audio || heard(&sound.transition_kind()) {
+        return;
+    }
+    let of = picture.transition_kind();
+    // (A sound with a crossfade or dip of its own choosing took only the length from the picture.)
+    let own = matches!(sound.audio_transition, Some(AudioTransition::Crossfade | AudioTransition::Dip));
+    if !heard(&of) && !own {
+        return;
+    }
+    if heard(&of) {
+        sound.transition = Some(if of == Transition::Fade { Transition::Fade } else { Transition::Dissolve });
+    }
+    if picture.transition_duration.is_some() {
+        sound.transition_duration = picture.transition_duration;
+    }
+    if picture.transition_before.is_some() {
+        sound.transition_before = picture.transition_before;
+    }
+    if picture.transition_clock.is_some() {
+        sound.transition_clock = picture.transition_clock.clone();
+    }
+    if picture.transition_match_name.as_deref() == Some("Constant Power") {
+        sound.transition_match_name = picture.transition_match_name.clone();
+    }
 }
 
 /// What [`toggle_link`] did.
@@ -2198,24 +2252,13 @@ pub fn toggle_link(
             .filter(|c| c.kind == ClipKind::Video && c.link_group.as_ref().is_some_and(|g| groups.contains(g)))
             .map(|c| ((c.link_group.clone().expect("grouped"), p.frame_rate.frame_round(c.start)), c.clone()))
             .collect();
-        let sound_kind = |t: &Transition| matches!(t, Transition::Dissolve | Transition::Wipe | Transition::Fade);
         next.clips.for_each_mut(|c| {
-            if c.kind != ClipKind::Audio || sound_kind(&c.transition_kind()) {
+            if c.kind != ClipKind::Audio {
                 return;
             }
             let Some(g) = &c.link_group else { return };
             let Some(picture) = pictures.get(&(g.clone(), p.frame_rate.frame_round(c.start))) else { return };
-            let pt = picture.transition_kind();
-            if sound_kind(&pt) {
-                let c = c.to_mut();
-                c.transition = Some(if pt == Transition::Fade { Transition::Fade } else { Transition::Dissolve });
-                if picture.transition_duration.is_some() {
-                    c.transition_duration = picture.transition_duration;
-                }
-                if picture.transition_before.is_some() {
-                    c.transition_before = picture.transition_before;
-                }
-            }
+            keep_sound_in(c.to_mut(), picture);
         });
         next.clips.for_each_mut(|c| {
             if c.link_group.as_ref().is_some_and(|g| groups.contains(g)) {
@@ -2235,7 +2278,11 @@ pub fn toggle_link(
         let index = next.clip_index(&clip.id).expect("present");
         let sound_id = detach_audio(&mut next, index, ids)?;
         next.clips.make_mut(index).link_group = None;
-        clip_mut(&mut next, &sound_id).expect("pushed").link_group = None;
+        {
+            let mut sound = clip_mut(&mut next, &sound_id).expect("pushed");
+            sound.link_group = None;
+            keep_sound_in(&mut sound, clip);
+        }
         return Ok(commit(p, next, ctx)?.map(|n| (n, LinkResult::Separated)));
     }
     if picked.iter().any(|c| c.kind == ClipKind::Title) {

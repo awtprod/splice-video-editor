@@ -103,7 +103,8 @@ fn is_mov(input: &MediaInput) -> bool {
 ///
 /// FFmpeg's probe decodes pictures until it knows all about them. Nothing of that is asked here, and
 /// it takes half a second for a film in 4K H.264, for every clip whose sound begins. So a film whose
-/// header describes its streams (MOV/MP4) is probed without the decoders for pictures. Which of
+/// header describes its streams (MOV/MP4) is probed without the decoders for pictures. (Anything else
+/// is opened once, the ordinary way.) Which of
 /// several streams is the best one depends on what the probe saw of each: that is found out the
 /// ordinary way, once for a file.
 fn open_sound(
@@ -119,7 +120,7 @@ fn open_sound(
     };
     // (Read before it is opened: what is found out must not be kept under a file that replaces it now.)
     let id = if wanted.is_none() { crate::video::identity_of(path) } else { None };
-    if !options.whole_probe {
+    if !options.whole_probe && crate::mov::begins_as_one(path) {
         let mut extra = extra.to_vec();
         // (And without the pictures it reads to guess their rate.)
         extra.extend([("codec_whitelist", crate::ffi::sound_decoders()), ("fpsprobesize", "0")]);

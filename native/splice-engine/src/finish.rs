@@ -1,4 +1,4 @@
-//! A clip's blur, sharpening and grain at one frame, and what its grade hides when it is bypassed,
+//! A clip's blur, sharpening, grain and the other effects of its finish at one frame, and what its grade hides when it is bypassed,
 //! in `splice-render`'s terms ([`splice_render::finish`]: the order they are done in, and in which
 //! light).
 
@@ -7,6 +7,7 @@ use std::sync::Arc;
 use splice_model::edit::curves::{self, Point};
 use splice_model::finish::{self as model, PREFIX};
 use splice_model::schema::{Clip, Media};
+use splice_render::looks::{Glow, Lens, LumaKey, Vignette};
 use splice_render::{Blur, Finish, Grain, Sharpen};
 
 use crate::colour::ColourPlan;
@@ -23,9 +24,28 @@ pub struct FinishPlan {
     pub sharpen: Option<Sharpen>,
     pub blur: Option<Blur>,
     pub grain: Option<Grain>,
+    /// Left and right, and top and bottom, change places.
+    pub flip: [bool; 2],
+    pub lens: Option<Lens>,
+    pub luma: Option<LumaKey>,
+    /// The whole clip as squares this high.
+    pub mosaic: f64,
+    pub glow: Option<Glow>,
+    pub vignette: Option<Vignette>,
+    pub shadow: Option<ShadowPlan>,
     /// The colour of a bypassed grade that hides something, as it is with the grade on: a colour
     /// range selects in it. (The corrections are the layer's own: [`crate::secondary::at`].)
     pub graded: Option<Box<ColourPlan>>,
+}
+
+/// A drop shadow, in fractions of the frame's height.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowPlan {
+    /// To the right and down.
+    pub offset: [f64; 2],
+    pub blur: f64,
+    pub opacity: f64,
+    pub colour: [f32; 3],
 }
 
 /// A clip's finishing at clip-local `local` seconds, which is its frame `frame` (`None`: none).
@@ -47,6 +67,7 @@ pub fn at(clip: &Arc<Clip>, media: &[&Media], local: f64, frame: i64) -> Option<
             });
             v.clamp(low, high) / 100.0
         };
+        others(&mut plan, f, &value);
         let blur = value("blur.amount");
         if blur > 0.0 {
             let way = f.blur.as_ref().and_then(|b| b.direction.as_deref()).unwrap_or("both");
@@ -69,6 +90,64 @@ pub fn at(clip: &Arc<Clip>, media: &[&Media], local: f64, frame: i64) -> Option<
             });
         }
     }
+    // (A flip is where the clip is put, as its position and scale are: no effect to bypass.)
+    plan.flip = clip.finish.as_ref().map_or([false; 2], |f| f.flips());
+    (plan != FinishPlan::default()).then(|| Box::new(plan))
+}
+
+/// The effects of [`splice_render::looks`], and the mosaic of the whole clip.
+fn others(plan: &mut FinishPlan, f: &model::Finish, value: &dyn Fn(&str) -> f64) {
+    let some = |v: f64| Some(v).filter(|v| *v != 0.0);
+    plan.lens = some(value("lens.amount")).map(|amount| Lens { amount });
+    let (low, high) = (value("lumaKey.low"), value("lumaKey.high"));
+    if low > 0.0 || high < 1.0 {
+        let invert = f.luma_key.as_ref().is_some_and(|k| k.invert == Some(true));
+        plan.luma = Some(LumaKey { low, high, softness: value("lumaKey.softness"), invert });
+    }
+    plan.mosaic = value("mosaic.amount");
+    plan.glow = some(value("glow.amount")).map(|amount| Glow {
+        amount,
+        size: value("glow.size"),
+        threshold: value("glow.threshold"),
+    });
+    plan.vignette = some(value("vignette.amount")).map(|amount| Vignette {
+        amount,
+        size: value("vignette.size"),
+        softness: value("vignette.softness"),
+        roundness: value("vignette.roundness"),
+    });
+    plan.shadow = some(value("shadow.opacity")).map(|opacity| {
+        // Clockwise from straight up.
+        let (s, c) = (value("shadow.angle") * 100.0).to_radians().sin_cos();
+        let far = value("shadow.distance");
+        let colour = f.shadow.as_ref().and_then(|s| s.color.as_deref()).and_then(splice_model::transition::hex);
+        let colour = colour.unwrap_or_default().map(|c| f32::from(c) / 255.0);
+        ShadowPlan { offset: [far * s, -far * c], blur: value("shadow.blur"), opacity, colour }
+    });
+}
+
+/// Whether a mosaic covers all of a clip, at some time.
+pub(crate) fn hides(clip: &Clip) -> bool {
+    if clip.effects.as_ref().is_some_and(|e| e.bypass == Some(true)) {
+        return false;
+    }
+    let keys = clip.keyframes.as_ref().and_then(|k| k.get(&format!("{PREFIX}mosaic.amount")));
+    match keys.filter(|k| !k.is_empty()) {
+        Some(k) => k.iter().any(|k| k.value > 0.0),
+        None => clip.finish.as_ref().and_then(|f| f.value("mosaic.amount")).is_some_and(|v| v > 0.0),
+    }
+}
+
+/// What an adjustment clip has of it: it has no picture of its own that could be placed, keyed or
+/// have a shadow.
+pub(crate) fn of_adjustment(plan: Box<FinishPlan>) -> Option<Box<FinishPlan>> {
+    let plan = FinishPlan { flip: [false; 2], lens: None, luma: None, shadow: None, ..*plan };
+    (plan != FinishPlan::default()).then(|| Box::new(plan))
+}
+
+/// What a title has of it: its picture is its text, with no lens before it and no edges to shade.
+pub(crate) fn of_text(plan: Box<FinishPlan>) -> Option<Box<FinishPlan>> {
+    let plan = FinishPlan { flip: [false; 2], lens: None, luma: None, vignette: None, ..*plan };
     (plan != FinishPlan::default()).then(|| Box::new(plan))
 }
 
@@ -135,6 +214,9 @@ impl LayerPlan {
             sharpen: f.sharpen,
             blur: f.blur,
             grain: f.grain,
+            mosaic: f.mosaic,
+            glow: f.glow,
+            vignette: f.vignette,
             selections,
             height: text.map_or(0.0, |(scale, height)| scale * f64::from(height)),
             alone: text.is_some(),

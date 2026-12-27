@@ -78,6 +78,9 @@ pub fn info(path: &Path) -> Result<BayerInfo> {
 /// Decodes `count` pictures from frame `start` (numbered from the stream's first timestamp at
 /// its frame rate).
 pub fn decode(path: &Path, start: u64, count: u64) -> Result<Vec<BayerFrame>> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
     crate::init();
     let mut input = crate::input::open(path, &InputOptions::default())?;
     let (stream, tb, rate, first_pts) = {
@@ -86,7 +89,11 @@ pub fn decode(path: &Path, start: u64, count: u64) -> Result<Vec<BayerFrame>> {
         let rate =
             if rate.numerator() > 0 { (rate.numerator() as i64, rate.denominator().max(1) as i64) } else { (24, 1) };
         let tb = st.time_base();
-        (st.index(), (tb.numerator() as i64, tb.denominator().max(1) as i64), rate, st.start_time().max(0))
+        if tb.numerator() <= 0 || tb.denominator() <= 0 {
+            return Err(Error::Unsupported("zero time base".into()));
+        }
+        let first = Some(st.start_time()).filter(|t| *t != ff::ffi::AV_NOPTS_VALUE).unwrap_or(0);
+        (st.index(), (tb.numerator() as i64, tb.denominator() as i64), rate, first)
     };
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(8));
     let mut decoder = crate::video::open_decoder(&input, stream, None, threads, ThreadKind::Frame, 0, false, false)?;

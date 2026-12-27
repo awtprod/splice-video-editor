@@ -522,3 +522,28 @@ fn coarse_container_timestamps_keep_pcm_contiguous() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Read at another rate, the sound is over when the last of it has come out, not when the file is
+/// read to its end: the resampler holds some of it back.
+#[test]
+fn resampled_sound_ends_where_the_stream_does() {
+    let dir = splice_testmedia::scratch("resampled-end");
+    for (rate, out) in [(48_000u32, 44_100u32), (8_000, 48_000), (48_000, 8_000), (48_000, 48_000)] {
+        let file = dir.join(format!("{rate}.wav"));
+        let tone = format!("sine=f=300:r={rate}:d=0.2");
+        splice_testmedia::ffmpeg(&["-f", "lavfi", "-i", &tone, "-c:a", "pcm_s16le", file.to_str().unwrap()]);
+        let length = i64::from(out) / 5;
+        for from in [0, length / 2] {
+            let mut r = splice_media::AudioReader::open(&file, None, out).unwrap();
+            r.seek(from).unwrap();
+            let mut one = vec![0.0f32; r.channels() as usize];
+            let mut n = from;
+            while !r.read(&mut one).unwrap() {
+                n += 1;
+                assert!(n <= length, "{rate} to {out} from {from}: goes on past the end");
+            }
+            assert_eq!(n, length, "{rate} to {out} from {from}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

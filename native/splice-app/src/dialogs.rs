@@ -56,8 +56,11 @@ pub enum Purpose {
     LutFolder,
     /// Where proxies go.
     ProxyFolder,
+    VoiceFolder,
     /// Where to write the markers list.
     ExportMarkers,
+    /// A clip's grade as a `.cube`.
+    ExportCube(splice_model::ClipId),
     /// A timeline file to import (FCPXML, FCP 7 XML, EDL, OTIO).
     ImportTimeline,
     /// A SubRip file of captions to add.
@@ -90,7 +93,9 @@ impl Purpose {
             Purpose::Lut(_) | Purpose::InputLut(_) => "lut",
             Purpose::LutFolder => "lut-folder",
             Purpose::ProxyFolder => "proxy-folder",
+            Purpose::VoiceFolder => "voice-folder",
             Purpose::ExportMarkers => "markers",
+            Purpose::ExportCube(_) => "lut",
             Purpose::ImportTimeline => "timeline",
             Purpose::ImportCaptions => "captions-import",
             Purpose::TitleText(_) => "title-text",
@@ -115,7 +120,9 @@ impl Purpose {
             Purpose::InputLut(_) => "Choose an input LUT",
             Purpose::LutFolder => "Choose a folder of LUTs",
             Purpose::ProxyFolder => "Choose a folder for proxies",
+            Purpose::VoiceFolder => "Choose a folder for recordings",
             Purpose::ExportMarkers => "Export markers",
+            Purpose::ExportCube(_) => "Export the grade as a LUT",
             Purpose::ImportTimeline => "Import a timeline",
             Purpose::ImportCaptions => "Import SubRip captions",
             Purpose::TitleText(_) => "Load a title's text",
@@ -127,7 +134,14 @@ impl Purpose {
     }
     /// A file is written under a typed name (asks before replacing one).
     pub fn saves(&self) -> bool {
-        matches!(self, Purpose::SaveAs | Purpose::ExportMarkers | Purpose::ExportCaptions | Purpose::ExportFile)
+        matches!(
+            self,
+            Purpose::SaveAs
+                | Purpose::ExportMarkers
+                | Purpose::ExportCube(_)
+                | Purpose::ExportCaptions
+                | Purpose::ExportFile
+        )
     }
     /// Whether a folder that is a Resolve library project (it holds a `Project.db`) is offered
     /// as that project.
@@ -158,15 +172,28 @@ impl Purpose {
         })
     }
     fn folders_only(&self) -> bool {
-        matches!(self, Purpose::ImportFolder | Purpose::RelinkFolder | Purpose::LutFolder | Purpose::ProxyFolder)
+        matches!(
+            self,
+            Purpose::ImportFolder
+                | Purpose::RelinkFolder
+                | Purpose::LutFolder
+                | Purpose::ProxyFolder
+                | Purpose::VoiceFolder
+        )
     }
     fn shows(&self, path: &Path) -> bool {
         match self {
             Purpose::Open => crate::interchange::OpenAs::of(path).is_some(),
             Purpose::SaveAs => path.extension().is_some_and(|e| e == crate::document::EXTENSION || e == "json"),
             Purpose::Import | Purpose::Relink(_) | Purpose::AttachProxy(_) => crate::probe::is_media_file(path),
-            Purpose::ImportFolder | Purpose::RelinkFolder | Purpose::LutFolder | Purpose::ProxyFolder => false,
-            Purpose::Lut(_) | Purpose::InputLut(_) => path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cube")),
+            Purpose::ImportFolder
+            | Purpose::RelinkFolder
+            | Purpose::LutFolder
+            | Purpose::ProxyFolder
+            | Purpose::VoiceFolder => false,
+            Purpose::Lut(_) | Purpose::InputLut(_) | Purpose::ExportCube(_) => {
+                path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cube"))
+            }
             Purpose::ExportMarkers => {
                 path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("txt"))
             }
@@ -845,6 +872,12 @@ impl SpliceApp {
         if b.purpose == Purpose::ExportMarkers {
             b.name = format!("{} markers.csv", self.doc.project().name);
         }
+        if let Purpose::ExportCube(id) = &b.purpose {
+            let p = self.doc.project();
+            let name = p.clip(id).and_then(|c| p.media_of(c)).map(|m| m.name.clone()).unwrap_or_default();
+            let name = Path::new(&name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            b.name = format!("{} grade.cube", name.replace(['/', '\\'], " "));
+        }
         if b.purpose == Purpose::ExportCaptions {
             b.name = format!("{}.srt", self.doc.project().name);
         }
@@ -873,12 +906,7 @@ impl SpliceApp {
 
     /// New project (asks about unsaved changes first).
     pub fn ask_new_project(&mut self) {
-        self.raw_settle();
-        if self.doc.dirty() {
-            self.dialog = Some(Dialog::Unsaved(Then::NewProject));
-        } else {
-            self.continue_with(Then::NewProject);
-        }
+        self.leave_for(Then::NewProject);
     }
 
     /// Carries on after the unsaved-changes prompt.
@@ -1017,16 +1045,16 @@ impl SpliceApp {
                 let dir = chosen.into_iter().find(|p| b.entry_kind(p) == Some(true)).unwrap_or_else(|| b.dir.clone());
                 self.pending.push(Command::Proxies(crate::proxies::Do::Folder(Some(dir))));
             }
+            Purpose::VoiceFolder => {
+                let dir = chosen.into_iter().find(|p| b.entry_kind(p) == Some(true)).unwrap_or_else(|| b.dir.clone());
+                self.pending.push(Command::Voice(crate::voice::Do::Folder(Some(dir))));
+            }
             Purpose::ImportTimeline => {
                 let Some(p) = chosen.into_iter().find(|p| b.entry_kind(p) == Some(false)) else {
                     b.error = Some("Choose an .fcpxml, .xml, .edl or .otio timeline file.".into());
                     return false;
                 };
-                if self.doc.dirty() {
-                    self.dialog = Some(Dialog::Unsaved(Then::ImportTimeline(p)));
-                } else {
-                    self.pending.push(Command::ImportTimeline(p));
-                }
+                self.leave_for(Then::ImportTimeline(p));
             }
             Purpose::ImportCaptions => {
                 let Some(p) = chosen.into_iter().find(|p| b.entry_kind(p) == Some(false)) else {
@@ -1080,7 +1108,7 @@ impl SpliceApp {
                     return false;
                 }
             }
-            Purpose::ExportMarkers => {
+            Purpose::ExportMarkers | Purpose::ExportCube(_) => {
                 let name = b.name.trim();
                 if name.is_empty() {
                     b.error = Some("Type a file name.".into());
@@ -1088,7 +1116,7 @@ impl SpliceApp {
                 }
                 let mut target = b.dir.join(name);
                 if target.extension().is_none() {
-                    target.set_extension("csv");
+                    target.set_extension(if b.purpose == Purpose::ExportMarkers { "csv" } else { "cube" });
                 }
                 let target = match self.guard().check(&target, None) {
                     Ok(crate::guard::Dest::New(t)) => t,
@@ -1107,7 +1135,11 @@ impl SpliceApp {
                     }
                 };
                 let consent = b.confirm_replace.take().filter(|_| replace);
-                if let Err(e) = self.run(Command::ExportMarkers(target, consent)) {
+                let command = match &b.purpose {
+                    Purpose::ExportCube(id) => Command::ExportCube(id.clone(), target, consent),
+                    _ => Command::ExportMarkers(target, consent),
+                };
+                if let Err(e) = self.run(command) {
                     b.error = Some(e);
                     return false;
                 }
@@ -1443,11 +1475,7 @@ impl SpliceApp {
                         }
                     }
                     if let Some(i) = chosen {
-                        if self.doc.dirty() {
-                            self.dialog = Some(Dialog::Unsaved(Then::Recover(i)));
-                        } else {
-                            self.pending.push(Command::Recover(i));
-                        }
+                        self.leave_for(Then::Recover(i));
                         keep = false;
                     }
                     ui.horizontal(|ui| {
@@ -2132,8 +2160,8 @@ impl SpliceApp {
                     Purpose::OpenPremiere | Purpose::OpenResolve => "Read",
                     Purpose::Lut(_) | Purpose::InputLut(_) => "Apply",
                     Purpose::LutFolder => "Browse this folder",
-                    Purpose::ProxyFolder => "Use this folder",
-                    Purpose::ExportMarkers | Purpose::ExportCaptions => "Export",
+                    Purpose::ProxyFolder | Purpose::VoiceFolder => "Use this folder",
+                    Purpose::ExportMarkers | Purpose::ExportCube(_) | Purpose::ExportCaptions => "Export",
                     Purpose::ExportFile | Purpose::FfmpegProgram | Purpose::RawDecoder(_) => "Choose",
                     Purpose::ImportCaptions => "Import",
                     Purpose::TitleText(_) => "Load",

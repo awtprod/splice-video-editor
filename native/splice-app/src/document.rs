@@ -56,6 +56,8 @@ pub struct Document {
     /// The generation of level writes sent to the writer and not yet answered.
     levels_pending: Option<u64>,
     last_autosave: Instant,
+    /// When the recovery files were last looked for on disk (see [`Document::autosave_due`]).
+    looked: std::cell::Cell<Option<Instant>>,
     /// The last generation handed out (each snapshot for a write gets a new, higher one).
     next_generation: u64,
     /// The generation of the state on disk in the project file.
@@ -133,6 +135,7 @@ impl Document {
             autosaved_levels: Vec::new(),
             levels_pending: None,
             last_autosave: Instant::now(),
+            looked: Default::default(),
             next_generation: 0,
             saved_generation: 0,
             autosaved_generation: 0,
@@ -368,22 +371,43 @@ impl Document {
 
     /// Whether an autosave is due (`every` passed with unsaved, not yet autosaved changes).
     pub fn autosave_due(&self, every: Duration) -> bool {
-        !every.is_zero() && self.last_autosave.elapsed() >= every && self.needs_autosave()
+        if every.is_zero() || self.last_autosave.elapsed() < every {
+            return false;
+        }
+        // (Asked on every frame: whether the files are still there is looked at now and then.)
+        let look = self.looked.get().is_none_or(|t| t.elapsed() >= every.min(Duration::from_secs(5)));
+        if look {
+            self.looked.set(Some(Instant::now()));
+        }
+        self.needs_autosave_if(look)
     }
 
     fn needs_autosave(&self) -> bool {
+        self.needs_autosave_if(true)
+    }
+
+    /// [`Document::needs_autosave`], where files already written are taken to be there unless
+    /// `look` says to look on disk.
+    fn needs_autosave_if(&self, look: bool) -> bool {
         match self.root_project() {
             Ok(root) => {
                 let same = |s: &Option<ValidProject>| s.as_ref().is_some_and(|a| ValidProject::ptr_eq(a, &root));
-                self.dirty() && !same(&self.autosaved) && !same(&self.saving)
+                // (An autosave of this state counts only while its files are there: another
+                // program, or an older Splice, may have removed them since.)
+                self.dirty() && !same(&self.saving) && (!same(&self.autosaved) || look && self.recovery_gone())
             }
             // The open nests do not write back: every level is kept, unless exactly these levels
             // are in their recovery files on disk now (whatever removed or replaced them since).
             Err(_) => {
                 !(same_levels(&self.autosaved_levels, &self.levels())
-                    && (self.levels_pending.is_some() || self.recovery_files_present()))
+                    && (!look || self.levels_pending.is_some() || self.recovery_files_present()))
             }
         }
+    }
+
+    /// The state was autosaved and the write is over, but its recovery files are not on disk now.
+    fn recovery_gone(&self) -> bool {
+        self.levels_pending.is_none() && !self.recovery_files_present()
     }
 
     /// The recovery files the current state needs are all on disk.
@@ -469,17 +493,6 @@ impl Document {
         self.autosave_dir.join(format!("{base}-nest{level}{tag}.{EXTENSION}"))
     }
 
-    /// This run's nest-level recovery files for the document (removed once the whole project is
-    /// kept again).
-    fn remove_level_files(&mut self) {
-        let levels: Vec<PathBuf> = self.recovery_files.iter().filter(|f| is_level_file(f)).cloned().collect();
-        for f in &levels {
-            let _ = std::fs::remove_file(f);
-            let _ = std::fs::remove_file(f.with_extension("json"));
-        }
-        self.recovery_files.retain(|f| !is_level_file(f));
-    }
-
     /// The writer jobs for an autosave of the current state, if one is needed: one file, or one
     /// per open level when the nests do not write back. Each marker names the project file
     /// (none for a nest level, which must never be saved over it), the protected reference
@@ -494,20 +507,31 @@ impl Document {
         let parts = self.recovery_parts();
         let whole = parts.len() == 1;
         if whole {
-            self.remove_level_files();
             self.autosaved = Some(parts[0].1.clone());
             self.autosaved_levels.clear();
         } else {
             self.autosaved_levels = self.levels();
-            self.levels_pending = Some(generation);
         }
+        // Until the writer answers, the files may not be there yet.
+        self.levels_pending = Some(generation);
+        // Before any file of this run is written: other copies of Splice must see it is alive.
+        hold_live(&self.autosave_dir);
         self.autosaved_generation = generation;
+        // This run's nest-level files go once the whole project is on disk, not before: the
+        // writer deletes them after it has written the project (they stay on the list, so a
+        // discard still finds one a late job wrote).
+        let obsolete: Vec<PathBuf> =
+            if whole { self.recovery_files.iter().filter(|f| is_level_file(f)).cloned().collect() } else { Vec::new() };
         let mut jobs = Vec::new();
         for (file, project, level, name) in parts {
             if !self.recovery_files.contains(&file) {
                 self.recovery_files.push(file.clone());
             }
-            jobs.push(self.recovery_write(file, project, level, name, generation));
+            let mut job = self.recovery_write(file, project, level, name, generation);
+            if let crate::writer::JobKind::Autosave { obsolete: o, .. } = &mut job.kind {
+                o.clone_from(&obsolete);
+            }
+            jobs.push(job);
         }
         jobs
     }
@@ -530,7 +554,12 @@ impl Document {
             level,
             level_of: (level > 0).then(|| self.nests.first().map(|f| f.parent.project().name.clone())).flatten(),
         };
-        crate::writer::WriteJob { kind: crate::writer::JobKind::Autosave { marker }, path: file, generation, project }
+        crate::writer::WriteJob {
+            kind: crate::writer::JobKind::Autosave { marker, obsolete: Vec::new() },
+            path: file,
+            generation,
+            project,
+        }
     }
 
     /// A save failed: its state is not on disk, so autosaves of it are needed again.
@@ -586,6 +615,7 @@ impl Document {
                 }
             }
         }
+        self.autosave_answered(first.1);
         Some(first.0)
     }
 
@@ -656,10 +686,11 @@ impl Document {
     /// Whether the recovery file holds the current state (an autosave of exactly this state
     /// was written, or is queued and has not failed).
     pub fn recovery_holds_current(&self) -> bool {
-        match self.root_project() {
+        let written = match self.root_project() {
             Ok(r) => self.autosaved.as_ref().is_some_and(|a| ValidProject::ptr_eq(a, &r)),
             Err(_) => same_levels(&self.autosaved_levels, &self.levels()),
-        }
+        };
+        written && !self.recovery_gone()
     }
 
     /// Applies the reference colour rule to a probed source (reference imports only), through
@@ -824,10 +855,15 @@ pub fn find_recoveries(dir: &Path) -> Vec<RecoveryEntry> {
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e == EXTENSION))
         .map(|file| {
-            let info = std::fs::read_to_string(file.with_extension("json"))
+            let mut info = std::fs::read_to_string(file.with_extension("json"))
                 .ok()
                 .and_then(|t| serde_json::from_str::<Recovery>(&t).ok())
                 .unwrap_or_default();
+            // (Another copy of Splice writes its marker just after the file: until then the
+            // file's own name says whose it is.)
+            if info.session.is_empty() {
+                info.session = tag_of(&file);
+            }
             let record = std::fs::read_to_string(file.with_extension("saved.json"))
                 .ok()
                 .and_then(|t| serde_json::from_str::<crate::writer::SavedRecord>(&t).ok());
@@ -835,6 +871,9 @@ pub fn find_recoveries(dir: &Path) -> Vec<RecoveryEntry> {
             RecoveryEntry { file, info, older_than_saved }
         })
         .collect::<Vec<_>>();
+    sweep_locks(dir);
+    // Another copy of Splice that is running still owns its autosaves: they are not crashed work.
+    let out: Vec<RecoveryEntry> = out.into_iter().filter(|e| !is_live(dir, &e.info.session)).collect();
     // A main project kept with open nest levels (a set that could not be written back) is
     // offered with them even when the project file holds the same: they belong together.
     let sets: std::collections::HashSet<String> =
@@ -872,6 +911,69 @@ pub fn find_recoveries(dir: &Path) -> Vec<RecoveryEntry> {
     out
 }
 
+/// The lock file a run keeps held while it is alive (named for its session).
+fn live_file(dir: &Path, session: &str) -> PathBuf {
+    let tag: String = session.chars().filter(char::is_ascii_alphanumeric).collect();
+    dir.join(format!("live-{tag}.lock"))
+}
+
+/// Locks held by this process for as long as it runs (the system lets go of them when it ends,
+/// however it ends, so a crash or a reused process number never leaves a run looking alive).
+static LIVE: std::sync::Mutex<Vec<(PathBuf, std::fs::File)>> = std::sync::Mutex::new(Vec::new());
+
+/// Marks this run as alive in `dir`: other copies of Splice then leave its autosaves alone.
+fn hold_live(dir: &Path) {
+    let file = live_file(dir, session_id());
+    let mut held = LIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if held.iter().any(|(f, _)| *f == file) {
+        return;
+    }
+    let _ = std::fs::create_dir_all(dir);
+    let mut options = std::fs::File::options();
+    let opened = crate::prefs::private(options.write(true).create(true).truncate(false)).open(&file);
+    match opened.map_err(std::fs::TryLockError::Error).and_then(|f| f.try_lock().map(|()| f)) {
+        Ok(f) => held.push((file, f)),
+        // (Without a lock this run looks like a crashed one: offered, never hidden.)
+        Err(_) => log::warn!("this copy of Splice cannot be marked as running here"),
+    }
+}
+
+/// Whether another running copy of Splice wrote the autosaves of `session`: its lock is held.
+/// When in doubt (no lock, or it cannot be tried) it is not: the work is offered.
+fn is_live(dir: &Path, session: &str) -> bool {
+    let file = live_file(dir, session);
+    if session.is_empty() || file == live_file(dir, session_id()) {
+        return false;
+    }
+    let Ok(f) = std::fs::File::options().write(true).open(&file) else { return false };
+    match f.try_lock() {
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Ok(()) => {
+            // Nobody holds it: that run is over. Its lock file is not needed any more.
+            drop(f);
+            let _ = std::fs::remove_file(&file);
+            false
+        }
+        Err(_) => false,
+    }
+}
+
+/// Removes the lock files of runs that are over. (Only day-old ones: a copy that starts this moment
+/// may have made its file and not hold it yet.)
+fn sweep_locks(dir: &Path) {
+    let day = std::time::Duration::from_secs(24 * 3600);
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let old = || e.metadata().ok()?.modified().ok()?.elapsed().ok().map(|t| t > day);
+        if name.starts_with("live-") && name.ends_with(".lock") && old() == Some(true) {
+            let free = std::fs::File::options().write(true).open(e.path()).is_ok_and(|f| f.try_lock().is_ok());
+            if free {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
 /// The same levels, one for one (the same states).
 fn same_levels(a: &[ValidProject], b: &[ValidProject]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| ValidProject::ptr_eq(x, y))
@@ -892,8 +994,18 @@ pub fn is_own(file: &Path) -> bool {
     file.file_stem().is_some_and(|s| s.to_string_lossy().ends_with(&format!("-{}", session_tag())))
 }
 
+/// The tag of the run that wrote a recovery file, from its name (see [`autosave_key`]).
+fn tag_of(file: &Path) -> String {
+    let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    stem.rsplit_once('-').map(|(_, tag)| tag.to_owned()).unwrap_or_default()
+}
+
 /// Deletes an autosave and its marker.
 pub fn remove_recovery(entry: &RecoveryEntry) {
+    // (A copy of Splice that is running keeps its autosave, whatever list this came from.)
+    if entry.file.parent().is_some_and(|dir| is_live(dir, &entry.info.session)) {
+        return;
+    }
     let _ = std::fs::remove_file(&entry.file);
     let _ = std::fs::remove_file(entry.file.with_extension("json"));
 }

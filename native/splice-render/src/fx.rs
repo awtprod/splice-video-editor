@@ -249,13 +249,17 @@ pub struct LayerFx {
     pub masks: Vec<Mask>,
     pub key: Option<Key>,
     pub stabilised: Option<Stabilised>,
+    /// The key on brightness ([`crate::looks`]), beside the one on colour.
+    pub luma: Option<crate::looks::LumaKey>,
+    /// The lens correction ([`crate::looks`]).
+    pub lens: Option<crate::looks::Lens>,
     /// Draw the layer's alpha as opaque grey (the monitor's matte view).
     pub matte_view: bool,
 }
 
 impl LayerFx {
     pub fn is_empty(&self) -> bool {
-        self.masks.is_empty() && self.key.is_none() && self.stabilised.is_none() && !self.matte_view
+        *self == LayerFx::default()
     }
 }
 
@@ -291,6 +295,9 @@ pub(crate) struct FxParams {
     pub stab1: [f32; 4],
     /// An adjustment window's crop: left, right, top, bottom (fractions of the frame).
     pub crop: [f32; 4],
+    /// [`crate::looks::Lens`] and [`crate::looks::LumaKey`].
+    pub lens: [f32; 4],
+    pub luma: [f32; 4],
     /// Per mask: (x, y, w, h), (angle, feather, expansion, opacity), (shape, invert, points, first).
     pub masks: [[f32; 4]; 3 * MAX_MASKS],
     /// Polygon corners, two per entry.
@@ -363,6 +370,8 @@ struct F {
     stab0: vec4<f32>,
     stab1: vec4<f32>,
     crop: vec4<f32>,
+    lens: vec4<f32>,
+    luma: vec4<f32>,
     masks: array<vec4<f32>, 24>,
     poly: array<vec4<f32>, 64>,
 }

@@ -80,6 +80,10 @@ fn new_clip(p: &mut Value) -> &mut Map<String, Value> {
         .unwrap()
 }
 
+fn sound(v: Value) -> Option<splice_model::schema::Dynamics> {
+    serde_json::from_value(v).ok()
+}
+
 /// A clip with every field set, away from its default. Deliberately without `..`: a field added
 /// to the schema stops this compiling until it has a value here, and the test below then
 /// checks that Premiere gets it or the save says that it does not.
@@ -126,7 +130,12 @@ fn every_field() -> Clip {
             })),
             lut_intensity: Some(40.0),
             secondaries: Some(vec![Secondary { id: 1, ..Default::default() }]),
-            extra: object(json!({"highlights": 20})),
+            highlights: Some(20.0),
+            shadows: Some(-20.0),
+            whites: Some(5.0),
+            blacks: Some(-5.0),
+            vibrance: Some(30.0),
+            extra: object(json!({"clarity": 20})),
         }),
         volume: Some(60.0),
         pan: Some(-30.0),
@@ -139,6 +148,7 @@ fn every_field() -> Clip {
             extra: object(json!({"anchor": 3})),
         }),
         transition: Some(Transition::Dissolve),
+        transition_style: serde_json::from_value(json!({"direction": "up", "softness": 20})).unwrap(),
         transition_duration: Some(t(0.2)),
         transition_before: Some(t(0.1)),
         transition_match_name: Some("Constant Power".into()),
@@ -166,7 +176,7 @@ fn every_field() -> Clip {
             extra: Extra::new(),
         }]),
         keyframes: Some(
-            ["x", "y", "scale", "rotation", "opacity", "volume", "exposure"]
+            ["x", "y", "scale", "rotation", "opacity", "volume", "exposure", "vibrance"]
                 .into_iter()
                 .map(|k| (k.to_string(), vec![key(0.0, 20.0), key(0.2, 60.0)]))
                 .collect(),
@@ -179,6 +189,12 @@ fn every_field() -> Clip {
             comp: None,
             gate: None,
             denoise: None,
+            hum: sound(json!({"strength": 20})),
+            pitch: sound(json!({"semitones": 2})),
+            deess: sound(json!({"amount": 6})),
+            echo: sound(json!({"amount": 20})),
+            reverb: sound(json!({"amount": 20})),
+            limiter: sound(json!({"ceiling": -1})),
             extra: Extra::new(),
         }),
         channel_map: Some(ChannelMap::Left),
@@ -351,8 +367,9 @@ fn every_clip_setting_reaches_premiere_or_the_save_is_refused_by_name() {
                         .iter()
                         .find(|c| c["type"] == kind.as_str() && (c["start"].as_f64().unwrap() - start).abs() < 1e-3)
                         .unwrap_or_else(|| panic!("{name} `{setting}`: the clip is gone"));
-                    // A title's transition is written as Premiere's own; opening a project does not
-                    // read it back for a title.
+                    // Opening a project does not read a title's transition (the reference does not
+                    // either), so what a title is given is told by the project written: it holds one
+                    // more. That the title keeps it on every later save is tested below.
                     let attached = kind == "title" && setting == "transition" && effects(&p) > effects(project);
                     // Premiere's sound has nothing before it: its dip is the crossfade from nothing it
                     // sounds like. (The cut one follows a sound, and is refused.)
@@ -532,7 +549,11 @@ fn a_new_premiere_project_refuses_what_it_would_drop_too() {
     refused(&new(json!({"colorLabel": "blue"})), ": Its colour label cannot");
     let secondary = json!([{"id": 1, "name": "Skin", "correction": {"exposure": 1}}]);
     refused(&new(json!({"color": {"secondaries": secondary}})), "Secondary corrections");
-    refused(&new(json!({"finish": {"blur": {"amount": 2}}})), ": Its blur, sharpening and grain cannot");
+    refused(&new(json!({"color": {"vibrance": 20}})), ": Vibrance cannot");
+    refused(
+        &new(json!({"finish": {"blur": {"amount": 2}}})),
+        ": Its flip, lens correction, luma key, blur, sharpening, mosaic, glow, vignette, grain or shadow cannot",
+    );
     refused(&new(json!({"denoise": {"luma": 80}})), ": Its noise reduction cannot");
     // A look Premiere's title has no place for here is named; what is off or as it always is, is
     // nothing to lose.
@@ -543,4 +564,82 @@ fn a_new_premiere_project_refuses_what_it_would_drop_too() {
     refused(&new(json!({"titleStyle": lines})), ": its title style (line sizes and weights) cannot");
     let idle = json!({"lines": [{"name": "Name"}, {}], "box": false, "boxRadius": 2, "letterSpacing": 0, "fontWeight": 400, "shadow": true});
     save(&new(json!({"titleStyle": idle}))).expect("a plain title is written");
+}
+
+/// How many transitions the saved project holds.
+fn transitions_in(bytes: &[u8]) -> usize {
+    let mut xml = String::new();
+    std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(bytes), &mut xml).expect("a gzip of XML");
+    xml.matches("<VideoTransitionTrackItem ObjectID=").count()
+}
+
+/// A project with one title that has a dissolve into it, made by saving it new.
+fn a_title_with_a_transition() -> Vec<u8> {
+    let mut p = json!({"name": "T", "width": 1920, "height": 1080, "fps": 25, "clips": [], "media": []});
+    p["clips"] = json!([{"id": "t", "type": "title", "mediaId": null, "title": "Hello", "start": 0.52, "duration": 1.0,
+        "track": 2, "transition": "dissolve", "transitionDuration": 0.2, "transitionBefore": 0}]);
+    let bytes = save_project(&p, &Roots::default()).expect("saves");
+    assert_eq!(transitions_in(&bytes), 1, "the transition is written");
+    bytes
+}
+
+/// What the editor holds of an opened project and saves back.
+fn through_the_editor(bytes: &[u8]) -> Value {
+    let mut p = open(bytes);
+    splice_nleprojects::premiere::mark_cuts(&mut p);
+    let project = model(&p);
+    export_reference(&project)
+}
+
+#[test]
+fn an_untouched_title_keeps_its_transition_and_the_reader_is_told_of_it() {
+    let bytes = a_title_with_a_transition();
+    let opened = open(&bytes);
+    // (Opening shows what the reference shows: a title has no transition there.)
+    assert_eq!(opened["clips"][0]["transition"], "none");
+    let notes = splice_nleprojects::premiere::unseen_transitions(&opened);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("\"Hello\"") && notes[0].contains("transition in Premiere that Splice does not show"));
+    for p in [opened.clone(), through_the_editor(&bytes)] {
+        let again = save_project(&p, &Roots::default()).expect("saves");
+        assert_eq!(transitions_in(&again), 1, "the title's transition is still there");
+        // And once more: nothing is added or taken on later saves.
+        let twice = save_project(&open(&again), &Roots::default()).expect("saves");
+        assert_eq!(transitions_in(&twice), 1);
+    }
+    // A project whose titles have none says nothing.
+    let plain = save_project(&json!({"name": "T", "width": 1920, "height": 1080, "fps": 25, "media": [],
+        "clips": [{"id": "t", "type": "title", "mediaId": null, "title": "Hi", "start": 0.52, "duration": 1.0, "track": 2}]}),
+        &Roots::default()).unwrap();
+    assert!(splice_nleprojects::premiere::unseen_transitions(&open(&plain)).is_empty());
+}
+
+#[test]
+fn a_title_given_a_transition_of_its_own_has_that_one_and_a_moved_one_is_refused_not_stripped() {
+    let bytes = a_title_with_a_transition();
+    // Given another style: replaced, not doubled.
+    let mut given = open(&bytes);
+    given["clips"][0]["transition"] = json!("fade");
+    given["clips"][0]["transitionDuration"] = json!(0.3);
+    given["clips"][0]["transitionBefore"] = json!(0);
+    let saved = save_project(&given, &Roots::default()).expect("saves");
+    assert_eq!(transitions_in(&saved), 1);
+    // Moved with the transition that Splice does not show: refused, nothing taken away unseen.
+    let mut moved = open(&bytes);
+    moved["clips"][0]["start"] = json!(1.52);
+    let e = save_project(&moved, &Roots::default()).expect_err("refused").message;
+    assert!(
+        e.contains("\"Hello\"") && e.contains("does not show") && e.contains("Save a Splice project instead"),
+        "{e}"
+    );
+    assert!(!e.contains('`'), "{e}");
+    // Put on the nearest frame by the opening, not by the user: saves, and keeps its transition.
+    let mut snapped = open(&bytes);
+    snapped["clips"][0]["start"] = json!(0.52 + 0.018);
+    let saved = save_project(&snapped, &Roots::default()).expect("saves");
+    assert_eq!(transitions_in(&saved), 1);
+    assert_eq!(open(&saved)["clips"][0]["start"], open(&bytes)["clips"][0]["start"]);
+    let mut other_track = open(&bytes);
+    other_track["clips"][0]["track"] = json!(3);
+    assert!(save_project(&other_track, &Roots::default()).is_err());
 }

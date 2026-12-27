@@ -16,6 +16,7 @@ use splice_model::edit::project_ops::{self as po, ClipSound};
 use splice_model::edit::{self, Edge};
 use splice_model::error::Code;
 use splice_model::schema::{AudioTransition, Clip, ClipKind, Project, TrackRef, Transition};
+use splice_model::transition::TransitionStyle;
 use splice_model::{ClipId, Time, ValidProject};
 
 use crate::app::SpliceApp;
@@ -45,6 +46,9 @@ pub struct State {
 pub enum TransitionEdit {
     /// A picture transition's type.
     Kind(Transition),
+    /// A picture transition's type and look (added where there is none). An empty look is the
+    /// plain one: a hard wipe to the right, a dip to black.
+    Style(Transition, TransitionStyle),
     /// Its length in frames, keeping its alignment.
     Length(i64),
     /// `center`, `start` or `end`.
@@ -87,6 +91,8 @@ impl Look {
 pub struct Shown {
     pub clip: ClipId,
     pub look: Look,
+    /// How a wipe or a dip looks beyond that ([`splice_model::transition`]).
+    pub style: TransitionStyle,
     /// The part before the cut, and the whole length.
     pub before: Time,
     pub length: Time,
@@ -95,6 +101,11 @@ pub struct Shown {
 }
 
 impl Shown {
+    /// Its name in the interface.
+    pub fn name(&self) -> String {
+        crate::transition_look::name(self.look, &self.style)
+    }
+
     /// Its length can be changed here.
     pub fn resizable(&self) -> bool {
         self.look != Look::Imported && self.follows.is_none()
@@ -106,6 +117,7 @@ pub fn shown(p: &Project, c: &Clip) -> Option<Shown> {
     let own = |look| Shown {
         clip: c.id.clone(),
         look,
+        style: c.transition_style.clone().and_then(|s| s.tidy(&c.transition_kind())).unwrap_or_default(),
         before: edit::transition_before(p, c),
         length: edit::transition_length(p, c),
         follows: None,
@@ -122,6 +134,7 @@ pub fn shown(p: &Project, c: &Clip) -> Option<Shown> {
     Some(Shown {
         clip: c.id.clone(),
         look: if s.crossfade { Look::Crossfade } else { Look::SoundDip },
+        style: TransitionStyle::default(),
         before: s.before,
         length: s.duration.min(c.duration + s.before),
         follows: s.follows,
@@ -242,6 +255,20 @@ fn change(p: &ValidProject, ctx: Ctx, id: &ClipId, edit: &TransitionEdit) -> Out
             ops::update_clip(p, id, &ClipPatch { transition: Some(k.clone()), ..Default::default() }, ctx)
                 .map_err(handles)
         }
+        TransitionEdit::Style(k, style) => {
+            if audio || !matches!(k, Transition::Wipe | Transition::Fade | Transition::Dissolve) {
+                return Err(refuse("A sound has no wipe: choose a crossfade or a dip."));
+            }
+            crate::transition_look::allowed(style).map_err(refuse)?;
+            let made = match now {
+                Some(_) => None,
+                None => add(p, ctx, (clip.track, clip.start), k, &mut 0)?,
+            };
+            let base = made.as_ref().unwrap_or(p);
+            let patch =
+                ClipPatch { transition: Some(k.clone()), transition_style: Some(style.clone()), ..Default::default() };
+            Ok(ops::update_clip(base, id, &patch, ctx).map_err(handles)?.or(made))
+        }
         TransitionEdit::Length(n) => {
             // (Longer than plays, it is stored as long as it is shown.)
             let before = rate.frame_round(edit::transition_before(p, clip));
@@ -337,13 +364,13 @@ pub fn menu_items(p: &ValidProject, clip: &ClipId, edge: Edge) -> Vec<MenuItem> 
             }
         }
     } else if !imported {
-        for (look, kind) in
-            [(Look::Dissolve, Transition::Dissolve), (Look::Wipe, Transition::Wipe), (Look::Dip, Transition::Fade)]
-        {
+        for (label, kind, style) in crate::transition_look::menu() {
             out.push(MenuItem {
-                label: look.name().into(),
-                current: now.as_ref().is_some_and(|s| s.look == look),
-                command: if now.is_some() {
+                label: label.into(),
+                current: now.as_ref().is_some_and(|s| s.is(&kind, &style)),
+                command: if style != TransitionStyle::default() {
+                    Command::EditTransition(id.clone(), TransitionEdit::Style(kind, style))
+                } else if now.is_some() {
                     Command::EditTransition(id.clone(), TransitionEdit::Kind(kind))
                 } else {
                     Command::AddTransition(id.clone(), kind)
@@ -600,8 +627,8 @@ impl SpliceApp {
                     painter.galley(tag.min + vec2(4.0, 2.0), g, theme::TEXT);
                 }
                 let name = match &s.follows {
-                    Some(_) => format!("{} (follows the picture)", s.look.name()),
-                    None => s.look.name().to_string(),
+                    Some(_) => format!("{} (follows the picture)", s.name()),
+                    None => s.name(),
                 };
                 let label = format!("{name}, {}", frames_text(rate.frame_round(s.length)));
                 let resp =
@@ -795,24 +822,7 @@ impl SpliceApp {
         }
         egui::Grid::new("transition").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             if s.look != Look::Imported && !audio {
-                let l = ui.label("Type");
-                let mut kind = clip.transition_kind();
-                egui::ComboBox::from_id_salt("transition-type")
-                    .selected_text(s.look.name())
-                    .show_ui(ui, |ui| {
-                        for (look, k) in [
-                            (Look::Dissolve, Transition::Dissolve),
-                            (Look::Wipe, Transition::Wipe),
-                            (Look::Dip, Transition::Fade),
-                        ] {
-                            if ui.selectable_value(&mut kind, k.clone(), look.name()).clicked() {
-                                edits.push(TransitionEdit::Kind(k));
-                            }
-                        }
-                    })
-                    .response
-                    .labelled_by(l.id);
-                ui.end_row();
+                edits.extend(crate::transition_look::rows(ui, &s));
             }
             if s.look != Look::Imported && clip.kind != ClipKind::Title && (audio || self.sounds(&clip)) {
                 let l = ui.label(if audio { "Type" } else { "Its sound" });
@@ -866,8 +876,8 @@ impl SpliceApp {
         } else if s.look != Look::Imported {
             muted(ui, room_text(&p, &clip));
         }
-        if s.look == Look::Wipe {
-            muted(ui, "A hard edge that uncovers the incoming clip from the left; it has no other settings.".into());
+        if let Some(text) = crate::transition_look::explained(&s) {
+            muted(ui, text.into());
         }
         if let Some(note) = &self.joins.note {
             ui.add(egui::Label::new(RichText::new(note).color(theme::WARN)).wrap());
@@ -978,7 +988,7 @@ fn paint(p: &egui::Painter, b: Rect, s: &Shown, selected: bool, hovered: bool) {
         inner.text(
             i.left_top() + vec2(3.0, 0.0),
             egui::Align2::LEFT_TOP,
-            s.look.name(),
+            s.name(),
             FontId::proportional(10.0),
             theme::TEXT,
         );
@@ -988,6 +998,32 @@ fn paint(p: &egui::Painter, b: Rect, s: &Shown, selected: bool, hovered: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The box on the timeline says what the inspector says.
+    #[test]
+    fn a_box_on_the_timeline_says_which_way_it_goes() {
+        let s = Shown {
+            clip: "c".into(),
+            look: Look::Wipe,
+            style: TransitionStyle {
+                motion: Some("push".into()),
+                direction: Some("left".into()),
+                ..Default::default()
+            },
+            before: Time::ZERO,
+            length: Time::from_secs(1),
+            follows: None,
+        };
+        let ctx = egui::Context::default();
+        let b = Rect::from_min_size(pos2(10.0, 10.0), vec2(150.0, 20.0));
+        let mut out = ctx.run_ui(Default::default(), |ui| paint(ui.painter(), b, &s, false, false));
+        out.textures_delta.clear();
+        let texts = out.shapes.iter().filter_map(|s| match &s.shape {
+            Shape::Text(t) => Some(t.galley.text().to_string()),
+            _ => None,
+        });
+        assert_eq!(texts.collect::<Vec<_>>(), ["Push to the left"]);
+    }
 
     fn drag(edge: Option<Edge>, from: (i64, i64), most: (i64, i64), centred: bool) -> TransitionDrag {
         TransitionDrag {

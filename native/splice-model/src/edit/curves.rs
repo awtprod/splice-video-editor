@@ -445,7 +445,19 @@ pub fn window_points(points: &[Point], from: f64, to: f64) -> Vec<Point> {
 
 /// The grade controls, whose keys keep their endpoints when a clip is cut (the monitor blends
 /// graded pictures).
-pub const PRIMARY_COLOR_KEYS: [&str; 6] = ["brightness", "contrast", "saturation", "exposure", "temperature", "tint"];
+pub const PRIMARY_COLOR_KEYS: [&str; 11] = [
+    "brightness",
+    "contrast",
+    "saturation",
+    "exposure",
+    "temperature",
+    "tint",
+    "highlights",
+    "shadows",
+    "whites",
+    "blacks",
+    "vibrance",
+];
 
 /// `clipKeyframeWindow(keys, from, to)`: every property's keys for the window, re-based.
 pub fn clip_keyframe_window(keys: &Keyframes, from: Time, to: Time, rate: FrameRate) -> Keyframes {
@@ -500,7 +512,7 @@ fn segment_integral(kind: Kind, v0: f64, dv: f64, u: f64) -> f64 {
 }
 
 fn offset_at(points: &[Point], local: f64) -> f64 {
-    let first = &points[0];
+    let Some(first) = points.first() else { return 0.0 };
     if local <= first.time {
         return first.value / 100.0 * (local - first.time);
     }

@@ -228,6 +228,8 @@ pub struct AutomationPoint {
     pub value: f64,
     /// Eased (smoothstep) into the next point rather than linear.
     pub ease: Option<bool>,
+    /// Written by ducking, which replaces its own points when it is done again and no others.
+    pub duck: Option<bool>,
     /// Unknown fields.
     #[serde(flatten)]
     pub extra: Extra,
@@ -414,6 +416,16 @@ pub struct ClipColor {
     pub temperature: Option<f64>,
     /// White balance tint, -100 to 100.
     pub tint: Option<f64>,
+    /// The bright part of the picture darker or lighter, -100 to 100 ([`crate::grade`]).
+    pub highlights: Option<f64>,
+    /// The dark part darker or lighter, -100 to 100.
+    pub shadows: Option<f64>,
+    /// The end next to white, -100 to 100.
+    pub whites: Option<f64>,
+    /// The end next to black, -100 to 100.
+    pub blacks: Option<f64>,
+    /// Saturation that goes to weak colours first and spares skin, -100 to 100.
+    pub vibrance: Option<f64>,
     /// The primary grade (wheels, curves, hue vs saturation).
     pub grade: Option<Grade>,
     /// A creative LUT.
@@ -448,6 +460,14 @@ pub struct Grade {
     pub curves: Option<indexmap::IndexMap<String, Vec<[f64; 2]>>>,
     /// Hue vs saturation: up to 16 `[hue 0-1, saturation 0-2]` points.
     pub hue_sat: Option<Vec<[f64; 2]>>,
+    /// Hue vs hue: up to 16 `[hue 0-1, degrees -180 to 180]` points ([`crate::grade::CURVES`]).
+    pub hue_hue: Option<Vec<[f64; 2]>>,
+    /// Hue vs brightness: `[hue 0-1, factor 0-2]`.
+    pub hue_brightness: Option<Vec<[f64; 2]>>,
+    /// Brightness vs saturation: `[brightness 0-1, factor 0-2]`.
+    pub brightness_sat: Option<Vec<[f64; 2]>>,
+    /// Saturation vs saturation: `[saturation 0-1, factor 0-2]`.
+    pub sat_sat: Option<Vec<[f64; 2]>>,
     /// Unknown fields.
     #[serde(flatten)]
     pub extra: Extra,
@@ -700,7 +720,7 @@ pub struct Dynamics {
     /// Switched on.
     pub enabled: Option<bool>,
     /// Settings: compressor `threshold ratio attack release knee makeup`; gate `threshold ratio
-    /// attack release range`; de-noise `amount floor`.
+    /// attack release range`; de-noise `amount floor`; the native stages' are named at [`AudioFx`].
     #[serde(flatten)]
     pub settings: Map<String, Value>,
 }
@@ -720,6 +740,22 @@ pub struct AudioFx {
     pub gate: Option<Dynamics>,
     /// De-noise (not on the master bus).
     pub denoise: Option<Dynamics>,
+    /// Hum removal (native, not on the master bus): `frequency` 50 or 60 Hz, `strength` 0 to 60 dB,
+    /// `harmonics` 1 to 20.
+    pub hum: Option<Dynamics>,
+    /// Pitch (native, not on the master bus): `semitones` -12 to 12, the length kept.
+    pub pitch: Option<Dynamics>,
+    /// De-esser (native, not on the master bus): `frequency` 2000 to 12000 Hz, `threshold` -60 to
+    /// 0 dBFS, `amount` 0 to 24 dB.
+    pub deess: Option<Dynamics>,
+    /// Echo (native, not on the master bus): `time` 20 to 2000 ms, `feedback` 0 to 90 %, `amount`
+    /// 0 to 100 %.
+    pub echo: Option<Dynamics>,
+    /// Reverb (native, not on the master bus): `amount`, `size`, `damping` 0 to 100 %, `predelay`
+    /// 0 to 200 ms.
+    pub reverb: Option<Dynamics>,
+    /// Limiter (native, also on the master bus): `ceiling` -24 to 0 dBTP, `release` 1 to 2000 ms.
+    pub limiter: Option<Dynamics>,
     /// Unknown fields.
     #[serde(flatten)]
     pub extra: Extra,
@@ -769,6 +805,8 @@ pub struct Clip {
     pub transition_before: Option<Time>,
     /// Premiere's transition identifier.
     pub transition_match_name: Option<String>,
+    /// Which way it goes, how soft and in what colour ([`crate::transition`]).
+    pub transition_style: Option<crate::transition::TransitionStyle>,
     /// A retimed transition's clock.
     pub transition_clock: Option<Clock>,
     /// A picture dip's clock.

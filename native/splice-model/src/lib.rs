@@ -22,6 +22,7 @@ pub mod edit;
 pub mod editorial;
 pub mod error;
 pub mod finish;
+pub mod grade;
 pub mod ids;
 pub mod input_color;
 pub mod js;
@@ -33,6 +34,7 @@ pub mod secondary;
 pub mod time;
 pub mod timecode;
 pub mod track;
+pub mod transition;
 pub mod valid;
 pub mod validate;
 

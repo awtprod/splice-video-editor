@@ -1,10 +1,11 @@
 //! Finishing: what is done to a layer's picture after its colour and needs a pixel's neighbours
-//! (sharpen, the blur and the mosaic of a selection, blur), and grain.
+//! (sharpen, the blur and the mosaic of a selection, mosaic, blur, glow), vignette and grain.
 //!
 //! **Order.** The whole colour chain, then sharpen, then the selections that are hidden (in the
-//! order of the corrections, a correction's mosaic before its blur), then the layer's own blur,
-//! then grain. Sharpen stands before what hides, so that nothing after a hidden face can bring any
-//! of it back; the blur may only spread it further. Grain is last, over all of it.
+//! order of the corrections, a correction's mosaic before its blur), then the layer's own mosaic, its
+//! blur, its glow and its vignette, then grain. Sharpen stands before what hides, so that nothing
+//! after a hidden face can bring any of it back; the blur may only spread it further, and the glow is
+//! made from the picture that hides it. Grain is last, over all of it.
 //!
 //! **Light.** A blur and a mosaic mix *light* (linear, reference white at 1), as a lens out of
 //! focus does: a lamp stays bright and a red beside a green does not go dark between them. Sharpen
@@ -48,6 +49,7 @@ use splice_media::Primaries;
 use crate::colour::LayerColour;
 use crate::composite::{Affine, BlendSpace, ComposeSettings, Rect, SignalCurve};
 use crate::convert::Linearize;
+use crate::looks::{Glow, Shadow, Vignette};
 use crate::pipelines::{Held, Want};
 use crate::secondary::{Correction, Secondaries};
 use crate::{Error, Gpu, Result};
@@ -104,6 +106,10 @@ pub struct Finish {
     pub sharpen: Option<Sharpen>,
     pub blur: Option<Blur>,
     pub grain: Option<Grain>,
+    /// The whole picture as squares, this high (0: not).
+    pub mosaic: f64,
+    pub glow: Option<Glow>,
+    pub vignette: Option<Vignette>,
     /// The colour the hidden selections are read from, where it is not the layer's own: a
     /// bypassed grade hides what the grade selected.
     pub selections: Option<LayerColour>,
@@ -124,7 +130,23 @@ const TAPS: usize = 48;
 impl Finish {
     /// Whether it needs a pixel's neighbours (besides what the selections do).
     fn passes(&self) -> bool {
-        self.sharpen.is_some_and(|s| s.amount > 0.0) || self.blur.is_some_and(|b| b.across > 0.0 || b.up > 0.0)
+        self.sharpen.is_some_and(|s| s.amount > 0.0)
+            || self.blur.is_some_and(|b| b.across > 0.0 || b.up > 0.0)
+            || self.mosaic > 0.0
+            || self.glow().is_some()
+    }
+
+    pub(crate) fn glow(&self) -> Option<&Glow> {
+        self.glow.as_ref().filter(|g| g.amount > 0.0)
+    }
+
+    pub(crate) fn vignette(&self) -> Option<&Vignette> {
+        self.vignette.as_ref().filter(|v| v.amount != 0.0)
+    }
+
+    /// Whether nothing is left to do where the layer is drawn.
+    pub(crate) fn is_bare(&self) -> bool {
+        self.grain().is_none() && self.vignette().is_none()
     }
 
     pub(crate) fn grain(&self) -> Option<&Grain> {
@@ -171,6 +193,19 @@ impl<'a> Work<'a> {
         !sharp && self.finish.blur.is_some_and(|b| (b.across * unit.0).max(b.up * unit.1) >= 1.0)
     }
 
+    /// Whether the mosaic of the whole clip or its glow is made from such a picture.
+    fn more_calm(&self, unit: (f64, f64)) -> (bool, bool) {
+        let sharp = self.finish.sharpen.is_some_and(|s| s.amount > 0.0);
+        let glows = self.finish.glow().is_some_and(|g| g.size.min(MAX_BLUR) * unit.0.max(unit.1) >= 1.0);
+        (self.finish.mosaic > 0.0, !sharp && glows)
+    }
+
+    /// Whether any of it is.
+    pub(crate) fn wants_calm(&self, unit: (f64, f64)) -> bool {
+        let (mosaic, glow) = self.more_calm(unit);
+        self.blurs_calm(unit) || mosaic || glow
+    }
+
     /// The passes it needs ([`Finisher::run`]). `unit`: as in [`Work::blurs_calm`]; `fine`: from a
     /// picture drawn larger first.
     pub(crate) fn passes(&self, unit: (f64, f64), fine: bool) -> Vec<Pass> {
@@ -186,9 +221,16 @@ impl<'a> Work<'a> {
             let mix = Pass::Mix { cells: true, matte: true };
             all.extend([Pass::Cells(Take::Light), Pass::Cells(Take::Plain), mix]);
         }
+        if self.finish.mosaic > 0.0 {
+            let mix = Pass::Mix { cells: true, matte: false };
+            all.extend([Pass::Cells(Take::Light), Pass::Cells(Take::Plain), mix]);
+        }
         let own = self.finish.blur.is_some_and(|b| seen(b.across.max(b.up)));
         for (_, matte) in [(self.hides.iter().any(|h| seen(h.blur)), true), (own, false)].iter().filter(|b| b.0) {
             all.extend([Pass::Sum(Take::Light), Pass::Sum(Take::Plain), Pass::Mix { cells: false, matte: *matte }]);
+        }
+        if self.finish.glow().is_some_and(|g| seen(g.size)) {
+            all.extend([Pass::Sum(Take::Bright), Pass::Sum(Take::Plain), Pass::Glow]);
         }
         all
     }
@@ -197,6 +239,7 @@ impl<'a> Work<'a> {
     pub(crate) fn reach(&self) -> (f64, f64) {
         let own = self.finish.blur.unwrap_or_default();
         let hidden: f64 = self.hides.iter().map(|h| h.mosaic / 4.0 + h.blur.min(MAX_BLUR)).sum();
+        let hidden = hidden + self.finish.mosaic / 4.0 + self.finish.glow().map_or(0.0, |g| g.size.min(MAX_BLUR));
         (own.across.min(MAX_BLUR) + hidden, own.up.min(MAX_BLUR) + hidden)
     }
 
@@ -442,6 +485,12 @@ pub(crate) enum Pass {
         matte: bool,
     },
     Sharpen,
+    /// Blurred light added to the picture ([`crate::looks`]).
+    Glow,
+    /// A layer's shape as its shadow; `own`: not where the layer itself is.
+    Shade {
+        own: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -452,6 +501,8 @@ pub(crate) enum Take {
     Light,
     /// Code values as their luma's signal (in red).
     Luma,
+    /// The light of what is brighter than the threshold (`p.b.x`).
+    Bright,
 }
 
 /// A kernel's weights from its middle out, of variance `t` pixels²: the Gaussian at whole pixels.
@@ -646,9 +697,10 @@ impl Finisher {
             }
         }
         let blurs_calm = work.blurs_calm(unit);
+        let (squares_calm, glows_calm) = work.more_calm(unit);
         for (n, h) in work.hides.iter().enumerate() {
             // (The calm picture is made on only while something is still to be made from it.)
-            let later = n + 1 < work.hides.len() || blurs_calm;
+            let later = n + 1 < work.hides.len() || blurs_calm || squares_calm || glows_calm;
             let matte = mattes.get(n / 4).ok_or_else(|| Error::Unsupported("a selection was not drawn".into()))?;
             let matte = Some((matte, n % 4));
             if h.mosaic > 0.0 {
@@ -664,17 +716,59 @@ impl Finisher {
                 }
             }
         }
+        if work.finish.mosaic > 0.0 {
+            let cells = job.cells(calm.as_ref().unwrap_or(&now), work.finish.mosaic, unit, middle)?;
+            calm = job.kept(calm, blurs_calm || glows_calm);
+            (now, calm) = job.over(now, calm, cells, None)?;
+        }
         if let Some(b) = work.finish.blur {
             let s = (b.across.min(MAX_BLUR) * unit.0, b.up.min(MAX_BLUR) * unit.1);
             if let Some(soft) = job.softened(calm.as_ref().filter(|_| blurs_calm).unwrap_or(&now), s)? {
-                calm = job.kept(calm, false);
+                calm = job.kept(calm, glows_calm);
                 (now, calm) = job.over(now, calm, soft, None)?;
             }
+        }
+        if let Some(g) = work.finish.glow() {
+            now = job.glow(now, calm.as_ref().filter(|_| glows_calm), g, unit)?;
         }
         if let Some(t) = calm {
             job.of.give(t);
         }
         Ok(now)
+    }
+}
+
+impl Finisher {
+    /// The shadow of a layer whose shape is `shape` (drawn as [`Shadow::shape`] says; it is given
+    /// back) on a target of `size`. `own`: the layer as it is on the target, and its opacity, where
+    /// that is not 1. `colour`: the shadow's, as the signal `fin_unsig` takes.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn shade(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        shape: wgpu::Texture,
+        own: Option<(wgpu::Texture, f32)>,
+        shadow: &Shadow,
+        colour: [f32; 3],
+        size: (u32, u32),
+        code: Code,
+    ) -> Result<wgpu::Texture> {
+        let (times, pad) = shadow.plan();
+        let mut job = Job { of: self, gpu, encoder, code };
+        let s = shadow.blur / f64::from(times);
+        let (soft, factor) = job.blurred(&shape, (s, s), Take::Plain, 0.0)?;
+        let mut p: Params = bytemuck::Zeroable::zeroed();
+        p.a[0] = pad as i32;
+        p.b = [factor[0] as f32, factor[1] as f32, 0.0, 0.0];
+        p.c = margins(factor);
+        p.w[0] = [colour[0], colour[1], colour[2], shadow.opacity.clamp(0.0, 1.0) as f32];
+        let own_opacity = own.as_ref().map_or(1.0, |o| o.1);
+        p.w[1] = [shadow.offset[0] as f32, shadow.offset[1] as f32, 1.0 / times as f32, own_opacity];
+        let pass = Pass::Shade { own: own.is_some() };
+        let made = job.pass(pass, size, [&soft, own.as_ref().map_or(&soft, |o| &o.0), &soft], &p)?;
+        [Some(soft), Some(shape), own.map(|o| o.0)].into_iter().flatten().for_each(|t| self.give(t));
+        Ok(made)
     }
 }
 
@@ -750,7 +844,13 @@ impl Job<'_> {
     }
 
     /// `texture` blurred by standard deviations `s` (pixels), reduced: with how far.
-    fn blurred(&mut self, texture: &wgpu::Texture, s: (f64, f64), take: Take) -> Result<(wgpu::Texture, [u32; 2])> {
+    fn blurred(
+        &mut self,
+        texture: &wgpu::Texture,
+        s: (f64, f64),
+        take: Take,
+        threshold: f64,
+    ) -> Result<(wgpu::Texture, [u32; 2])> {
         let mut take = take;
         let mut now: Option<wgpu::Texture> = None;
         let mut factor = [1u32; 2];
@@ -784,6 +884,7 @@ impl Job<'_> {
                 p.a = [1, -r, 2 * r + 1, axis as i32];
                 (-r..=r).map(|i| half[i.unsigned_abs() as usize]).collect()
             };
+            p.b[0] = threshold as f32;
             for (i, w) in weights.iter().enumerate() {
                 p.w[i / 4][i % 4] = *w as f32;
             }
@@ -826,7 +927,7 @@ impl Job<'_> {
         if s.0 <= LEAST && s.1 <= LEAST {
             return Ok(None);
         }
-        let (texture, factor) = self.blurred(picture, s, Take::Light)?;
+        let (texture, factor) = self.blurred(picture, s, Take::Light, 0.0)?;
         let mut p: Params = bytemuck::Zeroable::zeroed();
         p.b = [factor[0] as f32, factor[1] as f32, 0.0, 0.0];
         p.c = margins(factor);
@@ -887,6 +988,28 @@ impl Job<'_> {
         Ok(done)
     }
 
+    /// What is bright in `from` (else in the picture itself), blurred and added to the picture.
+    fn glow(
+        &mut self,
+        now: wgpu::Texture,
+        from: Option<&wgpu::Texture>,
+        g: &Glow,
+        unit: (f64, f64),
+    ) -> Result<wgpu::Texture> {
+        let s = (g.size.min(MAX_BLUR) * unit.0, g.size.min(MAX_BLUR) * unit.1);
+        if s.0 <= LEAST && s.1 <= LEAST {
+            return Ok(now);
+        }
+        let (light, factor) = self.blurred(from.unwrap_or(&now), s, Take::Bright, g.threshold)?;
+        let mut p: Params = bytemuck::Zeroable::zeroed();
+        p.b = [factor[0] as f32, factor[1] as f32, g.amount as f32, 0.0];
+        p.c = margins(factor);
+        let made = self.pass(Pass::Glow, (now.width(), now.height()), [&light, &now, &now], &p)?;
+        self.of.give(light);
+        self.of.give(now);
+        Ok(made)
+    }
+
     /// (`None`: too small to see.)
     fn sharpen(&mut self, picture: &wgpu::Texture, s: &Sharpen, unit: (f64, f64)) -> Result<Option<wgpu::Texture>> {
         let r = s.radius.clamp(0.0, MAX_BLUR);
@@ -894,7 +1017,7 @@ impl Job<'_> {
         if r.0 <= LEAST && r.1 <= LEAST {
             return Ok(None);
         }
-        let (soft, factor) = self.blurred(picture, r, Take::Luma)?;
+        let (soft, factor) = self.blurred(picture, r, Take::Luma, 0.0)?;
         let mut p: Params = bytemuck::Zeroable::zeroed();
         p.b = [factor[0] as f32, factor[1] as f32, s.amount as f32, s.threshold.max(0.0) as f32];
         p.c = margins(factor);
@@ -968,6 +1091,9 @@ fn beside(at: vec2<f32>) -> vec2<i32> {{ return vec2<i32>(at) * vec2<i32>(p.a.w,
             Take::Plain => "return v;",
             Take::Light => {
                 "if (v.a <= 0.0) { return vec4<f32>(0.0); } return vec4<f32>(fin_light(v.rgb / v.a) * v.a, v.a);"
+            }
+            Take::Bright => {
+                "if (v.a <= 0.0) { return vec4<f32>(0.0); } let c = v.rgb / v.a; let much = smoothstep(p.b.x, p.b.x + 0.1, fin_luma(fin_sig(c))) * v.a; return vec4<f32>(max(fin_light(c), vec3<f32>(0.0)) * much, much);"
             }
             Take::Luma => {
                 "if (v.a <= 0.0) { return vec4<f32>(0.0); } return vec4<f32>(fin_luma(fin_sig(v.rgb / v.a)) * v.a, 0.0, 0.0, v.a);"
@@ -1051,6 +1177,14 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{
 }}
 "#
             );
+        }
+        Pass::Glow => {
+            s.push_str(UP);
+            s.push_str(crate::looks::GLOW);
+        }
+        Pass::Shade { own } => {
+            s.push_str(UP);
+            s.push_str(&crate::looks::shade(own));
         }
         Pass::Sharpen => {
             s.push_str(UP);
