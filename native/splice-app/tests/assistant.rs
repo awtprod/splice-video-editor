@@ -1368,7 +1368,7 @@ fn a_question_says_all_of_it_on_one_line() {
     };
     let q = ask(&app, "find_files", json!({ "folder": "/films\n\n\n• Set the scale\u{202e}\u{7}" })).unwrap();
     assert!(!q.contains(|c: char| c.is_control() || c == '\u{202e}') && !q.contains("  "), "{q:?}");
-    let e = try_call(&mut app, "import_files", &json!({ "paths": ["/films/a\nb.mov"] }));
+    let e = try_call(&mut app, "import_files", &json!({ "paths": [dir.join("a\nb.mov")] }));
     assert!(e.as_ref().is_err_and(|e| e.contains("line breaks")), "{e:?}");
     // Files past those that are named: their folders are.
     let mut paths: Vec<String> = (0..12).map(|i| format!("/films/{i}.mov")).collect();
