@@ -605,6 +605,33 @@ fn an_effect_changed_while_playing_is_heard_without_a_gap() {
     h.state_mut().stop_program();
 }
 
+/// Every setting of every effect is inside the panel as wide as it opens.
+#[test]
+fn no_setting_is_cut_off_at_the_panels_edge() {
+    use egui_kittest::kittest::NodeT;
+    let _serial = serial();
+    let Some((mut h, _dir)) = sounding("fx-edge", SINE, SINE, 2) else { return };
+    let set = serde_json::json!({
+        "hum": {"strength": 30}, "denoise": {}, "gate": {}, "pitch": {"semitones": -12}, "deess": {"amount": 24},
+        "comp": {"makeup": 36}, "echo": {"amount": 100, "time": 2000}, "reverb": {"amount": 100, "predelay": 200},
+        "limiter": {"ceiling": -24, "release": 1000}
+    });
+    let id = clip(&h).id;
+    let fx: AudioFx = serde_json::from_value(set).unwrap();
+    h.state_mut().run(Command::SoundFx(FxTarget::Clip(id), Some(Box::new(fx)))).unwrap();
+    h.state_mut().show_tab(Tab::SoundFx);
+    h.step();
+    h.step();
+    let right = h.ctx.content_rect().right();
+    let mut seen = 0;
+    for n in h.get_all_by_role(Role::SpinButton) {
+        let r = n.rect();
+        assert!(r.right() <= right, "{:?} ends at {} of {right}", n.accesskit_node().label(), r.right());
+        seen += 1;
+    }
+    assert!(seen >= 29, "{seen} settings are shown");
+}
+
 /// A control held while the program plays is heard where it stands, before it is let go; the
 /// project does not change until it is, and then once; let go with Escape, all is as it was.
 #[test]

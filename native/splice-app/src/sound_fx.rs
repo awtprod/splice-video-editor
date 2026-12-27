@@ -158,13 +158,17 @@ fn stage_ui(ui: &mut Ui, title: &str, stage: &fx::Stage, slot: &mut Option<Dynam
             return;
         }
         let Some(d) = slot.as_mut() else { return };
-        egui::Grid::new(("stage", title)).num_columns(4).spacing([8.0, 4.0]).show(ui, |ui| {
+        // Two settings to a row; where one is a choice between two buttons there is no room for that
+        // in a panel as narrow as it opens.
+        let choice = |p: &fx::Param| p.key == "frequency" && p.max == 60.0;
+        let pairs = if stage.params.iter().any(choice) { 1 } else { 2 };
+        egui::Grid::new(("stage", title)).num_columns(2 * pairs).spacing([8.0, 4.0]).show(ui, |ui| {
             for (i, p) in stage.params.iter().enumerate() {
                 let mut name = p.name.to_string();
                 name[..1].make_ascii_uppercase();
                 let l = ui.label(name);
                 let now = value(d, p);
-                if p.key == "frequency" && p.max == 60.0 {
+                if choice(p) {
                     // Mains: one or the other.
                     ui.horizontal(|ui| {
                         for hz in [50.0, 60.0] {
@@ -174,6 +178,7 @@ fn stage_ui(ui: &mut Ui, title: &str, stage: &fx::Stage, slot: &mut Option<Dynam
                             }
                         }
                     });
+                    ui.end_row();
                     continue;
                 }
                 let f = field(ui, ui.scope_id().with(("setting", title, p.key)), now, |v| {
@@ -194,7 +199,7 @@ fn stage_ui(ui: &mut Ui, title: &str, stage: &fx::Stage, slot: &mut Option<Dynam
                     d.settings.insert(p.key.into(), serde_json::json!(v));
                 }
                 store |= f.set.is_some();
-                if i % 2 == 1 {
+                if (i + 1) % pairs == 0 {
                     ui.end_row();
                 }
             }
