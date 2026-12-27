@@ -663,6 +663,8 @@ fn what_it_brings_in_and_places_is_one_step() {
                 vec![("import_files", json!({ "paths": paths })), ("add_title", json!({ "text": "Hi", "at": 0 }))],
             ),
             Says::Answer("In.", vec![]),
+            Says::Answer("", vec![("import_files", json!({ "paths": paths }))]),
+            Says::Answer("They are.", vec![]),
         ],
     );
     let mut app = common::app(&dir);
@@ -678,6 +680,28 @@ fn what_it_brings_in_and_places_is_one_step() {
     assert_eq!((app.doc.project().media.len(), clips(&app, "V4").len()), (2, 1), "{:?}", app.agent.log());
     assert!(s.answers()[0].to_string().contains("1920x1080"), "{}", s.answers()[0]);
     assert_eq!(app.doc.editor.undo_depth(), 1);
+    undo(&mut app);
+    assert!(ValidProject::ptr_eq(app.doc.project(), &before));
+
+    // Stopped while they come in, they come all the same, as one step of that request.
+    app.tell_assistant("Again.", false).expect("sent");
+    app.wait_assistant(SOON);
+    app.answer_assistant(true, false);
+    app.take_assistant(None, false);
+    app.stop_assistant();
+    let until = Instant::now() + SOON;
+    while app.prober.pending() > 0 && Instant::now() < until {
+        app.take_probes(None);
+        app.take_assistant(None, false);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    app.take_assistant(None, false);
+    assert_eq!((app.doc.project().media.len(), app.doc.editor.undo_depth()), (2, 1));
+    assert!(app.assistant_undoes() && app.agent.log().last() == Some(&Entry::Changed), "{:?}", app.agent.log());
+    app.tell_assistant("Are they in?", false).expect("sent");
+    app.wait_assistant(SOON);
+    let told = json!(s.answers()).to_string();
+    assert!(told.contains("still come in"), "{told}");
     undo(&mut app);
     assert!(ValidProject::ptr_eq(app.doc.project(), &before));
     let _ = std::fs::remove_dir_all(&dir);
@@ -846,7 +870,10 @@ fn every_editing_tool_does_its_work() {
     let locked = try_call(&mut app, "set_enabled", &json!({ "clips": [v[2]], "on": false }));
     assert!(locked.is_err(), "a locked track is left alone: {locked:?}");
     go(&mut app, "set_track", json!({ "track": "V2", "hidden": false, "locked": false }));
-    go(&mut app, "set_track_count", json!({ "kind": "audio", "count": 4 }));
+    // (A whole number as some models write it.)
+    go(&mut app, "set_track_count", json!({ "kind": "audio", "count": 4.0 }));
+    let rows = call(&mut app, "get_project", json!({}))["tracks"].to_string();
+    assert!(rows.contains("\"A4\"") && !rows.contains("\"A5\""), "{rows}");
 
     let title =
         go(&mut app, "add_title", json!({ "text": "Hello", "at": 1.0, "length": 2.0, "style": { "fontSize": 90 } }));

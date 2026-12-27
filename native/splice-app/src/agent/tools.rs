@@ -80,7 +80,7 @@ pub fn told() -> Vec<Offered> {
 /// The arguments as they are to be used, or what is wrong with them.
 pub fn checked(tool: &Tool, args: &Value) -> Result<Value, String> {
     let mut args = args.clone();
-    schema::without_blanks(&tool.schema, &mut args);
+    schema::tidy(&tool.schema, &mut args);
     schema::check(&tool.schema, &args)?;
     Ok(args)
 }

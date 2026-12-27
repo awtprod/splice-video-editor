@@ -132,9 +132,14 @@ fn check_at(schema: &Value, v: &Value, at: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Leaves out what a model wrote as `null` for "nothing to say" where the schema has no `null`:
-/// some services make every field be there.
-pub fn without_blanks(schema: &Value, v: &mut Value) {
+/// Puts arguments into the form the tools read. Out goes what a model wrote as `null` for "nothing
+/// to say" where the schema has no `null` (some services make every field be there), and a whole
+/// number written `3.0` becomes `3`.
+pub fn tidy(schema: &Value, v: &mut Value) {
+    let whole = |k: &Value| k == "integer" || k.as_array().is_some_and(|ks| ks.iter().any(|k| k == "integer"));
+    if let Some(n) = v.as_f64().filter(|n| v.is_f64() && whole(&schema["type"]) && n.fract() == 0.0 && n.abs() < 1e15) {
+        *v = json!(n as i64);
+    }
     if let (Some(o), Some(fields)) = (v.as_object_mut(), schema["properties"].as_object()) {
         o.retain(|k, v| {
             let takes_null = fields.get(k).is_none_or(|s| match &s["type"] {
@@ -145,12 +150,12 @@ pub fn without_blanks(schema: &Value, v: &mut Value) {
         });
         for (k, v) in o.iter_mut() {
             if let Some(s) = fields.get(k) {
-                without_blanks(s, v);
+                tidy(s, v);
             }
         }
     }
     if let Some(list) = v.as_array_mut() {
-        list.iter_mut().for_each(|v| without_blanks(&schema["items"], v));
+        list.iter_mut().for_each(|v| tidy(&schema["items"], v));
     }
 }
 
@@ -211,7 +216,7 @@ mod tests {
     #[test]
     fn a_blank_is_nothing_said_unless_it_clears() {
         let mut v = json!({"clip": "c", "gain": null, "crop": null, "keys": [{"t": 1}]});
-        without_blanks(&schema(), &mut v);
+        tidy(&schema(), &mut v);
         assert_eq!(v, json!({"clip": "c", "crop": null, "keys": [{"t": 1}]}));
     }
 

@@ -4,7 +4,7 @@
 //! A keychain may ask the user something, or not answer: it is spoken to on threads of its own.
 
 use std::collections::HashMap;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
 use super::http::Wake;
@@ -128,6 +128,9 @@ enum Done {
 pub struct Keys {
     pub store: Store,
     known: HashMap<String, Known>,
+    /// The thread that asks the keychain, one thing after the other: a key that is kept and then
+    /// forgotten must not end up kept.
+    worker: Option<Sender<Box<dyn FnOnce() + Send>>>,
     waiting: Vec<Receiver<Done>>,
     /// What the keychain said last, when it refused.
     pub trouble: Option<String>,
@@ -167,10 +170,22 @@ impl Keys {
 
     fn run(&mut self, wake: &Wake, job: impl FnOnce() -> Done + Send + 'static) {
         let ((tx, rx), wake) = (channel(), wake.clone());
-        let _ = std::thread::Builder::new().name("splice-keychain".into()).spawn(move || {
+        let mut job: Box<dyn FnOnce() + Send> = Box::new(move || {
             let _ = tx.send(job());
             wake();
         });
+        if let Some(w) = &self.worker {
+            match w.send(job) {
+                Ok(()) => return self.waiting.push(rx),
+                Err(back) => job = back.0,
+            }
+        }
+        let (worker, jobs) = channel::<Box<dyn FnOnce() + Send>>();
+        let _ = worker.send(job);
+        let _ = std::thread::Builder::new().name("splice-keychain".into()).spawn(move || {
+            jobs.into_iter().for_each(|job| job());
+        });
+        self.worker = Some(worker);
         self.waiting.push(rx);
     }
 
@@ -249,7 +264,16 @@ mod tests {
             settle(&mut k);
             assert_eq!(k.of(origin, &wake).key().map(Key::text), want);
         }
-        k.set("https://a:443", None, &wake);
+        // Kept and at once forgotten, it is forgotten there too.
+        for _ in 0..200 {
+            k.set("https://a:443", Key::new("sk-2"), &wake);
+            k.set("https://a:443", None, &wake);
+        }
+        assert_eq!(k.of("https://a:443", &wake), Known::None);
+        settle(&mut k);
+        let mut k = Keys::with(k.store.clone());
+        k.of("https://a:443", &wake);
+        settle(&mut k);
         assert_eq!(k.of("https://a:443", &wake), Known::None);
     }
 

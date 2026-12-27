@@ -87,7 +87,7 @@ pub struct Failure {
 }
 
 impl Failure {
-    fn new(text: impl Into<String>) -> Failure {
+    pub(super) fn new(text: impl Into<String>) -> Failure {
         Failure { text: text.into(), key: false }
     }
 }
@@ -217,6 +217,11 @@ fn once(ask: &Ask, tx: &Sender<Event>, wake: &Wake, stop: &AtomicBool) -> Result
         }
         wake();
     }
+    // (A last event without the empty line that ends it; half of one is no answer.)
+    let _ = reader.take(b"\n\n", &mut |t| {
+        said = true;
+        let _ = tx.send(Event::Text(t.into()));
+    });
     reader.finish().ok_or_else(|| (Failure::new("The answer broke off before its end."), (!said).then_some(None)))
 }
 

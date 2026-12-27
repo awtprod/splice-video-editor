@@ -81,4 +81,13 @@ fn half_a_change_is_taken_back_without_a_trace() {
     assert_eq!((markers(&e), e.undo_depth()), (2, 1));
     e.undo();
     assert!(ValidProject::ptr_eq(e.project(), &start));
+    // What could be redone still can.
+    assert_eq!(e.redo_depth(), 1);
+    e.end_joined();
+    mark(&mut e, 6);
+    mark(&mut e, 7);
+    e.take_back(&start);
+    assert_eq!((e.undo_depth(), e.redo_depth()), (0, 1));
+    assert!(e.redo());
+    assert_eq!(markers(&e), 2);
 }

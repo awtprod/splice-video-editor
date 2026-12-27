@@ -183,6 +183,8 @@ pub struct Agent {
     left: Option<ValidProject>,
     /// The request has changed something, or tried to: its undo step is begun.
     stepped: bool,
+    /// Files of a request that was stopped are still coming in.
+    arriving: bool,
     generation: u64,
 }
 
@@ -211,7 +213,7 @@ impl Agent {
 
     /// Whether files are on their way in for it: their items join the request's undo step.
     pub(crate) fn importing(&self) -> bool {
-        matches!(&self.phase, Phase::Round(Round { later: Some(Later::Importing(_)), .. }))
+        self.arriving || matches!(&self.phase, Phase::Round(Round { later: Some(Later::Importing(_)), .. }))
     }
 
     /// Whether a clip's colour is measured for it: what is found is its to put in.
@@ -261,6 +263,7 @@ impl Agent {
         self.speaking = false;
         self.again = None;
         self.left = None;
+        self.arriving = false;
     }
 
     fn note(&mut self, text: impl Into<String>, error: bool) {
@@ -418,7 +421,17 @@ impl SpliceApp {
             Phase::Idle => return,
             Phase::Attaching(..) | Phase::Asking(_) => {}
             // Every call has an answer, or the conversation could not go on.
-            Phase::Round(r) => self.close_round(r, "The user stopped the request before this ran.", Step::Skipped),
+            Phase::Round(mut r) => {
+                if let Some(Later::Importing(_)) = &r.later {
+                    // (They come all the same, into this request's step.)
+                    self.agent.arriving = true;
+                    self.agent.step(r.calls[r.answers.len()].entry, Step::Done);
+                    let id = r.calls[r.answers.len()].id.clone();
+                    let text = "The user stopped the request here. The files still come in: see list_media.".into();
+                    r.answers.push(Answer { id, text, failed: false, picture: None });
+                }
+                self.close_round(r, "The user stopped the request before this ran.", Step::Skipped);
+            }
         }
         self.agent.note("Stopped.", false);
         self.end_request(None);
@@ -473,6 +486,12 @@ impl SpliceApp {
                 self.agent.note("Another project is open: this is a new chat.", false);
             }
         }
+        if self.agent.arriving && self.prober.pending() == 0 {
+            self.agent.arriving = false;
+            if !self.agent.busy() && self.doc.editor.at_joined() && self.agent.log.last() != Some(&Entry::Changed) {
+                self.agent.log.push(Entry::Changed);
+            }
+        }
         match &mut self.agent.phase {
             Phase::Idle => {}
             Phase::Attaching(rx, words) => match rx.try_recv() {
@@ -490,7 +509,19 @@ impl SpliceApp {
             },
             Phase::Asking(asking) => {
                 // (Taken all at once: a burst of words is one repaint.)
-                let events: Vec<Event> = asking.events.try_iter().collect();
+                let (mut events, mut ended) = (Vec::new(), false);
+                let gone = loop {
+                    match asking.events.try_recv() {
+                        Ok(e) => {
+                            ended |= matches!(e, Event::Done(_));
+                            events.push(e);
+                        }
+                        Err(e) => break e == TryRecvError::Disconnected,
+                    }
+                };
+                if gone && !ended {
+                    events.push(Event::Done(Err(Failure::new("The answer could not be read (see the log)."))));
+                }
                 for e in events {
                     self.heard(e);
                 }
