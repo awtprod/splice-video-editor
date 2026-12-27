@@ -1174,3 +1174,67 @@ fn a_clip_given_other_media_is_written_with_that_media() {
         .collect();
     assert!(paths.iter().flatten().any(|p| p.ends_with("other.wav")), "{paths:?} {report}");
 }
+
+/// Two different local sounds with one name, mapped to one folder of Resolve, are two takes in one
+/// place: refused with both named, before anything is written.
+#[test]
+fn two_files_that_map_to_one_name_are_refused() {
+    let Some(fx) = fixture("same-name", false) else { return };
+    let mut project = fx.project();
+    let fps = project["fps"].as_f64().unwrap();
+    let (one, two) = (fx.dir.join("roll1"), fx.dir.join("roll2"));
+    std::fs::create_dir_all(&one).unwrap();
+    std::fs::create_dir_all(&two).unwrap();
+    std::fs::copy(&fx.snd, one.join("same.wav")).unwrap();
+    let mut other = std::fs::read(&fx.snd).unwrap();
+    *other.last_mut().unwrap() ^= 0x55;
+    std::fs::write(two.join("same.wav"), other).unwrap();
+    for (n, dir) in [&one, &two].into_iter().enumerate() {
+        project["media"].as_array_mut().unwrap().push(json!({"id": format!("take{n}"), "name": "same.wav",
+            "src": format!("file:{}", dir.join("same.wav").display()), "type": "audio"}));
+        project["clips"].as_array_mut().unwrap().push(json!({"id": format!("n{n}"), "type": "audio", "track": -2,
+            "start": n as f64, "duration": 15.0 / fps, "in": 0, "mediaId": format!("take{n}"), "speed": 1}));
+    }
+    let payload = |second: &str| {
+        let mut p = fx.payload(&project, "Takes", true);
+        p["allow"] = json!({"unverifiedMedia": true});
+        p["pathMap"] = json!([
+            {"from": one.to_string_lossy(), "to": "E:\\Sound"},
+            {"from": two.to_string_lossy(), "to": second},
+        ]);
+        p
+    };
+    let before = fx.tree();
+    let e = fx.save(&payload("E:\\SOUND\\"), Hooks::default()).unwrap_err();
+    assert!(
+        e.message.contains("Two different files") && e.message.contains("roll1") && e.message.contains("roll2"),
+        "{e:?}"
+    );
+    assert_eq!(fx.tree(), before);
+    // The control: another folder in Resolve is another place.
+    assert_eq!(fx.save(&payload("E:\\Sound2"), Hooks::default()).unwrap()["written"], json!(true));
+}
+
+/// A new file that would be saved at the path of a file the project already holds is refused too.
+#[test]
+fn a_new_file_that_maps_to_a_pool_path_is_refused() {
+    let Some(fx) = fixture("pool-path", false) else { return };
+    let mut project = fx.project();
+    let fps = project["fps"].as_f64().unwrap();
+    let other = fx.dir.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let mut bytes = std::fs::read(&fx.snd).unwrap();
+    *bytes.last_mut().unwrap() ^= 0x55;
+    std::fs::write(other.join("snd.wav"), bytes).unwrap();
+    project["media"].as_array_mut().unwrap().push(json!({"id": "take", "name": "snd.wav",
+        "src": format!("file:{}", other.join("snd.wav").display()), "type": "audio"}));
+    project["clips"].as_array_mut().unwrap().push(json!({"id": "n", "type": "audio", "track": -2, "start": 0.0,
+        "duration": 15.0 / fps, "in": 0, "mediaId": "take", "speed": 1}));
+    let mut payload = fx.payload(&project, "Pool path", true);
+    payload["allow"] = json!({"unverifiedMedia": true});
+    payload["pathMap"] = json!([{"from": other.to_string_lossy(), "to": "E:\\Show"}]);
+    let before = fx.tree();
+    let e = fx.save(&payload, Hooks::default()).unwrap_err();
+    assert!(e.message.contains("the path of the media"), "{e:?}");
+    assert_eq!(fx.tree(), before);
+}

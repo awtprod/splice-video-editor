@@ -986,6 +986,8 @@ pub struct Writer<'w, 's> {
     width: i64,
     kept_decorated: HashSet<String>,
     seed_stills: Option<Vec<(ClipRows, Option<Facts>)>>,
+    /// The local file each new media path was first made for (by name key).
+    authored_from: HashMap<String, String>,
 }
 
 impl<'w, 's> Writer<'w, 's> {
@@ -1044,6 +1046,7 @@ impl<'w, 's> Writer<'w, 's> {
             width: 1920,
             kept_decorated: HashSet::new(),
             seed_stills: None,
+            authored_from: HashMap::new(),
         })
     }
 
@@ -1102,7 +1105,35 @@ impl<'w, 's> Writer<'w, 's> {
             return Ok(None);
         };
         let key = facts.path.clone();
-        if let Some((_, existing)) = self.authored.iter().find(|(k, _)| *k == key) {
+        // One destination path is one file: two different local files that land on the same name
+        // (as the system that owns the path compares names), or on a pool item's path, would be one
+        // take in Resolve.
+        let windows = facts.style == "windows";
+        let name_key = path_key(&key, windows);
+        match self.authored_from.get(&name_key) {
+            Some(first) if !same_file(first, &local) => {
+                return Err(SaveError::write(format!(
+                    "Two different files would both be saved as {key} in Resolve: {first} and {local}. Give one of \
+                     them another name, or map their folders to different places. Nothing was written."
+                )));
+            }
+            Some(_) => {}
+            None => {
+                let removed: HashSet<String> = self.removed_media.iter().map(ClipRows::media_id).collect();
+                if let Some(other) = self.model.media.iter().find(|m| {
+                    !removed.contains(&m.id) && m.path.as_deref().is_some_and(|p| path_key(p, windows) == name_key)
+                }) {
+                    return Err(SaveError::write(format!(
+                        "The file {local} would be saved as {key} in Resolve, the path of the media {} that the \
+                         project already holds. Give it another name, or map its folder to another place. Nothing was \
+                         written.",
+                        other.name.as_deref().unwrap_or("of the pool")
+                    )));
+                }
+                self.authored_from.insert(name_key.clone(), local.clone());
+            }
+        }
+        if let Some((_, existing)) = self.authored.iter().find(|(k, _)| path_key(k, windows) == name_key) {
             let existing = existing.clone();
             if existing.is_none() {
                 let r = self.refusals[&key].clone();
@@ -3424,6 +3455,24 @@ fn components(placed: &[Placed]) -> HashMap<String, BTreeSet<String>> {
         out.insert((*i).clone(), groups[&r].clone());
     }
     out
+}
+
+/// A path as the system that owns it compares names: Windows ignores case and takes `/` for `\`,
+/// and does not keep dots or spaces at the end of a name.
+fn path_key(path: &str, windows: bool) -> String {
+    if !windows {
+        return path.to_string();
+    }
+    path.replace('/', "\\")
+        .split('\\')
+        .map(|part| part.trim_end_matches(['.', ' ']).to_lowercase())
+        .collect::<Vec<_>>()
+        .join("\\")
+}
+
+/// Whether two local paths are the one file.
+fn same_file(a: &str, b: &str) -> bool {
+    a == b || std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(b).ok()).is_some_and(|(x, y)| x == y)
 }
 
 /// Whether a clip's retime map really retimes it: the importer's own decoder tells (a map of any
