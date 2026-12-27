@@ -843,6 +843,7 @@ fn a_drp_whose_members_together_hold_too_much_xml_is_refused() {
 }
 
 /// Each bin's media list as written: `(bin, [(index, clip)])` in index order.
+#[cfg(unix)]
 fn media_lists(db: &Path) -> BTreeMap<String, Vec<(i64, String)>> {
     let conn = Connection::open(db).unwrap();
     let mut st = conn
