@@ -283,5 +283,14 @@ fn save_project(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     } else {
         return Err("The project has no file yet: ask the user where to save it.".into());
     }
+    if app.agent.outside.alone.is_some() {
+        // (No window shows how it went, or waits for it.)
+        app.wait_background(std::time::Duration::from_secs(60));
+        if app.doc.dirty() {
+            let why = app.status.as_ref().map_or_else(String::new, |s| s.text.clone());
+            return Err(format!("The project was not saved. {why}"));
+        }
+        return Ok(Did::Said("Saved.".into()));
+    }
     Ok(Did::Said("Saving it.".into()))
 }

@@ -377,6 +377,8 @@ impl SpliceApp {
     // The settings.
 
     fn assistant_settings(&mut self, ui: &mut Ui, missing: Option<&str>) {
+        // (Clear of the bar that comes up at the side.)
+        ui.set_max_width(ui.available_width() - 8.0);
         let before = self.prefs.assistant.clone();
         ui.add(egui::Label::new(muted("Chat with a model of your choice, and it does the editing you ask for. You bring the key, or run a model on this computer.")).wrap());
         if let Some(m) = missing {
@@ -416,6 +418,8 @@ impl SpliceApp {
         ui.separator();
         let host = self.assistant_host();
         ui.add(egui::Label::new(muted(&format!("What you write goes to {host}, with what the assistant looks up in your project: names, times, settings, captions. Pictures only when you attach a frame or allow it. Sound never."))).wrap());
+        ui.add_space(8.0);
+        self.outside_settings(ui);
         ui.add_space(8.0);
         if self.prefs.assistant != before {
             let a = &self.prefs.assistant;

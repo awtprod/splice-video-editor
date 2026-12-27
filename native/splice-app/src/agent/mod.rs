@@ -42,7 +42,7 @@ use wire::{Answer, Call, Message, Reply, Stop, Usage};
 /// The most rounds of tools for one request.
 const ROUNDS: usize = 40;
 /// How long tools run in one frame of the interface.
-const A_WHILE: std::time::Duration = std::time::Duration::from_millis(8);
+pub(crate) const A_WHILE: std::time::Duration = std::time::Duration::from_millis(8);
 
 /// Said to the model before everything else, the same in every chat.
 const INSTRUCTIONS: &str = "\
@@ -130,7 +130,8 @@ struct Planned {
     allowed: bool,
 }
 
-enum Later {
+/// What a call waits for.
+pub(crate) enum Later {
     Seen(Receiver<Result<Seen, String>>),
     /// Files coming in; the project had these items.
     Importing(Vec<MediaId>),
@@ -186,6 +187,8 @@ pub struct Agent {
     /// Files of a request that was stopped are still coming in.
     arriving: bool,
     generation: u64,
+    /// Other programs that use the same tools.
+    pub outside: crate::mcp::Outside,
 }
 
 impl Agent {
@@ -213,11 +216,17 @@ impl Agent {
 
     /// Whether files are on their way in for it: their items join the request's undo step.
     pub(crate) fn importing(&self) -> bool {
-        self.arriving || matches!(&self.phase, Phase::Round(Round { later: Some(Later::Importing(_)), .. }))
+        self.arriving
+            || self.outside.importing()
+            || matches!(&self.phase, Phase::Round(Round { later: Some(Later::Importing(_)), .. }))
     }
 
     /// Whether a clip's colour is measured for it: what is found is its to put in.
     pub(crate) fn balancing(&self) -> bool {
+        self.outside.balancing() || self.chat_balances()
+    }
+
+    fn chat_balances(&self) -> bool {
         matches!(&self.phase, Phase::Round(Round { later: Some(Later::Balancing(_)), .. }))
     }
 
@@ -414,7 +423,7 @@ impl SpliceApp {
 
     /// Stops the request; what was done stays, as one undo step.
     pub fn stop_assistant(&mut self) {
-        if self.agent.balancing() {
+        if self.agent.chat_balances() {
             self.colour.balance.stop();
         }
         match std::mem::take(&mut self.agent.phase) {
@@ -526,7 +535,8 @@ impl SpliceApp {
                     self.heard(e);
                 }
             }
-            Phase::Round(_) if hands_off => {}
+            // (One at a time: another program's call may be half done.)
+            Phase::Round(_) if hands_off || self.agent.outside.busy() => {}
             Phase::Round(_) => self.go_on(),
         }
         if let Some(c) = ctx.filter(|_| self.agent.busy()) {
@@ -687,7 +697,7 @@ impl SpliceApp {
     }
 
     /// What was waited for, or itself while it is not there yet.
-    fn come(&mut self, later: Later) -> Result<Result<Seen, String>, Later> {
+    pub(crate) fn come(&mut self, later: Later) -> Result<Result<Seen, String>, Later> {
         match later {
             Later::Seen(rx) => match rx.try_recv() {
                 Ok(got) => Ok(got),

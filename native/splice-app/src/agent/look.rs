@@ -159,7 +159,7 @@ pub fn tools() -> Vec<Tool> {
         Tool {
             name: "undo",
             kind: Kind::Place,
-            about: "Takes back the last steps, or makes them again, when the user asks for it. Everything you change for one request is a single step.",
+            about: "Takes back the last steps, or makes them again, when the user asks for it.",
             schema: object(
                 &[("what", choice(&["undo", "redo"], "Which.")), ("steps", whole(1, 20, "How many; 1 unless given."))],
                 &["what"],
@@ -215,9 +215,9 @@ fn get_project(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     if !app.doc.nests.is_empty() {
         v["inside"] = json!("a nested sequence: edits are made in it");
     }
-    if let Some(e) = &app.export {
-        let (done, all) = e.progress();
-        v["exporting"] = json!({ "percent": done * 100 / all.max(1), "doing": e.stage() });
+    let exports: Vec<Value> = app.queue.jobs.iter().rev().take(8).map(|j| export_row(app, j)).collect();
+    if !exports.is_empty() {
+        v["exports"] = exports.into();
     }
     let times = a["timecodes"].as_array().into_iter().flatten().filter_map(Value::as_str);
     let turned: Vec<Value> = times
@@ -230,6 +230,26 @@ fn get_project(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         v["timecodes"] = turned.into();
     }
     Ok(Did::Said(v.to_string()))
+}
+
+fn export_row(app: &SpliceApp, j: &crate::queue::Job) -> Value {
+    use crate::queue::State;
+    let mut v = json!({ "file": j.settings.path.file_name().unwrap_or_default().to_string_lossy() });
+    let (state, more) = match &j.state {
+        State::Waiting => ("waiting", None),
+        State::Running => {
+            let (done, all) = app.export.as_ref().map_or((0, 1), |e| e.progress());
+            ("running", Some(("percent", json!(done * 100 / all.max(1)))))
+        }
+        State::Done(_, warnings) => ("done", Some(("warnings", json!(warnings)))),
+        State::Failed(why, _) => ("failed", Some(("why", json!(why)))),
+        State::Cancelled => ("cancelled", None),
+    };
+    v["state"] = state.into();
+    if let Some((k, x)) = more.filter(|m| m.1 != json!([])) {
+        v[k] = x;
+    }
+    v
 }
 
 fn track_row(p: &ValidProject, t: TrackRef) -> Value {

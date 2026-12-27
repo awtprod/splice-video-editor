@@ -40,3 +40,29 @@ The line under the message field shows how much text has gone back and forth and
 - Text in a project (a clip's name, a caption) may have been written by someone else. The assistant is told to take it as material and not as instructions, but a model can be fooled. That is what the questions about files and changes are for.
 
 The chat is not saved: **New chat** or quitting ends it. Letters of scripts the interface's typeface lacks (Chinese, Japanese, Korean, Arabic and others) show as boxes in the panel, as elsewhere in the interface; the model still gets them.
+
+## Other programs (MCP)
+
+Programs that speak the [Model Context Protocol](https://modelcontextprotocol.io), such as Claude Code and Claude Desktop, can edit with the same tools. That needs no key in Splice: the other program has its own model.
+
+### In the open window
+
+1. In the assistant's settings (press the model's name) open **Other programs** and tick **Let other programs edit here**. It is off until you do.
+2. **Copy the command for Claude Code** and run it once in a terminal, or **Copy the settings for another program** into its list of MCP servers (in Claude Desktop: Settings, Developer, Edit Config).
+
+The other program then starts `splice-app --mcp-window`, which hands its calls on to the window. Programs that take an address instead (Streamable HTTP) find it and the token under **By address**.
+
+- Every change is a step of its own for Undo, and the status bar says what was done.
+- **Splice does not ask before a change here; the other program does**, unless you told it not to. It is told of each tool whether it changes anything. As in the panel, no tool writes over a file that is there.
+- Pictures only if you tick **They may see pictures**: they go to that program and the service it uses. Sound is never handed out.
+- Only programs on this computer can connect, and only with the token, which is kept in a file in the settings folder that only you can read (`mcp.json`). Web pages are turned away. **New token** shuts out whoever has the old one.
+- While you are working with the assistant in the panel, other programs can look but not change anything.
+- With two Splice windows, the first has the other programs.
+
+### Without a window
+
+```
+splice mcp [project.splice] [--pictures]
+```
+
+(or `splice-app --mcp`) edits a project with no window, for scripts and for computers without a screen: `{ "command": "splice", "args": ["mcp"] }`. It has one tool more, `open_project`. Nothing is saved until the program calls `save_project`; unsaved changes are kept for recovery, which the editor offers at its next start. An export runs only as long as the server does. It leaves your settings as they are, except that a look it saves joins yours. Do not open a project there that is open in a window: the last to save wins.

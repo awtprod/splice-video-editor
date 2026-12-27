@@ -228,7 +228,7 @@ fn once(ask: &Ask, tx: &Sender<Event>, wake: &Wake, stop: &AtomicBool) -> Result
 // (Marked as deprecated for want of a key exchange that quantum computers could not break: the
 // other provider has one, and needs a C compiler and an assembler on every system.)
 #[allow(deprecated)]
-fn provider() -> rustls::crypto::CryptoProvider {
+pub(crate) fn provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
 

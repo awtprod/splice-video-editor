@@ -746,12 +746,25 @@ impl SpliceApp {
 
     /// As [`SpliceApp::save_prefs`], for what the user must know was not kept.
     pub(crate) fn try_save_prefs(&self) -> std::io::Result<()> {
-        self.prefs.save(&self.config_dir)
+        if self.agent.outside.alone.is_none() {
+            return self.prefs.save(&self.config_dir);
+        }
+        // (Without a window the settings are the user's as they are by now; what was saved here
+        // joins them.)
+        let mut now = Prefs::load(&self.config_dir);
+        let known = now.grade_looks.len();
+        for look in &self.prefs.grade_looks {
+            if !now.grade_looks.iter().any(|l| l.name == look.name) {
+                now.grade_looks.push(look.clone());
+            }
+        }
+        if now.grade_looks.len() == known { Ok(()) } else { now.save(&self.config_dir) }
     }
 
     /// Writes the layout and keymap if they changed.
     pub fn save_layout(&mut self) {
-        if let Ok(t) = ron::to_string(&self.dock)
+        if self.agent.outside.alone.is_none()
+            && let Ok(t) = ron::to_string(&self.dock)
             && self.saved_layout.as_deref() != Some(t.as_str())
         {
             let _ = crate::prefs::write_atomic(&self.config_dir.join("layout.ron"), t.as_bytes());
@@ -1452,7 +1465,9 @@ impl SpliceApp {
         self.take_writes();
         self.take_export();
         self.take_interchange();
-        self.take_assistant(Some(&ctx), ctx.input(|i| i.pointer.any_down()));
+        let hands_off = ctx.input(|i| i.pointer.any_down());
+        self.take_assistant(Some(&ctx), hands_off);
+        self.take_outside(hands_off);
         phases.mark("background results");
         self.strips.hold(self.transport.rate != 0.0 || self.source.rate != 0.0 || self.export.is_some());
         self.strips.take(&ctx);
@@ -1625,6 +1640,7 @@ impl SpliceApp {
         if let Some(s) = self.system.take() {
             s.close();
         }
+        self.shut_outside();
         // An export still running is stopped: its temporary file is removed and the destination
         // is left as it was.
         if let Some(job) = self.export.take() {

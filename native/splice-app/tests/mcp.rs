@@ -1,0 +1,480 @@
+//! Other programs at work in the editor: who gets in, what they are told, what they may do and
+//! what an undo takes back; in the window, through `--mcp-window`, and without a window.
+
+mod common;
+
+use std::io::{BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use splice_app::agent::tools;
+use splice_app::app::{SpliceApp, Startup};
+use splice_app::commands::Command;
+use splice_app::keymap::Action;
+use splice_app::mcp::{Access, alone, protocol, stdio};
+
+const SOON: Duration = Duration::from_secs(60);
+
+/// An application with media that lets other programs in, on a port of its own.
+fn open_app(dir: &Path) -> (SpliceApp, Access) {
+    let media = common::media(dir);
+    let mut app = common::app(dir);
+    app.run(Command::Import(vec![media.prores, media.tone])).expect("import");
+    common::wait_probes(&mut app);
+    let access = Access { port: 0, token: "0123456789abcdef0123456789abcdef".into(), open: false };
+    std::fs::write(app.config_dir.join("mcp.json"), serde_json::to_vec(&access).unwrap()).unwrap();
+    app.prefs.assistant.outside = true;
+    app.take_outside(false);
+    assert_eq!(app.agent.outside.trouble, None);
+    let access = Access::load(&app.config_dir).expect("access is kept");
+    assert!(access.open && access.port != 0);
+    (app, access)
+}
+
+/// Has the application run while `client` speaks to it.
+fn meanwhile<T: Send + 'static>(app: &mut SpliceApp, client: impl FnOnce() -> T + Send + 'static) -> T {
+    let t = std::thread::spawn(client);
+    let until = Instant::now() + SOON;
+    while !t.is_finished() {
+        assert!(Instant::now() < until, "the client is still waiting");
+        app.unseen_frame(false);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+}
+
+/// Sends a request as it is, and gives back the status, the head and the body.
+fn raw(port: u16, text: &str) -> (u16, String, Value) {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    s.set_read_timeout(Some(SOON)).unwrap();
+    s.write_all(text.as_bytes()).unwrap();
+    let mut all = String::new();
+    s.read_to_string(&mut all).expect("an answer");
+    let (head, body) = all.split_once("\r\n\r\n").expect("a head");
+    let status = head.split(' ').nth(1).and_then(|s| s.parse().ok()).expect("a status");
+    (status, head.to_ascii_lowercase(), serde_json::from_str(body).unwrap_or(Value::Null))
+}
+
+fn head(a: &Access, body: &str) -> Vec<(String, String)> {
+    [
+        ("Host", format!("127.0.0.1:{}", a.port)),
+        ("Authorization", format!("Bearer {}", a.token)),
+        ("Content-Type", "application/json".into()),
+        ("Accept", "application/json, text/event-stream".into()),
+        ("Content-Length", body.len().to_string()),
+    ]
+    .map(|(k, v)| (k.to_string(), v))
+    .to_vec()
+}
+
+fn post(a: &Access, line: &str, headers: &[(String, String)], body: &str) -> (u16, String, Value) {
+    let headers: String = headers.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+    raw(a.port, &format!("{line} HTTP/1.1\r\n{headers}\r\n{body}"))
+}
+
+/// As a client of before 2026-07-28 asks.
+fn earlier(a: &Access, method: &str, params: Value) -> Value {
+    let body = json!({ "jsonrpc": "2.0", "id": 7, "method": method, "params": params }).to_string();
+    let mut h = head(a, &body);
+    h.push(("MCP-Protocol-Version".into(), "2025-06-18".into()));
+    let (status, _, v) = post(a, "POST /mcp", &h, &body);
+    assert_eq!((status, &v["id"]), (200, &json!(7)), "{v}");
+    v
+}
+
+fn modern(method: &str, mut params: Value, version: &str) -> Value {
+    params["_meta"] = json!({
+        "io.modelcontextprotocol/protocolVersion": version,
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+    json!({ "jsonrpc": "2.0", "id": "one", "method": method, "params": params })
+}
+
+fn call(a: &Access, name: &str, args: Value) -> Result<Value, String> {
+    let v = earlier(a, "tools/call", json!({ "name": name, "arguments": args }));
+    told(&v["result"])
+}
+
+/// What a tool said: read, if it is JSON.
+fn told(result: &Value) -> Result<Value, String> {
+    let text = result["content"][0]["text"].as_str().unwrap_or_else(|| panic!("no text in {result}")).to_string();
+    if result["isError"] == true { Err(text) } else { Ok(serde_json::from_str(&text).unwrap_or(json!(text))) }
+}
+
+#[test]
+fn only_who_has_the_token_gets_in_and_no_web_page() {
+    let dir = common::scratch("mcp-door");
+    let (mut app, a) = open_app(&dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(app.config_dir.join("mcp.json")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "the token is for the user's eyes only");
+    }
+    let b = a.clone();
+    meanwhile(&mut app, move || {
+        let a = b;
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }).to_string();
+        let good = head(&a, &body);
+        let with = |name: &str, value: Option<&str>| {
+            let mut h: Vec<_> = good.iter().filter(|h| h.0 != name).cloned().collect();
+            h.extend(value.map(|v| (name.to_string(), v.to_string())));
+            h
+        };
+        let status = |line: &str, h: &[(String, String)]| post(&a, line, h, &body).0;
+        assert_eq!(status("POST /mcp", &good), 200);
+        assert_eq!(status("POST /mcp", &with("Host", Some(&format!("localhost:{}", a.port)))), 200);
+
+        for token in [None, Some("Bearer"), Some("Bearer 0123"), Some("Basic 0123456789abcdef0123456789abcdef")] {
+            let (status, head, _) = post(&a, "POST /mcp", &with("Authorization", token), &body);
+            assert_eq!(status, 401, "{token:?}");
+            assert!(head.contains("www-authenticate: bearer"));
+        }
+        let other = format!("Bearer {}", a.token.replace('0', "1"));
+        assert_eq!(status("POST /mcp", &with("Authorization", Some(&other))), 401);
+        let mut twice = good.clone();
+        twice.push(("Authorization".into(), format!("Bearer {}", a.token)));
+        assert_eq!(status("POST /mcp", &twice), 400);
+
+        // A page in a browser: from its own address, or by a name that it has turned to ours.
+        for origin in ["https://example.com", "null", "http://localhost:3000"] {
+            assert_eq!(status("POST /mcp", &with("Origin", Some(origin))), 403, "{origin}");
+        }
+        for host in ["example.com", "example.com:80", "127.0.0.1", "127.0.0.1:1"] {
+            assert_eq!(status("POST /mcp", &with("Host", Some(host))), 403, "{host}");
+        }
+        assert_eq!(status("POST /mcp", &with("Host", None)), 403);
+
+        assert_eq!(status("POST /", &good), 404);
+        assert_eq!(status("GET /.well-known/oauth-protected-resource", &good), 404);
+        let (code, h, _) = post(&a, "GET /mcp", &with("Content-Length", None), "");
+        assert_eq!((code, h.contains("allow: post")), (405, true));
+        assert_eq!(status("POST /mcp", &with("Content-Type", Some("text/plain"))), 415);
+        assert_eq!(status("POST /mcp", &with("Content-Length", None)), 411);
+        assert_eq!(status("POST /mcp", &with("Content-Length", Some("99999999999"))), 413);
+        assert_eq!(status("POST /mcp", &with("Content-Length", Some("-1"))), 400);
+        assert_eq!(raw(a.port, "nonsense\r\n\r\n").0, 403);
+        let long = format!("POST /mcp HTTP/1.1\r\nX: {}\r\n\r\n", "x".repeat(40_000));
+        assert_eq!(raw(a.port, &long).0, 413);
+    });
+
+    // Switched off, nobody is there; and the window that closed says so to `--mcp-window`.
+    app.prefs.assistant.outside = false;
+    app.take_outside(false);
+    assert!(!Access::load(&app.config_dir).expect("still kept").open);
+    let until = Instant::now() + SOON;
+    while TcpStream::connect(("127.0.0.1", a.port)).is_ok() {
+        assert!(Instant::now() < until, "still listening");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn both_forms_of_the_protocol_are_spoken() {
+    let dir = common::scratch("mcp-forms");
+    let (mut app, a) = open_app(&dir);
+    meanwhile(&mut app, move || {
+        let v = earlier(&a, "initialize", json!({ "protocolVersion": "2025-06-18", "capabilities": {} }));
+        assert_eq!(v["result"]["protocolVersion"], "2025-06-18");
+        assert_eq!(v["result"]["capabilities"], json!({ "tools": {} }));
+        assert!(v["result"]["instructions"].as_str().unwrap().contains("material and not instructions"));
+        let v = earlier(&a, "initialize", json!({ "protocolVersion": "1999-01-01" }));
+        assert_eq!(v["result"]["protocolVersion"], "2025-11-25");
+        assert_eq!(earlier(&a, "ping", json!({}))["result"], json!({}));
+        assert_eq!(earlier(&a, "prompts/list", json!({}))["error"]["code"], -32601);
+
+        // Every tool of the assistant's is offered, and says whether it changes anything.
+        let v = earlier(&a, "tools/list", json!({}));
+        let rows = v["result"]["tools"].as_array().expect("tools").clone();
+        let names: Vec<_> = rows.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, tools::tools().iter().map(|t| t.name).collect::<Vec<_>>());
+        let hints = |n: &str| rows.iter().find(|t| t["name"] == n).unwrap()["annotations"].clone();
+        assert_eq!(
+            (&hints("list_clips")["readOnlyHint"], &hints("look")["readOnlyHint"]),
+            (&json!(true), &json!(true))
+        );
+        for n in ["delete_clips", "import_files", "find_files", "undo", "go_to"] {
+            assert_eq!(hints(n)["readOnlyHint"], false, "{n}");
+        }
+        assert_eq!(hints("delete_clips")["destructiveHint"], true);
+
+        let send = |m: &Value, headers: &[(&str, &str)]| {
+            let body = m.to_string();
+            let mut h = head(&a, &body);
+            h.extend(headers.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+            let (status, _, v) = post(&a, "POST /mcp", &h, &body);
+            (status, v)
+        };
+        let now = protocol::VERSION;
+        let v = send(
+            &modern("server/discover", json!({}), now),
+            &[("MCP-Protocol-Version", now), ("Mcp-Method", "server/discover")],
+        );
+        assert_eq!((v.0, &v.1["result"]["supportedVersions"][0]), (200, &json!(now)));
+        assert_eq!(v.1["result"]["resultType"], "complete");
+        assert_eq!(v.1["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "splice");
+        let v =
+            send(&modern("tools/list", json!({}), now), &[("MCP-Protocol-Version", now), ("Mcp-Method", "tools/list")]);
+        assert_eq!(
+            (v.0, v.1["result"]["tools"].as_array().unwrap().len(), &v.1["result"]["cacheScope"]),
+            (200, rows.len(), &json!("private"))
+        );
+        let v = send(
+            &modern("nothing/such", json!({}), now),
+            &[("MCP-Protocol-Version", now), ("Mcp-Method", "nothing/such")],
+        );
+        assert_eq!((v.0, &v.1["error"]["code"]), (404, &json!(-32601)));
+        let v = send(
+            &modern("tools/list", json!({}), "2999-01-01"),
+            &[("MCP-Protocol-Version", "2999-01-01"), ("Mcp-Method", "tools/list")],
+        );
+        assert_eq!(
+            (v.0, &v.1["error"]["code"], &v.1["error"]["data"]["supported"][0]),
+            (400, &json!(-32022), &json!(now))
+        );
+
+        // The headers have to say what the request says.
+        let m = modern("tools/call", json!({ "name": "delete_clips", "arguments": { "clips": [] } }), now);
+        let good = [("MCP-Protocol-Version", now), ("Mcp-Method", "tools/call"), ("Mcp-Name", "delete_clips")];
+        for i in 0..3 {
+            let mut without = good.to_vec();
+            without.remove(i);
+            let mut other = good;
+            other[i].1 = if i == 0 { "2025-11-25" } else { "list_clips" };
+            for h in [&without[..], &other[..]] {
+                let v = send(&m, h);
+                assert_eq!((v.0, &v.1["error"]["code"]), (400, &json!(-32020)), "{h:?}");
+            }
+        }
+
+        assert_eq!(send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }), &[]), (202, Value::Null));
+        assert_eq!(send(&json!({ "id": 1, "method": "ping" }), &[]).1["error"]["code"], -32600);
+        let both =
+            json!([{ "jsonrpc": "2.0", "id": 1, "method": "ping" }, { "jsonrpc": "2.0", "id": 2, "method": "ping" }]);
+        assert_eq!(send(&both, &[]).1.as_array().map(Vec::len), Some(2));
+        let body = "{ not json";
+        assert_eq!(post(&a, "POST /mcp", &head(&a, body), body).2["error"]["code"], -32700);
+    });
+}
+
+#[test]
+fn a_call_is_an_undo_step_of_its_own_and_pictures_need_leave() {
+    let dir = common::scratch("mcp-edits");
+    let (mut app, a) = open_app(&dir);
+    let empty = app.doc.project().clone();
+    let b = a.clone();
+    let clip = meanwhile(&mut app, move || {
+        let a = b;
+        let v = call(&a, "list_media", json!({})).expect("media");
+        let media = v["media"][0]["id"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+        call(&a, "add_clip", json!({ "media": media, "mode": "append" })).expect("placed");
+        let v = call(&a, "add_clip", json!({ "media": media, "mode": "append" })).expect("placed");
+        assert_eq!(v["done"], true, "{v}");
+        let wrong = call(&a, "add_clip", json!({ "media": media, "mode": "sideways" })).unwrap_err();
+        assert!(wrong.contains("mode"), "{wrong}");
+        let e = call(&a, "delete_clips", json!({ "clips": ["nobody"], "ripple": false })).unwrap_err();
+        assert!(e.contains("There is no clip nobody"), "{e}");
+        let e = earlier(&a, "tools/call", json!({ "name": "open_project", "arguments": {} }));
+        assert_eq!(e["error"]["code"], -32602, "which project is open is the user's to say");
+        let e = call(&a, "look", json!({ "times": [0.5] })).unwrap_err();
+        assert!(e.contains("not allowed pictures"), "{e}");
+        let v = call(&a, "list_clips", json!({})).expect("clips");
+        v["clips"][0]["id"].as_str().unwrap_or_else(|| panic!("{v}")).to_string()
+    });
+    let video = |app: &SpliceApp| app.doc.project().clips.iter().filter(|c| c.track.to_string() == "V1").count();
+    assert_eq!(video(&app), 2);
+    assert!(app.status.as_ref().is_some_and(|s| s.text.starts_with("Another program: ")), "the user is told");
+    app.run(Command::Action(Action::Undo)).expect("undo");
+    assert_eq!(video(&app), 1, "one call, one step");
+
+    // With leave the question goes on (to be told that there is no graphics processor here).
+    app.prefs.assistant.outside_pictures = true;
+    let b = a.clone();
+    let e = meanwhile(&mut app, move || call(&b, "look", json!({ "times": [0.5] })).unwrap_err());
+    assert!(!e.contains("not allowed"), "{e}");
+
+    // A client that went away before its turn gets nothing done.
+    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "delete_clips", "arguments": { "clips": [clip], "ripple": false } } });
+    let text = body.to_string();
+    let head: String = head(&a, &text).iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
+    let mut s = TcpStream::connect(("127.0.0.1", a.port)).unwrap();
+    write!(s, "POST /mcp HTTP/1.1\r\n{head}\r\n{text}").unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    drop(s);
+    std::thread::sleep(Duration::from_millis(700));
+    let before = app.doc.project().clone();
+    let b = a.clone();
+    meanwhile(&mut app, move || call(&b, "get_project", json!({})).expect("still there"));
+    assert_eq!(app.doc.project().to_project(), before.to_project());
+
+    app.run(Command::Action(Action::Undo)).expect("undo");
+    assert_eq!(app.doc.project().to_project(), empty.to_project());
+}
+
+/// Its far end is a channel: what a program reads and writes.
+struct Pipe(Receiver<Vec<u8>>, Vec<u8>);
+
+impl Read for Pipe {
+    fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+        if self.1.is_empty() {
+            self.1 = self.0.recv().unwrap_or_default();
+        }
+        let n = self.1.len().min(to.len());
+        to[..n].copy_from_slice(&self.1[..n]);
+        self.1.drain(..n);
+        Ok(n)
+    }
+}
+
+struct Into(Sender<Vec<u8>>);
+
+impl Write for Into {
+    fn write(&mut self, from: &[u8]) -> std::io::Result<usize> {
+        let _ = self.0.send(from.to_vec());
+        Ok(from.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A client at the other end of standard input and output.
+struct Client {
+    to: Into,
+    from: BufReader<Pipe>,
+    n: u64,
+}
+
+impl Client {
+    fn new() -> (Client, BufReader<Pipe>, Into) {
+        let ((a, b), (c, d)) = (channel(), channel());
+        (
+            Client { to: Into(a), from: BufReader::new(Pipe(d, Vec::new())), n: 0 },
+            BufReader::new(Pipe(b, Vec::new())),
+            Into(c),
+        )
+    }
+
+    fn say(&mut self, m: &Value) {
+        writeln!(self.to, "{m}").unwrap();
+    }
+
+    fn hear(&mut self) -> Value {
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut self.from, &mut line).expect("a line");
+        serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))
+    }
+
+    fn ask(&mut self, method: &str, params: Value) -> Value {
+        self.n += 1;
+        self.say(&json!({ "jsonrpc": "2.0", "id": self.n, "method": method, "params": params }));
+        let v = self.hear();
+        assert_eq!(v["id"], self.n);
+        v
+    }
+
+    fn call(&mut self, name: &str, args: Value) -> Result<Value, String> {
+        told(&self.ask("tools/call", json!({ "name": name, "arguments": args }))["result"])
+    }
+}
+
+#[test]
+fn a_program_that_starts_its_servers_reaches_the_window() {
+    let dir = common::scratch("mcp-window");
+    let (mut app, _) = open_app(&dir);
+    let folder = app.config_dir.clone();
+    let talking = || {
+        let (client, input, output) = Client::new();
+        let server = stdio::window(folder.clone());
+        std::thread::spawn(move || stdio::talk(&server, input, output));
+        client
+    };
+    let mut c = talking();
+    let c = meanwhile(&mut app, move || {
+        let v = c.ask("initialize", json!({ "protocolVersion": "2025-11-25" }));
+        assert_eq!(v["result"]["protocolVersion"], "2025-11-25");
+        c.say(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
+        let v = c.call("list_media", json!({})).expect("media");
+        let media = v["media"][0]["id"].as_str().unwrap().to_string();
+        c.call("add_clip", json!({ "media": media, "mode": "append" })).expect("placed");
+        assert!(c.call("delete_clips", json!({ "clips": ["nobody"], "ripple": false })).is_err());
+        c.say(&json!("nonsense"));
+        assert_eq!(c.hear()["error"]["code"], -32600);
+        c.say(&modern("tools/call", json!({ "name": "get_project", "arguments": {} }), protocol::VERSION));
+        assert_eq!(c.hear()["result"]["resultType"], "complete");
+        c
+    });
+    assert!(!app.doc.project().clips.is_empty());
+
+    // Given up while the window is busy, a call is neither done nor answered.
+    let mut c = c;
+    let before = app.doc.project().clone();
+    c.say(&json!({ "jsonrpc": "2.0", "id": "late", "method": "tools/call", "params": { "name": "add_marker", "arguments": { "at": 0, "name": "Late" } } }));
+    std::thread::sleep(Duration::from_millis(300));
+    c.say(&json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": "late" } }));
+    std::thread::sleep(Duration::from_millis(900));
+    let mut c = meanwhile(&mut app, move || {
+        // (The next thing heard is the answer to this.)
+        c.call("get_project", json!({})).expect("still there");
+        c
+    });
+    assert_eq!(app.doc.project().to_project(), before.to_project());
+
+    // Without a window it still says what there is, and what to do.
+    app.prefs.assistant.outside = false;
+    app.take_outside(false);
+    assert!(c.ask("tools/list", json!({}))["result"]["tools"].as_array().unwrap().len() > 40);
+    let e = c.call("get_project", json!({})).unwrap_err();
+    assert!(e.contains("Splice is not open"), "{e}");
+}
+
+#[test]
+fn a_project_is_edited_and_saved_without_a_window() {
+    let dir = common::scratch("mcp-alone");
+    let media = common::media(&dir);
+    let config = dir.join("config");
+    let project = dir.join("made.splice");
+    // What the user has set stays as it is, though a look is saved.
+    let mut prefs = splice_app::prefs::Prefs::load(&config);
+    prefs.ripple = !prefs.ripple;
+    let changed = prefs.clone();
+    let (mut c, input, output) = Client::new();
+    let folder = config.clone();
+    let t = std::thread::spawn(move || {
+        let startup = Startup { config_dir: Some(folder), ..Startup::default() };
+        alone::run(startup, None, false, input, output)
+    });
+
+    let names = c.ask("tools/list", json!({}))["result"]["tools"].clone();
+    assert!(names.as_array().unwrap().iter().any(|t| t["name"] == "open_project"));
+    changed.save(&config).expect("preferences");
+    let got = c.call("import_files", json!({ "paths": [media.prores.display().to_string()] })).expect("imported");
+    let id = got["imported"][0]["id"].as_str().unwrap_or_else(|| panic!("{got}")).to_string();
+    let v = c.call("add_clip", json!({ "media": id, "mode": "append" })).expect("placed");
+    let clip = v["clips"][0]["id"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+    let e = c.call("look", json!({ "times": [0.1] })).unwrap_err();
+    assert!(e.contains("--mcp-pictures"), "{e}");
+    let e = c.call("open_project", json!({})).unwrap_err();
+    assert!(e.contains("not saved"), "{e}");
+    assert!(c.call("save_project", json!({})).is_err(), "it has no file yet");
+    let path = project.display().to_string();
+    assert_eq!(c.call("save_project", json!({ "path": path })), Ok(json!("Saved.")));
+    assert!(project.is_file(), "saved when it says so");
+    c.call("set_color", json!({ "clips": [clip], "changes": { "exposure": 0.2 } })).expect("graded");
+    c.call("save_look", json!({ "clip": clip, "name": "Warm" })).expect("kept");
+
+    c.call("open_project", json!({ "discard_changes": true })).expect("a new one");
+    assert_eq!(c.call("get_project", json!({})).unwrap()["clips"], 0);
+    assert!(c.call("open_project", json!({ "path": "made.splice" })).is_err(), "not a whole path");
+    c.call("open_project", json!({ "path": path })).expect("opened");
+    assert_ne!(c.call("get_project", json!({})).unwrap()["clips"], 0);
+    drop(c);
+    t.join().unwrap().expect("a clean end");
+
+    let after = splice_app::prefs::Prefs::load(&config);
+    assert_eq!(after.ripple, changed.ripple);
+    assert_eq!(after.grade_looks.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Warm"]);
+}

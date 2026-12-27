@@ -12,6 +12,8 @@
 //! splice bench <project> [--frames N] [--mode playback|seek]   time per frame, GPU waited for
 //! splice stabilize <media> --in S --out S [--store DIR]   motion analysis of a source range
 //! splice stabilize --analysis ID [--store DIR]       analyse the range a reference analysis names
+//! splice mcp [project] [--pictures] | mcp --window   lets another program edit, over MCP on stdin and
+//!                                                   stdout: a project, or in the open window
 //! splice raw probe|develop|decoders|bench ...       camera RAW without a project (see `raw.rs`)
 //! splice --version                                  the version (the workspace's) and build
 //! ```
@@ -56,6 +58,7 @@ const USAGE: &str = "usage:
   splice bench <project> [--frames N] [--at TIME] [--size WxH] [--mode playback|seek]
   splice stabilize <media> --in SECONDS --out SECONDS [--store DIR]
   splice stabilize --analysis ID [--store DIR]
+  splice mcp [project] [--pictures] [--config DIR] | mcp --window [--config DIR]
   splice raw probe <file> | raw decoders
   splice raw check <braw> [--report FILE]
   splice raw develop <dng> <out.rgb48> [--settings JSON] [--defaults JSON] [--format ID] [--scale 1|2|4|8] [--cpu] [--json]
@@ -866,6 +869,33 @@ fn run(raw: &[String]) -> Result<ExitCode, Fail> {
     }
 }
 
+/// `splice mcp`: the editor itself does it, which is installed beside this program.
+fn mcp(args: &[String]) -> Result<ExitCode, Fail> {
+    let here = std::env::current_exe().map_err(|e| Fail(2, e.to_string()))?;
+    let editor = here.with_file_name(format!("splice-app{}", std::env::consts::EXE_SUFFIX));
+    let window = args.iter().any(|a| a == "--window");
+    let mut c = std::process::Command::new(&editor);
+    c.arg(if window { "--mcp-window" } else { "--mcp" });
+    for a in args {
+        match a.as_str() {
+            "--window" => {}
+            "--pictures" => _ = c.arg("--mcp-pictures"),
+            a => _ = c.arg(a),
+        }
+    }
+    #[cfg(unix)]
+    {
+        // (In this program's place, so that a signal to stop reaches it.)
+        let e = std::os::unix::process::CommandExt::exec(&mut c);
+        Err(Fail(2, format!("{}: {e}", editor.display())))
+    }
+    #[cfg(not(unix))]
+    {
+        let status = c.status().map_err(|e| Fail(2, format!("{}: {e}", editor.display())))?;
+        Ok(ExitCode::from(status.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1)))
+    }
+}
+
 fn main() -> ExitCode {
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("warn,wgpu_hal=error,wgpu_core=error,naga=error"),
@@ -878,7 +908,11 @@ fn main() -> ExitCode {
         println!("splice {} ({commit})", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
-    match run(&args) {
+    let done = match args.split_first() {
+        Some((first, rest)) if first == "mcp" => mcp(rest),
+        _ => run(&args),
+    };
+    match done {
         Ok(code) => code,
         Err(Fail(code, msg)) => {
             eprintln!("splice: {msg}");

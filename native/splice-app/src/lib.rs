@@ -46,6 +46,7 @@ pub mod keymap;
 pub mod long_lines;
 pub mod loudness;
 pub mod markers;
+pub mod mcp;
 pub mod media_files;
 pub mod mixer;
 pub mod monitor;
