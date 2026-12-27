@@ -532,6 +532,8 @@ fn what_is_undone_while_it_is_held_stays_undone() {
         run(&mut h, Command::SetFx("c".into(), Box::new(fx)));
         steps(&mut h, 3);
         let before = history(&h);
+        h.get_all_by_label(label).last().expect("the slider's row").scroll_to_me();
+        steps(&mut h, 3);
         let row = h.get_all_by_label(label).last().expect("the slider's row").rect();
         let beside = |n: &egui_kittest::Node<'_>| (n.rect().center().y - row.center().y).abs();
         let slider = h.get_all_by_role(Role::Slider).min_by(|a, b| beside(a).total_cmp(&beside(b)));
