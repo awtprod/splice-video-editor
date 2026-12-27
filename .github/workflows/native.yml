@@ -361,6 +361,12 @@ jobs:
         run: |
           set -euo pipefail
           vulkaninfo --summary 2>&1 | grep -E 'deviceName|driverName|apiVersion' | head -6
+      - name: Keep the memory of a program that crashes
+        # (`title_motion` has died twice after its last test had passed: 2026-12-27.)
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /var/cores
+          sudo sysctl -q -w kernel.core_pattern='|/usr/bin/tee /var/cores/%E'
       - name: Test
         env:
           LD_LIBRARY_PATH: ${{ runner.temp }}/lgpl/lib
@@ -368,6 +374,17 @@ jobs:
           SPLICE_SCREENS: ${{ runner.temp }}/screens
         working-directory: native
         run: python3 ci/test_shards.py run ${{ matrix.shard }} 2>&1 | tee "$RUNNER_TEMP/test.log"
+      - name: Where a program crashed
+        if: failure()
+        run: |
+          sudo chown -R "$USER" /var/cores
+          [ -n "$(ls -A /var/cores)" ] || { echo "none did"; exit 0; }
+          native/ci/apt_install.sh gdb > /dev/null
+          for core in /var/cores/*; do
+            program=$(basename "$core" | tr '!' '/')
+            echo "== $program"
+            timeout 120 gdb -batch -ex 'info threads' -ex 'thread apply all backtrace 40' "$program" "$core" 2>&1 | tail -n 400
+          done
       - name: What the tracker does with every film (release)
         # Drawn films with a known path, 960 to 3840 wide: too slow for the dev build. It has nothing
         # to do with the shard's crates; it runs beside the shortest (about 15 min, model takes 9).
