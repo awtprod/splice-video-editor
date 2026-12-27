@@ -854,11 +854,8 @@ impl SpliceApp {
         ui.painter().rect_filled(bar, 2.0, theme::PANEL2);
         let d = p.timeline_end().as_secs_f64().max(1.0);
         let x_of = |t: Time| bar.min.x + (t.as_secs_f64() / d).min(1.0) as f32 * bar.width();
-        if let Some(m) = &p.marks
-            && (m.mark_in.is_some() || m.mark_out.is_some())
-        {
-            let a = x_of(m.mark_in.unwrap_or(Time::ZERO));
-            let b = x_of(m.mark_out.map_or(p.timeline_end(), |o| o + p.frame_rate.frame()));
+        if let Some((from, to)) = crate::timeline_io::marked_span(&p) {
+            let (a, b) = (x_of(from), x_of(to));
             ui.painter().rect_filled(egui::Rect::from_x_y_ranges(a..=b, bar.y_range()), 2.0, theme::ACCENT_DARK);
         }
         let px = x_of(self.doc.editor.time);
