@@ -191,7 +191,10 @@ fn a_picture_without_grey_keeps_its_colours() {
     let of = |c: [f64; 3]| -> Vec<[f64; 3]> { (0..16).map(|i| c.map(|v| v * (0.1 + 0.05 * f64::from(i)))).collect() };
     let mut wall = vec![[0.36, 0.42, 0.5]; 15];
     wall.push([0.3, 0.05, 0.05]);
-    for (name, patches) in [("wood", of([0.35, 0.75, 0.2])), ("red", of([0.8, 0.2, 0.15])), ("wall", wall)] {
+    // (Sand is a colour, though it is not as far from grey as the others.)
+    let sand = of([0.6, 0.42, 0.27]);
+    let (wood, red) = (of([0.35, 0.75, 0.2]), of([0.8, 0.2, 0.15]));
+    for (name, patches) in [("wood", wood), ("red", red), ("sand", sand), ("wall", wall)] {
         let f = file(&dir, &format!("{name}.mkv"), &patches);
         let found = r.auto(&project(&[(&f, json!({}))]), "0").unwrap();
         assert!(

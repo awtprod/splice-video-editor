@@ -444,6 +444,8 @@ fn a_grade_is_saved_renamed_put_on_another_clip_and_removed() {
     let luts = |c: &Path| std::fs::read_dir(c.join("looks")).map_or(0, |d| d.count());
     let kept = splice_app::prefs::Prefs::load(&config);
     assert_eq!((kept.grade_looks.clone(), luts(&config)), (h.state().prefs.grade_looks.clone(), 1));
+    let mut follows = kept.grade_looks[0].color.secondaries.iter().flatten().filter_map(|s| s.window.as_ref());
+    assert!(follows.next().is_some_and(|w| w.track.is_none()), "no track of a file in the preferences");
     let without_data = serde_json::to_string(&kept).unwrap();
     assert!(!without_data.contains("\"data\"") && without_data.len() < 20_000, "{}", without_data.len());
     // Put on the other clip from the menu: the grade, its LUT and its keyframes; one step.
