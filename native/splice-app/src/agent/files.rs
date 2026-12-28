@@ -1,6 +1,7 @@
 //! The tools that read and write files on the computer. The user is asked about each, whatever
 //! they said about changes: a file's name in a project could say anything to a model, and none
-//! of these can be undone. None writes over a file that is there.
+//! of these can be undone. None writes over a file that is there, but for `save_project` with the
+//! project's own.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
