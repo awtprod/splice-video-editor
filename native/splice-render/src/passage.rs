@@ -88,9 +88,9 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     let q = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
     return vec4<f32>(q * 2.0 - 1.0, 0.0, 1.0);
 }
-fn light1(e: f32) -> f32 {
+fn light1(e: f32) -> f32 { return light_of(e, p.colour.w); }
+fn light_of(e: f32, mode: f32) -> f32 {
     let a = abs(e);
-    let mode = p.colour.w;
     if (mode == 1.0) { return e; }
     if (mode == 2.0) {
         let ep = pow(a, 1.0 / 78.84375);
@@ -131,7 +131,7 @@ fn to_signal(v: vec4<f32>) -> vec4<f32> {
 }
 "#;
 
-// p.a: field, back, progress, softness; p.b: border, way; p.colour: the border's signal.
+// p.a: field, back, progress, softness; p.b: border, way; p.c: the border's signal, and the map's curve.
 const FIELD: &str = r#"
 // How much of the outgoing side is gone and of the incoming one is there.
 fn ramps(gone: f32, f: f32, soft: f32, border: f32) -> vec2<f32> {
@@ -180,7 +180,9 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         px = 1.0 / (6.283185307179586 * max(length(d), 1.0));
     } else {
         let v = textureLoad(map, at, 0);
-        let l = to_light(v).rgb;
+        // (Drawn as its codes, whatever the two sides are mixed as: how bright it is steers, and is not seen.)
+        let c = v.rgb / max(v.a, 1e-6);
+        let l = vec3<f32>(light_of(c.r, p.c.w), light_of(c.g, p.c.w), light_of(c.b, p.c.w));
         f = clamp(pow(max(dot(l, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0), 1.0 / 2.4), 0.0, 1.0);
         px = 1.0 / 255.0;
     }
@@ -448,18 +450,20 @@ pub struct Lies {
     pub frame: [f64; 4],
     /// The number of the curve in the shaders.
     curve: f32,
+    /// That of a composite that is drawn to be read, not seen: always the signal's.
+    map: f32,
     settings: ComposeSettings,
 }
 
 impl Lies {
     pub fn new(frame: [f64; 4], settings: &ComposeSettings) -> Lies {
-        let curve = match (settings.blend_space, settings.signal) {
-            (BlendSpace::Linear, _) => 1.0,
-            (_, SignalCurve::Sdr) => 0.0,
-            (_, SignalCurve::Pq) => 2.0,
-            (_, SignalCurve::Hlg) => 3.0,
+        let map = match settings.signal {
+            SignalCurve::Sdr => 0.0,
+            SignalCurve::Pq => 2.0,
+            SignalCurve::Hlg => 3.0,
         };
-        Lies { frame, curve, settings: *settings }
+        let curve = if settings.blend_space == BlendSpace::Linear { 1.0 } else { map };
+        Lies { frame, curve, map, settings: *settings }
     }
 
     /// A colour (sRGB codes) as light, reference white at 1.
@@ -493,7 +497,7 @@ impl Lies {
 
 impl crate::Canvas {
     /// Draws `one` turning into `two` along an edge into `dst`, a third composite. `map`: the picture
-    /// a [`Field::Map`] goes by.
+    /// a [`Field::Map`] goes by, composited in [`BlendSpace::Signal`].
     pub fn field(
         &self,
         gpu: &Gpu,
@@ -514,7 +518,7 @@ impl crate::Canvas {
         let params = lies.params([
             [kind, f64::from(u8::from(e.back)), e.progress, e.softness],
             [e.border, way[0], way[1], 0.0],
-            [r, g, b, 0.0],
+            [r, g, b, f64::from(lies.map)],
         ]);
         let p = &self.passage;
         p.run(gpu, &p.field, Onto::New, dst, [one, two, map.unwrap_or(one)], params)

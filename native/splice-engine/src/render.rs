@@ -1304,7 +1304,11 @@ impl Engine {
                     // (And a little over: a scaled picture's size is rounded down.)
                     l.transform.scale = (own / of).max(of / own) * 1.01;
                     let mut one = vec![(l, p)];
-                    self.flush(gpu, seq, plan, &drawn, &mut one, &mut false, ow, oh, report)?;
+                    // (Its codes are what is meant, also where the sides are mixed as light.)
+                    let was = std::mem::replace(&mut self.compositor.settings.blend_space, BlendSpace::Signal);
+                    let made = self.flush(gpu, seq, plan, &drawn, &mut one, &mut false, ow, oh, report);
+                    self.compositor.settings.blend_space = was;
+                    made?;
                 } else if by_map {
                     // (Its picture could not be read: the notice says so.)
                     self.canvas.mix(gpu, cur, other, progress)?;

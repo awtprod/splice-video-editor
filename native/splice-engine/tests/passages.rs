@@ -210,6 +210,33 @@ fn an_edge_opens_the_shape_it_says() {
     }
 }
 
+/// Mixing as light changes what is seen of the two sides, not where the edge is: the picture a wipe
+/// goes by steers with its brightness as it is stored.
+#[test]
+fn a_picture_wipes_edge_is_in_the_same_place_when_light_is_mixed() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("passages-linear");
+    let (a, b) = (map(&dir, 30), map(&dir, 220));
+    let mut signal = Engine::new(&gpu, EngineOptions::default());
+    let mut linear =
+        Engine::new(&gpu, EngineOptions { blend: splice_engine::BlendSpace::Linear, ..EngineOptions::default() });
+    for way in [None, Some("light")] {
+        let p = project(&by_ramp(&dir, &a, &b, json!({"motion": "luma", "direction": way})));
+        for frame in [4, 8, 10, 16] {
+            // (Pixels of the row that are the incoming clip's; its red is the brighter in both.)
+            let count = |e: &mut Engine| {
+                let pic = draw(e, &gpu, &p, CUT - HALF + frame);
+                let row: Vec<f32> = (0..W).map(|x| pic.at(x, 90)[0]).collect();
+                let (low, high) = row.iter().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(*v), h.max(*v)));
+                row.iter().filter(|v| **v > (low + high) / 2.0).count() as i64
+            };
+            let (codes, light) = (count(&mut signal), count(&mut linear));
+            assert!((codes - i64::from(W) * frame / LONG).abs() <= 2, "{way:?} {frame}: {codes}");
+            assert!((codes - light).abs() <= 2, "{way:?} {frame}: {light} pixels, not {codes}");
+        }
+    }
+}
+
 /// A border is as wide as it says, in its colour, along every edge; a soft one goes over into both.
 #[test]
 fn a_border_runs_along_the_edge() {
