@@ -2,28 +2,28 @@
 
 Splice is a video editor for Windows and Linux. It cuts, grades, mixes and delivers on your own machine, plays most camera originals directly, without building proxies first, and exchanges work with Premiere Pro, DaVinci Resolve and other editors.
 
-This is the **native editor**: one Rust program that decodes with FFmpeg's libraries and draws on the graphics card. Its first public version is **[0.2.0-alpha.1](https://github.com/awtprod/splice-video-editor/releases/tag/v0.2.0-alpha.1)**. The older Electron and Python application it is being built from is still in this repository, as [the reference application](#the-reference-application).
+This is the **native editor**: one Rust program that decodes with FFmpeg's libraries and draws on the graphics card. Its newest public version is **[0.2.0-alpha.2](https://github.com/awtprod/splice-video-editor/releases/tag/v0.2.0-alpha.2)**. The older Electron and Python application it is being built from is still in this repository, as [the reference application](#the-reference-application).
 
 > **Status: alpha.** It is for testers. Work on copies of Premiere and Resolve projects, keep copies of what matters, and read [what it lacks](#what-it-lacks) before relying on it for paid work.
 
 ## Contents
 
-- [Install 0.2.0-alpha.1](#install-020-alpha1) · [What it does](#what-it-does) · [What it lacks](#what-it-lacks)
+- [Install 0.2.0-alpha.2](#install-020-alpha2) · [What it does](#what-it-does) · [What it lacks](#what-it-lacks)
 - [H.264 and HEVC](#h264-and-hevc)
 - [Can it replace commercial software?](#can-it-replace-commercial-software)
 - [The reference application](#the-reference-application)
 - [License](#license) · [Included materials](#included-materials)
 - [Documentation](#documentation) · [Contributing and tests](#contributing-and-tests)
 
-## Install 0.2.0-alpha.1
+## Install 0.2.0-alpha.2
 
-Download from the [release page](https://github.com/awtprod/splice-video-editor/releases/tag/v0.2.0-alpha.1). FFmpeg's libraries come with every package. A graphics card with a Vulkan or DirectX 12 driver is expected.
+Download from the [release page](https://github.com/awtprod/splice-video-editor/releases/tag/v0.2.0-alpha.2). FFmpeg's libraries come with every package. A graphics card with a Vulkan or DirectX 12 driver is expected.
 
 | System | File | How |
 |---|---|---|
-| Windows 10 (1809 or later) and 11, x64 | `Splice-0.2.0-alpha.1-windows-x64-setup.exe` | Run it. It installs for you alone, without administrator rights, unless you choose all users |
-| Ubuntu 24.04+, Debian 12+ (amd64) | `splice-video-editor_0.2.0-alpha.1_amd64.deb` | Open it in your software installer, or `sudo apt install ./splice-video-editor_0.2.0-alpha.1_amd64.deb` |
-| Other Linux, x64 (glibc 2.36+) | `splice-video-editor-0.2.0-alpha.1-linux-x64.tar.xz` | Unpack it and run `./splice-app`; `./desktop-integration.sh install` adds it to your menu |
+| Windows 10 (1809 or later) and 11, x64 | `Splice-0.2.0-alpha.2-windows-x64-setup.exe` | Run it. It installs for you alone, without administrator rights, unless you choose all users |
+| Ubuntu 24.04+, Debian 12+ (amd64) | `splice-video-editor_0.2.0-alpha.2_amd64.deb` | Open it in your software installer, or `sudo apt install ./splice-video-editor_0.2.0-alpha.2_amd64.deb` |
+| Other Linux, x64 (glibc 2.36+) | `splice-video-editor-0.2.0-alpha.2-linux-x64.tar.xz` | Unpack it and run `./splice-app`; `./desktop-integration.sh install` adds it to your menu |
 
 - **The Windows installer is not code-signed**, so SmartScreen says "Windows protected your PC": choose **More info**, check the file name, then **Run anyway**. `SHA256SUMS` on the release page lets you check what you downloaded.
 - There is no macOS build.
@@ -33,33 +33,32 @@ To build it from source (Rust 1.100.1 and FFmpeg development libraries): [native
 
 ## What it does
 
-This describes the `dev` branch. What 0.2.0-alpha.1 does not have yet is marked **(after alpha.1)**.
+This describes 0.2.0-alpha.2. What came after it is marked **(after alpha.2)**. What changed since 0.2.0-alpha.1 is in the [release notes](native/packaging/release-notes/0.2.0-alpha.2.md).
 
 | Area | What you get |
 |---|---|
-| Editing | Insert, overwrite and append from a source monitor; ripple, roll, slip and slide, by mouse, key or trim mode; razor; lift and extract; linked picture and sound; locks and sync locks; snapping; match frame; markers; speed changes and ramps; undo for everything; shortcuts you can change. **(After alpha.1)** cut, copy, paste, paste insert and duplicate, also between projects; paste attributes; right-click menus; freeze frames, reverse and replace; dissolves, a wipe and dips you can drag, retime and change; sequence settings (size, rate, start timecode) you can change later |
-| Playback | Media decoded in the program and drawn on the graphics card; a count of dropped frames. **(After alpha.1)** full, half or quarter resolution, or chosen automatically; a full-screen picture; proxies made in the background, with one switch between them and the originals |
-| Organising | Bins with a list or thumbnails, search, relinking of offline media from a folder, nested sequences, multicam with 2 to 9 angles synced by In points, timecode, markers or sound. **(After alpha.1)** files and folders dropped from the file manager |
-| Picture | Position, scale, rotation, opacity and crop with keyframes and easing; up to 8 masks; chroma key; blend modes; adjustment clips; stabilisation. **(After alpha.1)** blur, sharpening and film grain, on clips and adjustment clips; noise reduction on clips |
-| Titles and captions | Text titles; captions from SubRip, and out as SubRip or WebVTT. **(After alpha.1)** any typeface on the computer, with outline, shadow and box; titles moved, scaled and faded like any clip; credit rolls and crawls, also from a text file or a spreadsheet; saved looks with fields to fill in; captions burned into an export |
-| Colour | Exposure, temperature, contrast, saturation; lift, gamma, gain and offset wheels; curves; hue against saturation; `.cube` looks; grade keyframes; waveform, parade, vectorscope and histogram. **(After alpha.1)** input colour for camera log, HLG and PQ footage, before the grade; secondary corrections: up to 8 a clip, each on a colour range, a window or both, with an eyedropper and a view of what is selected; tracking: a correction's window or a mask follows what it is on, by choice in size and rotation too; a correction can also hide what it selects, a face or a number plate, by a blur or a mosaic |
-| Sound | A mixer with fader, pan, mute, solo and meters per track; clip volume with keyframes; playback with the sound card as the clock. **(After alpha.1)** fades by handle; boost, de-noise, gate, EQ and compressor on clips and tracks, EQ and compressor on the master; volume and pan automation on tracks; loudness and true peak while you listen |
-| Assistant | **(After alpha.1)** A chat panel that does the work you describe on your timeline, one undo step per request, each change shown before it is made; with Claude, OpenAI, Gemini or a model on your own computer, on your own key. Claude Code, Claude Desktop and other programs that speak MCP can use the same tools in the open window, or edit a project without one (`splice mcp`). [What it can do and what it sends](docs/assistant.md) |
-| Delivery | ProRes, DNxHR and FFV1 on every machine; H.264 and HEVC ([see below](#h264-and-hevc)); SDR, or HDR masters in PQ and HLG; stereo, 5.1 or mono, normalised to a loudness target and held under a true-peak ceiling; timecode; caption files. **(After alpha.1)** a render queue that works while you edit; presets for YouTube and Vimeo, review copies and a ProRes master; picture quality or bit rate with the size to expect |
+| Editing | Insert, overwrite and append from a source monitor; ripple, roll, slip and slide, by mouse, key or trim mode; razor; lift and extract; linked picture and sound; locks and sync locks; snapping; match frame; markers; speed changes and ramps; undo for everything; shortcuts you can change. Cut, copy, paste, paste insert and duplicate, also between projects; paste attributes; right-click menus; freeze frames, reverse and replace; dissolves, wipes, pushes, slides and dips you can drag, retime and change; sequence settings (size, rate, start timecode) you can change later |
+| Playback | Media decoded in the program and drawn on the graphics card; a count of dropped frames. Full, half or quarter resolution, or chosen automatically; a full-screen picture; proxies made in the background, with one switch between them and the originals |
+| Organising | Bins with a list or thumbnails, search, relinking of offline media from a folder, nested sequences, multicam with 2 to 9 angles synced by In points, timecode, markers or sound. Files and folders dropped from the file manager |
+| Picture | Position, scale, rotation, opacity and crop with keyframes and easing; up to 8 masks; chroma key; blend modes; adjustment clips; stabilisation. Blur, sharpening, film grain, mosaic, glow and vignette, on clips and adjustment clips; noise reduction, flip, lens correction, luma key and drop shadow on clips |
+| Titles and captions | Text titles; captions from SubRip, and out as SubRip or WebVTT. Any typeface on the computer, with outline, shadow and box; titles moved, scaled and faded like any clip; credit rolls and crawls, also from a text file or a spreadsheet; saved looks with fields to fill in; captions burned into an export |
+| Colour | Exposure, temperature, contrast, saturation, vibrance, highlights and shadows; lift, gamma, gain and offset wheels; curves, five of them by hue, brightness or saturation; auto balance and matching one shot to another; `.cube` looks, saved looks, and a grade written as a `.cube`; grade keyframes; waveform, parade, vectorscope and histogram. Input colour for camera log, HLG and PQ footage, before the grade; secondary corrections: up to 8 a clip, each on a colour range, a window or both, with an eyedropper and a view of what is selected; tracking: a correction's window or a mask follows what it is on, by choice in size and rotation too; a correction can also hide what it selects, a face or a number plate, by a blur or a mosaic |
+| Sound | A mixer with fader, pan, mute, solo and meters per track; clip volume with keyframes; playback with the sound card as the clock. Fades by handle; boost, de-noise, gate, EQ and compressor on clips and tracks, EQ, compressor and limiter on the master; hum removal, de-esser, pitch, echo, reverb and limiter, heard while you drag; clips brought to one loudness, music turned down under speech, voice-over recording; volume and pan automation on tracks; loudness and true peak while you listen |
+| Assistant | A chat panel that does the work you describe on your timeline, one undo step per request, each change shown before it is made; with Claude, OpenAI, Gemini or a model on your own computer, on your own key. Claude Code, Claude Desktop and other programs that speak MCP can use the same tools in the open window, or edit a project without one (`splice mcp`). [What it can do and what it sends](docs/assistant.md) |
+| Delivery | ProRes, DNxHR and FFV1 on every machine; H.264 and HEVC ([see below](#h264-and-hevc)); SDR, or HDR masters in PQ and HLG; stereo, 5.1 or mono, normalised to a loudness target and held under a true-peak ceiling; timecode; caption files. A render queue that works while you edit; presets for YouTube and Vimeo, review copies and a ProRes master; picture quality or bit rate with the size to expect |
 | Premiere and Resolve | Opens `.prproj`, and saves back into the project it came from (keeping a copy of the original); opens Resolve `.drp` files and library projects read-only; adds new projects to a Resolve disk library; lists what did not carry over |
 | Other exchange | FCPXML, Final Cut Pro 7 XML, EDL and OpenTimelineIO in and out, with a loss report; AAF for sound post, linked or with consolidated Broadcast WAVs |
-| Camera RAW | CinemaDNG built in. Other makes need the maker's own tool, and no real file of theirs has been tried yet. **(After alpha.1)** Blackmagic RAW plays, scrubs and exports with the library you have from DaVinci Resolve or the free Blackmagic RAW installer, which Splice finds by itself; [tried with real clips of one camera](docs/camera-raw.md) on Windows |
+| Camera RAW | CinemaDNG built in. Other makes need the maker's own tool, and no real file of theirs has been tried yet. Blackmagic RAW plays, scrubs and exports with the library you have from DaVinci Resolve or the free Blackmagic RAW installer, which Splice finds by itself; [tried with real clips of one camera](docs/camera-raw.md) on Windows |
 | Safety | Autosave and crash recovery; a saved project or an export takes its place only when complete, and neither the application nor the `splice` command writes over a file the project reads |
 
-The `splice` command does the same work without a window (`splice export`, `render-frame`, `validate`, `probe`, `convert`). **(After alpha.1)** its exports carry the sequence's sound: in 0.2.0-alpha.1 `splice export` writes a silent track.
+The `splice` command does the same work without a window (`splice export`, `render-frame`, `validate`, `probe`, `convert`).
 
 ## What it lacks
 
-- **Editing:** no subclip creation; few transitions (cross dissolve, dip to black and one wipe). In 0.2.0-alpha.1 also no copy and paste of clips, and only a one-second dissolve in the menu.
-- **Playback:** 4K at 60 frames a second does not play in full on the test machine, which has only integrated graphics; a reduced playback resolution or proxies help. 0.2.0-alpha.1 has neither.
-- **Titles:** 0.2.0-alpha.1 has two typefaces, one shadow, and no movement.
-- **Sound:** no recording. An effect's new setting is heard when you let go of the control, not while you drag it. In 0.2.0-alpha.1 there are no controls for EQ, compression, noise reduction or track automation (a project that has them plays them). Sound is the least tested area: it is checked by measurement, not yet by ear.
-- **Colour and effects:** tracking follows one flat thing's place, size and rotation, not its perspective or its outline, and titles and pictures cannot follow it yet; noise reduction leaves out the frames before and after while playing. In 0.2.0-alpha.1 primaries only: no input colour for log footage, no secondaries, qualifiers or tracking, no blur or sharpening. HDR is previewed tone-mapped on an SDR display.
+- **Editing:** no subclip creation; few transitions (dissolve, wipe, push, slide and dip to a colour).
+- **Playback:** 4K at 60 frames a second does not play in full on the test machine, which has only integrated graphics; a reduced playback resolution or proxies help.
+- **Sound:** voice-over recording has not been tried with a real microphone; the order of the effects is fixed. Sound is the least tested area: it is checked by measurement, not yet by ear.
+- **Colour and effects:** tracking follows one flat thing's place, size and rotation, not its perspective or its outline, and titles and pictures cannot follow it yet; noise reduction leaves out the frames before and after while playing. The newest effects and colour tools have not been tried on a real graphics card. HDR is previewed tone-mapped on an SDR display.
 - **Assistant:** it works from no transcript, so it cannot cut by what is said unless there are captions; the chat is not saved.
 - **Delivery:** no AV1, image sequences, DCP, IMF, Dolby Vision or embedded broadcast captions. Exports waiting in the render queue are dropped, after a warning, when you quit.
 - **Also missing:** plug-ins, control surfaces, output to a reference monitor, shared projects, macOS.
@@ -69,11 +68,11 @@ Known problems and what to do about them: [docs/known-issues.md](docs/known-issu
 
 ## H.264 and HEVC
 
-The best software encoders for these, x264 and x265, are under the GPL, so Splice does not include them. It uses the first of these that opens, and **(after alpha.1)** the Export dialog says which one it will be:
+The best software encoders for these, x264 and x265, are under the GPL, so Splice does not include them. It uses the first of these that opens, and the Export dialog says which one it will be:
 
 1. **Your graphics hardware's encoder**: NVENC, AMF or Media Foundation on Windows, VAAPI or NVENC on Linux.
 2. **On Windows, Microsoft's own H.264 encoder**, which comes with Windows and needs no graphics hardware. (The "N" editions need Microsoft's Media Feature Pack.) There is no such encoder for HEVC.
-3. **(After alpha.1) Your own FFmpeg**, if it has libx264 or libx265: the one on your `PATH`, or the one named in **File > Preferences**. On Ubuntu and Debian, `sudo apt install ffmpeg` is enough. It runs as a separate program; Splice still does the sound, timecode, colour tags and file handling.
+3. **Your own FFmpeg**, if it has libx264 or libx265: the one on your `PATH`, or the one named in **File > Preferences**. On Ubuntu and Debian, `sudo apt install ffmpeg` is enough. It runs as a separate program; Splice still does the sound, timecode, colour tags and file handling.
 
 If none is there, ProRes, DNxHR and FFV1 always work.
 
@@ -83,7 +82,7 @@ Not yet, and not on a deadline. The candid comparison: [docs/can-it-replace-comm
 
 ## The reference application
 
-The repository's root holds the application the native editor is being built from: a Chromium window (Electron in its installers, Chrome, Chromium or Edge from source) talking to a Python server on `127.0.0.1` that uses FFmpeg for decoding and rendering. It is **frozen**: it serves as the reference the native editor is tested against, and is not in 0.2.0-alpha.1. It does some things the native editor does not yet (sound effects controls, AV1 and image sequences, a render queue that survives restarts, turnover packages). It opens with **Alpine Passage**, a 32-second sample sequence.
+The repository's root holds the application the native editor is being built from: a Chromium window (Electron in its installers, Chrome, Chromium or Edge from source) talking to a Python server on `127.0.0.1` that uses FFmpeg for decoding and rendering. It is **frozen**: it serves as the reference the native editor is tested against, and is not in the native editor's releases. It does some things the native editor does not yet (AV1 and image sequences, a render queue that survives restarts, turnover packages). It opens with **Alpine Passage**, a 32-second sample sequence.
 
 **Everything from here to [License](#license) is about the reference application only.**
 
@@ -94,7 +93,7 @@ The repository's root holds the application the native editor is being built fro
 A single per-user EXE that bundles Python, FFmpeg and Electron, so nothing else needs installing. It installs to `%LOCALAPPDATA%\Programs\Splice\Application` without administrator rights and adds Splice to the Start menu.
 
 - **It is not code-signed, so Windows SmartScreen will warn** before it runs.
-- **No published release has this installer**: 0.2.0-alpha.1 is the native editor. Build it with `python desktop/windows/build.py artifacts/installer` on Windows, or take the `Splice-Windows-x64` artifact from the repository's *Windows installer* workflow.
+- **No published release has this installer**: the 0.2.0 alphas are the native editor. Build it with `python desktop/windows/build.py artifacts/installer` on Windows, or take the `Splice-Windows-x64` artifact from the repository's *Windows installer* workflow.
 - It has been verified only through GitHub's `windows-latest` CI runner.
 - Your data lives in `%LOCALAPPDATA%\Splice` and is kept when you uninstall.
 
