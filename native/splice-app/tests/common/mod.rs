@@ -86,7 +86,8 @@ pub fn app(dir: &Path) -> SpliceApp {
 /// An application with its own settings folder and an optional GPU.
 pub fn app_with(dir: &Path, gpu: Option<GpuContext>) -> SpliceApp {
     let config = dir.join("config");
-    SpliceApp::new(
+    let first = !config.join("layout.ron").exists();
+    let mut app = SpliceApp::new(
         Startup {
             project: None,
             config_dir: Some(config),
@@ -96,7 +97,13 @@ pub fn app_with(dir: &Path, gpu: Option<GpuContext>) -> SpliceApp {
             alone: None,
         },
         gpu,
-    )
+    );
+    if first {
+        // (The panels are where these tests know them; tests/assistant_panel.rs has the first
+        // start's own layout.)
+        app.dock = splice_app::app::default_layout();
+    }
+    app
 }
 
 /// Waits until every queued probe has come back and been taken in.

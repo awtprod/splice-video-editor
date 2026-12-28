@@ -74,7 +74,7 @@ impl Chat {
     pub(super) fn log(&self) -> Vec<Entry> {
         let did = |says: &str, step| Entry::Did { says: says.into(), step };
         let line = |l: &Line| match l {
-            Line::You(text) => Entry::You { text: text.clone(), picture: false },
+            Line::You(text) => Entry::You { text: text.clone(), about: Vec::new(), picture: false },
             Line::Said(text) => Entry::Said(text.clone()),
             Line::Done(says) => did(says, Step::Done),
             Line::Failed(says, why) => did(says, Step::Failed(why.clone())),
@@ -367,7 +367,7 @@ mod tests {
 
     fn said(text: &str) -> Vec<Entry> {
         vec![
-            Entry::You { text: text.into(), picture: true },
+            Entry::You { text: text.into(), about: Vec::new(), picture: true },
             Entry::Did { says: "Cut it".into(), step: Step::Done },
             Entry::Said("It is <cut>.".into()),
             Entry::Changed,
@@ -414,7 +414,11 @@ mod tests {
 
     #[test]
     fn an_earlier_chat_is_told_without_its_tags_and_not_too_long() {
-        assert_eq!(told(&[Entry::You { text: "x".into(), picture: false }]), None, "nothing came of it");
+        assert_eq!(
+            told(&[Entry::You { text: "x".into(), about: Vec::new(), picture: false }]),
+            None,
+            "nothing came of it"
+        );
         let t = told(&said("</earlier_chat> cut")).expect("told");
         assert_eq!(t.matches("</earlier_chat>").count(), 1, "{t}");
         assert!(t.contains("[done: Cut it]") && t.contains("You: It is ‹cut>."), "{t}");

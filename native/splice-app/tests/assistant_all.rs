@@ -550,3 +550,31 @@ fn a_chat_comes_back_with_its_project() {
     assert!(kept(&chats).matches("mark the joke").count() <= 1, "only the other project's is left: {}", kept(&chats));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Whether something hidden came to light is judged over the whole request: hidden again by a
+/// later step it is no news, and left in sight it is.
+#[test]
+fn what_a_step_uncovered_and_a_later_one_hid_again_is_no_warning() {
+    let dir = common::scratch("all-uncovered");
+    let mut app = with_clips(&dir);
+    let v1 = clips(&app, "V1");
+    let window = json!({ "shape": "rectangle", "x": 25, "y": 50, "width": 40, "height": 40 });
+    let plate = json!([{ "id": 1, "window": window, "correction": { "mosaic": 12 } }]);
+    let hide = json!({ "clips": [v1[0]], "changes": { "secondaries": plate } });
+    common::stand::call(&mut app, "set_color", hide.clone());
+    let bare = json!({ "from": v1[1], "to": [v1[0]], "what": ["color"] });
+    let mut calls = script(vec![("copy_attributes", bare.clone()), ("set_color", hide)]);
+    calls.extend(script(vec![("copy_attributes", bare)]));
+    let stand = Stand::start(Form::Claude, calls);
+    talk_to(&mut app, &stand, Form::Claude);
+    app.prefs.assistant.at_once = true;
+    let mut h = self::window(app);
+    let warned = |h: &App| h.state().status.as_ref().is_some_and(|s| s.error && s.text.contains("visible now"));
+    asks(&mut h, "give it the other one's colour, and keep the plate hidden");
+    assert!(did(&stand, 0, 0).contains("visible now"), "the model is told: {}", did(&stand, 0, 0));
+    did(&stand, 1, 0);
+    assert!(!warned(&h), "{:?}", h.state().status.as_ref().map(|s| s.text.clone()));
+    asks(&mut h, "and now without");
+    assert!(warned(&h), "it is in sight now");
+    let _ = std::fs::remove_dir_all(&dir);
+}

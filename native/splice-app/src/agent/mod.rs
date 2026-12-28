@@ -22,6 +22,7 @@ pub mod fields;
 pub mod files;
 pub mod folders;
 pub mod http;
+pub mod ideas;
 pub mod keys;
 pub mod look;
 pub mod panel;
@@ -32,6 +33,7 @@ pub mod shelf;
 pub mod tools;
 pub mod window;
 pub mod wire;
+pub mod words;
 
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, OnceLock};
@@ -111,6 +113,8 @@ pub enum Step {
 pub enum Entry {
     You {
         text: String,
+        /// What the user pointed at with it.
+        about: Vec<String>,
         picture: bool,
     },
     /// The model's words.
@@ -216,8 +220,14 @@ pub struct Agent {
     pub(crate) theirs: bool,
     /// The sequence the request is about: the nests that were open, from the outside in.
     open: Vec<MediaId>,
+    /// What the user pointed at with it.
+    about: Vec<ideas::Pointed>,
+    /// The last request was neither stopped nor failed: what was written meanwhile may follow.
+    well: bool,
     /// The request has changed something, or tried to: its undo step is begun.
     stepped: bool,
+    /// The project before each of its steps that uncovered something hidden.
+    pub(crate) unsure: Vec<splice_model::ValidProject>,
     /// How many undo steps its changes are: more than one where the user's own came between.
     parts: usize,
     /// Where it may read, and write new files, without asking again.
@@ -333,6 +343,7 @@ impl Agent {
         self.theirs = false;
         self.arriving = false;
         self.folders = Folders::default();
+        self.view.next.clear();
     }
 
     fn note(&mut self, text: impl Into<String>, error: bool) {
@@ -397,6 +408,8 @@ impl SpliceApp {
         let p = self.doc.project().clone();
         self.see_theirs();
         let mut words = format!("{}\n\n{text}", self.editor_state());
+        self.agent.about = std::mem::take(&mut self.agent.view.about);
+        let about = self.agent.about.iter().map(|a| a.label.clone()).collect();
         // (A chat from before, or another model's.)
         if let Some(earlier) = shelf::told(&self.agent.log).filter(|_| self.agent.talk.is_empty()) {
             words = format!("{earlier}\n{words}");
@@ -404,7 +417,7 @@ impl SpliceApp {
         let open = self.open_sequence();
         let a = &mut self.agent;
         (a.open, a.theirs, a.parts) = (open, false, 0);
-        a.log.push(Entry::You { text: text.into(), picture });
+        a.log.push(Entry::You { text: text.into(), about, picture });
         a.all_allowed = false;
         a.rounds = 0;
         a.stepped = false;
@@ -432,6 +445,9 @@ impl SpliceApp {
         });
         if self.selection.len() > named.len() {
             v["selectedInAll"] = json!(self.selection.len());
+        }
+        if !self.agent.view.about.is_empty() {
+            v["userPointsAt"] = self.agent.view.about.iter().map(|a| a.what.clone()).collect();
         }
         if !self.agent.talk.is_empty() {
             v["userChangedTheProject"] = json!(self.agent.theirs);
@@ -527,16 +543,19 @@ impl SpliceApp {
     /// Ends the user's request, with a failure to show if there was one.
     fn end_request(&mut self, trouble: Option<(String, bool)>) {
         self.see_theirs();
+        self.judge_uncovered();
         let a = &mut self.agent;
         a.phase = Phase::Idle;
         a.speaking = false;
         a.again = None;
+        a.well = trouble.is_none();
         if let Some((text, settings)) = trouble {
             // (A message that got no answer is there to be sent again.)
             if let Some(Entry::You { text, .. }) = a.log.last() {
                 a.talk.pop_if(|m| matches!(m, Message::User { .. }));
                 if a.view.draft.is_empty() {
                     a.view.draft = text.clone();
+                    a.view.about = std::mem::take(&mut a.about);
                 }
             }
             a.log.push(Entry::Note { text, error: true, settings });
@@ -545,6 +564,29 @@ impl SpliceApp {
             a.log.push(Entry::Changed);
         }
         self.keep_chat(false);
+    }
+
+    /// What was written while it worked: sent now, or after a stop or a failure back in the field.
+    fn send_next(&mut self) {
+        if self.agent.view.next.is_empty() {
+            return;
+        }
+        if self.agent.well {
+            let next = self.agent.view.next.remove(0);
+            let about = std::mem::replace(&mut self.agent.view.about, next.about.clone());
+            self.agent.view.trouble = self.tell_assistant(&next.text, next.attach).err();
+            self.agent.view.about = about;
+            if self.agent.view.trouble.is_none() {
+                return;
+            }
+            self.agent.view.next.insert(0, next);
+        }
+        let v = &mut self.agent.view;
+        for n in std::mem::take(&mut v.next).into_iter().rev() {
+            v.draft = [n.text, std::mem::take(&mut v.draft)].join("\n").trim_end().to_string();
+            v.about.extend(n.about);
+            v.attach |= n.attach;
+        }
     }
 
     /// Whether the last request's changes are what an undo would take back now.
@@ -581,6 +623,7 @@ impl SpliceApp {
         }
         self.agent.note(note, false);
         self.end_request(None);
+        self.agent.well = false;
     }
 
     /// Answers the calls of a round that were not run.
@@ -662,6 +705,7 @@ impl SpliceApp {
             return self.other_sequence();
         }
         match &mut self.agent.phase {
+            Phase::Idle if !held => self.send_next(),
             Phase::Idle => {}
             Phase::Attaching(rx, words) => match rx.try_recv() {
                 Err(TryRecvError::Empty) => {}

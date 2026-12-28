@@ -98,6 +98,7 @@ pub mod transitions;
 pub mod trim;
 pub mod typing;
 pub mod voice;
+pub mod workspace;
 pub mod writer;
 
 pub use app::{SpliceApp, Startup};

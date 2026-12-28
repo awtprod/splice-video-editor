@@ -338,6 +338,8 @@ pub struct SpliceApp {
     pub keymap: Arc<Keymap>,
     pub keymap_text: String,
     pub dock: DockState<Tab>,
+    /// The panel to bring to the front when the panels are drawn.
+    pub(crate) to_front: Option<Tab>,
     pub gpu: Option<GpuContext>,
     pub prober: Prober,
     /// What probing found, by media item.
@@ -504,8 +506,10 @@ pub struct Startup {
 impl SpliceApp {
     /// Brings a panel to the front of its group.
     pub fn show_tab(&mut self, tab: Tab) {
-        if let Some(path) = self.dock.find_tab(&tab) {
-            let _ = self.dock.set_active_tab(path);
+        match self.dock.find_tab(&tab) {
+            Some(path) => drop(self.dock.set_active_tab(path)),
+            // (From inside a panel: once they are drawn.)
+            None => self.to_front = Some(tab),
         }
     }
 
@@ -534,7 +538,7 @@ impl SpliceApp {
             .map(crate::queue::with_panel)
             .map(with_assistant)
             .filter(|d| Tab::ALL.iter().all(|t| d.find_tab(t).is_some()))
-            .unwrap_or_else(default_layout);
+            .unwrap_or_else(|| crate::workspace::layout(prefs.classic));
         let renderer: Box<dyn ProgramRenderer> = if gpu.is_some() {
             Box::new(crate::engine::EngineRenderer::new(prefs.cache_mib / 2))
         } else {
@@ -629,6 +633,7 @@ impl SpliceApp {
             automation: Default::default(),
             sound_fx: Default::default(),
             agent: Default::default(),
+            to_front: None,
             proxies,
             drops: Default::default(),
             raw_again: Default::default(),
@@ -1571,6 +1576,7 @@ impl SpliceApp {
                 .show_leaf_collapse_buttons(false)
                 .show_inside(ui, &mut Tabs { app: self });
             self.dock = dock;
+            self.after_panels();
         });
         self.proxies_frame(&ctx);
         self.drops_frame(&ctx);
@@ -2014,11 +2020,7 @@ impl SpliceApp {
                     }
                 }
                 ui.separator();
-                if ui.button("Reset layout").clicked() {
-                    self.dock = default_layout();
-                    self.save_layout();
-                    ui.close();
-                }
+                self.workspace_menu(ui);
                 if ui.button("Proxies…").clicked() {
                     self.open_proxies();
                     ui.close();

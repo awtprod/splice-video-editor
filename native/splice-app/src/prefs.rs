@@ -62,6 +62,8 @@ pub struct Prefs {
     /// Looks saved for titles.
     #[serde(deserialize_with = "crate::title_looks::read")]
     pub title_looks: Vec<crate::title_looks::Look>,
+    /// The panels are laid out without a column for the assistant.
+    pub classic: bool,
     /// Which model the assistant talks to, and what it may do.
     #[serde(deserialize_with = "crate::agent::service::read")]
     pub assistant: crate::agent::service::Settings,
@@ -95,6 +97,7 @@ impl Default for Prefs {
             proxy_halvings: 1,
             proxies_on_import: Default::default(),
             title_looks: Vec::new(),
+            classic: false,
             assistant: Default::default(),
         }
     }
