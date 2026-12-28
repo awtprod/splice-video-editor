@@ -1442,6 +1442,49 @@ fn an_export_that_failed_is_kept_until_it_is_made_or_taken_off() {
     assert!(h.state().queue.jobs.is_empty());
 }
 
+/// An export failed, and another one has made its file since: there is nothing left to try again, now
+/// or at the next start. One that failed to make another file stays.
+#[test]
+fn a_failed_export_whose_file_another_one_made_is_over() {
+    let _serial = serial();
+    let dir = common::scratch("queue-made-by-another");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    cut(&mut app, &clip(), 1);
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    let (late, other) = (settings(&dir, "late"), settings(&dir, "other"));
+    for s in [&late, &other] {
+        h.state_mut().queue_export(s.clone()).unwrap();
+        std::fs::write(&s.path, "somebody else's").unwrap();
+    }
+    step_until(&mut h, "both are refused", |a| a.queue.unfinished() == 0);
+    step_until(&mut h, "both are kept", |_| kept_files(&dir).len() == 2);
+    std::fs::remove_file(&late.path).unwrap();
+    h.state_mut().queue_export(late.clone()).unwrap();
+    exported(&mut h, "the second try", |_| ());
+    assert_eq!(frames(&late.path), "12");
+    let left: Vec<_> = h.state().queue.jobs.iter().map(|j| (j.settings.path.clone(), j.state.clone())).collect();
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert!(matches!(&left[0], (p, State::Failed(..)) if *p == other.path), "{left:?}");
+    assert!(matches!(&left[1], (p, State::Done(..)) if *p == late.path), "{left:?}");
+    step_until(&mut h, "one is kept", |_| kept_files(&dir).len() == 1);
+    h.state_mut().request_quit();
+    steps(&mut h, 3);
+    drop(h);
+    let (app, rs) = next_run(&dir);
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    step_until(&mut h, "they are read", |a| !a.queue.jobs.is_empty());
+    steps(&mut h, 2);
+    let left: Vec<_> = h.state().queue.jobs.iter().map(|j| j.settings.path.clone()).collect();
+    assert_eq!(left, std::slice::from_ref(&other.path));
+    // The same of one left from last time: made by a new export, it is not offered again.
+    cut(h.state_mut(), &clip(), 1);
+    std::fs::remove_file(&other.path).unwrap();
+    h.state_mut().queue_export(other.clone()).unwrap();
+    exported(&mut h, "a new export of the other", |_| ());
+    assert_eq!(h.state().queue.jobs.len(), 1);
+    step_until(&mut h, "nothing is left to keep", |_| kept_files(&dir).is_empty());
+}
+
 /// Files that cannot be read are put aside and named, the last three of them; one that a newer
 /// Splice wrote is not damaged: it stays as it is, and that is said.
 #[test]

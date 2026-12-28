@@ -110,6 +110,11 @@ impl Job {
         matches!(self.state, State::Failed(..))
     }
 
+    /// Whether it was to make `path`, was tried and is not made.
+    fn wanted_in_vain(&self, path: &Path) -> bool {
+        (self.failed() || self.state == State::Kept && self.earlier.is_some()) && same_file(&self.settings.path, path)
+    }
+
     /// Whether the next run is to have it when this one ends now: until it is made, or the user
     /// cancels it or takes it off.
     pub(crate) fn remains(&self) -> bool {
@@ -405,6 +410,10 @@ impl SpliceApp {
                     (state, Dialog::ExportDone(e, Vec::new(), false))
                 }
             };
+            if let Some(path) = &written {
+                // One that failed to make this very file, now or last time, has nothing left to do.
+                self.queue.jobs.retain(|j| !j.wanted_in_vain(path));
+            }
             if let Some(job) = self.queue.jobs.iter_mut().find(|j| j.state == State::Running) {
                 job.state = state;
                 if let Some(path) = written {
