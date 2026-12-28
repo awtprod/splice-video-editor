@@ -242,6 +242,8 @@ pub enum Command {
     },
     /// Track what a mask or a correction's window is on, or change its track.
     Track(crate::tracking::TrackEdit),
+    /// Go along with a track of another clip, or no more.
+    Follow(crate::following::FollowEdit),
     CopyGrade(ClipId),
     /// One of the pastes of copied clips, and which clips another window copied since.
     Paste(Action, Option<u64>),
@@ -851,7 +853,7 @@ impl SpliceApp {
                 self.refuse_keys_off_clip(&id, |clip| fx.apply(clip))?;
                 let at = self.moving_at(&id);
                 self.edit(|p, c, _| {
-                    crate::grade::edit_clip(p, &id, c, |clip| {
+                    crate::following::edit_masks(p, &id, c, |clip| {
                         let was = clip.clone();
                         fx.apply(clip);
                         track::note_moved(&was, clip, at);
@@ -866,6 +868,7 @@ impl SpliceApp {
             Command::Analyse(id) => self.analyse(&id)?,
             Command::CancelAnalysis(id) => self.cancel_analysis(&id)?,
             Command::Track(e) => self.track_edit(e)?,
+            Command::Follow(e) => self.follow_edit(e)?,
             Command::AutoColour(id) => self.auto_colour(&id)?,
             Command::MatchColour { clip, to } => self.match_colour(&clip, &to)?,
             Command::StopBalance => self.stop_balance(),

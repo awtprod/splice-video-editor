@@ -650,6 +650,7 @@ fn clip(value: Value, ctx: &mut Ctx, index: usize, prefix: &str) -> Result<Clip>
         effects: f.typed("effects"),
         finish,
         denoise: f.typed("denoise"),
+        follow: f.typed("follow"),
         raw_settings: f.typed("rawSettings"),
         audio_fx: f.typed("audioFx"),
         channel_map: f.string("channelMap").map(|c| ChannelMap::parse(&c)),
@@ -1236,6 +1237,7 @@ fn clip_value(c: &Clip, project: &Project) -> Value {
         o.put("finish", fo.finish());
     }
     o.opt("denoise", &c.denoise);
+    o.opt("follow", &c.follow);
     o.opt("rawSettings", &c.raw_settings);
     o.opt("audioFx", &c.audio_fx);
     o.opt("channelMap", &c.channel_map);

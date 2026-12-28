@@ -1428,8 +1428,10 @@ fn keep_tracks(was: &Value, now: &mut Value) {
         let Some(w) = w else { continue };
         let (w, n) = if n["window"].is_object() { (&w["window"], &mut n["window"]) } else { (w, n) };
         let place = ["shape", "x", "y", "width", "height"].iter().all(|k| w[*k] == n[*k]);
-        if place && w["track"].is_object() && n["track"].is_null() {
-            n["track"] = w["track"].clone();
+        for k in ["track", "follow"] {
+            if place && w[k].is_object() && n[k].is_null() {
+                n[k] = w[k].clone();
+            }
         }
     }
 }

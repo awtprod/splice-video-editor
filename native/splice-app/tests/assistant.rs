@@ -958,6 +958,9 @@ fn every_editing_tool_does_its_work() {
     go(&mut app, "set_keyframes", json!({ "clip": v[1], "value": "opacity", "keys": [] }));
     let e = try_call(&mut app, "set_keyframes", &json!({ "clip": v[1], "value": "sharpness", "keys": keys }));
     assert!(e.as_ref().is_err_and(|e| e.contains("finish.sharpen.amount")), "{e:?}");
+    // (Nothing is tracked here, and only the user can do that; tests/following.rs has one that is.)
+    let e = try_call(&mut app, "follow_track", &json!({ "clip": v[1], "to": v[0] }));
+    assert!(e.as_ref().is_err_and(|e| e.contains("Nothing on the timeline is tracked")), "{e:?}");
     go(&mut app, "stabilize", json!({ "clip": v[1], "on": true, "smoothing": 30 }));
     go(&mut app, "stabilize", json!({ "clip": v[1], "on": false }));
     go(&mut app, "reduce_noise", json!({ "clip": v[1], "on": true }));
@@ -1056,6 +1059,10 @@ fn every_editing_tool_does_its_work() {
     let placed = go(&mut app, "add_clip", json!({ "media": both, "mode": "overwrite", "at": 20.0, "track": "V1" }));
     let cam = placed["clips"][0]["id"].clone();
     assert_eq!(placed["clips"][0]["start"].as_f64().map(f64::round), Some(20.0), "{placed}");
+    // (A multicam clip has none itself: it is made of the camera it shows.)
+    go(&mut app, "set_subclip", json!({ "clip": cam, "name": "First camera" }));
+    let part = app.doc.project().media.iter().find(|m| m.name == "First camera").expect("made").clone();
+    assert_eq!(part.parent_media_id.as_deref(), Some(media[0].as_str()), "{part:?}");
     go(&mut app, "switch_angle", json!({ "at": 21.0, "angle": 2 }));
     go(
         &mut app,
@@ -1083,8 +1090,8 @@ fn every_editing_tool_does_its_work() {
     assert!(refused.borrow().is_empty(), "{:#?}", refused.borrow());
     let all: std::collections::HashSet<&str> =
         tools::tools().iter().filter(|t| t.kind == tools::Kind::Change).map(|t| t.name).collect();
-    // (What is measured first has tests of its own.)
-    used.extend(["balance_color", "normalize_sound", "duck_music"]);
+    // (What is measured or tracked first has tests of its own.)
+    used.extend(["balance_color", "normalize_sound", "duck_music", "follow_track"]);
     let missing: Vec<_> = all.difference(&used).collect();
     assert!(missing.is_empty(), "not tried here: {missing:?}");
     let _ = std::fs::remove_dir_all(&dir);

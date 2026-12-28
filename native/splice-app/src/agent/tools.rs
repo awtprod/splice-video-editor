@@ -490,6 +490,7 @@ pub fn offered(c: &Command) -> Offer {
         Command::Analyse(_) => Tool("stabilize"),
         Command::CancelAnalysis(_) => No("a progress bar's button"),
         Command::Key { .. } => Tool("set_keyframes"),
+        Command::Follow(_) => Tool("follow_track"),
         Command::Track(_) => No("it begins with a point on the picture that the user gives"),
         Command::AutoColour(_) | Command::MatchColour { .. } => Tool("balance_color"),
         Command::StopBalance => No("a progress bar's button"),

@@ -144,7 +144,9 @@ impl SpliceApp {
         let project = self.doc.root_project()?;
         let base = self.doc.base_dir().map(Path::to_path_buf);
         let shown = foreign.path.display().to_string();
+        let store = self.shared_stabilizer().store().clone();
         self.interchange = Some(crate::interchange::Job::spawn(format!("Saving {shown}"), move || {
+            let (project, _) = crate::following::without_tracks(&project, base.as_deref(), store);
             Outcome::PremiereSaved(crate::interchange::save_premiere_checked(
                 &project,
                 &foreign.path,
@@ -204,7 +206,8 @@ impl SpliceApp {
                 if let Some(f) = self.doc.foreign.as_mut().filter(|f| f.path == saved.path) {
                     f.disk = Some(saved.disk);
                 }
-                let lost = self.inputs_not_carried();
+                let mut lost = self.inputs_not_carried();
+                lost.extend(crate::following::written_as_keyframes(self.doc.project()));
                 if !lost.is_empty() {
                     self.dialog = Some(Dialog::Notes("What Premiere does not get".into(), lost));
                 }

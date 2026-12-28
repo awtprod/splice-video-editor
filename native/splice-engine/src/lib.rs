@@ -17,6 +17,7 @@ pub mod denoise;
 pub mod effects;
 pub mod export;
 pub mod finish;
+pub mod follow;
 pub mod fonts;
 pub mod geometry;
 mod glyph_cost;

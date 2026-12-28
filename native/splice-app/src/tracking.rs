@@ -457,6 +457,10 @@ impl SpliceApp {
         let p = self.doc.project().clone();
         let Some(clip) = p.clip(id).cloned() else { return };
         let Some(mask) = target.of(&clip) else { return };
+        self.follow_ui(ui, id, Some(target));
+        if mask.follow.is_some() {
+            return;
+        }
         let name = name_of(&clip, target);
         let fresh = |l: &Look| ValidProject::ptr_eq(&l.project, &p) && l.clip == *id && l.target == target;
         if !self.tracking.look.as_ref().is_some_and(fresh) {

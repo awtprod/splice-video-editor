@@ -1110,6 +1110,7 @@ impl SpliceApp {
             self.inspector.clip = None;
         }
         self.sound_ui(ui, &clip);
+        self.follow_ui(ui, &id, None);
         if ui.button("Reset position").clicked() {
             self.pending.push(Command::ResetPosition(id.clone()));
             self.inspector.clip = None;

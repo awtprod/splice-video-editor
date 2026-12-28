@@ -1,0 +1,478 @@
+//! Titles, pictures and masks that go along with another clip's track
+//! ([`splice_model::follow`]). [`plans`] finds what a layer follows and where that clip is in its
+//! file; [`thing`] says where the tracked mask lies on the frame. The renderer moves the layer
+//! before anything of it is drawn ([`crate::Engine`], monitor and export alike), and [`baked`]
+//! asks the same of every frame for keyframes that say it without the track.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use splice_media::{FrameIndex, VideoDecoder, VideoOptions};
+use splice_model::follow::{self as model, Follow, Moved, Thing};
+use splice_model::schema::{Clip, ClipKind, Keyframe, Media};
+use splice_model::track::{Pose, Target};
+use splice_model::{ClipId, MediaId, Project, Time};
+use splice_render::Affine;
+use splice_render::looks::Lens;
+
+use crate::geometry::{moved_affine, title_affine};
+use crate::plan::{self, LayerPlan, Pick, TransformValues};
+use crate::track::{Shown, TrackPlan, affine, pose_of};
+
+/// Why something that follows stands still.
+pub const GONE: &str = "what this follows is gone (its clip, the mask or the track): \
+    it is where you set it. Choose something else to follow, or stop following";
+/// How many clips may follow one another.
+const DEEP: usize = 8;
+
+/// Where the clip whose track is followed is in its file, and how it lies on the frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThingPlan {
+    pub clip: ClipId,
+    pub media: MediaId,
+    pub time: Time,
+    pub pick: Pick,
+    /// The clip's own place, and what it follows itself.
+    pub transform: TransformValues,
+    pub follow: Option<Box<FollowPlan>>,
+    pub flip: [bool; 2],
+    pub lens: Option<Lens>,
+    /// The mask as the user set it: middle, size and angle (as [`splice_render::Mask`] has them).
+    pub mask: [f64; 5],
+    pub track: TrackPlan,
+    pub stabilize: Option<crate::effects::StabilizePlan>,
+}
+
+/// What a layer, or a mask or window of it, follows at one frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FollowPlan {
+    /// `None`: the layer itself. Else the mask or window, and which of the drawn masks it is.
+    pub what: Option<(Target, Option<usize>)>,
+    pub follow: Follow,
+    pub thing: ThingPlan,
+    /// What the thing did, once the renderer has seen its picture.
+    pub now: Option<Moved>,
+}
+
+/// The tracked clip, or the piece of it (it may have been cut) that shows its file at `frame`; else
+/// the nearest frame of it.
+fn piece(p: &Project, f: &Follow, frame: i64) -> Option<(Arc<Clip>, MediaId, Shown, i64)> {
+    let has = |c: &Clip| f.target().of(c).is_some_and(|m| m.track.is_some());
+    let own = p.clip(&f.clip)?;
+    let shown = |c: &Arc<Clip>| {
+        let (s, m) = Shown::of(p, &c.id).ok()?;
+        has(c).then(|| (c.clone(), m.id.clone(), s))
+    };
+    let within = |s: &Shown| (s.frames.0..s.frames.1).contains(&frame);
+    let first = shown(own);
+    if let Some((c, m, s)) = first.clone().filter(|(.., s)| within(s)) {
+        return Some((c, m, s, frame));
+    }
+    let time = p.frame_rate.frames(frame);
+    let near = |c: &&Arc<Clip>| {
+        c.id != own.id && c.media_id == own.media_id && has(c) && {
+            // (Its transitions show a little more: a second's margin, then asked for exactly.)
+            let more = Time::from_secs(1).max(c.transition_before.unwrap_or(Time::ZERO));
+            c.start - more <= time && time < c.end() + more
+        }
+    };
+    if let Some((c, m, s)) = p.clips.iter().filter(near).filter_map(shown).find(|(.., s)| within(s)) {
+        return Some((c, m, s, frame));
+    }
+    let (c, m, s) = first?;
+    let at = frame.clamp(s.frames.0, (s.frames.1 - 1).max(s.frames.0));
+    Some((c, m, s, at))
+}
+
+/// The thing `f` follows, at timeline `frame`; `None` when it is gone.
+pub(crate) fn thing_plan(p: &Project, f: &Follow, frame: i64, deep: usize) -> Option<ThingPlan> {
+    let (c, media, shown, frame) = piece(p, f, frame)?;
+    let target = f.target();
+    let mask = target.of(&c)?;
+    let (time, before) = shown.source(frame);
+    let pick = if before { Pick::Before } else { Pick::AtOrBefore };
+    let step = p.frame_rate.frame().as_secs_f64();
+    let local = (p.frame_rate.frames(frame) - c.start).as_secs_f64();
+    let drawn = match target {
+        Target::Mask(n) => crate::effects::render_mask(&crate::effects::mask_at(&c, n, mask, local, step)),
+        Target::Window(id) => crate::secondary::window_at(&c, id, mask, local),
+    };
+    let item = c.media_id.as_deref().and_then(|m| p.media_by_id(m));
+    let chain = item.map(|m| plan::media_chain(p, m)).unwrap_or_default();
+    let finish = crate::finish::at(&c, &chain, local, 0);
+    let follow = c.follow.as_ref().filter(|_| deep < DEEP).and_then(|f| {
+        let thing = thing_plan(p, f, frame, deep + 1)?;
+        Some(Box::new(FollowPlan { what: None, follow: f.clone(), thing, now: None }))
+    });
+    Some(ThingPlan {
+        media,
+        time,
+        pick,
+        transform: plan::transform_at(&c, local),
+        follow,
+        flip: finish.as_ref().map_or([false; 2], |f| f.flip),
+        lens: finish.and_then(|f| f.lens),
+        mask: [drawn.x, drawn.y, drawn.w, drawn.h, drawn.angle],
+        track: TrackPlan::of(target, None, mask.track.as_ref()?, time, pick),
+        stabilize: crate::effects::effects_at(&c, local, step).and_then(|e| e.stabilize),
+        clip: c.id.clone(),
+    })
+}
+
+/// What clip `c` and its masks and windows follow at timeline `time`; `gone` is told when something
+/// follows what is not there.
+pub(crate) fn plans(p: &Project, c: &Clip, time: Time, gone: &mut dyn FnMut()) -> Vec<FollowPlan> {
+    let all = model::all_of(c);
+    if all.is_empty() {
+        return Vec::new();
+    }
+    let frame = p.frame_rate.frame_round(time);
+    let masks = c.effects.as_ref().and_then(|e| e.masks.as_ref());
+    let on = |n: usize| masks.and_then(|m| m.get(n)).is_some_and(|m| m.enabled != Some(false));
+    let mut out = Vec::new();
+    for (what, f) in all {
+        let Some(thing) = thing_plan(p, f, frame, 0) else {
+            gone();
+            continue;
+        };
+        let what = what.map(|t| match t {
+            Target::Mask(n) => (t, on(n).then(|| (0..n).filter(|n| on(*n)).count())),
+            Target::Window(_) => (t, None),
+        });
+        out.push(FollowPlan { what, follow: f.clone(), thing, now: None });
+    }
+    out
+}
+
+/// What of a file says where a mask in its picture is: the picture's size, how wide its samples
+/// are, and how it is stabilised at the frame.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Seen {
+    pub size: (u32, u32),
+    pub par: f64,
+    pub held: Option<Affine>,
+}
+
+/// A picture's pixels, on the frame's.
+fn on_frame(t: &TransformValues, flip: [bool; 2], seen: &Seen, (w, h): (u32, u32)) -> Affine {
+    let (iw, ih) = seen.size;
+    crate::render::mirror(flip, iw, ih).then(moved_affine(iw, ih, seen.par, w, h, t))
+}
+
+/// The size a map gives, and how far it turns (degrees, clockwise) what it does not mirror.
+fn size_and_turn(m: &Affine) -> (f64, f64) {
+    ((m.a * m.e - m.b * m.d).abs().sqrt(), m.d.atan2(m.a).to_degrees())
+}
+
+/// Where the thing is on a frame of `frame` pixels. `transform`: where its clip is.
+pub(crate) fn thing(t: &ThingPlan, seen: &Seen, transform: &TransformValues, frame: (u32, u32)) -> Thing {
+    let (w, h) = (f64::from(seen.size.0.max(1)), f64::from(seen.size.1.max(1)));
+    let aspect = w * seen.par / h;
+    let held = seen.held.map(|a| pose_of(&a, seen.size.0, seen.size.1));
+    let [x, y, mw, mh, angle] = t.mask;
+    let middle = t.track.drawn(held.as_ref(), aspect).map([x, y], aspect);
+    // (How large it is and how it is turned, whether the mask itself follows that or not.)
+    let whole = TrackPlan { scale: true, rotation: true, ..t.track.clone() }.drawn(held.as_ref(), aspect);
+    let [u, v] = t.lens.map_or(middle, |l| {
+        let (u, v) = l.result(middle[0], middle[1], aspect);
+        [u, v]
+    });
+    // (In square samples, so that the map only scales, turns and mirrors.)
+    let map = Affine::scale(1.0 / seen.par, 1.0).then(on_frame(transform, t.flip, seen, frame));
+    let (px, py) = map.apply(u * w * seen.par, v * h);
+    let (large, _) = size_and_turn(&map);
+    let side = (mw * aspect * mh).max(1e-12).sqrt() * whole.scale;
+    let mirrored = t.flip[0] != t.flip[1];
+    let own = (angle + whole.rotation).to_degrees();
+    let turned = if mirrored { -own } else { own } + if t.flip[1] { 180.0 } else { 0.0 };
+    let (fw, fh) = (f64::from(frame.0.max(1)), f64::from(frame.1.max(1)));
+    Thing { at: [px / fw, py / fh], size: side * h * large / fh, turn: turned + transform.rotation }
+}
+
+/// A place taken along.
+pub(crate) fn placed(own: &TransformValues, by: &Moved, (w, h): (u32, u32)) -> TransformValues {
+    let aspect = f64::from(w.max(1)) / f64::from(h.max(1));
+    let [x, y] = by.map([0.5 + own.x / 100.0, 0.5 + own.y / 100.0], aspect);
+    TransformValues {
+        scale: own.scale * by.scale,
+        x: (x - 0.5) * 100.0,
+        y: (y - 0.5) * 100.0,
+        rotation: own.rotation + by.turn,
+    }
+}
+
+/// How a mask is moved in its own picture, whose pixels (`size`, `par` wide) lie on the frame by
+/// `map`, when it goes along on the frame. `middle`: the mask's, fractions of the picture.
+pub(crate) fn in_picture(
+    by: &Moved,
+    middle: [f64; 2],
+    map: &Affine,
+    (size, par): ((u32, u32), f64),
+    (w, h): (u32, u32),
+) -> Option<Pose> {
+    let (iw, ih) = (f64::from(size.0.max(1)), f64::from(size.1.max(1)));
+    let (fw, fh) = (f64::from(w.max(1)), f64::from(h.max(1)));
+    let (sin, cos) = by.turn.to_radians().sin_cos();
+    let s = by.scale;
+    let on = Affine::translate(-by.from[0] * fw, -by.from[1] * fh)
+        .then(Affine { a: s * cos, b: -s * sin, c: 0.0, d: s * sin, e: s * cos, f: 0.0 })
+        .then(Affine::translate(by.to[0] * fw, by.to[1] * fh));
+    // (Square samples.)
+    let map = Affine::scale(1.0 / par, 1.0).then(*map);
+    let all = map.then(on).then(map.inverse()?);
+    let (scale, turn) = size_and_turn(&all);
+    let (x, y) = all.apply(middle[0] * iw * par, middle[1] * ih);
+    Some(Pose { anchor: middle, at: [x / iw / par, y / ih], scale, rotation: turn.to_radians() })
+}
+
+/// The same for a layer's own mask or window, as it is drawn.
+pub(crate) fn move_mask(m: &mut splice_render::Mask, pose: &Pose, aspect: f64) -> Affine {
+    crate::track::move_mask(m, pose, aspect);
+    affine(pose, aspect)
+}
+
+impl LayerPlan {
+    /// What the layer itself did with what it follows (`None`: it follows nothing, or that is gone).
+    pub(crate) fn went(&self) -> Option<Moved> {
+        self.follows.iter().find(|f| f.what.is_none()).and_then(|f| f.now)
+    }
+}
+
+// ---------------------------------------------------------------- without a renderer: keyframes
+
+/// The files whose tracks are followed, opened once each.
+pub struct Files<'a> {
+    find: &'a dyn Fn(&Media) -> Option<PathBuf>,
+    store: Option<crate::stabilize::Store>,
+    open: HashMap<PathBuf, Arc<File>>,
+    /// The stabilisations read, by file, stream and settings: the first frame and what each is moved by.
+    held: HashMap<(PathBuf, String, String), Held>,
+}
+
+type Held = Arc<(u64, Vec<Affine>)>;
+
+struct File {
+    size: (u32, u32),
+    par: f64,
+    index: Arc<FrameIndex>,
+    start: Time,
+    print: String,
+}
+
+impl<'a> Files<'a> {
+    /// `find`: the original of a media item. `store`: where stabilisations are kept.
+    pub fn new(find: &'a dyn Fn(&Media) -> Option<PathBuf>, store: Option<crate::stabilize::Store>) -> Files<'a> {
+        Files { find, store, open: HashMap::new(), held: HashMap::new() }
+    }
+
+    fn file(&mut self, p: &Project, media: &str) -> Result<(PathBuf, Arc<File>), String> {
+        let m = p.media_by_id(media).ok_or(GONE)?;
+        let path = (self.find)(m).ok_or_else(|| format!("{} is offline: relink it first.", m.name))?;
+        if let Some(f) = self.open.get(&path) {
+            return Ok((path, f.clone()));
+        }
+        let failed = |e: String| format!("{}: {e}", m.name);
+        let decoder = VideoDecoder::open(&path, &VideoOptions::default()).map_err(|e| failed(e.to_string()))?;
+        let info = decoder.info();
+        let file = Arc::new(File {
+            size: (info.width, info.height),
+            par: par(info.sample_aspect_ratio.map(|r| r.to_f64())),
+            index: decoder.index().clone(),
+            start: info.start_offset.to_time_nearest().unwrap_or(Time::ZERO),
+            print: crate::track::print(&path).map_err(|e| failed(e.to_string()))?,
+        });
+        self.open.insert(path.clone(), file.clone());
+        Ok((path, file))
+    }
+
+    fn seen(&mut self, p: &Project, t: &ThingPlan) -> Result<Seen, String> {
+        let (path, file) = self.file(p, &t.media)?;
+        if file.print != t.track.file {
+            return Err(crate::track::OTHER_FILE.into());
+        }
+        let mut seen = Seen { size: file.size, par: file.par, held: None };
+        if let Some(s) = &t.stabilize {
+            let key = (path.clone(), s.analysis.clone(), s.settings.key());
+            if !self.held.contains_key(&key) {
+                let motion = self.store.as_ref().and_then(|store| store.load(&s.analysis).ok().flatten());
+                let same = |m: &crate::stabilize::Motion| {
+                    crate::stabilize::FileIdentity::of(&path).ok().as_ref() == Some(&m.file)
+                };
+                let motion = motion.filter(same).ok_or(crate::stabilize::MISSING)?;
+                let all = crate::stabilize::transforms(&motion, &s.settings, file.size.0, file.size.1);
+                self.held.insert(key.clone(), Arc::new((motion.first, all)));
+            }
+            let (first, all) = &*self.held[&key];
+            let n = plan::frame_shown(&file.index, file.start, t.time, t.pick).min(file.index.len().max(1) - 1);
+            seen.held = (n as u64).checked_sub(*first).and_then(|i| all.get(i as usize)).copied();
+        }
+        Ok(seen)
+    }
+
+    fn thing(&mut self, p: &Project, t: &ThingPlan) -> Result<Thing, String> {
+        let transform = match &t.follow {
+            Some(f) => {
+                let by = f.follow.moved(&self.thing(p, &f.thing)?);
+                placed(&t.transform, &by, (p.width, p.height))
+            }
+            None => t.transform,
+        };
+        Ok(thing(t, &self.seen(p, t)?, &transform, (p.width, p.height)))
+    }
+}
+
+pub(crate) fn par(ratio: Option<f64>) -> f64 {
+    ratio.unwrap_or(1.0).clamp(0.01, 100.0)
+}
+
+/// Where what `f` follows is at timeline `frame`, or why that cannot be said.
+pub fn thing_at(p: &Project, f: &Follow, frame: i64, files: &mut Files<'_>) -> Result<Thing, String> {
+    files.thing(p, &thing_plan(p, f, frame, 0).ok_or(GONE)?)
+}
+
+/// A clip's own place at clip-local `local`, before anything it follows.
+fn own_place(p: &Project, c: &Clip, local: f64) -> TransformValues {
+    if c.kind == ClipKind::Title { plan::title_transform(p, c, local) } else { plan::transform_at(c, local) }
+}
+
+/// The keyframes that say without a track what clip `id` (or its mask or window `what`) does while
+/// it follows one: by property, for each frame the clip shows, those left out that lie on the
+/// straight line between others.
+pub fn baked(
+    p: &Project,
+    id: &str,
+    what: Option<Target>,
+    files: &mut Files<'_>,
+) -> Result<Vec<(String, Vec<Keyframe>)>, String> {
+    let c = p.clip(id).ok_or("That clip is gone.")?;
+    let f = model::get_of(c, what).ok_or("It follows nothing.")?;
+    let rate = p.frame_rate;
+    let (first, stop) = (rate.frame_ceil(c.start), rate.frame_ceil(c.end()));
+    let frame = (p.width, p.height);
+    let step = rate.frame().as_secs_f64();
+    let mut rows: Vec<(Time, [f64; 5])> = Vec::new();
+    for n in first..stop.max(first + 1) {
+        let time = rate.frames(n) - c.start;
+        let local = time.as_secs_f64();
+        let by = f.moved(&thing_at(p, f, n, files)?);
+        let row = match what {
+            None => {
+                let t = placed(&own_place(p, c, local), &by, frame);
+                [t.x, t.y, t.scale * 100.0, t.rotation, 0.0]
+            }
+            Some(target) => {
+                let mask = target.of(c).ok_or(GONE)?;
+                let drawn = match target {
+                    Target::Mask(n) => crate::effects::render_mask(&crate::effects::mask_at(c, n, mask, local, step)),
+                    Target::Window(id) => crate::secondary::window_at(c, id, mask, local),
+                };
+                let mut own = own_place(p, c, local);
+                if let Some(f) = &c.follow {
+                    own = placed(&own, &f.moved(&thing_at(p, f, n, files)?), frame);
+                }
+                let item = c.media_id.as_deref().and_then(|m| p.media_by_id(m));
+                let flat = item.is_none_or(|m| m.adjustment == Some(true));
+                let (map, size) = if c.kind == ClipKind::Title {
+                    (title_affine(frame.0, frame.1, &own), (frame, 1.0))
+                } else if flat {
+                    (Affine::IDENTITY, (frame, 1.0))
+                } else {
+                    let (root, _) = plan::root_media(p, item.ok_or(GONE)?).map_err(|e| e.to_string())?;
+                    let size = match &root.nested_project {
+                        Some(n) => ((n.width, n.height), 1.0),
+                        None => files.file(p, &root.id).map(|(_, f)| (f.size, f.par))?,
+                    };
+                    let flip = c.finish.as_ref().map_or([false; 2], |f| f.flips());
+                    let seen = Seen { size: size.0, par: size.1, held: None };
+                    (on_frame(&own, flip, &seen, frame), size)
+                };
+                let pose = in_picture(&by, [drawn.x, drawn.y], &map, size, frame).ok_or(GONE)?;
+                [
+                    pose.at[0] * 100.0,
+                    pose.at[1] * 100.0,
+                    drawn.w * pose.scale * 100.0,
+                    (drawn.angle + pose.rotation).to_degrees(),
+                    drawn.h * pose.scale * 100.0,
+                ]
+            }
+        };
+        rows.push((time, row));
+    }
+    // (A turn goes on past half a circle; it is not taken the other way round.)
+    let around = |v: f64, last: f64| v - 360.0 * ((v - last) / 360.0).round();
+    let mut last = around(rows[0].1[3], 0.0);
+    for (_, r) in &mut rows {
+        r[3] = around(r[3], last);
+        last = r[3];
+    }
+    let names: &[(&str, usize, f64, f64)] = match what {
+        None => &[
+            ("x", 0, -100.0, 100.0),
+            ("y", 1, -100.0, 100.0),
+            ("scale", 2, 10.0, 400.0),
+            ("rotation", 3, -180.0, 180.0),
+        ],
+        Some(_) => &[
+            ("x", 0, -100.0, 200.0),
+            ("y", 1, -100.0, 200.0),
+            ("width", 2, 0.0, 400.0),
+            ("height", 4, 0.0, 400.0),
+            ("rotation", 3, -360.0, 360.0),
+        ],
+    };
+    let mut out = Vec::new();
+    for &(name, i, low, high) in names {
+        // (Shifted by whole turns as far as that brings it inside.)
+        let shift = if i == 3 {
+            let (a, b) = rows.iter().fold((f64::MAX, f64::MIN), |(a, b), (_, r)| (a.min(r[i]), b.max(r[i])));
+            if b - a > high - low {
+                return Err("It turns further than keyframes can say: let it follow the place only.".into());
+            }
+            let by = if a < low {
+                360.0
+            } else if b > high {
+                -360.0
+            } else {
+                0.0
+            };
+            if a + by < low || b + by > high { 0.0 } else { by }
+        } else {
+            0.0
+        };
+        let list: Vec<(Time, f64)> = rows.iter().map(|(t, r)| (*t, (r[i] + shift).clamp(low, high))).collect();
+        let name = what.map_or_else(|| name.to_string(), |t| t.key(name));
+        let exact = if i == 3 { 0.01 } else { 0.005 };
+        out.push((name, straightened(&list, exact).into_iter().map(|(t, v)| key(t, v)).collect()));
+    }
+    Ok(out)
+}
+
+fn key(time: Time, value: f64) -> Keyframe {
+    let value = (value * 1e4).round() / 1e4;
+    Keyframe { time, value, interp: None, in_handle: None, out_handle: None, ease: None, extra: Default::default() }
+}
+
+/// `list` without what lies within `by` of the straight line between its neighbours.
+fn straightened(list: &[(Time, f64)], by: f64) -> Vec<(Time, f64)> {
+    let mut keep = vec![false; list.len()];
+    let mut todo = vec![(0, list.len() - 1)];
+    while let Some((a, b)) = todo.pop() {
+        (keep[a], keep[b]) = (true, true);
+        let ((t0, v0), (t1, v1)) = (list[a], list[b]);
+        let span = (t1 - t0).as_secs_f64();
+        let off = |i: usize| {
+            let part = (list[i].0 - t0).as_secs_f64() / span;
+            (list[i].1 - (v0 + (v1 - v0) * part)).abs()
+        };
+        let far = (a + 1..b).map(|i| (i, off(i))).max_by(|x, y| x.1.total_cmp(&y.1));
+        if let Some((i, _)) = far.filter(|f| f.1 > by) {
+            todo.extend([(a, i), (i, b)]);
+        }
+    }
+    let mut out: Vec<_> = list.iter().zip(keep).filter(|(_, k)| *k).map(|(l, _)| *l).collect();
+    if out.iter().all(|o| (o.1 - out[0].1).abs() <= by) {
+        out.truncate(1);
+    }
+    out
+}

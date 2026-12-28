@@ -309,6 +309,8 @@ pub struct LayerPlan {
     pub secondaries: Vec<crate::secondary::SecondaryPlan>,
     /// Where its masks and its corrections' windows are taken by what they follow.
     pub tracks: Vec<crate::track::TrackPlan>,
+    /// What of it goes along with another clip's track ([`crate::follow`]).
+    pub follows: Vec<crate::follow::FollowPlan>,
     /// How the layer combines with what is below.
     pub mode: splice_render::BlendMode,
     /// Masks, the chroma key and stabilisation at this frame (`crate::effects`).
@@ -440,7 +442,7 @@ fn animated(clip: &Clip, key: &str, local: f64, base: f64) -> f64 {
     }
 }
 
-fn transform_at(clip: &Clip, local: f64) -> TransformValues {
+pub(crate) fn transform_at(clip: &Clip, local: f64) -> TransformValues {
     let t = clip.transform.as_ref();
     let base = |v: Option<f64>, d: f64| v.filter(|v| v.is_finite()).unwrap_or(d);
     TransformValues {
@@ -606,7 +608,7 @@ fn title_detail(clip: &Clip) -> u8 {
 /// A title's transform. A title that does not move stands on whole pixels, as its text was
 /// drawn; one that moves is placed between them (a picture clip steps from pixel to pixel, as
 /// the reference's does; slow type would be seen to jump).
-fn title_transform(project: &Project, clip: &Clip, local: f64) -> TransformValues {
+pub(crate) fn title_transform(project: &Project, clip: &Clip, local: f64) -> TransformValues {
     let mut t = transform_at(clip, local);
     let whole = |percent: f64, size: u32| {
         let size = f64::from(size.max(1));
@@ -861,6 +863,7 @@ pub fn plan_frame_in(
                 colour: crate::colour::plan(clip, &[], local).map(Box::new),
                 secondaries,
                 tracks: Vec::new(),
+                follows: follows(project, clip, time, &mut notices),
                 mode: crate::colour::blend_mode(clip),
                 fx: fx.map(Box::new),
                 finish: crate::finish::at(clip, &[], local, rate.frame_round(time - clip.start))
@@ -1156,11 +1159,20 @@ fn layer(
         colour: crate::colour::plan(clip, &chain, local).map(Box::new),
         secondaries: crate::secondary::at(clip, local),
         tracks,
+        follows: follows(project, clip, time, notices),
         mode: crate::colour::blend_mode(clip),
         fx: crate::effects::effects_at(clip, local, rate.frame().as_secs_f64()).map(Box::new),
         finish,
         denoise: crate::denoise::at(clip),
     }))
+}
+
+/// What of a clip follows another's track, with a notice when that is gone.
+fn follows(project: &Project, clip: &Clip, time: Time, notices: &mut Vec<Notice>) -> Vec<crate::follow::FollowPlan> {
+    crate::follow::plans(project, clip, time, &mut || {
+        let kind = NoticeKind::Warning(crate::follow::GONE.into());
+        notices.push(Notice { clip: Some(clip.id.clone()), kind });
+    })
 }
 
 /// The source time (on the container's clock) a clip shows at timeline `time`, and how to pick

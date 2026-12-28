@@ -423,6 +423,7 @@ pub struct SpliceApp {
     pub secondaries: crate::secondaries::SecondariesPanel,
     /// The clips whose thumbnails are covered.
     pub hidden: crate::finish_ui::Hidden,
+    pub following: crate::following::FollowPanel,
     pub tracking: crate::tracking::TrackingPanel,
     /// The settings of camera RAW clips.
     pub raw: crate::raw_ui::RawPanel,
@@ -624,6 +625,7 @@ impl SpliceApp {
             raw: Default::default(),
             offers: Default::default(),
             hidden: Default::default(),
+            following: Default::default(),
             tracking: Default::default(),
             joins: Default::default(),
             automation: Default::default(),

@@ -121,6 +121,8 @@ pub fn paste_attributes(p: &ValidProject, set: &ClipSet, to: &[ClipId], what: At
         if let Some(f) = from_picture {
             if what.motion {
                 c.transform = f.transform.clone();
+                let there = |g: &&crate::follow::Follow| g.clip != c.id && p.clip(&g.clip).is_some();
+                c.follow = f.follow.as_ref().filter(there).cloned();
             }
             if f.kind == ClipKind::Title && c.kind == ClipKind::Title {
                 paste_style(&mut c, f, what);

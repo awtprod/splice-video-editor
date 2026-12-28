@@ -4,20 +4,49 @@
 use serde_json::{Value, json};
 use splice_model::edit::subclips::{Subclip, SubclipPatch, is_subclip, range_of};
 use splice_model::schema::Media;
+use splice_model::track::Target;
 use splice_model::{Project, Time};
 
 use super::change::short;
-use super::schema::{flag, object, seconds, text};
+use super::schema::{choice, flag, number, object, seconds, text};
 use super::tools::{Did, Kind, Tool, clip_of, media_of, secs, these};
 use crate::app::SpliceApp;
 use crate::commands::Command;
+use crate::following::{self, FollowEdit};
 use crate::subclips::Do;
 
 type Run = Result<Did, String>;
 
 pub fn tools() -> Vec<Tool> {
     let tool = |name, about, schema, run, says| Tool { name, kind: Kind::Change, about, schema, run, says };
-    vec![tool(
+    let follow = tool(
+        "follow_track",
+        "Makes a title, a picture or a mask (\"mask\": its place in the clip's list, from 0) go along with what a mask of another clip is tracked on; it stays where it is at the playhead and moves with the thing from there, its own position being the offset. Only the user can track something (Effect controls, a mask, Track). Without \"to\" it lists the tracks there are.",
+        object(
+            &[
+                ("clip", text("What is to follow.")),
+                ("mask", number(0.0, 100.0, "This mask of it, not the clip itself.")),
+                ("to", text("The clip whose mask is tracked.")),
+                ("to_mask", number(0.0, 100.0, "Which of its masks, where several are.")),
+                ("size", flag("It grows and shrinks with the thing.")),
+                ("rotation", flag("It turns with it.")),
+                ("centre", flag("Put it on the thing.")),
+                ("end", choice(&["stop", "keyframes"], "Stops following: back to its own place, or as keyframes.")),
+            ],
+            &["clip"],
+        ),
+        follow_track,
+        |p, a| {
+            let who = these(p, &a["clip"]);
+            match a["end"].as_str() {
+                Some("stop") => format!("Let {who} follow nothing"),
+                Some(_) => format!("Write how {who} follows as keyframes"),
+                None if a["to"].is_string() => format!("Let {who} follow the track of {}", these(p, &a["to"])),
+                None => format!("Change how {who} follows"),
+            }
+        },
+    );
+    let subclip = tool(
         "set_subclip",
         "Makes a subclip, a named part of a media item in the bins that add_clip places like any other: \"of\" with from and to, or \"clip\" for the part a timeline clip shows. With \"subclip\" it changes that one; its clips keep their frames.",
         object(
@@ -48,7 +77,55 @@ pub fn tools() -> Vec<Tool> {
                 format!("Make the subclip{name} of “{}”", named("of"))
             }
         },
-    )]
+    );
+    vec![subclip, follow]
+}
+
+fn follow_track(app: &mut SpliceApp, a: &Value) -> Run {
+    let p = app.doc.project().clone();
+    let id = clip_of(&p, &a["clip"])?;
+    let mask = |k: &str| a[k].as_u64().map(|n| Target::Mask(n as usize));
+    let what = mask("mask");
+    if let Some(end) = a["end"].as_str() {
+        let e = if end == "stop" { FollowEdit::Stop(id, what) } else { FollowEdit::Bake(id, what) };
+        app.run(Command::Follow(e))?;
+        return Ok(Did::Said(String::new()));
+    }
+    let now = splice_model::follow::get_of(p.clip(&id).expect("looked up"), what);
+    let of = |k: &str, was: fn(&splice_model::follow::Follow) -> Option<bool>| {
+        a[k].as_bool().unwrap_or(now.is_some_and(|f| was(f) == Some(true)))
+    };
+    let (scale, rotation) = (of("size", |f| f.scale), of("rotation", |f| f.rotation));
+    if a["to"].is_string() {
+        let to = clip_of(&p, &a["to"])?;
+        let on = |c: &following::Choice| c.clip == to && mask("to_mask").is_none_or(|m| m == c.target);
+        let Some(c) = following::choices(&p, &id).into_iter().find(on) else {
+            return Err(format!("{to} has no such track. {}", tracks(&p, &id)));
+        };
+        let e = FollowEdit::Join { clip: id.clone(), what, to, target: c.target, scale, rotation };
+        app.run(Command::Follow(e))?;
+    } else if now.is_none() {
+        return Err(format!("It follows nothing yet: give \"to\". {}", tracks(&p, &id)));
+    } else if a["size"].is_boolean() || a["rotation"].is_boolean() {
+        app.run(Command::Follow(FollowEdit::Use { clip: id.clone(), what, scale, rotation }))?;
+    }
+    if a["centre"] == true {
+        if what.is_some() {
+            return Err("Only a clip is put on the thing: a mask is moved with set_effects.".into());
+        }
+        app.run(Command::Follow(FollowEdit::Centre(id)))?;
+    }
+    Ok(Did::Said(String::new()))
+}
+
+/// The tracks there are, for a refusal.
+fn tracks(p: &splice_model::ValidProject, id: &str) -> String {
+    let list: Vec<String> =
+        following::choices(p, id).iter().take(20).map(|c| format!("{} “{}”", c.clip, short(&c.name))).collect();
+    match list.is_empty() {
+        true => "Nothing on the timeline is tracked: ask the user to put a mask on the thing in Effect controls and press Track there.".into(),
+        false => format!("Tracked: {}.", list.join("; ")),
+    }
 }
 
 /// What `list_media` says of a subclip besides: whose part it is, and which.

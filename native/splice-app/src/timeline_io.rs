@@ -170,7 +170,9 @@ impl SpliceApp {
             options["range"] = json!({"start": a.as_secs_f64(), "end": b.as_secs_f64()});
         }
         self.notify(format!("Exporting the timeline as {}…", s.formats.join(", ")));
+        let store = self.shared_stabilizer().store().clone();
         self.interchange = Some(crate::interchange::Job::spawn("Exporting the timeline", move || {
+            let (p, notes) = crate::following::without_tracks(&p, base.as_deref(), store);
             let mut reference = crate::interchange::reference_json(&p, base.as_deref());
             reference["name"] = Json::from(s.name.trim());
             let roots = splice_interchange::media::MediaRoots::default();
@@ -189,7 +191,11 @@ impl SpliceApp {
                         (n, bytes)
                     })
                     .collect();
-                Box::new(Made { settings: s, files, report: e.report, issues: e.issues })
+                let mut report = e.report;
+                if !notes.is_empty() {
+                    report = format!("{}\n\nTracks:\n  - {}\n", report.trim_end(), notes.join("\n  - "));
+                }
+                Box::new(Made { settings: s, files, report, issues: e.issues })
             });
             Outcome::TimelineExported(r.map_err(|e| e.to_string()))
         }));
@@ -313,6 +319,8 @@ impl SpliceApp {
         self.guard().check_library(Path::new(library))?;
         // A project is saved whole, whatever nest is open.
         let p = self.doc.root_project()?;
+        let store = splice_engine::stabilize::Store::new(self.stabilize_store());
+        let (p, _) = crate::following::without_tracks(&p, self.doc.base_dir(), store);
         let mut timeline = crate::interchange::reference_json(&p, self.doc.base_dir());
         unlink_lone(&mut timeline);
         let source = timeline.get("resolveSource").cloned();
