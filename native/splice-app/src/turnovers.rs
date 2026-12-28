@@ -39,8 +39,28 @@ pub struct Place {
     pub folder: String,
     /// It is there already, with nothing in it but these, which earlier turnovers made.
     pub earlier: Option<Vec<PathBuf>>,
+    /// How these were then.
+    made: Vec<Known>,
     /// What the user is to agree to first.
     pub asks: Option<String>,
+}
+
+impl Place {
+    /// Looks again before anything is replaced: a file that somebody has changed since is not the
+    /// earlier turnover's any more.
+    pub fn check(&self) -> Result<(), String> {
+        let files = self.earlier.iter().flatten().zip(&self.made);
+        for (file, made) in files.filter(|(f, _)| f.symlink_metadata().is_ok()) {
+            if known(file).as_ref() != Some(made) {
+                return Err(format!(
+                    "{} was changed while the turnover was being made, so nothing was replaced and nothing was \
+                     written. Write it again: its sound then goes into another folder.",
+                    file.display()
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The folder beside a new .aaf for its sound: its own, so that it can be nobody else's.
@@ -67,10 +87,10 @@ fn known(path: &Path) -> Option<Known> {
 }
 
 /// The files in `folder`, if every one is an earlier turnover's.
-fn earlier(all: &[Made], folder: &Path) -> Option<Vec<PathBuf>> {
+fn earlier(all: &[Made], folder: &Path) -> Option<(Vec<PathBuf>, Vec<Known>)> {
     folder.symlink_metadata().ok().filter(std::fs::Metadata::is_dir)?;
     let made = all.iter().find(|m| m.folder == folder)?;
-    let mut ours = Vec::new();
+    let (mut ours, mut were) = (Vec::new(), Vec::new());
     for entry in std::fs::read_dir(folder).ok()? {
         let entry = entry.ok()?;
         if LITTER.iter().any(|l| entry.file_name() == *l) {
@@ -81,8 +101,9 @@ fn earlier(all: &[Made], folder: &Path) -> Option<Vec<PathBuf>> {
             return None;
         }
         ours.push(entry.path());
+        were.push(file);
     }
-    Some(ours)
+    Some((ours, were))
 }
 
 /// The folder in `beside` for the sound: `name`, or that with a number where something in there is
@@ -98,6 +119,8 @@ pub fn place(config: &Path, beside: &Path, name: &str) -> Result<Place, String> 
         let asks = match (n, free, &earlier) {
             (1, true, _) => None,
             (_, false, None) => continue,
+            // (Emptied, or made anew: there is nothing to replace.)
+            (1, _, Some((files, _))) if files.is_empty() => None,
             (1, ..) => Some(format!(
                 "{there}, with the sound of an earlier turnover: files of the same name in it are replaced."
             )),
@@ -107,7 +130,8 @@ pub fn place(config: &Path, beside: &Path, name: &str) -> Result<Place, String> 
                 if free { "the new folder" } else { "the earlier turnover's folder" }
             )),
         };
-        return Ok(Place { folder, earlier, asks });
+        let (earlier, made) = earlier.unzip();
+        return Ok(Place { folder, earlier, made: made.unwrap_or_default(), asks });
     }
     Err(format!("{there}, and so are too many with a number: take another name."))
 }
@@ -165,10 +189,20 @@ mod tests {
         remember(&config, std::slice::from_ref(&a));
         write(name, ".DS_Store", "");
         let p = at();
-        let mut ours = p.earlier.unwrap();
+        let mut ours = p.earlier.clone().unwrap();
         ours.sort();
         assert_eq!((p.folder.as_str(), ours), (name, vec![a.clone(), b.clone()]));
-        assert!(p.asks.unwrap().contains("replaced"));
+        assert!(p.asks.as_ref().unwrap().contains("replaced"));
+
+        // One that is changed after the yes is not replaced; one that is gone is no loss.
+        assert_eq!(p.check(), Ok(()));
+        let was = std::fs::metadata(&a).unwrap().modified().unwrap();
+        std::fs::write(&a, "cleaned up meanwhile").unwrap();
+        assert!(p.check().unwrap_err().contains("a.wav was changed"));
+        std::fs::remove_file(&a).unwrap();
+        assert_eq!(p.check(), Ok(()));
+        std::fs::write(&a, "one").unwrap();
+        std::fs::File::options().write(true).open(&a).unwrap().set_modified(was).unwrap();
 
         // The user's own beside them; one of them changed; and as it was.
         let theirs = write(name, "c.wav", "mine");
@@ -186,6 +220,11 @@ mod tests {
             std::os::unix::fs::symlink(dir.join("Other"), dir.join("Mix Audio Files 2")).unwrap();
             assert_eq!(at().folder, "Mix Audio Files 3", "a link leads elsewhere");
         }
+        // Emptied by the user: there is nothing to ask about.
+        std::fs::remove_file(&a).unwrap();
+        std::fs::remove_file(&b).unwrap();
+        std::fs::remove_file(dir.join(name).join(".DS_Store")).unwrap();
+        assert_eq!((at().folder.as_str(), at().earlier, at().asks), (name, Some(Vec::new()), None));
         std::fs::write(config.join("turnovers.json"), "broken").unwrap();
         assert_ne!(at().folder, name);
         let _ = std::fs::remove_dir_all(&dir);

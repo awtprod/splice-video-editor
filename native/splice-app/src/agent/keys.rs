@@ -144,6 +144,8 @@ pub struct Keys {
     waiting: Vec<(Asks, Receiver<Done>)>,
     /// Since when it has said nothing, while something is asked of it.
     silent: Option<Instant>,
+    /// How long that may last ([`PATIENCE`]): a test on a busy computer sets it.
+    pub patience: Option<Duration>,
     /// What the keychain said last, when it refused.
     pub trouble: Option<String>,
 }
@@ -182,7 +184,7 @@ impl Keys {
 
     /// Whether the keychain has not answered for so long that the user is to know.
     pub fn silent(&self) -> bool {
-        self.silent.is_some_and(|s| s.elapsed() > PATIENCE)
+        self.silent.is_some_and(|s| s.elapsed() > self.patience.unwrap_or(PATIENCE))
     }
 
     /// Asks it for the keys once more, on another thread than the one it holds up. (Not past a

@@ -1612,6 +1612,9 @@ fn taken_away(changes: &Value, name: &str) -> bool {
 
 fn reduce_noise(app: &mut SpliceApp, a: &Value) -> Run {
     let id = clip_of(app.doc.project(), &a["clip"])?;
+    if app.doc.project().clip(&id).is_some_and(|c| c.kind == ClipKind::Audio) {
+        return Err("This takes the noise out of a picture, and that is a sound clip.".into());
+    }
     let on = a["on"] == true;
     let kept = |k: &str| a[k].as_f64();
     let sets = ["brightness", "colors", "frames"].map(kept);

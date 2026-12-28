@@ -78,6 +78,7 @@ fn nothing_is_asked_for_until_it_is_known_whether_there_is_a_key() {
         let origin = app.prefs.assistant.at().unwrap().origin;
         let kept = Arc::new(Mutex::new(key.into_iter().map(|k| (origin.clone(), k)).collect()));
         app.agent.keys = Keys::with(Store::Memory(kept.clone()));
+        app.agent.keys.patience = Some(LONG);
         app.agent.view.draft = "half a thought".into();
         // It does not answer while this is held.
         let answers = kept.lock().unwrap();
@@ -113,6 +114,9 @@ fn nothing_is_asked_for_until_it_is_known_whether_there_is_a_key() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Longer than a busy computer takes for a few frames.
+const LONG: std::time::Duration = std::time::Duration::from_secs(3600);
+
 fn looks(a: &mut SpliceApp) -> bool {
     a.assistant_missing().as_deref() == Some("Looking for the key…")
 }
@@ -128,6 +132,7 @@ fn a_keychain_that_does_not_answer_leaves_a_way_out() {
     let origin = app.prefs.assistant.at().unwrap().origin;
     let kept = Arc::new(Mutex::new([(origin, keys::Key::new("sk-1").unwrap())].into_iter().collect()));
     app.agent.keys = Keys::with(Store::Memory(kept.clone()));
+    app.agent.keys.patience = Some(LONG);
     let held = kept.lock().unwrap();
     app.show_assistant();
     let mut h = harness(app, None, [1600.0, 960.0]);
@@ -145,6 +150,7 @@ fn a_keychain_that_does_not_answer_leaves_a_way_out() {
     let silent = |a: &mut SpliceApp| a.assistant_missing().is_some_and(|m| m.contains("does not answer"));
     steps(&mut h);
     assert!(looks(h.state_mut()));
+    h.state_mut().agent.keys.patience = None;
     until(&mut h, "it to be said", &silent);
     shoot(&mut h, "assistant-silent");
     assert!(h.query_by_label_contains("The system's keychain does not answer").is_some());
@@ -154,8 +160,10 @@ fn a_keychain_that_does_not_answer_leaves_a_way_out() {
     button(&mut h, "Done");
     assert!(there(&h, "Try again"));
     // Asked once more, it is waited for once more, and no longer.
+    h.state_mut().agent.keys.patience = Some(LONG);
     button(&mut h, "Try again");
     assert!(looks(h.state_mut()));
+    h.state_mut().agent.keys.patience = None;
     until(&mut h, "it to be said again", &silent);
 
     // Ollama is on this computer, and has no key.

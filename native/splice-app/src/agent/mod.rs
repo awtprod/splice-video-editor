@@ -276,6 +276,8 @@ pub struct Agent {
     /// The kept chats, and what tells the open project from others for them.
     pub shelf: shelf::Shelf,
     of: Option<Option<String>>,
+    /// The project ([`SpliceApp::generation`]) that was.
+    of_open: u64,
     /// Other programs that use the same tools.
     pub outside: crate::mcp::Outside,
 }
@@ -730,12 +732,11 @@ impl SpliceApp {
             return;
         };
         let said = came.clone().unwrap_or_else(|e| e);
-        let Some(f) = self.agent.finishing.take().flatten() else {
-            if came.is_err() {
-                self.notify_failure(said);
-            }
-            return;
-        };
+        if came.is_err() {
+            // (Else the status bar goes on saying that it is being written.)
+            self.notify_failure(said.clone());
+        }
+        let Some(f) = self.agent.finishing.take().flatten() else { return };
         let step = came.as_ref().map_or_else(|e| Step::Failed(tools::without_folders(e)), |_| Step::Done);
         self.agent.step(f.entry, step);
         if let Some(Entry::Note { text, .. }) = self.agent.log.get_mut(f.note) {
@@ -905,8 +906,14 @@ impl SpliceApp {
         self.agent.generation = self.generation;
         if other || self.agent.of.as_ref() != Some(&of) {
             let same = !other && self.agent.of.is_some();
-            self.agent.shelf.turn_to(of.as_deref(), same);
-            self.agent.of = Some(of);
+            // (The chat goes along with Save As. Where it opened another project itself, it goes on
+            // there, and stays with the one it was about as well.)
+            let renamed = self.agent.of_open == self.generation;
+            if same && !renamed {
+                self.keep_chat();
+            }
+            self.agent.shelf.turn_to(of.as_deref(), same, renamed);
+            (self.agent.of, self.agent.of_open) = (Some(of), self.generation);
             if same {
                 self.keep_chat();
             }
@@ -1114,7 +1121,11 @@ impl SpliceApp {
                 }
                 // (What was opened while that took its time is the user's doing, but for the
                 // project it was to open.)
-                let own = !converts || self.agent.opened == Some(self.generation) && self.doc.nests.is_empty();
+                // (That is this very call's: with the project it opened earlier still there, somebody
+                // else stepped out of a nest.)
+                let left = self.agent.generation != self.generation;
+                let opened = left && self.agent.opened == Some(self.generation) && self.doc.nests.is_empty();
+                let own = !converts || opened;
                 if !own && (self.agent.generation, &self.agent.open) != (self.generation, &self.open_sequence()) {
                     return self.other_sequence();
                 }

@@ -1747,6 +1747,8 @@ impl SpliceApp {
         if self.doc.dirty() && !self.discard_on_exit {
             self.start_autosave();
         }
+        // (What a tool began is waited for as the user's own is: nobody else takes it now.)
+        self.interchange.iter_mut().for_each(|j| j.for_tool = false);
         // Saves still being written finish first.
         self.wait_background(Duration::from_secs(20));
         self.save_prefs();

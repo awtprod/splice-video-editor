@@ -355,8 +355,8 @@ impl Shelf {
     }
 
     /// The project `of` (what tells it from others) is open now. `same`: it is the one that was
-    /// open, under another name.
-    pub(super) fn turn_to(&mut self, of: Option<&str>, same: bool) {
+    /// open, under another name; `same` and not `renamed`: another one, in which the chat goes on.
+    pub(super) fn turn_to(&mut self, of: Option<&str>, same: bool, renamed: bool) {
         let name = |of: &str| {
             let hash = ring::digest::digest(&ring::digest::SHA256, of.as_bytes());
             hash.as_ref()[..12].iter().map(|b| format!("{b:02x}")).collect::<String>()
@@ -369,7 +369,7 @@ impl Shelf {
         } else if let (Some(id), true) = (&self.id, self.there) {
             let file = format!("{id}.json");
             match (was, &self.folder) {
-                (Some(was), Some(now)) => self.job(Job::Move { from: was.join(&file), to: now.join(file) }),
+                (Some(was), Some(now)) if renamed => self.job(Job::Move { from: was.join(&file), to: now.join(file) }),
                 _ => self.there = false,
             }
         }
@@ -620,7 +620,7 @@ mod tests {
     fn shelf(root: &Path, of: &str) -> Shelf {
         let mut s = Shelf::default();
         s.open(root, std::sync::Arc::new(|| ()));
-        s.turn_to(Some(of), false);
+        s.turn_to(Some(of), false, false);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while !s.take() && std::time::Instant::now() < until {
             std::thread::sleep(std::time::Duration::from_millis(1));

@@ -747,7 +747,8 @@ pub fn turnover_in_turn(
     let agreed = agreed && !s.only_new;
     let earlier = s.place.as_ref().and_then(|p| p.earlier.as_ref());
     let media_folder = s.place.as_ref().map_or(&s.media_folder, |p| &p.folder);
-    let (cancelled, ready) = (|| turn.stopped(), || turn.place());
+    let (cancelled, ready) =
+        (|| turn.stopped(), || s.place.as_ref().map_or(Ok(()), |p| p.check()).and_then(|()| turn.place()));
     let hooks = splice_aaf::consolidate::Hooks {
         cancelled: Some(&cancelled),
         before_publish: Some(&ready),

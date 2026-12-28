@@ -119,9 +119,11 @@ impl SpliceApp {
     /// The looks there are for a title, by name: those of the user's first.
     pub(crate) fn title_look(&self, name: &str) -> Option<Map<String, Value>> {
         let own = self.prefs.title_looks.iter().map(|l| (l.name.as_str(), l.style.clone()));
-        let all = own.chain(built_in()).chain(templates());
+        let all: Vec<_> = own.chain(built_in()).chain(templates()).collect();
         let name = tidy(name);
-        all.into_iter().find(|(n, _)| n.eq_ignore_ascii_case(&name)).map(|l| l.1)
+        // (“Mine” and “mine” may both have been saved.)
+        let exact = all.iter().find(|(n, _)| *n == name);
+        exact.or_else(|| all.iter().find(|(n, _)| n.eq_ignore_ascii_case(&name))).map(|l| l.1.clone())
     }
 
     pub(crate) fn put_title_look(&mut self, clip: ClipId, name: &str) -> Result<(), String> {

@@ -367,6 +367,124 @@ fn what_the_user_opens_meanwhile_is_not_what_was_meant() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The same in a project that the chat has opened itself, earlier: a step out of a nest is the user's.
+#[test]
+fn a_step_out_of_a_nest_is_the_users_also_where_the_chat_opened_the_project() {
+    let dir = common::scratch("care-out-of-a-nest");
+    let mut app = with_clips(&dir);
+    let v1 = clips(&app, "V1");
+    call(&mut app, "nest_clips", json!({ "clips": [v1[2]], "name": "Scene" }));
+    app.doc.editor.end_joined();
+    saved(&mut app, &dir.join("film.splice"));
+    saved(&mut app, &dir.join("start.splice"));
+    let mut said = script(vec![("open_project", json!({ "path": dir.join("film.splice") }))]);
+    let cut = ("remove_ranges", json!({ "ranges": [{ "from": 0.0, "to": 1.0 }], "ripple": true }));
+    said.extend(script(vec![("export_aaf", json!({ "path": dir.join("a.aaf"), "copy_sound": true })), cut]));
+    let stand = Stand::start(Form::Claude, said);
+    talk_to(&mut app, &stand, Form::Claude);
+    app.prefs.assistant.at_once = true;
+    let mut h = window(app);
+    asks(&mut h, "open the film");
+    assert_eq!(h.state().doc.path.as_deref(), Some(&*dir.join("film.splice")));
+    let nest = h.state().doc.project().media.iter().find(|m| m.nested_project.is_some()).unwrap().id.clone();
+    h.state_mut().run(Command::EnterNest(nest)).unwrap();
+    steps(&mut h);
+    h.state_mut().tell_assistant("hand over, then cut the first second out of this scene", false).unwrap();
+    for _ in 0..20_000 {
+        h.state_mut().take_assistant(None, false);
+        if !h.state().agent.asked().is_empty() {
+            h.state_mut().answer_assistant(true, false);
+        }
+        if h.state().interchange.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(h.state().interchange.is_some(), "{:?}", h.state().agent.log());
+    h.state_mut().run(Command::ExitNest(0)).unwrap();
+    let film = h.state().doc.project().timeline_end();
+    step_until(&mut h, "the end of it", |a| !a.agent.busy());
+    assert_eq!(h.state().doc.project().timeline_end(), film, "the film around it is as it was");
+    assert!(dir.join("a.aaf").exists() && notes(&h).contains("Another sequence is open: the rest was not done."));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The chat that opened another project goes on there, and is still with the one it was about.
+#[test]
+fn a_chat_that_opens_another_project_stays_with_the_first_as_well() {
+    let dir = common::scratch("care-both");
+    let other = dir.join("other.splice");
+    let mut said = words(1);
+    said.extend(script(vec![("open_project", json!({ "path": other }))]));
+    let stand = Stand::start(Form::Claude, said);
+    let mut app = with_clips(&dir);
+    saved(&mut app, &other);
+    saved(&mut app, &dir.join("film.splice"));
+    talk_to(&mut app, &stand, Form::Claude);
+    app.prefs.assistant.at_once = true;
+    let mut h = window(app);
+    steps(&mut h);
+    asks(&mut h, "words about the film");
+    asks(&mut h, "now open the other one");
+    assert_eq!(h.state().doc.path.as_ref(), Some(&other));
+    assert!(has(&h, "words about the film"), "it goes on there");
+    kept_so(&mut h, &dir, "both", |k| k.len() == 2 && k.iter().all(|k| k.1.contains("now open the other one")));
+    h.state_mut().run(Command::Open(dir.join("film.splice"))).unwrap();
+    step_until(&mut h, "its chat", |a| format!("{:?}", a.agent.log()).contains("words about the film"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Closing waits for what is being written for the chat as long as that takes, and no longer.
+#[test]
+fn closing_waits_for_the_chats_work_only_as_long_as_it_takes() {
+    let dir = common::scratch("care-close");
+    let mut app = with_clips(&dir);
+    saved(&mut app, &dir.join("film.splice"));
+    let (began, begins) = std::sync::mpsc::channel();
+    let mut job = splice_app::interchange::Job::stoppable("Writing", move |turn| {
+        turn.place().unwrap();
+        began.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        splice_app::interchange::Outcome::Turnover(Err("the disk is full".into()))
+    });
+    job.for_tool = true;
+    begins.recv().unwrap();
+    app.interchange = Some(job);
+    let since = std::time::Instant::now();
+    app.on_exit();
+    let took = since.elapsed();
+    assert!(app.interchange.is_none() && took < Duration::from_secs(10), "{took:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Of two looks whose names differ in their capitals each is found by its own; a sound clip has no
+/// picture to take noise out of.
+#[test]
+fn a_title_look_is_found_by_its_exact_name_first() {
+    let dir = common::scratch("care-look-names");
+    let mut app = with_clips(&dir);
+    let title = |app: &mut SpliceApp, color: &str, at: f64| {
+        let made = call(app, "add_title", json!({ "text": "Somebody", "at": at }));
+        let id = made["clips"][0]["id"].as_str().unwrap().to_string();
+        call(app, "set_title", json!({ "clip": id, "style": { "color": color } }));
+        id
+    };
+    let (one, two) = (title(&mut app, "#ff0000", 0.0), title(&mut app, "#00ff00", 3.0));
+    call(&mut app, "save_look", json!({ "clip": one, "name": "Mine" }));
+    call(&mut app, "save_look", json!({ "clip": two, "name": "mine" }));
+    let color = |app: &SpliceApp| {
+        format!("{:?}", app.doc.project().clips.iter().find(|c| c.id.as_str() == one).unwrap().title_style)
+    };
+    for (name, is) in [("mine", "#00ff00"), ("Mine", "#ff0000"), ("MINE", "#ff0000")] {
+        call(&mut app, "set_title", json!({ "clip": one, "look": name }));
+        assert!(color(&app).contains(is), "{name}: {}", color(&app));
+    }
+    let sound = clips(&app, "A1")[0].clone();
+    let e = try_call(&mut app, "reduce_noise", &json!({ "clip": sound, "on": true })).unwrap_err();
+    assert!(e.contains("sound clip"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A dialog the user has open while the chat reads a project is not touched: what is wrong in it
 /// is no answer to the chat, and the project is opened when it is closed.
 #[test]
