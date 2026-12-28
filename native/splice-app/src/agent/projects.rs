@@ -486,7 +486,8 @@ impl SpliceApp {
         let outcome = self.interchange.as_ref().filter(|j| j.for_tool)?.take()?;
         self.interchange = None;
         let saved = match outcome {
-            Outcome::ResolveSaved(Err(e), ..) | Outcome::Turnover(Err(e)) => return Some(Err(e)),
+            Outcome::ResolveSaved(Err(e), ..) => return Some(Err(format!("Not saved to Resolve. {e}"))),
+            Outcome::Turnover(Err(e)) => return Some(Err(format!("The turnover was not written. {e}"))),
             Outcome::ResolveSaved(..) => "The new Resolve project was saved.",
             _ => "",
         };

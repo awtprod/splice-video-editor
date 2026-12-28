@@ -366,10 +366,14 @@ impl Shelf {
         self.chats.clear();
         if !same {
             self.let_go(0);
+        } else if !renamed {
+            // (A chat of its own there: the two go separate ways from here.)
+            (self.id, self.claim, self.kept, self.deleted) = (None, None, None, None);
+            self.there = false;
         } else if let (Some(id), true) = (&self.id, self.there) {
             let file = format!("{id}.json");
             match (was, &self.folder) {
-                (Some(was), Some(now)) if renamed => self.job(Job::Move { from: was.join(&file), to: now.join(file) }),
+                (Some(was), Some(now)) => self.job(Job::Move { from: was.join(&file), to: now.join(file) }),
                 _ => self.there = false,
             }
         }

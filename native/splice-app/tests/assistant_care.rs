@@ -414,8 +414,11 @@ fn a_step_out_of_a_nest_is_the_users_also_where_the_chat_opened_the_project() {
 fn a_chat_that_opens_another_project_stays_with_the_first_as_well() {
     let dir = common::scratch("care-both");
     let other = dir.join("other.splice");
+    let film = dir.join("film.splice");
     let mut said = words(1);
     said.extend(script(vec![("open_project", json!({ "path": other }))]));
+    said.extend(words(1));
+    said.extend(script(vec![("open_project", json!({ "path": film }))]));
     let stand = Stand::start(Form::Claude, said);
     let mut app = with_clips(&dir);
     saved(&mut app, &other);
@@ -431,6 +434,15 @@ fn a_chat_that_opens_another_project_stays_with_the_first_as_well() {
     kept_so(&mut h, &dir, "both", |k| k.len() == 2 && k.iter().all(|k| k.1.contains("now open the other one")));
     h.state_mut().run(Command::Open(dir.join("film.splice"))).unwrap();
     step_until(&mut h, "its chat", |a| format!("{:?}", a.agent.log()).contains("words about the film"));
+    // What is said there from now on is not in the other one's way, whichever comes back to it.
+    asks(&mut h, "only said in the film");
+    kept_so(&mut h, &dir, "that", |k| k.iter().filter(|k| k.1.contains("only said in the film")).count() == 1);
+    h.state_mut().run(Command::Open(other)).unwrap();
+    step_until(&mut h, "its chat", |a| format!("{:?}", a.agent.log()).contains("now open the other one"));
+    asks(&mut h, "and back to the film");
+    assert_eq!(h.state().doc.path.as_ref(), Some(&film));
+    kept_so(&mut h, &dir, "the way back", |k| k.iter().any(|k| k.1.contains("and back to the film")));
+    assert!(kept(&dir).iter().any(|k| k.1.contains("only said in the film")), "{:?}", kept(&dir));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -940,8 +952,13 @@ fn the_dialogs_turnover_replaces_only_an_earlier_ones_sound() {
     );
     assert_eq!(long(&sound), first);
     assert!(!out.join("mix Audio Files 3").exists());
-    // The user's own way with one of them makes it the user's.
+    // The user's own way with one of them makes it the user's, also after the yes.
+    let mut late = s.clone();
+    late.place = Some(splice_app::turnovers::place(&dir.join("config"), &out, "mix Audio Files").unwrap());
+    late.replace = Some(late.path.clone());
     std::fs::write(&sound, b"cleaned up").unwrap();
+    let e = splice_app::interchange::turnover(h.state().doc.project(), Some(&dir), &late).map(|_| ()).unwrap_err();
+    assert!(e.contains("camera-a.wav was changed") && std::fs::read(&sound).unwrap() == b"cleaned up", "{e}");
     std::fs::remove_file(out.join("mix.aaf")).unwrap();
     write(&mut h, &["the new folder “mix Audio Files 3”"], "Go on");
     assert_eq!(std::fs::read(&sound).unwrap(), b"cleaned up");

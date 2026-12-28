@@ -913,11 +913,12 @@ impl SpliceApp {
                 self.keep_chat();
             }
             self.agent.shelf.turn_to(of.as_deref(), same, renamed);
-            (self.agent.of, self.agent.of_open) = (Some(of), self.generation);
+            self.agent.of = Some(of);
             if same {
                 self.keep_chat();
             }
         }
+        self.agent.of_open = self.generation;
         if self.agent.shelf.lost() {
             self.keep_chat();
         }
