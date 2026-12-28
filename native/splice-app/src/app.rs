@@ -1584,7 +1584,7 @@ impl SpliceApp {
 
         // Monitors: decode and draw after the panels have sized them.
         let mut busy = self.transport.rate != 0.0 || metering;
-        busy |= self.queue.unfinished() > 0 || self.interchange.is_some();
+        busy |= self.queue.unfinished() > 0 || self.queue.kept.reading() || self.interchange.is_some();
         self.program.renderer.set_waker(&ctx);
         busy |= self.update_program();
         self.show_full_screen(&ctx);

@@ -118,7 +118,7 @@ pub fn choose_program(
     distinct.sort_by_key(|p| format!("{p:?}"));
     distinct.dedup();
     let hdr = distinct.iter().any(|p| matches!(p.0, Transfer::Pq | Transfer::Hlg));
-    let label = format!("{codec:?}");
+    let label = codec.name();
     if matches!(space, ColorSpace::Pq | ColorSpace::Hlg) && !capable {
         return Err(EngineError::Plan(format!(
             "{label} cannot carry HDR: choose a 10-bit HEVC, AV1, ProRes or DNxHR HQX/444 format, or Rec. 709"
@@ -126,7 +126,7 @@ pub fn choose_program(
     }
     if hdr && capable && distinct.len() != 1 && space == ColorSpace::Source {
         return Err(EngineError::Plan(format!(
-            "A {label} HDR master needs one HDR color space. Select Rec. 2100 PQ or Rec. 709 to combine HDR and SDR sources."
+            "{label}: an HDR master needs one HDR color space. Select Rec. 2100 PQ or Rec. 709 to combine HDR and SDR sources."
         )));
     }
     let single = (distinct.len() == 1 && distinct[0].3).then(|| distinct[0]);
@@ -419,6 +419,24 @@ pub fn unavailable(m: &splice_model::schema::Media) -> EngineError {
     })
 }
 
+/// The picture that the wipe `clip` starts with goes by is a file it needs, as its own is. (One that
+/// was never chosen, or that no item has, is no file: the wipe is then a dissolve, and says so.)
+pub fn check_wipe_picture(
+    seq: &Project,
+    clip: &splice_model::schema::Clip,
+    resolve: &dyn Fn(&splice_model::schema::Media) -> Option<std::path::PathBuf>,
+) -> Result<()> {
+    let wipes = clip.transition_kind() == splice_model::schema::Transition::Wipe;
+    let by = splice_model::edit::uses::picture_of(clip).filter(|_| wipes).and_then(|id| seq.media_by_id(id));
+    let Some(m) = by else { return Ok(()) };
+    let (root, _) = plan::root_media(seq, m)?;
+    let made = root.nested_project.is_some() || root.native_generator.is_some();
+    if !made && (root.offline == Some(true) || resolve(root).is_none()) {
+        return Err(unavailable(root));
+    }
+    Ok(())
+}
+
 /// The reference export's footage checks, before anything is rendered or mixed: an enabled
 /// picture clip has its file, a picture clip may not read more than 50 ms past its source's end
 /// ("ends before this clip's out point"), and the clip before a dissolve or wipe must have the
@@ -507,6 +525,11 @@ pub fn check_footage_with(
         let (_, end) = source_length(root, &path)?;
         Ok(Some((end.as_secs_f64(), root.name.clone(), sub_in.as_secs_f64())))
     };
+    for clip in &picture {
+        if clip.is_enabled() && overlaps(clip.start - lead(clip), clip.end()) {
+            check_wipe_picture(seq, clip, resolve)?;
+        }
+    }
     for clip in &picture {
         let before_time = lead(clip);
         // The clip draws from its transition's lead to its end; a tail it plays past its end for
@@ -680,7 +703,11 @@ fn export_to(
     if let Some(color) = options.color.filter(|_| options.codec.picture_color().is_none()) {
         settings.color = color;
     }
-    let timecode = if options.timecode { Some(start_timecode(seq, first)?) } else { None };
+    let timecode = if options.timecode && options.codec.keeps_timecode(seq.frame_rate) {
+        Some(start_timecode(seq, first)?)
+    } else {
+        None
+    };
     settings.timecode = timecode.clone();
     if options.picture_only {
         settings.audio = None;
@@ -696,8 +723,8 @@ fn export_to(
     };
     if options.alpha && !options.codec.planar().alpha {
         return Err(EngineError::Plan(format!(
-            "{:?} cannot store alpha (use ProRes 4444, FFV1 with alpha or PNG with alpha)",
-            options.codec
+            "{} cannot store alpha (use ProRes 4444, FFV1 with alpha or PNG with alpha)",
+            options.codec.name()
         )));
     }
     let profiles = range_profiles(engine, seq, first, stop, options.color_space, options.codec)?;

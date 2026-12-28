@@ -724,6 +724,13 @@ pub enum Target {
     Window(u8),
 }
 
+impl Track {
+    /// The same measurements of the same file, wherever the user moved the mask since.
+    pub fn measured_as(&self, other: &Track) -> bool {
+        self.file == other.file && self.runs == other.runs
+    }
+}
+
 impl Target {
     /// The mask it is of a clip.
     pub fn of(self, c: &Clip) -> Option<&Mask> {

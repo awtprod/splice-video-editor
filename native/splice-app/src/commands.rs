@@ -513,11 +513,30 @@ impl SpliceApp {
             Command::Action(a) => crate::crashlog::note_command(&format!("Action {a:?}")),
             c => crate::crashlog::note_command(crate::crashlog::command_kind(&format!("{c:?}"))),
         }
+        // (Undo and redo bring back what was; stopping to follow is what was asked for.)
+        let asked = matches!(&cmd, Command::Follow(_) | Command::Action(Action::Undo | Action::Redo));
+        let (was, generation, nests) = (self.doc.project().clone(), self.generation, self.doc.nests.len());
         let r = self.run_command(cmd);
+        if r.is_ok() && !asked && (generation, nests) == (self.generation, self.doc.nests.len()) {
+            self.tell_let_go(&was);
+        }
         // Whatever the command did (an undo or redo, stepping in or out, a recovery), the state
         // now is checked: unmergeable nest work is kept in recovery.
         self.keep_unmergeable_work();
         r
+    }
+
+    /// Says what follows nothing any more since the project was `was`, after what the status line
+    /// says already.
+    fn tell_let_go(&mut self, was: &ValidProject) {
+        let names = crate::following::let_go(was, self.doc.project());
+        let why = "the clip, the mask or the track it followed is gone";
+        let Some(line) = crate::following::said_let_go(&names, why) else { return };
+        match self.status.as_mut().filter(|s| !s.error && s.at.elapsed().as_secs() < 1) {
+            Some(s) if s.text.contains(&line) => {}
+            Some(s) => s.text = format!("{} {line}", s.text),
+            None => self.notify(line),
+        }
     }
 
     fn run_command(&mut self, cmd: Command) -> Result<(), String> {
@@ -855,7 +874,7 @@ impl SpliceApp {
                 self.refuse_keys_off_clip(&id, |clip| fx.apply(clip))?;
                 let at = self.moving_at(&id);
                 self.edit(|p, c, _| {
-                    crate::following::edit_masks(p, &id, c, |clip| {
+                    crate::grade::edit_clip(p, &id, c, |clip| {
                         let was = clip.clone();
                         fx.apply(clip);
                         track::note_moved(&was, clip, at);

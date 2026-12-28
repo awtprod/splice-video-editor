@@ -28,6 +28,7 @@ pub mod sequence;
 pub mod session;
 pub mod subclips;
 pub mod titles;
+pub mod uses;
 
 use std::sync::Arc;
 

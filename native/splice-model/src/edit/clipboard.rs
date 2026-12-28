@@ -37,6 +37,16 @@ pub struct ClipSet {
 }
 
 impl ClipSet {
+    /// The same for another project than the one it was copied in, where the clips that something
+    /// of these follows are not: it follows nothing. (What is pasted as clips sees to that itself.)
+    pub fn elsewhere(&self) -> ClipSet {
+        let mut set = self.clone();
+        for c in &mut set.clips {
+            crate::follow::rename(Arc::make_mut(c), |_| None);
+        }
+        set
+    }
+
     /// The first frame any of the clips is on.
     fn first(&self) -> Time {
         let t = self.clips.iter().map(|c| c.start).min().unwrap_or(Time::ZERO);
@@ -75,6 +85,9 @@ pub struct Pasted {
     /// Items the project had already, with another input colour or LUT than the copied clips
     /// had: a sentence for each. The project's own stays.
     pub read_otherwise: Vec<String>,
+    /// The new clips with something that followed a track of a clip that is not here: it follows
+    /// nothing now.
+    pub let_go: Vec<ClipId>,
 }
 
 /// Copies clips `ids`, with their linked partners when `linking`.
@@ -115,6 +128,8 @@ pub fn copy_clips(p: &ValidProject, ids: &[ClipId], linking: bool) -> Result<Cli
     for i in lost.choices(clips.iter()) {
         Arc::make_mut(&mut clips[i]).audio_transition = None;
     }
+    // What followed a piece of a clip that was cut goes with the piece that is copied.
+    crate::follow::to_copied(p, &mut clips);
     let media = referenced_media(p, &clips);
     Ok(ClipSet { clips, media, rate: p.frame_rate })
 }
@@ -149,14 +164,8 @@ pub fn paste_clips(
     for old in &set.clips {
         let mut c = (**old).clone();
         c.start -= first;
-        if let Some(id) = &c.media_id {
-            let Some((id, sequence)) = brought.map.get(id) else {
-                return fail(Code::ClipMediaMissing, "The source of a copied clip is gone.");
-            };
-            c.media_id = Some(id.clone());
-            if c.nested_sequence.is_some() {
-                c.nested_sequence = sequence.clone();
-            }
+        if !super::uses::rename(&mut c, |id| brought.map.get(id).cloned()) {
+            return fail(Code::ClipMediaMissing, "The source of a copied clip is gone.");
         }
         let mut c = refit_clip(&next, &c, set.rate, p.frame_rate)?;
         c.id = ids.fresh();
@@ -165,14 +174,27 @@ pub fn paste_clips(
         c.premiere_track = None;
         c.link_group =
             c.link_group.filter(|g| groups[g] > 1).map(|g| links.entry(g).or_insert_with(|| ids.fresh()).clone());
-        clips.push(Arc::new(c));
+        clips.push(c);
     }
+    // What follows a copied clip follows its copy; what follows another goes on with it where that
+    // clip is, in the sequence it was copied in, and follows nothing elsewhere.
+    let copies: HashMap<&ClipId, ClipId> =
+        set.clips.iter().zip(&clips).map(|(old, new)| (&old.id, new.id.clone())).collect();
+    let mut let_go = Vec::new();
+    for c in &mut clips {
+        let here = |id: &ClipId| (target.same_document && p.clip(id).is_some()).then(|| id.clone());
+        if crate::follow::rename(c, |id| copies.get(id).cloned().or_else(|| here(id))) {
+            let_go.push(c.id.clone());
+        }
+    }
+    let clips: Vec<Arc<Clip>> = clips.into_iter().map(Arc::new).collect();
     let end = clips.iter().map(|c| c.end()).max().unwrap_or(at);
     *made = Pasted {
         clips: clips.iter().map(|c| c.id.clone()).collect(),
         end,
         media: brought.names,
         read_otherwise: brought.read_otherwise,
+        let_go,
     };
     // `at_ends`: transitions that start where a pasted stretch ends go too.
     let place = |at_ends: bool, ids: &mut Ids| {
@@ -371,12 +393,8 @@ fn renew(m: &mut Media, ids: &mut Ids) {
         }
     }
     n.clips.for_each_mut(|c| {
-        if let Some((new, sequence)) = c.media_id.as_ref().and_then(|m| map.get(m)).cloned() {
-            let c = c.to_mut();
-            c.media_id = Some(new);
-            if c.nested_sequence.is_some() {
-                c.nested_sequence = sequence;
-            }
+        if super::uses::named_by(c).next().is_some() {
+            super::uses::rename(c.to_mut(), |id| map.get(id).cloned());
         }
     });
 }

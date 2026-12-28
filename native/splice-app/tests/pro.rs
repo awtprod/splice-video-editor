@@ -968,6 +968,16 @@ fn save_to_resolve_library_checks_then_saves_a_new_project_and_refuses_plainly()
         let id = h.state().doc.project().media.iter().find(|m| m.name == name).map(|m| m.id.clone()).expect(name);
         h.state_mut().run(Command::Relink(id, made[key].as_str().unwrap().into())).unwrap();
     }
+    // A mask that follows a track (of another film than the one there, so it stands still).
+    let followed = common::follow_a_track(h.state_mut());
+    let follows = |report: &serde_json::Value| {
+        let said = report["following"].as_array().expect("what follows a track").clone();
+        let line = said.iter().filter_map(|l| l.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(
+            line.contains(&format!("a mask of “{followed}” at ")) && line.contains("it stands still there: "),
+            "{line}"
+        );
+    };
     click_file_menu(&mut h, "Save to Resolve library…");
     let library = dir.join("library");
     match &h.state().dialog {
@@ -1017,6 +1027,8 @@ fn save_to_resolve_library_checks_then_saves_a_new_project_and_refuses_plainly()
     };
     let report = checked.1.clone().unwrap_or_else(|e| panic!("the check was refused: {e}"));
     assert_eq!(report["written"], serde_json::json!(false));
+    follows(&report);
+    h.get_by_label("What follows a track");
     shoot(&mut h, "pro-resolve-check");
     // Settings changed since the check: saving is refused until checked again.
     let mut changed = match &h.state().dialog {
@@ -1035,6 +1047,7 @@ fn save_to_resolve_library_checks_then_saves_a_new_project_and_refuses_plainly()
         _ => panic!("the dialog stays"),
     };
     let report = saved.unwrap_or_else(|e| panic!("the save was refused: {e}"));
+    follows(&report);
     let path = std::path::PathBuf::from(report["project"]["path"].as_str().unwrap()).canonicalize().unwrap();
     // In the library chosen, as a new project there; the library it came from is unchanged.
     assert!(path.starts_with(&chosen), "{path:?} is not in the chosen library {chosen:?}");

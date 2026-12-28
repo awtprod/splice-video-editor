@@ -584,6 +584,22 @@ fn a_premiere_project_opens_read_only_and_saves_back_and_a_resolve_one_opens() {
     let m = p.clips.iter().find(|c| c.kind == ClipKind::Video).and_then(|c| p.media_of(c)).expect("a picture").clone();
     let slog3 = splice_app::input_colour::InputChoice::Space("sony-slog3-cine");
     h.state_mut().run(Command::SetInput(vec![m.id.clone()], slog3)).unwrap();
+    // A mask with a track on it is no setting of Premiere's: with one, nothing is saved, by name.
+    let before = h.state().doc.project().clone();
+    let followed = common::follow_a_track(h.state_mut());
+    h.state_mut().run(Command::SavePremiereNow).unwrap();
+    wait_app(&mut h);
+    let status = h.state().status.clone().unwrap();
+    assert!(status.error && status.text.contains("Its picture effects cannot be saved to Premiere"), "{}", status.text);
+    assert_eq!(std::fs::read(&prproj).unwrap(), original);
+    h.state_mut().dialog = None;
+    // What follows a track that is gone is saved where it stands, and that is what is said.
+    let mut left = before.to_project();
+    let i = left.clips.iter().position(|c| c.kind == ClipKind::Video && c.media_id.is_some()).unwrap();
+    let home = splice_model::follow::Thing { at: [0.5; 2], size: 1.0, turn: 0.0 };
+    let target = splice_model::track::Target::Mask(0);
+    left.clips.make_mut(i).follow = Some(splice_model::follow::Follow::of("gone".into(), target, home, true, false));
+    h.state_mut().doc.editor.replace_current(splice_model::ValidProject::check(left).unwrap());
     h.state_mut().run(Command::SavePremiere).unwrap();
     h.step();
     h.step();
@@ -593,7 +609,9 @@ fn a_premiere_project_opens_read_only_and_saves_back_and_a_resolve_one_opens() {
     assert!(!status.1, "saved back: {}", status.0);
     let Some(Dialog::Notes(title, lost)) = h.state_mut().dialog.take() else { panic!("what Premiere does not get") };
     assert_eq!(title, "What Premiere does not get");
-    assert_eq!(lost, [format!("{}: its input colour (Sony S-Log3 / S-Gamut3.Cine); set it there.", m.name)]);
+    assert_eq!(lost[0], format!("{}: its input colour (Sony S-Log3 / S-Gamut3.Cine); set it there.", m.name));
+    assert!(lost.len() == 2 && lost[1].starts_with(&format!("“{followed}” at ")), "{lost:?}");
+    assert!(lost[1].contains("it stands still there: ") && !lost[1].contains("keyframes"), "{lost:?}");
     assert_eq!(
         std::fs::read(splice_app::interchange::premiere_backup(&prproj)).unwrap(),
         original,

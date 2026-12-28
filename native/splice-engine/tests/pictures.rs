@@ -146,3 +146,79 @@ fn nothing_is_replaced_and_nothing_is_left_behind() {
     assert!(matches!(stopped, Err(splice_engine::EngineError::Cancelled)));
     assert_eq!(names(&dir), before);
 }
+
+/// A DPX says at what rate it is shown and its timecode, in the two headers other programs look in;
+/// the other kinds have no place for it, and the report claims none.
+#[test]
+fn a_dpx_says_its_rate_and_timecode() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("pictures-timecode");
+    let (p, _) = project(&dir, "96x64");
+    let with = |(num, den): (u32, u32), start: i64, drop: bool| {
+        let mut p = p.clone();
+        p.frame_rate = splice_model::FrameRate::new(num, den).unwrap();
+        (p.start_timecode, p.drop_frame) = (Some(start), Some(drop));
+        p.clips.make_mut(0).duration = p.frame_rate.frames(3);
+        p
+    };
+    let probed = |file: &Path| tm::ffprobe_json(&["-show_streams", "-show_frames", file.to_str().unwrap()]);
+    let day = 24 * 3600;
+    for (name, rate, start, drop, first, second, bcd) in [
+        // Over the end of the day, at a rate that is no whole number.
+        ("film", (24, 1), day * 24 - 1, false, "23:59:59:23", "00:00:00:00", [0x23, 0x59, 0x59, 0x23]),
+        // The first frame number that drop-frame leaves out: 00:01:00;02 comes after 00:00:59;29.
+        ("video", (30000, 1001), 1799, true, "00:00:59;29", "00:01:00;02", [0x00, 0x00, 0x59, 0x29]),
+    ] {
+        let p = with(rate, start, drop);
+        let report =
+            export(&gpu, &p, &dir.join(format!("{name}.dpx")), ExportOptions { timecode: true, ..options("dpx") });
+        let report = report.unwrap();
+        assert_eq!(report.timecode.as_deref(), Some(first));
+        let file = |n: usize| dir.join(name).join(format!("{name}_{n:06}.dpx"));
+        let bytes = std::fs::read(file(1)).unwrap();
+        // (The headers' numbers are in the order of the file's first four letters.)
+        let word = |at: usize| {
+            let four: [u8; 4] = bytes[at..at + 4].try_into().unwrap();
+            if &bytes[..4] == b"SDPX" { u32::from_be_bytes(four) } else { u32::from_le_bytes(four) }
+        };
+        assert_eq!((word(4), word(16)), (2048, bytes.len() as u32), "where the picture is, and the length");
+        assert_eq!(word(1920), u32::from_be_bytes(bcd), "{name}");
+        for at in [1724, 1940] {
+            assert_eq!(
+                f32::from_bits(word(at)),
+                (f64::from(rate.0) / f64::from(rate.1)) as f32,
+                "{name}: the rate at {at}"
+            );
+        }
+        for (n, label) in [(1, first), (2, second)] {
+            // (The header does not say whether a label is drop-frame. FFmpeg does not say the rate: it
+            // takes 25 for every image sequence it is not told of.)
+            let said = probed(&file(n));
+            let label = label.replace(';', ":");
+            assert!(said.contains(&format!("\"timecode\": \"{label}\"")), "{name} {n}: {said}");
+        }
+    }
+    // Asked for none, a DPX says none, and its rate all the same.
+    let p24 = with((24, 1), 1000, false);
+    export(&gpu, &p24, &dir.join("bare.dpx"), ExportOptions { timecode: false, ..options("dpx") }).unwrap();
+    let bytes = std::fs::read(dir.join("bare").join("bare_000001.dpx")).unwrap();
+    assert!(bytes[1920..1924] == [0xFF; 4] && bytes[1724..1728] != [0xFF; 4]);
+    for preset in ["png", "tiff", "exr"] {
+        let to = dir.join(preset).with_extension(if preset == "tiff" { "tif" } else { preset });
+        let report = export(&gpu, &p24, &to, ExportOptions { timecode: true, ..options(preset) }).unwrap();
+        assert_eq!(report.timecode, None, "{preset}");
+    }
+}
+
+/// Pictures are in Rec. 709: an HDR colour space asked for is refused, in words.
+#[test]
+fn hdr_pictures_are_refused_in_plain_words() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("pictures-hdr");
+    let (p, _) = project(&dir, "96x64");
+    let with = |space| ExportOptions { color_space: space, ..options("png") };
+    let refused = export(&gpu, &p, &dir.join("a.png"), with(splice_engine::ColorSpace::Pq)).unwrap_err().to_string();
+    assert!(refused.contains("A sequence of PNG pictures cannot carry HDR"), "{refused}");
+    assert!(!refused.contains("Pictures(") && !refused.contains('{'), "{refused}");
+    assert!(!dir.join("a").exists());
+}

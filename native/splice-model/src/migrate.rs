@@ -1411,10 +1411,30 @@ pub fn export_reference(project: &Project) -> Value {
     o.finish()
 }
 
+/// What a saved project says it was written by: the version of Splice.
+const WRITTEN_BY: &str = "writtenBy";
+
+/// Whether `version` (as [`save_native`] writes it) is that of a newer Splice than this one. What is
+/// not a version is not.
+pub fn is_newer(version: &str) -> bool {
+    /// The numbers, then what a pre-release adds; the release comes after its pre-releases.
+    fn parts(v: &str) -> Option<([u64; 3], bool, Vec<u64>)> {
+        let v = v.split('+').next()?;
+        let (numbers, pre) = v.split_once('-').map_or((v, None), |(n, p)| (n, Some(p)));
+        let mut n = numbers.split('.').map(|n| n.parse().ok());
+        let three = [n.next()??, n.next()??, n.next()??];
+        // (alpha, beta and rc are in the order of their first letters.)
+        let word = |w: &str| w.parse().unwrap_or_else(|_| u64::from(w.bytes().next().unwrap_or(0)));
+        Some((three, pre.is_none(), pre.into_iter().flat_map(|p| p.split('.')).map(word).collect()))
+    }
+    parts(version).zip(parts(env!("CARGO_PKG_VERSION"))).is_some_and(|(that, this)| that > this)
+}
+
 /// The project in the native versioned format, pretty-printed.
 pub fn save_native(project: &Project) -> String {
     let mut p = project.clone();
     p.schema_version = SCHEMA_VERSION;
+    p.extra.insert(WRITTEN_BY.into(), env!("CARGO_PKG_VERSION").into());
     serde_json::to_string_pretty(&p).expect("serializable")
 }
 
@@ -1506,12 +1526,29 @@ pub(crate) fn check_native_clip(rate: FrameRate, clip: &Clip) -> Result<()> {
 }
 
 /// Open a project in the native format: check its version, upgrade it through the migration
-/// chain, read it, and validate it ([`validate_native`]).
+/// chain, read it, and validate it ([`validate_native`]). One that cannot be read and was written by
+/// a newer Splice is said to be that.
 pub fn open_native(text: &str) -> Result<Project> {
     let mut value: Value = serde_json::from_str(text).map_err(|e| ModelError::new(Code::Unreadable, e.to_string()))?;
     if value.get("schemaVersion").is_none() {
         return fail(Code::Unreadable, "Not a native Splice project (no schemaVersion).");
     }
+    let written = value.as_object_mut().and_then(|o| o.shift_remove(WRITTEN_BY));
+    read_native(value).map_err(|e| match written.as_ref().and_then(Value::as_str).filter(|v| is_newer(v)) {
+        Some(v) if e.code != Code::NewerProject => ModelError::new(
+            Code::NewerProject,
+            format!(
+                "This project was made with a newer Splice ({v}) and uses something this one ({}) does not have. \
+                 Update Splice to open it. ({})",
+                env!("CARGO_PKG_VERSION"),
+                e.message
+            ),
+        ),
+        _ => e,
+    })
+}
+
+fn read_native(mut value: Value) -> Result<Project> {
     upgrade_project(&mut value, "", None)?;
     let mut project: Project =
         serde_json::from_value(value).map_err(|e| ModelError::new(Code::Unreadable, e.to_string()))?;
@@ -1535,7 +1572,9 @@ fn upgrade_project(value: &mut Value, path: &str, inherited: Option<u32>) -> Res
         return fail(Code::Unreadable, format!("{path}schemaVersion 0 is not a project format (formats start at 1)."));
     }
     if version > SCHEMA_VERSION {
-        return fail(Code::Unreadable, format!("{path}This project was saved by a newer Splice (format {version})."));
+        let what =
+            format!("{path}This project was saved by a newer Splice (format {version}). Update Splice to open it.");
+        return fail(Code::NewerProject, what);
     }
     for from in version..SCHEMA_VERSION {
         upgrade_step(value, from)?;

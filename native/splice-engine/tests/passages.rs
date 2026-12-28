@@ -444,3 +444,27 @@ fn what_cannot_be_drawn_is_a_mix_and_says_so() {
     let (whip, plain) = (modes(json!({"motion": "whip"})), modes(Value::Null));
     assert_eq!(apart(&draw(&mut e, &gpu, &whip, CUT), &draw(&mut e, &gpu, &plain, CUT)), 0.0);
 }
+
+/// The picture a wipe goes by is footage like any other: with its file gone an export is refused by
+/// its name, as when a clip's own is, and not made with a dissolve in its place.
+#[test]
+fn an_export_without_the_wipes_picture_is_refused() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("passages-picture-gone");
+    let (a, b) = (map(&dir, 30), map(&dir, 220));
+    let v = by_ramp(&dir, &a, &b, json!({}));
+    let p = project(&v);
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let end = p.frame_rate.frame_ceil(p.timeline_end());
+    let mut check = |p: &Project, range: (i64, i64)| splice_engine::export::check_footage(&mut e, p, range.0, range.1);
+    check(&p, (0, end)).unwrap();
+    std::fs::remove_file(dir.join("ramp.png")).unwrap();
+    let said = check(&p, (0, end)).unwrap_err().to_string();
+    assert!(said.contains("ramp"), "{said}");
+    // Not where the wipe is not shown, nor for a transition that goes by none.
+    check(&p, (0, 2)).unwrap();
+    let mut plain = v.clone();
+    plain["clips"][1]["transition"] = json!("dissolve");
+    plain["clips"][1]["transitionStyle"] = Value::Null;
+    check(&project(&plain), (0, end)).unwrap();
+}

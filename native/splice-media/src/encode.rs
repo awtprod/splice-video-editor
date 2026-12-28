@@ -313,6 +313,44 @@ impl VideoCodec {
         })
     }
 
+    /// What it is called.
+    pub fn name(self) -> &'static str {
+        match self {
+            VideoCodec::ProRes(ProRes::Proxy) => "ProRes 422 Proxy",
+            VideoCodec::ProRes(ProRes::Lt) => "ProRes 422 LT",
+            VideoCodec::ProRes(ProRes::Standard) => "ProRes 422",
+            VideoCodec::ProRes(ProRes::Hq) => "ProRes 422 HQ",
+            VideoCodec::ProRes(ProRes::P4444) => "ProRes 4444",
+            VideoCodec::ProRes(ProRes::P4444Xq) => "ProRes 4444 XQ",
+            VideoCodec::DnxHr(DnxHr::Lb) => "DNxHR LB",
+            VideoCodec::DnxHr(DnxHr::Sq) => "DNxHR SQ",
+            VideoCodec::DnxHr(DnxHr::Hq) => "DNxHR HQ",
+            VideoCodec::DnxHr(DnxHr::Hqx) => "DNxHR HQX",
+            VideoCodec::DnxHr(DnxHr::R444) => "DNxHR 444",
+            VideoCodec::Ffv1 { alpha: true, .. } => "FFV1 with alpha",
+            VideoCodec::Ffv1 { .. } => "FFV1",
+            VideoCodec::H264(_) => "H.264",
+            VideoCodec::Hevc { ten_bit: false, .. } => "8-bit HEVC",
+            VideoCodec::Hevc { .. } => "10-bit HEVC",
+            VideoCodec::Av1 { ten_bit: false, .. } => "8-bit AV1",
+            VideoCodec::Av1 { .. } => "10-bit AV1",
+            VideoCodec::Pictures(Picture::Png { alpha: false }) => "A sequence of PNG pictures",
+            VideoCodec::Pictures(Picture::Png { alpha: true }) => "A sequence of PNG pictures with alpha",
+            VideoCodec::Pictures(Picture::Tiff) => "A sequence of TIFF pictures",
+            VideoCodec::Pictures(Picture::Dpx) => "A sequence of DPX pictures",
+            VideoCodec::Pictures(Picture::Exr) => "A sequence of OpenEXR pictures",
+        }
+    }
+
+    /// Whether an export in it says its timecode: every video format, and DPX pictures at rates
+    /// they have digits for.
+    pub fn keeps_timecode(self, rate: FrameRate) -> bool {
+        match self {
+            VideoCodec::Pictures(kind) => kind == Picture::Dpx && pictures::dpx_counts(rate),
+            _ => true,
+        }
+    }
+
     /// Long-GOP codecs (H.264, HEVC, AV1) as opposed to intra-only.
     pub fn is_long_gop(self) -> bool {
         self.family().is_some()
@@ -364,6 +402,16 @@ impl Container {
             e if Picture::is_extension(e) => Container::Pictures,
             _ => return None,
         })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Container::Mov => "MOV",
+            Container::Mp4 => "MP4",
+            Container::Mxf => "MXF",
+            Container::Mkv => "MKV",
+            Container::Pictures => "picture",
+        }
     }
 
     fn muxer(self) -> &'static str {
@@ -889,6 +937,27 @@ fn opened_video(
     ctx.open_as_with(codec, opts).map_err(|e| format!("{name}: {e}"))
 }
 
+/// A DPX picture that also says its rate and its timecode.
+fn dated(settings: &EncodeSettings, packet: &ff::Packet) -> ff::Packet {
+    use splice_model::timecode;
+    let rate = settings.rate;
+    // (Pictures are encoded with the frame's number for a time.)
+    let label = settings.timecode.as_deref().and_then(|start| {
+        let drop = start.contains(';');
+        let first = timecode::parse_smpte(start, rate, Some(drop)).ok()?;
+        let at = timecode::wrap_day(first + packet.pts()?, rate, drop);
+        let fields = timecode::fields(at, rate, drop);
+        Some(fields.map(|n| n as u8)).filter(|_| pictures::dpx_counts(rate))
+    });
+    let Some(bytes) = packet.data().and_then(|d| pictures::stamped(d, rate, label)) else { return packet.clone() };
+    let mut out = ff::Packet::copy(&bytes);
+    out.set_pts(packet.pts());
+    out.set_dts(packet.dts());
+    out.set_duration(packet.duration());
+    out.set_flags(packet.flags());
+    out
+}
+
 impl Encoder {
     /// Creates `path` and opens the encoders. `audio` supplies the sound when the settings ask
     /// for it (its rate and channel count are used as they are).
@@ -901,8 +970,9 @@ impl Encoder {
         let path = path.as_ref().to_path_buf();
         if !settings.codec.fits(settings.container) {
             return Err(Error::Unsupported(format!(
-                "{:?} cannot be written to {:?}",
-                settings.codec, settings.container
+                "{} cannot be written to {} files",
+                settings.codec.name(),
+                settings.container.name()
             )));
         }
         if settings.width == 0 || settings.height == 0 || settings.width % 2 == 1 || settings.height % 2 == 1 {
@@ -1217,6 +1287,9 @@ impl Encoder {
         loop {
             match video.receive_packet(&mut packet) {
                 Ok(()) => {
+                    if self.settings.codec == VideoCodec::Pictures(Picture::Dpx) {
+                        packet = dated(&self.settings, &packet);
+                    }
                     packet.set_stream(self.video_stream);
                     let tb =
                         self.output.stream(self.video_stream).map(|s| s.time_base()).unwrap_or(self.video_time_base);

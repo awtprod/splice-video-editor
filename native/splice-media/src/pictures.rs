@@ -10,12 +10,15 @@
 //! A sequence is asked for by the name one picture of it would have (`shots/cut.png`), and is
 //! the folder of that name (`shots/cut/cut_000001.png`, and on). It is written under another name
 //! and gets its own when it is complete. It never replaces anything: when there is a folder of that
-//! name already, it is `cut 2`. The pictures carry no sound and no frame rate.
+//! name already, it is `cut 2`. The pictures carry no sound. A DPX says at what rate it is shown and
+//! what its timecode is ([`stamped`]); the other kinds have no agreed place for either and say neither.
 
 use std::io::{ErrorKind, Result};
 use std::path::{Path, PathBuf};
 
 use ffmpeg_next::format::Pixel;
+
+use crate::time::FrameRate;
 
 /// A kind of picture file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
@@ -130,6 +133,54 @@ pub(crate) fn place(temp: &Path, folder: &Path) -> Result<PathBuf> {
         }
     }
     Err(ErrorKind::AlreadyExists.into())
+}
+
+/// The generic part of a DPX header, and all of it with the film's and the television's part.
+const DPX_GENERIC: usize = 1664;
+const DPX_HEADER: usize = 2048;
+
+/// Whether every timecode at `rate` can be said in a DPX: it has two digits for the frames.
+pub fn dpx_counts(rate: FrameRate) -> bool {
+    rate.nominal() <= 100
+}
+
+/// A DPX as FFmpeg writes it (the generic header, then the picture) with the film's and the
+/// television's header put between (SMPTE 268M): the rate it is shown at in both, and `timecode`
+/// (hours, minutes, seconds, frames) in the television's. `None`: not a DPX of that make.
+pub(crate) fn stamped(dpx: &[u8], rate: FrameRate, timecode: Option<[u8; 4]>) -> Option<Vec<u8>> {
+    let big = match dpx.get(..4)? {
+        b"SDPX" => true,
+        b"XPDS" => false,
+        _ => return None,
+    };
+    let word = |v: u32| if big { v.to_be_bytes() } else { v.to_le_bytes() };
+    if dpx.len() < DPX_GENERIC || dpx[4..8] != word(DPX_GENERIC as u32) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(dpx.len() + DPX_HEADER - DPX_GENERIC);
+    out.extend_from_slice(&dpx[..DPX_GENERIC]);
+    // (All ones: not said.)
+    out.resize(DPX_HEADER, 0xFF);
+    out.extend_from_slice(&dpx[DPX_GENERIC..]);
+    let size = out.len() as u32;
+    let mut put = |at: usize, v: u32| out[at..at + 4].copy_from_slice(&word(v));
+    // Where the picture starts, and the lengths of the file and of the two parts of the header.
+    put(4, DPX_HEADER as u32);
+    put(16, size);
+    put(24, DPX_GENERIC as u32);
+    put(28, (DPX_HEADER - DPX_GENERIC) as u32);
+    let shown = (rate.as_f64() as f32).to_bits();
+    put(1724, shown);
+    put(1940, shown);
+    if let Some(parts) = timecode {
+        // (Two decimal digits to a byte, the hours first.)
+        put(1920, u32::from_be_bytes(parts.map(|n| n / 10 * 16 + n % 10)));
+    }
+    // The texts of the film's header: empty.
+    for text in [1664..1712, 1732..1920] {
+        out[text].fill(0);
+    }
+    Some(out)
 }
 
 /// The bytes of the files in a sequence's folder.

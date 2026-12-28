@@ -229,6 +229,20 @@ fn it_goes_on_following_when_the_track_or_its_clip_is_changed() {
     q.clips = splice_model::clips::Clips::from_vec(clips);
     near(red(&mut e, &gpu, &q, 40, Strictness::Monitor), wants(52.0, 22.0, 1.0, film, all), "cut");
 
+    // Another clip there with a mask of the same number, tracked on something else, or another file's:
+    // no piece of it. It stands where the thing was seen last.
+    for other in ["track", "media"] {
+        let mut q = q.clone();
+        let mut same = q.media.iter().find(|m| m.id == *"m").unwrap().as_ref().clone();
+        same.id = "m2".into();
+        q.media.push(std::sync::Arc::new(same));
+        change(&mut q, "d", |d| match other {
+            "track" => MASK.of_mut(d).unwrap().track = Some(known(&set.film, 60.0)),
+            _ => d.media_id = Some("m2".into()),
+        });
+        near(red(&mut e, &gpu, &q, 40, Strictness::Monitor), wants(35.0, 22.0, 1.0, film, all), other);
+    }
+
     // Trimmed away under it: it stands where the thing was seen last.
     let mut q = p.clone();
     change(&mut q, "c", |c| c.duration = Time::from_secs(1));
@@ -250,7 +264,9 @@ fn baked_to_keyframes_it_does_the_same() {
     let mut e = Engine::new(&gpu, EngineOptions::default());
     let mut p = set.project(json!({}), json!({}));
     join(&mut p, "t", None, 10, (true, true));
-    let keys = baked(&p, "t", None, &mut Files::new(&find, None)).expect("bakes");
+    let made = baked(&p, "t", None, &mut Files::new(&find, None)).expect("bakes");
+    assert_eq!((made.limited, made.from), (0, None));
+    let keys = made.keys;
     let count = |k: &str| keys.iter().find(|l| l.0 == k).unwrap().1.len();
     assert!(count("scale") <= 6 && count("rotation") <= 6 && count("x") < 40, "{:?}", keys.iter().map(|k| k.1.len()));
     let mut q = p.clone();
@@ -308,7 +324,7 @@ fn a_mask_on_another_clip_goes_along() {
     let to = [b[0] + grown * (cos * dx - sin * dy), b[1] + grown * (sin * dx + cos * dy)];
     let want = [to[0], to[1], before[2] * grown, before[3] + turn.to_degrees()];
     near(red(&mut e, &gpu, &q, 40, Strictness::Monitor), want, "on a turned and mirrored clip");
-    let keys = baked(&q, "t", Some(MASK), &mut Files::new(&find, None)).expect("bakes");
+    let keys = baked(&q, "t", Some(MASK), &mut Files::new(&find, None)).expect("bakes").keys;
     change(&mut q, "t", |c| {
         let list = c.keyframes.get_or_insert_default();
         keys.into_iter().for_each(|(k, l)| drop(list.insert(k, l)));

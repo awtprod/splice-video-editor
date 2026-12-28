@@ -28,8 +28,21 @@ What is not built at all is listed under [What it lacks](../README.md#what-it-la
   colours, blur, sharpening, grain, noise reduction, moving titles and attached proxies. Log footage looks
   flat there.
 
+### Going back from a newer Splice to 0.2.0-alpha.2 or older
+
+- **A project with one of the new transitions does not open in 0.2.0-alpha.2 or older**: an iris, a box, a clock or a
+  wipe by a picture; a film dissolve, a blur, a zoom, a whip pan or a light leak. One is enough, and the message only says that the
+  transition style is invalid. Nothing is damaged: the newer Splice opens the project as before. If you share
+  projects, update every copy of Splice first, or change those transitions to a dissolve, a wipe, a push or a slide.
+- **Titles, pictures and masks that follow a track stand still in 0.2.0-alpha.2**, which leaves the setting in the file.
+  Meanwhile, use "Make keyframes" before you hand the project over.
+- From the next version on, a project that Splice cannot read because a newer one made it says so, with both versions.
+
 ### Since 0.2.0-alpha.2
 
+- **DPX pictures say their timecode and frame rate; PNG, TIFF and OpenEXR have no place for either**, so exports in those
+  say none. Drop-frame timecode is written with its right numbers, but a DPX cannot say that it is drop-frame: where the other
+  program asks, choose it there. Above 100 frames a second DPX pictures have no timecode.
 - **The multicam viewer shows its angles as they were recorded**, also those of a clip that hides a part of
   its picture, and so do the bins and the source monitor. The program monitor and the export hide it.
 - **Under an adjustment clip that hides or blurs, very fine writing can show a coarse pattern on a small
@@ -57,9 +70,9 @@ What is not built at all is listed under [What it lacks](../README.md#what-it-la
 
 ### In both
 
-- **Exports waiting in the render queue are not kept** (the queue came with 0.2.0-alpha.2). Quitting asks first;
-  a crash, or Windows ending the session, drops them without asking. No half-written file takes
-  the place of a finished one.
+- **0.2.0-alpha.2 does not keep the exports waiting in its render queue.** Quitting asks first; a crash, or Windows ending
+  the session, drops them without asking. What comes after it keeps them, and those that failed with the
+  reason, until they are made or you take them off. No half-written file takes the place of a finished one.
 - **HEVC on Windows needs graphics hardware that encodes it**, or your own FFmpeg: Windows has no
   software HEVC encoder. 10-bit HEVC does not work through Media Foundation at all.
 - **Stabilisation can go wrong** on plain or lamp-lit walls with someone walking past (tripod mode can

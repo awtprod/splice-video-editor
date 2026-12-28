@@ -273,6 +273,30 @@ fn the_assistant_lets_a_title_follow() {
     let c = clip(&h, &title);
     assert!(c.follow.is_none() && c.keyframes.is_some());
     assert!(tool(&mut h, json!({ "clip": title, "end": "stop" })).is_err());
+
+    // A mask's number is a whole one (0.0 is 0), and never "the whole clip" when it is not; what is
+    // asked names the mask.
+    let before = h.state().doc.project().clone();
+    let t = named("follow_track").unwrap();
+    for (n, right) in
+        [(json!(0), true), (json!(0.0), true), (json!(0.5), false), (json!(-1), false), (json!("0"), false)]
+    {
+        for key in ["mask", "to_mask"] {
+            let mut a = json!({ "clip": title, "to": camera });
+            a[key] = n.clone();
+            match checked(t, &a) {
+                Ok(a) => {
+                    assert!(right, "{key} {n}");
+                    let asked = (t.says)(h.state().doc.project(), &a);
+                    assert!(asked.contains("mask 1 of "), "{key} {n}: {asked}");
+                }
+                Err(e) => assert!(!right && e.contains(key), "{key} {n}: {e}"),
+            }
+        }
+        // (The title has no mask: there is nothing there to let follow.)
+        assert!(tool(&mut h, json!({ "clip": title, "mask": n, "to": camera })).is_err(), "{n}");
+        assert_eq!(*h.state().doc.project(), before, "{n}");
+    }
 }
 
 /// What is followed is a mask in a list: another one taken out of it changes nothing, that one
@@ -359,4 +383,122 @@ fn an_export_gets_keyframes_and_says_so() {
     let (flat, notes) = without_tracks(&project, None, store);
     assert!(flat.clip(&title).unwrap().follow.is_none() && flat.clip(&camera).unwrap().follow.is_none());
     assert!(notes.len() == 2 && notes[0].contains("stands still there") && notes[0].contains("offline"), "{notes:?}");
+    assert!(!notes.iter().any(|n| n.contains("written as keyframes")), "nothing was: {notes:?}");
+
+    // Those in a nest are said too, and where they are.
+    let ids: Vec<ClipId> = project.clips.iter().map(|c| c.id.clone()).collect();
+    run(&mut h, Command::Select(ids, SelectMode::Replace));
+    run(&mut h, Command::Nest("Inner".into()));
+    let project = h.state().doc.project().clone();
+    let name = project.media.iter().find(|m| m.nested_project.is_some()).unwrap().name.clone();
+    let store = splice_engine::stabilize::Store::new(dir.join("store"));
+    let notes = without_tracks(&project, None, store).1;
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert!(notes.iter().all(|n| n.contains(&format!(" in {name} ")) && n.contains("stands still there")), "{notes:?}");
+}
+
+fn status(h: &App) -> String {
+    h.state().status.as_ref().map(|s| s.text.clone()).unwrap_or_default()
+}
+
+/// The film cut in two under a title and its first part deleted: the title goes on with what is
+/// left, in the same step. With that gone too it stands still, and that is said.
+#[test]
+fn a_title_stays_with_what_is_left_of_the_film() {
+    let _one = serial();
+    let Some((mut h, _, [camera, title])) = opened("follow-razor", vec![mask()]) else { return };
+    let stood = at(&mut h, &title, 40);
+    follow(&mut h, "film.mp4, mask 1");
+    let there = at(&mut h, &title, 40);
+    run(&mut h, Command::Select(vec![camera.clone()], SelectMode::Replace));
+    run(&mut h, Command::Seek(time(10)));
+    run(&mut h, Command::Action(Action::AddEdit));
+    assert!(off(at(&mut h, &title, 40), there) < 0.3, "cut only");
+    run(&mut h, Command::Select(vec![camera.clone()], SelectMode::Replace));
+    let steps = depth(&h);
+    run(&mut h, Command::Action(Action::Delete));
+    assert_eq!(depth(&h), steps + 1, "one step");
+    assert!(off(at(&mut h, &title, 40), there) < 0.3, "the head deleted");
+    assert_eq!(lost(h.state().doc.project(), &clip(&h, &title)), None);
+    assert!(!status(&h).contains("no longer follows"), "{}", status(&h));
+
+    let film = |c: &&std::sync::Arc<Clip>| c.kind == ClipKind::Video;
+    let rest = h.state().doc.project().clips.iter().find(film).unwrap().id.clone();
+    run(&mut h, Command::Select(vec![rest], SelectMode::Replace));
+    h.state_mut().run(Command::Action(Action::Delete)).unwrap();
+    assert!(status(&h).contains("“This one” no longer follows a track"), "{}", status(&h));
+    settle(&mut h);
+    assert!(off(at(&mut h, &title, 40), stood) < 0.3, "where the user set it");
+    undo(&mut h);
+    assert!(off(at(&mut h, &title, 40), there) < 0.3);
+}
+
+/// Copied together the copy follows the copy; alone it follows the same film in the same sequence,
+/// and in another project nothing, which is said.
+#[test]
+fn a_copy_follows_its_own_film_or_says_that_it_follows_none() {
+    let _one = serial();
+    let Some((mut h, dir, [camera, title])) = opened("follow-copy", vec![mask()]) else { return };
+    follow(&mut h, "film.mp4, mask 1");
+    run(&mut h, Command::SaveAs(dir.join("p.splice")));
+    let titles = |h: &App, but: &ClipId| {
+        let p = h.state().doc.project();
+        p.clips.iter().filter(|c| c.kind == ClipKind::Title && c.id != *but).cloned().collect::<Vec<_>>()
+    };
+    let end = h.state().doc.project().timeline_end();
+    run(&mut h, Command::Select(vec![camera.clone(), title.clone()], SelectMode::Replace));
+    run(&mut h, Command::Action(Action::Copy));
+    run(&mut h, Command::Seek(end));
+    run(&mut h, Command::Action(Action::Paste));
+    let followed = titles(&h, &title)[0].follow.clone().unwrap().clip;
+    assert!(followed != camera && h.state().doc.project().clip(&followed).unwrap().start >= end, "{followed}");
+    undo(&mut h);
+
+    run(&mut h, Command::Select(vec![title.clone()], SelectMode::Replace));
+    run(&mut h, Command::Action(Action::Copy));
+    run(&mut h, Command::Seek(end));
+    run(&mut h, Command::Action(Action::Paste));
+    assert_eq!(titles(&h, &title)[0].follow.clone().unwrap().clip, camera);
+    undo(&mut h);
+
+    let rate = FrameRate::new(24, 1).unwrap();
+    h.state_mut().run(Command::NewProject { name: "Other".into(), width: 640, height: 360, rate }).unwrap();
+    h.state_mut().run(Command::Action(Action::Paste)).unwrap();
+    assert!(titles(&h, &"none".into())[0].follow.is_none());
+    assert!(status(&h).contains("“This one” no longer follows a track"), "{}", status(&h));
+}
+
+/// Keyframes have limits: where a clip went past them, the notice, the assistant's answer and the
+/// notes of a file for another program say how many keyframes that is and from when.
+#[test]
+fn keyframes_that_cannot_go_as_far_say_so() {
+    let _one = serial();
+    let Some((mut h, _, [camera, title])) = opened("follow-large", vec![mask()]) else { return };
+    use splice_app::commands::KeyEdit;
+    run(&mut h, Command::Seek(Time::ZERO));
+    for (prop, value) in [("scale", 350.0), ("x", 80.0)] {
+        run(&mut h, Command::Key { clip: title.clone(), prop, edit: KeyEdit::Value(value) });
+    }
+    let join =
+        FollowEdit::Join { clip: title.clone(), what: None, to: camera, target: MASK, scale: true, rotation: false };
+    run(&mut h, Command::Follow(join));
+    let project = h.state().doc.project().clone();
+    h.state_mut().run(Command::Follow(FollowEdit::Bake(title.clone(), None))).unwrap();
+    let said = status(&h);
+    let limits = said.split_once("it no longer follows the track. ").expect(&said).1.to_string();
+    // "7 of the 60 are at the limit of what keyframes can say, from 01:00:00:05 on: …"
+    let (n, rest) = limits.split_once(" of the ").expect(&said);
+    assert!(n.parse::<usize>().unwrap() > 0 && rest.contains(" from 01:00:0"), "{said}");
+    // It is so: from there on a value is at its limit, and not before.
+    let from = rest.split_once(" from ").unwrap().1.split_once(" on").unwrap().0.to_string();
+    let first = (0..48).find(|f| h.state().doc.project().timecode().label(time(*f)) == from).expect(&from);
+    let keys = clip(&h, &title).keyframes.unwrap();
+    let at_limit = |k: &splice_model::schema::Keyframe, top: f64| k.value >= top - 0.001;
+    let found =
+        keys["x"].iter().filter(|k| at_limit(k, 100.0)).chain(keys["scale"].iter().filter(|k| at_limit(k, 400.0)));
+    let found = found.map(|k| k.time).min().unwrap();
+    assert!(found >= time(first) && found <= time(first + 1), "{found:?}, said from {first}");
+    let store = splice_engine::stabilize::Store::new(std::env::temp_dir().join("follow-large-store"));
+    let notes = without_tracks(&project, None, store).1;
+    assert!(notes.len() == 1 && notes[0].contains(&limits), "{notes:?} without {limits}");
 }

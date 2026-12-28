@@ -121,8 +121,7 @@ pub fn paste_attributes(p: &ValidProject, set: &ClipSet, to: &[ClipId], what: At
         if let Some(f) = from_picture {
             if what.motion {
                 c.transform = f.transform.clone();
-                let there = |g: &&crate::follow::Follow| g.clip != c.id && p.clip(&g.clip).is_some();
-                c.follow = f.follow.as_ref().filter(there).cloned();
+                c.follow = f.follow.clone();
             }
             if f.kind == ClipKind::Title && c.kind == ClipKind::Title {
                 paste_style(&mut c, f, what);
@@ -191,6 +190,20 @@ pub fn paste_attributes(p: &ValidProject, set: &ClipSet, to: &[ClipId], what: At
             };
             none.iter().for_each(|part| finish::remove(&mut c, part));
         }
+    }
+    // What came along follows what is there, never itself; what followed a mask that was replaced
+    // does not take up the one in its place.
+    for t in targets.iter().filter(|_| what.motion || what.effects || what.colour) {
+        let Some(c) = next.clips.find(&t.id).cloned() else { continue };
+        let bad = |g: &ClipId| p.clip(g).is_none() || crate::follow::comes_back(&next, &t.id, g);
+        let bad: Vec<ClipId> = crate::follow::all_of(&c).iter().map(|f| f.1.clip.clone()).filter(bad).collect();
+        if !bad.is_empty()
+            && let Some(i) = next.clips.position(&t.id)
+        {
+            let mut c = next.clips.make_mut(i);
+            crate::follow::rename(&mut c, |id| (!bad.contains(id)).then(|| id.clone()));
+        }
+        crate::follow::replaced(p, &mut next, &t.id);
     }
     commit(p, next, ctx)
 }

@@ -47,15 +47,16 @@ pub fn add_media(p: &ValidProject, items: Vec<Media>, ctx: Ctx) -> Outcome {
     commit(p, next, ctx)
 }
 
-/// Remove media items that no clip uses. A used item is refused, naming it.
+/// Remove media items that no clip of the sequence names ([`super::uses`]). A used item is refused,
+/// naming it. (A nested sequence holds copies of its own: nothing of it is lost.)
 pub fn remove_media(p: &ValidProject, ids: &[MediaId], ctx: Ctx) -> Outcome {
     for id in ids {
         if let Some(item) = p.media_by_id(id) {
-            if p.clips.iter().any(|c| c.media_id.as_ref() == Some(id)) {
+            let users = || p.clips.iter().filter(|c| super::uses::named_by(c).any(|m| m == id));
+            if users().any(|c| c.media_id.as_ref() == Some(id)) {
                 return fail(Code::Refused, format!("{} is used in the timeline; delete its clips first.", item.name));
             }
-            let by = |c: &&Arc<Clip>| c.transition_style.as_ref().is_some_and(|s| s.picture.as_ref() == Some(id));
-            if let Some(c) = p.clips.iter().find(by) {
+            if let Some(c) = users().next() {
                 let at = p.timecode().label(c.start);
                 let why = format!("{} is the picture of the wipe at {at}; give that another one first.", item.name);
                 return fail(Code::Refused, why);

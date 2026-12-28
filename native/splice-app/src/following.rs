@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use egui::{RichText, Ui};
-use splice_engine::follow::{Files, baked, thing_at};
+use splice_engine::follow::{Baked, Files, baked, thing_at};
 use splice_engine::stabilize::Store;
 use splice_model::edit::ops::Ctx;
 use splice_model::follow::{self as model, Follow, Thing};
@@ -100,7 +100,7 @@ fn bake_into(c: &mut Clip, what: Option<Target>, keys: Vec<(String, Vec<splice_m
 /// `p` with everything that follows a track doing the same by keyframes, for a program or a format
 /// that knows no tracks; with it, what the report says of each. `base`: the project's folder.
 pub fn without_tracks(p: &ValidProject, base: Option<&Path>, store: Store) -> (ValidProject, Vec<String>) {
-    fn flat(p: &mut Project, files: &mut Files<'_>, notes: &mut Vec<String>) {
+    fn flat(p: &mut Project, within: &str, files: &mut Files<'_>, notes: &mut Vec<String>) {
         let was = p.clone();
         for c in was.clips.iter() {
             for (what, _) in model::all_of(c) {
@@ -108,28 +108,31 @@ pub fn without_tracks(p: &ValidProject, base: Option<&Path>, store: Store) -> (V
                     Some(t) if !t.trim().is_empty() => t.lines().next().unwrap_or_default().trim().to_string(),
                     _ => was.media_of(c).map(|m| m.name.clone()).unwrap_or_default(),
                 };
-                let tc = was.timecode().label(c.start);
+                let tc = format!("{}{within}", was.timecode().label(c.start));
                 let part = if what.is_some() { "a mask of " } else { "" };
                 let Some(i) = p.clips.position(&c.id) else { continue };
-                match baked(&was, &c.id, what, files) {
-                    Ok(keys) => {
-                        bake_into(&mut p.clips.make_mut(i), what, keys);
+                let limits = match baked(&was, &c.id, what, files) {
+                    Ok(b) => {
+                        let limits = limited(&was, &b).map(|l| format!(" {l}.")).unwrap_or_default();
+                        bake_into(&mut p.clips.make_mut(i), what, b.keys);
+                        limits
                     }
                     Err(e) => {
                         model::set_of(&mut p.clips.make_mut(i), what, None);
                         notes.push(format!("{part}“{name}” at {tc} follows a track; it stands still there: {e}"));
                         continue;
                     }
-                }
+                };
                 notes.push(format!(
                     "{part}“{name}” at {tc} follows a track: that is written as keyframes, where the format has them; \
-                        they do not change with the track there."
+                        they do not change with the track there.{limits}"
                 ));
             }
         }
         for m in p.media.iter_mut().filter(|m| m.nested_project.is_some()) {
+            let within = format!(" in {}", m.name);
             if let Some(nest) = std::sync::Arc::make_mut(m).nested_project.as_deref_mut() {
-                flat(nest, files, notes);
+                flat(nest, &within, files, notes);
             }
         }
     }
@@ -146,7 +149,7 @@ pub fn without_tracks(p: &ValidProject, base: Option<&Path>, store: Store) -> (V
     let find =
         |m: &splice_model::schema::Media| crate::document::resolve_media(m, base).filter(|f| !f.proxy).map(|f| f.path);
     let (mut next, mut notes) = (p.to_project(), Vec::new());
-    flat(&mut next, &mut Files::new(&find, Some(store)), &mut notes);
+    flat(&mut next, "", &mut Files::new(&find, Some(store)), &mut notes);
     match ValidProject::check(next) {
         Ok(next) => (next, notes),
         Err(e) => {
@@ -155,36 +158,35 @@ pub fn without_tracks(p: &ValidProject, base: Option<&Path>, store: Store) -> (V
     }
 }
 
-/// The same in words only, for a save that is done: Premiere has no tracks to follow.
-pub fn written_as_keyframes(p: &ValidProject) -> Vec<String> {
+/// The clips of `was` with something that followed a track, and does not `now`, by their names.
+pub(crate) fn let_go(was: &ValidProject, now: &ValidProject) -> Vec<String> {
+    if ValidProject::ptr_eq(was, now) {
+        return Vec::new();
+    }
+    let found =
+        |p: &Project, c: &Clip| model::all_of(c).into_iter().filter(|(_, f)| model::track_of(p, f).is_some()).count();
     let of = |c: &std::sync::Arc<Clip>| {
-        let name = crate::agent::tools::clip_name(p, c);
-        (!model::all_of(c).is_empty()).then(|| {
-            format!("“{name}” follows a track: it was written with keyframes, which do not change with the track.")
-        })
+        let n = now.clip(&c.id)?;
+        (found(now, n) < found(was, c)).then(|| crate::agent::tools::clip_name(now, n))
     };
-    p.clips.iter().filter_map(of).collect()
+    was.clips.iter().filter(|c| model::any(c)).filter_map(of).collect()
 }
 
-/// A clip's effects changed (`f`), and what followed one of its masks named by the place that mask
-/// has now, when one was taken out.
-pub(crate) fn edit_masks(
-    p: &ValidProject,
-    id: &ClipId,
-    ctx: Ctx,
-    f: impl FnOnce(&mut Clip),
-) -> splice_model::edit::ops::Outcome {
-    let Some(was) = p.clip(id).cloned() else { return Ok(None) };
-    let mut next = p.to_project();
-    let Some(i) = next.clips.position(id) else { return Ok(None) };
-    f(&mut next.clips.make_mut(i));
-    let masks = |c: &Clip| c.effects.as_ref().and_then(|e| e.masks.clone()).unwrap_or_default();
-    let (old, new) = (masks(&was), next.clips.get(i).map(|c| masks(c)).unwrap_or_default());
-    if new.len() + 1 == old.len() {
-        let gone = old.iter().zip(&new).position(|(a, b)| a != b).unwrap_or(new.len());
-        model::mask_removed(&mut next, id, gone);
-    }
-    splice_model::edit::commit(p, next, ctx)
+/// That clips (by their names) follow nothing any more, in a sentence.
+pub(crate) fn said_let_go(names: &[String], why: &str) -> Option<String> {
+    Some(match names {
+        [] => return None,
+        [one] => format!("“{one}” no longer follows a track: {why}."),
+        more => format!("{} clips no longer follow a track: {why}.", more.len()),
+    })
+}
+
+/// How many keyframes were limited, and from when.
+fn limited(p: &Project, b: &Baked) -> Option<String> {
+    let (n, all, from) = (b.limited, b.count(), p.timecode().label(b.from?));
+    Some(format!(
+        "{n} of the {all} are at the limit of what keyframes can say, from {from} on: there it does not go as far"
+    ))
 }
 
 impl SpliceApp {
@@ -219,6 +221,9 @@ impl SpliceApp {
                 }
                 if clip == to {
                     return Err("A clip cannot follow a track of its own: it would run away from it.".into());
+                }
+                if model::comes_back(&p, &clip, &to) {
+                    return Err("That clip goes along with this one: it would follow itself.".into());
                 }
                 let none = Thing { at: [0.5; 2], size: 1.0, turn: 0.0 };
                 let mut f = Follow::of(to, target, none, scale, rotation);
@@ -262,10 +267,10 @@ impl SpliceApp {
                 let find = |m: &splice_model::schema::Media| {
                     crate::document::resolve_media(m, base).filter(|f| !f.proxy).map(|f| f.path)
                 };
-                let keys = baked(&p, &clip, what, &mut Files::new(&find, Some(store)))?;
-                let count: usize = keys.iter().map(|k| k.1.len()).sum();
-                self.edit(|p, ctx, _| edit(p, &clip, ctx, |c| bake_into(c, what, keys)))?;
-                self.notify(format!("Wrote {count} keyframes: it no longer follows the track."));
+                let b = baked(&p, &clip, what, &mut Files::new(&find, Some(store)))?;
+                let (count, limits) = (b.count(), limited(&p, &b).map(|l| format!(" {l}.")).unwrap_or_default());
+                self.edit(|p, ctx, _| edit(p, &clip, ctx, |c| bake_into(c, what, b.keys)))?;
+                self.notify(format!("Wrote {count} keyframes: it no longer follows the track.{limits}"));
             }
         }
         self.inspector.clip = None;

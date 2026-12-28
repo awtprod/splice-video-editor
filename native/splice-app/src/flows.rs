@@ -146,14 +146,15 @@ impl SpliceApp {
         let shown = foreign.path.display().to_string();
         let store = self.shared_stabilizer().store().clone();
         self.interchange = Some(crate::interchange::Job::spawn(format!("Saving {shown}"), move || {
-            let (project, _) = crate::following::without_tracks(&project, base.as_deref(), store);
-            Outcome::PremiereSaved(crate::interchange::save_premiere_checked(
+            let (project, notes) = crate::following::without_tracks(&project, base.as_deref(), store);
+            let saved = crate::interchange::save_premiere_checked(
                 &project,
                 &foreign.path,
                 foreign.index,
                 base.as_deref(),
                 foreign.disk.as_ref(),
-            ))
+            );
+            Outcome::PremiereSaved(saved, notes)
         }));
         self.notify(format!("Saving back to {shown}…"));
         Ok(())
@@ -196,7 +197,7 @@ impl SpliceApp {
                         Some(Dialog::Notes(format!("What did not carry over from {}", kind.name()), opened.notes));
                 }
             }
-            Outcome::PremiereSaved(Ok(saved)) => {
+            Outcome::PremiereSaved(Ok(saved), notes) => {
                 let kept = match &saved.disk.backup {
                     Some(b) => format!(" (the project as it was is kept as {})", b.display()),
                     None => String::new(),
@@ -207,7 +208,7 @@ impl SpliceApp {
                     f.disk = Some(saved.disk);
                 }
                 let mut lost = self.inputs_not_carried();
-                lost.extend(crate::following::written_as_keyframes(self.doc.project()));
+                lost.extend(notes);
                 if !lost.is_empty() {
                     self.dialog = Some(Dialog::Notes("What Premiere does not get".into(), lost));
                 }
@@ -217,7 +218,7 @@ impl SpliceApp {
                 self.dialog = Some(Dialog::TurnoverDone(report.text));
             }
             Outcome::Inspected(Err(e)) | Outcome::Opened(Err(e)) => self.show_error("Could not open the project", e),
-            Outcome::PremiereSaved(Err(e)) => self.show_error("Could not save the Premiere project", e),
+            Outcome::PremiereSaved(Err(e), _) => self.show_error("Could not save the Premiere project", e),
             Outcome::Failed(e) => {
                 self.doc.editor.edit_block = None;
                 if matches!(self.dialog, Some(Dialog::Busy(_))) {

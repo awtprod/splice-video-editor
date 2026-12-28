@@ -696,6 +696,12 @@ impl SpliceApp {
                     if offline {
                         text.push_str("OFFLINE ");
                     }
+                    // (Its own picture is there; its wipe's is not.)
+                    let wiped = c.transition_kind() == splice_model::schema::Transition::Wipe;
+                    let map = splice_model::edit::uses::picture_of(c).filter(|_| wiped);
+                    if map.is_some_and(|m| self.timeline.offline.contains(m)) {
+                        text.push_str("WIPE PICTURE OFFLINE ");
+                    }
                     if (c.kind == ClipKind::Video || offline)
                         && media.is_some_and(|m| self.plays_proxy(c, m, offline, &mut proxies))
                     {

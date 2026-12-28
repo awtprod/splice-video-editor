@@ -89,6 +89,17 @@ fn a_pictures_name_makes_an_image_sequence() {
         assert!(said.starts_with(&format!("wrote {}: 5 frames", dir.join(folder).display())), "{said}");
         assert_eq!(std::fs::read_dir(dir.join(folder)).unwrap().count(), 5, "{name}");
         assert!(dir.join(folder).join(file).is_file(), "{name}");
+        // Only a DPX has a place for the timecode: nothing is claimed of the others.
+        let starts = said.contains("(starts at 01:00:00:00)");
+        assert!(starts == name.ends_with(".dpx") && (starts || said.contains("(no timecode)")), "{name}: {said}");
+    }
+    // They are Rec. 709: what else is asked for is refused, in words.
+    for space in ["pq", "hlg"] {
+        let to = dir.join("hdr.png");
+        let o = splice(&["export", &s(&p), &s(&to), "--color-space", space]);
+        let said = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(!o.status.success() && said.contains("A sequence of PNG pictures cannot carry HDR"), "{space}: {said}");
+        assert!(!said.contains("Pictures(") && !dir.join("hdr").exists(), "{said}");
     }
 }
 

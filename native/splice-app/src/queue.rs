@@ -15,7 +15,8 @@
 //! * A job that has rendered nothing new for [`STALL`] says so (it may still be working).
 //! * What is not finished is kept over a crash, the system ending the session, and Quit unless the
 //!   user drops it there ([`crate::kept_queue`]): it is listed at the next start, and starts when
-//!   the user says so.
+//!   the user says so. One that failed is not finished either, whatever stopped it: it stays, with
+//!   the reason, until it is made or the user takes it off.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -64,6 +65,8 @@ pub struct Job {
     selection: Vec<ClipId>,
     /// The files its project reads.
     guard: Guard,
+    /// Why it was not made when it was last tried, before it was put in line again or kept.
+    earlier: Option<String>,
 }
 
 impl Job {
@@ -103,9 +106,22 @@ impl Job {
         matches!(self.state, State::Waiting | State::Running)
     }
 
-    /// Whether the next run is to have it when this one ends now.
+    fn failed(&self) -> bool {
+        matches!(self.state, State::Failed(..))
+    }
+
+    /// Whether the next run is to have it when this one ends now: until it is made, or the user
+    /// cancels it or takes it off.
     pub(crate) fn remains(&self) -> bool {
-        self.unfinished() || self.state == State::Kept
+        self.unfinished() || self.failed() || self.state == State::Kept
+    }
+
+    /// Why it was not made when it was last tried.
+    pub(crate) fn why(&self) -> Option<&str> {
+        match &self.state {
+            State::Failed(why, _) => Some(why),
+            _ => self.earlier.as_deref(),
+        }
     }
 
     /// What is kept of it beside its project.
@@ -113,14 +129,15 @@ impl Job {
         (self.settings.clone(), self.base.clone(), self.selection.clone())
     }
 
-    /// One that was kept.
+    /// One that was kept, and why it was not made last time when it was tried.
     pub(crate) fn kept(
         id: u64,
         (settings, base, selection): (ExportSettings, Option<PathBuf>, Vec<ClipId>),
         project: ValidProject,
+        earlier: Option<String>,
     ) -> Job {
         // (What it reads is looked up when it starts.)
-        Job { id, settings, state: State::Kept, project, base, selection, guard: Guard::default() }
+        Job { id, settings, state: State::Kept, project, base, selection, guard: Guard::default(), earlier }
     }
 }
 
@@ -225,7 +242,7 @@ impl SpliceApp {
     /// A job for the open sequence as it is now, checked; not yet in the queue.
     fn new_job(&mut self, mut settings: ExportSettings) -> Result<Job, String> {
         if self.queue.jobs.len() >= MAX_JOBS {
-            return Err("The render queue is full: remove finished exports from it first.".into());
+            return Err("The render queue is full: remove some exports from it first.".into());
         }
         if crate::encoders::known_missing(&settings.preset, self.prefs.ffmpeg.as_deref()) {
             return Err("No encoder here can write this format: the Encoder line says how to get one.".into());
@@ -246,6 +263,7 @@ impl SpliceApp {
             base: self.doc.base_dir().map(Path::to_path_buf),
             selection,
             guard,
+            earlier: None,
         };
         for other in self.queue.jobs.iter().filter(|j| j.unfinished()) {
             if let Some(p) = job.writes().find(|p| other.writes().any(|o| same_file(p, o))) {
@@ -353,6 +371,7 @@ impl SpliceApp {
 
     /// Takes in a finished export and starts the next one waiting.
     pub fn take_export(&mut self) {
+        self.take_kept_exports();
         self.protect_replaced();
         if let Some((cancelled, result)) = self.export.as_ref().and_then(|j| Some((j.cancelled(), j.result()?))) {
             self.export = None;
@@ -422,10 +441,9 @@ impl SpliceApp {
         if job.state == State::Kept {
             job.guard = Reads::of(&job.project, job.base.clone()).guard(None);
         }
-        if let State::Failed(_, exists) = std::mem::replace(&mut job.state, State::Waiting)
-            && replace
-        {
-            for l in exists {
+        if let State::Failed(why, exists) = std::mem::replace(&mut job.state, State::Waiting) {
+            job.earlier = Some(why);
+            for l in exists.into_iter().filter(|_| replace) {
                 if same_file(&l.path, &job.settings.path) {
                     job.settings.replace = Some(l);
                 } else {
@@ -533,6 +551,9 @@ impl SpliceApp {
             if ui.add_enabled(finished, egui::Button::new("Clear finished")).clicked() {
                 self.queue.jobs.retain(Job::remains);
             }
+            if self.queue.jobs.iter().any(Job::failed) && ui.button("Remove failed").clicked() {
+                self.queue.jobs.retain(|j| !j.failed());
+            }
         });
         let before = self.queue.from_before();
         if before > 0 {
@@ -559,9 +580,10 @@ impl SpliceApp {
                 });
                 ui.label(RichText::new(format!("{} · {label}", job.project.name)).small().color(theme::MUTED));
                 match &job.state {
-                    State::Kept => {
-                        ui.label("From last time, not started");
-                    }
+                    State::Kept => match job.why() {
+                        Some(why) => drop(ui.colored_label(theme::WARN, format!("From last time, not made: {why}"))),
+                        None => drop(ui.label("From last time, not started")),
+                    },
                     State::Waiting => {
                         ui.label(waits_for(self.noise_before(i)));
                     }

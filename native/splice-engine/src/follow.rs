@@ -55,8 +55,8 @@ pub struct FollowPlan {
     pub now: Option<Moved>,
 }
 
-/// The tracked clip, or the piece of it (it may have been cut) that shows its file at `frame`; else
-/// the nearest frame of it.
+/// The tracked clip, or another piece of it (it may have been cut: [`model::is_piece`]) where that
+/// one is at `frame`; else the nearest frame of the clip itself, as a stranger's track says nothing.
 fn piece(p: &Project, f: &Follow, frame: i64) -> Option<(Arc<Clip>, MediaId, Shown, i64)> {
     let has = |c: &Clip| f.target().of(c).is_some_and(|m| m.track.is_some());
     let own = p.clip(&f.clip)?;
@@ -71,7 +71,7 @@ fn piece(p: &Project, f: &Follow, frame: i64) -> Option<(Arc<Clip>, MediaId, Sho
     }
     let time = p.frame_rate.frames(frame);
     let near = |c: &&Arc<Clip>| {
-        c.id != own.id && c.media_id == own.media_id && has(c) && {
+        c.id != own.id && model::is_piece(own, f.target(), c) && {
             // (Its transitions show a little more: a second's margin, then asked for exactly.)
             let more = Time::from_secs(1).max(c.transition_before.unwrap_or(Time::ZERO));
             c.start - more <= time && time < c.end() + more
@@ -336,15 +336,29 @@ fn own_place(p: &Project, c: &Clip, local: f64) -> TransformValues {
     if c.kind == ClipKind::Title { plan::title_transform(p, c, local) } else { plan::transform_at(c, local) }
 }
 
+/// What a clip does while it follows a track, as keyframes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Baked {
+    /// By property.
+    pub keys: Vec<(String, Vec<Keyframe>)>,
+    /// How many of them were brought back to the farthest place or the largest size that a value
+    /// can have: there it does not go as far as it did.
+    pub limited: usize,
+    /// The first moment (on the timeline) that is so.
+    pub from: Option<Time>,
+}
+
+impl Baked {
+    /// How many keyframes there are.
+    pub fn count(&self) -> usize {
+        self.keys.iter().map(|k| k.1.len()).sum()
+    }
+}
+
 /// The keyframes that say without a track what clip `id` (or its mask or window `what`) does while
 /// it follows one: by property, for each frame the clip shows, those left out that lie on the
 /// straight line between others.
-pub fn baked(
-    p: &Project,
-    id: &str,
-    what: Option<Target>,
-    files: &mut Files<'_>,
-) -> Result<Vec<(String, Vec<Keyframe>)>, String> {
+pub fn baked(p: &Project, id: &str, what: Option<Target>, files: &mut Files<'_>) -> Result<Baked, String> {
     let c = p.clip(id).ok_or("That clip is gone.")?;
     let f = model::get_of(c, what).ok_or("It follows nothing.")?;
     let rate = p.frame_rate;
@@ -421,7 +435,7 @@ pub fn baked(
             ("rotation", 3, -360.0, 360.0),
         ],
     };
-    let mut out = Vec::new();
+    let mut out = Baked { keys: Vec::new(), limited: 0, from: None };
     for &(name, i, low, high) in names {
         // (Shifted by whole turns as far as that brings it inside.)
         let shift = if i == 3 {
@@ -443,7 +457,12 @@ pub fn baked(
         let list: Vec<(Time, f64)> = rows.iter().map(|(t, r)| (*t, (r[i] + shift).clamp(low, high))).collect();
         let name = what.map_or_else(|| name.to_string(), |t| t.key(name));
         let exact = if i == 3 { 0.01 } else { 0.005 };
-        out.push((name, straightened(&list, exact).into_iter().map(|(t, v)| key(t, v)).collect()));
+        let kept = straightened(&list, exact);
+        let past = |r: &[f64; 5]| r[i] + shift < low - exact || r[i] + shift > high + exact;
+        let limited: std::collections::HashSet<Time> = rows.iter().filter(|(_, r)| past(r)).map(|(t, _)| *t).collect();
+        out.limited += kept.iter().filter(|(t, _)| limited.contains(t)).count();
+        out.from = limited.iter().min().map(|t| c.start + *t).into_iter().chain(out.from).min();
+        out.keys.push((name, kept.into_iter().map(|(t, v)| key(t, v)).collect()));
     }
     Ok(out)
 }

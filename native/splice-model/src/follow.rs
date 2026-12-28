@@ -13,6 +13,8 @@
 //!
 //! The reference application has none and leaves the field alone.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_with::skip_serializing_none;
@@ -20,6 +22,7 @@ use serde_with::skip_serializing_none;
 use crate::ids::ClipId;
 use crate::js::{self, array, finite, get, has, plain_object, string};
 use crate::schema::{Clip, ClipKind, Extra, Project};
+use crate::time::Time;
 use crate::track::{Target, Track};
 
 /// What a clip or a mask goes along with.
@@ -193,26 +196,171 @@ pub fn why_not(p: &Project, c: &Clip, what: Option<Target>) -> Option<&'static s
     }
 }
 
-/// After mask `n` of clip `id` was taken out of its list: what followed a later one names it by its
-/// new place, and what followed that one follows nothing.
-pub fn mask_removed(p: &mut Project, id: &str, n: usize) {
-    let after = |f: &Follow| f.clip == *id && f.mask.is_some_and(|m| m >= n);
-    let found: Vec<_> = p
-        .clips
-        .iter()
-        .map(|c| (c.id.clone(), all_of(c).into_iter().filter(|(_, f)| after(f)).map(|(t, _)| t).collect::<Vec<_>>()))
-        .filter(|(_, l)| !l.is_empty())
-        .collect();
-    for (id, list) in found {
-        let Some(i) = p.clips.position(&id) else { continue };
-        let mut c = p.clips.make_mut(i);
-        for what in list {
-            let f = get_of(&c, what).cloned().and_then(|mut f| {
-                let m = f.mask?;
-                f.mask = Some(m.checked_sub(1).filter(|_| m > n)?);
-                Some(f)
-            });
-            set_of(&mut c, what, f);
+/// Whether anything of a clip follows something.
+pub fn any(c: &Clip) -> bool {
+    let mask = |m: &crate::schema::Mask| m.follow.is_some();
+    c.follow.is_some()
+        || c.effects.as_ref().and_then(|e| e.masks.as_ref()).is_some_and(|l| l.iter().any(mask))
+        || crate::secondary::list(c).iter().any(|s| s.window.as_ref().is_some_and(mask))
+}
+
+/// Whether what clip `to` follows, and so on, comes back to clip `id`: then nothing of `id` can
+/// follow `to`, as it would follow itself.
+pub fn comes_back(p: &Project, id: &ClipId, to: &ClipId) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let mut at = Some(to);
+    while let Some(c) = at.filter(|c| seen.insert(*c)) {
+        if c == id {
+            return true;
+        }
+        at = p.clip(c).and_then(|c| c.follow.as_ref()).map(|f| &f.clip);
+    }
+    false
+}
+
+/// Names what `c` follows as `to` has it; what is not known there is followed no more. Whether
+/// something was.
+pub(crate) fn rename(c: &mut Clip, to: impl Fn(&ClipId) -> Option<ClipId>) -> bool {
+    let all: Vec<_> = all_of(c).into_iter().map(|(what, f)| (what, f.clone())).collect();
+    let mut let_go = false;
+    for (what, f) in all {
+        let next = to(&f.clip).map(|clip| Follow { clip, ..f });
+        let_go |= next.is_none();
+        set_of(c, what, next);
+    }
+    let_go
+}
+
+/// Another piece of clip `was`, which is gone, for what `f` says of a clip shown for `span`: of the
+/// same media, with the same track on the same mask, and on the timeline at that time; of several
+/// the one that is there longest. A clip that only has a mask in that place is a stranger.
+fn piece_of<'a>(
+    was: &Clip,
+    f: &Follow,
+    span: (Time, Time),
+    clips: impl Iterator<Item = &'a Arc<Clip>>,
+) -> Option<&'a Arc<Clip>> {
+    let together = |c: &Clip| c.end().min(span.1) - c.start.max(span.0);
+    clips
+        .filter(|c| c.id != was.id && together(c) >= Time::ZERO && is_piece(was, f.target(), c))
+        .min_by_key(|c| (std::cmp::Reverse(together(c)), c.start))
+}
+
+/// Whether `c` is a piece of what clip `was` was: the same media, with the same track on `target`.
+pub fn is_piece(was: &Clip, target: Target, c: &Clip) -> bool {
+    let track = |c| target.of(c).and_then(|m| m.track.as_ref());
+    was.media_id == c.media_id && track(was).zip(track(c)).is_some_and(|(a, b)| a.measured_as(b))
+}
+
+/// Before `clips` of `p` are copied: what follows a clip that is not among them, while another piece
+/// of that is, follows that one.
+pub(crate) fn to_copied(p: &Project, clips: &mut [Arc<Clip>]) {
+    if !clips.iter().any(|c| any(c)) {
+        return;
+    }
+    let set = clips.to_vec();
+    for c in clips.iter_mut().filter(|c| any(c)) {
+        let span = (c.start, c.end());
+        let all: Vec<_> = all_of(c).into_iter().map(|(what, f)| (what, f.clone())).collect();
+        for (what, f) in all.into_iter().filter(|(_, f)| set.iter().all(|c| c.id != f.clip)) {
+            let others = set.iter().filter(|o| o.id != c.id);
+            let piece = p.clip(&f.clip).and_then(|was| piece_of(was, &f, span, others));
+            if let Some(id) = piece.map(|c| c.id.clone()) {
+                set_of(Arc::make_mut(c), what, Some(Follow { clip: id, ..f }));
+            }
+        }
+    }
+}
+
+/// Where the mask or window `target` of clip `was` is on the clip as it is `now`: the one with its
+/// track, wherever it is in the list; else the same mask in the same place, whose track was made
+/// anew or taken off (`replaced`: not then, as the list is another clip's). `None`: it is gone.
+fn now_at(was: &Clip, now: &Clip, target: Target, replaced: bool) -> Option<Target> {
+    let of = |c, t: Target| t.of(c);
+    let Some(old) = of(was, target) else { return Some(target) };
+    let same = |t: &Target| match (&old.track, of(now, *t)) {
+        (Some(a), Some(m)) => m.track.as_ref().is_some_and(|b| a.measured_as(b)),
+        (None, Some(m)) => m == old,
+        _ => false,
+    };
+    let count = |c: &Clip| c.effects.as_ref().and_then(|e| e.masks.as_ref()).map_or(0, Vec::len);
+    let others: Vec<Target> = match target {
+        Target::Mask(_) => (0..count(now)).map(Target::Mask).collect(),
+        Target::Window(_) => Vec::new(),
+    };
+    if let Some(t) = std::iter::once(target).chain(others).find(same) {
+        return Some(t);
+    }
+    let bare = |m: &crate::schema::Mask| crate::schema::Mask { track: None, follow: None, ..m.clone() };
+    let fewer = matches!(target, Target::Mask(_)) && count(now) < count(was);
+    let there = of(now, target).is_some_and(|m| old.track.is_none() || bare(m) == bare(old));
+    (there && !fewer && !replaced).then_some(target)
+}
+
+/// The masks and windows of clip `id` were replaced by another clip's: what followed one of the old
+/// ones goes on with it where it still is, and follows nothing where it is not.
+pub(crate) fn replaced(before: &Project, after: &mut Project, id: &ClipId) {
+    let (Some(was), Some(now)) = (before.clips.find(id).cloned(), after.clips.find(id).cloned()) else { return };
+    let ids: Vec<ClipId> = after.clips.iter().filter(|c| any(c)).map(|c| c.id.clone()).collect();
+    for follower in ids {
+        change(after, &follower, |f| {
+            if f.clip != *id { Some(f.clone()) } else { Some(at(f, now_at(&was, &now, f.target(), true)?)) }
+        });
+    }
+}
+
+fn at(f: &Follow, target: Target) -> Follow {
+    let (mask, window) = match target {
+        Target::Mask(n) => (Some(n), None),
+        Target::Window(id) => (None, Some(id)),
+    };
+    Follow { mask, window, ..f.clone() }
+}
+
+/// Puts what `to` makes of it in place of everything clip `id` follows.
+fn change(p: &mut Project, id: &ClipId, to: impl Fn(&Follow) -> Option<Follow>) {
+    let Some(i) = p.clips.position(id) else { return };
+    let Some(c) = p.clips.get(i) else { return };
+    let changes: Vec<_> =
+        all_of(c).into_iter().map(|(what, f)| (what, to(f), f)).filter(|(_, n, f)| n.as_ref() != Some(f)).collect();
+    let changes: Vec<_> = changes.into_iter().map(|(what, n, _)| (what, n)).collect();
+    if changes.is_empty() {
+        return;
+    }
+    let mut c = p.clips.make_mut(i);
+    changes.into_iter().for_each(|(what, n)| set_of(&mut c, what, n));
+}
+
+/// Part of every edit ([`crate::edit::commit`]), so that one undo takes it back: what follows a clip
+/// that is gone goes on with the piece of it that is left ([`piece_of`]), and what follows a mask
+/// goes along with that mask's place in its list. With no such piece it stays as it is, and is said
+/// to have lost it; with no such mask it follows nothing, as another mask may come in that place.
+///
+/// What the edit itself made follow something is as the edit has it.
+pub(crate) fn settle(before: &Project, after: &mut Project) {
+    let ids: Vec<ClipId> = after.clips.iter().filter(|c| any(c)).map(|c| c.id.clone()).collect();
+    for id in ids {
+        let Some(own) = after.clips.find(&id).cloned() else { continue };
+        let earlier = before.clips.find(&id).cloned();
+        let as_before = |f: &Follow| earlier.as_ref().is_none_or(|c| all_of(c).iter().any(|(_, g)| *g == f));
+        let mut next: Vec<(Follow, Option<Follow>)> = Vec::new();
+        for (_, f) in all_of(&own).into_iter().filter(|(_, f)| as_before(f)) {
+            let Some(was) = before.clips.find(&f.clip).cloned() else { continue };
+            let new = match after.clips.find(&f.clip).cloned() {
+                Some(now) if Arc::ptr_eq(&now, &was) => continue,
+                Some(now) => now_at(&was, &now, f.target(), false).map(|t| at(f, t)),
+                None => {
+                    let others = after.clips.iter().filter(|c| c.id != id && !comes_back(after, &id, &c.id));
+                    match piece_of(&was, f, (own.start, own.end()), others) {
+                        Some(c) => Some(Follow { clip: c.id.clone(), ..f.clone() }),
+                        None => continue,
+                    }
+                }
+            };
+            next.push((f.clone(), new));
+        }
+        if !next.is_empty() {
+            change(after, &id, |f| next.iter().find(|(g, _)| g == f).map_or(Some(f.clone()), |(_, n)| n.clone()));
         }
     }
 }

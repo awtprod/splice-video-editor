@@ -711,8 +711,10 @@ pub fn start(
                     options.audio_bitrate = Some(settings.sound_rate);
                 }
                 options.range = range;
-                options.color = settings.colour.output();
-                options.color_space = settings.colour.space();
+                // (Pictures are Rec. 709: the choice for a video stays with the settings, for the next.)
+                let colour = if pictures(&settings.preset).is_some() { Colour::Rec709 } else { settings.colour };
+                options.color = colour.output();
+                options.color_space = colour.space();
                 options.burn_captions = settings.burn_captions;
                 options.cancel = Some(cancel.clone());
                 let (leave, at) = (settings.replace.clone(), settings.path.clone());

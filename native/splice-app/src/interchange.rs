@@ -127,7 +127,8 @@ pub struct Opened {
 pub enum Outcome {
     Inspected(Result<Inspected, String>),
     Opened(Result<Opened, String>),
-    PremiereSaved(Result<Saved, String>),
+    /// With what the file has of the clips that follow a track.
+    PremiereSaved(Result<Saved, String>, Vec<String>),
     Turnover(Result<TurnoverReport, String>),
     /// A timeline export made in memory (written once checked).
     TimelineExported(Result<Box<crate::timeline_io::Made>, String>),

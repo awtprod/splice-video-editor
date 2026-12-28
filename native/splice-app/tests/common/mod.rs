@@ -231,3 +231,40 @@ pub fn same_sound_twice(dir: &std::path::Path) -> (std::path::PathBuf, std::path
     }
     (files.remove(0), files.remove(0))
 }
+
+/// Puts a mask with a track (of no film there is) on the first picture clip, and on the second a mask
+/// that follows it: the second's name. With one clip only, that is copied first.
+#[allow(dead_code)]
+pub fn follow_a_track(app: &mut SpliceApp) -> String {
+    use splice_app::commands::{Command, SelectMode};
+    use splice_app::effects::{ClipFx, new_mask};
+    use splice_app::keymap::Action;
+    use splice_model::follow::{Follow, Thing};
+    use splice_model::schema::{ClipKind, Effects, Mask};
+    use splice_model::track::{Run, Sample, Samples, Track};
+    let pictures = |app: &SpliceApp| {
+        let all = app.doc.project().clips.iter().filter(|c| c.kind == ClipKind::Video && c.media_id.is_some());
+        all.cloned().collect::<Vec<_>>()
+    };
+    if pictures(app).len() < 2 {
+        let first = pictures(app)[0].id.clone();
+        app.run(Command::Select(vec![first], SelectMode::Replace)).unwrap();
+        app.run(Command::Action(Action::Copy)).unwrap();
+        app.run(Command::Seek(app.doc.project().timeline_end())).unwrap();
+        app.run(Command::Action(Action::Paste)).unwrap();
+    }
+    let two = pictures(app);
+    let path = Samples::new(&[Sample { time: 0, at: [0.5; 2], scale: 1.0, rotation: 0.0 }]).unwrap();
+    let runs = vec![Run { anchor: [0.5; 2], path }];
+    let track = Track { file: "0-0".into(), scale: None, rotation: None, runs, moved: None, extra: Default::default() };
+    let tracked = Mask { track: Some(track), ..new_mask("ellipse") };
+    let home = Thing { at: [0.5; 2], size: 1.0, turn: 0.0 };
+    let follow = Follow::of(two[0].id.clone(), splice_model::track::Target::Mask(0), home, true, false);
+    let following = Mask { follow: Some(follow), ..new_mask("ellipse") };
+    for (clip, mask) in two.iter().zip([tracked, following]) {
+        let fx =
+            ClipFx { effects: Some(Effects { masks: Some(vec![mask]), ..Default::default() }), ..ClipFx::of(clip) };
+        app.run(Command::SetFx(clip.id.clone(), Box::new(fx))).unwrap();
+    }
+    app.doc.project().media_of(&two[1]).unwrap().name.clone()
+}

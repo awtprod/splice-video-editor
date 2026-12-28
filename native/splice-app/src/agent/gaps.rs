@@ -8,7 +8,7 @@ use splice_model::track::Target;
 use splice_model::{Project, Time};
 
 use super::change::short;
-use super::schema::{choice, flag, number, object, seconds, text};
+use super::schema::{choice, flag, object, seconds, text, whole};
 use super::tools::{Did, Kind, Tool, clip_of, media_of, secs, these};
 use crate::app::SpliceApp;
 use crate::commands::Command;
@@ -25,9 +25,9 @@ pub fn tools() -> Vec<Tool> {
         object(
             &[
                 ("clip", text("What is to follow.")),
-                ("mask", number(0.0, 100.0, "This mask of it, not the clip itself.")),
+                ("mask", whole(0, 100, "This mask of it, not the clip itself.")),
                 ("to", text("The clip whose mask is tracked.")),
-                ("to_mask", number(0.0, 100.0, "Which of its masks, where several are.")),
+                ("to_mask", whole(0, 100, "Which of its masks, where several are.")),
                 ("size", flag("It grows and shrinks with the thing.")),
                 ("rotation", flag("It turns with it.")),
                 ("centre", flag("Put it on the thing.")),
@@ -37,11 +37,15 @@ pub fn tools() -> Vec<Tool> {
         ),
         follow_track,
         |p, a| {
-            let who = these(p, &a["clip"]);
+            let of = |mask: &Value, clip: &Value| match mask.as_u64() {
+                Some(n) => format!("mask {} of {}", n + 1, these(p, clip)),
+                None => these(p, clip),
+            };
+            let who = of(&a["mask"], &a["clip"]);
             match a["end"].as_str() {
                 Some("stop") => format!("Let {who} follow nothing"),
                 Some(_) => format!("Write how {who} follows as keyframes"),
-                None if a["to"].is_string() => format!("Let {who} follow the track of {}", these(p, &a["to"])),
+                None if a["to"].is_string() => format!("Let {who} follow the track of {}", of(&a["to_mask"], &a["to"])),
                 None => format!("Change how {who} follows"),
             }
         },
@@ -84,8 +88,12 @@ pub fn tools() -> Vec<Tool> {
 fn follow_track(app: &mut SpliceApp, a: &Value) -> Run {
     let p = app.doc.project().clone();
     let id = clip_of(&p, &a["clip"])?;
-    let mask = |k: &str| a[k].as_u64().map(|n| Target::Mask(n as usize));
-    let what = mask("mask");
+    // (Never the clip itself for a number that is no mask's.)
+    let mask = |k: &str| match &a[k] {
+        Value::Null => Ok(None),
+        v => v.as_u64().map(|n| Some(Target::Mask(n as usize))).ok_or(format!("\"{k}\" must be a whole number.")),
+    };
+    let (what, to_mask) = (mask("mask")?, mask("to_mask")?);
     if let Some(end) = a["end"].as_str() {
         let e = if end == "stop" { FollowEdit::Stop(id, what) } else { FollowEdit::Bake(id, what) };
         app.run(Command::Follow(e))?;
@@ -98,7 +106,7 @@ fn follow_track(app: &mut SpliceApp, a: &Value) -> Run {
     let (scale, rotation) = (of("size", |f| f.scale), of("rotation", |f| f.rotation));
     if a["to"].is_string() {
         let to = clip_of(&p, &a["to"])?;
-        let on = |c: &following::Choice| c.clip == to && mask("to_mask").is_none_or(|m| m == c.target);
+        let on = |c: &following::Choice| c.clip == to && to_mask.is_none_or(|m| m == c.target);
         let Some(c) = following::choices(&p, &id).into_iter().find(on) else {
             return Err(format!("{to} has no such track. {}", tracks(&p, &id)));
         };

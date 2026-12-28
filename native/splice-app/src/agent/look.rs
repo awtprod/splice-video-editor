@@ -243,7 +243,10 @@ fn export_row(app: &SpliceApp, j: &crate::queue::Job) -> Value {
     use crate::queue::State;
     let mut v = json!({ "file": j.settings.makes().file_name().unwrap_or_default().to_string_lossy() });
     let (state, more) = match &j.state {
-        State::Kept => ("left from last time, not started", None),
+        State::Kept => match j.why() {
+            Some(why) => ("left from last time, not made", Some(("why", json!(super::tools::without_folders(why))))),
+            None => ("left from last time, not started", None),
+        },
         State::Waiting => ("waiting", None),
         State::Running => {
             let (done, all) = app.export.as_ref().map_or((0, 1), |e| e.progress());
@@ -402,7 +405,7 @@ fn list_media(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     let p = app.doc.project().clone();
     let search = a["search"].as_str().map(str::to_lowercase);
     let bin = a["bin"].as_str();
-    let used: std::collections::HashSet<_> = p.clips.iter().filter_map(|c| c.media_id.clone()).collect();
+    let used = splice_model::edit::uses::needed_in_all(&p);
     let rows = p
         .media
         .iter()

@@ -670,7 +670,7 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
             report.frames,
             report.first,
             report.encode.encoder,
-            report.timecode.as_deref().unwrap_or("no timecode"),
+            report.timecode.as_ref().map_or("no timecode".into(), |tc| format!("starts at {tc}")),
             report.seconds,
             report.render_ms,
             report.planes_ms,
@@ -791,8 +791,8 @@ fn codecs() -> Result<ExitCode, Fail> {
         let codec = VideoCodec::parse(name).expect("preset");
         let p = codec.planar();
         println!(
-            "{name:14} {:?}, {}-bit {} {}",
-            codec,
+            "{name:14} {}, {}-bit {} {}",
+            codec.name(),
             p.depth,
             match (p.log2_chroma_w, p.log2_chroma_h) {
                 (0, 0) => "4:4:4",
