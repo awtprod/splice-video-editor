@@ -7,6 +7,12 @@
 # Refuses, changing nothing, unless all of these hold:
 # - the tagged commit is on dev (an ancestor of the remote's dev) and the remote tag still
 #   names that commit;
+# - the workflow native.yml (the cargo tests, clippy and conformance) has a finished, successful
+#   run for exactly that commit. A push to dev cancels the run of the push before it, so being
+#   on dev does not mean being tested. A lookup that fails, or runs that are cancelled, failed or
+#   still going, are a refusal; the message says to run native.yml by hand for the commit (the
+#   tag can be chosen as its ref) and to re-run the release job. The job needs `actions: read`
+#   for this lookup. The script does not wait: push the tag after dev's run is green;
 # - ASSETS holds exactly the expected files, each by name and not empty: the Windows
 #   installer, the .deb, the tarball, both FFmpeg source archives, both build-tools manifests
 #   (the packages each build used: provenance), the Rust crates' notices and SHA256SUMS (with
@@ -49,6 +55,23 @@ tag_commit() {
 }
 remote_tag=$(tag_commit)
 [ "$remote_tag" = "$SHA" ] || fail "the remote tag $TAG names ${remote_tag:-nothing}, not $SHA: it was moved or deleted"
+
+# 1b. Tested code only: native.yml finished green for this very commit. Each run is listed with
+# the commit it ran on (the API is asked for that commit, but the answer is checked too); a
+# lookup that fails, or a page that cannot be read, is a refusal like no run at all.
+runs=$("$GH" api --paginate "repos/$REPO/actions/workflows/native.yml/runs?head_sha=$SHA&per_page=100" \
+    --jq '.workflow_runs[] | [.head_sha, .status, (.conclusion // "-")] | @tsv') ||
+    fail "could not look up the runs of native.yml for $SHA: nothing is released (re-run this job to try again)"
+green=false
+seen=""
+while IFS=$'\t' read -r run_sha status conclusion; do
+    [ "$run_sha" = "$SHA" ] || continue
+    seen+=" $status/$conclusion"
+    [ "$status" = completed ] && [ "$conclusion" = success ] && green=true
+done <<<"$runs"
+if [ "$green" != true ]; then
+    fail "native.yml has no finished, successful run for commit $SHA (runs for it:${seen:- none}). Its tests must pass on exactly this commit before it is released. If dev's run is still going, wait for it. If it was cancelled by a later push, never ran or failed, run Native by hand for this commit (Actions > Native > Run workflow, choosing the tag $TAG as the branch or tag), and when it is green re-run this release job."
+fi
 
 # 2. Exactly the expected files, none empty.
 expected=(

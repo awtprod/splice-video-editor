@@ -309,3 +309,33 @@ fn lossless_jpeg_matches_the_reference_ffmpeg_route() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A sensor whose colours are not laid out two by two (X-Trans, Quad Bayer), or are others than
+/// red, green and blue, is not read as if it were: LibRaw may, or the user is told.
+#[test]
+fn a_sensor_that_is_not_bayer_is_not_developed_as_one() {
+    let good = dng_bytes(&DngSpec::default());
+    let entry = |tag: u16| {
+        let tag = tag.to_le_bytes();
+        good.windows(4).position(|w| w[..2] == tag && matches!(w[2..], [1 | 3, 0])).unwrap()
+    };
+    let (dim, pattern) = (entry(33421), entry(33422));
+    let read = |bytes: &[u8]| splice_raw::dng::parse(bytes, "a.dng").unwrap();
+    assert!(read(&good).builtin_decodable);
+    let mut other = good.clone();
+    other[pattern + 8..pattern + 12].copy_from_slice(&[0, 1, 3, 2]);
+    // Four by four: sixteen bytes, elsewhere in the file.
+    let mut quad = good.clone();
+    let at = quad.len() as u32;
+    quad.extend([0, 0, 1, 1, 0, 0, 1, 1, 1, 1, 2, 2, 1, 1, 2, 2]);
+    quad[pattern + 4..pattern + 8].copy_from_slice(&16u32.to_le_bytes());
+    quad[pattern + 8..pattern + 12].copy_from_slice(&at.to_le_bytes());
+    quad[dim + 8..dim + 12].copy_from_slice(&[4, 0, 4, 0]);
+    // Four in a row are no square either.
+    let mut row = good.clone();
+    row[dim + 8..dim + 12].copy_from_slice(&[1, 0, 4, 0]);
+    for (what, bytes) in [("other colours", other), ("four by four", quad), ("one by four", row)] {
+        let m = read(&bytes);
+        assert!(!m.builtin_decodable && m.cfa_name == "not Bayer", "{what}: {} {:?}", m.cfa_name, m.cfa_pattern);
+    }
+}

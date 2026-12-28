@@ -651,6 +651,59 @@ fn a_balance_is_waited_for_and_is_part_of_the_step() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Cameras matched by their sound are listened to while the window goes on; the item is the
+/// request's one step, and stopping the request stops the listening.
+#[test]
+fn a_multicam_by_sound_is_listened_to_for_the_assistant() {
+    let dir = common::scratch("assistant-multicam");
+    let (a, b) = common::same_sound_twice(&dir);
+    let mut app = common::app(&dir);
+    app.run(Command::Import(vec![a.clone(), b.clone()])).unwrap();
+    common::wait_probes(&mut app);
+    let args =
+        json!({ "media": [common::media_id(&app, &a).as_str(), common::media_id(&app, &b).as_str()], "sync": "sound" });
+    let s = Stand::start(
+        Form::Claude,
+        vec![
+            Says::Answer("", vec![("create_multicam", args.clone())]),
+            Says::Answer("Done.", vec![]),
+            Says::Answer("", vec![("create_multicam", args)]),
+            Says::Answer("Done.", vec![]),
+        ],
+    );
+    talk_to(&mut app, &s, Form::Claude);
+    app.prefs.assistant.at_once = true;
+    app.doc.editor.end_joined();
+    let (before, depth) = (app.doc.project().clone(), app.doc.editor.undo_depth());
+    let until_it_listens = |app: &mut SpliceApp| {
+        let began = Instant::now();
+        while app.multicam_listening.is_none() && began.elapsed() < SOON {
+            std::thread::sleep(Duration::from_millis(2));
+            app.take_assistant(None, false);
+        }
+        assert!(app.multicam_listening.is_some(), "{:?}", app.agent.log());
+    };
+    app.tell_assistant("Put the two cameras together.", false).expect("sent");
+    until_it_listens(&mut app);
+    assert!(ValidProject::ptr_eq(app.doc.project(), &before), "nothing is made yet");
+    app.wait_assistant(SOON);
+    let said: Vec<String> = s.answers().iter().map(|a| a.to_string()).collect();
+    assert!(said[0].contains("The multicam item is"), "{}", said[0]);
+    let made = app.doc.project().media.iter().find_map(|m| m.multicam.clone()).expect("made");
+    let first = made.angles[0].offset.map_or(0.0, |t| t.as_secs_f64());
+    assert!((first - 0.5).abs() < 0.03, "{first}");
+    assert_eq!(app.doc.editor.undo_depth(), depth + 1);
+    undo(&mut app);
+    assert!(ValidProject::ptr_eq(app.doc.project(), &before));
+
+    app.tell_assistant("Again.", false).expect("sent");
+    until_it_listens(&mut app);
+    app.stop_assistant();
+    assert!(app.multicam_listening.is_none(), "the listening ends too");
+    assert!(ValidProject::ptr_eq(app.doc.project(), &before));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The same with what has to be listened to first.
 #[test]
 fn clips_are_levelled_and_music_ducked_in_one_step() {

@@ -311,6 +311,24 @@ impl SpliceApp {
         if t > c.start { t - c.start } else { Time::ZERO }
     }
 
+    /// Whether the playhead is over the clip: only then does a change of an animated value have a
+    /// place on the clip to set a keyframe at.
+    pub fn playhead_over(&self, c: &Clip) -> bool {
+        let t = self.doc.editor.time;
+        t >= c.start && t < c.start + c.duration
+    }
+
+    /// Refuses a change that would set a keyframe on clip `id` while the playhead is not over it.
+    pub(crate) fn refuse_keys_off_clip(&self, id: &ClipId, change: impl FnOnce(&mut Clip)) -> Result<(), String> {
+        let Some(clip) = self.doc.project().clip(id) else { return Ok(()) };
+        if self.playhead_over(clip) {
+            return Ok(());
+        }
+        let mut after = (**clip).clone();
+        change(&mut after);
+        if grade::keys_written(clip, &after) { Err(grade::KEY_OFF_CLIP.into()) } else { Ok(()) }
+    }
+
     fn colour_commit(&mut self, id: &ClipId, colour: Option<ClipColor>) {
         self.colour.preview = None;
         self.pending.push(Command::SetColour(id.clone(), colour.map(Box::new)));
@@ -407,11 +425,12 @@ impl SpliceApp {
                             v = grade::static_value(&tmp, prop);
                         }
                         let l = ui.label(prop.label);
-                        let r = ui
-                            .add(
-                                egui::Slider::new(&mut v, prop.min..=prop.max).by_hand(ui, prop.suffix).max_decimals(2),
-                            )
-                            .labelled_by(l.id);
+                        // An animated value is set by a keyframe at the playhead: off the clip there is none.
+                        let off = grade::animated(&clip, prop) && !self.playhead_over(&clip);
+                        let slider =
+                            egui::Slider::new(&mut v, prop.min..=prop.max).by_hand(ui, prop.suffix).max_decimals(2);
+                        let r =
+                            ui.add_enabled(!off, slider).on_disabled_hover_text(grade::KEY_OFF_CLIP).labelled_by(l.id);
                         if r.double_clicked() {
                             self.pending.push(Command::Key {
                                 clip: id.clone(),

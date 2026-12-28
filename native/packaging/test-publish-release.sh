@@ -59,6 +59,21 @@ case "$1 $2" in
         if [ "$mode" = move-at-create ]; then move_tag; fi
         ;;
     "api "*)
+        if [[ " $* " == *"/actions/workflows/native.yml/runs?head_sha=$STUB_SHA"* ]]; then
+            [[ " $* " == *" --paginate "* ]] || { echo "the runs must be read page by page" >&2; exit 2; }
+            row() { printf '%s\t%s\t%s\n' "$1" "$2" "$3"; }
+            case ${STUB_CI:-ok} in
+                ok) row "$STUB_SHA" completed success ;;
+                none) ;;
+                cancelled) row "$STUB_SHA" completed cancelled ;;
+                failed) row "$STUB_SHA" completed failure ;;
+                running) row "$STUB_SHA" in_progress - ;;
+                other-sha) row 0000000000000000000000000000000000000000 completed success ;;
+                second-page-ok) row "$STUB_SHA" completed failure; row "$STUB_SHA" completed cancelled; row "$STUB_SHA" completed success ;;
+                error) echo "HTTP 502: Bad Gateway" >&2; exit 1 ;;
+            esac
+            exit 0
+        fi
         if [[ " $* " == *" PATCH "* ]]; then
             if [[ " $* " == *" draft=false "* ]]; then
                 echo published >> "$STUB/published"
@@ -141,16 +156,17 @@ assets() {
 }
 
 pass=0
-# case NAME EXPECT(published|draft|refused-early|refused-draft) TAG_AT VERSION ASSETS [MODE] [PRE_EXISTING]
+# case NAME EXPECT(published|draft|refused-early|refused-draft) TAG_AT VERSION ASSETS [MODE] [PRE_EXISTING] [ROLLBACK] [CI]
 case_() {
-    local name=$1 expect=$2 at=$3 v=$4 dir=$5 mode=${6:-} exists=${7:-} rollback=${8:-}
+    local name=$1 expect=$2 at=$3 v=$4 dir=$5 mode=${6:-} exists=${7:-} rollback=${8:-} ci=${9:-ok}
     local stub=$work/stub-$RANDOM
     mkdir -p "$stub"
     [ -n "$exists" ] && echo 1 > "$stub/release"
     g tag -f "v$v" "$at" >/dev/null && g push -q -f origin "refs/tags/v$v"
     local rc=0 out
-    out=$(TAG="v$v" VERSION=$v SHA=$at REPO=o/r ASSETS=$dir SRC=$work/src GH=$work/gh STUB=$stub STUB_MODE=$mode STUB_ROLLBACK=$rollback RETRY_DELAY=0 \
+    out=$(TAG="v$v" VERSION=$v SHA=$at REPO=o/r ASSETS=$dir SRC=$work/src GH=$work/gh STUB=$stub STUB_MODE=$mode STUB_ROLLBACK=$rollback STUB_CI=$ci STUB_SHA=$at RETRY_DELAY=0 \
         STUB_ORIGIN=$work/origin.git STUB_TAG="v$v" STUB_OFF=$off_dev bash "$script" 2>&1) || rc=$?
+    last_out=$out
     local made=no published=no
     grep -q '^release create' "$stub/calls" 2>/dev/null && made=yes
     [ -f "$stub/published" ] && published=yes
@@ -209,9 +225,23 @@ case_ "an empty .deb" refused-early "$on_dev" $V "$empty"
 stale=$(assets $V); echo changed > "$stale/splice-video-editor-$V-linux-x64.tar.xz"
 case_ "checksums that do not match" refused-early "$on_dev" $V "$stale"
 case_ "a tag on a commit not on dev" refused-early "$off_dev" $V "$full"
+# native.yml must have finished green for this very commit (the tests of a commit that dev's next
+# push cancelled never ran). Each refusal changes nothing and says what to do.
+ci_refused() {
+    case_ "$1" refused-early "$on_dev" $V "$full" "" "" "" "$2"
+    [ "$2" = error ] && return 0 # (a failed lookup says to try again)
+    grep -q 'Run workflow' <<<"$last_out" || { echo "FAIL $1: the message does not say how to run native.yml: $last_out"; exit 1; }
+}
+ci_refused "native.yml has no run for the commit" none
+ci_refused "native.yml's run was cancelled" cancelled
+ci_refused "native.yml's run failed" failed
+ci_refused "native.yml's run is still going" running
+ci_refused "native.yml succeeded, but for another commit" other-sha
+ci_refused "the run lookup fails (fail closed)" error
+case_ "a success after earlier failed and cancelled runs of the commit" published "$on_dev" $V "$full" "" "" "" second-page-ok
 # The tag moved after the run started: the run's commit is on dev, the remote tag names another.
 g tag -f "$T" "$off_dev" >/dev/null && g push -q -f origin "refs/tags/$T"
-out=$(TAG=$T VERSION=$V SHA=$on_dev REPO=o/r ASSETS=$full SRC=$work/src GH=$work/gh STUB=$work/stub-moved \
+out=$(TAG=$T VERSION=$V SHA=$on_dev REPO=o/r ASSETS=$full SRC=$work/src GH=$work/gh STUB=$work/stub-moved STUB_SHA=$on_dev \
     bash "$script" 2>&1) && { echo "FAIL a moved tag: published"; exit 1; }
 grep -q 'was moved or deleted' <<<"$out" || { echo "FAIL a moved tag: $out"; exit 1; }
 echo "ok   a tag moved during the run: refused-early"; pass=$((pass + 1))

@@ -284,6 +284,31 @@ fn body(d: &Path) {
     for w in watcher.join().unwrap() {
         assert!(w.exits_within(Duration::from_secs(2)), "process {} outlived the cancel", w.pid());
     }
+
+    // The export's flag, still set, does not stay on the engine: a frame is drawn on it again, and
+    // the stop the player gave it (the project closing) is the one that is in force.
+    let after = project(&r3d, "r3d", json!({"decodeUsing": "clip", "iso": 400}));
+    red(&mut e, &gpu, &after, 3, Strictness::Monitor);
+    let closing = Arc::new(AtomicBool::new(false));
+    e.stop_raw_on(closing.clone());
+    let mut options =
+        splice_engine::ExportOptions::picture(splice_engine::encode::VideoCodec::parse("prores_hq").unwrap());
+    options.range = Some((splice_media::Time::ZERO, splice_media::Time::from_secs_f64(1.0 / 24.0).unwrap()));
+    splice_engine::export(&mut e, &gpu, &after, &d.join("after.mov"), options).expect("exports");
+    closing.store(true, std::sync::atomic::Ordering::Relaxed);
+    let r = e.render_frame(
+        &gpu,
+        &project(&r3d, "r3d", json!({"decodeUsing": "clip", "iso": 500})),
+        4,
+        64,
+        48,
+        Strictness::Monitor,
+    );
+    assert!(
+        matches!(r, Err(splice_engine::EngineError::Cancelled)),
+        "the project closing stops it: {:?}",
+        r.map(|_| ())
+    );
 }
 
 fn main() {

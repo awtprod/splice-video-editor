@@ -2,13 +2,16 @@
 //!
 //! The media and the AAF are written into a staging folder inside the destination folder (same
 //! file system), as new files only. Publishing moves each one into place; a file already there (an
-//! earlier turnover's) is first moved aside into the staging folder, so that if any move fails the
-//! files published so far are taken back out and every earlier file is restored. A failure at any
+//! earlier turnover's) is first moved aside into the staging folder (or, when its folder is on
+//! another file system, to a hidden `.<name>.*.splice-aaf-previous` file beside it, where a move
+//! reaches it), so that if any move fails the files published so far are taken back out
+//! and every earlier file is restored. A failure at any
 //! point, before or during publishing, leaves the destination exactly as it was; only the staging
 //! folder this attempt made is removed.
 //!
 //! A crash mid-publish (the process killed, the machine down) leaves the staging folder, named
-//! `.splice-aaf-staging-*`, with the earlier files moved aside in it as `previous/<n>`. The next
+//! `.splice-aaf-staging-*`, with the earlier files moved aside in it as `previous/<n>` (or named
+//! in its `journal`, if they wait beside their destinations). The next
 //! export into the folder finds such folders and reports them, with the paths of the earlier
 //! files they hold and where each was (the folder's `journal`), and changes nothing: it never
 //! moves, removes or restores anything outside its own staging folder. A staging folder is
@@ -188,14 +191,7 @@ impl Staging {
                 if self.crash_publish_at == Some(n + 1) {
                     return Err(CRASHED.to_string());
                 }
-                let previous = if existing.is_some() {
-                    let aside = self.root.join("previous").join(n.to_string());
-                    note(&self.root, n, destination);
-                    std::fs::rename(destination, &aside).map_err(|e| io(destination, e))?;
-                    Some(aside)
-                } else {
-                    None
-                };
+                let previous = if existing.is_some() { Some(self.move_aside(n, destination)?) } else { None };
                 done.push((destination.clone(), previous, false));
                 if self.fail_publish_at == Some(n + 1) {
                     return Err(format!("simulated failure publishing {}", destination.display()));
@@ -217,23 +213,66 @@ impl Staging {
                 return Err(e);
             }
             // Still holding the publish locks: only this export's own moves are undone.
+            let mut kept = Vec::new();
             for (destination, previous, placed) in done.iter().rev() {
                 if *placed {
                     let _ = std::fs::remove_file(destination);
                 }
-                if let Some(p) = previous {
-                    let _ = std::fs::rename(p, destination);
+                if let Some(p) = previous
+                    && std::fs::rename(p, destination).is_err()
+                {
+                    kept.push(format!("{} (was {})", p.display(), destination.display()));
                 }
             }
             for d in made_dirs.iter().rev() {
                 let _ = std::fs::remove_dir(d);
             }
             drop(locks);
+            if !kept.is_empty() {
+                // An earlier file that could not be put back stays where it is, and so does the
+                // staging folder that may hold it.
+                self.published = true;
+                self.root = PathBuf::new();
+                return Err(format!("{e}; could not put back the earlier file(s): {}", kept.join("; ")));
+            }
             return Err(e);
+        }
+        // Published: the earlier files that waited beside their destinations are no longer needed
+        // (those in the staging folder go with it).
+        for (_, previous, _) in &done {
+            if let Some(p) = previous.as_ref().filter(|p| !p.starts_with(&self.root)) {
+                let _ = std::fs::remove_file(p);
+            }
         }
         drop(locks);
         self.published = true;
         Ok(())
+    }
+}
+
+impl Staging {
+    /// Moves the earlier file at `destination` out of the way and returns where it is. It goes to
+    /// `previous/<n>` in the staging folder, or, when that is on another file system than the
+    /// destination (a move cannot cross), under a new, unique name beside the destination.
+    fn move_aside(&self, n: usize, destination: &Path) -> Result<PathBuf, String> {
+        let inside = self.root.join("previous").join(n.to_string());
+        note(&self.root, n, destination, None);
+        if !self.copy_publish && std::fs::rename(destination, &inside).is_ok() {
+            return Ok(inside);
+        }
+        let name = destination.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        for _ in 0..16 {
+            let seed = crate::ids::text(&crate::ids::random_seed());
+            let beside = destination.with_file_name(format!(".{name}.{}.splice-aaf-previous", &seed[..13]));
+            if std::fs::symlink_metadata(&beside).is_ok() {
+                continue;
+            }
+            // Written before the move: a crash after it still tells where the earlier file is.
+            note(&self.root, n, destination, Some(&beside));
+            std::fs::rename(destination, &beside).map_err(|e| io(destination, e))?;
+            return Ok(beside);
+        }
+        Err(format!("{}: no free name beside it for the earlier file", destination.display()))
     }
 }
 
@@ -284,15 +323,22 @@ pub fn publish_lock(locks: &Path, folder: &Path) -> PathBuf {
     locks.join(format!("publish-{h:016x}.lock"))
 }
 /// The file in a staging folder noting where each earlier file moved aside came from, one
-/// `<n>\t<destination>` line each (for the report only).
+/// `<n>\t<destination>` line each, or `<n>\t<destination>\t<where it waits>` when it waits beside
+/// the destination, not in `previous` (for the report only).
 const JOURNAL: &str = "journal";
 
-/// Notes, before the move, that the earlier file at `destination` goes to `previous/<n>` (best
-/// effort: it only makes a later report clearer).
-fn note(root: &Path, n: usize, destination: &Path) {
+/// Notes, before the move, that the earlier file at `destination` goes to `previous/<n>`, or
+/// to `beside` (best effort: it only makes a later report clearer).
+fn note(root: &Path, n: usize, destination: &Path, beside: Option<&Path>) {
     use std::io::Write;
+    // (From the root: the export that reads this may run in another folder.)
+    let full = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()).display().to_string();
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(root.join(JOURNAL)) {
-        let _ = writeln!(f, "{n}\t{}", destination.display()).and_then(|_| f.sync_all());
+        let line = match beside {
+            Some(b) => format!("{n}\t{}\t{}", full(destination), full(b)),
+            None => format!("{n}\t{}", full(destination)),
+        };
+        let _ = writeln!(f, "{line}").and_then(|_| f.sync_all());
     }
 }
 
@@ -329,7 +375,10 @@ pub fn leftovers(folder: &Path) -> Vec<String> {
         };
         let journal = std::fs::read_to_string(root.join(JOURNAL)).unwrap_or_default();
         let from = |n: &str| {
-            journal.lines().find_map(|l| l.split_once('\t').filter(|(k, _)| *k == n).map(|(_, d)| d.to_string()))
+            journal.lines().find_map(|l| {
+                let mut parts = l.split('\t');
+                (parts.next() == Some(n)).then(|| parts.next().map(str::to_string)).flatten()
+            })
         };
         let mut kept: Vec<String> = std::fs::read_dir(root.join("previous"))
             .map(|d| {
@@ -344,6 +393,15 @@ pub fn leftovers(folder: &Path) -> Vec<String> {
                     .collect()
             })
             .unwrap_or_default();
+        // Earlier files that wait beside their destinations, on another file system.
+        for line in journal.lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if let [_, destination, beside] = parts[..]
+                && std::fs::symlink_metadata(beside).is_ok()
+            {
+                kept.push(format!("{beside} (was {destination})"));
+            }
+        }
         kept.sort();
         let holding = if kept.is_empty() {
             String::new()
@@ -622,6 +680,57 @@ mod tests {
             fs::read_dir(&out).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         names.sort();
         assert_eq!(names, [".notes.splice-aaf-partial", "notes"], "nothing but the deliverable lands beside it");
+        let _ = fs::remove_dir_all(folder);
+        let _ = fs::remove_dir_all(out);
+    }
+
+    /// An earlier AAF on another file system than the staging folder: a move into the staging
+    /// folder cannot cross, so the earlier file waits beside its destination instead. Published,
+    /// failed (put back) and crashed (found and named by the next export).
+    #[test]
+    fn replacing_a_file_on_another_file_system_keeps_the_earlier_one_safe() {
+        let names = |d: &Path| -> Vec<String> {
+            let mut n: Vec<String> =
+                fs::read_dir(d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            n.sort();
+            n
+        };
+        let folder = scratch("replace-src");
+        let (out, hook) = elsewhere("replace-dst");
+        let dst = out.join("mix.aaf");
+        let other = out.join("other.wav");
+        fs::write(&dst, "old").unwrap();
+        // Published over the earlier file; nothing is left beside it.
+        let mut s = Staging::new(&folder, "media").unwrap();
+        s.copy_publish = hook;
+        let staged = s.stage_bytes("mix", b"new").unwrap();
+        s.publish(&[(staged, dst.clone())]).unwrap();
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "new");
+        assert_eq!(names(&out), ["mix.aaf"]);
+        // A later move fails: the earlier file is back, and nothing else is left.
+        let mut s = Staging::new(&folder, "media").unwrap();
+        s.copy_publish = hook;
+        s.fail_publish_at = Some(2);
+        let files = [("a", dst.clone()), ("b", other.clone())].map(|(n, to)| (s.stage_bytes(n, b"newer").unwrap(), to));
+        assert!(s.publish(&files).is_err());
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "new");
+        assert_eq!(names(&out), ["mix.aaf"]);
+        // A crash after the earlier file was moved aside: the next export names where it is.
+        let mut s = Staging::new(&folder, "media").unwrap();
+        s.copy_publish = hook;
+        s.crash_publish_at = Some(2);
+        let files = [("a", dst.clone()), ("b", other.clone())].map(|(n, to)| (s.stage_bytes(n, b"newer").unwrap(), to));
+        assert!(s.publish(&files).is_err());
+        let aside: Vec<String> = names(&out).into_iter().filter(|n| n.ends_with(".splice-aaf-previous")).collect();
+        assert_eq!(aside.len(), 1, "{:?}", names(&out));
+        assert_eq!(fs::read_to_string(out.join(&aside[0])).unwrap(), "new");
+        let next = Staging::new(&folder, "media").unwrap();
+        assert_eq!(next.leftovers.len(), 1, "{:?}", next.leftovers);
+        let note = &next.leftovers[0];
+        assert!(note.contains(&out.join(&aside[0]).display().to_string()), "{note}");
+        assert!(note.contains(&format!("was {}", dst.display())), "{note}");
+        drop(next);
+        assert_eq!(fs::read_to_string(out.join(&aside[0])).unwrap(), "new", "left where the crash left it");
         let _ = fs::remove_dir_all(folder);
         let _ = fs::remove_dir_all(out);
     }

@@ -236,6 +236,11 @@ pub fn range_profiles(
                 continue;
             }
             let inner = range_profiles(engine, child, lo, hi + 1, space, codec)?;
+            // Only titles, stills and other made pictures: they take the master's colour, as they do
+            // outside a nest.
+            if inner.is_empty() {
+                continue;
+            }
             let profile = match choose_program(space, codec, &inner)? {
                 Some(p) if p.signal == splice_render::SignalCurve::Hlg => (
                     splice_media::Transfer::Hlg,
@@ -453,9 +458,17 @@ pub fn check_footage_with(
         clips.into_iter().filter(|c| c.kind == ClipKind::Video && !seq.track_hidden(&c.kind, c.track)).collect();
     // A nest is rendered whole, as the reference renders its intermediate: its own clips are
     // checked over its whole length, once per nest an enabled clip in the range shows.
+    // How long before its start a clip is drawn: its dissolve's or wipe's part before the cut (what
+    // is left of one that was taken off says nothing), never before the timeline.
+    let lead = |clip: &splice_model::schema::Clip| match clip.transition_kind() {
+        Transition::Dissolve | Transition::Wipe | Transition::Native => {
+            clip.transition_before.unwrap_or(Time::ZERO).clamp(Time::ZERO, clip.start.max(Time::ZERO))
+        }
+        _ => Time::ZERO,
+    };
     let mut nests: Vec<&splice_model::schema::Media> = Vec::new();
     for clip in &picture {
-        if !clip.is_enabled() || !overlaps(clip.start - clip.transition_before.unwrap_or(Time::ZERO), clip.end()) {
+        if !clip.is_enabled() || !overlaps(clip.start - lead(clip), clip.end()) {
             continue;
         }
         let Some(m) = clip.media_id.as_deref().and_then(|id| seq.media_by_id(id)) else { continue };
@@ -478,7 +491,11 @@ pub fn check_footage_with(
             let end = crate::nest::nested_length(root, child).as_secs_f64();
             return Ok(Some((end, root.name.clone(), sub_in.as_secs_f64())));
         }
-        if plan::is_still(root) || root.native_generator.is_some() || root.multicam.is_some() {
+        if plan::is_still(root)
+            || root.native_generator.is_some()
+            || root.multicam.is_some()
+            || root.adjustment == Some(true)
+        {
             return Ok(None);
         }
         let Some(path) = resolve(root) else { return Ok(None) };
@@ -486,29 +503,28 @@ pub fn check_footage_with(
         Ok(Some((end.as_secs_f64(), root.name.clone(), sub_in.as_secs_f64())))
     };
     for clip in &picture {
-        let before_time = match clip.transition_kind() {
-            Transition::Dissolve | Transition::Wipe | Transition::Native => {
-                clip.transition_before.unwrap_or(Time::ZERO).max(Time::ZERO).min(clip.start.max(Time::ZERO))
-            }
-            _ => Time::ZERO,
-        };
+        let before_time = lead(clip);
         // The clip draws from its transition's lead to its end; a tail it plays past its end for
         // the next clip's dissolve or wipe is checked with that clip (below), as the prior.
-        if !overlaps(clip.start - before_time, clip.end()) {
+        // A switched-off clip draws nothing (not even as a transition's side), so its footage
+        // does not matter.
+        if !clip.is_enabled() || !overlaps(clip.start - before_time, clip.end()) {
             continue;
         }
-        if clip.is_enabled()
-            && let Some(m) = clip.media_id.as_deref().and_then(|id| seq.media_by_id(id))
-        {
+        if let Some(m) = clip.media_id.as_deref().and_then(|id| seq.media_by_id(id)) {
             let (root, _) = plan::root_media(seq, m)?;
-            let made = root.nested_project.is_some() || root.native_generator.is_some() || root.multicam.is_some();
+            // An adjustment clip, like any made picture, has no file.
+            let made = root.nested_project.is_some()
+                || root.native_generator.is_some()
+                || root.multicam.is_some()
+                || root.adjustment == Some(true);
             if !made && resolve(root).is_none() {
                 return Err(unavailable(root));
             }
         }
         let Some((actual, name, sub_in)) = length(clip)? else { continue };
         let speed = clip.speed();
-        let before = clip.transition_before.unwrap_or(Time::ZERO).as_secs_f64();
+        let before = before_time.as_secs_f64();
         let required = sub_in
             + clip.source_in.as_secs_f64()
             + match splice_model::edit::curves::ramp_points(clip) {
@@ -521,7 +537,6 @@ pub fn check_footage_with(
         if !matches!(clip.transition_kind(), Transition::Dissolve | Transition::Wipe | Transition::Native) {
             continue;
         }
-        let before = before.min(clip.start.as_secs_f64());
         let duration = clip
             .transition_duration
             .unwrap_or(plan::DEFAULT_TRANSITION)
@@ -539,6 +554,10 @@ pub fn check_footage_with(
         else {
             continue;
         };
+        // A switched-off clip before the transition plays no tail, so it needs no footage.
+        if !prior.is_enabled() {
+            continue;
+        }
         let Some((actual, _, sub_in)) = length(prior)? else { continue };
         let ps = prior.speed();
         let available = if prior.is_reverse() {
@@ -616,11 +635,24 @@ pub fn export(
     gpu: &Gpu,
     project: &Project,
     path: &Path,
+    options: ExportOptions,
+) -> Result<ExportReport> {
+    // A vendor RAW decoder running for this export stops with it, and the engine's own stop
+    // (the player's) is back as it was when the export is over, whichever way it ends.
+    let before = std::mem::replace(&mut engine.raw.cancel, options.cancel.clone());
+    let result = export_to(engine, gpu, project, path, options);
+    engine.raw.cancel = before;
+    result
+}
+
+fn export_to(
+    engine: &mut Engine,
+    gpu: &Gpu,
+    project: &Project,
+    path: &Path,
     mut options: ExportOptions,
 ) -> Result<ExportReport> {
     let started = Instant::now();
-    // A vendor RAW decoder running for this export stops with it.
-    engine.raw.cancel = options.cancel.clone();
     let seq = plan::sequence(project, &options.sequence)?;
     let (first, stop) = export_range(seq, options.range)?;
     check_footage(engine, seq, first, stop)?;
@@ -851,5 +883,86 @@ mod tests {
         assert_eq!(frame_half_even(r, t(0.75)), 2);
         assert_eq!(frame_half_even(r, t(1.25)), 2);
         assert_eq!(frame_half_even(r, t(1.3)), 3);
+    }
+
+    fn checked(project: serde_json::Value, lengths: &[(&str, f64)]) -> Result<()> {
+        let project = splice_model::migrate::open_any(&project.to_string()).expect("opens").project;
+        let frames = project.frame_rate.frame_round(Time::from_secs_f64(10.0).unwrap());
+        check_footage_with(&project, 0, frames, &|m| Some(std::path::PathBuf::from(&m.src)), &mut |m, _| {
+            let secs = lengths.iter().find(|(id, _)| *id == m.id).map_or(10.0, |(_, s)| *s);
+            Ok((240, Time::from_secs_f64(secs).unwrap()))
+        })
+    }
+
+    fn two_clips(first_enabled: bool) -> serde_json::Value {
+        serde_json::json!({
+            "name": "t", "width": 64, "height": 36, "fps": 24,
+            "media": [
+                {"id": "m1", "name": "a.mov", "src": "/fake/a.mov", "type": "video", "duration": 2},
+                {"id": "m2", "name": "b.mov", "src": "/fake/b.mov", "type": "video", "duration": 4}
+            ],
+            "clips": [
+                {"id": "c1", "mediaId": "m1", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 0,
+                 "enabled": first_enabled},
+                {"id": "c2", "mediaId": "m2", "type": "video", "track": 1, "start": 2, "duration": 2, "in": 1,
+                 "transition": "dissolve", "transitionDuration": 1.0, "transitionBefore": 0.5}
+            ]
+        })
+    }
+
+    #[test]
+    fn an_adjustment_clip_needs_no_file() {
+        let p = serde_json::json!({
+            "name": "t", "width": 64, "height": 36, "fps": 24,
+            "media": [{"id": "adj", "name": "Grade", "src": "", "type": "video", "duration": 10, "adjustment": true}],
+            "clips": [{"id": "c1", "mediaId": "adj", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 0}]
+        });
+        let project = splice_model::migrate::open_any(&p.to_string()).expect("opens").project;
+        let none = |_: &splice_model::schema::Media| None;
+        check_footage_with(&project, 0, 48, &none, &mut |_, _| panic!("no file to measure")).unwrap();
+    }
+
+    #[test]
+    fn a_switched_off_clip_is_not_checked_for_footage() {
+        let p = serde_json::json!({
+            "name": "t", "width": 64, "height": 36, "fps": 24,
+            "media": [{"id": "m1", "name": "short.mov", "src": "/fake/short.mov", "type": "video", "duration": 10}],
+            "clips": [{"id": "c1", "mediaId": "m1", "type": "video", "track": 1, "start": 0, "duration": 5, "in": 0,
+                       "enabled": false}]
+        });
+        checked(p.clone(), &[("m1", 1.0)]).unwrap();
+        // The same clip switched on is still refused.
+        let mut on = p;
+        on["clips"][0]["enabled"] = true.into();
+        let err = checked(on, &[("m1", 1.0)]).unwrap_err();
+        assert!(err.to_string().contains("ends before this clip's out point"), "{err}");
+    }
+
+    /// The part before the cut of a dissolve that was taken off, or that is a fade now, is not drawn:
+    /// a reversed clip that reads up to its file's end needs no more of it.
+    #[test]
+    fn what_is_left_of_a_transition_that_was_taken_off_needs_no_footage() {
+        let p = |transition: &str, start: f64| {
+            serde_json::json!({
+                "name": "t", "width": 64, "height": 36, "fps": 24,
+                "media": [{"id": "m1", "name": "a.mov", "src": "/fake/a.mov", "type": "video", "duration": 10}],
+                "clips": [{"id": "c1", "mediaId": "m1", "type": "video", "track": 1, "start": start, "duration": 2,
+                    "in": 0, "reverse": true, "transition": transition, "transitionDuration": 1,
+                    "transitionBefore": 0.5}]
+            })
+        };
+        for (transition, start) in [("none", 2.0), ("fade", 2.0), ("dissolve", 0.0)] {
+            checked(p(transition, start), &[("m1", 2.0)]).unwrap_or_else(|e| panic!("{transition}: {e}"));
+        }
+        let err = checked(p("dissolve", 2.0), &[("m1", 2.0)]).unwrap_err();
+        assert!(err.to_string().contains("ends before this clip's out point"), "{err}");
+    }
+
+    #[test]
+    fn a_transition_needs_no_tail_from_a_switched_off_neighbour() {
+        // Nothing of the switched-off clip is drawn, so it has no tail to run short of.
+        checked(two_clips(false), &[("m1", 2.0), ("m2", 4.0)]).unwrap();
+        let err = checked(two_clips(true), &[("m1", 2.0), ("m2", 4.0)]).unwrap_err();
+        assert!(err.to_string().contains("unused outgoing footage"), "{err}");
     }
 }

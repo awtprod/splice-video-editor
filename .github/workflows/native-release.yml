@@ -363,6 +363,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+      # Read native.yml's runs: the script refuses a commit whose tests have not passed.
+      actions: read
     env:
       GPG_SIGNING: ${{ secrets.SPLICE_RELEASE_GPG_KEY != '' }}
     steps:
@@ -410,7 +412,8 @@ jobs:
         if: env.GPG_SIGNING != 'true'
         run: echo "::notice::SHA256SUMS not signed (no SPLICE_RELEASE_GPG_KEY secret)."
       # native/packaging/publish-release.sh (checked on every pull request by
-      # test-publish-release.sh): the tag on dev, exactly the expected files, no release yet; a
+      # test-publish-release.sh): the tag on dev, native.yml green for the commit, exactly the
+      # expected files, no release yet; a
       # draft checked file by file, then published by its id as a pre-release.
       - name: Release
         env:

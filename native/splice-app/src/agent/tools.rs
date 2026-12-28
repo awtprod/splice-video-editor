@@ -75,6 +75,8 @@ pub enum Measure {
     Colour,
     /// Clips' loudness, or where there is speech ([`crate::sound_jobs`]).
     Sound,
+    /// Where cameras' sounds match ([`crate::multicam`]).
+    Multicam,
 }
 
 pub struct Tool {
@@ -444,7 +446,7 @@ pub fn offered(c: &Command) -> Offer {
         Command::NewTitle { .. } => Tool("add_title"),
         Command::SetTitle(..) | Command::TitleLength(..) => Tool("set_title"),
         Command::TitleText(..) => No("the text goes in with set_title"),
-        Command::MovePicture(..) | Command::SetLook(..) => Tool("set_picture"),
+        Command::MovePicture(..) | Command::SetLook(..) | Command::ResetPosition(_) => Tool("set_picture"),
         Command::Nest(_) => Tool("nest_clips"),
         Command::EnterNest(_) | Command::ExitNest(_) => No("which sequence is open is the user's to say"),
         Command::AddCaption => Tool("add_captions"),
@@ -496,7 +498,7 @@ pub fn offered(c: &Command) -> Offer {
         Command::BrowseLuts(_) => Tool("find_files"),
         Command::Raw(..) => No("camera RAW settings depend on the camera: the RAW panel lists them"),
         Command::SetInput(..) => No("what a camera recorded in is for the user to say"),
-        Command::CreateMulticam { .. } => Tool("create_multicam"),
+        Command::CreateMulticam { .. } | Command::ListenForMulticam { .. } => Tool("create_multicam"),
         Command::SwitchAngle { .. } => Tool("switch_angle"),
         Command::MulticamAudio { .. } => No("set_track and set_sound do it on the timeline"),
         Command::EditMarker(..) => Tool("change_marker"),

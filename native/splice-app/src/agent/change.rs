@@ -1784,7 +1784,13 @@ fn create_multicam(app: &mut SpliceApp, a: &Value) -> Run {
         _ => SyncBy::Sound,
     };
     let audio = AudioMode::parse(a["heard"].as_str().unwrap_or("camera1"));
-    let id = app.create_multicam(&media, sync, audio, a["name"].as_str().map(Into::into))?;
+    let name = a["name"].as_str().map(Into::into);
+    if sync == SyncBy::Sound {
+        // (Listening takes a while: the window goes on.)
+        app.run(Command::ListenForMulticam { media, audio, name })?;
+        return Ok(Did::Measuring(Measure::Multicam));
+    }
+    let id = app.create_multicam(&media, sync, audio, name)?;
     Ok(Did::Said(format!("The multicam item is {id}.")))
 }
 

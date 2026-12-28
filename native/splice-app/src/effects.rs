@@ -272,10 +272,45 @@ pub struct EffectsPanel {
     pub knot_edit: Option<crate::ramp_ui::KnotEdit>,
     /// The Stabilization group was open last frame.
     stabilise_open: bool,
-    /// The analyses the clips use, and the project they were found in.
-    used: Option<(ValidProject, std::collections::HashSet<String>)>,
+    /// The analyses the clips of every sequence use, and the sequences they were found in.
+    used: Option<AnalysesUsed>,
     /// The eyedropper's picture project, and what it was made from.
     sample_cache: Option<(ValidProject, ClipId, ValidProject)>,
+}
+
+/// The stabilization analyses the clips use, in the open sequence, those around it and every nest
+/// in them (a clip that is not in the open sequence still wants its analysis).
+struct AnalysesUsed {
+    /// The sequences it was worked out from ([`crate::document::Document::levels`]).
+    levels: Vec<ValidProject>,
+    ids: std::collections::HashSet<String>,
+    /// Each clip's analysis.
+    of_clip: std::collections::HashMap<ClipId, String>,
+}
+
+impl AnalysesUsed {
+    fn of(levels: Vec<ValidProject>) -> AnalysesUsed {
+        fn add(p: &splice_model::Project, out: &mut AnalysesUsed) {
+            for c in &p.clips {
+                if let Some(a) = c.effects.as_ref().and_then(|e| e.stabilize.as_ref()).and_then(|s| s.analysis.clone())
+                {
+                    out.ids.insert(a.clone());
+                    out.of_clip.insert(c.id.clone(), a);
+                }
+            }
+            for n in p.media.iter().filter_map(|m| m.nested_project.as_deref()) {
+                add(n, out);
+            }
+        }
+        let mut out = AnalysesUsed { levels: Vec::new(), ids: Default::default(), of_clip: Default::default() };
+        levels.iter().for_each(|p| add(p, &mut out));
+        out.levels = levels;
+        out
+    }
+
+    fn is_of(&self, levels: &[ValidProject]) -> bool {
+        self.levels.len() == levels.len() && self.levels.iter().zip(levels).all(|(a, b)| ValidProject::ptr_eq(a, b))
+    }
 }
 
 /// Where a clip's picture lands on the program monitor at the playhead: picture UV (0..1 across
@@ -738,14 +773,13 @@ impl SpliceApp {
         if self.effects.analyses.is_none() {
             return;
         }
-        // The analyses the clips use, worked out again only when the project changed.
-        let project = self.doc.project().clone();
-        if !self.effects.used.as_ref().is_some_and(|(p, _)| ValidProject::ptr_eq(p, &project)) {
-            let used: std::collections::HashSet<String> =
-                project.clips.iter().filter_map(|c| c.effects.as_ref()?.stabilize.as_ref()?.analysis.clone()).collect();
-            self.effects.used = Some((project.clone(), used));
+        // The analyses the clips use, worked out again only when a sequence changed.
+        let levels = self.doc.levels();
+        if !self.effects.used.as_ref().is_some_and(|u| u.is_of(&levels)) {
+            self.effects.used = Some(AnalysesUsed::of(levels));
         }
-        let used = self.effects.used.as_ref().map(|(_, u)| u.clone()).unwrap_or_default();
+        let Some(used) = &self.effects.used else { return };
+        let used_ids = used.ids.clone();
         // The analyses the monitor shows being analysed (the engine may start one itself).
         let showing: std::collections::HashSet<String> = self
             .program
@@ -754,7 +788,7 @@ impl SpliceApp {
             .iter()
             .filter(|n| n.to_string().contains(BEING_ANALYSED))
             .filter_map(|n| n.clip.as_ref())
-            .filter_map(|c| project.clip(c)?.effects.as_ref()?.stabilize.as_ref()?.analysis.clone())
+            .filter_map(|c| used.of_clip.get(c).cloned())
             .collect();
         let Some(a) = self.effects.analyses.as_mut() else { return };
         a.await_ends(showing);
@@ -767,7 +801,7 @@ impl SpliceApp {
         if running.is_empty() {
             return;
         }
-        for id in running.into_iter().filter(|id| !used.contains(id)) {
+        for id in running.into_iter().filter(|id| !used_ids.contains(id)) {
             self.analyses().cancel(&id);
         }
         if let Some(ctx) = self.effects.repaint_ctx.clone() {
@@ -980,13 +1014,14 @@ impl SpliceApp {
                 }
                 return;
             }
-            let r = ui.add(
-                egui::Slider::new(&mut v, range.0..=range.1)
-                    .trailing_fill(true)
-                    .step_by(step)
-                    .by_hand(ui, prop.suffix)
-                    .clamping(egui::SliderClamping::Never),
-            );
+            // An animated value is set by a keyframe at the playhead: off the clip there is none.
+            let off = animated && !self.playhead_over(clip);
+            let slider = egui::Slider::new(&mut v, range.0..=range.1)
+                .trailing_fill(true)
+                .step_by(step)
+                .by_hand(ui, prop.suffix)
+                .clamping(egui::SliderClamping::Never);
+            let r = ui.add_enabled(!off, slider).on_disabled_hover_text(grade::KEY_OFF_CLIP);
             if r.changed() || r.drag_stopped() {
                 let mut c = shown.clone();
                 grade::set_value(&mut c, prop, local, v, frame);

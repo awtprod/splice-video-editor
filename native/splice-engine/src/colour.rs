@@ -917,7 +917,8 @@ impl LutCache {
 /// Chains by what shapes them, so a grade's tables are built once.
 #[derive(Default)]
 pub struct ChainCache {
-    chains: HashMap<String, Arc<ColourChain>>,
+    /// (With the LUTs their keys name by address, so none is reused while they are kept.)
+    chains: HashMap<String, (Arc<ColourChain>, Vec<Arc<ModelLut>>)>,
     pub luts: LutCache,
 }
 
@@ -925,14 +926,14 @@ impl ChainCache {
     /// The chain of a layer (built on first use).
     pub fn chain(&mut self, clip: &Clip, p: &ColourPlan, source: SourceLight) -> Result<Arc<ColourChain>, String> {
         let key = signature(clip, p, source);
-        if let Some(c) = self.chains.get(&key) {
+        if let Some((c, _)) = self.chains.get(&key) {
             return Ok(c.clone());
         }
         let c = Arc::new(build_chain(clip, p, source, &mut self.luts)?);
         if self.chains.len() >= 256 {
             self.chains.clear();
         }
-        self.chains.insert(key, c.clone());
+        self.chains.insert(key, (c.clone(), named_luts(p)));
         Ok(c)
     }
 
@@ -949,7 +950,7 @@ impl ChainCache {
             return Ok(None);
         }
         let key = format!("hdr-master#{}", signature(clip, p, SourceLight::Hdr));
-        if let Some(c) = self.chains.get(&key) {
+        if let Some((c, _)) = self.chains.get(&key) {
             return Ok(Some(c.clone()));
         }
         let look = match (&p.a.lut, p.a.lut_intensity) {
@@ -970,9 +971,15 @@ impl ChainCache {
         if self.chains.len() >= 256 {
             self.chains.clear();
         }
-        self.chains.insert(key, c.clone());
+        self.chains.insert(key, (c.clone(), named_luts(p)));
         Ok(Some(c))
     }
+}
+
+/// The LUTs a signature names.
+fn named_luts(p: &ColourPlan) -> Vec<Arc<ModelLut>> {
+    let next = p.b.as_ref().and_then(|(b, _)| b.lut.as_ref());
+    [p.a.lut.as_ref(), next, p.input.as_ref()].into_iter().flatten().cloned().collect()
 }
 
 /// What shapes a chain: the control values (LUTs by identity, not content) and the HDR rule.

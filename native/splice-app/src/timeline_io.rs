@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use egui::{RichText, Ui};
 use serde_json::{Value as Json, json};
-use splice_model::ValidProject;
+use splice_model::{Time, ValidProject};
 
 use crate::app::SpliceApp;
 use crate::dialogs::Dialog;
@@ -47,6 +47,14 @@ pub struct TimelineExport {
     /// Only the nested sequence open, chosen in the dialog (else the whole project, every open
     /// nest written back).
     pub this_sequence: bool,
+}
+
+/// The timeline between the In and Out marks, for shading: from the In mark (or the start) to the
+/// end of the frame the Out mark is on (or the end of the sequence). The Out mark is stored as
+/// that end already (see `set_mark`). `None` with neither mark.
+pub fn marked_span(p: &splice_model::Project) -> Option<(Time, Time)> {
+    let m = p.marks.as_ref().filter(|m| m.mark_in.is_some() || m.mark_out.is_some())?;
+    Some((m.mark_in.unwrap_or(Time::ZERO), m.mark_out.unwrap_or_else(|| p.timeline_end())))
 }
 
 impl TimelineExport {
@@ -158,7 +166,8 @@ impl SpliceApp {
                 m.mark_in.ok_or("Set an In mark to export In to Out.")?,
                 m.mark_out.ok_or("Set an Out mark to export In to Out.")?,
             );
-            options["range"] = json!({"start": a.as_secs_f64(), "end": (b + p.frame_rate.frame()).as_secs_f64()});
+            // (The Out mark is stored as the end of the frame it marks: it is the end of the range.)
+            options["range"] = json!({"start": a.as_secs_f64(), "end": b.as_secs_f64()});
         }
         self.notify(format!("Exporting the timeline as {}…", s.formats.join(", ")));
         self.interchange = Some(crate::interchange::Job::spawn("Exporting the timeline", move || {

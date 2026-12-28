@@ -512,10 +512,15 @@ impl EngineRenderer {
             self.count.unmade(now, run, frame);
         }
         let Some(mut done) = newest else { return };
-        if let (Some(rate), Ok(r)) = (done.key.playing, &done.report)
-            && done.key.run == self.run
-        {
-            self.count.picture(now, self.run, rate, r.frame, r.repeated, done.room);
+        if let Some(rate) = done.key.playing.filter(|_| done.key.run == self.run) {
+            match &done.report {
+                Ok(r) => self.count.picture(now, self.run, rate, r.frame, r.repeated, done.room),
+                // Not shown, so dropped; no smaller one would have been drawn.
+                Err(_) => {
+                    let frame = done.key.project.frame_rate.frame_floor(done.key.time);
+                    self.count.unmade(now, self.run, frame);
+                }
+            }
         }
         if let Some((run, frame)) = after {
             self.count.unmade(now, run, frame);
@@ -1223,6 +1228,72 @@ mod tests {
             tries += 1;
         }
         assert_eq!(tries, 3);
+    }
+
+    /// A frame that cannot be drawn while playing is counted as dropped, and one that is a
+    /// playback's first starts its count: the numbers of the playback before do not stay.
+    #[test]
+    fn a_frame_that_fails_while_playing_is_counted_as_dropped() {
+        let gpu = match splice_render::Gpu::new(&splice_render::GpuOptions { software: true, ..Default::default() }) {
+            Ok(gpu) => Arc::new(gpu),
+            Err(e) => {
+                assert!(std::env::var_os("SPLICE_TEST_REQUIRE_GPU").is_none_or(|v| v != "1"), "no software GPU: {e}");
+                return;
+            }
+        };
+        let options = egui_wgpu::RendererOptions::PREDICTABLE;
+        let state = egui_kittest::wgpu::create_render_state(GpuContext::wgpu_setup(&gpu), options);
+        let ctx = GpuContext::new(gpu.clone(), state);
+        let project: splice_model::Project = splice_model::migrate::open_any(
+            r#"{"name": "p", "width": 64, "height": 36, "fps": 25, "media": [], "clips": []}"#,
+        )
+        .expect("a project")
+        .project;
+        let project = ValidProject::check(project).expect("valid");
+        let mut r = EngineRenderer::new(64);
+        let mut view = MonitorView::default();
+        view.ensure(&ctx, 64, 36).unwrap();
+        let (tx, rx) = channel();
+        r.done_rx = Some(rx);
+        let told = |run: u64, frame: i64, fails: bool| {
+            let key = Key {
+                time: project.frame_rate.frames(frame),
+                project: project.clone(),
+                size: (64, 36),
+                view: (64, 36),
+                halvings: 0,
+                proxies: false,
+                playing: Some(1.0),
+                run,
+                epoch: 0,
+                redraws: 0,
+                aux: Aux::default(),
+            };
+            let report = if fails { Err("lost".into()) } else { Ok(FrameReport { frame, ..Default::default() }) };
+            Told::Done(Box::new(Done {
+                key,
+                texture: frame_texture(&gpu, 64, 36).unwrap(),
+                report,
+                refused: false,
+                ms: 1.0,
+                room: false,
+                stats: None,
+                scopes: None,
+                extra: None,
+            }))
+        };
+        let mut count = |r: &mut EngineRenderer, run: u64, frame: i64, fails: bool| {
+            tx.send(told(run, frame, fails)).unwrap();
+            r.take(&ctx, &mut view, None);
+            r.counted()
+        };
+        assert_eq!(count(&mut r, 0, 0, false), (1, 0));
+        assert_eq!(count(&mut r, 0, 1, true), (1, 1));
+        assert_eq!(count(&mut r, 0, 4, false), (2, 3));
+        r.stop();
+        r.count.play(Instant::now(), r.run);
+        assert_eq!(count(&mut r, 1, 0, true), (0, 1), "the count of the playback before is over");
+        assert_eq!(count(&mut r, 1, 1, false), (1, 1));
     }
 
     /// Frames that lacked a program and a picture, taken in together: the frames are counted, and

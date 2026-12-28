@@ -242,16 +242,20 @@ fn hue_matrix(degrees: f64, s: f64) -> [[f32; 3]; 3] {
     m
 }
 
+/// Whether a secondary draws anything at this frame: it does something, or the monitor shows its
+/// selection (`shown`, an id).
+pub(crate) fn is_drawn(s: &SecondaryPlan, shown: Option<u8>) -> bool {
+    let does = s.on && (s.drawn.correction != Correction::NEUTRAL || s.drawn.hides());
+    !s.bypassed && (shown == Some(s.id) || does)
+}
+
 /// What a layer draws of its secondaries: those that do something at this frame, and the one
 /// the monitor shows the selection of (`shown`, an id). `None`: nothing. (A bypassed grade's
 /// change no colour.)
 pub(crate) fn drawn(list: &[SecondaryPlan], shown: Option<u8>, open: bool) -> Option<Arc<Secondaries>> {
     let mut out = Secondaries { open, ..Default::default() };
-    for s in list.iter().filter(|s| !s.bypassed) {
+    for s in list.iter().filter(|s| is_drawn(s, shown)) {
         let show = shown == Some(s.id);
-        if !(show || s.on && (s.drawn.correction != Correction::NEUTRAL || s.drawn.hides())) {
-            continue;
-        }
         let mut one = s.drawn.clone();
         if !s.on {
             one.correction = Correction::NEUTRAL;

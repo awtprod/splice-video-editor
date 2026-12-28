@@ -761,12 +761,13 @@ fn the_monitor_goes_along() {
             let at = a.doc.editor.time;
             if a.program.renderer.shown() == Some((at, false)) && at > Time::ZERO && seen.last() != Some(&at) {
                 seen.push(at);
-                // Nothing of it is in the project yet.
-                assert!(track_of(h, &clip, MASK).is_none());
                 let frame = rate().frame_floor(at);
                 let m = middle(h, MASK);
                 let is = slow(frame as f64);
+                // (The step that ends it writes the track into the project as well.)
                 if h.state().tracking_now() {
+                    // Nothing of it is in the project yet.
+                    assert!(track_of(h, &clip, MASK).is_none());
                     assert!((m[0] - is[0]).hypot(m[1] - is[1]) < 1.5, "frame {frame}: {m:?}, not {is:?}");
                 }
                 if let Some(to) = elsewhere {

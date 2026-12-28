@@ -432,7 +432,9 @@ pub struct Engine {
     /// Frames supplied by a playback session's read-ahead (source path, frame number).
     /// Each frame carries the stamp of the file version it was decoded from; it is used only
     /// while the file still has that stamp.
-    pub(crate) prefetched: HashMap<(PathBuf, u64), (Decoded, Option<splice_raw::sequence::Stamp>)>,
+    /// (With how many times the picture is halved: one that stands in may be larger than what is
+    /// drawn now.)
+    pub(crate) prefetched: HashMap<(PathBuf, u64), (Decoded, Option<splice_raw::sequence::Stamp>, u8)>,
     /// Files that did not open: when, which version, and why.
     pub(crate) unopened: HashMap<PathBuf, (Instant, Option<splice_raw::sequence::Stamp>, splice_media::Error)>,
     /// Files' stamps, taken once per engine frame (`frame`) and shared by everything that
@@ -885,13 +887,17 @@ impl Engine {
             BlendSpace::Signal => {
                 let [work, _] = self.scratch(gpu, w, h)?;
                 let (report, result) = self.render_frame_into(gpu, seq, frame, Strictness::Monitor, &work)?;
-                let encoding = match self.options.monitor {
-                    crate::MonitorLight::Scene => Encoding::Signal,
-                    crate::MonitorLight::Display => Encoding::SignalDisplay,
-                };
-                self.canvas.to_linear(gpu, &result, target, encoding)?;
+                self.canvas.to_linear(gpu, &result, target, self.monitor_encoding())?;
                 Ok(report)
             }
+        }
+    }
+
+    /// How signal is turned into the linear light a monitor is given ([`EngineOptions::monitor`]).
+    pub(crate) fn monitor_encoding(&self) -> Encoding {
+        match self.options.monitor {
+            crate::MonitorLight::Scene => Encoding::Signal,
+            crate::MonitorLight::Display => Encoding::SignalDisplay,
         }
     }
 
@@ -1527,8 +1533,27 @@ impl Engine {
             let inner = from_full(&p.frame).then(s.inner).then(to_full(&p.frame));
             crate::track::pose_of(&inner, w, h)
         });
+        let selected = self.selection_shown(&l.clip);
+        let mut told = false;
         for t in std::mem::take(&mut l.tracks) {
+            let (mask, drawn) = match t.target {
+                Target::Mask(_) => (t.nth.and_then(|n| fx.as_mut()?.masks.get_mut(n)), true),
+                Target::Window(id) => {
+                    let of = l.secondaries.iter_mut().find(|s| s.id == id);
+                    let drawn = of.as_ref().is_some_and(|s| {
+                        // (What hides a part of the picture is drawn though the grade is bypassed.)
+                        crate::secondary::is_drawn(s, selected) || s.on && s.drawn.hides()
+                    });
+                    (of.and_then(|s| s.drawn.window.as_mut()), drawn)
+                }
+            };
             if file.as_ref().is_some_and(|f| *f != t.file) {
+                // A mask or window that is not drawn (it or its correction switched off, a correction
+                // that changes nothing, its clip's effects or a grade's look bypassed) follows nothing, so
+                // another file's track is no matter.
+                if mask.is_none() || !drawn || told {
+                    continue;
+                }
                 if self.drawing == Strictness::Export {
                     return Err(EngineError::Plan(crate::track::OTHER_FILE.into()));
                 }
@@ -1536,15 +1561,11 @@ impl Engine {
                     Notice { clip: Some(l.clip.clone()), kind: NoticeKind::Warning(crate::track::OTHER_FILE.into()) };
                 self.note(std::slice::from_ref(&notice));
                 report.notices.push(notice);
-                break;
+                // (Said once of a clip; its other masks may follow this file.)
+                told = true;
+                continue;
             }
             let pose = t.drawn(held.as_ref(), aspect);
-            let mask = match t.target {
-                Target::Mask(_) => t.nth.and_then(|n| fx.as_mut()?.masks.get_mut(n)),
-                Target::Window(id) => {
-                    l.secondaries.iter_mut().find(|s| s.id == id).and_then(|s| s.drawn.window.as_mut())
-                }
-            };
             if let Some(mask) = mask {
                 crate::track::move_mask(mask, &pose, aspect);
             }
@@ -1559,8 +1580,9 @@ impl Engine {
             Some(find) => find(m),
             None => self.resolve(m),
         }?;
-        let own = crate::media_paths(m, self.options.media_root.as_deref());
-        let proxy = m.original_src.as_deref().is_some_and(|o| !o.is_empty() && o != m.src) && own.last() == Some(&path);
+        // (A `src` that was refused, for climbing out of the media root, is no proxy of anything.)
+        let src = crate::src_path(&m.src, self.options.media_root.as_deref());
+        let proxy = m.original_src.as_deref().is_some_and(|o| !o.is_empty() && o != m.src) && src == Some(path.clone());
         (!proxy).then_some(path)
     }
 
@@ -1772,7 +1794,8 @@ impl Engine {
     ) -> Result<Option<Picture>> {
         use crate::title;
         let mut title = title.clone();
-        if self.matte_view.as_ref() == Some(&layer.clip) && !title.framed {
+        // (Only the monitor looks at a matte; an export draws the text as it is.)
+        if self.drawing == Strictness::Monitor && self.matte_view.as_ref() == Some(&layer.clip) && !title.framed {
             // The matte is of the frame, black where there is no text.
             Arc::make_mut(&mut title).framed = true;
         }
@@ -1834,7 +1857,7 @@ impl Engine {
     ) -> Result<Option<Picture>> {
         use crate::roll::Roll;
         let mut roll = roll.clone();
-        if self.matte_view.as_ref() == Some(&layer.clip) {
+        if self.drawing == Strictness::Monitor && self.matte_view.as_ref() == Some(&layer.clip) {
             Arc::make_mut(&mut roll).title.framed = true;
         }
         let (w, h) = (plan.width, plan.height);
@@ -2826,9 +2849,9 @@ impl Engine {
     /// times: the frame, its cache key and its number (a playback session may have put another
     /// frame in the place of one that is late).
     fn source_frame(&mut self, path: &Path, time: Time, pick: Pick, reduce: u8) -> Result<(VideoFrame, SourceId, u64)> {
-        let (id, n) = self.locate(path, time, pick)?;
-        let id = SourceId::reduced(id, reduce);
-        if let Some((f, decoded)) = self.prefetched.get(&(path.to_path_buf(), n)).cloned()
+        let (whole, n) = self.locate(path, time, pick)?;
+        let id = SourceId::reduced(whole, reduce);
+        if let Some((f, decoded, halved)) = self.prefetched.get(&(path.to_path_buf(), n)).cloned()
             && decoded.is_some()
             && decoded == self.stamp_of(path)
         {
@@ -2836,6 +2859,8 @@ impl Engine {
                 Decoded::Picture(f) => f,
                 Decoded::Lost(_, e) => return Err(EngineError::Media(path.display().to_string(), e)),
             };
+            // Kept as what it is, not as what was asked for.
+            let id = SourceId::reduced(whole, halved);
             self.cache.insert(id, &f);
             let n = f.frame_number;
             return Ok((f, id, n));

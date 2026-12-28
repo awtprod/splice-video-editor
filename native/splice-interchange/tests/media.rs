@@ -62,8 +62,6 @@ fn media_urls_resolve_to_the_originals_never_a_proxy() {
     let renamed = roots.reference(&json!({"src": format!("/media/linked/{id}/other.mov")}));
     assert_eq!(renamed.kind, "none");
 
-    // (as the reference's `_playable`, a drive-letter path is never resolved, so on Windows none is)
-    #[cfg(unix)]
     assert_eq!(roots.playable(&media.join("import1/a.mov").to_string_lossy()), "/media/import1/a.mov");
     assert_eq!(roots.playable(&original.to_string_lossy()), "");
     let _ = fs::remove_dir_all(&base);
@@ -117,4 +115,70 @@ fn media_urls_match_the_reference_for_drives_unc_and_spaces() {
         // And back.
         assert_eq!(splice_interchange::media::path_from_url(url).unwrap().replace('/', "\\"), path.replace('/', "\\"));
     }
+}
+
+/// Windows: the managed folder's own files are found by their drive paths, in the spellings a
+/// project or an EDL may hold (other slashes and letter case, the verbatim form), and a path out
+/// of the folder, or a share, is not.
+#[cfg(windows)]
+#[test]
+fn drive_paths_inside_the_media_folder_are_found_on_windows() {
+    let base = std::env::temp_dir().join(format!("splice-interchange-drive-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let media = base.join("media");
+    fs::create_dir_all(media.join("import1")).unwrap();
+    fs::write(media.join("import1/a b.mov"), b"a").unwrap();
+    fs::write(base.join("outside.mov"), b"o").unwrap();
+    let roots = MediaRoots { media_root: Some(media.clone()), app_root: None };
+    let path = media.join("import1").join("a b.mov").to_string_lossy().into_owned();
+    assert!(path.contains(':'), "a drive path: {path}");
+    let want = "/media/import1/a%20b.mov";
+    assert_eq!(roots.playable(&path), want);
+    assert_eq!(roots.playable(&path.replace('\\', "/")), want);
+    assert_eq!(roots.playable(&path.to_uppercase()), want);
+    assert_eq!(roots.playable(&format!(r"\\?\{path}")), want);
+    assert_eq!(roots.playable(&media.join("..").join("outside.mov").to_string_lossy()), "");
+    assert_eq!(roots.playable(&base.join("outside.mov").to_string_lossy()), "");
+    assert_eq!(roots.playable(r"\\server\share\media\import1\a b.mov"), "");
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// Windows: an EDL's `SOURCE FILE` on a drive is a local file that is probed; a share is not.
+#[cfg(windows)]
+#[test]
+fn an_edl_source_on_a_drive_is_probed_on_windows() {
+    use splice_interchange::api::{self, Env};
+    use splice_interchange::media::{Probe, Prober};
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    struct Spy(Mutex<Vec<String>>);
+    impl Prober for Spy {
+        fn probe(&self, path: &Path, _timeout: f64) -> Result<Probe, String> {
+            self.0.lock().unwrap().push(path.to_string_lossy().into_owned());
+            Ok(Probe { has_video: true, timecode: Some("01:00:00:00".into()), ..Probe::default() })
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("splice-interchange-edl-drive-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let clip = dir.join("clip.mov");
+    fs::write(&clip, b"x").unwrap();
+    let edl = |source: &str| {
+        format!(
+            "TITLE: T\nFCM: NON-DROP FRAME\n\n001  AX       V     C        01:00:00:00 01:00:02:00 01:00:00:00 01:00:02:00\n\
+             * FROM CLIP NAME: clip.mov\n* SOURCE FILE: {source}\n"
+        )
+    };
+    let roots = MediaRoots::default();
+    let probed = |source: &str| {
+        let spy = Spy(Mutex::new(Vec::new()));
+        let env = Env { roots: &roots, prober: &spy, written: None };
+        api::import_timeline("t.edl", &edl(source), &json!({"fps": 25}), &env).unwrap();
+        spy.0.lock().unwrap().len()
+    };
+    assert_eq!(probed(&clip.to_string_lossy()), 1);
+    assert_eq!(probed(&format!(r"\\?\{}", clip.display())), 1);
+    assert_eq!(probed(r"\\server\share\clip.mov"), 0);
+    let _ = fs::remove_dir_all(&dir);
 }

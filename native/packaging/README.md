@@ -9,6 +9,20 @@ stays a **draft**, published by a person. A release that exists already is never
 version resources take the numeric part (`0.2.0`); the .deb's version is `0.2.0~alpha.1`, so it
 sorts before `0.2.0`.
 
+## Making a release
+
+1. Merge the version's notes (`release-notes/<version>.md`) and the `native/Cargo.toml` version to
+   `dev`.
+2. Wait until the Native workflow (`native.yml`) is green on that `dev` commit. A push to `dev`
+   cancels the run of the push before it, so a commit that was followed quickly may have no
+   finished run, and a commit that changes nothing under `native/` has none at all.
+3. Push the tag `v<version>` on that commit. The release job refuses, before it makes anything,
+   unless `native.yml` has a finished, successful run for exactly that commit (it does not wait:
+   a tag pushed while `dev`'s run is still going is refused, which costs nothing but a re-run).
+   If it refuses, run Native by hand for the commit (Actions > Native > Run workflow, with the tag
+   as the branch or tag), and when that run is green, re-run the release job.
+4. A pre-release version is published at once; any other version stays a draft for a person.
+
 ## What ships
 
 | Package | Installs to | For |
@@ -92,8 +106,12 @@ use. Uninstalling (Windows uninstaller, `apt remove`) never touches them or the 
   exportable) and is deleted at once, signtool signs by thumbprint (no password on a command
   line), and the certificate and key are removed before any packaged program runs. GPG: only
   the step that signs `SHA256SUMS`, with a throw-away keyring.
-- **A published release is never changed.** A tag rerun replaces files only on a draft; a
-  published release makes the job fail before anything is uploaded.
+- **A release is never changed.** If a release for the tag exists, draft or published, the job
+  fails before anything is uploaded. After a failed run that left a draft, delete the draft (then
+  re-run the job) or tag a new version.
+- **Only tested commits are released.** The release job has the `actions: read` permission
+  (that job only) to look up `native.yml`'s runs for the tagged commit, and refuses unless one
+  finished successfully ("Making a release").
 - **Pinned build inputs.** Linux: the build image by digest, its apt packages from the dated
   Debian snapshot in `native/ffmpeg/debian.sources` (the list goes into
   `build-tools-linux.txt`), rustup-init by SHA-256 and the toolchain from

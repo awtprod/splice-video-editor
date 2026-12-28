@@ -826,3 +826,72 @@ fn a_projects_equal_luts_are_one_after_opening() {
     );
     assert_ne!(e.code, Code::Refused);
 }
+
+/// A bin named `A/B` where `A` does not exist makes `A` too, in one undo step: a bin without its
+/// parent is listed nowhere.
+#[test]
+fn a_bin_with_a_missing_parent_makes_the_parent() {
+    let mut ed = Editor::new(open(&base()));
+    assert!(ed.apply(|p, c, _| po::add_bin(p, "Day1/Takes/Wide", c)).unwrap());
+    assert_eq!(
+        ed.project().bins.as_deref(),
+        Some(&["Day1".to_string(), "Day1/Takes".into(), "Day1/Takes/Wide".into()][..])
+    );
+    reopens(ed.project());
+    // A bin that exists changes nothing.
+    assert!(!ed.apply(|p, c, _| po::add_bin(p, "Day1/Takes", c)).unwrap());
+    assert!(ed.undo());
+    assert!(ed.project().bins.as_ref().is_none_or(|b| b.is_empty()));
+}
+
+/// Relinking an item reaches the copies the nested sequences hold, at any depth, in the same
+/// step: the ones naming the old file, not the ones naming another file. An item that lives only
+/// inside a nest can be relinked too.
+#[test]
+fn a_relink_reaches_the_copies_in_nests() {
+    let nest = |id: &str, p: Value| json!({"id": id, "name": id, "src": "", "type": "video", "duration": 2, "nestedProject": p});
+    let mut deep = base();
+    deep["media"][0]["src"] = json!("old.mov");
+    deep["media"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "only", "name": "only", "src": "lost.mov", "type": "video", "duration": 4}));
+    let mut elsewhere = base();
+    elsewhere["media"][0]["src"] = json!("other-file.mov");
+    let mut inner = base();
+    inner["media"][0]["src"] = json!("old.mov");
+    inner["media"].as_array_mut().unwrap().push(nest("n2", deep));
+    let mut v = base();
+    v["media"][0]["src"] = json!("old.mov");
+    v["media"].as_array_mut().unwrap().extend([nest("n", inner), nest("x", elsewhere)]);
+    let mut ed = Editor::new(open(&v));
+    let before = ed.project().clone();
+    let srcs = |p: &ValidProject, id: &str| -> Vec<String> {
+        fn walk(p: &splice_model::Project, id: &str, out: &mut Vec<String>) {
+            for m in &p.media {
+                if m.id.as_str() == id {
+                    out.push(m.src.clone());
+                }
+                if let Some(n) = m.nested_project.as_deref() {
+                    walk(n, id, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(p.project(), id, &mut out);
+        out
+    };
+    let relink = |ed: &mut Editor, id: &str, to: &str| {
+        let patch = MediaPatch { src: Some(to.into()), ..Default::default() };
+        ed.apply(|p, c, _| po::update_media(p, &[MediaId::from(id)], &patch, c)).unwrap()
+    };
+    assert!(relink(&mut ed, "m", "new.mov"));
+    // The top, the copy in `n`, the one in `n2` inside it; the copy that named another file stays.
+    assert_eq!(srcs(ed.project(), "m"), ["new.mov", "new.mov", "new.mov", "other-file.mov"]);
+    reopens(ed.project());
+    assert!(ed.undo());
+    assert_eq!(*ed.project(), before, "one undo step");
+    // An item that only a nest holds.
+    assert!(relink(&mut ed, "only", "found.mov"));
+    assert_eq!(srcs(ed.project(), "only"), ["found.mov"]);
+}

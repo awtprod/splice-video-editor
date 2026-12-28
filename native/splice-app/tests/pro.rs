@@ -459,6 +459,9 @@ fn multicam_made_by_sound_and_timecode_switches_angles_by_key_and_click() {
     h.get_by_label("Create").click();
     h.step();
     h.step();
+    // (The sound is listened to on a thread of its own.)
+    common::gui::step_until(&mut h, "the sound sync", |a| a.multicam_listening.is_none());
+    h.step();
     assert!(
         h.state().doc.project().media.iter().any(|m| m.multicam.is_some()),
         "created: {:?}",

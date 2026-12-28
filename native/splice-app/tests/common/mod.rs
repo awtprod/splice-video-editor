@@ -174,3 +174,56 @@ impl Gate {
         cv.notify_all();
     }
 }
+
+/// Two clips of the same bursts of noise, the second starting half a second later in the sound.
+pub fn same_sound_twice(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let rate = 48_000usize;
+    let mut x = 4_242_424u32;
+    let mut rnd = || {
+        x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (x >> 8) as f32 / 16_777_216.0
+    };
+    let total = rate * 12;
+    let mut sound = vec![0.0f32; total];
+    let mut t = 0usize;
+    while t < total {
+        let len = (rate as f32 * (0.05 + 0.25 * rnd())) as usize;
+        let gap = (rate as f32 * (0.05 + 0.4 * rnd())) as usize;
+        for s in sound.iter_mut().skip(t).take(len) {
+            *s = (rnd() - 0.5) * 0.8;
+        }
+        t += len + gap;
+    }
+    let skip = rate / 2;
+    let mut files = Vec::new();
+    for (name, from) in [("a", skip), ("b", 0)] {
+        let raw = dir.join(format!("{name}.f32"));
+        let bytes: Vec<u8> = sound[from..from + rate * 10].iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(&raw, bytes).unwrap();
+        let out = dir.join(format!("angle-{name}.mov"));
+        splice_testmedia::ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x180:r=24:d=10",
+            "-f",
+            "f32le",
+            "-ar",
+            "48000",
+            "-ac",
+            "1",
+            "-i",
+            raw.to_str().unwrap(),
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "pcm_s16le",
+            "-shortest",
+            out.to_str().unwrap(),
+        ]);
+        files.push(out);
+    }
+    (files.remove(0), files.remove(0))
+}

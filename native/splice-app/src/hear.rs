@@ -72,6 +72,10 @@ impl SpliceApp {
             }
             Command::Key { clip, prop, edit: KeyEdit::Value(v) } => {
                 let (Some(prop), Some(c)) = (crate::grade::prop_named(prop), p.clip(clip)) else { return };
+                // (Off the clip an animated value is not changed: no key to hear.)
+                if crate::grade::animated(c, prop) && !self.playhead_over(c) {
+                    return;
+                }
                 let (local, frame) = (self.clip_local(c), p.frame_rate.frame());
                 crate::grade::edit_clip(&p, clip, ctx, |c| crate::grade::set_value(c, prop, local, *v, frame))
             }

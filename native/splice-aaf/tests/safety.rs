@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value as Json, json};
 use splice_aaf::consolidate::{AudioSource, Hooks};
-use splice_aaf::inspect::{Param, composition};
+use splice_aaf::inspect::{Param, Transition, composition};
 use splice_aaf::reader::Aaf;
 use splice_aaf::turnover::{self, Export};
 
@@ -413,4 +413,119 @@ fn a_constant_power_crossfade_plays_at_splices_level() {
         assert!(db.abs() < 0.2, "x = {x}: the AAF plays {got:.4}, Splice {want:.4} ({db:+.3} dB)");
     }
     assert!(aaf_level(t.at + t.length / 2) > 1.4, "the middle is 3 dB up, as constant power is");
+}
+
+fn sound_project(clips: Json) -> Json {
+    let media = |id: &str, channels: i64| {
+        let streams: Vec<Json> = vec![json!({"index": 0, "channels": channels})];
+        json!({"id": id, "name": format!("{id}.wav"), "src": "", "type": "audio", "duration": 30,
+            "sourcePath": format!("/nowhere/{id}.wav"), "audioSampleRate": 48000, "audioStreamDetails": streams,
+            "timeReference": null, "timecode": null})
+    };
+    json!({"name": "Sounds", "fps": 25, "width": 1920, "height": 1080,
+        "media": [media("mono", 1), media("stereo", 2)], "clips": clips})
+}
+
+fn sound(id: &str, media: &str, start: f64, duration: f64, source: f64, extra: Json) -> Json {
+    let mut clip = json!({"id": id, "mediaId": media, "type": "audio", "track": -1, "start": start,
+        "duration": duration, "in": source, "volume": 100, "transition": "none"});
+    clip.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    clip
+}
+
+fn dissolve(length: f64, before: f64) -> Json {
+    json!({"transition": "dissolve", "transitionDuration": length, "transitionBefore": before})
+}
+
+/// Whether every clip of the turnover is at least as long as the transitions at its ends together
+/// (AAF Object Specification 1.1, 6.6); what is wrong, else.
+fn transitions_fit(project: &Json, fades: &str) -> Result<(), String> {
+    let mut export = export(Hooks::default());
+    export.options = json!({"aaf": {"fades": fades}}).as_object().unwrap().clone();
+    let (data, _) = turnover::linked(project, &export).map_err(|e| format!("{e:?}"))?;
+    let comp = composition(&Aaf::read(&data).unwrap()).unwrap();
+    for track in &comp.tracks {
+        for clip in &track.clips {
+            let end = clip.record + clip.length;
+            let sum = |wanted: &dyn Fn(&Transition) -> bool| -> i64 {
+                track.transitions.iter().filter(|t| wanted(t)).map(|t| t.length).sum()
+            };
+            let head = sum(&|t| matches!(t.kind, "crossfade" | "fade_in") && t.at == clip.record);
+            let tail = sum(&|t| matches!(t.kind, "crossfade" | "fade_out") && t.at + t.length == end);
+            if head + tail > clip.length {
+                return Err(format!(
+                    "{}: transitions of {head} and {tail} samples in a clip of {}",
+                    track.name, clip.length
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_narrow_sound_before_a_wide_one_on_one_track_exports() {
+    let project = sound_project(json!([
+        sound("a", "mono", 0.0, 2.0, 1.0, json!({})),
+        sound("b", "stereo", 2.0, 2.0, 1.0, json!({})),
+        sound("c", "stereo", 4.0, 2.0, 5.0, json!({"channelMap": "left"})),
+    ]));
+    let (data, plan) = turnover::linked(&project, &export(Hooks::default())).unwrap();
+    // the mono clip is on the first lane only; the stereo ones fill both
+    let lanes: Vec<usize> = plan.tracks.iter().map(|t| t.clips.len()).collect();
+    assert_eq!(lanes, [3, 1], "{:?}", plan.tracks.iter().map(|t| &t.name).collect::<Vec<_>>());
+    assert!(Aaf::read(&data).is_ok());
+}
+
+#[test]
+fn crossfades_and_fades_never_outgrow_the_clip_they_touch() {
+    // a short clip with a crossfade into it and one out of it (half a second each, ten frames long)
+    let two = sound_project(json!([
+        sound("a", "mono", 0.0, 2.0, 1.0, json!({})),
+        sound("b", "mono", 2.0, 0.4, 5.0, dissolve(0.48, 0.24)),
+        sound("c", "mono", 2.4, 2.0, 9.0, dissolve(0.48, 0.24)),
+    ]));
+    // a crossfade into a clip and a fade out of it, each half a second, in a clip of half a second
+    let into_then_out = sound_project(json!([
+        sound("a", "mono", 0.0, 2.0, 1.0, json!({})),
+        sound("b", "mono", 2.0, 0.5, 5.0, {
+            let mut d = dissolve(0.5, 0.25);
+            d["fadeOut"] = json!(0.5);
+            d
+        }),
+    ]));
+    // a fade in on a clip and a crossfade out of it
+    let in_then_out = sound_project(json!([
+        sound("a", "mono", 0.0, 0.5, 1.0, json!({"fadeIn": 0.5})),
+        sound("b", "mono", 0.5, 2.0, 5.0, dissolve(0.5, 0.25)),
+    ]));
+    for (name, project) in
+        [("two crossfades", two), ("crossfade, fade out", into_then_out), ("fade in, crossfade", in_then_out)]
+    {
+        for fades in ["transition", "gain", "clip"] {
+            transitions_fit(&project, fades).unwrap_or_else(|e| panic!("{name}, fades {fades}: {e}"));
+        }
+    }
+}
+
+/// The level of the nested clip applies to the volume keys of the clips inside it.
+#[test]
+fn a_nested_clips_level_scales_the_volume_keys_inside_it() {
+    let inner = sound_project(json!([sound(
+        "i",
+        "mono",
+        0.0,
+        2.0,
+        1.0,
+        json!({"keyframes": {"volume": [{"time": 0, "value": 100}, {"time": 2, "value": 80}]}})
+    )]));
+    let mut outer = sound_project(json!([]));
+    outer["media"] = json!([{"id": "nest", "name": "Scene", "type": "video", "duration": 2, "nestedProject": inner}]);
+    outer["clips"] = json!([{"id": "n", "mediaId": "nest", "type": "video", "track": 1, "start": 0, "duration": 2,
+        "in": 0, "title": "", "volume": 50, "transition": "none"}]);
+    let (data, _) = turnover::linked(&outer, &export(Hooks::default())).unwrap();
+    let comp = composition(&Aaf::read(&data).unwrap()).unwrap();
+    let clip = &comp.tracks[0].clips[0];
+    let (first, last) = (gain_at(&clip.gain, 0, clip.length), gain_at(&clip.gain, clip.length, clip.length));
+    assert!((first - 0.5).abs() < 1e-3 && (last - 0.4).abs() < 1e-3, "{first} {last}");
 }

@@ -584,6 +584,19 @@ pub fn keys<'a>(c: &'a Clip, p: &Prop) -> &'a [Keyframe] {
     c.keyframes.as_ref().and_then(|k| k.get(p.name)).map(Vec::as_slice).unwrap_or(&[])
 }
 
+/// What is said when a keyframe would be set while the playhead is not over the clip.
+pub const KEY_OFF_CLIP: &str = "Move the playhead over the clip to set a keyframe there.";
+
+/// Whether `after` has a keyframe that `before` has not (a key added, or one moved or changed in
+/// value; its easing is no new key): a key written by clip-local time.
+pub fn keys_written(before: &Clip, after: &Clip) -> bool {
+    let Some(now) = after.keyframes.as_ref() else { return false };
+    now.iter().any(|(name, list)| {
+        let old = before.keyframes.as_ref().and_then(|k| k.get(name)).map(Vec::as_slice).unwrap_or(&[]);
+        list.iter().any(|k| !old.iter().any(|o| o.time == k.time && o.value == k.value))
+    })
+}
+
 /// Whether the property is animated.
 pub fn animated(c: &Clip, p: &Prop) -> bool {
     !keys(c, p).is_empty()
@@ -679,6 +692,18 @@ pub fn set_animated(c: &mut Clip, p: &Prop, on: bool, local: Time, frame: Time) 
     }
 }
 
+/// Puts a picture's scale, position and rotation back, with their keyframes (opacity is left).
+pub fn reset_position(c: &mut Clip) {
+    for name in ["scale", "x", "y", "rotation"] {
+        let p = prop_named(name).expect("a property of every picture");
+        if let Some(k) = c.keyframes.as_mut() {
+            k.shift_remove(name);
+        }
+        drop_empty(c, p);
+        set_static(c, p, p.neutral);
+    }
+}
+
 /// Sets a property at `local`: a keyframe once it is animated, the clip's own value otherwise.
 pub fn set_value(c: &mut Clip, p: &Prop, local: Time, value: f64, frame: Time) {
     if animated(c, p) {
@@ -767,6 +792,21 @@ pub fn shared(l: Lut) -> Arc<Lut> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reset (a paste of an empty grade) takes the keys of the primary controls and of the
+    /// secondary corrections, and no others.
+    #[test]
+    fn an_empty_grade_pasted_takes_every_grade_key_and_no_other() {
+        let key = |v: f64| serde_json::json!([{"time": "0", "value": v}, {"time": "1", "value": v + 1.0}]);
+        let mut c: Clip = serde_json::from_value(serde_json::json!({
+            "id": "c", "mediaId": "m", "type": "video", "track": 1, "start": "0", "duration": "2", "in": "0",
+            "keyframes": {"exposure": key(0.0), "secondary.1.exposure": key(0.0), "opacity": key(50.0), "crop.left": key(5.0)}
+        }))
+        .unwrap();
+        paste_grade(&mut c, &GradeCopy { color: None, keys: Vec::new() });
+        let left: Vec<&str> = c.keyframes.iter().flatten().map(|k| k.0.as_str()).collect();
+        assert_eq!(left, ["opacity", "crop.left"]);
+    }
 
     #[test]
     fn cube_3d_and_1d() {

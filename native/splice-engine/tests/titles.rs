@@ -509,3 +509,31 @@ fn cost_of_three_animated_titles_at_4k() {
         times[0].0, times[0].1
     );
 }
+
+#[test]
+fn a_matte_looked_at_in_the_monitor_does_not_change_an_export() {
+    let Some(gpu) = common::gpu() else { return };
+    // The text stands half out of the frame and is moved in: cut to the frame before it is
+    // moved, the matte view would chop off its left half.
+    let clip = |motion: &str| {
+        json!({"id": "t1", "type": "title", "track": 1, "start": 0, "duration": 2, "in": 0,
+            "title": "WWWWWWWW", "transform": {"x": 40},
+            "titleStyle": {"x": 0, "y": 50, "align": "center", "fontSize": 25, "color": "#ffffff", "motion": motion}})
+    };
+    for motion in ["none", "roll"] {
+        let p = splice_model::migrate::open_any(
+            &json!({"name": "m", "width": W, "height": H, "fps": 24, "media": [], "clips": [clip(motion)]}).to_string(),
+        )
+        .expect("opens")
+        .project;
+        let draw = |matte: bool, strict: Strictness| {
+            let mut e = Engine::new(&gpu, EngineOptions::default());
+            e.set_matte_view(matte.then(|| "t1".into()));
+            let (tex, _, _) = e.render_frame(&gpu, &p, 24, W, H, strict).unwrap();
+            splice_render::read_texture(&gpu, &tex).unwrap().2
+        };
+        assert!(draw(false, Strictness::Export) == draw(true, Strictness::Export), "{motion}: the export changed");
+        // (The monitor does show it.)
+        assert!(draw(false, Strictness::Monitor) != draw(true, Strictness::Monitor), "{motion}: no matte shown");
+    }
+}

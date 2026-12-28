@@ -3,7 +3,7 @@
 //! (a clip's name, opacity and transform). Each goes through [`commit`] (or the header check for
 //! header-only changes), so it is validated like every other edit and is one undo step.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use super::commit;
@@ -140,26 +140,15 @@ pub fn update_media(p: &ValidProject, ids: &[MediaId], patch: &MediaPatch, ctx: 
     ensure_unblocked(&ctx)?;
     let mut next = p.to_project();
     let mut changed = false;
+    // The old file of each item relinked: the copies in nests that name it are relinked too.
+    let relinks: Vec<Relink> = match &patch.src {
+        Some(src) => ids.iter().filter_map(|id| Some((id.clone(), source_of(&next, id)?, src.clone()))).collect(),
+        None => Vec::new(),
+    };
     for item in next.media.iter_mut().filter(|m| ids.contains(&m.id)) {
         let mut m = (**item).clone();
         if let Some(src) = &patch.src {
-            // What the old file said of itself goes, and the new one is to be asked; a chosen
-            // colour stays, with the new file's own range.
-            if m.input_color.as_ref().is_some_and(|c| c.detected) {
-                m.input_color = None;
-                set_ask(&mut m, true);
-            }
-            if let Some(c) = &mut m.input_color {
-                c.full_range = false;
-            }
-            m.src = src.clone();
-            // The chosen file is the original now: a lost one still named would make it that
-            // one's proxy, and be played instead of it once found again.
-            if let Some(original) = &mut m.original_src {
-                original.clone_from(src);
-            }
-            m.path = None;
-            m.offline = None;
+            relink(&mut m, src);
         }
         if let Some(offline) = patch.offline {
             m.offline = offline.then_some(true);
@@ -182,10 +171,112 @@ pub fn update_media(p: &ValidProject, ids: &[MediaId], patch: &MediaPatch, ctx: 
             changed = true;
         }
     }
+    for item in next.media.iter_mut() {
+        changed |= relink_nested(item, &relinks);
+    }
     if !changed {
         return Ok(None);
     }
     commit(p, next, ctx)
+}
+
+/// What a media item names now: `src` is the file chosen, and what the old file said of itself
+/// goes (the new one is to be asked; a chosen colour stays, with the new file's own range).
+fn relink(m: &mut Media, src: &str) {
+    if m.input_color.as_ref().is_some_and(|c| c.detected) {
+        m.input_color = None;
+        set_ask(m, true);
+    }
+    if let Some(c) = &mut m.input_color {
+        c.full_range = false;
+    }
+    m.src = src.to_owned();
+    // The chosen file is the original now: a lost one still named would make it that
+    // one's proxy, and be played instead of it once found again.
+    if let Some(original) = &mut m.original_src {
+        original.clone_from(&m.src);
+    }
+    m.path = None;
+    m.offline = None;
+}
+
+/// The file item `id` names: the pool's, else that of its first copy inside a nest (an item made
+/// while a nest was open lives only there).
+fn source_of(p: &Project, id: &MediaId) -> Option<String> {
+    fn find(p: &Project, id: &MediaId) -> Option<String> {
+        p.media
+            .iter()
+            .find(|m| m.id == *id)
+            .map(|m| m.src.clone())
+            .or_else(|| p.media.iter().filter_map(|m| m.nested_project.as_deref()).find_map(|n| find(n, id)))
+    }
+    find(p, id)
+}
+
+/// An item relinked: its id, the file it named and the one it names now.
+type Relink = (MediaId, String, String);
+
+/// `m` relinked when it is a copy of one of the `relinks` items that names the old file.
+fn relinked_copy(m: &Media, relinks: &[Relink]) -> Option<Media> {
+    let (_, _, src) = relinks.iter().find(|(id, old, _)| m.id == *id && m.src == *old)?;
+    let mut m = m.clone();
+    relink(&mut m, src);
+    Some(m)
+}
+
+/// The items relinked between two states of a nest are relinked in `around`, the sequence that
+/// holds it, too: stepping out of a nest is the edit that takes its relinks along (and undoing
+/// one inside, before that, leaves nothing behind outside).
+pub(super) fn carry_relinks(around: &mut Project, before: &Project, now: &Project) {
+    fn files<'a>(p: &'a Project, out: &mut HashMap<&'a MediaId, &'a str>) {
+        for m in &p.media {
+            if !m.src.is_empty() {
+                out.entry(&m.id).or_insert(&m.src);
+            }
+            if let Some(n) = m.nested_project.as_deref() {
+                files(n, out);
+            }
+        }
+    }
+    let (mut old, mut new) = (HashMap::new(), HashMap::new());
+    files(before, &mut old);
+    files(now, &mut new);
+    let relinks: Vec<Relink> = old
+        .into_iter()
+        .filter_map(|(id, was)| Some((id, was, *new.get(id)?)))
+        .filter(|(_, was, is)| was != is)
+        .map(|(id, was, is)| (id.clone(), was.to_owned(), is.to_owned()))
+        .collect();
+    if relinks.is_empty() {
+        return;
+    }
+    for item in around.media.iter_mut() {
+        if let Some(m) = relinked_copy(item, &relinks) {
+            *item = Arc::new(m);
+        }
+        relink_nested(item, &relinks);
+    }
+}
+
+/// [`relink`] on the copies, in the sequence nested in `item` and in those inside it, of the
+/// `relinks` items: a copy that names another file is left alone.
+fn relink_nested(item: &mut Arc<Media>, relinks: &[Relink]) -> bool {
+    if relinks.is_empty() || item.nested_project.is_none() {
+        return false;
+    }
+    let mut copy = item.clone();
+    let mut changed = false;
+    for m in Arc::make_mut(&mut copy).nested_project.iter_mut().flat_map(|n| &mut n.media) {
+        if let Some(new) = relinked_copy(m, relinks) {
+            *m = Arc::new(new);
+            changed = true;
+        }
+        changed |= relink_nested(m, relinks);
+    }
+    if changed {
+        *item = copy;
+    }
+    changed
 }
 
 /// Sets what sits in the input slot of media items, all in one step. An item holds an input
@@ -263,11 +354,15 @@ pub fn add_bin(p: &ValidProject, name: &str, ctx: Ctx) -> Outcome {
     if name.is_empty() || name.split('/').any(|part| part.trim().is_empty()) {
         return fail(Code::InvalidBins, "Name the bin.");
     }
-    if p.bins.iter().flatten().any(|b| b == name) {
+    // `A/B` where `A` is missing makes `A` too: a bin without its parent is not listed anywhere.
+    let parts: Vec<&str> = name.split('/').collect();
+    let wanted: Vec<String> = (1..=parts.len()).map(|n| parts[..n].join("/")).collect();
+    let missing: Vec<String> = wanted.into_iter().filter(|w| !p.bins.iter().flatten().any(|b| b == w)).collect();
+    if missing.is_empty() {
         return Ok(None);
     }
     let mut next = p.to_project();
-    next.bins.get_or_insert_with(Vec::new).push(name.to_owned());
+    next.bins.get_or_insert_with(Vec::new).extend(missing);
     commit_media_header(p, next, ctx)
 }
 

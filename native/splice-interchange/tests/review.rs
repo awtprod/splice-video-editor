@@ -392,3 +392,90 @@ fn an_input_colour_is_named_as_not_carried() {
         }
     }
 }
+
+fn import_with(name: &str, text: &str, options: Value) -> Value {
+    let roots = MediaRoots::default();
+    api::import_timeline(name, text, &options, &common::env(&roots)).unwrap_or_else(|e| panic!("{}", e.message))
+}
+
+/// `FCM: DROP FRAME` in an EDL at a rate that does not drop frames is plain counting: the first
+/// event at 01:00:00:00 starts the timeline there, and the clip is at its start.
+#[test]
+fn a_drop_frame_edl_at_a_non_drop_rate_keeps_its_places() {
+    let edl = "TITLE: Cut\nFCM: DROP FRAME\n\n001  AX       V     C        00:00:00:00 00:00:02:00 01:00:00:00 01:00:02:00\n\
+               * FROM CLIP NAME: a.mov\n";
+    for fps in [24, 25, 30, 50] {
+        let timeline = import_with("cut.edl", edl, json!({"fps": fps}));
+        assert_eq!(timeline["startTimecode"], json!(fps * 3600), "{fps} fps");
+        assert_eq!(timeline["clips"][0]["start"], json!(0.0), "{fps} fps");
+    }
+}
+
+/// A position key that cannot be read is skipped with its Y, and the keys after it keep their own
+/// Y; it never ends the import.
+#[test]
+fn a_position_key_that_cannot_be_read_is_skipped_for_x_and_y_together() {
+    let mut project = common::synthetic();
+    project["clips"][0]["keyframes"] = json!({
+        "x": [{"time": 0, "value": 10}, {"time": 1, "value": 20}, {"time": 2, "value": 30}],
+        "y": [{"time": 0, "value": 1}, {"time": 1, "value": 2}, {"time": 2, "value": 3}]});
+    let text = file(&export(&project, &["fcpxml"]), ".fcpxml").to_string();
+    let keys = |t: &str| {
+        let timeline = import_with("cut.fcpxml", t, json!({}));
+        let values = |axis: &str| -> Vec<f64> {
+            timeline["clips"][0]["keyframes"][axis]
+                .as_array()
+                .map(|a| a.iter().map(|p| p["value"].as_f64().unwrap()).collect())
+                .unwrap_or_default()
+        };
+        (values("x"), values("y"), timeline["compatibilityWarnings"].to_string())
+    };
+    let (xs, ys, _) = keys(&text);
+    assert_eq!((xs.len(), ys, xs[0]), (3, vec![1.0, 2.0, 3.0], 10.0));
+    // The first key has no readable time, the second a Y of "bad", the third only one value.
+    let cases = [
+        ("time=\"86486400/24000s\" value=\"17.777778 -1\"", "time=\"nope\" value=\"17.777778 -1\"", [2.0, 3.0]),
+        ("value=\"35.555556 -2\"", "value=\"35.555556 bad\"", [1.0, 3.0]),
+        ("value=\"53.333333 -3\"", "value=\"53.333333\"", [1.0, 2.0]),
+    ];
+    for (good, bad, kept) in cases {
+        assert!(text.contains(good), "{good}");
+        let (xs, ys, warnings) = keys(&text.replace(good, bad));
+        assert_eq!((xs.len(), ys), (2, kept.to_vec()), "{bad}");
+        assert!(warnings.contains("1 position keyframe could not be read and was skipped"), "{warnings}");
+    }
+}
+
+/// A centred transition of odd length without a recorded cut point (as Final Cut Pro 7 and
+/// Resolve write them): the outgoing clip ends where the incoming one starts.
+#[test]
+fn an_odd_transition_without_a_cut_point_leaves_no_gap_between_its_clips() {
+    let text = file(&export(&common::synthetic(), &["xmeml"]), ".xml").to_string();
+    let start = text.find("<transitionitem>").expect("a transition");
+    let end = start + text[start..].find("</transitionitem>").unwrap();
+    let item = &text[start..end];
+    assert!(item.contains("<start>42</start>") && item.contains("<end>54</end>"), "{item}");
+    let cut = item.lines().find(|l| l.contains("cutPointTicks")).unwrap();
+    let odd = item.replace(cut, "").replace("<end>54</end>", "<end>53</end>");
+    let gaps = |xml: &str| -> Vec<i64> {
+        let timeline = import_with("cut.xml", xml, json!({}));
+        let mut clips: Vec<&Value> = timeline["clips"].as_array().unwrap().iter().collect();
+        clips.sort_by(|a, b| {
+            (a["track"].as_i64(), a["start"].as_f64().map(f64::to_bits))
+                .cmp(&(b["track"].as_i64(), b["start"].as_f64().map(f64::to_bits)))
+        });
+        let mut found = Vec::new();
+        for pair in clips.windows(2) {
+            if pair[0]["track"] == pair[1]["track"] {
+                let gap = pair[1]["start"].as_f64().unwrap()
+                    - pair[0]["start"].as_f64().unwrap()
+                    - pair[0]["duration"].as_f64().unwrap();
+                if gap.abs() > 1e-9 {
+                    found.push((gap * 1e6).round() as i64);
+                }
+            }
+        }
+        found
+    };
+    assert_eq!(gaps(&text.replace(item, &odd)), gaps(&text));
+}

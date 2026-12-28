@@ -914,3 +914,37 @@ fn playback_follows_a_file_overwritten_in_place() {
         }
     }
 }
+
+/// Two pieces of one file: `first` and `second` pictures of different sizes, one after the other.
+fn size_changes(dir: &Path, name: &str, sizes: [&str; 2]) -> PathBuf {
+    let piece = |i: usize| {
+        let path = dir.join(format!("{name}-{i}.ts"));
+        tm::ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("testsrc2=size={}:rate=24:duration=0.5", sizes[i]),
+            "-c:v",
+            "mpeg2video",
+            "-q:v",
+            "4",
+            "-f",
+            "mpegts",
+            &s(&path),
+        ]);
+        std::fs::read(path).unwrap()
+    };
+    let both = dir.join(format!("{name}.ts"));
+    std::fs::write(&both, [piece(0), piece(1)].concat()).unwrap();
+    both
+}
+
+#[test]
+fn a_picture_that_changes_size_in_the_file_is_refused_not_a_crash() {
+    let dir = tm::scratch("stab-size");
+    for (name, sizes) in [("shrinks", ["1280x720", "320x180"]), ("grows", ["320x180", "1280x720"])] {
+        let path = size_changes(&dir, name, sizes);
+        let said = splice_engine::stabilize::analyze(&path, 0.0, 0.9, &mut |_, _| true).unwrap_err();
+        assert!(said.contains("changes size"), "{name}: {said}");
+    }
+}

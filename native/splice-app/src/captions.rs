@@ -162,6 +162,9 @@ impl SpliceApp {
                             && (v - value).abs() > 1e-6
                             && let Some(t) = Time::from_secs_f64((v * 1000.0).round() / 1000.0)
                         {
+                            // (Milliseconds must not take a length under one frame, which is refused: at
+                            // 29.97 fps one frame is 33.367 ms.)
+                            let t = if start { t } else { t.max(p.frame_rate.frames(1)) };
                             let patch = if start {
                                 CaptionPatch { start: Some(t), ..Default::default() }
                             } else {
