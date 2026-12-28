@@ -381,6 +381,9 @@ impl Agent {
     }
 }
 
+/// What is said while the system's keychain is asked, which can take a while.
+pub(crate) const LOOKING: &str = "Looking for the key…";
+
 /// What the user is asked about unless they said that changes are made at once.
 fn asks(tool: &Tool) -> bool {
     matches!(tool.kind, Kind::Change | Kind::Beside | Kind::Files) || tool.name == "undo"
@@ -408,7 +411,7 @@ impl SpliceApp {
         let wake = self.agent.wake();
         let known = self.agent.keys.of(&address.origin, &wake);
         match known {
-            Known::Unread | Known::Reading => Some("Looking for the key…".into()),
+            Known::Unread | Known::Reading => Some(LOOKING.into()),
             Known::None if needs => Some(format!("Paste your key for {}.", address.host())),
             k if k.key().is_some() && !address.keeps_keys() => {
                 Some("A key is only sent to an address that begins with https:// (or to this computer).".into())

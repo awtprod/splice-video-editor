@@ -25,6 +25,9 @@ enum Models {
     Failed(String),
 }
 
+/// The field's name, and that of what is in its place while the key is looked for.
+const DRAFT: &str = "assistant-draft";
+
 /// What the panel keeps between frames.
 #[derive(Default)]
 pub struct View {
@@ -88,7 +91,7 @@ impl SpliceApp {
     /// The assistant's panel.
     pub fn assistant_ui(&mut self, ui: &mut Ui) {
         let missing = self.assistant_missing();
-        let waits = matches!(missing.as_deref(), Some("Looking for the key…"));
+        let waits = missing.as_deref() == Some(super::LOOKING);
         // (Open until "Done": where a key went is said there.)
         self.agent.view.settings |= missing.is_some() && !waits;
         let settings = self.agent.view.settings;
@@ -101,7 +104,11 @@ impl SpliceApp {
             });
             return;
         }
-        egui::Panel::bottom("assistant-field").show(ui, |ui| self.assistant_field(ui));
+        egui::Panel::bottom("assistant-field").show(ui, |ui| match waits {
+            // (Whether there is a chat to write in, or a key to ask for first, is not known yet.)
+            true => self.assistant_looks(ui),
+            false => self.assistant_field(ui),
+        });
         egui::CentralPanel::no_frame().show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("assistant-log")
@@ -111,7 +118,9 @@ impl SpliceApp {
                     ui.add_space(4.0);
                     // (Clear of the bar that comes up at the side.)
                     ui.set_max_width(ui.available_width() - 8.0);
-                    self.assistant_log(ui);
+                    if !waits || self.agent.log().iter().any(|e| matches!(e, Entry::You { .. })) {
+                        self.assistant_log(ui);
+                    }
                     ui.add_space(6.0);
                 });
         });
@@ -395,6 +404,21 @@ impl SpliceApp {
 
     // The field.
 
+    /// In the field's place while the key is looked for: nothing can be written there, and what
+    /// is typed all the same does not reach the timeline.
+    fn assistant_looks(&mut self, ui: &mut Ui) {
+        ui.add_space(6.0);
+        let line = ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(muted(super::LOOKING));
+        });
+        let r = ui.interact(line.response.rect, egui::Id::unique(DRAFT), egui::Sense::focusable_noninteractive());
+        if std::mem::take(&mut self.agent.view.focus) {
+            r.request_focus();
+        }
+        ui.add_space(6.0);
+    }
+
     fn assistant_field(&mut self, ui: &mut Ui) {
         ui.add_space(6.0);
         let busy = self.agent.busy();
@@ -403,7 +427,7 @@ impl SpliceApp {
         let newline = KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter);
         let hint = if busy { "What comes next…" } else { "Ask for an edit…" };
         let field = TextEdit::multiline(&mut self.agent.view.draft)
-            .id(egui::Id::unique("assistant-draft"))
+            .id(egui::Id::unique(DRAFT))
             .hint_text(hint)
             .desired_width(f32::INFINITY)
             .desired_rows(2)

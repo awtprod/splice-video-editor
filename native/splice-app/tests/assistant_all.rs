@@ -156,8 +156,10 @@ fn premiere_and_resolve_projects_open_and_premieres_is_saved_back() {
     let (several, failed) = told(&stand, 0, 0);
     assert!(failed && several.contains("Seq A") && several.contains("Seq B"), "it is asked which: {several}");
     did(&stand, 1, 0);
-    let back = asked.iter().find(|a| a.contains("Change the Premiere project")).expect("asked");
-    assert!(back.contains("muting.prproj"), "the question names the file: {back}");
+    let back = asked.iter().find(|a| a.contains("into the Premiere project")).expect("asked");
+    let copy = splice_app::interchange::premiere_backup(&prproj);
+    let copy = copy.file_name().unwrap().to_str().unwrap();
+    assert!(back.contains(prproj.to_str().unwrap()) && back.contains(copy), "it names the files: {back}");
     did(&stand, 2, 0);
     assert!(did(&stand, 3, 0).contains("Saved back"), "{}", did(&stand, 3, 0));
     assert_ne!(std::fs::read(&prproj).unwrap(), before);
@@ -211,20 +213,30 @@ fn the_edit_is_handed_over_and_comes_back() {
 fn an_export_is_as_it_was_asked_for() {
     let dir = common::scratch("all-export");
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
-    let file = dir.join("small.mp4");
+    app.prefs.ffmpeg = common::users_ffmpeg();
+    // (Not every computer has an encoder for H.264, and one always has for ProRes, which only has
+    // a rate of its own.)
+    let h264 = splice_app::encoders::find("h264", app.prefs.ffmpeg.as_deref());
+    let _ = h264.as_ref().inspect_err(|why| println!("with ProRes: {why}"));
+    let (preset, name, rate) = match h264 {
+        Ok(_) => ("youtube_1080p", "small.mp4", "7.5 Mbit/s"),
+        Err(_) => ("prores_master", "small.mov", ""),
+    };
+    let file = dir.join(name);
     let media = common::media(&dir);
     app.run(Command::Import(vec![media.prores.clone()])).expect("import");
     common::wait_probes(&mut app);
     let id = common::media_id(&app, &media.prores);
     common::stand::call(&mut app, "add_clip", json!({ "media": id.as_str(), "mode": "append" }));
     saved(&mut app, &dir.join("film.splice"));
+    let mut asked_for = json!({ "preset": preset, "path": file, "width": 640, "sound": "mono", "fps": 47.952,
+        "range": "marks", "loudness": -14.0, "burn_captions": true });
+    if !rate.is_empty() {
+        (asked_for["mbit"], asked_for["sound_kbit"]) = (json!(7.5), json!(192));
+    }
     let mut calls = script(vec![
         ("set_marks", json!({ "in": 1.0, "out": 2.0 })),
-        (
-            "export_video",
-            json!({ "preset": "youtube_1080p", "path": file, "width": 640, "mbit": 7.5, "sound": "mono", "fps": 47.952,
-                "sound_kbit": 192, "range": "marks", "loudness": -14.0, "burn_captions": true }),
-        ),
+        ("export_video", asked_for),
         ("render_queue", json!({ "action": "cancel" })),
         ("export_video", json!({ "format": "prores", "mbit": 20.0 })),
     ]);
@@ -235,7 +247,7 @@ fn an_export_is_as_it_was_asked_for() {
     let mut h = harness(app, Some(rs), SIZE);
     let asked = asks(&mut h, "export");
     let question = asked.iter().find(|a| a.contains("Export the marked part")).expect("asked");
-    for part in ["640 wide", "7.5 Mbit/s", "mono", "-14", "captions in the picture", "small.mp4"] {
+    for part in ["640 wide", rate, "mono", "-14", "captions in the picture", name] {
         assert!(question.contains(part), "{part}: {question}");
     }
     let made: Value = serde_json::from_str(&did(&stand, 1, 0)).expect("facts");
@@ -534,10 +546,9 @@ fn a_chat_comes_back_with_its_project() {
     app.show_assistant();
     app.run(Command::Open(film)).expect("opened");
     let mut h = window(app);
-    step_until(&mut h, "the chat", |a| texts(a).contains("is it there?"));
-    h.get_by_role_and_label(Role::Button, "New chat").click();
+    step_until(&mut h, "the chats", |a| a.agent.shelf.chats.len() == 1);
     (0..3).for_each(|_| h.step());
-    assert!(h.state().agent.log().is_empty());
+    assert!(h.state().agent.log().is_empty(), "it was ended with New chat: it does not come back by itself");
     h.get_by_label("Chats").click();
     (0..3).for_each(|_| h.step());
     h.get_by_role_and_label(Role::Button, "mark the joke").click();

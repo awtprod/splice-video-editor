@@ -20,6 +20,12 @@ pub fn scratch(name: &str) -> PathBuf {
     d
 }
 
+/// The FFmpeg a test's preferences name: the one the tests make their media with, which CI does
+/// not have on PATH (`None`: look there).
+pub fn users_ffmpeg() -> Option<PathBuf> {
+    std::env::var_os("SPLICE_TEST_FFMPEG").map(PathBuf::from)
+}
+
 /// Synthetic media in `dir`: a 2 s 1080p ProRes clip with sound (untagged colour), a 2 s 720p
 /// H.264 clip tagged BT.709, and a 2 s tone.
 pub struct Media {

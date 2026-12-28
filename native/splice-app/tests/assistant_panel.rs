@@ -3,6 +3,8 @@
 
 mod common;
 
+use std::sync::{Arc, Mutex};
+
 use common::gui::{gpu_app, harness, press, shoot, step_until, type_text};
 use common::stand::{Form, SOON, Says, Stand, asks, clips, talk_to, with_clips};
 use egui::accesskit::Role;
@@ -10,6 +12,7 @@ use egui::{Key, Modifiers, Pos2, Rect};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
 use serde_json::json;
+use splice_app::agent::keys::{self, Keys, Store};
 use splice_app::app::{SpliceApp, Tab};
 use splice_app::commands::{Command, SelectMode};
 use splice_app::workspace;
@@ -40,7 +43,10 @@ fn the_first_start_has_the_assistant_beside_a_usable_editor() {
         let dir = common::scratch(&format!("panel-first-{}", size[0]));
         let Some((mut app, rs)) = gpu_app(&dir) else { return };
         app.dock = workspace::layout(app.prefs.classic);
+        app.agent.keys = Keys::with(Store::memory());
         let mut h = harness(app, Some(rs), size);
+        steps(&mut h);
+        step_until(&mut h, "what the keychain says", |a| !a.agent.keys.busy());
         steps(&mut h);
         shoot(&mut h, &format!("assistant-first-{}", size[0]));
         let a = area(&h, Tab::Assistant);
@@ -56,6 +62,58 @@ fn the_first_start_has_the_assistant_beside_a_usable_editor() {
         assert!(!again.assistant_alone() && again.prefs.classic, "and so the next time");
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// While the keychain is asked, which can take a while, there is no chat to be seen that then
+/// turns into the settings: nothing can be written yet, and what is typed changes nothing. What
+/// had been written is there again afterwards.
+#[test]
+fn nothing_is_asked_for_until_it_is_known_whether_there_is_a_key() {
+    let dir = common::scratch("panel-key");
+    for key in [None, keys::Key::new("sk-1")] {
+        let ready = key.is_some();
+        let mut app = with_clips(&dir);
+        app.dock = workspace::with_assistant();
+        let origin = app.prefs.assistant.at().unwrap().origin;
+        let kept = Arc::new(Mutex::new(key.into_iter().map(|k| (origin.clone(), k)).collect()));
+        app.agent.keys = Keys::with(Store::Memory(kept.clone()));
+        app.agent.view.draft = "half a thought".into();
+        // It does not answer while this is held.
+        let answers = kept.lock().unwrap();
+        app.show_assistant();
+        let markers = app.doc.project().markers.clone();
+        let mut h = harness(app, None, [1600.0, 960.0]);
+        steps(&mut h);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        steps(&mut h);
+        shoot(&mut h, "assistant-looks");
+        assert!(looks(h.state_mut()));
+        assert!(h.query_by_label("Looking for the key…").is_some());
+        for not_yet in ["What should be done?", "Send", "New chat", "Hide", "Attach frame"] {
+            assert_eq!(h.query_by_label(not_yet).is_some(), not_yet == "New chat", "{not_yet}");
+        }
+        press(&mut h, Modifiers::NONE, Key::M);
+        type_text(&mut h, "m");
+        steps(&mut h);
+        assert_eq!(h.state().doc.project().markers, markers, "the timeline did not get it");
+        drop(answers);
+        step_until(&mut h, "what the keychain says", |a| !a.agent.keys.busy());
+        steps(&mut h);
+        assert!(h.query_by_label("Looking for the key…").is_none());
+        assert_eq!(h.query_by_label("What should be done?").is_some(), ready);
+        assert_eq!(h.query_by_role_and_label(Role::Button, "Hide").is_some(), !ready);
+        assert_eq!(h.state().agent.view.draft, "half a thought");
+        if ready {
+            type_text(&mut h, " more");
+            steps(&mut h);
+            assert_eq!(h.state().agent.view.draft, "half a thought more", "the field has the keyboard");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn looks(a: &mut SpliceApp) -> bool {
+    a.assistant_missing().as_deref() == Some("Looking for the key…")
 }
 
 /// A chat as it goes: suggestions that fit the project, an answer's lists and times, what was
