@@ -1108,7 +1108,11 @@ pub fn tools() -> Vec<Tool> {
                     s.height = h as u32;
                 }
                 if let Some(f) = a["frames_per_second"].as_f64() {
-                    s.rate = FrameRate::from_fps(f).ok_or("That frame rate cannot be used.")?;
+                    let rate = FrameRate::from_fps(f).ok_or("That frame rate cannot be used.")?;
+                    if rate != s.rate {
+                        // (The first frame keeps its label, as in Sequence settings.)
+                        s = s.at_rate(rate);
+                    }
                 }
                 app.run(Command::Clip(ClipEdit::Sequence(Box::new(s))))?;
                 done()

@@ -65,6 +65,12 @@ static FILE: Mutex<Option<LogFile>> = Mutex::new(None);
 static RECENT_LINES: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 static LAST_COMMAND: Mutex<Option<String>> = Mutex::new(None);
 
+/// Says something on standard error, if anybody still reads it. (`eprintln!` panics when the program
+/// that started this one has closed it.)
+pub fn tell(what: impl std::fmt::Display) {
+    let _ = writeln!(std::io::stderr(), "splice-app: {what}");
+}
+
 /// Logs to standard error (as `env_logger` with `RUST_LOG`, default `warn`) and to the log file
 /// in `dir` (made if missing). A log file that cannot be opened leaves standard error only.
 pub fn init(dir: &Path) {
@@ -218,7 +224,9 @@ pub fn os_description() -> &'static str {
                 .filter_map(|v| windows::registry_text(key, v))
                 .collect();
             match parts.as_slice() {
-                [name, release, build] => format!("{name} {release}, build {build} ({plain})"),
+                [name, release, build] => {
+                    format!("{} {release}, build {build} ({plain})", windows_name(name, build))
+                }
                 [] => plain,
                 other => format!("{} ({plain})", other.join(" ")),
             }
@@ -226,6 +234,13 @@ pub fn os_description() -> &'static str {
         #[cfg(not(any(target_os = "linux", windows)))]
         plain
     })
+}
+
+/// Windows's name. (Windows 11 calls itself Windows 10 where it is asked; its builds begin at 22000.)
+#[cfg(any(windows, test))]
+fn windows_name(name: &str, build: &str) -> String {
+    let eleven = build.parse::<u32>().is_ok_and(|b| b >= 22_000);
+    if eleven { name.replace("Windows 10", "Windows 11") } else { name.into() }
 }
 
 /// Logs what a bug report needs to know about this session.
@@ -994,6 +1009,13 @@ mod tests {
         }
         assert!(std::fs::read_to_string(dir.join(LOG_NAME)).unwrap().contains("more bytes]"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn windows_11_is_named_so() {
+        assert_eq!(windows_name("Windows 10 Pro", "26300"), "Windows 11 Pro");
+        assert_eq!(windows_name("Windows 10 Pro", "19045"), "Windows 10 Pro");
+        assert_eq!(windows_name("Windows Server 2025 Standard", "26100"), "Windows Server 2025 Standard");
     }
 
     #[test]

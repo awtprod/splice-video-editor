@@ -201,6 +201,8 @@ pub struct EngineOptions {
     pub cache_bytes: usize,
     /// Uploaded frames kept on the GPU for reuse (held frames, slow motion, scrubbing).
     pub gpu_frames: usize,
+    /// The graphics memory they may take: of large pictures fewer are kept (five at least).
+    pub gpu_bytes: u64,
     /// Rendered nested-sequence frames kept on the GPU, so a nest frame shown again (a held
     /// frame, slow motion, a redraw, the same nest twice) is not drawn again while its plan is
     /// unchanged.
@@ -240,6 +242,7 @@ impl Default for EngineOptions {
             pool: splice_media::PoolConfig { streams: 4, ..Default::default() },
             cache_bytes: 512 << 20,
             gpu_frames: 24,
+            gpu_bytes: 768 << 20,
             nest_frames: 8,
             stabilize_store: None,
             stabilizer: None,
@@ -258,6 +261,7 @@ impl std::fmt::Debug for EngineOptions {
             .field("blend", &self.blend)
             .field("cache_bytes", &self.cache_bytes)
             .field("gpu_frames", &self.gpu_frames)
+            .field("gpu_bytes", &self.gpu_bytes)
             .field("nest_frames", &self.nest_frames)
             .field("stabilize_store", &self.stabilize_store)
             .field("stabilizer", &self.stabilizer.is_some())

@@ -300,7 +300,9 @@ pub fn clip_row(p: &ValidProject, c: &Clip) -> Value {
         }
     }
     if let Some(t) = c.transition.as_ref().filter(|t| t.as_str() != "none") {
-        v["transitionIn"] = t.as_str().into();
+        // (A push and a slide are wipes with a motion; set_transition names them so too.)
+        let motion = c.transition_style.clone().and_then(|s| s.tidy(t)?.motion);
+        v["transitionIn"] = motion.unwrap_or_else(|| t.as_str().into()).into();
     }
     let mut has = Vec::new();
     has.extend(c.color.as_ref().map(|_| "color"));

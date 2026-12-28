@@ -187,7 +187,7 @@ impl State {
         let live = if software { 0 } else { LIVE };
         State {
             denoiser: None,
-            made: GpuCache::new(KEPT),
+            made: GpuCache::new(KEPT, u64::MAX),
             looks: VecDeque::new(),
             used: u64::MAX,
             live,

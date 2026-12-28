@@ -69,8 +69,15 @@ type TextureKey = (wgpu::TextureFormat, u32, u32);
 
 /// Spare texture memory a pool may hold before it lets go of sizes it has not used lately.
 const SPARE_CAP: u64 = 512 << 20;
-/// The sizes used last are never let go of (a frame's own planes), whatever the cap.
+/// The sizes used last are never let go of (a frame's own planes), whatever the cap: of each, those
+/// of one frame stay ([`planes`]).
 const KEEP_KEYS: usize = 8;
+
+/// How many spares of this size stay whatever the cap: a frame's four planes at most, or two whole
+/// frames where it is one texture. (Other formats can be a plane with its samples packed.)
+fn planes(key: &TextureKey) -> usize {
+    if key.0 == wgpu::TextureFormat::Rgba16Uint { 2 } else { 4 }
+}
 
 /// Plane textures by format and size, waiting to be reused. The spares are bounded: when their
 /// bytes pass a cap, the sizes used longest ago go first (a session with many photo and title
@@ -151,6 +158,12 @@ impl TexturePool {
             if self.free.get(&key).is_none_or(|l| l.is_empty()) {
                 self.free.remove(&key);
                 self.used.remove(&key);
+            }
+        }
+        for (_, key) in by_age.iter().rev() {
+            let Some(list) = self.free.get_mut(key) else { continue };
+            while self.spare_bytes > self.spare_cap && list.len() > planes(key) {
+                self.spare_bytes -= list.pop().map_or(0, |t| texture_bytes(&t));
             }
         }
     }
@@ -515,6 +528,13 @@ struct PlanePlan {
     offset: usize,
 }
 
+impl GpuFrame {
+    /// The graphics memory its planes take.
+    pub fn texture_bytes(&self) -> u64 {
+        self.planes.iter().map(|p| texture_bytes(&p.texture)).sum()
+    }
+}
+
 impl Uploader {
     pub fn new() -> Uploader {
         Uploader {
@@ -528,7 +548,7 @@ impl Uploader {
     }
 
     /// Lets the pool of spare plane textures hold at most `bytes` (the default is 512 MiB; the
-    /// sizes used last are kept whatever the cap).
+    /// sizes used last keep a frame's worth whatever the cap).
     pub fn with_spare_limit(self, bytes: u64) -> Uploader {
         self.textures.lock().unwrap_or_else(|e| e.into_inner()).spare_cap = bytes;
         self

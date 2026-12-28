@@ -28,6 +28,11 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// [`splice_app::crashlog::tell`].
+macro_rules! say {
+    ($($t:tt)*) => { splice_app::crashlog::tell(format_args!($($t)*)) };
+}
+
 use splice_app::app::{SpliceApp, Startup};
 use splice_app::monitor::GpuContext;
 use splice_render::{Gpu, GpuOptions};
@@ -276,7 +281,7 @@ fn main() {
     let args = match parse() {
         Ok(a) => a,
         Err(e) => {
-            eprintln!("splice-app: {e}");
+            say!("{e}");
             std::process::exit(2);
         }
     };
@@ -305,7 +310,7 @@ fn main() {
 /// `--mcp`. (Without a usable GPU all but the pictures works.)
 fn alone(args: Args, log_dir: PathBuf) {
     let gpu = Gpu::with_instance(Gpu::instance(None), &GpuOptions::default(), None);
-    let gpu = gpu.map(Arc::new).inspect_err(|e| eprintln!("splice-app: no usable GPU: {e}")).ok();
+    let gpu = gpu.map(Arc::new).inspect_err(|e| say!("no usable GPU: {e}")).ok();
     splice_engine::fonts::fonts().start();
     let startup = Startup {
         project: args.project,
@@ -317,7 +322,7 @@ fn alone(args: Args, log_dir: PathBuf) {
     };
     let input = std::io::BufReader::new(std::io::stdin());
     if let Err(e) = splice_app::mcp::alone::run(startup, gpu, args.mcp_pictures, input, std::io::stdout()) {
-        eprintln!("splice-app: {e}");
+        say!("{e}");
         std::process::exit(1);
     }
     std::process::exit(splice_app::app::exit_code());
@@ -337,12 +342,12 @@ fn run(args: Args, log_dir: PathBuf) {
     let gpu = match Gpu::with_instance(instance, &GpuOptions::default(), None) {
         Ok(g) => Arc::new(g),
         Err(e) => {
-            eprintln!("splice-app: no usable GPU: {e}");
+            say!("no usable GPU: {e}");
             std::process::exit(1);
         }
     };
     let gpu_line = format!("{} ({}, {})", gpu.summary.name, gpu.summary.backend, gpu.summary.device_type);
-    eprintln!("gpu: {gpu_line}");
+    say!("gpu: {gpu_line}");
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Splice")
@@ -365,7 +370,7 @@ fn run(args: Args, log_dir: PathBuf) {
     let event_loop = match winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event().build() {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("splice-app: no event loop: {e}");
+            say!("no event loop: {e}");
             std::process::exit(1);
         }
     };
@@ -424,7 +429,7 @@ fn run(args: Args, log_dir: PathBuf) {
                     Some(id) => {
                         let _ = app.run(splice_app::Command::OpenSource(id));
                     }
-                    None => eprintln!("splice-app: no media named {name:?}"),
+                    None => say!("no media named {name:?}"),
                 }
             }
             let bench = args.bench_clips.map(|n| bench::Driver::new(&mut app, n, args.bench_out.clone()));
@@ -449,13 +454,13 @@ fn run(args: Args, log_dir: PathBuf) {
     std::mem::forget(event_loop.owned_display_handle());
     let result = event_loop.run_app(&mut surface_guard::Guarded { inner, guard, screens });
     if let Err(e) = result {
-        eprintln!("splice-app: {e}");
+        say!("{e}");
         std::process::exit(1);
     }
     // A save on the way out failed: say so in the exit status (the recovery file is kept).
     let code = splice_app::app::exit_code();
     if code != 0 {
-        eprintln!("splice-app: the project could not be saved before quitting; its recovery file was kept");
+        say!("the project could not be saved before quitting; its recovery file was kept");
         std::process::exit(code);
     }
 }

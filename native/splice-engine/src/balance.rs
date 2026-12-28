@@ -398,6 +398,14 @@ impl Shot {
             let found = Found { values, no_grey: false, left: 0.0, before: 0.0 };
             self.edit(|c| found.put(c.color.get_or_insert_with(Default::default)));
         }
+        // (The same few frames are drawn some sixty times.)
+        let kept = std::mem::replace(&mut engine.keep_passed, false);
+        let pictures = self.drawn(engine, gpu, control);
+        engine.keep_passed = kept;
+        pictures
+    }
+
+    fn drawn(&self, engine: &mut Engine, gpu: &Gpu, control: &Control) -> Result<Vec<Picture>, Refusal> {
         let mut out = Vec::with_capacity(self.frames.len());
         for frame in &self.frames {
             if control.cancel.load(Ordering::Relaxed) {

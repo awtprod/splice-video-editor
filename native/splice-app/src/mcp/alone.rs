@@ -170,9 +170,10 @@ pub fn run(
         turn(&mut app);
     }
     if app.doc.dirty() {
-        // (The editor offers it the next time it starts.)
-        eprintln!("splice-app: the project was not saved; its changes are kept for recovery");
+        // (The editor offers it the next time it starts. The client may have closed standard error
+        // with the rest.)
         app.start_autosave();
+        crate::crashlog::tell("the project was not saved; its changes are kept for recovery");
     }
     // What it was to export is still made, unless the client also ends this program.
     while app.queue.unfinished() > 0 {
