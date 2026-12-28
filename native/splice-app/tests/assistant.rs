@@ -841,7 +841,8 @@ fn what_it_brings_in_and_places_is_one_step() {
 fn every_editing_tool_does_its_work() {
     let dir = common::scratch("assistant-tools");
     let mut app = with_clips(&dir);
-    let media: Vec<String> = app.doc.project().media.iter().map(|m| m.id.to_string()).collect();
+    // (By name: they are listed in the order their files were read.)
+    let media = ["camera-a.mov", "camera-b.mp4", "tone.wav"].map(|n| common::media_id(&app, &dir.join(n)).to_string());
     let (v, a) = (clips(&app, "V1"), clips(&app, "A1"));
     let has = |v: &Value, path: &str, want: Value| assert_eq!(v.pointer(path), Some(&want), "{path} of {v}");
     let (mut used, refused) = (std::collections::HashSet::new(), std::cell::RefCell::new(Vec::<String>::new()));
