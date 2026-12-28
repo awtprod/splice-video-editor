@@ -61,7 +61,7 @@ pub fn tools() -> Vec<Tool> {
         Tool {
             name: "transcribe",
             kind: Kind::Place,
-            about: "Turns speech into text on the user's computer, which takes about a fifth of its length. Then read_transcript reads it. Needs a speech model: if there is none, call get_speech_model.",
+            about: "Turns speech into text on the user's computer: minutes of work for a long recording. Then read_transcript reads it. Needs a speech model: if there is none, call get_speech_model.",
             schema: object(
                 &[
                     (

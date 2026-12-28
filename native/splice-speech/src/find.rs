@@ -100,7 +100,10 @@ pub fn repeats(words: &[Word]) -> Vec<Found> {
         let longest = PASSAGE.min((said.len() - i) / 2);
         let twice = (1..=longest).rev().find(|n| said[i..i + n] == said[i + n..i + 2 * n] && !said[i].is_empty());
         if let Some(n) = twice {
-            let meant = n == 1 && (DOUBLED.contains(&said[i].as_str()) || said[i].chars().all(|c| c.is_ascii_digit()));
+            // ("… forget the water, water every morning": two sentences. "I, I think" is not.)
+            let apart = said[i].chars().count() > 3 && ends_with_sign(&words[at[i]].text);
+            let number = said[i].chars().all(|c| c.is_ascii_digit());
+            let meant = n == 1 && (apart || number || DOUBLED.contains(&said[i].as_str()));
             out.push(Found { words: at[i]..at[i + n], what: What::Repeat, sure: !meant });
             i += n;
             continue;
@@ -348,6 +351,9 @@ mod tests {
         );
         let w = said("We went to the big market. We went to the old big market in town. It rained. Then it stopped.");
         assert_eq!(list(&w, &repeats(&w)), [("We went to the big market.".to_string(), false)]);
+        // One word with a sign after it may end one sentence and begin the next.
+        let w = said("People forget the water, water every morning. I, I think so.");
+        assert_eq!(list(&w, &repeats(&w)), [("water,".to_string(), false), ("I,".into(), true)]);
         // The same words, but not one after another; and two sentences that only begin alike.
         let w = said("I am here. You are there. I am here. The sun is hot. The sun is far away from all of us.");
         assert_eq!(list(&w, &repeats(&w)), []);
