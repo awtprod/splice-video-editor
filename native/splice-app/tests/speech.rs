@@ -383,8 +383,7 @@ fn fillers_repeats_and_pauses_go_after_a_look_at_the_list() {
     assert!(h.query_by_label_contains("2 of 3 ticked").is_some());
     let second = h
         .get_all_by_role(Role::CheckBox)
-        .filter(|n| n.accesskit_node().label().is_some_and(|l| l.starts_with("Um, at")))
-        .last();
+        .rfind(|n| n.accesskit_node().label().is_some_and(|l| l.starts_with("Um, at")));
     second.expect("two of them").click();
     h.run_steps(2);
     assert!(h.query_by_label_contains("1 of 3 ticked").is_some());
@@ -450,7 +449,7 @@ fn captions_are_written_of_what_is_said_and_go_along_with_a_cut() {
     // The pause between them is cut out: the second still begins with its words.
     let said = h.state_mut().said_when_found();
     let i = said.words.iter().position(|w| w.text == "Zara").unwrap();
-    let ranges = said.without(&[4..i], h.state().doc.project().frame_rate).unwrap();
+    let ranges = said.without(std::slice::from_ref(&(4..i)), h.state().doc.project().frame_rate).unwrap();
     h.state_mut().run(Command::Speech(Do::Cut(ranges))).unwrap();
     let zara = h.state_mut().said_when_found().words.iter().find(|w| w.text == "Zara").unwrap().from;
     let second = captions(&h)[1].1;
