@@ -187,6 +187,7 @@ pub fn paste_clips(
             let_go.push(c.id.clone());
         }
     }
+    crate::identity::renew(p, &mut clips);
     let clips: Vec<Arc<Clip>> = clips.into_iter().map(Arc::new).collect();
     let end = clips.iter().map(|c| c.end()).max().unwrap_or(at);
     *made = Pasted {

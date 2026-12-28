@@ -256,7 +256,15 @@ pub fn follow_a_track(app: &mut SpliceApp) -> String {
     let two = pictures(app);
     let path = Samples::new(&[Sample { time: 0, at: [0.5; 2], scale: 1.0, rotation: 0.0 }]).unwrap();
     let runs = vec![Run { anchor: [0.5; 2], path }];
-    let track = Track { file: "0-0".into(), scale: None, rotation: None, runs, moved: None, extra: Default::default() };
+    let track = Track {
+        file: "0-0".into(),
+        scale: None,
+        rotation: None,
+        runs,
+        moved: None,
+        id: None,
+        extra: Default::default(),
+    };
     let tracked = Mask { track: Some(track), ..new_mask("ellipse") };
     let home = Thing { at: [0.5; 2], size: 1.0, turn: 0.0 };
     let follow = Follow::of(two[0].id.clone(), splice_model::track::Target::Mask(0), home, true, false);

@@ -598,6 +598,7 @@ fn follow(
                 rotation: None,
                 runs,
                 moved: None,
+                id: None,
                 extra: Default::default(),
             });
         }

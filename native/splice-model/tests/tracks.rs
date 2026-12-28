@@ -31,6 +31,7 @@ fn hand(frames: i64) -> Track {
         scale: Some(true),
         rotation: None,
         moved: None,
+        id: None,
         runs: vec![Run { anchor: [0.4, 0.5], path }],
         extra: Default::default(),
     }
@@ -162,6 +163,7 @@ fn a_track_has_only_so_many_samples_in_all() {
             scale: None,
             rotation: None,
             moved: None,
+            id: None,
             runs: runs.into(),
             extra: Default::default()
         }))

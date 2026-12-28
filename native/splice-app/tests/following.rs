@@ -20,6 +20,7 @@ use splice_app::keymap::Action;
 use splice_app::program::Drawn;
 use splice_engine::fonts::{Fonts, fonts, use_fonts};
 use splice_engine::track::Way;
+use splice_model::edit::Edge;
 use splice_model::edit::ops::PlaceMode;
 use splice_model::edit::titles::TitlePatch;
 use splice_model::schema::{Clip, ClipKind, Effects, Mask};
@@ -81,6 +82,9 @@ fn opened(name: &str, masks: Vec<Mask>) -> Option<(App, PathBuf, [ClipId; 2])> {
     let title = app.doc.project().clips.iter().find(|c| c.kind == ClipKind::Title).unwrap().id.clone();
     let patch = TitlePatch { text: Some("This one".into()), y: Some(30.0), size: Some(7.0), ..Default::default() };
     app.run(Command::SetTitle(title.clone(), Box::new(patch))).unwrap();
+    // (As long as the film: past its end it would stand still.)
+    let at = app.doc.project().clip(&camera).unwrap().end();
+    app.run(Command::Trim { id: title.clone(), edge: Edge::End, at, ripple: false, linked: false }).unwrap();
     app.run(Command::Seek(Time::ZERO)).unwrap();
     app.show_tab(Tab::Inspector);
     let mut h = harness(app, Some(rs), [1600.0, 1300.0]);
@@ -419,7 +423,8 @@ fn a_title_stays_with_what_is_left_of_the_film() {
     run(&mut h, Command::Action(Action::Delete));
     assert_eq!(depth(&h), steps + 1, "one step");
     assert!(off(at(&mut h, &title, 40), there) < 0.3, "the head deleted");
-    assert_eq!(lost(h.state().doc.project(), &clip(&h, &title)), None);
+    let says = "It stands still from 01:00:00:00 to 01:00:00:10: what it follows is not on the timeline then";
+    assert_eq!(lost(h.state().doc.project(), &clip(&h, &title)).as_deref(), Some(says));
     assert!(!status(&h).contains("no longer follows"), "{}", status(&h));
 
     let film = |c: &&std::sync::Arc<Clip>| c.kind == ClipKind::Video;
@@ -431,6 +436,48 @@ fn a_title_stays_with_what_is_left_of_the_film() {
     assert!(off(at(&mut h, &title, 40), stood) < 0.3, "where the user set it");
     undo(&mut h);
     assert!(off(at(&mut h, &title, 40), there) < 0.3);
+}
+
+/// The film cut under its title and one piece tracked again with the tracker: the title goes along
+/// over both. Where neither is on the timeline it stands still, and is said to, with the times.
+#[test]
+fn a_piece_tracked_again_does_not_stop_the_title_over_the_other() {
+    let _one = serial();
+    let Some((mut h, _, [camera, title])) = opened("follow-again", vec![mask()]) else { return };
+    follow(&mut h, "film.mp4, mask 1");
+    let there = [15, 40].map(|f| at(&mut h, &title, f));
+    run(&mut h, Command::Select(vec![camera.clone()], SelectMode::Replace));
+    run(&mut h, Command::Seek(time(24)));
+    run(&mut h, Command::Action(Action::AddEdit));
+    let film = |c: &&std::sync::Arc<Clip>| c.kind == ClipKind::Video && c.start == time(24);
+    let second = h.state().doc.project().clips.iter().find(film).unwrap().id.clone();
+    for (piece, from) in [(&camera, 5), (&second, 30)] {
+        run(&mut h, Command::Select(vec![piece.clone()], SelectMode::Replace));
+        run(&mut h, Command::Seek(time(from)));
+        let track = |h: &App| MASK.of(&clip(h, piece)).unwrap().track.clone().unwrap();
+        let before = track(&h);
+        h.state_mut()
+            .run(Command::Track(splice_app::tracking::TrackEdit::Start(piece.clone(), MASK, Way::Both)))
+            .unwrap();
+        step_until(&mut h, "the track", |a| !a.tracking_now());
+        assert!(track(&h).runs != before.runs && track(&h).id == before.id && before.id.is_some());
+        for (frame, there) in [15, 40].into_iter().zip(there) {
+            let off = off(at(&mut h, &title, frame), there);
+            assert!(off < 1.5, "tracked again from {from}: {off} px off at {frame}");
+        }
+        assert_eq!(lost(h.state().doc.project(), &clip(&h, &title)), None);
+    }
+    // The second piece taken away: the title goes on alone from there, and stands still.
+    run(&mut h, Command::Select(vec![second.clone()], SelectMode::Replace));
+    run(&mut h, Command::Action(Action::Delete));
+    let p = h.state().doc.project().clone();
+    let (from, to) = (p.timecode().label(time(24)), p.timecode().label(clip(&h, &title).end()));
+    let says = format!("It stands still from {from} to {to}: what it follows is not on the timeline then");
+    assert_eq!(lost(&p, &clip(&h, &title)).as_deref(), Some(says.as_str()));
+    run(&mut h, Command::Select(vec![title.clone()], SelectMode::Replace));
+    reveal(&mut h, &format!("{says}."));
+    shoot(&mut h, "follow-stands-still");
+    assert!(off(at(&mut h, &title, 40), at(&mut h, &title, 23)) < 0.3);
 }
 
 /// Copied together the copy follows the copy; alone it follows the same film in the same sequence,

@@ -24,6 +24,7 @@ pub mod error;
 pub mod finish;
 pub mod follow;
 pub mod grade;
+mod identity;
 pub mod ids;
 pub mod input_color;
 pub mod js;

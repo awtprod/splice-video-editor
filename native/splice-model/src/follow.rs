@@ -231,25 +231,36 @@ pub(crate) fn rename(c: &mut Clip, to: impl Fn(&ClipId) -> Option<ClipId>) -> bo
     let_go
 }
 
-/// Another piece of clip `was`, which is gone, for what `f` says of a clip shown for `span`: of the
-/// same media, with the same track on the same mask, and on the timeline at that time; of several
-/// the one that is there longest. A clip that only has a mask in that place is a stranger.
+/// Another piece of clip `was` of `p`, which is gone, for what `f` says of a clip shown for `span`:
+/// one of `clips` (of `now`) that is on the timeline with it at some time, of several the one that
+/// is there longest; and the mask of it that has the track.
 fn piece_of<'a>(
+    p: &Project,
     was: &Clip,
     f: &Follow,
     span: (Time, Time),
+    now: &Project,
     clips: impl Iterator<Item = &'a Arc<Clip>>,
-) -> Option<&'a Arc<Clip>> {
+) -> Option<(ClipId, Target)> {
     let together = |c: &Clip| c.end().min(span.1) - c.start.max(span.0);
     clips
-        .filter(|c| c.id != was.id && together(c) >= Time::ZERO && is_piece(was, f.target(), c))
-        .min_by_key(|c| (std::cmp::Reverse(together(c)), c.start))
+        .filter(|c| c.id != was.id && together(c) > Time::ZERO)
+        .filter_map(|c| Some((c, piece((p, was), f.target(), (now, c))?)))
+        .min_by_key(|(c, _)| (std::cmp::Reverse(together(c)), c.start))
+        .map(|(c, target)| (c.id.clone(), target))
 }
 
-/// Whether `c` is a piece of what clip `was` was: the same media, with the same track on `target`.
-pub fn is_piece(was: &Clip, target: Target, c: &Clip) -> bool {
-    let track = |c| target.of(c).and_then(|m| m.track.as_ref());
-    was.media_id == c.media_id && track(was).zip(track(c)).is_some_and(|(a, b)| a.measured_as(b))
+/// If `c` is a piece of what clip `was` is or was (each with its project): the mask or window of `c`
+/// whose track is on the thing that `target` of `was` is on. It shows the same file too: another
+/// camera of a multicam clip is no piece, a clip that was let go of its subclip is one.
+pub fn piece((p, was): (&Project, &Clip), target: Target, (now, c): (&Project, &Clip)) -> Option<Target> {
+    let thing = target.of(was)?.track.as_ref()?;
+    let same = |t: &Target| t.of(c).and_then(|m| m.track.as_ref()).is_some_and(|t| t.same_thing(thing));
+    let found = Some(target).filter(same).or_else(|| tracked(c).into_iter().find(same))?;
+    let file = |p, c: &Clip| crate::track::footage(p, c);
+    (was.media_id == c.media_id && was.multicam_angle == c.multicam_angle
+        || file(p, was).is_some_and(|f| file(now, c) == Some(f)))
+    .then_some(found)
 }
 
 /// Before `clips` of `p` are copied: what follows a clip that is not among them, while another piece
@@ -264,9 +275,8 @@ pub(crate) fn to_copied(p: &Project, clips: &mut [Arc<Clip>]) {
         let all: Vec<_> = all_of(c).into_iter().map(|(what, f)| (what, f.clone())).collect();
         for (what, f) in all.into_iter().filter(|(_, f)| set.iter().all(|c| c.id != f.clip)) {
             let others = set.iter().filter(|o| o.id != c.id);
-            let piece = p.clip(&f.clip).and_then(|was| piece_of(was, &f, span, others));
-            if let Some(id) = piece.map(|c| c.id.clone()) {
-                set_of(Arc::make_mut(c), what, Some(Follow { clip: id, ..f }));
+            if let Some((clip, t)) = p.clip(&f.clip).and_then(|was| piece_of(p, was, &f, span, p, others)) {
+                set_of(Arc::make_mut(c), what, Some(at(&Follow { clip, ..f }, t)));
             }
         }
     }
@@ -279,7 +289,7 @@ fn now_at(was: &Clip, now: &Clip, target: Target, replaced: bool) -> Option<Targ
     let of = |c, t: Target| t.of(c);
     let Some(old) = of(was, target) else { return Some(target) };
     let same = |t: &Target| match (&old.track, of(now, *t)) {
-        (Some(a), Some(m)) => m.track.as_ref().is_some_and(|b| a.measured_as(b)),
+        (Some(a), Some(m)) => m.track.as_ref().is_some_and(|b| a.same_thing(b)),
         (None, Some(m)) => m == old,
         _ => false,
     };
@@ -338,6 +348,8 @@ fn change(p: &mut Project, id: &ClipId, to: impl Fn(&Follow) -> Option<Follow>) 
 ///
 /// What the edit itself made follow something is as the edit has it.
 pub(crate) fn settle(before: &Project, after: &mut Project) {
+    let before = &*crate::identity::numbered(before);
+    crate::identity::settle(before, after);
     let ids: Vec<ClipId> = after.clips.iter().filter(|c| any(c)).map(|c| c.id.clone()).collect();
     for id in ids {
         let Some(own) = after.clips.find(&id).cloned() else { continue };
@@ -351,8 +363,8 @@ pub(crate) fn settle(before: &Project, after: &mut Project) {
                 Some(now) => now_at(&was, &now, f.target(), false).map(|t| at(f, t)),
                 None => {
                     let others = after.clips.iter().filter(|c| c.id != id && !comes_back(after, &id, &c.id));
-                    match piece_of(&was, f, (own.start, own.end()), others) {
-                        Some(c) => Some(Follow { clip: c.id.clone(), ..f.clone() }),
+                    match piece_of(before, &was, f, (own.start, own.end()), after, others) {
+                        Some((clip, t)) => Some(at(&Follow { clip, ..f.clone() }, t)),
                         None => continue,
                     }
                 }

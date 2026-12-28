@@ -6,13 +6,15 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use splice_engine::follow::{Files, baked, thing_at};
+use splice_engine::follow::{AWAY, Files, baked, still, thing_at};
 use splice_engine::plan::Strictness;
 use splice_engine::{Engine, EngineOptions, track};
+use splice_model::edit::ops::{Ctx, delete_clips, split};
+use splice_model::edit::{Ids, commit};
 use splice_model::follow::{Follow, set_of};
 use splice_model::schema::Clip;
 use splice_model::track::{Run, Sample, Samples, Target, Track};
-use splice_model::{Project, Time};
+use splice_model::{Project, Time, ValidProject};
 use splice_render::Gpu;
 use splice_testmedia as tm;
 
@@ -38,7 +40,7 @@ fn known(path: &Path, off: f64) -> Track {
     let path_of = Samples::new(&(0..FRAMES).map(sample).collect::<Vec<_>>()).unwrap();
     let runs = vec![Run { anchor: [is(0.0)[0] / FILM.0, is(0.0)[1] / FILM.1], path: path_of }];
     let file = track::print(path).unwrap();
-    Track { file, scale: Some(true), rotation: None, runs, moved: None, extra: Default::default() }
+    Track { file, scale: Some(true), rotation: None, runs, moved: None, id: None, extra: Default::default() }
 }
 
 struct Set {
@@ -125,6 +127,16 @@ fn red(e: &mut Engine, gpu: &Gpu, p: &Project, frame: i64, strict: Strictness) -
     let (a, b, c) = (xx / n - x * x, xy / n - x * y, yy / n - y * y);
     let long = (a + c) / 2.0 + (((a - c) / 2.0).powi(2) + b * b).sqrt();
     [x, y, (long * 12.0).sqrt(), 0.5 * (2.0 * b).atan2(a - c).to_degrees()]
+}
+
+/// What the monitor says of the frame.
+fn said(e: &mut Engine, gpu: &Gpu, p: &Project, frame: i64) -> Vec<String> {
+    let r = e.render_frame(gpu, p, frame, W as u32, H as u32, Strictness::Monitor).expect("renders").2;
+    let text = |n: splice_engine::Notice| match n.kind {
+        splice_engine::NoticeKind::Warning(w) => w,
+        other => format!("{other:?}"),
+    };
+    r.notices.into_iter().map(text).collect()
 }
 
 /// The thing on the frame while film frame `i` is shown, the clip scaled by `s` and moved by `by`.
@@ -229,18 +241,25 @@ fn it_goes_on_following_when_the_track_or_its_clip_is_changed() {
     q.clips = splice_model::clips::Clips::from_vec(clips);
     near(red(&mut e, &gpu, &q, 40, Strictness::Monitor), wants(52.0, 22.0, 1.0, film, all), "cut");
 
-    // Another clip there with a mask of the same number, tracked on something else, or another file's:
-    // no piece of it. It stands where the thing was seen last.
+    // Another clip there with a mask of the same number, tracked on something else, or another film
+    // that was tracked alike: no piece of it. It stands where the thing was seen last, and that is said.
+    std::fs::copy(&set.film, set.dir.join("other.mkv")).unwrap();
     for other in ["track", "media"] {
         let mut q = q.clone();
-        let mut same = q.media.iter().find(|m| m.id == *"m").unwrap().as_ref().clone();
-        same.id = "m2".into();
-        q.media.push(std::sync::Arc::new(same));
+        let mut copy = q.media.iter().find(|m| m.id == *"m").unwrap().as_ref().clone();
+        let path = set.dir.join("other.mkv").display().to_string();
+        (copy.id, copy.src, copy.path) = ("m2".into(), path.clone(), Some(path));
+        q.media.push(std::sync::Arc::new(copy));
         change(&mut q, "d", |d| match other {
             "track" => MASK.of_mut(d).unwrap().track = Some(known(&set.film, 60.0)),
             _ => d.media_id = Some("m2".into()),
         });
         near(red(&mut e, &gpu, &q, 40, Strictness::Monitor), wants(35.0, 22.0, 1.0, film, all), other);
+        assert_eq!(said(&mut e, &gpu, &q, 40), [AWAY], "{other}");
+        assert!(said(&mut e, &gpu, &q, 10).is_empty(), "{other}");
+        let t = q.clip("t").unwrap();
+        let second = |s| Time::from_secs(s);
+        assert_eq!(still(&q, t, t.follow.as_ref().unwrap()), [(second(1), second(2))], "{other}");
     }
 
     // Trimmed away under it: it stands where the thing was seen last.
@@ -254,6 +273,59 @@ fn it_goes_on_following_when_the_track_or_its_clip_is_changed() {
     let report = e.render_frame(&gpu, &q, 30, 640, 360, Strictness::Monitor).unwrap().2;
     assert!(report.notices.iter().any(|n| n.to_string().contains("is gone")), "{:?}", report.notices);
     near(red(&mut e, &gpu, &q, 30, Strictness::Export), [W * 0.55, H * 0.4, 80.0, 0.0], "gone");
+}
+
+/// The film is cut under what follows it, then the track of one piece made anew: each piece's own
+/// track counts over its own time, wherever the follower was joined, and in the keyframes too.
+#[test]
+fn a_track_made_anew_on_one_piece_leaves_no_other_standing() {
+    let Some(gpu) = common::gpu() else { return };
+    let set = Set::new("follow-pieces");
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let all = (true, true);
+    let mut p = set.project(json!({}), json!({}));
+    join(&mut p, "t", None, 10, all);
+    let ctx = |t: f64| Ctx { time: Time::from_secs_f64(t).unwrap(), selected: Some("c"), linking: true, block: None };
+    let p = ValidProject::check(p).unwrap();
+    let cut = split(&p, ctx(1.0), &mut Ids::counter("s-")).unwrap().unwrap();
+    let there = |frame: i64, off: f64| {
+        let mut want = wants(frame as f64 + 12.0, 22.0, 1.0, [0.0; 2], all);
+        want[0] += off * H / FILM.1;
+        want
+    };
+    for anew in ["c", "s-1"] {
+        let mut q = cut.to_project();
+        change(&mut q, anew, |c| {
+            // (As the tracker gives it: the old one's number is the edit's to keep.)
+            MASK.of_mut(c).unwrap().track = Some(known(&set.film, 6.0));
+        });
+        let q = commit(&cut, q, ctx(0.0)).unwrap().unwrap();
+        let of = |frame| if (frame < 24) == (anew == "c") { 6.0 } else { 0.0 };
+        for frame in [0, 15, 23, 24, 40, 47] {
+            for strict in [Strictness::Monitor, Strictness::Export] {
+                let what = format!("{anew} at {frame}, {strict:?}");
+                near(red(&mut e, &gpu, &q, frame, strict), there(frame, of(frame)), &what);
+            }
+            assert!(said(&mut e, &gpu, &q, frame).is_empty());
+        }
+        let t = q.clip("t").unwrap();
+        assert!(still(&q, t, t.follow.as_ref().unwrap()).is_empty());
+        // The first piece deleted: the other's own track, still.
+        let left = delete_clips(&q, &["c".into()], false, ctx(0.0), &mut Ids::counter("z-")).unwrap().unwrap();
+        assert_eq!(left.clip("t").unwrap().follow.as_ref().unwrap().clip, *"s-1");
+        near(red(&mut e, &gpu, &left, 40, Strictness::Monitor), there(40, of(40)), "the second piece alone");
+        assert_eq!(said(&mut e, &gpu, &left, 10), [AWAY], "before it begins");
+        // As keyframes the same.
+        let b = baked(&q, "t", None, &mut Files::new(&find, None)).unwrap();
+        let mut r = q.to_project();
+        change(&mut r, "t", |c| {
+            c.keyframes.get_or_insert_default().extend(b.keys);
+            c.follow = None;
+        });
+        // (A picture placed by keyframes lies on whole pixels.)
+        let (got, want) = (red(&mut e, &gpu, &r, 40, Strictness::Monitor), there(40, of(40)));
+        assert!((got[0] - want[0]).abs() < 2.1 && (got[1] - want[1]).abs() < 1.1, "keyframes: {got:?}, not {want:?}");
+    }
 }
 
 /// Keyframes made of it say the same without the track, few enough to edit.

@@ -472,6 +472,7 @@ fn a_grade_is_saved_renamed_put_on_another_clip_and_removed() {
         rotation: None,
         runs: vec![splice_model::track::Run { anchor: [0.5, 0.5], path }],
         moved: None,
+        id: None,
         extra: Default::default(),
     });
     h.state_mut().run(Command::SetColour(a.clone(), Some(graded))).unwrap();

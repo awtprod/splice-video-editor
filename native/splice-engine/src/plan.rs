@@ -1206,11 +1206,10 @@ fn layer(
     }))
 }
 
-/// What of a clip follows another's track, with a notice when that is gone.
+/// What of a clip follows another's track, with a notice when that is gone or not there now.
 fn follows(project: &Project, clip: &Clip, time: Time, notices: &mut Vec<Notice>) -> Vec<crate::follow::FollowPlan> {
-    crate::follow::plans(project, clip, time, &mut || {
-        let kind = NoticeKind::Warning(crate::follow::GONE.into());
-        notices.push(Notice { clip: Some(clip.id.clone()), kind });
+    crate::follow::plans(project, clip, time, &mut |why| {
+        notices.push(Notice { clip: Some(clip.id.clone()), kind: NoticeKind::Warning(why.into()) });
     })
 }
 

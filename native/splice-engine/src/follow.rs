@@ -23,6 +23,9 @@ use crate::track::{Shown, TrackPlan, affine, pose_of};
 /// Why something that follows stands still.
 pub const GONE: &str = "what this follows is gone (its clip, the mask or the track): \
     it is where you set it. Choose something else to follow, or stop following";
+/// Why it stands still for a while.
+pub const AWAY: &str = "what this follows is not on the timeline at this time (its clip begins later, has ended, or \
+    shows another camera or file here): it stands still where the thing was nearest to now";
 /// How many clips may follow one another.
 const DEEP: usize = 8;
 
@@ -42,6 +45,8 @@ pub struct ThingPlan {
     pub mask: [f64; 5],
     pub track: TrackPlan,
     pub stabilize: Option<crate::effects::StabilizePlan>,
+    /// The clip is not on the timeline at the frame that was asked for: this is its nearest.
+    pub away: bool,
 }
 
 /// What a layer, or a mask or window of it, follows at one frame.
@@ -55,40 +60,90 @@ pub struct FollowPlan {
     pub now: Option<Moved>,
 }
 
-/// The tracked clip, or another piece of it (it may have been cut: [`model::is_piece`]) where that
-/// one is at `frame`; else the nearest frame of the clip itself, as a stranger's track says nothing.
-fn piece(p: &Project, f: &Follow, frame: i64) -> Option<(Arc<Clip>, MediaId, Shown, i64)> {
-    let has = |c: &Clip| f.target().of(c).is_some_and(|m| m.track.is_some());
+/// The clip that says where the thing is at a frame.
+struct Piece {
+    clip: Arc<Clip>,
+    media: MediaId,
+    shown: Shown,
+    /// Which of its masks or windows is on the thing.
+    target: Target,
+    /// The frame to ask it for.
+    frame: i64,
+    /// It is not there at the frame that was meant: this one is the nearest.
+    away: bool,
+}
+
+/// Clip `c` with its mask or window `target`, where it is in its file (`None`: that has no track, or
+/// the clip shows no file).
+fn piece_with(p: &Project, c: &Arc<Clip>, target: Target, frame: i64) -> Option<Piece> {
+    target.of(c)?.track.as_ref()?;
+    let (shown, media) = Shown::of(p, &c.id).ok()?;
+    let (first, stop) = shown.frames;
+    let at = frame.clamp(first, (stop - 1).max(first));
+    Some(Piece { clip: c.clone(), media: media.id.clone(), shown, target, frame: at, away: at != frame })
+}
+
+/// The other pieces of the clip that `f` names (it may have been cut: [`model::piece`]) that `near`
+/// lets through.
+fn others<'a>(
+    p: &'a Project,
+    f: &'a Follow,
+    own: &'a Clip,
+    near: impl Fn(&Clip) -> bool + 'a,
+) -> impl Iterator<Item = (&'a Arc<Clip>, Target)> {
+    let near = move |c: &&Arc<Clip>| c.id != own.id && near(c);
+    p.clips.iter().filter(near).filter_map(move |c| Some((c, model::piece((p, own), f.target(), (p, c))?)))
+}
+
+/// Whether clip `c` may show something from `from` to `to`. (Its transitions show a little more than the
+/// clip has: a second's margin; who asks looks exactly then.)
+fn about(c: &Clip, from: Time, to: Time) -> bool {
+    let more = Time::from_secs(1).max(c.transition_before.unwrap_or(Time::ZERO));
+    c.start - more <= to && from < c.end() + more
+}
+
+/// The tracked clip, or another piece of it where that one is at `frame`, each with its own track;
+/// else the nearest frame of the clip itself, as a stranger's track says nothing.
+fn piece(p: &Project, f: &Follow, frame: i64) -> Option<Piece> {
     let own = p.clip(&f.clip)?;
-    let shown = |c: &Arc<Clip>| {
-        let (s, m) = Shown::of(p, &c.id).ok()?;
-        has(c).then(|| (c.clone(), m.id.clone(), s))
-    };
-    let within = |s: &Shown| (s.frames.0..s.frames.1).contains(&frame);
-    let first = shown(own);
-    if let Some((c, m, s)) = first.clone().filter(|(.., s)| within(s)) {
-        return Some((c, m, s, frame));
+    let first = piece_with(p, own, f.target(), frame);
+    if first.as_ref().is_some_and(|p| !p.away) {
+        return first;
     }
     let time = p.frame_rate.frames(frame);
-    let near = |c: &&Arc<Clip>| {
-        c.id != own.id && model::is_piece(own, f.target(), c) && {
-            // (Its transitions show a little more: a second's margin, then asked for exactly.)
-            let more = Time::from_secs(1).max(c.transition_before.unwrap_or(Time::ZERO));
-            c.start - more <= time && time < c.end() + more
-        }
-    };
-    if let Some((c, m, s)) = p.clips.iter().filter(near).filter_map(shown).find(|(.., s)| within(s)) {
-        return Some((c, m, s, frame));
+    let near = move |c: &Clip| about(c, time, time);
+    let there = others(p, f, own, near).filter_map(|(c, t)| piece_with(p, c, t, frame)).find(|p| !p.away);
+    there.or(first)
+}
+
+/// When what of clip `c` goes along by `f` stands still, as no piece of what it follows is on the
+/// timeline then: from and to, in order. (Empty too when that is gone for good.)
+pub fn still(p: &Project, c: &Clip, f: &Follow) -> Vec<(Time, Time)> {
+    let rate = p.frame_rate;
+    let (first, stop) = (rate.frame_ceil(c.start), rate.frame_ceil(c.end()));
+    let Some(own) = p.clip(&f.clip) else { return Vec::new() };
+    // (Nearly always it is there all along; this is asked at every redraw.)
+    if own.start <= c.start && c.end() <= own.end() {
+        return Vec::new();
     }
-    let (c, m, s) = first?;
-    let at = frame.clamp(s.frames.0, (s.frames.1 - 1).max(s.frames.0));
-    Some((c, m, s, at))
+    let Some(named) = piece_with(p, own, f.target(), first) else { return Vec::new() };
+    let other = others(p, f, own, |o| about(o, c.start, c.end())).filter_map(|(c, t)| piece_with(p, c, t, first));
+    let mut there: Vec<(i64, i64)> = std::iter::once(named).chain(other).map(|p| p.shown.frames).collect();
+    there.sort_unstable();
+    let mut out = Vec::new();
+    let mut at = first;
+    for (from, to) in there.into_iter().chain([(stop, stop)]) {
+        if at < from.min(stop) {
+            out.push((rate.frames(at), rate.frames(from.min(stop))));
+        }
+        at = at.max(to);
+    }
+    out
 }
 
 /// The thing `f` follows, at timeline `frame`; `None` when it is gone.
 pub(crate) fn thing_plan(p: &Project, f: &Follow, frame: i64, deep: usize) -> Option<ThingPlan> {
-    let (c, media, shown, frame) = piece(p, f, frame)?;
-    let target = f.target();
+    let Piece { clip: c, media, shown, target, frame, away } = piece(p, f, frame)?;
     let mask = target.of(&c)?;
     let (time, before) = shown.source(frame);
     let pick = if before { Pick::Before } else { Pick::AtOrBefore };
@@ -116,13 +171,14 @@ pub(crate) fn thing_plan(p: &Project, f: &Follow, frame: i64, deep: usize) -> Op
         mask: [drawn.x, drawn.y, drawn.w, drawn.h, drawn.angle],
         track: TrackPlan::of(target, None, mask.track.as_ref()?, time, pick),
         stabilize: crate::effects::effects_at(&c, local, step).and_then(|e| e.stabilize),
+        away,
         clip: c.id.clone(),
     })
 }
 
-/// What clip `c` and its masks and windows follow at timeline `time`; `gone` is told when something
-/// follows what is not there.
-pub(crate) fn plans(p: &Project, c: &Clip, time: Time, gone: &mut dyn FnMut()) -> Vec<FollowPlan> {
+/// What clip `c` and its masks and windows follow at timeline `time`; `says` is told when something
+/// follows what is gone ([`GONE`]) or not there at that time ([`AWAY`]).
+pub(crate) fn plans(p: &Project, c: &Clip, time: Time, says: &mut dyn FnMut(&'static str)) -> Vec<FollowPlan> {
     let all = model::all_of(c);
     if all.is_empty() {
         return Vec::new();
@@ -133,9 +189,12 @@ pub(crate) fn plans(p: &Project, c: &Clip, time: Time, gone: &mut dyn FnMut()) -
     let mut out = Vec::new();
     for (what, f) in all {
         let Some(thing) = thing_plan(p, f, frame, 0) else {
-            gone();
+            says(GONE);
             continue;
         };
+        if thing.away {
+            says(AWAY);
+        }
         let what = what.map(|t| match t {
             Target::Mask(n) => (t, on(n).then(|| (0..n).filter(|n| on(*n)).count())),
             Target::Window(_) => (t, None),

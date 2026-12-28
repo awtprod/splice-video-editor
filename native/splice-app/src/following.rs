@@ -65,8 +65,35 @@ pub fn name_of(p: &ValidProject, c: &Clip, target: Target) -> String {
 /// What the timeline says of a clip that follows what is not there.
 pub fn lost(p: &ValidProject, c: &Clip) -> Option<String> {
     let gone = |f: &Follow| model::track_of(p, f).is_none();
-    let any = c.kind != ClipKind::Audio && model::all_of(c).iter().any(|(_, f)| gone(f));
-    any.then(|| splice_engine::follow::GONE.to_string())
+    if c.kind == ClipKind::Audio || !model::any(c) {
+        return None;
+    }
+    if model::all_of(c).iter().any(|(_, f)| gone(f)) {
+        return Some(splice_engine::follow::GONE.to_string());
+    }
+    model::all_of(c).iter().find_map(|(_, f)| still(p, c, f))
+}
+
+/// When what of clip `c` goes along by `f` stands still although the track is there, in words.
+fn still(p: &ValidProject, c: &Clip, f: &Follow) -> Option<String> {
+    let all = splice_engine::follow::still(p, c, f);
+    let tc = |t| p.timecode().label(t);
+    let when = |(from, to): &(splice_model::Time, splice_model::Time)| format!("from {} to {}", tc(*from), tc(*to));
+    let more = match all.len() {
+        0 => return None,
+        1 | 2 => String::new(),
+        n => format!(" and {} times more", n - 2),
+    };
+    let when = all.iter().take(2).map(when).collect::<Vec<_>>().join(if all.len() == 2 { " and " } else { ", " });
+    Some(format!("It stands still {when}{more}: what it follows is not on the timeline then"))
+}
+
+/// A sentence under the row, all of it in sight (the panel's rows may be wider than the panel).
+fn warning(ui: &mut Ui, text: &str) {
+    ui.scope(|ui| {
+        ui.set_max_width((ui.clip_rect().max.x - ui.cursor().min.x - 8.0).clamp(80.0, ui.available_width().max(80.0)));
+        ui.add(egui::Label::new(RichText::new(text).small().color(theme::WARN)).wrap());
+    });
 }
 
 /// The tracks that clip `id` can follow, those of clips on the timeline with it first.
@@ -327,8 +354,11 @@ impl SpliceApp {
             let Some(f) = &now else { return };
             if gone {
                 let why = "It stands where you set it: the clip, the mask or the track it followed is gone.";
-                ui.add(egui::Label::new(RichText::new(why).small().color(theme::WARN)).wrap());
+                warning(ui, why);
                 return;
+            }
+            if let Some(why) = still(&p, c, f) {
+                warning(ui, &format!("{why}."));
             }
             ui.horizontal_wrapped(|ui| {
                 let was = (f.scale == Some(true), f.rotation == Some(true));

@@ -3,9 +3,11 @@
 use serde_json::{Value, json};
 use splice_model::ValidProject;
 use splice_model::edit::attributes::{Attributes, paste_attributes};
-use splice_model::edit::clipboard::{PasteMode, Pasted, Target as To, copy_clips, paste_clips};
+use splice_model::edit::clipboard::{PasteMode, Pasted, Target as To, copy_clips, duplicate_clips, paste_clips};
+use splice_model::edit::multicam::switch_angle;
 use splice_model::edit::nest::nest_selection;
 use splice_model::edit::ops::{Ctx, delete_clips, split};
+use splice_model::edit::subclips::free_clip;
 use splice_model::edit::{Ids, commit};
 use splice_model::follow::{Follow, all_of, comes_back, track_of};
 use splice_model::migrate::{ImportOptions, import_reference, open_native, save_native};
@@ -244,4 +246,212 @@ fn effects_pasted_make_nothing_follow_itself_and_give_no_stranger_away() {
     // From another project what they followed is not here, whatever has its name.
     let set = copy_clips(&p, &["t".into()], false).unwrap().elsewhere();
     assert!(set.clips.iter().all(|c| c.follow.is_none()));
+}
+
+// ------------------------------------------------------------------- what a track is on: its number
+
+/// The numbers of the tracks of a clip's masks.
+fn ids(p: &Project, clip: &str) -> Vec<Option<u64>> {
+    let c = p.clip(clip).unwrap();
+    let masks = c.effects.iter().filter_map(|e| e.masks.as_ref()).flatten();
+    masks.map(|m| m.track.as_ref().and_then(|t| t.id)).collect()
+}
+
+/// Mask `n` of clip `id` tracked again: what the tracker found, with the number the old track had.
+fn track_again(p: &ValidProject, id: &str, n: usize, x: f64) -> ValidProject {
+    let mut q = p.to_project();
+    let i = q.clips.position(id).unwrap();
+    let mut c = q.clips.make_mut(i);
+    let old = &mut Target::Mask(n).of_mut(&mut c).unwrap().track;
+    let id = old.as_ref().and_then(|t| t.id);
+    *old = serde_json::from_value(track(x)).unwrap();
+    old.as_mut().unwrap().id = id;
+    drop(c);
+    commit(p, q, CTX).unwrap().unwrap()
+}
+
+/// `p` as an older Splice wrote it: its tracks have no numbers.
+fn older(p: &ValidProject) -> ValidProject {
+    let mut q = p.to_project();
+    for i in 0..q.clips.len() {
+        let mut c = q.clips.make_mut(i);
+        for m in c.effects.iter_mut().filter_map(|e| e.masks.as_mut()).flatten() {
+            m.track.iter_mut().for_each(|t| t.id = None);
+        }
+    }
+    ValidProject::check(q).unwrap()
+}
+
+#[test]
+fn a_piece_stays_one_when_its_track_or_the_others_is_made_anew() {
+    let cut = cut_at(&tracked(), 1.0);
+    let mine = ids(&cut, "c");
+    assert!(mine[0].is_some() && mine[1].is_some() && mine[0] != mine[1], "{mine:?}");
+    assert_eq!(ids(&cut, "s-1"), mine, "a piece has the numbers");
+    assert!(!mine.contains(&ids(&cut, "d")[0]), "another clip's track is on another thing");
+    // (A project cut by an older Splice has none until now.)
+    for (cut, what) in [(cut.clone(), "cut now"), (older(&cut), "cut before there were numbers")] {
+        for anew in ["c", "s-1"] {
+            let q = track_again(&cut, anew, 0, 0.7);
+            assert_eq!(ids(&q, "c")[0], ids(&q, "s-1")[0], "{what}, {anew}");
+            // Saved and opened, and the piece that is followed deleted.
+            let q = ValidProject::check(open_native(&save_native(&q)).unwrap()).unwrap();
+            let left = delete(&q, "c");
+            assert_eq!(found(&left, "t").as_deref(), Some("s-1"), "{what}, {anew}");
+            assert_eq!(all_of(left.clip("d2").unwrap())[0].1.clip, *"s-1", "{what}, {anew}: a mask's too");
+            assert_eq!(found(&delete(&left, "s-1"), "t"), None, "{what}, {anew}: not a stranger's");
+        }
+        // Both anew, and cut once more; into a nest with what follows.
+        let q = track_again(&track_again(&cut, "c", 0, 0.7), "s-1", 0, 0.8);
+        let at = Ctx { time: s(2.0), selected: Some("s-1"), ..CTX };
+        let q = split(&q, at, &mut Ids::counter("x-")).unwrap().unwrap();
+        let left = delete(&delete(&q, "c"), "s-1");
+        assert_eq!(found(&left, "t").as_deref(), Some("x-1"), "{what}");
+        let (both, mut fresh) = (["s-1".into(), "x-1".into(), "t".into()], Ids::counter("n-"));
+        let r = nest_selection(&q, &both, true, "N", 0, &Default::default(), &mut fresh, &mut None, CTX);
+        let r = r.unwrap().unwrap();
+        let inside = r.media.iter().find_map(|m| m.nested_project.as_deref()).unwrap();
+        assert_eq!((found(inside, "t").as_deref(), ids(inside, "x-1")), (Some("x-1"), ids(&q, "c")), "{what}");
+    }
+}
+
+#[test]
+fn a_copy_is_another_thing() {
+    let p = cut_at(&tracked(), 1.0);
+    let of = ids(&p, "c");
+    let strangers = |q: &Project, id: &str, what: &str| {
+        let now = ids(q, id);
+        assert!(now.iter().all(|i| i.is_some() && !of.contains(i)), "{what}: {now:?}, copied from {of:?}");
+        now
+    };
+    for p in [p.clone(), older(&p)] {
+        // Pasted: pieces of each other as before, here and in another project that has the numbers too.
+        for (onto, same) in [(&p, true), (&cut_at(&tracked(), 1.0), false)] {
+            let (q, title, made) = paste(&p, onto, &["c", "s-1", "t"], same);
+            let films: Vec<_> = made.clips.iter().filter(|c| **c != *title).collect();
+            let there = |c: &ClipId| if same { strangers(&q, c, "pasted") } else { ids(&q, c) };
+            assert_eq!(there(films[0]), there(films[1]));
+            let kept = ids(onto, "c");
+            assert!(kept.iter().flatten().all(|i| !ids(&q, films[0]).contains(&Some(*i))), "not the target's");
+            let left = delete(&track_again(&q, films[1], 0, 0.6), &found(&q, &title).unwrap());
+            let on = found(&left, &title).expect("goes on with the other copy");
+            assert!(films.iter().any(|c| **c == *on), "{on}");
+        }
+        // Duplicated over the title's whole time: no piece, so nothing goes over to it.
+        let (mut made, mut fresh) = (Pasted::default(), Ids::counter("q-"));
+        let to = To { same_document: true, open: &[] };
+        let q = duplicate_clips(&p, &["c".into()], to, CTX, &mut fresh, &mut made).unwrap().unwrap();
+        strangers(&q, &made.clips[0], "duplicated");
+        // Effects put on another clip, that had a track of its own.
+        let effects = Attributes { effects: true, ..Default::default() };
+        let set = copy_clips(&p, &["c".into()], false).unwrap();
+        let q = paste_attributes(&p, &set, &["d".into()], effects, CTX).unwrap().unwrap();
+        strangers(&q, "d", "effects");
+        assert_eq!(ids(&q, "c"), ids(&q, "s-1"), "and those copied from stay what they are");
+        // A copy of a mask beside it.
+        let q = with_masks(&p, |m| m.push(m[0].clone()));
+        assert_eq!(ids(&q, "c")[..2], ids(&q, "s-1"));
+        assert!(!ids(&q, "c")[..2].contains(&ids(&q, "c")[2]));
+    }
+    // Its track deleted, then the same tracked anew: the user began again.
+    let q = with_masks(&p, |m| m[0].track = None);
+    let q = with_masks(&q, |m| m[0].track = serde_json::from_value(track(0.1)).unwrap());
+    assert!(ids(&q, "c")[0].is_some() && ids(&q, "c")[0] != ids(&q, "s-1")[0]);
+    assert_eq!(found(&delete(&q, "c"), "t"), None);
+}
+
+/// Of two masks with the same track the one that is followed stays it, whatever becomes of its track.
+#[test]
+fn a_mask_with_the_same_track_is_not_the_one_that_is_followed() {
+    let on = |p: &Project| (p.clip("t").unwrap().follow.as_ref().map(|f| f.target()), found(p, "t").is_some());
+    let first = Some(Target::Mask(0));
+    let two = with_masks(&tracked(), |m| m.push(m[0].clone()));
+    assert_eq!(on(&with_masks(&two, |m| drop(m.remove(0)))), (None, false));
+    for two in [two.clone(), older(&two)] {
+        assert_eq!(on(&two), (first, true));
+        assert_eq!(on(&track_again(&two, "c", 0, 0.9)), (first, true));
+        assert_eq!(on(&with_masks(&two, |m| m[0].track = None)), (first, false));
+        // Cut, and the copy tracked anew: each piece's own first mask.
+        let q = track_again(&cut_at(&two, 1.0), "c", 2, 0.9);
+        assert_eq!(on(&delete(&q, "c")), (first, true));
+        // In another place of the piece's list it is found by its number.
+        let mut q = q.to_project();
+        let i = q.clips.position("s-1").unwrap();
+        q.clips.make_mut(i).effects.as_mut().unwrap().masks.as_mut().unwrap().swap(0, 1);
+        let q = commit(&cut_at(&two, 1.0), q, CTX).unwrap().unwrap();
+        assert_eq!(on(&delete(&q, "c")), (Some(Target::Mask(1)), true));
+    }
+}
+
+/// A piece that is never on the timeline with the title, but begins where that ends.
+#[test]
+fn a_piece_that_only_touches_the_title_is_not_followed() {
+    let mut q = cut_at(&tracked(), 1.0).to_project();
+    let i = q.clips.position("t").unwrap();
+    q.clips.make_mut(i).duration = s(1.0);
+    let q = ValidProject::check(q).unwrap();
+    let left = delete(&q, "c");
+    assert_eq!(left.clip("t").unwrap().follow.as_ref().unwrap().clip, *"c", "said to be gone, not given away");
+    // Nor when it is copied with that piece only.
+    let set = copy_clips(&q, &["s-1".into(), "t".into()], true).unwrap();
+    let t = set.clips.iter().find(|c| c.id == *"t").unwrap();
+    assert_eq!(t.follow.as_ref().unwrap().clip, *"c");
+}
+
+#[test]
+fn a_piece_let_go_of_its_subclip_is_one_still_and_another_camera_is_none() {
+    let film =
+        |id: &str, src: &str| json!({"id": id, "name": id, "src": src, "type": "video", "duration": 60, "fps": 25});
+    let with = |mut a: Value, b: Value| {
+        a.as_object_mut().unwrap().extend(b.as_object().unwrap().clone());
+        a
+    };
+    let open = |media: Value, clip: Value| {
+        let c = json!({"id": "c", "type": "video", "track": 1, "start": 0, "duration": 4, "in": 5,
+            "effects": {"masks": [{"shape": "ellipse", "track": track(0.1)}]}});
+        let v = json!({"name": "P", "width": 1920, "height": 1080, "fps": 25, "bins": [], "media": media, "clips": [with(c, clip),
+            {"id": "t", "type": "title", "title": "Here", "track": 3, "start": 0, "duration": 4, "in": 0, "follow": on(0)}]});
+        import_reference(&v, ImportOptions::default()).and_then(|i| i.valid()).expect("valid")
+    };
+    let part = json!({"parentMediaId": "m", "subclipIn": 5, "subclipOut": 25, "duration": 20});
+    let p = open(json!([film("m", "/f.mov"), with(film("part", "/f.mov"), part)]), json!({"mediaId": "part"}));
+    let q = free_clip(&cut_at(&p, 1.0), "s-1", CTX).unwrap().unwrap();
+    assert_eq!(q.clip("s-1").unwrap().media_id.as_deref(), Some("m"), "of the file itself now");
+    assert_eq!(found(&delete(&q, "c"), "t").as_deref(), Some("s-1"));
+
+    let angle = |id: &str| json!({"id": id, "name": id, "mediaId": id, "offset": 0, "duration": 60, "in": 0});
+    let cameras = with(film("mc", ""), json!({"multicam": {"angles": [angle("m"), angle("n")]}}));
+    let media = json!([film("m", "/f.mov"), film("n", "/g.mov"), cameras]);
+    let p = open(media, json!({"mediaId": "mc", "multicamAngle": 0}));
+    let cut = |p: &ValidProject, to: usize, t: f64, by: &str| {
+        switch_angle(p, to, true, Ctx { time: s(t), ..CTX }, &mut Ids::counter(by)).unwrap().unwrap().project
+    };
+    let q = cut(&p, 1, 1.0, "s-");
+    assert_eq!(found(&delete(&q, "c"), "t"), None, "only the other camera is left");
+    let back = cut(&q, 0, 2.0, "x-");
+    assert_eq!(found(&delete(&back, "c"), "t").as_deref(), Some("x-1"), "the same camera again");
+}
+
+#[test]
+fn a_number_that_is_none_is_refused() {
+    let with = |id: Value| {
+        let mut t = track(0.5);
+        t["id"] = id;
+        open(on(0), json!({"shape": "ellipse", "track": t}))
+    };
+    for bad in [json!(0), json!(-1), json!(1.5), json!("1"), json!(9_007_199_254_740_992u64)] {
+        let e = with(bad.clone()).expect_err("refused");
+        assert!(e.contains("its id is a number from 1"), "{bad}: {e}");
+    }
+    // At the end of the numbers there are others left.
+    let p = with(json!(9_007_199_254_740_991u64)).expect("opens");
+    let q = duplicate_clips(
+        &p,
+        &["d".into()],
+        To { same_document: true, open: &[] },
+        CTX,
+        &mut Ids::counter("q-"),
+        &mut Pasted::default(),
+    );
+    assert_eq!(ids(&q.unwrap().unwrap(), "q-1"), [Some(1)]);
 }
