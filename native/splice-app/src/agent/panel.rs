@@ -11,6 +11,7 @@ use super::keys::{Key as ApiKey, Known};
 use super::service::Service;
 use super::{Entry, Step, dollars, wire};
 use crate::app::{SpliceApp, Tab};
+use crate::icons::{self, Icon};
 use crate::theme;
 
 /// What to begin with, when nothing has been said.
@@ -51,6 +52,8 @@ pub struct View {
     focus: bool,
     /// How long the chat was when the changes asked about were last brought into view.
     shown: usize,
+    /// Whether every kept chat goes is being asked.
+    clearing: bool,
     /// Why the last message was not sent.
     trouble: Option<String>,
 }
@@ -118,10 +121,11 @@ impl SpliceApp {
                         self.agent.view.focus = true;
                     }
                 } else if ui.add_enabled(!self.agent.log().is_empty(), Button::new("New chat")).clicked() {
-                    // (What is under way is ended as Stop does: its undo step is closed.)
-                    self.stop_assistant();
-                    self.agent.new_chat();
+                    self.begin_chat();
                     self.agent.view.focus = true;
+                }
+                if !settings {
+                    self.earlier_chats(ui);
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     if settings {
@@ -138,6 +142,55 @@ impl SpliceApp {
             });
         });
         ui.add_space(2.0);
+    }
+
+    /// The project's kept chats.
+    fn earlier_chats(&mut self, ui: &mut Ui) {
+        let going = self.agent.shelf.going().map(str::to_string);
+        if self.agent.shelf.chats.is_empty() && going.is_none() {
+            return;
+        }
+        let (mut open, mut delete) = (None, None);
+        ui.menu_button("Chats", |ui| {
+            ui.set_max_width(300.0);
+            if !self.agent.shelf.chats.is_empty() {
+                ui.label(muted("Earlier chats about this project"));
+            }
+            for c in &self.agent.shelf.chats {
+                ui.push_id(c.id(), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if icons::button(ui, Icon::Remove, "Delete this chat", false).clicked() {
+                                delete = Some(c.id().to_string());
+                            }
+                            let title =
+                                Button::new(c.title()).truncate().min_size(egui::vec2(ui.available_width(), 0.0));
+                            if ui.add(title).on_hover_text(c.when()).clicked() {
+                                open = Some(c.id().to_string());
+                                ui.close();
+                            }
+                        });
+                    });
+                });
+            }
+            if let Some(id) = going {
+                ui.separator();
+                if ui.button("Delete the chat that is open").clicked() {
+                    delete = Some(id);
+                    ui.close();
+                }
+            }
+        });
+        if let Some(id) = open {
+            self.open_chat(&id);
+        }
+        if let Some(id) = delete {
+            if self.agent.shelf.going() == Some(id.as_str()) {
+                self.stop_assistant();
+                self.agent.new_chat();
+            }
+            self.agent.shelf.delete(&id);
+        }
     }
 
     // The chat.
@@ -442,6 +495,28 @@ impl SpliceApp {
         ui.separator();
         let host = self.assistant_host();
         ui.add(egui::Label::new(muted(&format!("What you write goes to {host}, with what the assistant looks up in your project: names, times, settings, captions. Pictures only when you attach a frame or allow it. Sound never."))).wrap());
+        ui.add_space(6.0);
+        let mut keep = !self.prefs.assistant.keep_none;
+        let r = ui.checkbox(&mut keep, "Keep chats on this computer");
+        if r.on_hover_text(
+            "What was said and done, for each project, in Splice's settings folder: only you can read it. No pictures.",
+        )
+        .changed()
+        {
+            self.prefs.assistant.keep_none = !keep;
+        }
+        ui.horizontal_wrapped(|ui| {
+            if !self.agent.view.clearing {
+                self.agent.view.clearing = ui.button("Delete all kept chats…").clicked();
+                return;
+            }
+            ui.label("Those of every project?");
+            let yes = ui.button("Delete them").clicked();
+            if yes {
+                self.agent.shelf.clear();
+            }
+            self.agent.view.clearing = !(yes || ui.button("Keep them").clicked());
+        });
         ui.add_space(8.0);
         self.outside_settings(ui);
         ui.add_space(8.0);
@@ -449,9 +524,9 @@ impl SpliceApp {
             let a = &self.prefs.assistant;
             let other = a.service != before.service || a.model() != before.model() || a.address() != before.address();
             if other && !self.agent.log().is_empty() {
-                // (What one model said is not another's to go on from.)
+                // (The other one is told what was said, and not in the first one's own form.)
                 self.stop_assistant();
-                self.agent.new_chat();
+                self.agent.talk.clear();
             }
             self.save_prefs();
         }

@@ -473,3 +473,80 @@ fn a_folder_is_asked_about_once_in_a_chat() {
     assert_eq!(asks(&mut h, "one more").len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// What was said is there again when the project is opened the next time, as are earlier chats; the
+/// model is told of it; and with the preference for none, nothing is kept.
+#[test]
+fn a_chat_comes_back_with_its_project() {
+    let dir = common::scratch("all-kept");
+    let (film, other) = (dir.join("film.splice"), dir.join("other.splice"));
+    let chats = dir.join("config/chats");
+    let mark = |at: f64| Says::Answer("Marking.", vec![("add_marker", json!({ "at": at, "name": "Joke" }))]);
+    let stand = Stand::start(
+        Form::Claude,
+        vec![
+            mark(0.0),
+            Says::Answer("The joke is marked.", vec![]),
+            Says::Answer("Yes.", vec![]),
+            Says::Answer("Another one.", vec![]),
+        ],
+    );
+    let texts = |a: &SpliceApp| format!("{:?}", a.agent.log());
+    let mut app = common::app(&dir);
+    talk_to(&mut app, &stand, Form::Claude);
+    app.prefs.assistant.at_once = true;
+    app.show_assistant();
+    let mut h = window(app);
+    // Said before the project had a file: kept once it has one.
+    asks(&mut h, "mark the joke");
+    assert!(!chats.exists());
+    saved(h.state_mut(), &other);
+    saved(h.state_mut(), &film);
+    (0..3).for_each(|_| h.step());
+    drop(h);
+
+    let mut app = common::app(&dir);
+    talk_to(&mut app, &stand, Form::Claude);
+    app.show_assistant();
+    app.run(Command::Open(film.clone())).expect("opened");
+    let mut h = window(app);
+    step_until(&mut h, "the chat", |a| texts(a).contains("The joke is marked."));
+    asks(&mut h, "is it there?");
+    let body = stand.asked()[2].1["messages"].to_string();
+    assert!(body.contains("earlier_chat") && body.contains("[done: ") && body.contains("mark the joke"), "{body}");
+    // It is on the list, and another begins.
+    h.state_mut().prefs.assistant.keep_none = true;
+    h.get_by_role_and_label(Role::Button, "New chat").click();
+    (0..3).for_each(|_| h.step());
+    asks(&mut h, "secret");
+    drop(h);
+    let kept = |dir: &Path| -> String {
+        let folders = std::fs::read_dir(dir).unwrap().flatten().map(|d| d.path());
+        let files = folders.flat_map(|d| std::fs::read_dir(d).unwrap().flatten().map(|f| f.path()));
+        files.map(|f| std::fs::read_to_string(f).unwrap()).collect()
+    };
+    assert!(kept(&chats).contains("is it there?") && !kept(&chats).contains("secret"), "{}", kept(&chats));
+
+    // From the list, and off it.
+    let mut app = common::app(&dir);
+    talk_to(&mut app, &stand, Form::Claude);
+    app.show_assistant();
+    app.run(Command::Open(film)).expect("opened");
+    let mut h = window(app);
+    step_until(&mut h, "the chat", |a| texts(a).contains("is it there?"));
+    h.get_by_role_and_label(Role::Button, "New chat").click();
+    (0..3).for_each(|_| h.step());
+    assert!(h.state().agent.log().is_empty());
+    h.get_by_label("Chats").click();
+    (0..3).for_each(|_| h.step());
+    h.get_by_role_and_label(Role::Button, "mark the joke").click();
+    (0..3).for_each(|_| h.step());
+    assert!(texts(h.state()).contains("The joke is marked."));
+    h.get_by_label("Chats").click();
+    (0..3).for_each(|_| h.step());
+    h.get_by_label("Delete the chat that is open").click();
+    (0..3).for_each(|_| h.step());
+    drop(h);
+    assert!(kept(&chats).matches("mark the joke").count() <= 1, "only the other project's is left: {}", kept(&chats));
+    let _ = std::fs::remove_dir_all(&dir);
+}

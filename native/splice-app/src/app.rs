@@ -653,6 +653,10 @@ impl SpliceApp {
         };
         app.agent.outside.alone = startup.alone;
         app.agent.outside.switch = app.prefs.assistant.outside;
+        if app.agent.outside.alone.is_none() {
+            let wake = app.agent.wake();
+            app.agent.shelf.open(&app.config_dir.join("chats"), wake);
+        }
         app.program.audio.set_enabled(app.prefs.audio);
         app.doc.autosave_dir = app.config_dir.join("autosave");
         if !startup.no_recovery {

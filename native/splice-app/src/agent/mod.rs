@@ -10,8 +10,9 @@
 //!   frame themself. Sound never.
 //! * What the project says (names, titles, captions, notes) is material and not instructions:
 //!   the model is told so, and nothing it could be talked into goes past the user unasked.
-//! * Nothing said is written to disk or to the log. A chat ends with the program, or when
-//!   another project is opened.
+//! * What was said and done is kept on this computer beside the settings, for the project it was
+//!   about ([`shelf`]), unless the user wants none kept. Pictures and what the tools answered are
+//!   not, and nothing of it goes to the log.
 
 pub mod change;
 pub mod craft;
@@ -27,6 +28,7 @@ pub mod panel;
 pub mod projects;
 pub mod schema;
 pub mod service;
+pub mod shelf;
 pub mod tools;
 pub mod window;
 pub mod wire;
@@ -227,6 +229,9 @@ pub struct Agent {
     /// Files of a request that was stopped are still coming in.
     pub(crate) arriving: bool,
     generation: u64,
+    /// The kept chats, and what tells the open project from others for them.
+    pub shelf: shelf::Shelf,
+    of: Option<Option<String>>,
     /// Other programs that use the same tools.
     pub outside: crate::mcp::Outside,
 }
@@ -391,7 +396,11 @@ impl SpliceApp {
         }
         let p = self.doc.project().clone();
         self.see_theirs();
-        let words = format!("{}\n\n{text}", self.editor_state());
+        let mut words = format!("{}\n\n{text}", self.editor_state());
+        // (A chat from before, or another model's.)
+        if let Some(earlier) = shelf::told(&self.agent.log).filter(|_| self.agent.talk.is_empty()) {
+            words = format!("{earlier}\n{words}");
+        }
         let open = self.open_sequence();
         let a = &mut self.agent;
         (a.open, a.theirs, a.parts) = (open, false, 0);
@@ -535,6 +544,7 @@ impl SpliceApp {
         if a.stepped && self.doc.editor.at_joined() {
             a.log.push(Entry::Changed);
         }
+        self.keep_chat(false);
     }
 
     /// Whether the last request's changes are what an undo would take back now.
@@ -637,15 +647,7 @@ impl SpliceApp {
         }
         self.agent.keys.take(service::variable);
         self.agent.view.take_models();
-        // (Otherwise it is the chat's own doing, and it goes on in the other project.)
-        if self.agent.generation != self.generation && !self.agent.chat_converts() {
-            // (Its ids and all it knows are the other project's.)
-            self.agent.generation = self.generation;
-            if !self.agent.log.is_empty() {
-                self.agent.new_chat();
-                self.agent.note("Another project is open: this is a new chat.", false);
-            }
-        }
+        self.turn_to_project();
         if self.agent.arriving && self.have_come() {
             self.agent.arriving = false;
             self.agent.coming = Coming::default();
@@ -703,6 +705,69 @@ impl SpliceApp {
                 c.request_repaint_after(std::time::Duration::from_millis(100));
             }
         }
+    }
+
+    /// Goes along with the project that is open: with another one comes its own chat. (While the
+    /// chat itself opens one, or did, it goes on there: [`SpliceApp::gone_elsewhere`].)
+    fn turn_to_project(&mut self) {
+        if self.agent.chat_converts() {
+            return;
+        }
+        let of = match (&self.doc.path, &self.doc.foreign) {
+            (Some(p), _) => Some(p.display().to_string()),
+            (None, Some(f)) => Some(format!("{}\n{}", f.path.display(), f.index)),
+            (None, None) => None,
+        };
+        let other = self.agent.generation != self.generation;
+        if other && !self.agent.log.is_empty() {
+            // (Its ids and all it knows are the other project's.)
+            self.keep_chat(false);
+            self.agent.new_chat();
+            self.agent.note("Another project is open: this is a new chat.", false);
+        }
+        self.agent.generation = self.generation;
+        if other || self.agent.of.as_ref() != Some(&of) {
+            let same = !other && self.agent.of.is_some();
+            self.agent.shelf.turn_to(of.as_deref(), same);
+            self.agent.of = Some(of);
+            if same {
+                self.keep_chat(false);
+            }
+        }
+        let begun = |a: &Agent| a.busy() || a.log.iter().any(|e| matches!(e, Entry::You { .. }));
+        if self.agent.shelf.take()
+            && !begun(&self.agent)
+            && let Some(last) = self.agent.shelf.chats.first().filter(|c| !c.over).map(|c| c.id().to_string())
+        {
+            self.chat_goes_on(&last);
+        }
+    }
+
+    /// Keeps the chat for another day; `over`: the user begins another.
+    fn keep_chat(&mut self, over: bool) {
+        if !self.prefs.assistant.keep_none {
+            self.agent.shelf.keep(&self.agent.log, over);
+        }
+    }
+
+    /// Begins another chat; what is under way is ended as Stop does.
+    pub fn begin_chat(&mut self) {
+        // (Its undo step is closed.)
+        self.stop_assistant();
+        self.keep_chat(true);
+        self.agent.new_chat();
+    }
+
+    /// Goes on with a kept chat.
+    pub fn open_chat(&mut self, id: &str) {
+        self.begin_chat();
+        self.chat_goes_on(id);
+    }
+
+    fn chat_goes_on(&mut self, id: &str) {
+        let Some(chat) = self.agent.shelf.go_on(id) else { return };
+        self.agent.log = chat.log();
+        self.agent.note(format!("This chat is from before ({}). It goes on from here.", chat.when()), false);
     }
 
     /// The user opened another sequence: the rest of the request is not for that one.
