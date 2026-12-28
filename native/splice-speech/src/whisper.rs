@@ -240,3 +240,17 @@ impl Words {
         self.out
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// What `.cargo/config.toml` asks for: built for the machine it is built on, it would end the
+    /// program on others; without AVX2 it would be many times slower.
+    #[test]
+    fn it_is_built_for_every_processor_with_avx2() {
+        let has = whisper_rs::print_system_info();
+        #[cfg(target_arch = "x86_64")]
+        assert!(has.contains("AVX2 = 1") && !has.contains("AVX512 = 1"), "{has}");
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = has;
+    }
+}

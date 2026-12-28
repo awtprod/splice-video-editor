@@ -98,7 +98,8 @@ $files = @('splice-app.exe', 'splice.exe', 'splice-audio.exe', 'splice-aaf.exe',
     'splice-nleprojects.exe', 'splice-player.exe', 'splice-braw.exe', 'splice.ico', 'README.txt', 'licenses\README.txt',
     'licenses\SPLICE-LICENSE.txt', 'licenses\NOTICE', 'licenses\THIRD-PARTY-RUST.txt', 'licenses\ffmpeg\COPYING.LGPLv2.1',
     'licenses\ffmpeg\REPLACING-FFMPEG.txt', 'licenses\ffmpeg\source\windows-time.patch', 'licenses\fonts\egui-OFL.txt',
-    'licenses\fonts\egui-UFL.txt', 'licenses\embedded\py-premiere-LICENSE.txt')
+    'licenses\fonts\egui-UFL.txt', 'licenses\embedded\py-premiere-LICENSE.txt',
+    'licenses\embedded\whisper.cpp-LICENSE.txt')
 foreach ($f in $files) { if (!(Test-Path (Join-Path $app $f))) { Fail "$f was not installed" } }
 # Splice's licence, its NOTICE and FFmpeg's LGPL, each the real text.
 foreach ($check in @(

@@ -39,6 +39,8 @@ def main() -> int:
                 "NOTICE names the copyright": "Copyright 2026 the Splice contributors"
                 in (lic / "NOTICE").read_text() if (lic / "NOTICE").is_file() else False,
                 "FFmpeg's LGPL text": "GNU LESSER GENERAL PUBLIC LICENSE" in (lic / "ffmpeg" / "COPYING.LGPLv2.1").read_text(),
+                "whisper.cpp's licence": "Permission is hereby granted"
+                in (lic / "embedded" / "whisper.cpp-LICENSE.txt").read_text(),
                 "FFmpeg's source": (lic / "ffmpeg" / "source" / "ffmpeg-8.1.3.tar.xz").is_file(),
             }
             for what, ok in checks.items():

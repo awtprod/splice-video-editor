@@ -40,3 +40,10 @@ accepted = ["BSL-1.0"]
 # Named for WebAssembly only, as in deny.toml's exceptions.
 [webpki-root-certs]
 accepted = ["CDLA-Permissive-2.0"]
+
+# The bindings to whisper.cpp, as in deny.toml's exceptions.
+[whisper-rs]
+accepted = ["Unlicense"]
+
+[whisper-rs-sys]
+accepted = ["Unlicense"]
