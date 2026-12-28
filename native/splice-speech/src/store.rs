@@ -361,8 +361,10 @@ impl Store {
         write(&self.path(of), &t.to_text()).map_err(why)?;
         let mut places = self.places();
         let name = place.to_string_lossy().into_owned();
-        places.retain(|(p, _)| *p != name);
-        places.push((name, of.name()));
+        // (What was there before stays noted: it is deleted along with this.)
+        let now = (name, of.name());
+        places.retain(|p| *p != now);
+        places.push(now);
         let over = places.len().saturating_sub(PLACES);
         places.drain(..over);
         self.put_places(&places).map_err(why)
@@ -390,7 +392,7 @@ impl Store {
         self.read(&was).ok().flatten()
     }
 
-    /// Deletes a file's transcript, also those of what it was before.
+    /// Deletes a file's transcript, also those of what was at its place before.
     pub fn delete(&self, of: &Content, place: &Path) -> Result<(), String> {
         let _alone = self.alone()?;
         let mut places = self.places();
@@ -568,8 +570,13 @@ mod tests {
             ids.push((id, f));
         }
         assert_eq!(s.kept().transcripts, 3);
-        s.delete(&ids[1].0, &ids[1].1).unwrap();
-        assert_eq!((s.read(&ids[1].0), s.kept().transcripts), (Ok(None), 2));
+        // The file was changed since: what it said before goes too.
+        std::fs::write(&ids[1].1, [7; 90]).unwrap();
+        let now = Content::of(&ids[1].1).unwrap();
+        s.write(&now, &ids[1].1, &some()).unwrap();
+        assert_eq!(s.kept().transcripts, 4);
+        s.delete(&now, &ids[1].1).unwrap();
+        assert_eq!((s.read(&now), s.read(&ids[1].0), s.kept().transcripts), (Ok(None), Ok(None), 2));
         let places = std::fs::read_to_string(d.join("kept").join(PLACES_FILE)).unwrap();
         assert!(places.contains("a.wav") && !places.contains("b.wav"), "{places}");
         std::fs::write(d.join("kept").join("x.1-2.new"), "half").unwrap();

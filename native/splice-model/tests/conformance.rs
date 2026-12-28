@@ -39,8 +39,7 @@
 //!   for a clip already past it, long enough.
 //! - **literal rate**: a literal 23.976 / 29.97 / 59.94. Eligible when the reference's logic at
 //!   exactly that float rate reproduces its outcome (to that rate's resolution, as its frames are
-//!   not whole ticks); the prediction is the same logic at the rational rate. With a fade at a
-//!   cut: the same, the fade kept.
+//!   not whole ticks); the prediction is the same logic at the rational rate.
 //! - **half-frame speed tie**, **fade at a cut**, **clip marker at a clip's edge**: an exact
 //!   boundary, where the reference's float picks a side; the prediction is computed exactly.
 //! - **separated sound**: a picture's own sound, separated, stays switched off with its clip and
@@ -895,7 +894,6 @@ const REASONS: &[&str] = &[
     "source allowance",
     "half-frame speed tie",
     "literal rate",
-    "literal rate with a fade at a cut",
     "fade at a cut",
     "separated sound",
     "clip marker at a clip's edge",
@@ -1100,31 +1098,7 @@ fn predict(r: &Record) -> Vec<(&'static str, Expect)> {
     // splice-model's outcome is the same logic at the rational rate, exactly; with a trim or a
     // source allowance as above, on that cause's timeline.
     if literal_rate(r.ref_fps).is_some() && !r.history() && literal_reproduces(r) {
-        let fade = fade_patch(r);
-        if fade.is_empty() {
-            out.push(("literal rate", oracle_expect(r, r.oracle.as_deref().expect("rational reference outcome"))));
-        } else if let Some(p) = r.oracle.as_deref().and_then(|v| v.get("accepted")) {
-            // The reference's logic bakes the fade at the rational rate too: keep it, as
-            // splice-model does.
-            let mut keep = p.clone();
-            let before = export_reference(r.before);
-            for (path, _) in &fade {
-                if let Some((id, _)) = clip_field(path)
-                    && let Some(b) = before["clips"].as_array().and_then(|clips| clips.iter().find(|c| c["id"] == id))
-                    && let Some(c) =
-                        keep["clips"].as_array_mut().and_then(|clips| clips.iter_mut().find(|c| c["id"] == id))
-                {
-                    for field in ["fadeIn", "keyframes"] {
-                        if let Some(value) = b.get(field) {
-                            c[field] = value.clone();
-                        } else if let Some(object) = c.as_object_mut() {
-                            object.shift_remove(field);
-                        }
-                    }
-                }
-            }
-            out.push(("literal rate with a fade at a cut", Expect::RawState(Arc::new(canonical(keep, &r.known)))));
-        }
+        out.push(("literal rate", oracle_expect(r, r.oracle.as_deref().expect("rational reference outcome"))));
     }
     // A clip marker with the playhead exactly on a clip's edge: whether that clip is under the
     // playhead is the reference's float's call. splice-model puts the same marker on the clip it
