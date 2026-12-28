@@ -18,7 +18,7 @@ use splice_model::schema::{
     MediaKind, SourceMarks, TrackKind, Transition,
 };
 use splice_model::transition::TransitionStyle;
-use splice_model::{ClipId, FrameRate, Time, ValidProject};
+use splice_model::{ClipId, FrameRate, Time, ValidProject, timecode};
 
 use super::fields;
 use super::schema::{choice, flag, list, merge, number, object, or_null, seconds, text, whole};
@@ -565,18 +565,36 @@ pub fn tools() -> Vec<Tool> {
         tool(
             "reduce_noise",
             "Takes picture noise (from high ISO, low light) out of a clip, or stops. The noise is measured in the background. For noise in the sound use set_sound_effects.",
-            object(&[("clip", clip()), ("on", flag("On, or off."))], &["clip", "on"]),
-            |app, a| {
-                let id = clip_of(app.doc.project(), &a["clip"])?;
-                app.run(Command::SwitchDenoise(id, a["on"] == true))?;
-                done()
-            },
+            object(
+                &[
+                    ("clip", clip()),
+                    ("on", flag("On, or off.")),
+                    ("brightness", number(0.0, 300.0, "Percent of what was measured to take out; 100 unless set.")),
+                    ("colors", number(0.0, 300.0, "The same of the noise in the colours.")),
+                    ("frames", whole(0, 2, "How many before and after are averaged in; 1 unless set.")),
+                    ("measure_again", flag("After it was trimmed, or its file replaced.")),
+                ],
+                &["clip", "on"],
+            ),
+            reduce_noise,
             |p, a| {
-                format!(
+                let mut said = format!(
                     "{} picture noise in {}",
                     if a["on"] == true { "Reduce" } else { "Stop reducing" },
                     these(p, &a["clip"])
-                )
+                );
+                for (k, what) in [("brightness", "% in the brightness"), ("colors", "% in the colours")] {
+                    if let Some(n) = a[k].as_f64() {
+                        said += &format!(", {n:.0} {what}");
+                    }
+                }
+                if let Some(n) = a["frames"].as_u64() {
+                    said += &format!(", with {n} frames before and after");
+                }
+                if a["measure_again"] == true {
+                    said += ", measured again";
+                }
+                said
             },
         ),
         tool(
@@ -833,6 +851,12 @@ pub fn tools() -> Vec<Tool> {
                     ("clip", clip()),
                     ("text", text("Its words.")),
                     ("length", seconds("Seconds.")),
+                    (
+                        "look",
+                        text(
+                            "A whole look, before `style`: Plain, Lower third, Centre title, Caption, Name and role, Title and subtitle, Place and date, or one of get_project's savedTitleLooks.",
+                        ),
+                    ),
                     ("style", fields::title_style()),
                 ],
                 &["clip"],
@@ -840,13 +864,19 @@ pub fn tools() -> Vec<Tool> {
             |app, a| {
                 let p = app.doc.project().clone();
                 let id = clip_of(&p, &a["clip"])?;
+                if let Some(name) = a["look"].as_str() {
+                    app.run(Command::TitleLook(id.clone(), name.into()))?;
+                }
                 app.run(Command::SetTitle(id.clone(), Box::new(title(a))))?;
                 if let Some(t) = time_of(&p, &a["length"])? {
                     app.run(Command::TitleLength(id, p.frame_rate.frame_round(t).max(1)))?;
                 }
                 done()
             },
-            |p, a| format!("Change the title {}", these(p, &a["clip"])),
+            |p, a| match a["look"].is_string() {
+                true => format!("Put the look “{}” on the title {}", said(&a["look"]), these(p, &a["clip"])),
+                false => format!("Change the title {}", these(p, &a["clip"])),
+            },
         ),
         tool(
             "add_captions",
@@ -1115,12 +1145,14 @@ pub fn tools() -> Vec<Tool> {
         ),
         tool(
             "set_sequence",
-            "Changes the sequence's size or frame rate: 1080 by 1920 for an upright video. Clips are fitted into the new frame; set_picture's scale fills it.",
+            "Changes the sequence's size, frame rate or timecode: 1080 by 1920 for an upright video. Clips are fitted into the new frame; set_picture's scale fills it.",
             object(
                 &[
                     ("width", whole(16, 8192, "Pixels, even.")),
                     ("height", whole(16, 8192, "Pixels, even.")),
                     ("frames_per_second", number(1.0, 240.0, "Like 23.976, 25 or 29.97.")),
+                    ("start_timecode", text("The first frame's label, like 10:00:00:00.")),
+                    ("drop_frame", flag("Drop-frame timecode; at 29.97 and 59.94 only.")),
                 ],
                 &[],
             ),
@@ -1139,13 +1171,38 @@ pub fn tools() -> Vec<Tool> {
                         s = s.at_rate(rate);
                     }
                 }
+                let start = a["start_timecode"].as_str();
+                let drop = a["drop_frame"].as_bool();
+                let drop = drop.or(start.filter(|t| t.contains(';')).map(|_| true)).unwrap_or(s.drop_frame);
+                if start.is_some() || drop != s.drop_frame {
+                    // (The same label, counted the other way, unless there is another.)
+                    let now = timecode::format(s.start_timecode, s.rate, s.drop_frame);
+                    s.drop_frame = drop;
+                    if !drop || s.rate.is_drop_frame_rate() {
+                        let start = timecode::parse(start.unwrap_or(&now), s.rate, drop);
+                        s.start_timecode = start.map_err(|e| e.to_string())?;
+                    }
+                }
                 app.run(Command::Clip(ClipEdit::Sequence(Box::new(s))))?;
                 done()
             },
             |p, a| {
                 let n = |k: &str, was: u32| a[k].as_u64().unwrap_or(u64::from(was));
-                let fps = a["frames_per_second"].as_f64().unwrap_or(p.frame_rate.as_f64());
-                format!("Make the sequence {} by {} at {fps:.3} fps", n("width", p.width), n("height", p.height))
+                let mut parts = Vec::new();
+                if ["width", "height", "frames_per_second"].iter().any(|k| !a[*k].is_null()) {
+                    let fps = a["frames_per_second"].as_f64().unwrap_or(p.frame_rate.as_f64());
+                    let (w, h) = (n("width", p.width), n("height", p.height));
+                    parts.push(format!("make the sequence {w} by {h} at {fps:.3} fps"));
+                }
+                if a["start_timecode"].is_string() {
+                    parts.push(format!("begin its timecode at {}", said(&a["start_timecode"])));
+                }
+                match a["drop_frame"].as_bool() {
+                    Some(true) => parts.push("count it as drop-frame".into()),
+                    Some(false) => parts.push("count it as non-drop-frame".into()),
+                    None => {}
+                }
+                if parts.is_empty() { "Leave the sequence as it is".into() } else { capital(&parts.join(", and ")) }
             },
         ),
     ]
@@ -1551,6 +1608,33 @@ fn taken_away(changes: &Value, name: &str) -> bool {
         }
     }
     false
+}
+
+fn reduce_noise(app: &mut SpliceApp, a: &Value) -> Run {
+    let id = clip_of(app.doc.project(), &a["clip"])?;
+    let on = a["on"] == true;
+    let kept = |k: &str| a[k].as_f64();
+    let sets = ["brightness", "colors", "frames"].map(kept);
+    if !on && (sets.iter().any(Option::is_some) || a["measure_again"] == true) {
+        return Err("Off, it takes nothing out: strengths and measuring are for on.".into());
+    }
+    app.run(Command::SwitchDenoise(id.clone(), on))?;
+    if sets.iter().any(Option::is_some) {
+        let mut fx = ClipFx::of(app.doc.project().clip(&id).ok_or("That clip is gone.")?);
+        let d = fx.denoise.get_or_insert_with(Default::default);
+        let [luma, color, frames] = sets;
+        for (now, to, usual) in [(&mut d.luma, luma, 100.0), (&mut d.color, color, 100.0), (&mut d.frames, frames, 1.0)]
+        {
+            if to.is_some() {
+                *now = to.filter(|v| *v != usual);
+            }
+        }
+        app.run(Command::SetFx(id.clone(), Box::new(fx)))?;
+    }
+    if a["measure_again"] == true {
+        app.run(Command::MeasureNoise(id))?;
+    }
+    done()
 }
 
 fn stabilize(app: &mut SpliceApp, a: &Value) -> Run {

@@ -46,7 +46,7 @@ pub(super) fn in_full(app: &mut SpliceApp, tool: &Tool, a: &Value) -> Option<Str
             Some(format!("{}: {}", says(app, a), files.join(", ")))
         }
         "export_aaf" if a["copy_sound"] == true => {
-            let folder = path()?.with_file_name(super::projects::sound_folder(&path()?));
+            let folder = path()?.with_file_name(crate::turnovers::sound_folder(&path()?));
             Some(format!("{}, and its sound as WAVs into the new folder {}", says(app, a), at(&folder)))
         }
         "save_project" => {

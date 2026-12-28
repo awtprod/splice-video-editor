@@ -24,6 +24,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use splice_model::edit::session::Editor;
 
 use crate::agent::http::Wake;
 use crate::agent::tools::{self, Did, Kind, Measure, Tool};
@@ -136,9 +137,12 @@ impl Own {
         self.leave(Left { at: now.clone(), steps: was.steps + u64::from(step), undone: 0 });
     }
 
-    /// Whether all `steps` steps of a sequence that is now at `state` are theirs.
-    pub(crate) fn made_all(&self, state: &Arc<()>, steps: usize) -> bool {
-        steps == 0 || self.at(state).is_some_and(|l| l.steps >= steps as u64)
+    /// Whether all that was done in a sequence since it was opened is theirs. (Of steps that can
+    /// no longer be undone nobody knows.)
+    pub(crate) fn made_all(&self, sequence: &Editor) -> bool {
+        let steps = sequence.undo_depth();
+        let theirs = || self.at(sequence.state()).is_some_and(|l| l.steps >= steps as u64);
+        !sequence.has_forgotten() && (steps == 0 || theirs())
     }
 
     fn at(&self, state: &Arc<()>) -> Option<&Left> {
@@ -350,9 +354,9 @@ impl SpliceApp {
                         Later::Measuring(what) => self.stop_measuring(what),
                         Later::Seen(_) | Later::Exporting(_) | Later::Once(..) | Later::Converting(_) => {
                             if let Later::Converting(asked) = &later
-                                && let Some(Err(e)) = self.stop_converting(asked)
+                                && self.stop_converting(asked)
                             {
-                                self.notify_failure(format!("Another program: {e}"));
+                                self.agent.finishing = Some(None);
                             }
                             self.agent.outside.own.acting = false;
                             continue;
@@ -437,8 +441,8 @@ impl SpliceApp {
             let e = format!("The user has not allowed pictures to be shown. {how} Work with measure_picture.");
             return self.outside_did(&job, Err(e));
         }
-        if tools::always_asked(self, job.tool, &job.args) {
-            let e = "Only the user switches autosaving off or has it done less often, and lays the panels out anew: in Splice, under Preferences and in the Window menu. Nothing was done.";
+        if tools::users_own(self, job.tool, &job.args) {
+            let e = "Nothing was done: only the user changes the shortcuts, ripple mode, snapping, linked selection, the razor and how the panels are laid out, and has work kept less often. They do that in Splice: the timeline's buttons, Preferences, the Window menu.";
             return self.outside_did(&job, Err(e.into()));
         }
         let changes = matches!(kind, Kind::Change | Kind::Files);

@@ -201,14 +201,10 @@ impl Job {
         Job { what, rx, turn, for_tool: false }
     }
 
-    /// Stops it, or (`Some`) gives what came of it where it was already writing: that is waited
-    /// for, at most `patience`.
-    pub fn stop(&self, patience: std::time::Duration) -> Option<Outcome> {
-        if self.turn.stop() {
-            return None;
-        }
-        let late = || Outcome::Failed(format!("{}: it was still being written when it was stopped.", self.what));
-        Some(self.wait(patience).unwrap_or_else(late))
+    /// Stops it: nothing will be written. Not (`false`) where it is already writing, which it
+    /// finishes.
+    pub fn stop(&self) -> bool {
+        self.turn.stop()
     }
 
     /// The outcome, once finished (a worker that stopped without one is reported as failed).
@@ -679,6 +675,11 @@ pub struct AafSettings {
     pub this_sequence: bool,
     /// Nothing is replaced, the sound's folder is made new, and no question is asked (a tool's).
     pub only_new: bool,
+    /// The sound's folder where `media_folder` is taken, and what may be replaced in it.
+    pub place: Option<crate::turnovers::Place>,
+    /// The folder the dialog last asked about, and the one the user said yes to.
+    pub asked_folder: Option<String>,
+    pub agreed_folder: Option<String>,
 }
 
 impl AafSettings {
@@ -686,18 +687,22 @@ impl AafSettings {
     pub fn new(name: &str, folder: &Path, rate: splice_model::FrameRate) -> AafSettings {
         let stem: String =
             name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+        let path = folder.join(format!("{}.aaf", if stem.is_empty() { "turnover" } else { &stem }));
         AafSettings {
-            path: folder.join(format!("{}.aaf", if stem.is_empty() { "turnover" } else { &stem })),
+            media_folder: crate::turnovers::sound_folder(&path),
+            path,
             consolidate: false,
             handle_frames: rate.frame_round(Time::from_secs(2)),
             fades: Fades::Transition,
             sample_rate: 48_000,
-            media_folder: "Audio Files".into(),
             range: None,
             replace: None,
             asked: None,
             this_sequence: false,
             only_new: false,
+            place: None,
+            asked_folder: None,
+            agreed_folder: None,
         }
     }
 }
@@ -739,14 +744,16 @@ pub fn turnover_in_turn(
     }
     // A file that appeared since the user chose the name is never replaced unasked.
     let agreed = s.replace.as_ref().is_some_and(|r| crate::guard::same_file(r, &s.path));
+    let agreed = agreed && !s.only_new;
+    let earlier = s.place.as_ref().and_then(|p| p.earlier.as_ref());
+    let media_folder = s.place.as_ref().map_or(&s.media_folder, |p| &p.folder);
     let (cancelled, ready) = (|| turn.stopped(), || turn.place());
     let hooks = splice_aaf::consolidate::Hooks {
         cancelled: Some(&cancelled),
         before_publish: Some(&ready),
-        only_new: match (s.only_new, agreed) {
-            (true, _) => OnlyNew::All,
-            (false, true) => OnlyNew::No,
-            (false, false) => OnlyNew::This(s.path.clone()),
+        only_new: OnlyNew::But {
+            files: earlier.into_iter().flatten().chain(agreed.then_some(&s.path)).cloned().collect(),
+            folder: earlier.is_none(),
         },
         ..Default::default()
     };
@@ -758,16 +765,15 @@ pub fn turnover_in_turn(
             &json,
             &export,
             folder,
-            &s.media_folder,
+            media_folder,
             Some(&s.path),
             &splice_aaf::consolidate::AudioSource,
         )
         .map_err(|e| e.0)?;
         let mut files = vec![name];
         files.extend(
-            wavs.iter().map(|w| {
-                format!("{}/{}", s.media_folder, w.file_name().map(|n| n.to_string_lossy()).unwrap_or_default())
-            }),
+            wavs.iter()
+                .map(|w| format!("{media_folder}/{}", w.file_name().map(|n| n.to_string_lossy()).unwrap_or_default())),
         );
         Ok(TurnoverReport { aaf: s.path.clone(), wavs, text: turnover::report_text(&plan, &files) })
     } else {
@@ -786,10 +792,10 @@ pub fn turnover_in_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
-    /// Stopped before it writes, a job writes nothing; stopped while it does, it is waited for,
-    /// and what came of it is there.
+    /// Stopped before it writes, a job writes nothing; one that writes is not stopped, and what
+    /// came of it is there.
     #[test]
     fn a_job_is_stopped_until_it_begins_to_write() {
         let long = Duration::from_secs(20);
@@ -801,7 +807,7 @@ mod tests {
             let _ = tell.send((may.is_ok(), turn.stopped()));
             Outcome::Failed("never seen".into())
         });
-        assert!(job.stop(long).is_none(), "nothing came of it");
+        assert!(job.stop());
         go.send(()).unwrap();
         assert_eq!(wrote.recv_timeout(long), Ok((false, true)));
 
@@ -814,19 +820,7 @@ mod tests {
             Outcome::Failed("written".into())
         });
         writes.recv_timeout(long).unwrap();
-        assert!(matches!(job.stop(long), Some(Outcome::Failed(e)) if e == "written"));
-
-        // And not for ever.
-        let (tell, writes) = channel();
-        let job = Job::stoppable("c", move |turn| {
-            turn.place().unwrap();
-            let _ = tell.send(());
-            std::thread::sleep(Duration::from_secs(3));
-            Outcome::Failed("late".into())
-        });
-        writes.recv_timeout(long).unwrap();
-        let began = Instant::now();
-        assert!(matches!(job.stop(Duration::from_millis(50)), Some(Outcome::Failed(e)) if e.contains("still")));
-        assert!(began.elapsed() < Duration::from_secs(2));
+        assert!(!job.stop() && !job.stop());
+        assert!(matches!(job.wait(long), Some(Outcome::Failed(e)) if e == "written"));
     }
 }

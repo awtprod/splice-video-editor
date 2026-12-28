@@ -47,10 +47,8 @@ pub enum OnlyNew {
     /// An earlier turnover's files are replaced.
     #[default]
     No,
-    /// This file is written only where nothing has its name.
-    This(PathBuf),
-    /// Every file is, and the media folder is made new.
-    All,
+    /// Only these are replaced; `folder`: the media folder is made new.
+    But { files: Vec<PathBuf>, folder: bool },
 }
 
 pub struct Staging {
@@ -155,7 +153,9 @@ impl Staging {
         let mut locks = Vec::new();
         let result = (|| -> Result<(), String> {
             let mut folders = Vec::new();
-            if self.only_new == OnlyNew::All && files.iter().any(|(s, _)| s.starts_with(&self.media)) {
+            if matches!(self.only_new, OnlyNew::But { folder: true, .. })
+                && files.iter().any(|(s, _)| s.starts_with(&self.media))
+            {
                 let own = self.folder.join(&self.media_folder);
                 std::fs::create_dir(&own).map_err(|e| match e.kind() {
                     std::io::ErrorKind::AlreadyExists => taken(&own),
@@ -213,8 +213,7 @@ impl Staging {
                 }
                 let kept = match &self.only_new {
                     OnlyNew::No => false,
-                    OnlyNew::This(p) => p == destination,
-                    OnlyNew::All => true,
+                    OnlyNew::But { files, .. } => !files.contains(destination),
                 };
                 if kept && existing.is_some() {
                     return Err(taken(destination));

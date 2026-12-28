@@ -436,7 +436,8 @@ fn the_window_and_the_preferences_are_set() {
     talk_to(&mut app, &stand, Form::Claude);
     app.prefs.assistant.at_once = true;
     let mut h = window(app);
-    asks(&mut h, "set it up");
+    let asked = asks(&mut h, "set it up");
+    assert_eq!(asked.len(), 2, "a panel, snapping and a shortcut, whatever was said of changes: {asked:?}");
     did(&stand, 0, 0);
     assert!(h.state().assistant_alone(), "in a column of its own");
     let (list, failed) = told(&stand, 2, 0);

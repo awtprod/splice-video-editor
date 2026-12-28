@@ -230,13 +230,26 @@ pub fn tools() -> Vec<Tool> {
         Tool {
             name: "manage_look",
             kind: Kind::Files,
-            about: "Renames or deletes one of the user's saved looks (get_project lists them). Clips that have it keep their colour. Deleting cannot be undone.",
+            about: "Renames or deletes one of the user's saved looks, or deletes a title look (get_project lists them). Clips that have it keep it. Deleting cannot be undone.",
             schema: object(
-                &[("name", text("The look.")), ("rename_to", text("Its new name.")), ("delete", flag("Delete it."))],
+                &[
+                    ("name", text("The look.")),
+                    ("rename_to", text("Its new name.")),
+                    ("delete", flag("Delete it.")),
+                    ("title", flag("A title look, not one for colour.")),
+                ],
                 &["name"],
             ),
             run: |app, a| {
                 let name = a["name"].as_str().unwrap_or_default().to_string();
+                if a["title"] == true {
+                    title_looks(app)?;
+                    if a["delete"] != true || a["rename_to"].is_string() {
+                        return Err("A title look can only be deleted: save it under another name first.".into());
+                    }
+                    app.run(Command::DeleteTitleLook(name))?;
+                    return Ok(Did::Said("Done.".into()));
+                }
                 app.read_looks();
                 if !app.looks().iter().any(|l| l.name == name) {
                     return Err(format!("There is no saved look “{name}”: get_project lists them."));
@@ -250,8 +263,9 @@ pub fn tools() -> Vec<Tool> {
             },
             says: |_, a| {
                 let of = |k: &str| short(a[k].as_str().unwrap_or("?"));
+                let title = if a["title"] == true { "title " } else { "" };
                 match a["delete"] == true {
-                    true => format!("Delete the saved look “{}” for good", of("name")),
+                    true => format!("Delete the saved {title}look “{}” for good", of("name")),
                     false => format!("Rename the saved look “{}” to “{}”", of("name"), of("rename_to")),
                 }
             },
@@ -269,6 +283,16 @@ pub fn tools() -> Vec<Tool> {
             says: |p, a| format!("Put the text in {} into {}", shown(&a["path"]), these(p, &a["clip"])),
         },
     ]
+}
+
+/// The title looks are in the preferences, which are left alone where there is no window.
+pub(super) fn title_looks(app: &SpliceApp) -> Result<(), String> {
+    match app.agent.outside.alone {
+        None => Ok(()),
+        Some(_) => {
+            Err("Title looks are among the user's preferences: only in Splice's window can they be changed.".into())
+        }
+    }
 }
 
 /// A field and its value in words.

@@ -20,6 +20,7 @@ use crate::commands::Command;
 use crate::dialogs::{Dialog, Then};
 use crate::interchange::{AafSettings, Fades, Inspected, OpenAs, Outcome};
 use crate::timeline_io::{ResolveSave, TimelineExport};
+use crate::turnovers::sound_folder;
 
 /// What is asked of a worker or of the program's own question, and what its answer is to become.
 #[derive(Default)]
@@ -30,8 +31,8 @@ pub struct Asked {
     discard: bool,
     /// The sequence or timeline to open of a project that holds several.
     sequence: Option<String>,
-    /// A save to Resolve that is being checked: it is saved when that is well.
-    resolve: Option<Box<ResolveSave>>,
+    /// A save to Resolve that is being checked, and of which project: it is saved when that is well.
+    resolve: Option<(Box<ResolveSave>, u64)>,
     /// What is opened once nothing of the user's is in the way.
     next: Option<Then>,
     /// What the user is asked about: whether unsaved work goes for this.
@@ -57,8 +58,8 @@ impl Asked {
     }
 }
 
-/// How long is waited, at a stop, for a file that is just being put in its place.
-const PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+/// What is told where the user was quicker.
+const OTHER: &str = "The user opened another project meanwhile, so nothing else was opened.";
 
 /// What another program is told that would have unsaved work given up.
 const UNSAVED: &str = "The open project has changes that are not saved, so it stays open: save_project first.";
@@ -235,6 +236,7 @@ fn open(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     if app.interchange.is_some() {
         return Err("Another project is being read or written just now. Try again when that is done.".into());
     }
+    app.agent.opened = None;
     let outside = app.agent.outside.acts();
     if app.doc.dirty() && outside && a["discard_changes"] != true {
         return Err(UNSAVED.into());
@@ -346,11 +348,6 @@ fn export_aaf(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     Ok(Asked::work(app))
 }
 
-/// The folder beside a new .aaf for its sound: its own, so that it can be nobody else's.
-pub(super) fn sound_folder(aaf: &Path) -> String {
-    format!("{} Audio Files", aaf.file_stem().unwrap_or_default().to_string_lossy())
-}
-
 fn save_to_resolve(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     let said = |k: &str| a[k].as_str().unwrap_or_default().trim().to_string();
     path_of(&a["library"])?;
@@ -369,7 +366,7 @@ fn save_to_resolve(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     };
     app.start_resolve_save(&s, false)?;
     app.its_job();
-    Ok(Did::Converting(Box::new(Asked { resolve: Some(Box::new(s)), ..Default::default() })))
+    Ok(Did::Converting(Box::new(Asked { resolve: Some((Box::new(s), app.generation)), ..Default::default() })))
 }
 
 /// Which of a project's sequences is meant, or what the model is told of them.
@@ -408,9 +405,19 @@ impl SpliceApp {
         if self.doc.dirty() && !asked.discard {
             return Err(UNSAVED.into());
         }
-        self.run(then.command().ok_or("That cannot be opened.")?)?;
+        let was = self.generation;
+        let ran = self.run(then.command().ok_or("That cannot be opened.")?);
+        self.it_opened(was);
+        ran?;
         self.its_job();
         Ok(())
+    }
+
+    /// Notes that a tool put another project in place of that one, if it did.
+    fn it_opened(&mut self, was: u64) {
+        if self.generation != was {
+            self.agent.opened = Some(self.generation);
+        }
     }
 
     /// The job that was just begun is a tool's: what comes of it is the answer to the call.
@@ -421,8 +428,10 @@ impl SpliceApp {
     /// Runs a command that waited, which may be what the user was asked about for a tool.
     pub(crate) fn run_waiting(&mut self, c: Command) -> Result<(), String> {
         let its = self.interchange.is_none() && self.agent.asked_to_leave().is_some_and(|t| t.is(&c));
+        let was = self.generation;
         let ran = self.run(c);
         if its {
+            self.it_opened(was);
             self.its_job();
             self.agent.refused = ran.as_ref().err().cloned();
         }
@@ -447,8 +456,9 @@ impl SpliceApp {
     }
 
     /// Ends what a tool began and nobody waits for any more: another project does not take the
-    /// open one's place, and a file is written only where that had begun. What came of that.
-    pub(crate) fn stop_converting(&mut self, asked: &Asked) -> Option<Result<String, String>> {
+    /// open one's place, and a file is written only where that had begun. In that case (`true`) it
+    /// goes on, and what comes of it is taken in later ([`SpliceApp::finished`]).
+    pub(crate) fn stop_converting(&mut self, asked: &Asked) -> bool {
         if let Some(then) = &asked.question {
             self.pending.retain(|c| !then.is(c));
             match &self.dialog {
@@ -459,11 +469,22 @@ impl SpliceApp {
                 _ => {}
             }
         }
-        let job = self.interchange.take_if(|j| j.for_tool)?;
-        let Some(outcome) = job.stop(PATIENCE) else {
-            self.no_longer_opening();
-            return None;
-        };
+        match self.interchange.as_ref().filter(|j| j.for_tool) {
+            None => false,
+            Some(j) if !j.stop() => true,
+            Some(_) => {
+                self.interchange = None;
+                self.no_longer_opening();
+                false
+            }
+        }
+    }
+
+    /// What came of work that nobody waits for any more, once it is done: the document hears of
+    /// it as of any other.
+    pub(super) fn finished(&mut self) -> Option<Result<String, String>> {
+        let outcome = self.interchange.as_ref().filter(|j| j.for_tool)?.take()?;
+        self.interchange = None;
         let saved = match outcome {
             Outcome::ResolveSaved(Err(e), ..) | Outcome::Turnover(Err(e)) => return Some(Err(e)),
             Outcome::ResolveSaved(..) => "The new Resolve project was saved.",
@@ -483,8 +504,13 @@ impl SpliceApp {
     /// What came of it, or itself while it is not done. (Nothing is read from a dialog, nor is
     /// one closed: those that are open are the user's.)
     pub(crate) fn converted(&mut self, mut asked: Box<Asked>) -> Result<Result<Seen, String>, Box<Asked>> {
+        let left = asked.leaves.is_some_and(|was| was != self.generation);
         if let Some(outcome) = self.interchange.as_ref().filter(|j| j.for_tool).and_then(|j| j.take()) {
             self.interchange = None;
+            if left {
+                self.no_longer_opening();
+                return Ok(Err(OTHER.into()));
+            }
             let outcome = match outcome {
                 Outcome::Inspected(Ok(found)) => match chosen(&found, asked.sequence.as_deref()) {
                     Ok(i) => {
@@ -497,7 +523,10 @@ impl SpliceApp {
                 Outcome::Turnover(Err(e)) => return Ok(Err(format!("The turnover was not written. {e}"))),
                 other => other,
             };
-            let told = match self.interchange_done(outcome) {
+            let was = self.generation;
+            let done = self.interchange_done(outcome);
+            self.it_opened(was);
+            let told = match done {
                 Err((title, why)) => return Ok(Err(format!("{title}: {why}"))),
                 // (Files of that name are there: here that is an answer, no question.)
                 Ok(Some(Dialog::TimelineExport(_, Some(why)))) => {
@@ -510,11 +539,10 @@ impl SpliceApp {
             };
             return Ok(Ok(self.told_of(&asked, told)));
         }
-        let left = asked.leaves.is_some_and(|was| was != self.generation);
+        if left && self.agent.opened != Some(self.generation) {
+            return Ok(Err(OTHER.into()));
+        }
         if let Some(then) = &asked.next {
-            if left {
-                return Ok(Err("The user opened another project meanwhile, so nothing else was opened.".into()));
-            }
             // (A dialog of the user's is not put aside for the question or the notice.)
             if self.dialog.is_some() || self.interchange.is_some() || self.leaving() {
                 return Err(asked);
@@ -573,8 +601,12 @@ impl SpliceApp {
         };
         if !done
             && said["ok"] == true
-            && let Some(mut s) = asked.resolve.take()
+            && let Some((mut s, of)) = asked.resolve.take()
         {
+            if of != self.generation {
+                let e = "The user opened another project before this was saved to Resolve, so it was not saved.";
+                return Ok(Err(e.into()));
+            }
             s.checked = Some((request, Ok(said)));
             return match self.start_resolve_save(&s, true) {
                 Ok(()) => {

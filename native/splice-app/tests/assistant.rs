@@ -768,6 +768,28 @@ fn every_editing_tool_does_its_work() {
     go(&mut app, "stabilize", json!({ "clip": v[1], "on": true, "smoothing": 30 }));
     go(&mut app, "stabilize", json!({ "clip": v[1], "on": false }));
     go(&mut app, "reduce_noise", json!({ "clip": v[1], "on": true }));
+    // How strongly, and over how many frames; what is not said stays, and the usual is no number.
+    let noise = |app: &SpliceApp| app.doc.project().clip(v[1].as_str()).unwrap().denoise.clone().unwrap();
+    go(&mut app, "reduce_noise", json!({ "clip": v[1], "on": true, "brightness": 150, "frames": 2 }));
+    go(&mut app, "reduce_noise", json!({ "clip": v[1], "on": true, "colors": 0, "frames": 1 }));
+    let d = noise(&app);
+    assert_eq!((d.luma, d.color, d.frames, d.enabled), (Some(150.0), Some(0.0), None, None));
+    // Measured again, what was measured is forgotten first.
+    let mut fx = splice_app::effects::ClipFx::of(app.doc.project().clip(v[1].as_str()).unwrap());
+    fx.denoise.as_mut().unwrap().noise = Some(splice_model::denoise::Noise {
+        luma: 2.0,
+        luma_grain: 80.0,
+        color: 1.0,
+        color_grain: 80.0,
+        levels: [1.0; 5],
+        ..Default::default()
+    });
+    app.run(Command::SetFx(v[1].as_str().into(), Box::new(fx))).unwrap();
+    assert!(noise(&app).noise.is_some());
+    go(&mut app, "reduce_noise", json!({ "clip": v[1], "on": true, "measure_again": true }));
+    assert_eq!((noise(&app).noise, noise(&app).luma), (None, Some(150.0)));
+    let off = try_call(&mut app, "reduce_noise", &json!({ "clip": v[1], "on": false, "brightness": 50 }));
+    assert!(off.is_err() && noise(&app).enabled.is_none(), "{off:?}");
     go(&mut app, "reduce_noise", json!({ "clip": v[1], "on": false }));
     go(&mut app, "add_adjustment", json!({ "at": 0.0, "length": 1.0 }));
 
@@ -887,6 +909,23 @@ fn every_editing_tool_does_its_work() {
     assert_eq!(app.doc.project().timecode().start, 30 * 3600);
     go(&mut app, "set_sequence", json!({ "width": 720 }));
     assert_eq!(app.doc.project().timecode().start, 30 * 3600);
+    // The label of the first frame, and how it is counted: drop-frame only where there is such a thing.
+    let timecode = |app: &SpliceApp| (app.doc.project().timecode().start, app.doc.project().timecode().drop_frame);
+    go(&mut app, "set_sequence", json!({ "start_timecode": "10:00:00:00" }));
+    assert_eq!(timecode(&app), (30 * 36_000, false));
+    for a in
+        [json!({ "drop_frame": true }), json!({ "start_timecode": "10:00:00;00" }), json!({ "start_timecode": "x" })]
+    {
+        let e = try_call(&mut app, "set_sequence", &a);
+        assert!(e.is_err() && timecode(&app) == (30 * 36_000, false), "{a}: {e:?}");
+    }
+    go(&mut app, "set_sequence", json!({ "frames_per_second": 29.97, "drop_frame": true }));
+    let drop = splice_model::timecode::parse("10:00:00;00", app.doc.project().frame_rate, true).unwrap();
+    assert_eq!(timecode(&app), (drop, true), "the label stays");
+    go(&mut app, "set_sequence", json!({ "drop_frame": false }));
+    assert_eq!(timecode(&app), (30 * 36_000, false));
+    go(&mut app, "set_sequence", json!({ "start_timecode": "10:00:00;00" }));
+    assert_eq!(timecode(&app), (drop, true));
 
     assert!(refused.borrow().is_empty(), "{:#?}", refused.borrow());
     let all: std::collections::HashSet<&str> =

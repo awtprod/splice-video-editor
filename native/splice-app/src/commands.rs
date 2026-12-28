@@ -125,6 +125,11 @@ pub enum Command {
     SetTitle(ClipId, Box<splice_model::edit::titles::TitlePatch>),
     /// The text of a file put in a title.
     TitleText(ClipId, PathBuf),
+    /// Puts the look of that name ([`crate::title_looks`]) on a title; the text stays.
+    TitleLook(ClipId, String),
+    /// Keeps a title's look in the preferences (over the one of that name), or takes one away.
+    SaveTitleLook(ClipId, String),
+    DeleteTitleLook(String),
     /// A title made this many frames long.
     TitleLength(ClipId, i64),
     /// A picture's position, percent from the frame's middle (a keyframe at the playhead for what
@@ -675,6 +680,12 @@ impl SpliceApp {
                 done?;
             }
             Command::TitleText(id, path) => self.load_title_text(&id, &path)?,
+            Command::TitleLook(id, name) => self.put_title_look(id, &name)?,
+            Command::SaveTitleLook(id, name) => {
+                let clip = self.doc.project().clip(&id).cloned().ok_or("That clip is gone.")?;
+                self.save_title_look(&clip, &name)?;
+            }
+            Command::DeleteTitleLook(name) => self.delete_title_look(&name)?,
             Command::TitleLength(id, frames) => self.title_length(&id, frames)?,
             Command::MovePicture(id, at) => {
                 let clip = self.doc.project().clip(&id).cloned().ok_or("That clip is gone.")?;

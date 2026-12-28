@@ -13,6 +13,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
 use serde_json::json;
 use splice_app::agent::keys::{self, Keys, Store};
+use splice_app::agent::service::Service;
 use splice_app::app::{SpliceApp, Tab};
 use splice_app::commands::{Command, SelectMode};
 use splice_app::workspace;
@@ -114,6 +115,63 @@ fn nothing_is_asked_for_until_it_is_known_whether_there_is_a_key() {
 
 fn looks(a: &mut SpliceApp) -> bool {
     a.assistant_missing().as_deref() == Some("Looking for the key…")
+}
+
+/// A keychain that does not answer, as with a service that hangs: where no key is needed there is
+/// no waiting at all, otherwise the panel says so before long, with a way out of it, and an answer
+/// that comes late is still taken.
+#[test]
+fn a_keychain_that_does_not_answer_leaves_a_way_out() {
+    let dir = common::scratch("panel-silent");
+    let mut app = with_clips(&dir);
+    app.dock = workspace::with_assistant();
+    let origin = app.prefs.assistant.at().unwrap().origin;
+    let kept = Arc::new(Mutex::new([(origin, keys::Key::new("sk-1").unwrap())].into_iter().collect()));
+    app.agent.keys = Keys::with(Store::Memory(kept.clone()));
+    let held = kept.lock().unwrap();
+    app.show_assistant();
+    let mut h = harness(app, None, [1600.0, 960.0]);
+    let until = |h: &mut App, what: &str, so: &dyn Fn(&mut SpliceApp) -> bool| {
+        for _ in 0..200 {
+            h.step();
+            if so(h.state_mut()) {
+                return steps(h);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("{what}: {:?}", h.state_mut().assistant_missing());
+    };
+    let there = |h: &App, label: &str| h.query_by_role_and_label(Role::Button, label).is_some();
+    let silent = |a: &mut SpliceApp| a.assistant_missing().is_some_and(|m| m.contains("does not answer"));
+    steps(&mut h);
+    assert!(looks(h.state_mut()));
+    until(&mut h, "it to be said", &silent);
+    shoot(&mut h, "assistant-silent");
+    assert!(h.query_by_label_contains("The system's keychain does not answer").is_some());
+    assert!(there(&h, "Hide") && there(&h, "Settings") && there(&h, "Try again"));
+    // The settings are reached, and left again.
+    button(&mut h, "Settings");
+    button(&mut h, "Done");
+    assert!(there(&h, "Try again"));
+    // Asked once more, it is waited for once more, and no longer.
+    button(&mut h, "Try again");
+    assert!(looks(h.state_mut()));
+    until(&mut h, "it to be said again", &silent);
+
+    // Ollama is on this computer, and has no key.
+    h.state_mut().prefs.assistant.service = Service::Ollama;
+    h.state_mut().prefs.assistant.set_model("a-model");
+    steps(&mut h);
+    assert_eq!(h.state_mut().assistant_missing(), None);
+    assert!(h.query_by_label("What should be done?").is_some());
+    h.state_mut().prefs.assistant.service = Service::Claude;
+    steps(&mut h);
+    assert!(h.query_by_label("What should be done?").is_none());
+
+    drop(held);
+    until(&mut h, "the late answer", &|a| a.assistant_missing().is_none());
+    assert!(h.query_by_label("What should be done?").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A chat as it goes: suggestions that fit the project, an answer's lists and times, what was

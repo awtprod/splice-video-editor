@@ -127,16 +127,41 @@ pub const HERE_ONLY: [&str; 1] = ["voice_over"];
 /// settings are the user's all the same.
 pub const WINDOW_ONLY: [&str; 2] = ["show", "set_preferences"];
 
-/// Whether the user is asked about a call whatever they said about changes, for what it does to
-/// how safe their work is, or to a window they arranged. Another program cannot do these.
-pub(crate) fn always_asked(app: &SpliceApp, tool: &Tool, a: &Value) -> bool {
-    let now = u64::from(app.prefs.autosave_seconds);
+/// Whether a call changes a setting that is the user's own to change: how safe their work is, a
+/// window they arranged, or what their next key or click does to the film (which no Undo of the
+/// request brings back). In the chat they are asked, whatever they said about changes; another
+/// program cannot do these. What does nothing to the film (the zoom, the sound's output, how
+/// finely it plays) is not among them.
+pub(crate) fn users_own(app: &SpliceApp, tool: &Tool, a: &Value) -> bool {
+    let p = &app.prefs;
+    let now = u64::from(p.autosave_seconds);
     let rarer = |s: u64| s != now && now != 0 && (s == 0 || s > now);
+    let other = |k: &str, now: bool| a[k].as_bool().is_some_and(|on| on != now);
     match tool.name {
-        "show" => a["workspace"].is_string(),
-        "set_preferences" => a["autosave_seconds"].as_u64().is_some_and(rarer),
+        "show" => {
+            a["workspace"].is_string()
+                || other("ripple", p.ripple)
+                || other("snapping", p.snapping)
+                || other("linked_selection", p.linked_selection)
+                || a["tool"] == "razor" && app.tool != crate::app::Tool::Razor
+        }
+        "set_preferences" => {
+            a["autosave_seconds"].as_u64().is_some_and(rarer) || a["shortcut_for"].is_string() && a["keys"].is_string()
+        }
         _ => false,
     }
+}
+
+/// Whether the user is asked about a call whatever they said about changes. (Which tracks a ripple
+/// moves is in the project and undone with the request, but until then it is in the user's next
+/// key as well.)
+pub(crate) fn always_asked(app: &SpliceApp, tool: &Tool, a: &Value) -> bool {
+    let ripples = |on: bool| {
+        let Some(t) = track_of(&a["track"]).ok().flatten() else { return false };
+        let kind = if t.is_audio() { ClipKind::Audio } else { ClipKind::Video };
+        (app.doc.project().track_state_of(&kind, t).sync_locked != Some(false)) != on
+    };
+    users_own(app, tool, a) || tool.name == "set_track" && a["ripples"].as_bool().is_some_and(ripples)
 }
 
 /// The tools as they are told to a model, always the same and in the same order.
@@ -453,9 +478,23 @@ pub enum Offer {
 // decision. "The user does it in the window" is no reason.
 const HAND: Offer = Offer::No("what the mouse or a key does on the way to an edit; the tools make the edit itself");
 const ASKS: Offer = Offer::No("opens a dialog of the program's; what it does has a tool of its own");
-const ENDS: Offer = Offer::No("a progress bar's button; the chat's own Stop, or switching it off, ends it");
+const ENDS: Offer = Offer::No(
+    "a progress bar's button; Stop in the chat ends what a call waits for, and switching it off what runs on after its call",
+);
 
 /// The tool that does what a command does.
+///
+/// This cannot see what is no command. Looked through by hand in December 2026; what a person sets
+/// there and no tool does:
+/// - with an effect on the film: a voice-over's mono or stereo (`voice.channels`), and tracking
+///   only between In and Out (`tracking.marked`);
+/// - which FFmpeg and RAW decoder are run: for safety these are the user's alone;
+/// - a whole folder relinked at once: `relink_media` takes one file after the other;
+/// - only how things are shown: effects or colour bypassed, before and after, the matte and noise
+///   views, a secondary's selection, the scopes' kind, the marker list's filter, the open bin.
+///
+/// The fields of the dialogs for exports, timelines, AAF, Resolve, multicam, a new project, nests,
+/// speed, loudness and ducking are all in the tools' schemas.
 pub fn offered(c: &Command) -> Offer {
     use Offer::{No, Tool};
     match c {
@@ -507,6 +546,9 @@ pub fn offered(c: &Command) -> Offer {
         Command::NewTitle { .. } => Tool("add_title"),
         Command::SetTitle(..) | Command::TitleLength(..) => Tool("set_title"),
         Command::TitleText(..) => Tool("load_title_text"),
+        Command::TitleLook(..) => Tool("set_title"),
+        Command::SaveTitleLook(..) => Tool("save_look"),
+        Command::DeleteTitleLook(_) => Tool("manage_look"),
         Command::MovePicture(..) | Command::SetLook(..) | Command::ResetPosition(_) => Tool("set_picture"),
         Command::Nest(_) => Tool("nest_clips"),
         Command::EnterNest(_) | Command::ExitNest(_) => Tool("open_sequence"),
@@ -666,12 +708,13 @@ mod tests {
     #[test]
     fn what_has_no_tool_is_spelled_out() {
         let source = include_str!("tools.rs").split("#[cfg(test)]").next().expect("the code");
-        let mut said: Vec<&str> = source.split("No(\"").skip(1).filter_map(|s| s.split('"').next()).collect();
+        let mut said: Vec<&str> =
+            source.split("No(").skip(1).filter_map(|s| s.trim_start().strip_prefix('"')?.split('"').next()).collect();
         said.sort_unstable();
         assert_eq!(
             said,
             [
-                "a progress bar's button; the chat's own Stop, or switching it off, ends it",
+                "a progress bar's button; Stop in the chat ends what a call waits for, and switching it off what runs on after its call",
                 "asks how large the folder is first; then deletes every proxy of every project",
                 "opens a dialog of the program's; what it does has a tool of its own",
                 "the chat ends with the program",

@@ -201,6 +201,18 @@ enum Phase {
     Round(Round),
 }
 
+/// A call that was stopped when its files were already being written.
+pub(crate) struct Finishing {
+    call: String,
+    /// Its line in the log, and that of the note, with what it begins with.
+    entry: usize,
+    note: usize,
+    says: String,
+}
+
+/// What a call is said to have come to while that is not known.
+const BEING_FINISHED: &str = "What was already being written is still being finished.";
+
 /// The chat and what goes on in it.
 #[derive(Default)]
 pub struct Agent {
@@ -250,6 +262,16 @@ pub struct Agent {
     pub(crate) refused: Option<String>,
     /// What it was to open after a save that is still being written, and does not any more.
     pub(crate) called_off: Option<crate::dialogs::Then>,
+    /// The project ([`SpliceApp::generation`]) that a call of its own has opened.
+    pub(crate) opened: Option<u64>,
+    /// Work that could not be stopped any more is being finished: for the chat (`Some`), if it is
+    /// still the one it was in, or for another program.
+    pub(crate) finishing: Option<Option<Finishing>>,
+    /// What a request had done last when the user opened another project: said in the new chat.
+    dropped: Option<String>,
+    /// What the request has undone itself, as it left the project, and how many steps of that it
+    /// can bring back.
+    undid: Option<(Arc<()>, u64)>,
     generation: u64,
     /// The kept chats, and what tells the open project from others for them.
     pub shelf: shelf::Shelf,
@@ -366,6 +388,8 @@ impl Agent {
         self.theirs = false;
         self.arriving = false;
         self.folders = Folders::default();
+        self.undid = None;
+        self.finishing = self.finishing.take().map(|_| None);
         // (A message that waits goes back into the field.)
         self.well = false;
     }
@@ -381,8 +405,10 @@ impl Agent {
     }
 }
 
-/// What is said while the system's keychain is asked, which can take a while.
+/// What is said while the system's keychain is asked, which can take a while, and once that is too
+/// long.
 pub(crate) const LOOKING: &str = "Looking for the key…";
+pub(crate) const SILENT: &str = "The system's keychain does not answer, so Splice does not know your key.";
 
 /// What the user is asked about unless they said that changes are made at once.
 fn asks(tool: &Tool) -> bool {
@@ -411,7 +437,9 @@ impl SpliceApp {
         let wake = self.agent.wake();
         let known = self.agent.keys.of(&address.origin, &wake);
         match known {
-            Known::Unread | Known::Reading => Some(LOOKING.into()),
+            // (Where none is needed there is no waiting for one.)
+            Known::Unread | Known::Reading if !needs => None,
+            Known::Unread | Known::Reading => Some(if self.agent.keys.silent() { SILENT } else { LOOKING }.into()),
             Known::None if needs => Some(format!("Paste your key for {}.", address.host())),
             k if k.key().is_some() && !address.keeps_keys() => {
                 Some("A key is only sent to an address that begins with https:// (or to this computer).".into())
@@ -448,6 +476,7 @@ impl SpliceApp {
         a.all_allowed = false;
         a.rounds = 0;
         a.stepped = false;
+        a.undid = None;
         if picture {
             let look = eyes::Look::Frames { times: vec![self.doc.editor.time], width: 1280 };
             let (setting, wake) = (self.look_setting(), self.agent.wake());
@@ -500,7 +529,8 @@ impl SpliceApp {
         // The open sequence and those around it, from the outside in.
         let around = self.doc.nests.iter().map(|f| &f.parent).chain([&self.doc.editor]);
         let levels: Vec<_> = around.map(|e| (e.state().clone(), e.at_joined())).collect();
-        let (generation, inside) = (self.generation, self.doc.editor.undo_depth());
+        let generation = self.generation;
+        let all_theirs = self.agent.outside.own.made_all(&self.doc.editor);
         let got = f(self);
         let now = self.doc.editor.state().clone();
         let level = self.doc.nests.len();
@@ -514,7 +544,7 @@ impl SpliceApp {
             let step = if out { !(*joined && joins) } else { !joined && joins };
             let own = &mut self.agent.outside.own;
             if own.acting() {
-                if !out || own.made_all(&levels[levels.len() - 1].0, inside) {
+                if !out || all_theirs {
                     own.did(before, &now, step);
                 }
                 // (Another program's: news for the chat.)
@@ -652,23 +682,22 @@ impl SpliceApp {
             }
         }
         let mut note = note.to_string();
+        let mut finishing = None;
         match std::mem::take(&mut self.agent.phase) {
             Phase::Idle => return,
             Phase::Attaching(..) | Phase::Asking(_) => {}
             // Every call has an answer, or the conversation could not go on.
             Phase::Round(mut r) => {
                 if let Some(Later::Converting(asked)) = &r.later
-                    && let Some(came) = self.stop_converting(asked)
+                    && self.stop_converting(asked)
                 {
-                    // (It was at its last step, and is over.)
                     let (id, entry) = (r.calls[r.answers.len()].id.clone(), r.calls[r.answers.len()].entry);
-                    let said = came.clone().unwrap_or_else(|e| e);
-                    let step = came.as_ref().map_or_else(|e| Step::Failed(tools::without_folders(e)), |_| Step::Done);
-                    self.agent.step(entry, step);
-                    note = format!("{note} It was already being written: {said}");
-                    let text = format!("The user stopped the request here, while this was being written: {said}");
-                    let text = tools::cut(tools::without_folders(&text));
-                    r.answers.push(Answer { id, text, failed: came.is_err(), picture: None });
+                    let text = "The user stopped the request here, while this was already being written. It is still \
+                                being finished: what comes of it is not known yet.";
+                    r.answers.push(Answer { id: id.clone(), text: text.into(), failed: false, picture: None });
+                    let at = self.agent.log.len();
+                    finishing = Some(Finishing { call: id, entry, note: at, says: note.clone() });
+                    note = format!("{note} {BEING_FINISHED}");
                 }
                 if let Some(Later::Importing) = &r.later {
                     // (They come all the same, into this request's step.)
@@ -682,8 +711,46 @@ impl SpliceApp {
             }
         }
         self.agent.note(note, false);
+        self.agent.finishing = self.agent.finishing.take().or(finishing.map(Some));
         self.end_request(None);
         self.agent.well = false;
+        self.see_finished();
+    }
+
+    /// What came of work that was already being written when it was stopped goes where it was
+    /// said to be under way.
+    fn see_finished(&mut self) {
+        if self.agent.finishing.is_none() {
+            return;
+        }
+        let Some(came) = self.finished() else {
+            if self.interchange.is_none() {
+                self.agent.finishing = None;
+            }
+            return;
+        };
+        let said = came.clone().unwrap_or_else(|e| e);
+        let Some(f) = self.agent.finishing.take().flatten() else {
+            if came.is_err() {
+                self.notify_failure(said);
+            }
+            return;
+        };
+        let step = came.as_ref().map_or_else(|e| Step::Failed(tools::without_folders(e)), |_| Step::Done);
+        self.agent.step(f.entry, step);
+        if let Some(Entry::Note { text, .. }) = self.agent.log.get_mut(f.note) {
+            *text = format!("{} It was already being written: {said}", f.says);
+        }
+        let text = format!("The user stopped the request here, while this was being written: {said}");
+        let text = tools::cut(tools::without_folders(&text));
+        let answers = self.agent.talk.iter_mut().rev().filter_map(|m| match m {
+            Message::Answers(a) => Some(a),
+            _ => None,
+        });
+        if let Some(a) = answers.flatten().find(|a| a.id == f.call) {
+            (a.text, a.failed) = (text, came.is_err());
+        }
+        self.keep_chat();
     }
 
     /// Answers the calls of a round that were not run.
@@ -750,6 +817,7 @@ impl SpliceApp {
         }
         self.agent.keys.take(service::variable);
         self.agent.view.take_models();
+        self.see_finished();
         self.turn_to_project();
         if self.agent.arriving && self.have_come() {
             self.agent.arriving = false;
@@ -827,7 +895,12 @@ impl SpliceApp {
             // (Its ids and all it knows are the other project's.)
             self.keep_chat();
             self.agent.new_chat();
-            self.agent.note("Another project is open: this is a new chat.", false);
+            let mut note = "Another project is open: this is a new chat.".to_string();
+            if let Some(did) = self.agent.dropped.take() {
+                note +=
+                    &format!(" What you had asked for in the other one ended with this: {did} The rest was not done.");
+            }
+            self.agent.note(note, false);
         }
         self.agent.generation = self.generation;
         if other || self.agent.of.as_ref() != Some(&of) {
@@ -875,17 +948,31 @@ impl SpliceApp {
     }
 
     fn chat_goes_on(&mut self, id: &str) {
-        let Some((chat, itself)) = self.agent.shelf.go_on(id) else { return };
+        let Some((chat, copy)) = self.agent.shelf.go_on(id) else { return };
         self.agent.log = chat.log();
-        let how = if itself { "" } else { " as a copy, for it is open in another window" };
+        let how = copy.map_or(String::new(), |why| format!(" as a copy, for {why}"));
         self.agent.note(format!("This chat is from before ({}). It goes on from here{how}.", chat.when()), false);
     }
 
-    /// The user opened another sequence: the rest of the request is not for that one.
+    /// The user opened another sequence or project: the rest of the request is not for that one.
     fn other_sequence(&mut self) {
-        let why =
-            "The user opened another sequence before this ran, so it was not done: it was meant for the other one.";
-        self.stop_because(why, "Another sequence is open: the rest was not done.");
+        let project = self.agent.generation != self.generation;
+        let what = if project { "project" } else { "sequence" };
+        if project {
+            // (The chat stays with the one it was about.)
+            let did = self.agent.log.iter().rev().find_map(|e| match e {
+                Entry::Did { says, step: Step::Done } => Some(format!("{says}: done.")),
+                Entry::Did { says, step: Step::Failed(why) } => {
+                    Some(format!("{says}: not done. {}.", why.trim_end_matches('.')))
+                }
+                _ => None,
+            });
+            self.agent.dropped = did;
+        }
+        let why = format!(
+            "The user opened another {what} before this ran, so it was not done: it was meant for the other one."
+        );
+        self.stop_because(&why, &format!("Another {what} is open: the rest was not done."));
     }
 
     fn heard(&mut self, e: Event) {
@@ -1015,6 +1102,7 @@ impl SpliceApp {
             }
             let entry = r.calls[at].entry;
             if let Some(later) = r.later.take() {
+                let converts = matches!(later, Later::Converting(_));
                 match self.come(later) {
                     Ok(seen) => self.done(entry, seen),
                     Err(later) => {
@@ -1023,6 +1111,12 @@ impl SpliceApp {
                         }
                         return;
                     }
+                }
+                // (What was opened while that took its time is the user's doing, but for the
+                // project it was to open.)
+                let own = !converts || self.agent.opened == Some(self.generation) && self.doc.nests.is_empty();
+                if !own && (self.agent.generation, &self.agent.open) != (self.generation, &self.open_sequence()) {
+                    return self.other_sequence();
                 }
                 self.gone_elsewhere();
                 continue;
@@ -1039,12 +1133,22 @@ impl SpliceApp {
                 self.done(entry, Err("There is nothing to undo since the project was opened: change it back.".into()));
                 continue;
             }
+            if tool.name == "undo" && args["what"] == "redo" && self.doc.editor.redo_depth() == 0 {
+                self.done(entry, Err("There is nothing to redo.".into()));
+                continue;
+            }
             let always = tools::always_asked(self, tool, &args);
             let Phase::Round(r) = &mut self.agent.phase else { return };
             r.free = self.prefs.assistant.at_once || self.agent.all_allowed;
             // (Its own step, of this request or the last, is the one that an undo takes back now.)
             let own = self.doc.editor.at_joined() && args["steps"].as_u64().unwrap_or(1) == 1;
-            let undoes = tool.name == "undo" && args["what"] != "redo" && !own;
+            let own = match args["what"] == "redo" {
+                false => own,
+                true => self.agent.undid.as_ref().is_some_and(|(state, steps)| {
+                    Arc::ptr_eq(state, self.doc.editor.state()) && args["steps"].as_u64().unwrap_or(1) <= *steps
+                }),
+            };
+            let undoes = tool.name == "undo" && !own;
             r.calls[at].beyond = undoes || always;
             let about_files = |p: &Planned| {
                 p.call.as_ref().is_ok_and(|(tool, a)| !p.allowed && !self.agent.folders.cover(tool, a, &p.files))
@@ -1064,11 +1168,18 @@ impl SpliceApp {
             }
             self.agent.step(entry, Step::Running);
             let steps = matches!(tool.kind, Kind::Change | Kind::Files) || tool.name == "open_sequence";
+            let (state, undone) = (self.doc.editor.state().clone(), self.doc.editor.redo_depth() as u64);
             if steps && !std::mem::replace(&mut self.agent.stepped, true) {
                 // (Until then the last request's changes can still be undone from the chat.)
                 self.doc.end_joined();
             }
-            match self.as_assistant(|app| tools::run(app, tool, &args)) {
+            let did = self.as_assistant(|app| tools::run(app, tool, &args));
+            if tool.name == "undo" {
+                let (e, before) = (&self.doc.editor, self.agent.undid.take().filter(|u| Arc::ptr_eq(&u.0, &state)));
+                let steps = before.map_or(0, |u| u.1) + e.redo_depth() as u64;
+                self.agent.undid = Some((e.state().clone(), steps.saturating_sub(undone)));
+            }
+            match did {
                 Ok(Did::Said(text)) => self.done(entry, Ok(Seen { text, picture: None })),
                 Ok(Did::Soon(rx)) => self.wait_for(Later::Seen(rx)),
                 Ok(Did::Importing) => self.wait_for(Later::Importing),

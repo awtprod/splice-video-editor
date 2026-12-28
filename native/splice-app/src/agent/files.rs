@@ -8,6 +8,7 @@ use std::sync::mpsc::channel;
 
 use serde_json::{Value, json};
 use splice_model::ValidProject;
+use splice_model::schema::ClipKind;
 
 use super::change::short;
 use super::eyes::Seen;
@@ -15,6 +16,10 @@ use super::schema::{flag, list, object, text};
 use super::tools::{Did, Kind, Tool, clip_of, clips_of, media_of, one_line, these, unseen};
 use crate::app::SpliceApp;
 use crate::commands::Command;
+
+fn is_title(p: &ValidProject, a: &Value) -> bool {
+    clip_of(p, &a["clip"]).is_ok_and(|id| p.clip(&id).is_some_and(|c| c.kind == ClipKind::Title))
+}
 
 /// The most files named to the user before the rest are counted (their folders are all named).
 const NAMED: usize = 8;
@@ -108,7 +113,7 @@ pub fn tools() -> Vec<Tool> {
         Tool {
             name: "save_look",
             kind: Kind::Files,
-            about: "Keeps a clip's colour under a name in the user's own looks, for every project. They are asked first.",
+            about: "Keeps a clip's colour, or a title's look, under a name in the user's own looks, for every project. They are asked first.",
             schema: object(
                 &[("clip", text("The clip's id.")), ("name", text("A new name, up to 60 letters."))],
                 &["clip", "name"],
@@ -116,12 +121,21 @@ pub fn tools() -> Vec<Tool> {
             run: |app, a| {
                 let clip = clip_of(app.doc.project(), &a["clip"])?;
                 let name = a["name"].as_str().unwrap_or_default().trim().to_string();
+                if is_title(app.doc.project(), a) {
+                    super::craft::title_looks(app)?;
+                    if app.prefs.title_looks.iter().any(|l| l.name == crate::title_looks::tidy(&name)) {
+                        return Err(format!("There is a title look “{name}” already: take another name."));
+                    }
+                    app.run(Command::SaveTitleLook(clip, name))?;
+                    return Ok(Did::Said("The title look is kept.".into()));
+                }
                 app.run(Command::SaveLook { clip, name, replace: false })?;
                 Ok(Did::Said("The look is kept.".into()))
             },
             says: |p, a| {
                 let name = short(a["name"].as_str().unwrap_or("?"));
-                format!("Keep the colour of {} as the look “{name}” in Splice's settings", these(p, &a["clip"]))
+                let what = if is_title(p, a) { "look" } else { "colour" };
+                format!("Keep the {what} of {} as the look “{name}” in Splice's settings", these(p, &a["clip"]))
             },
         },
         Tool {

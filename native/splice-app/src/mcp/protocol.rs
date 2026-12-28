@@ -184,7 +184,7 @@ impl Server {
             if t.name == "show"
                 && let Some(p) = schema["properties"].as_object_mut()
             {
-                // (Which only the user does: [`tools::always_asked`].)
+                // (Which only the user does: [`tools::users_own`].)
                 p.remove("workspace");
             }
             json!({

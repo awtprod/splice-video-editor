@@ -39,6 +39,8 @@ pub struct View {
     /// What was written while it worked, to be sent when that is done.
     pub(super) next: Vec<Next>,
     settings: bool,
+    /// What was missing when the settings last opened by themselves.
+    missed: Option<String>,
     /// The key being typed, and the address and model being changed.
     key: String,
     address: Option<String>,
@@ -91,23 +93,26 @@ impl SpliceApp {
     /// The assistant's panel.
     pub fn assistant_ui(&mut self, ui: &mut Ui) {
         let missing = self.assistant_missing();
-        let waits = missing.as_deref() == Some(super::LOOKING);
-        // (Open until "Done": where a key went is said there.)
-        self.agent.view.settings |= missing.is_some() && !waits;
+        // (Whether there is a chat to write in, or a key to ask for first, is not known yet.)
+        let waits = missing.as_deref().is_some_and(|m| [super::LOOKING, super::SILENT].contains(&m));
+        // (They open once for what is missing, and stay until "Done": where a key went is said there.)
+        if !waits && self.agent.view.missed != missing {
+            self.agent.view.settings |= missing.is_some();
+            self.agent.view.missed = missing.clone();
+        }
         let settings = self.agent.view.settings;
         egui::Panel::top("assistant-head").show_separator_line(false).show(ui, |ui| {
-            self.assistant_head(ui, settings, missing.is_none());
+            self.assistant_head(ui, settings, missing.as_deref());
         });
         if settings {
             egui::ScrollArea::vertical().id_salt("assistant-settings").auto_shrink([false, true]).show(ui, |ui| {
-                self.assistant_settings(ui, missing.as_deref().filter(|_| !waits));
+                self.assistant_settings(ui, missing.as_deref().filter(|m| *m != super::LOOKING));
             });
             return;
         }
-        egui::Panel::bottom("assistant-field").show(ui, |ui| match waits {
-            // (Whether there is a chat to write in, or a key to ask for first, is not known yet.)
-            true => self.assistant_looks(ui),
-            false => self.assistant_field(ui),
+        egui::Panel::bottom("assistant-field").show(ui, |ui| match &missing {
+            Some(m) => self.assistant_lacks(ui, m),
+            None => self.assistant_field(ui),
         });
         egui::CentralPanel::no_frame().show(ui, |ui| {
             egui::ScrollArea::vertical()
@@ -118,7 +123,7 @@ impl SpliceApp {
                     ui.add_space(4.0);
                     // (Clear of the bar that comes up at the side.)
                     ui.set_max_width(ui.available_width() - 8.0);
-                    if !waits || self.agent.log().iter().any(|e| matches!(e, Entry::You { .. })) {
+                    if missing.is_none() || self.agent.log().iter().any(|e| matches!(e, Entry::You { .. })) {
                         self.assistant_log(ui);
                     }
                     ui.add_space(6.0);
@@ -126,18 +131,24 @@ impl SpliceApp {
         });
     }
 
-    fn assistant_head(&mut self, ui: &mut Ui, settings: bool, ready: bool) {
+    fn assistant_head(&mut self, ui: &mut Ui, settings: bool, missing: Option<&str>) {
+        let ready = missing.is_none();
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if settings && !ready && self.agent.view.alone {
+                let looks = missing == Some(super::LOOKING);
+                if self.agent.view.alone && !ready && !looks && (settings || missing == Some(super::SILENT)) {
                     let tip = "No assistant: its column goes away. Window > Show Assistant brings it back.";
                     if ui.button("Hide").on_hover_text(tip).clicked() {
                         self.agent.view.hide = true;
                     }
-                } else if settings {
-                    let done = Button::new(RichText::new("Done").strong()).fill(theme::ACCENT_DARK);
-                    if ui.add_enabled(ready, done).clicked() {
+                }
+                if settings {
+                    let done = match ready {
+                        true => Button::new(RichText::new("Done").strong()).fill(theme::ACCENT_DARK),
+                        false => Button::new("Done"),
+                    };
+                    if ui.add(done).clicked() {
                         self.agent.view.settings = false;
                         self.agent.view.focus = true;
                     }
@@ -404,15 +415,28 @@ impl SpliceApp {
 
     // The field.
 
-    /// In the field's place while the key is looked for: nothing can be written there, and what
-    /// is typed all the same does not reach the timeline.
-    fn assistant_looks(&mut self, ui: &mut Ui) {
+    /// In the field's place while something is missing: nothing can be written there, and what is
+    /// typed all the same does not reach the timeline.
+    fn assistant_lacks(&mut self, ui: &mut Ui, missing: &str) {
         ui.add_space(6.0);
-        let line = ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(muted(super::LOOKING));
-        });
-        let r = ui.interact(line.response.rect, egui::Id::unique(DRAFT), egui::Sense::focusable_noninteractive());
+        let line = if missing == super::LOOKING {
+            let line = ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(muted(missing));
+            });
+            line.response
+        } else {
+            ui.add(egui::Label::new(RichText::new(missing).color(theme::WARN)).wrap())
+        };
+        let r = ui.interact(line.rect, egui::Id::unique(DRAFT), egui::Sense::focusable_noninteractive());
+        if missing != super::LOOKING {
+            ui.horizontal(|ui| {
+                if missing == super::SILENT && ui.button("Try again").clicked() {
+                    self.agent.keys.ask_again();
+                }
+                self.agent.view.settings |= ui.button("Settings").clicked();
+            });
+        }
         if std::mem::take(&mut self.agent.view.focus) {
             r.request_focus();
         }
@@ -739,7 +763,7 @@ impl SpliceApp {
         }
         match &known {
             Known::Kept(_) => ui.label(muted("Kept in this computer's keychain.")),
-            Known::Session(_) if self.agent.keys.busy() => ui.label(muted("Saving it…")),
+            Known::Session(_) if self.agent.keys.busy() && !self.agent.keys.silent() => ui.label(muted("Saving it…")),
             Known::Session(_) => {
                 let why = self.agent.keys.trouble.as_ref().map_or(String::new(), |w| format!("{w} "));
                 let text = format!("{why}The key is not saved: it is good until Splice is closed.");

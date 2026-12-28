@@ -4,10 +4,11 @@
 mod common;
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::channel;
 use std::time::Duration;
 
 use common::gui::{gpu_app, harness, press, step_until, type_text};
-use common::stand::{Form, Says, Stand, asks, call, clips, did, talk_to, told, until_idle, with_clips};
+use common::stand::{Form, Says, Stand, asks, call, clips, did, talk_to, told, try_call, until_idle, with_clips};
 use egui::accesskit::Role;
 use egui::{Key, Modifiers};
 use egui_kittest::Harness;
@@ -17,9 +18,11 @@ use splice_app::agent::{Entry, Step};
 use splice_app::app::{SpliceApp, Tab};
 use splice_app::commands::Command;
 use splice_app::dialogs::Dialog;
+use splice_app::interchange::{Job, OnDisk, Outcome, Saved};
 use splice_app::keymap::Action;
 use splice_app::queue::State;
 use splice_app::workspace;
+use splice_model::schema::{ClipKind, TrackRef};
 
 type App = Harness<'static, SpliceApp>;
 
@@ -89,6 +92,8 @@ fn quiet(h: &mut App) {
 fn kept(dir: &Path) -> Vec<(PathBuf, String)> {
     let within = |d: &Path| std::fs::read_dir(d).into_iter().flatten().flatten().map(|f| f.path()).collect::<Vec<_>>();
     let mut all: Vec<_> = within(&dir.join("config/chats")).iter().flat_map(|d| within(d)).collect();
+    // (Not one that is just being written.)
+    all.retain(|f| f.extension().is_some_and(|e| e == "json"));
     all.sort();
     all.into_iter().map(|f| (f.clone(), std::fs::read_to_string(f).unwrap_or_default())).collect()
 }
@@ -140,8 +145,8 @@ fn after_a_stop_nothing_is_written_and_no_project_opens() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// At whatever moment it is stopped, what is said is what is so: a file is there and was
-/// written, or it is not and never comes.
+/// At whatever moment it is stopped, what is said is what is so: it was skipped, and nothing comes
+/// of it; or it was being written, and what came of that is said once it is known.
 #[test]
 fn a_stop_says_truthfully_what_was_written() {
     let dir = common::scratch("care-stop-when");
@@ -158,20 +163,206 @@ fn a_stop_says_truthfully_what_was_written() {
         under_way(&mut h, &format!("turnover {n}"));
         std::thread::sleep(Duration::from_millis(ms));
         h.state_mut().stop_assistant();
-        let there = aaf(n).exists();
-        let steps: Vec<_> = h
-            .state()
-            .agent
-            .log()
-            .iter()
-            .filter_map(|e| match e {
-                Entry::Did { step, .. } => Some(step.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(steps[n], if there { Step::Done } else { Step::Skipped }, "after {ms} ms");
+        let step = did_steps(&h)[n].clone();
+        assert!(step == Step::Skipped || has(&h, "already being written"), "{step:?}");
         quiet(&mut h);
+        let there = step != Step::Skipped;
+        assert_eq!(did_steps(&h)[n], if there { Step::Done } else { Step::Skipped }, "after {ms} ms");
         assert_eq!((aaf(n).exists(), dir.join(format!("{n} Audio Files")).exists()), (there, there), "after {ms} ms");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What the steps in the log have come to.
+fn did_steps(h: &App) -> Vec<Step> {
+    let all = h.state().agent.log().iter();
+    all.filter_map(|e| if let Entry::Did { step, .. } = e { Some(step.clone()) } else { None }).collect()
+}
+
+fn notes(h: &App) -> String {
+    let all = h.state().agent.log().iter();
+    all.filter_map(|e| if let Entry::Note { text, .. } = e { Some(format!("{text}\n")) } else { None }).collect()
+}
+
+/// A slow disk: what is being written when it is stopped is waited for by nobody. It is said to be
+/// still at it, then what came of it, in the panel and to the model, and the document knows it.
+#[test]
+fn a_stop_does_not_wait_for_what_is_being_written() {
+    let dir = common::scratch("care-stop-slow");
+    let prproj = premiere(&dir);
+    let mut app = common::app(&dir);
+    app.run(Command::OpenForeign(prproj.clone(), 0)).unwrap();
+    app.wait_background(Duration::from_secs(60));
+    app.dialog = None;
+    let stand = Stand::start(
+        Form::Claude,
+        vec![Says::Answer("", vec![("save_to_premiere", json!({}))]), Says::Answer("I see.", vec![])],
+    );
+    talk_to(&mut app, &stand, Form::Claude);
+    app.prefs.assistant.at_once = true;
+    let mut h = window(app);
+    under_way(&mut h, "save it back");
+    let a = h.state_mut();
+    a.interchange.as_ref().unwrap().wait(Duration::from_secs(20)).expect("the real one is written");
+    let (path, sha256) = (prproj.clone(), splice_nleprojects::cli::sha256_hex(&std::fs::read(&prproj).unwrap()));
+    let ((begun, begins), (end, ends)) = (channel(), channel());
+    let mut j = Job::stoppable("Saving m.prproj", move |turn| {
+        turn.place().unwrap();
+        begun.send(()).unwrap();
+        ends.recv().unwrap();
+        Outcome::PremiereSaved(Ok(Saved { path, disk: OnDisk { sha256, ours: true, backup: None } }))
+    });
+    j.for_tool = true;
+    begins.recv().unwrap();
+    a.interchange = Some(j);
+    let t = std::time::Instant::now();
+    a.stop_assistant();
+    assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
+    steps(&mut h);
+    assert!(!h.state().agent.busy());
+    assert_eq!(did_steps(&h), [Step::Running]);
+    assert!(notes(&h).contains("still being finished") && !notes(&h).contains("Saved"), "{}", notes(&h));
+    assert!(h.state_mut().run(Command::SavePremiereNow).is_err(), "one after the other");
+    end.send(()).unwrap();
+    step_until(&mut h, "the end of it", |a| a.interchange.is_none());
+    steps(&mut h);
+    assert_eq!(did_steps(&h), [Step::Done]);
+    assert!(notes(&h).contains("It was already being written: Saved") && !notes(&h).contains("still"), "{}", notes(&h));
+    // The file on the disk is known to be this program's: the next save goes into it.
+    h.state_mut().run(Command::SavePremiereNow).unwrap();
+    step_until(&mut h, "the user's save", |a| a.interchange.is_none());
+    assert!(!matches!(h.state().dialog, Some(Dialog::Error(..))), "changed by nobody else");
+    asks(&mut h, "well?");
+    assert!(did(&stand, 0, 0).contains("while this was being written: Saved"), "{:?}", told(&stand, 0, 0));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What the user opens while a call takes its time drops the rest of the request, which was meant
+/// for what was open; what the call came to is still told.
+#[test]
+fn what_the_user_opens_meanwhile_is_not_what_was_meant() {
+    let dir = common::scratch("care-meanwhile");
+    let prproj = premiere(&dir);
+    std::fs::create_dir_all(dir.join("lib")).unwrap();
+    let resolve = common::resolve_library(&dir.join("lib"));
+    let drp = resolve.as_ref().map(|made| PathBuf::from(made["drp"].as_str().unwrap()));
+    let out = |name: &str| dir.join(name).display().to_string();
+    let calls = [
+        ("export_timeline", None, json!({ "formats": ["fcpxml"], "folder": dir, "name": "NAME" })),
+        ("export_aaf", None, json!({ "path": out("NAME.aaf"), "copy_sound": true })),
+        ("save_to_premiere", Some(prproj.clone()), json!({})),
+        ("save_to_resolve", drp, json!({ "library": out("lib/library"), "name": "NAME", "allow_unproven": true })),
+        ("open_project", None, json!({ "path": prproj, "sequence": "Seq A" })),
+    ];
+    for (tool, foreign, args) in calls {
+        if tool == "save_to_resolve" && foreign.is_none() {
+            continue;
+        }
+        for user in ["project", "nest", "around"] {
+            if foreign.is_some() && user == "around" {
+                // (From within a nest it does not begin.)
+                continue;
+            }
+            let of = format!("{tool}, {user}");
+            let config = dir.join("config");
+            let _ = std::fs::remove_dir_all(&config);
+            let mut app = with_clips(&dir);
+            saved(&mut app, &dir.join("b.splice"));
+            if let Some(f) = &foreign {
+                app.run(Command::OpenForeign(f.clone(), 0)).unwrap();
+                app.wait_background(Duration::from_secs(60));
+                app.dialog = None;
+            }
+            let nest =
+                |app: &SpliceApp| Some(app.doc.project().media.iter().find(|m| m.nested_project.is_some())?.id.clone());
+            // (A nest of Splice's own cannot be saved back into a Premiere project: that is what is told
+            // then.)
+            if user != "project" && nest(&app).is_none() {
+                let clips = clips(&app, "V1");
+                // (Not every clip can be: one has a transition that needs its neighbour.)
+                let mut nested =
+                    |id: &String| try_call(&mut app, "nest_clips", &json!({ "clips": [id], "name": "Scene" })).is_ok();
+                assert!(clips.iter().any(&mut nested), "{of}: {clips:?}");
+                app.doc.editor.end_joined();
+            }
+            let nest = nest(&app);
+            saved(&mut app, &dir.join("a.splice"));
+            if user == "around" {
+                app.run(Command::EnterNest(nest.clone().unwrap())).unwrap();
+            }
+            let args: Value = serde_json::from_str(&args.to_string().replace("NAME", &of.replace(", ", "-"))).unwrap();
+            let mark = ("add_marker", json!({ "at": 0.5, "name": "meant for A" }));
+            let one = vec![(tool, args), mark];
+            let stand = Stand::start(Form::Claude, vec![Says::Answer("", one), Says::Answer("Done.", vec![])]);
+            talk_to(&mut app, &stand, Form::Claude);
+            app.prefs.assistant.at_once = true;
+            app.dock = workspace::with_assistant();
+            let mut h = window(app);
+            h.state_mut().tell_assistant("both of them", false).unwrap();
+            for _ in 0..20_000 {
+                h.state_mut().take_assistant(None, false);
+                if !h.state().agent.asked().is_empty() {
+                    h.state_mut().answer_assistant(true, false);
+                }
+                if h.state().interchange.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(h.state().interchange.is_some(), "{of}: {:?}", h.state().agent.log());
+            let a = h.state_mut();
+            match user {
+                "project" => a.run(Command::Open(dir.join("b.splice"))).unwrap(),
+                "nest" => a.run(Command::EnterNest(nest.unwrap())).unwrap(),
+                _ => a.run(Command::ExitNest(0)).unwrap(),
+            }
+            step_until(&mut h, "the end of it", |a| !a.agent.busy());
+            steps(&mut h);
+            let a = h.state();
+            let everything = format!("{:?}", a.doc.project());
+            let log = format!("{:?}", a.agent.log());
+            if tool == "open_project" && user != "project" {
+                // It opened what it was to open: the request goes on there, and the model is told.
+                assert!(a.doc.foreign.is_some() && did_steps(&h)[0] == Step::Done, "{of}: {log}");
+                assert_eq!(stand.asked().len(), 2, "{of}");
+                continue;
+            }
+            assert!(!everything.contains("meant for A"), "{of}: {log}");
+            assert_eq!(stand.asked().len(), 1, "{of}: the model is not asked to go on");
+            if user == "project" {
+                assert_eq!(a.doc.path.as_deref(), Some(&*dir.join("b.splice")), "{of}");
+                // (Into the library it goes in a second step, which does not begin.)
+                let done = !["open_project", "save_to_resolve"].contains(&tool);
+                let came = if done { ": done." } else { ": not done." };
+                let note = notes(&h);
+                assert!(note.contains("in the other one ended with this") && note.contains(came), "{of}: {note}");
+                assert!(note.contains("The rest was not done."), "{of}: {note}");
+                let why = "opened another project before this was saved to Resolve";
+                assert_eq!(note.contains(why), tool == "save_to_resolve", "{of}: {note}");
+                // The chat stays with the project it was about.
+                kept_so(&mut h, &dir, "it to be kept", |k| k.iter().any(|k| k.1.contains("both of them")));
+                let names: Vec<_> =
+                    kept(&dir).into_iter().filter(|k| k.1.contains("both of them")).map(|k| k.0).collect();
+                assert_eq!(names.len(), 1, "{of}: {names:?}");
+                assert!(!has(&h, "both of them"), "{of}");
+                h.state_mut().run(Command::Open(dir.join("a.splice"))).unwrap();
+                step_until(&mut h, "its chat", |a| format!("{:?}", a.agent.log()).contains("both of them"));
+                let steps = did_steps(&h);
+                assert_eq!((steps.len(), &steps[1]), (2, &Step::Skipped), "{of}: {steps:?}");
+                assert_eq!(steps[0] == Step::Done, done, "{of}: {steps:?}");
+            } else {
+                assert!(notes(&h).contains("Another sequence is open: the rest was not done."), "{of}: {log}");
+                let steps = did_steps(&h);
+                let done = tool != "save_to_premiere";
+                assert_eq!((steps[0] == Step::Done, &steps[1]), (done, &Step::Skipped), "{of}: {log}");
+                assert!(done || matches!(&steps[0], Step::Failed(why) if why.contains("nest")), "{of}: {log}");
+                asks(&mut h, "and?");
+                assert!(
+                    told(&stand, 0, 0).1 != done && told(&stand, 0, 1).0.contains("opened another sequence"),
+                    "{of}"
+                );
+            }
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -522,6 +713,132 @@ fn looks_are_tidied_and_a_title_takes_a_files_text() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A title's whole look is put on by its name, kept for later, and deleted when the user says so.
+#[test]
+fn title_looks_are_put_on_kept_and_deleted() {
+    let dir = common::scratch("care-title-looks");
+    let mut app = with_clips(&dir);
+    let title = |app: &mut SpliceApp, at: f64| {
+        let made = call(app, "add_title", json!({ "text": "Somebody", "at": at }));
+        made["clips"][0]["id"].as_str().unwrap().to_string()
+    };
+    let (one, two) = (title(&mut app, 0.0), title(&mut app, 3.0));
+    app.doc.editor.end_joined();
+    let mine = json!({ "clip": one, "look": "lower third", "style": { "color": "#ffcc00" } });
+    let delete = json!({ "name": "Mine", "delete": true, "title": true });
+    let stand = Stand::start(
+        Form::Claude,
+        script(vec![
+            ("set_title", mine),
+            ("save_look", json!({ "clip": one, "name": " Mine " })),
+            ("save_look", json!({ "clip": two, "name": "Mine" })),
+            ("get_project", json!({})),
+            ("set_title", json!({ "clip": two, "look": "Mine" })),
+            ("set_title", json!({ "clip": two, "look": "Nobody's" })),
+            ("manage_look", delete.clone()),
+            ("manage_look", delete),
+        ]),
+    );
+    talk_to(&mut app, &stand, Form::Claude);
+    app.prefs.assistant.at_once = true;
+    let mut h = window(app);
+    let depth = h.state().doc.editor.undo_depth();
+    let asked = asks(&mut h, "all my names the same");
+    // Only what outlasts the project is asked about here.
+    assert_eq!(asked.len(), 4, "{asked:?}");
+    assert!(asked[0].contains("Keep the look of") && asked[2].contains("Delete the saved title look “Mine” for good"));
+    for (n, why) in [(2, "already"), (5, "no title look “Nobody's”"), (7, "no saved title look “Mine”")] {
+        let (e, failed) = told(&stand, n, 0);
+        assert!(failed && e.contains(why), "{n}: {e}");
+    }
+    assert!(did(&stand, 3, 0).contains("\"savedTitleLooks\":[\"Mine\"]"), "{}", did(&stand, 3, 0));
+    let a = h.state();
+    let style = |id: &str| a.doc.project().clip(id).unwrap().title_style.clone().unwrap();
+    assert_eq!(style(&one), style(&two), "all of it");
+    let lower = splice_app::title_looks::built_in().into_iter().find(|l| l.0 == "Lower third").unwrap().1;
+    assert_eq!((&style(&two)["y"], &style(&two)["color"]), (&lower["y"], &json!("#ffcc00")));
+    assert!(a.prefs.title_looks.is_empty());
+    assert_eq!(a.doc.editor.undo_depth(), depth + 1);
+    // Where there is no window the user's preferences are left alone.
+    let a = h.state_mut();
+    a.agent.outside.alone = Some(false);
+    let e = try_call(a, "save_look", &json!({ "clip": two, "name": "Another" })).unwrap_err();
+    assert!(e.contains("only in Splice's window") && a.prefs.title_looks.is_empty(), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The File menu's turnover replaces only what an earlier one of that name has made, once the user
+/// has said so; where something else is in its folder, that stays and it takes another.
+#[test]
+fn the_dialogs_turnover_replaces_only_an_earlier_ones_sound() {
+    let dir = common::scratch("care-dialog-aaf");
+    let mut app = with_clips(&dir);
+    saved(&mut app, &dir.join("film.splice"));
+    let out = dir.join("out");
+    let theirs = [out.join("Audio Files/camera-a.wav"), out.join("mix Audio Files/camera-a.wav")];
+    for f in &theirs {
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, b"the user's own").unwrap();
+    }
+    // (A folder that is reached through a link is the same one.)
+    let to = dir.join("link");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&out, &to).unwrap();
+    let to = if to.exists() { to } else { out.clone() };
+    let mut s = splice_app::interchange::AafSettings::new("mix", &to, app.doc.project().frame_rate);
+    s.consolidate = true;
+    let mut h = window(app);
+    let there = |h: &App, label: &str| h.query_by_role_and_label(Role::Button, label).is_some();
+    let write = |h: &mut App, asks: &[&str], yes: &str| {
+        h.state_mut().dialog = Some(Dialog::Aaf(Box::new(s.clone()), None));
+        steps(h);
+        click(h, "Write AAF");
+        if !asks.is_empty() {
+            common::gui::shoot(h, "aaf-asks");
+        }
+        for a in asks {
+            assert!(h.query_by_label_contains(a).is_some(), "{a}");
+        }
+        assert_eq!((there(h, "Replace"), there(h, "Go on")), (yes == "Replace", yes == "Go on"), "{asks:?}");
+        if !yes.is_empty() {
+            assert!(h.state().interchange.is_none(), "not before the yes");
+            click(h, yes);
+        }
+        step_until(h, "the turnover", |a| a.interchange.is_none());
+        assert!(matches!(h.state().dialog, Some(Dialog::TurnoverDone(_))), "{asks:?}");
+        h.state_mut().dialog = None;
+        steps(h);
+    };
+    let sound = out.join("mix Audio Files 2/camera-a.wav");
+    write(&mut h, &["The folder “mix Audio Files” is there already", "the new folder “mix Audio Files 2”"], "Go on");
+    // (Not each byte: when it was written is in it.)
+    let long = |f: &Path| std::fs::metadata(f).unwrap().len();
+    let first = long(&sound);
+    // Once more: its own sound is replaced, the .aaf as well, with one yes.
+    write(
+        &mut h,
+        &["the earlier turnover's folder “mix Audio Files 2”", "mix.aaf already exists. Replace it?"],
+        "Replace",
+    );
+    assert_eq!(long(&sound), first);
+    assert!(!out.join("mix Audio Files 3").exists());
+    // The user's own way with one of them makes it the user's.
+    std::fs::write(&sound, b"cleaned up").unwrap();
+    std::fs::remove_file(out.join("mix.aaf")).unwrap();
+    write(&mut h, &["the new folder “mix Audio Files 3”"], "Go on");
+    assert_eq!(std::fs::read(&sound).unwrap(), b"cleaned up");
+    for f in &theirs {
+        assert_eq!(std::fs::read(f).unwrap(), b"the user's own", "{f:?}");
+        assert_eq!(std::fs::read_dir(f.parent().unwrap()).unwrap().count(), 1);
+    }
+    // Where nothing is in the way nothing is asked.
+    std::fs::remove_dir_all(out.join("mix Audio Files")).unwrap();
+    std::fs::remove_file(out.join("mix.aaf")).unwrap();
+    write(&mut h, &[], "");
+    assert_eq!(long(&out.join("mix Audio Files/camera-a.wav")), first);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A chat window over a saved project.
 fn chatting(dir: &Path, stand: &Stand, first: bool) -> App {
     let film = dir.join("film.splice");
@@ -793,5 +1110,138 @@ fn an_unproven_save_to_resolve_is_only_made_when_it_was_allowed() {
         }
     }
     assert!(found.iter().any(|n| n == "Two") && !found.iter().any(|n| n == "One"), "{found:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What outlasts a request, or changes what the user's next key does to the film, is always asked
+/// about, also where nothing else is; so is a redo of what the user took back.
+#[test]
+fn what_the_next_key_does_is_always_asked_about() {
+    let dir = common::scratch("care-always");
+    let mut app = with_clips(&dir);
+    let all = app.doc.project().clips.len();
+    let (ripple, snap, linked) = (app.prefs.ripple, app.prefs.snapping, app.prefs.linked_selection);
+    let asked_about = [
+        ("set_preferences", json!({ "shortcut_for": "save-project", "keys": "" })),
+        ("show", json!({ "ripple": !ripple })),
+        ("show", json!({ "snapping": !snap })),
+        ("show", json!({ "linked_selection": !linked })),
+        ("show", json!({ "tool": "razor" })),
+        ("set_track", json!({ "track": "V1", "ripples": false })),
+    ];
+    let not = [
+        ("set_preferences", json!({ "shortcut_for": "save-project" })),
+        ("set_preferences", json!({ "play_sound": false })),
+        ("show", json!({ "ripple": !ripple, "snapping": !snap, "linked_selection": !linked, "tool": "razor" })),
+        ("set_track", json!({ "track": "V1", "ripples": false })),
+        // Its own step, taken back and brought back.
+        ("add_marker", json!({ "at": 1.0, "name": "mine" })),
+        ("undo", json!({ "what": "undo" })),
+        ("undo", json!({ "what": "redo" })),
+    ];
+    let mut said = script(asked_about.to_vec());
+    said.extend(script(not.to_vec()));
+    said.extend(script(vec![("undo", json!({ "what": "redo" }))]));
+    said.extend(script(vec![("undo", json!({ "what": "redo" }))]));
+    let stand = Stand::start(Form::Claude, said);
+    talk_to(&mut app, &stand, Form::Claude);
+    app.prefs.assistant.at_once = true;
+    let mut h = window(app);
+    let asked = asks(&mut h, "read me the captions");
+    assert_eq!(asked.len(), asked_about.len(), "{asked:?}");
+    (0..asked.len()).for_each(|n| drop(did(&stand, n, 0)));
+    let a = h.state();
+    assert_eq!((a.prefs.ripple, a.prefs.snapping, a.prefs.linked_selection), (!ripple, !snap, !linked));
+    assert_eq!(a.keymap.keys_of(Action::SaveProject), "");
+    assert_eq!(a.doc.project().track_state_of(&ClipKind::Video, TrackRef::video(1).unwrap()).sync_locked, Some(false));
+
+    let asked = asks(&mut h, "and these");
+    assert!(asked.is_empty(), "{asked:?}");
+    let first = asked_about.len() + 1;
+    (0..not.len()).for_each(|n| drop(did(&stand, first + n, 0)));
+    assert!(format!("{:?}", h.state().doc.project().markers).contains("mine"));
+
+    // The user takes back a step of their own: that is not the chat's to bring back unasked.
+    let ids = h.state().doc.project().clips.iter().map(|c| c.id.clone()).collect();
+    h.state_mut().run(Command::Delete { ids, ripple: false }).unwrap();
+    h.state_mut().run(Command::Action(Action::Undo)).unwrap();
+    h.state_mut().tell_assistant("how long is it?", false).unwrap();
+    step_until(&mut h, "the question", |a| !a.agent.asked().is_empty());
+    assert_eq!(h.state().doc.project().clips.len(), all);
+    h.state_mut().answer_assistant(false, false);
+    until_idle(&mut h);
+    assert_eq!(h.state().doc.project().clips.len(), all);
+    // With nothing to bring back there is nothing to ask.
+    h.state_mut().run(Command::Action(Action::AddMarker)).unwrap();
+    assert!(asks(&mut h, "again").is_empty());
+    let last = stand.asked().last().unwrap().1["messages"].to_string();
+    assert!(last.contains("There is nothing to redo"), "{last}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One sentence says what the yes to several folders is, and it is so for every one of them.
+#[test]
+fn a_yes_to_several_folders_is_the_same_for_all_of_them() {
+    let dir = common::scratch("care-folders");
+    let home = PathBuf::from(std::env::var_os("HOME").or(std::env::var_os("USERPROFILE")).unwrap());
+    let mut app = with_clips(&dir);
+    std::fs::create_dir_all(dir.join("small/deep")).unwrap();
+    std::fs::copy(common::media(&dir).tone, dir.join("small/deep/c.wav")).unwrap();
+    let both = json!({ "paths": [home.join("not there.wav"), dir.join("small/a.wav")] });
+    let deep = json!({ "paths": [dir.join("small/deep/c.wav")] });
+    let stand = Stand::start(Form::Claude, script(vec![("import_files", both), ("import_files", deep)]));
+    talk_to(&mut app, &stand, Form::Claude);
+    app.dock = workspace::with_assistant();
+    let mut h = window(app);
+    h.state_mut().tell_assistant("bring them in", false).unwrap();
+    step_until(&mut h, "the question", |a| !a.agent.asked().is_empty());
+    steps(&mut h);
+    assert!(h.query_by_label_contains("in those folders in this chat, but not in the folders in them").is_some());
+    let later = until_idle(&mut h);
+    assert!(later.len() == 2 && later[1].contains("deep"), "a folder in the small one is asked about: {later:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With Save As the chat goes along with the project: there is one of it, and "Delete" leaves none.
+#[test]
+fn a_chat_goes_along_with_save_as() {
+    let dir = common::scratch("care-save-as");
+    let stand = Stand::start(Form::Claude, words(9));
+    let mut h = chatting(&dir, &stand, true);
+    asks(&mut h, "private words");
+    kept_so(&mut h, &dir, "it to be kept", |k| k.len() == 1);
+    let was = kept(&dir)[0].0.clone();
+    h.state_mut().run(Command::SaveAs(dir.join("two.splice"))).unwrap();
+    common::settle(h.state_mut());
+    steps(&mut h);
+    kept_so(&mut h, &dir, "it to go along", |k| k.len() == 1 && k[0].0 != was);
+    asks(&mut h, "more words");
+    kept_so(&mut h, &dir, "one file", |k| k.len() == 1 && k[0].1.contains("private") && k[0].1.contains("more"));
+    let now = kept(&dir)[0].0.clone();
+    // The project under its old name has nothing of it.
+    h.state_mut().run(Command::Open(dir.join("film.splice"))).unwrap();
+    common::settle(h.state_mut());
+    (0..20).for_each(|_| {
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    });
+    assert!(!has(&h, "private words") && h.state().agent.shelf.chats.is_empty());
+    h.state_mut().run(Command::Open(dir.join("two.splice"))).unwrap();
+    step_until(&mut h, "its chat", |a| format!("{:?}", a.agent.log()).contains("private words"));
+    // (An earlier version left a copy under the old name.)
+    drop(h);
+    std::fs::create_dir_all(was.parent().unwrap()).unwrap();
+    std::fs::copy(&now, &was).unwrap();
+    let mut app = common::app(&dir);
+    app.run(Command::Open(dir.join("two.splice"))).unwrap();
+    talk_to(&mut app, &stand, Form::Claude);
+    app.dock = workspace::with_assistant();
+    let mut h = window(app);
+    step_until(&mut h, "its chat", |a| format!("{:?}", a.agent.log()).contains("private words"));
+    assert_eq!(kept(&dir).len(), 2);
+    h.get_by_label("Chats").click();
+    steps(&mut h);
+    click(&mut h, "Delete the chat that is open");
+    kept_so(&mut h, &dir, "all of it to be gone", |k| k.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }

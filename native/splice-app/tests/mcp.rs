@@ -1019,6 +1019,30 @@ fn an_undo_reaches_into_a_nest_it_worked_in() {
     assert!(e.contains("not yours") && inside(&app) == both, "{e}");
 }
 
+/// A nest it had done more in than the history holds: what is left of it there does not say any
+/// more whether the user did something first, so that is not taken back with it.
+#[test]
+fn the_users_step_in_a_nest_is_not_forgotten_behind_fifty_others() {
+    let dir = common::scratch("mcp-fifty");
+    let (mut app, a) = open_app(&dir);
+    let clip = one(&mut app, &a, "add_title", json!({ "text": "In it", "at": 0.0 })).expect("made");
+    one(&mut app, &a, "nest_clips", json!({ "clips": [clip["clips"][0]["id"]], "name": "Scene" })).expect("nested");
+    let nest = app.doc.project().media.iter().find(|m| m.nested_project.is_some()).expect("a nest").id.clone();
+    app.run(Command::EnterNest(nest.clone())).unwrap();
+    app.run(Command::Action(Action::AddMarker)).unwrap();
+    let _ = one(&mut app, &a, "get_project", json!({}));
+    for i in 0..55 {
+        let at = f64::from(i + 1) / 10.0;
+        one(&mut app, &a, "add_marker", json!({ "at": at, "name": format!("p{i}") })).expect("made");
+    }
+    assert_eq!(app.doc.editor.undo_depth(), 50);
+    one(&mut app, &a, "open_sequence", json!({})).expect("outside");
+    let e = one(&mut app, &a, "undo", json!({ "what": "undo" })).unwrap_err();
+    assert!(e.contains("not yours"), "{e}");
+    let inside = app.doc.project().media_by_id(&nest).unwrap().nested_project.as_ref().unwrap();
+    assert_eq!(inside.markers.iter().flatten().count(), 56);
+}
+
 /// How safe the user's work is and where their panels are is not another program's to change;
 /// what else it sets is said in the status bar.
 #[test]
@@ -1031,7 +1055,7 @@ fn preferences_are_changed_in_the_open_and_never_to_less_safe_ones() {
     for s in [0, every + 1] {
         let args = json!({ "autosave_seconds": s, "shortcut_for": "undo", "keys": "F9" });
         let e = one(&mut app, &a, "set_preferences", args).unwrap_err();
-        assert!(e.contains("Only the user") && e.contains("Nothing was done"), "{e}");
+        assert!(e.contains("only the user") && e.contains("Nothing was done"), "{e}");
     }
     let classic = app.prefs.classic;
     for w in ["classic", "assistant"] {
@@ -1043,21 +1067,37 @@ fn preferences_are_changed_in_the_open_and_never_to_less_safe_ones() {
     one(&mut app, &a, "set_preferences", json!({ "autosave_seconds": every - 1 })).expect("safer");
     let s = says(&mut app);
     assert!(s.contains("Another program") && s.contains(&format!("autosave every {} s", every - 1)), "{s}");
-    one(&mut app, &a, "set_preferences", json!({ "shortcut_for": "undo", "keys": "F9" })).expect("set");
-    let s = says(&mut app);
-    assert!(s.contains("Another program") && s.contains("undo") && s.contains("F9"), "{s}");
-    let snap = !app.prefs.snapping;
-    one(&mut app, &a, "show", json!({ "snapping": snap })).expect("set");
-    assert!(says(&mut app).contains("snapping"));
+    // What the user's next key does is theirs as well; what is so already is not changed.
+    let (ripple, snap, linked) = (app.prefs.ripple, app.prefs.snapping, app.prefs.linked_selection);
+    for (name, args) in [
+        ("set_preferences", json!({ "shortcut_for": "undo", "keys": "F9" })),
+        ("show", json!({ "ripple": !ripple })),
+        ("show", json!({ "snapping": !snap })),
+        ("show", json!({ "linked_selection": !linked })),
+        ("show", json!({ "tool": "razor" })),
+    ] {
+        let e = one(&mut app, &a, name, args).unwrap_err();
+        assert!(e.contains("only the user") && e.contains("Nothing was done"), "{e}");
+    }
+    assert_eq!((app.prefs.ripple, app.prefs.snapping, app.prefs.linked_selection), (ripple, snap, linked));
+    assert_eq!((app.tool, &app.keymap_text), (splice_app::app::Tool::Select, &keys));
+    one(&mut app, &a, "show", json!({ "snapping": snap, "safe_areas": true })).expect("shown");
+    assert!(app.safe_areas && says(&mut app).is_empty());
+    let sound = !app.prefs.audio;
+    one(&mut app, &a, "set_preferences", json!({ "play_sound": sound })).expect("nothing in the film");
+    assert!(says(&mut app).contains("play sound"));
     one(&mut app, &a, "set_preferences", json!({})).expect("only told");
     assert_eq!(says(&mut app), "");
     // Without a window nothing of it is written, whoever asks.
     let kept = || std::fs::read_to_string(dir.join("config/keymap.txt")).unwrap_or_default();
     let before = kept();
-    assert!(before.contains("F9"));
     app.agent.outside.alone = Some(false);
     common::stand::call(&mut app, "set_preferences", json!({ "shortcut_for": "undo", "keys": "F8" }));
     assert_eq!(kept(), before);
+    // (With one it is.)
+    app.agent.outside.alone = None;
+    common::stand::call(&mut app, "set_preferences", json!({ "shortcut_for": "undo", "keys": "F8" }));
+    assert!(kept().contains("F8"));
 }
 
 /// A program that leaves while a project is read for it does not have it opened afterwards, and
@@ -1086,9 +1126,13 @@ fn what_a_client_that_left_had_begun_is_stopped() {
         drop(s);
         // (Until it is known that nobody waits any more.)
         std::thread::sleep(Duration::from_millis(400));
+        // What was already being written is finished, and nothing else.
         let written = dir.join("cut.fcpxml").exists();
         app.take_outside(false);
-        assert!(app.interchange.is_none(), "{name} goes on");
+        let begun = app.interchange.is_some();
+        assert!(!begun || name == "export_timeline", "{name} goes on");
+        app.wait_background(SOON);
+        let written = written || begun;
         std::thread::sleep(Duration::from_millis(400));
         one(&mut app, &a, "get_project", json!({})).expect("still there");
         assert_eq!(app.doc.path.as_deref(), Some(dir.join("mine.splice").as_path()), "{name}");
@@ -1106,6 +1150,6 @@ fn a_shortcut_that_is_only_asked_for_stays() {
     assert!(!had.is_empty());
     let v = one(&mut app, &a, "set_preferences", json!({ "shortcut_for": "zoom in" })).expect("told");
     assert_eq!((&v["shortcut"]["keys"], app.keymap.keys_of(Action::ZoomIn)), (&json!(had), had.clone()));
-    let v = one(&mut app, &a, "set_preferences", json!({ "shortcut_for": "zoom in", "keys": "" })).expect("set");
+    let v = common::stand::call(&mut app, "set_preferences", json!({ "shortcut_for": "zoom in", "keys": "" }));
     assert_eq!((&v["shortcut"]["keys"], app.keymap.keys_of(Action::ZoomIn)), (&json!(""), String::new()));
 }

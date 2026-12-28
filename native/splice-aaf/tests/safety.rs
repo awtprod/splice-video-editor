@@ -239,7 +239,8 @@ fn where_only_new_files_are_wanted_what_is_there_stays() {
     let make = |folder: &str, hooks: Hooks<'static>| {
         turnover::consolidated(&project, &export(hooks), &package, folder, Some(&aaf), &AudioSource)
     };
-    let all = || Hooks { only_new: OnlyNew::All, ..Hooks::default() };
+    let but = |files: &[&Path], folder| OnlyNew::But { files: files.iter().map(|f| f.to_path_buf()).collect(), folder };
+    let all = || Hooks { only_new: but(&[], true), ..Hooks::default() };
     let e = make("Audio Files", all()).err().expect("refused").0;
     assert!(e.contains("Audio Files") && e.contains("there already"), "{e}");
     assert_eq!(snapshot(&package), before);
@@ -248,7 +249,7 @@ fn where_only_new_files_are_wanted_what_is_there_stays() {
     let late: &'static Path = Box::leak(aaf.clone().into_boxed_path());
     let appears: &'static dyn Fn() -> Result<(), String> =
         Box::leak(Box::new(move || std::fs::write(late, b"it came meanwhile").map_err(|e| e.to_string())));
-    for only_new in [OnlyNew::All, OnlyNew::This(aaf.clone())] {
+    for only_new in [but(&[], true), but(&[], false)] {
         let e = make("Sound", Hooks { only_new, before_publish: Some(appears), ..Hooks::default() })
             .err()
             .expect("refused")
@@ -261,6 +262,18 @@ fn where_only_new_files_are_wanted_what_is_there_stays() {
     }
     make("Sound", all()).unwrap();
     assert!(aaf.is_file() && package.join("Sound").is_dir());
+
+    // Of what is there only what is named is replaced: with one that is not, none is.
+    let sound: Vec<PathBuf> = std::fs::read_dir(package.join("Sound")).unwrap().map(|f| f.unwrap().path()).collect();
+    assert!(sound.len() > 1);
+    let named = |n: usize| sound[n..].iter().map(PathBuf::as_path).chain([aaf.as_path()]).collect::<Vec<_>>();
+    std::fs::write(&sound[0], b"the user's").unwrap();
+    let before = snapshot(&package);
+    let e = make("Sound", Hooks { only_new: but(&named(1), false), ..Hooks::default() }).err().expect("refused").0;
+    assert!(e.contains("there already"), "{e}");
+    assert_eq!(snapshot(&package), before);
+    make("Sound", Hooks { only_new: but(&named(0), false), ..Hooks::default() }).unwrap();
+    assert_ne!(std::fs::read(&sound[0]).unwrap(), b"the user's");
     std::fs::remove_dir_all(dir).ok();
 }
 

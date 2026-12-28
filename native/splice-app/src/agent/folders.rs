@@ -52,11 +52,17 @@ pub fn touches(tool: &Tool, a: &Value, base: Option<&Path>) -> Touches {
 /// What a yes to a call that reads allows from then on, as the user is told.
 pub(super) fn then_allowed(tool: &Tool, what: &Touches) -> Option<&'static str> {
     let Touches::Reads(folders) = what else { return None };
-    let wide = folders.iter().any(|f| resolve(f).is_ok_and(|f| wide(&f)));
-    Some(match (wide, tool.name == "find_files") {
-        (false, _) => "It may then go on reading in that folder in this chat.",
-        (true, false) => "It may then go on reading files in that folder in this chat, but not in the folders in it.",
-        (true, true) => "It may then list that folder again in this chat. The files in it are asked about.",
+    let one = folders.windows(2).all(|f| f[0] == f[1]);
+    Some(match (Yes::to(tool, folders), one) {
+        (Yes::Deep, true) => "It may then go on reading in that folder in this chat.",
+        (Yes::Deep, false) => "It may then go on reading in those folders in this chat.",
+        (Yes::Files, true) => {
+            "It may then go on reading files in that folder in this chat, but not in the folders in it."
+        }
+        (Yes::Files, false) => {
+            "It may then go on reading files in those folders in this chat, but not in the folders in them."
+        }
+        (Yes::List, _) => "It may then list that folder again in this chat. The files in it are asked about.",
     })
 }
 
@@ -69,6 +75,19 @@ enum Yes {
     Files,
     /// Its list.
     List,
+}
+
+impl Yes {
+    /// What a yes to a call that reads in `folders` is, for every one of them: what is said of it is
+    /// said once. (A yes to one film in the home folder, or to the list of what is there, is none to
+    /// all that is in it.)
+    fn to(tool: &Tool, folders: &[PathBuf]) -> Yes {
+        match (folders.iter().any(|f| resolve(f).is_ok_and(|f| wide(&f))), tool.name == "find_files") {
+            (false, _) => Yes::Deep,
+            (true, false) => Yes::Files,
+            (true, true) => Yes::List,
+        }
+    }
 }
 
 /// The folders of this chat.
@@ -111,15 +130,8 @@ impl Folders {
     pub fn allow(&mut self, tool: &Tool, what: &Touches, writes: bool) {
         match what {
             Touches::Reads(folders) => {
+                let (yes, listing) = (Yes::to(tool, folders), tool.name == "find_files");
                 for folder in folders.iter().filter_map(|f| resolve(f).ok()) {
-                    // (A yes to one film in the home folder, or to the list of what is there, is
-                    // none to all that is in it.)
-                    let listing = tool.name == "find_files";
-                    let yes = match (wide(&folder), listing) {
-                        (false, _) => Yes::Deep,
-                        (true, false) => Yes::Files,
-                        (true, true) => Yes::List,
-                    };
                     if !self.may_read(&folder, listing) {
                         self.reads.push((folder, yes));
                     }
