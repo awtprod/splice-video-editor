@@ -26,6 +26,7 @@ pub mod ramp;
 pub mod replace;
 pub mod sequence;
 pub mod session;
+pub mod subclips;
 pub mod titles;
 
 use std::sync::Arc;

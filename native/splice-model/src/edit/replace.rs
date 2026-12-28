@@ -91,6 +91,7 @@ pub fn replace_clip(p: &ValidProject, id: &str, media: &MediaId, ctx: Ctx, silen
             d.noise = None;
         }
     }
+    super::subclips::let_new_go(p, &mut next, media);
     commit(p, next, if *silent { ctx.without_links() } else { ctx })
 }
 

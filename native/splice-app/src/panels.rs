@@ -282,6 +282,7 @@ impl SpliceApp {
             self.bins.renaming = Some((m.id.clone(), m.name.clone()));
             ui.close();
         }
+        self.subclip_media_menu(ui, m);
         if ui.button("Relink…").clicked() {
             self.open_file_dialog(crate::dialogs::Purpose::Relink(m.id.clone()));
             ui.close();

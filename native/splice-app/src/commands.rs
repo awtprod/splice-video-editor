@@ -345,6 +345,8 @@ pub enum Command {
     TrimBy(i64),
     /// Trim mode to the next (`true`) or previous cut on its track.
     TrimNext(bool),
+    /// Subclips made, changed and trimmed past.
+    Subclip(crate::subclips::Do),
     /// Cut, copy, paste and the other everyday clip edits, and the sequence's settings.
     Clip(crate::clipboard::ClipEdit),
 }
@@ -664,6 +666,7 @@ impl SpliceApp {
             Command::SourceMark(edge, at) => self.set_source_mark(edge, at)?,
             Command::PlaceAt { lane, at, insert } => self.place_at(lane, at, insert)?,
             Command::NewAdjustment { lane, at } => self.new_adjustment(lane, at)?,
+            Command::Subclip(what) => self.subclip_do(what)?,
             Command::Quit => self.request_quit(),
             Command::NewTitle { at } => self.new_title(at)?,
             Command::SetTitle(id, patch) => {
@@ -1296,6 +1299,7 @@ impl SpliceApp {
                 let name = splice_model::edit::nest::next_nest_name(self.doc.project());
                 self.dialog = Some(crate::dialogs::Dialog::Nest { name, error: None });
             }
+            Action::MakeSubclip => self.ask_subclip()?,
             Action::NewTitle => {
                 let at = self.doc.editor.time;
                 self.new_title(at)?;

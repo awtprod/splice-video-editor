@@ -518,6 +518,8 @@ pub fn save_premiere_checked(
     base: Option<&Path>,
     disk: Option<&OnDisk>,
 ) -> Result<Saved, String> {
+    // (Premiere's subclips are not written: their clips are the original's.)
+    let project = &splice_model::edit::subclips::flattened(project).0;
     let value = splice_model::migrate::export_reference(project);
     let folder = std::path::absolute(dest).ok().and_then(|d| d.parent().map(Path::to_path_buf));
     let local = splice_nleprojects::cli::LocalFiles {

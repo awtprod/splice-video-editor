@@ -422,6 +422,7 @@ pub fn media_row(app: &SpliceApp, m: &splice_model::schema::Media) -> Value {
     if m.duration > Time::ZERO && m.still != Some(true) {
         v["length"] = json!(secs(m.duration));
     }
+    super::gaps::subclip_row(app.doc.project(), m, &mut v);
     if let Some(b) = &m.bin {
         v["bin"] = b.as_str().into();
     }

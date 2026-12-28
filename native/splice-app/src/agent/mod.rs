@@ -17,6 +17,7 @@ pub mod change;
 pub mod eyes;
 pub mod fields;
 pub mod files;
+pub mod gaps;
 pub mod http;
 pub mod keys;
 pub mod look;

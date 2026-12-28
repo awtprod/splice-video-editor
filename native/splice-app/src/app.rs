@@ -1950,6 +1950,7 @@ impl SpliceApp {
                 self.menu_item(ui, "Add default sound transition", Action::DefaultAudioTransition);
                 ui.separator();
                 self.menu_item(ui, "Nest…", Action::Nest);
+                self.menu_item(ui, "Make subclip…", Action::MakeSubclip);
                 ui.separator();
                 self.menu_item(ui, "New title", Action::NewTitle);
                 self.menu_item(ui, "New adjustment clip", Action::NewAdjustmentClip);

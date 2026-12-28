@@ -1047,6 +1047,8 @@ fn every_editing_tool_does_its_work() {
     go(&mut app, "organize_media", json!({ "media": [media[0], media[2]], "bin": "Interviews" }));
     go(&mut app, "organize_media", json!({ "media": [media[0]], "name": "Camera A", "bin": null }));
     go(&mut app, "organize_media", json!({ "remove_bin": "Interviews" }));
+    let made = go(&mut app, "set_subclip", json!({ "of": media[0], "from": 0.5, "to": 1.5, "name": "Answer" }));
+    assert!(made["about"].as_str().is_some_and(|t| t.contains("“Answer”")), "{made}");
     let cams =
         go(&mut app, "create_multicam", json!({ "media": [media[0], media[1]], "sync": "in_points", "name": "Both" }));
     assert!(cams["about"].as_str().is_some_and(|t| t.contains("multicam item is")), "{cams}");

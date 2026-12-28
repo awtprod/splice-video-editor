@@ -92,6 +92,7 @@ pub struct Tool {
 static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     let mut all = super::look::tools();
     all.extend(super::change::tools());
+    all.extend(super::gaps::tools());
     all.extend(super::files::tools());
     all
 });
@@ -439,6 +440,7 @@ pub fn offered(c: &Command) -> Offer {
         Command::AddBin(_) | Command::RemoveBin(_) | Command::FileMedia(..) | Command::RenameMedia(..) => {
             Tool("organize_media")
         }
+        Command::Subclip(_) => Tool("set_subclip"),
         Command::RemoveMedia(_) => Tool("remove_media"),
         Command::OpenSource(_) | Command::SourceSeek(_) | Command::SourceMark(..) | Command::SetTargets { .. } => {
             No("the source monitor is the user's: add_clip takes the source times and the tracks")
@@ -570,6 +572,7 @@ fn offered_action(a: Action) -> Offer {
         | Action::Assistant => VIEW,
         Action::AddMarker | Action::AddClipMarker => Tool("add_marker"),
         Action::DefaultTransition | Action::DefaultAudioTransition => Tool("set_transition"),
+        Action::MakeSubclip => Tool("set_subclip"),
         Action::NewTitle => Tool("add_title"),
         Action::Nest => Tool("nest_clips"),
         Action::NewAdjustmentClip => Tool("add_adjustment"),

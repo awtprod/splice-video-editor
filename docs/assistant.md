@@ -28,7 +28,7 @@ It is optional. Splice comes with no model and no account: you choose who runs t
 - An undo of anything but its own last step is asked about, also when other changes are not.
 - **Stop** ends a request; what was already done stays, as that one step.
 - It knows where the playhead is and what is selected, so "this clip" and "here" work.
-- It can cut, move, trim and place clips, set speed, transitions, titles, captions and markers, grade, use the picture and sound effects, bring clips to one loudness, lower music under speech, mix, and export through the render queue. To judge its work it measures the picture (the scopes) and listens to the sound (loudness, silences).
+- It can cut, move, trim and place clips, make subclips, set speed, transitions, titles, captions and markers, grade, use the picture and sound effects, bring clips to one loudness, lower music under speech, mix, and export through the render queue. To judge its work it measures the picture (the scopes) and listens to the sound (loudness, silences).
 - It cannot hear words, because it has no transcript: for cuts by what is said, import captions or give it times.
 - Camera RAW settings, a clip's recorded colour space, motion tracking, recording your voice and handing over to other programs stay yours to do in the window.
 

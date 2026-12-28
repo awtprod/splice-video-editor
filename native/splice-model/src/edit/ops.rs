@@ -1085,6 +1085,7 @@ pub fn place_source(p: &ValidProject, id: &str, how: &Placement, ctx: Ctx, ids: 
     }
     let clips = source_clips(p, item, &selection, (speed != 1.0).then_some(speed), start, picture, sound, ids);
     next.clips.extend(clips.into_iter().map(Arc::new));
+    super::subclips::let_new_go(p, &mut next, id);
     if used_marks {
         next.marks = None;
     }
@@ -1176,6 +1177,9 @@ pub fn place_in_a_row(
         }
         next.clips.extend(run.clips.into_iter().map(Arc::new));
     }
+    for i in items {
+        super::subclips::let_new_go(p, &mut next, &i.media);
+    }
     Ok(Row { next: if placed > 0 { commit(p, next, ctx)? } else { None }, placed, refused })
 }
 
@@ -1208,6 +1212,7 @@ pub fn add_to_timeline(p: &ValidProject, id: &str, ctx: Ctx, ids: &mut Ids) -> O
     ensure_unblocked(&ctx)?;
     let mut next = p.to_project();
     next.clips.extend(clips.into_iter().map(Arc::new));
+    super::subclips::let_new_go(p, &mut next, id);
     commit(p, next, ctx)
 }
 

@@ -820,6 +820,8 @@ pub enum Dialog {
     Sequence(Box<crate::sequence_ui::SequenceForm>),
     /// Match an empty sequence to the first clip placed in it?
     MatchSequence(Box<crate::sequence_ui::MatchOffer>),
+    /// A subclip being made or changed.
+    Subclip(Box<crate::subclips::SubclipForm>),
     /// Nest the selected clips: the name (and why the last try was refused).
     Nest {
         name: String,
@@ -1230,6 +1232,7 @@ impl SpliceApp {
             d @ Dialog::Multicam(..) => self.pro_dialog(ctx, d, &mut keep),
             d @ (Dialog::TimelineExport(..) | Dialog::ResolveSave(..)) => self.timeline_dialog(ctx, d, &mut keep),
             Dialog::Clip(d) => self.clip_dialog(ctx, d, &mut keep),
+            Dialog::Subclip(f) => self.subclip_dialog(ctx, f, &mut keep),
             Dialog::Sequence(f) => self.sequence_dialog(ctx, f, &mut keep),
             Dialog::MatchSequence(o) => self.match_dialog(ctx, o, &mut keep),
             Dialog::Saving(path) => {
