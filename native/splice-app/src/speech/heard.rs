@@ -846,3 +846,20 @@ fn names<'a>(p: &ValidProject, clips: impl IntoIterator<Item = &'a Arc<Clip>>) -
 pub fn removed_by(p: &ValidProject, ranges: &[(Time, Time)], lanes: &[TrackRef]) -> Vec<String> {
     names(p, ranges.iter().flat_map(|r| within(p, r.0, r.1, lanes)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clip_s_end_in_whole_ms_is_still_its_frame() {
+        let rate = FrameRate::new(24000, 1001).unwrap();
+        for frame in 1..200 {
+            let (a, b) = (rate.frames(frame), rate.frames(frame + 40));
+            // (Rounded up or down, as it happens.)
+            let (from, to) = (ms(a.as_secs_f64()), ms(b.as_secs_f64()));
+            let c = Cut { from, to, from_within: (from, from + 500), to_within: (to - 500, to) };
+            assert_eq!(on_frames(&c, rate), Some((a, b)), "{frame}");
+        }
+    }
+}

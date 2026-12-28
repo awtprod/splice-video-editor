@@ -51,7 +51,7 @@ pub(super) struct Lists {
     shape: Shape,
     replace: bool,
     marked: bool,
-    model: usize,
+    pub model: usize,
     /// The transcripts on the disk when the window was opened.
     pub kept: splice_speech::store::Kept,
 }

@@ -575,6 +575,41 @@ fn quitting_waits_until_nothing_listens_any_more_but_not_for_ever() {
     assert!(!over && took < Duration::from_secs(7), "{over} {took:?}");
 }
 
+/// Hears "Water", and somebody writes the file anew meanwhile.
+struct Meanwhile(PathBuf);
+
+impl splice_speech::Recogniser for Meanwhile {
+    fn hear(
+        &mut self,
+        _: &[f32],
+        _: Option<&str>,
+        _: &std::sync::atomic::AtomicBool,
+    ) -> Result<splice_speech::Heard, splice_speech::Error> {
+        let mut sound = std::fs::read(&self.0).unwrap();
+        let middle = sound.len() / 2;
+        sound[middle] ^= 1;
+        std::fs::write(&self.0, sound).unwrap();
+        let word = splice_speech::HeardWord { from: 0.5, to: 0.8, text: "Water".into(), confidence: 0.9, glued: false };
+        Ok(splice_speech::Heard { language: None, words: vec![word] })
+    }
+}
+
+#[test]
+fn a_file_that_is_written_anew_while_it_is_listened_to_gets_no_transcript() {
+    let dir = common::scratch("speech-meanwhile");
+    let mut app = common::app(&dir);
+    with_films(&mut app, &dir, &[("a.wav", "Water the plants")]);
+    let file = dir.join("a.wav");
+    app.speech.hears = Some(std::sync::Arc::new(move |_: &Path, _: &std::sync::atomic::AtomicBool| {
+        Ok(Box::new(Meanwhile(file.clone())) as Box<dyn splice_speech::Recogniser>)
+    }));
+    transcribe(&mut app);
+    let said = app.status.clone().unwrap().text;
+    assert!(said.contains("changed while it was listened to. Transcribe it again"), "{said}");
+    assert_eq!(text(&mut app), "");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn two_windows_correct_a_word_each_and_both_show_and_keep_them() {
     let dir = common::scratch("speech-windows");
@@ -660,6 +695,12 @@ fn transcripts_are_deleted_by_the_user_after_a_question() {
     click(&mut h, Role::Button, "Delete");
     shows(&mut h, "");
     assert!(kept(&dir).is_empty());
+    // The window for the model begins with the one in use.
+    h.state_mut().prefs.speech.model = "quick".into();
+    click(&mut h, Role::Button, "More");
+    click(&mut h, Role::Button, "Speech model and language…");
+    h.run_steps(3);
+    assert!(h.query_by_label("Fetch “Quick”").is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

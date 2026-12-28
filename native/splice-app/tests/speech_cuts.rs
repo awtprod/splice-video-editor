@@ -150,6 +150,11 @@ fn a_clip_nobody_has_transcribed_is_a_wall() {
     let said = call(&mut app, "shorten_pauses", json!({ "longer_than": 1.0, "to": 0.5, "with_sounds": true }));
     assert!(said.contains("There is no such pause"), "{said}");
     assert_eq!(length(&app), long);
+    // Words chosen from before it to after it go, and it stays.
+    call(&mut app, "cut_words", json!({ "cuts": [{ "words": "plants um every" }] }));
+    assert_eq!(text(&mut app), "Water the morning.");
+    assert_eq!((holds(&app, &b, ClipKind::Video), holds(&app, &b, ClipKind::Audio)), (was, was));
+    in_sync(app.doc.project());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

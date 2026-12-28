@@ -540,6 +540,33 @@ mod tests {
         many: false,
     };
 
+    #[test]
+    fn what_was_found_before_something_new_was_written_does_not_come_after_it() {
+        let folder = std::env::temp_dir().join(format!("splice-keeper-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("a.wav");
+        std::fs::write(&file, b"a sound").unwrap();
+        let media: Media = serde_json::from_value(
+            serde_json::json!({ "id": "a", "name": "a", "src": file, "type": "audio", "duration": "1/1" }),
+        )
+        .unwrap();
+        let source = Source { names: Arc::new(Names::of_file(&media, None)), stream: None };
+        let content = found(&source).expect("it is there").1;
+        let mut keeper = Keeper::new(folder.join("kept"));
+        // It is looked for, and heard, before the first answer is taken in.
+        keeper.look(source.clone());
+        keeper.keep(source, content, file, Arc::default());
+        let mut told = Vec::new();
+        while keeper.looking > 0 || keeper.writing() {
+            if let Some(Told::Found(_, e)) = keeper.next(Duration::from_secs(20)) {
+                told.push(e.transcript.is_some());
+            }
+        }
+        assert_eq!(told, [true]);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
     fn begun(folder: &Path) -> u64 {
         SMALL.alone(folder).unwrap().begun()
     }

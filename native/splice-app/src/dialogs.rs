@@ -171,7 +171,9 @@ impl Purpose {
                 "Blackmagic's library (BlackmagicRawAPI.dll, libBlackmagicRawAPI.so), or a program that speaks the Splice RAW decoder contract."
             }
             Purpose::RawDecoder(_) => "The maker's decoder program.",
-            Purpose::SpeechModel => "One of Whisper's models in whisper.cpp's format (ggml-….bin).",
+            Purpose::SpeechModel => {
+                "One of whisper.cpp's own model files, unchanged (ggml-tiny.bin to ggml-large-v3-turbo.bin)."
+            }
             Purpose::TitleText(_) => "A text file (.txt), or a spreadsheet saved as tab-separated text (.txt or .tsv).",
             _ => return None,
         })

@@ -409,7 +409,7 @@ impl SpliceApp {
             match &text {
                 Text::Sequence(_) => {
                     let cut = ui.add_enabled(n > 0, egui::Button::new("Cut out").small());
-                    let hint = "Take the selected words out of every track and close the gap (Delete)";
+                    let hint = "Take the selected words out and close the gap, as Extract does (Delete)";
                     if cut.on_hover_text(hint).on_disabled_hover_text("Select words first").clicked() {
                         self.pending.push(Command::Speech(Do::CutSelected));
                     }

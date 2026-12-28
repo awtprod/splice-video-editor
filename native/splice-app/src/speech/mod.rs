@@ -448,6 +448,8 @@ impl SpliceApp {
                 self.speech.lists.kept = self.speech.kept();
                 self.speech.look_for_models();
                 self.speech.lists.anew();
+                let used = self.prefs.speech.model().id;
+                self.speech.lists.model = MODELS.iter().position(|m| m.id == used).unwrap_or(0);
                 Ok(())
             }
             Do::Close => {

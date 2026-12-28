@@ -29,7 +29,7 @@ It is optional. Splice comes with no model and no account: you choose who runs t
 - **Stop** ends a request; what was already done stays, as that one step.
 - It knows where the playhead is and what is selected, so "this clip" and "here" work.
 - It can cut, move, trim and place clips, set speed, transitions, titles, captions and markers, grade, use the picture and sound effects, bring clips to one loudness, lower music under speech, mix, and export through the render queue. To judge its work it measures the picture (the scopes) and listens to the sound (loudness, silences).
-- It can cut by what is said. It has the sound transcribed on your computer (as **Transcribe** in the Text panel does), reads the text, and takes out words, hesitations, repeats and long pauses, puts quotes from several clips together, or writes captions. That needs a speech model, once: 148 to 574 MB from huggingface.co, and it asks before it fetches one. Speech to text makes mistakes, and leaves some hesitations out: listen to the cuts.
+- It can cut by what is said. It has the sound transcribed on your computer (as **Transcribe** in the Text panel does), reads the text, and takes out words, hesitations, repeats and long pauses, puts quotes from several clips together, or writes captions. That needs a speech model, once: 148 to 574 MB from huggingface.co, and it asks before it fetches one. Its answer says from when to when it cut, names every clip that is gone entirely, and lists what it left for you to judge. Speech to text makes mistakes, and with a halting speaker many (about a quarter of the words), and leaves a third to six in ten of the hesitations out: listen to the cuts. [Transcripts](transcripts.md)
 - Camera RAW settings, a clip's recorded colour space, motion tracking, recording your voice and handing over to other programs stay yours to do in the window.
 
 The line under the message field shows how much text has gone back and forth and, where the price is known, about what it cost.
@@ -59,7 +59,8 @@ The other program then starts `splice-app --mcp-window`, which hands its calls o
 
 - Every change is a step of its own for Undo, and the status bar says what was done. The other program can take back only what it did itself, and only until somebody else changes something.
 - It works on while the window is minimised. Your work is kept for recovery meanwhile as always, and closing the window from the taskbar asks about unsaved changes.
-- **Splice does not ask before a change here; the other program does**, unless you told it not to. It is told of each tool whether it changes anything. No tool writes over a file that is there, but for saving the open project.
+- **Splice does not ask before a change here; the other program does**, unless you told it not to. It is told of each tool whether it changes anything. No tool writes over a file that is there, but for saving the open project, and transcribing again or correcting a word, which change the [transcript](transcripts.md) Splice keeps.
+- **It cannot fetch a speech model.** Asked to transcribe without one, it is told where you can press **Fetch**.
 - Pictures only if you tick **They may see pictures**: they go to that program and the service it uses. Sound is never handed out.
 - Only programs on this computer can connect, and only with the token, which is kept in a file in the settings folder that only you can read (`mcp.json`). Web pages are turned away. **New token** shuts out whoever has the old one. `--mcp-window` sends the token only to a window that has shown it has it already.
 - While you are working with the assistant in the panel, a dialog is open or a voice-over is being recorded, other programs can look but not change anything.
