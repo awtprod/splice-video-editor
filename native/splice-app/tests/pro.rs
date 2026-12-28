@@ -1168,6 +1168,7 @@ fn idle_fixture() {
             no_recovery: true,
             audio: Some(splice_app::sound::null_opener(48_000, 2)),
             log_dir: None,
+            alone: None,
         },
         None,
     );

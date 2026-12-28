@@ -419,6 +419,16 @@ fn mix_source(
     Ok(MixSource::new(mixer, start, end).with_pull(opts.pull_frames))
 }
 
+/// The stereo mix of `range` (`None`: the whole timeline), the master bus included, before any
+/// normalization and limiting: to be measured.
+pub fn mixed(
+    project: &Project,
+    provider: &Arc<dyn SourceProvider>,
+    range: Option<(Time, Time)>,
+) -> Result<MixSource, Error> {
+    mix_source(project, provider, &ExportOptions { range, ..Default::default() }, None, Master::Full)
+}
+
 /// What an export did.
 pub struct Exported {
     pub frames: u64,

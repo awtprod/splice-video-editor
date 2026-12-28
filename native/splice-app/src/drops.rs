@@ -158,7 +158,7 @@ impl SpliceApp {
     }
 
     /// The sequence that is open now.
-    fn open_sequence(&self) -> Sequence {
+    pub(crate) fn open_sequence(&self) -> Sequence {
         self.doc.nests.iter().map(|n| n.media.clone()).collect()
     }
 

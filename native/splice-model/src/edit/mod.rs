@@ -76,7 +76,8 @@ impl Ids {
         }
     }
 
-    fn reserve_project(&mut self, project: &Project) {
+    /// Keeps clear of the ids a project has.
+    pub fn reserve_project(&mut self, project: &Project) {
         for media in &project.media {
             self.reserve(&media.id);
             if let Some(nested) = &media.nested_project {

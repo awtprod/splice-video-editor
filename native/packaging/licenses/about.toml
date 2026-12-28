@@ -36,3 +36,7 @@ accepted = ["BSL-1.0"]
 
 [error-code]
 accepted = ["BSL-1.0"]
+
+# Named for WebAssembly only, as in deny.toml's exceptions.
+[webpki-root-certs]
+accepted = ["CDLA-Permissive-2.0"]

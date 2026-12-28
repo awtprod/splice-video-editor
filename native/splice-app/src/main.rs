@@ -11,6 +11,10 @@
 //!   --bench-out FILE               write the measurement as JSON
 //!   --screenshot FILE              save a PNG of the window after --screenshot-after frames, then quit
 //!   --resize-stress N              play and resize the window N times, then quit (tests)
+//!   --mcp                          no window: another program edits the project over the Model
+//!                                  Context Protocol on standard input and output
+//!   --mcp-window                   the same, in the window that is open (which must allow it)
+//!   --mcp-pictures                 with --mcp: the other program may be shown frames
 //!   --crash-test                   panic at once, as a crash would (checks crash reports)
 //! ```
 //! The log file and crash reports go to the logs folder (`SPLICE_LOG_DIR`; see
@@ -43,6 +47,9 @@ struct Args {
     open_source: Option<String>,
     resize_stress: Option<u32>,
     crash_test: bool,
+    mcp: bool,
+    mcp_window: bool,
+    mcp_pictures: bool,
 }
 
 /// `--resize-stress N`: plays the program monitor (restarting at the end) and resizes the window
@@ -116,6 +123,9 @@ fn parse() -> Result<Args, String> {
         open_source: None,
         resize_stress: None,
         crash_test: false,
+        mcp: false,
+        mcp_window: false,
+        mcp_pictures: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -129,6 +139,9 @@ fn parse() -> Result<Args, String> {
             "--config" => a.config = Some(PathBuf::from(value("--config")?)),
             "--no-recovery" => a.no_recovery = true,
             "--crash-test" => a.crash_test = true,
+            "--mcp" => a.mcp = true,
+            "--mcp-window" => a.mcp_window = true,
+            "--mcp-pictures" => a.mcp_pictures = true,
             "--open-source" => a.open_source = Some(value("--open-source")?),
             "--resize-stress" => {
                 a.resize_stress = Some(value("--resize-stress")?.parse().map_err(|_| "bad resize count")?)
@@ -147,7 +160,7 @@ fn parse() -> Result<Args, String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "splice-app [project] [--version] [--resize-stress N] [--size WxH] [--config DIR] [--no-recovery] [--bench-timeline N --bench-out FILE] [--screenshot FILE [--screenshot-after N]] [--crash-test]"
+                    "splice-app [project] [--version] [--resize-stress N] [--size WxH] [--config DIR] [--no-recovery] [--bench-timeline N --bench-out FILE] [--screenshot FILE [--screenshot-after N]] [--crash-test]\nsplice-app --mcp [project] [--mcp-pictures] [--config DIR]\nsplice-app --mcp-window [--config DIR]"
                 );
                 std::process::exit(0);
             }
@@ -180,6 +193,12 @@ impl eframe::App for App {
         splice_app::drops::aim(&mut self.app.drops, self.pointer.as_ref(), ctx, raw);
     }
 
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        // (Of a hidden window the pointer is as it was when it was last shown.)
+        let hands_off = ctx.input(|i| i.viewport().visible() != Some(false) && i.pointer.any_down());
+        self.app.unseen_frame(ctx, hands_off);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         if let (Some(b), Some(cpu)) = (self.bench.as_mut(), frame.info().cpu_usage) {
             b.record_cpu(cpu as f64 * 1000.0);
@@ -190,7 +209,7 @@ impl eframe::App for App {
             && st.step(&mut self.app, ui.ctx(), self.frames, &self.guard)
         {
             self.stress = None;
-            self.app.allow_close = true;
+            (self.app.allow_close, self.app.discard_on_exit) = (true, true);
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.frames += 1;
@@ -200,7 +219,7 @@ impl eframe::App for App {
                 b.finish(&self.app);
                 self.bench = None;
                 // A measurement's edits are not work to keep: close without asking.
-                self.app.allow_close = true;
+                (self.app.allow_close, self.app.discard_on_exit) = (true, true);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             } else {
                 ctx.request_repaint();
@@ -265,15 +284,43 @@ fn main() {
     let log_dir = splice_app::crashlog::logs_dir_for(args.config.as_deref());
     splice_app::crashlog::init(&log_dir);
     splice_app::crashlog::install_panic_hook(log_dir.clone());
-    let crash_test = args.crash_test;
+    // (Without a window nobody is there to read a message box.)
+    let quietly = args.crash_test || args.mcp;
+    if args.mcp_window {
+        let folder = args.config.unwrap_or_else(splice_app::prefs::config_dir);
+        let server = splice_app::mcp::stdio::window(folder);
+        splice_app::mcp::stdio::talk(&server, std::io::stdin().lock(), std::io::stdout());
+        return;
+    }
     // A panic that unwinds out of the editor ends it: then, on Windows (no console), a message
     // box names the crash report the hook wrote.
     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(args, log_dir))).is_err() {
-        if !crash_test {
+        if !quietly {
             splice_app::crashlog::fatal_alert();
         }
         std::process::exit(101);
     }
+}
+
+/// `--mcp`. (Without a usable GPU all but the pictures works.)
+fn alone(args: Args, log_dir: PathBuf) {
+    let gpu = Gpu::with_instance(Gpu::instance(None), &GpuOptions::default(), None);
+    let gpu = gpu.map(Arc::new).inspect_err(|e| eprintln!("splice-app: no usable GPU: {e}")).ok();
+    splice_engine::fonts::fonts().start();
+    let startup = Startup {
+        project: args.project,
+        config_dir: args.config,
+        no_recovery: true,
+        audio: None,
+        log_dir: Some(log_dir),
+        alone: None,
+    };
+    let input = std::io::BufReader::new(std::io::stdin());
+    if let Err(e) = splice_app::mcp::alone::run(startup, gpu, args.mcp_pictures, input, std::io::stdout()) {
+        eprintln!("splice-app: {e}");
+        std::process::exit(1);
+    }
+    std::process::exit(splice_app::app::exit_code());
 }
 
 fn run(args: Args, log_dir: PathBuf) {
@@ -283,6 +330,9 @@ fn run(args: Args, log_dir: PathBuf) {
         panic!("crash test (--crash-test)");
     }
     splice_media::init();
+    if args.mcp {
+        return alone(args, log_dir);
+    }
     let instance = Gpu::instance(None);
     let gpu = match Gpu::with_instance(instance, &GpuOptions::default(), None) {
         Ok(g) => Arc::new(g),
@@ -346,6 +396,7 @@ fn run(args: Args, log_dir: PathBuf) {
                 no_recovery: args.no_recovery || args.bench_clips.is_some(),
                 audio: None,
                 log_dir: Some(log_dir.clone()),
+                alone: None,
             };
             let mut app = SpliceApp::new(startup, Some(ctx));
             app.full_screen.screens = app_screens;

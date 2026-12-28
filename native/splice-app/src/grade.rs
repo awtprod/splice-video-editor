@@ -315,7 +315,7 @@ pub fn prop_named(name: &str) -> Option<&'static Prop> {
 }
 
 /// The keyframeable values of a clip's blur, sharpening, grain and the other effects beside them.
-fn finish_props() -> &'static [Prop] {
+pub(crate) fn finish_props() -> &'static [Prop] {
     static TABLE: std::sync::OnceLock<Vec<Prop>> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| {
         crate::finish_ui::props()

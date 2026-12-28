@@ -110,6 +110,7 @@ actions! {
     ReplaceClip = "replace-clip", "Replace the selected clip with the source monitor's, from its In mark";
     FullScreen = "full-screen", "Show the program picture alone on a screen";
     SequenceSettings = "sequence-settings", "Sequence settings (size, frame rate, timecode)";
+    Assistant = "assistant", "Write to the assistant";
 }
 
 /// The default keymap: the reference application's bindings, plus the tool keys (V, C).
@@ -196,10 +197,11 @@ duplicate = Ctrl+Alt+D
 freeze-frame = Shift+K
 replace-clip = F11
 full-screen = Ctrl+Backtick
+assistant = Ctrl+J
 ";
 
 /// Actions added since keymaps were first saved: a file from before them does not name them.
-const ADDED: [Action; 9] = [
+const ADDED: [Action; 10] = [
     Action::Cut,
     Action::Copy,
     Action::Paste,
@@ -209,6 +211,7 @@ const ADDED: [Action; 9] = [
     Action::FreezeFrame,
     Action::ReplaceClip,
     Action::FullScreen,
+    Action::Assistant,
 ];
 
 /// A saved keymap file with the default keys of the actions it is too old to know, where those

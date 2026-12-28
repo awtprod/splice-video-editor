@@ -52,6 +52,11 @@ impl Balance {
     pub fn busy(&self) -> bool {
         self.job.is_some()
     }
+
+    /// Ends it, without a word.
+    pub(crate) fn stop(&mut self) {
+        self.job = None;
+    }
 }
 
 /// Whether the clip `a` has the same picture and grade in two states of a project (it may have
@@ -138,31 +143,47 @@ impl SpliceApp {
     /// Each frame: takes what was found, and the clip chosen on the timeline.
     pub(crate) fn balance_housekeeping(&mut self, ctx: &egui::Context) {
         self.take_chosen();
-        let Some(job) = &self.colour.balance.job else { return };
-        // A grade that is being dragged would be put over what is found, and a dialog may be about to
-        // leave a project that had nothing to save.
-        if self.colour.preview.is_some() || self.secondaries.preview.is_some() || self.dialog.is_some() {
-            return ctx.request_repaint_after(std::time::Duration::from_millis(60));
-        }
-        let found = match job.found.try_recv() {
-            // (The bar moves.)
-            Err(TryRecvError::Empty) => return ctx.request_repaint_after(std::time::Duration::from_millis(60)),
-            Err(TryRecvError::Disconnected) => Err(Refusal::Cannot("Measuring stopped (see the log).".into())),
-            Ok(f) => f,
-        };
-        let Some(job) = self.colour.balance.job.take() else { return };
-        match found {
-            Ok(found) => {
-                if let Err(e) = self.balanced(&job, &found) {
-                    self.notify_error(e);
+        // (What the assistant asked for, it takes: it is part of its undo step.)
+        if !self.agent.measuring(crate::agent::tools::Measure::Colour) {
+            match self.take_balance() {
+                // (Else a warning stands there.)
+                Some(Ok((said, good))) => {
+                    if good {
+                        self.notify(said);
+                    }
                 }
+                Some(Err(why)) => self.notify_failure(why),
+                None => {}
             }
-            Err(Refusal::Cannot(why)) => self.notify_failure(why),
-            Err(Refusal::Cancelled) => {}
+        }
+        if self.colour.balance.busy() {
+            // (The bar moves.)
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
     }
 
-    fn balanced(&mut self, job: &Job, found: &Found) -> Result<(), String> {
+    /// What a search came to, once it is done: put on the clip, and said, and whether nothing was
+    /// uncovered by it (that is in the status bar then); or why not.
+    pub(crate) fn take_balance(&mut self) -> Option<Result<(String, bool), String>> {
+        // A grade that is being dragged would be put over what is found, and a dialog may be about to
+        // leave a project that had nothing to save.
+        if self.colour.preview.is_some() || self.secondaries.preview.is_some() || self.dialog.is_some() {
+            return None;
+        }
+        let found = match self.colour.balance.job.as_ref()?.found.try_recv() {
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err(Refusal::Cannot("Measuring stopped (see the log).".into())),
+            Ok(f) => f,
+        };
+        let job = self.colour.balance.job.take()?;
+        match found {
+            Ok(found) => Some(self.balanced(&job, &found)),
+            Err(Refusal::Cannot(why)) => Some(Err(why)),
+            Err(Refusal::Cancelled) => None,
+        }
+    }
+
+    fn balanced(&mut self, job: &Job, found: &Found) -> Result<(String, bool), String> {
         let id = &job.clip.id;
         if !same(&job.clip, &job.project, self.doc.project()) {
             return Err("The clip was changed while it was measured. Ask again.".into());
@@ -198,11 +219,12 @@ impl SpliceApp {
         if matches!(job.what, For::Match(_)) && found.left > 0.06 {
             said.push_str(" They still differ: check by eye.");
         }
-        // (What came out of hiding is said last, and stays.)
-        if !self.note_uncovered(&before) {
-            self.notify(said);
+        // (What came out of hiding is what has to be seen.)
+        let uncovered = self.note_uncovered(&before);
+        if let Some(warning) = self.status.as_ref().filter(|_| uncovered) {
+            said = format!("{said} {}", warning.text);
         }
-        Ok(())
+        Ok((said, !uncovered))
     }
 
     /// A clip selected while another is chosen is the one to match to; the selection goes back.

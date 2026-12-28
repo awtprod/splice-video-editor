@@ -47,6 +47,13 @@ ron = "0.12"
 arboard = { version = "3.7", default-features = false }
 raw-window-handle = "0.6"
 
+# The assistant's requests to the model the user chose (src/agent/http.rs), checked against the
+# system's own certificates; and its key, kept in the system's keychain (src/agent/keys.rs).
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+keyring = "4.2"
+ring = "0.17"
+
 # eframe runs on the editor's own event loop, so surface reconfigures can be guarded
 # (src/surface_guard.rs); the same winit eframe uses.
 winit = { version = "0.30", default-features = false }

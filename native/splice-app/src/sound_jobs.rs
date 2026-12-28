@@ -120,6 +120,11 @@ impl State {
     pub fn progress(&self) -> Option<f64> {
         self.job.as_ref().map(|j| f64::from_bits(j.done.load(Ordering::Relaxed)))
     }
+
+    /// Listens no longer: nothing is changed.
+    pub(crate) fn stop(&mut self) {
+        self.job = None;
+    }
 }
 
 /// The volume points and the fader of sound track `n`.
@@ -247,27 +252,37 @@ impl SpliceApp {
 
     /// Each frame: takes what was found up, and shows the windows.
     pub(crate) fn sound_jobs_frame(&mut self, ctx: &egui::Context) {
-        let answer = self.sound_jobs.job.as_ref().map(|j| j.found.try_recv());
-        match answer {
-            None => {}
-            Some(Err(TryRecvError::Empty)) => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
-            Some(answer) => {
-                if let Some(job) = self.sound_jobs.job.take() {
-                    let result = match answer {
-                        Ok(Ok(found)) => self.found_sound(&job, found),
-                        Ok(Err(e)) => Err(e),
-                        Err(_) => Err("it stopped without an answer".into()),
-                    };
-                    if let Err(e) = result {
-                        self.notify_failure(format!("The sound was left as it is: {e}"));
-                    }
-                }
+        // (What the assistant asked for, it takes: it is part of its undo step.)
+        if !self.agent.measuring(crate::agent::tools::Measure::Sound) {
+            match self.take_sound() {
+                Some(Ok((said, true))) => self.notify(said),
+                Some(Ok((why, false)) | Err(why)) => self.notify_failure(why),
+                None => {}
             }
+        }
+        if self.sound_jobs.job.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         self.sound_windows(ctx);
     }
 
-    fn found_sound(&mut self, job: &Job, found: Found) -> Result<(), String> {
+    /// What listening came to, once it is done: the edit made, what there is to say of it, and
+    /// whether all came out as it was asked for; or why nothing was changed.
+    pub(crate) fn take_sound(&mut self) -> Option<Result<(String, bool), String>> {
+        let answer = match self.sound_jobs.job.as_ref()?.found.try_recv() {
+            Err(TryRecvError::Empty) => return None,
+            answer => answer,
+        };
+        let job = self.sound_jobs.job.take()?;
+        let result = match answer {
+            Ok(Ok(found)) => self.found_sound(&job, found),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err("it stopped without an answer".into()),
+        };
+        Some(result.map_err(|e| format!("The sound was left as it is: {e}")))
+    }
+
+    fn found_sound(&mut self, job: &Job, found: Found) -> Result<(String, bool), String> {
         let now = self.doc.project().clone();
         match (&job.asked, found) {
             (Asked::Normalise { clips, to }, Found::Levels(all)) => {
@@ -303,12 +318,7 @@ impl SpliceApp {
                 for l in &other {
                     text += &format!(" {} was changed meanwhile and left as it is.", name(&l.clip));
                 }
-                if there == clips.len() {
-                    self.notify(text)
-                } else {
-                    self.notify_failure(text)
-                }
-                Ok(())
+                Ok((text, there == clips.len()))
             }
             (Asked::Duck { music, speech, how }, Found::Speech(words)) => {
                 if !same_track(&now, &job.project, *speech) {
@@ -345,10 +355,9 @@ impl SpliceApp {
                 } else {
                     String::new()
                 };
-                self.notify(format!("A{track} goes down {times} under the speech on A{speech}.{own}{noise}"));
-                Ok(())
+                Ok((format!("A{track} goes down {times} under the speech on A{speech}.{own}{noise}"), true))
             }
-            _ => Ok(()),
+            _ => Err("it stopped without an answer".into()),
         }
     }
 

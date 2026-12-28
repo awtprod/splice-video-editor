@@ -20,7 +20,7 @@ splice-app: unit title_design title_motion title_fields integrate sound_fx safet
 splice-app: playback proxies drops typing denoise_waits raw_decoders raw_bridge premiere_media resolve_disabled premiere_saving
 
 [app-3]
-splice-app: transitions slow_shaders tracking raw_proxies system_clipboard queue grading sound_jobs voice
+splice-app: transitions slow_shaders tracking raw_proxies system_clipboard queue assistant grading sound_jobs voice mcp
 
 [engine]
 splice-engine splice-media splice-player splice-testmedia

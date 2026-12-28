@@ -147,7 +147,7 @@ def run(shard, *args, text=None, call=cargo):
         sys.exit(f"no shard {shard!r} (there are {', '.join(shards)})")
     failed = 0
     for what in commands(shards[shard]):
-        command = ["cargo", "test", "--locked", *what, "--", *args]
+        command = ["cargo", "test", "--locked", "--no-fail-fast", *what, "--", *args]
         print("$", " ".join(command), flush=True)
         failed |= call(command) != 0
     return int(failed)

@@ -92,6 +92,7 @@ pub fn app_with(dir: &Path, gpu: Option<GpuContext>) -> SpliceApp {
             no_recovery: true,
             audio: Some(splice_app::sound::null_opener(48_000, 2)),
             log_dir: None,
+            alone: None,
         },
         gpu,
     )

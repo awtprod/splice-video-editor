@@ -396,6 +396,27 @@ fn an_export_waits_for_the_noise_of_its_clips() {
     assert!(first == pictures(&dir.join("second.mov")));
 }
 
+/// The window is minimised: nothing is drawn, and the export goes on.
+#[test]
+fn an_export_goes_on_while_nothing_is_drawn() {
+    let _serial = serial();
+    let dir = common::scratch("waits-unseen");
+    let a = film(&dir, "a.mov");
+    let v = sequence(json!([file("m", &a)]), json!([clip("in", "m", (0.0, 0.0, 0.5), json!({}))]));
+    OPEN.store(false, SeqCst);
+    let Some(mut h) = opened(&dir, &v, gated) else { return };
+    h.state_mut().queue_export(settings(&dir, "queued", Span::Whole)).unwrap();
+    steps(&mut h, 3);
+    OPEN.store(true, SeqCst);
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while h.state().queue.unfinished() > 0 {
+        assert!(std::time::Instant::now() < until, "it does not go on");
+        h.state_mut().unseen_frame(&egui::Context::default(), false);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(matches!(h.state().queue.jobs[0].state, State::Done(..)));
+}
+
 /// One in the queue has the numbers in its own copy: another project is opened while it waits.
 #[test]
 fn a_queued_export_is_told_what_was_measured() {

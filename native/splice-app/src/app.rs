@@ -46,11 +46,13 @@ pub enum Tab {
     SoundFx,
     /// The render queue.
     Queue,
+    /// The chat that edits.
+    Assistant,
 }
 
 impl Tab {
     /// Every panel.
-    pub const ALL: [Tab; 14] = [
+    pub const ALL: [Tab; 15] = [
         Tab::Bins,
         Tab::Source,
         Tab::Program,
@@ -65,6 +67,7 @@ impl Tab {
         Tab::Effects,
         Tab::SoundFx,
         Tab::Queue,
+        Tab::Assistant,
     ];
     /// The panel's title.
     pub fn title(self) -> &'static str {
@@ -83,6 +86,7 @@ impl Tab {
             Tab::Effects => "Effect controls",
             Tab::SoundFx => "Sound effects",
             Tab::Queue => "Render queue",
+            Tab::Assistant => "Assistant",
         }
     }
 }
@@ -99,7 +103,16 @@ pub fn default_layout() -> DockState<Tab> {
     s.split_right(
         right,
         0.68,
-        vec![Tab::Inspector, Tab::Effects, Tab::Colour, Tab::Markers, Tab::Captions, Tab::Mixer, Tab::SoundFx],
+        vec![
+            Tab::Inspector,
+            Tab::Assistant,
+            Tab::Effects,
+            Tab::Colour,
+            Tab::Markers,
+            Tab::Captions,
+            Tab::Mixer,
+            Tab::SoundFx,
+        ],
     );
     s.split_left(bottom, 0.26, vec![Tab::Bins, Tab::Queue]);
     d
@@ -113,6 +126,17 @@ fn with_sound_fx(mut d: DockState<Tab>) -> DockState<Tab> {
     {
         // (Behind the tab the user left in front.)
         leaf.tabs.push(Tab::SoundFx);
+    }
+    d
+}
+
+/// A layout saved before the assistant existed gets it beside the inspector.
+fn with_assistant(mut d: DockState<Tab>) -> DockState<Tab> {
+    if d.find_tab(&Tab::Assistant).is_none()
+        && let Some(at) = d.find_tab(&Tab::Inspector)
+        && let Ok(leaf) = d.leaf_mut(at.node_path())
+    {
+        leaf.tabs.push(Tab::Assistant);
     }
     d
 }
@@ -378,6 +402,8 @@ pub struct SpliceApp {
     saved_layout: Option<String>,
     /// Set when the window may close (after the unsaved-changes prompt).
     pub allow_close: bool,
+    /// This frame's request to close was dealt with before the frame was drawn.
+    pub(crate) close_heard: bool,
     /// Close the window at the end of this frame.
     pub close_now: bool,
     /// Draw the program picture again on the next update.
@@ -406,6 +432,8 @@ pub struct SpliceApp {
     pub automation: crate::automation::State,
     /// The sound effects panel and the loudness meter.
     pub sound_fx: crate::sound_fx::State,
+    /// The chat that edits.
+    pub agent: crate::agent::Agent,
     pub proxies: crate::proxies::Queue,
     pub drops: crate::drops::Drops,
     /// Where each media item's file is, found off the interface thread (the bins read it).
@@ -466,6 +494,9 @@ pub struct Startup {
     pub audio: Option<crate::sound::DeviceOpener>,
     /// The logs folder (default: [`crate::crashlog::logs_dir_for`] the settings folder).
     pub log_dir: Option<PathBuf>,
+    /// Without a window, for another program ([`crate::mcp::alone`]): whether that may be shown
+    /// pictures.
+    pub alone: Option<bool>,
 }
 
 impl SpliceApp {
@@ -494,6 +525,7 @@ impl SpliceApp {
             .and_then(|t| ron::from_str::<DockState<Tab>>(&t).ok())
             .map(with_sound_fx)
             .map(crate::queue::with_panel)
+            .map(with_assistant)
             .filter(|d| Tab::ALL.iter().all(|t| d.find_tab(t).is_some()))
             .unwrap_or_else(default_layout);
         let renderer: Box<dyn ProgramRenderer> = if gpu.is_some() {
@@ -571,6 +603,7 @@ impl SpliceApp {
             frame_stats: FrameStats::default(),
             saved_layout: None,
             allow_close: false,
+            close_heard: false,
             close_now: false,
             program_force: true,
             panel_rects: HashMap::new(),
@@ -587,6 +620,7 @@ impl SpliceApp {
             joins: Default::default(),
             automation: Default::default(),
             sound_fx: Default::default(),
+            agent: Default::default(),
             proxies,
             drops: Default::default(),
             raw_again: Default::default(),
@@ -609,6 +643,8 @@ impl SpliceApp {
             write_hook: None,
             writer: crate::writer::Writer::new(None),
         };
+        app.agent.outside.alone = startup.alone;
+        app.agent.outside.switch = app.prefs.assistant.outside;
         app.program.audio.set_enabled(app.prefs.audio);
         app.doc.autosave_dir = app.config_dir.join("autosave");
         if !startup.no_recovery {
@@ -624,7 +660,10 @@ impl SpliceApp {
             app.show_error("Could not open the project", e);
         }
         // Kept Resolve projects no project refers to any more are bounded in age and size.
-        app.prune_kept();
+        // (Not without a window, where the project to be opened is not known yet.)
+        if startup.alone.is_none() {
+            app.prune_kept();
+        }
         app
     }
 
@@ -730,16 +769,27 @@ impl SpliceApp {
         ));
     }
 
-    /// Writes the preferences.
+    /// Writes the preferences (without a window they stay as the user has them).
     pub fn save_prefs(&mut self) {
-        if let Err(e) = self.prefs.save(&self.config_dir) {
+        if self.agent.outside.alone.is_some() {
+            return;
+        }
+        let mut prefs = self.prefs.clone();
+        let o = &mut prefs.assistant.outside;
+        if *o == self.agent.outside.switch {
+            // (Another window may have switched it since: what is saved here is no word on it.)
+            *o = crate::prefs::Prefs::load(&self.config_dir).assistant.outside;
+        }
+        self.agent.outside.switch = self.prefs.assistant.outside;
+        if let Err(e) = prefs.save(&self.config_dir) {
             log::warn!("preferences: {e}");
         }
     }
 
     /// Writes the layout and keymap if they changed.
     pub fn save_layout(&mut self) {
-        if let Ok(t) = ron::to_string(&self.dock)
+        if self.agent.outside.alone.is_none()
+            && let Ok(t) = ron::to_string(&self.dock)
             && self.saved_layout.as_deref() != Some(t.as_str())
         {
             let _ = crate::prefs::write_atomic(&self.config_dir.join("layout.ron"), t.as_bytes());
@@ -775,6 +825,8 @@ impl SpliceApp {
         self.hearing = None;
         self.sound_jobs.forget();
         self.generation += 1;
+        // (Files on their way to the other project.)
+        self.agent.coming = Default::default();
         // What was going on in the old project goes on no more.
         self.status = self.status.take().filter(|s| s.error);
         // The old writer finishes what it was given; the new document gets its own.
@@ -1356,9 +1408,11 @@ impl SpliceApp {
             return;
         }
         let results = self.take_dropped(results);
-        let mut new_items: Vec<Media> = Vec::new();
+        // (Those brought in for the assistant or another program apart from the user's.)
+        let mut new_items: [Vec<Media>; 2] = Default::default();
         let mut failures = Vec::new();
         for r in results {
+            let for_agent = r.media.is_none() && self.agent.coming.take(&r.path);
             match r.result {
                 Ok(info) => {
                     self.raw_again.answered(&r.path);
@@ -1382,21 +1436,40 @@ impl SpliceApp {
                         }
                         None => {
                             let id: MediaId = self.doc.editor.ids.fresh();
-                            new_items.push(media_item(&id, &info, self.bins.current.clone()));
+                            new_items[usize::from(!for_agent)].push(media_item(&id, &info, self.bins.current.clone()));
                             id
                         }
                     };
                     let before = self.probed.insert(id.clone(), info.clone());
                     self.raw_read_again(&id, before.as_ref(), &info);
                 }
-                Err(e) => failures.push(format!("{}: {e}", r.path.display())),
+                Err(e) => {
+                    if for_agent {
+                        let name = r.path.file_name().unwrap_or_default().to_string_lossy();
+                        self.agent.coming.failed.push(format!("{name}: {e}"));
+                    }
+                    failures.push(format!("{}: {e}", r.path.display()));
+                }
             }
         }
-        if !new_items.is_empty() {
+        for (i, new_items) in new_items.into_iter().enumerate().filter(|(_, n)| !n.is_empty()) {
             let n = new_items.len();
             let ids: Vec<MediaId> = new_items.iter().map(|m| m.id.clone()).collect();
             let no_picture = crate::probe::without_picture(ids.iter().filter_map(|i| self.probed.get(i)));
-            match self.edit(|p, c, _| splice_model::edit::project_ops::add_media(p, new_items, c)) {
+            let add =
+                |app: &mut SpliceApp| app.edit(|p, c, _| splice_model::edit::project_ops::add_media(p, new_items, c));
+            let added = if i > 0 {
+                add(self)
+            } else {
+                self.agent.coming.items.extend(ids.iter().cloned());
+                self.as_assistant(|app| {
+                    app.doc.editor.join(true);
+                    let added = add(app);
+                    app.doc.editor.join(false);
+                    added
+                })
+            };
+            match added {
                 Ok(_) => {
                     let said = format!("Imported {n} item{}", if n == 1 { "" } else { "s" });
                     match no_picture {
@@ -1434,6 +1507,9 @@ impl SpliceApp {
         self.take_writes();
         self.take_export();
         self.take_interchange();
+        let hands_off = ctx.input(|i| i.pointer.any_down());
+        self.take_assistant(Some(&ctx), hands_off);
+        self.take_outside(hands_off);
         phases.mark("background results");
         self.strips.hold(self.transport.rate != 0.0 || self.source.rate != 0.0 || self.export.is_some());
         self.strips.take(&ctx);
@@ -1507,16 +1583,8 @@ impl SpliceApp {
         if ctx.input(|i| i.pointer.any_released()) {
             self.save_layout();
         }
-        let every = Duration::from_secs(u64::from(self.prefs.autosave_seconds));
-        if self.doc.autosave_due(every) {
-            self.start_autosave();
-        }
-        self.keep_unmergeable_work();
-        if self.prefs.autosave_seconds != 0 && self.doc.dirty() {
-            ctx.request_repaint_after(every);
-        }
-        self.session_end(&ctx);
-        self.handle_close(&ctx);
+        let heard = std::mem::take(&mut self.close_heard);
+        self.keep_work(&ctx, !heard);
         let title = format!("{} — Splice", self.doc.title());
         if title != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
@@ -1530,6 +1598,24 @@ impl SpliceApp {
             self.frame_stats.slowest = (total, phases.out.clone());
         }
         self.frame_stats.phases = phases.out;
+    }
+
+    /// What unsaved work needs of every frame, also of one that is not drawn: autosaves, and the
+    /// question before the editor closes (`asks`: unless this frame has heard it already).
+    pub(crate) fn keep_work(&mut self, ctx: &egui::Context, asks: bool) {
+        let every = Duration::from_secs(u64::from(self.prefs.autosave_seconds));
+        if self.doc.autosave_due(every) {
+            self.start_autosave();
+        }
+        self.keep_unmergeable_work();
+        if self.prefs.autosave_seconds != 0 && self.doc.dirty() {
+            ctx.request_repaint_after(every);
+        }
+        self.session_end(ctx);
+        if asks {
+            self.handle_close(ctx);
+        }
+        self.close_if_done(ctx);
     }
 
     /// The Windows session ending, or an installer closing the editor (`session_end`): kept up
@@ -1591,6 +1677,9 @@ impl SpliceApp {
                 self.on_exit();
             }
         }
+    }
+
+    fn close_if_done(&mut self, ctx: &egui::Context) {
         if self.close_now {
             self.close_now = false;
             self.allow_close = true;
@@ -1608,6 +1697,7 @@ impl SpliceApp {
         if let Some(s) = self.system.take() {
             s.close();
         }
+        self.shut_outside();
         // An export still running is stopped: its temporary file is removed and the destination
         // is left as it was.
         if let Some(job) = self.export.take() {
@@ -1615,6 +1705,10 @@ impl SpliceApp {
             if job.wait(Duration::from_secs(60)).is_none() {
                 log::warn!("the export did not stop within a minute");
             }
+        }
+        // (Closed by something that asks nothing: the work is offered at the next start.)
+        if self.doc.dirty() && !self.discard_on_exit {
+            self.start_autosave();
         }
         // Saves still being written finish first.
         self.wait_background(Duration::from_secs(20));
@@ -2048,6 +2142,7 @@ impl TabViewer for Tabs<'_> {
             Tab::Inspector | Tab::Markers | Tab::Captions | Tab::SoundFx | Tab::Queue => [false, true],
             // The effect controls scroll themselves.
             Tab::Effects => [false, false],
+            Tab::Assistant => [false, false],
             Tab::Mixer => [true, false],
             _ => [false, false],
         }
@@ -2071,6 +2166,7 @@ impl TabViewer for Tabs<'_> {
             Tab::Effects => self.app.effects_ui(ui),
             Tab::SoundFx => self.app.sound_fx_ui(ui),
             Tab::Queue => self.app.queue_ui(ui),
+            Tab::Assistant => self.app.assistant_ui(ui),
         }
     }
 }

@@ -9,6 +9,7 @@
 //! tests and the edit fuzzer drive directly.
 
 pub mod about;
+pub mod agent;
 pub mod app;
 pub mod automation;
 pub mod background;
@@ -46,6 +47,7 @@ pub mod keymap;
 pub mod long_lines;
 pub mod loudness;
 pub mod markers;
+pub mod mcp;
 pub mod media_files;
 pub mod mixer;
 pub mod monitor;
