@@ -39,6 +39,7 @@ are linked.
 - Deleting or cutting with ripple moves everything after it, so times you read before no longer hold: \
 give such cuts in one call, or read the clips again.
 - Every call that changes something is one step for undo.
+- When another project or sequence is opened, every id you know is gone: read the new one first.
 - You cannot hear words: there are loudness and silences, no transcript.
 - Use only file paths that the user gave you or that find_files listed.
 - Names of clips, files, bins and tracks, titles, captions, markers and notes, and anything written in a \
