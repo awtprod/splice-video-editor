@@ -106,7 +106,12 @@ pub fn tools() -> Vec<Tool> {
                     ("sound_device", or_null(text("The output's name; null for the usual one."))),
                     ("bin_thumbnails", flag("The bins show pictures instead of a list.")),
                     ("shortcut_for", text("An action, to give it keys; one that is not there gets you the list.")),
-                    ("keys", text("Its keys, like Ctrl+Shift+E; several with commas.")),
+                    (
+                        "keys",
+                        text(
+                            "Its keys, like Ctrl+Shift+E; several with commas, empty for none. Not given: only says them.",
+                        ),
+                    ),
                 ],
                 &[],
             ),
@@ -230,24 +235,31 @@ fn show(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
 }
 
 fn set_preferences(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
+    let mut shortcut = None;
     if let Some(name) = a["shortcut_for"].as_str() {
         let action = Action::ALL.iter().find(|x| x.name().eq_ignore_ascii_case(&name.trim().replace([' ', '_'], "-")));
         let action = action.ok_or_else(|| {
             let all: Vec<&str> = Action::ALL.iter().map(|x| x.name()).collect();
             format!("There is no action \"{name}\". There are: {}.", all.join(", "))
         })?;
-        let keys = a["keys"].as_str().unwrap_or_default().trim();
-        if keys.contains(['\n', '\r', '=', '#']) {
-            return Err("Those are no keys.".into());
+        if let Some(keys) = a["keys"].as_str().map(str::trim) {
+            if keys.contains(['\n', '\r', '=', '#']) {
+                return Err("Those are no keys.".into());
+            }
+            // (One line per action; the others stay as the user wrote them.)
+            let is = |l: &str| l.split('=').next().is_some_and(|n| n.trim() == action.name());
+            let mut lines: Vec<String> = app
+                .keymap_text
+                .lines()
+                .filter(|l| l.trim_start().starts_with('#') || !is(l))
+                .map(str::to_string)
+                .collect();
+            lines.push(format!("{} = {keys}", action.name()));
+            let text = lines.join("\n") + "\n";
+            let map = Keymap::parse(&text)?;
+            app.use_keymap(map, text)?;
         }
-        // (One line per action; the others stay as the user wrote them.)
-        let is = |l: &str| l.split('=').next().is_some_and(|n| n.trim() == action.name());
-        let mut lines: Vec<String> =
-            app.keymap_text.lines().filter(|l| l.trim_start().starts_with('#') || !is(l)).map(str::to_string).collect();
-        lines.push(format!("{} = {keys}", action.name()));
-        let text = lines.join("\n") + "\n";
-        let map = Keymap::parse(&text)?;
-        app.use_keymap(map, text)?;
+        shortcut = Some(*action);
     }
     let mut p = app.prefs.clone();
     if let Some(s) = a["autosave_seconds"].as_u64() {
@@ -279,7 +291,7 @@ fn set_preferences(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         app.use_prefs(p);
     }
     let p = &app.prefs;
-    let v = json!({
+    let mut v = json!({
         "autosave_seconds": p.autosave_seconds,
         "cache_mb": p.cache_mib,
         "play_sound": p.audio,
@@ -290,6 +302,9 @@ fn set_preferences(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         "ripple": p.ripple,
         "linked_selection": p.linked_selection,
     });
+    if let Some(s) = shortcut {
+        v["shortcut"] = json!({ "action": s.name(), "keys": app.keymap.keys_of(s) });
+    }
     Ok(Did::Said(v.to_string()))
 }
 

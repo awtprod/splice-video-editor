@@ -448,13 +448,13 @@ impl SpliceApp {
     }
 
     fn outside_did(&mut self, job: &Job, got: Result<crate::agent::eyes::Seen, String>) {
+        if got.is_ok() && ["open_project", "open_sequence"].contains(&job.tool.name) {
+            // (Its own doing: no news to it.)
+            self.agent.outside.open = Some((self.generation, self.open_sequence()));
+        }
         if matches!(job.tool.kind, Kind::Change | Kind::Files) {
             self.doc.editor.end_joined();
             self.agent.outside.own.acting = false;
-            if ["open_project", "open_sequence"].contains(&job.tool.name) {
-                // (Its own doing: no news to it.)
-                self.agent.outside.open = Some((self.generation, self.open_sequence()));
-            }
             if got.is_ok() && self.agent.outside.alone.is_some() {
                 // (The client may end this program at any time.)
                 self.start_autosave();

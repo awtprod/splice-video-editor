@@ -887,3 +887,62 @@ fn a_client_that_leaves_unsaved_work_leaves_no_crash_report() {
     assert_eq!(splice_app::crashlog::pending_report(&logs), None);
     assert_eq!(recovery(&config), 1, "the marker is kept");
 }
+
+/// What the user does while another program's file is being read is theirs to keep.
+#[test]
+fn an_edit_made_while_a_project_is_read_is_not_given_up() {
+    let dir = common::scratch("mcp-open-meanwhile");
+    let (mut app, a) = open_app(&dir);
+    app.run(Command::SaveAs(dir.join("mine.splice"))).unwrap();
+    common::settle(&mut app);
+    one(&mut app, &a, "get_project", json!({})).expect("read");
+    let prproj = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/13_track_mute.prproj");
+    let open = json!({ "path": prproj.display().to_string(), "sequence": "Seq A" });
+    let client = {
+        let (a, open) = (a.clone(), open.clone());
+        std::thread::spawn(move || call(&a, "open_project", open))
+    };
+    let until = Instant::now() + SOON;
+    while app.interchange.is_none() {
+        assert!(Instant::now() < until && !client.is_finished(), "it was not read");
+        app.unseen_frame(&egui::Context::default(), false);
+    }
+    app.run(Command::AddTrack(splice_model::schema::TrackKind::Video)).unwrap();
+    let mine = app.doc.project().clone();
+    let e = meanwhile(&mut app, move || client.join().unwrap()).unwrap_err();
+    assert!(e.contains("not saved") && e.contains("save_project"), "{e}");
+    assert_eq!(app.doc.project(), &mine);
+    // Saved, it may go.
+    app.run(Command::Save).unwrap();
+    common::settle(&mut app);
+    one(&mut app, &a, "open_project", open).expect("opened");
+    assert!(app.doc.foreign.is_some());
+    one(&mut app, &a, "add_marker", marker("Here")).expect("it opened this one itself");
+}
+
+#[test]
+fn a_sequence_it_opened_itself_is_no_news() {
+    let dir = common::scratch("mcp-nest");
+    let (mut app, a) = open_app(&dir);
+    let clip = one(&mut app, &a, "add_title", json!({ "text": "In it", "at": 0.0 })).expect("made");
+    let id = clip["clips"][0]["id"].clone();
+    one(&mut app, &a, "nest_clips", json!({ "clips": [id], "name": "Scene" })).expect("nested");
+    let nest = app.doc.project().media.iter().find(|m| m.nested_project.is_some()).expect("a nest").id.to_string();
+    one(&mut app, &a, "open_sequence", json!({ "nested": nest })).expect("inside");
+    one(&mut app, &a, "add_marker", marker("Inside")).expect("no need to look twice");
+    one(&mut app, &a, "open_sequence", json!({})).expect("outside");
+    one(&mut app, &a, "add_marker", marker("Outside")).expect("nor here");
+}
+
+/// To ask for an action's keys is not to take them away.
+#[test]
+fn a_shortcut_that_is_only_asked_for_stays() {
+    let dir = common::scratch("mcp-keys");
+    let (mut app, a) = open_app(&dir);
+    let had = app.keymap.keys_of(Action::ZoomIn);
+    assert!(!had.is_empty());
+    let v = one(&mut app, &a, "set_preferences", json!({ "shortcut_for": "zoom in" })).expect("told");
+    assert_eq!((&v["shortcut"]["keys"], app.keymap.keys_of(Action::ZoomIn)), (&json!(had), had.clone()));
+    let v = one(&mut app, &a, "set_preferences", json!({ "shortcut_for": "zoom in", "keys": "" })).expect("set");
+    assert_eq!((&v["shortcut"]["keys"], app.keymap.keys_of(Action::ZoomIn)), (&json!(""), String::new()));
+}

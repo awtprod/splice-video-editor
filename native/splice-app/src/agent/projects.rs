@@ -25,6 +25,8 @@ use crate::timeline_io::{ResolveSave, TimelineExport};
 pub struct Asked {
     /// The project that was open ([`SpliceApp::generation`]), where another is to be.
     leaves: Option<u64>,
+    /// The caller said that unsaved work may go.
+    discard: bool,
     /// The sequence or timeline to open of a project that holds several.
     sequence: Option<String>,
     /// A save to Resolve that is being checked: it is saved when that is well.
@@ -35,9 +37,18 @@ pub struct Asked {
 
 impl Asked {
     fn work() -> Did {
-        Did::Converting(Box::new(Asked { leaves: None, sequence: None, resolve: None, told: String::new() }))
+        Did::Converting(Box::new(Asked {
+            leaves: None,
+            discard: false,
+            sequence: None,
+            resolve: None,
+            told: String::new(),
+        }))
     }
 }
+
+/// What another program is told that would have unsaved work given up.
+const UNSAVED: &str = "The open project has changes that are not saved, so it stays open: save_project first.";
 
 /// Timeline formats by the names a model knows them by, and [`crate::timeline_io::FORMATS`]'.
 const FORMATS: [(&str, &str); 4] = [("fcpxml", "fcpxml"), ("fcp7_xml", "xmeml"), ("edl", "edl"), ("otio", "otio")];
@@ -194,10 +205,11 @@ fn open(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     }
     let outside = app.agent.outside.acts();
     if app.doc.dirty() && outside && a["discard_changes"] != true {
-        return Err("The open project has changes that are not saved, so it stays open: save_project first.".into());
+        return Err(UNSAVED.into());
     }
     let mut asked = Asked {
         leaves: Some(app.generation),
+        discard: a["discard_changes"] == true,
         sequence: a["sequence"].as_str().map(str::to_string),
         resolve: None,
         told: String::new(),
@@ -308,7 +320,7 @@ fn save_to_resolve(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     };
     app.start_resolve_save(&s, false)?;
     let resolve = Some(Box::new(s));
-    Ok(Did::Converting(Box::new(Asked { leaves: None, sequence: None, resolve, told: String::new() })))
+    Ok(Did::Converting(Box::new(Asked { leaves: None, discard: false, sequence: None, resolve, told: String::new() })))
 }
 
 /// Which of a project's sequences is meant, or what the model is told of them.
@@ -346,6 +358,10 @@ impl SpliceApp {
             asked.told = "The user was asked about unsaved work.".into();
             self.leave_for(then);
             return Ok(());
+        }
+        // (Changed by the user while the other file was read.)
+        if self.doc.dirty() && !asked.discard {
+            return Err(UNSAVED.into());
         }
         match then {
             Then::Open(p) => self.run(Command::Open(p)),
