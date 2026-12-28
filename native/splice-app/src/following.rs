@@ -109,7 +109,7 @@ pub fn without_tracks(p: &ValidProject, base: Option<&Path>, store: Store) -> (V
                     _ => was.media_of(c).map(|m| m.name.clone()).unwrap_or_default(),
                 };
                 let tc = format!("{}{within}", was.timecode().label(c.start));
-                let part = if what.is_some() { "a mask of " } else { "" };
+                let part = if what.is_some() { "A mask of " } else { "" };
                 let Some(i) = p.clips.position(&c.id) else { continue };
                 let limits = match baked(&was, &c.id, what, files) {
                     Ok(b) => {

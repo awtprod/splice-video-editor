@@ -974,7 +974,7 @@ fn save_to_resolve_library_checks_then_saves_a_new_project_and_refuses_plainly()
         let said = report["following"].as_array().expect("what follows a track").clone();
         let line = said.iter().filter_map(|l| l.as_str()).collect::<Vec<_>>().join("\n");
         assert!(
-            line.contains(&format!("a mask of “{followed}” at ")) && line.contains("it stands still there: "),
+            line.contains(&format!("A mask of “{followed}” at ")) && line.contains("it stands still there: "),
             "{line}"
         );
     };

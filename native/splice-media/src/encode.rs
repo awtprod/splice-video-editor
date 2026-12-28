@@ -947,7 +947,7 @@ fn dated(settings: &EncodeSettings, packet: &ff::Packet) -> ff::Packet {
         let first = timecode::parse_smpte(start, rate, Some(drop)).ok()?;
         let at = timecode::wrap_day(first + packet.pts()?, rate, drop);
         let fields = timecode::fields(at, rate, drop);
-        Some(fields.map(|n| n as u8)).filter(|_| pictures::dpx_counts(rate))
+        pictures::dpx_counts(rate).then(|| fields.map(|n| n as u8))
     });
     let Some(bytes) = packet.data().and_then(|d| pictures::stamped(d, rate, label)) else { return packet.clone() };
     let mut out = ff::Packet::copy(&bytes);

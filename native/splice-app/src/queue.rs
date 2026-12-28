@@ -216,6 +216,13 @@ fn destinations(
     selection: &[ClipId],
     s: &ExportSettings,
 ) -> Result<(PathBuf, Vec<CaptionTarget>), Refusal> {
+    if let Some(dir) = s.path.parent().filter(|d| !d.as_os_str().is_empty() && !d.exists()) {
+        return Err(format!(
+            "The folder {} is not there. If it is on another drive, connect that first.",
+            dir.display()
+        )
+        .into());
+    }
     // (An image sequence gets a folder of its own, and replaces nothing.)
     let pictures = crate::export::pictures(&s.preset).is_some();
     let agreed = |p: &Path| pictures || s.replace.as_ref().is_some_and(|l| l.covers(p));

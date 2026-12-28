@@ -1391,7 +1391,10 @@ fn an_export_that_failed_is_kept_until_it_is_made_or_taken_off() {
     click(&mut h, "Start them all");
     step_until(&mut h, "both are tried", |a| a.queue.unfinished() == 0);
     let why = failed(h.state(), 0).0;
-    assert!(failed(h.state(), 1).0.contains("drive"), "{why}");
+    assert_eq!(
+        why,
+        format!("The folder {} is not there. If it is on another drive, connect that first.", drive.display())
+    );
     // What is over can be cleared, and this is not; and there is nothing to ask when quitting.
     assert!(h.get_by_role_and_label(Role::Button, "Clear finished").accesskit_node().is_disabled());
     assert!(!h.state_mut().queue_holds_quit());
@@ -1407,7 +1410,7 @@ fn an_export_that_failed_is_kept_until_it_is_made_or_taken_off() {
     // The next start says why; one is taken off, and with the drive back the other is made.
     let mut h = start();
     assert_eq!(states(h.state()), [State::Kept, State::Kept]);
-    assert_eq!(h.get_all_by_label(&format!("From last time, not made: {why}")).count(), 1);
+    assert_eq!(h.get_all_by_label(&format!("From last time, not made: {why}")).count(), 2);
     shoot(&mut h, "queue-13-why-it-was-not-made");
     let remove = h.get_all_by_label("Remove").next().unwrap().rect().center();
     press_at(&mut h, remove);
