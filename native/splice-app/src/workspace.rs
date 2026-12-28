@@ -50,10 +50,8 @@ impl SpliceApp {
         if std::mem::take(&mut self.agent.view.hide) {
             self.hide_assistant();
         }
-        if let Some(tab) = self.to_front.take() {
-            if let Some(at) = self.dock.find_tab(&tab) {
-                let _ = self.dock.set_active_tab(at);
-            }
+        if let Some(at) = self.to_front.take().and_then(|tab| self.dock.find_tab(&tab)) {
+            let _ = self.dock.set_active_tab(at);
         }
     }
 

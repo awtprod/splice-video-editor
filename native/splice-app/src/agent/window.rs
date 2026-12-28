@@ -326,7 +326,7 @@ fn voice_over(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         // (One that is not there yet is a new one, as the recording makes it.)
         t => t.map(|t| t.index()).filter(|n| i64::from(*n) <= track_count(&p, TrackKind::Audio) as i64),
     };
-    app.voice.prepare(track.map(|n| n as u16), a["count_in"].as_f64());
+    app.voice.prepare(track, a["count_in"].as_f64());
     if let Some(t) = time_of(&p, &a["at"])? {
         app.seek(t);
     }

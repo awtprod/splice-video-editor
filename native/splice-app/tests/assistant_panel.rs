@@ -50,7 +50,7 @@ fn the_first_start_has_the_assistant_beside_a_usable_editor() {
         assert!(t.width() >= 680.0 && t.height() >= 260.0, "{size:?}: {t:?}");
         button(&mut h, "Hide");
         assert!(!h.state().assistant_alone(), "a tab among others");
-        assert_eq!(h.state().dock.find_tab(&Tab::Assistant).is_some(), true);
+        assert!(h.state().dock.find_tab(&Tab::Assistant).is_some());
         drop(h);
         let again = common::app(&dir);
         assert!(!again.assistant_alone() && again.prefs.classic, "and so the next time");

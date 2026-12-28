@@ -159,7 +159,7 @@ fn moments(text: &str, p: &ValidProject) -> Vec<(Range<usize>, Time)> {
         let at = from..from + word.len();
         // (C0012 and 4K are no times.)
         let whole = (text[..from].chars().next_back()).is_none_or(|c| !c.is_alphanumeric() && !"_-/.:×#".contains(c))
-            || text[..from].ends_with(|c| c == '-') && numbers.last().is_some_and(|n| n.at.end + 1 == from);
+            || text[..from].ends_with('-') && numbers.last().is_some_and(|n| n.at.end + 1 == from);
         let colons = word.matches([':', ';']).count();
         let after = &text[at.end..];
         if !whole || after.starts_with(|c: char| c.is_alphanumeric() && c != 's') {
