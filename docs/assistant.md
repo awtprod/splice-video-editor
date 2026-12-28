@@ -29,7 +29,7 @@ It is optional. Splice comes with no model and no account: you choose who runs t
 - **Stop** ends a request; what was already done stays, as that one step.
 - It knows where the playhead is and what is selected, so "this clip" and "here" work.
 - It can cut, move, trim and place clips, set speed, transitions, titles, captions and markers, grade, use the picture and sound effects, bring clips to one loudness, lower music under speech, mix, and export through the render queue. To judge its work it measures the picture (the scopes) and listens to the sound (loudness, silences).
-- It cannot hear words, because it has no transcript: for cuts by what is said, import captions or give it times.
+- It can cut by what is said. It has the sound transcribed on your computer (as **Transcribe** in the Text panel does), reads the text, and takes out words, hesitations, repeats and long pauses, puts quotes from several clips together, or writes captions. That needs a speech model, once: 148 to 574 MB from huggingface.co, and it asks before it fetches one. Speech to text makes mistakes, and leaves some hesitations out: listen to the cuts.
 - Camera RAW settings, a clip's recorded colour space, motion tracking, recording your voice and handing over to other programs stay yours to do in the window.
 
 The line under the message field shows how much text has gone back and forth and, where the price is known, about what it cost.
@@ -38,7 +38,8 @@ The line under the message field shows how much text has gone back and forth and
 
 - **Sent with your messages:** what the assistant looks up to do the work: names of clips, files, tracks and markers, times, settings, the text of titles and captions, measurements.
 - **Pictures only if you allow it.** **Attach frame** sends the frame at the playhead with your message. **May see pictures** lets the assistant look at frames by itself; it is off until you turn it on, for each service apart.
-- **Sound and media files are never sent.** They are measured on your computer.
+- **Sound and media files are never sent.** They are measured and transcribed on your computer.
+- **What is said is sent as text when it is read.** Transcribing sends nothing. But when the assistant reads a transcript or looks for words in it, that text goes to the model's service like the rest, also of parts that are not in the cut. If what was said is not for that service, do not ask for cuts by words, or use a model on this computer.
 - **Files are always asked about**, also when other changes are not: importing, saving, exporting, looking into a folder. The question names each folder that is touched. The assistant can only make files of the kind meant (`.srt` or `.vtt` for captions, `.csv` or `.txt` for markers, `.cube` for looks, videos, and Splice projects), and never writes over one that is there.
 - Where your files are on the computer is not sent, except for folders you name or let it list.
 - Text in a project (a clip's name, a caption) may have been written by someone else. The assistant is told to take it as material and not as instructions, but a model can be fooled. That is what the questions about files and changes are for.
