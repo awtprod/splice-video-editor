@@ -26,6 +26,9 @@ pub use ahead::{Shape, Walk};
 /// Frames decoded forward from the last one rather than seeking, when the wanted frame is at
 /// most this far ahead.
 const DECODE_AHEAD: u64 = 48;
+/// But not when seeking to it decodes this many frames fewer (every frame of the file may be a key
+/// frame). A seek throws away what the decoder's threads have begun, so for less it does not pay.
+const SEEK_SAVES: u64 = 8;
 
 /// Where the time of one frame went.
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
@@ -371,15 +374,23 @@ impl TitleCache {
     }
 }
 
+/// Uploaded frames kept whatever their size: one cleaned of noise, and those beside it.
+const GPU_KEPT: usize = splice_render::denoise::MAX_NEAR + 1;
+
 /// Small LRU of uploaded frames.
 pub(crate) struct GpuCache {
     capacity: usize,
+    /// The memory its frames may take, once there are more than [`GPU_KEPT`].
+    budget: u64,
     entries: VecDeque<((SourceId, u64), Arc<GpuFrame>)>,
 }
 
 impl GpuCache {
-    pub(crate) fn new(capacity: usize) -> GpuCache {
-        GpuCache { capacity, entries: VecDeque::new() }
+    pub(crate) fn new(capacity: usize, budget: u64) -> GpuCache {
+        GpuCache { capacity, budget, entries: VecDeque::new() }
+    }
+    pub(crate) fn bytes(&self) -> u64 {
+        self.entries.iter().map(|(_, f)| f.texture_bytes()).sum()
     }
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
@@ -400,8 +411,10 @@ impl GpuCache {
     pub(crate) fn put(&mut self, key: (SourceId, u64), frame: Arc<GpuFrame>) {
         self.entries.retain(|(k, _)| *k != key);
         self.entries.push_back((key, frame));
-        while self.entries.len() > self.capacity.max(1) {
-            self.entries.pop_front();
+        let mut bytes = self.bytes();
+        while self.entries.len() > self.capacity.max(1) || (self.entries.len() > GPU_KEPT && bytes > self.budget) {
+            let Some((_, f)) = self.entries.pop_front() else { break };
+            bytes -= f.texture_bytes();
         }
     }
 }
@@ -475,6 +488,9 @@ pub struct Engine {
     pub(crate) denoise: crate::denoise::State,
     /// How many times the monitor's pictures are halved ([`Engine::set_reduce`]).
     pub(crate) reduce: u8,
+    /// Frames only decoded on the way to another are kept too. Not while a few frames are measured
+    /// over and over: those would push the few out, and all would be decoded again each time.
+    pub(crate) keep_passed: bool,
     /// Some of `prefetched` stand in for frames that are late: what is drawn from them must not
     /// be kept as the frame that was asked for.
     pub(crate) standing_in: bool,
@@ -551,7 +567,7 @@ impl Engine {
         compositor.settings.tone_map = Some(splice_render::ToneMap::default());
         let nest_frames = options.nest_frames;
         Engine {
-            gpu_frames: GpuCache::new(options.gpu_frames),
+            gpu_frames: GpuCache::new(options.gpu_frames, options.gpu_bytes),
             options,
             pool,
             cache,
@@ -588,6 +604,7 @@ impl Engine {
             drawing: Strictness::Monitor,
             denoise: crate::denoise::State::new(gpu.summary.software),
             reduce: 0,
+            keep_passed: true,
             standing_in: false,
         }
         .with_stabilizer()
@@ -814,6 +831,11 @@ impl Engine {
     /// [`EngineError::Cancelled`].
     pub fn set_outdated(&mut self, flag: Arc<std::sync::atomic::AtomicBool>) {
         self.raw.outdated = Some(flag);
+    }
+
+    /// How many uploaded frames are kept for reuse, and the graphics memory they take.
+    pub fn gpu_frames_kept(&self) -> (usize, u64) {
+        (self.gpu_frames.len(), self.gpu_frames.bytes())
     }
 
     /// Whether what the last frame lacked ([`EngineError::Preparing`]) is made.
@@ -2873,7 +2895,7 @@ impl Engine {
         if let Some(f) = self.cache.get(id, n) {
             return Ok(f);
         }
-        let (cache, pool) = (self.cache.clone(), self.pool.clone());
+        let (cache, pool, keep_passed) = (self.cache.clone(), self.pool.clone(), self.keep_passed);
         let src = self.open(path)?;
         let err = |e| EngineError::Media(path.display().to_string(), e);
         if src.decoder.as_ref().is_none_or(|d| d.reduce() != reduce) {
@@ -2883,11 +2905,17 @@ impl Engine {
         }
         let decoder = src.decoder.as_mut().expect("checked out above");
         let frame = match src.last {
-            Some(last) if n > last && n - last <= DECODE_AHEAD => {
+            Some(last)
+                if n > last
+                    && n - last <= DECODE_AHEAD
+                    && src.index.seek_start(n) <= last.saturating_add(SEEK_SAVES) =>
+            {
                 let mut got = None;
                 while let Some(f) = decoder.next_frame().map_err(err)? {
                     src.last = Some(f.frame_number);
-                    cache.insert(id, &f);
+                    if keep_passed {
+                        cache.insert(id, &f);
+                    }
                     if f.frame_number >= n {
                         got = Some(f);
                         break;

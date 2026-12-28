@@ -971,8 +971,11 @@ fn every_editing_tool_does_its_work() {
     };
     let is = |s: &str| Some(s.to_string());
     go(&mut app, "set_transition", json!({ "clip": v[1], "type": "push", "direction": "up" }));
+    let listed = |app: &mut SpliceApp| call(app, "get_clips", json!({ "clips": [v[1]] }))[0]["transitionIn"].clone();
+    assert_eq!(listed(&mut app), "push", "named as it is set");
     assert_eq!(style(&app), (Some(Transition::Wipe), Some((is("push"), is("up"), None, None))));
     go(&mut app, "set_transition", json!({ "clip": v[1], "type": "wipe", "softness": 20 }));
+    assert_eq!(listed(&mut app), "wipe");
     assert_eq!(style(&app), (Some(Transition::Wipe), Some((None, None, Some(20.0), None))));
     go(&mut app, "set_transition", json!({ "clip": v[1], "type": "fade", "color": "#ffffff" }));
     assert_eq!(style(&app), (Some(Transition::Fade), Some((None, None, None, is("#ffffff")))));
@@ -1066,6 +1069,14 @@ fn every_editing_tool_does_its_work() {
     go(&mut app, "remove_media", tone);
     go(&mut app, "set_sequence", json!({ "width": 1080, "height": 1920, "frames_per_second": 25 }));
     assert_eq!((app.doc.project().width, app.doc.project().height), (1080, 1920));
+    // The first frame keeps its label at another rate, and what is not asked for stays.
+    let mut s = splice_model::edit::sequence::SequenceSettings::of(app.doc.project());
+    s.start_timecode = 25 * 3600;
+    app.run(Command::Clip(splice_app::clipboard::ClipEdit::Sequence(Box::new(s)))).expect("an hour");
+    go(&mut app, "set_sequence", json!({ "frames_per_second": 30 }));
+    assert_eq!(app.doc.project().timecode().start, 30 * 3600);
+    go(&mut app, "set_sequence", json!({ "width": 720 }));
+    assert_eq!(app.doc.project().timecode().start, 30 * 3600);
 
     assert!(refused.borrow().is_empty(), "{:#?}", refused.borrow());
     let all: std::collections::HashSet<&str> =

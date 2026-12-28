@@ -855,3 +855,32 @@ fn without_a_window_each_change_is_kept_at_once() {
     drop(c);
     t.join().unwrap().expect("a clean end");
 }
+
+/// The client goes away with standard error too, as programs do that are quit: that is no crash.
+#[test]
+fn a_client_that_leaves_unsaved_work_leaves_no_crash_report() {
+    let dir = common::scratch("mcp-left");
+    let (config, logs) = (dir.join("config"), dir.join("logs"));
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_splice-app"))
+        .args(["--mcp", "--config"])
+        .arg(&config)
+        .env("SPLICE_LOG_DIR", &logs)
+        .env("SPLICE_GPU", "software")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("started");
+    drop(child.stderr.take());
+    let (mut to, mut from) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
+    let args = json!({ "name": "add_marker", "arguments": marker("One") });
+    writeln!(to, "{}", json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": args })).unwrap();
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut from, &mut line).unwrap();
+    assert!(line.contains("\"id\":1"), "{line}");
+    drop((to, from));
+    let status = child.wait().expect("ended");
+    assert!(status.success(), "{status}");
+    assert_eq!(splice_app::crashlog::pending_report(&logs), None);
+    assert_eq!(recovery(&config), 1, "the marker is kept");
+}
