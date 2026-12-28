@@ -49,6 +49,9 @@
 //! - **ripple of an unmoved edge**: no change, where the reference snaps synced sound.
 //! - **sub-tick keyframe time**: the same interpolation with the key at its nearest tick.
 //! - **nullClip**: refused with `clip.id`, where the reference crashes.
+//! - **extract without sync lock**: the reference's extract also cuts and closes up the tracks
+//!   whose sync lock is off; splice-model's leaves them, as every other ripple does. The same
+//!   extract on the timeline without their clips, which are then put back as they were.
 //!
 //! # The self-test
 //!
@@ -66,11 +69,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::Value;
+use splice_model::edit::checks::{LINK_TOLERANCE, sync_anchor};
 use splice_model::edit::ops::{self, ClipPatch, Ctx, MarkerPatch, Move, PlaceMode, Placement, TrackPatch};
 use splice_model::edit::session::Editor;
 use splice_model::edit::{Edge, Ids, commit};
 use splice_model::migrate::{ImportOptions, MigrationReport, export_reference, import_reference};
-use splice_model::schema::{ClipKind, Project, SourceMarks, TrackRef, Transition};
+use splice_model::schema::{Clip, ClipKind, Project, SourceMarks, TrackRef, Transition};
 use splice_model::time::TICKS_PER_SECOND;
 use splice_model::{ClipId, Code, FrameRate, ModelError, Time, ValidProject};
 
@@ -897,6 +901,7 @@ const REASONS: &[&str] = &[
     "clip marker at a clip's edge",
     "ripple of an unmoved edge",
     "sub-tick keyframe time",
+    "extract without sync lock",
 ];
 
 /// Ops whose reference implementation can rewrite a time it did not change by float noise.
@@ -1136,7 +1141,62 @@ fn predict(r: &Record) -> Vec<(&'static str, Expect)> {
     if !keys.is_empty() {
         out.push(("sub-tick keyframe time", Expect::Patch(keys)));
     }
+    if let Some(expect) = extract_without_sync_lock(r) {
+        out.push(("extract without sync lock", expect));
+    }
     out
+}
+
+/// See "extract without sync lock".
+fn extract_without_sync_lock(r: &Record) -> Option<Expect> {
+    if r.op != "liftRange" || r.args["extract"] != true {
+        return None;
+    }
+    let locked = |c: &Clip| r.before.track_locked(&c.kind, c.track);
+    let stays = |c: &Clip| !locked(c) && r.before.track_state_of(&c.kind, c.track).sync_locked == Some(false);
+    let all: Vec<&Arc<Clip>> = r.before.clips.iter().collect();
+    if !all.iter().any(|c| stays(c)) {
+        return None;
+    }
+    if all.iter().all(|c| stays(c) || locked(c)) {
+        return Some(Expect::Refused { code: "edit.refused", clip: None, message: None });
+    }
+    let mut without = r.before.to_project();
+    without.clips = all.iter().filter(|c| !stays(c)).map(|c| Arc::clone(c)).collect();
+    let with_a_stayer =
+        |c: &Clip| c.link_group.is_some() && all.iter().any(|x| stays(x) && x.link_group == c.link_group);
+    without.clips.for_each_mut(|slot| {
+        if with_a_stayer(slot) {
+            slot.to_mut().link_group = None;
+        }
+    });
+    Some(match r.rerun_on(&without) {
+        Outcome::Accepted(mut p) => {
+            let mut clips: Vec<Arc<Clip>> = p.clips.iter().cloned().collect();
+            // What is linked with a clip that stays is still so, and may not move away from it.
+            for c in &mut clips {
+                let Some(b) = r.before.clip(&c.id).filter(|b| with_a_stayer(b)) else { continue };
+                if (sync_anchor(c) - sync_anchor(b)).abs() > LINK_TOLERANCE {
+                    return Some(Expect::Refused { code: "edit.link-aligned", clip: None, message: None });
+                }
+                Arc::make_mut(c).link_group.clone_from(&b.link_group);
+            }
+            // Back into its place: before what is left of the clip that came after it.
+            for (i, c) in all.iter().enumerate().filter(|(_, c)| stays(c)) {
+                let next = all[i + 1..].iter().find_map(|n| clips.iter().position(|x| x.id == n.id));
+                let mut c = Arc::clone(c);
+                // Its partner was taken out: nothing is left to be linked with.
+                let had = all.iter().any(|x| !stays(x) && x.link_group == c.link_group);
+                if had && !clips.iter().any(|x| x.link_group == c.link_group) {
+                    Arc::make_mut(&mut c).link_group = None;
+                }
+                clips.insert(next.unwrap_or(clips.len()), c);
+            }
+            p.clips = clips.into_iter().collect();
+            as_expect(&outcome_of(commit(r.before, *p, r.ctx(r.time))))
+        }
+        other => as_expect(&other),
+    })
 }
 
 /// The clip and the rest of a canonical path (`.clips[v3].in` is `("v3", "in")`).
@@ -1689,6 +1749,9 @@ fn meets(r: &Record, ours: &Outcome, expect: &Expect) -> Result<(), String> {
                 }
             }
             Ok(())
+        }
+        (Expect::Refused { message, .. }, o) => {
+            Err(format!("predicted a refusal ({message:?}), splice-model {}", describe(o)))
         }
         (e, o) => Err(format!("predicted {}, splice-model {}", expect_name(e), describe(o))),
     }

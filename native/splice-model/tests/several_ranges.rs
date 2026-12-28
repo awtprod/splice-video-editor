@@ -44,7 +44,7 @@ fn several_stretches_go_in_one_step_with_the_captions_and_the_marks_stay() {
     let mut e = editor();
     let before = e.project().clone();
     let ranges = [(secs(1.0), secs(1.4)), (secs(2.0), secs(3.0)), (secs(6.0), secs(6.4))];
-    assert!(e.apply(|p, ctx, ids| ops::remove_ranges(p, &ranges, true, ctx, ids)).unwrap());
+    assert!(e.apply(|p, ctx, ids| ops::remove_ranges(p, &ranges, true, &[], ctx, ids)).unwrap());
     let left = [(0.0, 1.0, 0.0), (1.0, 0.6, 1.4), (1.6, 3.0, 3.0), (4.6, 3.6, 6.4)];
     for (kind, track) in [(ClipKind::Video, 1), (ClipKind::Audio, 1), (ClipKind::Audio, 2)] {
         assert_eq!(lengths(&e, kind.clone(), track), left, "{kind:?} {track}");
@@ -73,10 +73,51 @@ fn a_gap_can_stay_and_a_locked_track_does() {
         .unwrap()
     );
     let ranges = [(secs(1.0), secs(2.0)), (secs(3.0), secs(4.0))];
-    assert!(e.apply(|p, ctx, ids| ops::remove_ranges(p, &ranges, false, ctx, ids)).unwrap());
+    assert!(e.apply(|p, ctx, ids| ops::remove_ranges(p, &ranges, false, &[], ctx, ids)).unwrap());
     assert_eq!(lengths(&e, ClipKind::Video, 1), [(0.0, 1.0, 0.0), (2.0, 1.0, 2.0), (4.0, 6.0, 4.0)]);
     assert_eq!(lengths(&e, ClipKind::Audio, 2), [(0.0, 10.0, 0.0)]);
     assert_eq!(lines(&e).len(), 3);
+}
+
+/// The same rule in both, and in ripple delete: a track without sync lock stays where it is.
+#[test]
+fn a_track_without_sync_lock_stays_put_when_gaps_are_closed() {
+    let off = |e: &mut Editor, kind: ClipKind, track: TrackRef| {
+        let patch = ops::TrackPatch { sync_locked: Some(false), ..Default::default() };
+        assert!(e.apply(|p, ctx, _| ops::set_track_state(p, track, &kind, patch, ctx)).unwrap());
+    };
+    let music = TrackRef::audio(2).unwrap();
+    let (mut a, mut b) = (editor(), editor());
+    off(&mut a, ClipKind::Audio, music);
+    off(&mut b, ClipKind::Audio, music);
+    let range = [(secs(1.0), secs(9.0))];
+    assert!(a.apply(|p, ctx, ids| ops::remove_ranges(p, &range, true, &[], ctx, ids)).unwrap());
+    assert!(b.apply(|p, ctx, ids| ops::lift_range(p, true, ctx, ids)).unwrap());
+    for e in [&a, &b] {
+        assert_eq!(lengths(e, ClipKind::Video, 1), [(0.0, 1.0, 0.0), (1.0, 1.0, 9.0)]);
+        assert_eq!(lengths(e, ClipKind::Audio, 2), [(0.0, 10.0, 0.0)]);
+    }
+    assert_eq!(lines(&a), lines(&b));
+    // Unless the edit is about it, or it leaves a gap.
+    let mut e = editor();
+    off(&mut e, ClipKind::Audio, music);
+    assert!(e.apply(|p, ctx, ids| ops::remove_ranges(p, &range, true, &[music], ctx, ids)).unwrap());
+    assert_eq!(lengths(&e, ClipKind::Audio, 2).len(), 2);
+    let mut e = editor();
+    off(&mut e, ClipKind::Audio, music);
+    assert!(e.apply(|p, ctx, ids| ops::lift_range(p, false, ctx, ids)).unwrap());
+    assert_eq!(lengths(&e, ClipKind::Audio, 2).len(), 2);
+    // With none that goes along it says so.
+    let mut e = editor();
+    for (k, t) in [
+        (ClipKind::Video, TrackRef::video(1).unwrap()),
+        (ClipKind::Audio, TrackRef::audio(1).unwrap()),
+        (ClipKind::Audio, music),
+    ] {
+        off(&mut e, k, t);
+    }
+    let why = e.apply(|p, ctx, ids| ops::lift_range(p, true, ctx, ids)).unwrap_err();
+    assert!(why.to_string().contains("sync lock"), "{why}");
 }
 
 #[test]
@@ -84,7 +125,7 @@ fn stretches_out_of_order_or_over_one_another_are_refused() {
     let mut e = editor();
     for ranges in [[(3.0, 4.0), (1.0, 2.0)], [(1.0, 2.0), (1.5, 3.0)], [(1.0, 1.0), (2.0, 3.0)]] {
         let ranges = ranges.map(|(a, b)| (secs(a), secs(b)));
-        assert!(e.apply(|p, ctx, ids| ops::remove_ranges(p, &ranges, true, ctx, ids)).is_err());
+        assert!(e.apply(|p, ctx, ids| ops::remove_ranges(p, &ranges, true, &[], ctx, ids)).is_err());
     }
     assert_eq!(e.undo_depth(), 0);
 }

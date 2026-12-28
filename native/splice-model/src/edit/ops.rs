@@ -744,45 +744,68 @@ pub fn delete_clips(p: &ValidProject, chosen: &[ClipId], ripple: bool, ctx: Ctx,
     commit(p, next, ctx)
 }
 
-/// `Editor.liftRange({extract})`: remove the timeline In-Out range on every unlocked track,
-/// leaving a gap (lift) or closing it (extract).
+/// `Editor.liftRange({extract})`: remove the timeline In-Out range, leaving a gap (lift) or closing
+/// it (extract). A lift is on every unlocked track; an extract is a ripple, see [`remove_ranges`].
 pub fn lift_range(p: &ValidProject, extract: bool, ctx: Ctx, ids: &mut Ids) -> Outcome {
     let marks = p.marks.clone().unwrap_or_default();
     let (Some(from), Some(to)) = (marks.mark_in, marks.mark_out) else {
         return fail(Code::InvalidArgument, "Mark a timeline In and Out first (I and O).");
     };
-    let lanes: HashSet<Lane> = p.clips.iter().filter(|c| !p.track_locked(&c.kind, c.track)).map(|c| c.lane()).collect();
     ensure_unblocked(&ctx)?;
     let mut next = p.to_project();
-    let links = clear_range(p, &mut next, &lanes, from, to, true, ids)?;
+    clear_ranges(p, &mut next, &[(from, to)], extract, &[], ids)?;
     if extract {
-        next.clips.for_each_mut(|c| {
-            if lanes.contains(&c.lane()) && c.start >= to - E6 {
-                let start = snap(p, c.start - (to - from));
-                c.to_mut().start = start;
-            }
-        });
         next.marks = None;
     }
-    links.settle(&mut next);
     commit(p, next, ctx)
 }
 
-/// Removes several stretches of the timeline on every unlocked track, one after another and apart
-/// from each other: what [`lift_range`] does with each, in one edit and checked once, so that the
-/// hesitations of an hour go in a moment. The marks stay. With `close` the captions go along with
-/// what they are written under.
-pub fn remove_ranges(p: &ValidProject, ranges: &[(Time, Time)], close: bool, ctx: Ctx, ids: &mut Ids) -> Outcome {
+/// Removes several stretches of the timeline, one after another and apart from each other: what
+/// [`lift_range`] does with each, in one edit and checked once, so that the hesitations of an hour
+/// go in a moment. The marks stay.
+///
+/// Without `close` they go on every unlocked track. With it the gaps are closed, as in every ripple:
+/// a track without sync lock stays as it is, unless it is one of `about`, the tracks the edit is
+/// about; and the captions go along with what they are written under.
+pub fn remove_ranges(
+    p: &ValidProject,
+    ranges: &[(Time, Time)],
+    close: bool,
+    about: &[TrackRef],
+    ctx: Ctx,
+    ids: &mut Ids,
+) -> Outcome {
     let ranges: Vec<(Time, Time)> = ranges.iter().map(|r| (snap(p, r.0), snap(p, r.1))).collect();
     if ranges.iter().any(|r| r.0 < Time::ZERO || r.1 <= r.0) || ranges.windows(2).any(|w| w[1].0 < w[0].1) {
         return fail(Code::InvalidArgument, "The stretches to remove have to come one after another.");
     }
-    let lanes: HashSet<Lane> = p.clips.iter().filter(|c| !p.track_locked(&c.kind, c.track)).map(|c| c.lane()).collect();
     ensure_unblocked(&ctx)?;
     let mut next = p.to_project();
+    clear_ranges(p, &mut next, &ranges, close, about, ids)?;
+    commit(p, next, ctx)
+}
+
+/// Whether [`remove_ranges`] that closes the gaps cuts a clip and moves it.
+pub fn ripples(p: &Project, about: &[TrackRef], c: &Clip) -> bool {
+    !p.track_locked(&c.kind, c.track) && (about.contains(&c.track) || p.sync_locked(&c.kind, c.track))
+}
+
+fn clear_ranges(
+    p: &ValidProject,
+    next: &mut Project,
+    ranges: &[(Time, Time)],
+    close: bool,
+    about: &[TrackRef],
+    ids: &mut Ids,
+) -> Result<()> {
+    let goes = |c: &Clip| if close { ripples(p, about, c) } else { !p.track_locked(&c.kind, c.track) };
+    let lanes: HashSet<Lane> = p.clips.iter().filter(|c| goes(c)).map(|c| c.lane()).collect();
+    if close && lanes.is_empty() && !p.clips.is_empty() {
+        return fail(Code::Refused, "Every track is locked or has its sync lock off, so nothing would be taken out.");
+    }
     // From the last to the first, whose times then still hold.
     for &(from, to) in ranges.iter().rev() {
-        let links = clear_range(p, &mut next, &lanes, from, to, true, ids)?;
+        let links = clear_range(p, next, &lanes, from, to, true, ids)?;
         if close {
             next.clips.for_each_mut(|c| {
                 if lanes.contains(&c.lane()) && c.start >= to - E6 {
@@ -791,7 +814,7 @@ pub fn remove_ranges(p: &ValidProject, ranges: &[(Time, Time)], close: bool, ctx
                 }
             });
         }
-        links.settle(&mut next);
+        links.settle(next);
     }
     if close && let Some(captions) = &mut next.captions {
         // How much is gone before a time.
@@ -804,7 +827,7 @@ pub fn remove_ranges(p: &ValidProject, ranges: &[(Time, Time)], close: bool, ctx
             stays
         });
     }
-    commit(p, next, ctx)
+    Ok(())
 }
 
 // ------------------------------------------------------------------ placing source
