@@ -2908,7 +2908,7 @@ impl Engine {
             Some(last)
                 if n > last
                     && n - last <= DECODE_AHEAD
-                    && src.index.gop_start(n) <= last.saturating_add(SEEK_SAVES) =>
+                    && src.index.seek_start(n) <= last.saturating_add(SEEK_SAVES) =>
             {
                 let mut got = None;
                 while let Some(f) = decoder.next_frame().map_err(err)? {

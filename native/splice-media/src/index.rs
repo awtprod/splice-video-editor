@@ -875,6 +875,16 @@ impl FrameIndex {
         }
     }
 
+    /// The frame a seek to frame `n` begins to decode at, or one before it. (Where pictures do not
+    /// carry their own times that is a group earlier: see `VideoDecoder::seek_frame`.)
+    pub fn seek_start(&self, n: u64) -> u64 {
+        let start = self.gop_start(n);
+        match self.numbering {
+            Numbering::Timestamps => start,
+            Numbering::Packets | Numbering::OutputOrder => start.checked_sub(1).map_or(0, |k| self.gop_start(k)),
+        }
+    }
+
     /// The first frame at or after `n` that a decode can start from.
     pub fn next_gop_start(&self, n: u64) -> Option<u64> {
         let k = match self.numbering {

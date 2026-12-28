@@ -476,6 +476,24 @@ fn a_jump_ahead_does_not_run_through_a_file_of_key_frames() {
     }
     // (Two on it is quicker to go on.)
     assert_eq!(e.decoding_stats().0.frames, 5);
+
+    // Where a seek begins a group earlier (the pictures of an old program stream carry no times), it
+    // saves nothing to seek past one key frame.
+    let codec = ["-c:v", "mpeg2video", "-q:v", "1", "-g", "12", "-bf", "2", "-pix_fmt", "yuv420p"];
+    let old =
+        tm::numbered(&dir.join("old.mpg"), &Numbered { rate: "24", seconds: 4.0, codec: &codec, ..Default::default() });
+    let index = VideoDecoder::open(&old, &VideoOptions::default()).expect("opened").index().clone();
+    assert_ne!(index.numbering, splice_media::Numbering::Timestamps);
+    let key = index.gop_start(40);
+    assert!(key > 12 && index.seek_start(40) < key, "{key}");
+    let p = project(json!({"name": "s", "width": 256, "height": 128, "fps": 24,
+        "media": [{"id": "m", "name": "n", "src": s(&old), "type": "video", "duration": 4}],
+        "clips": [{"id": "c", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 4, "in": 0}]}));
+    let mut e = engine(&gpu);
+    let from = key as i64 - 10;
+    render(&mut e, &gpu, &p, from);
+    render(&mut e, &gpu, &p, key as i64 + 2);
+    assert_eq!(e.decoding_stats().0.frames, 13, "it went on from {from}");
 }
 
 /// Of large pictures fewer stay on the graphics processor than of small ones.
