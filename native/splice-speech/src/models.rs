@@ -149,7 +149,7 @@ pub static MODELS: [Model; 4] = [
     Model {
         id: "english",
         name: "English",
-        about: "For speech in English. Hears the most hesitations and has the best word times.",
+        about: "For speech in English. Good, with the best word times.",
         file: "ggml-small.en-q5_1.bin",
         size: 190_098_681,
         sha256: "bfdff4894dcb76bbf647d56263ea2a96645423f1669176f4844a1bf8e478ad30",
@@ -176,7 +176,7 @@ pub static MODELS: [Model; 4] = [
     Model {
         id: "best",
         name: "Best",
-        about: "The fewest mistakes, for 99 languages. Slow without a quick processor.",
+        about: "For 99 languages. Hears halting speech best. Five times as slow, with 1 GB of memory.",
         file: "ggml-large-v3-turbo-q5_0.bin",
         size: 574_041_195,
         sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",

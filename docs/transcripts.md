@@ -12,7 +12,7 @@ The native editor turns speech into text on your computer, and lets you edit by 
    | English | 190 MB | English; the usual one |
    | Many languages | 190 MB | 99 languages, found out by itself |
    | Quick | 148 MB | 99 languages, three times as fast, with more mistakes |
-   | Best | 574 MB | 99 languages, slow without a quick processor |
+   | Best | 574 MB | 99 languages; hears halting speech best, but takes about five times as long as English, and 1 GB of memory |
 
 It works on the processor (one with AVX2 and FMA: nearly all since 2013 to 2015) while you go on editing. **Cancel** keeps what was finished. While a large model is still being read from the disk, stopping can take a few seconds.
 
@@ -24,12 +24,15 @@ Measured on two recordings of real meetings with close microphones, 2.5 minutes 
 
 | Model | Words right, fluent / halting | “Um” and “uh” found, fluent / halting |
 |---|---|---|
-@@TABLE@@
+| English | 92 % / 74 % | 13 of 20 / 39 of 102 |
+| Many languages | 89 % / 73 % | 16 of 20 / 36 of 102 |
+| Quick | 88 % / 71 % | 15 of 20 / 54 of 102 |
+| Best | 91 % / 80 % | 14 of 20 / 57 of 102 |
 
 So **read before you cut**:
 
-- With a halting speaker about a quarter of the words are wrong or missing.
-- **It misses hesitations**: about a third in fluent speech, and six in ten in halting speech. “Remove fillers” takes out what was found, never all.
+- With a halting speaker about a quarter of the words are wrong or missing, with Best a fifth.
+- **It misses hesitations**: about a third in fluent speech, and in halting speech six in ten with English, nearly half with Best. “Remove fillers” takes out what was found, never all.
 - Where words begin is right to about a twentieth of a second with the fluent speaker (one in ten is off by more than a sixth). With the halting one a fifth are off by more than 0.3 seconds. Listen to each cut.
 - Two recordings are a small test, both in English. Other languages, music under speech, people talking at once and distant microphones have not been measured; expect worse.
 

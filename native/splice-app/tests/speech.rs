@@ -453,7 +453,7 @@ fn captions_are_written_of_what_is_said_and_go_along_with_a_cut() {
     let said = h.state_mut().said_when_found();
     let i = said.words.iter().position(|w| w.text == "Zara").unwrap();
     let cuts = said.cuts(std::slice::from_ref(&(4..i)), h.state().doc.project().frame_rate);
-    let (ranges, about) = (cuts.iter().map(|g| (g.from, g.to)).collect(), said.lanes([4..i]));
+    let (ranges, about) = (cuts.iter().map(|g| (g.from, g.to)).collect(), said.lanes(std::iter::once(4..i)));
     h.state_mut().run(Command::Speech(Do::Cut { ranges, about })).unwrap();
     let zara = h.state_mut().said_when_found().words.iter().find(|w| w.text == "Zara").unwrap().from;
     let second = captions(&h)[1].1;
