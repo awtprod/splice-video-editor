@@ -42,8 +42,11 @@ What is not built at all is listed under [What it lacks](../README.md#what-it-la
 - **Text says nothing of who speaks.** Two people on one track are one text.
 - **Cuts by words next to a title, a logo or another clip's picture take no quiet with them**, only the word:
   Splice cannot know whether what is shown there may be shortened. Meanwhile, trim the pause by hand.
-- **Extract refuses where a clip's linked sound is on a track with its sync lock off**, since it would pull the two
-  apart. (0.2.0-alpha.2 also cut the tracks without sync lock.) Meanwhile, turn that sync lock on, or unlink them.
+- **Extract refuses where a clip that it cuts or moves is linked to one on a track that stays** (locked, or with its
+  sync lock off), since it would pull the two apart. It says which track. (0.2.0-alpha.2 also cut the tracks without
+  sync lock.) Meanwhile, turn that sync lock on, unlock the track, or unlink the clips.
+- **Sequence markers stay where they are at Extract and at cuts by words**: those after the cut no longer point at
+  the same picture. Meanwhile, move the ones that matter. Markers on clips go along.
 - **Blackmagic RAW has been tried with one camera's clips only**: a Blackmagic Cinema Camera 6K, on one Windows
   computer, with the library DaVinci Resolve installs. Other cameras and Linux have only seen a stand-in written for
   the tests. If a clip has no picture, words over the monitor say why. `splice raw check CLIP.braw --report report.txt`

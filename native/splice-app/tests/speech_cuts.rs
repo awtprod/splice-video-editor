@@ -526,3 +526,148 @@ fn only_what_a_solo_leaves_is_said_and_the_deepest_nest_is_gone_into() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The cuts an answer tells of, in seconds of the time before.
+fn told(answer: &str) -> Vec<(f64, f64)> {
+    let head = answer.split(" Left for you").next().unwrap().split(" Not cut").next().unwrap();
+    let times = |w: &str| {
+        let (a, b) = w.split_once('-')?;
+        a.contains('.').then_some((a.parse().ok()?, b.parse().ok()?))
+    };
+    head.split_whitespace().filter_map(times).collect()
+}
+
+#[test]
+fn two_hesitations_with_a_pause_between_them_are_cut_one_by_one() {
+    let dir = common::scratch("cuts-between");
+    // (Half a second at most lies in one cut, and no noise, however short.)
+    for (n, (between, one)) in [
+        ("", true),
+        ("0.3 ", true),
+        ("0.6 ", false),
+        ("6 ", false),
+        ("12 ", false),
+        ("1 ? ? ? ? 1 ", false),
+        ("-0.05 ? -0.05 ", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut app = talk(&dir, &[(&format!("{n}.mov"), &format!("Water Um, {between}Um, the plants"))]);
+        transcribe(&mut app);
+        let long = length(&app);
+        let list = call(&mut app, "remove_fillers", json!({ "only_list": true }));
+        let said = call(&mut app, "remove_fillers", json!({}));
+        let cuts = told(&said);
+        assert_eq!((cuts.len(), &cuts), (if one { 1 } else { 2 }, &told(&list)), "{between}: {said}");
+        let gone = long - length(&app);
+        assert!((cuts.iter().map(|c| c.1 - c.0).sum::<f64>() - gone).abs() < 0.02, "{between}: {said}");
+        assert!(gone <= 2.0 * (0.3 + BEYOND + 0.04), "{between}: {gone}");
+        assert_eq!(text(&mut app), "Water the plants");
+        in_sync(app.doc.project());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn two_hesitations_are_not_one_cut_where_another_picture_begins() {
+    let dir = common::scratch("cuts-turns");
+    let mut app = talk(&dir, &[("a.mov", "Water Um, 0.35 Um, the plants")]);
+    transcribe(&mut app);
+    // From "Um," (to 1.2 s) to "Um," (from 1.65 s) a card begins at 1.4 s.
+    let card = import(&mut app, &picture(&dir, "card.mov", 1));
+    beside(&mut app, &card, "V2", 1.4);
+    let said = call(&mut app, "remove_fillers", json!({}));
+    let cuts = told(&said);
+    assert!(cuts.len() == 2 && cuts[0].1 <= 1.4 && cuts[1].0 >= 1.6, "{said}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_passage_takes_the_pauses_in_it_and_the_answer_names_them() {
+    let dir = common::scratch("cuts-passage");
+    let mut app = talk(&dir, &[("a.mov", "Water Um, 1 ? ? ? ? 3 the plants every 0.4 morning.")]);
+    transcribe(&mut app);
+    let long = length(&app);
+    let said = call(&mut app, "cut_words", json!({ "cuts": [{ "words": "um the" }] }));
+    assert!(said.contains("(with the pauses in it: 5.7 s after 1.20: something is heard in it)"), "{said}");
+    assert_eq!((told(&said).len(), text(&mut app).as_str()), (1, "Water plants every morning."));
+    assert!(long - length(&app) > 6.2, "{said}");
+    in_sync(app.doc.project());
+    undo(&mut app);
+    // The same two words, each by itself, leave it.
+    let said = call(&mut app, "cut_words", json!({ "cuts": [{ "words": "um" }, { "words": "the" }] }));
+    assert!(told(&said).len() == 2 && !said.contains("with the pauses"), "{said}");
+    assert!(long - length(&app) <= 2.0 * (0.3 + BEYOND + 0.04), "{said}");
+    undo(&mut app);
+    // What is not longer than a cut may take anyway is no pause to be told of.
+    let said = call(&mut app, "cut_words", json!({ "cuts": [{ "words": "plants every morning" }] }));
+    assert!(!said.contains("with the pauses"), "{said}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn each_hesitation_is_judged_with_the_tracks_of_all_that_go() {
+    let dir = common::scratch("cuts-lanes");
+    // On A1, without sync lock, "Um," at 0.9 s and "Zara" at 4.5 s; on A2 "Um," at 4.5 s.
+    let mut app = talk(&dir, &[("a.wav", "Water Um, the plants 2.4 Zara likes good soil.")]);
+    let b = import(&mut app, &film(&dir, "b.wav", "4 Um, every morning."));
+    beside(&mut app, &b, "A2", 0.0);
+    transcribe(&mut app);
+    app.run(Command::TrackSync(TrackRef::new(TrackKind::Audio, 1).unwrap(), false)).unwrap();
+    let list = call(&mut app, "remove_fillers", json!({ "only_list": true }));
+    let said = call(&mut app, "remove_fillers", json!({}));
+    for told_of in [&list, &said] {
+        assert_eq!(told(told_of).len(), 1, "{told_of}");
+        assert!(told_of.contains("“Zara” is said on A1 meanwhile and would be cut"), "{told_of}");
+    }
+    assert!(text(&mut app).contains("Zara"));
+    // Without the one on A1, nothing of A1 goes with the other.
+    let said = call(&mut app, "remove_fillers", json!({}));
+    assert!(told(&said).len() == 1 && text(&mut app).contains("Zara"), "{said}");
+    assert!(!text(&mut app).contains("Um,"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_voice_nobody_has_transcribed_is_not_cut_unasked_under_a_word() {
+    let dir = common::scratch("cuts-unheard");
+    let mut app = talk(&dir, &[("a.wav", "Water the plants Um, every morning.")]);
+    transcribe(&mut app);
+    // "Zara" from 1.85 s on, while "Um," is said (1.7 to 2.0 s).
+    let b = import(&mut app, &film(&dir, "b.wav", "1.35 Zara likes good soil."));
+    beside(&mut app, &b, "A2", 0.0);
+    let (before, was) = (app.doc.project().clone(), holds(&app, &b, ClipKind::Audio));
+    let said = call(&mut app, "remove_fillers", json!({}));
+    let why = "“b.wav” on A2 is heard meanwhile, has no transcript, and would be cut";
+    assert!(said.contains("None is said that surely is one") && said.contains(why), "{said}");
+    let e = try_call(&mut app, "cut_words", &json!({ "cuts": [{ "words": "um" }] })).unwrap_err();
+    assert!(e.contains("Not cut: “Um,”") && e.contains(why), "{e}");
+    assert!(ValidProject::ptr_eq(&before, app.doc.project()));
+    let said = call(&mut app, "cut_words", json!({ "cuts": [{ "words": "um" }], "with_others": true }));
+    assert!(said.contains("“Um,” (cuts “b.wav” on A2 too, which has no transcript)"), "{said}");
+    undo(&mut app);
+    // It stays where it is on a track that does not go along.
+    app.run(Command::TrackSync(TrackRef::new(TrackKind::Audio, 2).unwrap(), false)).unwrap();
+    let said = call(&mut app, "remove_fillers", json!({}));
+    assert!(told(&said).len() == 1 && !said.contains("b.wav"), "{said}");
+    assert_eq!(holds(&app, &b, ClipKind::Audio), was);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_very_short_word_of_somebody_else_is_not_lost_unnamed() {
+    let dir = common::scratch("cuts-short");
+    let mut app = talk(&dir, &[("a.wav", "Water the plants Um, every morning.")]);
+    // At four times the speed "Zara" lasts 75 ms: from 1.95 to 2.025 s, of which "Um," (to 2.0 s) takes 50.
+    let b = import(&mut app, &film(&dir, "b.wav", "7.3 Zara likes"));
+    beside(&mut app, &b, "A2", 0.0);
+    let id = app.doc.project().clips.iter().find(|c| c.track.signed() == -2).unwrap().id.clone();
+    call(&mut app, "set_speed", json!({ "clip": id.as_str(), "speed": 4.0 }));
+    transcribe(&mut app);
+    let zara = app.said_when_found().words.iter().find(|w| w.text == "Zara").cloned().unwrap();
+    assert!((60..=90).contains(&(zara.to - zara.from)) && (1930..=1970).contains(&zara.from), "{zara:?}");
+    let said = call(&mut app, "remove_fillers", json!({}));
+    assert!(said.contains("“Zara” is said on A2 meanwhile and would be cut"), "{said}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

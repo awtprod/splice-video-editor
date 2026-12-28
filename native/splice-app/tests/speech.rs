@@ -425,6 +425,67 @@ fn fillers_repeats_and_pauses_go_after_a_look_at_the_list() {
 }
 
 #[test]
+fn a_tick_that_makes_another_item_doubtful_says_so_and_unticks_nothing() {
+    let Some((mut h, dir, _)) = gui("speech-ticks", &[("a.wav", "Water Um, the plants 2.4 Zara likes good soil.")])
+    else {
+        return;
+    };
+    // "Um," on A2 while "Zara" is said on A1, whose sync lock is off.
+    let b = film(&dir, "b.wav", "4 Um, every morning.");
+    h.state_mut().run(Command::Import(vec![b.clone()])).unwrap();
+    common::wait_probes(h.state_mut());
+    let id = common::media_id(h.state(), &b);
+    call(h.state_mut(), "add_clip", json!({ "media": id.as_str(), "track": "A2", "mode": "overwrite", "at": 0.0 }));
+    h.state_mut().run(Command::TrackSync(TrackRef::new(TrackKind::Audio, 1).unwrap(), false)).unwrap();
+    transcribe(h.state_mut());
+    click(&mut h, Role::Button, "Clean up");
+    click(&mut h, Role::Button, "Remove fillers…");
+    h.run_steps(3);
+    let ticks = |h: &H| -> Vec<bool> {
+        let rows = h.query_all_by_role(Role::CheckBox).map(|n| n.accesskit_node());
+        let rows = rows.filter(|n| n.label().is_some_and(|l| l.starts_with("Um, at")));
+        rows.map(|n| n.toggled() == Some(egui::accesskit::Toggled::True)).collect()
+    };
+    let tick = |h: &mut H, i: usize| {
+        let named = |n: &egui_kittest::Node| n.accesskit_node().label().is_some_and(|l| l.starts_with("Um, at"));
+        h.get_all_by_role(Role::CheckBox).filter(named).nth(i).expect("a row").click();
+        h.run_steps(2);
+    };
+    let warned = |h: &H| h.query_by_label_contains("Look at what is ticked: Um,: “Zara” is said on A1").is_some();
+    // Both together take "Zara": the one that would is left.
+    assert_eq!(ticks(&h), [true, false]);
+    tick(&mut h, 0);
+    tick(&mut h, 1);
+    assert_eq!((ticks(&h), warned(&h)), (vec![false, true], false), "by itself it harms nobody");
+    tick(&mut h, 0);
+    assert_eq!((ticks(&h), warned(&h)), (vec![true, true], true), "it stays ticked, and says why to look");
+    shoot(&mut h, "speech-15-doubtful");
+    tick(&mut h, 0);
+    assert_eq!((ticks(&h), warned(&h)), (vec![false, true], false));
+    click(&mut h, Role::Button, "Remove");
+    h.run_steps(2);
+    assert_eq!(text(h.state_mut()).matches("Um,").count(), 1);
+    assert!(text(h.state_mut()).contains("Zara"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_selection_across_a_pause_takes_the_pause() {
+    let talk = "Water the plants 1 ? ? ? 1 every morning.";
+    let Some((mut h, dir, _)) = gui("speech-across", &[("talk.mov", talk)]) else { return };
+    transcribe(h.state_mut());
+    h.run_steps(4);
+    let long = length(h.state());
+    click_word(&mut h, 2, Modifiers::NONE);
+    click_word(&mut h, 3, Modifiers::SHIFT);
+    press(&mut h, Modifiers::NONE, Key::Delete);
+    assert_eq!(text(h.state_mut()), "Water the morning.");
+    assert!(long - length(h.state()) > 3.8, "{}", long - length(h.state()));
+    in_sync(h.state().doc.project());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn captions_are_written_of_what_is_said_and_go_along_with_a_cut() {
     let talk = "Water the plants every morning. 1 Um, Zara likes good soil.";
     let Some((mut h, dir, _)) = gui("speech-captions", &[("talk.mov", talk)]) else { return };
@@ -573,6 +634,60 @@ fn quitting_waits_until_nothing_listens_any_more_but_not_for_ever() {
     assert!(over && took >= Duration::from_millis(300), "{over} {took:?}");
     let (over, took) = quits("speech-quit-long", Duration::from_secs(9));
     assert!(!over && took < Duration::from_secs(7), "{over} {took:?}");
+}
+
+/// Hears the first file, and listens to the next one until it is told to stop.
+struct FirstOnly {
+    first: Option<common::speech::Tones>,
+    next: Slow,
+}
+
+impl splice_speech::Recogniser for FirstOnly {
+    fn hear(
+        &mut self,
+        sound: &[f32],
+        language: Option<&str>,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<splice_speech::Heard, splice_speech::Error> {
+        match self.first.take() {
+            Some(mut tones) => tones.hear(sound, language, stop),
+            None => self.next.hear(sound, language, stop),
+        }
+    }
+}
+
+#[test]
+fn what_is_finished_and_not_yet_shown_is_kept_when_it_is_cancelled_or_closed() {
+    for close in [false, true] {
+        let dir = common::scratch(&format!("speech-finished-{close}"));
+        let mut app = common::app(&dir);
+        with_films(&mut app, &dir, &[("a.wav", "Water the plants"), ("b.wav", "Zara likes")]);
+        let at_work = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
+        let flag = at_work.clone();
+        app.speech.hears = Some(std::sync::Arc::new(move |_: &Path, _: &std::sync::atomic::AtomicBool| {
+            let next = Slow { at_work: flag.clone(), after: Duration::ZERO };
+            let first = Some(common::speech::Tones(Default::default()));
+            Ok(Box::new(FirstOnly { first, next }) as Box<dyn splice_speech::Recogniser>)
+        }));
+        app.run(Command::Speech(Do::Transcribe { media: vec![], again: false })).unwrap();
+        // (No frame is drawn meanwhile, so nothing is taken in.)
+        while !at_work.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if !close {
+            app.run(Command::Speech(Do::Cancel)).unwrap();
+            assert!(app.status.clone().unwrap().text.contains("is kept") && !app.speech.busy());
+            assert_eq!(text(&mut app), "Water the plants");
+        }
+        app.on_exit();
+        let mut app = common::app(&dir);
+        app.run(Command::Import(vec![dir.join("a.wav")])).unwrap();
+        common::wait_probes(&mut app);
+        app.run(Command::OpenSource(common::media_id(&app, &dir.join("a.wav")))).unwrap();
+        app.run(Command::Place(PlaceMode::Append)).unwrap();
+        assert_eq!(text(&mut app), "Water the plants", "closed: {close}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Hears "Water", and somebody writes the file anew meanwhile.

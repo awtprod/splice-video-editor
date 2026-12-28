@@ -264,8 +264,8 @@ pub fn end(code: i32) -> ! {
     std::process::exit(code)
 }
 
-/// How long the end of the program waits for listening to stop. (A step of it takes some 40 ms; only
-/// reading a large model from a slow disk takes longer.)
+/// How long the end of the program waits for listening to stop. (A step of it takes some 40 ms. Reading
+/// a large model from a slow disk takes longer, and so does everything on a very busy computer.)
 pub(super) const LAST: Duration = Duration::from_secs(4);
 
 /// The threads that listen or have been told to stop.
@@ -310,7 +310,7 @@ pub(super) struct Listening {
 
 impl Drop for Listening {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop();
     }
 }
 
@@ -334,6 +334,9 @@ impl Listening {
             let mut model = None;
             let provider = MediaProvider::new(move |m| find(m));
             for t in tasks {
+                if stopped.load(Ordering::Relaxed) {
+                    return;
+                }
                 let _ = tx.send(News::At(t.media.name.clone()));
                 let heard = (|| {
                     let model = match &mut model {
@@ -363,7 +366,8 @@ impl Listening {
                     }
                     Ok((path, content, new))
                 })();
-                if stopped.load(Ordering::Relaxed) {
+                // (What was finished is kept, also when it is stopped just then.)
+                if heard.is_err() && stopped.load(Ordering::Relaxed) {
                     return;
                 }
                 before += t.media.duration.as_secs_f64();
@@ -382,6 +386,11 @@ impl Listening {
         let t = std::thread::Builder::new().name("splice-speech".into()).spawn(run).map_err(|e| e.to_string())?;
         threads.add(t);
         Ok(Listening { news, stop, done, now: String::new(), files, heard: 0, words: 0, failed: Vec::new() })
+    }
+
+    /// Tells it to end. What it has finished still comes.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
     }
 
     pub fn done(&self) -> f64 {
@@ -495,8 +504,14 @@ fn fetch(
     use ureq::http::StatusCode;
     // (Of two windows only one, or they would write into one file.)
     let alone = model.alone(folder)?;
-    if alone.is_right(stop) {
-        return Ok(());
+    match alone.is_right(stop) {
+        Ok(true) => return Ok(()),
+        // (Nothing is asked for any more.)
+        Err(Error::Stopped) => return Err(splice_speech::models::STOPPED.into()),
+        _ => {}
+    }
+    if stop.load(Ordering::Relaxed) {
+        return Err(splice_speech::models::STOPPED.into());
     }
     let (url, only_safe) = address(model, from);
     let host = splice_speech::models::PLACE.split('/').next().unwrap_or_default();
@@ -640,6 +655,23 @@ mod tests {
         // Only what is meant to be safe is asked for where no other address is given.
         let safe = crate::agent::http::fetcher(true).get(&at).call().unwrap_err();
         assert!(safe.to_string().contains("https"), "{safe}");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn nothing_is_asked_for_once_it_was_cancelled() {
+        let folder = std::env::temp_dir().join(format!("splice-cancelled-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let (at, _) = answers(vec!["HTTP/1.1 503 Busy\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into()]);
+        // Cancelled before it began, and while what is there already was checked.
+        for there in [false, true] {
+            if there {
+                std::fs::write(SMALL.path(&folder), [0; 34]).unwrap();
+            }
+            let e = fetch(&SMALL, &folder, Some(at.clone()), &AtomicBool::new(true), &mut |_| ()).unwrap_err();
+            assert_eq!(e, splice_speech::models::STOPPED);
+        }
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }

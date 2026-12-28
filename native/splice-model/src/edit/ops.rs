@@ -766,7 +766,8 @@ pub fn lift_range(p: &ValidProject, extract: bool, ctx: Ctx, ids: &mut Ids) -> O
 ///
 /// Without `close` they go on every unlocked track. With it the gaps are closed, as in every ripple:
 /// a track without sync lock stays as it is, unless it is one of `about`, the tracks the edit is
-/// about; and the captions go along with what they are written under.
+/// about; and the captions go along with what they are written under. It is refused where that would
+/// pull linked clips apart.
 pub fn remove_ranges(
     p: &ValidProject,
     ranges: &[(Time, Time)],
@@ -790,6 +791,30 @@ pub fn ripples(p: &Project, about: &[TrackRef], c: &Clip) -> bool {
     !p.track_locked(&c.kind, c.track) && (about.contains(&c.track) || p.sync_locked(&c.kind, c.track))
 }
 
+/// Refuses to close a gap from `from` on where a clip would be cut or moved and one linked to it would
+/// not, because its track does not go along: from there on the two would be out of sync.
+fn partners_go_along(p: &Project, from: Time, goes: &dyn Fn(&Clip) -> bool) -> Result<()> {
+    // (What ends before stays where it is on every track.)
+    let linked = p.clips.iter().filter(|c| c.end() > from + E6).filter_map(|c| Some((c.link_group.as_ref()?, c)));
+    let mut moved: HashMap<&LinkGroupId, &Arc<Clip>> = HashMap::new();
+    let mut stay = Vec::new();
+    for (group, c) in linked {
+        if goes(c) {
+            moved.entry(group).or_insert(c);
+        } else {
+            stay.push((group, c));
+        }
+    }
+    let Some((with, c)) = stay.into_iter().find_map(|(g, c)| Some((moved.get(g)?, c))) else { return Ok(()) };
+    let (why, how) = if p.track_locked(&c.kind, c.track) {
+        ("is locked", format!("Unlock {}", c.track))
+    } else {
+        ("has its sync lock off", format!("Turn on the sync lock of {}", c.track))
+    };
+    let what = format!("{} {why}, and a clip on it is linked to one on {}", c.track, with.track);
+    fail(Code::LinkedAligned, format!("{what}: the two would come out of sync. {how}, or unlink the clips."))
+}
+
 fn clear_ranges(
     p: &ValidProject,
     next: &mut Project,
@@ -802,6 +827,9 @@ fn clear_ranges(
     let lanes: HashSet<Lane> = p.clips.iter().filter(|c| goes(c)).map(|c| c.lane()).collect();
     if close && lanes.is_empty() && !p.clips.is_empty() {
         return fail(Code::Refused, "Every track is locked or has its sync lock off, so nothing would be taken out.");
+    }
+    if close && let Some(first) = ranges.first() {
+        partners_go_along(p, first.0, &goes)?;
     }
     // From the last to the first, whose times then still hold.
     for &(from, to) in ranges.iter().rev() {

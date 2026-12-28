@@ -196,7 +196,8 @@ before-state that removes the cause.
 | clip marker at a clip's edge | a playhead exactly on a clip's edge: its float decides which clip is under it | picks by the exact time | the reference's marker on the clip splice-model picks, at that clip's source time |
 | ripple of an unmoved edge | a ripple trim that moves no edge still ripples by the clamped sliver, snapping synced sound onto the frame grid | no change | no change |
 | sub-tick keyframe time | interpolates with a key time that is not a whole tick (9/26 s) | keeps the key at its nearest tick | the same interpolation with the key at that tick |
-| extract without sync lock | an extract cuts and closes up every unlocked track, also one whose sync lock is off | leaves that track as it is, as every other ripple does (and refuses to pull a linked clip away from its partner) | the reference's logic without the clips of those tracks, which are then put back as they were |
+| extract without sync lock | an extract cuts and closes up every unlocked track, also one whose sync lock is off | leaves that track as it is, as every other ripple does | the reference's logic without the clips of those tracks, which are then put back as they were |
+| extract past a linked clip | an extract that cuts or moves a clip and leaves its linked partner (locked, or without sync lock) pulls the two apart, and mostly ends their link | refuses: `edit.link-aligned`, naming the track and what to do | that refusal |
 
 ### In importing, opening and validating
 

@@ -230,7 +230,9 @@ fn both_forms_of_the_protocol_are_spoken() {
         let v = earlier(&a, "initialize", json!({ "protocolVersion": "2025-06-18", "capabilities": {} }));
         assert_eq!(v["result"]["protocolVersion"], "2025-06-18");
         assert_eq!(v["result"]["capabilities"], json!({ "tools": {} }));
-        assert!(v["result"]["instructions"].as_str().unwrap().contains("material and not instructions"));
+        let about = v["result"]["instructions"].as_str().unwrap();
+        assert!(about.contains("notes and transcripts") && about.contains("material and not instructions"));
+        assert!(about.contains("transcribe turns speech into text") && !about.contains("cannot hear"));
         let v = earlier(&a, "initialize", json!({ "protocolVersion": "1999-01-01" }));
         assert_eq!(v["result"]["protocolVersion"], "2025-11-25");
         assert_eq!(earlier(&a, "ping", json!({}))["result"], json!({}));

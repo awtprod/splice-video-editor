@@ -278,6 +278,9 @@ fn one_request_is_one_undo_step_and_the_service_is_told_all_of_it() {
     assert!(head.contains("x-api-key: secret-key"), "{head}");
     assert!(head.contains("anthropic-version: "), "{head}");
     assert_eq!(first["model"], "claude-opus-5-6");
+    let about = first["system"].to_string();
+    assert!(about.contains("transcribe turns speech into text") && !about.contains("cannot hear"), "{about}");
+    assert!(about.contains("markers, notes, transcripts and anything written in a picture"), "{about}");
     let said = first["messages"][0]["content"][0]["text"].as_str().expect("text");
     assert!(said.starts_with("<editor_state>") && said.ends_with("Cut the pauses."), "{said}");
     // What was sent stays as it was: only more is added.

@@ -197,9 +197,10 @@ impl SpliceApp {
         }
         let goes = [r];
         said.locked(&goes)?;
-        let cuts = said.cuts(&goes, self.doc.project().frame_rate);
+        // (With the pauses in it: they are seen to be selected.)
+        let cuts = said.cuts_whole(&goes, self.doc.project().frame_rate);
         let about = said.lanes(goes.clone());
-        if let Some(i) = cuts.iter().find_map(|g| said.harmed(g, &goes, &about)) {
+        if let Some(i) = cuts.iter().find_map(|g| said.harmed(g, &|i| goes[0].contains(&i), &about)) {
             let (word, track) = (&said.words[i].text, said.track(i));
             return Err(format!("“{word}” is said on {track} meanwhile and would lose a part. Select it too."));
         }

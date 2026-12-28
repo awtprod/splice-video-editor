@@ -241,21 +241,31 @@ impl State {
         self.window
     }
 
+    /// Listening and fetching end; what was heard until now is kept.
     pub(crate) fn stop(&mut self) {
+        self.hear_on();
         (self.fetching, self.listening, self.then) = (None, None, None);
     }
 
     /// The program ends: nothing listens any more, and what was corrected is on the disk. Not longer
     /// than it takes at most ([`jobs::LAST`]).
-    pub(crate) fn settle(&mut self) -> bool {
-        self.stop();
+    fn settle(&mut self) -> bool {
         let until = Instant::now() + jobs::LAST;
+        self.hear_on();
+        // (A file that is finished at this very moment is still taken in.)
+        let last = self.listening.take();
+        if let Some(l) = &last {
+            l.stop();
+        }
+        let ended = self.threads.join(until.saturating_duration_since(Instant::now()));
+        self.listening = last;
+        self.stop();
         while self.keeper.writing() && Instant::now() < until {
             if let Some(e) = self.keeper.next(Duration::from_millis(50)).and_then(|told| self.told(told)) {
                 log::warn!("{e}");
             }
         }
-        self.threads.join(until.saturating_duration_since(Instant::now()))
+        ended
     }
 
     /// Files may have changed: they are looked at again. What is known shows until then.
@@ -355,24 +365,9 @@ impl State {
     }
 }
 
-/// Words that could go, and why they are left to the user, if they are.
-pub(crate) struct Listed {
-    pub words: Range<usize>,
-    pub doubt: Option<Doubt>,
-}
-
 /// The hesitations, or what is said twice.
-pub(crate) fn listed(said: &Said, p: &ValidProject, what: Window) -> Vec<Listed> {
-    let all = match what {
-        Window::Repeats => said.repeats(),
-        _ => find::fillers(&said.words),
-    };
-    let of = |f: Found| Listed {
-        // (What a cut would do to others is worth more to know.)
-        doubt: said.doubt(p, &f.words).or((!f.sure).then_some(Doubt::Meant)),
-        words: f.words,
-    };
-    all.into_iter().map(of).collect()
+pub(crate) fn found(said: &Said, what: Window) -> Vec<Found> {
+    if what == Window::Repeats { said.repeats() } else { find::fillers(&said.words) }
 }
 
 /// What goes, for the user: "0:04.2 – 0:05.1".
@@ -402,6 +397,8 @@ impl SpliceApp {
         match what {
             Do::Transcribe { media, again } => self.transcribe(&media, again),
             Do::Cancel => {
+                self.speech.then = None;
+                self.speech_come();
                 if self.speech.busy() {
                     self.speech.stop();
                     self.notify("Stopped. What was transcribed or fetched until now is kept.");
@@ -630,8 +627,21 @@ impl SpliceApp {
         }
     }
 
+    /// The program ends ([`State::settle`]); a model that has just come is used the next time.
+    pub(crate) fn end_speech(&mut self) {
+        self.speech.then = None;
+        self.speech_come();
+        self.speech.settle();
+    }
+
     /// How the last job ended, once it has; the edit is somebody else's.
     pub(crate) fn take_speech(&mut self) -> Option<Result<String, String>> {
+        self.speech_come();
+        self.speech.over.take()
+    }
+
+    /// Takes in what was heard and the model that has come.
+    fn speech_come(&mut self) {
         self.speech.hear_on();
         let fetched = self.speech.fetching.as_ref().and_then(|f| match f.over.try_recv() {
             Ok(r) => Some((f.what.clone(), r)),
@@ -660,7 +670,6 @@ impl SpliceApp {
                 self.speech.over = None;
             }
         }
-        self.speech.over.take()
     }
 
     /// [`SpliceApp::said`] once every file has been looked for (tests).
@@ -712,6 +721,10 @@ impl SpliceApp {
         }
         let was = self.doc.editor.time;
         let removed = heard::removed_by(self.doc.project(), ranges, about);
+        let said = self.said();
+        let mut unheard: Vec<String> = ranges.iter().flat_map(|r| said.unheard(r.0, r.1, about)).collect();
+        unheard.sort();
+        unheard.dedup();
         if !self.edit(|p, c, ids| ops::remove_ranges(p, ranges, true, about, c, ids))? {
             return Ok(());
         }
@@ -727,7 +740,11 @@ impl SpliceApp {
             n if n > 5 => format!(" {n} clips are gone entirely, among them {}.", removed[..5].join(", ")),
             _ => format!(" Gone entirely: {}.", removed.join(", ")),
         };
-        self.notify(format!("{cuts}: {all:.1} s shorter.{removed}"));
+        let unheard = match unheard.len() {
+            0 => String::new(),
+            _ => format!(" Cut without a transcript: {}.", unheard.join(", ")),
+        };
+        self.notify(format!("{cuts}: {all:.1} s shorter.{removed}{unheard}"));
         Ok(())
     }
 
@@ -852,17 +869,27 @@ fn open_model(
     stop: &std::sync::atomic::AtomicBool,
 ) -> Result<Box<dyn splice_speech::Recogniser>, Error> {
     let runs = whisper::runs_here()?;
-    let model = models::check(file, stop, &mut |_| ()).map_err(|e| match (e, own) {
-        (Error::Damaged | Error::NoModel, Some((m, folder))) => {
-            if let Ok(alone) = m.alone(folder) {
-                alone.remove();
-            }
-            Error::Model(format!("the file of “{}” was damaged and is deleted. Fetch it again", m.name))
+    let model = match (models::check(file, stop, &mut |_| ()), own) {
+        (Err(Error::Damaged | Error::NoModel), Some((m, folder))) => {
+            throw_away(m, folder, stop)?;
+            models::check(file, stop, &mut |_| ())?
         }
-        (e, _) => e,
-    })?;
+        (checked, _) => checked?,
+    };
     knows(&model, language)?;
     Ok(Box::new(whisper::Whisper::open(&model, None, runs)?))
+}
+
+/// Deletes one of Splice's own models that was found damaged, and says so. Not when it is right after
+/// all: another window may just have put it there.
+fn throw_away(m: &'static Model, folder: &std::path::Path, stop: &std::sync::atomic::AtomicBool) -> Result<(), Error> {
+    let e = format!("the file of “{}” was damaged", m.name);
+    let alone = m.alone(folder).map_err(|why| Error::Model(format!("{e}. {}", why.trim_end_matches('.'))))?;
+    if alone.is_right(stop)? {
+        return Ok(());
+    }
+    alone.remove();
+    Err(Error::Model(format!("{e} and is deleted. Fetch it again")))
 }
 
 /// Whether a model can hear a language.
@@ -947,6 +974,28 @@ mod tests {
         assert!(matches!(e, Error::Damaged) && file.exists());
         let e = open_model(&file, Some(&(m, folder.clone())), None, &stop).err().unwrap();
         assert!(e.to_string().contains("damaged and is deleted. Fetch it again") && !file.exists(), "{e}");
+        // One that another window has put there in the meantime stays.
+        static ANY: Model = Model {
+            id: "any",
+            name: "Any",
+            about: "",
+            file: "any.bin",
+            size: 3,
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            many: false,
+        };
+        let file = ANY.path(&folder);
+        std::fs::write(&file, b"abc").unwrap();
+        assert!(throw_away(&ANY, &folder, &stop).is_ok() && file.exists());
+        // While another window has the place, or when it is stopped, nothing is deleted.
+        std::fs::write(&file, b"abd").unwrap();
+        let other = ANY.alone(&folder).unwrap();
+        let e = throw_away(&ANY, &folder, &stop).unwrap_err().to_string();
+        assert!(e.contains("Another window") && file.exists(), "{e}");
+        drop(other);
+        let stopped = std::sync::atomic::AtomicBool::new(true);
+        assert!(throw_away(&ANY, &folder, &stopped).is_err() && file.exists());
+        assert!(throw_away(&ANY, &folder, &stop).is_err() && !file.exists());
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }

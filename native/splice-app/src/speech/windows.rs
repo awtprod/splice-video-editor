@@ -11,9 +11,9 @@ use splice_speech::captions::{LETTERS, LINES, SPEED, Shape};
 use splice_speech::find::{self, Pause};
 use splice_speech::models::{MODELS, PLACE};
 
-use super::heard::{Doubt, Gone, Said, time};
+use super::heard::{Doubt, Gone, Said, cuts_of, time};
 use super::panel::long;
-use super::{Do, LANGUAGES, Listed, Window, from_to, listed};
+use super::{Do, LANGUAGES, Window, found, from_to};
 use crate::app::SpliceApp;
 use crate::commands::Command;
 use crate::number::ByHand as _;
@@ -26,8 +26,10 @@ struct Row {
     /// What is said before and after it.
     before: String,
     after: String,
-    /// Why it is not ticked by itself.
-    doubt: String,
+    /// Why it is not ticked by itself, whatever else is.
+    own: Option<Doubt>,
+    /// Why it is to be looked at first, as things are ticked now.
+    doubt: Option<Doubt>,
     pause: Option<Pause>,
     /// What goes with it, from when to when.
     cuts: Vec<Gone>,
@@ -87,12 +89,13 @@ impl Lists {
             return;
         }
         let near = |r: Range<usize>| theme::shown(&find::text(&said.words[r]));
-        let row = |words: Range<usize>, text: String, doubt: Option<Doubt>, pause| Row {
+        let row = |words: Range<usize>, text: String, doubt: Option<Doubt>, pause: Option<Pause>| Row {
             before: near(words.start.saturating_sub(3)..words.start),
             after: near(words.end..(words.end + 5).min(said.words.len())),
             words,
             text,
-            doubt: doubt.map(|d| d.why(said)).unwrap_or_default(),
+            own: doubt.clone().filter(|d| pause.is_some() || *d == Doubt::Meant),
+            doubt,
             pause,
             cuts: Vec::new(),
             removes: Vec::new(),
@@ -101,15 +104,16 @@ impl Lists {
             let all = said.pauses(least).into_iter();
             all.map(|(p, doubt)| row(p.before..p.before, long(time(p.length())), doubt, Some(p))).collect()
         } else {
-            let all = listed(said, p, what).into_iter();
-            all.map(|Listed { words, doubt }| row(words.clone(), near(words), doubt, None)).collect()
+            let all = said.judged(p, found(said, what)).into_iter();
+            all.map(|(words, doubt)| row(words.clone(), near(words), doubt, None)).collect()
         };
-        self.ticks = self.rows.iter().map(|r| r.doubt.is_empty()).collect();
+        self.ticks = self.rows.iter().map(|r| r.doubt.is_none()).collect();
         self.planned = None;
         self.of = Some((said.clone(), what, least));
     }
 
-    /// What goes with each row, as they are ticked: two hesitations on end go in one cut.
+    /// What goes with each row, as they are ticked: two hesitations on end go in one cut. And what is
+    /// to be looked at first: with each that is ticked its tracks go along, and more may be cut there.
     fn plan(&mut self, said: &Said, p: &ValidProject, keep: u32) {
         if self.planned.as_ref().is_some_and(|(t, k)| *t == self.ticks && *k == keep) {
             return;
@@ -124,16 +128,22 @@ impl Lists {
             let ticked: Vec<Range<usize>> = self.ticked().map(|r| r.words.clone()).collect();
             said.cuts(&ticked, rate)
         };
+        let going: Vec<Range<usize>> = self.ticked().map(|r| r.words.clone()).collect();
+        let going = |i: usize| going.iter().any(|r| r.contains(&i));
         for (r, ticked) in self.rows.iter_mut().zip(&self.ticks) {
             r.cuts = match (&r.pause, ticked) {
                 (Some(p), _) => said.shorter([p], keep, rate),
                 (None, false) => said.cuts(std::slice::from_ref(&r.words), rate),
-                (None, true) => {
-                    let first = gone.partition_point(|g| g.words.end <= r.words.start);
-                    gone[first..].iter().take_while(|g| g.words.start < r.words.end).cloned().collect()
-                }
+                (None, true) => cuts_of(&gone, &r.words).to_vec(),
             };
-            let lanes = if *ticked { self.about.clone() } else { said.lanes([words(r)]) };
+            let mut lanes = self.about.clone();
+            if !ticked {
+                lanes.extend(said.lanes([words(r)]));
+            }
+            if r.pause.is_none() {
+                let goes = |i: usize| r.words.contains(&i) || going(i);
+                r.doubt = said.doubt(p, &r.words, &r.cuts, &goes, &lanes).or(r.own.clone());
+            }
             let all = r.cuts.iter().map(|g| (g.from, g.to)).collect::<Vec<_>>();
             r.removes = super::heard::removed_by(p, &all, &lanes);
         }
@@ -364,13 +374,17 @@ impl SpliceApp {
                     let mut add = |t: &str, c| job.append(t, 0.0, egui::TextFormat::simple(font.clone(), c));
                     add(&format!("{} ", r.before), theme::MUTED);
                     add(&if r.pause.is_some() { format!("[{}]", r.text) } else { r.text.clone() }, theme::WARN);
+                    let doubt = r.doubt.as_ref().map(|d| theme::shown(&d.why(&said)));
+                    if let Some(d) = doubt.as_ref().filter(|_| l.ticks[i] && harms(r)) {
+                        add(&format!(" ({d})"), theme::WARN);
+                    }
                     if !r.removes.is_empty() {
                         add(&format!(" (removes {})", theme::shown(&r.removes.join(", "))), theme::WARN);
                     }
                     add(&format!(" {}", r.after), theme::MUTED);
                     let text = ui.add(egui::Label::new(job).truncate());
-                    if !r.doubt.is_empty() {
-                        text.on_hover_text(theme::shown(&r.doubt));
+                    if let Some(d) = doubt {
+                        text.on_hover_text(d);
                     }
                 });
             }
@@ -386,6 +400,11 @@ impl SpliceApp {
         l.plan(&said, &project, (l.left.min(l.longer) * 1000.0).round() as u32);
         let words: Vec<Range<usize>> = l.ticked().map(|r| r.words.clone()).collect();
         let locked = said.locked(&words);
+        let harm: Vec<String> = l
+            .ticked()
+            .filter(|r| harms(r))
+            .filter_map(|r| Some(format!("{}: {}", r.text, theme::shown(&r.doubt.as_ref()?.why(&said)))))
+            .collect();
         let (ranges, about) = (l.ranges.clone(), l.about.clone());
         if let Some(t) = go {
             self.pending.push(Command::Seek(t));
@@ -396,7 +415,11 @@ impl SpliceApp {
             Err(e) => ui.label(RichText::new(e).color(theme::WARN)),
             Ok(_) => ui.label(format!("{ticked} of {} ticked: {} shorter.", l_len(&self.speech.lists), long(gone))),
         };
-        if self.speech.lists.rows.iter().any(|r| !r.doubt.is_empty()) {
+        if let Some(first) = harm.first() {
+            let more = if harm.len() > 1 { format!(" And {} more.", harm.len() - 1) } else { String::new() };
+            ui.label(RichText::new(format!("Look at what is ticked: {first}.{more}")).color(theme::WARN));
+        }
+        if self.speech.lists.rows.iter().any(|r| r.doubt.is_some()) {
             muted(ui, "What is better looked at first is not ticked: hover over its words to see why.");
         }
         ui.horizontal(|ui| {
@@ -439,6 +462,11 @@ impl SpliceApp {
             self.close_button(ui);
         });
     }
+}
+
+/// Whether a row takes a part of what somebody else says.
+fn harms(r: &Row) -> bool {
+    matches!(r.doubt, Some(Doubt::Over(_) | Doubt::Unheard(_)))
 }
 
 fn l_len(l: &Lists) -> usize {

@@ -70,6 +70,16 @@ struct Room<T> {
     edges: Vec<(T, u32)>,
 }
 
+/// A clip that is heard and that nobody can say the words of: it has no transcript, or can have none.
+#[derive(Clone, Debug)]
+struct Unknown<T> {
+    from: T,
+    to: T,
+    name: String,
+    /// The clip of the open sequence that it is, or is in.
+    by: usize,
+}
+
 /// Words that go, and the stretch that goes with them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Gone {
@@ -83,6 +93,8 @@ pub struct Gone {
 pub enum Doubt {
     /// This word of somebody else, on another track, would lose a part.
     Over(usize),
+    /// This is heard meanwhile and would be cut, and nobody has transcribed it: its name and track.
+    Unheard(String),
     /// A clip that is not the words' own is removed with them.
     Removes(String),
     Meant,
@@ -98,6 +110,7 @@ impl Doubt {
             Doubt::Over(i) => {
                 format!("“{}” is said on {} meanwhile and would be cut", said.words[*i].text, said.track(*i))
             }
+            Doubt::Unheard(name) => format!("{name} is heard meanwhile, has no transcript, and would be cut"),
             Doubt::Removes(name) => format!("{name} lies in it and would be removed"),
             Doubt::Meant => "may be meant so".into(),
             Doubt::Sound => "something is heard in it".into(),
@@ -121,6 +134,8 @@ pub struct Said {
     sound_ends: Vec<u32>,
     pub sources: Vec<Source>,
     pub clips: Vec<Speaker>,
+    /// What is heard and not known, by when it begins; `by` is one of [`Self::clips`].
+    unknown: Vec<Unknown<u32>>,
     /// What is heard in it and has a transcript, and what has none.
     pub media: Vec<(Source, Arc<Media>)>,
     pub missing: Vec<(Source, Arc<Media>)>,
@@ -157,7 +172,9 @@ struct Strand {
 #[derive(Default)]
 struct Level {
     strands: Vec<Strand>,
-    unknown: Vec<(f64, f64)>,
+    unknown: Vec<Unknown<f64>>,
+    /// The clips (and their tracks) that the unknown is of.
+    clips: Vec<(ClipId, TrackRef)>,
 }
 
 /// A clip as the others beside it see it.
@@ -279,8 +296,12 @@ impl Walk<'_> {
         let heard = audible(p);
         for (at, c) in clips.iter().enumerate().filter(|(_, c)| heard(c)) {
             let (from, to) = (c.start.as_secs_f64(), c.end().as_secs_f64());
+            let name = p.media_of(c).map(|m| m.name.clone()).unwrap_or_default();
+            let by = out.clips.len();
+            let unknown = Unknown { from, to, name, by };
+            out.clips.push((original(c), c.track));
             let Ok(c) = editorial::resolve_subclip_clip(p, c) else {
-                out.unknown.push((from, to));
+                out.unknown.push(unknown);
                 continue;
             };
             let Some(m) = p.media_of(&c) else { continue };
@@ -295,7 +316,7 @@ impl Walk<'_> {
             }
             // (Heard, and nobody can say what it is.)
             if m.multicam.is_some() || m.native_generator.is_some() || c.is_reverse() {
-                out.unknown.push((from, to));
+                out.unknown.push(unknown);
                 continue;
             }
             let own = vec![beside[at].group];
@@ -313,7 +334,10 @@ impl Walk<'_> {
                         new
                     }
                 };
-                out.unknown.extend(inside.unknown.iter().filter_map(|u| part(u.0, u.1)));
+                out.unknown.extend(inside.unknown.iter().filter_map(|u| {
+                    let (from, to) = part(u.from, u.to)?;
+                    Some(Unknown { from, to, name: u.name.clone(), by })
+                }));
                 let own = std::mem::take(&mut s.rooms).remove(0).own;
                 for i in &inside.strands {
                     let first = s.rooms.len() as u32;
@@ -332,7 +356,7 @@ impl Walk<'_> {
                 let stream = c.audio_stream.as_ref().or(m.audio_stream.as_ref());
                 let stream = stream.and_then(|v| v.as_u64()).and_then(|n| usize::try_from(n).ok());
                 let Some((source, t)) = self.transcript(m, stream) else {
-                    out.unknown.push((from, to));
+                    out.unknown.push(unknown);
                     continue;
                 };
                 let ms = |t: u32| f64::from(t) / 1000.0;
@@ -470,15 +494,16 @@ impl Room<f64> {
     }
 
     /// Among other clips, those of its `group` aside, and where something unknown is heard.
-    fn among(&mut self, group: u32, clips: &[Beside], unknown: &[(f64, f64)]) {
+    fn among(&mut self, group: u32, clips: &[Beside], unknown: &[Unknown<f64>]) {
         for c in clips.iter().filter(|c| c.from < self.to && c.to > self.from && c.group != group) {
             self.edges.extend([c.from, c.to].map(|t| (t, c.group)));
             if c.shown {
                 self.shown.push((c.from, c.to, c.group));
             }
         }
-        for u in unknown.iter().filter(|u| u.0 < self.to && u.1 > self.from) {
-            let left = |k: &(f64, f64)| [(k.0, k.1.min(u.0)), (k.0.max(u.1), k.1)].into_iter().filter(|k| k.1 > k.0);
+        for u in unknown.iter().filter(|u| u.from < self.to && u.to > self.from) {
+            let left =
+                |k: &(f64, f64)| [(k.0, k.1.min(u.from)), (k.0.max(u.to), k.1)].into_iter().filter(|k| k.1 > k.0);
             self.known = self.known.iter().flat_map(left).collect();
         }
     }
@@ -519,6 +544,8 @@ struct Between {
     known: bool,
     /// Another clip's picture is on in it.
     shown: bool,
+    /// One begins or ends in it.
+    turns: bool,
     /// Another clip begins or ends in it.
     edge: bool,
     /// The words' own clip does.
@@ -535,16 +562,25 @@ fn between(a: &Room<u32>, b: &Room<u32>, from: u32, to: u32) -> Between {
         match all.filter(|k| k.0 <= at + SLACK && k.1 > at + SLACK).map(|k| k.1).max() {
             Some(end) => at = end,
             None if at + SLACK >= to => break,
-            None => return Between { known: false, shown: false, edge: false, end: false },
+            None => return Between { known: false, shown: false, turns: false, edge: false, end: false },
         }
     }
     let others = |r: &Room<u32>, g: u32| !r.own.contains(&g);
     let shown = |r: &Room<u32>, o: &Room<u32>| {
         r.shown.iter().any(|s| s.0.max(r.from) < to && s.1.min(r.to) > from && others(o, s.2))
     };
+    let turns = |r: &Room<u32>, o: &Room<u32>| {
+        r.shown.iter().any(|s| [s.0, s.1].iter().any(|t| from < *t && *t < to) && others(o, s.2))
+    };
     let edge = |r: &Room<u32>, o: &Room<u32>| r.edges.iter().any(|e| from < e.0 && e.0 < to && others(o, e.1));
     let ends = |r: &Room<u32>| [r.from, r.to].iter().any(|e| from < *e && *e < to);
-    Between { known: true, shown: shown(a, b) || shown(b, a), edge: edge(a, b) || edge(b, a), end: ends(a) || ends(b) }
+    Between {
+        known: true,
+        shown: shown(a, b) || shown(b, a),
+        turns: turns(a, b) || turns(b, a),
+        edge: edge(a, b) || edge(b, a),
+        end: ends(a) || ends(b),
+    }
 }
 
 /// What is said in `p`. `names` says what a media item's sound is called, `have` what is known of it.
@@ -554,24 +590,34 @@ pub fn said(
     have: &mut dyn FnMut(&Source) -> Have,
 ) -> Said {
     let mut walk = Walk { names, have, said: Said::default(), asked: HashMap::new(), nests: HashMap::new(), groups: 0 };
-    let all = walk.level(p).strands;
+    let Level { strands: all, unknown, clips } = walk.level(p);
     let Walk { mut said, asked, .. } = walk;
     let transcripts: Vec<Arc<Transcript>> =
         said.sources.iter().map(|s| asked[s].as_ref().expect("it has words").1.clone()).collect();
+    let speaker = |id: &ClipId, track: TrackRef| {
+        // (Of a multicam clip its sound.)
+        let clip = p.clip(id);
+        let locked = clip.is_some_and(|c| p.track_locked(&c.kind, c.track));
+        let synced = clip.is_some_and(|c| p.sync_locked(&c.kind, c.track));
+        let partners = clip.map(|c| splice_model::edit::partners_within(p, c, true)).unwrap_or_default();
+        let lanes = clip.into_iter().chain(partners).map(|c| c.track).collect();
+        Speaker { clip: id.clone(), track, locked, synced, lanes }
+    };
     let mut words: Vec<(Placed, u32)> = Vec::new();
     for s in all {
         let (n, room) = (said.clips.len() as u32, said.rooms.len() as u32);
         words.extend(s.words.iter().map(|w| (Placed { room: room + w.room, ..*w }, n)));
         said.rooms.extend(s.rooms.iter().map(Room::in_ms));
         said.sounds.extend(s.sounds.iter().map(|x| (ms(x.0), ms(x.1))));
-        // (Of a multicam clip its sound.)
-        let clip = p.clip(&s.clip);
-        let locked = clip.is_some_and(|c| p.track_locked(&c.kind, c.track));
-        let synced = clip.is_some_and(|c| p.sync_locked(&c.kind, c.track));
-        let partners = clip.map(|c| splice_model::edit::partners_within(p, c, true)).unwrap_or_default();
-        let lanes = clip.into_iter().chain(partners).map(|c| c.track).collect();
-        said.clips.push(Speaker { clip: s.clip, track: s.track, locked, synced, lanes });
+        said.clips.push(speaker(&s.clip, s.track));
     }
+    for u in unknown {
+        let (id, track) = &clips[u.by];
+        let by = said.clips.len();
+        said.unknown.push(Unknown { from: ms(u.from), to: ms(u.to), name: u.name, by });
+        said.clips.push(speaker(id, *track));
+    }
+    said.unknown.sort_by_key(|u| u.from);
     said.sounds.sort_unstable();
     words.sort_by(|a, b| a.0.from.total_cmp(&b.0.from));
     let mut last: Option<Origin> = None;
@@ -671,9 +717,36 @@ impl Said {
         Quiet { from: low, to: high, begins: low == a.from, ends: high == b.to }
     }
 
-    /// The stretches to take out so that these words go. Words with a wall between them are cut one
-    /// by one, and what lies between stays.
+    /// Whether something is heard between two times, ms, that is no word.
+    fn sounds(&self, from: u32, to: u32) -> bool {
+        let n = self.sounds.partition_point(|s| s.0 < to);
+        n.checked_sub(1).is_some_and(|n| self.sound_ends[n] > from)
+    }
+
+    /// The time between two words, and whether it goes along when both do: it is quiet, no more of it
+    /// than each may take with it anyway, and nothing begins, ends or is heard in it.
+    fn gap(&self, a: usize, b: usize) -> (u32, u32, Between, bool) {
+        let from = self.words[a].to;
+        let to = self.words[b].from.max(from);
+        let how = between(self.room(a), self.room(b), from, to);
+        let wall = !how.known || how.turns || how.edge && to - from > NEAR;
+        let joins = !wall && to - from <= find::BEYOND && !self.sounds(from, to);
+        (from, to, how, joins)
+    }
+
+    /// The stretches to take out so that these words go, each by itself: two that follow each other
+    /// go in one cut only when no pause is between them ([`Self::gap`]).
     pub fn cuts(&self, words: &[Range<usize>], rate: FrameRate) -> Vec<Gone> {
+        self.cuts_of(words, rate, false)
+    }
+
+    /// The same for words that somebody has chosen as one passage each: the pauses in it go too, as far
+    /// as it is known what is in them. What lies between is told by [`Self::pauses_in`].
+    pub fn cuts_whole(&self, passages: &[Range<usize>], rate: FrameRate) -> Vec<Gone> {
+        self.cuts_of(passages, rate, true)
+    }
+
+    fn cuts_of(&self, words: &[Range<usize>], rate: FrameRate, whole: bool) -> Vec<Gone> {
         let mut all: Vec<Range<usize>> =
             words.iter().filter(|r| r.start < r.end && r.end <= self.words.len()).cloned().collect();
         all.sort_by_key(|r| (r.start, r.end));
@@ -690,9 +763,9 @@ impl Said {
             let mut last = r.start;
             for i in r.start + 1..=r.end {
                 if i < r.end {
-                    let (end, next) = (self.words[last].to, self.words[i].from);
-                    let b = between(self.room(last), self.room(i), end, next.max(end));
-                    if b.known && !(b.edge && next - end.min(next) > NEAR) {
+                    let (end, next, how, joins) = self.gap(last, i);
+                    let passage = || whole && words.iter().any(|r| r.start < i && i < r.end);
+                    if joins || how.known && !(how.edge && next - end > NEAR) && passage() {
                         last = if self.words[i].to > end { i } else { last };
                         continue;
                     }
@@ -711,9 +784,28 @@ impl Said {
         out
     }
 
-    /// Whether a cut of words on `lanes` goes through the clip of this word.
-    fn moves(&self, word: usize, lanes: &[TrackRef]) -> bool {
-        let c = &self.clips[self.of[word].clip as usize];
+    /// The pauses that go with a cut of a passage, and what is in them that is to be known.
+    pub fn pauses_in(&self, g: &Gone) -> Vec<(u32, u32, Option<Doubt>)> {
+        let mut out = Vec::new();
+        let mut last = g.words.start;
+        for i in g.words.clone().skip(1) {
+            let (from, to, how, joins) = self.gap(last, i);
+            if !joins {
+                let what = [
+                    (self.sounds(from, to), Doubt::Sound),
+                    (how.shown, Doubt::Shown),
+                    (how.edge || how.end, Doubt::Edge),
+                ];
+                out.push((from, to, what.into_iter().find(|d| d.0).map(|d| d.1)));
+            }
+            last = if self.words[i].to > self.words[last].to { i } else { last };
+        }
+        out
+    }
+
+    /// Whether a cut of words on `lanes` goes through a clip.
+    fn moves(&self, clip: usize, lanes: &[TrackRef]) -> bool {
+        let c = &self.clips[clip];
         !c.locked && (c.synced || c.lanes.iter().any(|l| lanes.contains(l)))
     }
 
@@ -727,12 +819,31 @@ impl Said {
     }
 
     /// The first word that is not to go and would lose a part to a cut.
-    pub fn harmed(&self, g: &Gone, goes: &[Range<usize>], lanes: &[TrackRef]) -> Option<usize> {
+    pub fn harmed(&self, g: &Gone, goes: &dyn Fn(usize) -> bool, lanes: &[TrackRef]) -> Option<usize> {
         let (from, to) = (ms(g.from.as_secs_f64()), ms(g.to.as_secs_f64()));
-        let first = self.ends.partition_point(|e| *e <= from + SLIGHTLY);
-        let near = (first..self.words.len()).take_while(|i| self.words[*i].from + SLIGHTLY < to);
-        near.filter(|i| self.words[*i].to > from + SLIGHTLY)
-            .find(|i| !goes.iter().any(|r| r.contains(i)) && self.moves(*i, lanes))
+        let first = self.ends.partition_point(|e| *e <= from);
+        let mut near = (first..self.words.len()).take_while(|i| self.words[*i].from < to);
+        near.find(|i| {
+            let w = &self.words[*i];
+            let lost = w.to.min(to).saturating_sub(w.from.max(from));
+            // (Of a very short word less is heard.)
+            lost > SLIGHTLY.min((w.to - w.from) / 3) && !goes(*i) && self.moves(self.of[*i].clip as usize, lanes)
+        })
+    }
+
+    /// What is heard in a stretch that is cut and has no transcript: names and tracks.
+    pub fn unheard(&self, from: Time, to: Time, lanes: &[TrackRef]) -> Vec<String> {
+        // (Clips end on frames, and here in whole ms.)
+        const SLACK: u32 = 1;
+        let (from, to) = (ms(from.as_secs_f64()) + SLACK, ms(to.as_secs_f64()).saturating_sub(SLACK));
+        let mut out: Vec<String> = Vec::new();
+        for u in self.unknown.iter().take_while(|u| u.from < to).filter(|u| u.to > from && self.moves(u.by, lanes)) {
+            let name = format!("“{}” on {}", u.name, self.clips[u.by].track);
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+        out
     }
 
     /// The names of the clips that a cut removes entirely: of others than the words' own, and of these.
@@ -745,18 +856,55 @@ impl Said {
         (names(p, others), names(p, own))
     }
 
-    /// Why words are left for the user to judge, if a cut of them does more than take them out.
-    pub fn doubt(&self, p: &ValidProject, words: &Range<usize>) -> Option<Doubt> {
-        let goes = std::slice::from_ref(words);
-        let lanes = self.lanes([words.clone()]);
-        let cuts = self.cuts(goes, p.frame_rate);
-        let over = cuts.iter().find_map(|g| self.harmed(g, goes, &lanes));
+    /// Why a cut of words is left for the user to judge, if it does more than take them out. `cuts`:
+    /// what goes for them; `goes` and `lanes`: all that is to go with them, and the tracks of all.
+    pub fn doubt(
+        &self,
+        p: &ValidProject,
+        words: &Range<usize>,
+        cuts: &[Gone],
+        goes: &dyn Fn(usize) -> bool,
+        lanes: &[TrackRef],
+    ) -> Option<Doubt> {
+        let over = cuts.iter().find_map(|g| self.harmed(g, goes, lanes));
         // (Words of somebody else among them.)
         let among = || words.clone().find(|i| self.of[*i].source != self.of[words.start].source);
         if let Some(i) = over.or_else(among) {
             return Some(Doubt::Over(i));
         }
-        cuts.iter().find_map(|g| self.removed(p, g, &lanes).0.into_iter().next()).map(Doubt::Removes)
+        let unheard = cuts.iter().find_map(|g| self.unheard(g.from, g.to, lanes).into_iter().next());
+        let removes = || cuts.iter().find_map(|g| self.removed(p, g, lanes).0.into_iter().next());
+        unheard.map(Doubt::Unheard).or_else(|| removes().map(Doubt::Removes))
+    }
+
+    /// Which of these can go unseen, and why the others are left to the user. What goes decides which
+    /// tracks go along, and so what else is cut: each is judged with all that goes.
+    pub fn judged(&self, p: &ValidProject, found: Vec<Found>) -> Vec<(Range<usize>, Option<Doubt>)> {
+        let rate = p.frame_rate;
+        let mut out: Vec<_> =
+            found.into_iter().map(|f| (f.words, (!f.sure).then_some(Doubt::Meant))).collect::<Vec<_>>();
+        loop {
+            let goes: Vec<Range<usize>> = out.iter().filter(|r| r.1.is_none()).map(|r| r.0.clone()).collect();
+            let (cuts, lanes) = (self.cuts(&goes, rate), self.lanes(goes.iter().cloned()));
+            let going = |i: usize| goes.iter().any(|r| r.contains(&i));
+            let mut again = false;
+            for (words, doubt) in out.iter_mut().filter(|r| r.1.is_none()) {
+                *doubt = self.doubt(p, words, cuts_of(&cuts, words), &going, &lanes);
+                again |= doubt.is_some();
+            }
+            if again {
+                continue;
+            }
+            // (What a cut would do to others is worth more to know than that it may be meant.)
+            for (words, doubt) in out.iter_mut().filter(|r| r.1 == Some(Doubt::Meant)) {
+                let cuts = self.cuts(std::slice::from_ref(words), rate);
+                let mut lanes = lanes.clone();
+                lanes.extend(self.lanes([words.clone()]));
+                let going = |i: usize| words.contains(&i) || going(i);
+                *doubt = self.doubt(p, words, &cuts, &going, &lanes).or(Some(Doubt::Meant));
+            }
+            return out;
+        }
     }
 
     /// What was said again within each file: words of two files are never one said twice.
@@ -797,10 +945,8 @@ impl Said {
             let (from, to) = (self.words[last].to, self.words[i].from);
             if to >= from.saturating_add(least.max(1)) {
                 let b = between(self.room(last), self.room(i), from, to);
-                let n = self.sounds.partition_point(|s| s.0 < to);
-                let sound = n.checked_sub(1).is_some_and(|n| self.sound_ends[n] > from);
                 let doubt = [
-                    (sound, Doubt::Sound),
+                    (self.sounds(from, to), Doubt::Sound),
                     (b.shown, Doubt::Shown),
                     (b.edge || b.end, Doubt::Edge),
                     (to - from > LONG, Doubt::Long),
@@ -822,6 +968,13 @@ impl Said {
         let cuts = all.into_iter().filter_map(|p| Some((p.before, on_frames(&p.cut(keep)?, rate)?)));
         cuts.map(|(i, (from, to))| Gone { words: i..i, from, to }).collect()
     }
+}
+
+/// Those of all cuts that are for these words.
+pub fn cuts_of<'a>(all: &'a [Gone], words: &Range<usize>) -> &'a [Gone] {
+    let first = all.partition_point(|g| g.words.end <= words.start);
+    let n = all[first..].iter().take_while(|g| g.words.start < words.end).count();
+    &all[first..first + n]
 }
 
 /// The clips that lie within a stretch and go with it.

@@ -62,9 +62,11 @@ pub static KNOWN: [(&str, u64, &str); 33] = [
 ];
 
 /// What [`check`] has found to be one of [`KNOWN`]: what whisper.cpp may read.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Checked {
     path: PathBuf,
+    /// The file that was read, still open: what lies at its path may be another by now.
+    open: Option<File>,
     /// The name it has on the list.
     pub file: &'static str,
 }
@@ -73,11 +75,18 @@ impl Checked {
     /// (For tests: without looking at the file.)
     #[doc(hidden)]
     pub fn of_list(path: PathBuf, file: &str) -> Option<Checked> {
-        KNOWN.iter().find(|k| k.0 == file).map(|k| Checked { path, file: k.0 })
+        KNOWN.iter().find(|k| k.0 == file).map(|k| Checked { path, open: None, file: k.0 })
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    /// Where the very file that was checked is read, for as long as this lives. (On Windows nobody can
+    /// put another in its place, or write to it, while it is open: see [`open`].)
+    pub fn path(&self) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        if let Some(f) = &self.open {
+            use std::os::fd::AsRawFd as _;
+            return format!("/proc/self/fd/{}", f.as_raw_fd()).into();
+        }
+        self.path.clone()
     }
 
     /// It knows other languages than English.
@@ -101,17 +110,39 @@ pub fn may_be(path: &Path) -> Result<u64, Error> {
 
 /// Reads all of a file and finds it among [`KNOWN`]. `tell` is given how many bytes are read.
 pub fn check(path: &Path, stop: &AtomicBool, tell: &mut dyn FnMut(u64)) -> Result<Checked, Error> {
-    let size = may_be(path)?;
-    let sum = sum_of(path, stop, tell)?;
-    match KNOWN.iter().find(|k| k.1 == size && k.2 == sum) {
-        Some(k) => Ok(Checked { path: path.into(), file: k.0 }),
+    may_be(path)?;
+    check_among(&KNOWN, path, stop, tell)
+}
+
+fn check_among(
+    known: &[(&'static str, u64, &str)],
+    path: &Path,
+    stop: &AtomicBool,
+    tell: &mut dyn FnMut(u64),
+) -> Result<Checked, Error> {
+    let file = open(path)?;
+    let size = file.metadata()?.len();
+    let sum = sum_of(&file, stop, tell)?;
+    match known.iter().find(|k| k.1 == size && k.2 == sum) {
+        Some(k) => Ok(Checked { path: path.into(), open: Some(file), file: k.0 }),
         None => Err(Error::Damaged),
     }
 }
 
+/// Opens a file to be checked and read. (Windows keeps others from changing it meanwhile.)
+fn open(path: &Path) -> std::io::Result<File> {
+    let mut how = File::options();
+    #[cfg(windows)]
+    {
+        const FILE_SHARE_READ: u32 = 1;
+        std::os::windows::fs::OpenOptionsExt::share_mode(&mut how, FILE_SHARE_READ);
+    }
+    how.read(true).open(path)
+}
+
 /// The SHA-256 of what is on the disk.
-fn sum_of(path: &Path, stop: &AtomicBool, tell: &mut dyn FnMut(u64)) -> Result<String, Error> {
-    let (mut file, mut sum) = (File::open(path)?, Sha256::new());
+fn sum_of(mut file: &File, stop: &AtomicBool, tell: &mut dyn FnMut(u64)) -> Result<String, Error> {
+    let mut sum = Sha256::new();
     let (mut block, mut n) = (vec![0u8; 1 << 20], 0);
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -129,6 +160,9 @@ fn sum_of(path: &Path, stop: &AtomicBool, tell: &mut dyn FnMut(u64)) -> Result<S
         }
     }
 }
+
+/// What a fetch that is stopped says.
+pub const STOPPED: &str = "Stopped. What is there already is kept for the next time.";
 
 /// A model that can be fetched.
 #[derive(Debug, PartialEq, Eq)]
@@ -251,10 +285,10 @@ impl Alone<'_> {
         if there < self.model.size { there } else { 0 }
     }
 
-    /// Whether the right file is there already.
-    pub fn is_right(&self, stop: &AtomicBool) -> bool {
-        self.model.is_in(self.folder)
-            && sum_of(&self.model.path(self.folder), stop, &mut |_| ()).is_ok_and(|s| s == self.model.sha256)
+    /// Whether the right file is there already; an error when that could not be found out.
+    pub fn is_right(&self, stop: &AtomicBool) -> Result<bool, Error> {
+        Ok(self.model.is_in(self.folder)
+            && sum_of(&open(&self.model.path(self.folder))?, stop, &mut |_| ())? == self.model.sha256)
     }
 
     /// Throws a damaged file away.
@@ -288,7 +322,7 @@ impl Alone<'_> {
         let mut block = vec![0u8; 1 << 16];
         loop {
             if stop.load(Ordering::Relaxed) {
-                return Err("Stopped. What is there already is kept for the next time.".into());
+                return Err(STOPPED.into());
             }
             let n = match body.read(&mut block) {
                 Ok(0) => break,
@@ -312,9 +346,9 @@ impl Alone<'_> {
         drop(file);
         // What counts is what is on the disk, not what came.
         let right = there == m.size
-            && match sum_of(&part, stop, &mut |_| ()) {
+            && match open(&part).map_err(Error::Io).and_then(|f| sum_of(&f, stop, &mut |_| ())) {
                 Ok(sum) => sum == m.sha256,
-                Err(Error::Stopped) => return Err("Stopped. What is there already is kept for the next time.".into()),
+                Err(Error::Stopped) => return Err(STOPPED.into()),
                 Err(e) => return Err(format!("The model could not be read again: {e}")),
             };
         if !right {
@@ -364,7 +398,9 @@ mod tests {
         let at = take(&m, &d, 7, &DATA[7..]).unwrap();
         assert_eq!(std::fs::read(at).unwrap(), DATA);
         assert_eq!((begun(&m, &d), m.is_in(&d)), (0, true));
-        assert!(m.alone(&d).unwrap().is_right(&AtomicBool::new(false)));
+        assert!(m.alone(&d).unwrap().is_right(&AtomicBool::new(false)).unwrap());
+        // (Stopped, it does not know.)
+        assert!(m.alone(&d).unwrap().is_right(&AtomicBool::new(true)).is_err());
         std::fs::remove_file(m.path(&d)).unwrap();
         // Another file of its size, and one that does not end.
         for wrong in [vec![0; DATA.len()], vec![0; DATA.len() + 9]] {
@@ -440,18 +476,34 @@ mod tests {
     }
 
     #[test]
+    fn what_is_read_is_the_file_that_was_checked() {
+        let (m, d) = (model(DATA), folder("swap"));
+        std::fs::create_dir_all(&d).unwrap();
+        let (f, other) = (d.join("a.bin"), d.join("b.bin"));
+        std::fs::write(&f, DATA).unwrap();
+        std::fs::write(&other, b"hostile").unwrap();
+        let known = [("a.bin", m.size, m.sha256)];
+        let c = check_among(&known, &f, &AtomicBool::new(false), &mut |_| ()).unwrap();
+        // (On Windows that fails, as long as the file is open.)
+        let _ = std::fs::rename(&other, &f);
+        assert_eq!(std::fs::read(c.path()).unwrap(), DATA);
+        drop(c);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
     fn every_model_is_pinned() {
         for (file, size, sum) in &KNOWN {
             assert!(sum.len() == 64 && sum.bytes().all(|b| b.is_ascii_hexdigit()) && *size > 30_000_000, "{file}");
         }
         for m in &MODELS {
             assert!(KNOWN.contains(&(m.file, m.size, m.sha256)), "{}", m.id);
-            let c = Checked { path: PathBuf::new(), file: m.file };
+            let c = Checked { path: PathBuf::new(), open: None, file: m.file };
             assert_eq!(c.many(), m.many);
             assert!(m.address().starts_with("https://") && !m.address().contains("/main/"), "{}", m.id);
             assert_eq!(named(m.id), Some(m));
         }
-        let kind = |file| Checked { path: PathBuf::new(), file }.kind();
+        let kind = |file| Checked { path: PathBuf::new(), open: None, file }.kind();
         assert_eq!(["ggml-small.en-q5_1.bin", "ggml-large-v3-turbo-q5_0.bin"].map(kind), ["small", "large-v3-turbo"]);
     }
 

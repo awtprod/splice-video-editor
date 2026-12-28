@@ -392,13 +392,19 @@ impl Store {
         self.read(&was).ok().flatten()
     }
 
-    /// Deletes a file's transcript, also those of what was at its place before.
+    /// Deletes a file's transcript, also those of what was at its place before, and at the places it was
+    /// at before it was moved, as far as they are noted.
     pub fn delete(&self, of: &Content, place: &Path) -> Result<(), String> {
         let _alone = self.alone()?;
         let mut places = self.places();
         let name = place.to_string_lossy();
         let was = |id: &str| Content::named(id).filter(|c| c.parts == of.parts).is_some();
-        let gone: Vec<String> = places.iter().filter(|(p, id)| *p == name || was(id)).map(|p| p.1.clone()).collect();
+        // (What came to a place later is another file's.)
+        let until = |place: &str| places.iter().rposition(|(p, id)| p == place && was(id));
+        let earlier = |n: usize, place: &str| until(place).is_some_and(|last| n <= last);
+        let all = places.iter().enumerate();
+        let gone: Vec<String> =
+            all.filter(|(n, (p, _))| *p == name || earlier(*n, p)).map(|(_, p)| p.1.clone()).collect();
         for (c, path) in self.all() {
             if c.parts == of.parts || gone.contains(&c.name()) {
                 std::fs::remove_file(path).map_err(|e| format!("The transcript could not be deleted: {e}"))?;
@@ -587,6 +593,29 @@ mod tests {
             std::fs::read_dir(d.join("kept")).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         left.sort();
         assert_eq!(left, ["lock", "mine.txt"]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_was_changed_and_then_moved_leaves_nothing_behind() {
+        let d = folder("delete-moved");
+        let s = Store::new(d.join("kept"));
+        let (f, moved) = (d.join("a.wav"), d.join("b.wav"));
+        let keep = |place: &Path, what: u8| {
+            std::fs::write(place, [what; 100]).unwrap();
+            let id = Content::of(place).unwrap();
+            s.write(&id, place, &some()).unwrap();
+            id
+        };
+        let (first, second) = (keep(&f, 1), keep(&f, 2));
+        std::fs::rename(&f, &moved).unwrap();
+        // Another recording comes to where it was.
+        let other = keep(&f, 3);
+        s.delete(&Content::of(&moved).unwrap(), &moved).unwrap();
+        let there = |c: &Content| s.read(c).unwrap().is_some();
+        assert_eq!([&first, &second, &other].map(there), [false, false, true]);
+        let places = std::fs::read_to_string(d.join("kept").join(PLACES_FILE)).unwrap();
+        assert_eq!(places.matches("a.wav").count(), 1, "{places}");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

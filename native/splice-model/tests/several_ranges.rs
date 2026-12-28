@@ -120,6 +120,65 @@ fn a_track_without_sync_lock_stays_put_when_gaps_are_closed() {
     assert!(why.to_string().contains("sync lock"), "{why}");
 }
 
+/// A picture is never closed up past the sound it is linked with, or the other way round.
+#[test]
+fn linked_clips_are_not_pulled_apart() {
+    // One linked clip (from, long) and what is taken out; whether that would part the two.
+    let cases = [
+        ("inside it", (0.0, 10.0), true),
+        ("over its start", (4.5, 5.0), true),
+        ("over its end", (0.0, 4.5), true),
+        ("all of it", (4.2, 0.6), true),
+        ("before it", (6.0, 3.0), true),
+        ("after it", (0.0, 3.0), false),
+    ];
+    let (v1, a1) = (TrackRef::video(1).unwrap(), TrackRef::audio(1).unwrap());
+    let off = ops::TrackPatch { sync_locked: Some(false), ..Default::default() };
+    let locked = ops::TrackPatch { locked: Some(true), ..Default::default() };
+    for (what, (start, long), parts) in cases {
+        for (track, patch, how) in [
+            (a1, off.clone(), "Turn on the sync lock of A1"),
+            (v1, off.clone(), "Turn on the sync lock of V1"),
+            (a1, locked.clone(), "Unlock A1"),
+        ] {
+            for linked in [true, false] {
+                let clip = |id: &str, kind: &str, track: i32| {
+                    let mut c = json!({"id": id, "mediaId": "m", "type": kind, "track": track, "start": start,
+                        "duration": long, "in": 0, "embeddedAudio": false});
+                    if linked {
+                        c["linkGroup"] = json!("l");
+                    }
+                    c
+                };
+                let v = json!({"name": "P", "width": 640, "height": 360, "fps": 25, "marks": {"in": 4, "out": 5},
+                    "media": [{"id": "m", "name": "A", "src": "/a.mov", "type": "video", "duration": 60}],
+                    "clips": [clip("v", "video", 1), clip("a", "audio", -1),
+                        {"id": "s", "mediaId": "m", "type": "video", "track": 2, "start": 0, "duration": 9, "in": 0}]});
+                let p = import_reference(&v, ImportOptions::default()).and_then(|i| i.valid()).expect("valid");
+                let mut e = Editor::new(p);
+                let kind = if track == a1 { ClipKind::Audio } else { ClipKind::Video };
+                assert!(e.apply(|p, c, _| ops::set_track_state(p, track, &kind, patch.clone(), c)).unwrap());
+                let before = e.project().clone();
+                for extract in [true, false] {
+                    let done = if extract {
+                        e.apply(|p, c, ids| ops::lift_range(p, true, c, ids))
+                    } else {
+                        e.apply(|p, c, ids| ops::remove_ranges(p, &[(secs(4.0), secs(5.0))], true, &[], c, ids))
+                    };
+                    let why = format!("{what}, {track}, linked: {linked}: {done:?}");
+                    if linked && parts {
+                        let said = done.unwrap_err().to_string();
+                        assert!(said.contains(how) && said.contains("linked to one on"), "{why}");
+                        assert_eq!(e.project().clips, before.clips);
+                    } else {
+                        assert!(done.unwrap() && e.undo(), "{why}");
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn stretches_out_of_order_or_over_one_another_are_refused() {
     let mut e = editor();
