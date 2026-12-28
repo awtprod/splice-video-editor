@@ -358,7 +358,7 @@ mod tests {
     fn a_phrase_is_found_whatever_its_signs() {
         let w = said("So, water every morning! Water EVERY morning, on-line. Don’t.");
         assert_eq!(phrase(&w, "water every Morning"), [1..4, 4..7]);
-        assert_eq!(phrase(&w, "on line, don't"), [7..9]);
+        assert_eq!(phrase(&w, "on line, don't"), vec![7..9; 1]);
         assert_eq!(phrase(&w, " ?! "), []);
         assert_eq!(phrase(&w, "every evening"), []);
     }

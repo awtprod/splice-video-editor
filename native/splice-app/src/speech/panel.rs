@@ -280,6 +280,11 @@ impl SpliceApp {
         self.running_text(ui, &text);
     }
 
+    fn anything_heard(&mut self) -> bool {
+        let s = self.said();
+        !s.missing.is_empty() || !s.media.is_empty()
+    }
+
     fn transcribe_button(&mut self, ui: &mut Ui, large: bool) {
         let media = match self.speech.panel.of {
             Of::Sequence => Vec::new(),
@@ -290,8 +295,9 @@ impl SpliceApp {
         };
         let button = egui::Button::new("Transcribe");
         let button = if large { button.min_size(vec2(110.0, 26.0)) } else { button.small() };
+        let any = self.speech.panel.of == Of::Source || self.anything_heard();
         if ui
-            .add_enabled(!self.speech.busy(), button)
+            .add_enabled(any && !self.speech.busy(), button)
             .on_hover_text("Turn what is said into text, on this computer")
             .clicked()
         {

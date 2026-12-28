@@ -295,9 +295,58 @@ fn the_text_follows_cuts_speed_mutes_and_nests() {
     app.run(Command::Nest("B".into())).unwrap();
     assert!(app.doc.project().media.iter().any(|m| m.nested_project.is_some()));
     same_times(&timed(&mut app)[2..4], &[at("Zara", b(50)), at("likes", b(90))]);
+    // A picture without sound is no file that is still to be transcribed.
+    let silent = dir.join("silent.mov");
+    let picture = ["-f", "lavfi", "-i", "testsrc2=s=320x180:r=25:d=2", "-pix_fmt", "yuv420p"];
+    splice_testmedia::ffmpeg(&[&picture[..], &[silent.to_str().unwrap()]].concat());
+    app.run(Command::Import(vec![silent.clone()])).unwrap();
+    common::wait_probes(&mut app);
+    app.run(Command::OpenSource(common::media_id(&app, &silent))).unwrap();
+    app.run(Command::Place(PlaceMode::Append)).unwrap();
+    assert!(app.said_when_found().missing.is_empty());
     // What is muted says nothing.
     app.run(Command::TrackMute(1, true)).unwrap();
     assert_eq!(text(&mut app), "");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_text_follows_a_speed_ramp_and_the_sound_of_a_multicam() {
+    let dir = common::scratch("speech-ramp");
+    let mut app = common::app(&dir);
+    let ids = with_films(&mut app, &dir, &[("a.mov", "Water the plants 1 every morning. Zara")]);
+    transcribe(&mut app);
+    let plain = app.said_when_found().words.clone();
+    let picture = app.doc.project().clips.iter().find(|c| c.track.signed() == 1).unwrap().clone();
+    let keys = splice_model::edit::ramp::preset_ramp("speedUp", picture.duration.as_secs_f64()).unwrap();
+    app.run(Command::SetRamp(picture.id.clone(), Some(keys))).unwrap();
+    let ramped = app.said_when_found().words.clone();
+    assert_eq!(ramped.len(), 6);
+    assert!(ramped[5].from.abs_diff(plain[5].from) > 200, "{ramped:?}");
+    // Each is where the clip plays that moment of the file.
+    let clip = app.doc.project().clip(&picture.id).unwrap().clone();
+    for (r, p) in ramped.iter().zip(&plain) {
+        let at = secs(f64::from(r.from) / 1000.0) - clip.start;
+        let plays = splice_model::edit::curves::source_delta(&clip, Time::ZERO, at) + clip.source_in;
+        assert!((plays.as_secs_f64() - f64::from(p.from) / 1000.0).abs() < 0.045, "{r:?} {p:?} {plays:?}");
+    }
+    undo(&mut app);
+    // Two cameras in one clip: what is said is the sound that is heard.
+    let b = film(&dir, "b.mov", "Zara likes good soil.");
+    app.run(Command::Import(vec![b.clone()])).unwrap();
+    common::wait_probes(&mut app);
+    let both = vec![ids[0].clone(), common::media_id(&app, &b)];
+    let (sync, audio) = (splice_app::multicam::SyncBy::InPoints, splice_model::schema::AudioMode::Follow);
+    app.run(Command::CreateMulticam { media: both, sync, audio, name: None }).unwrap();
+    let multicam = app.doc.project().media.iter().find(|m| m.multicam.is_some()).unwrap().id.clone();
+    let start = length(&app);
+    app.run(Command::OpenSource(multicam)).unwrap();
+    app.run(Command::Place(PlaceMode::Append)).unwrap();
+    app.run(Command::Speech(Do::Transcribe { media: vec![], again: false })).unwrap();
+    until_heard(&mut app);
+    let after: Vec<_> = app.said_when_found().words.iter().skip(6).map(|w| (w.text.clone(), w.from)).collect();
+    assert_eq!(after.len(), 6, "{after:?}");
+    assert!((f64::from(after[0].1) / 1000.0 - start - 0.5).abs() < 0.02 && after[0].0 == "Water", "{after:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

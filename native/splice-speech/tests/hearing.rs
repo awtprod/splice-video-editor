@@ -129,7 +129,7 @@ mod whisper {
             return;
         };
         let bytes = std::fs::read(clip).unwrap();
-        let clip: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        let clip: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
         let mut with = Whisper::open(model.as_ref(), Some(4)).unwrap();
         let go = AtomicBool::new(false);
         let got = transcribe(&mut Samples::new(clip.clone()), &mut with, Some("en"), &go, &mut |_, _| ()).unwrap();

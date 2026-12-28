@@ -413,7 +413,7 @@ impl SpliceApp {
 
     /// What a media item's sound is called.
     fn source_name(base: Option<&std::path::Path>, m: &Media, stream: Option<usize>) -> Source {
-        Source { names: Names::of_file(m, base), stream }
+        Source { names: Arc::new(Names::of_file(m, base)), stream }
     }
 
     /// The words of the open sequence.

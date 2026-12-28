@@ -426,7 +426,7 @@ impl SpliceApp {
 
         ui.separator();
         let host = self.assistant_host();
-        ui.add(egui::Label::new(muted(&format!("What you write goes to {host}, with what the assistant looks up in your project: names, times, settings, captions. Pictures only when you attach a frame or allow it. Sound never."))).wrap());
+        ui.add(egui::Label::new(muted(&format!("What you write goes to {host}, with what the assistant looks up in your project: names, times, settings, captions, what is said once it is transcribed. Pictures only when you attach a frame or allow it. Sound never."))).wrap());
         ui.add_space(8.0);
         self.outside_settings(ui);
         ui.add_space(8.0);

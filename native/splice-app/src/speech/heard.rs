@@ -191,7 +191,7 @@ impl Walk<'_> {
             let Ok(c) = editorial::resolve_subclip_clip(p, c) else { continue };
             let Some(m) = p.media_of(&c) else { continue };
             if m.multicam.is_some()
-                || m.audio_channels == Some(0)
+                || (m.nested_project.is_none() && m.audio_channels.unwrap_or(0) == 0)
                 || m.still == Some(true)
                 || m.native_generator.is_some()
             {

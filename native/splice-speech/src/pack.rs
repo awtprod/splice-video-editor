@@ -127,7 +127,7 @@ impl<'a> Packer<'a> {
                 whole
             };
             self.held.extend_from_slice(&block[..n]);
-            self.level.extend(block[..n].chunks_exact(STEP).map(level));
+            self.level.extend(block[..n].as_chunks::<STEP>().0.iter().map(|s| level(s)));
         }
         Ok(())
     }
@@ -147,7 +147,7 @@ impl<'a> Packer<'a> {
     }
 
     /// The next piece, or `None` at the end.
-    pub fn next(&mut self) -> Result<Option<Piece>, Error> {
+    pub fn piece(&mut self) -> Result<Option<Piece>, Error> {
         loop {
             self.fill()?;
             if self.level.is_empty() {
@@ -248,7 +248,7 @@ mod tests {
     fn pieces(samples: Vec<f32>) -> Vec<Piece> {
         let mut s = Samples::new(samples);
         let mut p = Packer::new(&mut s);
-        std::iter::from_fn(|| p.next().expect("reads")).collect()
+        std::iter::from_fn(|| p.piece().expect("reads")).collect()
     }
 
     #[test]
@@ -305,7 +305,7 @@ mod tests {
         }
         let mut s = Endless(RATE as usize * 1200);
         let mut p = Packer::new(&mut s);
-        while let Some(piece) = p.next().unwrap() {
+        while let Some(piece) = p.piece().unwrap() {
             assert!(p.held.len() <= (AHEAD + 1) * RATE as usize && piece.sound.len() <= LONGEST * RATE as usize);
         }
         assert_eq!(p.done(), 1200.0);

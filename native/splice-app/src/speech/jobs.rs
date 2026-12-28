@@ -18,7 +18,7 @@ use crate::media_files::Names;
 /// A sound that can be transcribed: a media item's file, and which of its sounds.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Source {
-    pub names: Names,
+    pub names: Arc<Names>,
     pub stream: Option<usize>,
 }
 

@@ -142,7 +142,7 @@ pub fn transcribe(
         if stop.load(Ordering::Relaxed) {
             return Err(Error::Stopped);
         }
-        let Some(piece) = packer.next()? else { return Ok(out) };
+        let Some(piece) = packer.piece()? else { return Ok(out) };
         let heard = with.hear(&piece.sound, out.language.as_deref(), stop)?;
         let (mut new, unwritten) = words::placed(&heard.words, &piece);
         // Whisper leaves out most hesitations of somebody who speaks haltingly. Alone, it hears them.
