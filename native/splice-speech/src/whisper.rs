@@ -77,7 +77,7 @@ impl Whisper {
         if let Some(model_preset) = times {
             p.dtw_parameters(DtwParameters { mode: DtwMode::ModelPreset { model_preset }, ..Default::default() });
         }
-        let context = WhisperContext::new_with_params(&model.path(), p).map_err(bad)?;
+        let context = WhisperContext::new_with_params(model.path(), p).map_err(bad)?;
         let state = context.create_state().map_err(bad)?;
         let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
         let threads = threads.unwrap_or(cores / 2).clamp(1, THREADS) as i32;

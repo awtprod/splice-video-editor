@@ -137,9 +137,9 @@ fn linked_clips_are_not_pulled_apart() {
     let locked = ops::TrackPatch { locked: Some(true), ..Default::default() };
     for (what, (start, long), parts) in cases {
         for (track, patch, how) in [
-            (a1, off.clone(), "Turn on the sync lock of A1"),
-            (v1, off.clone(), "Turn on the sync lock of V1"),
-            (a1, locked.clone(), "Unlock A1"),
+            (a1, off, "Turn on the sync lock of A1"),
+            (v1, off, "Turn on the sync lock of V1"),
+            (a1, locked, "Unlock A1"),
         ] {
             for linked in [true, false] {
                 let clip = |id: &str, kind: &str, track: i32| {
@@ -157,7 +157,7 @@ fn linked_clips_are_not_pulled_apart() {
                 let p = import_reference(&v, ImportOptions::default()).and_then(|i| i.valid()).expect("valid");
                 let mut e = Editor::new(p);
                 let kind = if track == a1 { ClipKind::Audio } else { ClipKind::Video };
-                assert!(e.apply(|p, c, _| ops::set_track_state(p, track, &kind, patch.clone(), c)).unwrap());
+                assert!(e.apply(|p, c, _| ops::set_track_state(p, track, &kind, patch, c)).unwrap());
                 let before = e.project().clone();
                 for extract in [true, false] {
                     let done = if extract {
