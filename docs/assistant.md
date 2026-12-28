@@ -1,6 +1,6 @@
 # The assistant
 
-**(After alpha.1)** The native editor has a panel, **Assistant** (Ctrl+J, or the Window menu), where you say what you want done and it is done on your timeline: "cut the pauses out of the interview", "match the close shot to the wide one", "put a title over the first five seconds and fade out at the end".
+The native editor has a panel, **Assistant** (Ctrl+J, or the Window menu), where you say what you want done and it is done on your timeline: "cut the pauses out of the interview", "match the close shot to the wide one", "put a title over the first five seconds and fade out at the end".
 
 ![The assistant beside the timeline: it placed three clips, measured the sound, and asks before cutting two pauses out](native/img/assistant.png)
 

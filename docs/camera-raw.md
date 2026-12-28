@@ -2,7 +2,7 @@
 
 > **This page describes the [reference application](../README.md#the-reference-application), except for the next three sections.** The native editor develops CinemaDNG and ProRes RAW itself, and finds the other makers' decoders in the same places.
 
-## Blackmagic RAW in the native editor (after alpha.1)
+## Blackmagic RAW in the native editor
 
 **You need Blackmagic's own library, once.** Install Blackmagic RAW, free from [blackmagicdesign.com/support](https://www.blackmagicdesign.com/support/), or DaVinci Resolve. Splice finds it by itself; there is nothing to set. If there are several, it uses the newest that works: the one with the latest interface, then the highest version number, or the latest file date where one of them does not tell its version. **File > RAW decoders…** and `splice raw decoders` say whether it was found, where, and which version. Splice contains nothing of Blackmagic's.
 
@@ -28,9 +28,9 @@ A project whose clips have RAW settings (made in the reference application) keep
 
 **Your own choice still wins.** A path set in **File > RAW decoders…**, `SPLICE_BRAW_SDK` or `SPLICE_RAW_DECODERS`, and a `braw-decode` on your `PATH` are used before the installed library, in this order. The path can name a program that speaks [the contract below](#the-splice-raw-decoder-contract), or Blackmagic's library (`BlackmagicRawAPI.dll`, `libBlackmagicRawAPI.so`) or its folder. If what you named does not work, Splice says so and does not quietly take another. If it is not there any more, the window says that, too, and Splice looks by itself. It never looks for the library in the current folder or beside the footage.
 
-**Limits.** Library releases 3.0 to 6.0 are known; older ones are refused with the advice to install the current one. What counts is the interface a library names, not its version, which some releases do not tell ("version unknown"). A library with an interface Splice does not know, or one that turns out to answer in another way than that interface does, is refused in words, because calling it wrongly could crash. Decoding uses the processor, not the graphics card. Pictures more than 16384 pixels wide or high (the 17K cameras) are refused. RAW clips cannot be stabilised. If one does not play smoothly, choose a lower quality for the monitor, or [make a proxy](#raw-proxies-and-thumbnails-in-the-native-editor-after-alpha1). Anamorphic clips are shown as they were recorded, not widened. Clips that play share 384 MB for the pictures they ask for ahead. That is no limit for all of them together: each clip always gets the picture it shows and the next one, 170 MB each at 6K in full size, so nine such clips can take 3 GB (by calculation). Nine 6K clips at half size, with the stand-in library, held 607 MB of pictures at most, and all of Splice took 1.7 GB. Two seconds after you stop, none are held. Windows and Linux only.
+**Limits.** Library releases 3.0 to 6.0 are known; older ones are refused with the advice to install the current one. What counts is the interface a library names, not its version, which some releases do not tell ("version unknown"). A library with an interface Splice does not know, or one that turns out to answer in another way than that interface does, is refused in words, because calling it wrongly could crash. Decoding uses the processor, not the graphics card. Pictures more than 16384 pixels wide or high (the 17K cameras) are refused. RAW clips cannot be stabilised. If one does not play smoothly, choose a lower quality for the monitor, or [make a proxy](#raw-proxies-and-thumbnails-in-the-native-editor). Anamorphic clips are shown as they were recorded, not widened. Clips that play share 384 MB for the pictures they ask for ahead. That is no limit for all of them together: each clip always gets the picture it shows and the next one, 170 MB each at 6K in full size, so nine such clips can take 3 GB (by calculation). Nine 6K clips at half size, with the stand-in library, held 607 MB of pictures at most, and all of Splice took 1.7 GB. Two seconds after you stop, none are held. Windows and Linux only.
 
-## RAW settings in the native editor (after alpha.1)
+## RAW settings in the native editor
 
 > **Tried with real Blackmagic RAW clips only**, of one camera: each setting is taken and changes the picture. Nobody has compared the result with DaVinci Resolve's. For the other formats these controls were tested with synthetic CinemaDNG files and mock decoders; for ProRes RAW only the rules were tested, not a picture.
 
@@ -62,7 +62,7 @@ In an HDR sequence every colour space and gamma gives greys the same light, and 
 - The camera's own look of a CinemaDNG or ProRes RAW clip is developed as ISO 800 whatever ISO was recorded (the reference application does the same). A clip filmed at ISO 3200 gets two stops brighter once you change a value; the section says so, and by how much.
 - **A proxy** is only shown for the settings it was made with; see the next section. Exports use the original.
 
-## RAW proxies and thumbnails in the native editor (after alpha.1)
+## RAW proxies and thumbnails in the native editor
 
 > **Tried with clips and proxies of one real camera**, a Blackmagic Cinema Camera 6K. The other formats were tested with synthetic CinemaDNG files and mock decoders.
 
@@ -105,7 +105,7 @@ Splice imports camera RAW as RAW: the clip keeps its original file, its real met
 - **Built in (no install):** CinemaDNG and Apple ProRes RAW.
 - **Other cinema RAW:** imports with its sound, timecode and reel without any install. To see and export its picture you need the vendor's decoder (or a bridge program), or you attach a proxy.
 
-> **How much of this has been tested with real camera files?** Not much yet. The built-in CinemaDNG developer was tested with synthetic DNG files. The ProRes RAW path was tested on a Bayer stand-in, because no ProRes RAW sample was available. The vendor decoders (`REDline`, `art-cmd`, `dcraw_emu`, `braw-decode`) were **not run**: their support was tested against mock decoders and against header fixtures laid out as FFmpeg and LibRaw read them. No real `.r3d`, `.ari` or camera `.dng` file has been run through Splice. Treat vendor RAW support as unproven until you have tried your own footage. (The native editor has played real `.braw` clips of one camera: [see above](#blackmagic-raw-in-the-native-editor-after-alpha1).)
+> **How much of this has been tested with real camera files?** Not much yet. The built-in CinemaDNG developer was tested with synthetic DNG files. The ProRes RAW path was tested on a Bayer stand-in, because no ProRes RAW sample was available. The vendor decoders (`REDline`, `art-cmd`, `dcraw_emu`, `braw-decode`) were **not run**: their support was tested against mock decoders and against header fixtures laid out as FFmpeg and LibRaw read them. No real `.r3d`, `.ari` or camera `.dng` file has been run through Splice. Treat vendor RAW support as unproven until you have tried your own footage. (The native editor has played real `.braw` clips of one camera: [see above](#blackmagic-raw-in-the-native-editor).)
 
 ## What each format gets
 

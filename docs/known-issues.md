@@ -1,24 +1,24 @@
 # Known issues
 
 Problems that are known and not fixed yet, and what to do meanwhile. The native editor
-(0.2.0-alpha.1 and `dev`) comes first, then the older [reference application](#the-reference-application).
+(0.2.0-alpha.2, and the older 0.2.0-alpha.1) comes first, then the older [reference application](#the-reference-application).
 What is not built at all is listed under [What it lacks](../README.md#what-it-lacks).
 
 ## The native editor
 
-### In 0.2.0-alpha.1 only (fixed on `dev`)
+### In 0.2.0-alpha.1 only (fixed in 0.2.0-alpha.2)
 
 - **`splice export` writes a silent sound track.** The command never gave the encoder the mix.
   Exports from the editor (File > Export…) are not affected. Meanwhile, export from the editor.
 - **H.264 and HEVC need an encoder the computer may not have**, and the Export dialog only says so
-  after you choose them. On `dev` Splice can also use an FFmpeg you installed
+  after you choose them. 0.2.0-alpha.2 can also use an FFmpeg you installed
   ([H.264 and HEVC](../README.md#h264-and-hevc)). Meanwhile, export ProRes or DNxHR and convert it.
 - **A Premiere project saved back on Windows names the media you added in a form other programs may
   not find** (paths that begin with `\\?\`), and an AAF made from such a project can name them
-  wrongly too. `dev` writes ordinary paths, and corrects the old ones when it hands work over.
+  wrongly too. 0.2.0-alpha.2 writes ordinary paths, and corrects the old ones when it hands work over.
   Meanwhile, relink those clips in Premiere if it says they are offline.
 
-### Going back from `dev` to 0.2.0-alpha.1
+### Going back from 0.2.0-alpha.2 to 0.2.0-alpha.1
 
 - **A part of a picture hidden by a mosaic or a blur is visible in 0.2.0-alpha.1**, which does not know that
   setting. It keeps the setting in the file and shows, and exports, the picture without it.
@@ -28,7 +28,7 @@ What is not built at all is listed under [What it lacks](../README.md#what-it-la
   colours, blur, sharpening, grain, noise reduction, moving titles and attached proxies. Log footage looks
   flat there.
 
-### On `dev` only
+### Since 0.2.0-alpha.2
 
 - **The multicam viewer shows its angles as they were recorded**, also those of a clip that hides a part of
   its picture, and so do the bins and the source monitor. The program monitor and the export hide it.
@@ -54,7 +54,7 @@ What is not built at all is listed under [What it lacks](../README.md#what-it-la
 
 ### In both
 
-- **Exports waiting in the render queue are not kept** (the queue is on `dev`). Quitting asks first;
+- **Exports waiting in the render queue are not kept** (the queue came with 0.2.0-alpha.2). Quitting asks first;
   a crash, or Windows ending the session, drops them without asking. No half-written file takes
   the place of a finished one.
 - **HEVC on Windows needs graphics hardware that encodes it**, or your own FFmpeg: Windows has no
@@ -62,6 +62,13 @@ What is not built at all is listed under [What it lacks](../README.md#what-it-la
 - **Stabilisation can go wrong** on plain or lamp-lit walls with someone walking past (tripod mode can
   give black frames), on long pans, and on still shots under changing light. Check stabilised
   clips before you export them.
+- **`splice export` refuses a clip that was stabilised in the window** when its analysis is not beside the project.
+  Meanwhile, export it from the editor. A program that has a clip stabilised over `splice mcp` must stay connected
+  until it is analysed.
+- **Splice does not recover when the graphics device is lost**, for instance when the driver is updated or restarts
+  while Splice is open: pictures fail until Splice is started again. Meanwhile, save, quit and reopen the project.
+- **An upgrade on Windows that fails after the old version was removed leaves Splice uninstalled.** Projects and
+  settings stay. Run the installer again.
 - **Sound may glitch** briefly after the sound device stalls or changes, and may be silent for a
   moment after some seeks.
 

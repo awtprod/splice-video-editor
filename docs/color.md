@@ -2,7 +2,7 @@
 
 Splice grades in the **Color** workspace. The program monitor and the export share the same grade maths, and the test suite measures them against each other (see [How close the monitor is to the export](#how-close-the-monitor-is-to-the-export)). This is a primary-correction toolset. There are no secondaries or qualifiers, no tracking, no video noise reduction and no ACES. Power windows exist only as masks on an adjustment clip ([Effects](effects.md)).
 
-> **Camera RAW in the native editor (after alpha.1):** a RAW clip's ISO, exposure, white balance, colour space and gamma are at the top of the **Colour** page, before the grade. A log you choose there is turned into the sequence's colours, so it needs no LUT. See [Camera RAW](camera-raw.md#raw-settings-in-the-native-editor-after-alpha1).
+> **Camera RAW in the native editor:** a RAW clip's ISO, exposure, white balance, colour space and gamma are at the top of the **Colour** page, before the grade. A log you choose there is turned into the sequence's colours, so it needs no LUT. See [Camera RAW](camera-raw.md#raw-settings-in-the-native-editor).
 
 ## Grading a clip
 
