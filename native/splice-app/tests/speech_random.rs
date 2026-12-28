@@ -62,7 +62,14 @@ fn transcript(d: &mut Dice) -> Transcript {
     let mut at = d.from(0.0, 1.5);
     while at < LONG - 1.0 {
         let long = d.from(0.09, 0.55);
-        let text = if d.percent(25) { ["um,", "uh,"][d.below(2)] } else { WORDS[d.below(10)] };
+        // (Now and then two hesitations with a noise in a short pause between them.)
+        let laughs = d.percent(8);
+        if laughs {
+            t.words.push(Word { from: ms(at), to: ms(at + 0.2), text: "um,".into(), confidence: 0.9, glued: false });
+            t.sounds.push((ms(at + 0.25), ms(at + 0.6)));
+            at += 0.65;
+        }
+        let text = if laughs || d.percent(25) { ["um,", "uh,"][d.below(2)] } else { WORDS[d.below(10)] };
         t.words.push(Word { from: ms(at), to: ms(at + long), text: text.into(), confidence: 0.9, glued: false });
         at += long;
         let pause = match d.below(10) {
