@@ -105,20 +105,8 @@ fn silence_has_no_words_and_a_stop_is_heard() {
 #[cfg(feature = "whisper")]
 mod whisper {
     use super::*;
-    use splice_speech::whisper::{Header, Whisper};
-
-    #[test]
-    fn a_file_that_is_no_model_is_refused_before_it_is_read() {
-        let d = std::env::temp_dir().join(format!("splice-no-model-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        let p = d.join("a.bin");
-        for bytes in [&b"no"[..], &[0; 100], b"lmgg\x01\0\0\0\x01\0\0\0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
-            std::fs::write(&p, bytes).unwrap();
-            assert!(matches!(Header::read(&p), Err(Error::NoModel)));
-            assert!(Whisper::open(&p, None).is_err());
-        }
-        std::fs::remove_dir_all(&d).unwrap();
-    }
+    use splice_speech::models::check;
+    use splice_speech::whisper::{Whisper, runs_here};
 
     /// With a real model: the words of a real clip, nothing of silence and noise, and a stop within
     /// a moment.
@@ -130,8 +118,9 @@ mod whisper {
         };
         let bytes = std::fs::read(clip).unwrap();
         let clip: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
-        let mut with = Whisper::open(model.as_ref(), Some(4)).unwrap();
         let go = AtomicBool::new(false);
+        let model = check(model.as_ref(), &go, &mut |_| ()).unwrap();
+        let mut with = Whisper::open(&model, Some(4), runs_here().unwrap()).unwrap();
         let got = transcribe(&mut Samples::new(clip.clone()), &mut with, Some("en"), &go, &mut |_, _| ()).unwrap();
         println!("{}", splice_speech::find::text(&got.words));
         assert!(!got.words.is_empty() && got.words.windows(2).all(|w| w[0].to <= w[1].from));

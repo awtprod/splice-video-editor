@@ -284,3 +284,34 @@ fn unlooped(words: &mut Vec<HeardWord>, n: usize) {
     let mut k = keep.into_iter();
     words.retain(|_| k.next().unwrap_or(true));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn heard(text: &str) -> Vec<HeardWord> {
+        let one = |(i, t): (usize, &str)| HeardWord {
+            from: i as f64,
+            to: i as f64 + 0.5,
+            text: t.into(),
+            confidence: 0.9,
+            glued: false,
+        };
+        text.split_whitespace().enumerate().map(one).collect()
+    }
+
+    fn after(text: &str) -> String {
+        spoken(&heard(text)).iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn a_phrase_that_a_recogniser_fell_into_comes_once() {
+        let looped = format!("We begin. {}The end.", "Thank you for watching. ".repeat(6));
+        assert_eq!(after(&looped), "We begin. Thank you for watching. The end.");
+        assert_eq!(after(&format!("Yes. {}Right.", "la ".repeat(12))), "Yes. la Right.");
+        // People say things two or three times, and "no" more often.
+        let said = "Come here. Come here. Come here. no no no no no";
+        assert_eq!(after(said), said);
+        assert_eq!(after("[Music] One (laughs loudly) two ♪"), "One two");
+    }
+}

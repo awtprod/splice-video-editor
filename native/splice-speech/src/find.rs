@@ -46,6 +46,23 @@ const DOUBLED: [&str; 21] = [
     "very", "no", "yes", "yeah", "really", "so", "bye", "ha", "that", "had", "is", "much", "many", "far", "never",
     "again", "ok", "okay", "hey", "more", "please",
 ];
+/// Longer things that people say twice, and mean it. (Two words or fewer are never sure.)
+const TWICE: [&[&str]; 14] = [
+    &["are", "you", "ready"],
+    &["are", "you", "sure"],
+    &["can", "you", "hear", "me"],
+    &["come", "on", "in"],
+    &["day", "by", "day"],
+    &["here", "we", "go"],
+    &["i", "love", "you"],
+    &["let", "me", "see"],
+    &["little", "by", "little"],
+    &["on", "and", "on"],
+    &["over", "and", "over"],
+    &["step", "by", "step"],
+    &["thank", "you", "very", "much"],
+    &["what", "a", "day"],
+];
 /// A pause that sets words apart, ms.
 const APART: u32 = 150;
 /// The longest passage said twice that is looked for, words.
@@ -100,11 +117,11 @@ pub fn repeats(words: &[Word]) -> Vec<Found> {
         let longest = PASSAGE.min((said.len() - i) / 2);
         let twice = (1..=longest).rev().find(|n| said[i..i + n] == said[i + n..i + 2 * n] && !said[i].is_empty());
         if let Some(n) = twice {
-            // ("… forget the water, water every morning": two sentences. "I, I think" is not.)
-            let apart = said[i].chars().count() > 3 && ends_with_sign(&words[at[i]].text);
-            let number = said[i].chars().all(|c| c.is_ascii_digit());
-            let meant = n == 1 && (apart || number || DOUBLED.contains(&said[i].as_str()));
-            out.push(Found { words: at[i]..at[i + n], what: What::Repeat, sure: !meant });
+            out.push(Found {
+                words: at[i]..at[i + n],
+                what: What::Repeat,
+                sure: !meant(&said[i..i + n], &words[at[i + n - 1]].text),
+            });
             i += n;
             continue;
         }
@@ -116,6 +133,18 @@ pub fn repeats(words: &[Word]) -> Vec<Found> {
         i += 1;
     }
     out
+}
+
+/// Whether words that are said twice may be meant so: few of them, a way of speaking, or a short
+/// question or call ("Are you ready? Are you ready?"). `last`: the last one as it is written.
+fn meant(said: &[String], last: &str) -> bool {
+    const FEW: usize = 2;
+    const SHORT: usize = 5;
+    let end = last.trim_end_matches(['"', '\'', '”', '’', ')']);
+    said.len() <= FEW
+        || TWICE.iter().any(|t| said.len() == t.len() && said.iter().zip(*t).all(|(a, b)| a == b))
+        || said.iter().all(|w| DOUBLED.contains(&w.as_str()) || w.chars().all(|c| c.is_ascii_digit()))
+        || said.len() <= SHORT && end.ends_with(['!', '?', '！', '？'])
 }
 
 /// Whether what begins at word `i` is begun again within a sentence: with the same three words, and
@@ -190,37 +219,49 @@ pub struct Cut {
     pub to_within: (u32, u32),
 }
 
+/// What is known to be quiet, and may go, beside words that go, ms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Quiet {
+    /// Since when it is quiet before them, and until when after them.
+    pub from: u32,
+    pub to: u32,
+    /// The clip begins or ends there.
+    pub begins: bool,
+    pub ends: bool,
+}
+
 /// What is kept of the quiet beside a cut at least, where there is any, ms.
 const BESIDE: u32 = 40;
-/// The pause that is left where words went, if there was one, ms.
+/// The pause that is left where words went, if there was one, ms. A shorter piece of a clip is not
+/// left at the clip's end, where it would only flash by.
 const LEFT: u32 = 150;
+/// The most that goes with words of the quiet beside them, ms. In ten minutes each of a fluent and a
+/// halting speaker (100 hesitations) half are followed by less than a tenth of a second, and the
+/// longest silences last two seconds: those are pauses, and shortening them is asked for by itself.
+pub const BEYOND: u32 = 500;
 
-/// The stretches to take out so that these words go. The pause before them stays and the one
-/// after them goes, so that what is left is as long apart as somebody speaking would leave it.
-pub fn cuts(words: &[Word], ranges: &[Range<usize>]) -> Vec<Cut> {
-    let mut all: Vec<Range<usize>> =
-        ranges.iter().filter(|r| r.start < r.end && r.end <= words.len()).cloned().collect();
-    all.sort_by_key(|r| (r.start, r.end));
-    let mut one: Vec<Range<usize>> = Vec::with_capacity(all.len());
-    for r in all {
-        match one.last_mut() {
-            Some(l) if r.start <= l.end => l.end = l.end.max(r.end),
-            _ => one.push(r),
-        }
+/// The stretch to take out so that words said from `from` to `to` go. The pause before them stays
+/// and the one after them goes, so that what is left is as long apart as somebody speaking would
+/// leave it.
+pub fn cut(from: u32, to: u32, quiet: Quiet) -> Cut {
+    let to = to.max(from);
+    let (last, next) = (quiet.from.min(from), quiet.to.max(to));
+    let (before, after) = (from - last, next - to);
+    // Before the cut stays the pause that was there, but not its very end, where the word that goes begins.
+    let mut head = before - (before / 2).min(BESIDE);
+    if quiet.begins && head < LEFT {
+        head = 0;
     }
-    one.into_iter()
-        .map(|r| {
-            let (from, to) = (words[r.start].from, words[r.end - 1].to.max(words[r.start].from));
-            let last = r.start.checked_sub(1).map_or(0, |i| words[i].to).min(from);
-            let next = words.get(r.end).map_or(to.saturating_add(2 * BESIDE), |w| w.from).max(to);
-            let (before, after) = (from - last, next - to);
-            let keep = before.max(after.min(LEFT));
-            // Before the cut stays the pause that was there, but not its very end, where the word that goes begins.
-            let head = before - (before / 2).min(BESIDE);
-            let tail = (keep - head).max((after / 2).min(BESIDE)).min(after);
-            Cut { from: last + head, to: next - tail, from_within: (last, from), to_within: (to, next) }
-        })
-        .collect()
+    let keep = before.max(after.min(LEFT));
+    let tail = keep.saturating_sub(head).max((after / 2).min(BESIDE)).min(after);
+    let begin = last + head;
+    let mut end = (next - tail).min(to + BEYOND.saturating_sub(from - begin));
+    // (Of a clip that says nothing else, nothing is left.)
+    let alone = quiet.begins && head == 0;
+    if quiet.ends && next - end < LEFT + u32::from(alone) {
+        end = next;
+    }
+    Cut { from: begin, to: end, from_within: (last, from), to_within: (to, next) }
 }
 
 /// A pause between two words.
@@ -230,8 +271,6 @@ pub struct Pause {
     pub before: usize,
     pub from: u32,
     pub to: u32,
-    /// Something else is heard in it: laughter, applause, a noise.
-    pub sound: bool,
 }
 
 impl Pause {
@@ -246,18 +285,6 @@ impl Pause {
         let from = self.from + (keep * 3 / 5).max(BESIDE.min(keep));
         Some(Cut { from, to: from + gone, from_within: (self.from, self.to), to_within: (self.from, self.to) })
     }
-}
-
-/// The pauses of `least` ms or more. `sounds`: where something is heard that is no word.
-pub fn pauses(words: &[Word], sounds: &[(u32, u32)], least: u32) -> Vec<Pause> {
-    let between = words.windows(2).enumerate().filter(|(_, w)| w[1].from >= w[0].to.saturating_add(least));
-    between
-        .map(|(i, w)| {
-            let (from, to) = (w[0].to, w[1].from);
-            let sound = sounds.iter().any(|s| s.0 < to && s.1 > from);
-            Pause { before: i + 1, from, to, sound }
-        })
-        .collect()
 }
 
 /// The words as text, those from `from` on.
@@ -345,7 +372,7 @@ mod tests {
             list(&w, &repeats(&w)),
             [
                 ("The first thing you need is good soil.".to_string(), true),
-                ("to, uh,".into(), true),
+                ("to, uh,".into(), false),
                 ("Very".into(), false)
             ]
         );
@@ -353,7 +380,7 @@ mod tests {
         assert_eq!(list(&w, &repeats(&w)), [("We went to the big market.".to_string(), false)]);
         // One word with a sign after it may end one sentence and begin the next.
         let w = said("People forget the water, water every morning. I, I think so.");
-        assert_eq!(list(&w, &repeats(&w)), [("water,".to_string(), false), ("I,".into(), true)]);
+        assert_eq!(list(&w, &repeats(&w)), [("water,".to_string(), false), ("I,".into(), false)]);
         // The same words, but not one after another; and two sentences that only begin alike.
         let w = said("I am here. You are there. I am here. The sun is hot. The sun is far away from all of us.");
         assert_eq!(list(&w, &repeats(&w)), []);
@@ -370,38 +397,72 @@ mod tests {
     }
 
     #[test]
+    fn what_people_say_twice_on_purpose_is_not_sure() {
+        for t in [
+            "New York, New York",
+            "on and on and on",
+            "Tick tock, tick tock",
+            "Little by little by little",
+            "Are you ready? Are you ready?",
+            "Where is he? Where is he? Gone.",
+            "No no no no no no",
+            "Thank you very much. Thank you very much.",
+        ] {
+            let w = said(t);
+            let found = repeats(&w);
+            assert!(!found.is_empty() && found.iter().all(|f| !f.sure), "{t}: {:?}", list(&w, &found));
+        }
+        let w = said("We need the soil we need the soil here.");
+        assert_eq!(list(&w, &repeats(&w)), [("We need the soil".to_string(), true)]);
+    }
+
+    fn quiet(from: u32, to: u32) -> Quiet {
+        Quiet { from, to, begins: false, ends: false }
+    }
+
+    #[test]
     fn a_cut_leaves_its_neighbours_whole_and_the_pause_before_it() {
-        let w = said("show. | Um, my name");
-        // show ends at 1300; um 1900-2200; my begins at 2300.
-        let c = cuts(&w, std::slice::from_ref(&(1..2)))[0];
+        // Quiet since 1300, um 1900-2200, the next word at 2300.
+        let c = cut(1900, 2200, quiet(1300, 2300));
         assert_eq!((c.from_within, c.to_within), ((1300, 1900), (2200, 2300)));
         assert!(c.from > 1300 && c.from <= 1900 && c.to >= 2200 && c.to < 2300, "{c:?}");
         let pause = (c.from - 1300) + (2300 - c.to);
         assert_eq!(pause, 600, "as long as the pause before it");
-        // Words that run into each other are cut where they meet.
-        let tight: Vec<Word> = [(0, 500, "for"), (500, 700, "uh"), (700, 900, "you")]
-            .map(|(from, to, t)| Word { from, to, text: t.into(), confidence: 1.0, glued: false })
-            .to_vec();
-        let c = cuts(&tight, std::slice::from_ref(&(1..2)))[0];
+        // Words that run into each other are cut where they meet; without a pause before it a short one is left.
+        let c = cut(500, 700, quiet(500, 700));
         assert_eq!((c.from, c.to), (500, 700));
-        // Two that touch are one, the last leaves the rest of the clip, nonsense is left alone.
-        assert_eq!(cuts(&w, &[1..2, 2..4]).len(), 1);
-        assert_eq!(cuts(&w, &[2..2, 3..9]).len(), 0);
-        let c = cuts(&w, std::slice::from_ref(&(3..4)))[0];
-        assert!(c.to >= w[3].to && c.to <= w[3].to + 2 * BESIDE);
+        let c = cut(500, 700, quiet(500, 1100));
+        assert_eq!((c.from, c.to), (500, 1100 - LEFT));
     }
 
     #[test]
-    fn a_pause_is_shortened_from_its_middle_and_laughter_is_told_apart() {
-        let w = said("one | | two | three");
-        let p = pauses(&w, &[(1500, 1700)], 400);
-        assert_eq!(
-            p.iter().map(|p| (p.before, p.length(), p.sound)).collect::<Vec<_>>(),
-            [(1, 1100, true), (2, 600, false)]
-        );
-        let c = p[0].cut(300).unwrap();
+    fn a_cut_takes_no_more_than_so_much_beyond_its_words() {
+        for (before, after) in [(0, 5000), (400, 5000), (5000, 5000), (0, 600), (30, 700)] {
+            let c = cut(10_000, 10_300, quiet(10_000 - before, 10_300 + after));
+            assert!(c.to - c.from <= 300 + BEYOND, "{before} {after}: {c:?}");
+            assert!(c.to >= 10_300 && c.from <= 10_000);
+        }
+        assert_eq!(cut(10_000, 10_300, quiet(10_000, 15_300)).to, 10_300 + BEYOND);
+    }
+
+    #[test]
+    fn a_piece_that_would_only_flash_by_is_not_left_at_a_clip_s_end() {
+        // The clip begins 100 ms before and ends 200 ms after the word.
+        let q = Quiet { from: 900, to: 1500, begins: true, ends: true };
+        let c = cut(1000, 1300, q);
+        assert_eq!((c.from, c.to), (900, 1500));
+        // Far from its ends it stays as it was.
+        let q = Quiet { from: 0, to: 5000, begins: true, ends: true };
+        let c = cut(1000, 1300, q);
+        assert_eq!((c.from, c.to), (960, 1760));
+    }
+
+    #[test]
+    fn a_pause_is_shortened_from_its_middle() {
+        let p = Pause { before: 1, from: 1300, to: 2400 };
+        let c = p.cut(300).unwrap();
         assert_eq!((c.to - c.from, c.from), (800, 1300 + 180));
-        assert_eq!(p[0].cut(1100), None);
+        assert_eq!(p.cut(1100), None);
     }
 
     #[test]

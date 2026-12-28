@@ -1,7 +1,6 @@
 //! Whisper (whisper.cpp, on the processor alone) as a [`Recogniser`].
 
 use std::ffi::c_void;
-use std::path::Path;
 use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -10,6 +9,7 @@ use whisper_rs::{
     WhisperState,
 };
 
+use crate::models::Checked;
 use crate::{Error, Heard, HeardWord, RATE, Recogniser};
 
 /// The most threads it takes. (Its threads wait for one another without sleeping: more of them than
@@ -25,68 +25,51 @@ pub struct Whisper {
 }
 
 /// Whether this processor has what whisper.cpp was built for; if not, it would end the program.
-pub fn runs_here() -> Result<(), Error> {
+pub fn runs_here() -> Result<Runs, Error> {
     #[cfg(target_arch = "x86_64")]
     {
-        macro_rules! all { ($($f:tt),*) => { $(std::arch::is_x86_feature_detected!($f))&&* }; }
-        if !all!("sse4.2", "avx", "avx2", "fma", "f16c", "bmi2") {
-            return Err(Error::Processor);
-        }
+        macro_rules! all { ($($f:tt),*) => { [$(std::arch::is_x86_feature_detected!($f)),*] }; }
+        runs_on(&all!("sse4.2", "avx", "avx2", "fma", "f16c", "bmi2"))
     }
-    Ok(())
+    #[cfg(not(target_arch = "x86_64"))]
+    runs_on(&[])
 }
 
-/// What a model's file says of itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Header {
-    /// It knows other languages than English.
-    pub many: bool,
-    hears: u32,
-    writes: u32,
+fn runs_on(has: &[bool]) -> Result<Runs, Error> {
+    if has.iter().all(|h| *h) { Ok(Runs(())) } else { Err(Error::Processor) }
 }
 
-impl Header {
-    /// Reads the beginning of a model's file: whether it is one, before whisper.cpp takes it up.
-    pub fn read(model: &Path) -> Result<Header, Error> {
-        use std::io::Read as _;
-        let mut b = [0u8; 48];
-        std::fs::File::open(model)?.read_exact(&mut b).map_err(|_| Error::NoModel)?;
-        let n = |i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().expect("four bytes"));
-        // "ggml", the words, then of hearing: context, width, heads, layers; and of writing.
-        let (words, hears, writes) = (n(1), n(5), n(9));
-        let fair = (51_000..52_000).contains(&words) && n(2) == 1500 && n(6) == 448;
-        if n(0) != 0x6767_6d6c || !fair || !(1..=64).contains(&hears) || !(1..=64).contains(&writes) {
-            return Err(Error::NoModel);
-        }
-        Ok(Header { many: words >= 51_865, hears, writes })
-    }
+/// What [`runs_here`] found: without it no code of whisper.cpp's is called.
+#[derive(Clone, Copy, Debug)]
+pub struct Runs(());
 
-    /// The heads of the model that follow the sound word by word.
-    fn times(self) -> Option<DtwModelPreset> {
-        Some(match (self.hears, self.writes, self.many) {
-            (4, 4, true) => DtwModelPreset::Tiny,
-            (4, 4, false) => DtwModelPreset::TinyEn,
-            (6, 6, true) => DtwModelPreset::Base,
-            (6, 6, false) => DtwModelPreset::BaseEn,
-            (12, 12, true) => DtwModelPreset::Small,
-            (12, 12, false) => DtwModelPreset::SmallEn,
-            (24, 24, true) => DtwModelPreset::Medium,
-            (24, 24, false) => DtwModelPreset::MediumEn,
-            (32, 4, true) => DtwModelPreset::LargeV3Turbo,
-            _ => return None,
-        })
-    }
+/// The heads of the model that follow the sound word by word.
+fn times(model: &Checked) -> Option<DtwModelPreset> {
+    Some(match (model.kind(), model.many()) {
+        ("tiny", true) => DtwModelPreset::Tiny,
+        ("tiny", false) => DtwModelPreset::TinyEn,
+        ("base", true) => DtwModelPreset::Base,
+        ("base", false) => DtwModelPreset::BaseEn,
+        ("small", true) => DtwModelPreset::Small,
+        ("small", false) => DtwModelPreset::SmallEn,
+        ("medium", true) => DtwModelPreset::Medium,
+        ("medium", false) => DtwModelPreset::MediumEn,
+        ("large-v1", _) => DtwModelPreset::LargeV1,
+        ("large-v2", _) => DtwModelPreset::LargeV2,
+        ("large-v3", _) => DtwModelPreset::LargeV3,
+        ("large-v3-turbo", _) => DtwModelPreset::LargeV3Turbo,
+        _ => return None,
+    })
 }
 
 impl Whisper {
-    /// Reads a model's file. `threads`: how many it may use (`None`: half of the computer's).
-    pub fn open(model: &Path, threads: Option<usize>) -> Result<Whisper, Error> {
-        runs_here()?;
-        let header = Header::read(model)?;
+    /// Reads a model's file, which was checked just now. `threads`: how many it may use (`None`: half
+    /// of the computer's).
+    pub fn open(model: &Checked, threads: Option<usize>, _: Runs) -> Result<Whisper, Error> {
         static QUIET: Once = Once::new();
         QUIET.call_once(whisper_rs::install_logging_hooks);
         let bad = |e: whisper_rs::WhisperError| Error::Model(e.to_string());
-        let times = header.times();
+        let times = times(model);
         let timed = times.is_some();
         let mut p = WhisperContextParameters::default();
         // (The two do not go together.)
@@ -94,7 +77,7 @@ impl Whisper {
         if let Some(model_preset) = times {
             p.dtw_parameters(DtwParameters { mode: DtwMode::ModelPreset { model_preset }, ..Default::default() });
         }
-        let context = WhisperContext::new_with_params(model, p).map_err(bad)?;
+        let context = WhisperContext::new_with_params(model.path(), p).map_err(bad)?;
         let state = context.create_state().map_err(bad)?;
         let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
         let threads = threads.unwrap_or(cores / 2).clamp(1, THREADS) as i32;
@@ -243,6 +226,12 @@ impl Words {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_older_processor_is_told_and_not_tried() {
+        assert!(super::runs_on(&[true, true]).is_ok());
+        assert!(matches!(super::runs_on(&[true, false]), Err(crate::Error::Processor)));
+    }
+
     /// What `.cargo/config.toml` asks for: built for the machine it is built on, it would end the
     /// program on others; without AVX2 it would be many times slower.
     #[test]

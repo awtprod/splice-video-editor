@@ -30,8 +30,10 @@ pub enum Error {
     Io(std::io::Error),
     /// The sound could not be read, and why.
     Sound(String),
-    /// The file is no model that can be used.
+    /// The file is not one of the models that may be used ([`models::KNOWN`]).
     NoModel,
+    /// It is as long as one of them, and is not that.
+    Damaged,
     /// Whisper did not work with it, and why.
     Model(String),
     /// The processor is too old.
@@ -47,8 +49,12 @@ impl std::fmt::Display for Error {
             Error::Sound(e) => write!(f, "the sound could not be read: {e}"),
             Error::NoModel => write!(
                 f,
-                "that file is no speech model: it has to be one of Whisper's, in whisper.cpp's format (ggml-….bin)"
+                "that file is not one of the speech models Splice accepts: those of {}, unchanged, from ggml-tiny.bin to ggml-large-v3-turbo.bin, also the ones with -q5_0, -q5_1 or -q8_0 in their names",
+                models::PLACE
             ),
+            Error::Damaged => {
+                write!(f, "the speech model's file is damaged or was changed: its checksum is not its publisher's")
+            }
             Error::Model(e) => write!(f, "the speech model did not work: {e}"),
             Error::Processor => write!(f, "this computer's processor has no AVX2, which speech to text needs"),
             Error::Stopped => write!(f, "it was stopped"),
@@ -136,6 +142,17 @@ pub fn transcribe(
     stop: &AtomicBool,
     tell: &mut dyn FnMut(f64, &Listened),
 ) -> Result<Listened, Error> {
+    transcribe_up_to(words::MOST, sound, with, language, stop, tell)
+}
+
+fn transcribe_up_to(
+    most: usize,
+    sound: &mut dyn Sound,
+    with: &mut dyn Recogniser,
+    language: Option<&str>,
+    stop: &AtomicBool,
+    tell: &mut dyn FnMut(f64, &Listened),
+) -> Result<Listened, Error> {
     let mut packer = pack::Packer::new(sound);
     let mut out = Listened { language: language.map(str::to_string), ..Default::default() };
     loop {
@@ -168,9 +185,77 @@ pub fn transcribe(
                 out.words.push(w);
             }
         }
-        if out.words.len().max(out.sounds.len()) > words::MOST {
-            return Err(Error::Sound(format!("there are more than {} words in it", words::MOST)));
+        if out.words.len().max(out.sounds.len()) > most {
+            return Err(Error::Sound(format!("there are more than {most} words in it")));
         }
         tell(packer.done(), &out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Says the first of these for the whole sound, and the second for what is heard alone.
+    struct Says(Vec<HeardWord>, Vec<HeardWord>);
+
+    impl Recogniser for Says {
+        fn hear(&mut self, _: &[f32], _: Option<&str>, _: &AtomicBool) -> Result<Heard, Error> {
+            Ok(Heard { language: Some("en".into()), words: std::mem::take(&mut self.0) })
+                .inspect(|_| self.0 = std::mem::take(&mut self.1))
+        }
+    }
+
+    fn word(from: f64, to: f64, text: &str, confidence: f32) -> HeardWord {
+        HeardWord { from, to, text: text.into(), confidence, glued: false }
+    }
+
+    /// Loud at these times, over a little noise.
+    fn loud(at: &[(f64, f64)], secs: f64) -> Samples {
+        let t = |i: usize| i as f64 / f64::from(RATE);
+        let on = |t: f64| at.iter().any(|w| t >= w.0 && t < w.1);
+        let s = |i| if on(t(i)) { 0.3 * (t(i) * 440.0 * std::f64::consts::TAU).sin() as f32 } else { 0.0005 };
+        Samples::new((0..(secs * f64::from(RATE)) as usize).map(s).collect())
+    }
+
+    fn hear(most: usize, at: &[(f64, f64)], secs: f64, mut with: Says) -> Result<Listened, Error> {
+        transcribe_up_to(most, &mut loud(at, secs), &mut with, None, &AtomicBool::new(false), &mut |_, _| ())
+    }
+
+    fn texts(l: &Listened) -> Vec<&str> {
+        l.words.iter().map(|w| w.text.as_str()).collect()
+    }
+
+    #[test]
+    fn a_second_listen_adds_only_hesitations_it_is_sure_of() {
+        let at = [(0.2, 0.6), (1.0, 1.6)];
+        let first = || vec![word(0.2, 0.6, "one", 0.9)];
+        for (second, sure, want) in [
+            ("um,", 0.9, vec!["one", "um,"]),
+            ("um,", SURE - 0.05, vec!["one"]),
+            // (Alone, it takes a noise for some word or other.)
+            ("Thanks.", 0.9, vec!["one"]),
+        ] {
+            let heard = hear(99, &at, 1.8, Says(first(), vec![word(0.2, 0.8, second, sure)])).unwrap();
+            assert_eq!(texts(&heard), want, "{second} {sure}");
+            assert_eq!(heard.sounds.is_empty(), want.len() == 2, "{:?}", heard.sounds);
+        }
+    }
+
+    #[test]
+    fn a_word_where_nothing_is_heard_is_invented() {
+        // (Beside loud words, for what is quiet by itself is not listened to at all.)
+        let at = [(0.2, 0.6), (1.4, 1.8)];
+        let said = vec![word(0.2, 0.6, "one", 0.9), word(0.85, 1.15, "Thanks.", 0.9), word(1.4, 1.8, "two", 0.9)];
+        let heard = hear(99, &at, 2.0, Says(said, Vec::new())).unwrap();
+        assert_eq!(texts(&heard), ["one", "two"]);
+    }
+
+    #[test]
+    fn more_words_than_a_file_can_have_are_an_error() {
+        let at = [(0.2, 0.6), (1.0, 1.4)];
+        let said = || Says(vec![word(0.2, 0.6, "one", 0.9), word(1.0, 1.4, "two", 0.9)], Vec::new());
+        assert_eq!(hear(2, &at, 1.6, said()).unwrap().words.len(), 2);
+        assert!(hear(1, &at, 1.6, said()).unwrap_err().to_string().contains("more than 1 words"));
     }
 }

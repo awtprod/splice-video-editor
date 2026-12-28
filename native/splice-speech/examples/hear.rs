@@ -23,7 +23,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let threads = std::env::var("THREADS").ok().and_then(|t| t.parse().ok());
     let began = std::time::Instant::now();
-    let mut with = splice_speech::whisper::Whisper::open(args[0].as_ref(), threads)?;
+    let model = splice_speech::models::check(args[0].as_ref(), &AtomicBool::new(false), &mut |_| ())?;
+    let mut with = splice_speech::whisper::Whisper::open(&model, threads, splice_speech::whisper::runs_here()?)?;
     eprintln!("model read in {:.1} s", began.elapsed().as_secs_f64());
     let mut sound = File(std::io::BufReader::new(std::fs::File::open(&args[1])?));
     let began = std::time::Instant::now();
