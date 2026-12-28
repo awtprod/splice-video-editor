@@ -51,9 +51,9 @@ What is not built at all is listed under [What it lacks](../README.md#what-it-la
 - **A proxy made by a camera can look different from the export.** Nobody but the camera knows how it was
   developed; those of a Blackmagic Cinema Camera 6K come close, others have not been tried. Check colours with
   proxies off, or let Splice make the proxy: that one has the export's colours.
-- **The first playback after an install can drop frames.** Seen once, on one Windows computer: 11 frames of a
-  plain 1080p clip, and none after Splice was closed and opened again. The cause is not known. Exports are not
-  affected. If it plays unevenly, play it again.
+- **The first playback after installing can drop frames.** Seen once, on one Windows computer: 11 frames of a
+  plain 1080p clip, and none the next two times Splice was opened. The cause is not known. Exports on that
+  computer had every frame. If the first playback is uneven, close Splice and open it again.
 
 ### In both
 
