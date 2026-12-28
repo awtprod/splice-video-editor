@@ -274,6 +274,7 @@ impl SpliceApp {
     /// Goes on with `then` (which leaves the open project), after a voice-over being recorded is
     /// ended and in its place, and after asking about unsaved work.
     pub fn leave_for(&mut self, then: Then) {
+        self.agent.called_off = None;
         self.raw_settle();
         self.stop_voice(None);
         if self.voice.recording() {

@@ -120,7 +120,7 @@ pub fn tools() -> Vec<Tool> {
             },
             says: |p, a| {
                 let name = short(a["name"].as_str().unwrap_or("?"));
-                format!("Keep the colour of {} as the look “{name}”", these(p, &a["clip"]))
+                format!("Keep the colour of {} as the look “{name}” in Splice's settings", these(p, &a["clip"]))
             },
         },
         Tool {

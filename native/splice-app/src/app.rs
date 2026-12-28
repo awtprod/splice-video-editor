@@ -458,6 +458,8 @@ pub struct SpliceApp {
     pub background: crate::background::Background,
     /// Counts documents: work started for an earlier one is ignored.
     pub generation: u64,
+    /// The panels before they were last laid out anew, and whether that was the classic way.
+    pub(crate) layout_before: Option<(egui_dock::DockState<Tab>, bool)>,
     /// The user chose "Don't save" before quitting: the autosave goes at exit.
     pub discard_on_exit: bool,
     /// The save prompt the session's end asked for is showing.
@@ -648,6 +650,7 @@ impl SpliceApp {
             source_rect: None,
             background: Default::default(),
             generation: 0,
+            layout_before: None,
             discard_on_exit: false,
             session_prompt: false,
             session_recovery_for: None,
@@ -1131,9 +1134,10 @@ impl SpliceApp {
                         }
                     }
                     Err(e) => {
-                        self.show_error("Could not save the project", e);
+                        self.show_error("Could not save the project", e.clone());
                         self.doc.save_failed();
                         if let Some(then) = then {
+                            self.save_kept_it(&then, &e);
                             self.end_blocking_save();
                             if then == crate::dialogs::Then::Quit {
                                 if self.doc.recovery_holds_current() {

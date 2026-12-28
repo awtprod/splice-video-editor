@@ -163,7 +163,7 @@ fn named(a: &Value) -> String {
     format!("{} to {to}", parts.join(", "))
 }
 
-fn settings(app: &SpliceApp, a: &Value) -> Result<ExportSettings, String> {
+pub(super) fn settings(app: &SpliceApp, a: &Value) -> Result<ExportSettings, String> {
     let p = app.doc.project();
     let folder = match (app.doc.base_dir(), a["path"].is_string()) {
         (Some(d), _) => d.to_path_buf(),

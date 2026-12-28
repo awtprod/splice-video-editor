@@ -36,7 +36,11 @@ pub fn layout(classic: bool) -> DockState<Tab> {
 impl SpliceApp {
     /// Lays the panels out anew.
     pub fn lay_out(&mut self, classic: bool) {
-        self.dock = layout(classic);
+        self.arrange(layout(classic), classic);
+    }
+
+    fn arrange(&mut self, dock: DockState<Tab>, classic: bool) {
+        self.layout_before = Some((std::mem::replace(&mut self.dock, dock), self.prefs.classic));
         self.save_layout();
         if self.prefs.classic != classic {
             self.prefs.classic = classic;
@@ -87,6 +91,13 @@ impl SpliceApp {
                 self.lay_out(classic);
                 ui.close();
             }
+        }
+        let back = ui.add_enabled(self.layout_before.is_some(), egui::Button::new("Workspace: as it was before"));
+        if back.on_hover_text("The panels as they were until they were last laid out anew.").clicked() {
+            if let Some((dock, classic)) = self.layout_before.take() {
+                self.arrange(dock, classic);
+            }
+            ui.close();
         }
     }
 }

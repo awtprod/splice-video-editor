@@ -1,7 +1,8 @@
 //! The chats kept on this computer: what was said and what was done, in files only the user can
-//! read, beside the settings and not in the project's file. Never pictures, and nothing of what
-//! the tools answered. They are read and written on a thread of their own, and a file that is
-//! none of ours, or broken, is as if it were not there.
+//! read, beside the settings and not in the project's file. Never pictures, and of what the tools
+//! answered only why one refused. They are read and written on a thread of their own, and a file
+//! that is none of ours, or broken, is as if it were not there. A chat that goes on is one
+//! window's ([`claim`]): another one goes on with a copy.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -102,6 +103,42 @@ fn lines(log: &[Entry]) -> Vec<Line> {
     log.iter().skip(log.len().saturating_sub(LINES)).filter_map(line).collect()
 }
 
+/// `text` without the folders in it, for another service than the one that was told of them:
+/// those Splice knows, and whatever else is written like a path.
+fn without_paths(text: &str) -> String {
+    text.split('\n').map(|l| line_without_paths(&super::tools::without_folders(l))).collect::<Vec<_>>().join("\n")
+}
+
+fn line_without_paths(text: &str) -> String {
+    let sep = |c: char| c == '/' || c == '\\';
+    // Where a path begins: `/x`, `~/x`, `C:\x` or `\\x`, at the beginning of a word.
+    let begins = |at: usize| {
+        let before = text[..at].chars().next_back();
+        if before.is_some_and(|c| c.is_alphanumeric() || sep(c) || matches!(c, '>' | '‹' | '.' | '~' | ':')) {
+            return false;
+        }
+        let mut c = text[at..].chars();
+        match (c.next(), c.next(), c.next()) {
+            (Some('~'), Some(b), Some(_)) => sep(b),
+            (Some(a), Some(':'), Some(b)) => a.is_ascii_alphabetic() && sep(b),
+            (Some(a), Some(b), _) => sep(a) && !b.is_whitespace(),
+            _ => false,
+        }
+    };
+    let starts: Vec<usize> = text.char_indices().map(|(i, _)| i).filter(|i| begins(*i)).collect();
+    let (mut out, mut done) = (String::new(), 0);
+    for (n, &from) in starts.iter().enumerate() {
+        // (A folder's name can have spaces in it: up to the last one before the next path, or to
+        // the end of the quotation.)
+        let to = starts.get(n + 1).copied().unwrap_or(text.len());
+        let to = text[from..to].find(['"', '“', '”', '\'', '`', ',', ';', '\t']).map_or(to, |q| from + q);
+        let Some(last) = text[from..to].rfind(sep).map(|l| from + l + 1).filter(|_| from >= done) else { continue };
+        out.push_str(&text[done..from]);
+        done = last;
+    }
+    out + &text[done..]
+}
+
 /// A chat that was kept, or that another model had, as the model is told of it with the next
 /// message: what was said and done, without what the tools had answered.
 pub(super) fn told(log: &[Entry]) -> Option<String> {
@@ -118,8 +155,12 @@ pub(super) fn told(log: &[Entry]) -> Option<String> {
             Line::Failed(t, why) => format!("[refused: {t}: {why}]"),
             Line::Skipped(t) => format!("[not done: {t}]"),
         };
-        long += t.len();
+        let t = without_paths(&t);
+        let room = TOLD.saturating_sub(long);
+        long += t.chars().count();
         if long > TOLD {
+            // (Of the last one, however long, there is always something.)
+            out.extend(out.is_empty().then(|| t.chars().take(room).collect::<String>()));
             break;
         }
         out.push(t);
@@ -132,9 +173,33 @@ pub(super) fn told(log: &[Entry]) -> Option<String> {
     ))
 }
 
+/// The chat of that name is this window's while the file is held, if no other window has it.
+fn claim(id: &str) -> Option<std::fs::File> {
+    let file = lock_file(id)?;
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(file).ok()?;
+    file.try_lock().ok().map(|()| file)
+}
+
+fn lock_file(id: &str) -> Option<PathBuf> {
+    Some(splice_aaf::staging::lock_folder().ok()?.join(format!("chat-{id}.lock")))
+}
+
+/// Deletes a chat's file, and the one it was claimed with.
+fn delete(file: &Path) -> std::io::Result<()> {
+    if let Some(lock) = file.file_stem().and_then(|id| lock_file(id.to_str()?)) {
+        let _ = std::fs::remove_file(lock);
+    }
+    std::fs::remove_file(file)
+}
+
 enum Job {
     List(PathBuf, Sender<Vec<Chat>>),
-    Write(PathBuf, Vec<u8>),
+    /// `again`: it was written before, so one that is gone was deleted, which is said there.
+    Write {
+        file: PathBuf,
+        bytes: Vec<u8>,
+        again: Option<Sender<()>>,
+    },
     Delete(PathBuf),
     /// Every chat of every project.
     Clear,
@@ -150,8 +215,19 @@ pub struct Shelf {
     /// The kept ones of the open project, the newest first, without the one that goes on.
     pub chats: Vec<Chat>,
     coming: Option<Receiver<Vec<Chat>>>,
-    /// The one that goes on, once something was said in it.
+    /// The one that goes on, once something was said in it, and what makes it this window's.
     id: Option<String>,
+    claim: Option<std::fs::File>,
+    /// It as it was last kept.
+    kept: Option<Chat>,
+    /// It is kept from this line of the log on: what was before has been deleted.
+    from: usize,
+    /// How long the log was when it was last kept, and whether its file is there since.
+    upto: usize,
+    upto_before: usize,
+    there: bool,
+    /// Another window has deleted it.
+    deleted: Option<Receiver<()>>,
     worker: Option<(Sender<Job>, JoinHandle<()>)>,
     wake: Option<Wake>,
 }
@@ -184,8 +260,11 @@ impl Shelf {
         };
         self.folder = self.root.as_ref().zip(of).map(|(r, of)| r.join(name(of)));
         self.chats.clear();
-        if !same {
-            self.id = None;
+        if same {
+            // (It is written into the other folder from now on.)
+            self.there = false;
+        } else {
+            self.let_go(0);
         }
         self.coming = None;
         if let Some(folder) = self.folder.clone() {
@@ -204,31 +283,88 @@ impl Shelf {
         true
     }
 
+    /// What goes on after line `from` is a chat of its own, that is not kept yet.
+    fn let_go(&mut self, from: usize) {
+        (self.id, self.claim, self.kept, self.deleted) = (None, None, None, None);
+        (self.from, self.upto, self.there) = (from, from, false);
+    }
+
+    /// Whether another window has deleted the chat that goes on here: what was said since then is
+    /// another one.
+    pub(super) fn lost(&mut self) -> bool {
+        let lost = self.deleted.as_ref().is_some_and(|d| d.try_recv().is_ok());
+        if lost {
+            self.let_go(self.upto_before);
+        }
+        lost
+    }
+
     /// Keeps the chat as it is now.
-    pub(super) fn keep(&mut self, log: &[Entry], over: bool) {
-        let lines = lines(log);
+    pub(super) fn keep(&mut self, log: &[Entry]) {
+        self.lost();
+        let mut lines = lines(log.get(self.from..).unwrap_or_default());
         let Some(folder) = self.folder.clone().filter(|_| lines.iter().any(|l| matches!(l, Line::You(_)))) else {
             return;
         };
         let id = self.id.get_or_insert_with(new_id).clone();
-        let chat = Chat { id: id.clone(), at: now(), over, lines };
-        let Ok(bytes) = serde_json::to_vec(&chat) else { return };
-        if bytes.len() as u64 <= BYTES {
-            self.job(Job::Write(folder.join(format!("{id}.json")), bytes));
+        if self.claim.is_none() {
+            self.claim = claim(&id);
         }
-        if over {
-            self.chats.insert(0, chat);
-            self.chats.truncate(CHATS);
-            self.id = None;
-        }
+        let mut chat = Chat { id: id.clone(), at: now(), over: false, lines: Vec::new() };
+        // (Of one that is too long for its file, the last of it.)
+        let bytes = loop {
+            chat.lines = lines.clone();
+            match serde_json::to_vec(&chat) {
+                Ok(b) if b.len() as u64 <= BYTES => break b,
+                Ok(_) if lines.len() > 1 => drop(lines.drain(..lines.len().div_ceil(4))),
+                _ => return,
+            }
+        };
+        self.kept = Some(chat);
+        self.write(folder.join(format!("{id}.json")), bytes);
+        self.upto_before = std::mem::replace(&mut self.upto, log.len());
     }
 
-    /// The chat of that name goes on, instead of the one that did.
-    pub(super) fn go_on(&mut self, id: &str) -> Option<Chat> {
+    fn write(&mut self, file: PathBuf, bytes: Vec<u8>) {
+        let again = std::mem::replace(&mut self.there, true).then(|| {
+            let (tx, rx) = channel();
+            self.deleted = Some(rx);
+            tx
+        });
+        self.job(Job::Write { file, bytes, again });
+    }
+
+    /// The user begins another chat: this one is among the earlier ones, and does not come back
+    /// by itself.
+    pub(super) fn end(&mut self) {
+        if let Some((mut chat, folder)) = self.kept.take().zip(self.folder.clone()) {
+            chat.over = true;
+            if let Ok(bytes) = serde_json::to_vec(&chat) {
+                self.write(folder.join(format!("{}.json", chat.id)), bytes);
+            }
+            self.chats.insert(0, chat);
+            self.chats.truncate(CHATS);
+        }
+        self.let_go(0);
+    }
+
+    /// The chat of that name goes on, instead of the one that did, and whether it is that one: if
+    /// another window has it, a copy goes on here.
+    pub(super) fn go_on(&mut self, id: &str) -> Option<(Chat, bool)> {
         let i = self.chats.iter().position(|c| c.id == id)?;
+        self.let_go(0);
+        let Some(claim) = claim(id) else { return Some((self.chats[i].clone(), false)) };
         let chat = self.chats.remove(i);
-        self.id = Some(chat.id.clone());
-        Some(chat)
+        (self.id, self.claim, self.there) = (Some(chat.id.clone()), Some(claim), true);
+        self.kept = Some(chat.clone());
+        Some((chat, true))
+    }
+
+    /// The one that comes back when its project is opened: the last, unless the user had begun
+    /// another or it goes on in another window.
+    pub(super) fn last(&mut self) -> Option<String> {
+        let id = self.chats.first().filter(|c| !c.over).map(|c| c.id.clone())?;
+        claim(&id).map(|_| id)
     }
 
     /// Whether the chat that goes on is one of the kept.
@@ -236,20 +372,21 @@ impl Shelf {
         self.id.as_deref()
     }
 
-    pub(super) fn delete(&mut self, id: &str) {
+    /// Deletes a chat; if it is the one that goes on, what comes after `log` is another.
+    pub(super) fn delete(&mut self, id: &str, log: usize) {
         self.chats.retain(|c| c.id != id);
         if let Some(folder) = self.folder.clone() {
             self.job(Job::Delete(folder.join(format!("{id}.json"))));
         }
         if self.id.as_deref() == Some(id) {
-            self.id = None;
+            self.let_go(log);
         }
     }
 
-    /// Deletes every chat of every project.
-    pub(super) fn clear(&mut self) {
+    /// Deletes every chat of every project, and what is kept of the one that goes on.
+    pub(super) fn clear(&mut self, log: usize) {
         self.chats.clear();
-        self.id = None;
+        self.let_go(log);
         self.job(Job::Clear);
     }
 
@@ -288,10 +425,14 @@ fn work(root: &Path, job: Job) {
             let _ = to.send(list(&folder));
             Ok(())
         }
-        Job::Write(file, bytes) => crate::prefs::write_private(&file, &bytes).inspect(|()| tidy(root, &file)),
-        Job::Delete(file) => std::fs::remove_file(file),
+        Job::Write { file, again: Some(deleted), .. } if !file.exists() => {
+            let _ = deleted.send(());
+            Ok(())
+        }
+        Job::Write { file, bytes, .. } => crate::prefs::write_private(&file, &bytes).inspect(|()| tidy(root, &file)),
+        Job::Delete(file) => delete(&file),
         Job::Clear => {
-            chats_in(root).into_iter().for_each(|(_, f)| drop(std::fs::remove_file(f)));
+            chats_in(root).into_iter().for_each(|(_, f)| drop(delete(&f)));
             // (Only what is empty goes.)
             folders(root).into_iter().for_each(|f| drop(std::fs::remove_dir(f)));
             Ok(())
@@ -343,7 +484,7 @@ fn tidy(root: &Path, written: &Path) {
     let old = |mut all: Vec<(SystemTime, PathBuf)>, most: usize| {
         all.sort_by(|a, b| b.cmp(a));
         for (_, f) in all.into_iter().skip(most).filter(|(_, f)| f != written) {
-            let _ = std::fs::remove_file(f);
+            let _ = delete(&f);
         }
     };
     old(written.parent().map(files).unwrap_or_default(), CHATS);
@@ -380,7 +521,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let mut s = shelf(&root, "/a.splice");
         for n in 0..CHATS + 3 {
-            s.keep(&said(&format!("chat {n}")), true);
+            s.keep(&said(&format!("chat {n}")));
+            s.end();
             std::thread::sleep(std::time::Duration::from_millis(3));
         }
         drop(s);
@@ -401,11 +543,11 @@ mod tests {
         std::fs::write(folder.join("notes.json"), b"mine").unwrap();
         assert_eq!(shelf(&root, "/a.splice").chats.len(), CHATS - 2);
         let first = s.chats[0].id.clone();
-        s.delete(&first);
+        s.delete(&first, 0);
         drop(s);
         assert!(!shelf(&root, "/a.splice").chats.iter().any(|c| c.id == first));
         let mut s = shelf(&root, "/a.splice");
-        s.clear();
+        s.clear(0);
         drop(s);
         assert_eq!(std::fs::read(folder.join("notes.json")).unwrap(), b"mine", "what is not ours stays");
         assert!(chats_in(&root).is_empty());

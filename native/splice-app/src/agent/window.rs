@@ -68,7 +68,20 @@ pub fn tools() -> Vec<Tool> {
                 &[],
             ),
             run: show,
-            says: |_, _| "Set how the window shows things".into(),
+            says: |p, a| {
+                let of = |k: &str, v: &Value| match (k, v.as_str()) {
+                    ("workspace", w) => format!(
+                        "lay all panels out anew, {} (Window menu, as it was before, brings yours back)",
+                        if w == Some("classic") { "without this chat" } else { "with this chat in a column" }
+                    ),
+                    ("panel", Some(t)) => format!("{} to the front", t.replace('_', " ")),
+                    ("source", Some(_)) => format!("source monitor on {}", super::craft::items(p, v)),
+                    ("match_frame", _) => "source monitor on a clip's own frame".into(),
+                    (k, _) => format!("{} {}", k.replace('_', " "), word(v)),
+                };
+                let set: Vec<String> = a.as_object().into_iter().flatten().map(|(k, v)| of(k, v)).collect();
+                format!("Set how the window shows things: {}", set.join(", "))
+            },
         },
         Tool {
             name: "open_sequence",
@@ -117,12 +130,13 @@ pub fn tools() -> Vec<Tool> {
             ),
             run: set_preferences,
             says: |_, a| {
-                let set: Vec<String> = (a.as_object().into_iter().flatten())
-                    .map(|(k, v)| {
-                        let v = v.as_str().map_or_else(|| v.to_string(), super::change::short);
-                        format!("{} {v}", k.replace('_', " "))
-                    })
-                    .collect();
+                let of = |(k, v): (&String, &Value)| match (k.as_str(), v.as_u64()) {
+                    ("autosave_seconds", Some(0)) => "no autosaving any more".into(),
+                    ("autosave_seconds", Some(s)) => format!("autosave every {s} s"),
+                    ("keys", _) if v == "" => "keys none".into(),
+                    _ => format!("{} {}", k.replace('_', " "), word(v)),
+                };
+                let set: Vec<String> = a.as_object().into_iter().flatten().map(of).collect();
                 match set.is_empty() {
                     true => "Look at the preferences".into(),
                     false => format!("Set preferences: {}", set.join(", ")),
@@ -145,16 +159,32 @@ pub fn tools() -> Vec<Tool> {
                 &["action"],
             ),
             run: voice_over,
-            says: |p, a| match a["action"].as_str() {
-                Some("start") => format!("Record your voice from {}", at(p, &a["at"])),
-                Some("stop") => "Stop recording your voice".into(),
-                _ if a["folder"].is_string() => {
-                    format!("Prepare a voice-over; recordings go to {}", super::files::shown(&a["folder"]))
+            says: |p, a| {
+                let mut said = match a["action"].as_str() {
+                    Some("start") => format!("Record your voice from {}", at(p, &a["at"])),
+                    Some("stop") => return "Stop recording your voice".into(),
+                    _ => "Prepare a voice-over".into(),
+                };
+                if a["microphone"].is_string() {
+                    said += &format!(" with the microphone {}", super::files::shown(&a["microphone"]));
                 }
-                _ => "Prepare a voice-over".into(),
+                if a["folder"].is_string() {
+                    said += &format!("; recordings go to {} from now on", super::files::shown(&a["folder"]));
+                }
+                said
             },
         },
     ]
+}
+
+/// A setting as the user reads it.
+fn word(v: &Value) -> String {
+    match v {
+        Value::Bool(on) => if *on { "on" } else { "off" }.into(),
+        Value::Null => "the usual one".into(),
+        Value::String(s) => super::change::short(s),
+        v => v.to_string(),
+    }
 }
 
 fn resolution(v: &Value) -> Option<Resolution> {

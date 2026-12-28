@@ -27,6 +27,7 @@ pub mod keys;
 pub mod look;
 pub mod panel;
 pub mod projects;
+mod says;
 pub mod schema;
 pub mod service;
 pub mod shelf;
@@ -149,7 +150,8 @@ struct Planned {
     /// The files it touches, and whether the user is asked about them.
     files: Touches,
     asks_files: bool,
-    /// It would take back what the request did not make: asked about whatever the user said.
+    /// It would take back what the request did not make, or is one of [`tools::always_asked`]:
+    /// asked about whatever the user said.
     beyond: bool,
 }
 
@@ -233,8 +235,9 @@ pub struct Agent {
     stepped: bool,
     /// The project before each of its steps that uncovered something hidden.
     pub(crate) unsure: Vec<splice_model::ValidProject>,
-    /// How many undo steps its changes are: more than one where the user's own came between.
-    parts: usize,
+    /// How many undo steps its changes are in the open sequence and in each around it, from the
+    /// outside in: more than one where the user's own came between.
+    parts: Vec<usize>,
     /// Where it may read, and write new files, without asking again.
     folders: Folders,
     /// The files on their way in for it.
@@ -243,6 +246,10 @@ pub struct Agent {
     held: Option<&'static str>,
     /// Files of a request that was stopped are still coming in.
     pub(crate) arriving: bool,
+    /// Why what the user was asked about for it did not come about.
+    pub(crate) refused: Option<String>,
+    /// What it was to open after a save that is still being written, and does not any more.
+    pub(crate) called_off: Option<crate::dialogs::Then>,
     generation: u64,
     /// The kept chats, and what tells the open project from others for them.
     pub shelf: shelf::Shelf,
@@ -274,9 +281,11 @@ impl Agent {
         (self.usage, self.cost)
     }
 
-    /// Whether its last request's changes are several undo steps.
-    pub(crate) fn in_parts(&self) -> bool {
-        self.parts > 1
+    /// How many undo steps its last request's changes are in the open sequence, and whether it
+    /// changed one around it too, which is undone there.
+    pub(crate) fn steps_here(&self) -> (usize, bool) {
+        let (here, around) = self.parts.split_last().unwrap_or((&0, &[]));
+        (*here, around.iter().any(|n| *n > 0))
     }
 
     /// Whether this is being measured for it: what is found is its to put in.
@@ -284,13 +293,16 @@ impl Agent {
         self.outside.measuring(what) || self.chat_measures(what)
     }
 
-    /// Whether what a worker reads or writes for another program is an answer here.
-    pub(crate) fn converting(&self) -> bool {
-        self.outside.converting() || self.chat_converts()
+    /// What the user is asked about for the chat: whether unsaved work goes for it.
+    pub(crate) fn asked_to_leave(&self) -> Option<&crate::dialogs::Then> {
+        self.chat_converts().and_then(|a| a.question())
     }
 
-    fn chat_converts(&self) -> bool {
-        matches!(&self.phase, Phase::Round(Round { later: Some(Later::Converting(_)), .. }))
+    fn chat_converts(&self) -> Option<&projects::Asked> {
+        match &self.phase {
+            Phase::Round(Round { later: Some(Later::Converting(asked)), .. }) => Some(asked),
+            _ => None,
+        }
     }
 
     fn chat_measures(&self, what: Measure) -> bool {
@@ -315,6 +327,12 @@ impl Agent {
     /// The changes that wait for the user: what each does, and whether it is about files.
     pub fn asked(&self) -> Vec<(&str, bool)> {
         self.waiting().map(|(p, says)| (says, p.asks_files)).collect()
+    }
+
+    /// What a yes to those that read is a yes to.
+    pub(crate) fn asked_reads(&self) -> Vec<&'static str> {
+        let tool = |p: &Planned| p.call.as_ref().ok().and_then(|(t, _)| folders::then_allowed(t, &p.files));
+        self.waiting().filter(|(p, _)| p.asks_files).filter_map(|(p, _)| tool(p)).collect()
     }
 
     /// The files of those.
@@ -348,7 +366,8 @@ impl Agent {
         self.theirs = false;
         self.arriving = false;
         self.folders = Folders::default();
-        self.view.next.clear();
+        // (A message that waits goes back into the field.)
+        self.well = false;
     }
 
     fn note(&mut self, text: impl Into<String>, error: bool) {
@@ -421,7 +440,7 @@ impl SpliceApp {
         }
         let open = self.open_sequence();
         let a = &mut self.agent;
-        (a.open, a.theirs, a.parts) = (open, false, 0);
+        (a.open, a.theirs, a.parts) = (open, false, Vec::new());
         a.log.push(Entry::You { text: text.into(), about, picture });
         a.all_allowed = false;
         a.rounds = 0;
@@ -475,16 +494,30 @@ impl SpliceApp {
     pub(crate) fn as_assistant<T>(&mut self, f: impl FnOnce(&mut SpliceApp) -> T) -> T {
         let first = self.agent.seen.is_none();
         self.see_theirs();
-        let (joined, before) = (self.doc.editor.at_joined(), self.doc.editor.state().clone());
+        // The open sequence and those around it, from the outside in.
+        let around = self.doc.nests.iter().map(|f| &f.parent).chain([&self.doc.editor]);
+        let levels: Vec<_> = around.map(|e| (e.state().clone(), e.at_joined())).collect();
+        let (generation, inside) = (self.generation, self.doc.editor.undo_depth());
         let got = f(self);
         let now = self.doc.editor.state().clone();
-        if !Arc::ptr_eq(&before, &now) {
-            let step = !joined && self.doc.editor.at_joined();
-            if self.agent.outside.own.did(&before, &now, step) {
+        let level = self.doc.nests.len();
+        self.agent.parts.resize(level + 1, 0);
+        if self.generation != generation {
+            self.agent.parts = vec![0; level + 1];
+        } else if let Some((before, joined)) = levels.get(level).filter(|(b, _)| !Arc::ptr_eq(b, &now)) {
+            // (One it stepped out of is written back into this one: a step, or part of the last.)
+            let out = level + 1 < levels.len();
+            let joins = self.doc.editor.at_joined();
+            let step = if out { !(*joined && joins) } else { !joined && joins };
+            let own = &mut self.agent.outside.own;
+            if own.acting() {
+                if !out || own.made_all(&levels[levels.len() - 1].0, inside) {
+                    own.did(before, &now, step);
+                }
                 // (Another program's: news for the chat.)
                 self.agent.theirs = true;
             } else {
-                self.agent.parts += usize::from(step);
+                self.agent.parts[level] += usize::from(step);
             }
         }
         // (Outside of a chat there is nobody to tell.)
@@ -514,7 +547,12 @@ impl SpliceApp {
         let next = r.calls.get(r.answers.len()).map(|p| &p.call);
         let voice = matches!(next, None | Some(Err(_))) || matches!(next, Some(Ok((t, _))) if t.name == "voice_over");
         let only = self.voice.recording() && !self.leaving() && self.dialog.as_ref().is_none_or(|d| d.only_tells());
-        self.hands_full().filter(|_| !(self.agent.chat_converts() || only && voice))
+        match self.agent.chat_converts() {
+            Some(a) if a.waits() && self.dialog.is_some() => Some("Waiting until the open dialog is closed…"),
+            Some(a) if a.waits() => self.hands_full(),
+            Some(_) => None,
+            None => self.hands_full().filter(|_| !(only && voice)),
+        }
     }
 
     /// Whether the editor closes or runs commands next, one of which may open another project.
@@ -568,7 +606,7 @@ impl SpliceApp {
         if a.stepped && self.doc.editor.at_joined() {
             a.log.push(Entry::Changed);
         }
-        self.keep_chat(false);
+        self.keep_chat();
     }
 
     /// What was written while it worked: sent now, or after a stop or a failure back in the field.
@@ -610,11 +648,25 @@ impl SpliceApp {
                 self.stop_measuring(what);
             }
         }
+        let mut note = note.to_string();
         match std::mem::take(&mut self.agent.phase) {
             Phase::Idle => return,
             Phase::Attaching(..) | Phase::Asking(_) => {}
             // Every call has an answer, or the conversation could not go on.
             Phase::Round(mut r) => {
+                if let Some(Later::Converting(asked)) = &r.later
+                    && let Some(came) = self.stop_converting(asked)
+                {
+                    // (It was at its last step, and is over.)
+                    let (id, entry) = (r.calls[r.answers.len()].id.clone(), r.calls[r.answers.len()].entry);
+                    let said = came.clone().unwrap_or_else(|e| e);
+                    let step = came.as_ref().map_or_else(|e| Step::Failed(tools::without_folders(e)), |_| Step::Done);
+                    self.agent.step(entry, step);
+                    note = format!("{note} It was already being written: {said}");
+                    let text = format!("The user stopped the request here, while this was being written: {said}");
+                    let text = tools::cut(tools::without_folders(&text));
+                    r.answers.push(Answer { id, text, failed: came.is_err(), picture: None });
+                }
                 if let Some(Later::Importing) = &r.later {
                     // (They come all the same, into this request's step.)
                     self.agent.arriving = true;
@@ -705,7 +757,7 @@ impl SpliceApp {
         }
         self.agent.held = self.holds_back();
         let held = self.agent.held.is_some();
-        let round = matches!(self.agent.phase, Phase::Round(_)) && !self.agent.chat_converts();
+        let round = matches!(self.agent.phase, Phase::Round(_)) && self.agent.chat_converts().is_none();
         if round && self.agent.open != self.open_sequence() {
             return self.other_sequence();
         }
@@ -759,7 +811,7 @@ impl SpliceApp {
     /// Goes along with the project that is open: with another one comes its own chat. (While the
     /// chat itself opens one, or did, it goes on there: [`SpliceApp::gone_elsewhere`].)
     fn turn_to_project(&mut self) {
-        if self.agent.chat_converts() {
+        if self.agent.chat_converts().is_some() {
             return;
         }
         let of = match (&self.doc.path, &self.doc.foreign) {
@@ -770,7 +822,7 @@ impl SpliceApp {
         let other = self.agent.generation != self.generation;
         if other && !self.agent.log.is_empty() {
             // (Its ids and all it knows are the other project's.)
-            self.keep_chat(false);
+            self.keep_chat();
             self.agent.new_chat();
             self.agent.note("Another project is open: this is a new chat.", false);
         }
@@ -780,22 +832,25 @@ impl SpliceApp {
             self.agent.shelf.turn_to(of.as_deref(), same);
             self.agent.of = Some(of);
             if same {
-                self.keep_chat(false);
+                self.keep_chat();
             }
+        }
+        if self.agent.shelf.lost() {
+            self.keep_chat();
         }
         let begun = |a: &Agent| a.busy() || a.log.iter().any(|e| matches!(e, Entry::You { .. }));
         if self.agent.shelf.take()
             && !begun(&self.agent)
-            && let Some(last) = self.agent.shelf.chats.first().filter(|c| !c.over).map(|c| c.id().to_string())
+            && let Some(last) = self.agent.shelf.last()
         {
             self.chat_goes_on(&last);
         }
     }
 
-    /// Keeps the chat for another day; `over`: the user begins another.
-    fn keep_chat(&mut self, over: bool) {
+    /// Keeps the chat for another day.
+    fn keep_chat(&mut self) {
         if !self.prefs.assistant.keep_none {
-            self.agent.shelf.keep(&self.agent.log, over);
+            self.agent.shelf.keep(&self.agent.log);
         }
     }
 
@@ -803,7 +858,8 @@ impl SpliceApp {
     pub fn begin_chat(&mut self) {
         // (Its undo step is closed.)
         self.stop_assistant();
-        self.keep_chat(true);
+        self.keep_chat();
+        self.agent.shelf.end();
         self.agent.new_chat();
     }
 
@@ -814,9 +870,10 @@ impl SpliceApp {
     }
 
     fn chat_goes_on(&mut self, id: &str) {
-        let Some(chat) = self.agent.shelf.go_on(id) else { return };
+        let Some((chat, itself)) = self.agent.shelf.go_on(id) else { return };
         self.agent.log = chat.log();
-        self.agent.note(format!("This chat is from before ({}). It goes on from here.", chat.when()), false);
+        let how = if itself { "" } else { " as a copy, for it is open in another window" };
+        self.agent.note(format!("This chat is from before ({}). It goes on from here{how}.", chat.when()), false);
     }
 
     /// The user opened another sequence: the rest of the request is not for that one.
@@ -895,8 +952,8 @@ impl SpliceApp {
             };
             let (call, says) = match call.and_then(|(t, v)| Ok((tools::question(&p, t, &v)?, (t, v)))) {
                 Ok((says, c)) => {
-                    let to = self.where_it_goes(c.0).map(|w| format!(": {w}"));
-                    (Ok(c), Some(says + &to.unwrap_or_default()))
+                    let says = says::in_full(self, c.0, &c.1).unwrap_or(says);
+                    (Ok(c), Some(says))
                 }
                 Err(e) => (Err(e), None),
             };
@@ -977,10 +1034,13 @@ impl SpliceApp {
                 self.done(entry, Err("There is nothing to undo since the project was opened: change it back.".into()));
                 continue;
             }
+            let always = tools::always_asked(self, tool, &args);
+            let Phase::Round(r) = &mut self.agent.phase else { return };
             r.free = self.prefs.assistant.at_once || self.agent.all_allowed;
             // (Its own step, of this request or the last, is the one that an undo takes back now.)
             let own = self.doc.editor.at_joined() && args["steps"].as_u64().unwrap_or(1) == 1;
-            r.calls[at].beyond = tool.name == "undo" && args["what"] != "redo" && !own;
+            let undoes = tool.name == "undo" && args["what"] != "redo" && !own;
+            r.calls[at].beyond = undoes || always;
             let about_files = |p: &Planned| {
                 p.call.as_ref().is_ok_and(|(tool, a)| !p.allowed && !self.agent.folders.cover(tool, a, &p.files))
             };
@@ -998,9 +1058,10 @@ impl SpliceApp {
                 continue;
             }
             self.agent.step(entry, Step::Running);
-            if matches!(tool.kind, Kind::Change | Kind::Files) && !std::mem::replace(&mut self.agent.stepped, true) {
+            let steps = matches!(tool.kind, Kind::Change | Kind::Files) || tool.name == "open_sequence";
+            if steps && !std::mem::replace(&mut self.agent.stepped, true) {
                 // (Until then the last request's changes can still be undone from the chat.)
-                self.doc.editor.end_joined();
+                self.doc.end_joined();
             }
             match self.as_assistant(|app| tools::run(app, tool, &args)) {
                 Ok(Did::Said(text)) => self.done(entry, Ok(Seen { text, picture: None })),
@@ -1012,7 +1073,7 @@ impl SpliceApp {
                 Ok(Did::Converting(asked)) => self.wait_for(Later::Converting(asked)),
                 Err(e) => self.done(entry, Err(e)),
             }
-            if !self.agent.chat_converts() {
+            if self.agent.chat_converts().is_none() {
                 self.gone_elsewhere();
             }
         }
@@ -1027,7 +1088,8 @@ impl SpliceApp {
             return;
         }
         let a = &mut self.agent;
-        (a.generation, a.open, a.stepped, a.parts) = (self.generation, open, false, 0);
+        a.stepped &= a.generation == self.generation;
+        (a.generation, a.open) = (self.generation, open);
         (a.theirs, a.seen) = (false, Some(self.doc.editor.state().clone()));
         let Phase::Round(r) = &mut a.phase else { return };
         let why = "This was not run: another project or sequence is open now than when you asked for it. Look at \

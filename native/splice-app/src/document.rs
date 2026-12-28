@@ -106,6 +106,21 @@ pub struct NestFrame {
 pub use splice_engine::reference::ProbedColour;
 
 impl Document {
+    /// Every editor that is open: those around the open sequence, and its own.
+    fn editors(&mut self) -> impl Iterator<Item = &mut Editor> {
+        self.nests.iter_mut().map(|f| &mut f.parent).chain([&mut self.editor])
+    }
+
+    /// [`Editor::join`] for the open sequence and those around it.
+    pub(crate) fn join(&mut self, on: bool) {
+        self.editors().for_each(|e| e.join(on));
+    }
+
+    /// [`Editor::end_joined`] for all of them.
+    pub(crate) fn end_joined(&mut self) {
+        self.editors().for_each(|e| e.end_joined());
+    }
+
     /// A new, empty project.
     pub fn new(name: &str, width: u32, height: u32, rate: FrameRate) -> Document {
         let project = ValidProject::check(Project::new(name, width, height, rate)).expect("a new project is valid");

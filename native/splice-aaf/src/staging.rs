@@ -41,6 +41,18 @@ fn io(path: &Path, e: std::io::Error) -> String {
     format!("{}: {e}", path.display())
 }
 
+/// What a publish leaves as it is: there, or appearing while it runs, it stops the publish.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum OnlyNew {
+    /// An earlier turnover's files are replaced.
+    #[default]
+    No,
+    /// This file is written only where nothing has its name.
+    This(PathBuf),
+    /// Every file is, and the media folder is made new.
+    All,
+}
+
 pub struct Staging {
     /// The owner's lock on `root/lock`, held while this lives (released last when it is dropped).
     lock: Option<std::fs::File>,
@@ -57,6 +69,8 @@ pub struct Staging {
     pub crash_publish_at: Option<usize>,
     /// Test hook: publish as across file systems (copy beside the destination, then rename).
     pub copy_publish: bool,
+    /// What is never replaced.
+    pub only_new: OnlyNew,
     /// Earlier exports' leftovers in the folder ([`leftovers`]), for the report.
     pub leftovers: Vec<String>,
 }
@@ -108,6 +122,7 @@ impl Staging {
             fail_publish_at: None,
             crash_publish_at: None,
             copy_publish: false,
+            only_new: OnlyNew::default(),
             leftovers,
         })
     }
@@ -140,6 +155,14 @@ impl Staging {
         let mut locks = Vec::new();
         let result = (|| -> Result<(), String> {
             let mut folders = Vec::new();
+            if self.only_new == OnlyNew::All && files.iter().any(|(s, _)| s.starts_with(&self.media)) {
+                let own = self.folder.join(&self.media_folder);
+                std::fs::create_dir(&own).map_err(|e| match e.kind() {
+                    std::io::ErrorKind::AlreadyExists => taken(&own),
+                    _ => io(&own, e),
+                })?;
+                made_dirs.push(own);
+            }
             for (_, destination) in files {
                 // Resolved against the current folder first: a relative path's ancestors end in an
                 // empty path, which no folder can be made at.
@@ -188,6 +211,14 @@ impl Staging {
                 if existing.as_ref().is_some_and(|m| !m.is_file()) {
                     return Err(format!("{} is in the way: it is not a file", destination.display()));
                 }
+                let kept = match &self.only_new {
+                    OnlyNew::No => false,
+                    OnlyNew::This(p) => p == destination,
+                    OnlyNew::All => true,
+                };
+                if kept && existing.is_some() {
+                    return Err(taken(destination));
+                }
                 if self.crash_publish_at == Some(n + 1) {
                     return Err(CRASHED.to_string());
                 }
@@ -197,7 +228,7 @@ impl Staging {
                     return Err(format!("simulated failure publishing {}", destination.display()));
                 }
                 let previous = done.last().and_then(|d| d.1.as_deref());
-                place(staged, destination, previous, self.copy_publish)?;
+                place(staged, destination, previous, self.copy_publish, kept)?;
                 if let Some(last) = done.last_mut() {
                     last.2 = true;
                 }
@@ -428,7 +459,7 @@ pub fn leftovers(folder: &Path) -> Vec<String> {
 }
 
 #[cfg(feature = "media")]
-pub(crate) use splice_media::place::{create, like};
+pub(crate) use splice_media::place::{create, like, place_new};
 
 /// Without `media` a file is made and replaced with the usual permissions.
 #[cfg(not(feature = "media"))]
@@ -441,17 +472,39 @@ pub(crate) fn like(_: &Path, _: &Path) -> bool {
     false
 }
 
+/// Gives `from` the name `dest` only where nothing has it.
+#[cfg(not(feature = "media"))]
+fn place_new(from: &Path, dest: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(from, dest) {
+        Ok(()) => std::fs::remove_file(from),
+        Err(_) if dest.symlink_metadata().is_ok() => Err(std::io::ErrorKind::AlreadyExists.into()),
+        // (A file system without hard links.)
+        Err(_) => std::fs::rename(from, dest),
+    }
+}
+
+fn taken(path: &Path) -> String {
+    format!("{} is there already: nothing is replaced, and nothing was written", path.display())
+}
+
 /// Moves `staged` to `destination` (`destination` is free: any earlier file was moved aside, to
 /// `previous`, whose permissions the new one gets).
 /// Across file systems (or with `copy`, the test hook), copies it into a new file beside the
 /// destination, under a unique name created new (never a name already there), and renames that
 /// into place; on a failure only that file is removed.
-fn place(staged: &Path, destination: &Path, previous: Option<&Path>, copy: bool) -> Result<(), String> {
+/// With `kept`, only where nothing has the name.
+fn place(staged: &Path, destination: &Path, previous: Option<&Path>, copy: bool, kept: bool) -> Result<(), String> {
     if let Some(p) = previous {
         like(staged, p);
     }
-    if !copy && std::fs::rename(staged, destination).is_ok() {
-        return Ok(());
+    let named = |from: &Path| if kept { place_new(from, destination) } else { std::fs::rename(from, destination) };
+    let is_taken = |e: &std::io::Error| kept && e.kind() == std::io::ErrorKind::AlreadyExists;
+    if !copy {
+        match named(staged) {
+            Ok(()) => return Ok(()),
+            Err(e) if is_taken(&e) => return Err(taken(destination)),
+            Err(_) => {}
+        }
     }
     let name = destination.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     for _ in 0..16 {
@@ -470,13 +523,13 @@ fn place(staged: &Path, destination: &Path, previous: Option<&Path>, copy: bool)
                 if let Some(p) = previous {
                     like(&beside, p);
                 }
-                std::fs::rename(&beside, destination)
+                named(&beside)
             });
         return match copied {
             Ok(()) => Ok(()),
             Err(e) => {
                 let _ = std::fs::remove_file(&beside);
-                Err(io(destination, e))
+                Err(if is_taken(&e) { taken(destination) } else { io(destination, e) })
             }
         };
     }

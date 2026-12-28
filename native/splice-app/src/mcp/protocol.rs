@@ -147,12 +147,25 @@ pub fn unknown_version(id: &Value, asked: &str) -> Value {
     e
 }
 
+/// The tools that are no edits, and yet change or take away something that is there.
+const DESTROYS: [&str; 8] = [
+    "undo",
+    "save_project",
+    "open_project",
+    "save_to_premiere",
+    "manage_look",
+    "set_preferences",
+    "render_queue",
+    "proxies",
+];
+
 impl Server {
     fn tools(&self) -> impl Iterator<Item = &'static Tool> {
         let more = || self.alone.then(|| &*MORE).into_iter().flatten();
         let own = tools::tools()
             .iter()
-            .filter(move |t| !tools::HERE_ONLY.contains(&t.name) && !more().any(|m| m.name == t.name));
+            .filter(move |t| !tools::HERE_ONLY.contains(&t.name) && !more().any(|m| m.name == t.name))
+            .filter(|t| !(self.alone && tools::WINDOW_ONLY.contains(&t.name)));
         own.chain(more())
     }
 
@@ -163,18 +176,26 @@ impl Server {
     fn told(&self) -> Vec<Value> {
         let row = |t: &Tool| {
             let title = t.name.replace('_', " ");
-            // (An edit can be undone, but is what a client should ask its user about. No tool
-            // writes over a file but save_project over the project's own.)
+            // (An edit can be undone, but is what a client should ask its user about. The other
+            // ones put another project in place of the open one, write into a file that is there,
+            // or change or delete something of the user's that no Undo brings back.)
             let looks = matches!(t.kind, Kind::Look | Kind::Picture);
+            let mut schema = crate::agent::schema::told(&t.schema);
+            if t.name == "show"
+                && let Some(p) = schema["properties"].as_object_mut()
+            {
+                // (Which only the user does: [`tools::always_asked`].)
+                p.remove("workspace");
+            }
             json!({
                 "name": t.name,
                 "title": title,
                 "description": t.about,
-                "inputSchema": crate::agent::schema::told(&t.schema),
+                "inputSchema": schema,
                 "annotations": {
                     "title": title,
                     "readOnlyHint": looks,
-                    "destructiveHint": t.kind == Kind::Change || ["undo", "save_project", "open_project", "save_to_premiere"].contains(&t.name),
+                    "destructiveHint": t.kind == Kind::Change || DESTROYS.contains(&t.name),
                     "idempotentHint": looks,
                     "openWorldHint": false,
                 },

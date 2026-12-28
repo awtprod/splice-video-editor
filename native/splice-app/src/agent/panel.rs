@@ -205,7 +205,7 @@ impl SpliceApp {
                 self.stop_assistant();
                 self.agent.new_chat();
             }
-            self.agent.shelf.delete(&id);
+            self.agent.shelf.delete(&id, 0);
         }
     }
 
@@ -267,13 +267,20 @@ impl SpliceApp {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         let keys = self.keymap.keys_of(crate::keymap::Action::Undo);
-                        let parts = self.agent.in_parts();
-                        let text = if parts { "Undo the last of these changes" } else { "Undo these changes" };
+                        let (steps, around) = self.agent.steps_here();
+                        let parts = steps > 1;
+                        let text = match (parts, around) {
+                            (true, _) => "Undo the last of these changes",
+                            (false, true) => "Undo the changes in this sequence",
+                            (false, false) => "Undo these changes",
+                        };
                         let mut r = ui.add_enabled(undoes, Button::new(text).shortcut_text(keys));
                         if parts {
                             r = r.on_hover_text(
                                 "You changed something in between. Undo again for what was before that.",
                             );
+                        } else if around {
+                            r = r.on_hover_text("What was changed in the sequence around it is undone there.");
                         }
                         undo |= r.on_disabled_hover_text("The project has changed since.").clicked();
                     });
@@ -325,7 +332,8 @@ impl SpliceApp {
         }
         let files = asked.iter().any(|a| a.1);
         let touched = self.agent.asked_files();
-        let reads = touched.iter().any(|t| matches!(t, Touches::Reads(_)));
+        let mut reads = self.agent.asked_reads();
+        reads.dedup();
         let writes = touched.iter().any(|t| matches!(t, Touches::Writes(_)));
         let mut word = None;
         ui.add_space(6.0);
@@ -333,7 +341,7 @@ impl SpliceApp {
         let shown = frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.strong(match (files, asked.len()) {
-                (true, _) if reads || writes => "Is this all right with your files?",
+                (true, _) if !reads.is_empty() || writes => "Is this all right with your files?",
                 (true, _) => "Is this all right?",
                 (_, 1) => "Make this change?",
                 _ => "Make these changes?",
@@ -341,8 +349,8 @@ impl SpliceApp {
             for (says, _) in &asked {
                 ui.add(egui::Label::new(format!("• {says}")).wrap());
             }
-            if reads {
-                ui.add(egui::Label::new(muted("It may then go on reading in that folder in this chat.")).wrap());
+            for then in reads {
+                ui.add(egui::Label::new(muted(then)).wrap());
             }
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -380,6 +388,8 @@ impl SpliceApp {
         }
         if let Some((make, all)) = word {
             self.answer_assistant(make, all);
+            // (What is typed next is meant for the chat, not for the timeline's keys.)
+            self.agent.view.focus = true;
         }
     }
 
@@ -624,7 +634,7 @@ impl SpliceApp {
             ui.label("Those of every project?");
             let yes = ui.button("Delete them").clicked();
             if yes {
-                self.agent.shelf.clear();
+                self.agent.shelf.clear(self.agent.log.len());
             }
             self.agent.view.clearing = !(yes || ui.button("Keep them").clicked());
         });

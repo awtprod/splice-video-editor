@@ -40,6 +40,31 @@ pub enum Then {
     ImportTimeline(PathBuf),
 }
 
+impl Then {
+    /// The command that puts another project in place of the open one, if it is one.
+    pub(crate) fn command(&self) -> Option<Command> {
+        Some(match self.clone() {
+            Then::Open(p) => Command::Open(p),
+            Then::Recover(i) => Command::Recover(i),
+            Then::OpenForeign(p, i) => Command::OpenForeign(p, i),
+            Then::ImportTimeline(p) => Command::ImportTimeline(p),
+            Then::New { name, width, height, rate } => Command::NewProject { name, width, height, rate },
+            Then::Quit | Then::OpenDialog | Then::NewProject => return None,
+        })
+    }
+
+    /// Whether `c` is that command.
+    pub(crate) fn is(&self, c: &Command) -> bool {
+        match (self, c) {
+            (Then::Open(a), Command::Open(b)) | (Then::ImportTimeline(a), Command::ImportTimeline(b)) => a == b,
+            (Then::Recover(a), Command::Recover(b)) => a == b,
+            (Then::OpenForeign(a, i), Command::OpenForeign(b, j)) => a == b && i == j,
+            (Then::New { name: a, .. }, Command::NewProject { name: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+}
+
 /// What a file browser is choosing.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Purpose {
@@ -941,6 +966,9 @@ impl SpliceApp {
     pub(crate) fn use_keymap(&mut self, map: Keymap, text: String) -> Result<(), String> {
         self.keymap = Arc::new(map);
         self.keymap_text = text;
+        if self.agent.outside.alone.is_some() {
+            return Ok(());
+        }
         let kept = crate::prefs::write_atomic(&self.config_dir.join("keymap.txt"), self.keymap_text.as_bytes());
         // (They work now; they would be gone at the next start.)
         kept.map_err(|e| {
@@ -957,26 +985,23 @@ impl SpliceApp {
 
     /// Carries on after the unsaved-changes prompt.
     pub fn continue_with(&mut self, then: Then) {
+        if self.agent.called_off.take().is_some_and(|c| c == then) {
+            return;
+        }
         match then {
             Then::Quit => {
                 if !self.queue_holds_quit() {
                     self.close_now = true;
                 }
             }
-            Then::Open(p) => self.pending.push(Command::Open(p)),
             Then::OpenDialog => self.open_file_dialog(Purpose::Open),
-            Then::Recover(i) => self.pending.push(Command::Recover(i)),
-            Then::OpenForeign(p, i) => self.pending.push(Command::OpenForeign(p, i)),
-            Then::ImportTimeline(p) => self.pending.push(Command::ImportTimeline(p)),
-            Then::New { name, width, height, rate } => {
-                self.pending.push(Command::NewProject { name, width, height, rate });
-            }
             Then::NewProject => {
                 let p = self.doc.project();
                 let rate = RATES.iter().position(|(_, n, d)| FrameRate::new(*n, *d) == Some(p.frame_rate)).unwrap_or(0);
                 self.dialog =
                     Some(Dialog::NewProject { name: "Untitled".into(), width: p.width, height: p.height, rate });
             }
+            other => self.pending.extend(other.command()),
         }
     }
 

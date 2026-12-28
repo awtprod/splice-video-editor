@@ -49,18 +49,32 @@ pub fn touches(tool: &Tool, a: &Value, base: Option<&Path>) -> Touches {
     }
 }
 
-/// A folder the user said yes to.
-#[derive(Clone, Debug, PartialEq)]
-struct Allowed {
-    folder: PathBuf,
-    /// With the folders in it.
-    deep: bool,
+/// What a yes to a call that reads allows from then on, as the user is told.
+pub(super) fn then_allowed(tool: &Tool, what: &Touches) -> Option<&'static str> {
+    let Touches::Reads(folders) = what else { return None };
+    let wide = folders.iter().any(|f| resolve(f).is_ok_and(|f| wide(&f)));
+    Some(match (wide, tool.name == "find_files") {
+        (false, _) => "It may then go on reading in that folder in this chat.",
+        (true, false) => "It may then go on reading files in that folder in this chat, but not in the folders in it.",
+        (true, true) => "It may then list that folder again in this chat. The files in it are asked about.",
+    })
+}
+
+/// What a yes to a folder is a yes to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Yes {
+    /// All that is in it, and in the folders in it.
+    Deep,
+    /// The files in it, not those in its folders.
+    Files,
+    /// Its list.
+    List,
 }
 
 /// The folders of this chat.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Folders {
-    reads: Vec<Allowed>,
+    reads: Vec<(PathBuf, Yes)>,
     writes: Vec<PathBuf>,
 }
 
@@ -86,7 +100,11 @@ impl Folders {
     }
 
     fn may_read(&self, folder: &Path, listing: bool) -> bool {
-        self.reads.iter().any(|a| if a.deep { folder.starts_with(&a.folder) } else { !listing && folder == a.folder })
+        self.reads.iter().any(|(f, yes)| match yes {
+            Yes::Deep => folder.starts_with(f),
+            Yes::Files => !listing && folder == f,
+            Yes::List => listing && folder == f,
+        })
     }
 
     /// The user's yes to a call; `writes`: to every new file in its folder too.
@@ -94,10 +112,16 @@ impl Folders {
         match what {
             Touches::Reads(folders) => {
                 for folder in folders.iter().filter_map(|f| resolve(f).ok()) {
-                    // (A yes to one film in the home folder is none to all that is in it.)
-                    let deep = tool.name == "find_files" || !wide(&folder);
-                    if !self.may_read(&folder, deep) {
-                        self.reads.push(Allowed { folder, deep });
+                    // (A yes to one film in the home folder, or to the list of what is there, is
+                    // none to all that is in it.)
+                    let listing = tool.name == "find_files";
+                    let yes = match (wide(&folder), listing) {
+                        (false, _) => Yes::Deep,
+                        (true, false) => Yes::Files,
+                        (true, true) => Yes::List,
+                    };
+                    if !self.may_read(&folder, listing) {
+                        self.reads.push((folder, yes));
                     }
                 }
             }
@@ -108,11 +132,39 @@ impl Folders {
 }
 
 /// Whether so much is below a folder that somebody who names a file in it does not mean all of it:
-/// a disk, the home folder, and what is around them.
+/// a disk (a drive letter, a share, what is mounted somewhere), the home folder and what is around
+/// it, and the folders that everybody has in it.
 fn wide(folder: &Path) -> bool {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
     let names = folder.components().filter(|c| matches!(c, std::path::Component::Normal(_))).count();
-    names < 2 || home.and_then(|h| resolve(&h).ok()).is_some_and(|h| h.starts_with(folder))
+    names < 2 || home.is_some_and(|h| wide_at_home(folder, &h)) || is_disk(folder)
+}
+
+/// The folders in the home folder that hold everything of a kind.
+const BIG: [&str; 7] = ["documents", "downloads", "desktop", "videos", "movies", "pictures", "music"];
+
+fn wide_at_home(folder: &Path, home: &Path) -> bool {
+    let theirs = || crate::places::home_places(home).iter().any(|p| resolve(&p.path).is_ok_and(|p| p == folder));
+    let Ok(home) = resolve(home) else { return false };
+    let big = |n: &std::ffi::OsStr| BIG.contains(&n.to_string_lossy().to_lowercase().as_str());
+    let named = folder.parent() == Some(&home) && folder.file_name().is_some_and(big);
+    // (Or by the names they have in the user's language.)
+    home.starts_with(folder) || named || theirs()
+}
+
+/// Whether another disk is mounted there, or it is where disks are.
+fn is_disk(folder: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let on = |p: &Path| p.metadata().ok().map(|m| m.dev());
+        if on(folder).is_some_and(|d| folder.parent().and_then(on).is_some_and(|up| up != d)) {
+            return true;
+        }
+    }
+    // (Also one that is not there just now.)
+    let below = |root: &str, most: usize| folder.strip_prefix(root).is_ok_and(|rest| rest.components().count() <= most);
+    below("/media", 2) || below("/run/media", 2) || below("/mnt", 1) || below("/Volumes", 1)
 }
 
 #[cfg(test)]

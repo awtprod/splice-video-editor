@@ -98,8 +98,8 @@ impl SpliceApp {
         let project = self.exported_project(settings.this_sequence)?;
         let base = self.doc.base_dir().map(Path::to_path_buf);
         let shown = settings.path.display().to_string();
-        self.interchange = Some(crate::interchange::Job::spawn(format!("Writing {shown}"), move || {
-            Outcome::Turnover(crate::interchange::turnover(&project, base.as_deref(), &settings))
+        self.interchange = Some(crate::interchange::Job::stoppable(format!("Writing {shown}"), move |turn| {
+            Outcome::Turnover(crate::interchange::turnover_in_turn(&project, base.as_deref(), &settings, turn))
         }));
         self.notify(format!("Writing {shown}…"));
         Ok(())
@@ -144,13 +144,14 @@ impl SpliceApp {
         let project = self.doc.root_project()?;
         let base = self.doc.base_dir().map(Path::to_path_buf);
         let shown = foreign.path.display().to_string();
-        self.interchange = Some(crate::interchange::Job::spawn(format!("Saving {shown}"), move || {
-            Outcome::PremiereSaved(crate::interchange::save_premiere_checked(
+        self.interchange = Some(crate::interchange::Job::stoppable(format!("Saving {shown}"), move |turn| {
+            Outcome::PremiereSaved(crate::interchange::save_premiere_in_turn(
                 &project,
                 &foreign.path,
                 foreign.index,
                 base.as_deref(),
                 foreign.disk.as_ref(),
+                turn,
             ))
         }));
         self.notify(format!("Saving back to {shown}…"));
@@ -160,26 +161,33 @@ impl SpliceApp {
     /// Takes in a finished interchange job.
     pub fn take_interchange(&mut self) {
         // (What was asked for in the chat, or by another program, is the answer there.)
-        if self.agent.converting() {
-            return;
-        }
-        let Some(outcome) = self.interchange.as_ref().and_then(|j| j.take()) else { return };
+        let Some(outcome) = self.interchange.as_ref().filter(|j| !j.for_tool).and_then(|j| j.take()) else { return };
         self.interchange = None;
-        self.interchange_done(outcome);
+        match self.interchange_done(outcome) {
+            Ok(None) => {}
+            Ok(shown) => self.dialog = shown,
+            Err((title, why)) => self.show_error(title, why),
+        }
     }
 
-    /// Puts what a job produced into the window.
-    pub(crate) fn interchange_done(&mut self, outcome: Outcome) {
+    /// The open project takes edits again: no other one takes its place now.
+    pub(crate) fn no_longer_opening(&mut self) {
+        self.doc.editor.edit_block = None;
+        if matches!(self.dialog, Some(Dialog::Busy(_))) {
+            self.dialog = None;
+        }
+    }
+
+    /// Takes in what a job produced. What there is to read or to answer is handed back, not
+    /// shown: the user may have a dialog open, and a tool's caller is told instead.
+    pub(crate) fn interchange_done(&mut self, outcome: Outcome) -> Result<Option<Dialog>, (&'static str, String)> {
         if matches!(outcome, Outcome::TimelineExported(_) | Outcome::TimelineImported(_) | Outcome::ResolveSaved(..)) {
-            self.take_timeline_outcome(outcome);
-            return;
+            return self.take_timeline_outcome(outcome);
         }
-        if matches!(outcome, Outcome::Opened(_)) {
-            self.doc.editor.edit_block = None;
-            if matches!(self.dialog, Some(Dialog::Busy(_))) {
-                self.dialog = None;
-            }
+        if matches!(outcome, Outcome::Opened(_) | Outcome::Failed(_)) {
+            self.no_longer_opening();
         }
+        let mut shown = None;
         match outcome {
             Outcome::Inspected(Ok(found)) => {
                 self.notify(format!(
@@ -188,7 +196,7 @@ impl SpliceApp {
                     found.sequences.len(),
                     if found.kind == crate::interchange::Kind::Premiere { "sequences" } else { "timelines" }
                 ));
-                self.dialog = Some(Dialog::ForeignPick(Box::new(found), 0));
+                shown = Some(Dialog::ForeignPick(Box::new(found), 0));
             }
             Outcome::Opened(Ok(opened)) => {
                 let mut d =
@@ -199,8 +207,7 @@ impl SpliceApp {
                 self.replace_document(d);
                 self.notify(format!("Opened {name} ({}, read only: save to keep it as a Splice project)", kind.name()));
                 if !opened.notes.is_empty() {
-                    self.dialog =
-                        Some(Dialog::Notes(format!("What did not carry over from {}", kind.name()), opened.notes));
+                    shown = Some(Dialog::Notes(format!("What did not carry over from {}", kind.name()), opened.notes));
                 }
             }
             Outcome::PremiereSaved(Ok(saved)) => {
@@ -215,28 +222,23 @@ impl SpliceApp {
                 }
                 let lost = self.inputs_not_carried();
                 if !lost.is_empty() {
-                    self.dialog = Some(Dialog::Notes("What Premiere does not get".into(), lost));
+                    shown = Some(Dialog::Notes("What Premiere does not get".into(), lost));
                 }
             }
             Outcome::Turnover(Ok(report)) => {
                 self.notify(format!("Wrote {}", report.aaf.display()));
-                self.dialog = Some(Dialog::TurnoverDone(report.text));
+                shown = Some(Dialog::TurnoverDone(report.text));
             }
-            Outcome::Inspected(Err(e)) | Outcome::Opened(Err(e)) => self.show_error("Could not open the project", e),
-            Outcome::PremiereSaved(Err(e)) => self.show_error("Could not save the Premiere project", e),
-            Outcome::Failed(e) => {
-                self.doc.editor.edit_block = None;
-                if matches!(self.dialog, Some(Dialog::Busy(_))) {
-                    self.dialog = None;
-                }
-                self.show_error("The operation failed", e);
-            }
+            Outcome::Inspected(Err(e)) | Outcome::Opened(Err(e)) => return Err(("Could not open the project", e)),
+            Outcome::PremiereSaved(Err(e)) => return Err(("Could not save the Premiere project", e)),
+            Outcome::Failed(e) => return Err(("The operation failed", e)),
             Outcome::TimelineExported(_) | Outcome::TimelineImported(_) | Outcome::ResolveSaved(..) => {}
             Outcome::Turnover(Err(e)) => {
                 self.notify_failure(format!("AAF turnover: {e}"));
-                self.dialog = Some(Dialog::TurnoverDone(format!("The turnover was not written.\n\n{e}")));
+                shown = Some(Dialog::TurnoverDone(format!("The turnover was not written.\n\n{e}")));
             }
         }
+        Ok(shown)
     }
 
     /// Draws the delivery and interchange dialogs (from [`SpliceApp::show_dialog`]).

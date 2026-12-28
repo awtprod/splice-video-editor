@@ -123,6 +123,22 @@ pub fn named(name: &str) -> Option<&'static Tool> {
 /// The tools only the chat in the window has: they begin with the user in front of it.
 pub const HERE_ONLY: [&str; 1] = ["voice_over"];
 
+/// The tools about the user's own window and settings: not for a program without a window, whose
+/// settings are the user's all the same.
+pub const WINDOW_ONLY: [&str; 2] = ["show", "set_preferences"];
+
+/// Whether the user is asked about a call whatever they said about changes, for what it does to
+/// how safe their work is, or to a window they arranged. Another program cannot do these.
+pub(crate) fn always_asked(app: &SpliceApp, tool: &Tool, a: &Value) -> bool {
+    let now = u64::from(app.prefs.autosave_seconds);
+    let rarer = |s: u64| s != now && now != 0 && (s == 0 || s > now);
+    match tool.name {
+        "show" => a["workspace"].is_string(),
+        "set_preferences" => a["autosave_seconds"].as_u64().is_some_and(rarer),
+        _ => false,
+    }
+}
+
 /// The tools as they are told to a model, always the same and in the same order.
 pub fn told() -> Vec<Offered> {
     tools().iter().map(|t| Offered { name: t.name, about: t.about.into(), schema: schema::told(&t.schema) }).collect()
@@ -188,9 +204,20 @@ pub fn run(app: &mut SpliceApp, tool: &Tool, args: &Value) -> Result<Did, String
     let open = app.doc.nests.len();
     let (time, selected, selection) = (app.doc.editor.time, app.doc.editor.selected.clone(), app.selection.clone());
     let status = app.status.take();
-    app.doc.editor.join(true);
+    app.doc.join(true);
+    // What the user did in a nest, too, is written back when it is left: a step of its own, not
+    // one of what the request did around it.
+    let e = &app.doc.editor;
+    let mixed = e.undo_depth() > 1 || e.undo_depth() == 1 && !e.at_joined();
+    let leaves = tool.kind == Kind::Files || tool.name == "open_sequence" && !args["nested"].is_string();
+    if mixed && leaves {
+        app.doc.nests.iter_mut().for_each(|f| f.parent.end_joined());
+    }
     let mut did = (tool.run)(app, args);
-    app.doc.editor.join(false);
+    app.doc.join(false);
+    if mixed && app.doc.nests.len() < open {
+        app.doc.editor.end_joined();
+    }
     // (Saving under a new name may have stepped out of a nest before it failed.)
     if did.is_err() && matches!(tool.kind, Kind::Change | Kind::Files) && app.doc.nests.len() == open {
         app.doc.editor.take_back(&before);

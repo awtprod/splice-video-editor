@@ -22,6 +22,7 @@ use crate::interchange::{AafSettings, Fades, Inspected, OpenAs, Outcome};
 use crate::timeline_io::{ResolveSave, TimelineExport};
 
 /// What is asked of a worker or of the program's own question, and what its answer is to become.
+#[derive(Default)]
 pub struct Asked {
     /// The project that was open ([`SpliceApp::generation`]), where another is to be.
     leaves: Option<u64>,
@@ -31,21 +32,33 @@ pub struct Asked {
     sequence: Option<String>,
     /// A save to Resolve that is being checked: it is saved when that is well.
     resolve: Option<Box<ResolveSave>>,
+    /// What is opened once nothing of the user's is in the way.
+    next: Option<Then>,
+    /// What the user is asked about: whether unsaved work goes for this.
+    question: Option<Then>,
     /// What there is to tell so far.
     told: String,
 }
 
 impl Asked {
-    fn work() -> Did {
-        Did::Converting(Box::new(Asked {
-            leaves: None,
-            discard: false,
-            sequence: None,
-            resolve: None,
-            told: String::new(),
-        }))
+    /// The job that was just begun is waited for.
+    fn work(app: &mut SpliceApp) -> Did {
+        app.its_job();
+        Did::Converting(Box::default())
+    }
+
+    /// Whether it is to open something once nothing of the user's is in the way.
+    pub(super) fn waits(&self) -> bool {
+        self.next.is_some()
+    }
+
+    pub(super) fn question(&self) -> Option<&Then> {
+        self.question.as_ref()
     }
 }
+
+/// How long is waited, at a stop, for a file that is just being put in its place.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// What another program is told that would have unsaved work given up.
 const UNSAVED: &str = "The open project has changes that are not saved, so it stays open: save_project first.";
@@ -91,7 +104,7 @@ pub fn tools() -> Vec<Tool> {
                     (
                         "copy_sound",
                         flag(
-                            "Write the sound as mono WAVs with handles into a folder beside it; else it points at the original files.",
+                            "Write the sound as mono WAVs with handles into a new folder of its own beside it; else it points at the original files.",
                         ),
                     ),
                     ("handles", number(0.0, 60.0, "Seconds of handles (2 if not given), with copy_sound.")),
@@ -112,9 +125,9 @@ pub fn tools() -> Vec<Tool> {
             schema: object(&[], &[]),
             run: |app, _| {
                 app.run(Command::SavePremiereNow)?;
-                Ok(Asked::work())
+                Ok(Asked::work(app))
             },
-            // ([`SpliceApp::where_it_goes`] says which.)
+            // ([`super::says`] says which.)
             says: |_, _| {
                 "Change the Premiere project this was opened from: save this edit into it (a copy as it was is kept)"
                     .into()
@@ -150,7 +163,26 @@ pub fn tools() -> Vec<Tool> {
             run: save_to_resolve,
             says: |_, a| {
                 let name = short(a["name"].as_str().unwrap_or("?"));
-                format!("Save as the new Resolve project “{name}” in the library {}", shown(&a["library"]))
+                let mut said =
+                    format!("Save as the new Resolve project “{name}” in the library {}", shown(&a["library"]));
+                for (k, what) in [
+                    ("user", "of the user"),
+                    ("template", "beginning from the project"),
+                    ("path_map", "with the folders renamed"),
+                ] {
+                    if a[k].as_str().is_some_and(|t| !t.trim().is_empty()) {
+                        said += &format!(", {what} {}", shown(&a[k]));
+                    }
+                }
+                for (k, what) in [
+                    ("allow_unverified_media", "media that could not be checked"),
+                    ("allow_unproven", "changes that are not yet proven against Resolve"),
+                ] {
+                    if a[k] == true {
+                        said += &format!("; allowed: {what}");
+                    }
+                }
+                said
             },
         },
     ]
@@ -211,8 +243,7 @@ fn open(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         leaves: Some(app.generation),
         discard: a["discard_changes"] == true,
         sequence: a["sequence"].as_str().map(str::to_string),
-        resolve: None,
-        told: String::new(),
+        ..Default::default()
     };
     let then = if a["path"].is_string() {
         let path = path_of(&a["path"])?;
@@ -223,6 +254,7 @@ fn open(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         if OpenAs::for_path(&path) == OpenAs::Foreign {
             // (What is in it comes first: the open project stays until one of them is chosen.)
             app.inspect_foreign(path);
+            app.its_job();
             return Ok(Did::Converting(Box::new(asked)));
         }
         Then::Open(path)
@@ -244,7 +276,11 @@ fn open(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
             },
         }
     };
-    app.leave_as_asked(then, &mut asked)?;
+    if app.dialog.is_some() {
+        asked.next = Some(then);
+    } else {
+        app.leave_as_asked(then, &mut asked)?;
+    }
     Ok(Did::Converting(Box::new(asked)))
 }
 
@@ -275,7 +311,7 @@ fn export_timeline(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         ..TimelineExport::new(&name, &folder)
     };
     app.run(Command::ExportTimeline(Box::new(s)))?;
-    Ok(Asked::work())
+    Ok(Asked::work(app))
 }
 
 fn export_aaf(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
@@ -284,6 +320,14 @@ fn export_aaf(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     let p = app.exported_project(this_sequence)?;
     let mut s = AafSettings::new(&p.name, Path::new(""), p.frame_rate);
     (s.path, s.this_sequence, s.consolidate) = (path, this_sequence, a["copy_sound"] == true);
+    (s.media_folder, s.only_new) = (sound_folder(&s.path), true);
+    let folder = s.path.with_file_name(&s.media_folder);
+    if s.consolidate && folder.symlink_metadata().is_ok() {
+        return Err(format!(
+            "The sound would go into the folder {}, and that is there already: nothing is replaced from here. Take another name or folder.",
+            folder.display()
+        ));
+    }
     if let Some(h) = a["handles"].as_f64().and_then(Time::from_secs_f64) {
         s.handle_frames = p.frame_rate.frame_round(h);
     }
@@ -299,7 +343,12 @@ fn export_aaf(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         s.range = Some(crate::timeline_io::marked_span(&p).ok_or("There is no In or Out mark: set_marks first.")?);
     }
     app.run(Command::Turnover(Box::new(s)))?;
-    Ok(Asked::work())
+    Ok(Asked::work(app))
+}
+
+/// The folder beside a new .aaf for its sound: its own, so that it can be nobody else's.
+pub(super) fn sound_folder(aaf: &Path) -> String {
+    format!("{} Audio Files", aaf.file_stem().unwrap_or_default().to_string_lossy())
 }
 
 fn save_to_resolve(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
@@ -319,8 +368,8 @@ fn save_to_resolve(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         ..Default::default()
     };
     app.start_resolve_save(&s, false)?;
-    let resolve = Some(Box::new(s));
-    Ok(Did::Converting(Box::new(Asked { leaves: None, discard: false, sequence: None, resolve, told: String::new() })))
+    app.its_job();
+    Ok(Did::Converting(Box::new(Asked { resolve: Some(Box::new(s)), ..Default::default() })))
 }
 
 /// Which of a project's sequences is meant, or what the model is told of them.
@@ -344,18 +393,14 @@ fn chosen(found: &Inspected, wanted: Option<&str>) -> Result<i64, String> {
 }
 
 impl SpliceApp {
-    /// What a question has to say besides what is in the arguments: which file is changed.
-    pub(super) fn where_it_goes(&self, tool: &Tool) -> Option<String> {
-        let file = self.doc.foreign.as_ref().filter(|_| tool.name == "save_to_premiere")?;
-        Some(super::tools::one_line(&file.path.display().to_string()))
-    }
-
     /// Leaves the open project for another: at once where nothing is lost, else through the
     /// program's own question. (Another program that was refused, or said that the work may go,
     /// is not asked here.)
     fn leave_as_asked(&mut self, then: Then, asked: &mut Asked) -> Result<(), String> {
         if self.doc.dirty() && !self.agent.outside.acts() {
             asked.told = "The user was asked about unsaved work.".into();
+            asked.question = Some(then.clone());
+            self.agent.refused = None;
             self.leave_for(then);
             return Ok(());
         }
@@ -363,87 +408,155 @@ impl SpliceApp {
         if self.doc.dirty() && !asked.discard {
             return Err(UNSAVED.into());
         }
-        match then {
-            Then::Open(p) => self.run(Command::Open(p)),
-            Then::OpenForeign(p, i) => self.run(Command::OpenForeign(p, i)),
-            Then::Recover(i) => self.run(Command::Recover(i)),
-            Then::New { name, width, height, rate } => self.run(Command::NewProject { name, width, height, rate }),
-            _ => Err("That cannot be opened.".into()),
+        self.run(then.command().ok_or("That cannot be opened.")?)?;
+        self.its_job();
+        Ok(())
+    }
+
+    /// The job that was just begun is a tool's: what comes of it is the answer to the call.
+    fn its_job(&mut self) {
+        self.interchange.iter_mut().for_each(|j| j.for_tool = true);
+    }
+
+    /// Runs a command that waited, which may be what the user was asked about for a tool.
+    pub(crate) fn run_waiting(&mut self, c: Command) -> Result<(), String> {
+        let its = self.interchange.is_none() && self.agent.asked_to_leave().is_some_and(|t| t.is(&c));
+        let ran = self.run(c);
+        if its {
+            self.its_job();
+            self.agent.refused = ran.as_ref().err().cloned();
+        }
+        ran
+    }
+
+    /// The save before `then` failed, so the project stays.
+    pub(crate) fn save_kept_it(&mut self, then: &Then, why: &str) {
+        self.agent.called_off = None;
+        if self.agent.asked_to_leave() == Some(then) {
+            self.agent.refused = Some(format!("The open project could not be saved, so it stays open. {why}"));
         }
     }
 
     /// Whether something is still to come of it: a question of the program's that waits for the
     /// user, a project being written, a file being read.
     fn still_converting(&self) -> bool {
-        self.interchange.is_some()
+        self.interchange.as_ref().is_some_and(|j| j.for_tool)
             || !self.pending.is_empty()
             || self.writer.pending > 0
             || self.dialog.as_ref().is_some_and(|d| !d.only_tells())
     }
 
-    /// What came of it, or itself while it is not done.
+    /// Ends what a tool began and nobody waits for any more: another project does not take the
+    /// open one's place, and a file is written only where that had begun. What came of that.
+    pub(crate) fn stop_converting(&mut self, asked: &Asked) -> Option<Result<String, String>> {
+        if let Some(then) = &asked.question {
+            self.pending.retain(|c| !then.is(c));
+            match &self.dialog {
+                Some(Dialog::Unsaved(t)) if t == then => self.dialog = None,
+                Some(Dialog::File(b)) if b.then.as_ref() == Some(then) => self.dialog = None,
+                // (The project is still saved.)
+                Some(Dialog::Saving(_)) => self.agent.called_off = Some(then.clone()),
+                _ => {}
+            }
+        }
+        let job = self.interchange.take_if(|j| j.for_tool)?;
+        let Some(outcome) = job.stop(PATIENCE) else {
+            self.no_longer_opening();
+            return None;
+        };
+        let saved = match outcome {
+            Outcome::ResolveSaved(Err(e), ..) | Outcome::Turnover(Err(e)) => return Some(Err(e)),
+            Outcome::ResolveSaved(..) => "The new Resolve project was saved.",
+            _ => "",
+        };
+        Some(match self.interchange_done(outcome) {
+            Ok(_) if saved.is_empty() => Ok(self.status_now()),
+            Ok(_) => Ok(saved.into()),
+            Err((title, why)) => Err(format!("{title}: {why}")),
+        })
+    }
+
+    fn status_now(&self) -> String {
+        self.status.as_ref().map(|s| s.text.clone()).unwrap_or_default()
+    }
+
+    /// What came of it, or itself while it is not done. (Nothing is read from a dialog, nor is
+    /// one closed: those that are open are the user's.)
     pub(crate) fn converted(&mut self, mut asked: Box<Asked>) -> Result<Result<Seen, String>, Box<Asked>> {
-        if let Some(outcome) = self.interchange.as_ref().and_then(|j| j.take()) {
+        if let Some(outcome) = self.interchange.as_ref().filter(|j| j.for_tool).and_then(|j| j.take()) {
             self.interchange = None;
-            match outcome {
+            let outcome = match outcome {
                 Outcome::Inspected(Ok(found)) => match chosen(&found, asked.sequence.as_deref()) {
                     Ok(i) => {
-                        if let Err(e) = self.leave_as_asked(Then::OpenForeign(found.path, i), &mut asked) {
-                            return Ok(Err(e));
-                        }
+                        asked.next = Some(Then::OpenForeign(found.path, i));
+                        return Err(asked);
                     }
                     Err(e) => return Ok(Err(cut(e))),
                 },
                 Outcome::ResolveSaved(r, done, request) => return self.resolve_told(asked, r, done, request),
                 Outcome::Turnover(Err(e)) => return Ok(Err(format!("The turnover was not written. {e}"))),
-                other => self.interchange_done(other),
-            }
+                other => other,
+            };
+            let told = match self.interchange_done(outcome) {
+                Err((title, why)) => return Ok(Err(format!("{title}: {why}"))),
+                // (Files of that name are there: here that is an answer, no question.)
+                Ok(Some(Dialog::TimelineExport(_, Some(why)))) => {
+                    let other = " Take another name or folder: nothing is replaced from here.";
+                    return Ok(Err(why.replace(" Replace them?", other)));
+                }
+                Ok(Some(Dialog::Notes(title, lines))) => format!("{title}: {}", lines.join("\n")),
+                Ok(Some(Dialog::TurnoverDone(text))) => text,
+                Ok(_) => String::new(),
+            };
+            return Ok(Ok(self.told_of(&asked, told)));
         }
-        // (Files of that name are there: here that is an answer, no question.)
-        if let Some(Dialog::TimelineExport(_, Some(why))) = &self.dialog {
-            let why = why.replace(" Replace them?", " Take another name or folder: nothing is replaced from here.");
-            self.dialog = None;
-            return Ok(Err(why));
+        let left = asked.leaves.is_some_and(|was| was != self.generation);
+        if let Some(then) = &asked.next {
+            if left {
+                return Ok(Err("The user opened another project meanwhile, so nothing else was opened.".into()));
+            }
+            // (A dialog of the user's is not put aside for the question or the notice.)
+            if self.dialog.is_some() || self.interchange.is_some() || self.leaving() {
+                return Err(asked);
+            }
+            let then = then.clone();
+            asked.next = None;
+            return match self.leave_as_asked(then, &mut asked) {
+                Err(e) => Ok(Err(e)),
+                Ok(()) => Err(asked),
+            };
+        }
+        if left && self.interchange.as_ref().is_none_or(|j| !j.for_tool) {
+            return Ok(Ok(self.told_of(&asked, String::new())));
         }
         if self.still_converting() {
             return Err(asked);
         }
-        // What a dialog would say is the answer.
-        let told = match self.dialog.take() {
-            Some(Dialog::Error(title, why)) => {
-                self.errors.clear();
-                return Ok(Err(format!("{title}: {why}")));
-            }
-            Some(Dialog::Notes(title, lines)) => format!("{title}: {}", lines.join("\n")),
-            Some(Dialog::TurnoverDone(text)) => text,
-            other => {
-                self.dialog = other;
-                String::new()
-            }
+        let why = self.agent.refused.take();
+        Ok(Err(why.unwrap_or_else(|| "The user kept the project that was open: nothing else was opened.".into())))
+    }
+
+    /// What the caller is told once it is done; `told`: what a dialog would say.
+    fn told_of(&self, asked: &Asked, told: String) -> Seen {
+        let said = if asked.leaves.is_some() {
+            let p = self.doc.project();
+            let kept = if self.doc.path.is_some() {
+                ""
+            } else {
+                " It has no Splice file yet: save_project with a path keeps it."
+            };
+            format!(
+                "“{}” is open: {} clips, {} media items. Every id from before is gone: read what is there.{kept}",
+                p.name,
+                p.clips.len(),
+                p.media.len()
+            )
+        } else {
+            self.status_now()
         };
-        let status = self.status.as_ref().map(|s| s.text.clone()).unwrap_or_default();
-        let said = match asked.leaves {
-            Some(was) if was == self.generation => {
-                return Ok(Err("The user kept the project that was open: nothing else was opened.".into()));
-            }
-            Some(_) => {
-                let p = self.doc.project();
-                let kept = if self.doc.path.is_some() {
-                    ""
-                } else {
-                    " It has no Splice file yet: save_project with a path keeps it."
-                };
-                format!(
-                    "“{}” is open: {} clips, {} media items. Every id from before is gone: read what is there.{kept}",
-                    p.name,
-                    p.clips.len(),
-                    p.media.len()
-                )
-            }
-            None => status,
-        };
-        let text = [said, asked.told, told].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
-        Ok(Ok(Seen { text: cut(without_folders(&text)), picture: None }))
+        let all = [said, asked.told.clone(), told];
+        let text = all.into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n");
+        Seen { text: cut(without_folders(&text)), picture: None }
     }
 
     /// A save to Resolve that was checked is made if that was well.
@@ -464,7 +577,10 @@ impl SpliceApp {
         {
             s.checked = Some((request, Ok(said)));
             return match self.start_resolve_save(&s, true) {
-                Ok(()) => Err(asked),
+                Ok(()) => {
+                    self.its_job();
+                    Err(asked)
+                }
                 Err(e) => Ok(Err(e)),
             };
         }

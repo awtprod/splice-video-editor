@@ -417,7 +417,7 @@ impl SpliceApp {
             // is scrubbed of the paths Splice knows when it is logged.
             let shown = splice_media::redact::redacted_debug(&format!("{c:?}"));
             let failure = failure_title(&c);
-            if let Err(e) = self.run(c) {
+            if let Err(e) = self.run_waiting(c) {
                 log::info!("refused {shown}: {e}");
                 match failure {
                     // An operation on files failed: a dialog says why.

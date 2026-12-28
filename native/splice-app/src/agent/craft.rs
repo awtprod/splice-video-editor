@@ -196,19 +196,35 @@ pub fn tools() -> Vec<Tool> {
                 &["action"],
             ),
             run: proxies,
-            says: |p, a| match a["action"].as_str() {
-                _ if a["folder"].is_string() => format!("Keep proxies in {}", shown(&a["folder"])),
-                Some("make") if a["clips"].is_array() => format!("Make proxies of {}", these(p, &a["clips"])),
-                Some("make") if a["media"].is_array() => format!("Make proxies of {}", items(p, &a["media"])),
-                Some("make") => "Make proxies of all the footage".into(),
-                Some("show") => "Show proxies in the monitors".into(),
-                Some("show_originals") => "Show the originals in the monitors".into(),
-                Some("status") => "Look at the proxies".into(),
-                Some(w) => {
-                    let (first, rest) = w.split_at(1);
-                    format!("{}{rest} the proxies", first.to_uppercase())
+            says: |p, a| {
+                let mut said = match a["action"].as_str() {
+                    Some("make") if a["clips"].is_array() => format!("Make proxies of {}", these(p, &a["clips"])),
+                    Some("make") if a["media"].is_array() => format!("Make proxies of {}", items(p, &a["media"])),
+                    Some("make") => "Make proxies of all the footage".into(),
+                    Some("show") => "Show proxies in the monitors".into(),
+                    Some("show_originals") => "Show the originals in the monitors".into(),
+                    Some("status") => "Look at the proxies".into(),
+                    Some(w) => {
+                        let (first, rest) = w.split_at(1);
+                        format!("{}{rest} the proxies", first.to_uppercase())
+                    }
+                    None => "Set how proxies are made".into(),
+                };
+                match a.get("folder") {
+                    Some(Value::Null) => said += "; from now on they go to the usual folder",
+                    Some(f) => said += &format!("; from now on they go to {}", shown(f)),
+                    None => {}
                 }
-                None => "Set how proxies are made".into(),
+                if let Some(s) = a["size"].as_str() {
+                    said += &format!("; from now on in {s} size");
+                }
+                match a["on_import"].as_str() {
+                    Some("never") => said += "; none are made by themselves",
+                    Some("above_hd") => said += "; they are made by themselves of new files above HD",
+                    Some(_) => said += "; they are made by themselves of new files from 4K up",
+                    None => {}
+                }
+                said
             },
         },
         Tool {
