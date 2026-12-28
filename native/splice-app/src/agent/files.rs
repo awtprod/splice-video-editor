@@ -10,14 +10,11 @@ use splice_model::ValidProject;
 
 use super::change::short;
 use super::eyes::Seen;
-use super::schema::{choice, flag, list, number, object, or_null, text};
+use super::schema::{flag, list, object, text};
 use super::tools::{Did, Kind, Tool, clip_of, clips_of, media_of, one_line, these, unseen};
 use crate::app::SpliceApp;
 use crate::commands::Command;
-use crate::export::{ExportSettings, Span};
 
-/// The exports by a short name, in the order of [`crate::recipe::PRESETS`].
-const EXPORTS: [&str; 4] = ["youtube_1080p", "youtube_4k", "review_copy", "prores_master"];
 /// The most files named to the user before the rest are counted (their folders are all named).
 const NAMED: usize = 8;
 /// The most files listed.
@@ -46,34 +43,66 @@ pub fn tools() -> Vec<Tool> {
             name: "relink_media",
             kind: Kind::Files,
             about: "Points a media item whose file is missing (or has moved) to another file.",
-            schema: object(&[("media", text("The item's id.")), ("path", path("The file."))], &["media", "path"]),
+            schema: object(
+                &[
+                    ("media", text("The item's id.")),
+                    ("path", path("The file.")),
+                    ("as_proxy", flag("Keep the original and use this film as its stand-in: camera RAW only.")),
+                ],
+                &["media", "path"],
+            ),
             run: |app, a| {
                 let id = media_of(app.doc.project(), &a["media"])?.pop().ok_or("Name a media item.")?;
-                app.run(Command::Relink(id, path_of(&a["path"])?))?;
+                let path = path_of(&a["path"])?;
+                if a["as_proxy"] == true {
+                    if !path.is_file() {
+                        return Err(format!("{} is not a file.", path.display()));
+                    }
+                    app.run(Command::Proxies(crate::proxies::Do::Attach(vec![(id, path)])))?;
+                    let said = "It is being looked at whether the film fits; the status line of the window says so.";
+                    return Ok(Did::Said(said.into()));
+                }
+                app.run(Command::Relink(id, path))?;
                 Ok(Did::Said("Relinked.".into()))
             },
             says: |p, a| {
                 let item = media_of(p, &a["media"]).ok().and_then(|m| Some(&p.media_by_id(m.first()?)?.name));
                 let item = item.map_or("a media item".into(), |n| format!("“{}”", short(n)));
-                format!("Use the file {} for {item}", shown(&a["path"]))
+                let what = if a["as_proxy"] == true { "as the proxy of" } else { "for" };
+                format!("Use the file {} {what} {item}", shown(&a["path"]))
             },
         },
         Tool {
             name: "load_look",
             kind: Kind::Files,
-            about: "Puts a look from a .cube LUT file on clips. set_color's lutIntensity sets how strong it is, and takes it down to nothing.",
+            about: "Puts a look from a .cube LUT file on clips. set_color's lutIntensity sets how strong it is, and takes it down to nothing. Or, with media, uses a technical .cube as those items' input colour, before any grade.",
             schema: object(
-                &[("clips", list(text("A clip's id."), 1, 500, "The clips.")), ("path", path("The .cube file."))],
-                &["clips", "path"],
+                &[
+                    ("clips", list(text("A clip's id."), 1, 500, "The clips.")),
+                    ("media", list(text("A media item's id."), 1, 500, "Or media items.")),
+                    ("path", path("The .cube file.")),
+                ],
+                &["path"],
             ),
             run: |app, a| {
                 let path = path_of(&a["path"])?;
+                if a["media"].is_array() == a["clips"].is_array() {
+                    return Err("Give clips, or media.".into());
+                }
+                if a["media"].is_array() {
+                    let ids = media_of(app.doc.project(), &a["media"])?;
+                    app.run(Command::SetInput(ids, crate::input_colour::InputChoice::Lut(path)))?;
+                    return Ok(Did::Said("Their pictures go through it now.".into()));
+                }
                 for id in clips_of(app.doc.project(), &a["clips"])? {
                     app.run(Command::LoadLut(id, path.clone()))?;
                 }
                 Ok(Did::Said("The look is on.".into()))
             },
-            says: |p, a| format!("Put the look in {} on {}", shown(&a["path"]), these(p, &a["clips"])),
+            says: |p, a| match a["media"].is_array() {
+                true => format!("Read {} through the LUT {}", super::craft::items(p, &a["media"]), shown(&a["path"])),
+                false => format!("Put the look in {} on {}", shown(&a["path"]), these(p, &a["clips"])),
+            },
         },
         Tool {
             name: "save_look",
@@ -143,41 +172,6 @@ pub fn tools() -> Vec<Tool> {
             says: |_, a| format!("Write the markers to {}", shown(&a["path"])),
         },
         Tool {
-            name: "export_video",
-            kind: Kind::Files,
-            about: "Exports the sequence to a new video file, in the render queue; it goes on in the background, and get_project says how far it is. Without a path it goes beside the project.",
-            schema: object(
-                &[
-                    (
-                        "preset",
-                        choice(
-                            &EXPORTS,
-                            "youtube_1080p and youtube_4k are H.264 for online video, review_copy is small, prores_master is for further work.",
-                        ),
-                    ),
-                    ("path", or_null(path("The new file. Its ending follows the preset."))),
-                    ("range", choice(&["whole", "marks"], "All of it (unless given), or from the In to the Out mark.")),
-                    (
-                        "loudness",
-                        or_null(number(
-                            -36.0,
-                            -8.0,
-                            "Bring the sound to this loudness, LUFS; -14 for online video. As mixed if not given.",
-                        )),
-                    ),
-                    ("burn_captions", flag("Make the captions part of the picture.")),
-                ],
-                &["preset"],
-            ),
-            run: export_video,
-            says: |_, a| {
-                let i = EXPORTS.iter().position(|e| a["preset"] == *e).unwrap_or(0);
-                let to = if a["path"].is_string() { format!(" to {}", shown(&a["path"])) } else { String::new() };
-                let what = if a["range"] == "marks" { "the marked part" } else { "the sequence" };
-                format!("Export {what} as {}{to}", crate::recipe::PRESETS[i].name)
-            },
-        },
-        Tool {
             name: "save_project",
             kind: Kind::Files,
             about: "Saves the project. A project that has not been saved yet needs a path for its file.",
@@ -191,7 +185,7 @@ pub fn tools() -> Vec<Tool> {
     ]
 }
 
-fn shown(v: &Value) -> String {
+pub(super) fn shown(v: &Value) -> String {
     one_line(v.as_str().unwrap_or("?"))
 }
 
@@ -220,7 +214,7 @@ fn imports(_: &ValidProject, a: &Value) -> String {
 }
 
 /// A path written out in full (what a relative one is relative to, nobody here can know).
-fn path_of(v: &Value) -> Result<PathBuf, String> {
+pub(super) fn path_of(v: &Value) -> Result<PathBuf, String> {
     let text = v.as_str().unwrap_or_default().trim();
     let path = PathBuf::from(text);
     if !path.is_absolute() {
@@ -235,7 +229,7 @@ fn path_of(v: &Value) -> Result<PathBuf, String> {
 
 /// Where a new file goes, of one of these kinds only: with what the project says in it, a file
 /// of another name could be something the computer runs.
-fn new_file(v: &Value, endings: &[&str]) -> Result<PathBuf, String> {
+pub(super) fn new_file(v: &Value, endings: &[&str]) -> Result<PathBuf, String> {
     let path = path_of(v)?;
     if !path.extension().is_some_and(|e| endings.iter().any(|w| e.eq_ignore_ascii_case(w))) {
         return Err(format!("The file's name has to end in .{}.", endings.join(" or .")));
@@ -276,36 +270,6 @@ fn import_files(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     app.agent.coming.paths.extend(paths.iter().cloned());
     app.run(Command::Import(paths))?;
     Ok(Did::Importing)
-}
-
-fn export_video(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
-    let p: ValidProject = app.doc.project().clone();
-    let i = EXPORTS.iter().position(|e| a["preset"] == *e).ok_or("There is no such preset.")?;
-    let folder = match (app.doc.base_dir(), a["path"].is_string()) {
-        (Some(d), _) => d.to_path_buf(),
-        (None, true) => PathBuf::new(),
-        (None, false) => return Err("The project has no folder yet: give a path for the video.".into()),
-    };
-    let mut s = ExportSettings::new(&p.name, &folder);
-    if a["path"].is_string() {
-        s.path = path_of(&a["path"])?;
-    }
-    crate::recipe::PRESETS[i].apply(&mut s, &p);
-    s.span = if a["range"] == "marks" { Span::InOut } else { Span::Whole };
-    s.loudness = a["loudness"].as_f64();
-    s.burn_captions = a["burn_captions"] == true;
-    // (Where the project is on the computer, the model was not told.)
-    let to = match a["path"].is_string() {
-        true => s.path.display().to_string(),
-        false => format!("{}, beside the project", s.path.file_name().unwrap_or_default().to_string_lossy()),
-    };
-    app.queue_export(s)?;
-    let then = if app.agent.outside.alone.is_some() {
-        "It is made only while you are here: call wait_for_exports until it is done."
-    } else {
-        "It goes on by itself."
-    };
-    Ok(Did::Said(format!("In the render queue: {to}. {then}")))
 }
 
 fn save_project(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {

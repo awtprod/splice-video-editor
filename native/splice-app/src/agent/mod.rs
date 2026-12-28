@@ -14,6 +14,8 @@
 //!   another project is opened.
 
 pub mod change;
+pub mod craft;
+pub mod deliver;
 pub mod eyes;
 pub mod fields;
 pub mod files;
@@ -21,9 +23,11 @@ pub mod http;
 pub mod keys;
 pub mod look;
 pub mod panel;
+pub mod projects;
 pub mod schema;
 pub mod service;
 pub mod tools;
+pub mod window;
 pub mod wire;
 
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -142,6 +146,10 @@ pub(crate) enum Later {
     Measuring(Measure),
     /// The exports, or this moment.
     Exporting(std::time::Instant),
+    /// Something being found out, and what is then done.
+    Once(Receiver<Result<(), String>>, tools::Then),
+    /// A project being opened, or handed over to another program.
+    Converting(Box<projects::Asked>),
 }
 
 /// The calls of one answer, run in their order.
@@ -249,6 +257,15 @@ impl Agent {
         self.outside.measuring(what) || self.chat_measures(what)
     }
 
+    /// Whether what a worker reads or writes for another program is an answer here.
+    pub(crate) fn converting(&self) -> bool {
+        self.outside.converting() || self.chat_converts()
+    }
+
+    fn chat_converts(&self) -> bool {
+        matches!(&self.phase, Phase::Round(Round { later: Some(Later::Converting(_)), .. }))
+    }
+
     fn chat_measures(&self, what: Measure) -> bool {
         matches!(&self.phase, Phase::Round(Round { later: Some(Later::Measuring(w)), .. }) if *w == what)
     }
@@ -311,7 +328,7 @@ impl Agent {
 
 /// What the user is asked about unless they said that changes are made at once.
 fn asks(tool: &Tool) -> bool {
-    matches!(tool.kind, Kind::Change | Kind::Files) || tool.name == "undo"
+    matches!(tool.kind, Kind::Change | Kind::Beside | Kind::Files) || tool.name == "undo"
 }
 
 impl SpliceApp {
@@ -445,6 +462,16 @@ impl SpliceApp {
         }
     }
 
+    /// The same for the chat, whose own doing it may be: a project it opens, or a voice-over that
+    /// it started, tells of, and ends when the user says so.
+    fn holds_back(&self) -> Option<&'static str> {
+        let Phase::Round(r) = &self.agent.phase else { return self.hands_full() };
+        let next = r.calls.get(r.answers.len()).map(|p| &p.call);
+        let voice = matches!(next, None | Some(Err(_))) || matches!(next, Some(Ok((t, _))) if t.name == "voice_over");
+        let only = self.voice.recording() && !self.leaving() && self.dialog.as_ref().is_none_or(|d| d.only_tells());
+        self.hands_full().filter(|_| !(self.agent.chat_converts() || only && voice))
+    }
+
     /// Whether the editor closes or runs commands next, one of which may open another project.
     pub(crate) fn leaving(&self) -> bool {
         self.close_now || !self.pending.is_empty()
@@ -506,7 +533,7 @@ impl SpliceApp {
     }
 
     fn stop_because(&mut self, why: &str, note: &str) {
-        for what in [Measure::Colour, Measure::Sound, Measure::Multicam] {
+        for what in [Measure::Colour, Measure::Sound, Measure::Multicam, Measure::Track] {
             if self.agent.chat_measures(what) {
                 self.stop_measuring(what);
             }
@@ -590,7 +617,8 @@ impl SpliceApp {
         }
         self.agent.keys.take(service::variable);
         self.agent.view.take_models();
-        if self.agent.generation != self.generation {
+        // (Otherwise it is the chat's own doing, and it goes on in the other project.)
+        if self.agent.generation != self.generation && !self.agent.chat_converts() {
             // (Its ids and all it knows are the other project's.)
             self.agent.generation = self.generation;
             if !self.agent.log.is_empty() {
@@ -605,9 +633,10 @@ impl SpliceApp {
                 self.agent.log.push(Entry::Changed);
             }
         }
-        self.agent.held = self.hands_full();
+        self.agent.held = self.holds_back();
         let held = self.agent.held.is_some();
-        if matches!(self.agent.phase, Phase::Round(_)) && self.agent.open != self.open_sequence() {
+        let round = matches!(self.agent.phase, Phase::Round(_)) && !self.agent.chat_converts();
+        if round && self.agent.open != self.open_sequence() {
             return self.other_sequence();
         }
         match &mut self.agent.phase {
@@ -731,7 +760,10 @@ impl SpliceApp {
                 },
             };
             let (call, says) = match call.and_then(|(t, v)| Ok((tools::question(&p, t, &v)?, (t, v)))) {
-                Ok((says, c)) => (Ok(c), Some(says)),
+                Ok((says, c)) => {
+                    let to = self.where_it_goes(c.0).map(|w| format!(": {w}"));
+                    (Ok(c), Some(says + &to.unwrap_or_default()))
+                }
                 Err(e) => (Err(e), None),
             };
             let says = match says {
@@ -760,6 +792,10 @@ impl SpliceApp {
             if r.asks {
                 return;
             }
+            if self.holds_back().is_some() {
+                break;
+            }
+            let Phase::Round(r) = &mut self.agent.phase else { return };
             let at = r.answers.len();
             if at == r.calls.len() {
                 let mut answers = std::mem::take(&mut r.answers);
@@ -787,6 +823,7 @@ impl SpliceApp {
                         return;
                     }
                 }
+                self.gone_elsewhere();
                 continue;
             }
             let (tool, args) = match &r.calls[at].call {
@@ -821,20 +858,33 @@ impl SpliceApp {
                 Ok(Did::Importing) => self.wait_for(Later::Importing),
                 Ok(Did::Measuring(what)) => self.wait_for(Later::Measuring(what)),
                 Ok(Did::Exporting(until)) => self.wait_for(Later::Exporting(until)),
+                Ok(Did::Once(rx, then)) => self.wait_for(Later::Once(rx, then)),
+                Ok(Did::Converting(asked)) => self.wait_for(Later::Converting(asked)),
                 Err(e) => self.done(entry, Err(e)),
             }
-            let open = self.open_sequence();
-            if self.agent.open != open {
-                // (Saved under a new name: that is done from the main sequence.)
-                (self.agent.open, self.agent.stepped) = (open, false);
-                let Phase::Round(r) = std::mem::take(&mut self.agent.phase) else { return };
-                let why = "This was not run: saving stepped out of the nested sequence, and the main one is open \
-                           now. Look at it before you change anything.";
-                self.close_round(r, why, Step::Skipped);
-                return self.ask_assistant();
+            if !self.agent.chat_converts() {
+                self.gone_elsewhere();
             }
         }
         self.agent.wake()();
+    }
+
+    /// Goes along when a call of its own has opened another project or sequence: the chat goes
+    /// on, but the calls planned with the last one's ids are not for this one.
+    fn gone_elsewhere(&mut self) {
+        let open = self.open_sequence();
+        if self.agent.generation == self.generation && self.agent.open == open {
+            return;
+        }
+        let a = &mut self.agent;
+        (a.generation, a.open, a.stepped, a.parts) = (self.generation, open, false, 0);
+        (a.theirs, a.seen) = (false, Some(self.doc.editor.state().clone()));
+        let Phase::Round(r) = &mut a.phase else { return };
+        let why = "This was not run: another project or sequence is open now than when you asked for it. Look at \
+                   this one first.";
+        for p in r.calls.iter_mut().skip(r.answers.len()) {
+            p.call = Err(why.into());
+        }
     }
 
     fn wait_for(&mut self, later: Later) {
@@ -863,6 +913,7 @@ impl SpliceApp {
                         Measure::Sound => {
                             (app.take_sound().map(|r| r.map(|(said, _)| said)), app.sound_jobs.progress().is_some())
                         }
+                        Measure::Track => (app.take_track(), app.tracking_now()),
                         Measure::Multicam => {
                             let made = app.take_multicam();
                             let said = |id: MediaId| format!("The multicam item is {id}.");
@@ -882,6 +933,13 @@ impl SpliceApp {
                     None => Err("The measuring was stopped: nothing was changed.".into()),
                 })
             }
+            Later::Once(rx, then) => match rx.try_recv() {
+                Err(TryRecvError::Empty) => Err(Later::Once(rx, then)),
+                Err(TryRecvError::Disconnected) => Ok(Err("It could not be done.".into())),
+                Ok(Err(e)) => Ok(Err(e)),
+                Ok(Ok(())) => Ok(then(self).map(|text| Seen { text, picture: None })),
+            },
+            Later::Converting(asked) => self.converted(asked).map_err(Later::Converting),
             Later::Exporting(until) => {
                 if self.queue.unfinished() > 0 && std::time::Instant::now() < until {
                     return Err(Later::Exporting(until));
@@ -918,6 +976,7 @@ impl SpliceApp {
             Measure::Colour => self.colour.balance.stop(),
             Measure::Sound => self.sound_jobs.stop(),
             Measure::Multicam => self.multicam_listening = None,
+            Measure::Track => self.tracking.forget(),
         }
     }
 

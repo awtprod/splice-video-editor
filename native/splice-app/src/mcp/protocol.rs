@@ -148,7 +148,11 @@ pub fn unknown_version(id: &Value, asked: &str) -> Value {
 
 impl Server {
     fn tools(&self) -> impl Iterator<Item = &'static Tool> {
-        tools::tools().iter().chain(self.alone.then(|| &*MORE).into_iter().flatten())
+        let more = || self.alone.then(|| &*MORE).into_iter().flatten();
+        let own = tools::tools()
+            .iter()
+            .filter(move |t| !tools::HERE_ONLY.contains(&t.name) && !more().any(|m| m.name == t.name));
+        own.chain(more())
     }
 
     fn about(&self) -> String {
@@ -169,7 +173,7 @@ impl Server {
                 "annotations": {
                     "title": title,
                     "readOnlyHint": looks,
-                    "destructiveHint": t.kind == Kind::Change || ["undo", "save_project", "open_project"].contains(&t.name),
+                    "destructiveHint": t.kind == Kind::Change || ["undo", "save_project", "open_project", "save_to_premiere"].contains(&t.name),
                     "idempotentHint": looks,
                     "openWorldHint": false,
                 },

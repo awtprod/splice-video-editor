@@ -159,8 +159,17 @@ impl SpliceApp {
 
     /// Takes in a finished interchange job.
     pub fn take_interchange(&mut self) {
+        // (What was asked for in the chat, or by another program, is the answer there.)
+        if self.agent.converting() {
+            return;
+        }
         let Some(outcome) = self.interchange.as_ref().and_then(|j| j.take()) else { return };
         self.interchange = None;
+        self.interchange_done(outcome);
+    }
+
+    /// Puts what a job produced into the window.
+    pub(crate) fn interchange_done(&mut self, outcome: Outcome) {
         if matches!(outcome, Outcome::TimelineExported(_) | Outcome::TimelineImported(_) | Outcome::ResolveSaved(..)) {
             self.take_timeline_outcome(outcome);
             return;

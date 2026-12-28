@@ -25,6 +25,13 @@ pub enum Then {
     Open(PathBuf),
     OpenDialog,
     NewProject,
+    /// A new project with these settings, without asking for them.
+    New {
+        name: String,
+        width: u32,
+        height: u32,
+        rate: FrameRate,
+    },
     /// Recover the offered recovery file at this index.
     Recover(usize),
     /// Open sequence or timeline `index` of a Premiere or Resolve project.
@@ -921,6 +928,29 @@ impl SpliceApp {
     }
 
     /// New project (asks about unsaved changes first).
+    /// Goes over to these preferences and keeps them.
+    pub(crate) fn use_prefs(&mut self, prefs: Prefs) {
+        self.prefs = prefs;
+        self.source.audio_enabled = self.prefs.audio;
+        self.program.audio.set_enabled(self.prefs.audio);
+        self.program.audio.set_device(self.prefs.audio_device.clone());
+        self.save_prefs();
+    }
+
+    /// Goes over to these shortcuts and keeps them.
+    pub(crate) fn use_keymap(&mut self, map: Keymap, text: String) -> Result<(), String> {
+        self.keymap = Arc::new(map);
+        self.keymap_text = text;
+        let kept = crate::prefs::write_atomic(&self.config_dir.join("keymap.txt"), self.keymap_text.as_bytes());
+        // (They work now; they would be gone at the next start.)
+        kept.map_err(|e| {
+            format!(
+                "The shortcuts are in use now, but could not be saved, so they will be gone when Splice is \
+                 closed: {e}. Apply again to retry."
+            )
+        })
+    }
+
     pub fn ask_new_project(&mut self) {
         self.leave_for(Then::NewProject);
     }
@@ -938,6 +968,9 @@ impl SpliceApp {
             Then::Recover(i) => self.pending.push(Command::Recover(i)),
             Then::OpenForeign(p, i) => self.pending.push(Command::OpenForeign(p, i)),
             Then::ImportTimeline(p) => self.pending.push(Command::ImportTimeline(p)),
+            Then::New { name, width, height, rate } => {
+                self.pending.push(Command::NewProject { name, width, height, rate });
+            }
             Then::NewProject => {
                 let p = self.doc.project();
                 let rate = RATES.iter().position(|(_, n, d)| FrameRate::new(*n, *d) == Some(p.frame_rate)).unwrap_or(0);
@@ -1411,11 +1444,7 @@ impl SpliceApp {
                     ui.horizontal(|ui| {
                         if ui.button("Save").clicked() {
                             let recent = std::mem::take(&mut self.prefs.recent);
-                            self.prefs = Prefs { recent, ..(*p).clone() };
-                            self.source.audio_enabled = self.prefs.audio;
-                            self.program.audio.set_enabled(self.prefs.audio);
-                            self.program.audio.set_device(self.prefs.audio_device.clone());
-                            self.save_prefs();
+                            self.use_prefs(Prefs { recent, ..(*p).clone() });
                             keep = false;
                         }
                         if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -1449,25 +1478,13 @@ impl SpliceApp {
                     ui.horizontal(|ui| {
                         if ui.button("Apply").clicked() {
                             match Keymap::parse(&text) {
-                                Ok(k) => {
-                                    self.keymap = Arc::new(k);
-                                    self.keymap_text = text.clone();
-                                    match crate::prefs::write_atomic(
-                                        &self.config_dir.join("keymap.txt"),
-                                        text.as_bytes(),
-                                    ) {
-                                        Ok(()) => keep = false,
-                                        Err(e) => {
-                                            // (They work now; they would be gone at the next start.)
-                                            let why = format!(
-                                                "The shortcuts are in use now, but could not be saved, so they \
-                                                 will be gone when Splice is closed: {e}. Apply again to retry."
-                                            );
-                                            self.notify_failure(why.clone());
-                                            error = Some(why);
-                                        }
+                                Ok(k) => match self.use_keymap(k, text.clone()) {
+                                    Ok(()) => keep = false,
+                                    Err(why) => {
+                                        self.notify_failure(why.clone());
+                                        error = Some(why);
                                     }
-                                }
+                                },
                                 Err(e) => error = Some(e),
                             }
                         }

@@ -5,6 +5,7 @@
 use serde_json::{Value, json};
 use splice_audio::duck::{BOUNDS, Ducking};
 use splice_audio::level::Target;
+use splice_model::edit::attributes::Attributes;
 use splice_model::edit::captions::{self, CaptionPatch};
 use splice_model::edit::curves::Point;
 use splice_model::edit::ops::{self, Ctx, MarkerPatch, Move, PlaceMode, Placement};
@@ -464,19 +465,22 @@ pub fn tools() -> Vec<Tool> {
             |p, a| format!("Change the colour of {} ({})", these(p, &a["clips"]), changed(&a["changes"], &[])),
         ),
         tool(
-            "copy_grade",
-            "Gives clips the whole colour (and look) of another clip.",
-            object(&[("from", clip()), ("to", clips())], &["from", "to"]),
-            |app, a| {
-                let p = app.doc.project().clone();
-                let (from, to) = (clip_of(&p, &a["from"])?, clips_of(&p, &a["to"])?);
-                let kept = app.colour.clipboard.take();
-                let r = app.run(Command::CopyGrade(from)).and_then(|_| app.run(Command::PasteGrade(to)));
-                app.colour.clipboard = kept;
-                r?;
-                done()
+            "copy_attributes",
+            "Gives clips what another clip has been given: its whole colour and look unless `what` says otherwise.",
+            object(
+                &[
+                    ("from", clip()),
+                    ("to", clips()),
+                    ("what", list(choice(&ATTRIBUTES, "One of them."), 1, 8, "What to copy.")),
+                ],
+                &["from", "to"],
+            ),
+            copy_attributes,
+            |p, a| {
+                let what: Vec<&str> = a["what"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                let what = if what.is_empty() { "color".into() } else { what.join(", ").replace('_', " ") };
+                format!("Copy the {what} of {} to {}", these(p, &a["from"]), these(p, &a["to"]))
             },
-            |p, a| format!("Copy the colour of {} to {}", these(p, &a["from"]), these(p, &a["to"])),
         ),
         tool(
             "balance_color",
@@ -1022,13 +1026,30 @@ pub fn tools() -> Vec<Tool> {
         ),
         tool(
             "switch_angle",
-            "Shows another camera of a multicam clip from a time on (a cut there), or in the whole clip that is there.",
+            "Shows another camera of a multicam clip from a time on (a cut there), or in the whole clip that is there; or says which cameras are heard.",
             object(
-                &[("at", seconds(SECONDS)), ("angle", whole(1, 9, "Which camera.")), ("whole_clip", flag("No cut."))],
-                &["at", "angle"],
+                &[
+                    ("at", seconds(SECONDS)),
+                    ("angle", whole(1, 9, "Which camera.")),
+                    ("whole_clip", flag("No cut.")),
+                    (
+                        "sound",
+                        choice(
+                            &HEARD,
+                            "Whose sound, in every clip of this multicam item: the first camera's, the one shown, all, or always angle's.",
+                        ),
+                    ),
+                ],
+                &["at"],
             ),
             |app, a| {
                 let p = app.doc.project().clone();
+                if a["sound"].is_string() {
+                    return multicam_sound(app, a);
+                }
+                if a["angle"].is_null() {
+                    return Err("Say which camera: angle.".into());
+                }
                 app.doc.editor.time = time_of(&p, &a["at"])?.unwrap_or(Time::ZERO);
                 app.selection.clear();
                 app.doc.editor.selected = None;
@@ -1036,7 +1057,10 @@ pub fn tools() -> Vec<Tool> {
                 app.run(Command::SwitchAngle { angle, cut: a["whole_clip"] != true })?;
                 done()
             },
-            |p, a| format!("Switch to camera {} at {}", a["angle"], at(p, &a["at"])),
+            |p, a| match a["sound"].as_str() {
+                Some(s) => format!("Hear {} in the multicam clip at {}", s.replace('_', " "), at(p, &a["at"])),
+                None => format!("Switch to camera {} at {}", a["angle"], at(p, &a["at"])),
+            },
         ),
         tool(
             "organize_media",
@@ -1159,6 +1183,58 @@ pub(super) fn short(text: &str) -> String {
 
 fn said(v: &Value) -> String {
     short(v.as_str().unwrap_or("?"))
+}
+
+/// Which cameras of a multicam clip are heard.
+const HEARD: [&str; 4] = ["first_camera", "camera_shown", "all_cameras", "this_camera"];
+
+fn multicam_sound(app: &mut SpliceApp, a: &Value) -> Run {
+    use splice_model::schema::AudioMode;
+    let p = app.doc.project().clone();
+    let t = time_of(&p, &a["at"])?.unwrap_or(Time::ZERO);
+    let here = p.clips.iter().filter(|c| c.start <= t && t < c.end());
+    let media = here.filter_map(|c| p.media_of(c)).find(|m| m.multicam.is_some());
+    let media = media.ok_or("There is no multicam clip at that time.")?.id.clone();
+    let angle = a["angle"].as_u64().map(|n| n as u8 - 1);
+    let mode = match a["sound"].as_str() {
+        Some("camera_shown") => AudioMode::Follow,
+        Some("all_cameras") => AudioMode::All,
+        Some("this_camera") if angle.is_none() => return Err("Say which camera: angle.".into()),
+        Some("this_camera") => AudioMode::Fixed,
+        _ => AudioMode::Camera1,
+    };
+    let angle = angle.filter(|_| mode == AudioMode::Fixed);
+    app.run(Command::MulticamAudio { media, mode, angle })?;
+    done()
+}
+
+/// The parts [`Attributes`] has.
+const ATTRIBUTES: [&str; 8] = ["color", "effects", "motion", "opacity", "sound", "speed", "title_style", "camera_raw"];
+
+fn copy_attributes(app: &mut SpliceApp, a: &Value) -> Run {
+    let p = app.doc.project().clone();
+    let (from, to) = (clip_of(&p, &a["from"])?, clips_of(&p, &a["to"])?);
+    let list = a["what"].as_array().cloned().unwrap_or_default();
+    let has = |k: &str| list.iter().any(|w| w == k);
+    if list.is_empty() || (has("color") && list.len() == 1) {
+        let kept = app.colour.clipboard.take();
+        let r = app.run(Command::CopyGrade(from)).and_then(|_| app.run(Command::PasteGrade(to)));
+        app.colour.clipboard = kept;
+        r?;
+        return done();
+    }
+    let what = Attributes {
+        colour: has("color"),
+        effects: has("effects"),
+        motion: has("motion"),
+        opacity: has("opacity"),
+        sound: has("sound"),
+        speed: has("speed"),
+        title: has("title_style"),
+        raw: has("camera_raw"),
+    };
+    app.run(Command::Clip(ClipEdit::AttributesOf(from, to, what)))?;
+    done()
 }
 
 fn add_clip(app: &mut SpliceApp, a: &Value) -> Run {

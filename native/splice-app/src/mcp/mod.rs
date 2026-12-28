@@ -196,6 +196,15 @@ impl Outside {
         matches!(self.now, Some((_, Later::Measuring(w))) if w == what)
     }
 
+    pub(crate) fn converting(&self) -> bool {
+        matches!(self.now, Some((_, Later::Converting(_))))
+    }
+
+    /// Whether what is done just now is done for another program.
+    pub(crate) fn acts(&self) -> bool {
+        self.own.acting
+    }
+
     pub fn is_open(&self) -> bool {
         self.listening.is_some()
     }
@@ -320,7 +329,7 @@ impl SpliceApp {
                 if job.gone.load(Ordering::Acquire) {
                     match later {
                         Later::Measuring(what) => self.stop_measuring(what),
-                        Later::Seen(_) | Later::Exporting(_) => {
+                        Later::Seen(_) | Later::Exporting(_) | Later::Once(..) | Later::Converting(_) => {
                             self.agent.outside.own.acting = false;
                             continue;
                         }
@@ -432,6 +441,8 @@ impl SpliceApp {
             Ok(Did::Importing) => self.agent.outside.now = Some((job, Later::Importing)),
             Ok(Did::Measuring(what)) => self.agent.outside.now = Some((job, Later::Measuring(what))),
             Ok(Did::Exporting(until)) => self.agent.outside.now = Some((job, Later::Exporting(until))),
+            Ok(Did::Once(rx, then)) => self.agent.outside.now = Some((job, Later::Once(rx, then))),
+            Ok(Did::Converting(asked)) => self.agent.outside.now = Some((job, Later::Converting(asked))),
             Err(e) => self.outside_did(&job, Err(e)),
         }
     }
@@ -440,6 +451,10 @@ impl SpliceApp {
         if matches!(job.tool.kind, Kind::Change | Kind::Files) {
             self.doc.editor.end_joined();
             self.agent.outside.own.acting = false;
+            if ["open_project", "open_sequence"].contains(&job.tool.name) {
+                // (Its own doing: no news to it.)
+                self.agent.outside.open = Some((self.generation, self.open_sequence()));
+            }
             if got.is_ok() && self.agent.outside.alone.is_some() {
                 // (The client may end this program at any time.)
                 self.start_autosave();

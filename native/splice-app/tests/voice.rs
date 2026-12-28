@@ -419,3 +419,38 @@ fn a_recording_is_in_its_place_before_the_project_is_left() {
     h.state_mut().run(Command::Quit).unwrap();
     assert!(h.state().close_now && !dir.join("Voice-over 5.wav").exists());
 }
+
+/// The chat prepares a voice-over; it begins and ends with the user's yes, whatever is made at
+/// once, and the chat goes on while it runs.
+#[test]
+fn the_chat_starts_and_stops_a_recording_with_the_users_yes() {
+    use common::stand::{Form, Says, Stand, asks, did, talk_to, told};
+    use serde_json::json;
+    let _serial = serial();
+    let Some((mut h, dir, _, _)) = room("voice-chat", 8) else { return };
+    let voice = |what: serde_json::Value| Says::Answer("", vec![("voice_over", what)]);
+    let stand = Stand::start(
+        Form::Claude,
+        vec![
+            voice(json!({ "action": "prepare", "at": 1.0, "count_in": 0.5, "track": "A2" })),
+            voice(json!({ "action": "start" })),
+            Says::Answer("It is recording. Say stop when you are done.", vec![]),
+            voice(json!({ "action": "stop" })),
+            Says::Answer("", vec![("list_clips", json!({ "track": "A2" }))]),
+            Says::Answer("There it is.", vec![]),
+        ],
+    );
+    talk_to(h.state_mut(), &stand, Form::Claude);
+    h.state_mut().prefs.assistant.at_once = true;
+    let asked = asks(&mut h, "record me from one second on");
+    assert!(asked.iter().any(|a| a.starts_with("Record your voice from")), "{asked:?}");
+    assert!(did(&stand, 0, 0).contains("\"track\":\"A2\""), "{}", did(&stand, 0, 0));
+    assert!(h.state().voice.recording(), "{:?}", told(&stand, 1, 0));
+    step_until(&mut h, "the start", |a| a.voice.rolling());
+    run_for(&mut h, 0.6);
+    let asked = asks(&mut h, "stop");
+    assert_eq!(asked, ["Stop recording your voice"]);
+    let rows = did(&stand, 4, 0);
+    assert!(rows.contains("Voice-over 1.wav") && rows.contains("\"start\":1.0"), "{rows}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

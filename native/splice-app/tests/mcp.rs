@@ -236,11 +236,12 @@ fn both_forms_of_the_protocol_are_spoken() {
         assert_eq!(earlier(&a, "ping", json!({}))["result"], json!({}));
         assert_eq!(earlier(&a, "prompts/list", json!({}))["error"]["code"], -32601);
 
-        // Every tool of the assistant's is offered, and says whether it changes anything.
+        // Every tool of the assistant's but the voice-over is offered, and says whether it changes anything.
         let v = earlier(&a, "tools/list", json!({}));
         let rows = v["result"]["tools"].as_array().expect("tools").clone();
         let names: Vec<_> = rows.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, tools::tools().iter().map(|t| t.name).collect::<Vec<_>>());
+        let here = |n: &&str| !tools::HERE_ONLY.contains(n);
+        assert_eq!(names, tools::tools().iter().map(|t| t.name).filter(here).collect::<Vec<_>>());
         let hints = |n: &str| rows.iter().find(|t| t["name"] == n).unwrap()["annotations"].clone();
         assert_eq!(
             (&hints("list_clips")["readOnlyHint"], &hints("look")["readOnlyHint"]),
@@ -331,8 +332,10 @@ fn a_call_is_an_undo_step_of_its_own_and_pictures_need_leave() {
         assert!(wrong.contains("mode"), "{wrong}");
         let e = call(&a, "delete_clips", json!({ "clips": ["nobody"], "ripple": false })).unwrap_err();
         assert!(e.contains("There is no clip nobody"), "{e}");
-        let e = earlier(&a, "tools/call", json!({ "name": "open_project", "arguments": {} }));
-        assert_eq!(e["error"]["code"], -32602, "which project is open is the user's to say");
+        let e = earlier(&a, "tools/call", json!({ "name": "voice_over", "arguments": { "action": "start" } }));
+        assert_eq!(e["error"]["code"], -32602, "nobody records the user from outside");
+        let e = call(&a, "open_project", json!({})).unwrap_err();
+        assert!(e.contains("save_project first"), "unsaved work is not another program's to drop: {e}");
         let e = call(&a, "look", json!({ "times": [0.5] })).unwrap_err();
         assert!(e.contains("not allowed pictures"), "{e}");
         let v = call(&a, "list_clips", json!({})).expect("clips");

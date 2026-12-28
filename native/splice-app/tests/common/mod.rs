@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 pub mod gui;
+pub mod stand;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};

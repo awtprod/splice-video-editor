@@ -5,16 +5,13 @@
 mod common;
 
 use common::gui::{gpu_app, harness, press, shoot, step_until, type_text};
+use common::stand::{Form, SOON, Says, Stand, app_for, call, clips, talk_to, try_call, with_clips};
 use egui_kittest::kittest::Queryable as _;
 
-use std::io::{Read as _, Write as _};
-use std::net::{TcpListener, TcpStream};
-use std::path::Path;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use splice_app::agent::keys::{Key, Keys, Store};
+use splice_app::agent::keys::{Keys, Store};
 use splice_app::agent::service::Service;
 use splice_app::agent::tools::{self, Did};
 use splice_app::agent::{Entry, Step};
@@ -23,208 +20,6 @@ use splice_app::commands::Command;
 use splice_app::keymap::Action;
 use splice_model::ValidProject;
 use splice_model::schema::Transition;
-
-const SOON: Duration = Duration::from_secs(60);
-
-/// What the stand-in answers next.
-enum Says {
-    /// An answer: words, then calls of tools.
-    Answer(&'static str, Vec<(&'static str, Value)>),
-    /// The same, cut off by the limit on its length.
-    CutOff(&'static str, Vec<(&'static str, Value)>),
-    Status(u16, &'static str),
-    /// The first words, and then nothing more.
-    Hangs(&'static str),
-}
-
-struct Stand {
-    address: String,
-    /// Each request's head and body.
-    asked: Arc<Mutex<Vec<(String, Value)>>>,
-}
-
-impl Stand {
-    fn start(form: Form, script: Vec<Says>) -> Stand {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
-        let address = format!("http://{}", listener.local_addr().expect("its address"));
-        let asked: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
-        let seen = asked.clone();
-        std::thread::spawn(move || {
-            let mut held = Vec::new();
-            for (n, says) in script.into_iter().enumerate() {
-                let (mut s, head, body) = next_request(&listener);
-                seen.lock().unwrap().push((head, body));
-                let (status, text) = match &says {
-                    Says::Status(code, body) => (*code, (*body).to_string()),
-                    Says::Answer(words, calls) => (200, stream(form, n, words, calls, None)),
-                    Says::CutOff(words, calls) => (200, stream(form, n, words, calls, Some("max_tokens"))),
-                    Says::Hangs(words) => {
-                        let all = stream(form, n, words, &[], None);
-                        (200, all[..all.find("content_block_stop").expect("a block")].to_string())
-                    }
-                };
-                let kind = if status == 200 { "text/event-stream" } else { "application/json" };
-                let _ = write!(s, "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\nconnection: close\r\n\r\n{text}");
-                let _ = s.flush();
-                if matches!(says, Says::Hangs(_)) {
-                    held.push(s);
-                }
-            }
-            // (Anything more is a surprise to the test that reads `asked`.)
-            loop {
-                let (_, head, body) = next_request(&listener);
-                seen.lock().unwrap().push((head, body));
-            }
-        });
-        Stand { address, asked }
-    }
-
-    fn asked(&self) -> Vec<(String, Value)> {
-        self.asked.lock().unwrap().clone()
-    }
-
-    /// The answers to the tools in the last request.
-    fn answers(&self) -> Vec<Value> {
-        let asked = self.asked();
-        let last = asked.last().expect("asked").1["messages"].as_array().expect("messages").last().cloned();
-        let content = last.expect("a message")["content"].as_array().cloned().unwrap_or_default();
-        content.into_iter().filter(|c| c["type"] == "tool_result").collect()
-    }
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Form {
-    Claude,
-    Chat,
-}
-
-/// The next request of the application's. (Other programs on a computer look at every port that
-/// opens: what they send is nobody's here.)
-fn next_request(listener: &TcpListener) -> (TcpStream, String, Value) {
-    loop {
-        let (mut s, _) = listener.accept().expect("a connection");
-        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-        let (head, body) = read_request(&mut s);
-        if body.is_object() {
-            return (s, head, body);
-        }
-    }
-}
-
-fn read_request(s: &mut TcpStream) -> (String, Value) {
-    let (mut all, mut buffer) = (Vec::new(), [0u8; 65536]);
-    loop {
-        let n = s.read(&mut buffer).unwrap_or(0);
-        all.extend_from_slice(&buffer[..n]);
-        if let Some(end) = all.windows(4).position(|w| w == b"\r\n\r\n") {
-            let (head, body) = (String::from_utf8_lossy(&all[..end]).to_ascii_lowercase(), &all[end + 4..]);
-            let long = head.lines().find_map(|l| l.strip_prefix("content-length: ")?.trim().parse().ok()).unwrap_or(0);
-            if body.len() >= long || n == 0 {
-                return (head, serde_json::from_slice(body).unwrap_or(Value::Null));
-            }
-        }
-        if n == 0 {
-            return (String::new(), Value::Null);
-        }
-    }
-}
-
-/// An answer as the services stream it.
-fn stream(form: Form, n: usize, words: &str, calls: &[(&str, Value)], stop: Option<&str>) -> String {
-    let mut out = String::new();
-    let mut say = |v: Value| out.push_str(&format!("data: {v}\n\n"));
-    if form == Form::Chat {
-        say(json!({ "choices": [{ "index": 0, "delta": { "role": "assistant", "content": words } }] }));
-        for (i, (name, input)) in calls.iter().enumerate() {
-            let f = json!({ "name": name, "arguments": input.to_string() });
-            let c = json!({ "index": i, "id": format!("call-{n}-{i}"), "type": "function", "function": f });
-            say(json!({ "choices": [{ "index": 0, "delta": { "tool_calls": [c] } }] }));
-        }
-        let why = if calls.is_empty() { "stop" } else { "tool_calls" };
-        say(json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": why }] }));
-        say(json!({ "choices": [], "usage": { "prompt_tokens": 100, "completion_tokens": 10 } }));
-        out.push_str("data: [DONE]\n\n");
-        return out;
-    }
-    say(json!({ "type": "message_start", "message": { "usage": { "input_tokens": 100, "output_tokens": 1 } } }));
-    say(json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text", "text": "" } }));
-    say(json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": words } }));
-    say(json!({ "type": "content_block_stop", "index": 0 }));
-    for (i, (name, input)) in calls.iter().enumerate() {
-        let block = json!({ "type": "tool_use", "id": format!("call-{n}-{i}"), "name": name, "input": {} });
-        say(json!({ "type": "content_block_start", "index": i + 1, "content_block": block }));
-        let d = json!({ "type": "input_json_delta", "partial_json": input.to_string() });
-        say(json!({ "type": "content_block_delta", "index": i + 1, "delta": d }));
-        say(json!({ "type": "content_block_stop", "index": i + 1 }));
-    }
-    let stop = stop.unwrap_or(if calls.is_empty() { "end_turn" } else { "tool_use" });
-    say(json!({ "type": "message_delta", "delta": { "stop_reason": stop }, "usage": { "output_tokens": 10 } }));
-    say(json!({ "type": "message_stop" }));
-    out
-}
-
-/// The application with three clips on V1 (each with its sound), talking to `service`.
-fn app_for(dir: &Path, service: &Stand, form: Form) -> SpliceApp {
-    let mut app = with_clips(dir);
-    talk_to(&mut app, service, form);
-    app
-}
-
-fn talk_to(app: &mut SpliceApp, service: &Stand, form: Form) {
-    app.agent.keys = Keys::with(Store::memory());
-    let s = &mut app.prefs.assistant;
-    s.service = if form == Form::Claude { Service::Claude } else { Service::Other };
-    s.set_address(&service.address);
-    if form == Form::Chat {
-        s.set_model("a-model");
-    }
-    let origin = s.at().expect("an address").origin;
-    let wake = app.agent.wake();
-    app.agent.keys.set(&origin, Key::new("secret-key"), &wake);
-}
-
-/// Three clips of two seconds one after another, with their sound.
-fn with_clips(dir: &Path) -> SpliceApp {
-    let media = common::media(dir);
-    let mut app = common::app(dir);
-    app.run(Command::Import(vec![media.prores.clone(), media.h264, media.tone])).expect("import");
-    common::wait_probes(&mut app);
-    let id = common::media_id(&app, &media.prores);
-    for _ in 0..3 {
-        call(&mut app, "add_clip", json!({ "media": id.as_str(), "mode": "append" }));
-    }
-    app.doc.editor.end_joined();
-    app
-}
-
-fn try_call(app: &mut SpliceApp, name: &str, args: &Value) -> Result<Value, String> {
-    let tool = tools::named(name).unwrap_or_else(|| panic!("no tool {name}"));
-    let args = tools::checked(tool, args)?;
-    let _ = (tool.says)(app.doc.project(), &args);
-    match tools::run(app, tool, &args)? {
-        Did::Said(t) => Ok(serde_json::from_str(&t).unwrap_or(Value::String(t))),
-        Did::Soon(rx) => {
-            let seen = rx.recv_timeout(SOON).expect("an answer")?;
-            Ok(serde_json::from_str(&seen.text).unwrap_or(Value::String(seen.text)))
-        }
-        Did::Importing => {
-            common::wait_probes(app);
-            Ok(Value::Null)
-        }
-        Did::Exporting(_) => panic!("only without a window"),
-        Did::Measuring(..) => panic!("what is measured first has tests of its own"),
-    }
-}
-
-fn call(app: &mut SpliceApp, name: &str, args: Value) -> Value {
-    try_call(app, name, &args).unwrap_or_else(|e| panic!("{name} {args}: {e}"))
-}
-
-fn clips(app: &SpliceApp, track: &str) -> Vec<String> {
-    let mut c: Vec<_> = app.doc.project().clips.iter().filter(|c| c.track.to_string() == track).collect();
-    c.sort_by_key(|c| c.start);
-    c.into_iter().map(|c| c.id.to_string()).collect()
-}
 
 fn undo(app: &mut SpliceApp) {
     app.run(Command::Action(Action::Undo)).expect("undo");
@@ -913,7 +708,7 @@ fn every_editing_tool_does_its_work() {
     has(&c, "/0/color/contrast", json!(105.0));
     has(&c, "/0/color/saturation", json!(110.0));
     assert_eq!(c.pointer("/0/color/exposure").and_then(Value::as_f64).unwrap_or(0.0), 0.0, "{c}");
-    go(&mut app, "copy_grade", json!({ "from": v[1], "to": [v[2]] }));
+    go(&mut app, "copy_attributes", json!({ "from": v[1], "to": [v[2]] }));
     let tones = json!({ "highlights": -30, "vibrance": 20, "grade": { "hueHue": [[0.1, -20], [0.6, 15]], "satSat": [[0, 0.5]] } });
     go(&mut app, "set_color", json!({ "clips": [v[1]], "changes": tones }));
     let c = call(&mut app, "get_clips", json!({ "clips": [v[1]] }));
@@ -1081,8 +876,9 @@ fn every_editing_tool_does_its_work() {
     assert!(refused.borrow().is_empty(), "{:#?}", refused.borrow());
     let all: std::collections::HashSet<&str> =
         tools::tools().iter().filter(|t| t.kind == tools::Kind::Change).map(|t| t.name).collect();
-    // (What is measured first has tests of its own.)
-    used.extend(["balance_color", "normalize_sound", "duck_music"]);
+    // (What is measured first has tests of its own, and tests/assistant_all.rs has the rest.)
+    used.extend(["balance_color", "normalize_sound", "duck_music", "replace_clip", "clipboard"]);
+    used.extend(["set_input_color", "set_camera_raw", "track_motion"]);
     let missing: Vec<_> = all.difference(&used).collect();
     assert!(missing.is_empty(), "not tried here: {missing:?}");
     let _ = std::fs::remove_dir_all(&dir);

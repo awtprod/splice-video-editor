@@ -1193,16 +1193,20 @@ impl SpliceApp {
     /// File > Recover unsaved work…: offers the recovery files of other runs again (those left
     /// with "Decide later"), except one already recovered into the open document.
     pub fn offer_recoveries(&mut self) {
-        let adopted = self.doc.adopted().to_vec();
-        self.recoveries = crate::document::find_recoveries(&self.doc.autosave_dir)
-            .into_iter()
-            .filter(|r| !crate::document::is_own(&r.file) && !adopted.contains(&r.file))
-            .collect();
+        self.find_recoveries();
         if self.recoveries.is_empty() {
             self.notify("There is no unsaved work from another session to recover.");
         } else {
             self.dialog = Some(Dialog::Recover);
         }
+    }
+
+    pub(crate) fn find_recoveries(&mut self) {
+        let adopted = self.doc.adopted().to_vec();
+        self.recoveries = crate::document::find_recoveries(&self.doc.autosave_dir)
+            .into_iter()
+            .filter(|r| !crate::document::is_own(&r.file) && !adopted.contains(&r.file))
+            .collect();
     }
 
     /// Asks before quitting with unsaved changes; quits otherwise.

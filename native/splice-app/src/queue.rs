@@ -364,7 +364,7 @@ impl SpliceApp {
 
     /// Puts a failed or cancelled job back in line, replacing the files that stopped it when
     /// `replace` says so.
-    fn retry(&mut self, i: usize, replace: bool) -> Result<(), String> {
+    pub(crate) fn retry(&mut self, i: usize, replace: bool) -> Result<(), String> {
         // An encoder installed since is found, and one gone or changed since is noticed.
         crate::encoders::forget_stale();
         let writes: Vec<PathBuf> = self.queue.jobs[i].writes().map(Path::to_path_buf).collect();
