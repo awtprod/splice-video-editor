@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::gui::{gpu_app, harness, press, shoot, step_until, type_text};
+use common::gui::{control, gpu_app, harness, press, shoot, step_until, type_text};
 use egui::{Key, Modifiers};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
@@ -58,11 +58,11 @@ fn settle(h: &mut Harness<'_, SpliceApp>) {
 
 /// Brings the control labelled `label` into view and clicks it.
 fn click(h: &mut Harness<'_, SpliceApp>, label: &str) {
-    h.get_by_label(label).scroll_to_me();
+    control(h, label).scroll_to_me();
     for _ in 0..4 {
         h.step();
     }
-    h.get_by_label(label).click();
+    control(h, label).click();
     for _ in 0..3 {
         h.step();
     }

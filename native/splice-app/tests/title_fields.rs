@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::gui::{gpu_app, harness, press, step_until, type_text};
+use common::gui::{control, field, gpu_app, harness, press, step_until, type_text};
 use egui::{Key, Modifiers};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
@@ -64,11 +64,11 @@ fn settle(h: &mut Harness<'_, SpliceApp>) {
 
 /// Brings the control labelled `label` into view and clicks it.
 fn click(h: &mut Harness<'_, SpliceApp>, label: &str) {
-    h.get_by_label(label).scroll_to_me();
+    control(h, label).scroll_to_me();
     for _ in 0..4 {
         h.step();
     }
-    h.get_by_label(label).click();
+    control(h, label).click();
     for _ in 0..3 {
         h.step();
     }
@@ -90,13 +90,13 @@ fn leave(h: &mut Harness<'_, SpliceApp>) {
 #[test]
 fn a_template_is_filled_in_field_by_field() {
     let Some((mut h, id)) = titled("title-fields", Tab::Inspector) else { return };
-    assert!(h.query_by_label("Name").is_none() && h.query_by_label("Text").is_some());
+    assert!(h.query_by_label("Name").is_none() && field(&h, "Text").is_some());
     let before = depth(&h);
     click(&mut h, "Looks");
     click(&mut h, "Name and role");
     assert_eq!(depth(&h), before + 1, "one edit");
     assert_eq!(text(&h, &id), "Your title", "the text stays");
-    assert!(h.query_by_label("Text").is_none(), "its fields are there instead");
+    assert!(field(&h, "Text").is_none(), "its fields are there instead");
     fill(&mut h, "Name", "Ada Lovelace");
     assert_eq!(depth(&h), before + 1, "nothing while typing");
     leave(&mut h);
@@ -116,7 +116,7 @@ fn a_template_is_filled_in_field_by_field() {
     h.state_mut().save_title_look(&clip, "Ours").unwrap();
     click(&mut h, "Looks");
     click(&mut h, "Plain");
-    assert!(style(&h, &id).is_empty() && h.query_by_label("Text").is_some() && h.query_by_label("Role").is_none());
+    assert!(style(&h, &id).is_empty() && field(&h, "Text").is_some() && h.query_by_label("Role").is_none());
     click(&mut h, "Looks");
     click(&mut h, "Ours");
     assert!(h.query_by_label("Role").is_some());
@@ -124,7 +124,7 @@ fn a_template_is_filled_in_field_by_field() {
     h.state_mut().run(Command::SetTitle(id.clone(), Box::new(roll))).unwrap();
     h.step();
     h.step();
-    assert!(h.query_by_label("Role").is_none() && h.query_by_label("Text").is_some(), "a roll has its whole text");
+    assert!(h.query_by_label("Role").is_none() && field(&h, "Text").is_some(), "a roll has its whole text");
 }
 
 #[test]
