@@ -62,6 +62,10 @@ What is not built at all is listed under [What it lacks](../README.md#what-it-la
 - **Stabilisation can go wrong** on plain or lamp-lit walls with someone walking past (tripod mode can
   give black frames), on long pans, and on still shots under changing light. Check stabilised
   clips before you export them.
+- **Splice does not recover when the graphics device is lost**, for instance when the driver is updated or restarts
+  while Splice is open: pictures fail until Splice is started again. Meanwhile, save, quit and reopen the project.
+- **An upgrade on Windows that fails after the old version was removed leaves Splice uninstalled.** Projects and
+  settings stay. Run the installer again.
 - **Sound may glitch** briefly after the sound device stalls or changes, and may be silent for a
   moment after some seeks.
 
