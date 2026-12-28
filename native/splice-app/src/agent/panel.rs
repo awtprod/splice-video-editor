@@ -5,6 +5,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use egui::{Align, Button, Key, KeyboardShortcut, Layout, Modifiers, RichText, TextEdit, Ui};
 
+use super::folders::Touches;
 use super::http::{Address, Failure, list_models};
 use super::keys::{Key as ApiKey, Known};
 use super::service::Service;
@@ -247,18 +248,25 @@ impl SpliceApp {
             return;
         }
         let files = asked.iter().any(|a| a.1);
+        let touched = self.agent.asked_files();
+        let reads = touched.iter().any(|t| matches!(t, Touches::Reads(_)));
+        let writes = touched.iter().any(|t| matches!(t, Touches::Writes(_)));
         let mut word = None;
         ui.add_space(6.0);
         let frame = egui::Frame::new().stroke(egui::Stroke::new(1.0, theme::ACCENT)).corner_radius(6).inner_margin(8);
         let shown = frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.strong(match (files, asked.len()) {
-                (true, _) => "Is this all right with your files?",
+                (true, _) if reads || writes => "Is this all right with your files?",
+                (true, _) => "Is this all right?",
                 (_, 1) => "Make this change?",
                 _ => "Make these changes?",
             });
             for (says, _) in &asked {
                 ui.add(egui::Label::new(format!("• {says}")).wrap());
+            }
+            if reads {
+                ui.add(egui::Label::new(muted("It may then go on reading in that folder in this chat.")).wrap());
             }
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -274,6 +282,13 @@ impl SpliceApp {
                 let all = "Apply all";
                 if !files && ui.button(all).on_hover_text("And do not ask again until this request is done.").clicked()
                 {
+                    word = Some((true, true));
+                }
+                let r = files && writes && {
+                    let r = ui.button("Allow for this chat");
+                    r.on_hover_text("And do not ask again about new files in that folder. A file that is there is never written over.").clicked()
+                };
+                if r {
                     word = Some((true, true));
                 }
                 if ui.button("Skip").clicked() {

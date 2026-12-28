@@ -19,6 +19,7 @@ pub mod deliver;
 pub mod eyes;
 pub mod fields;
 pub mod files;
+pub mod folders;
 pub mod http;
 pub mod keys;
 pub mod look;
@@ -38,6 +39,7 @@ use splice_model::MediaId;
 
 use crate::app::SpliceApp;
 use eyes::Seen;
+use folders::{Folders, Touches};
 use http::{Ask, Asking, Event, Failure, Wake};
 use keys::{Keys, Known};
 use tools::Coming;
@@ -133,6 +135,9 @@ struct Planned {
     /// Its line in the log.
     entry: usize,
     allowed: bool,
+    /// The files it touches, and whether the user is asked about them.
+    files: Touches,
+    asks_files: bool,
     /// It would take back what the request did not make: asked about whatever the user said.
     beyond: bool,
 }
@@ -169,7 +174,7 @@ impl Round {
     /// Whether the user is asked about this one.
     fn asks_about(&self, p: &Planned) -> bool {
         let Ok((tool, _)) = &p.call else { return false };
-        !p.allowed && (tool.kind == Kind::Files || asks(tool) && !self.free || p.beyond)
+        !p.allowed && (p.asks_files || asks(tool) && !self.free || p.beyond)
     }
 }
 
@@ -213,6 +218,8 @@ pub struct Agent {
     stepped: bool,
     /// How many undo steps its changes are: more than one where the user's own came between.
     parts: usize,
+    /// Where it may read, and write new files, without asking again.
+    folders: Folders,
     /// The files on their way in for it.
     pub(crate) coming: Coming,
     /// Why nothing is changed just now.
@@ -285,20 +292,27 @@ impl Agent {
         }
     }
 
-    /// The changes that wait for the user: what each does, and whether it touches files.
+    /// The changes that wait for the user: what each does, and whether it is about files.
     pub fn asked(&self) -> Vec<(&str, bool)> {
-        let Phase::Round(r) = &self.phase else { return Vec::new() };
-        if !r.asks {
-            return Vec::new();
-        }
-        let waits = r.calls.iter().skip(r.answers.len()).filter(|p| r.asks_about(p));
-        waits
-            .filter_map(|p| {
-                let (tool, _) = p.call.as_ref().ok()?;
-                let Entry::Did { says, .. } = &self.log[p.entry] else { return None };
-                Some((says.as_str(), tool.kind == Kind::Files))
-            })
-            .collect()
+        self.waiting().map(|(p, says)| (says, p.asks_files)).collect()
+    }
+
+    /// The files of those.
+    pub(crate) fn asked_files(&self) -> Vec<&Touches> {
+        self.waiting().filter(|(p, _)| p.asks_files).map(|(p, _)| &p.files).collect()
+    }
+
+    fn waiting(&self) -> impl Iterator<Item = (&Planned, &str)> {
+        let round = match &self.phase {
+            Phase::Round(r) if r.asks => Some(r),
+            _ => None,
+        };
+        round.into_iter().flat_map(|r| r.calls.iter().skip(r.answers.len()).filter(|p| r.asks_about(p))).filter_map(
+            |p| match &self.log[p.entry] {
+                Entry::Did { says, .. } => Some((p, says.as_str())),
+                _ => None,
+            },
+        )
     }
 
     /// Forgets the chat.
@@ -313,6 +327,7 @@ impl Agent {
         self.seen = None;
         self.theirs = false;
         self.arriving = false;
+        self.folders = Folders::default();
     }
 
     fn note(&mut self, text: impl Into<String>, error: bool) {
@@ -571,7 +586,8 @@ impl SpliceApp {
     }
 
     /// The user's word on the changes shown: made, or (`false`) skipped. `all`: nor are the
-    /// other changes of this request asked about.
+    /// other changes of this request asked about, or, with files among them, new files in the
+    /// same folders in this chat.
     pub fn answer_assistant(&mut self, make: bool, all: bool) {
         let open = self.open_sequence();
         let Phase::Round(r) = &mut self.agent.phase else { return };
@@ -584,7 +600,7 @@ impl SpliceApp {
         if make && self.agent.open != open {
             return self.other_sequence();
         }
-        let edits = shown.iter().any(|i| r.calls[*i].call.as_ref().is_ok_and(|(t, _)| t.kind != Kind::Files));
+        let edits = shown.iter().any(|i| !r.calls[*i].asks_files);
         let stale = edits && !Arc::ptr_eq(&r.state, self.doc.editor.state());
         if make && stale {
             // (Its times and clips may be others by now, and it is another change than was shown.)
@@ -598,9 +614,13 @@ impl SpliceApp {
             return self.ask_assistant();
         }
         if make {
-            self.agent.all_allowed |= all;
+            self.agent.all_allowed |= all && !shown.iter().any(|i| r.calls[*i].asks_files);
             for i in shown {
-                r.calls[i].allowed = true;
+                let p = &mut r.calls[i];
+                p.allowed = true;
+                if let (Ok((tool, _)), true) = (&p.call, p.asks_files) {
+                    self.agent.folders.allow(tool, &p.files, all);
+                }
             }
             return;
         }
@@ -776,7 +796,12 @@ impl SpliceApp {
                 }
             };
             self.agent.log.push(Entry::Did { says, step: Step::Waiting });
-            out.push(Planned { id: c.id, call, entry: self.agent.log.len() - 1, allowed: false, beyond: false });
+            let files = match &call {
+                Ok((tool, a)) => folders::touches(tool, a, self.doc.base_dir()),
+                Err(_) => Touches::Nothing,
+            };
+            let entry = self.agent.log.len() - 1;
+            out.push(Planned { id: c.id, call, entry, allowed: false, files, asks_files: false, beyond: false });
         }
         let state = self.doc.editor.state().clone();
         Round { calls: out, answers: Vec::new(), later: None, asks: false, free: false, state }
@@ -838,7 +863,14 @@ impl SpliceApp {
             // (Its own step is the one that an undo takes back now.)
             let own = self.agent.stepped && self.doc.editor.at_joined() && args["steps"].as_u64().unwrap_or(1) == 1;
             r.calls[at].beyond = tool.name == "undo" && args["what"] != "redo" && !own;
+            let about_files = |p: &Planned| {
+                p.call.as_ref().is_ok_and(|(tool, a)| !p.allowed && !self.agent.folders.cover(tool, a, &p.files))
+            };
+            r.calls[at].asks_files = about_files(&r.calls[at]);
             if r.asks_about(&r.calls[at]) {
+                for p in &mut r.calls[at + 1..] {
+                    p.asks_files = about_files(p);
+                }
                 (r.asks, r.state) = (true, self.doc.editor.state().clone());
                 return;
             }

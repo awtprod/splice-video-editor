@@ -607,6 +607,8 @@ fn what_it_brings_in_and_places_is_one_step() {
     assert!(ValidProject::ptr_eq(app.doc.project(), &before));
 
     // Stopped while they come in, they come all the same, as one step of that request.
+    // (A new chat: in the old one the folder was allowed.)
+    app.agent.new_chat();
     app.tell_assistant("Again.", false).expect("sent");
     app.wait_assistant(SOON);
     app.answer_assistant(true, false);

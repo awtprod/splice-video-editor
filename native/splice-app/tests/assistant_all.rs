@@ -431,3 +431,45 @@ fn the_window_and_the_preferences_are_set() {
     assert!(!a.agent.log().contains(&splice_app::agent::Entry::Changed), "no step to undo");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A folder is asked about once in a chat; new files each time, until the user says otherwise with
+/// the button; and a new chat begins with nothing allowed.
+#[test]
+fn a_folder_is_asked_about_once_in_a_chat() {
+    let dir = common::scratch("all-folders");
+    let media = common::media(&dir);
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut app = common::app(&dir);
+    let list = |f: &str| ("export_markers", json!({ "path": out.join(f) }));
+    let mut calls = script(vec![
+        ("import_files", json!({ "paths": [media.prores] })),
+        ("import_files", json!({ "paths": [media.h264] })),
+        ("find_files", json!({ "folder": dir })),
+        ("add_marker", json!({ "at": 0.0, "name": "One" })),
+        list("1.csv"),
+        list("2.csv"),
+    ]);
+    calls.extend(script(vec![list("3.csv"), list("4.csv"), list("4.csv")]));
+    calls.extend(script(vec![list("5.csv")]));
+    let stand = Stand::start(Form::Claude, calls);
+    talk_to(&mut app, &stand, Form::Claude);
+    app.prefs.assistant.at_once = true;
+    app.show_assistant();
+    let mut h = window(app);
+    let asked = asks(&mut h, "bring them in");
+    assert_eq!(asked.len(), 3, "the folder once, each new file: {asked:?}");
+    assert!(asked[0].starts_with("Import camera-a.mov") && asked[1].contains("1.csv") && asked[2].contains("2.csv"));
+    h.state_mut().tell_assistant("more lists", false).unwrap();
+    step_until(&mut h, "the question", |a| !a.agent.asked().is_empty());
+    (0..3).for_each(|_| h.step());
+    h.get_by_role_and_label(Role::Button, "Allow for this chat").click();
+    h.step();
+    assert_eq!(until_idle(&mut h), Vec::<String>::new());
+    assert!(out.join("3.csv").is_file() && out.join("4.csv").is_file());
+    let (again, failed) = told(&stand, 9, 0);
+    assert!(failed, "nothing is written over: {again}");
+    h.state_mut().agent.new_chat();
+    assert_eq!(asks(&mut h, "one more").len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
