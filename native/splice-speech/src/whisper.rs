@@ -112,7 +112,9 @@ unsafe extern "C" fn stopped(flag: *mut c_void) -> bool {
 /// hears, which it leaves out otherwise.
 fn before(language: Option<&str>) -> &'static str {
     match language {
-        Some("en") | None => "Um, so, uh, I was, um, thinking, you know, like, uh, hmm. Er, well, um, yeah, uh, I mean, ah, right.",
+        Some("en") | None => {
+            "Um, so, uh, I was, um, thinking, you know, like, uh, hmm. Er, well, um, yeah, uh, I mean, ah, right."
+        }
         Some("de") => "Ähm, also, äh, ich habe, ähm, gedacht, äh, hm. Ja, ähm, genau, äh.",
         Some("fr") => "Euh, donc, euh, je, euh, pensais, hum. Ben, euh, oui, euh, voilà.",
         Some("es") => "Eh, pues, eh, yo, em, pensaba, mmm. Este, eh, sí, em, bueno.",
@@ -173,7 +175,11 @@ impl Recogniser for Whisper {
                 let d = t.token_data();
                 let (from, to) = if self.timed && d.t_dtw >= 0 {
                     let to = d.t_dtw as f64 / 100.0;
-                    let from = if first { ended.unwrap_or(0.0).max(s.start_timestamp() as f64 / 100.0) } else { ended.unwrap_or(0.0) };
+                    let from = if first {
+                        ended.unwrap_or(0.0).max(s.start_timestamp() as f64 / 100.0)
+                    } else {
+                        ended.unwrap_or(0.0)
+                    };
                     (from.min(to), to)
                 } else {
                     (d.t0 as f64 / 100.0, d.t1 as f64 / 100.0)

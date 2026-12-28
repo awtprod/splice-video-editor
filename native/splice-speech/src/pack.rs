@@ -52,6 +52,33 @@ impl Piece {
         let step = (t * STEPS as f64).max(0.0) as usize;
         *self.parts.iter().rev().find(|p| p.at <= step).unwrap_or(&self.parts[0])
     }
+
+    /// Where a step of the piece is in the file, ms.
+    pub fn file_ms(&self, step: usize) -> u32 {
+        let p = self.parts.iter().rev().find(|p| p.at <= step).unwrap_or(&self.parts[0]);
+        ((step - p.at + p.file) * 1000 / STEPS) as u32
+    }
+
+    /// The stretches (in steps) of this piece alone, with silence between them; `None` if there are
+    /// none.
+    pub fn only(&self, stretches: &[(usize, usize)]) -> Option<Piece> {
+        const AROUND: usize = 8;
+        const BETWEEN: usize = 40;
+        let mut out = Piece { sound: Vec::new(), parts: Vec::new(), level: Vec::new(), quiet: self.quiet };
+        for &(a, b) in stretches {
+            let part = self.parts.iter().rev().find(|p| p.at <= a)?;
+            let (from, to) = (a.saturating_sub(AROUND).max(part.at), (b + AROUND).min(part.at + part.len));
+            if out.level.len() + BETWEEN + to - from > LONGEST * STEPS {
+                break;
+            }
+            out.level.resize(out.level.len() + BETWEEN, -120.0);
+            out.parts.push(Part { file: part.file + from - part.at, at: out.level.len(), len: to - from });
+            out.level.extend_from_slice(&self.level[from..to]);
+            out.sound.resize((out.level.len() + from - to) * STEP, 0.0);
+            out.sound.extend_from_slice(&self.sound[from * STEP..to * STEP]);
+        }
+        (!out.parts.is_empty()).then_some(out)
+    }
 }
 
 /// Cuts a sound into pieces, from its beginning to its end.

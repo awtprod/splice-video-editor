@@ -45,7 +45,10 @@ impl std::fmt::Display for Error {
         match self {
             Error::Io(e) => write!(f, "{e}"),
             Error::Sound(e) => write!(f, "the sound could not be read: {e}"),
-            Error::NoModel => write!(f, "that file is no speech model: it has to be one of Whisper's, in whisper.cpp's format (ggml-….bin)"),
+            Error::NoModel => write!(
+                f,
+                "that file is no speech model: it has to be one of Whisper's, in whisper.cpp's format (ggml-….bin)"
+            ),
             Error::Model(e) => write!(f, "the speech model did not work: {e}"),
             Error::Processor => write!(f, "this computer's processor has no AVX2, which speech to text needs"),
             Error::Stopped => write!(f, "it was stopped"),
@@ -111,32 +114,63 @@ pub trait Recogniser: Send {
     fn hear(&mut self, sound: &[f32], language: Option<&str>, stop: &AtomicBool) -> Result<Heard, Error>;
 }
 
-/// The words of a sound. `tell` is given how far it is, in seconds, and the words so far.
+/// What is heard in a file.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Listened {
+    pub language: Option<String>,
+    pub words: Vec<Word>,
+    /// Where something else is heard (laughter, music, a noise), ms.
+    pub sounds: Vec<(u32, u32)>,
+}
+
+/// Hesitations heard on the second listen are taken for that from this confidence on.
+const SURE: f32 = 0.3;
+/// Shorter noises are not noted, ms.
+const NOISE: u32 = 300;
+
+/// The words of a sound. `tell` is given how far it is, in seconds, and what was heard so far.
 pub fn transcribe(
     sound: &mut dyn Sound,
     with: &mut dyn Recogniser,
     language: Option<&str>,
     stop: &AtomicBool,
-    tell: &mut dyn FnMut(f64, &[Word]),
-) -> Result<(Option<String>, Vec<Word>), Error> {
+    tell: &mut dyn FnMut(f64, &Listened),
+) -> Result<Listened, Error> {
     let mut packer = pack::Packer::new(sound);
-    let mut language = language.map(str::to_string);
-    let mut all: Vec<Word> = Vec::new();
+    let mut out = Listened { language: language.map(str::to_string), ..Default::default() };
     loop {
         if stop.load(Ordering::Relaxed) {
             return Err(Error::Stopped);
         }
-        let Some(piece) = packer.next()? else { return Ok((language, all)) };
-        let heard = with.hear(&piece.sound, language.as_deref(), stop)?;
-        let new = words::placed(&heard.words, &piece);
-        if language.is_none() && !new.is_empty() {
-            language = heard.language;
+        let Some(piece) = packer.next()? else { return Ok(out) };
+        let heard = with.hear(&piece.sound, out.language.as_deref(), stop)?;
+        let (mut new, unwritten) = words::placed(&heard.words, &piece);
+        // Whisper leaves out most hesitations of somebody who speaks haltingly. Alone, it hears them.
+        if let Some(rest) = piece.only(&unwritten) {
+            let again = with.hear(&rest.sound, heard.language.as_deref().or(out.language.as_deref()), stop)?;
+            let (more, _) = words::placed(&again.words, &rest);
+            new.extend(more.into_iter().filter(|w| words::hesitation(&w.text) && w.confidence >= SURE));
+            new.sort_by_key(|w| w.from);
         }
-        let after = all.last().map_or(0, |w| w.to);
-        all.extend(new.into_iter().filter(|w| w.from >= after));
-        if all.len() > words::MOST {
+        for (a, b) in unwritten {
+            let (a, b) = (piece.file_ms(a), piece.file_ms(b));
+            if b >= a + NOISE && !new.iter().any(|w| w.from < b && w.to > a) {
+                out.sounds.push((a, b));
+            }
+        }
+        if out.language.is_none() && !new.is_empty() {
+            out.language = heard.language;
+        }
+        let mut last = out.words.last().map_or(0, |w| w.to);
+        for w in new {
+            if w.from >= last {
+                last = w.to;
+                out.words.push(w);
+            }
+        }
+        if out.words.len().max(out.sounds.len()) > words::MOST {
             return Err(Error::Sound(format!("there are more than {} words in it", words::MOST)));
         }
-        tell(packer.done(), &all);
+        tell(packer.done(), &out);
     }
 }

@@ -30,4 +30,4 @@ splice-engine splice-media splice-player splice-testmedia
 splice-render splice-raw splice-braw splice-braw-standin splice-cli splice-audio
 
 [model]
-splice-model splice-aaf splice-nleprojects splice-interchange
+splice-model splice-aaf splice-nleprojects splice-interchange splice-speech

@@ -28,10 +28,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut sound = File(std::io::BufReader::new(std::fs::File::open(&args[1])?));
     let began = std::time::Instant::now();
     let language = args.get(2).map(String::as_str);
-    let mut tell = |_: f64, _: &[splice_speech::Word]| ();
-    let (language, words) = splice_speech::transcribe(&mut sound, &mut with, language, &AtomicBool::new(false), &mut tell)?;
-    eprintln!("{} words, {language:?}, in {:.1} s", words.len(), began.elapsed().as_secs_f64());
-    for w in words {
+    let mut tell = |_: f64, _: &splice_speech::Listened| ();
+    let got = splice_speech::transcribe(&mut sound, &mut with, language, &AtomicBool::new(false), &mut tell)?;
+    eprintln!("{} words, {:?}, in {:.1} s", got.words.len(), got.language, began.elapsed().as_secs_f64());
+    for w in got.words {
         println!("{}", serde_json::json!({ "from": w.from, "to": w.to, "text": w.text, "confidence": w.confidence }));
     }
     Ok(())

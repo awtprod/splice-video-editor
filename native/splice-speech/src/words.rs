@@ -48,9 +48,11 @@ fn about(text: &str) -> f64 {
     (8.0 + 7.0 * text.chars().filter(|c| c.is_alphanumeric()).count() as f64).clamp(15.0, 90.0)
 }
 
-/// A piece's words in the file, each with its ends where they are heard.
-pub fn placed(heard: &[HeardWord], piece: &Piece) -> Vec<Word> {
+/// A piece's words in the file, each with its ends where they are heard; and the stretches of the
+/// piece (in steps) where something is heard that no word was written for.
+pub fn placed(heard: &[HeardWord], piece: &Piece) -> (Vec<Word>, Vec<(usize, usize)>) {
     let words: Vec<HeardWord> = spoken(heard);
+    let mut taken: Vec<(usize, usize)> = Vec::with_capacity(words.len());
     let len = piece.level.len();
     let steps = |t: f64| if t.is_finite() { (t * STEPS as f64).clamp(0.0, len as f64) } else { 0.0 };
     // A moment that is surely in the word: near its end, for there may be a pause before it.
@@ -68,15 +70,16 @@ pub fn placed(heard: &[HeardWord], piece: &Piece) -> Vec<Word> {
         let from = begin.take().unwrap_or_else(|| starts(piece, low, here, w));
         let next = words.get(i + 1).filter(|n| part_of(n) == part);
         let to = match next {
-            None => ends(piece, here, high, w),
+            None => ends(piece, here, high, ended(w, from)),
             Some(n) => {
                 let there = (middle(n) as usize).clamp(here, high.saturating_sub(1));
-                let (to, then) = between(piece, here, there, w, n);
+                let (to, then) = between(piece, here, there, ended(w, from), n);
                 begin = Some(then);
                 to
             }
         };
         let to = to.max(from + SHORTEST).min(high.max(from + SHORTEST));
+        taken.push((from, to));
         let loudest = piece.level.get(from..to.min(len)).unwrap_or_default().iter().copied().fold(f32::MIN, f32::max);
         // (Words that are heard where nothing is, are invented.)
         if loudest < piece.quiet || w.text.len() > LONGEST {
@@ -85,7 +88,45 @@ pub fn placed(heard: &[HeardWord], piece: &Piece) -> Vec<Word> {
         let ms = |s: usize| ((s - part.at + part.file) * 1000 / STEPS) as u32;
         let from = ms(from).max(out.last().map_or(0, |l| l.to));
         let to = ms(to).max(from + 10);
-        out.push(Word { from, to, text: w.text.clone(), confidence: w.confidence.clamp(0.0, 1.0), glued: w.glued && !out.is_empty() });
+        out.push(Word {
+            from,
+            to,
+            text: w.text.clone(),
+            confidence: w.confidence.clamp(0.0, 1.0),
+            glued: w.glued && !out.is_empty(),
+        });
+    }
+    (out, untaken(piece, &taken))
+}
+
+/// Where a word ends, steps: as it was said, unless it would have to be spoken very slowly (a
+/// hesitation after it is easily taken for its end).
+fn ended(w: &HeardWord, from: usize) -> f64 {
+    (w.to * STEPS as f64).min(from as f64 + 1.6 * about(&w.text))
+}
+
+/// The shortest sound that may be a word nobody wrote, steps.
+const SOUND: usize = 12;
+
+/// The stretches of a piece that are not quiet and not in `taken` (which is in order).
+fn untaken(piece: &Piece, taken: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for part in &piece.parts {
+        let (mut at, high) = (part.at, part.at + part.len);
+        let inside = taken.iter().copied().filter(|t| t.0 < high && t.1 > part.at);
+        for (from, to) in inside.chain([(high, high)]) {
+            if from > at {
+                let mut a = at;
+                for q in quiets(piece, at, from).into_iter().chain([(from, from)]) {
+                    let loud = piece.level[a..q.0].iter().filter(|l| **l >= piece.quiet).count();
+                    if loud >= SOUND {
+                        out.push((a, q.0));
+                    }
+                    a = q.1;
+                }
+            }
+            at = at.max(to);
+        }
     }
     out
 }
@@ -114,10 +155,24 @@ fn starts(piece: &Piece, low: usize, here: usize, w: &HeardWord) -> usize {
     near.map_or(low, |q| q.1)
 }
 
-fn ends(piece: &Piece, here: usize, high: usize, w: &HeardWord) -> usize {
-    let to = w.to * STEPS as f64;
+fn ends(piece: &Piece, here: usize, high: usize, to: f64) -> usize {
     let near = quiets(piece, here, high).into_iter().min_by(|a, b| off(a.0, to).total_cmp(&off(b.0, to)));
-    near.map_or(high, |q| q.0)
+    let end = near.map_or(high, |q| q.0);
+    if end as f64 > to + LATE { dip(piece, here, high, to) } else { end }
+}
+
+/// How much later than expected the quiet after a word may begin, steps: past that, something else
+/// was said without a pause.
+const LATE: f64 = 25.0;
+
+/// The quietest moment near `at`, within `from..to`.
+fn dip(piece: &Piece, from: usize, to: usize, at: f64) -> usize {
+    const NEAR: f64 = 15.0;
+    let at = at.clamp(from as f64, to as f64);
+    let low = (at - NEAR).max(from as f64) as usize;
+    let high = (at + NEAR).min(to as f64) as usize;
+    let sum = |i: usize| piece.level[i.saturating_sub(1)..(i + 2).min(piece.level.len())].iter().sum::<f32>();
+    (low + 1..high).min_by(|a, b| sum(*a).total_cmp(&sum(*b))).unwrap_or(low)
 }
 
 fn off(step: usize, from: f64) -> f64 {
@@ -131,25 +186,51 @@ fn guessed(w: &HeardWord) -> f64 {
 }
 
 /// Where one word ends and the next begins.
-fn between(piece: &Piece, here: usize, there: usize, w: &HeardWord, next: &HeardWord) -> (usize, usize) {
-    let (to, then) = (w.to * STEPS as f64, guessed(next));
+fn between(piece: &Piece, here: usize, there: usize, to: f64, next: &HeardWord) -> (usize, usize) {
+    let then = guessed(next);
     let quiet = quiets(piece, here, there);
-    let end = quiet.iter().position(|q| {
-        off(q.0, to) <= quiet.iter().map(|o| off(o.0, to)).fold(f64::MAX, f64::min)
-    });
+    let end = quiet.iter().position(|q| off(q.0, to) <= quiet.iter().map(|o| off(o.0, to)).fold(f64::MAX, f64::min));
     if let Some(end) = end {
         let rest = &quiet[end..];
         let begin = rest.iter().min_by(|a, b| off(a.1, then).total_cmp(&off(b.1, then))).unwrap_or(&rest[0]);
-        return (quiet[end].0, begin.1);
+        let ended = quiet[end].0;
+        return (if ended as f64 > to + LATE { dip(piece, here, ended, to) } else { ended }, begin.1);
     }
     // They run into each other: the quietest moment, not far from where the one is said to end.
-    const NEAR: f64 = 15.0;
-    let middle = to.clamp(here as f64, there as f64);
-    let low = ((middle - NEAR).max(here as f64)) as usize;
-    let high = ((middle + NEAR).min(there as f64)) as usize;
-    let sum = |i: usize| piece.level[i.saturating_sub(1)..(i + 2).min(piece.level.len())].iter().sum::<f32>();
-    let at = (low + 1..high).min_by(|a, b| sum(*a).total_cmp(&sum(*b))).unwrap_or(low);
+    let at = dip(piece, here, there, to);
     (at, at)
+}
+
+/// Whether a word is a hesitation, in the languages whose are known: what is said while thinking,
+/// and means nothing.
+pub fn hesitation(text: &str) -> bool {
+    let p = plain(text);
+    // (However long it is drawn out.)
+    let mut short: Vec<char> = p.chars().collect();
+    short.dedup();
+    let short: String = short.into_iter().collect();
+    matches!(
+        short.as_str(),
+        "um" | "uh"
+            | "uhm"
+            | "umh"
+            | "er"
+            | "erm"
+            | "ehm"
+            | "em"
+            | "hm"
+            | "hem"
+            | "äh"
+            | "ähm"
+            | "öh"
+            | "öhm"
+            | "euh"
+            | "euhm"
+            | "ãh"
+            | "eh"
+            | "ah"
+            | "mh"
+    )
 }
 
 /// The words without what is no speech: `[Music]`, `(laughs)`, `♪`, and a phrase that a
