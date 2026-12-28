@@ -722,6 +722,14 @@ pub fn premiere_reads_back(bytes: &[u8]) -> Result<()> {
 /// `.drp` may seed the save (`drpSeed`) and, optionally, the time new media are stamped with
 /// (`now`, seconds since 1970). A refusal names the reference's exception class.
 pub fn resolve_save(input: &Json) -> std::result::Result<Json, crate::resolve::writer::SaveError> {
+    resolve_save_with(input, Default::default())
+}
+
+/// The same with hooks at its steps: an error of one stops the save there, with nothing placed.
+pub fn resolve_save_with(
+    input: &Json,
+    hooks: crate::resolve::writer::Hooks,
+) -> std::result::Result<Json, crate::resolve::writer::SaveError> {
     use crate::resolve::writer::SaveError;
     let path = |v: Option<&Json>| v.and_then(Json::as_str).filter(|s| !s.is_empty()).map(PathBuf::from);
     let originals = input.get("originals");
@@ -745,7 +753,7 @@ pub fn resolve_save(input: &Json) -> std::result::Result<Json, crate::resolve::w
         // Only an explicit `true`: the reference has no converter unless its caller passes one.
         drp_seed: input.get("drpSeed") == Some(&Json::Bool(true)),
         now,
-        hooks: Default::default(),
+        hooks,
     };
     crate::resolve::save::run(input.get("payload").unwrap_or(&Json::Null), &ctx)
 }

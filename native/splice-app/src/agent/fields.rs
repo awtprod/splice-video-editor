@@ -14,7 +14,10 @@ use crate::grade::prop_named;
 /// A field with a keyframeable property's range.
 fn prop(name: &str, about: &str) -> Value {
     let p = prop_named(name).expect("a property");
-    let about = format!("{about} {} changes nothing.", p.neutral);
+    let about = match p.neutral {
+        0.0 => about.to_string(),
+        n => format!("{about} {n} changes nothing."),
+    };
     or_null(number(p.min, p.max, &about))
 }
 
@@ -514,22 +517,37 @@ pub fn sound() -> Value {
     )
 }
 
-/// How a title or the captions look: [`STYLE`]. A roll's and the lines' own are left to the user.
+/// How a title looks: [`STYLE`]. A roll's and the lines' own are left to the user.
 pub fn title_style() -> Value {
+    style(STYLE.iter())
+}
+
+/// How the captions look: a title's keys but for its place and movement, and their own.
+pub fn caption_style() -> Value {
+    style(splice_model::edit::caption_style::keys())
+}
+
+fn style(keys: impl Iterator<Item = &'static (&'static str, Rule, &'static str)>) -> Value {
     let mut fields: Vec<(&str, Value)> = Vec::new();
-    for (key, rule, what) in &STYLE {
+    for (key, rule, what) in keys {
         let about = match *key {
             "fontFamily" => "A typeface installed on this computer.".into(),
             "fontSize" => "Percent of the frame's height; 8 is large, 5 is usual.".into(),
             "x" => "Where the lines are anchored, percent of the frame's width; 50 is the middle.".into(),
             "y" => "The middle of the lines, percent of the frame's height; 78 is a lower third, 50 the middle.".into(),
+            "captionMargin" => "How far from that edge, percent of the frame's height.".into(),
+            "captionChars" => "Characters to a line before it wraps.".into(),
             "motion" => "\"roll\" for credits, or a crawl; null for none.".into(),
+            "color" => "Like #ffcc00.".into(),
+            _ if matches!(rule, Rule::Colour(_)) => String::new(),
+            // (The name says it.)
+            _ if !key.starts_with("motion") => String::new(),
             _ => format!("Sets {what}."),
         };
         let v = match rule {
             Rule::Family => text(&about),
             Rule::Number(min, max, _) => number(*min, *max, &about),
-            Rule::Colour(_) => text(&format!("{about} Like #ffcc00.")),
+            Rule::Colour(_) => text(&about),
             Rule::Choice(of) => choice(of, &about),
             Rule::Flag(_) => flag(&about),
             Rule::Lines => continue,
@@ -541,8 +559,19 @@ pub fn title_style() -> Value {
 
 /// A title style's fields as a change takes them.
 pub fn style_values(v: &Value) -> Vec<(&'static str, Value)> {
-    let Some(o) = v.as_object() else { return Vec::new() };
-    STYLE.iter().filter_map(|(k, ..)| Some((*k, o.get(*k)?.clone()))).collect()
+    given(STYLE.iter(), v)
+}
+
+/// The captions' as a change takes them.
+pub fn caption_values(v: &Value) -> Vec<(&'static str, Value)> {
+    given(splice_model::edit::caption_style::keys(), v)
+}
+
+fn given(
+    keys: impl Iterator<Item = &'static (&'static str, Rule, &'static str)>,
+    v: &Value,
+) -> Vec<(&'static str, Value)> {
+    keys.filter_map(|(k, ..)| Some((*k, v.get(*k)?.clone()))).collect()
 }
 
 /// `v` without what is only for the program, or too much to read: a look's samples, and what a

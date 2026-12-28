@@ -25,17 +25,21 @@ pub fn places() -> Vec<Place> {
         .filter(|h| !h.is_empty())
         .map(PathBuf::from);
     if let Some(home) = &home {
-        let user_dirs = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".config"))
-            .join("user-dirs.dirs");
-        let text = std::fs::read_to_string(user_dirs).unwrap_or_default();
-        out.extend(standard_places(home, &text).into_iter().filter(|p| p.path.is_dir()));
+        out.extend(home_places(home).into_iter().filter(|p| p.path.is_dir()));
     }
     out.extend(resolve_projects(home.as_deref()));
     out.extend(volumes());
     out
+}
+
+/// [`standard_places`] of this computer.
+pub fn home_places(home: &Path) -> Vec<Place> {
+    let user_dirs = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"))
+        .join("user-dirs.dirs");
+    standard_places(home, &std::fs::read_to_string(user_dirs).unwrap_or_default())
 }
 
 /// The label of the place that is this computer's DaVinci Resolve project library.

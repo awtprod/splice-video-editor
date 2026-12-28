@@ -1,0 +1,336 @@
+//! The tools that make video files: an export with everything the export dialog sets, and the
+//! render queue it goes to.
+
+use std::path::PathBuf;
+use std::sync::mpsc::channel;
+
+use serde_json::{Value, json};
+use splice_model::edit::captions::CaptionFile;
+
+use super::files::{path_of, shown};
+use super::schema::{choice, flag, list, number, object, or_null, text, whole};
+use super::tools::{Did, Kind, Tool};
+use crate::app::SpliceApp;
+use crate::export::{Colour, ExportSettings, Mixdown, Span};
+use crate::queue::State;
+use crate::recipe::{self, VideoRate};
+
+/// The exports by a short name, in the order of [`recipe::PRESETS`].
+const PRESETS: [&str; 4] = ["youtube_1080p", "youtube_4k", "review_copy", "prores_master"];
+const COLOURS: [(&str, Colour); 6] = [
+    ("as_sources", Colour::Source),
+    ("rec709", Colour::Rec709),
+    ("rec709_full", Colour::Rec709Full),
+    ("rec601", Colour::Rec601),
+    ("hdr_pq", Colour::Pq),
+    ("hdr_hlg", Colour::Hlg),
+];
+const SOUNDS: [(&str, Mixdown); 5] = [
+    ("stereo", Mixdown::Stereo),
+    ("5.1", Mixdown::Surround51),
+    ("5.1_to_stereo", Mixdown::Downmix51),
+    ("mono", Mixdown::Mono),
+    ("none", Mixdown::None),
+];
+
+/// What a word of a list stands for.
+fn meant<T: Copy>(list: &[(&str, T)], v: &Value) -> Option<T> {
+    list.iter().find(|(name, _)| *v == *name).map(|(_, t)| *t)
+}
+
+pub fn tools() -> Vec<Tool> {
+    let formats: Vec<&str> = crate::export::PRESETS.iter().map(|f| f.0).collect();
+    vec![
+        Tool {
+            name: "export_video",
+            kind: Kind::Files,
+            about: "Exports the sequence to a new video file, in the render queue; it goes on in the background, and get_project says how far it is. Begin with a preset, or a format, and give what is to be different. An encoder that is missing on this computer is said, with how to get one.",
+            schema: object(
+                &[
+                    (
+                        "preset",
+                        choice(
+                            &PRESETS,
+                            "youtube_1080p and youtube_4k are H.264 for online video, review_copy is small, prores_master is for further work.",
+                        ),
+                    ),
+                    ("format", choice(&formats, "Instead of a preset, or in place of its own.")),
+                    (
+                        "path",
+                        text(
+                            "The new file, its whole path. Its ending follows the format. Beside the project if not given.",
+                        ),
+                    ),
+                    ("width", whole(16, 8192, "As the sequence or the preset if not given; even.")),
+                    ("height", whole(16, 8192, "The same.")),
+                    ("fps", number(1.0, 240.0, "Another frame rate than the sequence's.")),
+                    ("quality", choice(&["high", "standard", "small"], "H.264 and HEVC: how good, whatever the size.")),
+                    ("mbit", number(0.5, 400.0, "H.264 and HEVC, instead of quality: megabits a second.")),
+                    (
+                        "color",
+                        choice(
+                            &COLOURS.map(|c| c.0),
+                            "as_sources unless given. HDR needs HEVC 10-bit or a 10-bit master.",
+                        ),
+                    ),
+                    ("sound", choice(&SOUNDS.map(|s| s.0), "stereo unless given.")),
+                    ("sound_kbit", whole(128, 320, "H.264 and HEVC: 128, 192, 256 or 320.")),
+                    (
+                        "range",
+                        choice(
+                            &["whole", "marks", "selection"],
+                            "All of it (unless given), from the In to the Out mark, or the selected clips.",
+                        ),
+                    ),
+                    (
+                        "loudness",
+                        or_null(number(
+                            -36.0,
+                            -8.0,
+                            "Bring the sound to this, LUFS; -14 for online video. As mixed if not given.",
+                        )),
+                    ),
+                    ("true_peak", number(-9.0, 0.0, "Its peaks' limit, dBTP; -1 unless given.")),
+                    ("burn_captions", flag("Make the captions part of the picture.")),
+                    (
+                        "caption_files",
+                        list(choice(&["srt", "vtt"], "A kind."), 1, 2, "Caption files beside the video."),
+                    ),
+                ],
+                &[],
+            ),
+            run: export_video,
+            says: |_, a| {
+                let what = match a["range"].as_str() {
+                    Some("marks") => "the marked part",
+                    Some("selection") => "the selected clips",
+                    _ => "the sequence",
+                };
+                format!("Export {what} as {}", named(a))
+            },
+        },
+        Tool {
+            name: "render_queue",
+            kind: Kind::Beside,
+            about: "Changes the render queue (get_project lists its exports with their ids): cancels one that runs or waits, tries one again that failed or was cancelled, takes one off the list. They run in the order they were added.",
+            schema: object(
+                &[
+                    ("action", choice(&["cancel", "retry", "remove"], "What to do.")),
+                    ("export", whole(1, i64::MAX, "The export's id; all that action fits if not given.")),
+                ],
+                &["action"],
+            ),
+            run: render_queue,
+            says: |_, a| {
+                let which = a["export"].as_u64().map_or("the exports".into(), |i| format!("export {i}"));
+                match a["action"].as_str() {
+                    Some("cancel") => format!("Cancel {which}"),
+                    Some("retry") => format!("Try {which} again"),
+                    _ => format!("Take {which} off the render queue's list"),
+                }
+            },
+        },
+    ]
+}
+
+/// What the user is told of an export: everything that was chosen, so that a yes is to that.
+fn named(a: &Value) -> String {
+    let preset = PRESETS.iter().position(|e| a["preset"] == *e).map(|i| recipe::PRESETS[i].name.to_string());
+    let format = a["format"].as_str().map(|f| crate::export::label(f).to_string());
+    let mut parts: Vec<String> = [preset, format].into_iter().flatten().collect();
+    if parts.is_empty() {
+        parts.push(crate::export::label("h264").into());
+    }
+    let mut add = |k: &str, unit: &str| {
+        if let Some(v) = a.get(k).filter(|v| !v.is_null()) {
+            let v = v.as_str().map_or_else(|| v.to_string(), |s| s.replace('_', " "));
+            parts.push(format!("{v}{unit}"));
+        }
+    };
+    add("width", " wide");
+    add("height", " high");
+    add("fps", " fps");
+    add("quality", " quality");
+    add("mbit", " Mbit/s");
+    add("color", "");
+    add("sound", " sound");
+    add("sound_kbit", " kbit/s sound");
+    add("loudness", " LUFS");
+    if a["burn_captions"] == true {
+        parts.push("captions in the picture".into());
+    }
+    let to = if a["path"].is_string() { shown(&a["path"]) } else { "a file beside the project".into() };
+    format!("{} to {to}", parts.join(", "))
+}
+
+pub(super) fn settings(app: &SpliceApp, a: &Value) -> Result<ExportSettings, String> {
+    let p = app.doc.project();
+    let folder = match (app.doc.base_dir(), a["path"].is_string()) {
+        (Some(d), _) => d.to_path_buf(),
+        (None, true) => PathBuf::new(),
+        (None, false) => return Err("The project has no folder yet: give a path for the video.".into()),
+    };
+    let mut s = ExportSettings::new(&p.name, &folder);
+    if a["path"].is_string() {
+        s.path = path_of(&a["path"])?;
+    }
+    s.rate = match a["fps"].as_f64() {
+        Some(f) => {
+            let r = super::projects::rate_of(f).ok_or("There is no such frame rate.")?;
+            Some(r).filter(|r| *r != p.frame_rate)
+        }
+        None => None,
+    };
+    if let Some(i) = PRESETS.iter().position(|e| a["preset"] == *e) {
+        recipe::PRESETS[i].apply(&mut s, p);
+    } else {
+        s.preset = "h264".into();
+        s.quality = VideoRate::High;
+    }
+    if let Some(f) = a["format"].as_str() {
+        s.preset = f.into();
+    }
+    s.with_extension();
+    let own = s.size.unwrap_or((p.width, p.height));
+    let side = |k: &str| a[k].as_u64().map(|n| n as u32);
+    // (One side alone: the other goes with it.)
+    let even = |n: f64| ((n / 2.0).round() as u32) * 2;
+    s.size = match (side("width"), side("height")) {
+        (None, None) => s.size,
+        (Some(w), Some(h)) => Some((w, h)),
+        (Some(w), None) => Some((w, even(f64::from(w) * f64::from(own.1) / f64::from(own.0)))),
+        (None, Some(h)) => Some((even(f64::from(h) * f64::from(own.0) / f64::from(own.1)), h)),
+    }
+    .filter(|s| *s != (p.width, p.height));
+    if (a["mbit"].is_number() || a["quality"].is_string() || a["sound_kbit"].is_number())
+        && !recipe::uses_rate(&s.preset)
+    {
+        return Err(format!(
+            "{} has a rate of its own: quality, mbit and sound_kbit are for H.264 and HEVC.",
+            crate::export::label(&s.preset)
+        ));
+    }
+    match (a["mbit"].as_f64(), a["quality"].as_str()) {
+        (Some(m), _) => s.quality = VideoRate::Bits((m * 1_000_000.0).round() as u64),
+        (None, Some("high")) => s.quality = VideoRate::High,
+        (None, Some("standard")) => s.quality = VideoRate::Standard,
+        (None, Some(_)) => s.quality = VideoRate::Small,
+        (None, None) => {}
+    }
+    if let Some(k) = a["sound_kbit"].as_u64() {
+        let rate = (k * 1000) as u32;
+        if !recipe::SOUND_RATES.contains(&rate) {
+            return Err("sound_kbit is 128, 192, 256 or 320.".into());
+        }
+        s.sound_rate = rate;
+    }
+    s.colour = meant(&COLOURS, &a["color"]).unwrap_or(s.colour);
+    s.mixdown = meant(&SOUNDS, &a["sound"]).unwrap_or(s.mixdown);
+    s.span = match a["range"].as_str() {
+        Some("marks") => Span::InOut,
+        Some("selection") => Span::Selection,
+        _ => Span::Whole,
+    };
+    s.loudness = a["loudness"].as_f64();
+    s.ceiling = a["true_peak"].as_f64().or(s.ceiling);
+    s.burn_captions = a["burn_captions"] == true;
+    let kind = |k: &Value| if k == "vtt" { CaptionFile::Vtt } else { CaptionFile::Srt };
+    s.caption_files = a["caption_files"].as_array().into_iter().flatten().map(kind).collect();
+    Ok(s)
+}
+
+fn export_video(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
+    let s = settings(app, a)?;
+    // (Where the project is on the computer, the model was not told.)
+    let to = match a["path"].is_string() {
+        true => s.path.display().to_string(),
+        false => format!("{}, beside the project", s.path.file_name().unwrap_or_default().to_string_lossy()),
+    };
+    if !crate::encoders::may_be_missing(&s.preset) {
+        return Ok(Did::Said(queue(app, s, &to, None)?));
+    }
+    // (Finding an encoder opens it, which can take seconds.)
+    let ((tx, rx), wake) = (channel(), app.agent.wake());
+    let (format, ffmpeg) = (s.preset.clone(), app.prefs.ffmpeg.clone());
+    let with = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let found = with.clone();
+    let spawned = std::thread::Builder::new().name("splice-assistant-encoder".into()).spawn(move || {
+        crate::encoders::forget_stale();
+        let answer = crate::encoders::find(&format, ffmpeg.as_deref()).map(|f| {
+            *found.lock().unwrap_or_else(|e| e.into_inner()) = Some(f.what);
+        });
+        let label = crate::export::label(&format).to_string();
+        let _ = tx.send(answer.map_err(|e| format!("This computer has no encoder for {label}. {e}")));
+        wake();
+    });
+    spawned.map_err(|e| e.to_string())?;
+    Ok(Did::Once(
+        rx,
+        Box::new(move |app| {
+            let with = with.lock().unwrap_or_else(|e| e.into_inner()).take();
+            queue(app, s, &to, with)
+        }),
+    ))
+}
+
+/// Puts an export into the queue; what the model is told of it.
+fn queue(app: &mut SpliceApp, s: ExportSettings, to: &str, encoder: Option<String>) -> Result<String, String> {
+    let p = app.doc.project();
+    let (w, h) = s.size.unwrap_or((p.width, p.height));
+    let mut v = json!({
+        "inTheRenderQueue": to,
+        "format": crate::export::label(&s.preset),
+        "size": format!("{w}x{h}"),
+        "fps": (s.rate.unwrap_or(p.frame_rate).as_f64() * 1000.0).round() / 1000.0,
+    });
+    if let Some(e) = encoder {
+        v["encoder"] = e.into();
+    }
+    let selection: Vec<_> = app.selection.iter().cloned().collect();
+    let long = crate::export::seconds(p, &selection, &s);
+    if let Some(mb) = long.and_then(|l| recipe::estimated_bytes(&s, l)) {
+        v["aboutMegabytes"] = json!(mb / 1_000_000);
+    }
+    v["note"] = if app.agent.outside.alone.is_some() {
+        "It is made only while you are here: call wait_for_exports until it is done.".into()
+    } else {
+        "It goes on by itself.".into()
+    };
+    app.queue_export(s)?;
+    v["id"] = json!(app.queue.jobs.last().map(|j| j.id));
+    Ok(v.to_string())
+}
+
+fn render_queue(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
+    let id = a["export"].as_u64();
+    if id.is_some_and(|id| !app.queue.jobs.iter().any(|j| j.id == id)) {
+        return Err("There is no such export: get_project lists them.".into());
+    }
+    let asked: Vec<u64> = app.queue.jobs.iter().map(|j| j.id).filter(|j| id.is_none_or(|i| i == *j)).collect();
+    let mut done = 0;
+    for id in asked {
+        let Some(i) = app.queue.jobs.iter().position(|j| j.id == id) else { continue };
+        let state = &app.queue.jobs[i].state;
+        match (a["action"].as_str(), state) {
+            (Some("cancel"), State::Running) => {
+                if let Some(e) = &app.export {
+                    e.cancel();
+                }
+            }
+            (Some("cancel"), State::Waiting) => app.queue.jobs[i].state = State::Cancelled,
+            (Some("retry"), State::Failed(_, there)) if !there.is_empty() => {
+                return Err("Files are there that it would replace, which is the user's to say in the Render queue panel. Or export again under another name.".into());
+            }
+            (Some("retry"), State::Failed(..) | State::Cancelled) => app.retry(i, false)?,
+            (Some("remove"), State::Waiting | State::Done(..) | State::Failed(..) | State::Cancelled) => {
+                app.queue.jobs.remove(i);
+            }
+            _ => continue,
+        }
+        done += 1;
+    }
+    if done == 0 {
+        return Err("No export is in a state for that: get_project says how they are.".into());
+    }
+    Ok(Did::Said(json!({ "done": done, "exports": super::look::exports(app) }).to_string()))
+}

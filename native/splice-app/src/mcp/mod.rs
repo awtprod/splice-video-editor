@@ -24,6 +24,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use splice_model::edit::session::Editor;
 
 use crate::agent::http::Wake;
 use crate::agent::tools::{self, Did, Kind, Measure, Tool};
@@ -108,30 +109,56 @@ fn hex(bytes: &[u8]) -> String {
 /// What other programs did last with nobody's edit in between: theirs to undo and to redo.
 #[derive(Default)]
 pub(crate) struct Own {
-    /// The project as they left it.
-    at: Option<Arc<()>>,
-    steps: u64,
-    undone: u64,
+    /// In each sequence they worked in, the last one last.
+    left: Vec<Left>,
     /// One of their calls is under way.
     acting: bool,
 }
 
+#[derive(Default)]
+struct Left {
+    /// The sequence as they left it.
+    at: Arc<()>,
+    steps: u64,
+    undone: u64,
+}
+
+/// In how many sequences it is known what is theirs: more than can be open in one another.
+const SEQUENCES: usize = 32;
+
 impl Own {
-    /// The project went from `before` to `now`, which may have made a new step. Whether it was
-    /// theirs.
-    pub(crate) fn did(&mut self, before: &Arc<()>, now: &Arc<()>, step: bool) -> bool {
-        if self.acting {
-            if !self.left(before) {
-                self.steps = 0;
-            }
-            self.steps += u64::from(step);
-            (self.undone, self.at) = (0, Some(now.clone()));
-        }
+    pub(crate) fn acting(&self) -> bool {
         self.acting
     }
 
-    fn left(&self, state: &Arc<()>) -> bool {
-        self.at.as_ref().is_some_and(|a| Arc::ptr_eq(a, state))
+    /// They took a sequence from `before` to `now`, which may have made a new step.
+    pub(crate) fn did(&mut self, before: &Arc<()>, now: &Arc<()>, step: bool) {
+        let was = self.take(before);
+        self.leave(Left { at: now.clone(), steps: was.steps + u64::from(step), undone: 0 });
+    }
+
+    /// Whether all that was done in a sequence since it was opened is theirs. (Of steps that can
+    /// no longer be undone nobody knows.)
+    pub(crate) fn made_all(&self, sequence: &Editor) -> bool {
+        let steps = sequence.undo_depth();
+        let theirs = || self.at(sequence.state()).is_some_and(|l| l.steps >= steps as u64);
+        !sequence.has_forgotten() && (steps == 0 || theirs())
+    }
+
+    fn at(&self, state: &Arc<()>) -> Option<&Left> {
+        self.left.iter().find(|l| Arc::ptr_eq(&l.at, state))
+    }
+
+    fn take(&mut self, state: &Arc<()>) -> Left {
+        let at = self.left.iter().position(|l| Arc::ptr_eq(&l.at, state));
+        at.map(|i| self.left.remove(i)).unwrap_or_default()
+    }
+
+    fn leave(&mut self, l: Left) {
+        self.left.push(l);
+        if self.left.len() > SEQUENCES {
+            self.left.remove(0);
+        }
     }
 }
 
@@ -194,6 +221,11 @@ impl Outside {
 
     pub(crate) fn measuring(&self, what: Measure) -> bool {
         matches!(self.now, Some((_, Later::Measuring(w))) if w == what)
+    }
+
+    /// Whether what is done just now is done for another program.
+    pub(crate) fn acts(&self) -> bool {
+        self.own.acting
     }
 
     pub fn is_open(&self) -> bool {
@@ -320,7 +352,12 @@ impl SpliceApp {
                 if job.gone.load(Ordering::Acquire) {
                     match later {
                         Later::Measuring(what) => self.stop_measuring(what),
-                        Later::Seen(_) | Later::Exporting(_) => {
+                        Later::Seen(_) | Later::Exporting(_) | Later::Once(..) | Later::Converting(_) => {
+                            if let Later::Converting(asked) = &later
+                                && self.stop_converting(asked)
+                            {
+                                self.agent.finishing = Some(None);
+                            }
                             self.agent.outside.own.acting = false;
                             continue;
                         }
@@ -374,9 +411,8 @@ impl SpliceApp {
             return Some(e.into());
         }
         if job.tool.name == "undo" {
-            let own = &self.agent.outside.own;
-            let all = if job.args["what"] == "redo" { own.undone } else { own.steps };
-            let all = if own.left(self.doc.editor.state()) { all } else { 0 };
+            let own = self.agent.outside.own.at(self.doc.editor.state());
+            let all = own.map_or(0, |o| if job.args["what"] == "redo" { o.undone } else { o.steps });
             if steps(job) > all {
                 let whose = "the user, or the assistant in Splice, made";
                 return Some(match all {
@@ -405,25 +441,38 @@ impl SpliceApp {
             let e = format!("The user has not allowed pictures to be shown. {how} Work with measure_picture.");
             return self.outside_did(&job, Err(e));
         }
+        if tools::users_own(self, job.tool, &job.args) {
+            let e = "Nothing was done: only the user changes the shortcuts, ripple mode, snapping, linked selection, the razor and how the panels are laid out, and has work kept less often. They do that in Splice: the timeline's buttons, Preferences, the Window menu.";
+            return self.outside_did(&job, Err(e.into()));
+        }
         let changes = matches!(kind, Kind::Change | Kind::Files);
-        if changes {
+        // (To step out of a nest writes it back, which is an edit of the sequence around it.)
+        let edits = changes || job.tool.name == "open_sequence";
+        if edits {
             // (Each call is a step of its own.)
-            self.doc.editor.end_joined();
+            self.doc.end_joined();
         }
         // (Of the project as it still is: what a call deletes has no name afterwards.)
         job.says = tools::one_line(&(job.tool.says)(self.doc.project(), &job.args)).chars().take(SAYS).collect();
-        self.agent.outside.own.acting = changes;
+        self.agent.outside.own.acting = edits;
+        let before = self.doc.editor.state().clone();
+        let had = (self.prefs.clone(), self.keymap_text.clone());
         let did = self.as_assistant(|app| tools::run(app, job.tool, &job.args));
+        if !changes && had != (self.prefs.clone(), self.keymap_text.clone()) {
+            // (Also where something else of the call was refused.)
+            self.notify(format!("Another program: {}", job.says));
+        }
         if job.tool.name == "undo" && did.is_ok() {
             let state = self.doc.editor.state().clone();
-            let (own, n) = (&mut self.agent.outside.own, steps(&job));
+            let (mut own, n) = (self.agent.outside.own.take(&before), steps(&job));
             let (from, to) = if job.args["what"] == "redo" {
                 (&mut own.undone, &mut own.steps)
             } else {
                 (&mut own.steps, &mut own.undone)
             };
             (*from, *to) = (from.saturating_sub(n), *to + n);
-            own.at = Some(state);
+            own.at = state;
+            self.agent.outside.own.leave(own);
             self.agent.theirs = true;
         }
         match did {
@@ -432,14 +481,20 @@ impl SpliceApp {
             Ok(Did::Importing) => self.agent.outside.now = Some((job, Later::Importing)),
             Ok(Did::Measuring(what)) => self.agent.outside.now = Some((job, Later::Measuring(what))),
             Ok(Did::Exporting(until)) => self.agent.outside.now = Some((job, Later::Exporting(until))),
+            Ok(Did::Once(rx, then)) => self.agent.outside.now = Some((job, Later::Once(rx, then))),
+            Ok(Did::Converting(asked)) => self.agent.outside.now = Some((job, Later::Converting(asked))),
             Err(e) => self.outside_did(&job, Err(e)),
         }
     }
 
     fn outside_did(&mut self, job: &Job, got: Result<crate::agent::eyes::Seen, String>) {
+        if got.is_ok() && ["open_project", "open_sequence"].contains(&job.tool.name) {
+            // (Its own doing: no news to it.)
+            self.agent.outside.open = Some((self.generation, self.open_sequence()));
+        }
+        self.agent.outside.own.acting = false;
         if matches!(job.tool.kind, Kind::Change | Kind::Files) {
-            self.doc.editor.end_joined();
-            self.agent.outside.own.acting = false;
+            self.doc.end_joined();
             if got.is_ok() && self.agent.outside.alone.is_some() {
                 // (The client may end this program at any time.)
                 self.start_autosave();

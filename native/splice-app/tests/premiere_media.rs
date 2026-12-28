@@ -157,28 +157,6 @@ fn media_relinked_to_another_file_is_refused_by_name() {
     }
 }
 
-/// The reference's synthetic Resolve library (Python 3 and FFmpeg), or `None` (skipped unless
-/// the fixtures are required).
-fn resolve_library(dir: &Path) -> Option<serde_json::Value> {
-    let out = std::process::Command::new(if cfg!(windows) { "python" } else { "python3" })
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/resolve_fixtures.py"))
-        .arg("show")
-        .arg(dir.join("library"))
-        .arg(dir.join("media"))
-        .output();
-    match out {
-        Ok(o) if o.status.success() => Some(serde_json::from_slice(&o.stdout).unwrap()),
-        other => {
-            assert!(
-                std::env::var_os("SPLICE_REQUIRE_FIXTURES").is_none(),
-                "the Resolve fixture could not be made: {other:?}"
-            );
-            eprintln!("skipped: the Resolve fixture needs Python 3 and FFmpeg");
-            None
-        }
-    }
-}
-
 fn sha_of(drp: &Path) -> String {
     let v = splice_nleprojects::cli::open_any(drp, &Default::default()).unwrap();
     v["resolveSource"]["sha256"].as_str().unwrap().to_string()
@@ -192,7 +170,7 @@ fn a_project_opened_from_a_drp_is_checked_and_saved_to_a_resolve_library() {
     use splice_app::dialogs::Dialog;
     use splice_app::timeline_io::ResolveSave;
     let dir = common::scratch("pm-drp");
-    let Some(made) = resolve_library(&dir) else { return };
+    let Some(made) = common::resolve_library(&dir) else { return };
     let drp = PathBuf::from(made["drp"].as_str().unwrap());
     let library = dir.join("library");
     let mut app = common::app(&dir);

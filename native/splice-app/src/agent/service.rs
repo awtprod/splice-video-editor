@@ -101,6 +101,8 @@ pub struct Settings {
     pictures: BTreeSet<String>,
     /// Changes are made without asking first. (Files are always asked about.)
     pub at_once: bool,
+    /// No chat is kept on this computer ([`super::shelf`]).
+    pub keep_none: bool,
     /// Other programs on this computer may work in the open project ([`crate::mcp`]), and may
     /// be shown pictures.
     pub outside: bool,

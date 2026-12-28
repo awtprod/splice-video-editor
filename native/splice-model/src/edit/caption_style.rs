@@ -28,6 +28,11 @@ pub(super) const OWN: [(&str, Rule, &str); 3] = [
     ("captionChars", Rule::Number(10.0, 100.0, None), "a line length"),
 ];
 
+/// The keys a caption style takes, each with what may be in it and what it is.
+pub fn keys() -> impl Iterator<Item = &'static (&'static str, Rule, &'static str)> {
+    STYLE.iter().filter(|k| shared(k.0)).chain(&OWN)
+}
+
 /// Whether captions take a title's key: they have a place of their own, and stand still.
 fn shared(key: &str) -> bool {
     !is_motion(key) && !matches!(key, "x" | "y" | "lines")

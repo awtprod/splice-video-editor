@@ -338,6 +338,8 @@ pub struct SpliceApp {
     pub keymap: Arc<Keymap>,
     pub keymap_text: String,
     pub dock: DockState<Tab>,
+    /// The panel to bring to the front when the panels are drawn.
+    pub(crate) to_front: Option<Tab>,
     pub gpu: Option<GpuContext>,
     pub prober: Prober,
     /// What probing found, by media item.
@@ -456,6 +458,8 @@ pub struct SpliceApp {
     pub background: crate::background::Background,
     /// Counts documents: work started for an earlier one is ignored.
     pub generation: u64,
+    /// The panels before they were last laid out anew, and whether that was the classic way.
+    pub(crate) layout_before: Option<(egui_dock::DockState<Tab>, bool)>,
     /// The user chose "Don't save" before quitting: the autosave goes at exit.
     pub discard_on_exit: bool,
     /// The save prompt the session's end asked for is showing.
@@ -504,8 +508,10 @@ pub struct Startup {
 impl SpliceApp {
     /// Brings a panel to the front of its group.
     pub fn show_tab(&mut self, tab: Tab) {
-        if let Some(path) = self.dock.find_tab(&tab) {
-            let _ = self.dock.set_active_tab(path);
+        match self.dock.find_tab(&tab) {
+            Some(path) => drop(self.dock.set_active_tab(path)),
+            // (From inside a panel: once they are drawn.)
+            None => self.to_front = Some(tab),
         }
     }
 
@@ -534,7 +540,7 @@ impl SpliceApp {
             .map(crate::queue::with_panel)
             .map(with_assistant)
             .filter(|d| Tab::ALL.iter().all(|t| d.find_tab(t).is_some()))
-            .unwrap_or_else(default_layout);
+            .unwrap_or_else(|| crate::workspace::layout(prefs.classic));
         let renderer: Box<dyn ProgramRenderer> = if gpu.is_some() {
             Box::new(crate::engine::EngineRenderer::new(prefs.cache_mib / 2))
         } else {
@@ -629,6 +635,7 @@ impl SpliceApp {
             automation: Default::default(),
             sound_fx: Default::default(),
             agent: Default::default(),
+            to_front: None,
             proxies,
             drops: Default::default(),
             raw_again: Default::default(),
@@ -643,6 +650,7 @@ impl SpliceApp {
             source_rect: None,
             background: Default::default(),
             generation: 0,
+            layout_before: None,
             discard_on_exit: false,
             session_prompt: false,
             session_recovery_for: None,
@@ -653,6 +661,10 @@ impl SpliceApp {
         };
         app.agent.outside.alone = startup.alone;
         app.agent.outside.switch = app.prefs.assistant.outside;
+        if app.agent.outside.alone.is_none() {
+            let wake = app.agent.wake();
+            app.agent.shelf.open(&app.config_dir.join("chats"), wake);
+        }
         app.program.audio.set_enabled(app.prefs.audio);
         app.doc.autosave_dir = app.config_dir.join("autosave");
         if !startup.no_recovery {
@@ -1122,9 +1134,10 @@ impl SpliceApp {
                         }
                     }
                     Err(e) => {
-                        self.show_error("Could not save the project", e);
+                        self.show_error("Could not save the project", e.clone());
                         self.doc.save_failed();
                         if let Some(then) = then {
+                            self.save_kept_it(&then, &e);
                             self.end_blocking_save();
                             if then == crate::dialogs::Then::Quit {
                                 if self.doc.recovery_holds_current() {
@@ -1193,16 +1206,20 @@ impl SpliceApp {
     /// File > Recover unsaved work…: offers the recovery files of other runs again (those left
     /// with "Decide later"), except one already recovered into the open document.
     pub fn offer_recoveries(&mut self) {
-        let adopted = self.doc.adopted().to_vec();
-        self.recoveries = crate::document::find_recoveries(&self.doc.autosave_dir)
-            .into_iter()
-            .filter(|r| !crate::document::is_own(&r.file) && !adopted.contains(&r.file))
-            .collect();
+        self.find_recoveries();
         if self.recoveries.is_empty() {
             self.notify("There is no unsaved work from another session to recover.");
         } else {
             self.dialog = Some(Dialog::Recover);
         }
+    }
+
+    pub(crate) fn find_recoveries(&mut self) {
+        let adopted = self.doc.adopted().to_vec();
+        self.recoveries = crate::document::find_recoveries(&self.doc.autosave_dir)
+            .into_iter()
+            .filter(|r| !crate::document::is_own(&r.file) && !adopted.contains(&r.file))
+            .collect();
     }
 
     /// Asks before quitting with unsaved changes; quits otherwise.
@@ -1563,6 +1580,7 @@ impl SpliceApp {
                 .show_leaf_collapse_buttons(false)
                 .show_inside(ui, &mut Tabs { app: self });
             self.dock = dock;
+            self.after_panels();
         });
         self.proxies_frame(&ctx);
         self.drops_frame(&ctx);
@@ -1729,6 +1747,8 @@ impl SpliceApp {
         if self.doc.dirty() && !self.discard_on_exit {
             self.start_autosave();
         }
+        // (What a tool began is waited for as the user's own is: nobody else takes it now.)
+        self.interchange.iter_mut().for_each(|j| j.for_tool = false);
         // Saves still being written finish first.
         self.wait_background(Duration::from_secs(20));
         self.save_prefs();
@@ -2006,11 +2026,7 @@ impl SpliceApp {
                     }
                 }
                 ui.separator();
-                if ui.button("Reset layout").clicked() {
-                    self.dock = default_layout();
-                    self.save_layout();
-                    ui.close();
-                }
+                self.workspace_menu(ui);
                 if ui.button("Proxies…").clicked() {
                     self.open_proxies();
                     ui.close();

@@ -33,6 +33,9 @@ pub enum Kind {
     Place,
     /// Changes the project. Undone with the rest of the request.
     Change,
+    /// Makes something beside the project (stand-in files, the render queue): asked about as a
+    /// change is, but nothing for Undo.
+    Beside,
     /// Reads or writes files on the computer: asked about every time.
     Files,
 }
@@ -48,7 +51,14 @@ pub enum Did {
     Measuring(Measure),
     /// It waits for the exports until then.
     Exporting(std::time::Instant),
+    /// Something is found out on another thread; then this is done with it.
+    Once(Receiver<Result<(), String>>, Then),
+    /// Another program's file is read or written, or a project is opened.
+    Converting(Box<super::projects::Asked>),
 }
+
+/// What is done once something is known.
+pub type Then = Box<dyn FnOnce(&mut SpliceApp) -> Result<String, String>>;
 
 /// Files that a tool brings in: their items are its doing, and one step with what else it did.
 #[derive(Default)]
@@ -77,6 +87,8 @@ pub enum Measure {
     Sound,
     /// Where cameras' sounds match ([`crate::multicam`]).
     Multicam,
+    /// Where a thing goes in the picture ([`crate::tracking`]).
+    Track,
 }
 
 pub struct Tool {
@@ -93,6 +105,10 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     let mut all = super::look::tools();
     all.extend(super::change::tools());
     all.extend(super::files::tools());
+    all.extend(super::projects::tools());
+    all.extend(super::deliver::tools());
+    all.extend(super::craft::tools());
+    all.extend(super::window::tools());
     all
 });
 
@@ -104,9 +120,53 @@ pub fn named(name: &str) -> Option<&'static Tool> {
     tools().iter().find(|t| t.name == name)
 }
 
+/// The tools only the chat in the window has: they begin with the user in front of it.
+pub const HERE_ONLY: [&str; 1] = ["voice_over"];
+
+/// The tools about the user's own window and settings: not for a program without a window, whose
+/// settings are the user's all the same.
+pub const WINDOW_ONLY: [&str; 2] = ["show", "set_preferences"];
+
+/// Whether a call changes a setting that is the user's own to change: how safe their work is, a
+/// window they arranged, or what their next key or click does to the film (which no Undo of the
+/// request brings back). In the chat they are asked, whatever they said about changes; another
+/// program cannot do these. What does nothing to the film (the zoom, the sound's output, how
+/// finely it plays) is not among them.
+pub(crate) fn users_own(app: &SpliceApp, tool: &Tool, a: &Value) -> bool {
+    let p = &app.prefs;
+    let now = u64::from(p.autosave_seconds);
+    let rarer = |s: u64| s != now && now != 0 && (s == 0 || s > now);
+    let other = |k: &str, now: bool| a[k].as_bool().is_some_and(|on| on != now);
+    match tool.name {
+        "show" => {
+            a["workspace"].is_string()
+                || other("ripple", p.ripple)
+                || other("snapping", p.snapping)
+                || other("linked_selection", p.linked_selection)
+                || a["tool"] == "razor" && app.tool != crate::app::Tool::Razor
+        }
+        "set_preferences" => {
+            a["autosave_seconds"].as_u64().is_some_and(rarer) || a["shortcut_for"].is_string() && a["keys"].is_string()
+        }
+        _ => false,
+    }
+}
+
+/// Whether the user is asked about a call whatever they said about changes. (Which tracks a ripple
+/// moves is in the project and undone with the request, but until then it is in the user's next
+/// key as well.)
+pub(crate) fn always_asked(app: &SpliceApp, tool: &Tool, a: &Value) -> bool {
+    let ripples = |on: bool| {
+        let Some(t) = track_of(&a["track"]).ok().flatten() else { return false };
+        let kind = if t.is_audio() { ClipKind::Audio } else { ClipKind::Video };
+        (app.doc.project().track_state_of(&kind, t).sync_locked != Some(false)) != on
+    };
+    users_own(app, tool, a) || tool.name == "set_track" && a["ripples"].as_bool().is_some_and(ripples)
+}
+
 /// The tools as they are told to a model, always the same and in the same order.
 pub fn told() -> Vec<Offered> {
-    tools().iter().map(|t| Offered { name: t.name, about: t.about.into(), schema: t.schema.clone() }).collect()
+    tools().iter().map(|t| Offered { name: t.name, about: t.about.into(), schema: schema::told(&t.schema) }).collect()
 }
 
 /// The arguments as they are to be used, or what is wrong with them.
@@ -169,9 +229,20 @@ pub fn run(app: &mut SpliceApp, tool: &Tool, args: &Value) -> Result<Did, String
     let open = app.doc.nests.len();
     let (time, selected, selection) = (app.doc.editor.time, app.doc.editor.selected.clone(), app.selection.clone());
     let status = app.status.take();
-    app.doc.editor.join(true);
+    app.doc.join(true);
+    // What the user did in a nest, too, is written back when it is left: a step of its own, not
+    // one of what the request did around it.
+    let e = &app.doc.editor;
+    let mixed = e.undo_depth() > 1 || e.undo_depth() == 1 && !e.at_joined();
+    let leaves = tool.kind == Kind::Files || tool.name == "open_sequence" && !args["nested"].is_string();
+    if mixed && leaves {
+        app.doc.nests.iter_mut().for_each(|f| f.parent.end_joined());
+    }
     let mut did = (tool.run)(app, args);
-    app.doc.editor.join(false);
+    app.doc.join(false);
+    if mixed && app.doc.nests.len() < open {
+        app.doc.editor.end_joined();
+    }
     // (Saving under a new name may have stepped out of a nest before it failed.)
     if did.is_err() && matches!(tool.kind, Kind::Change | Kind::Files) && app.doc.nests.len() == open {
         app.doc.editor.take_back(&before);
@@ -403,36 +474,65 @@ pub enum Offer {
     No(&'static str),
 }
 
-const VIEW: Offer = Offer::No("how the window shows things is the user's");
-const ASKS: Offer = Offer::No("a dialog for the user; its answer has a tool of its own");
-const PICKS: Offer = Offer::No("a click on the picture; the tools take the values");
+// What has no tool, and why. The list is spelled out once more in this file's tests: one more is a
+// decision. "The user does it in the window" is no reason.
+const HAND: Offer = Offer::No("what the mouse or a key does on the way to an edit; the tools make the edit itself");
+const ASKS: Offer = Offer::No("opens a dialog of the program's; what it does has a tool of its own");
+const ENDS: Offer = Offer::No(
+    "a progress bar's button; Stop in the chat ends what a call waits for, and switching it off what runs on after its call",
+);
 
 /// The tool that does what a command does.
+///
+/// This cannot see what is no command. Looked through by hand in December 2026; what a person sets
+/// there and no tool does:
+/// - with an effect on the film: a voice-over's mono or stereo (`voice.channels`), and tracking
+///   only between In and Out (`tracking.marked`);
+/// - which FFmpeg and RAW decoder are run: for safety these are the user's alone;
+/// - a whole folder relinked at once: `relink_media` takes one file after the other;
+/// - only how things are shown: effects or colour bypassed, before and after, the matte and noise
+///   views, a secondary's selection, the scopes' kind, the marker list's filter, the open bin.
+///
+/// The fields of the dialogs for exports, timelines, AAF, Resolve, multicam, a new project, nests,
+/// speed, loudness and ducking are all in the tools' schemas.
 pub fn offered(c: &Command) -> Offer {
     use Offer::{No, Tool};
     match c {
         Command::Action(a) => offered_action(*a),
         Command::Clip(e) => match e {
-            ClipEdit::Cut(_) | ClipEdit::Copy(_) | ClipEdit::Paste(_) => {
-                No("the clipboard is the user's: duplicate_clips and move_clips do it")
-            }
+            ClipEdit::Cut(_) | ClipEdit::Copy(_) | ClipEdit::Paste(_) => Tool("clipboard"),
             ClipEdit::Duplicate(_) => Tool("duplicate_clips"),
-            ClipEdit::Attributes(..) => No("the values are set with set_picture, set_color, set_effects and set_sound"),
+            ClipEdit::Attributes(..) | ClipEdit::AttributesOf(..) => Tool("copy_attributes"),
             ClipEdit::Reverse(..) | ClipEdit::Speed(..) => Tool("set_speed"),
             ClipEdit::Freeze(_) | ClipEdit::InsertFreeze(_) => Tool("freeze_frame"),
-            ClipEdit::Replace(_) => No("delete_clips and add_clip do it"),
+            ClipEdit::Replace(_) | ClipEdit::ReplaceWith(..) => Tool("replace_clip"),
             ClipEdit::Sequence(_) => Tool("set_sequence"),
         },
-        Command::NewProject { .. } | Command::Open(_) | Command::OpenForeign(..) | Command::ImportTimeline(_) => {
-            No("which project is open is the user's to say")
+        Command::NewProject { .. }
+        | Command::Open(_)
+        | Command::OpenForeign(..)
+        | Command::ImportTimeline(_)
+        | Command::Recover(_) => Tool("open_project"),
+        Command::DiscardRecoveries => {
+            No("throws away unsaved work of another session, which only the program's own question may")
         }
-        Command::Recover(_) | Command::DiscardRecoveries | Command::Quit => No("the user's own work to keep or leave"),
+        Command::Quit => No("the chat ends with the program"),
         Command::Save | Command::SaveAs(_) => Tool("save_project"),
-        Command::SavePremiere | Command::SavePremiereNow => No("it changes a project of another program"),
-        Command::PlaybackResolution(_) | Command::PausedResolution(_) | Command::ShowDropped(_) => VIEW,
-        Command::FullScreenOn(_) | Command::ShowAutomation(..) | Command::OpenSoundFx(_) => VIEW,
-        Command::Proxies(_) => No("stand-in files are a matter of the computer, not of the edit"),
-        Command::Files(_) => No("files dropped by hand"),
+        Command::SavePremiere | Command::SavePremiereNow => Tool("save_to_premiere"),
+        Command::PlaybackResolution(_)
+        | Command::PausedResolution(_)
+        | Command::ShowDropped(_)
+        | Command::FullScreenOn(_)
+        | Command::OpenSoundFx(_)
+        | Command::MatchFrameOf(_)
+        | Command::OpenSource(_)
+        | Command::SourceMark(..) => Tool("show"),
+        Command::Proxies(crate::proxies::Do::Attach(_)) => Tool("relink_media"),
+        Command::Proxies(crate::proxies::Do::Clear) => {
+            No("asks how large the folder is first; then deletes every proxy of every project")
+        }
+        Command::Proxies(_) => Tool("proxies"),
+        Command::Files(_) | Command::ShowAutomation(..) => HAND,
         Command::Import(_) => Tool("import_files"),
         Command::ImportFolder(_) => Tool("find_files"),
         Command::Relink(..) | Command::RelinkFolder(_) => Tool("relink_media"),
@@ -440,17 +540,18 @@ pub fn offered(c: &Command) -> Offer {
             Tool("organize_media")
         }
         Command::RemoveMedia(_) => Tool("remove_media"),
-        Command::OpenSource(_) | Command::SourceSeek(_) | Command::SourceMark(..) | Command::SetTargets { .. } => {
-            No("the source monitor is the user's: add_clip takes the source times and the tracks")
-        }
+        Command::SourceSeek(_) | Command::SetTargets { .. } => HAND,
         Command::Place(_) | Command::PlaceAt { .. } => Tool("add_clip"),
         Command::NewAdjustment { .. } => Tool("add_adjustment"),
         Command::NewTitle { .. } => Tool("add_title"),
         Command::SetTitle(..) | Command::TitleLength(..) => Tool("set_title"),
-        Command::TitleText(..) => No("the text goes in with set_title"),
+        Command::TitleText(..) => Tool("load_title_text"),
+        Command::TitleLook(..) => Tool("set_title"),
+        Command::SaveTitleLook(..) => Tool("save_look"),
+        Command::DeleteTitleLook(_) => Tool("manage_look"),
         Command::MovePicture(..) | Command::SetLook(..) | Command::ResetPosition(_) => Tool("set_picture"),
         Command::Nest(_) => Tool("nest_clips"),
-        Command::EnterNest(_) | Command::ExitNest(_) => No("which sequence is open is the user's to say"),
+        Command::EnterNest(_) | Command::ExitNest(_) => Tool("open_sequence"),
         Command::AddCaption => Tool("add_captions"),
         Command::EditCaption(..) => Tool("change_caption"),
         Command::ImportCaptions(_) => Tool("import_captions"),
@@ -475,37 +576,35 @@ pub fn offered(c: &Command) -> Offer {
         Command::SetSpeed(..) => Tool("set_speed"),
         Command::SetRamp(..) | Command::SetSpeedAudio(..) => Tool("set_speed_ramp"),
         Command::SetEnabled(..) => Tool("set_enabled"),
-        Command::MatchFrameOf(_) => VIEW,
         Command::Export(_) => Tool("export_video"),
-        Command::Turnover(_) | Command::ExportTimeline(_) => {
-            No("a hand-over to another program has a dialog with its choices")
-        }
+        Command::Turnover(_) => Tool("export_aaf"),
+        Command::ExportTimeline(_) => Tool("export_timeline"),
         Command::SetColour(..) | Command::SetGrade(..) | Command::ResetGrade(_) => Tool("set_color"),
-        Command::PickSecondary(..) | Command::PickKey { .. } | Command::PickNeutral(..) => PICKS,
+        Command::PickSecondary(..) | Command::PickKey { .. } | Command::PickNeutral(..) => HAND,
         Command::SetFx(..) => Tool("set_effects"),
         Command::SwitchDenoise(..) => Tool("reduce_noise"),
-        Command::MeasureNoise(_) => No("switching noise reduction on measures it"),
+        Command::MeasureNoise(_) => Tool("reduce_noise"),
         Command::Analyse(_) => Tool("stabilize"),
-        Command::CancelAnalysis(_) => No("a progress bar's button"),
+        Command::CancelAnalysis(_) => ENDS,
         Command::Key { .. } => Tool("set_keyframes"),
-        Command::Track(_) => No("it begins with a point on the picture that the user gives"),
+        Command::Track(_) => Tool("track_motion"),
         Command::AutoColour(_) | Command::MatchColour { .. } => Tool("balance_color"),
-        Command::StopBalance => No("a progress bar's button"),
+        Command::StopBalance => ENDS,
         Command::SaveLook { .. } => Tool("save_look"),
         Command::ApplyLook(..) => Tool("apply_saved_look"),
-        Command::RenameLook { .. } | Command::DeleteLook(_) => No("the user's looks are theirs to sort"),
+        Command::RenameLook { .. } | Command::DeleteLook(_) => Tool("manage_look"),
         Command::ExportCube(..) => Tool("export_look"),
-        Command::CopyGrade(_) | Command::Paste(..) | Command::PasteGrade(_) => Tool("copy_grade"),
+        Command::CopyGrade(_) | Command::Paste(..) | Command::PasteGrade(_) => Tool("copy_attributes"),
         Command::LoadLut(..) => Tool("load_look"),
         Command::BrowseLuts(_) => Tool("find_files"),
-        Command::Raw(..) => No("camera RAW settings depend on the camera: the RAW panel lists them"),
-        Command::SetInput(..) => No("what a camera recorded in is for the user to say"),
+        Command::Raw(..) => Tool("set_camera_raw"),
+        Command::SetInput(..) => Tool("set_input_color"),
         Command::CreateMulticam { .. } | Command::ListenForMulticam { .. } => Tool("create_multicam"),
         Command::SwitchAngle { .. } => Tool("switch_angle"),
-        Command::MulticamAudio { .. } => No("set_track and set_sound do it on the timeline"),
+        Command::MulticamAudio { .. } => Tool("switch_angle"),
         Command::EditMarker(..) => Tool("change_marker"),
         Command::ExportMarkers(..) => Tool("export_markers"),
-        Command::SelectTransition(_) => VIEW,
+        Command::SelectTransition(_) => HAND,
         Command::EditTransition(..) | Command::AddTransition(..) => Tool("set_transition"),
         Command::SetSound(..) => Tool("set_sound"),
         Command::SetAutomation(..) => Tool("set_automation"),
@@ -515,18 +614,17 @@ pub fn offered(c: &Command) -> Offer {
             match what {
                 Do::Normalise { .. } | Do::Levels(_) => Tool("normalize_sound"),
                 Do::Duck { .. } | Do::RemoveDucking(_) => Tool("duck_music"),
-                Do::Cancel | Do::Show(_) | Do::Close => VIEW,
+                Do::Cancel => ENDS,
+                Do::Show(_) | Do::Close => ASKS,
             }
         }
-        Command::Voice(_) => No("a recording of the user's own voice begins with the user"),
-        Command::TrimMode(_) | Command::TrimCycle | Command::TrimBy(_) | Command::TrimNext(_) => {
-            No("trimming by keys: trim_clip and roll_cut do it")
-        }
+        Command::Voice(_) => Tool("voice_over"),
+        Command::TrimMode(_) | Command::TrimCycle | Command::TrimBy(_) | Command::TrimNext(_) => HAND,
     }
 }
 
 fn offered_action(a: Action) -> Offer {
-    use Offer::{No, Tool};
+    use Offer::Tool;
     match a {
         Action::PlayPause
         | Action::ShuttleReverse
@@ -567,22 +665,21 @@ fn offered_action(a: Action) -> Offer {
         | Action::FocusSource
         | Action::FocusProgram
         | Action::FullScreen
-        | Action::Assistant => VIEW,
+        | Action::Assistant => Tool("show"),
         Action::AddMarker | Action::AddClipMarker => Tool("add_marker"),
         Action::DefaultTransition | Action::DefaultAudioTransition => Tool("set_transition"),
         Action::NewTitle => Tool("add_title"),
         Action::Nest => Tool("nest_clips"),
         Action::NewAdjustmentClip => Tool("add_adjustment"),
         Action::Undo | Action::Redo => Tool("undo"),
-        Action::NewProject | Action::OpenProject => No("which project is open is the user's to say"),
+        Action::NewProject | Action::OpenProject => Tool("open_project"),
         Action::SaveProject => Tool("save_project"),
         Action::SaveProjectAs | Action::Import | Action::SequenceSettings => ASKS,
-        Action::Cut | Action::Copy | Action::Paste | Action::PasteInsert | Action::PasteAttributes => {
-            No("the clipboard is the user's: duplicate_clips and move_clips do it")
-        }
+        Action::Cut | Action::Copy | Action::Paste | Action::PasteInsert => Tool("clipboard"),
+        Action::PasteAttributes => Tool("copy_attributes"),
         Action::Duplicate => Tool("duplicate_clips"),
         Action::FreezeFrame | Action::InsertFreezeFrame => Tool("freeze_frame"),
-        Action::ReplaceClip => No("delete_clips and add_clip do it"),
+        Action::ReplaceClip => Tool("replace_clip"),
     }
 }
 
@@ -604,6 +701,48 @@ mod tests {
             assert!(named(name).is_some(), "{name} is not among the tools");
         }
         assert_eq!(offered(&Command::Save), Offer::Tool("save_project"));
+    }
+
+    /// What the chat cannot do, all of it. A new line here is a decision: a person can do it, and
+    /// has to have a reason why the chat cannot that is true.
+    #[test]
+    fn what_has_no_tool_is_spelled_out() {
+        let source = include_str!("tools.rs").split("#[cfg(test)]").next().expect("the code");
+        let mut said: Vec<&str> =
+            source.split("No(").skip(1).filter_map(|s| s.trim_start().strip_prefix('"')?.split('"').next()).collect();
+        said.sort_unstable();
+        assert_eq!(
+            said,
+            [
+                "a progress bar's button; Stop in the chat ends what a call waits for, and switching it off what runs on after its call",
+                "asks how large the folder is first; then deletes every proxy of every project",
+                "opens a dialog of the program's; what it does has a tool of its own",
+                "the chat ends with the program",
+                "throws away unsaved work of another session, which only the program's own question may",
+                "what the mouse or a key does on the way to an edit; the tools make the edit itself",
+            ]
+        );
+        // And the commands that are given one of the reasons with a name.
+        let of = |reason: &str| {
+            let end = format!("=> {reason},");
+            let lines: Vec<&str> = source.lines().map(str::trim).collect();
+            let arms = (0..lines.len()).filter(|i| lines[*i].ends_with(&end)).flat_map(|i| {
+                // (An arm of several lines goes on with a bar.)
+                let first = (0..=i).rev().find(|n| !lines[*n].starts_with('|')).unwrap_or(i);
+                lines[first..=i].join(" ").split("::").skip(1).map(str::to_string).collect::<Vec<_>>()
+            });
+            let name = |s: String| s.chars().take_while(|c| c.is_alphanumeric()).collect::<String>();
+            arms.map(name).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(
+            [of("HAND"), of("ASKS"), of("ENDS")],
+            [
+                "Files ShowAutomation SourceSeek SetTargets PickSecondary PickKey PickNeutral SelectTransition \
+                 TrimMode TrimCycle TrimBy TrimNext",
+                "Show Close SaveProjectAs Import SequenceSettings",
+                "CancelAnalysis StopBalance Cancel",
+            ]
+        );
     }
 
     #[test]

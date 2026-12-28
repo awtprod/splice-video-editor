@@ -236,11 +236,12 @@ fn both_forms_of_the_protocol_are_spoken() {
         assert_eq!(earlier(&a, "ping", json!({}))["result"], json!({}));
         assert_eq!(earlier(&a, "prompts/list", json!({}))["error"]["code"], -32601);
 
-        // Every tool of the assistant's is offered, and says whether it changes anything.
+        // Every tool of the assistant's but the voice-over is offered, and says whether it changes anything.
         let v = earlier(&a, "tools/list", json!({}));
         let rows = v["result"]["tools"].as_array().expect("tools").clone();
         let names: Vec<_> = rows.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, tools::tools().iter().map(|t| t.name).collect::<Vec<_>>());
+        let here = |n: &&str| !tools::HERE_ONLY.contains(n);
+        assert_eq!(names, tools::tools().iter().map(|t| t.name).filter(here).collect::<Vec<_>>());
         let hints = |n: &str| rows.iter().find(|t| t["name"] == n).unwrap()["annotations"].clone();
         assert_eq!(
             (&hints("list_clips")["readOnlyHint"], &hints("look")["readOnlyHint"]),
@@ -249,9 +250,15 @@ fn both_forms_of_the_protocol_are_spoken() {
         for n in ["delete_clips", "import_files", "find_files", "undo", "go_to"] {
             assert_eq!(hints(n)["readOnlyHint"], false, "{n}");
         }
-        for n in ["delete_clips", "undo", "save_project"] {
+        let destroys = ["save_project", "open_project", "save_to_premiere", "manage_look", "set_preferences"];
+        for n in ["delete_clips", "undo", "render_queue", "proxies"].iter().chain(&destroys) {
             assert_eq!(hints(n)["destructiveHint"], true, "{n}");
         }
+        for n in ["export_aaf", "export_timeline", "export_video", "export_markers", "find_files", "go_to"] {
+            assert_eq!(hints(n)["destructiveHint"], false, "it only adds what was not there: {n}");
+        }
+        let show = rows.iter().find(|t| t["name"] == "show").unwrap()["inputSchema"]["properties"].clone();
+        assert!(show["panel"].is_object() && show["workspace"].is_null(), "the panels are not another program's");
 
         let send = |m: &Value, headers: &[(&str, &str)]| {
             let body = m.to_string();
@@ -331,8 +338,10 @@ fn a_call_is_an_undo_step_of_its_own_and_pictures_need_leave() {
         assert!(wrong.contains("mode"), "{wrong}");
         let e = call(&a, "delete_clips", json!({ "clips": ["nobody"], "ripple": false })).unwrap_err();
         assert!(e.contains("There is no clip nobody"), "{e}");
-        let e = earlier(&a, "tools/call", json!({ "name": "open_project", "arguments": {} }));
-        assert_eq!(e["error"]["code"], -32602, "which project is open is the user's to say");
+        let e = earlier(&a, "tools/call", json!({ "name": "voice_over", "arguments": { "action": "start" } }));
+        assert_eq!(e["error"]["code"], -32602, "nobody records the user from outside");
+        let e = call(&a, "open_project", json!({})).unwrap_err();
+        assert!(e.contains("save_project first"), "unsaved work is not another program's to drop: {e}");
         let e = call(&a, "look", json!({ "times": [0.5] })).unwrap_err();
         assert!(e.contains("not allowed pictures"), "{e}");
         let v = call(&a, "list_clips", json!({})).expect("clips");
@@ -532,6 +541,11 @@ fn a_project_is_edited_and_saved_without_a_window() {
 
     let names = c.ask("tools/list", json!({}))["result"]["tools"].clone();
     assert!(names.as_array().unwrap().iter().any(|t| t["name"] == "open_project"));
+    // The user's settings, shortcuts and panels are for windows: nobody sees them changed here.
+    for not in tools::WINDOW_ONLY {
+        assert!(!names.as_array().unwrap().iter().any(|t| t["name"] == not), "{not}");
+        assert!(c.ask("tools/call", json!({ "name": not, "arguments": {} }))["error"].is_object(), "{not}");
+    }
     changed.save(&config).expect("preferences");
     let got = c.call("import_files", json!({ "paths": [media.prores.display().to_string()] })).expect("imported");
     let id = got["imported"][0]["id"].as_str().unwrap_or_else(|| panic!("{got}")).to_string();
@@ -574,7 +588,10 @@ fn a_project_is_edited_and_saved_without_a_window() {
     assert!(two.is_file());
 
     let after = splice_app::prefs::Prefs::load(&config);
-    assert_eq!(after.ripple, changed.ripple);
+    assert_eq!(after, changed);
+    for f in ["keymap.txt", "layout.ron", "chats"] {
+        assert!(!config.join(f).exists(), "{f}");
+    }
     let looks = splice_app::grade_looks::list(&config.join("looks"));
     assert_eq!(looks.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Warm"]);
 }
@@ -883,4 +900,256 @@ fn a_client_that_leaves_unsaved_work_leaves_no_crash_report() {
     assert!(status.success(), "{status}");
     assert_eq!(splice_app::crashlog::pending_report(&logs), None);
     assert_eq!(recovery(&config), 1, "the marker is kept");
+}
+
+/// What the user does while another program's file is being read is theirs to keep.
+#[test]
+fn an_edit_made_while_a_project_is_read_is_not_given_up() {
+    let dir = common::scratch("mcp-open-meanwhile");
+    let (mut app, a) = open_app(&dir);
+    app.run(Command::SaveAs(dir.join("mine.splice"))).unwrap();
+    common::settle(&mut app);
+    one(&mut app, &a, "get_project", json!({})).expect("read");
+    let prproj = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/13_track_mute.prproj");
+    let open = json!({ "path": prproj.display().to_string(), "sequence": "Seq A" });
+    let client = {
+        let (a, open) = (a.clone(), open.clone());
+        std::thread::spawn(move || call(&a, "open_project", open))
+    };
+    let until = Instant::now() + SOON;
+    while app.interchange.is_none() {
+        assert!(Instant::now() < until && !client.is_finished(), "it was not read");
+        app.unseen_frame(&egui::Context::default(), false);
+    }
+    app.run(Command::AddTrack(splice_model::schema::TrackKind::Video)).unwrap();
+    let mine = app.doc.project().clone();
+    let e = meanwhile(&mut app, move || client.join().unwrap()).unwrap_err();
+    assert!(e.contains("not saved") && e.contains("save_project"), "{e}");
+    assert_eq!(app.doc.project(), &mine);
+    // Saved, it may go.
+    app.run(Command::Save).unwrap();
+    common::settle(&mut app);
+    one(&mut app, &a, "open_project", open).expect("opened");
+    assert!(app.doc.foreign.is_some());
+    one(&mut app, &a, "add_marker", marker("Here")).expect("it opened this one itself");
+}
+
+#[test]
+fn a_sequence_it_opened_itself_is_no_news() {
+    let dir = common::scratch("mcp-nest");
+    let (mut app, a) = open_app(&dir);
+    let clip = one(&mut app, &a, "add_title", json!({ "text": "In it", "at": 0.0 })).expect("made");
+    let id = clip["clips"][0]["id"].clone();
+    one(&mut app, &a, "nest_clips", json!({ "clips": [id], "name": "Scene" })).expect("nested");
+    let nest = app.doc.project().media.iter().find(|m| m.nested_project.is_some()).expect("a nest").id.to_string();
+    one(&mut app, &a, "open_sequence", json!({ "nested": nest })).expect("inside");
+    one(&mut app, &a, "add_marker", marker("Inside")).expect("no need to look twice");
+    one(&mut app, &a, "open_sequence", json!({})).expect("outside");
+    one(&mut app, &a, "add_marker", marker("Outside")).expect("nor here");
+}
+
+/// Nor is a project it opened: what it reads there is of that one.
+#[test]
+fn a_project_it_opened_itself_is_no_news() {
+    let dir = common::scratch("mcp-opened");
+    let (mut app, a) = open_app(&dir);
+    app.run(Command::SaveAs(dir.join("mine.splice"))).unwrap();
+    common::settle(&mut app);
+    one(&mut app, &a, "add_marker", marker("One")).expect("made");
+    let e = one(&mut app, &a, "open_project", json!({ "name": "Other" })).unwrap_err();
+    assert!(e.contains("not saved") && markers(&app) == 1, "{e}");
+    one(&mut app, &a, "save_project", json!({})).expect("saved");
+    common::settle(&mut app);
+    one(&mut app, &a, "open_project", json!({ "name": "Other" })).expect("opened");
+    assert_eq!((app.doc.project().name.as_str(), markers(&app)), ("Other", 0));
+    one(&mut app, &a, "add_marker", marker("There")).expect("no need to look twice");
+    let e = one(&mut app, &a, "undo", json!({ "what": "undo", "steps": 2 })).unwrap_err();
+    assert!(e.contains("only the last 1 are yours"), "{e}");
+}
+
+/// What it did in a nest it can take back after it has come out, and what the user did there it
+/// cannot.
+#[test]
+fn an_undo_reaches_into_a_nest_it_worked_in() {
+    let dir = common::scratch("mcp-nest-undo");
+    let (mut app, a) = open_app(&dir);
+    let clip = one(&mut app, &a, "add_title", json!({ "text": "In it", "at": 0.0 })).expect("made");
+    one(&mut app, &a, "nest_clips", json!({ "clips": [clip["clips"][0]["id"]], "name": "Scene" })).expect("nested");
+    let nest = app.doc.project().media.iter().find(|m| m.nested_project.is_some()).expect("a nest").id.clone();
+    let inside = |app: &SpliceApp| {
+        let all = &app.doc.project().media;
+        let m = all.iter().find(|m| m.id == nest).unwrap_or_else(|| panic!("the nest is not in {all:?}"));
+        m.nested_project.as_ref().unwrap().markers.iter().flatten().count()
+    };
+    let enter = json!({ "nested": nest.to_string() });
+    one(&mut app, &a, "open_sequence", enter.clone()).expect("inside");
+    one(&mut app, &a, "add_marker", marker("Inside")).expect("made");
+    one(&mut app, &a, "open_sequence", json!({})).expect("outside");
+    assert_eq!(inside(&app), 1);
+    one(&mut app, &a, "undo", json!({ "what": "undo" })).expect("its own work");
+    assert_eq!(inside(&app), 0);
+    one(&mut app, &a, "undo", json!({ "what": "redo" })).expect("and back");
+    assert_eq!(inside(&app), 1);
+
+    // The user goes in, sets a marker and comes out.
+    app.run(Command::EnterNest(nest.clone())).unwrap();
+    app.run(Command::Action(Action::AddMarker)).unwrap();
+    app.run(Command::ExitNest(0)).unwrap();
+    assert_eq!(inside(&app), 2);
+    let _ = one(&mut app, &a, "get_project", json!({}));
+    let e = one(&mut app, &a, "undo", json!({ "what": "undo" })).unwrap_err();
+    assert!(e.contains("not yours") && inside(&app) == 2, "{e}");
+    // Nor when it goes in and out itself without a change.
+    one(&mut app, &a, "open_sequence", enter).expect("inside");
+    let e = one(&mut app, &a, "undo", json!({ "what": "undo" })).unwrap_err();
+    assert!(e.contains("not yours"), "{e}");
+    one(&mut app, &a, "open_sequence", json!({})).expect("outside");
+    assert!(one(&mut app, &a, "undo", json!({ "what": "undo" })).is_err());
+    assert_eq!(inside(&app), 2);
+    // Nor what both did there before it came out: that is one step out here.
+    app.run(Command::EnterNest(nest.clone())).unwrap();
+    app.run(Command::Seek(splice_model::Time::from_secs(1))).unwrap();
+    app.run(Command::Action(Action::AddMarker)).unwrap();
+    let _ = one(&mut app, &a, "get_project", json!({}));
+    one(&mut app, &a, "add_marker", marker("Too")).expect("made");
+    one(&mut app, &a, "open_sequence", json!({})).expect("outside");
+    let both = inside(&app);
+    assert_eq!(both, 4);
+    let e = one(&mut app, &a, "undo", json!({ "what": "undo" })).unwrap_err();
+    assert!(e.contains("not yours") && inside(&app) == both, "{e}");
+}
+
+/// A nest it had done more in than the history holds: what is left of it there does not say any
+/// more whether the user did something first, so that is not taken back with it.
+#[test]
+fn the_users_step_in_a_nest_is_not_forgotten_behind_fifty_others() {
+    let dir = common::scratch("mcp-fifty");
+    let (mut app, a) = open_app(&dir);
+    let clip = one(&mut app, &a, "add_title", json!({ "text": "In it", "at": 0.0 })).expect("made");
+    one(&mut app, &a, "nest_clips", json!({ "clips": [clip["clips"][0]["id"]], "name": "Scene" })).expect("nested");
+    let nest = app.doc.project().media.iter().find(|m| m.nested_project.is_some()).expect("a nest").id.clone();
+    app.run(Command::EnterNest(nest.clone())).unwrap();
+    app.run(Command::Action(Action::AddMarker)).unwrap();
+    let _ = one(&mut app, &a, "get_project", json!({}));
+    for i in 0..55 {
+        let at = f64::from(i + 1) / 10.0;
+        one(&mut app, &a, "add_marker", json!({ "at": at, "name": format!("p{i}") })).expect("made");
+    }
+    assert_eq!(app.doc.editor.undo_depth(), 50);
+    one(&mut app, &a, "open_sequence", json!({})).expect("outside");
+    let e = one(&mut app, &a, "undo", json!({ "what": "undo" })).unwrap_err();
+    assert!(e.contains("not yours"), "{e}");
+    let inside = app.doc.project().media_by_id(&nest).unwrap().nested_project.as_ref().unwrap();
+    assert_eq!(inside.markers.iter().flatten().count(), 56);
+}
+
+/// How safe the user's work is and where their panels are is not another program's to change;
+/// what else it sets is said in the status bar.
+#[test]
+fn preferences_are_changed_in_the_open_and_never_to_less_safe_ones() {
+    let dir = common::scratch("mcp-prefs");
+    let (mut app, a) = open_app(&dir);
+    let every = app.prefs.autosave_seconds;
+    let keys = app.keymap_text.clone();
+    app.status = None;
+    for s in [0, every + 1] {
+        let args = json!({ "autosave_seconds": s, "shortcut_for": "undo", "keys": "F9" });
+        let e = one(&mut app, &a, "set_preferences", args).unwrap_err();
+        assert!(e.contains("only the user") && e.contains("Nothing was done"), "{e}");
+    }
+    let classic = app.prefs.classic;
+    for w in ["classic", "assistant"] {
+        assert!(one(&mut app, &a, "show", json!({ "workspace": w })).is_err());
+    }
+    assert_eq!((app.prefs.autosave_seconds, app.prefs.classic, &app.keymap_text), (every, classic, &keys));
+    assert!(app.status.is_none(), "nothing happened");
+    let says = |app: &mut SpliceApp| app.status.take().map(|s| s.text).unwrap_or_default();
+    one(&mut app, &a, "set_preferences", json!({ "autosave_seconds": every - 1 })).expect("safer");
+    let s = says(&mut app);
+    assert!(s.contains("Another program") && s.contains(&format!("autosave every {} s", every - 1)), "{s}");
+    // What the user's next key does is theirs as well; what is so already is not changed.
+    let (ripple, snap, linked) = (app.prefs.ripple, app.prefs.snapping, app.prefs.linked_selection);
+    for (name, args) in [
+        ("set_preferences", json!({ "shortcut_for": "undo", "keys": "F9" })),
+        ("show", json!({ "ripple": !ripple })),
+        ("show", json!({ "snapping": !snap })),
+        ("show", json!({ "linked_selection": !linked })),
+        ("show", json!({ "tool": "razor" })),
+    ] {
+        let e = one(&mut app, &a, name, args).unwrap_err();
+        assert!(e.contains("only the user") && e.contains("Nothing was done"), "{e}");
+    }
+    assert_eq!((app.prefs.ripple, app.prefs.snapping, app.prefs.linked_selection), (ripple, snap, linked));
+    assert_eq!((app.tool, &app.keymap_text), (splice_app::app::Tool::Select, &keys));
+    one(&mut app, &a, "show", json!({ "snapping": snap, "safe_areas": true })).expect("shown");
+    assert!(app.safe_areas && says(&mut app).is_empty());
+    let sound = !app.prefs.audio;
+    one(&mut app, &a, "set_preferences", json!({ "play_sound": sound })).expect("nothing in the film");
+    assert!(says(&mut app).contains("play sound"));
+    one(&mut app, &a, "set_preferences", json!({})).expect("only told");
+    assert_eq!(says(&mut app), "");
+    // Without a window nothing of it is written, whoever asks.
+    let kept = || std::fs::read_to_string(dir.join("config/keymap.txt")).unwrap_or_default();
+    let before = kept();
+    app.agent.outside.alone = Some(false);
+    common::stand::call(&mut app, "set_preferences", json!({ "shortcut_for": "undo", "keys": "F8" }));
+    assert_eq!(kept(), before);
+    // (With one it is.)
+    app.agent.outside.alone = None;
+    common::stand::call(&mut app, "set_preferences", json!({ "shortcut_for": "undo", "keys": "F8" }));
+    assert!(kept().contains("F8"));
+}
+
+/// A program that leaves while a project is read for it does not have it opened afterwards, and
+/// nothing is written for it that was not yet.
+#[test]
+fn what_a_client_that_left_had_begun_is_stopped() {
+    let dir = common::scratch("mcp-left");
+    let (mut app, a) = open_app(&dir);
+    app.run(Command::SaveAs(dir.join("mine.splice"))).unwrap();
+    common::settle(&mut app);
+    let prproj = dir.join("m.prproj");
+    let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/13_track_mute.prproj");
+    std::fs::copy(from, &prproj).unwrap();
+    let ask = |name: &str, args: Value| json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } });
+    let _ = one(&mut app, &a, "get_project", json!({}));
+    for (name, args) in [
+        ("open_project", json!({ "path": prproj, "sequence": "Seq A" })),
+        ("export_timeline", json!({ "formats": ["fcpxml"], "folder": dir, "name": "cut" })),
+    ] {
+        let s = send(&a, &ask(name, args));
+        let until = Instant::now() + SOON;
+        while app.interchange.is_none() {
+            assert!(Instant::now() < until, "{name} did not begin");
+            app.take_outside(false);
+        }
+        drop(s);
+        // (Until it is known that nobody waits any more.)
+        std::thread::sleep(Duration::from_millis(400));
+        // What was already being written is finished, and nothing else.
+        let written = dir.join("cut.fcpxml").exists();
+        app.take_outside(false);
+        let begun = app.interchange.is_some();
+        assert!(!begun || name == "export_timeline", "{name} goes on");
+        app.wait_background(SOON);
+        let written = written || begun;
+        std::thread::sleep(Duration::from_millis(400));
+        one(&mut app, &a, "get_project", json!({})).expect("still there");
+        assert_eq!(app.doc.path.as_deref(), Some(dir.join("mine.splice").as_path()), "{name}");
+        assert!(app.doc.foreign.is_none() && app.dialog.is_none());
+        assert_eq!(dir.join("cut.fcpxml").exists(), written);
+    }
+}
+
+/// To ask for an action's keys is not to take them away.
+#[test]
+fn a_shortcut_that_is_only_asked_for_stays() {
+    let dir = common::scratch("mcp-keys");
+    let (mut app, a) = open_app(&dir);
+    let had = app.keymap.keys_of(Action::ZoomIn);
+    assert!(!had.is_empty());
+    let v = one(&mut app, &a, "set_preferences", json!({ "shortcut_for": "zoom in" })).expect("told");
+    assert_eq!((&v["shortcut"]["keys"], app.keymap.keys_of(Action::ZoomIn)), (&json!(had), had.clone()));
+    let v = common::stand::call(&mut app, "set_preferences", json!({ "shortcut_for": "zoom in", "keys": "" }));
+    assert_eq!((&v["shortcut"]["keys"], app.keymap.keys_of(Action::ZoomIn)), (&json!(""), String::new()));
 }

@@ -455,6 +455,26 @@ impl SpliceApp {
     /// after an edit that was about something else (a pasted or a reset grade, a look, a balance). Also
     /// when an adjustment clip above hid it by a colour that this edit has changed.
     pub(crate) fn note_uncovered(&mut self, before: &ValidProject) -> bool {
+        let told = self.uncovered(before);
+        if told && self.agent.busy() {
+            self.agent.unsure.push(before.clone());
+        }
+        told
+    }
+
+    /// Judges once more, over all of a request of the assistant's, what one of its steps had
+    /// uncovered: a later one may have hidden it again.
+    pub(crate) fn judge_uncovered(&mut self) {
+        let unsure = std::mem::take(&mut self.agent.unsure);
+        if unsure.is_empty() {
+            return;
+        }
+        self.status = self.status.take().filter(|s| !(s.error && s.text.contains(" hid ")));
+        // (The last word is the whole request's.)
+        let _ = unsure.iter().any(|before| self.uncovered(before));
+    }
+
+    fn uncovered(&mut self, before: &ValidProject) -> bool {
         let now = self.doc.project();
         let shown = |c: &&Clip| {
             now.clip(&c.id).is_some_and(|after| {

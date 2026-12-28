@@ -11,7 +11,7 @@ use serde_json::Value;
 use splice_render::Gpu;
 
 use super::stdio;
-use crate::agent::schema::{flag, object, text};
+use crate::agent::schema::object;
 use crate::agent::tools::{Did, Kind, Tool};
 use crate::app::{SpliceApp, Startup};
 use crate::commands::Command;
@@ -36,36 +36,8 @@ pub fn tools() -> [Tool; 2] {
         run: |_, _| Ok(Did::Exporting(Instant::now() + AT_MOST)),
         says: |_, _| "Wait for the exports".into(),
     };
-    let open = Tool {
-        name: "open_project",
-        kind: Kind::Files,
-        about: "Opens a Splice project (.splice), or begins a new, empty one when no path is given. Not one the user has open in a window: the last to save would win.",
-        schema: object(
-            &[
-                ("path", text("The project's file. The whole path.")),
-                ("discard_changes", flag("Give up what was changed in the open project since it was saved.")),
-            ],
-            &[],
-        ),
-        run: |app, a| {
-            if app.doc.dirty() && a["discard_changes"] != true {
-                return Err(
-                    "The open project has changes that are not saved: save_project first, or give discard_changes."
-                        .into(),
-                );
-            }
-            match a["path"].as_str() {
-                Some(p) => open(app, Path::new(p))?,
-                None => {
-                    let rate = splice_model::FrameRate::new(24000, 1001).ok_or("There is no such frame rate.")?;
-                    app.run(Command::NewProject { name: "Untitled".into(), width: 1920, height: 1080, rate })?;
-                }
-            }
-            Ok(Did::Said("It is open: get_project says what it is.".into()))
-        },
-        says: |_, a| format!("Open {}", a["path"].as_str().unwrap_or("a new project")),
-    };
-    [open, wait]
+    // (In place of the window's tool of that name.)
+    [crate::agent::projects::open_project(true), wait]
 }
 
 fn open(app: &mut SpliceApp, path: &Path) -> Result<(), String> {
