@@ -71,7 +71,7 @@ pub enum Purpose {
     ExportCaptions,
     /// The Export dialog's Browse…: the file to export (goes back to that dialog).
     ExportFile,
-    /// The FFmpeg program for H.264 and HEVC (goes back to the preferences).
+    /// The FFmpeg program for H.264, HEVC and AV1 (goes back to the preferences).
     FfmpegProgram,
     /// The program or library that reads a camera RAW format (goes back to its window).
     RawDecoder(String),

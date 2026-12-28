@@ -17,6 +17,11 @@ pub struct Reads {
 }
 
 impl Reads {
+    /// What a project in `base` reads.
+    pub fn of(project: &ValidProject, base: Option<PathBuf>) -> Reads {
+        Reads { open: Vec::new(), levels: vec![project.clone()], base }
+    }
+
     /// Whether nothing changed since `before` (cheap: it compares no media).
     pub fn same(&self, before: &Reads) -> bool {
         self.open == before.open

@@ -45,7 +45,7 @@ This describes 0.2.0-alpha.2. What came after it is marked **(after alpha.2)**. 
 | Colour | Exposure, temperature, contrast, saturation, vibrance, highlights and shadows; lift, gamma, gain and offset wheels; curves, five of them by hue, brightness or saturation; auto balance and matching one shot to another; `.cube` looks, saved looks, and a grade written as a `.cube`; grade keyframes; waveform, parade, vectorscope and histogram. Input colour for camera log, HLG and PQ footage, before the grade; secondary corrections: up to 8 a clip, each on a colour range, a window or both, with an eyedropper and a view of what is selected; tracking: a correction's window or a mask follows what it is on, by choice in size and rotation too; a correction can also hide what it selects, a face or a number plate, by a blur or a mosaic |
 | Sound | A mixer with fader, pan, mute, solo and meters per track; clip volume with keyframes; playback with the sound card as the clock. Fades by handle; boost, de-noise, gate, EQ and compressor on clips and tracks, EQ, compressor and limiter on the master; hum removal, de-esser, pitch, echo, reverb and limiter, heard while you drag; clips brought to one loudness, music turned down under speech, voice-over recording; volume and pan automation on tracks; loudness and true peak while you listen |
 | Assistant | A chat panel that does the work you describe on your timeline, one undo step per request, each change shown before it is made; with Claude, OpenAI, Gemini or a model on your own computer, on your own key. Claude Code, Claude Desktop and other programs that speak MCP can use the same tools in the open window, or edit a project without one (`splice mcp`). [What it can do and what it sends](docs/assistant.md) |
-| Delivery | ProRes, DNxHR and FFV1 on every machine; H.264 and HEVC ([see below](#h264-and-hevc)); SDR, or HDR masters in PQ and HLG; stereo, 5.1 or mono, normalised to a loudness target and held under a true-peak ceiling; timecode; caption files. A render queue that works while you edit; presets for YouTube and Vimeo, review copies and a ProRes master; picture quality or bit rate with the size to expect |
+| Delivery | ProRes, DNxHR and FFV1 on every machine; H.264, HEVC and AV1 ([see below](#h264-and-hevc)); PNG, TIFF, DPX and OpenEXR sequences; SDR, or HDR masters in PQ and HLG; stereo, 5.1 or mono, normalised to a loudness target and held under a true-peak ceiling; timecode; caption files. A render queue that works while you edit and is kept over a quit or a crash; presets for YouTube and Vimeo, review copies and a ProRes master; picture quality or bit rate with the size to expect |
 | Premiere and Resolve | Opens `.prproj`, and saves back into the project it came from (keeping a copy of the original); opens Resolve `.drp` files and library projects read-only; adds new projects to a Resolve disk library; lists what did not carry over |
 | Other exchange | FCPXML, Final Cut Pro 7 XML, EDL and OpenTimelineIO in and out, with a loss report; AAF for sound post, linked or with consolidated Broadcast WAVs |
 | Camera RAW | CinemaDNG built in. Other makes need the maker's own tool, and no real file of theirs has been tried yet. Blackmagic RAW plays, scrubs and exports with the library you have from DaVinci Resolve or the free Blackmagic RAW installer, which Splice finds by itself; [tried with real clips of one camera](docs/camera-raw.md) on Windows |
@@ -55,10 +55,9 @@ The `splice` command does the same work without a window (`splice export`, `rend
 
 ## What it lacks
 
-- **Editing:** no subclip creation; few transitions (dissolve, wipe, push, slide and dip to a colour).
 - **Playback:** 4K at 60 frames a second does not play in full on the test machine, which has only integrated graphics; a reduced playback resolution or proxies help.
 - **Sound:** voice-over recording has not been tried with a real microphone; the order of the effects is fixed. Sound is the least tested area: it is checked by measurement, not yet by ear.
-- **Colour and effects:** tracking follows one flat thing's place, size and rotation, not its perspective or its outline, and titles and pictures cannot follow it yet; noise reduction leaves out the frames before and after while playing. HDR is previewed tone-mapped on an SDR display.
+- **Colour and effects:** tracking follows one flat thing's place, size and rotation, not its perspective or its outline; noise reduction leaves out the frames before and after while playing. HDR is previewed tone-mapped on an SDR display.
 - **Assistant:** it works from no transcript, so it cannot cut by what is said unless there are captions; the chat is not saved.
 - **Delivery:** no AV1, image sequences, DCP, IMF, Dolby Vision or embedded broadcast captions. Exports waiting in the render queue are dropped, after a warning, when you quit.
 - **Also missing:** plug-ins, control surfaces, output to a reference monitor, shared projects, macOS.
@@ -74,7 +73,9 @@ The best software encoders for these, x264 and x265, are under the GPL, so Splic
 2. **On Windows, Microsoft's own H.264 encoder**, which comes with Windows and needs no graphics hardware. (The "N" editions need Microsoft's Media Feature Pack.) There is no such encoder for HEVC.
 3. **Your own FFmpeg**, if it has libx264 or libx265: the one on your `PATH`, or the one named in **File > Preferences**. On Ubuntu and Debian, `sudo apt install ffmpeg` is enough. It runs as a separate program; Splice still does the sound, timecode, colour tags and file handling.
 
-If none is there, ProRes, DNxHR and FFV1 always work.
+AV1 goes the same way: newer graphics hardware (not tried yet on a real card), or your own FFmpeg with SVT-AV1 or libaom.
+
+If none is there, ProRes, DNxHR and FFV1 always work. So do the image sequences.
 
 ## Can it replace commercial software?
 

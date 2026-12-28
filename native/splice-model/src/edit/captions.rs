@@ -238,7 +238,8 @@ pub fn to_srt(p: &ValidProject) -> String {
 }
 
 /// A caption file beside an export.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum CaptionFile {
     /// SubRip (`.srt`).
     Srt,

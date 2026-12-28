@@ -663,6 +663,7 @@ impl SpliceApp {
                 app.dialog = Some(Dialog::Recover);
             }
             app.offer_crash_report();
+            app.find_kept_exports();
         }
         if let Some(why) = keymap_problem {
             app.show_error(
@@ -1711,10 +1712,6 @@ impl SpliceApp {
 
     /// Clean exit: preferences, layout, keymap; the autosave goes when nothing is unsaved.
     pub fn on_exit(&mut self) {
-        if self.queue.waiting() > 0 {
-            log::warn!("{} exports were waiting and are dropped", self.queue.waiting());
-            self.queue.drop_waiting();
-        }
         if let Some(s) = self.system.take() {
             s.close();
         }
@@ -1723,10 +1720,14 @@ impl SpliceApp {
         // is left as it was.
         if let Some(job) = self.export.take() {
             job.cancel();
-            if job.wait(Duration::from_secs(60)).is_none() {
-                log::warn!("the export did not stop within a minute");
+            match job.wait(Duration::from_secs(60)) {
+                None => log::warn!("the export did not stop within a minute"),
+                // (It was done just then.)
+                Some(Ok(_)) => self.queue.jobs.retain(|j| j.state != crate::queue::State::Running),
+                Some(Err(_)) => {}
             }
         }
+        self.close_queue();
         // (Closed by something that asks nothing: the work is offered at the next start.)
         if self.doc.dirty() && !self.discard_on_exit {
             self.start_autosave();

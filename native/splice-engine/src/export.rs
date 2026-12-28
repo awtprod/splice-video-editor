@@ -12,7 +12,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use splice_media::encode::{AudioCodec, AudioSource, Container, EncodeReport, EncodeSettings, Encoder, VideoCodec};
+use splice_media::encode::{
+    AudioCodec, AudioSource, Container, EncodeReport, EncodeSettings, Encoder, Samples, VideoCodec,
+};
 use splice_media::{Rational, Time};
 use splice_model::{FrameRate, Project};
 use splice_render::{Gpu, PlaneFormat};
@@ -28,13 +30,13 @@ pub struct ExportOptions {
     pub codec: VideoCodec,
     /// `None`: from the file name's extension.
     pub container: Option<Container>,
-    /// Bits per second for H.264 and HEVC.
+    /// Bits per second for H.264, HEVC and AV1.
     pub bitrate: Option<u64>,
-    /// Constant quality for H.264 and HEVC (CRF-like; overrides the bit rate).
+    /// Constant quality for H.264, HEVC and AV1 (CRF-like; overrides the bit rate).
     pub quality: Option<u32>,
     /// A VAAPI render node for VAAPI encoders.
     pub hw_device: Option<String>,
-    /// The user's own FFmpeg, for H.264 and HEVC when no encoder in this build opens.
+    /// The user's own FFmpeg, for H.264, HEVC and AV1 when no encoder in this build opens.
     pub external: Option<splice_media::external::ExternalFfmpeg>,
     /// The one file at its destination the finished one may replace
     /// ([`splice_media::encode::EncodeSettings::replace`]; `None`: any).
@@ -93,10 +95,13 @@ impl ColorSpace {
     }
 }
 
-/// Whether a format can carry HDR (`delivery.py`: HEVC, ProRes and DNxHR at 10 bits or more).
+/// Whether a format can carry HDR (`delivery.py`: HEVC, AV1, ProRes and DNxHR at 10 bits or more).
 pub fn hdr_capable(codec: VideoCodec) -> bool {
     let deep = codec.planar().depth >= 10;
-    deep && matches!(codec, VideoCodec::ProRes(_) | VideoCodec::DnxHr(_) | VideoCodec::Hevc { .. })
+    deep && matches!(
+        codec,
+        VideoCodec::ProRes(_) | VideoCodec::DnxHr(_) | VideoCodec::Hevc { .. } | VideoCodec::Av1 { .. }
+    )
 }
 
 /// The program an export writes (`render_movie._render_delivery`): `None` for Rec. 709.
@@ -657,7 +662,10 @@ fn export_to(
     let (first, stop) = export_range(seq, options.range)?;
     check_footage(engine, seq, first, stop)?;
     let container = options.container.or_else(|| Container::of_path(path)).ok_or_else(|| {
-        EngineError::Plan(format!("{}: unknown container (use .mov, .mp4, .mxf or .mkv)", path.display()))
+        EngineError::Plan(format!(
+            "{}: unknown container (use .mov, .mp4, .mxf or .mkv, or .png, .tif, .dpx or .exr for an image sequence)",
+            path.display()
+        ))
     })?;
     let mut settings = EncodeSettings::new(options.codec, container, seq.width, seq.height, seq.frame_rate);
     settings.bitrate = options.bitrate;
@@ -669,7 +677,7 @@ fn export_to(
     if let (Some(AudioCodec::Aac(rate)), Some(asked)) = (&mut settings.audio, options.audio_bitrate) {
         *rate = asked;
     }
-    if let Some(color) = options.color {
+    if let Some(color) = options.color.filter(|_| options.codec.picture_color().is_none()) {
         settings.color = color;
     }
     let timecode = if options.timecode { Some(start_timecode(seq, first)?) } else { None };
@@ -688,7 +696,7 @@ fn export_to(
     };
     if options.alpha && !options.codec.planar().alpha {
         return Err(EngineError::Plan(format!(
-            "{:?} cannot store alpha (use ProRes 4444 or FFV1 with alpha)",
+            "{:?} cannot store alpha (use ProRes 4444, FFV1 with alpha or PNG with alpha)",
             options.codec
         )));
     }
@@ -758,6 +766,7 @@ fn encode_frames(
         log2_chroma_h: planar.log2_chroma_h,
         depth: planar.depth,
         alpha: planar.alpha,
+        float: planar.samples == Samples::Light,
     };
     let color = encoder.settings().color;
     let total = (stop - first) as u64;
@@ -833,7 +842,7 @@ fn encode_frames(
 }
 
 /// Copies read-back codes into an encoder's planes (8-bit samples as bytes, deeper ones as
-/// little-endian 16-bit words).
+/// little-endian 16-bit words, half floats as the floats they are).
 pub fn write_planes(planes: &splice_render::Planes, out: &mut splice_media::encode::EncoderFrame) {
     let deep = planes.format.depth > 8;
     let (cw, ch) = planes.chroma_size();
@@ -851,7 +860,11 @@ pub fn write_planes(planes: &splice_render::Planes, out: &mut splice_media::enco
         let w = *w as usize;
         for (y, row) in data.chunks_exact(w).take(*h as usize).enumerate() {
             let line = &mut bytes[y * stride..];
-            if deep {
+            if planes.format.float {
+                for (dst, v) in line[..w * 4].as_chunks_mut::<4>().0.iter_mut().zip(row) {
+                    dst.copy_from_slice(&half::f16::from_bits(*v).to_f32().to_le_bytes());
+                }
+            } else if deep {
                 for (dst, v) in line[..w * 2].as_chunks_mut::<2>().0.iter_mut().zip(row) {
                     dst.copy_from_slice(&v.to_le_bytes());
                 }

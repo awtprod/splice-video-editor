@@ -187,6 +187,7 @@ fn on_screen(key: &str) -> Option<&'static str> {
         "denoise" => "Its noise reduction",
         "rawSettings" => "Its Camera RAW settings",
         "colorLabel" => "Its colour label",
+        "follow" => "The track it follows",
         "multicamAngle" | "multicamAudioAngle" => "Its multicam angle",
         "pictureDip" | "fadeClock" | "transitionClock" => "A fade or dip that runs across a cut",
         "nativeVolumeOutsideTrim" => "Volume keyframes outside the part of the clip in use",

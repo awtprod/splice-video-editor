@@ -44,6 +44,7 @@ pub mod icons;
 pub mod input_colour;
 pub mod interchange;
 pub mod kept;
+pub mod kept_queue;
 pub mod keymap;
 pub mod long_lines;
 pub mod loudness;

@@ -13,9 +13,9 @@
 //! * A job that draws clips whose noise is still to be measured waits for them, and says so
 //!   ([`SpliceApp::noise_awaited`]); its copy of the project is told what was found.
 //! * A job that has rendered nothing new for [`STALL`] says so (it may still be working).
-//! * The queue is not kept: Quit (and closing the window) with exports unfinished says so and
-//!   asks, and quitting then drops them. A crash, or the system ending the session, drops them
-//!   without asking.
+//! * What is not finished is kept over a crash, the system ending the session, and Quit unless the
+//!   user drops it there ([`crate::kept_queue`]): it is listed at the next start, and starts when
+//!   the user says so.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -43,6 +43,8 @@ const QUIT_PAUSE: f64 = 0.6;
 /// Where a job is.
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
+    /// Left over from an earlier run: it starts when the user says so.
+    Kept,
     Waiting,
     Running,
     /// The report and the warnings.
@@ -100,6 +102,26 @@ impl Job {
     fn unfinished(&self) -> bool {
         matches!(self.state, State::Waiting | State::Running)
     }
+
+    /// Whether the next run is to have it when this one ends now.
+    pub(crate) fn remains(&self) -> bool {
+        self.unfinished() || self.state == State::Kept
+    }
+
+    /// What is kept of it beside its project.
+    pub(crate) fn to_keep(&self) -> (ExportSettings, Option<PathBuf>, Vec<ClipId>) {
+        (self.settings.clone(), self.base.clone(), self.selection.clone())
+    }
+
+    /// One that was kept.
+    pub(crate) fn kept(
+        id: u64,
+        (settings, base, selection): (ExportSettings, Option<PathBuf>, Vec<ClipId>),
+        project: ValidProject,
+    ) -> Job {
+        // (What it reads is looked up when it starts.)
+        Job { id, settings, state: State::Kept, project, base, selection, guard: Guard::default() }
+    }
 }
 
 /// The exports of this session.
@@ -114,11 +136,20 @@ pub struct Queue {
     /// it can be answered yet.
     quit_shown: Option<f64>,
     quit_ready: bool,
+    pub(crate) kept: crate::kept_queue::Kept,
 }
 
 impl Default for Queue {
     fn default() -> Queue {
-        Queue { jobs: Vec::new(), last_id: 0, stall: STALL, seen: None, quit_shown: None, quit_ready: false }
+        Queue {
+            jobs: Vec::new(),
+            last_id: 0,
+            stall: STALL,
+            seen: None,
+            quit_shown: None,
+            quit_ready: false,
+            kept: Default::default(),
+        }
     }
 }
 
@@ -132,9 +163,19 @@ impl Queue {
         self.jobs.iter().filter(|j| j.state == State::Waiting).count()
     }
 
-    /// Drops the waiting jobs (quitting).
-    pub fn drop_waiting(&mut self) {
-        self.jobs.retain(|j| j.state != State::Waiting);
+    /// How many are left over from an earlier run.
+    pub fn from_before(&self) -> usize {
+        self.jobs.iter().filter(|j| j.state == State::Kept).count()
+    }
+
+    pub(crate) fn next_id(&mut self) -> u64 {
+        self.last_id += 1;
+        self.last_id
+    }
+
+    /// Drops the unfinished jobs (quitting): the next run does not list them.
+    pub fn drop_unfinished(&mut self) {
+        self.jobs.retain(|j| !j.unfinished());
     }
 }
 
@@ -158,7 +199,10 @@ fn destinations(
     selection: &[ClipId],
     s: &ExportSettings,
 ) -> Result<(PathBuf, Vec<CaptionTarget>), Refusal> {
-    let path = guard.confirmed(&s.path, |p| s.replace.as_ref().is_some_and(|l| l.covers(p))).map_err(|reason| {
+    // (An image sequence gets a folder of its own, and replaces nothing.)
+    let pictures = crate::export::pictures(&s.preset).is_some();
+    let agreed = |p: &Path| pictures || s.replace.as_ref().is_some_and(|l| l.covers(p));
+    let path = guard.confirmed(&s.path, agreed).map_err(|reason| {
         let exists = match guard.check(&s.path, None) {
             Ok(crate::guard::Dest::Replaces(p)) => vec![Leave::of(&p)],
             _ => Vec::new(),
@@ -194,9 +238,8 @@ impl SpliceApp {
         settings.caption_targets = targets;
         crate::export::check(&project, &selection, &settings)?;
         splice_media::redact::remember(&settings.path);
-        self.queue.last_id += 1;
         let job = Job {
-            id: self.queue.last_id,
+            id: self.queue.next_id(),
             settings,
             state: State::Waiting,
             project,
@@ -255,7 +298,7 @@ impl SpliceApp {
     /// Adds an export to the queue; it starts when those before it are done.
     pub fn queue_export(&mut self, settings: ExportSettings) -> Result<(), String> {
         let job = self.new_job(settings)?;
-        self.notify(format!("Added to the render queue: {}", job.settings.path.display()));
+        self.notify(format!("Added to the render queue: {}", job.settings.makes().display()));
         self.queue.jobs.push(job);
         self.show_tab(Tab::Queue);
         Ok(())
@@ -288,7 +331,7 @@ impl SpliceApp {
             job.settings.clone(),
         )?;
         job.state = State::Running;
-        let shown = job.settings.path.display().to_string();
+        let shown = job.settings.makes().display().to_string();
         self.notify(format!("Exporting {shown}…"));
         running.reads_now(reads.clone());
         self.queue.seen = Some(reads);
@@ -360,9 +403,10 @@ impl SpliceApp {
             }
             self.queue.jobs[i].state = State::Failed(r.reason, r.exists);
         }
+        self.keep_exports();
     }
 
-    /// Puts a failed or cancelled job back in line, replacing the files that stopped it when
+    /// Puts a failed, cancelled or kept job back in line, replacing the files that stopped it when
     /// `replace` says so.
     fn retry(&mut self, i: usize, replace: bool) -> Result<(), String> {
         // An encoder installed since is found, and one gone or changed since is noticed.
@@ -375,6 +419,9 @@ impl SpliceApp {
             return Err("Another export in the queue writes this file.".into());
         }
         let job = &mut self.queue.jobs[i];
+        if job.state == State::Kept {
+            job.guard = Reads::of(&job.project, job.base.clone()).guard(None);
+        }
         if let State::Failed(_, exists) = std::mem::replace(&mut job.state, State::Waiting)
             && replace
         {
@@ -389,7 +436,7 @@ impl SpliceApp {
         Ok(())
     }
 
-    /// Whether quitting now would drop exports: then the question is asked ([`Dialog::QueueQuit`])
+    /// Whether quitting now would stop exports: then the question is asked ([`Dialog::QueueQuit`])
     /// and nothing closes yet.
     pub fn queue_holds_quit(&mut self) -> bool {
         if self.queue.unfinished() == 0 {
@@ -400,9 +447,9 @@ impl SpliceApp {
         true
     }
 
-    /// The question asked before quitting drops exports. It appears where the pointer has just
+    /// The question asked before quitting stops exports. It appears where the pointer has just
     /// clicked ("Don't save"), so the second press of a double click must not answer it: its Quit
-    /// button works only from a frame that starts after the question was up for [`QUIT_PAUSE`]
+    /// buttons work only from a frame that starts after the question was up for [`QUIT_PAUSE`]
     /// without a press.
     pub fn queue_quit_dialog(&mut self, ctx: &egui::Context, keep: &mut bool) {
         let ready = self.queue.quit_ready;
@@ -431,8 +478,8 @@ impl SpliceApp {
                 "Every export finished or stopped meanwhile: the render queue says how each ended.".to_string()
             } else {
                 format!(
-                    "In the render queue, {}. Quitting now drops what is not finished: it is not offered again next \
-                     time, and no half-written file is left behind.",
+                    "In the render queue, {}. Quitting stops this. What you keep is in the render queue next time, \
+                     and is made from the beginning when you start it there. No half-written file is left behind.",
                     parts.join(" and ")
                 )
             });
@@ -441,15 +488,30 @@ impl SpliceApp {
                     self.discard_on_exit = false;
                     *keep = false;
                 }
-                let quit = egui::Button::new(if parts.is_empty() { "Quit" } else { "Quit and drop them" });
-                if ui.add_enabled(ready, quit).clicked() {
-                    self.queue.drop_waiting();
+                let quit = |ui: &mut Ui, text: &str| ui.add_enabled(ready, egui::Button::new(text)).clicked();
+                let kept = quit(ui, if parts.is_empty() { "Quit" } else { "Quit and keep them" });
+                let dropped = !parts.is_empty() && quit(ui, "Quit and drop them");
+                if dropped {
+                    self.queue.drop_unfinished();
+                }
+                if kept || dropped {
                     self.close_now = true;
                     *keep = false;
                 }
             });
         });
         ctx.request_repaint_after(std::time::Duration::from_millis(200));
+    }
+
+    /// Puts every export of an earlier run in line.
+    fn start_kept(&mut self) {
+        for i in 0..self.queue.jobs.len() {
+            if self.queue.jobs[i].state == State::Kept
+                && let Err(e) = self.retry(i, false)
+            {
+                self.notify_error(format!("Export: {e}"));
+            }
+        }
     }
 
     /// The render queue's panel.
@@ -467,25 +529,39 @@ impl SpliceApp {
             if ui.button("Add an export…").clicked() {
                 self.open_export_dialog();
             }
-            let finished = self.queue.jobs.iter().any(|j| !j.unfinished());
+            let finished = self.queue.jobs.iter().any(|j| !j.remains());
             if ui.add_enabled(finished, egui::Button::new("Clear finished")).clicked() {
-                self.queue.jobs.retain(Job::unfinished);
+                self.queue.jobs.retain(Job::remains);
             }
         });
+        let before = self.queue.from_before();
+        if before > 0 {
+            ui.horizontal_wrapped(|ui| {
+                let what = if before == 1 { "1 export is".into() } else { format!("{before} exports are") };
+                ui.label(format!("{what} left from last time."));
+                if before > 1 && ui.button("Start them all").clicked() {
+                    self.start_kept();
+                }
+            });
+        }
         if self.queue.jobs.is_empty() {
             ui.label(RichText::new("No exports yet. They run here one at a time while you keep editing.").weak());
         }
         for (i, job) in self.queue.jobs.iter().enumerate() {
             ui.separator();
             ui.push_id(job.id, |ui| {
-                let name = job.settings.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let name =
+                    job.settings.makes().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let label = crate::export::label(&job.settings.preset);
                 ui.horizontal(|ui| {
                     ui.add(egui::Label::new(RichText::new(name).strong()).truncate())
-                        .on_hover_text(job.settings.path.display().to_string());
+                        .on_hover_text(job.settings.makes().display().to_string());
                 });
                 ui.label(RichText::new(format!("{} · {label}", job.project.name)).small().color(theme::MUTED));
                 match &job.state {
+                    State::Kept => {
+                        ui.label("From last time, not started");
+                    }
                     State::Waiting => {
                         ui.label(waits_for(self.noise_before(i)));
                     }
@@ -524,6 +600,10 @@ impl SpliceApp {
                         }
                     };
                     match &job.state {
+                        State::Kept => {
+                            button(ui, "Start", Act::Retry(false));
+                            button(ui, "Remove", Act::Remove);
+                        }
                         State::Waiting if self.noise_before(i) > 0 => button(ui, "Cancel export", Act::Stop),
                         State::Waiting => button(ui, "Remove", Act::Remove),
                         State::Running => button(ui, "Cancel export", Act::Cancel),

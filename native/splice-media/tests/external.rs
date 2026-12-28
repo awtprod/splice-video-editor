@@ -95,11 +95,14 @@ fn an_external_encode_has_the_same_tags_timecode_frames_and_sound() {
     let Some(program) = program() else { return };
     let dir = tm::scratch("external-encode");
     let ten = VideoCodec::Hevc { hw: splice_media::encode::HwEncoder::External, ten_bit: true };
+    let av1 = VideoCodec::Av1 { hw: splice_media::encode::HwEncoder::External, ten_bit: true };
     for (name, codec, ext, pix_fmt, tag) in [
         ("h264", VideoCodec::parse("h264_ffmpeg").unwrap(), "mp4", "yuv420p", "avc1"),
         ("h264-mov", VideoCodec::parse("h264_ffmpeg").unwrap(), "mov", "yuv420p", "avc1"),
         ("hevc", VideoCodec::parse("hevc_ffmpeg").unwrap(), "mp4", "yuv420p", "hvc1"),
         ("hevc10", ten, "mp4", "yuv420p10le", "hvc1"),
+        ("av1", VideoCodec::parse("av1_ffmpeg").unwrap(), "mp4", "yuv420p", "av01"),
+        ("av1-10", av1, "mp4", "yuv420p10le", "av01"),
     ] {
         if program.encoder(codec).is_none() {
             eprintln!("SKIP {name}: no encoder");
@@ -111,7 +114,7 @@ fn an_external_encode_has_the_same_tags_timecode_frames_and_sound() {
         s.codec = codec;
         let frames = 75;
         let report = encode(&path, s, frames).unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert!(report.encoder.starts_with("libx26"), "{}", report.encoder);
+        assert!(["libx26", "libsvtav1", "libaom"].iter().any(|l| report.encoder.starts_with(l)), "{}", report.encoder);
         assert_eq!((report.frames, report.audio_samples), (frames, (75i64 * 1001 * 48000 + 29999) / 30000), "{name}");
         let p: serde_json::Value = serde_json::from_str(&tm::ffprobe_json(&[
             "-count_frames",
@@ -225,7 +228,7 @@ fn quality_and_bit_rate_change_what_is_written() {
 fn stand_in(dir: &Path, body: &str) -> ExternalFfmpeg {
     let path = dir.join("ffmpeg");
     tm::script(&path, body);
-    ExternalFfmpeg { program: path, h264: true, hevc: true, hevc_10bit: true }
+    ExternalFfmpeg { program: path, h264: true, hevc: true, hevc_10bit: true, av1: Some("libsvtav1") }
 }
 
 #[cfg(unix)]
@@ -246,7 +249,7 @@ fn a_program_that_fails_is_quoted_and_leaves_no_file() {
         assert_eq!(std::fs::read(&out).unwrap(), b"an earlier delivery");
         assert_eq!(left_over(&dir), 0, "{body}");
     }
-    let gone = ExternalFfmpeg { program: dir.join("gone"), h264: true, hevc: false, hevc_10bit: false };
+    let gone = ExternalFfmpeg { program: dir.join("gone"), h264: true, hevc: false, hevc_10bit: false, av1: None };
     let e = encode(&out, settings("h264_ffmpeg", Container::Mp4, &gone), 1).expect_err("missing").to_string();
     assert!(e.contains("could not be started"), "{e}");
     let e = encode(&out, settings("hevc_ffmpeg", Container::Mp4, &gone), 1).expect_err("no libx265").to_string();
@@ -329,9 +332,9 @@ fn asking_a_program_about_its_encoders_is_bounded() {
     assert!(!e.h264, "no pixel formats named");
     let none = stand_in(&dir, "echo \"Codec 'libx264' is not recognized by FFmpeg.\"").program;
     let e = ExternalFfmpeg::probe(&none, Duration::from_secs(20)).unwrap();
-    assert!(!e.h264 && !e.hevc && !e.hevc_10bit);
+    assert!(!e.h264 && !e.hevc && !e.hevc_10bit && e.av1.is_none());
     let eight =
         stand_in(&dir, "echo \"Encoder ${3#encoder=} [x]:\"; echo '    Supported pixel formats: yuv420p nv12'").program;
     let e = ExternalFfmpeg::probe(&eight, Duration::from_secs(20)).unwrap();
-    assert!(e.h264 && e.hevc && !e.hevc_10bit, "{e:?}");
+    assert!(e.h264 && e.hevc && !e.hevc_10bit && e.av1.is_none(), "{e:?}");
 }

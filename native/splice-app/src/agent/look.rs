@@ -241,8 +241,9 @@ pub(crate) fn exports(app: &SpliceApp) -> Vec<Value> {
 
 fn export_row(app: &SpliceApp, j: &crate::queue::Job) -> Value {
     use crate::queue::State;
-    let mut v = json!({ "file": j.settings.path.file_name().unwrap_or_default().to_string_lossy() });
+    let mut v = json!({ "file": j.settings.makes().file_name().unwrap_or_default().to_string_lossy() });
     let (state, more) = match &j.state {
+        State::Kept => ("left from last time, not started", None),
         State::Waiting => ("waiting", None),
         State::Running => {
             let (done, all) = app.export.as_ref().map_or((0, 1), |e| e.progress());

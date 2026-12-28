@@ -84,12 +84,16 @@ pub fn app(dir: &Path) -> SpliceApp {
 
 /// An application with its own settings folder and an optional GPU.
 pub fn app_with(dir: &Path, gpu: Option<GpuContext>) -> SpliceApp {
+    app_started(dir, gpu, true)
+}
+
+pub fn app_started(dir: &Path, gpu: Option<GpuContext>, no_recovery: bool) -> SpliceApp {
     let config = dir.join("config");
     SpliceApp::new(
         Startup {
             project: None,
             config_dir: Some(config),
-            no_recovery: true,
+            no_recovery,
             audio: Some(splice_app::sound::null_opener(48_000, 2)),
             log_dir: None,
             alone: None,

@@ -445,7 +445,8 @@ fn an_encoder_that_fails_in_the_middle_ends_the_export() {
     tm::script(&program, "head -c 31104 > /dev/null; echo 'disk quota' >&2; exit 3");
     let out = dir.join("out.mp4");
     let mut o = ExportOptions::picture(VideoCodec::parse("h264_ffmpeg").unwrap());
-    o.external = Some(splice_media::external::ExternalFfmpeg { program, h264: true, hevc: true, hevc_10bit: true });
+    o.external =
+        Some(splice_media::external::ExternalFfmpeg { program, h264: true, hevc: true, hevc_10bit: true, av1: None });
     let got = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let seen = got.clone();
     o.progress = Some(Box::new(move |done, _| {

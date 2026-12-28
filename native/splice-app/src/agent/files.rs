@@ -155,7 +155,14 @@ pub fn tools() -> Vec<Tool> {
                             "youtube_1080p and youtube_4k are H.264 for online video, review_copy is small, prores_master is for further work.",
                         ),
                     ),
-                    ("path", or_null(path("The new file. Its ending follows the preset."))),
+                    (
+                        "format",
+                        or_null(choice(
+                            &FORMATS,
+                            "Instead of the preset's format. png, png_alpha (transparent), tiff, dpx and exr make a new folder of pictures, without sound.",
+                        )),
+                    ),
+                    ("path", or_null(path("The new file. Its ending follows the format."))),
                     ("range", choice(&["whole", "marks"], "All of it (unless given), or from the In to the Out mark.")),
                     (
                         "loudness",
@@ -174,7 +181,13 @@ pub fn tools() -> Vec<Tool> {
                 let i = EXPORTS.iter().position(|e| a["preset"] == *e).unwrap_or(0);
                 let to = if a["path"].is_string() { format!(" to {}", shown(&a["path"])) } else { String::new() };
                 let what = if a["range"] == "marks" { "the marked part" } else { "the sequence" };
-                format!("Export {what} as {}{to}", crate::recipe::PRESETS[i].name)
+                let preset = crate::recipe::PRESETS[i].name;
+                match a["format"].as_str() {
+                    // (The master is as the sequence is; the others have a size of their own.)
+                    Some(f) if i == EXPORTS.len() - 1 => format!("Export {what} as {}{to}", crate::export::label(f)),
+                    Some(f) => format!("Export {what} as {}, sized for {preset}{to}", crate::export::label(f)),
+                    None => format!("Export {what} as {preset}{to}"),
+                }
             },
         },
         Tool {
@@ -190,6 +203,24 @@ pub fn tools() -> Vec<Tool> {
         },
     ]
 }
+
+/// The formats an export can have instead of its preset's ([`crate::export::PRESETS`]).
+const FORMATS: [&str; 14] = [
+    "h264",
+    "hevc",
+    "hevc_10bit",
+    "av1",
+    "av1_10bit",
+    "prores",
+    "prores_4444",
+    "dnxhr_hq",
+    "ffv1",
+    "png",
+    "png_alpha",
+    "tiff",
+    "dpx",
+    "exr",
+];
 
 fn shown(v: &Value) -> String {
     one_line(v.as_str().unwrap_or("?"))
@@ -291,14 +322,19 @@ fn export_video(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         s.path = path_of(&a["path"])?;
     }
     crate::recipe::PRESETS[i].apply(&mut s, &p);
+    if let Some(f) = a["format"].as_str().filter(|f| FORMATS.contains(f)) {
+        s.preset = f.into();
+        s.with_extension();
+    }
     s.span = if a["range"] == "marks" { Span::InOut } else { Span::Whole };
     s.loudness = a["loudness"].as_f64();
     s.burn_captions = a["burn_captions"] == true;
     // (Where the project is on the computer, the model was not told.)
     let to = match a["path"].is_string() {
-        true => s.path.display().to_string(),
-        false => format!("{}, beside the project", s.path.file_name().unwrap_or_default().to_string_lossy()),
+        true => s.makes().display().to_string(),
+        false => format!("{}, beside the project", s.makes().file_name().unwrap_or_default().to_string_lossy()),
     };
+    let to = if crate::export::pictures(&s.preset).is_some() { format!("a folder of pictures, {to}") } else { to };
     app.queue_export(s)?;
     let then = if app.agent.outside.alone.is_some() {
         "It is made only while you are here: call wait_for_exports until it is done."

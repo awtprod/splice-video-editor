@@ -561,6 +561,11 @@ fn a_project_is_edited_and_saved_without_a_window() {
     };
     assert_eq!((&v["exports"][0]["state"], one.is_file()), (&json!("done"), true), "{v}");
     c.call("export_video", export(&two)).expect("queued");
+    // Another format than the preset's: a folder of pictures.
+    let mut pictures = export(&dir.join("three.mov"));
+    pictures["format"] = json!("tiff");
+    let said = c.call("export_video", pictures).expect("queued").to_string();
+    assert!(said.contains("folder of pictures") && said.contains("three. It is made"), "{said}");
     c.call("set_color", json!({ "clips": [clip], "changes": { "exposure": 0.2 } })).expect("graded");
     c.call("save_look", json!({ "clip": clip, "name": "Warm" })).expect("kept");
 
@@ -571,7 +576,7 @@ fn a_project_is_edited_and_saved_without_a_window() {
     assert_ne!(c.call("get_project", json!({})).unwrap()["clips"], 0);
     drop(c);
     t.join().unwrap().expect("a clean end");
-    assert!(two.is_file());
+    assert!(two.is_file() && dir.join("three").join("three_000001.tif").is_file());
 
     let after = splice_app::prefs::Prefs::load(&config);
     assert_eq!(after.ripple, changed.ripple);

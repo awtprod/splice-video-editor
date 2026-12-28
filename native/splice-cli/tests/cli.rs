@@ -75,6 +75,23 @@ fn ranges_take_timecodes_frames_and_seconds() {
     assert!(v["timecode"].is_null(), "{v}");
 }
 
+/// A picture's name makes a folder of them, in that format, and the folder is what is named.
+#[test]
+fn a_pictures_name_makes_an_image_sequence() {
+    let dir = tm::scratch("cli-pictures");
+    let p = write(&dir, "p.json", &project(&source(&dir, 1), 1.0));
+    for (name, folder, file) in
+        [("a.tif", "a", "a_000005.tif"), ("a.dpx", "a 2", "a_000005.dpx"), ("b.exr", "b", "b_000005.exr")]
+    {
+        let o = splice(&["export", &s(&p), &s(&dir.join(name)), "--range", "f:0-f:5"]);
+        let said = String::from_utf8_lossy(&o.stdout).into_owned();
+        assert!(o.status.success(), "{name}: {}", String::from_utf8_lossy(&o.stderr));
+        assert!(said.starts_with(&format!("wrote {}: 5 frames", dir.join(folder).display())), "{said}");
+        assert_eq!(std::fs::read_dir(dir.join(folder)).unwrap().count(), 5, "{name}");
+        assert!(dir.join(folder).join(file).is_file(), "{name}");
+    }
+}
+
 #[test]
 fn validate_refuses_what_export_refuses() {
     let dir = tm::scratch("cli-validate");
