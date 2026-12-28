@@ -66,6 +66,7 @@ pub static KNOWN: [(&str, u64, &str); 33] = [
 pub struct Checked {
     path: PathBuf,
     /// The file that was read, still open: what lies at its path may be another by now.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "it is only held"))]
     open: Option<File>,
     /// The name it has on the list.
     pub file: &'static str,
