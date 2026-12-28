@@ -198,7 +198,8 @@ fn the_file_menu_offers_it_and_asks_before_replacing_unsaved_work() {
         h.step();
     }
     assert!(matches!(h.state().dialog, Some(splice_app::dialogs::Dialog::Recover)));
-    h.get_by_label_contains("Recover Untitled").click();
+    // (Several without a name are told apart by it.)
+    h.get_by_label_contains(", kept just now").click();
     for _ in 0..3 {
         h.step();
     }

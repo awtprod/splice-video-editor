@@ -1488,6 +1488,7 @@ impl SpliceApp {
                     ui.label("Splice did not close cleanly. These autosaves have changes that were not saved:");
                     ui.label("\"Decide later\" keeps them: they are offered at the next start and from File > Recover unsaved work….");
                     let mut chosen = None;
+                    let now = crate::document::unix_now();
                     for (i, r) in self.recoveries.iter().enumerate() {
                         let name = if r.info.name.is_empty() { "Untitled".to_string() } else { r.info.name.clone() };
                         let from = r.info.project.as_ref().map(|p| format!(" ({})", p.display())).unwrap_or_default();
@@ -1496,7 +1497,8 @@ impl SpliceApp {
                         } else {
                             from
                         };
-                        if ui.button(format!("Recover {name}{from}")).clicked() {
+                        let kept = crate::document::ago(now, r.info.saved_at);
+                        if ui.button(format!("Recover {name}{from}, kept {kept}")).clicked() {
                             chosen = Some(i);
                         }
                     }

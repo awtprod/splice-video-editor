@@ -56,3 +56,34 @@ fn alternating_formats_do_not_create_new_textures() {
         assert_eq!(up.counters().textures_created, after_warmup, "{w}x{h}: textures were made again");
     }
 }
+
+/// Of a large picture few spares stay, however recent its size and however many were in use at once.
+#[test]
+fn many_large_frames_let_go_of_at_once_leave_few_spares() {
+    let Some(gpu) = gpu() else { return };
+    let layout = layout_of(Pixel::RGBA64LE).unwrap();
+    let color = ColorInfo::from_raw(
+        RawColor { space: 1, range: 2, primaries: 1, trc: 1, chroma_location: 1 },
+        false,
+        false,
+        540,
+    );
+    let row = 960 * 8;
+    let plane = Plane { row_bytes: row, data: vec![128; row * 540], width: 960, height: 540 };
+    let whole = VideoFrame::from_planes(960, 540, layout, vec![plane], color);
+    for (f, of_one, stay) in [(whole, 1, 2), (frame(Pixel::YUV420P, 1920, 1080), 3, 0)] {
+        let mut up = Uploader::new().with_spare_limit(1 << 20);
+        let held: Vec<_> = (0..12).map(|_| up.upload(&gpu, &f).unwrap()).collect();
+        let one = held[0].texture_bytes();
+        drop(held);
+        gpu.wait();
+        let c = up.counters();
+        assert_eq!(c.textures_created, 12 * of_one);
+        // (One luma plane's four, and four of the chroma's: under three frames.)
+        let most = if stay > 0 { stay * one } else { 4 * one };
+        assert!(c.spare_texture_bytes <= most, "{c:?}, one frame has {one}");
+        // The next one needs none made.
+        drop(up.upload(&gpu, &f).unwrap());
+        assert_eq!(up.counters().textures_created, 12 * of_one);
+    }
+}

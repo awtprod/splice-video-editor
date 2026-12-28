@@ -397,3 +397,24 @@ fn a_match_never_leaves_a_clip_worse_than_it_was() {
     assert!(put(&p, "1", &found) == p, "{found:?}");
     assert!(found.left < 1e-6, "{found:?}");
 }
+
+/// The few frames that are measured are decoded once each, not again for every value tried, though all
+/// the frames between them would not fit in memory (minutes of 4K took minutes).
+#[test]
+fn frames_are_not_decoded_again_for_each_value_tried() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("balance-once");
+    let master = file(&dir, "master.mov", &cast([0.62, 0.52, 0.4], 0.0));
+    let bytes = tm::PATCH as usize * SCENE.len() * tm::PATCH as usize * 3;
+    for (name, gop) in [("long.mov", "250"), ("intra.mov", "1")] {
+        let f = dir.join(name);
+        let (from, to) = (master.to_string_lossy(), f.to_string_lossy());
+        tm::ffmpeg(&["-i", &from, "-c:v", "libx264", "-crf", "8", "-pix_fmt", "yuv420p10le", "-g", gop, &to]);
+        let options = EngineOptions { cache_bytes: 8 * bytes, ..Default::default() };
+        let mut engine = Engine::new(&gpu, options);
+        let p = project(&[(&f, json!({}))]);
+        auto(&mut engine, &gpu, &p, "0", &Control::default()).expect("balanced");
+        let cache = engine.decoding_stats().0;
+        assert_eq!((cache.misses, cache.evictions), (7, 0), "{name}: {cache:?}");
+    }
+}

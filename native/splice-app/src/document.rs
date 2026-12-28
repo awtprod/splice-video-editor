@@ -1016,8 +1016,20 @@ fn remove_autosave(dir: &Path, key: &str) {
     let _ = std::fs::remove_file(file.with_extension("json"));
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// How long before `now` something was (both seconds since 1970), in words.
+pub fn ago(now: u64, then: u64) -> String {
+    let past = now.saturating_sub(then);
+    let (n, what) = match past {
+        0..60 => return "just now".into(),
+        60..3600 => (past / 60, "minute"),
+        3600..86_400 => (past / 3600, "hour"),
+        _ => (past / 86_400, "day"),
+    };
+    format!("{n} {what}{} ago", if n == 1 { "" } else { "s" })
 }
 
 /// This run's tag in recovery file names (file-name safe).
@@ -1188,6 +1200,18 @@ mod tests {
         assert_eq!(d.names_from(Path::new(b)).unwrap()("shot.mov"), Some(full.clone()));
         assert_eq!(d.names_from(&Path::new(a).join("q")).unwrap()("shot.mov").as_deref(), Some("../shot.mov"));
         assert_eq!(d.names_from(Path::new(b)).unwrap()(&full), None, "as it is");
+    }
+
+    #[test]
+    fn how_long_ago_in_words() {
+        let said = |past: u64| ago(1_000_000, 1_000_000 - past);
+        assert_eq!(
+            [said(0), said(59), said(60), said(3599)],
+            ["just now", "just now", "1 minute ago", "59 minutes ago"]
+        );
+        assert_eq!([said(7200), said(86_400), said(200_000)], ["2 hours ago", "1 day ago", "2 days ago"]);
+        // (The clock was set back meanwhile.)
+        assert_eq!(ago(5, 10), "just now");
     }
 
     /// A project is kept by its whole path, whatever it was opened by.
