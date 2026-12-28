@@ -458,11 +458,14 @@ fn captions_go_beside_an_export_and_a_retry_replaces_nothing() {
         )
     };
     let mut said = script(vec![to("one.mov")]);
-    said.extend(script(vec![to("two.mov"), ("render_queue", json!({ "action": "cancel" }))]));
+    // (Cancelled in the same breath: it cannot be done by then.)
+    said.push(Says::Answer("", vec![to("two.mov"), ("render_queue", json!({ "action": "cancel" }))]));
+    said.push(Says::Answer("Done.", vec![]));
     said.extend(script(vec![("render_queue", json!({ "action": "retry" }))]));
     said.extend(script(vec![("render_queue", json!({ "action": "retry" }))]));
     let stand = Stand::start(Form::Claude, said);
     talk_to(&mut app, &stand, Form::Claude);
+    app.prefs.assistant.at_once = true;
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
     let asked = asks(&mut h, "export it");
     assert!(asked[0].contains("one.vtt"), "{asked:?}");
@@ -477,7 +480,7 @@ fn captions_go_beside_an_export_and_a_retry_replaces_nothing() {
     step_until(&mut h, "the end", |a| a.queue.unfinished() == 0);
     assert!(matches!(h.state().queue.jobs[1].state, State::Failed(..)), "{:?}", h.state().queue.jobs[1].state);
     asks(&mut h, "and again");
-    let (why, failed) = told(&stand, 7, 0);
+    let (why, failed) = told(&stand, 6, 0);
     assert!(failed && why.contains("Files are there that it would replace"), "{why}");
     assert_eq!(h.state().queue.unfinished(), 0);
     assert_eq!(std::fs::read(dir.join("two.mov")).unwrap(), b"the user's own");

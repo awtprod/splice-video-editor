@@ -239,16 +239,18 @@ fn an_export_is_as_it_was_asked_for() {
     if !rate.is_empty() {
         (asked_for["mbit"], asked_for["sound_kbit"]) = (json!(7.5), json!(192));
     }
-    let mut calls = script(vec![
-        ("set_marks", json!({ "in": 1.0, "out": 2.0 })),
-        ("export_video", asked_for),
-        ("render_queue", json!({ "action": "cancel" })),
-        ("export_video", json!({ "format": "prores", "mbit": 20.0 })),
-    ]);
+    // (Cancelled in the same breath: it cannot be done by then.)
+    let cancel = ("render_queue", json!({ "action": "cancel" }));
+    let mut calls = vec![
+        Says::Answer("", vec![("set_marks", json!({ "in": 1.0, "out": 2.0 }))]),
+        Says::Answer("", vec![("export_video", asked_for), cancel]),
+    ];
+    calls.extend(script(vec![("export_video", json!({ "format": "prores", "mbit": 20.0 }))]));
     calls.extend(script(vec![("render_queue", json!({ "action": "retry" }))]));
     calls.extend(script(vec![("render_queue", json!({ "action": "remove" }))]));
     let stand = Stand::start(Form::Claude, calls);
     talk_to(&mut app, &stand, Form::Claude);
+    app.prefs.assistant.at_once = true;
     let mut h = harness(app, Some(rs), SIZE);
     let asked = asks(&mut h, "export");
     let question = asked.iter().find(|a| a.contains("Export the marked part")).expect("asked");
@@ -257,8 +259,8 @@ fn an_export_is_as_it_was_asked_for() {
     }
     let made: Value = serde_json::from_str(&did(&stand, 1, 0)).expect("facts");
     assert_eq!((made["size"].as_str(), made["fps"].as_f64()), (Some("640x360"), Some(47.952)), "{made}");
-    did(&stand, 2, 0);
-    let (rate, failed) = told(&stand, 3, 0);
+    did(&stand, 1, 1);
+    let (rate, failed) = told(&stand, 2, 0);
     assert!(failed && rate.contains("rate of its own"), "{rate}");
     step_until(&mut h, "the cancelled export", |a| a.queue.unfinished() == 0);
     assert_eq!(h.state().queue.jobs[0].state, State::Cancelled);
