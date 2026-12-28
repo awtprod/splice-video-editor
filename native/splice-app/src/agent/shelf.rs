@@ -636,11 +636,10 @@ mod tests {
         log[2] = Entry::Said("好".repeat(9_000));
         let t = told(&log).expect("told");
         assert!(t.matches('好').count() > 7_000 && t.contains("the plan is"), "letters are counted, not bytes");
-        // (A line that was kept is no longer than this, and yet two of them are too much.)
-        log[2] = Entry::Said("好".repeat(30_000));
-        log.extend([Entry::Said("x".repeat(30_000)), Entry::Said("y".repeat(30_000))]);
+        // (A step that failed has two such texts.)
+        log.push(Entry::Did { says: "x".repeat(9_000), step: Step::Failed("y".repeat(9_000)) });
         let t = told(&log).expect("told");
-        assert!(t.contains("yyyy") && t.chars().count() < TOLD + 1000);
+        assert!(t.contains("xxxx") && t.chars().count() < TOLD + 1000);
     }
 
     #[test]

@@ -454,7 +454,7 @@ fn captions_go_beside_an_export_and_a_retry_replaces_nothing() {
     let to = |f: &str| {
         (
             "export_video",
-            json!({ "preset": "prores_master", "path": dir.join(f), "width": 320, "caption_files": ["srt"] }),
+            json!({ "preset": "prores_master", "path": dir.join(f), "width": 320, "caption_files": ["vtt"] }),
         )
     };
     let mut said = script(vec![to("one.mov")]);
@@ -464,9 +464,10 @@ fn captions_go_beside_an_export_and_a_retry_replaces_nothing() {
     let stand = Stand::start(Form::Claude, said);
     talk_to(&mut app, &stand, Form::Claude);
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
-    asks(&mut h, "export it");
+    let asked = asks(&mut h, "export it");
+    assert!(asked[0].contains("one.vtt"), "{asked:?}");
     step_until(&mut h, "the export", |a| a.queue.unfinished() == 0);
-    assert!(dir.join("one.mov").is_file() && dir.join("one.srt").is_file());
+    assert!(dir.join("one.mov").is_file() && dir.join("one.vtt").is_file());
     asks(&mut h, "another, and stop it");
     step_until(&mut h, "the cancelled one", |a| a.queue.unfinished() == 0);
     assert_eq!(h.state().queue.jobs[1].state, State::Cancelled);
@@ -750,5 +751,44 @@ fn a_request_in_and_out_of_a_nest_is_one_step() {
     assert_eq!(state(&h), after, "only the second request");
     h.state_mut().run(Command::Action(Action::Undo)).unwrap();
     assert_eq!(state(&h), before, "the whole of the first, and not the user's marker");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Into a Resolve library with changes that are not proven yet only when that was said.
+#[test]
+fn an_unproven_save_to_resolve_is_only_made_when_it_was_allowed() {
+    let dir = common::scratch("care-resolve");
+    let Some(made) = common::resolve_library(&dir) else { return };
+    let library = dir.join("library");
+    let save = |name: &str, more: bool| {
+        let mut a = json!({ "library": library, "name": name });
+        if more {
+            a["allow_unproven"] = json!(true);
+        }
+        ("save_to_resolve", a)
+    };
+    let mut app = common::app(&dir);
+    app.run(Command::OpenForeign(PathBuf::from(made["drp"].as_str().unwrap()), 0)).unwrap();
+    app.wait_background(Duration::from_secs(120));
+    app.dialog = None;
+    let stand = Stand::start(Form::Claude, script(vec![save("One", false), save("Two", true)]));
+    talk_to(&mut app, &stand, Form::Claude);
+    let mut h = window(app);
+    let asked = asks(&mut h, "into the library");
+    assert!(!asked[0].contains("allowed") && asked[1].contains("allowed"), "{asked:?}");
+    let (no, failed) = told(&stand, 0, 0);
+    assert!(failed && no.contains("not yet proven"), "{no}");
+    assert!(did(&stand, 1, 0).contains("Saved as a new Resolve project"));
+    let mut found = Vec::new();
+    let mut folders = vec![library.clone()];
+    while let Some(d) = folders.pop() {
+        for e in std::fs::read_dir(d).unwrap().flatten() {
+            if e.file_type().unwrap().is_dir() {
+                found.push(e.file_name().to_string_lossy().into_owned());
+                folders.push(e.path());
+            }
+        }
+    }
+    assert!(found.iter().any(|n| n == "Two") && !found.iter().any(|n| n == "One"), "{found:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

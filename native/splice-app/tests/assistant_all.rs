@@ -182,7 +182,9 @@ fn the_edit_is_handed_over_and_comes_back() {
     let dir = common::scratch("all-hand-over");
     let mut app = with_clips(&dir);
     saved(&mut app, &dir.join("film.splice"));
-    let all = json!({ "formats": ["fcpxml", "edl", "otio", "fcp7_xml"], "folder": dir, "name": "cut" });
+    let all =
+        json!({ "formats": ["fcpxml", "edl", "otio", "fcp7_xml"], "folder": dir, "name": "cut", "sound_edl": true });
+    let plain = json!({ "formats": ["edl"], "folder": dir, "name": "plain" });
     let stand = Stand::start(
         Form::Claude,
         script(vec![
@@ -190,6 +192,7 @@ fn the_edit_is_handed_over_and_comes_back() {
             ("export_timeline", all),
             ("export_aaf", json!({ "path": dir.join("mix.aaf"), "copy_sound": true, "handles": 1.0 })),
             ("open_project", json!({ "path": dir.join("cut.fcpxml") })),
+            ("export_timeline", plain),
         ]),
     );
     talk_to(&mut app, &stand, Form::Claude);
@@ -197,6 +200,8 @@ fn the_edit_is_handed_over_and_comes_back() {
     asks(&mut h, "hand it over");
     let report = did(&stand, 0, 0);
     assert!(dir.join("cut.fcpxml").is_file() && dir.join("cut.otio").is_file(), "{report}");
+    assert!(dir.join("cut-V1.edl").is_file() && dir.join("cut-A1.edl").is_file(), "{report}");
+    assert!(dir.join("plain-V1.edl").is_file() && !dir.join("plain-A1.edl").exists(), "only when asked for");
     assert!(report.contains("cut.fcpxml") || report.contains("EDL"), "it says what was written: {report}");
     let (again, failed) = told(&stand, 1, 0);
     assert!(failed && again.contains("already exist") && again.contains("another name"), "{again}");

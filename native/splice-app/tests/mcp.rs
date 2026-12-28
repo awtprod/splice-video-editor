@@ -1006,6 +1006,17 @@ fn an_undo_reaches_into_a_nest_it_worked_in() {
     one(&mut app, &a, "open_sequence", json!({})).expect("outside");
     assert!(one(&mut app, &a, "undo", json!({ "what": "undo" })).is_err());
     assert_eq!(inside(&app), 2);
+    // Nor what both did there before it came out: that is one step out here.
+    app.run(Command::EnterNest(nest.clone())).unwrap();
+    app.run(Command::Seek(splice_model::Time::from_secs(1))).unwrap();
+    app.run(Command::Action(Action::AddMarker)).unwrap();
+    let _ = one(&mut app, &a, "get_project", json!({}));
+    one(&mut app, &a, "add_marker", marker("Too")).expect("made");
+    one(&mut app, &a, "open_sequence", json!({})).expect("outside");
+    let both = inside(&app);
+    assert_eq!(both, 4);
+    let e = one(&mut app, &a, "undo", json!({ "what": "undo" })).unwrap_err();
+    assert!(e.contains("not yours") && inside(&app) == both, "{e}");
 }
 
 /// How safe the user's work is and where their panels are is not another program's to change;
@@ -1040,6 +1051,13 @@ fn preferences_are_changed_in_the_open_and_never_to_less_safe_ones() {
     assert!(says(&mut app).contains("snapping"));
     one(&mut app, &a, "set_preferences", json!({})).expect("only told");
     assert_eq!(says(&mut app), "");
+    // Without a window nothing of it is written, whoever asks.
+    let kept = || std::fs::read_to_string(dir.join("config/keymap.txt")).unwrap_or_default();
+    let before = kept();
+    assert!(before.contains("F9"));
+    app.agent.outside.alone = Some(false);
+    common::stand::call(&mut app, "set_preferences", json!({ "shortcut_for": "undo", "keys": "F8" }));
+    assert_eq!(kept(), before);
 }
 
 /// A program that leaves while a project is read for it does not have it opened afterwards, and

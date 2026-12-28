@@ -241,3 +241,25 @@ pub fn same_sound_twice(dir: &std::path::Path) -> (std::path::PathBuf, std::path
     }
     (files.remove(0), files.remove(0))
 }
+
+/// The reference's synthetic Resolve library (Python 3 and FFmpeg), or `None` (skipped unless
+/// the fixtures are required).
+pub fn resolve_library(dir: &Path) -> Option<serde_json::Value> {
+    let out = std::process::Command::new(if cfg!(windows) { "python" } else { "python3" })
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/resolve_fixtures.py"))
+        .arg("show")
+        .arg(dir.join("library"))
+        .arg(dir.join("media"))
+        .output();
+    match out {
+        Ok(o) if o.status.success() => Some(serde_json::from_slice(&o.stdout).unwrap()),
+        other => {
+            assert!(
+                std::env::var_os("SPLICE_REQUIRE_FIXTURES").is_none(),
+                "the Resolve fixture could not be made: {other:?}"
+            );
+            eprintln!("skipped: the Resolve fixture needs Python 3 and FFmpeg");
+            None
+        }
+    }
+}
