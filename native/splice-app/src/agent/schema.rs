@@ -54,6 +54,35 @@ pub fn or_null(mut schema: Value) -> Value {
     schema
 }
 
+/// A tool's arguments as a model is told them, without what says nothing: every message pays for
+/// them. (That there are no fields but these is said once; [`check`] holds each object to it.)
+pub fn told(schema: &Value) -> Value {
+    let mut v = shorter(schema);
+    v["additionalProperties"] = false.into();
+    v
+}
+
+fn shorter(v: &Value) -> Value {
+    match v {
+        Value::Object(o) => {
+            let says = |(k, v): &(&String, &Value)| match k.as_str() {
+                "description" => *v != "",
+                "required" => *v != &json!([]),
+                "additionalProperties" => false,
+                _ => true,
+            };
+            o.iter().filter(says).map(|(k, v)| (k.clone(), shorter(v))).collect::<Map<_, _>>().into()
+        }
+        Value::Array(a) => a.iter().map(shorter).collect(),
+        // (100.0 is 100.)
+        Value::Number(n) => match n.as_f64() {
+            Some(f) if n.is_f64() && f.fract() == 0.0 && f.abs() < 1e9 => (f as i64).into(),
+            _ => v.clone(),
+        },
+        _ => v.clone(),
+    }
+}
+
 fn is(kind: &str, v: &Value) -> bool {
     match kind {
         "object" => v.is_object(),
@@ -211,6 +240,21 @@ mod tests {
         assert!(said(json!({"clip": "c", "crop": {"top": 1}})).starts_with("There is no \"crop.top\". Use: "));
         assert_eq!(said(json!({"clip": "c", "crop": null})), "");
         assert_eq!(said(json!([1])), "the arguments must be of type object.");
+    }
+
+    #[test]
+    fn a_model_is_told_what_says_something() {
+        let s = object(&[("crop", object(&[("left", number(0.0, 0.5, "")), ("on", flag("On."))], &[]))], &["crop"]);
+        assert_eq!(
+            told(&s),
+            json!({ "type": "object", "required": ["crop"], "additionalProperties": false, "properties": { "crop": {
+                "type": "object",
+                "properties": {
+                    "left": { "type": "number", "minimum": 0, "maximum": 0.5 },
+                    "on": { "type": "boolean", "description": "On." },
+                },
+            } } })
+        );
     }
 
     #[test]

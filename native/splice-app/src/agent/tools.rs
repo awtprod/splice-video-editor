@@ -125,7 +125,7 @@ pub const HERE_ONLY: [&str; 1] = ["voice_over"];
 
 /// The tools as they are told to a model, always the same and in the same order.
 pub fn told() -> Vec<Offered> {
-    tools().iter().map(|t| Offered { name: t.name, about: t.about.into(), schema: t.schema.clone() }).collect()
+    tools().iter().map(|t| Offered { name: t.name, about: t.about.into(), schema: schema::told(&t.schema) }).collect()
 }
 
 /// The arguments as they are to be used, or what is wrong with them.

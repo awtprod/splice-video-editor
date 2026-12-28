@@ -170,7 +170,7 @@ impl Server {
                 "name": t.name,
                 "title": title,
                 "description": t.about,
-                "inputSchema": t.schema,
+                "inputSchema": crate::agent::schema::told(&t.schema),
                 "annotations": {
                     "title": title,
                     "readOnlyHint": looks,

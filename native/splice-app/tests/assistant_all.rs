@@ -408,9 +408,9 @@ fn the_window_and_the_preferences_are_set() {
             (
                 "show",
                 json!({ "panel": "mixer", "source": item, "source_in": 0.5, "source_out": 1.5, "snapping": !snap,
-                    "zoom": "fit", "playback": "half", "safe_areas": true }),
+                    "zoom": "fit", "playback": "half", "safe_areas": true, "workspace": "assistant" }),
             ),
-            ("set_preferences", json!({ "autosave_seconds": 30, "shortcut_for": "zoom-in", "keys": "Ctrl+B" })),
+            ("set_preferences", json!({ "autosave_seconds": 30, "shortcut_for": "Zoom in", "keys": "Ctrl+B" })),
             ("set_preferences", json!({ "shortcut_for": "nothing of the kind" })),
         ]),
     );
@@ -419,6 +419,7 @@ fn the_window_and_the_preferences_are_set() {
     let mut h = window(app);
     asks(&mut h, "set it up");
     did(&stand, 0, 0);
+    assert!(h.state().assistant_alone(), "in a column of its own");
     let (list, failed) = told(&stand, 2, 0);
     assert!(failed && list.contains("There are: "), "{list}");
     let a = h.state();

@@ -974,8 +974,8 @@ impl SpliceApp {
                 }
             };
             r.free = self.prefs.assistant.at_once || self.agent.all_allowed;
-            // (Its own step is the one that an undo takes back now.)
-            let own = self.agent.stepped && self.doc.editor.at_joined() && args["steps"].as_u64().unwrap_or(1) == 1;
+            // (Its own step, of this request or the last, is the one that an undo takes back now.)
+            let own = self.doc.editor.at_joined() && args["steps"].as_u64().unwrap_or(1) == 1;
             r.calls[at].beyond = tool.name == "undo" && args["what"] != "redo" && !own;
             let about_files = |p: &Planned| {
                 p.call.as_ref().is_ok_and(|(tool, a)| !p.allowed && !self.agent.folders.cover(tool, a, &p.files))

@@ -391,6 +391,16 @@ fn it_sees_and_hears_the_timeline() {
     let (w, h) = sheet.dimensions();
     let at = |x: u32| i32::from(sheet.get_pixel(x, h / 2).0[0]);
     assert!(w > 1000 && at(w / 4) > 140 && at(3 * w / 4) < 20, "{w}: {} and {}", at(w / 4), at(3 * w / 4));
+    // The captions are in it, as in the monitor.
+    call(&mut app, "add_captions", json!({ "captions": [{ "text": "HELLO", "start": 0, "end": 2 }] }));
+    call(&mut app, "set_caption_style", json!({ "style": { "color": "#ffdd00", "captionPlace": "top" } }));
+    let args = tools::checked(tool, &json!({ "times": [1] })).unwrap();
+    let Ok(Did::Soon(rx)) = tools::run(&mut app, tool, &args) else { panic!("it looks") };
+    let seen = rx.recv_timeout(SOON).unwrap().expect("a picture");
+    let frame = image::load_from_memory(&seen.picture.expect("a picture").0).expect("a PNG file").to_rgb8();
+    let yellow = |(_, _, p): &(u32, u32, &image::Rgb<u8>)| p.0[0] > 200 && p.0[1] > 170 && p.0[2] < 90;
+    let rows: Vec<u32> = frame.enumerate_pixels().filter(yellow).map(|(_, y, _)| y).collect();
+    assert!(rows.len() > 100 && rows.iter().all(|y| *y < frame.height() / 2), "{} yellow", rows.len());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -829,7 +839,10 @@ fn every_editing_tool_does_its_work() {
     let caption = marks["captions"][0]["id"].clone();
     go(&mut app, "change_caption", json!({ "caption": caption, "text": "First", "end": 0.75 }));
     go(&mut app, "change_caption", json!({ "caption": caption, "remove": true }));
-    go(&mut app, "set_caption_style", json!({ "style": { "fontSize": 60 } }));
+    go(&mut app, "set_caption_style", json!({ "style": { "fontSize": 60, "captionPlace": "top" } }));
+    has(&call(&mut app, "list_markers_and_captions", json!({})), "/captionStyle/captionPlace", json!("top"));
+    let e = try_call(&mut app, "set_caption_style", &json!({ "style": { "x": 50 } })).unwrap_err();
+    assert!(e.contains("captionMargin"), "it says what there is: {e}");
     go(&mut app, "add_marker", json!({ "at": 1.0, "name": "Cut here", "color": "red" }));
     let marker = call(&mut app, "list_markers_and_captions", json!({}))["markers"][0]["id"].clone();
     go(&mut app, "change_marker", json!({ "marker": marker, "note": "Sure?" }));
@@ -1163,6 +1176,32 @@ fn an_undo_of_the_users_steps_is_asked_about_whatever_was_allowed() {
     app.answer_assistant(false, false);
     app.wait_assistant(SOON);
     assert!(ValidProject::ptr_eq(app.doc.project(), &before));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What the last request did, and nobody has touched since, is its own to take back.
+#[test]
+fn the_last_requests_changes_are_taken_back_without_a_question() {
+    let dir = common::scratch("assistant-undo-last");
+    let mut app = with_clips(&dir);
+    let undo = || Says::Answer("", vec![("undo", json!({ "what": "undo" }))]);
+    let end = || Says::Answer("Done.", vec![]);
+    let s = Stand::start(
+        Form::Claude,
+        vec![Says::Answer("", vec![add_one(1.0), add_one(2.0)]), end(), undo(), end(), undo(), end()],
+    );
+    talk_to(&mut app, &s, Form::Claude);
+    app.prefs.assistant.at_once = true;
+    let before = app.doc.project().clone();
+    for words in ["Try it.", "Undo that."] {
+        app.tell_assistant(words, false).expect("sent");
+        app.wait_assistant(SOON);
+    }
+    assert!(app.agent.asked().is_empty() && ValidProject::ptr_eq(app.doc.project(), &before));
+    // What is left is the user's own.
+    app.tell_assistant("And what was before.", false).expect("sent");
+    app.wait_assistant(SOON);
+    assert_eq!(app.agent.asked().len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

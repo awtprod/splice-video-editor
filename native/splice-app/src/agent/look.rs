@@ -471,6 +471,9 @@ fn list_marks(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         .collect();
     let mut v = page(rows, skip(a), 200, "captions");
     v["markers"] = markers.into();
+    if p.captions.is_some() {
+        v["captionStyle"] = splice_model::edit::caption_style::caption_style(&p).into();
+    }
     Ok(Did::Said(v.to_string()))
 }
 

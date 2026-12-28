@@ -41,7 +41,14 @@ pub fn tools() -> Vec<Tool> {
             about: "How the window shows things: brings a panel to the front, zooms the timeline, opens a clip in the source monitor, sets snapping, ripple mode, linked selection, how finely playback is drawn, full screen. Nothing of the edit changes.",
             schema: object(
                 &[
-                    ("panel", choice(&PANELS, "Bring it to the front.")),
+                    ("panel", choice(&PANELS, "Bring it to the front; none can be closed.")),
+                    (
+                        "workspace",
+                        choice(
+                            &["assistant", "classic"],
+                            "Lay all panels out anew: with this chat in a column, or without.",
+                        ),
+                    ),
                     ("zoom", choice(&["in", "out", "fit"], "The timeline.")),
                     ("source", text("A media item's id: open it in the source monitor.")),
                     ("source_in", seconds("Its In mark there.")),
@@ -210,6 +217,9 @@ fn show(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     if a["match_frame"].is_string() {
         app.run(Command::MatchFrameOf(clip_of(&p, &a["match_frame"])?))?;
     }
+    if let Some(w) = a["workspace"].as_str() {
+        app.lay_out(w == "classic");
+    }
     if let Some(i) = PANELS.iter().position(|t| a["panel"] == *t) {
         app.show_tab(Tab::ALL[i]);
     }
@@ -219,7 +229,7 @@ fn show(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
 
 fn set_preferences(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     if let Some(name) = a["shortcut_for"].as_str() {
-        let action = Action::ALL.iter().find(|x| x.name().eq_ignore_ascii_case(name.trim()));
+        let action = Action::ALL.iter().find(|x| x.name().eq_ignore_ascii_case(&name.trim().replace([' ', '_'], "-")));
         let action = action.ok_or_else(|| {
             let all: Vec<&str> = Action::ALL.iter().map(|x| x.name()).collect();
             format!("There is no action \"{name}\". There are: {}.", all.join(", "))

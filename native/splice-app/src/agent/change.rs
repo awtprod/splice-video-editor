@@ -2,7 +2,7 @@
 //! gives by pointing (a playhead, a selection) is given here by name and put back by
 //! [`super::tools::run`].
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use splice_audio::duck::{BOUNDS, Ducking};
 use splice_audio::level::Target;
 use splice_model::edit::attributes::Attributes;
@@ -888,13 +888,14 @@ pub fn tools() -> Vec<Tool> {
         tool(
             "set_caption_style",
             "Sets how all the captions look; \"plain\" goes back to the usual look first.",
-            object(&[("plain", flag("Back to the usual look.")), ("style", fields::title_style())], &[]),
+            object(&[("plain", flag("Back to the usual look.")), ("style", fields::caption_style())], &[]),
             |app, a| {
                 if a["plain"] == true {
                     app.run(Command::CaptionStyle(None))?;
                 }
                 if a["style"].is_object() {
-                    app.run(Command::CaptionStyle(Some(Box::new(title(&json!({ "style": a["style"] }))))))?;
+                    let more = fields::caption_values(&a["style"]);
+                    app.run(Command::CaptionStyle(Some(Box::new(TitlePatch { more, ..Default::default() }))))?;
                 }
                 done()
             },
