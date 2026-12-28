@@ -768,6 +768,45 @@ pub fn lift_range(p: &ValidProject, extract: bool, ctx: Ctx, ids: &mut Ids) -> O
     commit(p, next, ctx)
 }
 
+/// Removes several stretches of the timeline on every unlocked track, one after another and apart
+/// from each other: what [`lift_range`] does with each, in one edit and checked once, so that the
+/// hesitations of an hour go in a moment. The marks stay. With `close` the captions go along with
+/// what they are written under.
+pub fn remove_ranges(p: &ValidProject, ranges: &[(Time, Time)], close: bool, ctx: Ctx, ids: &mut Ids) -> Outcome {
+    let ranges: Vec<(Time, Time)> = ranges.iter().map(|r| (snap(p, r.0), snap(p, r.1))).collect();
+    if ranges.iter().any(|r| r.0 < Time::ZERO || r.1 <= r.0) || ranges.windows(2).any(|w| w[1].0 < w[0].1) {
+        return fail(Code::InvalidArgument, "The stretches to remove have to come one after another.");
+    }
+    let lanes: HashSet<Lane> = p.clips.iter().filter(|c| !p.track_locked(&c.kind, c.track)).map(|c| c.lane()).collect();
+    ensure_unblocked(&ctx)?;
+    let mut next = p.to_project();
+    // From the last to the first, whose times then still hold.
+    for &(from, to) in ranges.iter().rev() {
+        let links = clear_range(p, &mut next, &lanes, from, to, true, ids)?;
+        if close {
+            next.clips.for_each_mut(|c| {
+                if lanes.contains(&c.lane()) && c.start >= to - E6 {
+                    let start = snap(p, c.start - (to - from));
+                    c.to_mut().start = start;
+                }
+            });
+        }
+        links.settle(&mut next);
+    }
+    if close && let Some(captions) = &mut next.captions {
+        // How much is gone before a time.
+        let gone = |t: Time| ranges.iter().fold(Time::ZERO, |sum, r| sum + (t.min(r.1) - r.0).max(Time::ZERO));
+        captions.retain_mut(|c| {
+            let end = c.start + c.duration;
+            let (start, end) = (c.start - gone(c.start), end - gone(end));
+            let stays = end > start || c.duration <= Time::ZERO;
+            (c.start, c.duration) = (start, end - start);
+            stays
+        });
+    }
+    commit(p, next, ctx)
+}
+
 // ------------------------------------------------------------------ placing source
 
 /// Whether a media item carries sound (`hasSound`).
