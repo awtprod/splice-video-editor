@@ -54,6 +54,12 @@ pub fn remove_media(p: &ValidProject, ids: &[MediaId], ctx: Ctx) -> Outcome {
             if p.clips.iter().any(|c| c.media_id.as_ref() == Some(id)) {
                 return fail(Code::Refused, format!("{} is used in the timeline; delete its clips first.", item.name));
             }
+            let by = |c: &&Arc<Clip>| c.transition_style.as_ref().is_some_and(|s| s.picture.as_ref() == Some(id));
+            if let Some(c) = p.clips.iter().find(by) {
+                let at = p.timecode().label(c.start);
+                let why = format!("{} is the picture of the wipe at {at}; give that another one first.", item.name);
+                return fail(Code::Refused, why);
+            }
             if p.media.iter().any(|m| m.parent_media_id.as_ref() == Some(id)) {
                 return fail(Code::Refused, format!("{} has subclips; delete them first.", item.name));
             }

@@ -325,6 +325,8 @@ pub enum Command {
     EditTransition(ClipId, crate::transitions::TransitionEdit),
     /// Add a transition of a type at the cut a clip starts on.
     AddTransition(ClipId, splice_model::schema::Transition),
+    /// Makes a type and a look what the default key adds.
+    SetDefaultTransition(splice_model::schema::Transition, splice_model::transition::TransitionStyle),
     /// A clip's fades, channels and volume.
     SetSound(ClipId, Box<po::ClipSound>),
     /// Show the sound effects panel, for a track or the master (`None`: the selected clip).
@@ -913,6 +915,7 @@ impl SpliceApp {
             Command::SelectTransition(id) => self.select_transition(id),
             Command::EditTransition(id, edit) => self.edit_transition(&id, &edit)?,
             Command::AddTransition(id, kind) => self.add_transition(&id, &kind)?,
+            Command::SetDefaultTransition(kind, style) => self.set_default_transition(kind, style)?,
             Command::SetSound(id, sound) => {
                 self.edit_sound(|p, c, _| po::set_clip_sound(p, &id, &sound, c))?;
             }
@@ -1303,6 +1306,7 @@ impl SpliceApp {
                 self.dialog = Some(crate::dialogs::Dialog::Nest { name, error: None });
             }
             Action::MakeSubclip => self.ask_subclip()?,
+            Action::Transitions => self.ask_transition(None)?,
             Action::NewTitle => {
                 let at = self.doc.editor.time;
                 self.new_title(at)?;

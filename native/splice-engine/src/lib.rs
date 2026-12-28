@@ -25,6 +25,7 @@ mod glyphs;
 pub mod guard;
 pub mod multicam;
 pub mod nest;
+pub mod passage;
 pub mod plan;
 mod playback;
 pub mod raw_proxy;

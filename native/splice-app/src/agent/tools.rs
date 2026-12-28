@@ -510,6 +510,7 @@ pub fn offered(c: &Command) -> Offer {
         Command::ExportMarkers(..) => Tool("export_markers"),
         Command::SelectTransition(_) => VIEW,
         Command::EditTransition(..) | Command::AddTransition(..) => Tool("set_transition"),
+        Command::SetDefaultTransition(..) => No("what a key adds is the user's to choose"),
         Command::SetSound(..) => Tool("set_sound"),
         Command::SetAutomation(..) => Tool("set_automation"),
         Command::SoundFx(..) => Tool("set_sound_effects"),
@@ -572,7 +573,7 @@ fn offered_action(a: Action) -> Offer {
         | Action::FullScreen
         | Action::Assistant => VIEW,
         Action::AddMarker | Action::AddClipMarker => Tool("add_marker"),
-        Action::DefaultTransition | Action::DefaultAudioTransition => Tool("set_transition"),
+        Action::DefaultTransition | Action::DefaultAudioTransition | Action::Transitions => Tool("set_transition"),
         Action::MakeSubclip => Tool("set_subclip"),
         Action::NewTitle => Tool("add_title"),
         Action::Nest => Tool("nest_clips"),

@@ -62,6 +62,9 @@ pub struct Prefs {
     /// Looks saved for titles.
     #[serde(deserialize_with = "crate::title_looks::read")]
     pub title_looks: Vec<crate::title_looks::Look>,
+    /// The transition the default key adds.
+    #[serde(deserialize_with = "crate::transition_gallery::read")]
+    pub default_transition: crate::transition_gallery::Chosen,
     /// Which model the assistant talks to, and what it may do.
     #[serde(deserialize_with = "crate::agent::service::read")]
     pub assistant: crate::agent::service::Settings,
@@ -95,6 +98,7 @@ impl Default for Prefs {
             proxy_halvings: 1,
             proxies_on_import: Default::default(),
             title_looks: Vec::new(),
+            default_transition: Default::default(),
             assistant: Default::default(),
         }
     }

@@ -1949,6 +1949,7 @@ impl SpliceApp {
                 self.menu_item(ui, "Lift", Action::Lift);
                 self.menu_item(ui, "Extract", Action::Extract);
                 self.menu_item(ui, "Add default transition", Action::DefaultTransition);
+                self.menu_item(ui, "Transitions…", Action::Transitions);
                 self.menu_item(ui, "Add default sound transition", Action::DefaultAudioTransition);
                 ui.separator();
                 self.menu_item(ui, "Nest…", Action::Nest);

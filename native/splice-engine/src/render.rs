@@ -444,6 +444,8 @@ pub struct Engine {
     scratch: Vec<((u32, u32), [wgpu::Texture; 2])>,
     /// Working textures for drawing nested sequences, by size.
     nest_scratch: Vec<((u32, u32), [wgpu::Texture; 2])>,
+    /// Two more, for the transitions of [`crate::passage`].
+    passage_scratch: Vec<((u32, u32), [wgpu::Texture; 2])>,
     nests: NestCache,
     uses: u64,
     warned: HashSet<Notice>,
@@ -585,6 +587,7 @@ impl Engine {
             solids: HashMap::new(),
             scratch: Vec::new(),
             nest_scratch: Vec::new(),
+            passage_scratch: Vec::new(),
             nests: NestCache { capacity: nest_frames, entries: VecDeque::new(), hits: 0, misses: 0 },
             uses: 0,
             warned: HashSet::new(),
@@ -768,6 +771,7 @@ impl Engine {
         self.sources.clear();
         self.scratch.clear();
         self.nest_scratch.clear();
+        self.passage_scratch.clear();
         self.nests.entries.clear();
         self.black = None;
         self.solids.clear();
@@ -1215,9 +1219,21 @@ impl Engine {
                         pending.push((l.clone(), p));
                     }
                 }
-                Op::Dissolve { outgoing, incoming, progress, sweep } => {
+                Op::Dissolve { outgoing, incoming, progress, sweep, passage, step } => {
                     let o = outgoing.as_ref().and_then(|l| take().map(|p| (l.clone(), p)));
                     let i = incoming.as_ref().and_then(|l| take().map(|p| (l.clone(), p)));
+                    let map = passage.as_ref().and_then(|p| p.map.as_ref());
+                    let map = map.and_then(|l| take().map(|p| (l.clone(), p)));
+                    if let Some(passage) = passage.as_ref().filter(|p| p.alone()) {
+                        self.flush(gpu, seq, plan, &cur, &mut pending, &mut cleared, ow, oh, report)?;
+                        if !cleared {
+                            self.compositor.compose(gpu, &cur, &[])?;
+                            cleared = true;
+                        }
+                        self.pass_alone(gpu, seq, plan, passage, [o, i], (*progress, *step), [&cur, &other], report)?;
+                        report.dissolves += 1;
+                        continue;
+                    }
                     // B = below + incoming (in `other`), A = below + outgoing (in `cur`). With
                     // nothing below, both start from the background and nothing is copied.
                     let below = cleared || !pending.is_empty();
@@ -1229,7 +1245,9 @@ impl Engine {
                     let (mut ca, mut cb) = (below, below);
                     self.flush(gpu, seq, plan, &cur, &mut a, &mut ca, ow, oh, report)?;
                     self.flush(gpu, seq, plan, &other, &mut b, &mut cb, ow, oh, report)?;
-                    if let Some(sweep) = sweep {
+                    if let Some(passage) = passage {
+                        self.pass(gpu, seq, plan, passage, map, *progress, [&cur, &other], report)?;
+                    } else if let Some(sweep) = sweep {
                         let frame = (plan.width, plan.height);
                         let edge = sweep.edge(*progress, frame, &output_map(frame.0, frame.1, ow, oh));
                         self.canvas.sweep(gpu, &cur, &other, &edge)?;
@@ -1247,6 +1265,100 @@ impl Engine {
             self.compositor.compose(gpu, &cur, &[])?;
         }
         Ok(cur)
+    }
+
+    /// Where the frame lies on an output, and what the composites hold.
+    fn lies(&self, plan: &FramePlan, ow: u32, oh: u32) -> splice_render::passage::Lies {
+        let (w, h) = (plan.width, plan.height);
+        let out = output_map(w, h, ow, oh);
+        let ((x0, y0), (x1, y1)) = (out.apply(0.0, 0.0), out.apply(f64::from(w), f64::from(h)));
+        splice_render::passage::Lies::new([x0, y0, x1 - x0, y1 - y0], &self.compositor.settings)
+    }
+
+    /// Turns `cur` (what is below and the outgoing side) into `other` (that and the incoming one) as
+    /// a transition says, in `cur`.
+    #[allow(clippy::too_many_arguments)]
+    fn pass(
+        &mut self,
+        gpu: &Gpu,
+        seq: &Project,
+        plan: &FramePlan,
+        passage: &crate::passage::Passage,
+        map: Option<(LayerPlan, Picture)>,
+        progress: f64,
+        [cur, other]: [&wgpu::Texture; 2],
+        report: &mut FrameReport,
+    ) -> Result<()> {
+        use crate::passage::Kind;
+        let (ow, oh) = (cur.width(), cur.height());
+        let [out, drawn] = scratch_in(&mut self.passage_scratch, MAX_NEST_SIZES, gpu, ow, oh)?;
+        let lies = self.lies(plan, ow, oh);
+        match &passage.kind {
+            Kind::Edge(e) => {
+                let by_map = passage.map.is_some();
+                if let Some((mut l, p)) = map {
+                    // Over the whole frame, cut off where its shape is another.
+                    let par = crate::follow::par(p.frame.sample_aspect_ratio.map(|r| r.to_f64()));
+                    let own = f64::from(p.frame.full.0) * par / f64::from(p.frame.full.1.max(1));
+                    let of = f64::from(plan.width) / f64::from(plan.height.max(1));
+                    // (And a little over: a scaled picture's size is rounded down.)
+                    l.transform.scale = (own / of).max(of / own) * 1.01;
+                    let mut one = vec![(l, p)];
+                    self.flush(gpu, seq, plan, &drawn, &mut one, &mut false, ow, oh, report)?;
+                } else if by_map {
+                    // (Its picture could not be read: the notice says so.)
+                    self.canvas.mix(gpu, cur, other, progress)?;
+                    return Ok(());
+                }
+                self.canvas.field(gpu, &out, [cur, other], by_map.then_some(&drawn), e, &lies)?;
+            }
+            Kind::Light(m) => self.canvas.light_mix(gpu, &out, [cur, other], m, &lies)?,
+            _ => return Ok(()),
+        }
+        self.canvas.copy(gpu, cur, &out)?;
+        Ok(())
+    }
+
+    /// Draws a transition that moves or smears its two sides over what is in `cur`.
+    #[allow(clippy::too_many_arguments)]
+    fn pass_alone(
+        &mut self,
+        gpu: &Gpu,
+        seq: &Project,
+        plan: &FramePlan,
+        passage: &crate::passage::Passage,
+        sides: [Option<(LayerPlan, Picture)>; 2],
+        (progress, step): (f64, f64),
+        [cur, other]: [&wgpu::Texture; 2],
+        report: &mut FrameReport,
+    ) -> Result<()> {
+        let (ow, oh) = (cur.width(), cur.height());
+        let aspect = f64::from(plan.width) / f64::from(plan.height.max(1));
+        let Some(how) = crate::passage::smears(&passage.kind, progress, step, aspect) else { return Ok(()) };
+        let [sum, alone] = scratch_in(&mut self.passage_scratch, MAX_NEST_SIZES, gpu, ow, oh)?;
+        let lies = self.lies(plan, ow, oh);
+        let mut begun = false;
+        for (side, steps) in sides.into_iter().zip(how) {
+            let Some(side) = side else { continue };
+            // By itself, on nothing.
+            let was = std::mem::replace(&mut self.compositor.settings.background, [0.0; 4]);
+            let drawn = self.flush(gpu, seq, plan, &alone, &mut vec![side], &mut false, ow, oh, report);
+            self.compositor.settings.background = was;
+            drawn?;
+            let mut src = &alone;
+            if let [first, _] = steps[..] {
+                self.canvas.smear(gpu, other, src, &first, false, &lies)?;
+                src = other;
+            }
+            if let Some(last) = steps.last() {
+                self.canvas.smear(gpu, &sum, src, last, begun, &lies)?;
+                begun = true;
+            }
+        }
+        if begun {
+            self.canvas.over(gpu, cur, &sum, &lies)?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -16,7 +16,7 @@ use splice_model::schema::{
     AudioFx, AudioMode, AudioTransition, AutomationPoint, ChannelMap, Clip, ClipColor, ClipKind, MARKER_COLORS, Marks,
     MediaKind, SourceMarks, TrackKind, Transition,
 };
-use splice_model::transition::TransitionStyle;
+use splice_model::transition::{MIXES, MOTIONS, TransitionStyle};
 use splice_model::{ClipId, FrameRate, Time, ValidProject};
 
 use super::fields;
@@ -384,12 +384,18 @@ pub fn tools() -> Vec<Tool> {
             object(
                 &[
                     ("clip", text("The id of the clip that comes in.")),
-                    ("type", choice(&KINDS, "Which; cut takes the transition away.")),
+                    (
+                        "type",
+                        choice(
+                            &KINDS,
+                            "Which; film mixes light, luma is a wipe by a picture, leak a light leak, whip a whip pan; cut takes the transition away.",
+                        ),
+                    ),
                     (
                         "direction",
                         choice(
-                            &splice_model::transition::DIRECTIONS,
-                            "Which way a wipe, push or slide goes; right unless given.",
+                            &WAYS,
+                            "right, left, down or up for wipe, push, slide, whip and leak; out or in for iris and box; (anti)clockwise for clock; which parts of the picture go first for luma. The first unless given.",
                         ),
                     ),
                     (
@@ -397,10 +403,30 @@ pub fn tools() -> Vec<Tool> {
                         number(
                             0.0,
                             splice_model::transition::MAX_SOFTNESS,
-                            "How soft a wipe's edge is, percent of the frame's height; hard unless given.",
+                            "How soft the edge of a wipe, iris, box, clock or luma is, percent of the frame's height; hard unless given.",
                         ),
                     ),
-                    ("color", text("What a fade goes through, like #ffffff; black unless given.")),
+                    (
+                        "border",
+                        number(
+                            0.0,
+                            splice_model::transition::MAX_BORDER,
+                            "A line along that edge, same percent; none unless given.",
+                        ),
+                    ),
+                    (
+                        "color",
+                        text("What a fade goes through, like #ffffff; black unless given. Or a border's or a leak's."),
+                    ),
+                    ("amount", number(0.0, 100.0, "How strong a blur, zoom, whip or leak is; 50 unless given.")),
+                    (
+                        "ease",
+                        choice(
+                            &splice_model::transition::EASES,
+                            "Starts slowly, ends slowly or both; even unless given.",
+                        ),
+                    ),
+                    ("picture", text("For luma: the media id of a still; its dark parts change over first.")),
                     ("length", seconds("Seconds; 1 if not given, less where the clips have little unused footage.")),
                     (
                         "place",
@@ -419,7 +445,14 @@ pub fn tools() -> Vec<Tool> {
             transition,
             |p, a| match a["type"].as_str() {
                 Some("cut") => format!("Take the transition off {}", these(p, &a["clip"])),
-                t => format!("Begin {} with a {}", these(p, &a["clip"]), t.unwrap_or("dissolve")),
+                t => {
+                    let t = t.unwrap_or("dissolve");
+                    let name = match crate::transition_look::looks().iter().find(|l| l.motion == Some(t)) {
+                        Some(l) => l.label.to_lowercase(),
+                        None => t.to_string(),
+                    };
+                    format!("Begin {} with a {name}", these(p, &a["clip"]))
+                }
             },
         ),
         tool(
@@ -1131,7 +1164,31 @@ fn capital(text: &str) -> String {
     c.next().into_iter().flat_map(char::to_uppercase).chain(c).collect()
 }
 
-const KINDS: [&str; 6] = ["dissolve", "wipe", "push", "slide", "fade", "cut"];
+const KINDS: [&str; 15] = [
+    "dissolve", "film", "blur", "zoom", "whip", "leak", "wipe", "push", "slide", "iris", "box", "clock", "luma",
+    "fade", "cut",
+];
+const WAYS: [&str; 10] = ["right", "left", "down", "up", "out", "in", "clockwise", "anticlockwise", "dark", "light"];
+
+/// Refuses what is given for a look that a transition of this kind does not have.
+fn fits(kind: &Transition, name: &str, style: &TransitionStyle) -> Result<(), String> {
+    crate::transition_look::allowed(style)?;
+    let kept = style.clone().tidy(kind).unwrap_or_default();
+    let first = splice_model::transition::directions(style.motion()).first().is_some_and(|d| *d == style.direction());
+    let lost = [
+        ("direction", style.direction.is_some() && kept.direction.is_none() && !(first && *kind == Transition::Wipe)),
+        ("soft edge", style.softness.is_some_and(|n| n != 0.0) && kept.softness.is_none()),
+        ("border", style.border.is_some_and(|n| n != 0.0) && kept.border.is_none()),
+        ("amount", style.amount.is_some_and(|n| n != 50.0) && kept.amount.is_none()),
+        ("ease", style.ease.is_some() && kept.ease.is_none()),
+        ("picture", style.picture.is_some() && kept.picture.is_none()),
+        ("colour", style.color.is_some() && kept.color.is_none() && style.color() != kept.color()),
+    ];
+    match lost.iter().find(|l| l.1) {
+        Some((what, _)) => Err(format!("This transition ({name}) has no {what}.")),
+        None => Ok(()),
+    }
+}
 
 /// The names of what a change sets, in words.
 fn changed(v: &Value, but: &[&str]) -> String {
@@ -1331,10 +1388,17 @@ fn transition(app: &mut SpliceApp, a: &Value) -> Run {
     } else {
         let of = |k: &str| a[k].as_str().map(String::from);
         let style = TransitionStyle {
-            motion: matches!(kind, "push" | "slide").then(|| kind.into()),
+            motion: MOTIONS[1..].iter().chain(&MIXES).find(|m| **m == kind).map(|m| (*m).into()),
             direction: of("direction"),
             softness: a["softness"].as_f64(),
             color: of("color"),
+            border: a["border"].as_f64(),
+            amount: a["amount"].as_f64(),
+            ease: of("ease"),
+            picture: match a["picture"].is_null() {
+                true => None,
+                false => media_of(&p, &a["picture"])?.pop(),
+            },
             ..Default::default()
         };
         let length = time_of(&p, &a["length"])?.map(|t| p.frame_rate.frame_round(t).max(1));
@@ -1342,17 +1406,20 @@ fn transition(app: &mut SpliceApp, a: &Value) -> Run {
         if has && length.is_some_and(|n| c.transition_duration.is_some_and(|d| p.frame_rate.frames(n) < d)) {
             edit(app, TransitionEdit::Length(length.unwrap_or(1)))?;
         }
-        let kind = Transition::parse(if style.motion.is_some() { "wipe" } else { kind });
-        if c.kind != ClipKind::Audio && matches!(kind, Transition::Wipe | Transition::Fade) {
+        let name = kind;
+        let mix = kind == "dissolve" || MIXES.contains(&kind);
+        let kind = Transition::parse(match style.motion {
+            Some(_) if mix => "dissolve",
+            Some(_) => "wipe",
+            None => kind,
+        });
+        if c.kind != ClipKind::Audio && (style != TransitionStyle::default() || !mix) {
+            fits(&kind, name, &style)?;
             edit(app, TransitionEdit::Style(kind, style))?;
         } else if style != TransitionStyle::default() {
-            return Err(match c.kind {
-                ClipKind::Audio => {
-                    "A sound has no direction, softness or colour, and is not pushed: use dissolve or fade."
-                }
-                _ => "A dissolve has no direction, softness or colour.",
-            }
-            .into());
+            return Err(
+                "A sound has no picture to wipe, blur or push: use dissolve or fade, with none of the look.".into()
+            );
         } else if !has {
             app.run(Command::AddTransition(id.clone(), kind))?;
         } else {

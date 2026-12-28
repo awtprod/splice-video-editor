@@ -183,7 +183,7 @@ fn on_screen(key: &str) -> Option<&'static str> {
         "markers" => "Its markers",
         "effects" => "Its picture effects",
         "finish" => "Its flip, lens correction, luma key, blur, sharpening, mosaic, glow, vignette, grain or shadow",
-        "transitionStyle" => "The direction, soft edge or colour of its transition",
+        "transitionStyle" => "The look of its transition (kind, direction, edge, colour)",
         "denoise" => "Its noise reduction",
         "rawSettings" => "Its Camera RAW settings",
         "colorLabel" => "Its colour label",

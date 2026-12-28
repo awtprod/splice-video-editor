@@ -330,12 +330,15 @@ pub enum Op {
     Layer(LayerPlan),
     /// `A = below + outgoing`, `B = below + incoming`, result `A·(1 − p) + B·p`. Either side
     /// may be empty (a disabled clip): the other then dissolves against what is below.
-    /// With a `sweep` it is not mixed: `B` is behind the moving edge, `A` ahead of it.
+    /// With a `sweep` it is not mixed: `B` is behind the moving edge, `A` ahead of it. With a
+    /// `passage` it does what that says; a frame is `step` of its way.
     Dissolve {
         outgoing: Option<LayerPlan>,
         incoming: Option<LayerPlan>,
         progress: f64,
         sweep: Option<crate::sweep::Sweep>,
+        passage: Option<Box<crate::passage::Passage>>,
+        step: f64,
     },
 }
 
@@ -357,14 +360,20 @@ impl FramePlan {
     pub fn layers(&self) -> impl Iterator<Item = &LayerPlan> {
         self.ops.iter().flat_map(|op| match op {
             Op::Layer(l) => vec![l],
-            Op::Dissolve { outgoing, incoming, .. } => outgoing.iter().chain(incoming.iter()).collect(),
+            Op::Dissolve { outgoing, incoming, passage, .. } => {
+                let map = passage.iter().filter_map(|p| p.map.as_ref());
+                outgoing.iter().chain(incoming.iter()).chain(map).collect()
+            }
         })
     }
 
     pub(crate) fn layers_mut(&mut self) -> impl Iterator<Item = &mut LayerPlan> {
         self.ops.iter_mut().flat_map(|op| match op {
             Op::Layer(l) => vec![l],
-            Op::Dissolve { outgoing, incoming, .. } => outgoing.iter_mut().chain(incoming.iter_mut()).collect(),
+            Op::Dissolve { outgoing, incoming, passage, .. } => {
+                let map = passage.iter_mut().filter_map(|p| p.map.as_mut());
+                outgoing.iter_mut().chain(incoming.iter_mut()).chain(map).collect()
+            }
         })
     }
 }
@@ -981,6 +990,23 @@ fn plan_track(
             };
             done[i] = true;
             let has_prior = it.prior.is_some();
+            let style = it.clip.transition_style.as_ref();
+            let step = rate.frame().as_secs_f64() / duration.max(1e-6);
+            // (What is drawn by itself first cannot be mixed with what is below as its mode says, and
+            // an adjustment has no picture of its own.)
+            let plain = |l: &LayerPlan| l.mode == splice_render::BlendMode::Normal && l.content != Content::Adjustment;
+            let passage = |w: f64, sides: [&Option<LayerPlan>; 2], notices: &mut Vec<Notice>| {
+                let found = crate::passage::Passage::of(project, it.clip, w)?;
+                let by_map = |k: &crate::passage::Kind| matches!(k, crate::passage::Kind::Edge(e) if e.field == splice_render::passage::Field::Map);
+                if by_map(&found.kind) && found.map.is_none() {
+                    let what = "the picture this wipe goes by is not there: it is played as a cross dissolve";
+                    let kind = NoticeKind::Warning(what.into());
+                    notices.push(Notice { clip: Some(it.clip.id.clone()), kind });
+                    return None;
+                }
+                (!found.alone() || sides.into_iter().flatten().all(plain)).then(|| Box::new(found))
+            };
+            let by_picture = |style: &splice_model::transition::TransitionStyle| style.motion() == "luma";
             match t.kind {
                 Kind::Dissolve if has_prior => {
                     if p <= 0.0 {
@@ -988,27 +1014,40 @@ fn plan_track(
                     } else if p >= 1.0 {
                         ops.extend(incoming.map(Op::Layer));
                     } else {
-                        ops.push(Op::Dissolve { outgoing, incoming, progress: p, sweep: None });
+                        let progress = crate::passage::eased(style, p);
+                        let passage = passage(progress, [&outgoing, &incoming], notices);
+                        ops.push(Op::Dissolve { outgoing, incoming, progress, sweep: None, passage, step });
                     }
                 }
                 Kind::Dissolve => {
                     // Nothing before it: the clip fades in over what is below.
-                    if let Some(mut l) = incoming {
-                        l.opacity *= p.clamp(0.0, 1.0);
+                    let progress = crate::passage::eased(style, p);
+                    let passage =
+                        if p > 0.0 && p < 1.0 { passage(progress, [&None, &incoming], notices) } else { None };
+                    if passage.is_some() {
+                        ops.push(Op::Dissolve { outgoing: None, incoming, progress, sweep: None, passage, step });
+                    } else if let Some(mut l) = incoming {
+                        l.opacity *= progress;
                         ops.push(Op::Layer(l));
                     }
                 }
                 _ => {
                     // Wipe: a hard edge moving left to right.
                     let w = if clock >= duration - 1e-6 { 1.0 } else { (clock / duration).clamp(0.0, 1.0) };
-                    let sweep = crate::sweep::Sweep::of(it.clip.transition_style.as_ref());
+                    let sweep = crate::sweep::Sweep::of(style);
+                    let running = w > 0.0 && w < 1.0;
+                    let w = if running { crate::passage::eased(style, w) } else { w };
+                    let passage = if running { passage(w, [&outgoing, &incoming], notices) } else { None };
                     match (outgoing, incoming) {
+                        (outgoing, incoming) if passage.is_some() || (running && style.is_some_and(by_picture)) => {
+                            ops.push(Op::Dissolve { outgoing, incoming, progress: w, sweep: None, passage, step });
+                        }
                         (mut outgoing, mut incoming) if sweep.is_some() && w > 0.0 && w < 1.0 => {
                             let shifts = sweep.expect("checked").shifts(w);
                             for (l, shift) in [&mut outgoing, &mut incoming].into_iter().zip(shifts) {
                                 l.iter_mut().for_each(|l| l.shift = shift);
                             }
-                            ops.push(Op::Dissolve { outgoing, incoming, progress: w, sweep });
+                            ops.push(Op::Dissolve { outgoing, incoming, progress: w, sweep, passage: None, step });
                         }
                         (o, i) if sweep.is_some() => ops.extend(if w > 0.0 { i } else { o }.map(Op::Layer)),
                         (o, Some(mut l)) => {

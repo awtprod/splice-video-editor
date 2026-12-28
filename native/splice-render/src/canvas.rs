@@ -84,6 +84,8 @@ pub struct Canvas {
     enc_pipeline_layout: wgpu::PipelineLayout,
     /// A moving edge between two composites.
     sweep: crate::sweep::Sweep,
+    /// The other ways from one composite to another.
+    pub(crate) passage: crate::passage::Passage,
     /// Composite → 16-bit R'G'B'A frame, [from linear light, from the signal].
     to_frame: [wgpu::RenderPipeline; 2],
     /// Textures of frames made by [`Canvas::to_frame`], reused once those frames drop.
@@ -260,6 +262,7 @@ impl Canvas {
         };
         Canvas {
             sweep: crate::sweep::Sweep::new(gpu),
+            passage: crate::passage::Passage::new(gpu),
             to_frame: [to_frame(true), to_frame(false)],
             frames: Default::default(),
             mix,
@@ -666,7 +669,7 @@ fn q(v: f32) -> u32 {{ return u32(clamp(round(v), 0.0, e.m.x)); }}"
     }
 }
 
-fn same_size(a: &wgpu::Texture, b: &wgpu::Texture) -> Result<()> {
+pub(crate) fn same_size(a: &wgpu::Texture, b: &wgpu::Texture) -> Result<()> {
     if a.size() != b.size() || a.format() != TARGET_FORMAT || b.format() != TARGET_FORMAT {
         return Err(Error::Unsupported("canvas textures must be Rgba16Float of the same size".into()));
     }

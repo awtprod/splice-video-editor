@@ -985,6 +985,49 @@ fn every_editing_tool_does_its_work() {
     go(&mut app, "set_transition", json!({ "clip": v[1], "type": "dissolve" }));
     let e = try_call(&mut app, "set_transition", &json!({ "clip": v[1], "type": "dissolve", "direction": "up" }));
     assert!(e.as_ref().is_err_and(|e| e.contains("no direction")), "{e:?}");
+    let whole = |app: &SpliceApp| {
+        let c = app.doc.project().clip(v[1].as_str()).unwrap().clone();
+        json!([c.transition, c.transition_style])
+    };
+    for (kind, more, now) in [
+        (
+            "iris",
+            json!({ "direction": "in", "border": 2, "color": "#ff0000" }),
+            json!(["wipe", { "motion": "iris", "direction": "in", "border": 2.0, "color": "#ff0000" }]),
+        ),
+        (
+            "clock",
+            json!({ "softness": 5, "ease": "out" }),
+            json!(["wipe", { "motion": "clock", "softness": 5.0, "ease": "out" }]),
+        ),
+        (
+            "whip",
+            json!({ "direction": "left", "amount": 80 }),
+            json!(["dissolve", { "motion": "whip", "direction": "left", "amount": 80.0 }]),
+        ),
+        ("film", json!({}), json!(["dissolve", { "motion": "film" }])),
+        ("dissolve", json!({ "ease": "inOut" }), json!(["dissolve", { "ease": "inOut" }])),
+    ] {
+        let mut a = json!({ "clip": v[1], "type": kind });
+        a.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        go(&mut app, "set_transition", a);
+        assert_eq!(whole(&app), now, "{kind}");
+    }
+    assert_eq!(listed(&mut app), "dissolve");
+    for (a, says) in [
+        (json!({ "type": "luma" }), "goes by a picture"),
+        (json!({ "type": "luma", "picture": "nothing" }), "no media item"),
+        (json!({ "type": "zoom", "softness": 5 }), "no soft edge"),
+        (json!({ "type": "push", "border": 5 }), "no border"),
+        (json!({ "type": "iris", "direction": "left" }), "out, in"),
+        (json!({ "type": "whip", "ease": "in" }), "no ease"),
+        (json!({ "type": "fade", "amount": 5 }), "no amount"),
+    ] {
+        let mut a = a;
+        a["clip"] = json!(v[1]);
+        let e = try_call(&mut app, "set_transition", &a);
+        assert!(e.as_ref().is_err_and(|e| e.contains(says)), "{a}: {e:?}");
+    }
     go(&mut app, "set_transition", json!({ "clip": v[1], "type": "cut" }));
     let quieter = json!({ "clips": [a[1]], "volume": 80 });
     let e = try_call(&mut app, "set_sound", &quieter);

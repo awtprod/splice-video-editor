@@ -6,7 +6,7 @@ A short, candid answer for independent filmmakers, based on what has been built 
 
 **Not yet as your only tool, and not on a deadline.** The native editor is an alpha. With 0.2.0-alpha.2 you can take a short film from camera files to a master: cut it, bring log footage into the sequence's colours, grade it with primaries and with corrections that follow a face or a window, balance and clean up the sound, set titles and a credit roll, and deliver ProRes, DNxHR, H.264 or HEVC. Heavy 4K has a reduced playback resolution and proxies.
 
-What keeps it from being the one tool you rely on is mostly **proof**: it has been tried on one real Windows desktop, and hardly by anyone but its tests otherwise, nobody has judged its sound by ear, and few of its files have been opened in the programs they are made for. Then there are things you would miss: plug-ins, more transitions, titles that follow a moving thing.
+What keeps it from being the one tool you rely on is mostly **proof**: it has been tried on one real Windows desktop, and hardly by anyone but its tests otherwise, nobody has judged its sound by ear, and few of its files have been opened in the programs they are made for. Then there are things you would miss: plug-ins, and transcription.
 
 A realistic way to use it today: **try it on a copy of a project, cut in it, and finish or check in Resolve or Premiere** through the interchange routes.
 
@@ -33,15 +33,15 @@ A realistic way to use it today: **try it on a copy of a project, cut in it, and
 - **4K without proxies on a modest computer** drops frames at full resolution, and 4K at 60 frames a second does not play in full on the test machine, which has only integrated graphics. Use a reduced playback resolution or proxies.
 - **Sound.** No plug-ins, and voice-over recording has not been tried with a real microphone. This is the least tested area: it is checked by measurement, not yet by ear.
 - **Tracking is young.** It follows place, size and rotation, stops and says so when it loses the thing, and is corrected by hand from the frame where it went wrong. A quiet talking head is followed from one start. In a conversation with turning heads expect to start again every 1.5 to 3 seconds, in lively shots every 0.5 to 1 second; the last 0.2 to 0.4 seconds before it stops are often off, by up to 40 % of the window. Players, runners, turning wheels and water are lost after a few frames. On 89 windows in real footage none was followed wrongly without a word, but it can happen: with a look-alike, or a pattern that jumps by one repeat. Check a cover that follows a face to its last frame. No planar or perspective tracking, no automatic outline of a person. No ACES. HDR is previewed on an SDR display.
-- **Transitions.** Dissolve, wipe, push, slide and dip to a colour; no others, and no plug-ins for more.
+- **Transitions.** Fifteen kinds (dissolves, wipes, irises, a clock, a whip pan, a zoom, a light leak, a wipe by a picture of yours, dips to a colour) and no plug-ins for more. Exchange files carry the nearest plain one.
 - **Stabilisation** can go wrong on plain walls with people passing, on long pans and under changing light: check the result.
 - **Packages are unsigned** on Windows, so SmartScreen warns. There is no macOS build.
 
 ## What is missing
 
-- Making subclips (those in an opened project are kept); motion graphics beyond moving titles.
+- Motion graphics beyond moving titles.
 - AV1, image sequences, DCP, IMF, Dolby Vision and embedded CEA-608/708 captions.
-- Titles or pictures that follow a tracked thing, automatic transcription.
+- Automatic transcription.
 - Plug-ins (OpenFX, VST), output to a reference monitor, control surfaces.
 - Shared projects, Resolve network libraries, Blackmagic Cloud, writing `.drp` files.
 
