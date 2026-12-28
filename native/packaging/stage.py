@@ -91,8 +91,8 @@ def crate_dir(name: str) -> Path:
         cwd=NATIVE,
         check=True,
         capture_output=True,
-        text=True,
     ).stdout
+    # (Cargo writes UTF-8, which is not what Windows takes text for: json reads the bytes.)
     for p in json.loads(out)["packages"]:
         if p["name"] == name:
             return Path(p["manifest_path"]).parent
