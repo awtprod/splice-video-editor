@@ -23,6 +23,7 @@ pub mod look;
 pub mod panel;
 pub mod schema;
 pub mod service;
+pub mod speech;
 pub mod tools;
 pub mod wire;
 
@@ -506,7 +507,7 @@ impl SpliceApp {
     }
 
     fn stop_because(&mut self, why: &str, note: &str) {
-        for what in [Measure::Colour, Measure::Sound, Measure::Multicam] {
+        for what in [Measure::Colour, Measure::Sound, Measure::Multicam, Measure::Speech] {
             if self.agent.chat_measures(what) {
                 self.stop_measuring(what);
             }
@@ -868,11 +869,14 @@ impl SpliceApp {
                             let said = |id: MediaId| format!("The multicam item is {id}.");
                             (made.map(|r| r.map(said)), app.multicam_listening.is_some())
                         }
+                        Measure::Speech => (app.take_speech(), app.speech.busy()),
                     };
                     app.doc.editor.join(false);
                     got
                 });
                 Ok(match found {
+                    // (No change to the project.)
+                    Some(Ok(said)) if what == Measure::Speech => Ok(Seen { text: said, picture: None }),
                     Some(Ok(said)) => {
                         let text = tools::outcome(&before, self.doc.project(), said, None);
                         Ok(Seen { text, picture: None })
@@ -918,6 +922,7 @@ impl SpliceApp {
             Measure::Colour => self.colour.balance.stop(),
             Measure::Sound => self.sound_jobs.stop(),
             Measure::Multicam => self.multicam_listening = None,
+            Measure::Speech => self.speech.stop(),
         }
     }
 

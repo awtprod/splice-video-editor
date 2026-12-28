@@ -75,6 +75,8 @@ pub enum Purpose {
     FfmpegProgram,
     /// The program or library that reads a camera RAW format (goes back to its window).
     RawDecoder(String),
+    /// One of Whisper's models, for speech to text.
+    SpeechModel,
 }
 
 impl Purpose {
@@ -103,6 +105,7 @@ impl Purpose {
             Purpose::ExportFile => "export",
             Purpose::FfmpegProgram => "ffmpeg",
             Purpose::RawDecoder(_) => "raw-decoder",
+            Purpose::SpeechModel => "speech-model",
         }
     }
     fn title(&self) -> &'static str {
@@ -130,6 +133,7 @@ impl Purpose {
             Purpose::ExportFile => "Export to",
             Purpose::FfmpegProgram => "Choose the FFmpeg program",
             Purpose::RawDecoder(_) => "Choose the RAW decoder",
+            Purpose::SpeechModel => "Choose a speech model",
         }
     }
     /// A file is written under a typed name (asks before replacing one).
@@ -167,6 +171,7 @@ impl Purpose {
                 "Blackmagic's library (BlackmagicRawAPI.dll, libBlackmagicRawAPI.so), or a program that speaks the Splice RAW decoder contract."
             }
             Purpose::RawDecoder(_) => "The maker's decoder program.",
+            Purpose::SpeechModel => "One of Whisper's models in whisper.cpp's format (ggml-….bin).",
             Purpose::TitleText(_) => "A text file (.txt), or a spreadsheet saved as tab-separated text (.txt or .tsv).",
             _ => return None,
         })
@@ -197,6 +202,7 @@ impl Purpose {
             Purpose::ExportMarkers => {
                 path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("txt"))
             }
+            Purpose::SpeechModel => path.extension().is_some_and(|e| e.eq_ignore_ascii_case("bin")),
             Purpose::ImportCaptions => path.extension().is_some_and(|e| e.eq_ignore_ascii_case("srt")),
             Purpose::TitleText(_) => {
                 path.extension().is_some_and(|e| ["txt", "tsv", "tab"].iter().any(|x| e.eq_ignore_ascii_case(x)))
@@ -1078,6 +1084,16 @@ impl SpliceApp {
                     return false;
                 };
                 if let Err(e) = self.run(Command::ImportCaptions(p)) {
+                    b.error = Some(e);
+                    return false;
+                }
+            }
+            Purpose::SpeechModel => {
+                let Some(p) = chosen.into_iter().find(|p| b.entry_kind(p) == Some(false)) else {
+                    b.error = Some("Choose a model's file.".into());
+                    return false;
+                };
+                if let Err(e) = self.run(Command::Speech(crate::speech::Do::UseFile(p))) {
                     b.error = Some(e);
                     return false;
                 }
@@ -2190,7 +2206,9 @@ impl SpliceApp {
                     Purpose::LutFolder => "Browse this folder",
                     Purpose::ProxyFolder | Purpose::VoiceFolder => "Use this folder",
                     Purpose::ExportMarkers | Purpose::ExportCube(_) | Purpose::ExportCaptions => "Export",
-                    Purpose::ExportFile | Purpose::FfmpegProgram | Purpose::RawDecoder(_) => "Choose",
+                    Purpose::ExportFile | Purpose::FfmpegProgram | Purpose::RawDecoder(_) | Purpose::SpeechModel => {
+                        "Choose"
+                    }
                     Purpose::ImportCaptions => "Import",
                     Purpose::TitleText(_) => "Load",
                     Purpose::ImportTimeline => "Import",

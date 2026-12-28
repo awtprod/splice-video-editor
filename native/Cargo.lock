@@ -4144,6 +4144,7 @@ dependencies = [
  "splice-player",
  "splice-raw",
  "splice-render",
+ "splice-speech",
  "splice-testmedia",
  "ureq",
  "wayland-client",

@@ -24,6 +24,8 @@ splice-aaf = { path = "../splice-aaf" }
 splice-nleprojects = { path = "../splice-nleprojects" }
 splice-interchange = { path = "../splice-interchange" }
 splice-raw.workspace = true
+# Speech to text on the user's own computer (src/speech).
+splice-speech.workspace = true
 # File identity (symbolic and hard links, letter case) for the write rule.
 serde.workspace = true
 serde_json.workspace = true

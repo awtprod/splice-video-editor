@@ -1,0 +1,587 @@
+//! The tools that work with what is said ([`crate::speech`]): files are transcribed on this
+//! computer, their text is read, and words are found, corrected, cut out, written as captions or
+//! put together into a new cut.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use splice_model::Time;
+use splice_speech::captions::{LETTERS, LINES, SPEED, Shape};
+use splice_speech::find;
+use splice_speech::models::{MODELS, PLACE};
+use splice_speech::{Word, models};
+
+use super::change::short;
+use super::schema::{choice, flag, list, number, object, seconds, text, whole};
+use super::tools::{Did, Kind, Measure, Offer, Tool, at, media_of, one_line, secs, time_of};
+use crate::app::SpliceApp;
+use crate::commands::Command;
+use crate::speech::heard::{Said, time};
+use crate::speech::{Do, MOST_QUOTES, Quote, Window, listed, quoted};
+
+type Run = Result<Did, String>;
+
+/// The most a page of a transcript has, in letters.
+const PAGE: usize = 18_000;
+/// A phrase ends at a pause this long, ms, or after so many words.
+const APART: u32 = 500;
+const PHRASE: usize = 24;
+
+pub(super) fn offered(what: &Do) -> Offer {
+    match what {
+        Do::Transcribe { .. } => Offer::Tool("transcribe"),
+        Do::Fetch(_) | Do::Use(_) => Offer::Tool("get_speech_model"),
+        Do::UseFile(_) => Offer::No("a model's own file is the user's to choose"),
+        Do::Language(_) => Offer::No("the language is found out, unless the user has set it"),
+        Do::Cut(_) | Do::CutSelected => Offer::Tool("cut_words"),
+        Do::Captions { .. } => Offer::Tool("captions_from_speech"),
+        Do::Correct { .. } => Offer::Tool("correct_word"),
+        Do::Quotes { .. } => Offer::Tool("add_quotes"),
+        Do::Cancel | Do::Show(_) | Do::Close => Offer::No("how the window shows things is the user's"),
+    }
+}
+
+pub fn tools() -> Vec<Tool> {
+    let words = || text("The words as they are said, one after another.");
+    let near = || seconds("About when, if they are said more than once.");
+    let of = || text("A media item's id: its own transcript, in the times of its file. Not given: the timeline.");
+    let stretch = |more: Vec<(&str, Value)>, required: &[&str]| {
+        let mut fields = vec![
+            ("words", words()),
+            ("near", near()),
+            ("from", seconds("Or all words from here")),
+            ("to", seconds("to here.")),
+        ];
+        fields.extend(more);
+        object(&fields, required)
+    };
+    let ids: Vec<&str> = MODELS.iter().map(|m| m.id).collect();
+    vec![
+        Tool {
+            name: "transcribe",
+            kind: Kind::Place,
+            about: "Turns speech into text on the user's computer, which takes about a fifth of its length. Then read_transcript reads it. Needs a speech model: if there is none, call get_speech_model.",
+            schema: object(
+                &[
+                    (
+                        "media",
+                        list(
+                            text("A media item's id."),
+                            1,
+                            200,
+                            "These items; not given: all that is heard on the timeline.",
+                        ),
+                    ),
+                    ("again", flag("Also what has a transcript already.")),
+                ],
+                &[],
+            ),
+            run: transcribe,
+            says: |_, _| "Transcribe what is said".into(),
+        },
+        Tool {
+            name: "get_speech_model",
+            kind: Kind::Files,
+            about: "Fetches a speech model from the internet, once, and uses it: english (190 MB, the usual one), languages (190 MB, 99 languages), quick (148 MB, more mistakes), best (574 MB, slow).",
+            schema: object(&[("model", choice(&ids, "Which."))], &["model"]),
+            run: |app, a| {
+                let m = models::named(a["model"].as_str().unwrap_or_default()).ok_or("There is no such model.")?;
+                app.run(Command::Speech(Do::Use(m.id)))?;
+                if app.speech_model().is_some_and(|c| c.name == m.name) {
+                    return Ok(Did::Said("It is there, and used from now on.".into()));
+                }
+                app.run(Command::Speech(Do::Fetch(m.id)))?;
+                Ok(Did::Measuring(Measure::Speech))
+            },
+            says: |_, a| match models::named(a["model"].as_str().unwrap_or_default()) {
+                Some(m) => format!(
+                    "Use the speech model “{}”. If it is not there yet, fetch its {} MB from {PLACE} into Splice's settings folder",
+                    m.name,
+                    m.megabytes()
+                ),
+                None => "Fetch a speech model".into(),
+            },
+        },
+        Tool {
+            name: "read_transcript",
+            kind: Kind::Look,
+            about: "What is said, a phrase to a line: its start and end in seconds, then its words. What is quiet or cut out has no line. Read it to know a recording and to choose what stays.",
+            schema: object(
+                &[
+                    ("media", of()),
+                    ("from", seconds("Only what is after this.")),
+                    ("to", seconds("Only what is before this.")),
+                    ("word_times", flag("Each word with its own start and end.")),
+                    ("skip", whole(0, 1_000_000, "To go on: as the last answer says.")),
+                ],
+                &[],
+            ),
+            run: read_transcript,
+            says: |_, _| "Read what is said".into(),
+        },
+        Tool {
+            name: "find_words",
+            kind: Kind::Look,
+            about: "Where words are said, each time with what is said around them.",
+            schema: object(&[("words", words()), ("media", of())], &["words"]),
+            run: find_words,
+            says: |_, a| format!("Look for “{}”", short(a["words"].as_str().unwrap_or_default())),
+        },
+        Tool {
+            name: "correct_word",
+            kind: Kind::Place,
+            about: "Writes a word in the transcript differently, everywhere it was heard so or only near one time: a name that was misheard. The sound stays.",
+            schema: object(
+                &[
+                    ("word", text("As it is in the transcript.")),
+                    ("write", text("What it should be.")),
+                    ("near", near()),
+                    ("media", of()),
+                ],
+                &["word", "write"],
+            ),
+            run: correct_word,
+            says: |_, a| {
+                let t = |v: &Value| one_line(&short(v.as_str().unwrap_or_default()));
+                format!("Write “{}” for “{}” in the transcript", t(&a["write"]), t(&a["word"]))
+            },
+        },
+        Tool {
+            name: "cut_words",
+            kind: Kind::Change,
+            about: "Cuts words out of the timeline, on every track, and closes the gaps; its neighbours stay whole. Give all cuts in one call, in the times as they are now. For a sentence said twice, a mistake, a section.",
+            schema: object(&[("cuts", list(stretch(vec![], &[]), 1, 500, "What goes."))], &["cuts"]),
+            run: cut_words,
+            says: |_, a| {
+                let all = a["cuts"].as_array().cloned().unwrap_or_default();
+                match all.as_slice() {
+                    [c] if c["words"].is_string() => {
+                        format!("Cut out “{}”", short(c["words"].as_str().unwrap_or_default()))
+                    }
+                    all => format!("Cut {} passages out of what is said", all.len()),
+                }
+            },
+        },
+        Tool {
+            name: "remove_fillers",
+            kind: Kind::Change,
+            about: "Cuts “um” and “uh” out of the timeline, and with repeats also what is said twice in a row (the last time stays). Says what went, and lists what may be meant (“you know”, a phrase said again differently) for you to judge and cut with cut_words.",
+            schema: object(
+                &[
+                    ("repeats", flag("Also what is said twice in a row, word for word.")),
+                    ("only_list", flag("Change nothing: only list them.")),
+                ],
+                &[],
+            ),
+            run: remove_fillers,
+            says: |_, a| {
+                let what = if a["repeats"] == true {
+                    "“um”, “uh” and what is said twice"
+                } else {
+                    "“um” and “uh”"
+                };
+                if a["only_list"] == true { format!("Look for {what}") } else { format!("Cut out {what}") }
+            },
+        },
+        Tool {
+            name: "shorten_pauses",
+            kind: Kind::Change,
+            about: "Makes the pauses between words on the timeline shorter. Those in which something else is heard (laughter, music, a noise) stay unless asked for.",
+            schema: object(
+                &[
+                    ("longer_than", number(0.2, 60.0, "Seconds: which ones.")),
+                    ("to", number(0.0, 10.0, "Seconds: what is left of each. 0.3 to 0.5 sounds natural.")),
+                    ("with_sounds", flag("Also those in which something is heard.")),
+                ],
+                &["longer_than", "to"],
+            ),
+            run: shorten_pauses,
+            says: |_, a| {
+                let n = |v: &Value| v.as_f64().unwrap_or(0.0);
+                format!("Shorten pauses over {:.1} s to {:.1} s", n(&a["longer_than"]), n(&a["to"]))
+            },
+        },
+        Tool {
+            name: "captions_from_speech",
+            kind: Kind::Change,
+            about: "Writes captions of what is said on the timeline, broken at sentences and pauses. They replace those that are there, unless told to keep them. Do it after the cutting.",
+            schema: object(
+                &[
+                    (
+                        "letters",
+                        whole(
+                            LETTERS.0 as i64,
+                            LETTERS.1 as i64,
+                            "In a line; 42 unless given, about 20 for an upright film.",
+                        ),
+                    ),
+                    ("lines", whole(LINES.0 as i64, LINES.1 as i64, "In a caption; 2 unless given.")),
+                    ("speed", number(SPEED.0, SPEED.1, "Letters read in a second at most; 20 unless given.")),
+                    ("fillers", flag("Write “um” and “uh” too.")),
+                    ("keep", flag("Keep the captions that are there.")),
+                    ("from", seconds("Only from here")),
+                    ("to", seconds("to here.")),
+                ],
+                &[],
+            ),
+            run: captions,
+            says: |_, _| "Write captions of what is said".into(),
+        },
+        Tool {
+            name: "add_quotes",
+            kind: Kind::Change,
+            about: "Builds a cut from what is said: takes passages out of media items by their words and puts them on V1 and A1 one after another, in the order given.",
+            schema: object(
+                &[
+                    (
+                        "quotes",
+                        list(
+                            stretch(vec![("media", text("The item's id."))], &["media"]),
+                            1,
+                            MOST_QUOTES,
+                            "The passages, by their words or by times in the item.",
+                        ),
+                    ),
+                    ("at", seconds("Where on the timeline, making room; not given: at its end.")),
+                ],
+                &["quotes"],
+            ),
+            run: add_quotes,
+            says: |p, a| {
+                let n = a["quotes"].as_array().map_or(0, Vec::len);
+                let of = if n == 1 { "a passage".into() } else { format!("{n} passages") };
+                let to = if a["at"].is_number() { format!("at {}", at(p, &a["at"])) } else { "at the end".into() };
+                format!("Put {of} of what is said on the timeline, {to}")
+            },
+        },
+    ]
+}
+
+/// The words a call is about.
+enum Of {
+    Timeline(Arc<Said>),
+    Item(crate::speech::jobs::Source, Vec<Word>, usize),
+}
+
+impl Of {
+    fn words(&self) -> &[Word] {
+        match self {
+            Of::Timeline(s) => &s.words,
+            Of::Item(_, w, _) => w,
+        }
+    }
+}
+
+fn of(app: &mut SpliceApp, media: &Value) -> Result<Of, String> {
+    if media.is_null() {
+        let said = app.said_now()?;
+        if said.words.is_empty() {
+            return Err(app.nothing_said(&said));
+        }
+        return Ok(Of::Timeline(said));
+    }
+    let id = media_of(app.doc.project(), media)?.pop().ok_or("Name a media item.")?;
+    let (source, t, shift) = app.transcript_now(&id)?;
+    let long = app.doc.project().media_by_id(&id).map_or(Time::ZERO, |m| m.duration);
+    let (words, first) = crate::speech::part(&t.words, shift, long);
+    if words.is_empty() {
+        return Err("Nobody says anything in it.".into());
+    }
+    Ok(Of::Item(source, words, first))
+}
+
+fn stamp(ms: u32) -> f64 {
+    f64::from(ms) / 1000.0
+}
+
+/// Some words with what is said around them.
+fn around(words: &[Word], r: &Range<usize>) -> String {
+    let near = |r: Range<usize>| find::text(&words[r]);
+    let before = near(r.start.saturating_sub(5)..r.start);
+    format!("{before} *{}* {}", near(r.clone()), near(r.end..(r.end + 5).min(words.len()))).trim().to_string()
+}
+
+/// The words an entry names: a phrase, near a time if one is given, or all between two times.
+fn named(words: &[Word], a: &Value) -> Result<Range<usize>, String> {
+    let number = |v: &Value| v.as_f64().map(|s| (s * 1000.0).max(0.0));
+    let Some(phrase) = a["words"].as_str() else {
+        let (Some(from), Some(to)) = (number(&a["from"]), number(&a["to"])) else {
+            return Err("Give the words, or from and to.".into());
+        };
+        let middle = |w: &Word| f64::from(w.from + w.to) / 2.0;
+        let first = words.partition_point(|w| middle(w) < from);
+        let last = words.partition_point(|w| middle(w) < to);
+        if last <= first {
+            return Err(format!("No word is said from {} s to {} s.", a["from"], a["to"]));
+        }
+        return Ok(first..last);
+    };
+    let found = find::phrase(words, phrase);
+    let (from, to) = (number(&a["from"]).unwrap_or(0.0), number(&a["to"]).unwrap_or(f64::INFINITY));
+    let found: Vec<_> = found
+        .into_iter()
+        .filter(|r| f64::from(words[r.end - 1].to) > from && f64::from(words[r.start].from) < to)
+        .collect();
+    let short = short(phrase);
+    match (found.as_slice(), number(&a["near"])) {
+        ([], _) => {
+            Err(format!("“{short}” is not said there in these words. read_transcript has them as they were heard."))
+        }
+        ([one], _) => Ok(one.clone()),
+        (all, Some(near)) => {
+            let far = |r: &Range<usize>| (f64::from(words[r.start].from) - near).abs();
+            Ok(all.iter().min_by(|a, b| far(a).total_cmp(&far(b))).expect("some").clone())
+        }
+        (all, None) => {
+            let at: Vec<String> = all.iter().take(20).map(|r| stamp(words[r.start].from).to_string()).collect();
+            Err(format!("“{short}” is said {} times, at {} s. Say near which.", all.len(), at.join(", ")))
+        }
+    }
+}
+
+fn transcribe(app: &mut SpliceApp, a: &Value) -> Run {
+    let media = media_of(app.doc.project(), &a["media"])?;
+    app.run(Command::Speech(Do::Transcribe { media, again: a["again"] == true }))?;
+    if app.speech.wants_model() {
+        return Err("There is no speech model yet. Call get_speech_model, which asks the user: english, unless another language is spoken.".into());
+    }
+    Ok(Did::Measuring(Measure::Speech))
+}
+
+fn read_transcript(app: &mut SpliceApp, a: &Value) -> Run {
+    let of = of(app, &a["media"])?;
+    let words = of.words();
+    let number = |v: &Value| v.as_f64().map(|s| s * 1000.0);
+    let (from, to) = (number(&a["from"]).unwrap_or(0.0), number(&a["to"]).unwrap_or(f64::INFINITY));
+    // (Of several tracks each phrase says whose it is.)
+    let track = |i: usize| match &of {
+        Of::Timeline(s) => Some(s.clips[s.of[i].clip as usize].track),
+        Of::Item(..) => None,
+    };
+    let many = (1..words.len()).any(|i| track(i) != track(0));
+    let mut phrases: Vec<Range<usize>> = Vec::new();
+    for i in 0..words.len() {
+        match phrases.last_mut() {
+            Some(p)
+                if words[i].from < words[i - 1].to.saturating_add(APART)
+                    && !(p.len() >= 5 && find::ends_sentence(&words[i - 1].text))
+                    && (p.len() < PHRASE || words[i].glued)
+                    && track(i) == track(i - 1) =>
+            {
+                p.end = i + 1;
+            }
+            _ => phrases.push(i..i + 1),
+        }
+    }
+    phrases.retain(|r| f64::from(words[r.end - 1].to) > from && f64::from(words[r.start].from) < to);
+    let skip = a["skip"].as_u64().unwrap_or(0) as usize;
+    let mut out = String::new();
+    let mut next = skip;
+    for r in phrases.iter().skip(skip) {
+        let mut line = format!("{:.2}-{:.2} ", stamp(words[r.start].from), stamp(words[r.end - 1].to));
+        if let Some(t) = track(r.start).filter(|_| many) {
+            line += &format!("[{t}] ");
+        }
+        if a["word_times"] == true {
+            for w in &words[r.clone()] {
+                line += &format!("{}({:.2}-{:.2}) ", w.text, stamp(w.from), stamp(w.to));
+            }
+        } else {
+            line += &find::text(&words[r.clone()]);
+        }
+        if out.len() + line.len() > PAGE {
+            break;
+        }
+        out.push_str(line.trim_end());
+        out.push('\n');
+        next += 1;
+    }
+    let mut v = json!({ "transcript": out });
+    if next < phrases.len() {
+        v["goOnWith"] = json!({ "skip": next });
+    }
+    if let Of::Timeline(s) = &of
+        && !s.missing.is_empty()
+    {
+        v["notTranscribed"] = s.missing.iter().take(20).map(|m| m.1.name.clone()).collect::<Vec<_>>().into();
+    }
+    Ok(Did::Said(v.to_string()))
+}
+
+fn find_words(app: &mut SpliceApp, a: &Value) -> Run {
+    let of = of(app, &a["media"])?;
+    let words = of.words();
+    let found = find::phrase(words, a["words"].as_str().unwrap_or_default());
+    let rows: Vec<Value> = found
+        .iter()
+        .take(200)
+        .map(|r| json!({ "from": stamp(words[r.start].from), "to": stamp(words[r.end - 1].to), "said": around(words, r) }))
+        .collect();
+    Ok(Did::Said(json!({ "times": found.len(), "found": rows }).to_string()))
+}
+
+fn correct_word(app: &mut SpliceApp, a: &Value) -> Run {
+    let of = of(app, &a["media"])?;
+    let words = of.words();
+    let (word, write) = (a["word"].as_str().unwrap_or_default(), a["write"].as_str().unwrap_or_default());
+    let mut found = find::phrase(words, word);
+    if found.iter().any(|r| r.len() != 1) || found.is_empty() {
+        return Err(format!(
+            "“{}” is not a word of the transcript. Correct one word at a time, as it is written there.",
+            short(word)
+        ));
+    }
+    if a["near"].is_number() {
+        found = vec![named(words, &json!({ "words": word, "near": a["near"] }))?];
+    }
+    let mut all = Vec::new();
+    for r in &found {
+        let i = r.start;
+        // (The signs beside it stay.)
+        let was = &words[i].text;
+        let end = was.trim_end_matches(|c: char| !c.is_alphanumeric()).len();
+        let text = if write.ends_with(|c: char| c.is_alphanumeric()) {
+            format!("{write}{}", &was[end..])
+        } else {
+            write.into()
+        };
+        let (source, word) = match &of {
+            Of::Timeline(s) => (s.sources[s.of[i].source as usize].clone(), s.of[i].word as usize),
+            Of::Item(source, _, first) => (source.clone(), first + i),
+        };
+        all.push(Do::Correct { source, word, text });
+    }
+    let n = all.len();
+    for c in all {
+        app.run(Command::Speech(c))?;
+    }
+    Ok(Did::Said(format!("Written so {n} time{}.", if n == 1 { "" } else { "s" })))
+}
+
+/// Takes words out; what went, with the times it was at.
+fn take_out(app: &mut SpliceApp, said: &Said, which: &[Range<usize>]) -> Result<String, String> {
+    let ranges = said.without(which, app.doc.project().frame_rate)?;
+    app.run(Command::Speech(Do::Cut(ranges)))?;
+    let went = which.iter().take(100).map(|r| {
+        let w = &said.words[r.clone()];
+        let text = find::text(w);
+        let long = text.chars().count() > 80;
+        let text: String = text.chars().take(80).collect();
+        format!("{:.2} “{text}{}”", stamp(w[0].from), if long { "…" } else { "" })
+    });
+    let went: Vec<String> = went.collect();
+    let more = if which.len() > 100 { format!(" and {} more", which.len() - 100) } else { String::new() };
+    Ok(format!("Cut out (at the times before): {}{more}.", went.join("; ")))
+}
+
+fn cut_words(app: &mut SpliceApp, a: &Value) -> Run {
+    let of = of(app, &Value::Null)?;
+    let Of::Timeline(said) = &of else { return Err("There is nothing to cut.".into()) };
+    let mut which = Vec::new();
+    for c in a["cuts"].as_array().into_iter().flatten() {
+        which.push(named(&said.words, c)?);
+    }
+    which.sort_by_key(|r| r.start);
+    take_out(app, said, &which).map(Did::Said)
+}
+
+fn remove_fillers(app: &mut SpliceApp, a: &Value) -> Run {
+    let of = of(app, &Value::Null)?;
+    let Of::Timeline(said) = &of else { return Err("There is nothing to cut.".into()) };
+    let mut all = listed(said, Window::Fillers);
+    if a["repeats"] == true {
+        all.extend(listed(said, Window::Repeats));
+    }
+    all.sort_by_key(|f| (f.words.start, f.words.end));
+    let (sure, doubtful): (Vec<_>, Vec<_>) = all.into_iter().partition(|f| f.sure);
+    let sure: Vec<Range<usize>> = sure.into_iter().map(|f| f.words).collect();
+    let only_list = a["only_list"] == true;
+    let mut out = String::new();
+    let mut gone = Vec::new();
+    if sure.is_empty() {
+        out += "None is said that surely is one.";
+    } else if only_list {
+        let rows: Vec<String> = sure
+            .iter()
+            .take(200)
+            .map(|r| format!("{:.2} {}", stamp(said.words[r.start].from), around(&said.words, r)))
+            .collect();
+        out += &format!("These would go: {}.", rows.join("; "));
+    } else {
+        gone = said.without(&sure, app.doc.project().frame_rate)?;
+        out += &take_out(app, said, &sure)?;
+    }
+    if !doubtful.is_empty() {
+        let rows = doubtful.iter().take(60).map(|f| {
+            let at = time(said.words[f.words.start].from);
+            let now = at - gone.iter().fold(Time::ZERO, |sum, r| sum + (at.min(r.1) - r.0).max(Time::ZERO));
+            format!("{} {}", secs(now), around(&said.words, &f.words))
+        });
+        let rows: Vec<String> = rows.collect();
+        out += &format!(" Left for you to judge (at the times now): {}.", rows.join("; "));
+    }
+    Ok(Did::Said(out))
+}
+
+fn shorten_pauses(app: &mut SpliceApp, a: &Value) -> Run {
+    let of = of(app, &Value::Null)?;
+    let Of::Timeline(said) = &of else { return Err("There is nothing to shorten.".into()) };
+    let ms = |v: &Value| (v.as_f64().unwrap_or(0.0) * 1000.0).round() as u32;
+    let (longer, to) = (ms(&a["longer_than"]), ms(&a["to"]));
+    if to > longer {
+        return Err("What is left of a pause cannot be longer than the pause.".into());
+    }
+    let all = find::pauses(&said.words, &said.sounds, longer.max(1));
+    let (left, all): (Vec<_>, Vec<_>) = all.into_iter().partition(|p| p.sound && a["with_sounds"] != true);
+    let note = match left.len() {
+        0 => String::new(),
+        n => {
+            let at: Vec<String> = left.iter().take(20).map(|p| format!("{:.1}", stamp(p.from))).collect();
+            format!(" Something is heard in {n} others, which stay (they were at {} s).", at.join(", "))
+        }
+    };
+    let cuts: Vec<_> = all.iter().filter_map(|p| p.cut(to)).collect();
+    let ranges = said.stretches(&cuts, app.doc.project().frame_rate);
+    if ranges.is_empty() {
+        return Ok(Did::Said(format!("There is no pause that long.{note}")));
+    }
+    let n = ranges.len();
+    app.run(Command::Speech(Do::Cut(ranges)))?;
+    Ok(Did::Said(format!("Shortened {n} pause{}.{note}", if n == 1 { "" } else { "s" })))
+}
+
+fn captions(app: &mut SpliceApp, a: &Value) -> Run {
+    let p = app.doc.project().clone();
+    let usual = Shape::default();
+    let whole = |v: &Value, or: usize| v.as_u64().map_or(or, |n| n as usize);
+    let shape = Shape {
+        letters: whole(&a["letters"], usual.letters),
+        lines: whole(&a["lines"], usual.lines),
+        speed: a["speed"].as_f64().unwrap_or(usual.speed),
+        hesitations: a["fillers"] == true,
+    };
+    let (from, to) = (time_of(&p, &a["from"])?, time_of(&p, &a["to"])?);
+    let between =
+        (from.is_some() || to.is_some()).then(|| (from.unwrap_or(Time::ZERO), to.unwrap_or(p.timeline_end())));
+    app.run(Command::Speech(Do::Captions { shape, replace: a["keep"] != true, between }))?;
+    Ok(Did::Said(String::new()))
+}
+
+fn add_quotes(app: &mut SpliceApp, a: &Value) -> Run {
+    let mut quotes = Vec::new();
+    let mut said = Vec::new();
+    for q in a["quotes"].as_array().into_iter().flatten() {
+        let id = media_of(app.doc.project(), &q["media"])?.pop().ok_or("Name a media item.")?;
+        let of = of(app, &q["media"])?;
+        let words = of.words();
+        let r = named(words, q)?;
+        let (from, to) = quoted(words, &r);
+        said.push(find::text(&words[r]).chars().take(60).collect::<String>());
+        quotes.push(Quote { media: id, from: time(from), to: time(to) });
+    }
+    let at = time_of(app.doc.project(), &a["at"])?;
+    app.run(Command::Speech(Do::Quotes { quotes, at }))?;
+    said.truncate(40);
+    Ok(Did::Said(format!("Added: “{}”.", said.join("”, “"))))
+}

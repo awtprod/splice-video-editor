@@ -44,6 +44,11 @@ impl Content {
         Ok(Content(hex(&sum.finalize()[..16])))
     }
 
+    /// The same file, of whose sounds another than its usual one is heard.
+    pub fn stream(&self, n: usize) -> Content {
+        Content(format!("{}-{n}", self.0))
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }

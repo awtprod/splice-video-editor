@@ -81,7 +81,7 @@ impl Model {
 
     /// Its size as it is told to people.
     pub fn megabytes(&self) -> u64 {
-        self.size.div_ceil(1_000_000)
+        (self.size + 500_000) / 1_000_000
     }
 
     pub fn path(&self, folder: &Path) -> PathBuf {

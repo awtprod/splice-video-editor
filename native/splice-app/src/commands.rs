@@ -335,6 +335,8 @@ pub enum Command {
     SoundFx(crate::sound_fx::FxTarget, Option<Box<splice_model::schema::AudioFx>>),
     /// Bringing clips to a level, and music ducked under speech.
     Sound(crate::sound_jobs::Do),
+    /// Speech to text, and what is done with words.
+    Speech(crate::speech::Do),
     /// Recording a voice-over.
     Voice(crate::voice::Do),
     /// Trim mode on (at the cut nearest the playhead) or off.
@@ -368,6 +370,7 @@ fn remember_command_paths(c: &Command) {
         | Command::SetInput(_, crate::input_colour::InputChoice::Lut(p))
         | Command::ImportTimeline(p)
         | Command::TitleText(_, p)
+        | Command::Speech(crate::speech::Do::UseFile(p))
         | Command::ImportCaptions(p) => remember(p),
         Command::ExportCaptions(p, q) => {
             remember(p);
@@ -917,6 +920,7 @@ impl SpliceApp {
             }
             Command::SoundFx(target, fx) => self.set_sound_fx(&target, fx.map(|f| *f))?,
             Command::Sound(what) => self.sound_job(what)?,
+            Command::Speech(what) => self.speech_do(what)?,
             Command::Voice(what) => self.voice(what)?,
             Command::TrimMode(on) => {
                 if on {

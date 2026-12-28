@@ -77,6 +77,8 @@ pub enum Measure {
     Sound,
     /// Where cameras' sounds match ([`crate::multicam`]).
     Multicam,
+    /// What is said, or a model for that is fetched ([`crate::speech`]).
+    Speech,
 }
 
 pub struct Tool {
@@ -93,6 +95,7 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     let mut all = super::look::tools();
     all.extend(super::change::tools());
     all.extend(super::files::tools());
+    all.extend(super::speech::tools());
     all
 });
 
@@ -518,6 +521,7 @@ pub fn offered(c: &Command) -> Offer {
                 Do::Cancel | Do::Show(_) | Do::Close => VIEW,
             }
         }
+        Command::Speech(what) => super::speech::offered(what),
         Command::Voice(_) => No("a recording of the user's own voice begins with the user"),
         Command::TrimMode(_) | Command::TrimCycle | Command::TrimBy(_) | Command::TrimNext(_) => {
             No("trimming by keys: trim_clip and roll_cut do it")

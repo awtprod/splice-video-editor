@@ -1,0 +1,373 @@
+//! The windows of speech to text: the model that is fetched once, the lists of what is taken out,
+//! ticked first, and the captions' shape.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use egui::{ComboBox, DragValue, ProgressBar, RichText, Ui};
+use splice_model::Time;
+use splice_speech::captions::{LETTERS, LINES, SPEED, Shape};
+use splice_speech::find::{self, Pause};
+use splice_speech::models::{MODELS, PLACE};
+
+use super::heard::{Said, time};
+use super::panel::long;
+use super::{Do, LANGUAGES, Window, doubt, listed};
+use crate::app::SpliceApp;
+use crate::commands::Command;
+use crate::number::ByHand as _;
+use crate::theme;
+
+/// A pause longer than this is ticked only by hand, ms: something is likely done meanwhile.
+const LONG: u32 = 10_000;
+
+/// Something that can be taken out, or be made shorter.
+struct Row {
+    words: Range<usize>,
+    text: String,
+    /// What is said before and after it.
+    before: String,
+    after: String,
+    /// Why it is not ticked by itself.
+    doubt: &'static str,
+    pause: Option<Pause>,
+}
+
+pub(super) struct Lists {
+    of: Option<(Arc<Said>, Window, u32)>,
+    rows: Vec<Row>,
+    ticks: Vec<bool>,
+    longer: f64,
+    left: f64,
+    shape: Shape,
+    replace: bool,
+    marked: bool,
+    model: usize,
+}
+
+impl Default for Lists {
+    fn default() -> Lists {
+        Lists {
+            of: None,
+            rows: Vec::new(),
+            ticks: Vec::new(),
+            longer: 1.0,
+            left: 0.5,
+            shape: Shape::default(),
+            replace: true,
+            marked: false,
+            model: 0,
+        }
+    }
+}
+
+impl Lists {
+    pub fn anew(&mut self) {
+        self.of = None;
+    }
+
+    fn make(&mut self, said: &Arc<Said>, what: Window) {
+        let least = (self.longer * 1000.0).round() as u32;
+        if self.of.as_ref().is_some_and(|(s, w, l)| Arc::ptr_eq(s, said) && *w == what && *l == least) {
+            return;
+        }
+        let near = |r: Range<usize>| theme::shown(&find::text(&said.words[r]));
+        let row = |words: Range<usize>, text: String, doubt, pause| Row {
+            before: near(words.start.saturating_sub(3)..words.start),
+            after: near(words.end..(words.end + 5).min(said.words.len())),
+            words,
+            text,
+            doubt,
+            pause,
+        };
+        self.rows = if what == Window::Pauses {
+            let all = find::pauses(&said.words, &said.sounds, least.max(1));
+            all.into_iter()
+                .map(|p| {
+                    let doubt = match p.sound {
+                        true => "something is heard in it",
+                        false if p.length() > LONG => "long: something may happen in it",
+                        false => "",
+                    };
+                    row(p.before..p.before, long(time(p.length())), doubt, Some(p))
+                })
+                .collect()
+        } else {
+            let all = listed(said, what).into_iter();
+            all.map(|f| {
+                let doubt = doubt(&f, said.over_another(&f.words));
+                row(f.words.clone(), near(f.words), doubt, None)
+            })
+            .collect()
+        };
+        self.ticks = self.rows.iter().map(|r| r.doubt.is_empty()).collect();
+        self.of = Some((said.clone(), what, least));
+    }
+
+    fn ticked(&self) -> impl Iterator<Item = &Row> {
+        self.rows.iter().zip(&self.ticks).filter(|(_, t)| **t).map(|(r, _)| r)
+    }
+}
+
+fn muted(ui: &mut Ui, text: impl Into<String>) {
+    ui.label(RichText::new(text).small().color(theme::MUTED));
+}
+
+impl SpliceApp {
+    pub(super) fn speech_windows(&mut self, ctx: &egui::Context) {
+        let Some(what) = self.speech.window else { return };
+        // (It asks for the file in a dialog of its own.)
+        if self.dialog.is_some() {
+            return;
+        }
+        let title = match what {
+            Window::Model => "Speech model",
+            Window::Fillers => "Remove fillers",
+            Window::Repeats => "Remove repeats",
+            Window::Pauses => "Shorten pauses",
+            Window::Captions => "Captions from speech",
+        };
+        let mut open = true;
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_width(460.0);
+                match what {
+                    Window::Model => self.model_ui(ui),
+                    Window::Captions => self.speech_captions_ui(ui),
+                    w => self.list_ui(ui, w),
+                }
+            });
+        if !open {
+            self.pending.push(Command::Speech(Do::Close));
+        }
+    }
+
+    fn close_button(&mut self, ui: &mut Ui) {
+        if ui.button("Close").clicked() {
+            self.pending.push(Command::Speech(Do::Close));
+        }
+    }
+
+    fn model_ui(&mut self, ui: &mut Ui) {
+        ui.label(
+            "Splice turns speech into text on this computer; no sound leaves it. For that it needs a model, \
+             which is fetched once and kept in Splice's settings folder.",
+        );
+        ui.add_space(6.0);
+        let there = self.speech.there;
+        let used = self.prefs.speech.file.is_none().then(|| self.prefs.speech.model().id);
+        for (i, m) in MODELS.iter().enumerate() {
+            let state = match (there[i], used == Some(m.id)) {
+                (true, true) => "in use",
+                (true, false) => "is there",
+                _ => "",
+            };
+            let name = format!("{} ({} MB)", m.name, m.megabytes());
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut self.speech.lists.model, i, name);
+                ui.label(RichText::new(state).small().color(theme::ACCENT));
+            });
+            ui.indent(("about", i), |ui| muted(ui, m.about));
+        }
+        if let Some(f) = &self.prefs.speech.file {
+            let name = theme::shown(&f.file_name().unwrap_or_default().to_string_lossy());
+            ui.label(format!("In use is the file {name}."));
+        }
+        ui.add_space(6.0);
+        let i = self.speech.lists.model;
+        let m = &MODELS[i];
+        if let Some(p) = self.speech.progress() {
+            ui.horizontal(|ui| {
+                ui.add(ProgressBar::new(p.done as f32).desired_width(260.0).show_percentage());
+                if ui.button("Cancel").clicked() {
+                    self.pending.push(Command::Speech(Do::Cancel));
+                }
+            });
+            muted(ui, theme::shown(&p.what));
+        } else {
+            if !there[i] {
+                muted(ui, format!("It comes from {PLACE}: {} MB, once.", m.megabytes()));
+            }
+            ui.horizontal(|ui| {
+                if there[i] {
+                    let use_it = egui::Button::new(format!("Use “{}”", m.name));
+                    if ui.add_enabled(used != Some(m.id) || self.speech.then.is_some(), use_it).clicked() {
+                        self.pending.push(Command::Speech(Do::Use(m.id)));
+                    }
+                } else if ui.button(format!("Fetch “{}”", m.name)).clicked() {
+                    self.pending.push(Command::Speech(Do::Fetch(m.id)));
+                }
+                if ui
+                    .button("Choose a file…")
+                    .on_hover_text("A model you have already, for a computer without internet")
+                    .clicked()
+                {
+                    self.open_file_dialog(crate::dialogs::Purpose::SpeechModel);
+                }
+                self.close_button(ui);
+            });
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            let l = ui.label("Language spoken");
+            let now = self.prefs.speech.language.clone();
+            let name = |id: &str| LANGUAGES.iter().find(|l| l.0 == id).map_or("…", |l| l.1);
+            let mut new = now.clone();
+            ComboBox::from_id_salt("speech-language")
+                .selected_text(now.as_deref().map_or("Find out", name))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut new, None, "Find out");
+                    for (id, name) in LANGUAGES {
+                        ui.selectable_value(&mut new, Some(id.into()), name);
+                    }
+                })
+                .response
+                .labelled_by(l.id);
+            if new != now {
+                self.pending.push(Command::Speech(Do::Language(new)));
+            }
+        });
+    }
+
+    fn list_ui(&mut self, ui: &mut Ui, what: Window) {
+        let said = self.said();
+        self.speech.lists.make(&said, what);
+        let rate = self.doc.project().frame_rate;
+        let tc = self.doc.project().timecode();
+        let l = &mut self.speech.lists;
+        if what == Window::Pauses {
+            ui.horizontal(|ui| {
+                let a = ui.label("Pauses longer than");
+                ui.add(DragValue::new(&mut l.longer).range(0.2..=60.0).speed(0.02).max_decimals(2).by_hand(ui, " s"))
+                    .labelled_by(a.id);
+                let b = ui.label("become");
+                ui.add(DragValue::new(&mut l.left).range(0.0..=10.0).speed(0.02).max_decimals(2).by_hand(ui, " s"))
+                    .labelled_by(b.id);
+            });
+        }
+        let keep = (l.left.min(l.longer) * 1000.0).round() as u32;
+        if l.rows.is_empty() {
+            let none = match (said.words.is_empty(), what) {
+                (true, _) => "The sequence has no text yet: transcribe it first.",
+                (_, Window::Fillers) => "No “um” or “uh” is said.",
+                (_, Window::Repeats) => "Nothing is said twice in a row.",
+                _ => "There is no pause that long.",
+            };
+            ui.label(none);
+            return self.close_button(ui);
+        }
+        ui.horizontal(|ui| {
+            if ui.small_button("Tick all").clicked() {
+                l.ticks.fill(true);
+            }
+            if ui.small_button("Tick none").clicked() {
+                l.ticks.fill(false);
+            }
+            muted(ui, "Click a time to go there.");
+        });
+        let height = ui.spacing().interact_size.y;
+        let mut go = None;
+        let show = |ui: &mut Ui, range: Range<usize>| {
+            for i in range {
+                let r = &l.rows[i];
+                ui.horizontal(|ui| {
+                    let from = r.pause.map_or_else(|| said.words[r.words.start].from, |p| p.from);
+                    let label = tc.label(time(from));
+                    let tick = ui.checkbox(&mut l.ticks[i], "");
+                    let name = format!("{} at {label}", r.text);
+                    tick.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::accesskit::Role::CheckBox, true, l.ticks[i], &name)
+                    });
+                    if ui.link(RichText::new(label).monospace().small()).clicked() {
+                        go = Some(time(from));
+                    }
+                    let mut job = egui::text::LayoutJob::default();
+                    let font = egui::TextStyle::Body.resolve(ui.style());
+                    let mut add = |t: &str, c| job.append(t, 0.0, egui::TextFormat::simple(font.clone(), c));
+                    add(&format!("{} ", r.before), theme::MUTED);
+                    add(&if r.pause.is_some() { format!("[{}]", r.text) } else { r.text.clone() }, theme::WARN);
+                    add(&format!(" {}", r.after), theme::MUTED);
+                    let text = ui.add(egui::Label::new(job).truncate());
+                    if !r.doubt.is_empty() {
+                        text.on_hover_text(r.doubt);
+                    }
+                });
+            }
+        };
+        egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show_rows(
+            ui,
+            height,
+            l.rows.len(),
+            show,
+        );
+        let ticked = l.ticked().count();
+        let ranges: Result<Vec<(Time, Time)>, String> = if what == Window::Pauses {
+            let cuts: Vec<_> = l.ticked().filter_map(|r| r.pause?.cut(keep)).collect();
+            Ok(said.stretches(&cuts, rate))
+        } else {
+            let words: Vec<_> = l.ticked().map(|r| r.words.clone()).collect();
+            said.without(&words, rate)
+        };
+        if let Some(t) = go {
+            self.pending.push(Command::Seek(t));
+        }
+        ui.separator();
+        let gone = ranges.as_ref().map_or(Time::ZERO, |r| r.iter().fold(Time::ZERO, |sum, r| sum + (r.1 - r.0)));
+        match &ranges {
+            Err(e) => ui.label(RichText::new(e).color(theme::WARN)),
+            Ok(_) => ui.label(format!("{ticked} of {} ticked: {} shorter.", l_len(&self.speech.lists), long(gone))),
+        };
+        if self.speech.lists.rows.iter().any(|r| !r.doubt.is_empty()) {
+            muted(ui, "What may be meant is not ticked: hover over it to see why.");
+        }
+        ui.horizontal(|ui| {
+            let name = if what == Window::Pauses { "Shorten" } else { "Remove" };
+            let ranges = ranges.unwrap_or_default();
+            if ui.add_enabled(!ranges.is_empty(), egui::Button::new(name)).clicked() {
+                self.pending.push(Command::Speech(Do::Cut(ranges)));
+                self.pending.push(Command::Speech(Do::Close));
+            }
+            self.close_button(ui);
+        });
+    }
+
+    fn speech_captions_ui(&mut self, ui: &mut Ui) {
+        let marks = self.doc.project().marks.clone().unwrap_or_default();
+        let between = marks.mark_in.zip(marks.mark_out).filter(|m| m.0 < m.1);
+        let l = &mut self.speech.lists;
+        muted(ui, "Writes captions of what is said, broken where the sentences are.");
+        ui.horizontal(|ui| {
+            let a = ui.label("Letters in a line");
+            ui.add(DragValue::new(&mut l.shape.letters).range(LETTERS.0..=LETTERS.1).by_hand(ui, "")).labelled_by(a.id);
+            let b = ui.label("Lines");
+            ui.add(DragValue::new(&mut l.shape.lines).range(LINES.0..=LINES.1).by_hand(ui, "")).labelled_by(b.id);
+        });
+        ui.horizontal(|ui| {
+            let a = ui.label("Read at most");
+            let speed = DragValue::new(&mut l.shape.speed).range(SPEED.0..=SPEED.1).max_decimals(0);
+            ui.add(speed.by_hand(ui, " letters a second")).labelled_by(a.id);
+        });
+        ui.checkbox(&mut l.shape.hesitations, "Write “um” and “uh” too");
+        ui.checkbox(&mut l.replace, "Replace the captions that are there");
+        l.marked &= between.is_some();
+        ui.add_enabled(between.is_some(), egui::Checkbox::new(&mut l.marked, "Only between In and Out"));
+        let (shape, replace) = (l.shape, l.replace);
+        let between = between.filter(|_| l.marked);
+        ui.horizontal(|ui| {
+            if ui.button("Write captions").clicked() {
+                self.pending.push(Command::Speech(Do::Captions { shape, replace, between }));
+                self.pending.push(Command::Speech(Do::Close));
+            }
+            self.close_button(ui);
+        });
+    }
+}
+
+fn l_len(l: &Lists) -> usize {
+    l.rows.len()
+}
