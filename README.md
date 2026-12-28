@@ -58,11 +58,11 @@ The `splice` command does the same work without a window (`splice export`, `rend
 - **Editing:** no subclip creation; few transitions (dissolve, wipe, push, slide and dip to a colour).
 - **Playback:** 4K at 60 frames a second does not play in full on the test machine, which has only integrated graphics; a reduced playback resolution or proxies help.
 - **Sound:** voice-over recording has not been tried with a real microphone; the order of the effects is fixed. Sound is the least tested area: it is checked by measurement, not yet by ear.
-- **Colour and effects:** tracking follows one flat thing's place, size and rotation, not its perspective or its outline, and titles and pictures cannot follow it yet; noise reduction leaves out the frames before and after while playing. The newest effects and colour tools have not been tried on a real graphics card. HDR is previewed tone-mapped on an SDR display.
+- **Colour and effects:** tracking follows one flat thing's place, size and rotation, not its perspective or its outline, and titles and pictures cannot follow it yet; noise reduction leaves out the frames before and after while playing. HDR is previewed tone-mapped on an SDR display.
 - **Assistant:** it works from no transcript, so it cannot cut by what is said unless there are captions; the chat is not saved.
 - **Delivery:** no AV1, image sequences, DCP, IMF, Dolby Vision or embedded broadcast captions. Exports waiting in the render queue are dropped, after a warning, when you quit.
 - **Also missing:** plug-ins, control surfaces, output to a reference monitor, shared projects, macOS.
-- **Not proven:** more than one real Windows desktop (one has been tried with a real graphics card, where nobody could judge the sound; the automated tests run on a software one); Splice's AAF files in Pro Tools, Fairlight or Nuendo; a Premiere project saved back by the native editor, in Premiere; vendor camera RAW with real files.
+- **Not proven:** more than one real Windows desktop (one has been tried, with an NVIDIA card, where nobody could judge the sound; the automated tests run on a software one); AMD and Intel cards on Windows; Splice's AAF files in Pro Tools, Fairlight or Nuendo; a Premiere project saved back by the native editor, in Premiere; vendor camera RAW with real files.
 
 Known problems and what to do about them: [docs/known-issues.md](docs/known-issues.md).
 

@@ -62,6 +62,9 @@ What is not built at all is listed under [What it lacks](../README.md#what-it-la
 - **Stabilisation can go wrong** on plain or lamp-lit walls with someone walking past (tripod mode can
   give black frames), on long pans, and on still shots under changing light. Check stabilised
   clips before you export them.
+- **`splice export` refuses a clip that was stabilised in the window** when its analysis is not beside the project.
+  Meanwhile, export it from the editor. A program that has a clip stabilised over `splice mcp` must stay connected
+  until it is analysed.
 - **Splice does not recover when the graphics device is lost**, for instance when the driver is updated or restarts
   while Splice is open: pictures fail until Splice is started again. Meanwhile, save, quit and reopen the project.
 - **An upgrade on Windows that fails after the old version was removed leaves Splice uninstalled.** Projects and
