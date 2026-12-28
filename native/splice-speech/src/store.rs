@@ -261,7 +261,7 @@ impl Store {
     }
 
     /// Nobody else writes while this is held: two windows change one word each.
-    fn alone(&self) -> Result<std::fs::File, String> {
+    fn alone(&self) -> Result<crate::models::Held, String> {
         const WAIT: Duration = Duration::from_secs(5);
         let why = |e: std::io::Error| format!("The transcript could not be kept: {e}");
         self.folder().map_err(why)?;
@@ -271,7 +271,7 @@ impl Store {
         let until = Instant::now() + WAIT;
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(file),
+                Ok(()) => return Ok(crate::models::Held(file)),
                 Err(std::fs::TryLockError::WouldBlock) if Instant::now() < until => {
                     std::thread::sleep(Duration::from_millis(10));
                 }

@@ -214,7 +214,7 @@ impl Model {
         let lock = folder.join(format!("{}.lock", self.file));
         let lock = File::options().write(true).create(true).truncate(false).open(lock).map_err(unwritten)?;
         match lock.try_lock() {
-            Ok(()) => Ok(Alone { model: self, folder, _lock: lock }),
+            Ok(()) => Ok(Alone { model: self, folder, _lock: Held(lock) }),
             Err(TryLockError::WouldBlock) => {
                 Err("Another window of Splice is fetching this model. Wait until it is there.".into())
             }
@@ -223,11 +223,21 @@ impl Model {
     }
 }
 
+/// A lock on a file that ends with this. (Closing the file is not enough: a program that is just being
+/// started has all our files open for a moment, and would go on holding it.)
+pub(crate) struct Held(pub File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// A model's place in a folder, which no other window writes to meanwhile.
 pub struct Alone<'a> {
     model: &'a Model,
     folder: &'a Path,
-    _lock: File,
+    _lock: Held,
 }
 
 impl Alone<'_> {
@@ -383,6 +393,17 @@ mod tests {
             self.0 = &self.0[n..];
             Ok(n)
         }
+    }
+
+    /// (On Windows a program that is started gets none of our files.)
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_is_being_started_does_not_go_on_holding_the_place() {
+        let (m, d) = (model(b"any"), folder("held"));
+        let mine = m.alone(&d).unwrap();
+        let _starting = mine._lock.0.try_clone().unwrap();
+        drop(mine);
+        assert_eq!(m.alone(&d).err(), None);
     }
 
     #[test]
