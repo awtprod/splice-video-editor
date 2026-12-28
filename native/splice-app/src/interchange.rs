@@ -782,3 +782,51 @@ pub fn turnover_in_turn(
         Ok(TurnoverReport { aaf: s.path.clone(), wavs: Vec::new(), text: turnover::report_text(&plan, &[name]) })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Stopped before it writes, a job writes nothing; stopped while it does, it is waited for,
+    /// and what came of it is there.
+    #[test]
+    fn a_job_is_stopped_until_it_begins_to_write() {
+        let long = Duration::from_secs(20);
+        let (go, wait) = channel::<()>();
+        let (tell, wrote) = channel();
+        let job = Job::stoppable("a", move |turn| {
+            let _ = wait.recv();
+            let may = turn.place();
+            let _ = tell.send((may.is_ok(), turn.stopped()));
+            Outcome::Failed("never seen".into())
+        });
+        assert!(job.stop(long).is_none(), "nothing came of it");
+        go.send(()).unwrap();
+        assert_eq!(wrote.recv_timeout(long), Ok((false, true)));
+
+        let (tell, writes) = channel();
+        let job = Job::stoppable("b", move |turn| {
+            turn.place().unwrap();
+            let _ = tell.send(());
+            std::thread::sleep(Duration::from_millis(100));
+            turn.place().unwrap();
+            Outcome::Failed("written".into())
+        });
+        writes.recv_timeout(long).unwrap();
+        assert!(matches!(job.stop(long), Some(Outcome::Failed(e)) if e == "written"));
+
+        // And not for ever.
+        let (tell, writes) = channel();
+        let job = Job::stoppable("c", move |turn| {
+            turn.place().unwrap();
+            let _ = tell.send(());
+            std::thread::sleep(Duration::from_secs(3));
+            Outcome::Failed("late".into())
+        });
+        writes.recv_timeout(long).unwrap();
+        let began = Instant::now();
+        assert!(matches!(job.stop(Duration::from_millis(50)), Some(Outcome::Failed(e)) if e.contains("still")));
+        assert!(began.elapsed() < Duration::from_secs(2));
+    }
+}

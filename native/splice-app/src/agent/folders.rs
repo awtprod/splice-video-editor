@@ -258,5 +258,70 @@ mod tests {
         assert!(is(&f, "import_files", json!({ "paths": [at("b.mov")] })));
         assert!(!is(&f, "import_files", json!({ "paths": [at("not there").join("deep").join("b.mov")] })));
         assert!(!is(&f, "find_files", json!({ "folder": root })));
+        // Nor is one to the list of what is there one to read it.
+        yes(&mut f, "find_files", json!({ "folder": root }), false);
+        assert!(is(&f, "find_files", json!({ "folder": root })));
+        for deep in [at("etc").join("private"), at("etc")] {
+            assert!(!is(&f, "find_files", json!({ "folder": deep })), "{deep:?}");
+            assert!(!is(&f, "import_captions", json!({ "path": deep.join("x.srt") })), "{deep:?}");
+        }
+    }
+
+    /// Where so much is that a yes is only to the folder named itself.
+    #[test]
+    fn the_home_folder_the_big_ones_in_it_and_disks_are_wide() {
+        let home = splice_testmedia::scratch("agent-folders-home").join("me");
+        std::fs::create_dir_all(home.join("Videos/film")).expect("folders");
+        std::fs::create_dir_all(home.join("films")).expect("folders");
+        let real = resolve(&home).expect("there");
+        for f in ["", "..", "Documents", "Downloads", "Desktop", "Videos", "Movies", "Pictures", "Music", "music"] {
+            let f = resolve(&real.join(f)).unwrap_or_else(|_| real.join(f));
+            assert!(wide_at_home(&f, &home), "{f:?}");
+        }
+        for f in ["Videos/film", "films", "films/Music"] {
+            assert!(!wide_at_home(&real.join(f), &home), "{f}");
+        }
+        let _ = std::fs::remove_dir_all(home.parent().expect("the scratch folder"));
+        #[cfg(unix)]
+        {
+            for f in ["/", "/media/me", "/media/me/DRIVE", "/run/media/me/DRIVE", "/mnt/nas", "/Volumes/Films", "/x"] {
+                assert!(wide(Path::new(f)), "{f}");
+            }
+            for f in ["/media/me/DRIVE/film", "/mnt/nas/film", "/Volumes/Films/day 1"] {
+                assert!(!is_disk(Path::new(f)), "{f}");
+            }
+            // Wherever it is mounted.
+            if cfg!(target_os = "linux") {
+                assert!(is_disk(Path::new("/dev/shm")) && is_disk(Path::new("/proc")));
+            }
+        }
+        #[cfg(windows)]
+        for f in [r"D:\", r"D:\films", r"\\nas\films", r"\\nas\films\day 1", r"\\?\UNC\nas\films", r"\\?\D:\films"] {
+            assert!(wide(Path::new(f)), "{f}");
+        }
+    }
+
+    /// A yes to one film in a wide folder is one to the films beside it, not to its folders.
+    #[test]
+    fn in_a_wide_folder_a_yes_is_to_that_folder_alone() {
+        let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from) else {
+            return;
+        };
+        let import = |f: &str| json!({ "paths": [home.join(f)] });
+        let mut f = Folders::default();
+        yes(&mut f, "find_files", json!({ "folder": home }), false);
+        for not in ["a.mov", "a/b/c/private.mov"] {
+            assert!(!is(&f, "import_files", import(not)), "{not}");
+        }
+        yes(&mut f, "import_files", import("a.mov"), false);
+        assert!(is(&f, "import_files", import("b.mov")));
+        assert!(!is(&f, "import_files", import("a/b/c/private.mov")));
+        // What is said below the question is that.
+        let tool = |n: &str| named(n).expect(n);
+        let said = |n: &str, a: Value| then_allowed(tool(n), &touches(tool(n), &a, None)).expect("something");
+        assert!(said("find_files", json!({ "folder": home })).contains("The files in it are asked about"));
+        assert!(said("import_files", import("a.mov")).contains("not in the folders in it"));
+        let small = splice_testmedia::scratch("agent-folders-small");
+        assert!(said("find_files", json!({ "folder": small })).contains("go on reading in that folder"));
     }
 }

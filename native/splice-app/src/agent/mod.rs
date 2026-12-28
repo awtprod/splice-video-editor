@@ -852,8 +852,10 @@ impl SpliceApp {
 
     /// Keeps the chat for another day.
     fn keep_chat(&mut self) {
-        if !self.prefs.assistant.keep_none {
-            self.agent.shelf.keep(&self.agent.log);
+        match self.prefs.assistant.keep_none {
+            false => self.agent.shelf.keep(&self.agent.log),
+            // (Nor when chats are kept again: that begins with what is said then.)
+            true => self.agent.shelf.end(self.agent.log.len()),
         }
     }
 
@@ -862,7 +864,7 @@ impl SpliceApp {
         // (Its undo step is closed.)
         self.stop_assistant();
         self.keep_chat();
-        self.agent.shelf.end();
+        self.agent.shelf.end(0);
         self.agent.new_chat();
     }
 

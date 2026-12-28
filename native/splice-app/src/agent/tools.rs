@@ -679,6 +679,27 @@ mod tests {
                 "what the mouse or a key does on the way to an edit; the tools make the edit itself",
             ]
         );
+        // And the commands that are given one of the reasons with a name.
+        let of = |reason: &str| {
+            let end = format!("=> {reason},");
+            let lines: Vec<&str> = source.lines().map(str::trim).collect();
+            let arms = (0..lines.len()).filter(|i| lines[*i].ends_with(&end)).flat_map(|i| {
+                // (An arm of several lines goes on with a bar.)
+                let first = (0..=i).rev().find(|n| !lines[*n].starts_with('|')).unwrap_or(i);
+                lines[first..=i].join(" ").split("::").skip(1).map(str::to_string).collect::<Vec<_>>()
+            });
+            let name = |s: String| s.chars().take_while(|c| c.is_alphanumeric()).collect::<String>();
+            arms.map(name).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(
+            [of("HAND"), of("ASKS"), of("ENDS")],
+            [
+                "Files ShowAutomation SourceSeek SetTargets PickSecondary PickKey PickNeutral SelectTransition \
+                 TrimMode TrimCycle TrimBy TrimNext",
+                "Show Close SaveProjectAs Import SequenceSettings",
+                "CancelAnalysis StopBalance Cancel",
+            ]
+        );
     }
 
     #[test]

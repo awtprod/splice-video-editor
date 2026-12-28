@@ -222,6 +222,48 @@ fn a_failed_turnover_leaves_an_earlier_one_untouched() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// Where nothing may be replaced, the folder for the sound has to be a new one, and an .aaf that
+/// appears at the last moment stays: nothing of the turnover is left then.
+#[test]
+fn where_only_new_files_are_wanted_what_is_there_stays() {
+    use splice_aaf::staging::OnlyNew;
+    let dir = scratch("only-new");
+    let sources = dir.join("sources");
+    std::fs::create_dir_all(&sources).unwrap();
+    let project = three_sources(&sources, 0);
+    let package = dir.join("package");
+    std::fs::create_dir_all(package.join("Audio Files")).unwrap();
+    std::fs::write(package.join("Audio Files/other.txt"), b"the user's").unwrap();
+    let before = snapshot(&package);
+    let aaf = package.join("New.aaf");
+    let make = |folder: &str, hooks: Hooks<'static>| {
+        turnover::consolidated(&project, &export(hooks), &package, folder, Some(&aaf), &AudioSource)
+    };
+    let all = || Hooks { only_new: OnlyNew::All, ..Hooks::default() };
+    let e = make("Audio Files", all()).err().expect("refused").0;
+    assert!(e.contains("Audio Files") && e.contains("there already"), "{e}");
+    assert_eq!(snapshot(&package), before);
+
+    // (Leaked: the hook has to live as long as the test's helper wants it to.)
+    let late: &'static Path = Box::leak(aaf.clone().into_boxed_path());
+    let appears: &'static dyn Fn() -> Result<(), String> =
+        Box::leak(Box::new(move || std::fs::write(late, b"it came meanwhile").map_err(|e| e.to_string())));
+    for only_new in [OnlyNew::All, OnlyNew::This(aaf.clone())] {
+        let e = make("Sound", Hooks { only_new, before_publish: Some(appears), ..Hooks::default() })
+            .err()
+            .expect("refused")
+            .0;
+        assert!(e.contains("New.aaf") && e.contains("there already"), "{e}");
+        assert_eq!(std::fs::read(&aaf).unwrap(), b"it came meanwhile");
+        std::fs::remove_file(&aaf).unwrap();
+        assert_eq!(snapshot(&package), before);
+        assert!(!package.join("Sound").exists(), "not even the folder");
+    }
+    make("Sound", all()).unwrap();
+    assert!(aaf.is_file() && package.join("Sound").is_dir());
+    std::fs::remove_dir_all(dir).ok();
+}
+
 /// Everything in a folder, folders and hidden files included.
 fn everything(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();

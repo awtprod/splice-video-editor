@@ -128,11 +128,25 @@ fn line_without_paths(text: &str) -> String {
     let starts: Vec<usize> = text.char_indices().map(|(i, _)| i).filter(|i| begins(*i)).collect();
     let (mut out, mut done) = (String::new(), 0);
     for (n, &from) in starts.iter().enumerate() {
-        // (A folder's name can have spaces in it: up to the last one before the next path, or to
-        // the end of the quotation.)
+        // (A folder's name can have spaces, commas and the like in it: up to the last one before the
+        // next path, or to the end of the quotation it stands in. Rather a word too many goes.)
         let to = starts.get(n + 1).copied().unwrap_or(text.len());
-        let to = text[from..to].find(['"', '“', '”', '\'', '`', ',', ';', '\t']).map_or(to, |q| from + q);
-        let Some(last) = text[from..to].rfind(sep).map(|l| from + l + 1).filter(|_| from >= done) else { continue };
+        let quoted = text[..from].chars().next_back().and_then(|c| match c {
+            '“' => Some('”'),
+            '"' | '\'' | '`' => Some(c),
+            _ => None,
+        });
+        let to = quoted.and_then(|q| text[from..to].find(q)).map_or(to, |q| from + q);
+        // (24/25 is a number.)
+        let number = |at: usize| {
+            let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+            let word = text[..at].rfind(char::is_whitespace).filter(|w| *w > from);
+            word.is_some_and(|w| text[w + 1..at].bytes().all(|b| b.is_ascii_digit()))
+                && digit(text[..at].chars().next_back())
+                && digit(text[at + 1..].chars().next())
+        };
+        let last = text[from..to].rmatch_indices(sep).map(|(l, _)| from + l).find(|l| !number(*l));
+        let Some(last) = last.map(|l| l + 1).filter(|_| from >= done) else { continue };
         out.push_str(&text[done..from]);
         done = last;
     }
@@ -335,8 +349,8 @@ impl Shelf {
     }
 
     /// The user begins another chat: this one is among the earlier ones, and does not come back
-    /// by itself.
-    pub(super) fn end(&mut self) {
+    /// by itself. What comes after line `from` of the log is another.
+    pub(super) fn end(&mut self, from: usize) {
         if let Some((mut chat, folder)) = self.kept.take().zip(self.folder.clone()) {
             chat.over = true;
             if let Ok(bytes) = serde_json::to_vec(&chat) {
@@ -345,7 +359,7 @@ impl Shelf {
             self.chats.insert(0, chat);
             self.chats.truncate(CHATS);
         }
-        self.let_go(0);
+        self.let_go(from);
     }
 
     /// The chat of that name goes on, instead of the one that did, and whether it is that one: if
@@ -522,7 +536,7 @@ mod tests {
         let mut s = shelf(&root, "/a.splice");
         for n in 0..CHATS + 3 {
             s.keep(&said(&format!("chat {n}")));
-            s.end();
+            s.end(0);
             std::thread::sleep(std::time::Duration::from_millis(3));
         }
         drop(s);
@@ -552,6 +566,81 @@ mod tests {
         assert_eq!(std::fs::read(folder.join("notes.json")).unwrap(), b"mine", "what is not ours stays");
         assert!(chats_in(&root).is_empty());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Of all projects together the oldest go.
+    #[test]
+    fn there_are_never_too_many_in_all() {
+        let root = splice_testmedia::scratch("agent-shelf-many").join("chats");
+        let _ = std::fs::remove_dir_all(&root);
+        let start = SystemTime::now() - std::time::Duration::from_secs(100_000);
+        for n in 0..IN_ALL as u64 + 5 {
+            let folder = root.join(format!("{:024x}", n % 40));
+            std::fs::create_dir_all(&folder).unwrap();
+            let f = std::fs::File::create(folder.join(format!("{n:013}-1.json"))).unwrap();
+            f.set_modified(start + std::time::Duration::from_secs(n)).unwrap();
+        }
+        let mut s = shelf(&root, "/a.splice");
+        s.keep(&said("one more"));
+        drop(s);
+        let mut all = chats_in(&root);
+        assert_eq!(all.len(), IN_ALL);
+        all.sort();
+        assert!(all[0].1.ends_with(format!("{:013}-1.json", 6)), "the six oldest: {:?}", all[0]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// One that is too long for its file is kept from where it fits, and does not stop being
+    /// kept.
+    #[test]
+    fn a_very_long_chat_is_kept_by_its_end() {
+        let root = splice_testmedia::scratch("agent-shelf-long").join("chats");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut s = shelf(&root, "/a.splice");
+        let mut log: Vec<Entry> = (0..90).flat_map(|n| said(&format!("{n} {}", "好".repeat(5_000)))).collect();
+        s.keep(&log);
+        log.extend(said("the last"));
+        s.keep(&log);
+        drop(s);
+        let s = shelf(&root, "/a.splice");
+        assert_eq!(s.chats.len(), 1, "it is small enough to be read");
+        let kept = format!("{:?}", s.chats[0].log());
+        assert!(kept.contains("the last") && kept.contains("89 好") && !kept.contains("\"0 好"));
+        drop(s);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A step's folders, and those in why it failed, stay here; what it was about does not.
+    #[test]
+    fn no_folder_is_told() {
+        for (text, want) in [
+            ("Import a.mov from /home/me/Client X, old/day 1", "Import a.mov from day 1"),
+            ("Change /srv/My Films/m.prproj: gone", "Change m.prproj: gone"),
+            ("Open “/srv/Bob's; film/m.splice” and/or “x/y”", "Open “m.splice” and/or “x/y”"),
+            ("Write /srv/Bob's film/a.mov, b.mov at 24/25", "Write a.mov, b.mov at 24/25"),
+            ("from /srv/one/a.mov to /srv/two/b.mov", "from a.mov to b.mov"),
+            (r"Open C:\Users\me\film.splice", "Open film.splice"),
+            (r"Open \\nas\share\film.splice", "Open film.splice"),
+            ("in ~/Videos/a.mov", "in a.mov"),
+            ("cut 1/2 of it at 24/25, and/or fade", "cut 1/2 of it at 24/25, and/or fade"),
+            ("see https://example.org/x", "see https://example.org/x"),
+        ] {
+            let t = without_paths(text);
+            assert_eq!(t, want, "{text}");
+        }
+    }
+
+    #[test]
+    fn of_a_last_word_however_long_something_is_told() {
+        let mut log = said("the plan is to cut Bob out");
+        log[2] = Entry::Said("好".repeat(9_000));
+        let t = told(&log).expect("told");
+        assert!(t.matches('好').count() > 7_000 && t.contains("the plan is"), "letters are counted, not bytes");
+        // (A line that was kept is no longer than this, and yet two of them are too much.)
+        log[2] = Entry::Said("好".repeat(30_000));
+        log.extend([Entry::Said("x".repeat(30_000)), Entry::Said("y".repeat(30_000))]);
+        let t = told(&log).expect("told");
+        assert!(t.contains("yyyy") && t.chars().count() < TOLD + 1000);
     }
 
     #[test]
