@@ -301,6 +301,12 @@ fn pairs(p: &Project) -> Vec<(&Clip, &Clip)> {
 /// A word that was said: on which track, from when to when, and its text.
 type Heard = (TrackRef, f64, f64, String);
 
+/// All that was heard, and from when to when something was that is no word.
+struct Known {
+    words: Vec<Heard>,
+    sounds: Vec<(f64, f64)>,
+}
+
 /// What a cut is allowed to do.
 struct Asked {
     /// The words that may go, by their text and the answer.
@@ -316,7 +322,7 @@ fn look(
     before: &Project,
     after: &Project,
     cuts: &[(f64, f64)],
-    asked: Option<(&Asked, &[Heard], &str)>,
+    asked: Option<(&Asked, &Known, &str)>,
 ) -> Result<(), String> {
     let frame = before.frame_rate.frame().as_secs_f64();
     let frames: Vec<_> =
@@ -349,19 +355,31 @@ fn look(
     }
     let Some((asked, heard, answer)) = asked else { return Ok(()) };
     let is_cut = |t: &TrackRef| tracks.get(t).is_some_and(|b| b.cut && !b.same);
-    let mut went = 0.0;
-    for w in heard.iter().filter(|w| is_cut(&w.0)) {
+    let middle = |w: &Heard| (w.1 + w.2) / 2.0;
+    let mut goes: Vec<&Heard> = Vec::new();
+    for w in heard.words.iter().filter(|w| is_cut(&w.0)) {
         let lost = cuts.iter().map(|c| w.2.min(c.1) - w.1.max(c.0)).fold(0.0, f64::max);
-        let middle = (w.1 + w.2) / 2.0;
-        if (asked.words)(&w.3, answer) && cuts.iter().any(|c| (c.0..c.1).contains(&middle)) {
-            went += w.2 - w.1 + asked.beside + 2.0 * frame;
+        if (asked.words)(&w.3, answer) && cuts.iter().any(|c| (c.0..c.1).contains(&middle(w))) {
+            goes.push(w);
         } else if lost > SLIGHTLY && !asked.others {
             return Err(format!("“{}” at {:.2} on {} lost {lost:.3} s, and nobody was told", w.3, w.1, w.0));
         }
     }
-    let gone: f64 = cuts.iter().map(|c| c.1 - c.0).sum();
-    if asked.beside.is_finite() && gone > went {
-        return Err(format!("{gone:.2} s went, {went:.2} at most for the words"));
+    for c in cuts.iter().filter(|_| asked.beside.is_finite()) {
+        let words = goes.iter().filter(|w| (c.0..c.1).contains(&middle(w)));
+        let most: f64 = words.map(|w| w.2 - w.1 + asked.beside + 2.0 * frame).sum();
+        if c.1 - c.0 > most {
+            return Err(format!("{:.2} s went at {:.2}, {most:.2} at most for the words", c.1 - c.0, c.0));
+        }
+        // A noise goes only as far as a word is said over it.
+        for s in &heard.sounds {
+            let (from, to) = (s.0.max(c.0), s.1.min(c.1));
+            let steps = (0..((to - from) / 0.01).max(0.0) as usize).map(|n| from + 0.01 * n as f64);
+            let bare = steps.filter(|t| !goes.iter().any(|w| (w.1..w.2).contains(t))).count();
+            if bare as f64 * 0.01 > 2.0 * frame {
+                return Err(format!("a noise from {:.2} to {:.2} s was cut", s.0, s.1));
+            }
+        }
     }
     let muted = |c: &Clip| {
         let mix = before.track_mix.as_ref().and_then(|m| m.get(&c.track.signed().to_string()));
@@ -405,8 +423,11 @@ fn what_is_told_is_what_goes_on_any_timeline() {
             let said = app.said_when_found();
             let secs = |ms: u32| f64::from(ms) / 1000.0;
             let words = said.words.iter().enumerate();
-            let heard: Vec<Heard> =
-                words.map(|(i, w)| (said.track(i), secs(w.from), secs(w.to), w.text.to_string())).collect();
+            let known = Known {
+                words: words.map(|(i, w)| (said.track(i), secs(w.from), secs(w.to), w.text.to_string())).collect(),
+                sounds: said.sounds.iter().map(|s| (secs(s.0), secs(s.1))).collect(),
+            };
+            let heard = &known.words;
             let frame = app.doc.project().frame_rate.frame().as_secs_f64();
             let from = (d.from(0.0, app.doc.project().timeline_end().as_secs_f64()) / frame).round() * frame;
             let to = from + (d.from(0.05, 3.0) / frame).ceil() * frame;
@@ -453,7 +474,7 @@ fn what_is_told_is_what_goes_on_any_timeline() {
             if let Some(a) = answer.as_ref().ok().filter(|_| asked.is_some()) {
                 cuts = told(a);
             }
-            let asked = asked.as_ref().map(|a| (a, &heard[..], answer.as_deref().unwrap_or_default()));
+            let asked = asked.as_ref().map(|a| (a, &known, answer.as_deref().unwrap_or_default()));
             // (Where only the tracks that stay have clips, the captions still go along.)
             if before.clips != app.doc.project().clips
                 && let Err(e) = look(&before, app.doc.project(), &cuts, asked)

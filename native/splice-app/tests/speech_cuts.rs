@@ -540,18 +540,11 @@ fn told(answer: &str) -> Vec<(f64, f64)> {
 #[test]
 fn two_hesitations_with_a_pause_between_them_are_cut_one_by_one() {
     let dir = common::scratch("cuts-between");
-    // (Half a second at most lies in one cut, and no noise, however short.)
-    for (n, (between, one)) in [
-        ("", true),
-        ("0.3 ", true),
-        ("0.6 ", false),
-        ("6 ", false),
-        ("12 ", false),
-        ("1 ? ? ? ? 1 ", false),
-        ("-0.05 ? -0.05 ", false),
-    ]
-    .into_iter()
-    .enumerate()
+    // (Half a second at most lies in one cut.)
+    for (n, (between, one)) in
+        [("", true), ("0.3 ", true), ("0.6 ", false), ("6 ", false), ("12 ", false), ("1 ? ? ? ? 1 ", false)]
+            .into_iter()
+            .enumerate()
     {
         let mut app = talk(&dir, &[(&format!("{n}.mov"), &format!("Water Um, {between}Um, the plants"))]);
         transcribe(&mut app);
@@ -572,14 +565,16 @@ fn two_hesitations_with_a_pause_between_them_are_cut_one_by_one() {
 #[test]
 fn two_hesitations_are_not_one_cut_where_another_picture_begins() {
     let dir = common::scratch("cuts-turns");
-    let mut app = talk(&dir, &[("a.mov", "Water Um, 0.35 Um, the plants")]);
-    transcribe(&mut app);
-    // From "Um," (to 1.2 s) to "Um," (from 1.65 s) a card begins at 1.4 s.
-    let card = import(&mut app, &picture(&dir, "card.mov", 1));
-    beside(&mut app, &card, "V2", 1.4);
-    let said = call(&mut app, "remove_fillers", json!({}));
-    let cuts = told(&said);
-    assert!(cuts.len() == 2 && cuts[0].1 <= 1.4 && cuts[1].0 >= 1.6, "{said}");
+    // A card begins between "Um," (to 1.2 s) and "Um,", a frame before it or well before it.
+    for (n, (between, card_at)) in [("", 1.24), ("0.35 ", 1.4)].into_iter().enumerate() {
+        let mut app = talk(&dir, &[(&format!("{n}.mov"), &format!("Water Um, {between}Um, the plants"))]);
+        transcribe(&mut app);
+        let card = import(&mut app, &picture(&dir, "card.mov", 1));
+        beside(&mut app, &card, "V2", card_at);
+        let said = call(&mut app, "remove_fillers", json!({}));
+        let cuts = told(&said);
+        assert!(cuts.len() == 2 && cuts[0].1 <= card_at && cuts[1].0 > card_at, "{said}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
