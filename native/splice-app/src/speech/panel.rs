@@ -195,8 +195,16 @@ impl SpliceApp {
         if !Arc::ptr_eq(&said, &self.said()) {
             return Err("The text has changed. Select the words again.".into());
         }
-        let ranges = said.without(&[r], self.doc.project().frame_rate)?;
-        self.cut_out(&ranges)
+        let goes = [r];
+        said.locked(&goes)?;
+        let cuts = said.cuts(&goes, self.doc.project().frame_rate);
+        let about = said.lanes(goes.clone());
+        if let Some(i) = cuts.iter().find_map(|g| said.harmed(g, &goes, &about)) {
+            let (word, track) = (&said.words[i].text, said.track(i));
+            return Err(format!("“{word}” is said on {track} meanwhile and would lose a part. Select it too."));
+        }
+        let ranges: Vec<(Time, Time)> = cuts.iter().map(|g| (g.from, g.to)).collect();
+        self.cut_out(&ranges, &about)
     }
 
     /// What is shown, or why nothing is.
@@ -216,7 +224,7 @@ impl SpliceApp {
         let (source, entry, shift) = self.transcript_of(&media)?;
         let Some(e) = entry else { return Err("Looking for the transcript…".into()) };
         let Some(t) = e.transcript else {
-            return Err(match (e.trouble, e.changed) {
+            return Err(match (e.trouble.clone(), e.changed()) {
                 (Some(e), _) => e,
                 (_, true) => "The file has changed since it was transcribed. Transcribe it again.".into(),
                 _ if e.file.is_none() => "The file is not there. Relink it.".into(),
@@ -314,16 +322,25 @@ impl SpliceApp {
             ui.separator();
             if of == Of::Sequence {
                 let any = !self.said().words.is_empty();
-                for (name, hint, w) in [
-                    ("Remove fillers…", "Take out “um” and “uh”, after a look at the list", Window::Fillers),
-                    ("Remove repeats…", "Take out what was said twice, after a look at the list", Window::Repeats),
-                    ("Shorten pauses…", "Make long pauses shorter", Window::Pauses),
-                    ("Captions…", "Write captions of what is said", Window::Captions),
-                ] {
-                    if ui.add_enabled(any, egui::Button::new(name)).on_hover_text(hint).clicked() {
+                let mut item = |ui: &mut Ui, name: &str, hint: &str, w| {
+                    let b = ui.add_enabled(any, egui::Button::new(name)).on_hover_text(hint).clicked();
+                    if b {
                         self.pending.push(Command::Speech(Do::Show(w)));
                     }
-                }
+                    b
+                };
+                ui.menu_button("Clean up", |ui| {
+                    for (name, hint, w) in [
+                        ("Remove fillers…", "Take out “um” and “uh”, after a look at the list", Window::Fillers),
+                        ("Remove repeats…", "Take out what was said twice, after a look at the list", Window::Repeats),
+                        ("Shorten pauses…", "Make long pauses shorter, after a look at the list", Window::Pauses),
+                    ] {
+                        if item(ui, name, hint, w) {
+                            ui.close();
+                        }
+                    }
+                });
+                item(ui, "Captions…", "Write captions of what is said", Window::Captions);
             }
             ui.menu_button("More", |ui| {
                 let media = match of {
@@ -337,10 +354,20 @@ impl SpliceApp {
                     self.pending.push(Command::Speech(Do::Transcribe { media, again: true }));
                     ui.close();
                 }
-                if ui.button("Speech model and language…").clicked() {
-                    self.pending.push(Command::Speech(Do::Show(Window::Model)));
-                    ui.close();
+                let mut show = |ui: &mut Ui, on: bool, name: &str, w| {
+                    if ui.add_enabled(on, egui::Button::new(name)).clicked() {
+                        self.pending.push(Command::Speech(Do::Show(w)));
+                        ui.close();
+                    }
+                };
+                show(ui, true, "Speech model and language…", Window::Model);
+                ui.separator();
+                let idle = !self.speech.busy();
+                if of == Of::Source {
+                    let one = idle && self.speech.panel.shown.is_some();
+                    show(ui, one, "Delete this transcript…", Window::Delete);
                 }
+                show(ui, idle, "Delete all transcripts…", Window::DeleteAll);
             });
         });
     }
@@ -349,7 +376,7 @@ impl SpliceApp {
         ui.horizontal_wrapped(|ui| {
             let l = ui.label("Find");
             let p = &mut self.speech.panel;
-            let field = egui::TextEdit::singleline(&mut p.find).desired_width(130.0).char_limit(200);
+            let field = egui::TextEdit::singleline(&mut p.find).desired_width(110.0).char_limit(200);
             let r = ui.add(field).labelled_by(l.id);
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             p.look();
@@ -364,7 +391,7 @@ impl SpliceApp {
                     go = Some((p.at + n - 1) % n);
                 }
                 let said = if n == 0 { "not said".into() } else { format!("{} of {n}", go.unwrap_or(p.at) + 1) };
-                ui.label(RichText::new(said).small().color(theme::MUTED));
+                ui.add(egui::Label::new(RichText::new(said).small().color(theme::MUTED)).extend());
                 if enter {
                     // (Enter again finds the next.)
                     r.request_focus();
@@ -404,7 +431,7 @@ impl SpliceApp {
             }
             if n > 0 {
                 let of = if n == 1 { "1 word".into() } else { format!("{n} words") };
-                ui.label(RichText::new(of).small().color(theme::MUTED));
+                ui.add(egui::Label::new(RichText::new(of).small().color(theme::MUTED)).extend());
             }
         });
     }

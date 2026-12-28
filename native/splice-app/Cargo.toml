@@ -77,6 +77,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Input_KeyboardAndMouse",
 ] }
 
+[target.'cfg(unix)'.dependencies]
+# _exit(2), should speech still be listened to when the program ends (MIT OR Apache-2.0).
+libc = "0.2"
+
 # The clipboard on Wayland, on the connection of the editor's own window (winit's crate for it).
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = { version = "0.31", features = ["system"] }

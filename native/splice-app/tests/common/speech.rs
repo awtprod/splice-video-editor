@@ -103,7 +103,8 @@ impl Recogniser for Tones {
 pub fn hears_tones(app: &mut SpliceApp) -> Arc<AtomicUsize> {
     let n = Arc::new(AtomicUsize::new(0));
     let count = n.clone();
-    app.speech.hears = Some(Arc::new(move |_: &Path| Ok(Box::new(Tones(count.clone())) as Box<dyn Recogniser>)));
+    app.speech.hears =
+        Some(Arc::new(move |_: &Path, _: &AtomicBool| Ok(Box::new(Tones(count.clone())) as Box<dyn Recogniser>)));
     n
 }
 

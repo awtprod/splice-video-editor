@@ -152,6 +152,8 @@ pub struct Outside {
     /// There is no window ([`alone`]): whether pictures may be shown.
     pub alone: Option<bool>,
     pub(crate) own: Own,
+    /// A tool runs that another program has called.
+    calls: bool,
     /// The project and the sequence that were open at the last call.
     open: Option<(u64, crate::drops::Sequence)>,
 }
@@ -169,6 +171,7 @@ impl Default for Outside {
             tried: None,
             switch: false,
             alone: None,
+            calls: false,
             own: Own::default(),
             open: None,
         }
@@ -413,7 +416,9 @@ impl SpliceApp {
         // (Of the project as it still is: what a call deletes has no name afterwards.)
         job.says = tools::one_line(&(job.tool.says)(self.doc.project(), &job.args)).chars().take(SAYS).collect();
         self.agent.outside.own.acting = changes;
+        self.agent.outside.calls = true;
         let did = self.as_assistant(|app| tools::run(app, job.tool, &job.args));
+        self.agent.outside.calls = false;
         if job.tool.name == "undo" && did.is_ok() {
             let state = self.doc.editor.state().clone();
             let (own, n) = (&mut self.agent.outside.own, steps(&job));
@@ -434,6 +439,11 @@ impl SpliceApp {
             Ok(Did::Exporting(until)) => self.agent.outside.now = Some((job, Later::Exporting(until))),
             Err(e) => self.outside_did(&job, Err(e)),
         }
+    }
+
+    /// Whether the tool that runs was called by another program: nobody is asked about it here.
+    pub(crate) fn outside(&self) -> bool {
+        self.agent.outside.calls
     }
 
     fn outside_did(&mut self, job: &Job, got: Result<crate::agent::eyes::Seen, String>) {

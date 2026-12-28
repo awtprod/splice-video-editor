@@ -159,7 +159,8 @@ impl Server {
         let row = |t: &Tool| {
             let title = t.name.replace('_', " ");
             // (An edit can be undone, but is what a client should ask its user about. No tool
-            // writes over a file but save_project over the project's own.)
+            // writes over a file but save_project over the project's own; the transcripts are Splice's.)
+            const WRITES_OVER: [&str; 5] = ["undo", "save_project", "open_project", "transcribe", "correct_word"];
             let looks = matches!(t.kind, Kind::Look | Kind::Picture);
             json!({
                 "name": t.name,
@@ -169,7 +170,7 @@ impl Server {
                 "annotations": {
                     "title": title,
                     "readOnlyHint": looks,
-                    "destructiveHint": t.kind == Kind::Change || ["undo", "save_project", "open_project"].contains(&t.name),
+                    "destructiveHint": t.kind == Kind::Change || WRITES_OVER.contains(&t.name),
                     "idempotentHint": looks,
                     "openWorldHint": false,
                 },

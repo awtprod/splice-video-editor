@@ -1739,6 +1739,7 @@ impl SpliceApp {
             s.close();
         }
         self.shut_outside();
+        self.speech.settle();
         // An export still running is stopped: its temporary file is removed and the destination
         // is left as it was.
         if let Some(job) = self.export.take() {

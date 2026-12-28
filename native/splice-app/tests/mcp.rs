@@ -884,3 +884,32 @@ fn a_client_that_leaves_unsaved_work_leaves_no_crash_report() {
     assert_eq!(splice_app::crashlog::pending_report(&logs), None);
     assert_eq!(recovery(&config), 1, "the marker is kept");
 }
+
+#[test]
+fn a_program_never_fetches_a_speech_model_and_is_told_who_can() {
+    let dir = common::scratch("mcp-model");
+    let (mut app, a) = open_app(&dir);
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    app.speech.fetches_from = Some(format!("http://{}/model", l.local_addr().unwrap()));
+    l.set_nonblocking(true).unwrap();
+    let id = app.doc.project().media.iter().find(|m| m.audio_channels.unwrap_or(0) > 0).unwrap().id.clone();
+    for at_once in [false, true] {
+        app.prefs.assistant.at_once = at_once;
+        let e = one(&mut app, &a, "transcribe", json!({ "media": [id.as_str()] })).unwrap_err();
+        assert!(e.contains("only the user can fetch one") && e.contains("Text panel"), "{e}");
+        let e = one(&mut app, &a, "get_speech_model", json!({ "model": "best" })).unwrap_err();
+        assert!(e.contains("Ask them to press Fetch there"), "{e}");
+    }
+    assert!(!app.speech.busy() && app.speech.open_window().is_none());
+    assert_eq!(l.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock, "nothing was asked for");
+    // What the tools say of themselves.
+    let all = meanwhile(&mut app, move || earlier(&a, "tools/list", json!({})));
+    let of = |n: &str| all["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == n).unwrap().clone();
+    for (name, over) in [("get_speech_model", false), ("transcribe", true), ("correct_word", true), ("cut_words", true)]
+    {
+        let hints = &of(name)["annotations"];
+        assert_eq!((&hints["destructiveHint"], &hints["openWorldHint"]), (&json!(over), &json!(false)), "{name}");
+    }
+    assert!(of("get_speech_model")["description"].as_str().unwrap().contains("another program cannot"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

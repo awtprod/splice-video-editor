@@ -1271,7 +1271,7 @@ fn remove_ranges(app: &mut SpliceApp, a: &Value) -> Run {
     if let Some(w) = ranges.windows(2).find(|w| w[1].0 < w[0].1) {
         return Err(format!("The stretches at {} s and {} s overlap.", secs(w[0].0), secs(w[1].0)));
     }
-    app.edit(|p, c, ids| ops::remove_ranges(p, &ranges, a["ripple"] == true, c, ids))?;
+    app.edit(|p, c, ids| ops::remove_ranges(p, &ranges, a["ripple"] == true, &[], c, ids))?;
     done()
 }
 

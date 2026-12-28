@@ -23,20 +23,21 @@ use std::time::{Duration, Instant};
 
 use splice_model::edit::captions::write_captions;
 use splice_model::edit::ops::{self, PlaceMode, Placement};
-use splice_model::schema::{Media, MediaKind, SourceMarks};
+use splice_model::schema::{Media, MediaKind, SourceMarks, TrackRef};
 use splice_model::{MediaId, Time, ValidProject};
 use splice_speech::captions::Shape;
-use splice_speech::find::{self, Found, What};
-use splice_speech::models::{MODELS, Model};
-use splice_speech::store::Transcript;
-use splice_speech::{Word, models, whisper};
+use splice_speech::find::{self, Found};
+use splice_speech::models::{Checked, MODELS, Model};
+use splice_speech::store::{Kept, Store, Transcript};
+use splice_speech::{Error, Word, models, whisper};
 
 use crate::app::SpliceApp;
 use crate::commands::Command;
 use crate::media_files::Names;
 
-pub use heard::{Have, Said};
-use jobs::{Chosen, Entry, Fetching, Keeper, Listening, News, Open, Source, Task, Told};
+pub use heard::{Doubt, Gone, Have, Said};
+pub use jobs::end;
+use jobs::{Chosen, Comes, Entry, Fetching, Keeper, Listening, News, Open, Source, Task, Threads, Told, sentence};
 
 /// The most clips put together from quotes at a time.
 pub const MOST_QUOTES: usize = 500;
@@ -70,8 +71,12 @@ pub enum Do {
     UseFile(PathBuf),
     /// The language that is spoken (`en`, `de`; `None`: it is found out).
     Language(Option<String>),
-    /// Take these stretches out of every track and close the gaps.
-    Cut(Vec<(Time, Time)>),
+    /// Take these stretches out and close the gaps: on the tracks the words are on, and on those
+    /// that go along with a ripple.
+    Cut {
+        ranges: Vec<(Time, Time)>,
+        about: Vec<TrackRef>,
+    },
     /// The same with the words that are selected in the Text panel.
     CutSelected,
     /// Captions of what is said, between two times if they are given.
@@ -91,6 +96,10 @@ pub enum Do {
         quotes: Vec<Quote>,
         at: Option<Time>,
     },
+    /// Delete a media item's transcript, with what was corrected in it.
+    Delete(MediaId),
+    /// Delete all that were ever made on this computer.
+    DeleteAll,
     Show(Window),
     Close,
 }
@@ -103,6 +112,9 @@ pub enum Window {
     Repeats,
     Pauses,
     Captions,
+    /// Whether the transcript of the clip in the source monitor is to be deleted, or all are.
+    Delete,
+    DeleteAll,
 }
 
 /// What of it is kept in the preferences.
@@ -144,6 +156,9 @@ struct Made {
 
 pub struct State {
     models: PathBuf,
+    transcripts: PathBuf,
+    /// What listens, or did until it was told to stop.
+    threads: Threads,
     keeper: Keeper,
     /// (`None`: it is being looked for.)
     known: HashMap<Source, Option<Entry>>,
@@ -171,6 +186,8 @@ impl State {
     pub fn new(config: &std::path::Path) -> State {
         State {
             models: config.join("speech"),
+            transcripts: config.join("transcripts"),
+            threads: Threads::default(),
             keeper: Keeper::new(config.join("transcripts")),
             known: HashMap::new(),
             version: 0,
@@ -191,7 +208,10 @@ impl State {
     /// How far it is, while it listens or fetches.
     pub fn progress(&self) -> Option<Progress> {
         if let Some(f) = &self.fetching {
-            let what = format!("Fetching the speech model “{}” ({} MB)", f.model.name, f.model.megabytes());
+            let what = match &f.what {
+                Comes::Net(m) => format!("Fetching the speech model “{}” ({} MB)", m.name, m.megabytes()),
+                Comes::File(f) => format!("Checking {}", f.file_name().unwrap_or_default().to_string_lossy()),
+            };
             return Some(Progress { what, done: f.done() });
         }
         let l = self.listening.as_ref()?;
@@ -223,6 +243,19 @@ impl State {
 
     pub(crate) fn stop(&mut self) {
         (self.fetching, self.listening, self.then) = (None, None, None);
+    }
+
+    /// The program ends: nothing listens any more, and what was corrected is on the disk. Not longer
+    /// than it takes at most ([`jobs::LAST`]).
+    pub(crate) fn settle(&mut self) -> bool {
+        self.stop();
+        let until = Instant::now() + jobs::LAST;
+        while self.keeper.writing() && Instant::now() < until {
+            if let Some(e) = self.keeper.next(Duration::from_millis(50)).and_then(|told| self.told(told)) {
+                log::warn!("{e}");
+            }
+        }
+        self.threads.join(until.saturating_duration_since(Instant::now()))
     }
 
     /// Files may have changed: they are looked at again. What is known shows until then.
@@ -257,14 +290,31 @@ impl State {
             let left =
                 if self.keeper.looking > 0 { until.saturating_duration_since(Instant::now()) } else { Duration::ZERO };
             match self.keeper.next(left) {
-                Some(Told::Found(s, e)) => {
-                    self.known.insert(s, Some(e));
-                    self.version += 1;
-                }
-                Some(Told::NotKept(e)) => trouble = Some(e),
+                Some(told) => trouble = self.told(told).or(trouble),
                 None => return trouble,
             }
         }
+    }
+
+    fn told(&mut self, told: Told) -> Option<String> {
+        match told {
+            Told::Found(s, e) => {
+                self.known.insert(s, Some(e));
+                self.version += 1;
+            }
+            Told::Trouble(e) => {
+                // (What shows may not be what is kept.)
+                self.look_again();
+                return Some(e);
+            }
+            Told::DeletedAll(k) => {
+                let n =
+                    if k.transcripts == 1 { "1 transcript".into() } else { format!("{} transcripts", k.transcripts) };
+                self.over = Some(Ok(format!("Deleted {n}.")));
+                self.look_again();
+            }
+        }
+        None
     }
 
     /// Takes in what was heard.
@@ -276,8 +326,8 @@ impl State {
                 Ok(News::Heard(source, path, content, t)) => {
                     l.heard += 1;
                     l.words += t.words.len();
-                    self.keeper.keep(content.clone(), path.clone(), t.clone());
-                    let e = Entry { file: Some((path, content)), transcript: Some(t), changed: false, trouble: None };
+                    self.keeper.keep(source.clone(), content.clone(), path.clone(), t.clone());
+                    let e = Entry { file: Some((path, content)), transcript: Some(t), ..Entry::default() };
                     self.known.insert(source, Some(e));
                     self.version += 1;
                 }
@@ -305,17 +355,29 @@ impl State {
     }
 }
 
-/// The parts of words that can be taken out one by one, longest cuts and all.
-pub(crate) fn listed(said: &Said, what: Window) -> Vec<Found> {
-    let mut all = match what {
-        Window::Repeats => find::repeats(&said.words),
+/// Words that could go, and why they are left to the user, if they are.
+pub(crate) struct Listed {
+    pub words: Range<usize>,
+    pub doubt: Option<Doubt>,
+}
+
+/// The hesitations, or what is said twice.
+pub(crate) fn listed(said: &Said, p: &ValidProject, what: Window) -> Vec<Listed> {
+    let all = match what {
+        Window::Repeats => said.repeats(),
         _ => find::fillers(&said.words),
     };
-    for f in &mut all {
-        // (While somebody else speaks, a cut goes through their words.)
-        f.sure &= !said.over_another(&f.words);
-    }
-    all
+    let of = |f: Found| Listed {
+        // (What a cut would do to others is worth more to know.)
+        doubt: said.doubt(p, &f.words).or((!f.sure).then_some(Doubt::Meant)),
+        words: f.words,
+    };
+    all.into_iter().map(of).collect()
+}
+
+/// What goes, for the user: "0:04.2 – 0:05.1".
+pub(crate) fn from_to(tc: &splice_model::timecode::SequenceTimecode, g: &Gone) -> String {
+    format!("{} – {}", tc.label(g.from), tc.label(g.to))
 }
 
 /// The words of a part of a file, by the part's own times, and the number of the first of them.
@@ -346,28 +408,17 @@ impl SpliceApp {
                 }
                 Ok(())
             }
-            Do::Fetch(id) => {
-                let model = models::named(id).ok_or("There is no such speech model.")?;
-                if self.speech.busy() {
-                    return Err("Splice is fetching a model or transcribing already.".into());
-                }
-                whisper::runs_here().map_err(|e| e.to_string())?;
-                let f = Fetching::start(model, self.speech.models.clone(), self.speech.fetches_from.clone())?;
-                self.speech.fetching = Some(f);
-                Ok(())
-            }
+            Do::Fetch(id) => self.bring_model(Comes::Net(models::named(id).ok_or("There is no such speech model.")?)),
             Do::Use(id) => {
                 let model = models::named(id).ok_or("There is no such speech model.")?;
+                if !model.is_in(&self.speech.models) {
+                    return Err(format!("The speech model “{}” is not there yet. Fetch it first.", model.name));
+                }
                 (self.prefs.speech.model, self.prefs.speech.file) = (model.id.into(), None);
                 self.save_prefs();
                 Ok(())
             }
-            Do::UseFile(path) => {
-                whisper::Header::read(&path).map_err(|e| e.to_string())?;
-                self.prefs.speech.file = Some(path);
-                self.save_prefs();
-                self.after_model()
-            }
+            Do::UseFile(path) => self.bring_model(Comes::File(path)),
             Do::Language(l) => {
                 if l.as_ref().is_some_and(|l| !LANGUAGES.iter().any(|(id, _)| id == l)) {
                     return Err("That language is not one that can be chosen.".into());
@@ -376,13 +427,25 @@ impl SpliceApp {
                 self.save_prefs();
                 Ok(())
             }
-            Do::Cut(ranges) => self.cut_out(&ranges),
+            Do::Cut { ranges, about } => self.cut_out(&ranges, &about),
             Do::CutSelected => self.cut_selected(),
             Do::Captions { shape, replace, between } => self.caption_speech(&shape, replace, between).map(|_| ()),
             Do::Correct { source, word, text } => self.correct_word(&source, word, &text),
             Do::Quotes { quotes, at } => self.put_quotes(&quotes, at),
+            Do::Delete(media) => {
+                self.not_busy()?;
+                let (_, source, _) = self.sound_of(&media)?;
+                self.speech.keeper.delete(source);
+                Ok(())
+            }
+            Do::DeleteAll => {
+                self.not_busy()?;
+                self.speech.keeper.delete_all();
+                Ok(())
+            }
             Do::Show(w) => {
                 self.speech.window = Some(w);
+                self.speech.lists.kept = self.speech.kept();
                 self.speech.look_for_models();
                 self.speech.lists.anew();
                 Ok(())
@@ -392,6 +455,22 @@ impl SpliceApp {
                 Ok(())
             }
         }
+    }
+
+    fn not_busy(&self) -> Result<(), String> {
+        if self.speech.busy() {
+            return Err("Splice is transcribing or fetching a model already. Wait for it, or cancel it.".into());
+        }
+        Ok(())
+    }
+
+    /// Fetches a model or checks a file; it is used once it is there and right.
+    fn bring_model(&mut self, what: Comes) -> Result<(), String> {
+        self.not_busy()?;
+        whisper::runs_here().map_err(|e| sentence(&e))?;
+        let f = Fetching::start(what, self.speech.models.clone(), self.speech.fetches_from.clone())?;
+        self.speech.fetching = Some(f);
+        Ok(())
     }
 
     /// The model that would listen, if there is one.
@@ -481,15 +560,13 @@ impl SpliceApp {
         match e.transcript {
             Some(t) => Ok((source, t, shift)),
             None if e.file.is_none() => Err(format!("The file of {name} is not there. Relink it.")),
-            None if e.changed => Err(format!("{name} has changed since it was transcribed: transcribe it again.")),
+            None if e.changed() => Err(format!("{name} has changed since it was transcribed: transcribe it again.")),
             None => Err(e.trouble.unwrap_or_else(|| format!("{name} has no transcript yet: transcribe it."))),
         }
     }
 
     fn transcribe(&mut self, media: &[MediaId], again: bool) -> Result<(), String> {
-        if self.speech.busy() {
-            return Err("Splice is transcribing or fetching a model already. Wait for it, or cancel it.".into());
-        }
+        self.not_busy()?;
         let mut tasks: Vec<(Source, Arc<Media>)> = Vec::new();
         if media.is_empty() {
             let said = self.said_now()?;
@@ -518,24 +595,24 @@ impl SpliceApp {
             self.speech.then = Some(Do::Transcribe { media: media.to_vec(), again });
             return Ok(());
         };
-        let known = |s: &Source| self.speech.known.get(s).and_then(|e| e.as_ref()?.transcript.clone());
+        let known = |s: &Source| {
+            let e = self.speech.known.get(s)?.as_ref()?;
+            e.transcript.clone().or(e.before.clone())
+        };
         let tasks: Vec<Task> =
             tasks.into_iter().map(|(source, media)| Task { before: known(&source), source, media }).collect();
         let language = self.prefs.speech.language.clone();
+        // (One of Splice's own may be fetched again, should it be damaged.)
+        let own = self.prefs.speech.file.is_none().then(|| (self.prefs.speech.model(), self.speech.models.clone()));
         let open: Open = self.speech.hears.clone().unwrap_or_else(|| {
             let language = language.clone();
-            Arc::new(move |file: &std::path::Path| {
-                let many = whisper::Header::read(file)?.many;
-                if !many && language.as_ref().is_some_and(|l| l != "en") {
-                    let e = "it knows only English. Choose one for many languages under “Model…” in the Text panel";
-                    return Err(splice_speech::Error::Model(e.into()));
-                }
-                Ok(Box::new(whisper::Whisper::open(file, None)?) as Box<dyn splice_speech::Recogniser>)
+            Arc::new(move |file: &std::path::Path, stop: &std::sync::atomic::AtomicBool| {
+                open_model(file, own.as_ref(), language.as_deref(), stop)
             })
         });
         let base = self.doc.base_dir().map(std::path::Path::to_path_buf);
         self.speech.over = None;
-        self.speech.listening = Some(Listening::start(tasks, with, open, language, base)?);
+        self.speech.listening = Some(Listening::start(tasks, with, open, language, base, &self.speech.threads)?);
         Ok(())
     }
 
@@ -555,19 +632,27 @@ impl SpliceApp {
     pub(crate) fn take_speech(&mut self) -> Option<Result<String, String>> {
         self.speech.hear_on();
         let fetched = self.speech.fetching.as_ref().and_then(|f| match f.over.try_recv() {
-            Ok(r) => Some((f.model, r)),
+            Ok(r) => Some((f.what.clone(), r)),
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some((f.model, Err("It stopped by itself.".into()))),
+            Err(TryRecvError::Disconnected) => Some((f.what.clone(), Err("It stopped by itself.".into()))),
         });
-        if let Some((model, r)) = fetched {
+        if let Some((what, r)) = fetched {
             self.speech.fetching = None;
-            self.speech.over = Some(match r {
-                Ok(_) => {
-                    let used = self.speech_do(Do::Use(model.id)).and_then(|()| self.after_model());
-                    used.map(|()| format!("The speech model “{}” is there.", model.name))
-                }
-                Err(e) => Err(e),
-            });
+            self.speech.over = Some(r.and_then(|()| {
+                let said = match what {
+                    Comes::Net(m) => {
+                        self.speech_do(Do::Use(m.id))?;
+                        format!("The speech model “{}” is there.", m.name)
+                    }
+                    Comes::File(f) => {
+                        let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                        self.prefs.speech.file = Some(f);
+                        self.save_prefs();
+                        format!("{name} is used for speech from now on.")
+                    }
+                };
+                self.after_model().map(|()| said)
+            }));
             // (What waited for it says itself how it ends.)
             if self.speech.listening.is_some() {
                 self.speech.over = None;
@@ -600,7 +685,7 @@ impl SpliceApp {
     /// Each frame: takes in what was found, and shows the windows.
     pub(crate) fn speech_frame(&mut self, ctx: &egui::Context) {
         self.speech_news();
-        if self.speech.busy() || self.speech.keeper.looking > 0 {
+        if self.speech.busy() || self.speech.keeper.looking > 0 || self.speech.keeper.writing() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         self.speech_windows(ctx);
@@ -619,12 +704,13 @@ impl SpliceApp {
         }
     }
 
-    fn cut_out(&mut self, ranges: &[(Time, Time)]) -> Result<(), String> {
+    fn cut_out(&mut self, ranges: &[(Time, Time)], about: &[TrackRef]) -> Result<(), String> {
         if ranges.is_empty() {
             return Err("There is nothing to cut out.".into());
         }
         let was = self.doc.editor.time;
-        if !self.edit(|p, c, ids| ops::remove_ranges(p, ranges, true, c, ids))? {
+        let removed = heard::removed_by(self.doc.project(), ranges, about);
+        if !self.edit(|p, c, ids| ops::remove_ranges(p, ranges, true, about, c, ids))? {
             return Ok(());
         }
         let gone = |t: Time| ranges.iter().fold(Time::ZERO, |sum, r| sum + (t.min(r.1) - r.0).max(Time::ZERO));
@@ -634,7 +720,12 @@ impl SpliceApp {
         self.seek(at);
         let all = gone(Time::from_secs(1_000_000)).as_secs_f64();
         let cuts = if ranges.len() == 1 { "1 cut".into() } else { format!("{} cuts", ranges.len()) };
-        self.notify(format!("{cuts}: {all:.1} s shorter."));
+        let removed = match removed.len() {
+            0 => String::new(),
+            n if n > 5 => format!(" {n} clips are gone entirely, among them {}.", removed[..5].join(", ")),
+            _ => format!(" Gone entirely: {}.", removed.join(", ")),
+        };
+        self.notify(format!("{cuts}: {all:.1} s shorter.{removed}"));
         Ok(())
     }
 
@@ -677,11 +768,13 @@ impl SpliceApp {
         const GONE: &str = "That word is not there any more.";
         let e = self.speech.known.get_mut(source).and_then(Option::as_mut).ok_or(GONE)?;
         let (Some(t), Some((path, content))) = (&e.transcript, &e.file) else { return Err(GONE.into()) };
-        let mut new = (**t).clone();
+        let shown = t.clone();
+        let mut new = (*shown).clone();
         new.correct(word, text)?;
-        let new = Arc::new(new);
-        e.transcript = Some(new.clone());
-        self.speech.keeper.keep(content.clone(), path.clone(), new);
+        e.transcript = Some(Arc::new(new));
+        // (Only this word is written: another window may have corrected others.)
+        let file = (path.clone(), content.clone());
+        self.speech.keeper.correct(source.clone(), file, shown, word, text.into());
         self.speech.version += 1;
         Ok(())
     }
@@ -748,21 +841,47 @@ impl SpliceApp {
     }
 }
 
+/// Reads the model that listens, once its file is found to be right. `own`: which of Splice's it is,
+/// and the folder they are in.
+fn open_model(
+    file: &std::path::Path,
+    own: Option<&(&'static Model, PathBuf)>,
+    language: Option<&str>,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<Box<dyn splice_speech::Recogniser>, Error> {
+    let runs = whisper::runs_here()?;
+    let model = models::check(file, stop, &mut |_| ()).map_err(|e| match (e, own) {
+        (Error::Damaged | Error::NoModel, Some((m, folder))) => {
+            if let Ok(alone) = m.alone(folder) {
+                alone.remove();
+            }
+            Error::Model(format!("the file of “{}” was damaged and is deleted. Fetch it again", m.name))
+        }
+        (e, _) => e,
+    })?;
+    knows(&model, language)?;
+    Ok(Box::new(whisper::Whisper::open(&model, None, runs)?))
+}
+
+/// Whether a model can hear a language.
+fn knows(model: &Checked, language: Option<&str>) -> Result<(), Error> {
+    if !model.many() && language.is_some_and(|l| l != "en") {
+        let e = "it knows only English. Choose one for many languages under “More”, “Speech model and language…” in the Text panel";
+        return Err(Error::Model(e.into()));
+    }
+    Ok(())
+}
+
 impl State {
+    /// How many transcripts are kept.
+    fn kept(&self) -> Kept {
+        Store::new(self.transcripts.clone()).kept()
+    }
+
     fn look_for_models(&mut self) {
         for (there, m) in self.there.iter_mut().zip(&MODELS) {
             *there = m.is_in(&self.models);
         }
-    }
-}
-
-/// How sure a list's entry is, in words, for those that are not.
-pub(crate) fn doubt(f: &Found, over: bool) -> &'static str {
-    match (f.sure, over, f.what) {
-        (true, ..) => "",
-        (_, true, _) => "somebody else speaks meanwhile",
-        (_, _, What::Hesitation) => "may be meant",
-        _ => "may be meant so",
     }
 }
 
@@ -793,3 +912,39 @@ pub const LANGUAGES: [(&str, &str); 24] = [
     ("tr", "Turkish"),
     ("zh", "Chinese"),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_model_for_english_is_not_asked_for_another_language() {
+        let folder = std::env::temp_dir().join(format!("splice-knows-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        // (The names alone: nothing reads the files.)
+        for m in &MODELS {
+            for language in [None, Some("en"), Some("de")] {
+                let c = Checked::of_list(m.path(&folder), m.file).unwrap();
+                assert_eq!(knows(&c, language).is_ok(), m.many || language != Some("de"), "{} {language:?}", m.id);
+            }
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_model_of_splice_s_own_is_deleted_and_nothing_reads_it() {
+        let folder = std::env::temp_dir().join(format!("splice-damaged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let m: &'static Model = &MODELS[2];
+        let file = m.path(&folder);
+        std::fs::File::create(&file).unwrap().set_len(m.size).unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        // The user's own file is never touched.
+        let e = open_model(&file, None, None, &stop).err().unwrap();
+        assert!(matches!(e, Error::Damaged) && file.exists());
+        let e = open_model(&file, Some(&(m, folder.clone())), None, &stop).err().unwrap();
+        assert!(e.to_string().contains("damaged and is deleted. Fetch it again") && !file.exists(), "{e}");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+}

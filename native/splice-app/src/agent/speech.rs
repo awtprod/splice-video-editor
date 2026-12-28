@@ -17,7 +17,7 @@ use super::schema::{choice, flag, list, number, object, seconds, text, whole};
 use super::tools::{Did, Kind, Measure, Offer, Tool, at, media_of, one_line, secs, time_of};
 use crate::app::SpliceApp;
 use crate::commands::Command;
-use crate::speech::heard::{Said, time};
+use crate::speech::heard::{Doubt, Gone, Said, time};
 use crate::speech::{Do, MOST_QUOTES, Quote, Window, listed, quoted};
 
 type Run = Result<Did, String>;
@@ -34,10 +34,11 @@ pub(super) fn offered(what: &Do) -> Offer {
         Do::Fetch(_) | Do::Use(_) => Offer::Tool("get_speech_model"),
         Do::UseFile(_) => Offer::No("a model's own file is the user's to choose"),
         Do::Language(_) => Offer::No("the language is found out, unless the user has set it"),
-        Do::Cut(_) | Do::CutSelected => Offer::Tool("cut_words"),
+        Do::Cut { .. } | Do::CutSelected => Offer::Tool("cut_words"),
         Do::Captions { .. } => Offer::Tool("captions_from_speech"),
         Do::Correct { .. } => Offer::Tool("correct_word"),
         Do::Quotes { .. } => Offer::Tool("add_quotes"),
+        Do::Delete(_) | Do::DeleteAll => Offer::No("transcripts hold the user's corrections, and are theirs to delete"),
         Do::Cancel | Do::Show(_) | Do::Close => Offer::No("how the window shows things is the user's"),
     }
 }
@@ -61,7 +62,7 @@ pub fn tools() -> Vec<Tool> {
         Tool {
             name: "transcribe",
             kind: Kind::Place,
-            about: "Turns speech into text on the user's computer: minutes of work for a long recording. Then read_transcript reads it. Needs a speech model: if there is none, call get_speech_model.",
+            about: "Turns speech into text on the user's computer: minutes of work for a long recording. Then read_transcript reads it. again: over what is there, but for the user's corrections. It says so if a speech model is missing.",
             schema: object(
                 &[
                     (
@@ -83,13 +84,16 @@ pub fn tools() -> Vec<Tool> {
         Tool {
             name: "get_speech_model",
             kind: Kind::Files,
-            about: "Fetches a speech model from the internet, once, and uses it: english (190 MB, the usual one), languages (190 MB, 99 languages), quick (148 MB, more mistakes), best (574 MB, slow).",
+            about: "Chooses the speech model, and fetches it from the internet once if the user agrees (another program cannot, and is told where the user can): english (190 MB, the usual one), languages (190 MB, 99 languages), quick (148 MB, more mistakes), best (574 MB, slow).",
             schema: object(&[("model", choice(&ids, "Which."))], &["model"]),
             run: |app, a| {
                 let m = models::named(a["model"].as_str().unwrap_or_default()).ok_or("There is no such model.")?;
-                app.run(Command::Speech(Do::Use(m.id)))?;
-                if app.speech_model().is_some_and(|c| c.name == m.name) {
+                // (Until it is there, the model that was used so far stays the one.)
+                if app.run(Command::Speech(Do::Use(m.id))).is_ok() {
                     return Ok(Did::Said("It is there, and used from now on.".into()));
+                }
+                if app.outside() {
+                    return Err(NO_MODEL.into());
                 }
                 app.run(Command::Speech(Do::Fetch(m.id)))?;
                 Ok(Did::Measuring(Measure::Speech))
@@ -150,8 +154,14 @@ pub fn tools() -> Vec<Tool> {
         Tool {
             name: "cut_words",
             kind: Kind::Change,
-            about: "Cuts words out of the timeline, on every track, and closes the gaps; its neighbours stay whole. Give all cuts in one call, in the times as they are now. For a sentence said twice, a mistake, a section.",
-            schema: object(&[("cuts", list(stretch(vec![], &[]), 1, 500, "What goes."))], &["cuts"]),
+            about: "Cuts words out of the timeline, and closes the gaps, on every track that ripples; what is said before and after stays whole. Give all cuts in one call, in the times as they are now. For a sentence said twice, a mistake, a section.",
+            schema: object(
+                &[
+                    ("cuts", list(stretch(vec![], &[]), 1, 500, "What goes.")),
+                    ("with_others", flag("Also where somebody else's word on another track loses a part.")),
+                ],
+                &["cuts"],
+            ),
             run: cut_words,
             says: |_, a| {
                 let all = a["cuts"].as_array().cloned().unwrap_or_default();
@@ -187,12 +197,12 @@ pub fn tools() -> Vec<Tool> {
         Tool {
             name: "shorten_pauses",
             kind: Kind::Change,
-            about: "Makes the pauses between words on the timeline shorter. Those in which something else is heard (laughter, music, a noise) stay unless asked for.",
+            about: "Makes the pauses between words on the timeline shorter. Those over 10 s, or in which something else is heard or shown (laughter, a title, another clip), stay unless asked for.",
             schema: object(
                 &[
                     ("longer_than", number(0.2, 60.0, "Seconds: which ones.")),
                     ("to", number(0.0, 10.0, "Seconds: what is left of each. 0.3 to 0.5 sounds natural.")),
-                    ("with_sounds", flag("Also those in which something is heard.")),
+                    ("with_sounds", flag("Also those over 10 s or in which something is heard or shown.")),
                 ],
                 &["longer_than", "to"],
             ),
@@ -340,10 +350,16 @@ fn named(words: &[Word], a: &Value) -> Result<Range<usize>, String> {
     }
 }
 
+/// What another program is told, which never fetches one.
+const NO_MODEL: &str = "Splice has no speech model for this yet, and only the user can fetch one: in Splice's window, in the Text panel, under More, “Speech model and language…”. Ask them to press Fetch there, then call this again.";
+
 fn transcribe(app: &mut SpliceApp, a: &Value) -> Run {
     let media = media_of(app.doc.project(), &a["media"])?;
     app.run(Command::Speech(Do::Transcribe { media, again: a["again"] == true }))?;
     if app.speech.wants_model() {
+        if app.outside() {
+            return Err(NO_MODEL.into());
+        }
         return Err("There is no speech model yet. Call get_speech_model, which asks the user: english, unless another language is spoken.".into());
     }
     Ok(Did::Measuring(Measure::Speech))
@@ -459,20 +475,36 @@ fn correct_word(app: &mut SpliceApp, a: &Value) -> Run {
     Ok(Did::Said(format!("Written so {n} time{}.", if n == 1 { "" } else { "s" })))
 }
 
-/// Takes words out; what went, with the times it was at.
-fn take_out(app: &mut SpliceApp, said: &Said, which: &[Range<usize>]) -> Result<String, String> {
-    let ranges = said.without(which, app.doc.project().frame_rate)?;
-    app.run(Command::Speech(Do::Cut(ranges)))?;
-    let went = which.iter().take(100).map(|r| {
-        let w = &said.words[r.clone()];
-        let text = find::text(w);
-        let long = text.chars().count() > 80;
-        let text: String = text.chars().take(80).collect();
-        format!("{:.2} “{text}{}”", stamp(w[0].from), if long { "…" } else { "" })
-    });
-    let went: Vec<String> = went.collect();
-    let more = if which.len() > 100 { format!(" and {} more", which.len() - 100) } else { String::new() };
-    Ok(format!("Cut out (at the times before): {}{more}.", went.join("; ")))
+/// The most cuts of one call: each is told of.
+const MOST_CUTS: usize = 500;
+
+/// A cut in words: from when to when, what is said in it, and the clips it removes entirely.
+fn told(app: &SpliceApp, said: &Said, g: &Gone, lanes: &[splice_model::schema::TrackRef]) -> String {
+    let text = find::text(&said.words[g.words.clone()]);
+    let more = if text.chars().count() > 60 { "…" } else { "" };
+    let text: String = text.chars().take(60).collect();
+    let (others, own) = said.removed(app.doc.project(), g, lanes);
+    let gone: Vec<String> = others.into_iter().chain(own).collect();
+    let gone = if gone.is_empty() { String::new() } else { format!(" (removes {} entirely)", gone.join(", ")) };
+    let text = if g.words.is_empty() { String::new() } else { format!(" “{text}{more}”") };
+    format!("{:.2}-{:.2}{text}{gone}", secs(g.from), secs(g.to))
+}
+
+fn all_told(app: &SpliceApp, said: &Said, cuts: &[Gone], lanes: &[splice_model::schema::TrackRef]) -> String {
+    cuts.iter().map(|g| told(app, said, g, lanes)).collect::<Vec<_>>().join("; ")
+}
+
+/// Makes cuts, of which `about` are the words; what went, in the times before, and what did not.
+fn take_out(app: &mut SpliceApp, said: &Said, cuts: &mut Vec<Gone>, about: &[Range<usize>]) -> Result<String, String> {
+    said.locked(about)?;
+    let more = cuts.len().saturating_sub(MOST_CUTS);
+    cuts.truncate(MOST_CUTS);
+    let lanes = said.lanes(about.iter().cloned());
+    let went = all_told(app, said, cuts, &lanes);
+    let ranges = cuts.iter().map(|g| (g.from, g.to)).collect();
+    app.run(Command::Speech(Do::Cut { ranges, about: lanes }))?;
+    let more = if more == 0 { String::new() } else { format!(" {more} more are left for another call.") };
+    Ok(format!("Cut out, from-to in the times before: {went}.{more}"))
 }
 
 fn cut_words(app: &mut SpliceApp, a: &Value) -> Run {
@@ -483,43 +515,68 @@ fn cut_words(app: &mut SpliceApp, a: &Value) -> Run {
         which.push(named(&said.words, c)?);
     }
     which.sort_by_key(|r| r.start);
-    take_out(app, said, &which).map(Did::Said)
+    let rate = app.doc.project().frame_rate;
+    let lanes = said.lanes(which.iter().cloned());
+    // What would take a part of somebody else's word waits until that is wanted.
+    let harm = |r: &Range<usize>| {
+        let cuts = said.cuts(std::slice::from_ref(r), rate);
+        cuts.iter().find_map(|g| said.harmed(g, &which, &lanes))
+    };
+    let over = |r: &Range<usize>| if a["with_others"] == true { None } else { harm(r) };
+    let (left, goes): (Vec<_>, Vec<_>) = which.iter().cloned().map(|r| (over(&r), r)).partition(|r| r.0.is_some());
+    let left: Vec<String> = left
+        .into_iter()
+        .filter_map(|(i, r)| Some((Doubt::Over(i?).why(said), find::text(&said.words[r]))))
+        .map(|(why, text)| format!("“{}”: {why}", short(&text)))
+        .collect();
+    let left = match left.is_empty() {
+        true => String::new(),
+        false => format!("Not cut: {}. Name these words too, or say with_others.", left.join("; ")),
+    };
+    let goes: Vec<Range<usize>> = goes.into_iter().map(|r| r.1).collect();
+    if goes.is_empty() {
+        return Err(left);
+    }
+    let went = take_out(app, said, &mut said.cuts(&goes, rate), &goes)?;
+    Ok(Did::Said(format!("{went} {left}").trim_end().into()))
 }
 
 fn remove_fillers(app: &mut SpliceApp, a: &Value) -> Run {
     let of = of(app, &Value::Null)?;
     let Of::Timeline(said) = &of else { return Err("There is nothing to cut.".into()) };
-    let mut all = listed(said, Window::Fillers);
+    let p = app.doc.project().clone();
+    let mut all = listed(said, &p, Window::Fillers);
     if a["repeats"] == true {
-        all.extend(listed(said, Window::Repeats));
+        all.extend(listed(said, &p, Window::Repeats));
     }
     all.sort_by_key(|f| (f.words.start, f.words.end));
-    let (sure, doubtful): (Vec<_>, Vec<_>) = all.into_iter().partition(|f| f.sure);
+    let (doubtful, sure): (Vec<_>, Vec<_>) = all.into_iter().partition(|f| f.doubt.is_some());
     let sure: Vec<Range<usize>> = sure.into_iter().map(|f| f.words).collect();
-    let only_list = a["only_list"] == true;
+    let mut cuts = said.cuts(&sure, p.frame_rate);
     let mut out = String::new();
-    let mut gone = Vec::new();
-    if sure.is_empty() {
+    if cuts.is_empty() {
         out += "None is said that surely is one.";
-    } else if only_list {
-        let rows: Vec<String> = sure
-            .iter()
-            .take(200)
-            .map(|r| format!("{:.2} {}", stamp(said.words[r.start].from), around(&said.words, r)))
-            .collect();
-        out += &format!("These would go: {}.", rows.join("; "));
+    } else if a["only_list"] == true {
+        cuts.truncate(MOST_CUTS);
+        out += &format!("These would go: {}.", all_told(app, said, &cuts, &said.lanes(sure.iter().cloned())));
+        cuts.clear();
     } else {
-        gone = said.without(&sure, app.doc.project().frame_rate)?;
-        out += &take_out(app, said, &sure)?;
+        out += &take_out(app, said, &mut cuts, &sure)?;
     }
     if !doubtful.is_empty() {
-        let rows = doubtful.iter().take(60).map(|f| {
-            let at = time(said.words[f.words.start].from);
-            let now = at - gone.iter().fold(Time::ZERO, |sum, r| sum + (at.min(r.1) - r.0).max(Time::ZERO));
-            format!("{} {}", secs(now), around(&said.words, &f.words))
-        });
-        let rows: Vec<String> = rows.collect();
-        out += &format!(" Left for you to judge (at the times now): {}.", rows.join("; "));
+        let rows: Vec<String> = doubtful
+            .iter()
+            .take(60)
+            .map(|f| {
+                let at = time(said.words[f.words.start].from);
+                let now = at - cuts.iter().fold(Time::ZERO, |sum, g| sum + (at.min(g.to) - g.from).max(Time::ZERO));
+                let why = f.doubt.as_ref().filter(|d| **d != Doubt::Meant).map(|d| format!(" ({})", d.why(said)));
+                format!("{} {}{}", secs(now), around(&said.words, &f.words), why.unwrap_or_default())
+            })
+            .collect();
+        let more = doubtful.len().saturating_sub(rows.len());
+        let more = if more > 0 { format!("; and {more} more") } else { String::new() };
+        out += &format!(" Left for you to judge (at the times now): {}{more}.", rows.join("; "));
     }
     Ok(Did::Said(out))
 }
@@ -532,23 +589,27 @@ fn shorten_pauses(app: &mut SpliceApp, a: &Value) -> Run {
     if to > longer {
         return Err("What is left of a pause cannot be longer than the pause.".into());
     }
-    let all = find::pauses(&said.words, &said.sounds, longer.max(1));
-    let (left, all): (Vec<_>, Vec<_>) = all.into_iter().partition(|p| p.sound && a["with_sounds"] != true);
+    let (left, goes): (Vec<_>, Vec<_>) =
+        said.pauses(longer).into_iter().partition(|p| p.1.is_some() && a["with_sounds"] != true);
     let note = match left.len() {
         0 => String::new(),
         n => {
-            let at: Vec<String> = left.iter().take(20).map(|p| format!("{:.1}", stamp(p.from))).collect();
-            format!(" Something is heard in {n} others, which stay (they were at {} s).", at.join(", "))
+            let row = |(p, d): &(find::Pause, Option<Doubt>)| {
+                format!("{:.1} ({})", stamp(p.from), d.as_ref().map(|d| d.why(said)).unwrap_or_default())
+            };
+            let at: Vec<String> = left.iter().take(20).map(row).collect();
+            let more = if n > at.len() { ", …" } else { "" };
+            format!(" {n} stay, at (before): {}{more}.", at.join(", "))
         }
     };
-    let cuts: Vec<_> = all.iter().filter_map(|p| p.cut(to)).collect();
-    let ranges = said.stretches(&cuts, app.doc.project().frame_rate);
-    if ranges.is_empty() {
-        return Ok(Did::Said(format!("There is no pause that long.{note}")));
+    let words: Vec<Range<usize>> = goes.iter().map(|p| p.0.before - 1..p.0.before + 1).collect();
+    let mut cuts = said.shorter(goes.iter().map(|p| &p.0), to, app.doc.project().frame_rate);
+    if cuts.is_empty() {
+        return Ok(Did::Said(format!("There is no such pause.{note}")));
     }
-    let n = ranges.len();
-    app.run(Command::Speech(Do::Cut(ranges)))?;
-    Ok(Did::Said(format!("Shortened {n} pause{}.{note}", if n == 1 { "" } else { "s" })))
+    let n = cuts.len().min(MOST_CUTS);
+    let went = take_out(app, said, &mut cuts, &words)?;
+    Ok(Did::Said(format!("Shortened {n} pause{}. {went}{note}", if n == 1 { "" } else { "s" })))
 }
 
 fn captions(app: &mut SpliceApp, a: &Value) -> Run {

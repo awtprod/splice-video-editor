@@ -376,6 +376,7 @@ fn fillers_repeats_and_pauses_go_after_a_look_at_the_list() {
     transcribe(h.state_mut());
     h.run_steps(4);
     let long = length(h.state());
+    click(&mut h, Role::Button, "Clean up");
     click(&mut h, Role::Button, "Remove fillers…");
     h.run_steps(3);
     shoot(&mut h, "speech-6-fillers");
@@ -396,6 +397,7 @@ fn fillers_repeats_and_pauses_go_after_a_look_at_the_list() {
         "Water the plants every morning. Water the plants every morning. you know, Zara likes good soil. Um, Zara"
     );
     assert_eq!(h.state().doc.editor.undo_depth(), depth + 1);
+    click(&mut h, Role::Button, "Clean up");
     click(&mut h, Role::Button, "Remove repeats…");
     h.run_steps(3);
     shoot(&mut h, "speech-7-repeats");
@@ -404,6 +406,7 @@ fn fillers_repeats_and_pauses_go_after_a_look_at_the_list() {
     assert_eq!(text(h.state_mut()), "Water the plants every morning. you know, Zara likes good soil. Um, Zara");
     in_sync(h.state().doc.project());
     // The pause of 1.6 s becomes half a second; the one with a noise in it stays.
+    click(&mut h, Role::Button, "Clean up");
     click(&mut h, Role::Button, "Shorten pauses…");
     h.run_steps(3);
     shoot(&mut h, "speech-8-pauses");
@@ -449,8 +452,9 @@ fn captions_are_written_of_what_is_said_and_go_along_with_a_cut() {
     // The pause between them is cut out: the second still begins with its words.
     let said = h.state_mut().said_when_found();
     let i = said.words.iter().position(|w| w.text == "Zara").unwrap();
-    let ranges = said.without(std::slice::from_ref(&(4..i)), h.state().doc.project().frame_rate).unwrap();
-    h.state_mut().run(Command::Speech(Do::Cut(ranges))).unwrap();
+    let cuts = said.cuts(std::slice::from_ref(&(4..i)), h.state().doc.project().frame_rate);
+    let (ranges, about) = (cuts.iter().map(|g| (g.from, g.to)).collect(), said.lanes([4..i]));
+    h.state_mut().run(Command::Speech(Do::Cut { ranges, about })).unwrap();
     let zara = h.state_mut().said_when_found().words.iter().find(|w| w.text == "Zara").unwrap().from;
     let second = captions(&h)[1].1;
     assert!((second - f64::from(zara) / 1000.0).abs() < 0.05, "{second} {zara}");
@@ -497,7 +501,8 @@ fn a_locked_track_keeps_its_words_and_a_model_is_asked_for_once() {
     assert!(h.query_by_label_contains("huggingface.co/ggerganov/whisper.cpp: 190 MB").is_some());
     assert!(!h.state().speech.busy() && asked.load(Ordering::Relaxed) == 0, "only once the user says so");
     let e = h.state_mut().run(Command::Speech(Do::UseFile(dir.join("talk.mov")))).unwrap_err();
-    assert!(e.contains("no speech model"), "{e}");
+    assert!(e.contains("not one of the speech models Splice accepts"), "{e}");
+    assert!(h.state().prefs.speech.file.is_none());
     click(&mut h, Role::Button, "Fetch “English”");
     step_until(&mut h, "the refusal", |a| !a.speech.busy());
     h.run_steps(2);
@@ -513,6 +518,172 @@ fn a_locked_track_keeps_its_words_and_a_model_is_asked_for_once() {
     press(&mut h, Modifiers::NONE, Key::Delete);
     assert_eq!(text(h.state_mut()), "Water the plants");
     assert!(h.state().status.clone().unwrap().text.contains("A1 is locked"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Something that hears nothing, and takes its time over it: until it is told to stop, or longer.
+struct Slow {
+    at_work: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// How long it goes on after it was told to stop.
+    after: Duration,
+}
+
+impl splice_speech::Recogniser for Slow {
+    fn hear(
+        &mut self,
+        _: &[f32],
+        _: Option<&str>,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<splice_speech::Heard, splice_speech::Error> {
+        self.at_work.store(true, Ordering::Relaxed);
+        while !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(self.after);
+        self.at_work.store(false, Ordering::Relaxed);
+        Err(splice_speech::Error::Stopped)
+    }
+}
+
+/// Quits while it listens; whether that was over by then, and how long quitting took.
+fn quits(name: &str, after: Duration) -> (bool, Duration) {
+    let dir = common::scratch(name);
+    let mut app = common::app(&dir);
+    with_films(&mut app, &dir, &[("talk.wav", "Water the plants")]);
+    let at_work = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
+    let flag = at_work.clone();
+    app.speech.hears = Some(std::sync::Arc::new(move |_: &Path, _: &std::sync::atomic::AtomicBool| {
+        Ok(Box::new(Slow { at_work: flag.clone(), after }) as Box<dyn splice_speech::Recogniser>)
+    }));
+    app.run(Command::Speech(Do::Transcribe { media: vec![], again: false })).unwrap();
+    while !at_work.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let began = Instant::now();
+    app.on_exit();
+    let over = (!at_work.load(Ordering::Relaxed), began.elapsed());
+    let _ = std::fs::remove_dir_all(&dir);
+    over
+}
+
+#[test]
+fn quitting_waits_until_nothing_listens_any_more_but_not_for_ever() {
+    // Whisper is C++, which must not be at work while the program takes down what it uses.
+    let (over, took) = quits("speech-quit", Duration::from_millis(300));
+    assert!(over && took >= Duration::from_millis(300), "{over} {took:?}");
+    let (over, took) = quits("speech-quit-long", Duration::from_secs(9));
+    assert!(!over && took < Duration::from_secs(7), "{over} {took:?}");
+}
+
+#[test]
+fn two_windows_correct_a_word_each_and_both_show_and_keep_them() {
+    let dir = common::scratch("speech-windows");
+    let mut a = common::app(&dir);
+    let ids = with_films(&mut a, &dir, &[("a.wav", "Water the plants every morning.")]);
+    transcribe(&mut a);
+    a.on_exit();
+    let open = |_: ()| {
+        let mut app = common::app(&dir);
+        app.run(Command::Import(vec![dir.join("a.wav")])).unwrap();
+        common::wait_probes(&mut app);
+        app.run(Command::OpenSource(common::media_id(&app, &dir.join("a.wav")))).unwrap();
+        app.run(Command::Place(PlaceMode::Append)).unwrap();
+        app
+    };
+    let mut b = open(());
+    assert_eq!(text(&mut b), "Water the plants every morning.");
+    call(&mut a, "correct_word", json!({ "word": "Water", "write": "Walter" }));
+    a.on_exit();
+    call(&mut b, "correct_word", json!({ "word": "plants", "write": "planks" }));
+    b.on_exit();
+    assert_eq!(text(&mut open(())), "Walter the planks every morning.");
+    // The second window shows the first one's too, once its own is kept.
+    let until = Instant::now() + Duration::from_secs(20);
+    while text(&mut b) != "Walter the planks every morning." {
+        assert!(Instant::now() < until, "{}", text(&mut b));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = (ids, std::fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn transcripts_are_deleted_by_the_user_after_a_question() {
+    let films = [("a.mov", "Water the plants"), ("b.mov", "Zara likes good soil.")];
+    let Some((mut h, dir, ids)) = gui("speech-delete", &films) else { return };
+    transcribe(h.state_mut());
+    let kept = |dir: &Path| -> Vec<String> {
+        let all = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
+        let mut found: Vec<String> = Vec::new();
+        for p in all {
+            found.extend(if p.is_dir() { kept_in(&p) } else { Vec::new() });
+        }
+        found
+    };
+    fn kept_in(dir: &Path) -> Vec<String> {
+        let own = dir.file_name().is_some_and(|n| n == "transcripts");
+        let all: Vec<PathBuf> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+        let files = all.iter().filter(|p| own && p.extension().is_some_and(|e| e == "json"));
+        let mut out: Vec<String> = files.map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        all.iter().filter(|p| p.is_dir()).for_each(|p| out.extend(kept_in(p)));
+        out
+    }
+    let until = Instant::now() + Duration::from_secs(20);
+    while kept(&dir).len() != 3 {
+        assert!(Instant::now() < until, "two and the list of places: {:?}", kept(&dir));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    h.state_mut().run(Command::OpenSource(ids[0].clone())).unwrap();
+    click(&mut h, Role::Button, "Source");
+    h.run_steps(3);
+    click(&mut h, Role::Button, "More");
+    click(&mut h, Role::Button, "Delete this transcript…");
+    h.run_steps(3);
+    assert!(h.query_by_label("Delete the transcript of a.mov?").is_some());
+    shoot(&mut h, "speech-12-delete");
+    assert_eq!(kept(&dir).len(), 3, "not before the answer");
+    click(&mut h, Role::Button, "Delete");
+    let shows = |h: &mut Harness<'_, SpliceApp>, want: &str| {
+        let until = Instant::now() + Duration::from_secs(20);
+        while text(h.state_mut()) != want {
+            assert!(Instant::now() < until, "not yet {want:?}: {:?}", text(h.state_mut()));
+            h.step();
+        }
+    };
+    shows(&mut h, "Zara likes good soil.");
+    assert_eq!(kept(&dir).len(), 2);
+    h.run_steps(3);
+    assert!(h.query_by_label("This clip has no transcript yet.").is_some());
+    click(&mut h, Role::Button, "More");
+    click(&mut h, Role::Button, "Delete all transcripts…");
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("Delete the one transcript on this computer").is_some());
+    click(&mut h, Role::Button, "Delete");
+    shows(&mut h, "");
+    assert!(kept(&dir).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_failed_fetch_leaves_the_model_that_was_chosen() {
+    let dir = common::scratch("speech-own-model");
+    let mut app = common::app(&dir);
+    with_films(&mut app, &dir, &[("a.wav", "Water the plants")]);
+    let (listener, asked) = nobody_answers();
+    app.speech.fetches_from = Some(listener);
+    let mine = dir.join("ggml-mine.bin");
+    app.prefs.speech.file = Some(mine.clone());
+    let fetch = tools::named("get_speech_model").unwrap();
+    assert!(matches!(tools::run(&mut app, fetch, &json!({ "model": "quick" })), Ok(Did::Measuring(_))));
+    until_heard(&mut app);
+    assert_eq!((asked.load(Ordering::Relaxed), app.prefs.speech.file.clone()), (1, Some(mine)));
+    assert!(app.run(Command::Speech(Do::Use("quick"))).unwrap_err().contains("not there yet"));
+    // A file as long as one of the list is looked at whole before it is taken.
+    let bad = dir.join("ggml-tiny-q5_1.bin");
+    std::fs::File::create(&bad).unwrap().set_len(32_152_673).unwrap();
+    app.run(Command::Speech(Do::UseFile(bad.clone()))).unwrap();
+    until_heard(&mut app);
+    assert!(app.status.clone().unwrap().text.contains("damaged or was changed"), "{:?}", app.status);
+    assert_ne!(app.prefs.speech.file, Some(bad));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -591,7 +762,10 @@ fn the_assistant_reads_finds_cuts_and_builds_with_words() {
 
     let before = app.doc.project().clone();
     let list = call(&mut app, "remove_fillers", json!({ "repeats": true, "only_list": true }));
-    assert!(list["about"].as_str().unwrap().starts_with("These would go: 0.50 "), "{list}");
+    assert!(
+        list["about"].as_str().unwrap().starts_with("These would go: 0.48-2.48 “Water the plants every morning.”; "),
+        "{list}"
+    );
     assert!(ValidProject::ptr_eq(&before, app.doc.project()));
     let went = call(&mut app, "remove_fillers", json!({ "repeats": true }));
     let about = went["about"].as_str().unwrap();
@@ -603,7 +777,9 @@ fn the_assistant_reads_finds_cuts_and_builds_with_words() {
     cut(&mut app, json!({ "words": "you know" })).unwrap();
     assert_eq!(text(&mut app), "Water the plants every morning. Zara likes good soil. Zara");
     let p = call(&mut app, "shorten_pauses", json!({ "longer_than": 1.0, "to": 0.4 }));
-    assert!(p["about"].as_str().unwrap().contains("Shortened 1 pause. Something is heard in 1 others"), "{p}");
+    let about = p["about"].as_str().unwrap();
+    assert!(about.contains("Shortened 1 pause.") && about.contains("1 stay"), "{p}");
+    assert!(about.contains("something is heard in it"), "{p}");
     in_sync(app.doc.project());
 
     call(&mut app, "correct_word", json!({ "word": "Zara", "write": "Sarah", "near": 2.5 }));
