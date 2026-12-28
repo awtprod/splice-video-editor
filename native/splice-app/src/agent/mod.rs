@@ -973,6 +973,10 @@ impl SpliceApp {
                     continue;
                 }
             };
+            if tool.name == "undo" && args["what"] != "redo" && self.doc.editor.undo_depth() == 0 {
+                self.done(entry, Err("There is nothing to undo since the project was opened: change it back.".into()));
+                continue;
+            }
             r.free = self.prefs.assistant.at_once || self.agent.all_allowed;
             // (Its own step, of this request or the last, is the one that an undo takes back now.)
             let own = self.doc.editor.at_joined() && args["steps"].as_u64().unwrap_or(1) == 1;

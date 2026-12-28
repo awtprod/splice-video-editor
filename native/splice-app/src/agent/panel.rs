@@ -188,7 +188,9 @@ impl SpliceApp {
                 });
             }
             if let Some(id) = going {
-                ui.separator();
+                if !self.agent.shelf.chats.is_empty() {
+                    ui.separator();
+                }
                 if ui.button("Delete the chat that is open").clicked() {
                     delete = Some(id);
                     ui.close();

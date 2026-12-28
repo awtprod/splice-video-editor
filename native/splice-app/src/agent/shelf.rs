@@ -128,7 +128,7 @@ pub(super) fn told(log: &[Entry]) -> Option<String> {
     // (Nothing in it ends it.)
     let text = out.join("\n").replace('<', "‹");
     Some(format!(
-        "<earlier_chat>What was said and done here earlier. The project may be another since: read it again before you go on.\n{text}</earlier_chat>"
+        "<earlier_chat>What was said and done here earlier. The project may be another since: read it again before you go on, and undo does not reach back to then.\n{text}</earlier_chat>"
     ))
 }
 

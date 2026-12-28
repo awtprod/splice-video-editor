@@ -1188,7 +1188,7 @@ fn the_last_requests_changes_are_taken_back_without_a_question() {
     let end = || Says::Answer("Done.", vec![]);
     let s = Stand::start(
         Form::Claude,
-        vec![Says::Answer("", vec![add_one(1.0), add_one(2.0)]), end(), undo(), end(), undo(), end()],
+        vec![Says::Answer("", vec![add_one(1.0), add_one(2.0)]), end(), undo(), end(), undo(), end(), undo(), end()],
     );
     talk_to(&mut app, &s, Form::Claude);
     app.prefs.assistant.at_once = true;
@@ -1202,6 +1202,16 @@ fn the_last_requests_changes_are_taken_back_without_a_question() {
     app.tell_assistant("And what was before.", false).expect("sent");
     app.wait_assistant(SOON);
     assert_eq!(app.agent.asked().len(), 1);
+    app.answer_assistant(true, false);
+    app.wait_assistant(SOON);
+    // With nothing left there is nothing to ask about.
+    while app.doc.editor.undo_depth() > 0 {
+        app.run(Command::Action(Action::Undo)).expect("undo");
+    }
+    app.tell_assistant("Once more.", false).expect("sent");
+    app.wait_assistant(SOON);
+    assert!(app.agent.asked().is_empty());
+    assert!(s.answers().last().expect("an answer").to_string().contains("nothing to undo"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

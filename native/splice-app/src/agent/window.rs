@@ -219,6 +219,8 @@ fn show(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     }
     if let Some(w) = a["workspace"].as_str() {
         app.lay_out(w == "classic");
+        // (The answer is to be seen.)
+        app.show_tab(Tab::Assistant);
     }
     if let Some(i) = PANELS.iter().position(|t| a["panel"] == *t) {
         app.show_tab(Tab::ALL[i]);
