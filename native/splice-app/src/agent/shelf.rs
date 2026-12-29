@@ -249,10 +249,22 @@ pub(super) fn told(log: &[Entry]) -> Option<String> {
     ))
 }
 
+/// What makes a chat this window's, until it is dropped.
+struct Held(std::fs::File);
+
+impl Drop for Held {
+    /// (To close the file is not enough: a program that Splice is starting at this moment has the
+    /// files that are open here until it runs, and with them the lock, for as long as that takes on
+    /// a slow disk. Let go of, it is free whoever has the file.)
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Whose a chat is.
 enum Claim {
-    /// This window's, while the file is held.
-    Ours(std::fs::File),
+    /// This window's, while it is held.
+    Ours(Held),
     /// Another window's.
     Theirs,
     /// There is nowhere to tell from.
@@ -266,22 +278,10 @@ fn claim(root: &Path, id: &str) -> Claim {
 }
 
 fn claim_in(files: &[PathBuf]) -> Claim {
-    // (A program that Splice is starting at this moment, as it does when a project opens, has the
-    // files that are open here until it runs: also one that was let go meanwhile.)
-    for _ in 0..20 {
-        match claim_now(files) {
-            Claim::Theirs => std::thread::sleep(std::time::Duration::from_millis(2)),
-            claim => return claim,
-        }
-    }
-    claim_now(files)
-}
-
-fn claim_now(files: &[PathBuf]) -> Claim {
     for f in files {
         let Ok(file) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(f) else { continue };
         match file.try_lock() {
-            Ok(()) => return Claim::Ours(file),
+            Ok(()) => return Claim::Ours(Held(file)),
             Err(std::fs::TryLockError::WouldBlock) => return Claim::Theirs,
             Err(std::fs::TryLockError::Error(_)) => {}
         }
@@ -332,7 +332,7 @@ pub struct Shelf {
     coming: Option<Receiver<Vec<Chat>>>,
     /// The one that goes on, once something was said in it, and what makes it this window's.
     id: Option<String>,
-    claim: Option<std::fs::File>,
+    claim: Option<Held>,
     /// It as it was last kept.
     kept: Option<Chat>,
     /// It is kept from this line of the log on: what was before has been deleted.
@@ -543,9 +543,13 @@ impl Shelf {
     }
 }
 
-/// A name that sorts by its time, and is no other's in another window.
+/// A name that sorts by its time, and is no other's: in another window nor in this program (whose
+/// tests have many windows at once).
 fn new_id() -> String {
-    let t = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    static LAST: std::sync::Mutex<u128> = std::sync::Mutex::new(0);
+    let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let t = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis()).max(*last + 1);
+    *last = t;
     format!("{t:013}-{}", std::process::id())
 }
 
@@ -665,6 +669,39 @@ mod tests {
             theirs
         });
         assert_eq!(theirs, 0);
+    }
+
+    /// However long that takes: the last chat comes back, and goes on as itself and not as a copy.
+    /// One that is open in another window does not.
+    #[test]
+    fn a_chat_that_was_let_go_comes_back_whoever_has_its_file() {
+        let root = splice_testmedia::scratch("shelf-let-go").join("chats");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut s = shelf(&root, "/a.splice");
+        s.keep(&said("cut it"));
+        // (What a program that is being started has: the same open file.)
+        let copy = s.claim.as_ref().expect("this window's").0.try_clone().unwrap();
+        let id = s.going().expect("a chat").to_string();
+        // (It is written on a thread of its own.)
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while chats_in(&root).is_empty() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut other = shelf(&root, "/a.splice");
+        assert_eq!(other.last(), None, "it is open in the first window");
+        assert!(other.go_on(&id).expect("a copy").1.is_some());
+        drop(s);
+        let mut s = shelf(&root, "/a.splice");
+        assert_eq!(s.last().as_deref(), Some(id.as_str()));
+        assert_eq!(s.go_on(&id).expect("the chat").1, None);
+        drop((copy, s));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn no_two_chats_have_the_same_name() {
+        let names: std::collections::HashSet<_> = (0..1000).map(|_| new_id()).collect();
+        assert_eq!(names.len(), 1000);
     }
 
     fn said(text: &str) -> Vec<Entry> {
