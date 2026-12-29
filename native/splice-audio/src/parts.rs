@@ -9,9 +9,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use sha2::{Digest as _, Sha256};
@@ -41,13 +41,19 @@ const ENDING: &str = "part";
 #[derive(Clone, Debug)]
 pub struct Store {
     folder: PathBuf,
+    unusable: Unusable,
 }
+
+/// The blocks that were there when they were to be read and could not be used: they count as not there until
+/// they are worked out again. (All copies of a [`Store`] know them.)
+type Unusable = Arc<Mutex<BTreeSet<PathBuf>>>;
 
 /// The parts of one source by one net.
 #[derive(Clone, Debug)]
 pub struct Kept {
     folder: PathBuf,
     grid: Grid,
+    unusable: Unusable,
 }
 
 /// One block: its parts, each with one or two channels.
@@ -55,12 +61,16 @@ type Block = Vec<Planar>;
 
 impl Store {
     pub fn new(folder: impl Into<PathBuf>) -> Store {
-        Store { folder: folder.into() }
+        Store { folder: folder.into(), unusable: Unusable::default() }
     }
 
     /// The parts of the sound named `source`.
     pub fn of(&self, source: &str, grid: Grid) -> Kept {
-        Kept { folder: self.folder.join(format!("{source}.{}", grid.name)), grid }
+        self.kept(self.folder.join(format!("{source}.{}", grid.name)), grid)
+    }
+
+    fn kept(&self, folder: PathBuf, grid: Grid) -> Kept {
+        Kept { folder, grid, unusable: self.unusable.clone() }
     }
 
     /// The parts of a file's sound. `picture` says whether its times count from its first picture.
@@ -82,7 +92,7 @@ impl Store {
                 && source.and_then(Content::named).is_some_and(|c| c.is(content))
         };
         let there = folders(&self.folder).into_iter().find(same);
-        there.map_or(kept, |folder| Kept { folder, grid })
+        there.map_or(kept, |folder| self.kept(folder, grid))
     }
 
     /// Says to other windows of Splice that parts are being worked out, for as long as it is kept.
@@ -102,13 +112,19 @@ impl Store {
         folders(&self.folder).iter().map(|f| bytes(f)).sum()
     }
 
-    /// Deletes all of them. (Only what is named as Splice names it.)
-    /// Not while a window works some out.
-    pub fn clear(&self) -> std::io::Result<()> {
+    /// Keeps windows from working parts out while some are deleted, for as long as it is kept; refused while
+    /// one does.
+    pub fn alone(&self) -> std::io::Result<std::fs::File> {
         let lock = self.lock()?;
         if let Err(std::fs::TryLockError::WouldBlock) = lock.try_lock() {
             return Err(std::io::Error::other("Another window of Splice is separating sound. Stop that first."));
         }
+        Ok(lock)
+    }
+
+    /// Deletes all of them. (Only what is named as Splice names it.)
+    pub fn clear(&self) -> std::io::Result<()> {
+        let _alone = self.alone()?;
         folders(&self.folder).iter().try_for_each(|f| clear(f))
     }
 }
@@ -148,14 +164,25 @@ impl Kept {
 
     /// Those of `blocks` that are not there.
     pub fn missing(&self, blocks: impl IntoIterator<Item = i64>) -> Vec<i64> {
-        blocks.into_iter().filter(|n| !self.path(*n).is_file()).collect()
+        let unusable = self.unusable();
+        blocks
+            .into_iter()
+            .map(|n| (n, self.path(n)))
+            .filter(|(_, f)| unusable.contains(f) || !f.is_file())
+            .map(|b| b.0)
+            .collect()
     }
 
     /// The blocks that are there.
     pub fn there(&self) -> BTreeSet<i64> {
         let number =
             |f: PathBuf| f.extension().is_some_and(|e| e == ENDING).then(|| f.file_stem()?.to_str()?.parse().ok());
-        files(&self.folder).filter_map(|f| number(f)?).collect()
+        let unusable = self.unusable();
+        files(&self.folder).filter(|f| !unusable.contains(f)).filter_map(|f| number(f)?).collect()
+    }
+
+    fn unusable(&self) -> MutexGuard<'_, BTreeSet<PathBuf>> {
+        self.unusable.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn bytes(&self) -> u64 {
@@ -170,18 +197,31 @@ impl Kept {
         self.folder.join(format!("{n}.{ENDING}"))
     }
 
-    /// Block `n`; `None` when it is not there. One that is damaged is deleted: it is worked out again.
+    /// Block `n`; `None` when it is not there, or cannot be used: that is noted ([`Unusable`]). One that is
+    /// damaged is deleted: it is worked out again.
     fn load(&self, n: i64) -> Option<Block> {
         let path = self.path(n);
-        let file = std::fs::File::open(&path).ok()?;
         let most = 64 + self.grid.parts * 2 * (5 + 2 * self.grid.step);
         let mut data = Vec::new();
-        file.take(most as u64).read_to_end(&mut data).ok()?;
-        let block = unpack(&data, self.grid);
-        if block.is_none() {
-            log::warn!("a piece of separated sound is damaged: deleted");
-            let _ = std::fs::remove_file(&path);
-        }
+        let block = match std::fs::File::open(&path).and_then(|f| f.take(most as u64).read_to_end(&mut data)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(e) => {
+                log::warn!("a piece of separated sound cannot be read: {e}");
+                None
+            }
+            Ok(_) => {
+                let block = unpack(&data, self.grid);
+                if block.is_none() {
+                    log::warn!("a piece of separated sound is damaged: deleted");
+                    let _ = std::fs::remove_file(&path);
+                }
+                block
+            }
+        };
+        match block {
+            Some(_) => self.unusable().remove(&path),
+            None => self.unusable().insert(path),
+        };
         block
     }
 
@@ -196,8 +236,9 @@ impl Kept {
             file.sync_all()?;
             std::fs::rename(&new, self.path(n))
         })();
-        if written.is_err() {
-            let _ = std::fs::remove_file(&new);
+        match written {
+            Ok(()) => drop(self.unusable().remove(&self.path(n))),
+            Err(_) => drop(std::fs::remove_file(&new)),
         }
         written
     }
@@ -330,6 +371,8 @@ fn heard_in(
         let (from, to) = ((from - before - start).max(0.0), (to + late - start).min(e.length.as_secs_f64()));
         let Some((from, to)) = (from < to).then(|| e.source_of(from, to)).flatten() else { continue };
         if let Some(nested) = &e.media.nested_project {
+            // (Backwards it is read a second at a time, and what rings in it begins as much earlier.)
+            let from = if e.reverse { from - 1.0 } else { from };
             heard_in(nested, None, Some((from, to)), &|_| crate::source::NESTED_PREROLL, all)?;
         } else if let Some((into, gains)) = &e.separate {
             let (clips, levels) = (e.of.clone(), gains.iter().any(|g| *g != 1.0));
@@ -384,6 +427,7 @@ pub fn missing(store: &Store, heard: &[Heard], resolve: &dyn Fn(&Media) -> Optio
 }
 
 /// [`missing`] of what a mix of `range` hears. (Of one that cannot be mixed nothing: that is said by it.)
+/// Asked again after the mix was read, it names those of which a block could not be used, too.
 pub fn not_ready(
     store: &Store,
     p: &Project,
@@ -398,8 +442,10 @@ pub fn size(grid: Grid, blocks: usize, channels: usize) -> u64 {
     (blocks * grid.step * grid.parts * channels.clamp(1, 2) * 2) as u64
 }
 
-/// That, as it is said to the user.
+/// That, as it is said to the user, each once.
 pub fn said_not_ready(names: &[String]) -> Option<String> {
+    let mut said = HashSet::new();
+    let names: Vec<&String> = names.iter().filter(|n| said.insert(*n)).collect();
     let shown: Vec<String> = names.iter().take(3).map(|n| format!("“{n}”")).collect();
     let more = if names.len() > 3 { format!(" and {} more", names.len() - 3) } else { String::new() };
     (!names.is_empty()).then(|| {

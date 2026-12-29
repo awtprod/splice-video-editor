@@ -52,9 +52,9 @@ impl View {
         View { folder: RwLock::new(folder), ..Default::default() }
     }
 
-    /// The same, and clips' separated sound is in `folder`.
-    pub(crate) fn with_parts(self, folder: PathBuf) -> View {
-        View { parts: Some(splice_audio::parts::Store::new(folder)), ..self }
+    /// The same, and clips' separated sound is in `parts`.
+    pub(crate) fn with_parts(self, parts: splice_audio::parts::Store) -> View {
+        View { parts: Some(parts), ..self }
     }
 
     pub fn folder(&self) -> PathBuf {

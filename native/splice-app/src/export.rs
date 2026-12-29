@@ -713,9 +713,11 @@ pub fn start(
             let result = (|| -> Result<ExportOutcome, String> {
                 let resolver = crate::engine::resolver(base_lock);
                 // (It may have waited since the user was told.)
-                let as_is = parts.as_ref().filter(|_| settings.mixdown.delivery().is_some());
-                let as_is = as_is.map(|s| splice_audio::parts::not_ready(s, &seq, range, &*resolver));
-                let as_is = splice_audio::parts::said_not_ready(&as_is.unwrap_or_default());
+                let (store, find) = (parts.clone().filter(|_| settings.delivery().is_some()), resolver.clone());
+                let lacks = || {
+                    store.as_ref().map(|s| splice_audio::parts::not_ready(s, &seq, range, &*find)).unwrap_or_default()
+                };
+                let mut as_is = lacks();
                 let provider = {
                     let r = resolver.clone();
                     crate::proxies::provider(parts, move |m| r(m))
@@ -803,7 +805,10 @@ pub fn start(
                     None => p.to_path_buf(),
                 });
                 warnings.extend(report.notices.iter().map(|n| crate::notices::said(&seq, n)));
-                warnings.extend(handed.iter().flat_map(|h| h.warnings()).chain(as_is));
+                // (And what turned out to be damaged when it was read.)
+                as_is.extend(lacks());
+                warnings.extend(handed.iter().flat_map(|h| h.warnings()));
+                warnings.extend(splice_audio::parts::said_not_ready(&as_is));
                 // The movie is finished: nothing about its captions makes it a failed export.
                 let (notes, unwritten) = write_caption_files(
                     &cues,

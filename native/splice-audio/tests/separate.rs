@@ -527,6 +527,79 @@ fn a_nested_sequence_is_looked_into_through_a_subclip_and_an_angle() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A nested sequence that is played backwards is read a second at a time: what rings in it begins before what
+/// is heard of it, and that is worked out as well.
+#[test]
+fn what_rings_in_a_nested_sequence_played_backwards_is_worked_out() {
+    let dir = splice_testmedia::scratch("separate-back");
+    let f = file(&dir, "a.wav", 48_000, 1);
+    let store = Store::new(dir.join("separated"));
+    let nested = json!({"name": "in", "width": 32, "height": 18, "fps": 25,
+        "media": [{"id": "n", "name": "n", "type": "audio", "duration": 25, "src": f}],
+        "clips": [{"id": "in", "type": "audio", "mediaId": "n", "track": -1, "start": 0, "duration": 20, "in": 0,
+            "audioFx": {"echo": {"time": 300, "feedback": 50, "amount": 50}},
+            "separate": {"into": "voice", "voice": -60, "rest": -60}}]});
+    let media = json!([{"id": "nest", "name": "nest", "type": "video", "duration": 20, "src": "", "audioChannels": 2,
+        "nestedProject": nested}]);
+    // (Its last second begins at 9.72 s, in the first block.)
+    let clip = json!({"id": "c", "type": "video", "mediaId": "nest", "track": 1, "start": 0, "duration": 3.12,
+        "in": 10.6, "reverse": true});
+    let p = sequence(media, json!([clip]));
+    let blocks: std::collections::BTreeSet<i64> =
+        parts::heard(&p, None).unwrap().iter().flat_map(|h| h.blocks()).collect();
+    separate(&store, &f, VOICE, blocks);
+    let peak = |s| heard(s, &p, RATE * 312 / 100)[0].iter().fold(0f32, |m, x| m.max(x.abs()));
+    assert!(peak(None) > 0.1 && peak(Some(&store)) < 1e-4, "{}", peak(Some(&store)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A block that is there and cannot be used is only found out when it is read: asked again after that, it is
+/// said, until it is worked out again.
+#[test]
+fn a_block_that_cannot_be_used_is_said_afterwards() {
+    let dir = splice_testmedia::scratch("separate-damaged");
+    let f = file(&dir, "a.wav", 48_000, 1);
+    let store = Store::new(dir.join("separated"));
+    let p = project(&f, json!({"in": 2, "separate": {"into": "voice", "voice": -60, "rest": -60}}));
+    separate(&store, &f, VOICE, 0..1);
+    let said = || parts::not_ready(&store, &p, None, &|_| Some(f.clone()));
+    let export = |ceiling: Option<f64>| {
+        let finishing = splice_audio::deliver::Finishing { ceiling, loudness: None, ..Default::default() };
+        let never = AtomicBool::new(false);
+        let mut d =
+            splice_audio::deliver::program(&p, (0, 150), finishing, provider(Some(&store)), &never, || ()).unwrap();
+        let mut x = vec![0f32; RATE * 6 * 2];
+        d.source.read(0, &mut x).unwrap();
+        x.iter().fold(0f32, |m, s| m.max(s.abs()))
+    };
+    assert!(export(None) < 1e-4 && said().is_empty());
+    let block = std::fs::read_dir(dir.join("separated")).unwrap().flatten().map(|e| e.path().join("0.part"));
+    let block = block.into_iter().find(|b| b.is_file()).unwrap();
+    // One byte is another; and one that cannot be opened and stays where it is. (A folder stands for that.)
+    for (opens, ceiling) in [(true, None), (true, Some(-1.0)), (false, Some(-1.0))] {
+        let mut data = std::fs::read(&block).unwrap();
+        if opens {
+            let middle = data.len() / 2;
+            data[middle] ^= 1;
+            std::fs::write(&block, data).unwrap();
+        } else {
+            std::fs::remove_file(&block).unwrap();
+            std::fs::create_dir(&block).unwrap();
+        }
+        let kept = store.of_file(&f, false, VOICE).unwrap();
+        assert!(!opens || said().is_empty(), "nobody knows it yet");
+        assert!(export(ceiling) > 0.1 && said() == ["m"] && kept.missing(0..1) == [0], "{opens}");
+        if !opens {
+            std::fs::remove_dir(&block).unwrap();
+        }
+        assert_eq!(separate(&store, &f, VOICE, 0..1), 1);
+        assert!(said().is_empty() && export(ceiling) < 1e-4, "{opens}");
+    }
+    let twice = ["m".to_string(), "m".to_string()];
+    assert_eq!(parts::said_not_ready(&twice), parts::said_not_ready(&twice[..1]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// How many bytes this thread has read.
 #[cfg(target_os = "linux")]
 fn read_here() -> u64 {

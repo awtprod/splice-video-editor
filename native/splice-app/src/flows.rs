@@ -493,11 +493,11 @@ impl SpliceApp {
                     let mut retry = false;
                     if !s.caption_asked.is_empty() {
                         ui.horizontal_wrapped(|ui| {
-                            if ui.button("Replace the caption files").clicked() {
+                            if ui.add_enabled(known, egui::Button::new("Replace the caption files")).clicked() {
                                 s.caption_replace.append(&mut s.caption_asked);
                                 retry = true;
                             }
-                            if ui.button("Keep them (no caption files)").clicked() {
+                            if ui.add_enabled(known, egui::Button::new("Keep them (no caption files)")).clicked() {
                                 s.caption_keep.extend(s.caption_asked.drain(..).map(|a| a.path));
                                 retry = true;
                             }
@@ -523,7 +523,9 @@ impl SpliceApp {
                             s.caption_keep.clear();
                             retry = true;
                         }
-                        if s.asked.as_ref().is_some_and(|a| a.path == s.path) && ui.button("Replace").clicked() {
+                        if s.asked.as_ref().is_some_and(|a| a.path == s.path)
+                            && ui.add_enabled(known, egui::Button::new("Replace")).clicked()
+                        {
                             s.replace = s.asked.clone();
                             retry = true;
                         }

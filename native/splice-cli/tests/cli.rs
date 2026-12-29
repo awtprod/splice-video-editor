@@ -647,6 +647,33 @@ fn an_export_carries_the_mix_at_the_sources_level() {
     assert!((level(&out, 0.0, 0.2) - want).abs() < 0.1 && level(&out, 0.21, 0.9) < -100.0);
 }
 
+/// A block of separated sound that turns out to be damaged when it is read: the finished export says so.
+#[test]
+fn an_export_says_afterwards_that_separated_sound_was_damaged() {
+    use splice_audio::parts::{Store, grid};
+    use splice_model::separate::SeparateInto;
+    let dir = tm::scratch("cli-separated");
+    let (wav, mut project) = with_sound(&dir);
+    project["clips"][1]["separate"] = json!({"into": "voice", "rest": -60});
+    let (p, parts, out) = (write(&dir, "p.json", &project), dir.join("separated"), dir.join("out.mov"));
+    let source = splice_models::Content::of(&wav).unwrap().name();
+    let block = parts.join(format!("{source}-sound.{}/0.part", grid(SeparateInto::Voice).name));
+    std::fs::create_dir_all(block.parent().unwrap()).unwrap();
+    std::fs::write(&block, "no part").unwrap();
+    assert!(Store::new(&parts).of_file(&wav, false, SeparateInto::Voice).unwrap().missing([0]).is_empty());
+    let o = splice(&["export", &s(&p), &s(&out), "--codec", "prores_proxy", "--separated", &s(&parts), "--json"]);
+    let (err, words) = (String::from_utf8_lossy(&o.stderr).into_owned(), "The separated sound of “tone”");
+    assert!(o.status.success() && err.matches(words).count() == 1, "{err}");
+    let report: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert!(report["warnings"].to_string().contains(words), "{report}");
+    // Now it is known before; pictures have no sound to say it of.
+    let (seen, pictures) =
+        (["export", &s(&p), &s(&out), "--codec", "prores_proxy", "--separated", &s(&parts)], dir.join("x.png"));
+    assert_eq!(String::from_utf8_lossy(&splice(&seen).stderr).matches(words).count(), 1);
+    let o = splice(&["export", &s(&p), &s(&pictures), "--codec", "png", "--separated", &s(&parts)]);
+    assert!(o.status.success() && !String::from_utf8_lossy(&o.stderr).contains(words));
+}
+
 /// `splice export` writes the samples every export writes (`splice_audio::deliver`; the
 /// application's are compared with it in its own tests), with every sound tool in use, and says
 /// when they clip.

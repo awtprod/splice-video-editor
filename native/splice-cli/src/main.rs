@@ -629,20 +629,22 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
     let cancelled = || Fail(130, "export cancelled; nothing was written".into());
     let gpu = gpu()?;
     let mut engine = Engine::new(&gpu, engine_options(args)?);
-    let (mut handed, mut as_it_is) = (None, None);
-    if !options.picture_only {
-        let root = media_root(args);
-        // Clips whose sound is separated: from the parts Splice worked out, else as they are.
-        let parts = splice_audio::parts::Store::new(args.get("separated").unwrap_or_default());
-        let find = |m: &splice_model::schema::Media| splice_engine::resolve_media(m, root.as_deref());
-        as_it_is =
-            splice_audio::parts::said_not_ready(&splice_audio::parts::not_ready(&parts, seq, options.range, &find));
-        // (Now: the sound can still be separated first.)
-        as_it_is.iter().for_each(|w| eprintln!("warning: {w}"));
+    let mut handed = None;
+    let root = media_root(args);
+    // Clips whose sound is separated: from the parts Splice worked out, else as they are.
+    let parts = splice_audio::parts::Store::new(args.get("separated").unwrap_or_default());
+    let (sound, range) = (!options.picture_only, options.range);
+    let find = |m: &splice_model::schema::Media| splice_engine::resolve_media(m, root.as_deref());
+    let lacks = || if sound { splice_audio::parts::not_ready(&parts, seq, range, &find) } else { Vec::new() };
+    let mut as_it_is = lacks();
+    // (Now: the sound can still be separated first.)
+    let told = splice_audio::parts::said_not_ready(&as_it_is);
+    told.iter().for_each(|w| eprintln!("warning: {w}"));
+    if sound {
         let root = root.clone();
         let provider =
             splice_audio::source::MediaProvider::new(move |m| splice_engine::resolve_media(m, root.as_deref()))
-                .with_parts(parts);
+                .with_parts(parts.clone());
         let span = splice_engine::export::export_range(seq, options.range)?;
         // Footage that is missing or too short is said as the picture's, before the sound is mixed.
         splice_engine::export::check_footage(&mut engine, seq, span.0, span.1)?;
@@ -659,6 +661,10 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
     for w in &warnings {
         eprintln!("warning: {w}");
     }
+    // (And what turned out to be damaged when it was read.)
+    as_it_is.extend(lacks());
+    let as_it_is = splice_audio::parts::said_not_ready(&as_it_is);
+    as_it_is.iter().filter(|_| as_it_is != told).for_each(|w| eprintln!("warning: {w}"));
     warnings.extend(as_it_is);
     let mut full = serde_json::to_value(&report).unwrap_or_default();
     full["warnings"] = warnings.into();

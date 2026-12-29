@@ -255,7 +255,7 @@ struct Known {
 }
 
 pub struct State {
-    store: Store,
+    pub(crate) store: Store,
     shared: Arc<Shared>,
     over: (Sender<Ended>, Receiver<Ended>),
     looks: Looks,
@@ -383,13 +383,15 @@ impl State {
 fn run(shared: &Shared, store: &Store, models: &Path, open: Open, tell: &Sender<Ended>) {
     // (Before the net is opened: its threads take after this one.)
     splice_media::proxy::give_way();
-    let _working = store.working();
+    let mut working = store.working().ok();
     let mut net = None;
     loop {
         let (work, stop) = {
             let mut q = shared.lock();
             q.now = None;
             let Some(work) = q.works.pop_front() else {
+                // (Who sees that nothing runs any more may delete.)
+                drop(working.take());
                 q.runs = false;
                 return;
             };
@@ -491,11 +493,12 @@ impl SpliceApp {
                 Ok(())
             }
             Do::Clear(id) => {
+                if self.separate.busy() {
+                    return Err("Sound is being separated. Stop that first.".into());
+                }
+                let _alone = self.separate.store.alone().map_err(|e| e.to_string())?;
                 let clip = self.doc.project().clip(&id).map(|c| (**c).clone());
                 for s in self.heard_files(clip.as_slice())?.0 {
-                    if self.separate.shared.lock().now.as_ref().is_some_and(|n| n.work.of.0 == s.1) {
-                        return Err(format!("“{}” is being separated. Stop that first.", s.0.media.name));
-                    }
                     self.kept(&s).map_or(Ok(()), |k| k.clear()).map_err(|e| e.to_string())?;
                 }
                 self.separate.looks.again();

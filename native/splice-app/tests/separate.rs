@@ -484,6 +484,57 @@ fn an_export_left_from_last_time_is_looked_at_by_its_own_project() {
     };
     // (The voice is half of the sound, and the rest is silent.)
     near(10.0 * (level("25.5", "27.5") / level("5", "7")).log10(), 20.0 * 0.501f64.log10());
+    // Pictures have no sound to say something of, when they are made either.
+    h.state_mut().run(Command::Separate(Do::ClearAll)).unwrap();
+    click(&mut h, "Start");
+    step_until(&mut h, "the pictures", |a| matches!(a.queue.jobs[1].state, State::Done(..)));
+    let State::Done(_, warnings) = &h.state().queue.jobs[1].state else { unreachable!() };
+    assert!(!warnings.iter().any(|w| w.contains("separated")), "{warnings:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A block that turns out to be damaged when it is read: the export, the assistant's `listen` and Normalise
+/// say afterwards that the clip was heard as it was recorded. (Before, nobody knows.)
+#[test]
+fn a_damaged_block_is_said_by_what_heard_it() {
+    let Some((mut h, dir, id)) = with_sound("separate-damaged", TONE) else { return };
+    put(&dir, "voice");
+    let damage = |h: &mut H| {
+        h.state_mut().run(Command::Separate(Do::Into(vec![id.clone()], SeparateInto::Voice))).unwrap();
+        parts_worked_out(h);
+        let block = parts_in(&dir)[0].0.join("1.part");
+        let mut data = std::fs::read(&block).unwrap();
+        let middle = data.len() / 2;
+        data[middle] ^= 1;
+        std::fs::write(&block, data).unwrap();
+    };
+    let words = "The separated sound of “sound.wav” is not all worked out yet";
+    damage(&mut h);
+    let (level, said) = exported(&mut h, &dir, "damaged", (12.0, 18.0));
+    // (10 s to 20 s of the file are the damaged block.)
+    assert!(level > -5.0 && said.iter().filter(|w| w.contains(words)).count() == 1, "{level} {said:?}");
+    damage(&mut h);
+    let listen = Says::Answer("", vec![("listen", json!({}))]);
+    let stand = Stand::start(Form::Claude, vec![listen, Says::Answer("Done.", vec![])]);
+    talk_to(h.state_mut(), &stand, Form::Claude);
+    h.state_mut().tell_assistant("how loud is it?", false).unwrap();
+    until_idle(&mut h);
+    assert!(did(&stand, 0, 0).contains(words), "{}", did(&stand, 0, 0));
+    damage(&mut h);
+    let to = splice_audio::level::Target::Loudness(-16.0);
+    h.state_mut().run(Command::Sound(splice_app::sound_jobs::Do::Normalise { clips: vec![id.clone()], to })).unwrap();
+    let said = |a: &SpliceApp| a.status.as_ref().is_some_and(|s| s.text.contains("The clip is at -16"));
+    step_until(&mut h, "the level", said);
+    let said = h.state().status.as_ref().unwrap().text.clone();
+    assert!(said.contains(words) && said.contains("do this again"), "{said}");
+    // Another window works something out: what is there is not deleted from under it.
+    let store = splice_audio::parts::Store::new(dir.join("config/separated"));
+    let working = store.working().unwrap();
+    let e = h.state_mut().run(Command::Separate(Do::Clear(id.clone()))).unwrap_err();
+    assert!(e.contains("Another window") && parts_in(&dir)[0].1 == 2, "{e}");
+    drop(working);
+    h.state_mut().run(Command::Separate(Do::Clear(id.clone()))).unwrap();
+    assert!(parts_in(&dir).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -537,7 +588,10 @@ fn the_export_dialog_answers_for_hundreds_of_clips_and_leaves_out_what_is_not_he
     step_until(&mut h, "the project", |a| a.doc.project().clips.len() == 602);
     let gate = h.state().separate.gate.clone();
     let held = gate.lock().unwrap();
-    let s = ExportSettings::new("many", &dir);
+    let mut s = ExportSettings::new("many", &dir);
+    // (There is a file of that name, and the dialog has asked about it.)
+    std::fs::write(&s.path, "x").unwrap();
+    s.asked = Some(splice_app::guard::Leave::of(&s.path));
     h.state_mut().dialog = Some(splice_app::dialogs::Dialog::Export(Box::new(s), None));
     h.step();
     // Until there is an answer it cannot be started.
@@ -549,12 +603,13 @@ fn the_export_dialog_answers_for_hundreds_of_clips_and_leaves_out_what_is_not_he
     step_until(&mut h, "the dialog", |a| a.dialog.is_some());
     (0..20).for_each(|_| h.step());
     assert_eq!((looks(&h), off(&h, "Export"), off(&h, "Add to queue")), (true, Some(true), Some(true)));
+    assert_eq!(off(&h, "Replace"), Some(true));
     drop(held);
     until_label(&mut h, "Looking whether", false);
     until_label(&mut h, "The separated sound of “sound.wav” is not all worked out", true);
     for _ in 0..30 {
         h.step();
-        assert!(!looks(&h) && off(&h, "Export") == Some(false));
+        assert!(!looks(&h) && off(&h, "Export") == Some(false) && off(&h, "Replace") == Some(false));
         std::thread::sleep(Duration::from_millis(50));
     }
     click(&mut h, "Work it out");

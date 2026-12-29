@@ -573,9 +573,9 @@ impl SpliceApp {
             Ok("null") => crate::sound::null_opener(48_000, 2),
             _ => crate::sound::cpal_opener(),
         });
-        let parts = crate::separate::State::folder(&config_dir);
-        let separate = crate::separate::State::new(parts.clone());
-        let view = Arc::new(crate::proxies::View::new(SpliceApp::proxy_folder(&prefs, &config_dir)).with_parts(parts));
+        let separate = crate::separate::State::new(crate::separate::State::folder(&config_dir));
+        let view = crate::proxies::View::new(SpliceApp::proxy_folder(&prefs, &config_dir));
+        let view = Arc::new(view.with_parts(separate.store.clone()));
         let base = crate::engine::SharedBase::default();
         let mut audio = crate::sound::MixAudio::with_provider(base.clone(), opener, view.sound(base));
         audio.set_device(prefs.audio_device.clone());

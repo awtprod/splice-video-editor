@@ -248,13 +248,17 @@ impl SpliceApp {
             .name("splice-listen".into())
             .spawn(move || {
                 let clips: Vec<Clip> = clips.iter().filter_map(|id| Some((**p.clip(id)?).clone())).collect();
-                let as_is =
-                    parts.as_ref().map(|s| parts::missing(s, &parts::heard_by(&p, &clips).unwrap_or_default(), &*find));
-                let as_is = parts::said_not_ready(&as_is.unwrap_or_default());
-                let as_is = as_is.map(|what| format!("{what} So it was measured: do this again once it is."));
+                let (heard, store, file) =
+                    (parts::heard_by(&p, &clips).unwrap_or_default(), parts.clone(), find.clone());
+                let lacks = || store.as_ref().map(|s| parts::missing(s, &heard, &*file)).unwrap_or_default();
+                let mut as_is = lacks();
                 let provider = crate::proxies::provider(parts, move |m| find(m));
                 let tell = move |f: f64| told.store(f.to_bits(), Ordering::Relaxed);
-                let found = work(&p, &provider, &stop, &tell).map(|found| (found, as_is));
+                let found = work(&p, &provider, &stop, &tell);
+                as_is.extend(lacks());
+                let as_is = parts::said_not_ready(&as_is);
+                let as_is = as_is.map(|what| format!("{what} So it was measured: do this again once it is."));
+                let found = found.map(|found| (found, as_is));
                 let _ = tx.send(found.map_err(|e| e.to_string()));
             })
             .map_err(|e| e.to_string())?;

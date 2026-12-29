@@ -295,11 +295,13 @@ fn listen(
     setting: &Setting,
 ) -> Result<Seen, String> {
     let resolver = crate::engine::resolver(setting.base.clone());
-    let not_ready = setting.parts.as_ref().map(|s| splice_audio::parts::not_ready(s, p, Some((from, to)), &*resolver));
+    let (find, range) = (resolver.clone(), Some((from, to)));
+    let lacks =
+        || setting.parts.as_ref().map(|s| splice_audio::parts::not_ready(s, p, range, &*find)).unwrap_or_default();
+    let mut as_is = lacks();
     let provider = crate::proxies::provider(setting.parts.clone(), move |m| resolver(m));
     let mut mix = splice_audio::render::mixed(p, &provider, Some((from, to))).map_err(|e| e.to_string())?;
     let mut warnings: Vec<String> = mix.mixer().warnings.iter().take(20).map(|w| without_folders(w)).collect();
-    warnings.extend(splice_audio::parts::said_not_ready(&not_ready.unwrap_or_default()));
     let m = loudness::measure(&mut mix, 0.0).map_err(|e| e.to_string())?;
     mix.rewind().map_err(|e| e.to_string())?;
     // The loudest sample of every step.
@@ -313,6 +315,8 @@ fn listen(
         }
         peaks.push(block.iter().flat_map(|c| &c[..n]).fold(0f32, |m, v| m.max(v.abs())));
     }
+    as_is.extend(lacks());
+    warnings.extend(splice_audio::parts::said_not_ready(&as_is));
     let step = STEP as f64 / f64::from(mix.rate());
     let quiet_ones = silences(&peaks, 10f32.powf(quiet as f32 / 20.0), step, least.as_secs_f64());
     let start = from.as_secs_f64();

@@ -35,6 +35,7 @@ ctrlc = { version = "3", features = ["termination"] }
 libc = "0.2"
 
 [dev-dependencies]
+splice-models.workspace = true
 splice-testmedia.workspace = true
 
 [lints]
