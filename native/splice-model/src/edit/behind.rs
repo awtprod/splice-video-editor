@@ -1,0 +1,117 @@
+//! A title behind a person or thing: the clip stays as it is, a copy of it with a mask that keeps only
+//! that thing lies above, and the title goes between the two. One edit.
+//!
+//! The copy shows the same frames in the same colours, so nobody sees that there are two. It is linked
+//! with the clip and moves with it, and has no sound of its own.
+
+use std::sync::Arc;
+
+use serde_json::json;
+
+use super::Ids;
+use super::commit;
+use super::ops::{Ctx, ensure_linked_editable, ensure_unblocked};
+use super::project_ops::MAX_TRACK_COUNT;
+use crate::error::{Code, Result, fail};
+use crate::ids::ClipId;
+use crate::schema::{Clip, ClipKind, Mask, TrackRef};
+use crate::time::Time;
+use crate::valid::ValidProject;
+
+/// What [`title_behind`] made.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Behind {
+    /// The title.
+    pub title: ClipId,
+    /// The copy.
+    pub copy: ClipId,
+    /// Which of the copy's masks keeps the thing.
+    pub mask: usize,
+}
+
+/// Puts the title `text` behind what a mask of `clip` takes: the first of its masks that `is` one. That
+/// mask goes to the copy; `new` is put there if the clip has none.
+pub fn title_behind(
+    p: &ValidProject,
+    clip: &ClipId,
+    text: &str,
+    is: impl Fn(&Mask) -> bool,
+    new: Mask,
+    ctx: Ctx,
+    ids: &mut Ids,
+) -> Result<Option<(ValidProject, Behind)>> {
+    let Some(own) = p.clip(clip).filter(|c| c.kind == ClipKind::Video) else {
+        return fail(Code::Refused, "Select the clip with the person or thing first.");
+    };
+    ensure_unblocked(&ctx)?;
+    ensure_linked_editable(p, own, true)?;
+    let from = own.start - super::transition_before(p, own);
+    let free = |above: u16| {
+        (u32::from(above) + 1..=MAX_TRACK_COUNT).filter_map(|n| TrackRef::video(i64::from(n))).find(|t| {
+            let shut = p.track_locked(&ClipKind::Video, *t) || p.track_hidden(&ClipKind::Video, *t);
+            let on = |c: &Arc<Clip>| c.kind != ClipKind::Audio && c.track == *t;
+            !shut && !p.clips.iter().any(|c| on(c) && c.start < own.end() && c.end() > from)
+        })
+    };
+    let tracks = free(own.track.index()).and_then(|t| Some((t, free(t.index())?)));
+    let Some((between, above)) = tracks else {
+        return fail(Code::Refused, "There are no two free video tracks above this clip.");
+    };
+
+    let mut copy = (**own).clone();
+    copy.id = ids.fresh();
+    copy.track = above;
+    copy.embedded_audio = Some(false);
+    let group = own.link_group.clone().unwrap_or_else(|| ids.fresh());
+    copy.link_group = Some(group.clone());
+    let masks = copy.effects.get_or_insert_with(Default::default).masks.get_or_insert_with(Vec::new);
+    let mask = masks.iter().position(&is).unwrap_or_else(|| {
+        masks.push(new);
+        masks.len() - 1
+    });
+    masks[mask].enabled = None;
+
+    let title: Clip = serde_json::from_value(json!({
+        "id": ids.fresh::<ClipId>(), "mediaId": null, "type": "title", "track": between, "start": own.start,
+        "duration": own.duration, "in": Time::ZERO, "title": text,
+        "color": {"brightness": 100, "contrast": 100, "saturation": 100},
+        "volume": 100, "transition": "none"
+    }))
+    .map_err(|e| crate::error::ModelError::new(Code::Refused, e.to_string()))?;
+
+    let made = Behind { title: title.id.clone(), copy: copy.id.clone(), mask };
+    let mut next = p.to_project();
+    let at = next.clip_index(clip).expect("looked up");
+    {
+        let mut under = next.clips.make_mut(at);
+        under.link_group = Some(group);
+        while let Some(n) = under.effects.as_ref().and_then(|e| e.masks.as_ref()).and_then(|m| m.iter().position(&is)) {
+            take_mask(&mut under, n);
+        }
+    }
+    next.clips.push(Arc::new(title));
+    next.clips.push(Arc::new(copy));
+    // (One more in the group is not an edit of a part of it.)
+    Ok(commit(p, next, ctx.without_links())?.map(|p| (p, made)))
+}
+
+/// Takes mask `n` off a clip, with its keyframes: those of the masks after it get their new numbers.
+pub fn take_mask(c: &mut Clip, n: usize) -> Option<Mask> {
+    let masks = c.effects.as_mut()?.masks.as_mut().filter(|m| n < m.len())?;
+    let taken = masks.remove(n);
+    if masks.is_empty() {
+        c.effects.as_mut()?.masks = None;
+    }
+    if let Some(keys) = c.keyframes.take() {
+        let renamed = keys.into_iter().filter_map(|(name, k)| {
+            let of = name.strip_prefix("mask.").and_then(|r| r.split_once('.'));
+            match of.and_then(|(i, field)| Some((i.parse::<usize>().ok()?, field))) {
+                Some((i, _)) if i == n => None,
+                Some((i, field)) if i > n => Some((format!("mask.{}.{field}", i - 1), k)),
+                _ => Some((name, k)),
+            }
+        });
+        c.keyframes = Some(renamed.collect()).filter(|k: &crate::schema::Keyframes| !k.is_empty());
+    }
+    Some(taken)
+}
