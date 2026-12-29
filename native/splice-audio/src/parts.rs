@@ -8,10 +8,13 @@
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use sha2::{Digest as _, Sha256};
-use splice_model::separate::SeparateInto;
+use splice_model::schema::{Clip, ClipKind, Media, MediaKind, Project};
+use splice_model::separate::{Separate as Levels, SeparateInto};
+use splice_model::{ClipId, Time, editorial};
 use splice_models::Content;
 use splice_models::sound::{Blocks, Grid, Planar, STEMS, Separate, VOICE};
 
@@ -58,8 +61,13 @@ impl Store {
 
     /// The parts of a file's sound. `picture` says whether its times count from its first picture.
     pub fn of_file(&self, path: &Path, picture: bool, into: SeparateInto) -> std::io::Result<Kept> {
-        let name = Content::of(path)?.name();
-        Ok(self.of(&if picture { name } else { format!("{name}-sound") }, grid(into)))
+        Ok(self.of_content(&Content::of(path)?, picture, into))
+    }
+
+    /// [`Store::of_file`] of a file that is known.
+    pub fn of_content(&self, content: &Content, picture: bool, into: SeparateInto) -> Kept {
+        let name = content.name();
+        self.of(&if picture { name } else { format!("{name}-sound") }, grid(into))
     }
 
     /// How many bytes all of them take.
@@ -116,11 +124,6 @@ impl Kept {
     /// Those of `blocks` that are not there.
     pub fn missing(&self, blocks: std::ops::Range<i64>) -> Vec<i64> {
         blocks.filter(|n| !self.path(*n).is_file()).collect()
-    }
-
-    /// Whether there are any.
-    pub fn any(&self) -> bool {
-        self.folder.is_dir()
     }
 
     pub fn bytes(&self) -> u64 {
@@ -232,6 +235,100 @@ fn unpack(data: &[u8], grid: Grid) -> Option<Block> {
     Some(block)
 }
 
+/// A stretch of a file, in seconds, that a clip hears whose sound is taken apart.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Heard {
+    pub clip: ClipId,
+    pub media: Arc<Media>,
+    pub separate: Levels,
+    pub from: f64,
+    pub to: f64,
+}
+
+/// How much is worked out before and after what a clip hears, seconds: it can be trimmed longer, and
+/// a crossfade hears past its ends.
+pub const AROUND: f64 = 5.0;
+/// And how much of that has to be there.
+pub const NEAR: f64 = 2.0;
+
+/// What a clip hears, and `around` seconds more of it: of one file, or of each a multicam clip hears.
+/// Nothing when it is not separated, or is a nested sequence.
+pub fn heard_by(p: &Project, clip: &Clip, around: f64) -> Vec<Heard> {
+    let Some(separate) = &clip.separate else { return Vec::new() };
+    let mut played = vec![Arc::new(clip.clone())];
+    if p.media_of(clip).is_some_and(|m| editorial::is_multicam(m)) {
+        let Ok(Some(all)) = editorial::expand_multicam(p) else { return Vec::new() };
+        let of = |c: &Arc<Clip>| all.original_of(&c.id).is_some_and(|o| *o == clip.id);
+        played = all.clips.iter().filter(|c| of(c)).cloned().collect();
+    }
+    let one = |c: Arc<Clip>| {
+        if c.kind == ClipKind::Title || c.kind == ClipKind::Video && c.embedded_audio == Some(false) {
+            return None;
+        }
+        let c = editorial::resolve_subclip_clip(p, &c).ok()?;
+        let media = p.media_of(&c).filter(|m| m.nested_project.is_none() && m.still != Some(true))?;
+        let points = splice_model::edit::curves::ramp_points(&c);
+        let (from, d, speed) = (c.source_in.as_secs_f64(), c.duration.as_secs_f64(), c.speed());
+        let long = points.map_or(d * speed, |p| splice_model::edit::curves::ramp_source(&p, d));
+        let around = around * (long / d.max(1e-6)).max(1.0);
+        let end = Some(media.duration.as_secs_f64()).filter(|e| *e > 0.0).unwrap_or(f64::MAX);
+        let (from, to) = ((from - around).max(0.0), (from + long + around).min(end));
+        let heard = || Heard { clip: clip.id.clone(), media: media.clone(), separate: separate.clone(), from, to };
+        (from < to).then(heard)
+    };
+    played.into_iter().filter_map(one).collect()
+}
+
+/// [`heard_by`] for all clips that sound between two times (`None`: everywhere), nested ones too.
+pub fn heard(p: &Project, range: Option<(Time, Time)>, around: f64) -> Vec<Heard> {
+    let muted = |c: &Clip| {
+        let mix = p.track_mix.as_ref().and_then(|m| m.get(&c.track.signed().to_string()));
+        mix.is_some_and(|t| t.mute == Some(true))
+    };
+    let sounds = |c: &&Arc<Clip>| {
+        c.is_enabled()
+            && range.is_none_or(|(a, b)| c.start < b && c.end() > a)
+            && !(c.kind == ClipKind::Video && c.embedded_audio == Some(false))
+            && !muted(c)
+    };
+    let of = |c: &Arc<Clip>| match p.media_of(c).and_then(|m| m.nested_project.as_deref()) {
+        Some(nested) => heard(nested, None, around),
+        None => heard_by(p, c, around),
+    };
+    p.clips.iter().filter(sounds).flat_map(of).collect()
+}
+
+/// The names of the files that are heard as they are in there, because the parts whose levels were set
+/// are not worked out (`resolve`: where a file is).
+pub fn not_ready(
+    store: &Store,
+    p: &Project,
+    range: Option<(Time, Time)>,
+    resolve: &dyn Fn(&Media) -> Option<PathBuf>,
+) -> Vec<String> {
+    let ready = |h: &Heard| {
+        let kept = resolve(&h.media)
+            .and_then(|f| store.of_file(&f, h.media.kind == MediaKind::Video, h.separate.into).ok());
+        kept.is_none_or(|k| k.missing(k.blocks(h.from, h.to)).is_empty())
+    };
+    let mut names: Vec<String> = Vec::new();
+    for h in heard(p, range, NEAR).iter().filter(|h| h.separate.is_heard() && !ready(h)) {
+        if !names.contains(&h.media.name) {
+            names.push(h.media.name.clone());
+        }
+    }
+    names
+}
+
+/// That, as it is said to the user.
+pub fn said_not_ready(names: &[String]) -> Option<String> {
+    let shown: Vec<String> = names.iter().take(3).map(|n| format!("“{n}”")).collect();
+    let more = if names.len() > 3 { format!(" and {} more", names.len() - 3) } else { String::new() };
+    (!names.is_empty()).then(|| {
+        format!("Not all of the sound of {}{more} is separated yet: where it is not, it is heard as it is.", shown.join(", "))
+    })
+}
+
 /// Works out those of `blocks` that are not there yet, from `sound` (at the net's rate), and tells how
 /// many of how many there are after each. `same` says whether the source is still what it was: nothing is
 /// kept of one that is not.
@@ -294,7 +391,9 @@ struct Kepts {
     /// The next block, and how many of its frames were asked past.
     next: (i64, usize),
     /// The last block read: going back a little does not read it again.
-    last: Option<(i64, Option<Block>)>,
+    last: Option<(i64, Block)>,
+    /// How much the parts were there on the last frame given; `None` after a seek.
+    was: Option<f32>,
 }
 
 impl splice_media::audio_reader::Samples for Kepts {
@@ -304,7 +403,7 @@ impl splice_media::audio_reader::Samples for Kepts {
 
     fn seek_sample(&mut self, sample: i64) -> splice_media::Result<()> {
         let (step, sample) = (self.kept.grid.step as i64, sample.max(0));
-        self.next = (sample / step, (sample % step) as usize);
+        (self.next, self.was) = ((sample / step, (sample % step) as usize), None);
         Ok(())
     }
 
@@ -314,16 +413,19 @@ impl splice_media::audio_reader::Samples for Kepts {
         let (n, from) = self.next;
         let to = (from + rate as usize).min(step);
         self.next = if to == step { (n + 1, 0) } else { (n, to) };
+        // (One that is not there is looked for each time: it may be worked out while this plays.)
         if self.last.as_ref().is_none_or(|(l, _)| *l != n) {
-            self.last = Some((n, self.kept.load(n)));
+            self.last = self.kept.load(n).map(|b| (n, b));
         }
         let wide = parts * self.channels + 1;
         let mut samples = vec![0f32; (to - from) * wide];
-        if let Some((_, Some(block))) = &self.last {
+        if let Some((_, block)) = &self.last {
             let edge = edge(self.kept.grid);
             // (Its ends run into the clip's own sound where the next one is not there.)
             let there = |n: i64| n < 0 || self.kept.path(n).is_file();
             let (before, after) = (from < edge && !there(n - 1), to > step - edge && !there(n + 1));
+            // (And its beginning comes from it, where the sound before this was the clip's own.)
+            let was = self.was.unwrap_or(1.0);
             for (frame, at) in samples.chunks_exact_mut(wide).zip(from..) {
                 for (x, i) in frame.iter_mut().zip(0..parts * self.channels) {
                     let part = &block[i / self.channels];
@@ -331,9 +433,11 @@ impl splice_media::audio_reader::Samples for Kepts {
                 }
                 let from_edge =
                     |out: bool, frames: usize| if out { (frames as f32 / edge as f32).min(1.0) } else { 1.0 };
-                frame[wide - 1] = from_edge(before, at).min(from_edge(after, step - 1 - at));
+                let there = from_edge(before, at).min(from_edge(after, step - 1 - at));
+                frame[wide - 1] = there.min(was + (at - from) as f32 / edge as f32);
             }
         }
+        self.was = samples.last().copied();
         let first_sample = n * step as i64 + from as i64;
         Ok(Some(splice_media::AudioBlock { samples, channels: wide as u16, rate, first_sample }))
     }
@@ -359,7 +463,7 @@ pub fn open(kept: Kept, channels: usize, rate: u32) -> Result<Box<dyn SourceRead
         start_offset: 0,
         speakers: 0,
     };
-    let blocks = Kepts { info, kept, channels, next: (0, 0), last: None };
+    let blocks = Kepts { info, kept, channels, next: (0, 0), last: None, was: None };
     let reader = splice_media::AudioReader::of(Box::new(blocks), rate).map_err(|e| Error::Source(e.to_string()))?;
     Ok(Box::new(PartsReader { reader }))
 }

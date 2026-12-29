@@ -51,7 +51,7 @@ const USAGE: &str = "usage:
   splice validate <project> [--sequence ID]
   splice probe <media>
   splice render-frame <project> <out.png|out.exr|out.rgba16f> --at <time> [--size WxH]
-  splice export <project> <out> [--codec NAME] [--container mov|mp4|mxf|mkv] [--range START:END] [--bitrate BPS] [--quality CRF] [--alpha] [--no-timecode] [--no-audio] [--audio-layout stereo|5.1|5.1-downmix|mono] [--loudness LUFS] [--ceiling DBTP|off] [--audio-bitrate BPS] [--hw-device PATH] [--ffmpeg PATH|off] [--color-space source|rec709|pq|hlg] [--burn-captions]
+  splice export <project> <out> [--codec NAME] [--container mov|mp4|mxf|mkv] [--range START:END] [--bitrate BPS] [--quality CRF] [--alpha] [--no-timecode] [--no-audio] [--audio-layout stereo|5.1|5.1-downmix|mono] [--loudness LUFS] [--ceiling DBTP|off] [--audio-bitrate BPS] [--hw-device PATH] [--ffmpeg PATH|off] [--color-space source|rec709|pq|hlg] [--burn-captions] [--separated DIR]
   splice convert <reference.splice.json> <out.json>
   splice plan <project> --at <time>
   splice codecs
@@ -625,11 +625,17 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
     let cancelled = || Fail(130, "export cancelled; nothing was written".into());
     let gpu = gpu()?;
     let mut engine = Engine::new(&gpu, engine_options(args)?);
-    let mut handed = None;
+    let (mut handed, mut as_it_is) = (None, None);
     if !options.picture_only {
         let root = media_root(args);
+        // Clips whose sound is separated: from the parts Splice worked out, else as they are.
+        let parts = splice_audio::parts::Store::new(args.get("separated").unwrap_or_default());
+        let find = |m: &splice_model::schema::Media| splice_engine::resolve_media(m, root.as_deref());
+        as_it_is = splice_audio::parts::said_not_ready(&splice_audio::parts::not_ready(&parts, seq, options.range, &find));
+        let root = root.clone();
         let provider =
-            splice_audio::source::MediaProvider::new(move |m| splice_engine::resolve_media(m, root.as_deref()));
+            splice_audio::source::MediaProvider::new(move |m| splice_engine::resolve_media(m, root.as_deref()))
+                .with_parts(parts);
         let span = splice_engine::export::export_range(seq, options.range)?;
         // Footage that is missing or too short is said as the picture's, before the sound is mixed.
         splice_engine::export::check_footage(&mut engine, seq, span.0, span.1)?;
@@ -642,7 +648,7 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
         Err(splice_engine::EngineError::Cancelled) => return Err(cancelled()),
         other => other?,
     };
-    let warnings: Vec<String> = handed.iter().flat_map(|h| h.warnings()).collect();
+    let warnings: Vec<String> = handed.iter().flat_map(|h| h.warnings()).chain(as_it_is).collect();
     for w in &warnings {
         eprintln!("warning: {w}");
     }

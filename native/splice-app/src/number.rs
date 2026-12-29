@@ -121,6 +121,16 @@ pub(crate) fn decibels(field: egui::DragValue<'_>) -> egui::DragValue<'_> {
     shown_as(field, |v| format!("{v:+.1}"), |t| number(t, " dB", false)).suffix(" dB")
 }
 
+/// The same down to `silent`, which is shown as silence.
+pub(crate) fn level_or_silent(field: egui::DragValue<'_>, silent: f64) -> egui::DragValue<'_> {
+    let show = move |v: f64| if v <= silent { "silent".into() } else { format!("{v:+.1} dB") };
+    let read = move |t: &str| match t.trim().to_lowercase().as_str() {
+        "silent" | "-inf" | "off" => Some(silent),
+        _ => number(t, " dB", false),
+    };
+    shown_as(field, show, read)
+}
+
 macro_rules! by_hand {
     ($widget:ident, $keep:ident, $how:expr) => {
         impl ByHand for egui::$widget<'_> {

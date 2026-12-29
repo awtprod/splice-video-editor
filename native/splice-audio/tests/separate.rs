@@ -245,6 +245,105 @@ fn where_the_parts_are_not_there_the_clip_is_heard_as_it_is() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Parts that are worked out while the clip plays are heard from the next second on, without a click.
+#[test]
+fn parts_are_heard_as_soon_as_they_are_there() {
+    let dir = splice_testmedia::scratch("separate-live");
+    let store = Store::new(dir.join("separated"));
+    let f = file(&dir, "a.wav", 48_000, 2);
+    let voice = project(&f, json!({"separate": {"into": "voice", "rest": -60}}));
+    let mut m = mixer(Some(&store), &voice);
+    let mut out = vec![vec![0f32; RATE]; 2];
+    m.render(0, &mut out, RATE).unwrap();
+    let mut got = out[0].clone();
+    separate(&store, &f, VOICE, 0..3);
+    for s in 1..5 {
+        m.render((s * RATE) as i64, &mut out, RATE).unwrap();
+        got.extend(&out[0]);
+    }
+    let plain = heard(None, &voice, RATE * 5);
+    // How much of the parts is heard: none, then all, and in between over 10 ms.
+    let mut part: Option<usize> = None;
+    for (i, (got, plain)) in got.iter().zip(&plain[0]).enumerate() {
+        if plain.abs() < 0.02 {
+            continue;
+        }
+        let there = (1.0 - got / plain) / (1.0 - share(0));
+        if there > 0.01 {
+            part.get_or_insert(i);
+        }
+        let want = part.map_or(0.0, |p| ((i - p) as f32 / 480.0).min(1.0));
+        assert!((there - want).abs() < 0.06, "sample {i}: {there} of it, not {want}");
+    }
+    assert!((RATE..RATE * 3).contains(&part.expect("heard")), "{part:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What is worked out is what the clips hear: past a cut into a subclip, at their speeds, in nested
+/// sequences and of the angles of a multicam clip.
+#[test]
+fn what_the_clips_hear_is_what_is_worked_out() {
+    let voice = json!({"into": "voice", "rest": -60});
+    let file = |id: &str| json!({"id": id, "name": id, "type": "video", "duration": 60, "src": format!("/{id}.mov"), "audioChannels": 2});
+    let clip = |id: &str, media: &str, start: u32, separate: bool, more: Value| {
+        let mut c = json!({"id": id, "type": "video", "mediaId": media, "track": 1, "start": start, "duration": 4, "in": 10});
+        if separate {
+            c["separate"] = voice.clone();
+        }
+        c.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        c
+    };
+    let nested = json!({"name": "in", "width": 32, "height": 18, "fps": 25, "media": [file("n")],
+        "clips": [clip("in", "n", 0, true, json!({}))]});
+    let p = json!({
+        "name": "t", "width": 32, "height": 18, "fps": 25,
+        "media": [file("a"), file("b"),
+            {"id": "sub", "name": "sub", "type": "video", "duration": 30, "src": "/a.mov", "audioChannels": 2,
+                "parentMediaId": "a", "subclipIn": 20, "subclipOut": 50},
+            {"id": "nest", "name": "nest", "type": "video", "duration": 4, "src": "", "nestedProject": nested},
+            {"id": "multi", "name": "multi", "type": "video", "duration": 60, "src": "", "audioChannels": 2, "multicam": {"angles": [
+                {"mediaId": "a", "name": "A", "offset": 0}, {"mediaId": "b", "name": "B", "offset": 3}]}}],
+        "clips": [
+            clip("plain", "a", 0, false, json!({})),
+            clip("fast", "a", 4, true, json!({"speed": 2.0})),
+            clip("sub", "sub", 8, true, json!({"in": 5})),
+            clip("nest", "nest", 12, false, json!({"in": 0})),
+            clip("angle", "multi", 16, true, json!({"angle": 1})),
+            clip("off", "a", 20, true, json!({"disabled": true})),
+            clip("mute", "a", 24, true, json!({"embeddedAudio": false})),
+            clip("end", "b", 28, true, json!({"in": 55})),
+        ],
+    });
+    let options = splice_model::migrate::ImportOptions { validate: true, rate: None };
+    let p = splice_model::migrate::import_reference(&p, options).expect("imports").project;
+    let heard = |range, around| {
+        let all = parts::heard(&p, range, around);
+        all.iter().map(|h| format!("{} {} {:.0}-{:.0}", h.clip, h.media.id, h.from, h.to)).collect::<Vec<_>>()
+    };
+    let all = ["fast a 10-18", "sub a 25-29", "in n 10-14", "angle b 13-17", "end b 55-59"];
+    assert_eq!(heard(None, 0.0), all);
+    let around = ["fast a 6-22", "sub a 23-31", "in n 8-16", "angle b 11-19", "end b 53-60"];
+    assert_eq!(heard(None, 2.0), around, "in the clip's own seconds, and within the file");
+    let s = splice_model::Time::from_secs;
+    assert_eq!(heard(Some((s(8), s(13))), 0.0), all[1..3]);
+    // What an export says: nothing of a clip that is heard as it is, or whose file is not there.
+    let dir = splice_testmedia::scratch("separate-said");
+    let store = Store::new(dir.join("separated"));
+    let f = file_of(&dir);
+    let names = parts::not_ready(&store, &p, None, &|m| (&*m.id != "n").then(|| f.clone()));
+    assert_eq!(names, ["a", "b"]);
+    let said = parts::said_not_ready(&names).unwrap();
+    assert_eq!(said, "Not all of the sound of “a”, “b” is separated yet: where it is not, it is heard as it is.");
+    assert_eq!(parts::said_not_ready(&[]), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn file_of(dir: &Path) -> PathBuf {
+    let f = dir.join("any");
+    std::fs::write(&f, "x").unwrap();
+    f
+}
+
 /// Work that is stopped keeps what is done and goes on from there; what is made of a file that changes
 /// meanwhile is not kept. Deleting takes only what is Splice's.
 #[test]

@@ -30,6 +30,7 @@ pub mod panel;
 pub mod projects;
 mod says;
 pub mod schema;
+pub mod separate;
 pub mod service;
 pub mod shelf;
 pub mod speech;
@@ -426,7 +427,12 @@ impl SpliceApp {
     pub(crate) fn look_setting(&mut self) -> eyes::Setting {
         let base = crate::engine::SharedBase::default();
         *base.write().unwrap_or_else(|e| e.into_inner()) = self.doc.base_dir().map(Into::into);
-        eyes::Setting { gpu: self.gpu.as_ref().map(|g| g.gpu.clone()), base, stabilizer: self.shared_stabilizer() }
+        eyes::Setting {
+            gpu: self.gpu.as_ref().map(|g| g.gpu.clone()),
+            base,
+            stabilizer: self.shared_stabilizer(),
+            parts: self.proxies.view().parts.clone(),
+        }
     }
 
     /// Why nothing can be asked yet, if so.

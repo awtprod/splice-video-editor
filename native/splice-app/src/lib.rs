@@ -76,6 +76,8 @@ pub mod roll_ui;
 pub mod scopes;
 pub mod secondaries;
 pub mod secondary_monitor;
+pub mod separate;
+pub mod separate_ui;
 pub mod sequence_ui;
 pub mod session_end;
 pub mod sound;

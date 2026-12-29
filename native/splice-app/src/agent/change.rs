@@ -1724,6 +1724,7 @@ fn set_sound(app: &mut SpliceApp, a: &Value) -> Run {
         channel_map: a["channels"].as_str().map(ChannelMap::parse),
         transition: None,
         fx: None,
+        separate: None,
     };
     for id in clips_of(&p, &a["clips"])? {
         app.run(Command::SetSound(id.clone(), Box::new(sound.clone())))?;

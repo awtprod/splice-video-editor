@@ -272,10 +272,8 @@ impl SourceProvider for MediaProvider {
         rate: u32,
     ) -> Result<Option<Box<dyn SourceReader>>, Error> {
         let Some((store, path)) = self.parts.as_ref().zip((self.resolve)(media)) else { return Ok(None) };
+        // (Also when none are there yet: they are heard as soon as they are.)
         let kept = store.of_file(&path, media.kind == splice_model::schema::MediaKind::Video, into)?;
-        if !kept.any() {
-            return Ok(None);
-        }
         crate::parts::open(kept, channels, rate).map(Some)
     }
 }

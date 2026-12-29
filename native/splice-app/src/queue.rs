@@ -275,7 +275,7 @@ impl SpliceApp {
             guard.add(&j.guard);
         }
         let stabilizer = Some(self.shared_stabilizer());
-        let ffmpeg = self.prefs.ffmpeg.clone();
+        let (ffmpeg, parts) = (self.prefs.ffmpeg.clone(), self.proxies.view().parts.clone());
         let job = &mut self.queue.jobs[i];
         let (path, targets) = destinations(&guard, &job.project, &job.selection, &job.settings)?;
         job.settings.path = path;
@@ -283,7 +283,7 @@ impl SpliceApp {
         let running = crate::export::start(
             gpu,
             &job.project,
-            (job.base.clone(), stabilizer, ffmpeg),
+            (job.base.clone(), stabilizer, ffmpeg, parts),
             &job.selection,
             job.settings.clone(),
         )?;

@@ -149,7 +149,7 @@ impl Mixdown {
     ];
 
     /// What the mixer delivers (`None`: no sound track).
-    fn delivery(self) -> Option<Delivery> {
+    pub(crate) fn delivery(self) -> Option<Delivery> {
         Some(match self {
             Mixdown::Stereo => Delivery::Stereo,
             Mixdown::Surround51 => Delivery::Surround51,
@@ -608,13 +608,21 @@ pub fn seconds(project: &ValidProject, selection: &[splice_model::ClipId], setti
     Some((b - a).as_secs_f64())
 }
 
+/// What an export needs beside the project: its folder, the analyses, FFmpeg, the parts of separated sound.
+type Beside = (
+    Option<PathBuf>,
+    Option<Arc<splice_engine::stabilize::Stabilizer>>,
+    Option<PathBuf>,
+    Option<splice_audio::parts::Store>,
+);
+
 /// Starts exporting `project` on a worker thread, on the application's device; stabilised clips
 /// use `stabilizer`'s analyses (the monitor's); `ffmpeg` is the program named in the preferences
 /// ([`crate::encoders`]).
 pub fn start(
     gpu: Arc<splice_render::Gpu>,
     project: &ValidProject,
-    (base, stabilizer, ffmpeg): (Option<PathBuf>, Option<Arc<splice_engine::stabilize::Stabilizer>>, Option<PathBuf>),
+    (base, stabilizer, ffmpeg, parts): Beside,
     selection: &[splice_model::ClipId],
     settings: ExportSettings,
 ) -> Result<ExportJob, String> {
@@ -646,9 +654,13 @@ pub fn start(
             let started = Instant::now();
             let result = (|| -> Result<ExportOutcome, String> {
                 let resolver = crate::engine::resolver(base_lock);
-                let provider: Arc<dyn splice_audio::source::SourceProvider> = {
+                // (It may have waited since the user was told.)
+                let as_is = parts.as_ref().filter(|_| settings.mixdown.delivery().is_some());
+                let as_is = as_is.map(|s| splice_audio::parts::not_ready(s, &seq, range, &*resolver));
+                let as_is = splice_audio::parts::said_not_ready(&as_is.unwrap_or_default());
+                let provider = {
                     let r = resolver.clone();
-                    Arc::new(splice_audio::source::MediaProvider::new(move |m| r(m)))
+                    crate::proxies::provider(parts, move |m| r(m))
                 };
                 let mut options = ExportOptions::new(codec);
                 if codec.is_long_gop() {
@@ -722,7 +734,7 @@ pub fn start(
                 let beside = (path != settings.path).then_some(path.as_path());
                 let mut warnings: Vec<String> = beside.map(|p| left_alone(&settings.path, p)).into_iter().collect();
                 warnings.extend(report.notices.iter().map(|n| crate::notices::said(&seq, n)));
-                warnings.extend(handed.iter().flat_map(|h| h.warnings()));
+                warnings.extend(handed.iter().flat_map(|h| h.warnings()).chain(as_is));
                 // The movie is finished: nothing about its captions makes it a failed export.
                 let (notes, unwritten) = write_caption_files(
                     &cues,

@@ -54,6 +54,7 @@ pub struct Setting {
     pub gpu: Option<Arc<Gpu>>,
     pub base: crate::engine::SharedBase,
     pub stabilizer: Arc<Stabilizer>,
+    pub parts: Option<splice_audio::parts::Store>,
 }
 
 /// Looks on a thread of its own.
@@ -294,10 +295,11 @@ fn listen(
     setting: &Setting,
 ) -> Result<Seen, String> {
     let resolver = crate::engine::resolver(setting.base.clone());
-    let provider: Arc<dyn splice_audio::source::SourceProvider> =
-        Arc::new(splice_audio::source::MediaProvider::new(move |m| resolver(m)));
+    let not_ready = setting.parts.as_ref().map(|s| splice_audio::parts::not_ready(s, p, Some((from, to)), &*resolver));
+    let provider = crate::proxies::provider(setting.parts.clone(), move |m| resolver(m));
     let mut mix = splice_audio::render::mixed(p, &provider, Some((from, to))).map_err(|e| e.to_string())?;
-    let warnings: Vec<String> = mix.mixer().warnings.iter().take(20).map(|w| without_folders(w)).collect();
+    let mut warnings: Vec<String> = mix.mixer().warnings.iter().take(20).map(|w| without_folders(w)).collect();
+    warnings.extend(splice_audio::parts::said_not_ready(&not_ready.unwrap_or_default()));
     let m = loudness::measure(&mut mix, 0.0).map_err(|e| e.to_string())?;
     mix.rewind().map_err(|e| e.to_string())?;
     // The loudest sample of every step.

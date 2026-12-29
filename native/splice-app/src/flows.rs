@@ -471,6 +471,7 @@ impl SpliceApp {
                         ui.end_row();
                     });
                     crate::title_fonts::export_warning(ui, self.doc.project(), s.burn_captions);
+                    self.separate_export_ui(ui, &s);
                     if browse {
                         self.browse_export_file(&s);
                         *keep = false;

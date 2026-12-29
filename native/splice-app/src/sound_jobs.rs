@@ -13,7 +13,7 @@ use egui::{ComboBox, DragValue, ProgressBar, RichText, Ui};
 use splice_audio::duck::{self, BOUNDS, Ducking};
 use splice_audio::level::{self, Level, Levelled, Target};
 use splice_audio::loudness::{TARGET_RANGE, TARGETS};
-use splice_audio::source::{MediaProvider, SourceProvider};
+use splice_audio::source::SourceProvider;
 use splice_model::edit::levels;
 use splice_model::edit::project_ops::{set_track_automation, track_count};
 use splice_model::schema::{Clip, TrackKind};
@@ -238,10 +238,11 @@ impl SpliceApp {
         let done = Arc::new(AtomicU64::new(0));
         let (tx, found) = channel();
         let (p, stop, told) = (project.clone(), cancel.clone(), done.clone());
+        let parts = self.proxies.view().parts.clone();
         std::thread::Builder::new()
             .name("splice-listen".into())
             .spawn(move || {
-                let provider: Arc<dyn SourceProvider> = Arc::new(MediaProvider::new(move |m| find(m)));
+                let provider = crate::proxies::provider(parts, move |m| find(m));
                 let tell = move |f: f64| told.store(f.to_bits(), Ordering::Relaxed);
                 let _ = tx.send(work(&p, &provider, &stop, &tell).map_err(|e| e.to_string()));
             })

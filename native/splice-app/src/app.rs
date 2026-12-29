@@ -380,6 +380,7 @@ pub struct SpliceApp {
     pub sound_jobs: crate::sound_jobs::State,
     pub speech: crate::speech::State,
     pub models: crate::models_ui::State,
+    pub separate: crate::separate::State,
     /// A multicam sound sync being listened to.
     pub multicam_listening: Option<crate::multicam::Listening>,
     pub voice: crate::voice::State,
@@ -571,7 +572,9 @@ impl SpliceApp {
             Ok("null") => crate::sound::null_opener(48_000, 2),
             _ => crate::sound::cpal_opener(),
         });
-        let view = Arc::new(crate::proxies::View::new(SpliceApp::proxy_folder(&prefs, &config_dir)));
+        let parts = crate::separate::State::folder(&config_dir);
+        let separate = crate::separate::State::new(parts.clone());
+        let view = Arc::new(crate::proxies::View::new(SpliceApp::proxy_folder(&prefs, &config_dir)).with_parts(parts));
         let base = crate::engine::SharedBase::default();
         let mut audio = crate::sound::MixAudio::with_provider(base.clone(), opener, view.sound(base));
         audio.set_device(prefs.audio_device.clone());
@@ -613,6 +616,7 @@ impl SpliceApp {
             sound_jobs: Default::default(),
             speech,
             models,
+            separate,
             multicam_listening: None,
             voice: Default::default(),
             hearing: None,
@@ -879,6 +883,7 @@ impl SpliceApp {
         self.multicam_listening = None;
         self.speech.leave();
         self.models.leave();
+        self.separate.leave();
         self.generation += 1;
         // (Files on their way to the other project.)
         self.agent.coming = Default::default();
@@ -1613,6 +1618,7 @@ impl SpliceApp {
         self.sound_jobs_frame(&ctx);
         self.speech_frame(&ctx);
         self.models_frame(&ctx);
+        self.separate_frame(&ctx);
         self.multicam_frame(&ctx);
         self.voice_frame(&ctx);
         phases.mark("panels");
@@ -2132,6 +2138,9 @@ impl SpliceApp {
                     ui.label(format!("{} {:.0}%", p.what, p.done * 100.0));
                 }
                 if let Some((what, done)) = self.models.progress() {
+                    ui.label(format!("{what} {:.0}%", done * 100.0));
+                }
+                if let Some((what, done)) = self.separate.progress() {
                     ui.label(format!("{what} {:.0}%", done * 100.0));
                 }
                 if self.prober.pending() > 0 {
