@@ -779,7 +779,7 @@ pub fn turnover_in_turn(
             wavs.iter()
                 .map(|w| format!("{media_folder}/{}", w.file_name().map(|n| n.to_string_lossy()).unwrap_or_default())),
         );
-        Ok(TurnoverReport { aaf: s.path.clone(), wavs, text: turnover::report_text(&plan, &files) })
+        Ok(TurnoverReport { aaf: s.path.clone(), wavs, text: in_our_words(turnover::report_text(&plan, &files)) })
     } else {
         let (data, plan) = turnover::linked(&json, &export).map_err(|e| e.0)?;
         let failed = |e: &dyn std::fmt::Display| format!("Could not write the AAF: {e}");
@@ -789,8 +789,18 @@ pub fn turnover_in_turn(
         turn.place()?;
         let dest = if agreed { Dest::Replaces(s.path.clone()) } else { Dest::New(s.path.clone()) };
         crate::guard::publish(&dest, &data).map_err(|e| failed(&e))?;
-        Ok(TurnoverReport { aaf: s.path.clone(), wavs: Vec::new(), text: turnover::report_text(&plan, &[name]) })
+        Ok(TurnoverReport {
+            aaf: s.path.clone(),
+            wavs: Vec::new(),
+            text: in_our_words(turnover::report_text(&plan, &[name])),
+        })
     }
+}
+
+/// A report as the user reads it. The writers word it as the reference application does, where media
+/// are linked or uploaded; here every file is used where it is, and none of those is "not linked".
+pub(crate) fn in_our_words(report: String) -> String {
+    report.replace("path recorded in the project (not linked in Splice)", "file at")
 }
 
 #[cfg(test)]

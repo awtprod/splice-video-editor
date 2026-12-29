@@ -191,7 +191,7 @@ impl SpliceApp {
                         (n, bytes)
                     })
                     .collect();
-                let mut report = e.report;
+                let mut report = crate::interchange::in_our_words(e.report);
                 if !notes.is_empty() {
                     report = format!("{}\n\nTracks:\n  - {}\n", report.trim_end(), notes.join("\n  - "));
                 }

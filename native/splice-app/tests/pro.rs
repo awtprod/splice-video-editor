@@ -847,6 +847,9 @@ fn timelines_export_to_every_format_through_the_guard_and_import_back() {
     assert!(written.contains(&"Cut.xml".to_string()) && written.contains(&"Cut.otio".to_string()), "{written:?}");
     assert!(written.iter().any(|n| n.ends_with(".edl")), "{written:?}");
     assert!(written.contains(&"Cut-REPORT.txt".to_string()));
+    // (The media are used where they are; the report does not say that they are not linked.)
+    let report = std::fs::read_to_string(out.join("Cut-REPORT.txt")).unwrap();
+    assert!(report.contains(": file at ") && !report.contains("not linked"), "{report}");
     assert!(matches!(&h.state().dialog, Some(splice_app::dialogs::Dialog::Notes(t, _)) if t == "Export report"));
     shoot(&mut h, "pro-export-report");
     h.state_mut().dialog = None;
