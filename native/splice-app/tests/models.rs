@@ -150,7 +150,7 @@ fn the_assistant_fetches_a_model_only_after_a_yes_of_its_own() {
         ]
     );
     step_until(&mut h, "some of it", |a| a.models.progress().is_some_and(|p| p.1 > 0.0));
-    assert!(told(&stand, 1, 0).0.contains("there already") && told(&stand, 2, 0).0.contains("removed"));
+    assert!(told(&stand, 0, 0).0.contains("there already") && told(&stand, 1, 0).0.contains("removed"));
     assert!(!named("depth").unwrap().is_in(&dir.join("config/models")));
     h.state_mut().stop_assistant();
     step_until(&mut h, "the fetch's end", |a| !a.models.busy());
