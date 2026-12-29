@@ -199,6 +199,9 @@ fn it_stays_where_it_was_put_however_the_footage_is_shown() {
         let lies_so = (0.6, [64.0, -18.0], false);
         let got = red(&mut e, &gpu, &set.project(small, placed.clone()), 20, 1, full).0;
         near(got, truth(&placed, 32, lies_so), &format!("{name} smaller"));
+        let pushed = json!({"keyframes": {"scale": [{"time": 0, "value": 100}, {"time": 40.0 / 24.0, "value": 60}]}});
+        let got = red(&mut e, &gpu, &set.project(pushed, placed.clone()), 20, 1, full).0;
+        near(got, truth(&placed, 32, (0.8, [0.0; 2], false)), &format!("{name} while its size changes"));
         let mirrored = json!({"finish": {"flip": {"horizontal": true}}});
         let got = red(&mut e, &gpu, &set.project(mirrored, placed.clone()), 20, 1, full).0;
         near(got, truth(&placed, 32, (1.0, [0.0; 2], true)), &format!("{name} mirrored"));
