@@ -780,7 +780,7 @@ mod tests {
         assert_eq!(
             [of("HAND"), of("ASKS"), of("ENDS")],
             [
-                "Files ShowAutomation SourceSeek SetTargets PickSecondary PickKey PickNeutral Map Make SelectTransition \
+                "Files ShowAutomation SourceSeek SetTargets PickSecondary PickKey PickNeutral SelectTransition \
                  TrimMode TrimCycle TrimBy TrimNext",
                 "Show Close SaveProjectAs Import SequenceSettings",
                 "CancelAnalysis Map Stop Cancel StopBalance Cancel",
