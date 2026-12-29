@@ -1283,7 +1283,7 @@ mod tests {
         let gone = Arc::new(Mutex::new(gone));
         let hangs = || {
             let gone = gone.clone();
-            Drawing(Some(std::thread::spawn(move || drop(gone.lock().unwrap().recv()))))
+            Drawing(Some(std::thread::spawn(move || gone.lock().unwrap().recv().unwrap_or_default())))
         };
         let since = Instant::now();
         drop(Leaving(vec![hangs(), hangs(), hangs()]));
