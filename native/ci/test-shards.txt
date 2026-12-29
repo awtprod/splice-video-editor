@@ -1,14 +1,20 @@
 # What each test shard of the native workflow runs (ci/test_shards.py): crates, or a crate's test
 # files after "crate:", where "unit" is everything of that crate outside tests/ (the library, the
-# programs, the documentation's examples). A crate or test file in no shard, or in two, fails the
-# workflow's lint jobs: add a new one to the shard that takes the least time.
+# programs, the documentation's examples) but the examples that are tests themselves: those are
+# "examples". A crate or test file in no shard, or in two, fails the workflow's lint jobs: add a
+# new one to the shard that takes the least time.
 #
-# splice-app is split because its interface tests take half of the whole time. The other shards
-# build without it. On Windows each app shard builds for 12 minutes; on 2026-12-27 app-2 took 36 of
-# its 45, and app-3 was made: each now tests for about 14. The same day engine reached its 45 with
-# every test passing (10 of them building), and render-raw was taken out of it. When a shard nears
-# 35, start another here and in the workflow's two test jobs. splice-cli's tests start splice-braw:
-# they stay together. (The Linux job's step with the tracker's films is in model.)
+# When a shard nears 35 of the 45 minutes it has on Windows, start another here and in the
+# workflow's two test jobs. Minutes there on 2026-12-29:
+# - splice-app's interface tests take more than half of the whole time, and each app shard first
+#   builds for 12 to 18. app-3 took 32 to 45 with app-4's tests, of which about 10 went to app-4.
+# - engine took 36 to 43, 9 of them building and 28 splice-engine's own tests: engine-1 has about
+#   16 of those, engine-2 (what moves, and the denoiser) 12.
+# - render-raw took 23 to 26 before splice-media and splice-player (3.5) came to it. They stand
+#   there since it builds what they need. In a shard with some of splice-engine's test files they
+#   would be a cargo command of their own, with other features, and wgpu would be built twice.
+# splice-cli's tests start splice-braw: they stay together. (The Linux job's step with the tracker's
+# films is in model.)
 
 [app-1]
 splice-app: effects edit_basics pro review fuzz edits_and_sound media_files session captions
@@ -20,14 +26,21 @@ splice-app: unit title_design title_motion title_fields integrate sound_fx safet
 splice-app: playback proxies drops typing denoise_waits raw_decoders raw_bridge premiere_media resolve_disabled premiere_saving
 
 [app-3]
-splice-app: transitions slow_shaders tracking maps raw_proxies system_clipboard queue assistant models separate grading sound_jobs voice mcp
-splice-app: key_repeat keymap_file keys_off_clip multicam_listening relink_nests timeline_cancel timeline_group_move timeline_range_export timeline_slip_reverse subclips following
+splice-app: transitions slow_shaders raw_proxies system_clipboard queue assistant grading sound_jobs voice
+splice-app: key_repeat keymap_file keys_off_clip multicam_listening relink_nests timeline_cancel timeline_group_move timeline_range_export timeline_slip_reverse subclips
 
-[engine]
-splice-engine splice-media splice-player splice-testmedia
+[app-4]
+splice-app: tracking following maps separate models mcp
+
+[engine-1]
+splice-engine: unit examples ahead balance captions colour colour_tables effects engine finish finish_bench input_color looks nest_multicam passages pictures
+splice-engine: playback proxies raw raw_colour raw_proxies raw_vendor review secondaries secondaries_bench shared_luts title_reference title_waiting titles tone
+
+[engine-2]
+splice-engine: tracking tracking_films tracking_bench follow maps roll sweeps denoise denoise_ahead
 
 [render-raw]
-splice-render splice-raw splice-braw splice-braw-standin splice-cli splice-audio
+splice-render splice-raw splice-braw splice-braw-standin splice-cli splice-audio splice-media splice-player splice-testmedia
 
 [model]
 splice-model splice-aaf splice-nleprojects splice-interchange splice-speech splice-models
