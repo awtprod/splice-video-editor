@@ -500,3 +500,101 @@ fn the_assistant_makes_one_by_what_it_sees() {
     assert!(did(&stand, 8, 0).contains(&format!("\"title\":\"{title}\"")), "{}", did(&stand, 8, 0));
     assert_eq!(steps(&h), before + 1, "one request is one step");
 }
+
+/// Exports the sequence; or why that is refused.
+fn export(h: &mut App<'_>, dir: &Path) -> Result<(), String> {
+    let mut s = splice_app::export::ExportSettings::new("out", dir);
+    let out = dir.join("out.mov");
+    let _ = std::fs::remove_file(&out);
+    (s.path, s.mixdown) = (out.clone(), splice_app::export::Mixdown::None);
+    if let Err(e) = h.state_mut().run(Command::Export(Box::new(s))) {
+        assert!(!out.exists(), "refused, and yet written");
+        return Err(e);
+    }
+    step_until(h, "the export", |a| a.queue.unfinished() == 0);
+    h.step();
+    if let Some(close) = h.query_by_label("Close") {
+        close.click();
+    }
+    settle(h);
+    assert!(out.exists());
+    Ok(())
+}
+
+/// One thing is hidden and followed; a click on another makes that the film's too, so an export has to
+/// say that it is not there yet, instead of showing it.
+#[test]
+fn an_export_asks_when_another_thing_is_to_be_hidden_as_well() {
+    let _serial = serial();
+    let Some((mut h, clip)) = opened("subject-export", true) else { return };
+    let dir = common::scratch("subject-export-out");
+    run(&mut h, SubjectEdit::Mask(clip.clone()));
+    click_in(&mut h, (0.27, 0.5), Modifiers::NONE);
+    follow(&mut h, "Follow through the clip for mask 1");
+    run(&mut h, SubjectEdit::Use(clip.clone(), 0, Use::Hide));
+    let target = Target::Window(1);
+    let window = |h: &App<'_>| target.of(&clip_of(h, &clip)).unwrap().clone();
+    let first = window(&h);
+    assert_eq!(export(&mut h, &dir), Ok(()));
+    // The next one, through the window's own tool.
+    run(&mut h, SubjectEdit::Tool(Some((clip.clone(), target))));
+    click_in(&mut h, (0.8, 0.2), Modifiers::NONE);
+    let both = window(&h);
+    assert!(both.map.is_some() && both.map != first.map, "the map of the first clicks is not this one's");
+    let refused = export(&mut h, &dir).unwrap_err();
+    assert!(refused.contains("walk.mov at 0:00.0"), "{refused}");
+    shoot(&mut h, "subject-11-export");
+    // Taken back, by its button and by Undo, all of it is there again; and followed, both are.
+    run(&mut h, SubjectEdit::TakeBack(clip.clone(), target));
+    assert_eq!((window(&h).map, export(&mut h, &dir)), (first.map.clone(), Ok(())));
+    press(&mut h, Modifiers::COMMAND, Key::Z);
+    settle(&mut h);
+    assert_eq!(window(&h).map, both.map);
+    assert!(export(&mut h, &dir).is_err());
+    press(&mut h, Modifiers::COMMAND, Key::Z);
+    settle(&mut h);
+    assert_eq!((window(&h).map, export(&mut h, &dir)), (first.map, Ok(())));
+    press(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+    settle(&mut h);
+    h.get_by_label("Follow through the clip for Background hidden window");
+    h.state_mut().run(Command::Subject(SubjectEdit::Follow(clip.clone(), target))).unwrap();
+    step_until(&mut h, "both to be followed", |a| a.map_progress().is_none());
+    settle(&mut h);
+    assert_eq!(export(&mut h, &dir), Ok(()));
+}
+
+/// The assistant changes a clip's masks: a magic mask keeps its own clicks, never another's.
+#[test]
+fn a_list_of_masks_never_mixes_up_whose_clicks_are_whose() {
+    let _serial = serial();
+    let Some((h, clip)) = opened("subject-lists", true) else { return };
+    let mut app = h.into_state();
+    let magic = |x: f64| {
+        json!({ "shape": "subject", "clicks": [{ "time": 0, "x": x, "y": 50, "keep": true, "object": 0 }],
+            "map": { "id": format!("{:032x}", x as u32), "source": [0.0, 2.0] } })
+    };
+    let mut c = (**app.doc.project().clip(&clip).unwrap()).clone();
+    let masks = json!([{ "shape": "ellipse" }, magic(20.0), magic(70.0)]);
+    c.effects = Some(serde_json::from_value(json!({ "masks": masks })).unwrap());
+    let fx = splice_app::effects::ClipFx::of(&c);
+    app.run(Command::SetFx(clip.clone(), Box::new(fx))).unwrap();
+    let mut set = |masks: Value| {
+        let args = json!({ "clips": [clip.as_str()], "changes": { "effects": { "masks": masks } } });
+        common::stand::try_call(&mut app, "set_effects", &args).map(|_| {
+            let c = app.doc.project().clip(&clip).unwrap().clone();
+            let masks = c.effects.as_ref().and_then(|e| e.masks.clone()).unwrap_or_default();
+            masks.iter().map(|m| m.clicks.as_ref().map_or(0.0, |c| c[0].x)).collect::<Vec<_>>()
+        })
+    };
+    let one = || json!({ "shape": "subject", "feather": 5 });
+    assert_eq!(set(json!([one(), one()])), Ok(vec![20.0, 70.0]), "without the one that stood before them");
+    assert!(set(json!([one()])).unwrap_err().contains("2 magic masks"), "which of them?");
+    assert!(set(json!([one(), one(), one()])).is_err());
+    assert_eq!(set(json!([one(), { "shape": "rectangle" }, one()])), Ok(vec![20.0, 0.0, 70.0]));
+    assert_eq!(set(json!([])), Ok(vec![]));
+    assert!(set(json!([one()])).unwrap_err().contains("magic_mask makes one"));
+    let window = json!({ "secondaries": [{ "id": 3, "window": { "shape": "subject" }, "correction": { "blur": 4 } }] });
+    let args = json!({ "clips": [clip.as_str()], "changes": window });
+    let e = common::stand::try_call(&mut app, "set_color", &args).unwrap_err();
+    assert!(e.contains("magic_mask makes one"), "{e}");
+}

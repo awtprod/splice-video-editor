@@ -121,6 +121,7 @@ pub struct SubjectPanel {
     /// Since when the playhead has been where it is, and the clip and frame that were looked at ahead.
     rests: (Time, Instant),
     ahead: Option<(ClipId, i64)>,
+    look_now: bool,
     /// Where the monitor goes along while a thing is followed.
     along: Option<Along>,
     /// The outline of a frame that not all things were clicked in: its map's id, and the frame.
@@ -159,6 +160,7 @@ struct Tool {
 }
 
 struct Looking {
+    since: Instant,
     found: Receiver<Result<Outlined, String>>,
     id: String,
 }
@@ -179,6 +181,7 @@ impl Default for SubjectPanel {
             looking: None,
             rests: (Time::ZERO, Instant::now()),
             ahead: None,
+            look_now: false,
             along: None,
             part: None,
             tint: None,
@@ -353,6 +356,8 @@ impl SpliceApp {
             self.run(Command::Seek(c.start))?;
         }
         self.subject.tool = Some(Tool { clip, target, object: 0 });
+        // (The model is opened and the picture looked at right away: the click may come at any moment.)
+        self.subject.look_now = true;
         self.redraw();
         Ok(())
     }
@@ -404,7 +409,7 @@ impl SpliceApp {
         let id = engine::about(&asked.clicks, &asked.file).id();
         let (tell, found) = channel();
         self.ask(move |finder| drop(tell.send(finder.outline(&asked, time))))?;
-        self.subject.looking = Some(Looking { found, id });
+        self.subject.looking = Some(Looking { since: Instant::now(), found, id });
         Ok(())
     }
 
@@ -456,6 +461,7 @@ impl SpliceApp {
             Err(TryRecvError::Disconnected) => Err("The outline could not be found.".into()),
             Err(TryRecvError::Empty) => return,
         };
+        log::info!("magic mask: an outline {:.2} s after the click", l.since.elapsed().as_secs_f64());
         let id = self.subject.looking.take().map(|l| l.id).unwrap_or_default();
         match found {
             Ok(one) => self.subject.part = (!one.kept).then_some((id, one.frame, one.map)),
@@ -527,16 +533,21 @@ impl SpliceApp {
         if self.subject.ahead == one || self.transport.rate != 0.0 || busy {
             return;
         }
-        if let Some(left) = RESTS.checked_sub(self.subject.rests.1.elapsed()) {
+        if let Some(left) = RESTS.checked_sub(self.subject.rests.1.elapsed()).filter(|_| !self.subject.look_now) {
             return ctx.request_repaint_after(left);
         }
+        self.subject.look_now = false;
         self.subject.ahead = one;
         if self.needs_subject().is_ok()
             && let Ok((asked, _)) = self.map_asked(&tool.clip, tool.target)
         {
             let asked = given(asked);
             // (Why it cannot be looked at is said when it is clicked on.)
-            let _ = self.ask(move |finder| drop(finder.look(&asked, micros(t))));
+            let _ = self.ask(move |finder| {
+                let began = Instant::now();
+                let looked = finder.look(&asked, micros(t));
+                log::info!("magic mask: looked at a picture in {:.2} s ({looked:?})", began.elapsed().as_secs_f64());
+            });
         }
     }
 

@@ -77,7 +77,7 @@ pub fn check(clicks: &[Click]) -> Result<(), String> {
         return Err(format!("A mask has at most {MAX_CLICKS} clicks: start over, or take some back."));
     }
     if clicks.iter().any(|c| usize::from(c.object) >= OBJECTS) {
-        return Err(format!("A mask follows at most {OBJECTS} things: make another mask for more."));
+        return Err(format!("A mask follows at most {OBJECTS} things."));
     }
     if !clicks.iter().any(|c| c.keep) {
         return Err("Click on the person or thing first.".into());

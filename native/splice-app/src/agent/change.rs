@@ -1510,7 +1510,7 @@ fn set_color(app: &mut SpliceApp, a: &Value) -> Run {
         let mut v = serde_json::to_value(&now).map_err(|e| e.to_string())?;
         merge(&mut v, &a["changes"]);
         // (A window that follows something keeps on when only its correction changes.)
-        keep_tracks(&serde_json::to_value(&now).unwrap_or_default()["secondaries"], &mut v["secondaries"]);
+        keep_tracks(&serde_json::to_value(&now).unwrap_or_default()["secondaries"], &mut v["secondaries"])?;
         if v["secondaries"].is_null() {
             v.as_object_mut().expect("an object").remove("secondaries");
         }
@@ -1539,12 +1539,33 @@ fn stands_still(app: &SpliceApp, was: &Clip, given: &Value) -> Result<(), String
 }
 
 /// Puts back what a list of windows or masks followed, where the one with its number (or in its
-/// place) still has the same shape and place; and which map one made from the picture reads.
-fn keep_tracks(was: &Value, now: &mut Value) {
-    let Some(list) = now.as_array_mut() else { return };
+/// place) still has the same shape and place; and which map one made from the picture reads. (Masks
+/// have no numbers: those are the first, the second… of their shape. Of magic masks all are given or
+/// none, or one could get the clicks on another person.)
+fn keep_tracks(was: &Value, now: &mut Value) -> Result<(), String> {
+    let Some(list) = now.as_array_mut() else { return Ok(()) };
+    let magic = |l: &[Value]| l.iter().filter(|m| m["shape"] == splice_model::maps::SUBJECT).count();
+    let (had, has) = (was.as_array().map_or(0, |l| magic(l)), magic(list));
+    if has > 0 && has != had {
+        return Err(match had {
+            0 => "The clip has no magic mask: magic_mask makes one.".into(),
+            _ => format!(
+                "The clip has {had} magic masks (shape subject): give all of them in their order, or none. enabled false switches one off."
+            ),
+        });
+    }
+    let shapes: Vec<Value> = list.iter().map(|m| m["shape"].clone()).collect();
     for (i, n) in list.iter_mut().enumerate() {
         let same = |w: &&Value| if n["id"].is_null() { true } else { w["id"] == n["id"] };
         let w = if n["id"].is_null() { was.get(i) } else { was.as_array().into_iter().flatten().find(same) };
+        let maps = splice_model::maps::is_shape(shapes[i].as_str().unwrap_or_default());
+        let nth = shapes[..i].iter().filter(|s| **s == shapes[i]).count();
+        let same = || was.as_array().into_iter().flatten().filter(|m| m["shape"] == shapes[i]).nth(nth);
+        let w = if maps { same() } else { w };
+        let is = |v: &Value| v["window"]["shape"] == splice_model::maps::SUBJECT;
+        if is(n) && (n["id"].is_null() || !w.is_some_and(is)) {
+            return Err("That correction has no magic mask: magic_mask makes one, with use.".into());
+        }
         let Some(w) = w else { continue };
         let (w, n) = if n["window"].is_object() { (&w["window"], &mut n["window"]) } else { (w, n) };
         let place = ["shape", "x", "y", "width", "height"].iter().all(|k| w[*k] == n[*k]);
@@ -1557,6 +1578,7 @@ fn keep_tracks(was: &Value, now: &mut Value) {
             }
         }
     }
+    Ok(())
 }
 
 fn set_effects(app: &mut SpliceApp, a: &Value) -> Run {
@@ -1571,7 +1593,7 @@ fn set_effects(app: &mut SpliceApp, a: &Value) -> Run {
         let mut v = before.clone();
         merge(&mut v, &a["changes"]);
         if v["effects"]["masks"].is_array() {
-            keep_tracks(&before["effects"]["masks"], &mut v["effects"]["masks"]);
+            keep_tracks(&before["effects"]["masks"], &mut v["effects"]["masks"])?;
         }
         let mut next: ClipFx = serde_json::from_value(v).map_err(|e| e.to_string())?;
         // What is gone takes its keyframes along, or it would still be there.
