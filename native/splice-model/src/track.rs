@@ -34,7 +34,6 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use serde_with::skip_serializing_none;
 
-use crate::edit::resolve_subclip;
 use crate::js::{self, array, finite, get, has, plain_object, string};
 use crate::schema::{Clip, ClipColor, Extra, Mask, Media, Project};
 use crate::time::Time;
@@ -46,6 +45,8 @@ pub const MAX_SAMPLES: usize = 648_000;
 pub const MAX_RUNS: usize = 1000;
 /// The longest name of the file it was measured in.
 const MAX_FILE: usize = 64;
+/// The largest [`Track::id`] (what every JSON reader keeps exactly).
+pub(crate) const MAX_ID: u64 = (1 << 53) - 1;
 
 /// Samples a second of the times, and steps to one of a place, of a scale or a rotation.
 const TIME: f64 = 1e6;
@@ -79,6 +80,10 @@ pub struct Track {
     pub runs: Vec<Run>,
     /// The user has moved the mask since.
     pub moved: Option<Moved>,
+    /// Which thing it is on, among those of the sequence: every piece of a clip that was cut has
+    /// the same, whatever became of its track since; a copy has another. (Given by the edits;
+    /// absent: made before there were any.)
+    pub id: Option<u64>,
     /// Unknown fields.
     #[serde(flatten)]
     pub extra: Extra,
@@ -629,6 +634,7 @@ impl Track {
             rotation: old.and_then(|t| t.rotation),
             runs: joined,
             moved: None,
+            id: old.and_then(|t| t.id),
             extra: old.map(|t| t.extra.clone()).unwrap_or_default(),
         };
         if track.count() > MAX_SAMPLES || track.runs.len() > MAX_RUNS {
@@ -672,6 +678,9 @@ pub(crate) fn validate(track: &Value, what: &str) -> Result<(), String> {
         if has(track, flag) && js::boolean(get(track, flag)).is_none() {
             return bad(format!("{flag} must be true or false"));
         }
+    }
+    if has(track, "id") && !get(track, "id").and_then(|v| v.as_u64()).is_some_and(|v| (1..=MAX_ID).contains(&v)) {
+        return bad("its id is a number from 1".into());
     }
     if has(track, "moved") {
         let moved = get(track, "moved");
@@ -724,6 +733,21 @@ pub enum Target {
     Window(u8),
 }
 
+impl Track {
+    /// The same measurements of the same file, wherever the user moved the mask since.
+    pub fn measured_as(&self, other: &Track) -> bool {
+        self.file == other.file && self.runs == other.runs
+    }
+
+    /// On the same thing: the same [`Track::id`], or, where one has none, the same measurements.
+    pub fn same_thing(&self, other: &Track) -> bool {
+        match (self.id, other.id) {
+            (Some(a), Some(b)) => a == b,
+            _ => self.measured_as(other),
+        }
+    }
+}
+
 impl Target {
     /// The mask it is of a clip.
     pub fn of(self, c: &Clip) -> Option<&Mask> {
@@ -763,10 +787,11 @@ pub fn drop_windows(c: &mut ClipColor) {
     windows.filter_map(|s| s.window.as_mut()).for_each(|m| m.track = None);
 }
 
-/// The file a clip shows the pictures of, as its project names it: a track goes along when what
-/// follows it is pasted on a clip of the same one. (`None`: it has none of its own.)
+/// The file a clip shows the pictures of, as its project names it (a multicam clip: that of its
+/// angle): a track goes along when what follows it is pasted on a clip of the same one. (`None`: it
+/// has none of its own.)
 pub fn footage(p: &Project, c: &Clip) -> Option<String> {
-    root_name(resolve_subclip(p, p.media_of(c).map(|m| m.as_ref())).0?)
+    footage_in(&p.media, c)
 }
 
 /// [`footage`] of a clip whose media is in `media`.
@@ -774,15 +799,14 @@ pub(crate) fn footage_in(media: &[Arc<Media>], c: &Clip) -> Option<String> {
     let find = |id: &str| media.iter().find(|m| m.id == *id);
     let mut m = find(c.media_id.as_deref()?)?;
     for _ in 0..media.len() {
-        match m.parent_media_id.as_deref().filter(|p| !p.is_empty()) {
-            Some(parent) => m = find(parent)?,
+        let angle = |m: &Media| {
+            Some(m.multicam.as_ref()?.angles.get(c.multicam_angle.map_or(0, usize::from))?.media_id.clone())
+        };
+        match m.parent_media_id.clone().filter(|p| !p.is_empty()).or_else(|| angle(m)) {
+            Some(next) => m = find(&next)?,
             None => break,
         }
     }
-    root_name(m)
-}
-
-fn root_name(m: &Media) -> Option<String> {
     let names = [m.original_src.as_deref(), m.path.as_deref(), Some(m.src.as_str())];
     names.into_iter().flatten().find(|n| !n.is_empty()).map(Into::into)
 }
@@ -811,6 +835,7 @@ mod tests {
             rotation: Some(true),
             runs,
             moved: None,
+            id: None,
             extra: Default::default(),
         }
     }

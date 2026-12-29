@@ -665,6 +665,7 @@ pub fn new_mask(shape: &str) -> Mask {
         enabled: None,
         points: polygon.then(|| vec![[-25.0, -25.0], [25.0, -25.0], [30.0, 20.0], [-20.0, 25.0]]),
         track: None,
+        follow: None,
         extra: Default::default(),
     }
 }

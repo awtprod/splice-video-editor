@@ -22,7 +22,15 @@ pub struct Sweep {
 impl Sweep {
     /// The one a wipe with a look is drawn with (`None`: the reference's plain wipe).
     pub(crate) fn of(style: Option<&TransitionStyle>) -> Option<Sweep> {
-        let style = style?.clone().tidy(&splice_model::schema::Transition::Wipe)?;
+        let mut style = style?.clone().tidy(&splice_model::schema::Transition::Wipe)?;
+        // (The others are [`crate::passage`]'s.)
+        if style.border.is_some() || !["wipe", "push", "slide"].contains(&style.motion()) {
+            return None;
+        }
+        // (An ease alone moves the plain one.)
+        if style.ease.take().is_some() && style == TransitionStyle::default() {
+            return None;
+        }
         let way = match style.direction() {
             "left" => [-1.0, 0.0],
             "down" => [0.0, 1.0],

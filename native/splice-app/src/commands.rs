@@ -247,6 +247,8 @@ pub enum Command {
     },
     /// Track what a mask or a correction's window is on, or change its track.
     Track(crate::tracking::TrackEdit),
+    /// Go along with a track of another clip, or no more.
+    Follow(crate::following::FollowEdit),
     CopyGrade(ClipId),
     /// One of the pastes of copied clips, and which clips another window copied since.
     Paste(Action, Option<u64>),
@@ -328,6 +330,8 @@ pub enum Command {
     EditTransition(ClipId, crate::transitions::TransitionEdit),
     /// Add a transition of a type at the cut a clip starts on.
     AddTransition(ClipId, splice_model::schema::Transition),
+    /// Makes a type and a look what the default key adds.
+    SetDefaultTransition(splice_model::schema::Transition, splice_model::transition::TransitionStyle),
     /// A clip's fades, channels and volume.
     SetSound(ClipId, Box<po::ClipSound>),
     /// Show the sound effects panel, for a track or the master (`None`: the selected clip).
@@ -352,6 +356,8 @@ pub enum Command {
     TrimBy(i64),
     /// Trim mode to the next (`true`) or previous cut on its track.
     TrimNext(bool),
+    /// Subclips made, changed and trimmed past.
+    Subclip(crate::subclips::Do),
     /// Cut, copy, paste and the other everyday clip edits, and the sequence's settings.
     Clip(crate::clipboard::ClipEdit),
 }
@@ -515,11 +521,30 @@ impl SpliceApp {
             Command::Action(a) => crate::crashlog::note_command(&format!("Action {a:?}")),
             c => crate::crashlog::note_command(crate::crashlog::command_kind(&format!("{c:?}"))),
         }
+        // (Undo and redo bring back what was; stopping to follow is what was asked for.)
+        let asked = matches!(&cmd, Command::Follow(_) | Command::Action(Action::Undo | Action::Redo));
+        let (was, generation, nests) = (self.doc.project().clone(), self.generation, self.doc.nests.len());
         let r = self.run_command(cmd);
+        if r.is_ok() && !asked && (generation, nests) == (self.generation, self.doc.nests.len()) {
+            self.tell_let_go(&was);
+        }
         // Whatever the command did (an undo or redo, stepping in or out, a recovery), the state
         // now is checked: unmergeable nest work is kept in recovery.
         self.keep_unmergeable_work();
         r
+    }
+
+    /// Says what follows nothing any more since the project was `was`, after what the status line
+    /// says already.
+    fn tell_let_go(&mut self, was: &ValidProject) {
+        let names = crate::following::let_go(was, self.doc.project());
+        let why = "the clip, the mask or the track it followed is gone";
+        let Some(line) = crate::following::said_let_go(&names, why) else { return };
+        match self.status.as_mut().filter(|s| !s.error && s.at.elapsed().as_secs() < 1) {
+            Some(s) if s.text.contains(&line) => {}
+            Some(s) => s.text = format!("{} {line}", s.text),
+            None => self.notify(line),
+        }
     }
 
     fn run_command(&mut self, cmd: Command) -> Result<(), String> {
@@ -672,6 +697,7 @@ impl SpliceApp {
             Command::SourceMark(edge, at) => self.set_source_mark(edge, at)?,
             Command::PlaceAt { lane, at, insert } => self.place_at(lane, at, insert)?,
             Command::NewAdjustment { lane, at } => self.new_adjustment(lane, at)?,
+            Command::Subclip(what) => self.subclip_do(what)?,
             Command::Quit => self.request_quit(),
             Command::NewTitle { at } => self.new_title(at)?,
             Command::SetTitle(id, patch) => {
@@ -877,6 +903,7 @@ impl SpliceApp {
             Command::Analyse(id) => self.analyse(&id)?,
             Command::CancelAnalysis(id) => self.cancel_analysis(&id)?,
             Command::Track(e) => self.track_edit(e)?,
+            Command::Follow(e) => self.follow_edit(e)?,
             Command::AutoColour(id) => self.auto_colour(&id)?,
             Command::MatchColour { clip, to } => self.match_colour(&clip, &to)?,
             Command::StopBalance => self.stop_balance(),
@@ -921,6 +948,7 @@ impl SpliceApp {
             Command::SelectTransition(id) => self.select_transition(id),
             Command::EditTransition(id, edit) => self.edit_transition(&id, &edit)?,
             Command::AddTransition(id, kind) => self.add_transition(&id, &kind)?,
+            Command::SetDefaultTransition(kind, style) => self.set_default_transition(kind, style)?,
             Command::SetSound(id, sound) => {
                 self.edit_sound(|p, c, _| po::set_clip_sound(p, &id, &sound, c))?;
             }
@@ -1311,6 +1339,8 @@ impl SpliceApp {
                 let name = splice_model::edit::nest::next_nest_name(self.doc.project());
                 self.dialog = Some(crate::dialogs::Dialog::Nest { name, error: None });
             }
+            Action::MakeSubclip => self.ask_subclip()?,
+            Action::Transitions => self.ask_transition(None)?,
             Action::NewTitle => {
                 let at = self.doc.editor.time;
                 self.new_title(at)?;

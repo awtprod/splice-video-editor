@@ -72,12 +72,15 @@ struct Paragraph {
     height: f32,
 }
 
+/// Where a clip begins in its file, and how long it is.
+type Part = (Time, Time);
+
 #[derive(Default)]
 pub(super) struct Panel {
     pub of: Of,
     shown: Option<Text>,
     /// The transcript of the source, as it is shown.
-    from: Option<(Arc<splice_speech::store::Transcript>, MediaId, Text)>,
+    from: Option<(Arc<splice_speech::store::Transcript>, MediaId, Part, Text)>,
     width: f32,
     paragraphs: Vec<Paragraph>,
     /// The word a selection began at, and the one it goes to.
@@ -232,20 +235,21 @@ impl SpliceApp {
                 _ => "This clip has no transcript yet.".into(),
             });
         };
-        if let Some((from, of, text)) = &self.speech.panel.from
+        // (Of a subclip its part, by its own times; its edges can be changed.)
+        let long = self.doc.project().media_by_id(&media).map_or(Time::ZERO, |m| m.duration);
+        if let Some((from, of, part, text)) = &self.speech.panel.from
             && Arc::ptr_eq(from, &t)
             && *of == media
+            && *part == (shift, long)
         {
             return Ok(text.clone());
         }
-        // (Of a subclip its part, by its own times.)
-        let long = self.doc.project().media_by_id(&media).map_or(Time::ZERO, |m| m.duration);
         let (words, first) = super::part(&t.words, shift, long);
         let text = Text::Source { media: media.clone(), source, words: Arc::new(words), first };
         if text.words().is_empty() {
             return Err("Nobody says anything in this clip.".into());
         }
-        self.speech.panel.from = Some((t, media, text.clone()));
+        self.speech.panel.from = Some((t, media, (shift, long), text.clone()));
         Ok(text)
     }
 
@@ -445,7 +449,8 @@ impl SpliceApp {
                 let rate = self.doc.project().frame_rate;
                 Command::Seek(rate.frames(rate.frame_ceil(time(w.from))))
             }
-            Text::Source { .. } => Command::SourceSeek(time(w.from)),
+            // (The monitor shows a subclip in its file's own time.)
+            Text::Source { .. } => Command::SourceSeek(time(w.from) + self.source.shift),
         });
     }
 
@@ -454,7 +459,7 @@ impl SpliceApp {
         self.speech.panel.show(text.clone(), width);
         let (now, plays) = match text {
             Text::Sequence(_) => (self.doc.editor.time, self.transport.rate != 0.0),
-            Text::Source { .. } => (self.source.position(), false),
+            Text::Source { .. } => (self.source.position() - self.source.shift, false),
         };
         let words = text.words();
         let now = (now.as_secs_f64() * 1000.0).round() as u32;
@@ -462,7 +467,8 @@ impl SpliceApp {
         let playing = words.get(next).filter(|w| w.from <= now).map(|_| next);
         let tc = self.doc.project().timecode();
         let source = &self.source;
-        let stamp = |t: Time| if matches!(text, Text::Source { .. }) { source.timecode(t) } else { tc.label(t) };
+        let stamp =
+            |t: Time| if matches!(text, Text::Source { .. }) { source.timecode(t + source.shift) } else { tc.label(t) };
         // (Whose words they are is worth saying where more than one track speaks.)
         let tracks = match text {
             Text::Sequence(s) => {
