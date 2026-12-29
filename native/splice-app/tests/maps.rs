@@ -423,17 +423,23 @@ fn pictures_and_an_export_kept_from_last_time_need_the_map_too() {
 
     analyze(&mut h, "Analyze for mask 1");
     for (name, preset) in [("shots", "png"), ("film", "prores")] {
-        h.state_mut().queue_export(settings(name, preset)).unwrap();
+        // (Large enough that the first is not over before the second is written down.)
+        let s = ExportSettings { size: Some((1920, 1080)), ..settings(name, preset) };
+        h.state_mut().queue_export(s).unwrap();
     }
     let kept = || {
         let all = std::fs::read_dir(dir.join("config").join("queue")).into_iter().flatten().flatten();
         all.filter(|e| e.path().extension().is_some_and(|e| e == "job")).count()
     };
     step_until(&mut h, "both are written down", |_| kept() == 2);
-    // (A crash. What had begun of the pictures is not there any more either.)
-    std::mem::forget(h.state_mut().export.take());
+    // (A crash: nothing of what closing does is done, and the one that had begun is not finished.)
+    if let Some(e) = h.state_mut().export.take() {
+        e.cancel();
+        assert!(e.wait(Duration::from_secs(60)).expect("it ends").is_err(), "it was over before the crash");
+        std::mem::forget(e);
+    }
     drop(h);
-    let _ = std::fs::remove_dir_all(dir.join("shots"));
+    assert!(kept() == 2 && !dir.join("shots").exists());
 
     let (mut app, rs) = common::gui::gpu_app_started(&dir, false).unwrap();
     app.maps.maker = maker;
