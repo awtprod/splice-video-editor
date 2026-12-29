@@ -1,10 +1,16 @@
 # Known issues
 
 Problems that are known and not fixed yet, and what to do meanwhile. The native editor
-(0.2.0-alpha.2, and the older 0.2.0-alpha.1) comes first, then the older [reference application](#the-reference-application).
+(0.2.0-alpha.3, and the older alphas) comes first, then the older [reference application](#the-reference-application).
 What is not built at all is listed under [What it lacks](../README.md#what-it-lacks).
 
 ## The native editor
+
+### In 0.2.0-alpha.2 and older (fixed in 0.2.0-alpha.3)
+
+- **Exports waiting in the render queue are not kept.** Quitting asks first; a crash, or Windows ending the session, drops
+  them without asking. 0.2.0-alpha.3 keeps them, and those that failed with the reason, until they are made or you take them
+  off. No half-written file takes the place of a finished one.
 
 ### In 0.2.0-alpha.1 only (fixed in 0.2.0-alpha.2)
 
@@ -28,7 +34,7 @@ What is not built at all is listed under [What it lacks](../README.md#what-it-la
   colours, blur, sharpening, grain, noise reduction, moving titles and attached proxies. Log footage looks
   flat there.
 
-### Going back from a newer Splice to 0.2.0-alpha.2 or older
+### Going back from 0.2.0-alpha.3 to 0.2.0-alpha.2 or older
 
 - **A project with one of the new transitions does not open in 0.2.0-alpha.2 or older**: an iris, a box, a clock or a
   wipe by a picture; a film dissolve, a blur, a zoom, a whip pan or a light leak. One is enough, and the message only says that the
@@ -40,9 +46,21 @@ What is not built at all is listed under [What it lacks](../README.md#what-it-la
   was recorded.** The project opens and nothing is said. The settings stay in the file for the newer Splice.
 - **Titles, pictures and masks that follow a track stand still in 0.2.0-alpha.2**, which leaves the setting in the file.
   Meanwhile, use "Make keyframes" before you hand the project over.
-- From the next version on, a project that Splice cannot read because a newer one made it says so, with both versions.
+- From 0.2.0-alpha.3 on, a project that Splice cannot read because a newer one made it says so, with both versions.
 
-### Since 0.2.0-alpha.2
+### In 0.2.0-alpha.3 (some in older ones too)
+
+- **Two windows with the same project overwrite each other's saves**: the last one to save wins, and nothing is said.
+  Meanwhile, keep a project open in one window only.
+- **Depth drifts in long shots, and the magic mask can go over to the wrong thing** without knowing it. Meanwhile, watch the
+  whole shot, and keyframe **Far** or click again where it goes wrong ([Effects](effects.md#depth-masks-native-application)).
+- **The 3D camera can take something large that moves by itself for the scene.** Meanwhile, look at the last frame, and put
+  a mask over what moves or type the focal length in.
+- **A blurred background can still be read near the outline**: it is a look, not a way to hide something. Meanwhile, use a
+  mosaic, **Hide background** or a drawn window.
+- **`splice export` does not see the analyses kept by the window**: it needs `--separated DIR` for separated sound.
+  Where something hidden may be seen it stops, unless it is given `--lost-agreed`. Meanwhile, export from the editor.
+- **The status line can go on naming something the assistant has put right.** Meanwhile, go by the clip's own row.
 
 - **DPX pictures say their timecode and frame rate; PNG, TIFF and OpenEXR have no place for either**, so exports in those
   say none. Drop-frame timecode is written with its right numbers, but a DPX cannot say that it is drop-frame: where the other
@@ -84,11 +102,8 @@ What is not built at all is listed under [What it lacks](../README.md#what-it-la
   plain 1080p clip, and none the next two times Splice was opened. The cause is not known. Exports on that
   computer had every frame. If the first playback is uneven, close Splice and open it again.
 
-### In both
+### In all of them
 
-- **0.2.0-alpha.2 does not keep the exports waiting in its render queue.** Quitting asks first; a crash, or Windows ending
-  the session, drops them without asking. What comes after it keeps them, and those that failed with the
-  reason, until they are made or you take them off. No half-written file takes the place of a finished one.
 - **HEVC on Windows needs graphics hardware that encodes it**, or your own FFmpeg: Windows has no
   software HEVC encoder. 10-bit HEVC does not work through Media Foundation at all.
 - **Stabilisation can go wrong** on plain or lamp-lit walls with someone walking past (tripod mode can
