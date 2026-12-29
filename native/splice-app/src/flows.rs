@@ -471,7 +471,8 @@ impl SpliceApp {
                         ui.end_row();
                     });
                     crate::title_fonts::export_warning(ui, self.doc.project(), s.burn_captions);
-                    self.separate_export_ui(ui, &s);
+                    // (It starts once the user can have read what it says.)
+                    let known = self.separate_export_ui(ui, &s);
                     if browse {
                         self.browse_export_file(&s);
                         *keep = false;
@@ -494,12 +495,15 @@ impl SpliceApp {
                     }
                     ui.horizontal(|ui| {
                         // One export runs at a time: while one does, the next goes in the queue.
+                        let looking = "Looking whether the separated sound is there…";
+                        let why = if known { "An export is running: add this one to the queue." } else { looking };
                         let now = ui
-                            .add_enabled(self.export.is_none(), egui::Button::new("Export"))
-                            .on_disabled_hover_text("An export is running: add this one to the queue.")
+                            .add_enabled(known && self.export.is_none(), egui::Button::new("Export"))
+                            .on_disabled_hover_text(why)
                             .clicked();
                         let later = ui
-                            .button("Add to queue")
+                            .add_enabled(known, egui::Button::new("Add to queue"))
+                            .on_disabled_hover_text(looking)
                             .on_hover_text("Exports it as it is now, after those before it, while you keep editing")
                             .clicked();
                         if now || later {

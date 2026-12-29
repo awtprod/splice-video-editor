@@ -1,7 +1,9 @@
 //! Separated sound ([`crate::separate`]) in the inspector, the clip menu and the Export dialog.
 
+use std::sync::Arc;
+
 use egui::{RichText, Ui};
-use splice_audio::parts::{self, Heard};
+use splice_audio::parts;
 use splice_model::ClipId;
 use splice_model::edit::project_ops::ClipSound;
 use splice_model::schema::{Clip, Media};
@@ -11,7 +13,7 @@ use crate::app::SpliceApp;
 use crate::clip_menu::MenuTarget;
 use crate::commands::Command;
 use crate::export::ExportSettings;
-use crate::separate::{Do, Look};
+use crate::separate::{Do, Look, Stretch};
 use crate::sound_fx::field;
 use crate::theme;
 
@@ -32,7 +34,7 @@ pub(crate) fn part_name(into: SeparateInto, part: &str) -> &'static str {
     }
 }
 
-fn megabytes(bytes: u64) -> String {
+pub(crate) fn megabytes(bytes: u64) -> String {
     match bytes as f64 / 1e6 {
         mb if mb < 10.0 => format!("{mb:.1} MB"),
         mb => format!("{mb:.0} MB"),
@@ -116,8 +118,8 @@ impl SpliceApp {
     /// How far a clip's parts are, and what can be done about it.
     fn separate_state(&mut self, ui: &mut Ui, clip: &Clip) -> Option<Do> {
         let mut ask = None;
-        let heard = parts::heard_by(self.doc.project(), clip, parts::NEAR);
-        let looks: Vec<Option<Option<Look>>> = heard.iter().map(|h| self.look_at(h, ui.ctx())).collect();
+        let heard = self.heard_of(clip);
+        let looks: Vec<Option<Option<Arc<Look>>>> = heard.iter().map(|h| self.look_at(h, ui.ctx())).collect();
         let small = |ui: &mut Ui, text: String, colour| {
             ui.add(egui::Label::new(RichText::new(text).small().color(colour)).wrap());
         };
@@ -135,8 +137,14 @@ impl SpliceApp {
             small(ui, "Its file cannot be read.".into(), theme::WARN);
             return ask;
         }
-        let looks: Vec<Look> = looks.into_iter().flatten().flatten().collect();
-        let (missing, of) = looks.iter().fold((0, 0), |a, l| (a.0 + l.missing, a.1 + l.of));
+        let looks: Vec<Arc<Look>> = looks.into_iter().flatten().flatten().collect();
+        let (missing, of) = heard.iter().zip(&looks).fold((0, 0), |a, (h, l)| {
+            let (missing, of) = l.missing(h);
+            (a.0 + missing, a.1 + of)
+        });
+        if heard.iter().any(|h| h.media.audio_channels.is_some_and(|n| n > 2)) {
+            small(ui, "Its parts are in stereo: more channels are folded down first.".into(), theme::MUTED);
+        }
         if missing > 0 {
             let what = match missing == of {
                 true => "Not worked out yet: the clip is heard as it was recorded.".into(),
@@ -167,32 +175,35 @@ impl SpliceApp {
         ask
     }
 
-    /// What an export is told of clips that would be heard as they are (looks at the disk).
-    pub(crate) fn separated_not_ready(&self, s: &ExportSettings) -> Option<String> {
-        s.mixdown.delivery()?;
-        let p = self.doc.project();
+    /// What an export with these settings hears of separated clips.
+    fn heard_by_export(&mut self, s: &ExportSettings) -> Arc<Vec<parts::Heard>> {
         let selection: Vec<ClipId> = self.selection.iter().cloned().collect();
-        let range = crate::export::span_range(p, s.span, &selection).ok()?;
-        let find = |m: &Media| self.proxies.view().find(m, self.doc.base_dir()).map(|f| f.path);
-        parts::said_not_ready(&parts::not_ready(self.proxies.view().parts.as_ref()?, p, range, &find))
+        match crate::export::span_range(self.doc.project(), s.span, &selection) {
+            Ok(range) if s.mixdown.delivery().is_some() => self.heard_in(range),
+            _ => Arc::default(),
+        }
     }
 
-    /// In the Export dialog: which clips would be heard as they are.
-    pub(crate) fn separate_export_ui(&mut self, ui: &mut Ui, s: &ExportSettings) {
-        if s.mixdown.delivery().is_none() {
-            return;
-        }
-        let p = self.doc.project().clone();
-        let selection: Vec<ClipId> = self.selection.iter().cloned().collect();
-        let Ok(range) = crate::export::span_range(&p, s.span, &selection) else { return };
-        let heard: Vec<Heard> =
-            parts::heard(&p, range, parts::NEAR).into_iter().filter(|h| h.separate.is_heard()).collect();
+    /// The clips an export with these settings would hear as they were recorded, because their parts are not
+    /// worked out (looks at the disk).
+    pub(crate) fn separated_not_ready(&mut self, s: &ExportSettings) -> Vec<Stretch> {
+        let heard = self.heard_by_export(s);
+        let find = |m: &Media| self.proxies.view().find(m, self.doc.base_dir()).map(|f| f.path);
+        let here = heard.iter().filter(|h| h.levels).filter_map(|h| Some((h.clone(), find(&h.media)?)));
+        self.lacking(here.collect())
+    }
+
+    /// In the Export dialog: which clips would be heard as they are. Whether that is known.
+    pub(crate) fn separate_export_ui(&mut self, ui: &mut Ui, s: &ExportSettings) -> bool {
+        let heard = self.heard_by_export(s);
         let mut names: Vec<String> = Vec::new();
-        let mut unknown = false;
-        for h in &heard {
+        let mut known = true;
+        for h in heard.iter().filter(|h| h.levels) {
             match self.look_at(h, ui.ctx()) {
-                None => unknown = true,
-                Some(Some(l)) if l.missing > 0 && !names.contains(&h.media.name) => names.push(h.media.name.clone()),
+                None => known = false,
+                Some(Some(l)) if !names.contains(&h.media.name) && l.missing(h).0 > 0 => {
+                    names.push(h.media.name.clone());
+                }
                 // (A file that is not here is said by the export itself.)
                 _ => {}
             }
@@ -204,11 +215,15 @@ impl SpliceApp {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(theme::WARN, what);
                 if !self.separate.busy() && ui.button("Work it out").clicked() {
-                    self.pending.push(Command::Separate(Do::WorkAll));
+                    let selection: Vec<ClipId> = self.selection.iter().cloned().collect();
+                    let range = crate::export::span_range(self.doc.project(), s.span, &selection).ok().flatten();
+                    self.pending.push(Command::Separate(Do::WorkHeard(range)));
                 }
             });
-        } else if unknown {
+        }
+        if !known {
             ui.label(RichText::new("Looking whether the separated sound is there…").color(theme::MUTED));
         }
+        known
     }
 }

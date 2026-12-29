@@ -139,15 +139,21 @@ struct Parts {
     to: Vec<f32>,
     ramp: usize,
     raw: Vec<f32>,
+    /// How much the parts were there on the last frame heard (`None`: none was), and how much more they can
+    /// be on the next: they come in over 10 ms, whichever way the clip is played.
+    there: Option<f32>,
+    rise: f32,
 }
 
 impl Parts {
-    fn new(reader: Box<dyn SourceReader>, gains: &[f32], channels: usize) -> Result<Parts, Error> {
+    fn new(reader: Box<dyn SourceReader>, gains: &[f32], channels: usize, rate: u32) -> Result<Parts, Error> {
         let given = reader.channels();
         if gains.is_empty() || given != (gains.len() - 1) * channels + 1 {
             return Err(Error::Source(format!("a source's {} parts come in {given} channels", gains.len())));
         }
-        Ok(Parts { reader, gains: gains.to_vec(), to: gains.to_vec(), ramp: 0, raw: Vec::new() })
+        let rise = 1.0 / fade_samples(rate) as f32;
+        let (gains, to) = (gains.to_vec(), gains.to_vec());
+        Ok(Parts { reader, gains, to, ramp: 0, raw: Vec::new(), there: None, rise })
     }
 
     /// Whether the source's frames are heard as they are.
@@ -178,6 +184,8 @@ impl Parts {
         let channels = (wide - 1) / count.max(1);
         let frame = &self.raw[i * wide..][..wide];
         let (rest, there) = (self.gains[count], frame[wide - 1]);
+        let there = self.there.map_or(there, |was| there.min(was + self.rise));
+        self.there = Some(there);
         let one = |own: f32, c: usize| {
             let parts: f32 = (0..count).map(|p| (self.gains[p] - rest) * frame[p * channels + c]).sum();
             own + there * ((rest - 1.0) * own + parts)
@@ -306,6 +314,9 @@ impl StretchSource for SpanReader {
                 b.clear();
             }
             self.lo = lo;
+            if let Some(p) = &mut self.parts {
+                p.there = None;
+            }
         }
         let hi_now = self.hi();
         if hi > hi_now {
@@ -420,6 +431,14 @@ fn master_settings(plan: &Plan, master: Master) -> FxSettings {
         Master::EqOnly => FxSettings { eq: plan.master_fx.eq.clone(), ..Default::default() },
         Master::Off => Default::default(),
     }
+}
+
+/// How far before its first and past its last sample a mix of `plan` hears its clips, seconds: `preroll`
+/// for effects and stretches to settle, and how late the effects of its tracks and master are.
+#[cfg(feature = "media")]
+pub(crate) fn reach(plan: &Plan, preroll: f64, rate: u32) -> (f64, f64) {
+    let late = track_lags(plan, rate).1 + plan.master_fx.latency(rate);
+    (if is_stateless(plan, &plan.master_fx) { 0.0 } else { preroll }, late as f64 / f64::from(rate))
 }
 
 fn is_stateless(plan: &Plan, master: &FxSettings) -> bool {
@@ -931,7 +950,7 @@ fn produce(
         if let Some((into, gains)) = &ev.separate {
             let channels = if span.fold.mono { 1 } else { 2 };
             let parts = provider.open_parts(&ev.media, ev.stream, *into, channels, rate)?;
-            span.parts = parts.map(|r| Parts::new(r, gains, channels)).transpose()?;
+            span.parts = parts.map(|r| Parts::new(r, gains, channels, rate)).transpose()?;
         }
         a.span = Some(span);
     }

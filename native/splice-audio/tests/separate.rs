@@ -63,7 +63,7 @@ fn provider(store: Option<&Store>) -> Arc<MediaProvider> {
 }
 
 /// The parts of `path` in blocks `blocks`, by [`Shares`]; how many windows that took.
-fn separate(store: &Store, path: &Path, into: SeparateInto, blocks: std::ops::Range<i64>) -> usize {
+fn separate(store: &Store, path: &Path, into: SeparateInto, blocks: impl IntoIterator<Item = i64>) -> usize {
     let kept = store.of_file(path, false, into).unwrap();
     let media = project(path, json!({})).media[0].clone();
     let mut sound = provider(None).open(&media, None, kept.grid().rate).unwrap().unwrap();
@@ -81,6 +81,13 @@ fn project(path: &Path, clip: Value) -> splice_model::Project {
         "media": [{"id": "m", "name": "m", "type": "audio", "duration": 25, "src": path}],
         "clips": [c],
     });
+    let options = splice_model::migrate::ImportOptions { validate: true, rate: None };
+    splice_model::migrate::import_reference(&p, options).expect("imports").project
+}
+
+/// A sequence of these media and clips.
+fn sequence(media: Value, clips: Value) -> splice_model::Project {
+    let p = json!({"name": "t", "width": 32, "height": 18, "fps": 25, "media": media, "clips": clips});
     let options = splice_model::migrate::ImportOptions { validate: true, rate: None };
     splice_model::migrate::import_reference(&p, options).expect("imports").project
 }
@@ -216,8 +223,8 @@ fn where_the_parts_are_not_there_the_clip_is_heard_as_it_is() {
     // The clip begins at 7 s: the first block ends 3 s into it.
     separate(&store, &f, VOICE, 0..1);
     let kept = store.of_file(&f, false, VOICE).unwrap();
-    assert_eq!(kept.missing(kept.blocks(7.0, 13.0)), [1]);
-    assert_eq!(kept.blocks(0.0, 9.95), 0..2, "with what a change of rate hears around it");
+    assert_eq!(kept.missing(parts::blocks(kept.grid(), 7.0, 13.0)), [1]);
+    assert_eq!(parts::blocks(kept.grid(), 0.0, 9.95), 0..2, "with what a change of rate hears around it");
     let got = heard(Some(&store), &voice, RATE * 7 / 2);
     let edge = RATE * 3;
     assert_eq!(got[0][edge..], plain[0][edge..]);
@@ -242,6 +249,51 @@ fn where_the_parts_are_not_there_the_clip_is_heard_as_it_is() {
     // A file that is written again is another one.
     std::fs::File::open(&f).unwrap().set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
     assert_eq!(heard(Some(&store), &voice, RATE * 7 / 2), plain);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The largest step between two samples of how much of `plain` is heard in `got`.
+fn step(got: &[f32], plain: &[f32]) -> f32 {
+    let loud = got.iter().zip(plain).filter(|(_, p)| p.abs() > 0.01).map(|(g, p)| g / p);
+    loud.collect::<Vec<_>>().windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max)
+}
+
+/// Nothing clicks where parts begin or end to be there: not in a clip that is played backwards either, and
+/// not before a block that turns out to be damaged.
+#[test]
+fn parts_come_and_go_without_a_click() {
+    let dir = splice_testmedia::scratch("separate-clicks");
+    let f = file(&dir, "a.wav", 48_000, 2);
+    for reverse in [false, true] {
+        let store = Store::new(dir.join(format!("separated-{reverse}")));
+        let silent = json!({"reverse": reverse, "separate": {"into": "voice", "voice": -60, "rest": -60}});
+        let silent = project(&f, silent);
+        let plain = &heard(None, &silent, RATE * 5)[0];
+        let mut m = mixer(Some(&store), &silent);
+        let mut out = vec![vec![0f32; RATE]; 2];
+        m.render(0, &mut out, RATE).unwrap();
+        let mut got = out[0].clone();
+        separate(&store, &f, VOICE, 0..3);
+        for s in 1..5 {
+            m.render((s * RATE) as i64, &mut out, RATE).unwrap();
+            got.extend(&out[0]);
+        }
+        assert!(got[RATE * 4..].iter().all(|s| s.abs() < 1e-4), "{reverse}: they are heard");
+        assert!(step(&got, plain) < 0.02, "{reverse}, as they come: {}", step(&got, plain));
+        // (The clip hears 7 to 13 s: one block's end and the next one's beginning.)
+        for damaged in 0..2 {
+            let folder = std::fs::read_dir(dir.join(format!("separated-{reverse}"))).unwrap().next().unwrap().unwrap();
+            let block = folder.path().join(format!("{damaged}.part"));
+            let mut data = std::fs::read(&block).unwrap();
+            let middle = data.len() / 2;
+            data[middle] ^= 1;
+            std::fs::write(&block, data).unwrap();
+            let got = &heard(Some(&store), &silent, RATE * 5)[0];
+            assert!(got.iter().any(|s| s.abs() > 0.1) && got.iter().any(|s| s.abs() < 1e-6));
+            assert!(step(got, plain) < 0.02, "{reverse}, block {damaged} damaged: {}", step(got, plain));
+            separate(&store, &f, VOICE, 0..3);
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -317,16 +369,21 @@ fn what_the_clips_hear_is_what_is_worked_out() {
     });
     let options = splice_model::migrate::ImportOptions { validate: true, rate: None };
     let p = splice_model::migrate::import_reference(&p, options).expect("imports").project;
-    let heard = |range, around| {
-        let all = parts::heard(&p, range, around);
-        all.iter().map(|h| format!("{} {} {:.0}-{:.0}", h.clip, h.media.id, h.from, h.to)).collect::<Vec<_>>()
+    let heard = |range| {
+        let all = parts::heard(&p, range).unwrap();
+        all.iter().map(|h| format!("{} {} {:.0}-{:.0}", h.clips[0], h.media.id, h.from, h.to)).collect::<Vec<_>>()
     };
     let all = ["fast a 10-18", "sub a 25-29", "in n 10-14", "angle b 7-11", "end b 55-59"];
-    assert_eq!(heard(None, 0.0), all);
-    let around = ["fast a 6-22", "sub a 23-31", "in n 8-16", "angle b 5-13", "end b 53-60"];
-    assert_eq!(heard(None, 2.0), around, "in the clip's own seconds, and within the file");
+    assert_eq!(heard(None), all);
+    // (What is before a range runs in: a changed speed has to settle.)
     let s = splice_model::Time::from_secs;
-    assert_eq!(heard(Some((s(8), s(13))), 0.0), all[1..3]);
+    assert_eq!(heard(Some((s(8), s(13)))), ["fast a 14-18", "sub a 25-29", "in n 10-11"]);
+    // One clip as it would be if it were on.
+    let by = |id: &str| {
+        let all = parts::heard_by(&p, &[(**p.clip(id).unwrap()).clone()]).unwrap();
+        all.iter().map(|h| format!("{} {:.0}-{:.0}", h.media.id, h.from, h.to)).collect::<Vec<_>>()
+    };
+    assert_eq!((by("off"), by("angle"), by("plain")), (vec!["a 10-14".into()], vec!["b 7-11".into()], vec![]));
     // What an export says: nothing of a clip that is heard as it is, or whose file is not there.
     let dir = splice_testmedia::scratch("separate-said");
     let store = Store::new(dir.join("separated"));
@@ -339,6 +396,215 @@ fn what_the_clips_hear_is_what_is_worked_out() {
         "The separated sound of “a”, “b” is not all worked out yet: where it is not, it is heard as it was recorded."
     );
     assert_eq!(parts::said_not_ready(&[]), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What is worked out for a sequence is all that its mix hears of the parts, and no more is asked for: with
+/// every part silent nothing is heard, and with any block away it is said.
+#[test]
+fn what_is_worked_out_is_all_that_the_mix_hears() {
+    let dir = splice_testmedia::scratch("separate-all");
+    let f = file(&dir, "a.wav", 48_000, 1);
+    let silent = json!({"into": "voice", "voice": -60, "rest": -60});
+    let media = json!({"id": "m", "name": "m", "type": "audio", "duration": 25, "src": f});
+    // Clips on one track: how long, from where, and what else (`a` is not separated and not heard).
+    let clips = |all: &[(&str, f64, f64, Value)]| {
+        let mut start = 0.0;
+        let one = |(id, long, from, more): &(&str, f64, f64, Value)| {
+            let mut c = json!({"id": id, "type": "audio", "mediaId": "m", "track": -1, "start": start, "duration": long, "in": from});
+            if id.starts_with('a') {
+                c["volume"] = json!(0)
+            } else {
+                c["separate"] = silent.clone()
+            }
+            c.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            start += long;
+            c
+        };
+        json!(all.iter().map(one).collect::<Vec<_>>())
+    };
+    let fade = |before: f64, long: f64| json!({"transition": "dissolve", "transitionDuration": long, "transitionBefore": before});
+    let mut back = fade(2.0, 4.0);
+    back["reverse"] = json!(true);
+    let ramp = json!({"effects": {"speedAudio": "varispeed"}, "keyframes": {"speed": [{"time": 0, "value": 50}, {"time": 4, "value": 150}]}});
+    let ways: [(&str, Value, &[i64]); 12] = [
+        ("plain", clips(&[("b", 9.6, 10.2, json!({}))]), &[1]),
+        (
+            "a long crossfade into it",
+            clips(&[("a", 14.0, 0.0, json!({})), ("b", 2.0, 21.0, fade(12.0, 12.0))]),
+            &[0, 1, 2],
+        ),
+        ("a long one out of it", clips(&[("b", 4.0, 1.0, json!({})), ("a", 14.0, 5.0, fade(0.0, 12.0))]), &[0, 1]),
+        (
+            "backwards",
+            clips(&[("a", 4.0, 0.0, json!({})), ("b", 4.0, 15.0, back), ("a2", 4.0, 5.0, fade(1.0, 3.0))]),
+            &[1, 2],
+        ),
+        ("twice as fast", clips(&[("b", 4.8, 10.2, json!({"speed": 2}))]), &[1]),
+        ("sixteen times", clips(&[("b", 0.6, 10.2, json!({"speed": 16}))]), &[1]),
+        ("slow", clips(&[("b", 8.0, 10.2, json!({"speed": 0.25}))]), &[1]),
+        (
+            "a fade at speed",
+            clips(&[
+                ("a", 4.0, 0.0, json!({})),
+                ("b", 2.0, 16.0, {
+                    let mut c = fade(3.0, 3.0);
+                    c["speed"] = json!(3);
+                    c
+                }),
+            ]),
+            &[0, 1, 2],
+        ),
+        ("a ramp", clips(&[("b", 4.0, 10.2, ramp.clone())]), &[1]),
+        ("over a cut", clips(&[("b", 2.0, 10.2, json!({"speed": 2})), ("c", 2.0, 14.2, json!({"speed": 2}))]), &[1]),
+        (
+            "an echo",
+            clips(&[("b", 4.0, 10.2, json!({"audioFx": {"echo": {"time": 300, "feedback": 50, "amount": 50}}}))]),
+            &[1],
+        ),
+        ("a pitch", clips(&[("b", 9.6, 10.2, json!({"audioFx": {"pitch": {"semitones": 5}}}))]), &[1]),
+    ];
+    std::thread::scope(|s| {
+        for (i, (what, clips, blocks)) in ways.iter().enumerate() {
+            let (dir, f, media) = (&dir, &f, &media);
+            s.spawn(move || {
+                let p = sequence(json!([media]), clips.clone());
+                let store = Store::new(dir.join(format!("separated-{i}")));
+                let find = |_: &splice_model::schema::Media| Some(f.clone());
+                let said = || parts::not_ready(&store, &p, None, &find);
+                let all: std::collections::BTreeSet<i64> =
+                    parts::heard(&p, None).unwrap().iter().flat_map(|h| h.blocks()).collect();
+                assert_eq!(all.iter().copied().collect::<Vec<_>>(), *blocks, "{what}");
+                assert_eq!(said(), ["m"], "{what}");
+                separate(&store, f, VOICE, all.clone());
+                assert!(said().is_empty(), "{what}");
+                let long = p.clips.end().as_secs_f64() * RATE as f64;
+                let peak = |store| heard(store, &p, long as usize)[0].iter().fold(0f32, |m, x| m.max(x.abs()));
+                assert!(peak(None) > 0.1 && peak(Some(&store)) < 1e-4, "{what}: {}", peak(Some(&store)));
+                let folder = std::fs::read_dir(dir.join(format!("separated-{i}"))).unwrap().next().unwrap().unwrap();
+                for n in all {
+                    let (part, away) = (folder.path().join(format!("{n}.part")), folder.path().join("away"));
+                    std::fs::rename(&part, &away).unwrap();
+                    assert!(said() == ["m"] && peak(Some(&store)) > 1e-3, "{what}: block {n} is heard");
+                    std::fs::rename(&away, &part).unwrap();
+                }
+            });
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Clips of a nested sequence are looked at however it is reached.
+#[test]
+fn a_nested_sequence_is_looked_into_through_a_subclip_and_an_angle() {
+    let dir = splice_testmedia::scratch("separate-nests");
+    let f = file(&dir, "a.wav", 48_000, 1);
+    let (none, store) = (Store::new(dir.join("none")), Store::new(dir.join("separated")));
+    separate(&store, &f, VOICE, 0..2);
+    let nested = json!({"name": "in", "width": 32, "height": 18, "fps": 25,
+        "media": [{"id": "n", "name": "n", "type": "audio", "duration": 25, "src": f}],
+        "clips": [{"id": "in", "type": "audio", "mediaId": "n", "track": -1, "start": 0, "duration": 8, "in": 5,
+            "separate": {"into": "voice", "voice": -60, "rest": -60}}]});
+    let item = |id: &str, more: Value| {
+        let mut m = json!({"id": id, "name": id, "type": "video", "duration": 4, "src": "", "audioChannels": 2});
+        m.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        m
+    };
+    let media = json!([
+        item("nest", json!({"duration": 8, "nestedProject": nested})),
+        item("sub", json!({"parentMediaId": "nest", "subclipIn": 1, "subclipOut": 5})),
+        item("multi", json!({"duration": 8, "multicam": {"angles": [{"mediaId": "nest", "name": "A", "offset": 0}]}})),
+    ]);
+    for id in ["nest", "sub", "multi"] {
+        let clip = json!({"id": "c", "type": "video", "mediaId": id, "track": 1, "start": 0, "duration": 4, "in": 0});
+        let p = sequence(media.clone(), json!([clip]));
+        assert!(splice_model::editorial::plays_sequence(&p, p.clip("c").unwrap()), "{id}");
+        let said = |s: &Store| parts::not_ready(s, &p, None, &|_| Some(f.clone()));
+        let peak = |s: &Store| heard(Some(s), &p, RATE * 3)[0].iter().fold(0f32, |m, x| m.max(x.abs()));
+        assert!(said(&none) == ["n"] && peak(&none) > 0.1, "{id}");
+        assert!(said(&store).is_empty() && peak(&store) < 1e-4, "{id}: {}", peak(&store));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// How many bytes this thread has read.
+#[cfg(target_os = "linux")]
+fn read_here() -> u64 {
+    let all = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+    all.lines().find_map(|l| l.strip_prefix("rchar: ")).unwrap().parse().unwrap()
+}
+
+/// Which file a clip plays is found out once, and never by what makes the sound that is being heard: until it
+/// is known the clip is heard as it is.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_is_told_from_others_once_and_beside_the_sound() {
+    let dir = splice_testmedia::scratch("separate-who");
+    let f = file(&dir, "a.wav", 48_000, 2);
+    let store = Store::new(dir.join("separated"));
+    let voice = project(&f, json!({"separate": {"into": "voice", "rest": -60}}));
+    let live = MediaProvider::new(|m| Some(PathBuf::from(&m.src))).with_parts(store.clone()).live();
+    let opens = |p: &MediaProvider| {
+        let before = read_here();
+        let reader = p.open_parts(&voice.media[0], None, VOICE, 2, 48_000).unwrap().unwrap();
+        (reader, read_here() - before)
+    };
+    assert!(opens(&live).1 < 100_000);
+    separate(&store, &f, VOICE, 0..3);
+    let mut data = vec![0f32; RATE * 3];
+    let mut there = |r: &mut dyn splice_audio::source::SourceReader| {
+        r.read(&mut data).unwrap();
+        data[data.len() - 1]
+    };
+    // (It is told soon, or after the first block.)
+    let mut reader = opens(&live).0;
+    assert!((0..5).any(|_| there(&mut *reader) == 1.0), "it is heard");
+    // Another file, asked for as an export asks: it is read once.
+    let g = file(&dir, "b.wav", 48_000, 2);
+    let strict = MediaProvider::new(move |_| Some(g.clone())).with_parts(store);
+    let first = opens(&strict).1;
+    assert!(first > 1_000_000 && opens(&strict).1 < 100_000, "{first}");
+    // While nobody knows which file it is.
+    let (tell, told) = std::sync::mpsc::channel();
+    let which = parts::Which::Soon(told, std::time::Duration::from_millis(50));
+    let mut reader = parts::open(which, parts::grid(VOICE), 2, 48_000).unwrap();
+    let begun = std::time::Instant::now();
+    assert!((0..9).all(|_| there(&mut *reader) == 0.0));
+    assert!(begun.elapsed() < std::time::Duration::from_millis(300), "{:?}", begun.elapsed());
+    drop(tell);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Parts are found again where the file's time was kept less exactly, those of an earlier net are counted and
+/// deleted, and none are deleted while a window works some out.
+#[test]
+fn parts_are_found_counted_and_deleted_as_they_should() {
+    let dir = splice_testmedia::scratch("separate-found");
+    let f = file(&dir, "a.wav", 48_000, 1);
+    let folder = dir.join("separated");
+    let store = Store::new(&folder);
+    let time = |ms: u64| {
+        let t = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(ms);
+        std::fs::File::options().write(true).open(&f).unwrap().set_modified(t).unwrap();
+    };
+    time(1_000_000_500);
+    separate(&store, &f, VOICE, 0..1);
+    let there = |picture: bool| store.of_file(&f, picture, VOICE).unwrap().there().len();
+    assert_eq!((there(false), there(true)), (1, 0));
+    // As exFAT keeps it; and a second later, which is another file.
+    time(1_000_002_000);
+    assert_eq!((there(false), there(true)), (1, 0));
+    time(1_000_002_500);
+    assert_eq!(there(false), 0);
+    let bytes = store.bytes();
+    std::fs::create_dir(folder.join("x.voice-0")).unwrap();
+    std::fs::write(folder.join("x.voice-0/0.part"), "12345").unwrap();
+    assert_eq!(store.bytes(), bytes + 5);
+    let working = store.working().unwrap();
+    assert!(store.clear().unwrap_err().to_string().contains("Another window") && store.bytes() == bytes + 5);
+    drop(working);
+    store.clear().unwrap();
+    assert!(store.bytes() == 0 && !folder.join("x.voice-0").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

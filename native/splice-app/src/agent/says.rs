@@ -91,6 +91,9 @@ pub(super) fn in_full(app: &mut SpliceApp, tool: &Tool, a: &Value) -> Option<Str
                 }
             })
         }
+        "separate_sound" if a["into"] != "off" => {
+            Some(format!("{}. {}", says(app, a), super::separate::work_of(app, a)?))
+        }
         "open_project" if !a["path"].is_string() && a["autosave"].is_number() => {
             if app.recoveries.is_empty() {
                 app.find_recoveries();

@@ -111,31 +111,31 @@ impl View {
     /// What the sound of a monitor reads: originals, and proxies of the missing ones.
     pub fn sound(self: &Arc<View>, base: SharedBase) -> Arc<dyn splice_audio::source::SourceProvider> {
         let view = self.clone();
-        self.provider(move |m: &Media| {
+        let media = media_provider(self.parts.clone(), move |m: &Media| {
             let base = base.read().ok().and_then(|b| b.clone());
             view.find(m, base.as_deref()).map(|f| f.path)
-        })
-    }
-
-    /// The sound of the files `resolve` finds, with the separated parts.
-    pub(crate) fn provider(
-        &self,
-        resolve: impl Fn(&Media) -> Option<PathBuf> + Send + Sync + 'static,
-    ) -> Arc<dyn splice_audio::source::SourceProvider> {
-        provider(self.parts.clone(), resolve)
+        });
+        Arc::new(media.live())
     }
 }
 
-/// [`View::provider`], where the view does not go.
+/// The sound of the files `resolve` finds, with the separated parts.
 pub(crate) fn provider(
     parts: Option<splice_audio::parts::Store>,
     resolve: impl Fn(&Media) -> Option<PathBuf> + Send + Sync + 'static,
 ) -> Arc<dyn splice_audio::source::SourceProvider> {
+    Arc::new(media_provider(parts, resolve))
+}
+
+fn media_provider(
+    parts: Option<splice_audio::parts::Store>,
+    resolve: impl Fn(&Media) -> Option<PathBuf> + Send + Sync + 'static,
+) -> splice_audio::source::MediaProvider {
     let media = splice_audio::source::MediaProvider::new(resolve);
-    Arc::new(match parts {
+    match parts {
         Some(p) => media.with_parts(p),
         None => media,
-    })
+    }
 }
 
 /// The proxy of `original` as it is now.

@@ -633,6 +633,8 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
         let find = |m: &splice_model::schema::Media| splice_engine::resolve_media(m, root.as_deref());
         as_it_is =
             splice_audio::parts::said_not_ready(&splice_audio::parts::not_ready(&parts, seq, options.range, &find));
+        // (Now: the sound can still be separated first.)
+        as_it_is.iter().for_each(|w| eprintln!("warning: {w}"));
         let root = root.clone();
         let provider =
             splice_audio::source::MediaProvider::new(move |m| splice_engine::resolve_media(m, root.as_deref()))
@@ -649,10 +651,11 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
         Err(splice_engine::EngineError::Cancelled) => return Err(cancelled()),
         other => other?,
     };
-    let warnings: Vec<String> = handed.iter().flat_map(|h| h.warnings()).chain(as_it_is).collect();
+    let mut warnings: Vec<String> = handed.iter().flat_map(|h| h.warnings()).collect();
     for w in &warnings {
         eprintln!("warning: {w}");
     }
+    warnings.extend(as_it_is);
     let mut full = serde_json::to_value(&report).unwrap_or_default();
     full["warnings"] = warnings.into();
     if let Some(file) = report_to {

@@ -93,6 +93,12 @@ pub fn tools() -> Vec<Tool> {
                     ("true_peak", number(-9.0, 0.0, "Its peaks' limit, dBTP; -1 unless given.")),
                     ("burn_captions", flag("Make the captions part of the picture.")),
                     (
+                        "as_recorded",
+                        flag(
+                            "Clips whose separated sound is not worked out are heard as recorded. Only if the user wants that.",
+                        ),
+                    ),
+                    (
                         "caption_files",
                         list(choice(&["srt", "vtt"], "A kind."), 1, 2, "Caption files beside the video."),
                     ),
@@ -158,6 +164,9 @@ fn named(a: &Value) -> String {
     add("loudness", " LUFS");
     if a["burn_captions"] == true {
         parts.push("captions in the picture".into());
+    }
+    if a["as_recorded"] == true {
+        parts.push("sound that is not separated yet as it was recorded".into());
     }
     let to = if a["path"].is_string() { shown(&a["path"]) } else { "a file beside the project".into() };
     format!("{} to {to}", parts.join(", "))
@@ -246,8 +255,9 @@ fn export_video(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         true => s.path.display().to_string(),
         false => format!("{}, beside the project", s.path.file_name().unwrap_or_default().to_string_lossy()),
     };
+    let as_recorded = a["as_recorded"] == true;
     if !crate::encoders::may_be_missing(&s.preset) {
-        return Ok(Did::Said(queue(app, s, &to, None)?));
+        return Ok(Did::Said(queue(app, s, &to, as_recorded, None)?));
     }
     // (Finding an encoder opens it, which can take seconds.)
     let ((tx, rx), wake) = (channel(), app.agent.wake());
@@ -268,13 +278,52 @@ fn export_video(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         rx,
         Box::new(move |app| {
             let with = with.lock().unwrap_or_else(|e| e.into_inner()).take();
-            queue(app, s, &to, with)
+            queue(app, s, &to, as_recorded, with)
         }),
     ))
 }
 
+/// Refuses an export that would hear clips as they were recorded although their levels were set. (It would
+/// run before their parts are worked out: that waits for exports.)
+fn not_separated(app: &mut SpliceApp, s: &ExportSettings) -> Result<(), String> {
+    let lacking = app.separated_not_ready(s);
+    let Some((first, _)) = lacking.first() else { return Ok(()) };
+    let p = app.doc.project();
+    let mut ids: Vec<String> = Vec::new();
+    let mut nested = false;
+    for id in lacking.iter().flat_map(|(h, _)| &h.clips) {
+        match p.clip(id) {
+            Some(_) if ids.contains(&id.to_string()) => {}
+            Some(_) => ids.push(id.to_string()),
+            None => nested = true,
+        }
+    }
+    let mut what = format!(
+        "Nothing was exported: separated sound is not worked out yet, of “{}” among others, and would be heard as it was recorded.",
+        first.media.name
+    );
+    if lacking.iter().all(|(h, _)| h.media.name == first.media.name) {
+        what = what.replace(" among others", "");
+    }
+    if !ids.is_empty() {
+        let more = if ids.len() > 100 { format!(" and {} more", ids.len() - 100) } else { String::new() };
+        what +=
+            &format!(" First call separate_sound with these clips: {}{more}.", ids[..ids.len().min(100)].join(", "));
+    }
+    if nested {
+        what += " Clips in a nested sequence lack theirs: open that, and call separate_sound for them there.";
+    }
+    Err(what + " Then export again. Only if the user wants those clips as they were recorded: as_recorded.")
+}
+
 /// Puts an export into the queue; what the model is told of it.
-fn queue(app: &mut SpliceApp, s: ExportSettings, to: &str, encoder: Option<String>) -> Result<String, String> {
+fn queue(
+    app: &mut SpliceApp,
+    s: ExportSettings,
+    to: &str,
+    as_recorded: bool,
+    encoder: Option<String>,
+) -> Result<String, String> {
     let p = app.doc.project();
     let (w, h) = s.size.unwrap_or((p.width, p.height));
     let mut v = json!({
@@ -296,8 +345,8 @@ fn queue(app: &mut SpliceApp, s: ExportSettings, to: &str, encoder: Option<Strin
     } else {
         "It goes on by itself.".into()
     };
-    if let Some(what) = app.separated_not_ready(&s) {
-        v["separatedSound"] = format!("{what} separate_sound with the same clips works it out.").into();
+    if !as_recorded {
+        not_separated(app, &s)?;
     }
     app.queue_export(s)?;
     v["id"] = json!(app.queue.jobs.last().map(|j| j.id));

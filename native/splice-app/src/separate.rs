@@ -6,7 +6,7 @@
 //! is in the file ([`splice_audio::parts`]). Until they are there a clip is heard as it is. The work waits
 //! while something plays or is exported, can be stopped, and goes on where it was.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -15,10 +15,10 @@ use std::time::{Duration, Instant};
 
 use splice_audio::parts::{self, Heard, Kept, Store};
 use splice_audio::source::{MediaProvider, SourceProvider as _};
-use splice_model::ClipId;
 use splice_model::edit::project_ops::{self as po, ClipSound};
-use splice_model::schema::{Clip, Media, MediaKind};
+use splice_model::schema::{Clip, Media};
 use splice_model::separate::{SILENT, Separate, SeparateInto};
+use splice_model::{ClipId, Time, ValidProject};
 use splice_models::sound::Separate as Net;
 use splice_models::{Content, packs, stems::Stems, voice::Voice};
 
@@ -34,8 +34,9 @@ pub enum Do {
     Set(Vec<(ClipId, Option<Separate>)>),
     /// Work out what these hear and is not there.
     Work(Vec<ClipId>),
-    /// The same for all clips.
-    WorkAll,
+    /// The same for what a mix of this range hears at another level than 0 dB (`None`: all of it). A clip
+    /// whose file is not here is left out.
+    WorkHeard(Range),
     /// Stop working. What is done is kept.
     Stop,
     /// Delete the parts of what this clip plays,
@@ -89,15 +90,30 @@ pub(crate) fn first(into: SeparateInto) -> Separate {
 /// What is heard of a file, and where that is.
 pub(crate) type Stretch = (Heard, PathBuf);
 
-/// A stretch of a file to be worked out.
+/// How much is worked out before and after what is heard, seconds: a clip can be trimmed a little longer
+/// without working again. Nothing counts on it: whether all is there is asked of what is heard.
+const TO_TRIM: f64 = 5.0;
+
+/// The blocks a stretch is worked out in.
+fn with_trim(h: &Heard) -> std::ops::Range<i64> {
+    let end = Some(h.media.duration.as_secs_f64()).filter(|e| *e > 0.0).unwrap_or(f64::MAX);
+    parts::blocks(parts::grid(h.into), h.from - TO_TRIM, (h.to + TO_TRIM).min(end).max(h.to))
+}
+
+/// Which parts: a file's, whether its times count from its first picture, and into what.
+type Key = (PathBuf, bool, SeparateInto);
+
+fn key((h, file): &Stretch) -> Key {
+    (file.clone(), h.picture(), h.into)
+}
+
+/// The blocks of a file to be worked out.
 #[derive(Clone)]
 struct Work {
     id: u64,
     media: Arc<Media>,
-    file: PathBuf,
-    into: SeparateInto,
-    from: f64,
-    to: f64,
+    of: Key,
+    blocks: BTreeSet<i64>,
 }
 
 struct Now {
@@ -137,66 +153,80 @@ impl Shared {
     }
 }
 
-/// What of a stretch is there.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// What is there of a file.
+#[derive(Debug, Default, PartialEq)]
 pub struct Look {
-    /// Blocks that are missing, of how many.
-    pub missing: usize,
-    pub of: usize,
-    /// How large the parts of the file are, and all there are.
+    pub there: BTreeSet<i64>,
+    /// How large its parts are, and all there are.
     pub bytes: u64,
     pub all: u64,
 }
 
-/// The file, whether it is of pictures, into what, and milliseconds from and to.
-type Key = (PathBuf, bool, SeparateInto, i64, i64);
+impl Look {
+    /// How many of a stretch's blocks are missing, of how many.
+    pub fn missing(&self, h: &Heard) -> (usize, usize) {
+        (h.blocks().filter(|n| !self.there.contains(n)).count(), h.blocks().count())
+    }
+}
 
-/// Looks at the disk beside the interface.
+/// What was seen (`None`: its file cannot be read), and when that look began.
+type Seen = HashMap<Key, (Option<Arc<Look>>, Instant)>;
+
+/// Looks at the disk beside the interface, once for each file however many clips play it.
 struct Looks {
     ask: Option<Sender<Key>>,
-    known: Arc<Mutex<HashMap<Key, Option<Look>>>>,
-    asked: HashMap<Key, Instant>,
+    /// What is known stays until it is seen again. What is asked for is not asked for twice.
+    seen: Arc<Mutex<(Seen, HashSet<Key>)>>,
+    /// What was seen before this may be otherwise now.
+    since: Instant,
 }
 
 impl Looks {
-    fn new(store: Store) -> Looks {
+    /// `gate`: who holds it holds the looks back.
+    fn new(store: Store, gate: Arc<Mutex<()>>) -> Looks {
         let (ask, asks) = channel::<Key>();
-        let known: Arc<Mutex<HashMap<Key, Option<Look>>>> = Arc::default();
-        let found = known.clone();
+        let seen: Arc<Mutex<(Seen, HashSet<Key>)>> = Arc::default();
+        let found = seen.clone();
         let run = move || {
+            let mut all: Option<(u64, Instant)> = None;
             while let Ok(key) = asks.recv() {
+                drop(gate.lock());
+                let began = Instant::now();
                 let look = store.of_file(&key.0, key.1, key.2).ok().map(|kept| {
-                    let blocks = kept.blocks(key.3 as f64 / 1000.0, key.4 as f64 / 1000.0);
-                    let of = blocks.clone().count();
-                    Look { missing: kept.missing(blocks).len(), of, bytes: kept.bytes(), all: store.bytes() }
+                    let (there, bytes) = (kept.there(), kept.bytes());
+                    let all = *all.take_if(|a| a.1.elapsed() < AGAIN).get_or_insert_with(|| (store.bytes(), began));
+                    Arc::new(Look { there, bytes, all: all.0.max(bytes) })
                 });
-                found.lock().unwrap_or_else(|e| e.into_inner()).insert(key, look);
+                let mut seen = found.lock().unwrap_or_else(|e| e.into_inner());
+                seen.1.remove(&key);
+                seen.0.insert(key, (look, began));
             }
         };
         let spawned = std::thread::Builder::new().name("splice-parts-look".into()).spawn(run);
-        Looks { ask: spawned.is_ok().then_some(ask), known, asked: HashMap::new() }
+        Looks { ask: spawned.is_ok().then_some(ask), seen, since: Instant::now() }
+    }
+
+    /// What is seen from now on counts.
+    fn again(&mut self) {
+        self.since = Instant::now();
     }
 
     /// What was last seen of it (`Some(None)`: its file cannot be read); it is looked at again after a while.
-    fn at(&mut self, key: Key, ctx: &egui::Context) -> Option<Option<Look>> {
-        const AGAIN: Duration = Duration::from_secs(1);
-        let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
-        if self.asked.len() > 500 {
-            self.asked.clear();
-            known.clear();
+    fn at(&mut self, key: Key, ctx: &egui::Context) -> Option<Option<Arc<Look>>> {
+        let Some(ask) = &self.ask else { return Some(None) };
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let known = seen.0.get(&key).cloned();
+        let old = known.as_ref().is_none_or(|(_, began)| began.elapsed() > AGAIN || *began < self.since);
+        if old && seen.1.insert(key.clone()) {
+            let _ = ask.send(key);
         }
-        let seen = known.get(&key).copied();
-        drop(known);
-        if self.asked.get(&key).is_none_or(|t| t.elapsed() > AGAIN) {
-            self.asked.insert(key.clone(), Instant::now());
-            if let Some(a) = &self.ask {
-                let _ = a.send(key);
-            }
-        }
-        ctx.request_repaint_after(if seen.is_none() { Duration::from_millis(50) } else { AGAIN });
-        seen
+        ctx.request_repaint_after(if known.is_none() { Duration::from_millis(50) } else { AGAIN });
+        known.map(|(look, _)| look)
     }
 }
+
+/// How long what was seen on the disk is taken for true.
+const AGAIN: Duration = Duration::from_secs(1);
 
 /// A tool that waits for its works.
 struct Waiter {
@@ -205,15 +235,36 @@ struct Waiter {
     works: Vec<u64>,
 }
 
+/// What a tool is told whose work ended before all was there. Its levels stay.
+fn not_all(why: &str) -> String {
+    format!(
+        "The levels are set, but the sound is not all separated: {why} Where it is not, the clips are heard as they were recorded. The same call goes on with it."
+    )
+}
+
+/// From when to when, on the timeline (`None`: all of it).
+pub type Range = Option<(Time, Time)>;
+
+/// What a mix of a range hears, and what a clip hears, of the project it was asked of.
+#[derive(Default)]
+struct Known {
+    range: Option<(ValidProject, Range, Arc<Vec<Heard>>)>,
+    clip: Option<(ValidProject, Clip, Arc<Vec<Heard>>)>,
+}
+
 pub struct State {
     store: Store,
     shared: Arc<Shared>,
     over: (Sender<Ended>, Receiver<Ended>),
     looks: Looks,
+    known: Known,
     tools: Vec<Waiter>,
     last: u64,
+    /// (Tests.)
     #[doc(hidden)]
     pub net: Open,
+    #[doc(hidden)]
+    pub gate: Arc<Mutex<()>>,
 }
 
 impl Drop for State {
@@ -224,10 +275,12 @@ impl Drop for State {
 
 impl State {
     pub fn new(folder: PathBuf) -> State {
-        let store = Store::new(folder);
+        let (store, gate) = (Store::new(folder), Arc::default());
         State {
-            looks: Looks::new(store.clone()),
+            looks: Looks::new(store.clone(), Arc::clone(&gate)),
+            gate,
             store,
+            known: Known::default(),
             shared: Arc::default(),
             over: channel(),
             tools: Vec::new(),
@@ -262,7 +315,8 @@ impl State {
     /// Another project opens: what is worked out was asked for in the one before.
     pub(crate) fn leave(&mut self) {
         self.stop(|_| true);
-        self.looks.asked.clear();
+        self.known = Known::default();
+        self.looks.again();
     }
 
     /// Stops those works of which `which` says so.
@@ -279,19 +333,26 @@ impl State {
             t.works.retain(|w| !which(*w));
             if t.works.len() < before {
                 t.works.clear();
-                let _ = t.tell.send(Err("It was stopped. What is separated so far is kept.".into()));
+                let _ = t.tell.send(Err(not_all("It was stopped. What is separated so far is kept.")));
             }
         }
         self.tools.retain(|t| !t.works.is_empty());
     }
 
-    /// Puts stretches of files in the queue; their numbers.
-    fn work(&mut self, stretches: Vec<Stretch>, models: PathBuf) -> Result<Vec<u64>, String> {
+    /// Puts what is heard of files in the queue, one work for each; their numbers.
+    fn work(&mut self, stretches: &[Stretch], models: PathBuf) -> Result<Vec<u64>, String> {
+        let mut wanted: Vec<Work> = Vec::new();
+        for s in stretches {
+            let (of, blocks) = (key(s), with_trim(&s.0));
+            match wanted.iter_mut().find(|w| w.of == of) {
+                Some(w) => w.blocks.extend(blocks),
+                None => wanted.push(Work { id: 0, media: s.0.media.clone(), of, blocks: blocks.collect() }),
+            }
+        }
         let mut q = self.shared.lock();
         let mut ids = Vec::new();
-        for (h, file) in stretches {
-            let into = h.separate.into;
-            let holds = |w: &&Work| w.file == file && w.into == into && w.from <= h.from && w.to >= h.to;
+        for work in wanted {
+            let holds = |w: &&Work| w.of == work.of && w.blocks.is_superset(&work.blocks);
             // (One that is told to stop does not get there.)
             let now = q.now.as_ref().filter(|n| !n.stop.load(Ordering::Relaxed)).map(|n| &n.work);
             if let Some(there) = now.into_iter().chain(&q.works).find(holds) {
@@ -300,7 +361,7 @@ impl State {
             }
             self.last += 1;
             ids.push(self.last);
-            q.works.push_back(Work { id: self.last, media: h.media, file, into, from: h.from, to: h.to });
+            q.works.push_back(Work { id: self.last, ..work });
         }
         if q.runs || q.works.is_empty() {
             return Ok(ids);
@@ -320,6 +381,7 @@ impl State {
 fn run(shared: &Shared, store: &Store, models: &Path, open: Open, tell: &Sender<Ended>) {
     // (Before the net is opened: its threads take after this one.)
     splice_media::proxy::give_way();
+    let _working = store.working();
     let mut net = None;
     loop {
         let (work, stop) = {
@@ -350,26 +412,27 @@ fn one(
     stop: &AtomicBool,
 ) -> Over {
     let unread = |e: &dyn std::fmt::Display| format!("“{}” cannot be read: {e}", w.media.name);
-    let content = Content::of(&w.file).map_err(|e| unread(&e))?;
-    let kept = store.of_content(&content, w.media.kind == MediaKind::Video, w.into);
-    let blocks = kept.blocks(w.from, w.to);
+    let (file, picture, into) = &w.of;
+    let content = Content::of(file).map_err(|e| unread(&e))?;
+    let kept = store.of_content(&content, *picture, *into);
+    let blocks = w.blocks.iter().copied();
     if kept.missing(blocks.clone()).is_empty() {
         return Ok(());
     }
     shared.wait(stop);
-    let file = w.file.clone();
-    let provider = MediaProvider::new(move |_| Some(file.clone()));
+    let from = file.clone();
+    let provider = MediaProvider::new(move |_| Some(from.clone()));
     let mut sound = provider
         .open(&w.media, None, kept.grid().rate)
         .map_err(|e| unread(&e))?
         .ok_or_else(|| format!("“{}” has no sound.", w.media.name))?;
-    if net.as_ref().is_none_or(|(into, _)| *into != w.into) {
+    if net.as_ref().is_none_or(|(open, _)| open != into) {
         // (The one before goes first: both would be in memory.)
         *net = None;
-        *net = Some((w.into, open(w.into)?));
+        *net = Some((*into, open(*into)?));
     }
     let Some((_, net)) = net else { return Err("There is no such model.".into()) };
-    let same = || Content::of(&w.file).is_ok_and(|c| c.is(&content));
+    let same = || Content::of(file).is_ok_and(|c| c.is(&content));
     let mut tell = |done, of| {
         if let Some(now) = shared.lock().now.as_mut() {
             (now.done, now.of) = (done, of);
@@ -387,27 +450,30 @@ impl SpliceApp {
         match what {
             Do::Into(ids, into) => {
                 let set = self.to_separate(&ids, into)?;
-                if !self.has_pack(pack(into), Command::Separate(Do::Into(ids, into))) {
-                    return Ok(());
-                }
                 let p = self.doc.project();
                 let of = |(id, s): &(ClipId, Option<Separate>)| {
                     Some(Clip { separate: s.clone(), ..(**p.clip(id)?).clone() })
                 };
-                let stretches = self.heard_files(&set.iter().filter_map(of).collect::<Vec<_>>())?;
+                let (here, gone) = self.heard_files(&set.iter().filter_map(of).collect::<Vec<_>>())?;
+                let lacking = self.lacking(here);
+                if !lacking.is_empty() && !self.has_pack(pack(into), Command::Separate(Do::Into(ids, into))) {
+                    return Ok(());
+                }
                 self.set_separate(set)?;
-                self.work_out(stretches).map(drop)
+                self.begin(lacking, gone)
             }
             Do::Set(set) => self.set_separate(set),
             Do::Work(ids) => {
                 let p = self.doc.project();
                 let clips: Vec<Clip> = ids.iter().filter_map(|id| p.clip(id)).map(|c| (**c).clone()).collect();
-                let stretches = self.heard_files(&clips)?;
-                self.work_with_packs(stretches, Do::Work(ids))
+                let heard = self.heard_files(&clips)?;
+                self.begin_with_packs(heard, Do::Work(ids))
             }
-            Do::WorkAll => {
-                let stretches = self.files_of(parts::heard(self.doc.project(), None, parts::AROUND))?;
-                self.work_with_packs(stretches, Do::WorkAll)
+            Do::WorkHeard(range) => {
+                let mut heard = parts::heard(self.doc.project(), range).map_err(|e| e.to_string())?;
+                heard.retain(|h| h.levels);
+                let heard = self.files_of(heard)?;
+                self.begin_with_packs(heard, Do::WorkHeard(range))
             }
             Do::Stop => {
                 if self.separate.busy() {
@@ -418,13 +484,13 @@ impl SpliceApp {
             }
             Do::Clear(id) => {
                 let clip = self.doc.project().clip(&id).map(|c| (**c).clone());
-                for s in self.heard_files(clip.as_slice())? {
-                    if self.separate.shared.lock().now.as_ref().is_some_and(|n| n.work.file == s.1) {
+                for s in self.heard_files(clip.as_slice())?.0 {
+                    if self.separate.shared.lock().now.as_ref().is_some_and(|n| n.work.of.0 == s.1) {
                         return Err(format!("“{}” is being separated. Stop that first.", s.0.media.name));
                     }
                     self.kept(&s).map_or(Ok(()), |k| k.clear()).map_err(|e| e.to_string())?;
                 }
-                self.separate.looks.asked.clear();
+                self.separate.looks.again();
                 Ok(())
             }
             Do::ClearAll => {
@@ -432,7 +498,7 @@ impl SpliceApp {
                     return Err("Sound is being separated. Stop that first.".into());
                 }
                 self.separate.store.clear().map_err(|e| e.to_string())?;
-                self.separate.looks.asked.clear();
+                self.separate.looks.again();
                 Ok(())
             }
         }
@@ -440,8 +506,7 @@ impl SpliceApp {
 
     /// Why a clip's sound cannot be taken apart, if so.
     pub(crate) fn why_not_separate(&self, c: &Clip) -> Option<&'static str> {
-        let m = self.doc.project().media_of(c);
-        if m.is_some_and(|m| m.nested_project.is_some()) {
+        if splice_model::editorial::plays_sequence(self.doc.project(), c) {
             Some("It is a nested sequence: open it, and separate the clips in it.")
         } else if !self.sounds(c) {
             Some("It has no sound of its own.")
@@ -478,41 +543,93 @@ impl SpliceApp {
         .map(drop)
     }
 
-    /// What clips hear with some seconds around it, and the files that is in.
-    pub(crate) fn heard_files(&self, clips: &[Clip]) -> Result<Vec<Stretch>, String> {
-        let p = self.doc.project();
-        self.files_of(clips.iter().flat_map(|c| parts::heard_by(p, c, parts::AROUND)).collect())
+    /// What clips hear as they are given here, and the files that is in; and the names of files that are not
+    /// here, unless it is all of them.
+    pub(crate) fn heard_files(&self, clips: &[Clip]) -> Result<(Vec<Stretch>, Vec<String>), String> {
+        self.files_of(parts::heard_by(self.doc.project(), clips).map_err(|e| e.to_string())?)
     }
 
-    fn files_of(&self, heard: Vec<Heard>) -> Result<Vec<Stretch>, String> {
-        let find = |h: Heard| {
-            let file =
-                self.proxies.view().find(&h.media, self.doc.base_dir()).ok_or_else(|| {
-                    format!("The file of “{}” is not here: its sound cannot be separated.", h.media.name)
-                })?;
-            Ok((h, file.path))
+    fn files_of(&self, heard: Vec<Heard>) -> Result<(Vec<Stretch>, Vec<String>), String> {
+        let mut files: HashMap<String, Option<PathBuf>> = HashMap::new();
+        let (mut here, mut gone) = (Vec::new(), Vec::new());
+        for h in heard {
+            let find = |m: &Media| self.proxies.view().find(m, self.doc.base_dir()).map(|f| f.path);
+            match files.entry(h.media.id.to_string()).or_insert_with(|| find(&h.media)) {
+                Some(f) => here.push((h, f.clone())),
+                None if gone.contains(&h.media.name) => {}
+                None => gone.push(h.media.name.clone()),
+            }
+        }
+        match gone.first() {
+            Some(name) if here.is_empty() => {
+                Err(format!("The file of “{name}” is not here: its sound cannot be separated."))
+            }
+            _ => Ok((here, gone)),
+        }
+    }
+
+    /// Those of which something that is heard is not worked out (looks at the disk, once for each file).
+    pub(crate) fn lacking(&self, stretches: Vec<Stretch>) -> Vec<Stretch> {
+        let mut there: HashMap<Key, BTreeSet<i64>> = HashMap::new();
+        let mut lacks = |s: &Stretch| {
+            let of = there.entry(key(s)).or_insert_with(|| self.kept(s).map(|k| k.there()).unwrap_or_default());
+            s.0.blocks().any(|n| !of.contains(&n))
         };
-        heard.into_iter().map(find).collect()
+        stretches.into_iter().filter(|s| lacks(s)).collect()
     }
 
-    /// Works stretches out once the packs that takes are there; `again`: what is run then.
-    fn work_with_packs(&mut self, stretches: Vec<Stretch>, again: Do) -> Result<(), String> {
+    /// How many seconds of sound the net works through for `lacking`, and how much that takes on the disk at
+    /// most.
+    pub(crate) fn cost(&self, lacking: &[Stretch]) -> (f64, u64) {
+        let mut blocks: HashMap<Key, (BTreeSet<i64>, usize)> = HashMap::new();
+        for s in lacking {
+            let channels = s.0.media.audio_channels.map_or(2, |n| n as usize);
+            blocks.entry(key(s)).or_insert_with(|| (BTreeSet::new(), channels)).0.extend(with_trim(&s.0));
+        }
+        blocks.iter().fold((0.0, 0), |(seconds, bytes), ((.., into), (blocks, channels))| {
+            let grid = parts::grid(*into);
+            let long = (blocks.len() * grid.step) as f64 / f64::from(grid.rate);
+            (seconds + long, bytes + parts::size(grid, blocks.len(), *channels))
+        })
+    }
+
+    /// Works out what is lacking once the packs that takes are there; `again`: what is run then.
+    fn begin_with_packs(&mut self, (here, gone): (Vec<Stretch>, Vec<String>), again: Do) -> Result<(), String> {
+        let lacking = self.lacking(here);
         for into in [SeparateInto::Voice, SeparateInto::Music] {
-            let some = stretches.iter().any(|(h, _)| h.separate.into == into);
+            let some = lacking.iter().any(|(h, _)| h.into == into);
             if some && !self.has_pack(pack(into), Command::Separate(again.clone())) {
                 return Ok(());
             }
         }
-        self.work_out(stretches).map(drop)
+        self.begin(lacking, gone)
+    }
+
+    /// Works out what is lacking, and says what that takes and which files are left out.
+    fn begin(&mut self, lacking: Vec<Stretch>, gone: Vec<String>) -> Result<(), String> {
+        let mut said = Vec::new();
+        if !lacking.is_empty() {
+            self.work_out(&lacking)?;
+            let size = crate::separate_ui::megabytes(self.cost(&lacking).1);
+            said.push(format!("The separated parts take up to {size} on the disk."));
+        }
+        if !gone.is_empty() {
+            let names: Vec<String> = gone.iter().map(|n| format!("“{n}”")).collect();
+            said.push(format!("Not here, and so left out: {}.", names.join(", ")));
+        }
+        if !said.is_empty() {
+            self.notify(said.join(" "));
+        }
+        Ok(())
     }
 
     /// Works out what is not there; the numbers of the works.
-    fn work_out(&mut self, stretches: Vec<Stretch>) -> Result<Vec<u64>, String> {
+    fn work_out(&mut self, stretches: &[Stretch]) -> Result<Vec<u64>, String> {
         self.separate.work(stretches, self.models.folder().to_path_buf())
     }
 
     /// The same for a tool: how it ended comes for as long as what it is given with is kept.
-    pub(crate) fn work_out_for_tool(&mut self, stretches: Vec<Stretch>) -> Result<(Receiver<Over>, Arc<()>), String> {
+    pub(crate) fn work_out_for_tool(&mut self, stretches: &[Stretch]) -> Result<(Receiver<Over>, Arc<()>), String> {
         let works = self.work_out(stretches)?;
         let ((tell, rx), waits) = (channel(), Arc::new(()));
         if works.is_empty() {
@@ -525,27 +642,47 @@ impl SpliceApp {
 
     /// Where the parts of a stretch are kept (looks at the disk).
     fn kept(&self, (h, file): &Stretch) -> Option<Kept> {
-        self.separate.store.of_file(file, h.media.kind == MediaKind::Video, h.separate.into).ok()
+        self.separate.store.of_file(file, h.picture(), h.into).ok()
     }
 
-    /// Whether all of these is worked out,
-    pub(crate) fn are_there(&self, stretches: &[Stretch]) -> bool {
-        let there = |s: &Stretch| self.kept(s).is_some_and(|k| k.missing(k.blocks(s.0.from, s.0.to)).is_empty());
-        stretches.iter().all(there)
-    }
-
-    /// and how large the parts of their files are.
+    /// How large the parts of these files are.
     pub(crate) fn parts_size(&self, stretches: &[Stretch]) -> u64 {
-        let of = |s: &Stretch| Some(((s.1.clone(), s.0.separate.into), self.kept(s)?.bytes()));
-        stretches.iter().filter_map(of).collect::<HashMap<_, _>>().values().sum()
+        let files: HashMap<Key, &Stretch> = stretches.iter().map(|s| (key(s), s)).collect();
+        files.values().filter_map(|s| Some(self.kept(s)?.bytes())).sum()
     }
 
-    /// What of a stretch is there, as it was last seen (`None`: not known yet; `Some(None)`: no file).
-    pub(crate) fn look_at(&mut self, h: &Heard, ctx: &egui::Context) -> Option<Option<Look>> {
+    /// What is there of a stretch's file, as it was last seen (`None`: not known yet; `Some(None)`: no file).
+    pub(crate) fn look_at(&mut self, h: &Heard, ctx: &egui::Context) -> Option<Option<Arc<Look>>> {
         let Some(file) = self.media_files.file(&h.media, self.doc.base_dir())? else { return Some(None) };
-        let ms = |s: f64| (s * 1000.0).round() as i64;
-        let key = (file.path, h.media.kind == MediaKind::Video, h.separate.into, ms(h.from), ms(h.to));
-        self.separate.looks.at(key, ctx)
+        self.separate.looks.at((file.path, h.picture(), h.into), ctx)
+    }
+
+    /// What a mix of `range` hears of separated clips. (Of one that cannot be mixed nothing: the mix says why.)
+    pub(crate) fn heard_in(&mut self, range: Range) -> Arc<Vec<Heard>> {
+        let p = self.doc.project();
+        if let Some((of, r, heard)) = &self.separate.known.range
+            && ValidProject::ptr_eq(of, p)
+            && *r == range
+        {
+            return heard.clone();
+        }
+        let heard = Arc::new(parts::heard(p, range).unwrap_or_default());
+        self.separate.known.range = Some((p.clone(), range, heard.clone()));
+        heard
+    }
+
+    /// What `clip` hears, as it is given here.
+    pub(crate) fn heard_of(&mut self, clip: &Clip) -> Arc<Vec<Heard>> {
+        let p = self.doc.project();
+        if let Some((of, c, heard)) = &self.separate.known.clip
+            && ValidProject::ptr_eq(of, p)
+            && c == clip
+        {
+            return heard.clone();
+        }
+        let heard = Arc::new(parts::heard_by(p, std::slice::from_ref(clip)).unwrap_or_default());
+        self.separate.known.clip = Some((p.clone(), clip.clone(), heard.clone()));
+        heard
     }
 
     /// Each frame: what is worked on waits or goes on, and what is done is told.
@@ -568,7 +705,7 @@ impl SpliceApp {
         }
         let mut said = None;
         while let Ok((id, name, over)) = s.over.1.try_recv() {
-            s.looks.asked.clear();
+            s.looks.again();
             ctx.request_repaint();
             let mut tools = false;
             for t in s.tools.iter_mut().filter(|t| t.works.contains(&id)) {
@@ -576,7 +713,7 @@ impl SpliceApp {
                 t.works.retain(|w| *w != id);
                 if over.is_err() || t.works.is_empty() {
                     t.works.clear();
-                    let _ = t.tell.send(over.clone());
+                    let _ = t.tell.send(over.clone().map_err(|e| not_all(&e)));
                 }
             }
             s.tools.retain(|t| !t.works.is_empty());
@@ -587,5 +724,27 @@ impl SpliceApp {
         if let Some(why) = said {
             self.notify_failure(why);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// However many files are looked for, each is asked for once at a time, and what is known stays.
+    #[test]
+    fn hundreds_of_files_are_looked_for_once_each_and_stay_known() {
+        let mut looks = Looks::new(Store::new("not/there"), Arc::default());
+        let ctx = egui::Context::default();
+        let key = |i: usize| (PathBuf::from(format!("not/there/{i}.wav")), false, SeparateInto::Voice);
+        let end = Instant::now() + Duration::from_secs(20);
+        let all = |looks: &mut Looks| (0..700).filter(|i| looks.at(key(*i), &ctx).is_some()).count();
+        while all(&mut looks) < 700 {
+            assert!(Instant::now() < end, "they are never all known");
+            assert!(looks.seen.lock().unwrap().1.len() <= 700);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        looks.again();
+        assert!((0..50).all(|_| all(&mut looks) == 700));
     }
 }

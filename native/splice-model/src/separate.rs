@@ -105,12 +105,18 @@ impl Separate {
     }
 }
 
+/// Whether `separate` of a clip in the reference's form is heard: one with every part at 0 dB is not.
+pub fn heard(separate: &Value) -> bool {
+    plain_object(Some(separate)).is_some()
+        && serde_json::from_value::<Separate>(separate.clone()).is_ok_and(|s| s.is_heard())
+}
+
 /// What an exchange report says of a clip's separated sound, after the clip's name (`None`: the clip,
 /// in the reference's form, has none that is heard).
 pub fn not_carried(clip: &Value) -> Option<&'static str> {
-    let s = get(clip, "separate").filter(|s| plain_object(Some(s)).is_some())?;
-    let s: Separate = serde_json::from_value(s.clone()).ok()?;
-    s.is_heard().then_some("the levels of its separated sound (voice, music, noise) are not carried: it has all of it.")
+    get(clip, "separate")
+        .is_some_and(heard)
+        .then_some("the levels of its separated sound (voice, music, noise) are not carried: it has all of it.")
 }
 
 /// Checks a clip's `separate`.

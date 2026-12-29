@@ -105,6 +105,32 @@ fn it_is_one_step_and_edits_carry_it() {
     assert_eq!(of(&paste(Attributes { sound: true, ..Default::default() }).unwrap(), "s"), Some(voice));
 }
 
+/// A nested sequence has no parts of its own, however it is reached: nothing would be heard of the levels.
+#[test]
+fn it_is_not_pasted_on_a_nested_sequence() {
+    let item = |id: &str, more: Value| {
+        let mut m = json!({"id": id, "name": id, "src": "", "type": "video", "duration": 8, "audioChannels": 2});
+        m.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        m
+    };
+    let nested = json!({"name": "in", "width": 1280, "height": 720, "fps": 25, "media": [], "clips": []});
+    let angles = |of: &str| json!({"multicam": {"angles": [{"mediaId": "m"}, {"mediaId": of}], "audioMode": "fixed", "audioAngle": 1}});
+    let clip = |id: &str, start: u32| json!({"id": id, "mediaId": id, "type": "video", "track": 1, "start": start, "duration": 2, "in": 0});
+    let mut first = clip("m", 0);
+    first["separate"] = all();
+    let file = json!({"name": "t", "width": 1280, "height": 720, "fps": 25,
+        "media": [item("m", json!({"path": "/m.mp4", "src": "/m.mp4"})), item("nest", json!({"nestedProject": nested})),
+            item("sub", json!({"parentMediaId": "nest", "subclipIn": 1, "subclipOut": 5})),
+            item("angle", angles("nest")), item("other", angles("m"))],
+        "clips": [first, clip("nest", 2), clip("sub", 4), clip("angle", 6), clip("other", 8)]});
+    let p = ValidProject::check(open_any(&file.to_string()).unwrap().project).unwrap();
+    let ids = ["nest", "sub", "angle", "other"].map(Into::into);
+    let set = copy_clips(&p, &["m".into()], false).unwrap();
+    let pasted = paste_attributes(&p, &set, &ids, Attributes { sound: true, ..Default::default() }, CTX);
+    let pasted = pasted.unwrap().unwrap();
+    assert_eq!(ids.map(|id| of(&pasted, &id).is_some()), [false, false, false, true]);
+}
+
 #[test]
 fn a_report_names_it_when_it_is_heard() {
     let says = |s: Value| not_carried(&json!({ "separate": s })).is_some();

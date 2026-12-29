@@ -276,6 +276,7 @@ fn set<'a>(key: &str, v: Option<&'a Json>) -> Option<&'a Json> {
         "audioTransition" => v.and_then(Json::as_str) == Some("auto"),
         "channelMap" => v.and_then(Json::as_str) == Some("stereo"),
         "lutIntensity" => v.and_then(Json::as_f64) == Some(100.0),
+        "separate" => !v.is_some_and(splice_model::separate::heard),
         _ => false,
     };
     v.filter(|_| !default)

@@ -13,7 +13,7 @@ use common::stand::{Form, Says, Stand, did, talk_to, told, try_call, until_idle}
 use egui::accesskit::Role;
 use egui::{Key, Modifiers};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable as _;
+use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use serde_json::json;
 use splice_app::app::SpliceApp;
 use splice_app::commands::{Command, SelectMode, SoundTarget};
@@ -98,10 +98,19 @@ fn separate(h: &H, id: &ClipId) -> Option<Separate> {
     h.state().doc.project().clip(id).unwrap().separate.clone()
 }
 
+/// The folders of parts, and how many blocks each has.
+fn parts_in(dir: &Path) -> Vec<(PathBuf, usize)> {
+    let all = std::fs::read_dir(dir.join("config/separated")).into_iter().flatten().flatten().map(|f| f.path());
+    let blocks = |f: &Path| {
+        std::fs::read_dir(f).unwrap().flatten().filter(|b| b.path().extension().is_some_and(|e| e == "part")).count()
+    };
+    all.filter(|f| f.is_dir()).map(|f| (f.clone(), blocks(&f))).collect()
+}
+
 /// Steps until a label that holds `words` is there, or is gone.
 fn until_label(h: &mut H, words: &str, there: bool) {
     for _ in 0..1000 {
-        if h.query_by_label_contains(words).is_some() == there {
+        if (h.query_all_by_label_contains(words).count() > 0) == there {
             return;
         }
         h.step();
@@ -191,10 +200,17 @@ fn a_voice_is_isolated_and_its_levels_set_in_the_inspector() {
     h.state_mut().dialog = Some(splice_app::dialogs::Dialog::Export(Box::new(s), None));
     until_label(&mut h, "The separated sound of “sound.wav”", true);
     shoot(&mut h, "separate-02-export");
-    h.state_mut().run(Command::Separate(Do::WorkAll)).unwrap();
+    h.state_mut().run(Command::Separate(Do::WorkHeard(None))).unwrap();
     step_until(&mut h, "the parts", |a| !a.separate.busy());
     until_label(&mut h, "The separated sound of", false);
     h.state_mut().dialog = None;
+    // What is worked out needs no model.
+    std::fs::remove_dir_all(dir.join("config/models")).unwrap();
+    h.state_mut().run(Command::Separate(Do::Set(vec![(id.clone(), None)]))).unwrap();
+    h.state_mut().run(Command::Separate(Do::Into(vec![id.clone()], SeparateInto::Voice))).unwrap();
+    h.run_steps(2);
+    assert!(separate(&h, &id).is_some() && h.query_by_label("Fetch “Voice”").is_none() && !h.state().separate.busy());
+    (0..2).for_each(|_| h.state_mut().run(Command::Action(splice_app::keymap::Action::Undo)).unwrap());
     // Undone to the start, it is a clip like any other.
     (0..3).for_each(|_| h.state_mut().run(Command::Action(splice_app::keymap::Action::Undo)).unwrap());
     assert!(separate(&h, &id).is_none());
@@ -234,16 +250,7 @@ fn the_work_is_stopped_waits_and_ends_with_its_project() {
     put(&dir, "voice");
     h.state_mut().separate.net = slow;
     HOLD.store(true, Ordering::Relaxed);
-    let parts = || {
-        let folder = std::fs::read_dir(dir.join("config/separated")).into_iter().flatten().flatten().next();
-        folder.map_or(0, |f| {
-            std::fs::read_dir(f.path())
-                .unwrap()
-                .flatten()
-                .filter(|f| f.path().extension().is_some_and(|e| e == "part"))
-                .count()
-        })
-    };
+    let parts = || parts_in(&dir).first().map_or(0, |f| f.1);
     h.state_mut().run(Command::Separate(Do::Into(vec![id.clone()], SeparateInto::Voice))).unwrap();
     step_until(&mut h, "the first block", |a| a.separate.progress().is_some_and(|p| p.1 > 0.3));
     assert!(h.state().separate.progress().unwrap().0.contains("“sound.wav”"));
@@ -315,7 +322,7 @@ fn the_assistant_separates_sound_and_sets_the_levels() {
         Form::Claude,
         vec![
             go(json!({ "into": "music", "voice": -60 })),
-            go(json!({ "drums": 3, "voice": -60 })),
+            go(json!({ "drums": 3, "voice": -60, "rest": -1 })),
             go(json!({ "into": "off" })),
             Says::Answer("Done.", vec![]),
         ],
@@ -325,7 +332,9 @@ fn the_assistant_separates_sound_and_sets_the_levels() {
     h.state_mut().tell_assistant("take the singer out", false).unwrap();
     let asked = until_idle(&mut h);
     assert!(
-        asked[0].contains("Separate a clip's sound into voice, drums, bass and the rest: Voice -60 dB"),
+        asked[0].contains(
+            "Separate a clip's sound into voice, drums, bass and the rest: Voice -60 dB. 29 seconds of sound are worked through first, which takes a while; the parts take up to 15 MB on the disk"
+        ),
         "{asked:?}"
     );
     let first: serde_json::Value = serde_json::from_str(&did(&stand, 0, 0)).unwrap();
@@ -358,12 +367,101 @@ fn a_nested_sequence_is_opened_to_separate_what_is_in_it() {
     let e = app.run(Command::Separate(Do::Into(vec![nest], SeparateInto::Voice))).unwrap_err();
     assert!(e.contains("nested sequence: open it"), "{e}");
     // The clip in it is one that an export hears.
-    let heard = splice_audio::parts::heard(app.doc.project(), None, 0.0);
-    assert!(heard.len() == 1 && heard[0].separate.level("rest") == -60.0, "{heard:?}");
-    // The assistant is told what the export will sound like.
-    let args = json!({ "format": "prores", "path": dir.join("out.mov") });
-    let told = try_call(&mut app, "export_video", &args).unwrap()["separatedSound"].to_string();
-    assert!(told.contains("“camera-a.mov” is not all worked out yet") && told.contains("separate_sound"), "{told}");
+    let heard = splice_audio::parts::heard(app.doc.project(), None).unwrap();
+    assert!(heard.len() == 1 && heard[0].levels, "{heard:?}");
+    // The assistant cannot export it so by mistake.
+    let mut args = json!({ "format": "prores", "path": dir.join("out.mov") });
+    let e = try_call(&mut app, "export_video", &args).unwrap_err();
+    assert!(e.contains("Nothing was exported") && e.contains("“camera-a.mov”"), "{e}");
+    assert!(e.contains("in a nested sequence lack theirs: open that") && !e.contains("these clips"), "{e}");
+    assert!(app.queue.jobs.is_empty());
+    app.run(Command::Action(splice_app::keymap::Action::Undo)).unwrap();
+    let e = try_call(&mut app, "export_video", &args).unwrap_err();
+    assert!(e.contains(&format!("First call separate_sound with these clips: {}.", ids[0])), "{e}");
+    assert!(app.queue.jobs.is_empty() && !e.contains("nested"), "{e}");
+    args["as_recorded"] = json!(true);
+    try_call(&mut app, "export_video", &args).unwrap();
+    assert_eq!(app.queue.jobs.len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Work that fails is told as what it is: the levels are set, and heard once the parts are there.
+#[test]
+fn the_assistant_hears_that_the_levels_stay_when_the_work_fails() {
+    let Some((mut h, dir, id)) = with_sound("separate-fails", TONE) else { return };
+    put(&dir, "voice");
+    h.state_mut().separate.net = broken;
+    let call = json!({ "clips": [id.to_string()], "into": "voice" });
+    let stand = Stand::start(
+        Form::Claude,
+        vec![Says::Answer("", vec![("separate_sound", call)]), Says::Answer("Done.", vec![])],
+    );
+    talk_to(h.state_mut(), &stand, Form::Claude);
+    h.state_mut().tell_assistant("only the voice", false).unwrap();
+    until_idle(&mut h);
+    let (said, failed) = told(&stand, 0, 0);
+    assert!(failed && said.contains("The levels are set, but the sound is not all separated"), "{said}");
+    assert!(separate(&h, &id).is_some());
+    // What is measured meanwhile is said to be measured without them.
+    let to = splice_audio::level::Target::Loudness(-16.0);
+    h.state_mut().run(Command::Sound(splice_app::sound_jobs::Do::Normalise { clips: vec![id], to })).unwrap();
+    let said = |a: &SpliceApp| a.status.as_ref().is_some_and(|s| s.text.contains("The clip is at -16"));
+    step_until(&mut h, "the level", said);
+    let said = h.state().status.as_ref().unwrap().text.clone();
+    assert!(said.contains("“sound.wav” is not all worked out yet") && said.contains("do this again"), "{said}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An interview in hundreds of cuts, with a file that is not here and one that is heard as it is: the Export
+/// dialog comes to an answer and stays with it, waits until it has one, and works out what the export lacks.
+#[test]
+fn the_export_dialog_answers_for_hundreds_of_clips_and_leaves_out_what_is_not_here() {
+    let Some((mut h, dir, _)) = with_sound("separate-many", TONE) else { return };
+    put(&dir, "voice");
+    std::fs::copy(dir.join("sound.wav"), dir.join("other.wav")).unwrap();
+    let at = |name: &str| dir.join(name).display().to_string();
+    let item = |id: &str, src: String| json!({"id": id, "name": format!("{id}.wav"), "type": "audio", "duration": 25, "audioChannels": 2, "src": src, "path": src});
+    let clip = |id: String, media: &str, start: usize, separate: serde_json::Value| json!({"id": id, "type": "audio", "mediaId": media, "track": -1, "start": start, "duration": 1, "in": start % 20, "separate": separate});
+    let voice = || json!({"into": "voice", "rest": -60});
+    let mut clips: Vec<_> = (0..600).map(|i| clip(format!("c{i}"), "sound", i, voice())).collect();
+    clips.push(clip("away".into(), "gone", 600, voice()));
+    clips.push(clip("plain".into(), "other", 601, json!({"into": "voice"})));
+    let p = json!({"name": "Cuts", "width": 320, "height": 180, "fps": 25, "clips": clips,
+        "media": [item("sound", at("sound.wav")), item("gone", at("gone.wav")), item("other", at("other.wav"))]});
+    let file = dir.join("cuts.splice.json");
+    std::fs::write(&file, p.to_string()).unwrap();
+    h.state_mut().dialog = None;
+    h.state_mut().run(Command::Open(file)).unwrap();
+    step_until(&mut h, "the project", |a| a.doc.project().clips.len() == 602);
+    let gate = h.state().separate.gate.clone();
+    let held = gate.lock().unwrap();
+    let s = ExportSettings::new("many", &dir);
+    h.state_mut().dialog = Some(splice_app::dialogs::Dialog::Export(Box::new(s), None));
+    h.step();
+    // Until there is an answer it cannot be started.
+    let off = |h: &H, name: &str| {
+        let button = h.query_by_role_and_label(Role::Button, name)?;
+        Some(button.accesskit_node().is_disabled())
+    };
+    let looks = |h: &H| h.query_by_label_contains("Looking whether").is_some();
+    step_until(&mut h, "the dialog", |a| a.dialog.is_some());
+    (0..20).for_each(|_| h.step());
+    assert_eq!((looks(&h), off(&h, "Export"), off(&h, "Add to queue")), (true, Some(true), Some(true)));
+    drop(held);
+    until_label(&mut h, "Looking whether", false);
+    until_label(&mut h, "The separated sound of “sound.wav” is not all worked out", true);
+    for _ in 0..30 {
+        h.step();
+        assert!(!looks(&h) && off(&h, "Export") == Some(false));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    click(&mut h, "Work it out");
+    let said = h.state().status.as_ref().unwrap().text.clone();
+    assert!(said.contains("Not here, and so left out: “gone.wav”") && said.contains("MB on the disk"), "{said}");
+    step_until(&mut h, "the parts", |a| !a.separate.busy());
+    until_label(&mut h, "The separated sound of", false);
+    let made = parts_in(&dir);
+    assert!(made.len() == 1 && made[0].1 == 3, "{made:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
