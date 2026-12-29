@@ -1320,17 +1320,25 @@ mod tests {
         assert_eq!(tries, 3);
     }
 
+    /// A software GPU, and the lock that lets one test at a time have one (see splice-render's
+    /// `tests/common`): it is dropped after the GPU.
+    fn alone_with_a_gpu() -> Option<(std::sync::MutexGuard<'static, ()>, Arc<splice_render::Gpu>)> {
+        static ONE: Mutex<()> = Mutex::new(());
+        let alone = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        match splice_render::Gpu::new(&splice_render::GpuOptions { software: true, ..Default::default() }) {
+            Ok(gpu) => Some((alone, Arc::new(gpu))),
+            Err(e) => {
+                assert!(std::env::var_os("SPLICE_TEST_REQUIRE_GPU").is_none_or(|v| v != "1"), "no software GPU: {e}");
+                None
+            }
+        }
+    }
+
     /// A frame that cannot be drawn while playing is counted as dropped, and one that is a
     /// playback's first starts its count: the numbers of the playback before do not stay.
     #[test]
     fn a_frame_that_fails_while_playing_is_counted_as_dropped() {
-        let gpu = match splice_render::Gpu::new(&splice_render::GpuOptions { software: true, ..Default::default() }) {
-            Ok(gpu) => Arc::new(gpu),
-            Err(e) => {
-                assert!(std::env::var_os("SPLICE_TEST_REQUIRE_GPU").is_none_or(|v| v != "1"), "no software GPU: {e}");
-                return;
-            }
-        };
+        let Some((_alone, gpu)) = alone_with_a_gpu() else { return };
         let options = egui_wgpu::RendererOptions::PREDICTABLE;
         let state = egui_kittest::wgpu::create_render_state(GpuContext::wgpu_setup(&gpu), options);
         let ctx = GpuContext::new(gpu.clone(), state);
@@ -1390,13 +1398,7 @@ mod tests {
     /// Automatic does not judge by them, whichever came first.
     #[test]
     fn unmade_frames_that_come_with_a_picture_do_not_count_against_the_resolution() {
-        let gpu = match splice_render::Gpu::new(&splice_render::GpuOptions { software: true, ..Default::default() }) {
-            Ok(gpu) => Arc::new(gpu),
-            Err(e) => {
-                assert!(std::env::var_os("SPLICE_TEST_REQUIRE_GPU").is_none_or(|v| v != "1"), "no software GPU: {e}");
-                return;
-            }
-        };
+        let Some((_alone, gpu)) = alone_with_a_gpu() else { return };
         let options = egui_wgpu::RendererOptions::PREDICTABLE;
         let state = egui_kittest::wgpu::create_render_state(GpuContext::wgpu_setup(&gpu), options);
         let ctx = GpuContext::new(gpu.clone(), state);
