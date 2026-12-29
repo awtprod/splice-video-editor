@@ -5,7 +5,9 @@
 //! to those. So that a shot has one scale: what is missing beside something that is there goes on
 //! from that, forwards or backwards; and what is missing between two that were worked out apart goes
 //! on from the earlier, and then the later is put on its scale ([`Worker::join`]). At a cut all of
-//! that begins anew.
+//! that begins anew. A few pictures in the middle of a shot that do not go on from it are a flash, which
+//! gets what was there before it, or a short shot of another place, which gets a scale of its own; the
+//! shot goes on behind them ([`On`]).
 
 use std::collections::HashSet;
 use std::ops::RangeInclusive;
@@ -15,7 +17,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use splice_engine::maps::{
-    About, CANCELLED, Control, Data, Frames, Go, Made, Map, Maps, Rgb, Shows, Upright, Writer, depth_of, depth_value,
+    About, CANCELLED, Control, Data, Frames, Go, Made, Map, Maps, Other, Rgb, Shows, Upright, Writer, depth_of,
+    depth_value,
 };
 use splice_models::depth::{self, Look, Steady, crisp, range};
 
@@ -32,9 +35,11 @@ const PART: usize = 64;
 /// Two scales that say the same within this, percent, are left as they are.
 const SAME: f32 = 0.5;
 
-/// What is said when distances that were there have changed.
-pub(crate) const FITTED: &str =
-    "The distances of the later part were fitted to the earlier one: look at Near and Far there.";
+/// What is said when another window of Splice is at it. (It would begin the same shot on another scale.)
+const ELSEWHERE: &str =
+    "Another window of Splice is working out the depth of this film: when it is done, start this again.";
+/// How often it is looked whether the one before has ended.
+const ENDS: Duration = Duration::from_millis(20);
 
 /// Milliseconds a frame took when a depth was worked out last. Until then what it took on the machine this
 /// was made on (20 processor cores).
@@ -67,19 +72,39 @@ pub(super) fn analyze(
     let made = |frames, stopped| Made { id: of.id(), source: shows.range(), frames, stopped };
     // (And the ones beside them, to go on from. Each is read, which takes a while for a long clip.)
     let near = first.saturating_sub(1) as u64..=last as u64 + 1;
-    let mut have: HashSet<usize> = HashSet::new();
-    for n in near.clone().step_by(PART) {
-        match c.step(0, last - first + 1) {
-            Go::On => {}
-            Go::Stop => return Ok(made(0, true)),
-            Go::Cancel => return Err(CANCELLED.into()),
+    let go = || match go(c, 0, last - first + 1) {
+        Ok(()) => Ok(()),
+        Err(End::Stopped) => Err(Ok(made(0, true))),
+        Err(End::Failed(e)) => Err(Err(e)),
+    };
+    let look = || {
+        let mut have: HashSet<usize> = HashSet::new();
+        for n in near.clone().step_by(PART) {
+            go()?;
+            let part = n..=(n + PART as u64 - 1).min(*near.end());
+            have.extend(maps.frames(&of.id(), part).into_iter().map(|n| n as usize));
         }
-        let part = n..=(n + PART as u64 - 1).min(*near.end());
-        have.extend(maps.frames(&of.id(), part).into_iter().map(|n| n as usize));
-    }
-    if (first..=last).all(|n| have.contains(&n)) {
-        return Ok(made(0, false));
-    }
+        let all = (first..=last).all(|n| have.contains(&n));
+        if all { Err(Ok(made(0, false))) } else { Ok(have) }
+    };
+    let claimed = look().and_then(|_| {
+        let claim = loop {
+            match maps.claim(&of.id()) {
+                Ok(c) => break c,
+                Err(Other::Elsewhere) => return Err(Err(ELSEWHERE.into())),
+                Err(Other::Here) => {
+                    go()?;
+                    std::thread::sleep(ENDS);
+                }
+            }
+        };
+        // (What the one before has done until now is there.)
+        Ok((claim, look()?))
+    });
+    let (_claim, have) = match claimed {
+        Ok(c) => c,
+        Err(over) => return over,
+    };
     let mut to = maps.write(of)?;
     // (The net sees them upright; what it says is held steady and kept as they are stored.)
     let upright = frames.upright;
@@ -95,15 +120,11 @@ pub(super) fn analyze(
         net,
         of: (first..=last).filter(|n| !have.contains(n)).count(),
         done: 0,
-        fitted: false,
         took: Duration::ZERO,
     };
     let went = parts(first..=last, &have).into_iter().try_for_each(|p| worker.part(p));
-    let (done, fitted) = (worker.done, worker.fitted);
+    let done = worker.done;
     paced(done, worker.took);
-    if fitted {
-        c.note(FITTED);
-    }
     match went {
         Ok(()) => Ok(made(done, false)),
         Err(End::Stopped) => Ok(made(done, true)),
@@ -120,6 +141,14 @@ pub(super) fn analyze(
 enum End {
     Stopped,
     Failed(String),
+}
+
+fn go(c: &Control, done: usize, of: usize) -> Result<(), End> {
+    match c.step(done, of) {
+        Go::On => Ok(()),
+        Go::Stop => Err(End::Stopped),
+        Go::Cancel => Err(End::Failed(CANCELLED.into())),
+    }
 }
 
 impl From<String> for End {
@@ -157,6 +186,24 @@ impl Film<'_> {
         Ok(p)
     }
 
+    /// Whether the shot of `look` goes on with one of the frames behind `n` (before it, with `back`), as far
+    /// as a flash may last.
+    fn comes_back(
+        &mut self,
+        look: &Look,
+        n: usize,
+        back: bool,
+        mut go: impl FnMut() -> Result<(), End>,
+    ) -> Result<bool, End> {
+        for next in self.next(n, back) {
+            go()?;
+            if look.goes_on(&self.look(next)?) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn look(&mut self, n: usize) -> Result<Look, String> {
         let p = self.read(n)?;
         Ok(Look::of(&p.data, p.width, p.height))
@@ -182,7 +229,6 @@ struct Worker<'a, N> {
     /// Frames that are missing, and those of them that are done.
     of: usize,
     done: usize,
-    fitted: bool,
     /// Without the waiting for an export.
     took: Duration,
 }
@@ -198,6 +244,14 @@ struct Part {
 /// A frame that is worked out and not written yet.
 type Last = Option<(usize, Map)>;
 
+/// What the next frame goes on from.
+#[derive(Default)]
+struct On {
+    shot: Steady,
+    /// The few pictures of another place in the middle of it.
+    inside: Option<Steady>,
+}
+
 impl<N: FnMut(&Rgb) -> Result<Vec<f32>, String>> Worker<'_, N> {
     fn part(&mut self, p: Part) -> Result<(), End> {
         let ahead: Vec<usize> = p.frames.collect();
@@ -210,7 +264,7 @@ impl<N: FnMut(&Rgb) -> Result<Vec<f32>, String>> Worker<'_, N> {
                 match self.row(&ahead, before, false, Some(&mut last))? {
                     // (What is behind a cut is of the later one's shot.)
                     (_, Some(k)) => _ = self.row(&back(k), Some(after), true, None)?,
-                    (steady, None) => self.join(&steady, last, after)?,
+                    (on, None) => self.join(&on, last, after)?,
                 }
             }
         }
@@ -218,15 +272,32 @@ impl<N: FnMut(&Rgb) -> Result<Vec<f32>, String>> Worker<'_, N> {
     }
 
     fn go(&self) -> Result<(), End> {
-        self.step(self.done, self.of)
+        go(self.c, self.done, self.of)
     }
 
-    fn step(&self, done: usize, of: usize) -> Result<(), End> {
-        match self.c.step(done, of) {
-            Go::On => Ok(()),
-            Go::Stop => Err(End::Stopped),
-            Go::Cancel => Err(End::Failed(CANCELLED.into())),
+    /// What a frame beside `n`, which is there, goes on from. (It may be the end of a flash or of a short
+    /// shot in the middle of another: then of what was before that too.)
+    fn on_from(&mut self, n: usize, back: bool) -> Result<On, End> {
+        let (w, h) = self.film.size;
+        let Some(percent) = self.there(n) else { return Ok(On::default()) };
+        let own = Steady::after(percent, &self.film.read(n)?.data, w, h);
+        let Some(mut last) = own.look().cloned() else { return Ok(On::default()) };
+        for before in self.film.next(n, !back) {
+            self.go()?;
+            let Some(percent) = self.there(before) else { break };
+            let shot = Steady::after(percent, &self.film.read(before)?.data, w, h);
+            let Some(look) = shot.look() else { break };
+            if !look.goes_on(&last) {
+                let (c, done, of) = (self.c, self.done, self.of);
+                if self.film.comes_back(look, n, back, || go(c, done, of))? {
+                    let inside = (!look.drowned(&last)).then_some(own);
+                    return Ok(On { shot, inside });
+                }
+                break;
+            }
+            last = look.clone();
         }
+        Ok(On { shot: own, inside: None })
     }
 
     /// What the net says of a picture, as that is stored.
@@ -261,34 +332,38 @@ impl<N: FnMut(&Rgb) -> Result<Vec<f32>, String>> Worker<'_, N> {
         beside: Option<usize>,
         back: bool,
         mut last: Option<&mut Last>,
-    ) -> Result<(Steady, Option<usize>), End> {
+    ) -> Result<(On, Option<usize>), End> {
         let (w, h) = self.film.size;
-        let mut steady = Steady::default();
-        if let Some((n, percent)) = beside.and_then(|n| Some((n, self.there(n)?))) {
-            steady = Steady::after(percent, &self.film.read(n)?.data, w, h);
-        }
+        let mut on = beside.map_or_else(|| Ok(On::default()), |n| self.on_from(n, back))?;
         for (k, n) in order.iter().enumerate() {
             self.go()?;
             let began = Instant::now();
             let picture = self.film.read(*n)?;
             let disparity = self.disparity(&picture)?;
-            let mut percent = steady.next(&disparity, &picture.data, w, h);
-            if percent.is_none() && (k > 0 || beside.is_some()) {
-                // A flash, or a cut?
-                for next in self.film.next(*n, back) {
-                    self.go()?;
-                    if steady.goes_on(&self.film.read(next)?.data, w, h) {
-                        percent = steady.between(&disparity, &picture.data, w, h);
-                        break;
-                    }
+            let mut percent = on.shot.next(&disparity, &picture.data, w, h);
+            match &mut on.inside {
+                inside if percent.is_some() => *inside = None,
+                Some(s) => percent = s.next(&disparity, &picture.data, w, h),
+                None => {}
+            }
+            // A flash or a short shot in the middle of this one, or a cut?
+            if percent.is_none()
+                && let Some(look) = on.shot.look()
+                && self.film.comes_back(look, *n, back, || go(self.c, self.done, self.of))?
+            {
+                percent = on.shot.between(&disparity, &picture.data, w, h);
+                if percent.is_none() {
+                    let shot = self.depth_of_shot(&disparity, order, k)?;
+                    percent = Some(on.inside.insert(Steady::default()).begin(&disparity, &picture.data, w, h, shot));
                 }
             }
             let mut percent = match percent {
                 Some(p) => p,
-                None if last.is_some() => return Ok((steady, Some(k))),
+                None if last.is_some() => return Ok((on, Some(k))),
                 None => {
                     let shot = self.depth_of_shot(&disparity, order, k)?;
-                    steady.begin(&disparity, &picture.data, w, h, shot)
+                    on = On::default();
+                    on.shot.begin(&disparity, &picture.data, w, h, shot)
                 }
             };
             crisp(&mut percent, w);
@@ -299,7 +374,7 @@ impl<N: FnMut(&Rgb) -> Result<Vec<f32>, String>> Worker<'_, N> {
             }
             self.took += began.elapsed();
         }
-        Ok((steady, None))
+        Ok((on, None))
     }
 
     /// How deep a shot is that begins with frame `k` of `order` ([`Steady::begin`]): a little of what comes
@@ -330,60 +405,67 @@ impl<N: FnMut(&Rgb) -> Result<Vec<f32>, String>> Worker<'_, N> {
     /// Writes the last frame of a part that goes on from an earlier one, and puts the depths that were
     /// there from `after` on, up to the next cut, on its scale. All at once: whoever stops it before
     /// that has a frame that is missing, and not two scales in one shot.
-    fn join(&mut self, steady: &Steady, last: Last, after: usize) -> Result<(), End> {
+    fn join(&mut self, on: &On, last: Last, after: usize) -> Result<(), End> {
         let Some((n, last)) = last else { return Ok(()) };
-        let (w, h) = self.film.size;
         let mut found = None;
-        // (A flash may be just there.)
+        // (A flash or a short shot may be just there.)
         for n in after..=after + FLASH {
-            let Some(d) = self.there(n) else { break };
-            found = steady.onto(&d, &self.film.read(n)?.data, w, h).map(|scale| (n, scale));
-            if found.is_some() {
+            found = self.onto(&on.shot, n)?;
+            if found.is_some() || self.maps.frame(self.to.id(), n as u64).is_none() {
                 break;
             }
         }
         // (At a cut there is none.)
-        let other = |by: f32, plus: f32| plus.abs().max((100.0 * (by - 1.0) + plus).abs()) > SAME;
-        let Some((from, [by, plus])) = found.filter(|(_, [by, plus])| other(*by, *plus)) else {
+        let other = |[by, plus]: &Line| plus.abs().max((100.0 * (by - 1.0) + plus).abs()) > SAME;
+        let (Some(line), Some(look)) = (found.filter(other), on.shot.look()) else {
             return Ok(self.put(n, &last)?);
         };
+        // (Of the short shot, the pictures that are there already are on a scale of their own too.)
+        let inside = on.inside.as_ref().map(|s| self.onto(s, after)).transpose()?.flatten();
         let mut all = self.to.apart()?;
         all.put(n as u64, self.film.frames.span(n), &last)?;
         let later = self.maps.row(self.to.id(), after as u64);
-        let mut look = None;
+        let (c, mut look, mut short) = (self.c, look.clone(), inside.is_some());
+        let mut fitted = self.film.frames.span(after);
         for n in after..after + later {
-            self.step(self.done + n - after, self.of + later)?;
-            if n >= from {
-                let next = self.film.look(n)?;
-                if look.as_ref().is_none_or(|l: &Look| l.goes_on(&next)) {
-                    look = Some(next);
-                } else if let Some(l) = &look
-                    && !self.comes_back(l, n)?
-                {
-                    break;
-                }
+            let step = || go(c, self.done + n - after, self.of + later);
+            step()?;
+            let next = self.film.look(n)?;
+            let mut line = Some(line);
+            if look.goes_on(&next) {
+                (look, short) = (next, false);
+            } else if !self.film.comes_back(&look, n, false, step)? {
+                break;
+            } else if !look.drowned(&next) {
+                line = inside.filter(|_| short);
             }
             let Some(d) = self.there(n) else { break };
-            let map = self.map(d.into_iter().map(|d| d * by + plus).collect());
+            let d = d.into_iter().map(|d| match line {
+                // (What is beyond the end of the scale stays there: how far, nobody knows.)
+                Some([by, plus]) if !depth::cut_off(d) => d * by + plus,
+                _ => d,
+            });
+            let map = self.map(d.collect());
+            fitted.to = self.film.frames.span(n).to;
             all.put(n as u64, self.film.frames.span(n), &map)?;
         }
         self.go()?;
         self.to.join(all)?;
         self.done += 1;
-        self.fitted = true;
+        c.fitted(fitted);
         Ok(())
     }
 
-    /// Whether the shot of `look` goes on behind frame `n`.
-    fn comes_back(&mut self, look: &Look, n: usize) -> Result<bool, End> {
-        for n in self.film.next(n, false) {
-            if look.goes_on(&self.film.look(n)?) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+    /// What puts the depths of frame `n`, which is there, on the scale of what it goes on from.
+    fn onto(&mut self, on: &Steady, n: usize) -> Result<Option<Line>, End> {
+        let (w, h) = self.film.size;
+        let Some(d) = self.there(n) else { return Ok(None) };
+        Ok(on.onto(&d, &self.film.read(n)?.data, w, h))
     }
 }
+
+/// A factor and an offset.
+type Line = [f32; 2];
 
 /// A depth in steps of a twentieth of a percent, a tenth of what the net is off from one picture to the
 /// next: that packs to less than half.

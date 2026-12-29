@@ -12,7 +12,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use egui::{Color32, ColorImage, CursorIcon, Mesh, Rect, Sense, Shape, TextureHandle, TextureOptions, Ui};
-use splice_engine::maps::{About, Control, Data, Kind, Map, Of, Shows, Take, coverage, depth_of};
+use splice_engine::maps::{About, Control, Data, Kind, Map, Of, Record, Shows, Take, coverage, depth_of};
 use splice_model::maps::DEPTH;
 use splice_model::schema::Clip;
 use splice_model::track::Target;
@@ -29,7 +29,7 @@ use crate::subject::InFrame;
 
 mod work;
 
-pub(crate) use work::{FITTED, takes};
+pub(crate) use work::takes;
 
 /// What the analysis is called in a map's description.
 const BY: &str = "depth-anything-v2-small";
@@ -82,6 +82,8 @@ struct Here {
 struct View {
     id: String,
     frame: u64,
+    /// Which picture of the frame.
+    record: Option<Record>,
     take: [f32; 3],
     invert: bool,
 }
@@ -118,7 +120,7 @@ impl DepthPanel {
 /// The ends of a depth mask: near, far, softness.
 const ENDS: [&str; 3] = ["near", "far", "softness"];
 
-fn prop(target: Target, field: &str) -> Option<&'static Prop> {
+pub(crate) fn prop(target: Target, field: &str) -> Option<&'static Prop> {
     match target {
         Target::Mask(n) => grade::mask_prop(n, field),
         Target::Window(id) => grade::secondary_prop(id, &format!("window.{field}")),
@@ -287,7 +289,8 @@ impl SpliceApp {
         let now = self.masked_clip(clip, target);
         let take = ends(&now, target, self.clip_local(clip)).map(|v| (v / 100.0) as f32);
         let invert = target.of(&now).is_some_and(|m| m.invert == Some(true));
-        let view = View { id, frame, take, invert };
+        let record = self.shared_maps().record(&id, frame);
+        let view = View { id, frame, record, take, invert };
         if let Some(Ok((view, picture))) = self.depth.next.as_ref().map(mpsc::Receiver::try_recv) {
             self.depth.next = None;
             // (Of a damaged one: nothing.)

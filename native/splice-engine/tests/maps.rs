@@ -725,6 +725,48 @@ fn an_export_does_not_draw_with_a_damaged_frame() {
 }
 
 /// The look before an export is told to stop: it does, nothing is written, and nothing is said to lack.
+/// A frame was made again: with the depths of a part that was fitted, or for one that was damaged. The monitor
+/// draws it as an export does, though it has drawn the old one a moment ago.
+#[test]
+fn a_frame_that_was_made_again_is_drawn_from_the_new_one() {
+    let Some(gpu) = common::gpu() else { return };
+    let f = Film::new("maps-made-again");
+    let p = f.project(masks(json!([f.mask(Kind::Depth)])));
+    let mut monitor = f.engine(&gpu);
+    let both = |monitor: &mut Engine| {
+        let shown = draw(monitor, &gpu, &p, 6);
+        let export = draw_as(&mut f.engine(&gpu), &gpu, &p, 6, Strictness::Export).unwrap();
+        assert!(shown == export, "the monitor shows something else than the export");
+        many(&shown, orange)
+    };
+    let there = both(&mut monitor);
+    assert!(there > 100, "{there}");
+    // Everything far away now: the mask takes nothing.
+    let far = || {
+        let old = map(Kind::Depth, 6);
+        let Data::Depth(d) = &old.data else { panic!("not a depth") };
+        Map { data: Data::Depth(d.iter().map(|_| depth_value(90.0)).collect()), ..old }
+    };
+    let mut to = f.maps.write(&f.about(Kind::Depth)).unwrap();
+    let mut part = to.apart().unwrap();
+    part.put(6, span(6), &far()).unwrap();
+    to.join(part).unwrap();
+    assert_eq!(both(&mut monitor), 0);
+    // That one is damaged: the one before counts again.
+    let folder = f.maps.root().join(&f.depth);
+    let mut runs: Vec<_> = std::fs::read_dir(folder).unwrap().flatten().map(|e| e.path()).collect();
+    runs.retain(|r| r.extension().is_some_and(|e| e == "frames"));
+    runs.sort();
+    let mut bytes = std::fs::read(&runs[runs.len() - 1]).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&runs[runs.len() - 1], bytes).unwrap();
+    assert!(f.maps.frame(&f.depth, 6).is_some());
+    assert_eq!(both(&mut monitor), there);
+    f.maps.write(&f.about(Kind::Depth)).unwrap().put(6, span(6), &far()).unwrap();
+    f.maps.state(&f.depth);
+    assert_eq!(both(&mut monitor), 0, "and made anew");
+}
+
 #[test]
 fn the_look_before_an_export_can_be_stopped() {
     let Some(gpu) = common::gpu() else { return };

@@ -23,7 +23,7 @@ use splice_app::export::{ExportSettings, Span};
 use splice_app::keymap::Action;
 use splice_app::program::Drawn;
 use splice_app::subject::{SubjectEdit, Use};
-use splice_engine::maps::{Made, Map};
+use splice_engine::maps::{Data, Made, Map, Maps};
 use splice_engine::subject::{Asked, Finder, Outlined, about};
 use splice_model::edit::clipboard::PasteMode;
 use splice_model::edit::ops::PlaceMode;
@@ -403,6 +403,31 @@ fn a_thing_is_clicked_on_outlined_followed_and_corrected() {
     h.state_mut().run(Command::Select(vec![], SelectMode::Replace)).unwrap();
     settle(&mut h);
     assert!(h.state().subject.in_hand().is_none());
+}
+
+/// What is laid over the picture is made from the map that is there now, and not from one that was made again
+/// since (by another window, or because it was damaged).
+#[test]
+fn the_colour_is_that_of_the_map_that_is_there_now() {
+    let _serial = serial();
+    let Some((mut h, clip)) = opened("subject-again", true) else { return };
+    run(&mut h, SubjectEdit::Mask(clip.clone()));
+    click_in(&mut h, (0.27, 0.5), Modifiers::NONE);
+    let beside = |h: &mut App<'_>| on_screen(h, (0.75, 0.3));
+    let id = mask(&h, &clip).map.unwrap().id;
+    let maps = Maps::new(h.state_mut().shared_maps().root());
+    let old = maps.frame(&id, 0).expect("the clicked frame's outline is kept");
+    let plain = beside(&mut h);
+    let Data::Subject(d) = &old.data else { panic!("not an outline") };
+    let new = Map { data: Data::Subject(vec![255; d.len()]), ..old };
+    let of = splice_engine::maps::Span { from: Time::MIN, to: rate().frames(1) };
+    maps.write(&maps.about(&id).unwrap()).unwrap().put(0, of, &new).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while beside(&mut h) == plain {
+        assert!(Instant::now() < deadline, "all of it is taken now");
+        std::thread::sleep(Duration::from_millis(50));
+        settle(&mut h);
+    }
 }
 
 #[test]

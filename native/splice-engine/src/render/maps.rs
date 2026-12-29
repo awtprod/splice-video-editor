@@ -11,19 +11,20 @@ use splice_render::MaskShape;
 use splice_render::maps::Coverage;
 
 use super::{Engine, Picture};
-use crate::maps::State;
+use crate::maps::{Record, State};
 use crate::plan::{Content, LayerPlan, Strictness};
 use crate::{EngineError, FrameReport, Notice, NoticeKind, Result};
 
 /// Coverages kept: a paused frame's, and those that a slider was just at.
 const KEPT: usize = 24;
 
-type Key = (String, u64, [u32; 5], u64);
+type Key = (String, u64, Record, [u32; 5], u64);
 
 /// What of them an engine keeps.
 #[derive(Default)]
 pub(super) struct Kept {
-    /// By map, frame, what is taken and the picture's aspect; the one used last at the end.
+    /// By map, frame and which picture of it, what is taken and the picture's aspect; the one used last at
+    /// the end.
     made: Vec<(Key, Arc<Coverage>)>,
     /// Files' contents, by the stamp they had.
     files: std::collections::HashMap<PathBuf, (splice_raw::sequence::Stamp, File)>,
@@ -117,19 +118,20 @@ impl Engine {
             Err(why) => return (None, why),
         };
         let Some(id) = id else { return (None, State::Missing) };
-        let key = (id.clone(), n, plan.take.key(), aspect.to_bits());
-        if let Some(at) = self.mapped.made.iter().position(|(k, _)| *k == key) {
+        let key = |r: Record| (id.clone(), n, r, plan.take.key(), aspect.to_bits());
+        let kept = maps.record(id, n).map(key);
+        if let Some(at) = kept.and_then(|key| self.mapped.made.iter().position(|(k, _)| *k == key)) {
             let entry = self.mapped.made.remove(at);
             let c = entry.1.clone();
             self.mapped.made.push(entry);
             return (Some(c), state);
         }
-        let Some(map) = maps.frame(id, n) else { return (None, State::Missing) };
+        let Some((record, map)) = maps.recorded(id, n) else { return (None, State::Missing) };
         let c = Arc::new(crate::maps::coverage(&map, &plan.take, aspect));
         if self.mapped.made.len() >= KEPT {
             self.mapped.made.remove(0);
         }
-        self.mapped.made.push((key, c.clone()));
+        self.mapped.made.push((key(record), c.clone()));
         (Some(c), state)
     }
 

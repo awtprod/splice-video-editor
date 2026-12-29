@@ -630,6 +630,7 @@ pub fn offered(c: &Command) -> Offer {
         Command::Track(_) => Tool("track_motion"),
         Command::Map(MapEdit::Stop | MapEdit::Cancel) => ENDS,
         Command::Map(MapEdit::Make(..)) | Command::Depth(_) => Tool("depth_mask"),
+        Command::Map(MapEdit::Right(..)) => Offer::No("puts away a notice that the user has read"),
         Command::Map(MapEdit::DeleteAll) => {
             Offer::No("says how large they are first; then deletes the depth and subjects of every project")
         }

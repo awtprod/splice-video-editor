@@ -9,7 +9,8 @@
 //! `about.json` says what it is, and every run of an analysis has written its frames, one after
 //! the other, into a file of its own. A frame is there once all of it is: one that a crash cut off
 //! or that is damaged is not, for anybody who asks, and is made again (the newest good one of a
-//! frame is read). With it stands what was not found in it. Nothing of it is in the project but the id.
+//! frame is read, and whoever keeps something that was made from it keeps with it which one that was:
+//! [`Record`]). With it stands what was not found in it. Nothing of it is in the project but the id.
 //! Files that end in `.kept` hold what else is known ([`beside`]): what a run needs to go on where it
 //! stopped, and which frames the user has said an export may show though a thing was not found there.
 //!
@@ -31,6 +32,7 @@
 //! over either end, where a thing comes nearer than any was when the shot began ([`depth_value`]).
 
 mod beside;
+mod claim;
 mod coverage;
 mod frames;
 
@@ -41,7 +43,7 @@ use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
@@ -52,6 +54,7 @@ use splice_model::{Project, Time};
 pub use splice_models::Content;
 
 pub use beside::Beside;
+pub use claim::{Claim, Other};
 pub use coverage::{Take, coverage};
 pub use frames::{Frames, Rgb, Upright};
 
@@ -76,6 +79,8 @@ const HEAD: usize = 40;
 const NUMBER: u32 = 56;
 /// Files of frames in one map that are read at most.
 const RUNS: usize = 10_000;
+/// So long nobody looks again whether another window of Splice has made a frame again.
+const LOOKED: Duration = Duration::from_secs(1);
 /// Heads that are read between two questions whether to go on.
 const ASK: usize = 256;
 
@@ -367,6 +372,19 @@ struct Place {
     read: Read,
 }
 
+/// Which of the pictures of a frame was read: another one once the frame was made again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Record {
+    run: Arc<OsStr>,
+    at: u64,
+}
+
+impl Place {
+    fn record(&self) -> Record {
+        Record { run: self.run.clone(), at: self.at }
+    }
+}
+
 /// Whether a frame's picture was read.
 #[derive(Clone, Copy, PartialEq)]
 enum Read {
@@ -395,6 +413,8 @@ struct Known {
     state: u64,
     /// The times of the frames, and the state they are of.
     spans: Option<(u64, Spans)>,
+    /// When somebody last looked into the folder.
+    looked: Instant,
 }
 
 /// What a look into a map's folder has found.
@@ -466,6 +486,7 @@ impl Maps {
         // (Only those that were known before the look: one may have been written since.)
         had.keys().filter(|n| !names.contains(*n)).for_each(|n| k.drop_run(n));
         found.into_iter().for_each(|f| k.take_in(f));
+        k.looked = Instant::now();
         Some(whole)
     }
 
@@ -490,12 +511,24 @@ impl Maps {
 
     /// The map of frame `n` of the file (`None`: it is not there, or damaged).
     pub fn frame(&self, id: &str, n: u64) -> Option<Map> {
-        self.read(id, n, true)?
+        self.recorded(id, n).map(|r| r.1)
+    }
+
+    /// The same, and which one it is.
+    pub fn recorded(&self, id: &str, n: u64) -> Option<(Record, Map)> {
+        let (record, map) = self.read(id, n, true)?;
+        Some((record, map?))
+    }
+
+    /// Which picture of frame `n` would be read now. (Of another window's, a moment ago.)
+    pub fn record(&self, id: &str, n: u64) -> Option<Record> {
+        let old = self.look(id, false, |k| k.looked.elapsed() > LOOKED)?;
+        self.look(id, old, |k| k.newest(n).map(Place::record))?
     }
 
     /// Reads frame `n`: the newest one that is whole. `None`: there is none. Without `unpacked` it is only
-    /// seen to that there is one, which takes no reading if that was done before (`Some(None)`).
-    fn read(&self, id: &str, n: u64, unpacked: bool) -> Option<Option<Map>> {
+    /// seen to that there is one, which takes no reading if that was done before (then without the map).
+    fn read(&self, id: &str, n: u64, unpacked: bool) -> Option<(Record, Option<Map>)> {
         let folder = self.folder(id)?;
         let mut looked = false;
         let mut bad: Option<Place> = None;
@@ -517,7 +550,7 @@ impl Maps {
                 return None;
             }
             if !unpacked && p.read == Read::Good(changed) {
-                return Some(None);
+                return Some((p.record(), None));
             }
             let packed = || -> std::io::Result<Vec<u8>> {
                 let mut f = std::fs::File::open(folder.join(&*p.run))?;
@@ -537,7 +570,7 @@ impl Maps {
             let good = if unpacked { map.is_some() } else { whole.is_some() };
             self.look(id, false, |k| k.mark(n, &p, if good { Read::Good(changed) } else { Read::Bad }));
             if good {
-                return Some(map);
+                return Some((p.record(), map));
             }
             log::warn!("frame {n} of the map {id} is damaged");
             bad = Some(p);
@@ -650,6 +683,8 @@ impl Maps {
     /// Deletes a map: only what this store has written there.
     pub fn delete(&self, id: &str) -> Result<(), String> {
         let Some(folder) = self.folder(id) else { return Ok(()) };
+        // (Not from under somebody who works on it: they find out, and end.)
+        let claim = self.claim(id);
         self.lock().remove(id);
         for f in files(&folder) {
             let name = f.file_name();
@@ -657,6 +692,9 @@ impl Maps {
             if name == ABOUT || [".part", FRAMES, KEPT].iter().any(|e| name.ends_with(e)) {
                 std::fs::remove_file(f.path()).map_err(|e| format!("{}: {e}", f.path().display()))?;
             }
+        }
+        if claim.is_ok() {
+            let _ = std::fs::remove_file(self.lock_file(id));
         }
         match std::fs::remove_dir(&folder) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", folder.display())),
@@ -805,7 +843,14 @@ type Spans = Arc<Vec<(Span, u64)>>;
 
 impl Known {
     fn new(about: About) -> Known {
-        Known { about, runs: BTreeMap::new(), frames: BTreeMap::new(), state: another(), spans: None }
+        Known {
+            about,
+            runs: BTreeMap::new(),
+            frames: BTreeMap::new(),
+            state: another(),
+            spans: None,
+            looked: Instant::now(),
+        }
     }
 
     /// The one that is read of a frame.
@@ -959,6 +1004,8 @@ impl Writer {
         let to = these.path.with_extension("");
         std::fs::rename(&these.path, &to).map_err(|_| GONE.to_string())?;
         self.joined.push(to);
+        // (A frame that was there is another one now: whoever knows the old one must not go on from it.)
+        self.maps.refresh(&self.id, &|| true);
         Ok(())
     }
 
@@ -1227,7 +1274,8 @@ pub(crate) fn inside(plan: &plan::FramePlan, f: &mut dyn FnMut(&str)) {
     }
 }
 
-fn named(project: &Project, c: &Clip) -> String {
+/// A clip as it is called in a sentence: its file, and where it begins.
+pub fn named(project: &Project, c: &Clip) -> String {
     let media = c.media_id.as_deref().and_then(|m| project.media_by_id(m));
     let at = c.start.as_secs_f64();
     let name = media.map_or_else(|| c.id.to_string(), |m| m.name.clone());
@@ -1356,13 +1404,13 @@ pub struct Control {
     /// 0: go on; 1: stop; 2: cancel.
     word: AtomicU8,
     waits: AtomicBool,
-    note: Mutex<Option<String>>,
+    fitted: Mutex<Vec<Span>>,
 }
 
 impl Control {
-    /// Has something said about what is made, beside how it ended.
-    pub fn note(&self, text: impl Into<String>) {
-        *self.note.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.into());
+    /// The depths of the frames of these times, which were there, are on another scale now.
+    pub fn fitted(&self, times: Span) {
+        self.fitted.lock().unwrap_or_else(|e| e.into_inner()).push(times);
     }
 
     /// So many frames of so many are done: whether to go on. While an export runs it does not come
@@ -1381,7 +1429,7 @@ impl Control {
             if !waits {
                 return Go::On;
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 }
@@ -1416,7 +1464,7 @@ impl Making {
             of: AtomicUsize::new(1),
             word: AtomicU8::new(0),
             waits: AtomicBool::new(false),
-            note: Mutex::default(),
+            fitted: Mutex::default(),
         });
         let result = Arc::new(Mutex::new(None));
         let (own, to) = (control.clone(), result.clone());
@@ -1436,9 +1484,9 @@ impl Making {
         (self.control.done.load(Ordering::Relaxed), self.control.of.load(Ordering::Relaxed))
     }
 
-    /// What the worker has to say about it.
-    pub fn note(&self) -> Option<String> {
-        self.control.note.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    /// Which depths that were there it has put on another scale until now.
+    pub fn fitted(&self) -> Vec<Span> {
+        self.control.fitted.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// It waits for an export to end.

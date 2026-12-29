@@ -24,6 +24,11 @@ use crate::commands::Command;
 use crate::export::ExportSettings;
 use crate::theme;
 
+mod fitted;
+
+pub(crate) use fitted::FITTED;
+use fitted::Fitted;
+
 /// What the row does.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MapEdit {
@@ -35,6 +40,8 @@ pub enum MapEdit {
     Cancel,
     /// Delete every map on this computer.
     DeleteAll,
+    /// Near and Far of a depth mask are right on the scale its map has now.
+    Right(ClipId, Target),
 }
 
 /// What a maker is asked for.
@@ -78,8 +85,10 @@ pub(crate) const APART: &str = "Another part of this film was worked out apart, 
 pub struct MapsPanel {
     store: Option<Arc<Maps>>,
     running: Option<Running>,
-    /// How the last one ended, for this mask; whether that is a failure.
-    said: Option<(ClipId, Target, String, bool)>,
+    /// How the last one ended.
+    said: Option<Said>,
+    /// What was put on another scale while this project was open.
+    fitted: Vec<Fitted>,
     /// One for each mask whose row is open, and those that are being taken.
     looks: Vec<Look>,
     looking: Vec<(ValidProject, ClipId, Target, mpsc::Receiver<Look>)>,
@@ -98,9 +107,9 @@ pub struct MapsPanel {
 
 impl Default for MapsPanel {
     fn default() -> Self {
-        let (store, running, said, kept) = (None, None, None, None);
+        let (store, running, said, fitted, kept) = (None, None, None, Vec::new(), None);
         let (looks, looking, patience) = (Vec::new(), Vec::new(), Duration::from_millis(5));
-        MapsPanel { store, running, said, looks, looking, patience, kept, confirm: false, maker, looked: 0 }
+        MapsPanel { store, running, said, fitted, looks, looking, patience, kept, confirm: false, maker, looked: 0 }
     }
 }
 
@@ -109,17 +118,22 @@ impl MapsPanel {
         self.looks.iter().find(|l| (&l.clip, l.target) == (clip, target))
     }
 
-    fn keep(&mut self, look: Look) {
+    /// Whether what the monitor shows was made from another state of the map.
+    fn keep(&mut self, look: Look) -> bool {
+        let old = self.look(&look.clip, look.target);
+        let other = old.is_some_and(|l| l.grown != look.grown);
         self.looks.retain(|l| (&l.clip, l.target) != (&look.clip, look.target));
         // (Of the rows that are not open any more.)
         let old = self.looks.len().saturating_sub(3);
         self.looks.drain(..old);
         self.looks.push(look);
+        other
     }
 
     /// Nothing of the document that was open. (What was worked out is kept.)
     pub fn forget(&mut self) {
         (self.running, self.said) = (None, None);
+        self.fitted.clear();
         self.look_again();
     }
 
@@ -131,12 +145,31 @@ impl MapsPanel {
 
     /// Forgets how the last analysis of a mask ended.
     pub(crate) fn unsay(&mut self, clip: &ClipId, target: Target) {
-        self.said = self.said.take().filter(|s| (&s.0, s.1) != (clip, target));
+        self.said = self.said.take().filter(|s| !s.is_of(clip, target));
+    }
+}
+
+/// How the analysis for a mask ended.
+struct Said {
+    clip: ClipId,
+    target: Target,
+    text: String,
+    /// It is a failure.
+    bad: bool,
+    /// It has put depths that were there on another scale: that, and which clips have to be looked at.
+    fitted: Option<String>,
+}
+
+impl Said {
+    fn is_of(&self, clip: &ClipId, target: Target) -> bool {
+        (&self.clip, self.target) == (clip, target)
     }
 }
 
 struct Running {
     job: Making,
+    map: String,
+    fitted: Vec<Fitted>,
     clip: ClipId,
     target: Target,
     name: String,
@@ -212,6 +245,9 @@ impl SpliceApp {
             // (What this run has made may be just what an export is drawing with.)
             MapEdit::Cancel if self.queue.unfinished() > 0 => return Err(format!("{EXPORTING} Stop keeps them.")),
             MapEdit::Cancel => self.maps.running.iter().for_each(|r| r.job.cancel()),
+            MapEdit::Right(clip, target) => {
+                self.maps.fitted.iter_mut().for_each(|f| f.right.push((clip.clone(), target)));
+            }
             MapEdit::DeleteAll => {
                 if self.maps.running.is_some() {
                     return Err("An analysis is running: stop it first.".into());
@@ -224,6 +260,7 @@ impl SpliceApp {
                 (self.maps.kept, self.maps.confirm) = (None, false);
                 self.maps.look_again();
                 self.map_redraw();
+                self.maps.fitted.clear();
                 deleted.map_err(|e| format!("Not all analyses could be deleted: {e}"))?;
                 self.notify("The analyses are deleted. Masks that used one select nothing until it is made again.");
             }
@@ -274,6 +311,8 @@ impl SpliceApp {
         }
         self.maps.running = Some(Running {
             job: Making::start(work)?,
+            map: about.id(),
+            fitted: Vec::new(),
             name: name_of(&clip, target),
             media,
             of: depends(&mask),
@@ -307,13 +346,15 @@ impl SpliceApp {
 
     /// The same without a window.
     pub(crate) fn take_followed(&mut self) {
+        self.take_fitted();
         let Some(r) = self.maps.running.as_mut() else { return };
         let p = self.doc.project();
         if !ValidProject::ptr_eq(&r.seen, p) {
             r.seen = p.clone();
             if let Some(why) = r.ended_by(p) {
                 let text = format!("The analysis for {} was stopped: {why}. What it had done is kept.", r.name);
-                self.maps.running = None;
+                let ended = self.maps.running.take().map(|r| r.fitted);
+                self.maps.fitted.extend(ended.into_iter().flatten());
                 self.notify_failure(text);
                 return;
             }
@@ -328,21 +369,53 @@ impl SpliceApp {
         }
     }
 
+    /// What was put on another scale since the last look, with what the project is like now.
+    fn take_fitted(&mut self) {
+        let Some(r) = &self.maps.running else { return };
+        let new = r.job.fitted().split_off(r.fitted.len());
+        if new.is_empty() {
+            return;
+        }
+        // (That is told by the clips that are open, if the whole cannot be put together.)
+        let project = self.doc.root_project().unwrap_or_else(|_| self.doc.project().clone());
+        if let Some(r) = &mut self.maps.running {
+            let one = |times| Fitted { map: r.map.clone(), times, project: project.clone(), right: Vec::new() };
+            r.fitted.extend(new.into_iter().map(one));
+        }
+    }
+
+    /// Whether the depths that a clip's mask reads are on another scale than when its Near and Far were set.
+    pub fn map_is_fitted(&self, p: &Project, clip: &Clip, target: Target) -> bool {
+        let running = self.maps.running.iter().flat_map(|r| &r.fitted);
+        self.maps.fitted.iter().chain(running).any(|f| f.is_for(p, clip, target))
+    }
+
     /// The end of the one that ran, in words; or why it failed.
     fn map_ended(&mut self, result: Result<Made, String>) -> Option<Result<String, String>> {
-        let r = self.maps.running.take()?;
+        self.take_fitted();
+        let mut r = self.maps.running.take()?;
+        if result.as_ref().is_err_and(|e| e == maps::CANCELLED) {
+            // (It has taken them back.)
+            r.fitted.clear();
+        }
+        let fitted = (!r.fitted.is_empty()).then(|| {
+            let p = self.doc.root_project().unwrap_or_else(|_| self.doc.project().clone());
+            let clips: Vec<String> = r.fitted.iter().filter_map(|f| f.named(&p)).collect();
+            match clips.is_empty() {
+                true => FITTED.to_string(),
+                false => format!("{FITTED} Look at Near and Far of {}.", clips.join(", ")),
+            }
+        });
+        self.maps.fitted.append(&mut r.fitted);
         self.maps.kept = None;
         self.maps.look_again();
         self.map_redraw();
-        let note = r.job.note().map(|n| format!(" {n}")).unwrap_or_default();
         let said = match result {
             // (Of several things one may have gone all the way, and no frame has all of them.)
             Ok(made) if made.stopped && made.frames == 0 => Ok("Stopped. It goes on from there.".to_string()),
-            Ok(made) if made.stopped => {
-                Ok(format!("Stopped: {} frames are kept. It goes on from there.{note}", made.frames))
-            }
+            Ok(made) if made.stopped => Ok(format!("Stopped: {} frames are kept. It goes on from there.", made.frames)),
             Ok(made) if made.frames == 0 => Ok("Everything the clip shows was there already.".to_string()),
-            Ok(made) => Ok(format!("{} frames worked out.{note}", made.frames)),
+            Ok(made) => Ok(format!("{} frames worked out.", made.frames)),
             Err(e) if e == maps::CANCELLED => Ok(e),
             Err(e) => Err(e),
         };
@@ -350,11 +423,12 @@ impl SpliceApp {
             Ok(t) => (t.clone(), false),
             Err(e) => (e.clone(), true),
         };
+        let also = fitted.iter().map(|f| format!(" {f}")).collect::<String>();
         match bad {
-            true => self.notify_failure(text.clone()),
-            false => self.notify(format!("{}: {text}", sentence(&r.name))),
+            true => self.notify_failure(format!("{text}{also}")),
+            false => self.notify(format!("{}: {text}{also}", sentence(&r.name))),
         }
-        self.maps.said = Some((r.clip, r.target, text, bad));
+        self.maps.said = Some(Said { clip: r.clip, target: r.target, text, bad, fitted });
         Some(said)
     }
 
@@ -375,13 +449,13 @@ impl SpliceApp {
 
     /// Why the last analysis of a mask failed, if it did.
     pub(crate) fn map_failure(&self, clip: &ClipId, target: Target) -> Option<String> {
-        let last = self.maps.said.as_ref().filter(|s| (&s.0, s.1) == (clip, target) && s.3)?;
-        Some(last.2.clone())
+        let last = self.maps.said.as_ref().filter(|s| s.is_of(clip, target) && s.bad)?;
+        Some(last.text.clone())
     }
 
-    /// What was said at the end of the last analysis of a mask.
-    pub(crate) fn map_said(&self, clip: &ClipId, target: Target) -> Option<&str> {
-        self.maps.said.as_ref().filter(|s| (&s.0, s.1) == (clip, target)).map(|s| s.2.as_str())
+    /// What the last analysis of a mask has put on another scale, in words.
+    pub(crate) fn map_fitted(&self, clip: &ClipId, target: Target) -> Option<&str> {
+        self.maps.said.as_ref().filter(|s| s.is_of(clip, target))?.fitted.as_deref()
     }
 
     /// Whether another part of the clip's file was worked out too, and does not touch what the clip shows:
@@ -435,9 +509,16 @@ impl SpliceApp {
     fn map_look(&mut self, p: &ValidProject, clip: &Clip, target: Target) -> Option<&Look> {
         if !self.map_looked(p, clip, target) {
             let look = self.map_ask(p, clip, target)?();
-            self.maps.keep(look);
+            self.map_keep(look);
         }
         self.maps.look(&clip.id, target)
+    }
+
+    fn map_keep(&mut self, look: Look) {
+        // (Another window of Splice may have worked on it.)
+        if self.maps.keep(look) {
+            self.map_redraw();
+        }
     }
 
     /// The same for a row. It is taken beside the interface (of an hour of film it takes a while); until it is
@@ -463,7 +544,7 @@ impl SpliceApp {
             let n = self.maps.looking.iter().position(its)?;
             if let Ok(look) = self.maps.looking[n].3.recv_timeout(wait) {
                 self.maps.looking.remove(n);
-                self.maps.keep(look);
+                self.map_keep(look);
             }
         }
         self.maps.look(&clip.id, target)
@@ -608,8 +689,16 @@ impl SpliceApp {
         if kind == Kind::Depth {
             self.depth_row(ui, &clip, target);
         }
-        if let Some((.., text, bad)) = self.maps.said.as_ref().filter(|s| (&s.0, s.1) == (id, target)) {
-            ui.add(if *bad { warn(text.clone()) } else { small(text.clone()) });
+        if let Some(s) = self.maps.said.as_ref().filter(|s| s.is_of(id, target)) {
+            ui.add(if s.bad { warn(s.text.clone()) } else { small(s.text.clone()) });
+        }
+        if self.map_is_fitted(&p, &clip, target) {
+            ui.add(warn(fitted::HERE.into()));
+            let b =
+                ui.small_button(fitted::RIGHT).on_hover_text("Near and Far take what they should: say no more of it");
+            if b.clicked() {
+                edits.push(MapEdit::Right(id.clone(), target));
+            }
         }
         // (By their own values: with keyframes they may cross somewhere all the same.)
         if kind == Kind::Depth && mask.near.unwrap_or(0.0) > mask.far.unwrap_or(100.0) {

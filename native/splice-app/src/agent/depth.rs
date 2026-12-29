@@ -17,7 +17,7 @@ use super::subject::{beside, shown};
 use super::tools::{Did, Kind, Measure, Tool, clip_of, these, time_of};
 use crate::app::SpliceApp;
 use crate::commands::Command;
-use crate::depth::{FITTED, Wanted, there};
+use crate::depth::{Wanted, there};
 use crate::effects::{ClipFx, new_mask};
 use crate::grade;
 use crate::maps_ui::{APART, MapEdit};
@@ -205,8 +205,8 @@ fn told(app: &mut SpliceApp, w: &Wanted) -> Result<String, String> {
         let _ = write!(said, " That is {part:.0}% of the {what} at {at:.2} s.");
         let _ = write!(said, " Distances over the {what}, a row at a time from the top: {}.", distances(&map, on));
     }
-    if app.map_said(clip, target).is_some_and(|s| s.contains(FITTED)) {
-        let _ = write!(said, " {FITTED}");
+    if let Some(fitted) = app.map_fitted(clip, target) {
+        let _ = write!(said, " {fitted}");
     }
     if app.map_others(clip, target) {
         let _ = write!(said, " {APART}");

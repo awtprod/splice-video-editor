@@ -32,14 +32,18 @@ struct More {
     cut: Option<usize>,
     /// A hand right before the lens, at the right.
     hand: std::ops::Range<usize>,
+    /// And here once more.
+    again: std::ops::Range<usize>,
     white: std::ops::Range<usize>,
     black: std::ops::Range<usize>,
+    /// These show the other place, without the board.
+    other: std::ops::Range<usize>,
 }
 
 impl More {
     fn film(&self, dir: &Path) -> PathBuf {
         let path = dir.join("more.mov");
-        let there = |t: f64| self.cut.is_some_and(|c| t >= c as f64);
+        let there = |t: f64| self.cut.is_some_and(|c| t >= c as f64) || self.other.contains(&(t as usize));
         // (Shutter closed, so that a frame is of one place.)
         let at =
             |t: f64| if there(t) { [500.0 - 6.0 * t, 200.0, 1.0, 2.0] } else { [220.0 + 6.0 * t, 160.0, 1.0, 0.0] };
@@ -61,9 +65,12 @@ impl More {
             let (a, b) = (of.start, of.end);
             format!("drawbox=w=iw:h=ih:color={colour}:t=fill:enable='gte(n,{a})*lt(n,{b})'")
         };
-        let board = format!("drawbox=x=0:y=0:w=70:h=ih:color=0x0a500a:t=fill:enable='gte(n,{from})'");
-        let hand = whole(&self.hand, "0xa000a0").replace("drawbox=w=iw", "drawbox=x=580:w=60");
-        let all = [board, hand, whole(&self.white, "white"), whole(&self.black, "black")].join(",");
+        let (a, b) = (self.other.start, self.other.end);
+        let board =
+            format!("drawbox=x=0:y=0:w=70:h=ih:color=0x0a500a:t=fill:enable='gte(n,{from})*(lt(n,{a})+gte(n,{b}))'");
+        let [hand, again] =
+            [&self.hand, &self.again].map(|r| whole(r, "0xa000a0").replace("drawbox=w=iw", "drawbox=x=580:w=60"));
+        let all = [board, hand, again, whole(&self.white, "white"), whole(&self.black, "black")].join(",");
         let name = |p: &Path| p.display().to_string();
         let mut args = vec!["-i".to_string(), name(&raw), "-vf".into(), all];
         args.extend(codec.map(String::from));
@@ -113,12 +120,19 @@ impl Lab {
     }
 
     fn start(&self, frames: std::ops::Range<usize>) -> Making {
+        self.start_with(frames, |_| ())
+    }
+
+    /// `sees`: is told how many pictures the net has seen before each.
+    fn start_with(&self, frames: std::ops::Range<usize>, sees: impl Fn(usize) + Send + 'static) -> Making {
         let (path, maps, of, shows) =
             (self.path.clone(), self.maps.clone(), self.of.clone(), shows(&self.path, frames));
         let (seen, sizes) = (self.seen.clone(), self.sizes.clone());
         Making::start(move |c| {
             analyze(c, &path, &shows, &maps, &of, |p| {
-                let n = seen.fetch_add(1, Ordering::SeqCst) as f32;
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                sees(n);
+                let n = n as f32;
                 sizes.lock().unwrap().insert((p.width, p.height));
                 let (scale, shift) = (1.0 + 0.2 * (2.1 * n).sin(), 0.4 * (1.7 * n).cos());
                 let hand = |p: &[u8]| p[0].min(p[2]) / 2 > p[1].max(20);
@@ -135,7 +149,7 @@ impl Lab {
     }
 
     fn end(&self, m: &Making) -> Made {
-        let deadline = Instant::now() + Duration::from_secs(200);
+        let deadline = Instant::now() + Duration::from_secs(600);
         loop {
             if let Some(r) = m.take() {
                 return r.unwrap();
@@ -161,6 +175,20 @@ impl Lab {
             all.sort_unstable_by(f32::total_cmp);
             all[all.len() / 2]
         })
+    }
+}
+
+impl Lab {
+    /// Another with the same film and what was worked out of it.
+    fn copy(&self, name: &str) -> Lab {
+        let dir = tm::scratch(name);
+        let (from, to) = (self.maps.root().join(self.of.id()), dir.join("maps").join(self.of.id()));
+        std::fs::create_dir_all(&to).unwrap();
+        for f in std::fs::read_dir(from).into_iter().flatten().flatten() {
+            std::fs::copy(f.path(), to.join(f.file_name())).unwrap();
+        }
+        let maps = Maps::new(dir.join("maps"));
+        Lab { maps, of: self.of.clone(), path: self.path.clone(), dir, seen: Arc::default(), sizes: Arc::default() }
     }
 }
 
@@ -211,20 +239,92 @@ fn two_parts_of_a_shot_get_one_scale_when_the_gap_is_filled() {
     }
     m.stop();
     let made = lab.end(&m);
-    assert_eq!((made.stopped, made.frames, m.note()), (true, 16, None));
+    assert_eq!((made.stopped, made.frames, m.fitted().is_empty()), (true, 16, true));
     assert_eq!(lab.have(), (0..21).chain(22..30).collect::<Vec<_>>());
     assert_eq!(lab.level(22..30), late);
     assert_eq!(lab.files(), files + 1, "nothing is left of what was half done");
 
     let m = lab.start(0..30);
     let made = lab.end(&m);
-    assert_eq!((made.stopped, made.frames, m.note().as_deref()), (false, 1, Some(FITTED)));
+    assert_eq!((made.stopped, made.frames, !m.fitted().is_empty()), (false, 1, true));
     assert_eq!(lab.seen.load(Ordering::SeqCst) - asked, 18, "the net is asked for what is missing only");
     close(lab.level(0..30), early);
     assert!(!others(24..30));
     // And that is all: nothing is fitted twice.
     let m = lab.start(0..30);
-    assert_eq!((lab.end(&m).frames, m.note()), (0, None));
+    assert_eq!((lab.end(&m).frames, m.fitted().is_empty()), (0, true));
+}
+
+/// Three parts, each with something nearer than the one before: one scale, in whatever order the gaps
+/// between them are filled, and when one run fills both.
+#[test]
+fn three_parts_get_one_scale_in_any_order() {
+    let more = More { board: Some(9), hand: 21..30, ..More::default() };
+    let first = Lab::new("depth-gaps", |d| more.film(d));
+    [0..5, 11..16, 23..30].into_iter().for_each(|r| _ = first.end(&first.start(r)));
+    let (early, late) = (first.level(0..5), first.level(23..30));
+    assert!(early[0] < 20.0 && late[0] > 60.0, "{early:?} {late:?}");
+    std::thread::scope(|s| {
+        for runs in [vec![0..30], vec![0..12, 0..30], vec![12..30, 0..30]] {
+            let first = &first;
+            s.spawn(move || {
+                let lab = first.copy(&format!("depth-gaps-{}-{}", runs.len(), runs[0].start));
+                let done: usize = runs.into_iter().map(|r| lab.end(&lab.start(r)).frames).sum();
+                assert_eq!(done, 13);
+                close(lab.level(0..30), early);
+            });
+        }
+    });
+}
+
+/// The same with the model at hand (`SPLICE_MODELS`: the folder of packs): one press fills both gaps.
+#[test]
+fn three_parts_get_one_scale_with_the_real_net() {
+    let Some(packs) = std::env::var_os("SPLICE_MODELS") else { return };
+    let pack = splice_models::packs::named(depth::PACK).unwrap();
+    let net = pack.checked(Path::new(&packs), depth::FILE, &Default::default()).unwrap();
+    let net = Arc::new(std::sync::Mutex::new(depth::Depth::open(&net, 4).unwrap()));
+    let lab = Lab::new("depth-gaps-net", |d| More { board: Some(4), hand: 8..30, ..More::default() }.film(d));
+    let run = |frames| {
+        let (path, maps, of, shows, net) =
+            (lab.path.clone(), lab.maps.clone(), lab.of.clone(), shows(&lab.path, frames), net.clone());
+        let sees = move |p: &Rgb| net.lock().unwrap().of(&p.data, p.width, p.height).map_err(|e| e.to_string());
+        let m = Making::start(move |c| analyze(c, &path, &shows, &maps, &of, sees)).unwrap();
+        (lab.end(&m).frames, m.fitted().len())
+    };
+    [0..3, 5..7, 9..11].into_iter().for_each(|r| _ = run(r));
+    // (Of a flat disc the net is not sure: how far away the background is.)
+    let told = |frames: std::ops::Range<u64>| frames.map(|n| lab.told(n)[1]).collect::<Vec<_>>();
+    let before = [told(5..7), told(9..11)].concat();
+    assert_eq!(run(0..11), (4, 2));
+    let now = told(0..11);
+    println!("frames 5, 6, 9 and 10 were {before:?}; now {now:?}");
+    assert!(now.windows(2).all(|n| (n[0] - n[1]).abs() < 5.0), "{now:?}");
+    assert!(
+        [before[0] - now[5], before[2] - now[9]].iter().all(|d| d.abs() > 6.0),
+        "no other scale: {before:?} {now:?}"
+    );
+}
+
+/// What lies beyond the end of the scale is not moved into the middle with the rest.
+#[test]
+fn what_was_cut_off_stays_at_the_end_when_it_is_fitted() {
+    // (The earlier scale is the wider one: it begins with a hand before the lens.)
+    let more = More { hand: 0..5, again: 14..30, ..More::default() };
+    let lab = Lab::new("depth-cut-off", |d| more.film(d));
+    lab.end(&lab.start(0..5));
+    lab.end(&lab.start(12..30));
+    let hand = || match lab.maps.frame(&lab.of.id(), 27).unwrap() {
+        Map { width: w, height: h, data: Data::Depth(d) } => depth_of(d[((h / 2 + 1) * w - 12) as usize]),
+        _ => panic!("not a depth"),
+    };
+    assert_eq!(hand(), -50.0);
+    assert!(lab.told(0)[0] - lab.told(27)[0] > 20.0);
+    let m = lab.start(0..30);
+    lab.end(&m);
+    assert!(!m.fitted().is_empty());
+    close(lab.level(0..30), lab.told(0));
+    assert_eq!(hand(), -50.0);
 }
 
 /// Nothing of a cancelled run is kept, what was fitted neither.
@@ -258,7 +358,7 @@ fn a_gap_with_a_cut_in_it_is_of_both_shots() {
     lab.end(&lab.start(20..26));
     let late = lab.level(20..26);
     let m = lab.start(0..26);
-    assert_eq!((lab.end(&m).frames, m.note()), (11, None));
+    assert_eq!((lab.end(&m).frames, m.fitted().is_empty()), (11, true));
     assert!(lab.level(0..14)[0] < 20.0 && late[0] > 50.0);
     close(lab.level(14..26), late);
 }
@@ -272,10 +372,69 @@ fn what_is_fitted_ends_at_the_next_cut() {
     lab.end(&lab.start(16..30));
     let (late, other) = (lab.level(16..20), lab.level(24..30));
     let m = lab.start(0..30);
-    assert_eq!((lab.end(&m).frames, m.note().as_deref()), (11, Some(FITTED)));
+    assert_eq!((lab.end(&m).frames, !m.fitted().is_empty()), (11, true));
     let first = lab.level(0..20);
     close(lab.level(21..24), first);
     assert!((late[0] - first[0]).abs() > 30.0 && lab.level(24..30) == other, "{late:?} {first:?} {other:?}");
+}
+
+/// The later part begins with a flash: what comes behind it is put on the scale of the earlier.
+#[test]
+fn what_is_fitted_may_begin_with_a_flash() {
+    let more = More { board: Some(9), white: 14..16, ..More::default() };
+    let lab = Lab::new("depth-gap-flash", |d| more.film(d));
+    lab.end(&lab.start(0..5));
+    lab.end(&lab.start(14..30));
+    let early = lab.level(0..5);
+    assert!(lab.level(16..30)[0] - early[0] > 30.0);
+    let m = lab.start(0..30);
+    assert_eq!((lab.end(&m).frames, !m.fitted().is_empty()), (9, true));
+    close(lab.level(0..14), early);
+    close(lab.level(16..30), early);
+}
+
+/// A short shot of another place in what is fitted keeps the scale it has; behind it the fitting goes on.
+#[test]
+fn what_is_fitted_leaves_a_short_shot_as_it_is() {
+    let more = More { board: Some(8), other: 14..18, ..More::default() };
+    let lab = Lab::new("depth-gap-inside", |d| more.film(d));
+    lab.end(&lab.start(0..5));
+    lab.end(&lab.start(10..26));
+    let (early, inside) = (lab.level(0..5), [14, 17].map(|n| lab.told(n)));
+    assert!(lab.level(18..26)[0] - early[0] > 30.0);
+    lab.end(&lab.start(0..26));
+    close(lab.level(0..14), early);
+    close(lab.level(18..26), early);
+    assert_eq!([14, 17].map(|n| lab.told(n)), inside);
+}
+
+/// A few pictures of another place in the middle of a shot: how far away things are there is their own to
+/// say, and the shot goes on behind them on its scale. However it was worked out: at once, stopped among
+/// them, from the end on, or with the gap filled last.
+#[test]
+fn a_short_shot_inside_another_is_one_of_its_own() {
+    let films = [2, 5].map(|n| More { board: Some(0), other: 12..12 + n, ..More::default() });
+    let films = films.map(|m| (m.other.end, Lab::new(&format!("depth-inside-{}", m.other.end), |d| m.film(d))));
+    let at_once = [vec![0..30]];
+    let apart = [vec![0..13, 13..24], vec![13..24, 6..13], vec![4..7, 16..24, 7..16], vec![4..7, 10..24, 7..10]];
+    let runs = |n| at_once.iter().chain(apart.iter().filter(move |_| n == 17));
+    std::thread::scope(|s| {
+        for ((end, first), runs) in films.iter().flat_map(|f| runs(f.0).map(move |r| (f, r))) {
+            s.spawn(move || {
+                let lab = first.copy(&format!(
+                    "depth-inside-{end}-{}-{}",
+                    runs.len(),
+                    10 * runs[0].start + runs[runs.len() - 1].start
+                ));
+                runs.iter().for_each(|r| _ = lab.end(&lab.start(r.clone())));
+                let end = *end as u64;
+                let (from, to) = (lab.have()[0], lab.have()[lab.have().len() - 1] + 1);
+                let (shot, inside) = (lab.level(from..12), lab.level(12..end));
+                assert!(shot[0] > 50.0 && inside[0] < 20.0, "{runs:?}: {shot:?} {inside:?}");
+                close(lab.level(end..to), shot);
+            });
+        }
+    });
 }
 
 /// How deep a shot is, its own pictures say; and behind a cut it begins anew.
@@ -304,6 +463,69 @@ fn a_flash_does_not_change_the_scale() {
         _ => panic!("not a depth"),
     };
     assert_eq!((map(15) == map(14), map(20) == map(19), map(21) == map(19)), (true, true, true));
+}
+
+/// The same when a run ended in the middle of the flash, or began there.
+#[test]
+fn a_run_goes_on_behind_a_flash_it_ended_in() {
+    let more = More { board: Some(9), white: 14..18, ..More::default() };
+    let first = Lab::new("depth-flash-end", |d| more.film(d));
+    for run in [0..16, 16..30] {
+        let lab = first.copy(&format!("depth-flash-end-{}", run.start));
+        lab.end(&lab.start(run.clone()));
+        lab.end(&lab.start(0..30));
+        let on = if run.start == 0 { lab.level(0..14) } else { lab.level(18..30) };
+        close(lab.level(0..14), on);
+        close(lab.level(18..30), on);
+    }
+}
+
+/// Two at once, of two clips of one shot: the second waits, and goes on from what the first has done. And
+/// while another window of Splice is at it, it says so.
+#[test]
+fn a_film_is_worked_out_by_one_at_a_time() {
+    let lab = Lab::new("depth-two", |d| More { board: Some(12), ..More::default() }.film(d));
+    let (at, waits) = std::sync::mpsc::channel();
+    let (go, may) = std::sync::mpsc::channel::<()>();
+    let one = lab.start_with(0..8, move |n| {
+        if n == 3 {
+            at.send(()).unwrap();
+            may.recv().unwrap();
+        }
+    });
+    waits.recv().unwrap();
+    let two = lab.start(14..30);
+    let three = lab.start(8..14);
+    three.stop();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!((two.take(), two.progress().0), (None, 0));
+    assert!(lab.end(&three).stopped, "it can be stopped while it waits");
+    go.send(()).unwrap();
+    lab.end(&one);
+    lab.end(&two);
+    lab.end(&lab.start(0..30));
+    close(lab.level(0..30), lab.told(0));
+
+    let more = lab.copy("depth-two-windows");
+    std::fs::remove_dir_all(more.maps.root().join(lab.of.id())).unwrap();
+    let folder = more.maps.root().join(lab.of.id());
+    std::fs::create_dir_all(&folder).unwrap();
+    let half = folder.join("1.frames.part");
+    std::fs::write(&half, "what a killed one leaves").unwrap();
+    let other = std::fs::File::create(more.maps.root().join(format!("{}.lock", lab.of.id()))).unwrap();
+    other.try_lock().unwrap();
+    let m = more.start(0..3);
+    let said = loop {
+        if let Some(r) = m.take() {
+            break r;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(said, Err(ELSEWHERE.to_string()));
+    assert!(half.exists() && more.have().is_empty(), "it is the other's");
+    drop(other);
+    assert_eq!(more.end(&more.start(0..3)).frames, 3);
+    assert!(!half.exists());
 }
 
 #[test]

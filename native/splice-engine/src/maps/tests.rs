@@ -651,13 +651,70 @@ fn frames_are_joined_all_at_once() {
     drop(left);
     assert_eq!(files(), before, "nothing is left of it");
     let all = part(&to);
+    let old = [3, 4].map(|n| maps.recorded(&id, n).unwrap().0);
     to.join(all).unwrap();
+    // (Without a look into the folder: a run that goes on from what it has fitted needs the new one.)
+    assert_eq!(maps.look(&id, false, |k| k.newest(4).map(Place::record)), Some(maps.record(&id, 4)));
+    let new = [3, 4].map(|n| maps.recorded(&id, n).unwrap());
+    assert!(new[0].0 == old[0] && new[1].0 != old[1], "only what was fitted is another one");
+    assert_eq!((maps.record(&id, 4).as_ref(), &new[1].1), (Some(&new[1].0), &depth(24)));
     assert_eq!(maps.frames(&id, ..), (0..9).collect::<Vec<_>>());
     for n in 0..9 {
         assert_eq!(maps.frame(&id, n), Some(depth(if (4..8).contains(&n) { n + 20 } else { n })), "{n}");
     }
     to.forget().unwrap();
     assert_eq!((maps.frames(&id, ..), maps.frame(&id, 4)), ((0..6).collect(), Some(depth(4))));
+}
+
+/// Another window of Splice makes a frame again: that is known a second later, though nobody asks for more
+/// than which one is read.
+#[test]
+fn what_another_window_makes_is_found() {
+    let folder = Folder::new("maps-another-window");
+    let (maps, other) = (Maps::new(&folder.0), Maps::new(&folder.0));
+    let about = about(Kind::Depth);
+    let id = about.id();
+    maps.write(&about).unwrap().put(1, span(1), &depth(1)).unwrap();
+    let (old, _) = maps.recorded(&id, 1).unwrap();
+    other.write(&about).unwrap().put(1, span(1), &depth(5)).unwrap();
+    std::thread::sleep(LOOKED + Duration::from_millis(20));
+    assert_ne!(maps.record(&id, 1), Some(old));
+    assert_eq!(maps.recorded(&id, 1).unwrap().1, depth(5));
+}
+
+#[test]
+fn a_map_is_claimed_by_one_and_what_was_half_done_goes() {
+    let folder = Folder::new("maps-claim");
+    let maps = Maps::new(&folder.0);
+    let about = about(Kind::Depth);
+    let id = about.id();
+    let part = folder.0.join(&id).join("1.frames.part");
+    maps.write(&about).unwrap().put(0, span(0), &depth(0)).unwrap();
+    std::fs::write(&part, "half").unwrap();
+    let other = "1".repeat(32);
+
+    let mine = maps.claim(&id).unwrap();
+    assert!(!part.exists() && maps.frame(&id, 0).is_some());
+    assert_eq!(Maps::new(&folder.0).claim(&id).err(), Some(Other::Here), "by whatever store");
+    assert!(maps.claim(&other).is_ok(), "another map");
+    std::fs::write(&part, "half").unwrap();
+    drop(mine);
+
+    // As another process holds it.
+    let lock = std::fs::File::options().write(true).open(maps.lock_file(&id)).unwrap();
+    lock.try_lock().unwrap();
+    assert_eq!(maps.claim(&id).err(), Some(Other::Elsewhere));
+    assert_eq!(maps.claim(&id).err(), Some(Other::Elsewhere), "and not by this one after that");
+    assert!(part.exists(), "it is the other's");
+    // (Deleted all the same: whoever works on it finds out.)
+    maps.delete(&id).unwrap();
+    assert!(maps.lock_file(&id).exists() && !folder.0.join(&id).exists());
+    drop(lock);
+    assert!(maps.claim(&id).is_ok());
+
+    maps.write(&about).unwrap().put(0, span(0), &depth(0)).unwrap();
+    maps.delete_all().unwrap();
+    assert!(!maps.lock_file(&id).exists() && maps.kept() == Kept::default());
 }
 
 #[test]

@@ -19,14 +19,14 @@ use splice_app::app::{SpliceApp, Tab};
 use splice_app::commands::{Command, SelectMode};
 use splice_app::effects::{ClipFx, new_mask};
 use splice_app::keymap::Action;
-use splice_app::maps_ui::{Asked, Maker, Work};
+use splice_app::maps_ui::{Asked, Maker, MapEdit, Work};
 use splice_app::program::Drawn;
-use splice_engine::maps::{About, Data, Frames, Kind, Made, Map, Of, depth_value};
+use splice_engine::maps::{About, Data, Frames, Kind, Made, Map, Maps, Of, Span, depth_value};
 use splice_engine::track::Go;
 use splice_model::schema::{Effects, Mask};
 use splice_model::secondary::{self, Secondary};
 use splice_model::track::Target;
-use splice_model::{ClipId, FrameRate};
+use splice_model::{ClipId, FrameRate, Time};
 use splice_models::depth::PACK;
 use splice_models::packs;
 use splice_testmedia::{Moving, moving};
@@ -36,7 +36,10 @@ type App = Harness<'static, SpliceApp>;
 const FRAMES: usize = 24;
 
 /// What a worker says that has put the later of two parts on the scale of the earlier.
-const FITTED: &str = "The distances of the later part were fitted to the earlier one: look at Near and Far there.";
+const FITTED: &str = "The distances of the later part were fitted to the earlier one.";
+
+/// And the row of every clip that is of it.
+const HERE: &str = "The distances here were put on another scale after Near and Far were set";
 
 /// The maker waits before its fourth frame.
 static HOLD: AtomicBool = AtomicBool::new(false);
@@ -73,7 +76,8 @@ fn maker(_: Kind) -> Maker {
                 w.put(n as u64, frames.span(n), &Map { width: 160, height: 90, data })?;
             }
             if a.mask.softness == Some(7.0) {
-                c.note(FITTED);
+                let (from, to) = (frames.span(first).from, frames.span(last).to);
+                c.fitted(Span { from, to });
             }
             Ok(Made { id: of.id(), source: a.shows.range(), frames: w.written(), stopped })
         });
@@ -124,6 +128,15 @@ fn settle(h: &mut App) {
         assert!(Instant::now() < deadline, "the program monitor did not settle");
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+fn status(h: &App) -> String {
+    h.state().status.as_ref().map_or_else(String::new, |s| s.text.clone())
+}
+
+fn run(h: &mut App, c: Command) {
+    h.state_mut().run(c).unwrap();
+    settle(h);
 }
 
 fn mask(h: &App, clip: &ClipId, target: Target) -> Mask {
@@ -438,7 +451,10 @@ fn a_scale_that_is_another_one_is_said() {
     (0..3).for_each(|_| h.step());
     step_until(&mut h, "the analysis", |a| a.map_progress().is_none());
     settle(&mut h);
-    h.get_by_label(&format!("24 frames worked out. {FITTED}"));
+    h.get_by_label("24 frames worked out.");
+    let said = format!("{FITTED} Look at Near and Far of walk.mov at 0:00.0.");
+    assert!(status(&h).ends_with(&said), "{}", status(&h));
+    h.get_by_label_contains(HERE);
     let apart = "Another part of this film was worked out apart, on a scale of its own";
     assert!(h.query_by_label_contains(apart).is_none());
     // (Of a clip that shows what comes later in the file.)
@@ -446,7 +462,7 @@ fn a_scale_that_is_another_one_is_said() {
     let id = mask(&h, &clip, Target::Mask(0)).map.unwrap().id;
     let (about, one) = (maps.about(&id).unwrap(), maps.frame(&id, 0).unwrap());
     let rate = FrameRate::new(24, 1).unwrap();
-    let span = splice_engine::maps::Span { from: rate.frames(40), to: rate.frames(41) };
+    let span = Span { from: rate.frames(40), to: rate.frames(41) };
     maps.write(&about).unwrap().put(40, span, &one).unwrap();
     let deadline = Instant::now() + Duration::from_secs(120);
     while h.query_by_label_contains(apart).is_none() {
@@ -460,6 +476,127 @@ fn a_scale_that_is_another_one_is_said() {
     asks(&mut h, "darken the background");
     let said = did(&stand, 1, 0);
     assert!(said.contains(apart) && said.contains(FITTED), "{said}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every clip whose Near and Far were set before the distances were fitted says so itself, until one of them is
+/// touched or the user says that they are right.
+#[test]
+fn every_clip_whose_distances_were_fitted_says_so() {
+    let _serial = serial();
+    let Some((mut app, rs, one, dir)) = opened("depth-fitted") else { return };
+    with_model(&app);
+    let media = app.doc.project().clip(&one).unwrap().media_id.clone().unwrap();
+    common::stand::call(&mut app, "add_clip", json!({ "media": media.as_str(), "mode": "append" }));
+    let two = ClipId::from(clips(&app, "V1")[1].as_str());
+    let set = |app: &mut SpliceApp, clip: &ClipId, change: &dyn Fn(&mut Mask)| {
+        let has = Target::Mask(0).of(app.doc.project().clip(clip).unwrap()).cloned();
+        let mut m = has.unwrap_or_else(|| new_mask("depth"));
+        change(&mut m);
+        let fx = Effects { masks: Some(vec![m]), ..Default::default() };
+        app.run(Command::SetFx(clip.clone(), Box::new(ClipFx { effects: Some(fx), ..Default::default() }))).unwrap();
+    };
+    set(&mut app, &one, &|m| m.near = Some(10.0));
+    app.effects.mask = Some(0);
+    app.show_tab(Tab::Effects);
+    let mut h = harness(app, Some(rs), [1600.0, 1500.0]);
+    settle(&mut h);
+    let make = |h: &mut App| {
+        h.state_mut().run(Command::Map(MapEdit::Make(one.clone(), Target::Mask(0)))).unwrap();
+        step_until(h, "the analysis", |a| a.map_progress().is_none());
+        settle(h);
+    };
+    make(&mut h);
+    assert!(status(&h).ends_with("24 frames worked out."), "{}", status(&h));
+    let map = mask(&h, &one, Target::Mask(0)).map;
+    set(h.state_mut(), &two, &|m| (m.far, m.map) = (Some(40.0), map.clone()));
+    // (That one is fitted: the maker of these tests takes it from the softness.)
+    set(h.state_mut(), &one, &|m| m.softness = Some(7.0));
+    make(&mut h);
+    let said = status(&h);
+    assert!(
+        said.contains(FITTED) && said.contains("walk.mov at 0:00.0") && said.contains("walk.mov at 0:01.0"),
+        "{said}"
+    );
+    let says = |h: &mut App, clip: &ClipId| {
+        run(h, Command::Seek(h.state().doc.project().clip(clip).unwrap().start));
+        run(h, Command::Select(vec![clip.clone()], SelectMode::Replace));
+        h.state_mut().effects.mask = Some(0);
+        settle(h);
+        h.query_by_label_contains(HERE).is_some()
+    };
+    assert!(says(&mut h, &one) && says(&mut h, &two));
+    shoot(&mut h, "depth-fitted-second-clip");
+    // Touched, and undone.
+    set(h.state_mut(), &two, &|m| m.far = Some(45.0));
+    assert!(!says(&mut h, &two) && says(&mut h, &one));
+    run(&mut h, Command::Action(Action::Undo));
+    assert!(says(&mut h, &two));
+    // Both halves of a clip that was cut have it.
+    let cut = h.state().doc.project().clip(&two).unwrap().start + h.state().doc.project().frame_rate.frames(8);
+    run(&mut h, Command::Razor { id: two.clone(), at: cut, linked: false });
+    let half = ClipId::from(clips(h.state(), "V1")[2].as_str());
+    assert!(says(&mut h, &half) && says(&mut h, &two));
+    h.get_by_label("They are right").click();
+    settle(&mut h);
+    assert!(!says(&mut h, &two) && says(&mut h, &half) && says(&mut h, &one));
+    // A clip whose mask takes everything has nothing to look at.
+    set(h.state_mut(), &half, &|m| m.far = None);
+    assert!(!says(&mut h, &half));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A frame is worked out again (fitted, damaged and made anew, by another window): what stands in the monitor
+/// is made from the new one, as an export is, and so is the picture of the depth.
+#[test]
+fn a_frame_that_was_made_again_is_drawn_again() {
+    let _serial = serial();
+    let Some((mut app, rs, clip, dir)) = opened("depth-again") else { return };
+    with_model(&app);
+    let fx = Effects { masks: Some(vec![new_mask("depth")]), ..Default::default() };
+    app.run(Command::SetFx(clip.clone(), Box::new(ClipFx { effects: Some(fx), ..Default::default() }))).unwrap();
+    app.effects.mask = Some(0);
+    app.show_tab(Tab::Effects);
+    let mut h = harness(app, Some(rs), [1600.0, 1500.0]);
+    settle(&mut h);
+    h.get_by_label("Analyze for mask 1").click();
+    (0..3).for_each(|_| h.step());
+    step_until(&mut h, "the analysis", |a| a.map_progress().is_none());
+    settle(&mut h);
+    let look = |h: &mut App| [[0.47, 0.45], [0.1, 0.2]].map(|at| screen_at(h, at)).map(|p| p.iter().any(|v| *v > 40));
+    assert_eq!(look(&mut h), [true, false], "the disc alone is nearer than half");
+    let m = mask(&h, &clip, Target::Mask(0));
+    // Now the disc is far away and the rest near.
+    let id = m.map.unwrap().id;
+    let again = |h: &mut App, disc: f32, rest: f32| {
+        // (As another window does it: with a store of its own.)
+        let maps = Maps::new(h.state_mut().shared_maps().root());
+        let (about, old) = (maps.about(&id).unwrap(), maps.frame(&id, 0).unwrap());
+        let round = |i: usize| ((i % 160) as f32 - 79.5).hypot((i / 160) as f32 - 44.5) < 22.0;
+        let of = |i| depth_value(if round(i) { disc } else { rest });
+        let new = Map { data: Data::Depth((0..160 * 90).map(of).collect()), ..old };
+        let span = Span { from: Time::MIN, to: h.state().doc.project().frame_rate.frames(1) };
+        maps.write(&about).unwrap().put(0, span, &new).unwrap();
+    };
+    let shows = |h: &mut App, what: &dyn Fn(&mut App) -> bool, why: &str| {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !what(h) {
+            assert!(Instant::now() < deadline, "{why}");
+            std::thread::sleep(Duration::from_millis(50));
+            settle(h);
+        }
+    };
+    again(&mut h, 80.0, 20.0);
+    shows(&mut h, &|h| look(h) == [false, true], "all but the disc");
+    h.get_by_label("Show depth").click();
+    settle(&mut h);
+    let lighter = |h: &mut App| {
+        let [a, b] = [[0.47, 0.45], [0.1, 0.2]].map(|at| screen_at(h, at)[2]);
+        b > a
+    };
+    assert!(lighter(&mut h), "near is light");
+    again(&mut h, 20.0, 80.0);
+    shows(&mut h, &|h| !lighter(h), "the depth itself");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

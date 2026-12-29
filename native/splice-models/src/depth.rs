@@ -5,7 +5,7 @@
 
 mod steady;
 
-pub use steady::{Look, STORED, Steady, crisp, range};
+pub use steady::{Look, STORED, Steady, crisp, cut_off, range};
 
 use crate::{Checked, Error, In, Net};
 
