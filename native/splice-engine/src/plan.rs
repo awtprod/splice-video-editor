@@ -309,6 +309,8 @@ pub struct LayerPlan {
     pub secondaries: Vec<crate::secondary::SecondaryPlan>,
     /// Where its masks and its corrections' windows are taken by what they follow.
     pub tracks: Vec<crate::track::TrackPlan>,
+    /// What those of them that are made from the picture take of it.
+    pub maps: Vec<crate::maps::MapPlan>,
     /// What of it goes along with another clip's track ([`crate::follow`]).
     pub follows: Vec<crate::follow::FollowPlan>,
     /// How the layer combines with what is below.
@@ -872,6 +874,7 @@ pub fn plan_frame_in(
                 colour: crate::colour::plan(clip, &[], local).map(Box::new),
                 secondaries,
                 tracks: Vec::new(),
+                maps: crate::maps::plans(clip, local, rate.frame().as_secs_f64()),
                 follows: follows(project, clip, time, &mut notices),
                 mode: crate::colour::blend_mode(clip),
                 fx: fx.map(Box::new),
@@ -1198,6 +1201,7 @@ fn layer(
         colour: crate::colour::plan(clip, &chain, local).map(Box::new),
         secondaries: crate::secondary::at(clip, local),
         tracks,
+        maps: crate::maps::plans(clip, local, rate.frame().as_secs_f64()),
         follows: follows(project, clip, time, notices),
         mode: crate::colour::blend_mode(clip),
         fx: crate::effects::effects_at(clip, local, rate.frame().as_secs_f64()).map(Box::new),
@@ -1274,12 +1278,17 @@ pub(crate) fn lead(clip: &Clip) -> Time {
 /// The number of the frame shown at `time` (on the container's clock) of a file whose pictures
 /// start at `start`.
 pub(crate) fn frame_shown(index: &splice_media::FrameIndex, start: Time, time: Time, pick: Pick) -> usize {
-    let t = match pick {
-        Pick::First => return 0,
-        Pick::Before => time - start - SAMPLE_TOLERANCE,
-        Pick::AtOrBefore => time - start + SAMPLE_TOLERANCE,
-    };
+    let Some(t) = sampled(time, pick).map(|t| t - start) else { return 0 };
     if t < Time::ZERO { 0 } else { index.frame_at_time(t) }
+}
+
+/// The time at or before which the frame begins that is shown at `time` (`None`: the first one is).
+pub(crate) fn sampled(time: Time, pick: Pick) -> Option<Time> {
+    match pick {
+        Pick::First => None,
+        Pick::Before => Some(time - SAMPLE_TOLERANCE),
+        Pick::AtOrBefore => Some(time + SAMPLE_TOLERANCE),
+    }
 }
 
 #[cfg(test)]

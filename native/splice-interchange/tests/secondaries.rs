@@ -136,5 +136,10 @@ fn blur_sharpening_and_grain_are_named_as_not_carried() {
         let new: Vec<&String> = made.iter().filter(|l| !plain.contains(l)).collect();
         assert!(new.len() == 1 && new[0].ends_with("its noise reduction is not carried."), "{format}: {new:?}");
         assert_eq!(lines(json!({"denoise": {"enabled": false}}), format), plain);
+        // (That it has masks at all is said as of any other.)
+        let masks = |shape: &str| lines(json!({"effects": {"masks": [{"shape": shape}]}}), format);
+        let (oval, made) = (masks("ellipse"), masks("depth"));
+        let new: Vec<&String> = made.iter().filter(|l| !oval.contains(l)).collect();
+        assert!(new.len() == 1 && new[0].contains("its depth masks are worked out by Splice"), "{format}: {new:?}");
     }
 }

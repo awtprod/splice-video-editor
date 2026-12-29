@@ -289,6 +289,7 @@ impl SpliceApp {
         settings.path = path;
         settings.caption_targets = targets;
         crate::export::check(&project, &selection, &settings)?;
+        self.export_maps_ready(&settings)?;
         splice_media::redact::remember(&settings.path);
         let job = Job {
             id: self.queue.next_id(),
@@ -371,7 +372,7 @@ impl SpliceApp {
         for j in self.queue.jobs.iter().filter(|j| j.state == State::Waiting) {
             guard.add(&j.guard);
         }
-        let stabilizer = Some(self.shared_stabilizer());
+        let worked_out = (Some(self.shared_stabilizer()), Some(self.shared_maps()));
         let (ffmpeg, parts) = (self.prefs.ffmpeg.clone(), self.proxies.view().parts.clone());
         let job = &mut self.queue.jobs[i];
         let (path, targets) = destinations(&guard, &job.project, &job.selection, &job.settings)?;
@@ -380,7 +381,7 @@ impl SpliceApp {
         let running = crate::export::start(
             gpu,
             &job.project,
-            (job.base.clone(), stabilizer, ffmpeg, parts),
+            (job.base.clone(), worked_out, ffmpeg, parts),
             &job.selection,
             job.settings.clone(),
         )?;

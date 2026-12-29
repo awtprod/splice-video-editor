@@ -157,6 +157,7 @@ impl Engine {
                             .map(Box::new),
                         secondaries: Vec::new(),
                         tracks: Vec::new(),
+                        maps: Vec::new(),
                         follows: Vec::new(),
                         mode: splice_render::BlendMode::Normal,
                         // The viewer shows the angles' own pictures (no masks, key or

@@ -30,6 +30,27 @@ fn mattes(v: &Variant) -> bool {
     }
 }
 
+/// A mask made from the picture.
+pub(super) fn map() -> Mask {
+    let half = crate::maps::Coverage::new(2, 1, &[0.0, 1.0]).unwrap();
+    Mask { shape: MaskShape::Map(Some(Arc::new(half))), ..window() }
+}
+
+/// `colour` with a map for every window.
+pub(super) fn mapped(mut colour: LayerColour) -> LayerColour {
+    if let Some(s) = &mut colour.secondaries {
+        let mut own = (**s).clone();
+        own.list.iter_mut().filter(|s| s.window.is_some()).for_each(|s| s.window = Some(map()));
+        *s = own.into();
+    }
+    colour
+}
+
+/// A stabilised picture.
+pub(super) fn held() -> LayerFx {
+    LayerFx { stabilised: Some(crate::fx::Stabilised { inner: Affine::scale(0.9, 0.9) }), ..Default::default() }
+}
+
 /// The settings a composite can have: SDR both ways of blending and of reading, PQ and HLG.
 pub(super) fn settings() -> Vec<ComposeSettings> {
     let mut all = Vec::new();
@@ -238,6 +259,25 @@ fn variants(gpu: &Gpu) -> Vec<(String, Variant)> {
                 l.fx = Some(LayerFx { masks: vec![window()], lens, luma, ..Default::default() });
                 let key = ShaderKey::of(&l, Stage::Layer, &s).unwrap();
                 all.push((format!("shaped layer {what} {transfer:?}, {of}"), Variant::Layer(Box::new(key))));
+                // With masks and windows from the picture, held steady.
+                l.colour = l.colour.map(mapped);
+                l.fx = Some(LayerFx { masks: vec![map(), window()], ..held() });
+                let mut stages = vec![Stage::Layer];
+                if colour.as_ref().is_some_and(|c| c.secondaries.is_some()) {
+                    stages.push(Stage::Mattes);
+                }
+                for stage in stages {
+                    let key = ShaderKey::of(&l, stage, &s).unwrap();
+                    all.push((
+                        format!("mapped layer {what} {transfer:?}, {of}"),
+                        Variant::Layer(Box::new(key.clone())),
+                    ));
+                    // (What the hidden selections are read from is never drawn itself.)
+                    if matches!(stage, Stage::Layer) {
+                        let key = key.finished(false, &s);
+                        all.push((format!("mapped layer {what} finished, {of}"), Variant::Layer(Box::new(key))));
+                    }
+                }
             }
         }
         for n in 0..24 {

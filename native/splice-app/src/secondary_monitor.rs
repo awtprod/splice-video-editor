@@ -205,7 +205,7 @@ impl SpliceApp {
         let (c, id) = self.secondary_in_hand().filter(|_| !theirs)?;
         let t = self.doc.editor.time;
         let inside = t >= c.start && t < c.start + c.duration;
-        (inside && secondary::find(&c, id)?.window.is_some()).then_some((c, id))
+        (inside && secondary::find(&c, id)?.window.as_ref().is_some_and(|w| !w.is_map())).then_some((c, id))
     }
 
     /// The monitor's clicks are the eyedropper's or a window's.

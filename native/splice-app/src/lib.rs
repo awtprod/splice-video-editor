@@ -48,6 +48,7 @@ pub mod kept_queue;
 pub mod keymap;
 pub mod long_lines;
 pub mod loudness;
+pub mod maps_ui;
 pub mod markers;
 pub mod mcp;
 pub mod media_files;

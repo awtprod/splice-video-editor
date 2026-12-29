@@ -674,6 +674,23 @@ fn an_export_says_afterwards_that_separated_sound_was_damaged() {
     assert!(o.status.success() && !String::from_utf8_lossy(&o.stderr).contains(words));
 }
 
+/// A picture's mask without its map refuses the export, and what the sound lacks is said beside it.
+#[test]
+fn an_export_that_lacks_a_map_and_separated_sound_names_both() {
+    let dir = tm::scratch("cli-both");
+    let (_, mut project) = with_sound(&dir);
+    project["clips"][1]["separate"] = json!({"into": "voice", "rest": -60});
+    project["clips"][0]["effects"] = json!({"masks": [{"shape": "depth", "far": 50}]});
+    let (p, out) = (write(&dir, "p.json", &project), dir.join("out.mov"));
+    let o = splice(&["export", &s(&p), &s(&out), "--codec", "prores_proxy"]);
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(!o.status.success() && !out.exists(), "{err}");
+    assert!(
+        err.contains("The separated sound of “tone”") && err.contains("the depth its mask uses is not worked out"),
+        "{err}"
+    );
+}
+
 /// `splice export` writes the samples every export writes (`splice_audio::deliver`; the
 /// application's are compared with it in its own tests), with every sound tool in use, and says
 /// when they clip.

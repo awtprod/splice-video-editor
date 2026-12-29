@@ -191,8 +191,15 @@ pub fn why_not(p: &Project, c: &Clip, what: Option<Target>) -> Option<&'static s
         None if adjustment => {
             Some("An adjustment clip covers the whole frame: give it a mask, and let the mask follow.")
         }
-        Some(t) if t.of(c).is_none() => Some("This mask or window is not there any more."),
-        _ => None,
+        Some(t) => match t.of(c) {
+            None => Some("This mask or window is not there any more."),
+            Some(m) if m.is_map() => Some(
+                "A depth or subject mask is where the picture says: it has no place of its own that could follow \
+                 something.",
+            ),
+            Some(_) => None,
+        },
+        None => None,
     }
 }
 

@@ -247,6 +247,8 @@ pub enum Command {
     },
     /// Track what a mask or a correction's window is on, or change its track.
     Track(crate::tracking::TrackEdit),
+    /// Work out what a mask made from the picture reads, stop that, or delete all of it.
+    Map(crate::maps_ui::MapEdit),
     /// Go along with a track of another clip, or no more.
     Follow(crate::following::FollowEdit),
     CopyGrade(ClipId),
@@ -907,6 +909,7 @@ impl SpliceApp {
             Command::Analyse(id) => self.analyse(&id)?,
             Command::CancelAnalysis(id) => self.cancel_analysis(&id)?,
             Command::Track(e) => self.track_edit(e)?,
+            Command::Map(e) => self.map_edit(e)?,
             Command::Follow(e) => self.follow_edit(e)?,
             Command::AutoColour(id) => self.auto_colour(&id)?,
             Command::MatchColour { clip, to } => self.match_colour(&clip, &to)?,

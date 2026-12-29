@@ -666,21 +666,19 @@ pub fn seconds(project: &ValidProject, selection: &[splice_model::ClipId], setti
     Some((b - a).as_secs_f64())
 }
 
+/// What the monitor and an export share of what was worked out of the media files.
+pub type WorkedOut = (Option<Arc<splice_engine::stabilize::Stabilizer>>, Option<Arc<splice_engine::maps::Maps>>);
+
 /// What an export needs beside the project: its folder, the analyses, FFmpeg, the parts of separated sound.
-type Beside = (
-    Option<PathBuf>,
-    Option<Arc<splice_engine::stabilize::Stabilizer>>,
-    Option<PathBuf>,
-    Option<splice_audio::parts::Store>,
-);
+type Beside = (Option<PathBuf>, WorkedOut, Option<PathBuf>, Option<splice_audio::parts::Store>);
 
 /// Starts exporting `project` on a worker thread, on the application's device; stabilised clips
-/// use `stabilizer`'s analyses (the monitor's); `ffmpeg` is the program named in the preferences
+/// use `stabilizer`'s analyses (the monitor's), masks made from the picture `maps`; `ffmpeg` is the program named in the preferences
 /// ([`crate::encoders`]).
 pub fn start(
     gpu: Arc<splice_render::Gpu>,
     project: &ValidProject,
-    (base, stabilizer, ffmpeg, parts): Beside,
+    (base, (stabilizer, maps), ffmpeg, parts): Beside,
     selection: &[splice_model::ClipId],
     settings: ExportSettings,
 ) -> Result<ExportJob, String> {
@@ -789,6 +787,7 @@ pub fn start(
                         resolver: Some(resolver),
                         stabilize_store: stabilizer.as_ref().map(|s| s.store().root().to_path_buf()),
                         stabilizer,
+                        maps,
                         ..Default::default()
                     },
                 );

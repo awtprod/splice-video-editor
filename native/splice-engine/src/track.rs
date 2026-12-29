@@ -284,6 +284,9 @@ pub fn prepare(
     }
     let c = &shown.clip;
     let mask = target.of(c).ok_or("This mask or window is not there any more.")?;
+    if mask.is_map() {
+        return Err("A depth or subject mask goes with the picture by itself: there is nothing to track.".into());
+    }
     let local = (project.frame_rate.frames(frame) - c.start).as_secs_f64();
     let step = project.frame_rate.frame().as_secs_f64();
     let drawn = |mask: &splice_model::schema::Mask| match target {
@@ -878,7 +881,7 @@ impl Tracking {
 }
 
 /// Lets everything else have the processor first (this thread, and those it starts).
-fn step_back() {
+pub(crate) fn step_back() {
     #[cfg(target_os = "linux")]
     // SAFETY: it takes three numbers; `0` is the calling thread. (It cannot fail but by leaving
     // the thread as it is.)

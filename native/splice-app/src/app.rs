@@ -446,6 +446,7 @@ pub struct SpliceApp {
     pub hidden: crate::finish_ui::Hidden,
     pub following: crate::following::FollowPanel,
     pub tracking: crate::tracking::TrackingPanel,
+    pub maps: crate::maps_ui::MapsPanel,
     /// The settings of camera RAW clips.
     pub raw: crate::raw_ui::RawPanel,
     /// Cameras' own proxies of RAW clips.
@@ -660,6 +661,7 @@ impl SpliceApp {
             hidden: Default::default(),
             following: Default::default(),
             tracking: Default::default(),
+            maps: Default::default(),
             joins: Default::default(),
             automation: Default::default(),
             sound_fx: Default::default(),
@@ -878,6 +880,7 @@ impl SpliceApp {
         self.secondaries.let_go();
         self.raw.let_go();
         self.tracking.forget();
+        self.maps.forget();
         self.effects.preview = None;
         self.effects.denoise.forget();
         self.colour.balance = Default::default();
@@ -1395,6 +1398,8 @@ impl SpliceApp {
         let Some(size) = self.program.view.size() else { return false };
         let stabilizer = self.shared_stabilizer();
         self.program.renderer.set_stabilizer(&stabilizer);
+        let maps = self.shared_maps();
+        self.program.renderer.set_maps(&maps);
         self.effects_housekeeping();
         // The eyedropper reads the second picture's alpha.
         let pick = self.secondary_picking();
@@ -1592,6 +1597,7 @@ impl SpliceApp {
         self.handle_keys(&ctx);
         self.run_pending();
         self.take_tracking(&ctx);
+        self.take_map(&ctx);
         self.denoise_housekeeping(&ctx);
         self.balance_housekeeping(&ctx);
         self.hold_effects();

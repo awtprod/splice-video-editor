@@ -352,6 +352,14 @@ fn not_separated(app: &mut SpliceApp, s: &ExportSettings) -> Result<(), String> 
     Err(what + " Then export again. Only if the user wants those clips as they were recorded: as_recorded.")
 }
 
+/// Why an export is not begun, with what its masks lack.
+fn and_maps(why: String, maps: Result<(), String>) -> String {
+    match maps {
+        Ok(()) => why,
+        Err(map) => format!("{why} It lacks something else too, which as_recorded does not change: {map}"),
+    }
+}
+
 /// Puts an export into the queue; what the model is told of it.
 fn queue(
     app: &mut SpliceApp,
@@ -382,9 +390,9 @@ fn queue(
     } else {
         "It goes on by itself.".into()
     };
-    if !as_recorded {
-        not_separated(app, &s)?;
-    }
+    // (Both are said at once: working the parts out takes minutes.)
+    let parts = if as_recorded { Ok(()) } else { not_separated(app, &s) };
+    parts.map_err(|why| and_maps(why, app.export_maps_ready(&s)))?;
     app.queue_export(s)?;
     v["id"] = json!(app.queue.jobs.last().map(|j| j.id));
     Ok(v.to_string())
@@ -519,7 +527,11 @@ fn render_queue(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
             }
             _ => {
                 let lacks = a["as_recorded"] != true && !app.job_not_ready(&app.queue.jobs[i]).is_empty();
-                let done = if lacks { Err(LACKS_PARTS.into()) } else { app.retry(i, false) };
+                let maps = app.job_maps_ready(i);
+                let done = match lacks {
+                    true => Err(and_maps(LACKS_PARTS.into(), maps)),
+                    false => maps.map_err(|e| format!("Not started: {e}")).and_then(|()| app.retry(i, false)),
+                };
                 if let Err(e) = done {
                     not.push((*id, e));
                 }
