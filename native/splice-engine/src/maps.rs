@@ -34,6 +34,7 @@ mod beside;
 mod coverage;
 mod frames;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
@@ -926,6 +927,11 @@ impl Shows {
         (frames.0..frames.1).map(|f| (f, self.film.as_ref().map_or((Time::ZERO, false), |s| s.source(f))))
     }
 
+    /// Whether it is a picture file: every frame of the clip shows the same.
+    pub fn is_still(&self) -> bool {
+        self.film.is_none()
+    }
+
     /// The first and last times, seconds.
     pub fn range(&self) -> [f64; 2] {
         let (a, b) = self.film.as_ref().map_or((Time::ZERO, Time::ZERO), |s| s.range());
@@ -1085,6 +1091,66 @@ pub fn check_known(
     maps.map_or(why.clone(), |maps| crate::subject::asked(why, project, maps, frames))
 }
 
+/// Every frame there is: of a nested sequence it is not asked which are seen.
+pub(crate) const ALL: (i64, i64) = (0, i64::MAX);
+
+/// A clip that is drawn, its timeline frames with its transitions, and what it plays.
+#[derive(Clone, Copy)]
+pub(crate) struct Drawn<'a> {
+    pub clip: &'a Clip,
+    pub frames: (i64, i64),
+    pub plays: Plays<'a>,
+}
+
+/// What a clip plays, at the end of its subclips.
+#[derive(Clone, Copy)]
+pub(crate) enum Plays<'a> {
+    Nest(&'a Project),
+    File(&'a Media),
+    /// It is an adjustment layer.
+    Adjusts,
+    /// A picture that is made, with nothing filmed in it.
+    Made,
+    Unknown,
+}
+
+/// A sequence as it is planned: each of its multicam clips is the angle that it shows.
+pub(crate) fn planned(project: &Project) -> Cow<'_, Project> {
+    match splice_model::editorial::expanded_project(project) {
+        Ok(Some((p, _))) => Cow::Owned(p),
+        // (Of one that cannot be planned no picture is drawn, and an angle is unknown.)
+        _ => Cow::Borrowed(project),
+    }
+}
+
+/// The clips of a [`planned`] sequence that are drawn between these frames. Whoever looks into the sequences
+/// that are nested goes by this, so that nobody forgets one that is an angle or has a subclip.
+pub(crate) fn drawn(planned: &Project, (first, stop): (i64, i64)) -> impl Iterator<Item = Drawn<'_>> {
+    planned.clips.iter().filter_map(move |c| {
+        let shown = c.kind == ClipKind::Video && c.is_enabled() && !planned.track_hidden(&c.kind, c.track);
+        let frames = shown.then(|| spans(planned, c)).filter(|f| f.0 < stop && f.1 > first)?;
+        let media = c.media_id.as_deref().and_then(|m| planned.media_by_id(m));
+        let plays = match media.and_then(|m| plan::root_media(planned, m).ok()) {
+            None => Plays::Unknown,
+            Some((root, _)) => match root.nested_project.as_deref() {
+                Some(child) => Plays::Nest(child),
+                None if root.multicam.is_some() => Plays::Unknown,
+                None if root.adjustment == Some(true) => Plays::Adjusts,
+                None if root.native_generator == Some(plan::GENERATOR_ADJUSTMENT) => Plays::Adjusts,
+                None if root.native_generator.is_some() => Plays::Made,
+                None => Plays::File(root),
+            },
+        };
+        Some(Drawn { clip: c, frames, plays })
+    })
+}
+
+/// The timeline frames of a clip, its transitions' included.
+pub(crate) fn spans(project: &Project, c: &Clip) -> (i64, i64) {
+    let (rate, (lead, tail)) = (project.frame_rate, plan::lead_and_tail(project, c));
+    (rate.frame_ceil(c.start - lead), rate.frame_ceil(c.end() + tail))
+}
+
 fn check_with(
     project: &Project,
     maps: Option<&Maps>,
@@ -1092,22 +1158,15 @@ fn check_with(
     (first, stop): (i64, i64),
     thorough: bool,
 ) -> Result<(), String> {
-    for c in &project.clips {
-        let rate = project.frame_rate;
-        let (lead, tail) = plan::lead_and_tail(project, c);
-        let outside = rate.frame_ceil(c.start - lead) >= stop || rate.frame_ceil(c.end() + tail) <= first;
-        if c.kind != ClipKind::Video || c.enabled == Some(false) || project.track_hidden(&c.kind, c.track) || outside {
-            continue;
-        }
-        let media = c.media_id.as_deref().and_then(|m| project.media_by_id(m));
-        let root = media.and_then(|m| plan::root_media(project, m).ok()).map(|r| r.0);
-        if let Some(child) = root.and_then(|r| r.nested_project.as_deref()) {
-            check_with(child, maps, find, (0, i64::MAX), thorough)?;
+    let planned = planned(project);
+    for Drawn { clip: c, plays, .. } in drawn(&planned, (first, stop)) {
+        if let Plays::Nest(child) = plays {
+            check_with(child, maps, find, ALL, thorough)?;
         }
         if needed(c).next().is_none() {
             continue;
         }
-        let name = named(project, c);
+        let name = named_in(project, &c.id);
         let Ok((_, item)) = Shows::of(project, &c.id) else {
             return Err(format!("{name}: {NO_PICTURE}. Remove the mask, or put it on the clips inside."));
         };

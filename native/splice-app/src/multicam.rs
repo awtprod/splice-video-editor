@@ -533,6 +533,8 @@ pub fn multicam_item(
     m.input_lut = None;
     m.input_color = None;
     m.raw = None;
+    // (The first may be a nested sequence: that is an angle of it, not what it is.)
+    (m.nested_project, m.nested_sequence) = (None, None);
     m.duration = total;
     m.bin = bin;
     m.kind = if first.kind == MediaKind::Audio { MediaKind::Audio } else { MediaKind::Video };
