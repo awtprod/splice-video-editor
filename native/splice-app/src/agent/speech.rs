@@ -111,7 +111,7 @@ pub fn tools() -> Vec<Tool> {
             ),
             run: |app, a| {
                 if let Some(file) = a["file"].as_str() {
-                    app.run(Command::Speech(Do::UseFile(file.trim().into())))?;
+                    for_tool(app, Do::UseFile(file.trim().into()))?;
                     return Ok(Did::Measuring(Measure::Speech));
                 }
                 let m = models::named(a["model"].as_str().unwrap_or_default()).ok_or("There is no such model.")?;
@@ -122,7 +122,7 @@ pub fn tools() -> Vec<Tool> {
                 if app.outside() {
                     return Err(NO_MODEL.into());
                 }
-                app.run(Command::Speech(Do::Fetch(m.id)))?;
+                for_tool(app, Do::Fetch(m.id))?;
                 Ok(Did::Measuring(Measure::Speech))
             },
             says: |_, a| match models::named(a["model"].as_str().unwrap_or_default()) {
@@ -210,6 +210,9 @@ pub fn tools() -> Vec<Tool> {
                 let all: &[Value] = a["cuts"].as_array().map_or(&[], Vec::as_slice);
                 let one = |c: &Value| match c["words"].as_str() {
                     Some(w) if c["near"].is_number() => format!("“{}” nearest to {}", short(w), at(p, &c["near"])),
+                    Some(w) if c["from"].is_number() || c["to"].is_number() => {
+                        format!("“{}”{}", short(w), between(p, c))
+                    }
                     Some(w) => format!("“{}”", short(w)),
                     None => format!("what is said from {} to {}", at(p, &c["from"]), at(p, &c["to"])),
                 };
@@ -290,18 +293,11 @@ pub fn tools() -> Vec<Tool> {
             ),
             run: captions,
             says: |p, a| {
-                let part = match (a["from"].is_number(), a["to"].is_number()) {
-                    (false, false) => String::new(),
-                    (true, false) => format!(" from {} on", at(p, &a["from"])),
-                    (false, true) => format!(" until {}", at(p, &a["to"])),
-                    (true, true) => format!(" from {} to {}", at(p, &a["from"]), at(p, &a["to"])),
-                };
-                let said = format!("Write captions of what is said{part}");
+                let said = format!("Write captions of what is said{}", between(p, a));
                 match p.captions.iter().flatten().count() {
                     0 => said,
                     _ if a["keep"] == true => format!("{said}, beside those that are there"),
-                    _ if !part.is_empty() => format!("{said}, in place of those that are there in that time"),
-                    n => format!("{said} in place of the {n} that are there"),
+                    _ => format!("{said}, in place of those that are there from the first new one to the last"),
                 }
             },
         },
@@ -430,8 +426,27 @@ fn language(id: &str) -> &str {
 /// How many cuts a question names one by one.
 const NAMED: usize = 12;
 
+/// The time a call is about, where it gives one.
+fn between(p: &splice_model::ValidProject, a: &Value) -> String {
+    match (a["from"].is_number(), a["to"].is_number()) {
+        (false, false) => String::new(),
+        (true, false) => format!(" from {} on", at(p, &a["from"])),
+        (false, true) => format!(" until {}", at(p, &a["to"])),
+        (true, true) => format!(" from {} to {}", at(p, &a["from"]), at(p, &a["to"])),
+    }
+}
+
 fn in_items(p: &splice_model::ValidProject, media: &Value) -> String {
     format!("in {}", super::craft::items(p, media))
+}
+
+/// Begins a job that is a tool's own. (The user's windows stay as they are, and so does what waits in
+/// them: who asks here is told that a model is missing.)
+fn for_tool(app: &mut SpliceApp, what: Do) -> Result<(), String> {
+    app.speech.for_tool = true;
+    let did = app.run(Command::Speech(what));
+    app.speech.for_tool = false;
+    did
 }
 
 fn transcribe(app: &mut SpliceApp, a: &Value) -> Run {
@@ -440,10 +455,7 @@ fn transcribe(app: &mut SpliceApp, a: &Value) -> Run {
     if let Some(l) = a["language"].as_str() {
         app.run(Command::Speech(Do::Language((l != FOUND_OUT).then(|| l.into()))))?;
     }
-    // (The user's windows stay as they are: who asks here is told that a model is missing.)
-    app.speech.for_tool = true;
-    let did = app.run(Command::Speech(Do::Transcribe { media, again: a["again"] == true }));
-    app.speech.for_tool = false;
+    let did = for_tool(app, Do::Transcribe { media, again: a["again"] == true });
     let lacks = std::mem::take(&mut app.speech.lacks_model);
     // (It is there for the call that comes once a model is.)
     if did.is_err() && a["language"].is_string() {

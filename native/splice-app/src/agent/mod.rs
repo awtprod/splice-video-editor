@@ -1277,7 +1277,7 @@ impl SpliceApp {
                             let said = |id: MediaId| format!("The multicam item is {id}.");
                             (made.map(|r| r.map(said)), app.multicam_listening.is_some())
                         }
-                        Measure::Speech => (app.take_speech(), app.speech.busy()),
+                        Measure::Speech => (app.take_speech(), app.speech.busy_for_tool()),
                     };
                     app.doc.editor.join(false);
                     got
@@ -1341,7 +1341,7 @@ impl SpliceApp {
             Measure::Sound => self.sound_jobs.stop(),
             Measure::Multicam => self.multicam_listening = None,
             Measure::Track => self.tracking.forget(),
-            Measure::Speech => self.speech.stop(),
+            Measure::Speech => self.speech.stop_tool(),
         }
     }
 

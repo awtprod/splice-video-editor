@@ -172,8 +172,11 @@ pub struct State {
     /// How the last job ended, until somebody is told.
     over: Option<Result<String, String>>,
     window: Option<Window>,
-    /// A tool asks: no window opens for a model that is missing, but `lacks_model` says so.
+    /// A tool asks: no window opens for a model that is missing, but `lacks_model` says so, and what
+    /// begins is the tool's job.
     pub(crate) for_tool: bool,
+    /// What is under way was begun by a tool.
+    tools: bool,
     pub(crate) lacks_model: bool,
     /// Which of [`MODELS`] are there.
     there: [bool; MODELS.len()],
@@ -201,6 +204,7 @@ impl State {
             over: None,
             window: None,
             for_tool: false,
+            tools: false,
             lacks_model: false,
             there: Default::default(),
             lists: Default::default(),
@@ -231,9 +235,23 @@ impl State {
         self.fetching.is_some() || self.listening.is_some()
     }
 
+    /// Whether a tool's job is under way. (What the user asked for may begin when its model is there.)
+    pub(crate) fn busy_for_tool(&self) -> bool {
+        self.busy() && self.tools
+    }
+
     /// Whether a word of a transcript is written otherwise than it was heard.
     pub(crate) fn is_corrected(&mut self, of: &Source, word: usize) -> bool {
         self.entry(of).and_then(|e| e.transcript.as_ref()).is_some_and(|t| t.corrected.contains_key(&word))
+    }
+
+    /// What is being fetched has come (tests: no model is fetched there).
+    pub fn has_fetched(&mut self) {
+        if let Some(f) = &mut self.fetching {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = tx.send(Ok(()));
+            f.over = rx;
+        }
     }
 
     /// The window that is open (tests).
@@ -257,8 +275,8 @@ impl State {
     fn stopped(&mut self) -> Result<String, String> {
         let n = |n: usize| if n == 1 { "1 file".into() } else { format!("{n} files") };
         // (It ended just before.)
-        if let Some(over) = self.over.take().filter(|_| !self.busy()) {
-            return over;
+        if !self.busy_for_tool() {
+            return self.over.take().unwrap_or_else(|| Err("Stopped. Nothing was left to do.".into()));
         }
         let said = match (&self.listening, &self.fetching) {
             (Some(l), _) if l.heard == 0 => "Nothing was transcribed until then.".into(),
@@ -267,8 +285,18 @@ impl State {
             (_, Some(_)) => "The speech model was not fetched to its end. What there is of it is kept.".into(),
             _ => "Nothing was left to do.".into(),
         };
-        self.stop();
+        self.stop_tool();
         Err(format!("Stopped. {said}"))
+    }
+
+    /// Ends what a tool began, if that is under way. What the user wants done once a model is there
+    /// goes on waiting for it.
+    pub(crate) fn stop_tool(&mut self) {
+        if self.busy_for_tool() {
+            let then = self.then.take();
+            self.stop();
+            self.then = then;
+        }
     }
 
     /// Listening and fetching end; what was heard until now is kept.
@@ -502,6 +530,7 @@ impl SpliceApp {
         whisper::runs_here().map_err(|e| sentence(&e))?;
         let f = Fetching::start(what, self.speech.models.clone(), self.speech.fetches_from.clone())?;
         self.speech.fetching = Some(f);
+        self.speech.tools = self.speech.for_tool;
         Ok(())
     }
 
@@ -649,6 +678,7 @@ impl SpliceApp {
         let base = self.doc.base_dir().map(std::path::Path::to_path_buf);
         self.speech.over = None;
         self.speech.listening = Some(Listening::start(tasks, with, open, language, base, &self.speech.threads)?);
+        self.speech.tools = self.speech.for_tool;
         Ok(())
     }
 
@@ -673,7 +703,6 @@ impl SpliceApp {
 
     /// Ends the job of a request that is ended: how it ended, if it just had, or what is kept of it.
     pub(crate) fn stop_speech(&mut self) -> Result<String, String> {
-        self.speech.then = None;
         self.speech_come();
         self.speech.stopped()
     }
@@ -694,6 +723,7 @@ impl SpliceApp {
         });
         if let Some((what, r)) = fetched {
             self.speech.fetching = None;
+            let for_tool = self.speech.tools;
             self.speech.over = Some(r.and_then(|()| {
                 let said = match what {
                     Comes::Net(m) => {
@@ -707,10 +737,15 @@ impl SpliceApp {
                         format!("{name} is used for speech from now on.")
                     }
                 };
-                self.after_model().map(|()| said)
+                match self.after_model() {
+                    // (A tool that brought the model has it: what fails now was the user's.)
+                    Err(e) if for_tool => self.notify_failure(e),
+                    r => r?,
+                }
+                Ok(said)
             }));
-            // (What waited for it says itself how it ends.)
-            if self.speech.listening.is_some() {
+            // (What waited for it says itself how it ends. A tool is told of its model.)
+            if self.speech.listening.is_some() && !for_tool {
                 self.speech.over = None;
             }
         }

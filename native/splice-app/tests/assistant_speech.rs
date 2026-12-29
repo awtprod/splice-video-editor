@@ -361,6 +361,8 @@ fn the_questions_name_what_decides() {
             ("correct_word", json!({ "word": "Zara", "write": "Sara", "near": 0.0 })),
             ("captions_from_speech", json!({ "from": 0.0, "to": 0.0 })),
             ("captions_from_speech", json!({ "from": 0.0, "to": 2.0 })),
+            ("captions_from_speech", json!({})),
+            ("cut_words", json!({ "cuts": [{ "words": "Water", "from": 3.0, "to": 30.0 }] })),
         ]),
     );
     talk_to(&mut app, &stand, Form::Claude);
@@ -373,6 +375,8 @@ fn the_questions_name_what_decides() {
         "Cut out “Water” nearest to 01:00:02:00",
         "where it is said nearest to 01:00:00:00",
         "Write captions of what is said from 01:00:00:00 to 01:00:02:00",
+        "said, in place of those that are there from the first new one to the last",
+        "Cut out “Water” from 01:00:03:00 to 01:00:30:00",
     ] {
         assert!(asked.contains(part), "{part:?} in {asked}");
     }
@@ -425,4 +429,63 @@ fn the_users_own_window_for_a_model_stays_open() {
     new_project(&mut app, "Empty");
     let why = try_call(&mut app, "transcribe", &json!({ "language": "de" })).unwrap_err();
     assert!(why.contains("Nothing is heard") && app.prefs.speech.language.is_none(), "{why}");
+}
+
+/// The user has asked for a transcription and is asked for a model, which the assistant then brings,
+/// or begins to: that is its job, and what waits for the model is the user's.
+#[test]
+fn what_the_user_waits_for_is_not_the_assistants() {
+    waits_for_a_model("chat-speech-waits", false);
+}
+
+/// The same when the request is stopped just as the model comes.
+#[test]
+fn a_stop_as_the_model_comes_leaves_what_the_user_waits_for() {
+    waits_for_a_model("chat-speech-waits-stop", true);
+}
+
+fn waits_for_a_model(name: &str, stopped: bool) {
+    let dir = common::scratch(name);
+    let mut app = common::app(&dir);
+    lay(&mut app, &dir, &[("a.mov", "Water")]);
+    // (Nobody answers there.)
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    app.speech.fetches_from = Some(format!("http://{}/model", l.local_addr().unwrap()));
+    let fetch = || Says::Answer("", vec![("get_speech_model", json!({ "model": "english" }))]);
+    let stand = Stand::start(Form::Claude, vec![fetch(), fetch(), Says::Answer("Done.", vec![])]);
+    talk_to(&mut app, &stand, Form::Claude);
+    app.run(Command::Speech(Do::Transcribe { media: vec![], again: false })).unwrap();
+    hears_slowly(&mut app, true);
+    let mut h = window(app);
+    let brings = |h: &mut App| {
+        h.state_mut().tell_assistant("get a model", false).unwrap();
+        step_until(h, "the question", |a| !a.agent.asked().is_empty());
+        h.state_mut().answer_assistant(true, false);
+        step_until(h, "the fetch", |a| a.speech.busy());
+    };
+    // Stopped: the user's window and what waits there stay.
+    brings(&mut h);
+    h.state_mut().stop_assistant();
+    assert!(!h.state().speech.busy() && h.state().speech.open_window() == Some(Window::Model));
+    // It comes: the assistant is done, and what the user wanted begins and is theirs.
+    brings(&mut h);
+    let model = splice_speech::models::named("english").unwrap();
+    std::fs::create_dir_all(dir.join("config/speech")).unwrap();
+    std::fs::File::create(model.path(&dir.join("config/speech"))).unwrap().set_len(model.size).unwrap();
+    h.state_mut().speech.has_fetched();
+    if stopped {
+        h.state_mut().stop_assistant();
+        assert!(!h.state().agent.busy());
+    } else {
+        step_until(&mut h, "the end of the request", |a| !a.agent.busy());
+        let told = stand.asked().pop().unwrap().1.to_string();
+        assert!(log(&h).contains("Done.") && told.contains("“English” is there"), "{told}");
+    }
+    let hears = |h: &App| h.state().speech.progress().is_some_and(|p| p.what.starts_with("Transcribing"));
+    step_until(&mut h, "the listening", |a| a.speech.progress().is_some_and(|p| p.what.starts_with("Transcribing")));
+    assert!(h.state().speech.open_window().is_none());
+    h.state_mut().stop_assistant();
+    h.step();
+    assert!(hears(&h), "nobody but the user ends it");
+    h.state_mut().run(Command::Speech(Do::Cancel)).unwrap();
 }

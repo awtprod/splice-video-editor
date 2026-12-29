@@ -293,7 +293,7 @@ pub struct EngineRenderer {
     base: SharedBase,
     cache_bytes: usize,
     /// The render thread, once a monitor was drawn.
-    thread: Option<JoinHandle<()>>,
+    thread: Option<Drawing>,
     started: bool,
     /// Pipelines are made before they are needed.
     ahead: bool,
@@ -334,6 +334,31 @@ pub struct EngineRenderer {
     open: RefCell<Option<(ValidProject, Time, ValidProject, bool)>>,
 }
 
+/// A renderer's thread. Whoever drops it waits until the frame it draws is over ([`LEAVES`]).
+pub struct Drawing(Option<JoinHandle<()>>);
+
+impl Drawing {
+    pub fn is_over(&self) -> bool {
+        self.0.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+}
+
+impl Drop for Drawing {
+    fn drop(&mut self) {
+        let since = Instant::now();
+        while !self.is_over() {
+            if since.elapsed() > LEAVES {
+                log::warn!("a monitor's frame was still being drawn after {} s", LEAVES.as_secs());
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if let Some(thread) = self.0.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// How long the end of a renderer waits for the frame being drawn. The process ends after it, and
 /// takes the graphics driver's libraries down: a thread that still draws can crash in them (seen
 /// once in a test program: a SIGSEGV in LLVM under lavapipe). A file on a drive that does not
@@ -342,25 +367,21 @@ const LEAVES: Duration = Duration::from_secs(5);
 
 impl Drop for EngineRenderer {
     fn drop(&mut self) {
+        drop(self.leave());
+    }
+}
+
+impl EngineRenderer {
+    /// Nothing more is drawn. What is still at it, for whoever does not want to wait for that now.
+    pub(crate) fn leave(&mut self) -> Option<Drawing> {
         if let Ok(mut a) = self.shared.asks.lock() {
             a.quit = true;
         }
         self.shared.outdated.store(true, Ordering::Relaxed);
         self.shared.wake.notify_all();
-        let Some(thread) = self.thread.take() else { return };
-        let since = Instant::now();
-        while !thread.is_finished() {
-            if since.elapsed() > LEAVES {
-                log::warn!("the monitor's frame was still being drawn after {} s", LEAVES.as_secs());
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let _ = thread.join();
+        self.thread.take()
     }
-}
 
-impl EngineRenderer {
     /// A renderer whose engine keeps up to `cache_mib` MiB of decoded frames.
     pub fn new(cache_mib: usize) -> EngineRenderer {
         EngineRenderer {
@@ -454,7 +475,7 @@ impl EngineRenderer {
             .name("splice-program".into())
             .spawn(move || render_thread(gpu, options, shared, done_tx, recycle_rx, ahead));
         match spawned {
-            Ok(t) => self.thread = Some(t),
+            Ok(t) => self.thread = Some(Drawing(Some(t))),
             Err(e) => log::error!("could not start the program monitor's render thread: {e}"),
         }
     }
