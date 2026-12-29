@@ -4,7 +4,7 @@
 
 use egui::{Color32, Painter, Rect, Stroke, Ui, pos2, vec2};
 use splice_model::MediaId;
-use splice_model::schema::{Media, MediaKind, Project, Transition};
+use splice_model::schema::{Clip, Media, MediaKind, Project, Transition};
 use splice_model::transition::{self, TransitionStyle};
 
 use crate::transitions::{Look, Shown, TransitionEdit};
@@ -129,6 +129,16 @@ pub(crate) fn name_of(kind: &Transition, style: &TransitionStyle) -> String {
         _ => Look::Dissolve,
     };
     name(look, style)
+}
+
+/// The transition into a clip, for a sentence: `the transition “Iris open” into “b.mov” on V1`.
+pub(crate) fn into_clip(p: &splice_model::ValidProject, c: &Clip) -> String {
+    let kind = c.transition_kind();
+    let name = match (&kind, &c.transition_match_name) {
+        (Transition::Native, Some(n)) => crate::agent::tools::one_line(n),
+        _ => name_of(&kind, &c.transition_style.clone().unwrap_or_default()),
+    };
+    format!("the transition “{name}” into “{}” on {}", crate::agent::tools::clip_name(p, c), c.track)
 }
 
 /// A transition's name: "Wipe left to right", "Push upwards", "Dip to white".

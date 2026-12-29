@@ -47,6 +47,7 @@ licenses/
   fonts/   egui's (Ubuntu Font Licence, OFL, Hack, emoji) and the title fonts' (DM Sans, IBM Plex Mono)
   embedded/py-premiere-LICENSE.txt   the Premiere exporter's effect and title templates (MIT),
            compiled in with include_bytes!/include_str!, which cargo-about cannot see
+  embedded/whisper.cpp-LICENSE.txt   the C++ inside the whisper-rs-sys crate (MIT): speech to text
 ```
 
 The editor finds `licenses/` beside itself (Help → Licences; `SPLICE_LICENSES_DIR` overrides).

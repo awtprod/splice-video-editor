@@ -5,6 +5,7 @@
 use serde_json::Value;
 use splice_audio::duck::{BOUNDS, Ducking};
 use splice_audio::level::Target;
+use splice_model::edit::Edge;
 use splice_model::edit::attributes::Attributes;
 use splice_model::edit::captions::{self, CaptionPatch};
 use splice_model::edit::curves::Point;
@@ -12,9 +13,8 @@ use splice_model::edit::ops::{self, Ctx, MarkerPatch, Move, PlaceMode, Placement
 use splice_model::edit::project_ops::{self as po, ClipLook, ClipSound};
 use splice_model::edit::sequence::SequenceSettings;
 use splice_model::edit::titles::TitlePatch;
-use splice_model::edit::{Edge, commit};
 use splice_model::schema::{
-    AudioFx, AudioMode, AudioTransition, AutomationPoint, ChannelMap, Clip, ClipColor, ClipKind, MARKER_COLORS, Marks,
+    AudioFx, AudioMode, AudioTransition, AutomationPoint, ChannelMap, Clip, ClipColor, ClipKind, MARKER_COLORS,
     MediaKind, SourceMarks, TrackKind, Transition,
 };
 use splice_model::transition::{MIXES, MOTIONS, TransitionStyle};
@@ -913,7 +913,7 @@ pub fn tools() -> Vec<Tool> {
         ),
         tool(
             "add_captions",
-            "Adds captions (subtitles). You cannot hear words: the text must come from the user or the project.",
+            "Adds captions (subtitles) with words you give. For what is said use captions_from_speech.",
             object(
                 &[(
                     "captions",
@@ -1485,21 +1485,7 @@ fn remove_ranges(app: &mut SpliceApp, a: &Value) -> Run {
     if let Some(w) = ranges.windows(2).find(|w| w[1].0 < w[0].1) {
         return Err(format!("The stretches at {} s and {} s overlap.", secs(w[0].0), secs(w[1].0)));
     }
-    let close = a["ripple"] == true;
-    let marks = p.marks.clone();
-    app.edit(|p, c, ids| {
-        // From the last to the first, whose times then still hold. One edit.
-        let mut now = p.clone();
-        for (from, to) in ranges.iter().rev() {
-            let mut q = now.to_project();
-            q.marks = Some(Marks { mark_in: Some(*from), mark_out: Some(*to), extra: Default::default() });
-            let q = ValidProject::check(q)?;
-            now = ops::lift_range(&q, close, c, ids)?.unwrap_or(now);
-        }
-        let mut next = now.to_project();
-        next.marks = marks;
-        commit(p, next, c)
-    })?;
+    app.edit(|p, c, ids| ops::remove_ranges(p, &ranges, a["ripple"] == true, &[], c, ids))?;
     done()
 }
 

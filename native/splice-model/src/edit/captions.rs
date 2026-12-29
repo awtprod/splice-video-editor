@@ -6,8 +6,8 @@
 
 use serde_json::Value;
 
-use super::commit;
 use super::ops::{Ctx, Outcome, ensure_unblocked};
+use super::{Ids, commit};
 use crate::error::{Code, Result, fail};
 use crate::schema::{Caption, Extra};
 use crate::time::Time;
@@ -134,6 +134,31 @@ pub fn import_captions(p: &ValidProject, cues: Vec<Caption>, ctx: Ctx) -> Outcom
     ensure_unblocked(&ctx)?;
     let mut next = p.to_project();
     next.captions.get_or_insert_with(Vec::new).extend(cues);
+    commit(p, next, ctx)
+}
+
+/// Adds a caption for each line (its start, end and text), and with `replace` takes those away that
+/// are shown between the first and the last of them. One edit.
+pub fn write_captions(
+    p: &ValidProject,
+    lines: &[(Time, Time, String)],
+    replace: bool,
+    ctx: Ctx,
+    ids: &mut Ids,
+) -> Outcome {
+    let (Some(from), Some(to)) = (lines.iter().map(|l| l.0).min(), lines.iter().map(|l| l.1).max()) else {
+        return Ok(None);
+    };
+    ensure_unblocked(&ctx)?;
+    let mut next = p.to_project();
+    let all = next.captions.get_or_insert_with(Vec::new);
+    if replace {
+        all.retain(|c| c.start >= to || c.start + c.duration <= from);
+    }
+    for (from, to, text) in lines {
+        ends_in_a_day(*from, *to - *from)?;
+        all.push(caption(ids.fresh(), text.clone(), *from, *to - *from));
+    }
     commit(p, next, ctx)
 }
 

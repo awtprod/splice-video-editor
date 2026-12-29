@@ -136,21 +136,23 @@ corruption passes, or if any passing record received none.
 
 | Rule | Records |
 |---|---:|
-| literal rate | 1,299 |
+| literal rate | 1,295 |
 | rounding past the source | 142 |
+| extract past a linked clip | 30 |
+| extract without sync lock | 18 |
 | float noise | 13 |
 | source allowance | 8 |
+| separated sound | 5 |
 | minimum length | 4 |
 | half-frame speed tie | 3 |
 | already past its source | 2 |
-| fade at a cut | 2 |
 | ripple of an unmoved edge | 2 |
+| fade at a cut | 1 |
 | clip marker at a clip's edge | 1 |
-| literal rate with a fade at a cut | 1 |
 | nullClip | 1 |
 | sub-tick keyframe time | 1 |
 
-Every other record (27,758 of 29,237) matches exactly.
+Every other record (27,711 of 29,237) matches exactly.
 
 Environment variables:
 

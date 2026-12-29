@@ -35,6 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use splice_engine::{
@@ -291,6 +292,8 @@ pub struct EngineRenderer {
     shared: Arc<Shared>,
     base: SharedBase,
     cache_bytes: usize,
+    /// The render thread, once a monitor was drawn.
+    thread: Option<JoinHandle<()>>,
     started: bool,
     /// Pipelines are made before they are needed.
     ahead: bool,
@@ -331,12 +334,29 @@ pub struct EngineRenderer {
     open: RefCell<Option<(ValidProject, Time, ValidProject, bool)>>,
 }
 
+/// How long the end of a renderer waits for the frame being drawn. The process ends after it, and
+/// takes the graphics driver's libraries down: a thread that still draws can crash in them (seen
+/// once in a test program: a SIGSEGV in LLVM under lavapipe). A file on a drive that does not
+/// answer holds the program no longer than this.
+const LEAVES: Duration = Duration::from_secs(5);
+
 impl Drop for EngineRenderer {
     fn drop(&mut self) {
         if let Ok(mut a) = self.shared.asks.lock() {
             a.quit = true;
         }
+        self.shared.outdated.store(true, Ordering::Relaxed);
         self.shared.wake.notify_all();
+        let Some(thread) = self.thread.take() else { return };
+        let since = Instant::now();
+        while !thread.is_finished() {
+            if since.elapsed() > LEAVES {
+                log::warn!("the monitor's frame was still being drawn after {} s", LEAVES.as_secs());
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let _ = thread.join();
     }
 }
 
@@ -356,6 +376,7 @@ impl EngineRenderer {
             }),
             base: Arc::new(RwLock::new(None)),
             cache_bytes: cache_mib.max(64) << 20,
+            thread: None,
             started: false,
             ahead: true,
             first_shown: false,
@@ -432,8 +453,9 @@ impl EngineRenderer {
         let spawned = std::thread::Builder::new()
             .name("splice-program".into())
             .spawn(move || render_thread(gpu, options, shared, done_tx, recycle_rx, ahead));
-        if let Err(e) = spawned {
-            log::error!("could not start the program monitor's render thread: {e}");
+        match spawned {
+            Ok(t) => self.thread = Some(t),
+            Err(e) => log::error!("could not start the program monitor's render thread: {e}"),
         }
     }
 

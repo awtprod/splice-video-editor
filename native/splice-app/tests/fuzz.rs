@@ -52,7 +52,7 @@ fn prepare(app: &mut splice_app::SpliceApp, rng: &mut Rng, a: Action) {
     let Some(mut c) = p.clips.get(rng.below(p.clips.len().max(1) as u64) as usize).cloned() else { return };
     // Rippling is mostly refused in the middle of a random sequence (linked clips that would
     // part, a clip in the way): half the time, the clip with nothing after it.
-    if matches!(a, Action::RippleTrimStart | Action::RippleTrimEnd)
+    if matches!(a, Action::RippleTrimStart | Action::RippleTrimEnd | Action::Extract)
         && rng.below(2) == 0
         && let Some(last) = p.clips.iter().max_by_key(|c| c.end())
     {

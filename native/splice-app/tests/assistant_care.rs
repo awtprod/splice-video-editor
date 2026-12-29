@@ -1412,3 +1412,40 @@ fn a_chat_goes_along_with_save_as() {
     kept_so(&mut h, &dir, "all of it to be gone", |k| k.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A call of several settings that is refused for one of them has changed none.
+#[test]
+fn settings_are_all_looked_at_before_any_is_changed() {
+    let dir = common::scratch("care-settings");
+    let mut app = with_clips(&dir);
+    let (prefs, keys) = (app.prefs.clone(), app.keymap_text.clone());
+    let (tool, snapping) = (app.tool, app.prefs.snapping);
+    let all = json!({ "autosave_seconds": 7, "cache_mb": 999, "play_sound": !prefs.audio, "bin_thumbnails": !prefs.bin_thumbnails,
+        "default_transition": "iris", "shortcut_for": "save-project", "keys": "F9" });
+    let with = |k: &str, v: Value| {
+        let mut a = all.clone();
+        a[k] = v;
+        a
+    };
+    let calls = [
+        ("set_preferences", with("sound_device", json!("No such device")), "no sound output"),
+        ("set_preferences", with("keys", json!("Ctrl+NoSuchKey")), ""),
+        ("set_preferences", with("shortcut_for", json!("no-such-action")), "no action"),
+        ("show", json!({ "snapping": !snapping, "tool": "razor", "source": "no-such" }), "no media item"),
+        ("show", json!({ "snapping": !snapping, "tool": "razor", "match_frame": "no-such" }), "no clip"),
+    ];
+    for (name, args, says) in calls {
+        let e = try_call(&mut app, name, &args).unwrap_err();
+        assert!(e.contains(says), "{args}: {e}");
+        assert!(app.prefs == prefs && app.keymap_text == keys && app.tool == tool, "{args}");
+        let kept = splice_app::prefs::Prefs::load(&dir.join("config"));
+        assert_eq!(kept.default_transition, prefs.default_transition, "{args}");
+    }
+    try_call(&mut app, "set_preferences", &all).unwrap();
+    assert_eq!(
+        (app.prefs.default_transition.style.motion(), app.keymap.keys_of(Action::SaveProject)),
+        ("iris", "F9".into())
+    );
+    assert_eq!((app.prefs.autosave_seconds, app.prefs.cache_mib), (7, 999));
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -525,6 +525,19 @@ fn drop_choices(p: &Project, next: &mut Project, lost: &Lost) {
     }
 }
 
+/// Whether the transition into `c` goes when what is between two times is taken out of its track
+/// (`gone`), or something else is put there: it is on in that time, or its cut is at its edge.
+pub fn transition_goes(p: &Project, c: &Clip, from: Time, to: Time, gone: bool) -> bool {
+    let t = c.transition_kind();
+    if !(is_blend(&t) || t == Transition::Native) {
+        return false;
+    }
+    let head = c.start - transition_before(p, c);
+    let tail = head + requested_transition_length(p, c);
+    let cut_in_range = c.start >= from - E6 && if gone { c.start <= to + E6 } else { c.start < to - E6 };
+    cut_in_range || (head < to - E6 && tail > from + E6)
+}
+
 /// `clearRange`: remove material between two times on the given lanes, cutting clips that
 /// cross the range. Call `settle` on the result once the edit has moved what it moves.
 pub(super) fn clear_range(
@@ -540,14 +553,7 @@ pub(super) fn clear_range(
     let mut lost = Lost::default();
     for i in 0..source.clips.len() {
         let c = &source.clips[i];
-        let t = c.transition_kind();
-        if !lane_in(lanes, c) || !(is_blend(&t) || t == Transition::Native) {
-            continue;
-        }
-        let head = c.start - transition_before(source, c);
-        let tail = head + requested_transition_length(source, c);
-        let cut_in_range = c.start >= from - E6 && if lift { c.start <= to + E6 } else { c.start < to - E6 };
-        if cut_in_range || (head < to - E6 && tail > from + E6) {
+        if lane_in(lanes, c) && transition_goes(source, c, from, to, lift) {
             lost.add(c);
             let mut c = source.clips.make_mut(i);
             c.transition = Some(Transition::None);
@@ -744,28 +750,118 @@ pub fn delete_clips(p: &ValidProject, chosen: &[ClipId], ripple: bool, ctx: Ctx,
     commit(p, next, ctx)
 }
 
-/// `Editor.liftRange({extract})`: remove the timeline In-Out range on every unlocked track,
-/// leaving a gap (lift) or closing it (extract).
+/// `Editor.liftRange({extract})`: remove the timeline In-Out range, leaving a gap (lift) or closing
+/// it (extract). A lift is on every unlocked track; an extract is a ripple, see [`remove_ranges`].
 pub fn lift_range(p: &ValidProject, extract: bool, ctx: Ctx, ids: &mut Ids) -> Outcome {
     let marks = p.marks.clone().unwrap_or_default();
     let (Some(from), Some(to)) = (marks.mark_in, marks.mark_out) else {
         return fail(Code::InvalidArgument, "Mark a timeline In and Out first (I and O).");
     };
-    let lanes: HashSet<Lane> = p.clips.iter().filter(|c| !p.track_locked(&c.kind, c.track)).map(|c| c.lane()).collect();
     ensure_unblocked(&ctx)?;
     let mut next = p.to_project();
-    let links = clear_range(p, &mut next, &lanes, from, to, true, ids)?;
+    clear_ranges(p, &mut next, &[(from, to)], extract, &[], ids)?;
     if extract {
-        next.clips.for_each_mut(|c| {
-            if lanes.contains(&c.lane()) && c.start >= to - E6 {
-                let start = snap(p, c.start - (to - from));
-                c.to_mut().start = start;
-            }
-        });
         next.marks = None;
     }
-    links.settle(&mut next);
     commit(p, next, ctx)
+}
+
+/// Removes several stretches of the timeline, one after another and apart from each other: what
+/// [`lift_range`] does with each, in one edit and checked once, so that the hesitations of an hour
+/// go in a moment. The marks stay.
+///
+/// Without `close` they go on every unlocked track. With it the gaps are closed, as in every ripple:
+/// a track without sync lock stays as it is, unless it is one of `about`, the tracks the edit is
+/// about; and the captions go along with what they are written under. It is refused where that would
+/// pull linked clips apart.
+pub fn remove_ranges(
+    p: &ValidProject,
+    ranges: &[(Time, Time)],
+    close: bool,
+    about: &[TrackRef],
+    ctx: Ctx,
+    ids: &mut Ids,
+) -> Outcome {
+    let ranges: Vec<(Time, Time)> = ranges.iter().map(|r| (snap(p, r.0), snap(p, r.1))).collect();
+    if ranges.iter().any(|r| r.0 < Time::ZERO || r.1 <= r.0) || ranges.windows(2).any(|w| w[1].0 < w[0].1) {
+        return fail(Code::InvalidArgument, "The stretches to remove have to come one after another.");
+    }
+    ensure_unblocked(&ctx)?;
+    let mut next = p.to_project();
+    clear_ranges(p, &mut next, &ranges, close, about, ids)?;
+    commit(p, next, ctx)
+}
+
+/// Whether [`remove_ranges`] that closes the gaps cuts a clip and moves it.
+pub fn ripples(p: &Project, about: &[TrackRef], c: &Clip) -> bool {
+    !p.track_locked(&c.kind, c.track) && (about.contains(&c.track) || p.sync_locked(&c.kind, c.track))
+}
+
+/// Refuses to close a gap from `from` on where a clip would be cut or moved and one linked to it would
+/// not, because its track does not go along: from there on the two would be out of sync.
+fn partners_go_along(p: &Project, from: Time, goes: &dyn Fn(&Clip) -> bool) -> Result<()> {
+    // (What ends before stays where it is on every track.)
+    let linked = p.clips.iter().filter(|c| c.end() > from + E6).filter_map(|c| Some((c.link_group.as_ref()?, c)));
+    let mut moved: HashMap<&LinkGroupId, &Arc<Clip>> = HashMap::new();
+    let mut stay = Vec::new();
+    for (group, c) in linked {
+        if goes(c) {
+            moved.entry(group).or_insert(c);
+        } else {
+            stay.push((group, c));
+        }
+    }
+    let Some((with, c)) = stay.into_iter().find_map(|(g, c)| Some((moved.get(g)?, c))) else { return Ok(()) };
+    let (why, how) = if p.track_locked(&c.kind, c.track) {
+        ("is locked", format!("Unlock {}", c.track))
+    } else {
+        ("has its sync lock off", format!("Turn on the sync lock of {}", c.track))
+    };
+    let what = format!("{} {why}, and a clip on it is linked to one on {}", c.track, with.track);
+    fail(Code::LinkedAligned, format!("{what}: the two would come out of sync. {how}, or unlink the clips."))
+}
+
+fn clear_ranges(
+    p: &ValidProject,
+    next: &mut Project,
+    ranges: &[(Time, Time)],
+    close: bool,
+    about: &[TrackRef],
+    ids: &mut Ids,
+) -> Result<()> {
+    let goes = |c: &Clip| if close { ripples(p, about, c) } else { !p.track_locked(&c.kind, c.track) };
+    let lanes: HashSet<Lane> = p.clips.iter().filter(|c| goes(c)).map(|c| c.lane()).collect();
+    if close && lanes.is_empty() && !p.clips.is_empty() {
+        return fail(Code::Refused, "Every track is locked or has its sync lock off, so nothing would be taken out.");
+    }
+    if close && let Some(first) = ranges.first() {
+        partners_go_along(p, first.0, &goes)?;
+    }
+    // From the last to the first, whose times then still hold.
+    for &(from, to) in ranges.iter().rev() {
+        let links = clear_range(p, next, &lanes, from, to, true, ids)?;
+        if close {
+            next.clips.for_each_mut(|c| {
+                if lanes.contains(&c.lane()) && c.start >= to - E6 {
+                    let start = snap(p, c.start - (to - from));
+                    c.to_mut().start = start;
+                }
+            });
+        }
+        links.settle(next);
+    }
+    if close && let Some(captions) = &mut next.captions {
+        // How much is gone before a time.
+        let gone = |t: Time| ranges.iter().fold(Time::ZERO, |sum, r| sum + (t.min(r.1) - r.0).max(Time::ZERO));
+        captions.retain_mut(|c| {
+            let end = c.start + c.duration;
+            let (start, end) = (c.start - gone(c.start), end - gone(end));
+            let stays = end > start || c.duration <= Time::ZERO;
+            (c.start, c.duration) = (start, end - start);
+            stays
+        });
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------ placing source

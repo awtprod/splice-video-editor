@@ -70,6 +70,9 @@ pub struct Prefs {
     /// Which model the assistant talks to, and what it may do.
     #[serde(deserialize_with = "crate::agent::service::read")]
     pub assistant: crate::agent::service::Settings,
+    /// The speech model and the language spoken.
+    #[serde(deserialize_with = "crate::speech::read")]
+    pub speech: crate::speech::Settings,
 }
 
 impl Default for Prefs {
@@ -103,6 +106,7 @@ impl Default for Prefs {
             default_transition: Default::default(),
             classic: false,
             assistant: Default::default(),
+            speech: Default::default(),
         }
     }
 }

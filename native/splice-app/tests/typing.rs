@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::gui::{harness, press, type_text};
+use common::gui::{control, harness, press, type_text};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
@@ -93,7 +93,7 @@ fn click_at(h: &mut App<'_>, pos: Pos2) {
 
 #[track_caller]
 fn click(h: &mut App<'_>, label: &str) {
-    let at = h.get_by_label(label).rect().center();
+    let at = control(h, label).rect().center();
     click_at(h, at);
 }
 

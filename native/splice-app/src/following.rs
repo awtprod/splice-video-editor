@@ -74,6 +74,17 @@ pub fn lost(p: &ValidProject, c: &Clip) -> Option<String> {
     model::all_of(c).iter().find_map(|(_, f)| still(p, c, f))
 }
 
+/// What an edit has left behind: the clips that went along with a track and now stand still, or
+/// longer than before, each with when.
+pub fn left_behind(before: &ValidProject, now: &ValidProject) -> Vec<String> {
+    let still = |c: &&std::sync::Arc<Clip>| {
+        let why = lost(now, c)?;
+        let new = before.clip(&c.id).and_then(|b| lost(before, b)).is_none_or(|was| was != why);
+        new.then(|| format!("“{}” on {}: {why}.", crate::agent::tools::clip_name(now, c), c.track))
+    };
+    now.clips.iter().filter_map(|c| still(&c)).collect()
+}
+
 /// When what of clip `c` goes along by `f` stands still although the track is there, in words.
 fn still(p: &ValidProject, c: &Clip, f: &Follow) -> Option<String> {
     let all = splice_engine::follow::still(p, c, f);

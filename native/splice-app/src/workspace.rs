@@ -12,6 +12,7 @@ pub fn with_assistant() -> DockState<Tab> {
     let mut d = DockState::new(vec![
         Tab::Source,
         Tab::Inspector,
+        Tab::Text,
         Tab::Effects,
         Tab::Colour,
         Tab::Multicam,

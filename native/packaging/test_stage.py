@@ -5,12 +5,31 @@ and the programs: the Blackmagic RAW helper is in, its test stand-in is out.
     python3 native/packaging/test_stage.py
 """
 
+import json
+import os
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import stage  # noqa: E402
+
+
+def finds_a_crate_beside_an_author_not_in_ascii(t: Path) -> bool:
+    """`stage.crate_dir` where the system's text is not UTF-8, as on Windows: a dependency's author has an Á."""
+    crate = {"name": "some-crate", "authors": ["Ángel"], "manifest_path": str(t / "some-crate" / "Cargo.toml")}
+    told = t / "metadata.json"
+    told.write_bytes(json.dumps({"packages": [crate]}, ensure_ascii=False).encode("utf-8"))
+    code = (
+        "import subprocess, sys; sys.path.insert(0, sys.argv[1]); import stage; run = subprocess.run\n"
+        "says = [sys.executable, '-c', 'import sys; sys.stdout.buffer.write(open(sys.argv[1], \"rb\").read())', sys.argv[2]]\n"
+        "subprocess.run = lambda _, **how: run(says, **how)\n"
+        "assert stage.crate_dir('some-crate').name == 'some-crate'"
+    )
+    here = str(Path(__file__).resolve().parent)
+    env = {**os.environ, "LC_ALL": "C", "PYTHONUTF8": "0", "PYTHONCOERCECLOCALE": "0"}
+    return subprocess.run([sys.executable, "-c", code, here, str(told)], env=env).returncode == 0
 
 
 def main() -> int:
@@ -27,6 +46,11 @@ def main() -> int:
         rust = t / "THIRD-PARTY-RUST.txt"
         rust.write_text("serde 1.0\nUsed by:\n")
         failures = []
+        what = "a crate is found beside an author whose name is not ASCII"
+        ok = finds_a_crate_beside_an_author_not_in_ascii(t)
+        print(f"{'ok  ' if ok else 'FAIL'} {what}")
+        if not ok:
+            failures.append(what)
         for platform in ["linux", "windows"]:
             out = t / platform
             stage.stage_licences(platform, sdk, rust, out)
@@ -39,6 +63,8 @@ def main() -> int:
                 "NOTICE names the copyright": "Copyright 2026 the Splice contributors"
                 in (lic / "NOTICE").read_text() if (lic / "NOTICE").is_file() else False,
                 "FFmpeg's LGPL text": "GNU LESSER GENERAL PUBLIC LICENSE" in (lic / "ffmpeg" / "COPYING.LGPLv2.1").read_text(),
+                "whisper.cpp's licence": "Permission is hereby granted"
+                in (lic / "embedded" / "whisper.cpp-LICENSE.txt").read_text(),
                 "FFmpeg's source": (lic / "ffmpeg" / "source" / "ffmpeg-8.1.3.tar.xz").is_file(),
             }
             for what, ok in checks.items():

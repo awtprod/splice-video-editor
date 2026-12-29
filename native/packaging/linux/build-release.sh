@@ -25,11 +25,11 @@ if [ -f /bootstrap-ca.pem ]; then
     export APT_CONFIG=/tmp/splice-apt.conf
     printf 'Acquire::https::CaInfo "/bootstrap-ca.pem";\n' > "$APT_CONFIG"
 fi
-# The compiler, bindgen's libclang, the ALSA headers cpal links against, the X11 and Wayland
+# The compiler, bindgen's libclang, CMake for whisper.cpp (splice-speech), the ALSA headers cpal links against, the X11 and Wayland
 # headers winit's build probes, the VA/DRM runtime the FFmpeg libraries were linked with, and
 # the packaging tools (dpkg-deb, objdump, xz).
 "$native/ci/apt_install.sh" --no-install-recommends ca-certificates curl build-essential clang libclang-dev \
-    pkg-config libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev \
+    cmake pkg-config libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev \
     libxrandr-dev libva2 libva-drm2 libdrm2 python3 xz-utils > /dev/null
 mkdir -p "$out"
 dpkg-query -W -f '${Package} ${Version} ${Architecture}\n' | sort > "$out/build-tools-linux.txt"

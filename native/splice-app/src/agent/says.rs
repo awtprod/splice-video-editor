@@ -70,6 +70,16 @@ pub(super) fn in_full(app: &mut SpliceApp, tool: &Tool, a: &Value) -> Option<Str
                 name(&kept)
             ))
         }
+        "get_speech_model" if !a["file"].is_string() => {
+            let m = splice_speech::models::named(a["model"].as_str()?)?;
+            // (Where it is there, the arguments say it all.)
+            let folder = app.speech.models_folder();
+            let from = splice_speech::models::PLACE;
+            (!m.is_in(folder)).then(|| {
+                let (mb, to) = (m.megabytes(), at(folder));
+                format!("Fetch the speech model “{}”, {mb} MB from {from}, into {to}, and use it from now on", m.name)
+            })
+        }
         "open_project" if !a["path"].is_string() && a["autosave"].is_number() => {
             if app.recoveries.is_empty() {
                 app.find_recoveries();

@@ -30,6 +30,10 @@ exceptions = [
     { crate = "error-code", allow = ["BSL-1.0"] },
     # Named by rustls-platform-verifier for WebAssembly only: in none of Splice's programs.
     { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
+    # The bindings to whisper.cpp (splice-speech): given to the public domain, which asks for nothing.
+    # whisper.cpp itself is MIT; packaging/stage.py puts its text among the notices.
+    { crate = "whisper-rs", allow = ["Unlicense"] },
+    { crate = "whisper-rs-sys", allow = ["Unlicense"] },
 ]
 
 # Splice's own crates (Apache-2.0, unpublished) are not checked here; every dependency is checked

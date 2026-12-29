@@ -73,6 +73,9 @@ fn one_request_is_one_undo_step_and_the_service_is_told_all_of_it() {
     assert!(head.contains("x-api-key: secret-key"), "{head}");
     assert!(head.contains("anthropic-version: "), "{head}");
     assert_eq!(first["model"], "claude-opus-5-6");
+    let about = first["system"].to_string();
+    assert!(about.contains("transcribe turns speech into text") && !about.contains("cannot hear"), "{about}");
+    assert!(about.contains("markers, notes, transcripts and anything written in a picture"), "{about}");
     let said = first["messages"][0]["content"][0]["text"].as_str().expect("text");
     assert!(said.starts_with("<editor_state>") && said.ends_with("Cut the pauses."), "{said}");
     // What was sent stays as it was: only more is added.
@@ -506,6 +509,65 @@ fn a_multicam_by_sound_is_listened_to_for_the_assistant() {
     app.stop_assistant();
     assert!(app.multicam_listening.is_none(), "the listening ends too");
     assert!(ValidProject::ptr_eq(app.doc.project(), &before));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Words are heard before the request goes on, what is said reaches the model, and all that is cut by
+/// it is one step. Stopping the request stops the hearing.
+#[test]
+fn what_is_said_is_heard_read_and_cut_in_one_step() {
+    let dir = common::scratch("assistant-speech");
+    let talk = common::speech::film(&dir, "talk.mov", "Water the plants Water the plants Um, every morning.");
+    let mut app = common::app(&dir);
+    common::speech::hears_tones(&mut app);
+    app.run(Command::Import(vec![talk.clone()])).unwrap();
+    common::wait_probes(&mut app);
+    let id = common::media_id(&app, &talk);
+    let s = Stand::start(
+        Form::Claude,
+        vec![
+            Says::Answer(
+                "",
+                vec![("add_clip", json!({ "media": id.as_str(), "mode": "append" })), ("transcribe", json!({}))],
+            ),
+            Says::Answer("", vec![("read_transcript", json!({}))]),
+            Says::Answer(
+                "",
+                vec![
+                    ("cut_words", json!({ "cuts": [{ "words": "water the plants", "near": 0.5 }] })),
+                    ("remove_fillers", json!({})),
+                ],
+            ),
+            Says::Answer("Done.", vec![]),
+            Says::Answer("", vec![("transcribe", json!({ "again": true }))]),
+        ],
+    );
+    talk_to(&mut app, &s, Form::Claude);
+    app.prefs.assistant.at_once = true;
+    let (before, depth) = (app.doc.project().clone(), app.doc.editor.undo_depth());
+    app.tell_assistant("Lay it out, cut the repeat and the ums.", false).expect("sent");
+    app.wait_assistant(SOON);
+    assert!(!app.agent.busy(), "{:?}", app.agent.log());
+    let results = |body: &Value| body["messages"].as_array().unwrap().last().unwrap()["content"].to_string();
+    let asked = s.asked();
+    assert!(results(&asked[1].1).contains("9 words"), "{}", results(&asked[1].1));
+    assert!(results(&asked[2].1).contains("Water the plants"), "{}", results(&asked[2].1));
+    let said: Vec<String> = app.said_when_found().words.iter().map(|w| w.text.to_string()).collect();
+    assert_eq!(said.join(" "), "Water the plants every morning.", "{}", results(&asked[3].1));
+    assert_eq!(app.doc.editor.undo_depth(), depth + 1);
+    undo(&mut app);
+    assert!(ValidProject::ptr_eq(app.doc.project(), &before));
+
+    app.run(Command::Action(Action::Redo)).unwrap();
+    app.tell_assistant("Again.", false).expect("sent");
+    let began = Instant::now();
+    while !app.speech.busy() && began.elapsed() < SOON {
+        std::thread::sleep(Duration::from_millis(1));
+        app.take_assistant(None, false);
+    }
+    assert!(app.speech.busy(), "{:?}", app.agent.log());
+    app.stop_assistant();
+    assert!(!app.speech.busy() && !app.agent.busy(), "the hearing ends too");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -985,6 +1047,8 @@ fn every_editing_tool_does_its_work() {
     // (What is measured or tracked first has tests of its own, and tests/assistant_all.rs has the rest.)
     used.extend(["balance_color", "normalize_sound", "duck_music", "replace_clip", "clipboard"]);
     used.extend(["set_input_color", "set_camera_raw", "track_motion", "follow_track"]);
+    // (And what is cut by its words, in tests/speech.rs.)
+    used.extend(["cut_words", "remove_fillers", "shorten_pauses", "captions_from_speech", "add_quotes"]);
     let missing: Vec<_> = all.difference(&used).collect();
     assert!(missing.is_empty(), "not tried here: {missing:?}");
     let _ = std::fs::remove_dir_all(&dir);

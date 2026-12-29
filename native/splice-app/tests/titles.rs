@@ -7,7 +7,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::gui::{gpu_app, harness, press, shoot, step_until, type_text};
+use common::gui::{control, gpu_app, harness, press, shoot, step_until, type_text};
 use egui::{Key, Modifiers};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
@@ -220,7 +220,7 @@ fn a_title_is_made_edited_undone_saved_reopened_and_exported_as_the_monitor_show
     assert!(h.query_by_label("Scale").is_some() && h.query_by_label("Name").is_none(), "a transform, no name");
     let depth = h.state().doc.editor.undo_depth();
     // The text, on two lines: committed when the field is left.
-    h.get_by_label("Text").click();
+    control(&h, "Text").click();
     h.step();
     press(&mut h, Modifiers::COMMAND, Key::A);
     type_text(&mut h, "Splice");

@@ -48,11 +48,13 @@ pub enum Tab {
     Queue,
     /// The chat that edits.
     Assistant,
+    /// What is said, as text ([`crate::speech`]).
+    Text,
 }
 
 impl Tab {
     /// Every panel.
-    pub const ALL: [Tab; 15] = [
+    pub const ALL: [Tab; 16] = [
         Tab::Bins,
         Tab::Source,
         Tab::Program,
@@ -68,6 +70,7 @@ impl Tab {
         Tab::SoundFx,
         Tab::Queue,
         Tab::Assistant,
+        Tab::Text,
     ];
     /// The panel's title.
     pub fn title(self) -> &'static str {
@@ -87,6 +90,7 @@ impl Tab {
             Tab::SoundFx => "Sound effects",
             Tab::Queue => "Render queue",
             Tab::Assistant => "Assistant",
+            Tab::Text => "Text",
         }
     }
 }
@@ -106,6 +110,7 @@ pub fn default_layout() -> DockState<Tab> {
         vec![
             Tab::Inspector,
             Tab::Assistant,
+            Tab::Text,
             Tab::Effects,
             Tab::Colour,
             Tab::Markers,
@@ -137,6 +142,17 @@ fn with_assistant(mut d: DockState<Tab>) -> DockState<Tab> {
         && let Ok(leaf) = d.leaf_mut(at.node_path())
     {
         leaf.tabs.push(Tab::Assistant);
+    }
+    d
+}
+
+/// A layout saved before the text panel existed gets it beside the inspector.
+fn with_text(mut d: DockState<Tab>) -> DockState<Tab> {
+    if d.find_tab(&Tab::Text).is_none()
+        && let Some(at) = d.find_tab(&Tab::Inspector)
+        && let Ok(leaf) = d.leaf_mut(at.node_path())
+    {
+        leaf.tabs.push(Tab::Text);
     }
     d
 }
@@ -362,6 +378,7 @@ pub struct SpliceApp {
     /// until the drag ends and the change is made (one undo step).
     pub mix_preview: Option<(u16, splice_model::edit::project_ops::MixPatch)>,
     pub sound_jobs: crate::sound_jobs::State,
+    pub speech: crate::speech::State,
     /// A multicam sound sync being listened to.
     pub multicam_listening: Option<crate::multicam::Listening>,
     pub voice: crate::voice::State,
@@ -521,6 +538,7 @@ impl SpliceApp {
         let log_dir =
             startup.log_dir.clone().unwrap_or_else(|| crate::crashlog::logs_dir_for(startup.config_dir.as_deref()));
         let config_dir = startup.config_dir.unwrap_or_else(crate::prefs::config_dir);
+        let speech = crate::speech::State::new(&config_dir);
         let _ = std::fs::create_dir_all(&config_dir);
         let prefs = Prefs::load(&config_dir);
         // A shortcuts file that cannot be read is not replaced here: it stays as it is until the
@@ -540,6 +558,7 @@ impl SpliceApp {
             .map(with_sound_fx)
             .map(crate::queue::with_panel)
             .map(with_assistant)
+            .map(with_text)
             .filter(|d| Tab::ALL.iter().all(|t| d.find_tab(t).is_some()))
             .unwrap_or_else(|| crate::workspace::layout(prefs.classic));
         let renderer: Box<dyn ProgramRenderer> = if gpu.is_some() {
@@ -591,6 +610,7 @@ impl SpliceApp {
             strips,
             mix_preview: None,
             sound_jobs: Default::default(),
+            speech,
             multicam_listening: None,
             voice: Default::default(),
             hearing: None,
@@ -857,6 +877,7 @@ impl SpliceApp {
         self.hearing = None;
         self.sound_jobs.forget();
         self.multicam_listening = None;
+        self.speech.leave();
         self.generation += 1;
         // (Files on their way to the other project.)
         self.agent.coming = Default::default();
@@ -916,6 +937,7 @@ impl SpliceApp {
         self.refresh_analyses();
         self.effects.denoise.file_changed(path);
         self.media_files.refresh();
+        self.speech.look_again();
     }
 
     /// Opens a media item in the source monitor (at `at`, or where it was).
@@ -1231,10 +1253,15 @@ impl SpliceApp {
     }
 
     /// Brings per-frame state in line with the project: the source monitor shows its item's
-    /// stored In and Out (they change with marking, undo and redo) and reads it as the program does.
+    /// stored In and Out (they change with marking, undo and redo) and reads it as the program does;
+    /// a subclip begins where it does now, as its edges can be changed.
     pub fn frame_sync(&mut self) {
         let Some(id) = self.source.media.clone() else { return };
-        let marks = self.doc.project().media_by_id(&id).and_then(|m| m.source_marks.clone()).unwrap_or_default();
+        let p = self.doc.project();
+        if let (Some(_), shift) = splice_model::edit::resolve_subclip(p, p.media_by_id(&id).map(|m| &**m)) {
+            self.source.shift = shift;
+        }
+        let marks = p.media_by_id(&id).and_then(|m| m.source_marks.clone()).unwrap_or_default();
         let shift = self.source.shift;
         self.source.mark_in = marks.mark_in.map(|t| t + shift);
         self.source.mark_out = marks.mark_out.map(|t| t + shift);
@@ -1588,6 +1615,7 @@ impl SpliceApp {
         self.proxies_frame(&ctx);
         self.drops_frame(&ctx);
         self.sound_jobs_frame(&ctx);
+        self.speech_frame(&ctx);
         self.multicam_frame(&ctx);
         self.voice_frame(&ctx);
         phases.mark("panels");
@@ -1734,6 +1762,7 @@ impl SpliceApp {
             s.close();
         }
         self.shut_outside();
+        self.end_speech();
         // An export still running is stopped: its temporary file is removed and the destination
         // is left as it was.
         if let Some(job) = self.export.take() {
@@ -1849,7 +1878,7 @@ impl SpliceApp {
 
     /// A key a mode takes before the keymap.
     fn mode_key(&mut self, key: egui::Key, mods: egui::Modifiers) -> Option<Command> {
-        self.trim_key(key, mods).or_else(|| self.multicam_key(key, mods))
+        self.trim_key(key, mods).or_else(|| self.multicam_key(key, mods)).or_else(|| self.text_key(key, mods))
     }
 
     fn menu_bar(&mut self, ui: &mut Ui) {
@@ -2007,6 +2036,7 @@ impl SpliceApp {
                 }
                 ui.separator();
                 self.sound_menu(ui);
+                self.speech_menu(ui);
                 ui.separator();
                 let mut snap = self.prefs.snapping;
                 if ui.checkbox(&mut snap, "Snapping").changed() {
@@ -2099,6 +2129,9 @@ impl SpliceApp {
                     ui.label(format!("Exporting {}%{more}", done * 100 / total.max(1)));
                 }
                 self.proxies_status(ui);
+                if let Some(p) = self.speech.progress() {
+                    ui.label(format!("{} {:.0}%", p.what, p.done * 100.0));
+                }
                 if self.prober.pending() > 0 {
                     ui.spinner();
                     ui.label(format!("probing {}", self.prober.pending()));
@@ -2192,7 +2225,7 @@ impl TabViewer for Tabs<'_> {
             Tab::Inspector | Tab::Markers | Tab::Captions | Tab::SoundFx | Tab::Queue => [false, true],
             // The effect controls scroll themselves.
             Tab::Effects => [false, false],
-            Tab::Assistant => [false, false],
+            Tab::Assistant | Tab::Text => [false, false],
             Tab::Mixer => [true, false],
             _ => [false, false],
         }
@@ -2217,6 +2250,7 @@ impl TabViewer for Tabs<'_> {
             Tab::SoundFx => self.app.sound_fx_ui(ui),
             Tab::Queue => self.app.queue_ui(ui),
             Tab::Assistant => self.app.assistant_ui(ui),
+            Tab::Text => self.app.text_ui(ui),
         }
     }
 }

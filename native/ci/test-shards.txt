@@ -13,7 +13,7 @@
 [app-1]
 splice-app: effects edit_basics pro review fuzz edits_and_sound media_files session captions
 splice-app: strips titles about alpha_robust session_end effects_bench playback_bench quit_failure redaction_lint
-splice-app: assistant_all assistant_panel assistant_care transition_looks looks input_colour secondaries camera_raw camera_raw_vendor denoise
+splice-app: speech speech_cuts speech_random assistant_speech assistant_all assistant_panel assistant_care transition_looks looks input_colour secondaries camera_raw camera_raw_vendor denoise
 
 [app-2]
 splice-app: unit title_design title_motion title_fields integrate sound_fx safety ui paths sound easing adjustment saving nests alpha ramp recovery finish
@@ -30,4 +30,4 @@ splice-engine splice-media splice-player splice-testmedia
 splice-render splice-raw splice-braw splice-braw-standin splice-cli splice-audio
 
 [model]
-splice-model splice-aaf splice-nleprojects splice-interchange
+splice-model splice-aaf splice-nleprojects splice-interchange splice-speech

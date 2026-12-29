@@ -232,16 +232,35 @@ pub(crate) fn provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
 
-fn agent(address: &Address, quiet: Duration) -> ureq::Agent {
+fn tls() -> ureq::tls::TlsConfig {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
-    let tls = TlsConfig::builder()
+    TlsConfig::builder()
         .provider(TlsProvider::Rustls)
         // The system's own certificates: a company's network may have one of its own.
         .root_certs(RootCerts::PlatformVerifier)
         .unversioned_rustls_crypto_provider(Arc::new(provider()))
-        .build();
+        .build()
+}
+
+/// What fetches a file that anybody may have: it goes where the address points to. `only_safe`:
+/// only through https.
+pub(crate) fn fetcher(only_safe: bool) -> ureq::Agent {
+    const QUIET: Option<Duration> = Some(Duration::from_secs(60));
+    let c = ureq::Agent::config_builder()
+        .tls_config(tls())
+        .http_status_as_error(false)
+        .https_only(only_safe)
+        .max_redirects(5)
+        .user_agent(concat!("Splice/", env!("CARGO_PKG_VERSION")))
+        .timeout_connect(Some(Duration::from_secs(20)))
+        .timeout_recv_response(QUIET)
+        .timeout_per_read(QUIET);
+    c.build().new_agent()
+}
+
+fn agent(address: &Address, quiet: Duration) -> ureq::Agent {
     let mut c = ureq::Agent::config_builder()
-        .tls_config(tls)
+        .tls_config(tls())
         .http_status_as_error(false)
         // A key goes to the address it is for and nowhere that address points to.
         .max_redirects(0)
@@ -299,17 +318,23 @@ fn send(ask: &Ask, quiet: Duration) -> Result<ureq::http::Response<ureq::Body>, 
 
 /// A connection's error in plain words.
 fn trouble(e: &ureq::Error, address: &Address) -> String {
-    let host = address.host();
     match e {
-        ureq::Error::HostNotFound => format!("{host} was not found. Is the computer online?"),
-        ureq::Error::Io(e)
-            if matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe) =>
-        {
-            format!("{host} ended the connection without an answer.")
-        }
-        ureq::Error::ConnectionFailed | ureq::Error::Io(_) if address.is_here() => {
+        ureq::Error::ConnectionFailed | ureq::Error::Io(_) if address.is_here() && !broken_off(e) => {
             format!("Nothing answers at {}. Is the program that runs the model started?", address.origin)
         }
+        e => trouble_at(e, address.host()),
+    }
+}
+
+fn broken_off(e: &ureq::Error) -> bool {
+    use ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
+    matches!(e, ureq::Error::Io(e) if matches!(e.kind(), UnexpectedEof | ConnectionReset | BrokenPipe))
+}
+
+pub(crate) fn trouble_at(e: &ureq::Error, host: &str) -> String {
+    match e {
+        ureq::Error::HostNotFound => format!("{host} was not found. Is the computer online?"),
+        e if broken_off(e) => format!("{host} ended the connection without an answer."),
         ureq::Error::ConnectionFailed | ureq::Error::Io(_) => format!("{host} could not be reached."),
         ureq::Error::Timeout(_) => format!("{host} did not answer in time."),
         ureq::Error::Rustls(_) | ureq::Error::Tls(_) => {

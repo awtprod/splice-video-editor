@@ -53,7 +53,7 @@ ldd /usr/lib/$name/splice-app | grep -E 'avcodec' | tee /dev/stderr | grep -q "/
     fail "splice-app does not load the bundled FFmpeg"
 for f in licenses/SPLICE-LICENSE.txt licenses/NOTICE licenses/THIRD-PARTY-RUST.txt licenses/ffmpeg/COPYING.LGPLv2.1 \
     licenses/ffmpeg/REPLACING-FFMPEG.txt licenses/fonts/egui-OFL.txt licenses/fonts/egui-UFL.txt \
-    licenses/embedded/py-premiere-LICENSE.txt; do
+    licenses/embedded/py-premiere-LICENSE.txt licenses/embedded/whisper.cpp-LICENSE.txt; do
     [ -s "/usr/lib/$name/$f" ] || fail "$f missing"
 done
 ls /usr/lib/$name/licenses/ffmpeg/source/ffmpeg-*.tar.xz > /dev/null || fail "FFmpeg source missing"

@@ -15,7 +15,7 @@ use crate::resolution::Resolution;
 use crate::voice::{Do as Voice, MAX_COUNT_IN};
 
 /// The panels by a short name, in the order of [`Tab::ALL`].
-const PANELS: [&str; 15] = [
+const PANELS: [&str; 16] = [
     "bins",
     "source",
     "program",
@@ -31,6 +31,7 @@ const PANELS: [&str; 15] = [
     "sound_effects",
     "render_queue",
     "assistant",
+    "text",
 ];
 
 pub fn tools() -> Vec<Tool> {
@@ -202,6 +203,12 @@ fn resolution(v: &Value) -> Option<Resolution> {
 
 fn show(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     let p = app.doc.project().clone();
+    // (What cannot be is refused before anything is changed.)
+    let source = match a["source"].is_string() {
+        true => Some(media_of(&p, &a["source"])?.pop().ok_or("Name a media item.")?),
+        false => None,
+    };
+    let frame_of = if a["match_frame"].is_string() { Some(clip_of(&p, &a["match_frame"])?) } else { None };
     let set = |now: bool, v: &Value| v.as_bool().is_some_and(|on| on != now);
     let act = |app: &mut SpliceApp, action: Action| app.run(Command::Action(action));
     if set(app.prefs.snapping, &a["snapping"]) {
@@ -242,8 +249,7 @@ fn show(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         Some(_) => act(app, Action::ZoomFit)?,
         None => {}
     }
-    if a["source"].is_string() {
-        let id = media_of(&p, &a["source"])?.pop().ok_or("Name a media item.")?;
+    if let Some(id) = source {
         app.run(Command::OpenSource(id))?;
     }
     for (edge, k) in [(Edge::Start, "source_in"), (Edge::End, "source_out")] {
@@ -253,8 +259,8 @@ fn show(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
             app.run(Command::SourceMark(edge, Some(t)))?;
         }
     }
-    if a["match_frame"].is_string() {
-        app.run(Command::MatchFrameOf(clip_of(&p, &a["match_frame"])?))?;
+    if let Some(id) = frame_of {
+        app.run(Command::MatchFrameOf(id))?;
     }
     if let Some(w) = a["workspace"].as_str() {
         app.lay_out(w == "classic");
@@ -269,7 +275,9 @@ fn show(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
 }
 
 fn set_preferences(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
+    // All of it is looked at before anything is changed: a call that is refused has done nothing.
     let mut shortcut = None;
+    let mut keys_too = None;
     if let Some(name) = a["shortcut_for"].as_str() {
         let action = Action::ALL.iter().find(|x| x.name().eq_ignore_ascii_case(&name.trim().replace([' ', '_'], "-")));
         let action = action.ok_or_else(|| {
@@ -290,8 +298,7 @@ fn set_preferences(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
                 .collect();
             lines.push(format!("{} = {keys}", action.name()));
             let text = lines.join("\n") + "\n";
-            let map = Keymap::parse(&text)?;
-            app.use_keymap(map, text)?;
+            keys_too = Some((Keymap::parse(&text)?, text));
         }
         shortcut = Some(*action);
     }
@@ -308,11 +315,6 @@ fn set_preferences(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     if let Some(on) = a["bin_thumbnails"].as_bool() {
         p.bin_thumbnails = on;
     }
-    if let Some(name) = a["default_transition"].as_str() {
-        let (kind, style) = super::change::plain(name);
-        app.run(Command::SetDefaultTransition(kind, style))?;
-        p.default_transition = app.prefs.default_transition.clone();
-    }
     let devices = app.audio_devices.get_or_insert_with(crate::sound::devices).clone();
     if a.get("sound_device").is_some() {
         p.audio_device = match a["sound_device"].as_str() {
@@ -325,6 +327,14 @@ fn set_preferences(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
                 }
             },
         };
+    }
+    if let Some((map, text)) = keys_too {
+        app.use_keymap(map, text)?;
+    }
+    if let Some(name) = a["default_transition"].as_str() {
+        let (kind, style) = super::change::plain(name);
+        app.run(Command::SetDefaultTransition(kind, style))?;
+        p.default_transition = app.prefs.default_transition.clone();
     }
     if p != app.prefs {
         app.use_prefs(p);
