@@ -30,12 +30,26 @@ pub fn tools() -> Vec<Tool> {
         run: |app, a| {
             let pack = named(a["model"].as_str().unwrap_or_default()).ok_or("There is no such model.")?;
             if a["remove"] == true {
+                if app.outside() {
+                    return Err(format!(
+                        "Only the user can remove the model “{}”: in Splice's window, under Window, “Models…”.",
+                        pack.name
+                    ));
+                }
                 app.run(Command::Models(Do::Remove(pack.id)))?;
                 return Ok(Did::Said("It is removed.".into()));
             }
             let Err(why) = app.needs_pack(pack.id) else { return Ok(Did::Said("It is there already.".into())) };
             if app.outside() {
                 return Err(why);
+            }
+            // (It may have gone since the question was made, also by a call before this one.)
+            let now = super::says::in_full(app, super::tools::named("get_model").ok_or("There is no such tool.")?, a);
+            if now.is_none() || app.asked_of_this_call() != now.as_deref() {
+                return Err(format!(
+                    "The model “{}” is not there any more, and the user was not asked whether to fetch it. Call this again: they are asked then.",
+                    pack.name
+                ));
             }
             let (over, waits) = app.fetch_for_tool(pack)?;
             let then = move |_: &mut crate::app::SpliceApp| {
@@ -47,7 +61,7 @@ pub fn tools() -> Vec<Tool> {
         says: |_, a| match named(a["model"].as_str().unwrap_or_default()) {
             Some(p) if a["remove"] == true => format!("Remove the model “{}” from this computer", p.name),
             Some(p) => format!(
-                "Fetch the model “{}”, {} MB from {}, into Splice's settings folder",
+                "Fetch the model “{}”, if it is not there yet: {} MB from {}, into Splice's settings folder",
                 p.name,
                 p.megabytes(),
                 p.place
