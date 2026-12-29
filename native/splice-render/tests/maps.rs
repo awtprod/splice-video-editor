@@ -300,6 +300,107 @@ fn what_a_map_leaves_out_does_not_glow_into_what_it_blurs() {
     }
 }
 
+/// The same with a map a quarter of the picture's size, as one of a 4K picture is: its soft edge takes
+/// a part of the thing's own pixels. (The plain blur is brighter by 0.1 at 2 pixels, by 0.4 above.)
+#[test]
+fn a_coarse_map_does_not_let_the_thing_glow_either() {
+    let Some(mut ctx) = ctx() else { return };
+    let away = |x: f64, y: f64| (x - 48.0).hypot(y - 27.0);
+    let thing = |x: f64, y: f64| if away(x, y) < 12.0 { 240 } else { 40 };
+    let (w, h) = (W / 4, H / 4);
+    let at = |v: u32| (f64::from(v) + 0.5) * 4.0;
+    let data: Vec<f32> = (0..w * h).map(|i| f32::from(u8::from(away(at(i % w), at(i / w)) >= 12.0))).collect();
+    let coarse = Coverage::new(w, h, &data).unwrap();
+    let ground = Mask { shape: MaskShape::Map(Some(Arc::new(coarse))), opacity: 1.0, ..map(1, 1, 0.0) };
+    let bare = blurred(&mut ctx, &thing, None, 0.0);
+    for (blur, most) in [(0.04, 0.03), (0.08, 0.02), (0.2, 0.02)] {
+        let got = blurred(&mut ctx, &thing, Some(ground.clone()), blur);
+        // (Past the map's own soft edge.)
+        let beside = (0..W * H).filter(|i| away(middle(*i).0, middle(*i).1) > 16.0);
+        let glow = beside.map(|i| (got[i as usize] - bare[0]).abs()).fold(0.0, f32::max);
+        assert!(glow < most, "{blur}: brighter by {glow} beside it");
+    }
+}
+
+/// Of two corrections, the second blurs what its own map takes, not what the first one's does.
+#[test]
+fn a_blur_leaves_out_by_its_own_corrections_map() {
+    let Some(mut ctx) = ctx() else { return };
+    let away = |x: f64, y: f64| (x - 48.0).hypot(y - 27.0);
+    let thing = |i| if away(middle(i).0, middle(i).1) < 12.0 { 240 } else { 40 };
+    ctx.frame = Uploader::new().upload(&ctx.gpu, &grey((0..W * H).map(thing).collect())).unwrap();
+    let one = |window, blur| Secondary {
+        qualifier: None,
+        window,
+        invert: false,
+        correction: Correction::NEUTRAL,
+        mosaic: 0.0,
+        blur,
+    };
+    let list = vec![one(taking(&|x, y| x < 6.0 && y < 6.0), 0.03), one(taking(&|x, y| away(x, y) >= 12.0), 0.08)];
+    let secondaries = Some(Arc::new(Secondaries { list, ..Default::default() }));
+    let chain = Arc::new(ColourChain { clamp: true, ..Default::default() });
+    let got = ctx
+        .draw(1, |l| l.colour = Some(LayerColour { chain: chain.clone(), mix: 0.0, secondaries: secondaries.clone() }));
+    let ground = (0..W * H).filter(|i| away(middle(*i).0, middle(*i).1) >= 12.0);
+    let glow = ground.map(|i| (got[i as usize][0] - got[0][0]).abs()).fold(0.0, f32::max);
+    assert!(glow < 0.01, "brighter by {glow} beside it");
+}
+
+/// What a map hides is not more readable than with the plain blur, at the map's edge as in its middle: how
+/// much of a chequered writing is left, by its own pattern.
+#[test]
+fn what_a_map_hides_is_as_unreadable_as_with_the_plain_blur() {
+    let Some(mut ctx) = ctx() else { return };
+    let away = |x: f64, y: f64| (x - 48.0).hypot(y - 27.0);
+    type Of<'a> = &'a dyn Fn(f64, f64) -> bool;
+    // What is hidden, and the part of it that is its edge.
+    let parts: [(&str, Of<'_>, Of<'_>); 7] = [
+        ("half", &|x, _| x < 48.0, &|x, _| x > 45.0),
+        ("strip", &|x, _| (x - 48.0).abs() < 4.0, &|_, _| true),
+        ("wide strip", &|x, _| (x - 48.0).abs() < 10.0, &|x, _| (x - 48.0).abs() > 7.0),
+        ("disc", &|x, y| away(x, y) < 12.0, &|x, y| away(x, y) > 9.0),
+        ("small disc", &|x, y| away(x, y) < 6.0, &|x, y| away(x, y) > 3.0),
+        ("at the border", &|x, y| x < 8.0 && y < 30.0, &|x, _| x < 3.0),
+        ("corner", &|x, y| x < 20.0 && y < 20.0, &|x, y| x < 3.0 || y < 3.0),
+    ];
+    // 1, 2, 4 and 13 pixels.
+    for blur in [0.02, 0.04, 0.08, 0.25] {
+        for wave in [4.0, 8.0, 16.0] {
+            let on = move |v: f64| (v / wave * std::f64::consts::TAU).sin() > 0.0;
+            let lit = move |x: f64, y: f64| on(x) != on(y);
+            let writing = |other: bool| move |x: f64, y: f64| if lit(x, y) != other { 220 } else { 60 };
+            let mut both = |takes: Option<Of<'_>>| {
+                [false, true].map(|other| blurred(&mut ctx, &writing(other), takes.and_then(taking), blur))
+            };
+            // (Inside a window the plain blur is that of the whole picture.)
+            let plain = both(None);
+            for (name, takes, edge) in parts {
+                let now = both(Some(takes));
+                for part in ["all", "edge"] {
+                    let hidden = (0..W * H).filter(|i| {
+                        let (x, y) = middle(*i);
+                        takes(x, y) && (part == "all" || edge(x, y))
+                    });
+                    let hidden: Vec<u32> = hidden.collect();
+                    let left = |[a, b]: &[Vec<f32>; 2]| {
+                        let of = |i: &u32| {
+                            let d = a[*i as usize] - b[*i as usize];
+                            if lit(middle(*i).0, middle(*i).1) { d } else { -d }
+                        };
+                        hidden.iter().map(of).sum::<f32>() / hidden.len() as f32 / 0.73
+                    };
+                    let (now, plain) = (left(&now), left(&plain));
+                    assert!(
+                        now < plain.max(0.0) + 0.005,
+                        "{name} ({part}), {blur}, {wave} pixels: {now} of it is left, not {plain}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// A drawn window's blur is the plain one, to the bit.
 #[test]
 fn a_drawn_window_blurs_as_if_everything_were_blurred() {

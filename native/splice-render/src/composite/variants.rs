@@ -169,7 +169,8 @@ fn variants(gpu: &Gpu) -> Vec<(String, Variant)> {
         for (cells, matte) in [(false, false), (false, true), (true, false), (true, true)] {
             all.push((format!("mix {cells} {matte}, {of}"), Variant::Pass(Pass::Mix { cells, matte }, code)));
         }
-        for pass in [Pass::Join, Pass::Sharpen, Pass::Glow, Pass::Shade { own: false }, Pass::Shade { own: true }] {
+        let shades = [false, true].map(|own| Pass::Shade { own });
+        for pass in [Pass::Weigh, Pass::Join, Pass::Sharpen, Pass::Glow].into_iter().chain(shades) {
             all.push((format!("{pass:?}, {of}"), Variant::Pass(pass, code)));
         }
         all.push((format!("adjust finished, {of}"), Variant::AdjustFinished(code)));
