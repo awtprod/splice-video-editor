@@ -45,7 +45,7 @@ Double-click a word to correct it. The sound stays as it is, and the word stays 
 - **A cut stays inside the clip the words are in.** It takes at most half a second of quiet along with each word, and only quiet that a transcript knows of; less than 0.15 seconds that would be left of the clip go too. Beside the words no gap, no clip without a transcript, and no title or picture of its own is cut into. Two hesitations next to each other go in one cut only when no more than half a second lies between them, and nothing is heard and no other picture begins or ends in it; otherwise they are cut one by one, and what lies between them stays.
 - **Captions…** writes what is said as captions.
 
-The [assistant](assistant.md) can do all of this too ("take out the ums"), and then what is said is sent to the model you chose. It shows you each cut before it makes it, unless you told it not to. What it transcribes, and a word it corrects, is not undone with its cuts. Transcripts are yours to delete, not its.
+The [assistant](assistant.md) can do all of this too ("take out the ums"), and then what is said is sent to the model you chose. It asks before it cuts, unless you told it not to: words you named are in the question, and the hesitations and pauses it took out are in its answer, each with its time. What it transcribes, and a word it corrects, is not undone with its cuts; a word that was corrected already it leaves alone unless told otherwise. Transcripts are yours to delete, not its.
 
 ## What is kept, and how to delete it
 

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use common::gui::{gpu_app, harness, shoot, step_until};
 use common::speech::{Tones, film, hears_tones};
-use common::stand::{Form, Says, Stand, asks, did, talk_to, told};
+use common::stand::{Form, Says, Stand, asks, did, talk_to, told, try_call};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
 use serde_json::{Value, json};
@@ -338,4 +338,91 @@ fn it_is_offered_and_the_text_can_be_read_beside_the_chat() {
         assert_eq!(h.state().assistant_alone(), !classic, "the chat stays beside it");
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// The question names what decides: the file and not a model that is not fetched, what goes along with
+/// the pauses, which of two words, and which captions are replaced.
+#[test]
+fn the_questions_name_what_decides() {
+    let dir = common::scratch("chat-speech-questions");
+    let mut app = common::app(&dir);
+    lay(&mut app, &dir, &[("a.mov", "Water 3 the plants Water 5 Zara")]);
+    hears_tones(&mut app);
+    app.run(Command::Speech(Do::Transcribe { media: vec![], again: false })).unwrap();
+    app.wait_speech(Duration::from_secs(60));
+    let file = dir.join("private.bin");
+    std::fs::write(&file, b"no").unwrap();
+    let stand = Stand::start(
+        Form::Claude,
+        script(vec![
+            ("get_speech_model", json!({ "model": "english", "file": file })),
+            ("shorten_pauses", json!({ "longer_than": 1.0, "to": 0.3, "with_sounds": true })),
+            ("cut_words", json!({ "cuts": [{ "words": "Water", "near": 2.0 }] })),
+            ("correct_word", json!({ "word": "Zara", "write": "Sara", "near": 0.0 })),
+            ("captions_from_speech", json!({ "from": 0.0, "to": 0.0 })),
+            ("captions_from_speech", json!({ "from": 0.0, "to": 2.0 })),
+        ]),
+    );
+    talk_to(&mut app, &stand, Form::Claude);
+    let mut h = window(app);
+    let asked = asks(&mut h, "do it").join("\n");
+    let model = format!("Check the speech model in {} and use it", file.display());
+    for part in [
+        model.as_str(),
+        "to 0.3 s, also those over 10 s and those with a title, another clip or a sound in them",
+        "Cut out “Water” nearest to 01:00:02:00",
+        "where it is said nearest to 01:00:00:00",
+        "Write captions of what is said from 01:00:00:00 to 01:00:02:00",
+    ] {
+        assert!(asked.contains(part), "{part:?} in {asked}");
+    }
+    assert!(!asked.contains("Fetch"), "{asked}");
+}
+
+/// What the user wrote for a word is not written over by the way.
+#[test]
+fn a_word_the_user_corrected_stays_unless_it_is_said() {
+    let dir = common::scratch("chat-speech-corrected");
+    let mut app = common::app(&dir);
+    lay(&mut app, &dir, &[("a.mov", "Water the plants Water Zara")]);
+    hears_tones(&mut app);
+    app.run(Command::Speech(Do::Transcribe { media: vec![], again: false })).unwrap();
+    app.wait_speech(Duration::from_secs(60));
+    let source = app.said_when_found().sources[0].clone();
+    let by_hand = Do::Correct { source, word: 1, text: "Water".into() };
+    app.run(Command::Speech(by_hand)).unwrap();
+    let words = |app: &mut SpliceApp| -> Vec<String> {
+        app.said_when_found().words.iter().map(|w| w.text.to_string()).collect()
+    };
+    let write = |word: &str, text: &str| json!({ "word": word, "write": text });
+    let answer = try_call(&mut app, "correct_word", &write("Water", "Walter")).unwrap().to_string();
+    assert!(answer.contains("Written so 2 times. Left as it is at") && answer.contains("say over"), "{answer}");
+    assert_eq!(words(&mut app), ["Walter", "Water", "plants", "Walter", "Zara"]);
+    let why = try_call(&mut app, "correct_word", &write("Water", "Walter")).unwrap_err();
+    assert!(why.starts_with("Left as it is"), "{why}");
+    let mut over = write("Water", "Walter");
+    over["over"] = true.into();
+    try_call(&mut app, "correct_word", &over).unwrap();
+    assert_eq!(words(&mut app)[1], "Walter");
+}
+
+/// The window in which the user is asked for a model, with what they want done after it, is theirs.
+#[test]
+fn the_users_own_window_for_a_model_stays_open() {
+    let dir = common::scratch("chat-speech-window");
+    let mut app = common::app(&dir);
+    lay(&mut app, &dir, &[("a.mov", "Water")]);
+    app.run(Command::Speech(Do::Transcribe { media: vec![], again: false })).unwrap();
+    assert_eq!(app.speech.open_window(), Some(Window::Model));
+    let why = try_call(&mut app, "transcribe", &json!({})).unwrap_err();
+    assert!(why.contains("no speech model yet"), "{why}");
+    assert_eq!(app.speech.open_window(), Some(Window::Model), "it is not closed for the assistant");
+    // What is waiting there still opens nothing else, and closing it is the user's.
+    app.run(Command::Speech(Do::Close)).unwrap();
+    let why = try_call(&mut app, "transcribe", &json!({})).unwrap_err();
+    assert!(why.contains("no speech model yet") && app.speech.open_window().is_none(), "{why}");
+    // A call that can do nothing leaves the language as it was.
+    new_project(&mut app, "Empty");
+    let why = try_call(&mut app, "transcribe", &json!({ "language": "de" })).unwrap_err();
+    assert!(why.contains("Nothing is heard") && app.prefs.speech.language.is_none(), "{why}");
 }

@@ -668,3 +668,25 @@ fn a_very_short_word_of_somebody_else_is_not_lost_unnamed() {
     assert!(said.contains("“Zara” is said on A2 meanwhile and would be cut"), "{said}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// What is left for a voice under it is not cut through by the word before it, which was judged as if
+/// both went.
+#[test]
+fn a_word_that_is_left_is_whole() {
+    let dir = common::scratch("cuts-left-whole");
+    let mut app = talk(&dir, &[("a.mov", "Um, 2 the plants")]);
+    let b = import(&mut app, &film(&dir, "b.wav", "Zara 2 likes"));
+    beside(&mut app, &b, "A2", 0.12);
+    transcribe(&mut app);
+    // Somebody nobody has transcribed, under the end of the second word.
+    let c = import(&mut app, &film(&dir, "c.wav", "every"));
+    beside(&mut app, &c, "A3", 0.84);
+    let before = app.doc.project().clone();
+    let both = json!({ "cuts": [{ "words": "Um" }, { "words": "Zara" }] });
+    let why = try_call(&mut app, "cut_words", &both).unwrap_err();
+    assert!(why.starts_with("Not cut: ") && why.matches("what begins at").count() == 2, "{why}");
+    assert!(ValidProject::ptr_eq(&before, app.doc.project()), "nothing is cut");
+    // (With them all, if that is wanted.)
+    call(&mut app, "cut_words", json!({ "cuts": [{ "words": "Um" }, { "words": "Zara" }], "with_others": true }));
+    assert!(!text(&mut app).contains("Zara"));
+}

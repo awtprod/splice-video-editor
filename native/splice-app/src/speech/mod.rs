@@ -172,6 +172,9 @@ pub struct State {
     /// How the last job ended, until somebody is told.
     over: Option<Result<String, String>>,
     window: Option<Window>,
+    /// A tool asks: no window opens for a model that is missing, but `lacks_model` says so.
+    pub(crate) for_tool: bool,
+    pub(crate) lacks_model: bool,
     /// Which of [`MODELS`] are there.
     there: [bool; MODELS.len()],
     lists: windows::Lists,
@@ -197,6 +200,8 @@ impl State {
             then: None,
             over: None,
             window: None,
+            for_tool: false,
+            lacks_model: false,
             there: Default::default(),
             lists: Default::default(),
             panel: Default::default(),
@@ -226,14 +231,9 @@ impl State {
         self.fetching.is_some() || self.listening.is_some()
     }
 
-    /// Whether something waits for a model that the user is asked to fetch; it does no longer. (Who
-    /// asks here is told to fetch it.)
-    pub(crate) fn wants_model(&mut self) -> bool {
-        let wants = self.window == Some(Window::Model) && self.then.take().is_some();
-        if wants {
-            self.window = None;
-        }
-        wants
+    /// Whether a word of a transcript is written otherwise than it was heard.
+    pub(crate) fn is_corrected(&mut self, of: &Source, word: usize) -> bool {
+        self.entry(of).and_then(|e| e.transcript.as_ref()).is_some_and(|t| t.corrected.contains_key(&word))
     }
 
     /// The window that is open (tests).
@@ -263,6 +263,7 @@ impl State {
         let said = match (&self.listening, &self.fetching) {
             (Some(l), _) if l.heard == 0 => "Nothing was transcribed until then.".into(),
             (Some(l), _) => format!("{} of {} was transcribed until then, and is kept.", n(l.heard), l.files),
+            (_, Some(Fetching { what: Comes::File(_), .. })) => "The model file was not checked to its end.".into(),
             (_, Some(_)) => "The speech model was not fetched to its end. What there is of it is kept.".into(),
             _ => "Nothing was left to do.".into(),
         };
@@ -619,6 +620,10 @@ impl SpliceApp {
             return Ok(());
         }
         let Some(with) = self.speech_model() else {
+            if self.speech.for_tool {
+                self.speech.lacks_model = true;
+                return Ok(());
+            }
             self.speech_do(Do::Show(Window::Model))?;
             self.speech.then = Some(Do::Transcribe { media: media.to_vec(), again });
             return Ok(());

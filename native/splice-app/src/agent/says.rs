@@ -70,7 +70,7 @@ pub(super) fn in_full(app: &mut SpliceApp, tool: &Tool, a: &Value) -> Option<Str
                 name(&kept)
             ))
         }
-        "get_speech_model" => {
+        "get_speech_model" if !a["file"].is_string() => {
             let m = splice_speech::models::named(a["model"].as_str()?)?;
             // (Where it is there, the arguments say it all.)
             let folder = app.speech.models_folder();

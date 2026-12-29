@@ -35,6 +35,11 @@ const MULTICAM: usize = 102;
 /// What a word may lose at a cut without a word about it, and rounding, seconds.
 const SLIGHTLY: f64 = 0.062;
 
+/// What an answer says was cut, without what it says was not.
+fn went(answer: &str) -> &str {
+    answer.split("Not cut").next().unwrap_or_default()
+}
+
 /// Always the same numbers for a seed.
 struct Dice(u64);
 
@@ -426,7 +431,7 @@ fn what_is_told_is_what_goes_on_any_timeline() {
         let Some(p) = project(&mut d, &dir) else { continue };
         round += 1;
         app.replace_document(Document::from_valid(p));
-        for what in ["remove_fillers", "cut_words", "shorten_pauses", "remove_ranges", "extract"] {
+        for what in ["remove_fillers", "cut_words", "several", "shorten_pauses", "remove_ranges", "extract"] {
             let said = app.said_when_found();
             let secs = |ms: u32| f64::from(ms) / 1000.0;
             let words = said.words.iter().enumerate();
@@ -454,13 +459,27 @@ fn what_is_told_is_what_goes_on_any_timeline() {
                     asked = Some(Asked { words: |w, _| ["um,", "uh,"].contains(&w), beside: 0.65, others: false });
                     call(&mut app, what, &json!({}))
                 }
-                "cut_words" if heard.is_empty() => continue,
+                "cut_words" | "several" if heard.is_empty() => continue,
                 "cut_words" => {
                     let i = d.below(heard.len());
                     let (from, to) = (heard[i].1, heard[(i + d.below(4)).min(heard.len() - 1)].2);
                     let others = d.percent(25);
                     asked = Some(Asked { words: |w, answer| answer.contains(w), beside: f64::INFINITY, others });
                     call(&mut app, what, &json!({ "cuts": [{ "from": from, "to": to }], "with_others": others }))
+                }
+                // (Words near each other, of which some may be left for the others' sake.)
+                "several" => {
+                    let first = d.below(heard.len());
+                    let mut cuts = Vec::new();
+                    for k in 0..2 + d.below(3) {
+                        let near = (first + 1 + d.below(3)).min(heard.len() - 1);
+                        let i = if k == 0 { first } else { near };
+                        let middle = (heard[i].1 + heard[i].2) / 2.0;
+                        cuts.push(json!({ "from": middle - 0.001, "to": middle + 0.001 }));
+                    }
+                    let words = |w: &str, answer: &str| went(answer).contains(w);
+                    asked = Some(Asked { words, beside: f64::INFINITY, others: false });
+                    call(&mut app, "cut_words", &json!({ "cuts": cuts }))
                 }
                 "shorten_pauses" => {
                     asked = Some(Asked { words: |_, _| false, beside: f64::INFINITY, others: false });
@@ -479,7 +498,7 @@ fn what_is_told_is_what_goes_on_any_timeline() {
             }
             *did.entry(what).or_default() += 1;
             if let Some(a) = answer.as_ref().ok().filter(|_| asked.is_some()) {
-                cuts = told(a);
+                cuts = told(went(a));
             }
             let asked = asked.as_ref().map(|a| (a, &known, answer.as_deref().unwrap_or_default()));
             // (Where only the tracks that stay have clips, the captions still go along.)
@@ -496,7 +515,7 @@ fn what_is_told_is_what_goes_on_any_timeline() {
     }
     println!("done {did:?}, refused {refused:?}");
     // (That there was something to look at.)
-    let enough = |all: &BTreeMap<&str, usize>, least: u64| all.len() == 5 && all.values().all(|n| *n as u64 >= least);
+    let enough = |all: &BTreeMap<&str, usize>, least: u64| all.len() == 6 && all.values().all(|n| *n as u64 >= least);
     assert!(enough(&did, rounds / 6) && enough(&refused, rounds / 20), "{did:?} {refused:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

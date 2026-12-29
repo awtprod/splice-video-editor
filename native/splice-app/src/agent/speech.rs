@@ -171,6 +171,7 @@ pub fn tools() -> Vec<Tool> {
                     ("word", text("As it is in the transcript.")),
                     ("write", text("What it should be.")),
                     ("near", near()),
+                    ("over", flag("Also where it was corrected before, by the user or by you: that is lost.")),
                     ("media", of()),
                 ],
                 &["word", "write"],
@@ -180,11 +181,12 @@ pub fn tools() -> Vec<Tool> {
                 let t = |v: &Value| one_line(&short(v.as_str().unwrap_or_default()));
                 let where_ = match (a["near"].as_f64(), a["media"].is_null()) {
                     (None, _) => "wherever it was heard so".into(),
-                    (Some(_), true) => format!("at {}", at(p, &a["near"])),
-                    (Some(s), false) => format!("{s:.1} s in"),
+                    (Some(_), true) => format!("where it is said nearest to {}", at(p, &a["near"])),
+                    (Some(s), false) => format!("where it is said nearest to {s:.1} s in"),
                 };
                 let of = if a["media"].is_null() { String::new() } else { format!(" {}", in_items(p, &a["media"])) };
-                format!("Write “{}” for “{}” in the transcript{of}, {where_}", t(&a["write"]), t(&a["word"]))
+                let over = if a["over"] == true { ", also over what was corrected before" } else { "" };
+                format!("Write “{}” for “{}” in the transcript{of}, {where_}{over}", t(&a["write"]), t(&a["word"]))
             },
         },
         Tool {
@@ -207,6 +209,7 @@ pub fn tools() -> Vec<Tool> {
             says: |p, a| {
                 let all: &[Value] = a["cuts"].as_array().map_or(&[], Vec::as_slice);
                 let one = |c: &Value| match c["words"].as_str() {
+                    Some(w) if c["near"].is_number() => format!("“{}” nearest to {}", short(w), at(p, &c["near"])),
                     Some(w) => format!("“{}”", short(w)),
                     None => format!("what is said from {} to {}", at(p, &c["from"]), at(p, &c["to"])),
                 };
@@ -254,7 +257,12 @@ pub fn tools() -> Vec<Tool> {
             run: shorten_pauses,
             says: |_, a| {
                 let n = |v: &Value| v.as_f64().unwrap_or(0.0);
-                format!("Shorten pauses over {:.1} s to {:.1} s", n(&a["longer_than"]), n(&a["to"]))
+                let others = if a["with_sounds"] == true {
+                    ", also those over 10 s and those with a title, another clip or a sound in them"
+                } else {
+                    ""
+                };
+                format!("Shorten pauses over {:.1} s to {:.1} s{others}", n(&a["longer_than"]), n(&a["to"]))
             },
         },
         Tool {
@@ -281,10 +289,20 @@ pub fn tools() -> Vec<Tool> {
                 &[],
             ),
             run: captions,
-            says: |p, a| match p.captions.iter().flatten().count() {
-                0 => "Write captions of what is said".into(),
-                _ if a["keep"] == true => "Write captions of what is said, beside those that are there".into(),
-                n => format!("Write captions of what is said in place of the {n} that are there"),
+            says: |p, a| {
+                let part = match (a["from"].is_number(), a["to"].is_number()) {
+                    (false, false) => String::new(),
+                    (true, false) => format!(" from {} on", at(p, &a["from"])),
+                    (false, true) => format!(" until {}", at(p, &a["to"])),
+                    (true, true) => format!(" from {} to {}", at(p, &a["from"]), at(p, &a["to"])),
+                };
+                let said = format!("Write captions of what is said{part}");
+                match p.captions.iter().flatten().count() {
+                    0 => said,
+                    _ if a["keep"] == true => format!("{said}, beside those that are there"),
+                    _ if !part.is_empty() => format!("{said}, in place of those that are there in that time"),
+                    n => format!("{said} in place of the {n} that are there"),
+                }
             },
         },
         Tool {
@@ -418,11 +436,21 @@ fn in_items(p: &splice_model::ValidProject, media: &Value) -> String {
 
 fn transcribe(app: &mut SpliceApp, a: &Value) -> Run {
     let media = media_of(app.doc.project(), &a["media"])?;
+    let before = app.prefs.speech.language.clone();
     if let Some(l) = a["language"].as_str() {
         app.run(Command::Speech(Do::Language((l != FOUND_OUT).then(|| l.into()))))?;
     }
-    app.run(Command::Speech(Do::Transcribe { media, again: a["again"] == true }))?;
-    if app.speech.wants_model() {
+    // (The user's windows stay as they are: who asks here is told that a model is missing.)
+    app.speech.for_tool = true;
+    let did = app.run(Command::Speech(Do::Transcribe { media, again: a["again"] == true }));
+    app.speech.for_tool = false;
+    let lacks = std::mem::take(&mut app.speech.lacks_model);
+    // (It is there for the call that comes once a model is.)
+    if did.is_err() && a["language"].is_string() {
+        app.run(Command::Speech(Do::Language(before)))?;
+    }
+    did?;
+    if lacks {
         if app.outside() {
             return Err(NO_MODEL.into());
         }
@@ -518,6 +546,7 @@ fn correct_word(app: &mut SpliceApp, a: &Value) -> Run {
         found = vec![named(words, &json!({ "words": word, "near": a["near"] }))?];
     }
     let mut all = Vec::new();
+    let mut kept = Vec::new();
     for r in &found {
         let i = r.start;
         // (The signs beside it stay.)
@@ -532,13 +561,30 @@ fn correct_word(app: &mut SpliceApp, a: &Value) -> Run {
             Of::Timeline(s) => (s.sources[s.of[i].source as usize].clone(), s.of[i].word as usize),
             Of::Item(source, _, first) => (source.clone(), first + i),
         };
+        // (By hand most likely, and no Undo brings that back.)
+        if a["over"] != true && app.speech.is_corrected(&source, word) {
+            kept.push(stamp(words[i].from).to_string());
+            continue;
+        }
         all.push(Do::Correct { source, word, text });
+    }
+    let more = if kept.len() > 20 { ", …" } else { "" };
+    kept.truncate(20);
+    let kept = match kept.is_empty() {
+        true => String::new(),
+        false => format!(
+            "Left as it is at {} s{more}: somebody has corrected the word there already. If that is to be written over, say over.",
+            kept.join(", ")
+        ),
+    };
+    if all.is_empty() {
+        return Err(kept);
     }
     let n = all.len();
     for c in all {
         app.run(Command::Speech(c))?;
     }
-    Ok(Did::Said(format!("Written so {n} time{}.", if n == 1 { "" } else { "s" })))
+    Ok(Did::Said(format!("Written so {n} time{}. {kept}", if n == 1 { "" } else { "s" }).trim_end().into()))
 }
 
 /// The most cuts of one call: each is told of.
@@ -595,37 +641,49 @@ fn cut_words(app: &mut SpliceApp, a: &Value) -> Run {
     }
     which.sort_by_key(|r| r.start);
     let rate = app.doc.project().frame_rate;
-    let lanes = said.lanes(which.iter().cloned());
     // What would take a part of somebody else's word, or of what nobody has transcribed, waits until
-    // that is wanted.
-    let going = |i: usize| which.iter().any(|r| r.contains(&i));
-    let harm = |r: &Range<usize>| {
-        let cuts = said.cuts_whole(std::slice::from_ref(r), rate);
-        let over = cuts.iter().find_map(|g| said.harmed(g, &going, &lanes)).map(Doubt::Over);
-        let unheard = || cuts.iter().find_map(|g| said.unheard(g.from, g.to, &lanes).into_iter().next());
-        over.or_else(|| unheard().map(Doubt::Unheard))
-    };
-    let over = |r: &Range<usize>| if a["with_others"] == true { None } else { harm(r) };
-    let (left, goes): (Vec<_>, Vec<_>) = which.iter().cloned().map(|r| (over(&r), r)).partition(|r| r.0.is_some());
+    // that is wanted. What is left so is somebody's word itself: the others are judged once more.
+    let mut goes = which;
+    let mut left: Vec<(Doubt, Range<usize>)> = Vec::new();
+    loop {
+        if a["with_others"] == true {
+            break;
+        }
+        let lanes = said.lanes(goes.iter().cloned());
+        let going = |i: usize| goes.iter().any(|r| r.contains(&i));
+        let harm = |r: &Range<usize>| {
+            let cuts = said.cuts_whole(std::slice::from_ref(r), rate);
+            let over = cuts.iter().find_map(|g| said.harmed(g, &going, &lanes)).map(Doubt::Over);
+            let unheard = || cuts.iter().find_map(|g| said.unheard(g.from, g.to, &lanes).into_iter().next());
+            over.or_else(|| unheard().map(Doubt::Unheard))
+        };
+        let (harms, fine): (Vec<_>, Vec<_>) =
+            goes.iter().map(|r| (harm(r), r.clone())).partition(|(doubt, _)| doubt.is_some());
+        if harms.is_empty() {
+            break;
+        }
+        left.extend(harms.into_iter().filter_map(|(doubt, r)| Some((doubt?, r))));
+        goes = fine.into_iter().map(|(_, r)| r).collect();
+    }
+    left.sort_by_key(|(_, r)| r.start);
     // (A refusal is kept with the chat, and what is said is not: there it has times instead.)
     let refused = goes.is_empty();
-    let row = |(d, r): (Option<Doubt>, Range<usize>)| {
-        let (d, at) = (d?, |i: usize| stamp(said.words[i].from));
-        Some(match d {
+    let row = |(d, r): (Doubt, Range<usize>)| {
+        let at = |i: usize| stamp(said.words[i].from);
+        match d {
             Doubt::Over(i) if refused => {
                 let what = format!("a word at {} s on {} is said meanwhile and would be cut", at(i), said.track(i));
                 format!("what begins at {} s: {what}", at(r.start))
             }
             d if refused => format!("what begins at {} s: {}", at(r.start), d.why(said)),
             d => format!("“{}”: {}", short(&find::text(&said.words[r])), d.why(said)),
-        })
+        }
     };
-    let left: Vec<String> = left.into_iter().filter_map(row).collect();
+    let left: Vec<String> = left.into_iter().map(row).collect();
     let left = match left.is_empty() {
         true => String::new(),
         false => format!("Not cut: {}. Name its words too, or say with_others.", left.join("; ")),
     };
-    let goes: Vec<Range<usize>> = goes.into_iter().map(|r| r.1).collect();
     if goes.is_empty() {
         return Err(left);
     }
