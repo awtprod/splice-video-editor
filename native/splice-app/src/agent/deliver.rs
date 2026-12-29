@@ -296,6 +296,9 @@ fn queue(app: &mut SpliceApp, s: ExportSettings, to: &str, encoder: Option<Strin
     } else {
         "It goes on by itself.".into()
     };
+    if let Some(what) = app.separated_not_ready(&s) {
+        v["separatedSound"] = format!("{what} separate_sound with the same clips works it out.").into();
+    }
     app.queue_export(s)?;
     v["id"] = json!(app.queue.jobs.last().map(|j| j.id));
     Ok(v.to_string())

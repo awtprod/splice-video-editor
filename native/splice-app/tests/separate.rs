@@ -353,7 +353,9 @@ fn a_nested_sequence_is_opened_to_separate_what_is_in_it() {
     app.separate.net = shares;
     let clips = common::stand::clips(&app, "A1");
     let ids: Vec<ClipId> = clips.iter().map(|c| c.as_str().into()).collect();
-    app.run(Command::Separate(Do::Into(ids[..1].to_vec(), SeparateInto::Voice))).unwrap();
+    let mut voice = Separate::new(SeparateInto::Voice);
+    voice.set_level("rest", -60.0);
+    app.run(Command::Separate(Do::Set(vec![(ids[0].clone(), Some(voice))]))).unwrap();
     app.run(Command::Select(ids.clone(), SelectMode::Replace)).unwrap();
     app.run(Command::Nest("Scene".into())).unwrap();
     let p = app.doc.project().clone();
@@ -365,6 +367,10 @@ fn a_nested_sequence_is_opened_to_separate_what_is_in_it() {
     // The clip in it is one that an export hears.
     let heard = splice_audio::parts::heard(app.doc.project(), None, 0.0);
     assert!(heard.len() == 1 && heard[0].separate.level("rest") == -60.0, "{heard:?}");
+    // The assistant is told what the export will sound like.
+    let args = json!({ "format": "prores", "path": dir.join("out.mov") });
+    let told = try_call(&mut app, "export_video", &args).unwrap()["separatedSound"].to_string();
+    assert!(told.contains("“camera-a.mov” is not all worked out yet") && told.contains("separate_sound"), "{told}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

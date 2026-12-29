@@ -4,7 +4,7 @@ use egui::{RichText, Ui};
 use splice_audio::parts::{self, Heard};
 use splice_model::ClipId;
 use splice_model::edit::project_ops::ClipSound;
-use splice_model::schema::Clip;
+use splice_model::schema::{Clip, Media};
 use splice_model::separate::{LOUDEST, SILENT, Separate, SeparateInto};
 
 use crate::app::SpliceApp;
@@ -165,6 +165,16 @@ impl SpliceApp {
             });
         }
         ask
+    }
+
+    /// What an export is told of clips that would be heard as they are (looks at the disk).
+    pub(crate) fn separated_not_ready(&self, s: &ExportSettings) -> Option<String> {
+        s.mixdown.delivery()?;
+        let p = self.doc.project();
+        let selection: Vec<ClipId> = self.selection.iter().cloned().collect();
+        let range = crate::export::span_range(p, s.span, &selection).ok()?;
+        let find = |m: &Media| self.proxies.view().find(m, self.doc.base_dir()).map(|f| f.path);
+        parts::said_not_ready(&parts::not_ready(self.proxies.view().parts.as_ref()?, p, range, &find))
     }
 
     /// In the Export dialog: which clips would be heard as they are.
