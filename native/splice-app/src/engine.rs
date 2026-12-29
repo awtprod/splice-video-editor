@@ -334,28 +334,50 @@ pub struct EngineRenderer {
     open: RefCell<Option<(ValidProject, Time, ValidProject, bool)>>,
 }
 
-/// A renderer's thread. Whoever drops it waits until the frame it draws is over ([`LEAVES`]).
+/// A renderer's thread. Whoever drops it waits until the frame it draws is over, [`LEAVES`] at most:
+/// for the end of the program, never while the interface goes on.
 pub struct Drawing(Option<JoinHandle<()>>);
 
 impl Drawing {
     pub fn is_over(&self) -> bool {
         self.0.as_ref().is_none_or(JoinHandle::is_finished)
     }
-}
 
-impl Drop for Drawing {
-    fn drop(&mut self) {
-        let since = Instant::now();
-        while !self.is_over() {
-            if since.elapsed() > LEAVES {
+    fn wait(&mut self, until: Instant) {
+        let Some(thread) = self.0.take() else { return };
+        while !thread.is_finished() {
+            if Instant::now() > until {
                 log::warn!("a monitor's frame was still being drawn after {} s", LEAVES.as_secs());
                 return;
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        if let Some(thread) = self.0.take() {
-            let _ = thread.join();
-        }
+        let _ = thread.join();
+    }
+}
+
+impl Drop for Drawing {
+    fn drop(&mut self) {
+        self.wait(Instant::now() + LEAVES);
+    }
+}
+
+/// What still draws for renderers that are gone, while the interface goes on. Its end waits for them,
+/// all together no longer than for one.
+#[derive(Default)]
+pub(crate) struct Leaving(Vec<Drawing>);
+
+impl Leaving {
+    pub fn take(&mut self, mut renderer: EngineRenderer) {
+        self.0.retain(|d| !d.is_over());
+        self.0.extend(renderer.leave());
+    }
+}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        let until = Instant::now() + LEAVES;
+        self.0.iter_mut().for_each(|d| d.wait(until));
     }
 }
 
@@ -1254,6 +1276,21 @@ impl ProgramRenderer for EngineRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_end_waits_for_all_that_still_draws_no_longer_than_for_one() {
+        let (go, gone) = channel::<()>();
+        let gone = Arc::new(Mutex::new(gone));
+        let hangs = || {
+            let gone = gone.clone();
+            Drawing(Some(std::thread::spawn(move || drop(gone.lock().unwrap().recv()))))
+        };
+        let since = Instant::now();
+        drop(Leaving(vec![hangs(), hangs(), hangs()]));
+        let took = since.elapsed();
+        assert!(took >= LEAVES && took < 2 * LEAVES, "{took:?}");
+        drop(go);
+    }
 
     #[test]
     fn a_picture_at_rest_is_asked_for_again_a_few_times() {

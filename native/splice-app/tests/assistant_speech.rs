@@ -362,7 +362,8 @@ fn the_questions_name_what_decides() {
             ("captions_from_speech", json!({ "from": 0.0, "to": 0.0 })),
             ("captions_from_speech", json!({ "from": 0.0, "to": 2.0 })),
             ("captions_from_speech", json!({})),
-            ("cut_words", json!({ "cuts": [{ "words": "Water", "from": 3.0, "to": 30.0 }] })),
+            ("cut_words", json!({ "cuts": [{ "words": "Zara", "from": 3.0, "to": 30.0 }] })),
+            ("cut_words", json!({ "cuts": [{ "words": "plants", "near": 0.0, "from": 1.0, "to": 30.0 }] })),
         ]),
     );
     talk_to(&mut app, &stand, Form::Claude);
@@ -376,7 +377,8 @@ fn the_questions_name_what_decides() {
         "where it is said nearest to 01:00:00:00",
         "Write captions of what is said from 01:00:00:00 to 01:00:02:00",
         "said, in place of those that are there from the first new one to the last",
-        "Cut out “Water” from 01:00:03:00 to 01:00:30:00",
+        "Cut out “Zara” from 01:00:03:00 to 01:00:30:00",
+        "Cut out “plants” nearest to 01:00:00:00 from 01:00:01:00 to 01:00:30:00",
     ] {
         assert!(asked.contains(part), "{part:?} in {asked}");
     }
@@ -451,8 +453,9 @@ fn waits_for_a_model(name: &str, stopped: bool) {
     // (Nobody answers there.)
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     app.speech.fetches_from = Some(format!("http://{}/model", l.local_addr().unwrap()));
-    let fetch = || Says::Answer("", vec![("get_speech_model", json!({ "model": "english" }))]);
-    let stand = Stand::start(Form::Claude, vec![fetch(), fetch(), Says::Answer("Done.", vec![])]);
+    let fetch = |id: &str| Says::Answer("", vec![("get_speech_model", json!({ "model": id }))]);
+    // (Two models: the thread of a fetch that was stopped may hold its model's place a while.)
+    let stand = Stand::start(Form::Claude, vec![fetch("languages"), fetch("english"), Says::Answer("Done.", vec![])]);
     talk_to(&mut app, &stand, Form::Claude);
     app.run(Command::Speech(Do::Transcribe { media: vec![], again: false })).unwrap();
     hears_slowly(&mut app, true);

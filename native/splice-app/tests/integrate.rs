@@ -405,7 +405,7 @@ fn nothing_is_drawn_any_more_once_the_application_is_gone() {
     assert_eq!(std::sync::Arc::strong_count(&frame), 1, "the thread that draws has ended");
 }
 
-/// The interface does not wait for a source that is left while it is still drawn.
+/// The interface does not wait for a source that is still drawn, however it is left.
 #[test]
 fn leaving_a_slow_source_holds_nothing_up() {
     use std::sync::atomic::{AtomicU8, Ordering};
@@ -421,31 +421,48 @@ fn leaving_a_slow_source_holds_nothing_up() {
     common::wait_probes(&mut app);
     let raw = common::media_id(&app, &raw);
     let film = app.doc.project().media.first().unwrap().id.clone();
-    app.run(Command::OpenSource(raw)).unwrap();
-    // 1 while the file is looked for, 2 when that is over.
-    let frame = std::sync::Arc::new(AtomicU8::new(0));
-    let state = frame.clone();
-    let slow: splice_engine::MediaResolver = std::sync::Arc::new(move |_| {
-        if state.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-            std::thread::sleep(Duration::from_millis(3000));
-            state.store(2, Ordering::Release);
-        }
-        None
-    });
-    let source = app.source.engine.as_mut().expect("the engine draws camera RAW");
-    source.renderer = splice_app::engine::EngineRenderer::with_resolver(256, slow);
-    app.source.redraw_engine();
+    let rate = app.doc.project().frame_rate;
+    let another = Command::NewProject { name: "Another".into(), width: 640, height: 360, rate };
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
-    let started = Instant::now();
-    while frame.load(Ordering::Acquire) == 0 {
-        assert!(started.elapsed() < Duration::from_secs(30), "a frame is asked for");
-        h.step();
+    let mut frames = Vec::new();
+    for leaves in [Command::OpenSource(film), Command::RemoveMedia(vec![raw.clone()]), another] {
+        if h.state().doc.project().media_by_id(&raw).is_none() {
+            h.state_mut().run(Command::Action(splice_app::keymap::Action::Undo)).unwrap();
+        }
+        h.state_mut().run(Command::OpenSource(raw.clone())).unwrap();
+        // 1 while the file is looked for, which it is until this says 2.
+        let frame = std::sync::Arc::new(AtomicU8::new(0));
+        let state = frame.clone();
+        let slow: splice_engine::MediaResolver = std::sync::Arc::new(move |_| {
+            let _ = state.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
+            let since = Instant::now();
+            while state.load(Ordering::Acquire) == 1 && since.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            // (3: nobody let it go on.)
+            let _ = state.compare_exchange(1, 3, Ordering::AcqRel, Ordering::Acquire);
+            None
+        });
+        let source = h.state_mut().source.engine.as_mut().expect("the engine draws camera RAW");
+        source.renderer = splice_app::engine::EngineRenderer::with_resolver(256, slow);
+        h.state_mut().source.redraw_engine();
+        let started = Instant::now();
+        while frame.load(Ordering::Acquire) == 0 {
+            assert!(started.elapsed() < Duration::from_secs(30), "a frame is asked for");
+            h.step();
+        }
+        let (what, asked) = (format!("{leaves:?}"), Instant::now());
+        h.state_mut().run(leaves).unwrap();
+        // (Waiting would be for five seconds.)
+        assert!(asked.elapsed() < Duration::from_secs(4), "{what} took {:?}", asked.elapsed());
+        assert_eq!(frame.load(Ordering::Acquire), 1, "{what} did not wait for the frame");
+        assert!(h.state().source.engine.is_none(), "{what}");
+        frames.push(frame);
     }
-    h.state_mut().run(Command::OpenSource(film)).unwrap();
-    assert_eq!(frame.load(Ordering::Acquire), 1, "it did not wait for the frame");
-    // (The end of the program does.)
+    // The end of the program does.
+    frames.iter().for_each(|f| f.store(2, Ordering::Release));
     drop(h);
-    assert_eq!(frame.load(Ordering::Acquire), 2);
+    assert!(frames.iter().all(|f| std::sync::Arc::strong_count(f) == 1), "nothing draws any more");
 }
 
 #[test]
