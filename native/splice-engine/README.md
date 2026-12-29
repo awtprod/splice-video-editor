@@ -602,7 +602,8 @@ only the ratio of the focal lengths can be known. 3 to 10 seconds for such a sho
 tilt of their own (up to 30° in tests). That is measured (`Solved::lens`) and said, and the file's focal length is taken where it has
 one. Straight at a bare wall, going nearer is a zoom on a tripod. Something stiff that crosses
 a panned tripod shot (15 % of the picture is enough) makes it a camera that moves, with floors that lean: `Solved::tripod` says where that may be
-so, and it is asked; a slider before a far view looks the same and is asked about too. Something large that goes its own way
+so, and it is asked: where one that only turns explains 40 % or more, or one that turns as the one found but stands in the middle of its way 25 %
+(vans and trains 27 % and more, up to three quarters of the picture; of 78 cameras that do move, 13 are asked about as well). A slider before a far view looks the same and is asked about too. Something large that goes its own way
 (a bus close by, a car that keeps ahead, a person close to the lens) may be taken for the scene: of 29 such cameras that were
 3 % or more off, 11 fit 70 to 91 % and 9 less, and so do 26 and 9 of 126 right ones, so between 70 and 92 % it is said and no more.
 Most of them zoom, which the shot did not: that is asked, and a focal length that is typed in sets some of them right. A dissolve

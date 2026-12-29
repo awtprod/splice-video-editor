@@ -514,6 +514,8 @@ fn a_thing_stands_in_the_copy_that_lies_below_it() {
     let key = json!({"effects": {"key": {"color": "#00ff00"}}});
     let small_mask = json!({"effects": mask["effects"], "transform": small["transform"]});
     let dissolve = json!({"transition": "dissolve", "transitionDuration": 0.5, "transitionBefore": 0.25});
+    let mut dissolve_to = dissolve.clone();
+    dissolve_to["camera"] = Value::Null;
     // A copy: name, track, start and end in frames, and what else is so of it. The thing is on track 5, from
     // frame 0 to 48.
     type Copy<'a> = (&'a str, u16, i64, i64, Value);
@@ -590,6 +592,11 @@ fn a_thing_stands_in_the_copy_that_lies_below_it() {
         ),
         ("only above, switched off", vec![("v7", 7, 0, 48, off.clone())], &[(20, "v7", None)]),
         ("tracked in part", vec![("v1", 1, 0, 48, json!({"in": 1.5}))], &[(20, "v1", None), (40, "v1", Some(UNKNOWN))]),
+        (
+            "a dissolve out of it, past what was tracked",
+            vec![("v1", 1, 0, 24, json!({"in": 2.5})), ("v0", 1, 24, 48, dissolve_to)],
+            &[(6, "v1", None), (20, "v1", Some(UNKNOWN)), (29, "v1", Some(UNKNOWN)), (30, "v1", Some(AWAY))],
+        ),
         (
             "a dissolve into it",
             vec![("v0", 1, 0, 24, json!({"camera": null})), ("v1", 1, 24, 48, dissolve)],
