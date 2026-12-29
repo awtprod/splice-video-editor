@@ -23,6 +23,8 @@ serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
 indexmap = { version = "2", features = ["serde"] }
 serde_with = { version = "3", default-features = false, features = ["macros"] }
+# What a media file is known by (MIT OR Apache-2.0).
+sha2 = "0.11"
 
 [dev-dependencies]
 flate2 = "1"

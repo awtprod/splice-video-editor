@@ -22,7 +22,7 @@ const INTERPOLATIONS: [&str; 6] = ["linear", "hold", "easeIn", "easeOut", "easeI
 /// Blend modes a clip can use.
 pub const BLEND_MODES: [&str; 10] =
     ["normal", "multiply", "screen", "overlay", "add", "darken", "lighten", "softLight", "hardLight", "difference"];
-const MASK_SHAPES: [&str; 3] = ["rectangle", "ellipse", "polygon"];
+const MASK_SHAPES: [&str; 5] = ["rectangle", "ellipse", "polygon", crate::maps::DEPTH, crate::maps::SUBJECT];
 /// Masks per clip.
 pub const MAX_MASKS: usize = 8;
 const MAX_POLYGON_POINTS: usize = 16;
@@ -75,7 +75,7 @@ fn key_bounds(key: &str) -> Option<(f64, f64)> {
     if index >= MAX_MASKS {
         return None;
     }
-    MASK_PROPS.iter().find(|p| p.0 == name).map(|p| (p.1, p.2))
+    MASK_PROPS.iter().chain(&crate::maps::FIELDS).find(|p| p.0 == name).map(|p| (p.1, p.2))
 }
 
 pub(crate) fn validate_point_shape(point: &Value, label: &str) -> Msg {
@@ -180,6 +180,7 @@ pub(crate) fn validate_mask(mask: &Value, n: &str) -> Msg {
     props(mask, &MASK_PROPS, &format!("mask{n} "))?;
     flag(mask, "invert", "mask")?;
     flag(mask, "enabled", "mask")?;
+    crate::maps::validate(mask, shape.unwrap_or_default(), n)?;
     if shape == Some("polygon") {
         let points = array(get(mask, "points")).filter(|p| p.len() >= 3 && p.len() <= MAX_POLYGON_POINTS);
         let Some(points) = points else {

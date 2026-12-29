@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::variants::{colours, frames, settings, window};
+use super::variants::{colours, frames, held, map, mapped, settings, window};
 use super::*;
 use crate::finish::{Blur, Grain, Sharpen};
 use crate::fx::{AdjustWindow, LayerFx};
@@ -106,6 +106,10 @@ fn what_is_made_ahead_is_what_is_drawn_with() {
                         let fx = l.fx.as_mut().unwrap();
                         fx.lens = Some(Lens { amount: 0.4 });
                         fx.luma = Some(LumaKey { low: 0.1, high: 1.0, softness: 0.1, invert: false });
+                    }
+                    if n % 3 == 0 {
+                        l.colour = l.colour.map(mapped);
+                        l.fx = Some(LayerFx { masks: vec![map()], stabilised: held().stabilised, ..l.fx.unwrap() });
                     }
                     let mut c = compositor(&gpu, s);
                     c.set_waits(false);

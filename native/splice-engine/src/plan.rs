@@ -309,6 +309,8 @@ pub struct LayerPlan {
     pub secondaries: Vec<crate::secondary::SecondaryPlan>,
     /// Where its masks and its corrections' windows are taken by what they follow.
     pub tracks: Vec<crate::track::TrackPlan>,
+    /// What those of them that are made from the picture take of it.
+    pub maps: Vec<crate::maps::MapPlan>,
     /// How the layer combines with what is below.
     pub mode: splice_render::BlendMode,
     /// Masks, the chroma key and stabilisation at this frame (`crate::effects`).
@@ -861,6 +863,7 @@ pub fn plan_frame_in(
                 colour: crate::colour::plan(clip, &[], local).map(Box::new),
                 secondaries,
                 tracks: Vec::new(),
+                maps: crate::maps::plans(clip, local, rate.frame().as_secs_f64()),
                 mode: crate::colour::blend_mode(clip),
                 fx: fx.map(Box::new),
                 finish: crate::finish::at(clip, &[], local, rate.frame_round(time - clip.start))
@@ -1156,6 +1159,7 @@ fn layer(
         colour: crate::colour::plan(clip, &chain, local).map(Box::new),
         secondaries: crate::secondary::at(clip, local),
         tracks,
+        maps: crate::maps::plans(clip, local, rate.frame().as_secs_f64()),
         mode: crate::colour::blend_mode(clip),
         fx: crate::effects::effects_at(clip, local, rate.frame().as_secs_f64()).map(Box::new),
         finish,

@@ -428,7 +428,8 @@ pub fn check_footage(engine: &mut Engine, seq: &Project, first: i64, stop: i64) 
         Some(r) => r(m),
         None => crate::resolve_media(m, root.as_deref()),
     };
-    check_footage_with(seq, first, stop, &resolve, &mut |m, path| engine.media_length(m, path))
+    check_footage_with(seq, first, stop, &resolve, &mut |m, path| engine.media_length(m, path))?;
+    engine.check_maps(seq, first, stop)
 }
 
 /// A source's frame count and length, by media item and file.
@@ -640,6 +641,7 @@ pub fn export(
     // A vendor RAW decoder running for this export stops with it, and the engine's own stop
     // (the player's) is back as it was when the export is over, whichever way it ends.
     let before = std::mem::replace(&mut engine.raw.cancel, options.cancel.clone());
+    let _waits = crate::maps::Exporting::begin();
     let result = export_to(engine, gpu, project, path, options);
     engine.raw.cancel = before;
     result

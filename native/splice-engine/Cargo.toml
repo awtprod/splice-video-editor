@@ -29,6 +29,8 @@ unicode-script = "0.5"
 ab_glyph_rasterizer = "0.1"
 png.workspace = true
 same-file = "1"
+# The frames of depths and subjects on the disk (MIT OR Apache-2.0).
+flate2 = "1"
 # The Unicode bidirectional algorithm for titles (MIT OR Apache-2.0).
 unicode-bidi = "0.3"
 
@@ -39,7 +41,6 @@ libc = "0.2"
 [dev-dependencies]
 splice-testmedia.workspace = true
 half.workspace = true
-flate2 = "1"
 
 # The mock RAW decoder's process checks (tests/raw_vendor.rs).
 [target.'cfg(unix)'.dev-dependencies]

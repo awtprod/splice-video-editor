@@ -265,12 +265,13 @@ pub(crate) struct Params {
 const _: () = assert!(MAX_SECONDARIES == MAX_MASKS);
 
 impl Params {
-    pub(crate) fn of(s: &Secondaries, aspect: f64) -> Params {
+    pub(crate) fn of(s: &Secondaries, maps: &[&crate::maps::Coverage], aspect: f64) -> Params {
         let mut p: Params = bytemuck::Zeroable::zeroed();
         let list = &s.list[..s.list.len().min(MAX_SECONDARIES)];
         let view = s.view.filter(|v| *v < list.len()).map_or(-1.0, |v| v as f32);
         p.head = [aspect as f32, list.len() as f32, f32::from(u8::from(s.open)), view];
-        let windows = crate::fx::write_masks(&mut p.masks, &mut p.poly, list.iter().filter_map(|s| s.window.as_ref()));
+        let windows = list.iter().filter_map(|s| s.window.as_ref());
+        let windows = crate::fx::write_masks(&mut p.masks, &mut p.poly, windows, maps);
         debug_assert_eq!(windows, list.iter().filter(|s| s.window.is_some()).count());
         let mut window = 0.0;
         let (mattes, mut hiding) = (s.mattes, 0);
@@ -322,8 +323,9 @@ impl Params {
 /// and `sec_show(v)`, the view of a selection over the finished colour. `sec_left` is then how much
 /// of the pixel no correction selects: 1 where it is as it was. `shapes`: the shader has
 /// the mask functions of [`crate::fx`] already. `mattes`: `sec_hidden` is then what the hiding
-/// corrections select ([`Secondaries::mattes`]); no other shader has any of that.
-pub(crate) fn wgsl(shapes: bool, mattes: bool) -> String {
+/// corrections select ([`Secondaries::mattes`]); no other shader has any of that. `maps`: a window
+/// can be one of [`crate::maps`].
+pub(crate) fn wgsl(shapes: bool, mattes: bool, maps: bool) -> String {
     let mut s = String::new();
     s.push_str(&format!(
         r#"
@@ -342,7 +344,7 @@ var<private> sec_left: f32 = 1.0;
         3 * MAX_MASKS,
         MAX_MASKS * MAX_POLYGON_POINTS / 2,
     ));
-    s.push_str(&crate::fx::mask_fns("sec", !shapes));
+    s.push_str(&crate::fx::mask_fns("sec", !shapes, maps));
     if mattes {
         s.push_str("var<private> sec_hidden: vec4<f32>;\n");
     }

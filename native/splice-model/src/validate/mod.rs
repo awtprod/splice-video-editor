@@ -569,6 +569,7 @@ pub fn check_clip(clip: &Value, taken: bool, has_media: &dyn Fn(&str) -> bool, m
         crate::secondary::validate(color).map_err(wrap(Code::InvalidGrade))?;
         crate::grade::validate(color, keyframes).map_err(wrap(Code::InvalidGrade))?;
     }
+    crate::maps::validate_clip(clip).map_err(wrap(Code::InvalidEffects))?;
     let lut = color.and_then(|c| get(c, "lut"));
     if truthy(lut) {
         let intensity = color.and_then(|c| get(c, "lutIntensity")).filter(|v| !v.is_null());
