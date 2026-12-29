@@ -1597,11 +1597,12 @@ fn set_effects(app: &mut SpliceApp, a: &Value) -> Run {
         }
         let mut next: ClipFx = serde_json::from_value(v).map_err(|e| e.to_string())?;
         // What is gone takes its keyframes along, or it would still be there.
-        let masks = next.effects.as_ref().and_then(|e| e.masks.as_ref()).map_or(0, Vec::len);
+        let masks = next.effects.as_ref().and_then(|e| e.masks.clone()).unwrap_or_default();
         if let Some(k) = next.keyframes.as_mut() {
             k.retain(|name, _| {
                 let n = name.strip_prefix("mask.").and_then(|r| r.split('.').next()?.parse::<usize>().ok());
-                n.is_none_or(|n| n < masks) && !taken_away(&a["changes"], name)
+                let has = n.is_none_or(|n| n < masks.len()) && splice_model::maps::has_key(&masks, name);
+                has && !taken_away(&a["changes"], name)
             });
         }
         app.run(Command::SetFx(id, Box::new(next)))?;

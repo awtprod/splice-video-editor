@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use splice_engine::maps::{
-    self, About, Content, Data, Frames, Kind, Making, Map, Maps, Shows, Span, State, depth_value,
+    self, About, Content, Data, Frames, Kind, Making, Map, Maps, Of, Shows, Span, State, depth_value,
 };
 use splice_engine::stabilize::{self, FileIdentity, Motion, Store};
 use splice_engine::track::Go;
@@ -23,6 +23,8 @@ const W: usize = 320;
 const H: usize = 180;
 const FRAMES: usize = 48;
 const RADIUS: f64 = 34.0;
+/// What is said of a mask whose map is not whole.
+const LACKS: &str = "its mask uses is not worked out for all of it: press";
 const SHAKE: &str = "0123456789abcdef0123456789abcdef";
 
 /// How a hand shakes the camera, pixels.
@@ -32,6 +34,11 @@ fn hand(t: f64) -> [f64; 2] {
 
 fn thing(t: f64) -> [f64; 4] {
     [80.0 + 3.2 * t + hand(t)[0], 90.0 + hand(t)[1], 1.0, 0.0]
+}
+
+/// Where was clicked.
+fn clicks() -> Vec<splice_model::maps::Click> {
+    vec![splice_model::maps::Click { time: 0, x: 25.0, y: 50.0, keep: true, object: 0, extra: Default::default() }]
 }
 
 /// The film and the maps of it.
@@ -64,8 +71,9 @@ fn map(kind: Kind, n: usize) -> Map {
 
 /// When frame `n` is shown.
 fn span(n: usize) -> Span {
-    let at = |n: usize| (n as f64 / 24.0 * 1e6).round() as i64;
-    Span { from: if n == 0 { i64::MIN } else { at(n) }, to: if n + 1 == FRAMES { i64::MAX } else { at(n + 1) } }
+    let at = |n: usize| splice_model::Time::from_secs_f64(n as f64 / 24.0).unwrap();
+    let (first, last) = (splice_model::Time::MIN, splice_model::Time::MAX);
+    Span { from: if n == 0 { first } else { at(n) }, to: if n + 1 == FRAMES { last } else { at(n + 1) } }
 }
 
 impl Film {
@@ -90,7 +98,9 @@ impl Film {
     }
 
     fn about(&self, kind: Kind) -> About {
-        About::new(kind, "by hand", 1, "", &Content::of(&self.path).unwrap())
+        let clicks = clicks();
+        let of = if kind == Kind::Depth { Of::Depth } else { Of::Subject(&clicks) };
+        About::new(of, "by hand", 1, &Content::of(&self.path).unwrap())
     }
 
     /// Puts frames of a map there.
@@ -102,8 +112,9 @@ impl Film {
 
     fn mask(&self, kind: Kind) -> Value {
         match kind {
-            Kind::Subject => json!({"shape": "subject", "map": {"id": self.subject, "source": [0, 2]},
-                "clicks": [{"time": 0, "x": 25, "y": 50, "keep": true, "object": 0}]}),
+            Kind::Subject => {
+                json!({"shape": "subject", "map": {"id": self.subject, "source": [0, 2]}, "clicks": clicks()})
+            }
             Kind::Depth => {
                 json!({"shape": "depth", "map": {"id": self.depth, "source": [0, 2]}, "near": 0, "far": 40})
             }
@@ -234,7 +245,12 @@ fn on_the_disc(what: &str, e: &mut Engine, gpu: &Gpu, of: &dyn Fn(Value) -> Proj
     let hidden = draw(e, gpu, &of(window(mask.clone(), json!({"mosaic": 20}))), frame);
     // (That pass reads the picture once more: beside one that hides nothing of it.)
     let beside = json!({"shape": "ellipse", "x": -50, "y": -50, "width": 1, "height": 1});
-    let bare = draw(e, gpu, &of(window(beside, json!({"mosaic": 20}))), frame);
+    let bare = draw(e, gpu, &of(window(beside.clone(), json!({"mosaic": 20}))), frame);
+    // (Its masks are drawn in the last one, when the picture is in its place already.)
+    let both = with(masks(json!([mask])), window(beside, json!({"mosaic": 20})));
+    let cut = draw(e, gpu, &of(both), frame);
+    assert!(disc.iter().all(|i| same(&cut[*i], &bare[*i], 3.0 * BY)), "{at}: the disc of a picture with a finish");
+    assert!(behind.iter().all(|i| same(&cut[*i], &[0.0; 3], BY)), "{at}: and nothing else of it");
     let changed = |px: &Px, of: &[usize]| of.iter().filter(|i| !same(&px[**i], &bare[**i], 3.0 * BY)).count();
     assert!(changed(&hidden, &disc) > disc.len() / 2, "{at}: the disc is hidden");
     assert_eq!(changed(&hidden, &behind), 0, "{at}: the background is as it was");
@@ -328,6 +344,18 @@ fn near_far_and_the_edge_are_keyframed() {
     assert!(got[1].0 < 200 && near(got[1].1, bare[1].1), "{got:?} of {bare:?}: the disc is");
     assert_eq!(got[2], (0, 0), "everything is");
 
+    // Near goes past everything: what is left is behind it.
+    let from = json!([{"time": 0, "value": 0}, {"time": 0.5, "value": 40}, {"time": 1, "value": 100}]);
+    let open = with(f.mask(Kind::Depth), json!({"far": 99.9}));
+    let p = f.project(with(masks(json!([open])), json!({"keyframes": {"mask.0.near": from}})));
+    let disc = inner(&draw(&mut e, &gpu, &f.project(json!({})), 12), orange);
+    let half = draw(&mut e, &gpu, &p, 12);
+    let got = [0, 12, 24].map(|n| seen(&draw(&mut e, &gpu, &p, n)));
+    assert_eq!(got[0], bare[0], "everything");
+    assert!(disc.len() > 2000 && disc.iter().all(|i| same(&half[*i], &[0.0; 3], BY)), "the disc is gone");
+    assert!(near(got[1].1, bare[1].1), "{got:?} of {bare:?}: and only the disc");
+    assert_eq!(got[2], (0, 0), "nothing is that far");
+
     // The subject widened and narrowed over time, and its opacity.
     let grown = json!([{"time": 0, "value": -5}, {"time": 1, "value": 5}]);
     let p = with(masks(json!([f.mask(Kind::Subject)])), json!({"keyframes": {"mask.0.expansion": grown}}));
@@ -397,7 +425,7 @@ fn a_split_a_copy_and_a_nest_read_the_same_map() {
     let empty = draw_as(&mut late, &gpu, &nest(&f), 30, Strictness::Monitor).unwrap();
     assert_eq!(many(&empty, |p| p[0] > 0.01), 0, "nothing was worked out yet");
     let err = draw_as(&mut late, &gpu, &nest(&f), 30, Strictness::Export).unwrap_err();
-    assert!(err.contains(maps::MISSING), "{err}");
+    assert!(err.contains(LACKS), "{err}");
     for kind in [Kind::Subject, Kind::Depth] {
         none.write(&f.about(kind)).unwrap().put(30, span(30), &map(kind, 30)).unwrap();
     }
@@ -422,7 +450,7 @@ fn what_is_not_there_selects_nothing_and_no_export_leaves_it_out() {
     let warned = |e: &mut Engine, p: &Project, n: i64| {
         let (tex, _, report) = e.render_frame(&gpu, p, n, W as u32, H as u32, Strictness::Monitor).unwrap();
         let px = splice_render::read_texture(&gpu, &tex).unwrap().2;
-        let told = report.notices.iter().any(|n| matches!(&n.kind, NoticeKind::Warning(w) if w == maps::MISSING));
+        let told = report.notices.iter().any(|n| matches!(&n.kind, NoticeKind::Warning(w) if w.contains(LACKS)));
         (px.chunks(4).filter(|c| c[..3].iter().any(|v| *v > 0.01)).count(), told)
     };
     let (seen, told) = warned(&mut e, &cut(json!({})), 10);
@@ -452,11 +480,14 @@ fn what_is_not_there_selects_nothing_and_no_export_leaves_it_out() {
         result.map_err(|e| e.to_string())
     };
     let refused = export(&cut(json!({})), None).unwrap_err();
-    assert!(refused.contains("clip.mov at 0:00.0") && refused.contains(maps::MISSING), "{refused}");
+    assert!(refused.contains("clip.mov at 0:00.0") && refused.contains(LACKS), "{refused}");
+    let before = |frames| maps::check(&cut(json!({})), Some(&half), &|_| Some(f.path.clone()), frames);
+    assert_eq!(before((0, 48)), Err(refused.clone()), "it is known before anything is drawn");
+    assert_eq!(before((0, 24)), Ok(()));
     assert_eq!(export(&cut(json!({})), Some((0.0, 1.0))), Ok(24), "the part that is there");
     assert_eq!(export(&cut(json!({"duration": 1})), None), Ok(24), "trimmed to what is there");
     let hides = |more: Value| f.project(with(window(f.mask(Kind::Subject), json!({"mosaic": 20})), more));
-    assert!(export(&hides(json!({})), None).unwrap_err().contains(maps::MISSING), "what hides a part");
+    assert!(export(&hides(json!({})), None).unwrap_err().contains(LACKS), "what hides a part");
     let off = with(f.mask(Kind::Subject), json!({"enabled": false}));
     assert_eq!(export(&f.project(masks(json!([off]))), None), Ok(48), "switched off");
 
@@ -472,7 +503,7 @@ fn what_is_not_there_selects_nothing_and_no_export_leaves_it_out() {
     let to = other.path.display().to_string();
     (m.path, m.src) = (Some(to.clone()), to);
     let refused = export(&swapped, None).unwrap_err();
-    assert!(refused.contains(maps::OTHER_FILE), "{refused}");
+    assert!(refused.contains("was worked out from another file"), "{refused}");
 }
 
 /// A picture file has one map, whatever its clip's length.
@@ -487,7 +518,10 @@ fn a_still_has_one() {
     f.maps = Maps::new(f.dir.join("still"));
     for kind in [Kind::Subject, Kind::Depth] {
         let mut frames = Frames::open(&png, 160).unwrap();
-        assert_eq!((frames.len(), frames.span(0)), (1, Span { from: i64::MIN, to: i64::MAX }));
+        assert_eq!(
+            (frames.len(), frames.span(0)),
+            (1, Span { from: splice_model::Time::MIN, to: splice_model::Time::MAX })
+        );
         assert_eq!(frames.read(0, 160, 90).unwrap().data.len(), 160 * 90 * 3);
         let mut w = f.maps.write(&f.about(kind)).unwrap();
         w.put(0, frames.span(0), &map(kind, 7)).unwrap();
@@ -526,7 +560,7 @@ fn a_worker_makes_what_the_clip_shows_and_goes_on_where_it_was_stopped() {
         let job = Making::start(move |c| {
             let mut frames = Frames::open(&path, 160)?;
             let (first, last) = frames.shown(&shows);
-            let have = maps.frames(&about.id());
+            let have = maps.frames(&about.id(), first as u64..=last as u64);
             let mut w = maps.write(&about)?;
             let left: Vec<usize> = (first..=last).filter(|n| !have.contains(&(*n as u64))).collect();
             let mut stopped = false;
@@ -552,6 +586,8 @@ fn a_worker_makes_what_the_clip_shows_and_goes_on_where_it_was_stopped() {
         }
     };
     let mask = p.clips[0].effects.as_ref().unwrap().masks.as_ref().unwrap()[0].clone();
+    // (What the row says names a button that is there: the same place says both.)
+    assert!(State::Missing.says(Kind::Subject).unwrap().contains(Kind::Subject.button()));
     let state = || maps::state(&p, "c", &mask, &maps, None, None);
     assert_eq!(state(), State::Missing);
     let first = run(10);
@@ -560,10 +596,202 @@ fn a_worker_makes_what_the_clip_shows_and_goes_on_where_it_was_stopped() {
     let second = run(usize::MAX);
     assert_eq!((second.frames, second.stopped), (14, false));
     assert_eq!(state(), State::Whole);
-    assert_eq!(maps.frames(&f.subject), (12..36).collect::<Vec<u64>>());
+    assert_eq!(maps.frames(&f.subject, ..), (12..36).collect::<Vec<u64>>());
     let mut e = f.engine_with(&gpu, Some(maps));
     let of = |own: Value| f.project(with(json!({"in": 0.5, "duration": 1}), own));
     for frame in [0, 11, 23] {
         on_the_disc("made by a worker", &mut e, &gpu, &of, &f.mask(Kind::Subject), frame);
     }
+}
+
+/// What the monitor says of a frame, and what it shows.
+fn told(e: &mut Engine, gpu: &Gpu, p: &Project, frame: i64) -> (Px, Vec<String>) {
+    let (tex, _, report) =
+        e.render_frame(gpu, p, frame, p.width, p.height, Strictness::Monitor).expect("the monitor draws");
+    let px = splice_render::read_texture(gpu, &tex).expect("reads").2;
+    let said = report.notices.iter().filter_map(|n| match &n.kind {
+        NoticeKind::Warning(w) => Some(w.clone()),
+        _ => None,
+    });
+    (px.chunks(4).map(|c| [c[0], c[1], c[2]]).collect(), said.collect())
+}
+
+/// Another person is clicked on and the mask still names the map of the first one: nothing takes it for
+/// what is asked for now, and least of all an export that would show who was to be hidden.
+#[test]
+fn a_map_of_other_clicks_is_shown_but_never_exported() {
+    let Some(gpu) = common::gpu() else { return };
+    let f = Film::new("maps-clicks");
+    let mut e = f.engine(&gpu);
+    let mut other = clicks();
+    other.push(splice_model::maps::Click { x: 80.0, object: 1, ..other[0].clone() });
+    let old = f.mask(Kind::Subject);
+    let new = with(old.clone(), json!({"clicks": other}));
+    let hides = |m: &Value| f.project(window(m.clone(), json!({"mosaic": 20})));
+    let check = |p: &Project| maps::check(p, Some(&f.maps), &|_| Some(f.path.clone()), (0, 48));
+    let file = Content::of(&f.path).unwrap();
+    let state = |p: &Project| {
+        let mask = splice_model::maps::masks(&p.clips[0]).next().unwrap().clone();
+        maps::state(p, "c", &mask, &f.maps, Some(&file), None)
+    };
+    for of in [&hides as &dyn Fn(&Value) -> Project, &|m| f.project(masks(json!([m])))] {
+        let (before, after) = (of(&old), of(&new));
+        assert_eq!((state(&before), check(&before)), (State::Whole, Ok(())));
+        assert_eq!(state(&after), State::OutOfDate);
+        let refused = check(&after).unwrap_err();
+        assert!(refused.contains("before the mask was changed: press Follow through the clip"), "{refused}");
+        assert_eq!(draw_as(&mut e, &gpu, &after, 5, Strictness::Export).unwrap_err(), refused);
+        // The monitor goes on with the old one, and says so.
+        let ((want, quiet), (got, said)) = (told(&mut e, &gpu, &before, 5), told(&mut e, &gpu, &after, 5));
+        assert!(want == got && quiet.is_empty(), "{quiet:?}");
+        assert!(said.len() == 1 && said[0].contains("the old one is shown"), "{said:?}");
+    }
+    // In a nested sequence too, though the picture of the nest is there from before.
+    let nest = |m: &Value| {
+        let child = json!({"name": "inside", "width": W, "height": H, "fps": 24, "media": [f.media()],
+                           "clips": [f.clip(window(m.clone(), json!({"mosaic": 20})))]});
+        open(json!({"name": "top", "width": W, "height": H, "fps": 24,
+            "media": [{"id": "n", "name": "n", "src": "", "type": "video", "duration": 2, "nestedSequence": "s-n",
+                       "nestedProject": child}],
+            "clips": [{"id": "o", "mediaId": "n", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 0}]}))
+    };
+    assert!(told(&mut e, &gpu, &nest(&old), 5).1.is_empty());
+    assert_eq!(told(&mut e, &gpu, &nest(&new), 5).1.len(), 1);
+    assert!(check(&nest(&new)).is_err() && draw_as(&mut e, &gpu, &nest(&new), 5, Strictness::Export).is_err());
+}
+
+/// One byte of a frame's picture is wrong. Nobody has drawn it yet, and still the export says so before
+/// it begins; then it lacks, is made again by whoever makes what is not there, and is exported.
+#[test]
+fn a_damaged_frame_is_found_before_an_export_begins() {
+    let Some(gpu) = common::gpu() else { return };
+    let f = Film::new("maps-damaged");
+    let folder = f.dir.join("maps").join(&f.subject);
+    let run = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.path());
+    let run = run.filter(|p| p.extension().is_some_and(|e| e == "frames")).last().unwrap();
+    let mut bytes = std::fs::read(&run).unwrap();
+    // (Frame 30's picture: behind 30 others, each with the length it says after its head of 40.)
+    let long = |at: usize| 40 + u32::from_le_bytes(bytes[at + 32..at + 36].try_into().unwrap()) as usize;
+    let at = (0..30).fold(0, |at, _| at + long(at));
+    bytes[at + 60] ^= 0x20;
+    std::fs::write(&run, bytes).unwrap();
+    let mut f = f;
+    f.maps = Maps::new(f.dir.join("maps"));
+    let p = f.project(window(f.mask(Kind::Subject), json!({"mosaic": 20})));
+    let mask = splice_model::maps::masks(&p.clips[0]).next().unwrap().clone();
+    let file = Content::of(&f.path).unwrap();
+    let state = || maps::state(&p, "c", &mask, &f.maps, Some(&file), None);
+    let mut e = f.engine(&gpu);
+    let out = f.dir.join("out.mkv");
+    let mut export = || {
+        let codec = splice_engine::encode::VideoCodec::parse("ffv1_444").unwrap();
+        let made = splice_engine::export::export(&mut e, &gpu, &p, &out, ExportOptions::picture(codec));
+        made.map(|r| r.frames).map_err(|e| e.to_string())
+    };
+    assert_eq!(state(), State::Whole, "nobody knows of it yet");
+    let known = maps::check(&p, Some(&f.maps), &|_| Some(f.path.clone()), (0, 48)).unwrap_err();
+    assert!(known.contains(LACKS), "{known}");
+    assert_eq!((export(), out.exists()), (Err(known), false));
+    assert_eq!(state(), State::Lacking(1), "and the row has its button");
+    let there = f.maps.frames(&f.subject, ..);
+    let gone: Vec<usize> = (0..FRAMES).filter(|n| !there.contains(&(*n as u64))).collect();
+    assert_eq!(gone, [30]);
+    f.make(Kind::Subject, gone[0]..gone[0] + 1);
+    assert_eq!((state(), export()), (State::Whole, Ok(48)));
+}
+
+/// A project that has such a mask on an adjustment clip all the same: the grade is not given to the
+/// whole picture, the monitor says why, and the draw itself refuses for an export.
+#[test]
+fn an_adjustment_clip_with_one_does_nothing_and_says_so() {
+    let Some(gpu) = common::gpu() else { return };
+    let f = Film::new("maps-adjustment");
+    let mut e = f.engine(&gpu);
+    let bare = draw(&mut e, &gpu, &f.project(json!({})), 5);
+    for kind in [Kind::Subject, Kind::Depth] {
+        for invert in [false, true] {
+            let mask = with(f.mask(kind), json!({"invert": invert}));
+            let own = with(masks(json!([mask])), json!({"color": {"grade": {"exposure": -3}}}));
+            for (what, of) in [("a window", window(mask, json!({"exposure": -3}))), ("a mask", own)] {
+                let mut p = f.open(json!([f.clip(json!({})), with(f.clip(of), json!({"id": "a", "track": 2}))]));
+                // (No editing and no opening lets it come to this.)
+                let mut m = (*p.media[0]).clone();
+                (m.id, m.adjustment, m.path, m.src) = ("adj".into(), Some(true), None, String::new());
+                p.media.push(Arc::new(m));
+                let n = p.clips.iter().position(|c| c.id == *"a").unwrap();
+                p.clips.make_mut(n).media_id = Some("adj".into());
+                assert!(splice_model::ValidProject::check(p.clone()).is_err(), "{what}");
+                let (got, said) = told(&mut e, &gpu, &p, 5);
+                assert!(got == bare, "{what}, {kind:?}, inverted {invert}: nothing is graded");
+                assert!(said.len() == 1 && said[0] == maps::NO_PICTURE, "{said:?}");
+                let refused = draw_as(&mut e, &gpu, &p, 5, Strictness::Export).unwrap_err();
+                assert!(refused.contains(maps::NO_PICTURE), "{refused}");
+            }
+        }
+    }
+}
+
+/// A file that asks to be turned, as a phone's: the picture that is looked at is upright when it was
+/// turned as the file says, and what was found in it lies on the thing in what is drawn.
+#[test]
+fn a_map_of_a_turned_file_lies_where_the_thing_is() {
+    let Some(gpu) = common::gpu() else { return };
+    let mut f = Film::new("maps-turned");
+    let straight = f.path.display().to_string();
+    let turns =
+        [("90", false), ("-90", false), ("180", false), ("0", true), ("90", true), ("-90", true), ("180", true)];
+    for (turn, flip) in turns {
+        let to = f.dir.join(format!("turned{turn}{flip}.mov"));
+        let name = to.display().to_string();
+        let mut args = vec!["-display_rotation", turn];
+        args.extend(flip.then_some("-display_hflip"));
+        args.extend(["-i", &straight, "-c", "copy", &name]);
+        tm::ffmpeg(&args);
+        f.path = to;
+        let mut frames = Frames::open(&f.path, 160).unwrap();
+        let side = turn.contains("90");
+        assert_eq!(frames.upright.size((160, 90)), if side { (90, 160) } else { (160, 90) });
+        // (FFmpeg turns the picture as the file says.)
+        let (w, h) = frames.upright.size((W as u32, H as u32));
+        let upright = frames.upright.turned(&frames.read(5, W as u32, H as u32).unwrap());
+        let args = ["-v", "error", "-i", &name, "-vf", "select=eq(n\\,5)", "-frames:v", "1"];
+        let want = tm::ffmpeg_output(&[&args[..], &["-f", "rawvideo", "-pix_fmt", "rgb24", "-"]].concat());
+        assert_eq!(((upright.width, upright.height), want.len()), ((w, h), 3 * W * H));
+        let worst = upright.data.iter().zip(&want).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(worst <= 2, "turned {turn}, mirrored {flip}: {worst}");
+        for kind in if flip { &[Kind::Depth][..] } else { &[Kind::Subject, Kind::Depth] } {
+            let kind = *kind;
+            // Found in the upright picture.
+            let mut writer = f.maps.write(&f.about(kind)).unwrap();
+            for n in [5, 6] {
+                let seen = frames.upright.turned(&frames.read(n, 160, 90).unwrap());
+                let is = |p: &[u8]| f32::from(p[0]) > 1.3 * f32::from(p[2]);
+                let px = seen.data.chunks(3);
+                let data = match kind {
+                    Kind::Subject => Data::Subject(px.map(|p| if is(p) { 255 } else { 0 }).collect()),
+                    Kind::Depth => Data::Depth(px.map(|p| depth_value(if is(p) { 20.0 } else { 80.0 })).collect()),
+                };
+                let map = Map { width: seen.width, height: seen.height, data };
+                writer.put(n as u64, frames.span(n), &frames.upright.back(&map)).unwrap();
+            }
+            match kind {
+                Kind::Subject => f.subject = writer.id().into(),
+                Kind::Depth => f.depth = writer.id().into(),
+            }
+            let mut e = f.engine(&gpu);
+            on_the_disc(&format!("turned {turn}, {kind:?}"), &mut e, &gpu, &|own| f.project(own), &f.mask(kind), 5);
+        }
+    }
+}
+
+/// Nobody can say that a map is of a file that cannot be read: an export does not guess.
+#[test]
+fn an_export_needs_to_know_whose_file_it_is() {
+    let f = Film::new("maps-unread");
+    let p = f.project(masks(json!([f.mask(Kind::Depth)])));
+    for find in [None, Some(f.dir.join("not there.mov"))] {
+        let e = maps::check(&p, Some(&f.maps), &|_| find.clone(), (0, 48)).unwrap_err();
+        assert!(e.contains("cannot be read"), "{e}");
+    }
+    assert_eq!(maps::check(&p, Some(&f.maps), &|_| Some(f.path.clone()), (0, 48)), Ok(()));
 }

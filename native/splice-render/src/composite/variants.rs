@@ -272,8 +272,11 @@ fn variants(gpu: &Gpu) -> Vec<(String, Variant)> {
                         format!("mapped layer {what} {transfer:?}, {of}"),
                         Variant::Layer(Box::new(key.clone())),
                     ));
-                    let key = key.finished(false, &s);
-                    all.push((format!("mapped layer {what} finished, {of}"), Variant::Layer(Box::new(key))));
+                    // (What the hidden selections are read from is never drawn itself.)
+                    if matches!(stage, Stage::Layer) {
+                        let key = key.finished(false, &s);
+                        all.push((format!("mapped layer {what} finished, {of}"), Variant::Layer(Box::new(key))));
+                    }
                 }
             }
         }

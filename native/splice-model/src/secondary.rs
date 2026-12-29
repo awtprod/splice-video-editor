@@ -361,7 +361,7 @@ pub fn move_to(c: &mut Clip, id: u8, to: usize) {
 }
 
 /// Tidies up after a change of the colour: an empty list is no list, and the keyframes of
-/// corrections (or windows) that are gone go too.
+/// corrections (or windows, or of what a window's shape has not) that are gone go too.
 pub fn prune(c: &mut Clip) {
     if let Some(color) = c.color.as_mut() {
         if color.secondaries.as_ref().is_some_and(Vec::is_empty) {
@@ -371,10 +371,13 @@ pub fn prune(c: &mut Clip) {
             c.color = None;
         }
     }
-    let kept: Vec<(u8, bool)> = list(c).iter().map(|s| (s.id, s.window.is_some())).collect();
+    let kept: Vec<_> = list(c).iter().map(|s| (s.id, s.window.as_ref().map(|w| w.shape.clone()))).collect();
     if let Some(k) = c.keyframes.as_mut() {
         k.retain(|n, _| match parse_key(n) {
-            Some((id, f)) => kept.iter().any(|(k, window)| *k == id && (*window || !f.starts_with("window."))),
+            Some((id, f)) => kept.iter().filter(|k| k.0 == id).any(|(_, window)| match f.strip_prefix("window.") {
+                Some(f) => window.as_ref().is_some_and(|shape| crate::maps::has_field(shape, f)),
+                None => true,
+            }),
             None => true,
         });
     }

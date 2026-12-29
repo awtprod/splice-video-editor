@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::json;
-use splice_engine::maps::{CANCELLED, Content, Data, Made, Making, Map, Maps, Shows, State, state};
+use splice_engine::maps::{CANCELLED, Content, Data, Made, Making, Map, Maps, Rgb, Shows, State, Upright, state};
 use splice_engine::subject::{Asked, Finder, Finding, about, check};
 use splice_model::Project;
 use splice_model::maps::Click;
@@ -212,12 +212,12 @@ fn a_click_is_outlined_at_once_and_followed_through_what_the_clip_shows() {
     let one = f.finder.outline(&f.asked(&p, &clicks), time(20)).unwrap();
     is_the_disc(&one.map, 20);
     assert_eq!((one.frame, one.kept, f.looks()), (20, true, 1));
-    assert_eq!((f.maps.frames(&id), f.maps.frame(&id, 20)), (vec![20], Some(one.map)));
+    assert_eq!((f.maps.frames(&id, ..), f.maps.frame(&id, 20)), (vec![20], Some(one.map)));
     assert_eq!(f.state(&p), State::Lacking(35));
     let made = f.follow(&p, &clicks).unwrap();
     assert_eq!((made.id.as_str(), made.frames, made.stopped), (id.as_str(), 35, false));
     assert_eq!(f.state(&p), State::Whole);
-    assert_eq!(f.maps.frames(&id), (6..42).collect::<Vec<u64>>());
+    assert_eq!(f.maps.frames(&id, ..), (6..42).collect::<Vec<u64>>());
     (6..42).for_each(|n| is_the_disc(&f.maps.frame(&id, n as u64).unwrap(), n));
     // Nothing is left to do, and a longer clip needs only the rest (and the few before it, to remember).
     f.looks();
@@ -251,19 +251,17 @@ fn a_correction_takes_over_what_it_does_not_change() {
     // A thing that was clicked in another frame than the rest: that frame alone is not the whole outline.
     let two = [click(10, true, 0), click(12, true, 1)];
     let one = f.finder.outline(&f.asked(&p, &two), time(12)).unwrap();
-    assert!(!one.kept && f.maps.frames(&about(&two, &Content::of(&f.path).unwrap()).id()).is_empty());
+    assert!(!one.kept && f.maps.frames(&about(&two, &Content::of(&f.path).unwrap()).id(), ..).is_empty());
 }
 
 #[test]
 fn a_phone_s_picture_is_seen_upright_and_kept_as_it_lies() {
-    // (By which angle it is to be turned against the clock, and where the disc of frame 0 is then.)
+    // (By which angle it is to be turned against the clock, whether it is mirrored too, and where
+    // FFmpeg shows the disc of frame 0 then.)
     let (x, y) = (60.0 / W as f64, 0.5);
-    for (by, mirrored, at) in [
-        ("90", false, [y, 1.0 - x]),
-        ("-90", false, [1.0 - y, x]),
-        ("180", false, [1.0 - x, y]),
-        ("-90", true, [y, 1.0 - x]),
-    ] {
+    for (by, mirrored, at) in
+        [("90", false, [y, 1.0 - x]), ("-90", false, [1.0 - y, x]), ("180", false, [1.0 - x, y]), ("-90", true, [y, x])]
+    {
         let f = Film::lying(&format!("subject-lying{by}{mirrored}"), Some((by, mirrored)));
         let clicks = [click(0, true, 0)];
         let p = f.project(0.0, 0.5, &clicks);
@@ -276,6 +274,22 @@ fn a_phone_s_picture_is_seen_upright_and_kept_as_it_lies() {
         (0..12).for_each(|n| {
             is_the_disc(&f.maps.frame(&about(&clicks, &Content::of(&f.path).unwrap()).id(), n).unwrap(), n as usize)
         });
+    }
+}
+
+/// A click goes with the picture under it, whichever way that is turned.
+#[test]
+fn a_click_is_turned_as_its_picture_is() {
+    for (quarters, mirrored) in (0..8).map(|n| (n / 2, n % 2 == 1)) {
+        let upright = Upright { mirrored, quarters };
+        for n in 0..15usize {
+            let mut p = Rgb { width: 5, height: 3, data: vec![0; 45] };
+            p.data[3 * n] = 255;
+            let at = upright.place((((n % 5) as f32 + 0.5) / 5.0, ((n / 5) as f32 + 0.5) / 3.0));
+            let up = upright.turned(&p);
+            let (x, y) = ((at.0 * up.width as f32) as usize, (at.1 * up.height as f32) as usize);
+            assert_eq!(up.data[3 * (y * up.width as usize + x)], 255, "{upright:?}, sample {n}");
+        }
     }
 }
 
@@ -296,12 +310,12 @@ fn stopped_it_keeps_what_it_has_and_cancelled_nothing() {
     let job = until(4);
     job.cancel();
     assert_eq!(ended(&job).unwrap_err(), CANCELLED);
-    assert!(f.maps.frames(&id).is_empty());
+    assert!(f.maps.frames(&id, ..).is_empty());
     let job = until(6);
     job.stop();
     let made = ended(&job).unwrap();
     assert!(made.stopped && (6..48).contains(&made.frames), "{made:?}");
-    let have: BTreeSet<u64> = f.maps.frames(&id).into_iter().collect();
+    let have: BTreeSet<u64> = f.maps.frames(&id, ..).into_iter().collect();
     assert_eq!((have.len(), f.state(&p)), (made.frames, State::Lacking(48 - made.frames)));
     f.eyes.slow.store(false, Ordering::SeqCst);
     assert_eq!(f.follow(&p, &clicks).unwrap().frames, 48 - made.frames);

@@ -23,7 +23,7 @@ use splice_app::keymap::Action;
 use splice_app::maps_ui::{Asked, Maker, MapEdit, Work};
 use splice_app::program::Drawn;
 use splice_app::queue::State;
-use splice_engine::maps::{About, Data, Frames, Kind, Made, Map, depth_value};
+use splice_engine::maps::{About, Data, Frames, Kind, Made, Map, Of, depth_value};
 use splice_engine::track::Go;
 use splice_model::edit::attributes::Attributes;
 use splice_model::edit::ops::PlaceMode;
@@ -53,12 +53,12 @@ static MADE: AtomicU64 = AtomicU64::new(0);
 /// Works out where the picture is orange: the subject, or what is at 20 percent of the depth.
 fn maker(kind: Kind) -> Maker {
     fn make(kind: Kind, a: Asked) -> Result<(About, Work), String> {
-        let about = About::new(kind, "test", 1, "", &a.file);
+        let about = About::new(Of::asked(&a.mask).expect("made from the picture"), "test", 1, &a.file);
         let of = about.clone();
         let work = move |c: &splice_engine::maps::Control| {
             let mut frames = Frames::open(&a.path, 160)?;
             let (first, last) = frames.shown(&a.shows);
-            let have = a.maps.frames(&of.id());
+            let have = a.maps.frames(&of.id(), first as u64..=last as u64);
             let left: Vec<usize> = (first..=last).filter(|n| !have.contains(&(*n as u64))).collect();
             let mut w = a.maps.write(&of)?;
             let done = |stopped, n| Made { id: of.id(), source: a.shows.range(), frames: n, stopped };
@@ -288,7 +288,7 @@ fn it_is_stopped_goes_on_and_is_cancelled() {
         step_until(h, "the end", |a| a.map_progress().is_none());
         settle(h);
     };
-    begin(&mut h, "Analyze for mask 1", 6);
+    begin(&mut h, "Follow through the clip for mask 1", 6);
     h.get_by_label_contains("of 48 frames");
     // (What is there is on the monitor while the rest is made.)
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -300,14 +300,14 @@ fn it_is_stopped_goes_on_and_is_cancelled() {
     shoot(&mut h, "maps-03-running");
     end(&mut h, "Cancel");
     assert_eq!(seen(&h), (0, 0), "nothing of it is kept");
-    begin(&mut h, "Analyze for mask 1", 12);
+    begin(&mut h, "Follow through the clip for mask 1", 12);
     end(&mut h, "Stop");
     h.get_by_label_contains("not worked out for 42 frames");
     assert!(seen(&h).0 > 3000, "what was done is kept");
     run(&mut h, Command::Seek(time(40)));
     assert_eq!(seen(&h), (0, 0), "this frame is not there");
     // The clip is not what it was: the work ends, and says so.
-    begin(&mut h, "Analyze the rest for mask 1", 18);
+    begin(&mut h, "Follow through the clip for mask 1", 18);
     run(&mut h, Command::SetFx(clip.clone(), Box::default()));
     step_until(&mut h, "the end", |a| a.map_progress().is_none());
     assert!(h.state().status.as_ref().unwrap().text.contains("the mask is gone"));
@@ -315,7 +315,7 @@ fn it_is_stopped_goes_on_and_is_cancelled() {
     h.state_mut().effects.mask = Some(0);
     settle(&mut h);
     HOLD.store(false, Ordering::SeqCst);
-    analyze(&mut h, "Analyze the rest for mask 1");
+    analyze(&mut h, "Follow through the clip for mask 1");
     assert_eq!(MADE.load(Ordering::SeqCst), 6 + 48, "none twice, but for the cancelled ones");
     assert!(seen(&h).0 > 3000);
 
@@ -327,7 +327,7 @@ fn it_is_stopped_goes_on_and_is_cancelled() {
     h.get_by_label("Delete them all").click();
     settle(&mut h);
     assert_eq!((seen(&h), h.state_mut().shared_maps().kept().maps), ((0, 0), 0));
-    h.get_by_label("Analyze for mask 1");
+    h.get_by_label("Follow through the clip for mask 1");
 }
 
 #[test]
@@ -336,7 +336,7 @@ fn a_window_and_copies_of_the_clip_read_the_same_map() {
     let Some((mut h, clip, dir)) = opened("maps-window", "depth", Tab::Colour) else { return };
     let plain = seen(&h);
     assert!(plain.0 > 3000 && plain.1 > 20_000, "it corrects nothing yet: {plain:?}");
-    let name = "Analyze for Correction 1 window";
+    let name = "Follow through the clip for Correction 1 window";
     analyze(&mut h, name);
     let (disc, behind) = seen(&h);
     assert!(disc < plain.0 / 10 && behind > plain.1 * 9 / 10, "the disc is dark: {disc} and {behind} of {plain:?}");
@@ -374,4 +374,103 @@ fn a_second_analysis_waits_for_its_turn_and_another_project_ends_it() {
         h.step();
     }
     step_until(&mut h, "the other project", |a| a.map_progress().is_none());
+}
+
+/// While an export runs or waits, what it may be drawing with is not deleted.
+#[test]
+fn nothing_is_deleted_that_an_export_may_need() {
+    let _serial = serial();
+    let Some((mut h, _, dir)) = opened("maps-exporting", "depth", Tab::Effects) else { return };
+    analyze(&mut h, "Analyze for mask 1");
+    let mut s = ExportSettings::new("out", &dir);
+    (s.path, s.mixdown) = (dir.join("out.mov"), Mixdown::None);
+    h.state_mut().run(Command::Export(Box::new(s))).unwrap();
+    assert!(h.state().queue.unfinished() > 0, "it was over before it could be asked");
+    for e in [MapEdit::DeleteAll, MapEdit::Cancel] {
+        let why = h.state_mut().run(Command::Map(e)).unwrap_err();
+        assert!(why.contains("An export is running or waiting"), "{why}");
+    }
+    step_until(&mut h, "the export", |a| a.queue.unfinished() == 0);
+    assert!(matches!(h.state().queue.jobs.last().unwrap().state, State::Done(..)), "it was drawn to its end");
+    assert_eq!(h.state_mut().shared_maps().kept().maps, 1);
+    h.state_mut().run(Command::Map(MapEdit::DeleteAll)).unwrap();
+    assert_eq!(h.state_mut().shared_maps().kept().maps, 0);
+}
+
+/// What the row says and what an export says are the same, and the button both name is there: after a
+/// change of the mask, and when a frame is damaged. Two open rows look each once.
+#[test]
+fn the_row_has_the_button_that_is_named() {
+    let _serial = serial();
+    let Some((mut h, clip, dir)) = opened("maps-named", "subject", Tab::Effects) else { return };
+    let button = "Follow through the clip for mask 1";
+    let named = |why: &str| assert!(why.contains("press Follow through the clip in the mask's settings"), "{why}");
+    analyze(&mut h, button);
+    assert!(h.query_by_label(button).is_none());
+    exported(&mut h, &dir).unwrap();
+
+    // Another click.
+    let before = mask(&h, &clip);
+    let mut fx = ClipFx::of(h.state().doc.project().clip(&clip).unwrap());
+    let m = &mut fx.effects.as_mut().unwrap().masks.as_mut().unwrap()[0];
+    m.clicks = Some(vec![splice_model::maps::Click { x: 20.0, y: 20.0, keep: true, ..Default::default() }]);
+    run(&mut h, Command::SetFx(clip.clone(), Box::new(fx)));
+    h.get_by_label_contains("before the mask was changed: the monitor shows the old one");
+    assert!(seen(&h).0 > 3000, "the old one is shown");
+    named(&exported(&mut h, &dir).unwrap_err());
+    analyze(&mut h, button);
+    assert_eq!(MADE.load(Ordering::SeqCst), 96, "it is another map");
+    assert_ne!(mask(&h, &clip).map, before.map);
+    exported(&mut h, &dir).unwrap();
+
+    // A frame is damaged on the disk; the export finds it, and then the row knows it too.
+    let id = mask(&h, &clip).map.unwrap().id;
+    let folder = h.state_mut().shared_maps().root().join(&id);
+    let run = std::fs::read_dir(folder)
+        .unwrap()
+        .flatten()
+        .map(|f| f.path())
+        .find(|p| p.extension().is_some_and(|e| e == "frames"));
+    let run = run.unwrap();
+    let mut bytes = std::fs::read(&run).unwrap();
+    // (In the first frame's picture, behind its head.)
+    bytes[100] ^= 0x20;
+    std::fs::write(&run, bytes).unwrap();
+    std::fs::File::options()
+        .append(true)
+        .open(&run)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(5))
+        .unwrap();
+    named(&exported(&mut h, &dir).unwrap_err());
+    std::thread::sleep(Duration::from_millis(1100));
+    settle(&mut h);
+    h.get_by_label_contains("not worked out for 1 frames");
+    analyze(&mut h, button);
+    assert_eq!(MADE.load(Ordering::SeqCst), 97, "that one only");
+    exported(&mut h, &dir).unwrap();
+}
+
+/// Two rows open at once (a mask's and a window's) do not throw each other's answer away: the file is
+/// not read again for each frame of the interface.
+#[test]
+fn two_open_rows_look_once_each() {
+    let _serial = serial();
+    let Some((mut h, clip, _)) = opened("maps-two", "depth", Tab::Effects) else { return };
+    let mut c = (**h.state().doc.project().clip(&clip).unwrap()).clone();
+    let correction = Some(Correction { exposure: Some(-3.0), ..Default::default() });
+    let s = Secondary { window: Some(new_mask("depth")), correction, ..Default::default() };
+    let id = secondary::add(&mut c, s).unwrap();
+    run(&mut h, Command::SetGrade(clip.clone(), Box::new(grade::copy_grade(&c))));
+    let looked = |h: &mut App<'_>, targets: &[Target]| {
+        let before = h.state().maps.looked;
+        for _ in 0..10 {
+            targets.iter().for_each(|t| h.state_mut().map_stands(&clip, *t).map(drop).unwrap());
+        }
+        h.state().maps.looked - before
+    };
+    let mut fx = ClipFx::of(h.state().doc.project().clip(&clip).unwrap());
+    fx.effects.as_mut().unwrap().masks.as_mut().unwrap()[0].far = Some(30.0);
+    h.state_mut().run(Command::SetFx(clip.clone(), Box::new(fx))).unwrap();
+    assert_eq!(looked(&mut h, &[MASK, Target::Window(id)]), 2);
 }

@@ -15,13 +15,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::{Color32, ColorImage, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, Ui, vec2};
-use splice_engine::maps::{About, Data, Map};
+use splice_engine::maps::{About, Data, Map, click_time};
 use splice_engine::subject::{self as engine, Finder, Finding, Outlined};
 use splice_model::edit::behind;
 use splice_model::maps::{Click, MapRef, SUBJECT};
 use splice_model::schema::{ClipKind, Mask};
 use splice_model::secondary::{self, Correction, Secondary};
-use splice_model::track::{Target, micros};
+use splice_model::track::Target;
 use splice_model::{ClipId, Time, ValidProject};
 use splice_models::subject::Subject;
 use splice_models::subject::shot::OBJECTS;
@@ -448,8 +448,7 @@ impl SpliceApp {
         keep: bool,
         object: u8,
     ) -> Result<Click, String> {
-        let (t, back) = self.subject_time_at(clip, now).ok_or("Put the playhead on the clip first.")?;
-        let time = if back { micros(t) - 2 } else { micros(t) }.max(0);
+        let time = click_time(self.subject_time_at(clip, now).ok_or("Put the playhead on the clip first.")?);
         Ok(Click { time, x, y, keep, object, ..Default::default() })
     }
 
@@ -500,11 +499,10 @@ impl SpliceApp {
         }
         let maps = self.shared_maps();
         let newest = self.mask_at(clip, target).and_then(|m| maps.newest(&m.map?.id));
-        let Some(span) = newest.filter(|s| s.from != i64::MIN || s.to != i64::MAX) else { return };
-        let within = if span.from == i64::MIN { span.to.saturating_sub(2) } else { span.from.saturating_add(2) };
+        let Some((_, span)) = newest.filter(|(_, s)| s.from != Time::MIN || s.to != Time::MAX) else { return };
         let p = self.doc.project();
         let Ok((shown, _)) = splice_engine::track::Shown::of(p, clip) else { return };
-        let to = p.frame_rate.frames(shown.frame_at(splice_model::track::time_of(within)));
+        let to = p.frame_rate.frames(shown.frame_at(span.from));
         if to != now {
             self.seek(to);
         }
@@ -527,8 +525,8 @@ impl SpliceApp {
         if self.subject.rests.0 != now {
             self.subject.rests = (now, Instant::now());
         }
-        let Some((t, _)) = self.subject_time(&tool.clip) else { return };
-        let one = Some((tool.clip.clone(), micros(t)));
+        let Some(t) = self.subject_time(&tool.clip).map(click_time) else { return };
+        let one = Some((tool.clip.clone(), t));
         let busy = self.subject.looking.is_some() || self.map_progress().is_some();
         if self.subject.ahead == one || self.transport.rate != 0.0 || busy {
             return;
@@ -545,7 +543,7 @@ impl SpliceApp {
             // (Why it cannot be looked at is said when it is clicked on.)
             let _ = self.ask(move |finder| {
                 let began = Instant::now();
-                let looked = finder.look(&asked, micros(t));
+                let looked = finder.look(&asked, t);
                 log::info!("magic mask: looked at a picture in {:.2} s ({looked:?})", began.elapsed().as_secs_f64());
             });
         }

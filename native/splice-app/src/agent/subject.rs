@@ -189,7 +189,7 @@ fn told(app: &mut SpliceApp, of: &Wanted) -> Result<String, String> {
     let id = app.doc.project().clip(clip).and_then(|c| target.of(c)?.map.clone()).ok_or(gone)?.id;
     let (maps, at) = (app.shared_maps(), splice_model::track::time_of(of.time));
     let map = maps.at(&id, (at, false)).and_then(|n| maps.frame(&id, n)).or_else(|| app.subject.outlined(&id));
-    let left = match app.map_state(clip, target) {
+    let left = match app.map_stands(clip, target).unwrap_or(State::Never) {
         State::Whole => json!("all of the clip"),
         State::Lacking(n) => json!(format!("all but {n} frames of the clip: it selects nothing there")),
         _ => json!("nothing yet: call this again with follow"),

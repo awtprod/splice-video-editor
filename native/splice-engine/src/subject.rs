@@ -20,7 +20,7 @@ use splice_models::subject::edge::{Edge, lay};
 use splice_models::subject::shot::{self, OBJECTS, Picture, Plan, here};
 use splice_models::subject::{Eyes, Point};
 
-use crate::maps::{About, CANCELLED, Content, Control, Data, Frames, Go, Kind, Made, Map, Maps, Shows, Upright};
+use crate::maps::{About, CANCELLED, Content, Control, Data, Frames, Go, Made, Map, Maps, Of, Shows, Upright};
 
 /// What works it out, and the version of that and of how its edge is laid: with another one, all maps are
 /// made anew.
@@ -70,8 +70,7 @@ pub trait Finder: Send + Sync {
 
 /// The map that `clicks` on `file` make.
 pub fn about(clicks: &[Click], file: &Content) -> About {
-    let short: Vec<_> = clicks.iter().map(|c| (c.time, c.x, c.y, c.keep, c.object)).collect();
-    About::new(Kind::Subject, BY, VERSION, &serde_json::to_string(&short).expect("numbers"), file)
+    About::new(Of::Subject(clicks), BY, VERSION, file)
 }
 
 /// Why nothing can be followed from `clicks`, for the user.
@@ -159,7 +158,7 @@ where
             let map = laid(&picture, &cells, looked.frames.upright);
             if whole {
                 let about = about(&a.clicks, &a.file);
-                if !a.maps.frames(&about.id()).contains(&(n as u64)) {
+                if a.maps.frames(&about.id(), n as u64..=n as u64).is_empty() {
                     a.maps.write(&about)?.put(n as u64, looked.frames.span(n), &map)?;
                 }
             }
@@ -174,7 +173,7 @@ where
         let about = about(&a.clicks, &a.file);
         let id = about.id();
         let (first, last) = frames.shown(&a.shows);
-        let have = a.maps.frames(&id);
+        let have = a.maps.frames(&id, first as u64..=last as u64);
         let mut left: BTreeSet<i64> = (first as i64..=last as i64).filter(|n| !have.contains(&(*n as u64))).collect();
         let made = |frames, stopped| Made { id: id.clone(), source: a.shows.range(), frames, stopped };
         let mut writer = a.maps.write(&about)?;
@@ -183,7 +182,7 @@ where
         for before in (1..a.clicks.len()).rev() {
             let Ok(was) = self::plan(&frames, &a.clicks[..before]) else { continue };
             let old = self::about(&a.clicks[..before], &a.file).id();
-            for n in a.maps.frames(&old) {
+            for n in a.maps.frames(&old, first as u64..=last as u64) {
                 if !left.contains(&(n as i64)) || !plan.same(&was, n as i64) {
                     continue;
                 }

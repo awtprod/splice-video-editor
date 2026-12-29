@@ -18,15 +18,20 @@ fn file(n: u8) -> Content {
     Content::named(&format!("{}-1700000000123456789", format!("{n:02x}").repeat(16))).unwrap()
 }
 
-fn about(kind: Kind) -> About {
-    About::new(kind, "test", 1, "", &file(1))
+fn of(kind: Kind) -> Of<'static> {
+    match kind {
+        Kind::Depth => Of::Depth,
+        Kind::Subject => Of::Subject(&[]),
+    }
 }
 
-const SECOND: i64 = 1_000_000;
+fn about(kind: Kind) -> About {
+    About::new(of(kind), "test", 1, &file(1))
+}
 
 fn span(n: u64) -> Span {
-    let at = |n: u64| n as i64 * SECOND / 25;
-    Span { from: if n == 0 { i64::MIN } else { at(n) }, to: at(n + 1) }
+    let at = |n: u64| time(n as f64 / 25.0);
+    Span { from: if n == 0 { Time::MIN } else { at(n) }, to: at(n + 1) }
 }
 
 fn depth(n: u64) -> Map {
@@ -59,7 +64,7 @@ fn what_is_put_there_is_read_again_by_another_program() {
         assert_eq!((w.id(), w.written()), (id.as_str(), 3));
         drop(w);
         let other = Maps::new(&f.0);
-        assert_eq!((other.about(&id), other.frames(&id)), (Some(about(kind)), vec![3, 4, 5]));
+        assert_eq!((other.about(&id), other.frames(&id, ..)), (Some(about(kind)), vec![3, 4, 5]));
         assert_eq!((3..6).map(|n| other.frame(&id, n).unwrap()).collect::<Vec<_>>(), [of(3), of(4), of(5)]);
         assert_eq!(other.frame(&id, 6), None);
     }
@@ -78,14 +83,14 @@ fn an_analysis_that_was_stopped_goes_on_where_it_was() {
     (3..5).for_each(|n| x.put(n, span(n), &depth(n)).unwrap());
     w.put(5, span(5), &depth(5)).unwrap();
     for maps in [&one, &two] {
-        assert_eq!(maps.frames(&id), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(maps.frames(&id, ..), [0, 1, 2, 3, 4, 5]);
         assert_eq!(maps.frame(&id, 4), Some(depth(4)));
     }
     assert_ne!(two.state(&id), state, "what is drawn with it is drawn again");
     // And cancelled it takes back its own only.
     x.forget().unwrap();
     assert_eq!((one.frame(&id, 1), two.frame(&id, 4)), (Some(depth(1)), None));
-    assert_eq!(two.frames(&id), [0, 1, 2, 5]);
+    assert_eq!(two.frames(&id, ..), [0, 1, 2, 5]);
     w.forget().unwrap();
     assert_eq!(two.kept(), Kept::default());
 }
@@ -125,15 +130,47 @@ fn a_cut_off_or_damaged_frame_is_not_there() {
     assert_eq!(read(&whole), [false; 3]);
 }
 
+fn click(x: f64) -> model::Click {
+    model::Click { time: 40_000, x, y: 20.0, keep: true, object: 0, ..Default::default() }
+}
+
+/// Whatever a click says makes another map, and a mask says it: nobody has to remember to ask.
+#[test]
+fn a_map_is_for_the_clicks_it_was_made_from() {
+    let mask = |shape: &str, clicks: &[model::Click]| Mask {
+        shape: shape.into(),
+        clicks: (!clicks.is_empty()).then(|| clicks.to_vec()),
+        ..Default::default()
+    };
+    let one = mask(model::SUBJECT, &[click(50.0)]);
+    let about = About::new(Of::asked(&one).unwrap(), "test", 1, &file(1));
+    assert!(about.is_for(Of::asked(&one).unwrap()));
+    let c = click(50.0);
+    let others = [
+        vec![],
+        vec![click(50.001)],
+        vec![model::Click { y: 21.0, ..c.clone() }],
+        vec![model::Click { time: 40_001, ..c.clone() }],
+        vec![model::Click { keep: false, ..c.clone() }],
+        vec![model::Click { object: 1, ..c.clone() }],
+        vec![c.clone(), model::Click { object: 1, ..click(70.0) }],
+    ];
+    for other in others {
+        assert!(!about.is_for(Of::Subject(&other)), "{other:?}");
+        assert_ne!(About::new(Of::Subject(&other), "test", 1, &file(1)).id(), about.id());
+    }
+    assert!(!about.is_for(Of::Depth) && Of::asked(&mask("ellipse", &[])).is_none());
+}
+
 #[test]
 fn a_map_belongs_to_a_file_and_to_how_it_was_made() {
     let base = about(Kind::Depth);
     let others = [
-        About::new(Kind::Subject, "test", 1, "", &file(1)),
-        About::new(Kind::Depth, "other", 1, "", &file(1)),
-        About::new(Kind::Depth, "test", 2, "", &file(1)),
-        About::new(Kind::Depth, "test", 1, "large", &file(1)),
-        About::new(Kind::Depth, "test", 1, "", &file(2)),
+        About::new(of(Kind::Subject), "test", 1, &file(1)),
+        About::new(Of::Depth, "other", 1, &file(1)),
+        About::new(Of::Depth, "test", 2, &file(1)),
+        About::new(Of::Subject(&[click(1.0)]), "test", 1, &file(1)),
+        About::new(Of::Depth, "test", 1, &file(2)),
     ];
     assert!(others.iter().all(|o| o.id() != base.id()));
     assert!(valid(&base.id()) && !valid("../../../../../../../etc/passwd0000") && !valid(""));
@@ -157,7 +194,7 @@ fn what_a_clip_lacks_is_known_by_the_times_it_shows() {
     let mut w = maps.write(&about(Kind::Depth)).unwrap();
     for n in [0, 1, 2, 4] {
         let s = span(n);
-        w.put(n, if n == 4 { Span { to: i64::MAX, ..s } } else { s }, &depth(n)).unwrap();
+        w.put(n, if n == 4 { Span { to: Time::MAX, ..s } } else { s }, &depth(n)).unwrap();
     }
     let lacks = |times: &[f64]| maps.lacking(&id, times.iter().map(|t| (time(*t), false)));
     assert_eq!(lacks(&[-1.0, 0.0, 0.03, 0.04, 0.119, 0.16, 100.0]), 0);
@@ -165,7 +202,206 @@ fn what_a_clip_lacks_is_known_by_the_times_it_shows() {
     // Backwards the frame before the time is the one shown.
     assert_eq!(maps.lacking(&id, [(time(0.12), true)].into_iter()), 0);
     assert_eq!(maps.lacking(&id, [(time(0.16), true)].into_iter()), 1);
-    assert_eq!(maps.lacking("0123456789abcdef0123456789abcdef", [(time(0.0), false)].into_iter()), usize::MAX);
+    assert_eq!(maps.lacking("0123456789abcdef0123456789abcdef", [(time(0.0), false)].into_iter()), 1);
+    assert_eq!((maps.at(&id, (time(0.05), false)), maps.at(&id, (time(0.12), false))), (Some(1), None));
+    assert_eq!(maps.newest(&id).unwrap().0, 4);
+}
+
+/// Whatever the file's clock and pace, how long the clip is, and how fast and which way it plays: what
+/// the engine shows, what a worker makes for it and what is found to be lacking are the same frames.
+#[test]
+fn what_is_drawn_made_and_lacking_are_the_same_frames() {
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut lot = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 20) as usize % n
+    };
+    let f = Folder::new("lot");
+    let maps = Maps::new(&f.0);
+    let map = Map { width: 1, height: 1, data: Data::Depth(vec![7]) };
+    let base = serde_json::json!({"name": "t", "width": 64, "height": 64, "fps": 24,
+        "media": [{"id": "m", "name": "m", "src": "/m.mov", "type": "video", "duration": 4}],
+        "clips": [{"id": "c", "type": "video", "mediaId": "m", "track": 1, "start": 0, "duration": 1, "in": 0}]});
+    let base = splice_model::migrate::open_any(&base.to_string()).unwrap().project;
+    let mut odd = 0;
+    for round in 0..400 {
+        let rates = [(24000, 1001), (24, 1), (25, 1), (30000, 1001), (30, 1), (50, 1), (60000, 1001), (15, 1)];
+        let clocks = [90_000, 90_000, 90_000, 24_000, 30_000, 1_000, 600, 12_800, 15_360, 48_000, 1_000_000, 90_001];
+        let (film, sequence, clock) = (rates[lot(8)], rates[lot(8)], clocks[lot(12)]);
+        // (The first: what was found by hand.)
+        let by_hand = ((24000, 1001), (24000, 1001), 90_000);
+        let (film, sequence, clock) = if round < 99 { by_hand } else { (film, sequence, clock) };
+        let count = 240;
+        let first = [0, 0, 3003, -1200, 7][lot(5)];
+        let pts = |n: i64| {
+            let exact = i128::from(n) * film.1 as i128 * i128::from(clock);
+            // (Up and down as files have it.)
+            first + ((exact + film.0 as i128 / 2) / film.0 as i128) as i64
+        };
+        let mut index = frames::tests::index(clock, (0..count).map(pts).collect());
+        if lot(6) == 0 {
+            let mut late = 0;
+            index.pts.iter_mut().for_each(|p| {
+                late += lot(3) as i64 * clock / 100;
+                *p += late;
+            });
+        }
+        let start = [Time::ZERO, time(0.0234), Time::from_ticks(1_234_567)][lot(3)];
+        let rate = splice_model::FrameRate::new(sequence.0, sequence.1).unwrap();
+        let long = if round < 99 { round + 1 } else { 1 + lot(150) as i64 };
+        let trim = if round < 99 { 0 } else { lot(40) as i64 };
+        let (speed, back) = if round < 99 { (1.0, false) } else { ([1.0, 1.0, 0.5, 1.37, 0.31][lot(5)], lot(3) == 0) };
+        let mut p = base.clone();
+        p.frame_rate = rate;
+        let mut clip = p.clips.make_mut(0);
+        (clip.start, clip.source_in, clip.duration) =
+            (rate.frames(lot(30) as i64), start + rate.frames(trim), rate.frames(long));
+        (clip.speed, clip.reverse) = ((speed != 1.0).then_some(speed), back.then_some(true));
+        let from = rate.frame_ceil(clip.start);
+        drop(clip);
+        let (shows, _) = Shows::of(&p, "c").unwrap();
+        // What is drawn, by the plan of each frame.
+        let drawn = |t: i64| {
+            let plan = plan::plan_frame(&p, t, plan::Strictness::Monitor).unwrap();
+            let l = plan.layers().next().expect("a layer");
+            let plan::Content::Video { time, pick, .. } = &l.content else { panic!("{:?}", l.content) };
+            plan::frame_shown(&index, start, *time, *pick).min(index.len() - 1)
+        };
+        let drawn: Vec<usize> = (from..from + long).map(drawn).collect();
+        // What a worker makes: from the first to the last.
+        let all: Vec<usize> = shows.times(None).map(|t| number(&index, start, t)).collect();
+        let what = format!("{film:?} on {clock} in {sequence:?}, {long} long from {trim}, speed {speed}, back {back}");
+        assert_eq!(all, drawn, "{what}");
+        // Nothing but those is asked for, and no other does for one.
+        let id = {
+            let mut w = maps.write(&About::new(Of::Depth, "lot", round as u32, &file(1))).unwrap();
+            let numbers: BTreeSet<usize> = all.iter().copied().collect();
+            numbers.iter().for_each(|n| w.put(*n as u64, super::span(&index, start, *n), &map).unwrap());
+            w.id().to_string()
+        };
+        assert_eq!(maps.lacking(&id, shows.times(None)), 0, "{what}");
+        for (t, n) in shows.times(None).zip(&all) {
+            assert_eq!(maps.at(&id, t), Some(*n as u64), "{what}");
+            let c = click_time(t);
+            assert_eq!(number(&index, start, (splice_model::track::time_of(c), false)), *n, "{what}: a click at {c}");
+        }
+        let without = all[lot(all.len())];
+        let mut w = maps.write(&About::new(Of::Depth, "less", round as u32, &file(1))).unwrap();
+        let others = (0..index.len()).filter(|n| *n != without);
+        others.for_each(|n| w.put(n as u64, super::span(&index, start, n), &map).unwrap());
+        let times = all.iter().filter(|n| **n == without).count();
+        assert_eq!(maps.lacking(w.id(), shows.times(None)), times, "{what}, without {without}");
+        // (That the lot has what the rounding to microseconds got wrong.)
+        odd += usize::from(shows.times(None).any(|(t, _)| {
+            let near = |by: i64| number(&index, start, (t + Time::from_micros_approx(by), false));
+            near(0) != near(2)
+        }));
+    }
+    assert!(odd > 20, "{odd} of the clips have a frame that begins just after a time that is asked for");
+}
+
+/// A frame whose picture is damaged is not there for anybody, is made again, and the good one is read
+/// from then on, in whatever order the files are found.
+#[test]
+fn a_damaged_frame_is_made_again() {
+    for later in [false, true] {
+        let f = Folder::new("again");
+        let maps = Maps::new(&f.0);
+        let about = about(Kind::Depth);
+        let id = about.id();
+        let mut w = maps.write(&about).unwrap();
+        (0..5).for_each(|n| w.put(n, span(n), &depth(n)).unwrap());
+        let times = || (0..5).map(|n| (time(n as f64 / 25.0), false));
+        assert_eq!((maps.frames(&id, ..).len(), maps.lacking(&id, times())), (5, 0));
+        let before = maps.state(&id);
+        let bytes = std::fs::read(&w.path).unwrap();
+        let at = maps.look(&id, false, |k| k.frames[&2][0].at as usize + HEAD + 30).unwrap();
+        let mut bad = bytes.clone();
+        bad[at] ^= 0x10;
+        std::fs::write(&w.path, &bad).unwrap();
+        // (A clock that counts coarsely has not moved.)
+        let changed = SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::File::options().append(true).open(&w.path).unwrap().set_modified(changed).unwrap();
+        // Whoever comes to know of it first: the drawing, or who asks what there is to do.
+        for (who, maps) in [("the one that knew it", maps.clone()), ("another", Maps::new(&f.0))] {
+            if later {
+                assert!(maps.frame(&id, 2).is_none(), "{who}");
+            }
+            assert_eq!(maps.frames(&id, ..), [0, 1, 3, 4], "{who}");
+            assert_eq!((maps.lacking(&id, times()), maps.at(&id, (time(0.08), false))), (1, None), "{who}");
+        }
+        assert_ne!(maps.state(&id), before, "a row that shows how it stands looks again");
+        let mut again = maps.write(&about).unwrap();
+        again.put(2, span(2), &depth(2)).unwrap();
+        if later {
+            // Its file comes before the damaged one's by its name: by any order one of the two is read last.
+            let to = f.0.join(&id).join(format!("0.{FRAMES}"));
+            std::fs::rename(&again.path, to).unwrap();
+        }
+        for maps in [maps.clone(), Maps::new(&f.0)] {
+            assert_eq!(maps.frame(&id, 2), Some(depth(2)));
+            assert_eq!((maps.frames(&id, ..), maps.lacking(&id, times())), (vec![0, 1, 2, 3, 4], 0));
+            assert_eq!(maps.frames(&id, 1..=2), [1, 2]);
+        }
+    }
+}
+
+/// Another window deletes what this one works on: it hears of it, and does not say it was done.
+#[test]
+fn what_was_deleted_meanwhile_is_not_made_in_silence() {
+    let f = Folder::new("gone");
+    let (one, two) = (Maps::new(&f.0), Maps::new(&f.0));
+    let about = about(Kind::Depth);
+    let id = about.id();
+    let mut w = one.write(&about).unwrap();
+    w.put(0, span(0), &depth(0)).unwrap();
+    assert_eq!(one.frames(&id, ..), [0]);
+    let before = one.state(&id);
+    two.delete_all().unwrap();
+    assert!(w.put(1, span(1), &depth(1)).unwrap_err().contains("deleted"));
+    assert_eq!((w.written(), one.state(&id), one.frame(&id, 0)), (1, None, None));
+    // Made again with as many frames it is another one: what was drawn with the first is not shown.
+    one.write(&about).unwrap().put(0, span(0), &depth(5)).unwrap();
+    assert!(one.state(&id).is_some() && one.state(&id) != before);
+    assert_eq!(one.frame(&id, 0), Some(depth(5)));
+    w.forget().unwrap();
+    assert_eq!(one.frames(&id, ..), [0], "it takes back its own only");
+
+    // Cancelled before it had anything, one does not take away what the other has just begun.
+    two.delete_all().unwrap();
+    let (a, mut b) = (one.write(&about).unwrap(), two.write(&about).unwrap());
+    a.forget().unwrap();
+    b.put(0, span(0), &depth(0)).unwrap();
+    assert_eq!(one.frames(&id, ..), [0]);
+}
+
+/// While one looks through a long map, whoever draws does not wait for it.
+#[test]
+fn many_look_and_write_at_the_same_time() {
+    let f = Folder::new("many");
+    let maps = Maps::new(&f.0);
+    let about = about(Kind::Subject);
+    let id = about.id();
+    std::thread::scope(|s| {
+        for k in 0..3u64 {
+            let (maps, about) = (&maps, &about);
+            s.spawn(move || {
+                let mut w = maps.write(about).unwrap();
+                (0..40).for_each(|n| w.put(3 * n + k, span(3 * n + k), &subject(n)).unwrap());
+            });
+            let id = &id;
+            s.spawn(move || {
+                while maps.state(id).is_none() || maps.lacking(id, (0..120).map(|n| (time(n as f64 / 25.0), false))) > 0
+                {
+                    std::thread::yield_now();
+                }
+            });
+        }
+    });
+    assert_eq!(maps.frames(&id, ..), (0..120).collect::<Vec<u64>>());
+    assert!((0..120).all(|n| maps.frame(&id, n) == Some(subject(n / 3))));
 }
 
 #[test]

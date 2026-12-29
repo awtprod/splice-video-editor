@@ -87,7 +87,7 @@ impl Finder for ByColour {
         let mut frames = splice_engine::maps::Frames::open(&a.path, 160)?;
         let about = about(&a.clicks, &a.file);
         let (first, last) = frames.shown(&a.shows);
-        let have = a.maps.frames(&about.id());
+        let have = a.maps.frames(&about.id(), ..);
         let mut w = a.maps.write(&about)?;
         let left: Vec<usize> = (first..=last).filter(|n| !have.contains(&(*n as u64))).collect();
         for n in left.iter().copied() {
