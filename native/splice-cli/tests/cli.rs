@@ -835,3 +835,12 @@ fn a_raw_bench_of_no_frames_is_a_usage_error() {
     let o = splice(&["raw", "bench", "none.dng", "--frames", "0"]);
     assert_eq!(o.status.code(), Some(2), "{}", String::from_utf8_lossy(&o.stderr));
 }
+
+/// The program and its tests have the stack that `windows_stack.rs` asks for.
+#[cfg(all(windows, target_env = "msvc"))]
+#[test]
+fn the_main_thread_has_the_stack_it_has_elsewhere() {
+    for exe in [PathBuf::from(env!("CARGO_BIN_EXE_splice")), std::env::current_exe().unwrap()] {
+        assert_eq!(tm::main_stack(&exe), 8 << 20, "{}", exe.display());
+    }
+}

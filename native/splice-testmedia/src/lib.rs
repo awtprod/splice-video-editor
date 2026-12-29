@@ -472,6 +472,14 @@ pub fn filter_path_text(path: &str, windows: bool) -> String {
     escape(&escape(&posix, "\\':"), "\\'[],;")
 }
 
+/// How much stack a Windows program asks for its main thread, as its header says.
+pub fn main_stack(program: &Path) -> u64 {
+    let b = std::fs::read(program).expect("the program");
+    let at = u32::from_le_bytes(b[0x3c..0x40].try_into().unwrap()) as usize;
+    assert_eq!((&b[at..at + 4], &b[at + 24..at + 26]), (&b"PE\0\0"[..], &[0x0b, 0x02][..]), "a 64-bit program");
+    u64::from_le_bytes(b[at + 96..at + 104].try_into().unwrap())
+}
+
 #[cfg(test)]
 mod filter_path_tests {
     use super::*;

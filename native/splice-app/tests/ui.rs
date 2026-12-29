@@ -361,6 +361,13 @@ fn ten_thousand_clips_stay_cheap_to_draw() {
 
 #[test]
 fn every_panel_renders_with_thumbnails_and_a_reference_project() {
+    // That takes less than 300 kB of stack where nothing is optimised; 640 kB when `SpliceApp` was large.
+    // (A stack that is full ends the whole test program, with the thread's name.)
+    let small = std::thread::Builder::new().name("every panel".into()).stack_size(512 * 1024);
+    small.spawn(every_panel).unwrap().join().unwrap();
+}
+
+fn every_panel() {
     let dir = common::scratch("ui-panels");
     let m = common::media(&dir);
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
@@ -417,6 +424,11 @@ fn every_panel_renders_with_thumbnails_and_a_reference_project() {
         h.step();
         assert!(h.state().visible.contains(&tab), "{tab:?} drawn");
     }
+    let export = splice_app::export::ExportSettings::new("panels", &dir);
+    h.state_mut().dialog = Some(splice_app::dialogs::Dialog::Export(Box::new(export), None));
+    (0..3).for_each(|_| h.step());
+    h.get_by_label("Add to queue");
+    h.state_mut().dialog = None;
     h.state_mut().show_tab(Tab::Source);
     h.state_mut().show_tab(Tab::Inspector);
     h.step();
@@ -670,4 +682,13 @@ fn save_and_quit_keeps_edits_made_while_saving() {
     let on_disk = splice_model::migrate::open_native(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(&on_disk, h.state().doc.project().project(), "what the window showed at exit is what is on disk");
     assert_eq!(splice_app::app::exit_code(), 0);
+}
+
+/// The program and its tests have the stack that `windows_stack.rs` asks for.
+#[cfg(all(windows, target_env = "msvc"))]
+#[test]
+fn the_main_thread_has_the_stack_it_has_elsewhere() {
+    for exe in [PathBuf::from(env!("CARGO_BIN_EXE_splice-app")), std::env::current_exe().unwrap()] {
+        assert_eq!(splice_testmedia::main_stack(&exe), 8 << 20, "{}", exe.display());
+    }
 }
