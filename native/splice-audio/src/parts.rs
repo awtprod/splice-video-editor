@@ -147,7 +147,7 @@ impl Kept {
         file.take(most as u64).read_to_end(&mut data).ok()?;
         let block = unpack(&data, self.grid);
         if block.is_none() {
-            log::warn!("separated sound {}: damaged, deleted", path.file_name().unwrap_or_default().display());
+            log::warn!("a piece of separated sound is damaged: deleted");
             let _ = std::fs::remove_file(&path);
         }
         block

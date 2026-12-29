@@ -997,6 +997,8 @@ fn every_editing_tool_does_its_work() {
     used.extend(["set_input_color", "set_camera_raw", "track_motion"]);
     // (And what is cut by its words, in tests/speech.rs.)
     used.extend(["cut_words", "remove_fillers", "shorten_pauses", "captions_from_speech", "add_quotes"]);
+    // (Sound is taken apart in tests/separate.rs.)
+    used.insert("separate_sound");
     let missing: Vec<_> = all.difference(&used).collect();
     assert!(missing.is_empty(), "not tried here: {missing:?}");
     let _ = std::fs::remove_dir_all(&dir);

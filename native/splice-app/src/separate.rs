@@ -252,6 +252,10 @@ impl State {
         let more = if q.works.is_empty() { String::new() } else { format!(", {} more waiting", q.works.len()) };
         let waits = if q.held { " (waits while something plays)" } else { "" };
         let done = now.done as f64 / now.of.max(1) as f64;
+        // (The net ends what it is at first: seconds, for music.)
+        if now.stop.load(Ordering::Relaxed) {
+            return Some((format!("Stopping: “{}”", now.work.media.name), done));
+        }
         Some((format!("Separating the sound of “{}”{more}{waits}", now.work.media.name), done))
     }
 
@@ -408,7 +412,7 @@ impl SpliceApp {
             Do::Stop => {
                 if self.separate.busy() {
                     self.separate.stop(|_| true);
-                    self.notify("Stopped. What is separated so far is kept, and it goes on from there.");
+                    self.notify("What is separated so far is kept. “Work it out” goes on from there.");
                 }
                 Ok(())
             }
