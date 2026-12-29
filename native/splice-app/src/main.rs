@@ -303,8 +303,9 @@ fn main() {
         if !quietly {
             splice_app::crashlog::fatal_alert();
         }
-        std::process::exit(101);
+        splice_app::speech::end(101);
     }
+    splice_app::speech::end(0)
 }
 
 /// `--mcp`. (Without a usable GPU all but the pictures works.)
@@ -323,9 +324,9 @@ fn alone(args: Args, log_dir: PathBuf) {
     let input = std::io::BufReader::new(std::io::stdin());
     if let Err(e) = splice_app::mcp::alone::run(startup, gpu, args.mcp_pictures, input, std::io::stdout()) {
         say!("{e}");
-        std::process::exit(1);
+        splice_app::speech::end(1);
     }
-    std::process::exit(splice_app::app::exit_code());
+    splice_app::speech::end(splice_app::app::exit_code())
 }
 
 fn run(args: Args, log_dir: PathBuf) {
@@ -455,12 +456,12 @@ fn run(args: Args, log_dir: PathBuf) {
     let result = event_loop.run_app(&mut surface_guard::Guarded { inner, guard, screens });
     if let Err(e) = result {
         say!("{e}");
-        std::process::exit(1);
+        splice_app::speech::end(1);
     }
     // A save on the way out failed: say so in the exit status (the recovery file is kept).
     let code = splice_app::app::exit_code();
     if code != 0 {
         say!("the project could not be saved before quitting; its recovery file was kept");
-        std::process::exit(code);
+        splice_app::speech::end(code);
     }
 }

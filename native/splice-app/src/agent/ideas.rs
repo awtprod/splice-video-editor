@@ -58,22 +58,33 @@ impl SpliceApp {
             v.push("What is in it?");
             return v;
         }
+        // (Sound that came with a picture, or a clip that has its own: not only music.)
+        let talks = |c: &&std::sync::Arc<splice_model::schema::Clip>| {
+            c.kind == ClipKind::Audio && c.link_group.is_some() || c.embedded_audio == Some(true)
+        };
+        let speech = splice_speech::whisper::runs_here().is_ok() && p.clips.iter().any(|c| talks(&c));
         let finished = p.clips.iter().any(|c| c.kind == ClipKind::Title)
             || p.clips.iter().filter(|c| c.color.is_some()).count() * 2 > p.clips.len();
         if finished {
+            let captions = speech && p.captions.iter().flatten().next().is_none();
             return vec![
                 "Check the cut for gaps, flash frames and loud spots.",
+                if captions { "Make captions from what is said." } else { "Tell me what is on my timeline." },
                 "Bring the mix to -14 LUFS with clear speech.",
                 "Export it for YouTube.",
                 "Hand it over to Resolve as FCPXML.",
             ];
         }
-        vec![
+        let mut v = vec![
             "Tell me what is on my timeline.",
             "Cut the long pauses out.",
             "Match the colour of all clips to the first one.",
             "Put a title over the beginning.",
-        ]
+        ];
+        if speech {
+            v.insert(1, "Take out the ums.");
+        }
+        v
     }
 
     /// Puts what was pointed at beside the message, ready to be written.

@@ -89,6 +89,8 @@ pub enum Measure {
     Multicam,
     /// Where a thing goes in the picture ([`crate::tracking`]).
     Track,
+    /// What is said, or a model for that is fetched ([`crate::speech`]).
+    Speech,
 }
 
 pub struct Tool {
@@ -109,6 +111,7 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     all.extend(super::deliver::tools());
     all.extend(super::craft::tools());
     all.extend(super::window::tools());
+    all.extend(super::speech::tools());
     all
 });
 
@@ -477,8 +480,8 @@ pub enum Offer {
 // What has no tool, and why. The list is spelled out once more in this file's tests: one more is a
 // decision. "The user does it in the window" is no reason.
 const HAND: Offer = Offer::No("what the mouse or a key does on the way to an edit; the tools make the edit itself");
-const ASKS: Offer = Offer::No("opens a dialog of the program's; what it does has a tool of its own");
-const ENDS: Offer = Offer::No(
+pub(super) const ASKS: Offer = Offer::No("opens a dialog of the program's; what it does has a tool of its own");
+pub(super) const ENDS: Offer = Offer::No(
     "a progress bar's button; Stop in the chat ends what a call waits for, and switching it off what runs on after its call",
 );
 
@@ -618,6 +621,7 @@ pub fn offered(c: &Command) -> Offer {
                 Do::Show(_) | Do::Close => ASKS,
             }
         }
+        Command::Speech(what) => super::speech::offered(what),
         Command::Voice(_) => Tool("voice_over"),
         Command::TrimMode(_) | Command::TrimCycle | Command::TrimBy(_) | Command::TrimNext(_) => HAND,
     }

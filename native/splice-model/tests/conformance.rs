@@ -39,8 +39,7 @@
 //!   for a clip already past it, long enough.
 //! - **literal rate**: a literal 23.976 / 29.97 / 59.94. Eligible when the reference's logic at
 //!   exactly that float rate reproduces its outcome (to that rate's resolution, as its frames are
-//!   not whole ticks); the prediction is the same logic at the rational rate. With a fade at a
-//!   cut: the same, the fade kept.
+//!   not whole ticks); the prediction is the same logic at the rational rate.
 //! - **half-frame speed tie**, **fade at a cut**, **clip marker at a clip's edge**: an exact
 //!   boundary, where the reference's float picks a side; the prediction is computed exactly.
 //! - **separated sound**: a picture's own sound, separated, stays switched off with its clip and
@@ -49,6 +48,12 @@
 //! - **ripple of an unmoved edge**: no change, where the reference snaps synced sound.
 //! - **sub-tick keyframe time**: the same interpolation with the key at its nearest tick.
 //! - **nullClip**: refused with `clip.id`, where the reference crashes.
+//! - **extract without sync lock**: the reference's extract also cuts and closes up the tracks
+//!   whose sync lock is off; splice-model's leaves them, as every other ripple does. The same
+//!   extract on the timeline without their clips, which are then put back as they were.
+//! - **extract past a linked clip**: where a clip that ends after the range begins is linked to one
+//!   that does too and stays (locked, or without sync lock), the reference pulls the two apart, and
+//!   mostly ends their link; splice-model refuses (`edit.link-aligned`).
 //!
 //! # The self-test
 //!
@@ -70,7 +75,7 @@ use splice_model::edit::ops::{self, ClipPatch, Ctx, MarkerPatch, Move, PlaceMode
 use splice_model::edit::session::Editor;
 use splice_model::edit::{Edge, Ids, commit};
 use splice_model::migrate::{ImportOptions, MigrationReport, export_reference, import_reference};
-use splice_model::schema::{ClipKind, Project, SourceMarks, TrackRef, Transition};
+use splice_model::schema::{Clip, ClipKind, Project, SourceMarks, TrackRef, Transition};
 use splice_model::time::TICKS_PER_SECOND;
 use splice_model::{ClipId, Code, FrameRate, ModelError, Time, ValidProject};
 
@@ -891,12 +896,13 @@ const REASONS: &[&str] = &[
     "source allowance",
     "half-frame speed tie",
     "literal rate",
-    "literal rate with a fade at a cut",
     "fade at a cut",
     "separated sound",
     "clip marker at a clip's edge",
     "ripple of an unmoved edge",
     "sub-tick keyframe time",
+    "extract without sync lock",
+    "extract past a linked clip",
 ];
 
 /// Ops whose reference implementation can rewrite a time it did not change by float noise.
@@ -1095,31 +1101,7 @@ fn predict(r: &Record) -> Vec<(&'static str, Expect)> {
     // splice-model's outcome is the same logic at the rational rate, exactly; with a trim or a
     // source allowance as above, on that cause's timeline.
     if literal_rate(r.ref_fps).is_some() && !r.history() && literal_reproduces(r) {
-        let fade = fade_patch(r);
-        if fade.is_empty() {
-            out.push(("literal rate", oracle_expect(r, r.oracle.as_deref().expect("rational reference outcome"))));
-        } else if let Some(p) = r.oracle.as_deref().and_then(|v| v.get("accepted")) {
-            // The reference's logic bakes the fade at the rational rate too: keep it, as
-            // splice-model does.
-            let mut keep = p.clone();
-            let before = export_reference(r.before);
-            for (path, _) in &fade {
-                if let Some((id, _)) = clip_field(path)
-                    && let Some(b) = before["clips"].as_array().and_then(|clips| clips.iter().find(|c| c["id"] == id))
-                    && let Some(c) =
-                        keep["clips"].as_array_mut().and_then(|clips| clips.iter_mut().find(|c| c["id"] == id))
-                {
-                    for field in ["fadeIn", "keyframes"] {
-                        if let Some(value) = b.get(field) {
-                            c[field] = value.clone();
-                        } else if let Some(object) = c.as_object_mut() {
-                            object.shift_remove(field);
-                        }
-                    }
-                }
-            }
-            out.push(("literal rate with a fade at a cut", Expect::RawState(Arc::new(canonical(keep, &r.known)))));
-        }
+        out.push(("literal rate", oracle_expect(r, r.oracle.as_deref().expect("rational reference outcome"))));
     }
     // A clip marker with the playhead exactly on a clip's edge: whether that clip is under the
     // playhead is the reference's float's call. splice-model puts the same marker on the clip it
@@ -1136,7 +1118,78 @@ fn predict(r: &Record) -> Vec<(&'static str, Expect)> {
     if !keys.is_empty() {
         out.push(("sub-tick keyframe time", Expect::Patch(keys)));
     }
+    if let Some(expect) = extract_past_a_linked_clip(r) {
+        out.push(("extract past a linked clip", expect));
+    } else if let Some(expect) = extract_without_sync_lock(r) {
+        out.push(("extract without sync lock", expect));
+    }
     out
+}
+
+/// Whether an extract leaves a clip's track as it is.
+fn left_by_extract(r: &Record, c: &Clip) -> bool {
+    let state = r.before.track_state_of(&c.kind, c.track);
+    state.locked == Some(true) || state.sync_locked == Some(false)
+}
+
+/// See "extract past a linked clip".
+fn extract_past_a_linked_clip(r: &Record) -> Option<Expect> {
+    if r.op != "liftRange" || r.args["extract"] != true {
+        return None;
+    }
+    let from = r.before.marks.as_ref().filter(|m| m.mark_out.is_some())?.mark_in?;
+    let (stay, go): (Vec<_>, Vec<_>) = r
+        .before
+        .clips
+        .iter()
+        .filter(|c| c.link_group.is_some() && (c.end() - from).as_secs_f64() > 1e-6)
+        .partition(|c| left_by_extract(r, c));
+    let apart = go.iter().any(|c| stay.iter().any(|s| s.link_group == c.link_group));
+    apart.then_some(Expect::Refused { code: "edit.link-aligned", clip: None, message: None })
+}
+
+/// See "extract without sync lock".
+fn extract_without_sync_lock(r: &Record) -> Option<Expect> {
+    if r.op != "liftRange" || r.args["extract"] != true {
+        return None;
+    }
+    let locked = |c: &Clip| r.before.track_locked(&c.kind, c.track);
+    let stays = |c: &Clip| !locked(c) && left_by_extract(r, c);
+    let all: Vec<&Arc<Clip>> = r.before.clips.iter().collect();
+    if !all.iter().any(|c| stays(c)) {
+        return None;
+    }
+    if all.iter().all(|c| stays(c) || locked(c)) {
+        return Some(Expect::Refused { code: "edit.refused", clip: None, message: None });
+    }
+    let mut without = r.before.to_project();
+    without.clips = all.iter().filter(|c| !stays(c)).map(|c| Arc::clone(c)).collect();
+    // (Their links to clips that stay are of what lies before the range: nothing of that changes.)
+    let with_a_stayer =
+        |c: &Clip| c.link_group.is_some() && all.iter().any(|x| stays(x) && x.link_group == c.link_group);
+    without.clips.for_each_mut(|slot| {
+        if with_a_stayer(slot) {
+            slot.to_mut().link_group = None;
+        }
+    });
+    Some(match r.rerun_on(&without) {
+        Outcome::Accepted(mut p) => {
+            let mut clips: Vec<Arc<Clip>> = p.clips.iter().cloned().collect();
+            for c in &mut clips {
+                if let Some(b) = r.before.clip(&c.id).filter(|b| with_a_stayer(b)) {
+                    Arc::make_mut(c).link_group.clone_from(&b.link_group);
+                }
+            }
+            // Back into its place: before what is left of the clip that came after it.
+            for (i, c) in all.iter().enumerate().filter(|(_, c)| stays(c)) {
+                let next = all[i + 1..].iter().find_map(|n| clips.iter().position(|x| x.id == n.id));
+                clips.insert(next.unwrap_or(clips.len()), Arc::clone(c));
+            }
+            p.clips = clips.into_iter().collect();
+            as_expect(&outcome_of(commit(r.before, *p, r.ctx(r.time))))
+        }
+        other => as_expect(&other),
+    })
 }
 
 /// The clip and the rest of a canonical path (`.clips[v3].in` is `("v3", "in")`).
@@ -1689,6 +1742,9 @@ fn meets(r: &Record, ours: &Outcome, expect: &Expect) -> Result<(), String> {
                 }
             }
             Ok(())
+        }
+        (Expect::Refused { message, .. }, o) => {
+            Err(format!("predicted a refusal ({message:?}), splice-model {}", describe(o)))
         }
         (e, o) => Err(format!("predicted {}, splice-model {}", expect_name(e), describe(o))),
     }

@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers};
-use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
+use egui_kittest::{Harness, Node};
 use splice_app::app::SpliceApp;
 use splice_app::monitor::GpuContext;
 use splice_render::{Gpu, GpuOptions};
@@ -120,6 +121,17 @@ pub fn shoot(h: &mut Harness<'_, SpliceApp>, name: &str) {
             eprintln!("render failed ({e}); no screenshot");
         }
     }
+}
+
+/// The field for several lines labelled `label`. (The title's "Text" shares its name with a panel.)
+pub fn field<'h>(h: &'h Harness<'_, SpliceApp>, label: &'h str) -> Option<Node<'h>> {
+    h.query_by_role_and_label(Role::MultilineTextInput, label)
+}
+
+/// The control labelled `label`: a [`field`], or else the only one of that name.
+#[track_caller]
+pub fn control<'h>(h: &'h Harness<'_, SpliceApp>, label: &'h str) -> Node<'h> {
+    field(h, label).unwrap_or_else(|| h.get_by_label(label))
 }
 
 pub fn press(h: &mut Harness<'_, SpliceApp>, mods: Modifiers, key: Key) {

@@ -15,7 +15,7 @@ use crate::resolution::Resolution;
 use crate::voice::{Do as Voice, MAX_COUNT_IN};
 
 /// The panels by a short name, in the order of [`Tab::ALL`].
-const PANELS: [&str; 15] = [
+const PANELS: [&str; 16] = [
     "bins",
     "source",
     "program",
@@ -31,6 +31,7 @@ const PANELS: [&str; 15] = [
     "sound_effects",
     "render_queue",
     "assistant",
+    "text",
 ];
 
 pub fn tools() -> Vec<Tool> {

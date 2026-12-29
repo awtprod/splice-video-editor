@@ -35,6 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use splice_engine::{
@@ -291,6 +292,8 @@ pub struct EngineRenderer {
     shared: Arc<Shared>,
     base: SharedBase,
     cache_bytes: usize,
+    /// The render thread, once a monitor was drawn.
+    thread: Option<Drawing>,
     started: bool,
     /// Pipelines are made before they are needed.
     ahead: bool,
@@ -331,16 +334,76 @@ pub struct EngineRenderer {
     open: RefCell<Option<(ValidProject, Time, ValidProject, bool)>>,
 }
 
+/// A renderer's thread. Whoever drops it waits until the frame it draws is over, [`LEAVES`] at most:
+/// for the end of the program, never while the interface goes on.
+pub struct Drawing(Option<JoinHandle<()>>);
+
+impl Drawing {
+    pub fn is_over(&self) -> bool {
+        self.0.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    fn wait(&mut self, until: Instant) {
+        let Some(thread) = self.0.take() else { return };
+        while !thread.is_finished() {
+            if Instant::now() > until {
+                log::warn!("a monitor's frame was still being drawn after {} s", LEAVES.as_secs());
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let _ = thread.join();
+    }
+}
+
+impl Drop for Drawing {
+    fn drop(&mut self) {
+        self.wait(Instant::now() + LEAVES);
+    }
+}
+
+/// What still draws for renderers that are gone, while the interface goes on. Its end waits for them,
+/// all together no longer than for one.
+#[derive(Default)]
+pub(crate) struct Leaving(Vec<Drawing>);
+
+impl Leaving {
+    pub fn take(&mut self, mut renderer: EngineRenderer) {
+        self.0.retain(|d| !d.is_over());
+        self.0.extend(renderer.leave());
+    }
+}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        let until = Instant::now() + LEAVES;
+        self.0.iter_mut().for_each(|d| d.wait(until));
+    }
+}
+
+/// How long the end of a renderer waits for the frame being drawn. The process ends after it, and
+/// takes the graphics driver's libraries down: a thread that still draws can crash in them (seen
+/// once in a test program: a SIGSEGV in LLVM under lavapipe). A file on a drive that does not
+/// answer holds the program no longer than this.
+const LEAVES: Duration = Duration::from_secs(5);
+
 impl Drop for EngineRenderer {
     fn drop(&mut self) {
-        if let Ok(mut a) = self.shared.asks.lock() {
-            a.quit = true;
-        }
-        self.shared.wake.notify_all();
+        drop(self.leave());
     }
 }
 
 impl EngineRenderer {
+    /// Nothing more is drawn. What is still at it, for whoever does not want to wait for that now.
+    pub(crate) fn leave(&mut self) -> Option<Drawing> {
+        if let Ok(mut a) = self.shared.asks.lock() {
+            a.quit = true;
+        }
+        self.shared.outdated.store(true, Ordering::Relaxed);
+        self.shared.wake.notify_all();
+        self.thread.take()
+    }
+
     /// A renderer whose engine keeps up to `cache_mib` MiB of decoded frames.
     pub fn new(cache_mib: usize) -> EngineRenderer {
         EngineRenderer {
@@ -356,6 +419,7 @@ impl EngineRenderer {
             }),
             base: Arc::new(RwLock::new(None)),
             cache_bytes: cache_mib.max(64) << 20,
+            thread: None,
             started: false,
             ahead: true,
             first_shown: false,
@@ -432,8 +496,9 @@ impl EngineRenderer {
         let spawned = std::thread::Builder::new()
             .name("splice-program".into())
             .spawn(move || render_thread(gpu, options, shared, done_tx, recycle_rx, ahead));
-        if let Err(e) = spawned {
-            log::error!("could not start the program monitor's render thread: {e}");
+        match spawned {
+            Ok(t) => self.thread = Some(Drawing(Some(t))),
+            Err(e) => log::error!("could not start the program monitor's render thread: {e}"),
         }
     }
 
@@ -1211,6 +1276,21 @@ impl ProgramRenderer for EngineRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_end_waits_for_all_that_still_draws_no_longer_than_for_one() {
+        let (go, gone) = channel::<()>();
+        let gone = Arc::new(Mutex::new(gone));
+        let hangs = || {
+            let gone = gone.clone();
+            Drawing(Some(std::thread::spawn(move || gone.lock().unwrap().recv().unwrap_or_default())))
+        };
+        let since = Instant::now();
+        drop(Leaving(vec![hangs(), hangs(), hangs()]));
+        let took = since.elapsed();
+        assert!(took >= LEAVES && took < 2 * LEAVES, "{took:?}");
+        drop(go);
+    }
 
     #[test]
     fn a_picture_at_rest_is_asked_for_again_a_few_times() {

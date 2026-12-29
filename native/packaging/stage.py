@@ -59,6 +59,13 @@ from the py-premiere project and its corpus (https://github.com/Pouf/py-premiere
 commit ce75c9935cbf75f8b7492eb7c92ffed66d32677a), under the following licence:
 
 """
+WHISPER_HEADER = """\
+Compiled into splice-app: whisper.cpp with its ggml library (https://github.com/ggml-org/whisper.cpp),
+which turns speech into text on the user's own computer, under the following licence. (Its rotary
+embedding is Copyright (c) 2023 Jeffrey Quesnelle and Bowen Peng, under the same one.) The speech models
+are not part of this package: the editor fetches one from its publisher when the user agrees to it.
+
+"""
 # Lines the FFmpeg notice must hold verbatim on every platform (the smoke tests match them).
 GPL_SOURCE_SENTENCE = "The source archive contains GPL-licensed components that this build does not enable."
 LINUX_UNMODIFIED = "The Linux libraries are built from the unmodified FFmpeg {version} release."
@@ -84,8 +91,8 @@ def crate_dir(name: str) -> Path:
         cwd=NATIVE,
         check=True,
         capture_output=True,
-        text=True,
     ).stdout
+    # (Cargo writes UTF-8, which is not what Windows takes text for: json reads the bytes.)
     for p in json.loads(out)["packages"]:
         if p["name"] == name:
             return Path(p["manifest_path"]).parent
@@ -189,6 +196,9 @@ def stage_licences(platform: str, sdk: Path, rust_notices: Path, out: Path) -> N
     embedded = lic / "embedded" / "py-premiere-LICENSE.txt"
     embedded.parent.mkdir(parents=True, exist_ok=True)
     embedded.write_text(PY_PREMIERE_HEADER + py_premiere.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+    # And the C++ inside a crate: cargo-about sees only the bindings' own licence.
+    whisper = (crate_dir("whisper-rs-sys") / "whisper.cpp" / "LICENSE").read_text(encoding="utf-8")
+    (lic / "embedded" / "whisper.cpp-LICENSE.txt").write_text(WHISPER_HEADER + whisper, encoding="utf-8", newline="\n")
 
 
 def readme(platform: str, version: str) -> str:
