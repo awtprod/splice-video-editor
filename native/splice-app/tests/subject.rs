@@ -23,10 +23,11 @@ use splice_app::export::{ExportSettings, Span};
 use splice_app::keymap::Action;
 use splice_app::program::Drawn;
 use splice_app::subject::{SubjectEdit, Use};
-use splice_engine::maps::{Data, Made, Map, Maps};
+use splice_engine::maps::{Data, Made, Map, Maps, click_time};
 use splice_engine::subject::{Asked, Finder, Outlined, about};
 use splice_model::edit::clipboard::PasteMode;
 use splice_model::edit::ops::PlaceMode;
+use splice_model::maps::Click;
 use splice_model::schema::{Clip, ClipKind, Mask};
 use splice_model::track::Target;
 use splice_model::{ClipId, FrameRate, Time};
@@ -36,6 +37,8 @@ type App<'a> = Harness<'a, SpliceApp>;
 
 const MASK: Target = Target::Mask(0);
 const FRAMES: usize = 48;
+/// So long the playhead rests before the picture under it is looked at (the application's).
+const RESTS: Duration = Duration::from_millis(250);
 
 /// The following waits after ten frames.
 static HOLD: AtomicBool = AtomicBool::new(false);
@@ -176,6 +179,13 @@ fn click_in(h: &mut App<'_>, (x, y): (f32, f32), modifiers: Modifiers) {
         h.event_modifiers(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers }, modifiers);
         h.step();
     }
+    settle(h);
+}
+
+/// Long enough for the picture under the playhead to be looked at ahead, if it is to be.
+fn rested(h: &mut App<'_>) {
+    let until = Instant::now() + 2 * RESTS;
+    step_until(h, "the playhead to rest", |_| Instant::now() > until);
     settle(h);
 }
 
@@ -446,6 +456,7 @@ fn the_monitor_goes_along_until_the_user_goes_elsewhere() {
         HOLD.store(false, Ordering::SeqCst);
         step_until(h, "the thing to be followed", |a| a.map_progress().is_none());
         settle(h);
+        rested(h);
     };
     // Frame 5 was clicked in: ten more are 0 to 10.
     let looks = LOOKS.load(Ordering::SeqCst);
@@ -464,6 +475,31 @@ fn the_monitor_goes_along_until_the_user_goes_elsewhere() {
     h.state_mut().run(Command::Seek(rate().frames(30))).unwrap();
     end(&mut h);
     assert_eq!(h.state().doc.editor.time, rate().frames(30));
+}
+
+/// The outline of a click has looked at its frame: it is not looked at again when the playhead rests there. And
+/// the tool that is taken anew has nothing to look at there: the next frame is looked at when the playhead rests.
+#[test]
+fn a_frame_that_was_clicked_in_is_not_looked_at_ahead() {
+    let _serial = serial();
+    let Some((mut h, clip)) = opened("subject-once", true) else { return };
+    run(&mut h, SubjectEdit::Mask(clip.clone()));
+    // (No frame of the window between the two: the playhead has not rested there before the click.)
+    h.state_mut().run(Command::Seek(rate().frames(5))).unwrap();
+    let time = click_time((rate().frames(5), false));
+    let click = Click { time, x: 30.0, y: 50.0, keep: true, ..Default::default() };
+    run(&mut h, SubjectEdit::Click(clip.clone(), MASK, vec![click]));
+    let looks = LOOKS.load(Ordering::SeqCst);
+    rested(&mut h);
+    assert_eq!(LOOKS.load(Ordering::SeqCst), looks, "the click has looked at it");
+    run(&mut h, SubjectEdit::Tool(None));
+    run(&mut h, SubjectEdit::Tool(Some((clip.clone(), MASK))));
+    rested(&mut h);
+    assert_eq!(LOOKS.load(Ordering::SeqCst), looks, "nor is it when the tool is taken again");
+    let went = Instant::now();
+    h.state_mut().run(Command::Seek(rate().frames(8))).unwrap();
+    step_until(&mut h, "the next one to be looked at", |_| LOOKS.load(Ordering::SeqCst) > looks);
+    assert!(went.elapsed() >= RESTS, "after {:?}, on the way past it", went.elapsed());
 }
 
 #[test]
@@ -878,7 +914,7 @@ fn where_it_was_lost_is_said_and_an_export_that_would_show_it_asks() {
     settle(&mut h);
     // Once is enough for this map; another click makes another one.
     assert_eq!(export(&mut h, &dir), Ok(()));
-    let at = splice_model::maps::Click { time: 0, x: 25.0, y: 52.0, keep: true, ..Default::default() };
+    let at = Click { time: 0, x: 25.0, y: 52.0, keep: true, ..Default::default() };
     run(&mut h, SubjectEdit::Click(clip.clone(), MASK, vec![at]));
     run(&mut h, SubjectEdit::Follow(clip.clone(), MASK));
     step_until(&mut h, "the thing to be followed", |a| a.map_progress().is_none());
