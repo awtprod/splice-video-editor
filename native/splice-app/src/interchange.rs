@@ -129,7 +129,8 @@ pub struct Opened {
 pub enum Outcome {
     Inspected(Result<Inspected, String>),
     Opened(Result<Opened, String>),
-    PremiereSaved(Result<Saved, String>),
+    /// With what the file has of the clips that follow a track.
+    PremiereSaved(Result<Saved, String>, Vec<String>),
     Turnover(Result<TurnoverReport, String>),
     /// A timeline export made in memory (written once checked).
     TimelineExported(Result<Box<crate::timeline_io::Made>, String>),
@@ -575,6 +576,8 @@ pub fn save_premiere_in_turn(
     disk: Option<&OnDisk>,
     turn: &Turn,
 ) -> Result<Saved, String> {
+    // (Premiere's subclips are not written: their clips are the original's.)
+    let project = &splice_model::edit::subclips::flattened(project).0;
     let value = splice_model::migrate::export_reference(project);
     let folder = std::path::absolute(dest).ok().and_then(|d| d.parent().map(Path::to_path_buf));
     let local = splice_nleprojects::cli::LocalFiles {
@@ -776,7 +779,7 @@ pub fn turnover_in_turn(
             wavs.iter()
                 .map(|w| format!("{media_folder}/{}", w.file_name().map(|n| n.to_string_lossy()).unwrap_or_default())),
         );
-        Ok(TurnoverReport { aaf: s.path.clone(), wavs, text: turnover::report_text(&plan, &files) })
+        Ok(TurnoverReport { aaf: s.path.clone(), wavs, text: in_our_words(turnover::report_text(&plan, &files)) })
     } else {
         let (data, plan) = turnover::linked(&json, &export).map_err(|e| e.0)?;
         let failed = |e: &dyn std::fmt::Display| format!("Could not write the AAF: {e}");
@@ -786,8 +789,18 @@ pub fn turnover_in_turn(
         turn.place()?;
         let dest = if agreed { Dest::Replaces(s.path.clone()) } else { Dest::New(s.path.clone()) };
         crate::guard::publish(&dest, &data).map_err(|e| failed(&e))?;
-        Ok(TurnoverReport { aaf: s.path.clone(), wavs: Vec::new(), text: turnover::report_text(&plan, &[name]) })
+        Ok(TurnoverReport {
+            aaf: s.path.clone(),
+            wavs: Vec::new(),
+            text: in_our_words(turnover::report_text(&plan, &[name])),
+        })
     }
+}
+
+/// A report as the user reads it. The writers word it as the reference application does, where media
+/// are linked or uploaded; here every file is used where it is, and none of those is "not linked".
+pub(crate) fn in_our_words(report: String) -> String {
+    report.replace("path recorded in the project (not linked in Splice)", "file at")
 }
 
 #[cfg(test)]

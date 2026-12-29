@@ -246,15 +246,20 @@ fn get_project(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     Ok(Did::Said(v.to_string()))
 }
 
-/// The newest exports and how far they are.
+/// The exports and how far they are, those that are not made first, the newest before the others.
 pub(crate) fn exports(app: &SpliceApp) -> Vec<Value> {
-    app.queue.jobs.iter().rev().take(8).map(|j| export_row(app, j)).collect()
+    let (left, over): (Vec<_>, Vec<_>) = app.queue.jobs.iter().rev().partition(|j| j.remains());
+    left.into_iter().chain(over).take(20).map(|j| export_row(app, j)).collect()
 }
 
 fn export_row(app: &SpliceApp, j: &crate::queue::Job) -> Value {
     use crate::queue::State;
-    let mut v = json!({ "id": j.id, "file": j.settings.path.file_name().unwrap_or_default().to_string_lossy() });
+    let mut v = json!({ "id": j.id, "file": j.settings.makes().file_name().unwrap_or_default().to_string_lossy() });
     let (state, more) = match &j.state {
+        State::Kept => match j.why() {
+            Some(why) => ("left from last time, not made", Some(("why", json!(super::tools::without_folders(why))))),
+            None => ("left from last time, not started", None),
+        },
         State::Waiting => ("waiting", None),
         State::Running => {
             let (done, all) = app.export.as_ref().map_or((0, 1), |e| e.progress());
@@ -265,6 +270,9 @@ fn export_row(app: &SpliceApp, j: &crate::queue::Job) -> Value {
         State::Cancelled => ("cancelled", None),
     };
     v["state"] = state.into();
+    if j.state == State::Kept && j.project().name != app.doc.project().name {
+        v["project"] = j.project().name.as_str().into();
+    }
     if let Some((k, x)) = more.filter(|m| m.1 != json!([])) {
         v[k] = x;
     }
@@ -366,6 +374,7 @@ fn get_clips(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
             "effects",
             "finish",
             "denoise",
+            "follow",
             "audioFx",
             "titleStyle",
             "channelMap",
@@ -412,7 +421,7 @@ fn list_media(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     let p = app.doc.project().clone();
     let search = a["search"].as_str().map(str::to_lowercase);
     let bin = a["bin"].as_str();
-    let used: std::collections::HashSet<_> = p.clips.iter().filter_map(|c| c.media_id.clone()).collect();
+    let used = splice_model::edit::uses::needed_in_all(&p);
     let rows = p
         .media
         .iter()
@@ -434,6 +443,7 @@ pub fn media_row(app: &SpliceApp, m: &splice_model::schema::Media) -> Value {
     if m.duration > Time::ZERO && m.still != Some(true) {
         v["length"] = json!(secs(m.duration));
     }
+    super::gaps::subclip_row(app.doc.project(), m, &mut v);
     if let Some(b) = &m.bin {
         v["bin"] = b.as_str().into();
     }

@@ -6,7 +6,7 @@ A short, candid answer for independent filmmakers, based on what has been built 
 
 **Not yet as your only tool, and not on a deadline.** The native editor is an alpha. With 0.2.0-alpha.2 you can take a short film from camera files to a master: cut it, bring log footage into the sequence's colours, grade it with primaries and with corrections that follow a face or a window, balance and clean up the sound, set titles and a credit roll, and deliver ProRes, DNxHR, H.264 or HEVC. Heavy 4K has a reduced playback resolution and proxies.
 
-What keeps it from being the one tool you rely on is mostly **proof**: it has been tried on one real Windows desktop, and hardly by anyone but its tests otherwise, nobody has judged its sound by ear, and few of its files have been opened in the programs they are made for. Then there are things you would miss: plug-ins, more transitions, titles that follow a moving thing.
+What keeps it from being the one tool you rely on is mostly **proof**: it has been tried on one real Windows desktop, and hardly by anyone but its tests otherwise, nobody has judged its sound by ear, and few of its files have been opened in the programs they are made for. Then there are things you would miss: plug-ins and, until the next version, transcription.
 
 A realistic way to use it today: **try it on a copy of a project, cut in it, and finish or check in Resolve or Premiere** through the interchange routes.
 
@@ -21,7 +21,7 @@ A realistic way to use it today: **try it on a copy of a project, cut in it, and
 - **Depth masks.** A mask that takes what is between two distances from the camera, without drawing: for grading, blurring or cutting away the background. It is worked out on your processor, about 1.3 to 2.5 seconds a frame. [How, and what to expect](effects.md#depth-masks)
 - **Titles and captions.** Any typeface on the computer, with outline, shadow and box; titles move, scale and fade with keyframes like any clip; credit rolls and crawls, in two columns, from a text file or a spreadsheet; looks to save and use again, with fields to fill in; captions burned into an export in a look of your own.
 - **Colour.** Wheels, highlights, shadows and vibrance, curves, five of them by hue, brightness or saturation, auto balance, matching one shot to another, `.cube` and saved looks, and four scopes. Also an input colour for log footage (Sony, Panasonic, Canon, ARRI, Apple, Blackmagic, Fujifilm, Nikon and DJI), HLG and PQ, applied before the grade; secondary corrections on a colour range, a window or both, which can also hide what they select (a face, a number plate) by a blur or a mosaic, and tracking for their windows and for masks. The program monitor and the export are drawn by the same engine.
-- **Delivery.** ProRes, DNxHR and FFV1 on any machine. H.264 and HEVC through the graphics hardware, Windows' own H.264 encoder, or an FFmpeg you installed ([how](../README.md#h264-and-hevc)). Quality or bit rate, ready-made presets, a render queue that works while you edit, HDR masters in PQ and HLG, loudness targets with a true-peak ceiling.
+- **Delivery.** ProRes, DNxHR and FFV1 on any machine. H.264 and HEVC (and, after 0.2.0-alpha.2, AV1) through the graphics hardware, Windows' own H.264 encoder, or an FFmpeg you installed ([how](../README.md#h264-and-hevc)). After 0.2.0-alpha.2, image sequences in Rec. 709: PNG (also transparent), 16-bit TIFF, 10-bit DPX with timecode, and OpenEXR. Quality or bit rate, ready-made presets, a render queue that works while you edit (and, after 0.2.0-alpha.2, is still there after a crash), HDR masters in PQ and HLG, loudness targets with a true-peak ceiling.
 - **Blackmagic RAW.** `.braw` files play and export with the library you have from DaVinci Resolve or the free Blackmagic RAW installer; Splice finds it by itself. Tried with real clips of one camera, a Blackmagic Cinema Camera 6K, on one Windows computer: 4K played at half size without a dropped frame there, and exports had every frame and the sound. [Camera RAW](camera-raw.md)
 - **RAW settings.** ISO, exposure, white balance, tint, colour space, gamma and highlight recovery of a RAW clip, as far as its decoder takes them; a white balance picker for CinemaDNG; proxies made with a clip's own settings, and the camera's own proxies. Every setting is taken by real Blackmagic RAW clips, but none has been compared with Resolve's; the other formats were tested with synthetic files only. [Camera RAW](camera-raw.md#raw-settings-in-the-native-editor)
 - **An assistant.** A chat that does what you describe, from importing to export and handover, also by what is said, on your own key or a model on your computer; Claude Code and other programs can use the same tools. [The assistant](assistant.md)
@@ -36,15 +36,15 @@ A realistic way to use it today: **try it on a copy of a project, cut in it, and
 - **Sound.** No plug-ins, and voice-over recording has not been tried with a real microphone. This is the least tested area: it is checked by measurement, not yet by ear.
 - **Tracking is young.** It follows place, size and rotation, stops and says so when it loses the thing, and is corrected by hand from the frame where it went wrong. A quiet talking head is followed from one start. In a conversation with turning heads expect to start again every 1.5 to 3 seconds, in lively shots every 0.5 to 1 second; the last 0.2 to 0.4 seconds before it stops are often off, by up to 40 % of the window. Players, runners, turning wheels and water are lost after a few frames. On 89 windows in real footage none was followed wrongly without a word, but it can happen: with a look-alike, or a pattern that jumps by one repeat. Check a cover that follows a face to its last frame. No planar or perspective tracking, no automatic outline of a person. No ACES. HDR is previewed on an SDR display.
 - **Depth masks are slow and relative.** A ten-second shot takes 5 to 10 minutes to work out, the graphics card is not used, and glass, mirrors and hair are often wrong. There is no blur that grows with the distance yet.
-- **Transitions.** Dissolve, wipe, push, slide and dip to a colour; no others, and no plug-ins for more.
+- **Transitions.** After 0.2.0-alpha.2, fifteen kinds (dissolves, wipes, irises, a clock, a whip pan, a zoom, a light leak, a wipe by a picture of yours, dips to a colour) and no plug-ins for more. Exchange files carry the nearest plain one.
 - **Stabilisation** can go wrong on plain walls with people passing, on long pans and under changing light: check the result.
 - **Packages are unsigned** on Windows, so SmartScreen warns. There is no macOS build.
 
 ## What is missing
 
-- Making subclips (those in an opened project are kept); motion graphics beyond moving titles.
-- AV1, image sequences, DCP, IMF, Dolby Vision and embedded CEA-608/708 captions.
-- Titles or pictures that follow a tracked thing; transcripts that name who speaks.
+- Motion graphics beyond moving titles.
+- Image sequences as footage (they can be exported), DCP, IMF, Dolby Vision and embedded CEA-608/708 captions.
+- Transcripts that name who speaks.
 - Plug-ins (OpenFX, VST), output to a reference monitor, control surfaces.
 - Shared projects, Resolve network libraries, Blackmagic Cloud, writing `.drp` files.
 

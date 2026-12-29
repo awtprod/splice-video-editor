@@ -45,22 +45,9 @@ pub fn next_nest_name(p: &Project) -> String {
     })
 }
 
-/// The media `clips` use, following subclip parents and multicam angles
-/// (`collectReferencedMedia`), in pool order.
+/// The media `clips` need (`collectReferencedMedia`, [`super::uses`]), in pool order.
 pub(super) fn referenced_media(p: &Project, clips: &[Arc<Clip>]) -> Vec<Arc<Media>> {
-    let mut needed: HashSet<MediaId> = HashSet::new();
-    let mut stack: Vec<MediaId> = clips.iter().filter_map(|c| c.media_id.clone()).collect();
-    while let Some(id) = stack.pop() {
-        if !needed.insert(id.clone()) {
-            continue;
-        }
-        if let Some(m) = p.media.iter().find(|m| m.id == id) {
-            stack.extend(m.parent_media_id.clone());
-            if let Some(mc) = &m.multicam {
-                stack.extend(mc.angles.iter().map(|a| a.media_id.clone()));
-            }
-        }
-    }
+    let needed = super::uses::needed(p, clips.iter().map(|c| &**c));
     p.media.iter().filter(|m| needed.contains(&m.id)).cloned().collect()
 }
 
@@ -263,6 +250,7 @@ pub fn nest_selection(
         extra: Default::default(),
         ..project.clone()
     };
+    crate::follow::settle(&project, &mut child);
     if let Some(mix) = child.track_mix.as_mut() {
         for m in mix.values_mut() {
             if let Some(k) = m.keyframes.as_mut() {

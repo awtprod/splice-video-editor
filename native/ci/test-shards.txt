@@ -21,7 +21,7 @@ splice-app: playback proxies drops typing denoise_waits raw_decoders raw_bridge 
 
 [app-3]
 splice-app: transitions slow_shaders tracking maps raw_proxies system_clipboard queue assistant models grading sound_jobs voice mcp
-splice-app: key_repeat keymap_file keys_off_clip multicam_listening relink_nests timeline_cancel timeline_group_move timeline_range_export timeline_slip_reverse
+splice-app: key_repeat keymap_file keys_off_clip multicam_listening relink_nests timeline_cancel timeline_group_move timeline_range_export timeline_slip_reverse subclips following
 
 [engine]
 splice-engine splice-media splice-player splice-testmedia

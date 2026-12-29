@@ -443,6 +443,7 @@ pub struct SpliceApp {
     pub secondaries: crate::secondaries::SecondariesPanel,
     /// The clips whose thumbnails are covered.
     pub hidden: crate::finish_ui::Hidden,
+    pub following: crate::following::FollowPanel,
     pub tracking: crate::tracking::TrackingPanel,
     pub maps: crate::maps_ui::MapsPanel,
     pub depth: crate::depth::DepthPanel,
@@ -655,6 +656,7 @@ impl SpliceApp {
             raw: Default::default(),
             offers: Default::default(),
             hidden: Default::default(),
+            following: Default::default(),
             tracking: Default::default(),
             maps: Default::default(),
             depth: Default::default(),
@@ -700,6 +702,7 @@ impl SpliceApp {
                 app.dialog = Some(Dialog::Recover);
             }
             app.offer_crash_report();
+            app.find_kept_exports();
         }
         if let Some(why) = keymap_problem {
             app.show_error(
@@ -1260,10 +1263,15 @@ impl SpliceApp {
     }
 
     /// Brings per-frame state in line with the project: the source monitor shows its item's
-    /// stored In and Out (they change with marking, undo and redo) and reads it as the program does.
+    /// stored In and Out (they change with marking, undo and redo) and reads it as the program does;
+    /// a subclip begins where it does now, as its edges can be changed.
     pub fn frame_sync(&mut self) {
         let Some(id) = self.source.media.clone() else { return };
-        let marks = self.doc.project().media_by_id(&id).and_then(|m| m.source_marks.clone()).unwrap_or_default();
+        let p = self.doc.project();
+        if let (Some(_), shift) = splice_model::edit::resolve_subclip(p, p.media_by_id(&id).map(|m| &**m)) {
+            self.source.shift = shift;
+        }
+        let marks = p.media_by_id(&id).and_then(|m| m.source_marks.clone()).unwrap_or_default();
         let shift = self.source.shift;
         self.source.mark_in = marks.mark_in.map(|t| t + shift);
         self.source.mark_out = marks.mark_out.map(|t| t + shift);
@@ -1636,7 +1644,7 @@ impl SpliceApp {
 
         // Monitors: decode and draw after the panels have sized them.
         let mut busy = self.transport.rate != 0.0 || metering;
-        busy |= self.queue.unfinished() > 0 || self.interchange.is_some();
+        busy |= self.queue.unfinished() > 0 || self.queue.kept.reading() || self.interchange.is_some();
         self.program.renderer.set_waker(&ctx);
         busy |= self.update_program();
         self.show_full_screen(&ctx);
@@ -1764,10 +1772,6 @@ impl SpliceApp {
 
     /// Clean exit: preferences, layout, keymap; the autosave goes when nothing is unsaved.
     pub fn on_exit(&mut self) {
-        if self.queue.waiting() > 0 {
-            log::warn!("{} exports were waiting and are dropped", self.queue.waiting());
-            self.queue.drop_waiting();
-        }
         if let Some(s) = self.system.take() {
             s.close();
         }
@@ -1777,10 +1781,14 @@ impl SpliceApp {
         // is left as it was.
         if let Some(job) = self.export.take() {
             job.cancel();
-            if job.wait(Duration::from_secs(60)).is_none() {
-                log::warn!("the export did not stop within a minute");
+            match job.wait(Duration::from_secs(60)) {
+                None => log::warn!("the export did not stop within a minute"),
+                // (It was done just then.)
+                Some(Ok(_)) => self.queue.jobs.retain(|j| j.state != crate::queue::State::Running),
+                Some(Err(_)) => {}
             }
         }
+        self.close_queue();
         // (Closed by something that asks nothing: the work is offered at the next start.)
         if self.doc.dirty() && !self.discard_on_exit {
             self.start_autosave();
@@ -2005,9 +2013,11 @@ impl SpliceApp {
                 self.menu_item(ui, "Lift", Action::Lift);
                 self.menu_item(ui, "Extract", Action::Extract);
                 self.menu_item(ui, "Add default transition", Action::DefaultTransition);
+                self.menu_item(ui, "Transitions…", Action::Transitions);
                 self.menu_item(ui, "Add default sound transition", Action::DefaultAudioTransition);
                 ui.separator();
                 self.menu_item(ui, "Nest…", Action::Nest);
+                self.menu_item(ui, "Make subclip…", Action::MakeSubclip);
                 ui.separator();
                 self.menu_item(ui, "New title", Action::NewTitle);
                 self.menu_item(ui, "New adjustment clip", Action::NewAdjustmentClip);

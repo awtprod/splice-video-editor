@@ -194,6 +194,12 @@ pub(crate) fn validate_mask(mask: &Value, n: &str) -> Msg {
             bounded(pair.get(1), "mask point", -200.0, 200.0)?;
         }
     }
+    if let Some(follow) = get(mask, "follow") {
+        crate::follow::validate(follow, &format!("mask{n} "))?;
+        if get(mask, "track").is_some() {
+            return fail(format!("Mask{n} has a track and follows another: it can do one of them"));
+        }
+    }
     match get(mask, "track") {
         Some(track) => crate::track::validate(track, &format!("mask{n} ")),
         None => Ok(()),

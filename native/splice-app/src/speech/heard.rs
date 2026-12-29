@@ -12,7 +12,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use splice_model::edit::{curves, ops};
+use splice_model::edit::{curves, is_blend, ops, transition_before, transition_length};
 use splice_model::editorial;
 use splice_model::schema::{Clip, ClipKind, Media, TrackRef};
 use splice_model::{ClipId, FrameRate, Project, Time, ValidProject};
@@ -181,7 +181,8 @@ struct Level {
 struct Beside {
     from: f64,
     to: f64,
-    shown: bool,
+    /// Its picture is on, and from when to when: also in the transitions at its ends.
+    shown: Option<(f64, f64)>,
     group: u32,
 }
 
@@ -399,6 +400,8 @@ impl Walk<'_> {
         let frame = p.frame_rate.frame().as_secs_f64();
         for c in clips {
             let from = original(c);
+            // (A subclip is a part of its file.)
+            let c = &editorial::resolve_subclip_clip(p, c).unwrap_or_else(|_| c.clone());
             let link = p.clip(&from).and_then(|c| c.link_group.as_ref()).map(|g| format!("link {g}"));
             // The same moment of the same file (a clip whose sound was taken off it).
             let same = c.media_id.as_ref().map(|m| {
@@ -421,13 +424,25 @@ impl Walk<'_> {
         let shown = |c: &Clip| {
             c.kind != ClipKind::Audio && c.is_enabled() && p.media_of(c).is_none_or(|m| m.adjustment != Some(true))
         };
-        let of = |(c, group): (&Arc<Clip>, u32)| Beside {
-            from: c.start.as_secs_f64(),
-            to: c.end().as_secs_f64(),
-            shown: shown(c),
-            group,
+        let of = |(c, group): (&Arc<Clip>, u32)| {
+            let (from, to) = (c.start.as_secs_f64(), c.end().as_secs_f64());
+            Beside { from, to, shown: shown(c).then_some((from, to)), group }
         };
-        clips.iter().zip(groups).map(of).collect()
+        let mut out: Vec<Beside> = clips.iter().zip(groups).map(of).collect();
+        // In a transition both pictures are on, each past its own end.
+        let at = |c: &Clip, t: Time| (c.lane(), p.frame_rate.frame_round(t));
+        let ends: HashMap<_, usize> = clips.iter().enumerate().map(|(i, c)| (at(c, c.end()), i)).collect();
+        for (i, c) in clips.iter().enumerate().filter(|(_, c)| is_blend(&c.transition_kind())) {
+            let head = (c.start - transition_before(p, c)).as_secs_f64();
+            let tail = head + transition_length(p, c).as_secs_f64();
+            if let Some(s) = &mut out[i].shown {
+                s.0 = s.0.min(head);
+            }
+            if let Some(s) = ends.get(&at(c, c.start)).and_then(|before| out[*before].shown.as_mut()) {
+                s.1 = s.1.max(tail);
+            }
+        }
+        out
     }
 
     /// Two clips that say the same at the same time are one voice in two recordings (a camera's own
@@ -495,10 +510,12 @@ impl Room<f64> {
 
     /// Among other clips, those of its `group` aside, and where something unknown is heard.
     fn among(&mut self, group: u32, clips: &[Beside], unknown: &[Unknown<f64>]) {
-        for c in clips.iter().filter(|c| c.from < self.to && c.to > self.from && c.group != group) {
-            self.edges.extend([c.from, c.to].map(|t| (t, c.group)));
-            if c.shown {
-                self.shown.push((c.from, c.to, c.group));
+        for c in clips.iter().filter(|c| c.group != group) {
+            if c.from < self.to && c.to > self.from {
+                self.edges.extend([c.from, c.to].map(|t| (t, c.group)));
+            }
+            if let Some((from, to)) = c.shown.filter(|s| s.0 < self.to && s.1 > self.from) {
+                self.shown.push((from, to, c.group));
             }
         }
         for u in unknown.iter().filter(|u| u.from < self.to && u.to > self.from) {
@@ -846,14 +863,17 @@ impl Said {
         out
     }
 
-    /// The names of the clips that a cut removes entirely: of others than the words' own, and of these.
+    /// What a cut removes entirely, by name: clips other than the words' own, and transitions; and the
+    /// words' own clips.
     pub fn removed(&self, p: &ValidProject, g: &Gone, lanes: &[TrackRef]) -> (Vec<String>, Vec<String>) {
         let own: Vec<&Clip> =
             g.words.clone().filter_map(|i| p.clip(&self.clips[self.of[i].clip as usize].clip).map(|c| &**c)).collect();
         let speaks =
             |c: &Clip| own.iter().any(|s| s.id == c.id || (s.link_group.is_some() && s.link_group == c.link_group));
         let (own, others): (Vec<&Arc<Clip>>, Vec<_>) = within(p, g.from, g.to, lanes).partition(|c| speaks(c));
-        (names(p, others), names(p, own))
+        let mut others = names(p, others);
+        others.extend(transitions(p, g.from, g.to, lanes));
+        (others, names(p, own))
     }
 
     /// Why a cut of words is left for the user to judge, if it does more than take them out. `cuts`:
@@ -938,7 +958,7 @@ impl Said {
     /// The pauses of `least` ms or more: only time that is known to be quiet, or to have a sound
     /// that is no word, from the transcripts of the clips the words beside it are in. And why one is
     /// not to be shortened without a look.
-    pub fn pauses(&self, least: u32) -> Vec<(Pause, Option<Doubt>)> {
+    pub fn pauses(&self, p: &ValidProject, least: u32) -> Vec<(Pause, Option<Doubt>)> {
         let mut out = Vec::new();
         let mut last = 0;
         for i in 1..self.words.len() {
@@ -959,6 +979,15 @@ impl Said {
             if self.words[i].to > self.words[last].to {
                 last = i;
             }
+        }
+        // (A pause that begins or ends right at a cut may have the transition in it. They go in one
+        // edit, on the tracks of all of them.)
+        let sure = out.iter().filter(|(_, doubt)| doubt.is_none());
+        let lanes = self.lanes(sure.map(|(pause, _)| pause.before - 1..pause.before + 1));
+        for (pause, doubt) in out.iter_mut().filter(|(_, doubt)| doubt.is_none()) {
+            // (A cut that leaves nothing is right at the edge, and in whole ms here.)
+            let (from, to) = (time(pause.from.saturating_sub(1)), time(pause.to + 1));
+            *doubt = transitions(p, from, to, &lanes).into_iter().next().map(Doubt::Removes);
         }
         out
     }
@@ -995,9 +1024,20 @@ fn names<'a>(p: &ValidProject, clips: impl IntoIterator<Item = &'a Arc<Clip>>) -
     all
 }
 
-/// The names of the clips that these cuts remove entirely.
+/// The transitions that a cut takes off clips that stay, by name.
+fn transitions(p: &ValidProject, from: Time, to: Time, lanes: &[TrackRef]) -> Vec<String> {
+    let gone: Vec<_> = within(p, from, to, lanes).map(|c| &c.id).collect();
+    let goes = |c: &&Arc<Clip>| {
+        ops::ripples(p, lanes, c) && ops::transition_goes(p, c, from, to, true) && !gone.contains(&&c.id)
+    };
+    p.clips.iter().filter(goes).map(|c| crate::transition_look::into_clip(p, c)).collect()
+}
+
+/// The names of the clips and the transitions that these cuts remove entirely.
 pub fn removed_by(p: &ValidProject, ranges: &[(Time, Time)], lanes: &[TrackRef]) -> Vec<String> {
-    names(p, ranges.iter().flat_map(|r| within(p, r.0, r.1, lanes)))
+    let mut all = names(p, ranges.iter().flat_map(|r| within(p, r.0, r.1, lanes)));
+    all.extend(ranges.iter().flat_map(|r| transitions(p, r.0, r.1, lanes)));
+    all
 }
 
 #[cfg(test)]

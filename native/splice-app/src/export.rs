@@ -2,8 +2,9 @@
 //! sound mixed by `splice-audio`, on a worker thread with progress and Cancel.
 //!
 //! * Formats are `splice-media`'s codecs; [`crate::recipe`] holds the ready-made presets and the
-//!   picture and sound rates. H.264 and HEVC need an encoder Splice does not ship;
-//!   [`crate::encoders`] finds one and says which, or how to get one.
+//!   picture and sound rates. H.264, HEVC and AV1 need an encoder Splice does not ship;
+//!   [`crate::encoders`] finds one and says which, or how to get one. The picture formats write a
+//!   new folder with a file for each frame ([`splice_media::pictures`]).
 //! * Every export is a job of the render queue ([`crate::queue`]), which calls [`start`].
 //! * Range: the whole sequence, In to Out, or the selected clips' span. Size and frame rate:
 //!   the sequence's, or another (the engine fits the picture into the new frame; the timeline is
@@ -23,11 +24,13 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use splice_audio::deliver::Finishing;
 use splice_audio::render::Delivery;
 use splice_engine::encode::{OutputColor, VideoCodec};
 use splice_engine::{Engine, EngineOptions, ExportOptions, ExportReport};
 use splice_media::encode::Replace;
+use splice_media::pictures::Picture;
 use splice_model::edit::captions::CaptionFile;
 use splice_model::{FrameRate, Time, ValidProject};
 
@@ -49,7 +52,19 @@ pub const PRESETS: &[(&str, &str)] = &[
     ("h264", "H.264 (.mp4)"),
     ("hevc", "HEVC (.mp4)"),
     ("hevc_10bit", "HEVC 10-bit (.mp4)"),
+    ("av1", "AV1 (.mp4)"),
+    ("av1_10bit", "AV1 10-bit (.mp4)"),
+    ("png", "PNG pictures (a folder)"),
+    ("png_alpha", "PNG pictures with transparency (a folder)"),
+    ("tiff", "TIFF 16-bit pictures (a folder)"),
+    ("dpx", "DPX 10-bit pictures (a folder)"),
+    ("exr", "OpenEXR pictures, linear light (a folder)"),
 ];
+
+/// The kind of picture a format writes, when it is an image sequence.
+pub fn pictures(format: &str) -> Option<Picture> {
+    Picture::parse(format)
+}
 
 /// A format's label.
 pub fn label(format: &str) -> &str {
@@ -59,15 +74,17 @@ pub fn label(format: &str) -> &str {
 /// The file extension a preset writes.
 pub fn extension(preset: &str) -> &'static str {
     match preset {
+        p if pictures(p).is_some() => pictures(p).map_or("png", Picture::extension),
         p if p.starts_with("dnxhr") => "mxf",
         p if p.starts_with("ffv1") => "mkv",
-        p if p.starts_with("h264") || p.starts_with("hevc") => "mp4",
+        p if ["h264", "hevc", "av1"].iter().any(|c| p.starts_with(c)) => "mp4",
         _ => "mov",
     }
 }
 
 /// Which part of the sequence.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Span {
     Whole,
     InOut,
@@ -76,7 +93,8 @@ pub enum Span {
 
 /// The file's colour: the programme `splice-engine` draws (SDR or an HDR master) and, for SDR,
 /// its encoding.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Colour {
     /// An HDR master when the sources are one HDR colour space and the format carries HDR
     /// (10-bit ProRes, DNxHR HQX/444, HEVC Main 10), else Rec. 709 (the reference's default).
@@ -128,7 +146,8 @@ impl Colour {
 }
 
 /// The sound's channels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Mixdown {
     Stereo,
     Surround51,
@@ -161,7 +180,8 @@ impl Mixdown {
 }
 
 /// Everything the export dialog chooses.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExportSettings {
     pub preset: String,
     pub path: PathBuf,
@@ -172,32 +192,38 @@ pub struct ExportSettings {
     pub rate: Option<FrameRate>,
     pub colour: Colour,
     pub mixdown: Mixdown,
-    /// The H.264 or HEVC picture's quality or bit rate.
+    /// The H.264, HEVC or AV1 picture's quality or bit rate.
     pub quality: VideoRate,
-    /// The AAC sound's bit rate (H.264 and HEVC files).
+    /// The AAC sound's bit rate (H.264, HEVC and AV1 files).
     pub sound_rate: u32,
     /// Normalize to this integrated loudness (LUFS), gain only.
     pub loudness: Option<f64>,
     /// Hold true peaks under this (dBTP).
     pub ceiling: Option<f64>,
     /// The existing file the user confirmed replacing (it must be the one at `path`).
+    #[serde(skip)]
     pub replace: Option<Leave>,
     /// The existing file the dialog last asked about: its Replace button confirms that one.
+    #[serde(skip)]
     pub asked: Option<Leave>,
     /// The dialog last asked for the queue, not for an export at once (Replace asks again).
+    #[serde(skip)]
     pub queue: bool,
     /// The captions are part of the picture, as the monitor shows them.
     pub burn_captions: bool,
     /// Caption files written beside the export (`captionFiles`): SubRip and/or WebVTT.
     pub caption_files: Vec<CaptionFile>,
     /// Existing caption files the user agreed to replace (as the system resolves them).
+    #[serde(skip)]
     pub caption_replace: Vec<Leave>,
     /// Existing caption files the user chose to keep ("Keep them (no caption files)"): then no
     /// caption file is written at all, new ones included.
     pub caption_keep: Vec<PathBuf>,
     /// The caption files the dialog last asked about.
+    #[serde(skip)]
     pub caption_asked: Vec<Leave>,
     /// The caption files to write, checked when the export starts ([`crate::flows`]).
+    #[serde(skip)]
     pub caption_targets: Vec<CaptionTarget>,
 }
 
@@ -231,11 +257,38 @@ impl ExportSettings {
         }
     }
 
+    /// The file it makes, or an image sequence's folder.
+    pub fn makes(&self) -> PathBuf {
+        match pictures(&self.preset) {
+            Some(_) => splice_media::pictures::folder_of(&self.path),
+            None => self.path.clone(),
+        }
+    }
+
+    /// Whether these are choices the dialog can make (they were read from a file).
+    pub(crate) fn allowed(&mut self) -> Result<(), String> {
+        if !PRESETS.iter().any(|(p, _)| *p == self.preset) {
+            return Err(format!("there is no format {}", self.preset));
+        }
+        if !self.path.is_absolute() || self.path.file_name().is_none() {
+            return Err("it has no destination".into());
+        }
+        if !crate::recipe::SOUND_RATES.contains(&self.sound_rate) {
+            self.sound_rate = 256_000;
+        }
+        self.loudness = self.loudness.filter(|v| (-36.0..=-8.0).contains(v));
+        self.ceiling = self.ceiling.filter(|v| (-24.0..=0.0).contains(v));
+        Ok(())
+    }
+
     /// The destination with the preset's extension (in place of another preset's; anything else
     /// after a dot is part of the name: `cut v1.2`).
     pub fn with_extension(&mut self) {
         let wanted = extension(&self.preset);
-        let own = |e: &std::ffi::OsStr| ["mov", "mxf", "mkv", "mp4"].iter().any(|x| e.eq_ignore_ascii_case(x));
+        let own = |e: &std::ffi::OsStr| {
+            ["mov", "mxf", "mkv", "mp4"].iter().any(|x| e.eq_ignore_ascii_case(x))
+                || e.to_str().is_some_and(Picture::is_extension)
+        };
         if self.path.extension().is_some_and(own) {
             self.path.set_extension(wanted);
         } else if self.path.file_name().is_some() {
@@ -661,8 +714,10 @@ pub fn start(
                     options.audio_bitrate = Some(settings.sound_rate);
                 }
                 options.range = range;
-                options.color = settings.colour.output();
-                options.color_space = settings.colour.space();
+                // (Pictures are Rec. 709: the choice for a video stays with the settings, for the next.)
+                let colour = if pictures(&settings.preset).is_some() { Colour::Rec709 } else { settings.colour };
+                options.color = colour.output();
+                options.color_space = colour.space();
                 options.burn_captions = settings.burn_captions;
                 options.cancel = Some(cancel.clone());
                 let (leave, at) = (settings.replace.clone(), settings.path.clone());
@@ -684,7 +739,9 @@ pub fn start(
                 splice_engine::export::check_footage(&mut engine, &seq, (first, stop), Some(&cancel))
                     .map_err(|e| e.to_string())?;
                 let (mut audio_report, mut handed) = (None, None);
-                match settings.mixdown.delivery() {
+                let pictures = pictures(&settings.preset);
+                options.alpha = pictures == Some(Picture::Png { alpha: true });
+                match settings.mixdown.delivery().filter(|_| pictures.is_none()) {
                     None => options.picture_only = true,
                     Some(delivery) => {
                         let finishing = Finishing { delivery, loudness: settings.loudness, ceiling: settings.ceiling };
@@ -729,8 +786,15 @@ pub fn start(
                 let report = splice_engine::export(&mut engine, &gpu, &seq, &settings.path, options)
                     .map_err(|e| e.to_string())?;
                 let path = report.encode.path.clone();
-                let beside = (path != settings.path).then_some(path.as_path());
-                let mut warnings: Vec<String> = beside.map(|p| left_alone(&settings.path, p)).into_iter().collect();
+                // (An image sequence is the folder of the name asked for.)
+                let asked = settings.makes();
+                let beside = (path != asked).then_some(path.as_path());
+                let mut warnings: Vec<String> = beside.map(|p| left_alone(&asked, p)).into_iter().collect();
+                // The captions' names take the place of an extension, which a folder has not.
+                let file = beside.map(|p| match pictures {
+                    Some(k) => PathBuf::from(format!("{}.{}", p.display(), k.extension())),
+                    None => p.to_path_buf(),
+                });
                 warnings.extend(report.notices.iter().map(|n| crate::notices::said(&seq, n)));
                 warnings.extend(handed.iter().flat_map(|h| h.warnings()));
                 // The movie is finished: nothing about its captions makes it a failed export.
@@ -739,7 +803,7 @@ pub fn start(
                     &settings.caption_targets,
                     &settings.caption_files,
                     &settings.caption_keep,
-                    beside,
+                    file.as_deref(),
                 );
                 if !unwritten.is_empty() {
                     let again = "The captions can be exported on their own: Export SRT… in the Captions panel.";

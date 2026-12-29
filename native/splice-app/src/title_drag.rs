@@ -201,8 +201,14 @@ impl SpliceApp {
                 painter.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], line);
             }
         }
-        let to = |at: f64, by: f32, size: f32| at + f64::from(by) * 100.0 / f64::from(size.max(1.0));
-        let at = (to(d.at.0, by.x, rect.width()), to(d.at.1, by.y, rect.height()));
+        let mut way = [by.x / rect.width().max(1.0), by.y / rect.height().max(1.0)].map(f64::from);
+        // (One that goes along with something is moved from where it would be without.)
+        if let Some(pl) = self.program.renderer.placement(&d.clip)
+            && let Some(went) = &pl.went
+        {
+            way = went.undone(way, pl.aspect);
+        }
+        let at = (d.at.0 + way[0] * 100.0, d.at.1 + way[1] * 100.0);
         if let Some(q) = self.title_corners(&d.clip) {
             frame_of(q, true);
         }

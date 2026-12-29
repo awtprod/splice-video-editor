@@ -108,21 +108,22 @@ impl State {
         let (tx, over) = channel();
         let (stop, there) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
         let (stopped, told, from) = (stop.clone(), there.clone(), self.fetches_from.clone());
-        let folder = pack.folder(&self.folder);
+        let (all, folder) = (self.folder.clone(), pack.folder(&self.folder));
         let (tell, waits) = tool.unzip();
         let run = move || {
             let mut before = 0;
-            let all = pack.files.iter().try_for_each(|f| {
+            let over = pack.fetch(&all, &mut |f| {
                 let mut there = |n: u64| told.store(before + n, Ordering::Relaxed);
                 fetch(f, &folder, from.clone(), &stopped, &mut there)?;
                 before += f.size;
                 told.store(before, Ordering::Relaxed);
                 Ok(())
             });
+            // (The tool last: what it calls next may be another fetch.)
+            let _ = tx.send(over.clone());
             if let Some(t) = tell {
-                let _ = t.send(all.clone());
+                let _ = t.send(over);
             }
-            let _ = tx.send(all);
         };
         std::thread::Builder::new().name("splice-model".into()).spawn(run).map_err(|e| e.to_string())?;
         self.fetching = Some(Fetching { pack, over, stop, there, waits });
@@ -164,6 +165,7 @@ impl SpliceApp {
         match what {
             Do::Fetch(id) => {
                 let pack = named(id).ok_or("There is no such model.")?;
+                self.models_take();
                 self.models.start(pack, None)
             }
             Do::Stop => {
@@ -228,6 +230,7 @@ impl SpliceApp {
 
     /// Fetches a pack for a tool: how it ended comes, for as long as what it is given with is kept.
     pub(crate) fn fetch_for_tool(&mut self, pack: &'static Pack) -> Result<(Receiver<Over>, Arc<()>), String> {
+        self.models_take();
         let (tx, rx) = channel();
         let waits = Arc::new(());
         self.models.start(pack, Some((tx, Arc::downgrade(&waits))))?;
@@ -236,8 +239,18 @@ impl SpliceApp {
 
     /// Each frame: takes in what has come, and shows the window.
     pub(crate) fn models_frame(&mut self, ctx: &egui::Context) {
-        if let Some(f) = &self.models.fetching {
+        if self.models.busy() {
             ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        self.models_take();
+        if self.models.open {
+            self.models_window(ctx);
+        }
+    }
+
+    /// Takes in how a fetch has ended.
+    fn models_take(&mut self) {
+        if let Some(f) = &self.models.fetching {
             let tools = f.waits.is_some();
             let over = match f.over.try_recv() {
                 Ok(r) => Some(r),
@@ -270,9 +283,6 @@ impl SpliceApp {
                     _ => self.models.then = then,
                 }
             }
-        }
-        if self.models.open {
-            self.models_window(ctx);
         }
     }
 

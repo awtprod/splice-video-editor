@@ -17,7 +17,11 @@ fn lines(extra: Value) -> Vec<String> {
             "title": "Take 1"}]});
     project["clips"][0].as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
     let (_, plan) = turnover::linked(&project, &Export::default()).unwrap_or_else(|e| panic!("{e:?}"));
-    turnover::report_text(&plan, &[]).lines().map(str::to_owned).collect()
+    let text = turnover::report_text(&plan, &[]);
+    // (Not when it was written: the minute may change between two that are compared.)
+    let lines: Vec<String> = text.lines().filter(|l| !l.starts_with("Written ")).map(str::to_owned).collect();
+    assert_eq!(lines.len() + 1, text.lines().count());
+    lines
 }
 
 #[test]

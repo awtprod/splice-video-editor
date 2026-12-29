@@ -30,6 +30,7 @@ pub mod hue_curves;
 pub mod input;
 pub mod looks;
 pub mod maps;
+pub mod passage;
 mod pipelines;
 mod present;
 pub mod scopes;

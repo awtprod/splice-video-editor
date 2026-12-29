@@ -101,7 +101,7 @@ impl Lists {
             removes: Vec::new(),
         };
         self.rows = if what == Window::Pauses {
-            let all = said.pauses(least).into_iter();
+            let all = said.pauses(p, least).into_iter();
             all.map(|(p, doubt)| row(p.before..p.before, long(time(p.length())), doubt, Some(p))).collect()
         } else {
             let all = said.judged(p, found(said, what)).into_iter();

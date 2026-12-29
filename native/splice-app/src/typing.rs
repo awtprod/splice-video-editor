@@ -28,6 +28,7 @@ fn saves_under(dialog: &Dialog) -> bool {
     matches!(
         dialog,
         Dialog::Clip(_)
+            | Dialog::Subclip(_)
             | Dialog::Nest { .. }
             | Dialog::Sequence(_)
             | Dialog::Multicam(_)

@@ -731,7 +731,7 @@ fn picture_aspect(frame: &GpuFrame) -> f64 {
 }
 
 /// A dip's colour as [`LayerParams::dip`] has it.
-fn dip_colour(codes: [f32; 3], settings: &ComposeSettings, much: f32) -> [f32; 4] {
+pub(crate) fn dip_colour(codes: [f32; 3], settings: &ComposeSettings, much: f32) -> [f32; 4] {
     let codes = codes.map(|c| f64::from(c.clamp(0.0, 1.0)));
     let [r, g, b] = if settings.signal == SignalCurve::Sdr {
         codes

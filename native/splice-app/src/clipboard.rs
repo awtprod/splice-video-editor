@@ -123,8 +123,11 @@ impl Surroundings {
             }
             ClipEdit::Paste(mode) => paste_clips(p, self.copied()?, *mode, target, ctx, ids, &mut made.pasted),
             ClipEdit::Duplicate(clips) => duplicate_clips(p, clips, target, ctx, ids, &mut made.pasted),
-            ClipEdit::Attributes(clips, what) => {
+            ClipEdit::Attributes(clips, what) if self.same_document => {
                 paste_what_fits(p, self.copied()?, clips, *what, ctx, &mut made.left_out)
+            }
+            ClipEdit::Attributes(clips, what) => {
+                paste_what_fits(p, &self.copied()?.elsewhere(), clips, *what, ctx, &mut made.left_out)
             }
             ClipEdit::AttributesOf(from, to, what) => {
                 let set = copy_clips(p, std::slice::from_ref(from), false)?;
@@ -273,6 +276,8 @@ impl SpliceApp {
             return Ok(());
         }
         let frame = self.doc.project().frame_rate;
+        // (With a clip of this sequence, all it follows is here.)
+        let of_elsewhere = matches!(edit, ClipEdit::Attributes(..)) && !around.same_document;
         match edit {
             ClipEdit::Paste(_) | ClipEdit::Duplicate(_) => {
                 let n = count(made.pasted.clips.len());
@@ -291,13 +296,29 @@ impl SpliceApp {
                 };
                 let verb = if matches!(edit, ClipEdit::Paste(_)) { "Pasted" } else { "Duplicated" };
                 let kept: String = made.pasted.read_otherwise.iter().map(|k| format!(" {k}")).collect();
-                self.notify(format!("{verb} {n}.{brought}{kept}"));
+                let p = self.doc.project();
+                let names = made.pasted.let_go.iter().filter_map(|id| p.clip(id));
+                let names: Vec<String> = names.map(|c| crate::agent::tools::clip_name(p, c)).collect();
+                let why = "what it followed was not copied with it, and is not in this sequence";
+                let gone = crate::following::said_let_go(&names, why).map(|s| format!(" {s}")).unwrap_or_default();
+                self.notify(format!("{verb} {n}.{brought}{kept}{gone}"));
             }
-            ClipEdit::Attributes(ids, _) | ClipEdit::AttributesOf(_, ids, _) => {
+            ClipEdit::Attributes(ids, what) | ClipEdit::AttributesOf(_, ids, what) => {
                 let n = count(ids.len());
-                let said = match changed {
-                    true => format!("Pasted attributes on {n}."),
-                    false => "These clips have those attributes already.".into(),
+                let from = around.set.as_deref().filter(|_| of_elsewhere);
+                let from = from.and_then(|s| splice_model::edit::attributes::sources(s).0);
+                let gone = from.filter(|c| {
+                    what.motion && c.follow.is_some()
+                        || what.effects && splice_model::follow::any(c) && c.follow.is_none()
+                });
+                let said = if changed {
+                    let gone = gone.map_or(
+                        "",
+                        |_| " What the copied clip follows is not in this project: nothing follows it here.",
+                    );
+                    format!("Pasted attributes on {n}.{gone}")
+                } else {
+                    "These clips have those attributes already.".into()
                 };
                 self.notify(format!("{said}{}", left_out(made.left_out)));
                 self.note_uncovered(&before);
