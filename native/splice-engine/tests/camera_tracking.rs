@@ -227,21 +227,23 @@ fn what_was_found_in_the_picture_is_left_out() {
         own.as_object().unwrap().iter().for_each(|(k, v)| m[k] = v.clone());
         json!({"effects": {"masks": [m]}})
     };
-    let go = |p: &Project| {
+    let go = |p: &Project, goes: &(dyn Fn(f32) -> bool + Sync)| {
         let options = Options { outside_masks: true, ..Default::default() };
-        run(&prepare(p, "c", options, None).unwrap().with_maps(maps.clone()), &file, &|_| true)
+        run(&prepare(p, "c", options, None).unwrap().with_maps(maps.clone()), &file, goes)
     };
+    let at_once = |_| panic!("it is said before anything is worked out");
     let p = project(&file, 0.0, 40.0, mask(json!({})));
-    let e = go(&p).unwrap_err();
+    let e = go(&p, &at_once).unwrap_err();
     assert!(e.starts_with("What is in the clip's masks cannot be left out: ") && e.contains("for all of it"), "{e}");
     put(30..40);
     let other = json!([{"time": 0, "x": 10, "y": 60, "keep": true, "object": 0}]);
-    let e = go(&project(&file, 0.0, 40.0, mask(json!({"clicks": other})))).unwrap_err();
+    let e = go(&project(&file, 0.0, 40.0, mask(json!({"clicks": other}))), &at_once).unwrap_err();
     assert!(e.contains("before the mask was changed"), "{e}");
 
-    let (c, all) = (go(&p).unwrap(), track(&p, &file, Options::default()));
+    // (With it 78 % fits.)
+    let c = go(&p, &|_| true).unwrap();
     let got = off(&c, &path);
-    println!("{got:?}, {:.0} % fits; with it {:?}", c.fits, all.map(|c| (off(&c, &path), c.fits)));
+    println!("{got:?}, {:.0} % fits", c.fits);
     assert!(got[0] < 0.4 && got[1] < 3.0 && c.fits > 90.0, "{got:?}, {}", c.fits);
 }
 

@@ -397,6 +397,13 @@ fn where_a_surface_was_not_found_is_kept_through_cuts() {
     let cut = splice_model::edit::ops::split(&p, ctx, &mut splice_model::edit::Ids::counter("s-")).unwrap().unwrap();
     let titles: Vec<_> = cut.clips.iter().filter(|c| c.title.is_some()).map(|c| said(c)).collect();
     assert_eq!(titles, [vec![(0, 3), (13, 24)], vec![(0, 24)]]);
+    // Cut while it was found: what the first piece shows when it is made longer again was not.
+    let ctx = Ctx { time: at(8.0 / 24.0), selected: Some("t"), linking: false, block: None };
+    let cut = splice_model::edit::ops::split(&p, ctx, &mut splice_model::edit::Ids::counter("s-")).unwrap().unwrap();
+    let mut piece = (**cut.clip("t").unwrap()).clone();
+    assert_eq!(said(&piece), [(0, 3)]);
+    piece.duration = at(1.0);
+    assert_eq!(said(&piece), [(0, 3), (8, 24)]);
     // Corners given by hand there are as wanted; a pin that nothing was followed for says nothing.
     let mut c = (**t).clone();
     by_hand(&mut c, at(1.0));
