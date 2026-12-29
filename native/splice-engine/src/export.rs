@@ -676,8 +676,11 @@ pub fn export(
     // (the player's) is back as it was when the export is over, whichever way it ends.
     let before = std::mem::replace(&mut engine.raw.cancel, options.cancel.clone());
     let _waits = crate::maps::Exporting::begin();
+    // (Nor does a scale change half way, when another window works on the same map.)
+    let live = engine.maps.clone();
+    engine.maps = live.as_ref().map(crate::maps::Maps::as_now);
     let result = export_to(engine, gpu, project, path, options);
-    engine.raw.cancel = before;
+    (engine.raw.cancel, engine.maps) = (before, live);
     result
 }
 

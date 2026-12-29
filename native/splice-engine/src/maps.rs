@@ -406,6 +406,7 @@ struct Run {
 }
 
 /// What is known of a map on the disk.
+#[derive(Clone)]
 struct Known {
     about: About,
     /// The files of frames. (Their names begin with the time: the last is the newest.)
@@ -435,6 +436,8 @@ struct Found {
 pub struct Maps {
     root: PathBuf,
     known: Mutex<HashMap<String, Known>>,
+    /// The store it was taken from ([`Maps::as_now`]).
+    of: Option<Arc<Maps>>,
 }
 
 /// How many maps are kept, and how many bytes they are.
@@ -450,7 +453,16 @@ fn valid(id: &str) -> bool {
 
 impl Maps {
     pub fn new(root: impl Into<PathBuf>) -> Arc<Maps> {
-        Arc::new(Maps { root: root.into(), known: Mutex::default() })
+        Arc::new(Maps { root: root.into(), known: Mutex::default(), of: None })
+    }
+
+    /// The store as it is now: what is put there later is not seen in it. (Each map is as it is at the first
+    /// look at it; a file that goes is gone.)
+    pub fn as_now(self: &Arc<Maps>) -> Arc<Maps> {
+        if self.of.is_some() {
+            return self.clone();
+        }
+        Arc::new(Maps { root: self.root.clone(), known: Mutex::default(), of: Some(self.clone()) })
     }
 
     pub fn root(&self) -> &Path {
@@ -477,6 +489,17 @@ impl Maps {
     /// Reads what is new in a map's folder. (Not under the lock: whoever draws would wait for it.)
     /// `Some(false)`: `go` said no before the end; what was read until then is known.
     fn refresh(&self, id: &str, go: &dyn Fn() -> bool) -> Option<bool> {
+        if let Some(of) = &self.of {
+            let has = self.lock().contains_key(id);
+            if !has {
+                if !of.refresh(id, go)? {
+                    return Some(false);
+                }
+                let known = of.lock().get(id)?.clone();
+                self.lock().entry(id.into()).or_insert(known);
+            }
+            return Some(true);
+        }
         let folder = self.folder(id)?;
         let Some(about) = read_about(&folder).filter(|a| a.id() == id) else {
             self.lock().remove(id);
@@ -568,10 +591,16 @@ impl Maps {
                 (looked, _) = (true, self.refresh(id, &|| true)?);
                 continue;
             }
+            // (Not an older one instead: it may be on another scale.)
+            if bytes.is_err() && self.of.is_some() {
+                return None;
+            }
             let whole = bytes.ok().filter(|b| crc(b) == p.sum);
             let map = whole.as_ref().filter(|_| unpacked).and_then(|b| Map::unpack(kind, p.size, b));
             let good = if unpacked { map.is_some() } else { whole.is_some() };
-            self.look(id, false, |k| k.mark(n, &p, if good { Read::Good(changed) } else { Read::Bad }));
+            for maps in [Some(self), self.of.as_deref()].into_iter().flatten() {
+                maps.look(id, false, |k| k.mark(n, &p, if good { Read::Good(changed) } else { Read::Bad }));
+            }
             if good {
                 return Some((p.record(), map));
             }

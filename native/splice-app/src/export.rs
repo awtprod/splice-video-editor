@@ -748,7 +748,8 @@ pub fn start(
                         resolver: Some(resolver),
                         stabilize_store: stabilizer.as_ref().map(|s| s.store().root().to_path_buf()),
                         stabilizer,
-                        maps,
+                        // (From the check on: the sound takes a while.)
+                        maps: maps.as_ref().map(splice_engine::maps::Maps::as_now),
                         ..Default::default()
                     },
                 );
