@@ -10,6 +10,7 @@ use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use splice_audio::parts::Held;
 
 use super::http::Wake;
 use super::{Entry, Step};
@@ -247,18 +248,6 @@ pub(super) fn told(log: &[Entry]) -> Option<String> {
     Some(format!(
         "<earlier_chat>What was said and done here earlier. The project may be another since: read it again before you go on, and undo does not reach back to then.\n{text}</earlier_chat>"
     ))
-}
-
-/// What makes a chat this window's, until it is dropped.
-struct Held(std::fs::File);
-
-impl Drop for Held {
-    /// (To close the file is not enough: a program that Splice is starting at this moment has the
-    /// files that are open here until it runs, and with them the lock, for as long as that takes on
-    /// a slow disk. Let go of, it is free whoever has the file.)
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
 }
 
 /// Whose a chat is.
