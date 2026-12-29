@@ -189,7 +189,7 @@ fn location(kind: &str) -> &str {
              this file, so copy it with the turnover"
         }
         "bundled" => "file bundled with Splice; the receiving machine needs a copy of it",
-        "external" => "path recorded in the project (not linked in Splice)",
+        "external" => "file at",
         other => other,
     }
 }

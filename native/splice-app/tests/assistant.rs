@@ -1145,6 +1145,36 @@ fn the_panel_takes_a_key_a_request_and_a_yes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A key that was pasted is kept when the settings are left with Done, too; what is none is said.
+#[test]
+fn done_keeps_the_key_that_was_pasted() {
+    let dir = common::scratch("assistant-key-done");
+    let mut app = with_clips(&dir);
+    let s = Stand::start(Form::Claude, vec![]);
+    app.agent.keys = Keys::with(Store::memory());
+    app.prefs.assistant.set_address(&s.address);
+    let mut h = harness(app, None, [1500.0, 1000.0]);
+    press(&mut h, egui::Modifiers::COMMAND, egui::Key::J);
+    h.step();
+    let enter = |h: &mut egui_kittest::Harness<'_, SpliceApp>, key: &str| {
+        step_until(h, "the keychain's answer", |a| !a.agent.keys.busy());
+        h.step();
+        h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("assistant-key")));
+        h.step();
+        type_text(h, key);
+        h.get_by_label("Done").click();
+        h.step();
+        step_until(h, "the key", |a| !a.agent.keys.busy());
+        h.step();
+        h.step();
+    };
+    enter(&mut h, "no key");
+    assert!(h.query_by_label_contains("That is no key").is_some() && h.query_by_label("Done").is_some());
+    enter(&mut h, "secret-key");
+    assert!(h.query_by_label("Done").is_none() && h.query_by_label("What should be done?").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn add_one(at: f64) -> (&'static str, Value) {
     ("add_marker", json!({ "at": at, "name": "x" }))
 }

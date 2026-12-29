@@ -336,7 +336,7 @@ pub fn report_text(plan: &Plan, files: &[String]) -> String {
             crate::media::Location::Managed => {
                 "managed copy in Splice's media folder (an uploaded file, not the camera original); the receiving machine needs this file, so copy it with the turnover"
             }
-            crate::media::Location::External => "path recorded in the project (not linked in Splice)",
+            crate::media::Location::External => "file at",
             crate::media::Location::None => "none",
         };
         match (&s.original_path, s.path_rule) {
