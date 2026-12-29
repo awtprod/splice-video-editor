@@ -118,7 +118,7 @@ impl SpliceApp {
         ui.end_row();
     }
 
-    /// The Quality and Sound bit rate rows (H.264 and HEVC).
+    /// The Quality and Sound bit rate rows (H.264, HEVC and AV1).
     pub fn export_quality_rows(&self, ui: &mut Ui, s: &mut ExportSettings) {
         if !uses_rate(&s.preset) {
             return;
@@ -182,7 +182,7 @@ impl SpliceApp {
             browse = ui.button("Browse…").clicked();
         });
         ui.label(
-            RichText::new("Used for H.264 and HEVC exports when this computer has no other encoder for them.")
+            RichText::new("Used for H.264, HEVC and AV1 exports when this computer has no other encoder for them.")
                 .small()
                 .color(theme::MUTED),
         );

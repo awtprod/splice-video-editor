@@ -937,7 +937,7 @@ fn live_file(dir: &Path, session: &str) -> PathBuf {
 static LIVE: std::sync::Mutex<Vec<(PathBuf, std::fs::File)>> = std::sync::Mutex::new(Vec::new());
 
 /// Marks this run as alive in `dir`: other copies of Splice then leave its autosaves alone.
-fn hold_live(dir: &Path) {
+pub(crate) fn hold_live(dir: &Path) {
     let file = live_file(dir, session_id());
     let mut held = LIVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if held.iter().any(|(f, _)| *f == file) {
@@ -955,7 +955,7 @@ fn hold_live(dir: &Path) {
 
 /// Whether another running copy of Splice wrote the autosaves of `session`: its lock is held.
 /// When in doubt (no lock, or it cannot be tried) it is not: the work is offered.
-fn is_live(dir: &Path, session: &str) -> bool {
+pub(crate) fn is_live(dir: &Path, session: &str) -> bool {
     let file = live_file(dir, session);
     if session.is_empty() || file == live_file(dir, session_id()) {
         return false;
@@ -1010,7 +1010,7 @@ pub fn is_own(file: &Path) -> bool {
 }
 
 /// The tag of the run that wrote a recovery file, from its name (see [`autosave_key`]).
-fn tag_of(file: &Path) -> String {
+pub(crate) fn tag_of(file: &Path) -> String {
     let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     stem.rsplit_once('-').map(|(_, tag)| tag.to_owned()).unwrap_or_default()
 }

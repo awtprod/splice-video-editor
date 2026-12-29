@@ -190,6 +190,9 @@ struct State {
     stop: bool,
     /// The worker has returned.
     finished: bool,
+    /// The worker is done with its decoder and lets go of it: it may be in a pool again, or somebody
+    /// else's, before the worker has returned. It is not to be interrupted any more.
+    let_go: bool,
     stats: ReadAheadStats,
     last_error: Option<String>,
     /// Why the file could not be read for the last picture the worker tried for, whoever asked for
@@ -285,6 +288,7 @@ impl ReadAhead {
                 depth: depth.max(1),
                 stop: false,
                 finished: false,
+                let_go: false,
                 stats: ReadAheadStats::default(),
                 last_error: None,
                 failing: None,
@@ -784,6 +788,15 @@ fn run<D: Decoder>(dec: D, source: SourceId, cache: Arc<FrameCache>, shared: Arc
         began: 0,
         shared: shared.clone(),
     };
+    // Said before the decoder goes, however this ends: what is declared last is dropped first.
+    struct LetGo(Arc<Shared>);
+    impl Drop for LetGo {
+        fn drop(&mut self) {
+            self.0.state.lock().unwrap_or_else(|e| e.into_inner()).let_go = true;
+            self.0.ready.notify_all();
+        }
+    }
+    let _let_go = LetGo(shared.clone());
     // The last chunk start prefetched for, so a prefetch is not repeated.
     let mut prefetched: Option<(u64, u64)> = None;
     loop {
@@ -879,9 +892,10 @@ impl Drop for ReadAhead {
         // Give the worker a moment to finish the frame it is on; if it is still inside a
         // decode (a slow or stalled read), abort its I/O through the decoder's interrupt
         // callback so shutdown does not wait out the I/O deadline. An aborted decoder is not
-        // used again (a pool closes it instead of reusing it).
+        // used again (a pool closes it instead of reusing it). One the worker has let go of is left
+        // alone: it may serve somebody else already. (Both are said and done under the lock.)
         let deadline = Instant::now() + Duration::from_millis(100);
-        while !s.finished {
+        while !s.let_go {
             let now = Instant::now();
             if now >= deadline {
                 self.interrupt.abort();

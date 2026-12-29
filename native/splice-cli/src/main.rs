@@ -5,7 +5,7 @@
 //! splice validate <project>                         model checks, then every frame planned as the export would
 //! splice probe <media>                              streams, frame index and colour as JSON
 //! splice render-frame <project> <out.png|.exr|.rgba16f> --at <time>
-//! splice export <project> <out.mov|.mp4|.mxf|.mkv> [--codec prores_hq] [--range <start>:<end>]
+//! splice export <project> <out.mov|.mp4|.mxf|.mkv|.png|.tif|.dpx|.exr> [--codec prores_hq] [--range <start>:<end>]
 //! splice convert <reference.splice.json> <native.json>
 //! splice plan <project> --at <time>                 the frame plan as JSON (tests, debugging)
 //! splice codecs                                     export presets and which encoders this build has
@@ -551,7 +551,7 @@ fn finishing(args: &Args) -> Result<splice_audio::deliver::Finishing, Fail> {
     Ok(f)
 }
 
-/// The user's own FFmpeg for H.264 and HEVC, should no other encoder open: `--ffmpeg PATH`, else
+/// The user's own FFmpeg for H.264, HEVC and AV1, should no other encoder open: `--ffmpeg PATH`, else
 /// the one on PATH.
 fn external(args: &Args, codec: VideoCodec) -> Result<Option<splice_media::external::ExternalFfmpeg>, Fail> {
     use splice_media::external::{ExternalFfmpeg, PROBE_TIMEOUT, find_on_path};
@@ -585,7 +585,11 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
         .map_err(|e| Fail(1, e.message.clone()))?;
     let seq = splice_engine::plan::sequence(project, &sequence)?;
     let finishing = finishing(args)?;
-    let codec_name = args.get("codec").unwrap_or("prores_hq");
+    // (The name of a picture is an image sequence's.)
+    let own = Path::new(out).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
+    let own = if own == "tif" { "tiff" } else { own.as_str() };
+    let picture = splice_media::pictures::Picture::parse(own).map(|_| own);
+    let codec_name = args.get("codec").or(picture).unwrap_or("prores_hq");
     let codec = VideoCodec::parse(codec_name).ok_or_else(|| usage(&format!("unknown codec {codec_name}")))?;
     let mut options = ExportOptions::new(codec);
     options.sequence = sequence;
@@ -602,7 +606,7 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
         .map(|b| b.ok_or_else(|| usage("--audio-bitrate: 32000 to 512000")))
         .transpose()?;
     options.external = external(args, codec)?;
-    options.picture_only = args.flag("no-audio");
+    options.picture_only = args.flag("no-audio") || codec.picture_color().is_some();
     options.alpha = args.flag("alpha");
     options.burn_captions = args.flag("burn-captions");
     options.timecode = !args.flag("no-timecode");
@@ -611,10 +615,10 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
             .ok_or_else(|| usage(&format!("--color-space {c}: source, rec709, pq or hlg")))?;
     }
     if let Some(c) = args.get("container") {
-        options.container = Some(
-            splice_media::encode::Container::of_path(Path::new(&format!("x.{c}")))
-                .ok_or_else(|| usage(&format!("--container {c}: mov, mp4, mxf or mkv")))?,
-        );
+        options.container =
+            Some(splice_media::encode::Container::of_path(Path::new(&format!("x.{c}"))).ok_or_else(|| {
+                usage(&format!("--container {c}: mov, mp4, mxf, mkv, or a picture's (png, tif, dpx, exr)"))
+            })?);
     }
     // Ctrl-C cancels: the export stops before its next frame, removes its partial file and
     // leaves the destination as it was.
@@ -671,11 +675,12 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
             eprintln!("notice: {n}");
         }
         println!(
-            "wrote {out}: {} frames from frame {}, {} ({}), {:.1} s; per frame: render {:.1} ms, planes {:.1} ms, encode {:.1} ms",
+            "wrote {}: {} frames from frame {}, {} ({}), {:.1} s; per frame: render {:.1} ms, planes {:.1} ms, encode {:.1} ms",
+            report.encode.path.display(),
             report.frames,
             report.first,
             report.encode.encoder,
-            report.timecode.as_deref().unwrap_or("no timecode"),
+            report.timecode.as_ref().map_or("no timecode".into(), |tc| format!("starts at {tc}")),
             report.seconds,
             report.render_ms,
             report.planes_ms,
@@ -796,8 +801,8 @@ fn codecs() -> Result<ExitCode, Fail> {
         let codec = VideoCodec::parse(name).expect("preset");
         let p = codec.planar();
         println!(
-            "{name:14} {:?}, {}-bit {} {}",
-            codec,
+            "{name:14} {}, {}-bit {} {}",
+            codec.name(),
             p.depth,
             match (p.log2_chroma_w, p.log2_chroma_h) {
                 (0, 0) => "4:4:4",

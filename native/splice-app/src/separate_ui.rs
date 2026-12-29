@@ -1,9 +1,10 @@
 //! Separated sound ([`crate::separate`]) in the inspector, the clip menu and the Export dialog.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use egui::{RichText, Ui};
-use splice_audio::parts;
+use splice_audio::parts::{self, Heard};
 use splice_model::ClipId;
 use splice_model::edit::project_ops::ClipSound;
 use splice_model::schema::{Clip, Media};
@@ -119,7 +120,9 @@ impl SpliceApp {
     fn separate_state(&mut self, ui: &mut Ui, clip: &Clip) -> Option<Do> {
         let mut ask = None;
         let heard = self.heard_of(clip);
-        let looks: Vec<Option<Option<Arc<Look>>>> = heard.iter().map(|h| self.look_at(h, ui.ctx())).collect();
+        let base = self.doc.base_dir().map(Path::to_path_buf);
+        let looks: Vec<Option<Option<Arc<Look>>>> =
+            heard.iter().map(|h| self.look_at(h, base.as_deref(), ui.ctx())).collect();
         let small = |ui: &mut Ui, text: String, colour| {
             ui.add(egui::Label::new(RichText::new(text).small().color(colour)).wrap());
         };
@@ -176,10 +179,10 @@ impl SpliceApp {
     }
 
     /// What an export with these settings hears of separated clips.
-    fn heard_by_export(&mut self, s: &ExportSettings) -> Arc<Vec<parts::Heard>> {
+    fn heard_by_export(&mut self, s: &ExportSettings) -> Arc<Vec<Heard>> {
         let selection: Vec<ClipId> = self.selection.iter().cloned().collect();
         match crate::export::span_range(self.doc.project(), s.span, &selection) {
-            Ok(range) if s.mixdown.delivery().is_some() => self.heard_in(range),
+            Ok(range) if s.delivery().is_some() => self.heard_in(range),
             _ => Arc::default(),
         }
     }
@@ -188,42 +191,68 @@ impl SpliceApp {
     /// worked out (looks at the disk).
     pub(crate) fn separated_not_ready(&mut self, s: &ExportSettings) -> Vec<Stretch> {
         let heard = self.heard_by_export(s);
-        let find = |m: &Media| self.proxies.view().find(m, self.doc.base_dir()).map(|f| f.path);
+        self.levels_not_ready(&heard, self.doc.base_dir())
+    }
+
+    /// The same for one in the render queue, of its own project.
+    pub(crate) fn job_not_ready(&self, job: &crate::queue::Job) -> Vec<Stretch> {
+        self.levels_not_ready(job.heard(), job.base())
+    }
+
+    /// (A file that is not here is said by the export itself.)
+    fn levels_not_ready(&self, heard: &[Heard], base: Option<&Path>) -> Vec<Stretch> {
+        let find = |m: &Media| self.proxies.view().find(m, base).map(|f| f.path);
         let here = heard.iter().filter(|h| h.levels).filter_map(|h| Some((h.clone(), find(&h.media)?)));
         self.lacking(here.collect())
     }
 
-    /// In the Export dialog: which clips would be heard as they are. Whether that is known.
-    pub(crate) fn separate_export_ui(&mut self, ui: &mut Ui, s: &ExportSettings) -> bool {
-        let heard = self.heard_by_export(s);
-        let mut names: Vec<String> = Vec::new();
-        let mut known = true;
+    /// The names of the files whose sound would be heard as it is, and whether all of that is known yet.
+    pub(crate) fn names_not_ready(
+        &mut self,
+        heard: &[Heard],
+        base: Option<&Path>,
+        ctx: &egui::Context,
+    ) -> (Vec<String>, bool) {
+        let (mut names, mut known) = (Vec::new(), true);
         for h in heard.iter().filter(|h| h.levels) {
-            match self.look_at(h, ui.ctx()) {
+            match self.look_at(h, base, ctx) {
                 None => known = false,
                 Some(Some(l)) if !names.contains(&h.media.name) && l.missing(h).0 > 0 => {
                     names.push(h.media.name.clone());
                 }
-                // (A file that is not here is said by the export itself.)
                 _ => {}
             }
         }
+        (names, known)
+    }
+
+    /// In the Export dialog: which clips would be heard as they are. Whether that is known.
+    pub(crate) fn separate_export_ui(&mut self, ui: &mut Ui, s: &ExportSettings) -> bool {
+        let (heard, base) = (self.heard_by_export(s), self.doc.base_dir().map(Path::to_path_buf));
+        let not_ready = self.names_not_ready(&heard, base.as_deref(), ui.ctx());
         if let Some((what, done)) = self.separate.progress() {
             ui.label(RichText::new(format!("{what}: {:.0} %", done * 100.0)).color(theme::MUTED));
         }
-        if let Some(what) = parts::said_not_ready(&names) {
-            ui.horizontal_wrapped(|ui| {
-                ui.colored_label(theme::WARN, what);
-                if !self.separate.busy() && ui.button("Work it out").clicked() {
-                    let selection: Vec<ClipId> = self.selection.iter().cloned().collect();
-                    let range = crate::export::span_range(self.doc.project(), s.span, &selection).ok().flatten();
-                    self.pending.push(Command::Separate(Do::WorkHeard(range)));
-                }
-            });
+        if not_ready_ui(ui, &not_ready, self.separate.busy()) {
+            let selection: Vec<ClipId> = self.selection.iter().cloned().collect();
+            let range = crate::export::span_range(self.doc.project(), s.span, &selection).ok().flatten();
+            self.pending.push(Command::Separate(Do::WorkHeard(range)));
         }
-        if !known {
-            ui.label(RichText::new("Looking whether the separated sound is there…").color(theme::MUTED));
-        }
-        known
+        not_ready.1
     }
+}
+
+/// Says which files' separated sound an export lacks (`names_not_ready`). Whether that is to be worked out.
+pub(crate) fn not_ready_ui(ui: &mut Ui, (names, known): &(Vec<String>, bool), busy: bool) -> bool {
+    let mut asked = false;
+    if let Some(what) = parts::said_not_ready(names) {
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(theme::WARN, what);
+            asked = !busy && ui.button("Work it out").clicked();
+        });
+    }
+    if !known {
+        ui.label(RichText::new("Looking whether the separated sound is there…").color(theme::MUTED));
+    }
+    asked
 }

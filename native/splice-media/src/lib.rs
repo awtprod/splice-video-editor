@@ -40,6 +40,7 @@ pub mod index_cache;
 mod input;
 mod mov;
 mod mxf;
+pub mod pictures;
 pub mod place;
 pub mod pool;
 pub mod proxy;

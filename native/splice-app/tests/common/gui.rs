@@ -39,6 +39,11 @@ fn shared_gpu() -> Result<Arc<Gpu>, String> {
 
 /// The software GPU and an application using it, or `None` (with a note) when there is none.
 pub fn gpu_app(dir: &Path) -> Option<(SpliceApp, egui_wgpu::RenderState)> {
+    gpu_app_started(dir, true)
+}
+
+/// [`gpu_app`], which looks for what earlier runs left behind unless `no_recovery`.
+pub fn gpu_app_started(dir: &Path, no_recovery: bool) -> Option<(SpliceApp, egui_wgpu::RenderState)> {
     let gpu = match shared_gpu() {
         Ok(g) => g,
         Err(e) => {
@@ -54,7 +59,7 @@ pub fn gpu_app(dir: &Path) -> Option<(SpliceApp, egui_wgpu::RenderState)> {
     let rs =
         egui_kittest::wgpu::create_render_state(GpuContext::wgpu_setup(&gpu), egui_wgpu::RendererOptions::PREDICTABLE);
     let ctx = GpuContext::new(gpu, rs.clone());
-    Some((super::app_with(dir, Some(ctx)), rs))
+    Some((super::app_started(dir, Some(ctx), no_recovery), rs))
 }
 
 /// A harness running `app`. Screenshots render on `rs`, or else on the process's one GPU (never

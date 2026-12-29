@@ -284,6 +284,7 @@ impl SpliceApp {
             self.bins.renaming = Some((m.id.clone(), m.name.clone()));
             ui.close();
         }
+        self.subclip_media_menu(ui, m);
         if ui.button("Relink…").clicked() {
             self.open_file_dialog(crate::dialogs::Purpose::Relink(m.id.clone()));
             ui.close();
@@ -1111,6 +1112,7 @@ impl SpliceApp {
             self.inspector.clip = None;
         }
         self.sound_ui(ui, &clip);
+        self.follow_ui(ui, &id, None);
         if ui.button("Reset position").clicked() {
             self.pending.push(Command::ResetPosition(id.clone()));
             self.inspector.clip = None;

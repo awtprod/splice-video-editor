@@ -15,6 +15,7 @@ use crate::separate_ui::{megabytes, part_name};
 pub(super) fn offered(what: &Do) -> Offer {
     match what {
         Do::Into(..) | Do::Set(_) | Do::Work(_) | Do::WorkHeard(_) => Offer::Tool("separate_sound"),
+        Do::WorkQueued(_) => Offer::Tool("render_queue"),
         Do::Stop => ENDS,
         Do::Clear(_) | Do::ClearAll => {
             Offer::No("frees disk space by deleting what other projects may use too: the user's to say")

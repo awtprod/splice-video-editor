@@ -37,6 +37,8 @@ pub enum Do {
     /// The same for what a mix of this range hears at another level than 0 dB (`None`: all of it). A clip
     /// whose file is not here is left out.
     WorkHeard(Range),
+    /// The same for what an export in the render queue hears of its own project (its number).
+    WorkQueued(u64),
     /// Stop working. What is done is kept.
     Stop,
     /// Delete the parts of what this clip plays,
@@ -472,8 +474,14 @@ impl SpliceApp {
             Do::WorkHeard(range) => {
                 let mut heard = parts::heard(self.doc.project(), range).map_err(|e| e.to_string())?;
                 heard.retain(|h| h.levels);
-                let heard = self.files_of(heard)?;
+                let heard = self.files_of(heard, self.doc.base_dir())?;
                 self.begin_with_packs(heard, Do::WorkHeard(range))
+            }
+            Do::WorkQueued(id) => {
+                let job =
+                    self.queue.jobs.iter().find(|j| j.id == id).ok_or("That export is not in the queue any more.")?;
+                let heard = job.heard().iter().filter(|h| h.levels).cloned().collect();
+                self.begin_with_packs(self.files_of(heard, job.base())?, Do::WorkQueued(id))
             }
             Do::Stop => {
                 if self.separate.busy() {
@@ -546,14 +554,15 @@ impl SpliceApp {
     /// What clips hear as they are given here, and the files that is in; and the names of files that are not
     /// here, unless it is all of them.
     pub(crate) fn heard_files(&self, clips: &[Clip]) -> Result<(Vec<Stretch>, Vec<String>), String> {
-        self.files_of(parts::heard_by(self.doc.project(), clips).map_err(|e| e.to_string())?)
+        self.files_of(parts::heard_by(self.doc.project(), clips).map_err(|e| e.to_string())?, self.doc.base_dir())
     }
 
-    fn files_of(&self, heard: Vec<Heard>) -> Result<(Vec<Stretch>, Vec<String>), String> {
+    /// `base`: the folder relative names are against.
+    fn files_of(&self, heard: Vec<Heard>, base: Option<&Path>) -> Result<(Vec<Stretch>, Vec<String>), String> {
         let mut files: HashMap<String, Option<PathBuf>> = HashMap::new();
         let (mut here, mut gone) = (Vec::new(), Vec::new());
         for h in heard {
-            let find = |m: &Media| self.proxies.view().find(m, self.doc.base_dir()).map(|f| f.path);
+            let find = |m: &Media| self.proxies.view().find(m, base).map(|f| f.path);
             match files.entry(h.media.id.to_string()).or_insert_with(|| find(&h.media)) {
                 Some(f) => here.push((h, f.clone())),
                 None if gone.contains(&h.media.name) => {}
@@ -652,8 +661,9 @@ impl SpliceApp {
     }
 
     /// What is there of a stretch's file, as it was last seen (`None`: not known yet; `Some(None)`: no file).
-    pub(crate) fn look_at(&mut self, h: &Heard, ctx: &egui::Context) -> Option<Option<Arc<Look>>> {
-        let Some(file) = self.media_files.file(&h.media, self.doc.base_dir())? else { return Some(None) };
+    /// `base`: the folder relative names are against.
+    pub(crate) fn look_at(&mut self, h: &Heard, base: Option<&Path>, ctx: &egui::Context) -> Option<Option<Arc<Look>>> {
+        let Some(file) = self.media_files.file(&h.media, base)? else { return Some(None) };
         self.separate.looks.at((file.path, h.picture(), h.into), ctx)
     }
 

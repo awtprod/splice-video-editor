@@ -68,7 +68,7 @@ impl TrackPlan {
         pose.only(self.scale, self.rotation)
     }
 
-    fn of(target: Target, nth: Option<usize>, t: &Track, time: Time, pick: Pick) -> TrackPlan {
+    pub(crate) fn of(target: Target, nth: Option<usize>, t: &Track, time: Time, pick: Pick) -> TrackPlan {
         TrackPlan {
             target,
             nth,
@@ -598,6 +598,7 @@ fn follow(
                 rotation: None,
                 runs,
                 moved: None,
+                id: None,
                 extra: Default::default(),
             });
         }

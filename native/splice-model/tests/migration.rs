@@ -3,7 +3,9 @@
 //! exact ones.
 
 use serde_json::{Value, json};
-use splice_model::migrate::{ImportOptions, export_reference, import_reference, open_any, open_native, save_native};
+use splice_model::migrate::{
+    ImportOptions, export_reference, import_reference, is_newer, open_any, open_native, save_native,
+};
 use splice_model::{Code, FrameRate, Time};
 
 fn project(fps: f64) -> Value {
@@ -163,7 +165,6 @@ fn native_versions_and_the_migration_chain() {
     assert_eq!(open_native(&with(&value, json!(1))).unwrap(), imported.project);
     for (version, message) in [
         (json!(0), "schemaVersion 0 is not a project format (formats start at 1)."),
-        (json!(3), "This project was saved by a newer Splice (format 3)."),
         (json!(4_294_967_297u64), "schemaVersion 4294967297 is not a project format number."),
         (json!(1.5), "schemaVersion 1.5 is not a project format number."),
         (json!("1"), "schemaVersion \"1\" is not a project format number."),
@@ -171,6 +172,9 @@ fn native_versions_and_the_migration_chain() {
         let error = open_native(&with(&value, version)).unwrap_err();
         assert_eq!((error.code, error.message.as_str()), (Code::Unreadable, message));
     }
+    let error = open_native(&with(&value, json!(3))).unwrap_err();
+    assert_eq!(error.code, Code::NewerProject);
+    assert_eq!(error.message, "This project was saved by a newer Splice (format 3). Update Splice to open it.");
     // A reference-shaped file with a stray schemaVersion is read as a reference project, and says so.
     let mut reference = project(25.0);
     reference["schemaVersion"] = json!(7);
@@ -362,4 +366,45 @@ fn a_clip_ending_at_24_hours_stays_within_them() {
     assert!(c.end() <= Time::from_secs(86_400), "ends at {}", c.end());
     let native = save_native(&imported.project);
     open_native(&native).expect("the migrated project opens again");
+}
+
+/// A saved project says which Splice wrote it. One that cannot be read is called damaged only when
+/// no newer Splice made it: the next one to get something new says so.
+#[test]
+fn a_project_of_a_newer_splice_says_so() {
+    let now = env!("CARGO_PKG_VERSION");
+    let imported = import_reference(&project(25.0), ImportOptions::default()).unwrap();
+    let text = save_native(&imported.project);
+    let mut value: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["writtenBy"], now);
+    // It is said of the file, and is no part of the project.
+    let opened = open_native(&text).unwrap();
+    assert_eq!(opened, imported.project);
+    assert!(!opened.extra.contains_key("writtenBy"));
+
+    // Readable: opened, whatever wrote it. Something this one does not know: said by whom.
+    let mut by = |version: &str, motion: Value| {
+        value["writtenBy"] = version.into();
+        value["clips"][0]["transitionStyle"] = json!({"motion": motion});
+        open_native(&value.to_string())
+    };
+    assert!(by("99.0.0", Value::Null).is_ok());
+    let error = by("99.0.0", json!("teleport")).unwrap_err();
+    assert_eq!(error.code, Code::NewerProject);
+    let said = format!(
+        "This project was made with a newer Splice (99.0.0) and uses something this one ({now}) does not have."
+    );
+    assert!(error.message.starts_with(&said), "{}", error.message);
+    for older in [now, "0.1.0", "", "next"] {
+        let error = by(older, json!("teleport")).unwrap_err();
+        assert!(error.code != Code::NewerProject && !error.message.contains("newer"), "{older}: {}", error.message);
+    }
+
+    let (numbers, _) = now.split_once('-').unwrap_or((now, ""));
+    let major: u64 = numbers.split('.').next().unwrap().parse().unwrap();
+    assert!(is_newer(&format!("{}.0.0-alpha.1", major + 1)) && is_newer("99.0.0"));
+    if now.contains('-') {
+        assert!(is_newer(numbers) && is_newer(&format!("{numbers}-beta.1")) && is_newer(&format!("{now}.1")));
+    }
+    assert!(!is_newer(now) && !is_newer("0.0.1") && !is_newer("0.1.0-alpha.9") && !is_newer("1") && !is_newer("a.b.c"));
 }

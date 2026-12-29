@@ -42,6 +42,7 @@ pub struct State {
 }
 
 /// A change to one transition.
+#[allow(clippy::large_enum_variant)] // (There is one at a time.)
 #[derive(Clone, Debug, PartialEq)]
 pub enum TransitionEdit {
     /// A picture transition's type.
@@ -165,7 +166,18 @@ fn room_text(p: &ValidProject, clip: &Clip) -> String {
 
 /// Adds a transition of `kind` at the cut nearest `at` on `track`: [`DEFAULT_LENGTH`] long and
 /// centred, or what the unused footage allows. Returns its length in frames.
-fn add(p: &ValidProject, ctx: Ctx, (track, at): (TrackRef, Time), kind: &Transition, frames: &mut i64) -> Outcome {
+fn add(p: &ValidProject, ctx: Ctx, at: (TrackRef, Time), kind: &Transition, frames: &mut i64) -> Outcome {
+    add_styled(p, ctx, at, (kind, None), frames)
+}
+
+/// The same with a look.
+fn add_styled(
+    p: &ValidProject,
+    ctx: Ctx,
+    (track, at): (TrackRef, Time),
+    (kind, style): (&Transition, Option<&TransitionStyle>),
+    frames: &mut i64,
+) -> Outcome {
     let audio = track.is_audio();
     let made;
     let next = if *kind == Transition::Fade {
@@ -182,6 +194,7 @@ fn add(p: &ValidProject, ctx: Ctx, (track, at): (TrackRef, Time), kind: &Transit
         let lead = if ops::clip_before(p, clip).is_some() { (n / 2).min(room(p, clip).0) } else { 0 };
         let patch = ClipPatch {
             transition: Some(Transition::Fade),
+            transition_style: style.cloned(),
             transition_duration: Some(p.frame_rate.frames(n)),
             transition_before: Some(p.frame_rate.frames(lead)),
             ..Default::default()
@@ -199,10 +212,11 @@ fn add(p: &ValidProject, ctx: Ctx, (track, at): (TrackRef, Time), kind: &Transit
         let Some((next, info)) = r else { return Ok(None) };
         made = info.id;
         *frames = info.frames;
-        if *kind == Transition::Dissolve {
+        if *kind == Transition::Dissolve && style.is_none() {
             Some(next)
         } else {
-            let patch = ClipPatch { transition: Some(kind.clone()), ..Default::default() };
+            let patch =
+                ClipPatch { transition: Some(kind.clone()), transition_style: style.cloned(), ..Default::default() };
             ops::update_clip(&next, &made, &patch, ctx)?.or(Some(next))
         }
     };
@@ -260,6 +274,7 @@ fn change(p: &ValidProject, ctx: Ctx, id: &ClipId, edit: &TransitionEdit) -> Out
                 return Err(refuse("A sound has no wipe: choose a crossfade or a dip."));
             }
             crate::transition_look::allowed(style).map_err(refuse)?;
+            crate::transition_look::has_picture(p, k, style).map_err(refuse)?;
             let made = match now {
                 Some(_) => None,
                 None => add(p, ctx, (clip.track, clip.start), k, &mut 0)?,
@@ -705,6 +720,11 @@ impl SpliceApp {
     }
 
     fn transition_choices(&mut self, ui: &mut Ui, choices: Vec<Choice>) {
+        let cut = choices.iter().find_map(|(item, _)| match &item.command {
+            Command::EditTransition(id, TransitionEdit::Kind(_) | TransitionEdit::Style(..))
+            | Command::AddTransition(id, _) => Some(id.clone()),
+            _ => None,
+        });
         for (item, why) in choices {
             let r = ui.add_enabled(why.is_none(), egui::Button::selectable(item.current, &item.label));
             let r = match why {
@@ -714,6 +734,12 @@ impl SpliceApp {
             if r.clicked() {
                 self.pending.push(item.command);
                 ui.close();
+            }
+        }
+        if cut.is_some() && ui.button("More transitions…").clicked() {
+            ui.close();
+            if let Err(e) = self.ask_transition(cut) {
+                self.notify_error(e);
             }
         }
     }
@@ -745,13 +771,22 @@ impl SpliceApp {
     /// Adds a transition of `kind` at the cut clip `id` starts on (one edit).
     pub fn add_transition(&mut self, id: &ClipId, kind: &Transition) -> Result<(), String> {
         let (track, at) = self.doc.project().clip(id).map(|c| (c.track, c.start)).ok_or("That clip is gone.")?;
-        self.add_transition_at(track, at, kind)
+        self.add_transition_at(track, at, (kind, None))
     }
 
     /// Ctrl+D (picture) and Ctrl+Shift+D (sound): the default transition at the cut nearest the
     /// playhead, on the selected clip's track (the sound linked to a selected picture), else the
     /// first.
+    /// It is a cross dissolve unless another was chosen in the gallery ([`crate::transition_gallery`]).
     pub fn default_transition(&mut self, audio: bool) -> Result<(), String> {
+        let track = self.transition_track(audio)?;
+        let chosen = if audio { Default::default() } else { self.prefs.default_transition.clone() };
+        let style = Some(&chosen.style).filter(|s| **s != TransitionStyle::default());
+        self.add_transition_at(track, self.doc.editor.time, (&chosen.kind, style))
+    }
+
+    /// The track the default transition goes on.
+    pub(crate) fn transition_track(&self, audio: bool) -> Result<TrackRef, String> {
         let p = self.doc.project().clone();
         let mut chosen: Vec<TrackRef> = Vec::new();
         for c in self.selection.iter().filter_map(|id| p.clip(id)) {
@@ -759,13 +794,17 @@ impl SpliceApp {
             chosen.extend(c.link_group.iter().flat_map(|g| p.clips.in_group(g)).map(|c| c.track));
         }
         let first = if audio { TrackRef::audio(1) } else { TrackRef::video(1) };
-        let track = chosen.into_iter().find(|t| t.is_audio() == audio).or(first).ok_or("There is no such track.")?;
-        self.add_transition_at(track, self.doc.editor.time, &Transition::Dissolve)
+        chosen.into_iter().find(|t| t.is_audio() == audio).or(first).ok_or_else(|| "There is no such track.".into())
     }
 
-    fn add_transition_at(&mut self, track: TrackRef, at: Time, kind: &Transition) -> Result<(), String> {
+    fn add_transition_at(
+        &mut self,
+        track: TrackRef,
+        at: Time,
+        (kind, style): (&Transition, Option<&TransitionStyle>),
+    ) -> Result<(), String> {
         let mut frames = 0;
-        let changed = self.edit_sound(|p, c, _| add(p, c, (track, at), kind, &mut frames))?;
+        let changed = self.edit_sound(|p, c, _| add_styled(p, c, (track, at), (kind, style), &mut frames))?;
         let rate = self.doc.project().frame_rate;
         if changed && *kind != Transition::Fade && frames < rate.frame_round(DEFAULT_LENGTH) {
             self.notify(format!(
@@ -822,7 +861,7 @@ impl SpliceApp {
         }
         egui::Grid::new("transition").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             if s.look != Look::Imported && !audio {
-                edits.extend(crate::transition_look::rows(ui, &s));
+                edits.extend(crate::transition_look::rows(ui, &s, &p));
             }
             if s.look != Look::Imported && clip.kind != ClipKind::Title && (audio || self.sounds(&clip)) {
                 let l = ui.label(if audio { "Type" } else { "Its sound" });
@@ -883,8 +922,15 @@ impl SpliceApp {
             ui.add(egui::Label::new(RichText::new(note).color(theme::WARN)).wrap());
         }
         ui.add_space(4.0);
-        if ui.button("Remove transition").on_hover_text("Delete").clicked() {
-            edits.push(TransitionEdit::Remove);
+        let mut more = false;
+        ui.horizontal(|ui| {
+            if ui.button("Remove transition").on_hover_text("Delete").clicked() {
+                edits.push(TransitionEdit::Remove);
+            }
+            more = !audio && s.look != Look::Imported && ui.button("Gallery…").on_hover_text("See them move").clicked();
+        });
+        if let Some(Err(e)) = more.then(|| self.ask_transition(Some(id.clone()))) {
+            self.notify_error(e);
         }
         self.pending.extend(edits.into_iter().map(|e| Command::EditTransition(id.clone(), e)));
         true
@@ -951,7 +997,9 @@ fn paint(p: &egui::Painter, b: Rect, s: &Shown, selected: bool, hovered: bool) {
     let line = Stroke::new(1.2, Color32::from_white_alpha(170));
     let dark = Color32::from_black_alpha(110);
     let inner = p.with_clip_rect(i.intersect(p.clip_rect()));
+    let own = s.style.motion.as_deref().filter(|_| matches!(s.look, Look::Dissolve | Look::Wipe));
     match s.look {
+        _ if crate::transition_look::mark(&inner, i, own, line, dark) => {}
         Look::Dissolve => {
             inner.add(Shape::convex_polygon(
                 vec![i.left_bottom(), i.right_top(), i.right_bottom()],

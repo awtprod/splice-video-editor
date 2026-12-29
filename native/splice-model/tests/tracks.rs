@@ -31,6 +31,7 @@ fn hand(frames: i64) -> Track {
         scale: Some(true),
         rotation: None,
         moved: None,
+        id: None,
         runs: vec![Run { anchor: [0.4, 0.5], path }],
         extra: Default::default(),
     }
@@ -65,6 +66,11 @@ const BOTH: [Target; 2] = [Target::Mask(0), Target::Window(3)];
 
 fn tracks(c: &Clip) -> [Option<Track>; 2] {
     BOTH.map(|t| t.of(c).and_then(|m| m.track.clone()))
+}
+
+/// Without their numbers, which edits give them (`follow.rs`).
+fn bare(c: &Clip) -> [Option<Track>; 2] {
+    tracks(c).map(|t| t.map(|t| Track { id: None, ..t }))
 }
 
 #[test]
@@ -162,6 +168,7 @@ fn a_track_has_only_so_many_samples_in_all() {
             scale: None,
             rotation: None,
             moved: None,
+            id: None,
             runs: runs.into(),
             extra: Default::default()
         }))
@@ -180,7 +187,7 @@ fn edits_of_the_clip_leave_them_as_they_were() {
     let right = ops::split_clip_at(&p, &mut left, two, &p, &mut Ids::default()).unwrap().unwrap();
     assert_eq!((tracks(&left), tracks(&right)), (was.clone(), was.clone()), "split");
     let fast = ops::set_clip_speed(&p, "a", 2.0, CTX).unwrap().unwrap();
-    assert_eq!(tracks(fast.clip("a").unwrap()), was, "sped up");
+    assert_eq!(bare(fast.clip("a").unwrap()), was, "sped up");
 }
 
 #[test]
@@ -191,7 +198,7 @@ fn a_track_is_pasted_only_on_the_same_files_picture() {
     let to = ["b", "c", "d"].map(ClipId::from);
     let what = Attributes { colour: true, effects: true, ..Default::default() };
     let pasted = paste_attributes(&p, &set, &to, what, CTX).unwrap().unwrap();
-    let of = |p: &Project, id: &str| tracks(p.clip(id).unwrap());
+    let of = |p: &Project, id: &str| bare(p.clip(id).unwrap());
     assert_eq!(of(&pasted, "b"), was);
     assert_eq!(of(&pasted, "c"), was, "a part of the same file");
     assert_eq!(of(&pasted, "d"), [None, None], "another file");

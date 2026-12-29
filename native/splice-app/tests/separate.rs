@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use common::gui::{gpu_app, harness, press, shoot, step_until, type_text};
-use common::stand::{Form, Says, Stand, did, talk_to, told, try_call, until_idle};
+use common::gui::{gpu_app, gpu_app_started, harness, press, shoot, step_until, type_text};
+use common::stand::{Form, Says, Stand, call, did, talk_to, told, try_call, until_idle};
 use egui::accesskit::Role;
 use egui::{Key, Modifiers};
 use egui_kittest::Harness;
@@ -17,9 +17,11 @@ use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use serde_json::json;
 use splice_app::app::SpliceApp;
 use splice_app::commands::{Command, SelectMode, SoundTarget};
-use splice_app::export::{ExportSettings, Mixdown};
+use splice_app::export::{ExportSettings, Mixdown, Span};
+use splice_app::queue::State;
 use splice_app::separate::Do;
 use splice_model::edit::ops::PlaceMode;
+use splice_model::edit::subclips::Subclip;
 use splice_model::separate::{Separate, SeparateInto};
 use splice_model::{ClipId, FrameRate, Time};
 use splice_models::packs::named;
@@ -387,9 +389,101 @@ fn a_nested_sequence_is_opened_to_separate_what_is_in_it() {
     let e = try_call(&mut app, "export_video", &args).unwrap_err();
     assert!(e.contains(&format!("First call separate_sound with these clips: {}.", ids[0])), "{e}");
     assert!(app.queue.jobs.is_empty() && !e.contains("nested"), "{e}");
+    // Pictures have no sound to lack.
+    try_call(&mut app, "export_video", &json!({ "format": "png", "path": dir.join("pictures") })).unwrap();
     args["as_recorded"] = json!(true);
     try_call(&mut app, "export_video", &args).unwrap();
-    assert_eq!(app.queue.jobs.len(), 1);
+    assert_eq!(app.queue.jobs.len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Exports left from last time are of another project than the open one: what they would hear as it was
+/// recorded, of a subclip here, is said before they start, and can be worked out for them.
+#[test]
+fn an_export_left_from_last_time_is_looked_at_by_its_own_project() {
+    let Some((mut h, dir, _)) = with_sound("separate-kept", TONE) else { return };
+    put(&dir, "voice");
+    let app = h.state_mut();
+    let of = common::media_id(app, &dir.join("sound.wav"));
+    let range = (Time::from_secs(10), Time::from_secs(13));
+    let make = Subclip { of, range, name: Some("Answer".into()), bin: None, restricted: true };
+    app.run(Command::Subclip(splice_app::subclips::Do::Make(make))).unwrap();
+    let answer = app.doc.project().media.iter().find(|m| m.name == "Answer").unwrap().id.clone();
+    app.run(Command::OpenSource(answer.clone())).unwrap();
+    app.run(Command::Seek(Time::from_secs(25))).unwrap();
+    app.run(Command::Place(PlaceMode::Overwrite)).unwrap();
+    let id = app.doc.project().clips.iter().find(|c| c.media_id.as_ref() == Some(&answer)).unwrap().id.clone();
+    let mut voice = Separate::new(SeparateInto::Voice);
+    voice.set_level("rest", -60.0);
+    app.run(Command::Separate(Do::Set(vec![(id, Some(voice))]))).unwrap();
+    call(app, "set_marks", json!({ "in": 26, "out": 27 }));
+    let mut film = ExportSettings::new("film", &dir);
+    film.preset = "prores_proxy".into();
+    let pictures = ExportSettings {
+        preset: "png".into(),
+        span: Span::InOut,
+        path: dir.join("pictures.png"),
+        ..ExportSettings::new("pictures", &dir)
+    };
+    app.queue_export(film).unwrap();
+    app.queue_export(pictures).unwrap();
+    let kept = |dir: &Path| std::fs::read_dir(dir.join("config/queue")).map_or(0, |f| f.count());
+    step_until(&mut h, "both are written down", |_| kept(&dir) >= 2);
+    // (A crash: nothing of what closing does is done.)
+    if let Some(e) = &h.state().export {
+        e.cancel();
+    }
+    std::mem::forget(h.state_mut().export.take());
+    drop(h);
+
+    let next = |h: Option<H>| {
+        drop(h);
+        let (mut app, rs) = gpu_app_started(&dir, false).unwrap();
+        app.separate.net = shares;
+        let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+        step_until(&mut h, "they are read", |a| a.queue.jobs.len() == 2);
+        h
+    };
+    let mut h = next(None);
+    assert!(h.state().doc.project().media.is_empty(), "another project is open");
+    until_label(&mut h, "The separated sound of “sound.wav” is not all worked out", true);
+    until_label(&mut h, "Looking whether", false);
+    assert_eq!(h.query_all_by_label_contains("The separated sound of").count(), 1, "the pictures have none");
+    shoot(&mut h, "separate-03-left-from-last-time");
+    // The assistant does not start it so by mistake either.
+    let film = h.state().queue.jobs[0].id;
+    let start = json!({ "action": "start", "export": film });
+    let e = try_call(h.state_mut(), "render_queue", &start).unwrap_err();
+    assert!(e.contains("Not started") && e.contains("render_queue with separate"), "{e}");
+    click(&mut h, "Work it out");
+    parts_worked_out(&mut h);
+    until_label(&mut h, "The separated sound of", false);
+    // 10 s to 13 s of the file, with five more on each side: the first two blocks.
+    let made = parts_in(&dir);
+    assert!(made.len() == 1 && made[0].1 == 2, "{made:?}");
+
+    // It can have it worked out too, and starts it then.
+    h.state_mut().run(Command::Separate(Do::ClearAll)).unwrap();
+    until_label(&mut h, "The separated sound of “sound.wav” is not all worked out", true);
+    let queue = |a| Says::Answer("", vec![("render_queue", a)]);
+    let separate = queue(json!({ "action": "separate", "export": film }));
+    let stand = Stand::start(Form::Claude, vec![separate, queue(start), Says::Answer("Done.", vec![])]);
+    talk_to(h.state_mut(), &stand, Form::Claude);
+    h.state_mut().tell_assistant("make the film from last time", false).unwrap();
+    let asked = until_idle(&mut h);
+    assert!(asked[0].contains("Work out the separated sound of the export of"), "{asked:?}");
+    assert!(did(&stand, 0, 0).contains("true") && did(&stand, 1, 0).contains("\"done\":1"));
+    step_until(&mut h, "the film", |a| matches!(a.queue.jobs[0].state, State::Done(..)));
+    let State::Done(_, warnings) = &h.state().queue.jobs[0].state else { unreachable!() };
+    assert!(!warnings.iter().any(|w| w.contains("separated")), "{warnings:?}");
+    let level = |from: &str, to: &str| {
+        let film = dir.join("film.mov");
+        let args = ["-v", "error", "-ss", from, "-to", to, "-i", film.to_str().unwrap(), "-vn", "-f", "f32le", "-"];
+        let raw = splice_testmedia::ffmpeg_output(&args);
+        raw.as_chunks::<4>().0.iter().map(|b| f64::from(f32::from_le_bytes(*b)).powi(2)).sum::<f64>()
+    };
+    // (The voice is half of the sound, and the rest is silent.)
+    near(10.0 * (level("25.5", "27.5") / level("5", "7")).log10(), 20.0 * 0.501f64.log10());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -74,6 +74,13 @@ pub fn layer_affine(iw: u32, ih: u32, par: f64, w: u32, h: u32, t: &TransformVal
     placed.then(output_map(w, h, ow, oh))
 }
 
+/// The map from source pixels to the sequence's for a picture that goes along with something
+/// ([`crate::follow`]): not to whole pixels, as [`layer_affine`] puts one that the user placed.
+pub fn moved_affine(iw: u32, ih: u32, par: f64, w: u32, h: u32, t: &TransformValues) -> Affine {
+    let (fw, fh, px, py) = fit(iw, ih, par, w, h);
+    Affine::scale(fw / f64::from(iw), fh / f64::from(ih)).then(Affine::translate(px, py)).then(title_affine(w, h, t))
+}
+
 /// Where a title's frame lands in the sequence's: scaled and turned about its centre, then moved.
 /// Not to whole pixels, as a picture is: slow type that steps is seen to.
 pub fn title_affine(w: u32, h: u32, t: &TransformValues) -> Affine {

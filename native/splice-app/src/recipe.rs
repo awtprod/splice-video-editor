@@ -1,7 +1,7 @@
 //! What an export is made of beyond its format: how good the picture is, how many bits the sound
 //! gets, the ready-made presets, and how large the file will be.
 //!
-//! * H.264 and HEVC take a constant quality in plain words ([`VideoRate::High`], `Standard`,
+//! * H.264, HEVC and AV1 take a constant quality in plain words ([`VideoRate::High`], `Standard`,
 //!   `Small`: the same look whatever the picture, the size unknown until it is made) or a bit
 //!   rate (the size known, the look not).
 //! * [`PRESETS`] fill in the format, the size, the picture's rate and the sound's; everything
@@ -14,7 +14,7 @@ use splice_model::ValidProject;
 
 use crate::export::ExportSettings;
 
-/// How an H.264 or HEVC picture is encoded.
+/// How an H.264, HEVC or AV1 picture is encoded.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum VideoRate {
@@ -33,6 +33,15 @@ impl VideoRate {
     /// The quantizer for constant quality (as x264's CRF; `None`: a bit rate). Standard is what
     /// Splice has always written.
     pub fn quality(self, codec: VideoCodec) -> Option<u32> {
+        if let VideoCodec::Av1 { .. } = codec {
+            // (Its scale is another: 30 looks as 20 does in H.264.)
+            return Some(match self {
+                VideoRate::High => 24,
+                VideoRate::Standard => 30,
+                VideoRate::Small => 40,
+                VideoRate::Bits(_) => return None,
+            });
+        }
         let h264 = matches!(codec, VideoCodec::H264(_));
         Some(match self {
             VideoRate::High => 18 + if h264 { 0 } else { 2 },

@@ -28,9 +28,11 @@ pub struct PlaneFormat {
     pub log2_chroma_h: u8,
     pub depth: u8,
     pub alpha: bool,
+    /// Linear light as half floats (R'G'B' only: the light a composite holds, premultiplied).
+    pub float: bool,
 }
 
-/// Integer Y'CbCr(A) planes read back from the GPU: each sample a `u16` code (the low `depth`
+/// Integer Y'CbCr(A) planes, or G, B, R(, A) ones ([`Matrix::Rgb`]), read back from the GPU: each sample a `u16` code (the low `depth`
 /// bits), row-major without padding.
 pub struct Planes {
     pub width: u32,
@@ -80,10 +82,12 @@ pub struct Canvas {
     tex_layout: wgpu::BindGroupLayout,
     enc_layout: wgpu::BindGroupLayout,
     /// Y'(A) and C'bC'r pipelines per (alpha, chroma subsampling) key.
-    encode: std::collections::HashMap<(bool, u8, u8, bool), wgpu::RenderPipeline>,
+    encode: std::collections::HashMap<(bool, u8, u8, bool, Option<bool>), wgpu::RenderPipeline>,
     enc_pipeline_layout: wgpu::PipelineLayout,
     /// A moving edge between two composites.
     sweep: crate::sweep::Sweep,
+    /// The other ways from one composite to another.
+    pub(crate) passage: crate::passage::Passage,
     /// Composite → 16-bit R'G'B'A frame, [from linear light, from the signal].
     to_frame: [wgpu::RenderPipeline; 2],
     /// Textures of frames made by [`Canvas::to_frame`], reused once those frames drop.
@@ -260,6 +264,7 @@ impl Canvas {
         };
         Canvas {
             sweep: crate::sweep::Sweep::new(gpu),
+            passage: crate::passage::Passage::new(gpu),
             to_frame: [to_frame(true), to_frame(false)],
             frames: Default::default(),
             mix,
@@ -467,8 +472,13 @@ impl Canvas {
         gpu.submit([encoder.finish()])
     }
 
-    fn encode_pipeline(&mut self, gpu: &Gpu, alpha: bool, lw: u8, lh: u8, chroma: bool) -> &wgpu::RenderPipeline {
-        let key = (alpha, lw, lh, chroma);
+    fn encode_pipeline(
+        &mut self,
+        gpu: &Gpu,
+        (alpha, lw, lh, chroma): (bool, u8, u8, bool),
+        rgb: Option<bool>,
+    ) -> &wgpu::RenderPipeline {
+        let key = (alpha, lw, lh, chroma, rgb);
         if !self.encode.contains_key(&key) {
             let mut body = String::new();
             let _ = writeln!(
@@ -483,7 +493,34 @@ impl Canvas {
 }}
 fn q(v: f32) -> u32 {{ return u32(clamp(round(v), 0.0, e.m.x)); }}"
             );
-            if chroma {
+            if let Some(float) = rgb {
+                // G and A, then B and R.
+                let take = if chroma { "vec2<f32>(c.b, c.r)" } else { "vec2<f32>(c.g, c.a)" };
+                let value = if float {
+                    "let p = textureLoad(src, vec2<i32>(pos.xy), 0);
+    var c = p;
+    if (e.m.w != 0.0 && p.a > 0.0) {
+        let s = p.rgb / p.a;
+        let bt709 = vec3<f32>(bt709_inverse_oetf(s.r), bt709_inverse_oetf(s.g), bt709_inverse_oetf(s.b));
+        c = vec4<f32>(select(bt709, sign(s) * pow(abs(s), vec3<f32>(2.4)), e.m.w == 2.0) * p.a, p.a);
+    }"
+                } else {
+                    "let c = rgb_at(vec2<i32>(pos.xy));"
+                };
+                let code = if float {
+                    "let w = pack2x16float(v); return vec2<u32>(w & 0xffffu, w >> 16u);"
+                } else {
+                    "return vec2<u32>(q(v.x * e.m.x), q(v.y * e.m.x));"
+                };
+                let _ = writeln!(
+                    body,
+                    "@fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec2<u32> {{
+    {value}
+    let v = {take};
+    {code}
+}}"
+                );
+            } else if chroma {
                 // One chroma sample from its luma footprint: [1 2 1] / 4 across, centred on the
                 // co-sited (left) luma column, and the two rows' mean down for 4:2:0.
                 let fx = 1i32 << lw;
@@ -569,6 +606,9 @@ fn q(v: f32) -> u32 {{ return u32(clamp(round(v), 0.0, e.m.x)); }}"
     /// unpremultiplied first; a linear composite is encoded with the BT.709 OETF. Chroma is
     /// filtered [1 2 1]/4 across (co-sited left, as BT.709 and MPEG-2 site 4:2:2 and 4:2:0) and
     /// averaged over the two rows of 4:2:0.
+    ///
+    /// [`Matrix::Rgb`] (full range, 4:4:4): the R'G'B' signal itself, G in the first plane, B and R
+    /// in the next two; or the light ([`PlaneFormat::float`]).
     pub fn to_planes(
         &mut self,
         gpu: &Gpu,
@@ -595,8 +635,15 @@ fn q(v: f32) -> u32 {{ return u32(clamp(round(v), 0.0, e.m.x)); }}"
         range: Range,
         format: PlaneFormat,
     ) -> Result<PendingPlanes> {
-        let (kr, kb) =
-            matrix.coefficients().ok_or_else(|| Error::Unsupported(format!("encoding to the {matrix:?} matrix")))?;
+        let whole = (range, format.log2_chroma_w, format.log2_chroma_h) == (Range::Full, 0, 0);
+        let rgb = (matrix == Matrix::Rgb && whole).then_some(format.float);
+        let (kr, kb) = match rgb {
+            Some(_) => (0.0, 0.0),
+            None if format.float => return Err(Error::Unsupported("light in a Y'CbCr matrix".into())),
+            None => {
+                matrix.coefficients().ok_or_else(|| Error::Unsupported(format!("encoding to the {matrix:?} matrix")))?
+            }
+        };
         let kg = 1.0 - kr - kb;
         let d = format.depth as i32;
         if !(8..=16).contains(&d) {
@@ -653,9 +700,11 @@ fn q(v: f32) -> u32 {{ return u32(clamp(round(v), 0.0, e.m.x)); }}"
             };
             let ya = target(w, h);
             let cc = target(cw, ch);
-            let p = self.encode_pipeline(gpu, format.alpha, 0, 0, false).clone();
+            let p = self.encode_pipeline(gpu, (format.alpha, 0, 0, false), rgb).clone();
             Self::pass(gpu, &ya, &p, &[&sbind, &ubind], None, false);
-            let p = self.encode_pipeline(gpu, format.alpha, format.log2_chroma_w, format.log2_chroma_h, true).clone();
+            let p = self
+                .encode_pipeline(gpu, (format.alpha, format.log2_chroma_w, format.log2_chroma_h, true), rgb)
+                .clone();
             Self::pass(gpu, &cc, &p, &[&sbind, &ubind], None, false);
             // Both read back with one copy submission and one wait.
             let read = submit_rg16_pair(gpu, &ya, &cc);
@@ -666,7 +715,7 @@ fn q(v: f32) -> u32 {{ return u32(clamp(round(v), 0.0, e.m.x)); }}"
     }
 }
 
-fn same_size(a: &wgpu::Texture, b: &wgpu::Texture) -> Result<()> {
+pub(crate) fn same_size(a: &wgpu::Texture, b: &wgpu::Texture) -> Result<()> {
     if a.size() != b.size() || a.format() != TARGET_FORMAT || b.format() != TARGET_FORMAT {
         return Err(Error::Unsupported("canvas textures must be Rgba16Float of the same size".into()));
     }

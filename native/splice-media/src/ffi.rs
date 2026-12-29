@@ -762,6 +762,25 @@ pub(crate) fn hw_frames_geometry(frame: &ff::frame::Video) -> Option<(ff::format
     }
 }
 
+/// An output whose muxer opens its files itself (`image2`: one for each packet).
+pub(crate) fn output_of_files(
+    pattern: &std::path::Path,
+    muxer: &str,
+) -> Result<ff::format::context::Output, ff::Error> {
+    let name = pattern.to_str().and_then(|p| CString::new(p).ok()).ok_or(ff::Error::InvalidData)?;
+    let muxer = CString::new(muxer).map_err(|_| ff::Error::InvalidData)?;
+    let mut context = ptr::null_mut();
+    // SAFETY: two C strings that live through the call, and a null pointer to be filled in. When it
+    // succeeds the context is a fresh one that nothing else has; `Output` frees it, and closes its
+    // `pb`, which stays null (allowed there).
+    unsafe {
+        match sys::avformat_alloc_output_context2(&mut context, ptr::null(), muxer.as_ptr(), name.as_ptr()) {
+            e if e < 0 => Err(ff::Error::from(e)),
+            _ => Ok(ff::format::context::Output::wrap(context)),
+        }
+    }
+}
+
 /// Copies a hardware frame into system memory (NV12, P010, ...) in a pooled buffer, keeping its
 /// timestamps and colour properties.
 ///
