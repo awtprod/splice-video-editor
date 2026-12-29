@@ -359,9 +359,12 @@ pub fn secondary_prop(id: u8, field: &str) -> Option<&'static Prop> {
     prop_named(&secondary::key(id, field))
 }
 
-/// What is keyframed with `p` by one stopwatch: a correction's window's X and Y together, else `p`
-/// alone.
+/// What is keyframed with `p` by one stopwatch: a correction's window's X and Y together, all four
+/// pinned corners, else `p` alone.
 pub fn together(p: &'static Prop) -> Vec<&'static Prop> {
+    if splice_model::pin::parse_key(p.name).is_some() {
+        return crate::pin_ui::names().into_iter().filter_map(prop_named).collect();
+    }
     match secondary::parse_key(p.name) {
         Some((id, "window.x" | "window.y")) => {
             ["window.x", "window.y"].into_iter().filter_map(|f| secondary_prop(id, f)).collect()
@@ -393,6 +396,19 @@ pub fn effect_props() -> &'static [Prop] {
                 v.push(prop(name, label, min, max, neutral, suffix, Group::Effect));
             }
         }
+        const PINS: [&str; 8] = [
+            "Upper left corner, right",
+            "Upper left corner, down",
+            "Upper right corner, right",
+            "Upper right corner, down",
+            "Lower right corner, right",
+            "Lower right corner, down",
+            "Lower left corner, right",
+            "Lower left corner, down",
+        ];
+        let most = splice_model::pin::MOST;
+        let pins = crate::pin_ui::names().into_iter().zip(PINS);
+        v.extend(pins.map(|(name, label)| prop(name, label, -most, most, 0.0, " %", Group::Effect)));
         v
     })
 }
@@ -445,6 +461,9 @@ fn crop_field<'a>(c: &'a mut splice_model::schema::Crop, field: &str) -> Option<
 
 /// An effect value's field on the clip (`None`: the clip has no such crop or mask).
 fn effect_value(c: &Clip, name: &str) -> Option<f64> {
+    if let Some(f) = splice_model::pin::parse_key(name) {
+        return *c.corner_pin.clone()?.field(f)?;
+    }
     let fx = c.effects.as_ref()?;
     let mut parts = name.split('.');
     match (parts.next()?, parts.next()?, parts.next()) {
@@ -463,6 +482,14 @@ fn effect_value(c: &Clip, name: &str) -> Option<f64> {
 /// Sets an effect value's field (absent when it is the default); a crop is made if there is
 /// none, a mask must exist.
 fn set_effect_value(c: &mut Clip, name: &str, stored: Option<f64>) {
+    if let Some(f) = splice_model::pin::parse_key(name) {
+        let mut pin = c.corner_pin.take().unwrap_or_default();
+        if let Some(v) = pin.field(f) {
+            *v = stored;
+        }
+        c.corner_pin = (pin != Default::default()).then_some(pin);
+        return;
+    }
     let mut parts = name.split('.');
     let (Some(kind), Some(a), b) = (parts.next(), parts.next(), parts.next()) else { return };
     let fx = c.effects.get_or_insert_with(Default::default);

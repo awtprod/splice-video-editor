@@ -116,7 +116,12 @@ const WHOLE: Lies = (1.0, [0.0; 2], false);
 
 /// The area and the middle of what the frame shows of the bar: each place of it looked up on the
 /// bar's plane.
-fn truth(p: &Placed, film: usize, (s, by, mirrored): Lies) -> [f64; 3] {
+fn truth(p: &Placed, film: usize, lies: Lies) -> [f64; 3] {
+    seen(p, film, lies, &|q| q)
+}
+
+/// The same, with the sheet's fractions taken to the bar's picture by `own`.
+fn seen(p: &Placed, film: usize, (s, by, mirrored): Lies, own: &dyn Fn([f64; 2]) -> [f64; 2]) -> [f64; 3] {
     let sides = transposed(&turned(p.rotation));
     let (shot, k, aspect) = (shot(film), H / FILM.1, FILM.0 / FILM.1);
     let is = |x: f64, y: f64| {
@@ -127,8 +132,17 @@ fn truth(p: &Placed, film: usize, (s, by, mirrored): Lies) -> [f64; 3] {
         let t = dot(away, sides[2]) / dot(ray, sides[2]);
         let from = sub(times(ray, t), away);
         let at = [dot(from, sides[0]) / p.size + p.anchor[0], dot(from, sides[1]) * W / H / p.size + p.anchor[1]];
-        t > 0.0 && (at[0] - 0.5).abs() < 120.0 / W && (at[1] - 0.5).abs() < 50.0 / H
+        t > 0.0 && in_bar(own(at))
     };
+    area(&is)
+}
+
+fn in_bar(q: [f64; 2]) -> bool {
+    (q[0] - 0.5).abs() < 120.0 / W && (q[1] - 0.5).abs() < 50.0 / H
+}
+
+/// The area and the middle of the places of the frame that are in it.
+fn area(is: &dyn Fn(f64, f64) -> bool) -> [f64; 3] {
     let (mut n, mut sx, mut sy) = (0.0, 0.0, 0.0);
     for i in 0..(W * 2.0) as usize * (H * 2.0) as usize {
         let (x, y) = (((i % 1280) as f64 + 0.5) / 2.0, ((i / 1280) as f64 + 0.5) / 2.0);
@@ -258,4 +272,66 @@ fn what_is_not_known_is_said() {
     assert_eq!(red(&mut e, &gpu, &p, 10, 1, monitor).1, [splice_engine::camera::OTHER_FILE]);
     let refused = e.render_frame(&gpu, &p, 10, W as u32, H as u32, Strictness::Export);
     assert!(refused.is_err_and(|e| e.to_string().contains("another file")));
+}
+
+/// Corners pinned: by themselves, on a clip that is moved and turned, at a keyframe, and in a scene.
+#[test]
+fn pinned_corners_are_where_they_were_put() {
+    use splice_model::pin::{Pin, corners, onto};
+    let Some(gpu) = common::gpu() else { return };
+    let set = Set::new("scene-pin");
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let values = [12.0, 20.0, -25.0, 8.0, -10.0, -30.0, 6.0, -5.0];
+    let [x1, y1, x2, y2, x3, y3, x4, y4] = values.map(Some);
+    let pin = Pin { x1, y1, x2, y2, x3, y3, x4, y4, ..Default::default() };
+    let back = splice_model::space::inverse(&onto(&corners(&values)).unwrap()).unwrap();
+    let own = |[u, v]: [f64; 2]| {
+        let [x, y, w] = splice_model::space::apply(&back, [u, v, 1.0]);
+        if w > 0.0 { [x / w, y / w] } else { [9.0; 2] }
+    };
+    let mut p = set.project(json!({}), stands());
+    change(&mut p, "t", |c| (c.placed, c.corner_pin) = (None, Some(pin.clone())));
+    let want = area(&|x, y| in_bar(own([x / W, y / H])));
+    near(red(&mut e, &gpu, &p, 5, 1, Strictness::Export).0, want, "pinned");
+    near(red(&mut e, &gpu, &p, 5, 2, Strictness::Monitor).0, want, "pinned, half size");
+    // Its own size, place and turn come after.
+    let mut moved = p.clone();
+    change(&mut moved, "t", |c| {
+        c.transform = Some(serde_json::from_value(json!({"scale": 70, "x": 10, "y": -5, "rotation": 25})).unwrap());
+    });
+    let (sin, cos) = 25f64.to_radians().sin_cos();
+    let want = area(&|x, y| {
+        let (a, b) = ((x - W / 2.0 - 64.0) / 0.7, (y - H / 2.0 + 18.0) / 0.7);
+        in_bar(own([0.5 + (cos * a + sin * b) / W, 0.5 + (cos * b - sin * a) / H]))
+    });
+    let mut plain = moved.clone();
+    change(&mut plain, "t", |c| c.corner_pin = None);
+    // (A turned picture has soft edges, pinned or not: that much less red.)
+    let soft = red(&mut e, &gpu, &plain, 5, 1, Strictness::Export).0[0] / (24_000.0 * 0.49);
+    assert!((0.99..1.01).contains(&soft), "{soft}");
+    let want = [want[0] * soft, want[1], want[2]];
+    near(red(&mut e, &gpu, &moved, 5, 1, Strictness::Export).0, want, "moved");
+    // Half way between two keyframes it is half as far; switched off it is not pinned.
+    let mut keyed = p.clone();
+    change(&mut keyed, "t", |c| {
+        let list = |v: f64| {
+            let end = json!({"time": "1", "value": 2.0 * v});
+            serde_json::from_value(json!([{"time": "0", "value": 0}, end])).unwrap()
+        };
+        let keys = splice_model::pin::FIELDS.iter().zip(values);
+        c.corner_pin = None;
+        c.keyframes = Some(keys.map(|(f, v)| (splice_model::pin::key(f), list(v))).collect());
+    });
+    let want = area(&|x, y| in_bar(own([x / W, y / H])));
+    near(red(&mut e, &gpu, &keyed, 12, 1, Strictness::Export).0, want, "keyframes");
+    change(&mut keyed, "t", |c| c.corner_pin = Some(Pin { enabled: Some(false), ..Default::default() }));
+    near(red(&mut e, &gpu, &keyed, 12, 1, Strictness::Export).0, [24_000.0, W / 2.0, H / 2.0], "off");
+    // On its sheet in a scene.
+    let mut placed = p.clone();
+    change(&mut placed, "t", |c| c.placed = Some(stands()));
+    let want = seen(&stands(), 17, WHOLE, &own);
+    near(red(&mut e, &gpu, &placed, 5, 1, Strictness::Export).0, want, "in a scene");
+    // Crossed corners show nothing.
+    change(&mut p, "t", |c| c.corner_pin = Some(Pin { x1: Some(150.0), ..pin }));
+    assert_eq!(red(&mut e, &gpu, &p, 5, 1, Strictness::Export).0[0], 0.0);
 }

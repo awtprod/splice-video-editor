@@ -11,6 +11,7 @@
 pub mod balance;
 pub mod camera;
 mod camera_math;
+mod camera_plane;
 mod camera_points;
 pub mod camera_raw;
 mod camera_solve;
@@ -30,6 +31,7 @@ pub mod guard;
 pub mod multicam;
 pub mod nest;
 pub mod passage;
+pub mod pin;
 pub mod plan;
 mod playback;
 pub mod raw_proxy;

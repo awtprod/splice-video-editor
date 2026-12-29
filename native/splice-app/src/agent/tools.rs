@@ -92,6 +92,8 @@ pub enum Measure {
     Track,
     /// How a clip's camera moved ([`crate::camera`]).
     Camera,
+    /// Where a surface goes that corners are pinned to ([`crate::pin_ui`]).
+    Pin,
     /// What is said, or a model for that is fetched ([`crate::speech`]).
     Speech,
 }
@@ -626,6 +628,13 @@ pub fn offered(c: &Command) -> Offer {
                 CameraEdit::Stop => ENDS,
             }
         }
+        Command::Pin(e) => {
+            use crate::pin_ui::PinEdit;
+            match e {
+                PinEdit::Put { .. } | PinEdit::Follow { .. } => Tool("corner_pin"),
+                PinEdit::Stop => ENDS,
+            }
+        }
         Command::Track(_) => Tool("track_motion"),
         Command::AutoColour(_) | Command::MatchColour { .. } => Tool("balance_color"),
         Command::StopBalance => ENDS,
@@ -782,7 +791,7 @@ mod tests {
                 "Files ShowAutomation SourceSeek SetTargets PickSecondary PickKey PickNeutral SelectTransition \
                  TrimMode TrimCycle TrimBy TrimNext",
                 "Show Close SaveProjectAs Import SequenceSettings",
-                "CancelAnalysis StopBalance Cancel",
+                "CancelAnalysis Stop Stop StopBalance Cancel",
             ]
         );
     }

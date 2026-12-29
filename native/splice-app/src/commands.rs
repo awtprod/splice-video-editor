@@ -251,6 +251,8 @@ pub enum Command {
     Follow(crate::following::FollowEdit),
     /// Track a clip's camera, or put something in the scene it saw.
     Camera(crate::camera::CameraEdit),
+    /// Put a clip's corners somewhere, or have them go along with something.
+    Pin(crate::pin_ui::PinEdit),
     CopyGrade(ClipId),
     /// One of the pastes of copied clips, and which clips another window copied since.
     Paste(Action, Option<u64>),
@@ -908,6 +910,7 @@ impl SpliceApp {
             Command::Track(e) => self.track_edit(e)?,
             Command::Follow(e) => self.follow_edit(e)?,
             Command::Camera(e) => self.camera_edit(e)?,
+            Command::Pin(e) => self.pin_edit(e)?,
             Command::AutoColour(id) => self.auto_colour(&id)?,
             Command::MatchColour { clip, to } => self.match_colour(&clip, &to)?,
             Command::StopBalance => self.stop_balance(),

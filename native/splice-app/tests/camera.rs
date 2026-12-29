@@ -19,6 +19,7 @@ use splice_app::app::{SpliceApp, Tab};
 use splice_app::camera::{CameraEdit, choices, without_scenes};
 use splice_app::commands::{Command, SelectMode};
 use splice_app::keymap::Action;
+use splice_app::pin_ui::PinEdit;
 use splice_app::program::Drawn;
 use splice_engine::fonts::{Fonts, fonts, use_fonts};
 use splice_model::camera::{Camera, Path as Way, Placed, Point, Points, Shot, Stands};
@@ -388,6 +389,151 @@ fn a_clips_camera_is_tracked_and_stopped() {
     h.state_mut().run(trim).unwrap();
     step_until(&mut h, "it is given up", |a| a.camera_progress().is_none());
     assert_eq!(clip(&h, &film).camera.unwrap().id, c.id);
+}
+
+/// Where a place of the turning film's picture has gone from one frame to another, fractions.
+fn turned(at: [f64; 2], from: i64, to: i64) -> [f64; 2] {
+    let (x, y) = (at[0] - 0.5, (at[1] - 0.5) * 9.0 / 16.0);
+    // (The camera has a focal length of 1.2 and turns by 0.006 a frame.)
+    let (sin, cos) = (0.006 * (from - to) as f64).sin_cos();
+    let (a, c) = (x * cos + 1.2 * sin, 1.2 * cos - x * sin);
+    [0.5 + 1.2 * a / c, 0.5 + 1.2 * y / c * 16.0 / 9.0]
+}
+
+/// The title's corners are pinned with the hand and go along with the picture below.
+#[test]
+fn corners_are_dragged_onto_a_surface_and_follow_it() {
+    let _one = serial();
+    let Some((mut h, _, [film, title])) = opened("camera-pin", turning, false) else { return };
+    run(&mut h, Command::Seek(time(8)));
+    show(&mut h, &title, Tab::Effects);
+    assert!(h.state().pin_corners().is_none(), "only while its group is open");
+    click(&mut h, "Corner pin");
+    let r = h.state().program_rect.unwrap();
+    let on = |[x, y]: [f64; 2]| r.min + vec2(x as f32 * r.width(), y as f32 * r.height());
+    let far = |h: &App, want: [[f64; 2]; 4]| {
+        let q = h.state().pin_corners().expect("the corners are on the monitor");
+        q.iter().zip(want).map(|(q, w)| q.distance(on(w))).fold(0.0, f32::max)
+    };
+    assert!(h.query_by_label("Stop").is_none());
+    let surface = [[0.3, 0.25], [0.7, 0.3], [0.65, 0.75], [0.25, 0.7]];
+    for (i, to) in surface.into_iter().enumerate() {
+        let (from, before) = (h.state().pin_corners().unwrap()[i], depth(&h));
+        // (Taken a little beside the corner, inside the picture: that much beside it stays.)
+        let by = [vec2(3.0, 3.0), vec2(-3.0, 3.0), vec2(-3.0, -3.0), vec2(3.0, -3.0)][i];
+        drag(&mut h, from + by, on(to) + by);
+        assert_eq!(depth(&h), before + 1, "one step a corner");
+    }
+    assert!(far(&h, surface) < 0.6, "{}", far(&h, surface));
+    let own = clip(&h, &title).corner_pin.unwrap();
+    // The letters are where the map of the corners has them.
+    let q = h.state().title_corners(&title).unwrap();
+    assert!(q.iter().all(|p| p.x > on(surface[3]).x && p.x < on(surface[1]).x), "{q:?}");
+    shoot(&mut h, "pin-dragged");
+    // Across the others it does not go.
+    let (from, over) = (h.state().pin_corners().unwrap()[0], on([0.9, 0.9]));
+    drag(&mut h, from, over);
+    assert!(
+        splice_model::pin::onto(&splice_model::pin::corners(&clip(&h, &title).corner_pin.unwrap().values())).is_some()
+    );
+    run(&mut h, Command::Action(Action::Undo));
+    assert_eq!(clip(&h, &title).corner_pin.unwrap(), own);
+
+    // Stopped: nothing is changed. Then along with the picture: one step.
+    let before = depth(&h);
+    h.get_by_label("Follow the surface").scroll_to_me();
+    (0..4).for_each(|_| h.step());
+    h.get_by_label("Follow the surface").click();
+    step_until(&mut h, "it begins", |a| a.pin_progress().is_some());
+    h.step();
+    h.get_by_label("Stop").click();
+    (0..2).for_each(|_| h.step());
+    assert!(h.state().pin_progress().is_none() && depth(&h) == before && clip(&h, &title).keyframes.is_none());
+    std::thread::sleep(Duration::from_millis(600));
+    settle(&mut h);
+    h.get_by_label("Follow the surface").click();
+    step_until(&mut h, "it begins", |a| a.pin_progress().is_some());
+    step_until(&mut h, "it is followed", |a| a.pin_progress().is_none());
+    settle(&mut h);
+    assert_eq!(depth(&h), before + 1, "one step");
+    for frame in [0, 8, 23] {
+        run(&mut h, Command::Seek(time(frame)));
+        let off = far(&h, surface.map(|p| turned(p, 8, frame)));
+        println!("frame {frame}: {off:.2} points off, the monitor {:.0} wide", r.width());
+        assert!(off < 1.0, "frame {frame}: {off}");
+    }
+    shoot(&mut h, "pin-followed");
+    // A corner moved by hand now is a keyframe; the stopwatch takes them all off.
+    let (keys, q) = (clip(&h, &title).keyframes.unwrap(), h.state().pin_corners().unwrap());
+    assert_eq!(keys.len(), 8);
+    drag(&mut h, q[1], q[1] + vec2(20.0, 0.0));
+    assert!((h.state().pin_corners().unwrap()[1] - q[1] - vec2(20.0, 0.0)).length() < 1.0);
+    run(&mut h, Command::Seek(time(0)));
+    assert!(far(&h, surface.map(|p| turned(p, 8, 0))) < 1.0, "there it is as it was");
+    // One of the clips changed: a following that goes on is given up.
+    let follow = PinEdit::Follow { clip: title.clone(), under: film.clone() };
+    h.state_mut().run(Command::Pin(follow)).unwrap();
+    let trim = Command::Trim { id: film.clone(), edge: Edge::End, at: time(18), ripple: false, linked: false };
+    h.state_mut().run(trim).unwrap();
+    step_until(&mut h, "it is given up", |a| a.pin_progress().is_none());
+    // Off, and all of it taken away.
+    click(&mut h, "Pin the corners");
+    assert!(h.state().pin_corners().is_none());
+    assert_eq!(clip(&h, &title).keyframes.unwrap().len(), 8, "they are kept");
+    click(&mut h, "Reset corners");
+    assert!(clip(&h, &title).corner_pin.is_none() && clip(&h, &title).keyframes.is_none());
+}
+
+/// The assistant pins corners, also of what stands in a scene; and what an export is told.
+#[test]
+fn the_assistant_pins_corners() {
+    let _one = serial();
+    let Some((mut h, _, [film, title])) = opened("camera-pin-tool", dark, true) else { return };
+    let tool = |h: &mut App, a: Value| -> Result<(), String> {
+        let t = named("corner_pin").unwrap();
+        let done = checked(t, &a).and_then(|a| {
+            assert!(!(t.says)(h.state().doc.project(), &a).is_empty());
+            call(h.state_mut(), t, &a)
+        });
+        settle(h);
+        done.map(|_| ())
+    };
+    let places = json!([[30, 20], [80, 30], [75, 80], [20, 70]]);
+    let edit = CameraEdit::Place { clip: title.clone(), camera: "beef".into(), at: None, stands: Stands::Faces };
+    run(&mut h, Command::Camera(edit));
+    tool(&mut h, json!({ "clip": title, "corners": places, "at": 0.5 })).unwrap();
+    // By the scene and the pin, they are seen there then. (The playhead is where the user left it.)
+    run(&mut h, Command::Seek(time(12)));
+    show(&mut h, &title, Tab::Effects);
+    h.get_by_label_contains("Corner pin").click();
+    settle(&mut h);
+    let r = h.state().program_rect.unwrap();
+    let q = h.state().pin_corners().unwrap();
+    for (q, p) in q.iter().zip(places.as_array().unwrap()) {
+        let of = |i: usize| p[i].as_f64().unwrap() as f32 / 100.0;
+        let want = r.min + vec2(of(0) * r.width(), of(1) * r.height());
+        assert!((*q - want).length() < 0.6, "{q:?}, not {want:?}");
+    }
+    shoot(&mut h, "pin-in-scene");
+    let wrong = json!([[30, 20], [75, 80], [80, 30], [20, 70]]);
+    let e = tool(&mut h, json!({ "clip": title, "corners": wrong })).unwrap_err();
+    assert!(e.contains("clockwise"), "{e}");
+    let e = tool(&mut h, json!({ "clip": title, "follow": title })).unwrap_err();
+    assert!(e.contains("another clip"), "{e}");
+    // Two keyframes, by hand.
+    tool(&mut h, json!({ "clip": title, "corners": places, "at": 0.5, "keyframe": true })).unwrap();
+    let there = json!([[35, 25], [80, 30], [75, 80], [20, 70]]);
+    tool(&mut h, json!({ "clip": title, "corners": there, "at": 1 })).unwrap();
+    let keys = clip(&h, &title).keyframes.unwrap();
+    assert!(keys.len() == 8 && keys["pin.x1"].len() == 2, "{keys:?}");
+    let (flat, notes) = without_scenes((h.state().doc.project().clone(), Vec::new()));
+    assert!(flat.clips.iter().all(|c| c.corner_pin.is_none() && c.keyframes.is_none()));
+    assert!(notes.iter().any(|n| n.contains("corners of “Here”") && n.contains("not carried")), "{notes:?}");
+    tool(&mut h, json!({ "clip": title, "off": true })).unwrap();
+    assert_eq!(clip(&h, &title).corner_pin.unwrap().enabled, Some(false));
+    tool(&mut h, json!({ "clip": title, "remove": true })).unwrap();
+    assert!(clip(&h, &title).corner_pin.is_none() && clip(&h, &title).keyframes.is_none());
+    assert!(tool(&mut h, json!({ "clip": film, "follow": title })).is_err());
 }
 
 /// The assistant does the same with its tools; and what an export is told.

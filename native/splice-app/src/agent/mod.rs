@@ -698,7 +698,8 @@ impl SpliceApp {
     }
 
     fn stop_because(&mut self, why: &str, note: &str) {
-        for what in [Measure::Colour, Measure::Sound, Measure::Multicam, Measure::Track, Measure::Camera] {
+        for what in [Measure::Colour, Measure::Sound, Measure::Multicam, Measure::Track, Measure::Camera, Measure::Pin]
+        {
             if self.agent.chat_measures(what) {
                 self.stop_measuring(what);
             }
@@ -1336,6 +1337,7 @@ impl SpliceApp {
                         }
                         Measure::Track => (app.take_track(), app.tracking_now()),
                         Measure::Camera => (app.take_camera_track(), app.camera_progress().is_some()),
+                        Measure::Pin => (app.take_pin_keys(), app.pin_progress().is_some()),
                         Measure::Multicam => {
                             let made = app.take_multicam();
                             let said = |id: MediaId| format!("The multicam item is {id}.");
@@ -1406,6 +1408,7 @@ impl SpliceApp {
             Measure::Multicam => self.multicam_listening = None,
             Measure::Track => self.tracking.forget(),
             Measure::Camera => self.camera.stop(),
+            Measure::Pin => self.pin.stop(),
             Measure::Speech => self.speech.stop_tool(),
         }
     }

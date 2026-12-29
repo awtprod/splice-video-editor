@@ -109,19 +109,13 @@ fn masks_at(job: &Job, rate: splice_model::FrameRate, time: Time, aspect: f64) -
         .collect()
 }
 
-fn number(index: &FrameIndex, start: Time, t: Time) -> usize {
+pub(crate) fn number(index: &FrameIndex, start: Time, t: Time) -> usize {
     plan::frame_shown(index, start, t, Pick::AtOrBefore).min(index.len() - 1)
 }
 
 /// Tracks `job` in `path`: the file itself, never a proxy of it. `progress` gets the share that is
-/// done and says whether to go on; `now` the points of each frame, fractions of the picture. An
-/// error is a sentence for the user.
-pub fn run(
-    job: &Job,
-    path: &Path,
-    progress: &(dyn Fn(f32) -> bool + Sync),
-    now: &mut dyn FnMut(Time, Vec<[f32; 2]>),
-) -> Result<Camera, String> {
+/// done and says whether to go on. An error is a sentence for the user.
+pub fn run(job: &Job, path: &Path, progress: &(dyn Fn(f32) -> bool + Sync)) -> Result<Camera, String> {
     let failed = |e: String| format!("{}: {e}", path.display());
     if splice_raw::vendor::detect(path).is_some() {
         return Err("Camera RAW cannot be tracked.".into());
@@ -187,7 +181,6 @@ pub fn run(
         let free = |p: [f64; 2]| masks.iter().all(|m| m.coverage(p[0], p[1], aspect) < COVERED);
         let f = follower.get_or_insert_with(|| Follower::new(par));
         f.step(&luma, &free);
-        now(t, f.now());
     }
     let trails = follower.map(Follower::end).unwrap_or_default();
 
@@ -310,53 +303,48 @@ fn camera(
     })
 }
 
-/// A tracking of a camera in the background.
-pub struct Solving {
+/// Something that is worked out in the background: a camera, or what else takes its time.
+pub struct Solving<T = Camera> {
     /// The share that is done, thousandths.
     done: AtomicU32,
     /// 0: go on; 1: stop.
     word: AtomicU8,
-    now: Mutex<Option<Seen>>,
-    result: Mutex<Option<Result<Camera, String>>>,
+    result: Mutex<Option<Result<T, String>>>,
 }
-
-/// A frame's time in the file, and where the points are in its picture.
-type Seen = (Time, Vec<[f32; 2]>);
 
 impl Solving {
     pub fn start(job: Job, path: PathBuf) -> Result<Arc<Solving>, String> {
-        let s = Arc::new(Solving {
-            done: AtomicU32::new(0),
-            word: AtomicU8::new(0),
-            now: Mutex::new(None),
-            result: Mutex::new(None),
-        });
+        Solving::begin("Camera tracking", move |progress| run(&job, &path, progress))
+    }
+}
+
+impl<T: Send + 'static> Solving<T> {
+    /// `what`: how it is called, to begin a sentence. `work` gets what takes the share that is done and
+    /// says whether to go on.
+    pub(crate) fn begin(
+        what: &'static str,
+        work: impl FnOnce(&(dyn Fn(f32) -> bool + Sync)) -> Result<T, String> + Send + 'static,
+    ) -> Result<Arc<Solving<T>>, String> {
+        let s = Arc::new(Solving { done: AtomicU32::new(0), word: AtomicU8::new(0), result: Mutex::new(None) });
         let own = s.clone();
-        let work = move || {
+        let run = move || {
             step_back();
             let progress = |share: f32| {
                 own.done.store((share * 1000.0) as u32, Ordering::Relaxed);
                 own.word.load(Ordering::Relaxed) == 0
             };
-            let mut now = |t, p| *own.now.lock().unwrap_or_else(|e| e.into_inner()) = Some((t, p));
             // (A panic still ends it: the panel would otherwise wait for ever.)
-            let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&job, &path, &progress, &mut now)))
-                    .unwrap_or_else(|_| Err("Camera tracking failed unexpectedly.".into()));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&progress)))
+                .unwrap_or_else(|_| Err(format!("{what} failed unexpectedly.")));
             *own.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
         };
-        let spawned = std::thread::Builder::new().name("splice-camera".into()).spawn(work);
-        spawned.map(|_| s).map_err(|e| format!("Camera tracking could not start: {e}"))
+        let spawned = std::thread::Builder::new().name("splice-camera".into()).spawn(run);
+        spawned.map(|_| s).map_err(|e| format!("{what} could not start: {e}"))
     }
 
     /// The share that is done, 0 to 1.
     pub fn progress(&self) -> f32 {
         self.done.load(Ordering::Relaxed) as f32 / 1000.0
-    }
-
-    /// The last frame that was followed: its time in the file, and where the points are.
-    pub fn now(&self) -> Option<Seen> {
-        self.now.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Stops it; nothing is kept.
@@ -365,7 +353,7 @@ impl Solving {
     }
 
     /// Its result, once it has ended.
-    pub fn take(&self) -> Option<Result<Camera, String>> {
+    pub fn take(&self) -> Option<Result<T, String>> {
         self.result.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 }

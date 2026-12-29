@@ -602,7 +602,13 @@ impl SpliceApp {
     pub fn key_buttons(&mut self, ui: &mut Ui, id: &ClipId, clip: &Clip, prop: &'static Prop, local: Time) {
         let frame = self.doc.project().frame_rate.frame();
         let all = grade::together(prop);
-        let label = if all.len() > 1 { "position".into() } else { prop.label.to_lowercase() };
+        let label = if splice_model::pin::parse_key(prop.name).is_some() {
+            "corners".into()
+        } else if all.len() > 1 {
+            "position".into()
+        } else {
+            prop.label.to_lowercase()
+        };
         let animated = all.iter().any(|p| grade::animated(clip, p));
         let here = all.iter().find_map(|p| Some((*p, grade::key_index(clip, p, local, frame)?)));
         let next = |forward: bool| {

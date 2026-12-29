@@ -159,6 +159,7 @@ impl Engine {
                         tracks: Vec::new(),
                         follows: Vec::new(),
                         scene: None,
+                        pin: None,
                         mode: splice_render::BlendMode::Normal,
                         // The viewer shows the angles' own pictures (no masks, key or
                         // stabilisation of the multicam clip).

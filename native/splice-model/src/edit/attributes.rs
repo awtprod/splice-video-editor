@@ -122,6 +122,7 @@ pub fn paste_attributes(p: &ValidProject, set: &ClipSet, to: &[ClipId], what: At
             if what.motion {
                 c.transform = f.transform.clone();
                 c.placed = f.placed.clone();
+                c.corner_pin = f.corner_pin.clone();
                 c.follow = f.follow.clone();
             }
             if f.kind == ClipKind::Title && c.kind == ClipKind::Title {

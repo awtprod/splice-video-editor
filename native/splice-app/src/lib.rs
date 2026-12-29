@@ -59,6 +59,7 @@ pub mod nest_ui;
 pub mod notices;
 pub mod number;
 pub mod panels;
+pub mod pin_ui;
 pub mod places;
 pub mod prefs;
 pub mod probe;

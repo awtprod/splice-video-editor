@@ -851,6 +851,8 @@ pub struct Clip {
     pub camera: Option<std::sync::Arc<crate::camera::Camera>>,
     /// Where it is in the scene of another clip's camera.
     pub placed: Option<crate::camera::Placed>,
+    /// Its corners, each moved on its own ([`crate::pin`]).
+    pub corner_pin: Option<crate::pin::Pin>,
     /// Another clip's track it goes along with ([`crate::follow`]).
     pub follow: Option<crate::follow::Follow>,
     /// Camera RAW decode settings.

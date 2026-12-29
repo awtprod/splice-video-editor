@@ -231,20 +231,28 @@ impl Running {
     }
 }
 
-/// `p` without what other programs and formats do not know: tracked cameras, and things placed in
-/// their scenes. With it, what the report says of each.
+/// `p` without what other programs and formats do not know: tracked cameras, things placed in their
+/// scenes, and pinned corners. With it, what the report says of each.
 pub fn without_scenes((p, mut notes): (ValidProject, Vec<String>)) -> (ValidProject, Vec<String>) {
     fn flat(p: &mut Project, within: &str, notes: &mut Vec<String>) {
         for i in 0..p.clips.len() {
             let c = p.clips[i].clone();
-            if c.camera.is_none() && c.placed.is_none() {
+            let pinned = crate::pin_ui::is_on(&c);
+            if c.camera.is_none() && c.placed.is_none() && !crate::pin_ui::has(&c) {
                 continue;
             }
+            let name = match &c.title {
+                Some(t) if !t.trim().is_empty() => t.lines().next().unwrap_or_default().trim().to_string(),
+                _ => p.media_of(&c).map(|m| m.name.clone()).unwrap_or_default(),
+            };
+            if pinned {
+                notes.push(format!(
+                    "The corners of “{name}” at {}{within} are pinned: that is not carried, its picture is not bent \
+                     there. Export it as a picture to keep it.",
+                    p.timecode().label(c.start)
+                ));
+            }
             if c.placed.is_some() {
-                let name = match &c.title {
-                    Some(t) if !t.trim().is_empty() => t.lines().next().unwrap_or_default().trim().to_string(),
-                    _ => p.media_of(&c).map(|m| m.name.clone()).unwrap_or_default(),
-                };
                 notes.push(format!(
                     "“{name}” at {}{within} stands in a tracked scene: that is not carried, it lies flat on the frame \
                      there. Export it as a picture to keep it.",
@@ -253,6 +261,7 @@ pub fn without_scenes((p, mut notes): (ValidProject, Vec<String>)) -> (ValidProj
             }
             let mut c = p.clips.make_mut(i);
             (c.camera, c.placed) = (None, None);
+            crate::pin_ui::unpin(&mut c);
         }
         for m in p.media.iter_mut().filter(|m| m.nested_project.is_some()) {
             let within = format!(" in {}", m.name);
@@ -262,7 +271,7 @@ pub fn without_scenes((p, mut notes): (ValidProject, Vec<String>)) -> (ValidProj
         }
     }
     fn any(p: &Project) -> bool {
-        p.clips.iter().any(|c| c.camera.is_some() || c.placed.is_some())
+        p.clips.iter().any(|c| c.camera.is_some() || c.placed.is_some() || crate::pin_ui::has(c))
             || p.media.iter().filter_map(|m| m.nested_project.as_deref()).any(any)
     }
     if !any(&p) {
@@ -921,7 +930,8 @@ impl SpliceApp {
             || self.effects.picking
             || self.mask_handles().is_some()
             || self.secondaries_on_monitor()
-            || self.raw_picking().is_some();
+            || self.raw_picking().is_some()
+            || (!self.camera_on_monitor() && self.pin_on_monitor());
         if busy {
             (self.camera.drag, self.camera.from) = (None, None);
             return;

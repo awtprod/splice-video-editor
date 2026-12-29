@@ -7,7 +7,7 @@
 //! come to look too different it gets a new picture, from where it was last sure.
 
 use crate::camera_solve::Trail;
-use crate::tracker::{Luma, Patch, Pyramid, STRAIGHT, corners, each, follow};
+use crate::tracker::{Level, Luma, Patch, Pyramid, STRAIGHT, corners, each, follow};
 
 /// Points followed at once.
 const POINTS: usize = 340;
@@ -25,6 +25,7 @@ const APART: f64 = 1.5;
 const NEAR: usize = 10;
 
 struct Live {
+    id: usize,
     first: usize,
     /// Where it was in each frame since, pixels.
     at: Vec<[f64; 2]>,
@@ -39,6 +40,17 @@ impl Live {
     }
 }
 
+/// A point in the last frame.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Spot {
+    pub id: usize,
+    pub at: [f64; 2],
+    /// Where it was in the one before.
+    pub was: Option<[f64; 2]>,
+    /// In how many frames it has been seen.
+    pub frames: usize,
+}
+
 pub(crate) struct Follower {
     size: (usize, usize),
     /// A pixel's width over its height.
@@ -46,13 +58,15 @@ pub(crate) struct Follower {
     last: Option<Pyramid>,
     frames: usize,
     live: Vec<Live>,
+    /// The number the next one gets.
+    next: usize,
     done: Vec<Trail>,
 }
 
 impl Follower {
     /// For pictures whose pixels are `pixel` times as wide as high.
     pub fn new(pixel: f64) -> Follower {
-        Follower { size: (0, 0), pixel, last: None, frames: 0, live: Vec::new(), done: Vec::new() }
+        Follower { size: (0, 0), pixel, last: None, frames: 0, live: Vec::new(), next: 0, done: Vec::new() }
     }
 
     /// By how much a picture `width` pixels wide is made smaller for it.
@@ -61,15 +75,16 @@ impl Follower {
         if f < 1.2 { 1.0 } else { f }
     }
 
-    /// Where the points are in the last frame, fractions of the picture.
-    pub fn now(&self) -> Vec<[f32; 2]> {
-        let (w, h) = (self.size.0 as f64, self.size.1 as f64);
-        let of = |l: &Live| l.at.last().map(|p| [((p[0] + 0.5) / w) as f32, ((p[1] + 0.5) / h) as f32]);
-        self.live.iter().filter_map(of).collect()
-    }
-
     /// Follows them all into the next frame; `free` says where there may be any (fractions).
     pub fn step(&mut self, luma: &Luma, free: &(dyn Fn([f64; 2]) -> bool + Sync)) {
+        self.go_on(luma, free);
+        if self.live.len() * 10 < POINTS * 9 || (self.frames - 1).is_multiple_of(8) {
+            self.fill(free, POINTS, luma.w as f64 * luma.h as f64);
+        }
+    }
+
+    /// Follows those there are into the next frame.
+    pub fn go_on(&mut self, luma: &Luma, free: &(dyn Fn([f64; 2]) -> bool + Sync)) {
         self.size = (luma.w, luma.h);
         let (w, h) = (luma.w as f64, luma.h as f64);
         let b = Pyramid::of(luma, [0.0, 0.0, w, h]);
@@ -117,23 +132,48 @@ impl Follower {
             }
             self.live = left;
         }
-        // New ones where there is room.
-        if self.live.len() * 10 < POINTS * 9 || now.is_multiple_of(8) {
-            let taken: Vec<[f64; 2]> = self.live.iter().filter_map(|l| l.at.last().copied()).collect();
-            let apart = (w * h / POINTS as f64).sqrt() * 0.55;
-            let edge = 10.0;
-            let inside = |p: [f64; 2]| {
-                p[0] > edge && p[1] > edge && p[0] < w - 1.0 - edge && p[1] < h - 1.0 - edge && free(part(p))
-            };
-            let room = POINTS.saturating_sub(taken.len());
-            for p in corners(&b.levels[0], &inside, apart, &taken, room) {
-                if let Some(patch) = Patch::of(&b.levels[0], p) {
-                    self.live.push(Live { first: now, at: vec![p], patch: Box::new(patch), of: now });
-                }
-            }
-        }
         self.last = Some(b);
         self.frames += 1;
+    }
+
+    /// New ones in the last frame where `free` lets them be and there is room, up to `most` over
+    /// `area` pixels.
+    pub fn fill(&mut self, free: &dyn Fn([f64; 2]) -> bool, most: usize, area: f64) {
+        let Some(b) = &self.last else { return };
+        let (w, h) = (self.size.0 as f64, self.size.1 as f64);
+        let now = self.frames - 1;
+        let taken: Vec<[f64; 2]> = self.live.iter().filter_map(|l| l.at.last().copied()).collect();
+        let apart = (area / most as f64).sqrt() * 0.55;
+        let edge = 10.0;
+        let inside = |p: [f64; 2]| {
+            let part = [(p[0] + 0.5) / w, (p[1] + 0.5) / h];
+            p[0] > edge && p[1] > edge && p[0] < w - 1.0 - edge && p[1] < h - 1.0 - edge && free(part)
+        };
+        let room = most.saturating_sub(taken.len());
+        for p in corners(&b.levels[0], &inside, apart, &taken, room) {
+            if let Some(patch) = Patch::of(&b.levels[0], p) {
+                self.live.push(Live { id: self.next, first: now, at: vec![p], patch: Box::new(patch), of: now });
+                self.next += 1;
+            }
+        }
+    }
+
+    /// The points in the last frame, pixels.
+    pub fn points(&self) -> impl Iterator<Item = Spot> {
+        self.live.iter().filter_map(|l| {
+            let was = l.at.len().checked_sub(2).map(|i| l.at[i]);
+            Some(Spot { id: l.id, at: *l.at.last()?, was, frames: l.at.len() })
+        })
+    }
+
+    /// The last frame.
+    pub fn picture(&self) -> Option<&Level> {
+        self.last.as_ref().map(|p| &p.levels[0])
+    }
+
+    /// Lets go of those that `keep` does not want.
+    pub fn retain(&mut self, keep: impl Fn(usize) -> bool) {
+        self.live.retain(|l| keep(l.id));
     }
 
     fn finish(&mut self, l: Live) {

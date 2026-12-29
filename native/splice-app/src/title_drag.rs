@@ -143,6 +143,7 @@ impl SpliceApp {
             || self.secondaries_on_monitor()
             || self.raw_picking().is_some()
             || self.camera_on_monitor()
+            || self.pin_on_monitor()
         {
             self.titles.drag = None;
             self.titles.preview = None;

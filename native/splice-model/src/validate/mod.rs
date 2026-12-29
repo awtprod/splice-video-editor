@@ -569,6 +569,7 @@ pub fn check_clip(clip: &Value, taken: bool, has_media: &dyn Fn(&str) -> bool, m
     if let Some(placed) = get(clip, "placed") {
         crate::camera::validate_placed(placed).map_err(wrap(Code::InvalidEffects))?;
     }
+    crate::pin::validate(get(clip, "cornerPin"), keyframes).map_err(wrap(Code::InvalidEffects))?;
     let color = get(clip, "color");
     let grade = color.and_then(|c| get(c, "grade"));
     if grade.is_some() {

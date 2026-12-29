@@ -7,6 +7,7 @@
 //! as ever, and then all of it is seen in perspective ([`splice_render::Through`]).
 
 use splice_model::camera::{Placed, Shot, footage, through_lens};
+use splice_model::schema::Clip;
 use splice_model::space::{M3, apply, product};
 use splice_model::{ClipId, MediaId, Project, Time};
 use splice_render::looks::Lens;
@@ -26,10 +27,10 @@ pub const AWAY: &str = "the clip whose scene this stands in is not on the timeli
 pub const UNKNOWN: &str = "the camera of the scene this stands in was not tracked at this time: it stands still here. \
     Track the whole clip";
 
-/// What a clip stands in, at one frame.
+/// How a clip of a file lies on the frame, at one of its frames.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ScenePlan {
-    /// The clip whose camera it is, and the frame of its file.
+pub struct Under {
+    /// The clip, and the frame of its file.
     pub clip: ClipId,
     pub media: MediaId,
     pub time: Time,
@@ -40,6 +41,13 @@ pub struct ScenePlan {
     pub flip: [bool; 2],
     pub lens: Option<Lens>,
     pub stabilize: Option<crate::effects::StabilizePlan>,
+}
+
+/// What a clip stands in, at one frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScenePlan {
+    /// The clip whose camera it is.
+    pub under: Under,
     /// The file the camera was tracked in.
     pub file: String,
     /// The camera at that frame, how its lens bends, and its picture's shape.
@@ -71,11 +79,6 @@ pub(crate) fn plan(p: &Project, placed: &Placed, time: Time) -> (Option<ScenePla
     let (first, stop) = shown.frames;
     let at = frame.clamp(first, (stop - 1).max(first));
     let (time, before) = shown.source(at);
-    let step = p.frame_rate.frame().as_secs_f64();
-    let local = (p.frame_rate.frames(at) - c.start).as_secs_f64();
-    let item = c.media_id.as_deref().and_then(|m| p.media_by_id(m));
-    let chain = item.map(|m| plan::media_chain(p, m)).unwrap_or_default();
-    let finish = crate::finish::at(c, &chain, local, 0);
     let says = if at != frame {
         Some(AWAY)
     } else if !camera.knows(time) {
@@ -84,15 +87,7 @@ pub(crate) fn plan(p: &Project, placed: &Placed, time: Time) -> (Option<ScenePla
         None
     };
     let plan = ScenePlan {
-        clip: c.id.clone(),
-        media: media.id.clone(),
-        time,
-        pick: if before { Pick::Before } else { Pick::AtOrBefore },
-        transform: plan::transform_at(c, local),
-        follow: crate::follow::of_clip(p, c, frame),
-        flip: finish.as_ref().map_or([false; 2], |f| f.flip),
-        lens: finish.and_then(|f| f.lens),
-        stabilize: crate::effects::effects_at(c, local, step).and_then(|e| e.stabilize),
+        under: Under::of(p, c, &shown, &media.id, at),
         file: camera.file.clone(),
         shot: *camera.shot(time, before),
         bend: camera.bend,
@@ -103,26 +98,48 @@ pub(crate) fn plan(p: &Project, placed: &Placed, time: Time) -> (Option<ScenePla
     (Some(plan), says)
 }
 
-impl ScenePlan {
-    pub(crate) fn footage(&self) -> Footage<'_> {
+impl Under {
+    /// Clip `c` (it is `shown`, a file that is `media`'s) at a timeline frame it has.
+    pub(crate) fn of(p: &Project, c: &std::sync::Arc<Clip>, shown: &Shown, media: &MediaId, frame: i64) -> Under {
+        let (time, before) = shown.source(frame);
+        let step = p.frame_rate.frame().as_secs_f64();
+        let local = (p.frame_rate.frames(frame) - c.start).as_secs_f64();
+        let item = c.media_id.as_deref().and_then(|m| p.media_by_id(m));
+        let chain = item.map(|m| plan::media_chain(p, m)).unwrap_or_default();
+        let finish = crate::finish::at(c, &chain, local, 0);
+        Under {
+            clip: c.id.clone(),
+            media: media.clone(),
+            time,
+            pick: if before { Pick::Before } else { Pick::AtOrBefore },
+            transform: plan::transform_at(c, local),
+            follow: crate::follow::of_clip(p, c, frame),
+            flip: finish.as_ref().map_or([false; 2], |f| f.flip),
+            lens: finish.and_then(|f| f.lens),
+            stabilize: crate::effects::effects_at(c, local, step).and_then(|e| e.stabilize),
+        }
+    }
+
+    /// Its picture. `file`: the one it is to be, as tracks name it.
+    pub(crate) fn footage<'a>(&'a self, file: &'a str) -> Footage<'a> {
         Footage {
             clip: &self.clip,
             media: &self.media,
             time: self.time,
             pick: self.pick,
             stabilize: self.stabilize.as_ref(),
-            file: &self.file,
+            file,
         }
     }
 
     /// Where a place of the footage's picture (fractions, as the camera took it) is on a frame of
     /// `frame` pixels.
-    fn on_frame(
+    pub(crate) fn on_frame(
         &self,
         seen: &crate::follow::Seen,
         t: &TransformValues,
         frame: (u32, u32),
-    ) -> impl Fn([f64; 2]) -> [f64; 2] {
+    ) -> impl Fn([f64; 2]) -> [f64; 2] + use<> {
         let (w, h) = (f64::from(seen.size.0.max(1)), f64::from(seen.size.1.max(1)));
         let held = seen.held.and_then(|a| a.inverse()).unwrap_or(Affine::IDENTITY);
         let map = crate::follow::on_frame(t, self.flip, seen, frame, self.follow.is_some());
@@ -135,11 +152,32 @@ impl ScenePlan {
         }
     }
 
+    /// The same the other way.
+    pub(crate) fn off_frame(
+        &self,
+        seen: &crate::follow::Seen,
+        t: &TransformValues,
+        frame: (u32, u32),
+    ) -> Option<impl Fn([f64; 2]) -> [f64; 2] + use<>> {
+        let (w, h) = (f64::from(seen.size.0.max(1)), f64::from(seen.size.1.max(1)));
+        let held = seen.held.unwrap_or(Affine::IDENTITY);
+        let back = crate::follow::on_frame(t, self.flip, seen, frame, self.follow.is_some()).inverse()?;
+        let (lens, aspect) = (self.lens, w * seen.par / h);
+        Some(move |[x, y]: [f64; 2]| {
+            let (x, y) = back.apply(x, y);
+            let (u, v) = lens.map_or((x / w, y / h), |l| l.source(x / w, y / h, aspect));
+            let (x, y) = held.apply(u * w, v * h);
+            [x / w, y / h]
+        })
+    }
+}
+
+impl ScenePlan {
     /// Where it is seen on a frame of `frame` pixels. `t`: where the footage's clip is on it.
     pub(crate) fn seen(&self, seen: &crate::follow::Seen, t: &TransformValues, frame: (u32, u32)) -> Seen {
         let sheet = f64::from(frame.0.max(1)) / f64::from(frame.1.max(1));
         let Some(m) = self.placed.sheet(&self.shot, sheet) else { return Seen::Behind };
-        let on = self.on_frame(seen, t, frame);
+        let on = self.under.on_frame(seen, t, frame);
         // Straight lines stay straight from the picture to the frame, but for a lens correction: that
         // is followed where the anchor is seen, and round it.
         let [u, v] = self.placed.anchor;
@@ -174,6 +212,29 @@ impl Seen {
                 Some(then(&Through { rows: product(m, &rows(&back)), part, lens: *lens }, out))
             }
         }
+    }
+}
+
+/// `through` (the scene a layer stands in, if any) for one whose corners are pinned at `pin`: `lies`
+/// takes the fractions of its picture to the output, `round` is how much more of it there is on every
+/// side, output pixels (its shadow). Corners that cross show nothing.
+pub(crate) fn pinned(through: Option<Through>, pin: &[[f64; 2]; 4], lies: &Affine, round: f64) -> Through {
+    let own = splice_model::pin::onto(pin).zip(lies.inverse());
+    let at = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map(|(u, v)| lies.apply(u, v));
+    let none = Rect { x0: f64::MAX, y0: f64::MAX, x1: f64::MIN, y1: f64::MIN };
+    let part = at.iter().fold(none, |r, (x, y)| Rect {
+        x0: r.x0.min(x - round),
+        y0: r.y0.min(y - round),
+        x1: r.x1.max(x + round),
+        y1: r.y1.max(y + round),
+    });
+    let Some((own, back)) = own else {
+        return Through { rows: [[0.0; 3], [0.0; 3], [0.0, 0.0, -1.0]], part, lens: None };
+    };
+    let flat = product(&product(&rows(lies), &own), &rows(&back));
+    match through {
+        None => Through { rows: flat, part, lens: None },
+        Some(t) => Through { rows: product(&t.rows, &flat), part, lens: t.lens },
     }
 }
 

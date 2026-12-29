@@ -1,5 +1,5 @@
-//! The tools for 3D camera tracking: how a clip's camera moved, and what stands in the scene it saw.
-//! Each runs the interface's own commands ([`crate::camera`]).
+//! The tools for 3D camera tracking: how a clip's camera moved, and what stands in the scene it saw;
+//! and for pinned corners ([`crate::pin_ui`]). Each runs the interface's own commands ([`crate::camera`]).
 
 use serde_json::{Value, json};
 use splice_engine::camera::{Movement, Options};
@@ -11,6 +11,8 @@ use super::tools::{Did, Kind, Measure, Tool, at, clip_of, these, time_of};
 use crate::app::SpliceApp;
 use crate::camera::{CameraEdit, quality};
 use crate::commands::Command;
+use crate::effects::ClipFx;
+use crate::pin_ui::PinEdit;
 
 type Run = Result<Did, String>;
 
@@ -109,7 +111,79 @@ pub fn tools() -> Vec<Tool> {
                 }
             },
         },
+        Tool {
+            name: "corner_pin",
+            kind: Kind::Change,
+            about: "Bends the picture of a clip or title so that its four corners lie on a screen, a sign, a poster or a wall that is seen at an angle. Give corners, or an earlier pin; with follow they then go along with that surface in the footage below, as keyframes. Look at the footage large before, and at the result at several times.",
+            schema: object(
+                &[
+                    ("clip", text("What is to lie on the surface.")),
+                    (
+                        "corners",
+                        list(
+                            list(number(-200.0, 300.0, ""), 2, 2, "[x, y]"),
+                            4,
+                            4,
+                            "Where its corners are to be, [x, y] in percent of the frame, in the order upper left, upper right, lower right, lower left as its own picture has them.",
+                        ),
+                    ),
+                    ("at", seconds("The moment that corners and follow are for (the playhead if not given).")),
+                    (
+                        "keyframe",
+                        flag("Keyframes for the corners, to move them by hand: give corners at several times."),
+                    ),
+                    ("follow", text("The footage clip whose surface they are on: they go along with it.")),
+                    ("off", flag("Not pinned; the corners are kept. false: on again.")),
+                    ("remove", flag("Take the pin and its keyframes away.")),
+                ],
+                &["clip"],
+            ),
+            run: corner_pin,
+            says: |p, a| {
+                let who = these(p, &a["clip"]);
+                if a["remove"] == true {
+                    format!("Take the corner pin off {who}")
+                } else if a["follow"].is_string() {
+                    format!("Pin the corners of {who} to a surface in {}", these(p, &a["follow"]))
+                } else if a["off"].is_boolean() && !a["corners"].is_array() {
+                    format!("Switch the corner pin of {who} {}", if a["off"] == true { "off" } else { "on" })
+                } else {
+                    format!("Pin the corners of {who} at {}", at(p, &a["at"]))
+                }
+            },
+        },
     ]
+}
+
+fn corner_pin(app: &mut SpliceApp, a: &Value) -> Run {
+    let p = app.doc.project().clone();
+    let clip = clip_of(&p, &a["clip"])?;
+    let c = p.clip(&clip).cloned().expect("looked up");
+    if a["remove"] == true || a["off"].is_boolean() {
+        let mut fx = ClipFx::of(&c);
+        if a["remove"] == true {
+            crate::pin_ui::clear(&mut fx);
+        } else {
+            fx.pin.get_or_insert_with(Default::default).enabled = (a["off"] == true).then_some(false);
+        }
+        app.run(Command::SetFx(clip.clone(), Box::new(fx)))?;
+    }
+    if (a["corners"].is_array() || a["follow"].is_string())
+        && let Some(t) = time_of(&p, &a["at"])?
+    {
+        app.doc.editor.time = t;
+    }
+    if let Some(list) = a["corners"].as_array() {
+        let q: Vec<[f64; 2]> = list.iter().filter_map(spot).collect();
+        let corners = <[[f64; 2]; 4]>::try_from(q).map_err(|_| "Give four corners, each [x, y].")?;
+        app.run(Command::Pin(PinEdit::Put { clip: clip.clone(), corners, key: a["keyframe"] == true }))?;
+    }
+    if a["follow"].is_string() {
+        let under = clip_of(&p, &a["follow"])?;
+        app.run(Command::Pin(PinEdit::Follow { clip, under }))?;
+        return Ok(Did::Measuring(Measure::Pin));
+    }
+    Ok(Did::Said(String::new()))
 }
 
 fn spot(v: &Value) -> Option<[f64; 2]> {

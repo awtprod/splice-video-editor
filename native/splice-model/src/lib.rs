@@ -32,6 +32,7 @@ pub mod js;
 mod luts;
 pub mod migrate;
 pub mod paths;
+pub mod pin;
 pub mod schema;
 pub mod secondary;
 pub mod space;

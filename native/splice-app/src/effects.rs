@@ -164,6 +164,8 @@ pub struct ClipFx {
     pub finish: Option<splice_model::finish::Finish>,
     /// Noise reduction ([`crate::denoise_ui`]).
     pub denoise: Option<splice_model::denoise::Denoise>,
+    /// The corners of the picture ([`crate::pin_ui`]).
+    pub pin: Option<splice_model::pin::Pin>,
     pub keyframes: Option<Keyframes>,
 }
 
@@ -173,6 +175,7 @@ impl ClipFx {
             effects: c.effects.clone(),
             finish: c.finish.clone(),
             denoise: c.denoise.clone(),
+            pin: c.corner_pin.clone(),
             keyframes: c.keyframes.clone(),
         }
     }
@@ -182,6 +185,7 @@ impl ClipFx {
         c.effects = self.effects.clone().filter(|e| *e != Effects::default());
         c.finish = self.finish.clone().filter(|f| *f != Default::default());
         c.denoise = self.denoise.clone();
+        c.corner_pin = self.pin.clone().filter(|p| *p != Default::default());
         c.keyframes = self.keyframes.clone().filter(|k| !k.is_empty());
     }
 
@@ -358,6 +362,17 @@ fn flat(t: &Through, x: f64, y: f64) -> (f64, f64) {
 }
 
 impl PictureMap {
+    /// Fractions of a picture as it is seen, before its corners are pinned.
+    pub(crate) fn before_pin(pl: &splice_engine::Placement, rect: Rect) -> Option<PictureMap> {
+        let (ow, oh) = (f64::from(pl.output.0.max(1)), f64::from(pl.output.1.max(1)));
+        let on = Affine::scale(f64::from(rect.width()) / ow, f64::from(rect.height()) / oh)
+            .then(Affine::translate(f64::from(rect.min.x), f64::from(rect.min.y)));
+        let through = pl.scene.and_then(|t| Some((t, on, on.inverse()?)));
+        let to_screen = if through.is_some() { pl.lies } else { pl.lies.then(on) };
+        let to_picture = to_screen.inverse()?;
+        Some(PictureMap { to_screen, to_picture, through, lens: None, first: None, aspect: pl.aspect })
+    }
+
     pub fn screen(&self, u: f64, v: f64) -> Pos2 {
         let (u, v) = self.first.map_or((u, v), |(on, _)| apply(&on, u, v));
         let (u, v) = self.lens.map_or((u, v), |l| l.result(u, v, self.aspect));
@@ -740,6 +755,7 @@ pub fn reset_effects(fx: &mut ClipFx) {
     fx.effects = None;
     fx.finish = None;
     fx.denoise = None;
+    crate::pin_ui::clear(fx);
     if let Some(k) = fx.keyframes.as_mut() {
         let own = ["crop.", "mask.", splice_model::finish::PREFIX];
         k.retain(|name, _| !own.iter().any(|p| name.starts_with(p)));
@@ -1004,6 +1020,9 @@ impl SpliceApp {
             }
             self.easing_ui(ui, &clip);
             self.crop_ui(ui, &clip, &fx);
+            if !adjustment {
+                self.pin_ui(ui, &clip, &fx);
+            }
             self.masks_ui(ui, &clip, &fx, adjustment);
             if !adjustment {
                 if !title {

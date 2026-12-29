@@ -313,6 +313,8 @@ pub struct LayerPlan {
     pub follows: Vec<crate::follow::FollowPlan>,
     /// Where it stands in the scene of a tracked camera.
     pub scene: Option<Box<crate::scene::ScenePlan>>,
+    /// Where its corners are pinned, fractions of its picture.
+    pub pin: Option<[[f64; 2]; 4]>,
     /// How the layer combines with what is below.
     pub mode: splice_render::BlendMode,
     /// Masks, the chroma key and stabilisation at this frame (`crate::effects`).
@@ -652,6 +654,7 @@ fn unrendered(project: &Project, clip: &Clip, media: &[&Media], out: &mut Vec<No
                 || key == "pan"
                 || key.starts_with("crop.")
                 || key.starts_with("mask.")
+                || splice_model::pin::parse_key(key).is_some()
                 || crate::colour::ANIMATED.iter().any(|a| a.0 == key)
                 || crate::secondary::is_key(key)
                 || crate::finish::is_key(key);
@@ -876,6 +879,7 @@ pub fn plan_frame_in(
                 tracks: Vec::new(),
                 follows: follows(project, clip, time, &mut notices),
                 scene: scene(project, clip, time, &mut notices),
+                pin: pin_at(clip, local),
                 mode: crate::colour::blend_mode(clip),
                 fx: fx.map(Box::new),
                 finish: crate::finish::at(clip, &[], local, rate.frame_round(time - clip.start))
@@ -1203,11 +1207,25 @@ fn layer(
         tracks,
         follows: follows(project, clip, time, notices),
         scene: scene(project, clip, time, notices),
+        pin: pin_at(clip, local),
         mode: crate::colour::blend_mode(clip),
         fx: crate::effects::effects_at(clip, local, rate.frame().as_secs_f64()).map(Box::new),
         finish,
         denoise: crate::denoise::at(clip),
     }))
+}
+
+/// Where a clip's corners are pinned (`None`: nowhere else than they are).
+pub fn pin_at(clip: &Clip, local: f64) -> Option<[[f64; 2]; 4]> {
+    use splice_model::pin::{self, FIELDS};
+    let own = clip.corner_pin.as_ref();
+    let keyed = |f: &str| points(clip, &pin::key(f)).is_some();
+    if own.is_some_and(|p| p.enabled == Some(false)) || own.is_none() && !FIELDS.iter().any(|f| keyed(f)) {
+        return None;
+    }
+    let values = own.map(|p| p.values()).unwrap_or_default();
+    let values = std::array::from_fn(|i| animated(clip, &pin::key(FIELDS[i]), local, values[i]));
+    (values != [0.0; 8]).then(|| pin::corners(&values))
 }
 
 /// What of a clip follows another's track, with a notice when that is gone or not there now.

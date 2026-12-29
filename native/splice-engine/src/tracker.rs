@@ -101,7 +101,7 @@ pub(crate) struct Luma {
 
 impl Luma {
     #[cfg(test)]
-    fn new(w: usize, h: usize, f: impl Fn(usize, usize) -> f64) -> Luma {
+    pub(crate) fn made(w: usize, h: usize, f: impl Fn(usize, usize) -> f64) -> Luma {
         let v = (0..w * h).map(|i| (f(i % w, i / w).clamp(0.0, 1.0) * 65535.0).round() as u16).collect();
         Luma { w, h, v }
     }
@@ -1439,7 +1439,7 @@ mod tests {
     #[test]
     fn what_is_left_in_black_is_not_the_thing() {
         let picture = |light: f64| {
-            let l = Luma::new(64, 64, |x, y| light * texture(x as f64, y as f64, 2.0));
+            let l = Luma::made(64, 64, |x, y| light * texture(x as f64, y as f64, 2.0));
             Pyramid::of(&l, [0.0, 0.0, 64.0, 64.0]).levels.swap_remove(0)
         };
         let patch = Patch::of(&picture(1.0), [30.0, 30.0]).unwrap();
@@ -1484,7 +1484,7 @@ mod tests {
                 .collect();
             static BEHIND: std::sync::OnceLock<Vec<f64>> = std::sync::OnceLock::new();
             let behind = once(&BEHIND, 5.0);
-            Luma::new(W, H, |x, y| {
+            Luma::made(W, H, |x, y| {
                 let place = y * W + x;
                 let (x, y) = (x as f64, y as f64);
                 let (dx, dy) = (x - c[0], y - c[1]);
@@ -1682,7 +1682,7 @@ mod tests {
     #[test]
     fn there_must_be_something_to_hold_on_to() {
         let begin = |f: &dyn Fn(usize, usize) -> f64| {
-            Tracker::new(&Arc::new(Luma::new(W, H, f)), 1.0, 24.0, Box::new(Circle([200.0, 130.0], 55.0))).err()
+            Tracker::new(&Arc::new(Luma::made(W, H, f)), 1.0, 24.0, Box::new(Circle([200.0, 130.0], 55.0))).err()
         };
         assert_eq!(begin(&|_, _| 0.5), Some(Lost::Plain), "a wall");
         assert_eq!(begin(&|x, _| if x < 200 { 0.2 } else { 0.8 }), Some(Lost::Plain), "an edge");
@@ -1698,7 +1698,7 @@ mod tests {
                 (seed >> 40) as f64 / f64::from(1 << 24)
             };
             let v: Vec<f64> = (0..W * H).map(|_| 0.5 + 0.06 * (any() - 0.5)).collect();
-            Arc::new(Luma::new(W, H, move |x, y| v[y * W + x]))
+            Arc::new(Luma::made(W, H, move |x, y| v[y * W + x]))
         };
         if let Ok(mut t) = Tracker::new(&wall(1), 1.0, 24.0, Box::new(Circle([200.0, 130.0], 55.0))) {
             assert!((2..9).all(|i| t.step(wall(i)) != Ok(State::Sure)));

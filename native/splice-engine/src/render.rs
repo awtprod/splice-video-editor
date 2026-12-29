@@ -93,6 +93,10 @@ pub struct Placement {
     pub through: Option<splice_render::Through>,
     /// It is stabilised: a place of the picture as it was taken to its place now, fractions of it.
     pub held: Option<splice_render::Affine>,
+    /// Fractions of its picture as it is seen (a title's is the frame) to the output's pixels, before
+    /// its corners are pinned; and the scene it is seen in then.
+    pub lies: splice_render::Affine,
+    pub scene: Option<splice_render::Through>,
 }
 
 /// An open source: its index, its decoder (from the pool; none while a playback session's
@@ -1411,6 +1415,8 @@ impl Engine {
                 went: None,
                 through: None,
                 held: None,
+                lies: splice_render::Affine::scale(f64::from(ow), f64::from(oh)),
+                scene: None,
             });
             let colour = self.colour(seq, &adj, &frame.frame)?;
             if adj.opacity > 0.0 && (colour.is_some() || adj.is_finished()) {
@@ -1495,6 +1501,8 @@ impl Engine {
                     went: l.went(),
                     through: layer.through,
                     held: None,
+                    lies: self.picture_lies(plan, l, p, ow, oh),
+                    scene: self.scene_of(plan, l, ow, oh),
                 },
                 None => Placement {
                     clip: l.clip.clone(),
@@ -1512,6 +1520,8 @@ impl Engine {
                         let (w, h) = (f64::from(layer.frame.width), f64::from(layer.frame.height));
                         Affine::scale(w, h).then(s.inner).then(Affine::scale(1.0 / w, 1.0 / h)).inverse()
                     }),
+                    lies: self.picture_lies(plan, l, p, ow, oh),
+                    scene: self.scene_of(plan, l, ow, oh),
                 },
             };
             report.placed.push(place);
@@ -1525,6 +1535,39 @@ impl Engine {
         drop(layers);
         pending.clear();
         Ok(())
+    }
+
+    /// The scene a layer stands in, as its flat frame is seen on the output.
+    fn scene_of(&self, plan: &FramePlan, l: &LayerPlan, ow: u32, oh: u32) -> Option<splice_render::Through> {
+        let (w, h) = (plan.width, plan.height);
+        l.scene.as_ref()?.now.through((w, h), &output_map(w, h, ow, oh))
+    }
+
+    /// Where a layer lies flat on the output, from the fractions of its picture as it is seen (a
+    /// title's is the frame), before its corners are pinned and the scene it stands in.
+    fn picture_lies(
+        &self,
+        plan: &FramePlan,
+        l: &LayerPlan,
+        picture: &Picture,
+        ow: u32,
+        oh: u32,
+    ) -> splice_render::Affine {
+        let (w, h) = (plan.width, plan.height);
+        let out = output_map(w, h, ow, oh);
+        let (iw, ih, par) = match &l.content {
+            Content::Title(_) | Content::Roll(..) | Content::Black => (w, h, 1.0),
+            _ => {
+                let par = picture.frame.sample_aspect_ratio.map_or(1.0, |r| r.to_f64()).clamp(0.01, 100.0);
+                (picture.frame.full.0, picture.frame.full.1, par)
+            }
+        };
+        let to = match &l.content {
+            Content::Title(_) | Content::Roll(..) => title_affine(w, h, &l.transform).then(out),
+            _ if l.went().is_some() => crate::geometry::moved_affine(iw, ih, par, w, h, &l.transform).then(out),
+            _ => layer_affine(iw, ih, par, w, h, &l.transform, ow, oh),
+        };
+        splice_render::Affine::scale(f64::from(iw), f64::from(ih)).then(to)
     }
 
     fn layer<'a>(&self, plan: &FramePlan, l: &LayerPlan, picture: &'a Picture, ow: u32, oh: u32) -> Layer<'a> {
@@ -1559,11 +1602,24 @@ impl Engine {
                 to_full(frame).then(mirror(flip, iw, ih)).then(placed)
             }
         };
-        let through = l.scene.as_ref().and_then(|s| s.now.through((w, h), &out));
+        let through = self.scene_of(plan, l, ow, oh);
         let shift = (l.shift != [0.0; 2]).then(|| crate::sweep::moved(l.shift, (w, h), &out));
         let transform = match (shift, &through) {
             (Some(by), None) => transform.then(by),
             _ => transform,
+        };
+        let shadow = l.finish.as_ref().and_then(|f| f.shadow).map(|s| {
+            // (Pixels of the output, wherever the clip is and however large.)
+            let high = f64::from(h) * out.e.abs();
+            let (offset, blur) = (s.offset.map(|v| v * high), s.blur * high);
+            splice_render::looks::Shadow { offset, blur, opacity: s.opacity, colour: s.colour }
+        });
+        let through = match &l.pin {
+            Some(pin) => {
+                let round = shadow.map_or(0.0, |s| 3.0 * s.blur + s.offset[0].abs().max(s.offset[1].abs()));
+                Some(crate::scene::pinned(through, pin, &self.picture_lies(plan, l, picture, ow, oh), round))
+            }
+            None => through,
         };
         let mut layer = Layer::new(frame, transform);
         // (A push moves the picture it is in, not the thing on its plane.)
@@ -1573,12 +1629,7 @@ impl Engine {
         layer.graphic = matches!(l.content, Content::Still { .. }) && frame.color.guessed.transfer;
         layer.opacity = l.opacity as f32;
         layer.gain = l.gain as f32;
-        layer.shadow = l.finish.as_ref().and_then(|f| f.shadow).map(|s| {
-            // (Pixels of the output, wherever the clip is and however large.)
-            let high = f64::from(h) * out.e.abs();
-            let (offset, blur) = (s.offset.map(|v| v * high), s.blur * high);
-            splice_render::looks::Shadow { offset, blur, opacity: s.opacity, colour: s.colour }
-        });
+        layer.shadow = shadow;
         layer.dip = l.dip.map(|(c, much)| (c.map(|c| c as f32), much as f32));
         if picture.rolls {
             // It is cut where the frame is, wherever its own picture ends.
@@ -1845,14 +1896,14 @@ impl Engine {
         frame: (u32, u32),
         report: &mut FrameReport,
     ) -> Result<std::result::Result<crate::scene::Seen, String>> {
-        let transform = match &s.follow {
+        let transform = match &s.under.follow {
             Some(f) => match self.thing(seq, &f.thing, frame, report)? {
-                Ok(now) => crate::follow::placed(&s.transform, &f.follow.moved(&now), frame),
+                Ok(now) => crate::follow::placed(&s.under.transform, &f.follow.moved(&now), frame),
                 Err(why) => return Ok(Err(why)),
             },
-            None => s.transform,
+            None => s.under.transform,
         };
-        let seen = self.footage_seen(seq, &s.footage(), report)?;
+        let seen = self.footage_seen(seq, &s.under.footage(&s.file), report)?;
         let seen = seen.map_err(|e| if e.is_empty() { crate::camera::OTHER_FILE.into() } else { e });
         Ok(seen.map(|seen| s.seen(&seen, &transform, frame)))
     }

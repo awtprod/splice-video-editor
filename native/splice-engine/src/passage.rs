@@ -145,6 +145,7 @@ fn map_layer(p: &Project, c: &Clip, s: &TransitionStyle) -> Option<LayerPlan> {
         tracks: Vec::new(),
         follows: Vec::new(),
         scene: None,
+        pin: None,
         mode: splice_render::BlendMode::Normal,
         fx: None,
         finish: None,

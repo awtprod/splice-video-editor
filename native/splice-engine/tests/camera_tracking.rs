@@ -127,7 +127,7 @@ fn project(file: &Path, from: f64, frames: f64, clip: serde_json::Value) -> Proj
 }
 
 fn track(p: &Project, file: &Path, options: Options) -> Result<Camera, String> {
-    run(&prepare(p, "c", options, None)?, file, &|_| true, &mut |_, _| {})
+    run(&prepare(p, "c", options, None)?, file, &|_| true)
 }
 
 /// The walk: sideways and ahead, looking about.
@@ -189,7 +189,7 @@ fn a_walk_through_a_room_is_found_from_its_file() {
     let e = track(&project(&file, 0.0, 20.0, json!({})), &file, known).unwrap_err();
     assert!(e.contains("no mask"), "{e}");
     let job = prepare(&p, "c", Options::default(), Some((0, 20))).unwrap();
-    assert_eq!(run(&job, &file, &|done| done < 0.1, &mut |_, _| {}).unwrap_err(), CANCELLED);
+    assert_eq!(run(&job, &file, &|done| done < 0.1).unwrap_err(), CANCELLED);
 }
 
 #[test]

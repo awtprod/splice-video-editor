@@ -445,6 +445,8 @@ pub struct SpliceApp {
     pub following: crate::following::FollowPanel,
     pub tracking: crate::tracking::TrackingPanel,
     pub camera: crate::camera::CameraPanel,
+    /// The corner pin's group and its handles.
+    pub pin: crate::pin_ui::PinPanel,
     /// The settings of camera RAW clips.
     pub raw: crate::raw_ui::RawPanel,
     /// Cameras' own proxies of RAW clips.
@@ -655,6 +657,7 @@ impl SpliceApp {
             following: Default::default(),
             tracking: Default::default(),
             camera: Default::default(),
+            pin: Default::default(),
             joins: Default::default(),
             automation: Default::default(),
             sound_fx: Default::default(),
@@ -874,6 +877,7 @@ impl SpliceApp {
         self.raw.let_go();
         self.tracking.forget();
         self.camera.forget();
+        self.pin.forget();
         self.effects.preview = None;
         self.effects.denoise.forget();
         self.colour.balance = Default::default();
@@ -1587,6 +1591,7 @@ impl SpliceApp {
         self.run_pending();
         self.take_tracking(&ctx);
         self.take_camera(&ctx);
+        self.take_pin(&ctx);
         self.denoise_housekeeping(&ctx);
         self.balance_housekeeping(&ctx);
         self.hold_effects();
