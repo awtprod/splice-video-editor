@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use sha2::Digest as _;
 use splice_model::Project;
 use splice_model::maps::SUBJECT;
 use splice_model::schema::{Clip, ClipKind, Mask};
@@ -79,8 +80,11 @@ fn missed(project: &Project, clip: &str, mask: &Mask, maps: &Maps, within: Optio
 /// A thing that was to be hidden and will be seen.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Uncovered {
-    /// The map of its mask: what [`Maps::agree`] is asked with.
+    /// The map of its mask, the clip and its sequence, and which things in which of the file's frames: what
+    /// [`Maps::agree`] is told.
     pub map: String,
+    pub place: String,
+    pub what: Vec<(u64, u8)>,
     /// The clip, as the user knows it, and where that is lost (labels of its sequence).
     pub clip: String,
     pub frames: usize,
@@ -103,21 +107,45 @@ pub fn uncovered(project: &Project, maps: &Maps, (first, stop): (i64, i64)) -> V
             out.extend(uncovered(child, maps, (0, i64::MAX)));
         }
         for m in hiding(c) {
-            let lost = missed(project, &c.id, m, maps, Some((first, stop)));
+            let mut lost = missed(project, &c.id, m, maps, Some((first, stop)));
             let Some(map) = &m.map else { continue };
-            let agreed = maps.agreed(&map.id);
-            if lost.iter().all(|(_, n, what)| agreed.get(n).is_some_and(|a| a & what == *what)) {
+            let place = place(project, c);
+            let agreed = maps.agreed(&map.id, &place);
+            lost.retain(|(_, n, what)| agreed.get(n).is_none_or(|a| a & what != *what));
+            if lost.is_empty() {
                 continue;
             }
+            let what: BTreeMap<u64, u8> = lost.iter().map(|(_, n, what)| (*n, *what)).collect();
             let lost = Lost { frames: lost.into_iter().map(|(f, _, what)| (f, what)).collect() };
             let tc = project.timecode();
             let at = lost.said(|f| tc.label(project.frame_rate.frames(f)));
-            out.push(Uncovered { map: map.id.clone(), clip: named_in(project, &c.id), frames: lost.frames.len(), at });
+            let (map, what, clip) = (map.id.clone(), what.into_iter().collect(), named_in(project, &c.id));
+            out.push(Uncovered { map, place, what, clip, frames: lost.frames.len(), at });
         }
     }
-    let mut seen = std::collections::BTreeSet::new();
-    out.retain(|u| seen.insert((u.map.clone(), u.clip.clone())));
-    out
+    // (A sequence that is nested twice.)
+    let mut once: Vec<Uncovered> = Vec::new();
+    for u in out {
+        if !once.contains(&u) {
+            once.push(u);
+        }
+    }
+    once
+}
+
+/// A clip of a sequence, as an agreement names it.
+fn place(project: &Project, c: &Clip) -> String {
+    let sum = sha2::Sha256::digest(serde_json::json!([project.name, c.id]).to_string());
+    sum[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What of it the user is told: the clips and in which frames.
+pub fn told(all: &[Uncovered]) -> String {
+    let one = |u: &Uncovered| {
+        let n = if u.frames == 1 { "one frame".into() } else { format!("{} frames", u.frames) };
+        format!("{}: what the magic mask hides was not found in {n} ({}) and is seen if it is there.", u.clip, u.at)
+    };
+    all.iter().map(one).collect::<Vec<_>>().join(" ")
 }
 
 /// How an export's question ends, when that is all that holds it up.
@@ -126,31 +154,75 @@ pub const LIKE_THIS: &str = "Export it like this?";
 /// An export that lacks nothing else asks whether what is uncovered may be seen; one that is refused for
 /// `why` says that as well, so that both are known at once. (The answer is [`Maps::agree`].)
 pub(crate) fn asked(why: Result<(), String>, project: &Project, maps: &Maps, frames: (i64, i64)) -> Result<(), String> {
-    let one = |u: &Uncovered| {
-        let n = if u.frames == 1 { "one frame".into() } else { format!("{} frames", u.frames) };
-        format!("{}: what the magic mask hides was not found in {n} ({}) and is seen if it is there.", u.clip, u.at)
-    };
-    let said: Vec<String> = uncovered(project, maps, frames).iter().map(one).collect();
-    match (why, said.join(" ")) {
+    match (why, told(&uncovered(project, maps, frames))) {
         (why, said) if said.is_empty() => why,
         (Ok(()), said) => Err(format!("{said} {LIKE_THIS}")),
         (Err(why), said) => Err(format!("{why} When that is there, this will be asked about: {said}")),
     }
 }
 
-/// The masks of a clip that uncover what they are on when it is not found: one that takes the thing away,
-/// and the window of what hides it. (Where all but the thing is hidden, all is hidden then.)
-fn hiding(c: &Clip) -> impl Iterator<Item = &Mask> {
-    let covers = |s: &&Secondary| {
-        let keyed = |f: &str| {
-            let keys = c.keyframes.as_ref().and_then(|k| k.get(&secondary::key(s.id, f)));
-            keys.filter(|k| !k.is_empty()).map(|k| k.iter().any(|k| k.value > 0.0))
-        };
-        let on = |f: &str| keyed(f).unwrap_or_else(|| s.value(f).is_some_and(|v| v > 0.0));
-        s.is_on() && (on("mosaic") || on("blur"))
-    };
-    let windows = secondary::list(c).iter().filter(covers).filter_map(|s| s.window.as_ref());
-    let windows = windows.filter(|w| w.enabled != Some(false) && w.invert != Some(true));
+/// The magic masks of a clip that uncover the thing when it is not found: found, it is hidden, and lost, it is
+/// seen. By what is drawn at its place ([`splice_render::fx`], [`splice_render::secondary`]) from the masks
+/// that read the same map. What the others and the colours a correction is for make of the place is not
+/// known: then it is asked if it can be so.
+fn hiding(c: &Clip) -> Vec<&Mask> {
     let own = c.effects.iter().filter(|e| e.bypass != Some(true)).filter_map(|e| e.masks.as_ref()).flatten();
-    own.filter(|m| m.enabled != Some(false) && m.invert == Some(true)).chain(windows).filter(|m| m.shape == SUBJECT)
+    let own: Vec<&Mask> = own.filter(|m| m.enabled != Some(false)).collect();
+    let covers: Vec<&Secondary> = secondary::list(c).iter().filter(|s| covers(c, s)).collect();
+    let windows: Vec<&Mask> = covers.iter().filter_map(|s| window(s)).collect();
+    let mut out: Vec<&Mask> = Vec::new();
+    for m in own.iter().chain(&windows).filter(|m| m.shape == SUBJECT && m.map.is_some()) {
+        if !out.iter().any(|o| o.map == m.map) && uncovers(&own, &covers, m) {
+            out.push(m);
+        }
+    }
+    out
+}
+
+/// Whether a correction is on and makes a mosaic or a blur, at some time.
+fn covers(c: &Clip, s: &Secondary) -> bool {
+    let keyed = |f: &str| {
+        let keys = c.keyframes.as_ref().and_then(|k| k.get(&secondary::key(s.id, f)));
+        keys.filter(|k| !k.is_empty()).map(|k| k.iter().any(|k| k.value > 0.0))
+    };
+    let on = |f: &str| keyed(f).unwrap_or_else(|| s.value(f).is_some_and(|v| v > 0.0));
+    s.is_on() && (on("mosaic") || on("blur"))
+}
+
+fn window(s: &Secondary) -> Option<&Mask> {
+    s.window.as_ref().filter(|w| w.enabled != Some(false))
+}
+
+/// What there may be of something at the thing's place, when it is found and when it is lost.
+type Can = Vec<(bool, bool)>;
+
+/// Whether what the map of `of` says uncovers its thing.
+fn uncovers(own: &[&Mask], covers: &[&Secondary], of: &Mask) -> bool {
+    let mask = |m: &Mask| -> Can {
+        let out = m.invert == Some(true);
+        match () {
+            () if m.opacity == Some(0.0) => vec![(false, false)],
+            () if m.shape == SUBJECT && m.map == of.map => vec![(!out, out)],
+            () => vec![(false, false), (true, true)],
+        }
+    };
+    // (The masks of a clip add up; without any, all of it is seen.)
+    let mut seen: Can = if own.is_empty() { vec![(true, true)] } else { vec![(false, false)] };
+    for m in own {
+        let with = |s: &(bool, bool)| mask(m).into_iter().map(|m| (s.0 || m.0, s.1 || m.1)).collect::<Vec<_>>();
+        seen = seen.iter().flat_map(with).collect();
+        seen.sort_unstable();
+        seen.dedup();
+    }
+    let hidden = |s: &&Secondary| -> Can {
+        let colours: &[bool] = if s.qualifier.is_some() { &[false, true] } else { &[true] };
+        let window = window(s).map_or(vec![(true, true)], &mask);
+        let turned = |on: bool| on != (s.invert == Some(true));
+        let one = |q: &bool| window.iter().map(|w| (turned(*q && w.0), turned(*q && w.1))).collect::<Vec<_>>();
+        colours.iter().flat_map(one).collect()
+    };
+    let hidden: Vec<Can> = covers.iter().map(hidden).collect();
+    // (Nothing covers it when it is lost, and something does when it is found, or it is not drawn then.)
+    hidden.iter().all(|h| h.iter().any(|h| !h.1))
+        && seen.iter().any(|s| s.1 && (!s.0 || hidden.iter().flatten().any(|h| h.0 && !h.1)))
 }

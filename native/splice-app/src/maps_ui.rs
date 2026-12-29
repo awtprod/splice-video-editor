@@ -365,7 +365,12 @@ impl SpliceApp {
         let maps = self.shared_maps();
         let find = |m: &Media| self.proxies.view().find(m, base)?.original().map(Path::to_path_buf);
         let began = Instant::now();
-        maps::check(p, Some(&maps), &find, frames, &|| began.elapsed() < AT_ONCE).map(|_| ())
+        let ready = maps::check(p, Some(&maps), &find, frames, &|| began.elapsed() < AT_ONCE);
+        // (A look that did not come to the end asks nothing: the export's own does.)
+        if ready != Ok(false) {
+            self.tell_lost(p, frames);
+        }
+        ready.map(|_| ())
     }
 
     /// Why the last analysis of a mask failed, if it did.
@@ -386,10 +391,15 @@ impl SpliceApp {
         p.clip(clip).and_then(|c| self.map_look(&p, c, target)).is_some_and(|l| l.others)
     }
 
+    /// The sequence that an export with these settings draws, and which frames.
+    pub(crate) fn export_draws(&self, s: &ExportSettings) -> Option<(ValidProject, (i64, i64))> {
+        let selection: Vec<ClipId> = self.selection.iter().cloned().collect();
+        crate::export::drawn(self.doc.project(), &selection, s)
+    }
+
     /// The same for an export of the open sequence with these settings.
     pub(crate) fn export_maps_ready(&mut self, s: &ExportSettings) -> Result<(), String> {
-        let selection: Vec<ClipId> = self.selection.iter().cloned().collect();
-        let Some((p, frames)) = crate::export::drawn(self.doc.project(), &selection, s) else { return Ok(()) };
+        let Some((p, frames)) = self.export_draws(s) else { return Ok(()) };
         if s.lost {
             self.agree_lost(&p, frames)?;
         }

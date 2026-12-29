@@ -1,8 +1,9 @@
 //! A title behind a person or thing: the clip stays as it is, a copy of it with a mask that keeps only
 //! that thing lies above, and the title goes between the two. One edit.
 //!
-//! The copy shows the same frames in the same colours, so nobody sees that there are two. The title and
-//! the copy are linked with the clip and move with it; the copy has no sound of its own.
+//! The copy shows the same frames in the same colours, so nobody sees that there are two. The copy
+//! is linked with the clip and moves with it, and has no sound of its own. The title is not: who does not
+//! want it any more deletes it, and that must not take the shot along. ([`untitled`]: what is left then.)
 //!
 //! Where that would not be so, it is refused with the reason ([`unlike`]): a clip that is not opaque
 //! would show the thing twice, and a mask beside the thing's would lay its part over the title too.
@@ -131,7 +132,7 @@ pub fn title_behind(
         // (Large and in the middle: what is before it is to cover a part of it.)
         "titleStyle": {"fontWeight": 700, "fontSize": 16, "y": 50},
         "color": {"brightness": 100, "contrast": 100, "saturation": 100},
-        "volume": 100, "transition": "none", "linkGroup": group
+        "volume": 100, "transition": "none"
     }))
     .map_err(|e| crate::error::ModelError::new(Code::Refused, e.to_string()))?;
 
@@ -149,6 +150,29 @@ pub fn title_behind(
     next.clips.push(Arc::new(copy));
     // (One more in the group is not an edit of a part of it.)
     Ok(commit(p, next, ctx.without_links())?.map(|p| (p, made)))
+}
+
+/// The copies above a clip whose title between the two is gone since `before`: such a copy does nothing any
+/// more. `is`: a mask that keeps the thing.
+pub fn untitled(before: &ValidProject, now: &ValidProject, is: impl Fn(&Mask) -> bool) -> Vec<ClipId> {
+    let meets = |a: &Clip, b: &Clip| a.start < b.end() && a.end() > b.start;
+    let title = |p: &ValidProject, under: &Clip, copy: &Clip| {
+        let between = under.track.index() + 1..copy.track.index();
+        p.clips.iter().any(|t| t.kind == ClipKind::Title && between.contains(&t.track.index()) && meets(t, copy))
+    };
+    let masked = |c: &Clip| c.effects.iter().filter_map(|e| e.masks.as_ref()).flatten().any(&is);
+    let had = |under: &Clip, copy: &Clip| {
+        before.clip(&under.id).zip(before.clip(&copy.id)).is_some_and(|(u, c)| title(before, u, c))
+    };
+    let pictures = || now.clips.iter().filter(|c| c.kind == ClipKind::Video);
+    let left = pictures().filter(|copy| masked(copy)).filter(|copy| {
+        let its = |u: &&Arc<Clip>| {
+            u.track.index() < copy.track.index() && u.link_group == copy.link_group && u.media_id == copy.media_id
+        };
+        let under = pictures().filter(its).find(|u| meets(u, copy));
+        copy.link_group.is_some() && under.is_some_and(|u| had(u, copy) && !title(now, u, copy))
+    });
+    left.map(|c| c.id.clone()).collect()
 }
 
 /// Takes mask `n` off a clip, with its keyframes: those of the masks after it get their new numbers.

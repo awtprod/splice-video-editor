@@ -9,9 +9,9 @@
 //! `about.json` says what it is, and every run of an analysis has written its frames, one after
 //! the other, into a file of its own. A frame is there once all of it is: one that a crash cut off
 //! or that is damaged is not, for anybody who asks, and is made again (the newest good one of a
-//! frame is read). Nothing of it is in the project but the id. Files that end in `.kept` hold what else is
-//! known ([`beside`]): what a run needs to go on where it stopped, in which frames a thing was not
-//! found, and for which of them the user has said that an export may show them.
+//! frame is read). With it stands what was not found in it. Nothing of it is in the project but the id.
+//! Files that end in `.kept` hold what else is known ([`beside`]): what a run needs to go on where it
+//! stopped, and which frames the user has said an export may show though a thing was not found there.
 //!
 //! **Whose it is.** A map is a mask's only while the mask still says what it was made from
 //! ([`Of`]: a subject's clicks). [`About`] is made from that and compared with it here, and nowhere
@@ -51,7 +51,7 @@ use splice_model::track::Target;
 use splice_model::{Project, Time};
 pub use splice_models::Content;
 
-pub use beside::{Beside, Notes};
+pub use beside::Beside;
 pub use coverage::{Take, coverage};
 pub use frames::{Frames, Rgb, Upright};
 
@@ -72,6 +72,8 @@ pub const LARGEST: u32 = splice_render::maps::LARGEST;
 const MARK: u32 = 0x4d_41_50_31;
 /// Bytes of a record before its picture.
 const HEAD: usize = 40;
+/// The bits of a frame's number in it.
+const NUMBER: u32 = 56;
 /// Files of frames in one map that are read at most.
 const RUNS: usize = 10_000;
 /// Heads that are read between two questions whether to go on.
@@ -360,6 +362,8 @@ struct Place {
     size: (u32, u32),
     sum: u32,
     span: Span,
+    /// Which things were not found in it: bit n for the clicks' object n.
+    lost: u8,
     read: Read,
 }
 
@@ -589,6 +593,21 @@ impl Maps {
         })?
     }
 
+    /// The frames in which something was not found, each with what (bit n: the clicks' object n).
+    pub fn lost(&self, id: &str) -> BTreeMap<u64, u8> {
+        self.look(id, true, |k| k.lost()).unwrap_or_default()
+    }
+
+    /// What was not found in the frames of `times`, each given with a number of the caller's: that, the
+    /// file's frame, and which things.
+    pub fn lost_at(&self, id: &str, times: impl Iterator<Item = (i64, (Time, bool))>) -> Vec<(i64, u64, u8)> {
+        let (lost, spans) = self.look(id, true, |k| (k.lost(), k.spans())).unwrap_or_default();
+        if lost.is_empty() {
+            return Vec::new();
+        }
+        times.filter_map(|(f, t)| at(&spans, t).and_then(|n| Some((f, n, *lost.get(&n)?)))).collect()
+    }
+
     /// Begins or goes on with a map: its frames are put there one by one. (Two at once do no harm:
     /// each has a file of its own.)
     pub fn write(self: &Arc<Self>, about: &About) -> Result<Writer, String> {
@@ -686,11 +705,11 @@ fn crc(bytes: &[u8]) -> u32 {
     c.sum()
 }
 
-/// A record's head: mark, number, times, size, length and checksum of the picture; all little endian.
+/// A record's head: mark, number (its highest byte: what was not found), times, size, length and checksum of the picture; all little endian.
 /// The mark is written over these with their own checksum, so that a torn head is known for one.
-fn head(n: u64, span: Span, size: (u32, u32), packed: &[u8]) -> [u8; HEAD] {
+fn head(n: u64, span: Span, size: (u32, u32), packed: &[u8], lost: u8) -> [u8; HEAD] {
     let mut out = [0; HEAD];
-    out[4..12].copy_from_slice(&n.to_le_bytes());
+    out[4..12].copy_from_slice(&(n | u64::from(lost) << NUMBER).to_le_bytes());
     out[12..20].copy_from_slice(&span.from.ticks().to_le_bytes());
     out[20..28].copy_from_slice(&span.to.ticks().to_le_bytes());
     out[28..30].copy_from_slice(&(size.0 as u16).to_le_bytes());
@@ -714,9 +733,9 @@ fn unhead(b: &[u8; HEAD], run: &Arc<OsStr>, at: u64) -> Option<(u64, Place)> {
     let most = 2 * u64::from(size.0) * u64::from(size.1) + 100_000;
     let time = |i: usize| Time::from_ticks(long(i));
     let span = Span { from: time(12), to: time(20) };
-    let place = Place { run: run.clone(), at, len: word(32), size, sum: word(36), span, read: Read::Not };
-    (fair(size.0) && fair(size.1) && u64::from(place.len) <= most && span.from <= span.to)
-        .then_some((long(4) as u64, place))
+    let (n, lost) = (long(4) as u64 & ((1 << NUMBER) - 1), b[11]);
+    let place = Place { run: run.clone(), at, len: word(32), size, sum: word(36), span, lost, read: Read::Not };
+    (fair(size.0) && fair(size.1) && u64::from(place.len) <= most && span.from <= span.to).then_some((n, place))
 }
 
 /// Looks for frames in `folder`, behind what is known of its files: the files there are, and what is
@@ -807,6 +826,11 @@ impl Known {
         all
     }
 
+    fn lost(&self) -> BTreeMap<u64, u8> {
+        let one = |n: &u64| Some((*n, self.newest(*n)?.lost)).filter(|(_, lost)| *lost != 0);
+        self.frames.keys().filter_map(one).collect()
+    }
+
     fn drop_run(&mut self, run: &Arc<OsStr>) {
         self.runs.remove(run);
         self.frames.values_mut().for_each(|all| all.retain(|p| p.run != *run));
@@ -868,7 +892,7 @@ pub struct Apart {
 
 impl Apart {
     pub fn put(&mut self, n: u64, span: Span, map: &Map) -> Result<(), String> {
-        put(&mut self.file, self.kind, n, span, map)
+        put(&mut self.file, self.kind, n, span, map, 0)
     }
 }
 
@@ -879,14 +903,14 @@ impl Drop for Apart {
     }
 }
 
-fn put(file: &mut std::fs::File, kind: Kind, n: u64, span: Span, map: &Map) -> Result<(), String> {
+fn put(file: &mut std::fs::File, kind: Kind, n: u64, span: Span, map: &Map, lost: u8) -> Result<(), String> {
     map.check()?;
     if map.kind() != kind {
         return Err("a map of another kind".into());
     }
     let failed = |e: std::io::Error| format!("What was worked out could not be kept: {e}");
     let packed = map.pack().map_err(failed)?;
-    let mut record = head(n, span, (map.width, map.height), &packed).to_vec();
+    let mut record = head(n, span, (map.width, map.height), &packed, lost).to_vec();
     record.extend_from_slice(&packed);
     file.write_all(&record).map_err(failed)
 }
@@ -904,8 +928,14 @@ impl Writer {
 
     /// Puts frame `n` there, which the file shows at the times `span`.
     pub fn put(&mut self, n: u64, span: Span, map: &Map) -> Result<(), String> {
+        self.put_found(n, span, map, 0)
+    }
+
+    /// The same, with what was not found in it (bit n: the clicks' object n): in the frame's own record, so
+    /// that nobody has the one without the other.
+    pub fn put_found(&mut self, n: u64, span: Span, map: &Map, lost: u8) -> Result<(), String> {
         // (Whole, or at the end of the file and not read: then nothing may come after it.)
-        put(&mut self.file, self.about.kind, n, span, map)?;
+        put(&mut self.file, self.about.kind, n, span, map, lost)?;
         // (By another window: then nobody will ever find this one.)
         if !self.path.exists() || !self.path.with_file_name(ABOUT).exists() {
             return Err(GONE.into());
@@ -1117,15 +1147,15 @@ pub fn check(
     frames: (i64, i64),
     go: &dyn Fn() -> bool,
 ) -> Result<bool, String> {
-    match (maps, lacking(project, maps, find, frames, go)) {
+    match (maps, lacks(project, maps, find, frames, go)) {
         // (What has to be asked is asked by the look that comes to the end.)
         (None, why) | (_, why @ Ok(false)) => why,
         (Some(maps), why) => crate::subject::asked(why.map(|_| ()), project, maps, frames).map(|()| true),
     }
 }
 
-/// The same without what was lost.
-fn lacking(
+/// [`check`] without the question about what was lost.
+pub(crate) fn lacks(
     project: &Project,
     maps: Option<&Maps>,
     find: &dyn Fn(&Media) -> Option<PathBuf>,
@@ -1148,7 +1178,7 @@ fn lacking(
         nests.extend(root.filter(|r| r.nested_project.is_some() && nests.iter().all(|n| n.id != r.id)));
     }
     for child in nests.iter().filter_map(|n| n.nested_project.as_deref()) {
-        if !lacking(child, maps, find, (0, i64::MAX), go)? {
+        if !lacks(child, maps, find, (0, i64::MAX), go)? {
             return Ok(false);
         }
     }

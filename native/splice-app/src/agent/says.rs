@@ -20,14 +20,18 @@ pub(super) fn in_full(app: &mut SpliceApp, tool: &Tool, a: &Value) -> Option<Str
             let s = super::deliver::settings(app, a).ok()?;
             let mut with = a.clone();
             with["path"] = json!(s.makes().display().to_string());
+            let lost = if s.lost { super::deliver::lost_too(app, app.export_draws(&s)) } else { None };
+            // (Said below, frame by frame.)
+            with["lost_agreed"] = json!(false);
             let said = says(app, &with);
             let beside = app.caption_plan(&s).ok()?.0;
             let beside: Vec<String> = beside.iter().map(|t| name(&t.path)).collect();
-            Some(if beside.is_empty() {
+            let said = if beside.is_empty() {
                 said
             } else {
                 format!("{said}, and the captions beside it: {}", beside.join(", "))
-            })
+            };
+            Some(format!("{said}{}", lost.unwrap_or_default()))
         }
         "export_timeline" => {
             let of = a["name"].as_str().map(str::to_string);

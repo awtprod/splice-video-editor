@@ -3,8 +3,8 @@
 
 use serde_json::{Value, json};
 use splice_model::edit::Ids;
-use splice_model::edit::behind::{Behind, take_mask, title_behind};
-use splice_model::edit::ops::Ctx;
+use splice_model::edit::behind::{Behind, take_mask, title_behind, untitled};
+use splice_model::edit::ops::{self, Ctx};
 use splice_model::migrate::open_any;
 use splice_model::schema::{Clip, Mask};
 use splice_model::{ClipId, Time, ValidProject};
@@ -56,7 +56,8 @@ fn the_title_goes_between_the_clip_and_its_copy() {
     assert_eq!((copy.source_in, copy.speed, copy.opacity), (under.source_in, under.speed, under.opacity));
     assert_eq!((copy.embedded_audio, under.embedded_audio), (Some(false), None));
     let group = &p.clip("s").unwrap().link_group;
-    assert!(group.is_some() && [&copy, &under, &title].iter().all(|c| c.link_group == *group));
+    assert!(group.is_some() && [&copy, &under].iter().all(|c| c.link_group == *group));
+    assert_eq!(title.link_group, None, "who deletes the title keeps the shot");
     assert!(!made.whole, "nothing was cut out of it before");
     assert_eq!((shapes(&copy), shapes(&under), made.mask), (vec!["ellipse"], vec![], 0));
 }
@@ -111,6 +112,8 @@ fn where_the_copy_would_be_seen_it_is_refused_with_the_reason() {
     // What was cut away is not brought back unasked.
     assert!(why(masks(json!([{"shape": "ellipse", "invert": true}]))).contains("leaves the thing out"));
     assert!(why(masks(json!([{"shape": "ellipse", "invert": true, "enabled": false}]))).contains("leaves the thing"));
+    let two = json!([{"shape": "ellipse"}, {"shape": "ellipse", "invert": true}]);
+    assert!(why(masks(two)).contains("leaves the thing out"), "the second one of two");
     // The thing would show twice, or through what is to come.
     let key = |name: &str, v: f64| json!({"keyframes": {name: [{"time": 0, "value": v}, {"time": 1, "value": 100}]}});
     assert!(why(json!({"opacity": 50})).contains("not opaque"));
@@ -135,11 +138,24 @@ fn where_the_copy_would_be_seen_it_is_refused_with_the_reason() {
 }
 
 #[test]
-fn the_title_moves_with_the_clip() {
+fn the_copy_goes_with_the_clip_and_the_title_by_itself() {
     let (next, made) = behind(&project(json!([clip("c", 1, 1.0)]), json!({})), "c").unwrap();
     let moved = splice_model::edit::linked_clips(&next, next.clip("c").unwrap(), true);
     let moved: Vec<&ClipId> = moved.iter().map(|c| &c.id).collect();
-    assert!(moved.contains(&&made.title) && moved.contains(&&made.copy) && moved.len() == 2);
+    assert_eq!(moved, [&made.copy]);
+    let is = |m: &Mask| m.shape == "ellipse";
+    let gone = |ids: &[&ClipId]| {
+        let ids: Vec<ClipId> = ids.iter().map(|id| (*id).clone()).collect();
+        ops::delete_clips(&next, &ids, false, CTX, &mut Ids::default()).unwrap().unwrap()
+    };
+    // Without the title the shot and its copy are there, and the copy is known for one that is left.
+    let left = gone(&[&made.title]);
+    assert!(left.clip("c").is_some() && left.clip(&made.copy).is_some() && left.clips.len() == 2);
+    assert_eq!(untitled(&next, &left, is), std::slice::from_ref(&made.copy));
+    assert_eq!((untitled(&next, &next, is), untitled(&left, &left, is)), (vec![], vec![]));
+    // The shot takes its copy along.
+    let title = gone(&[&"c".into()]);
+    assert_eq!((title.clips.len(), untitled(&next, &title, is)), (1, vec![]));
 }
 
 #[test]

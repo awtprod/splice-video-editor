@@ -330,7 +330,7 @@ impl Eyes for ByPlace {
             took.iter().any(|t| (x - t.0).abs() < 30.0 && (y - t.1).abs() < 30.0)
         };
         // (How sure it is tells how much it remembers, so that the least thing forgotten shows.)
-        let sure = 1.0 + 0.1 * (whole.len() + pointers.len()) as f32;
+        let sure = 1.0 + 0.1 * (whole.iter().filter(|w| w.1.is_some()).count() + pointers.len()) as f32;
         Ok(Outline {
             cells: (0..CELLS * CELLS).map(|i| if on(i) { sure } else { -sure }).collect(),
             there: if took.is_empty() { -1.0 } else { 1.0 },
@@ -519,15 +519,18 @@ fn an_outline_holds_still_where_the_picture_does_and_not_where_it_moves() {
         p.rgb[0] = (f % 2) as u8;
         Ok(p)
     };
-    let mut last = Vec::new();
+    let (mut last, mut lost) = (Vec::new(), Vec::new());
     let mut done = |_: i64, _: &Picture, found: &Found| {
         last = found.cells.clone();
+        lost.push(found.lost);
         Ok(Go::On)
     };
     follow(&Trembling, &plan, 1, &|_| true, &mut picture, &mut Drawer::default(), &mut done).unwrap();
     let (still, moving) = (last[100 * CELLS + 60], last[100 * CELLS + 200]);
     assert!(still.abs() < 0.4, "where nothing moves it trembles by {still}");
     assert!((moving - 1.0).abs() < 1e-3, "where it moves the new outline counts: {moving}");
+    // Nothing is inside in the first one, however sure it is that it is there.
+    assert_eq!((lost[0], lost[9]), (1, 0), "{lost:?}");
 }
 
 #[test]

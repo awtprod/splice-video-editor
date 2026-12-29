@@ -157,6 +157,12 @@ pub fn tools() -> Vec<Tool> {
 /// What a yes to `lost_agreed` is to.
 const LOST_TOO: &str = "also where a magic mask lost what it was to hide, which is seen there";
 
+/// The same with the clips and the frames of what an export draws. The user is told of them so.
+pub(super) fn lost_too(app: &mut SpliceApp, drawn: Option<(splice_model::ValidProject, (i64, i64))>) -> Option<String> {
+    let lost = drawn.map(|(p, frames)| app.tell_lost(&p, frames)).filter(|l| !l.is_empty())?;
+    Some(format!(", {LOST_TOO}. {}", one_line(&splice_engine::subject::told(&lost))))
+}
+
 /// What the user is told of an export: everything that was chosen, so that a yes is to that.
 fn named(a: &Value) -> String {
     let preset = PRESETS.iter().position(|e| a["preset"] == *e).map(|i| recipe::PRESETS[i].name.to_string());
@@ -448,8 +454,15 @@ pub(crate) fn about_kept(app: &SpliceApp, a: &Value) -> bool {
 }
 
 /// The question for a call to render_queue: every file or folder it is about, and what becomes of it.
-pub(super) fn queue_question(app: &SpliceApp, a: &Value) -> Option<String> {
+pub(super) fn queue_question(app: &mut SpliceApp, a: &Value) -> Option<String> {
     let meant = meant_of(app, a);
+    let lost = if a["lost_agreed"] == true && matches!(a["action"].as_str(), Some("start" | "retry")) {
+        let drawn: Vec<_> = app.queue.jobs.iter().filter(|j| meant.contains(&j.id)).map(|j| j.drawn()).collect();
+        drawn.into_iter().filter_map(|d| lost_too(app, d)).collect()
+    } else {
+        String::new()
+    };
+    let app = &*app;
     let at = |j: &Job| {
         let of = one_line(&j.project().name);
         let left = if j.state == State::Kept {
@@ -480,7 +493,6 @@ pub(super) fn queue_question(app: &SpliceApp, a: &Value) -> Option<String> {
         _ => {
             let recorded = ", with sound that is not separated yet as it was recorded";
             let recorded = if a["as_recorded"] == true { recorded } else { "" };
-            let lost = if a["lost_agreed"] == true { format!(", {LOST_TOO}") } else { String::new() };
             format!("Export {all}{recorded}{lost}")
         }
     })

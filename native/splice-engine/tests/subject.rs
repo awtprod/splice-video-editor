@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use splice_engine::maps::{CANCELLED, Content, Data, Made, Making, Map, Maps, Rgb, Shows, State, Upright, state};
-use splice_engine::subject::{Asked, Finder, Finding, LIKE_THIS, about, check, takes, uncovered};
+use splice_engine::subject::{Asked, Finder, Finding, LIKE_THIS, Uncovered, about, check, takes, uncovered};
 use splice_model::Project;
 use splice_model::maps::Click;
 use splice_models::Error;
@@ -69,7 +69,7 @@ impl Eyes for ByColour {
 
     fn outline(&self, seen: &Vec<bool>, whole: &[(usize, &bool)], _: &[&bool], c: &[Point]) -> Result<Outline, Error> {
         let under = |p: &Point| seen[(p.y * 256.0) as usize * CELLS + (p.x * 256.0) as usize];
-        let orange = c.iter().find(|c| c.keep).map(under).unwrap_or_else(|| whole.iter().any(|w| *w.1));
+        let orange = c.iter().rfind(|c| c.keep).map(under).unwrap_or_else(|| whole.iter().any(|w| *w.1));
         // (In a part of the film it loses the thing, if it is told to.)
         let lost = self.loses.load(Ordering::SeqCst)
             && c.is_empty()
@@ -346,8 +346,54 @@ fn where_a_thing_was_not_found_is_kept_with_the_map() {
     assert_eq!(ready(&q, (0, 20)), Ok(()));
     let e = ready(&two, all).unwrap_err();
     assert!(e.contains("press Analyze") && e.contains("was not found in") && !e.contains(LIKE_THIS), "{e}");
-    f.maps.agree(&first).unwrap();
+    // What the user agrees to is what was named, and nothing more: not the rest of it, not the same in another
+    // sequence or another clip.
+    let agree = |u: &Uncovered| f.maps.agree(&u.map, &u.place, &u.what).unwrap();
+    let part = uncovered(&q, &f.maps, (0, from as i64 - 12 + 1));
+    assert_eq!((part.len(), part[0].frames, &part[0].what[..]), (1, 1, &[(from, 1 << 2)][..]));
+    agree(&part[0]);
+    assert_eq!(ready(&q, (0, from as i64 - 12 + 1)), Ok(()));
+    let rest = uncovered(&q, &f.maps, all);
+    assert_eq!((rest[0].frames, rest[0].what[0].0), (lost.len() - 1, from + 1), "the others were not named yet");
+    agree(&rest[0]);
     assert_eq!((uncovered(&q, &f.maps, all), ready(&q, all)), (vec![], Ok(())));
+    let mut other = q.clone();
+    other.name = "another".into();
+    assert_eq!(uncovered(&other, &f.maps, all)[0].frames, lost.len());
+    other = q.clone();
+    let mut c = (*other.clips[0]).clone();
+    c.id = "another".into();
+    other.clips.set(0, Arc::new(c));
+    assert_eq!(uncovered(&other, &f.maps, all)[0].frames, lost.len());
+    // Inside another sequence it is asked as well; what was agreed to there holds.
+    let nest = |inside: &Project| {
+        let empty = json!({"name": "inside", "width": W, "height": H, "fps": 24, "media": [], "clips": []});
+        let p = json!({"name": "outside", "width": W, "height": H, "fps": 24,
+            "media": [{"id": "n", "name": "n", "src": "", "type": "video", "duration": 2, "nestedProject": empty}],
+            "clips": [{"id": "x", "mediaId": "n", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0}]});
+        let mut p = splice_model::migrate::open_any(&p.to_string()).unwrap().project;
+        Arc::make_mut(&mut p.media[0]).nested_project = Some(Box::new(inside.clone()));
+        p
+    };
+    assert_eq!(uncovered(&nest(&other), &f.maps, all), uncovered(&other, &f.maps, all));
+    assert!(ready(&nest(&other), all).unwrap_err().ends_with(LIKE_THIS));
+    assert_eq!(ready(&nest(&q), all), Ok(()));
+    // An agreement that is damaged is none.
+    let said = |of: &str| {
+        let all = std::fs::read_dir(f.maps.root().join(&first)).unwrap().map(|e| e.unwrap().path());
+        all.filter(|p| p.to_string_lossy().contains(of)).collect::<Vec<_>>()
+    };
+    for path in said("agreed-") {
+        let was = std::fs::read(&path).unwrap();
+        for byte in [was.len() / 2, was.len() - 3] {
+            let mut bytes = was.clone();
+            bytes[byte] ^= 1;
+            std::fs::write(&path, bytes).unwrap();
+            assert!(!uncovered(&q, &f.maps, all).is_empty(), "byte {byte} of {}", was.len());
+        }
+        std::fs::write(&path, was).unwrap();
+    }
+    assert_eq!(ready(&q, all), Ok(()));
     let e = ready(&two, all).unwrap_err();
     assert!(e.contains("press Analyze") && !e.contains("was not found"), "{e}");
     // The same through a window that blurs, and one that blurs everything else.
@@ -361,14 +407,27 @@ fn where_a_thing_was_not_found_is_kept_with_the_map() {
         p.clips.set(0, Arc::new(c));
         p
     };
-    let agreed = std::fs::read_dir(f.maps.root().join(&first)).unwrap().map(|e| e.unwrap().path());
-    agreed.filter(|p| p.to_string_lossy().contains("agreed-")).for_each(|p| std::fs::remove_file(p).unwrap());
+    said("agreed-").iter().for_each(|p| std::fs::remove_file(p).unwrap());
     assert_eq!([false, true].map(|i| uncovered(&window(i), &f.maps, all).len()), [1, 0]);
     // A correction before that: frames of before it are taken over, these are made again.
     clicks.push(click(4, true, 2));
     f.follow(&f.project(0.0, 2.0, &clicks), &clicks).unwrap();
     assert_eq!(f.maps.lost(&id(&clicks)), lost);
-    assert!(f.maps.agreed(&id(&clicks)).is_empty(), "what was agreed to was the other map");
+    // Where it was lost is under the frame's own checksum: when that is damaged the frame is not there, and it
+    // is never taken for found.
+    turned(&mut q, false);
+    let run = &said(".frames")[0];
+    let (mut bytes, mut at) = (std::fs::read(run).unwrap(), 0);
+    while bytes[at + 11] == 0 {
+        at += 40 + u32::from_le_bytes(bytes[at + 32..at + 36].try_into().unwrap()) as usize;
+    }
+    bytes[at + 11] = 0;
+    std::fs::write(run, bytes).unwrap();
+    let again = Maps::new(f.maps.root());
+    // (They were put there from the click on, and behind what is damaged nothing is read.)
+    assert_eq!((again.frames(&first, ..), again.lost(&first)), ((10..from).collect(), [].into()));
+    let e = splice_engine::maps::check(&q, Some(&again), &|_| Some(f.path.clone()), all, &|| true).unwrap_err();
+    assert!(e.contains("press Follow through the clip"), "{e}");
     f.maps.delete(&first).unwrap();
     assert!(!f.maps.root().join(&first).exists() && f.maps.lost(&first).is_empty());
 }
@@ -406,6 +465,89 @@ fn what_one_thing_had_waits_on_the_disk_for_the_other() {
     assert!(f.looks() < 98 - 14, "the first half is not done again");
     assert_eq!((files(&f, &id, "parts-"), files(&f, &id, "way-"), f.state(&p)), (0, 0, State::Whole));
     (0..48).for_each(|n| is_the_disc(&f.maps.frame(&id, n).unwrap(), n as usize));
+}
+
+/// Something kept beside the map is damaged, or another window throws it away in the middle: it is made
+/// again, and what comes of it is the same.
+#[test]
+fn what_was_kept_and_is_damaged_or_gone_is_made_again() {
+    let clicks = [click(0, true, 0), click(47, true, 1)];
+    for gone in [false, true] {
+        let f = Film::new(&format!("subject-damaged-{gone}"));
+        f.eyes.slow.store(true, Ordering::SeqCst);
+        let p = f.project(0.0, 2.0, &clicks);
+        let id = about(&clicks, &Content::of(&f.path).unwrap()).id();
+        let until = |job: &Making, n: usize| {
+            while job.progress().0 < n {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let job = f.start(&p, &clicks);
+        until(&job, 16);
+        job.stop();
+        assert!(ended(&job).unwrap().stopped);
+        let kept = |of: &str| {
+            let all = std::fs::read_dir(f.maps.root().join(&id)).unwrap().map(|e| e.unwrap().path());
+            all.filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(of)).collect::<Vec<_>>()
+        };
+        if gone {
+            let job = f.start(&p, &clicks);
+            until(&job, 24);
+            [kept("parts-"), kept("way-")].concat().iter().for_each(|p| std::fs::remove_file(p).unwrap());
+            assert!(!ended(&job).unwrap().stopped);
+        } else {
+            for path in [kept("parts-"), kept("way-")].concat() {
+                let mut bytes = std::fs::read(&path).unwrap();
+                // (Of the parts: the last byte of the first one's outline, zlib's own checksum before it.)
+                let at = if path.to_string_lossy().contains("parts-") {
+                    16 + u32::from_le_bytes(bytes[9..13].try_into().unwrap()) as usize
+                } else {
+                    bytes.len() / 2
+                };
+                bytes[at] ^= 4;
+                std::fs::write(path, bytes).unwrap();
+            }
+            f.eyes.slow.store(false, Ordering::SeqCst);
+            assert!(!f.follow(&p, &clicks).unwrap().stopped);
+        }
+        assert_eq!((kept("parts-").len(), f.state(&p)), (0, State::Whole));
+        assert!(gone || kept("way-").is_empty(), "what is damaged is thrown away");
+        (0..48).for_each(|n| is_the_disc(&f.maps.frame(&id, n).unwrap(), n as usize));
+    }
+}
+
+/// What was remembered of a thing on its way is good for a later click only if it means the same thing: one
+/// that says in the same frame that something else is meant begins again there.
+#[test]
+fn what_was_remembered_before_a_correction_is_not_gone_on_with() {
+    let f = Film::new("subject-other-thing");
+    let mut clicks = vec![click(6, true, 0)];
+    let id = |c: &[Click]| about(c, &Content::of(&f.path).unwrap()).id();
+    f.follow(&f.project(0.5, 0.75, &clicks), &clicks).unwrap();
+    assert_eq!(files(&f, &id(&clicks), "way-"), 1, "for a clip that is made longer");
+    // Kept as it was, a later piece goes on from there; damaged, it comes from the click again.
+    f.looks();
+    f.follow(&f.project(1.25, 0.25, &clicks), &clicks).unwrap();
+    assert_eq!(f.looks(), 1 + 6);
+    let folder = f.maps.root().join(id(&clicks));
+    for e in std::fs::read_dir(folder).unwrap().map(|e| e.unwrap().path()) {
+        if e.file_name().unwrap().to_string_lossy().starts_with("way-") {
+            let mut bytes = std::fs::read(&e).unwrap();
+            let at = bytes.len() / 2;
+            bytes[at] ^= 1;
+            std::fs::write(e, bytes).unwrap();
+        }
+    }
+    f.follow(&f.project(1.5, 0.25, &clicks), &clicks).unwrap();
+    assert_eq!(f.looks(), 1 + (41 - 6));
+    // Not the disc, but what is round it.
+    clicks.push(Click { x: 90.0, y: 10.0, ..click(6, true, 0) });
+    f.follow(&f.project(1.75, 0.25, &clicks), &clicks).unwrap();
+    for n in 42..48 {
+        let Data::Subject(d) = f.maps.frame(&id(&clicks), n).unwrap().data else { panic!("a subject") };
+        let [x, y] = middle(n as f64).map(|v| v as usize);
+        assert!(d[y * W + x.min(W - 1)] < 9 && d[5 * W + 5] > 246, "frame {n}: it is still the disc");
+    }
 }
 
 #[test]

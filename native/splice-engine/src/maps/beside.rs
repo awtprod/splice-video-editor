@@ -1,13 +1,13 @@
-//! What lies beside the frames of a subject's map, in the same folder: in which frames a thing was not
-//! found, and what a run leaves for the next one that goes on ([`Shelf`]). It is as private and as easily
-//! made again as the map, and goes with it.
+//! What lies beside the frames of a subject's map, in the same folder: what a run leaves for the next one
+//! that goes on ([`Shelf`]), and which frames the user has agreed to be seen though the thing was not found
+//! in them. It is as private and as easily made again as the map, and goes with it. What is damaged is not
+//! there: it is made, or asked about, again.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use splice_model::Time;
 use splice_models::Error;
 use splice_models::subject::shelf::{Kept, Shelf};
 
@@ -16,7 +16,6 @@ use super::{KEPT, Maps, crc, files, unique};
 /// What the names of the files begin with.
 const WAY: &str = "way-";
 const PARTS: &str = "parts-";
-const LOST: &str = "lost-";
 const AGREED: &str = "agreed-";
 /// No outline packed is longer.
 const LONGEST: u64 = 1 << 20;
@@ -37,12 +36,6 @@ pub struct Beside {
     writing: Option<(Arc<Path>, std::fs::File)>,
 }
 
-/// Which things in which frames of a map something is noted of.
-pub struct Notes {
-    path: PathBuf,
-    file: Option<std::fs::File>,
-}
-
 struct Place {
     run: Arc<Path>,
     at: u64,
@@ -50,59 +43,42 @@ struct Place {
     sum: u32,
 }
 
-/// Which: object and frame; how long it is and its checksum.
+/// Which: object and frame; how long it is; and the checksum of these and of it.
 const HEAD: usize = 17;
+const SUMMED: usize = 13;
 
 fn failed(e: std::io::Error) -> String {
     format!("What was worked out could not be kept: {e}")
 }
 
 impl Maps {
-    /// The frames in which something was not found, each with what (bit n: the clicks' object n).
-    pub fn lost(&self, id: &str) -> BTreeMap<u64, u8> {
-        self.noted(id, LOST)
-    }
-
-    /// Which of those the user has agreed to be drawn as they are.
-    pub fn agreed(&self, id: &str) -> BTreeMap<u64, u8> {
-        self.noted(id, AGREED)
-    }
-
-    /// The user agrees to what is not found in this map now.
-    pub fn agree(&self, id: &str) -> Result<(), String> {
-        let mut notes = Notes::new(self.folder(id).expect("an id"), AGREED);
-        self.lost(id).into_iter().try_for_each(|(n, what)| notes.add(n, what))
-    }
-
-    /// What was not found in the frames of `times`, each given with a number of the caller's: that, the
-    /// file's frame, and which things.
-    pub fn lost_at(&self, id: &str, times: impl Iterator<Item = (i64, (Time, bool))>) -> Vec<(i64, u64, u8)> {
-        let lost = self.lost(id);
-        if lost.is_empty() {
-            return Vec::new();
-        }
-        let spans = self.look(id, true, |k| k.spans()).unwrap_or_default();
-        let one = |(f, t)| super::at(&spans, t).and_then(|n| Some((f, n, *lost.get(&n)?)));
-        times.filter_map(one).collect()
-    }
-
-    fn noted(&self, id: &str, begin: &str) -> BTreeMap<u64, u8> {
+    /// Which things in which frames of a map the user has agreed to be seen `at` a place (a clip of a
+    /// sequence) though they were not found, as they are written down: bit n for the clicks' object n.
+    pub fn agreed(&self, id: &str, at: &str) -> BTreeMap<u64, u8> {
         let mut all = BTreeMap::new();
-        for f in self.folder(id).iter().flat_map(|f| files(f)).filter(|f| named(&f.file_name(), begin).is_some()) {
-            let text = std::fs::read_to_string(f.path()).unwrap_or_default();
-            // (A line that a crash cut off has no end, and its frame was not put there.)
-            for (n, what) in text.split_inclusive('\n').filter_map(|l| l.strip_suffix('\n')?.split_once(' ')) {
-                if let (Ok(n), Ok(what)) = (n.parse(), what.parse::<u8>()) {
-                    *all.entry(n).or_default() |= what;
-                }
+        for f in self.folder(id).iter().flat_map(|f| files(f)).filter(|f| named(&f.file_name(), AGREED).is_some()) {
+            let text = std::fs::read(f.path()).unwrap_or_default();
+            for (n, what) in text.split(|b| *b == b'\n').filter_map(|l| agreement(l, at)) {
+                *all.entry(n).or_default() |= what;
             }
         }
         all
     }
 
-    /// For whoever writes the map `id`: where something was not found.
-    pub fn not_found(&self, id: &str) -> Notes {
-        Notes::new(self.folder(id).expect("an id"), LOST)
+    /// The user agrees to these, at that place.
+    pub fn agree(&self, id: &str, at: &str, what: &[(u64, u8)]) -> Result<(), String> {
+        let Some(folder) = self.folder(id).filter(|_| !what.is_empty()) else { return Ok(()) };
+        let line = |(n, what): &(u64, u8)| {
+            let line = format!("{at} {n} {what}");
+            format!("{line} {:08x}\n", crc(line.as_bytes()))
+        };
+        let (own, part) = (unique(), folder.join(format!("{}.part", unique())));
+        let done = std::fs::write(&part, what.iter().map(line).collect::<String>());
+        let done = done.and_then(|()| std::fs::rename(&part, folder.join(format!("{AGREED}{own}.{KEPT}"))));
+        done.map_err(|e| {
+            let _ = std::fs::remove_file(&part);
+            failed(e)
+        })
     }
 
     /// The shelf for whoever writes the map `id`. `there`: the frames that need no parts any more.
@@ -120,7 +96,9 @@ impl Maps {
         };
         for f in files(&b.folder) {
             if let Some(way) = way_of(&f.file_name()) {
-                b.ways.insert(way);
+                let there =
+                    if std::fs::read(f.path()).is_ok_and(|b| whole(b).is_some()) { &mut b.ways } else { &mut b.gone };
+                there.insert(way);
             } else if named(&f.file_name(), PARTS).is_some() {
                 let run: Arc<Path> = f.path().into();
                 b.runs.push(run.clone());
@@ -137,6 +115,14 @@ fn named(name: &std::ffi::OsStr, begin: &str) -> Option<String> {
     name.strip_prefix(begin).map(String::from)
 }
 
+/// A line of [`Maps::agree`] read again: only what is whole counts, for it lets something be seen.
+fn agreement(line: &[u8], at: &str) -> Option<(u64, u8)> {
+    let (line, sum) = std::str::from_utf8(line).ok()?.rsplit_once(' ')?;
+    let mut of = line.split(' ');
+    let (place, n, what) = (of.next()?, of.next()?.parse().ok()?, of.next()?.parse().ok()?);
+    (place == at && of.next().is_none() && sum == format!("{:08x}", crc(line.as_bytes()))).then_some((n, what))
+}
+
 fn way_of(name: &std::ffi::OsStr) -> Option<Kept> {
     let name = named(name, WAY)?;
     let mut of = name.split('-');
@@ -144,46 +130,41 @@ fn way_of(name: &std::ffi::OsStr) -> Option<Kept> {
     of.next().is_none().then_some(Kept::Way { object, back, frame })
 }
 
-/// The parts in a file, as far as it is whole.
+/// What was put into a file of its own, if it is as it was.
+fn whole(mut bytes: Vec<u8>) -> Option<Vec<u8>> {
+    let sum = bytes.split_off(bytes.len().checked_sub(4)?);
+    (crc(&bytes).to_le_bytes() == sum[..]).then_some(bytes)
+}
+
+/// The parts in a file. (One that is damaged is not there, and is made again.)
 fn scan(run: &Arc<Path>, parts: &mut HashMap<Kept, Place>) -> std::io::Result<()> {
     let mut file = std::io::BufReader::new(std::fs::File::open(run)?);
-    let (whole, mut at) = (file.get_ref().metadata()?.len(), 0);
+    let (all, mut at) = (file.get_ref().metadata()?.len(), 0);
     loop {
         let mut h = [0; HEAD];
         file.read_exact(&mut h)?;
         let frame = i64::from_le_bytes(h[1..9].try_into().expect("eight"));
         let [long, sum] = [9, 13].map(|i| u32::from_le_bytes(h[i..i + 4].try_into().expect("four")));
         at += HEAD as u64;
-        if u64::from(long) > LONGEST || at + u64::from(long) > whole {
+        if u64::from(long) > LONGEST || at + u64::from(long) > all {
             return Ok(());
         }
-        parts.insert(Kept::Part { object: h[0], frame }, Place { run: run.clone(), at, long, sum });
+        let mut summed = h[..SUMMED].to_vec();
+        summed.resize(SUMMED + long as usize, 0);
+        file.read_exact(&mut summed[SUMMED..])?;
+        if crc(&summed) == sum {
+            parts.insert(Kept::Part { object: h[0], frame }, Place { run: run.clone(), at, long, sum });
+        }
         at += u64::from(long);
-        file.seek_relative(i64::from(long))?;
     }
 }
 
-impl Notes {
-    fn new(folder: PathBuf, begin: &str) -> Notes {
-        Notes { path: folder.join(format!("{begin}{}.{KEPT}", unique())), file: None }
-    }
-
-    /// Bit n of `what`: the clicks' object n. Before the frame itself is put there.
-    pub fn add(&mut self, frame: u64, what: u8) -> Result<(), String> {
-        if what == 0 {
-            return Ok(());
-        }
-        let new = || std::fs::File::options().append(true).create_new(true).open(&self.path).map_err(failed);
-        let mut file = self.file.take().map_or_else(new, Ok)?;
-        file.write_all(format!("{frame} {what}\n").as_bytes()).map_err(failed)?;
-        self.file = Some(file);
-        Ok(())
-    }
-
-    pub fn forget(mut self) {
-        self.file = None;
-        let _ = std::fs::remove_file(&self.path);
-    }
+/// What a part's record begins with, before the checksum.
+fn head(object: u8, frame: i64, long: u32) -> [u8; SUMMED] {
+    let mut out = [object; SUMMED];
+    out[1..9].copy_from_slice(&frame.to_le_bytes());
+    out[9..].copy_from_slice(&long.to_le_bytes());
+    out
 }
 
 impl Beside {
@@ -225,6 +206,18 @@ impl Beside {
         let _ = std::fs::remove_file(self.folder.join(format!("{PARTS}{}.{KEPT}", self.own)));
     }
 
+    /// Looks again at what is there, for this run to go on: something of it was damaged, or another window
+    /// has thrown it away.
+    pub fn again(&mut self, maps: &Maps, id: &str, there: &dyn Fn(u64) -> bool) {
+        let mut now = maps.beside(id, there);
+        std::mem::swap(&mut now.own, &mut self.own);
+        std::mem::swap(&mut now.made, &mut self.made);
+        now.gone.append(&mut self.gone);
+        now.gone.retain(|w| !now.ways.contains(w));
+        now.writing = self.writing.take().filter(|(run, _)| run.exists());
+        *self = now;
+    }
+
     fn put_part(&mut self, what: Kept, object: u8, frame: i64, bytes: &[u8]) -> std::io::Result<()> {
         if self.writing.is_none() {
             let run: Arc<Path> = self.folder.join(format!("{PARTS}{}.{KEPT}", self.own)).into();
@@ -236,12 +229,10 @@ impl Beside {
         let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
         z.write_all(bytes)?;
         let packed = z.finish()?;
-        let (long, sum) = (packed.len() as u32, crc(&packed));
-        let mut record = vec![object];
-        record.extend(frame.to_le_bytes());
-        record.extend(long.to_le_bytes());
-        record.extend(sum.to_le_bytes());
-        record.extend(packed);
+        let long = packed.len() as u32;
+        let head = head(object, frame, long);
+        let sum = crc(&[&head, &packed[..]].concat());
+        let record = [&head, &sum.to_le_bytes()[..], &packed].concat();
         let at = file.metadata()?.len() + HEAD as u64;
         file.write_all(&record)?;
         self.parts.insert(what, Place { run: run.clone(), at, long, sum });
@@ -265,16 +256,15 @@ impl Shelf for Beside {
             file.read_exact(&mut packed)?;
             Ok(packed)
         };
-        if let Kept::Part { .. } = what {
+        if let Kept::Part { object, frame } = what {
             let place = self.parts.get(&what)?;
-            let packed = read(place).ok().filter(|p| crc(p) == place.sum)?;
+            let sum = |p: &Vec<u8>| crc(&[&head(object, frame, place.long), &p[..]].concat());
+            let packed = read(place).ok().filter(|p| sum(p) == place.sum)?;
             let mut bytes = Vec::new();
             flate2::read::ZlibDecoder::new(&packed[..]).take(LONGEST).read_to_end(&mut bytes).ok()?;
             return Some(bytes);
         }
-        let mut bytes = std::fs::read(self.file(what)).ok()?;
-        let sum = bytes.split_off(bytes.len().checked_sub(4)?);
-        (crc(&bytes).to_le_bytes() == sum[..]).then_some(bytes)
+        whole(std::fs::read(self.file(what)).ok()?)
     }
 
     fn put(&mut self, what: Kept, bytes: &[u8]) -> Result<(), Error> {

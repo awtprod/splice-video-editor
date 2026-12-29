@@ -183,6 +183,8 @@ pub(crate) fn always_asked(app: &SpliceApp, tool: &Tool, a: &Value) -> bool {
     users_own(app, tool, a)
         || tool.name == "set_track" && a["ripples"].as_bool().is_some_and(ripples)
         || tool.name == "render_queue" && super::deliver::about_kept(app, a)
+        // (To what is hidden and would be seen, only the user can agree.)
+        || a["lost_agreed"] == true
 }
 
 /// The tools as they are told to a model, always the same and in the same order.

@@ -353,7 +353,8 @@ impl PictureMap {
         Some(PictureMap { to_screen, to_picture: to_screen.inverse()?, lens: pl.lens, first: None, aspect: pl.aspect })
     }
 
-    /// Of the file's own picture: there the magic mask's clicks and what was worked out of the picture are.
+    /// Of the file's own picture: there the magic mask's clicks and what was worked out of the picture are,
+    /// and nothing else.
     pub fn of_file(pl: &splice_engine::Placement, rect: Rect) -> Option<PictureMap> {
         let map = PictureMap::of(pl, rect)?;
         pl.steadied.map_or(Some(map), |s| map.moved(&s.inverse()?))
