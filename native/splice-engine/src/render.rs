@@ -85,6 +85,9 @@ pub struct Placement {
     /// Its lens correction, done before `to_output`: what is said in fractions of the picture (a
     /// mask, a window, `tracks`) is on the picture as it was taken.
     pub lens: Option<splice_render::looks::Lens>,
+    /// Its stabilisation, done before that: where a place of the steadied picture is in the file's,
+    /// fractions of both. The maps lie on the file's picture ([`crate::maps`]).
+    pub steadied: Option<splice_render::Affine>,
     /// Where the masks and windows that follow something are drawn: a place of each as the user
     /// set it to its place now, fractions of the picture.
     pub tracks: Vec<(splice_model::track::Target, splice_render::Affine)>,
@@ -92,8 +95,6 @@ pub struct Placement {
     pub went: Option<splice_model::follow::Moved>,
     /// It is seen in perspective: where the output's pixels, as `to_output` gives them, are seen.
     pub through: Option<splice_render::Through>,
-    /// It is stabilised: a place of the picture as it was taken to its place now, fractions of it.
-    pub held: Option<splice_render::Affine>,
     /// Fractions of its picture as it is seen (a title's is the frame) to the output's pixels, before
     /// its corners are pinned; and the scene it is seen in then.
     pub lies: splice_render::Affine,
@@ -1422,10 +1423,10 @@ impl Engine {
                 aspect: f64::from(plan.width) / f64::from(plan.height.max(1)),
                 ink: [0.0, 0.0, f64::from(plan.width), f64::from(plan.height)],
                 lens: None,
+                steadied: None,
                 tracks,
                 went: None,
                 through: None,
-                held: None,
                 lies: splice_render::Affine::scale(f64::from(ow), f64::from(oh)),
                 scene: None,
             });
@@ -1512,10 +1513,10 @@ impl Engine {
                     aspect: fw / fh.max(1.0),
                     ink,
                     lens: None,
+                    steadied: None,
                     tracks,
                     went: l.went(),
                     through: layer.through,
-                    held: None,
                     lies: self.picture_lies(plan, l, p, ow, oh),
                     scene: self.scene_of(plan, l, ow, oh),
                 },
@@ -1527,14 +1528,14 @@ impl Engine {
                     aspect: w * par / h.max(1.0),
                     ink: [0.0, 0.0, w, h],
                     lens: l.finish.as_ref().and_then(|f| f.lens),
+                    steadied: layer.fx.as_ref().and_then(|f| f.stabilised).map(|s| {
+                        let whole = from_full(layer.frame).then(s.inner).then(to_full(layer.frame));
+                        let scale = splice_render::Affine::scale;
+                        scale(w, h).then(whole).then(scale(1.0 / w, 1.0 / h))
+                    }),
                     tracks,
                     went: l.went(),
                     through: layer.through,
-                    held: layer.fx.as_ref().and_then(|f| f.stabilised.as_ref()).and_then(|s| {
-                        use splice_render::Affine;
-                        let (w, h) = (f64::from(layer.frame.width), f64::from(layer.frame.height));
-                        Affine::scale(w, h).then(s.inner).then(Affine::scale(1.0 / w, 1.0 / h)).inverse()
-                    }),
                     lies: self.picture_lies(plan, l, p, ow, oh),
                     scene: self.scene_of(plan, l, ow, oh),
                 },

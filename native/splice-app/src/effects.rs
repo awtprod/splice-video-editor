@@ -266,6 +266,8 @@ pub struct EffectsPanel {
     analyses: Option<Analyses>,
     /// The Masks group is open (the handles show only then, as the reference's).
     masks_open: bool,
+    /// Open it when it is drawn next.
+    pub(crate) open_masks: bool,
     /// The colour the eyedropper took last (`#rrggbb`).
     pub picked: Option<String>,
     /// The panel's right edge (rows are laid out to it).
@@ -382,6 +384,26 @@ impl PictureMap {
         Some(PictureMap { to_screen, to_picture, through, lens: None, first: None, aspect: pl.aspect })
     }
 
+    /// Of the picture as it is after the stabilisation: there masks, windows and handles are.
+    pub fn of(pl: &splice_engine::Placement, rect: Rect) -> Option<PictureMap> {
+        let (pw, ph) = (f64::from(pl.picture.0.max(1)), f64::from(pl.picture.1.max(1)));
+        let (ow, oh) = (f64::from(pl.output.0.max(1)), f64::from(pl.output.1.max(1)));
+        let on = Affine::scale(f64::from(rect.width()) / ow, f64::from(rect.height()) / oh)
+            .then(Affine::translate(f64::from(rect.min.x), f64::from(rect.min.y)));
+        let to_output = Affine::scale(pw, ph).then(pl.to_output);
+        let through = pl.through.and_then(|t| Some((t, on, on.inverse()?)));
+        let to_screen = if through.is_some() { to_output } else { to_output.then(on) };
+        let to_picture = to_screen.inverse()?;
+        Some(PictureMap { to_screen, to_picture, through, lens: pl.lens, first: None, aspect: pl.aspect })
+    }
+
+    /// Of the file's own picture: there the magic mask's clicks and what was worked out of the picture are,
+    /// and nothing else.
+    pub fn of_file(pl: &splice_engine::Placement, rect: Rect) -> Option<PictureMap> {
+        let map = PictureMap::of(pl, rect)?;
+        pl.steadied.map_or(Some(map), |s| map.moved(&s.inverse()?))
+    }
+
     pub fn screen(&self, u: f64, v: f64) -> Pos2 {
         let (u, v) = self.first.map_or((u, v), |(on, _)| apply(&on, u, v));
         let (u, v) = self.lens.map_or((u, v), |l| l.result(u, v, self.aspect));
@@ -402,6 +424,13 @@ impl PictureMap {
         let (u, v) = apply(&self.to_picture, x, y);
         let (u, v) = self.lens.map_or((u, v), |l| l.source(u, v, self.aspect));
         self.first.map_or((u, v), |(_, back)| apply(&back, u, v))
+    }
+
+    /// The same where the picture shows something at `p`: within its edges, and of what the file has.
+    pub fn seen(&self, p: Pos2) -> Option<(f64, f64)> {
+        let on = |(u, v): (f64, f64)| (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v);
+        let at = self.picture(p);
+        (on(apply(&self.to_picture, f64::from(p.x), f64::from(p.y))) && on(at)).then_some(at)
     }
 
     /// The same for what `first` has moved on the picture.
@@ -709,6 +738,11 @@ impl MaskAt {
     }
 }
 
+/// What a mask's shape is called in the panels.
+fn shape_name(shape: &str) -> &str {
+    if shape == splice_model::maps::SUBJECT { "magic mask" } else { shape }
+}
+
 /// The new masks' values (`effects-ui.js` `addMask`): a box half the picture, feather 2.
 pub fn new_mask(shape: &str) -> Mask {
     if splice_model::maps::is_shape(shape) {
@@ -914,16 +948,7 @@ impl SpliceApp {
     /// fit, pixel aspect and transform; an adjustment's window is the frame): one mapping for the
     /// overlay, the handles and the eyedropper.
     pub fn picture_map(&self, id: &ClipId, rect: Rect) -> Option<PictureMap> {
-        let pl = self.program.renderer.placement(id)?;
-        let (pw, ph) = (f64::from(pl.picture.0.max(1)), f64::from(pl.picture.1.max(1)));
-        let (ow, oh) = (f64::from(pl.output.0.max(1)), f64::from(pl.output.1.max(1)));
-        let on = Affine::scale(f64::from(rect.width()) / ow, f64::from(rect.height()) / oh)
-            .then(Affine::translate(f64::from(rect.min.x), f64::from(rect.min.y)));
-        let to_output = Affine::scale(pw, ph).then(pl.to_output);
-        let through = pl.through.and_then(|t| Some((t, on, on.inverse()?)));
-        let to_screen = if through.is_some() { to_output } else { to_output.then(on) };
-        let to_picture = to_screen.inverse()?;
-        Some(PictureMap { to_screen, to_picture, through, lens: pl.lens, first: None, aspect: pl.aspect })
+        PictureMap::of(&self.program.renderer.placement(id)?, rect)
     }
 
     /// The clip the effect controls show (a picture clip that is selected).
@@ -1130,6 +1155,17 @@ impl SpliceApp {
         open: bool,
         body: impl FnOnce(&mut Ui),
     ) -> bool {
+        Self::group_now(ui, title, badge, (open, false), body)
+    }
+
+    /// The same; `now`: it opens if it is closed.
+    fn group_now(
+        ui: &mut Ui,
+        title: &str,
+        badge: Option<String>,
+        (open, now): (bool, bool),
+        body: impl FnOnce(&mut Ui),
+    ) -> bool {
         let head = match badge {
             Some(b) => format!("{title}  ·  {b}"),
             None => title.to_string(),
@@ -1137,6 +1173,7 @@ impl SpliceApp {
         egui::CollapsingHeader::new(head)
             .id_salt(("fx", title))
             .default_open(open)
+            .open(now.then_some(true))
             .show(ui, body)
             .body_returned
             .is_some()
@@ -1167,8 +1204,8 @@ impl SpliceApp {
     fn masks_ui(&mut self, ui: &mut Ui, clip: &Clip, fx: &ClipFx, adjustment: bool) {
         let masks = clip.effects.as_ref().and_then(|e| e.masks.clone()).unwrap_or_default();
         let badge = (!masks.is_empty()).then(|| masks.len().to_string());
-        let open = self.effects.mask.is_some();
-        let shown = Self::group(ui, "Masks", badge, open, |ui| {
+        let open = (self.effects.mask.is_some(), std::mem::take(&mut self.effects.open_masks));
+        let shown = Self::group_now(ui, "Masks", badge, open, |ui| {
             if masks.len() < grade::MAX_MASKS {
                 ui.horizontal_wrapped(|ui| {
                     for (shape, label) in
@@ -1185,6 +1222,11 @@ impl SpliceApp {
                             self.fx_change(&clip.id, f, true);
                         }
                     }
+                    let tip = "Click a person or a thing in the monitor: it is outlined and followed through the clip";
+                    if ui.button("+ Magic mask").on_hover_text(tip).clicked() {
+                        let mask = crate::subject::SubjectEdit::Mask(clip.id.clone());
+                        self.pending.push(Command::Subject(mask));
+                    }
                 });
             } else {
                 ui.label(egui::RichText::new("A clip has at most 8 masks.").color(theme::MUTED));
@@ -1192,7 +1234,7 @@ impl SpliceApp {
             for (n, m) in masks.iter().enumerate() {
                 ui.horizontal_wrapped(|ui| {
                     let editing = self.effects.mask == Some(n);
-                    let label = format!("Mask {} · {}", n + 1, m.shape);
+                    let label = format!("Mask {} · {}", n + 1, shape_name(&m.shape));
                     if ui
                         .selectable_label(editing, label)
                         .on_hover_text("Show this mask's handles on the monitor")

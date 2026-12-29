@@ -1,11 +1,12 @@
 //! What does not do what it was made to do, in words: something that follows or stands in what is not
 //! there, corners that stand still where the surface was not found, corners that give no picture. The
 //! same words are on the timeline's marks, in what is said after an edit ([`left`]), and in the
-//! question before an export ([`SpliceApp::nothing_lost_its_place`]).
+//! question before an export ([`asks_too`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use splice_engine::subject::{ASKED_THEN, LIKE_THIS};
 use splice_model::follow as model;
 use splice_model::pin;
 use splice_model::schema::{Clip, ClipKind};
@@ -15,8 +16,6 @@ use crate::agent::tools::clip_name;
 use crate::app::SpliceApp;
 use crate::following::{first_of, stands_still, times};
 
-/// How the question before such an export ends.
-pub const LIKE_THIS: &str = "Export it like this?";
 /// What the mark on footage says whose camera may have been taken for one that moves.
 const TRIPOD: &str = "Its camera was tracked as one that moves. It may also have stood on a tripod while something large \
     went past: 3D camera in the effect controls asks which";
@@ -165,6 +164,23 @@ pub(crate) fn named(all: Vec<String>) -> String {
     first_of(all, NAMED).join(" ")
 }
 
+/// The one question before an export: `ready` is what the masks have to say, and `left` lost its place. What
+/// is missing still refuses it, and says what is asked later.
+pub(crate) fn asks_too(ready: Result<(), String>, left: Vec<String>) -> Result<(), String> {
+    if left.is_empty() {
+        return ready;
+    }
+    let left = named(left);
+    Err(match ready {
+        Ok(()) => format!("{left} {LIKE_THIS}"),
+        Err(why) => match why.strip_suffix(LIKE_THIS) {
+            Some(lost) => format!("{lost}{left} {LIKE_THIS}"),
+            None if why.contains(ASKED_THEN) => format!("{why} {left}"),
+            None => format!("{why} {ASKED_THEN} {left}"),
+        },
+    })
+}
+
 impl SpliceApp {
     /// What an export of these frames shows that lost its place. The user is told of it now.
     pub(crate) fn tell_left(&mut self, p: &Project, frames: (i64, i64)) -> Vec<String> {
@@ -178,17 +194,11 @@ impl SpliceApp {
         all
     }
 
-    /// Asks before an export in which something lies flat, stands still or shows nothing that was to do
-    /// more. `agreed`: they said yes, to what they were told of and nothing else.
-    pub(crate) fn nothing_lost_its_place(
-        &mut self,
-        p: &Project,
-        frames: (i64, i64),
-        agreed: bool,
-    ) -> Result<(), String> {
+    /// The same, where nobody agreed to it. `agreed`: they said yes, to what they were told of and nothing else.
+    pub(crate) fn not_agreed(&mut self, p: &Project, frames: (i64, i64), agreed: bool) -> Vec<String> {
         let known = self.timeline.marks.told.len();
         let all = self.tell_left(p, frames);
         let new = self.timeline.marks.told.len() > known;
-        if all.is_empty() || agreed && !new { Ok(()) } else { Err(format!("{} {LIKE_THIS}", named(all))) }
+        if agreed && !new { Vec::new() } else { all }
     }
 }

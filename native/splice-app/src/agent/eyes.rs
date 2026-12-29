@@ -56,6 +56,8 @@ pub struct Setting {
     pub stabilizer: Arc<Stabilizer>,
     pub parts: Option<splice_audio::parts::Store>,
     pub maps: Arc<splice_engine::maps::Maps>,
+    /// Where the clips were in the frames it was shown.
+    pub seen: crate::subject::Seen,
 }
 
 /// Looks on a thread of its own.
@@ -147,7 +149,7 @@ fn draw(
     p: &ValidProject,
     time: Time,
     (w, h): (u32, u32),
-) -> Result<(splice_render::wgpu::Texture, Encoding, Vec<String>), String> {
+) -> Result<(splice_render::wgpu::Texture, Encoding, Vec<String>, Vec<splice_engine::Placement>), String> {
     let frame = p.frame_rate.frame_floor(time);
     let mut waited = false;
     loop {
@@ -160,7 +162,7 @@ fn draw(
             continue;
         }
         let notes = report.notices.iter().map(|n| without_folders(&crate::notices::said(p, n))).collect();
-        return Ok((texture, encoding, notes));
+        return Ok((texture, encoding, notes, report.placed));
     }
 }
 
@@ -175,7 +177,8 @@ fn frames(p: &ValidProject, times: &[Time], width: u32, setting: &Setting) -> Re
     let mut sheet = vec![0x40u8; (sw * sh * 3) as usize];
     let mut notes: Vec<String> = Vec::new();
     for (i, t) in times.iter().enumerate() {
-        let (texture, encoding, said) = draw(&mut engine, &gpu, p, *t, (w, h))?;
+        let (texture, encoding, said, placed) = draw(&mut engine, &gpu, p, *t, (w, h))?;
+        crate::subject::remember(&setting.seen, p, p.frame_rate.frame_floor(*t), &placed);
         said.into_iter().for_each(|n| {
             if !notes.contains(&n) {
                 notes.push(n)
@@ -230,7 +233,7 @@ fn png(rgb: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
 fn measure(p: &ValidProject, time: Time, setting: &Setting) -> Result<Seen, String> {
     let (gpu, mut engine) = engine(setting)?;
     let size = fitted(p, MEASURED);
-    let (texture, encoding, notes) = draw(&mut engine, &gpu, p, time, size)?;
+    let (texture, encoding, notes, _) = draw(&mut engine, &gpu, p, time, size)?;
     let settings = ScopeSettings::default();
     let data = engine.scopes(&gpu, &texture, encoding, settings).map_err(|e| e.to_string())?;
     let mut v = levels(&data);

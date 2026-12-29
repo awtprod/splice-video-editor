@@ -933,7 +933,8 @@ fn following_takes_only_the_keyframes_it_replaces() {
 fn an_export_asks_once_about_what_lost_its_place() {
     use splice_app::dialogs::Dialog;
     use splice_app::export::{ExportSettings, Span};
-    use splice_app::standing::{LIKE_THIS, in_frames};
+    use splice_app::standing::in_frames;
+    use splice_engine::subject::LIKE_THIS;
     use splice_model::pin::Pin;
     let _one = serial();
     let Some((mut h, dir, [film, title])) = opened("camera-export", dark, true) else { return };

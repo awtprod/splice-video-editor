@@ -12,6 +12,7 @@ The neural nets Splice runs on the user's own computer. None is in the package o
 | `voice` | DeepFilterNet3 at 48 kHz: the voice in a sound. The transform, bands and running means around the net are written here after the paper and the published net's own constants |
 | `stems` | HTDemucs at 44.1 kHz: voice, drums and bass. (What is left is everything else: Splice never uses a net's own remainder, so the parts always sum to the source.) |
 | `content` | What tells a media file from others, so that what was worked out from it is found again when it was moved, and not when it was changed |
+| `subject` | What the magic mask finds with: EdgeTAM's four nets (`subject::nets`), and in this repository what is round them: the memory of the frames before (`Trail`: the last six whole, nine more by their pointers, the clicked ones always; `shelf`: what is kept of it so that a run goes on as if it had never stopped), the plan of a shot (`shot`: each frame from the nearest clicked one, both ways; which frames a new click leaves as they were) and the outline laid on the picture's own edges (`edge`). All but the nets works without the feature `net`, over the trait `Eyes`. `subject/learned.bin` holds the 704 learned numbers the published files leave out |
 
 Features: `net` (on by default) is what runs nets. Without it only the files are looked after.
 
@@ -30,5 +31,7 @@ Measured in SI-SDR (how far the wanted part is above all that is wrong with it) 
 DeepFilterNet's own program (v0.5.6) on its own noisy test file gives 20.01 dB, this crate 20.02; the two differ by a sound 51 dB below the voice. On the two mixes of speech and room noise above it gives 14.0 and 19.9 dB, and the difference is 34 and 28 dB below the voice. With eight threads, on a computer that was busy with other work, `voice` ran about 50 times as fast as the sound for mono and 18 to 24 times for stereo, and `stems` 0.7 to 1.5 times. `examples/separate.rs` writes the parts of a file.
 
 ## Tests
+
+`tests/subject_nets.rs` follows a drawn ball behind a post with the real nets, and one of two equal balls, stopped and gone on (41 s in release).
 
 `cargo test -p splice-models` needs no model and no network. Tests with the real nets run when `SPLICE_MODELS` names a folder with a folder for each pack (`voice/deepfilter.onnx`, `stems/htdemucs.onnx`, …), as Splice keeps them in `models` beside its settings.

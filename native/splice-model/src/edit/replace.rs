@@ -104,6 +104,7 @@ pub fn replace_clip_from(
         if let Some(d) = &mut c.denoise {
             d.noise = None;
         }
+        crate::maps::let_go(p, old, &mut c);
     }
     super::subclips::let_new_go(p, &mut next, media);
     commit(p, next, if *silent { ctx.without_links() } else { ctx })

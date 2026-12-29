@@ -363,11 +363,7 @@ impl SpliceApp {
 
     /// Fractions of clip `id`'s picture as the camera took it, on the monitor's `rect`.
     fn footage_map(&self, id: &ClipId, rect: Rect) -> Option<PictureMap> {
-        let map = self.picture_map(id, rect)?;
-        match self.program.renderer.placement(id)?.held {
-            Some(held) => map.moved(&held),
-            None => Some(map),
-        }
+        PictureMap::of_file(&self.program.renderer.placement(id)?, rect)
     }
 
     /// Where a clip is on the frame while it lies flat, fractions: its middle, or the middle of its

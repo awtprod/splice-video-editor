@@ -532,8 +532,8 @@ impl SpliceApp {
                             s.replace = s.asked.clone();
                             retry = true;
                         }
-                        let lost = error.as_ref().is_some_and(|e| e.ends_with(crate::standing::LIKE_THIS));
-                        if lost && ui.button("Export like this").clicked() {
+                        let lost = error.as_ref().is_some_and(|e| e.ends_with(splice_engine::subject::LIKE_THIS));
+                        if lost && ui.add_enabled(known, egui::Button::new("Export like this")).clicked() {
                             s.lost = true;
                             retry = true;
                         }

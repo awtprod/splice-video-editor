@@ -1002,3 +1002,344 @@ fn seen_through_a_perspective_it_lies_on_the_thing() {
         }
     }
 }
+/// A map that its maker made with another version is out of date, whichever kind it is and whichever
+/// version is the later: no export takes it, and the monitor says what it shows.
+#[test]
+fn a_map_of_another_version_is_out_of_date() {
+    let Some(gpu) = common::gpu() else { return };
+    let f = Film::new("maps-version");
+    let mut e = f.engine(&gpu);
+    let file = Content::of(&f.path).unwrap();
+    let now = splice_engine::subject::about(&clicks(), &file);
+    for (kind, version) in [(Kind::Subject, 0), (Kind::Depth, 0), (Kind::Subject, 1), (Kind::Subject, -1)] {
+        let (clicks, version) = (clicks(), now.by_version.strict_add_signed(version));
+        let of = if kind == Kind::Depth { Of::Depth } else { Of::Subject(&clicks) };
+        let about = About::new(of, &now.by, version, &file);
+        let mut w = f.maps.write(&about).unwrap();
+        (0..FRAMES).for_each(|n| w.put(n as u64, span(n), &map(kind, n)).unwrap());
+        let mut mask = f.mask(kind);
+        mask["map"]["id"] = about.id().into();
+        for p in [f.project(masks(json!([mask]))), f.project(window(mask, json!({"mosaic": 20})))] {
+            let m = splice_model::maps::masks(&p.clips[0]).next().unwrap().clone();
+            let state = maps::state(&p, "c", &m, &f.maps, Some(&file), None);
+            let check = maps::check(&p, Some(&f.maps), &|_| Some(f.path.clone()), (0, 48));
+            let said = told(&mut e, &gpu, &p, 5).1;
+            if version == now.by_version {
+                assert_eq!((state, check, said.len()), (State::Whole, Ok(()), 0));
+                continue;
+            }
+            assert_eq!(state, State::OtherVersion);
+            let refused = check.unwrap_err();
+            assert!(refused.contains("was worked out by another version of Splice: press Follow"), "{refused}");
+            assert_eq!(draw_as(&mut e, &gpu, &p, 5, Strictness::Export).unwrap_err(), refused);
+            assert!(said.len() == 1 && said[0].contains("the old one is shown"), "{said:?}");
+        }
+    }
+}
+
+/// Where something was lost an export asks, unless it is on the short list of what is harmless. (What of
+/// these is seen in the picture: the application's tests.)
+#[test]
+fn an_export_asks_unless_nothing_hidden_can_appear() {
+    use splice_engine::subject::uncovered;
+    let f = Film::new("maps-asks");
+    // Two things: the second is lost from frame 30 on, the first from 40.
+    let mut two = clicks();
+    two.push(splice_model::maps::Click { x: 70.0, object: 1, ..two[0].clone() });
+    let about = About::new(Of::Subject(&two), "by hand", 1, &Content::of(&f.path).unwrap());
+    let mut w = f.maps.write(&about).unwrap();
+    for n in 0..FRAMES {
+        let lost = 2 * u8::from(n >= 30) + u8::from(n >= 40);
+        w.put_found(n as u64, span(n), &map(Kind::Subject, n), lost).unwrap();
+    }
+    let mask = json!({"shape": "subject", "map": {"id": about.id(), "source": [0, 2]}, "clicks": two});
+    let m = |more: Value| with(mask.clone(), more);
+    let asks = |p: &Project| uncovered(p, &f.maps, (0, 48)).iter().map(|u| u.frames).sum::<usize>();
+    let one = |clip: Value| asks(&f.project(clip));
+    let keys = |of: &str, values: &[f64]| {
+        let all: Vec<Value> = values.iter().enumerate().map(|(i, v)| json!({"time": i, "value": v})).collect();
+        json!({"keyframes": {of: all}})
+    };
+    let own = |more: Value| masks(json!([m(more)]));
+    let hides = || window(mask.clone(), json!({"mosaic": 12}));
+    let colour = |correction: Value| window(mask.clone(), correction);
+    // (The second takes a range of what the first leaves.)
+    let both = |first: Value, then: Value| {
+        let range = json!({"hue": {"low": 100, "high": 180}});
+        json!({"color": {"secondaries": [{"id": 4, "window": mask, "correction": first},
+                                         {"id": 5, "qualifier": range, "correction": then}]}})
+    };
+    let grade = |s: Value| json!({"color": {"secondaries": [with(json!({"id": 4, "window": mask}), s)]}});
+
+    let harmless = [
+        ("cut out", own(json!({}))),
+        ("its mask switched off", own(json!({"invert": true, "enabled": false}))),
+        ("the effects bypassed", json!({"effects": {"bypass": true, "masks": [m(json!({"invert": true}))]}})),
+        ("the clip switched off", with(own(json!({"invert": true})), json!({"enabled": false}))),
+        ("the correction switched off", grade(json!({"enabled": false, "correction": {"mosaic": 12}}))),
+        ("no opacity", own(json!({"invert": true, "opacity": 0}))),
+        ("only keys of none", with(own(json!({"invert": true})), keys("mask.0.opacity", &[0.0, 0.0]))),
+        ("a window without opacity", window(m(json!({"opacity": 0})), json!({"mosaic": 12}))),
+        ("a window with keys of none", with(hides(), keys("secondary.4.window.opacity", &[0.0, 0.0]))),
+        ("a correction that does nothing", grade(json!({}))),
+        ("a colder one", colour(json!({"temperature": -40, "saturation": 0, "exposure": 0.7, "contrast": 120}))),
+        ("a turned one", grade(json!({"invert": true, "correction": {"exposure": -1, "hue": 90}}))),
+        ("its wheels", colour(json!({"lift": [0.0, 0.0, 0.0, 0.1], "gain": [1.1, 1, 1, 1]}))),
+        ("its saturation keyed", with(colour(json!({})), keys("secondary.4.saturation", &[0.0, 150.0]))),
+        ("a mosaic whose keys are 0", with(hides(), keys("secondary.4.mosaic", &[0.0, 0.0]))),
+        ("an exposure whose keys do little", with(colour(json!({})), keys("secondary.4.exposure", &[0.0, 1.0]))),
+        ("a contrast whose keys do nothing", with(colour(json!({})), keys("secondary.4.contrast", &[100.0, 100.0]))),
+        ("a colour's window keyed", with(colour(json!({"hue": 9})), keys("secondary.4.window.opacity", &[0.0, 50.0]))),
+    ];
+    for (what, clip) in harmless {
+        assert_eq!(one(clip), 0, "{what}");
+    }
+    let can_hide = [
+        ("taken away", own(json!({"invert": true}))),
+        ("a mosaic", hides()),
+        ("a turned blur", grade(json!({"invert": true, "correction": {"blur": 5}}))),
+        ("a mosaic that comes", with(colour(json!({})), keys("secondary.4.mosaic", &[0.0, 12.0]))),
+        ("a blur that comes", with(colour(json!({"blur": 0})), keys("secondary.4.blur", &[0.0, 12.0]))),
+        ("a mosaic that goes", with(hides(), keys("secondary.4.mosaic", &[12.0, 0.0]))),
+        ("fading in", with(own(json!({"invert": true, "opacity": 0})), keys("mask.0.opacity", &[0.0, 100.0]))),
+        (
+            "a window fading in",
+            with(
+                window(m(json!({"opacity": 0})), json!({"mosaic": 12})),
+                keys("secondary.4.window.opacity", &[0.0, 100.0]),
+            ),
+        ),
+        ("all one grey", colour(json!({"contrast": 0}))),
+        ("all black", colour(json!({"gain": [0, 0, 0, 1]}))),
+        ("all white", colour(json!({"exposure": 4}))),
+        ("keyed to black", with(colour(json!({})), keys("secondary.4.exposure", &[0.0, -4.0]))),
+        ("dark together", both(json!({"exposure": -1.9}), json!({"exposure": -1.9}))),
+        ("a range of the new colour hidden", both(json!({"hue": 120}), json!({"mosaic": 16}))),
+        (
+            "and one that is hidden at a key",
+            with(both(json!({"hue": 120}), json!({})), keys("secondary.5.blur", &[0.0, 9.0])),
+        ),
+        (
+            "the new colour keyed out",
+            with(colour(json!({"hue": 120})), json!({"effects": {"key": {"color": "#00ff00"}}})),
+        ),
+        (
+            "the new brightness keyed out",
+            with(colour(json!({"exposure": 1})), json!({"finish": {"lumaKey": {"high": 60}}})),
+        ),
+        ("what is not known yet", colour(json!({"smear": 3}))),
+        ("a mask of which that is so", own(json!({"smear": 3}))),
+    ];
+    for (what, clip) in can_hide {
+        assert_eq!(one(clip), 18, "{what}");
+    }
+
+    // The clip's own mask, over what shows the same film.
+    let place = |id: &str, track: u32, start: f64, more: Value| {
+        with(f.clip(more), json!({"id": id, "track": track, "start": start}))
+    };
+    let above = || place("a", 2, 0.0, own(json!({})));
+    let over = |below: Value| asks(&f.open(json!([above(), below])));
+    assert_eq!(over(place("b", 1, 0.0, json!({}))), 18);
+    assert_eq!(over(place("b", 1, 1.5, json!({"duration": 0.5}))), 12, "from frame 36 on");
+    assert_eq!(over(place("b", 1, 0.0, json!({"duration": 1}))), 0, "it is over when the thing is lost");
+    assert_eq!(over(place("b", 1, 0.0, json!({"enabled": false}))), 0);
+    assert_eq!(over(place("b", 3, 0.0, json!({}))), 0, "that is seen anyway");
+    assert_eq!(over(place("b", 3, 0.0, json!({"effects": {"blend": "difference"}}))), 18, "it was dark over itself");
+    // On one track: the clip before it is under a wipe's edge.
+    let wiped = |kind: &str| {
+        let next = json!({"start": 1, "duration": 1, "in": 1, "transition": kind, "transitionDuration": 0.5});
+        asks(&f.open(json!([place("b", 2, 0.0, json!({"duration": 1})), with(above(), next)])))
+    };
+    assert_eq!([wiped("wipe"), wiped("none")], [6, 0], "frames 30 to 35");
+    // An adjustment layer above it that takes a range of what a correction leaves.
+    let layered = |track: u32, start: f64, correction: Value| {
+        let layer = json!({"id": "l", "name": "l", "src": "", "type": "video", "duration": 9, "adjustment": true});
+        let does =
+            json!({"mediaId": "l", "duration": 1, "color": {"secondaries": [{"id": 1, "correction": correction}]}});
+        let clips = json!([place("a", 2, 0.0, colour(json!({"hue": 120}))), place("y", track, start, does)]);
+        asks(&open(
+            json!({"name": "s", "width": W, "height": H, "fps": 24, "media": [f.media(), layer], "clips": clips}),
+        ))
+    };
+    let mosaic = || json!({"mosaic": 16});
+    assert_eq!([layered(3, 0.5, mosaic()), layered(1, 0.5, mosaic())], [18, 0]);
+    assert_eq!([layered(3, 2.5, mosaic()), layered(3, 0.5, json!({"hue": 9}))], [0, 0]);
+    // (Another item of the bins that is the same file, and one that is another.)
+    let of = |other: Value| {
+        let below = place("b", 1, 0.0, json!({"mediaId": "o"}));
+        let media = with(with(f.media(), json!({"id": "o"})), other);
+        asks(&open(
+            json!({"name": "s", "width": W, "height": H, "fps": 24, "media": [f.media(), media], "clips": [above(), below]}),
+        ))
+    };
+    assert_eq!(of(json!({"name": "again"})), 18);
+    assert_eq!(of(json!({"src": "other.mov", "path": "other.mov"})), 0);
+    // (The same under another spelling, and under one that is of another system, where no file is.)
+    let (path, copy) = (f.path.to_str().unwrap(), f.dir.join("copy.mov"));
+    let dotted = path.replace("/clip.mov", "/./clip.mov");
+    assert_eq!(of(json!({"src": dotted, "path": dotted})), 18);
+    assert_eq!(of(json!({"src": "C:\\cards\\Clip.mov", "path": "C:\\cards\\Clip.mov"})), 18);
+    std::fs::write(&copy, "another film").unwrap();
+    assert_eq!(of(json!({"src": copy, "path": copy})), 0);
+    assert_eq!(of(json!({"src": "", "path": "", "offline": true})), 18, "nobody knows what it shows");
+    // In a nested sequence: the film below in it, below it, or neither.
+    let nest = |inside: Value, outside: Value| {
+        let child =
+            json!({"name": "inside", "width": W, "height": H, "fps": 24, "media": [f.media()], "clips": inside});
+        let nest = json!({"id": "n", "name": "n", "src": "", "type": "video", "duration": 2, "nestedSequence": "s-n",
+                          "nestedProject": child});
+        open(json!({"name": "top", "width": W, "height": H, "fps": 24, "media": [f.media(), nest], "clips": outside}))
+    };
+    let nested = |track: u32| place("x", track, 0.0, json!({"mediaId": "n"}));
+    let plain = || place("b", 1, 0.0, json!({}));
+    assert_eq!(asks(&nest(json!([above(), plain()]), json!([nested(1)]))), 18);
+    assert_eq!(asks(&nest(json!([above()]), json!([nested(2), plain()]))), 18);
+    assert_eq!(asks(&nest(json!([above()]), json!([nested(2)]))), 0);
+    // (Nested twice it is asked about in both places, and said once.)
+    let twice = nest(json!([place("a", 1, 0.0, hides())]), json!([nested(1), with(nested(2), json!({"id": "z"}))]));
+    let all = uncovered(&twice, &f.maps, (0, 48));
+    assert_eq!((all.len(), splice_engine::subject::told(&all).matches("was not found").count()), (2, 1));
+    assert_eq!(asks(&nest(json!([plain()]), json!([above(), nested(1)]))), 18);
+    // What is done to the nest reaches what is in it.
+    let turned = || json!([place("a", 1, 0.0, colour(json!({"hue": 120})))]);
+    let outside = |more: Value| json!([with(nested(1), more)]);
+    assert_eq!(asks(&nest(turned(), outside(json!({})))), 0);
+    let does = json!({"color": {"secondaries": [{"id": 1, "correction": {"mosaic": 16}}]}});
+    assert_eq!(asks(&nest(turned(), outside(does))), 18);
+
+    // A multicam clip shows one of its angles: a nested sequence, or the film.
+    let angles = |inside: Value, shows: u32, more: Value| {
+        let child =
+            json!({"name": "inside", "width": W, "height": H, "fps": 24, "media": [f.media()], "clips": inside});
+        let nest = json!({"id": "n", "name": "n", "src": "", "type": "video", "duration": 2, "nestedSequence": "s-n",
+                          "nestedProject": child});
+        // (An item as it was made before: a copy of its first angle's, the nested sequence and all.)
+        let of = json!({"angles": [{"mediaId": "n", "duration": 2}, {"mediaId": "m", "duration": 2}]});
+        let cam = with(nest.clone(), json!({"id": "cam", "multicam": of}));
+        let mut clips = vec![place("x", 1, 0.0, json!({"mediaId": "cam", "multicamAngle": shows}))];
+        clips.extend(more.as_array().unwrap().iter().cloned());
+        let media = json!([f.media(), nest, cam]);
+        asks(&open(json!({"name": "top", "width": W, "height": H, "fps": 24, "media": media, "clips": clips})))
+    };
+    let other = || json!([place("b", 1, 0.0, json!({"enabled": false}))]);
+    let hidden = || json!([place("a", 1, 0.0, hides())]);
+    assert_eq!([angles(hidden(), 0, json!([])), angles(hidden(), 1, json!([]))], [18, 0]);
+    assert_eq!([angles(other(), 0, json!([above()])), angles(other(), 1, json!([above()]))], [0, 18]);
+
+    // A picture file is the same all through its clip, wherever that begins.
+    let still = f.dir.join("still.png");
+    tm::ffmpeg(&["-i", f.path.to_str().unwrap(), "-frames:v", "1", still.to_str().unwrap()]);
+    let about = About::new(Of::Subject(&two), "by hand", 1, &Content::of(&still).unwrap());
+    let always = Span { from: splice_model::Time::MIN, to: splice_model::Time::MAX };
+    f.maps.write(&about).unwrap().put_found(0, always, &map(Kind::Subject, 0), 1).unwrap();
+    let cut = with(mask.clone(), json!({"map": {"id": about.id(), "source": [0, 0]}}));
+    let from = |start: f64| {
+        let at = |id: &str, track: u32, more: Value| place(id, track, start, with(json!({"mediaId": "p"}), more));
+        let clips = json!([at("b", 1, json!({})), at("a", 2, masks(json!([cut])))]);
+        let photo = json!({"id": "p", "name": "p", "src": still, "path": still, "type": "video", "duration": 5});
+        open(json!({"name": "s", "width": W, "height": H, "fps": 24, "media": [photo], "clips": clips}))
+    };
+    for (start, first) in [(0.0, 0), (0.5, 12)] {
+        let u = uncovered(&from(start), &f.maps, (0, 40));
+        let what: Vec<_> = (first..40).map(|n| (n, 1)).collect();
+        assert_eq!((u.len(), &u[0].what, u[0].frames), (1, &what, what.len()));
+        assert!(u[0].at.starts_with(&format!("00:00:00:{first:02} to 00:00:01:15")), "{}", u[0].at);
+    }
+
+    // A yes to one of the things is not to the other that is lost in the same frame.
+    let p = f.project(hides());
+    let all = uncovered(&p, &f.maps, (0, 48));
+    assert_eq!((all[0].what[0], all[0].what[17]), ((30, 2), (47, 3)));
+    f.maps.agree(&all[0].map, &all[0].place, &all[0].what.iter().map(|w| (w.0, 2)).collect::<Vec<_>>()).unwrap();
+    let rest = uncovered(&p, &f.maps, (0, 48));
+    assert_eq!((rest.len(), rest[0].frames, rest[0].what[0]), (1, 8, (40, 3)));
+    f.maps.agree(&rest[0].map, &rest[0].place, &rest[0].what).unwrap();
+    assert_eq!(uncovered(&p, &f.maps, (0, 48)), vec![]);
+    // Nor to the same when anything was changed that is drawn while it is: on the clip, below it, above it.
+    let two = |more: Value, below: Value, top: Value| {
+        f.open(json!([
+            place("a", 2, 0.0, with(own(json!({"invert": true})), more)),
+            place("b", 1, 0.5, below),
+            place("d", 3, 0.5, top)
+        ]))
+    };
+    let none = || json!({});
+    let p = two(none(), none(), none());
+    uncovered(&p, &f.maps, (0, 48)).iter().for_each(|u| f.maps.agree(&u.map, &u.place, &u.what).unwrap());
+    assert_eq!(asks(&p), 0);
+    let less = || json!({"opacity": 50});
+    for (what, p) in [
+        ("it", two(less(), none(), none())),
+        ("below", two(none(), less(), none())),
+        ("above", two(none(), none(), less())),
+    ] {
+        assert_eq!(asks(&p), 18, "{what}");
+    }
+}
+
+/// A depth mask on the clip of a magic mask does not make it harmless that the thing was lost. What the depth
+/// hides by itself stays hidden; what it hides by the colour that the magic mask has given it does not.
+#[test]
+fn depth_beside_a_magic_mask_does_not_keep_an_export_from_asking() {
+    let Some(gpu) = common::gpu() else { return };
+    let f = Film::new("maps-depth-and-lost");
+    // Lost from frame 30 on, and nothing is taken then.
+    let about = f.about(Kind::Subject);
+    let mut w = f.maps.write(&about).unwrap();
+    for n in 0..FRAMES {
+        let mut m = map(Kind::Subject, n);
+        if let (Data::Subject(d), true) = (&mut m.data, n >= 30) {
+            d.fill(0);
+        }
+        w.put_found(n as u64, span(n), &m, u8::from(n >= 30)).unwrap();
+    }
+    let (thing, depth) = (f.mask(Kind::Subject), f.mask(Kind::Depth));
+    let asks = |p: &Project| {
+        let all = splice_engine::subject::uncovered(p, &f.maps, (0, 48));
+        assert_eq!(all.is_empty(), maps::check(p, Some(&f.maps), &|_| Some(f.path.clone()), (0, 48)).is_ok());
+        all.iter().map(|u| u.frames).sum::<usize>()
+    };
+    let corrections = |list: Value| f.project(json!({"color": {"secondaries": list}}));
+    let green = json!({"id": 1, "window": thing, "correction": {"hue": 100}});
+    let away = with(thing.clone(), json!({"invert": true}));
+    let beside = |list: Value| f.project(with(masks(json!([depth])), json!({"color": {"secondaries": list}})));
+
+    assert_eq!(asks(&f.project(masks(json!([away, depth])))), 18, "taken away, with a depth mask beside it");
+    assert_eq!(asks(&f.project(masks(json!([depth, away])))), 18);
+    let hides = json!({"id": 1, "window": thing, "correction": {"mosaic": 12}});
+    let by_depth = json!({"id": 2, "window": depth, "invert": true, "correction": {"blur": 5}});
+    assert_eq!(asks(&corrections(json!([hides, by_depth]))), 18, "what is behind is blurred as well");
+    assert_eq!(asks(&beside(json!([hides]))), 18);
+
+    // The depth hides the disc whether it was found or not. (It asks all the same: whatever can hide beside a
+    // magic mask that only changes colours is taken for something that goes by them.)
+    let by_depth = json!({"id": 2, "window": depth, "correction": {"mosaic": 12}});
+    let p = corrections(json!([green, by_depth]));
+    assert_eq!(asks(&p), 18);
+    // And here only what is green of what is near: nothing, once the disc was lost.
+    let q = json!({"hue": {"low": 60, "high": 200, "soft": 10}, "saturation": {"low": 20, "high": 100}});
+    let by_colour = with(by_depth, json!({"qualifier": q}));
+    let bare = corrections(json!([green]));
+    // The same on an adjustment layer above the clip.
+    let layer = json!({"id": "l", "name": "l", "src": "", "type": "video", "duration": 5, "adjustment": true});
+    let clips = json!([
+        f.clip(json!({"color": {"secondaries": [green]}})),
+        with(
+            f.clip(json!({"color": {"secondaries": [{"id": 1, "qualifier": q, "correction": {"mosaic": 12}}]}})),
+            json!({"id": "a", "track": 2, "mediaId": "l"})
+        )
+    ]);
+    let above =
+        open(json!({"name": "s", "width": W, "height": H, "fps": 24, "media": [f.media(), layer], "clips": clips}));
+    let mut e = f.engine(&gpu);
+    let mut hidden = |p: &Project, n: i64| {
+        let [a, b] = [p, &bare].map(|p| draw_as(&mut e, &gpu, p, n, Strictness::Monitor).unwrap());
+        (0..a.len()).filter(|i| !same(&a[*i], &b[*i], 0.02)).count()
+    };
+    for p in [corrections(json!([green, by_colour])), above] {
+        assert!(hidden(&p, 20) > 500, "a mosaic on the green disc");
+        assert_eq!(hidden(&p, 40), 0, "and none when it is not green");
+        assert_eq!(asks(&p), 18);
+    }
+}

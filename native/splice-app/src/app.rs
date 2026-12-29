@@ -453,6 +453,7 @@ pub struct SpliceApp {
     /// The corner pin's group and its handles.
     pub pin: Box<crate::pin_ui::PinPanel>,
     pub maps: crate::maps_ui::MapsPanel,
+    pub subject: crate::subject::SubjectPanel,
     /// The settings of camera RAW clips.
     pub raw: crate::raw_ui::RawPanel,
     /// Cameras' own proxies of RAW clips.
@@ -672,6 +673,7 @@ impl SpliceApp {
             camera: Default::default(),
             pin: Default::default(),
             maps: Default::default(),
+            subject: Default::default(),
             joins: Default::default(),
             automation: Default::default(),
             sound_fx: Default::default(),
@@ -893,6 +895,7 @@ impl SpliceApp {
         self.camera.forget();
         self.pin.forget();
         self.maps.forget();
+        self.subject.forget();
         self.effects.preview = None;
         self.effects.denoise.forget();
         self.colour.balance = Default::default();
@@ -1612,6 +1615,7 @@ impl SpliceApp {
         self.take_camera(&ctx);
         self.take_pin(&ctx);
         self.take_map(&ctx);
+        self.take_subject(&ctx);
         self.denoise_housekeeping(&ctx);
         self.balance_housekeeping(&ctx);
         self.hold_effects();

@@ -100,7 +100,10 @@ pub fn switch_angle(p: &ValidProject, angle: usize, cut: bool, ctx: Ctx, ids: &m
     let mut selected = clip.id.clone();
     if !should_cut {
         let i = index(&next, &clip.id);
-        next.clips.make_mut(i).multicam_angle = Some(angle_u8);
+        let mut now = next.clips.make_mut(i);
+        now.multicam_angle = Some(angle_u8);
+        crate::maps::let_go(p, clip, &mut now);
+        drop(now);
         if let Some(a) = partner
             && follow
         {
@@ -120,6 +123,7 @@ pub fn switch_angle(p: &ValidProject, angle: usize, cut: bool, ctx: Ctx, ids: &m
         };
         let (left, mut right) = split(&next, clip, ids)?;
         right.multicam_angle = Some(angle_u8);
+        crate::maps::let_go(p, clip, &mut right);
         let half = Time::from_ticks(frame.ticks() / 2);
         let spans = partner.filter(|a| a.start < snapped - half && a.end() > snapped + half);
         let i = index(&next, &clip.id);

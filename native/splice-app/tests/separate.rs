@@ -589,10 +589,11 @@ fn the_export_dialog_answers_for_hundreds_of_clips_and_leaves_out_what_is_not_he
     let gate = h.state().separate.gate.clone();
     let held = gate.lock().unwrap();
     let mut s = ExportSettings::new("many", &dir);
-    // (There is a file of that name, and the dialog has asked about it.)
+    // (There is a file of that name, and the dialog has asked about it, and about what a mask has lost.)
     std::fs::write(&s.path, "x").unwrap();
     s.asked = Some(splice_app::guard::Leave::of(&s.path));
-    h.state_mut().dialog = Some(splice_app::dialogs::Dialog::Export(Box::new(s), None));
+    let asks = Some(splice_engine::subject::LIKE_THIS.to_string());
+    h.state_mut().dialog = Some(splice_app::dialogs::Dialog::Export(Box::new(s), asks));
     h.step();
     // Until there is an answer it cannot be started.
     let off = |h: &H, name: &str| {
@@ -603,13 +604,14 @@ fn the_export_dialog_answers_for_hundreds_of_clips_and_leaves_out_what_is_not_he
     step_until(&mut h, "the dialog", |a| a.dialog.is_some());
     (0..20).for_each(|_| h.step());
     assert_eq!((looks(&h), off(&h, "Export"), off(&h, "Add to queue")), (true, Some(true), Some(true)));
-    assert_eq!(off(&h, "Replace"), Some(true));
+    assert_eq!(["Replace", "Export like this"].map(|b| off(&h, b)), [Some(true); 2]);
     drop(held);
     until_label(&mut h, "Looking whether", false);
     until_label(&mut h, "The separated sound of “sound.wav” is not all worked out", true);
     for _ in 0..30 {
         h.step();
         assert!(!looks(&h) && off(&h, "Export") == Some(false) && off(&h, "Replace") == Some(false));
+        assert_eq!(off(&h, "Export like this"), Some(false));
         std::thread::sleep(Duration::from_millis(50));
     }
     click(&mut h, "Work it out");

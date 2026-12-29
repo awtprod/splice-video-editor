@@ -253,6 +253,7 @@ impl SpliceApp {
         let shown = self.effects_shown(graded);
         let shown = self.tracking_shown(shown);
         let shown = self.camera_shown(shown);
+        let shown = self.subject_shown(shown);
         self.title_shown(shown)
     }
 

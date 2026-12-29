@@ -97,6 +97,8 @@ pub enum Measure {
     Pin,
     /// What is said, or a model for that is fetched ([`crate::speech`]).
     Speech,
+    /// A magic mask is outlined or followed ([`crate::subject`]).
+    Subject,
 }
 
 pub struct Tool {
@@ -121,6 +123,7 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     all.extend(super::window::tools());
     all.extend(super::speech::tools());
     all.extend(super::models::tools());
+    all.extend(super::subject::tools());
     all.extend(super::separate::tools());
     all
 });
@@ -182,7 +185,7 @@ pub(crate) fn always_asked(app: &SpliceApp, tool: &Tool, a: &Value) -> bool {
     users_own(app, tool, a)
         || tool.name == "set_track" && a["ripples"].as_bool().is_some_and(ripples)
         || tool.name == "render_queue" && super::deliver::about_kept(app, a)
-        // (To what is not as it was meant, only the user can agree.)
+        // (To what is not as it was meant, or hidden and would be seen, only the user can agree.)
         || a["lost_agreed"] == true
 }
 
@@ -651,6 +654,7 @@ pub fn offered(c: &Command) -> Offer {
         Command::Map(MapEdit::DeleteAll) => {
             Offer::No("says how large they are first; then deletes the depth and subjects of every project")
         }
+        Command::Subject(e) => super::subject::offered(e),
         Command::AutoColour(_) | Command::MatchColour { .. } => Tool("balance_color"),
         Command::StopBalance => ENDS,
         Command::SaveLook { .. } => Tool("save_look"),

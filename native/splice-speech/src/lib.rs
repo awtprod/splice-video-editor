@@ -79,6 +79,7 @@ impl From<splice_models::Error> for Error {
             E::Damaged => Error::Damaged,
             E::Model(e) => Error::Model(e),
             E::Stopped => Error::Stopped,
+            E::Gone => Error::Model(E::Gone.to_string()),
         }
     }
 }

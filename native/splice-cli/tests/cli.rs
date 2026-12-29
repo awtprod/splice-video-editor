@@ -712,6 +712,66 @@ fn an_export_that_lacks_a_map_and_separated_sound_names_both() {
         err.contains("The separated sound of “tone”") && err.contains("the depth its mask uses is not worked out"),
         "{err}"
     );
+    // Nor can it show what a magic mask was to hide: it has none of the outlines that Splice made.
+    let click = json!({"time": 0, "x": 50, "y": 50, "keep": true, "object": 0});
+    let hides = json!({"shape": "subject", "invert": true, "clicks": [click]});
+    project["clips"][0]["effects"] = json!({ "masks": [hides] });
+    let p = write(&dir, "q.json", &project);
+    let o = splice(&["export", &s(&p), &s(&out), "--codec", "prores_proxy"]);
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    let named = err.contains("The separated sound of “tone”") && err.contains("press Follow through the clip");
+    assert!(!o.status.success() && !out.exists() && named, "{err}");
+}
+
+/// Where a magic mask lost what it is to hide, the export is refused with the frames, before anything is
+/// written, unless the command says that they may be seen.
+#[test]
+fn an_export_that_would_show_what_is_hidden_is_refused_unless_told_to() {
+    use splice_engine::maps::{Content, Data, Frames, Map, Maps, STORE_DIR};
+    let dir = tm::scratch("cli-lost");
+    let src = source(&dir, 1);
+    let clicks: Vec<splice_model::maps::Click> =
+        serde_json::from_value(json!([{"time": 0, "x": 50, "y": 50, "keep": true, "object": 0}])).unwrap();
+    let about = splice_engine::subject::about(&clicks, &Content::of(&src).unwrap());
+    let film = Frames::open(&src, 64).unwrap();
+    let mut w = Maps::new(dir.join(STORE_DIR)).write(&about).unwrap();
+    for n in 0..25 {
+        let lost = n >= 20;
+        let map = Map { width: 64, height: 36, data: Data::Subject(vec![if lost { 0 } else { 255 }; 64 * 36]) };
+        w.put_found(n, film.span(n as usize), &map, u8::from(lost)).unwrap();
+    }
+    let mut project = project(&src, 1.0);
+    let map = json!({"id": about.id(), "source": [0, 1]});
+    project["clips"][0]["effects"] =
+        json!({"masks": [{"shape": "subject", "invert": true, "clicks": clicks, "map": map}]});
+    let (p, out) = (write(&dir, "p.json", &project), dir.join("out.mov"));
+    let export = |more: &[&str]| {
+        let args = ["export", &s(&p), &s(&out), "--codec", "prores_proxy", "--media-root", &s(&dir)].map(str::to_owned);
+        let args: Vec<&str> = args.iter().map(String::as_str).chain(more.iter().copied()).collect();
+        let o = splice(&args);
+        (o.status.success(), String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+    let (done, err) = export(&[]);
+    assert!(!done && !out.exists(), "{err}");
+    assert!(err.contains("was not found in 5 frames (01:00:00:20 to 01:00:00:24)"), "{err}");
+    assert!(err.trim_end().ends_with("Export it like this? Then add --lost-agreed."), "{err}");
+    let (done, err) = export(&["--range", "f:0-f:20"]);
+    assert!(done && frames(&out) == 20, "{err}");
+    let (done, err) = export(&["--lost-agreed"]);
+    assert!(done && frames(&out) == 25, "{err}");
+    // One picture is written all the same, with a word of it.
+    for (at, lost) in [("f:22", true), ("f:3", false)] {
+        let png = dir.join(format!("{lost}.png"));
+        let o = splice(&["render-frame", &s(&p), &s(&png), "--at", at, "--media-root", &s(&dir)]);
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(o.status.success() && png.exists(), "{err}");
+        let said = err.contains("warning: ") && err.contains("was not found in one frame (01:00:00:22)");
+        assert_eq!(said, lost, "{err}");
+    }
+    // It was said to this one export.
+    assert!(!export(&[]).0);
+    let o = splice(&["export"]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--lost-agreed: export also the frames where"));
 }
 
 /// `splice export` writes the samples every export writes (`splice_audio::deliver`; the

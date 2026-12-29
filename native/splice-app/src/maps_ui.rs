@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use egui::{RichText, Ui};
 use splice_engine::maps::{self, About, Content, Control, Kept, Kind, Made, Making, Maps, Shows, State};
+use splice_engine::subject::Lost;
 use splice_model::maps::MapRef;
 use splice_model::schema::{Clip, Mask, Media};
 use splice_model::track::Target;
@@ -56,7 +57,7 @@ pub type Maker = fn(&mut SpliceApp, Asked) -> Result<(About, Work), String>;
 fn maker(kind: Kind) -> Maker {
     match kind {
         Kind::Depth => |_, _| Err("This version of Splice cannot work out a picture's depth yet.".into()),
-        Kind::Subject => |_, _| Err("This version of Splice cannot find a subject in the picture yet.".into()),
+        Kind::Subject => crate::subject::maker,
     }
 }
 
@@ -96,6 +97,16 @@ impl MapsPanel {
         (self.running, self.said) = (None, None);
         self.looks.clear();
     }
+
+    /// Looks at once at what there is of a map: something was just written.
+    pub(crate) fn look_again(&mut self) {
+        self.looks.clear();
+    }
+
+    /// Forgets how the last analysis of a mask ended.
+    pub(crate) fn unsay(&mut self, clip: &ClipId, target: Target) {
+        self.said = self.said.take().filter(|s| (&s.0, s.1) != (clip, target));
+    }
 }
 
 struct Running {
@@ -120,6 +131,10 @@ struct Look {
     state: State,
     /// Why there can be none.
     never: Option<String>,
+    /// Where what was clicked on was not found.
+    lost: Lost,
+    /// How long the rest takes, if that is known.
+    takes: Option<Duration>,
 }
 
 fn names_of(m: &Media) -> [Option<String>; 3] {
@@ -193,25 +208,31 @@ impl SpliceApp {
         self.program_force = true;
     }
 
-    fn map_start(&mut self, id: ClipId, target: Target) -> Result<(), String> {
-        if self.maps.running.is_some() {
-            return Err("Another analysis is running: stop it first.".into());
-        }
+    /// What a maker is asked for, for a mask of a clip; and which file the clip shows.
+    pub(crate) fn map_asked(&mut self, id: &ClipId, target: Target) -> Result<(Asked, [Option<String>; 3]), String> {
         let p = self.doc.project().clone();
-        let clip = p.clip(&id).cloned().ok_or("That clip is gone.")?;
+        let clip = p.clip(id).cloned().ok_or("That clip is gone.")?;
         if p.track_locked(&clip.kind, clip.track) {
             return Err(format!("Unlock {} track {} before editing.", clip.kind.as_str(), clip.track.index()));
         }
         let mask = target.of(&clip).cloned().ok_or("This mask or window is not there any more.")?;
-        let kind = Kind::of(&mask.shape).ok_or("This mask is not made from the picture.")?;
-        let (shows, media) = Shows::of(&p, &id)?;
+        let (shows, media) = Shows::of(&p, id)?;
         let file = self.resolve_media(media);
         let path = file.and_then(|f| f.original().map(Path::to_path_buf));
         let path = path.ok_or_else(|| format!("The original of {} is not here: relink it first.", media.name))?;
         let content = Content::of(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let maps = self.shared_maps();
-        let source = shows.range();
-        let asked = Asked { path, file: content, shows, mask: mask.clone(), maps };
+        Ok((Asked { path, file: content, shows, mask, maps }, names_of(media)))
+    }
+
+    fn map_start(&mut self, id: ClipId, target: Target) -> Result<(), String> {
+        if self.maps.running.is_some() {
+            return Err("Another analysis is running: stop it first.".into());
+        }
+        let (asked, media) = self.map_asked(&id, target)?;
+        let (mask, source) = (asked.mask.clone(), asked.shows.range());
+        let kind = Kind::of(&mask.shape).ok_or("This mask is not made from the picture.")?;
+        let clip = self.doc.project().clip(&id).cloned().ok_or("That clip is gone.")?;
         let (about, work) = (self.maps.maker)(kind)(self, asked)?;
         let map = Some(MapRef { id: about.id(), source, extra: Default::default() });
         if mask.map != map {
@@ -224,7 +245,7 @@ impl SpliceApp {
         self.maps.running = Some(Running {
             job: Making::start(work)?,
             name: name_of(&clip, target),
-            media: names_of(media),
+            media,
             of: depends(&mask),
             seen: self.doc.project().clone(),
             drawn: Instant::now(),
@@ -236,6 +257,11 @@ impl SpliceApp {
         Ok(())
     }
 
+    /// The clip and mask something is being worked out for.
+    pub(crate) fn map_for(&self) -> Option<(&ClipId, Target)> {
+        self.maps.running.as_ref().map(|r| (&r.clip, r.target))
+    }
+
     /// Whether something is being worked out, and how far it is.
     pub fn map_progress(&self) -> Option<(usize, usize)> {
         self.maps.running.as_ref().map(|r| r.job.progress())
@@ -243,8 +269,15 @@ impl SpliceApp {
 
     /// Each frame: takes in what has ended, and shows the monitor's frame when it may be there.
     pub(crate) fn take_map(&mut self, ctx: &egui::Context) {
+        if self.maps.running.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+            self.take_followed();
+        }
+    }
+
+    /// The same without a window.
+    pub(crate) fn take_followed(&mut self) {
         let Some(r) = self.maps.running.as_mut() else { return };
-        ctx.request_repaint_after(Duration::from_millis(100));
         let p = self.doc.project();
         if !ValidProject::ptr_eq(&r.seen, p) {
             r.seen = p.clone();
@@ -272,6 +305,8 @@ impl SpliceApp {
         self.maps.looks.clear();
         self.map_redraw();
         let said = match result {
+            // (Of several things one may have gone all the way, and no frame has all of them.)
+            Ok(made) if made.stopped && made.frames == 0 => Ok("Stopped. It goes on from there.".to_string()),
             Ok(made) if made.stopped => Ok(format!("Stopped: {} frames are kept. It goes on from there.", made.frames)),
             Ok(made) if made.frames == 0 => Ok("Everything the clip shows was there already.".to_string()),
             Ok(made) => Ok(format!("{} frames worked out.", made.frames)),
@@ -291,26 +326,48 @@ impl SpliceApp {
     }
 
     /// Why an export of what is drawn at `frames` of `p`, a project in the folder `base`, cannot be made: a
-    /// mask has nothing to read.
+    /// mask has nothing to read, or has lost what it hides and nobody agreed to that.
     fn maps_ready(&mut self, p: &Project, base: Option<&Path>, frames: (i64, i64)) -> Result<(), String> {
         let maps = self.shared_maps();
         let find = |m: &Media| self.proxies.view().find(m, base)?.original().map(Path::to_path_buf);
-        maps::check_known(p, Some(&maps), &find, frames)
+        let ready = maps::check_known(p, Some(&maps), &find, frames);
+        self.tell_lost(p, frames);
+        ready
     }
 
-    /// The same for an export of the open sequence with these settings.
-    pub(crate) fn export_maps_ready(&mut self, s: &ExportSettings) -> Result<(), String> {
+    /// Why the last analysis of a mask failed, if it did.
+    pub(crate) fn map_failure(&self, clip: &ClipId, target: Target) -> Option<String> {
+        let last = self.maps.said.as_ref().filter(|s| (&s.0, s.1) == (clip, target) && s.3)?;
+        Some(last.2.clone())
+    }
+
+    /// The sequence that an export with these settings draws, and which frames.
+    pub(crate) fn export_draws(&self, s: &ExportSettings) -> Option<(ValidProject, (i64, i64))> {
         let selection: Vec<ClipId> = self.selection.iter().cloned().collect();
-        let Some((p, frames)) = crate::export::drawn(self.doc.project(), &selection, s) else { return Ok(()) };
-        let base = self.doc.base_dir().map(Path::to_path_buf);
-        self.maps_ready(&p, base.as_deref(), frames)
+        crate::export::drawn(self.doc.project(), &selection, s)
     }
 
-    /// The same for the one at `i` in the render queue, of its own project.
-    pub(crate) fn job_maps_ready(&mut self, i: usize) -> Result<(), String> {
+    /// The same for an export of the open sequence with these settings; what lost its place is asked about in the
+    /// same question ([`crate::standing`]).
+    pub(crate) fn export_maps_ready(&mut self, s: &ExportSettings) -> Result<(), String> {
+        let Some((p, frames)) = self.export_draws(s) else { return Ok(()) };
+        if s.lost {
+            self.agree_lost(&p, frames)?;
+        }
+        let base = self.doc.base_dir().map(Path::to_path_buf);
+        let ready = self.maps_ready(&p, base.as_deref(), frames);
+        crate::standing::asks_too(ready, self.not_agreed(&p, frames, s.lost))
+    }
+
+    /// The same for the one at `i` in the render queue, of its own project. `agreed`: to what was lost.
+    /// (What lost its place in it was agreed to when it was added, and it is as it was then.)
+    pub(crate) fn job_maps_ready(&mut self, i: usize, agreed: bool) -> Result<(), String> {
         let job = &self.queue.jobs[i];
         let Some((p, frames)) = job.drawn() else { return Ok(()) };
         let base = job.base().map(Path::to_path_buf);
+        if agreed {
+            self.agree_lost(&p, frames)?;
+        }
         self.maps_ready(&p, base.as_deref(), frames)
     }
 
@@ -318,6 +375,13 @@ impl SpliceApp {
     pub fn map_stands(&mut self, clip: &ClipId, target: Target) -> Option<State> {
         let p = self.doc.project().clone();
         self.map_look(&p, p.clip(clip)?, target).map(|l| l.state)
+    }
+
+    /// Where a magic mask has lost something.
+    pub fn map_lost(&mut self, clip: &ClipId, target: Target) -> Lost {
+        let p = self.doc.project().clone();
+        let look = p.clip(clip).and_then(|c| self.map_look(&p, c, target));
+        look.map(|l| l.lost.clone()).unwrap_or_default()
     }
 
     /// The same for a row. Two rows may be open, a mask's and a window's.
@@ -343,9 +407,18 @@ impl SpliceApp {
         let file = shows.as_ref().ok().and_then(|(_, m)| self.resolve_media(m)?.original().map(PathBuf::from));
         let file = file.and_then(|f| Content::of(&f).ok());
         let state = maps::state(p, &clip.id, mask, &maps, file.as_ref(), None);
+        let lost = splice_engine::subject::lost(p, &clip.id, mask, &maps, None);
         let (project, id, grown) = (p.clone(), clip.id.clone(), grown());
+        let takes = shows.as_ref().ok().filter(|_| mask.shape == splice_model::maps::SUBJECT).map(|(shows, _)| {
+            let left = match state {
+                State::Whole | State::Never => 0,
+                State::Lacking(n) => n,
+                _ => shows.times(None).count(),
+            };
+            splice_engine::subject::takes(shows, mask.clicks.as_deref().unwrap_or_default(), left)
+        });
         let never = shows.err();
-        self.maps.looks.push(Look { project, clip: id, target, grown, at: Instant::now(), state, never });
+        self.maps.looks.push(Look { project, clip: id, target, grown, at: Instant::now(), state, never, lost, takes });
         self.maps.looks.last()
     }
 
@@ -355,7 +428,10 @@ impl SpliceApp {
         let Some(clip) = p.clip(id).cloned() else { return };
         let Some(mask) = target.of(&clip) else { return };
         let Some(kind) = Kind::of(&mask.shape) else { return };
-        let look = self.map_look(&p, &clip, target).map(|l| (l.state, l.never.clone()));
+        if kind == Kind::Subject && !self.subject_ui(ui, id, target, mask) {
+            return;
+        }
+        let look = self.map_look(&p, &clip, target).map(|l| (l.state, l.never.clone(), l.lost.clone(), l.takes));
         let name = name_of(&clip, target);
         let small = |t: String| egui::Label::new(RichText::new(t).small().color(theme::MUTED)).wrap();
         let warn = |t: String| egui::Label::new(RichText::new(t).small().color(theme::WARN)).wrap();
@@ -365,6 +441,7 @@ impl SpliceApp {
             let whose = if r.clip == *id && r.target == target { String::new() } else { format!(" for {}", r.name) };
             let text = match r.job.waits() {
                 true => "It goes on when the export is done".to_string(),
+                false if kind == Kind::Subject => format!("Following{whose}… {done} of {of} frames"),
                 false => format!("Analyzing{whose}… {done} of {of} frames"),
             };
             ui.add(egui::ProgressBar::new(done as f32 / of as f32).text(text));
@@ -376,20 +453,28 @@ impl SpliceApp {
                     edits.push(MapEdit::Cancel);
                 }
             });
-        } else if let Some((state, never)) = look {
+        } else if let Some((state, never, lost, takes)) = look {
             let what = kind.name();
             let nothing = "the mask selects nothing";
             let text = match state {
                 State::Never => never.unwrap_or_default(),
                 State::Whole => String::new(),
+                State::Lacking(n) if kind == Kind::Subject => {
+                    let s = if n == 1 { "" } else { "s" };
+                    format!("Not followed through {n} frame{s} yet: {nothing} there.")
+                }
                 State::Lacking(n) => {
                     format!("The {what} is not worked out for {n} frames of the clip: {nothing} there.")
                 }
-                State::Missing => {
+                State::Missing | State::Unclicked => {
                     format!("The {what} is not worked out yet on this computer: until then {nothing}.")
                 }
                 State::OutOfDate => format!(
                     "The {what} was worked out before the mask was changed: the monitor shows the old one, and an \
+                     export waits for the new one."
+                ),
+                State::OtherVersion => format!(
+                    "The {what} was worked out by another version of Splice: the monitor shows that one, and an \
                      export waits for the new one."
                 ),
                 State::OtherFile => {
@@ -398,14 +483,25 @@ impl SpliceApp {
             };
             let label = (!matches!(state, State::Whole | State::Never)).then_some(kind.button());
             if !text.is_empty() {
-                ui.add(warn(text));
+                let long = takes.filter(|_| label.is_some()).map(crate::subject::about);
+                ui.add(warn(long.map_or(text.clone(), |l| format!("{text} To follow it takes {l}."))));
+            }
+            if !lost.is_empty() {
+                self.lost_ui(ui, mask.clicks.as_deref().unwrap_or_default(), &lost, &name);
             }
             if let Some(label) = label {
                 let b = ui.button(label);
                 b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{label} for {name}")));
                 let tip = "Works on the processor, beside your other work. It can be stopped and goes on later.";
                 if b.on_hover_text(tip).clicked() {
-                    edits.push(MapEdit::Make(id.clone(), target));
+                    match kind {
+                        // (This asks for the model first.)
+                        Kind::Subject => {
+                            let follow = crate::subject::SubjectEdit::Follow(id.clone(), target);
+                            self.pending.push(Command::Subject(follow));
+                        }
+                        Kind::Depth => edits.push(MapEdit::Make(id.clone(), target)),
+                    }
                 }
             }
         }

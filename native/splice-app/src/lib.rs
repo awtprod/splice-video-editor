@@ -94,6 +94,7 @@ pub mod stabilise;
 pub mod standing;
 pub mod strips;
 pub mod subclips;
+pub mod subject;
 pub mod system_clipboard;
 pub mod theme;
 pub mod timeline;
