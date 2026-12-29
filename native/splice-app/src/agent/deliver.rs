@@ -147,7 +147,8 @@ pub fn tools() -> Vec<Tool> {
 /// What the user is told of an export: everything that was chosen, so that a yes is to that.
 fn named(a: &Value) -> String {
     let preset = PRESETS.iter().position(|e| a["preset"] == *e).map(|i| recipe::PRESETS[i].name.to_string());
-    let format = a["format"].as_str().map(|f| crate::export::label(f).to_string());
+    // (That they get a folder is said with its name.)
+    let format = a["format"].as_str().map(|f| crate::export::label(f).replace(" (a folder)", ""));
     let mut parts: Vec<String> = [preset, format].into_iter().flatten().collect();
     if parts.is_empty() {
         parts.push(crate::export::label("h264").into());

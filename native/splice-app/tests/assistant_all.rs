@@ -419,11 +419,8 @@ fn pictures_are_made_and_what_was_left_in_the_queue_is_asked_about() {
     step_until(&mut h, "what was left", |a| a.queue.jobs.len() == 3);
     let asked = asks(&mut h, "as DPX pictures, please");
     let folder = dir.join("frames 2");
-    let question = format!(
-        "Export the marked part as {} into the new folder {}",
-        splice_app::export::label("dpx"),
-        folder.display()
-    );
+    let question =
+        format!("Export the marked part as {} into the new folder {}", "DPX 10-bit pictures", folder.display());
     assert!(asked.contains(&question), "{asked:?}");
     let left = did(&stand, 0, 0);
     assert_eq!(left.matches("left from last time, not started").count(), 3, "{left}");

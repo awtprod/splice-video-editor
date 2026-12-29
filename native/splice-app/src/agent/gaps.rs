@@ -21,7 +21,7 @@ pub fn tools() -> Vec<Tool> {
     let tool = |name, about, schema, run, says| Tool { name, kind: Kind::Change, about, schema, run, says };
     let follow = tool(
         "follow_track",
-        "Makes a title, a picture, or a mask or correction window of it, go along with what track_motion tracked on another clip; it stays where it is at the playhead and moves with the thing from there, its own position being the offset. To track for this alone give the other clip a mask that is off (enabled false): it hides nothing. Without \"to\" it lists the tracks there are.",
+        "Makes a title, a picture, or a mask or correction window of it, go along with what track_motion tracked on another clip; it stays where it is at the playhead and moves with the thing from there, its own position being the offset. To track for this alone give the other clip a mask that is off (enabled false): it hides nothing.",
         object(
             &[
                 ("clip", text("What is to follow.")),
