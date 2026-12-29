@@ -46,6 +46,26 @@ impl<'a> In<'a> {
     pub fn bool(data: &'a [bool], shape: &'a [usize]) -> In<'a> {
         In { data: Data::Bool(data), shape }
     }
+
+    fn value(&self, name: &str) -> Result<ValueOrView<'a>, Error> {
+        let count = match self.data {
+            Data::F32(d) => d.len(),
+            Data::I32(d) => d.len(),
+            Data::Bool(d) => d.len(),
+        };
+        let size = self.shape.iter().try_fold(1usize, |n, d| n.checked_mul(*d));
+        if size != Some(count) || count == 0 {
+            return Err(wrong(format!("its input {name} is {:?} and is given {count} numbers", self.shape)));
+        }
+        Ok(match self.data {
+            Data::F32(d) => TensorView::from_data(self.shape, d).into(),
+            Data::I32(d) => TensorView::from_data(self.shape, d).into(),
+            Data::Bool(d) => {
+                rten::Value::from(Tensor::from_data(self.shape, d.iter().map(|b| i32::from(*b)).collect::<Vec<_>>()))
+                    .into()
+            }
+        })
+    }
 }
 
 /// An output, in the same order.
@@ -95,6 +115,20 @@ impl Net {
             id.ok_or_else(|| wrong(format!("it has no output {name}")))
         };
         let wanted = outputs.iter().map(find).collect::<Result<Vec<NodeId>, _>>()?;
+        self.go(values, wanted, outputs)
+    }
+
+    /// The same from and to values inside the net, by their names in its file, and with no more of its
+    /// inputs than those need: for a net whose file does not give out what is wanted of it.
+    pub fn run_inside(&self, inputs: &[(&str, In)], outputs: &[&str]) -> Result<Vec<Out>, Error> {
+        let find = |name: &str| self.model.find_node(name).ok_or_else(|| wrong(format!("it has no value {name}")));
+        let values =
+            inputs.iter().map(|(name, i)| Ok((find(name)?, i.value(name)?))).collect::<Result<Vec<_>, Error>>()?;
+        let wanted = outputs.iter().map(|n| find(n)).collect::<Result<Vec<_>, _>>()?;
+        self.go(values, wanted, outputs)
+    }
+
+    fn go(&self, values: Vec<(NodeId, ValueOrView)>, wanted: Vec<NodeId>, names: &[&str]) -> Result<Vec<Out>, Error> {
         let options = {
             let mut o = RunOptions::default();
             o.thread_pool = Some(self.pool.clone());
@@ -105,18 +139,14 @@ impl Net {
             let t: Tensor<f32> = value.try_into().map_err(|e| wrong(format!("its output {name}: {e}")))?;
             Ok(Out { shape: t.shape().to_vec(), data: t.into_data() })
         };
-        outputs.iter().zip(got).map(out).collect()
+        names.iter().zip(got).map(out).collect()
     }
 
     fn input<'a>(&self, name: &str, i: &In<'a>) -> Result<(NodeId, ValueOrView<'a>), Error> {
         let id = self.model.find_node(name).filter(|id| self.model.input_ids().contains(id));
         let id = id.ok_or_else(|| wrong(format!("it has no input {name}")))?;
         let info = self.model.node_info(id);
-        let (kind, count) = match i.data {
-            Data::F32(d) => ("f32", d.len()),
-            Data::I32(d) => ("i32", d.len()),
-            Data::Bool(d) => ("i32", d.len()),
-        };
+        let kind = if matches!(i.data, Data::F32(_)) { "f32" } else { "i32" };
         if let Some(ValueType::Tensor(t)) = info.as_ref().and_then(|n| n.dtype())
             && t.to_string() != kind
         {
@@ -129,19 +159,7 @@ impl Net {
         if info.and_then(|n| n.shape()).is_some_and(|s| !fits(&s)) {
             return Err(wrong(format!("its input {name} cannot be {:?}", i.shape)));
         }
-        let size = i.shape.iter().try_fold(1usize, |n, d| n.checked_mul(*d));
-        if size != Some(count) || count == 0 {
-            return Err(wrong(format!("its input {name} is {:?} and is given {count} numbers", i.shape)));
-        }
-        let value = match i.data {
-            Data::F32(d) => TensorView::from_data(i.shape, d).into(),
-            Data::I32(d) => TensorView::from_data(i.shape, d).into(),
-            Data::Bool(d) => {
-                rten::Value::from(Tensor::from_data(i.shape, d.iter().map(|b| i32::from(*b)).collect::<Vec<_>>()))
-                    .into()
-            }
-        };
-        Ok((id, value))
+        Ok((id, i.value(name)?))
     }
 }
 
