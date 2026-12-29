@@ -8,6 +8,8 @@ rust-version = "1.94"
 # No licence field: Splice's licence has not been chosen yet.
 repository.workspace = true
 publish.workspace = true
+# The stack of the main thread on Windows.
+build = "../windows_stack.rs"
 
 [[bin]]
 name = "splice"

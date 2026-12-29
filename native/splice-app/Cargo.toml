@@ -7,6 +7,8 @@ edition.workspace = true
 rust-version = "1.94"
 repository.workspace = true
 publish.workspace = true
+# The stack of the main thread on Windows.
+build = "../windows_stack.rs"
 
 [[bin]]
 name = "splice-app"

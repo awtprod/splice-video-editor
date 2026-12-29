@@ -308,12 +308,12 @@ jobs:
   linux-tests:
     needs: linux-sdk
     runs-on: ubuntu-latest
-    # 40: the longest, engine, took 26 on a slow runner (2026-12-26).
+    # 40: the longest, app-3, took 30 before app-4 (2026-12-29).
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        shard: [app-1, app-2, app-3, engine, render-raw, model]
+        shard: [app-1, app-2, app-3, app-4, engine-1, engine-2, render-raw, model]
     name: linux-tests (${{ matrix.shard }})
     env:
       GPL_SHA256: 41e9c565594c390622cf968d82fa4135d9e9a11d06c1515644288cbc844e3380
@@ -791,12 +791,12 @@ jobs:
   windows-tests:
     needs: windows-sdk
     runs-on: windows-latest
-    # 45: the longest, app-2, took 36 before app-3 (2026-12-27).
+    # 45: app-3 reached it with every test passing before app-4; app-2 took 38 (2026-12-29).
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        shard: [app-1, app-2, app-3, engine, render-raw, model]
+        shard: [app-1, app-2, app-3, app-4, engine-1, engine-2, render-raw, model]
     name: windows-tests (${{ matrix.shard }})
     env:
       GPL_SHA256: 401dffcf14c301082e1fc03b0bc876b92ea676bfc521fc56e80a1537d137034f
