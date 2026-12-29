@@ -21,13 +21,13 @@ Measured in SI-SDR (how far the wanted part is above all that is wrong with it) 
 
 | Net | Mix | Before | After |
 |---|---|---|---|
-| `voice` | speech and room noise | 0 dB | 11.2 dB |
-| `voice` | the same | 10 dB | 16.1 dB |
+| `voice` | speech and room noise | 0 dB | 14.2 dB |
+| `voice` | the same | 10 dB | 19.8 dB |
 | `voice` | speech and music | 0 dB | 11.6 dB |
 | `stems` | speech and music, the voice | 0 dB | 17.4 dB |
 | `stems` | the same, the music | 0 dB | 17.4 dB |
 
-DeepFilterNet's own program (v0.5.6) on its own noisy test file gives 20.01 dB, this crate 20.02; the two differ by a sound 55 dB below the voice. With eight threads, on a computer that was busy with other work, `voice` ran about 50 times as fast as the sound for mono and 18 to 24 times for stereo, and `stems` 0.7 to 1.5 times. `examples/separate.rs` writes the parts of a file.
+DeepFilterNet's own program (v0.5.6) on its own noisy test file gives 20.01 dB, this crate 20.02; the two differ by a sound 51 dB below the voice. On the two mixes of speech and room noise above it gives 14.0 and 19.9 dB, and the difference is 34 and 28 dB below the voice. With eight threads, on a computer that was busy with other work, `voice` ran about 50 times as fast as the sound for mono and 18 to 24 times for stereo, and `stems` 0.7 to 1.5 times. `examples/separate.rs` writes the parts of a file.
 
 ## Tests
 

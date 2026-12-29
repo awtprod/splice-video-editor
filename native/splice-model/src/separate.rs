@@ -71,7 +71,7 @@ impl Separate {
     }
 
     fn field(&mut self, part: &str) -> Option<&mut Option<f64>> {
-        self.into.parts().contains(&part).then(|| match part {
+        self.into.parts().contains(&part).then_some(match part {
             "voice" => &mut self.voice,
             "drums" => &mut self.drums,
             "bass" => &mut self.bass,

@@ -58,12 +58,29 @@ impl Voice {
 
     /// The voice in one channel, as long as it. (Its first and last moments have less to go by.)
     pub fn hear(&self, sound: &[f32]) -> Result<Vec<f32>, Error> {
+        let heard = not_silent(sound);
+        if heard.iter().all(|h| *h) {
+            return self.hear_all(sound);
+        }
+        let hops = || heard.iter().enumerate().filter(|(_, h)| **h).map(|(t, _)| t * HOP);
+        let there: Vec<f32> = hops().flat_map(|at| &sound[at..sound.len().min(at + HOP)]).copied().collect();
+        let mut voice = vec![0f32; sound.len()];
+        if !there.is_empty() {
+            let got = self.hear_all(&there)?;
+            for (at, got) in hops().zip(got.chunks(HOP)) {
+                voice[at..at + got.len()].copy_from_slice(got);
+            }
+        }
+        Ok(voice)
+    }
+
+    fn hear_all(&self, sound: &[f32]) -> Result<Vec<f32>, Error> {
         // (Every sample is under two windows: the first begins before the sound, the last ends after it.)
         let frames = sound.len().div_ceil(HOP) + 1;
         let failed = |e: realfft::FftError| Error::Model(e.to_string());
         let mut spectrum = vec![Complex32::ZERO; frames * BINS];
         let mut block = vec![0f32; FFT];
-        for (t, out) in spectrum.chunks_exact_mut(BINS).enumerate() {
+        for (t, out) in spectrum.as_chunks_mut::<BINS>().0.iter_mut().enumerate() {
             for (i, (b, w)) in block.iter_mut().zip(&self.window).enumerate() {
                 let at = (t * HOP + i).checked_sub(HOP);
                 *b = at.and_then(|at| sound.get(at)).map_or(0.0, |s| s * w);
@@ -110,6 +127,13 @@ impl Voice {
     }
 }
 
+/// Which 10 ms the net hears: all but those under -70 dB. The authors' program (v0.5.6) leaves them out
+/// as well. The means would sink into the silence, and whatever noise comes next would stand out from
+/// them like a voice.
+fn not_silent(sound: &[f32]) -> Vec<bool> {
+    sound.chunks(HOP).map(|hop| hop.iter().map(|s| s * s).sum::<f32>() / hop.len() as f32 >= 1e-7).collect()
+}
+
 /// What the net sees: each band's level in dB less its running mean, and the lowest bins over the root of
 /// their running size (all real parts, then all imaginary ones).
 fn features(spectrum: &[Complex32]) -> (Vec<f32>, Vec<f32>) {
@@ -119,7 +143,7 @@ fn features(spectrum: &[Complex32]) -> (Vec<f32>, Vec<f32>) {
     let mut size: Vec<f32> = (0..LOW).map(|i| from_to(0.001, 0.0001, i, LOW)).collect();
     let mut bands = Vec::with_capacity(frames * BANDS.len());
     let mut bins = vec![0f32; 2 * frames * LOW];
-    for (t, s) in spectrum.chunks_exact(BINS).enumerate() {
+    for (t, s) in spectrum.as_chunks::<BINS>().0.iter().enumerate() {
         let mut bin = 0;
         for (n, mean) in BANDS.iter().zip(&mut mean) {
             let power = s[bin..bin + n].iter().map(Complex32::norm_sqr).sum::<f32>() / *n as f32;
@@ -165,6 +189,15 @@ impl Separate for Voice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_silence_is_not_heard() {
+        let mut sound = vec![0.1f32; 4 * HOP];
+        sound[HOP..3 * HOP].fill(1e-4);
+        sound[2 * HOP..3 * HOP].fill(1e-3);
+        sound.extend([1e-4; 7]);
+        assert_eq!(not_silent(&sound), [true, false, true, true, false]);
+    }
 
     #[test]
     fn the_bands_are_all_bins() {

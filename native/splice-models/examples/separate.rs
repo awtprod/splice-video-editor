@@ -14,7 +14,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let [models, pack, from, channels, to] = &args[..] else { return Err("MODELS voice|stems IN CHANNELS OUT".into()) };
     let channels: usize = channels.parse()?;
     let data = std::fs::read(from)?;
-    let sound: Vec<f32> = data.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    let sound: Vec<f32> = data.as_chunks().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
     let frames = sound.len() / channels;
     let (threads, stop) = (splice_models::net::threads(), AtomicBool::new(false));
     let checked = |id: &str, file: &str| {

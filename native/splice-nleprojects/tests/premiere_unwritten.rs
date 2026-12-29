@@ -161,6 +161,7 @@ fn every_field() -> Clip {
         link_group: Some("g".into()),
         enabled: Some(false),
         embedded_audio: Some(true),
+        separate: serde_json::from_value(json!({"into": "voice", "rest": -20})).unwrap(),
         speed: Some(2.0),
         reverse: Some(true),
         multicam_angle: Some(1),

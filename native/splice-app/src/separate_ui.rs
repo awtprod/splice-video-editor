@@ -131,7 +131,7 @@ impl SpliceApp {
             small(ui, "Looking for what is worked out…".into(), theme::MUTED);
             return ask;
         }
-        if looks.iter().any(|l| *l == Some(None)) {
+        if looks.contains(&Some(None)) {
             small(ui, "Its file cannot be read.".into(), theme::WARN);
             return ask;
         }

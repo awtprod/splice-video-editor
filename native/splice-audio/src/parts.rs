@@ -224,8 +224,8 @@ fn unpack(data: &[u8], grid: Grid) -> Option<Block> {
                 [1] => part.last()?.clone(),
                 [2] => {
                     let peak = f32::from_le_bytes(take(4)?.try_into().ok()?);
-                    let one = |s: &[u8]| f32::from(i16::from_le_bytes([s[0], s[1]])) / 32767.0 * peak;
-                    take(2 * frames)?.chunks_exact(2).map(one).collect()
+                    let one = |s: &[u8; 2]| f32::from(i16::from_le_bytes(*s)) / 32767.0 * peak;
+                    take(2 * frames)?.as_chunks().0.iter().map(one).collect()
                 }
                 _ => return None,
             });

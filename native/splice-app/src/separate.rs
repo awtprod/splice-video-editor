@@ -45,6 +45,8 @@ pub enum Do {
 }
 
 type Over = Result<(), String>;
+/// The work's number, its file's name, and how it ended.
+type Ended = (u64, String, Over);
 
 /// Opens the net for a way to take sound apart, from the folder of models.
 pub type Open = fn(SeparateInto, &Path, &AtomicBool) -> Result<Box<dyn Net>, String>;
@@ -206,7 +208,7 @@ struct Waiter {
 pub struct State {
     store: Store,
     shared: Arc<Shared>,
-    over: (Sender<(u64, String, Over)>, Receiver<(u64, String, Over)>),
+    over: (Sender<Ended>, Receiver<Ended>),
     looks: Looks,
     tools: Vec<Waiter>,
     last: u64,
@@ -311,7 +313,7 @@ impl State {
 }
 
 /// Works the queue off.
-fn run(shared: &Shared, store: &Store, models: &Path, open: Open, tell: &Sender<(u64, String, Over)>) {
+fn run(shared: &Shared, store: &Store, models: &Path, open: Open, tell: &Sender<Ended>) {
     // (Before the net is opened: its threads take after this one.)
     splice_media::proxy::give_way();
     let mut net = None;
