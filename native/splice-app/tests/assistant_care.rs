@@ -5,7 +5,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::gui::{gpu_app, harness, press, step_until, type_text};
 use common::stand::{Form, Says, Stand, asks, call, clips, did, talk_to, told, try_call, until_idle, with_clips};
@@ -65,6 +65,20 @@ fn click(h: &mut App, label: &str) {
     h.get_by_role_and_label(Role::Button, label).scroll_to_me();
     steps(h);
     h.get_by_role_and_label(Role::Button, label).click();
+    steps(h);
+}
+
+/// Opens the assistant's settings, and waits until the service has answered which models it has (this
+/// one says nothing to that): it moves what is below, and a click meanwhile meets something else.
+fn settings(h: &mut App) {
+    let model = h.state().prefs.assistant.model().to_string();
+    click(h, &model);
+    let by = Instant::now() + Duration::from_secs(60);
+    while h.query_by_role_and_label(Role::Button, "Try again").is_none() {
+        assert!(Instant::now() < by, "the service is asked for its models");
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
     steps(h);
 }
 
@@ -1030,8 +1044,7 @@ fn deleted_chats_do_not_come_back() {
     let mut h = chatting(&dir, &stand, true);
     asks(&mut h, "alpha");
     kept_so(&mut h, &dir, "it to be kept", |k| k.len() == 1);
-    let model = h.state().prefs.assistant.model().to_string();
-    click(&mut h, &model);
+    settings(&mut h);
     click(&mut h, "Delete all kept chats…");
     click(&mut h, "Delete them");
     kept_so(&mut h, &dir, "it to be deleted", |k| k.is_empty());
@@ -1048,8 +1061,7 @@ fn deleted_chats_do_not_come_back() {
     // Nor one that was deleted with nothing said after it.
     let mut h = chatting(&dir, &stand, false);
     asks(&mut h, "gamma");
-    let model = h.state().prefs.assistant.model().to_string();
-    click(&mut h, &model);
+    settings(&mut h);
     click(&mut h, "Delete all kept chats…");
     click(&mut h, "Delete them");
     click(&mut h, "Done");
@@ -1145,11 +1157,10 @@ fn another_model_gets_the_chat_in_words() {
     let stand = Stand::start(Form::Claude, said);
     let mut h = chatting(&dir, &stand, true);
     asks(&mut h, "how long is it?");
-    let model = h.state().prefs.assistant.model().to_string();
-    click(&mut h, &model);
+    settings(&mut h);
     h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("assistant-model")));
     steps(&mut h);
-    let other = format!("{model}-b");
+    let other = format!("{}-b", h.state().prefs.assistant.model());
     type_text(&mut h, "-b");
     press(&mut h, Modifiers::NONE, Key::Enter);
     steps(&mut h);
