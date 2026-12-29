@@ -9,7 +9,9 @@
 //! for the API and for what is not rendered yet.
 
 pub mod balance;
+mod camera_math;
 pub mod camera_raw;
+mod camera_solve;
 pub mod caption_marks;
 pub mod captions;
 pub mod colour;
