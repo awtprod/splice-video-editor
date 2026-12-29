@@ -100,6 +100,11 @@ impl MapsPanel {
     pub(crate) fn look_again(&mut self) {
         self.looks.clear();
     }
+
+    /// Forgets how the last analysis of a mask ended.
+    pub(crate) fn unsay(&mut self, clip: &ClipId, target: Target) {
+        self.said = self.said.take().filter(|s| (&s.0, s.1) != (clip, target));
+    }
 }
 
 struct Running {

@@ -237,6 +237,7 @@ fn a_thing_is_clicked_on_outlined_followed_and_corrected() {
 
     follow(&mut h, "Follow through the clip for mask 1");
     assert_eq!(MADE.load(Ordering::SeqCst), FRAMES - 1, "the clicked frame was there");
+    h.get_by_label("47 frames worked out.");
     press(&mut h, Modifiers::NONE, Key::Escape);
     settle(&mut h);
     let cut = seen(&h);
@@ -255,6 +256,7 @@ fn a_thing_is_clicked_on_outlined_followed_and_corrected() {
     assert_eq!((clicks.len(), clicks[1].keep), (2, false));
     assert!((clicks[1].time - 1_666_667).abs() < 10, "frame 40: {}", clicks[1].time);
     assert_ne!(corrected.map, m.map);
+    assert!(h.query_by_label("47 frames worked out.").is_none(), "that was of the other clicks");
     h.get_by_label("Follow through the clip for mask 1");
     shoot(&mut h, "subject-04-corrected");
     // Taken back it is what it was, with all that was followed.
@@ -262,8 +264,12 @@ fn a_thing_is_clicked_on_outlined_followed_and_corrected() {
     settle(&mut h);
     assert_eq!((mask(&h, &clip).map, mask(&h, &clip).clicks), (m.map, m.clicks));
     assert!(h.query_by_label("Follow through the clip for mask 1").is_none());
+    // Whoever starts over wants to click.
+    press(&mut h, Modifiers::NONE, Key::Escape);
+    settle(&mut h);
     h.get_by_label("Start over").click();
     settle(&mut h);
+    assert!(h.state().subject.in_hand().is_some());
     assert_eq!((mask(&h, &clip).map, mask(&h, &clip).clicks), (None, None));
     press(&mut h, Modifiers::COMMAND, Key::Z);
     settle(&mut h);

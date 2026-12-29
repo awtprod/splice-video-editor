@@ -397,6 +397,8 @@ impl SpliceApp {
             })
         })?;
         self.subject.part = None;
+        // (What was said was of the other clicks.)
+        self.maps.unsay(id, target);
         Ok(())
     }
 
@@ -723,6 +725,7 @@ impl SpliceApp {
                 }
                 if ui.button("Start over").on_hover_text("Forget all clicks").clicked() {
                     edits.push(SubjectEdit::StartOver(id.clone(), target));
+                    edits.extend(tool.is_none().then(|| SubjectEdit::Tool(Some((id.clone(), target)))));
                 }
             }
             if self.subject.busy() {
