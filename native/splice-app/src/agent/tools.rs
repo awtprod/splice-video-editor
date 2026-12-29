@@ -92,6 +92,8 @@ pub enum Measure {
     Track,
     /// What is said, or a model for that is fetched ([`crate::speech`]).
     Speech,
+    /// A magic mask is outlined or followed ([`crate::subject`]).
+    Subject,
 }
 
 pub struct Tool {
@@ -114,6 +116,7 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     all.extend(super::window::tools());
     all.extend(super::speech::tools());
     all.extend(super::models::tools());
+    all.extend(super::subject::tools());
     all
 });
 

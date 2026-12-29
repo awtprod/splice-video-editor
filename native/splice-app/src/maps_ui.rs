@@ -239,8 +239,15 @@ impl SpliceApp {
 
     /// Each frame: takes in what has ended, and shows the monitor's frame when it may be there.
     pub(crate) fn take_map(&mut self, ctx: &egui::Context) {
+        if self.maps.running.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+            self.take_followed();
+        }
+    }
+
+    /// The same without a window.
+    pub(crate) fn take_followed(&mut self) {
         let Some(r) = self.maps.running.as_mut() else { return };
-        ctx.request_repaint_after(Duration::from_millis(100));
         let p = self.doc.project();
         if !ValidProject::ptr_eq(&r.seen, p) {
             r.seen = p.clone();
@@ -290,6 +297,24 @@ impl SpliceApp {
         let maps = self.shared_maps();
         let find = |m: &Media| self.resolve_media(m)?.original().map(std::path::Path::to_path_buf);
         maps::check(p, Some(&maps), &find, frames)
+    }
+
+    /// Why the last analysis of a mask failed, if it did.
+    pub(crate) fn map_failure(&self, clip: &ClipId, target: Target) -> Option<String> {
+        let last = self.maps.said.as_ref().filter(|s| (&s.0, s.1) == (clip, target) && s.3)?;
+        Some(last.2.clone())
+    }
+
+    /// How much of what a mask reads is there.
+    pub(crate) fn map_state(&mut self, clip: &ClipId, target: Target) -> State {
+        let p = self.doc.project().clone();
+        self.look_again_at(&p, clip, target).unwrap_or(State::Never)
+    }
+
+    fn look_again_at(&mut self, p: &ValidProject, clip: &ClipId, target: Target) -> Option<State> {
+        self.maps.look = None;
+        self.map_look(p, p.clip(clip)?, target);
+        self.maps.look.take().map(|l| l.state)
     }
 
     fn map_look(&mut self, p: &ValidProject, clip: &Clip, target: Target) {

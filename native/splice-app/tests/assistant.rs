@@ -995,6 +995,8 @@ fn every_editing_tool_does_its_work() {
     // (What is measured first has tests of its own, and tests/assistant_all.rs has the rest.)
     used.extend(["balance_color", "normalize_sound", "duck_music", "replace_clip", "clipboard"]);
     used.extend(["set_input_color", "set_camera_raw", "track_motion"]);
+    // (tests/subject.rs.)
+    used.extend(["magic_mask"]);
     // (And what is cut by its words, in tests/speech.rs.)
     used.extend(["cut_words", "remove_fillers", "shorten_pauses", "captions_from_speech", "add_quotes"]);
     let missing: Vec<_> = all.difference(&used).collect();

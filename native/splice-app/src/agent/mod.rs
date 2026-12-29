@@ -684,7 +684,7 @@ impl SpliceApp {
     }
 
     fn stop_because(&mut self, why: &str, note: &str) {
-        for what in [Measure::Colour, Measure::Sound, Measure::Multicam, Measure::Track] {
+        for what in [Measure::Colour, Measure::Sound, Measure::Multicam, Measure::Track, Measure::Subject] {
             if self.agent.chat_measures(what) {
                 self.stop_measuring(what);
             }
@@ -1280,13 +1280,16 @@ impl SpliceApp {
                             (made.map(|r| r.map(said)), app.multicam_listening.is_some())
                         }
                         Measure::Speech => (app.take_speech(), app.speech.busy_for_tool()),
+                        Measure::Subject => subject::found(app),
                     };
                     app.doc.editor.join(false);
                     got
                 });
                 Ok(match found {
-                    // (No change to the project.)
-                    Some(Ok(said)) if what == Measure::Speech => Ok(Seen { text: said, picture: None }),
+                    // (No change to the project; a magic mask's was made when it was asked for.)
+                    Some(Ok(said)) if matches!(what, Measure::Speech | Measure::Subject) => {
+                        Ok(Seen { text: said, picture: None })
+                    }
                     Some(Ok(said)) => {
                         let text = tools::outcome(&before, self.doc.project(), said, None);
                         Ok(Seen { text, picture: None })
@@ -1295,6 +1298,9 @@ impl SpliceApp {
                     None if busy => return Err(Later::Measuring(what)),
                     None if what == Measure::Speech => {
                         Err("It was stopped. What was transcribed or fetched until then is kept.".into())
+                    }
+                    None if what == Measure::Subject => {
+                        Err("It was stopped. The mask is there, and what was followed until then is kept.".into())
                     }
                     None => Err("The measuring was stopped: nothing was changed.".into()),
                 })
@@ -1344,6 +1350,7 @@ impl SpliceApp {
             Measure::Multicam => self.multicam_listening = None,
             Measure::Track => self.tracking.forget(),
             Measure::Speech => self.speech.stop_tool(),
+            Measure::Subject => self.stop_subject(),
         }
     }
 

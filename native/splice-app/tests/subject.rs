@@ -11,14 +11,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use common::gui::{gpu_app, harness, press, shoot, step_until};
+use common::stand::{Form, Says, Stand, asks, did, talk_to, told};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
+use serde_json::{Value, json};
 use splice_app::app::SpliceApp;
 use splice_app::commands::{Command, SelectMode};
 use splice_app::keymap::Action;
 use splice_app::program::Drawn;
-use splice_app::subject::{Background, SubjectEdit};
+use splice_app::subject::{SubjectEdit, Use};
 use splice_engine::maps::{Made, Map};
 use splice_engine::subject::{Asked, Finder, Outlined, about};
 use splice_model::edit::ops::PlaceMode;
@@ -275,11 +277,11 @@ fn what_is_round_it_is_blurred_hidden_or_graded() {
     follow(&mut h, "Follow through the clip for mask 1");
     let map = mask(&h, &clip).map;
     let before = steps(&h);
-    for (how, label, _) in Background::ALL {
+    for (how, label, _) in Use::ALL {
         let (blur, mosaic) = match how {
-            Background::Blur => (Some(2.0), None),
-            Background::Hide => (None, Some(6.0)),
-            Background::Grade => (None, None),
+            Use::Blur => (Some(2.0), None),
+            Use::Hide => (None, Some(6.0)),
+            Use::Background | Use::Itself => (None, None),
         };
         h.get_by_label(label).click();
         settle(&mut h);
@@ -288,7 +290,10 @@ fn what_is_round_it_is_blurred_hidden_or_graded() {
         assert!(c.effects.as_ref().is_none_or(|e| e.masks.is_none()), "the mask became the window");
         let s = &splice_model::secondary::list(&c)[0];
         let w = s.window.as_ref().unwrap();
-        assert_eq!((&w.map, w.invert, w.clicks.as_ref().map(Vec::len)), (&map, Some(true), Some(1)));
+        assert_eq!(
+            (&w.map, w.invert, w.clicks.as_ref().map(Vec::len)),
+            (&map, (how != Use::Itself).then_some(true), Some(1))
+        );
         let own = s.correction.clone().unwrap();
         assert_eq!((own.blur, own.mosaic), (blur, mosaic));
         assert!(h.state().secondaries.open == Some(s.id) && h.state().subject.in_hand().is_none());
@@ -297,7 +302,7 @@ fn what_is_round_it_is_blurred_hidden_or_graded() {
         let now = seen(&h);
         assert!(now.0 > whole.0 * 95 / 100 && now.0 < whole.0 * 11 / 10, "{label}: {now:?} of {whole:?}");
         assert!(now.1 > whole.1 / 2, "{label}: {now:?} of {whole:?}");
-        assert_eq!(now == whole, how == Background::Grade, "{label}: {now:?} of {whole:?}");
+        assert_eq!(now == whole, matches!(how, Use::Background | Use::Itself), "{label}: {now:?} of {whole:?}");
         press(&mut h, Modifiers::COMMAND, Key::Z);
         h.state_mut().run(Command::Subject(SubjectEdit::Mask(clip.clone()))).unwrap();
         settle(&mut h);
@@ -390,6 +395,67 @@ fn without_the_model_its_window_opens_and_the_mask_waits_for_it() {
     h.get_by_label("Fetch “Subject”");
     shoot(&mut h, "subject-09-no-model");
     // What another program asks for is refused in words, and a map cannot be made either.
-    let e = h.state_mut().run(Command::Subject(SubjectEdit::Background(clip, 0, Background::Blur))).unwrap_err();
+    let e = h.state_mut().run(Command::Subject(SubjectEdit::Use(clip, 0, Use::Blur))).unwrap_err();
     assert!(e.contains("That mask is gone"), "{e}");
+}
+
+/// The assistant clicks, is told where the outline is, follows, and makes something of it.
+#[test]
+fn the_assistant_makes_one_by_what_it_sees() {
+    let _serial = serial();
+    let Some((h, clip)) = opened("subject-chat", true) else { return };
+    let mut app = h.into_state();
+    let id = clip.as_str();
+    let click = |at: f64, x: f64, more: Value| {
+        let mut c = json!({ "x": x, "y": 50, "at": at });
+        c.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        json!({ "clip": id, "clicks": [c] })
+    };
+    let blur = json!({ "secondaries": [
+        { "id": 1, "window": { "shape": "subject", "invert": true, "feather": 5 }, "correction": { "blur": 4 } }] });
+    let mut corrected = click(1.0, 5.0, json!({ "leave_out": true }));
+    corrected["window"] = 1.into();
+    let script = [
+        ("magic_mask", json!({ "clip": id })),
+        ("magic_mask", click(9.0, 27.0, json!({}))),
+        ("magic_mask", click(0.0, 27.0, json!({}))),
+        ("magic_mask", json!({ "clip": id, "follow": true })),
+        ("magic_mask", json!({ "clip": id, "use": "blur_background" })),
+        ("set_color", json!({ "clips": [id], "changes": blur })),
+        ("magic_mask", corrected),
+        ("magic_mask", json!({ "clip": id, "text_behind": "HELLO", "window": 1 })),
+        ("magic_mask", json!({ "clip": id, "clicks": [{ "x": 27, "y": 50, "at": 0 }], "text_behind": "HELLO" })),
+    ];
+    let mut says: Vec<Says> = script.into_iter().map(|c| Says::Answer("", vec![c])).collect();
+    says.push(Says::Answer("Done.", vec![]));
+    let stand = Stand::start(Form::Claude, says);
+    talk_to(&mut app, &stand, Form::Claude);
+    app.prefs.assistant.at_once = true;
+    let before = app.doc.editor.undo_depth();
+    let mut h = common::gui::harness(app, None, [1600.0, 1500.0]);
+    asks(&mut h, "blur what is behind it");
+    let refused = |n: usize, why: &str| {
+        let (text, failed) = told(&stand, n, 0);
+        assert!(failed && text.contains(why), "{n}: {text}");
+    };
+    refused(0, "Say with clicks");
+    refused(1, "from 0.00 to 2.00 s");
+    let outlined = did(&stand, 2, 0);
+    assert!(outlined.contains("x 17 to 3") && outlined.contains("% of the picture"), "{outlined}");
+    assert!(outlined.contains("all but 47 frames"), "{outlined}");
+    assert!(did(&stand, 3, 0).contains("all of the clip"), "{}", did(&stand, 3, 0));
+    assert!(did(&stand, 4, 0).contains("\"window\":1"), "{}", did(&stand, 4, 0));
+    did(&stand, 5, 0);
+    assert!(did(&stand, 6, 0).contains("\"followed\""), "{}", did(&stand, 6, 0));
+    refused(7, "leave out use and window");
+    let c = clip_of(&h, &clip);
+    assert!(c.effects.as_ref().is_none_or(|e| e.masks.is_none()), "nothing half done is left");
+    let s = &splice_model::secondary::list(&c)[0];
+    let w = s.window.as_ref().unwrap();
+    assert_eq!((w.invert, w.feather, s.correction.as_ref().unwrap().blur), (Some(true), Some(5.0), Some(4.0)));
+    assert!(w.map.is_some() && w.clicks.as_ref().unwrap().iter().map(|c| c.keep).eq([true, false]), "{w:?}");
+    assert_eq!(MADE.load(Ordering::SeqCst), FRAMES - 1);
+    let title = h.state().doc.project().clips.iter().find(|c| c.kind == ClipKind::Title).unwrap().id.clone();
+    assert!(did(&stand, 8, 0).contains(&format!("\"title\":\"{title}\"")), "{}", did(&stand, 8, 0));
+    assert_eq!(steps(&h), before + 1, "one request is one step");
 }

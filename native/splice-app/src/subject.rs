@@ -50,33 +50,37 @@ pub enum SubjectEdit {
     StartOver(ClipId, Target),
     /// Follows it through the clip.
     Follow(ClipId, Target),
-    /// The mask becomes a correction of what is round it.
-    Background(ClipId, usize, Background),
+    /// The mask becomes a correction's window.
+    Use(ClipId, usize, Use),
     /// A title behind the thing, with this text.
     TextBehind(ClipId, String),
 }
 
-/// What is done with what is round a thing.
+/// What is done with a mask.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Background {
+pub enum Use {
     Blur,
     Hide,
-    /// Nothing yet: its controls are opened.
-    Grade,
+    /// Nothing yet: the correction of what is round it is opened.
+    Background,
+    /// The same of the thing itself.
+    Itself,
 }
 
-impl Background {
-    pub const ALL: [(Background, &'static str, &'static str); 3] = [
-        (Background::Blur, "Blur background", "The clip is whole again, and what is round the mask is blurred"),
-        (Background::Hide, "Hide background", "The clip is whole again, and what is round the mask is a mosaic"),
-        (Background::Grade, "Grade background", "A correction in the Color panel for what is round the mask"),
+impl Use {
+    pub const ALL: [(Use, &'static str, &'static str); 4] = [
+        (Use::Blur, "Blur background", "The clip is whole again, and what is round the mask is blurred"),
+        (Use::Hide, "Hide background", "The clip is whole again, and what is round the mask is a mosaic"),
+        (Use::Background, "Grade background", "A correction in the Color panel for what is round the mask"),
+        (Use::Itself, "Grade this", "A correction in the Color panel for what the mask takes"),
     ];
 
     fn correction(self) -> (&'static str, Correction) {
         match self {
-            Background::Blur => ("Background blur", Correction { blur: Some(2.0), ..Default::default() }),
-            Background::Hide => ("Background hidden", Correction { mosaic: Some(6.0), ..Default::default() }),
-            Background::Grade => ("Background", Correction::default()),
+            Use::Blur => ("Background blur", Correction { blur: Some(2.0), ..Default::default() }),
+            Use::Hide => ("Background hidden", Correction { mosaic: Some(6.0), ..Default::default() }),
+            Use::Background => ("Background", Correction::default()),
+            Use::Itself => ("Magic mask", Correction::default()),
         }
     }
 }
@@ -119,6 +123,18 @@ pub struct SubjectPanel {
     part: Option<(String, u64, Map)>,
     tint: Option<Tint>,
     shown: Option<(ValidProject, ClipId, Target, ValidProject)>,
+    /// What the assistant asked for last, and why its outline could not be found.
+    pub(crate) asked: Option<Wanted>,
+    pub(crate) failed: Option<String>,
+}
+
+/// A mask the assistant wants to know of: its outline at a time of the file (µs), and the title that
+/// was put behind it.
+pub(crate) struct Wanted {
+    pub clip: ClipId,
+    pub target: Target,
+    pub time: i64,
+    pub title: Option<ClipId>,
 }
 
 /// The click tool.
@@ -154,6 +170,8 @@ impl Default for SubjectPanel {
             part: None,
             tint: None,
             shown: None,
+            asked: None,
+            failed: None,
         }
     }
 }
@@ -164,11 +182,17 @@ impl SubjectPanel {
         self.newest.fetch_add(1, Ordering::SeqCst);
         (self.tool, self.looking, self.ahead) = (None, None, None);
         (self.part, self.tint, self.shown) = (None, None, None);
+        (self.asked, self.failed) = (None, None);
     }
 
     /// An outline is being looked for.
     pub fn busy(&self) -> bool {
         self.looking.is_some()
+    }
+
+    /// The outline of a frame that not all things were clicked in, if it is that map's.
+    pub(crate) fn outlined(&self, id: &str) -> Option<Map> {
+        self.part.as_ref().filter(|p| p.0 == id).map(|p| p.2.clone())
     }
 
     /// The mask or window the monitor's clicks go to.
@@ -254,8 +278,8 @@ impl SpliceApp {
                     return self.map_edit(MapEdit::Make(clip, target));
                 }
             }
-            SubjectEdit::Background(clip, n, how) => self.background(&clip, n, how)?,
-            SubjectEdit::TextBehind(clip, text) => self.text_behind(&clip, &text)?,
+            SubjectEdit::Use(clip, n, how) => self.use_mask(&clip, n, how)?,
+            SubjectEdit::TextBehind(clip, text) => drop(self.text_behind(&clip, &text)?),
         }
         Ok(())
     }
@@ -266,25 +290,28 @@ impl SpliceApp {
 
     /// The clip's magic mask in the effect controls, with the click tool in hand.
     fn magic_mask(&mut self, id: ClipId) -> Result<(), String> {
-        let clip = self.doc.project().clip(&id).cloned().ok_or("That clip is gone.")?;
-        splice_engine::maps::Shows::of(self.doc.project(), &id)?;
-        let own = clip.effects.as_ref().and_then(|e| e.masks.as_deref()).unwrap_or_default();
-        let n = match own.iter().position(|m| m.shape == SUBJECT) {
-            Some(n) => n,
-            None if own.len() >= crate::grade::MAX_MASKS => {
-                return Err(format!("A clip has at most {} masks: remove one first.", crate::grade::MAX_MASKS));
-            }
-            None => {
-                self.edit(|p, ctx, _| {
-                    crate::grade::edit_clip(p, &id, ctx, |c| {
-                        let effects = c.effects.get_or_insert_with(Default::default);
-                        effects.masks.get_or_insert_with(Vec::new).push(crate::effects::new_mask(SUBJECT));
-                    })
-                })?;
-                own.len()
-            }
-        };
+        let n = self.own_magic_mask(&id)?;
         self.take_tool(id, Target::Mask(n))
+    }
+
+    /// Which of the clip's masks is a magic mask; it is made if there is none.
+    pub(crate) fn own_magic_mask(&mut self, id: &ClipId) -> Result<usize, String> {
+        let clip = self.doc.project().clip(id).cloned().ok_or("That clip is gone.")?;
+        splice_engine::maps::Shows::of(self.doc.project(), id)?;
+        let own = clip.effects.as_ref().and_then(|e| e.masks.as_deref()).unwrap_or_default();
+        if let Some(n) = own.iter().position(|m| m.shape == SUBJECT) {
+            return Ok(n);
+        }
+        if own.len() >= crate::grade::MAX_MASKS {
+            return Err(format!("A clip has at most {} masks: remove one first.", crate::grade::MAX_MASKS));
+        }
+        self.edit(|p, ctx, _| {
+            crate::grade::edit_clip(p, id, ctx, |c| {
+                let effects = c.effects.get_or_insert_with(Default::default);
+                effects.masks.get_or_insert_with(Vec::new).push(crate::effects::new_mask(SUBJECT));
+            })
+        })?;
+        Ok(own.len())
     }
 
     fn take_tool(&mut self, clip: ClipId, target: Target) -> Result<(), String> {
@@ -380,38 +407,62 @@ impl SpliceApp {
 
     /// The file's time the clip shows at the playhead, and whether the frame before it is meant.
     fn subject_time(&self, clip: &ClipId) -> Option<(Time, bool)> {
+        self.subject_time_at(clip, self.doc.editor.time)
+    }
+
+    fn subject_time_at(&self, clip: &ClipId, now: Time) -> Option<(Time, bool)> {
         let p = self.doc.project();
-        let c = p.clip(clip).filter(|c| self.doc.editor.time >= c.start && self.doc.editor.time < c.end())?;
-        let frame = p.frame_rate.frame_floor(self.doc.editor.time);
+        let c = p.clip(clip).filter(|c| now >= c.start && now < c.end())?;
+        let frame = p.frame_rate.frame_floor(now);
         splice_engine::maps::Shows::of(p, &c.id).ok()?.0.times(Some((frame, frame + 1))).next()
     }
 
-    /// A click as it is kept: at the playhead, percent of the clip's picture.
-    pub(crate) fn click_at(&self, clip: &ClipId, (x, y): (f64, f64), keep: bool, object: u8) -> Result<Click, String> {
-        let (t, back) = self.subject_time(clip).ok_or("Put the playhead on the clip first.")?;
+    /// A click as it is kept: at a time on the timeline, percent of the clip's picture.
+    pub(crate) fn click_at(
+        &self,
+        clip: &ClipId,
+        now: Time,
+        (x, y): (f64, f64),
+        keep: bool,
+        object: u8,
+    ) -> Result<Click, String> {
+        let (t, back) = self.subject_time_at(clip, now).ok_or("Put the playhead on the clip first.")?;
         let time = if back { micros(t) - 2 } else { micros(t) }.max(0);
         Ok(Click { time, x, y, keep, object, ..Default::default() })
     }
 
+    /// Takes in an outline that was found.
+    pub(crate) fn take_outline(&mut self) {
+        let Some(l) = &self.subject.looking else { return };
+        let found = match l.found.try_recv() {
+            Ok(r) => r,
+            Err(TryRecvError::Disconnected) => Err("The outline could not be found.".into()),
+            Err(TryRecvError::Empty) => return,
+        };
+        let id = self.subject.looking.take().map(|l| l.id).unwrap_or_default();
+        match found {
+            Ok(one) => self.subject.part = (!one.kept).then_some((id, one.frame, one.map)),
+            // (The assistant tells its own.)
+            Err(e) if self.subject.asked.is_some() => self.subject.failed = Some(e),
+            Err(e) => self.notify_failure(e),
+        }
+        self.subject.tint = None;
+        self.maps.look_again();
+        self.redraw();
+    }
+
+    /// Ends what the assistant waits for; what was followed is kept.
+    pub(crate) fn stop_subject(&mut self) {
+        self.subject.newest.fetch_add(1, Ordering::SeqCst);
+        (self.subject.asked, self.subject.looking, self.subject.failed) = (None, None, None);
+        let _ = self.map_edit(MapEdit::Stop);
+    }
+
     /// Each frame: takes in an outline that was found, and looks at the picture ahead of a click.
     pub(crate) fn take_subject(&mut self, ctx: &egui::Context) {
-        if let Some(l) = &self.subject.looking {
+        self.take_outline();
+        if self.subject.busy() {
             ctx.request_repaint_after(Duration::from_millis(30));
-            let found = match l.found.try_recv() {
-                Ok(r) => Some(r),
-                Err(TryRecvError::Disconnected) => Some(Err("The outline could not be found.".into())),
-                Err(TryRecvError::Empty) => None,
-            };
-            if let Some(found) = found {
-                let id = self.subject.looking.take().map(|l| l.id).unwrap_or_default();
-                match found {
-                    Ok(one) => self.subject.part = (!one.kept).then_some((id, one.frame, one.map)),
-                    Err(e) => self.notify_failure(e),
-                }
-                self.subject.tint = None;
-                self.maps.look_again();
-                self.redraw();
-            }
         }
         let Some(tool) = self.subject.tool.clone() else { return };
         let chosen = self.doc.editor.selected.as_ref() == Some(&tool.clip);
@@ -511,7 +562,7 @@ impl SpliceApp {
             let keep = !ui.input(|i| i.modifiers.alt);
             if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
                 let tenth = |v: f64| (v * 100_000.0).round() / 1000.0;
-                match self.click_at(&tool.clip, (tenth(u), tenth(v)), keep, tool.object) {
+                match self.click_at(&tool.clip, self.doc.editor.time, (tenth(u), tenth(v)), keep, tool.object) {
                     Ok(c) => {
                         let e = SubjectEdit::Click(tool.clip, tool.target, vec![c]);
                         self.pending.push(Command::Subject(e));
@@ -542,13 +593,14 @@ impl SpliceApp {
         Some(texture)
     }
 
-    /// The mask turned round, as a correction of what is round it; the mask is gone.
-    fn background(&mut self, id: &ClipId, n: usize, how: Background) -> Result<(), String> {
+    /// The mask as the window of a correction, turned round for what is round the thing; the mask is gone.
+    fn use_mask(&mut self, id: &ClipId, n: usize, how: Use) -> Result<(), String> {
         let clip = self.doc.project().clip(id).cloned().ok_or("That clip is gone.")?;
         let mask = self.mask_at(id, Target::Mask(n)).ok_or("That mask is gone.")?;
         let mut c = (*clip).clone();
         let (name, correction) = how.correction();
-        let window = Mask { invert: (mask.invert != Some(true)).then_some(true), enabled: None, ..mask };
+        let turned = (mask.invert == Some(true)) != (how != Use::Itself);
+        let window = Mask { invert: turned.then_some(true), enabled: None, ..mask };
         let s = Secondary {
             name: Some(crate::secondaries::free_name(&clip, name)),
             window: Some(window),
@@ -573,7 +625,7 @@ impl SpliceApp {
 
     /// A title between the clip and a copy of it that shows only the thing. Where nothing was clicked on
     /// yet, the click tool is taken for that copy.
-    fn text_behind(&mut self, id: &ClipId, text: &str) -> Result<(), String> {
+    pub(crate) fn text_behind(&mut self, id: &ClipId, text: &str) -> Result<Option<behind::Behind>, String> {
         splice_engine::maps::Shows::of(self.doc.project(), id)?;
         let mut made = None;
         self.edit(|p, ctx, ids| {
@@ -584,14 +636,16 @@ impl SpliceApp {
                 p
             }))
         })?;
-        let Some(made) = made else { return Ok(()) };
+        let Some(made) = made else { return Ok(None) };
         let target = Target::Mask(made.mask);
         if self.mask_at(&made.copy, target).is_some_and(|m| m.clicks.is_none()) {
             self.notify("Click on the person or thing the text goes behind.");
-            return self.subject_edit(SubjectEdit::Tool(Some((made.copy, target))));
+            self.subject_edit(SubjectEdit::Tool(Some((made.copy.clone(), target))))?;
+            return Ok(Some(made));
         }
         self.put_away();
-        self.run(Command::Select(vec![made.title], SelectMode::Replace))
+        self.run(Command::Select(vec![made.title.clone()], SelectMode::Replace))?;
+        Ok(Some(made))
     }
 
     /// The rows of a magic mask (`id`'s, as the project has it), above the analysis': the click tool, the
@@ -637,9 +691,9 @@ impl SpliceApp {
         }
         if let (Target::Mask(n), false) = (target, clicks.is_empty()) {
             ui.horizontal_wrapped(|ui| {
-                for (how, label, tip) in Background::ALL {
+                for (how, label, tip) in Use::ALL {
                     if ui.button(label).on_hover_text(tip).clicked() {
-                        edits.push(SubjectEdit::Background(id.clone(), n, how));
+                        edits.push(SubjectEdit::Use(id.clone(), n, how));
                     }
                 }
                 let tip = "A title between this clip and a copy of it that shows only the mask";
