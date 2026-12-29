@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use common::gui::{gpu_app, harness, press, shoot, step_until};
-use common::stand::{Form, Says, Stand, asks, did, talk_to, told};
+use common::stand::{Form, Says, Stand, did, talk_to, told, until_idle};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
@@ -81,13 +81,15 @@ impl Finder for ByColour {
         Ok(Outlined { frame: n as u64, map, kept: true })
     }
 
-    fn follow(&self, a: &Asked, _: &splice_engine::maps::Control) -> Result<Made, String> {
+    fn follow(&self, a: &Asked, control: &splice_engine::maps::Control) -> Result<Made, String> {
         let mut frames = splice_engine::maps::Frames::open(&a.path, 160)?;
         let about = about(&a.clicks, &a.file);
         let (first, last) = frames.shown(&a.shows);
         let have = a.maps.frames(&about.id());
         let mut w = a.maps.write(&about)?;
-        for n in (first..=last).filter(|n| !have.contains(&(*n as u64))) {
+        let left: Vec<usize> = (first..=last).filter(|n| !have.contains(&(*n as u64))).collect();
+        for n in left.iter().copied() {
+            control.step(w.written(), left.len());
             while HOLD.load(Ordering::SeqCst) && w.written() >= 10 {
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -462,6 +464,8 @@ fn the_assistant_makes_one_by_what_it_sees() {
         ("magic_mask", click(0.0, 27.0, json!({}))),
         ("magic_mask", json!({ "clip": id, "follow": true })),
         ("magic_mask", json!({ "clip": id, "use": "blur_background" })),
+        ("magic_mask", json!({ "clip": id, "use": "blur_background", "follow": true })),
+        ("magic_mask", json!({ "clip": id, "use": "blur_background", "follow": true, "window": 1 })),
         ("set_color", json!({ "clips": [id], "changes": blur })),
         ("magic_mask", corrected),
         ("magic_mask", json!({ "clip": id, "text_behind": "HELLO", "window": 1 })),
@@ -474,7 +478,15 @@ fn the_assistant_makes_one_by_what_it_sees() {
     app.prefs.assistant.at_once = true;
     let before = app.doc.editor.undo_depth();
     let mut h = common::gui::harness(app, None, [1600.0, 1500.0]);
-    asks(&mut h, "blur what is behind it");
+    HOLD.store(true, Ordering::SeqCst);
+    h.state_mut().tell_assistant("blur what is behind it", false).unwrap();
+    step_until(&mut h, "the following", |a| a.map_progress().is_some_and(|p| p.0 == 10));
+    h.state_mut().show_tab(splice_app::app::Tab::Assistant);
+    (0..3).for_each(|_| h.step());
+    // (What takes minutes is counted, or it would look stuck.)
+    h.get_by_label("Working… 10 of 47 frames");
+    HOLD.store(false, Ordering::SeqCst);
+    until_idle(&mut h);
     let refused = |n: usize, why: &str| {
         let (text, failed) = told(&stand, n, 0);
         assert!(failed && text.contains(why), "{n}: {text}");
@@ -486,9 +498,11 @@ fn the_assistant_makes_one_by_what_it_sees() {
     assert!(outlined.contains("all but 47 frames"), "{outlined}");
     assert!(did(&stand, 3, 0).contains("all of the clip"), "{}", did(&stand, 3, 0));
     assert!(did(&stand, 4, 0).contains("\"window\":1"), "{}", did(&stand, 4, 0));
-    did(&stand, 5, 0);
-    assert!(did(&stand, 6, 0).contains("\"followed\""), "{}", did(&stand, 6, 0));
-    refused(7, "leave out use and window");
+    refused(5, "the window of correction 1: give window");
+    refused(6, "leave use out");
+    did(&stand, 7, 0);
+    assert!(did(&stand, 8, 0).contains("\"followed\""), "{}", did(&stand, 8, 0));
+    refused(9, "leave out use and window");
     let c = clip_of(&h, &clip);
     assert!(c.effects.as_ref().is_none_or(|e| e.masks.is_none()), "nothing half done is left");
     let s = &splice_model::secondary::list(&c)[0];
@@ -497,7 +511,7 @@ fn the_assistant_makes_one_by_what_it_sees() {
     assert!(w.map.is_some() && w.clicks.as_ref().unwrap().iter().map(|c| c.keep).eq([true, false]), "{w:?}");
     assert_eq!(MADE.load(Ordering::SeqCst), FRAMES - 1);
     let title = h.state().doc.project().clips.iter().find(|c| c.kind == ClipKind::Title).unwrap().id.clone();
-    assert!(did(&stand, 8, 0).contains(&format!("\"title\":\"{title}\"")), "{}", did(&stand, 8, 0));
+    assert!(did(&stand, 10, 0).contains(&format!("\"title\":\"{title}\"")), "{}", did(&stand, 10, 0));
     assert_eq!(steps(&h), before + 1, "one request is one step");
 }
 

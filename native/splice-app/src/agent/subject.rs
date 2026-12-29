@@ -3,8 +3,9 @@
 
 use serde_json::{Value, json};
 use splice_engine::maps::{Data, Map, State};
-use splice_model::ClipId;
+use splice_model::{ClipId, Project};
 use splice_model::maps::{Click, SUBJECT};
+use splice_model::secondary::{self, Secondary};
 use splice_model::track::Target;
 
 use super::schema::{choice, flag, list, number, object, seconds, text, whole};
@@ -92,6 +93,9 @@ fn magic_mask(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     }
     let p = app.doc.project().clone();
     let mut clip = clip_of(&p, &a["clip"])?;
+    if !a["window"].is_number() && !a["clicks"].is_array() {
+        nothing_to_go_by(&p, &clip)?;
+    }
     let mut target = match a["window"].as_u64() {
         Some(id) => Target::Window(id as u8),
         None => Target::Mask(app.own_magic_mask(&clip)?),
@@ -115,7 +119,7 @@ fn magic_mask(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         return Err("Say with clicks what to take: look at the clip first.".into());
     }
     if let Some((_, how)) = USES.iter().find(|u| a["use"] == u.0) {
-        let Target::Mask(n) = target else { return Err("It is a correction's window already.".into()) };
+        let Target::Mask(n) = target else { return Err("It is a correction's window already: leave use out.".into()) };
         app.run(Command::Subject(SubjectEdit::Use(clip.clone(), n, *how)))?;
         target = Target::Window(app.secondaries.open.ok_or("The correction is gone.")?);
     }
@@ -132,6 +136,21 @@ fn magic_mask(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     let time = seen.or(clicks.last().map(|c| c.time)).unwrap_or_default();
     app.subject.asked = Some(Wanted { clip, target, time, title });
     Ok(Did::Measuring(Measure::Subject))
+}
+
+/// Refuses a call without clicks for a clip that has no magic mask of its own: the one it had may have
+/// become a correction's window.
+fn nothing_to_go_by(p: &Project, clip: &ClipId) -> Result<(), String> {
+    let Some(c) = p.clip(clip) else { return Ok(()) };
+    if c.effects.iter().flat_map(|e| e.masks.iter().flatten()).any(|m| m.shape == SUBJECT) {
+        return Ok(());
+    }
+    let its = |s: &&Secondary| s.window.as_ref().is_some_and(|w| w.shape == SUBJECT);
+    let ids: Vec<String> = secondary::list(c).iter().filter(its).map(|s| s.id.to_string()).collect();
+    Err(match ids.is_empty() {
+        true => "Say with clicks what to take: look at the clip first.".into(),
+        false => format!("Its magic mask is the window of correction {}: give window, and leave use out.", ids.join(" or ")),
+    })
 }
 
 fn click(app: &SpliceApp, clip: &ClipId, c: &Value) -> Result<Click, String> {
