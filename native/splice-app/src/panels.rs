@@ -843,8 +843,8 @@ impl SpliceApp {
             if let Some(why) = crate::notices::no_picture(self.program.renderer.notices()) {
                 crate::notices::over_picture(ui, rect, why);
             }
-            // (A click for a depth mask goes before everybody else's.)
-            if !self.depth_overlay(ui, rect) {
+            // (A click for a magic mask or a depth mask goes before everybody else's.)
+            if !self.subject_overlay(ui, rect) && !self.depth_overlay(ui, rect) {
                 self.effects_overlay(ui, rect);
                 self.secondaries_overlay(ui, rect);
                 self.title_overlay(ui, rect);

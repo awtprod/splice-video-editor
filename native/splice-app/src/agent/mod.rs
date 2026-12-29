@@ -35,6 +35,7 @@ pub mod schema;
 pub mod service;
 pub mod shelf;
 pub mod speech;
+mod subject;
 pub mod tools;
 pub mod window;
 pub mod wire;
@@ -445,7 +446,13 @@ impl SpliceApp {
         let base = crate::engine::SharedBase::default();
         *base.write().unwrap_or_else(|e| e.into_inner()) = self.doc.base_dir().map(Into::into);
         let (stabilizer, maps) = (self.shared_stabilizer(), self.shared_maps());
-        eyes::Setting { gpu: self.gpu.as_ref().map(|g| g.gpu.clone()), base, stabilizer, maps }
+        eyes::Setting {
+            gpu: self.gpu.as_ref().map(|g| g.gpu.clone()),
+            base,
+            stabilizer,
+            maps,
+            seen: self.subject.seen.clone(),
+        }
     }
 
     /// Why nothing can be asked yet, if so.
@@ -701,7 +708,9 @@ impl SpliceApp {
     }
 
     fn stop_because(&mut self, why: &str, note: &str) {
-        for what in [Measure::Colour, Measure::Sound, Measure::Multicam, Measure::Track, Measure::Depth] {
+        let all =
+            [Measure::Colour, Measure::Sound, Measure::Multicam, Measure::Track, Measure::Depth, Measure::Subject];
+        for what in all {
             if self.agent.chat_measures(what) {
                 self.stop_measuring(what);
             }
@@ -1354,13 +1363,16 @@ impl SpliceApp {
                         }
                         Measure::Speech => (app.take_speech(), app.speech.busy_for_tool()),
                         Measure::Depth => depth::found(app),
+                        Measure::Subject => subject::found(app),
                     };
                     app.doc.editor.join(false);
                     got
                 });
                 Ok(match found {
-                    // (No change to the project.)
-                    Some(Ok(said)) if what == Measure::Speech => Ok(Seen { text: said, picture: None }),
+                    // (No change to the project; a magic mask's was made when it was asked for.)
+                    Some(Ok(said)) if matches!(what, Measure::Speech | Measure::Subject) => {
+                        Ok(Seen { text: said, picture: None })
+                    }
                     Some(Ok(said)) => {
                         let text = tools::outcome(&before, self.doc.project(), said, None);
                         Ok(Seen { text, picture: None })
@@ -1372,6 +1384,9 @@ impl SpliceApp {
                     }
                     None if what == Measure::Depth => {
                         Err("It was stopped. The mask is there, and what was worked out until then is kept.".into())
+                    }
+                    None if what == Measure::Subject => {
+                        Err("It was stopped. The mask is there, and what was followed until then is kept.".into())
                     }
                     None => Err("The measuring was stopped: nothing was changed.".into()),
                 })
@@ -1422,6 +1437,7 @@ impl SpliceApp {
             Measure::Track => self.tracking.forget(),
             Measure::Speech => self.speech.stop_tool(),
             Measure::Depth => self.stop_depth(),
+            Measure::Subject => self.stop_subject(),
         }
     }
 

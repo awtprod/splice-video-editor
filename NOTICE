@@ -31,6 +31,11 @@ Third-party components keep their own licences, not the Apache License:
       https://images.unsplash.com/photo-1476514525535-07fb3b4ae5f1
   The sample score (assets/score.wav) was synthesized for this project and is
   Splice's own.
+- The 704 learned numbers beside the magic mask's nets
+  (native/splice-models/src/subject/learned.bin: what EdgeTAM adds where there
+  is no memory yet, and its embeddings of how long ago something was, which
+  its published ONNX files leave out), from EdgeTAM by Meta: Apache License 2.0. The nets themselves are not shipped;
+  they are fetched when a user asks for them.
 - The Rust crates compiled into the native editor: each crate's own licence,
   listed with its text in the packages (licenses/THIRD-PARTY-RUST.txt).
 - The runtimes the reference application's Windows installer bundles

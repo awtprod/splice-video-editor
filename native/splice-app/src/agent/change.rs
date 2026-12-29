@@ -1625,42 +1625,72 @@ fn stands_still(app: &SpliceApp, was: &Clip, given: &Value) -> Result<(), String
 }
 
 /// Puts back what a list of windows or masks followed, where the one with its number (or in its
-/// place) still has the same shape and place; and which map one made from the picture reads, and at
-/// which distances. (Masks have no numbers: those are the first, the second… of their shape.)
+/// place) still has the same shape and place. Of one that is made from the picture everything comes
+/// back that is not said, with its correction: it cannot be written whole here, and a window that lost
+/// its "outside" would show what it hides. (Masks have no numbers: those are the first, the second… of
+/// their shape. So all of a shape are given or none, or one could get another's distances or clicks.)
 fn keep_tracks(was: &Value, now: &mut Value) -> Result<(), String> {
+    use splice_model::maps::{DEPTH, SUBJECT, is_shape};
     let Some(list) = now.as_array_mut() else { return Ok(()) };
+    let map = |m: &Value| m["shape"].as_str().is_some_and(is_shape);
+    let was = || was.as_array().into_iter().flatten();
+    for (shape, name, tool) in [(DEPTH, "depth", "depth_mask"), (SUBJECT, "magic", "magic_mask")] {
+        let (had, has) =
+            (was().filter(|m| m["shape"] == shape).count(), list.iter().filter(|m| m["shape"] == shape).count());
+        if has > 0 && has != had {
+            return Err(match had {
+                0 => format!("The clip has no {name} mask: {tool} makes one."),
+                _ => format!(
+                    "The clip has {had} {name} masks (shape {shape}): give all of them in their order, or none. enabled false switches one off."
+                ),
+            });
+        }
+        let is = |m: &Value| m["window"]["shape"] == shape;
+        if list.iter().any(|n| is(n) && !was().any(|w| !n["id"].is_null() && w["id"] == n["id"] && is(w))) {
+            return Err(format!("That correction has no {name} mask as its window: {tool} makes one."));
+        }
+    }
     let shapes: Vec<Value> = list.iter().map(|m| m["shape"].clone()).collect();
-    let map = |m: &Value| m["shape"].as_str().is_some_and(splice_model::maps::is_shape);
-    let depth = |m: &Value| [&m["shape"], &m["window"]["shape"]].iter().any(|s| **s == splice_model::maps::DEPTH);
     for (i, n) in list.iter_mut().enumerate() {
-        let mut all = was.as_array().into_iter().flatten();
         let nth = shapes[..i].iter().filter(|s| **s == shapes[i]).count();
         let w = match n["id"].is_null() {
-            false => all.find(|w| w["id"] == n["id"]),
-            true if map(n) => all.filter(|w| w["shape"] == shapes[i]).nth(nth),
-            true => was.get(i),
+            false => was().find(|w| w["id"] == n["id"]),
+            true if map(n) => was().filter(|w| w["shape"] == shapes[i]).nth(nth),
+            true => was().nth(i),
         };
-        if depth(n) && !w.is_some_and(depth) {
-            return Err("There is no such depth mask on the clip: depth_mask makes one.".into());
-        }
         let Some(w) = w else { continue };
         // (Without its window a correction is on the whole picture.)
-        if map(&w["window"]) && n.get("window").is_none() {
-            n["window"] = w["window"].clone();
+        if map(&w["window"]) && (n.get("window").is_none() || n["window"]["shape"] == w["window"]["shape"]) {
+            fill_in(n, w);
+        }
+        if map(n) || map(&n["window"]) {
+            let (w, n) = if map(n) { (w, n) } else { (&w["window"], &mut n["window"]) };
+            fill_in(n, w);
             continue;
         }
         let (w, n) = if n["window"].is_object() { (&w["window"], &mut n["window"]) } else { (w, n) };
         let place = ["shape", "x", "y", "width", "height"].iter().all(|k| w[*k] == n[*k]);
-        let of_map: &[_] =
-            if map(n) && w["shape"] == n["shape"] { &["map", "clicks", "near", "far", "softness"] } else { &[] };
-        let kept = ["track", "follow"].iter().filter(|_| place).chain(of_map);
-        for k in kept.filter(|k| !w[**k].is_null()) {
-            if n[*k].is_null() {
-                n[*k] = w[*k].clone();
+        for k in ["track", "follow"] {
+            if place && w[k].is_object() && n[k].is_null() {
+                n[k] = w[k].clone();
             }
         }
     }
     Ok(())
+}
+
+/// Puts what `was` had into `now` where that does not say it.
+fn fill_in(now: &mut Value, was: &Value) {
+    let (Some(now), Some(was)) = (now.as_object_mut(), was.as_object()) else { return };
+    for (k, v) in was.iter().filter(|(k, _)| !["map", "clicks"].contains(&k.as_str())) {
+        now.entry(k.clone()).or_insert_with(|| v.clone());
+    }
+    // (These are never written here.)
+    for k in ["map", "clicks"] {
+        if let Some(v) = was.get(k) {
+            now.insert(k.into(), v.clone());
+        }
+    }
 }
 
 fn set_effects(app: &mut SpliceApp, a: &Value) -> Run {

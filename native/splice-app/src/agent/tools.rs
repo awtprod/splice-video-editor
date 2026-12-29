@@ -95,6 +95,8 @@ pub enum Measure {
     Speech,
     /// How far away everything in a clip is ([`crate::depth`]).
     Depth,
+    /// A magic mask is outlined or followed ([`crate::subject`]).
+    Subject,
 }
 
 pub struct Tool {
@@ -119,6 +121,7 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     all.extend(super::speech::tools());
     all.extend(super::models::tools());
     all.extend(super::depth::tools());
+    all.extend(super::subject::tools());
     all
 });
 
@@ -626,6 +629,7 @@ pub fn offered(c: &Command) -> Offer {
         Command::Map(MapEdit::DeleteAll) => {
             Offer::No("says how large they are first; then deletes the depth and subjects of every project")
         }
+        Command::Subject(e) => super::subject::offered(e),
         Command::AutoColour(_) | Command::MatchColour { .. } => Tool("balance_color"),
         Command::StopBalance => ENDS,
         Command::SaveLook { .. } => Tool("save_look"),

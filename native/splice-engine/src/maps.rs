@@ -9,7 +9,9 @@
 //! `about.json` says what it is, and every run of an analysis has written its frames, one after
 //! the other, into a file of its own. A frame is there once all of it is: one that a crash cut off
 //! or that is damaged is not, for anybody who asks, and is made again (the newest good one of a
-//! frame is read). Nothing of it is in the project but the id.
+//! frame is read). Nothing of it is in the project but the id. Files that end in `.kept` hold what else is
+//! known ([`beside`]): what a run needs to go on where it stopped, in which frames a thing was not
+//! found, and for which of them the user has said that an export may show them.
 //!
 //! **Whose it is.** A map is a mask's only while the mask still says what it was made from
 //! ([`Of`]: a subject's clicks). [`About`] is made from that and compared with it here, and nowhere
@@ -28,6 +30,7 @@
 //! **Depth** is in percent of the depth of the shot, 0 the nearest and 100 the farthest, and may go
 //! over either end, where a thing comes nearer than any was when the shot began ([`depth_value`]).
 
+mod beside;
 mod coverage;
 mod frames;
 
@@ -48,6 +51,7 @@ use splice_model::track::Target;
 use splice_model::{Project, Time};
 pub use splice_models::Content;
 
+pub use beside::{Beside, Notes};
 pub use coverage::{Take, coverage};
 pub use frames::{Frames, Rgb, Upright};
 
@@ -60,6 +64,8 @@ pub const STORE_DIR: &str = ".effects/maps";
 const ABOUT: &str = "about.json";
 /// What a file of frames ends with in its name.
 const FRAMES: &str = "frames";
+/// And a file of what lies beside them ([`Beside`]).
+const KEPT: &str = "kept";
 /// The widest and highest a map is.
 pub const LARGEST: u32 = splice_render::maps::LARGEST;
 /// What a frame's record begins with.
@@ -593,7 +599,7 @@ impl Maps {
         for f in files(&folder) {
             let name = f.file_name();
             let name = name.to_string_lossy();
-            if name == ABOUT || name.ends_with(".part") || name.ends_with(FRAMES) {
+            if name == ABOUT || [".part", FRAMES, KEPT].iter().any(|e| name.ends_with(e)) {
                 std::fs::remove_file(f.path()).map_err(|e| format!("{}: {e}", f.path().display()))?;
             }
         }
@@ -890,11 +896,16 @@ impl Shows {
     /// The time of the file each timeline frame shows (`within`: only of these, the last not
     /// included), and whether the frame before it is meant.
     pub fn times(&self, within: Option<(i64, i64)>) -> impl Iterator<Item = (Time, bool)> {
+        self.frames(within).map(|f| f.1)
+    }
+
+    /// The same with the timeline frames' numbers.
+    pub fn frames(&self, within: Option<(i64, i64)>) -> impl Iterator<Item = (i64, (Time, bool))> {
         let mut frames = self.film.as_ref().map_or((0, 1), |s| s.frames);
         if let (Some((a, b)), Some(_)) = (within, &self.film) {
             frames = (frames.0.max(a), frames.1.min(b));
         }
-        (frames.0..frames.1).map(|f| self.film.as_ref().map_or((Time::ZERO, false), |s| s.source(f)))
+        (frames.0..frames.1).map(|f| (f, self.film.as_ref().map_or((Time::ZERO, false), |s| s.source(f))))
     }
 
     /// The first and last times, seconds.
@@ -921,6 +932,8 @@ pub enum State {
     Lacking(usize),
     /// None is: it was never made, was deleted, or is on another computer.
     Missing,
+    /// Nobody has clicked on anything yet.
+    Unclicked,
     /// It was made before the mask was changed (a subject's clicks): the monitor shows it, and
     /// nothing else takes it for the mask's.
     OutOfDate,
@@ -937,6 +950,9 @@ impl State {
         let why = match self {
             State::Whole => return None,
             State::Never => return Some(NO_PICTURE.into()),
+            State::Unclicked => {
+                return Some("its magic mask has nothing to go by: click on the person or thing in the picture".into());
+            }
             State::Missing | State::Lacking(_) => "is not worked out for all of it",
             State::OutOfDate => "was worked out before the mask was changed",
             State::OtherFile => "was worked out from another file",
@@ -956,6 +972,9 @@ impl State {
 
 /// Whether the map `id` is for `of` and of `file`. The one place where that is decided.
 pub(crate) fn whose(maps: &Maps, id: Option<&str>, of: Of, file: Option<&Content>) -> Result<(), State> {
+    if id.is_none() && matches!(of, Of::Subject([])) {
+        return Err(State::Unclicked);
+    }
     let about = id.and_then(|id| maps.about(id)).filter(|a| a.kind == of.kind()).ok_or(State::Missing)?;
     if file.is_some_and(|f| !about.is_of(f)) {
         return Err(State::OtherFile);

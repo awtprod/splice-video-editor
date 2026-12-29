@@ -310,6 +310,10 @@ impl SpliceApp {
             });
         }
         if let Some(doing) = self.agent.doing() {
+            let doing = match self.map_progress() {
+                Some((done, of)) if of > 0 => format!("{doing} {done} of {of} frames"),
+                _ => doing.to_string(),
+            };
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.spinner();

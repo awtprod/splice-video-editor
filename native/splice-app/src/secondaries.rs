@@ -45,7 +45,7 @@ pub struct SecondariesPanel {
     /// The panel's right edge (rows are laid out to it, and never move it).
     right: f32,
     /// The open correction is new: its controls are scrolled to when they are first drawn.
-    reveal: bool,
+    pub(crate) reveal: bool,
     /// What `show` and `picking` were chosen for.
     pub(crate) held: Option<(ClipId, u8)>,
     /// The list is unfolded (the window's handles show only then).
@@ -110,7 +110,7 @@ pub fn name_of(s: &Secondary) -> String {
 
 /// `name`, or where the clip has a correction of that name already, the next free number after it
 /// ("Skin", "Skin 2", "Skin 3").
-fn free_name(c: &Clip, name: &str) -> String {
+pub(crate) fn free_name(c: &Clip, name: &str) -> String {
     let taken = |n: &str| secondary::list(c).iter().any(|s| name_of(s) == n);
     if !taken(name) {
         return name.to_string();
@@ -784,6 +784,7 @@ impl SpliceApp {
             ("ellipse", "Ellipse"),
             ("polygon", "Polygon"),
             ("depth", "Depth"),
+            ("subject", "Magic mask"),
         ];
         let shape = s.window.as_ref().map_or("", |w| w.shape.as_str());
         ui.horizontal_wrapped(|ui| {
@@ -801,6 +802,10 @@ impl SpliceApp {
             });
             if let Some(to) = to {
                 self.change_one(clip, s.id, true, |s| s.window = reshape(s.window.take(), to));
+                if to == splice_model::maps::SUBJECT {
+                    let tool = Some((clip0.id.clone(), Target::Window(s.id)));
+                    self.pending.push(Command::Subject(crate::subject::SubjectEdit::Tool(tool)));
+                }
             }
             let Some(w) = &s.window else { return };
             let set = |app: &mut Self, f: &dyn Fn(&mut Mask)| {

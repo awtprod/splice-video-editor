@@ -268,6 +268,7 @@ impl SpliceApp {
         crate::export::check(&project, &selection, &settings)?;
         if let Some((drawn, frames)) = crate::export::drawn(&project, &selection, &settings) {
             self.maps_ready(&drawn, frames)?;
+            self.nothing_lost(&drawn, frames, settings.lost)?;
         }
         splice_media::redact::remember(&settings.path);
         let job = Job {
