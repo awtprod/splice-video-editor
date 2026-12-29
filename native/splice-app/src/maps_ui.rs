@@ -432,7 +432,7 @@ impl SpliceApp {
                 State::Lacking(n) => {
                     format!("The {what} is not worked out for {n} frames of the clip: {nothing} there.")
                 }
-                State::Missing => {
+                State::Missing | State::Unclicked => {
                     format!("The {what} is not worked out yet on this computer: until then {nothing}.")
                 }
                 State::OutOfDate => format!(

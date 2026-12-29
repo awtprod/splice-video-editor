@@ -1,8 +1,12 @@
 //! A title behind a person or thing: the clip stays as it is, a copy of it with a mask that keeps only
 //! that thing lies above, and the title goes between the two. One edit.
 //!
-//! The copy shows the same frames in the same colours, so nobody sees that there are two. It is linked
-//! with the clip and moves with it, and has no sound of its own.
+//! The copy shows the same frames in the same colours, so nobody sees that there are two. The title and
+//! the copy are linked with the clip and move with it; the copy has no sound of its own.
+//!
+//! Where that would not be so, it is refused with the reason ([`unlike`]): a clip that is not opaque
+//! would show the thing twice, and a mask beside the thing's would lay its part over the title too.
+//! (Masks add up: "the thing, but only within the other mask" cannot be said with them.)
 
 use std::sync::Arc;
 
@@ -14,7 +18,7 @@ use super::ops::{Ctx, ensure_linked_editable, ensure_unblocked};
 use super::project_ops::MAX_TRACK_COUNT;
 use crate::error::{Code, Result, fail};
 use crate::ids::ClipId;
-use crate::schema::{Clip, ClipKind, Mask, TrackRef};
+use crate::schema::{Clip, ClipKind, Mask, TrackRef, Transition};
 use crate::time::Time;
 use crate::valid::ValidProject;
 
@@ -27,6 +31,52 @@ pub struct Behind {
     pub copy: ClipId,
     /// Which of the copy's masks keeps the thing.
     pub mask: usize,
+    /// The clip was cut by the mask the copy has now, and shows its whole picture again.
+    pub whole: bool,
+}
+
+/// Why a clip and a copy of it that keeps what `is` takes do not look like the one clip with something
+/// between (`None`: they do).
+fn unlike(p: &ValidProject, c: &Clip, is: &impl Fn(&Mask) -> bool) -> Option<&'static str> {
+    let fx = c.effects.as_ref();
+    let masks = || fx.iter().flat_map(|e| e.masks.iter().flatten());
+    let on = |m: &&Mask| m.enabled != Some(false);
+    let taken = masks().find(|m| is(m)).into_iter().chain(masks().filter(|m| is(m)).filter(on));
+    let clear =
+        |k: &str| c.keyframes.as_ref().and_then(|l| l.get(k)).is_some_and(|l| l.iter().any(|k| k.value < 100.0));
+    let part = |name: &str, value: Option<f64>| {
+        value.is_some_and(|n| n > 0.0) || crate::finish::is_keyed(c.keyframes.as_ref(), name)
+    };
+    let finish = c.finish.clone().unwrap_or_default();
+    let blends = |c: &Clip| c.transition_kind() != Transition::None;
+    let at = |t: Time| p.frame_rate.frame_round(t);
+    let next = |n: &Arc<Clip>| n.kind != ClipKind::Audio && n.track == c.track && at(n.start) == at(c.end());
+    if fx.is_some_and(|e| e.bypass == Some(true)) {
+        Some("This clip's effects are switched off, so a mask on it cuts nothing out. Switch them on first.")
+    } else if taken.into_iter().any(|m| m.invert == Some(true)) {
+        Some(
+            "The magic mask of this clip leaves the thing out. Switch Invert off first: text goes behind what the mask keeps.",
+        )
+    } else if masks().filter(on).any(|m| !is(m)) {
+        Some(
+            "This clip has another mask, whose part of the picture would lie over the text as well. Remove it or switch it off first.",
+        )
+    } else if c.opacity.is_some_and(|o| o < 100.0) || clear("opacity") {
+        Some("This clip is not opaque: with a copy above it the thing would show twice. Set its opacity to 100 first.")
+    } else if fx.and_then(|e| e.blend.as_deref()).is_some_and(|b| b != "normal") {
+        Some("This clip has a blend mode: with a copy above it the thing would show twice. Set it to normal first.")
+    } else if part("shadow", finish.shadow.and_then(|s| s.opacity)) || part("glow", finish.glow.and_then(|g| g.amount))
+    {
+        Some(
+            "This clip has a drop shadow or a glow, which its copy would cast on the text and on the clip. Remove it first.",
+        )
+    } else if blends(c) || p.clips.iter().any(|n| next(n) && blends(n)) {
+        Some(
+            "A transition begins or ends this clip, and its copy would show the thing through it. Remove the transition first.",
+        )
+    } else {
+        None
+    }
 }
 
 /// Puts the title `text` behind what a mask of `clip` takes: the first of its masks that `is` one. That
@@ -45,12 +95,14 @@ pub fn title_behind(
     };
     ensure_unblocked(&ctx)?;
     ensure_linked_editable(p, own, true)?;
-    let from = own.start - super::transition_before(p, own);
+    if let Some(why) = unlike(p, own, &is) {
+        return fail(Code::Refused, why);
+    }
     let free = |above: u16| {
         (u32::from(above) + 1..=MAX_TRACK_COUNT).filter_map(|n| TrackRef::video(i64::from(n))).find(|t| {
             let shut = p.track_locked(&ClipKind::Video, *t) || p.track_hidden(&ClipKind::Video, *t);
             let on = |c: &Arc<Clip>| c.kind != ClipKind::Audio && c.track == *t;
-            !shut && !p.clips.iter().any(|c| on(c) && c.start < own.end() && c.end() > from)
+            !shut && !p.clips.iter().any(|c| on(c) && c.start < own.end() && c.end() > own.start)
         })
     };
     let tracks = free(own.track.index()).and_then(|t| Some((t, free(t.index())?)));
@@ -65,10 +117,12 @@ pub fn title_behind(
     let group = own.link_group.clone().unwrap_or_else(|| ids.fresh());
     copy.link_group = Some(group.clone());
     let masks = copy.effects.get_or_insert_with(Default::default).masks.get_or_insert_with(Vec::new);
+    let had = masks.iter().any(&is);
     let mask = masks.iter().position(&is).unwrap_or_else(|| {
         masks.push(new);
         masks.len() - 1
     });
+    let whole = masks[mask].enabled != Some(false) && had;
     masks[mask].enabled = None;
 
     let title: Clip = serde_json::from_value(json!({
@@ -77,11 +131,11 @@ pub fn title_behind(
         // (Large and in the middle: what is before it is to cover a part of it.)
         "titleStyle": {"fontWeight": 700, "fontSize": 16, "y": 50},
         "color": {"brightness": 100, "contrast": 100, "saturation": 100},
-        "volume": 100, "transition": "none"
+        "volume": 100, "transition": "none", "linkGroup": group
     }))
     .map_err(|e| crate::error::ModelError::new(Code::Refused, e.to_string()))?;
 
-    let made = Behind { title: title.id.clone(), copy: copy.id.clone(), mask };
+    let made = Behind { title: title.id.clone(), copy: copy.id.clone(), mask, whole };
     let mut next = p.to_project();
     let at = next.clip_index(clip).expect("looked up");
     {

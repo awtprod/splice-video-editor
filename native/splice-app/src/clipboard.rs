@@ -307,6 +307,7 @@ impl SpliceApp {
                     "These clips have those attributes already.".into()
                 });
                 self.note_uncovered(&before);
+                self.note_unclicked(&before);
             }
             ClipEdit::Freeze(_) | ClipEdit::InsertFreeze(_) => {
                 self.select(made.held.into_iter().collect(), SelectMode::Replace);
@@ -318,6 +319,7 @@ impl SpliceApp {
                     with.and_then(|m| self.doc.project().media_by_id(&m).map(|m| m.name.clone())).unwrap_or_default();
                 let sound = if made.silent { " It has no sound: the old sound stays, unlinked." } else { "" };
                 self.notify(format!("Replaced the clip with {name}.{sound}"));
+                self.note_unclicked(&before);
             }
             ClipEdit::Sequence(_) if changed => {
                 self.program_rerender();

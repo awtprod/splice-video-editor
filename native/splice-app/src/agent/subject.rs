@@ -228,6 +228,7 @@ fn told(app: &mut SpliceApp, of: &Wanted) -> Result<String, String> {
     }
     if let Some(title) = &of.title {
         v["title"] = json!(title);
+        v["about"] = json!(format!("{clip} is the copy. {}", crate::subject::COPY_TOO));
     }
     match target {
         Target::Mask(n) => v["mask"] = json!(n),

@@ -546,12 +546,55 @@ fn a_title_goes_behind_it_in_one_step() {
     run(&mut h, SubjectEdit::Mask(clip.clone()));
     click_in(&mut h, (0.27, 0.5), Modifiers::NONE);
     let map = mask(&h, &clip).map;
+    // Where the copy would be seen it is refused, with the reason and without a trace.
+    let look = clip_of(&h, &clip);
+    change(&mut h, &clip, json!({ "opacity": 50 }));
+    let now = steps(&h);
+    let why = h.state_mut().run(Command::Subject(behind.clone())).unwrap_err();
+    assert!(why.contains("not opaque") && steps(&h) == now, "{why}");
+    change(&mut h, &clip, json!({ "opacity": look.opacity }));
     run(&mut h, behind);
+    let said = h.state().status.as_ref().unwrap().text.clone();
+    assert!(said.contains("whole again") && said.contains("change on the copy as well"), "{said}");
     let p = h.state().doc.project().clone();
     let copy = p.clips.iter().find(|c| c.kind == ClipKind::Video && c.id != clip).unwrap();
     assert_eq!(MASK.of(copy).unwrap().map, map);
     let title = p.clips.iter().find(|c| c.kind == ClipKind::Title).unwrap();
     assert_eq!(h.state().doc.editor.selected.as_ref(), Some(&title.id));
+}
+
+#[test]
+fn another_film_takes_no_clicks_and_the_row_asks_for_new_ones() {
+    let _serial = serial();
+    let Some((mut h, clip)) = opened("subject-other-film", true) else { return };
+    run(&mut h, SubjectEdit::Mask(clip.clone()));
+    click_in(&mut h, (0.27, 0.5), Modifiers::NONE);
+    press(&mut h, Modifiers::NONE, Key::Escape);
+    let of = clip_of(&h, &clip);
+    let mine = h.state().doc.project().media_of(&of).unwrap().src.clone();
+    let other = Path::new(&mine).with_file_name("other.mov");
+    std::fs::copy(&mine, &other).unwrap();
+    h.state_mut().run(Command::Import(vec![other.clone()])).unwrap();
+    common::wait_probes(h.state_mut());
+    let other = common::media_id(h.state(), &other);
+    let says = |h: &App<'_>| h.state().status.as_ref().unwrap().text.clone();
+    let replace = |h: &mut App<'_>, m| {
+        let edit = splice_app::clipboard::ClipEdit::ReplaceWith(clip.clone(), m, None);
+        h.state_mut().run(Command::Clip(edit)).unwrap();
+        settle(h);
+    };
+    // The same film stays clicked on.
+    replace(&mut h, of.media_id.clone().unwrap());
+    assert!(!says(&h).contains("clicks") && mask(&h, &clip).clicks.is_some());
+    replace(&mut h, other);
+    assert!(says(&h).starts_with("Replaced the clip with other.mov"), "{}", says(&h));
+    assert!(says(&h).contains("click on the person or thing again on"), "{}", says(&h));
+    let m = mask(&h, &clip);
+    assert!(m.clicks.is_none() && m.map.is_none(), "{m:?}");
+    shoot(&mut h, "subject-15-other-film");
+    assert!(h.query_by_label_contains("Follow through the clip").is_none(), "there is nothing to follow");
+    h.get_by_label_contains("its magic mask has nothing to go by: click on");
+    h.get_by_label("Click in the picture");
 }
 
 #[test]

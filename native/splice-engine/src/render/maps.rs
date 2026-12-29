@@ -109,12 +109,14 @@ impl Engine {
         aspect: f64,
         file: Option<&File>,
     ) -> (Option<Arc<Coverage>>, State) {
-        let (Some(maps), Some(id)) = (self.maps.clone(), plan.id.as_ref()) else { return (None, State::Missing) };
-        let state = match crate::maps::whose(&maps, Some(id), plan.of(), file) {
+        let Some(maps) = self.maps.clone() else { return (None, State::Missing) };
+        let id = plan.id.as_ref();
+        let state = match crate::maps::whose(&maps, id.map(String::as_str), plan.of(), file) {
             Ok(()) => State::Whole,
             Err(State::OutOfDate) => State::OutOfDate,
             Err(why) => return (None, why),
         };
+        let Some(id) = id else { return (None, State::Missing) };
         let key = (id.clone(), n, plan.take.key(), aspect.to_bits());
         if let Some(at) = self.mapped.made.iter().position(|(k, _)| *k == key) {
             let entry = self.mapped.made.remove(at);

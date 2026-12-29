@@ -910,6 +910,8 @@ pub enum State {
     Lacking(usize),
     /// None is: it was never made, was deleted, or is on another computer.
     Missing,
+    /// Nobody has clicked on anything yet.
+    Unclicked,
     /// It was made before the mask was changed (a subject's clicks): the monitor shows it, and
     /// nothing else takes it for the mask's.
     OutOfDate,
@@ -926,6 +928,9 @@ impl State {
         let why = match self {
             State::Whole => return None,
             State::Never => return Some(NO_PICTURE.into()),
+            State::Unclicked => {
+                return Some("its magic mask has nothing to go by: click on the person or thing in the picture".into());
+            }
             State::Missing | State::Lacking(_) => "is not worked out for all of it",
             State::OutOfDate => "was worked out before the mask was changed",
             State::OtherFile => "was worked out from another file",
@@ -945,6 +950,9 @@ impl State {
 
 /// Whether the map `id` is for `of` and of `file`. The one place where that is decided.
 pub(crate) fn whose(maps: &Maps, id: Option<&str>, of: Of, file: Option<&Content>) -> Result<(), State> {
+    if id.is_none() && matches!(of, Of::Subject([])) {
+        return Err(State::Unclicked);
+    }
     let about = id.and_then(|id| maps.about(id)).filter(|a| a.kind == of.kind()).ok_or(State::Missing)?;
     if file.is_some_and(|f| !about.is_of(f)) {
         return Err(State::OtherFile);

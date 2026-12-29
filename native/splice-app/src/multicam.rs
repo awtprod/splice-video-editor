@@ -779,6 +779,7 @@ impl SpliceApp {
     /// clip. The clip after the cut is selected.
     pub fn switch_angle(&mut self, angle: usize, cut: bool) -> Result<(), String> {
         let mut chosen = None;
+        let before = self.doc.project().clone();
         let changed = self.edit(|p, c, ids| {
             let r = splice_model::edit::multicam::switch_angle(p, angle, cut, c, ids)?;
             Ok(r.map(|s| {
@@ -789,6 +790,7 @@ impl SpliceApp {
         if changed && let Some(id) = chosen {
             self.select(vec![id], crate::commands::SelectMode::Replace);
         }
+        self.note_unclicked(&before);
         Ok(())
     }
 

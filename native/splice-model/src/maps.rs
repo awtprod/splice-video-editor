@@ -11,7 +11,7 @@ use serde_json::Value;
 use serde_with::skip_serializing_none;
 
 use crate::js::{array, boolean, finite, get, has, integer, plain_object, string};
-use crate::schema::{Clip, Extra, Mask};
+use crate::schema::{Clip, Extra, Mask, Project};
 
 /// The shape of a mask that takes the part of the picture that is so far away.
 pub const DEPTH: &str = "depth";
@@ -98,6 +98,23 @@ pub fn masks(c: &Clip) -> impl Iterator<Item = &Mask> {
     let own = c.effects.iter().filter(|e| e.bypass != Some(true)).filter_map(|e| e.masks.as_ref()).flatten();
     let windows = crate::secondary::list(c).iter().filter(|s| s.is_on()).filter_map(|s| s.window.as_ref());
     own.filter(|m| m.enabled != Some(false)).chain(windows).filter(|m| m.is_map())
+}
+
+/// Takes the maps and the clicks off a clip that shows another file's picture now than `was` did: a click
+/// is a place in one film.
+pub(crate) fn let_go(p: &Project, was: &Clip, now: &mut Clip) {
+    if crate::track::footage(p, was) == crate::track::footage(p, now) {
+        return;
+    }
+    let own = now.effects.iter_mut().filter_map(|e| e.masks.as_mut()).flatten();
+    let windows = now.color.iter_mut().filter_map(|c| c.secondaries.as_mut()).flatten();
+    let windows = windows.filter_map(|s| s.window.as_mut());
+    own.chain(windows).for_each(|m| (m.map, m.clicks) = (None, None));
+}
+
+/// The subject masks of a clip nothing was clicked on for, of its own and of its corrections.
+pub fn unclicked(c: &Clip) -> usize {
+    masks(c).filter(|m| m.shape == SUBJECT && m.clicks.as_ref().is_none_or(Vec::is_empty)).count()
 }
 
 /// What an exchange report says of a clip's masks made from its picture, after the clip's name

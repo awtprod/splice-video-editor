@@ -96,6 +96,9 @@ const RESTS: Duration = Duration::from_millis(250);
 const SHOWS: Duration = Duration::from_millis(400);
 /// How the question of an export ends.
 pub const LIKE_THIS: &str = "Export it like this?";
+/// What is to be known of a clip and its copy.
+pub(crate) const COPY_TOO: &str =
+    "The copy above the title shows only the thing: what you change on the clip, change on the copy as well.";
 /// A new title's text behind something.
 pub const TEXT: &str = "YOUR TITLE";
 
@@ -844,7 +847,27 @@ impl SpliceApp {
         }
         self.put_away();
         self.run(Command::Select(vec![made.title.clone()], SelectMode::Replace))?;
+        let whole = if made.whole { "The clip is whole again. " } else { "" };
+        self.notify(format!("{whole}{COPY_TOO}"));
         Ok(Some(made))
+    }
+
+    /// Says after an edit that a magic mask has no clicks any more, as they were made in another film than
+    /// its clip shows now: behind what the status line has.
+    pub(crate) fn note_unclicked(&mut self, before: &ValidProject) {
+        let p = self.doc.project();
+        let had = |c: &splice_model::schema::Clip| before.clip(&c.id).map_or(0, |c| splice_model::maps::unclicked(c));
+        let lost = p.clips.iter().filter(|c| splice_model::maps::unclicked(c) > had(c));
+        let names: Vec<String> = lost.map(|c| crate::agent::tools::clip_name(p, c)).collect();
+        let Some(first) = names.first() else { return };
+        let on = if names.len() > 1 { format!("{first} and {} more", names.len() - 1) } else { first.clone() };
+        let say = format!(
+            "A magic mask's clicks belong to the film they were made in: click on the person or thing again on {on}."
+        );
+        match &mut self.status {
+            Some(s) => s.text = format!("{} {say}", s.text),
+            None => self.notify(say),
+        }
     }
 
     /// The rows of a magic mask (`id`'s, as the project has it), above the analysis': the click tool, the
@@ -896,7 +919,8 @@ impl SpliceApp {
                         edits.push(SubjectEdit::Use(id.clone(), n, how));
                     }
                 }
-                let tip = "A title between this clip and a copy of it that shows only the mask";
+                let tip =
+                    "A title between this clip and a copy of it that shows only the mask. The clip is whole again.";
                 if ui.button("Text behind").on_hover_text(tip).clicked() {
                     edits.push(SubjectEdit::TextBehind(id.clone(), TEXT.into()));
                 }
