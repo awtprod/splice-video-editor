@@ -41,8 +41,16 @@ fn spots(x: f64, y: f64) -> f64 {
     0.5 + 0.09 * (0..5).map(|i| one(f64::from(i))).sum::<f64>()
 }
 
-/// The film. `plain`: nothing is on the sign, nor on what is behind it.
-fn film(name: &str, plain: bool) -> PathBuf {
+#[derive(Clone, Copy, PartialEq)]
+enum Shows {
+    Sign,
+    /// Nothing is on the sign, nor on what is behind it.
+    Plain,
+    /// Something with a pattern of its own goes over the sign from frame 20 on, and stays there.
+    Covered,
+}
+
+fn film(name: &str, shows: Shows) -> PathBuf {
     let file = scratch(name).join("sign.mp4");
     let (w, h) = SIZE;
     let mut child = Command::new(ffmpeg_program())
@@ -60,8 +68,10 @@ fn film(name: &str, plain: bool) -> PathBuf {
             let [a, b, c] = apply(&back, [x, y, 1.0]);
             let (u, v) = (a / c, b / c);
             let on = c > 0.0 && (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v);
-            match (plain, on) {
-                (true, _) => 0.5,
+            let edge = (n as f64 - 20.0) / 16.0;
+            match (shows, on) {
+                (Shows::Plain, _) => 0.5,
+                (Shows::Covered, _) if x < edge => spots(4.0 * (x - edge) + 9.0, 3.0 * y + 2.0),
                 (_, true) => spots(6.0 * u, 4.0 * v),
                 _ => 0.5 * spots(9.0 * x + 3.0, 5.0 * y),
             }
@@ -130,7 +140,7 @@ fn truth(own: &Value, n: i64) -> Quad {
 
 #[test]
 fn a_title_stays_on_a_sign() {
-    let file = film("pin-sign", false);
+    let file = film("pin-sign", Shows::Sign);
     let find = |_: &Media| Some(file.clone());
     let moved = json!({"transform": {"scale": 50, "x": 10, "y": -5, "rotation": 90},
         "finish": {"flip": {"horizontal": true}}});
@@ -158,9 +168,36 @@ fn a_title_stays_on_a_sign() {
     }
 }
 
+/// What goes over the sign pulls the corners along a little before it is lost: those frames are not kept.
+#[test]
+fn it_ends_before_the_sign_is_covered() {
+    let file = film("pin-covered", Shows::Covered);
+    let find = |_: &Media| Some(file.clone());
+    let (p, _, found, keyed) = follow(&file, &json!({}), 6);
+    let keyed = keyed.unwrap();
+    let mut next = p.clone();
+    let i = next.clips.position("t").unwrap();
+    next.clips.make_mut(i).keyframes = Some(keyed.keys.iter().cloned().collect());
+    let off = |n: i64| {
+        let c = next.clip("t").unwrap();
+        let q = pin_at(c, (at(n) - c.start).as_secs_f64()).unwrap();
+        let lie = lies(&next, "t", at(n), &mut Files::new(&find, None)).unwrap();
+        let there = truth(&json!({}), n);
+        q.iter().zip(there).fold(0f64, |w, (q, t)| {
+            let q = lie.frame(*q).unwrap();
+            w.max(((q[0] - t[0]) * 1280.0).hypot((q[1] - t[1]) * 720.0))
+        })
+    };
+    let all: Vec<f64> = (keyed.frames.0..=keyed.frames.1).map(off).collect();
+    println!("{:?} of {:?}: {all:.2?}; {:.2}", keyed.frames, keyed.all, found.unwrap().error);
+    assert_eq!((keyed.frames.0, keyed.all), (2, (2, 36)));
+    assert!((20..26).contains(&keyed.frames.1), "{:?}", keyed.frames);
+    assert!(all.iter().all(|off| *off < 0.5), "{all:.2?}");
+}
+
 #[test]
 fn what_cannot_be_followed_is_said() {
-    let blank = film("pin-blank", true);
+    let blank = film("pin-blank", Shows::Plain);
     let (p, job, found, _) = follow(&blank, &json!({}), 10);
     let e = found.unwrap_err();
     assert!(e.contains("too little to hold on to"), "{e}");
@@ -179,7 +216,7 @@ fn what_cannot_be_followed_is_said() {
 
 #[test]
 fn it_is_stopped() {
-    let file = film("pin-stop", false);
+    let file = film("pin-stop", Shows::Sign);
     let (_, job, ..) = follow(&file, &json!({}), 20);
     let work: std::sync::Arc<Solving<Found>> = splice_engine::pin::start(job, file).unwrap();
     work.cancel();

@@ -35,7 +35,8 @@ const KEPT: usize = 200 << 20;
 const AT_ONCE: usize = 48;
 /// How small a surface may be, pixels each way.
 const SMALL: f64 = 24.0;
-/// Frames that are not kept before it was lost: most of it was hidden there already.
+/// Frames that are not kept before it was lost: most of it was hidden there already. (As many as were
+/// not found after them, at most.)
 const SHAKY: usize = 4;
 /// How far a corner may be from the straight line between two keyframes to need none, percent.
 const STRAIGHT: f64 = 0.005;
@@ -266,20 +267,22 @@ pub fn run(job: &Job, path: &Path, progress: &(dyn Fn(f32) -> bool + Sync)) -> R
     let by_its_frame = plane.by_its_frame();
     let mut corners = HashMap::from([(first, job.quad)]);
     let (mut error, mut sure) = (0.0, 0.0);
-    // (`way`: the frames that were found going this way.)
-    let mut take = |plane: &mut Plane, n: usize, luma: &Luma, way: &mut Vec<usize>| -> bool {
+    // (`way`: the frames that were found going this way, and how many were not since.)
+    let mut take = |plane: &mut Plane, n: usize, luma: &Luma, (way, missed): &mut (Vec<usize>, usize)| -> bool {
         match plane.step(luma) {
-            Ok(None) => true,
+            Ok(None) => {
+                *missed += 1;
+                true
+            }
             Ok(Some(q)) => {
                 corners.insert(n, q.map(|[x, y]| [(x + 0.5) / w, (y + 0.5) / h]));
                 (error, sure) = (error + plane.error * plane.error, sure + 1.0);
                 way.push(n);
+                *missed = 0;
                 true
             }
             Err(Lost::Few | Lost::Plain) => {
-                for n in way.iter().rev().take(SHAKY) {
-                    corners.remove(n);
-                }
+                *missed = SHAKY;
                 false
             }
         }
@@ -289,16 +292,20 @@ pub fn run(job: &Job, path: &Path, progress: &(dyn Fn(f32) -> bool + Sync)) -> R
         done += more;
         if progress(done as f32 / count as f32) { Ok(()) } else { Err(CANCELLED.to_string()) }
     };
-    let mut way = Vec::new();
+    let shaky = |(way, missed): &(Vec<usize>, usize)| -> Vec<usize> {
+        way.iter().rev().take(SHAKY.min(*missed)).copied().collect()
+    };
+    let mut way = (Vec::new(), 0);
     for n in first + 1..=high {
         goes(1)?;
         if !take(&mut plane, n, &read(n)?.0, &mut way) {
             break;
         }
     }
+    let mut hidden = shaky(&way);
     if low < first {
         plane = begin()?;
-        way.clear();
+        way = (Vec::new(), 0);
         let kept = (KEPT / luma.bytes().max(1)).clamp(4, AT_ONCE);
         let mut end = first;
         'back: while end > low {
@@ -315,7 +322,9 @@ pub fn run(job: &Job, path: &Path, progress: &(dyn Fn(f32) -> bool + Sync)) -> R
             }
             end = from;
         }
+        hidden.extend(shaky(&way));
     }
+    corners.retain(|n, _| !hidden.contains(n));
     let error = if sure > 0.0 { f64::sqrt(error / sure) * wide / w } else { 0.0 };
     Ok(Found { corners, error, by_its_frame })
 }
