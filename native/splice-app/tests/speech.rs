@@ -584,7 +584,7 @@ fn a_subclip_in_the_source_monitor_goes_to_its_own_words() {
     // Other edges, other words, at once.
     h.state_mut()
         .edit(|p, c, _| {
-            change_subclip(p, "part", &SubclipPatch { range: Some(part(0.4, 3.3)), ..Default::default() }, c)
+            change_subclip(p, "part", &SubclipPatch { range: Some(part(0.2, 3.3)), ..Default::default() }, c)
         })
         .unwrap();
     h.run_steps(4);
