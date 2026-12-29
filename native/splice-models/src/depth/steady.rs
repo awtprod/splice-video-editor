@@ -235,8 +235,8 @@ impl Plane {
 /// The lightness of a picture, and of it at half the size, and again, down to a few blocks. On a
 /// common scale: a lamp that goes on, or a fade, is not a change of the place.
 fn light(rgb: &[u8], w: usize, h: usize) -> Vec<Plane> {
-    let one = |p: &[u8]| (0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2])) / 255.0;
-    let mut v: Vec<f32> = rgb.chunks_exact(3).map(one).collect();
+    let one = |p: &[u8; 3]| (0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2])) / 255.0;
+    let mut v: Vec<f32> = rgb.as_chunks().0.iter().map(one).collect();
     let n = v.len().max(1) as f64;
     let mean = (v.iter().map(|v| f64::from(*v)).sum::<f64>() / n) as f32;
     let spread = (v.iter().map(|v| f64::from((v - mean).powi(2))).sum::<f64>() / n).sqrt() as f32;
