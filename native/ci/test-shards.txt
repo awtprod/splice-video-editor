@@ -37,7 +37,7 @@ splice-engine: unit examples ahead balance captions colour colour_tables effects
 splice-engine: playback proxies raw raw_colour raw_proxies raw_vendor review secondaries secondaries_bench shared_luts title_reference title_waiting titles tone
 
 [engine-2]
-splice-engine: tracking tracking_films tracking_bench follow maps subject roll sweeps denoise denoise_ahead
+splice-engine: tracking tracking_films tracking_bench follow maps maps_random subject roll sweeps denoise denoise_ahead
 
 [render-raw]
 splice-render splice-raw splice-braw splice-braw-standin splice-cli splice-audio splice-media splice-player splice-testmedia

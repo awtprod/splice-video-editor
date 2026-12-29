@@ -729,8 +729,7 @@ impl SpliceApp {
             }
             Act::LikeThis => {
                 // The yes is to what the row says; if that has changed, the row says what it is now.
-                self.told_in_row(i);
-                match self.job_maps_ready(i, true) {
+                match self.agree_row(i).and_then(|()| self.job_maps_ready(i, false)) {
                     Ok(()) => {
                         if let Err(e) = self.retry(i, false) {
                             self.notify_error(format!("Export: {e}"));

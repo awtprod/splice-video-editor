@@ -350,11 +350,11 @@ fn where_a_thing_was_not_found_is_kept_with_the_map() {
     // sequence or another clip.
     let agree = |u: &Uncovered| f.maps.agree(&u.map, &u.place, &u.what).unwrap();
     let part = uncovered(&q, &f.maps, (0, from as i64 - 12 + 1));
-    assert_eq!((part.len(), part[0].frames, &part[0].what[..]), (1, 1, &[(from, 1 << 2)][..]));
+    assert_eq!((part.len(), part[0].frames, &part[0].what[..]), (1, 1, &[(from - 12, 1 << 2)][..]));
     agree(&part[0]);
     assert_eq!(ready(&q, (0, from as i64 - 12 + 1)), Ok(()));
     let rest = uncovered(&q, &f.maps, all);
-    assert_eq!((rest[0].frames, rest[0].what[0].0), (lost.len() - 1, from + 1), "the others were not named yet");
+    assert_eq!((rest[0].frames, rest[0].what[0].0), (lost.len() - 1, from - 11), "the others were not named yet");
     agree(&rest[0]);
     assert_eq!((uncovered(&q, &f.maps, all), ready(&q, all)), (vec![], Ok(())));
     let mut other = q.clone();
@@ -365,7 +365,7 @@ fn where_a_thing_was_not_found_is_kept_with_the_map() {
     c.id = "another".into();
     other.clips.set(0, Arc::new(c));
     assert_eq!(uncovered(&other, &f.maps, all)[0].frames, lost.len());
-    // Inside another sequence it is asked as well; what was agreed to there holds.
+    // Inside another sequence it is asked as well: what is done to that one may be what hides it.
     let nest = |inside: &Project| {
         let empty = json!({"name": "inside", "width": W, "height": H, "fps": 24, "media": [], "clips": []});
         let p = json!({"name": "outside", "width": W, "height": H, "fps": 24,
@@ -375,8 +375,10 @@ fn where_a_thing_was_not_found_is_kept_with_the_map() {
         Arc::make_mut(&mut p.media[0]).nested_project = Some(Box::new(inside.clone()));
         p
     };
-    assert_eq!(uncovered(&nest(&other), &f.maps, all), uncovered(&other, &f.maps, all));
-    assert!(ready(&nest(&other), all).unwrap_err().ends_with(LIKE_THIS));
+    let nested = uncovered(&nest(&q), &f.maps, all);
+    assert_eq!((nested.len(), nested[0].frames), (1, lost.len()));
+    assert!(ready(&nest(&q), all).unwrap_err().ends_with(LIKE_THIS));
+    agree(&nested[0]);
     assert_eq!(ready(&nest(&q), all), Ok(()));
     // An agreement that is damaged is none.
     let said = |of: &str| {
@@ -385,6 +387,10 @@ fn where_a_thing_was_not_found_is_kept_with_the_map() {
     };
     for path in said("agreed-") {
         let was = std::fs::read(&path).unwrap();
+        // (Not the one to the nested sequence.)
+        if !String::from_utf8_lossy(&was).contains(&part[0].place) {
+            continue;
+        }
         for byte in [was.len() / 2, was.len() - 3] {
             let mut bytes = was.clone();
             bytes[byte] ^= 1;
@@ -394,6 +400,8 @@ fn where_a_thing_was_not_found_is_kept_with_the_map() {
         std::fs::write(&path, was).unwrap();
     }
     assert_eq!(ready(&q, all), Ok(()));
+    // (With another mask the clip is not what it was agreed to for.)
+    uncovered(&two, &f.maps, all).iter().for_each(agree);
     let e = ready(&two, all).unwrap_err();
     assert!(e.contains("press Analyze") && !e.contains("was not found"), "{e}");
     // The same through a window that blurs, and one that blurs everything else: that is not on the list of what is

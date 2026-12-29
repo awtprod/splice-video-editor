@@ -52,8 +52,9 @@ fn failed(e: std::io::Error) -> String {
 }
 
 impl Maps {
-    /// Which things in which frames of a map the user has agreed to be seen `at` a place (a clip of a
-    /// sequence) though they were not found, as they are written down: bit n for the clicks' object n.
+    /// Which things of a map the user has agreed to be seen `at` a place (a clip of a sequence, as it and what
+    /// is around it were then), and in which of the sequence's frames, though they were not found, as they are
+    /// written down: bit n for the clicks' object n.
     pub fn agreed(&self, id: &str, at: &str) -> BTreeMap<u64, u8> {
         let mut all = BTreeMap::new();
         for f in self.folder(id).iter().flat_map(|f| files(f)).filter(|f| named(&f.file_name(), AGREED).is_some()) {

@@ -1155,7 +1155,7 @@ fn a_yes_is_to_the_frames_that_were_named() {
     run(&mut h, SubjectEdit::Use(clip.clone(), 0, Use::Hide));
     let mut color = serde_json::to_value(clip_of(&h, &clip).color).unwrap();
     color["secondaries"][0]["invert"] = true.into();
-    change(&mut h, &clip, json!({ "color": color }));
+    change(&mut h, &clip, json!({ "color": color.clone() }));
     let agreed = |s: &mut ExportSettings| s.lost = true;
     let e = export_as(&mut h, &dir, agreed).unwrap_err();
     assert!(e.contains("not found in 18 frames") && e.ends_with("Export it like this?"), "nobody was asked: {e}");
@@ -1175,6 +1175,14 @@ fn a_yes_is_to_the_frames_that_were_named() {
     assert!(rest.contains("not found in 17 frames (") && rest.contains("00:01:07 to "), "{rest}");
     assert_eq!(export_as(&mut h, &dir, agreed), Ok(()));
     assert_eq!(export(&mut h, &dir), Ok(()));
+    // Nor is it to what the clip becomes: turned round, it is something else that would be seen.
+    let mut other = color.clone();
+    other["secondaries"][0]["invert"] = false.into();
+    change(&mut h, &clip, json!({ "color": other }));
+    let e = export(&mut h, &dir).unwrap_err();
+    assert!(e.contains("not found in 18 frames") && e.ends_with("Export it like this?"), "{e}");
+    change(&mut h, &clip, json!({ "color": color }));
+    assert_eq!(export(&mut h, &dir), Ok(()), "that was agreed to");
     // The same clip in another sequence, and the clip once more in this one.
     let whole = h.state().doc.project().clone();
     let mut p = whole.to_project();
@@ -1192,6 +1200,91 @@ fn a_yes_is_to_the_frames_that_were_named() {
     settle(&mut h);
     let e = export(&mut h, &dir).unwrap_err();
     assert!(e.matches("was not found").count() == 1 && e.contains("walk.mov at 0:02.5"), "only the new one: {e}");
+}
+
+/// The button in a row of the render queue is a yes to what the row says, and not to what was said elsewhere.
+#[test]
+fn a_row_s_button_agrees_to_what_the_row_says() {
+    let _serial = serial();
+    let Some((mut h, clip, mask)) = lost_there("subject-row") else { return };
+    let dir = common::scratch("subject-row-out");
+    let mut m = mask.clone();
+    m["invert"] = true.into();
+    change(&mut h, &clip, json!({ "effects": { "masks": [m] } }));
+    let (maps, p) = (h.state_mut().shared_maps(), h.state().doc.project().clone());
+    let folder = maps.root().join(mask["map"]["id"].as_str().unwrap());
+    let unsay = || {
+        let all = std::fs::read_dir(&folder).unwrap().map(|f| f.unwrap().path());
+        let said = all.filter(|f| f.file_name().unwrap().to_string_lossy().starts_with("agreed-"));
+        said.for_each(|f| std::fs::remove_file(f).unwrap());
+    };
+    let left = || splice_engine::subject::uncovered(&p, &maps, (0, 48));
+    export(&mut h, &dir).unwrap_err();
+    let mut s = ExportSettings::new("row", &dir);
+    (s.path, s.mixdown, s.lost) = (dir.join("row.mov"), splice_app::export::Mixdown::None, true);
+    h.state_mut().queue_export(s).unwrap();
+    // (Taken back before it starts, but for one frame.)
+    unsay();
+    maps.agree(&left()[0].map, &left()[0].place, &left()[0].what[..1]).unwrap();
+    step_until(&mut h, "it is tried", |a| a.queue.unfinished() == 0 && a.export.is_none());
+    // That one is taken back as well, and an export of another name tells the user of all of them.
+    unsay();
+    assert!(export(&mut h, &dir).unwrap_err().contains("not found in 18 frames"));
+    h.state_mut().dialog = None;
+    h.state_mut().show_tab(splice_app::app::Tab::Queue);
+    let press = |h: &mut App<'_>| {
+        (0..4).for_each(|_| h.step());
+        h.get_by_label("Export like this").click();
+        (0..3).for_each(|_| h.step());
+        step_until(h, "it is tried", |a| a.queue.unfinished() == 0 && a.export.is_none());
+        (0..3).for_each(|_| h.step());
+    };
+    h.step();
+    let says = |h: &App<'_>, n: u32| h.get_all_by_label_contains(&format!("was not found in {n} frames")).count() > 0;
+    assert!(says(&h, 17));
+    press(&mut h);
+    assert_eq!((dir.join("row.mov").exists(), left()[0].frames), (false, 18), "it said 17");
+    assert!(says(&h, 18));
+    press(&mut h);
+    assert_eq!((dir.join("row.mov").exists(), left().len()), (true, 0));
+}
+
+/// A nested sequence that is an angle of a multicam clip is looked into as any other: for what is hidden in it,
+/// and for the maps that it needs.
+#[test]
+fn an_angle_that_is_a_nested_sequence_asks_as_well() {
+    let _serial = serial();
+    let Some((mut h, clip, mask)) = lost_there("subject-angle") else { return };
+    let dir = common::scratch("subject-angle-out");
+    let hides = json!([{ "id": 1, "window": mask, "correction": { "mosaic": 12 } }]);
+    change(&mut h, &clip, json!({ "effects": {}, "color": { "secondaries": hides } }));
+    let film = clip_of(&h, &clip).media_id.unwrap();
+    h.state_mut().selection = [clip.clone()].into();
+    h.state_mut().run(Command::Nest("Hidden".into())).unwrap();
+    settle(&mut h);
+    let nest = h.state().doc.project().media.iter().find(|m| m.nested_project.is_some()).unwrap().id.clone();
+    // (The nested sequence is the first, whose item is what the multicam clip's is made from.)
+    let (by, sound) = (splice_app::multicam::SyncBy::InPoints, splice_model::schema::AudioMode::Camera1);
+    let cam = h.state_mut().create_multicam(&[nest, film], by, sound, None).unwrap();
+    let item = h.state().doc.project().media_by_id(&cam).unwrap().clone();
+    assert_eq!((item.nested_project.is_some(), item.nested_sequence.clone()), (false, None));
+    let shows = |h: &mut App<'_>, angle: u8| {
+        let mut p = h.state().doc.project().to_project();
+        let at = p.clips.iter().position(|c| c.kind == splice_model::schema::ClipKind::Video).unwrap();
+        let mut c = (*p.clips[at]).clone();
+        (c.media_id, c.multicam_angle) = (Some(cam.clone()), Some(angle));
+        p.clips.set(at, Arc::new(c));
+        h.state_mut().doc.editor.replace_current(splice_model::ValidProject::check(p).unwrap());
+        settle(h);
+    };
+    shows(&mut h, 1);
+    assert_eq!(export(&mut h, &dir), Ok(()), "that is the film");
+    shows(&mut h, 0);
+    let e = export(&mut h, &dir).unwrap_err();
+    assert!(e.contains("was not found in 18 frames") && e.ends_with("Export it like this?"), "{e}");
+    h.state_mut().shared_maps().delete(mask["map"]["id"].as_str().unwrap()).unwrap();
+    let e = export(&mut h, &dir).unwrap_err();
+    assert!(e.contains("press Follow through the clip"), "{e}");
 }
 
 /// The assistant's question to the user names the clip and the frames that would be seen, whatever the user

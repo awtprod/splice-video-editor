@@ -216,7 +216,7 @@ pub struct SubjectPanel {
     /// What the assistant asked for last, and why its outline could not be found.
     pub(crate) asked: Option<Wanted>,
     pub(crate) failed: Option<String>,
-    /// What the user was told that an export would show of what is hidden: by map, place, the file's frame,
+    /// What the user was told that an export would show of what is hidden: by map, place, the sequence's frame,
     /// and which things. A yes is to that.
     told: BTreeSet<(String, String, u64, u8)>,
 }
@@ -443,13 +443,15 @@ impl SpliceApp {
         lost
     }
 
-    /// What the row of the render queue's export `i` says of them is what the user was told, if it is still so.
-    pub(crate) fn told_in_row(&mut self, i: usize) {
-        let job = &self.queue.jobs[i];
-        let (Some((p, frames)), Some(said)) = (job.drawn(), job.why().map(str::to_owned)) else { return };
-        let lost = engine::uncovered(&p, &self.shared_maps(), frames);
-        if !lost.is_empty() && said.contains(&engine::told(&lost)) {
-            self.subject.told.extend(lost.iter().flat_map(told));
+    /// The user agrees to what the row of the render queue's export `i` says, and to nothing else that they were
+    /// told of. If something else is asked by now, they agree to nothing.
+    pub(crate) fn agree_row(&mut self, i: usize) -> Result<(), String> {
+        let (maps, job) = (self.shared_maps(), &self.queue.jobs[i]);
+        let (Some((p, frames)), Some(said)) = (job.drawn(), job.why()) else { return Ok(()) };
+        let lost = engine::uncovered(&p, &maps, frames);
+        match said.contains(&engine::told(&lost)) {
+            true => lost.iter().try_for_each(|u| maps.agree(&u.map, &u.place, &u.what)),
+            false => Ok(()),
         }
     }
 
