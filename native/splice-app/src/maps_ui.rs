@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use egui::{RichText, Ui};
 use splice_engine::maps::{self, About, Content, Control, Kept, Kind, Made, Making, Maps, Shows, State};
+use splice_engine::subject::Lost;
 use splice_model::maps::MapRef;
 use splice_model::schema::{Clip, Mask, Media};
 use splice_model::track::Target;
@@ -129,6 +130,10 @@ struct Look {
     state: State,
     /// Why there can be none.
     never: Option<String>,
+    /// Where what was clicked on was not found.
+    lost: Lost,
+    /// How long the rest takes, if that is known.
+    takes: Option<Duration>,
 }
 
 fn names_of(m: &Media) -> [Option<String>; 3] {
@@ -299,6 +304,8 @@ impl SpliceApp {
         self.maps.looks.clear();
         self.map_redraw();
         let said = match result {
+            // (Of several things one may have gone all the way, and no frame has all of them.)
+            Ok(made) if made.stopped && made.frames == 0 => Ok("Stopped. It goes on from there.".to_string()),
             Ok(made) if made.stopped => Ok(format!("Stopped: {} frames are kept. It goes on from there.", made.frames)),
             Ok(made) if made.frames == 0 => Ok("Everything the clip shows was there already.".to_string()),
             Ok(made) => Ok(format!("{} frames worked out.", made.frames)),
@@ -336,6 +343,13 @@ impl SpliceApp {
         self.map_look(&p, p.clip(clip)?, target).map(|l| l.state)
     }
 
+    /// Where a magic mask has lost something.
+    pub fn map_lost(&mut self, clip: &ClipId, target: Target) -> Lost {
+        let p = self.doc.project().clone();
+        let look = p.clip(clip).and_then(|c| self.map_look(&p, c, target));
+        look.map(|l| l.lost.clone()).unwrap_or_default()
+    }
+
     /// The same for a row. Two rows may be open, a mask's and a window's.
     fn map_look(&mut self, p: &ValidProject, clip: &Clip, target: Target) -> Option<&Look> {
         let mask = target.of(clip)?;
@@ -359,9 +373,18 @@ impl SpliceApp {
         let file = shows.as_ref().ok().and_then(|(_, m)| self.resolve_media(m)?.original().map(PathBuf::from));
         let file = file.and_then(|f| Content::of(&f).ok());
         let state = maps::state(p, &clip.id, mask, &maps, file.as_ref(), None);
+        let lost = splice_engine::subject::lost(p, &clip.id, mask, &maps, None);
         let (project, id, grown) = (p.clone(), clip.id.clone(), grown());
+        let takes = shows.as_ref().ok().filter(|_| mask.shape == splice_model::maps::SUBJECT).map(|(shows, _)| {
+            let left = match state {
+                State::Whole | State::Never => 0,
+                State::Lacking(n) => n,
+                _ => shows.times(None).count(),
+            };
+            splice_engine::subject::takes(shows, mask.clicks.as_deref().unwrap_or_default(), left)
+        });
         let never = shows.err();
-        self.maps.looks.push(Look { project, clip: id, target, grown, at: Instant::now(), state, never });
+        self.maps.looks.push(Look { project, clip: id, target, grown, at: Instant::now(), state, never, lost, takes });
         self.maps.looks.last()
     }
 
@@ -374,7 +397,7 @@ impl SpliceApp {
         if kind == Kind::Subject && !self.subject_ui(ui, id, target, mask) {
             return;
         }
-        let look = self.map_look(&p, &clip, target).map(|l| (l.state, l.never.clone()));
+        let look = self.map_look(&p, &clip, target).map(|l| (l.state, l.never.clone(), l.lost.clone(), l.takes));
         let name = name_of(&clip, target);
         let small = |t: String| egui::Label::new(RichText::new(t).small().color(theme::MUTED)).wrap();
         let warn = |t: String| egui::Label::new(RichText::new(t).small().color(theme::WARN)).wrap();
@@ -396,7 +419,7 @@ impl SpliceApp {
                     edits.push(MapEdit::Cancel);
                 }
             });
-        } else if let Some((state, never)) = look {
+        } else if let Some((state, never, lost, takes)) = look {
             let what = kind.name();
             let nothing = "the mask selects nothing";
             let text = match state {
@@ -422,7 +445,11 @@ impl SpliceApp {
             };
             let label = (!matches!(state, State::Whole | State::Never)).then_some(kind.button());
             if !text.is_empty() {
-                ui.add(warn(text));
+                let long = takes.filter(|_| label.is_some()).map(crate::subject::about);
+                ui.add(warn(long.map_or(text.clone(), |l| format!("{text} To follow it takes {l}."))));
+            }
+            if !lost.is_empty() {
+                self.lost_ui(ui, mask.clicks.as_deref().unwrap_or_default(), &lost, &name);
             }
             if let Some(label) = label {
                 let b = ui.button(label);

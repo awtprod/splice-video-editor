@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use splice_engine::maps::{CANCELLED, Content, Data, Made, Making, Map, Maps, Rgb, Shows, State, Upright, state};
-use splice_engine::subject::{Asked, Finder, Finding, about, check, takes};
+use splice_engine::subject::{Asked, Finder, Finding, about, check, takes, uncovered};
 use splice_model::Project;
 use splice_model::maps::Click;
 use splice_models::Error;
@@ -73,7 +73,7 @@ impl Eyes for ByColour {
         // (In a part of the film it loses the thing, if it is told to.)
         let lost = self.loses.load(Ordering::SeqCst)
             && c.is_empty()
-            && seen.iter().enumerate().any(|(i, s)| *s && i % CELLS > 220);
+            && seen.iter().enumerate().any(|(i, s)| *s && i % CELLS > 200);
         let cells = seen.iter().map(|s| if *s == orange && !lost { 5.0 } else { -5.0 }).collect();
         Ok(Outline { cells, there: if lost { -1.0 } else { 1.0 }, pointer: vec![f32::from(u8::from(orange))] })
     }
@@ -308,15 +308,51 @@ fn where_a_thing_was_not_found_is_kept_with_the_map() {
     let first = id(&clicks);
     f.follow(&p, &clicks).unwrap();
     assert_eq!(f.state(&p), State::Whole);
-    // (The disc's right edge is behind column 220 of 256 from x = 275 on: 90 + 4 n.)
+    // (The disc's right edge is behind column 200 of 256 from x = 251 on: 90 + 4 n.)
     let lost = f.maps.lost(&first);
     let (from, to) = (*lost.keys().next().unwrap(), *lost.keys().last().unwrap());
-    assert!((45..=48).contains(&(from + 1)) && to == 47 && lost.len() as u64 == to - from + 1, "{lost:?}");
+    assert!((39..=42).contains(&from) && to == 47 && lost.len() as u64 == to - from + 1, "{lost:?}");
     assert!(lost.values().all(|w| *w == 1 << 2));
+    // On the timeline, from the clip's place there and at its trim.
+    let mut q = f.project(0.5, 1.5, &clicks);
+    let mask = |p: &Project| p.clips[0].effects.as_ref().unwrap().masks.as_ref().unwrap()[0].clone();
+    let at = splice_engine::subject::lost(&q, "c", &mask(&q), &f.maps, None);
+    assert_eq!((at.stretches(), at.things()), (vec![(from as i64 - 12, 35)], [(2, lost.len())].into()));
+    // Cut out it is simply not there; taken away, it is seen again. An export of that asks, until the
+    // user has agreed to it for this map.
+    let all = (0, i64::MAX);
+    let turned = |q: &mut Project, on: bool| {
+        let mut c = (*q.clips[0]).clone();
+        c.effects.as_mut().unwrap().masks.as_mut().unwrap()[0].invert = on.then_some(true);
+        q.clips.set(0, Arc::new(c));
+    };
+    assert_eq!(uncovered(&q, &f.maps, all), vec![]);
+    turned(&mut q, true);
+    let asks = uncovered(&q, &f.maps, all);
+    assert_eq!((asks.len(), asks[0].map.as_str(), asks[0].frames), (1, first.as_str(), lost.len()));
+    assert!(asks[0].at.ends_with(" to 00:00:01:11") && asks[0].clip.contains("clip.mov"), "{asks:?}");
+    assert_eq!(uncovered(&q, &f.maps, (0, 20)), vec![], "that part of it has it everywhere");
+    f.maps.agree(&first).unwrap();
+    assert_eq!(uncovered(&q, &f.maps, all), vec![]);
+    // The same through a window that blurs, and one that blurs everything else.
+    let window = |invert: bool| {
+        let s = json!([{"id": 1, "window": mask(&q), "correction": {"blur": 3}}]);
+        let mut c = (*q.clips[0]).clone();
+        c.effects = None;
+        c.color = Some(serde_json::from_value(json!({"secondaries": s})).unwrap());
+        splice_model::secondary::find_mut(&mut c, 1).unwrap().window.as_mut().unwrap().invert = Some(invert);
+        let mut p = q.clone();
+        p.clips.set(0, Arc::new(c));
+        p
+    };
+    let agreed = std::fs::read_dir(f.maps.root().join(&first)).unwrap().map(|e| e.unwrap().path());
+    agreed.filter(|p| p.to_string_lossy().contains("agreed-")).for_each(|p| std::fs::remove_file(p).unwrap());
+    assert_eq!([false, true].map(|i| uncovered(&window(i), &f.maps, all).len()), [1, 0]);
     // A correction before that: frames of before it are taken over, these are made again.
     clicks.push(click(4, true, 2));
     f.follow(&f.project(0.0, 2.0, &clicks), &clicks).unwrap();
     assert_eq!(f.maps.lost(&id(&clicks)), lost);
+    assert!(f.maps.agreed(&id(&clicks)).is_empty(), "what was agreed to was the other map");
     f.maps.delete(&first).unwrap();
     assert!(!f.maps.root().join(&first).exists() && f.maps.lost(&first).is_empty());
 }
@@ -418,6 +454,7 @@ fn what_cannot_be_is_said_in_words() {
     assert!(why(&[]).contains("Click on the person"));
     assert!(why(&[click(0, false, 0)]).contains("Click on the person"));
     assert!(why(&[click(0, true, 4)]).contains("at most 4 things"));
+    assert!(why(&[click(0, true, 0), click(0, false, 1)]).contains("Click on thing 2 itself first"));
     assert!(check(&vec![click(0, true, 0); 201]).unwrap_err().contains("at most 200 clicks"));
     let clicks = [click(3, true, 0)];
     assert!(f.finder.outline(&f.asked(&p, &clicks), time(4)).unwrap_err().contains("Nothing was clicked"));

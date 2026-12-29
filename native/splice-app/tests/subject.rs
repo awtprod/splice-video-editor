@@ -36,6 +36,8 @@ const FRAMES: usize = 48;
 
 /// The following waits after ten frames.
 static HOLD: AtomicBool = AtomicBool::new(false);
+/// From this frame on what is followed is not found.
+static LOSES: AtomicUsize = AtomicUsize::new(usize::MAX);
 /// How often a picture was looked at, and frames followed, in this session.
 static LOOKS: AtomicUsize = AtomicUsize::new(0);
 static MADE: AtomicUsize = AtomicUsize::new(0);
@@ -46,6 +48,7 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
     LOOKS.store(0, Ordering::SeqCst);
     MADE.store(0, Ordering::SeqCst);
     HOLD.store(false, Ordering::SeqCst);
+    LOSES.store(usize::MAX, Ordering::SeqCst);
     g
 }
 
@@ -95,7 +98,11 @@ impl Finder for ByColour {
             while HOLD.load(Ordering::SeqCst) && w.written() >= 10 {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            let map = self.map(a, &mut frames, n)?;
+            let mut map = self.map(a, &mut frames, n)?;
+            if n >= LOSES.load(Ordering::SeqCst) {
+                map.data = splice_engine::maps::Data::Subject(vec![0; 160 * 90]);
+                a.maps.not_found(&about.id()).add(n as u64, 1)?;
+            }
             w.put(n as u64, frames.span(n), &map)?;
             MADE.fetch_add(1, Ordering::SeqCst);
         }
@@ -639,6 +646,7 @@ fn the_assistant_makes_one_by_what_it_sees() {
     let before = app.doc.editor.undo_depth();
     let mut h = common::gui::harness(app, None, [1600.0, 1500.0]);
     HOLD.store(true, Ordering::SeqCst);
+    LOSES.store(40, Ordering::SeqCst);
     h.state_mut().tell_assistant("blur what is behind it", false).unwrap();
     step_until(&mut h, "the following", |a| a.map_progress().is_some_and(|p| p.0 == 10));
     h.state_mut().show_tab(splice_app::app::Tab::Assistant);
@@ -657,7 +665,8 @@ fn the_assistant_makes_one_by_what_it_sees() {
     let outlined = did(&stand, 4, 0);
     assert!(outlined.contains("x 17 to 3") && outlined.contains("% of it"), "{outlined}");
     assert!(outlined.contains("all but 47 frames"), "{outlined}");
-    assert!(did(&stand, 5, 0).contains("all of the clip"), "{}", did(&stand, 5, 0));
+    let whole = did(&stand, 5, 0);
+    assert!(whole.contains("all of the clip") && whole.contains("in 8 of these frames, at 1.67 to 1.96 s"), "{whole}");
     assert!(did(&stand, 6, 0).contains("\"window\":1"), "{}", did(&stand, 6, 0));
     refused(7, "the window of correction 1: give window");
     refused(8, "leave use out");
@@ -736,6 +745,81 @@ fn an_export_asks_when_another_thing_is_to_be_hidden_as_well() {
     step_until(&mut h, "both to be followed", |a| a.map_progress().is_none());
     settle(&mut h);
     assert_eq!(export(&mut h, &dir), Ok(()));
+}
+
+/// Where a thing was not found is said in the row, with a way there; and where it was to be hidden the
+/// export asks once.
+#[test]
+fn where_it_was_lost_is_said_and_an_export_that_would_show_it_asks() {
+    let _serial = serial();
+    let Some((mut h, clip)) = opened("subject-lost", true) else { return };
+    let dir = common::scratch("subject-lost-out");
+    LOSES.store(30, Ordering::SeqCst);
+    run(&mut h, SubjectEdit::Mask(clip.clone()));
+    click_in(&mut h, (0.27, 0.5), Modifiers::NONE);
+    assert!(h.query_by_label("Go where mask 1 lost it").is_none());
+    h.get_by_label_contains("To follow it takes less than a minute.");
+    follow(&mut h, "Follow through the clip for mask 1");
+    h.get_by_label("Not found in 18 frames. If it can be seen there, click on it there.");
+    shoot(&mut h, "subject-13-lost");
+    h.get_by_label("Go where mask 1 lost it").click();
+    settle(&mut h);
+    assert_eq!(h.state().doc.editor.time, rate().frames(30));
+    // Cut out it is not there, and nothing more is seen than was meant to be.
+    assert_eq!(export(&mut h, &dir), Ok(()));
+    // Taken away, it would be seen in those frames.
+    let mut masks = serde_json::to_value(clip_of(&h, &clip).effects.unwrap().masks).unwrap();
+    masks[0]["invert"] = true.into();
+    change(&mut h, &clip, json!({ "effects": { "masks": masks } }));
+    let asked = export(&mut h, &dir).unwrap_err();
+    assert!(asked.contains("walk.mov at") && asked.contains("was not found in 18 frames"), "{asked}");
+    assert!(asked.contains("00:01:06 to ") && asked.ends_with("Export it like this?"), "{asked}");
+    h.state_mut().open_export_dialog();
+    if let Some(splice_app::dialogs::Dialog::Export(s, _)) = &mut h.state_mut().dialog {
+        (s.path, s.mixdown) = (dir.join("asked.mov"), splice_app::export::Mixdown::None);
+    }
+    (0..3).for_each(|_| h.step());
+    assert!(h.query_by_label("Export like this").is_none(), "it was not asked yet");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Export").click();
+    (0..3).for_each(|_| h.step());
+    shoot(&mut h, "subject-14-export-asks");
+    h.get_by_label("Export like this").click();
+    step_until(&mut h, "the export", |a| a.queue.unfinished() == 0 && dir.join("asked.mov").exists());
+    (0..3).for_each(|_| h.step());
+    h.query_by_label("Close").iter().for_each(|c| c.click());
+    settle(&mut h);
+    // Once is enough for this map; another click makes another one.
+    assert_eq!(export(&mut h, &dir), Ok(()));
+    let at = splice_model::maps::Click { time: 0, x: 25.0, y: 52.0, keep: true, ..Default::default() };
+    run(&mut h, SubjectEdit::Click(clip.clone(), MASK, vec![at]));
+    run(&mut h, SubjectEdit::Follow(clip.clone(), MASK));
+    step_until(&mut h, "the thing to be followed", |a| a.map_progress().is_none());
+    settle(&mut h);
+    assert!(export(&mut h, &dir).unwrap_err().ends_with("Export it like this?"));
+    // The assistant cannot answer that for the user.
+    let mut app = h.into_state();
+    let to = |agreed: bool| json!({ "path": dir.join("tool.mov"), "format": "prores", "lost_agreed": agreed });
+    let e = common::stand::try_call(&mut app, "export_video", &to(false)).unwrap_err();
+    assert!(e.contains("was not found in 18 frames"), "{e}");
+    common::stand::try_call(&mut app, "export_video", &to(true)).unwrap();
+}
+
+/// The nets and the film are let go of when nobody has clicked for a while, and with the project.
+#[test]
+fn the_nets_are_not_kept_for_ever() {
+    let _serial = serial();
+    let Some((mut h, clip)) = opened("subject-rest", true) else { return };
+    run(&mut h, SubjectEdit::Mask(clip.clone()));
+    click_in(&mut h, (0.27, 0.5), Modifiers::NONE);
+    assert!(h.state().subject.holds());
+    h.state_mut().subject.keeps = Duration::ZERO;
+    settle(&mut h);
+    assert!(!h.state().subject.holds());
+    h.state_mut().subject.keeps = Duration::from_secs(300);
+    click_in(&mut h, (0.28, 0.5), Modifiers::NONE);
+    assert!(h.state().subject.holds() && mask(&h, &clip).clicks.unwrap().len() == 2);
+    h.state_mut().run(Command::NewProject { name: "Next".into(), width: 640, height: 360, rate: rate() }).unwrap();
+    assert!(!h.state().subject.holds());
 }
 
 /// The assistant changes a clip's masks: a magic mask keeps its own clicks, never another's.

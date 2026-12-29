@@ -7,6 +7,7 @@ use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use splice_model::Time;
 use splice_models::Error;
 use splice_models::subject::shelf::{Kept, Shelf};
 
@@ -16,6 +17,7 @@ use super::{KEPT, Maps, crc, files, unique};
 const WAY: &str = "way-";
 const PARTS: &str = "parts-";
 const LOST: &str = "lost-";
+const AGREED: &str = "agreed-";
 /// No outline packed is longer.
 const LONGEST: u64 = 1 << 20;
 
@@ -31,8 +33,8 @@ pub struct Beside {
     writing: Option<(Arc<Path>, std::fs::File)>,
 }
 
-/// Notes in which frames of a map something was not found.
-pub struct NotFound {
+/// Which things in which frames of a map something is noted of.
+pub struct Notes {
     path: PathBuf,
     file: Option<std::fs::File>,
 }
@@ -54,8 +56,35 @@ fn failed(e: std::io::Error) -> String {
 impl Maps {
     /// The frames in which something was not found, each with what (bit n: the clicks' object n).
     pub fn lost(&self, id: &str) -> BTreeMap<u64, u8> {
+        self.noted(id, LOST)
+    }
+
+    /// Which of those the user has agreed to be drawn as they are.
+    pub fn agreed(&self, id: &str) -> BTreeMap<u64, u8> {
+        self.noted(id, AGREED)
+    }
+
+    /// The user agrees to what is not found in this map now.
+    pub fn agree(&self, id: &str) -> Result<(), String> {
+        let mut notes = Notes::new(self.folder(id).expect("an id"), AGREED);
+        self.lost(id).into_iter().try_for_each(|(n, what)| notes.add(n, what))
+    }
+
+    /// What was not found in the frames of `times`, each given with a number of the caller's: that, the
+    /// file's frame, and which things.
+    pub fn lost_at(&self, id: &str, times: impl Iterator<Item = (i64, (Time, bool))>) -> Vec<(i64, u64, u8)> {
+        let lost = self.lost(id);
+        if lost.is_empty() {
+            return Vec::new();
+        }
+        let spans = self.look(id, true, |k| k.spans()).unwrap_or_default();
+        let one = |(f, t)| super::at(&spans, t).and_then(|n| Some((f, n, *lost.get(&n)?)));
+        times.filter_map(one).collect()
+    }
+
+    fn noted(&self, id: &str, begin: &str) -> BTreeMap<u64, u8> {
         let mut all = BTreeMap::new();
-        for f in self.folder(id).iter().flat_map(|f| files(f)).filter(|f| named(&f.file_name(), LOST).is_some()) {
+        for f in self.folder(id).iter().flat_map(|f| files(f)).filter(|f| named(&f.file_name(), begin).is_some()) {
             let text = std::fs::read_to_string(f.path()).unwrap_or_default();
             // (A line that a crash cut off has no end, and its frame was not put there.)
             for (n, what) in text.split_inclusive('\n').filter_map(|l| l.strip_suffix('\n')?.split_once(' ')) {
@@ -67,10 +96,9 @@ impl Maps {
         all
     }
 
-    /// For whoever writes the map `id`.
-    pub fn not_found(&self, id: &str) -> NotFound {
-        let folder = self.folder(id).expect("an id");
-        NotFound { path: folder.join(format!("{LOST}{}.{KEPT}", unique())), file: None }
+    /// For whoever writes the map `id`: where something was not found.
+    pub fn not_found(&self, id: &str) -> Notes {
+        Notes::new(self.folder(id).expect("an id"), LOST)
     }
 
     /// The shelf for whoever writes the map `id`. `there`: the frames that need no parts any more.
@@ -129,7 +157,11 @@ fn scan(run: &Arc<Path>, parts: &mut HashMap<Kept, Place>) -> std::io::Result<()
     }
 }
 
-impl NotFound {
+impl Notes {
+    fn new(folder: PathBuf, begin: &str) -> Notes {
+        Notes { path: folder.join(format!("{begin}{}.{KEPT}", unique())), file: None }
+    }
+
     /// Bit n of `what`: the clicks' object n. Before the frame itself is put there.
     pub fn add(&mut self, frame: u64, what: u8) -> Result<(), String> {
         if what == 0 {

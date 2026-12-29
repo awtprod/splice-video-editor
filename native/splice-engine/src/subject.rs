@@ -9,6 +9,8 @@
 //! The nets know the world the right way up. So a phone's picture, which lies on its side in the file, is
 //! turned for them, with the clicks on it; the map is turned back and lies as the file's picture does.
 
+mod lost;
+
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -23,8 +25,8 @@ use splice_models::subject::shot::{self, Found, OBJECTS, Picture, Plan, here};
 use splice_models::subject::{Eyes, Point};
 
 use crate::maps::{
-    About, Beside, CANCELLED, Content, Control, Data, Frames, Go, Made, Map, Maps, NotFound, Of, Shows, Upright,
-    Writer, click_time,
+    About, Beside, CANCELLED, Content, Control, Data, Frames, Go, Made, Map, Maps, Notes, Of, Shows, Upright, Writer,
+    click_time,
 };
 
 /// What works it out, and the version of that and of how its edge is laid: with another one, all maps are
@@ -91,8 +93,13 @@ pub fn check(clicks: &[Click]) -> Result<(), String> {
     if !clicks.iter().any(|c| c.keep) {
         return Err("Click on the person or thing first.".into());
     }
+    if let Some(c) = clicks.iter().find(|c| !clicks.iter().any(|k| k.keep && k.object == c.object)) {
+        return Err(format!("Click on thing {} itself first: there is nothing to leave out of it yet.", c.object + 1));
+    }
     Ok(())
 }
+
+pub use lost::{Lost, Uncovered, lost, uncovered};
 
 /// Milliseconds a picture took when something was followed last. Until then what it took on the machine
 /// this was made on (1920 wide, 20 processor cores).
@@ -106,7 +113,7 @@ fn paced(pictures: usize, took: Duration) {
 }
 
 /// About how long it takes to follow `clicks` through what a clip shows, if so many of its frames
-/// are `lacking`.
+/// are `lacking`. (As long as nothing was clicked on: as if there were a click in it.)
 pub fn takes(shows: &Shows, clicks: &[Click], lacking: usize) -> Duration {
     let times: Vec<i64> = shows.times(None).map(click_time).collect();
     let (Some(a), Some(b)) = (times.iter().min(), times.iter().max()) else { return Duration::ZERO };
@@ -115,7 +122,7 @@ pub fn takes(shows: &Shows, clicks: &[Click], lacking: usize) -> Duration {
     let nearest = |of: &Vec<i64>, t: i64| of.iter().copied().min_by_key(|c| (c - t).abs()).unwrap_or(t);
     // A picture is looked at once for the things that come to it forwards, and once for the others.
     let looks = |t: &i64| things.values().map(|of| nearest(of, *t) > *t).collect::<BTreeSet<_>>().len();
-    let each = times.iter().map(looks).sum::<usize>() as f64 / times.len() as f64;
+    let each = (times.iter().map(looks).sum::<usize>() as f64 / times.len() as f64).max(1.0);
     // (And those between the nearest click and the clip.)
     let off = |of: &Vec<i64>| (a - nearest(of, *a)).max(nearest(of, *b) - b).max(0);
     let way = things.values().map(off).max().unwrap_or(0) as f64;
@@ -233,7 +240,7 @@ where
 struct Place<'a> {
     writer: &'a mut Writer,
     beside: &'a mut Beside,
-    lost: &'a mut NotFound,
+    lost: &'a mut Notes,
 }
 
 impl<E: Eyes, F: Fn() -> Result<E, String>> Finding<E, F> {

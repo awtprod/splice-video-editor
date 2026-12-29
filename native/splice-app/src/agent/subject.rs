@@ -2,7 +2,7 @@
 //! what to take, and is told where the outline came out, so that it can see to it.
 
 use serde_json::{Value, json};
-use splice_engine::maps::{Data, Map, State};
+use splice_engine::maps::{Data, Map, Shows, State};
 use splice_model::maps::{Click, SUBJECT};
 use splice_model::secondary::{self, Secondary};
 use splice_model::track::Target;
@@ -77,7 +77,12 @@ pub fn tools() -> Vec<Tool> {
             }
             what.extend(USES.iter().find(|u| a["use"] == u.0).map(|u| u.0.replace('_', " ")));
             what.extend(a["text_behind"].as_str().map(|t| format!("put “{}” behind it", super::change::short(t))));
-            what.extend((a["follow"] == true).then(|| "follow it through the clip".into()));
+            what.extend((a["follow"] == true).then(|| {
+                let shows = clip_of(p, &a["clip"]).ok().and_then(|c| Shows::of(p, &c).ok());
+                let long = shows.map(|(s, _)| splice_engine::subject::takes(&s, &[], s.times(None).count()));
+                let long = long.map(|l| format!(" ({})", crate::subject::about(l))).unwrap_or_default();
+                format!("follow it through the clip{long}")
+            }));
             if what.is_empty() {
                 what.push(format!("change {of}"));
             }
@@ -212,7 +217,15 @@ fn told(app: &mut SpliceApp, of: &Wanted) -> Result<String, String> {
         State::Lacking(n) => json!(format!("all but {n} frames of the clip: it selects nothing there")),
         _ => json!("nothing yet: call this again with follow"),
     };
+    let lost = app.map_lost(clip, target);
     let mut v = json!({ "clip": clip, "outline": map.as_ref().zip(of.seen.as_ref()).map(|(m, f)| place(m, |x, y| f.picture(x, y))), "followed": left });
+    if !lost.is_empty() {
+        let rate = app.doc.project().frame_rate;
+        let at = lost.said(|f| format!("{:.2}", rate.frames(f).as_secs_f64()));
+        let n = lost.frames.len();
+        v["notFound"] =
+            json!(format!("in {n} of these frames, at {at} s: look there, and click on it where it can be seen"));
+    }
     if let Some(title) = &of.title {
         v["title"] = json!(title);
     }

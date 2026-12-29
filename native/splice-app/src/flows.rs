@@ -513,6 +513,7 @@ impl SpliceApp {
                             .clicked();
                         if now || later {
                             s.queue = later;
+                            s.lost = false;
                             s.replace = None;
                             s.caption_replace.clear();
                             s.caption_keep.clear();
@@ -520,6 +521,11 @@ impl SpliceApp {
                         }
                         if s.asked.as_ref().is_some_and(|a| a.path == s.path) && ui.button("Replace").clicked() {
                             s.replace = s.asked.clone();
+                            retry = true;
+                        }
+                        let lost = error.as_ref().is_some_and(|e| e.ends_with(crate::subject::LIKE_THIS));
+                        if lost && ui.button("Export like this").clicked() {
+                            s.lost = true;
                             retry = true;
                         }
                         if retry {

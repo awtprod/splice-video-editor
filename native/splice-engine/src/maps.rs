@@ -49,7 +49,7 @@ use splice_model::track::Target;
 use splice_model::{Project, Time};
 pub use splice_models::Content;
 
-pub use beside::{Beside, NotFound};
+pub use beside::{Beside, Notes};
 pub use coverage::{Take, coverage};
 pub use frames::{Frames, Rgb, Upright};
 
@@ -874,11 +874,16 @@ impl Shows {
     /// The time of the file each timeline frame shows (`within`: only of these, the last not
     /// included), and whether the frame before it is meant.
     pub fn times(&self, within: Option<(i64, i64)>) -> impl Iterator<Item = (Time, bool)> {
+        self.frames(within).map(|f| f.1)
+    }
+
+    /// The same with the timeline frames' numbers.
+    pub fn frames(&self, within: Option<(i64, i64)>) -> impl Iterator<Item = (i64, (Time, bool))> {
         let mut frames = self.film.as_ref().map_or((0, 1), |s| s.frames);
         if let (Some((a, b)), Some(_)) = (within, &self.film) {
             frames = (frames.0.max(a), frames.1.min(b));
         }
-        (frames.0..frames.1).map(|f| self.film.as_ref().map_or((Time::ZERO, false), |s| s.source(f)))
+        (frames.0..frames.1).map(|f| (f, self.film.as_ref().map_or((Time::ZERO, false), |s| s.source(f))))
     }
 
     /// The first and last times, seconds.

@@ -22,7 +22,7 @@ use splice_model::maps::{Click, MapRef, SUBJECT};
 use splice_model::schema::{ClipKind, Mask};
 use splice_model::secondary::{self, Correction, Secondary};
 use splice_model::track::Target;
-use splice_model::{ClipId, Time, ValidProject};
+use splice_model::{ClipId, Project, Time, ValidProject};
 use splice_models::subject::Subject;
 use splice_models::subject::shot::OBJECTS;
 
@@ -94,6 +94,8 @@ const SHOWN: usize = 960;
 const RESTS: Duration = Duration::from_millis(250);
 /// How often the monitor goes along while a thing is followed.
 const SHOWS: Duration = Duration::from_millis(400);
+/// How the question of an export ends.
+pub const LIKE_THIS: &str = "Export it like this?";
 /// A new title's text behind something.
 pub const TEXT: &str = "YOUR TITLE";
 
@@ -147,6 +149,16 @@ impl InFrame {
     }
 }
 
+/// A time to wait in words.
+pub(crate) fn about(long: Duration) -> String {
+    match (long.as_secs_f64() / 60.0).round() as u64 {
+        0 => "less than a minute".into(),
+        1 => "about a minute".into(),
+        m @ 2..90 => format!("about {m} minutes"),
+        m => format!("about {} hours", (m + 30) / 60),
+    }
+}
+
 /// Opens what finds.
 pub type Find = fn(&SpliceApp) -> Arc<dyn Finder>;
 
@@ -164,6 +176,11 @@ pub struct SubjectPanel {
     finder: Option<Arc<dyn Finder>>,
     #[doc(hidden)]
     pub find: Find,
+    /// When it was asked for something last, and how long after that it is kept: it holds the nets, a film
+    /// and its pictures, more than a gigabyte.
+    used: Instant,
+    #[doc(hidden)]
+    pub keeps: Duration,
     /// One is looked for at a time, and only what was asked last.
     turn: Arc<Mutex<()>>,
     newest: Arc<AtomicU64>,
@@ -177,6 +194,7 @@ pub struct SubjectPanel {
     /// The outline of a frame that not all things were clicked in: its map's id, and the frame.
     part: Option<(String, u64, Map)>,
     tint: Option<Tint>,
+    there: Option<There>,
     shown: Option<(ValidProject, ClipId, Target, ValidProject)>,
     pub(crate) seen: Seen,
     /// What the assistant asked for last, and why its outline could not be found.
@@ -223,12 +241,22 @@ struct Tint {
     texture: TextureHandle,
 }
 
+/// Which frame of a map is shown, as it was looked up last: that reads the map's folder.
+struct There {
+    id: String,
+    now: (Time, bool),
+    at: Instant,
+    frame: Option<u64>,
+}
+
 impl Default for SubjectPanel {
     fn default() -> Self {
         SubjectPanel {
             tool: None,
             finder: None,
             find,
+            used: Instant::now(),
+            keeps: Duration::from_secs(300),
             turn: Default::default(),
             newest: Default::default(),
             looking: None,
@@ -238,6 +266,7 @@ impl Default for SubjectPanel {
             along: None,
             part: None,
             tint: None,
+            there: None,
             shown: None,
             seen: Default::default(),
             asked: None,
@@ -250,11 +279,35 @@ impl SubjectPanel {
     /// Nothing of the document that was open.
     pub fn forget(&mut self) {
         self.newest.fetch_add(1, Ordering::SeqCst);
+        // (It may have this project's film open.)
+        self.finder = None;
         (self.tool, self.looking, self.ahead) = (None, None, None);
-        (self.part, self.tint, self.shown) = (None, None, None);
+        (self.part, self.tint, self.shown, self.there) = (None, None, None, None);
         (self.asked, self.failed, self.along) = (None, None, None);
         // (Looks that are still being drawn write into the old one.)
         self.seen = Default::default();
+    }
+
+    /// Lets go of the nets some time after they were used last.
+    fn rest(&mut self, ctx: &egui::Context) {
+        if self.finder.is_none() || self.busy() {
+            return;
+        }
+        match self.keeps.checked_sub(self.used.elapsed()) {
+            Some(left) => ctx.request_repaint_after(left),
+            None => self.finder = None,
+        }
+    }
+
+    /// Lets go of them at once: their files are to be removed.
+    pub fn let_go(&mut self) {
+        self.finder = None;
+    }
+
+    /// The nets are open, or a film (tests).
+    #[doc(hidden)]
+    pub fn holds(&self) -> bool {
+        self.finder.is_some()
     }
 
     /// An outline is being looked for.
@@ -299,6 +352,7 @@ fn given(a: Asked) -> engine::Asked {
 
 impl SpliceApp {
     fn finder(&mut self) -> Arc<dyn Finder> {
+        self.subject.used = Instant::now();
         if self.subject.finder.is_none() {
             self.subject.finder = Some((self.subject.find)(self));
         }
@@ -358,6 +412,45 @@ impl SpliceApp {
             SubjectEdit::TextBehind(clip, text) => drop(self.text_behind(&clip, &text)?),
         }
         Ok(())
+    }
+
+    /// Asks before an export shows a thing that was to be hidden and was lost; `agreed` is the answer, which
+    /// is kept with the map.
+    pub(crate) fn nothing_lost(&mut self, p: &Project, frames: (i64, i64), agreed: bool) -> Result<(), String> {
+        let maps = self.shared_maps();
+        let all = engine::uncovered(p, &maps, frames);
+        if agreed {
+            return all.iter().try_for_each(|u| maps.agree(&u.map));
+        }
+        let one = |u: &engine::Uncovered| {
+            let n = if u.frames == 1 { "one frame".into() } else { format!("{} frames", u.frames) };
+            format!("{}: what the magic mask hides was not found in {n} ({}) and is seen if it is there.", u.clip, u.at)
+        };
+        let said: Vec<String> = all.iter().map(one).collect();
+        if said.is_empty() { Ok(()) } else { Err(format!("{} {LIKE_THIS}", said.join(" "))) }
+    }
+
+    /// The row that says where something was not found, and goes there.
+    pub(crate) fn lost_ui(&mut self, ui: &mut Ui, clicks: &[Click], lost: &engine::Lost, name: &str) {
+        let several = clicks.iter().any(|c| c.object != clicks[0].object);
+        let count = |n: usize| if n == 1 { "1 frame".to_string() } else { format!("{n} frames") };
+        let of = |(thing, n): (u8, usize)| match several {
+            true => format!("thing {} in {}", thing + 1, count(n)),
+            false => count(n),
+        };
+        let what: Vec<String> = lost.things().into_iter().map(of).collect();
+        let place = if several { "Not found: " } else { "Not found in " };
+        let text = format!("{place}{}. If it can be seen there, click on it there.", what.join(", "));
+        ui.add(egui::Label::new(RichText::new(text).small().color(theme::WARN)).wrap());
+        let b = ui.button("Go there").on_hover_text("To the first of these frames; again: to the next stretch of them");
+        b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Go where {name} lost it")));
+        if b.clicked() {
+            let (p, now) = (self.doc.project(), self.doc.editor.time);
+            let at = p.frame_rate.frame_floor(now);
+            let all = lost.stretches();
+            let next = all.iter().find(|s| s.0 > at).or(all.first()).map(|s| p.frame_rate.frames(s.0));
+            self.pending.extend(next.map(Command::Seek));
+        }
     }
 
     fn mask_at(&self, clip: &ClipId, target: Target) -> Option<Mask> {
@@ -514,7 +607,7 @@ impl SpliceApp {
             Err(e) if self.subject.asked.is_some() => self.subject.failed = Some(e),
             Err(e) => self.notify_failure(e),
         }
-        self.subject.tint = None;
+        (self.subject.tint, self.subject.there) = (None, None);
         self.maps.look_again();
         self.redraw();
     }
@@ -558,6 +651,7 @@ impl SpliceApp {
     /// Each frame: takes in an outline that was found, and looks at the picture ahead of a click.
     pub(crate) fn take_subject(&mut self, ctx: &egui::Context) {
         self.take_outline();
+        self.subject.rest(ctx);
         if self.subject.busy() {
             ctx.request_repaint_after(Duration::from_millis(30));
         }
@@ -675,7 +769,15 @@ impl SpliceApp {
     fn subject_tint(&mut self, ctx: &egui::Context, mask: &Mask, now: (Time, bool)) -> Option<TextureHandle> {
         let id = mask.map.as_ref()?.id.clone();
         let maps = self.shared_maps();
-        let n = maps.at(&id, now);
+        let fresh = |t: &&There| t.id == id && t.now == now && t.at.elapsed() < SHOWS;
+        let n = match self.subject.there.as_ref().filter(fresh) {
+            Some(t) => t.frame,
+            None => {
+                let frame = maps.at(&id, now);
+                self.subject.there = Some(There { id: id.clone(), now, at: Instant::now(), frame });
+                frame
+            }
+        };
         let part = self.subject.part.as_ref().filter(|p| p.0 == id && n.is_none());
         let of = (id, n.or(part.map(|p| p.1))?);
         if let Some(t) = self.subject.tint.as_ref().filter(|t| t.of == of) {
@@ -862,4 +964,17 @@ fn over(map: &PictureMap, texture: &TextureHandle) -> egui::Shape {
         }
     }
     egui::Shape::mesh(mesh)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_wait_is_said_in_words() {
+        let said = |s: u64| super::about(std::time::Duration::from_secs(s));
+        let all = [20, 40, 100, 1500, 7200].map(said);
+        assert_eq!(
+            all,
+            ["less than a minute", "about a minute", "about 2 minutes", "about 25 minutes", "about 2 hours"]
+        );
+    }
 }
