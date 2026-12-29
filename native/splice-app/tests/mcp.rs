@@ -1242,7 +1242,7 @@ fn what_was_left_from_last_time_is_not_another_programs() {
     app.run(Command::Open(dir.join("last week.splice"))).unwrap();
     common::settle(&mut app);
     one(&mut app, &a, "get_project", json!({})).unwrap();
-    one(&mut app, &a, "export_video", json!({ "path": dir.join("mine.mov") })).unwrap();
+    one(&mut app, &a, "export_video", json!({ "preset": "prores_master", "path": dir.join("mine.mov") })).unwrap();
     let mine = app.queue.jobs.last().unwrap().id;
     for action in ["cancel", "remove"] {
         let until = Instant::now() + SOON;
