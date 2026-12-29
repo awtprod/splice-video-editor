@@ -21,6 +21,34 @@ pub const LARGEST: u32 = 4096;
 /// Layers' maps kept on the GPU.
 const KEPT: usize = 16;
 
+/// What a map takes of a picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Taken {
+    /// A person or a thing.
+    Subject,
+    /// What lies between two distances; an open end goes on to whatever is nearer, or farther.
+    Depth { near_open: bool, far_open: bool },
+}
+
+impl Taken {
+    /// **The one rule of what a blur is for.** Only what plainly is a background is blurred for its look:
+    /// all but a subject, what is farther than something, or all but what is nearer than something. All else is
+    /// hidden ([`crate::finish`]): a depth between two distances both ways round (outside it lies what is in
+    /// front, too), one with both ends open, and whatever has colours picked in it.
+    ///
+    /// `turned`: all but that is selected (the window's invert or the correction's, not both);
+    /// `colours`: some colours of it only, or all but those.
+    pub fn is_ground(self, turned: bool, colours: bool) -> bool {
+        let plainly = match self {
+            Taken::Subject => turned,
+            Taken::Depth { near_open: false, far_open: true } => !turned,
+            Taken::Depth { near_open: true, far_open: false } => turned,
+            Taken::Depth { .. } => false,
+        };
+        plainly && !colours
+    }
+}
+
 /// How much of each place of a picture a mask takes, 0..1. The samples lie at the middles of equal
 /// parts of the picture, whatever its size.
 #[derive(Debug)]
@@ -28,12 +56,14 @@ pub struct Coverage {
     pub(crate) width: u32,
     pub(crate) height: u32,
     data: Vec<f16>,
+    /// What it takes, as far as that was said ([`Coverage::taking`]).
+    pub(crate) taken: Option<Taken>,
     id: u64,
 }
 
 impl PartialEq for Coverage {
     fn eq(&self, o: &Coverage) -> bool {
-        self.id == o.id || (self.width, &self.data) == (o.width, &o.data)
+        self.id == o.id || (self.width, self.taken, &self.data) == (o.width, o.taken, &o.data)
     }
 }
 
@@ -46,7 +76,12 @@ impl Coverage {
             return Err(Error::Unsupported(format!("a map of {width}×{height} with {} values", data.len())));
         }
         let data = data.iter().map(|v| f16::from_f32(v.clamp(0.0, 1.0))).collect();
-        Ok(Coverage { width, height, data, id: NEXT.fetch_add(1, Ordering::Relaxed) })
+        Ok(Coverage { width, height, data, taken: None, id: NEXT.fetch_add(1, Ordering::Relaxed) })
+    }
+
+    /// Says what it takes: by that a blur of it is made for its look or to hide it ([`Taken::is_ground`]).
+    pub fn taking(self, taken: Taken) -> Coverage {
+        Coverage { taken: Some(taken), ..self }
     }
 
     /// Its samples across and down.

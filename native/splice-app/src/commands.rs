@@ -256,6 +256,10 @@ pub enum Command {
     Subject(SubjectEdit),
     /// Go along with a track of another clip, or no more.
     Follow(crate::following::FollowEdit),
+    /// Track a clip's camera, or put something in the scene it saw.
+    Camera(crate::camera::CameraEdit),
+    /// Put a clip's corners somewhere, or have them go along with something.
+    Pin(crate::pin_ui::PinEdit),
     CopyGrade(ClipId),
     /// One of the pastes of copied clips, and which clips another window copied since.
     Paste(Action, Option<u64>),
@@ -533,9 +537,14 @@ impl SpliceApp {
             c => crate::crashlog::note_command(crate::crashlog::command_kind(&format!("{c:?}"))),
         }
         // (Undo and redo bring back what was; stopping to follow is what was asked for.)
-        let asked = matches!(&cmd, Command::Follow(_) | Command::Action(Action::Undo | Action::Redo));
+        let asked =
+            matches!(&cmd, Command::Follow(_) | Command::Camera(_) | Command::Action(Action::Undo | Action::Redo));
         let (was, generation, nests) = (self.doc.project().clone(), self.generation, self.doc.nests.len());
         let r = self.run_command(cmd);
+        if (generation, nests) != (self.generation, self.doc.nests.len()) {
+            self.timeline.marks.noted.clear();
+        }
+        self.correct_notes();
         if r.is_ok() && !asked && (generation, nests) == (self.generation, self.doc.nests.len()) {
             self.tell_let_go(&was);
         }
@@ -548,14 +557,51 @@ impl SpliceApp {
     /// Says what follows nothing any more since the project was `was`, after what the status line
     /// says already.
     fn tell_let_go(&mut self, was: &ValidProject) {
-        let names = crate::following::let_go(was, self.doc.project());
-        let why = "the clip, the mask or the track it followed is gone";
-        let Some(line) = crate::following::said_let_go(&names, why) else { return };
-        match self.status.as_mut().filter(|s| !s.error && s.at.elapsed().as_secs() < 1) {
+        let now = self.doc.project();
+        if ValidProject::ptr_eq(was, now) {
+            return;
+        }
+        let status = self.status.as_mut().filter(|s| !s.error && s.at.elapsed().as_secs() < 1);
+        // (What a line that stays says of a clip has been put right already.)
+        let notes = &mut self.timeline.marks.noted;
+        let stays = |n: &crate::standing::Noted| status.as_ref().is_some_and(|s| s.text.contains(&n.line));
+        let said = |id: &ClipId| notes.iter().any(|n| stays(n) && n.clips.contains(id));
+        let (line, clips) = crate::standing::let_go_since(was, now, &|id| !said(id));
+        if line.is_empty() {
+            return;
+        }
+        notes.retain(stays);
+        notes.push(crate::standing::Noted { was: was.clone(), clips, line: line.clone() });
+        self.timeline.marks.noted_in = Some(now.clone());
+        match status {
             Some(s) if s.text.contains(&line) => {}
             Some(s) => s.text = format!("{} {line}", s.text),
             None => self.notify(line),
         }
+    }
+
+    /// What the status line says that an edit lost is taken back, or put right, when a later edit has made it
+    /// untrue (corners that crossed on the way to their places).
+    fn correct_notes(&mut self) {
+        let (now, status) = (self.doc.project(), &mut self.status);
+        let marks = &mut self.timeline.marks;
+        if marks.noted_in.as_ref().is_some_and(|seen| ValidProject::ptr_eq(seen, now)) {
+            return;
+        }
+        marks.noted_in = (!marks.noted.is_empty()).then(|| now.clone());
+        marks.noted.retain_mut(|n| {
+            // (Something else is said since.)
+            let Some(s) = status.as_mut().filter(|s| s.text.contains(&n.line)) else { return false };
+            let (line, _) = crate::standing::let_go_since(&n.was, now, &|id| n.clips.contains(id));
+            if line.is_empty() {
+                s.text = s.text.replace(&format!("{} ", n.line), "").replace(&n.line, "").trim().to_string();
+            } else if line != n.line {
+                s.text = s.text.replace(&n.line, &line);
+            }
+            n.line = line;
+            !n.line.is_empty()
+        });
+        self.status = self.status.take().filter(|s| !s.text.is_empty());
     }
 
     fn run_command(&mut self, cmd: Command) -> Result<(), String> {
@@ -920,6 +966,8 @@ impl SpliceApp {
             Command::Depth(e) => self.depth_edit(e)?,
             Command::Subject(e) => self.subject_edit(e)?,
             Command::Follow(e) => self.follow_edit(e)?,
+            Command::Camera(e) => self.camera_edit(e)?,
+            Command::Pin(e) => self.pin_edit(e)?,
             Command::AutoColour(id) => self.auto_colour(&id)?,
             Command::MatchColour { clip, to } => self.match_colour(&clip, &to)?,
             Command::StopBalance => self.stop_balance(),
@@ -1302,6 +1350,7 @@ impl SpliceApp {
             }
             Action::Deselect if self.secondary_picking().is_some() => self.secondaries.picking = None,
             Action::Deselect if self.raw_picking().is_some() => self.raw.picking = None,
+            Action::Deselect if self.camera.let_go() => {}
             Action::Deselect => self.select(Vec::new(), SelectMode::Replace),
             Action::Delete | Action::RippleDelete if self.joins.selected.is_some() => {
                 let id = self.joins.selected.clone().expect("checked");

@@ -9,7 +9,12 @@
 //! for the API and for what is not rendered yet.
 
 pub mod balance;
+pub mod camera;
+mod camera_math;
+mod camera_plane;
+mod camera_points;
 pub mod camera_raw;
+mod camera_solve;
 pub mod caption_marks;
 pub mod captions;
 pub mod colour;
@@ -27,12 +32,14 @@ pub mod maps;
 pub mod multicam;
 pub mod nest;
 pub mod passage;
+pub mod pin;
 pub mod plan;
 mod playback;
 pub mod raw_proxy;
 pub mod reference;
 mod render;
 pub mod roll;
+pub mod scene;
 pub mod secondary;
 pub mod stabilize;
 pub mod subject;
@@ -69,6 +76,10 @@ pub enum NoticeKind {
     NotRenderedYet(String),
     /// Drawn differently from what was asked (a font fallback, an offline file on the monitor).
     Warning(String),
+    /// Drawn, but not where it was put: what it follows or stands in is not there or not known then, or its
+    /// corners give no picture. (The words are those of [`follow`] and [`scene`]; a nested sequence's have
+    /// more behind them, so ask for this and not for them.)
+    Adrift(String),
     /// A clip whose picture cannot be read: why. The monitor shows a dark slate for it (an export
     /// stops with the same words).
     NoPicture(String),
@@ -82,7 +93,7 @@ impl NoticeKind {
     pub fn text(&self) -> String {
         match self {
             NoticeKind::NotRenderedYet(what) => format!("{what} is not rendered yet"),
-            NoticeKind::Warning(what) | NoticeKind::NoPicture(what) => what.clone(),
+            NoticeKind::Warning(what) | NoticeKind::Adrift(what) | NoticeKind::NoPicture(what) => what.clone(),
             NoticeKind::Dropped { file, first, last, shown } if first == last => {
                 format!("{file}: the camera dropped frame {first}; frame {shown} is shown in its place")
             }

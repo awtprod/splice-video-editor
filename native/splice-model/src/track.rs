@@ -187,19 +187,56 @@ const VALUES: [u8; 256] = {
     out
 };
 
-fn encode(list: &[Sample]) -> String {
-    let mut out = String::with_capacity(list.len() * 7);
-    let mut put = |v: i64| {
-        let mut v = v.wrapping_shl(1) as u64 ^ (v >> 63) as u64;
+/// Adds a number to a text of digits.
+pub(crate) fn put(out: &mut String, v: i64) {
+    let mut v = v.wrapping_shl(1) as u64 ^ (v >> 63) as u64;
+    loop {
+        let more = v >> 5 != 0;
+        out.push(DIGITS[(v & 31) as usize | usize::from(more) << 5] as char);
+        v >>= 5;
+        if !more {
+            break;
+        }
+    }
+}
+
+/// The numbers of a text of digits.
+pub(crate) struct Numbers<'a>(std::str::Bytes<'a>);
+
+impl<'a> Numbers<'a> {
+    pub(crate) fn of(text: &'a str) -> Numbers<'a> {
+        Numbers(text.bytes())
+    }
+
+    /// The next (55 bits at most); `None` when there is none left, which only the `first` of a
+    /// sample may find.
+    pub(crate) fn next(&mut self, first: bool) -> Result<Option<i64>, String> {
+        let bad = |what: &str| Err(format!("its path {what}"));
+        let (mut v, mut shift) = (0u64, 0);
         loop {
-            let more = v >> 5 != 0;
-            out.push(DIGITS[(v & 31) as usize | usize::from(more) << 5] as char);
-            v >>= 5;
-            if !more {
-                break;
+            let digit = match self.0.next() {
+                None if first && shift == 0 => return Ok(None),
+                None => return bad("ends in the middle of a sample"),
+                Some(b) => match VALUES[b as usize] {
+                    255 => return bad("is not one"),
+                    v => u64::from(v),
+                },
+            };
+            // (Eleven digits hold any number there is.)
+            if shift > 50 {
+                return bad("has a number that is too large");
+            }
+            v |= (digit & 31) << shift;
+            shift += 5;
+            if digit & 32 == 0 {
+                return Ok(Some((v >> 1) as i64 ^ -((v & 1) as i64)));
             }
         }
-    };
+    }
+}
+
+fn encode(list: &[Sample]) -> String {
+    let mut out = String::with_capacity(list.len() * 7);
     let (mut before, mut step) = ([0i64; 5], 0);
     for s in list {
         let now = [
@@ -210,8 +247,8 @@ fn encode(list: &[Sample]) -> String {
             (s.rotation * TURN).round() as i64,
         ];
         let by: [i64; 5] = std::array::from_fn(|i| now[i].wrapping_sub(before[i]));
-        put(by[0].wrapping_sub(step));
-        by[1..].iter().for_each(|v| put(*v));
+        put(&mut out, by[0].wrapping_sub(step));
+        by[1..].iter().for_each(|v| put(&mut out, *v));
         (before, step) = (now, by[0]);
     }
     out
@@ -220,30 +257,8 @@ fn encode(list: &[Sample]) -> String {
 fn decode(text: &str) -> Result<Vec<Sample>, String> {
     let bad = |what: &str| format!("its path {what}");
     let (mut list, mut before, mut step) = (Vec::new(), [0i64; 5], 0i64);
-    let mut bytes = text.bytes();
-    let mut number = |first: bool| -> Result<Option<i64>, String> {
-        let (mut v, mut shift) = (0u64, 0);
-        loop {
-            let digit = match bytes.next() {
-                None if first && shift == 0 => return Ok(None),
-                None => return Err(bad("ends in the middle of a sample")),
-                Some(b) => match VALUES[b as usize] {
-                    255 => return Err(bad("is not one")),
-                    v => u64::from(v),
-                },
-            };
-            // (Eleven digits hold any number there is.)
-            if shift > 50 {
-                return Err(bad("has a number that is too large"));
-            }
-            v |= (digit & 31) << shift;
-            shift += 5;
-            if digit & 32 == 0 {
-                return Ok(Some((v >> 1) as i64 ^ -((v & 1) as i64)));
-            }
-        }
-    };
-    while let Some(more) = number(true)? {
+    let mut numbers = Numbers::of(text);
+    while let Some(more) = numbers.next(true)? {
         if list.len() == MAX_SAMPLES {
             return Err(bad(&format!("has more than {MAX_SAMPLES} samples")));
         }
@@ -252,7 +267,7 @@ fn decode(text: &str) -> Result<Vec<Sample>, String> {
         let mut now = before;
         now[0] += step;
         for v in &mut now[1..] {
-            *v += number(false)?.unwrap_or(0);
+            *v += numbers.next(false)?.unwrap_or(0);
         }
         let s = Sample {
             time: now[0],

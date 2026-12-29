@@ -650,6 +650,9 @@ fn clip(value: Value, ctx: &mut Ctx, index: usize, prefix: &str) -> Result<Clip>
         effects: f.typed("effects"),
         finish,
         denoise: f.typed("denoise"),
+        camera: f.typed("camera"),
+        placed: f.typed("placed"),
+        corner_pin: f.typed("cornerPin"),
         follow: f.typed("follow"),
         raw_settings: f.typed("rawSettings"),
         audio_fx: f.typed("audioFx"),
@@ -1238,6 +1241,9 @@ fn clip_value(c: &Clip, project: &Project) -> Value {
         o.put("finish", fo.finish());
     }
     o.opt("denoise", &c.denoise);
+    o.opt("camera", &c.camera);
+    o.opt("placed", &c.placed);
+    o.opt("cornerPin", &c.corner_pin);
     o.opt("follow", &c.follow);
     o.opt("rawSettings", &c.raw_settings);
     o.opt("audioFx", &c.audio_fx);

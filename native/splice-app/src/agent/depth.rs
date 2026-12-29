@@ -14,7 +14,7 @@ use splice_models::depth::PACK;
 
 use super::schema::{flag, number, object, seconds, text, whole};
 use super::subject::{beside, shown};
-use super::tools::{Did, Kind, Measure, Tool, clip_of, these, time_of};
+use super::tools::{Did, Kind, Measure, Tool, clip_of, not_hidden, these, time_of};
 use crate::app::SpliceApp;
 use crate::commands::Command;
 use crate::depth::{Wanted, there};
@@ -26,7 +26,7 @@ pub fn tools() -> Vec<Tool> {
     vec![Tool {
         name: "depth_mask",
         kind: Kind::Change,
-        about: "A mask of a clip that takes what is between two distances from the camera: to cut out, correct, blur or hide the foreground or the background. Look first, then give x and y of a thing to take its distance, or near and far. Works out the depth of the clip first (a second or two a frame). The answer has the distances over the frame, 0 the nearest and 100 the farthest, and how much is taken; then look. Follow a thing that comes nearer or goes away with set_keyframes on mask.0.near and mask.0.far (or secondary.1.window.near and far), not with more masks.",
+        about: "Takes what is between two distances from the camera, to cut out, correct, blur or hide it. Not when a person or thing is to stay as it is (\"what is far away grey, him in colour\"): a distance cuts through them; use magic_mask. Look first; give x and y of a thing for its distance, or near and far. It takes a second or two a frame. The answer tells the distances (0 nearest, 100 farthest) and how much is taken. Follow a thing that comes nearer or goes away by keyframes on mask.0.near and mask.0.far (or secondary.1.window.near and far).",
         schema: object(
             &[
                 ("clip", text("The clip's id.")),
@@ -160,10 +160,15 @@ fn target(app: &mut SpliceApp, clip: &ClipId, a: &Value) -> Result<Target, Strin
     Ok(Target::Mask(masks.len()))
 }
 
+/// Said with every answer: that a limit runs through a face is not seen in a small picture of the frame.
+const CLOSE: &str = " Before you say what it takes: look, large, at the person or thing it is about, all of it. If \
+                     the limit runs through that, take magic_mask instead.";
+
 /// What came of the last call, once the depth is there; and whether it is still being worked out.
 pub(super) fn found(app: &mut SpliceApp) -> (Option<Result<String, String>>, bool) {
     app.take_followed();
-    app.agent.far = app.map_progress().map(|(done, of)| format!("Working out the depth: {done} of {of} frames…"));
+    // (The panel puts after it how far it is.)
+    app.agent.far = app.map_progress().map(|_| "Working out the depth…".into());
     if app.agent.far.is_some() {
         return (None, true);
     }
@@ -205,6 +210,12 @@ fn told(app: &mut SpliceApp, w: &Wanted) -> Result<String, String> {
         let _ = write!(said, " That is {part:.0}% of the {what} at {at:.2} s.");
         let _ = write!(said, " Distances over the {what}, a row at a time from the top: {}.", distances(&map, on));
     }
+    if let Target::Window(id) = target
+        && splice_engine::secondary::blurs_a_ground(&c, id)
+    {
+        let _ = write!(said, " {}", not_hidden(&format!("correction {id}")));
+    }
+    said.push_str(CLOSE);
     if let Some(fitted) = app.map_fitted(clip, target) {
         let _ = write!(said, " {fitted}");
     }

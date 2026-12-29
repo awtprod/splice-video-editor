@@ -99,7 +99,8 @@ pub fn replace_clip_from(
         if let Some(fx) = &mut c.effects {
             fx.stabilize = None;
         }
-        // (Another picture has another noise.)
+        // (Another picture has another camera, and another noise.)
+        c.camera = None;
         if let Some(d) = &mut c.denoise {
             d.noise = None;
         }

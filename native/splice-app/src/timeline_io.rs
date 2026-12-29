@@ -172,7 +172,8 @@ impl SpliceApp {
         self.notify(format!("Exporting the timeline as {}…", s.formats.join(", ")));
         let store = self.shared_stabilizer().store().clone();
         self.interchange = Some(crate::interchange::Job::spawn("Exporting the timeline", move || {
-            let (p, notes) = crate::following::without_tracks(&p, base.as_deref(), store);
+            let (p, notes) =
+                crate::camera::without_scenes(crate::following::without_tracks(&p, base.as_deref(), store));
             let mut reference = crate::interchange::reference_json(&p, base.as_deref());
             reference["name"] = Json::from(s.name.trim());
             let roots = splice_interchange::media::MediaRoots::default();
@@ -415,7 +416,8 @@ impl SpliceApp {
         let (p, base) = (self.doc.root_project()?, self.doc.base_dir().map(Path::to_path_buf));
         let store = splice_engine::stabilize::Store::new(self.stabilize_store());
         self.interchange = Some(crate::interchange::Job::stoppable(what, move |turn| {
-            let (flat, notes) = crate::following::without_tracks(&p, base.as_deref(), store);
+            let (flat, notes) =
+                crate::camera::without_scenes(crate::following::without_tracks(&p, base.as_deref(), store));
             if !notes.is_empty() {
                 request["payload"]["timelines"] = json!([resolve_timeline(&flat, base.as_deref())]);
             }

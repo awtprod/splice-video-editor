@@ -886,6 +886,38 @@ fn without_a_window_each_change_is_kept_at_once() {
     t.join().unwrap().expect("a clean end");
 }
 
+/// What a call waits for is answered when it is done, also of a project that is not saved, for which nothing
+/// else happens before the next autosave.
+#[test]
+fn without_a_window_a_measuring_is_answered_when_it_is_done() {
+    let dir = common::scratch("mcp-measures");
+    let film = dir.join("grey.mkv");
+    let grey = ["-f", "lavfi", "-i", "color=gray:s=320x180:r=24:d=1", "-c:v", "ffv1", film.to_str().unwrap()];
+    splice_testmedia::ffmpeg(&grey);
+    let config = dir.join("config");
+    let (mut c, input, output) = Client::new();
+    let t = std::thread::spawn(move || {
+        let startup = Startup { config_dir: Some(config), ..Startup::default() };
+        alone::run(startup, None, false, input, output)
+    });
+    let got = c.call("import_files", json!({ "paths": [film.display().to_string()] })).expect("imported");
+    let v = c.call("add_clip", json!({ "media": got["imported"][0]["id"], "mode": "append" })).expect("placed");
+    let clip = v["clips"][0]["id"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+    // (There is nothing in it to follow, which is found at once.)
+    let mut took = || {
+        let began = Instant::now();
+        let said = c.call("track_camera", json!({ "clip": clip }));
+        println!("{:.1?}: {said:?}", began.elapsed());
+        assert!(said.is_err(), "{said:?}");
+        began.elapsed()
+    };
+    // (A frame comes every 5 s in any case; one call may be slow on a busy computer.)
+    let soonest = (0..3).map(|_| took()).min().unwrap();
+    assert!(soonest < Duration::from_secs(4), "answered after {soonest:?}");
+    drop(c);
+    t.join().unwrap().expect("a clean end");
+}
+
 /// The client goes away with standard error too, as programs do that are quit: that is no crash.
 #[test]
 fn a_client_that_leaves_unsaved_work_leaves_no_crash_report() {

@@ -178,6 +178,15 @@ impl Shown {
         Ok((Shown { clip: c.clone(), before, offset, rate, frames }, root))
     }
 
+    /// The clip, as it is planned.
+    pub(crate) fn clip(&self) -> &Arc<Clip> {
+        &self.clip
+    }
+
+    pub(crate) fn rate(&self) -> FrameRate {
+        self.rate
+    }
+
     /// The time of the file that timeline frame `frame` shows, and whether it is the frame before
     /// that time that is shown (a clip played backwards).
     pub fn source(&self, frame: i64) -> (Time, bool) {

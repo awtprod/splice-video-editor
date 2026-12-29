@@ -7,7 +7,7 @@ use splice_media::color::RawColor;
 use splice_media::{ColorInfo, Pixel, Plane, VideoFrame, frame::layout_of};
 use splice_render::composite::BlendSpace;
 use splice_render::looks::Lens;
-use splice_render::maps::Coverage;
+use splice_render::maps::{Coverage, Taken};
 use splice_render::secondary::{Correction, Secondaries, Secondary};
 use splice_render::{
     Affine, Blur, ColourChain, Compositor, Finish, Layer, LayerColour, LayerFx, Linearize, Mask, MaskShape, Stabilised,
@@ -300,6 +300,98 @@ fn what_a_map_leaves_out_does_not_glow_into_what_it_blurs() {
     }
 }
 
+/// The same, and said what it takes.
+fn said(taken: Taken, takes: &dyn Fn(f64, f64) -> bool) -> Option<Mask> {
+    let data: Vec<f32> = (0..W * H).map(|i| f32::from(u8::from(takes(middle(i).0, middle(i).1)))).collect();
+    let shape = MaskShape::Map(Some(Arc::new(Coverage::new(W, H, &data).unwrap().taking(taken))));
+    Some(Mask { shape, opacity: 1.0, ..map(1, 1, 0.0) })
+}
+
+/// A depth of what is behind something: not to hide it, for the look.
+fn behind(takes: &dyn Fn(f64, f64) -> bool) -> Option<Mask> {
+    said(Taken::Depth { near_open: false, far_open: true }, takes)
+}
+
+/// A blurred ground is for the look: everywhere, up to the thing, it is the mean of the ground's own pixels
+/// with the plain blur's weights. Nothing of the thing is in it, and it is no wider beside it.
+#[test]
+fn a_blurred_ground_is_the_plain_blur_without_the_thing() {
+    let Some(mut ctx) = ctx() else { return };
+    let away = |x: f64, y: f64| (x - 48.0).hypot(y - 27.0);
+    let ground = |x: f64, y: f64| away(x, y) >= 12.0;
+    // Stripes, which a wider mean would wash out.
+    let picture = |x: f64, y: f64| match ground(x, y) {
+        false => 235,
+        true if (x / 7.0).floor().rem_euclid(2.0) == 0.0 => 150,
+        true => 40,
+    };
+    let bare = blurred(&mut ctx, &picture, None, 0.0);
+    for blur in [0.04, 0.08, 0.15] {
+        let s = blur * f64::from(H);
+        let r = (4.0 * s).ceil() as i64;
+        let light = |v: f32| f64::from(v).powf(2.4);
+        let want = |i: u32| {
+            let (cx, cy) = (i64::from(i % W), i64::from(i / W));
+            let (mut sum, mut all) = (0.0, 0.0);
+            for (dx, dy) in (-r..=r).flat_map(|y| (-r..=r).map(move |x| (x, y))) {
+                let (x, y) = ((cx + dx).clamp(0, i64::from(W) - 1) as u32, (cy + dy).clamp(0, i64::from(H) - 1) as u32);
+                if ground(middle(y * W + x).0, middle(y * W + x).1) {
+                    let k = (-((dx * dx + dy * dy) as f64) / (2.0 * s * s)).exp();
+                    (sum, all) = (sum + k * light(bare[(y * W + x) as usize]), all + k);
+                }
+            }
+            (sum / all).powf(1.0 / 2.4)
+        };
+        let got = blurred(&mut ctx, &picture, behind(&ground), blur);
+        let mut off = 0.0f64;
+        for i in (0..W * H).filter(|i| i % 3 == 0) {
+            let (x, y) = middle(i);
+            if ground(x, y) && away(x, y) < 27.0 {
+                off = off.max((f64::from(got[i as usize]) - want(i)).abs());
+            } else if !ground(x, y) {
+                assert_eq!(got[i as usize], bare[i as usize], "{x}, {y}: the thing itself");
+            }
+        }
+        assert!(off < 0.01, "{blur}: {off} from the mean of the ground");
+    }
+}
+
+/// However it is asked for, a background is a background: a depth of what is behind something, or a thing
+/// turned round, in the window or in the correction. Turned round twice it is the thing again.
+#[test]
+fn whatever_way_it_is_turned_a_background_is_one() {
+    let Some(mut ctx) = ctx() else { return };
+    let thing = |x: f64, y: f64| (x - 48.0).hypot(y - 27.0) < 12.0;
+    let not = |x: f64, y: f64| !thing(x, y);
+    let picture = |x: f64, y: f64| if (x / 7.0).floor().rem_euclid(2.0) == 0.0 && !thing(x, y) { 150 } else { 40 };
+    ctx.frame = Uploader::new()
+        .upload(&ctx.gpu, &grey((0..W * H).map(|i| picture(middle(i).0, middle(i).1)).collect()))
+        .unwrap();
+    let mut of = |window: Option<Mask>, turned: bool, invert: bool| {
+        let window = window.map(|w| Mask { invert: turned, ..w });
+        let one =
+            Secondary { qualifier: None, window, invert, correction: Correction::NEUTRAL, mosaic: 0.0, blur: 0.08 };
+        let secondaries = Some(Arc::new(Secondaries { list: vec![one], ..Default::default() }));
+        let chain = Arc::new(ColourChain { clamp: true, ..Default::default() });
+        ctx.draw(1, |l| {
+            l.colour = Some(LayerColour { chain: chain.clone(), mix: 0.0, secondaries: secondaries.clone() })
+        })
+    };
+    let (is, isnt) = (said(Taken::Subject, &thing), said(Taken::Subject, &not));
+    let ground = of(behind(&not), false, false);
+    let hidden = of(isnt.clone(), false, false);
+    let far = |a: &[[f32; 4]], b: &[[f32; 4]]| a.iter().zip(b).map(|(a, b)| (a[0] - b[0]).abs()).fold(0.0, f32::max);
+    assert!(far(&ground, &hidden) > 0.05, "a ground is not blurred like what is hidden");
+    for (name, got, want) in [
+        ("a thing's window turned round", of(is.clone(), true, false), &ground),
+        ("a thing's correction turned round", of(is.clone(), false, true), &ground),
+        ("both", of(isnt, true, true), &hidden),
+        ("a ground's, both", of(behind(&not), true, true), &ground),
+    ] {
+        assert!(far(&got, want) < 0.002, "{name}: {}", far(&got, want));
+    }
+}
+
 /// The same with a map a quarter of the picture's size, as one of a 4K picture is: its soft edge takes
 /// a part of the thing's own pixels. (The plain blur is brighter by 0.1 at 2 pixels, by 0.4 above.)
 #[test]
@@ -401,6 +493,76 @@ fn what_a_map_hides_is_as_unreadable_as_with_the_plain_blur() {
     }
 }
 
+/// All but what lies between two distances (65 and 98 %) under a blur of 1 %, with writing on plates in front of
+/// them: what is left of it is no more than under the plain blur, at the plates' edges as on all of them.
+/// Blurred for its look, as with one open end, it would be more.
+#[test]
+fn outside_two_distances_writing_in_front_is_hidden() {
+    let Some(mut ctx) = ctx() else { return };
+    // One blur is 3 pixels; the plates are so high and the strokes so wide.
+    const BIG: (u32, u32) = (400, 300);
+    let place = |i: u32| (f64::from(i % BIG.0) + 0.5, f64::from(i / BIG.0) + 0.5);
+    for (high, stroke) in [(8.0, 6.0), (12.0, 6.0), (24.0, 9.0)] {
+        let plate = |x: f64, y: f64| (y.rem_euclid(50.0) - 25.0).abs() < high / 2.0 && (x - 200.0).abs() < 180.0;
+        let lit = |x: f64, y: f64| {
+            let row = high > 2.0 * stroke && y.rem_euclid(50.0) > 25.0;
+            ((x / stroke).floor().rem_euclid(2.0) != 0.0) != row
+        };
+        let mut draw = |other: bool, window: Option<Mask>| {
+            let of = |i| match place(i) {
+                (x, y) if !plate(x, y) => 120,
+                (x, y) if lit(x, y) != other => 220,
+                _ => 60,
+            };
+            let plane = |data: Vec<u8>| Plane { data, width: BIG.0, height: BIG.1, row_bytes: BIG.0 as usize };
+            let all = 0..BIG.0 * BIG.1;
+            let grey = || plane(all.clone().map(|_| 128).collect());
+            let raw = RawColor { space: 1, range: 1, primaries: 1, trc: 1, chroma_location: 1 };
+            let info = ColorInfo::from_raw(raw, false, false, 1080);
+            let planes = vec![plane(all.clone().map(of).collect()), grey(), grey()];
+            let frame = VideoFrame::from_planes(BIG.0, BIG.1, layout_of(Pixel::YUV444P).unwrap(), planes, info);
+            let frame = Uploader::new().upload(&ctx.gpu, &frame).unwrap();
+            let target = Compositor::target(&ctx.gpu, BIG.0, BIG.1).unwrap();
+            let one = Secondary {
+                qualifier: None,
+                window,
+                invert: false,
+                correction: Correction::NEUTRAL,
+                mosaic: 0.0,
+                blur: 0.01,
+            };
+            let secondaries = Some(Arc::new(Secondaries { list: vec![one], ..Default::default() }));
+            let mut layer = Layer::new(&frame, Affine::IDENTITY);
+            layer.colour = Some(LayerColour { chain: Default::default(), mix: 0.0, secondaries });
+            ctx.comp.compose(&ctx.gpu, &target, &[layer]).unwrap();
+            let px = read_texture(&ctx.gpu, &target).unwrap().2;
+            px.as_chunks::<4>().0.iter().map(|p| p[0]).collect::<Vec<f32>>()
+        };
+        let mut left = |window: &dyn Fn() -> Option<Mask>| {
+            let [a, b] = [draw(false, window()), draw(true, window())];
+            let on = (0..BIG.0 * BIG.1).filter(|i| plate(place(*i).0, place(*i).1));
+            let rest: Vec<f32> = on.map(|i| (a[i as usize] - b[i as usize]).abs() / 0.73).collect();
+            [rest.iter().sum::<f32>() / rest.len() as f32, rest.iter().copied().fold(0.0, f32::max)]
+        };
+        let outside = |near_open, far_open| {
+            let data: Vec<f32> =
+                (0..BIG.0 * BIG.1).map(|i| f32::from(u8::from(!plate(place(i).0, place(i).1)))).collect();
+            let taken = Taken::Depth { near_open, far_open };
+            let shape = MaskShape::Map(Some(Arc::new(Coverage::new(BIG.0, BIG.1, &data).unwrap().taking(taken))));
+            Some(Mask { shape, opacity: 1.0, invert: true, ..map(1, 1, 0.0) })
+        };
+        let plain = left(&|| None);
+        let look = left(&|| outside(true, false));
+        assert!(look[0] > plain[0] + 0.02, "{high}, {stroke}: this tells them apart: {look:?} and {plain:?}");
+        for (what, far_open) in [("98", false), ("100", true)] {
+            let now = left(&|| outside(false, far_open));
+            for i in [0, 1] {
+                assert!(now[i] < plain[i] + 0.005, "65 to {what}, {high}, {stroke}: {now:?} is left, not {plain:?}");
+            }
+        }
+    }
+}
+
 /// Nor is it in small parts of a large writing, where the blur has little to go by: the largest rest of the
 /// writing in them, against the plain blur.
 #[test]
@@ -437,7 +599,7 @@ fn a_thin_selection_that_is_turned_round_does_not_glow() {
     ctx.frame = Uploader::new()
         .upload(&ctx.gpu, &grey((0..W * H).map(|i| if away(i) < 12.0 { 240 } else { 40 }).collect()))
         .unwrap();
-    let disc = taking(&|x, y| (x - 48.0).hypot(y - 27.0) < 12.0).map(|m| Mask { opacity: 0.4, ..m });
+    let disc = said(Taken::Subject, &|x, y| (x - 48.0).hypot(y - 27.0) < 12.0).map(|m| Mask { opacity: 0.4, ..m });
     let one = Secondary {
         qualifier: None,
         window: disc,

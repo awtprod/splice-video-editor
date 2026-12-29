@@ -9,7 +9,7 @@ use splice_model::track::Target;
 use splice_model::{ClipId, Project};
 
 use super::schema::{choice, flag, list, number, object, seconds, text, whole};
-use super::tools::{ASKS, Did, Kind, Measure, Offer, Tool, clip_of, these, time_of};
+use super::tools::{ASKS, Did, Kind, Measure, Offer, Tool, clip_name, clip_of, not_hidden, these, time_of};
 use crate::app::SpliceApp;
 use crate::commands::Command;
 use crate::subject::{InFrame, SubjectEdit, Use, Wanted};
@@ -45,7 +45,7 @@ pub fn tools() -> Vec<Tool> {
     vec![Tool {
         name: "magic_mask",
         kind: Kind::Change,
-        about: "Cuts a person or a thing out of a clip and follows it, by clicks on it: to remove, blur, hide or correct the background, or to put text behind it. Look first; click the middle of it, and of each part the outline misses. The answer says where the outline is. When it fits, follow (about a second a frame), then look at several moments, and click where it is wrong.",
+        about: "Cuts a person or a thing out of a clip and follows it, by clicks on it: to remove, blur, hide or correct (grey, darker) all but it, or to put text behind it. Look first; click the middle of it, and of each part the outline misses. The answer says where the outline is. When it fits, follow (about a second a frame), then look at several moments and click where it is wrong.",
         schema: object(
             &[
                 ("clip", text("The clip's id.")),
@@ -60,7 +60,7 @@ pub fn tools() -> Vec<Tool> {
                         "The mask becomes a secondary correction's window (then set_color); without this it cuts the thing out.",
                     ),
                 ),
-                ("text_behind", text("Puts this title behind it.")),
+                ("text_behind", text("A new title's words, put behind it.")),
             ],
             &["clip"],
         ),
@@ -76,7 +76,11 @@ pub fn tools() -> Vec<Tool> {
                 what.push(format!("set {of} by {n} click{}", if n == 1 { "" } else { "s" }));
             }
             what.extend(USES.iter().find(|u| a["use"] == u.0).map(|u| u.0.replace('_', " ")));
-            what.extend(a["text_behind"].as_str().map(|t| format!("put “{}” behind it", super::change::short(t))));
+            what.extend(a["text_behind"].as_str().map(|t| {
+                // (An id that is taken for its words, which is refused.)
+                let title = p.clip(t).map_or(t.to_string(), |c| clip_name(p, c));
+                format!("put “{}” behind it", super::change::short(&title))
+            }));
             what.extend((a["follow"] == true).then(|| {
                 let shows = clip_of(p, &a["clip"]).ok().and_then(|c| Shows::of(p, &c).ok());
                 let long = shows.map(|(s, _)| splice_engine::subject::takes(&s, &[], s.times(None).count()));
@@ -133,6 +137,12 @@ fn magic_mask(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     if let Some(text) = a["text_behind"].as_str() {
         if let Target::Window(_) = target {
             return Err("A title goes behind a clip's own magic mask: leave out use and window.".into());
+        }
+        if let Some(c) = p.clip(text) {
+            let name = clip_name(&p, c);
+            return Err(format!(
+                "text_behind is the words of a new title, not an id. For “{name}”: give its words, then delete it."
+            ));
         }
         let made = app.text_behind(&clip, text)?.ok_or("It could not be done.")?;
         (clip, target, title) = (made.copy, Target::Mask(made.mask), Some(made.title));
@@ -244,7 +254,13 @@ fn told(app: &mut SpliceApp, of: &Wanted) -> Result<String, String> {
     }
     match target {
         Target::Mask(n) => v["mask"] = json!(n),
-        Target::Window(id) => v["window"] = json!(id),
+        Target::Window(id) => {
+            v["window"] = json!(id);
+            let c = app.doc.project().clip(clip).ok_or(gone)?;
+            if splice_engine::secondary::blurs_a_ground(c, id) {
+                v["note"] = json!(not_hidden(&format!("correction {id}")));
+            }
+        }
     }
     Ok(v.to_string())
 }

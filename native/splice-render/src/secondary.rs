@@ -24,6 +24,7 @@ use std::hash::{Hash, Hasher};
 
 use crate::colour::HdrWheels;
 use crate::fx::{MAX_MASKS, MAX_POLYGON_POINTS, Mask};
+use crate::maps::Taken;
 
 /// Secondary corrections a layer has at most.
 pub const MAX_SECONDARIES: usize = 8;
@@ -178,6 +179,13 @@ impl Secondary {
     /// Whether what it selects is hidden.
     pub fn hides(&self) -> bool {
         self.mosaic > 0.0 || self.blur > 0.0
+    }
+
+    /// Whether what it selects is a background, when its window's map takes `taken`: a blur of it is then made for
+    /// its look, and may be read near the outline ([`Taken::is_ground`]).
+    pub fn is_ground(&self, taken: Taken) -> bool {
+        let turned = self.window.as_ref().is_some_and(|w| w.invert) != self.invert;
+        taken.is_ground(turned, self.qualifier.is_some())
     }
 
     /// How much of the pixel `rgb` at `u, v` (0..1 over the picture) is corrected, 0..1.

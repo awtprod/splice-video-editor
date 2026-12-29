@@ -4,6 +4,8 @@
 //! frame of the file a clip shows, or where.
 
 mod common;
+#[path = "common/nested.rs"]
+mod nested;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1125,6 +1127,88 @@ fn a_blurred_background_has_no_glow_round_the_thing() {
     }
 }
 
+/// A background is blurred for its look in a nested sequence too, and not as what is to be hidden.
+#[test]
+fn a_blurred_background_is_the_same_in_a_nested_sequence() {
+    let Some(gpu) = common::gpu() else { return };
+    let f = Film::new("maps-ground-nested");
+    let mut e = f.engine(&gpu);
+    let of = |mask: Value, blur: f64| f.project(window(mask, json!({ "blur": blur })));
+    let depth = |far: f64| with(f.mask(Kind::Depth), json!({"near": 40, "far": far}));
+    // (With a far end that is not open it takes the same, as a thing between two depths: to hide it.)
+    let (ground, hidden) = (of(depth(100.0), 8.0), of(depth(99.9), 8.0));
+    nested::is_the_same(&mut e, &gpu, (&ground, &hidden), "a depth's background");
+    let turned = with(f.mask(Kind::Subject), json!({"invert": true}));
+    let bare = f.project(json!({}));
+    nested::is_the_same(&mut e, &gpu, (&of(turned, 8.0), &bare), "a subject's background");
+    let outside = with(depth(99.0), json!({"invert": true}));
+    nested::is_the_same(&mut e, &gpu, (&of(outside, 8.0), &bare), "outside two distances");
+}
+
+/// Pinned by its corners, or standing in the scene of footage below: the map lies on the clip's own
+/// picture, before the perspective and that footage's lens.
+#[test]
+fn seen_through_a_perspective_it_lies_on_the_thing() {
+    use splice_model::camera::{Camera, Path, Placed, Point, Points, Shot};
+    let Some(gpu) = common::gpu() else { return };
+    let f = Film::new("maps-perspective");
+    let shot = |i: usize| Shot {
+        time: i as i64 * 1_000_000 / 24,
+        turn: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        at: [0.02 * i as f64, 0.0, 0.0],
+        focal: 1.0,
+    };
+    let camera = Camera {
+        id: "beef".into(),
+        file: splice_engine::track::print(&f.path).unwrap(),
+        turns: None,
+        zooms: None,
+        tripod: None,
+        lens: None,
+        aspect: W as f64 / H as f64,
+        bend: -0.1,
+        error: 0.2,
+        fits: 99.0,
+        floor: None,
+        path: Path::new(&(0..FRAMES).map(shot).collect::<Vec<_>>()).unwrap(),
+        points: Points::new(&[Point { at: [0.0, 0.0, 5.0], seen: (0, 1) }]).unwrap(),
+        extra: Default::default(),
+    };
+    let placed = Placed {
+        camera: "beef".into(),
+        position: [0.2, 0.1, 6.0],
+        rotation: [8.0, 40.0, 5.0],
+        size: 6.0,
+        anchor: [0.5, 0.5],
+        extra: Default::default(),
+    };
+    let pinned = json!({"cornerPin": {"x1": 12, "y1": 9, "x2": -6, "y2": 20, "x3": -14, "y3": -8, "x4": 5, "y4": -3},
+        "transform": {"scale": 95, "x": 2, "y": 1, "rotation": 4}});
+    let stands = |own: Value| {
+        let mut p = f.open(json!([
+            with(f.clip(json!({})), json!({"id": "film", "opacity": 0})),
+            with(f.clip(own), json!({"track": 2}))
+        ]));
+        let mut of = |id: &str, change: &dyn Fn(&mut splice_model::schema::Clip)| {
+            let i = p.clips.position(id).unwrap();
+            change(&mut p.clips.make_mut(i));
+        };
+        of("film", &|c| c.camera = Some(Arc::new(camera.clone())));
+        of("c", &|c| c.placed = Some(placed.clone()));
+        p
+    };
+    let mut e = f.engine(&gpu);
+    let flat = draw(&mut e, &gpu, &f.project(json!({})), 17);
+    for (what, of) in [
+        ("pinned", &(|own| f.project(with(pinned.clone(), own))) as &dyn Fn(Value) -> Project),
+        ("in a scene", &stands),
+    ] {
+        assert!(draw(&mut e, &gpu, &of(json!({})), 17) != flat, "{what}: it is seen through a perspective");
+        for (kind, frame) in [(Kind::Subject, 3), (Kind::Depth, 17)] {
+            on_the_disc(&format!("{what}, {kind:?}"), &mut e, &gpu, of, &f.mask(kind), frame);
+        }
+    }
+}
 /// A map that its maker made with another version is out of date, whichever kind it is and whichever
 /// version is the later, and so is one of a maker that nobody knows: no export takes it, and the monitor
 /// says what it shows.

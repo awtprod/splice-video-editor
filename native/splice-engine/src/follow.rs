@@ -120,14 +120,15 @@ fn piece(p: &Project, f: &Follow, frame: i64) -> Option<Piece> {
 /// timeline then: from and to, in order. (Empty too when that is gone for good.)
 pub fn still(p: &Project, c: &Clip, f: &Follow) -> Vec<(Time, Time)> {
     let rate = p.frame_rate;
-    let (first, stop) = (rate.frame_ceil(c.start), rate.frame_ceil(c.end()));
+    let (first, stop) = crate::maps::spans(p, c);
+    let (from, to) = (rate.frames(first).min(c.start), rate.frames(stop).max(c.end()));
     let Some(own) = p.clip(&f.clip) else { return Vec::new() };
-    // (Nearly always it is there all along; this is asked at every redraw.)
-    if own.start <= c.start && c.end() <= own.end() {
+    // (Nearly always it is there all along.)
+    if own.start <= from && to <= own.end() {
         return Vec::new();
     }
     let Some(named) = piece_with(p, own, f.target(), first) else { return Vec::new() };
-    let other = others(p, f, own, |o| about(o, c.start, c.end())).filter_map(|(c, t)| piece_with(p, c, t, first));
+    let other = others(p, f, own, |o| about(o, from, to)).filter_map(|(c, t)| piece_with(p, c, t, first));
     let mut there: Vec<(i64, i64)> = std::iter::once(named).chain(other).map(|p| p.shown.frames).collect();
     there.sort_unstable();
     let mut out = Vec::new();
@@ -156,10 +157,7 @@ pub(crate) fn thing_plan(p: &Project, f: &Follow, frame: i64, deep: usize) -> Op
     let item = c.media_id.as_deref().and_then(|m| p.media_by_id(m));
     let chain = item.map(|m| plan::media_chain(p, m)).unwrap_or_default();
     let finish = crate::finish::at(&c, &chain, local, 0);
-    let follow = c.follow.as_ref().filter(|_| deep < DEEP).and_then(|f| {
-        let thing = thing_plan(p, f, frame, deep + 1)?;
-        Some(Box::new(FollowPlan { what: None, follow: f.clone(), thing, now: None }))
-    });
+    let follow = if deep < DEEP { follow_plan(p, &c, frame, deep + 1) } else { None };
     Some(ThingPlan {
         media,
         time,
@@ -174,6 +172,18 @@ pub(crate) fn thing_plan(p: &Project, f: &Follow, frame: i64, deep: usize) -> Op
         away,
         clip: c.id.clone(),
     })
+}
+
+/// What clip `c` itself follows at a timeline frame.
+fn follow_plan(p: &Project, c: &Clip, frame: i64, deep: usize) -> Option<Box<FollowPlan>> {
+    let f = c.follow.as_ref()?;
+    let thing = thing_plan(p, f, frame, deep)?;
+    Some(Box::new(FollowPlan { what: None, follow: f.clone(), thing, now: None }))
+}
+
+/// The same for who only wants to know where the clip is.
+pub(crate) fn of_clip(p: &Project, c: &Clip, frame: i64) -> Option<Box<FollowPlan>> {
+    follow_plan(p, c, frame, 0)
 }
 
 /// What clip `c` and its masks and windows follow at timeline `time`; `says` is told when something
@@ -204,6 +214,30 @@ pub(crate) fn plans(p: &Project, c: &Clip, time: Time, says: &mut dyn FnMut(&'st
     out
 }
 
+/// Which picture of which file something was tracked in.
+pub(crate) struct Footage<'a> {
+    pub clip: &'a ClipId,
+    pub media: &'a MediaId,
+    pub time: Time,
+    pub pick: Pick,
+    pub stabilize: Option<&'a crate::effects::StabilizePlan>,
+    /// The file as the track names it (nothing: any).
+    pub file: &'a str,
+}
+
+impl ThingPlan {
+    pub(crate) fn footage(&self) -> Footage<'_> {
+        Footage {
+            clip: &self.clip,
+            media: &self.media,
+            time: self.time,
+            pick: self.pick,
+            stabilize: self.stabilize.as_ref(),
+            file: &self.track.file,
+        }
+    }
+}
+
 /// What of a file says where a mask in its picture is: the picture's size, how wide its samples
 /// are, and how it is stabilised at the frame.
 #[derive(Clone, Copy, Debug)]
@@ -214,9 +248,15 @@ pub(crate) struct Seen {
 }
 
 /// A picture's pixels, on the frame's.
-fn on_frame(t: &TransformValues, flip: [bool; 2], seen: &Seen, (w, h): (u32, u32)) -> Affine {
+/// (`moves`: it goes along with something; else it is put to whole pixels, as it is drawn.)
+pub(crate) fn on_frame(t: &TransformValues, flip: [bool; 2], seen: &Seen, (w, h): (u32, u32), moves: bool) -> Affine {
     let (iw, ih) = seen.size;
-    crate::render::mirror(flip, iw, ih).then(moved_affine(iw, ih, seen.par, w, h, t))
+    let map = if moves {
+        moved_affine(iw, ih, seen.par, w, h, t)
+    } else {
+        crate::geometry::layer_affine(iw, ih, seen.par, w, h, t, w, h)
+    };
+    crate::render::mirror(flip, iw, ih).then(map)
 }
 
 /// The size a map gives, and how far it turns (degrees, clockwise) what it does not mirror.
@@ -238,7 +278,7 @@ pub(crate) fn thing(t: &ThingPlan, seen: &Seen, transform: &TransformValues, fra
         [u, v]
     });
     // (In square samples, so that the map only scales, turns and mirrors.)
-    let map = Affine::scale(1.0 / seen.par, 1.0).then(on_frame(transform, t.flip, seen, frame));
+    let map = Affine::scale(1.0 / seen.par, 1.0).then(on_frame(transform, t.flip, seen, frame, true));
     let (px, py) = map.apply(u * w * seen.par, v * h);
     let (large, _) = size_and_turn(&map);
     let side = (mw * aspect * mh).max(1e-12).sqrt() * whole.scale;
@@ -296,13 +336,32 @@ impl LayerPlan {
     pub(crate) fn went(&self) -> Option<Moved> {
         self.follows.iter().find(|f| f.what.is_none()).and_then(|f| f.now)
     }
+
+    /// The footage that says where the layer is, or a mask or window of it: what these follow and the one
+    /// whose scene it stands in, with what those follow in turn. (The one list of it.)
+    pub(crate) fn goes_by(&self) -> Vec<Footage<'_>> {
+        fn along<'a>(mut f: Option<&'a FollowPlan>, out: &mut Vec<Footage<'a>>) {
+            while let Some(FollowPlan { thing, .. }) = f {
+                out.push(thing.footage());
+                f = thing.follow.as_deref();
+            }
+        }
+        let mut out = Vec::new();
+        self.follows.iter().for_each(|f| along(Some(f), &mut out));
+        if let Some(s) = &self.scene {
+            out.push(s.under.footage(&s.file));
+            along(s.under.follow.as_deref(), &mut out);
+        }
+        out
+    }
 }
 
 // ---------------------------------------------------------------- without a renderer: keyframes
 
 /// The files whose tracks are followed, opened once each.
 pub struct Files<'a> {
-    find: &'a dyn Fn(&Media) -> Option<PathBuf>,
+    find: Find<'a>,
+    proxy: Option<Find<'a>>,
     store: Option<crate::stabilize::Store>,
     open: HashMap<PathBuf, Arc<File>>,
     /// The stabilisations read, by file, stream and settings: the first frame and what each is moved by.
@@ -310,6 +369,8 @@ pub struct Files<'a> {
 }
 
 type Held = Arc<(u64, Vec<Affine>)>;
+/// Where the file of a media item is.
+type Find<'a> = &'a dyn Fn(&Media) -> Option<PathBuf>;
 
 struct File {
     size: (u32, u32),
@@ -317,17 +378,28 @@ struct File {
     index: Arc<FrameIndex>,
     start: Time,
     print: String,
+    /// It stands in for the original.
+    proxy: bool,
 }
 
 impl<'a> Files<'a> {
     /// `find`: the original of a media item. `store`: where stabilisations are kept.
-    pub fn new(find: &'a dyn Fn(&Media) -> Option<PathBuf>, store: Option<crate::stabilize::Store>) -> Files<'a> {
-        Files { find, store, open: HashMap::new(), held: HashMap::new() }
+    pub fn new(find: Find<'a>, store: Option<crate::stabilize::Store>) -> Files<'a> {
+        Files { find, proxy: None, store, open: HashMap::new(), held: HashMap::new() }
+    }
+
+    /// Where the original is not here, `find` gives its proxy: that has the same pictures, and what was
+    /// found out about the original counts for it. (For where things are, not for what is measured.)
+    pub fn or_proxies(mut self, find: Find<'a>) -> Files<'a> {
+        self.proxy = Some(find);
+        self
     }
 
     fn file(&mut self, p: &Project, media: &str) -> Result<(PathBuf, Arc<File>), String> {
         let m = p.media_by_id(media).ok_or(GONE)?;
-        let path = (self.find)(m).ok_or_else(|| format!("{} is offline: relink it first.", m.name))?;
+        let own = (self.find)(m);
+        let proxy = own.is_none();
+        let path = own.or_else(|| self.proxy?(m)).ok_or_else(|| format!("{} is offline: relink it first.", m.name))?;
         if let Some(f) = self.open.get(&path) {
             return Ok((path, f.clone()));
         }
@@ -340,23 +412,25 @@ impl<'a> Files<'a> {
             index: decoder.index().clone(),
             start: info.start_offset.to_time_nearest().unwrap_or(Time::ZERO),
             print: crate::track::print(&path).map_err(|e| failed(e.to_string()))?,
+            proxy,
         });
         self.open.insert(path.clone(), file.clone());
         Ok((path, file))
     }
 
-    fn seen(&mut self, p: &Project, t: &ThingPlan) -> Result<Seen, String> {
-        let (path, file) = self.file(p, &t.media)?;
-        if file.print != t.track.file {
-            return Err(crate::track::OTHER_FILE.into());
+    /// `other`: what is said when the file is another than the one `t` names.
+    pub(crate) fn seen(&mut self, p: &Project, t: &Footage<'_>, other: &str) -> Result<Seen, String> {
+        let (path, file) = self.file(p, t.media)?;
+        if !t.file.is_empty() && file.print != t.file && !file.proxy {
+            return Err(other.into());
         }
         let mut seen = Seen { size: file.size, par: file.par, held: None };
-        if let Some(s) = &t.stabilize {
+        if let Some(s) = t.stabilize {
             let key = (path.clone(), s.analysis.clone(), s.settings.key());
             if !self.held.contains_key(&key) {
                 let motion = self.store.as_ref().and_then(|store| store.load(&s.analysis).ok().flatten());
                 let same = |m: &crate::stabilize::Motion| {
-                    crate::stabilize::FileIdentity::of(&path).ok().as_ref() == Some(&m.file)
+                    file.proxy || crate::stabilize::FileIdentity::of(&path).ok().as_ref() == Some(&m.file)
                 };
                 let motion = motion.filter(same).ok_or(crate::stabilize::MISSING)?;
                 let all = crate::stabilize::transforms(&motion, &s.settings, file.size.0, file.size.1);
@@ -369,15 +443,35 @@ impl<'a> Files<'a> {
         Ok(seen)
     }
 
+    /// `own` taken along by what it follows.
+    pub(crate) fn taken(
+        &mut self,
+        p: &Project,
+        own: &TransformValues,
+        follow: Option<&FollowPlan>,
+    ) -> Result<TransformValues, String> {
+        let Some(f) = follow else { return Ok(*own) };
+        let by = f.follow.moved(&self.thing(p, &f.thing)?);
+        Ok(placed(own, &by, (p.width, p.height)))
+    }
+
     fn thing(&mut self, p: &Project, t: &ThingPlan) -> Result<Thing, String> {
-        let transform = match &t.follow {
-            Some(f) => {
-                let by = f.follow.moved(&self.thing(p, &f.thing)?);
-                placed(&t.transform, &by, (p.width, p.height))
-            }
-            None => t.transform,
-        };
-        Ok(thing(t, &self.seen(p, t)?, &transform, (p.width, p.height)))
+        let transform = self.taken(p, &t.transform, t.follow.as_deref())?;
+        Ok(thing(t, &self.seen(p, &t.footage(), crate::track::OTHER_FILE)?, &transform, (p.width, p.height)))
+    }
+
+    /// The pictures of an item's file, and when the first one is.
+    pub(crate) fn pictures(&mut self, p: &Project, media: &str) -> Result<(Arc<FrameIndex>, Time), String> {
+        self.file(p, media).map(|(_, f)| (f.index.clone(), f.start))
+    }
+
+    /// The size of the pictures of a clip's item, and how wide their samples are.
+    pub(crate) fn shape(&mut self, p: &Project, item: &Media) -> Result<((u32, u32), f64), String> {
+        let (root, _) = plan::root_media(p, item).map_err(|e| e.to_string())?;
+        match &root.nested_project {
+            Some(n) => Ok(((n.width, n.height), 1.0)),
+            None => self.file(p, &root.id).map(|(_, f)| (f.size, f.par)),
+        }
     }
 }
 
@@ -391,7 +485,7 @@ pub fn thing_at(p: &Project, f: &Follow, frame: i64, files: &mut Files<'_>) -> R
 }
 
 /// A clip's own place at clip-local `local`, before anything it follows.
-fn own_place(p: &Project, c: &Clip, local: f64) -> TransformValues {
+pub(crate) fn own_place(p: &Project, c: &Clip, local: f64) -> TransformValues {
     if c.kind == ClipKind::Title { plan::title_transform(p, c, local) } else { plan::transform_at(c, local) }
 }
 
@@ -451,14 +545,10 @@ pub fn baked(p: &Project, id: &str, what: Option<Target>, files: &mut Files<'_>)
                 } else if flat {
                     (Affine::IDENTITY, (frame, 1.0))
                 } else {
-                    let (root, _) = plan::root_media(p, item.ok_or(GONE)?).map_err(|e| e.to_string())?;
-                    let size = match &root.nested_project {
-                        Some(n) => ((n.width, n.height), 1.0),
-                        None => files.file(p, &root.id).map(|(_, f)| (f.size, f.par))?,
-                    };
+                    let size = files.shape(p, item.ok_or(GONE)?)?;
                     let flip = c.finish.as_ref().map_or([false; 2], |f| f.flips());
                     let seen = Seen { size: size.0, par: size.1, held: None };
-                    (on_frame(&own, flip, &seen, frame), size)
+                    (on_frame(&own, flip, &seen, frame, true), size)
                 };
                 let pose = in_picture(&by, [drawn.x, drawn.y], &map, size, frame).ok_or(GONE)?;
                 [
@@ -526,13 +616,13 @@ pub fn baked(p: &Project, id: &str, what: Option<Target>, files: &mut Files<'_>)
     Ok(out)
 }
 
-fn key(time: Time, value: f64) -> Keyframe {
+pub(crate) fn key(time: Time, value: f64) -> Keyframe {
     let value = (value * 1e4).round() / 1e4;
     Keyframe { time, value, interp: None, in_handle: None, out_handle: None, ease: None, extra: Default::default() }
 }
 
 /// `list` without what lies within `by` of the straight line between its neighbours.
-fn straightened(list: &[(Time, f64)], by: f64) -> Vec<(Time, f64)> {
+pub(crate) fn straightened(list: &[(Time, f64)], by: f64) -> Vec<(Time, f64)> {
     let mut keep = vec![false; list.len()];
     let mut todo = vec![(0, list.len() - 1)];
     while let Some((a, b)) = todo.pop() {

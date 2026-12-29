@@ -54,6 +54,7 @@ impl Attributes {
             "x" | "y" | "scale" | "rotation" => self.motion,
             "opacity" => self.opacity,
             "volume" | "pan" => self.sound,
+            n if n.starts_with(crate::pin::PREFIX) => self.motion,
             n if PRIMARY_COLOR_KEYS.contains(&n) || n.starts_with(crate::secondary::PREFIX) => self.colour,
             n => {
                 self.effects
@@ -134,6 +135,8 @@ pub fn paste_what_fits(
         if let Some(f) = from_picture {
             if what.motion {
                 c.transform = f.transform.clone();
+                c.placed = f.placed.clone();
+                c.corner_pin = f.corner_pin.clone();
                 c.follow = f.follow.clone();
             }
             if f.kind == ClipKind::Title && c.kind == ClipKind::Title {

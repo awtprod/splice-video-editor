@@ -2,7 +2,7 @@
 //! for both kinds expansion and feather, in the masks' units (fractions of the picture's height).
 //! Done once for a frame and its numbers, on the processor; the renderer only samples it.
 
-use splice_render::maps::Coverage;
+use splice_render::maps::{Coverage, Taken};
 
 use super::{Data, Map, depth_of};
 
@@ -19,6 +19,14 @@ pub struct Take {
 }
 
 impl Take {
+    /// It in the renderer's terms.
+    pub(crate) fn taken(&self) -> Taken {
+        match self.depth {
+            Some([near, far, _]) => Taken::Depth { near_open: near <= 0.0, far_open: far >= 1.0 },
+            None => Taken::Subject,
+        }
+    }
+
     /// It as something to look up by.
     pub(crate) fn key(&self) -> [u32; 5] {
         let [a, b, c] = self.depth.unwrap_or([-1.0; 3]);
@@ -54,7 +62,7 @@ pub fn coverage(map: &Map, take: &Take, aspect: f64) -> Coverage {
             lines(&mut v, Lines::columns(w, h), |l, out| mean(l, part * down, out));
         }
     }
-    Coverage::new(map.width, map.height, &v).expect("a map has a fair size")
+    Coverage::new(map.width, map.height, &v).expect("a map has a fair size").taking(take.taken())
 }
 
 /// The part of a depth from `near` to `far`.
@@ -296,6 +304,24 @@ mod tests {
         let thing = Map { width: W as u32, height: H as u32, data: Data::Depth((0..W * H).map(of).collect()) };
         let none = coverage(&thing, &take(Some([0.0, 0.1, 0.0]), 0.0, 0.0), ASPECT);
         assert_eq!(worst(&none, |_, _| 0.0).0, 0.0);
+    }
+
+    /// The renderer is told what it is: by that it blurs a background for its look and hides the rest.
+    #[test]
+    fn a_coverage_says_what_it_takes() {
+        let depth = |near_open, far_open| Taken::Depth { near_open, far_open };
+        for (range, taken) in [
+            (Some([0.4, 1.0, 0.1]), depth(false, true)),
+            (Some([0.0, 0.4, 0.1]), depth(true, false)),
+            (Some([0.4, 0.7, 0.1]), depth(false, false)),
+            (Some([0.0, 1.0, 0.1]), depth(true, true)),
+            (None, Taken::Subject),
+        ] {
+            let map = if range.is_some() { ramp() } else { subject(|u, _| u) };
+            let of = || coverage(&map, &take(range, 0.0, 0.0), ASPECT);
+            let other = if taken == Taken::Subject { depth(true, true) } else { Taken::Subject };
+            assert!(of() == of().taking(taken) && of() != of().taking(other), "{range:?}");
+        }
     }
 
     #[test]

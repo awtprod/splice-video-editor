@@ -297,6 +297,47 @@ fn a_depth_mask_is_analyzed_drawn_undone_and_exported() {
     assert!(seen(&h).0 > 3000);
 }
 
+/// While the depth of one clip is worked out, the magic mask of another one says so by name, and its buttons
+/// say what they end; they end that.
+#[test]
+fn the_row_of_another_mask_says_what_runs_and_ends_that() {
+    let _serial = serial();
+    let Some((mut h, first, dir)) = opened("maps-another", "depth", Tab::Effects) else { return };
+    let app = h.state_mut();
+    let second = placed(app, &dir.join("walk.mov"));
+    let fx = Effects { masks: Some(vec![made("subject"), made("depth")]), ..Default::default() };
+    app.run(Command::SetFx(second.clone(), Box::new(ClipFx { effects: Some(fx), ..Default::default() }))).unwrap();
+    app.effects.mask = Some(0);
+    settle(&mut h);
+    let begin = |h: &mut App<'_>, clip: &ClipId, n: usize| {
+        HOLD.store(true, Ordering::SeqCst);
+        h.state_mut().run(Command::Map(MapEdit::Make(clip.clone(), Target::Mask(n)))).unwrap();
+        step_until(h, "some frames", |a| a.map_progress().is_some_and(|p| p.0 == 6));
+        (0..3).for_each(|_| h.step());
+    };
+    begin(&mut h, &first, 0);
+    h.get_by_label("Working out the depth in walk.mov at 0:00.0 (mask 1). This one can be worked out after that.");
+    h.get_by_label_contains("6 of 48 frames");
+    assert!(h.query_by_label_contains("Following").is_none(), "nothing is followed");
+    assert!(h.query_by_label("Stop").is_none() && h.query_by_label("Cancel").is_none());
+    h.get_by_label("Cancel working out the depth in walk.mov at 0:00.0 (mask 1)");
+    shoot(&mut h, "maps-09-another");
+    h.get_by_label("Stop working out the depth in walk.mov at 0:00.0 (mask 1)").click();
+    step_until(&mut h, "the end", |a| a.map_progress().is_none());
+    settle(&mut h);
+    h.get_by_label("Follow through the clip for mask 1");
+    assert!(MASK.of(h.state().doc.project().clip(&first).unwrap()).unwrap().map.is_some(), "that one was stopped");
+    // One of the same clip is called that, and its own row has the plain words.
+    begin(&mut h, &second, 0);
+    h.get_by_label("Following… 6 of 48 frames");
+    h.get_by_label("Stop");
+    h.state_mut().effects.mask = Some(1);
+    (0..3).for_each(|_| h.step());
+    h.get_by_label("Following the subject in this clip (mask 1). This one can be worked out after that.");
+    h.get_by_label("Cancel following the subject in this clip (mask 1)").click();
+    step_until(&mut h, "the end", |a| a.map_progress().is_none());
+}
+
 #[test]
 fn it_is_stopped_goes_on_and_is_cancelled() {
     let _serial = serial();

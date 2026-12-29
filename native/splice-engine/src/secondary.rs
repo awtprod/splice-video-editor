@@ -62,6 +62,30 @@ pub fn hides(clip: &Clip) -> bool {
     }) || crate::finish::hides(clip)
 }
 
+/// Whether the blur of a clip's correction `id` is, at some time, made for its look and not to hide what it
+/// selects: of a background worked out of the picture. By the renderer's own rule ([`Secondary::is_ground`]), so
+/// that what is said of it is what is drawn.
+pub fn blurs_a_ground(clip: &Clip, id: u8) -> bool {
+    let Some(s) = model::list(clip).iter().find(|s| s.id == id && s.is_on()) else { return false };
+    if crate::maps::of_window(clip, s, 0.0).is_none() {
+        return false;
+    }
+    // (At every key of what it depends on, and between them: a key may hold until the next.)
+    let end = clip.duration.as_secs_f64();
+    let mut times = vec![0.0, end];
+    for f in ["blur", "window.near", "window.far"] {
+        let keys = clip.keyframes.as_ref().and_then(|k| k.get(&model::key(id, f)));
+        times.extend(keys.into_iter().flatten().map(|k| Point::of(k).time.clamp(0.0, end)));
+    }
+    times.sort_unstable_by(f64::total_cmp);
+    times.dedup();
+    let between: Vec<f64> = times.windows(2).map(|w| (w[0] + w[1]) / 2.0).collect();
+    times.into_iter().chain(between).any(|t| {
+        let drawn = evaluate(clip, s, t).drawn;
+        drawn.blur > 0.0 && crate::maps::of_window(clip, s, t).is_some_and(|m| drawn.is_ground(m.take.taken()))
+    })
+}
+
 /// Whether the picture of `before` at `time` shows a part that `now` hides in it: one that was not
 /// hidden, or not as much, or elsewhere. By what is drawn there, in nested sequences too.
 pub fn hides_more(before: &Project, now: &Project, time: Time) -> bool {
@@ -113,7 +137,8 @@ fn covers((o, w): (&LayerPlan, &SecondaryPlan), (l, s): (&LayerPlan, &SecondaryP
     let follows = |l: &LayerPlan, id: u8| {
         let t = l.tracks.iter().find(|t| t.target == Target::Window(id));
         let map = l.maps.iter().find(|m| m.target == Target::Window(id));
-        (t.map(|t| (t.file.clone(), t.place, t.scale, t.rotation)), map.cloned().map(|m| (m.id, m.take)))
+        let along = l.follows.iter().find(|f| f.what.is_some_and(|w| w.0 == Target::Window(id))).cloned();
+        (t.map(|t| (t.file.clone(), t.place, t.scale, t.rotation)), map.cloned().map(|m| (m.id, m.take)), along)
     };
     let (a, b) = (&w.drawn, &s.drawn);
     let all = a.qualifier.is_none() && a.window.is_none() && !a.invert;
@@ -308,5 +333,64 @@ mod tests {
         assert!((8.0..40.0).contains(&on), "{on}");
         let back = hue(turned([0.6, 0.3, 0.3], -20.0, 1.0));
         assert!((320.0..352.0).contains(&back), "{back}");
+    }
+
+    /// What is said of a blur is what the renderer makes of it, at any time of the clip.
+    #[test]
+    fn a_blur_is_a_backgrounds_by_the_renderers_rule() {
+        use serde_json::{Value, json};
+        let at = |t: f64| Time::from_secs_f64(t).unwrap();
+        let is = |shape: &str, w: Value, own: Value, keys: Value| {
+            let mut window = json!({ "id": "w", "shape": shape });
+            window.as_object_mut().unwrap().extend(w.as_object().unwrap().clone());
+            let mut one = json!({ "id": 1, "window": window, "correction": { "blur": 5 } });
+            one.as_object_mut().unwrap().extend(own.as_object().unwrap().clone());
+            let clip: Clip = serde_json::from_value(json!({
+                "id": "c", "type": "video", "track": 1, "start": Time::ZERO, "duration": at(10.0), "in": Time::ZERO,
+                "color": { "secondaries": [one] }, "keyframes": keys,
+            }))
+            .unwrap();
+            blurs_a_ground(&clip, 1)
+        };
+        let none = || json!({});
+        let key = |f: &str, k: &[(f64, f64)]| {
+            let k: Vec<Value> =
+                k.iter().map(|(t, v)| json!({ "time": at(*t), "value": v, "interp": "hold" })).collect();
+            json!({ model::key(1, f): k })
+        };
+        let far = || json!({ "near": 40 });
+        // At no key: at the first there is no blur yet, at the next the far end has come nearer.
+        let rising = json!([{ "time": at(0.0), "value": 0 }, { "time": at(10.0), "value": 8 }]);
+        let mut between = key("window.far", &[(0.0, 100.0), (5.0, 80.0), (10.0, 80.0)]);
+        between[model::key(1, "blur")] = rising;
+        for (what, got, want) in [
+            ("a subject", is("subject", none(), none(), none()), false),
+            ("all but it", is("subject", json!({ "invert": true }), none(), none()), true),
+            ("the same by the correction", is("subject", none(), json!({ "invert": true }), none()), true),
+            ("behind something", is("depth", far(), none(), none()), true),
+            ("between two", is("depth", json!({ "near": 40, "far": 99 }), none(), none()), false),
+            ("outside two", is("depth", json!({ "near": 65, "far": 98, "invert": true }), none(), none()), false),
+            ("all but what is near", is("depth", json!({ "far": 30, "invert": true }), none(), none()), true),
+            ("everything", is("depth", none(), none(), none()), false),
+            ("a drawn one", is("ellipse", json!({ "invert": true }), none(), none()), false),
+            ("its window is off", is("depth", json!({ "near": 40, "enabled": false }), none(), none()), false),
+            ("it is off", is("depth", far(), json!({ "enabled": false }), none()), false),
+            (
+                "some colours",
+                is("depth", far(), json!({ "qualifier": { "hue": { "low": 80, "high": 100 } } }), none()),
+                false,
+            ),
+            ("no blur", is("depth", far(), json!({ "correction": { "mosaic": 5 } }), none()), false),
+            ("later", is("depth", far(), json!({ "correction": {} }), key("blur", &[(0.0, 0.0), (6.0, 4.0)])), true),
+            ("never", is("depth", far(), none(), key("blur", &[(0.0, 0.0), (6.0, 0.0)])), false),
+            ("between keys", is("depth", far(), none(), between), true),
+            (
+                "for a time",
+                is("depth", far(), none(), key("window.far", &[(0.0, 90.0), (3.0, 100.0), (4.0, 90.0)])),
+                true,
+            ),
+        ] {
+            assert_eq!(got, want, "{what}");
+        }
     }
 }

@@ -449,6 +449,9 @@ pub struct SpliceApp {
     pub hidden: crate::finish_ui::Hidden,
     pub following: crate::following::FollowPanel,
     pub tracking: Box<crate::tracking::TrackingPanel>,
+    pub camera: Box<crate::camera::CameraPanel>,
+    /// The corner pin's group and its handles.
+    pub pin: Box<crate::pin_ui::PinPanel>,
     pub maps: crate::maps_ui::MapsPanel,
     pub depth: crate::depth::DepthPanel,
     pub subject: crate::subject::SubjectPanel,
@@ -668,6 +671,8 @@ impl SpliceApp {
             hidden: Default::default(),
             following: Default::default(),
             tracking: Default::default(),
+            camera: Default::default(),
+            pin: Default::default(),
             maps: Default::default(),
             depth: Default::default(),
             subject: Default::default(),
@@ -889,6 +894,8 @@ impl SpliceApp {
         self.secondaries.let_go();
         self.raw.let_go();
         self.tracking.forget();
+        self.camera.forget();
+        self.pin.forget();
         self.maps.forget();
         self.depth.forget();
         self.subject.forget();
@@ -1608,6 +1615,8 @@ impl SpliceApp {
         self.handle_keys(&ctx);
         self.run_pending();
         self.take_tracking(&ctx);
+        self.take_camera(&ctx);
+        self.take_pin(&ctx);
         self.take_map(&ctx);
         self.take_subject(&ctx);
         self.denoise_housekeeping(&ctx);

@@ -275,6 +275,29 @@ fn an_export_names_the_clips_whose_noise_is_not_measured() {
     assert!(said("f:15-f:20").is_empty(), "the clip in the range has its own");
 }
 
+/// Corners that stand still where the surface was not found are said, for a movie and for one frame.
+#[test]
+fn an_export_says_that_corners_do_not_go_along() {
+    let dir = tm::scratch("cli-still");
+    let mut v = project(&source(&dir, 1), 1.0);
+    let key = |t: f64, v: f64| json!({"time": t, "value": v, "interp": "hold"});
+    v["clips"][0]["keyframes"] = json!({"pin.x1": [key(0.0, 5.0)], "pin.found": [key(0.0, 1.0), key(0.4, 0.0)]});
+    let p = write(&dir, "p.json", &v);
+    let said = |args: &[&str]| {
+        let o = splice(args);
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(o.status.success(), "{err}");
+        err.contains("its corners do not go along")
+    };
+    let (movie, frame) = (s(&dir.join("o.mov")), s(&dir.join("f.png")));
+    for (range, at, still) in [("f:0-f:10", "f:9", false), ("f:5-f:15", "f:10", true)] {
+        let _ = std::fs::remove_file(&movie);
+        assert_eq!(said(&["export", &s(&p), &movie, "--codec", "prores_proxy", "--range", range]), still, "{range}");
+        let _ = std::fs::remove_file(&frame);
+        assert_eq!(said(&["render-frame", &s(&p), &frame, "--at", at]), still, "{at}");
+    }
+}
+
 /// A report never takes the exported file's place, by any name; refused before rendering.
 #[test]
 fn a_report_is_never_the_exported_file() {

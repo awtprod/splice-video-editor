@@ -420,6 +420,9 @@ impl SpliceApp {
             say("This correction is switched off: nothing is hidden.", true);
             return;
         }
+        if splice_engine::secondary::blurs_a_ground(c, s.id) {
+            say(crate::maps_ui::FOR_ITS_LOOK, false);
+        }
         if s.qualifier.is_some() {
             say(
                 "Only the selected colours are hidden. For a face use a window alone: eyes and hair have other colours.",

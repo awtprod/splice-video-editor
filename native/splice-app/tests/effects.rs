@@ -520,6 +520,8 @@ fn stabilisation_analyses_in_the_background_cancels_finishes_and_is_reused_after
     }
     assert_eq!(h.state().doc.editor.undo_depth(), depth, "the project did not change");
     // Tripod mode and smoothing: edits of the settings, not new analyses.
+    h.get_by_label("Tripod").scroll_to_me();
+    (0..4).for_each(|_| h.step());
     h.get_by_label("Tripod").click();
     h.step();
     h.step();

@@ -9,7 +9,7 @@ use std::sync::mpsc::Receiver;
 
 use serde_json::{Value, json};
 use splice_model::schema::{Clip, ClipKind, MediaKind, TrackKind, TrackRef, Transition};
-use splice_model::{ClipId, MediaId, Time, ValidProject};
+use splice_model::{ClipId, MediaId, Time, ValidProject, secondary};
 
 use super::eyes::Seen;
 use super::schema;
@@ -91,6 +91,10 @@ pub enum Measure {
     Multicam,
     /// Where a thing goes in the picture ([`crate::tracking`]).
     Track,
+    /// How a clip's camera moved ([`crate::camera`]).
+    Camera,
+    /// Where a surface goes that corners are pinned to ([`crate::pin_ui`]).
+    Pin,
     /// What is said, or a model for that is fetched ([`crate::speech`]).
     Speech,
     /// How far away everything in a clip is ([`crate::depth`]).
@@ -113,6 +117,7 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     let mut all = super::look::tools();
     all.extend(super::change::tools());
     all.extend(super::gaps::tools());
+    all.extend(super::camera::tools());
     all.extend(super::files::tools());
     all.extend(super::projects::tools());
     all.extend(super::deliver::tools());
@@ -183,7 +188,7 @@ pub(crate) fn always_asked(app: &SpliceApp, tool: &Tool, a: &Value) -> bool {
     users_own(app, tool, a)
         || tool.name == "set_track" && a["ripples"].as_bool().is_some_and(ripples)
         || tool.name == "render_queue" && super::deliver::about_kept(app, a)
-        // (To what is hidden and would be seen, only the user can agree.)
+        // (To what is not as it was meant, or hidden and would be seen, only the user can agree.)
         || a["lost_agreed"] == true
 }
 
@@ -282,6 +287,7 @@ pub fn run(app: &mut SpliceApp, tool: &Tool, args: &Value) -> Result<Did, String
     app.doc.editor.selected = selected.filter(|id| app.selection.contains(id));
     if let Ok(Did::Said(said)) = &mut did {
         let note = app.status.as_ref().map(|s| without_folders(&s.text));
+        let note = [note, for_its_look(&before, &now)].into_iter().flatten().reduce(|a, b| format!("{a} {b}"));
         *said = outcome(&before, &now, std::mem::take(said), note);
     }
     app.status = app.status.take().or(status);
@@ -350,6 +356,30 @@ pub(super) fn outcome(before: &ValidProject, now: &ValidProject, said: String, n
     out.to_string()
 }
 
+/// What is said of corrections whose blur a change has made one of a background: asked to hide somebody, the
+/// assistant must not say that they are hidden.
+fn for_its_look(before: &ValidProject, now: &ValidProject) -> Option<String> {
+    let mut which = Vec::new();
+    for c in before_and_after(before, now).1 {
+        let was = before.clip(&c.id);
+        for s in secondary::list(c).iter().filter(|s| splice_engine::secondary::blurs_a_ground(c, s.id)) {
+            let old = was.filter(|w| splice_engine::secondary::blurs_a_ground(w, s.id));
+            if old.and_then(|w| secondary::find(w, s.id)).is_none_or(|o| o.correction != s.correction) {
+                which.push(format!("correction {} of {}", s.id, c.id));
+            }
+        }
+    }
+    (!which.is_empty()).then(|| not_hidden(&first_of(which, 5).join(", ")))
+}
+
+/// That the blur of `which` hides nobody.
+pub(super) fn not_hidden(which: &str) -> String {
+    format!(
+        "Blurred as a background, for its look: {which}. That hides nobody. To hide a person or a thing, use \
+         mosaic instead of blur, or a drawn window over it."
+    )
+}
+
 fn before_and_after<'a>(before: &ValidProject, now: &'a ValidProject) -> (Vec<ClipId>, Vec<&'a Clip>) {
     let gone = before.clips.iter().filter(|c| now.clip(&c.id).is_none()).map(|c| c.id.clone()).collect();
     let mut made: Vec<&Clip> = now
@@ -368,7 +398,7 @@ pub fn secs(t: Time) -> f64 {
 }
 
 /// What a clip is called.
-pub fn clip_name(p: &ValidProject, c: &Clip) -> String {
+pub fn clip_name(p: &splice_model::Project, c: &Clip) -> String {
     let title = c.title.clone().filter(|t| !t.trim().is_empty());
     let name = title.or_else(|| p.media_of(c).map(|m| m.name.clone())).unwrap_or_else(|| "clip".into());
     let line = one_line(&name);
@@ -422,7 +452,8 @@ pub fn clip_row(p: &ValidProject, c: &Clip) -> Value {
     if !has.is_empty() {
         v["has"] = json!(has);
     }
-    let moving: Vec<&String> = c.keyframes.iter().flat_map(|k| k.keys()).collect();
+    let told = |k: &&String| k.as_str() != splice_model::pin::FOUND;
+    let moving: Vec<&String> = c.keyframes.iter().flat_map(|k| k.keys()).filter(told).collect();
     if !moving.is_empty() {
         v["keyframed"] = json!(moving);
     }
@@ -627,6 +658,23 @@ pub fn offered(c: &Command) -> Offer {
         Command::CancelAnalysis(_) => ENDS,
         Command::Key { .. } => Tool("set_keyframes"),
         Command::Follow(_) => Tool("follow_track"),
+        Command::Camera(e) => {
+            use crate::camera::CameraEdit;
+            match e {
+                CameraEdit::Track { .. } | CameraEdit::Moved(_) | CameraEdit::Delete(_) | CameraEdit::Floor { .. } => {
+                    Tool("track_camera")
+                }
+                CameraEdit::Place { .. } | CameraEdit::Set(..) | CameraEdit::Take(_) => Tool("place_in_scene"),
+                CameraEdit::Stop => ENDS,
+            }
+        }
+        Command::Pin(e) => {
+            use crate::pin_ui::PinEdit;
+            match e {
+                PinEdit::Put { .. } | PinEdit::Follow { .. } => Tool("corner_pin"),
+                PinEdit::Stop => ENDS,
+            }
+        }
         Command::Track(_) => Tool("track_motion"),
         Command::Map(MapEdit::Stop | MapEdit::Cancel) => ENDS,
         Command::Map(MapEdit::Make(..)) | Command::Depth(_) => Tool("depth_mask"),
@@ -794,7 +842,7 @@ mod tests {
                 "Files ShowAutomation SourceSeek SetTargets PickSecondary PickKey PickNeutral SelectTransition \
                  TrimMode TrimCycle TrimBy TrimNext",
                 "Show Close SaveProjectAs Import SequenceSettings",
-                "CancelAnalysis Map Stop Cancel StopBalance Cancel",
+                "CancelAnalysis Stop Stop Map Stop Cancel StopBalance Cancel",
             ]
         );
     }

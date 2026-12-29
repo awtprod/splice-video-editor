@@ -23,10 +23,11 @@ use splice_app::export::{ExportSettings, Span};
 use splice_app::keymap::Action;
 use splice_app::program::Drawn;
 use splice_app::subject::{SubjectEdit, Use};
-use splice_engine::maps::{Data, Made, Map, Maps};
+use splice_engine::maps::{Data, Made, Map, Maps, click_time};
 use splice_engine::subject::{Asked, Finder, Outlined, about};
 use splice_model::edit::clipboard::PasteMode;
 use splice_model::edit::ops::PlaceMode;
+use splice_model::maps::Click;
 use splice_model::schema::{Clip, ClipKind, Mask};
 use splice_model::track::Target;
 use splice_model::{ClipId, FrameRate, Time};
@@ -36,6 +37,8 @@ type App<'a> = Harness<'a, SpliceApp>;
 
 const MASK: Target = Target::Mask(0);
 const FRAMES: usize = 48;
+/// So long the playhead rests before the picture under it is looked at (the application's).
+const RESTS: Duration = Duration::from_millis(250);
 
 /// The following waits after ten frames.
 static HOLD: AtomicBool = AtomicBool::new(false);
@@ -176,6 +179,13 @@ fn click_in(h: &mut App<'_>, (x, y): (f32, f32), modifiers: Modifiers) {
         h.event_modifiers(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers }, modifiers);
         h.step();
     }
+    settle(h);
+}
+
+/// Long enough for the picture under the playhead to be looked at ahead, if it is to be.
+fn rested(h: &mut App<'_>) {
+    let until = Instant::now() + 2 * RESTS;
+    step_until(h, "the playhead to rest", |_| Instant::now() > until);
     settle(h);
 }
 
@@ -446,6 +456,7 @@ fn the_monitor_goes_along_until_the_user_goes_elsewhere() {
         HOLD.store(false, Ordering::SeqCst);
         step_until(h, "the thing to be followed", |a| a.map_progress().is_none());
         settle(h);
+        rested(h);
     };
     // Frame 5 was clicked in: ten more are 0 to 10.
     let looks = LOOKS.load(Ordering::SeqCst);
@@ -464,6 +475,31 @@ fn the_monitor_goes_along_until_the_user_goes_elsewhere() {
     h.state_mut().run(Command::Seek(rate().frames(30))).unwrap();
     end(&mut h);
     assert_eq!(h.state().doc.editor.time, rate().frames(30));
+}
+
+/// The outline of a click has looked at its frame: it is not looked at again when the playhead rests there. And
+/// the tool that is taken anew has nothing to look at there: the next frame is looked at when the playhead rests.
+#[test]
+fn a_frame_that_was_clicked_in_is_not_looked_at_ahead() {
+    let _serial = serial();
+    let Some((mut h, clip)) = opened("subject-once", true) else { return };
+    run(&mut h, SubjectEdit::Mask(clip.clone()));
+    // (No frame of the window between the two: the playhead has not rested there before the click.)
+    h.state_mut().run(Command::Seek(rate().frames(5))).unwrap();
+    let time = click_time((rate().frames(5), false));
+    let click = Click { time, x: 30.0, y: 50.0, keep: true, ..Default::default() };
+    run(&mut h, SubjectEdit::Click(clip.clone(), MASK, vec![click]));
+    let looks = LOOKS.load(Ordering::SeqCst);
+    rested(&mut h);
+    assert_eq!(LOOKS.load(Ordering::SeqCst), looks, "the click has looked at it");
+    run(&mut h, SubjectEdit::Tool(None));
+    run(&mut h, SubjectEdit::Tool(Some((clip.clone(), MASK))));
+    rested(&mut h);
+    assert_eq!(LOOKS.load(Ordering::SeqCst), looks, "nor is it when the tool is taken again");
+    let went = Instant::now();
+    h.state_mut().run(Command::Seek(rate().frames(8))).unwrap();
+    step_until(&mut h, "the next one to be looked at", |_| LOOKS.load(Ordering::SeqCst) > looks);
+    assert!(went.elapsed() >= RESTS, "after {:?}, on the way past it", went.elapsed());
 }
 
 #[test]
@@ -495,6 +531,8 @@ fn what_is_round_it_is_blurred_hidden_or_graded() {
         );
         let own = s.correction.clone().unwrap();
         assert_eq!((own.blur, own.mosaic), (blur, mosaic));
+        let said = "Blurred as a background, for its look. To hide something, use Mosaic or draw a window over it.";
+        assert_eq!(h.query_by_label(said).is_some(), how == Use::Blur, "{label}: its row says what the blur is for");
         assert!(h.state().secondaries.open == Some(s.id) && h.state().subject.in_hand().is_none());
         shoot(&mut h, &format!("subject-05-{}", label.split(' ').next().unwrap().to_lowercase()));
         // The clip is whole again: the disc is as it was, and what is round it there, changed or not.
@@ -546,6 +584,11 @@ fn a_title_goes_behind_it_in_one_step() {
     let title = p.clips.iter().find(|c| c.kind == ClipKind::Title).unwrap().clone();
     let copy = p.clips.iter().find(|c| c.kind == ClipKind::Video && c.id != clip).unwrap().clone();
     assert!(title.track.index() < copy.track.index() && clip_of(&h, &clip).track.index() < title.track.index());
+    // (Asked for by its id, the assistant would write that id behind it. The user reads the title's words.)
+    let of = json!({ "clip": copy.id, "clicks": [{ "x": 27, "y": 50, "at": 0 }], "text_behind": title.id });
+    let tool = splice_app::agent::tools::named("magic_mask").unwrap();
+    let says = (tool.says)(&p, &of);
+    assert!(says.contains("put “HELLO WORLD” behind it") && !says.contains(title.id.as_str()), "{says}");
     // Nothing was clicked on yet: the tool is there for the copy.
     assert_eq!(h.state().subject.in_hand(), Some((&copy.id, MASK)));
     shoot(&mut h, "subject-07-behind-click");
@@ -712,6 +755,7 @@ fn the_assistant_makes_one_by_what_it_sees() {
         ("magic_mask", corrected),
         ("magic_mask", json!({ "clip": id, "text_behind": "HELLO", "window": 1 })),
         ("magic_mask", json!({ "clip": id, "clicks": [{ "x": 27, "y": 50, "at": 0 }], "text_behind": "HELLO" })),
+        ("magic_mask", json!({ "clip": id, "clicks": [{ "x": 27, "y": 50, "at": 0 }], "text_behind": id })),
     ];
     let mut says: Vec<Says> = script.into_iter().map(|c| Says::Answer("", vec![c])).collect();
     says.push(Says::Answer("Done.", vec![]));
@@ -744,6 +788,9 @@ fn the_assistant_makes_one_by_what_it_sees() {
     let whole = did(&stand, 5, 0);
     assert!(whole.contains("all of the clip") && whole.contains("in 8 of these frames, at 1.67 to 1.96 s"), "{whole}");
     assert!(did(&stand, 6, 0).contains("\"window\":1"), "{}", did(&stand, 6, 0));
+    for (n, is) in [(5, false), (6, true), (9, true)] {
+        assert_eq!(did(&stand, n, 0).contains("That hides nobody"), is, "{n}: {}", did(&stand, n, 0));
+    }
     refused(7, "the window of correction 1: give window");
     refused(8, "leave use out");
     did(&stand, 9, 0);
@@ -758,6 +805,7 @@ fn the_assistant_makes_one_by_what_it_sees() {
     assert_eq!(MADE.load(Ordering::SeqCst), FRAMES - 1);
     let title = h.state().doc.project().clips.iter().find(|c| c.kind == ClipKind::Title).unwrap().id.clone();
     assert!(did(&stand, 12, 0).contains(&format!("\"title\":\"{title}\"")), "{}", did(&stand, 12, 0));
+    refused(13, "is the words of a new title, not an id");
     assert_eq!(steps(&h), before + 1, "one request is one step");
 }
 
@@ -871,7 +919,7 @@ fn where_it_was_lost_is_said_and_an_export_that_would_show_it_asks() {
     settle(&mut h);
     // Once is enough for this map; another click makes another one.
     assert_eq!(export(&mut h, &dir), Ok(()));
-    let at = splice_model::maps::Click { time: 0, x: 25.0, y: 52.0, keep: true, ..Default::default() };
+    let at = Click { time: 0, x: 25.0, y: 52.0, keep: true, ..Default::default() };
     run(&mut h, SubjectEdit::Click(clip.clone(), MASK, vec![at]));
     run(&mut h, SubjectEdit::Follow(clip.clone(), MASK));
     step_until(&mut h, "the thing to be followed", |a| a.map_progress().is_none());
@@ -895,6 +943,126 @@ fn lost_there<'a>(name: &str) -> Option<(App<'a>, ClipId, Value)> {
     run(&mut h, SubjectEdit::Tool(None));
     let mask = serde_json::to_value(mask(&h, &clip)).unwrap();
     Some((h, clip, mask))
+}
+
+/// What a magic mask lost and what lost its place are one question: one dialog with one list, and one yes. Each
+/// yes keeps its own rule: the mask's is to the frames and kept with the map, the other to what was said since
+/// Export was last pressed. Where a map is missing nothing can be agreed to, and both are named. The assistant's
+/// question to the user has the same list.
+#[test]
+fn what_was_lost_and_what_lost_its_place_are_one_question() {
+    use splice_app::dialogs::Dialog;
+    use splice_engine::subject::LIKE_THIS;
+    let _serial = serial();
+    let Some((mut h, clip, mask)) = lost_there("subject-both") else { return };
+    let dir = common::scratch("subject-both-out");
+    let hides = |on: bool| {
+        let mut m = mask.clone();
+        m["invert"] = on.into();
+        json!({ "effects": { "masks": [m] } })
+    };
+    change(&mut h, &clip, hides(true));
+    // Three titles: one whose scene is gone, one whose corners cross, one whose corners stand still.
+    let titles = ["The sign", "The screen", "The road"].map(|text| {
+        let made = common::stand::call(h.state_mut(), "add_title", json!({ "text": text, "at": 0.0, "length": 2.0 }));
+        ClipId::from(made["clips"][0]["id"].as_str().unwrap())
+    });
+    let placed =
+        json!({ "camera": "gone", "position": [0, 0, 5], "rotation": [0, 0, 0], "size": 2, "anchor": [0.5, 0.5] });
+    let key = |frame: i64, v: f64| json!({ "time": rate().frames(frame), "value": v });
+    let still =
+        json!({ "pin.found": [key(0, 1.0), key(12, 0.0), key(24, 1.0)], "pin.x1": [key(0, 0.0), key(24, 5.0)] });
+    change(&mut h, &titles[0], json!({ "placed": placed }));
+    change(&mut h, &titles[1], json!({ "cornerPin": { "x1": 150, "y1": 150 } }));
+    change(&mut h, &titles[2], json!({ "cornerPin": { "x1": 0 }, "keyframes": still }));
+    settle(&mut h);
+    const LOST: &str = "was not found in 18 frames";
+    const LEFT: [&str; 3] = ["the scene this stands in is gone", "corners cross each other", "corners do not go along"];
+    let left = |why: &str| LEFT.iter().filter(|l| why.matches(**l).count() == 1).count();
+    // (The mask's first, each once, and one question at the end.)
+    let both = |why: &str| {
+        why.find(LOST).is_some_and(|at| at < why.find(LEFT[0]).unwrap_or(0))
+            && left(why) == 3
+            && why.ends_with(LIKE_THIS)
+            && why.matches(LIKE_THIS).count() == 1
+    };
+
+    let mut s = ExportSettings::new("both", &dir);
+    (s.path, s.mixdown) = (dir.join("both.mov"), splice_app::export::Mixdown::None);
+    h.state_mut().dialog = Some(Dialog::Export(Box::new(s), None));
+    (0..3).for_each(|_| h.step());
+    let click = |h: &mut App<'_>, label: &str| {
+        h.get_by_role_and_label(egui::accesskit::Role::Button, label).click();
+        (0..3).for_each(|_| h.step());
+    };
+    let said = |h: &App<'_>| match &h.state().dialog {
+        Some(Dialog::Export(_, Some(why))) => why.clone(),
+        _ => String::new(),
+    };
+    // While another mask's map is missing it is refused, and what is asked when it is there is said with it.
+    let mut masks = hides(true);
+    masks["effects"]["masks"].as_array_mut().unwrap().push(json!({ "shape": "depth" }));
+    change(&mut h, &clip, masks);
+    click(&mut h, "Export");
+    let why = said(&h);
+    assert!(why.contains("press Analyze") && why.contains(LOST) && left(&why) == 3, "{why}");
+    assert!(why.matches("When that is there").count() == 1 && !why.contains(LIKE_THIS), "{why}");
+    assert!(h.query_by_label("Export like this").is_none(), "a yes would not be enough");
+    // (Also where no other mask asks anything.)
+    change(&mut h, &clip, json!({ "effects": { "masks": [{ "shape": "depth" }] } }));
+    click(&mut h, "Export");
+    let why = said(&h);
+    assert!(why.contains("press Analyze") && !why.contains(LOST) && left(&why) == 3, "{why}");
+    assert!(why.matches("When that is there").count() == 1 && !why.contains(LIKE_THIS), "{why}");
+    change(&mut h, &clip, hides(true));
+    click(&mut h, "Export");
+    assert!(both(&said(&h)), "{}", said(&h));
+    // (A line for each, and the question by itself.)
+    let why = said(&h);
+    assert!(why.lines().count() == 5 && why.lines().all(|l| h.query_by_label(l).is_some()), "{why}");
+    shoot(&mut h, "subject-20-one-question");
+    // Something else crosses its corners before the yes: that is new, and what the mask lost is agreed to.
+    change(&mut h, &titles[0], json!({ "cornerPin": { "x1": 150, "y1": 150 } }));
+    click(&mut h, "Export like this");
+    let why = said(&h);
+    assert!(why.ends_with(LIKE_THIS) && !why.contains(LOST) && why.matches(LEFT[1]).count() == 2, "{why}");
+    click(&mut h, "Export like this");
+    step_until(&mut h, "the export", |a| a.queue.unfinished() == 0 && a.export.is_none());
+    assert!(dir.join("both.mov").exists());
+    h.state_mut().dialog = None;
+    // The next export asks about what lost its place again; the mask's yes is kept with the map.
+    let why = export(&mut h, &dir).unwrap_err();
+    assert!(!why.contains(LOST) && why.contains(LEFT[1]) && why.ends_with(LIKE_THIS), "{why}");
+
+    // The assistant: whatever its user has said about changes, they are asked, with the whole list. (As if the
+    // map had been made again, before each.)
+    change(&mut h, &titles[0], json!({ "placed": placed, "cornerPin": null }));
+    let map = h.state_mut().shared_maps().root().join(mask["map"]["id"].as_str().unwrap());
+    let unsay = || {
+        let all = std::fs::read_dir(&map).unwrap().map(|e| e.unwrap().path());
+        let said = all.filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("agreed-"));
+        said.map(|p| std::fs::remove_file(p).unwrap()).count()
+    };
+    let film = json!({ "path": dir.join("chat.mov"), "format": "prores", "lost_agreed": true });
+    let retry = json!({ "action": "retry", "lost_agreed": true });
+    let says = |call: (&'static str, Value)| [Says::Answer("", vec![call]), Says::Answer("Done.", vec![])];
+    let stand = Stand::start(
+        Form::Claude,
+        [says(("export_video", film)), says(("render_queue", retry))].into_iter().flatten().collect(),
+    );
+    talk_to(h.state_mut(), &stand, Form::Claude);
+    h.state_mut().prefs.assistant.at_once = true;
+    for (n, ask) in ["Export it.", "Again."].into_iter().enumerate() {
+        assert_eq!(unsay(), 1);
+        let asked = common::stand::asks(&mut h, ask);
+        assert!(asked.len() == 1 && asked[0].contains(LOST) && left(&asked[0]) == 3, "{asked:?}");
+        assert_eq!(asked[0].matches("something in it was lost").count(), 1, "{asked:?}");
+        did(&stand, 2 * n, 0);
+        step_until(&mut h, "the export", |a| a.queue.unfinished() == 0 && a.export.is_none());
+        assert!(dir.join("chat.mov").exists());
+        std::fs::remove_file(dir.join("chat.mov")).unwrap();
+        h.state_mut().queue.jobs.last_mut().unwrap().state = splice_app::queue::State::Cancelled;
+    }
 }
 
 /// Whether a mask hides the thing and shows it when it is lost is decided by what is drawn: every way in which

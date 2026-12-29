@@ -202,10 +202,39 @@ fn every_field() -> Clip {
         audio_stream: Some(json!(1)),
         nested_sequence: Some(json!("s1")),
         follow: serde_json::from_value(json!({"clip": "c", "mask": 0, "home": [0.5, 0.5, 0.2, 0]})).unwrap(),
+        camera: Some(Arc::new(camera())),
+        placed: serde_json::from_value(
+            json!({"camera": "beef", "position": [0, 0, 5], "rotation": [0, 0, 0], "size": 3, "anchor": [0.5, 0.5]}),
+        )
+        .unwrap(),
+        corner_pin: serde_json::from_value(json!({"x1": 5, "y3": -4})).unwrap(),
         premiere_track: Some(json!(0)),
         premiere_index: Some(json!(0)),
         native_time_remap: Some(json!(true)),
         extra: object(json!({"nativeUnsupported": true})),
+    }
+}
+
+/// A tracked camera of two frames and one point.
+fn camera() -> splice_model::camera::Camera {
+    use splice_model::camera::{Camera, Path, Point, Points, Shot};
+    let shot =
+        |time| Shot { time, turn: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], at: [0.0; 3], focal: 1.0 };
+    Camera {
+        id: "beef".into(),
+        file: "1-2-3".into(),
+        turns: None,
+        zooms: None,
+        tripod: None,
+        lens: None,
+        aspect: 1.5,
+        bend: 0.0,
+        error: 0.3,
+        fits: 90.0,
+        floor: None,
+        path: Path::new(&[shot(0), shot(40_000)]).unwrap(),
+        points: Points::new(&[Point { at: [0.0, 0.0, 9.0], seen: (0, 40_000) }]).unwrap(),
+        extra: Extra::new(),
     }
 }
 

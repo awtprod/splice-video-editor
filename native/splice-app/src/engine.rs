@@ -804,7 +804,7 @@ pub fn drawn_from(report: &FrameReport) -> Drawn {
         .notices
         .iter()
         .filter_map(|n| match &n.kind {
-            NoticeKind::Warning(w) if n.clip.is_some() => Some(w.clone()),
+            NoticeKind::Warning(w) | NoticeKind::Adrift(w) if n.clip.is_some() => Some(w.clone()),
             _ => None,
         })
         .collect();
@@ -1318,6 +1318,20 @@ mod tests {
             tries += 1;
         }
         assert_eq!(tries, 3);
+    }
+
+    /// A frame of which nothing is drawn says why, also when that is that the clip lost its place.
+    #[test]
+    fn a_picture_that_lost_its_place_is_not_a_gap() {
+        let of = |clip: Option<&str>, kind: NoticeKind| {
+            let notices = vec![splice_engine::Notice { clip: clip.map(Into::into), kind }];
+            drawn_from(&FrameReport { notices, ..Default::default() })
+        };
+        let why = || "its corners give no picture".to_string();
+        for kind in [NoticeKind::Adrift(why()), NoticeKind::Warning(why())] {
+            assert!(matches!(of(Some("c"), kind.clone()), Drawn::Unavailable(w) if w == why()), "{kind:?}");
+            assert!(matches!(of(None, kind), Drawn::Black));
+        }
     }
 
     /// A software GPU, and the lock that lets one test at a time have one (see splice-render's

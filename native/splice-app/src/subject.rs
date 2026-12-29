@@ -253,6 +253,8 @@ struct Looking {
     since: Instant,
     found: Receiver<Result<Outlined, String>>,
     id: String,
+    /// The clip and the time of its file.
+    of: (ClipId, i64),
 }
 
 struct Tint {
@@ -594,7 +596,7 @@ impl SpliceApp {
         let id = engine::about(&asked.clicks, &asked.file).id();
         let (tell, found) = channel();
         self.ask(move |finder| drop(tell.send(finder.outline(&asked, time))))?;
-        self.subject.looking = Some(Looking { since: Instant::now(), found, id });
+        self.subject.looking = Some(Looking { since: Instant::now(), found, id, of: (clip.clone(), time) });
         Ok(())
     }
 
@@ -636,7 +638,11 @@ impl SpliceApp {
             Err(TryRecvError::Empty) => return,
         };
         log::info!("magic mask: an outline {:.2} s after the click", l.since.elapsed().as_secs_f64());
-        let id = self.subject.looking.take().map(|l| l.id).unwrap_or_default();
+        let Some(Looking { id, of, .. }) = self.subject.looking.take() else { return };
+        // (Its picture was looked at for that: not once more when the playhead rests there.)
+        if found.is_ok() && self.subject_time(&of.0).map(click_time) == Some(of.1) {
+            self.subject.ahead = Some(of);
+        }
         match found {
             Ok(one) => self.subject.part = (!one.kept).then_some((id, one.frame, one.map)),
             // (The assistant tells its own.)
@@ -704,7 +710,11 @@ impl SpliceApp {
         let Some(t) = self.subject_time(&tool.clip).map(click_time) else { return };
         let one = Some((tool.clip.clone(), t));
         let busy = self.subject.looking.is_some() || self.map_progress().is_some();
-        if self.subject.ahead == one || self.transport.rate != 0.0 || busy {
+        if self.subject.ahead == one {
+            self.subject.look_now = false;
+            return;
+        }
+        if self.transport.rate != 0.0 || busy {
             return;
         }
         if let Some(left) = RESTS.checked_sub(self.subject.rests.1.elapsed()).filter(|_| !self.subject.look_now) {

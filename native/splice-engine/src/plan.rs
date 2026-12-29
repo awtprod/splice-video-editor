@@ -313,6 +313,10 @@ pub struct LayerPlan {
     pub maps: Vec<crate::maps::MapPlan>,
     /// What of it goes along with another clip's track ([`crate::follow`]).
     pub follows: Vec<crate::follow::FollowPlan>,
+    /// Where it stands in the scene of a tracked camera.
+    pub scene: Option<Box<crate::scene::ScenePlan>>,
+    /// Where its corners are pinned, fractions of its picture.
+    pub pin: Option<[[f64; 2]; 4]>,
     /// How the layer combines with what is below.
     pub mode: splice_render::BlendMode,
     /// Masks, the chroma key and stabilisation at this frame (`crate::effects`).
@@ -652,6 +656,8 @@ fn unrendered(project: &Project, clip: &Clip, media: &[&Media], out: &mut Vec<No
                 || key == "pan"
                 || key.starts_with("crop.")
                 || key.starts_with("mask.")
+                || splice_model::pin::parse_key(key).is_some()
+                || key == splice_model::pin::FOUND
                 || crate::colour::ANIMATED.iter().any(|a| a.0 == key)
                 || crate::secondary::is_key(key)
                 || crate::finish::is_key(key);
@@ -876,6 +882,8 @@ pub fn plan_frame_in(
                 tracks: Vec::new(),
                 maps: crate::maps::plans(clip, local, rate.frame().as_secs_f64()),
                 follows: follows(project, clip, time, &mut notices),
+                scene: scene(project, clip, time, &mut notices),
+                pin: pin(clip, local, rate, &mut notices),
                 mode: crate::colour::blend_mode(clip),
                 fx: fx.map(Box::new),
                 finish: crate::finish::at(clip, &[], local, rate.frame_round(time - clip.start))
@@ -886,7 +894,13 @@ pub fn plan_frame_in(
     }
     notices.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
     notices.dedup();
-    Ok(FramePlan { frame, time, width: project.width, height: project.height, rate, ops, notices })
+    let mut plan = FramePlan { frame, time, width: project.width, height: project.height, rate, ops, notices };
+    // What stands in the scene of a picture that a push or a slide takes away goes with it.
+    let gone: Vec<_> = plan.layers().filter(|l| l.shift != [0.0; 2]).map(|l| (l.clip.clone(), l.shift)).collect();
+    for s in plan.layers_mut().filter(|_| !gone.is_empty()).filter_map(|l| l.scene.as_mut()) {
+        s.shift = gone.iter().find(|g| g.0 == s.under.clip).map_or([0.0; 2], |g| g.1);
+    }
+    Ok(plan)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1177,6 +1191,7 @@ fn layer(
     }
     let (gain, dip) = crate::sweep::dip(clip, gain, it.dip_of, going);
     let opacity = opacity_at(clip, local);
+    let adjusts = content == Content::Adjustment;
     let tracks = match &content {
         Content::Video { time, pick, .. } => crate::track::plans(clip, *time, *pick),
         _ => Vec::new(),
@@ -1203,6 +1218,9 @@ fn layer(
         tracks,
         maps: crate::maps::plans(clip, local, rate.frame().as_secs_f64()),
         follows: follows(project, clip, time, notices),
+        scene: scene(project, clip, time, notices),
+        // (An adjustment has no corners.)
+        pin: if adjusts { None } else { pin(clip, local, rate, notices) },
         mode: crate::colour::blend_mode(clip),
         fx: crate::effects::effects_at(clip, local, rate.frame().as_secs_f64()).map(Box::new),
         finish,
@@ -1210,11 +1228,53 @@ fn layer(
     }))
 }
 
+/// Where a clip's corners are pinned (`None`: nowhere else than they are).
+pub fn pin_at(clip: &Clip, local: f64) -> Option<[[f64; 2]; 4]> {
+    use splice_model::pin::{self, FIELDS};
+    let own = clip.corner_pin.as_ref();
+    let keyed = |f: &str| points(clip, &pin::key(f)).is_some();
+    if own.is_some_and(|p| p.enabled == Some(false)) || own.is_none() && !FIELDS.iter().any(|f| keyed(f)) {
+        return None;
+    }
+    let values = own.map(|p| p.values()).unwrap_or_default();
+    let values = std::array::from_fn(|i| animated(clip, &pin::key(FIELDS[i]), local, values[i]));
+    (values != [0.0; 8]).then(|| pin::corners(&values))
+}
+
 /// What of a clip follows another's track, with a notice when that is gone or not there now.
 fn follows(project: &Project, clip: &Clip, time: Time, notices: &mut Vec<Notice>) -> Vec<crate::follow::FollowPlan> {
     crate::follow::plans(project, clip, time, &mut |why| {
-        notices.push(Notice { clip: Some(clip.id.clone()), kind: NoticeKind::Warning(why.into()) });
+        notices.push(Notice { clip: Some(clip.id.clone()), kind: NoticeKind::Adrift(why.into()) });
     })
+}
+
+/// Where a clip stands in a tracked scene, with a notice when that is gone or not known now.
+fn scene(
+    project: &Project,
+    clip: &Clip,
+    time: Time,
+    notices: &mut Vec<Notice>,
+) -> Option<Box<crate::scene::ScenePlan>> {
+    let (plan, says) = crate::scene::plan(project, clip, time);
+    let tell = |why: &str| Notice { clip: Some(clip.id.clone()), kind: NoticeKind::Adrift(why.into()) };
+    notices.extend(says.map(tell));
+    plan.map(Box::new)
+}
+
+/// [`pin_at`], with a notice when the corners give no picture, or stand still where they were to go along.
+fn pin(clip: &Clip, local: f64, rate: FrameRate, notices: &mut Vec<Notice>) -> Option<[[f64; 2]; 4]> {
+    let at = pin_at(clip, local)?;
+    let mut tell = |why: &str| {
+        notices.push(Notice { clip: Some(clip.id.clone()), kind: NoticeKind::Adrift(why.into()) });
+    };
+    if splice_model::pin::onto(&at).is_none() {
+        tell(crate::scene::FOLDED);
+    }
+    let now = |s: &(Time, Time)| s.0.as_secs_f64() <= local && local < s.1.as_secs_f64();
+    if splice_model::pin::stills(clip, rate.frame()).iter().any(now) {
+        tell(crate::scene::STILL);
+    }
+    Some(at)
 }
 
 /// The source time (on the container's clock) a clip shows at timeline `time`, and how to pick

@@ -19,6 +19,24 @@ use crate::theme;
 const REPLACE_IT: &str = "already exists. Replace it?";
 const GO_ON: &str = "Go on?";
 
+/// Why an export has not begun, each line by itself; what is asked at the end is no warning.
+fn question(ui: &mut egui::Ui, why: &str) {
+    let (first, last) = why.rsplit_once('\n').filter(|w| w.1 == splice_engine::subject::LIKE_THIS).unwrap_or((why, ""));
+    let lines = |ui: &mut egui::Ui| {
+        for line in first.lines() {
+            ui.colored_label(theme::WARN, line);
+        }
+    };
+    // (Only a long list scrolls: with it the dialog takes some frames to find its size.)
+    match first.lines().count() > 10 {
+        true => _ = egui::ScrollArea::vertical().id_salt("why").max_height(300.0).show(ui, lines),
+        false => lines(ui),
+    }
+    if !last.is_empty() {
+        ui.label(RichText::new(last).strong());
+    }
+}
+
 impl SpliceApp {
     /// Where exports and turnovers go by default: the project's folder, the last folder, home.
     pub(crate) fn delivery_folder(&self) -> PathBuf {
@@ -178,7 +196,8 @@ impl SpliceApp {
         let shown = foreign.path.display().to_string();
         let store = self.shared_stabilizer().store().clone();
         self.interchange = Some(crate::interchange::Job::stoppable(format!("Saving {shown}"), move |turn| {
-            let (project, notes) = crate::following::without_tracks(&project, base.as_deref(), store);
+            let (project, notes) =
+                crate::camera::without_scenes(crate::following::without_tracks(&project, base.as_deref(), store));
             let saved = crate::interchange::save_premiere_in_turn(
                 &project,
                 &foreign.path,
@@ -488,7 +507,7 @@ impl SpliceApp {
                         *keep = false;
                     }
                     if let Some(e) = &error {
-                        ui.colored_label(theme::WARN, e);
+                        question(ui, e);
                     }
                     let mut retry = false;
                     if !s.caption_asked.is_empty() {
@@ -519,6 +538,7 @@ impl SpliceApp {
                         if now || later {
                             s.queue = later;
                             s.lost = false;
+                            self.timeline.marks.told.clear();
                             s.replace = None;
                             s.caption_replace.clear();
                             s.caption_keep.clear();

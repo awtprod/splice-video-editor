@@ -1047,6 +1047,8 @@ fn every_editing_tool_does_its_work() {
     // (What is measured or tracked first has tests of its own, and tests/assistant_all.rs has the rest.)
     used.extend(["balance_color", "normalize_sound", "duck_music", "replace_clip", "clipboard"]);
     used.extend(["set_input_color", "set_camera_raw", "track_motion", "follow_track"]);
+    // (The camera, what stands in its scene and pinned corners, in tests/camera.rs.)
+    used.extend(["track_camera", "place_in_scene", "corner_pin"]);
     // (tests/subject.rs.)
     used.extend(["magic_mask"]);
     // (And what is cut by its words, in tests/speech.rs.)

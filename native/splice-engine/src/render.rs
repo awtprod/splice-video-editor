@@ -93,6 +93,12 @@ pub struct Placement {
     pub tracks: Vec<(splice_model::track::Target, splice_render::Affine)>,
     /// How it was moved by what it follows ([`crate::follow`]).
     pub went: Option<splice_model::follow::Moved>,
+    /// It is seen in perspective: where the output's pixels, as `to_output` gives them, are seen.
+    pub through: Option<splice_render::Through>,
+    /// Fractions of its picture as it is seen (a title's is the frame) to the output's pixels, before
+    /// its corners are pinned; and the scene it is seen in then.
+    pub lies: splice_render::Affine,
+    pub scene: Option<splice_render::Through>,
 }
 
 /// An open source: its index, its decoder (from the pool; none while a playback session's
@@ -231,34 +237,37 @@ fn nest_key(
         stamp: Stamper<'_>,
         unstamped: &std::cell::Cell<bool>,
     ) {
-        for l in plan.layers() {
-            match &l.content {
-                Content::Video { media, .. } | Content::Still { media, .. } => match seq.media_by_id(media) {
-                    Some(m) => {
-                        // The media item as it is, its input LUT as a digest of its content (not
-                        // its samples, which would be formatted on every frame).
-                        let mut item: splice_model::schema::Media = (**m).clone();
-                        let lut = item.input_lut.take().map(|l| crate::colour::lut_digest(&l));
-                        // The file's stamp: a file overwritten in place (its path, name and item
-                        // unchanged) draws its new pictures, not a cached nest frame of the old.
-                        let path = resolve(m);
-                        let stamp = path.as_deref().map(|p| {
-                            let s = stamp(p);
-                            // A file that cannot be stamped is never served from the cache.
-                            if s.is_none() {
-                                unstamped.set(true);
-                            }
-                            s
-                        });
-                        format!(
-                            "{path:?}|{stamp:?}|{:?}|{:?}|{item:?}|{lut:?}",
-                            color_interpretation(m),
-                            forced_interpretation(m)
-                        )
-                        .hash(h);
+        let file = |media: &splice_model::MediaId, h: &mut H| match seq.media_by_id(media) {
+            Some(m) => {
+                // The media item as it is, its input LUT as a digest of its content (not
+                // its samples, which would be formatted on every frame).
+                let mut item: splice_model::schema::Media = (**m).clone();
+                let lut = item.input_lut.take().map(|l| crate::colour::lut_digest(&l));
+                // The file's stamp: a file overwritten in place (its path, name and item
+                // unchanged) draws its new pictures, not a cached nest frame of the old.
+                let path = resolve(m);
+                let stamp = path.as_deref().map(|p| {
+                    let s = stamp(p);
+                    // A file that cannot be stamped is never served from the cache.
+                    if s.is_none() {
+                        unstamped.set(true);
                     }
-                    None => format!("missing {media:?}").hash(h),
-                },
+                    s
+                });
+                format!(
+                    "{path:?}|{stamp:?}|{:?}|{:?}|{item:?}|{lut:?}",
+                    color_interpretation(m),
+                    forced_interpretation(m)
+                )
+                .hash(h);
+            }
+            None => format!("missing {media:?}").hash(h),
+        };
+        for l in plan.layers() {
+            // (What a layer goes along with says where it is, and need not be drawn itself.)
+            l.goes_by().iter().for_each(|t| file(t.media, h));
+            match &l.content {
+                Content::Video { media, .. } | Content::Still { media, .. } => file(media, h),
                 Content::Nested { media, plan } => {
                     if let Some(c) = seq.media_by_id(media).and_then(|m| m.nested_project.as_deref()) {
                         "nest".hash(h);
@@ -1118,7 +1127,7 @@ impl Engine {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             key.hash(&mut h);
             stabilised_layers(plan, &mut |id| ready(id).hash(&mut h));
-            crate::maps::inside(plan, &mut |id| self.maps.as_ref().and_then(|m| m.state(id)).hash(&mut h));
+            crate::maps::inside_of(plan, &mut |id| self.maps.as_ref().and_then(|m| m.state(id)).hash(&mut h));
             // What the monitor draws and the export does not: smaller pictures, the matte and
             // selection views, and a stabilised clip drawn as shot (with a notice) where the
             // export refuses.
@@ -1133,7 +1142,7 @@ impl Engine {
         // changed since the nest frame was drawn): a stabilised nest is drawn again, not reused.
         let mut stabilised = false;
         stabilised_layers(plan, &mut |_| stabilised = true);
-        crate::maps::inside(plan, &mut |_| stabilised = true);
+        crate::maps::inside_of(plan, &mut |_| stabilised = true);
         let cacheable = !(stabilised && self.drawing == Strictness::Export) && !unstamped.get() && !self.standing_in;
         if let Some(hit) = if cacheable { self.nests.get(key) } else { None } {
             report.sources.extend(prefix(&hit.sources));
@@ -1145,11 +1154,9 @@ impl Engine {
         }
         let mut sub = FrameReport { frame: plan.frame, ..Default::default() };
         let failures = self.raw.failures;
-        let mut plan = std::borrow::Cow::Borrowed(plan);
-        if plan.layers().any(|l| !l.follows.is_empty()) {
-            self.go_along(child, plan.to_mut(), &mut sub)?;
-        }
-        let plan = &*plan;
+        let mut plan = plan.clone();
+        self.go_along(child, &mut plan, &mut sub)?;
+        let plan = &plan;
         let mut pictures: Vec<Option<Picture>> = Vec::new();
         for l in plan.layers() {
             let p = self.picture(gpu, child, plan, l, strict, &mut sub)?;
@@ -1420,6 +1427,9 @@ impl Engine {
                 steadied: None,
                 tracks,
                 went: None,
+                through: None,
+                lies: splice_render::Affine::scale(f64::from(ow), f64::from(oh)),
+                scene: None,
             });
             // Its crop and masks are a window in frame coordinates (a power window).
             let mut fx = splice_render::LayerFx { masks, ..Default::default() };
@@ -1507,6 +1517,9 @@ impl Engine {
                     steadied: None,
                     tracks,
                     went: l.went(),
+                    through: layer.through,
+                    lies: self.picture_lies(plan, l, p, ow, oh),
+                    scene: self.scene_of(plan, l, ow, oh),
                 },
                 None => Placement {
                     clip: l.clip.clone(),
@@ -1523,6 +1536,9 @@ impl Engine {
                     }),
                     tracks,
                     went: l.went(),
+                    through: layer.through,
+                    lies: self.picture_lies(plan, l, p, ow, oh),
+                    scene: self.scene_of(plan, l, ow, oh),
                 },
             };
             report.placed.push(place);
@@ -1536,6 +1552,64 @@ impl Engine {
         drop(layers);
         pending.clear();
         Ok(())
+    }
+
+    /// The scene a layer stands in, as its flat frame is seen on the output.
+    fn scene_of(&self, plan: &FramePlan, l: &LayerPlan, ow: u32, oh: u32) -> Option<splice_render::Through> {
+        let (w, h) = (plan.width, plan.height);
+        let (s, out) = (l.scene.as_ref()?, output_map(w, h, ow, oh));
+        let through = s.now.through((w, h), &out)?;
+        Some(if s.shift == [0.0; 2] {
+            through
+        } else {
+            crate::scene::then(&through, &crate::sweep::moved(s.shift, (w, h), &out))
+        })
+    }
+
+    /// How finely the text of a title is to be drawn: finer than its own size asks for where it is seen
+    /// larger, in a scene or by its corners. (In the same steps, and no finer than those go.)
+    fn detail(&self, plan: &FramePlan, l: &LayerPlan, own: u8) -> u8 {
+        let (w, h) = (plan.width, plan.height);
+        let placed = title_affine(w, h, &l.transform);
+        let mut through = self.scene_of(plan, l, w, h);
+        if let Some(pin) = &l.pin {
+            let lies = splice_render::Affine::scale(f64::from(w), f64::from(h)).then(placed);
+            through = Some(crate::scene::pinned(through, pin, &lies, 0.0));
+        }
+        let Some(through) = through else { return own };
+        let large = through.grows((w, h)) * (placed.a * placed.e - placed.b * placed.d).abs().sqrt();
+        own.max(match large {
+            s if s > 2.02 => 4,
+            s if s > 1.02 => 2,
+            _ => 1,
+        })
+    }
+
+    /// Where a layer lies flat on the output, from the fractions of its picture as it is seen (a
+    /// title's is the frame), before its corners are pinned and the scene it stands in.
+    fn picture_lies(
+        &self,
+        plan: &FramePlan,
+        l: &LayerPlan,
+        picture: &Picture,
+        ow: u32,
+        oh: u32,
+    ) -> splice_render::Affine {
+        let (w, h) = (plan.width, plan.height);
+        let out = output_map(w, h, ow, oh);
+        let (iw, ih, par) = match &l.content {
+            Content::Title(_) | Content::Roll(..) | Content::Black => (w, h, 1.0),
+            _ => {
+                let par = picture.frame.sample_aspect_ratio.map_or(1.0, |r| r.to_f64()).clamp(0.01, 100.0);
+                (picture.frame.full.0, picture.frame.full.1, par)
+            }
+        };
+        let to = match &l.content {
+            Content::Title(_) | Content::Roll(..) => title_affine(w, h, &l.transform).then(out),
+            _ if l.went().is_some() => crate::geometry::moved_affine(iw, ih, par, w, h, &l.transform).then(out),
+            _ => layer_affine(iw, ih, par, w, h, &l.transform, ow, oh),
+        };
+        splice_render::Affine::scale(f64::from(iw), f64::from(ih)).then(to)
     }
 
     fn layer<'a>(&self, plan: &FramePlan, l: &LayerPlan, picture: &'a Picture, ow: u32, oh: u32) -> Layer<'a> {
@@ -1570,22 +1644,34 @@ impl Engine {
                 to_full(frame).then(mirror(flip, iw, ih)).then(placed)
             }
         };
-        let transform = match l.shift {
-            [0.0, 0.0] => transform,
-            by => transform.then(crate::sweep::moved(by, (w, h), &out)),
+        let through = self.scene_of(plan, l, ow, oh);
+        let shift = (l.shift != [0.0; 2]).then(|| crate::sweep::moved(l.shift, (w, h), &out));
+        let transform = match (shift, &through) {
+            (Some(by), None) => transform.then(by),
+            _ => transform,
         };
-        let mut layer = Layer::new(frame, transform);
-        layer.mode = l.mode;
-        // A picture file with no transfer tag is read as the reference reads pictures.
-        layer.graphic = matches!(l.content, Content::Still { .. }) && frame.color.guessed.transfer;
-        layer.opacity = l.opacity as f32;
-        layer.gain = l.gain as f32;
-        layer.shadow = l.finish.as_ref().and_then(|f| f.shadow).map(|s| {
+        let shadow = l.finish.as_ref().and_then(|f| f.shadow).map(|s| {
             // (Pixels of the output, wherever the clip is and however large.)
             let high = f64::from(h) * out.e.abs();
             let (offset, blur) = (s.offset.map(|v| v * high), s.blur * high);
             splice_render::looks::Shadow { offset, blur, opacity: s.opacity, colour: s.colour }
         });
+        let through = match &l.pin {
+            Some(pin) => {
+                let round = shadow.map_or(0.0, |s| 3.0 * s.blur + s.offset[0].abs().max(s.offset[1].abs()));
+                Some(crate::scene::pinned(through, pin, &self.picture_lies(plan, l, picture, ow, oh), round))
+            }
+            None => through,
+        };
+        let mut layer = Layer::new(frame, transform);
+        // (A push moves the picture it is in, not the thing on its plane.)
+        layer.through = through.map(|t| shift.map_or(t, |by| crate::scene::then(&t, &by)));
+        layer.mode = l.mode;
+        // A picture file with no transfer tag is read as the reference reads pictures.
+        layer.graphic = matches!(l.content, Content::Still { .. }) && frame.color.guessed.transfer;
+        layer.opacity = l.opacity as f32;
+        layer.gain = l.gain as f32;
+        layer.shadow = shadow;
         layer.dip = l.dip.map(|(c, much)| (c.map(|c| c as f32), much as f32));
         if picture.rolls {
             // It is cut where the frame is, wherever its own picture ends.
@@ -1759,7 +1845,9 @@ impl Engine {
     }
 
     /// Puts what goes along with another clip's track where that is ([`crate::follow`]), before any
-    /// of it is drawn; its masks are moved when its own picture is known.
+    /// of it is drawn; its masks are moved when its own picture is known. (Every plan that is drawn comes
+    /// through here, a nested sequence's too, and what there is to do is asked nowhere else: to draw such
+    /// a layer without it is to draw it flat, or standing still, and to say nothing.)
     fn go_along(&mut self, seq: &Project, plan: &mut FramePlan, report: &mut FrameReport) -> Result<()> {
         let frame = (plan.width, plan.height);
         for l in plan.layers_mut() {
@@ -1777,6 +1865,17 @@ impl Engine {
             }
             if let Some(by) = l.went() {
                 l.transform = crate::follow::placed(&l.transform, &by, frame);
+            }
+            if let Some(s) = l.scene.as_mut() {
+                match self.stand(seq, s, frame, report)? {
+                    Ok(seen) => s.now = seen,
+                    Err(why) if self.drawing == Strictness::Export => return Err(EngineError::Plan(why)),
+                    Err(why) => {
+                        let notice = Notice { clip: Some(l.clip.clone()), kind: NoticeKind::Warning(why) };
+                        self.note(std::slice::from_ref(&notice));
+                        report.notices.push(notice);
+                    }
+                }
             }
         }
         Ok(())
@@ -1797,28 +1896,60 @@ impl Engine {
             },
             None => t.transform,
         };
-        let Some(m) = seq.media_by_id(&t.media) else { return Ok(Err(crate::follow::GONE.into())) };
+        let seen = self.footage_seen(seq, &t.footage(), report)?;
+        let seen = seen.map_err(|e| if e.is_empty() { crate::track::OTHER_FILE.into() } else { e });
+        Ok(seen.map(|seen| crate::follow::thing(t, &seen, &transform, frame)))
+    }
+
+    /// The picture a clip's track or camera was made in, at a frame, or why it cannot be said (nothing:
+    /// it was made in another file).
+    fn footage_seen(
+        &mut self,
+        seq: &Project,
+        t: &crate::follow::Footage<'_>,
+        report: &mut FrameReport,
+    ) -> Result<std::result::Result<crate::follow::Seen, String>> {
+        let Some(m) = seq.media_by_id(t.media) else { return Ok(Err(crate::follow::GONE.into())) };
         let Some(path) = self.resolve(m) else {
             return Ok(Err(format!("what this follows is in {}, which is offline", m.name)));
         };
         let original = self.original_of(m);
-        if original.as_deref().and_then(|p| self.print_of(p)).is_some_and(|p| p != t.track.file) {
-            return Ok(Err(crate::track::OTHER_FILE.into()));
+        if original.as_deref().and_then(|p| self.print_of(p)).is_some_and(|p| p != t.file) {
+            return Ok(Err(String::new()));
         }
         let (size, par) = match self.open(&path) {
             Ok(s) => (s.size, s.par),
             Err(e) => return Ok(Err(e.to_string())),
         };
-        let held = match &t.stabilize {
+        let held = match t.stabilize {
             Some(s) => {
                 let (_, n) = self.locate(&path, t.time, t.pick)?;
                 let of = original.as_deref().unwrap_or(&path);
-                self.stabilised(seq, &t.clip, s, (of, n), size.0, size.1, report)?
+                self.stabilised(seq, t.clip, s, (of, n), size.0, size.1, report)?
             }
             None => None,
         };
-        let seen = crate::follow::Seen { size, par, held };
-        Ok(Ok(crate::follow::thing(t, &seen, &transform, frame)))
+        Ok(Ok(crate::follow::Seen { size, par, held }))
+    }
+
+    /// Where a sheet that stands in a tracked scene is seen, or why that cannot be said.
+    fn stand(
+        &mut self,
+        seq: &Project,
+        s: &crate::scene::ScenePlan,
+        frame: (u32, u32),
+        report: &mut FrameReport,
+    ) -> Result<std::result::Result<crate::scene::Seen, String>> {
+        let transform = match &s.under.follow {
+            Some(f) => match self.thing(seq, &f.thing, frame, report)? {
+                Ok(now) => crate::follow::placed(&s.under.transform, &f.follow.moved(&now), frame),
+                Err(why) => return Ok(Err(why)),
+            },
+            None => s.under.transform,
+        };
+        let seen = self.footage_seen(seq, &s.under.footage(&s.file), report)?;
+        let seen = seen.map_err(|e| if e.is_empty() { crate::camera::OTHER_FILE.into() } else { e });
+        Ok(seen.map(|seen| s.seen(&seen, &transform, frame)))
     }
 
     /// Moves a layer's masks (`fx`'s) and its corrections' windows that go along with another
@@ -2070,6 +2201,10 @@ impl Engine {
             // The matte is of the frame, black where there is no text.
             Arc::make_mut(&mut title).framed = true;
         }
+        let detail = self.detail(plan, layer, title.detail);
+        if detail != title.detail {
+            Arc::make_mut(&mut title).detail = detail;
+        }
         let key = format!("{title:?}|{}x{}", plan.width, plan.height);
         let frame = self.frame.get();
         if !self.titles.kept.contains_key(&key) {
@@ -2130,6 +2265,10 @@ impl Engine {
         let mut roll = roll.clone();
         if self.drawing == Strictness::Monitor && self.matte_view.as_ref() == Some(&layer.clip) {
             Arc::make_mut(&mut roll).title.framed = true;
+        }
+        let detail = self.detail(plan, layer, roll.title.detail);
+        if detail != roll.title.detail {
+            Arc::make_mut(&mut roll).title.detail = detail;
         }
         let (w, h) = (plan.width, plan.height);
         let key = format!("{:?}|{:?}|{}|{:?}|{w}x{h}", roll.title, roll.toward, roll.gap, roll.head);
@@ -3270,8 +3409,8 @@ fn stabilised_layers(plan: &FramePlan, f: &mut dyn FnMut(&str)) {
         if let Some(s) = l.fx.as_ref().and_then(|x| x.stabilize.as_ref()) {
             f(&s.analysis);
         }
-        for t in l.follows.iter().map(|x| &x.thing) {
-            t.stabilize.iter().for_each(|s| f(&s.analysis));
+        for s in l.goes_by().iter().filter_map(|t| t.stabilize) {
+            f(&s.analysis);
         }
         if let Content::Nested { plan, .. } = &l.content {
             stabilised_layers(plan, f);

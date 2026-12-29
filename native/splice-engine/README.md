@@ -258,7 +258,8 @@ monitor and the export (`splice-render` `colour`).
   `balance::near`: the brightnesses in seven parts and the cast of another clip as it is shown; where
   that comes no nearer, the clip keeps its own values. Always
   from the same start, so the answer does not depend on what the controls stood at. Black pictures and
-  bars do not count. Refused in words: black, even or offline pictures, titles, adjustment clips,
+  bars do not count. The clip is measured by itself, so a window that follows another clip counts where it
+  was first put, not where it goes. Refused in words: black, even or offline pictures, titles, adjustment clips,
   keyframes of a control that would be set, a bypassed grade.
 - **Secondary corrections** (`color.secondaries`, `secondary`; the reference has none): up to 8, in
   the list's order, after hue vs saturation and before the look LUT, so a look stays the last
@@ -515,6 +516,12 @@ the monitor at every size, nests, multicam, thumbnails of the program and the ex
   fine writing then makes coarse patterns that a blur does not remove. So what is hidden is made there from
   a picture drawn finer and halved. *A bypassed grade goes on hiding*: the bypass is for judging a
   look, and a face is not hidden for its look. `effects.bypass` does not uncover either.
+  *Where the window is made from the picture* (a magic mask, a depth) nothing of what is left out mixes into the
+  blur. What is taken is hidden: near its edge the mean is wider, so that it is no easier to read than under the plain
+  blur. Only what plainly is a background is blurred for its look, by the mean of its own pixels with the plain blur's
+  weights, right up to the thing: all but a subject, a depth that goes on to the far end only, or all but one that goes on
+  to the near end only; none with colours picked in it. The rule is `splice_render::maps::Taken::is_ground`, and
+  `secondary::blurs_a_ground` asks it for a clip's correction, so that a panel can say so.
   In an HDR master a hidden part is drawn on every clip; hidden by an adjustment clip it is refused in words, not left out.
 - **Grain** is a function of the output pixel's place, the stored seed, the clip's id and the frame counted from
   the clip's start (pcg3d on a lattice): the same on every machine and in every export, new on each frame, and
@@ -579,6 +586,49 @@ Also in `finish`, keyframes and all (`finish.<part>.<field>`); a new one is a pa
 - **Cost**, as in the table above but on a busier machine, UHD / 960×540, the least of 8 frames in ms: nothing 46 / 4, flip
   81 / 6, lens correction 61 / 4, luma key 51 / 5, vignette 61 / 38, mosaic 136 / 45, glow of 3 % 217 / 43 and of 25 %
   179 / 42, shadow 293 / 58.
+
+### 3D camera, things in the scene, corner pin
+
+**Camera** (`camera`, `camera_points`, `camera_solve` and its parts). Points all over the picture (up to a few hundred at
+a time, new ones as they leave) are followed through the clip's frames at 960 wide. Two frames that lie far enough apart
+begin (five points at a time with a guessed or given focal length, the pair that most agree on), the others are added
+by the points they share, and everything is adjusted together: every frame, every point, the focal length (one, or one a
+frame for a zoom) and one number for the lens' bend. What does not fit is left out and does not come back: people, cars.
+A camera that only turns is found as such; where turning leaves more than a tenth unexplained, one that moves is tried too
+(a slider with something near). One that moves and zooms at once is not taken where one that does not zoom fits more points. One
+that stands still, a shot in which too little agrees, one that cannot be followed past a frame (fewer than a third of the points
+go on: a cut, or a swing with blur) and one held together by fewer than eight fitting points are refused with the reason. Written from the published methods; no code of others was used.
+
+Measured on 48 to 72 frames of rendered scenes with known cameras (a slide, a half orbit, by hand, with a person
+walking through, a long lens, a zoom while moving, a bent lens, heavy grain): direction right to 0.02–0.12°, place to
+0.1–1.4 % of the way it went, focal length to 0.03–2.4 %, points 0.11–0.35 pixels off at 960 wide. On a tripod that zooms
+only the ratio of the focal lengths can be known. 3 to 10 seconds for such a shot on 20 shared cores. A take may have 3 600 frames
+(1 to 3 minutes) where points stay in sight for two seconds, about 1 800 where they do for one; a longer one is refused as too long.
+
+*What it cannot know.* Over flat ground or along a wall a shot does not show the lens: other focal lengths fit as well, with a
+tilt of their own (up to 30° in tests). That is measured (`Solved::lens`) and said, and the file's focal length is taken where it has
+one. Straight at a bare wall, going nearer is a zoom on a tripod. Something stiff that crosses
+a panned tripod shot (15 % of the picture is enough) makes it a camera that moves, with floors that lean: `Solved::tripod` says where that may be
+so, and it is asked: where one that only turns explains 40 % or more, or one that turns as the one found but stands in the middle of its way 25 %
+(vans and trains 27 % and more, up to three quarters of the picture; of 78 cameras that do move, 13 are asked about as well). A slider before a far view looks the same and is asked about too. Something large that goes its own way
+(a bus close by, a car that keeps ahead, a person close to the lens) may be taken for the scene: of 29 such cameras that were
+3 % or more off, 11 fit 70 to 91 % and 9 less, and so do 26 and 9 of 126 right ones, so between 70 and 92 % it is said and no more.
+Most of them zoom, which the shot did not: that is asked, and a focal length that is typed in sets some of them right. A dissolve
+into another shot is not noticed.
+
+**Things in the scene** (`scene`, `splice-render`'s `Through`). A layer is drawn on a sheet the size of the frame and that is
+seen through one perspective map, with the footage's lens bend; what is behind the camera is cut off. Sampling and edges
+are measured where the pixel lies, so near and far parts are equally sharp; titles are drawn as finely as their largest part is
+seen. Where a thing goes comes from the project at the time asked for, never from the frame drawn last. Layers without it are drawn as before, to the
+bit. A lens *correction* on the footage is taken as straight around the thing's anchor, so far from it a large thing is a
+little off.
+Every plan that is drawn goes through `Engine::go_along` first, a nested sequence's too, and `LayerPlan::goes_by` is the one list of the footage that says where a layer is: a nest's kept picture goes by it. What is adrift is a notice of its own kind (`NoticeKind::Adrift`).
+
+**Corner pin** (`pin`, `camera_plane`). The same map from four corners. A surface is followed from frame to frame by the
+points on it, and put right by small pictures of it from the first frame, so that nothing adds up. A frame counts only where enough of the surface is seen, about half of it, to say where all four corners are; up
+to four frames before each gap are dropped, as something was already coming before it. On the rendered walls and floors 0.08–0.5
+pixels off on average at 960 wide, 1.8 at worst (4 under heavy grain); 2 to 5 seconds for 72 frames. It goes with what is on the
+surface: a page that scrolls on a screen takes the corners along, and so does whatever covers the surface in the frame it starts from.
 
 ## Not rendered yet
 

@@ -2,6 +2,8 @@
 //! the pixels, against the same movement worked out here.
 
 mod common;
+#[path = "common/nested.rs"]
+mod nested;
 
 use std::path::{Path, PathBuf};
 
@@ -132,11 +134,7 @@ fn red(e: &mut Engine, gpu: &Gpu, p: &Project, frame: i64, strict: Strictness) -
 /// What the monitor says of the frame.
 fn said(e: &mut Engine, gpu: &Gpu, p: &Project, frame: i64) -> Vec<String> {
     let r = e.render_frame(gpu, p, frame, W as u32, H as u32, Strictness::Monitor).expect("renders").2;
-    let text = |n: splice_engine::Notice| match n.kind {
-        splice_engine::NoticeKind::Warning(w) => w,
-        other => format!("{other:?}"),
-    };
-    r.notices.into_iter().map(text).collect()
+    r.notices.into_iter().map(|n| n.kind.text()).collect()
 }
 
 /// The thing on the frame while film frame `i` is shown, the clip scaled by `s` and moved by `by`.
@@ -354,6 +352,39 @@ fn baked_to_keyframes_it_does_the_same() {
         assert!((a[0] - b[0]).abs() < 2.1 && (a[1] - b[1]).abs() < 1.1, "frame {frame}: {a:?} {b:?}");
         assert!((a[2] - b[2]).abs() < 1.0 && (a[3] - b[3]).abs() < 0.4, "frame {frame}: {a:?} {b:?}");
     }
+}
+
+/// A sequence in which something goes along that another sequence plays: the same picture.
+#[test]
+fn it_goes_along_in_a_nested_sequence() {
+    let Some(gpu) = common::gpu() else { return };
+    let set = Set::new("follow-nested");
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let mask = json!({"effects": {"masks": [{"shape": "rectangle", "x": 50, "y": 50, "width": 10, "height": 4}]}});
+    for (what, own, joined) in
+        [("a picture", json!({}), None), ("a masked picture", mask.clone(), None), ("a mask", mask, Some(MASK))]
+    {
+        let flat = set.project(json!({}), own);
+        let mut p = flat.clone();
+        join(&mut p, "t", joined, 30, (true, true));
+        nested::is_the_same(&mut e, &gpu, (&p, &flat), what);
+    }
+}
+
+/// A hidden part that goes along with something else than before hides another part: the picture from before
+/// is not left on screen.
+#[test]
+fn a_hidden_part_that_goes_along_hides_another_part() {
+    use splice_engine::secondary::hides_more;
+    let set = Set::new("follow-hides");
+    let part = json!({"id": 1, "window": {"shape": "ellipse", "x": 50, "y": 50, "width": 20, "height": 20, "feather": 0},
+        "correction": {"mosaic": 20}});
+    let still = set.project(json!({}), json!({"color": {"secondaries": [part]}}));
+    let mut along = still.clone();
+    join(&mut along, "t", Some(Target::Window(1)), 10, (true, true));
+    let at = Time::from_secs(1);
+    assert!(hides_more(&still, &along, at) && hides_more(&along, &still, at));
+    assert!(!hides_more(&along, &along, at) && !hides_more(&still, &still, at));
 }
 
 /// A mask of another clip goes along in that clip's own picture, wherever that lies on the frame;

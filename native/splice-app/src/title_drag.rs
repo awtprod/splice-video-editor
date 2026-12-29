@@ -59,17 +59,21 @@ pub fn put_at(c: &mut Clip, (x, y): (f64, f64), local: Time, frame: Time) {
 }
 
 /// The corners of a title's box on the monitor's `rect`.
-fn corners(pl: &Placement, rect: Rect) -> [Pos2; 4] {
+/// (`None`: a part of it is behind the camera of the scene it stands in.)
+pub(crate) fn corners(pl: &Placement, rect: Rect) -> Option<[Pos2; 4]> {
     let k = vec2(rect.width() / pl.output.0.max(1) as f32, rect.height() / pl.output.1.max(1) as f32);
     let [x0, y0, x1, y1] = pl.ink;
-    [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].map(|(x, y)| {
+    let mut q = [Pos2::ZERO; 4];
+    for (q, (x, y)) in q.iter_mut().zip([(x0, y0), (x1, y0), (x1, y1), (x0, y1)]) {
         let (x, y) = pl.to_output.apply(x, y);
-        rect.min + vec2(x as f32, y as f32) * k
-    })
+        let (x, y) = pl.through.map_or(Some((x, y)), |t| t.apply(x, y))?;
+        *q = rect.min + vec2(x as f32, y as f32) * k;
+    }
+    Some(q)
 }
 
 /// Whether `p` is in the convex box `q`, or within a few points of it.
-fn inside(q: &[Pos2; 4], p: Pos2) -> bool {
+pub(crate) fn inside(q: &[Pos2; 4], p: Pos2) -> bool {
     let sides = [0, 1, 2, 3].map(|i| {
         let (a, b) = (q[i], q[(i + 1) % 4]);
         let d = (b - a).normalized();
@@ -114,16 +118,17 @@ impl SpliceApp {
 
     /// Where title `id`'s letters are on the program monitor (its box's corners).
     pub fn title_corners(&self, id: &ClipId) -> Option<[Pos2; 4]> {
-        Some(corners(&self.program.renderer.placement(id)?, self.program_rect?))
+        corners(&self.program.renderer.placement(id)?, self.program_rect?)
     }
 
     /// The title under `at`: the topmost.
     fn title_at(&self, rect: Rect, at: Pos2) -> Option<(ClipId, [Pos2; 4])> {
         let p = self.doc.project();
         let t = self.doc.editor.time;
-        let under = p.clips.iter().filter(|c| c.kind == ClipKind::Title && c.start <= t && c.end() > t);
+        let under =
+            p.clips.iter().filter(|c| c.kind == ClipKind::Title && c.placed.is_none() && c.start <= t && c.end() > t);
         let hit = under.filter_map(|c| {
-            let q = corners(&self.program.renderer.placement(&c.id)?, rect);
+            let q = corners(&self.program.renderer.placement(&c.id)?, rect)?;
             inside(&q, at).then_some((c.track.index(), c.id.clone(), q))
         });
         hit.max_by_key(|h| h.0).map(|(_, id, q)| (id, q))
@@ -137,6 +142,8 @@ impl SpliceApp {
             || self.mask_handles().is_some()
             || self.secondaries_on_monitor()
             || self.raw_picking().is_some()
+            || self.camera_on_monitor()
+            || self.pin_on_monitor()
         {
             self.titles.drag = None;
             self.titles.preview = None;

@@ -209,9 +209,9 @@ pub struct ExportSettings {
     /// The dialog last asked for the queue, not for an export at once (Replace asks again).
     #[serde(skip)]
     pub queue: bool,
-    /// Where a magic mask hides a thing and has lost it, the user agreed that it is seen: only of what they were
-    /// told. It is written down with the map when the export is asked for
-    /// ([`SpliceApp::agree_lost`](crate::app::SpliceApp)).
+    /// The user agreed that something is shown that was lost or lost its place: only what they were told of. Where
+    /// a magic mask hides a thing and has lost it, that is written down with the map when the export is asked for
+    /// ([`SpliceApp::agree_lost`](crate::app::SpliceApp)); of the rest see [`crate::standing`].
     #[serde(skip)]
     pub lost: bool,
     /// The captions are part of the picture, as the monitor shows them.

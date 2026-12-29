@@ -101,7 +101,7 @@ pub(crate) struct Luma {
 
 impl Luma {
     #[cfg(test)]
-    fn new(w: usize, h: usize, f: impl Fn(usize, usize) -> f64) -> Luma {
+    pub(crate) fn made(w: usize, h: usize, f: impl Fn(usize, usize) -> f64) -> Luma {
         let v = (0..w * h).map(|i| (f(i % w, i / w).clamp(0.0, 1.0) * 65535.0).round() as u16).collect();
         Luma { w, h, v }
     }
@@ -235,9 +235,9 @@ fn reduce(frame: &VideoFrame, k: usize, w: usize, top: usize, near: &dyn Fn(usiz
 
 // ------------------------------------------------------------------------------- pyramid
 
-struct Level {
-    w: usize,
-    h: usize,
+pub(crate) struct Level {
+    pub w: usize,
+    pub h: usize,
     v: Vec<f32>,
 }
 
@@ -271,17 +271,17 @@ impl Level {
 }
 
 /// A part of a picture at its size, a half, a quarter, ...
-struct Pyramid {
+pub(crate) struct Pyramid {
     x: usize,
     y: usize,
-    levels: Vec<Level>,
+    pub levels: Vec<Level>,
 }
 
 /// Left, top, right, bottom, pixels.
 pub(crate) type Rect = [f64; 4];
 
 impl Pyramid {
-    fn of(l: &Luma, r: Rect) -> Pyramid {
+    pub fn of(l: &Luma, r: Rect) -> Pyramid {
         let clip = |v: f64, most: usize| v.clamp(0.0, most as f64) as usize;
         let (x0, y0) = (clip(r[0].floor(), l.w), clip(r[1].floor(), l.h));
         let (x1, y1) = (clip(r[2].ceil() + 1.0, l.w).max(x0), clip(r[3].ceil() + 1.0, l.h).max(y0));
@@ -316,7 +316,7 @@ impl Pyramid {
 
 /// A square of a picture to be found again.
 #[derive(Clone)]
-struct Patch {
+pub(crate) struct Patch {
     /// Its samples without their mean, and its slope each way.
     v: [f32; N],
     dx: [f32; N],
@@ -328,7 +328,7 @@ struct Patch {
 
 impl Patch {
     /// The one round `p` (`None`: it reaches outside, or changes in no more than one direction).
-    fn of(l: &Level, p: [f64; 2]) -> Option<Patch> {
+    pub fn of(l: &Level, p: [f64; 2]) -> Option<Patch> {
         let mut wide = [0f32; (SIDE + 2) * (SIDE + 2)];
         let from = [p[0] - (R + 1) as f64, p[1] - (R + 1) as f64];
         for (i, w) in wide.iter_mut().enumerate() {
@@ -357,7 +357,7 @@ impl Patch {
     }
 
     /// Where it is in `l`, looked for from `p`, its sides laid along `m`; and how alike it is there.
-    fn find(&self, l: &Level, mut p: [f64; 2], m: [[f64; 2]; 2], fine: f64) -> Option<([f64; 2], f32)> {
+    pub fn find(&self, l: &Level, mut p: [f64; 2], m: [[f64; 2]; 2], fine: f64) -> Option<([f64; 2], f32)> {
         let mut seen = [0f32; N];
         let from = p;
         let mut read = |p: [f64; 2]| {
@@ -413,10 +413,10 @@ impl Patch {
     }
 }
 
-const STRAIGHT: [[f64; 2]; 2] = [[1.0, 0.0], [0.0, 1.0]];
+pub(crate) const STRAIGHT: [[f64; 2]; 2] = [[1.0, 0.0], [0.0, 1.0]];
 
 /// Where the patch of `a` at `p` is in `b`, looked for from `start`; and how alike it is there.
-fn follow(a: &Pyramid, b: &Pyramid, p: [f64; 2], start: [f64; 2], coarse: usize) -> Option<([f64; 2], f32)> {
+pub(crate) fn follow(a: &Pyramid, b: &Pyramid, p: [f64; 2], start: [f64; 2], coarse: usize) -> Option<([f64; 2], f32)> {
     let mut at = start;
     let mut like = None;
     for l in (0..a.levels.len().min(b.levels.len()).min(coarse + 1)).rev() {
@@ -435,7 +435,13 @@ fn follow(a: &Pyramid, b: &Pyramid, p: [f64; 2], start: [f64; 2], coarse: usize)
 
 /// Corners of `l` that `inside` lets through, the strongest first, no two nearer than `apart`:
 /// positions on the level.
-fn corners(l: &Level, inside: &dyn Fn([f64; 2]) -> bool, apart: f64, taken: &[[f64; 2]], most: usize) -> Vec<[f64; 2]> {
+pub(crate) fn corners(
+    l: &Level,
+    inside: &dyn Fn([f64; 2]) -> bool,
+    apart: f64,
+    taken: &[[f64; 2]],
+    most: usize,
+) -> Vec<[f64; 2]> {
     const E: usize = 3;
     let (w, h) = (l.w, l.h);
     if w < 2 * E + 3 || h < 2 * E + 3 {
@@ -614,7 +620,7 @@ fn common(pairs: &[Pair], before: &Similar, agree: f64) -> Option<(Similar, Vec<
 }
 
 /// `f` of each of `list`, on a few threads.
-fn each<T: Sync, R: Send>(list: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+pub(crate) fn each<T: Sync, R: Send>(list: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let f = &f;
     std::thread::scope(|s| {
         let parts = list.chunks(list.len().div_ceil(4).max(8));
@@ -1433,7 +1439,7 @@ mod tests {
     #[test]
     fn what_is_left_in_black_is_not_the_thing() {
         let picture = |light: f64| {
-            let l = Luma::new(64, 64, |x, y| light * texture(x as f64, y as f64, 2.0));
+            let l = Luma::made(64, 64, |x, y| light * texture(x as f64, y as f64, 2.0));
             Pyramid::of(&l, [0.0, 0.0, 64.0, 64.0]).levels.swap_remove(0)
         };
         let patch = Patch::of(&picture(1.0), [30.0, 30.0]).unwrap();
@@ -1478,7 +1484,7 @@ mod tests {
                 .collect();
             static BEHIND: std::sync::OnceLock<Vec<f64>> = std::sync::OnceLock::new();
             let behind = once(&BEHIND, 5.0);
-            Luma::new(W, H, |x, y| {
+            Luma::made(W, H, |x, y| {
                 let place = y * W + x;
                 let (x, y) = (x as f64, y as f64);
                 let (dx, dy) = (x - c[0], y - c[1]);
@@ -1676,7 +1682,7 @@ mod tests {
     #[test]
     fn there_must_be_something_to_hold_on_to() {
         let begin = |f: &dyn Fn(usize, usize) -> f64| {
-            Tracker::new(&Arc::new(Luma::new(W, H, f)), 1.0, 24.0, Box::new(Circle([200.0, 130.0], 55.0))).err()
+            Tracker::new(&Arc::new(Luma::made(W, H, f)), 1.0, 24.0, Box::new(Circle([200.0, 130.0], 55.0))).err()
         };
         assert_eq!(begin(&|_, _| 0.5), Some(Lost::Plain), "a wall");
         assert_eq!(begin(&|x, _| if x < 200 { 0.2 } else { 0.8 }), Some(Lost::Plain), "an edge");
@@ -1692,7 +1698,7 @@ mod tests {
                 (seed >> 40) as f64 / f64::from(1 << 24)
             };
             let v: Vec<f64> = (0..W * H).map(|_| 0.5 + 0.06 * (any() - 0.5)).collect();
-            Arc::new(Luma::new(W, H, move |x, y| v[y * W + x]))
+            Arc::new(Luma::made(W, H, move |x, y| v[y * W + x]))
         };
         if let Ok(mut t) = Tracker::new(&wall(1), 1.0, 24.0, Box::new(Circle([200.0, 130.0], 55.0))) {
             assert!((2..9).all(|i| t.step(wall(i)) != Ok(State::Sure)));

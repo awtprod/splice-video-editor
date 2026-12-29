@@ -33,8 +33,8 @@ use splice_model::ValidProject;
 use splice_model::schema::{ChromaKey, Clip, ClipKind, Crop, Effects, Keyframes, Mask, Stabilize};
 use splice_model::track::Target;
 use splice_model::{ClipId, Time};
-use splice_render::Affine;
 use splice_render::looks::Lens;
+use splice_render::{Affine, Through};
 
 use crate::app::SpliceApp;
 use crate::commands::Command;
@@ -173,6 +173,8 @@ pub struct ClipFx {
     pub finish: Option<splice_model::finish::Finish>,
     /// Noise reduction ([`crate::denoise_ui`]).
     pub denoise: Option<splice_model::denoise::Denoise>,
+    /// The corners of the picture ([`crate::pin_ui`]).
+    pub pin: Option<splice_model::pin::Pin>,
     pub keyframes: Option<Keyframes>,
 }
 
@@ -182,6 +184,7 @@ impl ClipFx {
             effects: c.effects.clone(),
             finish: c.finish.clone(),
             denoise: c.denoise.clone(),
+            pin: c.corner_pin.clone(),
             keyframes: c.keyframes.clone(),
         }
     }
@@ -191,6 +194,7 @@ impl ClipFx {
         c.effects = self.effects.clone().filter(|e| *e != Effects::default());
         c.finish = self.finish.clone().filter(|f| *f != Default::default());
         c.denoise = self.denoise.clone();
+        c.corner_pin = self.pin.clone().filter(|p| *p != Default::default());
         c.keyframes = self.keyframes.clone().filter(|k| !k.is_empty());
     }
 
@@ -330,6 +334,9 @@ impl AnalysesUsed {
 pub struct PictureMap {
     to_screen: Affine,
     to_picture: Affine,
+    /// It is seen in perspective, between the two: `to_screen` goes to where it would lie flat on the
+    /// output, and these take that where it is seen, and the output to the screen (and back).
+    through: Option<(Through, Affine, Affine)>,
     /// The lens correction between the two, and what moves the picture before it (and back).
     lens: Option<Lens>,
     first: Option<(Affine, Affine)>,
@@ -341,16 +348,53 @@ fn apply(a: &Affine, x: f64, y: f64) -> (f64, f64) {
     (a.a * x + a.b * y + a.c, a.d * x + a.e * y + a.f)
 }
 
+/// Where a line goes to a place that is behind the camera: far off, the way it lies.
+fn ahead(t: &Through, x: f64, y: f64) -> (f64, f64) {
+    let of = |r: usize| t.rows[r][0] * x + t.rows[r][1] * y + t.rows[r][2];
+    let k = 1e5 / of(0).hypot(of(1)).max(1e-9);
+    (of(0) * k, of(1) * k)
+}
+
+/// The place of the flat layer that is seen at an output pixel; where its plane is not there, the
+/// last place that is on the way from its middle.
+fn flat(t: &Through, x: f64, y: f64) -> (f64, f64) {
+    if let Some(p) = t.undone(x, y) {
+        return p;
+    }
+    let middle = ((t.part.x0 + t.part.x1) / 2.0, (t.part.y0 + t.part.y1) / 2.0);
+    let Some((mx, my)) = t.apply(middle.0, middle.1) else { return middle };
+    let on = |k: f64| t.undone(mx + k * (x - mx), my + k * (y - my));
+    let (mut low, mut high) = (0.0, 1.0);
+    for _ in 0..24 {
+        let k = (low + high) / 2.0;
+        if on(k).is_some() { low = k } else { high = k }
+    }
+    on(low * 0.99).unwrap_or(middle)
+}
+
 impl PictureMap {
+    /// Fractions of a picture as it is seen, before its corners are pinned.
+    pub(crate) fn before_pin(pl: &splice_engine::Placement, rect: Rect) -> Option<PictureMap> {
+        let (ow, oh) = (f64::from(pl.output.0.max(1)), f64::from(pl.output.1.max(1)));
+        let on = Affine::scale(f64::from(rect.width()) / ow, f64::from(rect.height()) / oh)
+            .then(Affine::translate(f64::from(rect.min.x), f64::from(rect.min.y)));
+        let through = pl.scene.and_then(|t| Some((t, on, on.inverse()?)));
+        let to_screen = if through.is_some() { pl.lies } else { pl.lies.then(on) };
+        let to_picture = to_screen.inverse()?;
+        Some(PictureMap { to_screen, to_picture, through, lens: None, first: None, aspect: pl.aspect })
+    }
+
     /// Of the picture as it is after the stabilisation: there masks, windows and handles are.
     pub fn of(pl: &splice_engine::Placement, rect: Rect) -> Option<PictureMap> {
         let (pw, ph) = (f64::from(pl.picture.0.max(1)), f64::from(pl.picture.1.max(1)));
         let (ow, oh) = (f64::from(pl.output.0.max(1)), f64::from(pl.output.1.max(1)));
-        let to_screen = Affine::scale(pw, ph)
-            .then(pl.to_output)
-            .then(Affine::scale(f64::from(rect.width()) / ow, f64::from(rect.height()) / oh))
+        let on = Affine::scale(f64::from(rect.width()) / ow, f64::from(rect.height()) / oh)
             .then(Affine::translate(f64::from(rect.min.x), f64::from(rect.min.y)));
-        Some(PictureMap { to_screen, to_picture: to_screen.inverse()?, lens: pl.lens, first: None, aspect: pl.aspect })
+        let to_output = Affine::scale(pw, ph).then(pl.to_output);
+        let through = pl.through.and_then(|t| Some((t, on, on.inverse()?)));
+        let to_screen = if through.is_some() { to_output } else { to_output.then(on) };
+        let to_picture = to_screen.inverse()?;
+        Some(PictureMap { to_screen, to_picture, through, lens: pl.lens, first: None, aspect: pl.aspect })
     }
 
     /// Of the file's own picture: there the magic mask's clicks and what was worked out of the picture are,
@@ -364,11 +408,20 @@ impl PictureMap {
         let (u, v) = self.first.map_or((u, v), |(on, _)| apply(&on, u, v));
         let (u, v) = self.lens.map_or((u, v), |l| l.result(u, v, self.aspect));
         let (x, y) = apply(&self.to_screen, u, v);
+        let (x, y) = self.through.map_or((x, y), |(t, on, _)| {
+            let (x, y) = t.apply(x, y).unwrap_or_else(|| ahead(&t, x, y));
+            apply(&on, x, y)
+        });
         Pos2::new(x as f32, y as f32)
     }
 
     pub fn picture(&self, p: Pos2) -> (f64, f64) {
-        let (u, v) = apply(&self.to_picture, f64::from(p.x), f64::from(p.y));
+        let (x, y) = (f64::from(p.x), f64::from(p.y));
+        let (x, y) = self.through.map_or((x, y), |(t, _, back)| {
+            let (x, y) = apply(&back, x, y);
+            flat(&t, x, y)
+        });
+        let (u, v) = apply(&self.to_picture, x, y);
         let (u, v) = self.lens.map_or((u, v), |l| l.source(u, v, self.aspect));
         self.first.map_or((u, v), |(_, back)| apply(&back, u, v))
     }
@@ -737,6 +790,7 @@ pub fn reset_effects(fx: &mut ClipFx) {
     fx.effects = None;
     fx.finish = None;
     fx.denoise = None;
+    crate::pin_ui::clear(fx);
     if let Some(k) = fx.keyframes.as_mut() {
         let own = ["crop.", "mask.", splice_model::finish::PREFIX];
         k.retain(|name, _| !own.iter().any(|p| name.starts_with(p)));
@@ -992,6 +1046,9 @@ impl SpliceApp {
             }
             self.easing_ui(ui, &clip);
             self.crop_ui(ui, &clip, &fx);
+            if !adjustment {
+                self.pin_ui(ui, &clip, &fx);
+            }
             self.masks_ui(ui, &clip, &fx, adjustment);
             if !adjustment {
                 if !title {
@@ -1006,6 +1063,7 @@ impl SpliceApp {
             self.finish_ui(ui, &clip, &fx, finish_ui::MIDDLE);
             if !adjustment && !title {
                 self.stabilise_ui(ui, &clip, &fx);
+                self.camera_ui(ui, &clip0);
             }
             self.finish_ui(ui, &clip, &fx, finish_ui::LAST);
         });
@@ -1078,7 +1136,13 @@ impl SpliceApp {
     }
 
     /// Whether the group's body showed.
-    fn group(ui: &mut Ui, title: &str, badge: Option<String>, open: bool, body: impl FnOnce(&mut Ui)) -> bool {
+    pub(crate) fn group(
+        ui: &mut Ui,
+        title: &str,
+        badge: Option<String>,
+        open: bool,
+        body: impl FnOnce(&mut Ui),
+    ) -> bool {
         Self::group_now(ui, title, badge, (open, false), body)
     }
 

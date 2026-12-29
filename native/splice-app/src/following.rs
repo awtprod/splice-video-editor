@@ -93,11 +93,14 @@ pub fn left_behind(before: &ValidProject, now: &ValidProject) -> Vec<String> {
         if moved.len() < here.len() { moved } else { here }
     };
     let left = |c: &std::sync::Arc<Clip>| {
-        if c.kind == ClipKind::Audio || !model::any(c) {
+        let was = before.clip(&c.id).map(|b| &**b);
+        let other = crate::standing::new(before, now, c);
+        if c.kind == ClipKind::Audio || !(model::any(c) || other.is_some()) {
             return None;
         }
-        let was = before.clip(&c.id).map(|b| &**b);
-        let why = if gone(now, c) > was.map_or(0, |b| gone(before, b)) {
+        let why = if let Some(other) = other {
+            other
+        } else if gone(now, c) > was.map_or(0, |b| gone(before, b)) {
             splice_engine::follow::GONE.to_string()
         } else {
             let mut all: Vec<_> = model::all_of(c).into_iter().flat_map(|(what, f)| new(c, was, what, f)).collect();
@@ -126,7 +129,13 @@ fn still(p: &ValidProject, c: &Clip, f: &Follow) -> Option<String> {
 }
 
 /// That something stands still at these times, if there are any.
-fn stands_still(p: &ValidProject, all: &[(Time, Time)]) -> Option<String> {
+pub(crate) fn stands_still(p: &Project, all: &[(Time, Time)]) -> Option<String> {
+    let when = times(p, all)?;
+    Some(format!("It stands still {when}: what it follows is not on the timeline then"))
+}
+
+/// When something is so, in words: the first two times and how many more there are.
+pub(crate) fn times(p: &Project, all: &[(Time, Time)]) -> Option<String> {
     let tc = |t| p.timecode().label(t);
     let when = |(from, to): &(Time, Time)| format!("from {} to {}", tc(*from), tc(*to));
     let more = match all.len() {
@@ -136,7 +145,7 @@ fn stands_still(p: &ValidProject, all: &[(Time, Time)]) -> Option<String> {
         n => format!(" and {} times more", n - 2),
     };
     let when = all.iter().take(2).map(when).collect::<Vec<_>>().join(if all.len() == 2 { " and " } else { ", " });
-    Some(format!("It stands still {when}{more}: what it follows is not on the timeline then"))
+    Some(format!("{when}{more}"))
 }
 
 /// A sentence under the row, all of it in sight (the panel's rows may be wider than the panel).
@@ -236,8 +245,8 @@ pub fn without_tracks(p: &ValidProject, base: Option<&Path>, store: Store) -> (V
     }
 }
 
-/// The clips of `was` with something that followed a track, and does not `now`, by their names.
-pub(crate) fn let_go(was: &ValidProject, now: &ValidProject) -> Vec<String> {
+/// The clips of `was` with something that followed a track, and does not `now`.
+pub(crate) fn let_go(was: &ValidProject, now: &ValidProject) -> Vec<ClipId> {
     if ValidProject::ptr_eq(was, now) {
         return Vec::new();
     }
@@ -245,7 +254,7 @@ pub(crate) fn let_go(was: &ValidProject, now: &ValidProject) -> Vec<String> {
         |p: &Project, c: &Clip| model::all_of(c).into_iter().filter(|(_, f)| model::track_of(p, f).is_some()).count();
     let of = |c: &std::sync::Arc<Clip>| {
         let n = now.clip(&c.id)?;
-        (found(now, n) < found(was, c)).then(|| crate::agent::tools::clip_name(now, n))
+        (found(now, n) < found(was, c)).then(|| c.id.clone())
     };
     was.clips.iter().filter(|c| model::any(c)).filter_map(of).collect()
 }
@@ -309,7 +318,15 @@ impl SpliceApp {
                     return Err("That mask has no track: put it on something and track it first.".into());
                 }
                 f.join(self.thing_now(&clip, &f)?);
-                self.edit(|p, ctx, _| edit(p, &clip, ctx, |c| model::set_of(c, what, Some(f))))?;
+                self.edit(|p, ctx, _| {
+                    edit(p, &clip, ctx, |c| {
+                        model::set_of(c, what, Some(f));
+                        if what.is_none() {
+                            // (One or the other takes it along.)
+                            c.placed = None;
+                        }
+                    })
+                })?;
             }
             FollowEdit::Use { clip, what, scale, rotation } => {
                 let mut f = follow_of(&clip, what)?;

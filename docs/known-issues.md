@@ -34,6 +34,10 @@ What is not built at all is listed under [What it lacks](../README.md#what-it-la
   wipe by a picture; a film dissolve, a blur, a zoom, a whip pan or a light leak. One is enough, and the message only says that the
   transition style is invalid. Nothing is damaged: the newer Splice opens the project as before. If you share
   projects, update every copy of Splice first, or change those transitions to a dissolve, a wipe, a push or a slide.
+- **Nor does one with a magic mask or a depth mask**, on a clip or as the window of a colour correction, also one that
+  is switched off: 0.2.0-alpha.2 says "Invalid mask". Remove those masks, or use drawn ones, before you hand it over.
+- **What stands in a 3D scene or is pinned by its corners lies flat in 0.2.0-alpha.2, and separated sound is heard as it
+  was recorded.** The project opens and nothing is said. The settings stay in the file for the newer Splice.
 - **Titles, pictures and masks that follow a track stand still in 0.2.0-alpha.2**, which leaves the setting in the file.
   Meanwhile, use "Make keyframes" before you hand the project over.
 - From the next version on, a project that Splice cannot read because a newer one made it says so, with both versions.

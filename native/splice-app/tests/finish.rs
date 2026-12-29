@@ -116,8 +116,7 @@ fn reach(h: &mut App<'_>, label: &str) {
 }
 
 fn open_group(h: &mut App<'_>, title: &str) {
-    h.get_by_label(title).click();
-    settle(h);
+    reach(h, title);
 }
 
 /// Types into the number on the row called `label` in the effect controls, by the keyboard alone.

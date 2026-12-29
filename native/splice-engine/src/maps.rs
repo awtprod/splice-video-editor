@@ -1275,9 +1275,14 @@ pub(crate) fn planned(project: &Project) -> Cow<'_, Project> {
 
 /// The clips of a [`planned`] sequence that are drawn between these frames. Whoever looks into the sequences
 /// that are nested goes by this, so that nobody forgets one that is an angle or has a subclip.
-pub(crate) fn drawn(planned: &Project, (first, stop): (i64, i64)) -> impl Iterator<Item = Drawn<'_>> {
+pub(crate) fn drawn(planned: &Project, frames: (i64, i64)) -> impl Iterator<Item = Drawn<'_>> {
+    on_screen(planned, frames).filter(|d| d.clip.kind == ClipKind::Video)
+}
+
+/// The same with the titles.
+fn on_screen(planned: &Project, (first, stop): (i64, i64)) -> impl Iterator<Item = Drawn<'_>> {
     planned.clips.iter().filter_map(move |c| {
-        let shown = c.kind == ClipKind::Video && c.is_enabled() && !planned.track_hidden(&c.kind, c.track);
+        let shown = c.kind != ClipKind::Audio && c.is_enabled() && !planned.track_hidden(&c.kind, c.track);
         let frames = shown.then(|| spans(planned, c)).filter(|f| f.0 < stop && f.1 > first)?;
         let media = c.media_id.as_deref().and_then(|m| planned.media_by_id(m));
         let plays = match media.and_then(|m| plan::root_media(planned, m).ok()) {
@@ -1295,9 +1300,49 @@ pub(crate) fn drawn(planned: &Project, (first, stop): (i64, i64)) -> impl Iterat
     })
 }
 
+/// What is told of each clip that is seen: its sequence, itself, and which of its frames.
+pub type Seer<'a> = &'a mut dyn FnMut(&Project, &Clip, (i64, i64));
+
+/// Everything that is seen between these frames, the titles too, and what is seen of the sequences in it while
+/// they are: `f` is given the sequence as it is [`planned`], the clip, and which of the clip's frames.
+pub fn each_seen(project: &Project, (first, stop): (i64, i64), f: Seer<'_>) {
+    let planned = planned(project);
+    for d in on_screen(&planned, (first, stop)) {
+        let within = (d.frames.0.max(first), d.frames.1.min(stop));
+        f(&planned, d.clip, within);
+        inside(&planned, &d, within, f);
+    }
+}
+
+/// The same for what is seen inside clip `c` while it is, the clip itself not included. (How long that is, the
+/// clip after it has a part in: its transition may begin with this one.)
+pub fn each_inside(project: &Project, c: &Arc<Clip>, f: Seer<'_>) {
+    let alone = Project { clips: [c.clone()].into_iter().collect(), ..project.clone() };
+    let planned = planned(&alone);
+    let frames = spans(project, c);
+    on_screen(&planned, ALL).for_each(|d| inside(&planned, &d, frames, f));
+}
+
+/// What a clip of a [`planned`] sequence that plays another one shows of that between these frames.
+fn inside(planned: &Project, d: &Drawn<'_>, (first, stop): (i64, i64), f: Seer<'_>) {
+    let (c, media) = (d.clip, d.clip.media_id.as_deref().and_then(|m| planned.media_by_id(m)));
+    let (Plays::Nest(child), Some(Ok((root, into)))) = (d.plays, media.map(|m| plan::root_media(planned, m))) else {
+        return;
+    };
+    let at = |frame: i64| {
+        let (t, pick) = plan::source_at(c, plan::lead(c), planned.frame_rate.frames(frame));
+        crate::nest::nested_frame(root, child, t + into, pick)
+    };
+    // (A clip goes one way all along.)
+    let (a, b) = (at(first), at(stop - 1));
+    each_seen(child, (a.min(b), a.max(b) + 1), f);
+}
+
 /// The timeline frames of a clip, its transitions' included.
-pub(crate) fn spans(project: &Project, c: &Clip) -> (i64, i64) {
-    let (rate, (lead, tail)) = (project.frame_rate, plan::lead_and_tail(project, c));
+pub fn spans(project: &Project, c: &Clip) -> (i64, i64) {
+    let titled = c.kind == ClipKind::Title;
+    let (lead, tail) = if titled { (Time::ZERO, Time::ZERO) } else { plan::lead_and_tail(project, c) };
+    let rate = project.frame_rate;
     (rate.frame_ceil(c.start - lead), rate.frame_ceil(c.end() + tail))
 }
 
@@ -1358,11 +1403,11 @@ pub(crate) fn named_in(project: &Project, clip: &str) -> String {
 }
 
 /// Every map in a plan, nests inside included.
-pub(crate) fn inside(plan: &plan::FramePlan, f: &mut dyn FnMut(&str)) {
+pub(crate) fn inside_of(plan: &plan::FramePlan, f: &mut dyn FnMut(&str)) {
     for l in plan.layers() {
         l.maps.iter().filter_map(|m| m.id.as_deref()).for_each(&mut *f);
         if let plan::Content::Nested { plan, .. } = &l.content {
-            inside(plan, f);
+            inside_of(plan, f);
         }
     }
 }
@@ -1371,7 +1416,7 @@ pub(crate) fn inside(plan: &plan::FramePlan, f: &mut dyn FnMut(&str)) {
 pub fn named(project: &Project, c: &Clip) -> String {
     let media = c.media_id.as_deref().and_then(|m| project.media_by_id(m));
     let at = c.start.as_secs_f64();
-    let name = media.map_or_else(|| c.id.to_string(), |m| m.name.clone());
+    let name = media.map_or("a clip", |m| &m.name);
     format!("{name} at {}:{:04.1}", (at / 60.0) as u64, at % 60.0)
 }
 
@@ -1398,44 +1443,49 @@ impl MapPlan {
 /// Every mask and window of a clip that reads a map and is switched on.
 pub(crate) fn plans(clip: &Clip, local: f64, step: f64) -> Vec<MapPlan> {
     let mut out = Vec::new();
-    // (A value's name, what it is without keyframes, its bounds.)
-    type Value<'a> = &'a dyn Fn(&str, f64, (f64, f64)) -> f64;
-    let of = |target, nth, m: &Mask, value: Value| {
-        let v = |name: &str, own: Option<f64>, default: f64, low: f64, high: f64| {
-            (value(name, own.filter(|v| v.is_finite()).unwrap_or(default), (low, high)) / 100.0) as f32
-        };
-        let (kind, clicks) = match Of::asked(m)? {
-            Of::Depth => (Kind::Depth, None),
-            Of::Subject(c) => (Kind::Subject, Some(c.into())),
-        };
-        let take = Take {
-            depth: (kind == Kind::Depth).then(|| {
-                [
-                    v("near", m.near, 0.0, 0.0, 100.0),
-                    v("far", m.far, 100.0, 0.0, 100.0),
-                    v("softness", m.softness, 0.0, 0.0, 100.0),
-                ]
-            }),
-            feather: v("feather", m.feather, 0.0, 0.0, 100.0),
-            expansion: v("expansion", m.expansion, 0.0, -100.0, 100.0),
-        };
-        Some(MapPlan { target, nth, clicks, id: m.map.as_ref().map(|m| m.id.clone()), take })
-    };
     let effects = clip.effects.as_ref().filter(|e| e.bypass != Some(true));
     let masks = effects.and_then(|e| e.masks.as_ref()).into_iter().flatten().enumerate();
     for (nth, (n, m)) in masks.filter(|(_, m)| m.enabled != Some(false)).enumerate() {
-        out.extend(of(Target::Mask(n), Some(nth), m, &|name, base, bounds| {
+        out.extend(reads(Target::Mask(n), Some(nth), m, &|name, base, bounds| {
             crate::effects::animated(clip, &format!("mask.{n}.{name}"), local, base, step, bounds)
         }));
     }
-    for s in splice_model::secondary::list(clip) {
-        if let Some(w) = s.window.as_ref().filter(|w| w.enabled != Some(false)) {
-            out.extend(of(Target::Window(s.id), None, w, &|name, base, bounds| {
-                crate::secondary::animated(clip, s.id, &format!("window.{name}"), local, base, bounds)
-            }));
-        }
-    }
+    out.extend(splice_model::secondary::list(clip).iter().filter_map(|s| of_window(clip, s, local)));
     out
+}
+
+/// The map that the window of a clip's correction reads, if it does and is switched on.
+pub(crate) fn of_window(clip: &Clip, s: &splice_model::secondary::Secondary, local: f64) -> Option<MapPlan> {
+    let w = s.window.as_ref().filter(|w| w.enabled != Some(false))?;
+    reads(Target::Window(s.id), None, w, &|name, base, bounds| {
+        crate::secondary::animated(clip, s.id, &format!("window.{name}"), local, base, bounds)
+    })
+}
+
+/// A mask's value at some time, by its name, what it is without keyframes and its bounds.
+type Value<'a> = &'a dyn Fn(&str, f64, (f64, f64)) -> f64;
+
+/// What the mask reads.
+fn reads(target: Target, nth: Option<usize>, m: &Mask, value: Value) -> Option<MapPlan> {
+    let v = |name: &str, own: Option<f64>, default: f64, low: f64, high: f64| {
+        (value(name, own.filter(|v| v.is_finite()).unwrap_or(default), (low, high)) / 100.0) as f32
+    };
+    let (kind, clicks) = match Of::asked(m)? {
+        Of::Depth => (Kind::Depth, None),
+        Of::Subject(c) => (Kind::Subject, Some(c.into())),
+    };
+    let take = Take {
+        depth: (kind == Kind::Depth).then(|| {
+            [
+                v("near", m.near, 0.0, 0.0, 100.0),
+                v("far", m.far, 100.0, 0.0, 100.0),
+                v("softness", m.softness, 0.0, 0.0, 100.0),
+            ]
+        }),
+        feather: v("feather", m.feather, 0.0, 0.0, 100.0),
+        expansion: v("expansion", m.expansion, 0.0, -100.0, 100.0),
+    };
+    Some(MapPlan { target, nth, clicks, id: m.map.as_ref().map(|m| m.id.clone()), take })
 }
 
 fn pick(back: bool) -> Pick {

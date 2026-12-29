@@ -265,6 +265,10 @@ impl Engine {
                 fx.get_or_insert_default().stabilised = Some(splice_render::Stabilised { inner });
             }
             let mut drawn = Layer { fx, ..self.layer(plan, l, p, ow, oh) };
+            // (Where its scene shows it is known when it is drawn; that it does is enough here.)
+            if l.scene.is_some() {
+                drawn.through.get_or_insert(splice_render::Through::none(ow, oh));
+            }
             for (colour, blurred) in match likely {
                 false => vec![(colour.take(), None)],
                 true => likely_colours(),

@@ -23,6 +23,7 @@ use crate::convert::Linearize;
 use crate::finish::{Code, Finish, Finisher, Grid, Pass, Take, Work};
 use crate::looks::Shadow;
 use crate::pipelines::{Ahead, Layouts, Want};
+use crate::through::{Sheet, Through};
 use crate::upload::GpuFrame;
 use crate::{Error, Gpu, Result};
 
@@ -243,6 +244,8 @@ pub struct Layer<'a> {
     pub finish: Option<Finish>,
     /// The shadow under it ([`crate::looks`]).
     pub shadow: Option<Shadow>,
+    /// Drawn flat, it is seen in perspective ([`crate::through`]; a wipe's edge stays the output's).
+    pub through: Option<Through>,
 }
 
 impl<'a> Layer<'a> {
@@ -263,7 +266,36 @@ impl<'a> Layer<'a> {
             fx: None,
             finish: None,
             shadow: None,
+            through: None,
         }
+    }
+
+    /// The layer as it is drawn flat on `sheet`, and what of it is left for the picture.
+    fn flat(&self, sheet: &Sheet) -> (Layer<'a>, Layer<'a>) {
+        let matte = self.fx.as_ref().is_some_and(|f| f.matte_view);
+        let k = sheet.fine;
+        let to = Affine { c: -sheet.from[0] * k, f: -sheet.from[1] * k, ..Affine::scale(k, k) };
+        let shadow = self.shadow.map(|s| Shadow { offset: s.offset.map(|v| v * k), blur: s.blur * k, ..s });
+        let flat = Layer {
+            crop: self.crop,
+            crop_feather: self.crop_feather,
+            gain: self.gain,
+            dip: self.dip,
+            colour: self.colour.clone(),
+            graphic: self.graphic,
+            fx: self.fx.clone(),
+            finish: self.finish.clone(),
+            shadow,
+            opacity: if matte { self.opacity } else { 1.0 },
+            ..Layer::new(self.frame, self.transform.then(to))
+        };
+        let seen = Layer {
+            opacity: if matte { 1.0 } else { self.opacity },
+            mode: if matte { BlendMode::Normal } else { self.mode },
+            edge: self.edge,
+            ..Layer::new(self.frame, Affine::IDENTITY)
+        };
+        (flat, seen)
     }
 
     /// The shadow it has, if any of it shows.
@@ -306,6 +338,8 @@ enum Stage<'a> {
     Mattes,
     /// The composite, from what the passes made.
     Finished(&'a Finished),
+    /// The composite, from the flat layer, in perspective.
+    Through(&'a Finished, &'a Sheet),
 }
 
 /// A layer's picture as the passes made it.
@@ -464,6 +498,8 @@ pub(crate) struct ShaderKey {
     dip: bool,
     /// What a finished layer, grain and a dip are computed in.
     code: Option<Code>,
+    /// A finished layer seen in perspective.
+    through: bool,
 }
 
 impl ShaderKey {
@@ -490,6 +526,7 @@ impl ShaderKey {
             Stage::Develop { .. } => ShaderKey { grain: false, vignette: false, dip: false, code: None, ..key },
             Stage::Mattes => ShaderKey { mattes: true, grain: false, vignette: false, dip: false, code: None, ..key },
             Stage::Finished(f) => key.finished(f.grid.exact, settings),
+            Stage::Through(..) => ShaderKey { through: true, ..key.finished(false, settings) },
         })
     }
 
@@ -665,6 +702,7 @@ impl ShaderKey {
             vignette,
             dip,
             code: (grain || vignette || dip).then(|| Code::of(settings)),
+            through: false,
         })
     }
 }
@@ -717,6 +755,9 @@ struct LayerParams {
     /// how much of it there is.
     dip: [f32; 4],
     vignette: [f32; 4],
+    /// Perspective: the third row of output pixel → sheet pixel, what there is of the sheet, and the
+    /// lens it is seen through ([`crate::through::FNS`]).
+    persp: [[f32; 4]; 4],
     /// Masks, key and stabilisation ([`crate::fx`]).
     fx: crate::fx::FxParams,
 }
@@ -909,6 +950,20 @@ fn params(
         let to = &f.grid.to;
         p.plane_inv[0] = [to.a as f32, to.e as f32, to.c as f32, to.f as f32];
     }
+    if let Stage::Through(_, sheet) = stage {
+        let (r, b) = (sheet.seen, sheet.part);
+        let (a, z) = (ndc((r.x0, r.y0)), ndc((r.x1, r.y1)));
+        p.quad = [[a[0], a[1], z[0], a[1]], [a[0], z[1], z[0], z[1]]];
+        p.crop = [-1e9, -1e9, 1e9, 1e9];
+        let row = |r: [f64; 3]| [r[0] as f32, r[1] as f32, r[2] as f32, 0.0];
+        (p.inv0, p.inv1) = (row(sheet.back[0]), row(sheet.back[1]));
+        p.persp[0] = row(sheet.back[2]);
+        p.persp[1] = [b.x0 as f32, b.y0 as f32, b.x1 as f32, b.y1 as f32];
+        if let Some(l) = &sheet.lens {
+            p.persp[2] = [l.to.a as f32, l.to.b as f32, l.to.c as f32, l.by as f32];
+            p.persp[3] = [l.to.d as f32, l.to.e as f32, l.to.f as f32, 1.0];
+        }
+    }
     if hdr_graded {
         // Graded in BT.709 linear light (`prim2` goes on to the target's primaries).
         p.prim = source_primaries.conversion_to(Primaries::Bt709).map(|r| [r[0] as f32, r[1] as f32, r[2] as f32, 0.0]);
@@ -1015,6 +1070,7 @@ pub(crate) fn generate(key: &ShaderKey) -> String {
     grain_at: vec4<f32>,
     dip: vec4<f32>,
     vignette: vec4<f32>,
+    persp: array<vec4<f32>, 4>,
     fx: F,
 }
 @group(0) @binding(0) var p0: texture_2d<u32>;
@@ -1104,6 +1160,9 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     }
     if key.fx_luma {
         s.push_str(crate::looks::LUMA_FN);
+    }
+    if key.through {
+        s.push_str(crate::through::FNS);
     }
     let _ = writeln!(s, "const MATTE_VIEW: bool = {};", key.fx_matte);
     s.push_str(
@@ -1332,6 +1391,9 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 );
             }
             s.push_str("    var rgb = vec3<f32>(dot(l.m_r.xyz, ycc), dot(l.m_g.xyz, ycc), dot(l.m_b.xyz, ycc));\n");
+        }
+        3 if key.through => {
+            s.push_str("    let fin_t = through(pos.xy);\n    if (fin_t.a <= 0.0) { discard; }\n    var rgb = fin_t.rgb / fin_t.a;\n");
         }
         3 => {
             s.push_str("    let fin_q = sp * l.plane_inv[0].xy + l.plane_inv[0].zw;\n    let fin_n = vec2<i32>(textureDimensions(fin)) - vec2<i32>(1);\n");
@@ -2105,7 +2167,8 @@ impl Compositor {
         target: &wgpu::Texture,
         layers: &[Layer<'_>],
     ) -> Result<wgpu::SubmissionIndex> {
-        self.draw_layers(gpu, target, layers, true)
+        let background = self.settings.background;
+        self.draw_layers(gpu, target, layers, Some(background))
     }
 
     /// Draws `layers` (bottom first) over what `target` already holds (no clear).
@@ -2115,7 +2178,28 @@ impl Compositor {
         target: &wgpu::Texture,
         layers: &[Layer<'_>],
     ) -> Result<wgpu::SubmissionIndex> {
-        self.draw_layers(gpu, target, layers, false)
+        self.draw_layers(gpu, target, layers, None)
+    }
+
+    /// A layer that is seen in perspective, drawn flat: how it is seen, its picture, and what is left
+    /// to do with it (`None`: nothing of it is in the picture).
+    fn sheet<'a>(
+        &mut self,
+        gpu: &Gpu,
+        layer: &Layer<'a>,
+        through: &Through,
+        size: (u32, u32),
+    ) -> Result<Option<(Layer<'a>, Finished, Sheet)>> {
+        if self.settings.output != OutputMode::Linear {
+            return Err(Error::Unsupported("perspective in a signal composite".into()));
+        }
+        let Some(sheet) = through.sheet(size, gpu.device.limits().max_texture_dimension_2d) else { return Ok(None) };
+        let (flat, seen) = layer.flat(&sheet);
+        let texture = self.finisher.take(gpu, sheet.size.0, sheet.size.1)?;
+        self.draw_layers(gpu, &texture, &[flat], Some([0.0; 4]))?;
+        let bind = self.finisher.bind_drawn(gpu, &texture);
+        let grid = Grid { w: sheet.size.0, h: sheet.size.1, to: Affine::IDENTITY, exact: false };
+        Ok(Some((seen, Finished { texture, bind, grid }, sheet)))
     }
 
     fn draw_layers(
@@ -2123,12 +2207,32 @@ impl Compositor {
         gpu: &Gpu,
         target: &wgpu::Texture,
         layers: &[Layer<'_>],
-        clear: bool,
+        clear: Option<[f64; 4]>,
     ) -> Result<wgpu::SubmissionIndex> {
         self.finisher.tick();
+        let size = (target.width(), target.height());
+        if layers.iter().any(|l| l.through.is_some()) {
+            // Each of those is drawn flat first, and then between the layers under and over it.
+            let (mut from, mut clear, mut drawn) = (0, clear, None);
+            for (i, l) in layers.iter().enumerate() {
+                let Some(through) = &l.through else { continue };
+                if i > from {
+                    drawn = Some(self.draw_layers(gpu, target, &layers[from..i], clear.take())?);
+                }
+                from = i + 1;
+                if let Some((seen, picture, sheet)) = self.sheet(gpu, l, through, size)? {
+                    let stage = Stage::Through(&picture, &sheet);
+                    drawn = Some(self.draw_stages(gpu, target, &[(&seen, stage)], clear.take())?);
+                    self.finisher.give(picture.texture);
+                }
+            }
+            return match drawn {
+                Some(drawn) if from == layers.len() && clear.is_none() => Ok(drawn),
+                _ => self.draw_layers(gpu, target, &layers[from..], clear),
+            };
+        }
         let finished: Vec<Option<Finished>> =
             layers.iter().map(|l| self.finish_layer(gpu, l)).collect::<Result<_>>()?;
-        let size = (target.width(), target.height());
         let shadows = layers.iter().zip(&finished).map(|(l, f)| self.shadow(gpu, l, f.as_ref(), size));
         let shadows: Vec<Option<(Layer<'_>, Finished)>> = shadows.collect::<Result<_>>()?;
         let mut stages: Vec<(&Layer<'_>, Stage<'_>)> = Vec::new();
@@ -2136,7 +2240,7 @@ impl Compositor {
             stages.extend(s.as_ref().map(|(l, f)| (l, Stage::Finished(f))));
             stages.push((l, f.as_ref().map_or(Stage::Layer, Stage::Finished)));
         }
-        let drawn = self.draw_stages(gpu, target, &stages, clear.then_some(self.settings.background));
+        let drawn = self.draw_stages(gpu, target, &stages, clear);
         shadows.into_iter().flatten().for_each(|(_, f)| self.finisher.give(f.texture));
         finished.into_iter().flatten().for_each(|f| self.finisher.give(f.texture));
         drawn
@@ -2265,6 +2369,12 @@ impl Compositor {
     /// Adds what drawing `layer` takes to `ahead`, for [`Gpu::prepare`]. Of its frame only the
     /// kind counts (its size, its layout and its colour), of its numbers only which there are.
     pub fn ahead(&self, gpu: &Gpu, layer: &Layer<'_>, ahead: &mut Ahead) -> Result<()> {
+        if let Some(sheet) = layer.through.and_then(|t| t.sheet((1920, 1080), 8192)) {
+            let (flat, seen) = layer.flat(&sheet);
+            let key = ShaderKey::of(&seen, Stage::Layer, &self.settings)?.finished(false, &self.settings);
+            ahead.add(Want::Layer(Box::new(ShaderKey { through: true, ..key })));
+            return self.ahead(gpu, &flat, ahead);
+        }
         let of = |layer: &Layer<'_>, stage| ShaderKey::of(layer, stage, &self.settings);
         let code = Code::of(&self.settings);
         let none = Finish::default();
@@ -2484,7 +2594,10 @@ impl Compositor {
                     let ((layer, stage), key) = (&layers[i], &keys[i]);
                     let Some(pipeline) = &pipelines[i] else { continue };
                     pass.set_pipeline(pipeline);
-                    let picture = if let Stage::Finished(f) = stage { &f.bind } else { &layer.frame.bind };
+                    let picture = match stage {
+                        Stage::Finished(f) | Stage::Through(f, _) => &f.bind,
+                        _ => &layer.frame.bind,
+                    };
                     pass.set_bind_group(0, picture, &[]);
                     pass.set_bind_group(1, &self.uniform_bind, &[(i as u64 * PARAM_STRIDE) as u32]);
                     if key.working() || key.has_maps() {
