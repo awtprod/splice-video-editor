@@ -19,7 +19,8 @@ use crate::program::{Drawn, ProgramRenderer, RenderRequest};
 /// is ([`crate::engine::EngineRenderer`], on a thread of its own).
 pub struct EngineSource {
     pub project: splice_model::ValidProject,
-    renderer: crate::engine::EngineRenderer,
+    /// (Replaced by tests: a slow source.)
+    pub renderer: crate::engine::EngineRenderer,
     base: Option<PathBuf>,
     pub last: Drawn,
     /// Why there is no picture (the dark slate is shown).
@@ -83,6 +84,8 @@ pub struct SourceMonitor {
     audio_failed: bool,
     /// Drawn by the engine instead of a decoder (camera RAW originals).
     pub engine: Option<EngineSource>,
+    /// What still draws for a source that was left: waited for at the end of the program only.
+    leaving: Vec<crate::engine::Drawing>,
 }
 
 impl SourceMonitor {
@@ -122,6 +125,7 @@ impl SourceMonitor {
             made: false,
             audio_failed: false,
             engine: None,
+            leaving: Vec::new(),
         }
     }
 
@@ -140,6 +144,12 @@ impl SourceMonitor {
     /// Draws the open source through the engine with `project` (a project of that one clip),
     /// or (`None`) through its decoder.
     pub fn use_engine(&mut self, project: Option<splice_model::ValidProject>, base: Option<PathBuf>) {
+        if project.is_none()
+            && let Some(mut e) = self.engine.take()
+        {
+            self.leaving.retain(|d| !d.is_over());
+            self.leaving.extend(e.renderer.leave());
+        }
         self.engine = project.map(|project| match self.engine.take() {
             // The engine (and what it has open) is kept from one source to the next.
             Some(mut e) => {

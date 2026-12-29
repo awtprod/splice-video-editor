@@ -405,6 +405,49 @@ fn nothing_is_drawn_any_more_once_the_application_is_gone() {
     assert_eq!(std::sync::Arc::strong_count(&frame), 1, "the thread that draws has ended");
 }
 
+/// The interface does not wait for a source that is left while it is still drawn.
+#[test]
+fn leaving_a_slow_source_holds_nothing_up() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    let _serial = serial();
+    let dir = common::scratch("int-leaves");
+    let m = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    cut(&mut app, &m, 1);
+    let raw = splice_raw::fixtures::DngSpec { width: 480, height: 320, iso: Some(800), ..Default::default() };
+    std::fs::create_dir_all(dir.join("raw")).unwrap();
+    let raw = splice_raw::fixtures::write_sequence(&dir.join("raw"), "R", 2, &raw).unwrap()[0].clone();
+    app.run(Command::Import(vec![raw.clone()])).unwrap();
+    common::wait_probes(&mut app);
+    let raw = common::media_id(&app, &raw);
+    let film = app.doc.project().media.first().unwrap().id.clone();
+    app.run(Command::OpenSource(raw)).unwrap();
+    // 1 while the file is looked for, 2 when that is over.
+    let frame = std::sync::Arc::new(AtomicU8::new(0));
+    let state = frame.clone();
+    let slow: splice_engine::MediaResolver = std::sync::Arc::new(move |_| {
+        if state.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            std::thread::sleep(Duration::from_millis(3000));
+            state.store(2, Ordering::Release);
+        }
+        None
+    });
+    let source = app.source.engine.as_mut().expect("the engine draws camera RAW");
+    source.renderer = splice_app::engine::EngineRenderer::with_resolver(256, slow);
+    app.source.redraw_engine();
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    let started = Instant::now();
+    while frame.load(Ordering::Acquire) == 0 {
+        assert!(started.elapsed() < Duration::from_secs(30), "a frame is asked for");
+        h.step();
+    }
+    h.state_mut().run(Command::OpenSource(film)).unwrap();
+    assert_eq!(frame.load(Ordering::Acquire), 1, "it did not wait for the frame");
+    // (The end of the program does.)
+    drop(h);
+    assert_eq!(frame.load(Ordering::Acquire), 2);
+}
+
 #[test]
 fn export_dialog_cancel_leaves_the_file_then_an_export_ffprobe_reads() {
     let _serial = serial();
