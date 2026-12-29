@@ -1076,13 +1076,12 @@ fn hypothesis(
         }
     }
     begun.sort_by(|a, b| a.0.total_cmp(&b.0));
-    begun.iter().for_each(|(p, w)| {
+    begun.iter().for_each(|(poor, w)| {
         log::trace!(
-            "camera begun: from {:.2}, {:.3}, {} points, keys {:?}",
+            "camera begun: from {:.2}, {poor:.3}, {} points, {} keys",
             w.from.exp(),
-            p,
             w.spots.iter().filter(|s| s.x.is_some()).count(),
-            w.known.iter().enumerate().filter(|k| *k.1).map(|k| k.0).collect::<Vec<_>>()
+            w.known.iter().filter(|k| **k).count()
         );
     });
     let mut best: Option<(f64, World)> = None;

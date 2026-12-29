@@ -580,6 +580,33 @@ Also in `finish`, keyframes and all (`finish.<part>.<field>`); a new one is a pa
   81 / 6, lens correction 61 / 4, luma key 51 / 5, vignette 61 / 38, mosaic 136 / 45, glow of 3 % 217 / 43 and of 25 %
   179 / 42, shadow 293 / 58.
 
+### 3D camera, things in the scene, corner pin
+
+**Camera** (`camera`, `camera_points`, `camera_solve` and its parts). Points all over the picture (up to a few hundred at
+a time, new ones as they leave) are followed through the clip's frames at 960 wide. Two frames that lie far enough apart
+begin (five points at a time with a guessed or given focal length, the pair that most agree on), the others are added
+by the points they share, and everything is adjusted together: every frame, every point, the focal length (one, or one a
+frame for a zoom) and one number for the lens' bend. What does not fit is left out and does not come back: people, cars.
+A camera that only turns is found as such; one that stands still, or a shot in which too little agrees, is refused with
+the reason. Written from the published methods; no code of others was used.
+
+Measured on 48 to 72 frames of rendered scenes with known cameras (a slide, a half orbit, by hand, with a person
+walking through, a long lens, a zoom while moving, a bent lens, heavy grain): direction right to 0.02–0.12°, place to
+0.1–1.4 % of the way it went, focal length to 0.03–2.4 %, points 0.11–0.35 pixels off at 960 wide. On a tripod that zooms
+only the ratio of the focal lengths can be known. 2 to 6 seconds for such a shot on 20 shared cores; long takes with much
+moving in them take minutes (a take of 30 s with an actor in most of it was refused after two and a half).
+
+**Things in the scene** (`scene`, `splice-render`'s `Through`). A layer is drawn on a sheet the size of the frame and that is
+seen through one perspective map, with the footage's lens bend; what is behind the camera is cut off. Sampling and edges
+are measured where the pixel lies, so near and far parts are equally sharp. Layers without it are drawn as before, to the
+bit. A lens *correction* on the footage is taken as straight around the thing's anchor, so far from it a large thing is a
+little off.
+
+**Corner pin** (`pin`, `camera_plane`). The same map from four corners. A surface is followed from frame to frame by the
+points on it, and put right by small pictures of it from the first frame, so that nothing adds up. On the rendered walls
+and floors 0.08–0.4 pixels on average at 960 wide (0.7 on a floor under heavy grain), 1.6 at worst (4 under grain);
+2 to 5 seconds for 72 frames.
+
 ## Not rendered yet
 
 Passed through untouched in the project, drawn without, and reported as
