@@ -250,6 +250,8 @@ pub enum Command {
     Track(crate::tracking::TrackEdit),
     /// Work out what a mask made from the picture reads, stop that, or delete all of it.
     Map(crate::maps_ui::MapEdit),
+    /// Set a depth mask to the distance of what was clicked on.
+    Depth(crate::depth::DepthEdit),
     /// The magic mask: its clicks, and what is made of it.
     Subject(SubjectEdit),
     /// Go along with a track of another clip, or no more.
@@ -915,6 +917,7 @@ impl SpliceApp {
             Command::CancelAnalysis(id) => self.cancel_analysis(&id)?,
             Command::Track(e) => self.track_edit(e)?,
             Command::Map(e) => self.map_edit(e)?,
+            Command::Depth(e) => self.depth_edit(e)?,
             Command::Subject(e) => self.subject_edit(e)?,
             Command::Follow(e) => self.follow_edit(e)?,
             Command::AutoColour(id) => self.auto_colour(&id)?,
@@ -1293,6 +1296,7 @@ impl SpliceApp {
                 self.select(ids, SelectMode::Replace);
             }
             // (Escape puts an eyedropper away before anything else.)
+            Action::Deselect if self.depth_picking() => self.depth.picking = false,
             Action::Deselect if self.subject.in_hand().is_some() => {
                 self.run(Command::Subject(SubjectEdit::Tool(None)))?
             }

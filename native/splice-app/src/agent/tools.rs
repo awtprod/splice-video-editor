@@ -93,6 +93,8 @@ pub enum Measure {
     Track,
     /// What is said, or a model for that is fetched ([`crate::speech`]).
     Speech,
+    /// How far away everything in a clip is ([`crate::depth`]).
+    Depth,
     /// A magic mask is outlined or followed ([`crate::subject`]).
     Subject,
 }
@@ -118,6 +120,7 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     all.extend(super::window::tools());
     all.extend(super::speech::tools());
     all.extend(super::models::tools());
+    all.extend(super::depth::tools());
     all.extend(super::subject::tools());
     all.extend(super::separate::tools());
     all
@@ -626,8 +629,8 @@ pub fn offered(c: &Command) -> Offer {
         Command::Follow(_) => Tool("follow_track"),
         Command::Track(_) => Tool("track_motion"),
         Command::Map(MapEdit::Stop | MapEdit::Cancel) => ENDS,
-        // (What makes a map brings its tool along.)
-        Command::Map(MapEdit::Make(..)) => HAND,
+        Command::Map(MapEdit::Make(..)) | Command::Depth(_) => Tool("depth_mask"),
+        Command::Map(MapEdit::Right(..)) => Offer::No("puts away a notice that the user has read"),
         Command::Map(MapEdit::DeleteAll) => {
             Offer::No("says how large they are first; then deletes the depth and subjects of every project")
         }
@@ -766,6 +769,7 @@ mod tests {
                 "a progress bar's button; Stop in the chat ends what a call waits for, and switching it off what runs on after its call",
                 "asks how large the folder is first; then deletes every proxy of every project",
                 "opens a dialog of the program's; what it does has a tool of its own",
+                "puts away a notice that the user has read",
                 "says how large they are first; then deletes the depth and subjects of every project",
                 "the chat ends with the program",
                 "throws away unsaved work of another session, which only the program's own question may",
@@ -787,7 +791,7 @@ mod tests {
         assert_eq!(
             [of("HAND"), of("ASKS"), of("ENDS")],
             [
-                "Files ShowAutomation SourceSeek SetTargets PickSecondary PickKey PickNeutral Map Make SelectTransition \
+                "Files ShowAutomation SourceSeek SetTargets PickSecondary PickKey PickNeutral SelectTransition \
                  TrimMode TrimCycle TrimBy TrimNext",
                 "Show Close SaveProjectAs Import SequenceSettings",
                 "CancelAnalysis Map Stop Cancel StopBalance Cancel",

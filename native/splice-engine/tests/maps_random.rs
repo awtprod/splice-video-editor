@@ -122,7 +122,7 @@ impl Film {
             Film { maps: Maps::new(dir.join("maps")), dir, path, other, still, ids: vec![Default::default(); 3] };
         for (set, lost) in [0, 1, STILL].into_iter().flat_map(|s| [(s, false), (s, true)]) {
             let (file, clicks) = (if set == STILL { &f.still } else { &f.path }, clicks(set, lost));
-            let about = About::new(Of::Subject(&clicks), "by hand", 1, &Content::of(file).unwrap());
+            let about = About::now(Of::Subject(&clicks), &Content::of(file).unwrap());
             f.ids[set][usize::from(lost)] = about.id();
             let mut w = f.maps.write(&about).unwrap();
             let frames = if set == STILL { 1 } else { FRAMES };
@@ -260,7 +260,7 @@ impl Judge<'_> {
     }
 
     fn check(&self, p: &Project, frames: (i64, i64)) -> Result<(), String> {
-        maps::check(p, Some(&self.film.maps), &|m| m.path.clone().map(PathBuf::from), frames)
+        maps::check(p, Some(&self.film.maps), &|m| m.path.clone().map(PathBuf::from), frames, &|| true).map(|_| ())
     }
 
     /// `all`: whether it is drawn also where the export asks. `Err`: it is not a fair arrangement.

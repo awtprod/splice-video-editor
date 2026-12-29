@@ -81,7 +81,7 @@ pub trait Finder: Send + Sync {
 
 /// The map that `clicks` on `file` make.
 pub fn about(clicks: &[Click], file: &Content) -> About {
-    About::new(Of::Subject(clicks), MAKER.0, MAKER.1, file)
+    About::now(Of::Subject(clicks), file)
 }
 
 /// Why nothing can be followed from `clicks`, for the user.

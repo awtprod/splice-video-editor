@@ -26,7 +26,7 @@ fn of(kind: Kind) -> Of<'static> {
 }
 
 fn about(kind: Kind) -> About {
-    About::new(of(kind), "test", 1, &file(1))
+    About::now(of(kind), &file(1))
 }
 
 fn span(n: u64) -> Span {
@@ -199,7 +199,7 @@ fn a_map_is_for_the_clicks_it_was_made_from() {
         ..Default::default()
     };
     let one = mask(model::SUBJECT, &[click(50.0)]);
-    let about = About::new(Of::asked(&one).unwrap(), "test", 1, &file(1));
+    let about = About::now(Of::asked(&one).unwrap(), &file(1));
     assert!(about.is_for(Of::asked(&one).unwrap()));
     let c = click(50.0);
     let others = [
@@ -213,7 +213,7 @@ fn a_map_is_for_the_clicks_it_was_made_from() {
     ];
     for other in others {
         assert!(!about.is_for(Of::Subject(&other)), "{other:?}");
-        assert_ne!(About::new(Of::Subject(&other), "test", 1, &file(1)).id(), about.id());
+        assert_ne!(About::now(Of::Subject(&other), &file(1)).id(), about.id());
     }
     assert!(!about.is_for(Of::Depth) && Of::asked(&mask("ellipse", &[])).is_none());
 }
@@ -404,6 +404,67 @@ fn a_damaged_frame_is_made_again() {
     }
 }
 
+/// A frame was made twice, and differently: the one made last is given, and when that is damaged the
+/// one before it.
+#[test]
+fn the_newest_good_one_of_a_frame_is_given() {
+    let f = Folder::new("twice");
+    let maps = Maps::new(&f.0);
+    let about = about(Kind::Depth);
+    let id = about.id();
+    let mut runs = Vec::new();
+    for made in [1, 9] {
+        let mut w = maps.write(&about).unwrap();
+        // (Within one file too: the later one.)
+        (made..made + 2).for_each(|k| w.put(0, span(0), &depth(k)).unwrap());
+        runs.push(w.path.clone());
+    }
+    // (By the name, which begins with the time, and not by the order they are found in.)
+    let names = ["2.frames", "10.frames"].map(|n| f.0.join(&id).join(n));
+    assert!(names[1] < names[0]);
+    runs.iter().zip(&names).for_each(|(from, to)| std::fs::rename(from, to).unwrap());
+    for maps in [maps, Maps::new(&f.0)] {
+        assert_eq!(maps.frame(&id, 0), Some(depth(2)), "the last of the file whose name is the last");
+    }
+    // The damage is met when it is drawn: then the one before it is there.
+    for left in [1, 10, 9] {
+        let at = {
+            let maps = Maps::new(&f.0);
+            assert!(maps.frame(&id, 0).is_some());
+            maps.look(&id, false, |k| k.newest(0).cloned()).unwrap().unwrap()
+        };
+        let path = f.0.join(&id).join(&*at.run);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[at.at as usize + HEAD + 20] ^= 0x10;
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(Maps::new(&f.0).frame(&id, 0), Some(depth(left)));
+    }
+}
+
+/// A look through a long map ends when it is told to, and the next one goes on from there.
+#[test]
+fn a_long_look_is_ended_and_gone_on_with() {
+    let f = Folder::new("long");
+    let id = about(Kind::Depth).id();
+    let mut w = Maps::new(&f.0).write(&about(Kind::Depth)).unwrap();
+    let count = 8 * ASK as u64;
+    let map = Map { width: 1, height: 1, data: Data::Depth(vec![7]) };
+    (0..count).for_each(|n| w.put(n, span(n), &map).unwrap());
+    let maps = Maps::new(&f.0);
+    let known = || maps.lock().get(&id).map_or(0, |k| k.frames.len());
+    let asked = std::cell::Cell::new(0);
+    let twice = || asked.replace(asked.get() + 1) < 1;
+    let mut before = 0;
+    for _ in 0..3 {
+        asked.set(0);
+        assert_eq!(maps.refresh(&id, &twice), Some(false));
+        assert!(known() > before && known() < count as usize, "{} of {count}", known());
+        before = known();
+    }
+    assert_eq!(maps.refresh(&id, &|| true), Some(true));
+    assert_eq!(maps.frames(&id, ..), (0..count).collect::<Vec<u64>>());
+}
+
 /// Another window deletes what this one works on: it hears of it, and does not say it was done.
 #[test]
 fn what_was_deleted_meanwhile_is_not_made_in_silence() {
@@ -543,4 +604,117 @@ fn a_making_is_stopped_cancelled_and_waits_for_an_export() {
     assert_eq!(wait(|| m.take()), Err(CANCELLED.into()));
     let m = Making::start(|_| panic!("on purpose")).unwrap();
     assert!(wait(|| m.take()).unwrap_err().contains("unexpectedly"));
+}
+
+/// Frames that belong together are there all at once or not at all, and go with the run they are of.
+#[test]
+fn frames_are_joined_all_at_once() {
+    let folder = Folder::new("maps-apart");
+    let maps = Maps::new(&folder.0);
+    let about = about(Kind::Depth);
+    let id = about.id();
+    let files = || std::fs::read_dir(folder.0.join(&id)).unwrap().count();
+    let mut first = maps.write(&about).unwrap();
+    (0..6).for_each(|n| first.put(n, span(n), &depth(n)).unwrap());
+    let mut to = maps.write(&about).unwrap();
+    to.put(8, span(8), &depth(8)).unwrap();
+    let before = files();
+    let part = |to: &Writer| {
+        let mut part = to.apart().unwrap();
+        (4..8).for_each(|n| part.put(n, span(n), &depth(n + 20)).unwrap());
+        assert!(part.put(9, span(9), &subject(9)).is_err());
+        part
+    };
+    let left = part(&to);
+    assert_eq!(
+        (maps.frames(&id, ..), maps.frame(&id, 4)),
+        (vec![0, 1, 2, 3, 4, 5, 8], Some(depth(4))),
+        "not there yet"
+    );
+    drop(left);
+    assert_eq!(files(), before, "nothing is left of it");
+    let all = part(&to);
+    let old = [3, 4].map(|n| maps.recorded(&id, n).unwrap().0);
+    to.join(all).unwrap();
+    // (Without a look into the folder: a run that goes on from what it has fitted needs the new one.)
+    assert_eq!(maps.look(&id, false, |k| k.newest(4).map(Place::record)), Some(maps.record(&id, 4)));
+    let new = [3, 4].map(|n| maps.recorded(&id, n).unwrap());
+    assert!(new[0].0 == old[0] && new[1].0 != old[1], "only what was fitted is another one");
+    assert_eq!((maps.record(&id, 4).as_ref(), &new[1].1), (Some(&new[1].0), &depth(24)));
+    assert_eq!(maps.frames(&id, ..), (0..9).collect::<Vec<_>>());
+    for n in 0..9 {
+        assert_eq!(maps.frame(&id, n), Some(depth(if (4..8).contains(&n) { n + 20 } else { n })), "{n}");
+    }
+    to.forget().unwrap();
+    assert_eq!((maps.frames(&id, ..), maps.frame(&id, 4)), ((0..6).collect(), Some(depth(4))));
+}
+
+/// Another window of Splice makes a frame again: that is known a second later, though nobody asks for more
+/// than which one is read.
+#[test]
+fn what_another_window_makes_is_found() {
+    let folder = Folder::new("maps-another-window");
+    let (maps, other) = (Maps::new(&folder.0), Maps::new(&folder.0));
+    let about = about(Kind::Depth);
+    let id = about.id();
+    maps.write(&about).unwrap().put(1, span(1), &depth(1)).unwrap();
+    let (old, _) = maps.recorded(&id, 1).unwrap();
+    other.write(&about).unwrap().put(1, span(1), &depth(5)).unwrap();
+    std::thread::sleep(LOOKED + Duration::from_millis(20));
+    assert_ne!(maps.record(&id, 1), Some(old));
+    assert_eq!(maps.recorded(&id, 1).unwrap().1, depth(5));
+}
+
+#[test]
+fn a_map_is_claimed_by_one_and_what_was_half_done_goes() {
+    let folder = Folder::new("maps-claim");
+    let maps = Maps::new(&folder.0);
+    let about = about(Kind::Depth);
+    let id = about.id();
+    let part = folder.0.join(&id).join("1.frames.part");
+    maps.write(&about).unwrap().put(0, span(0), &depth(0)).unwrap();
+    std::fs::write(&part, "half").unwrap();
+    let other = "1".repeat(32);
+
+    let mine = maps.claim(&id).unwrap();
+    assert!(!part.exists() && maps.frame(&id, 0).is_some());
+    assert_eq!(Maps::new(&folder.0).claim(&id).err(), Some(Other::Here), "by whatever store");
+    assert!(maps.claim(&other).is_ok(), "another map");
+    std::fs::write(&part, "half").unwrap();
+    drop(mine);
+
+    // As another process holds it.
+    let lock = std::fs::File::options().write(true).open(maps.lock_file(&id)).unwrap();
+    lock.try_lock().unwrap();
+    assert_eq!(maps.claim(&id).err(), Some(Other::Elsewhere));
+    assert_eq!(maps.claim(&id).err(), Some(Other::Elsewhere), "and not by this one after that");
+    assert!(part.exists(), "it is the other's");
+    // (Deleted all the same: whoever works on it finds out.)
+    maps.delete(&id).unwrap();
+    assert!(maps.lock_file(&id).exists() && !folder.0.join(&id).exists());
+    drop(lock);
+    assert!(maps.claim(&id).is_ok());
+
+    maps.write(&about).unwrap().put(0, span(0), &depth(0)).unwrap();
+    maps.delete_all().unwrap();
+    assert!(!maps.lock_file(&id).exists() && maps.kept() == Kept::default());
+}
+
+#[test]
+fn what_does_not_hang_together_is_known() {
+    let folder = Folder::new("maps-rows");
+    let maps = Maps::new(&folder.0);
+    let about = about(Kind::Depth);
+    let id = about.id();
+    let mut to = maps.write(&about).unwrap();
+    for n in [2, 3, 4, 5, 9, 10] {
+        to.put(n, span(n), &depth(n)).unwrap();
+    }
+    assert_eq!([0, 2, 4, 6, 9].map(|n| maps.row(&id, n)), [0, 4, 2, 0, 2]);
+    let shown = |of: &[u64]| of.iter().map(|n| (span(*n).from, false)).collect::<Vec<_>>();
+    let others = |of: &[u64]| maps.others(&id, shown(of).into_iter());
+    assert!(others(&[3, 4]) && others(&[4, 5, 6]) && others(&[9]));
+    assert!(!others(&[3, 9]) && !others(&[7]) && !maps.others(&"0".repeat(32), shown(&[1]).into_iter()));
+    (6..9).for_each(|n| to.put(n, span(n), &depth(n)).unwrap());
+    assert!(!others(&[3, 4]) && !others(&[9]), "they hang together now");
 }

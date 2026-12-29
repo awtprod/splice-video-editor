@@ -80,6 +80,19 @@ pub fn sources(set: &ClipSet) -> (Option<&Arc<Clip>>, Option<&Arc<Clip>>) {
 /// clip does not have is reset. Keyframes come along, their times stretched to each clip's
 /// length. One edit.
 pub fn paste_attributes(p: &ValidProject, set: &ClipSet, to: &[ClipId], what: Attributes, ctx: Ctx) -> Outcome {
+    paste_what_fits(p, set, to, what, ctx, &mut 0)
+}
+
+/// [`paste_attributes`]; `left`: how many masks made from the picture, and corrections with such a
+/// window, were left out on clips that have no picture of their own.
+pub fn paste_what_fits(
+    p: &ValidProject,
+    set: &ClipSet,
+    to: &[ClipId],
+    what: Attributes,
+    ctx: Ctx,
+    left: &mut usize,
+) -> Outcome {
     ensure_unblocked(&ctx)?;
     let targets: Vec<&Arc<Clip>> = p.clips.iter().filter(|c| to.contains(&c.id)).collect();
     if targets.is_empty() {
@@ -193,6 +206,9 @@ pub fn paste_attributes(p: &ValidProject, set: &ClipSet, to: &[ClipId], what: At
                 _ => &[],
             };
             none.iter().for_each(|part| finish::remove(&mut c, part));
+        }
+        if from_picture.is_some() && !crate::maps::has_picture(p, t) {
+            *left += crate::maps::take_off(&mut c);
         }
     }
     // What came along follows what is there, never itself; what followed a mask that was replaced

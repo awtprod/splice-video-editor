@@ -48,6 +48,29 @@ Click a person or a thing, and Splice outlines it and follows it through the cli
 - Everything runs on your computer's processor; no picture leaves it. A 1920 × 800 film took about half a second a frame on a 20-core computer, so a 10-second shot takes about 2 minutes; a slower or busy computer takes longer.
 - It does not work on camera RAW, on a nested sequence (open it and mask the clips in it) or on an adjustment clip. Fine loose hair, glass and motion blur are outlined, not made half transparent.
 
+### Depth masks (native application)
+
+A depth mask takes what is between two distances from the camera: the person and not the wall behind, or the background and not the person. Nobody draws it. It works as a clip's mask and as the window of a colour correction, so the background can be cut away, darkened, taken out of colour, blurred or hidden.
+
+1. **Effect controls → Masks → + Depth**, or **Depth** as the window of a correction in the Colour panel. The first time, Splice asks to fetch the model (99 MB from huggingface.co, once). Nothing of your picture leaves the computer.
+2. **Analyze.** The row says about how long it will take. It works in the background on what the clip shows; you go on editing. **Stop** keeps what is done, and it goes on from there.
+3. **Show depth** shows the distances in the monitor, near is light and far is dark, with what the mask takes tinted. **Set distance** and a click on a thing put **Near** and **Far** round it. Or move the sliders: 0 is the nearest and 100 the farthest of the shot. **Softness** is how far it fades out at both ends; near 0 and far 100 are open ends. All of them can be keyframed.
+
+What to expect:
+
+- **It takes time.** About 1.3 to 2.5 seconds a frame (measured on a 20-core computer that had other work, on eight threads), so half a minute to a minute for each second of film. The graphics card is not used. Only the frames a clip shows are worked out, once for each file, however often it is used.
+- **It takes room.** About 120 to 280 KB a frame (wide pictures take most), so 200 to 400 MB for a minute of film, beside Splice's settings and not in the project. The row under the mask says how much there is and deletes it.
+- **Distances are relative.** They are good for telling things apart in a shot, not for metres. 0 to 100 is the depth at the shot's beginning; something that comes much nearer later goes below 0 and is still taken by an open near end. After a cut inside a clip the scale begins anew. A flash or a few black frames (up to six) do not change it, and a short shot of up to six frames in the middle of another gets a scale of its own. Light that washes out one part of the picture only, or a hand before most of the lens, can be taken for such a short shot: then the few frames have their own scale, and the shot goes on behind them as before.
+- **In a long shot, look at the end too.** The numbers creep a little as the camera and the people move: in a walk of seven seconds the same person went from 31 to 48. If somebody falls out of the mask later in the shot, keyframe **Far** there. In a drawn scene with a still scale the creeping was half a percent after four seconds.
+- **Two parts of one shot, worked out apart, have two scales.** If you split a shot, delete the middle and analyze both ends, the same Near and Far mean other distances in each, and the row under the mask says so. When the gap is worked out later, Splice puts the later part (up to its next cut) on the scale of the earlier one. Then the status line names the clips whose Near and Far were set before that, and each says it in its own row until you touch **Near** or **Far** or press **They are right**. That lasts as long as the project is open. A map belongs to the file: another project that uses the same shot is not told, so look at its depth masks once.
+- **One window at a time.** If two windows of Splice are to work out the depth of the same file, the second one says that the first is at it. Start it again when that is done; what is there by then is not worked out twice.
+- **The floor is as far away as the feet on it.** A mask for a person takes the strip of floor they stand on too, and whoever stands beside them.
+- **A blurred background is made from the background only**, so the person does not glow into it. In a gap in the person that is narrower than about three times the blur (between an arm and the body) the blur is the ordinary one and has their light in it, because the mean of a few pixels would hide less. A mosaic does mix them in, in the squares their edge goes through. What is hidden is no easier to read than with the ordinary blur, but the outline of the mask stays to be seen: to hide writing or a face, draw a window that is larger than it. There is no blur that grows with the distance yet.
+- Glass, mirrors, screens, smoke, hair and thin wires are often wrong. In a scene with known distances the numbers held to 0.7 % of the depth over two seconds, and at edges within three samples of a jump to 4 %.
+- The model looks at each frame by itself, and its numbers jump. Splice holds them steady along the motion: what was left of the flicker is less than a quarter in that scene, and half in a real shot.
+
+An adjustment clip, a title and a nested sequence have no depth of their own: put the mask on the clip itself. Attributes or a grade pasted on an adjustment clip or a title leave such masks out, and corrections whose window is one, and the status line says so.
+
 ## Chroma key
 
 - Pick the key colour from a swatch or with the monitor eyedropper, which samples the clip on its own.

@@ -164,7 +164,7 @@ pub fn picked(q: Option<&Qualifier>, pick: Pick, rgb: [f64; 3]) -> Result<Qualif
 
 impl SpliceApp {
     /// The clip and its open correction, while the colour page's list shows it.
-    fn secondary_in_hand(&self) -> Option<(std::sync::Arc<Clip>, u8)> {
+    pub(crate) fn secondary_in_hand(&self) -> Option<(std::sync::Arc<Clip>, u8)> {
         let tab = Tab::Colour;
         if !(self.visible.contains(&tab) || self.visible_before.contains(&tab)) || !self.secondaries.unfolded {
             return None;

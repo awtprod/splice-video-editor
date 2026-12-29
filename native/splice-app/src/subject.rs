@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use egui::{Color32, ColorImage, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, Ui, vec2};
-use splice_engine::maps::{About, Data, Map, click_time};
+use splice_engine::maps::{About, Data, Map, Record, click_time};
 use splice_engine::subject::{self as engine, Finder, Finding, Outlined};
 use splice_model::edit::behind;
 use splice_model::maps::{Click, MapRef, SUBJECT};
@@ -256,7 +256,8 @@ struct Looking {
 }
 
 struct Tint {
-    of: (String, u64),
+    /// The map, its frame, and which picture of that.
+    of: (String, u64, Option<Record>),
     texture: TextureHandle,
 }
 
@@ -814,7 +815,9 @@ impl SpliceApp {
             }
         };
         let part = self.subject.part.as_ref().filter(|p| p.0 == id && n.is_none());
-        let of = (id, n.or(part.map(|p| p.1))?);
+        let n = n.or(part.map(|p| p.1))?;
+        let record = maps.record(&id, n);
+        let of = (id, n, record);
         if let Some(t) = self.subject.tint.as_ref().filter(|t| t.of == of) {
             return Some(t.texture.clone());
         }
