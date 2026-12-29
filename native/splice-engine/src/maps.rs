@@ -124,6 +124,24 @@ impl Kind {
         }
     }
 
+    /// Counts up when the same picture gives something else: what was made before then is made anew.
+    pub fn version(self) -> u32 {
+        match self {
+            // (Of `splice_models::depth`, and of the application's work with it.)
+            Kind::Depth => 1,
+            Kind::Subject => crate::subject::VERSION,
+        }
+    }
+
+    /// What a map that is out of date was made before.
+    pub fn before(self) -> &'static str {
+        match self {
+            // (Nothing that a depth mask says changes its map.)
+            Kind::Depth => "this version of Splice",
+            Kind::Subject => "the mask was changed",
+        }
+    }
+
     fn bytes(self) -> usize {
         match self {
             Kind::Depth => 2,
@@ -208,7 +226,7 @@ impl About {
 
     /// Whether it was made from what a mask asks for now.
     pub fn is_for(&self, of: Of) -> bool {
-        self.kind == of.kind() && self.settings == of.settings()
+        self.kind == of.kind() && self.by_version == of.kind().version() && self.settings == of.settings()
     }
 
     /// The map's name in the store.
@@ -371,6 +389,8 @@ struct Known {
     frames: BTreeMap<u64, Vec<Place>>,
     /// Another number whenever a frame came or went.
     state: u64,
+    /// The times of the frames, and the state they are of.
+    spans: Option<(u64, Spans)>,
 }
 
 /// What a look into a map's folder has found.
@@ -523,7 +543,7 @@ impl Maps {
     /// The numbers of the frames shown at `times` (as [`Shows::times`] says them) that are there, and
     /// how many of the times show one that is not.
     fn at_all(&self, id: &str, times: impl Iterator<Item = (Time, bool)>) -> (BTreeSet<u64>, usize) {
-        let spans = self.look(id, true, |k| k.spans()).unwrap_or_default();
+        let Some(spans) = self.look(id, true, Known::spans) else { return (BTreeSet::new(), times.count()) };
         let (mut there, mut lacking) = (BTreeSet::new(), 0);
         for t in times {
             match at(&spans, t) {
@@ -543,6 +563,22 @@ impl Maps {
     /// The number of the frame that is there for what the file shows at a time.
     pub fn at(&self, id: &str, time: (Time, bool)) -> Option<u64> {
         self.at_all(id, [time].into_iter()).0.pop_first()
+    }
+
+    /// How many frames are there from frame `n` on, one after the other.
+    pub fn row(&self, id: &str, n: u64) -> usize {
+        let row = |k: &mut Known| k.frames.range(n..).zip(n..).take_while(|((there, _), n)| *there == n).count();
+        self.look(id, true, row).unwrap_or(0)
+    }
+
+    /// Whether there is something that does not hang together with what a clip shows (`times`): between them
+    /// is a frame that was not worked out.
+    pub fn others(&self, id: &str, times: impl Iterator<Item = (Time, bool)>) -> bool {
+        let shown = self.at_all(id, times).0;
+        let (Some(first), Some(last)) = (shown.first(), shown.last()) else { return false };
+        let all = self.look(id, true, |k| k.frames.keys().copied().collect::<Vec<_>>()).unwrap_or_default();
+        let mut rows = all.chunk_by(|a, b| a + 1 == *b);
+        rows.any(|r| r[r.len() - 1] < *first || r[0] > *last)
     }
 
     /// The frame that was put there last, and when the file shows it.
@@ -572,7 +608,7 @@ impl Maps {
         let name = format!("{}.{FRAMES}", unique());
         let path = folder.join(name);
         let file = std::fs::File::options().append(true).create_new(true).open(&path).map_err(failed)?;
-        Ok(Writer { maps: self.clone(), about: about.clone(), id, file, path, written: 0 })
+        Ok(Writer { maps: self.clone(), about: about.clone(), id, file, path, written: 0, joined: Vec::new() })
     }
 
     /// What all of them take on the disk.
@@ -745,9 +781,12 @@ fn at(spans: &[(Span, u64)], (time, back): (Time, bool)) -> Option<u64> {
     (t < span.to).then_some(*n)
 }
 
+/// When which frame is shown.
+type Spans = Arc<Vec<(Span, u64)>>;
+
 impl Known {
     fn new(about: About) -> Known {
-        Known { about, runs: BTreeMap::new(), frames: BTreeMap::new(), state: another() }
+        Known { about, runs: BTreeMap::new(), frames: BTreeMap::new(), state: another(), spans: None }
     }
 
     /// The one that is read of a frame.
@@ -757,9 +796,14 @@ impl Known {
     }
 
     /// The times of the frames that are there, ascending.
-    fn spans(&self) -> Vec<(Span, u64)> {
+    fn spans(&mut self) -> Spans {
+        if let Some((_, all)) = self.spans.as_ref().filter(|s| s.0 == self.state) {
+            return all.clone();
+        }
         let mut all: Vec<_> = self.frames.keys().filter_map(|n| Some((self.newest(*n)?.span, *n))).collect();
         all.sort_unstable_by_key(|(s, n)| (s.from, *n));
+        let all = Arc::new(all);
+        self.spans = Some((self.state, all.clone()));
         all
     }
 
@@ -811,7 +855,43 @@ pub struct Writer {
     file: std::fs::File,
     path: PathBuf,
     written: usize,
+    /// The files of what was put there at once ([`Writer::join`]).
+    joined: Vec<PathBuf>,
 }
+
+/// Frames that are put into a map all at once, or not at all ([`Writer::apart`]).
+pub struct Apart {
+    file: std::fs::File,
+    path: PathBuf,
+    kind: Kind,
+}
+
+impl Apart {
+    pub fn put(&mut self, n: u64, span: Span, map: &Map) -> Result<(), String> {
+        put(&mut self.file, self.kind, n, span, map)
+    }
+}
+
+impl Drop for Apart {
+    fn drop(&mut self) {
+        // (Nothing is there any more once it was joined.)
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn put(file: &mut std::fs::File, kind: Kind, n: u64, span: Span, map: &Map) -> Result<(), String> {
+    map.check()?;
+    if map.kind() != kind {
+        return Err("a map of another kind".into());
+    }
+    let failed = |e: std::io::Error| format!("What was worked out could not be kept: {e}");
+    let packed = map.pack().map_err(failed)?;
+    let mut record = head(n, span, (map.width, map.height), &packed).to_vec();
+    record.extend_from_slice(&packed);
+    file.write_all(&record).map_err(failed)
+}
+
+const GONE: &str = "The analyses were deleted while this one was made. Start it again.";
 
 impl Writer {
     pub fn id(&self) -> &str {
@@ -824,30 +904,42 @@ impl Writer {
 
     /// Puts frame `n` there, which the file shows at the times `span`.
     pub fn put(&mut self, n: u64, span: Span, map: &Map) -> Result<(), String> {
-        map.check()?;
-        if map.kind() != self.about.kind {
-            return Err("a map of another kind".into());
-        }
-        let failed = |e: std::io::Error| format!("What was worked out could not be kept: {e}");
-        let packed = map.pack().map_err(failed)?;
-        let mut record = head(n, span, (map.width, map.height), &packed).to_vec();
-        record.extend_from_slice(&packed);
         // (Whole, or at the end of the file and not read: then nothing may come after it.)
-        self.file.write_all(&record).map_err(failed)?;
+        put(&mut self.file, self.about.kind, n, span, map)?;
         // (By another window: then nobody will ever find this one.)
         if !self.path.exists() || !self.path.with_file_name(ABOUT).exists() {
-            return Err("The analyses were deleted while this one was made. Start it again.".into());
+            return Err(GONE.into());
         }
         self.written += 1;
+        Ok(())
+    }
+
+    /// For frames that are of use together only: nobody sees them before they are joined
+    /// ([`Writer::join`]), and if they never are, they are gone.
+    pub fn apart(&self) -> Result<Apart, String> {
+        // (What is put there later is what counts: its name is the later one.)
+        let path = self.path.with_file_name(format!("{}.{FRAMES}.part", unique()));
+        let file = std::fs::File::options().append(true).create_new(true).open(&path);
+        let file = file.map_err(|e| format!("What was worked out could not be kept: {e}"))?;
+        Ok(Apart { file, path, kind: self.about.kind })
+    }
+
+    /// Puts all of `these` there at once.
+    pub fn join(&mut self, these: Apart) -> Result<(), String> {
+        let to = these.path.with_extension("");
+        std::fs::rename(&these.path, &to).map_err(|_| GONE.to_string())?;
+        self.joined.push(to);
         Ok(())
     }
 
     /// Takes back what this one has put there.
     pub fn forget(self) -> Result<(), String> {
         drop(self.file);
-        match std::fs::remove_file(&self.path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{}: {e}", self.path.display())),
-            _ => {}
+        for path in self.joined.iter().chain([&self.path]) {
+            match std::fs::remove_file(path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{}: {e}", path.display())),
+                _ => {}
+            }
         }
         self.maps.refresh(&self.id, &|| true);
         // (Another window may just have begun with the same one.)
@@ -934,7 +1026,7 @@ pub enum State {
     Missing,
     /// Nobody has clicked on anything yet.
     Unclicked,
-    /// It was made before the mask was changed (a subject's clicks): the monitor shows it, and
+    /// It was made before the mask was changed (a subject's clicks), or by a Splice that made it otherwise: the monitor shows it, and
     /// nothing else takes it for the mask's.
     OutOfDate,
     /// It is of another file.
@@ -954,7 +1046,12 @@ impl State {
                 return Some("its magic mask has nothing to go by: click on the person or thing in the picture".into());
             }
             State::Missing | State::Lacking(_) => "is not worked out for all of it",
-            State::OutOfDate => "was worked out before the mask was changed",
+            State::OutOfDate => {
+                return Some(format!(
+                    "the {what} its mask uses was worked out before {}: press {button} in the mask's settings",
+                    kind.before()
+                ));
+            }
             State::OtherFile => "was worked out from another file",
         };
         Some(format!("the {what} its mask uses {why}: press {button} in the mask's settings"))
@@ -1213,9 +1310,15 @@ pub struct Control {
     /// 0: go on; 1: stop; 2: cancel.
     word: AtomicU8,
     waits: AtomicBool,
+    note: Mutex<Option<String>>,
 }
 
 impl Control {
+    /// Has something said about what is made, beside how it ended.
+    pub fn note(&self, text: impl Into<String>) {
+        *self.note.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.into());
+    }
+
     /// So many frames of so many are done: whether to go on. While an export runs it does not come
     /// back (unless it is stopped).
     pub fn step(&self, done: usize, of: usize) -> Go {
@@ -1267,6 +1370,7 @@ impl Making {
             of: AtomicUsize::new(1),
             word: AtomicU8::new(0),
             waits: AtomicBool::new(false),
+            note: Mutex::default(),
         });
         let result = Arc::new(Mutex::new(None));
         let (own, to) = (control.clone(), result.clone());
@@ -1284,6 +1388,11 @@ impl Making {
     /// Frames done, and of how many.
     pub fn progress(&self) -> (usize, usize) {
         (self.control.done.load(Ordering::Relaxed), self.control.of.load(Ordering::Relaxed))
+    }
+
+    /// What the worker has to say about it.
+    pub fn note(&self) -> Option<String> {
+        self.control.note.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// It waits for an export to end.

@@ -8,7 +8,7 @@
 //! while the rest is made, and what was stopped or lost goes on from there.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use egui::{RichText, Ui};
@@ -69,14 +69,22 @@ const LOOKS: Duration = Duration::from_secs(1);
 /// How long the interface looks through analyses before an export is put in the queue.
 const AT_ONCE: Duration = Duration::from_millis(200);
 
+/// Of depths that were worked out for two parts of a film which do not touch.
+pub(crate) const APART: &str = "Another part of this film was worked out apart, on a scale of its own: the same Near and \
+                                Far are other distances there.";
+
 /// The panels' state.
 pub struct MapsPanel {
     store: Option<Arc<Maps>>,
     running: Option<Running>,
     /// How the last one ended, for this mask; whether that is a failure.
     said: Option<(ClipId, Target, String, bool)>,
-    /// One for each mask whose row is open.
+    /// One for each mask whose row is open, and those that are being taken.
     looks: Vec<Look>,
+    looking: Vec<(ValidProject, ClipId, Target, mpsc::Receiver<Look>)>,
+    /// How long a row waits for its first look before it is drawn without (tests wait for all of it).
+    #[doc(hidden)]
+    pub patience: Duration,
     kept: Option<(Instant, Kept)>,
     /// "Delete analyses" was clicked once.
     confirm: bool,
@@ -90,20 +98,34 @@ pub struct MapsPanel {
 impl Default for MapsPanel {
     fn default() -> Self {
         let (store, running, said, kept) = (None, None, None, None);
-        MapsPanel { store, running, said, looks: Vec::new(), kept, confirm: false, maker, looked: 0 }
+        let (looks, looking, patience) = (Vec::new(), Vec::new(), Duration::from_millis(5));
+        MapsPanel { store, running, said, looks, looking, patience, kept, confirm: false, maker, looked: 0 }
     }
 }
 
 impl MapsPanel {
+    fn look(&self, clip: &ClipId, target: Target) -> Option<&Look> {
+        self.looks.iter().find(|l| (&l.clip, l.target) == (clip, target))
+    }
+
+    fn keep(&mut self, look: Look) {
+        self.looks.retain(|l| (&l.clip, l.target) != (&look.clip, look.target));
+        // (Of the rows that are not open any more.)
+        let old = self.looks.len().saturating_sub(3);
+        self.looks.drain(..old);
+        self.looks.push(look);
+    }
+
     /// Nothing of the document that was open. (What was worked out is kept.)
     pub fn forget(&mut self) {
         (self.running, self.said) = (None, None);
-        self.looks.clear();
+        self.look_again();
     }
 
     /// Looks at once at what there is of a map: something was just written.
     pub(crate) fn look_again(&mut self) {
         self.looks.clear();
+        self.looking.clear();
     }
 
     /// Forgets how the last analysis of a mask ended.
@@ -138,6 +160,8 @@ struct Look {
     lost: Lost,
     /// How long the rest takes, if that is known.
     takes: Option<Duration>,
+    /// Another part of the file was worked out too, and does not touch this one.
+    others: bool,
 }
 
 fn names_of(m: &Media) -> [Option<String>; 3] {
@@ -197,7 +221,7 @@ impl SpliceApp {
                 let maps = self.shared_maps();
                 let deleted = maps.delete_all();
                 (self.maps.kept, self.maps.confirm) = (None, false);
-                self.maps.looks.clear();
+                self.maps.look_again();
                 self.map_redraw();
                 deleted.map_err(|e| format!("Not all analyses could be deleted: {e}"))?;
                 self.notify("The analyses are deleted. Masks that used one select nothing until it is made again.");
@@ -207,6 +231,7 @@ impl SpliceApp {
     }
 
     fn map_redraw(&mut self) {
+        self.depth.look_again();
         self.program.renderer.redraw();
         self.program_force = true;
     }
@@ -257,7 +282,7 @@ impl SpliceApp {
             target,
         });
         self.maps.said = None;
-        self.maps.looks.clear();
+        self.maps.look_again();
         Ok(())
     }
 
@@ -306,14 +331,17 @@ impl SpliceApp {
     fn map_ended(&mut self, result: Result<Made, String>) -> Option<Result<String, String>> {
         let r = self.maps.running.take()?;
         self.maps.kept = None;
-        self.maps.looks.clear();
+        self.maps.look_again();
         self.map_redraw();
+        let note = r.job.note().map(|n| format!(" {n}")).unwrap_or_default();
         let said = match result {
             // (Of several things one may have gone all the way, and no frame has all of them.)
             Ok(made) if made.stopped && made.frames == 0 => Ok("Stopped. It goes on from there.".to_string()),
-            Ok(made) if made.stopped => Ok(format!("Stopped: {} frames are kept. It goes on from there.", made.frames)),
+            Ok(made) if made.stopped => {
+                Ok(format!("Stopped: {} frames are kept. It goes on from there.{note}", made.frames))
+            }
             Ok(made) if made.frames == 0 => Ok("Everything the clip shows was there already.".to_string()),
-            Ok(made) => Ok(format!("{} frames worked out.", made.frames)),
+            Ok(made) => Ok(format!("{} frames worked out.{note}", made.frames)),
             Err(e) if e == maps::CANCELLED => Ok(e),
             Err(e) => Err(e),
         };
@@ -345,6 +373,18 @@ impl SpliceApp {
         Some(last.2.clone())
     }
 
+    /// What was said at the end of the last analysis of a mask.
+    pub(crate) fn map_said(&self, clip: &ClipId, target: Target) -> Option<&str> {
+        self.maps.said.as_ref().filter(|s| (&s.0, s.1) == (clip, target)).map(|s| s.2.as_str())
+    }
+
+    /// Whether another part of the clip's file was worked out too, and does not touch what the clip shows:
+    /// a depth there has another scale.
+    pub(crate) fn map_others(&mut self, clip: &ClipId, target: Target) -> bool {
+        let p = self.doc.project().clone();
+        p.clip(clip).and_then(|c| self.map_look(&p, c, target)).is_some_and(|l| l.others)
+    }
+
     /// How what a mask or window of a clip reads stands.
     pub fn map_stands(&mut self, clip: &ClipId, target: Target) -> Option<State> {
         let p = self.doc.project().clone();
@@ -358,42 +398,93 @@ impl SpliceApp {
         look.map(|l| l.lost.clone()).unwrap_or_default()
     }
 
-    /// The same for a row. Two rows may be open, a mask's and a window's.
+    /// The look at a mask, which is taken now if there is none.
     fn map_look(&mut self, p: &ValidProject, clip: &Clip, target: Target) -> Option<&Look> {
-        let mask = target.of(clip)?;
-        let maps = self.shared_maps();
-        let busy = self.maps.running.is_some();
-        let grown = || mask.map.as_ref().and_then(|m| maps.state(&m.id));
-        self.maps.looks.retain(|l| ValidProject::ptr_eq(&l.project, p));
-        if let Some(n) = self.maps.looks.iter().position(|l| (&l.clip, l.target) == (&clip.id, target)) {
-            let l = &mut self.maps.looks[n];
-            let new = !busy && l.at.elapsed() >= LOOKS && {
-                l.at = Instant::now();
-                grown() != l.grown
-            };
-            if !new {
-                return self.maps.looks.get(n);
-            }
-            self.maps.looks.remove(n);
+        if !self.map_looked(p, clip, target) {
+            let look = self.map_ask(p, clip, target)?();
+            self.maps.keep(look);
         }
+        self.maps.look(&clip.id, target)
+    }
+
+    /// The same for a row. It is taken beside the interface (of an hour of film it takes a while); until it is
+    /// there the one before is shown. Two rows may be open, a mask's and a window's.
+    fn map_row(&mut self, ctx: &egui::Context, p: &ValidProject, clip: &Clip, target: Target) -> Option<&Look> {
+        let its = |l: &(ValidProject, ClipId, Target, _)| (&l.1, l.2) == (&clip.id, target);
+        if !self.map_looked(p, clip, target) {
+            // (One of the project as it was a moment ago is no use.)
+            self.maps.looking.retain(|l| !its(l) || ValidProject::ptr_eq(&l.0, p));
+            let mut wait = Duration::ZERO;
+            if !self.maps.looking.iter().any(its) {
+                let look = self.map_ask(p, clip, target)?;
+                let (to, from) = mpsc::channel();
+                let ctx = ctx.clone();
+                let work = move || {
+                    let _ = to.send(look());
+                    ctx.request_repaint();
+                };
+                std::thread::Builder::new().name("splice-map-look".into()).spawn(work).ok()?;
+                self.maps.looking.push((p.clone(), clip.id.clone(), target, from));
+                wait = self.maps.patience;
+            }
+            let n = self.maps.looking.iter().position(its)?;
+            if let Ok(look) = self.maps.looking[n].3.recv_timeout(wait) {
+                self.maps.looking.remove(n);
+                self.maps.keep(look);
+            }
+        }
+        self.maps.look(&clip.id, target)
+    }
+
+    /// Whether it is known how a mask stands.
+    fn map_looked(&mut self, p: &ValidProject, clip: &Clip, target: Target) -> bool {
+        let Some(mask) = target.of(clip) else { return false };
+        let (maps, busy) = (self.shared_maps(), self.maps.running.is_some());
+        let its = |l: &&mut Look| (&l.clip, l.target) == (&clip.id, target) && ValidProject::ptr_eq(&l.project, p);
+        let Some(l) = self.maps.looks.iter_mut().find(its) else { return false };
+        if busy || l.at.elapsed() < LOOKS {
+            return true;
+        }
+        l.at = Instant::now();
+        mask.map.as_ref().and_then(|m| maps.state(&m.id)) == l.grown
+    }
+
+    /// What looks how a mask stands.
+    fn map_ask(
+        &mut self,
+        p: &ValidProject,
+        clip: &Clip,
+        target: Target,
+    ) -> Option<impl FnOnce() -> Look + Send + 'static> {
+        let mask = target.of(clip)?.clone();
+        let maps = self.shared_maps();
         self.maps.looked += 1;
         let shows = Shows::of(p, &clip.id);
         let file = shows.as_ref().ok().and_then(|(_, m)| self.resolve_media(m)?.original().map(PathBuf::from));
-        let file = file.and_then(|f| Content::of(&f).ok());
-        let state = maps::state(p, &clip.id, mask, &maps, file.as_ref(), None);
-        let lost = splice_engine::subject::lost(p, &clip.id, mask, &maps, None);
-        let (project, id, grown) = (p.clone(), clip.id.clone(), grown());
-        let takes = shows.as_ref().ok().filter(|_| mask.shape == splice_model::maps::SUBJECT).map(|(shows, _)| {
-            let left = match state {
-                State::Whole | State::Never => 0,
-                State::Lacking(n) => n,
-                _ => shows.times(None).count(),
-            };
-            splice_engine::subject::takes(shows, mask.clicks.as_deref().unwrap_or_default(), left)
-        });
-        let never = shows.err();
-        self.maps.looks.push(Look { project, clip: id, target, grown, at: Instant::now(), state, never, lost, takes });
-        self.maps.looks.last()
+        let shows = shows.map(|s| s.0);
+        let (project, clip) = (p.clone(), clip.id.clone());
+        Some(move || {
+            let grown = mask.map.as_ref().and_then(|m| maps.state(&m.id));
+            let file = file.and_then(|f| Content::of(&f).ok());
+            let state = maps::state(&project, &clip, &mask, &maps, file.as_ref(), None);
+            let lost = splice_engine::subject::lost(&project, &clip, &mask, &maps, None);
+            let depth = mask.shape == splice_model::maps::DEPTH;
+            let takes = shows.as_ref().ok().map(|shows| {
+                let left = match state {
+                    State::Whole | State::Never => 0,
+                    State::Lacking(n) => n,
+                    _ => shows.times(None).count(),
+                };
+                match depth {
+                    true => crate::depth::takes(left),
+                    false => splice_engine::subject::takes(shows, mask.clicks.as_deref().unwrap_or_default(), left),
+                }
+            });
+            let map = mask.map.as_ref().filter(|_| depth && matches!(state, State::Whole | State::Lacking(_)));
+            let others = map.zip(shows.as_ref().ok()).is_some_and(|(m, s)| maps.others(&m.id, s.times(None)));
+            let (never, at) = (shows.err(), Instant::now());
+            Look { project, clip, target, grown, at, state, never, lost, takes, others }
+        })
     }
 
     /// The row of a mask or window (`id`'s, as the project has it) that is made from the picture.
@@ -405,7 +496,8 @@ impl SpliceApp {
         if kind == Kind::Subject && !self.subject_ui(ui, id, target, mask) {
             return;
         }
-        let look = self.map_look(&p, &clip, target).map(|l| (l.state, l.never.clone(), l.lost.clone(), l.takes));
+        let look = self.map_row(ui.ctx(), &p, &clip, target);
+        let look = look.map(|l| (l.state, l.never.clone(), l.lost.clone(), l.takes, l.others));
         let name = name_of(&clip, target);
         let small = |t: String| egui::Label::new(RichText::new(t).small().color(theme::MUTED)).wrap();
         let warn = |t: String| egui::Label::new(RichText::new(t).small().color(theme::WARN)).wrap();
@@ -427,7 +519,7 @@ impl SpliceApp {
                     edits.push(MapEdit::Cancel);
                 }
             });
-        } else if let Some((state, never, lost, takes)) = look {
+        } else if let Some((state, never, lost, takes, others)) = look {
             let what = kind.name();
             let nothing = "the mask selects nothing";
             let text = match state {
@@ -444,8 +536,9 @@ impl SpliceApp {
                     format!("The {what} is not worked out yet on this computer: until then {nothing}.")
                 }
                 State::OutOfDate => format!(
-                    "The {what} was worked out before the mask was changed: the monitor shows the old one, and an \
-                     export waits for the new one."
+                    "The {what} was worked out before {}: the monitor shows the old one, and an export waits for the \
+                     new one.",
+                    kind.before()
                 ),
                 State::OtherFile => {
                     format!("The clip shows another file than the {what} was worked out from: {nothing}.")
@@ -454,7 +547,11 @@ impl SpliceApp {
             let label = (!matches!(state, State::Whole | State::Never)).then_some(kind.button());
             if !text.is_empty() {
                 let long = takes.filter(|_| label.is_some()).map(crate::subject::about);
-                ui.add(warn(long.map_or(text.clone(), |l| format!("{text} To follow it takes {l}."))));
+                let work = if kind == Kind::Subject { "follow it" } else { "work it out" };
+                ui.add(warn(long.map_or(text.clone(), |l| format!("{text} To {work} takes {l}."))));
+            }
+            if others {
+                ui.add(small(APART.into()));
             }
             if !lost.is_empty() {
                 self.lost_ui(ui, mask.clicks.as_deref().unwrap_or_default(), &lost, &name);

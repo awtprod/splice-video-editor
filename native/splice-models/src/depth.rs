@@ -5,15 +5,13 @@
 
 mod steady;
 
-pub use steady::{Steady, crisp, range};
+pub use steady::{Look, STORED, Steady, crisp, range};
 
 use crate::{Checked, Error, In, Net};
 
 /// The pack its file is in, and the file.
 pub const PACK: &str = "depth";
 pub const FILE: &str = "model.onnx";
-/// Counts up when the same picture gives something else.
-pub const VERSION: u32 = 1;
 
 /// The net sees squares of so many samples.
 const PATCH: u32 = 14;

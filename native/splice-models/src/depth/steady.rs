@@ -8,7 +8,9 @@
 //! 3. **Smoothing along the motion**, where the picture and the depth say it is the same place: what
 //!    was hidden, or changed its distance, is taken as the net gives it. So edges stay sharp.
 //!
-//! At a cut nothing is found again, and it begins anew.
+//! At a cut nothing is found again, and it begins anew. A flash or a few black pictures are no cut: what
+//! was before them is kept until it is known that the shot does not go on ([`Steady::goes_on`]).
+//! Depths that were worked out apart are put on one scale the same way ([`Steady::onto`]).
 
 /// How far a new value goes to the net's: the rest is what the place had before.
 const NEW: f32 = 0.25;
@@ -16,6 +18,9 @@ const NEW: f32 = 0.25;
 const SAME_DEPTH: f32 = 4.0;
 /// So are places whose lightness differs by this much (a picture's own spread is 0.2).
 const SAME_LIGHT: f32 = 0.05;
+/// As far as a depth is stored, percent: what is nearer or farther gets the end of it, and says no more
+/// than that.
+pub const STORED: std::ops::RangeInclusive<f32> = -50.0..=150.0;
 /// The side of a block that is looked for, samples.
 const BLOCK: usize = 8;
 
@@ -26,11 +31,23 @@ pub struct Steady {
 }
 
 struct Before {
-    width: usize,
-    height: usize,
     /// Percent of the shot's depth: 0 near, 100 far.
-    percent: Vec<f32>,
-    light: Vec<Plane>,
+    percent: Plane,
+    look: Look,
+}
+
+/// What a picture is known again by.
+pub struct Look(Vec<Plane>);
+
+impl Look {
+    pub fn of(rgb: &[u8], width: u32, height: u32) -> Look {
+        Look(light(rgb, width as usize, height as usize))
+    }
+
+    /// Whether `now` is of the same shot, a moment later or before.
+    pub fn goes_on(&self, now: &Look) -> bool {
+        Motion::of(&now.0, &self.0).is_some()
+    }
 }
 
 /// The net's lowest (farthest) and highest numbers in a picture, without the odd sample.
@@ -49,18 +66,58 @@ impl Steady {
     pub fn after(percent: Vec<f32>, rgb: &[u8], width: u32, height: u32) -> Steady {
         let (width, height) = (width as usize, height as usize);
         let fits = percent.len() == width * height && rgb.len() == 3 * percent.len();
-        Steady { before: fits.then(|| Before { width, height, percent, light: light(rgb, width, height) }) }
+        let of = |v| Plane { w: width, h: height, v };
+        Steady { before: fits.then(|| Before { percent: of(percent), look: Look(light(rgb, width, height)) }) }
     }
 
-    /// The next picture's depth, percent. `disparity`: the net's. `None`: a shot begins with it
-    /// ([`Steady::begin`]).
+    fn fitting(&self, width: u32, height: u32) -> Option<&Before> {
+        self.before.as_ref().filter(|b| (b.percent.w, b.percent.h) == (width as usize, height as usize))
+    }
+
+    /// The next picture's depth, percent. `disparity`: the net's. `None`: it does not go on from the one
+    /// before. Then a shot begins with it ([`Steady::begin`]), unless one of the next goes on
+    /// ([`Steady::goes_on`]): then it is only in between ([`Steady::between`]).
     pub fn next(&mut self, disparity: &[f32], rgb: &[u8], width: u32, height: u32) -> Option<Vec<f32>> {
-        let (width, height) = (width as usize, height as usize);
-        let before = self.before.take().filter(|b| (b.width, b.height) == (width, height))?;
-        let light = light(rgb, width, height);
-        let percent = held(&before, disparity, &light)?;
-        self.before = Some(Before { width, height, percent: percent.clone(), light });
+        let before = self.fitting(width, height)?;
+        let look = Look::of(rgb, width, height);
+        let percent = held(before, disparity, &look.0)?;
+        let (w, h) = (width as usize, height as usize);
+        self.before = Some(Before { percent: Plane { w, h, v: percent.clone() }, look });
         Some(percent)
+    }
+
+    /// Whether a picture is of the shot of the one before.
+    pub fn goes_on(&self, rgb: &[u8], width: u32, height: u32) -> bool {
+        self.fitting(width, height).is_some_and(|b| b.look.goes_on(&Look::of(rgb, width, height)))
+    }
+
+    /// The depth of a picture in the middle of a shot that is not like the ones around it (a flash, black):
+    /// the net's, as far as it is that of the place; else what was before it. The shot goes on from
+    /// there as if it had not been.
+    pub fn between(&self, disparity: &[f32], rgb: &[u8], width: u32, height: u32) -> Option<Vec<f32>> {
+        let b = self.fitting(width, height)?;
+        // (Of nothing but black or white the net makes something up.)
+        let look = Look::of(rgb, width, height);
+        let nothing = {
+            let v = &look.0[0].v;
+            v.iter().map(|v| f64::from(v * v)).sum::<f64>() < 0.02 * v.len() as f64
+        };
+        let pairs: Vec<[f32; 3]> = disparity.iter().zip(&b.percent.v).step_by(13).map(|(d, p)| [*d, *p, 1.0]).collect();
+        let line = fit(&pairs).filter(|(a, b)| !nothing && alike(&pairs, *a, *b));
+        Some(line.map_or_else(|| b.percent.v.clone(), |(a, b)| disparity.iter().map(|d| d * a + b).collect()))
+    }
+
+    /// The factor and the offset that put depths (percent) that were worked out apart, of a picture that
+    /// goes on from the one before, on the scale of this. `None`: it does not go on.
+    pub fn onto(&self, percent: &[f32], rgb: &[u8], width: u32, height: u32) -> Option<[f32; 2]> {
+        let b = self.fitting(width, height)?;
+        // (`fit` is made for numbers that grow with what is near.)
+        let nearness: Vec<f32> = percent.iter().map(|p| -p).collect();
+        let look = Look::of(rgb, width, height);
+        let motion = Motion::of(&look.0, &b.look.0)?;
+        let mut pairs = pairs(b, &nearness, &look.0[0], &motion);
+        pairs.retain(|p| !cut_off(-p[0]));
+        fit(&pairs).map(|(by, plus)| [-by, plus])
     }
 
     /// The depth of a shot's first picture. `shot`: the [`range`] that is 100 to 0 percent.
@@ -113,25 +170,43 @@ fn around(d: &[f32], w: usize, of: fn(f32, f32) -> f32) -> Vec<f32> {
     all
 }
 
-/// `disparity` on the scale of the frame before, and smoothed; `None` after a cut.
-fn held(b: &Before, disparity: &[f32], light: &[Plane]) -> Option<Vec<f32>> {
-    let motion = Motion::of(light, &b.light)?;
-    let (w, h) = (b.width, b.height);
-    let (now, old) = (&light[0], &b.light[0]);
-    let was = Plane { w, h, v: b.percent.clone() };
-    // The same places in both.
+/// Whether a depth may be one that was cut off when it was stored.
+fn cut_off(percent: f32) -> bool {
+    [STORED.start(), STORED.end()].iter().any(|e| (percent - **e).abs() < 0.1)
+}
+
+/// Most of the pairs are near a line.
+fn alike(pairs: &[[f32; 3]], by: f32, plus: f32) -> bool {
+    let near = pairs.iter().filter(|[x, y, _]| (x * by + plus - y).abs() < 2.0 * SAME_DEPTH).count();
+    3 * near > 2 * pairs.len()
+}
+
+/// What the same places have now (`d`) and had before, and how surely they are the same.
+fn pairs(b: &Before, d: &[f32], now: &Plane, motion: &Motion) -> Vec<[f32; 3]> {
+    let (was, old) = (&b.percent, &b.look.0[0]);
+    let (w, h) = (was.w, was.h);
     let mut pairs = Vec::with_capacity(w * h / 16);
     for y in (2..h).step_by(4) {
         for x in (2..w).step_by(4) {
             let [dx, dy] = motion.block(x / BLOCK, y / BLOCK);
             let (px, py) = (x as f32 + dx, y as f32 + dy);
             if inside(px, w) && inside(py, h) {
-                let off = (now.v[y * w + x] - old.at(px, py)) / SAME_LIGHT;
-                pairs.push([disparity[y * w + x], was.at(px, py), (-off * off).exp()]);
+                let (there, off) = (was.at(px, py), (now.v[y * w + x] - old.at(px, py)) / SAME_LIGHT);
+                if !cut_off(there) {
+                    pairs.push([d[y * w + x], there, (-off * off).exp()]);
+                }
             }
         }
     }
-    let (by, plus) = fit(&pairs)?;
+    pairs
+}
+
+/// `disparity` on the scale of the frame before, and smoothed; `None` after a cut.
+fn held(b: &Before, disparity: &[f32], light: &[Plane]) -> Option<Vec<f32>> {
+    let motion = Motion::of(light, &b.look.0)?;
+    let (now, old, was) = (&light[0], &b.look.0[0], &b.percent);
+    let (w, h) = (was.w, was.h);
+    let (by, plus) = fit(&pairs(b, disparity, now, &motion))?;
     let mut out = Vec::with_capacity(w * h);
     for y in 0..h {
         for x in 0..w {
@@ -533,6 +608,95 @@ mod tests {
         );
         // Backwards too, and not after what does not fit.
         assert!(Steady::after(vec![0.0; 7], &picture(1, 1.0, 0.0), w, h).before.is_none());
+    }
+
+    /// Something stands before the wall that was not there a frame ago: it is as near as the net says, with
+    /// nothing of the wall it hides.
+    #[test]
+    fn what_was_not_there_before_is_taken_as_it_is() {
+        let (mut s, shot) = (Steady::default(), [1.0, 8.0]);
+        let new = |i: usize| (100..124).contains(&(i % W)) && (24..48).contains(&(i / W));
+        go(&mut s, &truth(0), &picture(0, 1.0, 0.0), shot);
+        let mut rgb = picture(1, 1.0, 0.0);
+        let mut d = truth(1);
+        for i in (0..W * H).filter(|i| new(*i)) {
+            let v = 0.55 + 0.45 * cloth((i % W) as f32 + 3000.0, (i / W) as f32);
+            rgb[3 * i..3 * i + 3].fill((v * 255.0) as u8);
+            d[i] = 6.0;
+        }
+        let p = s.next(&d, &rgb, W as u32, H as u32).expect("the same shot");
+        let of = |i: usize| (8.0 - 6.0) / 7.0 * 100.0 - p[i];
+        let off = (0..W * H).filter(|i| new(*i)).map(|i| of(i).abs()).fold(0.0, f32::max);
+        assert!(off < 3.0, "up to {off} percent of the wall is left");
+    }
+
+    /// Along the edge of a thing that moves by itself a block has something of both, and one motion. The
+    /// samples of the other are found by that of a block beside it: they are held steady too.
+    #[test]
+    fn the_edge_of_a_thing_is_held_steady_too() {
+        let (mut s, shot) = (Steady::default(), range(&net(0)));
+        go(&mut s, &net(0), &picture(0, 1.0, 0.0), shot);
+        let (mut held, mut raw) = (Vec::new(), Vec::new());
+        for t in 1..24 {
+            let p = go(&mut s, &net(t), &picture(t, 1.0, 0.0), shot);
+            // The wall's samples in blocks that are mostly the thing's, and the thing's in the others.
+            let of_thing = |i: usize| is_thing(t, i % W, i / W);
+            let odd = |i: &usize| {
+                let (x, y) = (i % W / BLOCK * BLOCK, i / W / BLOCK * BLOCK);
+                let block = (0..BLOCK * BLOCK).map(|k| (y + k / BLOCK) * W + x + k % BLOCK);
+                let its = block.filter(|k| of_thing(*k)).count();
+                if of_thing(*i) { its < 24 } else { its > 40 }
+            };
+            let line = fit(&truth(t).iter().zip(&p).map(|(d, p)| [*d, *p, 1.0]).collect::<Vec<_>>()).unwrap();
+            let (n, by) = (net(t), (1.0 + 0.15 * (t as f32 * 1.7).sin(), 0.4 * (t as f32 * 2.3).cos()));
+            for i in (0..W * H).filter(odd).filter(|_| t > 8) {
+                held.push((p[i] - (truth(t)[i] * line.0 + line.1)).abs());
+                raw.push((((n[i] - by.1) / by.0 - truth(t)[i]) * line.0).abs());
+            }
+        }
+        let (held, raw) = (mean(held.into_iter()), mean(raw.into_iter()));
+        assert!(held < 0.7 * raw, "{held} of the net's {raw}");
+    }
+
+    /// Of a flash it knows the depth before it, or the net's on that scale, and it goes on behind it.
+    #[test]
+    fn what_is_in_between_changes_nothing() {
+        let (w, h) = (W as u32, H as u32);
+        let (mut s, shot) = (Steady::default(), range(&net(0)));
+        let first = go(&mut s, &net(0), &picture(0, 1.0, 0.0), shot);
+        let (flash, black) = (vec![255; 3 * W * H], vec![0; 3 * W * H]);
+        for nothing in [&flash, &black] {
+            assert_eq!(s.next(&net(5), nothing, w, h), None);
+            assert!(s.goes_on(&picture(2, 1.0, 0.0), w, h) && !s.goes_on(&picture(2, 1.0, 5000.0), w, h));
+            assert_eq!(s.between(&net(5), nothing, w, h).as_ref(), Some(&first));
+        }
+        // Half drowned in light, but the net still sees something.
+        let half: Vec<u8> = picture(1, 1.0, 5000.0);
+        let p = s.between(&net(1), &half, w, h).unwrap();
+        let want: Vec<f32> = truth(1).iter().map(|d| percent(*d, range(&truth(0)))).collect();
+        let off = mean(p.iter().zip(&want).map(|(a, b)| (a - b).abs()));
+        assert!(off < 5.0, "{off}");
+        let next = s.next(&net(2), &picture(2, 1.0, 0.0), w, h).expect("it goes on");
+        assert!((next[2] - first[2]).abs() < 4.0, "{} and {}", next[2], first[2]);
+        assert!(Steady::default().between(&net(1), &half, w, h).is_none());
+    }
+
+    #[test]
+    fn depths_that_were_worked_out_apart_are_put_on_one_scale() {
+        let (w, h) = (W as u32, H as u32);
+        let of = |t: usize, shot| truth(t).iter().map(|d| percent(*d, shot)).collect::<Vec<_>>();
+        let s = Steady::after(of(3, [1.0, 8.0]), &picture(3, 1.0, 0.0), w, h);
+        let [by, plus] = s.onto(&of(4, [0.0, 20.0]), &picture(4, 1.0, 0.0), w, h).unwrap();
+        // (0 and 100 percent there are 20 and 0 here.)
+        let want = [percent(20.0, [1.0, 8.0]), percent(0.0, [1.0, 8.0])];
+        assert!((plus - want[0]).abs() < 1.0 && (100.0 * by + plus - want[1]).abs() < 1.0, "{by} {plus}: {want:?}");
+        assert!(s.onto(&of(4, [0.0, 20.0]), &picture(4, 1.0, 5000.0), w, h).is_none(), "another shot");
+        // The thing is nearer than what is stored: the wall alone tells the scale.
+        let near = |t| of(t, [1.0, 3.0]).iter().map(|v| v.max(*STORED.start())).collect::<Vec<_>>();
+        let s = Steady::after(near(3), &picture(3, 1.0, 0.0), w, h);
+        let next = s.onto(&of(4, [0.0, 20.0]), &picture(4, 1.0, 0.0), w, h).unwrap();
+        let want = [percent(20.0, [1.0, 3.0]), percent(0.0, [1.0, 3.0])];
+        assert!((next[1] - want[0]).abs() < 15.0 && (100.0 * next[0] + next[1] - want[1]).abs() < 3.0, "{next:?}");
     }
 
     #[test]

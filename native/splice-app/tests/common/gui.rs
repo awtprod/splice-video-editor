@@ -59,7 +59,10 @@ pub fn gpu_app_started(dir: &Path, no_recovery: bool) -> Option<(SpliceApp, egui
     let rs =
         egui_kittest::wgpu::create_render_state(GpuContext::wgpu_setup(&gpu), egui_wgpu::RendererOptions::PREDICTABLE);
     let ctx = GpuContext::new(gpu, rs.clone());
-    Some((super::app_started(dir, Some(ctx), no_recovery), rs))
+    let mut app = super::app_started(dir, Some(ctx), no_recovery);
+    // (A row is drawn with what it looks up, however busy the machine is.)
+    app.maps.patience = std::time::Duration::from_secs(20);
+    Some((app, rs))
 }
 
 /// A harness running `app`. Screenshots render on `rs`, or else on the process's one GPU (never

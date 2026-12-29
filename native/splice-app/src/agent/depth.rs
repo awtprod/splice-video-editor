@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 
 use serde_json::Value;
-use splice_engine::maps::{Map, State, Take, coverage};
+use splice_engine::maps::{Map, Shows, State, Take, coverage};
 use splice_model::ClipId;
 use splice_model::maps::DEPTH;
 use splice_model::schema::Clip;
@@ -13,28 +13,29 @@ use splice_model::track::Target;
 use splice_models::depth::PACK;
 
 use super::schema::{flag, number, object, seconds, text, whole};
+use super::subject::{beside, shown};
 use super::tools::{Did, Kind, Measure, Tool, clip_of, these, time_of};
 use crate::app::SpliceApp;
 use crate::commands::Command;
-use crate::depth::{Wanted, there};
+use crate::depth::{FITTED, Wanted, there};
 use crate::effects::{ClipFx, new_mask};
 use crate::grade;
-use crate::maps_ui::MapEdit;
+use crate::maps_ui::{APART, MapEdit};
 
 pub fn tools() -> Vec<Tool> {
     vec![Tool {
         name: "depth_mask",
         kind: Kind::Change,
-        about: "A mask of a clip that takes what is between two distances from the camera: to cut out, correct, blur or hide the foreground or the background. Give x and y of a thing to take its distance, or near and far. Works out the depth of the clip first (a second or two a frame). The answer has the distances over the picture, 0 the nearest and 100 the farthest, and how much is taken; then look. Follow a thing that comes nearer or goes away with set_keyframes on mask.0.near and mask.0.far (or secondary.1.window.near and far), not with more masks.",
+        about: "A mask of a clip that takes what is between two distances from the camera: to cut out, correct, blur or hide the foreground or the background. Look first, then give x and y of a thing to take its distance, or near and far. Works out the depth of the clip first (a second or two a frame). The answer has the distances over the frame, 0 the nearest and 100 the farthest, and how much is taken; then look. Follow a thing that comes nearer or goes away with set_keyframes on mask.0.near and mask.0.far (or secondary.1.window.near and far), not with more masks.",
         schema: object(
             &[
                 ("clip", text("The clip's id.")),
                 ("mask", whole(0, 7, "Which of its masks; its depth mask, or a new one, unless given.")),
                 ("window", whole(1, 255, "The secondary correction whose window it is or becomes, instead of a mask.")),
                 ("correction", flag("Makes a new secondary correction with it as the window (then set_color).")),
-                ("x", number(0.0, 100.0, "Percent of the clip's own picture, from the left.")),
+                ("x", number(0.0, 100.0, "Percent of the frame you were shown (look), from the left.")),
                 ("y", number(0.0, 100.0, "From the top.")),
-                ("at", seconds("On the timeline (the playhead if not given).")),
+                ("at", seconds("Which frame that was (the playhead's if not given).")),
                 ("near", number(0.0, 100.0, "Where what is taken begins; 0: open.")),
                 ("far", number(0.0, 100.0, "Where it ends; 100: open.")),
                 ("softness", number(0.0, 100.0, "How far it fades out at both ends.")),
@@ -54,7 +55,17 @@ pub fn tools() -> Vec<Tool> {
                 (_, None, None) => String::new(),
                 (_, near, far) => format!(", {:.0} to {:.0}%", near.unwrap_or(0.0), far.unwrap_or(100.0)),
             };
-            format!("In {}: {of}{what}", these(p, &a["clip"]))
+            // (What is there is not worked out again.)
+            let there = |c: &Clip| {
+                let masks = c.effects.iter().flat_map(|e| e.masks.iter().flatten());
+                let windows = secondary::list(c).iter().filter_map(|s| s.window.as_ref()).collect::<Vec<_>>();
+                masks.chain(windows).any(|m| m.shape == DEPTH && m.map.is_some())
+            };
+            let clip = clip_of(p, &a["clip"]).ok().filter(|c| p.clip(c).is_some_and(|c| !there(c)));
+            let shows = clip.and_then(|c| Shows::of(p, &c).ok());
+            let long = shows.map(|(s, _)| crate::subject::about(crate::depth::takes(s.times(None).count())));
+            let long = long.map(|l| format!(" (working out the depth takes {l})")).unwrap_or_default();
+            format!("In {}: {of}{what}{long}", these(p, &a["clip"]))
         },
     }]
 }
@@ -67,12 +78,12 @@ fn depth_mask(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     let p = app.doc.project().clone();
     let clip = clip_of(&p, &a["clip"])?;
     let of = |k: &str| a[k].as_f64();
-    let at = match (of("x"), of("y")) {
-        (Some(x), Some(y)) => Some([x / 100.0, y / 100.0]),
+    let place = match (of("x"), of("y")) {
+        (Some(x), Some(y)) => Some((x, y)),
         (None, None) => None,
         _ => return Err("A place has both x and y.".into()),
     };
-    if at.is_some() && (of("near").is_some() || of("far").is_some()) {
+    if place.is_some() && (of("near").is_some() || of("far").is_some()) {
         return Err("Give a place, or near and far: not both.".into());
     }
     let time = time_of(&p, &a["at"])?.unwrap_or(app.doc.editor.time);
@@ -81,6 +92,15 @@ fn depth_mask(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         let (from, to) = (c.start.as_secs_f64(), c.end().as_secs_f64());
         return Err(format!("The clip is on the timeline from {from:.2} to {to:.2} s: give at within that."));
     }
+    // (Where the clip was in the frame that was shown: it may be fitted, moved, turned, stabilised.)
+    let seen = shown(app, &clip, &a["at"]);
+    let at = match place {
+        Some((x, y)) => {
+            let (u, v) = seen.as_ref().map_err(String::clone)?.picture(x, y).ok_or_else(|| beside(x, y))?;
+            Some([u, v])
+        }
+        None => None,
+    };
     app.doc.editor.time = time;
     let target = target(app, &clip, a)?;
     if let Some(outside) = a["outside"].as_bool() {
@@ -94,7 +114,8 @@ fn depth_mask(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         }
     }
     app.run(Command::Map(MapEdit::Make(clip.clone(), target)))?;
-    app.depth.asked = Some(Wanted { clip, target, time, at, ends: ["near", "far", "softness"].map(of) });
+    app.depth.asked =
+        Some(Wanted { clip, target, time, at, seen: seen.ok(), ends: ["near", "far", "softness"].map(of) });
     Ok(Did::Measuring(Measure::Depth))
 }
 
@@ -175,9 +196,20 @@ fn told(app: &mut SpliceApp, w: &Wanted) -> Result<String, String> {
         let _ = write!(said, " At that place it is {d:.0}% away.");
     }
     if let Some(map) = app.depth_here(&c, target) {
-        let (part, at) = (share(&map, ends, outside), w.time.as_secs_f64());
-        let _ = write!(said, " That is {part:.0}% of the picture at {at:.2} s.");
-        let _ = write!(said, " Distances over the picture, a row at a time from the top: {}.", distances(&map));
+        let on = |x: f64, y: f64| match &w.seen {
+            Some(f) => f.picture(x, y),
+            None => Some((x / 100.0, y / 100.0)),
+        };
+        let what = if w.seen.is_some() { "frame" } else { "clip's own picture" };
+        let (part, at) = (share(&map, ends, outside, on), w.time.as_secs_f64());
+        let _ = write!(said, " That is {part:.0}% of the {what} at {at:.2} s.");
+        let _ = write!(said, " Distances over the {what}, a row at a time from the top: {}.", distances(&map, on));
+    }
+    if app.map_said(clip, target).is_some_and(|s| s.contains(FITTED)) {
+        let _ = write!(said, " {FITTED}");
+    }
+    if app.map_others(clip, target) {
+        let _ = write!(said, " {APART}");
     }
     if let Some(State::Lacking(n)) = app.map_stands(clip, target) {
         let _ = write!(said, " {n} frames are not worked out: it selects nothing there.");
@@ -194,22 +226,28 @@ fn opened([near, far, softness]: [Option<f64>; 3], [n, f, _]: [f64; 3]) -> [Opti
     }
 }
 
-/// How far away the picture is, percent: five places across, three rows from the top.
-fn distances(map: &Map) -> String {
-    let at = |i: i32, n: f64| (f64::from(i) + 0.5) / n;
-    let row = |j| (0..5).filter_map(|i| there(map, [at(i, 5.0), at(j, 3.0)])).map(|d| format!("{d:.0}")).collect();
+/// How far away what is in the frame is, percent: five places across, three rows from the top. `on` says
+/// what of the map (0 to 1) is at a place of the frame, percent.
+fn distances(map: &Map, on: impl Fn(f64, f64) -> Option<(f64, f64)>) -> String {
+    let at = |i: i32, n: f64| (f64::from(i) + 0.5) * 100.0 / n;
+    let one = |i, j| on(at(i, 5.0), at(j, 3.0)).and_then(|(u, v)| there(map, [u, v]));
+    let row = |j| (0..5).map(|i| one(i, j).map_or("-".into(), |d| format!("{d:.0}"))).collect();
     let rows: Vec<Vec<String>> = (0..3).map(row).collect();
     rows.iter().map(|r| r.join(" ")).collect::<Vec<_>>().join(" / ")
 }
 
-/// The part of the picture that is taken, percent.
-fn share(map: &Map, ends: [f64; 3], outside: bool) -> f64 {
+/// The part of the frame that is taken, percent.
+fn share(map: &Map, ends: [f64; 3], outside: bool, on: impl Fn(f64, f64) -> Option<(f64, f64)>) -> f64 {
     let depth = Some(ends.map(|v| (v / 100.0) as f32));
     let taken = coverage(map, &Take { depth, feather: 0.0, expansion: 0.0 }, 1.0);
     let n = 40;
-    let at = |i: i32| (f64::from(i) + 0.5) / f64::from(n);
-    let all: f64 = (0..n * n).map(|i| taken.at(at(i % n), at(i / n))).sum::<f64>() / f64::from(n * n);
-    100.0 * if outside { 1.0 - all } else { all }
+    let at = |i: i32| (f64::from(i) + 0.5) * 100.0 / f64::from(n);
+    let one = |i: i32| {
+        let (u, v) = on(at(i % n), at(i / n))?;
+        let t = taken.at(u, v);
+        Some(if outside { 1.0 - t } else { t })
+    };
+    100.0 * (0..n * n).filter_map(one).sum::<f64>() / f64::from(n * n)
 }
 
 #[cfg(test)]
@@ -222,8 +260,13 @@ mod tests {
         // 0 on the left to 100 on the right; the top row is a wall at 80.
         let of = |i: usize| if i < 100 * 20 { 80.0 } else { (i % 100) as f32 };
         let map = Map { width: 100, height: 60, data: Data::Depth((0..6000).map(|i| depth_value(of(i))).collect()) };
-        assert_eq!(distances(&map), "80 80 80 80 80 / 10 30 50 70 90 / 10 30 50 70 90");
-        assert!((share(&map, [0.0, 50.0, 0.0], false) - 100.0 / 3.0).abs() < 2.0);
-        assert!((share(&map, [0.0, 50.0, 0.0], true) - 200.0 / 3.0).abs() < 2.0);
+        let whole = |x: f64, y: f64| Some((x / 100.0, y / 100.0));
+        assert_eq!(distances(&map, whole), "80 80 80 80 80 / 10 30 50 70 90 / 10 30 50 70 90");
+        assert!((share(&map, [0.0, 50.0, 0.0], false, whole) - 100.0 / 3.0).abs() < 2.0);
+        assert!((share(&map, [0.0, 50.0, 0.0], true, whole) - 200.0 / 3.0).abs() < 2.0);
+        // Half as wide in the middle of the frame, and mirrored.
+        let small = |x: f64, y: f64| (25.0..75.0).contains(&x).then(|| ((75.0 - x) / 50.0, y / 100.0));
+        assert_eq!(distances(&map, small), "- 80 80 80 - / - 90 50 10 - / - 90 50 10 -");
+        assert!((share(&map, [0.0, 50.0, 0.0], true, small) - 100.0 / 3.0).abs() < 2.0);
     }
 }

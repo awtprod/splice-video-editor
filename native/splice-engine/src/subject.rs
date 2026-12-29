@@ -32,7 +32,7 @@ use crate::maps::{
 /// What works it out, and the version of that and of how its edge is laid: with another one, all maps are
 /// made anew.
 const BY: &str = "EdgeTAM";
-const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 1;
 /// The longer side of a map at most, samples.
 const LONGEST: u32 = 1920;
 /// Pictures looked at side by side.

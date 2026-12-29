@@ -547,3 +547,78 @@ fn a_making_is_stopped_cancelled_and_waits_for_an_export() {
     let m = Making::start(|_| panic!("on purpose")).unwrap();
     assert!(wait(|| m.take()).unwrap_err().contains("unexpectedly"));
 }
+
+/// What was made by a Splice that made it otherwise is out of date: shown, and not exported.
+#[test]
+fn a_map_of_another_version_is_out_of_date() {
+    for kind in [Kind::Depth, Kind::Subject] {
+        let folder = Folder::new(&format!("maps-version-{}", kind.name()));
+        let maps = Maps::new(&folder.0);
+        for (version, want) in [(kind.version(), Ok(())), (kind.version() + 1, Err(State::OutOfDate))] {
+            let about = About::new(of(kind), "test", version, &file(1));
+            maps.write(&about)
+                .unwrap()
+                .put(0, span(0), &if kind == Kind::Depth { depth(0) } else { subject(0) })
+                .unwrap();
+            assert_eq!(whose(&maps, Some(&about.id()), of(kind), Some(&file(1))), want, "{kind:?} {version}");
+        }
+    }
+    let said = |kind| State::OutOfDate.says(kind).unwrap();
+    assert!(said(Kind::Depth).contains("before this version of Splice: press Analyze"), "{}", said(Kind::Depth));
+}
+
+/// Frames that belong together are there all at once or not at all, and go with the run they are of.
+#[test]
+fn frames_are_joined_all_at_once() {
+    let folder = Folder::new("maps-apart");
+    let maps = Maps::new(&folder.0);
+    let about = about(Kind::Depth);
+    let id = about.id();
+    let files = || std::fs::read_dir(folder.0.join(&id)).unwrap().count();
+    let mut first = maps.write(&about).unwrap();
+    (0..6).for_each(|n| first.put(n, span(n), &depth(n)).unwrap());
+    let mut to = maps.write(&about).unwrap();
+    to.put(8, span(8), &depth(8)).unwrap();
+    let before = files();
+    let part = |to: &Writer| {
+        let mut part = to.apart().unwrap();
+        (4..8).for_each(|n| part.put(n, span(n), &depth(n + 20)).unwrap());
+        assert!(part.put(9, span(9), &subject(9)).is_err());
+        part
+    };
+    let left = part(&to);
+    assert_eq!(
+        (maps.frames(&id, ..), maps.frame(&id, 4)),
+        (vec![0, 1, 2, 3, 4, 5, 8], Some(depth(4))),
+        "not there yet"
+    );
+    drop(left);
+    assert_eq!(files(), before, "nothing is left of it");
+    let all = part(&to);
+    to.join(all).unwrap();
+    assert_eq!(maps.frames(&id, ..), (0..9).collect::<Vec<_>>());
+    for n in 0..9 {
+        assert_eq!(maps.frame(&id, n), Some(depth(if (4..8).contains(&n) { n + 20 } else { n })), "{n}");
+    }
+    to.forget().unwrap();
+    assert_eq!((maps.frames(&id, ..), maps.frame(&id, 4)), ((0..6).collect(), Some(depth(4))));
+}
+
+#[test]
+fn what_does_not_hang_together_is_known() {
+    let folder = Folder::new("maps-rows");
+    let maps = Maps::new(&folder.0);
+    let about = about(Kind::Depth);
+    let id = about.id();
+    let mut to = maps.write(&about).unwrap();
+    for n in [2, 3, 4, 5, 9, 10] {
+        to.put(n, span(n), &depth(n)).unwrap();
+    }
+    assert_eq!([0, 2, 4, 6, 9].map(|n| maps.row(&id, n)), [0, 4, 2, 0, 2]);
+    let shown = |of: &[u64]| of.iter().map(|n| (span(*n).from, false)).collect::<Vec<_>>();
+    let others = |of: &[u64]| maps.others(&id, shown(of).into_iter());
+    assert!(others(&[3, 4]) && others(&[4, 5, 6]) && others(&[9]));
+    assert!(!others(&[3, 9]) && !others(&[7]) && !maps.others(&"0".repeat(32), shown(&[1]).into_iter()));
+    (6..9).for_each(|n| to.put(n, span(n), &depth(n)).unwrap());
+    assert!(!others(&[3, 4]) && !others(&[9]), "they hang together now");
+}

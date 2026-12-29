@@ -35,6 +35,9 @@ type App = Harness<'static, SpliceApp>;
 
 const FRAMES: usize = 24;
 
+/// What a worker says that has put the later of two parts on the scale of the earlier.
+const FITTED: &str = "The distances of the later part were fitted to the earlier one: look at Near and Far there.";
+
 /// The maker waits before its fourth frame.
 static HOLD: AtomicBool = AtomicBool::new(false);
 
@@ -68,6 +71,9 @@ fn maker(_: Kind) -> Maker {
                 let of = |(i, p)| depth_value(if is(p) { 20.0 } else { behind(i) });
                 let data = Data::Depth(rgb.data.chunks(3).enumerate().map(of).collect());
                 w.put(n as u64, frames.span(n), &Map { width: 160, height: 90, data })?;
+            }
+            if a.mask.softness == Some(7.0) {
+                c.note(FITTED);
             }
             Ok(Made { id: of.id(), source: a.shows.range(), frames: w.written(), stopped })
         });
@@ -114,7 +120,7 @@ fn settle(h: &mut App) {
         h.step();
         let a = h.state();
         let there = a.program.last != Drawn::Waiting && a.program.renderer.shown() == Some((a.doc.editor.time, false));
-        still = if there { still + 1 } else { 0 };
+        still = if there && !a.depth.busy() { still + 1 } else { 0 };
         assert!(Instant::now() < deadline, "the program monitor did not settle");
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -144,10 +150,17 @@ fn a_click_in_the_picture_sets_the_distance() {
     let mut h = harness(app, Some(rs), [1600.0, 1500.0]);
     settle(&mut h);
     assert!(h.query_by_label("Show depth").is_none(), "there is none yet");
+    h.get_by_label_contains("until then the mask selects nothing. To work it out takes ");
     h.get_by_label("Analyze for mask 1").click();
     (0..3).for_each(|_| h.step());
     step_until(&mut h, "the analysis", |a| a.map_progress().is_none());
     settle(&mut h);
+
+    // (Drawn again it does not look through the map again, unless a second has gone by.)
+    let (looked, began) = (h.state().depth.looked, Instant::now());
+    (0..20).for_each(|_| h.step());
+    let again = h.state().depth.looked - looked;
+    assert!(again as u64 <= 1 + began.elapsed().as_secs(), "{again} times");
 
     // The monitor shows it: the nearer the lighter, and tinted, for the mask takes everything yet.
     let plain = screen_at(&mut h, [0.1, 0.5]);
@@ -192,11 +205,262 @@ fn a_click_in_the_picture_sets_the_distance() {
     assert_eq!((m.near, m.far), (None, Some(50.0)));
 }
 
-/// One call after another, each in a round of its own, and a last word.
+/// The clip's own fields changed.
+fn change(h: &mut App, clip: &ClipId, fields: Value) {
+    let app = h.state_mut();
+    let mut p = app.doc.project().to_project();
+    let i = p.clip_index(clip).unwrap();
+    let mut v = serde_json::to_value(&**p.clips.get(i).unwrap()).unwrap();
+    for (k, more) in fields.as_object().unwrap() {
+        // (Its masks stay.)
+        let mut all = v[k].as_object().cloned().unwrap_or_default();
+        all.extend(more.as_object().unwrap().clone());
+        v[k] = all.into();
+    }
+    p.clips.set(i, std::sync::Arc::new(serde_json::from_value(v).unwrap()));
+    app.doc.editor.replace_current(splice_model::ValidProject::check(p).unwrap());
+    app.program.renderer.redraw();
+    settle(h);
+}
+
+/// The clip held still after a camera that shook a good deal, 20 percent larger: its picture is far from
+/// where the file has it.
+fn shaken(app: &SpliceApp, clip: &ClipId) -> Value {
+    use splice_engine::stabilize::{FileIdentity, Motion, Store, VERSION};
+    let film = app.doc.project().media_of(app.doc.project().clip(clip).unwrap()).unwrap().src.clone();
+    let step = |i: usize| if i.is_multiple_of(5) { [70.0, -40.0, 0.05] } else { [-17.0, 10.0, -0.012] };
+    let motion = Motion {
+        version: VERSION,
+        file: FileIdentity::of(std::path::Path::new(&film)).unwrap(),
+        width: 640,
+        height: 360,
+        first: 0,
+        source: [0.0, 1.0],
+        offset: 0.0,
+        steps: (0..FRAMES).map(step).collect(),
+        tripod: vec![[0.0; 3]; FRAMES],
+        shake: 5.0,
+    };
+    let id = "0123456789abcdef0123456789abcdef";
+    Store::new(app.stabilize_store()).save(id, &motion).unwrap();
+    let still = json!({ "analysis": id, "source": [0.0, 1.0], "smoothing": 12, "maxShift": -1, "zoom": 20 });
+    json!({ "effects": { "stabilize": still } })
+}
+
+/// The middle and the size of what `is` in a picture, shares of its width and height.
+fn middle(w: u32, px: &[[u8; 4]], is: impl Fn([u8; 4]) -> bool) -> [f32; 4] {
+    let w = w as usize;
+    let on: Vec<usize> = (0..px.len()).filter(|i| is(px[*i])).collect();
+    assert!(!on.is_empty(), "there is none");
+    let ends = |of: &dyn Fn(usize) -> usize, size: usize| {
+        let mut all: Vec<usize> = on.iter().map(|i| of(*i)).collect();
+        all.sort_unstable();
+        // (Without the odd one.)
+        let (a, b) = (all[all.len() / 100], all[all.len() - 1 - all.len() / 100]);
+        [(a + b + 1) as f32 / 2.0 / size as f32, (b + 1 - a) as f32 / size as f32]
+    };
+    let ([x, wide], [y, high]) = (ends(&|i| i % w, w), ends(&|i| i / w, px.len() / w));
+    [x, y, wide, high]
+}
+
+fn orange(p: [u8; 4]) -> bool {
+    f32::from(p[0]) > 1.3 * f32::from(p[2]) && p[0] > 40
+}
+
+/// Where the disc is in the program picture.
+fn disc(h: &App) -> [f32; 4] {
+    let (w, _, px) = h.state().program.view.read_display(&h.state().gpu.clone().unwrap()).unwrap();
+    middle(w, px.as_chunks().0, orange)
+}
+
+/// Places on the disc near its edge, on each side, shares of the frame: beside it is the background.
+fn on_the_edge([x, y, wide, high]: [f32; 4]) -> [[f32; 2]; 4] {
+    let (a, b) = (0.4 * wide, 0.4 * high);
+    [[x - a, y], [x + a, y], [x, y - b], [x, y + b]]
+}
+
+/// However the clip is shown, a click reads the distance of what is under the pointer, and the depth lies on
+/// the picture it is of.
+#[test]
+fn a_click_and_the_depth_are_on_the_picture_that_is_shown() {
+    let _serial = serial();
+    let Some((mut app, rs, clip, dir)) = opened("depth-lying") else { return };
+    let fx = Effects { masks: Some(vec![new_mask("depth")]), ..Default::default() };
+    app.run(Command::SetFx(clip.clone(), Box::new(ClipFx { effects: Some(fx), ..Default::default() }))).unwrap();
+    app.effects.mask = Some(0);
+    app.show_tab(Tab::Effects);
+    app.run(Command::Seek(FrameRate::new(24, 1).unwrap().frames(10))).unwrap();
+    let still = shaken(&app, &clip);
+    let mut h = harness(app, Some(rs), [1600.0, 1500.0]);
+    settle(&mut h);
+    h.get_by_label("Analyze for mask 1").click();
+    (0..3).for_each(|_| h.step());
+    step_until(&mut h, "the analysis", |a| a.map_progress().is_none());
+    settle(&mut h);
+    let mut turned = still.clone();
+    turned["finish"] = json!({ "flip": { "horizontal": true }, "lens": { "amount": 40 } });
+    turned["transform"] = json!({ "scale": 70, "x": 9, "y": -6, "rotation": 14 });
+    let plain = disc(&h);
+    for (name, how) in [("still", still), ("all", turned)] {
+        // (The whole picture: the mask is set by the click.)
+        let all = json!([{ "shape": "depth", "map": mask(&h, &clip, Target::Mask(0)).map }]);
+        change(&mut h, &clip, json!({ "effects": { "masks": all } }));
+        change(&mut h, &clip, how);
+        let at = disc(&h);
+        assert!((at[0] - plain[0]).abs().max((at[1] - plain[1]).abs()) > 0.03, "{name}: it lies as it did: {at:?}");
+        let rect = h.state().program_rect.unwrap();
+        for [x, y] in on_the_edge(at) {
+            h.state_mut().depth.picking = true;
+            h.step();
+            let pos = egui::pos2(rect.min.x + x * rect.width(), rect.min.y + y * rect.height());
+            h.event(Event::PointerMoved(pos));
+            h.step();
+            for pressed in [true, false] {
+                let button = PointerButton::Primary;
+                h.event(Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE });
+                h.step();
+            }
+            let m = mask(&h, &clip, Target::Mask(0));
+            assert_eq!((m.near, m.far), (Some(10.0), Some(30.0)), "{name}: at {x}, {y} of {at:?}");
+            press(&mut h, Modifiers::COMMAND, Key::Z);
+            settle(&mut h);
+        }
+        // What is tinted when it takes the disc lies where the disc was.
+        let taken = json!([{ "shape": "depth", "map": mask(&h, &clip, Target::Mask(0)).map, "far": 30 }]);
+        change(&mut h, &clip, json!({ "effects": { "masks": taken } }));
+        h.event(Event::PointerMoved(egui::pos2(5.0, 5.0)));
+        h.state_mut().depth.show = true;
+        settle(&mut h);
+        shoot(&mut h, &format!("depth-03-{name}"));
+        let image = h.render().unwrap();
+        let by = image.width() as f32 / h.ctx.content_rect().width();
+        let of = |v: f32| (v * by).round() as u32;
+        let part =
+            image::imageops::crop_imm(&image, of(rect.min.x), of(rect.min.y), of(rect.width()), of(rect.height()));
+        let part = part.to_image();
+        let tinted = middle(part.width(), &part.pixels().map(|p| p.0).collect::<Vec<_>>(), |p| {
+            p[0] > p[1].max(p[2].saturating_add(50))
+        });
+        let off = (0..2).map(|i| (tinted[i] - at[i]).abs()).fold(0.0, f32::max);
+        assert!(off < 0.012 && (0.85..1.2).contains(&(tinted[2] / at[2])), "{name}: {tinted:?}, the disc at {at:?}");
+        h.state_mut().depth.show = false;
+        settle(&mut h);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The first look at how a mask stands is not waited for (of an hour of film it takes a while): the row comes
+/// when it is done, and it is taken once.
+#[test]
+fn a_row_comes_when_its_first_look_is_done() {
+    let _serial = serial();
+    let Some((mut app, rs, clip, dir)) = opened("depth-first-look") else { return };
+    let fx = Effects { masks: Some(vec![new_mask("depth")]), ..Default::default() };
+    app.run(Command::SetFx(clip.clone(), Box::new(ClipFx { effects: Some(fx), ..Default::default() }))).unwrap();
+    app.effects.mask = Some(0);
+    app.show_tab(Tab::Effects);
+    app.maps.patience = Duration::ZERO;
+    let mut h = harness(app, Some(rs), [1600.0, 1500.0]);
+    let looked = |h: &App| (h.state().maps.looked, h.query_by_label("Analyze for mask 1").is_some());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !looked(&h).1 {
+        assert!(Instant::now() < deadline, "there is no row");
+        h.step();
+    }
+    assert_eq!(looked(&h).0, 1, "one look was enough");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One call after another, each in a round of its own, and a last word. First it looks at frames.
 fn script(calls: Vec<Value>) -> Vec<Says> {
-    let mut all: Vec<Says> = calls.into_iter().map(|c| Says::Answer("", vec![("depth_mask", c)])).collect();
+    let look = ("look", json!({ "times": [0, 0.8] }));
+    let calls = calls.into_iter().map(|c| ("depth_mask", c));
+    let mut all: Vec<Says> = [look].into_iter().chain(calls).map(|c| Says::Answer("", vec![c])).collect();
     all.push(Says::Answer("Done.", vec![]));
     all
+}
+
+/// What the assistant is told: its places are those of the frame it saw, and so are the distances.
+#[test]
+fn the_assistants_places_are_those_of_the_frame_it_saw() {
+    let _serial = serial();
+    let Some((app, rs, clip, dir)) = opened("depth-tool-lying") else { return };
+    with_model(&app);
+    let mut how = shaken(&app, &clip);
+    how["finish"] = json!({ "flip": { "horizontal": true } });
+    how["transform"] = json!({ "scale": 50, "x": 20, "y": -6, "rotation": 14 });
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    change(&mut h, &clip, how);
+    let at = disc(&h);
+    let c = clip.as_str();
+    let place = |[x, y]: [f32; 2]| json!({ "clip": c, "x": x * 100.0, "y": y * 100.0, "at": 0 });
+    let mut calls =
+        vec![json!({ "clip": c, "x": 1, "y": 99, "at": 0 }), json!({ "clip": c, "x": 50, "y": 50, "at": 0.5 })];
+    calls.extend(on_the_edge(at).map(place));
+    let stand = Stand::start(Form::Claude, script(calls));
+    let mut app = h.into_state();
+    talk_to(&mut app, &stand, Form::Claude);
+    app.prefs.assistant.at_once = true;
+    app.prefs.assistant.let_see(true);
+    let mut h = harness(app, None, [1600.0, 960.0]);
+    asks(&mut h, "darken the background");
+    for (round, want) in [(1, "picture is not at x 1, y 99 of that frame"), (2, "Look at 0.500 s first")] {
+        let (why, failed) = told(&stand, round, 0);
+        assert!(failed && why.contains(want), "{why}");
+    }
+    for round in 3..7 {
+        let said = did(&stand, round, 0);
+        assert!(said.contains("At that place it is 20% away"), "{said}");
+        // Of the frame: the picture is half as wide and high, and at the right.
+        assert!(said.contains("from the top: - ") && said.contains("% of the frame at 0.00 s"), "{said}");
+        let share = said.split("That is ").nth(1).and_then(|s| s.split('%').next()?.parse::<f32>().ok()).unwrap();
+        let want = 100.0 * at[2] * at[3] * std::f32::consts::FRAC_PI_4;
+        assert!((share - want).abs() < 1.0, "{share}% of {want}%");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Another part of the film was worked out apart, or was fitted to an earlier one: Near and Far mean something
+/// else there than they did, and both the user and the assistant are told.
+#[test]
+fn a_scale_that_is_another_one_is_said() {
+    let _serial = serial();
+    let Some((mut app, rs, clip, dir)) = opened("depth-apart") else { return };
+    with_model(&app);
+    let own = Mask { softness: Some(7.0), ..new_mask("depth") };
+    let fx = Effects { masks: Some(vec![own]), ..Default::default() };
+    app.run(Command::SetFx(clip.clone(), Box::new(ClipFx { effects: Some(fx), ..Default::default() }))).unwrap();
+    app.effects.mask = Some(0);
+    app.show_tab(Tab::Effects);
+    let mut h = harness(app, Some(rs), [1600.0, 1500.0]);
+    settle(&mut h);
+    h.get_by_label("Analyze for mask 1").click();
+    (0..3).for_each(|_| h.step());
+    step_until(&mut h, "the analysis", |a| a.map_progress().is_none());
+    settle(&mut h);
+    h.get_by_label(&format!("24 frames worked out. {FITTED}"));
+    let apart = "Another part of this film was worked out apart, on a scale of its own";
+    assert!(h.query_by_label_contains(apart).is_none());
+    // (Of a clip that shows what comes later in the file.)
+    let maps = h.state_mut().shared_maps();
+    let id = mask(&h, &clip, Target::Mask(0)).map.unwrap().id;
+    let (about, one) = (maps.about(&id).unwrap(), maps.frame(&id, 0).unwrap());
+    let rate = FrameRate::new(24, 1).unwrap();
+    let span = splice_engine::maps::Span { from: rate.frames(40), to: rate.frames(41) };
+    maps.write(&about).unwrap().put(40, span, &one).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while h.query_by_label_contains(apart).is_none() {
+        assert!(Instant::now() < deadline, "it is not said");
+        std::thread::sleep(Duration::from_millis(50));
+        h.step();
+    }
+    let stand = Stand::start(Form::Claude, script(vec![json!({ "clip": clip.as_str(), "near": 5 })]));
+    talk_to(h.state_mut(), &stand, Form::Claude);
+    h.state_mut().prefs.assistant.at_once = true;
+    asks(&mut h, "darken the background");
+    let said = did(&stand, 1, 0);
+    assert!(said.contains(apart) && said.contains(FITTED), "{said}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -226,31 +490,32 @@ fn the_assistant_takes_a_thing_by_its_distance() {
     app.run(Command::SetGrade(clip.clone(), Box::new(splice_app::grade::copy_grade(&own)))).unwrap();
     talk_to(&mut app, &stand, Form::Claude);
     app.prefs.assistant.at_once = true;
+    app.prefs.assistant.let_see(true);
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
     asks(&mut h, "darken the background");
-    let first = did(&stand, 0, 0);
+    let first = did(&stand, 1, 0);
     let has = |said: &str, what: &[&str]| what.iter().for_each(|w| assert!(said.contains(w), "{w} is not in {said}"));
     has(&first, &["Mask 0 takes what is 10 to 30% away", "At that place it is 20% away", "/ 55 65 20 85 95 /"]);
     let taken = |said: &str| {
-        let i = said.find("% of the picture").unwrap_or_else(|| panic!("{said}"));
+        let i = said.find("% of the frame").unwrap_or_else(|| panic!("{said}"));
         said[..i].rsplit(' ').next().unwrap().parse::<f64>().unwrap()
     };
     // (The disc is 60 pixels across its half: a twentieth of the picture.)
     assert!((2.0..8.0).contains(&taken(&first)), "{first}");
-    let second = did(&stand, 1, 0);
+    let second = did(&stand, 2, 0);
     has(&second, &["Mask 0 takes everything but what is 40 to 100% away, softness 5."]);
-    let third = did(&stand, 2, 0);
+    let third = did(&stand, 3, 0);
     has(&third, &["The window of correction 2 takes what is 0 to 40% away"]);
     assert!((2.0..8.0).contains(&taken(&third)), "{third}");
-    let fourth = did(&stand, 3, 0);
+    let fourth = did(&stand, 4, 0);
     has(&fourth, &["correction 2 takes what is ", "At that place it is 95% away"]);
-    for (round, want) in [(4, "no depth mask"), (5, "both x and y"), (6, "give at within that"), (7, "not both")] {
+    for (round, want) in [(5, "no depth mask"), (6, "both x and y"), (7, "give at within that"), (8, "not both")] {
         let (why, failed) = told(&stand, round, 0);
         assert!(failed && why.contains(want), "{why}");
     }
     let m = mask(&h, &clip, Target::Mask(0));
     assert_eq!((m.shape.as_str(), m.invert, m.near), ("depth", Some(true), Some(40.0)));
-    let ninth = did(&stand, 8, 0);
+    let ninth = did(&stand, 9, 0);
     has(&ninth, &["The window of correction 1 takes what is 0 to 40% away"]);
     let own = h.state().doc.project().clip(&clip).unwrap().clone();
     assert_eq!(secondary::find(&own, 1).unwrap().name.as_deref(), Some("whole"), "the one that was there got it");
@@ -303,7 +568,44 @@ fn the_assistants_other_changes_keep_a_depth_mask() {
     let now = asked("set_effects", masks(more)).unwrap();
     let of = |n: usize| Target::Mask(n).of(&now).unwrap();
     assert_eq!((of(0), of(2)), (&depth(1), &Mask { opacity: Some(40.0), ..depth(2) }));
+    // Every field that is not sent stays, and which of them is meant is never guessed.
+    let whole = |n: u8| Mask {
+        invert: Some(true),
+        enabled: Some(false),
+        feather: Some(3.0),
+        expansion: Some(-2.0),
+        opacity: Some(70.0),
+        softness: Some(9.0),
+        ..depth(n)
+    };
+    let mut c = (**app.doc.project().clip(&clip).unwrap()).clone();
+    let mut e = c.effects.take().unwrap();
+    e.masks = Some(vec![whole(1), oval(), whole(2)]);
+    app.run(Command::SetFx(clip.clone(), Box::new(ClipFx { effects: Some(e), ..Default::default() }))).unwrap();
+    secondary::find_mut(&mut c, 1).unwrap().window = Some(whole(3));
+    app.run(Command::SetGrade(clip.clone(), Box::new(splice_app::grade::copy_grade(&c)))).unwrap();
+    let mut asked = |name: &str, a: Value| {
+        let t = named(name).unwrap();
+        checked(t, &a).and_then(|a| call(&mut app, t, &a)).map(|_| app.doc.project().clip(&clip).unwrap().clone())
+    };
+    let now =
+        asked("set_color", list(json!([{ "id": 1, "window": { "shape": "depth" }, "correction": grey }]))).unwrap();
+    assert_eq!(Target::Window(1).of(&now), Some(&whole(3)));
+    for few in [json!([{ "shape": "depth" }]), json!([{ "shape": "ellipse" }, { "shape": "depth", "invert": false }])] {
+        let e = asked("set_effects", masks(few)).unwrap_err();
+        assert!(e.contains("has 2 depth masks") && e.contains("all of them in their order, or none"), "{e}");
+    }
     let e = asked("set_effects", masks(json!([{ "shape": "depth" }, { "shape": "depth" }, { "shape": "depth" }])));
+    assert!(e.unwrap_err().contains("has 2 depth masks"));
+    let more = json!([{ "shape": "depth" }, { "shape": "depth", "invert": false, "feather": 8 }]);
+    let now = asked("set_effects", masks(more)).unwrap();
+    assert_eq!(Target::Mask(0).of(&now), Some(&whole(1)));
+    let other = Target::Mask(1).of(&now).unwrap();
+    assert_eq!(other, &Mask { invert: other.invert, feather: Some(8.0), ..whole(2) });
+    assert_ne!(other.invert, Some(true));
+    let now = asked("set_effects", masks(json!([{ "shape": "rectangle" }]))).unwrap();
+    assert_eq!(Target::Mask(0).of(&now).unwrap().shape, "rectangle", "none of them: taken away when told to");
+    let e = asked("set_effects", masks(json!([{ "shape": "depth" }])));
     assert!(e.unwrap_err().contains("depth_mask makes one"));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -319,6 +621,7 @@ fn the_assistants_analysis_is_stopped_with_it() {
     let stand = Stand::start(Form::Claude, script(vec![json!({ "clip": c, "x": 50, "y": 50, "at": 0.8 })]));
     talk_to(&mut app, &stand, Form::Claude);
     app.prefs.assistant.at_once = true;
+    app.prefs.assistant.let_see(true);
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
     HOLD.store(true, Ordering::SeqCst);
     h.state_mut().tell_assistant("cut the disc out", false).unwrap();
@@ -334,7 +637,7 @@ fn the_assistants_analysis_is_stopped_with_it() {
     let stand = Stand::start(Form::Claude, script(vec![json!({ "clip": c, "x": 50, "y": 50, "at": 0.8 })]));
     talk_to(h.state_mut(), &stand, Form::Claude);
     asks(&mut h, "cut the disc out");
-    let said = did(&stand, 0, 0);
+    let said = did(&stand, 1, 0);
     let m = mask(&h, &clip, Target::Mask(0));
     assert_eq!((m.near, m.far), (Some(10.0), Some(30.0)), "{said}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -371,7 +674,7 @@ fn the_assistant_is_told_what_to_fetch_first() {
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
     let (why, failed) = {
         asks(&mut h, "darken the background");
-        told(&stand, 0, 0)
+        told(&stand, 1, 0)
     };
     assert!(failed && why.contains("get_model"), "no model, no mask: {why}");
     assert!(h.state().doc.project().clip(&clip).unwrap().effects.is_none(), "and none is left behind");

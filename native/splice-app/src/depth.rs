@@ -6,22 +6,18 @@
 //! sliders there are two switches: one shows the depth on the monitor, what the mask takes tinted;
 //! with the other a click in the picture sets the distance.
 
-use std::collections::HashSet;
-use std::ops::RangeInclusive;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use egui::{Color32, ColorImage, CursorIcon, Mesh, Rect, Sense, Shape, TextureHandle, TextureOptions, Ui};
-use splice_engine::maps::{
-    About, CANCELLED, Control, Data, Frames, Go, Kind, Made, Map, Maps, Of, Rgb, Shows, Take, Writer, coverage,
-    depth_of, depth_value,
-};
+use splice_engine::maps::{About, Control, Data, Kind, Map, Of, Shows, Take, coverage, depth_of};
 use splice_model::maps::DEPTH;
 use splice_model::schema::Clip;
 use splice_model::track::Target;
-use splice_model::{ClipId, Time};
-use splice_models::depth::{self, Depth, Steady, crisp, range};
+use splice_model::{ClipId, Time, ValidProject};
+use splice_models::depth::{self, Depth};
 use splice_models::packs::named;
 
 use crate::app::SpliceApp;
@@ -29,13 +25,17 @@ use crate::commands::Command;
 use crate::effects::PictureMap;
 use crate::grade::{self, Prop};
 use crate::maps_ui::{Asked, MapEdit, Work};
+use crate::subject::InFrame;
+
+mod work;
+
+pub(crate) use work::{FITTED, takes};
 
 /// What the analysis is called in a map's description.
 const BY: &str = "depth-anything-v2-small";
-/// Frames looked at to see how deep a shot is, before its first is written.
-const AHEAD: usize = 4;
-/// Frames that are looked for between two questions whether to go on.
-const PART: usize = 64;
+/// So long what was looked up of a map is good, where nothing else says that it changed.
+const AGAIN: Duration = Duration::from_secs(1);
+const OUTSIDE: &str = "Click inside the clip's picture.";
 /// How far either way a click takes, percent, where the mask has no two ends yet.
 const AROUND: f64 = 10.0;
 
@@ -58,12 +58,27 @@ pub struct DepthPanel {
     held: Option<(ClipId, Target)>,
     /// What the monitor shows, and what of.
     view: Option<(View, TextureHandle)>,
+    /// The next one, which is being made.
+    next: Option<mpsc::Receiver<(View, Option<ColorImage>)>>,
+    /// The frame of the map at the playhead, as far as nothing has changed.
+    here: Option<Here>,
+    /// How often that was looked up (tests).
+    #[doc(hidden)]
+    pub looked: usize,
     /// What the assistant's tool waits for.
     pub(crate) asked: Option<Wanted>,
 }
 
+/// Which frame of its map a mask reads.
+struct Here {
+    project: ValidProject,
+    of: (ClipId, Target, i64),
+    looked: Instant,
+    found: Option<(String, u64)>,
+}
+
 /// A frame of a map, and what of it is taken.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct View {
     id: String,
     frame: u64,
@@ -76,7 +91,10 @@ pub(crate) struct Wanted {
     pub clip: ClipId,
     pub target: Target,
     pub time: Time,
+    /// The place of the file's picture (0..1) whose distance is taken.
     pub at: Option<[f64; 2]>,
+    /// The frame the assistant was shown there.
+    pub seen: Option<InFrame>,
     /// Near, far and softness, as far as given.
     pub ends: [Option<f64>; 3],
 }
@@ -84,6 +102,16 @@ pub(crate) struct Wanted {
 impl DepthPanel {
     pub fn forget(&mut self) {
         *self = DepthPanel::default();
+    }
+
+    /// The monitor's picture of the depth is being made.
+    pub fn busy(&self) -> bool {
+        self.next.is_some()
+    }
+
+    /// Something of the maps has changed.
+    pub(crate) fn look_again(&mut self) {
+        self.here = None;
     }
 }
 
@@ -138,7 +166,7 @@ pub(crate) fn maker(app: &mut SpliceApp, a: Asked) -> Result<(About, Work), Stri
     let work = move |c: &Control| {
         // (Opened for the first picture: there may be none left to do.)
         let mut net = None;
-        analyze(c, &a.path, &a.shows, &a.maps, &of, |p| {
+        work::analyze(c, &a.path, &a.shows, &a.maps, &of, |p| {
             let net = match &mut net {
                 Some(net) => net,
                 none => none.insert(open(&folder)?),
@@ -150,150 +178,13 @@ pub(crate) fn maker(app: &mut SpliceApp, a: Asked) -> Result<(About, Work), Stri
 }
 
 fn about(a: &Asked) -> About {
-    About::new(Of::Depth, BY, depth::VERSION, &a.file)
+    About::new(Of::Depth, BY, Kind::Depth.version(), &a.file)
 }
 
 fn open(folder: &Path) -> Result<Depth, String> {
     let pack = named(depth::PACK).ok_or("There is no such model.")?;
     let file = pack.checked(folder, depth::FILE, &AtomicBool::new(false)).map_err(|e| e.to_string())?;
     Depth::open(&file, splice_models::net::threads()).map_err(|e| e.to_string())
-}
-
-/// Works out the depth of what a clip shows, as far as it is not there: `net` gives the disparities of
-/// a picture.
-fn analyze(
-    c: &Control,
-    path: &Path,
-    shows: &Shows,
-    maps: &Arc<Maps>,
-    of: &About,
-    net: impl FnMut(&Rgb) -> Result<Vec<f32>, String>,
-) -> Result<Made, String> {
-    let mut frames = Frames::open(path, depth::size(16.0 / 9.0).0)?;
-    let (first, last) = frames.shown(shows);
-    // (And the ones beside them, to go on from. Each is read, which takes a while for a long clip.)
-    let near = first.saturating_sub(1) as u64..=last as u64 + 1;
-    let mut have: HashSet<usize> = HashSet::new();
-    for n in near.clone().step_by(PART) {
-        match c.step(0, last - first + 1) {
-            Go::On => {}
-            Go::Stop => return Ok(Made { id: of.id(), source: shows.range(), frames: 0, stopped: true }),
-            Go::Cancel => return Err(CANCELLED.into()),
-        }
-        let part = n..=(n + PART as u64 - 1).min(*near.end());
-        have.extend(maps.frames(&of.id(), part).into_iter().map(|n| n as usize));
-    }
-    if (first..=last).all(|n| have.contains(&n)) {
-        return Ok(Made { id: of.id(), source: shows.range(), frames: 0, stopped: false });
-    }
-    let mut to = maps.write(of)?;
-    match fill(c, &mut frames, first..=last, &have, maps, &mut to, net) {
-        Ok(stopped) => Ok(Made { id: of.id(), source: shows.range(), frames: to.written(), stopped }),
-        Err(e) => {
-            if e == CANCELLED {
-                to.forget()?;
-            }
-            Err(e)
-        }
-    }
-}
-
-/// Puts what is missing there; whether it was stopped. A part beside one that is there goes on from
-/// that, forwards or backwards.
-fn fill(
-    c: &Control,
-    frames: &mut Frames,
-    shown: RangeInclusive<usize>,
-    have: &HashSet<usize>,
-    maps: &Maps,
-    to: &mut Writer,
-    mut net: impl FnMut(&Rgb) -> Result<Vec<f32>, String>,
-) -> Result<bool, String> {
-    // (The net sees them upright; what it says is held steady and kept as they are stored.)
-    let upright = frames.upright;
-    let on_its_side = upright.quarters % 2 == 1;
-    let seen = depth::size(if on_its_side { 1.0 / frames.aspect } else { frames.aspect });
-    let (w, h) = upright.size(seen);
-    let mut net = |p: &Rgb| Ok::<_, String>(upright.back_values(&net(&upright.turned(p))?, seen));
-    let left = shown.clone().filter(|n| !have.contains(n)).count();
-    let go = |done| match c.step(done, left) {
-        Go::On => Ok(true),
-        Go::Stop => Ok(false),
-        Go::Cancel => Err(CANCELLED.to_string()),
-    };
-    for (order, beside) in parts(shown, have) {
-        let mut steady = Steady::default();
-        if let Some(n) = beside
-            && let Some(Map { width, height, data: Data::Depth(d) }) = maps.frame(to.id(), n as u64)
-            && (width, height) == (w, h)
-        {
-            let picture = frames.read(n, w, h)?;
-            steady = Steady::after(d.into_iter().map(depth_of).collect(), &picture.data, w, h);
-        }
-        for (k, n) in order.iter().enumerate() {
-            if !go(to.written())? {
-                return Ok(true);
-            }
-            let picture = frames.read(*n, w, h)?;
-            let disparity = net(&picture)?;
-            let mut percent = match steady.next(&disparity, &picture.data, w, h) {
-                Some(p) => p,
-                None => {
-                    // How deep the shot is: a little of what comes counts too, but not a thing that comes
-                    // so near that all there is now would lie at the far end.
-                    let [mut far, near] = range(&disparity);
-                    let mut nearest = near;
-                    for i in ahead(k, order.len()) {
-                        if !go(to.written())? {
-                            return Ok(true);
-                        }
-                        let [a, b] = range(&net(&frames.read(order[i], w, h)?)?);
-                        (far, nearest) = (far.min(a), nearest.max(b));
-                    }
-                    steady.begin(&disparity, &picture.data, w, h, [far, nearest.min(2.0 * near)])
-                }
-            };
-            crisp(&mut percent, w);
-            let data = Data::Depth(percent.into_iter().map(stored).collect());
-            to.put(*n as u64, frames.span(*n), &Map { width: w, height: h, data })?;
-        }
-    }
-    Ok(false)
-}
-
-/// A depth in steps of a twentieth of a percent, a tenth of what the net is off from one picture to the
-/// next: that packs to less than half.
-fn stored(percent: f32) -> u16 {
-    depth_value(percent).saturating_add(8) & !15
-}
-
-/// The frames of `of` that are not there, in unbroken parts, each in the order it is worked out in: on
-/// from the frame before it, or back from the one after it, which is the second of each.
-fn parts(of: RangeInclusive<usize>, have: &HashSet<usize>) -> Vec<(Vec<usize>, Option<usize>)> {
-    let mut out: Vec<(Vec<usize>, Option<usize>)> = Vec::new();
-    for n in of.filter(|n| !have.contains(n)) {
-        match out.last_mut() {
-            Some((part, _)) if part.last() == Some(&(n - 1)) => part.push(n),
-            _ => out.push((vec![n], None)),
-        }
-    }
-    for (part, beside) in &mut out {
-        let (first, last) = (part[0], part[part.len() - 1]);
-        *beside = first.checked_sub(1).filter(|n| have.contains(n));
-        if beside.is_none() && have.contains(&(last + 1)) {
-            *beside = Some(last + 1);
-            part.reverse();
-        }
-    }
-    out
-}
-
-/// Which of `n` frames are looked at when a shot begins with frame `k`: spread over what is left (of a
-/// few frames, fewer).
-fn ahead(k: usize, n: usize) -> impl Iterator<Item = usize> {
-    let left = n - k - 1;
-    let some = AHEAD.min(left / 6);
-    (1..=some).map(move |i| k + left * i / some)
 }
 
 // --------------------------------------------------------------------------------- the panel
@@ -327,13 +218,24 @@ impl SpliceApp {
 
     /// The map of a depth mask at the playhead, its name and frame.
     fn depth_map(&mut self, clip: &Clip, target: Target) -> Option<(String, u64)> {
-        let id = target.of(clip)?.map.as_ref()?.id.clone();
         let p = self.doc.project().clone();
-        let (shows, _) = Shows::of(&p, &clip.id).ok()?;
         let frame = p.frame_rate.frame_floor(self.doc.editor.time);
-        let time = shows.times(Some((frame, frame + 1))).next()?;
-        let n = self.shared_maps().at(&id, time)?;
-        Some((id, n))
+        let of = (clip.id.clone(), target, frame);
+        let same = |h: &&Here| ValidProject::ptr_eq(&h.project, &p) && h.of == of && h.looked.elapsed() < AGAIN;
+        if let Some(h) = self.depth.here.as_ref().filter(same) {
+            return h.found.clone();
+        }
+        self.depth.looked += 1;
+        let maps = self.shared_maps();
+        let found = || {
+            let id = target.of(clip)?.map.as_ref()?.id.clone();
+            let time = Shows::of(&p, &clip.id).ok()?.0.times(Some((frame, frame + 1))).next()?;
+            let n = maps.at(&id, time)?;
+            Some((id, n))
+        };
+        let found = found();
+        self.depth.here = Some(Here { project: p, of, looked: Instant::now(), found: found.clone() });
+        found
     }
 
     /// What the monitor shows of the depth in hand, and the click that sets a distance; whether that
@@ -345,15 +247,17 @@ impl SpliceApp {
             // (Another mask is in hand than the one they were chosen for.)
             if self.depth.held.is_some() && held.is_some() {
                 (self.depth.show, self.depth.picking) = (false, false);
+                (self.depth.view, self.depth.next) = (None, None);
             }
             self.depth.held = held.or(self.depth.held.take());
         }
         let Some((clip, target)) = hand else { return false };
         if !self.depth.show && !self.depth.picking {
-            self.depth.view = None;
+            (self.depth.view, self.depth.next) = (None, None);
             return false;
         }
-        let Some(map) = self.picture_map(&clip.id, rect) else { return false };
+        // (The map is of the file's picture, which the stabilisation moves.)
+        let Some(map) = self.file_map(&clip.id, rect) else { return false };
         if self.depth.show {
             self.show_depth(ui, rect, &map, &clip, target);
         }
@@ -367,8 +271,13 @@ impl SpliceApp {
         if resp.clicked()
             && let Some(p) = resp.interact_pointer_pos()
         {
-            let (u, v) = map.picture(p);
-            self.pending.push(Command::Depth(DepthEdit::Distance { clip: clip.id.clone(), target, at: [u, v] }));
+            match map.seen(p) {
+                Some((u, v)) => {
+                    let edit = DepthEdit::Distance { clip: clip.id.clone(), target, at: [u, v] };
+                    self.pending.push(Command::Depth(edit));
+                }
+                None => self.notify_failure(OUTSIDE),
+            }
         }
         true
     }
@@ -379,11 +288,24 @@ impl SpliceApp {
         let take = ends(&now, target, self.clip_local(clip)).map(|v| (v / 100.0) as f32);
         let invert = target.of(&now).is_some_and(|m| m.invert == Some(true));
         let view = View { id, frame, take, invert };
-        if self.depth.view.as_ref().is_none_or(|(v, _)| *v != view) {
-            let Some(m) = self.shared_maps().frame(&view.id, view.frame) else { return };
-            let picture = picture_of(&m, &view, map.aspect);
-            let texture = ui.ctx().load_texture("depth", picture, TextureOptions::LINEAR);
-            self.depth.view = Some((view, texture));
+        if let Some(Ok((view, picture))) = self.depth.next.as_ref().map(mpsc::Receiver::try_recv) {
+            self.depth.next = None;
+            // (Of a damaged one: nothing.)
+            let picture = picture.unwrap_or_else(|| ColorImage::filled([1, 1], Color32::TRANSPARENT));
+            self.depth.view = Some((view, ui.ctx().load_texture("depth", picture, TextureOptions::LINEAR)));
+        }
+        // (Until it is there the one before is shown: a moment.)
+        if self.depth.next.is_none() && self.depth.view.as_ref().is_none_or(|(v, _)| *v != view) {
+            let (maps, ctx, aspect) = (self.shared_maps(), ui.ctx().clone(), map.aspect);
+            let (to, next) = mpsc::channel();
+            let work = move || {
+                let picture = maps.frame(&view.id, view.frame).and_then(|m| picture_of(&halved(&m)?, &view, aspect));
+                let _ = to.send((view, picture));
+                ctx.request_repaint();
+            };
+            if std::thread::Builder::new().name("splice-depth-view".into()).spawn(work).is_ok() {
+                self.depth.next = Some(next);
+            }
         }
         let Some((_, texture)) = &self.depth.view else { return };
         // (In squares: a lens correction bends it.)
@@ -449,7 +371,7 @@ impl SpliceApp {
         let map = self.depth_here(&c, target).ok_or_else(|| {
             format!("The depth is not worked out for this frame yet: press {} first.", Kind::Depth.button())
         })?;
-        there(&map, at).ok_or_else(|| "Click inside the clip's picture.".into())
+        there(&map, at).ok_or_else(|| OUTSIDE.into())
     }
 
     /// Sets a depth mask's near, far and softness (a keyframed one at the playhead).
@@ -473,12 +395,20 @@ impl SpliceApp {
     }
 }
 
+/// Every other sample each way: enough to look at.
+fn halved(map: &Map) -> Option<Map> {
+    let Data::Depth(d) = &map.data else { return None };
+    let lines = d.chunks(map.width as usize).step_by(2);
+    let half = lines.flat_map(|l| l.iter().step_by(2).copied()).collect();
+    Some(Map { width: map.width.div_ceil(2), height: map.height.div_ceil(2), data: Data::Depth(half) })
+}
+
 /// A map as the monitor shows it: near light, far dark, and tinted where `view` takes it.
-fn picture_of(map: &Map, view: &View, aspect: f64) -> ColorImage {
+fn picture_of(map: &Map, view: &View, aspect: f64) -> Option<ColorImage> {
     const TINT: [f32; 3] = [255.0, 176.0, 32.0];
     let taken = coverage(map, &Take { depth: Some(view.take), feather: 0.0, expansion: 0.0 }, aspect);
     let (w, h) = (map.width as usize, map.height as usize);
-    let Data::Depth(d) = &map.data else { return ColorImage::filled([1, 1], Color32::BLACK) };
+    let Data::Depth(d) = &map.data else { return None };
     let mut pixels = Vec::with_capacity(w * h);
     for (i, v) in d.iter().enumerate() {
         let light = 235.0 - 2.15 * depth_of(*v).clamp(0.0, 100.0);
@@ -488,7 +418,7 @@ fn picture_of(map: &Map, view: &View, aspect: f64) -> ColorImage {
         let [r, g, b] = TINT.map(|c| (light * (1.0 - t) + c * (0.35 + light / 390.0) * t) as u8);
         pixels.push(Color32::from_rgb(r, g, b));
     }
-    ColorImage::new([w, h], pixels)
+    Some(ColorImage::new([w, h], pixels))
 }
 
 #[cfg(test)]
