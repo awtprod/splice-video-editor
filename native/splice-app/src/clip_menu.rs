@@ -195,6 +195,7 @@ impl SpliceApp {
     pub(crate) fn clip_menu_ui(&mut self, ui: &mut Ui) {
         ui.set_min_width(230.0);
         let target = self.clip_menu.target.clone();
+        self.ask_section(ui, &target);
         let act = |a: Action| (Some(a), Command::Action(a));
         let paste = |app: &mut Self, ui: &mut Ui| {
             let (k, c) = act(Action::Paste);

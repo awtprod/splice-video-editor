@@ -7,6 +7,7 @@
 use egui::{RichText, Ui};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
+use splice_model::ClipId;
 use splice_model::edit::titles::{TitlePatch, clean_style, is_motion};
 use splice_model::schema::Clip;
 
@@ -39,7 +40,7 @@ pub fn read<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Look>, D::Error> {
     Ok(out)
 }
 
-fn tidy(name: &str) -> String {
+pub(crate) fn tidy(name: &str) -> String {
     let name: String = name.trim().chars().filter(|c| !c.is_control()).take(MAX_NAME).collect();
     name.trim_end().to_string()
 }
@@ -115,6 +116,28 @@ impl SpliceApp {
         Ok(())
     }
 
+    /// The looks there are for a title, by name: those of the user's first.
+    pub(crate) fn title_look(&self, name: &str) -> Option<Map<String, Value>> {
+        let own = self.prefs.title_looks.iter().map(|l| (l.name.as_str(), l.style.clone()));
+        let all: Vec<_> = own.chain(built_in()).chain(templates()).collect();
+        let name = tidy(name);
+        // (“Mine” and “mine” may both have been saved.)
+        let exact = all.iter().find(|(n, _)| *n == name);
+        exact.or_else(|| all.iter().find(|(n, _)| n.eq_ignore_ascii_case(&name))).map(|l| l.1.clone())
+    }
+
+    pub(crate) fn put_title_look(&mut self, clip: ClipId, name: &str) -> Result<(), String> {
+        let style = self.title_look(name).ok_or_else(|| format!("There is no title look “{name}”."))?;
+        self.run(Command::SetTitle(clip, Box::new(TitlePatch::look(&style))))
+    }
+
+    pub(crate) fn delete_title_look(&mut self, name: &str) -> Result<(), String> {
+        let i = self.prefs.title_looks.iter().position(|l| l.name == name);
+        self.prefs.title_looks.remove(i.ok_or_else(|| format!("There is no saved title look “{name}”."))?);
+        self.save_prefs();
+        Ok(())
+    }
+
     /// The Looks menu: a look chosen, with the `more` ones that are only for some.
     pub(crate) fn looks_menu(
         &mut self,
@@ -138,7 +161,7 @@ impl SpliceApp {
                 ui.separator();
             }
             egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                for (i, l) in self.prefs.title_looks.iter().enumerate() {
+                for l in &self.prefs.title_looks {
                     ui.horizontal(|ui| {
                         if ui.button(&l.name).clicked() {
                             put = Some(l.style.clone());
@@ -146,7 +169,7 @@ impl SpliceApp {
                         }
                         let r = ui.small_button("×").on_hover_text(format!("Remove the look {}", l.name));
                         if r.clicked() {
-                            remove = Some(i);
+                            remove = Some(l.name.clone());
                         }
                     });
                 }
@@ -154,10 +177,7 @@ impl SpliceApp {
         })
         .response
         .on_hover_text(hint);
-        if let Some(i) = remove {
-            self.prefs.title_looks.remove(i);
-            self.save_prefs();
-        }
+        self.pending.extend(remove.map(Command::DeleteTitleLook));
         put
     }
 
@@ -196,7 +216,7 @@ impl SpliceApp {
                     let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     let save = ui.button("Save").clicked() || enter;
                     if save {
-                        match self.save_title_look(clip, &name) {
+                        match self.run(Command::SaveTitleLook(clip.id.clone(), name.clone())) {
                             Ok(()) => self.notify(format!("Saved the look {}.", tidy(&name))),
                             Err(e) => {
                                 self.notify_error(e);

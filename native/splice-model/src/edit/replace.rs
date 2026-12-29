@@ -22,6 +22,18 @@ use crate::valid::ValidProject;
 /// and name. A source without sound leaves the linked sound as it was, unlinked (`silent`
 /// says so). Refused when the source is too short from its In. One edit.
 pub fn replace_clip(p: &ValidProject, id: &str, media: &MediaId, ctx: Ctx, silent: &mut bool) -> Outcome {
+    replace_clip_from(p, id, media, None, ctx, silent)
+}
+
+/// [`replace_clip`] from this time in the source on, in place of its In mark.
+pub fn replace_clip_from(
+    p: &ValidProject,
+    id: &str,
+    media: &MediaId,
+    from: Option<Time>,
+    ctx: Ctx,
+    silent: &mut bool,
+) -> Outcome {
     *silent = false;
     let Some(clip) = p.clip(id) else { return fail(Code::InvalidArgument, "Select the clip to replace.") };
     let Some(item) = p.media_by_id(media) else { return fail(Code::InvalidArgument, "Media is unavailable.") };
@@ -41,7 +53,8 @@ pub fn replace_clip(p: &ValidProject, id: &str, media: &MediaId, ctx: Ctx, silen
     }
     ensure_linked_editable(p, clip, ctx.linking)?;
     ensure_unblocked(&ctx)?;
-    let marks = SourceMarks { mark_out: None, ..item.source_marks.clone().unwrap_or_default() };
+    let mut marks = SourceMarks { mark_out: None, ..item.source_marks.clone().unwrap_or_default() };
+    marks.mark_in = from.or(marks.mark_in);
     let selection = source_selection(p, item, &marks, item.source_audio_stream.as_ref())?;
     let from = marks.mark_in.unwrap_or(Time::ZERO).max(Time::ZERO);
     let mut next = p.to_project();

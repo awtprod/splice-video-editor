@@ -205,6 +205,7 @@ fn get_project(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         "bins": p.bins.iter().flatten().take(100).collect::<Vec<_>>(),
         "tracks": tracks,
         "savedLooks": looks,
+        "savedTitleLooks": app.prefs.title_looks.iter().map(|l| &l.name).collect::<Vec<_>>(),
         "savedOnDisk": app.doc.path.is_some(),
         "unsavedChanges": app.doc.dirty(),
     });
@@ -216,6 +217,17 @@ fn get_project(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     }
     if !app.doc.nests.is_empty() {
         v["inside"] = json!("a nested sequence: edits are made in it");
+    }
+    if let Some(f) = &app.doc.foreign {
+        let name = f.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        v["openedFrom"] = json!({ "program": f.kind.name(), "file": name });
+    }
+    app.find_recoveries();
+    let now = crate::document::unix_now();
+    let kept = |r: &crate::document::RecoveryEntry| json!({ "project": r.info.name, "kept": crate::document::ago(now, r.info.saved_at) });
+    let kept: Vec<Value> = app.recoveries.iter().take(20).map(kept).collect();
+    if !kept.is_empty() {
+        v["autosaves"] = json!(kept);
     }
     let exports = exports(app);
     if !exports.is_empty() {
@@ -234,14 +246,15 @@ fn get_project(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     Ok(Did::Said(v.to_string()))
 }
 
-/// The newest exports and how far they are.
+/// The exports and how far they are, those that are not made first, the newest before the others.
 pub(crate) fn exports(app: &SpliceApp) -> Vec<Value> {
-    app.queue.jobs.iter().rev().take(8).map(|j| export_row(app, j)).collect()
+    let (left, over): (Vec<_>, Vec<_>) = app.queue.jobs.iter().rev().partition(|j| j.remains());
+    left.into_iter().chain(over).take(20).map(|j| export_row(app, j)).collect()
 }
 
 fn export_row(app: &SpliceApp, j: &crate::queue::Job) -> Value {
     use crate::queue::State;
-    let mut v = json!({ "file": j.settings.makes().file_name().unwrap_or_default().to_string_lossy() });
+    let mut v = json!({ "id": j.id, "file": j.settings.makes().file_name().unwrap_or_default().to_string_lossy() });
     let (state, more) = match &j.state {
         State::Kept => match j.why() {
             Some(why) => ("left from last time, not made", Some(("why", json!(super::tools::without_folders(why))))),
@@ -257,6 +270,9 @@ fn export_row(app: &SpliceApp, j: &crate::queue::Job) -> Value {
         State::Cancelled => ("cancelled", None),
     };
     v["state"] = state.into();
+    if j.state == State::Kept && j.project().name != app.doc.project().name {
+        v["project"] = j.project().name.as_str().into();
+    }
     if let Some((k, x)) = more.filter(|m| m.1 != json!([])) {
         v[k] = x;
     }
@@ -466,6 +482,9 @@ fn list_marks(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         .collect();
     let mut v = page(rows, skip(a), 200, "captions");
     v["markers"] = markers.into();
+    if p.captions.is_some() {
+        v["captionStyle"] = splice_model::edit::caption_style::caption_style(&p).into();
+    }
     Ok(Did::Said(v.to_string()))
 }
 

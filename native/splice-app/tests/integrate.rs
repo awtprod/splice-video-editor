@@ -527,10 +527,11 @@ fn aaf_turnover_from_the_dialog_linked_and_consolidated() {
     s.consolidate = true;
     s.handle_frames = 12;
     s.path = dir.join("consolidated").join("turnover.aaf");
+    s.media_folder = splice_app::turnovers::sound_folder(&s.path);
     std::fs::create_dir_all(dir.join("consolidated")).unwrap();
     h.state_mut().run(Command::Turnover(Box::new(s))).unwrap();
     wait_app(&mut h);
-    let wavs: Vec<PathBuf> = std::fs::read_dir(dir.join("consolidated").join("Audio Files"))
+    let wavs: Vec<PathBuf> = std::fs::read_dir(dir.join("consolidated").join("turnover Audio Files"))
         .map(|r| r.flatten().map(|e| e.path()).collect())
         .unwrap_or_default();
     assert!(!wavs.is_empty() && wavs.iter().all(|w| w.extension().is_some_and(|e| e == "wav")), "{wavs:?}");

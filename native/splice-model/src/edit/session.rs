@@ -46,6 +46,8 @@ pub struct Editor {
     undone: Vec<ValidProject>,
     /// The oldest step, gone for that one: it is back if the step is taken back.
     dropped: Option<ValidProject>,
+    /// How many of the oldest steps are gone for good.
+    forgotten: usize,
     state: Arc<()>,
 }
 
@@ -189,6 +191,7 @@ impl Editor {
             joined: None,
             undone: Vec::new(),
             dropped: None,
+            forgotten: 0,
             state: Arc::default(),
         }
     }
@@ -204,6 +207,10 @@ impl Editor {
     /// Undo steps available.
     pub fn undo_depth(&self) -> usize {
         self.history.len()
+    }
+    /// Whether it began with more steps than can still be undone.
+    pub fn has_forgotten(&self) -> bool {
+        self.forgotten > 0
     }
     /// Redo steps available.
     pub fn redo_depth(&self) -> usize {
@@ -260,6 +267,7 @@ impl Editor {
             self.future = std::mem::take(&mut self.undone);
             if let Some(oldest) = self.dropped.take() {
                 self.history.insert(0, oldest);
+                self.forgotten -= 1;
             }
         }
         self.joined = (!began).then(|| before.clone());
@@ -273,6 +281,7 @@ impl Editor {
         }
         self.history.push(self.project.clone());
         self.dropped = (self.history.len() > HISTORY_LIMIT).then(|| self.history.remove(0));
+        self.forgotten += usize::from(self.dropped.is_some());
         self.undone = std::mem::take(&mut self.future);
         if !self.joining {
             self.undone.clear();
@@ -357,6 +366,7 @@ impl Editor {
         self.history.push(previous);
         if self.history.len() > HISTORY_LIMIT {
             self.history.remove(0);
+            self.forgotten += 1;
         }
         self.future.clear();
     }

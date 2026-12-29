@@ -130,7 +130,8 @@ impl Exported {
     }
 }
 
-fn safe(name: &str) -> String {
+/// `name` as the files of an export are called.
+pub fn safe(name: &str) -> String {
     let mut out = String::new();
     let mut dash = false;
     for c in name.chars() {

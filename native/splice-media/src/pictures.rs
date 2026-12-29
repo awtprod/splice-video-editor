@@ -113,15 +113,26 @@ pub(crate) fn pattern(temp: &Path, path: &Path, kind: Picture) -> PathBuf {
     PathBuf::from(out)
 }
 
-/// Gives the folder `temp` the name `folder`, or the first free one beside it (`cut 2`): the name
-/// it got.
-pub(crate) fn place(temp: &Path, folder: &Path) -> Result<PathBuf> {
-    for n in 1..1000 {
+/// The names a folder may get: its own, then `cut 2` and so on.
+fn names(folder: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    (1..1000).map(move |n| {
         let mut to = folder.as_os_str().to_os_string();
         if n > 1 {
             to.push(format!(" {n}"));
         }
-        let to = PathBuf::from(to);
+        PathBuf::from(to)
+    })
+}
+
+/// The name a sequence asked for as `folder` gets as things are now.
+pub fn free(folder: &Path) -> PathBuf {
+    names(folder).find(|to| to.symlink_metadata().is_err()).unwrap_or_else(|| folder.to_path_buf())
+}
+
+/// Gives the folder `temp` the name `folder`, or the first free one beside it (`cut 2`): the name
+/// it got.
+pub(crate) fn place(temp: &Path, folder: &Path) -> Result<PathBuf> {
+    for to in names(folder) {
         // (There is no hard link to a folder that would look and place in one step. What a name
         // taken in between can lose is an empty folder: one with files in it is never replaced.)
         if to.symlink_metadata().is_ok() {

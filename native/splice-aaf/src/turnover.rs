@@ -241,6 +241,7 @@ pub fn consolidated(
     let mut staging = crate::staging::Staging::new(folder, media_folder).map_err(InterchangeError)?;
     staging.fail_publish_at = export.hooks.fail_publish_at;
     staging.crash_publish_at = export.hooks.crash_publish_at;
+    staging.only_new = export.hooks.only_new.clone();
     let recovered = staging.leftovers.clone();
     let url_for = |name: &str| consolidate::relative_url(media_folder, name);
     let when = bwf::When::now();
@@ -270,6 +271,7 @@ pub fn consolidated(
         // the AAF goes last: an earlier turnover's AAF is replaced only once all its media are
         files.push((staged, aaf.to_path_buf()));
     }
+    export.hooks.before_publish.map_or(Ok(()), |ready| ready()).map_err(InterchangeError)?;
     staging.publish(&files).map_err(InterchangeError)?;
     Ok((data, plan, wavs))
 }

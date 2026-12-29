@@ -264,13 +264,13 @@ fn the_assistant_lets_a_title_follow() {
     };
     let e = tool(&mut h, json!({ "clip": title })).unwrap_err();
     assert!(e.contains(camera.as_str()) && e.contains("mask 1"), "the tracks there are: {e}");
-    tool(&mut h, json!({ "clip": title, "to": camera, "size": true, "centre": true })).unwrap();
+    tool(&mut h, json!({ "clip": title, "to": camera, "size": true, "center": true })).unwrap();
     let c = clip(&h, &title);
     let f = c.follow.as_ref().unwrap();
     assert_eq!((f.scale, f.rotation), (Some(true), None));
     let [x, y, ..] = is(30.0);
     assert!(off(at(&mut h, &title, 30), [x + 0.5, y + 0.5]) < 1.5, "on the thing");
-    tool(&mut h, json!({ "clip": title, "rotation": true })).unwrap();
+    tool(&mut h, json!({ "clip": title, "turn": true })).unwrap();
     let f = clip(&h, &title).follow.unwrap();
     assert_eq!((f.scale, f.rotation), (Some(true), Some(true)), "what is not said stays");
     tool(&mut h, json!({ "clip": title, "end": "keyframes" })).unwrap();

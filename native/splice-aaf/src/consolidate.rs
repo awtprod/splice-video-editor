@@ -128,6 +128,9 @@ pub fn time_reference(plan: &Plan, region: &Region, rate: i64) -> i64 {
 pub struct Hooks<'a> {
     pub progress: Option<&'a dyn Fn(f64)>,
     pub cancelled: Option<&'a dyn Fn() -> bool>,
+    /// Asked once everything is made, before the first file is put in place: a refusal stops it.
+    pub before_publish: Option<&'a dyn Fn() -> Result<(), String>>,
+    pub only_new: crate::staging::OnlyNew,
     /// Test hook: fail before decoding the `n`th file (1-based), as a failing decoder would.
     pub fail_at: Option<usize>,
     /// Test hook: fail moving the `n`th file (1-based; the AAF is the last) into place.

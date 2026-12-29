@@ -55,6 +55,8 @@ pub enum ClipEdit {
     Duplicate(Vec<ClipId>),
     /// The copied clip's attributes on these clips.
     Attributes(Vec<ClipId>, Attributes),
+    /// This clip's attributes on those, whatever is copied.
+    AttributesOf(ClipId, Vec<ClipId>, Attributes),
     /// Play backwards, or not.
     Reverse(ClipId, bool),
     /// A constant speed (1: normal) and direction.
@@ -65,6 +67,9 @@ pub enum ClipEdit {
     InsertFreeze(ClipId),
     /// The source monitor's clip in place of this one's source.
     Replace(ClipId),
+    /// This media item, from this time in it on (its In mark if not given), in place of the clip's
+    /// source.
+    ReplaceWith(ClipId, MediaId, Option<Time>),
     /// The sequence's size, rate and timecode.
     Sequence(Box<SequenceSettings>),
 }
@@ -111,6 +116,9 @@ impl Surroundings {
                 paste_attributes(p, self.copied()?, clips, *what, ctx)
             }
             ClipEdit::Attributes(clips, what) => paste_attributes(p, &self.copied()?.elsewhere(), clips, *what, ctx),
+            ClipEdit::AttributesOf(from, to, what) => {
+                paste_attributes(p, &copy_clips(p, std::slice::from_ref(from), false)?, to, *what, ctx)
+            }
             ClipEdit::Reverse(id, on) => {
                 ops::update_clip(p, id, &ClipPatch { reverse: Some(*on), ..Default::default() }, ctx)
             }
@@ -124,6 +132,9 @@ impl Surroundings {
                     "Open the new clip in the source monitor first.",
                 ),
             },
+            ClipEdit::ReplaceWith(id, media, from) => {
+                replace::replace_clip_from(p, id, media, *from, ctx, &mut made.silent)
+            }
             ClipEdit::Sequence(s) => {
                 let next = set_sequence(p, s, ctx, &mut made.moved)?;
                 made.besides = next.as_ref().map(|n| besides(p, n)).unwrap_or_default();
@@ -251,6 +262,8 @@ impl SpliceApp {
             return Ok(());
         }
         let frame = self.doc.project().frame_rate;
+        // (With a clip of this sequence, all it follows is here.)
+        let of_elsewhere = matches!(edit, ClipEdit::Attributes(..)) && !around.same_document;
         match edit {
             ClipEdit::Paste(_) | ClipEdit::Duplicate(_) => {
                 let n = count(made.pasted.clips.len());
@@ -276,9 +289,9 @@ impl SpliceApp {
                 let gone = crate::following::said_let_go(&names, why).map(|s| format!(" {s}")).unwrap_or_default();
                 self.notify(format!("{verb} {n}.{brought}{kept}{gone}"));
             }
-            ClipEdit::Attributes(ids, what) => {
+            ClipEdit::Attributes(ids, what) | ClipEdit::AttributesOf(_, ids, what) => {
                 let n = count(ids.len());
-                let from = around.set.as_deref().filter(|_| !around.same_document);
+                let from = around.set.as_deref().filter(|_| of_elsewhere);
                 let from = from.and_then(|s| splice_model::edit::attributes::sources(s).0);
                 let gone = from.filter(|c| {
                     what.motion && c.follow.is_some()
@@ -299,11 +312,10 @@ impl SpliceApp {
                 self.select(made.held.into_iter().collect(), SelectMode::Replace);
                 self.notify("Froze the frame at the playhead. Remove the speed ramp under Effects to play it again.");
             }
-            ClipEdit::Replace(_) => {
-                let name = around
-                    .source
-                    .and_then(|m| self.doc.project().media_by_id(&m).map(|m| m.name.clone()))
-                    .unwrap_or_default();
+            ClipEdit::Replace(_) | ClipEdit::ReplaceWith(..) => {
+                let with = if let ClipEdit::ReplaceWith(_, m, _) = edit { Some(m) } else { around.source };
+                let name =
+                    with.and_then(|m| self.doc.project().media_by_id(&m).map(|m| m.name.clone())).unwrap_or_default();
                 let sound = if made.silent { " It has no sound: the old sound stays, unlinked." } else { "" };
                 self.notify(format!("Replaced the clip with {name}.{sound}"));
             }

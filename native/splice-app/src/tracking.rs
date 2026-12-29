@@ -274,6 +274,9 @@ impl SpliceApp {
     /// Each frame, before the panels: ends what the project no longer wants, and takes a
     /// result in.
     pub(crate) fn take_tracking(&mut self, ctx: &egui::Context) {
+        if self.agent.measuring(crate::agent::tools::Measure::Track) {
+            return;
+        }
         let Some(r) = self.tracking.running.as_mut() else { return };
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
         let p = self.doc.project();
@@ -313,6 +316,30 @@ impl SpliceApp {
                 self.notify_error(e);
             }
         }
+    }
+
+    /// The same for a tool, whose edit it is: what came of it, once it is done. (The playhead stays.)
+    pub(crate) fn take_track(&mut self) -> Option<Result<String, String>> {
+        let r = self.tracking.running.as_mut()?;
+        if let Some(why) = r.ended_by(self.doc.project()) {
+            let text = format!("Tracking {} was stopped: {why}.", r.name);
+            self.tracking.running = None;
+            return Some(Err(text));
+        }
+        let result = r.work.take()?;
+        let r = self.tracking.running.take()?;
+        let done = result.and_then(|found| self.tracked(&r, found));
+        Some(done.map(|_| {
+            let said = self.tracking.said.as_ref();
+            let at: Vec<f64> = said.iter().flat_map(|s| &s.stopped).map(|t| crate::agent::tools::secs(*t)).collect();
+            let at = if at.is_empty() { String::new() } else { format!(" (It stopped at {at:?} seconds.)") };
+            said.map_or_else(String::new, |s| s.text.clone()) + &at
+        }))
+    }
+
+    /// What a mask without a track is to follow besides the place.
+    pub(crate) fn track_along(&mut self, scale: bool, rotation: bool) {
+        (self.tracking.scale, self.tracking.rotation) = (scale, rotation);
     }
 
     /// Takes the playhead to the frame the tracking is at.

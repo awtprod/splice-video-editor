@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use super::http::Wake;
 
@@ -118,6 +119,15 @@ impl Known {
     }
 }
 
+#[derive(PartialEq)]
+enum Asks {
+    Read,
+    Write,
+}
+
+/// How long the keychain may take before the user is told that it does not answer.
+const PATIENCE: Duration = Duration::from_secs(5);
+
 enum Done {
     Read(String, Result<Option<Key>, String>),
     Wrote(String, Option<Key>, Result<(), String>),
@@ -131,7 +141,11 @@ pub struct Keys {
     /// The thread that asks the keychain, one thing after the other: a key that is kept and then
     /// forgotten must not end up kept.
     worker: Option<Sender<Box<dyn FnOnce() + Send>>>,
-    waiting: Vec<Receiver<Done>>,
+    waiting: Vec<(Asks, Receiver<Done>)>,
+    /// Since when it has said nothing, while something is asked of it.
+    silent: Option<Instant>,
+    /// How long that may last ([`PATIENCE`]): a test on a busy computer sets it.
+    pub patience: Option<Duration>,
     /// What the keychain said last, when it refused.
     pub trouble: Option<String>,
 }
@@ -150,7 +164,7 @@ impl Keys {
         }
         *known = Known::Reading;
         let (store, at) = (self.store.clone(), origin.to_string());
-        self.run(wake, move || {
+        self.run(Asks::Read, wake, move || {
             let got = store.read(&at);
             Done::Read(at, got)
         });
@@ -162,21 +176,38 @@ impl Keys {
         self.trouble = None;
         self.known.insert(origin.into(), key.clone().map_or(Known::None, Known::Session));
         let (store, at) = (self.store.clone(), origin.to_string());
-        self.run(wake, move || {
+        self.run(Asks::Write, wake, move || {
             let done = store.write(&at, key.as_ref());
             Done::Wrote(at, key, done)
         });
     }
 
-    fn run(&mut self, wake: &Wake, job: impl FnOnce() -> Done + Send + 'static) {
+    /// Whether the keychain has not answered for so long that the user is to know.
+    pub fn silent(&self) -> bool {
+        self.silent.is_some_and(|s| s.elapsed() > self.patience.unwrap_or(PATIENCE))
+    }
+
+    /// Asks it for the keys once more, on another thread than the one it holds up. (Not past a
+    /// key that is still to be kept or forgotten: that has to come first.) If it answers the first
+    /// time after all, that is as good.
+    pub fn ask_again(&mut self) {
+        self.silent = Some(Instant::now());
+        if self.waiting.iter().all(|w| w.0 == Asks::Read) {
+            self.worker = None;
+            self.known.values_mut().filter(|k| **k == Known::Reading).for_each(|k| *k = Known::Unread);
+        }
+    }
+
+    fn run(&mut self, what: Asks, wake: &Wake, job: impl FnOnce() -> Done + Send + 'static) {
         let ((tx, rx), wake) = (channel(), wake.clone());
+        self.silent.get_or_insert_with(Instant::now);
         let mut job: Box<dyn FnOnce() + Send> = Box::new(move || {
             let _ = tx.send(job());
             wake();
         });
         if let Some(w) = &self.worker {
             match w.send(job) {
-                Ok(()) => return self.waiting.push(rx),
+                Ok(()) => return self.waiting.push((what, rx)),
                 Err(back) => job = back.0,
             }
         }
@@ -186,14 +217,14 @@ impl Keys {
             jobs.into_iter().for_each(|job| job());
         });
         self.worker = Some(worker);
-        self.waiting.push(rx);
+        self.waiting.push((what, rx));
     }
 
     /// Takes in the keychain's answers. `variable` names the environment variable that has the
     /// key of an address, if there is one.
     pub fn take(&mut self, variable: impl Fn(&str) -> Option<&'static str>) {
         let mut done = Vec::new();
-        self.waiting.retain(|rx| match rx.try_recv() {
+        self.waiting.retain(|(_, rx)| match rx.try_recv() {
             Ok(d) => {
                 done.push(d);
                 false
@@ -201,6 +232,11 @@ impl Keys {
             Err(std::sync::mpsc::TryRecvError::Empty) => true,
             Err(_) => false,
         });
+        if self.waiting.is_empty() {
+            self.silent = None;
+        } else if !done.is_empty() {
+            self.silent = Some(Instant::now());
+        }
         for d in done {
             match d {
                 Done::Read(origin, got) => {

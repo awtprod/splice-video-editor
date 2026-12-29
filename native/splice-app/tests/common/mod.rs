@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 pub mod gui;
+pub mod stand;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -17,6 +18,12 @@ pub fn scratch(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).expect("scratch folder");
     d
+}
+
+/// The FFmpeg a test's preferences name: the one the tests make their media with, which CI does
+/// not have on PATH (`None`: look there).
+pub fn users_ffmpeg() -> Option<PathBuf> {
+    std::env::var_os("SPLICE_TEST_FFMPEG").map(PathBuf::from)
 }
 
 /// Synthetic media in `dir`: a 2 s 1080p ProRes clip with sound (untagged colour), a 2 s 720p
@@ -89,7 +96,8 @@ pub fn app_with(dir: &Path, gpu: Option<GpuContext>) -> SpliceApp {
 
 pub fn app_started(dir: &Path, gpu: Option<GpuContext>, no_recovery: bool) -> SpliceApp {
     let config = dir.join("config");
-    SpliceApp::new(
+    let first = !config.join("layout.ron").exists();
+    let mut app = SpliceApp::new(
         Startup {
             project: None,
             config_dir: Some(config),
@@ -99,7 +107,13 @@ pub fn app_started(dir: &Path, gpu: Option<GpuContext>, no_recovery: bool) -> Sp
             alone: None,
         },
         gpu,
-    )
+    );
+    if first {
+        // (The panels are where these tests know them; tests/assistant_panel.rs has the first
+        // start's own layout.)
+        app.dock = splice_app::app::default_layout();
+    }
+    app
 }
 
 /// Waits until every queued probe has come back and been taken in.
@@ -275,4 +289,26 @@ pub fn follow_a_track(app: &mut SpliceApp) -> String {
         app.run(Command::SetFx(clip.id.clone(), Box::new(fx))).unwrap();
     }
     app.doc.project().media_of(&two[1]).unwrap().name.clone()
+}
+
+/// The reference's synthetic Resolve library (Python 3 and FFmpeg), or `None` (skipped unless
+/// the fixtures are required).
+pub fn resolve_library(dir: &Path) -> Option<serde_json::Value> {
+    let out = std::process::Command::new(if cfg!(windows) { "python" } else { "python3" })
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/resolve_fixtures.py"))
+        .arg("show")
+        .arg(dir.join("library"))
+        .arg(dir.join("media"))
+        .output();
+    match out {
+        Ok(o) if o.status.success() => Some(serde_json::from_slice(&o.stdout).unwrap()),
+        other => {
+            assert!(
+                std::env::var_os("SPLICE_REQUIRE_FIXTURES").is_none(),
+                "the Resolve fixture could not be made: {other:?}"
+            );
+            eprintln!("skipped: the Resolve fixture needs Python 3 and FFmpeg");
+            None
+        }
+    }
 }

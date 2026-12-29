@@ -16,6 +16,8 @@
 //!   fades as transitions or in the gain envelope, 48 or 96 kHz; its report is shown at the end.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 
 use serde_json::Value as Json;
@@ -147,20 +149,63 @@ pub struct Job {
     /// What it is doing, for the status line.
     pub what: String,
     rx: Receiver<Outcome>,
+    turn: Turn,
+    /// It was begun for the assistant or another program: what comes of it is the answer there.
+    pub for_tool: bool,
+}
+
+/// Whether a job can still be stopped: until it begins to put files in their places.
+#[derive(Clone, Default)]
+pub struct Turn(Arc<AtomicU8>);
+
+const GOING: u8 = 0;
+const STOPPED: u8 = 1;
+const PLACING: u8 = 2;
+
+impl Turn {
+    /// Asked by the job before it changes anything outside its own scratch files.
+    pub fn place(&self) -> Result<(), String> {
+        match self.0.compare_exchange(GOING, PLACING, Ordering::AcqRel, Ordering::Acquire) {
+            Err(STOPPED) => Err("It was stopped before anything was written.".into()),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.0.load(Ordering::Acquire) == STOPPED
+    }
+
+    /// Whether nothing will be written any more.
+    fn stop(&self) -> bool {
+        !matches!(self.0.compare_exchange(GOING, STOPPED, Ordering::AcqRel, Ordering::Acquire), Err(PLACING))
+    }
 }
 
 impl Job {
     /// Runs `f` on a worker.
     pub fn spawn(what: impl Into<String>, f: impl FnOnce() -> Outcome + Send + 'static) -> Job {
+        Job::stoppable(what, |_| f())
+    }
+
+    /// The same for work that asks its [`Turn`] before it writes.
+    pub fn stoppable(what: impl Into<String>, f: impl FnOnce(&Turn) -> Outcome + Send + 'static) -> Job {
         let (tx, rx) = channel();
+        let turn = Turn::default();
+        let own = turn.clone();
         let what = what.into();
         // If the thread cannot start, `tx` goes with the closure and the job reports failure.
         if let Err(e) = std::thread::Builder::new().name("splice-interchange".into()).spawn(move || {
-            let _ = tx.send(f());
+            let _ = tx.send(f(&own));
         }) {
             log::error!("could not start a worker: {e}");
         }
-        Job { what, rx }
+        Job { what, rx, turn, for_tool: false }
+    }
+
+    /// Stops it: nothing will be written. Not (`false`) where it is already writing, which it
+    /// finishes.
+    pub fn stop(&self) -> bool {
+        self.turn.stop()
     }
 
     /// The outcome, once finished (a worker that stopped without one is reported as failed).
@@ -519,6 +564,18 @@ pub fn save_premiere_checked(
     base: Option<&Path>,
     disk: Option<&OnDisk>,
 ) -> Result<Saved, String> {
+    save_premiere_in_turn(project, dest, index, base, disk, &Turn::default())
+}
+
+/// The same, unless it is stopped before it writes (the copy of the file as it was included).
+pub fn save_premiere_in_turn(
+    project: &ValidProject,
+    dest: &Path,
+    index: i64,
+    base: Option<&Path>,
+    disk: Option<&OnDisk>,
+    turn: &Turn,
+) -> Result<Saved, String> {
     // (Premiere's subclips are not written: their clips are the original's.)
     let project = &splice_model::edit::subclips::flattened(project).0;
     let value = splice_model::migrate::export_reference(project);
@@ -549,10 +606,12 @@ pub fn save_premiere_checked(
                  work. Nothing was written. Open the project again, or move that file away and save back."
             ));
         }
+        turn.place()?;
         let ours = disk.is_some_and(|d| d.ours && Some(&d.sha256) == Some(&digest));
         let backup = if ours { disk.and_then(|d| d.backup.clone()) } else { Some(keep_replaced(dest, &current)?) };
         (Some(digest), backup)
     } else {
+        turn.place()?;
         (None, disk.and_then(|d| d.backup.clone()))
     };
     let check = |b: &[u8]| splice_nleprojects::premiere::open_project(b, index, &Default::default()).map(|_| ());
@@ -617,6 +676,13 @@ pub struct AafSettings {
     /// Only the nested sequence open, chosen in the dialog (else the whole project, every open
     /// nest written back).
     pub this_sequence: bool,
+    /// Nothing is replaced, the sound's folder is made new, and no question is asked (a tool's).
+    pub only_new: bool,
+    /// The sound's folder where `media_folder` is taken, and what may be replaced in it.
+    pub place: Option<crate::turnovers::Place>,
+    /// The folder the dialog last asked about, and the one the user said yes to.
+    pub asked_folder: Option<String>,
+    pub agreed_folder: Option<String>,
 }
 
 impl AafSettings {
@@ -624,17 +690,22 @@ impl AafSettings {
     pub fn new(name: &str, folder: &Path, rate: splice_model::FrameRate) -> AafSettings {
         let stem: String =
             name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+        let path = folder.join(format!("{}.aaf", if stem.is_empty() { "turnover" } else { &stem }));
         AafSettings {
-            path: folder.join(format!("{}.aaf", if stem.is_empty() { "turnover" } else { &stem })),
+            media_folder: crate::turnovers::sound_folder(&path),
+            path,
             consolidate: false,
             handle_frames: rate.frame_round(Time::from_secs(2)),
             fades: Fades::Transition,
             sample_rate: 48_000,
-            media_folder: "Audio Files".into(),
             range: None,
             replace: None,
             asked: None,
             this_sequence: false,
+            only_new: false,
+            place: None,
+            asked_folder: None,
+            agreed_folder: None,
         }
     }
 }
@@ -650,7 +721,17 @@ pub struct TurnoverReport {
 
 /// Writes an AAF turnover (blocking; run it on a worker).
 pub fn turnover(project: &ValidProject, base: Option<&Path>, s: &AafSettings) -> Result<TurnoverReport, String> {
-    use splice_aaf::turnover;
+    turnover_in_turn(project, base, s, &Turn::default())
+}
+
+/// The same, unless it is stopped before it puts its files in place.
+pub fn turnover_in_turn(
+    project: &ValidProject,
+    base: Option<&Path>,
+    s: &AafSettings,
+    turn: &Turn,
+) -> Result<TurnoverReport, String> {
+    use splice_aaf::{staging::OnlyNew, turnover};
     let json = reference_json(project, base);
     let mut options = serde_json::Map::new();
     options.insert(
@@ -664,7 +745,23 @@ pub fn turnover(project: &ValidProject, base: Option<&Path>, s: &AafSettings) ->
     if let Some((a, b)) = s.range {
         options.insert("range".into(), serde_json::json!({"start": a.as_secs_f64(), "end": b.as_secs_f64()}));
     }
-    let export = turnover::Export { options, ..Default::default() };
+    // A file that appeared since the user chose the name is never replaced unasked.
+    let agreed = s.replace.as_ref().is_some_and(|r| crate::guard::same_file(r, &s.path));
+    let agreed = agreed && !s.only_new;
+    let earlier = s.place.as_ref().and_then(|p| p.earlier.as_ref());
+    let media_folder = s.place.as_ref().map_or(&s.media_folder, |p| &p.folder);
+    let (cancelled, ready) =
+        (|| turn.stopped(), || s.place.as_ref().map_or(Ok(()), |p| p.check()).and_then(|()| turn.place()));
+    let hooks = splice_aaf::consolidate::Hooks {
+        cancelled: Some(&cancelled),
+        before_publish: Some(&ready),
+        only_new: OnlyNew::But {
+            files: earlier.into_iter().flatten().chain(agreed.then_some(&s.path)).cloned().collect(),
+            folder: earlier.is_none(),
+        },
+        ..Default::default()
+    };
+    let export = turnover::Export { options, hooks, ..Default::default() };
     let name = s.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     if s.consolidate {
         let folder = s.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -672,16 +769,15 @@ pub fn turnover(project: &ValidProject, base: Option<&Path>, s: &AafSettings) ->
             &json,
             &export,
             folder,
-            &s.media_folder,
+            media_folder,
             Some(&s.path),
             &splice_aaf::consolidate::AudioSource,
         )
         .map_err(|e| e.0)?;
         let mut files = vec![name];
         files.extend(
-            wavs.iter().map(|w| {
-                format!("{}/{}", s.media_folder, w.file_name().map(|n| n.to_string_lossy()).unwrap_or_default())
-            }),
+            wavs.iter()
+                .map(|w| format!("{media_folder}/{}", w.file_name().map(|n| n.to_string_lossy()).unwrap_or_default())),
         );
         Ok(TurnoverReport { aaf: s.path.clone(), wavs, text: turnover::report_text(&plan, &files) })
     } else {
@@ -690,10 +786,45 @@ pub fn turnover(project: &ValidProject, base: Option<&Path>, s: &AafSettings) ->
         if let Some(folder) = s.path.parent() {
             std::fs::create_dir_all(folder).map_err(|e| failed(&e))?;
         }
-        // A file that appeared since the user chose the name is never replaced unasked.
-        let agreed = s.replace.as_ref().is_some_and(|r| crate::guard::same_file(r, &s.path));
+        turn.place()?;
         let dest = if agreed { Dest::Replaces(s.path.clone()) } else { Dest::New(s.path.clone()) };
         crate::guard::publish(&dest, &data).map_err(|e| failed(&e))?;
         Ok(TurnoverReport { aaf: s.path.clone(), wavs: Vec::new(), text: turnover::report_text(&plan, &[name]) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Stopped before it writes, a job writes nothing; one that writes is not stopped, and what
+    /// came of it is there.
+    #[test]
+    fn a_job_is_stopped_until_it_begins_to_write() {
+        let long = Duration::from_secs(20);
+        let (go, wait) = channel::<()>();
+        let (tell, wrote) = channel();
+        let job = Job::stoppable("a", move |turn| {
+            let _ = wait.recv();
+            let may = turn.place();
+            let _ = tell.send((may.is_ok(), turn.stopped()));
+            Outcome::Failed("never seen".into())
+        });
+        assert!(job.stop());
+        go.send(()).unwrap();
+        assert_eq!(wrote.recv_timeout(long), Ok((false, true)));
+
+        let (tell, writes) = channel();
+        let job = Job::stoppable("b", move |turn| {
+            turn.place().unwrap();
+            let _ = tell.send(());
+            std::thread::sleep(Duration::from_millis(100));
+            turn.place().unwrap();
+            Outcome::Failed("written".into())
+        });
+        writes.recv_timeout(long).unwrap();
+        assert!(!job.stop() && !job.stop());
+        assert!(matches!(job.wait(long), Some(Outcome::Failed(e)) if e == "written"));
     }
 }
