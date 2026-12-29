@@ -410,7 +410,7 @@ mod tests {
     /// As a worker does it.
     fn go(s: &mut Steady, disparity: &[f32], rgb: &[u8], shot: [f32; 2]) -> Vec<f32> {
         let (w, h) = (W as u32, H as u32);
-        go(&mut s, disparity, rgb, w, h).unwrap_or_else(|| s.begin(disparity, rgb, shot))
+        s.next(disparity, rgb, w, h).unwrap_or_else(|| s.begin(disparity, rgb, w, h, shot))
     }
 
     fn mean(v: impl Iterator<Item = f32>) -> f32 {
@@ -489,8 +489,8 @@ mod tests {
         let one = go(&mut s, &net(1), &picture(1, 1.0, 0.0), shot);
         let two = go(&mut s, &net(2), &picture(2, 1.0, 0.0), shot);
         assert_eq!(
-            Steady::after(one, &picture(1, 1.0, 0.0), w, h).next(&net(2), &picture(2, 1.0, 0.0), w, h, shot),
-            two
+            Steady::after(one, &picture(1, 1.0, 0.0), w, h).next(&net(2), &picture(2, 1.0, 0.0), w, h),
+            Some(two)
         );
         // Backwards too, and not after what does not fit.
         assert!(Steady::after(vec![0.0; 7], &picture(1, 1.0, 0.0), w, h).before.is_none());

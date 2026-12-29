@@ -1114,6 +1114,10 @@ impl SpliceApp {
                         ("polygon", "+ Polygon"),
                         ("depth", "+ Depth"),
                     ] {
+                        // (It has no picture of its own.)
+                        if adjustment && splice_model::maps::is_shape(shape) {
+                            continue;
+                        }
                         if ui.button(label).clicked() {
                             let mut f = fx.clone();
                             f.effects

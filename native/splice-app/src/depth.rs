@@ -14,8 +14,8 @@ use std::sync::atomic::AtomicBool;
 
 use egui::{Color32, ColorImage, CursorIcon, Mesh, Rect, Sense, Shape, TextureHandle, TextureOptions, Ui};
 use splice_engine::maps::{
-    About, CANCELLED, Control, Data, Frames, Go, Kind, Made, Map, Maps, Rgb, Shows, Take, Writer, coverage, depth_of,
-    depth_value,
+    About, CANCELLED, Control, Data, Frames, Go, Kind, Made, Map, Maps, Of, Rgb, Shows, Take, Writer, coverage,
+    depth_of, depth_value,
 };
 use splice_model::maps::DEPTH;
 use splice_model::schema::Clip;
@@ -104,7 +104,7 @@ fn ends(c: &Clip, target: Target, local: Time) -> [f64; 3] {
 fn round_a(depth: f64, [near, far, _]: [f64; 3]) -> [f64; 2] {
     let half = if near > 0.0 && far < 100.0 && far > near { (far - near) / 2.0 } else { AROUND };
     let end = |v: f64| (v.clamp(0.0, 100.0) * 10.0).round() / 10.0;
-    [end(depth - half), end((depth + half).max(half))]
+    [end((depth - half).min(100.0 - half)), end((depth + half).max(half))]
 }
 
 /// The depth of a map at a place (0..1), percent: the middle one of those around it.
@@ -134,14 +134,21 @@ pub(crate) fn maker(app: &mut SpliceApp, a: Asked) -> Result<(About, Work), Stri
     let about = about(&a);
     let of = about.clone();
     let work = move |c: &Control| {
-        let net = open(&folder)?;
-        analyze(c, &a.path, &a.shows, &a.maps, &of, |p| net.of(&p.data, p.width, p.height).map_err(|e| e.to_string()))
+        // (Opened for the first picture: there may be none left to do.)
+        let mut net = None;
+        analyze(c, &a.path, &a.shows, &a.maps, &of, |p| {
+            let net = match &mut net {
+                Some(net) => net,
+                none => none.insert(open(&folder)?),
+            };
+            net.of(&p.data, p.width, p.height).map_err(|e| e.to_string())
+        })
     };
     Ok((about, Box::new(work)))
 }
 
 fn about(a: &Asked) -> About {
-    About::new(Kind::Depth, BY, depth::VERSION, "", &a.file)
+    About::new(Of::Depth, BY, depth::VERSION, &a.file)
 }
 
 fn open(folder: &Path) -> Result<Depth, String> {
@@ -183,9 +190,16 @@ fn fill(
     mut net: impl FnMut(&Rgb) -> Result<Vec<f32>, String>,
 ) -> Result<bool, String> {
     let mut frames = Frames::open(path, depth::size(16.0 / 9.0).0)?;
-    let (w, h) = depth::size(frames.aspect);
+    // (The net sees them upright; what it says is held steady and kept as they are stored.)
+    let upright = frames.upright;
+    let on_its_side = upright.quarters % 2 == 1;
+    let seen = depth::size(if on_its_side { 1.0 / frames.aspect } else { frames.aspect });
+    let (w, h) = upright.size(seen);
+    let mut net = |p: &Rgb| Ok::<_, String>(upright.back_values(&net(&upright.turned(p))?, seen));
     let (first, last) = frames.shown(shows);
-    let have: HashSet<usize> = maps.frames(to.id()).into_iter().map(|n| n as usize).collect();
+    // (And the ones beside them, to go on from.)
+    let near = first.saturating_sub(1) as u64..=last as u64 + 1;
+    let have: HashSet<usize> = maps.frames(to.id(), near).into_iter().map(|n| n as usize).collect();
     let left = (first..=last).filter(|n| !have.contains(n)).count();
     let go = |done| match c.step(done, left) {
         Go::On => Ok(true),
@@ -373,11 +387,34 @@ impl SpliceApp {
     pub(crate) fn depth_edit(&mut self, e: DepthEdit) -> Result<(), String> {
         let DepthEdit::Distance { clip, target, at } = e;
         let depth = self.depth_at(&clip, target, at)?;
-        let c = self.doc.project().clip(&clip).cloned().ok_or("That clip is gone.")?;
-        let [near, far] = round_a(depth, ends(&c, target, self.clip_local(&c)));
-        self.set_ends(&clip, target, [Some(near), Some(far), None])?;
+        self.take_distance(&clip, target, depth)?;
         self.depth.picking = false;
         Ok(())
+    }
+
+    /// Puts a depth mask's near and far round a distance, percent.
+    pub(crate) fn take_distance(&mut self, clip: &ClipId, target: Target, depth: f64) -> Result<(), String> {
+        let c = self.doc.project().clip(clip).cloned().ok_or("That clip is gone.")?;
+        let [near, far] = round_a(depth, self.depth_ends(&c, target));
+        self.set_ends(clip, target, [Some(near), Some(far), None])
+    }
+
+    /// Its near, far and softness at the playhead, percent.
+    pub(crate) fn depth_ends(&self, c: &Clip, target: Target) -> [f64; 3] {
+        ends(c, target, self.clip_local(c))
+    }
+
+    /// The depth of the frame of `c` at the playhead, if it is there.
+    pub(crate) fn depth_here(&mut self, c: &Clip, target: Target) -> Option<Map> {
+        let (id, n) = self.depth_map(c, target)?;
+        self.shared_maps().frame(&id, n)
+    }
+
+    /// Stops what the assistant had asked for; what is done is kept.
+    pub(crate) fn stop_depth(&mut self) {
+        if self.depth.asked.take().is_some() {
+            let _ = self.map_edit(MapEdit::Stop);
+        }
     }
 
     /// How far away the clip's picture is at a place at the playhead, percent.
@@ -386,8 +423,9 @@ impl SpliceApp {
         if !self.playhead_over(&c) {
             return Err("Move the playhead over the clip first.".into());
         }
-        let map = self.depth_map(&c, target).and_then(|(id, n)| self.shared_maps().frame(&id, n));
-        let map = map.ok_or("The depth is not worked out for this frame yet: press Analyze first.")?;
+        let map = self.depth_here(&c, target).ok_or_else(|| {
+            format!("The depth is not worked out for this frame yet: press {} first.", Kind::Depth.button())
+        })?;
         there(&map, at).ok_or_else(|| "Click inside the clip's picture.".into())
     }
 
@@ -396,6 +434,9 @@ impl SpliceApp {
         let frame = self.doc.project().frame_rate.frame();
         let c = self.doc.project().clip(clip).cloned().ok_or("That clip is gone.")?;
         let local = self.clip_local(&c);
+        if to == [None; 3] {
+            return Ok(());
+        }
         self.edit(|p, ctx, _| {
             grade::edit_clip(p, clip, ctx, |c| {
                 for (field, v) in ENDS.iter().zip(to) {
@@ -404,7 +445,8 @@ impl SpliceApp {
                     }
                 }
             })
-        })
+        })?;
+        Ok(())
     }
 }
 
@@ -425,3 +467,6 @@ fn picture_of(map: &Map, view: &View, aspect: f64) -> ColorImage {
     }
     ColorImage::new([w, h], pixels)
 }
+
+#[cfg(test)]
+mod tests;

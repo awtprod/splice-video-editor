@@ -92,6 +92,8 @@ pub enum Measure {
     Track,
     /// What is said, or a model for that is fetched ([`crate::speech`]).
     Speech,
+    /// How far away everything in a clip is ([`crate::depth`]).
+    Depth,
 }
 
 pub struct Tool {
@@ -114,6 +116,7 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     all.extend(super::window::tools());
     all.extend(super::speech::tools());
     all.extend(super::models::tools());
+    all.extend(super::depth::tools());
     all
 });
 
@@ -594,9 +597,7 @@ pub fn offered(c: &Command) -> Offer {
         Command::Key { .. } => Tool("set_keyframes"),
         Command::Track(_) => Tool("track_motion"),
         Command::Map(MapEdit::Stop | MapEdit::Cancel) => ENDS,
-        // (What makes a map brings its tool along.)
-        Command::Map(MapEdit::Make(..)) => HAND,
-        Command::Depth(_) => HAND,
+        Command::Map(MapEdit::Make(..)) | Command::Depth(_) => Tool("depth_mask"),
         Command::Map(MapEdit::DeleteAll) => {
             Offer::No("says how large they are first; then deletes the depth and subjects of every project")
         }

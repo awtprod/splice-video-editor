@@ -17,6 +17,7 @@
 pub mod change;
 pub mod craft;
 pub mod deliver;
+mod depth;
 pub mod eyes;
 pub mod fields;
 pub mod files;
@@ -683,7 +684,7 @@ impl SpliceApp {
     }
 
     fn stop_because(&mut self, why: &str, note: &str) {
-        for what in [Measure::Colour, Measure::Sound, Measure::Multicam, Measure::Track] {
+        for what in [Measure::Colour, Measure::Sound, Measure::Multicam, Measure::Track, Measure::Depth] {
             if self.agent.chat_measures(what) {
                 self.stop_measuring(what);
             }
@@ -1279,6 +1280,7 @@ impl SpliceApp {
                             (made.map(|r| r.map(said)), app.multicam_listening.is_some())
                         }
                         Measure::Speech => (app.take_speech(), app.speech.busy_for_tool()),
+                        Measure::Depth => depth::found(app),
                     };
                     app.doc.editor.join(false);
                     got
@@ -1294,6 +1296,9 @@ impl SpliceApp {
                     None if busy => return Err(Later::Measuring(what)),
                     None if what == Measure::Speech => {
                         Err("It was stopped. What was transcribed or fetched until then is kept.".into())
+                    }
+                    None if what == Measure::Depth => {
+                        Err("It was stopped. The mask is there, and what was worked out until then is kept.".into())
                     }
                     None => Err("The measuring was stopped: nothing was changed.".into()),
                 })
@@ -1343,6 +1348,7 @@ impl SpliceApp {
             Measure::Multicam => self.multicam_listening = None,
             Measure::Track => self.tracking.forget(),
             Measure::Speech => self.speech.stop_tool(),
+            Measure::Depth => self.stop_depth(),
         }
     }
 

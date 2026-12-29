@@ -66,21 +66,25 @@ impl Upright {
 
     /// The map of the upright picture as it is kept: lying as the stored one.
     pub fn back(self, map: &Map) -> Map {
-        let (width, height) = self.size((map.width, map.height));
-        fn lay<T: Copy + Default>(u: Upright, d: &[T], w: usize, size: (usize, usize)) -> Vec<T> {
-            let mut out = vec![T::default(); d.len()];
-            for (i, v) in d.iter().enumerate() {
-                let (x, y) = u.stored(i % w, i / w, size);
-                out[y * size.0 + x] = *v;
-            }
-            out
-        }
-        let (w, size) = (map.width as usize, (width as usize, height as usize));
+        let size = (map.width, map.height);
         let data = match &map.data {
-            Data::Depth(d) => Data::Depth(lay(self, d, w, size)),
-            Data::Subject(d) => Data::Subject(lay(self, d, w, size)),
+            Data::Depth(d) => Data::Depth(self.back_values(d, size)),
+            Data::Subject(d) => Data::Subject(self.back_values(d, size)),
         };
+        let (width, height) = self.size(size);
         Map { width, height, data }
+    }
+
+    /// Values of the upright picture of `size`, one a sample, in the stored picture's order.
+    pub fn back_values<T: Copy + Default>(self, d: &[T], size: (u32, u32)) -> Vec<T> {
+        let (width, height) = self.size(size);
+        let (w, to) = (size.0 as usize, (width as usize, height as usize));
+        let mut out = vec![T::default(); d.len()];
+        for (i, v) in d.iter().enumerate() {
+            let (x, y) = self.stored(i % w, i / w, to);
+            out[y * to.0 + x] = *v;
+        }
+        out
     }
 }
 
