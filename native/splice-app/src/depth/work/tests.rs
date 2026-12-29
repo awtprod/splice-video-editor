@@ -258,6 +258,7 @@ fn two_parts_of_a_shot_get_one_scale_when_the_gap_is_filled() {
 /// Three parts, each with something nearer than the one before: one scale, in whatever order the gaps
 /// between them are filled, and when one run fills both.
 #[test]
+#[allow(clippy::single_range_in_vec_init, reason = "a list of runs, of which one may be all")]
 fn three_parts_get_one_scale_in_any_order() {
     let more = More { board: Some(9), hand: 21..30, ..More::default() };
     let first = Lab::new("depth-gaps", |d| more.film(d));
@@ -412,6 +413,7 @@ fn what_is_fitted_leaves_a_short_shot_as_it_is() {
 /// say, and the shot goes on behind them on its scale. However it was worked out: at once, stopped among
 /// them, from the end on, or with the gap filled last.
 #[test]
+#[allow(clippy::single_range_in_vec_init, reason = "a list of runs, of which one may be all")]
 fn a_short_shot_inside_another_is_one_of_its_own() {
     let films = [2, 5].map(|n| More { board: Some(0), other: 12..12 + n, ..More::default() });
     let films = films.map(|m| (m.other.end, Lab::new(&format!("depth-inside-{}", m.other.end), |d| m.film(d))));
@@ -419,13 +421,9 @@ fn a_short_shot_inside_another_is_one_of_its_own() {
     let apart = [vec![0..13, 13..24], vec![13..24, 6..13], vec![4..7, 16..24, 7..16], vec![4..7, 10..24, 7..10]];
     let runs = |n| at_once.iter().chain(apart.iter().filter(move |_| n == 17));
     std::thread::scope(|s| {
-        for ((end, first), runs) in films.iter().flat_map(|f| runs(f.0).map(move |r| (f, r))) {
+        for (n, ((end, first), runs)) in films.iter().flat_map(|f| runs(f.0).map(move |r| (f, r))).enumerate() {
             s.spawn(move || {
-                let lab = first.copy(&format!(
-                    "depth-inside-{end}-{}-{}",
-                    runs.len(),
-                    10 * runs[0].start + runs[runs.len() - 1].start
-                ));
+                let lab = first.copy(&format!("depth-inside-{end}-{n}"));
                 runs.iter().for_each(|r| _ = lab.end(&lab.start(r.clone())));
                 let end = *end as u64;
                 let (from, to) = (lab.have()[0], lab.have()[lab.have().len() - 1] + 1);

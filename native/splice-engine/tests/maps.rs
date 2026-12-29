@@ -1336,8 +1336,7 @@ fn depth_beside_a_magic_mask_does_not_keep_an_export_from_asking() {
     let mut e = f.engine(&gpu);
     let mut hidden = |n: i64| {
         let (a, b) = [&p, &bare].map(|p| draw_as(&mut e, &gpu, p, n, Strictness::Monitor).unwrap()).into();
-        let off = (0..a.len()).filter(|i| !same(&a[*i], &b[*i], 0.02)).count();
-        off
+        (0..a.len()).filter(|i| !same(&a[*i], &b[*i], 0.02)).count()
     };
     assert!(hidden(20) > 500, "a mosaic on the green disc");
     assert_eq!(hidden(40), 0, "and none when it is not green");
