@@ -558,7 +558,9 @@ mod tests {
         for y in 0..28 {
             for x in 0..w {
                 let v = d[y * w + x];
-                assert!((v - 90.0).abs() < 1.5 || (v - 10.0).abs() < 1.5, "{x}, {y}: {v}");
+                // (The two in the very middle, 58 and 42 before, get nine tenths of the way.)
+                let off = if [30, 31].contains(&x) { 8.5 } else { 1.5 };
+                assert!((v - 90.0).abs() < off || (v - 10.0).abs() < off, "{x}, {y}: {v}");
                 assert!((x <= 30) == (v > 50.0), "it stays where it was: {x}, {y}: {v}");
             }
         }

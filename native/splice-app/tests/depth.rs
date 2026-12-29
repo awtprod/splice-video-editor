@@ -24,6 +24,7 @@ use splice_app::program::Drawn;
 use splice_engine::maps::{About, Data, Frames, Kind, Made, Map, Of, depth_value};
 use splice_engine::track::Go;
 use splice_model::schema::{Effects, Mask};
+use splice_model::secondary::{self, Secondary};
 use splice_model::track::Target;
 use splice_model::{ClipId, FrameRate};
 use splice_models::depth::PACK;
@@ -210,13 +211,19 @@ fn the_assistant_takes_a_thing_by_its_distance() {
             json!({ "clip": c, "x": 50, "y": 50 }),
             json!({ "clip": c, "near": 40, "softness": 5, "outside": true }),
             json!({ "clip": c, "correction": true, "far": 40 }),
-            json!({ "clip": c, "window": 1, "x": 90, "y": 50, "outside": false }),
+            json!({ "clip": c, "window": 2, "x": 90, "y": 50, "outside": false }),
             json!({ "clip": c, "window": 4 }),
             json!({ "clip": c, "x": 50 }),
             json!({ "clip": c, "at": 9 }),
             json!({ "clip": c, "x": 50, "y": 50, "near": 3 }),
+            json!({ "clip": c, "window": 1, "far": 40 }),
         ]),
     );
+    // (One that is there already, on the whole picture.)
+    let mut own = (**app.doc.project().clip(&clip).unwrap()).clone();
+    let whole = Secondary { name: Some("whole".into()), ..Default::default() };
+    secondary::add(&mut own, whole).unwrap();
+    app.run(Command::SetGrade(clip.clone(), Box::new(splice_app::grade::copy_grade(&own)))).unwrap();
     talk_to(&mut app, &stand, Form::Claude);
     app.prefs.assistant.at_once = true;
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
@@ -233,18 +240,71 @@ fn the_assistant_takes_a_thing_by_its_distance() {
     let second = did(&stand, 1, 0);
     has(&second, &["Mask 0 takes everything but what is 40 to 100% away, softness 5."]);
     let third = did(&stand, 2, 0);
-    has(&third, &["The window of correction 1 takes what is 0 to 40% away"]);
+    has(&third, &["The window of correction 2 takes what is 0 to 40% away"]);
     assert!((2.0..8.0).contains(&taken(&third)), "{third}");
     let fourth = did(&stand, 3, 0);
-    has(&fourth, &["correction 1 takes what is ", "At that place it is 95% away"]);
+    has(&fourth, &["correction 2 takes what is ", "At that place it is 95% away"]);
     for (round, want) in [(4, "no depth mask"), (5, "both x and y"), (6, "give at within that"), (7, "not both")] {
         let (why, failed) = told(&stand, round, 0);
         assert!(failed && why.contains(want), "{why}");
     }
     let m = mask(&h, &clip, Target::Mask(0));
     assert_eq!((m.shape.as_str(), m.invert, m.near), ("depth", Some(true), Some(40.0)));
-    let w = mask(&h, &clip, Target::Window(1));
+    let ninth = did(&stand, 8, 0);
+    has(&ninth, &["The window of correction 1 takes what is 0 to 40% away"]);
+    let own = h.state().doc.project().clip(&clip).unwrap().clone();
+    assert_eq!(secondary::find(&own, 1).unwrap().name.as_deref(), Some("whole"), "the one that was there got it");
+    let w = mask(&h, &clip, Target::Window(2));
     assert_eq!((w.invert, w.near, w.far, w.map.is_some()), (None, Some(85.3), None, true));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What the assistant changes beside a depth mask leaves that as it was: it is told of the mask, and
+/// can write no more of it than its shape. Without its window a correction would be on everything.
+#[test]
+fn the_assistants_other_changes_keep_a_depth_mask() {
+    let _serial = serial();
+    let Some((mut app, _rs, clip, dir)) = opened("depth-kept") else { return };
+    let map =
+        |n: u8| splice_model::maps::MapRef { id: format!("{n:032}"), source: [0.0, 1.0], extra: Default::default() };
+    let depth = |n: u8| Mask { map: Some(map(n)), near: Some(f64::from(n)), far: Some(60.0), ..new_mask("depth") };
+    let oval = || Mask { x: Some(20.0), ..new_mask("ellipse") };
+    let fx = Effects { masks: Some(vec![oval(), depth(1), depth(2)]), ..Default::default() };
+    app.run(Command::SetFx(clip.clone(), Box::new(ClipFx { effects: Some(fx), ..Default::default() }))).unwrap();
+    let mut c = (**app.doc.project().clip(&clip).unwrap()).clone();
+    let blur = splice_model::secondary::Correction { blur: Some(2.0), ..Default::default() };
+    let part = |w: Option<Mask>| Secondary { window: w, correction: Some(blur.clone()), ..Default::default() };
+    for w in [Some(depth(3)), None, Some(oval())] {
+        secondary::add(&mut c, part(w)).unwrap();
+    }
+    app.run(Command::SetGrade(clip.clone(), Box::new(splice_app::grade::copy_grade(&c)))).unwrap();
+    use splice_app::agent::tools::{checked, named, run as call};
+    let mut asked = |name: &str, a: Value| {
+        let t = named(name).unwrap();
+        checked(t, &a).and_then(|a| call(&mut app, t, &a)).map(|_| app.doc.project().clip(&clip).unwrap().clone())
+    };
+    let id = clip.as_str();
+    let list = |l: Value| json!({ "clips": [id], "changes": { "secondaries": l } });
+    let grey = json!({ "saturation": 0, "blur": 2 });
+    let now =
+        asked("set_color", list(json!([{ "id": 1, "correction": grey }, { "id": 3, "correction": grey }]))).unwrap();
+    assert_eq!(Target::Window(1).of(&now), Some(&depth(3)));
+    assert_eq!((secondary::list(&now).len(), secondary::list(&now)[1].window.is_none()), (2, true));
+    let again = json!([{ "id": 1, "window": { "shape": "depth", "invert": true }, "correction": grey }]);
+    let now = asked("set_color", list(again)).unwrap();
+    assert_eq!(Target::Window(1).of(&now), Some(&Mask { invert: Some(true), softness: depth(3).softness, ..depth(3) }));
+    let new = json!([{ "id": 1, "window": null, "correction": grey }, { "id": 5, "window": { "shape": "depth" } }]);
+    assert!(asked("set_color", list(new)).unwrap_err().contains("depth_mask makes one"));
+    let open = json!([{ "id": 1, "window": null, "correction": grey }]);
+    assert!(secondary::list(&asked("set_color", list(open)).unwrap())[0].window.is_none(), "taken away when told to");
+
+    let masks = |l: Value| json!({ "clips": [id], "changes": { "effects": { "masks": l } } });
+    let more = json!([{ "shape": "depth" }, { "shape": "rectangle" }, { "shape": "depth", "opacity": 40 }]);
+    let now = asked("set_effects", masks(more)).unwrap();
+    let of = |n: usize| Target::Mask(n).of(&now).unwrap();
+    assert_eq!((of(0), of(2)), (&depth(1), &Mask { opacity: Some(40.0), ..depth(2) }));
+    let e = asked("set_effects", masks(json!([{ "shape": "depth" }, { "shape": "depth" }, { "shape": "depth" }])));
+    assert!(e.unwrap_err().contains("depth_mask makes one"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

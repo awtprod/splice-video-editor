@@ -30,7 +30,7 @@ pub fn tools() -> Vec<Tool> {
             &[
                 ("clip", text("The clip's id.")),
                 ("mask", whole(0, 7, "Which of its masks; its depth mask, or a new one, unless given.")),
-                ("window", whole(1, 255, "The secondary correction whose window it is, instead of a mask.")),
+                ("window", whole(1, 255, "The secondary correction whose window it is or becomes, instead of a mask.")),
                 ("correction", flag("Makes a new secondary correction with it as the window (then set_color).")),
                 ("x", number(0.0, 100.0, "Percent of the clip's own picture, from the left.")),
                 ("y", number(0.0, 100.0, "From the top.")),
@@ -107,6 +107,15 @@ fn target(app: &mut SpliceApp, clip: &ClipId, a: &Value) -> Result<Target, Strin
         (_, n) => n.map(|n| Target::Mask(n as usize)),
     };
     if let Some(t) = given {
+        // (A correction that is there and has no window gets one.)
+        if let Target::Window(id) = t
+            && secondary::list(&c).iter().any(|s| s.id == id && s.window.is_none())
+        {
+            let mut c = Clip::clone(&c);
+            secondary::find_mut(&mut c, id).ok_or("That correction is gone.")?.window = Some(new_mask(DEPTH));
+            app.run(Command::SetGrade(clip.clone(), Box::new(grade::copy_grade(&c))))?;
+            return Ok(t);
+        }
         let is = t.of(&c).is_some_and(|m| m.shape == DEPTH);
         return if is { Ok(t) } else { Err("That is no depth mask: leave mask and window out for a new one.".into()) };
     }

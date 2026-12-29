@@ -1596,7 +1596,7 @@ fn set_color(app: &mut SpliceApp, a: &Value) -> Run {
         let mut v = serde_json::to_value(&now).map_err(|e| e.to_string())?;
         merge(&mut v, &a["changes"]);
         // (A window that follows something keeps on when only its correction changes.)
-        keep_tracks(&serde_json::to_value(&now).unwrap_or_default()["secondaries"], &mut v["secondaries"]);
+        keep_tracks(&serde_json::to_value(&now).unwrap_or_default()["secondaries"], &mut v["secondaries"])?;
         if v["secondaries"].is_null() {
             v.as_object_mut().expect("an object").remove("secondaries");
         }
@@ -1625,26 +1625,42 @@ fn stands_still(app: &SpliceApp, was: &Clip, given: &Value) -> Result<(), String
 }
 
 /// Puts back what a list of windows or masks followed, where the one with its number (or in its
-/// place) still has the same shape and place; and which map one made from the picture reads.
-fn keep_tracks(was: &Value, now: &mut Value) {
-    let Some(list) = now.as_array_mut() else { return };
+/// place) still has the same shape and place; and which map one made from the picture reads, and at
+/// which distances. (Masks have no numbers: those are the first, the second… of their shape.)
+fn keep_tracks(was: &Value, now: &mut Value) -> Result<(), String> {
+    let Some(list) = now.as_array_mut() else { return Ok(()) };
+    let shapes: Vec<Value> = list.iter().map(|m| m["shape"].clone()).collect();
+    let map = |m: &Value| m["shape"].as_str().is_some_and(splice_model::maps::is_shape);
+    let depth = |m: &Value| [&m["shape"], &m["window"]["shape"]].iter().any(|s| **s == splice_model::maps::DEPTH);
     for (i, n) in list.iter_mut().enumerate() {
-        let same = |w: &&Value| if n["id"].is_null() { true } else { w["id"] == n["id"] };
-        let w = if n["id"].is_null() { was.get(i) } else { was.as_array().into_iter().flatten().find(same) };
+        let mut all = was.as_array().into_iter().flatten();
+        let nth = shapes[..i].iter().filter(|s| **s == shapes[i]).count();
+        let w = match n["id"].is_null() {
+            false => all.find(|w| w["id"] == n["id"]),
+            true if map(n) => all.filter(|w| w["shape"] == shapes[i]).nth(nth),
+            true => was.get(i),
+        };
+        if depth(n) && !w.is_some_and(depth) {
+            return Err("There is no such depth mask on the clip: depth_mask makes one.".into());
+        }
         let Some(w) = w else { continue };
+        // (Without its window a correction is on the whole picture.)
+        if map(&w["window"]) && n.get("window").is_none() {
+            n["window"] = w["window"].clone();
+            continue;
+        }
         let (w, n) = if n["window"].is_object() { (&w["window"], &mut n["window"]) } else { (w, n) };
         let place = ["shape", "x", "y", "width", "height"].iter().all(|k| w[*k] == n[*k]);
-        for k in ["track", "follow"] {
-            if place && w[k].is_object() && n[k].is_null() {
-                n[k] = w[k].clone();
-            }
-        }
-        if w["shape"] == n["shape"] && splice_model::maps::is_shape(n["shape"].as_str().unwrap_or_default()) {
-            for k in ["map", "clicks"].into_iter().filter(|k| n[*k].is_null() && !w[*k].is_null()).collect::<Vec<_>>() {
-                n[k] = w[k].clone();
+        let of_map: &[_] =
+            if map(n) && w["shape"] == n["shape"] { &["map", "clicks", "near", "far", "softness"] } else { &[] };
+        let kept = ["track", "follow"].iter().filter(|_| place).chain(of_map);
+        for k in kept.filter(|k| !w[**k].is_null()) {
+            if n[*k].is_null() {
+                n[*k] = w[*k].clone();
             }
         }
     }
+    Ok(())
 }
 
 fn set_effects(app: &mut SpliceApp, a: &Value) -> Run {
@@ -1659,7 +1675,7 @@ fn set_effects(app: &mut SpliceApp, a: &Value) -> Run {
         let mut v = before.clone();
         merge(&mut v, &a["changes"]);
         if v["effects"]["masks"].is_array() {
-            keep_tracks(&before["effects"]["masks"], &mut v["effects"]["masks"]);
+            keep_tracks(&before["effects"]["masks"], &mut v["effects"]["masks"])?;
         }
         let mut next: ClipFx = serde_json::from_value(v).map_err(|e| e.to_string())?;
         // What is gone takes its keyframes along, or it would still be there.
