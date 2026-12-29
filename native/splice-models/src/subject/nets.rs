@@ -210,6 +210,18 @@ impl Eyes for Subject {
         let tokens = one(self.memory.run(&given, &["memory_tokens"])?, 1, TOKENS * WIDTH)?;
         Ok(Memory { tokens: tokens.into_iter().next().unwrap_or_default(), pointer: outline.pointer.clone() })
     }
+
+    fn bytes(&self, m: &Memory, whole: bool) -> Vec<u8> {
+        let tokens = if whole { &m.tokens[..] } else { &[] };
+        m.pointer.iter().chain(tokens).flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn memory(&self, bytes: &[u8]) -> Option<Memory> {
+        let mut pointer: Vec<f32> = bytes.as_chunks().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+        let tokens = pointer.split_off(DEEP.min(pointer.len()));
+        let fits = pointer.len() == DEEP && [0, TOKENS * WIDTH].contains(&tokens.len());
+        fits.then_some(Memory { tokens, pointer })
+    }
 }
 
 fn remembering<'a>(features: &'a [f32], mask: &'a [f32], clicked: &'a [bool]) -> [(&'static str, In<'a>); 3] {

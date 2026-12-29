@@ -11,6 +11,7 @@
 pub mod edge;
 #[cfg(feature = "net")]
 mod nets;
+pub mod shelf;
 pub mod shot;
 
 use std::collections::VecDeque;
@@ -48,6 +49,12 @@ pub trait Eyes: Sync {
 
     /// `clicked`: the user pointed at it, so it is taken as it is, not as a guess.
     fn remember(&self, seen: &Self::Seen, outline: &Outline, clicked: bool) -> Result<Self::Memory, Error>;
+
+    /// A memory to be kept, wholly or as much of it as `pointers` need.
+    fn bytes(&self, memory: &Self::Memory, whole: bool) -> Vec<u8>;
+
+    /// The same one again.
+    fn memory(&self, bytes: &[u8]) -> Option<Self::Memory>;
 }
 
 /// A click: where in the picture (0 to 1), and whether what is there belongs to the object.

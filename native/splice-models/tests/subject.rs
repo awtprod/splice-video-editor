@@ -1,13 +1,14 @@
 //! Following what was clicked on, without the nets: here the eyes know a thing by its colour. What is
 //! tested is what comes round them: which frames are looked at, in what order, with what in memory.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use splice_models::Error;
 use splice_models::subject::edge::{Edge, lay};
-use splice_models::subject::shot::{Click, Go, Picture, Plan, follow, here};
-use splice_models::subject::{CELLS, Eyes, Outline, Point, REMEMBERED};
+use splice_models::subject::shelf::{Kept, Shelf};
+use splice_models::subject::shot::{Click, Found, Go, Picture, Plan, follow, here};
+use splice_models::subject::{CELLS, Eyes, Outline, Point};
 
 const W: usize = 512;
 const H: usize = 256;
@@ -100,6 +101,15 @@ impl Eyes for ByColour {
         let of = |v: &[f32]| [v[0] as u8, v[1] as u8, v[2] as u8];
         Ok(Memory { colour: of(&o.pointer), not: o.pointer[3..].chunks(3).map(of).collect(), clicked })
     }
+
+    fn bytes(&self, m: &Memory, _: bool) -> Vec<u8> {
+        [&[m.colour], &m.not[..]].concat().concat()
+    }
+
+    fn memory(&self, bytes: &[u8]) -> Option<Memory> {
+        let (colour, not) = bytes.split_first_chunk()?;
+        Some(Memory { colour: *colour, not: not.as_chunks().0.to_vec(), clicked: false })
+    }
 }
 
 fn click(frame: i64, (x, y): (f32, f32), keep: bool, object: u8) -> Click {
@@ -121,9 +131,35 @@ fn middle(cells: &[f32]) -> Option<Middle> {
 struct Went {
     /// The frames in the order they came out, and the middle of each outline.
     out: Vec<(i64, Option<Middle>)>,
+    all: BTreeMap<i64, Found>,
     /// The frames whose pictures were asked for.
     pictures: Vec<i64>,
     whole: bool,
+}
+
+/// A shelf in memory.
+#[derive(Default)]
+struct Drawer {
+    there: BTreeMap<Kept, Vec<u8>>,
+}
+
+impl Shelf for Drawer {
+    fn has(&mut self, what: Kept) -> bool {
+        self.there.contains_key(&what)
+    }
+
+    fn get(&mut self, what: Kept) -> Option<Vec<u8>> {
+        self.there.get(&what).cloned()
+    }
+
+    fn put(&mut self, what: Kept, bytes: &[u8]) -> Result<(), Error> {
+        self.there.insert(what, bytes.to_vec());
+        Ok(())
+    }
+
+    fn drop(&mut self, what: Kept) {
+        self.there.remove(&what);
+    }
 }
 
 fn go(
@@ -133,7 +169,18 @@ fn go(
     wanted: &dyn Fn(i64) -> bool,
     stop: usize,
 ) -> Result<Went, Error> {
-    let (mut out, mut pictures) = (Vec::new(), Vec::new());
+    go_on(eyes, plan, things, wanted, stop, &mut Drawer::default())
+}
+
+fn go_on<E: Eyes>(
+    eyes: &E,
+    plan: &Plan,
+    things: &[([u8; 3], At)],
+    wanted: &dyn Fn(i64) -> bool,
+    stop: usize,
+    shelf: &mut Drawer,
+) -> Result<Went, Error> {
+    let (mut out, mut pictures, mut all) = (Vec::new(), Vec::new(), BTreeMap::new());
     let whole = follow(
         eyes,
         plan,
@@ -143,13 +190,15 @@ fn go(
             pictures.push(f);
             Ok(picture(f, things))
         },
-        &mut |f, p, cells| {
+        shelf,
+        &mut |f, p, found| {
             assert_eq!(*p, picture(f, things), "frame {f} comes with its own picture");
-            out.push((f, middle(cells)));
+            all.insert(f, found.clone());
+            out.push((f, middle(&found.cells)));
             Ok(if out.len() == stop { Go::Stop } else { Go::On })
         },
     )?;
-    Ok(Went { out, pictures, whole })
+    Ok(Went { out, all, pictures, whole })
 }
 
 fn along(f: i64) -> Option<(f32, f32)> {
@@ -181,7 +230,7 @@ fn a_thing_clicked_in_the_middle_is_followed_both_ways_to_the_ends() {
     assert_eq!(asked[14], (vec![0, 6, 5, 4, 3, 2, 1], 14, 0));
     assert_eq!(asked[15], (vec![0], 1, 0), "backwards it begins at the click again");
     // One picture is looked at once.
-    assert_eq!((*eyes.seen.lock().unwrap(), plan.work(&|_| true)), (25, 25));
+    assert_eq!((*eyes.seen.lock().unwrap(), plan.work(&|_| true, &mut Drawer::default())), (25, 25));
 }
 
 #[test]
@@ -238,24 +287,170 @@ fn a_later_click_corrects_both_ways_and_only_up_to_its_neighbours() {
     assert_eq!(asked[3 + 5], (vec![0, 0, 0], 2, 0));
 }
 
+/// Knows red, and of several red things the one that is near where it was last: with only a click far
+/// back to go by it takes them all, as the nets do.
+struct ByPlace;
+
+impl ByPlace {
+    const NEAR: f32 = 45.0;
+}
+
+impl Eyes for ByPlace {
+    /// The middles of the red things.
+    type Seen = Vec<(f32, f32)>;
+    /// Where it was, if it was anywhere.
+    type Memory = Option<(f32, f32)>;
+
+    fn see(&self, p: &Picture) -> Result<Self::Seen, Error> {
+        let red = |x: usize, y: usize| x < W && y < H && p.rgb[(y * W + x) * 3..][..3] == RED;
+        let corner = |x: usize, y: usize| red(x, y) && (x == 0 || !red(x - 1, y)) && (y == 0 || !red(x, y - 1));
+        let all = (0..W * H).map(|i| (i % W, i / W)).filter(|(x, y)| corner(*x, *y));
+        Ok(all.map(|(x, y)| (x as f32 + 30.0, y as f32 + 30.0)).collect())
+    }
+
+    fn outline(
+        &self,
+        seen: &Self::Seen,
+        whole: &[(usize, &Self::Memory)],
+        pointers: &[&Self::Memory],
+        clicks: &[Point],
+    ) -> Result<Outline, Error> {
+        let near = |a: (f32, f32)| {
+            seen.iter().copied().filter(move |b| (b.0 - a.0).hypot(b.1 - a.1) < Self::NEAR).collect::<Vec<_>>()
+        };
+        let last = whole.iter().filter(|w| w.0 > 0).min_by_key(|w| w.0);
+        let took = match (clicks.first(), last, whole.first()) {
+            (Some(c), ..) => near((c.x * W as f32, c.y * H as f32)),
+            (_, Some((_, m)), _) => m.map(near).unwrap_or_default(),
+            (_, _, Some((_, m))) => m.map(near).filter(|n| !n.is_empty()).unwrap_or(seen.clone()),
+            _ => Vec::new(),
+        };
+        let on = |i: usize| {
+            let (x, y) = ((i % CELLS) as f32 * 2.0 + 1.0, i as f32 / CELLS as f32);
+            took.iter().any(|t| (x - t.0).abs() < 30.0 && (y - t.1).abs() < 30.0)
+        };
+        // (How sure it is tells how much it remembers, so that the least thing forgotten shows.)
+        let sure = 1.0 + 0.1 * (whole.len() + pointers.len()) as f32;
+        Ok(Outline {
+            cells: (0..CELLS * CELLS).map(|i| if on(i) { sure } else { -sure }).collect(),
+            there: if took.is_empty() { -1.0 } else { 1.0 },
+            pointer: took.first().map(|t| vec![t.0, t.1]).unwrap_or_default(),
+        })
+    }
+
+    fn remember(&self, _: &Self::Seen, o: &Outline, _: bool) -> Result<Self::Memory, Error> {
+        Ok(o.pointer.first().map(|x| (*x, o.pointer[1])))
+    }
+
+    fn bytes(&self, m: &Self::Memory, whole: bool) -> Vec<u8> {
+        let at = m.filter(|_| whole).map(|(x, y)| [x.to_le_bytes(), y.to_le_bytes()].concat());
+        at.unwrap_or_default()
+    }
+
+    fn memory(&self, bytes: &[u8]) -> Option<Self::Memory> {
+        let of = |i: usize| Some(f32::from_le_bytes(*bytes.as_chunks().0.get(i)?));
+        Some(of(0).zip(of(1)))
+    }
+}
+
+/// Two red things, one behind the other; the second comes to where the first was.
+const LIKE: &[([u8; 3], At)] = &[(RED, along), (RED, behind)];
+
+fn behind(f: i64) -> Option<(f32, f32)> {
+    Some((-90.0 + 12.0 * f as f32, 100.0))
+}
+
+fn in_one_go(plan: &Plan, things: &[([u8; 3], At)]) -> BTreeMap<i64, Found> {
+    let went = go_on(&ByPlace, plan, things, &|_| true, 0, &mut Drawer::default()).unwrap();
+    assert!(went.whole);
+    went.all
+}
+
 #[test]
-fn a_stopped_one_goes_on_with_its_memory_made_again() {
-    let plan = Plan::new(&[click(0, along(0).unwrap(), true, 0)], (0, 30)).unwrap();
-    let things: &[([u8; 3], At)] = &[(RED, along)];
-    let first = go(&ByColour::default(), &plan, things, &|_| true, 12).unwrap();
-    assert!(!first.whole && first.out.len() == 12);
-    let have: BTreeSet<i64> = first.out.iter().map(|o| o.0).collect();
-    let eyes = ByColour::default();
-    let rest = go(&eyes, &plan, things, &|f| !have.contains(&f), 0).unwrap();
-    assert!(rest.whole);
-    assert_eq!(rest.out.iter().map(|o| o.0).collect::<Vec<_>>(), (12..=30).collect::<Vec<_>>());
-    // The click's frame, the six before the first new one, and the new ones.
-    let looked = 12 - REMEMBERED..=30;
-    assert_eq!(rest.pictures, std::iter::once(0).chain(looked).collect::<Vec<_>>());
-    assert_eq!(eyes.asked.lock().unwrap()[1 + REMEMBERED as usize], (vec![0, 6, 5, 4, 3, 2, 1], 7, 0));
-    // With nothing left there is nothing to do.
-    let eyes = ByColour::default();
-    assert!(go(&eyes, &plan, things, &|_| false, 0).unwrap().whole && *eyes.seen.lock().unwrap() == 0);
+fn stopped_and_gone_on_with_it_is_still_the_same_thing() {
+    let plan = Plan::new(&[click(0, along(0).unwrap(), true, 0)], (0, 34)).unwrap();
+    let all = in_one_go(&plan, LIKE);
+    assert!(all.iter().all(|(f, a)| (middle(&a.cells).unwrap().0 - along(*f).unwrap().0).abs() < 3.0));
+    // Stopped after every so many frames, and gone on with.
+    for each in [1, 16] {
+        let (mut shelf, mut have, mut pictures) = (Drawer::default(), BTreeMap::new(), 0);
+        while have.len() < 35 {
+            let went = go_on(&ByPlace, &plan, LIKE, &|f| !have.contains_key(&f), each, &mut shelf).unwrap();
+            pictures += went.pictures.len();
+            have.extend(went.all);
+        }
+        assert!(have == all, "stopped after each {each}: it is not the same");
+        // It does not begin at the click again: the frames, and for each part the clicked one and those
+        // that were looked at ahead.
+        assert!(pictures <= 35 + 5 * 35usize.div_ceil(each), "{pictures} pictures, {each} at a time");
+        assert_eq!(shelf.there.len(), 0, "at the end nothing is needed any more");
+    }
+}
+
+#[test]
+fn a_piece_that_does_not_show_the_click_is_come_to_from_it() {
+    let plan = Plan::new(&[click(3, along(3).unwrap(), true, 0)], (0, 34)).unwrap();
+    let all = in_one_go(&plan, LIKE);
+    let mut shelf = Drawer::default();
+    let went = go_on(&ByPlace, &plan, LIKE, &|f| (20..25).contains(&f), 0, &mut shelf).unwrap();
+    assert_eq!(went.out.iter().map(|o| o.0).collect::<Vec<_>>(), (20..25).collect::<Vec<_>>());
+    assert!(went.all.iter().all(|(f, a)| *a == all[f]));
+    assert_eq!(went.pictures, std::iter::once(3).chain(4..25).collect::<Vec<_>>(), "through what lies between");
+    assert_eq!(plan.work(&|f| (20..25).contains(&f), &mut Drawer::default()), 21);
+    // The piece made longer goes on from its end; from its beginning it is a new way from the click.
+    let went = go_on(&ByPlace, &plan, LIKE, &|f| (25..30).contains(&f), 0, &mut shelf).unwrap();
+    assert_eq!(went.pictures, std::iter::once(3).chain(25..30).collect::<Vec<_>>());
+    assert!(went.all.iter().all(|(f, a)| *a == all[f]));
+    // What is damaged is said, and is not there the next time.
+    shelf.there.values_mut().for_each(|b| b.truncate(1000));
+    let mut last = || go_on(&ByPlace, &plan, LIKE, &|f| f >= 30, 0, &mut shelf);
+    assert!(last().err().unwrap().to_string().contains("Follow it again"));
+    assert!(last().unwrap().all.iter().all(|(f, a)| *a == all[f]));
+}
+
+#[test]
+fn what_waits_for_another_thing_waits_on_the_shelf_and_outlives_a_stop() {
+    // One is clicked at the beginning, the other at the end.
+    let clicks = [click(0, along(0).unwrap(), true, 0), click(34, behind(34).unwrap(), true, 2)];
+    let plan = Plan::new(&clicks, (0, 34)).unwrap();
+    let all = in_one_go(&plan, LIKE);
+    assert!(all.iter().all(|(f, a)| *f < 10 || a.lost == 0));
+    // Stopped in the first half, when no frame is finished yet: the picture is refused.
+    let mut shelf = Drawer::default();
+    let mut asked = 0;
+    let mut until = |f: i64| {
+        asked += 1;
+        if asked < 20 { Ok(picture(f, LIKE)) } else { Err(Error::Stopped) }
+    };
+    let stopped = follow(&ByPlace, &plan, 1, &|_| true, &mut until, &mut shelf, &mut |_, _, _| Ok(Go::On));
+    assert!(matches!(stopped, Err(Error::Stopped)));
+    let parts = shelf.there.keys().filter(|k| matches!(k, Kept::Part { .. })).count();
+    assert!((14..18).contains(&parts), "{parts} are kept");
+    let mut have = BTreeMap::new();
+    let mut first = None;
+    while have.len() < 35 {
+        let went = go_on(&ByPlace, &plan, LIKE, &|f| !have.contains_key(&f), 7, &mut shelf).unwrap();
+        first.get_or_insert(went.pictures.len());
+        have.extend(went.all);
+    }
+    assert!(first.unwrap() < 35, "what was done before the stop is not done again");
+    assert!(have == all, "it is not the same");
+    assert_eq!(shelf.there.len(), 0, "nothing waits any more");
+}
+
+#[test]
+fn a_thing_that_is_not_found_is_known() {
+    // It leaps farther than anything can go, and later back.
+    fn leaps(f: i64) -> Option<(f32, f32)> {
+        if (10..20).contains(&f) { None } else { along(f.min(10)) }
+    }
+    let clicks = [click(0, along(0).unwrap(), true, 1), click(0, below(0).unwrap(), true, 3)];
+    let plan = Plan::new(&clicks, (0, 24)).unwrap();
+    let went = go(&ByColour::default(), &plan, &[(RED, leaps), (BLUE, below)], &|_| true, 0).unwrap();
+    for (f, a) in &went.all {
+        let is = if (10..20).contains(f) { 1 << 1 } else { 0 };
+        assert_eq!((a.lost, middle(&a.cells).is_some()), (is, true), "frame {f}: the other one is still there");
+    }
 }
 
 #[test]
@@ -272,6 +467,7 @@ fn a_failure_ends_it_with_its_reason_and_so_does_a_panic() {
         2,
         &|_| true,
         &mut |f| if f < 9 { Ok(picture(f, &[(RED, along)])) } else { Err(Error::Model("no picture".into())) },
+        &mut Drawer::default(),
         &mut |_, _, _| Ok(Go::On),
     );
     assert!(gone.unwrap_err().to_string().contains("no picture"));
@@ -304,6 +500,12 @@ fn an_outline_holds_still_where_the_picture_does_and_not_where_it_moves() {
         fn remember(&self, _: &bool, _: &Outline, _: bool) -> Result<(), Error> {
             Ok(())
         }
+        fn bytes(&self, _: &(), _: bool) -> Vec<u8> {
+            Vec::new()
+        }
+        fn memory(&self, _: &[u8]) -> Option<()> {
+            Some(())
+        }
     }
     let plan = Plan::new(&[click(0, (1.0, 1.0), true, 0)], (0, 9)).unwrap();
     let mut picture = |f: i64| {
@@ -318,11 +520,11 @@ fn an_outline_holds_still_where_the_picture_does_and_not_where_it_moves() {
         Ok(p)
     };
     let mut last = Vec::new();
-    let mut done = |_: i64, _: &Picture, c: &[f32]| {
-        last = c.to_vec();
+    let mut done = |_: i64, _: &Picture, found: &Found| {
+        last = found.cells.clone();
         Ok(Go::On)
     };
-    follow(&Trembling, &plan, 1, &|_| true, &mut picture, &mut done).unwrap();
+    follow(&Trembling, &plan, 1, &|_| true, &mut picture, &mut Drawer::default(), &mut done).unwrap();
     let (still, moving) = (last[100 * CELLS + 60], last[100 * CELLS + 200]);
     assert!(still.abs() < 0.4, "where nothing moves it trembles by {still}");
     assert!((moving - 1.0).abs() < 1e-3, "where it moves the new outline counts: {moving}");
@@ -370,18 +572,18 @@ fn a_clicked_frame_alone_is_outlined_as_it_will_be_when_all_is_followed() {
     let plan = Plan::new(&clicks, (0, 12)).unwrap();
     let mut all = std::collections::BTreeMap::new();
     let mut give = |f: i64| Ok(picture(f, &things));
-    let mut done = |f: i64, _: &Picture, c: &[f32]| {
-        all.insert(f, c.to_vec());
+    let mut done = |f: i64, _: &Picture, found: &Found| {
+        all.insert(f, found.cells.clone());
         Ok(Go::On)
     };
-    follow(&ByColour::default(), &plan, 2, &|_| true, &mut give, &mut done).unwrap();
+    follow(&ByColour::default(), &plan, 2, &|_| true, &mut give, &mut Drawer::default(), &mut done).unwrap();
     for (frame, whole, asked) in [(8, true, vec![8, 8]), (2, false, vec![8, 2])] {
         let (eyes, mut looked) = (ByColour::default(), Vec::new());
         let mut seen = |f: i64| {
             looked.push(f);
             Ok(std::sync::Arc::new(eyes.see(&picture(f, &things))?))
         };
-        let (cells, is) = here(&eyes, &plan, frame, &mut seen).unwrap();
+        let (Found { cells, .. }, is) = here(&eyes, &plan, frame, &mut seen).unwrap();
         assert_eq!((is, looked), (whole, asked), "frame {frame}");
         // The correction is drawn with the first click's frame in memory, that one by itself.
         let remembered = eyes.asked.lock().unwrap().last().unwrap().0.clone();

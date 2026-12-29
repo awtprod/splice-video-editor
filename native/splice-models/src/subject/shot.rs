@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
-use super::{CELLS, Eyes, POINTERS, Point, REMEMBERED, Trail};
+use super::shelf::{Kept, Part, Shelf, Walk};
+use super::{CELLS, Eyes, Outline, POINTERS, Point, REMEMBERED, Trail};
 use crate::Error;
 
 /// Objects in one mask at most.
@@ -45,6 +46,8 @@ pub struct Plan {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Object {
+    /// Its number in the clicks.
+    id: u8,
     /// The anchor that stands by itself.
     first: i64,
     anchors: BTreeMap<i64, Vec<Point>>,
@@ -95,7 +98,8 @@ impl Plan {
         }
         let mut objects: BTreeMap<u8, Object> = BTreeMap::new();
         for c in clicks.iter().filter(|c| (frames.0..=frames.1).contains(&c.frame)) {
-            let o = objects.entry(c.object).or_insert(Object { first: i64::MIN, anchors: BTreeMap::new() });
+            let o =
+                objects.entry(c.object).or_insert(Object { id: c.object, first: i64::MIN, anchors: BTreeMap::new() });
             if c.at.keep && o.first == i64::MIN {
                 o.first = c.frame;
             }
@@ -121,31 +125,49 @@ impl Plan {
     pub fn same(&self, was: &Plan, frame: i64) -> bool {
         (was.frames.0..=was.frames.1).contains(&frame)
             && self.objects.len() == was.objects.len()
-            && self.objects.iter().zip(&was.objects).all(|(a, b)| a.depends(frame) == b.depends(frame))
+            && self.objects.iter().zip(&was.objects).all(|(a, b)| a.id == b.id && a.depends(frame) == b.depends(frame))
     }
 
-    /// How many pictures there are to look at for the frames that are `wanted`.
-    pub fn work(&self, wanted: &dyn Fn(i64) -> bool) -> usize {
-        [false, true].iter().map(|b| self.sweep(*b, wanted).len()).sum()
+    /// Whether what `was` kept of an object's way to a frame is good for this one too.
+    pub fn same_way(&self, was: &Plan, object: u8, frame: i64) -> bool {
+        let of = |p: &Plan| p.objects.iter().position(|o| o.id == object);
+        let (Some(a), Some(b)) = (of(self), of(was)) else { return false };
+        let (a, b) = (&self.objects[a], &was.objects[b]);
+        a.way(frame).is_some() && a.depends(frame) == b.depends(frame)
     }
 
-    /// The frames to go to, one way, and the objects that go there.
-    fn sweep(&self, back: bool, wanted: &dyn Fn(i64) -> bool) -> Vec<(i64, Vec<usize>)> {
+    /// How many pictures there are to look at for the frames that are `wanted`, with what is on the shelf.
+    pub fn work(&self, wanted: &dyn Fn(i64) -> bool, shelf: &mut dyn Shelf) -> usize {
+        [false, true].iter().map(|b| self.sweep(*b, wanted, shelf).len()).sum()
+    }
+
+    /// The frames to go to, one way, and the objects that go there. An object comes to a frame it is
+    /// wanted in from its clicks, whatever lies between: only so is it still the same one there. What is
+    /// kept of its way saves it that much of it.
+    fn sweep(&self, back: bool, wanted: &dyn Fn(i64) -> bool, shelf: &mut dyn Shelf) -> Vec<(i64, Vec<usize>)> {
         let mut out: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+        let part = |o: &Object, frame| Kept::Part { object: o.id, frame };
+        let several = self.objects.len() > 1;
         for (n, o) in self.objects.iter().enumerate() {
-            // How many frames before the next wanted one its memory is made again.
-            let mut warm = 0;
+            let mut on = false;
             let mut add = |f: i64| {
+                // (Has every object been there, then one goes again and puts them together.)
+                let lacks = wanted(f)
+                    && (!several
+                        || !shelf.has(part(o, f))
+                        || n == 0 && self.objects.iter().all(|o| shelf.has(part(o, f))));
                 match o.way(f) {
                     Some(way) if (way.from > f) == back => {
-                        warm = if wanted(f) { REMEMBERED + 1 } else { warm };
-                        if warm == 0 {
+                        if !lacks && on && shelf.has(Kept::Way { object: o.id, back, frame: f }) {
+                            on = false;
+                        }
+                        on |= lacks;
+                        if !on {
                             return;
                         }
-                        warm -= 1;
                     }
-                    None if !back && wanted(f) => warm = 0,
-                    _ => return warm = 0,
+                    None if !back && lacks => on = false,
+                    _ => return on = false,
                 }
                 out.entry(f).or_default().push(n);
             };
@@ -164,92 +186,190 @@ pub enum Go {
     Stop,
 }
 
-/// Gets a frame, its picture and its outline.
-pub type Done<'a> = dyn FnMut(i64, &Picture, &[f32]) -> Result<Go, Error> + 'a;
-/// The outline in a clicked frame, and what is remembered of it.
-type Anchor<M> = (Vec<f32>, Arc<M>);
+/// The outline in one frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    /// [`CELLS`] x [`CELLS`], over 0 is inside.
+    pub cells: Vec<f32>,
+    /// The objects that were not found in it: bit n for the clicks' object n.
+    pub lost: u8,
+}
+
+/// Gets a frame, its picture and what was found.
+pub type Done<'a> = dyn FnMut(i64, &Picture, &Found) -> Result<Go, Error> + 'a;
+
+/// An object in a frame it was clicked in.
+struct Anchor<M> {
+    steady: Steady,
+    memory: Arc<M>,
+}
+
+/// What is remembered of a way is kept after so many frames, should nobody be there to stop it properly.
+const OFTEN: usize = 250;
 
 /// An outline in every frame of `plan` that is `wanted`. `picture` gives a frame's picture; it is asked
-/// for the clicked frames, then for runs of frames forwards, then for runs backwards. `done` gets a frame's
-/// picture and its outline ([`CELLS`] x [`CELLS`], over 0 is inside) once nothing will change it any more.
+/// for the clicked frames, then for runs of frames forwards, then for runs backwards, also for frames that
+/// only lie on the way to a wanted one. `done` gets what was found once nothing will change it any more.
 /// `side` pictures are looked at side by side. True: it went to the end.
+///
+/// However often it is stopped and gone on with, with the same `shelf` it finds the same.
 pub fn follow<E: Eyes>(
     eyes: &E,
     plan: &Plan,
     side: usize,
     wanted: &dyn Fn(i64) -> bool,
     picture: &mut dyn FnMut(i64) -> Result<Picture, Error>,
+    shelf: &mut dyn Shelf,
     done: &mut Done,
 ) -> Result<bool, Error> {
-    let sweeps = [false, true].map(|back| (back, plan.sweep(back, wanted)));
+    let sweeps = [false, true].map(|back| (back, plan.sweep(back, wanted, shelf)));
     if sweeps.iter().all(|s| s.1.is_empty()) {
         return Ok(true);
     }
     let mut anchors: Vec<HashMap<i64, Anchor<E::Memory>>> = Vec::new();
-    let mut seen: HashMap<i64, E::Seen> = HashMap::new();
+    let mut seen: Option<(i64, Picture, E::Seen)> = None;
     for o in &plan.objects {
         let mut made = HashMap::new();
         let mut kept: Vec<(i64, Arc<E::Memory>)> = Vec::new();
         for f in std::iter::once(&o.first).chain(o.anchors.keys().filter(|f| **f != o.first)) {
-            if !seen.contains_key(f) {
-                // (One at a time: they are large. Objects are mostly clicked in the same frame.)
-                seen.clear();
-                seen.insert(*f, eyes.see(&picture(*f)?)?);
+            // (One at a time: they are large. Objects are mostly clicked in the same frame.)
+            if seen.as_ref().is_none_or(|s| s.0 != *f) {
+                let pic = picture(*f)?;
+                let see = eyes.see(&pic)?;
+                seen = Some((*f, pic, see));
             }
-            let see = &seen[f];
+            let Some((_, pic, see)) = &seen else { continue };
             let outline = Trail::new(kept.clone(), *f < o.first).look(eyes, see, *f, &o.anchors[f])?;
             let memory = Arc::new(eyes.remember(see, &outline, true)?);
             if kept.is_empty() {
                 kept.push((*f, memory.clone()));
             }
-            made.insert(*f, (outline.cells, memory));
+            made.insert(*f, Anchor { steady: Steady::new(pic, outline), memory });
         }
         anchors.push(made);
     }
     drop(seen);
 
-    // What is known of a frame that not all objects have been to, and by how many they were.
-    let mut parts: HashMap<i64, (usize, Vec<f32>)> = HashMap::new();
+    // (Two objects may both come to a frame that is finished already.)
+    let mut over: BTreeSet<i64> = BTreeSet::new();
     for (back, sweep) in sweeps {
-        let mut trails: Vec<Option<(Way, Trail<E::Memory>)>> = plan.objects.iter().map(|_| None).collect();
-        let mut steady: Vec<Option<Steady>> = plan.objects.iter().map(|_| None).collect();
+        let after = |f: i64| if back { f - 1 } else { f + 1 };
+        let before = |f: i64| if back { f + 1 } else { f - 1 };
+        let mut ways: Vec<Option<OnWay<E::Memory>>> = plan.objects.iter().map(|_| None).collect();
         let look = |f: i64, objects: &[usize]| objects.iter().any(|n| plan.objects[*n].way(f).is_some());
+        // Keeps what an object remembers, if its way goes on from where it is.
+        let keep = |n: usize, on: &mut OnWay<E::Memory>, shelf: &mut dyn Shelf| {
+            let (o, at) = (&plan.objects[n], on.walk.at);
+            let goes_on = (plan.frames.0..=plan.frames.1).contains(&after(at)) && o.way(after(at)) == Some(on.way);
+            if on.kept == Some(at) {
+                return Ok(());
+            }
+            if goes_on {
+                shelf.put(Kept::Way { object: o.id, back, frame: at }, &on.walk.bytes(eyes))?;
+            }
+            // (The one before it was only for the frames that are there now.)
+            if let Some(frame) = std::mem::replace(&mut on.kept, goes_on.then_some(at)) {
+                shelf.drop(Kept::Way { object: o.id, back, frame });
+            }
+            Ok::<_, Error>(())
+        };
         let went = ahead(eyes, side, &sweep, &look, picture, &mut |f, objects, pic, see| {
+            let mut found = None;
             for &n in objects {
                 let o = &plan.objects[n];
-                let cells = match (o.way(f), see) {
-                    (None, _) => anchors[n][&f].0.clone(),
+                let Steady { cells, lost, .. } = match (o.way(f), see) {
+                    (None, _) => &anchors[n][&f].steady,
                     (Some(_), None) => return Err(Error::Model("a picture was not looked at".into())),
                     (Some(way), Some(see)) => {
-                        if trails[n].as_ref().is_none_or(|t| t.0 != way) {
-                            let kept = o.kept(way).into_iter().map(|a| (a, anchors[n][&a].1.clone())).collect();
-                            trails[n] = Some((way, Trail::new(kept, back)));
+                        if ways[n].as_ref().is_none_or(|w| w.way != way || w.walk.at != before(f)) {
+                            if let Some(mut gone) = ways[n].take() {
+                                keep(n, &mut gone, shelf)?;
+                            }
+                            let asked = o.kept(way).into_iter().map(|a| (a, anchors[n][&a].memory.clone())).collect();
+                            ways[n] = Some(if before(f) == way.from {
+                                let steady = anchors[n][&way.from].steady.clone();
+                                OnWay::new(way, Walk { at: way.from, trail: Trail::new(asked, back), steady })
+                            } else {
+                                let what = Kept::Way { object: o.id, back, frame: before(f) };
+                                let walk = shelf.get(what).and_then(|b| Walk::read(eyes, &b, asked, back, before(f)));
+                                let Some(walk) = walk else {
+                                    // (Then it is not there the next time.)
+                                    shelf.drop(what);
+                                    return Err(Error::Model("what was kept of it is damaged. Follow it again".into()));
+                                };
+                                // (It may still be needed if this frame is only passed through.)
+                                OnWay { kept: wanted(f).then_some(before(f)), ..OnWay::new(way, walk) }
+                            });
                         }
-                        let Some((_, trail)) = &mut trails[n] else { continue };
-                        trail.step(eyes, see, f)?.cells
+                        let Some(on) = &mut ways[n] else { continue };
+                        on.walk.step(eyes, see, pic, f)?;
+                        on.steps += 1;
+                        if on.steps % OFTEN == 0 {
+                            keep(n, on, shelf)?;
+                        }
+                        &on.walk.steady
                     }
                 };
-                let was = steady[n].take();
-                let now = Steady::after(was, f, pic, cells);
-                let part = parts.entry(f).or_insert_with(|| (0, vec![f32::MIN; CELLS * CELLS]));
-                part.0 += 1;
-                part.1.iter_mut().zip(&now.cells).for_each(|(a, b)| *a = a.max(*b));
-                steady[n] = Some(now);
+                if !wanted(f) || over.contains(&f) {
+                    continue;
+                }
+                if plan.objects.len() == 1 {
+                    found = Some(Found { cells: cells.clone(), lost: u8::from(*lost) << o.id });
+                    continue;
+                }
+                let part = Part::new(cells, *lost);
+                let what = |o: &Object| Kept::Part { object: o.id, frame: f };
+                let others = || plan.objects.iter().enumerate().filter(|(m, _)| *m != n).map(|(_, o)| o);
+                if !others().all(|o| shelf.has(what(o))) {
+                    shelf.put(what(o), &part.bytes())?;
+                    continue;
+                }
+                let mut all = Found { cells: vec![f32::MIN; CELLS * CELLS], lost: u8::from(*lost) << o.id };
+                part.onto(&mut all.cells);
+                for o in others() {
+                    let Some(part) = shelf.get(what(o)).and_then(|b| Part::read(&b)) else {
+                        shelf.drop(what(o));
+                        return Err(Error::Model("what was kept of it is damaged. Follow it again".into()));
+                    };
+                    part.onto(&mut all.cells);
+                    all.lost |= u8::from(part.lost) << o.id;
+                }
+                over.insert(f);
+                found = Some(all);
             }
-            if !wanted(f) {
-                parts.remove(&f);
-            } else if parts.get(&f).is_some_and(|p| p.0 == plan.objects.len())
-                && let Some((_, cells)) = parts.remove(&f)
-            {
-                return done(f, pic, &cells);
+            let Some(found) = found else { return Ok(Go::On) };
+            let go = done(f, pic, &found)?;
+            if plan.objects.len() > 1 {
+                plan.objects.iter().for_each(|o| shelf.drop(Kept::Part { object: o.id, frame: f }));
             }
-            Ok(Go::On)
-        })?;
-        if !went {
+            Ok(go)
+        });
+        // (Also when it was stopped or failed: the next one goes on from here.)
+        for (n, on) in ways.iter_mut().enumerate() {
+            if let Some(on) = on {
+                keep(n, on, shelf)?;
+            }
+        }
+        if !went? {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// An object on one of its ways.
+struct OnWay<M> {
+    way: Way,
+    walk: Walk<M>,
+    steps: usize,
+    /// The frame after which it was kept, if the next one to be kept makes that needless.
+    kept: Option<i64>,
+}
+
+impl<M> OnWay<M> {
+    fn new(way: Way, walk: Walk<M>) -> OnWay<M> {
+        OnWay { way, walk, steps: 0, kept: None }
+    }
 }
 
 /// Gets a frame, the objects that go to it, its picture, and what is seen in that if they need it.
@@ -323,11 +443,13 @@ fn ahead<E: Eyes>(
 
 /// An outline that does not tremble where the picture stands still: there it is the mean of this frame's
 /// and those before.
-struct Steady {
-    frame: i64,
-    /// The picture, a mean for each cell, 0 to 255.
-    small: Vec<[f32; 3]>,
-    cells: Vec<f32>,
+#[derive(Clone)]
+pub(super) struct Steady {
+    /// The picture, a mean for each cell.
+    small: Vec<[u8; 3]>,
+    pub cells: Vec<f32>,
+    /// The object was not found in it.
+    pub lost: bool,
 }
 
 impl Steady {
@@ -336,28 +458,45 @@ impl Steady {
     /// The change of a cell at which that is nearly gone.
     const MOVED: f32 = 6.0;
 
-    fn after(was: Option<Steady>, frame: i64, picture: &Picture, mut cells: Vec<f32>) -> Steady {
-        let small = small(picture);
-        if let Some(was) = was.filter(|w| (w.frame - frame).abs() == 1) {
-            // How much the picture changed round each cell: a thing that comes changes its neighbours first.
-            let change: Vec<f32> = small
-                .iter()
-                .zip(&was.small)
-                .map(|(a, b)| (0..3).map(|c| (a[c] - b[c]).abs()).fold(0.0, f32::max))
-                .collect();
-            let most = |x: usize, y: usize| {
-                let (x0, x1) = (x.saturating_sub(1), (x + 1).min(CELLS - 1));
-                let (y0, y1) = (y.saturating_sub(1), (y + 1).min(CELLS - 1));
-                (y0..=y1).flat_map(|y| change[y * CELLS + x0..=y * CELLS + x1].iter()).fold(0f32, |a, b| a.max(*b))
-            };
-            for (i, c) in cells.iter_mut().enumerate() {
-                // (Far inside or outside there is nothing to steady, and what is gone is gone.)
-                let (a, b) = (c.clamp(-LIMIT, LIMIT), was.cells[i].clamp(-LIMIT, LIMIT));
-                let still = Self::KEEP * (-(most(i % CELLS, i / CELLS) / Self::MOVED).powi(2)).exp();
-                *c = a + (b - a) * still;
-            }
+    fn new(picture: &Picture, outline: Outline) -> Steady {
+        Steady { small: small(picture), cells: outline.cells, lost: outline.there <= 0.0 }
+    }
+
+    pub fn next(&mut self, picture: &Picture, outline: Outline) {
+        let Steady { small, mut cells, lost } = Steady::new(picture, outline);
+        // (What is gone is gone, and what comes back is there at once.)
+        if lost || self.lost {
+            return *self = Steady { small, cells, lost };
         }
-        Steady { frame, small, cells }
+        // How much the picture changed round each cell: a thing that comes changes its neighbours first.
+        let change: Vec<u8> =
+            small.iter().zip(&self.small).map(|(a, b)| (0..3).map(|c| a[c].abs_diff(b[c])).fold(0, u8::max)).collect();
+        let most = |x: usize, y: usize| {
+            let (x0, x1) = (x.saturating_sub(1), (x + 1).min(CELLS - 1));
+            let (y0, y1) = (y.saturating_sub(1), (y + 1).min(CELLS - 1));
+            (y0..=y1).flat_map(|y| change[y * CELLS + x0..=y * CELLS + x1].iter()).fold(0, |a, b| a.max(*b))
+        };
+        for (i, c) in cells.iter_mut().enumerate() {
+            // (Far inside or outside there is nothing to steady.)
+            let (a, b) = (c.clamp(-LIMIT, LIMIT), self.cells[i].clamp(-LIMIT, LIMIT));
+            let still = Self::KEEP * (-(f32::from(most(i % CELLS, i / CELLS)) / Self::MOVED).powi(2)).exp();
+            *c = a + (b - a) * still;
+        }
+        *self = Steady { small, cells, lost };
+    }
+
+    pub fn bytes(&self) -> Vec<u8> {
+        let small = self.small.iter().flatten().copied();
+        small.chain(self.cells.iter().flat_map(|c| c.to_le_bytes())).chain([u8::from(self.lost)]).collect()
+    }
+
+    /// And what comes after it.
+    pub fn read(bytes: &[u8]) -> Option<(Steady, &[u8])> {
+        let (small, rest) = bytes.split_at_checked(3 * CELLS * CELLS)?;
+        let (cells, rest) = rest.split_at_checked(4 * CELLS * CELLS)?;
+        let (lost, rest) = rest.split_first()?;
+        let cells = cells.as_chunks().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+        Some((Steady { small: small.as_chunks().0.to_vec(), cells, lost: *lost != 0 }, rest))
     }
 }
 
@@ -365,7 +504,7 @@ impl Steady {
 pub(super) const LIMIT: f32 = 8.0;
 
 /// The mean colour of each cell of a picture.
-fn small(p: &Picture) -> Vec<[f32; 3]> {
+fn small(p: &Picture) -> Vec<[u8; 3]> {
     let edge = |i: usize, of: usize| i * of / CELLS;
     let mut out = Vec::with_capacity(CELLS * CELLS);
     for y in 0..CELLS {
@@ -378,7 +517,7 @@ fn small(p: &Picture) -> Vec<[f32; 3]> {
                     (0..3).for_each(|c| sum[c] += f32::from(q[c]));
                 }
             }
-            out.push(sum.map(|s| s / ((y1 - y0) * (x1 - x0)) as f32));
+            out.push(sum.map(|s| (s / ((y1 - y0) * (x1 - x0)) as f32).round() as u8));
         }
     }
     out
@@ -386,16 +525,16 @@ fn small(p: &Picture) -> Vec<[f32; 3]> {
 
 const _: () = assert!(REMEMBERED <= POINTERS);
 
-/// The outline in a clicked frame alone, as [`follow`] makes it there (before that steadies it). `seen` is
-/// asked for that frame, and for those its objects were first clicked in. True: all of the objects were
-/// clicked in it, so there is no more to it than this.
+/// What was found in a clicked frame alone, as [`follow`] finds it there. `seen` is asked for that frame,
+/// and for those its objects were first clicked in. True: all of the objects were clicked in it, so there
+/// is no more to it than this.
 pub fn here<E: Eyes>(
     eyes: &E,
     plan: &Plan,
     frame: i64,
     seen: &mut dyn FnMut(i64) -> Result<Arc<E::Seen>, Error>,
-) -> Result<(Vec<f32>, bool), Error> {
-    let mut cells = vec![f32::MIN; CELLS * CELLS];
+) -> Result<(Found, bool), Error> {
+    let mut found = Found { cells: vec![f32::MIN; CELLS * CELLS], lost: 0 };
     let mut whole = true;
     for o in &plan.objects {
         let Some(clicks) = o.anchors.get(&frame) else {
@@ -409,7 +548,12 @@ pub fn here<E: Eyes>(
             kept.push((o.first, Arc::new(eyes.remember(&see, &outline, true)?)));
         }
         let outline = Trail::new(kept, frame < o.first).look(eyes, &*seen(frame)?, frame, clicks)?;
-        cells.iter_mut().zip(&outline.cells).for_each(|(a, b)| *a = a.max(*b));
+        found.lost |= u8::from(outline.there <= 0.0) << o.id;
+        if plan.objects.len() == 1 {
+            found.cells = outline.cells;
+        } else {
+            Part::new(&outline.cells, false).onto(&mut found.cells);
+        }
     }
-    Ok((cells, whole))
+    Ok((found, whole))
 }
