@@ -385,6 +385,10 @@ fn where_a_thing_was_not_found_is_kept_with_the_map() {
     };
     for path in said("agreed-") {
         let was = std::fs::read(&path).unwrap();
+        // (Not the one to the nested sequence.)
+        if !String::from_utf8_lossy(&was).contains(&part[0].place) {
+            continue;
+        }
         for byte in [was.len() / 2, was.len() - 3] {
             let mut bytes = was.clone();
             bytes[byte] ^= 1;
@@ -394,6 +398,8 @@ fn where_a_thing_was_not_found_is_kept_with_the_map() {
         std::fs::write(&path, was).unwrap();
     }
     assert_eq!(ready(&q, all), Ok(()));
+    // (With another mask the clip is not what it was agreed to for.)
+    uncovered(&two, &f.maps, all).iter().for_each(agree);
     let e = ready(&two, all).unwrap_err();
     assert!(e.contains("press Analyze") && !e.contains("was not found"), "{e}");
     // The same through a window that blurs, and one that blurs everything else: that is not on the list of what is
