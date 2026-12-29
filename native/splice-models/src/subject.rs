@@ -8,11 +8,15 @@
 //!
 //! No project types in here: a picture is its RGB bytes, an outline is a square of numbers.
 
+pub mod edge;
+pub mod shot;
+
 use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::net::{In, Net, Out};
 use crate::Error;
+use shot::Picture;
 
 /// The nets see every picture as a square this wide.
 pub const SIDE: usize = 1024;
@@ -25,7 +29,7 @@ const DEEP: usize = 256;
 const TOKENS: usize = 512;
 const WIDTH: usize = 64;
 /// How many frames before the present one are remembered whole, and by their pointer alone.
-const REMEMBERED: i64 = 6;
+pub const REMEMBERED: i64 = 6;
 const POINTERS: i64 = 15;
 /// Where the object is not.
 const NOWHERE: f32 = -1024.0;
@@ -50,6 +54,29 @@ static LEARNED: &[u8; 4 * (DEEP + 7 * WIDTH)] = include_bytes!("subject/learned.
 /// The names of the four files, in the order [`Subject::new`] takes them.
 pub const FILES: [&str; 4] =
     ["vision_encoder.onnx", "mask_decoder.onnx", "memory_attention.onnx", "memory_encoder.onnx"];
+
+/// What outlines and remembers: the nets ([`Subject`]), or something simpler in a test.
+pub trait Eyes: Sync {
+    /// What is worked out of a picture once.
+    type Seen: Send + Sync;
+    type Memory: Send + Sync;
+
+    fn see(&self, picture: &Picture) -> Result<Self::Seen, Error>;
+
+    /// The object: under the clicks, or like it is remembered, or both. `whole` are the frames remembered
+    /// whole, each with how long ago it was (1 to [`REMEMBERED`]; 0: the user clicked in it); `pointers`
+    /// those remembered by their pointer.
+    fn outline(
+        &self,
+        seen: &Self::Seen,
+        whole: &[(usize, &Self::Memory)],
+        pointers: &[&Self::Memory],
+        clicks: &[Point],
+    ) -> Result<Outline, Error>;
+
+    /// `clicked`: the user pointed at it, so it is taken as it is, not as a guess.
+    fn remember(&self, seen: &Self::Seen, outline: &Outline, clicked: bool) -> Result<Self::Memory, Error>;
+}
 
 /// The nets, opened.
 pub struct Subject {
@@ -85,7 +112,7 @@ pub struct Outline {
     pub cells: Vec<f32>,
     /// Over 0: the object is in the frame.
     pub there: f32,
-    pointer: Vec<f32>,
+    pub pointer: Vec<f32>,
 }
 
 /// What is remembered of an object in one frame.
@@ -105,26 +132,6 @@ impl Subject {
         let tokens = one(memory.run(&remembering(&features, &mask, &[false]), &["memory_pos_enc"])?, 1, TOKENS * WIDTH)?;
         let learned = LEARNED.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
         Ok(Subject { encoder, decoder, attention, memory, cells: turned(&cells[0]), tokens: tokens.into_iter().next().unwrap_or_default(), learned })
-    }
-
-    /// The features of a picture of `width` x `height`, RGB, 8 bits each.
-    pub fn encode(&self, rgb: &[u8], width: usize, height: usize) -> Result<Encoded, Error> {
-        let seen = squared(rgb, width, height).ok_or_else(|| Error::Model("a picture of no size".into()))?;
-        let out = self.encoder.run(&[("pixel_values", In::f32(&seen, &[1, 3, SIDE, SIDE]))], &["feats0", "feats1", "feats2"])?;
-        let [fine, middle, coarse] = three(out)?;
-        let same = |v: &Vec<f32>, n| v.len() == n;
-        if !same(&fine, 32 * 256 * 256) || !same(&middle, 64 * 128 * 128) || !same(&coarse, DEEP * COARSE * COARSE) {
-            return Err(odd());
-        }
-        Ok(Encoded { fine, middle, coarse })
-    }
-
-    /// The object under these clicks, by this picture alone.
-    pub fn outline(&self, picture: &Encoded, clicks: &[Point]) -> Result<Outline, Error> {
-        let none = &self.learned[..DEEP];
-        let cells = COARSE * COARSE;
-        let coarse: Vec<f32> = picture.coarse.iter().enumerate().map(|(i, v)| v + none[i / cells]).collect();
-        self.draw(picture, &coarse, clicks)
     }
 
     fn draw(&self, picture: &Encoded, coarse: &[f32], clicks: &[Point]) -> Result<Outline, Error> {
@@ -166,19 +173,16 @@ impl Subject {
         Ok(Outline { cells, there, pointer })
     }
 
-    /// Remembers an outline. `clicked`: the user pointed at it, so it is taken as it is, not as a
-    /// guess.
-    pub fn remember(&self, picture: &Encoded, outline: &Outline, clicked: bool) -> Result<Memory, Error> {
-        let large = enlarged(&outline.cells);
-        let tokens = one(self.memory.run(&remembering(&picture.coarse, &large, &[clicked]), &["memory_tokens"])?, 1, TOKENS * WIDTH)?;
-        Ok(Memory { tokens: tokens.into_iter().next().unwrap_or_default(), pointer: outline.pointer.clone() })
-    }
-
-    /// The coarse features with what is remembered. `(row, memory)`: the row of the learned places
-    /// in time.
+    /// The coarse features with what is remembered.
     fn reminded(&self, picture: &Encoded, whole: &[(usize, &Memory)], pointers: &[&Memory]) -> Result<Vec<f32>, Error> {
+        if whole.is_empty() {
+            let (none, cells) = (&self.learned[..DEEP], COARSE * COARSE);
+            return Ok(picture.coarse.iter().enumerate().map(|(i, v)| v + none[i / cells]).collect());
+        }
         let (mut memory, mut place) = (Vec::new(), Vec::new());
-        for (row, m) in whole {
+        for (ago, m) in whole {
+            // (The last row is for the clicked ones.)
+            let row = if *ago == 0 { REMEMBERED as usize } else { ago - 1 };
             let time = &self.learned[DEEP + row * WIDTH..DEEP + (row + 1) * WIDTH];
             memory.extend_from_slice(&m.tokens);
             place.extend(self.tokens.iter().enumerate().map(|(i, v)| v + time[i % WIDTH]));
@@ -201,48 +205,79 @@ impl Subject {
     }
 }
 
+impl Eyes for Subject {
+    type Seen = Encoded;
+    type Memory = Memory;
+
+    fn see(&self, p: &Picture) -> Result<Encoded, Error> {
+        let seen = squared(&p.rgb, p.width, p.height).ok_or_else(|| Error::Model("a picture of no size".into()))?;
+        let given = [("pixel_values", In::f32(&seen, &[1, 3, SIDE, SIDE]))];
+        let [fine, middle, coarse] = three(self.encoder.run(&given, &["feats0", "feats1", "feats2"])?)?;
+        let same = |v: &Vec<f32>, n| v.len() == n;
+        if !same(&fine, 32 * 256 * 256) || !same(&middle, 64 * 128 * 128) || !same(&coarse, DEEP * COARSE * COARSE) {
+            return Err(odd());
+        }
+        Ok(Encoded { fine, middle, coarse })
+    }
+
+    fn outline(
+        &self,
+        picture: &Encoded,
+        whole: &[(usize, &Memory)],
+        pointers: &[&Memory],
+        clicks: &[Point],
+    ) -> Result<Outline, Error> {
+        let coarse = self.reminded(picture, whole, pointers)?;
+        self.draw(picture, &coarse, clicks)
+    }
+
+    fn remember(&self, picture: &Encoded, outline: &Outline, clicked: bool) -> Result<Memory, Error> {
+        let large = enlarged(&outline.cells);
+        let clicked = [clicked];
+        let given = remembering(&picture.coarse, &large, &clicked);
+        let tokens = one(self.memory.run(&given, &["memory_tokens"])?, 1, TOKENS * WIDTH)?;
+        Ok(Memory { tokens: tokens.into_iter().next().unwrap_or_default(), pointer: outline.pointer.clone() })
+    }
+}
+
 /// An object on its way through the frames, forwards or backwards.
-pub struct Trail {
+pub struct Trail<M> {
     backwards: bool,
     /// Frames the user pointed at, wherever they are; these are never forgotten.
-    asked: Vec<(i64, Arc<Memory>)>,
+    asked: Vec<(i64, Arc<M>)>,
     /// The frames before the present one, the nearest first.
-    recent: VecDeque<(i64, Memory)>,
+    recent: VecDeque<(i64, M)>,
     remembered: i64,
 }
 
-impl Trail {
-    /// `asked` must not be empty.
-    pub fn new(asked: Vec<(i64, Arc<Memory>)>, backwards: bool) -> Trail {
+impl<M: Send + Sync> Trail<M> {
+    /// `asked`: the clicked frames that are remembered, none for the first of all.
+    pub fn new(asked: Vec<(i64, Arc<M>)>, backwards: bool) -> Trail<M> {
         Trail { backwards, asked, recent: VecDeque::new(), remembered: REMEMBERED }
     }
 
     /// With fewer frames before the present one remembered whole (6 is the most).
-    pub fn remembering(self, frames: i64) -> Trail {
+    pub fn remembering(self, frames: i64) -> Trail<M> {
         Trail { remembered: frames.clamp(0, REMEMBERED), ..self }
     }
 
     /// The object in frame `at`; `clicks` are the user's in this frame, if there are any.
-    pub fn look(&self, nets: &Subject, picture: &Encoded, at: i64, clicks: &[Point]) -> Result<Outline, Error> {
-        if self.asked.is_empty() {
-            return nets.outline(picture, clicks);
-        }
+    pub fn look<E: Eyes<Memory = M>>(&self, eyes: &E, seen: &E::Seen, at: i64, clicks: &[Point]) -> Result<Outline, Error> {
         // How far back on its way a frame is.
         let back = |f: i64| if self.backwards { f - at } else { at - f };
-        let mut whole: Vec<(usize, &Memory)> = self.asked.iter().map(|(_, m)| (6, &**m)).collect();
-        whole.extend(
-            self.recent.iter().rev().filter(|(f, _)| (1..=self.remembered).contains(&back(*f))).map(|(f, m)| (back(*f) as usize - 1, m)),
-        );
-        let mut pointers: Vec<&Memory> = self.asked.iter().filter(|(f, _)| back(*f) >= 0).map(|(_, m)| &**m).collect();
-        pointers.extend(self.recent.iter().filter(|(f, _)| (1..=POINTERS).contains(&back(*f))).map(|(_, m)| m));
-        let coarse = nets.reminded(picture, &whole, &pointers)?;
-        nets.draw(picture, &coarse, clicks)
+        let mut whole: Vec<(usize, &M)> = self.asked.iter().map(|(_, m)| (0, &**m)).collect();
+        let near = |f: &i64, most: i64| (1..=most).contains(&back(*f));
+        let recent = self.recent.iter().rev().filter(|(f, _)| near(f, self.remembered));
+        whole.extend(recent.map(|(f, m)| (back(*f) as usize, m)));
+        let mut pointers: Vec<&M> = self.asked.iter().filter(|(f, _)| back(*f) >= 0).map(|(_, m)| &**m).collect();
+        pointers.extend(self.recent.iter().filter(|(f, _)| near(f, POINTERS)).map(|(_, m)| m));
+        eyes.outline(seen, &whole, &pointers, clicks)
     }
 
     /// The object in the next frame on the way, which is remembered.
-    pub fn step(&mut self, nets: &Subject, picture: &Encoded, at: i64) -> Result<Outline, Error> {
-        let outline = self.look(nets, picture, at, &[])?;
-        self.recent.push_front((at, nets.remember(picture, &outline, false)?));
+    pub fn step<E: Eyes<Memory = M>>(&mut self, eyes: &E, seen: &E::Seen, at: i64) -> Result<Outline, Error> {
+        let outline = self.look(eyes, seen, at, &[])?;
+        self.recent.push_front((at, eyes.remember(seen, &outline, false)?));
         self.recent.truncate(POINTERS as usize);
         Ok(outline)
     }
