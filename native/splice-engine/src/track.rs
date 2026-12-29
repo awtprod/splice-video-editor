@@ -178,6 +178,15 @@ impl Shown {
         Ok((Shown { clip: c.clone(), before, offset, rate, frames }, root))
     }
 
+    /// The clip, as it is planned.
+    pub(crate) fn clip(&self) -> &Arc<Clip> {
+        &self.clip
+    }
+
+    pub(crate) fn rate(&self) -> FrameRate {
+        self.rate
+    }
+
     /// The time of the file that timeline frame `frame` shows, and whether it is the frame before
     /// that time that is shown (a clip played backwards).
     pub fn source(&self, frame: i64) -> (Time, bool) {
@@ -877,7 +886,7 @@ impl Tracking {
 }
 
 /// Lets everything else have the processor first (this thread, and those it starts).
-fn step_back() {
+pub(crate) fn step_back() {
     #[cfg(target_os = "linux")]
     // SAFETY: it takes three numbers; `0` is the calling thread. (It cannot fail but by leaving
     // the thread as it is.)

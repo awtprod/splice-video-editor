@@ -194,6 +194,8 @@ pub struct VideoInfo {
     pub camera: Option<&'static str>,
     /// Who made the camera that wrote it, where the file says.
     pub maker: Option<String>,
+    /// The focal length the file names, as it would be on a camera for 35 mm film, millimetres.
+    pub focal_35mm: Option<f64>,
     /// What the file says is not part of its pictures. They have it all the same, and nothing here
     /// takes it off but [`VideoFrame::without`].
     pub border: Option<crate::frame::Border>,
@@ -684,6 +686,12 @@ impl VideoDecoder {
             ),
             border: props.border.filter(|b| stands_for.is_none() && b.inside(own_size).is_some()),
             maker: input.metadata().get("com.apple.proapps.manufacturer").map(str::to_owned),
+            // (Phones write it, one for the whole film.)
+            focal_35mm: input
+                .metadata()
+                .get("com.apple.quicktime.camera.focal_length.35mm_equivalent")
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|v| (4.0..=2000.0).contains(v)),
             developed,
             threads: if hw.is_some() { 1 } else { threads },
         };

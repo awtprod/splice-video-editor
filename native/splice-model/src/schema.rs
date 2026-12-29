@@ -845,6 +845,10 @@ pub struct Clip {
     pub finish: Option<crate::finish::Finish>,
     /// Noise reduction ([`crate::denoise`]).
     pub denoise: Option<crate::denoise::Denoise>,
+    /// How its camera moved ([`crate::camera`]).
+    pub camera: Option<std::sync::Arc<crate::camera::Camera>>,
+    /// Where it is in the scene of another clip's camera.
+    pub placed: Option<crate::camera::Placed>,
     /// Camera RAW decode settings.
     pub raw_settings: Option<RawSettings>,
     /// Clip audio effects.

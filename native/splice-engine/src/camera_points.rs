@@ -118,7 +118,7 @@ impl Follower {
             self.live = left;
         }
         // New ones where there is room.
-        if self.live.len() * 10 < POINTS * 9 || now % 8 == 0 {
+        if self.live.len() * 10 < POINTS * 9 || now.is_multiple_of(8) {
             let taken: Vec<[f64; 2]> = self.live.iter().filter_map(|l| l.at.last().copied()).collect();
             let apart = (w * h / POINTS as f64).sqrt() * 0.55;
             let edge = 10.0;

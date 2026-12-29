@@ -435,7 +435,13 @@ pub(crate) fn follow(a: &Pyramid, b: &Pyramid, p: [f64; 2], start: [f64; 2], coa
 
 /// Corners of `l` that `inside` lets through, the strongest first, no two nearer than `apart`:
 /// positions on the level.
-pub(crate) fn corners(l: &Level, inside: &dyn Fn([f64; 2]) -> bool, apart: f64, taken: &[[f64; 2]], most: usize) -> Vec<[f64; 2]> {
+pub(crate) fn corners(
+    l: &Level,
+    inside: &dyn Fn([f64; 2]) -> bool,
+    apart: f64,
+    taken: &[[f64; 2]],
+    most: usize,
+) -> Vec<[f64; 2]> {
     const E: usize = 3;
     let (w, h) = (l.w, l.h);
     if w < 2 * E + 3 || h < 2 * E + 3 {

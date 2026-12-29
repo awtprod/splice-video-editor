@@ -1,126 +1,7 @@
-//! The arithmetic of [`crate::camera_solve`]: vectors and matrices of three, a dense system solved,
+//! The arithmetic of [`crate::camera_solve`]: a dense system solved,
 //! and the camera between two pictures from five of their points.
 
-pub(crate) type V3 = [f64; 3];
-/// Rows.
-pub(crate) type M3 = [[f64; 3]; 3];
-
-pub(crate) const ONE: M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-
-pub(crate) fn dot(a: V3, b: V3) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-
-pub(crate) fn cross(a: V3, b: V3) -> V3 {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-
-pub(crate) fn add(a: V3, b: V3) -> V3 {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-
-pub(crate) fn sub(a: V3, b: V3) -> V3 {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-
-pub(crate) fn times(a: V3, k: f64) -> V3 {
-    [a[0] * k, a[1] * k, a[2] * k]
-}
-
-pub(crate) fn length(a: V3) -> f64 {
-    dot(a, a).sqrt()
-}
-
-/// `a` at length 1 (as it is, when it has none).
-pub(crate) fn unit(a: V3) -> V3 {
-    let l = length(a);
-    if l > 1e-300 { times(a, 1.0 / l) } else { a }
-}
-
-pub(crate) fn apply(m: &M3, v: V3) -> V3 {
-    [dot(m[0], v), dot(m[1], v), dot(m[2], v)]
-}
-
-/// `m`'s transpose times `v`: a rotation undone.
-pub(crate) fn back(m: &M3, v: V3) -> V3 {
-    let mut out = [0.0; 3];
-    for (row, x) in m.iter().zip(v) {
-        out = add(out, times(*row, x));
-    }
-    out
-}
-
-pub(crate) fn transposed(m: &M3) -> M3 {
-    let mut out = [[0.0; 3]; 3];
-    for (r, row) in m.iter().enumerate() {
-        for (c, v) in row.iter().enumerate() {
-            out[c][r] = *v;
-        }
-    }
-    out
-}
-
-/// `a` after `b`.
-pub(crate) fn product(a: &M3, b: &M3) -> M3 {
-    let b = transposed(b);
-    a.map(|row| [dot(row, b[0]), dot(row, b[1]), dot(row, b[2])])
-}
-
-/// The rotation about `w`, by its length in radians.
-pub(crate) fn turn(w: V3) -> M3 {
-    let angle = length(w);
-    let (a, b) =
-        if angle < 1e-6 { (1.0, 0.5) } else { (angle.sin() / angle, (1.0 - angle.cos()) / (angle * angle)) };
-    let [x, y, z] = w;
-    let c = 1.0 - b * angle * angle;
-    [
-        [c + b * x * x, b * x * y - a * z, b * x * z + a * y],
-        [b * x * y + a * z, c + b * y * y, b * y * z - a * x],
-        [b * x * z - a * y, b * y * z + a * x, c + b * z * z],
-    ]
-}
-
-/// The turn that `r` is: [`turn`]'s inverse.
-pub(crate) fn turn_of(r: &M3) -> V3 {
-    let v = [r[2][1] - r[1][2], r[0][2] - r[2][0], r[1][0] - r[0][1]];
-    let (sin, cos) = (length(v) / 2.0, (r[0][0] + r[1][1] + r[2][2] - 1.0) / 2.0);
-    let angle = sin.atan2(cos);
-    if sin > 1e-6 {
-        return times(v, angle / (2.0 * sin));
-    }
-    if cos > 0.0 {
-        return times(v, 0.5);
-    }
-    // Half a turn: the axis is what stays.
-    let i = (0..3).max_by(|a, b| r[*a][*a].total_cmp(&r[*b][*b])).unwrap_or(0);
-    let mut axis = [r[0][i], r[1][i], r[2][i]];
-    axis[i] += 1.0;
-    times(unit(axis), angle)
-}
-
-/// The rotation nearest to `r`, which is almost one.
-pub(crate) fn straightened(r: &M3) -> M3 {
-    let x = unit(r[0]);
-    let y = unit(sub(r[1], times(x, dot(x, r[1]))));
-    [x, y, cross(x, y)]
-}
-
-/// The inverse of a symmetric matrix (`None`: it has none).
-pub(crate) fn inverse(m: &M3) -> Option<M3> {
-    let rows = [cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1])];
-    let d = dot(m[0], rows[0]);
-    let size = (m[0][0].abs() + m[1][1].abs() + m[2][2].abs()) / 3.0;
-    if !d.is_finite() || d.abs() <= 1e-14 * size.powi(3) {
-        return None;
-    }
-    let mut out = [[0.0; 3]; 3];
-    for (r, row) in rows.iter().enumerate() {
-        for (c, v) in row.iter().enumerate() {
-            out[c][r] = v / d;
-        }
-    }
-    Some(out)
-}
+pub(crate) use splice_model::space::*;
 
 /// Solves `a · x = b` for a positive definite `a` of `b.len()` rows, whose elements farther than
 /// `band` from the diagonal are zero; `a` (its lower half is read) and `b` are used up. `false`: `a`
@@ -225,8 +106,7 @@ fn add_product(out: &mut Cubic, a: &Cubic, b: &Cubic, k: f64) {
 /// are those Nistér names ("An efficient solution to the five-point relative pose problem", 2004).
 pub(crate) fn five_points(pairs: &[(V3, V3); 5]) -> Vec<M3> {
     // What is left of E's nine numbers by five equations: X, Y, Z and W.
-    let mut rows: [[f64; 9]; 5] =
-        pairs.map(|(a, b)| std::array::from_fn(|i| b[i / 3] * a[i % 3]));
+    let mut rows: [[f64; 9]; 5] = pairs.map(|(a, b)| std::array::from_fn(|i| b[i / 3] * a[i % 3]));
     let mut order: [usize; 9] = std::array::from_fn(|i| i);
     for i in 0..5 {
         let mut best = (0.0, i, i);
@@ -361,9 +241,8 @@ pub(crate) fn five_points(pairs: &[(V3, V3); 5]) -> Vec<M3> {
             continue;
         }
         let of = [v[0] / v[2], v[1] / v[2], z, 1.0];
-        let m: M3 = std::array::from_fn(|r| {
-            std::array::from_fn(|c| base.iter().zip(of).map(|(v, k)| v[3 * r + c] * k).sum())
-        });
+        let m: M3 =
+            std::array::from_fn(|r| std::array::from_fn(|c| base.iter().zip(of).map(|(v, k)| v[3 * r + c] * k).sum()));
         if m.iter().flatten().all(|v| v.is_finite()) {
             out.push(m);
         }
@@ -481,13 +360,5 @@ mod tests {
             assert!(b.iter().zip(&x).all(|(a, b)| (a - b).abs() < 1e-9));
         }
         assert!(!solve(&mut [-1.0], &mut [1.0], 1));
-    }
-
-    #[test]
-    fn a_turn_comes_back() {
-        for w in [[0.0; 3], [1e-9, 0.0, 0.0], [0.3, -0.2, 1.1], [0.0, std::f64::consts::PI, 0.0]] {
-            let back = turn_of(&turn(w));
-            assert!(length(sub(back, w)) < 1e-9, "{w:?} {back:?}");
-        }
     }
 }

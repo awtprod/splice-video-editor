@@ -22,8 +22,8 @@
 use std::sync::Arc;
 
 use crate::camera_math::{
-    Chance, M3, ONE, V3, add, apply, back, cameras_of, cross, dot, five_points, inverse, length, product, solve as linear,
-    straightened, sub, times, transposed, turn, turn_of, unit,
+    Chance, M3, ONE, V3, add, apply, back, cameras_of, cross, dot, five_points, inverse, length, product,
+    solve as linear, straightened, sub, times, transposed, turn, turn_of, unit,
 };
 
 /// A pixel of a picture 960 wide: what the distances below are in.
@@ -161,6 +161,17 @@ pub(crate) struct Solved {
     pub error: f64,
     /// The share of all that was seen that fits.
     pub fits: f64,
+}
+
+/// What is known of a camera beforehand.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Wanted {
+    /// Its focal length, picture widths.
+    pub focal: Option<f64>,
+    /// About what it is: a file's own word, which does not know of a stabiliser's crop.
+    pub about: Option<f64>,
+    /// Whether it goes somewhere.
+    pub moves: Option<bool>,
 }
 
 /// Why there is no camera.
@@ -388,9 +399,8 @@ impl World {
                     }
                 }
             }
-            for i in 0..3 {
-                m[i][i] *= 1.0 + damp;
-                m[i][i] += 1e-12;
+            for (i, row) in m.iter_mut().enumerate() {
+                row[i] = row[i] * (1.0 + damp) + 1e-12;
             }
             let Some(m) = inverse(&m) else { break };
             let next = add(x, apply(&m, b));
@@ -703,7 +713,8 @@ impl World {
         for s in &self.spots {
             all += s.seen.len();
             let Some(x) = s.x else { continue };
-            let there = |t: &&Sight| self.views[t.view].sees(self.bend, x).is_some_and(|p| square(p, t.at) < near * near);
+            let there =
+                |t: &&Sight| self.views[t.view].sees(self.bend, x).is_some_and(|p| square(p, t.at) < near * near);
             fit += s.seen.iter().filter(there).count();
         }
         fit as f64 / all.max(1) as f64
@@ -751,9 +762,8 @@ impl World {
         }
         // How uneven it is: the middle one of its second differences.
         let uneven = |of: &dyn Fn(usize) -> V3| -> f64 {
-            let mut all: Vec<f64> = (1..n - 1)
-                .map(|i| length(sub(add(of(i - 1), of(i + 1)), times(of(i), 2.0))))
-                .collect();
+            let mut all: Vec<f64> =
+                (1..n - 1).map(|i| length(sub(add(of(i - 1), of(i + 1)), times(of(i), 2.0)))).collect();
             all.sort_by(f64::total_cmp);
             all[all.len() / 2]
         };
@@ -774,7 +784,12 @@ impl World {
                 let from_ = to.saturating_sub(PIECE);
                 let views = |list: &[View]| list[from_..to].to_vec();
                 let seen = |s: &Spot| Spot {
-                    seen: s.seen.iter().filter(|t| (from_..to).contains(&t.view)).map(|t| Sight { view: t.view - from_, ..*t }).collect(),
+                    seen: s
+                        .seen
+                        .iter()
+                        .filter(|t| (from_..to).contains(&t.view))
+                        .map(|t| Sight { view: t.view - from_, ..*t })
+                        .collect(),
                     ..s.clone()
                 };
                 let mut piece = World {
@@ -960,10 +975,8 @@ fn in_both(spots: &[Spot], a: usize, b: usize) -> Vec<(usize, [f64; 2], [f64; 2]
 fn two_views(world: &World, a: usize, b: usize, chance: &mut Chance) -> Option<World> {
     let focal = world.views[a].focal();
     let both = in_both(&world.spots, a, b);
-    let rays: Vec<(V3, V3)> = both
-        .iter()
-        .map(|(_, p, q)| ([p[0] / focal, p[1] / focal, 1.0], [q[0] / focal, q[1] / focal, 1.0]))
-        .collect();
+    let rays: Vec<(V3, V3)> =
+        both.iter().map(|(_, p, q)| ([p[0] / focal, p[1] / focal, 1.0], [q[0] / focal, q[1] / focal, 1.0])).collect();
     if rays.len() < COMMON {
         return None;
     }
@@ -1021,11 +1034,16 @@ fn hypothesis(
     does: Does,
     spots: &[Spot],
     count: usize,
-    known: Option<f64>,
+    wanted: Wanted,
     good: f64,
     goes: &dyn Fn() -> bool,
 ) -> Result<Option<World>, Refused> {
-    let focals = known.map_or(FOCALS.to_vec(), |f| vec![f]);
+    let known = wanted.focal;
+    let focals = match (known, wanted.about) {
+        (Some(f), _) => vec![f],
+        (_, Some(f)) => vec![f, f * 1.3],
+        _ => FOCALS.to_vec(),
+    };
     // It begins with some of what is seen from the views `on`: enough to tell which one is right.
     let empty = |f: f64, on: &[usize]| {
         let there = |s: &&Spot| on.iter().all(|v| s.seen.iter().any(|t| t.view == *v));
@@ -1037,7 +1055,7 @@ fn hypothesis(
     let mut begun: Vec<(f64, World)> = Vec::new();
     if does.moves {
         let mut chance = Chance(0x9e37_79b9_7f4a_7c15);
-        for (a, b) in beginnings(spots, count, known.unwrap_or(1.2)) {
+        for (a, b) in beginnings(spots, count, known.or(wanted.about).unwrap_or(1.2)) {
             for f in &focals {
                 if !goes() {
                     return Err(Refused::Cancelled);
@@ -1059,8 +1077,13 @@ fn hypothesis(
     }
     begun.sort_by(|a, b| a.0.total_cmp(&b.0));
     begun.iter().for_each(|(p, w)| {
-        log::trace!("camera begun: from {:.2}, {:.3}, {} points, keys {:?}", w.from.exp(), p, w.spots.iter().filter(|s| s.x.is_some()).count(),
-            w.known.iter().enumerate().filter(|k| *k.1).map(|k| k.0).collect::<Vec<_>>());
+        log::trace!(
+            "camera begun: from {:.2}, {:.3}, {} points, keys {:?}",
+            w.from.exp(),
+            p,
+            w.spots.iter().filter(|s| s.x.is_some()).count(),
+            w.known.iter().enumerate().filter(|k| *k.1).map(|k| k.0).collect::<Vec<_>>()
+        );
     });
     let mut best: Option<(f64, World)> = None;
     // (A few of them, of other focal lengths: where they lead tells them apart.)
@@ -1101,20 +1124,21 @@ fn hypothesis(
 fn choose(
     spots: &[Spot],
     count: usize,
-    known: Option<f64>,
+    wanted: Wanted,
     noise: f64,
     goes: &dyn Fn() -> bool,
 ) -> Result<Option<World>, Refused> {
+    let known = wanted.focal;
     let mut tried: Vec<(f64, World)> = Vec::new();
     // As good as a perfect one: nothing else need be tried.
     let good = 1.2 * counts(2.0 * noise * noise, 1.0) + 0.005;
     let near = (2.6 * noise).max(0.4);
     for (moves, zooms) in [(false, false), (false, true), (true, false), (true, true)] {
         // (A focal length that is known does not change.)
-        if zooms && known.is_some() {
+        if zooms && known.is_some() || wanted.moves.is_some_and(|m| m != moves) {
             continue;
         }
-        let Some(w) = hypothesis(Does { moves, zooms }, spots, count, known, good, goes)? else { continue };
+        let Some(w) = hypothesis(Does { moves, zooms }, spots, count, wanted, good, goes)? else { continue };
         let poor = w.poor(true);
         let fits = w.fitting(near);
         log::debug!(
@@ -1153,12 +1177,12 @@ fn noise_of(trails: &[Trail], frames: usize) -> f64 {
     1.48 * middle(all) / 6f64.sqrt() / PIXEL
 }
 
-/// How the camera of `frames` pictures moved that show `trails`; `known`: its focal length. `goes`
-/// says now and then whether to go on.
+/// How the camera of `frames` pictures moved that show `trails`. `goes` says now and then whether to
+/// go on.
 pub(crate) fn solve(
     trails: &[Trail],
     frames: usize,
-    known: Option<f64>,
+    wanted: Wanted,
     goes: &dyn Fn() -> bool,
 ) -> Result<Solved, Refused> {
     // Every frame must have something in common with the next.
@@ -1208,7 +1232,7 @@ pub(crate) fn solve(
         });
     }
     let unclear = Refused::Unclear(f64::MAX, 0.0);
-    let world = choose(&spots, keys.len(), known, noise, goes)?.ok_or(unclear)?;
+    let world = choose(&spots, keys.len(), wanted, noise, goes)?.ok_or(unclear)?;
     let poor = world.poor(true);
     if poor > 1.6 {
         return Err(Refused::Unclear(poor.sqrt() * PIXEL, world.fitting(FITS)));
@@ -1244,7 +1268,9 @@ pub(crate) fn solve(
         if !goes() {
             return Err(Refused::Cancelled);
         }
-        let per: Vec<Vec<(V3, [f64; 2])>> = {
+        // (What each frame sees: where it is, and where it is seen.)
+        type Sees = Vec<(V3, [f64; 2])>;
+        let per: Vec<Sees> = {
             let mut per = vec![Vec::new(); frames];
             for s in &full.spots {
                 if let Some(x) = s.x {
@@ -1253,11 +1279,10 @@ pub(crate) fn solve(
             }
             per
         };
-        let list: Vec<(View, &Vec<(V3, [f64; 2])>)> = full.views.iter().copied().zip(&per).collect();
+        let list: Vec<(View, &Sees)> = full.views.iter().copied().zip(&per).collect();
         let (bend, does) = (full.bend, full.does);
-        let next = in_parts(&list, |(v, seen)| {
-            if seen.len() < LEAST { *v } else { v.settled(seen, bend, does, 1.0).0 }
-        });
+        let next =
+            in_parts(&list, |(v, seen)| if seen.len() < LEAST { *v } else { v.settled(seen, bend, does, 1.0).0 });
         full.views = next;
         full.find_spots(if round == 0 { 3.0 } else { 2.0 }, true);
     }
@@ -1444,9 +1469,9 @@ mod tests {
     fn solved(name: &str, path: &[True], bend: f64, crowd: f64, known: Option<f64>) -> (Solved, Off) {
         let room = room(&mut Chance(5), crowd);
         let trails = film(&room, path, bend, 0.25, 40);
-        let _ = env_logger::builder().format_timestamp(None).is_test(false).try_init();
         let begun = std::time::Instant::now();
-        let s = solve(&trails, path.len(), known, &|| true).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let s = solve(&trails, path.len(), Wanted { focal: known, ..Default::default() }, &|| true)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
         let o = off(&s.views, path);
         println!(
             "{name}: {:?}, {:.3} px, {:.0} % fit, {} points, bend {:.3}, {o:.3?}, {:.1} s",
@@ -1506,7 +1531,7 @@ mod tests {
         assert!(s.views.iter().all(|v| v.at == [0.0; 3]));
         let still = frames(24, |_| (ONE, [0.0; 3], 1.0));
         let trails = film(&room(&mut Chance(5), 0.2), &still, 0.0, 0.2, 40);
-        assert_eq!(solve(&trails, 24, None, &|| true).unwrap_err(), Refused::Still);
+        assert_eq!(solve(&trails, 24, Wanted::default(), &|| true).unwrap_err(), Refused::Still);
     }
 
     #[test]
@@ -1539,13 +1564,18 @@ mod tests {
             .map(|_| {
                 let (p, v) = ([any(), any() * 0.5], [any() * 0.03, any() * 0.03]);
                 let turn = [any() * 0.01, any() * 0.01];
-                Trail { first: 0, at: (0..30).map(|f| {
-                    let (f, g) = (f as f64, (f as f64 - 15.0).powi(2) / 15.0);
-                    [p[0] + v[0] * f + turn[0] * g, p[1] + v[1] * f + turn[1] * g]
-                }).collect() }
+                Trail {
+                    first: 0,
+                    at: (0..30)
+                        .map(|f| {
+                            let (f, g) = (f as f64, (f as f64 - 15.0).powi(2) / 15.0);
+                            [p[0] + v[0] * f + turn[0] * g, p[1] + v[1] * f + turn[1] * g]
+                        })
+                        .collect(),
+                }
             })
             .collect();
-        assert!(matches!(solve(&wild, 30, None, &|| true), Err(Refused::Unclear(..))));
+        assert!(matches!(solve(&wild, 30, Wanted::default(), &|| true), Err(Refused::Unclear(..))));
         // A cut.
         let path = frames(40, hand);
         let mut cut = film(&room(&mut Chance(5), 0.0), &path, 0.0, 0.2, 60);
@@ -1554,7 +1584,11 @@ mod tests {
                 t.at.truncate(20 - t.first);
             }
         }
-        assert_eq!(solve(&cut, 40, None, &|| true).unwrap_err(), Refused::Lost(20));
-        assert_eq!(solve(&cut, 40, None, &|| false).is_err(), true);
+        assert_eq!(solve(&cut, 40, Wanted::default(), &|| true).unwrap_err(), Refused::Lost(20));
+        assert_eq!(
+            solve(&film(&room(&mut Chance(5), 0.0), &path, 0.0, 0.2, 60), 40, Wanted::default(), &|| false)
+                .unwrap_err(),
+            Refused::Cancelled
+        );
     }
 }

@@ -15,6 +15,7 @@
 //!
 //! This crate is pure data and logic: no media I/O, no interface, no `unsafe`.
 
+pub mod camera;
 pub mod camera_raw;
 pub mod clips;
 pub mod denoise;
@@ -31,6 +32,7 @@ pub mod migrate;
 pub mod paths;
 pub mod schema;
 pub mod secondary;
+pub mod space;
 pub mod time;
 pub mod timecode;
 pub mod track;

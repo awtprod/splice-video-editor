@@ -560,6 +560,12 @@ pub fn check_clip(clip: &Value, taken: bool, has_media: &dyn Fn(&str) -> bool, m
     if let Some(denoise) = get(clip, "denoise") {
         crate::denoise::validate(denoise).map_err(wrap(Code::InvalidEffects))?;
     }
+    if let Some(camera) = get(clip, "camera") {
+        crate::camera::validate(camera).map_err(wrap(Code::InvalidEffects))?;
+    }
+    if let Some(placed) = get(clip, "placed") {
+        crate::camera::validate_placed(placed).map_err(wrap(Code::InvalidEffects))?;
+    }
     let color = get(clip, "color");
     let grade = color.and_then(|c| get(c, "grade"));
     if grade.is_some() {
