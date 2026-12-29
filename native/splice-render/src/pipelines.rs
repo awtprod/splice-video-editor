@@ -16,7 +16,8 @@
 //! What could not be made is an error for whoever draws with it, and is tried again: by one that
 //! waits always, by one that does not once [`PAUSE`] is over, and at once if it was only made ahead.
 //!
-//! The threads start when there is something to make and end when there is not.
+//! The threads start when there is something to make and end when there is not. The [`Gpu`] waits for
+//! them when it goes: nobody makes anything with a device that is gone for everybody else.
 //!
 //! Nothing is kept on disk between two starts of the program: wgpu 30 has a pipeline cache for
 //! Vulkan only, and Vulkan's drivers keep one of their own already.
@@ -25,6 +26,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::composite::{AdjustKey, ShaderKey, TARGET_FORMAT};
@@ -37,6 +39,9 @@ const THREADS: usize = 3;
 const AHEAD: usize = 512;
 /// What could not be made is not tried again before, for a monitor that asks at every frame.
 pub const PAUSE: Duration = Duration::from_secs(3);
+/// How long the end of a [`Gpu`] waits for what is being made. A driver that does not come back
+/// holds the program no longer than this.
+const LEAVES: Duration = Duration::from_secs(5);
 
 /// What a pipeline is for: everything that changes it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -147,6 +152,8 @@ struct State {
     soon: VecDeque<Want>,
     ahead: VecDeque<Want>,
     threads: usize,
+    /// Those threads, and some that have ended.
+    started: Vec<JoinHandle<()>>,
     /// One of them is making something ahead.
     ahead_busy: bool,
     /// So many are refused (tests).
@@ -173,9 +180,19 @@ struct Shared {
     slow: AtomicU64,
 }
 
-/// See the module documentation. Kept by the [`Gpu`].
-#[derive(Clone)]
+/// See the module documentation. Kept by the [`Gpu`], and by nobody else.
 pub(crate) struct Pipelines(Arc<Shared>);
+
+impl Drop for Pipelines {
+    /// A thread that is still at work crashes in the driver when the process ends, and in the Vulkan
+    /// loader when another device is looked for (a build with debug assertions does, which gives
+    /// things their names: `gpu::one_device`).
+    fn drop(&mut self) {
+        if !self.leave(LEAVES) {
+            log::warn!("a pipeline is still being made after {LEAVES:?}");
+        }
+    }
+}
 
 impl Pipelines {
     pub(crate) fn new(device: &wgpu::Device) -> Pipelines {
@@ -250,13 +267,35 @@ impl Pipelines {
         self.0.lock().threads = if on { THREADS } else { 0 };
     }
 
-    /// Forgets all that was asked for (tests).
+    /// Forgets all that was asked for, and waits until what is being made is made and its threads have
+    /// ended. Whether they have within `limit`.
+    pub(crate) fn leave(&self, limit: Duration) -> bool {
+        let until = Instant::now() + limit;
+        loop {
+            let mut s = self.0.lock();
+            s.now.clear();
+            s.soon.clear();
+            s.ahead.clear();
+            let (ended, at_work): (Vec<_>, _) = s.started.drain(..).partition(JoinHandle::is_finished);
+            s.started = at_work;
+            ended.into_iter().for_each(|t| drop(t.join()));
+            if s.started.is_empty() || Instant::now() >= until {
+                return s.started.is_empty();
+            }
+            drop(s);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     #[cfg(test)]
-    pub(crate) fn stop(&self) {
-        let mut s = self.0.lock();
-        s.now.clear();
-        s.soon.clear();
-        s.ahead.clear();
+    pub(crate) fn is_making(&self) -> bool {
+        !self.0.lock().making.is_empty()
+    }
+
+    /// Counts who has the device: every thread at work, besides the [`Gpu`] (tests).
+    #[cfg(test)]
+    pub(crate) fn threads(&self) -> std::sync::Weak<impl Sized + use<>> {
+        Arc::downgrade(&self.0)
     }
 
     /// Whether it is made, or could not be.
@@ -296,7 +335,11 @@ impl Shared {
         }
         let shared = self.clone();
         match std::thread::Builder::new().name("splice-pipelines".into()).spawn(move || shared.work()) {
-            Ok(_) => s.threads += 1,
+            Ok(t) => {
+                s.started.retain(|t| !t.is_finished());
+                s.started.push(t);
+                s.threads += 1;
+            }
             Err(e) => log::warn!("no thread to make pipelines ahead: {e}"),
         }
     }

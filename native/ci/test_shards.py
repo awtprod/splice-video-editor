@@ -21,6 +21,7 @@ SHARDS = NATIVE / "ci" / "test-shards.txt"
 WORKFLOW = NATIVE.parent / ".github" / "workflows" / "native.yml"
 JOBS = ("linux-tests", "windows-tests")
 UNIT = "unit"
+EXAMPLES = "examples"
 # The whole command of a test step. A pipe fails with the shard only in a shell with pipefail, which
 # GitHub's is when it is named.
 STEP = re.compile(r"""python3? ci/test_shards\.py run \$\{\{ matrix\.shard \}\} 2>&1 \| tee "\$RUNNER_TEMP/test\.log\"""")
@@ -67,6 +68,12 @@ def workspace():
     return crates, strangers
 
 
+def parts_of(crate):
+    """What the shards of a split crate name between them."""
+    tests, _, examples = crate
+    return [UNIT, *([EXAMPLES] if examples else []), *sorted(tests)]
+
+
 def problems(shards, crates, strangers, workflow):
     found = [f"{name} is not a member of the workspace: none of its tests run" for name in sorted(strangers)]
     seen = {}
@@ -75,13 +82,13 @@ def problems(shards, crates, strangers, workflow):
             if crate not in crates:
                 found.append(f"[{shard}] names {crate}, which is no crate of the workspace")
                 continue
-            tests, _, _ = crates[crate]
-            for part in [UNIT, *sorted(tests)] if parts is None else parts:
-                if part != UNIT and part not in tests:
+            all_parts = parts_of(crates[crate])
+            for part in all_parts if parts is None else parts:
+                if part not in all_parts:
                     found.append(f"[{shard}] names {crate}/{part}, which is no test file")
                 seen.setdefault((crate, part), []).append(shard)
-    for crate, (tests, files, examples) in sorted(crates.items()):
-        for part in [UNIT, *sorted(tests)]:
+    for crate, (tests, files, _) in sorted(crates.items()):
+        for part in parts_of(crates[crate]):
             where = seen.get((crate, part), [])
             if not where:
                 found.append(f"{crate}/{part} is in no shard: it would not run (add it to ci/{SHARDS.name})")
@@ -89,9 +96,6 @@ def problems(shards, crates, strangers, workflow):
                 found.append(f"{crate}/{part} is in {len(where)} shards: {', '.join(where)}")
         for f in sorted(files - tests):
             found.append(f"{crate}/tests/{f} is a file Cargo runs no tests of")
-        split = any(c == crate and parts is not None for entries in shards.values() for c, parts in entries)
-        if examples and split:
-            found.append(f"{crate} has an example that is a test, which a crate split over shards does not run")
     for job in JOBS:
         block = re.search(rf"(?ms)^  {job}:\n(.*?)(?=^  [\w-]+:\n|\Z)", workflow)
         row = block and re.search(r"(?m)^ +shard: \[([^\]]*)\]$", block[1])
@@ -127,9 +131,10 @@ def commands(entries):
         if parts is not None:
             split.setdefault(crate, []).extend(parts)
     for crate, parts in split.items():
-        tests = [a for part in parts if part != UNIT for a in ("--test", part)]
+        tests = [a for part in parts if part not in (UNIT, EXAMPLES) for a in ("--test", part)]
         unit = ["--lib", "--bins"] if UNIT in parts else []
-        out.append(["-p", crate, *unit, *tests])
+        examples = ["--examples"] if EXAMPLES in parts else []
+        out.append(["-p", crate, *unit, *examples, *tests])
         if unit:
             # Cargo runs the documentation's examples only by themselves.
             out.append(["-p", crate, "--doc"])
@@ -188,7 +193,8 @@ def self_test():
         "a test file in two shards": (dict(shards=text.replace("unit x", "unit x y")), "a/y is in 2"),
         "a misspelt test file": (dict(shards=text.replace("a: y", "a: y yy")), "names a/yy"),
         "a crate that is gone": (dict(shards=text + "c\n"), "names c"),
-        "an example in a split crate": (dict(shards=text.replace("b\n", "b: unit z\n")), "b has an example"),
+        "an example in a split crate": (dict(shards=text.replace("b\n", "b: unit z\n")), "b/examples is in no"),
+        "examples where none is a test": (dict(shards=text.replace("a: y", "a: y examples")), "names a/examples"),
         "a shard no job runs": (dict(flow=flow.replace("one, two", "one", 1)), f"{JOBS[0]} runs"),
         "a job that is gone": (dict(flow=flow.replace(f"  {JOBS[1]}:", "  other:")), f"{JOBS[1]} runs"),
         "a shard excluded": (dict(flow=flow.replace("two]\n", "two]\n        exclude: [{shard: two}]\n", 1)), "exclude"),
@@ -204,6 +210,9 @@ def self_test():
         got = said(**change)
         assert len(got) == 1 and want in got[0], (name, got)
     assert commands(read(text)["one"]) == [["-p", "a", "--lib", "--bins", "--test", "x"], ["-p", "a", "--doc"]]
+    assert commands(read("[all]\nb: unit examples z\n")["all"])[0] == [
+        "-p", "b", "--lib", "--bins", "--examples", "--test", "z"]
+    assert said(shards=text.replace("b\n", "b: unit examples z\n")) == []
     assert commands(read(text)["two"]) == [["-p", "b"], ["-p", "a", "--test", "y"]]
     # Each crate and test file given to a shard is passed on, and one failed command fails it.
     many = "[all]\n" + " ".join(f"w{n}" for n in range(6)) + "\n" + "".join(f"s{n}: unit x y{n}\n" for n in range(3))
