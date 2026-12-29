@@ -98,6 +98,20 @@ pub(crate) fn plan(p: &Project, placed: &Placed, time: Time) -> (Option<ScenePla
     (Some(plan), says)
 }
 
+/// What is to be said of clip `c`'s place in a scene, over all the time it is on the timeline: the
+/// first of [`GONE`], [`AWAY`] and [`UNKNOWN`] that is so at one of its frames.
+pub fn lost(p: &Project, c: &Clip) -> Option<&'static str> {
+    let placed = c.placed.as_ref()?;
+    let last = p.frame_rate.frame();
+    // (That changes only where a clip with this camera begins or ends.)
+    let ends = p.clips.iter().filter(|f| f.camera.as_ref().is_some_and(|k| k.id == placed.camera));
+    let ends = ends.flat_map(|f| [f.start - last, f.start, f.end() - last, f.end()]);
+    let ends = ends.filter(|t| *t > c.start && *t < c.end());
+    let at: Vec<_> = [c.start, c.end() - last].into_iter().chain(ends).collect();
+    let says: Vec<_> = at.into_iter().filter_map(|t| plan(p, placed, t).1).collect();
+    [GONE, AWAY, UNKNOWN].into_iter().find(|w| says.contains(w))
+}
+
 impl Under {
     /// Clip `c` (it is `shown`, a file that is `media`'s) at a timeline frame it has.
     pub(crate) fn of(p: &Project, c: &std::sync::Arc<Clip>, shown: &Shown, media: &MediaId, frame: i64) -> Under {

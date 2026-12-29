@@ -18,10 +18,12 @@ use splice_app::agent::tools::{Did, checked, named, run as call};
 use splice_app::app::{SpliceApp, Tab};
 use splice_app::camera::{CameraEdit, choices, without_scenes};
 use splice_app::commands::{Command, SelectMode};
+use splice_app::following::left_behind;
 use splice_app::keymap::Action;
 use splice_app::pin_ui::PinEdit;
 use splice_app::program::Drawn;
 use splice_engine::fonts::{Fonts, fonts, use_fonts};
+use splice_engine::scene::{AWAY, GONE, lost};
 use splice_model::camera::{Camera, Path as Way, Placed, Point, Points, Shot, Stands};
 use splice_model::edit::Edge;
 use splice_model::edit::ops::PlaceMode;
@@ -186,6 +188,14 @@ fn placed(h: &App, id: &ClipId) -> Placed {
     clip(h, id).placed.expect("it stands in the scene")
 }
 
+/// What the timeline's mark on a clip says.
+fn marks(h: &App, id: &ClipId) -> Vec<String> {
+    let a = h.state();
+    let c = clip(h, id);
+    let own = a.timeline.notices.get(id).cloned().into_iter().flatten();
+    own.chain(lost(a.doc.project(), &c).map(String::from)).collect()
+}
+
 fn depth(h: &App) -> usize {
     h.state().doc.editor.undo_depth()
 }
@@ -240,6 +250,17 @@ fn a_title_is_put_on_the_floor_and_stays_there() {
     let low = &camera.points.list()[..20];
     assert!(low.iter().all(|p| p.at[1].abs() < 1e-3), "the floor is where the points are: {low:?}");
     assert!(camera.points.list()[20..].iter().all(|p| p.at[1] < -1.0), "and up is up");
+
+    // A point that is not on it, among the picks: that is said.
+    let says = |h: &App| h.state().status.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+    run(&mut h, Command::Camera(CameraEdit::Floor { clip: film.clone(), picks: (0..20).collect(), origin: None }));
+    assert_eq!(says(&h), "The floor goes through 20 points.");
+    run(&mut h, Command::Camera(CameraEdit::Floor { clip: film.clone(), picks: vec![0, 3, 16, 19, 21], origin: None }));
+    assert!(says(&h).contains("above or below it"), "{}", says(&h));
+    let row = vec![0, 9, 19];
+    run(&mut h, Command::Camera(CameraEdit::Floor { clip: film.clone(), picks: row, origin: None }));
+    assert!(says(&h).contains("nearly in a line"), "{}", says(&h));
+    (0..3).for_each(|_| run(&mut h, Command::Action(Action::Undo)));
 
     // The title: its scene, then a click where it is to stand.
     show(&mut h, &title, Tab::Inspector);
@@ -430,12 +451,18 @@ fn corners_are_dragged_onto_a_surface_and_follow_it() {
     let q = h.state().title_corners(&title).unwrap();
     assert!(q.iter().all(|p| p.x > on(surface[3]).x && p.x < on(surface[1]).x), "{q:?}");
     shoot(&mut h, "pin-dragged");
-    // Across the others it does not go.
-    let (from, over) = (h.state().pin_corners().unwrap()[0], on([0.9, 0.9]));
-    drag(&mut h, from, over);
-    assert!(
-        splice_model::pin::onto(&splice_model::pin::corners(&clip(&h, &title).corner_pin.unwrap().values())).is_some()
-    );
+    // Across the others, on the way to a small sign: nothing is shown, and that is said, until the
+    // others are there too.
+    let sign = [[0.8, 0.8], [0.95, 0.8], [0.95, 0.95], [0.8, 0.95]];
+    let crossed = |h: &App| h.query_by_label_contains("These corners cross").is_some();
+    for (i, to) in sign.into_iter().enumerate() {
+        let from = h.state().pin_corners().unwrap()[i];
+        drag(&mut h, from, on(to));
+        assert!(crossed(&h) == (i == 0) || i == 1 || i == 2, "corner {i}");
+    }
+    assert!(far(&h, sign) < 0.6, "{}", far(&h, sign));
+    assert!(h.state().title_corners(&title).unwrap().iter().all(|p| p.x > on(sign[0]).x && p.y > on(sign[0]).y));
+    (0..3).for_each(|_| run(&mut h, Command::Action(Action::Undo)));
     run(&mut h, Command::Action(Action::Undo));
     assert_eq!(clip(&h, &title).corner_pin.unwrap(), own);
 
@@ -582,11 +609,24 @@ fn the_assistant_puts_a_title_in_the_scene() {
     assert!(flat.clips.iter().all(|c| c.camera.is_none() && c.placed.is_none()));
     assert!(notes.len() == 1 && notes[0].contains("Here") && notes[0].contains("not carried"), "{notes:?}");
 
+    // The timeline has nothing to say of it, until its scene does not last as long as it does, or
+    // goes; and an edit that does that says so.
+    assert_eq!(marks(&h, &title), Vec::<String>::new());
+    let there = h.state().doc.project().clone();
+    let end = time(24);
+    run(&mut h, Command::Trim { id: film.clone(), edge: Edge::End, at: end, ripple: false, linked: false });
+    assert_eq!(marks(&h, &title), [AWAY]);
+    let left = left_behind(&there, h.state().doc.project());
+    assert!(left.len() == 1 && left[0].contains("Here") && left[0].contains(AWAY), "{left:?}");
+    run(&mut h, Command::Action(Action::Undo));
+    let left = tool(&mut h, "delete_clips", json!({ "clips": [film], "ripple": false })).unwrap();
+    assert!(left.contains("leftBehind") && left.contains(GONE), "{left}");
+    run(&mut h, Command::Action(Action::Undo));
+
     // Its camera taken away: it lies flat, and that is said.
     tool(&mut h, "track_camera", json!({ "clip": film, "remove": true })).unwrap();
     settle(&mut h);
-    let said = h.state().timeline.notices.get(&title).cloned().unwrap_or_default();
-    assert!(said.iter().any(|n| n.contains("is gone")), "{said:?}");
+    assert_eq!(marks(&h, &title), [GONE]);
     tool(&mut h, "place_in_scene", json!({ "clip": title, "out": true })).unwrap();
     assert!(clip(&h, &title).placed.is_none());
 }

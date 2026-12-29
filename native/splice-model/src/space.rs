@@ -175,6 +175,12 @@ pub fn of_quaternion(q: [f64; 4]) -> Option<M3> {
 /// The plane nearest to `points`: its middle, and what is at right angles to it (`None`: they lie on
 /// a line, or are fewer than three).
 pub fn plane(points: &[V3]) -> Option<(V3, V3)> {
+    let (middle, spread) = spread(points)?;
+    Some((middle, least(&spread)?))
+}
+
+/// The middle of points, and how they spread around it. `None`: fewer than three.
+pub fn spread(points: &[V3]) -> Option<(V3, M3)> {
     if points.len() < 3 {
         return None;
     }
@@ -186,19 +192,24 @@ pub fn plane(points: &[V3]) -> Option<(V3, V3)> {
             spread[r] = add(spread[r], times(d, d[r]));
         }
     }
+    Some((middle, spread))
+}
+
+/// The way they spread least. `None`: they are in a line.
+pub fn least(spread: &M3) -> Option<V3> {
     // Where they spread most, twice: what is left over is the plane's own.
     let along = |without: Option<V3>| -> V3 {
         let start = (0..3).max_by(|a, b| spread[*a][*a].total_cmp(&spread[*b][*b])).unwrap_or(0);
         let mut v = match without {
             None => spread[start],
             Some(n) => [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
-                .map(|e| sub(apply(&spread, e), times(n, dot(n, apply(&spread, e)))))
+                .map(|e| sub(apply(spread, e), times(n, dot(n, apply(spread, e)))))
                 .into_iter()
                 .max_by(|a, b| length(*a).total_cmp(&length(*b)))
                 .unwrap_or_default(),
         };
         for _ in 0..200 {
-            v = apply(&spread, unit(v));
+            v = apply(spread, unit(v));
             if let Some(n) = without {
                 v = sub(v, times(n, dot(n, v)));
             }
@@ -210,7 +221,7 @@ pub fn plane(points: &[V3]) -> Option<(V3, V3)> {
     if length(second).is_nan() || length(second) <= 1e-6 * length(first) {
         return None;
     }
-    Some((middle, unit(cross(unit(first), unit(second)))))
+    Some(unit(cross(unit(first), unit(second))))
 }
 
 #[cfg(test)]

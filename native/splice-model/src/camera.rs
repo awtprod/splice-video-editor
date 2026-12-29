@@ -29,8 +29,8 @@ use crate::ids::ClipId;
 use crate::js::{self, array, finite, get, has, plain_object, string};
 use crate::schema::{Clip, ClipKind, Extra, Project};
 use crate::space::{
-    M3, V3, add, apply, back, cross, dot, of_quaternion, plane, product, quaternion, rotation_of, sub, times,
-    transposed, turned, unit,
+    M3, V3, add, apply, back, cross, dot, least, of_quaternion, plane, product, quaternion, rotation_of, spread, sub,
+    times, transposed, turned, unit,
 };
 use crate::time::Time;
 use crate::track::{Numbers, micros, put, time_of};
@@ -573,10 +573,28 @@ pub fn set_floor(p: &ValidProject, id: &ClipId, picks: &[usize], origin: Option<
     commit(p, next, ctx)
 }
 
+/// How level a camera is mostly held, radians.
+const HELD: f64 = 0.05;
+
 /// The way a scene is turned, and its place that comes to the middle, for the plane through `on` to be
 /// its floor with what is under `origin` in the middle (`None`: these are in a line).
 fn on_floor(camera: &Camera, on: &[V3], origin: Option<V3>) -> Option<(M3, V3)> {
-    let (middle, mut up) = plane(on)?;
+    let (middle, mut spread) = spread(on)?;
+    let mut up = least(&spread)?;
+    // A few points on rubble or a rug say little of how a floor leans to the side, and a camera is
+    // mostly held level: the less they agree on a plane, the more its floor is level across the
+    // picture. (Points that agree, and three, are taken at their word.)
+    if on.len() > 3 {
+        let off = on.iter().map(|x| dot(sub(*x, middle), up).powi(2)).sum::<f64>() / (on.len() - 3) as f64;
+        let shots = camera.path.list();
+        let by = off / (HELD * HELD * shots.len() as f64);
+        for right in shots.iter().map(|s| s.turn[0]) {
+            for r in 0..3 {
+                spread[r] = add(spread[r], times(right, by * right[r]));
+            }
+        }
+        up = least(&spread).unwrap_or(up);
+    }
     let from = origin.map_or(middle, |x| sub(x, times(up, dot(sub(x, middle), up))));
     // Up is the side the camera is on.
     let first = &camera.path.list()[0];

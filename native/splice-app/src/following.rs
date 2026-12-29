@@ -93,11 +93,17 @@ pub fn left_behind(before: &ValidProject, now: &ValidProject) -> Vec<String> {
         if moved.len() < here.len() { moved } else { here }
     };
     let left = |c: &std::sync::Arc<Clip>| {
-        if c.kind == ClipKind::Audio || !model::any(c) {
+        let was = before.clip(&c.id).map(|b| &**b);
+        // (What it stands in: the scene went, not its own place.)
+        let flat = splice_engine::scene::lost(now, c).filter(|why| {
+            was.is_some_and(|b| b.placed == c.placed && splice_engine::scene::lost(before, b) != Some(why))
+        });
+        if c.kind == ClipKind::Audio || !(model::any(c) || flat.is_some()) {
             return None;
         }
-        let was = before.clip(&c.id).map(|b| &**b);
-        let why = if gone(now, c) > was.map_or(0, |b| gone(before, b)) {
+        let why = if let Some(flat) = flat {
+            flat.to_string()
+        } else if gone(now, c) > was.map_or(0, |b| gone(before, b)) {
             splice_engine::follow::GONE.to_string()
         } else {
             let mut all: Vec<_> = model::all_of(c).into_iter().flat_map(|(what, f)| new(c, was, what, f)).collect();

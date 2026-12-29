@@ -622,6 +622,7 @@ impl SpliceApp {
                     }
                     let mut notes = self.timeline.notices.get(&c.id).cloned().unwrap_or_default();
                     notes.extend(crate::following::lost(&project, c));
+                    notes.extend(splice_engine::scene::lost(&project, c).map(String::from));
                     if !notes.is_empty() {
                         let mark = Rect::from_min_size(pos2(body.max.x - 14.0, body.min.y + 2.0), vec2(12.0, 11.0));
                         if mark.min.x > lanes_clip.min.x {
@@ -1663,8 +1664,13 @@ fn as_before(of: &std::sync::Arc<Clip>, c: &std::sync::Arc<Clip>) -> bool {
 fn tell(notices: Vec<splice_engine::Notice>, notes: &mut Vec<String>) {
     for n in notices {
         let text = match n.kind {
-            // (The clip is planned without the one it follows: `following::lost` knows.)
-            splice_engine::NoticeKind::Warning(w) if w == splice_engine::follow::GONE => continue,
+            // (The clip is planned without the one it follows or stands in: `following::lost` and
+            // `scene::lost` know.)
+            splice_engine::NoticeKind::Warning(w)
+                if w == splice_engine::follow::GONE || w == splice_engine::scene::GONE =>
+            {
+                continue;
+            }
             splice_engine::NoticeKind::NotRenderedYet(what) => format!("{what}: not rendered yet"),
             other => other.text(),
         };

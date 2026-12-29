@@ -443,7 +443,7 @@ impl SpliceApp {
             self.key_buttons(ui, &clip.id, &base, prop, local);
         }
         if pin::onto(&pin::corners(&now)).is_none() {
-            let text = "These corners cross each other or lie in a line: nothing is shown.";
+            let text = "These corners cross each other or lie in a line: nothing is shown. Move the others too.";
             ui.label(egui::RichText::new(text).color(theme::WARN));
         }
     }
@@ -531,12 +531,8 @@ impl SpliceApp {
         {
             let (u, v) = map.picture(p + off);
             let [u0, v0] = pin::CORNERS[corner];
-            let was = to;
+            // (On the way to a small sign it may cross the others, which follow.)
             (to[2 * corner], to[2 * corner + 1]) = (tidy((u - u0) * 100.0), tidy((v - v0) * 100.0));
-            // (Where it would cross another it stays where it was last.)
-            if pin::onto(&pin::corners(&to)).is_none() {
-                to = was;
-            }
         }
         let mut next = shown;
         set(&mut next, local, &to, self.doc.project().frame_rate.frame());

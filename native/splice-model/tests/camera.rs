@@ -243,6 +243,29 @@ fn a_floor_is_level_and_what_was_placed_stays_where_it_was_seen() {
     near(shot.sees(to, d.bend, ASPECT).unwrap().0, [0.6, 0.9], 1e-6);
 }
 
+/// Points on rubble do not tip a floor over to the side; points that agree are taken at their word.
+#[test]
+fn a_floor_through_uneven_points_is_level() {
+    let lean = |floor: &[V3]| {
+        let mut all = points();
+        all.iter_mut().zip(floor).for_each(|(p, at)| p.at = *at);
+        let c = Camera { points: Points::new(&all).unwrap(), ..camera() };
+        let picks: Vec<usize> = (0..floor.len()).collect();
+        let next = set_floor(&project(&c, None), &"a".into(), &picks, None, CTX).unwrap().unwrap();
+        // (The first picture's way to the right, in the scene with that floor.)
+        let right = next.clip("a").unwrap().camera.as_ref().unwrap().path.list()[0].turn[0];
+        right[1].asin().to_degrees()
+    };
+    let rubble = [[-1.0, 1.55, 4.0], [-0.4, 1.48, 4.4], [0.1, 1.35, 5.2], [0.8, 1.2, 4.6], [0.3, 1.52, 3.4]];
+    assert!(lean(&rubble).abs() < 3.5, "{}", lean(&rubble));
+    let hill = [0, 1, 2, 3, 4].map(|i| {
+        let (x, z) = (f64::from(i) * 0.5 - 1.0, 4.0 + f64::from(i % 2));
+        [x, 1.5 - 0.2 * x, z]
+    });
+    assert!((lean(&hill).abs() - 0.2f64.atan().to_degrees()).abs() < 0.05, "{}", lean(&hill));
+    assert!((lean(&hill[..3]).abs() - 0.2f64.atan().to_degrees()).abs() < 0.05, "{}", lean(&hill[..3]));
+}
+
 #[test]
 fn a_camera_that_only_turns_has_no_floor() {
     let mut c = camera();

@@ -60,6 +60,10 @@ pub enum CameraEdit {
     Take(ClipId),
 }
 
+/// How far from the floor a point lies off it: a part of how far away it is.
+const OFF: f64 = 0.015;
+/// Points on a floor are nearly in a line if they are this much of its length wide.
+const LINE: f64 = 0.15;
 /// How near (points) a click is to what it is meant for.
 const NEAR: f32 = 12.0;
 const GRAB: f32 = 9.0;
@@ -404,7 +408,7 @@ impl SpliceApp {
                 self.camera.picks.clear();
                 self.notify(match picks.is_empty() {
                     true => "The scene's middle is at that point.".to_string(),
-                    false => format!("The floor goes through {} points.", picks.len()),
+                    false => self.said_of_floor(&clip, &picks),
                 });
             }
             CameraEdit::Place { clip, camera, at, stands } => self.stand_there(&clip, &camera, at, stands)?,
@@ -413,6 +417,41 @@ impl SpliceApp {
         }
         self.inspector.clip = None;
         Ok(())
+    }
+
+    /// Through how many points the floor just chosen goes, and how many of the picks lie off it.
+    fn said_of_floor(&self, clip: &ClipId, picks: &[usize]) -> String {
+        let said = format!("The floor goes through {} points.", picks.len());
+        let camera = self.doc.project().clip(clip).and_then(|c| c.camera.clone());
+        let Some((camera, first)) = camera.as_ref().and_then(|c| Some((c, c.path.list().first()?))) else {
+            return said;
+        };
+        let on: Vec<V3> = picks.iter().filter_map(|i| Some(camera.points.list().get(*i)?.at)).collect();
+        if on.len() < 3 {
+            return said;
+        }
+        // (By how far away they are: that is what is seen of it.)
+        let off = on.iter().filter(|p| p[1].abs() > OFF * length(sub(**p, first.at))).count();
+        // How wide they are spread the way they are spread least on it, beside the other way.
+        let middle = times(on.iter().copied().fold([0.0; 3], add), 1.0 / on.len() as f64);
+        let sum = |f: &dyn Fn(V3) -> f64| on.iter().map(|p| f(sub(*p, middle))).sum::<f64>();
+        let (xx, zz, xz) = (sum(&|d| d[0] * d[0]), sum(&|d| d[2] * d[2]), sum(&|d| d[0] * d[2]));
+        let root = ((xx - zz).powi(2) / 4.0 + xz * xz).sqrt();
+        let narrow = ((xx + zz) / 2.0 - root).max(0.0) < (LINE * LINE) * ((xx + zz) / 2.0 + root);
+        if narrow {
+            return format!(
+                "{said} They are nearly in a line, so how it slopes is not sure: add some beside that line."
+            );
+        }
+        match off {
+            0 => said,
+            n => format!(
+                "The floor goes through {} points, but {n} of them {} above or below it. If what stands on it leans, \
+                 choose others, spread over the floor.",
+                picks.len(),
+                if n == 1 { "lies" } else { "lie" }
+            ),
+        }
     }
 
     /// Says how many things stand in a scene that is gone.
@@ -471,6 +510,7 @@ impl SpliceApp {
                 c.follow = None;
             })
         })?;
+        self.notify("It stands in the scene: drag it, or one of its corners, on the program monitor.");
         Ok(())
     }
 
