@@ -74,6 +74,12 @@ const BETTER: f64 = 0.6;
 /// from a moving camera through a scene with depth it explained 36 % at most, with a bus of 55 % before a
 /// tripod 44 %. A slider with little near by may be asked about as well: the pictures are the same.)
 const PERHAPS: f64 = 0.4;
+/// The same where one explains it that turns as the one that was found and stands in the middle of its way, to
+/// so many pixels of 960: a stiff thing that is most of what is seen for a while is taken for the scene, and
+/// one that only turns is then found nowhere. (Vans and trains before a panned tripod: 27 % and more. Cameras
+/// that move past what is near: 5 to 25 %, and a few up to 30 %.)
+const STANDS: f64 = 0.25;
+const ALIKE: f64 = 3.0;
 /// How much longer and shorter a focal length is held to see whether the pictures say which it is; and
 /// how much worse that has to be ([`World::lens_shows`]: 0 to 1 where nothing says it, 7 where it is
 /// found to 3 %, hundreds in most shots).
@@ -191,6 +197,8 @@ pub(crate) struct Solved {
     /// It goes somewhere, and one that only turns explains much of what is seen as well: what that leaves
     /// over is near and stands still, or is something large that went past a tripod.
     pub tripod: bool,
+    /// How much of what was seen one explains that stands ([`World::stands`]).
+    pub stands: f64,
 }
 
 /// Where the focal length of a moving camera is from.
@@ -803,6 +811,25 @@ impl World {
             }
         }
         on.into_iter().enumerate().skip(1).min_by_key(|n| n.1).unwrap_or((0, usize::MAX))
+    }
+
+    /// How much of all that was seen a camera explains that turns as this one does but stands in the middle
+    /// of its way: 0 to 1.
+    fn stands(&self) -> f64 {
+        let n = self.views.len().max(1) as f64;
+        let middle = self.views.iter().fold([0.0; 3], |sum, v| add(sum, times(v.at, 1.0 / n)));
+        let standing: Vec<View> = self.views.iter().map(|v| View { at: middle, ..*v }).collect();
+        let (mut fit, mut all) = (0, 0);
+        for s in self.spots.iter().filter(|s| s.seen.len() > 2) {
+            all += s.seen.len();
+            let (Some(x), v) = (s.x, &self.views[s.seen[s.seen.len() / 2].view]) else { continue };
+            let Some(p) = v.sees(self.bend, x) else { continue };
+            let far = add(middle, times(v.ray(self.bend, p), 1e6));
+            let sees =
+                |t: &&Sight| standing[t.view].sees(self.bend, far).is_some_and(|p| square(p, t.at) < ALIKE * ALIKE);
+            fit += s.seen.iter().filter(sees).count();
+        }
+        fit as f64 / all.max(1) as f64
     }
 
     /// How much worse a longer and a shorter focal length explain the keys, the one that does better:
@@ -1437,11 +1464,13 @@ pub(crate) fn solve(
         log::debug!("camera: another focal length is worse by {worse:.0}");
         if worse > WORSE { Lens::Sure } else { Lens::Unsure }
     };
+    // (Who says that it moved is not asked.)
+    let asks = |tripod: bool, stands: f64| tripod || wanted.moves.is_none() && stands > STANDS;
     // (Then the file's own word is better than none.)
     if let (Lens::Unsure, Some(focal)) = (lens, wanted.about) {
         let known = Wanted { focal: Some(focal), moves: Some(true), ..wanted };
         match solve(trails, frames, known, goes) {
-            Ok(s) => return Ok(Solved { lens: Lens::File, tripod, ..s }),
+            Ok(s) => return Ok(Solved { lens: Lens::File, tripod: asks(tripod, s.stands), ..s }),
             Err(Refused::Cancelled) => return Err(Refused::Cancelled),
             Err(_) => {}
         }
@@ -1515,7 +1544,10 @@ pub(crate) fn solve(
     if on < LEAST {
         return Err(Refused::Apart(f));
     }
-    Ok(Solved { does: full.does, views: full.views, bend: full.bend, points, error: error * PIXEL, fits, lens, tripod })
+    let stands = if full.does.moves { full.stands() } else { 0.0 };
+    log::debug!("camera: one that stands and turns so explains {stands:.2}, asked {tripod}");
+    let (does, bend, error) = (full.does, full.bend, error * PIXEL);
+    Ok(Solved { does, views: full.views, bend, points, error, fits, lens, tripod: asks(tripod, stands), stands })
 }
 
 /// Measuring a solved camera against the true one.
@@ -1892,7 +1924,7 @@ mod tests {
             s
         };
         // (With the lens known, as it takes much less then, but once.)
-        for (share, focal) in [(0.15, None), (0.45, Some(0.85))] {
+        for (share, focal) in [(0.15, None), (0.45, Some(0.85)), (0.65, Some(0.85))] {
             let van = || {
                 goes_past(
                     cloud(6, 900, [-6.0, -0.8, 6.0], [-1.0, 1.4, 8.0]),
@@ -1908,8 +1940,11 @@ mod tests {
             // Who says which it was is not asked again.
             let s = with(Some(0.85), Some(true), van());
             assert!(s.does.moves && !s.tripod);
-            let s = with(Some(0.85), Some(false), van());
-            assert!(!s.does.moves && !s.tripod && off(&s.views, &path).turn[1] < 0.1);
+            // (Of a van that is most of what is seen, one that only turns explains too little.)
+            if share < 0.5 {
+                let s = with(Some(0.85), Some(false), van());
+                assert!(!s.does.moves && !s.tripod && off(&s.views, &path).turn[1] < 0.1);
+            }
         }
         // People who each go their own way are no reason to move.
         let who = |k: usize| {

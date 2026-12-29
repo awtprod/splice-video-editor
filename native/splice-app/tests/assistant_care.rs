@@ -836,6 +836,7 @@ fn a_question_names_what_lost_its_place() {
     said.extend(script(vec![movie("in-folder.mov", true)]));
     said.extend(script(vec![movie("again.mov", true)]));
     said.extend(script(vec![movie("two.mov", true)]));
+    said.extend(script(vec![("render_queue", json!({ "action": "start" }))]));
     let stand = Stand::start(Form::Claude, said);
     talk_to(&mut app, &stand, Form::Claude);
     // (Whatever else is done at once: to this only the user can agree.)
@@ -872,6 +873,12 @@ fn a_question_names_what_lost_its_place() {
     let asked = asks(&mut h, "once more");
     assert!(!asked.is_empty() && !asked[0].contains("where it was put"), "{asked:?}");
     step_until(&mut h, "the last", |a| a.queue.unfinished() == 0);
+    // One that was left from last time is of the project as it was then: what is lost in it is said.
+    let kept = h.state().queue.jobs.iter().position(|j| j.settings.path.ends_with("again.mov")).unwrap();
+    h.state_mut().queue.jobs[kept].state = splice_app::queue::State::Kept;
+    let asked = asks(&mut h, "and what is left from last time");
+    assert!(names(&asked[0]) && asked[0].contains("again.mov"), "{asked:?}");
+    step_until(&mut h, "what was left", |a| a.queue.unfinished() == 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

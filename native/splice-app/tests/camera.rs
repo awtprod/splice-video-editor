@@ -23,7 +23,8 @@ use splice_app::keymap::Action;
 use splice_app::pin_ui::PinEdit;
 use splice_app::program::Drawn;
 use splice_engine::fonts::{Fonts, fonts, use_fonts};
-use splice_engine::scene::{AWAY, GONE};
+use splice_engine::scene::{ABOVE, AWAY, BENT, GONE};
+use splice_engine::subject::LIKE_THIS;
 use splice_model::camera::{Camera, Lens, Path as Way, Placed, Point, Points, Shot, Stands};
 use splice_model::edit::Edge;
 use splice_model::edit::ops::PlaceMode;
@@ -977,7 +978,6 @@ fn an_export_asks_once_about_what_lost_its_place() {
     use splice_app::dialogs::Dialog;
     use splice_app::export::{ExportSettings, Span};
     use splice_app::standing::in_frames;
-    use splice_engine::subject::LIKE_THIS;
     use splice_model::pin::Pin;
     let _one = serial();
     let Some((mut h, dir, [film, title])) = opened("camera-export", dark, true) else { return };
@@ -1089,6 +1089,9 @@ fn an_export_asks_once_about_what_lost_its_place() {
     assert!(h.state_mut().start_export(s.clone()).unwrap_err().ends_with(LIKE_THIS));
     let e = tool(&mut h, "export_video", json!({ "format": "prores_proxy", "path": s.path })).unwrap_err();
     assert!(e.ends_with(LIKE_THIS), "{e}");
+    // (Of pictures, too.)
+    let e = tool(&mut h, "export_video", json!({ "format": "png", "path": dir.join("stills") })).unwrap_err();
+    assert!(e.ends_with(LIKE_THIS) && !dir.join("stills").exists(), "{e}");
     tool(&mut h, "export_video", json!({ "format": "prores_proxy", "path": s.path, "lost_agreed": true })).unwrap();
     let made = s.path.clone();
     step_until(&mut h, "the export", move |_| made.exists());
@@ -1197,4 +1200,169 @@ fn what_is_rough_is_said_to_be() {
     assert!(warn && text.contains("does not show how long the lens is"), "{text}");
     let (text, warn) = of(&|c| c.lens = Some(Lens::File));
     assert!(!warn && text.contains("the file says so"), "{text}");
+}
+
+/// The dialog's question, line by line, after its button `label` is pressed.
+fn exports(h: &mut App, label: &str) -> Vec<String> {
+    use splice_app::dialogs::Dialog;
+    h.get_by_role_and_label(Role::Button, label).click();
+    (0..3).for_each(|_| h.step());
+    match &h.state().dialog {
+        Some(Dialog::Export(_, Some(e))) => e.lines().map(String::from).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The export's dialog for the frames from In to Out, or for all.
+fn dialog(h: &mut App, file: &Path, marks: Option<(i64, i64)>) {
+    use splice_app::dialogs::Dialog;
+    use splice_app::export::{ExportSettings, Span};
+    if let Some((from, to)) = marks {
+        change(h, |p| p.marks = serde_json::from_value(json!({"in": time(from), "out": time(to)})).ok());
+    }
+    let (mut s, said) = match h.state_mut().dialog.take() {
+        Some(Dialog::Export(s, said)) => (s, said),
+        _ => (Box::new(ExportSettings::new("asked", file.parent().unwrap())), None),
+    };
+    (s.preset, s.path) = ("prores_proxy".into(), file.into());
+    s.span = if marks.is_some() { Span::InOut } else { Span::Whole };
+    h.state_mut().dialog = Some(Dialog::Export(s, said));
+    (0..2).for_each(|_| h.step());
+}
+
+/// Where the shot below has ended and a small copy of it lies above, that covers what stands in the scene: it
+/// is said at the edit, marked, and asked about before an export, with when.
+#[test]
+fn a_copy_of_the_shot_above_is_said_to_cover_what_stands_in_it() {
+    let _one = serial();
+    let Some((mut h, dir, [film, title])) = opened("camera-above", dark, true) else { return };
+    let place = json!({ "clip": title, "scene": film, "at": 0, "x": 50, "y": 50, "stands": "facing" });
+    tool(&mut h, "place_in_scene", place).unwrap();
+    change(&mut h, |p| {
+        let mut b = (**p.clip(&film).unwrap()).clone();
+        (b.id, b.start, b.duration, b.link_group) = ("copy".into(), time(24), time(24), None);
+        b.source_in += time(24);
+        b.transform = Some(serde_json::from_value(json!({"scale": 25, "x": 30, "y": -30})).unwrap());
+        b.track = serde_json::from_value(json!(7)).unwrap();
+        p.clips.push(Arc::new(b));
+    });
+    assert_eq!(marks(&h, &title), Vec::<String>::new());
+    run(&mut h, Command::Trim { id: film, edge: Edge::End, at: time(24), ripple: false, linked: false });
+    assert!(says(&h).contains(ABOVE), "{}", says(&h));
+    assert_eq!(marks(&h, &title), [ABOVE]);
+    dialog(&mut h, &dir.join("above.mov"), None);
+    let asked = exports(&mut h, "Export");
+    assert_eq!(asked, [format!("“Here” on V4: {ABOVE} (from 01:00:01:00 to 01:00:02:00)."), LIKE_THIS.into()]);
+    assert!(h.state().export.is_none());
+}
+
+/// Every line says when, and a yes is to that: where a wider range shows the same for longer, another thing of
+/// the same name, or another reason, it is asked again, and what is new comes first.
+#[test]
+fn a_wider_range_is_asked_about_again() {
+    let _one = serial();
+    let Some((mut h, dir, [film, title])) = opened("camera-wider", dark, true) else { return };
+    let place = json!({ "clip": title, "scene": film, "at": 0, "x": 50, "y": 50, "stands": "facing" });
+    tool(&mut h, "place_in_scene", place).unwrap();
+    let whole = h.state().doc.project().to_project();
+    let file = dir.join("wider.mov");
+    // The shot is there from frame 12 to 30 only.
+    change(&mut h, |p| {
+        let mut c = of(p, &film);
+        c.source_in += time(12);
+        (c.start, c.duration) = (time(12), time(18));
+    });
+    dialog(&mut h, &file, Some((0, 9)));
+    let asked = exports(&mut h, "Export");
+    assert_eq!(asked, [format!("“Here” on V4: {AWAY} (from 01:00:00:00 to 01:00:00:09)."), LIKE_THIS.into()]);
+    dialog(&mut h, &file, None);
+    let asked = exports(&mut h, "Export like this");
+    assert!(h.state().export.is_none(), "it is so for longer now");
+    let when = "(from 01:00:00:00 to 01:00:00:12 and from 01:00:01:06 to 01:00:02:00)";
+    assert_eq!(asked, [format!("“Here” on V4: {AWAY} {when}."), LIKE_THIS.into()]);
+
+    // Two of one name, whose scene is gone; and nine more, of which the new ones are named first.
+    let twice = |p: &mut splice_model::Project| {
+        *p = whole.clone();
+        of(p, &film).camera = None;
+        of(p, &title).duration = time(9);
+        for i in 0..8i64 {
+            let mut b = (**p.clip(&title).unwrap()).clone();
+            (b.id, b.start, b.duration) = (format!("t{i}").into(), time(12 + 4 * i), time(4));
+            p.clips.push(Arc::new(b));
+        }
+    };
+    change(&mut h, twice);
+    dialog(&mut h, &file, Some((0, 9)));
+    assert_eq!(exports(&mut h, "Export").len(), 2);
+    dialog(&mut h, &file, None);
+    let asked = exports(&mut h, "Export like this");
+    assert!(h.state().export.is_none() && asked.len() == 8, "{asked:?}");
+    assert!(asked[0].contains("(from 01:00:00:12 to 01:00:00:16)") && asked[6] == "And 3 more.", "{asked:?}");
+
+    // Two reasons at once, each with its time: the footage is pinned, and ends.
+    let pin = splice_model::pin::Pin { x1: Some(20.0), y1: Some(10.0), ..Default::default() };
+    // (As an older file may have it.)
+    let mut p = whole.clone();
+    {
+        let mut c = of(&mut p, &film);
+        (c.duration, c.corner_pin) = (time(24), Some(pin));
+    }
+    h.state_mut().doc.editor.replace_current(splice_model::ValidProject::check(p).unwrap());
+    settle(&mut h);
+    let asked = splice_app::standing::in_frames(h.state().doc.project(), (6, 48));
+    assert!(asked.len() == 2, "{asked:?}");
+    assert!(asked[0].contains(BENT) && asked[0].ends_with("(from 01:00:00:06 to 01:00:01:00)."), "{asked:?}");
+    assert!(asked[1].contains(AWAY) && asked[1].ends_with("(from 01:00:01:00 to 01:00:02:00)."), "{asked:?}");
+}
+
+/// The list looks into everything the export draws: a sequence that is an angle of a multicam clip, and what a
+/// dissolve shows of one from beyond the cut.
+#[test]
+fn the_list_looks_into_angles_and_dissolves() {
+    use splice_app::standing::in_frames;
+    let _one = serial();
+    let Some((mut h, _dir, [film, title])) = opened("camera-angles", dark, true) else { return };
+    let media = clip(&h, &film).media_id.unwrap();
+    let pin = splice_model::pin::Pin { x1: Some(150.0), y1: Some(150.0), ..Default::default() };
+    // The title's corners cross from frame 24 of the sequence on.
+    change(&mut h, |p| {
+        let mut c = of(p, &title);
+        (c.start, c.duration, c.corner_pin) = (time(24), time(24), Some(pin.clone()));
+    });
+    run(&mut h, Command::Select(vec![film.clone(), title.clone()], SelectMode::Replace));
+    run(&mut h, Command::Nest("Inner".into()));
+    let nested = h.state().doc.project().to_project();
+    let nest = nested.media.iter().find(|m| m.nested_project.is_some()).unwrap().id.clone();
+    let asks = |h: &App, frames| in_frames(h.state().doc.project(), frames);
+    assert_eq!((asks(&h, (0, 24)).len(), asks(&h, (0, 25)).len(), asks(&h, (0, 48)).len()), (0, 1, 1));
+
+    let (by, sound) = (splice_app::multicam::SyncBy::InPoints, splice_model::schema::AudioMode::Camera1);
+    let cam = h.state_mut().create_multicam(&[nest, media], by, sound, None).unwrap();
+    for (angle, lines) in [(0u8, 1), (1, 0)] {
+        change(&mut h, |p| {
+            let at = p.clips.iter().position(|c| c.kind == ClipKind::Video).unwrap();
+            let mut c = p.clips.make_mut(at);
+            (c.media_id, c.multicam_angle) = (Some(cam.clone()), Some(angle));
+        });
+        let asked = asks(&h, (0, 48));
+        assert!(asked.len() == lines && asked.iter().all(|l| l.contains("cross")), "angle {angle}: {asked:?}");
+    }
+
+    // The sequence is cut at its frame 20 and dissolves into another part of it until its frame 32.
+    let mut two = nested;
+    let at = two.clips.iter().position(|c| c.kind == ClipKind::Video).unwrap();
+    let mut a = (*two.clips[at]).clone();
+    (a.duration, a.link_group) = (time(20), None);
+    let mut b = Clip { id: "b".into(), start: time(20), duration: time(12), source_in: Time::ZERO, ..a.clone() };
+    two.clips = splice_model::clips::Clips::from_vec(vec![Arc::new(a.clone()), Arc::new(b.clone())]);
+    change(&mut h, |p| *p = two.clone());
+    assert_eq!(asks(&h, (0, 32)), Vec::<String>::new());
+    (b.transition, b.transition_duration) = (Some(splice_model::schema::Transition::Dissolve), Some(time(12)));
+    two.clips = splice_model::clips::Clips::from_vec(vec![Arc::new(a), Arc::new(b)]);
+    change(&mut h, |p| *p = two.clone());
+    let asked = asks(&h, (0, 32));
+    // (In the sequence's own time.)
+    assert!(asked.len() == 1 && asked[0].contains("from 01:00:01:00 to 01:00:01:08"), "{asked:?}");
+    assert_eq!(asks(&h, (0, 24)), Vec::<String>::new());
 }

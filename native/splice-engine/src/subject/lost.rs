@@ -283,7 +283,7 @@ fn files(m: &Media) -> Films {
     Films { any: files.is_empty(), files }
 }
 
-/// What of it the user is told: the clips and in which frames. (What the mask is for may be the other way
+/// What of it the user is told, a line for each clip: in which frames. (What the mask is for may be the other way
 /// round, a blurred background or a title behind the thing: it is said that something may be seen.)
 pub fn told(all: &[Uncovered]) -> String {
     let one = |u: &Uncovered| {
@@ -300,7 +300,7 @@ pub fn told(all: &[Uncovered]) -> String {
             said.push(s)
         }
     });
-    said.join(" ")
+    said.join("\n")
 }
 
 /// How an export's question ends, when that is all that holds it up.
@@ -313,8 +313,8 @@ pub const ASKED_THEN: &str = "When that is there, this will be asked about:";
 pub(crate) fn asked(why: Result<(), String>, project: &Project, maps: &Maps, frames: (i64, i64)) -> Result<(), String> {
     match (why, told(&uncovered(project, maps, frames))) {
         (why, said) if said.is_empty() => why,
-        (Ok(()), said) => Err(format!("{said} {LIKE_THIS}")),
-        (Err(why), said) => Err(format!("{why} {ASKED_THEN} {said}")),
+        (Ok(()), said) => Err(format!("{said}\n{LIKE_THIS}")),
+        (Err(why), said) => Err(format!("{why}\n{ASKED_THEN}\n{said}")),
     }
 }
 

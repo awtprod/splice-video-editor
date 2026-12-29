@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use splice_model::camera::{Camera, Placed, Shot, bent, footage_of, moments, pieces, through_lens};
+use splice_model::camera::{Camera, Placed, Shot, bent, footage_of, pieces, through_lens};
 use splice_model::schema::{Clip, ClipKind, Media};
 use splice_model::space::{M3, apply, product};
 use splice_model::{ClipId, MediaId, Project, Time};
@@ -28,6 +28,9 @@ pub const AWAY: &str = "the clip whose scene this stands in is not on the timeli
 /// The same, where the camera was not tracked.
 pub const UNKNOWN: &str = "the camera of the scene this stands in was not tracked at this time: it stands still here. \
     Track the whole clip";
+/// Why it may not be seen.
+pub const ABOVE: &str = "the shot this stands in the scene of is there only above it at this time, and covers it: put \
+    this on a track above that, or the shot on one below";
 /// Why it is beside its place.
 pub const BENT: &str = "the clip whose scene this stands in has its corners pinned or stands in a scene itself: this \
     does not go along with that";
@@ -110,14 +113,55 @@ fn whose<'a>(
     let (first, stop) = shown.frames;
     let at = frame.clamp(first, (stop - 1).max(first));
     let time = shown.source(at);
-    let says = if at != frame {
-        Some(AWAY)
-    } else if !camera.knows(time.0) {
-        Some(UNKNOWN)
-    } else {
-        bent(clip).then_some(BENT)
-    };
+    let says = says(p, pieces, c, clip, (frame, at != frame), camera.knows(time.0));
     Ok((Whose { clip, camera, shown, media, at, time }, says))
+}
+
+/// What is to be said of clip `c` at a frame at which it stands in the scene of `clip`. `away`: that is not
+/// there then. `knows`: its camera was measured then.
+fn says(
+    p: &Project,
+    pieces: &[&Arc<Clip>],
+    c: &Clip,
+    clip: &Clip,
+    (frame, away): (i64, bool),
+    knows: bool,
+) -> Option<&'static str> {
+    match () {
+        () if away => Some(AWAY),
+        () if covers(p, pieces, c, clip, p.frame_rate.frames(frame)) => Some(ABOVE),
+        () if !knows => Some(UNKNOWN),
+        () => bent(clip).then_some(BENT),
+    }
+}
+
+/// Whether the shot covers what stands in its scene, at this time of the timeline: it is above that. (Somebody
+/// cut out of the shot is in front on purpose, unless the cut-out lies elsewhere than the shot below does: then
+/// it takes with it what stood there.)
+fn covers(p: &Project, pieces: &[&Arc<Clip>], c: &Clip, shot: &Clip, time: Time) -> bool {
+    if shot.track.index() <= c.track.index() || !shot.is_enabled() || p.track_hidden(&shot.kind, shot.track) {
+        return false;
+    }
+    let lies = |c: &Clip| {
+        let last = (c.end() - p.frame_rate.frame()).max(c.start);
+        let t = plan::transform_at(c, (time.clamp(c.start, last) - c.start).as_secs_f64());
+        [t.scale * 100.0, t.x, t.y, t.rotation]
+    };
+    let own = lies(shot);
+    let alike = |o: &&&Arc<Clip>| lies(o).iter().zip(own).all(|(a, b)| (a - b).abs() < 2.0);
+    let mut below = pieces.iter().filter(|o| o.track.index() < c.track.index()).peekable();
+    !(is_cut_out(shot) && (below.peek().is_none() || below.any(|o| alike(&o))))
+}
+
+/// Whether only a part of a clip's picture is drawn: by a mask, a key, or how it is laid over what is below.
+fn is_cut_out(c: &Clip) -> bool {
+    let effects = c.effects.as_ref().filter(|e| e.bypass != Some(true));
+    let own = effects.is_some_and(|e| {
+        let blends = e.blend.as_ref().is_some_and(|b| b != "normal");
+        let mut masks = e.masks.iter().flatten();
+        blends || e.key.as_ref().is_some_and(|k| k.enabled != Some(false)) || masks.any(|m| m.enabled != Some(false))
+    });
+    own || c.finish.as_ref().is_some_and(|f| f.luma_key.is_some())
 }
 
 /// The scene clip `c` stands in at timeline `time`, and what is to be said of it.
@@ -140,26 +184,50 @@ pub(crate) fn plan(p: &Project, c: &Clip, time: Time) -> (Option<ScenePlan>, Opt
     (Some(plan), says)
 }
 
-/// What is to be said of clip `c`'s place in a scene, over all the time it is on the timeline: the
-/// first of [`GONE`], [`BENT`], [`AWAY`] and [`UNKNOWN`] that is so at one of its frames.
-pub fn lost(p: &Project, c: &Clip) -> Option<&'static str> {
-    lost_within(p, c, (Time::ZERO, Time::MAX))
+/// What is to be said of clip `c`'s place in a scene, over all the time it is on the timeline: each of
+/// [`GONE`], [`BENT`], [`AWAY`], [`ABOVE`] and [`UNKNOWN`] that is so at one of its frames.
+pub fn lost(p: &Project, c: &Clip) -> Vec<&'static str> {
+    lost_within(p, c, crate::maps::spans(p, c)).into_iter().map(|l| l.0).collect()
 }
 
-/// The same for what is shown of it from one time of the timeline up to another.
-pub fn lost_within(p: &Project, c: &Clip, (from, to): (Time, Time)) -> Option<&'static str> {
-    let pieces = pieces(p, &c.placed.as_ref()?.camera);
-    let last = p.frame_rate.frame();
-    let (from, to) = (from.max(c.start), to.min(c.end()));
-    if from >= to {
-        return None;
+/// The same for these of its timeline frames (the last not included), and when each is so.
+pub fn lost_within(p: &Project, c: &Clip, (first, stop): (i64, i64)) -> Vec<(&'static str, Vec<(Time, Time)>)> {
+    let Some(placed) = c.placed.as_ref().filter(|_| first < stop) else { return Vec::new() };
+    let rate = p.frame_rate;
+    let pieces = pieces(p, &placed.camera);
+    let shown: Vec<_> = pieces.iter().map(|f| Some((f.camera.as_ref()?, Shown::of(p, &f.id).ok()?.0))).collect();
+    // (What is said changes only where a piece begins or ends, or what was measured of it does.)
+    let mut frames = vec![first];
+    for (f, s) in pieces.iter().zip(&shown) {
+        let mut near = vec![rate.frame_round(f.start), rate.frame_round(f.end())];
+        if let Some((camera, s)) = s {
+            near.extend([s.frames.0, s.frames.1]);
+            near.extend(camera.measured().map(|t| s.frame_at(t)));
+        }
+        frames.extend(near.into_iter().flat_map(|f| f - 1..=f + 1).filter(|f| first < *f && *f < stop));
     }
-    // (What a camera knows is one stretch: known at both ends, it is known between them.)
-    let ends = [from, (to - last).max(from)];
-    let inside = moments(p, c, &pieces).into_iter().filter(|t| ends[0] < *t && *t < ends[1]);
-    let says = |t| whose(p, &pieces, c, t).map_or_else(Some, |w| w.1);
-    let all: Vec<_> = ends.into_iter().chain(inside).filter_map(says).collect();
-    [GONE, BENT, AWAY, UNKNOWN].into_iter().find(|w| all.contains(w))
+    frames.sort_unstable();
+    frames.dedup();
+    let says_at = |frame: i64| {
+        let Some(clip) = footage_of(p, &pieces, Some(c), rate.frames(frame)) else { return Some(GONE) };
+        let of = pieces.iter().position(|f| Arc::ptr_eq(f, clip)).and_then(|i| shown[i].as_ref());
+        let Some((camera, shown)) = of else { return Some(GONE) };
+        let at = frame.clamp(shown.frames.0, (shown.frames.1 - 1).max(shown.frames.0));
+        says(p, &pieces, c, clip, (frame, at != frame), camera.knows(shown.source(at).0))
+    };
+    let mut out: Vec<(&'static str, Vec<(Time, Time)>)> =
+        [GONE, BENT, AWAY, ABOVE, UNKNOWN].map(|w| (w, Vec::new())).into();
+    for (i, frame) in frames.iter().enumerate() {
+        let (from, to) = (rate.frames(*frame), rate.frames(frames.get(i + 1).copied().unwrap_or(stop)));
+        let Some(why) = says_at(*frame) else { continue };
+        let Some((_, when)) = out.iter_mut().find(|l| l.0 == why) else { continue };
+        match when.last_mut() {
+            Some(l) if l.1 == from => l.1 = to,
+            _ => when.push((from, to)),
+        }
+    }
+    out.retain(|l| !l.1.is_empty());
+    out
 }
 
 /// When clip `c`'s corners give no picture ([`FOLDED`]): from and to, in its own time.
@@ -175,7 +243,8 @@ pub fn folded(p: &Project, c: &Clip) -> Vec<(Time, Time)> {
         ordered(&list.into_iter().flatten().map(Point::of).collect::<Vec<_>>())
     });
     let rate = p.frame_rate;
-    let (first, stop) = (rate.frame_ceil(c.start), rate.frame_ceil(c.end()));
+    // (With the frames of its transitions: there its corners are as at its ends, or go on.)
+    let (first, stop) = crate::maps::spans(p, c);
     let moves = keys.iter().any(|k| !k.is_empty());
     let mut next = [0usize; 8];
     let mut out: Vec<(Time, Time)> = Vec::new();
@@ -191,7 +260,7 @@ pub fn folded(p: &Project, c: &Clip) -> Vec<(Time, Time)> {
             curve_value_ordered(&k[*n..k.len().min(*n + 2)], t, still[i])
         });
         let gives = pin::onto(&pin::corners(&values)).is_some();
-        let end = if moves { local + rate.frame() } else { c.duration };
+        let end = if moves { local + rate.frame() } else { rate.frames(stop) - c.start };
         match out.last_mut() {
             _ if gives => {}
             Some(l) if l.1 == local => l.1 = end,

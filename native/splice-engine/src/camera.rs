@@ -449,7 +449,8 @@ mod tests {
         for (moves, zooms, tripod) in [(true, false, true), (true, true, false), (false, false, false)] {
             let does = solver::Does { moves, zooms };
             let (views, lens) = (vec![view; 3], solver::Lens::Sure);
-            let s = Solved { does, views, bend: 0.0, points: Vec::new(), error: 0.0, fits: 1.0, lens, tripod };
+            let s =
+                Solved { does, views, bend: 0.0, points: Vec::new(), error: 0.0, fits: 1.0, lens, tripod, stands: 0.0 };
             let c = camera(&s, &[], "f".into(), 1920, 1.8, &|f| f as i64 * 40_000).unwrap();
             assert_eq!((c.moves(), c.zooms.is_some(), c.tripod.is_some()), (moves, zooms, tripod));
         }

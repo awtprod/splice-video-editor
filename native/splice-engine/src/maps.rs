@@ -1275,9 +1275,14 @@ pub(crate) fn planned(project: &Project) -> Cow<'_, Project> {
 
 /// The clips of a [`planned`] sequence that are drawn between these frames. Whoever looks into the sequences
 /// that are nested goes by this, so that nobody forgets one that is an angle or has a subclip.
-pub(crate) fn drawn(planned: &Project, (first, stop): (i64, i64)) -> impl Iterator<Item = Drawn<'_>> {
+pub(crate) fn drawn(planned: &Project, frames: (i64, i64)) -> impl Iterator<Item = Drawn<'_>> {
+    on_screen(planned, frames).filter(|d| d.clip.kind == ClipKind::Video)
+}
+
+/// The same with the titles.
+fn on_screen(planned: &Project, (first, stop): (i64, i64)) -> impl Iterator<Item = Drawn<'_>> {
     planned.clips.iter().filter_map(move |c| {
-        let shown = c.kind == ClipKind::Video && c.is_enabled() && !planned.track_hidden(&c.kind, c.track);
+        let shown = c.kind != ClipKind::Audio && c.is_enabled() && !planned.track_hidden(&c.kind, c.track);
         let frames = shown.then(|| spans(planned, c)).filter(|f| f.0 < stop && f.1 > first)?;
         let media = c.media_id.as_deref().and_then(|m| planned.media_by_id(m));
         let plays = match media.and_then(|m| plan::root_media(planned, m).ok()) {
@@ -1295,9 +1300,37 @@ pub(crate) fn drawn(planned: &Project, (first, stop): (i64, i64)) -> impl Iterat
     })
 }
 
+/// What is told of each clip that is seen: its sequence, itself, and which of its frames.
+pub type Seer<'a> = &'a mut dyn FnMut(&Project, &Clip, (i64, i64));
+
+/// Everything that is seen between these frames, the titles too, and what is seen of the sequences in it while
+/// they are: `f` is given the sequence as it is [`planned`], the clip, and which of the clip's frames.
+pub fn each_seen(project: &Project, (first, stop): (i64, i64), f: Seer<'_>) {
+    let planned = planned(project);
+    for d in on_screen(&planned, (first, stop)) {
+        let c = d.clip;
+        let (first, stop) = (d.frames.0.max(first), d.frames.1.min(stop));
+        f(&planned, c, (first, stop));
+        let media = c.media_id.as_deref().and_then(|m| planned.media_by_id(m));
+        let (Plays::Nest(child), Some(Ok((root, into)))) = (d.plays, media.map(|m| plan::root_media(&planned, m)))
+        else {
+            continue;
+        };
+        let at = |frame: i64| {
+            let (t, pick) = plan::source_at(c, plan::lead(c), planned.frame_rate.frames(frame));
+            crate::nest::nested_frame(root, child, t + into, pick)
+        };
+        // (A clip goes one way all along.)
+        let (a, b) = (at(first), at(stop - 1));
+        each_seen(child, (a.min(b), a.max(b) + 1), f);
+    }
+}
+
 /// The timeline frames of a clip, its transitions' included.
-pub(crate) fn spans(project: &Project, c: &Clip) -> (i64, i64) {
-    let (rate, (lead, tail)) = (project.frame_rate, plan::lead_and_tail(project, c));
+pub fn spans(project: &Project, c: &Clip) -> (i64, i64) {
+    let titled = c.kind == ClipKind::Title;
+    let (lead, tail) = if titled { (Time::ZERO, Time::ZERO) } else { plan::lead_and_tail(project, c) };
+    let rate = project.frame_rate;
     (rate.frame_ceil(c.start - lead), rate.frame_ceil(c.end() + tail))
 }
 

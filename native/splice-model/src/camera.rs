@@ -378,10 +378,21 @@ impl Camera {
 
     /// Whether the frame shown at `time` was measured.
     pub fn knows(&self, time: Time) -> bool {
+        let [from, to] = self.known();
+        (from..=to).contains(&micros(time))
+    }
+
+    /// The first and the last time at which it was, µs.
+    fn known(&self) -> [i64; 2] {
         let list = self.path.list();
-        let (t, last) = (micros(time), list.len() - 1);
+        let last = list.len() - 1;
         let frame = if last > 0 { (list[last].time - list[0].time) / last as i64 } else { 100_000 };
-        t >= list[0].time - 2 && t <= list[last].time + frame * 3 / 2
+        [list[0].time - 2, list[last].time + frame * 3 / 2]
+    }
+
+    /// The same as times of the file.
+    pub fn measured(&self) -> [Time; 2] {
+        self.known().map(Time::from_micros_approx)
     }
 
     /// The points seen at `time`: which they are and where in the picture, fractions.
@@ -554,7 +565,7 @@ pub fn bent(c: &Clip) -> bool {
 
 /// The times (frames' own) at which something else may be true of the scene clip `c` is placed in, of
 /// which these are the `pieces`: its first and last frame, and where one of them begins or ends.
-pub fn moments(p: &Project, c: &Clip, pieces: &[&Arc<Clip>]) -> Vec<Time> {
+fn moments(p: &Project, c: &Clip, pieces: &[&Arc<Clip>]) -> Vec<Time> {
     let last = p.frame_rate.frame();
     let ends = pieces.iter().filter(|f| f.start <= c.end() && c.start <= f.end());
     let ends = ends.flat_map(|f| [f.start - last, f.start, f.end() - last, f.end()]);

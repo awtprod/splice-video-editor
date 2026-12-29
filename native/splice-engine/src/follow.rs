@@ -120,14 +120,15 @@ fn piece(p: &Project, f: &Follow, frame: i64) -> Option<Piece> {
 /// timeline then: from and to, in order. (Empty too when that is gone for good.)
 pub fn still(p: &Project, c: &Clip, f: &Follow) -> Vec<(Time, Time)> {
     let rate = p.frame_rate;
-    let (first, stop) = (rate.frame_ceil(c.start), rate.frame_ceil(c.end()));
+    let (first, stop) = crate::maps::spans(p, c);
+    let (from, to) = (rate.frames(first).min(c.start), rate.frames(stop).max(c.end()));
     let Some(own) = p.clip(&f.clip) else { return Vec::new() };
-    // (Nearly always it is there all along; this is asked at every redraw.)
-    if own.start <= c.start && c.end() <= own.end() {
+    // (Nearly always it is there all along.)
+    if own.start <= from && to <= own.end() {
         return Vec::new();
     }
     let Some(named) = piece_with(p, own, f.target(), first) else { return Vec::new() };
-    let other = others(p, f, own, |o| about(o, c.start, c.end())).filter_map(|(c, t)| piece_with(p, c, t, first));
+    let other = others(p, f, own, |o| about(o, from, to)).filter_map(|(c, t)| piece_with(p, c, t, first));
     let mut there: Vec<(i64, i64)> = std::iter::once(named).chain(other).map(|p| p.shown.frames).collect();
     there.sort_unstable();
     let mut out = Vec::new();

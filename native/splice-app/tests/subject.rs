@@ -969,6 +969,9 @@ fn what_was_lost_and_what_lost_its_place_are_one_question() {
     change(&mut h, &clip, hides(true));
     click(&mut h, "Export");
     assert!(both(&said(&h)), "{}", said(&h));
+    // (A line for each, and the question by itself.)
+    let why = said(&h);
+    assert!(why.lines().count() == 5 && why.lines().all(|l| h.query_by_label(l).is_some()), "{why}");
     shoot(&mut h, "subject-20-one-question");
     // Something else crosses its corners before the yes: that is new, and what the mask lost is agreed to.
     change(&mut h, &titles[0], json!({ "cornerPin": { "x1": 150, "y1": 150 } }));

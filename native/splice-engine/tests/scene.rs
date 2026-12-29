@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use splice_engine::plan::{Content, FramePlan, Strictness, plan_frame};
-use splice_engine::scene::{AWAY, BENT, FOLDED, GONE, UNKNOWN, folded, footage_maps, lost, rests};
+use splice_engine::scene::{ABOVE, AWAY, BENT, FOLDED, GONE, UNKNOWN, folded, footage_maps, lost, lost_within, rests};
 use splice_engine::stabilize::{self, Motion, Store};
 use splice_engine::{Engine, EngineOptions, track};
 use splice_model::camera::{Camera, Path, Placed, Point, Points, Shot};
@@ -493,10 +493,10 @@ fn footage_that_is_pinned_is_said_and_another_copy_is_taken() {
     change(&mut pinned, "d", |c| c.corner_pin = Some(pin.clone()));
     let (got, said) = red(&mut e, &gpu, &pinned, 20, 1, monitor);
     near(got, truth(&stands(), 32, WHOLE), "not on the pinned one");
-    assert!(said.is_empty() && lost(&pinned, pinned.clip("t").unwrap()).is_none(), "{said:?}");
+    assert!(said.is_empty() && lost(&pinned, pinned.clip("t").unwrap()).is_empty(), "{said:?}");
     change(&mut pinned, "c", |c| c.corner_pin = Some(pin));
     assert_eq!(red(&mut e, &gpu, &pinned, 20, 1, monitor).1, [BENT]);
-    assert_eq!(lost(&pinned, pinned.clip("t").unwrap()), Some(BENT));
+    assert_eq!(lost(&pinned, pinned.clip("t").unwrap()), [BENT]);
 }
 
 /// A frame, the clip the thing stands in the scene of there, and what is said of it.
@@ -509,6 +509,11 @@ fn a_thing_stands_in_the_copy_that_lies_below_it() {
     let small = json!({"transform": {"scale": 25, "x": 30, "y": 30}});
     let pinned = json!({"cornerPin": {"x1": 5}});
     let off = json!({"enabled": false});
+    let mask = json!({"effects": {"masks": [{"shape": "ellipse"}]}});
+    let mask_off = json!({"effects": {"masks": [{"shape": "ellipse", "enabled": false}], "blend": "normal"}});
+    let key = json!({"effects": {"key": {"color": "#00ff00"}}});
+    let small_mask = json!({"effects": mask["effects"], "transform": small["transform"]});
+    let dissolve = json!({"transition": "dissolve", "transitionDuration": 0.5, "transitionBefore": 0.25});
     // A copy: name, track, start and end in frames, and what else is so of it. The thing is on track 5, from
     // frame 0 to 48.
     type Copy<'a> = (&'a str, u16, i64, i64, Value);
@@ -562,11 +567,33 @@ fn a_thing_stands_in_the_copy_that_lies_below_it() {
             &[(20, "v1", Some(BENT))],
         ),
         // (The person cut out of a shot, in front of what stands behind them, on another background.)
-        ("only above", vec![("v7", 7, 0, 48, none())], &[(20, "v7", None)]),
+        ("only a cut-out above", vec![("v7", 7, 0, 48, mask.clone())], &[(20, "v7", None)]),
         (
-            "below first, then above",
-            vec![("v1", 1, 0, 24, none()), ("v7", 7, 24, 48, none())],
+            "below first, then a cut-out above",
+            vec![("v1", 1, 0, 24, none()), ("v7", 7, 24, 48, key.clone())],
             &[(20, "v1", None), (30, "v7", None)],
+        ),
+        (
+            "below first, then a cut-out in a corner above",
+            vec![("v1", 1, 0, 24, none()), ("v7", 7, 24, 48, small_mask)],
+            &[(20, "v1", None), (24, "v7", Some(ABOVE)), (47, "v7", Some(ABOVE))],
+        ),
+        (
+            "only above, and nothing cut out",
+            vec![("v7", 7, 0, 48, mask_off)],
+            &[(0, "v7", Some(ABOVE)), (20, "v7", Some(ABOVE))],
+        ),
+        (
+            "below first, then a small one above",
+            vec![("v1", 1, 0, 24, none()), ("v7", 7, 0, 40, small.clone())],
+            &[(23, "v1", None), (24, "v7", Some(ABOVE)), (39, "v7", Some(ABOVE)), (40, "v7", Some(AWAY))],
+        ),
+        ("only above, switched off", vec![("v7", 7, 0, 48, off.clone())], &[(20, "v7", None)]),
+        ("tracked in part", vec![("v1", 1, 0, 48, json!({"in": 1.5}))], &[(20, "v1", None), (40, "v1", Some(UNKNOWN))]),
+        (
+            "a dissolve into it",
+            vec![("v0", 1, 0, 24, json!({"camera": null})), ("v1", 1, 24, 48, dissolve)],
+            &[(17, "v1", Some(AWAY)), (18, "v1", None), (24, "v1", None)],
         ),
         (
             "cut in two, the rest of it pinned",
@@ -576,7 +603,7 @@ fn a_thing_stands_in_the_copy_that_lies_below_it() {
         (
             "shorter than the thing, a copy above later",
             vec![("v1", 1, 0, 24, none()), ("v7", 7, 36, 48, none())],
-            &[(20, "v1", None), (25, "v1", Some(AWAY)), (34, "v7", Some(AWAY)), (40, "v7", None)],
+            &[(20, "v1", None), (25, "v1", Some(AWAY)), (34, "v7", Some(AWAY)), (40, "v7", Some(ABOVE))],
         ),
     ];
     let t = |frame: i64| frame as f64 / 24.0;
@@ -585,7 +612,9 @@ fn a_thing_stands_in_the_copy_that_lies_below_it() {
         let clip = |(id, track, from, to, own): &Copy| {
             let mut c = json!({"id": id, "mediaId": "m", "type": "video", "track": track, "start": t(*from),
                 "duration": t(to - from), "in": 0.5, "camera": camera});
-            c.as_object_mut().unwrap().extend(own.as_object().unwrap().clone());
+            let of = c.as_object_mut().unwrap();
+            of.extend(own.as_object().unwrap().clone());
+            of.retain(|_, v| !v.is_null());
             c
         };
         let mut clips: Vec<Value> = copies.iter().map(clip).collect();
@@ -618,9 +647,7 @@ fn a_thing_stands_in_the_copy_that_lies_below_it() {
             let says: Vec<String> = plan.notices.iter().map(|n| n.kind.text()).collect();
             (stood(inside).0, says)
         };
-        let mut all = Vec::new();
         for (frame, on, says) in want {
-            all.extend(*says);
             let got = stood(&plan_frame(&inner, *frame, Strictness::Export).unwrap());
             println!("{what}, frame {frame}: {got:?}");
             assert_eq!(got.0, *on, "{what}, frame {frame}");
@@ -635,9 +662,18 @@ fn a_thing_stands_in_the_copy_that_lies_below_it() {
                 );
             }
         }
-        // Over all of it: what is said at one frame at least.
-        let whole = lost(&inner, inner.clip("t").unwrap());
-        assert_eq!(whole, [BENT, AWAY].into_iter().find(|w| all.contains(w)), "{what}");
+        // Over all of it, and over a part: each frame has what is said there, and nothing else is said.
+        let thing = inner.clip("t").unwrap();
+        let each: Vec<_> = (0..48).map(|f| stood(&plan_frame(&inner, f, Strictness::Export).unwrap()).1).collect();
+        for part in [0..48, 10..30, 24..25] {
+            let said = lost_within(&inner, thing, (part.start, part.end));
+            for f in 0..48 {
+                let (at, end) = (inner.frame_rate.frames(f), inner.frame_rate.frames(f + 1));
+                let then = said.iter().filter(|l| l.1.iter().any(|w| w.0 <= at && end <= w.1)).map(|l| l.0);
+                let want = if part.contains(&f) { each[f as usize].clone() } else { Vec::new() };
+                assert_eq!(then.collect::<Vec<_>>(), want, "{what}, frame {f} of {part:?}: {said:?}");
+            }
+        }
     }
 }
 

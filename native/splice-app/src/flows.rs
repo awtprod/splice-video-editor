@@ -19,6 +19,24 @@ use crate::theme;
 const REPLACE_IT: &str = "already exists. Replace it?";
 const GO_ON: &str = "Go on?";
 
+/// Why an export has not begun, each line by itself; what is asked at the end is no warning.
+fn question(ui: &mut egui::Ui, why: &str) {
+    let (first, last) = why.rsplit_once('\n').filter(|w| w.1 == splice_engine::subject::LIKE_THIS).unwrap_or((why, ""));
+    let lines = |ui: &mut egui::Ui| {
+        for line in first.lines() {
+            ui.colored_label(theme::WARN, line);
+        }
+    };
+    // (Only a long list scrolls: with it the dialog takes some frames to find its size.)
+    match first.lines().count() > 10 {
+        true => _ = egui::ScrollArea::vertical().id_salt("why").max_height(300.0).show(ui, lines),
+        false => lines(ui),
+    }
+    if !last.is_empty() {
+        ui.label(RichText::new(last).strong());
+    }
+}
+
 impl SpliceApp {
     /// Where exports and turnovers go by default: the project's folder, the last folder, home.
     pub(crate) fn delivery_folder(&self) -> PathBuf {
@@ -489,7 +507,7 @@ impl SpliceApp {
                         *keep = false;
                     }
                     if let Some(e) = &error {
-                        ui.colored_label(theme::WARN, e);
+                        question(ui, e);
                     }
                     let mut retry = false;
                     if !s.caption_asked.is_empty() {
