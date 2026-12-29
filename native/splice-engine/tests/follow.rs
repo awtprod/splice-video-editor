@@ -354,8 +354,6 @@ fn baked_to_keyframes_it_does_the_same() {
     }
 }
 
-/// A mask of another clip goes along in that clip's own picture, wherever that lies on the frame;
-/// so does an adjustment's; baked they do the same.
 /// A sequence in which something goes along that another sequence plays: the same picture.
 #[test]
 fn it_goes_along_in_a_nested_sequence() {
@@ -389,6 +387,8 @@ fn a_hidden_part_that_goes_along_hides_another_part() {
     assert!(!hides_more(&along, &along, at) && !hides_more(&still, &still, at));
 }
 
+/// A mask of another clip goes along in that clip's own picture, wherever that lies on the frame;
+/// so does an adjustment's; baked they do the same.
 #[test]
 fn a_mask_on_another_clip_goes_along() {
     let Some(gpu) = common::gpu() else { return };

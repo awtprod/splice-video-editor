@@ -62,6 +62,9 @@ pub fn apart(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
 }
 
+/// How far apart two pictures are at least that are not the same (which are at most 0.02).
+const OTHER: f32 = 0.1;
+
 /// `inner` is the same picture however it is played, on the monitor, in an export and among the angles; and
 /// another one than `flat`, which is `inner` without what is to be seen.
 #[track_caller]
@@ -70,7 +73,7 @@ pub fn is_the_same(e: &mut Engine, gpu: &Gpu, (inner, flat): (&Project, &Project
     for (frame, strict) in [(5, Strictness::Monitor), (22, Strictness::Export), (40, Strictness::Monitor)] {
         let (own, said) = drawn(e, gpu, inner, frame, strict);
         assert!(said.is_empty(), "{what}, frame {frame}: {said:?}");
-        assert!(apart(&own, &drawn(e, gpu, flat, frame, strict).0) > 0.5, "{what}, frame {frame}: nothing to see");
+        assert!(apart(&own, &drawn(e, gpu, flat, frame, strict).0) > OTHER, "{what}, frame {frame}: nothing to see");
         for (way, outer) in ways(inner) {
             let (got, said) = drawn(e, gpu, &outer, frame, strict);
             let by = apart(&own, &got);
@@ -87,7 +90,7 @@ pub fn is_the_same(e: &mut Engine, gpu: &Gpu, (inner, flat): (&Project, &Project
         (read_texture(gpu, &into).unwrap().2, r.tiles[0].rect)
     };
     let (seen, rect) = grid(inner);
-    assert!(apart(&seen, &grid(flat).0) > 0.5, "{what}: not among the angles");
+    assert!(apart(&seen, &grid(flat).0) > OTHER, "{what}: not among the angles");
     // Where its red is there and in the frame itself, in fractions.
     let middle = |px: &[f32], w: usize, [x, y, rw, rh]: [f64; 4]| {
         let (mut n, mut sx, mut sy) = (0.0, 0.0, 0.0);

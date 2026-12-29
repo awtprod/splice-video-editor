@@ -546,6 +546,11 @@ fn a_title_goes_behind_it_in_one_step() {
     let title = p.clips.iter().find(|c| c.kind == ClipKind::Title).unwrap().clone();
     let copy = p.clips.iter().find(|c| c.kind == ClipKind::Video && c.id != clip).unwrap().clone();
     assert!(title.track.index() < copy.track.index() && clip_of(&h, &clip).track.index() < title.track.index());
+    // (Asked for by its id, the assistant would write that id behind it. The user reads the title's words.)
+    let of = json!({ "clip": copy.id, "clicks": [{ "x": 27, "y": 50, "at": 0 }], "text_behind": title.id });
+    let tool = splice_app::agent::tools::named("magic_mask").unwrap();
+    let says = (tool.says)(&p, &of);
+    assert!(says.contains("put “HELLO WORLD” behind it") && !says.contains(title.id.as_str()), "{says}");
     // Nothing was clicked on yet: the tool is there for the copy.
     assert_eq!(h.state().subject.in_hand(), Some((&copy.id, MASK)));
     shoot(&mut h, "subject-07-behind-click");
@@ -712,6 +717,7 @@ fn the_assistant_makes_one_by_what_it_sees() {
         ("magic_mask", corrected),
         ("magic_mask", json!({ "clip": id, "text_behind": "HELLO", "window": 1 })),
         ("magic_mask", json!({ "clip": id, "clicks": [{ "x": 27, "y": 50, "at": 0 }], "text_behind": "HELLO" })),
+        ("magic_mask", json!({ "clip": id, "clicks": [{ "x": 27, "y": 50, "at": 0 }], "text_behind": id })),
     ];
     let mut says: Vec<Says> = script.into_iter().map(|c| Says::Answer("", vec![c])).collect();
     says.push(Says::Answer("Done.", vec![]));
@@ -758,6 +764,7 @@ fn the_assistant_makes_one_by_what_it_sees() {
     assert_eq!(MADE.load(Ordering::SeqCst), FRAMES - 1);
     let title = h.state().doc.project().clips.iter().find(|c| c.kind == ClipKind::Title).unwrap().id.clone();
     assert!(did(&stand, 12, 0).contains(&format!("\"title\":\"{title}\"")), "{}", did(&stand, 12, 0));
+    refused(13, "is the words of a new title, not an id");
     assert_eq!(steps(&h), before + 1, "one request is one step");
 }
 

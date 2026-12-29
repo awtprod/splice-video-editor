@@ -854,7 +854,9 @@ fn the_assistants_analysis_is_stopped_with_it() {
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
     HOLD.store(true, Ordering::SeqCst);
     h.state_mut().tell_assistant("cut the disc out", false).unwrap();
-    step_until(&mut h, "the third frame", |a| a.agent.doing() == Some("Working out the depth: 3 of 24 frames…"));
+    step_until(&mut h, "the third frame", |a| a.map_progress().is_some_and(|p| p.0 == 3));
+    // (In one place, once.)
+    assert_eq!(h.state().agent.doing(), Some("Working out the depth…"));
     h.state_mut().stop_assistant();
     until_idle(&mut h);
     step_until(&mut h, "the end", |a| a.map_progress().is_none());

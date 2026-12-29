@@ -4,6 +4,8 @@
 //! frame of the file a clip shows, or where.
 
 mod common;
+#[path = "common/nested.rs"]
+mod nested;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1123,6 +1125,22 @@ fn a_blurred_background_has_no_glow_round_the_thing() {
             assert!((beside - far).abs() < 0.05, "{kind:?}, frame {n}: {beside} beside it, {far} away from it");
         }
     }
+}
+
+/// A background is blurred for its look in a nested sequence too, and not as what is to be hidden.
+#[test]
+fn a_blurred_background_is_the_same_in_a_nested_sequence() {
+    let Some(gpu) = common::gpu() else { return };
+    let f = Film::new("maps-ground-nested");
+    let mut e = f.engine(&gpu);
+    let of = |mask: Value, blur: f64| f.project(window(mask, json!({ "blur": blur })));
+    let depth = |far: f64| with(f.mask(Kind::Depth), json!({"near": 40, "far": far}));
+    // (With a far end that is not open it takes the same, as a thing between two depths: to hide it.)
+    let (ground, hidden) = (of(depth(100.0), 8.0), of(depth(99.9), 8.0));
+    nested::is_the_same(&mut e, &gpu, (&ground, &hidden), "a depth's background");
+    let turned = with(f.mask(Kind::Subject), json!({"invert": true}));
+    let bare = f.project(json!({}));
+    nested::is_the_same(&mut e, &gpu, (&of(turned, 8.0), &bare), "a subject's background");
 }
 
 /// Pinned by its corners, or standing in the scene of footage below: the map lies on the clip's own

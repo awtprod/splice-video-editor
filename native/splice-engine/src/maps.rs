@@ -1414,7 +1414,7 @@ pub(crate) fn inside_of(plan: &plan::FramePlan, f: &mut dyn FnMut(&str)) {
 pub fn named(project: &Project, c: &Clip) -> String {
     let media = c.media_id.as_deref().and_then(|m| project.media_by_id(m));
     let at = c.start.as_secs_f64();
-    let name = media.map_or_else(|| c.id.to_string(), |m| m.name.clone());
+    let name = media.map_or("a clip", |m| &m.name);
     format!("{name} at {}:{:04.1}", (at / 60.0) as u64, at % 60.0)
 }
 

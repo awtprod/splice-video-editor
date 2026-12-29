@@ -29,7 +29,9 @@
 //! **What a map leaves out.** A window worked out of the picture ([`crate::maps`]) follows the
 //! edge of a thing, and most often it is the ground behind it that is blurred: the plain blur of the
 //! picture has the thing's own light in it, which then glows round it. Near such an edge the blur is therefore
-//! the mean of what the selection takes only ([`Pass::Join`]). A mean of fewer pixels hides less, and
+//! the mean of what the selection takes only ([`Pass::Join`]). Of a ground, all but a thing ([`ByMap`]), that
+//! is all: it is blurred for its look, and a mean of another width beside the thing would be seen as a smudge.
+//! What takes a thing is to hide it, and there is more to it. A mean of fewer pixels hides less, and
 //! the line where they end would be drawn sharp in it: so it is wider ([`WIDER`]), and a pixel counts
 //! the less the nearer it is to the edge ([`Pass::Weigh`]), and one that is taken in part only not at
 //! all ([`CLEAR`]). A pixel that has nearly nothing but taken ones round it gets the plain blur, and so
@@ -62,6 +64,7 @@ use splice_media::Primaries;
 use crate::colour::LayerColour;
 use crate::composite::{Affine, BlendSpace, ComposeSettings, Rect, SignalCurve};
 use crate::convert::Linearize;
+use crate::fx::MaskShape;
 use crate::looks::{Glow, Shadow, Vignette};
 use crate::pipelines::{Held, Want};
 use crate::secondary::{Correction, Secondaries, Secondary};
@@ -174,9 +177,17 @@ pub(crate) struct Hide {
     pub at: usize,
     pub mosaic: f64,
     pub blur: f64,
-    /// Its window is made from the picture: what is left out then does not mix into what is hidden.
-    /// The selection's values where nothing and everything is taken.
-    pub map: Option<[f64; 2]>,
+    /// Its window is made from the picture: what is left out then does not mix into what is blurred.
+    pub map: Option<ByMap>,
+}
+
+/// A selection whose window is made from the picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ByMap {
+    /// Its values where nothing and everything is taken.
+    range: [f64; 2],
+    /// It takes all but a thing: a ground that is blurred for its look, not to hide it.
+    ground: bool,
 }
 
 /// What a layer's corrections hide.
@@ -185,8 +196,12 @@ pub(crate) fn hides(colour: Option<&LayerColour>) -> Vec<Hide> {
     let list = &list[..list.len().min(crate::secondary::MAX_SECONDARIES)];
     let all = list.iter().enumerate();
     let map = |s: &Secondary| {
-        let most = s.window.as_ref().filter(|w| crate::maps::is(w))?.opacity;
-        Some(if s.invert { [1.0 - most, 1.0] } else { [0.0, most] })
+        let w = s.window.as_ref()?;
+        let MaskShape::Map(map) = &w.shape else { return None };
+        // (All but some colours of something is a ground; some colours of a ground are a thing.)
+        let ground = s.qualifier.is_none() && map.as_ref().is_some_and(|m| m.behind) != w.invert;
+        let range = if s.invert { [1.0 - w.opacity, 1.0] } else { [0.0, w.opacity] };
+        Some(ByMap { range, ground: ground != s.invert })
     };
     all.filter(|(_, s)| s.hides()).map(|(at, s)| Hide { at, mosaic: s.mosaic, blur: s.blur, map: map(s) }).collect()
 }
@@ -242,8 +257,10 @@ impl<'a> Work<'a> {
             all.extend([Pass::Cells(Take::Light), Pass::Cells(Take::Plain), mix]);
         }
         if self.hides.iter().any(|h| h.map.is_some() && seen(h.blur)) {
-            all.extend([Take::Taken, Take::Plain].map(Pass::Sum));
-            all.extend([Pass::Weigh, Pass::Join]);
+            all.extend([Pass::Sum(Take::Taken), Pass::Sum(Take::Plain), Pass::Join]);
+        }
+        if self.hides.iter().any(|h| h.map.is_some_and(|m| !m.ground) && seen(h.blur)) {
+            all.push(Pass::Weigh);
         }
         if self.finish.mosaic > 0.0 {
             let mix = Pass::Mix { cells: true, matte: false };
@@ -583,6 +600,11 @@ const CLEAR: [f64; 2] = [0.8, 1.0];
 /// How much wider than the plain blur the mean of what is taken is, and the blur of the selection
 /// that tells how near its edge is.
 const WIDER: [f64; 2] = [2.5, 1.5];
+/// Of what is round a pixel ([`Pass::Join`]): how much must be taken that the mean of it counts, from none of it
+/// to all, and with how much it is the plain blur again.
+const FEW: [f32; 4] = [0.01, 0.04, 0.97, 0.995];
+/// The same for a ground: only what no blur reaches is the plain blur (which has the thing in it).
+const FEW_OF_GROUND: [f32; 4] = [0.002, 0.01, 2.0, 3.0];
 
 /// Pixels a reduced picture has round it.
 const MARGIN: i32 = 2;
@@ -814,7 +836,7 @@ impl Finisher {
 /// A selection: the picture it is in, and which of its four.
 type Matte<'a> = (&'a wgpu::Texture, usize);
 /// A selection made from the picture, and its values where nothing and everything is taken.
-type Taken<'a> = (Matte<'a>, [f64; 2]);
+type Taken<'a> = (Matte<'a>, ByMap);
 
 /// A blurred picture or a mosaic, in light, and where it is in the full one.
 struct Soft {
@@ -985,11 +1007,19 @@ impl Job<'_> {
         all: wgpu::Texture,
         picture: &wgpu::Texture,
         s: (f64, f64),
-        (matte, [none, most]): Taken<'_>,
+        (matte, ByMap { range: [none, most], ground }): Taken<'_>,
     ) -> Result<wgpu::Texture> {
+        let edges = CLEAR.map(|c| none + (most - none).max(1e-3) * c);
+        if ground {
+            let mean = self.filtered(picture, [plan(s.0), plan(s.1)], Take::Taken, edges, Some(matte))?;
+            let mut p: Params = bytemuck::Zeroable::zeroed();
+            (p.b, p.w[0]) = ([1.0, 1.0, 0.0, 0.0], FEW_OF_GROUND);
+            let made = self.pass(Pass::Join, (all.width(), all.height()), [&mean, &all, &mean], &p)?;
+            [all, mean].into_iter().for_each(|t| self.of.give(t));
+            return Ok(made);
+        }
         let wide = [plan(s.0 * WIDER[0]), plan(s.1 * WIDER[0])];
         let factor = wide.map(|p| p.0);
-        let edges = CLEAR.map(|c| none + (most - none).max(1e-3) * c);
         let taken = self.filtered(picture, factor.map(|f| (f, 0.0)), Take::Taken, edges, Some(matte))?;
         // How near the edge is, on the same reduced picture (it has a part of the spread already).
         let near = [(factor[0], s.0), (factor[1], s.1)].map(|(f, s)| {
@@ -1008,6 +1038,7 @@ impl Job<'_> {
         }
         let (from, to) = (margins(own), margins(factor));
         p.c = [to[0], to[1], from[0], from[1]];
+        p.w[0] = FEW;
         let made = self.pass(Pass::Join, (all.width(), all.height()), [&mean, &all, &near], &p)?;
         [all, taken, near, weighed, mean].into_iter().for_each(|t| self.of.give(t));
         Ok(made)
@@ -1303,8 +1334,8 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     if (all.a <= 0.0) { return all; }
     let taken = fin_up(pos.xy - p.c.zw);
     // Too little of it would be a few pixels' own colour, which is what is to be hidden.
-    let enough = smoothstep(0.01, 0.04, taken.a / all.a);
-    let edge = 1.0 - smoothstep(0.97, 0.995, fin_near(pos.xy - p.c.zw).a / all.a);
+    let enough = smoothstep(p.w[0].x, p.w[0].y, taken.a / all.a);
+    let edge = 1.0 - smoothstep(p.w[0].z, p.w[0].w, fin_near(pos.xy - p.c.zw).a / all.a);
     let t = enough * edge;
     if (t <= 0.0) { return all; }
     return vec4<f32>(mix(all.rgb / all.a, taken.rgb / taken.a, t) * all.a, all.a);
@@ -1358,6 +1389,36 @@ mod tests {
             assert!(2 * k.len() - 1 <= TAPS, "{t}: {}", k.len());
         }
         assert_eq!(gaussian(0.0), vec![1.0]);
+    }
+
+    /// All but a thing is a ground, however it is said; a thing is not, nor are some colours of a ground.
+    #[test]
+    fn what_a_map_takes_is_a_ground_or_a_thing() {
+        let of = |behind: bool, turned: bool, colours: bool, invert: bool| {
+            let map = crate::maps::Coverage::new(1, 1, &[1.0]).unwrap().behind(behind);
+            let shape = MaskShape::Map(Some(std::sync::Arc::new(map)));
+            let (x, y, w, h, angle, feather, expansion) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            let window = crate::Mask { shape, x, y, w, h, angle, feather, expansion, opacity: 0.6, invert: turned };
+            let some = crate::secondary::Qualifier { hue: None, saturation: None, luma: None, black: 0.0, white: 1.0 };
+            let one = Secondary {
+                qualifier: colours.then_some(some),
+                window: Some(window),
+                invert,
+                correction: Correction::NEUTRAL,
+                mosaic: 0.0,
+                blur: 0.02,
+            };
+            let list = Secondaries { list: vec![one], ..Default::default() };
+            let colour =
+                LayerColour { chain: Default::default(), mix: 0.0, secondaries: Some(std::sync::Arc::new(list)) };
+            let map = hides(Some(&colour))[0].map.unwrap();
+            assert_eq!(map.range, if invert { [0.4, 1.0] } else { [0.0, 0.6] });
+            map.ground
+        };
+        for (behind, turned, invert) in (0..8).map(|i| (i & 1 > 0, i & 2 > 0, i & 4 > 0)) {
+            assert_eq!(of(behind, turned, false, invert), behind ^ turned ^ invert, "{behind} {turned} {invert}");
+            assert_eq!(of(behind, turned, true, invert), invert, "some colours: {behind} {turned} {invert}");
+        }
     }
 
     /// Every size is made of parts that add up to it, on a picture small enough to be quick.

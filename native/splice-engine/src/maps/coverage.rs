@@ -54,7 +54,9 @@ pub fn coverage(map: &Map, take: &Take, aspect: f64) -> Coverage {
             lines(&mut v, Lines::columns(w, h), |l, out| mean(l, part * down, out));
         }
     }
-    Coverage::new(map.width, map.height, &v).expect("a map has a fair size")
+    let c = Coverage::new(map.width, map.height, &v).expect("a map has a fair size");
+    // (With an open far end it takes whatever is behind something; else a thing, near or between two depths.)
+    c.behind(take.depth.is_some_and(|[_, far, _]| far >= 1.0))
 }
 
 /// The part of a depth from `near` to `far`.
@@ -296,6 +298,22 @@ mod tests {
         let thing = Map { width: W as u32, height: H as u32, data: Data::Depth((0..W * H).map(of).collect()) };
         let none = coverage(&thing, &take(Some([0.0, 0.1, 0.0]), 0.0, 0.0), ASPECT);
         assert_eq!(worst(&none, |_, _| 0.0).0, 0.0);
+    }
+
+    /// All that is farther than something is a ground; what is near, or between two depths, is a thing. So
+    /// is a subject.
+    #[test]
+    fn what_goes_on_to_the_far_end_is_behind_something() {
+        for (range, behind) in [
+            (Some([0.4, 1.0, 0.1]), true),
+            (Some([0.0, 0.4, 0.1]), false),
+            (Some([0.4, 0.7, 0.1]), false),
+            (None, false),
+        ] {
+            let map = if range.is_some() { ramp() } else { subject(|u, _| u) };
+            let of = || coverage(&map, &take(range, 0.0, 0.0), ASPECT);
+            assert!(of() == of().behind(behind) && of() != of().behind(!behind), "{range:?}");
+        }
     }
 
     #[test]
