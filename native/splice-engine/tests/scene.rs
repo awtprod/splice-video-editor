@@ -1,0 +1,261 @@
+//! Things placed in a tracked scene: where they are drawn, by the pixels, against the same camera
+//! worked out here.
+
+mod common;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use splice_engine::plan::Strictness;
+use splice_engine::scene::{AWAY, GONE, UNKNOWN};
+use splice_engine::{Engine, EngineOptions, track};
+use splice_model::camera::{Camera, Path, Placed, Point, Points, Shot};
+use splice_model::edit::Ids;
+use splice_model::edit::ops::{Ctx, split};
+use splice_model::schema::Clip;
+use splice_model::space::{dot, sub, times, transposed, turn, turned};
+use splice_model::{Project, Time, ValidProject};
+use splice_render::Gpu;
+use splice_testmedia as tm;
+
+/// The sequence, and the footage's pictures: another shape, so that they are fitted.
+const W: f64 = 640.0;
+const H: f64 = 360.0;
+const FILM: (f64, f64) = (320.0, 240.0);
+const FRAMES: usize = 72;
+const BEND: f64 = -0.08;
+
+/// The camera of a frame of the film: it goes sideways and nearer, and looks about.
+fn shot(i: usize) -> Shot {
+    let t = i as f64 / 24.0;
+    let time = splice_model::track::micros(Time::from_secs_f64(t).unwrap());
+    Shot { time, turn: turn([0.25 + 0.05 * t, -0.1 * t, 0.06 * t]), at: [0.5 * t, -0.1 * t, 0.7 * t], focal: 0.9 }
+}
+
+fn camera(file: String, frames: std::ops::Range<usize>) -> Camera {
+    let seen = (0, 3_000_000);
+    Camera {
+        id: "beef".into(),
+        file,
+        turns: None,
+        zooms: None,
+        aspect: FILM.0 / FILM.1,
+        bend: BEND,
+        error: 0.3,
+        fits: 98.0,
+        floor: Some(true),
+        path: Path::new(&frames.map(shot).collect::<Vec<_>>()).unwrap(),
+        points: Points::new(&[Point { at: [0.0, 2.0, 6.0], seen }]).unwrap(),
+        extra: Default::default(),
+    }
+}
+
+/// Flat on a floor two units below, and one that stands turned.
+fn lies() -> Placed {
+    Placed {
+        camera: "beef".into(),
+        position: [0.4, 2.0, 7.0],
+        rotation: [-90.0, 20.0, 0.0],
+        size: 6.0,
+        anchor: [0.5, 0.5],
+        extra: Default::default(),
+    }
+}
+
+fn stands() -> Placed {
+    Placed { position: [-0.5, 0.6, 6.0], rotation: [0.0, 35.0, 5.0], size: 5.0, anchor: [0.4, 0.6], ..lies() }
+}
+
+struct Set {
+    dir: PathBuf,
+    film: PathBuf,
+}
+
+impl Set {
+    fn new(name: &str) -> Set {
+        let dir = tm::scratch(name);
+        let (film, bar) = (dir.join("film.mkv"), dir.join("bar.png"));
+        let black = format!("color=black:s={}x{}:r=24:d=3", FILM.0, FILM.1);
+        tm::ffmpeg(&["-f", "lavfi", "-i", &black, "-c:v", "ffv1", film.to_str().unwrap()]);
+        // A red bar, 240 by 100, in the middle of a picture that is clear otherwise.
+        let bar_of = format!(
+            "nullsrc=s={W}x{H}:d=1,format=rgba,geq=r=255:g=0:b=0:a='255*lte(abs(X+.5-{W}/2),120)*lte(abs(Y+.5-{H}/2),50)'"
+        );
+        tm::ffmpeg(&["-f", "lavfi", "-i", &bar_of, "-frames:v", "1", bar.to_str().unwrap()]);
+        Set { dir, film }
+    }
+
+    /// The film for two seconds from its half second on, and the bar over all of it.
+    fn project(&self, film: Value, placed: Placed) -> Project {
+        let mut camera_clip =
+            json!({"id": "c", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 0.5});
+        camera_clip.as_object_mut().unwrap().extend(film.as_object().unwrap().clone());
+        let bar = json!({"id": "t", "mediaId": "b", "type": "video", "track": 2, "start": 0, "duration": 2, "in": 0});
+        let p = json!({"name": "s", "width": W, "height": H, "fps": 24, "media": [
+                {"id": "m", "name": "m", "src": self.film, "path": self.film, "type": "video", "duration": 3},
+                {"id": "b", "name": "b", "src": self.dir.join("bar.png"), "path": self.dir.join("bar.png"),
+                 "type": "video", "still": true, "duration": 5}],
+            "clips": [camera_clip, bar]});
+        let mut p = splice_model::migrate::open_any(&p.to_string()).expect("the project opens").project;
+        let c = Arc::new(camera(track::print(&self.film).unwrap(), 0..FRAMES));
+        change(&mut p, "c", |clip| clip.camera = Some(c));
+        change(&mut p, "t", |clip| clip.placed = Some(placed));
+        p
+    }
+}
+
+fn change(p: &mut Project, id: &str, f: impl FnOnce(&mut Clip)) {
+    let i = p.clips.position(id).unwrap();
+    f(&mut p.clips.make_mut(i));
+}
+
+/// How the footage lies on the frame: scaled by `s` about the middle, then moved.
+type Lies = (f64, [f64; 2], bool);
+const WHOLE: Lies = (1.0, [0.0; 2], false);
+
+/// The area and the middle of what the frame shows of the bar: each place of it looked up on the
+/// bar's plane.
+fn truth(p: &Placed, film: usize, (s, by, mirrored): Lies) -> [f64; 3] {
+    let sides = transposed(&turned(p.rotation));
+    let (shot, k, aspect) = (shot(film), H / FILM.1, FILM.0 / FILM.1);
+    let is = |x: f64, y: f64| {
+        let on = [W / 2.0 + (x - W / 2.0 - by[0]) / s, H / 2.0 + (y - H / 2.0 - by[1]) / s];
+        let u = (on[0] - (W - FILM.0 * k) / 2.0) / (FILM.0 * k);
+        let ray = shot.ray([if mirrored { 1.0 - u } else { u }, on[1] / H], BEND, aspect);
+        let away = sub(p.position, shot.at);
+        let t = dot(away, sides[2]) / dot(ray, sides[2]);
+        let from = sub(times(ray, t), away);
+        let at = [dot(from, sides[0]) / p.size + p.anchor[0], dot(from, sides[1]) * W / H / p.size + p.anchor[1]];
+        t > 0.0 && (at[0] - 0.5).abs() < 120.0 / W && (at[1] - 0.5).abs() < 50.0 / H
+    };
+    let (mut n, mut sx, mut sy) = (0.0, 0.0, 0.0);
+    for i in 0..(W * 2.0) as usize * (H * 2.0) as usize {
+        let (x, y) = (((i % 1280) as f64 + 0.5) / 2.0, ((i / 1280) as f64 + 0.5) / 2.0);
+        if is(x, y) {
+            (n, sx, sy) = (n + 0.25, sx + x / 4.0, sy + y / 4.0);
+        }
+    }
+    [n, sx / n, sy / n]
+}
+
+/// What is red in a frame, and what is said of it.
+fn red(e: &mut Engine, gpu: &Gpu, p: &Project, frame: i64, by: u32, strict: Strictness) -> ([f64; 3], Vec<String>) {
+    let (tex, _, r) = e.render_frame(gpu, p, frame, W as u32 / by, H as u32 / by, strict).expect("renders");
+    let (w, _, px) = splice_render::read_texture(gpu, &tex).expect("reads");
+    let (mut n, mut sx, mut sy) = (0.0, 0.0, 0.0);
+    for (i, c) in px.as_chunks::<4>().0.iter().enumerate() {
+        let v = f64::from(c[0]);
+        n += v;
+        sx += v * ((i as u32 % w) as f64 + 0.5);
+        sy += v * ((i as u32 / w) as f64 + 0.5);
+    }
+    let k = f64::from(by);
+    let text = |n: splice_engine::Notice| match n.kind {
+        splice_engine::NoticeKind::Warning(w) => w,
+        other => format!("{other:?}"),
+    };
+    ([n * k * k, k * sx / n.max(1e-9), k * sy / n.max(1e-9)], r.notices.into_iter().map(text).collect())
+}
+
+#[track_caller]
+fn near(got: [f64; 3], want: [f64; 3], what: &str) {
+    println!("{what}: {got:.2?}, truth {want:.2?}");
+    let ok =
+        (got[0] / want[0] - 1.0).abs() < 0.006 && (got[1] - want[1]).abs() < 0.15 && (got[2] - want[2]).abs() < 0.15;
+    assert!(ok, "{what}: {got:.2?}, not {want:.2?}");
+}
+
+#[test]
+fn it_stays_where_it_was_put_however_the_footage_is_shown() {
+    let Some(gpu) = common::gpu() else { return };
+    let set = Set::new("scene-stays");
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let full = Strictness::Export;
+    for (name, placed) in [("lies", lies()), ("stands", stands())] {
+        let p = set.project(json!({}), placed.clone());
+        for frame in [0i64, 17, 47] {
+            let film = frame as usize + 12;
+            let want = truth(&placed, film, WHOLE);
+            near(red(&mut e, &gpu, &p, frame, 1, full).0, want, &format!("{name} {frame}"));
+            near(red(&mut e, &gpu, &p, frame, 2, Strictness::Monitor).0, want, &format!("{name} {frame}, half size"));
+        }
+        // Scaled and moved, mirrored, twice as fast, backwards.
+        let small = json!({"transform": {"scale": 60, "x": 10, "y": -5}});
+        let lies_so = (0.6, [64.0, -18.0], false);
+        let got = red(&mut e, &gpu, &set.project(small, placed.clone()), 20, 1, full).0;
+        near(got, truth(&placed, 32, lies_so), &format!("{name} smaller"));
+        let mirrored = json!({"finish": {"flip": {"horizontal": true}}});
+        let got = red(&mut e, &gpu, &set.project(mirrored, placed.clone()), 20, 1, full).0;
+        near(got, truth(&placed, 32, (1.0, [0.0; 2], true)), &format!("{name} mirrored"));
+        let fast = json!({"speed": 2, "duration": 1});
+        let got = red(&mut e, &gpu, &set.project(fast, placed.clone()), 10, 1, full).0;
+        near(got, truth(&placed, 32, WHOLE), &format!("{name} fast"));
+    }
+    // Its lens straightened: the thing is where the picture has gone there.
+    let small = Placed { size: 0.8, anchor: [0.5; 2], ..stands() };
+    let amount = json!({"finish": {"lens": {"amount": 40}}});
+    let got = red(&mut e, &gpu, &set.project(amount, small.clone()), 5, 1, full).0;
+    let aspect = FILM.0 / FILM.1;
+    let ([u, v], _) = shot(17).sees(small.position, BEND, aspect).unwrap();
+    let (u, v) = splice_render::looks::Lens { amount: 0.4 }.result(u, v, aspect);
+    let want = [W / 2.0 + (u - 0.5) * H * aspect, v * H];
+    println!("straightened: {got:.2?}, truth {want:.2?}");
+    assert!((got[1] - want[0]).abs() < 0.3 && (got[2] - want[1]).abs() < 0.3, "{got:?} {want:?}");
+    // Cut in two: each piece says where its own frames were.
+    let p = ValidProject::check(set.project(json!({}), stands())).unwrap();
+    let ctx = Ctx { time: Time::from_secs(1), selected: Some("c"), linking: false, block: None };
+    let cut = split(&p, ctx, &mut Ids::counter("s-")).unwrap().unwrap();
+    assert!(cut.clips.len() > p.clips.len());
+    let (got, said) = red(&mut e, &gpu, &cut, 40, 1, full);
+    near(got, truth(&stands(), 52, WHOLE), "second piece");
+    assert!(said.is_empty(), "{said:?}");
+}
+
+#[test]
+fn what_goes_past_the_camera_is_cut_and_then_gone() {
+    let Some(gpu) = common::gpu() else { return };
+    let set = Set::new("scene-past");
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    // A road under the camera: its near end is behind it.
+    let road = Placed { position: [0.0, 2.0, 2.0], rotation: [-90.0, 0.0, 0.0], size: 24.0, ..lies() };
+    let p = set.project(json!({}), road);
+    let (got, said) = red(&mut e, &gpu, &p, 20, 1, Strictness::Monitor);
+    assert!(got[0] > 5_000.0 && got[2] > H / 2.0 && said.is_empty(), "{got:?} {said:?}");
+    let behind = Placed { position: [0.0, 0.0, -9.0], ..stands() };
+    let (got, said) = red(&mut e, &gpu, &set.project(json!({}), behind), 20, 1, Strictness::Export);
+    assert!(got[0] == 0.0 && said.is_empty(), "{got:?} {said:?}");
+}
+
+#[test]
+fn what_is_not_known_is_said() {
+    let Some(gpu) = common::gpu() else { return };
+    let set = Set::new("scene-said");
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let good = set.project(json!({}), stands());
+    let monitor = Strictness::Monitor;
+    // The footage ends before it does.
+    let mut p = good.clone();
+    change(&mut p, "c", |c| c.duration = Time::from_secs(1));
+    let (got, said) = red(&mut e, &gpu, &p, 40, 1, monitor);
+    near(got, truth(&stands(), 35, WHOLE), "after its end");
+    assert!(said.iter().any(|s| s == AWAY), "{said:?}");
+    // Tracked for a part only.
+    let mut p = good.clone();
+    let print = track::print(&set.film).unwrap();
+    change(&mut p, "c", |c| c.camera = Some(Arc::new(camera(print, 0..30))));
+    assert_eq!(red(&mut e, &gpu, &p, 10, 1, monitor).1, Vec::<String>::new());
+    assert_eq!(red(&mut e, &gpu, &p, 40, 1, monitor).1, [UNKNOWN]);
+    // No camera: flat, where it is by itself.
+    let mut p = good.clone();
+    change(&mut p, "c", |c| c.camera = None);
+    let (got, said) = red(&mut e, &gpu, &p, 10, 1, monitor);
+    near(got, [24_000.0, W / 2.0, H / 2.0], "flat");
+    assert_eq!(said, [GONE]);
+    // Another file's camera: the monitor says so and the export refuses.
+    let mut p = good.clone();
+    change(&mut p, "c", |c| c.camera = Some(Arc::new(camera("1-2-3".into(), 0..FRAMES))));
+    assert_eq!(red(&mut e, &gpu, &p, 10, 1, monitor).1, [splice_engine::camera::OTHER_FILE]);
+    let refused = e.render_frame(&gpu, &p, 10, W as u32, H as u32, Strictness::Export);
+    assert!(refused.is_err_and(|e| e.to_string().contains("another file")));
+}

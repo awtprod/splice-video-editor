@@ -599,7 +599,9 @@ fn a_pasted_grade_brings_its_track_only_to_the_same_file() {
     let foreign = placed(h.state_mut(), &other);
     run(&mut h, Command::CopyGrade(clip.clone()));
     run(&mut h, Command::PasteGrade(vec![same.clone(), foreign.clone()]));
-    assert_eq!(track_of(&h, &same, WINDOW), of);
+    // (The same places; but it is a copy, on a thing of its own.)
+    let (made, had) = (track_of(&h, &same, WINDOW).unwrap(), of.clone().unwrap());
+    assert!(made.measured_as(&had) && !made.same_thing(&had), "{made:?}");
     let window = mask_of(&h, &foreign, WINDOW);
     assert_eq!(window, Mask { track: None, ..mask_of(&h, &clip, WINDOW) });
     // The same clip under another file: nothing follows, the panel says why.

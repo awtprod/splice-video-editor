@@ -24,6 +24,12 @@ fn open_app(dir: &Path) -> (SpliceApp, Access) {
     let mut app = common::app(dir);
     app.run(Command::Import(vec![media.prores, media.tone])).expect("import");
     common::wait_probes(&mut app);
+    let access = let_in(&mut app);
+    (app, access)
+}
+
+/// Lets other programs into `app`, on a port of its own.
+fn let_in(app: &mut SpliceApp) -> Access {
     let access = Access { port: 0, token: "0123456789abcdef0123456789abcdef".into(), open: false };
     std::fs::write(app.config_dir.join("mcp.json"), serde_json::to_vec(&access).unwrap()).unwrap();
     app.prefs.assistant.outside = true;
@@ -31,7 +37,7 @@ fn open_app(dir: &Path) -> (SpliceApp, Access) {
     assert_eq!(app.agent.outside.trouble, None);
     let access = Access::load(&app.config_dir).expect("access is kept");
     assert!(access.open && access.port != 0);
-    (app, access)
+    access
 }
 
 /// Has the application run while `client` speaks to it.
@@ -577,6 +583,11 @@ fn a_project_is_edited_and_saved_without_a_window() {
     };
     assert_eq!((&v["exports"][0]["state"], one.is_file()), (&json!("done"), true), "{v}");
     c.call("export_video", export(&two)).expect("queued");
+    // Another format than the preset's: a folder of pictures.
+    let mut pictures = export(&dir.join("three.mov"));
+    pictures["format"] = json!("tiff");
+    let said = c.call("export_video", pictures).expect("queued").to_string();
+    assert!(said.contains("newFolderInTheRenderQueue") && said.contains("three\""), "{said}");
     c.call("set_color", json!({ "clips": [clip], "changes": { "exposure": 0.2 } })).expect("graded");
     c.call("save_look", json!({ "clip": clip, "name": "Warm" })).expect("kept");
 
@@ -587,7 +598,7 @@ fn a_project_is_edited_and_saved_without_a_window() {
     assert_ne!(c.call("get_project", json!({})).unwrap()["clips"], 0);
     drop(c);
     t.join().unwrap().expect("a clean end");
-    assert!(two.is_file());
+    assert!(two.is_file() && dir.join("three").join("three_000001.tif").is_file());
 
     let after = splice_app::prefs::Prefs::load(&config);
     assert_eq!(after, changed);
@@ -1183,4 +1194,65 @@ fn a_shortcut_that_is_only_asked_for_stays() {
     assert_eq!((&v["shortcut"]["keys"], app.keymap.keys_of(Action::ZoomIn)), (&json!(had), had.clone()));
     let v = common::stand::call(&mut app, "set_preferences", json!({ "shortcut_for": "zoom in", "keys": "" }));
     assert_eq!((&v["shortcut"]["keys"], app.keymap.keys_of(Action::ZoomIn)), (&json!(""), String::new()));
+}
+
+/// What was left in the queue from last time is the user's: another program neither makes it nor
+/// takes it off, and an export of its own is its to cancel and take off.
+#[test]
+fn what_was_left_from_last_time_is_not_another_programs() {
+    let dir = common::scratch("mcp-kept");
+    let Some((mut app, _)) = common::gui::gpu_app(&dir) else { return };
+    let media = common::media(&dir);
+    app.run(Command::Import(vec![media.prores.clone()])).unwrap();
+    common::wait_probes(&mut app);
+    let id = common::media_id(&app, &media.prores);
+    let film = json!({ "media": id.as_str(), "mode": "append" });
+    let add = tools::named("add_clip").unwrap();
+    tools::run(&mut app, add, &film).unwrap();
+    app.run(Command::SaveAs(dir.join("last week.splice"))).unwrap();
+    common::settle(&mut app);
+    for name in ["one", "two"] {
+        app.queue_export(splice_app::export::ExportSettings::new(name, &dir)).unwrap();
+    }
+    app.on_exit();
+    drop(app);
+    let kept = |dir: &Path| {
+        let all = std::fs::read_dir(dir.join("config").join("queue")).unwrap().flatten();
+        all.filter(|f| f.path().extension().is_some_and(|e| e == "job")).count()
+    };
+    assert_eq!(kept(&dir), 2);
+    let Some((mut app, _)) = common::gui::gpu_app_started(&dir, false) else { return };
+    let a = let_in(&mut app);
+    let until = Instant::now() + SOON;
+    while app.queue.from_before() < 2 {
+        assert!(Instant::now() < until, "what was left is not there");
+        app.take_export();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let first = app.queue.jobs[0].id;
+    for args in [json!({ "action": "remove", "export": first }), json!({ "action": "start" })] {
+        let e = one(&mut app, &a, "render_queue", args.clone()).unwrap_err();
+        assert!(e.contains("only the user starts or takes off"), "{args}: {e}");
+    }
+    assert!(app.queue.from_before() == 2 && kept(&dir) == 2, "{:?}", app.queue.jobs.len());
+    // (Without a number it is about the others, of which there are none.)
+    let e = one(&mut app, &a, "render_queue", json!({ "action": "remove" })).unwrap_err();
+    assert!(!e.contains("only the user"), "{e}");
+    // Beside them, one of its own.
+    app.run(Command::Open(dir.join("last week.splice"))).unwrap();
+    common::settle(&mut app);
+    one(&mut app, &a, "get_project", json!({})).unwrap();
+    one(&mut app, &a, "export_video", json!({ "preset": "prores_master", "path": dir.join("mine.mov") })).unwrap();
+    let mine = app.queue.jobs.last().unwrap().id;
+    for action in ["cancel", "remove"] {
+        let until = Instant::now() + SOON;
+        while action == "remove" && app.queue.jobs.iter().any(|j| matches!(j.state, splice_app::queue::State::Running))
+        {
+            assert!(Instant::now() < until, "it does not stop");
+            unseen(&mut app, false);
+        }
+        one(&mut app, &a, "render_queue", json!({ "action": action, "export": mine })).unwrap();
+    }
+    assert!(app.queue.jobs.len() == 2 && app.queue.from_before() == 2, "{}", app.queue.jobs.len());
+    let _ = std::fs::remove_dir_all(&dir);
 }

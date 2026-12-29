@@ -18,6 +18,7 @@ use splice_app::agent::{Entry, Step};
 use splice_app::app::{SpliceApp, Tab};
 use splice_app::commands::Command;
 use splice_app::dialogs::Dialog;
+use splice_app::export::ExportSettings;
 use splice_app::interchange::{Job, OnDisk, Outcome, Saved};
 use splice_app::keymap::Action;
 use splice_app::queue::State;
@@ -210,7 +211,7 @@ fn a_stop_does_not_wait_for_what_is_being_written() {
         turn.place().unwrap();
         begun.send(()).unwrap();
         ends.recv().unwrap();
-        Outcome::PremiereSaved(Ok(Saved { path, disk: OnDisk { sha256, ours: true, backup: None } }))
+        Outcome::PremiereSaved(Ok(Saved { path, disk: OnDisk { sha256, ours: true, backup: None } }), Vec::new())
     });
     j.for_tool = true;
     begins.recv().unwrap();
@@ -455,17 +456,29 @@ fn a_chat_that_opens_another_project_stays_with_the_first_as_well() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Closing waits for what is being written for the chat as long as that takes, and no longer.
+/// Closing waits for what is being written for the chat as long as that takes, and no longer; by
+/// then the exports that are not made are written down for the next start.
 #[test]
 fn closing_waits_for_the_chats_work_only_as_long_as_it_takes() {
     let dir = common::scratch("care-close");
     let mut app = with_clips(&dir);
     saved(&mut app, &dir.join("film.splice"));
+    let export = splice_app::export::ExportSettings::new("film", &dir);
+    app.queue_export(export).unwrap();
+    let kept = {
+        let queue = dir.join("config/queue");
+        move || std::fs::read_dir(&queue).into_iter().flatten().flatten().count()
+    };
     let (began, begins) = std::sync::mpsc::channel();
+    let (say, said) = std::sync::mpsc::channel();
     let mut job = splice_app::interchange::Job::stoppable("Writing", move |turn| {
         turn.place().unwrap();
         began.send(()).unwrap();
-        std::thread::sleep(Duration::from_millis(200));
+        let since = std::time::Instant::now();
+        while kept() == 0 && since.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        say.send(kept() > 0).unwrap();
         splice_app::interchange::Outcome::Turnover(Err("the disk is full".into()))
     });
     job.for_tool = true;
@@ -475,6 +488,7 @@ fn closing_waits_for_the_chats_work_only_as_long_as_it_takes() {
     app.on_exit();
     let took = since.elapsed();
     assert!(app.interchange.is_none() && took < Duration::from_secs(10), "{took:?}");
+    assert!(said.recv().unwrap(), "the queue is written down first");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -721,11 +735,18 @@ fn a_question_says_all_that_the_yes_is_to() {
     let film = dir.join("film.splice");
     saved(&mut app, &film);
     let at = |f: &str| dir.join(f).display().to_string();
+    std::fs::create_dir_all(dir.join("stills")).unwrap();
     let cases = [
         (
             "export_video",
             json!({ "preset": "prores_master", "path": at("show.v2"), "caption_files": ["srt", "vtt"] }),
             vec![at("show.v2.mov"), "show.v2.srt".into(), "show.v2.vtt".into()],
+        ),
+        // (Pictures get a folder of their own, by the name it will have.)
+        (
+            "export_video",
+            json!({ "format": "png", "path": dir.join("stills").join("") }),
+            vec![format!("into the new folder {}", at("stills 2"))],
         ),
         (
             "export_timeline",
@@ -1268,6 +1289,7 @@ fn what_the_next_key_does_is_always_asked_about() {
     let (ripple, snap, linked) = (app.prefs.ripple, app.prefs.snapping, app.prefs.linked_selection);
     let asked_about = [
         ("set_preferences", json!({ "shortcut_for": "save-project", "keys": "" })),
+        ("set_preferences", json!({ "default_transition": "iris" })),
         ("show", json!({ "ripple": !ripple })),
         ("show", json!({ "snapping": !snap })),
         ("show", json!({ "linked_selection": !linked })),
@@ -1276,7 +1298,7 @@ fn what_the_next_key_does_is_always_asked_about() {
     ];
     let not = [
         ("set_preferences", json!({ "shortcut_for": "save-project" })),
-        ("set_preferences", json!({ "play_sound": false })),
+        ("set_preferences", json!({ "play_sound": false, "default_transition": "iris" })),
         ("show", json!({ "ripple": !ripple, "snapping": !snap, "linked_selection": !linked, "tool": "razor" })),
         ("set_track", json!({ "track": "V1", "ripples": false })),
         // Its own step, taken back and brought back.
@@ -1298,6 +1320,7 @@ fn what_the_next_key_does_is_always_asked_about() {
     let a = h.state();
     assert_eq!((a.prefs.ripple, a.prefs.snapping, a.prefs.linked_selection), (!ripple, !snap, !linked));
     assert_eq!(a.keymap.keys_of(Action::SaveProject), "");
+    assert_eq!(a.prefs.default_transition.style.motion(), "iris");
     assert_eq!(a.doc.project().track_state_of(&ClipKind::Video, TrackRef::video(1).unwrap()).sync_locked, Some(false));
 
     let asked = asks(&mut h, "and these");
@@ -1388,5 +1411,187 @@ fn a_chat_goes_along_with_save_as() {
     steps(&mut h);
     click(&mut h, "Delete the chat that is open");
     kept_so(&mut h, &dir, "all of it to be gone", |k| k.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A call of several settings that is refused for one of them has changed none.
+#[test]
+fn settings_are_all_looked_at_before_any_is_changed() {
+    let dir = common::scratch("care-settings");
+    let mut app = with_clips(&dir);
+    let (prefs, keys) = (app.prefs.clone(), app.keymap_text.clone());
+    let (tool, snapping) = (app.tool, app.prefs.snapping);
+    let all = json!({ "autosave_seconds": 7, "cache_mb": 999, "play_sound": !prefs.audio, "bin_thumbnails": !prefs.bin_thumbnails,
+        "default_transition": "iris", "shortcut_for": "save-project", "keys": "F9" });
+    let with = |k: &str, v: Value| {
+        let mut a = all.clone();
+        a[k] = v;
+        a
+    };
+    let calls = [
+        ("set_preferences", with("sound_device", json!("No such device")), "no sound output"),
+        ("set_preferences", with("keys", json!("Ctrl+NoSuchKey")), ""),
+        ("set_preferences", with("shortcut_for", json!("no-such-action")), "no action"),
+        ("show", json!({ "snapping": !snapping, "tool": "razor", "source": "no-such" }), "no media item"),
+        ("show", json!({ "snapping": !snapping, "tool": "razor", "match_frame": "no-such" }), "no clip"),
+    ];
+    let title = try_call(&mut app, "add_title", &json!({ "text": "Hello", "at": 0, "length": 1 })).unwrap();
+    let title = &title["clips"][0]["id"];
+    app.source.media = None;
+    let shown = [
+        ("show", json!({ "tool": "razor", "ripple": !prefs.ripple, "match_frame": title }), "Titles have no source"),
+        (
+            "show",
+            json!({ "source": app.doc.project().media[1].id.as_str(), "match_frame": title }),
+            "Titles have no source",
+        ),
+        ("show", json!({ "tool": "razor", "ripple": !prefs.ripple, "source_in": 1.0 }), "none is open"),
+    ];
+    for (name, args, says) in calls.into_iter().chain(shown) {
+        let e = try_call(&mut app, name, &args).unwrap_err();
+        assert!(e.contains(says), "{args}: {e}");
+        assert!(app.prefs == prefs && app.keymap_text == keys && app.tool == tool, "{args}");
+        let kept = splice_app::prefs::Prefs::load(&dir.join("config"));
+        assert_eq!(kept.default_transition, prefs.default_transition, "{args}");
+    }
+    try_call(&mut app, "set_preferences", &all).unwrap();
+    assert_eq!(
+        (app.prefs.default_transition.style.motion(), app.keymap.keys_of(Action::SaveProject)),
+        ("iris", "F9".into())
+    );
+    assert_eq!((app.prefs.autosave_seconds, app.prefs.cache_mib), (7, 999));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two exports of which the second is cancelled or made while the question names the first.
+fn queue_changes_after_the_question(action: &'static str) {
+    let dir = common::scratch(&format!("care-queue-{action}"));
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let media = common::media(&dir);
+    app.run(Command::Import(vec![media.prores.clone()])).unwrap();
+    common::wait_probes(&mut app);
+    let id = common::media_id(&app, &media.prores);
+    // (Long enough to be at work still when the answer comes.)
+    for _ in 0..16 {
+        try_call(&mut app, "add_clip", &json!({ "media": id.as_str(), "mode": "append" })).unwrap();
+    }
+    app.run(Command::SaveAs(dir.join("film.splice"))).unwrap();
+    common::settle(&mut app);
+    let stand = Stand::start(Form::Claude, script(vec![("render_queue", json!({ "action": action }))]));
+    talk_to(&mut app, &stand, Form::Claude);
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    let cancelled = action == "retry";
+    let mine = |h: &mut Harness<'_, SpliceApp>, name: &str| {
+        let a = h.state_mut();
+        a.queue_export(ExportSettings::new(name, &dir)).unwrap();
+        if cancelled {
+            a.queue.jobs.last_mut().unwrap().state = State::Cancelled;
+        }
+    };
+    mine(&mut h, "one");
+    h.state_mut().tell_assistant("that export, please", false).unwrap();
+    step_until(&mut h, "the question", |a| !a.agent.asked().is_empty());
+    let asked = format!("{:?}", h.state().agent.asked());
+    assert!(asked.contains("one.mov") && !asked.contains("two.mov"), "{asked}");
+    mine(&mut h, "two");
+    h.state_mut().answer_assistant(true, false);
+    until_idle(&mut h);
+    let said = told(&stand, 0, 0).0;
+    assert!(said.contains("The render queue changed"), "{said}");
+    let two = &h.state().queue.jobs.iter().find(|j| j.settings.path.ends_with("two.mov")).unwrap().state;
+    assert_eq!(matches!(two, State::Cancelled), cancelled, "{two:?}: nobody was asked about it");
+    h.state_mut().queue.jobs.iter_mut().for_each(|j| j.state = State::Cancelled);
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_yes_to_cancelling_one_export_cancels_no_other() {
+    queue_changes_after_the_question("cancel");
+}
+
+#[test]
+fn a_yes_to_making_one_export_makes_no_other() {
+    queue_changes_after_the_question("retry");
+}
+
+/// One yes to two calls: while the first is at work the user adds an export, which the second, to
+/// cancel, was not asked about. One that was named and has ended meanwhile is no reason to ask again.
+#[test]
+fn a_yes_holds_for_what_it_named_until_the_call_has_its_turn() {
+    let dir = common::scratch("care-queue-later");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let media = common::media(&dir);
+    app.run(Command::Import(vec![media.prores.clone()])).unwrap();
+    common::wait_probes(&mut app);
+    let id = common::media_id(&app, &media.prores);
+    for _ in 0..16 {
+        try_call(&mut app, "add_clip", &json!({ "media": id.as_str(), "mode": "append" })).unwrap();
+    }
+    saved(&mut app, &dir.join("film.splice"));
+    let sound = clips(&app, "A1");
+    let louder = || ("normalize_sound", json!({ "clips": sound, "loudness": -16 }));
+    let cancel = || ("render_queue", json!({ "action": "cancel" }));
+    let mut said = vec![Says::Answer("", vec![louder(), cancel()]), Says::Answer("Done.", vec![])];
+    said.extend(vec![Says::Answer("", vec![louder(), cancel()]), Says::Answer("Done.", vec![])]);
+    let stand = Stand::start(Form::Claude, said);
+    talk_to(&mut app, &stand, Form::Claude);
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    let export = |h: &mut App, name: &str| h.state_mut().queue_export(ExportSettings::new(name, &dir)).unwrap();
+    let is = |a: &SpliceApp, name: &str| {
+        let job = a.queue.jobs.iter().find(|j| j.settings.path.ends_with(format!("{name}.mov")));
+        job.is_some_and(|j| matches!(j.state, State::Cancelled))
+    };
+    // (Two that wait behind one that works.)
+    for name in ["one", "two"] {
+        export(&mut h, name);
+    }
+    let begin = |h: &mut App| {
+        h.state_mut().tell_assistant("louder, and stop the exports", false).unwrap();
+        step_until(h, "the question", |a| !a.agent.asked().is_empty());
+    };
+    let at_work = |a: &SpliceApp| a.agent.log().iter().any(|e| matches!(e, Entry::Did { step: Step::Running, .. }));
+    begin(&mut h);
+    h.state_mut().answer_assistant(true, false);
+    step_until(&mut h, "the first call", at_work);
+    export(&mut h, "three");
+    until_idle(&mut h);
+    let (text, failed) = told(&stand, 0, 1);
+    assert!(failed && text.contains("The render queue changed"), "{text}");
+    assert!(!["one", "two", "three"].iter().any(|n| is(h.state(), n)), "nothing was stopped");
+
+    begin(&mut h);
+    let two = h.state().queue.jobs.iter().position(|j| j.settings.path.ends_with("two.mov")).unwrap();
+    h.state_mut().queue.jobs[two].state = State::Cancelled;
+    h.state_mut().answer_assistant(true, false);
+    until_idle(&mut h);
+    let (text, failed) = told(&stand, 2, 1);
+    assert!(!failed && text.contains("\"done\":2"), "{text}");
+    h.state_mut().queue.jobs.iter_mut().for_each(|j| j.state = State::Cancelled);
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Of several exports one is refused: the others are made, and both are told.
+#[test]
+fn an_export_that_is_refused_does_not_hide_the_one_that_is_made() {
+    let dir = common::scratch("care-queue-some");
+    let Some((mut app, _)) = gpu_app(&dir) else { return };
+    let media = common::media(&dir);
+    app.run(Command::Import(vec![media.prores.clone()])).unwrap();
+    common::wait_probes(&mut app);
+    let id = common::media_id(&app, &media.prores);
+    try_call(&mut app, "add_clip", &json!({ "media": id.as_str(), "mode": "append" })).unwrap();
+    for _ in 0..2 {
+        app.queue_export(ExportSettings::new("mine", &dir)).unwrap();
+        app.queue.jobs.iter_mut().for_each(|j| j.state = State::Cancelled);
+    }
+    let said = try_call(&mut app, "render_queue", &json!({ "action": "retry" })).unwrap();
+    assert_eq!((&said["done"], said["notDone"].as_array().map(Vec::len)), (&json!(1), Some(1)), "{said}");
+    assert!(said["notDone"][0]["why"].as_str().unwrap().contains("writes this file"), "{said}");
+    assert!(app.queue.jobs[0].state != State::Cancelled && app.queue.jobs[1].state == State::Cancelled);
+    // With none made it is an error as before.
+    let e = try_call(&mut app, "render_queue", &json!({ "action": "retry" })).unwrap_err();
+    assert!(e.contains("writes this file"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
 }

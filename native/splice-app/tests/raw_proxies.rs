@@ -290,11 +290,16 @@ fn a_clip_is_shown_from_a_proxy_with_its_own_settings_only() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The files under `d` this process has open (Linux).
+/// The files under `d` this process has open (Linux), but the lock that says this copy of Splice
+/// runs: with an export in the queue it is held until the program ends, whatever is opened.
 fn open_under(d: &Path) -> Vec<PathBuf> {
     let Ok(all) = std::fs::read_dir("/proc/self/fd") else { return Vec::new() };
     let of = |e: std::io::Result<std::fs::DirEntry>| std::fs::read_link(e.ok()?.path()).ok();
-    all.filter_map(of).filter(|p| p.starts_with(d)).collect()
+    let lock = |p: &PathBuf| {
+        let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        p.starts_with(d.join("config/queue")) && name.starts_with("live-") && name.ends_with(".lock")
+    };
+    all.filter_map(of).filter(|p| p.starts_with(d) && !lock(p)).collect()
 }
 
 /// Nothing under `d` stays open (Linux).

@@ -525,6 +525,19 @@ fn drop_choices(p: &Project, next: &mut Project, lost: &Lost) {
     }
 }
 
+/// Whether the transition into `c` goes when what is between two times is taken out of its track
+/// (`gone`), or something else is put there: it is on in that time, or its cut is at its edge.
+pub fn transition_goes(p: &Project, c: &Clip, from: Time, to: Time, gone: bool) -> bool {
+    let t = c.transition_kind();
+    if !(is_blend(&t) || t == Transition::Native) {
+        return false;
+    }
+    let head = c.start - transition_before(p, c);
+    let tail = head + requested_transition_length(p, c);
+    let cut_in_range = c.start >= from - E6 && if gone { c.start <= to + E6 } else { c.start < to - E6 };
+    cut_in_range || (head < to - E6 && tail > from + E6)
+}
+
 /// `clearRange`: remove material between two times on the given lanes, cutting clips that
 /// cross the range. Call `settle` on the result once the edit has moved what it moves.
 pub(super) fn clear_range(
@@ -540,14 +553,7 @@ pub(super) fn clear_range(
     let mut lost = Lost::default();
     for i in 0..source.clips.len() {
         let c = &source.clips[i];
-        let t = c.transition_kind();
-        if !lane_in(lanes, c) || !(is_blend(&t) || t == Transition::Native) {
-            continue;
-        }
-        let head = c.start - transition_before(source, c);
-        let tail = head + requested_transition_length(source, c);
-        let cut_in_range = c.start >= from - E6 && if lift { c.start <= to + E6 } else { c.start < to - E6 };
-        if cut_in_range || (head < to - E6 && tail > from + E6) {
+        if lane_in(lanes, c) && transition_goes(source, c, from, to, lift) {
             lost.add(c);
             let mut c = source.clips.make_mut(i);
             c.transition = Some(Transition::None);
@@ -990,6 +996,7 @@ pub(super) fn base_clip(
         denoise: None,
         camera: None,
         placed: None,
+        follow: None,
         raw_settings: None,
         audio_fx: None,
         channel_map: None,
@@ -1177,6 +1184,7 @@ pub fn place_source(p: &ValidProject, id: &str, how: &Placement, ctx: Ctx, ids: 
     }
     let clips = source_clips(p, item, &selection, (speed != 1.0).then_some(speed), start, picture, sound, ids);
     next.clips.extend(clips.into_iter().map(Arc::new));
+    super::subclips::let_new_go(p, &mut next, id);
     if used_marks {
         next.marks = None;
     }
@@ -1268,6 +1276,9 @@ pub fn place_in_a_row(
         }
         next.clips.extend(run.clips.into_iter().map(Arc::new));
     }
+    for i in items {
+        super::subclips::let_new_go(p, &mut next, &i.media);
+    }
     Ok(Row { next: if placed > 0 { commit(p, next, ctx)? } else { None }, placed, refused })
 }
 
@@ -1300,6 +1311,7 @@ pub fn add_to_timeline(p: &ValidProject, id: &str, ctx: Ctx, ids: &mut Ids) -> O
     ensure_unblocked(&ctx)?;
     let mut next = p.to_project();
     next.clips.extend(clips.into_iter().map(Arc::new));
+    super::subclips::let_new_go(p, &mut next, id);
     commit(p, next, ctx)
 }
 
@@ -2222,6 +2234,7 @@ fn detach_audio(source: &mut Project, index: usize, ids: &mut Ids) -> Result<Cli
         denoise: None,
         camera: None,
         placed: None,
+        follow: None,
         raw_settings: None,
         embedded_audio: None,
         color_label: None,

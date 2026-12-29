@@ -1,4 +1,4 @@
-//! H.264 and HEVC through the user's own `ffmpeg` program, for machines without an encoder this
+//! H.264, HEVC and AV1 through the user's own `ffmpeg` program, for machines without an encoder this
 //! build can use.
 //!
 //! x264 and x265 are GPL, so Splice neither links nor ships them. An `ffmpeg` the user installed
@@ -43,6 +43,8 @@ pub struct ExternalFfmpeg {
     pub hevc: bool,
     /// libx265 at 10 bits.
     pub hevc_10bit: bool,
+    /// SVT-AV1, or else libaom, at 8 and 10 bits.
+    pub av1: Option<&'static str>,
 }
 
 /// `ffmpeg` in the folders of `PATH` (absolute ones only, so never one lying in the current
@@ -86,12 +88,23 @@ fn stop(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// The encoder a program needs for a codec.
+pub fn library(codec: VideoCodec) -> &'static str {
+    match codec {
+        VideoCodec::H264(_) => "libx264",
+        VideoCodec::Av1 { .. } => "libsvtav1 or libaom-av1",
+        _ => "libx265",
+    }
+}
+
 impl ExternalFfmpeg {
     /// Asks `program` which encoders it has; an answer must come within `timeout`.
     pub fn probe(program: &Path, timeout: Duration) -> std::result::Result<ExternalFfmpeg, String> {
         let deadline = Instant::now() + timeout;
         let x264 = ask(program, "libx264", deadline)?;
         let x265 = ask(program, "libx265", deadline)?;
+        let svt = ask(program, "libsvtav1", deadline)?;
+        let aom = ask(program, "libaom-av1", deadline)?;
         let has = |help: &str, name: &str, format: &str| {
             help.contains(&format!("Encoder {name} "))
                 && help
@@ -104,6 +117,10 @@ impl ExternalFfmpeg {
             h264: has(&x264, "libx264", "yuv420p"),
             hevc: has(&x265, "libx265", "yuv420p"),
             hevc_10bit: has(&x265, "libx265", "yuv420p10le"),
+            av1: [("libsvtav1", &svt), ("libaom-av1", &aom)]
+                .into_iter()
+                .find(|(name, help)| ["yuv420p", "yuv420p10le"].iter().all(|f| has(help, name, f)))
+                .map(|(name, _)| name),
         })
     }
 
@@ -113,6 +130,7 @@ impl ExternalFfmpeg {
             VideoCodec::H264(_) if self.h264 => Some("libx264"),
             VideoCodec::Hevc { ten_bit: false, .. } if self.hevc => Some("libx265"),
             VideoCodec::Hevc { ten_bit: true, .. } if self.hevc_10bit => Some("libx265"),
+            VideoCodec::Av1 { .. } => self.av1,
             _ => None,
         }
     }
@@ -224,7 +242,11 @@ fn arguments(s: &EncodeSettings, encoder: &str) -> Vec<String> {
     add(&["-color_range", range, "-colorspace", matrix, "-color_primaries", primaries, "-color_trc", transfer]);
     let rate = s.rate_control();
     match rate.quality {
+        // (libaom takes the quality alone only with no bit rate.)
+        Some(q) if encoder == "libaom-av1" => add(&["-crf", &q.to_string(), "-b:v", "0"]),
         Some(q) => add(&["-crf", &q.to_string()]),
+        // (SVT-AV1 takes no most beside a mean.)
+        None if encoder.ends_with("av1") => add(&["-b:v", &rate.bitrate.to_string()]),
         None => add(&[
             "-b:v",
             &rate.bitrate.to_string(),
@@ -234,7 +256,12 @@ fn arguments(s: &EncodeSettings, encoder: &str) -> Vec<String> {
             &rate.bitrate.saturating_mul(2).min(i32::MAX as u64).to_string(),
         ]),
     }
-    add(&["-g", &s.rate.nominal().max(1).to_string(), "-bf", "2"]);
+    add(&["-g", &s.rate.nominal().max(1).to_string()]);
+    match encoder {
+        "libsvtav1" => add(&["-preset", "7"]),
+        "libaom-av1" => add(&["-cpu-used", "6", "-row-mt", "1"]),
+        _ => add(&["-bf", "2"]),
+    }
     if encoder == "libx265" {
         add(&["-x265-params", "log-level=error", "-tag:v", "hvc1"]);
     }
@@ -249,7 +276,7 @@ fn arguments(s: &EncodeSettings, encoder: &str) -> Vec<String> {
 impl Process {
     pub(crate) fn start(external: &ExternalFfmpeg, s: &EncodeSettings) -> std::result::Result<Process, String> {
         let shown = external.program.display();
-        let what = if matches!(s.codec, VideoCodec::H264(_)) { "libx264" } else { "libx265" };
+        let what = library(s.codec);
         let name = external.encoder(s.codec).ok_or_else(|| {
             let bits = if s.codec.planar().depth > 8 { " at 10 bits" } else { "" };
             format!("{shown} has no {what}{bits}")

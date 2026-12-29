@@ -1,6 +1,6 @@
 //! Which files a call touches, and the folders the user has said yes to in this chat: a read is
 //! asked about once for a folder, a new file each time unless the user said otherwise, and what
-//! changes or takes away a file that is there always.
+//! makes a folder of files, or changes or takes away a file that is there, always.
 
 use std::path::{Path, PathBuf};
 
@@ -38,6 +38,8 @@ pub fn touches(tool: &Tool, a: &Value, base: Option<&Path>) -> Touches {
         "relink_media" | "load_look" | "import_captions" => read(given("path").and_then(around)),
         "export_look" | "export_captions" | "export_markers" | "export_aaf" => write(given("path").and_then(around)),
         "export_timeline" => write(given("folder")),
+        // (A folder of its own each time.)
+        "export_video" if a["format"].as_str().and_then(crate::export::pictures).is_some() => Touches::Always,
         "export_video" if a["path"].is_string() => write(given("path").and_then(around)),
         "export_video" => write(base.map(Path::to_path_buf)),
         "save_project" if a["path"].is_string() => write(given("path").and_then(around)),
@@ -248,10 +250,14 @@ mod tests {
         assert!(!is(&f, "export_markers", write("in it/a.csv")), "that is another folder");
         assert!(!is(&f, "export_markers", write("in it/../../a.csv")));
         assert!(!is(&f, "import_files", json!({ "paths": [dir.join("a.mov")] })), "to write is not to read");
-        // What changes a file that is there is asked about every time.
-        for (name, a) in
-            [("save_project", json!({})), ("save_to_premiere", json!({})), ("open_project", write("a.splice"))]
-        {
+        // What changes a file that is there, or makes a folder of files, is asked about every time.
+        let stills = json!({ "format": "png", "path": dir.join("stills") });
+        for (name, a) in [
+            ("save_project", json!({})),
+            ("save_to_premiere", json!({})),
+            ("open_project", write("a.splice")),
+            ("export_video", stills),
+        ] {
             yes(&mut f, name, a.clone(), true);
             assert!(!is(&f, name, a), "{name}");
         }

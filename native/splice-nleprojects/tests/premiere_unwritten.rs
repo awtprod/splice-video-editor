@@ -200,6 +200,7 @@ fn every_field() -> Clip {
         channel_map: Some(ChannelMap::Left),
         audio_stream: Some(json!(1)),
         nested_sequence: Some(json!("s1")),
+        follow: serde_json::from_value(json!({"clip": "c", "mask": 0, "home": [0.5, 0.5, 0.2, 0]})).unwrap(),
         premiere_track: Some(json!(0)),
         premiere_index: Some(json!(0)),
         native_time_remap: Some(json!(true)),

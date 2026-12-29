@@ -5,6 +5,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use splice_model::camera::{
     self as model, Camera, MAX_FRAMES, MAX_POINTS, Path, Placed, Point, Points, Shot, Stands, footage, set_floor,
+    through_lens,
 };
 use splice_model::edit::ops::Ctx;
 use splice_model::migrate::open_any;
@@ -78,9 +79,9 @@ fn near(a: [f64; 2], b: [f64; 2], most: f64) {
 }
 
 /// Where a sheet's place is seen.
-fn on(m: &M3, p: [f64; 2]) -> [f64; 2] {
+fn on(m: &M3, bend: f64, p: [f64; 2]) -> [f64; 2] {
     let q = apply(m, [p[0], p[1], 1.0]);
-    [q[0] / q[2], q[1] / q[2]]
+    through_lens([q[0] / q[2], q[1] / q[2]], bend, ASPECT)
 }
 
 #[test]
@@ -169,7 +170,7 @@ fn a_sheet_is_seen_where_its_places_are() {
             anchor: [0.3, 0.8],
             extra: Default::default(),
         };
-        let m = c.sheet(shot, &placed, ASPECT).unwrap();
+        let m = placed.sheet(shot, ASPECT).unwrap();
         let sides = transposed(&turned(placed.rotation));
         for p in [[0.3, 0.8], [0.0, 0.0], [1.0, 1.0], [0.5, 0.2]] {
             let (u, v) = ((p[0] - 0.3) * 0.4, (p[1] - 0.8) * 0.4 / ASPECT);
@@ -178,13 +179,12 @@ fn a_sheet_is_seen_where_its_places_are() {
                 splice_model::space::add(times(sides[0], u), times(sides[1], v)),
             );
             let (seen, ahead) = shot.sees(x, bend, ASPECT).unwrap();
-            // (Round the anchor the lens is followed to the first order.)
-            near(on(&m, p), seen, if bend == 0.0 || p == [0.3, 0.8] { 1e-9 } else { 5e-4 });
+            near(on(&m, bend, p), seen, 1e-9);
             assert!((apply(&m, [p[0], p[1], 1.0])[2] - ahead).abs() < 1e-9);
         }
         let ray = shot.ray([0.7, 0.9], bend, ASPECT);
         near(shot.sees(splice_model::space::add(shot.at, times(ray, 4.0)), bend, ASPECT).unwrap().0, [0.7, 0.9], 1e-6);
-        assert_eq!(c.sheet(shot, &Placed { position: [0.0, 0.0, -5.0], ..placed }, ASPECT), None, "behind it");
+        assert_eq!(Placed { position: [0.0, 0.0, -5.0], ..placed }.sheet(shot, ASPECT), None, "behind it");
     }
 }
 
@@ -194,10 +194,10 @@ fn a_floor_is_level_and_what_was_placed_stays_where_it_was_seen() {
     let t = at(1.6);
     let faces = c.place(t, [0.5, 0.75], Stands::Faces, [0.5, 1.0]).unwrap();
     assert!(c.place(t, [0.5, 0.75], Stands::Lies, [0.5, 0.5]).unwrap_err().contains("floor first"));
-    let before = c.sheet(c.shot(t, false), &faces, ASPECT).unwrap();
-    near(on(&before, [0.5, 1.0]), [0.5, 0.75], 1e-9);
+    let before = faces.sheet(c.shot(t, false), ASPECT).unwrap();
+    near(on(&before, 0.0, [0.5, 1.0]), [0.5, 0.75], 1e-9);
     // As wide as the picture, turned to the camera.
-    near(on(&before, [0.0, 1.0]), [0.0, 0.75], 1e-6);
+    near(on(&before, 0.0, [0.0, 1.0]), [0.0, 0.75], 1e-6);
 
     let p = project(&c, Some(&faces));
     let ctx = CTX;
@@ -216,18 +216,18 @@ fn a_floor_is_level_and_what_was_placed_stays_where_it_was_seen() {
     assert!(list[20].at[1] < -0.5 && d.path.list()[0].at[1] < -1.0, "up is where the camera is");
     let placed = next.clip("t").unwrap().placed.clone().unwrap();
     assert_eq!(placed.camera, d.id);
-    let after = d.sheet(d.shot(t, false), &placed, ASPECT).unwrap();
+    let after = placed.sheet(d.shot(t, false), ASPECT).unwrap();
     for p in [[0.0, 0.0], [1.0, 0.0], [0.4, 1.0]] {
-        near(on(&before, p), on(&after, p), 1e-4);
+        near(on(&before, 0.0, p), on(&after, 0.0, p), 1e-4);
     }
 
     // On the floor, upright on it, and on the wall.
     let lies = d.place(t, [0.4, 0.8], Stands::Lies, [0.5, 0.5]).unwrap();
     assert!(lies.position[1].abs() < 1e-6 && (lies.rotation[0] + 90.0).abs() < 1e-3, "{lies:?}");
     let shot = d.shot(t, false);
-    let flat = d.sheet(shot, &lies, ASPECT).unwrap();
-    near(on(&flat, [0.5, 0.5]), [0.4, 0.8], 1e-6);
-    assert!(on(&flat, [0.5, 0.4])[1] < 0.8, "its top is farther away");
+    let flat = lies.sheet(shot, ASPECT).unwrap();
+    near(on(&flat, 0.0, [0.5, 0.5]), [0.4, 0.8], 1e-6);
+    assert!(on(&flat, 0.0, [0.5, 0.4])[1] < 0.8, "its top is farther away");
     let stands = d.place(t, [0.4, 0.8], Stands::Upright, [0.5, 1.0]).unwrap();
     assert!(stands.position[1].abs() < 1e-6 && stands.rotation[0].abs() < 1e-3 && stands.rotation[2].abs() < 1e-3);
     let (_, wall) = d.seen(t).into_iter().find(|(i, _)| *i == 17).unwrap();

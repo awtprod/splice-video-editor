@@ -13,7 +13,7 @@ static SERIAL: Mutex<()> = Mutex::new(());
 
 const W: u32 = 8192;
 const H: u32 = 4352;
-const FORMAT: PlaneFormat = PlaneFormat { log2_chroma_w: 0, log2_chroma_h: 0, depth: 16, alpha: false };
+const FORMAT: PlaneFormat = PlaneFormat { log2_chroma_w: 0, log2_chroma_h: 0, depth: 16, alpha: false, float: false };
 /// Bytes of the two planes in one read-back buffer (rows padded to 256).
 const NEED: u64 = 2 * (W as u64 * 4).next_multiple_of(256) * H as u64;
 

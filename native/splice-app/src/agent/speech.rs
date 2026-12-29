@@ -754,7 +754,7 @@ fn shorten_pauses(app: &mut SpliceApp, a: &Value) -> Run {
         return Err("What is left of a pause cannot be longer than the pause.".into());
     }
     let (left, goes): (Vec<_>, Vec<_>) =
-        said.pauses(longer).into_iter().partition(|p| p.1.is_some() && a["with_sounds"] != true);
+        said.pauses(app.doc.project(), longer).into_iter().partition(|p| p.1.is_some() && a["with_sounds"] != true);
     let note = match left.len() {
         0 => String::new(),
         n => {

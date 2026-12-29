@@ -145,6 +145,8 @@ codes! {
     OffGrid = "migrate.off-grid",
     /// The file is not a project this crate can read.
     Unreadable = "file.unreadable",
+    /// The project was made with a newer Splice and cannot be read by this one.
+    NewerProject = "project.newer",
     /// A frame rate Splice does not read (above 1,000 fps).
     UnsupportedRate = "project.rate",
     /// A frame size Splice does not read.

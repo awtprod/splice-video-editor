@@ -568,6 +568,8 @@ pub struct Mask {
     pub points: Option<Vec<[f64; 2]>>,
     /// What it follows in the picture ([`crate::track`]).
     pub track: Option<crate::track::Track>,
+    /// Another clip's track it goes along with ([`crate::follow`]); then it has none itself.
+    pub follow: Option<crate::follow::Follow>,
     /// Unknown fields.
     #[serde(flatten)]
     pub extra: Extra,
@@ -849,6 +851,8 @@ pub struct Clip {
     pub camera: Option<std::sync::Arc<crate::camera::Camera>>,
     /// Where it is in the scene of another clip's camera.
     pub placed: Option<crate::camera::Placed>,
+    /// Another clip's track it goes along with ([`crate::follow`]).
+    pub follow: Option<crate::follow::Follow>,
     /// Camera RAW decode settings.
     pub raw_settings: Option<RawSettings>,
     /// Clip audio effects.

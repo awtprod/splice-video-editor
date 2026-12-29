@@ -433,13 +433,16 @@ pub(crate) fn from_to(tc: &splice_model::timecode::SequenceTimecode, g: &Gone) -
     format!("{} – {}", tc.label(g.from), tc.label(g.to))
 }
 
-/// The words of a part of a file, by the part's own times, and the number of the first of them.
+/// The words of a part of a file (whose middle is in it, as on the timeline), by the part's own times,
+/// and the number of the first of them.
 pub(crate) fn part(words: &[Word], from: Time, long: Time) -> (Vec<Word>, usize) {
     let ms = |t: Time| (t.as_secs_f64() * 1000.0).round() as u32;
     let (from, to) = (ms(from), if long > Time::ZERO { ms(from + long) } else { u32::MAX });
-    let first = words.partition_point(|w| w.from < from);
-    let words = words[first..].iter().take_while(|w| w.from < to);
-    (words.map(|w| Word { from: w.from - from, to: w.to - from, ..w.clone() }).collect(), first)
+    let middle = |w: &Word| w.from.midpoint(w.to);
+    let first = words.partition_point(|w| middle(w) < from);
+    let words = words[first..].iter().take_while(|w| middle(w) < to);
+    let own = |t: u32| t.clamp(from, to) - from;
+    (words.map(|w| Word { from: own(w.from), to: own(w.to), ..w.clone() }).collect(), first)
 }
 
 /// The source times of words that are quoted, ms.
@@ -801,9 +804,12 @@ impl SpliceApp {
         let mut unheard: Vec<String> = ranges.iter().flat_map(|r| said.unheard(r.0, r.1, about)).collect();
         unheard.sort();
         unheard.dedup();
+        let before = self.doc.project().clone();
         if !self.edit(|p, c, ids| ops::remove_ranges(p, ranges, true, about, c, ids))? {
             return Ok(());
         }
+        let still = crate::following::first_of(crate::following::left_behind(&before, self.doc.project()), 3);
+        let still: String = still.into_iter().map(|s| format!(" {s}")).collect();
         let gone = |t: Time| ranges.iter().fold(Time::ZERO, |sum, r| sum + (t.min(r.1) - r.0).max(Time::ZERO));
         self.stop_program();
         // On what comes after the cut, or on what was under it.
@@ -813,14 +819,14 @@ impl SpliceApp {
         let cuts = if ranges.len() == 1 { "1 cut".into() } else { format!("{} cuts", ranges.len()) };
         let removed = match removed.len() {
             0 => String::new(),
-            n if n > 5 => format!(" {n} clips are gone entirely, among them {}.", removed[..5].join(", ")),
+            n if n > 5 => format!(" {n} things are gone entirely, among them {}.", removed[..5].join(", ")),
             _ => format!(" Gone entirely: {}.", removed.join(", ")),
         };
         let unheard = match unheard.len() {
             0 => String::new(),
             _ => format!(" Cut without a transcript: {}.", unheard.join(", ")),
         };
-        self.notify(format!("{cuts}: {all:.1} s shorter.{removed}{unheard}"));
+        self.notify(format!("{cuts}: {all:.1} s shorter.{removed}{unheard}{still}"));
         Ok(())
     }
 

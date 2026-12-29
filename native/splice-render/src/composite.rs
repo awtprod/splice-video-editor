@@ -740,8 +740,9 @@ struct LayerParams {
     /// how much of it there is.
     dip: [f32; 4],
     vignette: [f32; 4],
-    /// Perspective: the third row of output pixel → sheet pixel, and what there is of the sheet.
-    persp: [[f32; 4]; 2],
+    /// Perspective: the third row of output pixel → sheet pixel, what there is of the sheet, and the
+    /// lens it is seen through ([`crate::through::FNS`]).
+    persp: [[f32; 4]; 4],
     /// Masks, key and stabilisation ([`crate::fx`]).
     fx: crate::fx::FxParams,
 }
@@ -756,7 +757,7 @@ fn picture_aspect(frame: &GpuFrame) -> f64 {
 }
 
 /// A dip's colour as [`LayerParams::dip`] has it.
-fn dip_colour(codes: [f32; 3], settings: &ComposeSettings, much: f32) -> [f32; 4] {
+pub(crate) fn dip_colour(codes: [f32; 3], settings: &ComposeSettings, much: f32) -> [f32; 4] {
     let codes = codes.map(|c| f64::from(c.clamp(0.0, 1.0)));
     let [r, g, b] = if settings.signal == SignalCurve::Sdr {
         codes
@@ -941,7 +942,12 @@ fn params(
         p.crop = [-1e9, -1e9, 1e9, 1e9];
         let row = |r: [f64; 3]| [r[0] as f32, r[1] as f32, r[2] as f32, 0.0];
         (p.inv0, p.inv1) = (row(sheet.back[0]), row(sheet.back[1]));
-        p.persp = [row(sheet.back[2]), [b.x0 as f32, b.y0 as f32, b.x1 as f32, b.y1 as f32]];
+        p.persp[0] = row(sheet.back[2]);
+        p.persp[1] = [b.x0 as f32, b.y0 as f32, b.x1 as f32, b.y1 as f32];
+        if let Some(l) = &sheet.lens {
+            p.persp[2] = [l.to.a as f32, l.to.b as f32, l.to.c as f32, l.by as f32];
+            p.persp[3] = [l.to.d as f32, l.to.e as f32, l.to.f as f32, 1.0];
+        }
     }
     if hdr_graded {
         // Graded in BT.709 linear light (`prim2` goes on to the target's primaries).
@@ -1049,7 +1055,7 @@ pub(crate) fn generate(key: &ShaderKey) -> String {
     grain_at: vec4<f32>,
     dip: vec4<f32>,
     vignette: vec4<f32>,
-    persp: array<vec4<f32>, 2>,
+    persp: array<vec4<f32>, 4>,
     fx: F,
 }
 @group(0) @binding(0) var p0: texture_2d<u32>;

@@ -225,6 +225,8 @@ pub fn commit(before: &ValidProject, mut after: Project, ctx: super::ops::Ctx) -
     if delta.is_empty() && header_eq(before, &after) && media_same(before, &after) {
         return Ok(None);
     }
+    // (After the checks: what follows a clip on another track may be locked, and only learns the name.)
+    crate::follow::settle(before, &mut after);
     after.duration = Some(after.timeline_end());
     Ok(Some(ValidProject::checked_edit(after)))
 }

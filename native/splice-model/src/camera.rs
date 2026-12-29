@@ -310,9 +310,7 @@ impl Shot {
         if y[2] <= 1e-6 {
             return None;
         }
-        let q = [self.focal * y[0] / y[2], self.focal * y[1] / y[2]];
-        let s = bent(q, bend).0;
-        Some(([0.5 + q[0] * s, 0.5 + q[1] * s * aspect], y[2]))
+        Some((through_lens([self.focal * y[0] / y[2], self.focal * y[1] / y[2]], bend, aspect), y[2]))
     }
 
     /// The direction in the scene of what is seen at `p`, fractions of the picture.
@@ -333,12 +331,12 @@ impl Shot {
     }
 }
 
-/// How many times farther out a place is drawn, and how fast that grows with the square of its
-/// distance (no farther out than the lens was measured: beyond that it goes on evenly).
-fn bent(q: [f64; 2], bend: f64) -> (f64, f64) {
-    let r = q[0] * q[0] + q[1] * q[1];
-    const EDGE: f64 = 0.5;
-    if r < EDGE { (1.0 + bend * r, bend) } else { (1.0 + bend * EDGE, 0.0) }
+/// Where a lens that bends by `bend` shows what a straight one shows at `q` (picture widths from the
+/// middle): fractions of a picture `aspect` times as wide as high. (A lens is known no farther out
+/// than its picture goes: beyond that it goes on evenly.)
+pub fn through_lens(q: [f64; 2], bend: f64, aspect: f64) -> [f64; 2] {
+    let k = 1.0 + bend * (q[0] * q[0] + q[1] * q[1]).min(0.5);
+    [0.5 + q[0] * k, 0.5 + q[1] * k * aspect]
 }
 
 impl Camera {
@@ -367,39 +365,6 @@ impl Camera {
         let (t, last) = (micros(time), list.len() - 1);
         let frame = if last > 0 { (list[last].time - list[0].time) / last as i64 } else { 100_000 };
         t >= list[0].time - 2 && t <= list[last].time + frame * 3 / 2
-    }
-
-    /// Where the sheet of `placed`, as wide as `aspect` times its height, is seen in the camera's
-    /// picture: a map of the frame's fractions to the picture's, in three rows; the third number it
-    /// gives is how far ahead the place is, and above 0 before the camera. `None`: its anchor is
-    /// behind the camera. What the lens bends is followed at the anchor, and round it as far as a
-    /// flat map can.
-    pub fn sheet(&self, shot: &Shot, placed: &Placed, aspect: f64) -> Option<M3> {
-        let m = turned(placed.rotation);
-        let [ax, ay] = placed.anchor;
-        let (w, h) = (placed.size, placed.size / aspect);
-        // The scene's place of the frame's (u, v): u · x + v · y + o.
-        let along = transposed(&m);
-        let (x, y) = (times(along[0], w), times(along[1], h));
-        let o = sub(sub(placed.position, times(x, ax)), times(y, ay));
-        let [x, y, o] = [apply(&shot.turn, x), apply(&shot.turn, y), apply(&shot.turn, sub(o, shot.at))];
-        let anchor = apply(&shot.turn, sub(placed.position, shot.at));
-        if anchor[2] <= 1e-6 {
-            return None;
-        }
-        let q = [shot.focal * anchor[0] / anchor[2], shot.focal * anchor[1] / anchor[2]];
-        let (s, slope) = bent(q, self.bend);
-        // The lens at the anchor: q · s, and how that changes about it.
-        let j = |r: usize, c: usize| f64::from(r == c) * s + 2.0 * slope * q[r] * q[c];
-        let shift = |r: usize| q[r] * s - j(r, 0) * q[0] - j(r, 1) * q[1];
-        let row = |r: usize| -> V3 {
-            let of = |v: V3| {
-                let bent = shot.focal * (j(r, 0) * v[0] + j(r, 1) * v[1]) + shift(r) * v[2];
-                bent * if r == 1 { self.aspect } else { 1.0 } + 0.5 * v[2]
-            };
-            [of(x), of(y), of(o)]
-        };
-        Some([row(0), row(1), [x[2], y[2], o[2]]])
     }
 
     /// The points seen at `time`: which they are and where in the picture, fractions.
@@ -523,6 +488,22 @@ impl Placed {
             rotation: rotation_of(&product(by, &turned(self.rotation))),
             ..self.clone()
         }
+    }
+
+    /// Where the sheet, as wide as `aspect` times its height, is seen by a camera at `shot` with a
+    /// straight lens: a map of the frame's fractions, in three rows, to picture widths from the middle
+    /// (which [`through_lens`] takes to the picture's fractions); the third number it gives is how far
+    /// ahead the place is, and above 0 before the camera. `None`: all of it is behind the camera.
+    pub fn sheet(&self, shot: &Shot, aspect: f64) -> Option<M3> {
+        let [ax, ay] = self.anchor;
+        // The scene's place of the frame's (u, v): u · x + v · y + o.
+        let along = transposed(&turned(self.rotation));
+        let (x, y) = (times(along[0], self.size), times(along[1], self.size / aspect));
+        let o = sub(sub(self.position, times(x, ax)), times(y, ay));
+        let [x, y, o] = [apply(&shot.turn, x), apply(&shot.turn, y), apply(&shot.turn, sub(o, shot.at))];
+        let farthest = o[2] + x[2].max(0.0) + y[2].max(0.0);
+        let row = |r: usize, k: f64| [k * x[r], k * y[r], k * o[r]];
+        (farthest > 1e-6).then(|| [row(0, shot.focal), row(1, shot.focal), row(2, 1.0)])
     }
 }
 
