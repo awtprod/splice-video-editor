@@ -155,7 +155,7 @@ pub fn tools() -> Vec<Tool> {
 }
 
 /// What a yes to `lost_agreed` is to.
-const LOST_TOO: &str = "also where a magic mask lost what it was to hide, which is seen there";
+const LOST_TOO: &str = "also where a magic mask lost its thing and something hidden may be seen";
 
 /// The same with the clips and the frames of what an export draws. The user is told of them so.
 pub(super) fn lost_too(app: &mut SpliceApp, drawn: Option<(splice_model::ValidProject, (i64, i64))>) -> Option<String> {

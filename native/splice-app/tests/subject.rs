@@ -885,42 +885,28 @@ fn what_would_be_seen_when_it_is_lost_is_what_is_drawn_then() {
         m
     };
     let maps = h.state_mut().shared_maps();
-    // The disc's own pixels in the clip as it is, in both frames.
-    let picture = |h: &mut App<'_>, frame: i64| {
-        h.state_mut().run(Command::Seek(rate().frames(frame))).unwrap();
-        settle(h);
-        let (_, _, px) = h.state().program.view.read_display(&h.state().gpu.clone().unwrap()).unwrap();
-        px.as_chunks::<4>().0.to_vec()
-    };
     let show = |h: &mut App<'_>, own: Option<bool>, window: Option<bool>, invert: bool, amount: &Value| {
         let own: Vec<Value> = own.into_iter().map(turned).collect();
         let s = json!({ "id": 1, "invert": invert, "window": window.map(turned), "correction": amount });
         change(h, &clip, json!({ "effects": { "masks": own }, "color": { "secondaries": [s] } }));
     };
-    let frames = [20, 40];
     show(&mut h, None, None, false, &json!({}));
-    let plain = frames.map(|f| picture(&mut h, f));
+    let plain = [20, 40].map(|f| picture(&mut h, f));
     let ways = [None, Some(false), Some(true)];
     let amounts = [json!({}), json!({ "mosaic": 12 }), json!({ "blur": 25 }), json!({ "mosaic": 12, "blur": 25 })];
-    let (mut asked, mut wrong) = (0, Vec::new());
+    let (mut seen, mut wrong) = (0, Vec::new());
     for (own, window) in ways.into_iter().flat_map(|o| ways.map(|w| (o, w))) {
         for (invert, amount) in [false, true].into_iter().flat_map(|i| amounts.iter().map(move |a| (i, a))) {
             show(&mut h, own, window, invert, amount);
-            let hidden = [0, 1].map(|i| {
-                let now = picture(&mut h, frames[i]);
-                let disc =
-                    plain[i].iter().zip(&now).filter(|(p, _)| p[0] > 40 && f32::from(p[0]) > 1.3 * f32::from(p[2]));
-                let off = |(p, q): (&[u8; 4], &[u8; 4])| (0..3).map(|c| u32::from(p[c].abs_diff(q[c]))).sum::<u32>();
-                let all: Vec<u32> = disc.map(off).collect();
-                assert!(all.len() > 3000);
-                all.iter().sum::<u32>() as f32 / all.len() as f32 / 3.0
-            });
+            let hidden = disc_off(&mut h, &plain);
             // (The edge of the outline changes a little of what is seen as it was.)
             assert!(hidden.iter().all(|d| !(4.0..40.0).contains(d)), "neither hidden nor seen: {hidden:?}");
             let uncovers = hidden[0] > 40.0 && hidden[1] < 4.0;
             let asks = !splice_engine::subject::uncovered(h.state().doc.project(), &maps, (0, 48)).is_empty();
-            asked += usize::from(asks);
-            if asks != uncovers {
+            // (More than it has to: what blurs or takes away anything by the thing's outline is asked about.)
+            let can = own == Some(true) || window.is_some() && *amount != amounts[0];
+            seen += usize::from(uncovers);
+            if (uncovers && !asks) || asks != can {
                 wrong.push(format!(
                     "mask {own:?}, window {window:?}, correction {invert} {amount}: {hidden:?}, asks {asks}"
                 ));
@@ -930,7 +916,207 @@ fn what_would_be_seen_when_it_is_lost_is_what_is_drawn_then() {
     assert!(wrong.is_empty(), "{wrong:#?}");
     // Six where a correction alone hides it (three amounts, turned round twice or not at all), and where the mask
     // takes it away all that do not cover everything else.
-    assert_eq!(asked, 21);
+    assert_eq!(seen, 21);
+}
+
+/// The program's picture at a frame.
+fn picture(h: &mut App<'_>, frame: i64) -> Vec<[u8; 4]> {
+    h.state_mut().run(Command::Seek(rate().frames(frame))).unwrap();
+    settle(h);
+    let (_, _, px) = h.state().program.view.read_display(&h.state().gpu.clone().unwrap()).unwrap();
+    px.as_chunks::<4>().0.to_vec()
+}
+
+/// How far the disc's own pixels in frames 20 (it is found) and 40 (it is lost) are from `plain`, the clip as
+/// it is.
+fn disc_off(h: &mut App<'_>, plain: &[Vec<[u8; 4]>; 2]) -> [f32; 2] {
+    [0, 1].map(|i| {
+        let now = picture(h, [20, 40][i]);
+        let disc = plain[i].iter().zip(&now).filter(|(p, _)| p[0] > 40 && f32::from(p[0]) > 1.3 * f32::from(p[2]));
+        let off = |(p, q): (&[u8; 4], &[u8; 4])| (0..3).map(|c| u32::from(p[c].abs_diff(q[c]))).sum::<u32>();
+        let all: Vec<u32> = disc.map(off).collect();
+        assert!(all.len() > 3000);
+        all.iter().sum::<u32>() as f32 / all.len() as f32 / 3.0
+    })
+}
+
+/// What hides it may come with a keyframe, and may lie on another clip: it is hidden where it is found, seen
+/// where it is lost, and the export asks.
+#[test]
+fn what_hides_it_by_a_key_or_from_another_clip_asks_as_well() {
+    let _serial = serial();
+    let Some((mut h, clip, mask)) = lost_there("subject-keyed") else { return };
+    let dir = common::scratch("subject-keyed-out");
+    let with = |more: Value| {
+        let mut m = mask.clone();
+        m.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        m
+    };
+    let set = |h: &mut App<'_>, fields: Value| {
+        change(h, &clip, json!({ "effects": {}, "color": {}, "keyframes": {} }));
+        change(h, &clip, fields);
+    };
+    let correction =
+        |w: Value, c: Value| json!({ "color": { "secondaries": [{ "id": 1, "window": w, "correction": c }] } });
+    let asks = |h: &mut App<'_>, what: &str, plain: &[Vec<[u8; 4]>; 2]| {
+        let off = disc_off(h, plain);
+        assert!(off[0] > 30.0 && off[1] < 4.0, "{what}: hidden, then seen: {off:?}");
+        let e = export(h, &dir).expect_err(what);
+        assert!(e.contains("was not found in 18 frames") && e.ends_with("Export it like this?"), "{what}: {e}");
+    };
+    set(&mut h, json!({}));
+    let plain = [20, 40].map(|f| picture(&mut h, f));
+    let grown = [
+        ("secondary.1.window.opacity", 100.0, correction(with(json!({ "opacity": 0 })), json!({ "mosaic": 12 }))),
+        ("secondary.1.mosaic", 12.0, correction(with(json!({})), json!({}))),
+        ("secondary.1.blur", 25.0, correction(with(json!({})), json!({}))),
+        ("mask.0.opacity", 100.0, json!({ "effects": { "masks": [with(json!({ "invert": true, "opacity": 0 }))] } })),
+    ];
+    for (key, to, fields) in grown {
+        set(&mut h, fields);
+        let keys = json!([{ "time": 0.0, "value": 0.0 }, { "time": 0.4, "value": to }]);
+        let args = json!({ "clip": clip.to_string(), "value": key, "keys": keys });
+        common::stand::try_call(h.state_mut(), "set_keyframes", &args).unwrap();
+        settle(&mut h);
+        asks(&mut h, key, &plain);
+    }
+    // A copy above that is pixelated all over and cut out.
+    set(&mut h, json!({}));
+    let whole = h.state().doc.project().clone();
+    let mosaics = [
+        json!({ "color": { "secondaries": [{ "id": 1, "correction": { "mosaic": 12 } }] } }),
+        json!({ "finish": { "mosaic": { "amount": 12 } } }),
+    ];
+    for how in mosaics {
+        let mut p = whole.to_project();
+        let mut v = serde_json::to_value(&**p.clips.get(p.clip_index(&clip).unwrap()).unwrap()).unwrap();
+        v.as_object_mut().unwrap().remove("linkGroup");
+        let own = json!({ "id": "patch", "track": 2, "effects": { "masks": [mask] } });
+        for more in [&own, &how] {
+            v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        }
+        p.clips.push(Arc::new(serde_json::from_value(v).unwrap()));
+        h.state_mut().doc.editor.replace_current(splice_model::ValidProject::check(p).unwrap());
+        h.state_mut().program.renderer.redraw();
+        settle(&mut h);
+        asks(&mut h, &how.to_string(), &plain);
+    }
+    h.state_mut().doc.editor.replace_current(whole);
+    // And what only changes the colour of the thing goes out without a word.
+    set(&mut h, correction(with(json!({})), json!({ "saturation": 0, "temperature": 30, "exposure": 0.5 })));
+    assert_eq!(export(&mut h, &dir), Ok(()));
+}
+
+/// A map from before the present version of what follows says nothing of what was lost: it is not taken for
+/// a whole one, and is made again.
+#[test]
+fn a_map_of_an_earlier_version_is_followed_again() {
+    let _serial = serial();
+    let Some((mut h, clip, mask)) = lost_there("subject-earlier") else { return };
+    let dir = common::scratch("subject-earlier-out");
+    let maps = h.state_mut().shared_maps();
+    let id = mask["map"]["id"].as_str().unwrap();
+    let mut old = maps.about(id).unwrap();
+    old.by_version -= 1;
+    let mut w = maps.write(&old).unwrap();
+    for n in 0..FRAMES {
+        let at = |n: usize| rate().frames(n as i64);
+        let from = if n == 0 { Time::MIN } else { at(n) };
+        let to = if n + 1 == FRAMES { Time::MAX } else { at(n + 1) };
+        w.put(n as u64, splice_engine::maps::Span { from, to }, &maps.frame(id, n as u64).unwrap()).unwrap();
+    }
+    let mut m = mask.clone();
+    (m["invert"], m["map"]["id"]) = (true.into(), old.id().into());
+    change(&mut h, &clip, json!({ "effects": { "masks": [m] } }));
+    h.get_by_label_contains("was worked out by another version of Splice: the monitor shows that one");
+    let e = export(&mut h, &dir).unwrap_err();
+    assert!(e.contains("another version of Splice: press Follow through the clip"), "{e}");
+    follow(&mut h, "Follow through the clip for mask 1");
+    assert_eq!(self::mask(&h, &clip).map.unwrap().id, id);
+    assert!(export(&mut h, &dir).unwrap_err().contains("was not found in 18 frames"));
+}
+
+/// Exports left from last time whose yes is not there any more: their rows ask, and the button there is the
+/// answer to what the row says. The assistant's question for such an export names the same.
+#[test]
+fn a_kept_export_asks_in_its_row_and_its_button_is_a_yes() {
+    let _serial = serial();
+    let Some((mut h, clip, mask)) = lost_there("subject-kept") else { return };
+    let dir = common::scratch("subject-kept-out");
+    let mut m = mask.clone();
+    m["invert"] = true.into();
+    change(&mut h, &clip, json!({ "effects": { "masks": [m] } }));
+    // (Each of another sequence, so that what is said of one is not said of the others.)
+    let names = ["one", "two", "three"];
+    for name in names {
+        let mut p = h.state().doc.project().to_project();
+        p.name = name.into();
+        h.state_mut().doc.editor.replace_current(splice_model::ValidProject::check(p).unwrap());
+        export(&mut h, &dir).unwrap_err();
+        // (Large enough that it is not over before it is written down.)
+        let mut s = ExportSettings { size: Some((1920, 1080)), ..ExportSettings::new("kept", &dir) };
+        (s.path, s.mixdown) = (dir.join(name).with_extension("mov"), splice_app::export::Mixdown::None);
+        s.lost = true;
+        h.state_mut().queue_export(s).unwrap();
+    }
+    let kept = h.state().config_dir.join("queue");
+    step_until(&mut h, "all are written down", |_| std::fs::read_dir(&kept).map_or(0, Iterator::count) >= names.len());
+    if let Some(e) = h.state_mut().export.take() {
+        e.cancel();
+        let _ = e.wait(Duration::from_secs(60));
+        std::mem::forget(e);
+    }
+    let home = h.state().config_dir.parent().unwrap().to_path_buf();
+    let (maps, three) = (h.state_mut().shared_maps(), h.state().doc.project().clone());
+    drop(h);
+    // (As if the analyses had been deleted and this one made again.)
+    let folder = maps.root().join(mask["map"]["id"].as_str().unwrap());
+    let said = std::fs::read_dir(&folder).unwrap().map(|f| f.unwrap().path());
+    let said: Vec<_> = said.filter(|f| f.file_name().unwrap().to_string_lossy().starts_with("agreed-")).collect();
+    said.iter().for_each(|f| std::fs::remove_file(f).unwrap());
+    let (app, rs) = common::gui::gpu_app_started(&home, false).unwrap();
+    let mut h = harness(app, Some(rs), [1600.0, 1500.0]);
+    step_until(&mut h, "they are read", |a| a.queue.jobs.len() == names.len());
+    h.state_mut().show_tab(splice_app::app::Tab::Queue);
+    let press = |h: &mut App<'_>, button: &str, n: usize| {
+        (0..3).for_each(|_| h.step());
+        h.get_all_by_label(button).nth(n).unwrap().click();
+        (0..3).for_each(|_| h.step());
+        step_until(h, "it is tried", |a| a.queue.unfinished() == 0 && a.export.is_none());
+        (0..3).for_each(|_| h.step());
+    };
+    names.iter().for_each(|_| press(&mut h, "Start", 0));
+    let made = || names.map(|n| dir.join(n).with_extension("mov").exists());
+    const YES: &str = "Export like this";
+    assert_eq!((h.get_all_by_label(YES).count(), made()), (3, [false; 3]));
+    assert!(h.get_all_by_label_contains("was not found in 18 frames").count() >= 3);
+    press(&mut h, YES, 0);
+    assert_eq!(made(), [true, false, false], "it is what the row says");
+
+    // Less is left to ask than the third's row says: it says that now, and the next yes is to that.
+    let u = splice_engine::subject::uncovered(&three, &maps, (0, 48));
+    maps.agree(&u[0].map, &u[0].place, &u[0].what[..1]).unwrap();
+    press(&mut h, YES, 1);
+    assert_eq!(made(), [true, false, false]);
+    h.get_by_label_contains("was not found in 17 frames");
+    press(&mut h, YES, 1);
+    assert_eq!(made(), [true, false, true]);
+
+    // The assistant may change what it likes, and asks all the same.
+    let call = json!({ "action": "retry", "export": h.state().queue.jobs[1].id, "lost_agreed": true });
+    let stand = Stand::start(
+        Form::Claude,
+        vec![Says::Answer("", vec![("render_queue", call)]), Says::Answer("It is made.", vec![])],
+    );
+    talk_to(h.state_mut(), &stand, Form::Claude);
+    h.state_mut().prefs.assistant.at_once = true;
+    let asked = common::stand::asks(&mut h, "Make the second one again.");
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let named = ["two.mov", "walk.mov at 0:00.0", "was not found in 18 frames", "00:01:06 to "];
+    assert!(named.iter().all(|n| asked[0].contains(n)), "{asked:?}");
+    did(&stand, 0, 0);
+    step_until(&mut h, "the export", |a| a.queue.unfinished() == 0 && a.export.is_none());
+    assert_eq!(made(), [true; 3]);
 }
 
 /// "Hide background", and then the correction's own Invert: that hides the thing, and where it is lost the
@@ -942,7 +1128,6 @@ fn a_yes_is_to_the_frames_that_were_named() {
     let Some((mut h, clip, _)) = lost_there("subject-agreed") else { return };
     let dir = common::scratch("subject-agreed-out");
     run(&mut h, SubjectEdit::Use(clip.clone(), 0, Use::Hide));
-    assert_eq!(export(&mut h, &dir), Ok(()), "where it is lost all is hidden");
     let mut color = serde_json::to_value(clip_of(&h, &clip).color).unwrap();
     color["secondaries"][0]["invert"] = true.into();
     change(&mut h, &clip, json!({ "color": color }));
@@ -970,7 +1155,10 @@ fn a_yes_is_to_the_frames_that_were_named() {
     let mut p = whole.to_project();
     p.name = "Another".into();
     h.state_mut().doc.editor.replace_current(splice_model::ValidProject::check(p).unwrap());
-    let e = export(&mut h, &dir).unwrap_err();
+    // (A yes to all of it, of which one frame was named: that is not to the others.)
+    let one = export_as(&mut h, &dir, part(false)).unwrap_err();
+    assert!(one.contains("not found in one frame ("), "{one}");
+    let e = export_as(&mut h, &dir, agreed).unwrap_err();
     assert!(e.contains("not found in 18 frames"), "{e}");
     h.state_mut().doc.editor.replace_current(whole);
     h.state_mut().run(Command::Seek(rate().frames(60))).unwrap();
@@ -1008,8 +1196,7 @@ fn the_assistant_s_question_names_what_would_be_seen() {
     h.state_mut().prefs.assistant.at_once = true;
     let asked = common::stand::asks(&mut h, "Export it.");
     assert_eq!(asked.len(), 1, "{asked:?}");
-    let named =
-        ["chat.mov", "walk.mov at 0:00.0", "was not found in 18 frames", "00:01:06 to ", "is seen if it is there"];
+    let named = ["chat.mov", "walk.mov at 0:00.0", "was not found in 18 frames", "00:01:06 to ", "may be seen there"];
     assert!(named.iter().all(|n| asked[0].contains(n)), "{asked:?}");
     did(&stand, 0, 0);
     step_until(&mut h, "the export", |a| a.queue.unfinished() == 0);
@@ -1041,6 +1228,15 @@ fn who_deletes_the_title_keeps_the_shot() {
         "{said}"
     );
     shoot(&mut h, "subject-15-untitled");
+    // Cut instead of deleted.
+    press(&mut h, Modifiers::COMMAND, Key::Z);
+    settle(&mut h);
+    let title = h.state().doc.project().clips.iter().find(|c| c.kind == ClipKind::Title).unwrap().id.clone();
+    h.state_mut().run(Command::Select(vec![title], SelectMode::Replace)).unwrap();
+    h.state_mut().run(Command::Action(Action::Cut)).unwrap();
+    settle(&mut h);
+    assert!(!h.state().doc.project().clips.iter().any(|c| c.kind == ClipKind::Title));
+    assert_eq!(h.state().status.as_ref().unwrap().text, said);
     // The shot takes its copy along.
     h.state_mut().run(Command::Delete { ids: vec![clip.clone()], ripple: false }).unwrap();
     assert!(!h.state().doc.project().clips.iter().any(|c| c.kind == ClipKind::Video));

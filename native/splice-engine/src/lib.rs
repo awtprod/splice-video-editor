@@ -222,8 +222,8 @@ pub struct EngineOptions {
     /// `None`: the engine reads `<media_root>/.effects/maps`. (Without either, a mask that needs it
     /// selects nothing, and an export refuses.)
     pub maps: Option<std::sync::Arc<crate::maps::Maps>>,
-    /// An export shows what a magic mask was to hide and has lost. Without it it asks, and is refused, unless
-    /// the user agreed to that ([`crate::subject::uncovered`]).
+    /// An export is made though a magic mask lost its thing and something hidden may be seen. Without it it
+    /// asks, and is refused, unless the user agreed to that ([`crate::subject::uncovered`]).
     pub lost_too: bool,
     /// How [`Engine::render`] turns the composite into light for a monitor (blending on the
     /// signal): the camera curve undone (scene light, the default), or a BT.1886 display's

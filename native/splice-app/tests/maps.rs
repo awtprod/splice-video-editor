@@ -538,7 +538,7 @@ fn a_clip_without_its_map_and_its_parts_that_has_lost_a_thing_is_said_to_be_all_
         let said = all.filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("agreed-"));
         said.map(|p| std::fs::remove_file(p).unwrap()).count()
     };
-    const LOST: &str = "what the magic mask hides was not found in 18 frames";
+    const LOST: &str = "what the magic mask is on was not found in 18 frames";
     const PARTS: &str = "The separated sound of “talk.mov” is not all worked out";
     let map = |why: &str| why.contains("talk.mov at 0:00.0") && why.contains("press Analyze");
     let film = ExportSettings {
@@ -649,7 +649,7 @@ fn a_clip_without_its_map_and_its_parts_that_has_lost_a_thing_is_said_to_be_all_
     click(&mut h, "Retry");
     step_until(&mut h, "it is tried", |a| a.queue.unfinished() == 0 && a.export.is_none());
     (0..3).for_each(|_| h.step());
-    h.get_by_label_contains("Not exported: talk.mov at 0:00.0: what the magic mask hides was not found in 18 frames");
+    h.get_by_label_contains("Not exported: talk.mov at 0:00.0: what the magic mask is on was not found in 18 frames");
     h.get_by_label_contains(PARTS);
     assert!(h.query_by_label("Retry").is_none() && !dir.join("film.mov").exists());
     shoot(&mut h, "maps-11-kept-asks");

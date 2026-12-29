@@ -728,10 +728,18 @@ impl SpliceApp {
                 }
             }
             Act::LikeThis => {
-                let drawn = self.queue.jobs[i].drawn();
-                let agreed = drawn.map_or(Ok(()), |(p, frames)| self.agree_lost(&p, frames));
-                if let Err(e) = agreed.and_then(|()| self.retry(i, false)) {
-                    self.notify_error(format!("Export: {e}"));
+                // The yes is to what the row says; if that has changed, the row says what it is now.
+                self.told_in_row(i);
+                match self.job_maps_ready(i, true) {
+                    Ok(()) => {
+                        if let Err(e) = self.retry(i, false) {
+                            self.notify_error(format!("Export: {e}"));
+                        }
+                    }
+                    Err(why) => match &mut self.queue.jobs[i] {
+                        Job { state: State::Failed(said, _), .. } => *said = why,
+                        job => job.earlier = Some(why),
+                    },
                 }
             }
             Act::Separate => self.pending.push(Command::Separate(Do::WorkQueued(self.queue.jobs[i].id))),

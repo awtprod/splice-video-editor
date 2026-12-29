@@ -470,6 +470,10 @@ impl SpliceApp {
                     "The {what} was worked out before the mask was changed: the monitor shows the old one, and an \
                      export waits for the new one."
                 ),
+                State::OtherVersion => format!(
+                    "The {what} was worked out by another version of Splice: the monitor shows that one, and an \
+                     export waits for the new one."
+                ),
                 State::OtherFile => {
                     format!("The clip shows another file than the {what} was worked out from: {nothing}.")
                 }

@@ -196,7 +196,7 @@ pub fn qualifier(q: &model::Qualifier) -> Option<Qualifier> {
 }
 
 /// A correction by the primary grade's formulas. (`Correction::NEUTRAL`: it changes nothing.)
-fn correction(c: &model::Correction) -> Correction {
+pub(crate) fn correction(c: &model::Correction) -> Correction {
     use crate::colour;
     let primaries = ClipColor {
         exposure: c.exposure,

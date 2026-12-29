@@ -259,6 +259,7 @@ impl SpliceApp {
                 told: self.clips.told.take(),
             };
             self.notify(format!("{} {n}.", if changed { "Cut" } else { "Copied" }));
+            self.note_untitled(&before);
             return Ok(());
         }
         let frame = self.doc.project().frame_rate;
