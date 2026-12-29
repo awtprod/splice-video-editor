@@ -21,7 +21,7 @@ use splice_model::maps::DEPTH;
 use splice_model::schema::Clip;
 use splice_model::track::Target;
 use splice_model::{ClipId, Time};
-use splice_models::depth::{self, Depth, Steady, range};
+use splice_models::depth::{self, Depth, Steady, crisp, range};
 use splice_models::packs::named;
 
 use crate::app::SpliceApp;
@@ -167,8 +167,16 @@ fn analyze(
     of: &About,
     net: impl FnMut(&Rgb) -> Result<Vec<f32>, String>,
 ) -> Result<Made, String> {
+    let mut frames = Frames::open(path, depth::size(16.0 / 9.0).0)?;
+    let (first, last) = frames.shown(shows);
+    // (And the ones beside them, to go on from.)
+    let near = first.saturating_sub(1) as u64..=last as u64 + 1;
+    let have: HashSet<usize> = maps.frames(&of.id(), near).into_iter().map(|n| n as usize).collect();
+    if (first..=last).all(|n| have.contains(&n)) {
+        return Ok(Made { id: of.id(), source: shows.range(), frames: 0, stopped: false });
+    }
     let mut to = maps.write(of)?;
-    match fill(c, path, shows, maps, &mut to, net) {
+    match fill(c, &mut frames, first..=last, &have, maps, &mut to, net) {
         Ok(stopped) => Ok(Made { id: of.id(), source: shows.range(), frames: to.written(), stopped }),
         Err(e) => {
             if e == CANCELLED {
@@ -183,30 +191,26 @@ fn analyze(
 /// that, forwards or backwards.
 fn fill(
     c: &Control,
-    path: &Path,
-    shows: &Shows,
+    frames: &mut Frames,
+    shown: RangeInclusive<usize>,
+    have: &HashSet<usize>,
     maps: &Maps,
     to: &mut Writer,
     mut net: impl FnMut(&Rgb) -> Result<Vec<f32>, String>,
 ) -> Result<bool, String> {
-    let mut frames = Frames::open(path, depth::size(16.0 / 9.0).0)?;
     // (The net sees them upright; what it says is held steady and kept as they are stored.)
     let upright = frames.upright;
     let on_its_side = upright.quarters % 2 == 1;
     let seen = depth::size(if on_its_side { 1.0 / frames.aspect } else { frames.aspect });
     let (w, h) = upright.size(seen);
     let mut net = |p: &Rgb| Ok::<_, String>(upright.back_values(&net(&upright.turned(p))?, seen));
-    let (first, last) = frames.shown(shows);
-    // (And the ones beside them, to go on from.)
-    let near = first.saturating_sub(1) as u64..=last as u64 + 1;
-    let have: HashSet<usize> = maps.frames(to.id(), near).into_iter().map(|n| n as usize).collect();
-    let left = (first..=last).filter(|n| !have.contains(n)).count();
+    let left = shown.clone().filter(|n| !have.contains(n)).count();
     let go = |done| match c.step(done, left) {
         Go::On => Ok(true),
         Go::Stop => Ok(false),
         Go::Cancel => Err(CANCELLED.to_string()),
     };
-    for (order, beside) in parts(first..=last, &have) {
+    for (order, beside) in parts(shown, have) {
         let mut steady = Steady::default();
         if let Some(n) = beside
             && let Some(Map { width, height, data: Data::Depth(d) }) = maps.frame(to.id(), n as u64)
@@ -221,7 +225,7 @@ fn fill(
             }
             let picture = frames.read(*n, w, h)?;
             let disparity = net(&picture)?;
-            let percent = match steady.next(&disparity, &picture.data, w, h) {
+            let mut percent = match steady.next(&disparity, &picture.data, w, h) {
                 Some(p) => p,
                 None => {
                     // How deep the shot is: a little of what comes counts too, but not a thing that comes
@@ -238,11 +242,18 @@ fn fill(
                     steady.begin(&disparity, &picture.data, w, h, [far, nearest.min(2.0 * near)])
                 }
             };
-            let data = Data::Depth(percent.into_iter().map(depth_value).collect());
+            crisp(&mut percent, w);
+            let data = Data::Depth(percent.into_iter().map(stored).collect());
             to.put(*n as u64, frames.span(*n), &Map { width: w, height: h, data })?;
         }
     }
     Ok(false)
+}
+
+/// A depth in steps of a twentieth of a percent, a tenth of what the net is off from one picture to the
+/// next: that packs to less than half.
+fn stored(percent: f32) -> u16 {
+    depth_value(percent).saturating_add(8) & !15
 }
 
 /// The frames of `of` that are not there, in unbroken parts, each in the order it is worked out in: on
@@ -413,6 +424,7 @@ impl SpliceApp {
     /// Stops what the assistant had asked for; what is done is kept.
     pub(crate) fn stop_depth(&mut self) {
         if self.depth.asked.take().is_some() {
+            self.agent.far = None;
             let _ = self.map_edit(MapEdit::Stop);
         }
     }

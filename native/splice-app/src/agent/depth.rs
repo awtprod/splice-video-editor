@@ -133,7 +133,8 @@ fn target(app: &mut SpliceApp, clip: &ClipId, a: &Value) -> Result<Target, Strin
 /// What came of the last call, once the depth is there; and whether it is still being worked out.
 pub(super) fn found(app: &mut SpliceApp) -> (Option<Result<String, String>>, bool) {
     app.take_followed();
-    if app.map_progress().is_some() {
+    app.agent.far = app.map_progress().map(|(done, of)| format!("Working out the depth: {done} of {of} frames…"));
+    if app.agent.far.is_some() {
         return (None, true);
     }
     let asked = app.depth.asked.take();

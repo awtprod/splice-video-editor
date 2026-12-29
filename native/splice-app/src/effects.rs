@@ -1605,7 +1605,10 @@ impl SpliceApp {
             return;
         }
         if MaskAt::of(&clip, n, local).is_none() {
-            self.effects.mask = None;
+            // (One that was added in this frame, by a panel that is drawn before the monitor, comes at its end.)
+            if self.pending.is_empty() {
+                self.effects.mask = None;
+            }
             return;
         }
         let view = MaskView { rect, map, clip0: &clip0, clip: &clip, mask: n, local };

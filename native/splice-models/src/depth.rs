@@ -5,7 +5,7 @@
 
 mod steady;
 
-pub use steady::{Steady, range};
+pub use steady::{Steady, crisp, range};
 
 use crate::{Checked, Error, In, Net};
 

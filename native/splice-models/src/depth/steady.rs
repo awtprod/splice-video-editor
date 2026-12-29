@@ -74,6 +74,45 @@ impl Steady {
     }
 }
 
+/// Depths across which a picture's own surfaces do not go within five samples, percent.
+const JUMP: f32 = 8.0;
+
+/// Makes the jumps of a depth sharp: a sample between a near thing and what is far behind it goes to
+/// one of them. (There is nothing in between: a mask that takes the middle would draw a line round
+/// everything near.)
+pub fn crisp(percent: &mut [f32], width: u32) {
+    let w = width as usize;
+    let h = percent.len().checked_div(w).unwrap_or(0);
+    if percent.is_empty() || percent.len() != w * h {
+        return;
+    }
+    for _ in 0..2 {
+        let (low, high) = (around(percent, w, f32::min), around(percent, w, f32::max));
+        for ((p, low), high) in percent.iter_mut().zip(low).zip(high) {
+            let deep = high - low;
+            if deep > JUMP {
+                let to = low + (((*p - low) / deep - 0.5) * 4.0 + 0.5).clamp(0.0, 1.0) * deep;
+                *p += ((deep - JUMP) / JUMP).min(1.0) * (to - *p);
+            }
+        }
+    }
+}
+
+/// The least (or the most) of the five by five samples round each.
+fn around(d: &[f32], w: usize, of: fn(f32, f32) -> f32) -> Vec<f32> {
+    let mut out = Vec::with_capacity(d.len());
+    for line in d.chunks_exact(w) {
+        out.extend((0..w).map(|x| line[x.saturating_sub(2)..(x + 3).min(w)].iter().copied().fold(line[x], of)));
+    }
+    let rows: Vec<&[f32]> = out.chunks_exact(w).collect();
+    let mut all = Vec::with_capacity(d.len());
+    for y in 0..rows.len() {
+        let near = &rows[y.saturating_sub(2)..(y + 3).min(rows.len())];
+        all.extend((0..w).map(|x| near.iter().fold(rows[y][x], |a, r| of(a, r[x]))));
+    }
+    all
+}
+
 /// `disparity` on the scale of the frame before, and smoothed; `None` after a cut.
 fn held(b: &Before, disparity: &[f32], light: &[Plane]) -> Option<Vec<f32>> {
     let motion = Motion::of(light, &b.light)?;
@@ -503,5 +542,28 @@ mod tests {
         assert!(p.iter().all(|v| v.abs() < 10.0));
         let none = Steady::default().begin(&[0.0; 4], &[0; 12], 2, 2, range(&[0.0; 4]));
         assert!(none.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn a_jump_has_nothing_in_between() {
+        // A near thing (10) before a far wall (90), soft over four samples, on a floor from 20 to 60.
+        let w = 64;
+        let of = |x: usize, y: usize| match y {
+            0..32 => [90.0, 74.0, 58.0, 42.0, 26.0, 10.0][(x as i32 - 28).clamp(0, 5) as usize],
+            _ => 20.0 + 40.0 * (y - 32) as f32 / 31.0,
+        };
+        let soft: Vec<f32> = (0..w * 64).map(|i| of(i % w, i / w)).collect();
+        let mut d = soft.clone();
+        crisp(&mut d, w as u32);
+        for y in 0..28 {
+            for x in 0..w {
+                let v = d[y * w + x];
+                assert!((v - 90.0).abs() < 1.5 || (v - 10.0).abs() < 1.5, "{x}, {y}: {v}");
+                assert!((x <= 30) == (v > 50.0), "it stays where it was: {x}, {y}: {v}");
+            }
+        }
+        assert_eq!(d[40 * w..], soft[40 * w..], "a floor that goes away is no jump");
+        crisp(&mut [], 0);
+        crisp(&mut [1.0; 7], 3);
     }
 }

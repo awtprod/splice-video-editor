@@ -31,6 +31,25 @@ Any animated property (opacity, transform, volume, grade keyframes, crop, masks 
 - **On an adjustment clip, masks limit its grade: a power window.**
 - The native application also draws masks made from the picture (`depth`, `subject`), as a clip's mask and as a correction's window. They lie on the clip's own picture wherever that goes and read an analysis of the file that is kept on this computer. A frame that was not analysed selects nothing, and an export that needs one refuses before it starts.
 
+## Depth masks
+
+*In the native editor.* A depth mask takes what is between two distances from the camera: the person and not the wall behind, or the background and not the person. Nobody draws it. It works as a clip's mask and as the window of a colour correction, so the background can be cut away, darkened, taken out of colour, blurred or hidden.
+
+1. **Effect controls → Masks → + Depth**, or **Depth** as the window of a correction in the Colour panel. The first time, Splice asks to fetch the model (99 MB from huggingface.co, once). Nothing of your picture leaves the computer.
+2. **Analyze.** It works in the background on what the clip shows; you go on editing. **Stop** keeps what is done, and it goes on from there.
+3. **Show depth** shows the distances in the monitor, near is light and far is dark, with what the mask takes tinted. **Set distance** and a click on a thing put **Near** and **Far** round it. Or move the sliders: 0 is the nearest and 100 the farthest of the shot. **Softness** is how far it fades out at both ends; near 0 and far 100 are open ends. All of them can be keyframed.
+
+What to expect:
+
+- **It takes time.** About 1.3 to 2.5 seconds a frame (measured on a 20-core computer that had other work, on eight threads), so half a minute to a minute for each second of film. The graphics card is not used. Only the frames a clip shows are worked out, once for each file, however often it is used.
+- **It takes room.** About 120 to 200 KB a frame, so 200 to 300 MB for a minute of film, beside Splice's settings and not in the project. The row under the mask says how much there is and deletes it.
+- **Distances are relative.** They are good for telling things apart in a shot, not for metres. 0 to 100 is the depth at the shot's beginning; something that comes much nearer later goes below 0 and is still taken by an open near end. After a cut inside a clip the scale begins anew.
+- **The floor is as far away as the feet on it.** A mask for a person takes the strip of floor they stand on too, and whoever stands beside them.
+- Glass, mirrors, screens, smoke, hair and thin wires are often wrong. In a scene with known distances the numbers held to 0.7 % of the depth over two seconds, and at edges within three samples of a jump to 4 %.
+- The model looks at each frame by itself, and its numbers jump. Splice holds them steady along the motion: what was left of the flicker is less than a quarter in that scene, and half in a real shot.
+
+An adjustment clip and a nested sequence have no depth of their own: put the mask on the clip itself.
+
 ## Chroma key
 
 - Pick the key colour from a swatch or with the monitor eyedropper, which samples the clip on its own.

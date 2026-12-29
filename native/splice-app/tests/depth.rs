@@ -263,6 +263,8 @@ fn the_assistants_analysis_is_stopped_with_it() {
     HOLD.store(true, Ordering::SeqCst);
     h.state_mut().tell_assistant("cut the disc out", false).unwrap();
     step_until(&mut h, "the third frame", |a| a.map_progress().is_some_and(|(done, _)| done == 3));
+    let says = |h: &App| h.state().agent.doing().map(str::to_string);
+    assert_eq!(says(&h).as_deref(), Some("Working out the depth: 3 of 24 frames…"));
     h.state_mut().stop_assistant();
     until_idle(&mut h);
     step_until(&mut h, "the end", |a| a.map_progress().is_none());
@@ -314,4 +316,27 @@ fn the_assistant_is_told_what_to_fetch_first() {
     assert!(failed && why.contains("get_model"), "no model, no mask: {why}");
     assert!(h.state().doc.project().clip(&clip).unwrap().effects.is_none(), "and none is left behind");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Where the effects are drawn before the monitor, as at the first start, a new mask is open too:
+/// what a depth needs next is its button.
+#[test]
+fn a_new_mask_is_open_in_every_layout() {
+    let _serial = serial();
+    for classic in [false, true] {
+        let Some((mut app, rs, _, dir)) = opened("depth-open") else { return };
+        app.dock = splice_app::workspace::layout(classic);
+        app.show_tab(Tab::Effects);
+        let mut h = harness(app, Some(rs), [1600.0, 1500.0]);
+        settle(&mut h);
+        h.get_by_label("Masks").click();
+        settle(&mut h);
+        for (n, add) in ["+ Depth", "+ Ellipse"].into_iter().enumerate() {
+            h.get_by_label(add).click();
+            settle(&mut h);
+            assert_eq!(h.state().effects.mask, Some(n), "{add}, classic: {classic}");
+            assert_eq!(h.query_by_label("Analyze for mask 1").is_some(), n == 0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

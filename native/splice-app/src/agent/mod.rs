@@ -261,6 +261,8 @@ pub struct Agent {
     pub(crate) coming: Coming,
     /// Why nothing is changed just now.
     held: Option<&'static str>,
+    /// How far what it waits for is, where that can be said.
+    pub(crate) far: Option<String>,
     /// Files of a request that was stopped are still coming in.
     pub(crate) arriving: bool,
     /// Why what the user was asked about for it did not come about.
@@ -349,7 +351,7 @@ impl Agent {
                 None => Some("Thinking…"),
             },
             Phase::Round(r) if r.asks => None,
-            Phase::Round(_) => Some(self.held.unwrap_or("Working…")),
+            Phase::Round(_) => Some(self.held.or(self.far.as_deref()).unwrap_or("Working…")),
         }
     }
 

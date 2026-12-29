@@ -123,10 +123,16 @@ fn what_was_stopped_goes_on_and_a_longer_clip_adds_to_both_ends() {
     assert_eq!((made.stopped, made.frames, lab.have().len()), (false, 14 - first.len(), 14));
     assert_eq!(lab.seen.load(Ordering::SeqCst), 14 + 2, "each once, and two to see how deep the shot is");
     // The same again: nothing to do, and the net is not asked.
+    let files = || std::fs::read_dir(lab.maps.root().join(lab.of.id())).unwrap().count();
+    let before = files();
     assert_eq!(lab.end(&lab.start(10..20)).frames, 0);
+    assert_eq!(files(), before, "and no empty file is left");
     assert_eq!(lab.end(&lab.start(4..26)).frames, 8);
     assert_eq!(lab.seen.load(Ordering::SeqCst), 14 + 2 + 8, "on from what is there, both ways");
     assert_eq!(lab.have(), (4..26).collect::<Vec<_>>());
+    let id = lab.of.id();
+    let packs = |m: Map| matches!(m.data, Data::Depth(d) if d.iter().all(|v| v % 16 == 0));
+    assert!(lab.have().into_iter().all(|n| packs(lab.maps.frame(&id, n).unwrap())));
     // One measure for all of them, though the net is off by a fifth from picture to picture.
     let all: Vec<[f32; 2]> = lab.have().into_iter().map(|n| lab.told(n)).collect();
     for (what, i) in [("the disc", 0), ("the background", 1)] {
@@ -210,4 +216,13 @@ fn the_distance_at_a_place_is_the_middle_one_there() {
     for out in [[-0.01, 0.5], [0.5, 1.0], [1.0, 0.5]] {
         assert_eq!(there(&map, out), None, "{out:?}");
     }
+}
+
+#[test]
+fn a_depth_is_stored_near_enough() {
+    for i in -400..=1400 {
+        let p = i as f32 / 10.0;
+        assert!((depth_of(stored(p)) - p).abs() < 0.03, "{p}");
+    }
+    assert_eq!((stored(-1000.0), stored(1000.0)), (0, 65520));
 }
