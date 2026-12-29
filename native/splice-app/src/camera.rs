@@ -40,6 +40,8 @@ pub enum CameraEdit {
     },
     /// Stop that; nothing is kept.
     Stop,
+    /// The clip's camera moved, as was found: it did not stand on a tripod ([`Camera::tripod`]).
+    Moved(ClipId),
     Delete(ClipId),
     /// The floor through these points of the clip's camera (none: it stays), and its middle.
     Floor {
@@ -196,6 +198,22 @@ pub fn choices(p: &ValidProject, id: &str) -> Vec<Choice> {
 const UNSEEN: &str = " This shot does not show how long the lens is, so what stands on its floor may lean and depths may be \
     wrong: if you know the focal length, type it in and track again.";
 
+/// Said of a camera that moves where a part of what was followed does not fit: a crowd, leaves, or a bus
+/// close by that the camera was mistaken for. No measure tells these apart, so this is no warning. (Measured:
+/// cameras mistaken for a bus or a car fit 48 to 91 %, and so do about half of the right ones in films.)
+const SOME: &str = " The rest moves by itself. Small things, a crowd or leaves do no harm. If something large goes \
+    past close to the lens, this camera may be wrong: look whether things stay where you put them; if not, type in \
+    the lens or cover what moves with masks, and track again.";
+
+/// Asked of a camera that moves and zooms at once: one that was mistaken for a bus does, and may fit all but
+/// a few points then.
+const ZOOMED: &str = " It was found to zoom while it moves. If it did not, something large went past and this camera is \
+    wrong: type in the focal length and track again, or cover what moves with masks first.";
+
+/// Asked where [`Camera::tripod`] is so.
+const TRIPOD: &str = " It may also have stood on a tripod and only turned, while something large went past. If so, choose \
+    “It only turns” and track again: a floor would lean. If it moved, all is well.";
+
 /// What is known of a camera, in a sentence, and whether that is a warning.
 pub fn quality(c: &Camera) -> (String, bool) {
     let shots = c.path.list();
@@ -212,8 +230,8 @@ pub fn quality(c: &Camera) -> (String, bool) {
     let does = if c.moves() { "it moves" } else { "it only turns" };
     // (Pixels of the file: what shows depends on how large that is seen, so this is generous.)
     let off = c.error > 2.0;
-    // Where a third moved by itself, a camera that goes may have gone along with that. (Measured: wrong
-    // ones fit up to 68 %. One that only turns is not taken for less than most of what is seen.)
+    // Where a third moved by itself, a camera that goes may well have gone along with that. (One that only
+    // turns is not taken for less than most of what is seen.)
     let few = c.fits < if c.moves() { 70.0 } else { 50.0 };
     let unseen = c.moves() && c.lens == Some(Lens::Unseen);
     let mut text = format!(
@@ -229,9 +247,16 @@ pub fn quality(c: &Camera) -> (String, bool) {
     } else if off {
         text += " That is only roughly right: things may slide. Mark a range where more stands still, or leave out \
             what moves with masks.";
+    } else if c.moves() && c.zooms == Some(true) {
+        text += ZOOMED;
+    } else if c.moves() && c.fits < 92.0 {
+        text += SOME;
     }
     if unseen {
         text += UNSEEN;
+    }
+    if c.tripod == Some(true) {
+        text += TRIPOD;
     }
     (text, few || off || unseen)
 }
@@ -399,6 +424,11 @@ impl SpliceApp {
                     self.notify(format!("Stopped tracking the camera of {}: nothing was changed.", r.name));
                 }
             }
+            CameraEdit::Moved(clip) => edit(self, &clip, &|c| {
+                if let Some(k) = c.camera.as_mut() {
+                    Arc::make_mut(k).tripod = None;
+                }
+            })?,
             CameraEdit::Delete(clip) => {
                 let had = self.doc.project().clip(&clip).and_then(|c| c.camera.as_ref()).map(|c| c.id.clone());
                 let had = had.ok_or("This clip's camera is not tracked.")?;
@@ -424,9 +454,10 @@ impl SpliceApp {
 
     /// Through how many points the floor just chosen goes, and how many of the picks lie off it.
     fn said_of_floor(&self, clip: &ClipId, picks: &[usize]) -> String {
-        let unseen = |c: &Clip| c.camera.as_ref().is_some_and(|c| c.lens == Some(Lens::Unseen));
-        let more = if self.doc.project().clip(clip).is_some_and(|c| unseen(c)) { UNSEEN } else { "" };
-        self.floor_said(clip, picks) + more
+        let camera = self.doc.project().clip(clip).and_then(|c| c.camera.as_ref());
+        let unseen = camera.filter(|c| c.lens == Some(Lens::Unseen)).map_or("", |_| UNSEEN);
+        let tripod = camera.filter(|c| c.tripod == Some(true)).map_or("", |_| TRIPOD);
+        self.floor_said(clip, picks) + unseen + tripod
     }
 
     fn floor_said(&self, clip: &ClipId, picks: &[usize]) -> String {
@@ -673,6 +704,21 @@ impl SpliceApp {
             let (text, rough) = quality(camera);
             if !self.camera.said.as_ref().is_some_and(|s| s.clip == clip.id && s.text == text) {
                 ui.add(if rough { warn(text) } else { muted(text) });
+            }
+            if camera.tripod == Some(true) && self.camera.running.is_none() {
+                ui.horizontal_wrapped(|ui| {
+                    let tip = "It stood on a tripod: it is tracked again as one that only turns";
+                    if ui.button("It only turned").on_hover_text(tip).clicked() {
+                        let CameraPanel { options, marked, .. } = &mut *self.camera;
+                        options.movement = Movement::Turns;
+                        let (options, marked) = (*options, *marked);
+                        edits.push(CameraEdit::Track { clip: clip.id.clone(), options, marked });
+                    }
+                    let tip = "The camera that was found stays, and this is not asked again";
+                    if ui.button("It moved").on_hover_text(tip).clicked() {
+                        edits.push(CameraEdit::Moved(clip.id.clone()));
+                    }
+                });
             }
             let mut notices = self.program.renderer.notices().iter().filter(|n| n.clip.as_ref() == Some(&clip.id));
             if notices.any(|n| n.to_string().contains(OTHER_FILE)) {

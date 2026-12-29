@@ -69,6 +69,9 @@ pub struct Camera {
     pub turns: Option<bool>,
     /// It zooms (absent: one focal length).
     pub zooms: Option<bool>,
+    /// It moves, but one that only turns explains much of the pictures too: perhaps it stood on a tripod while
+    /// something large went past (absent: that is not so, or the user said that it moved).
+    pub tripod: Option<bool>,
     /// The pictures do not show how long its lens is (absent: they do, or it was given).
     pub lens: Option<Lens>,
     /// The picture's width over its height.
@@ -725,7 +728,7 @@ pub(crate) fn validate(camera: &Value) -> Result<(), String> {
     if !name("id") || !name("file") {
         return bad("it needs a name, and the file it is of".into());
     }
-    for flag in ["turns", "zooms", "floor"] {
+    for flag in ["turns", "zooms", "tripod", "floor"] {
         if has(camera, flag) && js::boolean(get(camera, flag)).is_none() {
             return bad(format!("{flag} must be true or false"));
         }

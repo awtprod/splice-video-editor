@@ -28,11 +28,17 @@ pub fn tools() -> Vec<Tool> {
         Tool {
             name: "track_camera",
             kind: Kind::Change,
-            about: "Finds out how the camera of a clip moved in 3D, so that place_in_scene can stand titles, pictures and clips in the scene. The camera has to go past things that stand still. The answer says how good it is. To stand things on the floor choose it then: look, get scene_points, and give floor the places of 3 or more that lie on it.",
+            about: "Finds out how the camera of a clip moved in 3D, so that place_in_scene can stand titles, pictures and clips in the scene. The camera has to go past things that stand still. The answer says how good it is. Something large that moves by itself, or a person close to the lens, can be taken for the scene: tell the user what the answer asks, and mask it out or give the focal length. To stand things on the floor choose it then: look, get scene_points, and give floor the places of 3 or more that lie on it.",
             schema: object(
                 &[
                     ("clip", text("The footage.")),
-                    ("movement", choice(&["any", "moves", "turns"], "If it is known; turns: a tripod.")),
+                    (
+                        "movement",
+                        choice(
+                            &["any", "moves", "turns"],
+                            "If it is known; turns: a tripod. moves also answers the question whether it stood on one.",
+                        ),
+                    ),
                     ("focal", number(8.0, 2000.0, "The lens' focal length if known, mm for a 36 mm wide picture.")),
                     (
                         "leave_out_masked",
@@ -209,6 +215,12 @@ fn track_camera(app: &mut SpliceApp, a: &Value) -> Run {
             _ => Movement::Any,
         };
         let options = Options { movement, focal: a["focal"].as_f64(), outside_masks: a["leave_out_masked"] == true };
+        // (What was asked about is answered: tracking again as one that moves would find the same.)
+        let asked = p.clip(&clip).and_then(|c| c.camera.as_ref()).is_some_and(|k| k.tripod == Some(true));
+        if asked && options == (Options { movement: Movement::Moves, ..Options::default() }) && a["in_out"] != true {
+            app.run(Command::Camera(CameraEdit::Moved(clip)))?;
+            return Ok(Did::Said(String::new()));
+        }
         app.run(Command::Camera(CameraEdit::Track { clip, options, marked: a["in_out"] == true }))?;
         return Ok(Did::Measuring(Measure::Camera));
     }

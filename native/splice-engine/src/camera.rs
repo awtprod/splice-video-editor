@@ -286,8 +286,13 @@ fn said(why: Refused, at: &dyn Fn(usize) -> String, width: f64, masked: bool) ->
             at(f)
         ),
         Refused::Cut(f) => format!(
-            "Another shot begins {}: a camera is tracked over one shot. Mark a range that ends before it, or one that \
-             begins there.",
+            "The picture cannot be followed past {}: another shot begins there, or the camera swings too fast. Mark a \
+             range that ends before it, or one that begins after it.",
+            at(f)
+        ),
+        Refused::Apart(f) => format!(
+            "Too little that stands still can be followed past {}: something may go past close to the lens there. \
+             Mark a range that ends before it, or one that begins after it{hide}.",
             at(f)
         ),
         Refused::Long => "The picture changes too soon for a take this long to be tracked at once: mark a shorter \
@@ -362,6 +367,7 @@ fn camera(
         file,
         turns: (!s.does.moves).then_some(true),
         zooms: s.does.zooms.then_some(true),
+        tripod: s.tripod.then_some(true),
         lens: match s.lens {
             solver::Lens::Sure => None,
             solver::Lens::File => Some(Lens::File),

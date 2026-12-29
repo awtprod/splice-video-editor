@@ -276,9 +276,10 @@ fn a_clip_played_backwards_is_tracked_over_the_frames_it_shows() {
     assert!(times[0].abs() < 100 && (times[19] - frame(19)).abs() < 100, "{times:?}");
     let got = off(&c, &path[..20]);
     assert!(got[0] < 0.4 && got[1] < 3.0, "{got:?}");
-    // The whole of it is two shots: said by the frame the second begins with.
+    // The whole of it is two shots: said by the frame the second begins with. (A swing with the picture
+    // smeared looks the same, so both are named.)
     let e = track(&project(&file, 0.0, 26.0, json!({})), &file, Options::default()).unwrap_err();
-    assert!(e.contains("Another shot begins 0.8 s into the clip"), "{e}");
+    assert!(e.contains("cannot be followed past 0.8 s into the clip: another shot begins there, or"), "{e}");
 }
 
 #[test]

@@ -956,6 +956,7 @@ fn seen_through_a_perspective_it_lies_on_the_thing() {
         file: splice_engine::track::print(&f.path).unwrap(),
         turns: None,
         zooms: None,
+        tripod: None,
         lens: None,
         aspect: W as f64 / H as f64,
         bend: -0.1,

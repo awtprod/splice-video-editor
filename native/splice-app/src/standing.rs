@@ -17,6 +17,9 @@ use crate::following::{first_of, stands_still, times};
 
 /// How the question before such an export ends.
 pub const LIKE_THIS: &str = "Export it like this?";
+/// What the mark on footage says whose camera may have been taken for one that moves.
+const TRIPOD: &str = "Its camera was tracked as one that moves. It may also have stood on a tripod while something large \
+    went past: 3D camera in the effect controls asks which";
 /// Clips named in that question at most.
 const NAMED: usize = 6;
 /// Sequences in sequences looked into.
@@ -88,7 +91,9 @@ impl Marks {
             return known.clone();
         }
         self.made += 1;
-        let found: Arc<[String]> = said(p, c, ALL).into();
+        // (A question, not something lost: no export asks about it.)
+        let tripod = c.camera.as_ref().is_some_and(|k| k.tripod == Some(true)).then(|| TRIPOD.to_string());
+        let found: Arc<[String]> = said(p, c, ALL).into_iter().chain(tripod).collect();
         self.said.insert(c.id.clone(), found.clone());
         found
     }

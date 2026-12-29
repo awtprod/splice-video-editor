@@ -69,6 +69,7 @@ fn camera(file: &Path) -> Camera {
         file: splice_engine::track::print(file).unwrap(),
         turns: None,
         zooms: None,
+        tripod: None,
         lens: None,
         aspect: 16.0 / 9.0,
         bend: 0.0,
@@ -1060,6 +1061,60 @@ fn an_export_asks_once_about_what_lost_its_place() {
     step_until(&mut h, "the export", |a| a.export.is_none());
 }
 
+/// A camera that was taken for one that moves, though it may have stood on a tripod while something large went
+/// past: asked where it is seen, answered by a click or by the assistant, and no reason to stop an export.
+#[test]
+fn a_camera_that_may_have_stood_is_asked_about() {
+    let _one = serial();
+    let Some((mut h, _, [film, _])) = opened("camera-tripod", turning, true) else { return };
+    let perhaps = |h: &mut App| {
+        let set = |c: &mut Clip| Arc::make_mut(c.camera.as_mut().unwrap()).tripod = Some(true);
+        h.state_mut().edit(|p, ctx, _| splice_app::grade::edit_clip(p, &film, ctx, set)).unwrap();
+        settle(h);
+    };
+    let asked = |h: &App| clip(h, &film).camera.unwrap().tripod == Some(true);
+    assert_eq!(marks(&h, &film), Vec::<String>::new());
+    show(&mut h, &film, Tab::Effects);
+    h.get_by_label_contains("3D camera").click();
+    settle(&mut h);
+    assert!(h.query_by_label("It moved").is_none() && h.query_by_label("It only turned").is_none());
+
+    perhaps(&mut h);
+    let mark = marks(&h, &film);
+    assert!(mark.len() == 1 && mark[0].contains("stood on a tripod"), "{mark:?}");
+    assert_eq!(splice_app::standing::in_frames(h.state().doc.project(), (0, 48)), Vec::<String>::new());
+    assert!(h.query_by_label_contains("a floor would lean").is_some());
+    h.get_by_label("It moved").scroll_to_me();
+    (0..4).for_each(|_| h.step());
+    shoot(&mut h, "camera-tripod");
+    let floor = CameraEdit::Floor { clip: film.clone(), picks: (0..20).collect(), origin: None };
+    run(&mut h, Command::Camera(floor));
+    let said = h.state().status.as_ref().unwrap().text.clone();
+    assert!(said.starts_with("The floor goes through 20 points.") && said.contains("tripod"), "{said}");
+    let read = tool(&mut h, "get_clips", json!({ "clips": [film] })).unwrap();
+    assert!(read.contains("may also have stood on a tripod"), "{read}");
+
+    // It moved: the same camera, and it is not asked again. (One step; and so for the assistant.)
+    let (before, was) = (depth(&h), clip(&h, &film).camera.unwrap());
+    click(&mut h, "It moved");
+    let now = clip(&h, &film).camera.unwrap();
+    assert!(!asked(&h) && now.path == was.path && now.id == was.id && depth(&h) == before + 1);
+    assert_eq!(marks(&h, &film), Vec::<String>::new());
+    run(&mut h, Command::Action(Action::Undo));
+    assert!(asked(&h));
+    tool(&mut h, "track_camera", json!({ "clip": film, "movement": "moves" })).unwrap();
+    assert!(!asked(&h) && h.state().camera_progress().is_none());
+
+    // It only turned: tracked again as that.
+    perhaps(&mut h);
+    let before = depth(&h);
+    click(&mut h, "It only turned");
+    step_until(&mut h, "the camera", |a| a.camera_progress().is_none());
+    settle(&mut h);
+    let now = clip(&h, &film).camera.unwrap();
+    assert!(!now.moves() && now.tripod.is_none() && now.id != was.id && depth(&h) == before + 1);
+}
+
 #[test]
 fn what_is_rough_is_said_to_be() {
     let dir = common::scratch("camera-said");
@@ -1072,13 +1127,25 @@ fn what_is_rough_is_said_to_be() {
         splice_app::camera::quality(&c)
     };
     let (text, warn) = of(&|_| ());
-    assert!(!warn && text.contains("32 mm") && text.contains("91 %") && !text.contains("lens"), "{text}");
-    // One that went along with what moved had 68 % at most, one that is right 72 and more.
-    for (fits, turns, warns) in
-        [(68.0, None, true), (72.0, None, false), (68.0, Some(true), false), (45.0, Some(true), true)]
-    {
+    assert!(!warn && text.contains("32 mm") && text.contains("91 %") && !text.contains("how long the lens"), "{text}");
+    // Where a third moves by itself that is a warning, and where some does it is asked calmly.
+    for (fits, turns, warns, asks) in [
+        (69.0, None, true, false),
+        (70.0, None, false, true),
+        (91.9, None, false, true),
+        (92.0, None, false, false),
+        (80.0, Some(true), false, false),
+        (68.0, Some(true), false, false),
+        (45.0, Some(true), true, false),
+    ] {
         let (text, warn) = of(&|c| (c.fits, c.turns) = (fits, turns));
-        assert_eq!((warn, text.contains("may be wrong")), (warns, warns), "{text}");
+        assert_eq!((warn, text.contains("look whether things stay")), (warns, warns || asks), "{text}");
+        assert_eq!(text.contains("If something large goes past"), asks, "{text}");
+    }
+    // One that moves and zooms at once fits well where it was mistaken for a bus: the user knows whether it zoomed.
+    for (turns, asks) in [(None, true), (Some(true), false)] {
+        let (text, warn) = of(&|c| (c.fits, c.zooms, c.turns) = (95.0, Some(true), turns));
+        assert_eq!((warn, text.contains("If it did not")), (false, asks), "{text}");
     }
     let (text, warn) = of(&|c| c.error = 2.5);
     assert!(warn && text.contains("only roughly right"), "{text}");

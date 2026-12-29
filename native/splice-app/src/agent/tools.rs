@@ -628,7 +628,9 @@ pub fn offered(c: &Command) -> Offer {
         Command::Camera(e) => {
             use crate::camera::CameraEdit;
             match e {
-                CameraEdit::Track { .. } | CameraEdit::Delete(_) | CameraEdit::Floor { .. } => Tool("track_camera"),
+                CameraEdit::Track { .. } | CameraEdit::Moved(_) | CameraEdit::Delete(_) | CameraEdit::Floor { .. } => {
+                    Tool("track_camera")
+                }
                 CameraEdit::Place { .. } | CameraEdit::Set(..) | CameraEdit::Take(_) => Tool("place_in_scene"),
                 CameraEdit::Stop => ENDS,
             }
