@@ -377,6 +377,12 @@ impl Maps {
         .unwrap_or(usize::MAX)
     }
 
+    /// The number of the frame that is there for what a file shows at a time (as [`Shows::times`] says it).
+    pub fn at(&self, id: &str, (t, back): (Time, bool)) -> Option<u64> {
+        let t = if back { micros(t).saturating_sub(2) } else { micros(t).saturating_add(2) };
+        self.look(id, true, |_, k| k.frames.iter().find(|(_, p)| p.span.from <= t && t < p.span.to).map(|(n, _)| *n))?
+    }
+
     /// Begins or goes on with a map: its frames are put there one by one. (Two at once do no harm:
     /// each has a file of its own.)
     pub fn write(self: &Arc<Self>, about: &About) -> Result<Writer, String> {

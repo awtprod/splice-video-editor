@@ -661,9 +661,10 @@ impl MaskAt {
 /// The new masks' values (`effects-ui.js` `addMask`): a box half the picture, feather 2.
 pub fn new_mask(shape: &str) -> Mask {
     if splice_model::maps::is_shape(shape) {
-        // (A depth: the nearer half.)
-        let far = (shape == splice_model::maps::DEPTH).then_some(50.0);
-        return Mask { shape: shape.into(), far, ..Default::default() };
+        // (A depth: the nearer half, and a floor that goes away fades out.)
+        let depth = shape == splice_model::maps::DEPTH;
+        let (far, softness) = (depth.then_some(50.0), depth.then_some(5.0));
+        return Mask { shape: shape.into(), far, softness, ..Default::default() };
     }
     let polygon = shape == "polygon";
     Mask {
@@ -1107,9 +1108,12 @@ impl SpliceApp {
         let shown = Self::group(ui, "Masks", badge, open, |ui| {
             if masks.len() < grade::MAX_MASKS {
                 ui.horizontal_wrapped(|ui| {
-                    for (shape, label) in
-                        [("rectangle", "+ Rectangle"), ("ellipse", "+ Ellipse"), ("polygon", "+ Polygon")]
-                    {
+                    for (shape, label) in [
+                        ("rectangle", "+ Rectangle"),
+                        ("ellipse", "+ Ellipse"),
+                        ("polygon", "+ Polygon"),
+                        ("depth", "+ Depth"),
+                    ] {
                         if ui.button(label).clicked() {
                             let mut f = fx.clone();
                             f.effects
@@ -1537,6 +1541,22 @@ impl SpliceApp {
             }
         });
         self.effects.stabilise_open = shown;
+    }
+
+    /// The clip and the mask of it that is open in the effect controls.
+    pub(crate) fn mask_in_hand(&self) -> Option<(Arc<Clip>, usize)> {
+        let tab = crate::app::Tab::Effects;
+        let seen = self.visible.contains(&tab) || self.visible_before.contains(&tab);
+        let n = self.effects.mask.filter(|_| seen && self.effects.masks_open)?;
+        Some((self.effects_clip()?, n))
+    }
+
+    /// A clip as the panel of its mask or window shows it: with a drag in progress applied.
+    pub(crate) fn masked_clip(&self, c: &Clip, target: Target) -> Clip {
+        match target {
+            Target::Mask(_) => self.fx_clip(c),
+            Target::Window(_) => self.secondaries_clip(c),
+        }
     }
 
     /// The monitor overlay: the edited mask's outline and handles, the eyedropper's click.

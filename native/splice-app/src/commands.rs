@@ -249,6 +249,8 @@ pub enum Command {
     Track(crate::tracking::TrackEdit),
     /// Work out what a mask made from the picture reads, stop that, or delete all of it.
     Map(crate::maps_ui::MapEdit),
+    /// Set a depth mask to the distance of what was clicked on.
+    Depth(crate::depth::DepthEdit),
     CopyGrade(ClipId),
     /// One of the pastes of copied clips, and which clips another window copied since.
     Paste(Action, Option<u64>),
@@ -882,6 +884,7 @@ impl SpliceApp {
             Command::CancelAnalysis(id) => self.cancel_analysis(&id)?,
             Command::Track(e) => self.track_edit(e)?,
             Command::Map(e) => self.map_edit(e)?,
+            Command::Depth(e) => self.depth_edit(e)?,
             Command::AutoColour(id) => self.auto_colour(&id)?,
             Command::MatchColour { clip, to } => self.match_colour(&clip, &to)?,
             Command::StopBalance => self.stop_balance(),
@@ -1254,6 +1257,7 @@ impl SpliceApp {
                 self.select(ids, SelectMode::Replace);
             }
             // (Escape puts an eyedropper away before anything else.)
+            Action::Deselect if self.depth_picking() => self.depth.picking = false,
             Action::Deselect if self.secondary_picking().is_some() => self.secondaries.picking = None,
             Action::Deselect if self.raw_picking().is_some() => self.raw.picking = None,
             Action::Deselect => self.select(Vec::new(), SelectMode::Replace),

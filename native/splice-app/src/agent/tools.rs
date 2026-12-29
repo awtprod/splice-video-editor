@@ -596,6 +596,7 @@ pub fn offered(c: &Command) -> Offer {
         Command::Map(MapEdit::Stop | MapEdit::Cancel) => ENDS,
         // (What makes a map brings its tool along.)
         Command::Map(MapEdit::Make(..)) => HAND,
+        Command::Depth(_) => HAND,
         Command::Map(MapEdit::DeleteAll) => {
             Offer::No("says how large they are first; then deletes the depth and subjects of every project")
         }

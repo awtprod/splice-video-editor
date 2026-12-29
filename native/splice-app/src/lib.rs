@@ -22,6 +22,7 @@ pub mod colour;
 pub mod commands;
 pub mod crashlog;
 pub mod denoise_ui;
+pub mod depth;
 pub mod dialogs;
 pub mod document;
 pub mod drops;

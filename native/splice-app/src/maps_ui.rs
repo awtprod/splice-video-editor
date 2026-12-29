@@ -37,6 +37,8 @@ pub enum MapEdit {
 
 /// What a maker is asked for.
 pub struct Asked {
+    pub clip: ClipId,
+    pub target: Target,
     /// The original of the clip's media item, and what it is.
     pub path: PathBuf,
     pub file: Content,
@@ -54,7 +56,7 @@ pub type Maker = fn(&mut SpliceApp, Asked) -> Result<(About, Work), String>;
 /// Who makes what a mask of `kind` reads.
 fn maker(kind: Kind) -> Maker {
     match kind {
-        Kind::Depth => |_, _| Err("This version of Splice cannot work out a picture's depth yet.".into()),
+        Kind::Depth => crate::depth::maker,
         Kind::Subject => |_, _| Err("This version of Splice cannot find a subject in the picture yet.".into()),
     }
 }
@@ -197,7 +199,7 @@ impl SpliceApp {
         let content = Content::of(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let maps = self.shared_maps();
         let source = shows.range();
-        let asked = Asked { path, file: content, shows, mask: mask.clone(), maps };
+        let asked = Asked { clip: id.clone(), target, path, file: content, shows, mask: mask.clone(), maps };
         let (about, work) = (self.maps.maker)(kind)(self, asked)?;
         let map = Some(MapRef { id: about.id(), source, extra: Default::default() });
         if mask.map != map {
@@ -368,6 +370,9 @@ impl SpliceApp {
                     edits.push(MapEdit::Make(id.clone(), target));
                 }
             }
+        }
+        if kind == Kind::Depth {
+            self.depth_row(ui, &clip, target);
         }
         if let Some((.., text, bad)) = self.maps.said.as_ref().filter(|s| (&s.0, s.1) == (id, target)) {
             ui.add(if *bad { warn(text.clone()) } else { small(text.clone()) });

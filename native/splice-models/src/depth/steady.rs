@@ -52,20 +52,24 @@ impl Steady {
         Steady { before: fits.then(|| Before { width, height, percent, light: light(rgb, width, height) }) }
     }
 
-    /// The next picture's depth, percent. `disparity`: the net's; `shot`: the [`range`] that is 0 to
-    /// 100 percent where a shot begins.
-    pub fn next(&mut self, disparity: &[f32], rgb: &[u8], width: u32, height: u32, shot: [f32; 2]) -> Vec<f32> {
+    /// The next picture's depth, percent. `disparity`: the net's. `None`: a shot begins with it
+    /// ([`Steady::begin`]).
+    pub fn next(&mut self, disparity: &[f32], rgb: &[u8], width: u32, height: u32) -> Option<Vec<f32>> {
         let (width, height) = (width as usize, height as usize);
+        let before = self.before.take().filter(|b| (b.width, b.height) == (width, height))?;
         let light = light(rgb, width, height);
-        let same = self.before.take().filter(|b| (b.width, b.height) == (width, height));
-        let held = same.and_then(|b| held(&b, disparity, &light));
-        let percent = held.unwrap_or_else(|| {
-            let [far, near] = shot;
-            // (A picture without depth, a wall say, is not made to have some.)
-            let deep = (near - far).max(0.05 * near.abs()).max(1e-3);
-            disparity.iter().map(|d| (near - d) / deep * 100.0).collect()
-        });
+        let percent = held(&before, disparity, &light)?;
         self.before = Some(Before { width, height, percent: percent.clone(), light });
+        Some(percent)
+    }
+
+    /// The depth of a shot's first picture. `shot`: the [`range`] that is 100 to 0 percent.
+    pub fn begin(&mut self, disparity: &[f32], rgb: &[u8], width: u32, height: u32, shot: [f32; 2]) -> Vec<f32> {
+        let [far, near] = shot;
+        // (A picture without depth, a wall say, is not made to have some.)
+        let deep = (near - far).max(0.05 * near.abs()).max(1e-3);
+        let percent: Vec<f32> = disparity.iter().map(|d| (near - d) / deep * 100.0).collect();
+        *self = Steady::after(percent.clone(), rgb, width, height);
         percent
     }
 }
@@ -403,6 +407,12 @@ mod tests {
         (near - d) / (near - far) * 100.0
     }
 
+    /// As a worker does it.
+    fn go(s: &mut Steady, disparity: &[f32], rgb: &[u8], shot: [f32; 2]) -> Vec<f32> {
+        let (w, h) = (W as u32, H as u32);
+        go(&mut s, disparity, rgb, w, h).unwrap_or_else(|| s.begin(disparity, rgb, shot))
+    }
+
     fn mean(v: impl Iterator<Item = f32>) -> f32 {
         let (sum, n) = v.fold((0.0, 0), |(s, n), v| (s + v, n + 1));
         sum / n as f32
@@ -412,8 +422,7 @@ mod tests {
     fn a_wandering_scale_is_held_and_edges_stay_where_the_thing_is() {
         let mut s = Steady::default();
         let shot = range(&net(0));
-        let (w, h) = (W as u32, H as u32);
-        let first = s.next(&net(0), &picture(0, 1.0, 0.0), w, h, shot);
+        let first = go(&mut s, &net(0), &picture(0, 1.0, 0.0), shot);
         // (What the first frame made of the wall's top and of the thing.)
         let of = |t: usize, p: &[f32], thing: bool| {
             let d = truth(t);
@@ -424,7 +433,7 @@ mod tests {
         assert!(wall > 85.0 && front < 5.0, "{wall} {front}");
         for t in 1..24 {
             let raw: Vec<f32> = net(t).iter().map(|d| percent(*d, shot)).collect();
-            let p = s.next(&net(t), &picture(t, 1.0, 0.0), w, h, shot);
+            let p = go(&mut s, &net(t), &picture(t, 1.0, 0.0), shot);
             assert!((of(t, &p, false) - wall).abs() < 2.5, "{t}: the wall at {} of {wall}", of(t, &p, false));
             assert!((of(t, &p, true) - front).abs() < 2.5, "{t}: the thing at {} of {front}", of(t, &p, true));
             // No trail behind it, no hole before it.
@@ -438,22 +447,21 @@ mod tests {
         // And it is calmer than the net: the noise on what stands still for the camera's eye.
         let rough = |p: &[f32]| mean((1..W * 12).map(|i| (p[i] - p[i - 1]).abs()));
         let raw: Vec<f32> = net(24).iter().map(|d| percent(*d, shot)).collect();
-        let p = s.next(&net(24), &picture(24, 1.0, 0.0), w, h, shot);
+        let p = go(&mut s, &net(24), &picture(24, 1.0, 0.0), shot);
         assert!(rough(&p) < 0.6 * rough(&raw), "{} of {}", rough(&p), rough(&raw));
     }
 
     #[test]
     fn it_begins_anew_at_a_cut_and_only_there() {
-        let (w, h) = (W as u32, H as u32);
         let mut s = Steady::default();
         let (shot, twice) = (range(&net(0)), |d: Vec<f32>| d.iter().map(|d| 2.0 * d).collect::<Vec<_>>());
-        s.next(&net(0), &picture(0, 0.6, 0.0), w, h, shot);
+        go(&mut s, &net(0), &picture(0, 0.6, 0.0), shot);
         // A lamp goes on: the same shot.
-        let p = s.next(&twice(net(1)), &picture(1, 0.9, 0.0), w, h, shot);
+        let p = go(&mut s, &twice(net(1)), &picture(1, 0.9, 0.0), shot);
         let thing = (0..W * H).find(|i| is_thing(1, i % W, i / W)).unwrap() + 20 * W + 20;
         assert!(p[thing].abs() < 8.0, "held: {}", p[thing]);
         // Another place: its own numbers, on the shot's scale.
-        let p = s.next(&twice(net(2)), &picture(2, 1.0, 5000.0), w, h, shot);
+        let p = go(&mut s, &twice(net(2)), &picture(2, 1.0, 5000.0), shot);
         let want: Vec<f32> = twice(net(2)).iter().map(|d| percent(*d, shot)).collect();
         assert_eq!(p, want);
     }
@@ -461,13 +469,12 @@ mod tests {
     /// There and back again, many times: no small error may add up.
     #[test]
     fn it_does_not_drift() {
-        let (w, h) = (W as u32, H as u32);
         let (mut s, shot) = (Steady::default(), range(&net(0)));
-        let first = s.next(&net(0), &picture(0, 1.0, 0.0), w, h, shot);
+        let first = go(&mut s, &net(0), &picture(0, 1.0, 0.0), shot);
         let mut last = first.clone();
         for _ in 0..12 {
             for t in (1..12).chain((0..11).rev()) {
-                last = s.next(&net(t), &picture(t, 1.0, 0.0), w, h, shot);
+                last = go(&mut s, &net(t), &picture(t, 1.0, 0.0), shot);
             }
         }
         let off = mean(first.iter().zip(&last).map(|(a, b)| (a - b).abs()));
@@ -478,9 +485,9 @@ mod tests {
     fn it_goes_on_after_a_frame_that_is_there() {
         let (w, h) = (W as u32, H as u32);
         let (mut s, shot) = (Steady::default(), range(&net(0)));
-        s.next(&net(0), &picture(0, 1.0, 0.0), w, h, shot);
-        let one = s.next(&net(1), &picture(1, 1.0, 0.0), w, h, shot);
-        let two = s.next(&net(2), &picture(2, 1.0, 0.0), w, h, shot);
+        go(&mut s, &net(0), &picture(0, 1.0, 0.0), shot);
+        let one = go(&mut s, &net(1), &picture(1, 1.0, 0.0), shot);
+        let two = go(&mut s, &net(2), &picture(2, 1.0, 0.0), shot);
         assert_eq!(
             Steady::after(one, &picture(1, 1.0, 0.0), w, h).next(&net(2), &picture(2, 1.0, 0.0), w, h, shot),
             two
@@ -492,9 +499,9 @@ mod tests {
     #[test]
     fn a_flat_wall_is_not_given_a_depth() {
         let flat: Vec<f32> = (0..W * H).map(|i| 5.0 + 0.02 * noise(i as i64, 3)).collect();
-        let p = Steady::default().next(&flat, &picture(0, 1.0, 0.0), W as u32, H as u32, range(&flat));
+        let p = Steady::default().begin(&flat, &picture(0, 1.0, 0.0), W as u32, H as u32, range(&flat));
         assert!(p.iter().all(|v| v.abs() < 10.0));
-        let none = Steady::default().next(&[0.0; 4], &[0; 12], 2, 2, range(&[0.0; 4]));
+        let none = Steady::default().begin(&[0.0; 4], &[0; 12], 2, 2, range(&[0.0; 4]));
         assert!(none.iter().all(|v| v.is_finite()));
     }
 }

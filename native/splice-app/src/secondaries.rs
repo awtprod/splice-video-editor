@@ -778,7 +778,13 @@ impl SpliceApp {
 
     /// The window: its shape, whether it is on and inverted, and its values.
     fn window_ui(&mut self, ui: &mut Ui, clip0: &Clip, clip: &Clip, s: &Secondary, name: &str) {
-        let shapes = [("", "None"), ("rectangle", "Rectangle"), ("ellipse", "Ellipse"), ("polygon", "Polygon")];
+        let shapes = [
+            ("", "None"),
+            ("rectangle", "Rectangle"),
+            ("ellipse", "Ellipse"),
+            ("polygon", "Polygon"),
+            ("depth", "Depth"),
+        ];
         let shape = s.window.as_ref().map_or("", |w| w.shape.as_str());
         ui.horizontal_wrapped(|ui| {
             let mut to = None;
