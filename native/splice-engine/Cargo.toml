@@ -11,6 +11,8 @@ publish.workspace = true
 
 [dependencies]
 splice-model.workspace = true
+# What a media file is known by; none of the nets.
+splice-models.workspace = true
 splice-media.workspace = true
 splice-render.workspace = true
 splice-raw.workspace = true
@@ -30,6 +32,10 @@ unicode-script = "0.5"
 ab_glyph_rasterizer = "0.1"
 png.workspace = true
 same-file = "1"
+# The frames of depths and subjects on the disk (MIT OR Apache-2.0).
+flate2 = "1"
+# Their names (MIT OR Apache-2.0).
+sha2 = "0.11"
 # The Unicode bidirectional algorithm for titles (MIT OR Apache-2.0).
 unicode-bidi = "0.3"
 
@@ -39,7 +45,7 @@ libc = "0.2"
 
 [dev-dependencies]
 splice-testmedia.workspace = true
-flate2 = "1"
+half.workspace = true
 
 # The mock RAW decoder's process checks (tests/raw_vendor.rs).
 [target.'cfg(unix)'.dev-dependencies]

@@ -488,12 +488,6 @@ pub(super) fn sentence(e: &Error) -> String {
     letters.next().map(|c| c.to_uppercase().chain(letters).chain(['.']).collect()).unwrap_or_default()
 }
 
-/// Where a model is fetched from, and whether only through https: always, but in tests.
-fn address(model: &Model, from: Option<String>) -> (String, bool) {
-    let own = from.is_none();
-    (from.unwrap_or_else(|| model.address()), own)
-}
-
 fn fetch(
     model: &Model,
     folder: &Path,
@@ -501,40 +495,7 @@ fn fetch(
     stop: &AtomicBool,
     tell: &mut dyn FnMut(u64),
 ) -> Result<(), String> {
-    use ureq::http::StatusCode;
-    // (Of two windows only one, or they would write into one file.)
-    let alone = model.alone(folder)?;
-    match alone.is_right(stop) {
-        Ok(true) => return Ok(()),
-        // (Nothing is asked for any more.)
-        Err(Error::Stopped) => return Err(splice_speech::models::STOPPED.into()),
-        _ => {}
-    }
-    if stop.load(Ordering::Relaxed) {
-        return Err(splice_speech::models::STOPPED.into());
-    }
-    let (url, only_safe) = address(model, from);
-    let host = splice_speech::models::PLACE.split('/').next().unwrap_or_default();
-    let agent = crate::agent::http::fetcher(only_safe);
-    let begun = alone.begun();
-    let mut ask = agent.get(&url);
-    if begun > 0 {
-        ask = ask.header("range", format!("bytes={begun}-"));
-    }
-    let answer = ask.call().map_err(|e| crate::agent::http::trouble_at(&e, host))?;
-    let from = match answer.status() {
-        StatusCode::OK => 0,
-        // (It goes on where it was asked to, or what comes would not fit.)
-        StatusCode::PARTIAL_CONTENT => {
-            let range = answer.headers().get("content-range").and_then(|v| v.to_str().ok()).unwrap_or_default();
-            if !range.starts_with(&format!("bytes {begun}-")) {
-                return Err(format!("{host} did not go on where it was asked to. Fetch the model again."));
-            }
-            begun
-        }
-        s => return Err(format!("{host} did not give the model ({}). Try again later.", s.as_u16())),
-    };
-    alone.receive(from, &mut answer.into_body().into_reader(), stop, tell).map(drop)
+    crate::models_ui::fetch(&model.known(), folder, from, stop, tell)
 }
 
 #[cfg(test)]
@@ -589,7 +550,7 @@ mod tests {
     #[test]
     fn a_model_is_only_fetched_through_https() {
         for m in &splice_speech::models::MODELS {
-            let (url, only_safe) = address(m, None);
+            let (url, only_safe) = crate::models_ui::address(&m.known(), None);
             assert!(only_safe && url.starts_with("https://huggingface.co/"), "{url}");
         }
     }
@@ -643,7 +604,8 @@ mod tests {
         // What is there and right is not fetched again; what is damaged is.
         get(&mut there).unwrap();
         std::fs::write(SMALL.path(&folder), [0; 34]).unwrap();
-        assert!(get(&mut there).unwrap_err().contains("503"));
+        let busy = get(&mut there).unwrap_err();
+        assert!(busy.contains("503"), "{busy}");
         // While another window fetches it, nothing is asked for.
         let other = SMALL.alone(&folder).unwrap();
         assert!(get(&mut there).unwrap_err().contains("Another window"));

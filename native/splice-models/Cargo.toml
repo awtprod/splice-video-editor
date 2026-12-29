@@ -1,0 +1,25 @@
+[package]
+name = "splice-models"
+description = "The neural nets Splice runs on the user's own computer: the files they are in, fetched only when asked for and checked before every use, and running them."
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+# (rten needs it.)
+rust-version = "1.94"
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The checksums of model files and of media files' contents (MIT OR Apache-2.0).
+sha2 = "0.11"
+# Runs the nets on the processor, in Rust alone (MIT OR Apache-2.0).
+rten = { version = "0.28", optional = true, default-features = false, features = ["contrib", "onnx_format"] }
+rten-tensor = { version = "0.28", optional = true }
+
+[features]
+default = ["net"]
+# Off, only the files are looked after.
+net = ["dep:rten", "dep:rten-tensor"]
+
+[lints]
+workspace = true

@@ -80,6 +80,17 @@ pub(super) fn in_full(app: &mut SpliceApp, tool: &Tool, a: &Value) -> Option<Str
                 format!("Fetch the speech model “{}”, {mb} MB from {from}, into {to}, and use it from now on", m.name)
             })
         }
+        "get_model" if a["remove"] != true => {
+            let p = splice_models::packs::named(a["model"].as_str()?)?;
+            let (folder, name) = (app.models.folder(), p.name);
+            Some(match p.is_in(folder) {
+                true => format!("Look whether the model “{name}” is there (it is)"),
+                false => {
+                    let (mb, from, to) = (p.megabytes(), p.place, at(&p.folder(folder)));
+                    format!("Fetch the model “{name}”, {mb} MB from {from}, into {to}. Its licence: {}", p.licence)
+                }
+            })
+        }
         "open_project" if !a["path"].is_string() && a["autosave"].is_number() => {
             if app.recoveries.is_empty() {
                 app.find_recoveries();

@@ -774,17 +774,23 @@ impl Target {
     }
 }
 
-/// Takes the tracks off everything of a clip that has one.
+/// Takes the tracks, and what was worked out of the picture ([`crate::maps`]), off everything of a
+/// clip that has one.
 pub fn drop_all(c: &mut Clip) {
     let masks = c.effects.iter_mut().filter_map(|e| e.masks.as_mut()).flatten();
-    masks.for_each(|m| m.track = None);
+    masks.for_each(leave);
     c.color.iter_mut().for_each(drop_windows);
 }
 
-/// Takes the tracks off the windows of a grade.
+/// The same for the windows of a grade.
 pub fn drop_windows(c: &mut ClipColor) {
     let windows = c.secondaries.iter_mut().flatten();
-    windows.filter_map(|s| s.window.as_mut()).for_each(|m| m.track = None);
+    windows.filter_map(|s| s.window.as_mut()).for_each(leave);
+}
+
+/// What a mask knows of its own footage.
+fn leave(m: &mut Mask) {
+    (m.track, m.map, m.clicks) = (None, None, None);
 }
 
 /// The file a clip shows the pictures of, as its project names it (a multicam clip: that of its

@@ -4,7 +4,7 @@ description = "The Splice editor: docked bins, source and program monitors, time
 version.workspace = true
 license.workspace = true
 edition.workspace = true
-rust-version = "1.89"
+rust-version = "1.94"
 repository.workspace = true
 publish.workspace = true
 
@@ -26,6 +26,8 @@ splice-interchange = { path = "../splice-interchange" }
 splice-raw.workspace = true
 # Speech to text on the user's own computer (src/speech).
 splice-speech.workspace = true
+# The nets that isolate, separate, measure and follow, and their files (src/models_ui.rs).
+splice-models = { path = "../splice-models" }
 # File identity (symbolic and hard links, letter case) for the write rule.
 serde.workspace = true
 serde_json.workspace = true

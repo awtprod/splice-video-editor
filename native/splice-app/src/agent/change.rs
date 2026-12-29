@@ -1625,7 +1625,7 @@ fn stands_still(app: &SpliceApp, was: &Clip, given: &Value) -> Result<(), String
 }
 
 /// Puts back what a list of windows or masks followed, where the one with its number (or in its
-/// place) still has the same shape and place.
+/// place) still has the same shape and place; and which map one made from the picture reads.
 fn keep_tracks(was: &Value, now: &mut Value) {
     let Some(list) = now.as_array_mut() else { return };
     for (i, n) in list.iter_mut().enumerate() {
@@ -1636,6 +1636,11 @@ fn keep_tracks(was: &Value, now: &mut Value) {
         let place = ["shape", "x", "y", "width", "height"].iter().all(|k| w[*k] == n[*k]);
         for k in ["track", "follow"] {
             if place && w[k].is_object() && n[k].is_null() {
+                n[k] = w[k].clone();
+            }
+        }
+        if w["shape"] == n["shape"] && splice_model::maps::is_shape(n["shape"].as_str().unwrap_or_default()) {
+            for k in ["map", "clicks"].into_iter().filter(|k| n[*k].is_null() && !w[*k].is_null()).collect::<Vec<_>>() {
                 n[k] = w[k].clone();
             }
         }
@@ -1658,11 +1663,12 @@ fn set_effects(app: &mut SpliceApp, a: &Value) -> Run {
         }
         let mut next: ClipFx = serde_json::from_value(v).map_err(|e| e.to_string())?;
         // What is gone takes its keyframes along, or it would still be there.
-        let masks = next.effects.as_ref().and_then(|e| e.masks.as_ref()).map_or(0, Vec::len);
+        let masks = next.effects.as_ref().and_then(|e| e.masks.clone()).unwrap_or_default();
         if let Some(k) = next.keyframes.as_mut() {
             k.retain(|name, _| {
                 let n = name.strip_prefix("mask.").and_then(|r| r.split('.').next()?.parse::<usize>().ok());
-                n.is_none_or(|n| n < masks) && !taken_away(&a["changes"], name)
+                let has = n.is_none_or(|n| n < masks.len()) && splice_model::maps::has_key(&masks, name);
+                has && !taken_away(&a["changes"], name)
             });
         }
         app.run(Command::SetFx(id, Box::new(next)))?;

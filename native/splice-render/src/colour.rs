@@ -1001,7 +1001,7 @@ impl ColourCache {
             label: Some("layer colour"),
             entries: &[entry(0), entry(1), entry(2), secondaries],
         });
-        let no_secondaries = Self::uniform(gpu, &Params::of(&Secondaries::default(), 1.0));
+        let no_secondaries = Self::uniform(gpu, &Params::of(&Secondaries::default(), &[], 1.0));
         let dummy = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("colour dummy"),
             size: (hdr::LEN * 4) as u64,
@@ -1102,8 +1102,14 @@ impl ColourCache {
     }
 
     /// The bind group of a layer's colour (uploading what is not cached yet) on a picture whose
-    /// width / height is `aspect`.
-    pub(crate) fn bind(&mut self, gpu: &Gpu, colour: &LayerColour, aspect: f64) -> Result<wgpu::BindGroup> {
+    /// width / height is `aspect`, and which has these `maps`.
+    pub(crate) fn bind(
+        &mut self,
+        gpu: &Gpu,
+        colour: &LayerColour,
+        maps: &[&crate::maps::Coverage],
+        aspect: f64,
+    ) -> Result<wgpu::BindGroup> {
         let chain = &colour.chain;
         let id = self.chain_id(chain);
         self.clock += 1;
@@ -1119,7 +1125,7 @@ impl ColourCache {
         }
         let second = match colour.secondaries.as_deref() {
             Some(s) => {
-                let p = Params::of(s, aspect);
+                let p = Params::of(s, maps, aspect);
                 let f = p.fingerprint();
                 self.secondaries.entry(f).or_insert_with(|| (Self::uniform(gpu, &p), now)).1 = now;
                 f
@@ -1204,7 +1210,7 @@ mod tests {
                 blur: 0.0,
             };
             let secondaries = Some(Arc::new(Secondaries { list: vec![one], ..Default::default() }));
-            cache.bind(&gpu, &LayerColour { chain, mix: 0.0, secondaries }, 1.0).unwrap();
+            cache.bind(&gpu, &LayerColour { chain, mix: 0.0, secondaries }, &[], 1.0).unwrap();
         }
         let kept = [cache.secondaries.len(), cache.binds.len(), cache.tables.len()];
         assert_eq!(kept, [CACHE_TABLES; 3]);

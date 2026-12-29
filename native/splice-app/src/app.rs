@@ -379,6 +379,7 @@ pub struct SpliceApp {
     pub mix_preview: Option<(u16, splice_model::edit::project_ops::MixPatch)>,
     pub sound_jobs: crate::sound_jobs::State,
     pub speech: crate::speech::State,
+    pub models: crate::models_ui::State,
     /// A multicam sound sync being listened to.
     pub multicam_listening: Option<crate::multicam::Listening>,
     pub voice: crate::voice::State,
@@ -444,6 +445,7 @@ pub struct SpliceApp {
     pub hidden: crate::finish_ui::Hidden,
     pub following: crate::following::FollowPanel,
     pub tracking: crate::tracking::TrackingPanel,
+    pub maps: crate::maps_ui::MapsPanel,
     /// The settings of camera RAW clips.
     pub raw: crate::raw_ui::RawPanel,
     /// Cameras' own proxies of RAW clips.
@@ -539,6 +541,7 @@ impl SpliceApp {
             startup.log_dir.clone().unwrap_or_else(|| crate::crashlog::logs_dir_for(startup.config_dir.as_deref()));
         let config_dir = startup.config_dir.unwrap_or_else(crate::prefs::config_dir);
         let speech = crate::speech::State::new(&config_dir);
+        let models = crate::models_ui::State::new(&config_dir);
         let _ = std::fs::create_dir_all(&config_dir);
         let prefs = Prefs::load(&config_dir);
         // A shortcuts file that cannot be read is not replaced here: it stays as it is until the
@@ -611,6 +614,7 @@ impl SpliceApp {
             mix_preview: None,
             sound_jobs: Default::default(),
             speech,
+            models,
             multicam_listening: None,
             voice: Default::default(),
             hearing: None,
@@ -653,6 +657,7 @@ impl SpliceApp {
             hidden: Default::default(),
             following: Default::default(),
             tracking: Default::default(),
+            maps: Default::default(),
             joins: Default::default(),
             automation: Default::default(),
             sound_fx: Default::default(),
@@ -871,6 +876,7 @@ impl SpliceApp {
         self.secondaries.let_go();
         self.raw.let_go();
         self.tracking.forget();
+        self.maps.forget();
         self.effects.preview = None;
         self.effects.denoise.forget();
         self.colour.balance = Default::default();
@@ -878,6 +884,7 @@ impl SpliceApp {
         self.sound_jobs.forget();
         self.multicam_listening = None;
         self.speech.leave();
+        self.models.leave();
         self.generation += 1;
         // (Files on their way to the other project.)
         self.agent.coming = Default::default();
@@ -1386,6 +1393,8 @@ impl SpliceApp {
         let Some(size) = self.program.view.size() else { return false };
         let stabilizer = self.shared_stabilizer();
         self.program.renderer.set_stabilizer(&stabilizer);
+        let maps = self.shared_maps();
+        self.program.renderer.set_maps(&maps);
         self.effects_housekeeping();
         // The eyedropper reads the second picture's alpha.
         let pick = self.secondary_picking();
@@ -1583,6 +1592,7 @@ impl SpliceApp {
         self.handle_keys(&ctx);
         self.run_pending();
         self.take_tracking(&ctx);
+        self.take_map(&ctx);
         self.denoise_housekeeping(&ctx);
         self.balance_housekeeping(&ctx);
         self.hold_effects();
@@ -1616,6 +1626,7 @@ impl SpliceApp {
         self.drops_frame(&ctx);
         self.sound_jobs_frame(&ctx);
         self.speech_frame(&ctx);
+        self.models_frame(&ctx);
         self.multicam_frame(&ctx);
         self.voice_frame(&ctx);
         phases.mark("panels");
@@ -2066,6 +2077,10 @@ impl SpliceApp {
                     self.open_proxies();
                     ui.close();
                 }
+                if ui.button("Models…").clicked() {
+                    self.pending.push(Command::Models(crate::models_ui::Do::Show));
+                    ui.close();
+                }
                 self.menu_item(ui, "Zoom in", Action::ZoomIn);
                 self.menu_item(ui, "Zoom out", Action::ZoomOut);
                 self.menu_item(ui, "Zoom to fit", Action::ZoomFit);
@@ -2131,6 +2146,9 @@ impl SpliceApp {
                 self.proxies_status(ui);
                 if let Some(p) = self.speech.progress() {
                     ui.label(format!("{} {:.0}%", p.what, p.done * 100.0));
+                }
+                if let Some((what, done)) = self.models.progress() {
+                    ui.label(format!("{what} {:.0}%", done * 100.0));
                 }
                 if self.prober.pending() > 0 {
                     ui.spinner();

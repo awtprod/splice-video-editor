@@ -953,25 +953,13 @@ fn open_model(
     let runs = whisper::runs_here()?;
     let model = match (models::check(file, stop, &mut |_| ()), own) {
         (Err(Error::Damaged | Error::NoModel), Some((m, folder))) => {
-            throw_away(m, folder, stop)?;
+            m.known().throw_away(folder, m.name, stop)?;
             models::check(file, stop, &mut |_| ())?
         }
         (checked, _) => checked?,
     };
     knows(&model, language)?;
     Ok(Box::new(whisper::Whisper::open(&model, None, runs)?))
-}
-
-/// Deletes one of Splice's own models that was found damaged, and says so. Not when it is right after
-/// all: another window may just have put it there.
-fn throw_away(m: &'static Model, folder: &std::path::Path, stop: &std::sync::atomic::AtomicBool) -> Result<(), Error> {
-    let e = format!("the file of “{}” was damaged", m.name);
-    let alone = m.alone(folder).map_err(|why| Error::Model(format!("{e}. {}", why.trim_end_matches('.'))))?;
-    if alone.is_right(stop)? {
-        return Ok(());
-    }
-    alone.remove();
-    Err(Error::Model(format!("{e} and is deleted. Fetch it again")))
 }
 
 /// Whether a model can hear a language.
@@ -1068,16 +1056,16 @@ mod tests {
         };
         let file = ANY.path(&folder);
         std::fs::write(&file, b"abc").unwrap();
-        assert!(throw_away(&ANY, &folder, &stop).is_ok() && file.exists());
+        assert!(ANY.known().throw_away(&folder, ANY.name, &stop).is_ok() && file.exists());
         // While another window has the place, or when it is stopped, nothing is deleted.
         std::fs::write(&file, b"abd").unwrap();
         let other = ANY.alone(&folder).unwrap();
-        let e = throw_away(&ANY, &folder, &stop).unwrap_err().to_string();
+        let e = ANY.known().throw_away(&folder, ANY.name, &stop).unwrap_err().to_string();
         assert!(e.contains("Another window") && file.exists(), "{e}");
         drop(other);
         let stopped = std::sync::atomic::AtomicBool::new(true);
-        assert!(throw_away(&ANY, &folder, &stopped).is_err() && file.exists());
-        assert!(throw_away(&ANY, &folder, &stop).is_err() && !file.exists());
+        assert!(ANY.known().throw_away(&folder, ANY.name, &stopped).is_err() && file.exists());
+        assert!(ANY.known().throw_away(&folder, ANY.name, &stop).is_err() && !file.exists());
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }

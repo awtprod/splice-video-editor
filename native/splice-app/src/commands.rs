@@ -247,6 +247,8 @@ pub enum Command {
     },
     /// Track what a mask or a correction's window is on, or change its track.
     Track(crate::tracking::TrackEdit),
+    /// Work out what a mask made from the picture reads, stop that, or delete all of it.
+    Map(crate::maps_ui::MapEdit),
     /// Go along with a track of another clip, or no more.
     Follow(crate::following::FollowEdit),
     CopyGrade(ClipId),
@@ -346,6 +348,8 @@ pub enum Command {
     Sound(crate::sound_jobs::Do),
     /// Speech to text, and what is done with words.
     Speech(crate::speech::Do),
+    /// The models that nets are in.
+    Models(crate::models_ui::Do),
     /// Recording a voice-over.
     Voice(crate::voice::Do),
     /// Trim mode on (at the cut nearest the playhead) or off.
@@ -903,6 +907,7 @@ impl SpliceApp {
             Command::Analyse(id) => self.analyse(&id)?,
             Command::CancelAnalysis(id) => self.cancel_analysis(&id)?,
             Command::Track(e) => self.track_edit(e)?,
+            Command::Map(e) => self.map_edit(e)?,
             Command::Follow(e) => self.follow_edit(e)?,
             Command::AutoColour(id) => self.auto_colour(&id)?,
             Command::MatchColour { clip, to } => self.match_colour(&clip, &to)?,
@@ -960,6 +965,7 @@ impl SpliceApp {
             Command::SoundFx(target, fx) => self.set_sound_fx(&target, fx.map(|f| *f))?,
             Command::Sound(what) => self.sound_job(what)?,
             Command::Speech(what) => self.speech_do(what)?,
+            Command::Models(what) => self.models_do(what)?,
             Command::Voice(what) => self.voice(what)?,
             Command::TrimMode(on) => {
                 if on {
