@@ -515,6 +515,7 @@ impl SpliceApp {
                         if now || later {
                             s.queue = later;
                             s.lost = false;
+                            self.timeline.marks.told.clear();
                             s.replace = None;
                             s.caption_replace.clear();
                             s.caption_keep.clear();

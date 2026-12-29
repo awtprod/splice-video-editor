@@ -145,6 +145,15 @@ pub fn tools() -> Vec<Tool> {
     ]
 }
 
+/// What a yes to `lost_agreed` is to.
+const LOST_TOO: &str = "as it is, though something in it is not where it was put";
+
+/// The same with what that is, by the program's own check, in what an export draws. The user is told of it so.
+pub(super) fn lost_too(app: &mut SpliceApp, drawn: Option<(splice_model::ValidProject, (i64, i64))>) -> Option<String> {
+    let lost = drawn.map(|(p, frames)| app.tell_left(&p, frames)).filter(|l| !l.is_empty())?;
+    Some(format!(", {LOST_TOO}. {}", one_line(&crate::standing::named(lost))))
+}
+
 /// What the user is told of an export: everything that was chosen, so that a yes is to that.
 fn named(a: &Value) -> String {
     let preset = PRESETS.iter().position(|e| a["preset"] == *e).map(|i| recipe::PRESETS[i].name.to_string());
@@ -171,6 +180,9 @@ fn named(a: &Value) -> String {
     add("loudness", " LUFS");
     if a["burn_captions"] == true {
         parts.push("captions in the picture".into());
+    }
+    if a["lost_agreed"] == true {
+        parts.push(LOST_TOO.into());
     }
     let pictures = a["format"].as_str().and_then(crate::export::pictures).is_some();
     let to = match (a["path"].is_string(), pictures) {
@@ -378,8 +390,14 @@ pub(crate) fn about_kept(app: &SpliceApp, a: &Value) -> bool {
 }
 
 /// The question for a call to render_queue: every file or folder it is about, and what becomes of it.
-pub(super) fn queue_question(app: &SpliceApp, a: &Value) -> Option<String> {
+pub(super) fn queue_question(app: &mut SpliceApp, a: &Value) -> Option<String> {
     let meant = meant_of(app, a);
+    // (What was agreed to when they were added is said again: that may be a while ago.)
+    let starts = matches!(a["action"].as_str(), Some("start" | "retry"));
+    let jobs = app.queue.jobs.iter().filter(|j| starts && meant.contains(&j.id));
+    let drawn: Vec<_> = jobs.map(Job::drawn).collect();
+    let lost: String = drawn.into_iter().filter_map(|d| lost_too(app, d)).collect();
+    let app = &*app;
     let at = |j: &Job| {
         let of = one_line(&j.project().name);
         let left = if j.state == State::Kept {
@@ -406,7 +424,7 @@ pub(super) fn queue_question(app: &SpliceApp, a: &Value) -> Option<String> {
                 false => format!("Take off the render queue, not made: {all}"),
             }
         }
-        _ => format!("Export {all}"),
+        _ => format!("Export {all}{lost}"),
     })
 }
 

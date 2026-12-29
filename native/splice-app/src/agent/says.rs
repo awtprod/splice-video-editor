@@ -20,14 +20,20 @@ pub(super) fn in_full(app: &mut SpliceApp, tool: &Tool, a: &Value) -> Option<Str
             let s = super::deliver::settings(app, a).ok()?;
             let mut with = a.clone();
             with["path"] = json!(s.makes().display().to_string());
+            let selection: Vec<_> = app.selection.iter().cloned().collect();
+            let drawn = crate::export::drawn(app.doc.project(), &selection, &s).filter(|_| s.lost);
+            let lost = super::deliver::lost_too(app, drawn).unwrap_or_default();
+            // (Said below, one by one.)
+            with["lost_agreed"] = json!(false);
             let said = says(app, &with);
             let beside = app.caption_plan(&s).ok()?.0;
             let beside: Vec<String> = beside.iter().map(|t| name(&t.path)).collect();
-            Some(if beside.is_empty() {
+            let said = if beside.is_empty() {
                 said
             } else {
                 format!("{said}, and the captions beside it: {}", beside.join(", "))
-            })
+            };
+            Some(said + &lost)
         }
         "export_timeline" => {
             let of = a["name"].as_str().map(str::to_string);

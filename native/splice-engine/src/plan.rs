@@ -883,7 +883,7 @@ pub fn plan_frame_in(
                 maps: crate::maps::plans(clip, local, rate.frame().as_secs_f64()),
                 follows: follows(project, clip, time, &mut notices),
                 scene: scene(project, clip, time, &mut notices),
-                pin: pin(clip, local, &mut notices),
+                pin: pin(clip, local, rate, &mut notices),
                 mode: crate::colour::blend_mode(clip),
                 fx: fx.map(Box::new),
                 finish: crate::finish::at(clip, &[], local, rate.frame_round(time - clip.start))
@@ -1220,7 +1220,7 @@ fn layer(
         follows: follows(project, clip, time, notices),
         scene: scene(project, clip, time, notices),
         // (An adjustment has no corners.)
-        pin: if adjusts { None } else { pin(clip, local, notices) },
+        pin: if adjusts { None } else { pin(clip, local, rate, notices) },
         mode: crate::colour::blend_mode(clip),
         fx: crate::effects::effects_at(clip, local, rate.frame().as_secs_f64()).map(Box::new),
         finish,
@@ -1255,19 +1255,24 @@ fn scene(
     time: Time,
     notices: &mut Vec<Notice>,
 ) -> Option<Box<crate::scene::ScenePlan>> {
-    let placed = clip.placed.as_ref()?;
-    let (plan, says) = crate::scene::plan(project, placed, time);
+    let (plan, says) = crate::scene::plan(project, clip, time);
     let tell = |why: &str| Notice { clip: Some(clip.id.clone()), kind: NoticeKind::Warning(why.into()) };
     notices.extend(says.map(tell));
     plan.map(Box::new)
 }
 
-/// [`pin_at`], with a notice when the corners give no picture.
-fn pin(clip: &Clip, local: f64, notices: &mut Vec<Notice>) -> Option<[[f64; 2]; 4]> {
+/// [`pin_at`], with a notice when the corners give no picture, or stand still where they were to go along.
+fn pin(clip: &Clip, local: f64, rate: FrameRate, notices: &mut Vec<Notice>) -> Option<[[f64; 2]; 4]> {
     let at = pin_at(clip, local)?;
+    let mut tell = |why: &str| {
+        notices.push(Notice { clip: Some(clip.id.clone()), kind: NoticeKind::Warning(why.into()) });
+    };
     if splice_model::pin::onto(&at).is_none() {
-        let kind = NoticeKind::Warning(crate::scene::FOLDED.into());
-        notices.push(Notice { clip: Some(clip.id.clone()), kind });
+        tell(crate::scene::FOLDED);
+    }
+    let now = |s: &(Time, Time)| s.0.as_secs_f64() <= local && local < s.1.as_secs_f64();
+    if splice_model::pin::stills(clip, rate.frame()).iter().any(now) {
+        tell(crate::scene::STILL);
     }
     Some(at)
 }

@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use splice_app::agent::tools::{Did, checked, named, run as call};
 use splice_app::app::{SpliceApp, Tab};
 use splice_app::camera::{CameraEdit, choices, without_scenes};
-use splice_app::commands::{Command, SelectMode};
+use splice_app::commands::{Command, KeyEdit, SelectMode};
 use splice_app::following::left_behind;
 use splice_app::keymap::Action;
 use splice_app::pin_ui::PinEdit;
@@ -876,6 +876,33 @@ fn following_takes_only_the_keyframes_it_replaces() {
     assert!(!said.contains("all the time") && !said.contains("replaced"), "{said}");
     let mark = marks(&h, &title);
     assert!(mark.len() == 1 && mark[0].contains("do not go along from 01:00:00:00 to 01:00:00:06"), "{mark:?}");
+    // Moved to another time that is nothing new.
+    let was = h.state().doc.project().clone();
+    change(&mut h, |p| of(p, &title).start = time(9));
+    assert_eq!(marks(&h, &title).len(), 1);
+    assert_eq!(left_behind(&was, h.state().doc.project()), Vec::<String>::new());
+    run(&mut h, Command::Action(Action::Undo));
+    // A keyframe there, however it is set, is a place by hand; taken away again, it is not.
+    let still = h.state().doc.project().clone();
+    let key = |h: &mut App, edit: KeyEdit| {
+        run(h, Command::Seek(time(2)));
+        h.state_mut().run(Command::Key { clip: title.clone(), prop: "pin.x1", edit }).unwrap();
+        settle(h);
+        marks(h, &title).len()
+    };
+    assert_eq!((key(&mut h, KeyEdit::Add), key(&mut h, KeyEdit::Remove)), (0, 1));
+    change(&mut h, |p| *p = still.to_project());
+    assert_eq!(key(&mut h, KeyEdit::Value(3.0)), 0);
+    change(&mut h, |p| *p = still.to_project());
+    tool(&mut h, "set_keyframes", json!({"clip": title, "value": "pin.x1", "keys": [{"time": 0.1, "value": 4}]}))
+        .unwrap();
+    assert_eq!(marks(&h, &title), Vec::<String>::new());
+    change(&mut h, |p| *p = still.to_project());
+    // The stopwatch off: they go along with nothing any more, and nothing is left of it.
+    assert_eq!(key(&mut h, KeyEdit::Animate(false)), 0);
+    assert_eq!(clip(&h, &title).keyframes, None);
+    change(&mut h, |p| *p = still.to_project());
+    assert_eq!(marks(&h, &title).len(), 1);
     // Put there by hand, it is as wanted.
     put(&mut h, 0, -10.0, false);
     assert_eq!(marks(&h, &title), Vec::<String>::new());
@@ -930,8 +957,32 @@ fn an_export_asks_once_about_what_lost_its_place() {
     run(&mut h, Command::Select(vec![title.clone()], SelectMode::Replace));
     run(&mut h, Command::Nest("Inner".into()));
     assert_eq!(asks(&h).len(), 1);
+    // A part of that sequence, from half a second on; what stands in it begins after three quarters.
+    let nest = h.state().doc.project().media.iter().find(|m| m.nested_project.is_some()).unwrap().id.clone();
+    let part = |p: &mut splice_model::Project| {
+        let i = p.media.iter().position(|m| m.id == nest).unwrap();
+        let mut whole = (*p.media[i]).clone();
+        let mut part = whole.clone();
+        let inner = whole.nested_project.as_mut().unwrap();
+        let t = inner.clips.iter().position(|c| c.placed.is_some()).unwrap();
+        inner.clips.make_mut(t).start = time(18);
+        p.media[i] = Arc::new(whole);
+        (part.id, part.nested_project, part.nested_sequence) = ("part".into(), None, None);
+        (part.parent_media_id, part.subclip_in, part.subclip_out) =
+            (Some(nest.clone()), Some(time(12)), Some(time(48)));
+        p.media.push(Arc::new(part));
+        let c = p.clips.iter().position(|c| c.media_id.as_ref() == Some(&nest)).unwrap();
+        let mut c = p.clips.make_mut(c);
+        (c.media_id, c.source_in, c.duration) = (Some("part".into()), Time::ZERO, time(24));
+    };
+    change(&mut h, part);
+    let within = |h: &App, frames| in_frames(h.state().doc.project(), frames).len();
+    assert_eq!((within(&h, (0, 5)), within(&h, (0, 24)), within(&h, (8, 12))), (0, 1, 1));
     change(&mut h, |p| *p = whole.to_project());
     change(&mut h, |p| of(p, &title).enabled = Some(false));
+    assert_eq!(asks(&h).len(), 0);
+    run(&mut h, Command::Action(Action::Undo));
+    change(&mut h, |p| p.track_state = serde_json::from_value(json!({"video:4": {"hidden": true}})).unwrap());
     assert_eq!(asks(&h).len(), 0);
     run(&mut h, Command::Action(Action::Undo));
     run(&mut h, Command::Trim { id: title.clone(), edge: Edge::Start, at: time(24), ripple: false, linked: false });
@@ -966,6 +1017,24 @@ fn an_export_asks_once_about_what_lost_its_place() {
     shoot(&mut h, "camera-export-asks");
     click(&mut h, "Export");
     assert!(asked(&h) && h.state().export.is_none());
+    // A yes is to what was said: another part shows more, and is asked about again.
+    run(&mut h, Command::Seek(time(0)));
+    let marks =
+        |p: &mut splice_model::Project| p.marks = serde_json::from_value(json!({"in": time(0), "out": time(9)})).ok();
+    change(&mut h, marks);
+    let set = |h: &mut App, f: &dyn Fn(&mut ExportSettings)| match &mut h.state_mut().dialog {
+        Some(Dialog::Export(s, _)) => f(s),
+        _ => panic!("no dialog"),
+    };
+    set(&mut h, &|s| s.span = Span::InOut);
+    click(&mut h, "Export");
+    assert!(asked(&h));
+    set(&mut h, &|s| s.span = Span::Whole);
+    click(&mut h, "Export like this");
+    assert!(asked(&h) && h.state().export.is_none() && !made.exists());
+    // Export takes the yes back.
+    click(&mut h, "Export");
+    assert!(asked(&h) && h.state().export.is_none() && !made.exists());
     click(&mut h, "Export like this");
     step_until(&mut h, "the export", |a| a.export.is_none());
     assert!(made.exists());

@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use splice_engine::plan::Strictness;
+use splice_engine::plan::{Content, FramePlan, Strictness, plan_frame};
 use splice_engine::scene::{AWAY, BENT, FOLDED, GONE, UNKNOWN, folded, footage_maps, lost, rests};
 use splice_engine::stabilize::{self, Motion, Store};
 use splice_engine::{Engine, EngineOptions, track};
@@ -411,6 +411,23 @@ fn where_the_footage_is_needs_no_frame_drawn() {
             assert!((back[0] - u).abs() < 1e-6 && (back[1] - v).abs() < 1e-6, "{what}: {back:?}");
         }
     }
+    // Where only a proxy is here (another file, with the same pictures), it is where it is by the original;
+    // another original is refused.
+    let mut p = set.project(json!({}), dot.clone());
+    change(&mut p, "t", |c| c.corner_pin = Some(splice_model::pin::Pin { x1: Some(5.0), ..Default::default() }));
+    let other = set.dir.join("proxy.mkv");
+    tm::ffmpeg(&["-i", set.film.to_str().unwrap(), "-c", "copy", "-metadata", "title=proxy", other.to_str().unwrap()]);
+    let of = |m: &splice_model::schema::Media| (m.id == *"m").then(|| other.clone()).or(find(m));
+    let gone = |m: &splice_model::schema::Media| find(m).filter(|_| m.id != *"m");
+    let at = |find: &dyn Fn(&splice_model::schema::Media) -> Option<PathBuf>, proxies: bool| {
+        let mut files = match proxies {
+            true => splice_engine::follow::Files::new(find, None).or_proxies(&of),
+            false => splice_engine::follow::Files::new(find, None),
+        };
+        splice_engine::pin::lies(&p, "t", Time::from_secs(1), &mut files).map(|l| l.frame([0.4, 0.6]))
+    };
+    assert_eq!(at(&gone, true).unwrap(), at(&find, false).unwrap());
+    assert!(at(&of, false).is_err());
     // Where a clip lies by itself: what it is placed at does not matter.
     let mut p = set.project(json!({}), stands());
     let t = json!({"x": 10, "y": -5, "scale": 50});
@@ -462,6 +479,13 @@ fn footage_that_is_pinned_is_said_and_another_copy_is_taken() {
     let mut off = p.clone();
     change(&mut off, "d", |c| c.enabled = Some(false));
     near(red(&mut e, &gpu, &off, 20, 1, monitor).0, truth(&stands(), 32, WHOLE), "on the one below");
+    // The small one above the bar: what stands in the large one stays there, and in sight.
+    let mut over = p.clone();
+    change(&mut over, "d", |c| {
+        c.track = splice_model::schema::TrackRef::video(7).unwrap();
+        c.transform = Some(serde_json::from_value(json!({"scale": 20, "x": 38, "y": 38})).unwrap());
+    });
+    near(red(&mut e, &gpu, &over, 20, 1, monitor).0, truth(&stands(), 32, WHOLE), "below a copy above it");
     // An old file with a pin on the footage.
     let pin = splice_model::pin::Pin { x1: Some(5.0), ..Default::default() };
     let mut pinned = p.clone();
@@ -472,6 +496,148 @@ fn footage_that_is_pinned_is_said_and_another_copy_is_taken() {
     change(&mut pinned, "c", |c| c.corner_pin = Some(pin));
     assert_eq!(red(&mut e, &gpu, &pinned, 20, 1, monitor).1, [BENT]);
     assert_eq!(lost(&pinned, pinned.clip("t").unwrap()), Some(BENT));
+}
+
+/// A frame, the clip the thing stands in the scene of there, and what is said of it.
+type Stood = (i64, &'static str, Option<&'static str>);
+
+/// Which copy of a shot a thing stands in the scene of, by how the copies lie: the same in a sequence in the
+/// sequence, and in a part of one.
+#[test]
+fn a_thing_stands_in_the_copy_that_lies_below_it() {
+    let small = json!({"transform": {"scale": 25, "x": 30, "y": 30}});
+    let pinned = json!({"cornerPin": {"x1": 5}});
+    let off = json!({"enabled": false});
+    // A copy: name, track, start and end in frames, and what else is so of it. The thing is on track 5, from
+    // frame 0 to 48.
+    type Copy<'a> = (&'a str, u16, i64, i64, Value);
+    let none = || json!({});
+    let table: Vec<(&str, Vec<Copy>, &[Stood])> = vec![
+        ("the shot alone", vec![("v1", 1, 0, 48, none())], &[(20, "v1", None)]),
+        (
+            "a small copy above, for a while",
+            vec![("v1", 1, 0, 48, none()), ("v7", 7, 12, 24, small.clone())],
+            &[(6, "v1", None), (12, "v1", None), (20, "v1", None), (30, "v1", None)],
+        ),
+        (
+            "a copy above all the time",
+            vec![("v7", 7, 0, 48, none()), ("v1", 1, 0, 48, none())],
+            &[(0, "v1", None), (47, "v1", None)],
+        ),
+        (
+            "a copy between, for a while",
+            vec![("v1", 1, 0, 48, none()), ("v3", 3, 12, 24, small.clone())],
+            &[(6, "v1", None), (20, "v3", None), (30, "v1", None)],
+        ),
+        (
+            "one between and one above",
+            vec![("v7", 7, 0, 48, none()), ("v3", 3, 12, 24, small.clone()), ("v1", 1, 0, 48, none())],
+            &[(6, "v1", None), (20, "v3", None)],
+        ),
+        (
+            "a pinned copy between",
+            vec![("v1", 1, 0, 48, none()), ("v3", 3, 0, 48, pinned.clone())],
+            &[(20, "v1", None)],
+        ),
+        (
+            "a copy between that is switched off",
+            vec![("v1", 1, 0, 48, none()), ("v3", 3, 0, 48, off.clone())],
+            &[(20, "v1", None)],
+        ),
+        (
+            "a copy between on a hidden track",
+            vec![("v1", 1, 0, 48, none()), ("v4", 4, 0, 48, none())],
+            &[(20, "v1", None)],
+        ),
+        // (It stays where it is while what is below it is switched off to look at something.)
+        (
+            "the shot switched off, a copy above",
+            vec![("v1", 1, 0, 48, off.clone()), ("v7", 7, 0, 48, small.clone())],
+            &[(20, "v1", None)],
+        ),
+        (
+            "the shot pinned, a copy above",
+            vec![("v1", 1, 0, 48, pinned.clone()), ("v7", 7, 0, 48, small.clone())],
+            &[(20, "v1", Some(BENT))],
+        ),
+        // (The person cut out of a shot, in front of what stands behind them, on another background.)
+        ("only above", vec![("v7", 7, 0, 48, none())], &[(20, "v7", None)]),
+        (
+            "below first, then above",
+            vec![("v1", 1, 0, 24, none()), ("v7", 7, 24, 48, none())],
+            &[(20, "v1", None), (30, "v7", None)],
+        ),
+        (
+            "cut in two, the rest of it pinned",
+            vec![("v1", 1, 0, 24, none()), ("v2", 1, 24, 48, pinned)],
+            &[(20, "v1", None), (30, "v2", Some(BENT))],
+        ),
+        (
+            "shorter than the thing, a copy above later",
+            vec![("v1", 1, 0, 24, none()), ("v7", 7, 36, 48, none())],
+            &[(20, "v1", None), (25, "v1", Some(AWAY)), (34, "v7", Some(AWAY)), (40, "v7", None)],
+        ),
+    ];
+    let t = |frame: i64| frame as f64 / 24.0;
+    let camera = camera("f".into(), 0..FRAMES);
+    for (what, copies, want) in table {
+        let clip = |(id, track, from, to, own): &Copy| {
+            let mut c = json!({"id": id, "mediaId": "m", "type": "video", "track": track, "start": t(*from),
+                "duration": t(to - from), "in": 0.5, "camera": camera});
+            c.as_object_mut().unwrap().extend(own.as_object().unwrap().clone());
+            c
+        };
+        let mut clips: Vec<Value> = copies.iter().map(clip).collect();
+        clips.push(json!({"id": "t", "mediaId": null, "type": "title", "track": 5, "start": 0, "duration": 2, "in": 0,
+            "title": "Here", "placed": stands()}));
+        let spec = json!({"name": "s", "width": W, "height": H, "fps": 24, "trackState": {"video:4": {"hidden": true}},
+            "media": [{"id": "m", "name": "m", "src": "f.mp4", "type": "video", "duration": 5}], "clips": clips});
+        let inner = splice_model::migrate::open_any(&spec.to_string()).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let inner = inner.project;
+        let stood = |plan: &FramePlan| -> (String, Vec<String>) {
+            let layer = plan.layers().find(|l| l.clip == *"t").expect("the thing is drawn");
+            let says = plan.notices.iter().filter(|n| n.clip.as_deref() == Some("t")).map(|n| n.kind.text());
+            (layer.scene.as_ref().expect("it stands in a scene").under.clip.to_string(), says.collect())
+        };
+        // In a sequence, as it is and as a part of it from half a second on.
+        let outer = json!({"name": "o", "width": W, "height": H, "fps": 24, "media": [
+            {"id": "n", "name": "n", "src": "", "type": "video", "duration": 2,
+             "nestedProject": spec},
+            {"id": "sub", "name": "sub", "src": "", "type": "video", "duration": 1.5, "parentMediaId": "n", "subclipIn": 0.5, "subclipOut": 2}],
+            "clips": [
+            {"id": "n", "mediaId": "n", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 0},
+            {"id": "sub", "mediaId": "sub", "type": "video", "track": 1, "start": 2, "duration": 1.5, "in": 0}]});
+        let outer =
+            splice_model::migrate::open_any(&outer.to_string()).unwrap_or_else(|e| panic!("{what}: {e:?}")).project;
+        let within = |frame: i64| {
+            let plan = plan_frame(&outer, frame, Strictness::Export).unwrap();
+            let l = plan.layers().next().expect("the sequence is drawn");
+            let Content::Nested { plan: inside, .. } = &l.content else { panic!("no sequence") };
+            // (What is said in it is said of the clip it is in.)
+            let says: Vec<String> = plan.notices.iter().map(|n| n.kind.text()).collect();
+            (stood(inside).0, says)
+        };
+        let mut all = Vec::new();
+        for (frame, on, says) in want {
+            all.extend(*says);
+            let got = stood(&plan_frame(&inner, *frame, Strictness::Export).unwrap());
+            println!("{what}, frame {frame}: {got:?}");
+            assert_eq!(got.0, *on, "{what}, frame {frame}");
+            assert_eq!(got.1, says.iter().map(|s| s.to_string()).collect::<Vec<_>>(), "{what}, frame {frame}");
+            for at in [Some(*frame), (*frame >= 12).then_some(frame + 36)].into_iter().flatten() {
+                let (name, said) = within(at);
+                assert_eq!(name, *on, "{what}, frame {at} of the outer");
+                assert_eq!(
+                    said.iter().any(|s| says.is_some_and(|w| s.contains(w))),
+                    says.is_some(),
+                    "{what}: {said:?}"
+                );
+            }
+        }
+        // Over all of it: what is said at one frame at least.
+        let whole = lost(&inner, inner.clip("t").unwrap());
+        assert_eq!(whole, [BENT, AWAY].into_iter().find(|w| all.contains(w)), "{what}");
+    }
 }
 
 /// A title that is seen eight times as large: as sharp by its corners, or near in a scene, as by its

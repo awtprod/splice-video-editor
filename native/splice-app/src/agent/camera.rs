@@ -274,14 +274,14 @@ fn place_in_scene(app: &mut SpliceApp, a: &Value) -> Run {
     let camera =
         camera.ok_or("It stands in no scene yet: give \"scene\", the footage that track_camera was used on.")?;
     let at = match (a["x"].as_f64(), a["y"].as_f64()) {
-        (Some(x), Some(y)) => Some(app.footage_place(&camera, [x / 100.0, y / 100.0])?),
+        (Some(x), Some(y)) => Some(app.footage_place(&camera, &clip, [x / 100.0, y / 100.0])?),
         (None, None) => None,
         _ => return Err("Give both x and y.".into()),
     };
     let stands = a["stands"].as_str().and_then(|s| STANDS.iter().find(|o| o.0 == s)).map(|o| o.1);
     let new = was.as_ref().is_none_or(|s| s.camera != camera);
     if new || at.is_some() || stands.is_some() {
-        let stands = stands.unwrap_or_else(|| app.usual_stands(&camera));
+        let stands = stands.unwrap_or_else(|| app.usual_stands(&camera, &clip));
         app.run(Command::Camera(CameraEdit::Place { clip: clip.clone(), camera, at, stands }))?;
     }
     let now = app.doc.project().clip(&clip).and_then(|c| c.placed.clone()).ok_or("It could not be placed.")?;

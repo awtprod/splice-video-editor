@@ -316,11 +316,12 @@ struct Now {
 }
 
 impl SpliceApp {
-    /// The camera with this name at the playhead. (Off its clip: at the clip's nearest frame.)
-    fn camera_now(&self, id: &str) -> Option<Now> {
+    /// The camera with this name at the playhead, as clip `on` that stands in its scene (or is to) has it.
+    /// (Off its clip: at the clip's nearest frame.)
+    fn camera_now(&self, id: &str, on: &ClipId) -> Option<Now> {
         let p = self.doc.project();
         let frame = p.frame_rate.frame_floor(self.doc.editor.time);
-        self.now_of(footage(p, id, p.frame_rate.frames(frame))?)
+        self.now_of(footage(p, id, p.clip(on).map(|c| &**c), p.frame_rate.frames(frame))?)
     }
 
     /// Clip `c`'s own camera at the playhead.
@@ -373,15 +374,15 @@ impl SpliceApp {
         Ok(camera.seen(now.time).into_iter().map(of).collect())
     }
 
-    /// A place of the frame in the picture of the footage with this camera, at the playhead.
-    pub(crate) fn footage_place(&mut self, camera: &str, at: [f64; 2]) -> Result<[f64; 2], String> {
-        let now = self.camera_now(camera).ok_or("That scene is gone.")?;
+    /// A place of the frame in the picture of the footage with this camera, at the playhead, for clip `on`.
+    pub(crate) fn footage_place(&mut self, camera: &str, on: &ClipId, at: [f64; 2]) -> Result<[f64; 2], String> {
+        let now = self.camera_now(camera, on).ok_or("That scene is gone.")?;
         Ok(self.footage_now(&now)?.1(at))
     }
 
     /// How something stands there if nobody says.
-    pub(crate) fn usual_stands(&self, camera: &str) -> Stands {
-        let floor = self.camera_now(camera).is_some_and(|n| n.camera.floor == Some(true));
+    pub(crate) fn usual_stands(&self, camera: &str, on: &ClipId) -> Stands {
+        let floor = self.camera_now(camera, on).is_some_and(|n| n.camera.floor == Some(true));
         if floor { Stands::Upright } else { Stands::Faces }
     }
 
@@ -465,7 +466,7 @@ impl SpliceApp {
     /// Says how many things stand in a scene that is gone.
     fn say_flat(&mut self, camera: &str) -> Option<String> {
         let p = self.doc.project();
-        if footage(p, camera, Time::ZERO).is_some() {
+        if footage(p, camera, None, Time::ZERO).is_some() {
             return None;
         }
         let n = p.clips.iter().filter(|c| c.placed.as_ref().is_some_and(|s| s.camera == camera)).count();
@@ -485,7 +486,7 @@ impl SpliceApp {
             return Err(why.into());
         }
         let gone = "That scene is gone: its clip, or the camera tracked in it.";
-        let now = self.camera_now(camera).ok_or(gone)?;
+        let now = self.camera_now(camera, id).ok_or(gone)?;
         let shows = c.camera.as_ref().is_some_and(|k| k.id == camera);
         if shows {
             return Err("This clip shows that scene itself: it cannot stand in it.".into());
@@ -826,7 +827,9 @@ impl SpliceApp {
             let camera = self.camera.placing.as_ref().filter(|w| w.0 == *id).map(|w| w.1.clone());
             let placing = camera.is_some();
             let Some(camera) = camera.or(now.as_ref().map(|s| s.camera.clone())) else { return };
-            let Some(footage) = footage(&p, &camera, self.doc.editor.time).and_then(|f| f.camera.clone()) else {
+            let on = p.clip(id).map(|c| &**c);
+            let footage = footage(&p, &camera, on, self.doc.editor.time);
+            let Some(footage) = footage.and_then(|f| f.camera.clone()) else {
                 ui.label(RichText::new("It lies flat: the clip or its camera is gone.").small().color(theme::WARN));
                 return;
             };
@@ -964,7 +967,7 @@ impl SpliceApp {
     /// Where the points of the camera on the monitor are (tests, and the overlay).
     pub fn camera_points(&self) -> Vec<(usize, Pos2)> {
         let now = match &self.camera.placing {
-            Some((_, camera)) => self.camera_now(camera),
+            Some((id, camera)) => self.camera_now(camera, id),
             // (Its own, not those of another copy of the shot.)
             None => self.points_clip().and_then(|c| self.now_of(&c)),
         };
@@ -1055,7 +1058,7 @@ impl SpliceApp {
     fn place_by_click(&mut self, ui: &mut Ui, rect: Rect) {
         let Some((id, camera)) = self.camera.placing.clone() else { return };
         let r = ui.interact(rect, egui::Id::unique("camera-place"), Sense::click());
-        let now = self.camera_now(&camera).filter(|_| self.doc.project().clip(&id).is_some());
+        let now = self.camera_now(&camera, &id).filter(|_| self.doc.project().clip(&id).is_some());
         let Some(now) = now else {
             self.camera.placing = None;
             return;
@@ -1147,8 +1150,8 @@ impl SpliceApp {
             line(ui, *q, false, false);
         }
         // The point of its plane that a place on the monitor shows.
-        let on = |app: &SpliceApp, s: &Placed, p: Pos2| {
-            let now = app.camera_now(&s.camera)?;
+        let on = |app: &SpliceApp, id: &ClipId, s: &Placed, p: Pos2| {
+            let now = app.camera_now(&s.camera, id)?;
             let (u, v) = app.footage_map(&now.clip, rect)?.picture(p);
             now.camera.on_plane(now.camera.shot(now.time, false), s, [u, v])
         };
@@ -1163,7 +1166,7 @@ impl SpliceApp {
             let was = self.doc.project().clip(&id).and_then(|c| c.placed.clone());
             if r.drag_started()
                 && let Some(was) = was
-                && let Some(from) = on(self, &was, from)
+                && let Some(from) = on(self, &id, &was, from)
             {
                 self.camera.drag = Some(Drag { clip: id, from, was, size });
             }
@@ -1177,7 +1180,7 @@ impl SpliceApp {
         let p = r.interact_pointer_pos().or_else(|| ui.ctx().pointer_latest_pos());
         let mut to = self.camera.preview.as_ref().map_or_else(|| d.was.clone(), |w| w.1.clone());
         // (Past the plane's horizon it stays where it was last.)
-        if let Some(x) = p.and_then(|p| on(self, &d.was, p)) {
+        if let Some(x) = p.and_then(|p| on(self, &d.clip, &d.was, p)) {
             if d.size {
                 let (a, b) = (sub(d.from, d.was.position), sub(x, d.was.position));
                 let k = dot(a, b) / dot(a, a).max(1e-12);

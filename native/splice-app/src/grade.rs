@@ -230,6 +230,7 @@ pub fn edit_clip(p: &ValidProject, id: &str, ctx: Ctx, f: impl FnOnce(&mut Clip)
     {
         let mut c = next.clips.make_mut(i);
         f(&mut c);
+        splice_model::pin::settle(&mut c);
     }
     splice_model::edit::commit(p, next, ctx)
 }
@@ -684,6 +685,7 @@ pub fn key_index(c: &Clip, p: &Prop, local: Time, frame: Time) -> Option<usize> 
 pub fn set_key(c: &mut Clip, p: &Prop, local: Time, value: f64, frame: Time) {
     let value = value.clamp(p.min, p.max);
     let i = key_index(c, p, local, frame);
+    corner_put(c, p, local);
     let list = list_mut(c, p);
     match i {
         Some(i) => list[i].value = value,
@@ -714,6 +716,9 @@ pub fn remove_key(c: &mut Clip, p: &Prop, local: Time, frame: Time) -> bool {
         set_static(c, p, value);
     }
     drop_empty(c, p);
+    if splice_model::pin::parse_key(p.name).is_some() {
+        splice_model::pin::taken(c, local);
+    }
     true
 }
 
@@ -751,7 +756,15 @@ pub fn set_value(c: &mut Clip, p: &Prop, local: Time, value: f64, frame: Time) {
     if animated(c, p) {
         set_key(c, p, local, value, frame);
     } else {
+        corner_put(c, p, local);
         set_static(c, p, value);
+    }
+}
+
+/// Where one of a clip's corners is put by the user, they do not go along with what they follow.
+fn corner_put(c: &mut Clip, p: &Prop, local: Time) {
+    if splice_model::pin::parse_key(p.name).is_some() {
+        splice_model::pin::by_hand(c, local);
     }
 }
 

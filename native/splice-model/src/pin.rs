@@ -140,7 +140,7 @@ fn times(c: &Clip) -> impl Iterator<Item = Time> + '_ {
 /// clip's own time. (Where the user gave them keyframes since, [`by_hand`], they do not.) `frame`: how
 /// long one is.
 pub fn stills(c: &Clip, frame: Time) -> Vec<(Time, Time)> {
-    if !is_on(c) {
+    if !is_on(c) || !keyed(c) {
         return Vec::new();
     }
     let mut out: Vec<(Time, Time)> = Vec::new();
@@ -169,9 +169,31 @@ pub fn by_hand(c: &mut Clip, local: Time) {
     }
 }
 
+/// The user took a keyframe of the corners away at clip-local `local`: a stretch in which they put none any
+/// more is as it was before [`by_hand`].
+pub fn taken(c: &mut Clip, local: Time) {
+    let at = stretches(c).into_iter().find(|s| s.0 <= local && local < s.1 && s.2 == BY_HAND);
+    let Some((from, to, _)) = at.filter(|s| !times(c).any(|t| s.0 <= t && t < s.1)) else { return };
+    let Some(found) = c.keyframes.as_mut().and_then(|k| k.get_mut(FOUND)) else { return };
+    found.iter_mut().filter(|k| k.time < to && k.time >= from).for_each(|k| k.value = 0.0);
+}
+
+/// Corners without keyframes go along with nothing: what was found is of no use to them.
+pub fn settle(c: &mut Clip) {
+    if !keyed(c)
+        && let Some(k) = c.keyframes.as_mut()
+    {
+        k.shift_remove(FOUND);
+        if k.is_empty() {
+            c.keyframes = None;
+        }
+    }
+}
+
 /// Gives a clip's corners `keys`, which make them go along with a surface that was found from `from` up to
-/// `to` (its own time), but for these `gaps`. Its other keyframes stay; how many times with one there were between the two, but
-/// for `at`, is what comes back.
+/// `to` (its own time), but for these `gaps`. Its other keyframes stay, and in a gap those the user put there
+/// (not those of a surface that was found there before); how many times with one were replaced, but for `at`,
+/// is what comes back.
 pub fn go_along(
     c: &mut Clip,
     keys: Vec<(String, Vec<Keyframe>)>,
@@ -181,11 +203,14 @@ pub fn go_along(
     frame: Time,
 ) -> usize {
     let near = |a: Time, b: Time| (a - b).as_secs_f64().abs() < 0.5 * frame.as_secs_f64();
-    let within = |t: Time| (from <= t || near(from, t)) && t < to && !near(to, t);
+    let mut all = stretches(c);
+    // (Before anything was followed, all of them are the user's.)
+    let own = |t: Time| all.iter().find(|s| s.0 <= t && t < s.1).is_none_or(|s| s.2 < 0.75);
+    let kept: Vec<Time> = times(c).filter(|t| own(*t) && gaps.iter().any(|g| g.0 <= *t && *t < g.1)).collect();
+    let within = |t: Time| (from <= t || near(from, t)) && t < to && !near(to, t) && !kept.contains(&t);
     let mut old: Vec<Time> = times(c).filter(|t| within(*t) && !near(*t, at)).collect();
     old.sort_unstable();
     old.dedup();
-    let mut all = stretches(c);
     if all.is_empty() {
         let hand = |a: Time, b: Time| if times(c).any(|t| a <= t && t < b && !within(t)) { BY_HAND } else { 0.0 };
         all = vec![(Time::ZERO, from, hand(Time::ZERO, from)), (to, c.duration.max(to), hand(to, Time::MAX))];
@@ -193,7 +218,8 @@ pub fn go_along(
     let mut next: Vec<(Time, f64)> = Vec::new();
     let before = all.iter().filter(|s| s.0 < from && !near(s.0, from)).map(|s| (s.0, s.2));
     let after = all.iter().filter(|s| s.1 > to && !near(s.1, to)).map(|s| (s.0.max(to), s.2));
-    let gaps = gaps.iter().flat_map(|g| [(g.0, 0.0), (g.1, 1.0)]);
+    let hand = |g: &(Time, Time)| if kept.iter().any(|t| g.0 <= *t && *t < g.1) { BY_HAND } else { 0.0 };
+    let gaps = gaps.iter().flat_map(|g| [(g.0, hand(g)), (g.1, 1.0)]);
     for (time, value) in before.chain([(from, 1.0)]).chain(gaps).chain(after) {
         if next.last().is_none_or(|l| l.1 != value) {
             next.push((time, value));

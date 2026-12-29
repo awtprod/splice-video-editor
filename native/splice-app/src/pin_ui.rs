@@ -105,7 +105,6 @@ pub(crate) fn set(c: &mut Clip, local: Time, to: &[f64; 8], frame: Time) {
     for (i, name) in names().into_iter().enumerate() {
         if let Some(p) = grade::prop_named(name).filter(|_| to[i] != was[i]) {
             grade::set_value(c, p, local, to[i], frame);
-            pin::by_hand(c, local);
         }
     }
 }

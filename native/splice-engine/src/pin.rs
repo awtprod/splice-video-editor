@@ -101,7 +101,7 @@ pub fn lies(p: &Project, id: &str, time: Time, files: &mut Files<'_>) -> Result<
     let t = files.taken(p, &own, follow.as_deref())?;
     let flat = flat(p, c, &t, follow.is_some(), files)?;
     let mut scene = None;
-    if let Some(s) = c.placed.as_ref().and_then(|s| crate::scene::plan(p, s, time).0) {
+    if let Some(s) = crate::scene::plan(p, c, time).0 {
         let at = files.taken(p, &s.under.transform, s.under.follow.as_deref())?;
         let seen = files.seen(p, &s.under.footage(&s.file), crate::camera::OTHER_FILE)?;
         scene = s.seen(&seen, &at, (w, h)).through((w, h), &Affine::IDENTITY);
@@ -376,20 +376,43 @@ pub fn keys(p: &Project, job: &Job, found: &Found, files: &mut Files<'_>) -> Res
     };
     let frames = (first.0, last.0);
     let gaps = rows.windows(2).map(|w| (w[0].0 + 1, w[1].0)).filter(|g| g.0 < g.1).collect();
-    let list = |i: usize| -> Vec<Keyframe> {
-        let all: Vec<(Time, f64)> = rows.iter().map(|(f, v)| (rate.frames(*f) - c.start, v[i])).collect();
+    let keys = FIELDS
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (model::key(f), listed(&rows, i, &|f| rate.frames(f) - c.start)))
+        .collect();
+    Ok(Keys { keys, frames, gaps, all: job.frames, clip: (rate.frame_ceil(c.start), rate.frame_ceil(c.end())) })
+}
+
+/// Value `i` of these frames as keyframes, without those on a line between others. (A gap has one on either
+/// side: what is put into it moves nothing outside of it.)
+fn listed(rows: &[(i64, [f64; 8])], i: usize, at: &dyn Fn(i64) -> Time) -> Vec<Keyframe> {
+    let part = |rows: &[(i64, [f64; 8])]| {
+        let all: Vec<(Time, f64)> = rows.iter().map(|(f, v)| (at(*f), v[i])).collect();
         let mut few = straightened(&all, STRAIGHT);
         // (Where they do not move, the last one says until when that is known.)
         few.extend(all.last().filter(|_| few.len() == 1 && all.len() > 1));
-        few.into_iter().map(|(t, v)| key(t, v)).collect()
+        few
     };
-    let keys = FIELDS.iter().enumerate().map(|(i, f)| (model::key(f), list(i))).collect();
-    Ok(Keys { keys, frames, gaps, all: job.frames, clip: (rate.frame_ceil(c.start), rate.frame_ceil(c.end())) })
+    rows.chunk_by(|a, b| a.0 + 1 == b.0).flat_map(part).map(|(t, v)| key(t, v)).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gap_has_a_keyframe_on_either_side() {
+        // On one line all along, but for ten frames in which it was not found.
+        let rows: Vec<_> = (0..48).filter(|f| !(20..30).contains(f)).map(|f| (f, [f as f64; 8])).collect();
+        let times = |rows: &[(i64, [f64; 8])]| -> Vec<Time> {
+            listed(rows, 3, &Time::from_secs).into_iter().map(|k| k.time).collect()
+        };
+        assert_eq!(times(&rows), [0, 19, 30, 47].map(Time::from_secs));
+        let still: Vec<_> = rows.iter().map(|r| (r.0, [5.0; 8])).collect();
+        assert_eq!(times(&still), [0, 19, 30, 47].map(Time::from_secs));
+        assert_eq!(times(&still[..1]), [Time::ZERO]);
+    }
 
     #[test]
     fn frames_before_every_gap_are_not_kept() {

@@ -245,6 +245,21 @@ fn what_was_found_in_the_picture_is_left_out() {
     let got = off(&c, &path);
     println!("{got:?}, {:.0} % fits", c.fits);
     assert!(got[0] < 0.4 && got[1] < 3.0 && c.fits > 90.0, "{got:?}, {}", c.fits);
+
+    // The other way round all but it is left out, and its rim with that.
+    let c = go(&project(&file, 0.0, 40.0, mask(json!({"invert": true}))), &|_| true).unwrap();
+    let mut farthest: f64 = 0.0;
+    for n in 0..30 {
+        let t = n as f64 / RATE;
+        let [a, b] = across(t);
+        for (_, [u, v]) in c.seen(Time::from_secs_f64(t).unwrap()) {
+            // (Its size there is 0.12 by 0.14 of the width, from the middle.)
+            let (x, y) = (u - 0.5 - a, (v - 0.5) * h as f64 / w as f64 - b);
+            farthest = farthest.max((x / 0.12).hypot(y / 0.14));
+        }
+    }
+    println!("{} points, the farthest {farthest:.3} of the way out", c.points.list().len());
+    assert!(farthest < 0.97, "{farthest}");
 }
 
 #[test]

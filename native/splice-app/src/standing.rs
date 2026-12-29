@@ -72,6 +72,8 @@ fn said(p: &Project, c: &Clip, span: Span) -> Vec<String> {
 pub struct Marks {
     of: Option<ValidProject>,
     said: HashMap<ClipId, Arc<[String]>>,
+    /// What the user was told of before an export since they last pressed Export: a yes is to that.
+    pub(crate) told: Vec<String>,
     /// How many clips were looked at (tests).
     pub made: usize,
 }
@@ -136,9 +138,10 @@ fn shown(p: &Project, span: Span, deep: usize, out: &mut Vec<String>) {
                 out.push(line);
             }
         }
-        let nest = p.media_of(c).and_then(|m| m.nested_project.as_deref()).filter(|_| deep < DEEP);
-        if let Some(nest) = nest {
-            let at = |t: Time| splice_model::edit::ops::source_at(c, t.clamp(c.start, c.end()) - c.start);
+        // (A part of a sequence, too, plays that sequence.)
+        let root = p.media_of(c).and_then(|m| splice_engine::plan::root_media(p, m).ok()).filter(|_| deep < DEEP);
+        if let Some((nest, into)) = root.and_then(|(m, into)| Some((m.nested_project.as_deref()?, into))) {
+            let at = |t: Time| splice_model::edit::ops::source_at(c, t.clamp(c.start, c.end()) - c.start) + into;
             let (a, b) = (at(span.0), at(span.1));
             shown(nest, (a.min(b), a.max(b) + nest.frame_rate.frame()), deep + 1, out);
         }
@@ -152,11 +155,35 @@ pub fn in_frames(p: &Project, (first, stop): (i64, i64)) -> Vec<String> {
     out
 }
 
+/// The first of what lost its place, as the user reads it.
+pub(crate) fn named(all: Vec<String>) -> String {
+    first_of(all, NAMED).join(" ")
+}
+
 impl SpliceApp {
+    /// What an export of these frames shows that lost its place. The user is told of it now.
+    pub(crate) fn tell_left(&mut self, p: &Project, frames: (i64, i64)) -> Vec<String> {
+        let all = in_frames(p, frames);
+        let told = &mut self.timeline.marks.told;
+        for line in &all {
+            if !told.contains(line) {
+                told.push(line.clone());
+            }
+        }
+        all
+    }
+
     /// Asks before an export in which something lies flat, stands still or shows nothing that was to do
-    /// more; `agreed` is the answer.
-    pub(crate) fn nothing_lost_its_place(p: &Project, frames: (i64, i64), agreed: bool) -> Result<(), String> {
-        let all = if agreed { Vec::new() } else { in_frames(p, frames) };
-        if all.is_empty() { Ok(()) } else { Err(format!("{} {LIKE_THIS}", first_of(all, NAMED).join(" "))) }
+    /// more. `agreed`: they said yes, to what they were told of and nothing else.
+    pub(crate) fn nothing_lost_its_place(
+        &mut self,
+        p: &Project,
+        frames: (i64, i64),
+        agreed: bool,
+    ) -> Result<(), String> {
+        let known = self.timeline.marks.told.len();
+        let all = self.tell_left(p, frames);
+        let new = self.timeline.marks.told.len() > known;
+        if all.is_empty() || agreed && !new { Ok(()) } else { Err(format!("{} {LIKE_THIS}", named(all))) }
     }
 }

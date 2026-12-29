@@ -803,6 +803,68 @@ fn a_question_says_all_that_the_yes_is_to() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What an export shows that is not where it was put is said by the program, whatever the model says or
+/// leaves out: for a movie, for pictures, and for one in the queue.
+#[test]
+fn a_question_names_what_lost_its_place() {
+    let dir = common::scratch("care-lost");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let media = common::media(&dir);
+    app.run(Command::Import(vec![media.prores.clone()])).expect("import");
+    common::wait_probes(&mut app);
+    let id = common::media_id(&app, &media.prores);
+    call(&mut app, "add_clip", json!({ "media": id.as_str(), "mode": "append" }));
+    let clip = clips(&app, "V1")[0].clone();
+    // Its corners crossed, as an older file may have them.
+    let pin = splice_model::pin::Pin { x1: Some(150.0), y1: Some(150.0), ..Default::default() };
+    app.edit(|p, ctx, _| splice_app::grade::edit_clip(p, &clip, ctx, |c| c.corner_pin = Some(pin.clone()))).unwrap();
+    saved(&mut app, &dir.join("film.splice"));
+    let movie = |f: &str, agreed: bool| {
+        let mut a = json!({ "preset": "prores_master", "path": dir.join(f), "width": 320 });
+        if agreed {
+            a["lost_agreed"] = json!(true);
+        }
+        ("export_video", a)
+    };
+    let pictures = json!({ "format": "png", "path": dir.join("stills"), "width": 320, "lost_agreed": true });
+    // Without a word of it; then with the flag; then pictures, with the flag at once.
+    let mut said = script(vec![movie("one.mov", false)]);
+    said.push(Says::Answer("", vec![movie("one.mov", true), ("render_queue", json!({ "action": "cancel" }))]));
+    said.push(Says::Answer("Done.", vec![]));
+    said.extend(script(vec![("render_queue", json!({ "action": "retry" }))]));
+    said.extend(script(vec![("export_video", pictures)]));
+    said.extend(script(vec![movie("two.mov", true)]));
+    let stand = Stand::start(Form::Claude, said);
+    talk_to(&mut app, &stand, Form::Claude);
+    // (Whatever else is done at once: to this only the user can agree.)
+    app.prefs.assistant.at_once = true;
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    let names = |q: &str| q.contains("on V1: Its corners cross each other") && q.contains("not where it was put");
+    let asked = asks(&mut h, "export it");
+    assert!(!asked.iter().any(|q| names(q)), "{asked:?}");
+    let (why, failed) = told(&stand, 0, 0);
+    assert!(failed && why.ends_with("Export it like this?"), "{why}");
+    let asked = asks(&mut h, "yes, and stop it");
+    assert!(names(&asked[0]), "{asked:?}");
+    step_until(&mut h, "the cancelled one", |a| a.queue.unfinished() == 0);
+    h.state_mut().prefs.assistant.at_once = false;
+    let asked = asks(&mut h, "after all");
+    assert!(names(&asked[0]) && asked[0].contains("one.mov"), "{asked:?}");
+    step_until(&mut h, "the export", |a| a.queue.unfinished() == 0);
+    h.state_mut().prefs.assistant.at_once = true;
+    let asked = asks(&mut h, "and pictures");
+    assert!(names(&asked[0]) && asked[0].contains("stills"), "{asked:?}");
+    step_until(&mut h, "the pictures", |a| a.queue.unfinished() == 0);
+    assert!(dir.join("one.mov").is_file() && dir.join("stills").is_dir());
+    // Nothing is lost any more: nothing is said of it.
+    let off = |c: &mut splice_model::schema::Clip| c.corner_pin = None;
+    h.state_mut().edit(|p, ctx, _| splice_app::grade::edit_clip(p, &clip, ctx, off)).unwrap();
+    let asked = asks(&mut h, "once more");
+    assert!(!asked.is_empty() && !asked[0].contains("where it was put"), "{asked:?}");
+    step_until(&mut h, "the last", |a| a.queue.unfinished() == 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What is asked for of an export and its queue is done: the captions beside it, and no second
 /// try where a file has come in the way.
 #[test]

@@ -1664,13 +1664,13 @@ fn as_before(of: &std::sync::Arc<Clip>, c: &std::sync::Arc<Clip>) -> bool {
 
 /// Adds what `notices` say to `notes`, each once.
 fn tell(notices: Vec<splice_engine::Notice>, notes: &mut Vec<String>) {
+    use splice_engine::{follow, scene};
     for n in notices {
         let text = match n.kind {
             // (The clip is planned without the one it follows or stands in, and at one frame: the
             // [`crate::standing::Marks`] know.)
             splice_engine::NoticeKind::Warning(w)
-                if [splice_engine::follow::GONE, splice_engine::scene::GONE, splice_engine::scene::FOLDED]
-                    .contains(&w.as_str()) =>
+                if [follow::GONE, scene::GONE, scene::FOLDED, scene::STILL].contains(&w.as_str()) =>
             {
                 continue;
             }

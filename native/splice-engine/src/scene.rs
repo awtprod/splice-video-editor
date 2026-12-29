@@ -28,12 +28,16 @@ pub const AWAY: &str = "the clip whose scene this stands in is not on the timeli
 /// The same, where the camera was not tracked.
 pub const UNKNOWN: &str = "the camera of the scene this stands in was not tracked at this time: it stands still here. \
     Track the whole clip";
-/// Why it is beside its place: an older file can say so, no edit does.
+/// Why it is beside its place.
 pub const BENT: &str = "the clip whose scene this stands in has its corners pinned or stands in a scene itself: this \
     does not go along with that";
 /// Why a clip with pinned corners is not seen.
 pub const FOLDED: &str = "its corners cross each other, fold over or lie in a line at this time: it shows nothing, and \
     what it covers is seen. Move its corners";
+
+/// Why pinned corners stand still for a while.
+pub const STILL: &str = "its corners do not go along at this time: the surface they are on was not found there. Set \
+    them by hand at a few frames there";
 
 /// How a clip of a file lies on the frame, at one of its frames.
 #[derive(Clone, Debug, PartialEq)]
@@ -92,15 +96,16 @@ struct Whose<'a> {
     time: (Time, bool),
 }
 
-/// The scene of the camera that `pieces` have at timeline `time`, and what is to be said of that; or that
-/// it is gone.
+/// The scene that clip `c` stands in at timeline `time` (its camera is that of `pieces`), and what is to be
+/// said of that; or that it is gone.
 fn whose<'a>(
     p: &'a Project,
     pieces: &[&'a Arc<Clip>],
+    c: &Clip,
     time: Time,
 ) -> Result<(Whose<'a>, Option<&'static str>), &'static str> {
     let frame = p.frame_rate.frame_round(time);
-    let clip = footage_of(p, pieces, p.frame_rate.frames(frame)).ok_or(GONE)?;
+    let clip = footage_of(p, pieces, Some(c), p.frame_rate.frames(frame)).ok_or(GONE)?;
     let (Some(camera), Ok((shown, media))) = (&clip.camera, Shown::of(p, &clip.id)) else { return Err(GONE) };
     let (first, stop) = shown.frames;
     let at = frame.clamp(first, (stop - 1).max(first));
@@ -115,9 +120,10 @@ fn whose<'a>(
     Ok((Whose { clip, camera, shown, media, at, time }, says))
 }
 
-/// The scene `placed` names at timeline `time`, and what is to be said of it.
-pub(crate) fn plan(p: &Project, placed: &Placed, time: Time) -> (Option<ScenePlan>, Option<&'static str>) {
-    let (w, says) = match whose(p, &pieces(p, &placed.camera), time) {
+/// The scene clip `c` stands in at timeline `time`, and what is to be said of it.
+pub(crate) fn plan(p: &Project, c: &Clip, time: Time) -> (Option<ScenePlan>, Option<&'static str>) {
+    let Some(placed) = &c.placed else { return (None, None) };
+    let (w, says) = match whose(p, &pieces(p, &placed.camera), c, time) {
         Ok(found) => found,
         Err(why) => return (None, Some(why)),
     };
@@ -151,7 +157,7 @@ pub fn lost_within(p: &Project, c: &Clip, (from, to): (Time, Time)) -> Option<&'
     // (What a camera knows is one stretch: known at both ends, it is known between them.)
     let ends = [from, (to - last).max(from)];
     let inside = moments(p, c, &pieces).into_iter().filter(|t| ends[0] < *t && *t < ends[1]);
-    let says = |t| whose(p, &pieces, t).map_or_else(Some, |w| w.1);
+    let says = |t| whose(p, &pieces, c, t).map_or_else(Some, |w| w.1);
     let all: Vec<_> = ends.into_iter().chain(inside).filter_map(says).collect();
     [GONE, BENT, AWAY, UNKNOWN].into_iter().find(|w| all.contains(w))
 }
