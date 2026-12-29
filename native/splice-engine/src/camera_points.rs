@@ -16,8 +16,8 @@ const WIDTH: f64 = 1280.0;
 /// How alike a point has to be from one frame to the next, and to its own picture; and below what it
 /// gets a new one.
 const ALIKE: f32 = 0.8;
-const OWN: f32 = 0.85;
-const WELL: f32 = 0.93;
+const OWN: f32 = 0.8;
+const WELL: f32 = 0.88;
 /// How far off the way there and back may end, and its own picture may be from there, pixels.
 const RETURN: f64 = 0.6;
 const APART: f64 = 1.5;
@@ -177,7 +177,7 @@ fn bend(live: &[Live], to: &[Option<[f64; 2]>], i: usize) -> [[f64; 2]; 2] {
     near.select_nth_unstable_by(n - 1, |a, b| a.0.total_cmp(&b.0));
     near.truncate(n);
     // Least squares, held to what changes nothing as if by a few points a little way off.
-    let hold = 4000.0;
+    let hold = 300.0;
     let mut m = [hold, 0.0, hold];
     let mut r = [[hold, 0.0], [0.0, hold]];
     for (_, p, q) in &near {
