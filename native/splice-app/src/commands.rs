@@ -249,6 +249,8 @@ pub enum Command {
     Track(crate::tracking::TrackEdit),
     /// Go along with a track of another clip, or no more.
     Follow(crate::following::FollowEdit),
+    /// Track a clip's camera, or put something in the scene it saw.
+    Camera(crate::camera::CameraEdit),
     CopyGrade(ClipId),
     /// One of the pastes of copied clips, and which clips another window copied since.
     Paste(Action, Option<u64>),
@@ -522,7 +524,8 @@ impl SpliceApp {
             c => crate::crashlog::note_command(crate::crashlog::command_kind(&format!("{c:?}"))),
         }
         // (Undo and redo bring back what was; stopping to follow is what was asked for.)
-        let asked = matches!(&cmd, Command::Follow(_) | Command::Action(Action::Undo | Action::Redo));
+        let asked =
+            matches!(&cmd, Command::Follow(_) | Command::Camera(_) | Command::Action(Action::Undo | Action::Redo));
         let (was, generation, nests) = (self.doc.project().clone(), self.generation, self.doc.nests.len());
         let r = self.run_command(cmd);
         if r.is_ok() && !asked && (generation, nests) == (self.generation, self.doc.nests.len()) {
@@ -904,6 +907,7 @@ impl SpliceApp {
             Command::CancelAnalysis(id) => self.cancel_analysis(&id)?,
             Command::Track(e) => self.track_edit(e)?,
             Command::Follow(e) => self.follow_edit(e)?,
+            Command::Camera(e) => self.camera_edit(e)?,
             Command::AutoColour(id) => self.auto_colour(&id)?,
             Command::MatchColour { clip, to } => self.match_colour(&clip, &to)?,
             Command::StopBalance => self.stop_balance(),
@@ -1278,6 +1282,7 @@ impl SpliceApp {
             // (Escape puts an eyedropper away before anything else.)
             Action::Deselect if self.secondary_picking().is_some() => self.secondaries.picking = None,
             Action::Deselect if self.raw_picking().is_some() => self.raw.picking = None,
+            Action::Deselect if self.camera.let_go() => {}
             Action::Deselect => self.select(Vec::new(), SelectMode::Replace),
             Action::Delete | Action::RippleDelete if self.joins.selected.is_some() => {
                 let id = self.joins.selected.clone().expect("checked");

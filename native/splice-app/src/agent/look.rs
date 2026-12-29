@@ -385,6 +385,7 @@ fn get_clips(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
                 row[k] = v.clone();
             }
         }
+        super::camera::row(&c, &mut row);
         if let Some(l) = look {
             row["color"]["look"] = l.into();
         }

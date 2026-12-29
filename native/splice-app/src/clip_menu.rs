@@ -43,6 +43,7 @@ pub type Section = fn(&mut SpliceApp, &mut Ui, &MenuTarget);
 pub const SECTIONS: &[Section] = &[
     SpliceApp::subclip_section,
     SpliceApp::follow_section,
+    SpliceApp::scene_section,
     SpliceApp::transition_section,
     SpliceApp::normalise_section,
     SpliceApp::input_section,

@@ -52,7 +52,7 @@ pub enum TrackEdit {
 const SHOWS: Duration = Duration::from_millis(200);
 /// How long after a click on Stop the row takes no other: it stands where Stop was, and the second
 /// click of a double click is not meant for it.
-const AFTER_STOP: Duration = Duration::from_millis(500);
+pub(crate) const AFTER_STOP: Duration = Duration::from_millis(500);
 
 /// The panels' state.
 pub struct TrackingPanel {
@@ -146,7 +146,7 @@ fn masks_of(c: &Clip) -> usize {
 }
 
 /// The timeline frames between the In and Out points (the Out's not included).
-fn marked(p: &Project, marks: &Marks) -> (i64, i64) {
+pub(crate) fn marked(p: &Project, marks: &Marks) -> (i64, i64) {
     let of = |t: Option<Time>, none: i64| t.map_or(none, |t| p.frame_rate.frame_round(t));
     (of(marks.mark_in, 0), of(marks.mark_out, i64::MAX))
 }

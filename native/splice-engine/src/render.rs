@@ -91,6 +91,8 @@ pub struct Placement {
     pub went: Option<splice_model::follow::Moved>,
     /// It is seen in perspective: where the output's pixels, as `to_output` gives them, are seen.
     pub through: Option<splice_render::Through>,
+    /// It is stabilised: a place of the picture as it was taken to its place now, fractions of it.
+    pub held: Option<splice_render::Affine>,
 }
 
 /// An open source: its index, its decoder (from the pool; none while a playback session's
@@ -1408,6 +1410,7 @@ impl Engine {
                 tracks,
                 went: None,
                 through: None,
+                held: None,
             });
             let colour = self.colour(seq, &adj, &frame.frame)?;
             if adj.opacity > 0.0 && (colour.is_some() || adj.is_finished()) {
@@ -1491,6 +1494,7 @@ impl Engine {
                     tracks,
                     went: l.went(),
                     through: layer.through,
+                    held: None,
                 },
                 None => Placement {
                     clip: l.clip.clone(),
@@ -1503,6 +1507,11 @@ impl Engine {
                     tracks,
                     went: l.went(),
                     through: layer.through,
+                    held: layer.fx.as_ref().and_then(|f| f.stabilised.as_ref()).and_then(|s| {
+                        use splice_render::Affine;
+                        let (w, h) = (f64::from(layer.frame.width), f64::from(layer.frame.height));
+                        Affine::scale(w, h).then(s.inner).then(Affine::scale(1.0 / w, 1.0 / h)).inverse()
+                    }),
                 },
             };
             report.placed.push(place);

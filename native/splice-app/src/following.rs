@@ -309,7 +309,15 @@ impl SpliceApp {
                     return Err("That mask has no track: put it on something and track it first.".into());
                 }
                 f.join(self.thing_now(&clip, &f)?);
-                self.edit(|p, ctx, _| edit(p, &clip, ctx, |c| model::set_of(c, what, Some(f))))?;
+                self.edit(|p, ctx, _| {
+                    edit(p, &clip, ctx, |c| {
+                        model::set_of(c, what, Some(f));
+                        if what.is_none() {
+                            // (One or the other takes it along.)
+                            c.placed = None;
+                        }
+                    })
+                })?;
             }
             FollowEdit::Use { clip, what, scale, rotation } => {
                 let mut f = follow_of(&clip, what)?;

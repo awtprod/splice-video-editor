@@ -845,6 +845,7 @@ impl SpliceApp {
             }
             self.effects_overlay(ui, rect);
             self.secondaries_overlay(ui, rect);
+            self.camera_overlay(ui, rect);
             self.title_overlay(ui, rect);
             self.raw_overlay(ui, rect);
             self.safe_area_overlay(ui, rect);
@@ -1113,6 +1114,7 @@ impl SpliceApp {
         }
         self.sound_ui(ui, &clip);
         self.follow_ui(ui, &id, None);
+        self.scene_ui(ui, &id);
         if ui.button("Reset position").clicked() {
             self.pending.push(Command::ResetPosition(id.clone()));
             self.inspector.clip = None;

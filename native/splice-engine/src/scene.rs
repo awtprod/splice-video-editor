@@ -177,6 +177,31 @@ impl Seen {
     }
 }
 
+/// Where the middle of a title's letters, and the middle of their lower edge, are on the frame while
+/// it lies flat (fractions), at timeline `time` or at the title's nearest to it. A picture has its
+/// place from [`crate::Placement`]; this is for a title that is not on the monitor.
+pub fn letters(p: &Project, clip: &str, time: Time) -> Option<[[f64; 2]; 2]> {
+    use crate::plan::Content;
+    let c = p.clip(clip)?;
+    let rate = p.frame_rate;
+    let first = rate.frame_ceil(c.start);
+    let frame = rate.frame_round(time).clamp(first, (rate.frame_ceil(c.end()) - 1).max(first));
+    let plan = plan::plan_frame(p, frame, plan::Strictness::Monitor).ok()?;
+    let l = plan.layers().find(|l| l.clip == c.id)?;
+    let (w, h) = (p.width, p.height);
+    let [x0, y0, x1, y1] = match &l.content {
+        Content::Title(t) => crate::title::render_plan(t, w, h, std::time::Duration::ZERO)?.ink,
+        Content::Roll(..) => [0.0, 0.0, f64::from(w), f64::from(h)],
+        _ => return None,
+    };
+    let map = crate::geometry::title_affine(w, h, &l.transform);
+    let on = |x, y| {
+        let (x, y) = map.apply(x, y);
+        [x / f64::from(w.max(1)), y / f64::from(h.max(1))]
+    };
+    Some([on((x0 + x1) / 2.0, (y0 + y1) / 2.0), on((x0 + x1) / 2.0, y1)])
+}
+
 /// An affine map as three rows.
 fn rows(a: &Affine) -> M3 {
     [[a.a, a.b, a.c], [a.d, a.e, a.f], [0.0, 0.0, 1.0]]

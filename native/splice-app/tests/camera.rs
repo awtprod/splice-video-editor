@@ -1,0 +1,471 @@
+//! 3D camera tracking through scripted interface sessions on the software GPU: a camera tracked
+//! from the effect controls, a floor picked on the monitor, a title put in the scene by a click,
+//! moved and sized there; the assistant's tools; and what the exports get.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use common::gui::{gpu_app, harness, shoot, step_until};
+use egui::accesskit::Role;
+use egui::{Event, Modifiers, PointerButton, Pos2, vec2};
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable as _;
+use serde_json::{Value, json};
+use splice_app::agent::tools::{Did, checked, named, run as call};
+use splice_app::app::{SpliceApp, Tab};
+use splice_app::camera::{CameraEdit, choices, without_scenes};
+use splice_app::commands::{Command, SelectMode};
+use splice_app::keymap::Action;
+use splice_app::program::Drawn;
+use splice_engine::fonts::{Fonts, fonts, use_fonts};
+use splice_model::camera::{Camera, Path as Way, Placed, Point, Points, Shot, Stands};
+use splice_model::edit::Edge;
+use splice_model::edit::ops::PlaceMode;
+use splice_model::edit::titles::TitlePatch;
+use splice_model::schema::{Clip, ClipKind};
+use splice_model::space::{V3, turn};
+use splice_model::{ClipId, FrameRate, Time};
+use splice_testmedia::ffmpeg;
+
+type App = Harness<'static, SpliceApp>;
+
+const SIZE: (f64, f64) = (640.0, 360.0);
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn time(frame: i64) -> Time {
+    FrameRate::new(24, 1).unwrap().frames(frame)
+}
+
+/// The camera at a frame: it looks down a little, goes ahead and to the right, and turns left.
+fn shot(i: usize) -> Shot {
+    let t = i as f64 / 24.0;
+    let time = splice_model::track::micros(time(i as i64));
+    Shot { time, turn: turn([0.2, -0.08 * t, 0.0]), at: [0.8 * t, 0.0, 1.2 * t], focal: 0.9 }
+}
+
+/// Points on a floor that leans (as the first frame's camera has it), 2 below it, and a few above.
+fn camera(file: &Path) -> Camera {
+    let mut points = Vec::new();
+    let seen = (0, 3_000_000);
+    for i in 0..5 {
+        for j in 0..4 {
+            let (x, z) = (f64::from(i) * 1.2 - 2.4, 5.0 + 2.0 * f64::from(j));
+            points.push(Point { at: [x, 2.0 + 0.1 * x, z], seen });
+        }
+    }
+    points.extend([[-2.0, 0.2, 9.0], [0.5, -0.4, 10.0], [2.5, 0.0, 9.5]].map(|at| Point { at, seen }));
+    Camera {
+        id: "beef".into(),
+        file: splice_engine::track::print(file).unwrap(),
+        turns: None,
+        zooms: None,
+        aspect: 16.0 / 9.0,
+        bend: 0.0,
+        error: 0.3,
+        fits: 91.0,
+        floor: None,
+        path: Way::new(&(0..48).map(shot).collect::<Vec<_>>()).unwrap(),
+        points: Points::new(&points).unwrap(),
+        extra: Default::default(),
+    }
+}
+
+/// The film on V1 (tracked, if `tracked`) and a title over it.
+fn opened(name: &str, film: impl FnOnce(&Path), tracked: bool) -> Option<(App, PathBuf, [ClipId; 2])> {
+    use_fonts(Fonts::under(vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("../splice-engine/tests/fonts")]));
+    let dir = common::scratch(name);
+    let file = dir.join("film.mp4");
+    film(&file);
+    let (mut app, rs) = gpu_app(&dir)?;
+    let rate = FrameRate::new(24, 1).unwrap();
+    app.run(Command::NewProject { name: "Scene".into(), width: 640, height: 360, rate }).unwrap();
+    app.run(Command::Import(vec![file.clone()])).unwrap();
+    common::wait_probes(&mut app);
+    app.run(Command::OpenSource(common::media_id(&app, &file))).unwrap();
+    app.run(Command::Place(PlaceMode::Append)).unwrap();
+    let film = app.doc.project().clips.iter().find(|c| c.kind == ClipKind::Video).unwrap().id.clone();
+    if tracked {
+        let c = Arc::new(camera(&file));
+        app.edit(|p, ctx, _| splice_app::grade::edit_clip(p, &film, ctx, |k| k.camera = Some(c))).unwrap();
+    }
+    app.run(Command::NewTitle { at: Time::ZERO }).unwrap();
+    let title = app.doc.project().clips.iter().find(|c| c.kind == ClipKind::Title).unwrap().id.clone();
+    let patch = TitlePatch { text: Some("Here".into()), y: Some(30.0), size: Some(16.0), ..Default::default() };
+    app.run(Command::SetTitle(title.clone(), Box::new(patch))).unwrap();
+    let at = app.doc.project().clip(&film).unwrap().end();
+    app.run(Command::Trim { id: title.clone(), edge: Edge::End, at, ripple: false, linked: false }).unwrap();
+    app.run(Command::Seek(Time::ZERO)).unwrap();
+    let mut h = harness(app, Some(rs), [1600.0, 1300.0]);
+    settle(&mut h);
+    fonts().wait(Duration::from_secs(600)).expect("the test fonts are read");
+    h.step();
+    Some((h, dir, [film, title]))
+}
+
+fn dark(file: &Path) {
+    let grey = "color=0x303840:s=640x360:r=24:d=2";
+    ffmpeg(&["-f", "lavfi", "-i", grey, "-c:v", "libx264", "-pix_fmt", "yuv420p", file.to_str().unwrap()]);
+}
+
+fn settle(h: &mut App) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut still = 0;
+    while still < 3 {
+        h.step();
+        let a = h.state();
+        let there = a.program.last != Drawn::Waiting && a.program.renderer.shown() == Some((a.doc.editor.time, false));
+        still = if there { still + 1 } else { 0 };
+        assert!(Instant::now() < deadline, "the program monitor did not settle");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn run(h: &mut App, c: Command) {
+    h.state_mut().run(c).unwrap();
+    settle(h);
+}
+
+fn click(h: &mut App, label: &str) {
+    h.get_all_by_label(label).last().unwrap().scroll_to_me();
+    (0..4).for_each(|_| h.step());
+    h.get_by_label(label).click();
+    settle(h);
+}
+
+fn choose(h: &mut App, list: &str, name: &str) {
+    h.get_all_by_label(list).last().unwrap().scroll_to_me();
+    (0..4).for_each(|_| h.step());
+    h.get_by_role_and_label(Role::ComboBox, list).click();
+    (0..3).for_each(|_| h.step());
+    click(h, name);
+}
+
+fn show(h: &mut App, id: &ClipId, tab: Tab) {
+    run(h, Command::Select(vec![id.clone()], SelectMode::Replace));
+    h.state_mut().show_tab(tab);
+    settle(h);
+}
+
+fn point(h: &mut App, pos: Pos2, pressed: Option<bool>) {
+    h.event(Event::PointerMoved(pos));
+    if let Some(pressed) = pressed {
+        h.event(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+    }
+    h.step();
+}
+
+fn press(h: &mut App, pos: Pos2) {
+    point(h, pos, None);
+    point(h, pos, Some(true));
+    point(h, pos, Some(false));
+    settle(h);
+}
+
+fn drag(h: &mut App, from: Pos2, to: Pos2) {
+    point(h, from, None);
+    point(h, from, Some(true));
+    (1..=4).for_each(|i| point(h, from + (to - from) * (i as f32 / 4.0), None));
+    settle(h);
+    point(h, to, Some(false));
+    settle(h);
+}
+
+fn clip(h: &App, id: &ClipId) -> Clip {
+    (**h.state().doc.project().clip(id).unwrap()).clone()
+}
+
+fn placed(h: &App, id: &ClipId) -> Placed {
+    clip(h, id).placed.expect("it stands in the scene")
+}
+
+fn depth(h: &App) -> usize {
+    h.state().doc.editor.undo_depth()
+}
+
+/// A place of the scene on the monitor at a frame, by the clip's camera.
+fn seen(h: &App, film: &ClipId, x: V3, frame: i64) -> Pos2 {
+    let camera = clip(h, film).camera.unwrap();
+    let ([u, v], _) = camera.shot(time(frame), false).sees(x, camera.bend, camera.aspect).unwrap();
+    let r = h.state().program_rect.unwrap();
+    r.min + vec2(u as f32 * r.width(), v as f32 * r.height())
+}
+
+/// The title's lower edge's middle on the monitor. (That is where one that stands is held.)
+fn foot(h: &App, title: &ClipId) -> Pos2 {
+    let (a, r) = (h.state(), h.state().program_rect.unwrap());
+    let pl = a.program.renderer.placement(title).expect("the title is on the monitor");
+    let (x, y) = pl.to_output.apply((pl.ink[0] + pl.ink[2]) / 2.0, pl.ink[3]);
+    let (x, y) = pl.through.map_or(Some((x, y)), |t| t.apply(x, y)).expect("before the camera");
+    r.min + vec2(x as f32 / pl.output.0 as f32 * r.width(), y as f32 / pl.output.1 as f32 * r.height())
+}
+
+/// Opens the group, picks the points of the floor on the monitor and makes it.
+fn floor(h: &mut App, film: &ClipId) {
+    show(h, film, Tab::Effects);
+    h.get_by_label_contains("3D camera").click();
+    settle(h);
+    let points = h.state().camera_points();
+    assert_eq!(points.len(), 23, "all are seen at the first frame");
+    let low: Vec<_> = points.iter().filter(|p| p.0 < 20).collect();
+    // One by a click (and off again, and on), the rest by a box.
+    press(h, low[0].1);
+    press(h, low[0].1);
+    press(h, low[0].1);
+    assert!(h.query_by_label("1 points picked").is_some(), "a click picks, another lets go");
+    let (mut a, mut b) = (low[0].1, low[0].1);
+    low.iter().for_each(|p| (a, b) = (a.min(p.1), b.max(p.1)));
+    drag(h, a - vec2(6.0, 6.0), b + vec2(6.0, 6.0));
+    assert!(h.query_by_label("20 points picked").is_some());
+    shoot(h, "camera-floor-picks");
+    click(h, "Make floor");
+}
+
+#[test]
+fn a_title_is_put_on_the_floor_and_stays_there() {
+    let _one = serial();
+    let Some((mut h, _, [film, title])) = opened("camera-floor", dark, true) else { return };
+    let before = depth(&h);
+    floor(&mut h, &film);
+    assert_eq!(depth(&h), before + 1, "one step");
+    let camera = clip(&h, &film).camera.unwrap();
+    assert_eq!(camera.floor, Some(true));
+    let low = &camera.points.list()[..20];
+    assert!(low.iter().all(|p| p.at[1].abs() < 1e-3), "the floor is where the points are: {low:?}");
+    assert!(camera.points.list()[20..].iter().all(|p| p.at[1] < -1.0), "and up is up");
+
+    // The title: its scene, then a click where it is to stand.
+    show(&mut h, &title, Tab::Inspector);
+    h.get_all_by_label("Scene").last().unwrap().scroll_to_me();
+    (0..4).for_each(|_| h.step());
+    h.get_by_role_and_label(Role::ComboBox, "Scene").click();
+    (0..3).for_each(|_| h.step());
+    // (The bins have the file's name too.)
+    h.get_all_by_label("film.mp4").find(|n| n.rect().min.x > 1290.0).expect("in the list").click();
+    settle(&mut h);
+    let r = h.state().program_rect.unwrap();
+    let to = r.min + vec2(0.4 * r.width(), 0.72 * r.height());
+    point(&mut h, to, None);
+    h.step();
+    shoot(&mut h, "camera-placing");
+    let before = depth(&h);
+    press(&mut h, to);
+    assert_eq!(depth(&h), before + 1, "one step: {:?}", h.state().status.as_ref().map(|s| &s.text));
+    let s = placed(&h, &title);
+    assert!(s.position[1].abs() < 1e-6 && s.rotation[0].abs() < 1e-6, "upright on the floor: {s:?}");
+    for frame in [0i64, 21, 47] {
+        run(&mut h, Command::Seek(time(frame)));
+        let (is, want) = (foot(&h, &title), seen(&h, &film, s.position, frame));
+        assert!((is - want).length() < 1.0, "frame {frame}: {is:?}, not {want:?}");
+        if frame == 0 {
+            assert!((is - to).length() < 1.5, "{is:?} is not where the click was, {to:?}");
+        }
+    }
+    run(&mut h, Command::Seek(time(12)));
+    shoot(&mut h, "camera-title-12");
+
+    // Dragged on the monitor at another frame: under the pointer, on its plane, one step.
+    let (from, before) = (foot(&h, &title) - vec2(0.0, 12.0), depth(&h));
+    drag(&mut h, from, from + vec2(40.0, -25.0));
+    let there = foot(&h, &title) - vec2(0.0, 12.0);
+    let moved = placed(&h, &title);
+    assert_eq!(depth(&h), before + 1, "one step");
+    assert!((there - from - vec2(40.0, -25.0)).length() < 4.0, "{:?}", there - from);
+    assert!(moved.position != s.position && moved.rotation == s.rotation && moved.size == s.size);
+    // A corner: larger, held where it stands.
+    let q = h.state().title_corners(&title).unwrap();
+    let before = depth(&h);
+    drag(&mut h, q[1], q[1] + (q[1] - q[3]) * 0.5);
+    let large = placed(&h, &title);
+    assert_eq!(depth(&h), before + 1, "one step");
+    assert!(large.size > 1.2 * s.size && large.position == moved.position, "{large:?}");
+    shoot(&mut h, "camera-title-moved");
+
+    // Lying, by the row's list: about where it was.
+    choose(&mut h, "Stands", "Flat on the floor");
+    let flat = placed(&h, &title);
+    assert!((flat.rotation[0] + 90.0).abs() < 1e-6 && flat.size == large.size, "{flat:?}");
+    // A number typed: one step, and no other changes.
+    let before = depth(&h);
+    h.get_by_label("Width of its frame there").scroll_to_me();
+    (0..3).for_each(|_| h.step());
+    h.get_by_label("Width of its frame there").click();
+    (0..3).for_each(|_| h.step());
+    h.key_press_modifiers(Modifiers::COMMAND, egui::Key::A);
+    h.step();
+    h.event(Event::Text("4.5".into()));
+    h.step();
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    assert_eq!((placed(&h, &title).size, depth(&h)), (4.5, before + 1));
+
+    // Out of the scene and back; and a floor chosen anew takes it along.
+    choose(&mut h, "Scene", "Not in a scene");
+    assert!(clip(&h, &title).placed.is_none());
+    run(&mut h, Command::Action(Action::Undo));
+    let (at, s) = (seen(&h, &film, placed(&h, &title).position, 12), placed(&h, &title));
+    run(&mut h, Command::Camera(CameraEdit::Floor { clip: film.clone(), picks: vec![], origin: Some(6) }));
+    let now = placed(&h, &title);
+    assert!(now.position != s.position && now.camera != s.camera);
+    assert!((seen(&h, &film, now.position, 12) - at).length() < 0.1, "it is seen where it was");
+}
+
+/// A camera that turns, drawn as a homography of one far picture.
+fn turning(file: &Path) {
+    let noise = |w: u32, h: u32, seed: u32| {
+        format!("nullsrc=s={w}x{h}:d=1,geq=lum='random({seed})*255':cb=128:cr=128,scale=1280:720:flags=bicubic")
+    };
+    let picture = file.with_extension("png");
+    let two = format!("{}[a];{}[b];[a][b]blend=all_mode=average", noise(64, 36, 1), noise(200, 112, 2));
+    ffmpeg(&["-f", "lavfi", "-i", &two, "-frames:v", "1", picture.to_str().unwrap()]);
+    // Where each corner of the picture looks, turned by 0.006 a frame, on the far one.
+    let corner = |x: f64, y: f64| {
+        let a = "(0.006*on-0.07)";
+        let z = format!("(1.2*cos({a})-({x})*sin({a}))");
+        (format!("640+1000*(({x})*cos({a})+1.2*sin({a}))/{z}"), format!("360+1000*({y})/{z}"))
+    };
+    let y = 0.5 * 9.0 / 16.0;
+    let at = [corner(-0.5, -y), corner(0.5, -y), corner(-0.5, y), corner(0.5, y)];
+    let of: Vec<String> = at.iter().enumerate().map(|(i, (x, y))| format!("x{i}='{x}':y{i}='{y}'")).collect();
+    let filter = format!("perspective={}:sense=source:eval=frame:interpolation=cubic,scale=640:360", of.join(":"));
+    let film = ["-loop", "1", "-r", "24", "-i", picture.to_str().unwrap(), "-frames:v", "24", "-vf", &filter];
+    let write = ["-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p", file.to_str().unwrap()];
+    ffmpeg(&[&film[..], &write[..]].concat());
+}
+
+#[test]
+fn a_clips_camera_is_tracked_and_stopped() {
+    let _one = serial();
+    let Some((mut h, _, [film, title])) = opened("camera-turn", turning, false) else { return };
+    assert!(choices(h.state().doc.project(), &title).is_empty());
+    show(&mut h, &film, Tab::Effects);
+    click(&mut h, "3D camera");
+    // Stopped: nothing is changed.
+    let before = depth(&h);
+    h.get_by_label("Track camera").click();
+    step_until(&mut h, "it begins", |a| a.camera_progress().is_some());
+    h.step();
+    h.get_by_label("Stop").click();
+    step_until(&mut h, "it ends", |a| a.camera_progress().is_none());
+    assert!(clip(&h, &film).camera.is_none() && depth(&h) == before);
+    // Tracked: one step, and the camera is the one that drew it.
+    // (Where Stop was, a second click of the same double click does not begin again.)
+    std::thread::sleep(Duration::from_millis(600));
+    settle(&mut h);
+    click(&mut h, "Track camera");
+    step_until(&mut h, "the camera", |a| a.camera_progress().is_none());
+    settle(&mut h);
+    let c = clip(&h, &film).camera.unwrap_or_else(|| panic!("{:?}", h.state().status.as_ref().map(|s| &s.text)));
+    assert_eq!((depth(&h), c.turns, c.path.list().len()), (before + 1, Some(true), 24));
+    let (first, last) = (c.path.list()[0], c.path.list()[23]);
+    let turned = splice_model::space::dot(first.ahead(), last.ahead()).acos();
+    assert!((turned - 0.006 * 23.0).abs() < 0.002, "{turned}");
+    assert!((first.focal / 1.2 - 1.0).abs() < 0.03, "{}", first.focal);
+    shoot(&mut h, "camera-tracked");
+    // A title faces it and stays on the picture.
+    let edit = CameraEdit::Place { clip: title.clone(), camera: c.id.clone(), at: None, stands: Stands::Faces };
+    let was = foot(&h, &title);
+    run(&mut h, Command::Camera(edit));
+    assert!((foot(&h, &title) - was).length() < 1.0, "it stays where it was at the playhead");
+    let s = placed(&h, &title);
+    run(&mut h, Command::Seek(time(20)));
+    // (It faces: its middle is where it is held, and it is hardly turned.)
+    let q = h.state().title_corners(&title).unwrap();
+    let (middle, want) = (q[0] + (q[2] - q[0]) / 2.0, seen(&h, &film, s.position, 20));
+    assert!((middle - want).length() < 2.0, "{middle:?}, not {want:?}");
+    assert!(foot(&h, &title).x < was.x - 30.0, "it goes with the picture");
+    // The clip shows something else now: a tracking that goes on is given up.
+    h.state_mut()
+        .run(Command::Camera(CameraEdit::Track { clip: film.clone(), options: Default::default(), marked: false }))
+        .unwrap();
+    let trim = Command::Trim { id: film.clone(), edge: Edge::End, at: time(18), ripple: false, linked: false };
+    h.state_mut().run(trim).unwrap();
+    step_until(&mut h, "it is given up", |a| a.camera_progress().is_none());
+    assert_eq!(clip(&h, &film).camera.unwrap().id, c.id);
+}
+
+/// The assistant does the same with its tools; and what an export is told.
+#[test]
+fn the_assistant_puts_a_title_in_the_scene() {
+    let _one = serial();
+    let Some((mut h, _, [film, title])) = opened("camera-tool", dark, true) else { return };
+    let tool = |h: &mut App, name: &str, a: Value| -> Result<String, String> {
+        let t = named(name).unwrap();
+        let done = checked(t, &a).and_then(|a| {
+            assert!(!(t.says)(h.state().doc.project(), &a).is_empty());
+            call(h.state_mut(), t, &a)
+        });
+        settle(h);
+        match done? {
+            Did::Said(s) => Ok(s),
+            _ => panic!("{name} answers at once"),
+        }
+    };
+    let e = tool(&mut h, "place_in_scene", json!({ "clip": title })).unwrap_err();
+    assert!(e.contains("track_camera"), "{e}");
+    let on = json!({ "clip": title, "scene": film, "x": 50, "y": 80, "stands": "flat" });
+    let e = tool(&mut h, "place_in_scene", on.clone()).unwrap_err();
+    assert!(e.contains("floor"), "{e}");
+    let listed = tool(&mut h, "scene_points", json!({ "clip": film, "at": 0 })).unwrap();
+    let listed: Value = serde_json::from_str(&listed).unwrap();
+    assert_eq!(listed["seenHere"], 23);
+    let low: Vec<Value> = [0, 3, 16, 19].map(|i| json!([listed["points"][i]["x"], listed["points"][i]["y"]])).into();
+    tool(&mut h, "track_camera", json!({ "clip": film, "floor": low, "at": 0 })).unwrap();
+    assert_eq!(clip(&h, &film).camera.unwrap().floor, Some(true));
+    tool(&mut h, "place_in_scene", on).unwrap();
+    let s = placed(&h, &title);
+    let r = h.state().program_rect.unwrap();
+    let at = seen(&h, &film, s.position, 0);
+    assert!((at - (r.min + vec2(0.5 * r.width(), 0.8 * r.height()))).length() < 1.0, "{at:?}");
+    tool(&mut h, "place_in_scene", json!({ "clip": title, "width": 3, "position": [1, 0, 6] })).unwrap();
+    let now = placed(&h, &title);
+    assert_eq!((now.size, now.position, now.rotation), (3.0, [1.0, 0.0, 6.0], s.rotation));
+    // What the chat reads of it is short: never the path.
+    let read = tool(&mut h, "get_clips", json!({ "clips": [film, title] })).unwrap();
+    assert!(read.len() < 4000 && read.contains("floorChosen") && read.contains("inScene"), "{read}");
+    // It cannot stand in its own scene.
+    assert!(tool(&mut h, "place_in_scene", json!({ "clip": film, "scene": film })).is_err());
+
+    let (flat, notes) = without_scenes((h.state().doc.project().clone(), Vec::new()));
+    assert!(flat.clips.iter().all(|c| c.camera.is_none() && c.placed.is_none()));
+    assert!(notes.len() == 1 && notes[0].contains("Here") && notes[0].contains("not carried"), "{notes:?}");
+
+    // Its camera taken away: it lies flat, and that is said.
+    tool(&mut h, "track_camera", json!({ "clip": film, "remove": true })).unwrap();
+    settle(&mut h);
+    let said = h.state().timeline.notices.get(&title).cloned().unwrap_or_default();
+    assert!(said.iter().any(|n| n.contains("is gone")), "{said:?}");
+    tool(&mut h, "place_in_scene", json!({ "clip": title, "out": true })).unwrap();
+    assert!(clip(&h, &title).placed.is_none());
+}
+
+/// The handles of a mask are where the mask is, on a clip that stands in a scene.
+#[test]
+fn a_masks_handles_are_on_what_stands_in_a_scene() {
+    let _one = serial();
+    let Some((mut h, _, [film, title])) = opened("camera-mask", dark, true) else { return };
+    let camera = "beef".to_string();
+    let edit = CameraEdit::Place { clip: title.clone(), camera, at: Some([0.6, 0.5]), stands: Stands::Faces };
+    run(&mut h, Command::Camera(edit));
+    let turned = Placed { rotation: [20.0, 40.0, 10.0], ..placed(&h, &title) };
+    run(&mut h, Command::Camera(CameraEdit::Set(title.clone(), Box::new(turned.clone()))));
+    let map = h.state().picture_map(&title, h.state().program_rect.unwrap()).unwrap();
+    let camera = clip(&h, &film).camera.unwrap();
+    // Each place of its sheet, by the scene, is where the handles' map says; and back.
+    let rows = turned.sheet(camera.shot(Time::ZERO, false), SIZE.0 / SIZE.1).unwrap();
+    let r = h.state().program_rect.unwrap();
+    for (u, v) in [(0.1, 0.2), (0.5, 0.5), (0.9, 0.3), (0.4, 0.95)] {
+        let [x, y, z] = splice_model::space::apply(&rows, [u, v, 1.0]);
+        let want = r.min + vec2((0.5 + x / z) as f32 * r.width(), (0.5 + y / z * 16.0 / 9.0) as f32 * r.height());
+        let is = map.screen(u, v);
+        assert!((is - want).length() < 0.3, "{is:?}, not {want:?}");
+        let (a, b) = map.picture(is);
+        assert!((a - u).hypot(b - v) < 1e-3, "{a} {b}, not {u} {v}");
+    }
+}

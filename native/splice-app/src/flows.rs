@@ -178,7 +178,8 @@ impl SpliceApp {
         let shown = foreign.path.display().to_string();
         let store = self.shared_stabilizer().store().clone();
         self.interchange = Some(crate::interchange::Job::stoppable(format!("Saving {shown}"), move |turn| {
-            let (project, notes) = crate::following::without_tracks(&project, base.as_deref(), store);
+            let (project, notes) =
+                crate::camera::without_scenes(crate::following::without_tracks(&project, base.as_deref(), store));
             let saved = crate::interchange::save_premiere_in_turn(
                 &project,
                 &foreign.path,

@@ -90,6 +90,8 @@ pub enum Measure {
     Multicam,
     /// Where a thing goes in the picture ([`crate::tracking`]).
     Track,
+    /// How a clip's camera moved ([`crate::camera`]).
+    Camera,
     /// What is said, or a model for that is fetched ([`crate::speech`]).
     Speech,
 }
@@ -108,6 +110,7 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     let mut all = super::look::tools();
     all.extend(super::change::tools());
     all.extend(super::gaps::tools());
+    all.extend(super::camera::tools());
     all.extend(super::files::tools());
     all.extend(super::projects::tools());
     all.extend(super::deliver::tools());
@@ -615,6 +618,14 @@ pub fn offered(c: &Command) -> Offer {
         Command::CancelAnalysis(_) => ENDS,
         Command::Key { .. } => Tool("set_keyframes"),
         Command::Follow(_) => Tool("follow_track"),
+        Command::Camera(e) => {
+            use crate::camera::CameraEdit;
+            match e {
+                CameraEdit::Track { .. } | CameraEdit::Delete(_) | CameraEdit::Floor { .. } => Tool("track_camera"),
+                CameraEdit::Place { .. } | CameraEdit::Set(..) | CameraEdit::Take(_) => Tool("place_in_scene"),
+                CameraEdit::Stop => ENDS,
+            }
+        }
         Command::Track(_) => Tool("track_motion"),
         Command::AutoColour(_) | Command::MatchColour { .. } => Tool("balance_color"),
         Command::StopBalance => ENDS,

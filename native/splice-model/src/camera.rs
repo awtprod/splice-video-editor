@@ -515,8 +515,8 @@ pub fn footage<'a>(p: &'a Project, id: &str, time: Time) -> Option<&'a Arc<Clip>
 }
 
 /// Makes the plane through `picks` (points of clip `id`'s camera) its floor, with `origin`, one of its
-/// points, in the middle (else the middle of the picks). What is placed in the scene stays where it
-/// is seen.
+/// points, in the middle (else the middle of the picks). No picks: the floor stays as it is, and only
+/// the middle moves. What is placed in the scene stays where it is seen.
 pub fn set_floor(p: &ValidProject, id: &ClipId, picks: &[usize], origin: Option<usize>, ctx: Ctx) -> Outcome {
     let refuse = |why: &str| fail(Code::InvalidArgument, why);
     let Some(camera) = p.clip(id).and_then(|c| c.camera.as_ref()) else {
@@ -533,33 +533,26 @@ pub fn set_floor(p: &ValidProject, id: &ClipId, picks: &[usize], origin: Option<
     let Some(on) = picks.iter().map(at).collect::<Option<Vec<V3>>>() else {
         return refuse(&format!("This camera has points 0 to {}.", list.len().saturating_sub(1)));
     };
-    let Some((middle, mut up)) = plane(&on) else {
-        return refuse("A floor needs three points or more that are not in a line.");
+    let has = camera.floor == Some(true);
+    let from = match origin.map(|i| at(&i).ok_or(i)).transpose() {
+        Ok(x) => x,
+        Err(_) => return refuse("This camera has no such point."),
     };
-    let from = match origin {
-        None => middle,
-        Some(i) => match at(&i) {
-            // (Onto the plane.)
-            Some(x) => sub(x, times(up, dot(sub(x, middle), up))),
-            None => return refuse("This camera has no such point."),
+    let (by, from) = match (on.is_empty(), from) {
+        (true, Some(x)) => {
+            ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], if has { [x[0], 0.0, x[2]] } else { x })
+        }
+        _ => match on_floor(camera, &on, from) {
+            Some(to) => to,
+            None => return refuse("A floor needs three points or more that are not in a line."),
         },
     };
-    // Up is the side the camera is on.
-    let first = &camera.path.list()[0];
-    if dot(sub(first.at, middle), up) < 0.0 {
-        up = times(up, -1.0);
-    }
-    let y = times(up, -1.0);
-    let ahead = first.ahead();
-    let ahead = if dot(ahead, y).abs() > 0.999 { times(first.turn[1], -1.0) } else { ahead };
-    let z = unit(sub(ahead, times(y, dot(ahead, y))));
-    let by = [cross(y, z), y, z];
     let old = camera.id.clone();
     let mut camera = match camera.moved(&by, from, renamed(&old, &from, &by)) {
         Ok(c) => c,
         Err(e) => return refuse(&format!("This floor cannot be used: {e}.")),
     };
-    camera.floor = Some(true);
+    camera.floor = (has || !on.is_empty()).then_some(true);
     let new = camera.id.clone();
     let camera = Arc::new(camera);
     let mut next = p.to_project();
@@ -578,6 +571,23 @@ pub fn set_floor(p: &ValidProject, id: &ClipId, picks: &[usize], origin: Option<
         }
     }
     commit(p, next, ctx)
+}
+
+/// The way a scene is turned, and its place that comes to the middle, for the plane through `on` to be
+/// its floor with what is under `origin` in the middle (`None`: these are in a line).
+fn on_floor(camera: &Camera, on: &[V3], origin: Option<V3>) -> Option<(M3, V3)> {
+    let (middle, mut up) = plane(on)?;
+    let from = origin.map_or(middle, |x| sub(x, times(up, dot(sub(x, middle), up))));
+    // Up is the side the camera is on.
+    let first = &camera.path.list()[0];
+    if dot(sub(first.at, middle), up) < 0.0 {
+        up = times(up, -1.0);
+    }
+    let y = times(up, -1.0);
+    let ahead = first.ahead();
+    let ahead = if dot(ahead, y).abs() > 0.999 { times(first.turn[1], -1.0) } else { ahead };
+    let z = unit(sub(ahead, times(y, dot(ahead, y))));
+    Some(([cross(y, z), y, z], from))
 }
 
 /// Another name for a camera whose scene was moved: a copy of the old one is not taken for it.
