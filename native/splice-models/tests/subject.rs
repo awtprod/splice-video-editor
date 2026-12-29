@@ -381,6 +381,9 @@ fn a_clicked_frame_alone_is_outlined_as_it_will_be_when_all_is_followed() {
         };
         let (cells, is) = here(&eyes, &plan, frame, &mut seen).unwrap();
         assert_eq!((is, looked), (whole, asked), "frame {frame}");
+        // The correction is drawn with the first click's frame in memory, that one by itself.
+        let remembered = eyes.asked.lock().unwrap().last().unwrap().0.clone();
+        assert_eq!(remembered, if frame == 2 { vec![0] } else { vec![] });
         let inside =
             |c: &[f32], low: bool| c.iter().enumerate().filter(|(i, v)| **v > 0.0 && (i / CELLS >= 120) == low).count();
         assert_eq!(inside(&cells, false), inside(&all[&frame], false), "red in {frame}");
