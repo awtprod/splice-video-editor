@@ -26,7 +26,7 @@ fn of(kind: Kind) -> Of<'static> {
 }
 
 fn about(kind: Kind) -> About {
-    About::new(of(kind), "test", 1, &file(1))
+    About::new(of(kind), "test", kind.version(), &file(1))
 }
 
 fn span(n: u64) -> Span {
@@ -199,7 +199,7 @@ fn a_map_is_for_the_clicks_it_was_made_from() {
         ..Default::default()
     };
     let one = mask(model::SUBJECT, &[click(50.0)]);
-    let about = About::new(Of::asked(&one).unwrap(), "test", 1, &file(1));
+    let about = About::new(Of::asked(&one).unwrap(), "test", Kind::Subject.version(), &file(1));
     assert!(about.is_for(Of::asked(&one).unwrap()));
     let c = click(50.0);
     let others = [
@@ -213,7 +213,7 @@ fn a_map_is_for_the_clicks_it_was_made_from() {
     ];
     for other in others {
         assert!(!about.is_for(Of::Subject(&other)), "{other:?}");
-        assert_ne!(About::new(Of::Subject(&other), "test", 1, &file(1)).id(), about.id());
+        assert_ne!(About::new(Of::Subject(&other), "test", Kind::Subject.version(), &file(1)).id(), about.id());
     }
     assert!(!about.is_for(Of::Depth) && Of::asked(&mask("ellipse", &[])).is_none());
 }

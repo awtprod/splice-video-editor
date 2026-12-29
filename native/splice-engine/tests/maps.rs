@@ -103,7 +103,7 @@ impl Film {
     fn about(&self, kind: Kind) -> About {
         let clicks = clicks();
         let of = if kind == Kind::Depth { Of::Depth } else { Of::Subject(&clicks) };
-        About::new(of, "by hand", 1, &Content::of(&self.path).unwrap())
+        About::new(of, "by hand", kind.version(), &Content::of(&self.path).unwrap())
     }
 
     /// Puts frames of a map there.

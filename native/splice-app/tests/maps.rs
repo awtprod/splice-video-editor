@@ -62,7 +62,7 @@ static LOSES: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Works out where the picture is orange: the subject, or what is at 20 percent of the depth.
 fn maker(kind: Kind) -> Maker {
     fn make(kind: Kind, a: Asked) -> Result<(About, Work), String> {
-        let about = About::new(Of::asked(&a.mask).expect("made from the picture"), "test", 1, &a.file);
+        let about = About::new(Of::asked(&a.mask).expect("made from the picture"), "test", kind.version(), &a.file);
         let of = about.clone();
         let work = move |c: &splice_engine::maps::Control| {
             let mut frames = Frames::open(&a.path, 160)?;
