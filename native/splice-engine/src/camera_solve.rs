@@ -110,7 +110,7 @@ impl View {
         self.zoom.exp()
     }
 
-    fn begin(focal: f64) -> View {
+    pub(crate) fn begin(focal: f64) -> View {
         View { turn: ONE, at: [0.0; 3], zoom: focal.ln() }
     }
 

@@ -833,6 +833,8 @@ fn a_question_names_what_lost_its_place() {
     said.push(Says::Answer("Done.", vec![]));
     said.extend(script(vec![("render_queue", json!({ "action": "retry" }))]));
     said.extend(script(vec![("export_video", pictures)]));
+    said.extend(script(vec![movie("in-folder.mov", true)]));
+    said.extend(script(vec![movie("again.mov", true)]));
     said.extend(script(vec![movie("two.mov", true)]));
     let stand = Stand::start(Form::Claude, said);
     talk_to(&mut app, &stand, Form::Claude);
@@ -856,6 +858,14 @@ fn a_question_names_what_lost_its_place() {
     assert!(names(&asked[0]) && asked[0].contains("stills"), "{asked:?}");
     step_until(&mut h, "the pictures", |a| a.queue.unfinished() == 0);
     assert!(dir.join("one.mov").is_file() && dir.join("stills").is_dir());
+    // Also in a folder where new files are not asked about any more.
+    h.state_mut().tell_assistant("into this folder, always", false).expect("sent");
+    step_until(&mut h, "the question", |a| !a.agent.asked().is_empty());
+    h.state_mut().answer_assistant(true, true);
+    step_until(&mut h, "the end", |a| !a.agent.busy() && a.queue.unfinished() == 0);
+    let asked = asks(&mut h, "again");
+    assert!(asked.len() == 1 && names(&asked[0]), "{asked:?}");
+    step_until(&mut h, "the export", |a| a.queue.unfinished() == 0);
     // Nothing is lost any more: nothing is said of it.
     let off = |c: &mut splice_model::schema::Clip| c.corner_pin = None;
     h.state_mut().edit(|p, ctx, _| splice_app::grade::edit_clip(p, &clip, ctx, off)).unwrap();

@@ -611,6 +611,10 @@ fn keyframes_outside_the_followed_time_stay() {
     less.keyframes.as_mut().unwrap()["pin.x1"].remove(2);
     taken(&mut less, at(1.0));
     assert_eq!(said(&less), [(18, 30)]);
+    // (A file may still say what was found of corners that have no keyframes any more.)
+    less.keyframes.as_mut().unwrap().retain(|n, _| n == "pin.found");
+    less.corner_pin = Some(splice_model::pin::Pin { x1: Some(9.0), ..Default::default() });
+    assert_eq!(said(&less), []);
     let mut none = once.clone();
     none.keyframes.as_mut().unwrap().retain(|n, _| n == "pin.found");
     none.corner_pin = Some(splice_model::pin::Pin { x1: Some(9.0), ..Default::default() });
