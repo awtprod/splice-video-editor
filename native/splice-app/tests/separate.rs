@@ -146,6 +146,14 @@ fn near(got: f64, want: f64) {
     assert!((got - want).abs() < 0.05, "{got} dB, not {want}");
 }
 
+/// Waits for as long as the work goes on: the real nets take minutes beside other programs.
+fn parts_worked_out(h: &mut Harness<'_, SpliceApp>) {
+    while h.state().separate.busy() {
+        let was = h.state().separate.progress();
+        step_until(h, "the parts to go on", |a| !a.separate.busy() || a.separate.progress() != was);
+    }
+}
+
 #[test]
 fn a_voice_is_isolated_and_its_levels_set_in_the_inspector() {
     let Some((mut h, dir, id)) = with_sound("separate-inspector", TONE) else { return };
@@ -161,7 +169,7 @@ fn a_voice_is_isolated_and_its_levels_set_in_the_inspector() {
     assert_eq!(h.state().doc.editor.undo_depth(), depth + 1, "one step");
     let s = separate(&h, &id).unwrap();
     assert_eq!((s.into, s.level("voice"), s.level("rest")), (SeparateInto::Voice, 0.0, -60.0));
-    step_until(&mut h, "the parts", |a| !a.separate.busy());
+    parts_worked_out(&mut h);
     until_label(&mut h, "on the disk", true);
     shoot(&mut h, "separate-01-inspector");
     // (All blocks of the file: 10 s each, two channels that are the same.)
@@ -201,7 +209,7 @@ fn a_voice_is_isolated_and_its_levels_set_in_the_inspector() {
     until_label(&mut h, "The separated sound of “sound.wav”", true);
     shoot(&mut h, "separate-02-export");
     h.state_mut().run(Command::Separate(Do::WorkHeard(None))).unwrap();
-    step_until(&mut h, "the parts", |a| !a.separate.busy());
+    parts_worked_out(&mut h);
     until_label(&mut h, "The separated sound of", false);
     h.state_mut().dialog = None;
     // What is worked out needs no model.
@@ -458,7 +466,7 @@ fn the_export_dialog_answers_for_hundreds_of_clips_and_leaves_out_what_is_not_he
     click(&mut h, "Work it out");
     let said = h.state().status.as_ref().unwrap().text.clone();
     assert!(said.contains("Not here, and so left out: “gone.wav”") && said.contains("MB on the disk"), "{said}");
-    step_until(&mut h, "the parts", |a| !a.separate.busy());
+    parts_worked_out(&mut h);
     until_label(&mut h, "The separated sound of", false);
     let made = parts_in(&dir);
     assert!(made.len() == 1 && made[0].1 == 3, "{made:?}");
@@ -484,7 +492,7 @@ fn the_real_nets_take_sound_apart() {
     copy(&dir, "voice");
     h.state_mut().separate.net = net;
     h.state_mut().run(Command::Separate(Do::Into(vec![id], SeparateInto::Voice))).unwrap();
-    step_until(&mut h, "the voice", |a| !a.separate.busy());
+    parts_worked_out(&mut h);
     let (level, _) = exported(&mut h, &dir, "voice", (2.0, 24.0));
     println!("noise that is taken for a voice: {level:.1} dB");
     assert!(level < -20.0);
@@ -493,7 +501,7 @@ fn the_real_nets_take_sound_apart() {
     copy(&dir, "stems");
     h.state_mut().separate.net = net;
     h.state_mut().run(Command::Separate(Do::Into(vec![id.clone()], SeparateInto::Music))).unwrap();
-    step_until(&mut h, "the parts", |a| !a.separate.busy());
+    parts_worked_out(&mut h);
     let mut bass = Separate::new(SeparateInto::Music);
     ["voice", "drums", "rest"].iter().for_each(|p| bass.set_level(p, -60.0));
     h.state_mut().run(Command::Separate(Do::Set(vec![(id, Some(bass))]))).unwrap();
