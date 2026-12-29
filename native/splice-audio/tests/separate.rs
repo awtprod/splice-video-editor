@@ -309,8 +309,8 @@ fn what_the_clips_hear_is_what_is_worked_out() {
             clip("fast", "a", 4, true, json!({"speed": 2.0})),
             clip("sub", "sub", 8, true, json!({"in": 5})),
             clip("nest", "nest", 12, false, json!({"in": 0})),
-            clip("angle", "multi", 16, true, json!({"angle": 1})),
-            clip("off", "a", 20, true, json!({"disabled": true})),
+            clip("angle", "multi", 16, true, json!({"multicamAngle": 1, "multicamAudioAngle": 1})),
+            clip("off", "a", 20, true, json!({"enabled": false})),
             clip("mute", "a", 24, true, json!({"embeddedAudio": false})),
             clip("end", "b", 28, true, json!({"in": 55})),
         ],
@@ -321,9 +321,9 @@ fn what_the_clips_hear_is_what_is_worked_out() {
         let all = parts::heard(&p, range, around);
         all.iter().map(|h| format!("{} {} {:.0}-{:.0}", h.clip, h.media.id, h.from, h.to)).collect::<Vec<_>>()
     };
-    let all = ["fast a 10-18", "sub a 25-29", "in n 10-14", "angle b 13-17", "end b 55-59"];
+    let all = ["fast a 10-18", "sub a 25-29", "in n 10-14", "angle b 7-11", "end b 55-59"];
     assert_eq!(heard(None, 0.0), all);
-    let around = ["fast a 6-22", "sub a 23-31", "in n 8-16", "angle b 11-19", "end b 53-60"];
+    let around = ["fast a 6-22", "sub a 23-31", "in n 8-16", "angle b 5-13", "end b 53-60"];
     assert_eq!(heard(None, 2.0), around, "in the clip's own seconds, and within the file");
     let s = splice_model::Time::from_secs;
     assert_eq!(heard(Some((s(8), s(13))), 0.0), all[1..3]);
@@ -334,7 +334,10 @@ fn what_the_clips_hear_is_what_is_worked_out() {
     let names = parts::not_ready(&store, &p, None, &|m| (&*m.id != "n").then(|| f.clone()));
     assert_eq!(names, ["a", "b"]);
     let said = parts::said_not_ready(&names).unwrap();
-    assert_eq!(said, "Not all of the sound of “a”, “b” is separated yet: where it is not, it is heard as it is.");
+    assert_eq!(
+        said,
+        "The separated sound of “a”, “b” is not all worked out yet: where it is not, it is heard as it was recorded."
+    );
     assert_eq!(parts::said_not_ready(&[]), None);
     let _ = std::fs::remove_dir_all(&dir);
 }

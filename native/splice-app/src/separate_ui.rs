@@ -83,17 +83,10 @@ impl SpliceApp {
             return;
         };
         ui.group(|ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.strong(match now.into {
-                    SeparateInto::Voice => "Isolated voice",
-                    SeparateInto::Music => "Separated music",
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Remove").on_hover_text("The clip is heard as it was recorded").clicked() {
-                        ask = Some(Do::Set(vec![(clip.id.clone(), None)]));
-                    }
-                });
+            ui.set_max_width(270.0);
+            ui.strong(match now.into {
+                SeparateInto::Voice => "Isolated voice",
+                SeparateInto::Music => "Separated music",
             });
             egui::Grid::new(("separate", clip.id.as_str())).num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 for part in now.into.parts() {
@@ -112,7 +105,10 @@ impl SpliceApp {
                     ui.end_row();
                 }
             });
-            ask = ask.take().or(self.separate_state(ui, clip));
+            ask = self.separate_state(ui, clip);
+            if ui.button("Do not separate").on_hover_text("The clip is heard as it was recorded").clicked() {
+                ask = Some(Do::Set(vec![(clip.id.clone(), None)]));
+            }
         });
         self.pending.extend(ask.map(Command::Separate));
     }

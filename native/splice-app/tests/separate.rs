@@ -141,7 +141,8 @@ fn a_voice_is_isolated_and_its_levels_set_in_the_inspector() {
     let s = separate(&h, &id).unwrap();
     assert_eq!((s.into, s.level("voice"), s.level("rest")), (SeparateInto::Voice, 0.0, -60.0));
     step_until(&mut h, "the parts", |a| !a.separate.busy());
-    step_until(&mut h, "their size", |_| true);
+    std::thread::sleep(Duration::from_millis(200));
+    h.run_steps(3);
     shoot(&mut h, "separate-01-inspector");
     // (All blocks of the file: 10 s each, two channels that are the same.)
     let (level, said) = exported(&mut h, &dir, "voice", (0.0, 24.0));
@@ -178,18 +179,21 @@ fn a_voice_is_isolated_and_its_levels_set_in_the_inspector() {
     assert!(h.query_by_label(words).is_some());
     let (level, said) = exported(&mut h, &dir, "as-it-is", (0.0, 24.0));
     near(level, 0.0);
-    assert!(said.iter().any(|w| w.contains("Not all of the sound of “sound.wav” is separated yet")), "{said:?}");
+    assert!(
+        said.iter().any(|w| w.contains("The separated sound of “sound.wav” is not all worked out yet")),
+        "{said:?}"
+    );
     // The Export dialog says it before it starts, and can have it worked out.
     let s = ExportSettings::new("asked", &dir);
     h.state_mut().dialog = Some(splice_app::dialogs::Dialog::Export(Box::new(s), None));
     for _ in 0..200 {
         h.step();
         std::thread::sleep(Duration::from_millis(10));
-        if h.query_by_label_contains("Not all of the sound of “sound.wav”").is_some() {
+        if h.query_by_label_contains("The separated sound of “sound.wav”").is_some() {
             break;
         }
     }
-    assert!(h.query_by_label_contains("Not all of the sound of “sound.wav”").is_some());
+    assert!(h.query_by_label_contains("The separated sound of “sound.wav”").is_some());
     shoot(&mut h, "separate-02-export");
     h.state_mut().run(Command::Separate(Do::WorkAll)).unwrap();
     step_until(&mut h, "the parts", |a| !a.separate.busy());
@@ -197,7 +201,7 @@ fn a_voice_is_isolated_and_its_levels_set_in_the_inspector() {
     h.run_steps(5);
     std::thread::sleep(Duration::from_millis(200));
     h.run_steps(5);
-    assert!(h.query_by_label_contains("Not all of the sound of").is_none());
+    assert!(h.query_by_label_contains("The separated sound of").is_none());
     h.state_mut().dialog = None;
     // Undone to the start, it is a clip like any other.
     (0..3).for_each(|_| h.state_mut().run(Command::Action(splice_app::keymap::Action::Undo)).unwrap());

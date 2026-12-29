@@ -326,7 +326,7 @@ pub fn said_not_ready(names: &[String]) -> Option<String> {
     let more = if names.len() > 3 { format!(" and {} more", names.len() - 3) } else { String::new() };
     (!names.is_empty()).then(|| {
         format!(
-            "Not all of the sound of {}{more} is separated yet: where it is not, it is heard as it is.",
+            "The separated sound of {}{more} is not all worked out yet: where it is not, it is heard as it was recorded.",
             shown.join(", ")
         )
     })
