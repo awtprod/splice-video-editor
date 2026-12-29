@@ -11,7 +11,7 @@ use serde_json::Value;
 use serde_with::skip_serializing_none;
 
 use crate::js::{array, boolean, finite, get, has, integer, plain_object, string};
-use crate::schema::{Clip, Extra, Mask};
+use crate::schema::{Clip, ClipKind, Extra, Keyframes, Mask, Project};
 
 /// The shape of a mask that takes the part of the picture that is so far away.
 pub const DEPTH: &str = "depth";
@@ -100,6 +100,51 @@ pub fn masks(c: &Clip) -> impl Iterator<Item = &Mask> {
     own.filter(|m| m.enabled != Some(false)).chain(windows).filter(|m| m.is_map())
 }
 
+/// Whether a clip has a picture of its own to make a mask from. (An adjustment clip has what is below
+/// it, and a title is only drawn.)
+pub fn has_picture(p: &Project, c: &Clip) -> bool {
+    c.kind == ClipKind::Video && p.media_of(c).is_none_or(|m| m.adjustment != Some(true))
+}
+
+/// Takes the masks that are made from the picture off a clip that has none, and the corrections with
+/// such a window: without it they would be on all of what is seen. How many they were.
+pub fn take_off(c: &mut Clip) -> usize {
+    let mut taken = 0;
+    while let Some((effects, n)) = c.effects.as_mut().and_then(|e| {
+        let n = e.masks.as_ref()?.iter().position(Mask::is_map)?;
+        Some((e, n))
+    }) {
+        if let Some(masks) = effects.masks.as_mut() {
+            masks.remove(n);
+        }
+        effects.masks.take_if(|m| m.is_empty());
+        drop_keys(&mut c.keyframes, n);
+        taken += 1;
+    }
+    c.effects.take_if(|e| *e == Default::default());
+    let of_map = |s: &crate::secondary::Secondary| s.window.as_ref().is_some_and(Mask::is_map).then_some(s.id);
+    for id in crate::secondary::list(c).iter().filter_map(of_map).collect::<Vec<_>>() {
+        crate::secondary::remove(c, id);
+        taken += 1;
+    }
+    taken
+}
+
+/// Mask `n` of a clip's own is gone: so are its keyframes, and those of the masks after it get their
+/// new places.
+pub fn drop_keys(keys: &mut Option<Keyframes>, n: usize) {
+    let Some(k) = keys.as_mut() else { return };
+    for (name, list) in std::mem::take(k) {
+        let of = name.strip_prefix("mask.").and_then(|r| r.split_once('.'));
+        match of.and_then(|(i, field)| Some((i.parse::<usize>().ok()?, field))) {
+            Some((i, _)) if i == n => {}
+            Some((i, field)) if i > n => _ = k.insert(format!("mask.{}.{field}", i - 1), list),
+            _ => _ = k.insert(name, list),
+        }
+    }
+    keys.take_if(|k| k.is_empty());
+}
+
 /// What an exchange report says of a clip's masks made from its picture, after the clip's name
 /// (`None`: it has none). `clip` in the reference's form.
 pub fn not_carried(clip: &Value) -> Option<String> {
@@ -183,10 +228,12 @@ pub(crate) fn validate_clip<V: std::ops::Deref<Target = Value>>(clip: &Value, it
     let all = || own.iter().chain(secondaries.iter().filter_map(|s| get(s, "window")));
     // (The item is asked for only then: it can hold a LUT.)
     if let Some(m) = all().find(|m| is_shape(&shape(m)))
-        && boolean(item().as_deref().and_then(|i| get(i, "adjustment"))) == Some(true)
+        && let title = string(get(clip, "type")) == Some("title")
+        && (title || boolean(item().as_deref().and_then(|i| get(i, "adjustment"))) == Some(true))
     {
+        let what = if title { "A title" } else { "An adjustment clip" };
         return Err(format!(
-            "An adjustment clip has no picture of its own to make a {} mask from: put the mask on the clip below it",
+            "{what} has no picture of its own to make a {} mask from: put the mask on the clip below it",
             shape(m)
         ));
     }

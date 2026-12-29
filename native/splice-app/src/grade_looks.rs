@@ -333,19 +333,28 @@ impl SpliceApp {
         if ids.is_empty() {
             return Err("Select picture clips to paste the grade on.".into());
         }
+        let mut left = 0;
         self.edit(|p, c, _| {
             let mut next = p.to_project();
             for id in &ids {
                 if let Some(i) = next.clips.position(id) {
                     let same = footage.is_some() && track::footage(p, &next.clips[i]) == footage;
-                    grade::paste_grade(&mut next.clips.make_mut(i), if same { g } else { &still });
+                    let of_picture = splice_model::maps::has_picture(p, &next.clips[i]);
+                    let mut clip = next.clips.make_mut(i);
+                    grade::paste_grade(&mut clip, if same { g } else { &still });
+                    if !of_picture {
+                        left += splice_model::maps::take_off(&mut clip);
+                    }
                 }
             }
             splice_model::edit::commit(p, next, c)
         })?;
         // (Another correction may have the number of the one in hand.)
         self.secondaries.let_go();
-        Ok(self.note_uncovered(&p0))
+        if left > 0 {
+            self.notify(crate::clipboard::left_out(left).trim_start().to_string());
+        }
+        Ok(self.note_uncovered(&p0) || left > 0)
     }
 
     pub(crate) fn rename_look(&mut self, from: &str, to: &str) -> Result<(), String> {

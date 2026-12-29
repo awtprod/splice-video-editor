@@ -65,6 +65,8 @@ const EXPORTING: &str = "An export is running or waiting, and may need the analy
 
 /// How often a paused monitor is drawn again while an analysis runs, and what is kept looked at.
 const LOOKS: Duration = Duration::from_secs(1);
+/// How long the interface looks through analyses before an export is put in the queue.
+const AT_ONCE: Duration = Duration::from_millis(200);
 
 /// The panels' state.
 pub struct MapsPanel {
@@ -299,10 +301,13 @@ impl SpliceApp {
     }
 
     /// Why an export of what is drawn at `frames` of `p` cannot be made: a mask has nothing to read.
+    /// (As far as that is known at once: the export goes through a long analysis itself, before it
+    /// begins.)
     pub(crate) fn maps_ready(&mut self, p: &Project, frames: (i64, i64)) -> Result<(), String> {
         let maps = self.shared_maps();
         let find = |m: &Media| self.resolve_media(m)?.original().map(std::path::Path::to_path_buf);
-        maps::check_known(p, Some(&maps), &find, frames)
+        let began = Instant::now();
+        maps::check(p, Some(&maps), &find, frames, &|| began.elapsed() < AT_ONCE).map(|_| ())
     }
 
     /// Why the last analysis of a mask failed, if it did.

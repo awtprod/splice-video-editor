@@ -34,6 +34,8 @@ use crate::maps_ui::{Asked, MapEdit, Work};
 const BY: &str = "depth-anything-v2-small";
 /// Frames looked at to see how deep a shot is, before its first is written.
 const AHEAD: usize = 4;
+/// Frames that are looked for between two questions whether to go on.
+const PART: usize = 64;
 /// How far either way a click takes, percent, where the mask has no two ends yet.
 const AROUND: f64 = 10.0;
 
@@ -169,9 +171,18 @@ fn analyze(
 ) -> Result<Made, String> {
     let mut frames = Frames::open(path, depth::size(16.0 / 9.0).0)?;
     let (first, last) = frames.shown(shows);
-    // (And the ones beside them, to go on from.)
+    // (And the ones beside them, to go on from. Each is read, which takes a while for a long clip.)
     let near = first.saturating_sub(1) as u64..=last as u64 + 1;
-    let have: HashSet<usize> = maps.frames(&of.id(), near).into_iter().map(|n| n as usize).collect();
+    let mut have: HashSet<usize> = HashSet::new();
+    for n in near.clone().step_by(PART) {
+        match c.step(0, last - first + 1) {
+            Go::On => {}
+            Go::Stop => return Ok(Made { id: of.id(), source: shows.range(), frames: 0, stopped: true }),
+            Go::Cancel => return Err(CANCELLED.into()),
+        }
+        let part = n..=(n + PART as u64 - 1).min(*near.end());
+        have.extend(maps.frames(&of.id(), part).into_iter().map(|n| n as usize));
+    }
     if (first..=last).all(|n| have.contains(&n)) {
         return Ok(Made { id: of.id(), source: shows.range(), frames: 0, stopped: false });
     }

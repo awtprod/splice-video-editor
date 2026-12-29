@@ -696,20 +696,7 @@ pub fn remove_mask(fx: &mut ClipFx, n: usize) {
             e.masks = None;
         }
     }
-    if let Some(k) = fx.keyframes.as_mut() {
-        let old = std::mem::take(k);
-        for (name, list) in old {
-            let mut parts = name.splitn(3, '.');
-            let renamed = match (parts.next(), parts.next().and_then(|i| i.parse::<usize>().ok()), parts.next()) {
-                (Some("mask"), Some(i), Some(_)) if i == n => None,
-                (Some("mask"), Some(i), Some(field)) if i > n => Some(format!("mask.{}.{field}", i - 1)),
-                _ => Some(name),
-            };
-            if let Some(name) = renamed {
-                k.insert(name, list);
-            }
-        }
-    }
+    splice_model::maps::drop_keys(&mut fx.keyframes, n);
 }
 
 /// Every effect gone (the whole effects object, `speedAudio` too) with the effects' keyframes;
@@ -1105,6 +1092,7 @@ impl SpliceApp {
         let masks = clip.effects.as_ref().and_then(|e| e.masks.clone()).unwrap_or_default();
         let badge = (!masks.is_empty()).then(|| masks.len().to_string());
         let open = self.effects.mask.is_some();
+        let of_picture = splice_model::maps::has_picture(self.doc.project(), clip);
         let shown = Self::group(ui, "Masks", badge, open, |ui| {
             if masks.len() < grade::MAX_MASKS {
                 ui.horizontal_wrapped(|ui| {
@@ -1114,8 +1102,7 @@ impl SpliceApp {
                         ("polygon", "+ Polygon"),
                         ("depth", "+ Depth"),
                     ] {
-                        // (It has no picture of its own.)
-                        if adjustment && splice_model::maps::is_shape(shape) {
+                        if !of_picture && splice_model::maps::is_shape(shape) {
                             continue;
                         }
                         if ui.button(label).clicked() {

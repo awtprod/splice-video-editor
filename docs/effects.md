@@ -48,7 +48,7 @@ What to expect:
 - Glass, mirrors, screens, smoke, hair and thin wires are often wrong. In a scene with known distances the numbers held to 0.7 % of the depth over two seconds, and at edges within three samples of a jump to 4 %.
 - The model looks at each frame by itself, and its numbers jump. Splice holds them steady along the motion: what was left of the flicker is less than a quarter in that scene, and half in a real shot.
 
-An adjustment clip and a nested sequence have no depth of their own: put the mask on the clip itself.
+An adjustment clip, a title and a nested sequence have no depth of their own: put the mask on the clip itself. Attributes or a grade pasted on an adjustment clip or a title leave such masks out, and corrections whose window is one, and the status line says so.
 
 ## Chroma key
 

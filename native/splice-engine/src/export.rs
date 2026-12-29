@@ -420,8 +420,14 @@ pub fn unavailable(m: &splice_model::schema::Media) -> EngineError {
 /// footage its tail plays ("needs ... of unused outgoing footage").
 ///
 /// Only clips (and transition tails) that draw in timeline frames `[first, stop)` are checked:
-/// a broken file elsewhere in the sequence does not stop a range that does not use it.
-pub fn check_footage(engine: &mut Engine, seq: &Project, first: i64, stop: i64) -> Result<()> {
+/// a broken file elsewhere in the sequence does not stop a range that does not use it. `cancel`: the
+/// export's (a look through a long analysis takes a while).
+pub fn check_footage(
+    engine: &mut Engine,
+    seq: &Project,
+    (first, stop): (i64, i64),
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
     let resolver = engine.options.resolver.clone();
     let root = engine.options.media_root.clone();
     let resolve = move |m: &splice_model::schema::Media| match &resolver {
@@ -429,7 +435,7 @@ pub fn check_footage(engine: &mut Engine, seq: &Project, first: i64, stop: i64) 
         None => crate::resolve_media(m, root.as_deref()),
     };
     check_footage_with(seq, first, stop, &resolve, &mut |m, path| engine.media_length(m, path))?;
-    engine.check_maps(seq, first, stop)
+    engine.check_maps(seq, first, stop, &|| cancel.is_none_or(|c| !c.load(Ordering::Acquire)))
 }
 
 /// A source's frame count and length, by media item and file.
@@ -657,7 +663,7 @@ fn export_to(
     let started = Instant::now();
     let seq = plan::sequence(project, &options.sequence)?;
     let (first, stop) = export_range(seq, options.range)?;
-    check_footage(engine, seq, first, stop)?;
+    check_footage(engine, seq, (first, stop), options.cancel.as_deref())?;
     let container = options.container.or_else(|| Container::of_path(path)).ok_or_else(|| {
         EngineError::Plan(format!("{}: unknown container (use .mov, .mp4, .mxf or .mkv)", path.display()))
     })?;

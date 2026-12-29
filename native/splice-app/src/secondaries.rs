@@ -792,8 +792,7 @@ impl SpliceApp {
             let room = self.secondaries.right - ui.cursor().min.x - 64.0;
             let shape_box = egui::ComboBox::from_label("Window").width(room.clamp(60.0, 100.0));
             shape_box.selected_text(label).show_ui(ui, |ui| {
-                // (An adjustment clip has no picture of its own.)
-                let of_picture = !self.is_adjustment(clip0);
+                let of_picture = splice_model::maps::has_picture(self.doc.project(), clip0);
                 for (value, label) in shapes.into_iter().filter(|s| of_picture || !splice_model::maps::is_shape(s.0)) {
                     if ui.selectable_label(shape == value, label).clicked() && shape != value {
                         to = Some(value);

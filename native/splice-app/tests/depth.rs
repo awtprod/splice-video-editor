@@ -262,9 +262,7 @@ fn the_assistants_analysis_is_stopped_with_it() {
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
     HOLD.store(true, Ordering::SeqCst);
     h.state_mut().tell_assistant("cut the disc out", false).unwrap();
-    step_until(&mut h, "the third frame", |a| a.map_progress().is_some_and(|(done, _)| done == 3));
-    let says = |h: &App| h.state().agent.doing().map(str::to_string);
-    assert_eq!(says(&h).as_deref(), Some("Working out the depth: 3 of 24 frames…"));
+    step_until(&mut h, "the third frame", |a| a.agent.doing() == Some("Working out the depth: 3 of 24 frames…"));
     h.state_mut().stop_assistant();
     until_idle(&mut h);
     step_until(&mut h, "the end", |a| a.map_progress().is_none());
@@ -283,21 +281,23 @@ fn the_assistants_analysis_is_stopped_with_it() {
 }
 
 #[test]
-fn an_adjustment_clip_is_offered_no_depth() {
+fn an_adjustment_clip_and_a_title_are_offered_no_depth() {
     let _serial = serial();
-    let dir = common::scratch("depth-adjustment");
-    let Some((mut app, rs)) = gpu_app(&dir) else { return };
-    let rate = FrameRate::new(24, 1).unwrap();
-    app.run(Command::NewProject { name: "Depth".into(), width: 640, height: 360, rate }).unwrap();
-    app.run(Command::Action(Action::NewAdjustmentClip)).unwrap();
-    app.show_tab(Tab::Effects);
-    let mut h = harness(app, Some(rs), [1600.0, 1500.0]);
-    (0..5).for_each(|_| h.step());
-    h.get_by_label("Masks").click();
-    (0..5).for_each(|_| h.step());
-    h.get_by_label("+ Ellipse");
-    assert!(h.query_by_label("+ Depth").is_none());
-    let _ = std::fs::remove_dir_all(&dir);
+    for new in [Action::NewAdjustmentClip, Action::NewTitle] {
+        let dir = common::scratch("depth-adjustment");
+        let Some((mut app, rs)) = gpu_app(&dir) else { return };
+        let rate = FrameRate::new(24, 1).unwrap();
+        app.run(Command::NewProject { name: "Depth".into(), width: 640, height: 360, rate }).unwrap();
+        app.run(Command::Action(new)).unwrap();
+        app.show_tab(Tab::Effects);
+        let mut h = harness(app, Some(rs), [1600.0, 1500.0]);
+        (0..5).for_each(|_| h.step());
+        h.get_by_label("Masks").click();
+        (0..5).for_each(|_| h.step());
+        h.get_by_label("+ Ellipse");
+        assert!(h.query_by_label("+ Depth").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[test]

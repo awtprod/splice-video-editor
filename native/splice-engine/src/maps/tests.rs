@@ -348,6 +348,67 @@ fn a_damaged_frame_is_made_again() {
     }
 }
 
+/// A frame was made twice, and differently: the one made last is given, and when that is damaged the
+/// one before it.
+#[test]
+fn the_newest_good_one_of_a_frame_is_given() {
+    let f = Folder::new("twice");
+    let maps = Maps::new(&f.0);
+    let about = about(Kind::Depth);
+    let id = about.id();
+    let mut runs = Vec::new();
+    for made in [1, 9] {
+        let mut w = maps.write(&about).unwrap();
+        // (Within one file too: the later one.)
+        (made..made + 2).for_each(|k| w.put(0, span(0), &depth(k)).unwrap());
+        runs.push(w.path.clone());
+    }
+    // (By the name, which begins with the time, and not by the order they are found in.)
+    let names = ["2.frames", "10.frames"].map(|n| f.0.join(&id).join(n));
+    assert!(names[1] < names[0]);
+    runs.iter().zip(&names).for_each(|(from, to)| std::fs::rename(from, to).unwrap());
+    for maps in [maps, Maps::new(&f.0)] {
+        assert_eq!(maps.frame(&id, 0), Some(depth(2)), "the last of the file whose name is the last");
+    }
+    // The damage is met when it is drawn: then the one before it is there.
+    for left in [1, 10, 9] {
+        let at = {
+            let maps = Maps::new(&f.0);
+            assert!(maps.frame(&id, 0).is_some());
+            maps.look(&id, false, |k| k.newest(0).cloned()).unwrap().unwrap()
+        };
+        let path = f.0.join(&id).join(&*at.run);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[at.at as usize + HEAD + 20] ^= 0x10;
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(Maps::new(&f.0).frame(&id, 0), Some(depth(left)));
+    }
+}
+
+/// A look through a long map ends when it is told to, and the next one goes on from there.
+#[test]
+fn a_long_look_is_ended_and_gone_on_with() {
+    let f = Folder::new("long");
+    let id = about(Kind::Depth).id();
+    let mut w = Maps::new(&f.0).write(&about(Kind::Depth)).unwrap();
+    let count = 8 * ASK as u64;
+    let map = Map { width: 1, height: 1, data: Data::Depth(vec![7]) };
+    (0..count).for_each(|n| w.put(n, span(n), &map).unwrap());
+    let maps = Maps::new(&f.0);
+    let known = || maps.lock().get(&id).map_or(0, |k| k.frames.len());
+    let asked = std::cell::Cell::new(0);
+    let twice = || asked.replace(asked.get() + 1) < 1;
+    let mut before = 0;
+    for _ in 0..3 {
+        asked.set(0);
+        assert_eq!(maps.refresh(&id, &twice), Some(false));
+        assert!(known() > before && known() < count as usize, "{} of {count}", known());
+        before = known();
+    }
+    assert_eq!(maps.refresh(&id, &|| true), Some(true));
+    assert_eq!(maps.frames(&id, ..), (0..count).collect::<Vec<u64>>());
+}
+
 /// Another window deletes what this one works on: it hears of it, and does not say it was done.
 #[test]
 fn what_was_deleted_meanwhile_is_not_made_in_silence() {

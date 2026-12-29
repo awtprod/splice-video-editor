@@ -142,9 +142,13 @@ impl Engine {
         Some(file)
     }
 
-    /// An error for an export of timeline frames `first` to `stop` that needs what was not worked out.
-    pub(crate) fn check_maps(&self, seq: &Project, first: i64, stop: i64) -> Result<()> {
-        crate::maps::check(seq, self.maps.as_deref(), &|m| self.original_of(m), (first, stop))
-            .map_err(EngineError::Plan)
+    /// An error for an export of timeline frames `first` to `stop` that needs what was not worked out,
+    /// and when `go` says no.
+    pub(crate) fn check_maps(&self, seq: &Project, first: i64, stop: i64, go: &dyn Fn() -> bool) -> Result<()> {
+        match crate::maps::check(seq, self.maps.as_deref(), &|m| self.original_of(m), (first, stop), go) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(EngineError::Cancelled),
+            Err(why) => Err(EngineError::Plan(why)),
+        }
     }
 }

@@ -68,6 +68,8 @@ const MARK: u32 = 0x4d_41_50_31;
 const HEAD: usize = 40;
 /// Files of frames in one map that are read at most.
 const RUNS: usize = 10_000;
+/// Heads that are read between two questions whether to go on.
+const ASK: usize = 256;
 
 /// It can have none.
 pub const NO_PICTURE: &str = "a depth or subject mask works on a clip of a video or picture file only: here it \
@@ -414,26 +416,27 @@ impl Maps {
     /// `None`: there is no such map.
     fn look<R>(&self, id: &str, fresh: bool, with: impl FnOnce(&mut Known) -> R) -> Option<R> {
         if fresh || !self.lock().contains_key(id) {
-            self.refresh(id)?;
+            self.refresh(id, &|| true)?;
         }
         self.lock().get_mut(id).map(with)
     }
 
     /// Reads what is new in a map's folder. (Not under the lock: whoever draws would wait for it.)
-    fn refresh(&self, id: &str) -> Option<()> {
+    /// `Some(false)`: `go` said no before the end; what was read until then is known.
+    fn refresh(&self, id: &str, go: &dyn Fn() -> bool) -> Option<bool> {
         let folder = self.folder(id)?;
         let Some(about) = read_about(&folder).filter(|a| a.id() == id) else {
             self.lock().remove(id);
             return None;
         };
         let had = self.lock().get(id).map(|k| k.runs.clone()).unwrap_or_default();
-        let (names, found) = scan(&folder, &had);
+        let (names, found, whole) = scan(&folder, &had, go);
         let mut known = self.lock();
         let k = known.entry(id.into()).or_insert_with(|| Known::new(about));
         // (Only those that were known before the look: one may have been written since.)
         had.keys().filter(|n| !names.contains(*n)).for_each(|n| k.drop_run(n));
         found.into_iter().for_each(|f| k.take_in(f));
-        Some(())
+        Some(whole)
     }
 
     /// What a map is.
@@ -465,6 +468,7 @@ impl Maps {
     fn read(&self, id: &str, n: u64, unpacked: bool) -> Option<Option<Map>> {
         let folder = self.folder(id)?;
         let mut looked = false;
+        let mut bad: Option<Place> = None;
         loop {
             let find = |k: &mut Known| {
                 let p = k.newest(n)?.clone();
@@ -475,9 +479,13 @@ impl Maps {
                 if looked {
                     return None;
                 }
-                (looked, _) = (true, self.refresh(id)?);
+                (looked, _) = (true, self.refresh(id, &|| true)?);
                 continue;
             };
+            // (It was just found to be bad, and is given again: that has no end.)
+            if bad.as_ref().is_some_and(|b| b.run == p.run && b.at == p.at) {
+                return None;
+            }
             if !unpacked && p.read == Read::Good(changed) {
                 return Some(None);
             }
@@ -491,7 +499,7 @@ impl Maps {
             let bytes = packed();
             // It was deleted behind our back?
             if bytes.is_err() && !looked {
-                (looked, _) = (true, self.refresh(id)?);
+                (looked, _) = (true, self.refresh(id, &|| true)?);
                 continue;
             }
             let whole = bytes.ok().filter(|b| crc(b) == p.sum);
@@ -502,6 +510,7 @@ impl Maps {
                 return Some(map);
             }
             log::warn!("frame {n} of the map {id} is damaged");
+            bad = Some(p);
         }
     }
 
@@ -669,12 +678,19 @@ fn unhead(b: &[u8; HEAD], run: &Arc<OsStr>, at: u64) -> Option<(u64, Place)> {
 }
 
 /// Looks for frames in `folder`, behind what is known of its files: the files there are, and what is
-/// new in them.
-fn scan(folder: &Path, had: &BTreeMap<Arc<OsStr>, Run>) -> (BTreeSet<Arc<OsStr>>, Vec<Found>) {
+/// new in them, and whether `go` let it come to the end.
+fn scan(
+    folder: &Path,
+    had: &BTreeMap<Arc<OsStr>, Run>,
+    go: &dyn Fn() -> bool,
+) -> (BTreeSet<Arc<OsStr>>, Vec<Found>, bool) {
     let ours = files(folder).map(|f| f.file_name()).filter(|n| is_frames(n)).take(RUNS);
     let names: BTreeSet<Arc<OsStr>> = ours.map(Into::into).collect();
-    let mut all = Vec::new();
+    let (mut all, mut whole) = (Vec::new(), true);
     for run in &names {
+        if !whole {
+            break;
+        }
         let path = folder.join(&**run);
         let Ok(meta) = std::fs::metadata(&path) else { continue };
         let (long, changed) = (meta.len(), meta.modified().unwrap_or(SystemTime::UNIX_EPOCH));
@@ -687,6 +703,10 @@ fn scan(folder: &Path, had: &BTreeMap<Arc<OsStr>, Run>) -> (BTreeSet<Arc<OsStr>>
             && let Ok(mut file) = std::fs::File::open(&path)
         {
             while *done + HEAD as u64 <= long {
+                if found.frames.len() % ASK == ASK - 1 && !go() {
+                    whole = false;
+                    break;
+                }
                 let mut b = [0; HEAD];
                 if file.seek(SeekFrom::Start(*done)).and_then(|_| file.read_exact(&mut b)).is_err() {
                     break;
@@ -705,7 +725,7 @@ fn scan(folder: &Path, had: &BTreeMap<Arc<OsStr>, Run>) -> (BTreeSet<Arc<OsStr>>
             all.push(found);
         }
     }
-    (names, all)
+    (names, all, whole)
 }
 
 fn is_frames(name: &OsStr) -> bool {
@@ -823,7 +843,7 @@ impl Writer {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{}: {e}", self.path.display())),
             _ => {}
         }
-        self.maps.refresh(&self.id);
+        self.maps.refresh(&self.id, &|| true);
         // (Another window may just have begun with the same one.)
         let folder = self.path.parent().expect("a map's folder");
         if !files(folder).any(|f| is_frames(&f.file_name())) {
@@ -945,7 +965,7 @@ pub(crate) fn whose(maps: &Maps, id: Option<&str>, of: Of, file: Option<&Content
 
 /// How `mask` of `clip` stands. `file`: what the clip's file is (`None`: it is not there to ask).
 /// `within`: only these timeline frames are asked for. (It reads no pictures: one that is damaged
-/// lacks once somebody has met it, and [`check`] looks for them.)
+/// lacks once somebody has met it.)
 pub fn state(
     project: &Project,
     clip: &str,
@@ -954,96 +974,71 @@ pub fn state(
     file: Option<&Content>,
     within: Option<(i64, i64)>,
 ) -> State {
-    stands(project, clip, mask, maps, file, within, false)
-}
-
-fn stands(
-    project: &Project,
-    clip: &str,
-    mask: &Mask,
-    maps: &Maps,
-    file: Option<&Content>,
-    within: Option<(i64, i64)>,
-    thorough: bool,
-) -> State {
     let (Ok((shows, _)), Some(of)) = (Shows::of(project, clip), Of::asked(mask)) else { return State::Never };
     let id = mask.map.as_ref().map(|m| m.id.as_str());
     if let Err(why) = whose(maps, id, of, file) {
         return why;
     }
     let id = id.expect("it has one");
-    let (there, mut lacking) = maps.at_all(id, shows.times(within));
-    if thorough && lacking == 0 && there.iter().any(|n| maps.read(id, *n, false).is_none()) {
-        lacking = maps.lacking(id, shows.times(within));
-    }
-    match lacking {
+    match maps.lacking(id, shows.times(within)) {
         0 => State::Whole,
         n if n == shows.times(within).count() => State::Missing,
         n => State::Lacking(n),
     }
 }
 
-/// Finds what an export cannot draw: the clips (nested sequences' too) with a mask that needs what
-/// is not there, named, before anything is written. `find` gives an item's own file. Between timeline
-/// frames `first` and `stop` of the sequence. Every picture it needs is read (once while its file
-/// stays as it is): an export does not find out on the way that one is damaged. For a long sequence
-/// that takes a while: the interface's thread asks [`check_known`].
+/// Finds what an export cannot draw: the clips (nested sequences' too, and those a multicam clip shows)
+/// with a mask that needs what is not there, named, before anything is written. `find` gives an item's
+/// own file. Between timeline frames `first` and `stop` of the sequence. No picture is read for it, but
+/// for a map that nobody has looked at yet the heads of its frames are: `Ok(false)` if `go` says no
+/// meanwhile, and the next look goes on from there. (A picture that is damaged stops the export where
+/// it is drawn, and lacks from then on.)
 pub fn check(
     project: &Project,
     maps: Option<&Maps>,
     find: &dyn Fn(&Media) -> Option<PathBuf>,
-    frames: (i64, i64),
-) -> Result<(), String> {
-    check_with(project, maps, find, frames, true)
-}
-
-/// [`check`] by what is known, without reading a picture. (The export itself reads them, before it
-/// writes anything.)
-pub fn check_known(
-    project: &Project,
-    maps: Option<&Maps>,
-    find: &dyn Fn(&Media) -> Option<PathBuf>,
-    frames: (i64, i64),
-) -> Result<(), String> {
-    check_with(project, maps, find, frames, false)
-}
-
-fn check_with(
-    project: &Project,
-    maps: Option<&Maps>,
-    find: &dyn Fn(&Media) -> Option<PathBuf>,
     (first, stop): (i64, i64),
-    thorough: bool,
-) -> Result<(), String> {
-    for c in &project.clips {
-        let rate = project.frame_rate;
+    go: &dyn Fn() -> bool,
+) -> Result<bool, String> {
+    let rate = project.frame_rate;
+    let shows = |c: &Clip| {
         let (lead, tail) = plan::lead_and_tail(project, c);
         let outside = rate.frame_ceil(c.start - lead) >= stop || rate.frame_ceil(c.end() + tail) <= first;
-        if c.kind != ClipKind::Video || c.enabled == Some(false) || project.track_hidden(&c.kind, c.track) || outside {
-            continue;
-        }
+        let on = c.enabled != Some(false) && !project.track_hidden(&c.kind, c.track);
+        c.kind == ClipKind::Video && on && !outside
+    };
+    // (An angle that cannot be shown is said of the footage.)
+    let angles = splice_model::editorial::expand_multicam(project).ok().flatten().map(|e| e.clips);
+    let mut nests: Vec<&Media> = Vec::new();
+    for c in angles.iter().flatten().chain(project.clips.iter().filter(|_| angles.is_none())).filter(|c| shows(c)) {
         let media = c.media_id.as_deref().and_then(|m| project.media_by_id(m));
         let root = media.and_then(|m| plan::root_media(project, m).ok()).map(|r| r.0);
-        if let Some(child) = root.and_then(|r| r.nested_project.as_deref()) {
-            check_with(child, maps, find, (0, i64::MAX), thorough)?;
+        nests.extend(root.filter(|r| r.nested_project.is_some() && nests.iter().all(|n| n.id != r.id)));
+    }
+    for child in nests.iter().filter_map(|n| n.nested_project.as_deref()) {
+        if !check(child, maps, find, (0, i64::MAX), go)? {
+            return Ok(false);
         }
-        if needed(c).next().is_none() {
-            continue;
-        }
+    }
+    for c in project.clips.iter().filter(|c| shows(c) && needed(c).next().is_some()) {
         let name = named(project, c);
         let Ok((_, item)) = Shows::of(project, &c.id) else {
             return Err(format!("{name}: {NO_PICTURE}. Remove the mask, or put it on the clips inside."));
         };
         let file = find(item).and_then(|p| Content::of(&p).ok()).ok_or_else(|| format!("{name}: {UNREAD}."))?;
         for m in needed(c) {
+            let id = m.map.as_ref().map(|m| m.id.as_str());
+            if !go() || maps.zip(id).is_some_and(|(maps, id)| maps.refresh(id, go) == Some(false)) {
+                return Ok(false);
+            }
             let within = Some((first, stop));
-            let s = maps.map_or(State::Missing, |maps| stands(project, &c.id, m, maps, Some(&file), within, thorough));
+            let s = maps.map_or(State::Missing, |maps| state(project, &c.id, m, maps, Some(&file), within));
             if let Some(why) = Kind::of(&m.shape).and_then(|kind| s.says(kind)) {
                 return Err(format!("{name}: {why}."));
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The masks of a clip that something is drawn with and that read a map.

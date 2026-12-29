@@ -25,7 +25,7 @@ pub fn tools() -> Vec<Tool> {
     vec![Tool {
         name: "depth_mask",
         kind: Kind::Change,
-        about: "A mask of a clip that takes what is between two distances from the camera: to cut out, correct, blur or hide the foreground or the background. Give x and y of a thing to take its distance, or near and far. Works out the depth of the clip first (a second or two a frame). The answer has the distances over the picture, 0 the nearest and 100 the farthest, and how much is taken; then look.",
+        about: "A mask of a clip that takes what is between two distances from the camera: to cut out, correct, blur or hide the foreground or the background. Give x and y of a thing to take its distance, or near and far. Works out the depth of the clip first (a second or two a frame). The answer has the distances over the picture, 0 the nearest and 100 the farthest, and how much is taken; then look. Follow a thing that comes nearer or goes away with set_keyframes on mask.0.near and mask.0.far (or secondary.1.window.near and far), not with more masks.",
         schema: object(
             &[
                 ("clip", text("The clip's id.")),

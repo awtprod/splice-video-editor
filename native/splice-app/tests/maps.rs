@@ -23,7 +23,7 @@ use splice_app::keymap::Action;
 use splice_app::maps_ui::{Asked, Maker, MapEdit, Work};
 use splice_app::program::Drawn;
 use splice_app::queue::State;
-use splice_engine::maps::{About, Data, Frames, Kind, Made, Map, Of, depth_value};
+use splice_engine::maps::{About, Data, Frames, Kind, Made, Map, Of, Span, depth_value};
 use splice_engine::track::Go;
 use splice_model::edit::attributes::Attributes;
 use splice_model::edit::ops::PlaceMode;
@@ -378,6 +378,79 @@ fn a_second_analysis_waits_for_its_turn_and_another_project_ends_it() {
     step_until(&mut h, "the other project", |a| a.map_progress().is_none());
 }
 
+/// A long analysis that nobody has looked at yet: an export is put in the queue without waiting for the
+/// look through it, says what it does meanwhile, and is cancelled in the middle of it.
+#[test]
+fn the_look_before_an_export_shows_and_can_be_cancelled() {
+    let _serial = serial();
+    let Some((mut h, clip, dir)) = opened("maps-long", "depth", Tab::Effects) else { return };
+    analyze(&mut h, "Analyze for mask 1");
+    let id = mask(&h, &clip).map.unwrap().id;
+    let maps = h.state_mut().shared_maps();
+    // One small frame more, a million and a half times.
+    let mut w = maps.write(&maps.about(&id).unwrap()).unwrap();
+    let span = Span { from: time(10_000), to: time(10_001) };
+    w.put(10_000, span, &Map { width: 1, height: 1, data: Data::Depth(vec![7]) }).unwrap();
+    let runs = std::fs::read_dir(maps.root().join(&id)).unwrap().flatten().map(|f| f.path());
+    let run = runs.filter(|p| p.extension().is_some_and(|e| e == "frames")).max().unwrap();
+    let many = std::fs::read(&run).unwrap().repeat(1_500_000);
+    std::fs::write(&run, many).unwrap();
+    let began = Instant::now();
+    assert!(splice_engine::maps::Maps::new(maps.root()).state(&id).is_some());
+    let whole = began.elapsed();
+    let mut s = ExportSettings::new("out", &dir);
+    (s.path, s.mixdown) = (dir.join("out.mov"), Mixdown::None);
+    // (Not the interface's own look at the row, which goes through it too.)
+    h.state_mut().effects.mask = None;
+    let began = Instant::now();
+    h.state_mut().run(Command::Export(Box::new(s.clone()))).unwrap();
+    let asked = began.elapsed();
+    assert!(asked < whole / 2, "the interface waited for {asked:?} of {whole:?}");
+    step_until(&mut h, "the look", |a| a.export.as_ref().is_some_and(|e| e.stage().starts_with("Checking")));
+    h.state().export.as_ref().unwrap().cancel();
+    let began = Instant::now();
+    step_until(&mut h, "the cancel", |a| a.queue.unfinished() == 0);
+    assert!(began.elapsed() < whole / 2, "it went on for {:?} of {whole:?}", began.elapsed());
+    assert!(matches!(h.state().queue.jobs.last().unwrap().state, State::Cancelled));
+    assert!(!s.path.exists());
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Attributes pasted on an adjustment clip and a title: what fits is there, and what does not is said.
+#[test]
+fn pasted_attributes_say_what_they_left_out() {
+    let _serial = serial();
+    let Some((mut h, clip, _)) = opened("maps-pasted", "depth", Tab::Effects) else { return };
+    let mut fx = ClipFx::of(h.state().doc.project().clip(&clip).unwrap());
+    fx.effects.as_mut().unwrap().masks.as_mut().unwrap().push(new_mask("ellipse"));
+    run(&mut h, Command::SetFx(clip.clone(), Box::new(fx)));
+    for (new, kind) in [(Action::NewAdjustmentClip, ClipKind::Video), (Action::NewTitle, ClipKind::Title)] {
+        let had: Vec<ClipId> = h.state().doc.project().clips.iter().map(|c| c.id.clone()).collect();
+        run(&mut h, Command::Action(new));
+        let made = h.state().doc.project().clips.iter().find(|c| !had.contains(&c.id)).unwrap().id.clone();
+        assert_eq!(h.state().doc.project().clip(&made).unwrap().kind, kind);
+        let what = Attributes { effects: true, ..Default::default() };
+        run(&mut h, Command::Clip(ClipEdit::AttributesOf(clip.clone(), vec![made.clone()], what)));
+        let said = h.state().status.as_ref().unwrap().text.clone();
+        assert!(said.contains("Pasted attributes on 1 clip. A depth or subject mask was left out"), "{said}");
+        let c = h.state().doc.project().clip(&made).unwrap().clone();
+        let shapes = c.effects.iter().filter_map(|e| e.masks.as_ref()).flatten().map(|m| m.shape.as_str());
+        assert_eq!(shapes.collect::<Vec<_>>(), ["ellipse"]);
+        // The same with a grade.
+        let mut g = (*c).clone();
+        for shape in ["depth", "ellipse"] {
+            let correction = Some(Correction { exposure: Some(-3.0), ..Default::default() });
+            let s = Secondary { window: Some(new_mask(shape)), correction, ..Default::default() };
+            secondary::add(&mut g, s).unwrap();
+        }
+        h.state_mut().colour.clipboard = Some((grade::copy_grade(&g), None));
+        run(&mut h, Command::PasteGrade(vec![made.clone()]));
+        assert!(h.state().status.as_ref().unwrap().text.starts_with("A depth or subject mask was left out"));
+        assert_eq!(secondary::list(h.state().doc.project().clip(&made).unwrap()).len(), 1);
+    }
+}
+
 /// While an export runs or waits, what it may be drawing with is not deleted.
 #[test]
 fn nothing_is_deleted_that_an_export_may_need() {
@@ -425,7 +498,7 @@ fn the_row_has_the_button_that_is_named() {
     assert_ne!(mask(&h, &clip).map, before.map);
     exported(&mut h, &dir).unwrap();
 
-    // A frame is damaged on the disk; the export finds it, and then the row knows it too.
+    // A frame is damaged on the disk; the export meets it, and then the row knows it too.
     let id = mask(&h, &clip).map.unwrap().id;
     let folder = h.state_mut().shared_maps().root().join(&id);
     let run = std::fs::read_dir(folder)

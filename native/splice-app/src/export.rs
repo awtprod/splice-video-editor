@@ -667,6 +667,22 @@ pub fn start(
                 options.cancel = Some(cancel.clone());
                 let (leave, at) = (settings.replace.clone(), settings.path.clone());
                 options.replace = Some(Replace(Arc::new(move || leave_now(leave.clone(), &at, &readings))));
+                let mut engine = Engine::new(
+                    &gpu,
+                    EngineOptions {
+                        resolver: Some(resolver),
+                        stabilize_store: stabilizer.as_ref().map(|s| s.store().root().to_path_buf()),
+                        stabilizer,
+                        maps,
+                        ..Default::default()
+                    },
+                );
+                // (Before the sound, which takes a while: what the pictures lack.)
+                if let Ok(mut st) = stage.lock() {
+                    *st = "Checking the footage and the masks…".into();
+                }
+                splice_engine::export::check_footage(&mut engine, &seq, (first, stop), Some(&cancel))
+                    .map_err(|e| e.to_string())?;
                 let (mut audio_report, mut handed) = (None, None);
                 match settings.mixdown.delivery() {
                     None => options.picture_only = true,
@@ -710,16 +726,6 @@ pub fn start(
                     t.store(all, Ordering::Relaxed);
                     splice_engine::ExportControl::Continue
                 }));
-                let mut engine = Engine::new(
-                    &gpu,
-                    EngineOptions {
-                        resolver: Some(resolver),
-                        stabilize_store: stabilizer.as_ref().map(|s| s.store().root().to_path_buf()),
-                        stabilizer,
-                        maps,
-                        ..Default::default()
-                    },
-                );
                 let report = splice_engine::export(&mut engine, &gpu, &seq, &settings.path, options)
                     .map_err(|e| e.to_string())?;
                 let path = report.encode.path.clone();
