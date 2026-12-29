@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use splice_model::edit::curves::{self, Point};
 use splice_model::schema::{AudioTransition, ChannelMap, Clip, ClipKind, Clock, Media, Project, Transition};
+use splice_model::separate::SeparateInto;
 use splice_model::{ClipId, FrameRate, Time};
 
 use crate::Error;
@@ -467,6 +468,8 @@ pub struct Event {
     pub envelope: Vec<Envelope>,
     /// Nested output stage pans (stereo, after the clip's pan).
     pub stage_pans: Vec<f64>,
+    /// What the source's sound is taken apart into, and each part's gain (the last: everything else).
+    pub separate: Option<(SeparateInto, Vec<f32>)>,
     /// The audio stream the clip selects (`audioStream`), when it names one.
     pub stream: Option<usize>,
 }
@@ -525,6 +528,7 @@ impl Event {
             && a.mapping == b.mapping
             && a.track_mono == b.track_mono
             && a.stream == b.stream
+            && a.separate.as_ref().map(|s| s.0) == b.separate.as_ref().map(|s| s.0)
             && delays(a) == delays(b)
     }
 
@@ -687,6 +691,7 @@ fn same_sound(a: &Clip, b: &Clip) -> bool {
     a.volume == b.volume
         && a.pan == b.pan
         && a.audio_fx == b.audio_fx
+        && a.separate == b.separate
         && a.channel_map == b.channel_map
         && a.audio_stream == b.audio_stream
         && a.embedded_audio == b.embedded_audio
@@ -1071,6 +1076,7 @@ fn event(
         pan,
         envelope,
         stage_pans: plan.stage_pans.clone(),
+        separate: clip.separate.as_ref().map(|s| (s.into, s.gains().collect())),
         stream,
     })
 }

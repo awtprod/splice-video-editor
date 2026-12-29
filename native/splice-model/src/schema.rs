@@ -849,6 +849,8 @@ pub struct Clip {
     pub raw_settings: Option<RawSettings>,
     /// Clip audio effects.
     pub audio_fx: Option<AudioFx>,
+    /// Its sound taken apart, and the parts' levels ([`crate::separate`]).
+    pub separate: Option<crate::separate::Separate>,
     /// Channel mapping.
     pub channel_map: Option<ChannelMap>,
     /// Which audio stream of the source plays (an index, or `null` for the default).

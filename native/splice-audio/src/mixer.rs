@@ -3,9 +3,9 @@
 //! Signal flow (the reference's, `render_movie._audio_events` and `_program_bus`):
 //!
 //! ```text
-//! event:  source (at the output rate) → reverse → channels (mono, stereo, channel map, mono
-//!         track) → speed (WSOLA or varispeed) → clip effects → level × envelope → pan →
-//!         nested output-stage pans
+//! event:  source (at the output rate) → its separated parts at their levels → reverse →
+//!         channels (mono, stereo, channel map, mono track) → speed (WSOLA or varispeed) →
+//!         clip effects → level × envelope → pan → nested output-stage pans
 //! track:  Σ events → track effects (on the track's sum) → 5.1 route
 //! master: Σ tracks → master EQ, compressor and limiter → 5.1 fold-down → output layout
 //! ```
@@ -125,6 +125,74 @@ pub struct SpanReader {
     lo: i64,
     buf: [Vec<f32>; 2],
     raw: Vec<f32>,
+    parts: Option<Parts>,
+}
+
+/// The parts a source was taken apart into, mixed as their levels say: the source's own frame at the
+/// level of everything else, and each part at how far its level is from that. So with all of them at one
+/// level nothing of the parts is heard, and at 0 dB the sound is the source's, to the bit.
+struct Parts {
+    /// What [`SourceProvider::open_parts`] gives.
+    reader: Box<dyn SourceReader>,
+    /// Gains now and after the ramp, of each part and of everything else, and how long that takes yet.
+    gains: Vec<f32>,
+    to: Vec<f32>,
+    ramp: usize,
+    raw: Vec<f32>,
+}
+
+impl Parts {
+    fn new(reader: Box<dyn SourceReader>, gains: &[f32], channels: usize) -> Result<Parts, Error> {
+        let given = reader.channels();
+        if gains.is_empty() || given != (gains.len() - 1) * channels + 1 {
+            return Err(Error::Source(format!("a source's {} parts come in {given} channels", gains.len())));
+        }
+        Ok(Parts { reader, gains: gains.to_vec(), to: gains.to_vec(), ramp: 0, raw: Vec::new() })
+    }
+
+    /// Whether the source's frames are heard as they are.
+    fn silent(&self) -> bool {
+        self.ramp == 0 && self.gains.iter().all(|g| *g == 1.0)
+    }
+
+    /// Reads the parts of `frames` frames from media sample `first` on, unless they are not heard.
+    fn read(&mut self, first: i64, frames: usize) -> Result<(), Error> {
+        if self.silent() {
+            return Ok(());
+        }
+        self.raw.resize(frames * self.reader.channels(), 0.0);
+        if self.reader.position() != first {
+            self.reader.seek(first)?;
+        }
+        self.reader.read(&mut self.raw)
+    }
+
+    /// Frame `i` of those read, `own` in the source; the ramp goes on by one frame.
+    #[inline]
+    fn mix(&mut self, i: usize, own: (f32, f32)) -> (f32, f32) {
+        if self.silent() {
+            return own;
+        }
+        let wide = self.reader.channels();
+        let count = self.gains.len() - 1;
+        let channels = (wide - 1) / count.max(1);
+        let frame = &self.raw[i * wide..][..wide];
+        let (rest, there) = (self.gains[count], frame[wide - 1]);
+        let one = |own: f32, c: usize| {
+            let parts: f32 = (0..count).map(|p| (self.gains[p] - rest) * frame[p * channels + c]).sum();
+            own + there * ((rest - 1.0) * own + parts)
+        };
+        let mixed = (one(own.0, 0), one(own.1, channels - 1));
+        if self.ramp > 0 {
+            let left = self.ramp as f32;
+            self.gains.iter_mut().zip(&self.to).for_each(|(g, to)| *g += (to - *g) / left);
+            self.ramp -= 1;
+            if self.ramp == 0 {
+                self.gains.copy_from_slice(&self.to);
+            }
+        }
+        mixed
+    }
 }
 
 impl SpanReader {
@@ -157,20 +225,36 @@ impl SpanReader {
             lo: 0,
             buf: [Vec::new(), Vec::new()],
             raw: Vec::new(),
+            parts: None,
         })
+    }
+
+    /// The parts' levels from here on, over 10 ms. What was read of a reversed clip is up to a second
+    /// ahead of what is heard: it is read again.
+    fn set_levels(&mut self, gains: &[f32], rate: u32) {
+        let Some(p) = &mut self.parts else { return };
+        if p.to == gains || p.to.len() != gains.len() {
+            return;
+        }
+        p.to = gains.to_vec();
+        p.ramp = fade_samples(rate);
+        if self.reverse {
+            self.buf.iter_mut().for_each(Vec::clear);
+        }
     }
 
     fn hi(&self) -> i64 {
         self.lo + self.buf[0].len() as i64
     }
 
-    /// Converts one source frame to the event's channels.
+    /// Converts one source frame, `i` of those read, to the event's channels.
     #[inline]
-    fn convert(&self, frame: &[f32]) -> (f32, f32) {
+    fn convert(&mut self, i: usize, frame: &[f32]) -> (f32, f32) {
+        let own = self.fold.apply(frame);
+        let (l, r) = self.parts.as_mut().map_or(own, |p| p.mix(i, own));
         if self.fold.mono {
-            return (frame[0], frame[0]);
+            return (l, r);
         }
-        let (l, r) = self.fold.apply(frame);
         let (l, r) = match self.map {
             ChannelMap::Left => (l, l),
             ChannelMap::Right => (r, r),
@@ -192,9 +276,12 @@ impl SpanReader {
         }
         let mut raw = std::mem::take(&mut self.raw);
         self.reader.read(&mut raw[..n * ch])?;
+        if let Some(p) = &mut self.parts {
+            p.read(media_first, n)?;
+        }
         for i in 0..n {
             let src = if self.reverse { n - 1 - i } else { i };
-            let (l, r) = self.convert(&raw[src * ch..src * ch + ch]);
+            let (l, r) = self.convert(src, &raw[src * ch..src * ch + ch]);
             self.buf[0].push(l);
             if self.channels == 2 {
                 self.buf[1].push(r);
@@ -457,6 +544,9 @@ impl Mixer {
             let Some(at) = self.plan.events.iter().position(|e| Arc::ptr_eq(e, &a.ev)) else { continue };
             let new = plan.events[at].clone();
             let heard = self.tracks.get(&a.ev.track).map_or((1.0, 1.0), |t| t.applied);
+            if let (Some(span), Some((_, gains))) = (&mut a.span, &new.separate) {
+                span.set_levels(gains, rate);
+            }
             let (before, after) = new.fx.split();
             match &mut a.fx {
                 Some(fx) => fx.retune(before),
@@ -837,7 +927,13 @@ fn produce(
         } else {
             (time_to_sample(ev.source, rate), false)
         };
-        a.span = Some(SpanReader::new(reader, anchor, reverse, ev.mapping.clone(), ev.track_mono)?);
+        let mut span = SpanReader::new(reader, anchor, reverse, ev.mapping.clone(), ev.track_mono)?;
+        if let Some((into, gains)) = &ev.separate {
+            let channels = if span.fold.mono { 1 } else { 2 };
+            let parts = provider.open_parts(&ev.media, ev.stream, *into, channels, rate)?;
+            span.parts = parts.map(|r| Parts::new(r, gains, channels)).transpose()?;
+        }
+        a.span = Some(span);
     }
     let ch = a.span.as_ref().expect("opened above").channels;
     // The effects give sound that went in `late` samples before: what goes in now is that much on.

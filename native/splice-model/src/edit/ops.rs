@@ -990,6 +990,7 @@ pub(super) fn base_clip(
         denoise: None,
         raw_settings: None,
         audio_fx: None,
+        separate: None,
         channel_map: None,
         audio_stream: sel.audio_stream.clone().filter(|v| !v.is_null()),
         nested_sequence: item.nested_sequence.clone().filter(|v| !v.is_null()),
@@ -2267,6 +2268,7 @@ fn detach_audio(source: &mut Project, index: usize, ids: &mut Ids) -> Result<Cli
     picture.embedded_audio = Some(false);
     picture.link_group = Some(group);
     picture.pan = None;
+    picture.separate = None;
     picture.fade_in = None;
     picture.fade_out = None;
     picture.fade_clock = None;

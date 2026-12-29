@@ -832,6 +832,9 @@ fn make_event(
     if let Some(note) = splice_model::transition::not_carried(&Json::Object(clip.clone())) {
         report.note(format!("{label}: {note}"));
     }
+    if let Some(note) = splice_model::separate::not_carried(&Json::Object(clip.clone())) {
+        report.note(format!("{label}: {note}"));
+    }
     if let Some(note) = splice_model::denoise::not_carried(&Json::Object(clip.clone())) {
         report.note(format!("{label}: {note}"));
     }

@@ -385,6 +385,7 @@ pub fn clip_row(p: &ValidProject, c: &Clip) -> Value {
     has.extend(c.finish.as_ref().map(|_| "finish"));
     has.extend(c.denoise.as_ref().map(|_| "noise reduction"));
     has.extend(c.audio_fx.as_ref().map(|_| "sound effects"));
+    has.extend(c.separate.as_ref().map(|_| "separated sound"));
     if !has.is_empty() {
         v["has"] = json!(has);
     }

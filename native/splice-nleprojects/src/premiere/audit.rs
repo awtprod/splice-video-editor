@@ -185,6 +185,7 @@ fn on_screen(key: &str) -> Option<&'static str> {
         "finish" => "Its flip, lens correction, luma key, blur, sharpening, mosaic, glow, vignette, grain or shadow",
         "transitionStyle" => "The direction, soft edge or colour of its transition",
         "denoise" => "Its noise reduction",
+        "separate" => "The levels of its separated sound",
         "rawSettings" => "Its Camera RAW settings",
         "colorLabel" => "Its colour label",
         "multicamAngle" | "multicamAudioAngle" => "Its multicam angle",

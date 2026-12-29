@@ -31,6 +31,7 @@ pub mod migrate;
 pub mod paths;
 pub mod schema;
 pub mod secondary;
+pub mod separate;
 pub mod time;
 pub mod timecode;
 pub mod track;
