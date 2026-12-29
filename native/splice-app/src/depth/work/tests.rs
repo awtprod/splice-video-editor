@@ -38,12 +38,17 @@ struct More {
     black: std::ops::Range<usize>,
     /// These show the other place, without the board.
     other: std::ops::Range<usize>,
+    /// And these again.
+    others: std::ops::Range<usize>,
 }
 
 impl More {
     fn film(&self, dir: &Path) -> PathBuf {
         let path = dir.join("more.mov");
-        let there = |t: f64| self.cut.is_some_and(|c| t >= c as f64) || self.other.contains(&(t as usize));
+        let there = |t: f64| {
+            self.cut.is_some_and(|c| t >= c as f64)
+                || [&self.other, &self.others].iter().any(|r| r.contains(&(t as usize)))
+        };
         // (Shutter closed, so that a frame is of one place.)
         let at =
             |t: f64| if there(t) { [500.0 - 6.0 * t, 200.0, 1.0, 2.0] } else { [220.0 + 6.0 * t, 160.0, 1.0, 0.0] };
@@ -65,9 +70,8 @@ impl More {
             let (a, b) = (of.start, of.end);
             format!("drawbox=w=iw:h=ih:color={colour}:t=fill:enable='gte(n,{a})*lt(n,{b})'")
         };
-        let (a, b) = (self.other.start, self.other.end);
-        let board =
-            format!("drawbox=x=0:y=0:w=70:h=ih:color=0x0a500a:t=fill:enable='gte(n,{from})*(lt(n,{a})+gte(n,{b}))'");
+        let here = [&self.other, &self.others].map(|r| format!("(lt(n,{})+gte(n,{}))", r.start, r.end)).join("*");
+        let board = format!("drawbox=x=0:y=0:w=70:h=ih:color=0x0a500a:t=fill:enable='gte(n,{from})*{here}'");
         let [hand, again] =
             [&self.hand, &self.again].map(|r| whole(r, "0xa000a0").replace("drawbox=w=iw", "drawbox=x=580:w=60"));
         let all = [board, hand, again, whole(&self.white, "white"), whole(&self.black, "black")].join(",");
@@ -409,6 +413,24 @@ fn what_is_fitted_leaves_a_short_shot_as_it_is() {
     assert_eq!([14, 17].map(|n| lab.told(n)), inside);
 }
 
+/// The gap ends inside a short shot, whose later pictures get the scale of its first ones. The next short shot
+/// is another one, and keeps the scale it has.
+#[test]
+fn a_second_short_shot_in_what_is_fitted_keeps_its_scale() {
+    // (The hand comes when the later part begins: that is on another scale, all of it.)
+    let more = More { board: Some(0), hand: 14..30, other: 12..16, others: 21..24, ..More::default() };
+    let lab = Lab::new("depth-inside-twice", |d| more.film(d));
+    lab.end(&lab.start(4..7));
+    lab.end(&lab.start(14..28));
+    let (early, inside, second) = (lab.level(4..7), lab.level(14..16), lab.level(21..24));
+    let m = lab.start(4..28);
+    assert_eq!((lab.end(&m).frames, m.fitted().is_empty()), (7, false));
+    let first = lab.level(12..16);
+    assert!((first[0] - inside[0]).abs() > 10.0, "{first:?} {inside:?}");
+    assert_eq!(lab.level(21..24), second);
+    [7..12, 16..21, 24..28].into_iter().for_each(|r| close(lab.level(r), early));
+}
+
 /// A few pictures of another place in the middle of a shot: how far away things are there is their own to
 /// say, and the shot goes on behind them on its scale. However it was worked out: at once, stopped among
 /// them, from the end on, or with the gap filled last.
@@ -495,11 +517,13 @@ fn a_film_is_worked_out_by_one_at_a_time() {
     let two = lab.start(14..30);
     let three = lab.start(8..14);
     three.stop();
+    let same = lab.start(0..8);
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!((two.take(), two.progress().0), (None, 0));
     assert!(lab.end(&three).stopped, "it can be stopped while it waits");
     go.send(()).unwrap();
     lab.end(&one);
+    assert_eq!(lab.end(&same).frames, 0, "the first has done all of it meanwhile");
     lab.end(&two);
     lab.end(&lab.start(0..30));
     close(lab.level(0..30), lab.told(0));

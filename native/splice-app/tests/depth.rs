@@ -75,9 +75,21 @@ fn maker(_: Kind) -> Maker {
                 let data = Data::Depth(rgb.data.chunks(3).enumerate().map(of).collect());
                 w.put(n as u64, frames.span(n), &Map { width: 160, height: 90, data })?;
             }
-            if a.mask.softness == Some(7.0) {
-                let (from, to) = (frames.span(first).from, frames.span(last).to);
-                c.fitted(Span { from, to });
+            let part = |a: usize, b: usize| Span { from: frames.span(a).from, to: frames.span(b).to };
+            // (7: one gap was filled. 8: two were. 9: one was, and there is more to do. 10: only the end was.)
+            match a.mask.softness.unwrap_or(0.0) as u32 {
+                7 => c.fitted(part(first, last)),
+                8 => [part(first, first + 9), part(first + 12, last)].into_iter().for_each(|s| c.fitted(s)),
+                9 => {
+                    c.fitted(part(first, last));
+                    while c.step(1, 2) == Go::On {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    w.forget()?;
+                    return Err(splice_engine::maps::CANCELLED.into());
+                }
+                10 => c.fitted(part(last - 5, last)),
+                _ => {}
             }
             Ok(Made { id: of.id(), source: a.shows.range(), frames: w.written(), stopped })
         });
@@ -543,6 +555,86 @@ fn every_clip_whose_distances_were_fitted_says_so() {
     // A clip whose mask takes everything has nothing to look at.
     set(h.state_mut(), &half, &|m| m.far = None);
     assert!(!says(&mut h, &half));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Who is told of it, and who is not: by the end of the run, and in the rows.
+#[test]
+fn only_clips_whose_distances_were_fitted_say_so() {
+    let _serial = serial();
+    let Some((mut app, rs, one, dir)) = opened("depth-fitted-whom") else { return };
+    with_model(&app);
+    let media = app.doc.project().clip(&one).unwrap().media_id.clone().unwrap();
+    (0..2).for_each(|_| {
+        _ = common::stand::call(&mut app, "add_clip", json!({ "media": media.as_str(), "mode": "append" }))
+    });
+    let [begin, bare] = [1, 2].map(|i| ClipId::from(clips(&app, "V1")[i].as_str()));
+    let set = |h: &mut App, clip: &ClipId, change: &dyn Fn(&mut Mask)| {
+        let mut m = Target::Mask(0).of(h.state().doc.project().clip(clip).unwrap()).cloned();
+        change(m.get_or_insert_with(|| new_mask("depth")));
+        let fx = Effects { masks: Some(m.into_iter().collect()), ..Default::default() };
+        let fx = ClipFx { effects: Some(fx), ..Default::default() };
+        h.state_mut().run(Command::SetFx(clip.clone(), Box::new(fx))).unwrap();
+    };
+    let mut h = harness(app, Some(rs), [1600.0, 1500.0]);
+    settle(&mut h);
+    let start = |h: &mut App, clip: &ClipId| {
+        h.state_mut().run(Command::Map(MapEdit::Make(clip.clone(), Target::Mask(0)))).unwrap();
+    };
+    let end = |h: &mut App| {
+        step_until(h, "the analysis", |a| a.map_progress().is_none());
+        settle(h);
+    };
+    let says = |h: &App, clip: &ClipId| {
+        let p = h.state().doc.project();
+        h.state().map_is_fitted(p, p.clip(clip).unwrap(), Target::Mask(0))
+    };
+    set(&mut h, &one, &|_| ());
+    start(&mut h, &one);
+    end(&mut h);
+    // The second clip shows the first quarter second of the film.
+    let rate = h.state().doc.project().frame_rate;
+    let start_of = h.state().doc.project().clip(&begin).unwrap().start;
+    run(&mut h, Command::Razor { id: begin.clone(), at: start_of + rate.frames(6), linked: false });
+    let map = mask(&h, &one, Target::Mask(0)).map;
+    set(&mut h, &begin, &|m| m.map = map.clone());
+
+    // Cancelled: what was fitted is taken back, and nobody has to look.
+    set(&mut h, &one, &|m| m.softness = Some(9.0));
+    start(&mut h, &one);
+    step_until(&mut h, "the fitting", |a| {
+        let p = a.doc.project();
+        a.map_is_fitted(p, p.clip(&one).unwrap(), Target::Mask(0))
+    });
+    h.state_mut().run(Command::Map(MapEdit::Cancel)).unwrap();
+    end(&mut h);
+    assert!(!says(&h, &one) && !says(&h, &begin) && !status(&h).contains(FITTED), "{}", status(&h));
+
+    // Only the last frames of the film: a clip that shows the first ones has nothing to look at.
+    set(&mut h, &one, &|m| m.softness = Some(10.0));
+    start(&mut h, &one);
+    end(&mut h);
+    assert!(says(&h, &one) && !says(&h, &begin));
+    let said = status(&h);
+    assert!(said.contains("walk.mov at 0:00.0") && !said.contains("0:01.0"), "{said}");
+
+    // Two parts at once, and each clip is named once.
+    set(&mut h, &one, &|m| m.softness = Some(8.0));
+    start(&mut h, &one);
+    end(&mut h);
+    assert!(says(&h, &one) && says(&h, &begin));
+    let said = status(&h);
+    assert_eq!([said.matches("at 0:00.0").count(), said.matches("at 0:01.0").count()], [1, 1], "{said}");
+
+    // Masked after it, with the distances that the first has: they were set on the scale of now.
+    set(&mut h, &bare, &|m| m.map = map.clone());
+    assert!(!says(&h, &bare), "it was there, without a mask");
+    common::stand::call(h.state_mut(), "add_clip", json!({ "media": media.as_str(), "mode": "append" }));
+    let new = ClipId::from(clips(h.state(), "V1").last().unwrap().as_str());
+    set(&mut h, &new, &|_| ());
+    start(&mut h, &new);
+    end(&mut h);
+    assert!(mask(&h, &new, Target::Mask(0)).map.is_some() && !says(&h, &new) && says(&h, &one));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

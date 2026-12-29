@@ -401,6 +401,60 @@ fn what_a_map_hides_is_as_unreadable_as_with_the_plain_blur() {
     }
 }
 
+/// Nor is it in small parts of a large writing, where the blur has little to go by: the largest rest of the
+/// writing in them, against the plain blur.
+#[test]
+fn small_parts_that_a_map_hides_keep_nothing_of_a_large_writing() {
+    let Some(mut ctx) = ctx() else { return };
+    for (blur, pixels) in [(0.04, 2.0), (0.08, 4.0)] {
+        for (across, wave) in [2.5, 3.0, 3.5, 4.0].into_iter().flat_map(|a| [2.0, 3.0, 4.0, 5.0].map(|w| (a, w))) {
+            // One in each square, nowhere at the same place of the writing.
+            let square = 16.0 * f64::max(1.0, pixels / 3.0);
+            let takes = move |x: f64, y: f64| {
+                let to = |v: f64| v.rem_euclid(square) - square / 2.0;
+                to(x).hypot(to(y)) < across * pixels / 2.0
+            };
+            let half = wave * pixels / 2.0;
+            let lit =
+                move |x: f64, y: f64| ((x + 0.3) / half).floor().rem_euclid(2.0) != (y / half).floor().rem_euclid(2.0);
+            let writing = |other: bool| move |x: f64, y: f64| if lit(x, y) != other { 220 } else { 60 };
+            let mut largest = |window: &dyn Fn() -> Option<Mask>| {
+                let [a, b] = [false, true].map(|other| blurred(&mut ctx, &writing(other), window(), blur));
+                let hidden = (0..W * H).filter(|i| takes(middle(*i).0, middle(*i).1));
+                hidden.map(|i| (a[i as usize] - b[i as usize]).abs()).fold(0.0, f32::max) / 0.73
+            };
+            let (now, plain) = (largest(&|| taking(&takes)), largest(&|| None));
+            assert!(now < plain + 0.05, "{across} blurs of {blur}, waves of {wave}: {now} of it is left, not {plain}");
+        }
+    }
+}
+
+/// A blur round a thing, by a selection turned round and only in part opaque: what is taken least counts as left out.
+#[test]
+fn a_thin_selection_that_is_turned_round_does_not_glow() {
+    let Some(mut ctx) = ctx() else { return };
+    let away = |i: u32| (middle(i).0 - 48.0).hypot(middle(i).1 - 27.0);
+    ctx.frame = Uploader::new()
+        .upload(&ctx.gpu, &grey((0..W * H).map(|i| if away(i) < 12.0 { 240 } else { 40 }).collect()))
+        .unwrap();
+    let disc = taking(&|x, y| (x - 48.0).hypot(y - 27.0) < 12.0).map(|m| Mask { opacity: 0.4, ..m });
+    let one = Secondary {
+        qualifier: None,
+        window: disc,
+        invert: true,
+        correction: Correction::NEUTRAL,
+        mosaic: 0.0,
+        blur: 0.08,
+    };
+    let secondaries = Some(Arc::new(Secondaries { list: vec![one], ..Default::default() }));
+    let chain = Arc::new(ColourChain { clamp: true, ..Default::default() });
+    let got = ctx
+        .draw(1, |l| l.colour = Some(LayerColour { chain: chain.clone(), mix: 0.0, secondaries: secondaries.clone() }));
+    let ground = (0..W * H).filter(|i| away(*i) >= 12.0);
+    let glow = ground.map(|i| (got[i as usize][0] - got[0][0]).abs()).fold(0.0, f32::max);
+    assert!(glow < 0.01, "brighter by {glow} beside it");
+}
+
 /// A drawn window's blur is the plain one, to the bit.
 #[test]
 fn a_drawn_window_blurs_as_if_everything_were_blurred() {

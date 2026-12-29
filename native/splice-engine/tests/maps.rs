@@ -1341,6 +1341,60 @@ fn depth_beside_a_magic_mask_does_not_keep_an_export_from_asking() {
     assert!(hidden(20) > 500, "a mosaic on the green disc");
     assert_eq!(hidden(40), 0, "and none when it is not green");
     assert_eq!(asks(&p), 18);
+    let between = json!({"id": 3, "correction": {"exposure": 0.1}});
+    assert_eq!(asks(&corrections(json!([green, between, by_colour]))), 18, "nor with another one between them");
     // (Above it in the list it does not see the green.)
     assert_eq!(asks(&corrections(json!([by_colour, green]))), 0);
+}
+
+/// Another window fits the depths while this one exports: every frame is made from what was there when the export
+/// began, and the monitor shows the new ones. Where the old ones are taken away the export ends.
+#[test]
+fn an_export_keeps_to_what_was_there_when_it_began() {
+    let Some(gpu) = common::gpu() else { return };
+    let f = Film::new("maps-export-began");
+    let p = f.project(masks(json!([f.mask(Kind::Depth)])));
+    let mut e = f.engine(&gpu);
+    // Everything is far away: the mask takes nothing.
+    let (root, about) = (f.maps.root().to_path_buf(), f.about(Kind::Depth));
+    let fit = move || {
+        let mut to = Maps::new(&root).write(&about).unwrap();
+        let mut all = to.apart().unwrap();
+        for n in 0..FRAMES {
+            let old = map(Kind::Depth, n);
+            let Data::Depth(d) = &old.data else { panic!("not a depth") };
+            let data = Data::Depth(d.iter().map(|_| depth_value(90.0)).collect());
+            all.put(n as u64, span(n), &Map { data, ..old }).unwrap();
+        }
+        to.join(all).unwrap();
+        to
+    };
+    // The frames it writes, and what the same engine shows after it.
+    let mut export = |name: &str, then: Box<dyn FnOnce()>| {
+        let mut then = Some(then);
+        let progress = move |n, _| {
+            if let Some(then) = then.take_if(|_| n == 8) {
+                then();
+                // (A look at the folder is good for a second.)
+                std::thread::sleep(std::time::Duration::from_millis(1100));
+            }
+            splice_engine::ExportControl::Continue
+        };
+        let codec = splice_engine::encode::VideoCodec::parse("ffv1_444").unwrap();
+        let options = ExportOptions { progress: Some(Box::new(progress)), ..ExportOptions::picture(codec) };
+        let out = f.dir.join(format!("{name}.mkv"));
+        splice_engine::export::export(&mut e, &gpu, &p, &out, options).map_err(|e| e.to_string())?;
+        let sums = tm::ffmpeg_output(&["-i", &out.display().to_string(), "-f", "framemd5", "-"]);
+        let shown = many(&draw_as(&mut e, &gpu, &p, 20, Strictness::Monitor).unwrap(), orange);
+        Ok::<_, String>((String::from_utf8(sums).unwrap(), shown))
+    };
+    let (alone, shown) = export("alone", Box::new(|| ())).unwrap();
+    assert!(shown > 100 && alone.lines().filter(|l| !l.starts_with('#')).count() == 48, "{shown}: {alone}");
+    let again = fit.clone();
+    let (beside, shown) = export("beside", Box::new(move || drop(again()))).unwrap();
+    assert!(beside == alone, "some of its frames are made from the new ones");
+    assert_eq!(shown, 0, "the monitor");
+    let made = fit();
+    let refused = export("taken-back", Box::new(move || made.forget().unwrap())).unwrap_err();
+    assert!(refused.contains(LACKS) && !f.dir.join("taken-back.mkv").exists(), "{refused}");
 }

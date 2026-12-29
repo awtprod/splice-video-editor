@@ -723,6 +723,17 @@ mod tests {
     }
 
     #[test]
+    fn a_flash_that_burns_half_of_a_picture_out_is_no_other_place() {
+        let look = |rgb: &[u8]| Look::of(rgb, W as u32, H as u32);
+        let here = look(&picture(0, 1.0, 0.0));
+        let flash = look(&picture(1, 9.0, 0.0));
+        let like = Motion::found(&flash.light, &here.light).1;
+        assert!(flash.burnt > 0.5 && flash.burnt < 0.95 && like < 0.6 && !flash.is_nothing(), "{} {like}", flash.burnt);
+        assert!(here.drowned(&flash));
+        assert!(!here.drowned(&look(&picture(1, 1.0, 5000.0))));
+    }
+
+    #[test]
     fn depths_that_were_worked_out_apart_are_put_on_one_scale() {
         let (w, h) = (W as u32, H as u32);
         let of = |t: usize, shot| truth(t).iter().map(|d| percent(*d, shot)).collect::<Vec<_>>();
