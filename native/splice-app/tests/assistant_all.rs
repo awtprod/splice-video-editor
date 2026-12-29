@@ -15,8 +15,10 @@ use serde_json::{Value, json};
 use splice_app::app::SpliceApp;
 use splice_app::commands::Command;
 use splice_app::dialogs::Dialog;
+use splice_app::keymap::Action;
 use splice_app::queue::State;
 use splice_model::ClipId;
+use splice_model::track::Target;
 
 type App = Harness<'static, SpliceApp>;
 
@@ -314,6 +316,142 @@ fn a_mask_is_made_to_follow_a_thing() {
     let (from, to) = track.spans()[0];
     assert!((to - from).as_secs_f64() > 1.0, "{held}");
     assert!(held.contains("Tracked mask 1 over 48 frames"), "{held}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A title goes along with a thing: a mask that is off is tracked on it, which hides nothing, and the
+/// title follows that. All of it is one step.
+#[test]
+fn a_title_goes_along_with_a_thing_and_nothing_is_hidden() {
+    let dir = common::scratch("all-follow");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let rate = splice_model::FrameRate::new(24, 1).unwrap();
+    app.run(Command::NewProject { name: "Following".into(), width: 640, height: 360, rate }).unwrap();
+    let film = dir.join("moving.mp4");
+    let scene = splice_testmedia::Moving { thing: &|t| [120.0 + 7.0 * t, 150.0 + t, 1.0, 0.0], ..Default::default() };
+    splice_testmedia::moving(&film, &scene, &["-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p"]);
+    app.run(Command::Import(vec![film.clone()])).unwrap();
+    common::wait_probes(&mut app);
+    let media = common::media_id(&app, &film);
+    common::stand::call(&mut app, "add_clip", json!({ "media": media.as_str(), "mode": "append" }));
+    let clip = clips(&app, "V1")[0].clone();
+    let title = common::stand::call(&mut app, "add_title", json!({ "text": "Balloon", "at": 0.0, "length": 2.0 }));
+    let title = title["clips"][0]["id"].as_str().unwrap().to_string();
+    app.run(Command::Seek(splice_model::Time::ZERO)).unwrap();
+    app.doc.editor.end_joined();
+    let before = app.doc.project().clone();
+    let mask = json!([{ "shape": "ellipse", "x": 18.8, "y": 41.8, "width": 16.0, "height": 28.0, "enabled": false }]);
+    let stand = Stand::start(
+        Form::Claude,
+        script(vec![
+            ("follow_track", json!({ "clip": title, "to": clip })),
+            ("set_effects", json!({ "clips": [clip], "changes": { "effects": { "masks": mask } } })),
+            ("track_motion", json!({ "clip": clip, "mask": 0, "at": 0.0, "way": "forward" })),
+            ("follow_track", json!({ "clip": title, "to": clip, "to_mask": 0, "size": true, "turn": false })),
+        ]),
+    );
+    talk_to(&mut app, &stand, Form::Claude);
+    let mut h = harness(app, Some(rs), SIZE);
+    let asked = asks(&mut h, "let the title follow the balloon");
+    assert!(asked.iter().any(|q| q.contains("Let “Balloon” follow the track of mask 1 of “moving.mp4”")), "{asked:?}");
+    let (none, failed) = told(&stand, 0, 0);
+    assert!(failed && none.contains("use track_motion first"), "{none}");
+    (1..4).for_each(|n| drop(did(&stand, n, 0)));
+    let p = h.state().doc.project();
+    let f = p.clip(&ClipId::from(title.as_str())).unwrap().follow.clone().expect("it follows");
+    assert_eq!((f.clip.as_str(), f.target(), f.scale == Some(true)), (clip.as_str(), Target::Mask(0), true));
+    let c = p.clip(&ClipId::from(clip.as_str())).unwrap();
+    assert_eq!(Target::Mask(0).of(c).unwrap().enabled, Some(false), "nothing of the film is hidden");
+    h.state_mut().run(Command::Action(Action::Undo)).unwrap();
+    assert_eq!(*h.state().doc.project(), before, "one step");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Pictures go into a folder of their own, with the sequence's timecode in them; what is left in
+/// the queue from last time is made or taken off when the user says so to that, also where other
+/// changes are made at once.
+#[test]
+fn pictures_are_made_and_what_was_left_in_the_queue_is_asked_about() {
+    let dir = common::scratch("all-pictures");
+    let Some((mut app, _)) = gpu_app(&dir) else { return };
+    let media = common::media(&dir);
+    let cut = |app: &mut SpliceApp| {
+        app.run(Command::Import(vec![media.prores.clone()])).expect("import");
+        common::wait_probes(app);
+        let id = common::media_id(app, &media.prores);
+        common::stand::call(app, "add_clip", json!({ "media": id.as_str(), "mode": "append" }));
+    };
+    let rate = splice_model::FrameRate::new(24, 1).unwrap();
+    app.run(Command::NewProject { name: "last week".into(), width: 640, height: 360, rate }).unwrap();
+    cut(&mut app);
+    saved(&mut app, &dir.join("last week.splice"));
+    for name in ["one", "two", "three"] {
+        app.queue_export(splice_app::export::ExportSettings::new(name, &dir)).unwrap();
+    }
+    app.on_exit();
+    drop(app);
+
+    let Some((mut app, rs)) = common::gui::gpu_app_started(&dir, false) else { return };
+    app.run(Command::NewProject { name: "x".into(), width: 640, height: 360, rate }).unwrap();
+    cut(&mut app);
+    saved(&mut app, &dir.join("film.splice"));
+    std::fs::create_dir_all(dir.join("frames")).unwrap();
+    let queue = |a: Value| ("render_queue", a);
+    let pictures = json!({ "format": "dpx", "path": dir.join("frames").join(""), "range": "marks" });
+    let mut said = script(vec![
+        ("get_project", json!({})),
+        ("set_sequence", json!({ "start_timecode": "10:00:00:00" })),
+        ("set_marks", json!({ "in": 0.5, "out": 0.75 })),
+        ("export_video", json!({ "format": "png", "path": dir.join("x"), "loudness": -14.0 })),
+        ("export_video", json!({ "format": "exr", "path": dir.join("x"), "color": "hdr_pq" })),
+        ("export_video", pictures),
+    ]);
+    let after = said.len();
+    said.extend(script(vec![
+        queue(json!({ "action": "remove" })),
+        queue(json!({ "action": "remove", "export": 2 })),
+        queue(json!({ "action": "start" })),
+    ]));
+    let stand = Stand::start(Form::Claude, said);
+    talk_to(&mut app, &stand, Form::Claude);
+    app.prefs.assistant.at_once = true;
+    let mut h = harness(app, Some(rs), SIZE);
+    step_until(&mut h, "what was left", |a| a.queue.jobs.len() == 3);
+    let asked = asks(&mut h, "as DPX pictures, please");
+    let folder = dir.join("frames 2");
+    let question =
+        format!("Export the marked part as {} into the new folder {}", "DPX 10-bit pictures", folder.display());
+    assert!(asked.contains(&question), "{asked:?}");
+    let left = did(&stand, 0, 0);
+    assert_eq!(left.matches("left from last time, not started").count(), 3, "{left}");
+    assert!(told(&stand, 3, 0).0.contains("Pictures have no sound"), "{:?}", told(&stand, 3, 0));
+    assert!(told(&stand, 4, 0).0.contains("Rec. 709"), "{:?}", told(&stand, 4, 0));
+    assert!(did(&stand, 5, 0).contains("newFolderInTheRenderQueue"), "{}", did(&stand, 5, 0));
+    step_until(&mut h, "the pictures", |a| a.queue.unfinished() == 0);
+    let mut files: Vec<_> = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.path()).collect();
+    files.sort();
+    assert_eq!(files.len(), 6, "{files:?}");
+    // (In the television's header: 10:00:00:12, two digits to a byte.)
+    let first = std::fs::read(&files[0]).unwrap();
+    let big = first.starts_with(b"SDPX");
+    let code: [u8; 4] = first[1920..1924].try_into().unwrap();
+    assert_eq!(if big { u32::from_be_bytes(code) } else { u32::from_le_bytes(code) }, 0x1000_0012);
+
+    let asked = asks(&mut h, "tidy the queue: not the second, and make the others");
+    let at = |n: &str| dir.join(format!("{n}.mov")).display().to_string();
+    let was = "(left from last time, of “last week” as it was then)";
+    assert_eq!(
+        asked,
+        [
+            format!("Take off the render queue, not made: {} {was}", at("two")),
+            format!("Export {} {was}, {} {was}", at("one"), at("three")),
+        ]
+    );
+    let gone = did(&stand, after, 0);
+    assert_eq!(gone.matches("left from last time").count(), 3, "only what is made: {gone}");
+    assert!(!gone.contains("frames"), "{gone}");
+    step_until(&mut h, "the two", |a| a.queue.unfinished() == 0);
+    assert!(dir.join("one.mov").is_file() && dir.join("three.mov").is_file() && !dir.join("two.mov").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -109,7 +109,7 @@ impl Film<'_> {
         let path = splice_model::track::Samples::new(&frames.map(sample).collect::<Vec<_>>()).unwrap();
         let runs = vec![splice_model::track::Run { anchor: [0.5; 2], path }];
         let file = track::print(&self.path).unwrap();
-        Track { file, scale: None, rotation: None, runs, moved: None, extra: Default::default() }
+        Track { file, scale: None, rotation: None, runs, moved: None, id: None, extra: Default::default() }
     }
 
     /// The frames of the file a track's parts are of.
@@ -993,6 +993,7 @@ fn an_old_track_does_not_go_on_where_the_thing_was_lost() {
             })
             .collect(),
         moved: None,
+        id: None,
         extra: Default::default(),
     };
     let spans = |t: &Track| f.spans(t);

@@ -579,6 +579,8 @@ pub struct Mask {
     pub softness: Option<f64>,
     /// `subject`: where the user clicked on it, at most [`crate::maps::MAX_CLICKS`].
     pub clicks: Option<Vec<crate::maps::Click>>,
+    /// Another clip's track it goes along with ([`crate::follow`]); then it has none itself.
+    pub follow: Option<crate::follow::Follow>,
     /// Unknown fields.
     #[serde(flatten)]
     pub extra: Extra,
@@ -856,6 +858,8 @@ pub struct Clip {
     pub finish: Option<crate::finish::Finish>,
     /// Noise reduction ([`crate::denoise`]).
     pub denoise: Option<crate::denoise::Denoise>,
+    /// Another clip's track it goes along with ([`crate::follow`]).
+    pub follow: Option<crate::follow::Follow>,
     /// Camera RAW decode settings.
     pub raw_settings: Option<RawSettings>,
     /// Clip audio effects.

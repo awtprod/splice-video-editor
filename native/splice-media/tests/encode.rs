@@ -157,7 +157,7 @@ fn codecs_refuse_containers_that_cannot_hold_them_and_odd_sizes() {
 }
 
 #[test]
-fn hardware_h264_and_hevc_where_a_device_opens() {
+fn hardware_h264_hevc_and_av1_where_a_device_opens() {
     let dir = tm::scratch("encode-hardware");
     let require = std::env::var_os("SPLICE_TEST_HW_ENCODE").is_some();
     if cfg!(windows) {
@@ -165,9 +165,15 @@ fn hardware_h264_and_hevc_where_a_device_opens() {
         let s = EncodeSettings::new(VideoCodec::parse("h264").unwrap(), Container::Mp4, W, H, FrameRate::FPS_29_97);
         assert!(Encoder::create(dir.join("always.mp4"), s, None).is_ok(), "no H.264 encoder on Windows");
     }
-    for (preset, profile, pix_fmt) in
-        [("h264", "High", "yuv420p"), ("hevc", "Main", "yuv420p"), ("hevc_10bit", "Main 10", "yuv420p10le")]
-    {
+    for (preset, profile, pix_fmt) in [
+        ("h264", "High", "yuv420p"),
+        ("hevc", "Main", "yuv420p"),
+        ("hevc_10bit", "Main 10", "yuv420p10le"),
+        ("av1", "Main", "yuv420p"),
+        ("av1_10bit", "Main", "yuv420p10le"),
+    ] {
+        // (Graphics hardware that encodes AV1 is newer than most: it is never required.)
+        let require = require && !preset.starts_with("av1");
         let codec = VideoCodec::parse(preset).unwrap();
         let path = dir.join(format!("{preset}.mp4"));
         let mut s = EncodeSettings::new(codec, Container::Mp4, W, H, FrameRate::FPS_29_97);
@@ -202,7 +208,7 @@ fn hardware_h264_and_hevc_where_a_device_opens() {
         let p = probe(&path);
         let v = p["streams"].as_array().unwrap().iter().find(|s| s["codec_type"] == "video").unwrap();
         eprintln!("{preset}: {name}, {} bytes, {}", report.bytes, v["profile"]);
-        assert_eq!(v["codec_name"], if preset == "h264" { "h264" } else { "hevc" }, "{preset}");
+        assert_eq!(v["codec_name"], preset.split('_').next().unwrap(), "{preset}");
         // Profiles, formats, tags and exact frame counts are checked where they were verified
         // (VAAPI); Media Foundation, AMF and NVENC choose their own and are only read back.
         let d = VideoDecoder::open(&path, &VideoOptions::default()).unwrap();

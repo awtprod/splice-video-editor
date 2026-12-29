@@ -18,7 +18,7 @@ use splice_app::document::Document;
 use splice_app::keymap::Action;
 use splice_model::edit::curves;
 use splice_model::migrate::{ImportOptions, import_reference};
-use splice_model::schema::{Clip, ClipKind, Project, TrackRef};
+use splice_model::schema::{Clip, ClipKind, Project, TrackRef, Transition};
 use splice_model::{Time, ValidProject};
 use splice_speech::Word;
 use splice_speech::store::{Content, Store, Transcript};
@@ -90,6 +90,16 @@ fn transcript(d: &mut Dice) -> Transcript {
     t
 }
 
+const TRANSITIONS: [(&str, Option<&str>); 7] = [
+    ("dissolve", None),
+    ("fade", None),
+    ("wipe", Some("iris")),
+    ("wipe", Some("clock")),
+    ("wipe", Some("push")),
+    ("dissolve", Some("whip")),
+    ("dissolve", Some("zoom")),
+];
+
 struct Make<'a> {
     d: &'a mut Dice,
     fps: f64,
@@ -104,6 +114,7 @@ impl Make<'_> {
     /// Clips one after another on V`track` and A`track`, mostly picture and sound linked.
     fn row(&mut self, out: &mut Vec<Value>, track: i64, end: f64, of: &[usize], plain: bool) {
         let mut at = if self.d.percent(30) { self.d.from(0.0, 4.0) } else { 0.0 };
+        let mut close = false;
         while at < end {
             let (start, long) = (self.on_frame(at), self.d.from(0.6, 9.0));
             let long = self.on_frame(long);
@@ -154,6 +165,19 @@ impl Make<'_> {
                     }
                 }
             }
+            if close && both[0]["type"] == "video" && self.d.percent(45) {
+                let (kind, motion) = TRANSITIONS[self.d.below(TRANSITIONS.len())];
+                let drawn = self.d.from(0.2, 1.4);
+                let whole = self.on_frame(drawn).max(2.0 / self.fps);
+                let part = [0.0, 0.5, 1.0][self.d.below(3)];
+                let before = self.on_frame(whole * part);
+                both[0]["transition"] = json!(kind);
+                both[0]["transitionDuration"] = json!(whole);
+                both[0]["transitionBefore"] = json!(before);
+                if let Some(motion) = motion {
+                    both[0]["transitionStyle"] = json!({ "motion": motion });
+                }
+            }
             if both.len() == 2 && self.d.percent(85) {
                 both.iter_mut().for_each(|c| c["linkGroup"] = json!(format!("g{n}")));
             }
@@ -161,7 +185,8 @@ impl Make<'_> {
                 both.iter_mut().for_each(|c| c["enabled"] = json!(false));
             }
             out.extend(both);
-            at = start + long + if self.d.percent(25) { self.d.from(0.1, 3.0) } else { 0.0 };
+            close = !self.d.percent(25);
+            at = start + long + if close { 0.0 } else { self.d.from(0.1, 3.0) };
         }
     }
 }
@@ -301,6 +326,13 @@ fn anchor(c: &Clip) -> Option<f64> {
     even.then(|| c.start.as_secs_f64() - c.source_in.as_secs_f64() / c.speed())
 }
 
+/// Into which clips that stay a transition went, by their tracks.
+fn transitions_gone(before: &Project, after: &Project) -> Vec<TrackRef> {
+    let has = |c: &Clip| c.transition_kind() != Transition::None;
+    let gone = |c: &&std::sync::Arc<Clip>| has(c) && after.clip(&c.id).is_some_and(|c| !has(c));
+    before.clips.iter().filter(gone).map(|c| c.track).collect()
+}
+
 /// Picture and sound that are linked.
 fn pairs(p: &Project) -> Vec<(&Clip, &Clip)> {
     let of = |kind| p.clips.iter().map(|c| &**c).filter(move |c| c.kind == kind && c.link_group.is_some());
@@ -412,9 +444,25 @@ fn look(
 
 #[test]
 fn what_is_told_is_what_goes_on_any_timeline() {
+    what_is_told_is_what_goes(9);
+}
+
+/// (It begins with a pause that starts right at a cut with a transition into the next clip.)
+#[test]
+fn a_transition_beside_a_pause_stays_on_any_timeline() {
+    what_is_told_is_what_goes(33);
+}
+
+/// (It begins with one that ends right at the cut, of which nothing is to be left.)
+#[test]
+fn a_transition_at_the_edge_of_a_pause_stays_on_any_timeline() {
+    what_is_told_is_what_goes(123);
+}
+
+fn what_is_told_is_what_goes(seed: u64) {
     let number = |name: &str, or: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
-    let (seed, rounds) = (number("SPLICE_SEED", 9), number("SPLICE_ROUNDS", 60));
-    let dir = common::scratch("speech-random");
+    let (seed, rounds) = (number("SPLICE_SEED", seed), number("SPLICE_ROUNDS", 60));
+    let dir = common::scratch(&format!("speech-random-{seed}"));
     let mut d = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let files: Vec<PathBuf> = FILES.iter().map(|n| dir.join(n)).collect();
     for f in &files {
@@ -426,7 +474,7 @@ fn what_is_told_is_what_goes_on_any_timeline() {
     }
     let mut app = common::app(&dir);
     let (mut did, mut refused) = (BTreeMap::<&str, usize>::new(), BTreeMap::<&str, usize>::new());
-    let mut round = 0;
+    let (mut round, mut named) = (0, 0);
     while round < rounds {
         let Some(p) = project(&mut d, &dir) else { continue };
         round += 1;
@@ -453,7 +501,7 @@ fn what_is_told_is_what_goes_on_any_timeline() {
             // (A mark is on the sequence.)
             let marks = before.marks.as_ref().filter(|_| what == "extract").and_then(|m| m.mark_in.zip(m.mark_out));
             let mut cuts = vec![marks.map_or((from, to), |m| (m.0.as_secs_f64(), m.1.as_secs_f64()))];
-            let mut asked = None;
+            let (mut asked, mut sounds) = (None, false);
             let answer = match what {
                 "remove_fillers" => {
                     asked = Some(Asked { words: |w, _| ["um,", "uh,"].contains(&w), beside: 0.65, others: false });
@@ -483,7 +531,10 @@ fn what_is_told_is_what_goes_on_any_timeline() {
                 }
                 "shorten_pauses" => {
                     asked = Some(Asked { words: |_, _| false, beside: f64::INFINITY, others: false });
-                    call(&mut app, what, &json!({ "longer_than": 0.6, "to": 0.3, "with_sounds": d.percent(50) }))
+                    sounds = d.percent(50);
+                    // (With nothing left of a pause, the cut is right at the edge.)
+                    let to = if round % 2 == 0 { 0.3 } else { 0.0 };
+                    call(&mut app, what, &json!({ "longer_than": 0.6, "to": to, "with_sounds": sounds }))
                 }
                 "remove_ranges" => {
                     call(&mut app, what, &json!({ "ranges": [{ "from": from, "to": to }], "ripple": true }))
@@ -507,13 +558,23 @@ fn what_is_told_is_what_goes_on_any_timeline() {
             {
                 panic!("{e}\n{}", place());
             }
+            // A transition goes only with what was asked for, and is named.
+            let gone = transitions_gone(&before, app.doc.project());
+            if let Some(a) = answer.as_ref().ok().filter(|_| !["remove_ranges", "extract"].contains(&what)) {
+                let unasked = what == "remove_fillers" || what == "shorten_pauses" && !sounds;
+                assert!(gone.is_empty() || !unasked, "{gone:?}\n{}", place());
+                let told = went(a).matches("the transition “").count();
+                assert!(told >= gone.len(), "{gone:?}\n{}", place());
+                named += gone.len();
+            }
             assert_eq!(app.doc.editor.undo_depth(), depth + 1, "{}", place());
             app.doc.editor.end_joined();
             app.run(Command::Action(Action::Undo)).unwrap();
             assert_eq!(before.to_project(), app.doc.project().to_project(), "{}", place());
         }
     }
-    println!("done {did:?}, refused {refused:?}");
+    println!("done {did:?}, refused {refused:?}, transitions that went: {named}");
+    assert!(named as u64 >= rounds / 20, "{named}");
     // (That there was something to look at.)
     let enough = |all: &BTreeMap<&str, usize>, least: u64| all.len() == 6 && all.values().all(|n| *n as u64 >= least);
     assert!(enough(&did, rounds / 6) && enough(&refused, rounds / 20), "{did:?} {refused:?}");

@@ -67,6 +67,65 @@ fn an_untouched_project_saves_back_for_every_fixture_and_sequence() {
     assert!(saved >= 40 && nests >= 20, "{saved} saved, {nests} with nests");
 }
 
+/// Premiere projects opened here have no subclips of Splice's, and the writer knows none: their
+/// clips are written as parts of the file itself.
+#[test]
+fn a_subclip_made_here_saves_back_as_the_part_of_its_file() {
+    use splice_model::edit::ops::{Ctx, trim_edge};
+    use splice_model::edit::subclips::{Subclip, add_subclip, why_not};
+    use splice_model::edit::{Edge, commit};
+    use splice_model::schema::{Clip, ClipKind};
+    use splice_model::{Time, ValidProject};
+    let work = scratch("subclip");
+    let film = |p: &ValidProject| {
+        let part = |c: &&std::sync::Arc<Clip>| {
+            c.kind == ClipKind::Video && p.media_of(c).is_some_and(|m| why_not(m).is_none())
+        };
+        p.clips.iter().find(part).cloned()
+    };
+    // The first fixture with a film cut in.
+    let (prproj, index, opened, clip) = every_sequence()
+        .into_iter()
+        .find_map(|(file, index)| {
+            let prproj = work.join(file.file_name().unwrap());
+            std::fs::copy(&file, &prproj).unwrap();
+            let opened = open(&prproj, index, None).ok()?;
+            let clip = film(&opened.project)?;
+            Some((prproj, index, opened, clip))
+        })
+        .expect("a film in a fixture");
+    let p: &ValidProject = &opened.project;
+    let source = p.media_of(&clip).expect("its file").clone();
+    let ctx = Ctx { time: Time::ZERO, selected: None, linking: false, block: None };
+    let frame = p.frame_rate.frame();
+    let part = Subclip {
+        of: source.id.clone(),
+        range: (clip.source_in + frame, source.duration),
+        name: Some("Part".into()),
+        bin: None,
+        restricted: true,
+    };
+    let made = add_subclip(p, "part".into(), &part, ctx).expect("made").expect("changed");
+    let trimmed = trim_edge(&made, &clip.id, Edge::Start, clip.start + frame, false, ctx).expect("trims").unwrap();
+    let mut next = trimmed.to_project();
+    let i = next.clips.position(&clip.id).unwrap();
+    let mut c = next.clips.make_mut(i);
+    (c.media_id, c.source_in) = (Some("part".into()), Time::ZERO);
+    drop(c);
+    let project = commit(&trimmed, next, ctx).expect("valid").expect("changed");
+    save_premiere_in(&project, &prproj, index, None).expect("saves back");
+    let again = open(&prproj, index, None).expect("opens again");
+    let start = p.frame_rate.frame_round(clip.start + frame);
+    let c = again
+        .project
+        .clips
+        .iter()
+        .find(|c| c.kind == clip.kind && c.track == clip.track && p.frame_rate.frame_round(c.start) == start)
+        .expect("the clip");
+    assert!((c.source_in - clip.source_in - frame).as_secs_f64().abs() < 1e-3, "{:?}", c.source_in);
+    assert_eq!(again.project.media_of(c).unwrap().name, source.name);
+}
+
 // ---- the file changing underneath, and the copies kept of what was replaced
 
 use splice_app::interchange::{

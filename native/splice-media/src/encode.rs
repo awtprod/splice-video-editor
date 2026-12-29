@@ -11,6 +11,8 @@
 //! | FFV1 | `ffv1` (level 3, slice CRCs) | 4:2:2 or 4:4:4 10-bit (+ alpha) | MOV, MKV |
 //! | H.264 | `h264_vaapi` (Linux), `h264_nvenc`, `h264_amf`, `h264_mf` (Windows); the user's `libx264` | 4:2:0 8-bit | MP4, MOV |
 //! | HEVC | `hevc_vaapi`, `hevc_nvenc`, `hevc_amf`, `hevc_mf`; the user's `libx265` | 4:2:0 8- or 10-bit | MP4, MOV |
+//! | AV1 | `av1_vaapi`, `av1_nvenc`, `av1_amf`, `av1_mf`; the user's `libsvtav1` or `libaom-av1` | 4:2:0 8- or 10-bit | MP4, MKV |
+//! | PNG, TIFF, DPX, OpenEXR | `png`, `tiff`, `dpx`, `exr` | R'G'B' or linear light ([`crate::pictures`]) | a folder of files |
 //!
 //! The shipped build has no software H.264 or HEVC encoder of its own: x264 and x265 are GPL. A
 //! hardware encoder that is compiled in but has no device or driver fails to open, and the next
@@ -36,6 +38,7 @@ use ffmpeg_next as ff;
 
 use crate::external::{self, ExternalFfmpeg};
 use crate::ffi;
+use crate::pictures::{self, Picture};
 use crate::place::Leave;
 use crate::time::{FrameRate, Rational};
 use crate::{Error, Result};
@@ -61,7 +64,7 @@ pub enum DnxHr {
     R444,
 }
 
-/// Which hardware encoder family to use for H.264 and HEVC.
+/// Which hardware encoder family to use for H.264, HEVC and AV1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum HwEncoder {
     /// The first that opens: VAAPI then NVENC on Linux; NVENC, AMF, then Media Foundation on
@@ -124,6 +127,24 @@ pub enum VideoCodec {
         hw: HwEncoder,
         ten_bit: bool,
     },
+    /// AV1 Main at 8 or 10 bits.
+    Av1 {
+        hw: HwEncoder,
+        ten_bit: bool,
+    },
+    /// An image sequence: a file for each frame.
+    Pictures(Picture),
+}
+
+/// What the planes hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
+pub enum Samples {
+    /// Y'CbCr.
+    Ycc,
+    /// R'G'B', full range: planes G, B, R.
+    Rgb,
+    /// Linear light as `f32` (`depth` 16: a half float is what is kept), planes G, B, R.
+    Light,
 }
 
 /// A planar sample layout: chroma subsampling (log2), bits per sample, alpha.
@@ -133,12 +154,22 @@ pub struct Planar {
     pub log2_chroma_h: u8,
     pub depth: u8,
     pub alpha: bool,
+    pub samples: Samples,
 }
 
 impl Planar {
-    /// The FFmpeg pixel format (little-endian planar Y'CbCr(A)).
+    /// The FFmpeg pixel format (little-endian planar).
     pub fn pixel(self) -> Option<ff::format::Pixel> {
         use ff::format::Pixel as P;
+        match (self.samples, self.depth, self.alpha) {
+            (Samples::Ycc, ..) => {}
+            (Samples::Rgb, 8, false) => return Some(P::GBRP),
+            (Samples::Rgb, 8, true) => return Some(P::GBRAP),
+            (Samples::Rgb, 10, false) => return Some(P::GBRP10LE),
+            (Samples::Rgb, 16, false) => return Some(P::GBRP16LE),
+            (Samples::Light, _, false) => return Some(P::GBRPF32LE),
+            _ => return None,
+        }
         Some(match (self.log2_chroma_w, self.log2_chroma_h, self.depth, self.alpha) {
             (1, 1, 8, false) => P::YUV420P,
             (1, 0, 8, false) => P::YUV422P,
@@ -154,9 +185,13 @@ impl Planar {
         })
     }
 
-    /// Bytes per sample (1 or 2).
+    /// Bytes per sample.
     pub fn bytes(self) -> usize {
-        if self.depth > 8 { 2 } else { 1 }
+        match self.samples {
+            Samples::Light => 4,
+            _ if self.depth > 8 => 2,
+            _ => 1,
+        }
     }
 }
 
@@ -164,7 +199,8 @@ impl VideoCodec {
     /// Parses a preset name: `prores_proxy`, `prores_lt`, `prores` / `prores_422`, `prores_hq`,
     /// `prores_4444`, `prores_4444xq`, `dnxhr_lb`, `dnxhr_sq`, `dnxhr_hq`, `dnxhr_hqx`,
     /// `dnxhr_444`, `ffv1`, `ffv1_444`, `ffv1_alpha`, `h264`, `h264_<hw>`, `hevc`, `hevc_10bit`,
-    /// `hevc_<hw>`.
+    /// `hevc_<hw>`, `av1`, `av1_10bit`, `av1_<hw>`; `png`, `png_alpha`, `tiff`, `dpx`,
+    /// `exr` (image sequences).
     pub fn parse(name: &str) -> Option<VideoCodec> {
         use VideoCodec as V;
         let name = name.to_ascii_lowercase().replace('-', "_");
@@ -186,9 +222,13 @@ impl VideoCodec {
             "h264" => V::H264(HwEncoder::Auto),
             "hevc" | "h265" => V::Hevc { hw: HwEncoder::Auto, ten_bit: false },
             "hevc_10bit" | "hevc_main10" => V::Hevc { hw: HwEncoder::Auto, ten_bit: true },
-            other => match other.strip_prefix("h264_").and_then(HwEncoder::parse) {
-                Some(hw) => V::H264(hw),
-                None => V::Hevc { hw: other.strip_prefix("hevc_").and_then(HwEncoder::parse)?, ten_bit: false },
+            "av1" => V::Av1 { hw: HwEncoder::Auto, ten_bit: false },
+            "av1_10bit" => V::Av1 { hw: HwEncoder::Auto, ten_bit: true },
+            other if Picture::parse(other).is_some() => V::Pictures(Picture::parse(other)?),
+            other => match (other.split_once('_')).and_then(|(c, hw)| Some((c, HwEncoder::parse(hw)?))) {
+                Some(("h264", hw)) => V::H264(hw),
+                Some(("av1", hw)) => V::Av1 { hw, ten_bit: false },
+                _ => V::Hevc { hw: other.strip_prefix("hevc_").and_then(HwEncoder::parse)?, ten_bit: false },
             },
         })
     }
@@ -222,11 +262,23 @@ impl VideoCodec {
         "hevc_amf",
         "hevc_mf",
         "hevc_ffmpeg",
+        "av1",
+        "av1_10bit",
+        "av1_vaapi",
+        "av1_nvenc",
+        "av1_amf",
+        "av1_mf",
+        "av1_ffmpeg",
+        "png",
+        "png_alpha",
+        "tiff",
+        "dpx",
+        "exr",
     ];
 
     /// The planar layout the caller hands in.
     pub fn planar(self) -> Planar {
-        let p = |w, h, depth, alpha| Planar { log2_chroma_w: w, log2_chroma_h: h, depth, alpha };
+        let p = |w, h, depth, alpha| Planar { log2_chroma_w: w, log2_chroma_h: h, depth, alpha, samples: Samples::Ycc };
         match self {
             VideoCodec::ProRes(ProRes::P4444 | ProRes::P4444Xq) => p(0, 0, 10, true),
             VideoCodec::ProRes(_) => p(1, 0, 10, false),
@@ -235,13 +287,83 @@ impl VideoCodec {
             VideoCodec::DnxHr(DnxHr::R444) => p(0, 0, 10, false),
             VideoCodec::Ffv1 { chroma444, alpha } => p(if chroma444 { 0 } else { 1 }, 0, 10, alpha),
             VideoCodec::H264(_) => p(1, 1, 8, false),
-            VideoCodec::Hevc { ten_bit, .. } => p(1, 1, if ten_bit { 10 } else { 8 }, false),
+            VideoCodec::Hevc { ten_bit, .. } | VideoCodec::Av1 { ten_bit, .. } => {
+                p(1, 1, if ten_bit { 10 } else { 8 }, false)
+            }
+            VideoCodec::Pictures(kind) => {
+                let (depth, alpha) = match kind {
+                    Picture::Png { alpha } => (8, alpha),
+                    Picture::Dpx => (10, false),
+                    Picture::Tiff | Picture::Exr => (16, false),
+                };
+                let samples = if kind == Picture::Exr { Samples::Light } else { Samples::Rgb };
+                Planar { samples, ..p(0, 0, depth, alpha) }
+            }
         }
     }
 
-    /// Long-GOP codecs (H.264, HEVC) as opposed to intra-only.
+    /// The colour an image sequence's samples are in.
+    pub fn picture_color(self) -> Option<OutputColor> {
+        let VideoCodec::Pictures(kind) = self else { return None };
+        Some(OutputColor {
+            matrix: crate::Matrix::Rgb,
+            range: crate::Range::Full,
+            transfer: if kind == Picture::Exr { crate::Transfer::Linear } else { crate::Transfer::Bt709 },
+            ..OutputColor::default()
+        })
+    }
+
+    /// What it is called.
+    pub fn name(self) -> &'static str {
+        match self {
+            VideoCodec::ProRes(ProRes::Proxy) => "ProRes 422 Proxy",
+            VideoCodec::ProRes(ProRes::Lt) => "ProRes 422 LT",
+            VideoCodec::ProRes(ProRes::Standard) => "ProRes 422",
+            VideoCodec::ProRes(ProRes::Hq) => "ProRes 422 HQ",
+            VideoCodec::ProRes(ProRes::P4444) => "ProRes 4444",
+            VideoCodec::ProRes(ProRes::P4444Xq) => "ProRes 4444 XQ",
+            VideoCodec::DnxHr(DnxHr::Lb) => "DNxHR LB",
+            VideoCodec::DnxHr(DnxHr::Sq) => "DNxHR SQ",
+            VideoCodec::DnxHr(DnxHr::Hq) => "DNxHR HQ",
+            VideoCodec::DnxHr(DnxHr::Hqx) => "DNxHR HQX",
+            VideoCodec::DnxHr(DnxHr::R444) => "DNxHR 444",
+            VideoCodec::Ffv1 { alpha: true, .. } => "FFV1 with alpha",
+            VideoCodec::Ffv1 { .. } => "FFV1",
+            VideoCodec::H264(_) => "H.264",
+            VideoCodec::Hevc { ten_bit: false, .. } => "8-bit HEVC",
+            VideoCodec::Hevc { .. } => "10-bit HEVC",
+            VideoCodec::Av1 { ten_bit: false, .. } => "8-bit AV1",
+            VideoCodec::Av1 { .. } => "10-bit AV1",
+            VideoCodec::Pictures(Picture::Png { alpha: false }) => "A sequence of PNG pictures",
+            VideoCodec::Pictures(Picture::Png { alpha: true }) => "A sequence of PNG pictures with alpha",
+            VideoCodec::Pictures(Picture::Tiff) => "A sequence of TIFF pictures",
+            VideoCodec::Pictures(Picture::Dpx) => "A sequence of DPX pictures",
+            VideoCodec::Pictures(Picture::Exr) => "A sequence of OpenEXR pictures",
+        }
+    }
+
+    /// Whether an export in it says its timecode: every video format, and DPX pictures at rates
+    /// they have digits for.
+    pub fn keeps_timecode(self, rate: FrameRate) -> bool {
+        match self {
+            VideoCodec::Pictures(kind) => kind == Picture::Dpx && pictures::dpx_counts(rate),
+            _ => true,
+        }
+    }
+
+    /// Long-GOP codecs (H.264, HEVC, AV1) as opposed to intra-only.
     pub fn is_long_gop(self) -> bool {
-        matches!(self, VideoCodec::H264(_) | VideoCodec::Hevc { .. })
+        self.family().is_some()
+    }
+
+    /// A long-GOP codec's name as its encoders have it, and for a person.
+    pub fn family(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            VideoCodec::H264(_) => Some(("h264", "H.264")),
+            VideoCodec::Hevc { .. } => Some(("hevc", "HEVC")),
+            VideoCodec::Av1 { .. } => Some(("av1", "AV1")),
+            _ => None,
+        }
     }
 
     /// Whether `container` can hold this codec.
@@ -251,6 +373,8 @@ impl VideoCodec {
             (VideoCodec::ProRes(_) | VideoCodec::DnxHr(_), Container::Mov | Container::Mxf)
                 | (VideoCodec::Ffv1 { .. }, Container::Mov | Container::Mkv)
                 | (VideoCodec::H264(_) | VideoCodec::Hevc { .. }, Container::Mp4 | Container::Mov | Container::Mkv)
+                | (VideoCodec::Av1 { .. }, Container::Mp4 | Container::Mkv)
+                | (VideoCodec::Pictures(_), Container::Pictures)
         )
     }
 }
@@ -262,6 +386,8 @@ pub enum Container {
     Mp4,
     Mxf,
     Mkv,
+    /// A folder with a file for each frame ([`crate::pictures`]).
+    Pictures,
 }
 
 impl Container {
@@ -273,8 +399,19 @@ impl Container {
             "mp4" | "m4v" => Container::Mp4,
             "mxf" => Container::Mxf,
             "mkv" => Container::Mkv,
+            e if Picture::is_extension(e) => Container::Pictures,
             _ => return None,
         })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Container::Mov => "MOV",
+            Container::Mp4 => "MP4",
+            Container::Mxf => "MXF",
+            Container::Mkv => "MKV",
+            Container::Pictures => "picture",
+        }
     }
 
     fn muxer(self) -> &'static str {
@@ -283,6 +420,7 @@ impl Container {
             Container::Mp4 => "mp4",
             Container::Mxf => "mxf",
             Container::Mkv => "matroska",
+            Container::Pictures => "image2",
         }
     }
 }
@@ -365,7 +503,9 @@ pub fn describe_encoder(name: &str) -> String {
         Some("amf") => hardware("AMD AMF"),
         Some("mf") if name == "h264_mf" => "Microsoft's software encoder, which comes with Windows".into(),
         Some("mf") => hardware("Media Foundation"),
-        _ if name.starts_with("libx26") => format!("your own FFmpeg, {name}"),
+        _ if ["libx26", "libsvtav1", "libaom"].iter().any(|l| name.starts_with(l)) => {
+            format!("your own FFmpeg, {name}")
+        }
         _ => name.into(),
     }
 }
@@ -386,7 +526,7 @@ pub struct EncodeSettings {
     /// Constant quality for H.264 / HEVC instead of a bit rate: a quantizer like x264's CRF
     /// (lower is better; 14–23 typical). VAAPI and NVENC use it as a constant QP, AMF as CQP,
     /// Media Foundation as its 0–100 quality. With neither this nor a bit rate, 20 (H.264) or
-    /// 22 (HEVC), the reference's defaults.
+    /// 22 (HEVC), the reference's defaults; AV1's goes from 0 to 63, and 30 looks like those.
     pub quality: Option<u32>,
     /// Start timecode written to the file (`"01:00:00:00"`, `;` for drop-frame).
     pub timecode: Option<String>,
@@ -396,7 +536,7 @@ pub struct EncodeSettings {
     pub hw_device: Option<String>,
     /// Encoder threads (`None`: one per core).
     pub threads: Option<usize>,
-    /// The user's own FFmpeg, for H.264 and HEVC when nothing else opens (or when asked for:
+    /// The user's own FFmpeg, for H.264, HEVC and AV1 when nothing else opens (or when asked for:
     /// [`HwEncoder::External`]).
     pub external: Option<ExternalFfmpeg>,
     /// Set to cancel: an external program is killed at once, even while it is not reading (the
@@ -421,7 +561,7 @@ impl std::fmt::Debug for Replace {
 /// How an H.264 or HEVC encoder spends its bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RateControl {
-    /// Constant quality (a quantizer, 0 to 51), else the bit rate.
+    /// Constant quality (a quantizer, 0 to 51; AV1: to 63), else the bit rate.
     pub quality: Option<u32>,
     pub bitrate: u64,
     pub max_bitrate: u64,
@@ -435,12 +575,16 @@ impl EncodeSettings {
             width,
             height,
             rate,
-            color: OutputColor::default(),
+            color: codec.picture_color().unwrap_or_default(),
             sample_aspect_ratio: None,
             bitrate: None,
             quality: None,
             timecode: None,
-            audio: Some(if container == Container::Mp4 { AudioCodec::Aac(256_000) } else { AudioCodec::Pcm24 }),
+            audio: match container {
+                Container::Mp4 => Some(AudioCodec::Aac(256_000)),
+                Container::Pictures => None,
+                _ => Some(AudioCodec::Pcm24),
+            },
             hw_device: None,
             threads: None,
             external: None,
@@ -449,13 +593,17 @@ impl EncodeSettings {
         }
     }
 
-    /// The rate control for every H.264 and HEVC encoder. Without a bit rate, constant quality
+    /// The rate control for every H.264, HEVC and AV1 encoder. Without a bit rate, constant quality
     /// at the reference's defaults (CRF 20 for H.264, 22 for HEVC): a bit-rate default quantised
     /// small pictures coarsely enough on VAAPI to change burned-in frame codes
     /// (`native/README.md`, "Render engine").
     pub(crate) fn rate_control(&self) -> RateControl {
-        let default_quality = if matches!(self.codec, VideoCodec::H264(_)) { 20 } else { 22 };
-        let quality = self.quality.or(self.bitrate.is_none().then_some(default_quality)).map(|q| q.min(51));
+        let (default_quality, most) = match self.codec {
+            VideoCodec::H264(_) => (20, 51),
+            VideoCodec::Av1 { .. } => (30, 63),
+            _ => (22, 51),
+        };
+        let quality = self.quality.or(self.bitrate.is_none().then_some(default_quality)).map(|q| q.min(most));
         let pixels = self.width as u64 * self.height as u64;
         let bitrate = self
             .bitrate
@@ -476,6 +624,7 @@ pub struct EncodeReport {
     pub audio_samples: i64,
     pub bytes: u64,
     /// The file written: the destination, or a free name beside it ([`EncodeSettings::replace`]).
+    /// An image sequence's folder.
     #[serde(skip)]
     pub path: PathBuf,
 }
@@ -572,6 +721,8 @@ struct Partial {
     temp: PathBuf,
     dest: PathBuf,
     published: bool,
+    /// An image sequence: `temp` is a folder.
+    folder: bool,
 }
 
 impl Partial {
@@ -579,7 +730,7 @@ impl Partial {
     /// other) is using: the name carries the process, a per-process counter and the clock, and
     /// the file is created exclusively (`create_new`), so two exports to one destination never
     /// share a file. Each guard removes only its own file.
-    fn new(dest: &Path) -> Result<Partial> {
+    fn new(dest: &Path, folder: bool) -> Result<Partial> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "export".into());
         for _ in 0..64 {
@@ -587,8 +738,9 @@ impl Partial {
             let nanos =
                 std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
             let temp = dest.with_file_name(format!(".{name}.{}-{n}-{nanos:08x}.splice-partial", std::process::id()));
-            match crate::place::create(&temp, dest) {
-                Ok(_) => return Ok(Partial { temp, dest: dest.to_path_buf(), published: false }),
+            let made = if folder { std::fs::create_dir(&temp) } else { crate::place::create(&temp, dest).map(|_| ()) };
+            match made {
+                Ok(()) => return Ok(Partial { temp, dest: dest.to_path_buf(), published: false, folder }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(Error::Io(temp, e.kind())),
             }
@@ -600,6 +752,7 @@ impl Partial {
     /// beside it: where it is.
     fn publish(&mut self, replace: Option<&Replace>) -> Result<PathBuf> {
         let placed = match replace {
+            _ if self.folder => pictures::place(&self.temp, &pictures::folder_of(&self.dest)),
             None => crate::place::replace(&self.temp, &self.dest).map(|()| self.dest.clone()),
             Some(r) => crate::place::place_if(&self.temp, &self.dest, || r.0()),
         };
@@ -612,8 +765,21 @@ impl Partial {
 impl Drop for Partial {
     fn drop(&mut self) {
         if !self.published {
-            let _ = std::fs::remove_file(&self.temp);
+            let _ = if self.folder { std::fs::remove_dir_all(&self.temp) } else { std::fs::remove_file(&self.temp) };
         }
+    }
+}
+
+/// What a stream and its pictures say of their colour.
+fn labels(
+    s: &EncodeSettings,
+) -> (ff::color::Space, ff::color::Range, ff::color::Primaries, ff::color::TransferCharacteristic) {
+    let (space, range, primaries, transfer) = color_tags(s.color);
+    match s.codec {
+        VideoCodec::Pictures(kind) if !kind.labelled() => {
+            (space, range, ff::color::Primaries::Unspecified, ff::color::TransferCharacteristic::Unspecified)
+        }
+        _ => (space, range, primaries, transfer),
     }
 }
 
@@ -667,7 +833,7 @@ fn opened_video(
     let tb = ff::Rational::new(settings.rate.den() as i32, settings.rate.num() as i32);
     ctx.set_time_base(tb);
     ctx.set_frame_rate(Some(ff::Rational::new(settings.rate.num() as i32, settings.rate.den() as i32)));
-    let (space, range, primaries, transfer) = color_tags(settings.color);
+    let (space, range, primaries, transfer) = labels(settings);
     ctx.set_colorspace(space);
     ctx.set_color_range(range);
     ctx.set_color_primaries(primaries);
@@ -681,8 +847,8 @@ fn opened_video(
     // FFmpeg encoders run on one thread unless asked; 0 lets FFmpeg use one per core (ProRes and
     // DNxHR encode slices of a frame in parallel, FFV1 its slices).
     let threads = settings.threads.unwrap_or(0);
-    let kind =
-        if name == "prores_ks" || name == "dnxhd" { ff::threading::Type::Frame } else { ff::threading::Type::Slice };
+    let whole = matches!(settings.codec, VideoCodec::ProRes(_) | VideoCodec::DnxHr(_) | VideoCodec::Pictures(_));
+    let kind = if whole { ff::threading::Type::Frame } else { ff::threading::Type::Slice };
     ctx.set_threading(ff::threading::Config { kind, count: threads });
     let mut opts = ff::Dictionary::new();
     match settings.codec {
@@ -711,13 +877,15 @@ fn opened_video(
             };
             opts.set("profile", profile);
         }
+        VideoCodec::Pictures(kind) => kind.options().iter().for_each(|(k, v)| opts.set(k, v)),
         VideoCodec::Ffv1 { .. } => {
             opts.set("level", "3");
             opts.set("slicecrc", "1");
             opts.set("slices", "16");
             opts.set("g", "1");
         }
-        VideoCodec::H264(_) | VideoCodec::Hevc { .. } => {
+        VideoCodec::H264(_) | VideoCodec::Hevc { .. } | VideoCodec::Av1 { .. } => {
+            let av1 = matches!(settings.codec, VideoCodec::Av1 { .. });
             let rate = settings.rate_control();
             let mut enc = ctx;
             enc.set_bit_rate(rate.bitrate as usize);
@@ -735,13 +903,14 @@ fn opened_video(
                 // Microsoft's encoder writes Baseline unless told: High (AV_PROFILE_H264_HIGH).
                 opts.set("profile", "100");
             }
-            if name == "hevc_mf" {
-                // Windows has no software HEVC encoder: only the graphics hardware's.
+            if matches!(name, "hevc_mf" | "av1_mf") {
+                // Windows has no software HEVC or AV1 encoder: only the graphics hardware's.
                 opts.set("hw_encoding", "1");
             }
             match rate.quality {
                 Some(q) => {
-                    let qp = q.to_string();
+                    // (AV1's hardware counts to 255.)
+                    let qp = if av1 { q * 4 } else { q }.to_string();
                     if name.ends_with("_vaapi") {
                         opts.set("rc_mode", "CQP");
                         opts.set("qp", &qp);
@@ -755,7 +924,7 @@ fn opened_video(
                         opts.set("qp_b", &qp);
                     } else if name.ends_with("_mf") {
                         opts.set("rate_control", "quality");
-                        let mf = 100u32.saturating_sub(q * 2).to_string();
+                        let mf = 100u32.saturating_sub(if av1 { q * 3 / 2 } else { q * 2 }).to_string();
                         opts.set("quality", &mf);
                     }
                 }
@@ -766,6 +935,27 @@ fn opened_video(
         }
     }
     ctx.open_as_with(codec, opts).map_err(|e| format!("{name}: {e}"))
+}
+
+/// A DPX picture that also says its rate and its timecode.
+fn dated(settings: &EncodeSettings, packet: &ff::Packet) -> ff::Packet {
+    use splice_model::timecode;
+    let rate = settings.rate;
+    // (Pictures are encoded with the frame's number for a time.)
+    let label = settings.timecode.as_deref().and_then(|start| {
+        let drop = start.contains(';');
+        let first = timecode::parse_smpte(start, rate, Some(drop)).ok()?;
+        let at = timecode::wrap_day(first + packet.pts()?, rate, drop);
+        let fields = timecode::fields(at, rate, drop);
+        pictures::dpx_counts(rate).then(|| fields.map(|n| n as u8))
+    });
+    let Some(bytes) = packet.data().and_then(|d| pictures::stamped(d, rate, label)) else { return packet.clone() };
+    let mut out = ff::Packet::copy(&bytes);
+    out.set_pts(packet.pts());
+    out.set_dts(packet.dts());
+    out.set_duration(packet.duration());
+    out.set_flags(packet.flags());
+    out
 }
 
 impl Encoder {
@@ -780,8 +970,9 @@ impl Encoder {
         let path = path.as_ref().to_path_buf();
         if !settings.codec.fits(settings.container) {
             return Err(Error::Unsupported(format!(
-                "{:?} cannot be written to {:?}",
-                settings.codec, settings.container
+                "{} cannot be written to {} files",
+                settings.codec.name(),
+                settings.container.name()
             )));
         }
         if settings.width == 0 || settings.height == 0 || settings.width % 2 == 1 || settings.height % 2 == 1 {
@@ -794,8 +985,13 @@ impl Encoder {
         let planar_pixel =
             planar.pixel().ok_or_else(|| Error::Unsupported(format!("no pixel format for {planar:?}")))?;
         // Declared before `output`, so on an early return the file is closed before it is removed.
-        let partial = Partial::new(&path)?;
-        let output = ff::format::output_as(&partial.temp, settings.container.muxer()).map_err(Error::Ffmpeg)?;
+        let kind = if let VideoCodec::Pictures(k) = settings.codec { Some(k) } else { None };
+        let partial = Partial::new(&path, kind.is_some())?;
+        let output = match kind {
+            Some(k) => ffi::output_of_files(&pictures::pattern(&partial.temp, &path, k), settings.container.muxer()),
+            None => ff::format::output_as(&partial.temp, settings.container.muxer()),
+        }
+        .map_err(Error::Ffmpeg)?;
         let global_header = output.format().flags().contains(ff::format::Flags::GLOBAL_HEADER);
 
         let mut report = EncodeReport::default();
@@ -804,9 +1000,13 @@ impl Encoder {
             VideoCodec::ProRes(_) => opened_video("prores_ks", &settings, planar_pixel, global_header, None),
             VideoCodec::DnxHr(_) => opened_video("dnxhd", &settings, planar_pixel, global_header, None),
             VideoCodec::Ffv1 { .. } => opened_video("ffv1", &settings, planar_pixel, global_header, None),
-            VideoCodec::H264(hw) | VideoCodec::Hevc { hw, .. } => {
-                let family = if matches!(settings.codec, VideoCodec::H264(_)) { "h264" } else { "hevc" };
-                let ten = matches!(settings.codec, VideoCodec::Hevc { ten_bit: true, .. });
+            VideoCodec::Pictures(kind) => {
+                convert_to = Some(kind.wants());
+                opened_video(kind.encoder(), &settings, kind.wants(), global_header, None)
+            }
+            VideoCodec::H264(hw) | VideoCodec::Hevc { hw, .. } | VideoCodec::Av1 { hw, .. } => {
+                let family = settings.codec.family().map_or("", |f| f.0);
+                let ten = planar.depth > 8;
                 let semi = if ten { ff::format::Pixel::P010LE } else { ff::format::Pixel::NV12 };
                 let mut opened = Err(String::new());
                 for candidate in hw.candidates() {
@@ -855,7 +1055,8 @@ impl Encoder {
             (
                 Err(why),
                 VideoCodec::H264(HwEncoder::Auto | HwEncoder::External)
-                | VideoCodec::Hevc { hw: HwEncoder::Auto | HwEncoder::External, .. },
+                | VideoCodec::Hevc { hw: HwEncoder::Auto | HwEncoder::External, .. }
+                | VideoCodec::Av1 { hw: HwEncoder::Auto | HwEncoder::External, .. },
                 Some(program),
             ) => match external::Process::start(program, &settings) {
                 Ok(p) => VideoOut::External(p),
@@ -1019,7 +1220,7 @@ impl Encoder {
             return self.take_external(false);
         }
         let mut frame = picture.frame;
-        let (space, range, primaries, transfer) = color_tags(self.settings.color);
+        let (space, range, primaries, transfer) = labels(&self.settings);
         frame.set_color_space(space);
         frame.set_color_range(range);
         frame.set_color_primaries(primaries);
@@ -1086,6 +1287,9 @@ impl Encoder {
         loop {
             match video.receive_packet(&mut packet) {
                 Ok(()) => {
+                    if self.settings.codec == VideoCodec::Pictures(Picture::Dpx) {
+                        packet = dated(&self.settings, &packet);
+                    }
                     packet.set_stream(self.video_stream);
                     let tb =
                         self.output.stream(self.video_stream).map(|s| s.time_base()).unwrap_or(self.video_time_base);
@@ -1222,7 +1426,10 @@ impl Encoder {
         }
         report.path = partial.publish(settings.replace.as_ref())?;
         report.frames = frames;
-        report.bytes = std::fs::metadata(&report.path).map(|m| m.len()).unwrap_or(0);
+        report.bytes = match settings.codec {
+            VideoCodec::Pictures(_) => pictures::bytes(&report.path),
+            _ => std::fs::metadata(&report.path).map(|m| m.len()).unwrap_or(0),
+        };
         Ok(Some(report))
     }
 }
@@ -1279,7 +1486,11 @@ mod tests {
         for name in VideoCodec::PRESETS {
             let codec = VideoCodec::parse(name).unwrap_or_else(|| panic!("{name}"));
             assert!(codec.planar().pixel().is_some(), "{name}");
-            assert!([Container::Mov, Container::Mp4, Container::Mxf, Container::Mkv].iter().any(|c| codec.fits(*c)));
+            assert!(
+                [Container::Mov, Container::Mp4, Container::Mxf, Container::Mkv, Container::Pictures]
+                    .iter()
+                    .any(|c| codec.fits(*c))
+            );
         }
         assert_eq!(VideoCodec::parse("prores_hq"), Some(VideoCodec::ProRes(ProRes::Hq)));
         assert_eq!(VideoCodec::parse("x264"), None);

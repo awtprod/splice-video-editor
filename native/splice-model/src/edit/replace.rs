@@ -104,6 +104,7 @@ pub fn replace_clip_from(
             d.noise = None;
         }
     }
+    super::subclips::let_new_go(p, &mut next, media);
     commit(p, next, if *silent { ctx.without_links() } else { ctx })
 }
 

@@ -21,6 +21,7 @@ use splice_app::commands::{Command, SelectMode};
 use splice_app::keymap::Action;
 use splice_app::speech::{Do, Quote, Window};
 use splice_model::edit::ops::PlaceMode;
+use splice_model::edit::subclips::{Subclip, SubclipPatch, add_subclip, change_subclip};
 use splice_model::schema::{TrackKind, TrackRef};
 use splice_model::{FrameRate, MediaId, Time, ValidProject};
 use splice_speech::captions::Shape;
@@ -546,6 +547,50 @@ fn words_of_the_source_are_put_into_the_sequence() {
     h.state_mut().run(Command::Speech(Do::Quotes { quotes, at: None })).unwrap();
     assert_eq!(text(h.state_mut()), format!("Zara likes {talk} good soil. Water"));
     assert_eq!(h.state().doc.editor.undo_depth(), depth + 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Of a subclip the panel has its part, and the monitor, which runs in the file's time, goes to the word.
+#[test]
+fn a_subclip_in_the_source_monitor_goes_to_its_own_words() {
+    let talk = "Water the plants every morning. Zara likes good soil.";
+    let Some((mut h, dir, ids)) = gui("speech-subclip", &[("talk.mov", talk)]) else { return };
+    transcribe(h.state_mut());
+    let part = |from: f64, to: f64| (secs(from), secs(to));
+    let a = h.state_mut();
+    a.edit(|p, c, _| {
+        let s = Subclip {
+            of: ids[0].clone(),
+            range: part(1.2, 3.3),
+            name: Some("Part".into()),
+            restricted: true,
+            bin: None,
+        };
+        add_subclip(p, "part".into(), &s, c)
+    })
+    .unwrap();
+    a.run(Command::OpenSource("part".into())).unwrap();
+    click(&mut h, Role::Button, "Source");
+    h.run_steps(4);
+    // "plants every morning. Zara likes": the fourth is Zara, 2.5 s into the file.
+    click_word(&mut h, 3, Modifiers::NONE);
+    h.run_steps(2);
+    assert!((h.state().source.position().as_secs_f64() - 2.5).abs() < 0.03, "{:?}", h.state().source.position());
+    shoot(&mut h, "speech-11-subclip");
+    // The word that is under the playhead now is the one that goes in.
+    click(&mut h, Role::Button, "Append words");
+    h.run_steps(2);
+    assert_eq!(text(h.state_mut()), format!("{talk} Zara"));
+    // Other edges, other words, at once.
+    h.state_mut()
+        .edit(|p, c, _| {
+            change_subclip(p, "part", &SubclipPatch { range: Some(part(0.2, 3.3)), ..Default::default() }, c)
+        })
+        .unwrap();
+    h.run_steps(4);
+    click_word(&mut h, 0, Modifiers::NONE);
+    h.run_steps(2);
+    assert!((h.state().source.position().as_secs_f64() - 0.5).abs() < 0.03, "{:?}", h.state().source.position());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

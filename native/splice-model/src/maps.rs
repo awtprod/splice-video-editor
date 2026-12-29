@@ -132,7 +132,7 @@ pub(crate) fn validate(mask: &Value, shape: &str, n: &str) -> Msg {
             None => Ok(()),
         };
     }
-    let place = PLACE.into_iter().chain(["points", "track"]).find(|f| has(mask, f));
+    let place = PLACE.into_iter().chain(["points", "track", "follow"]).find(|f| has(mask, f));
     if let Some(f) = place {
         return Err(format!("Mask{n} is a {shape} mask, which is where the picture says: it has no {f}"));
     }

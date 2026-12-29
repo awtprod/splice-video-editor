@@ -40,8 +40,13 @@ pub struct MenuTarget {
 pub type Section = fn(&mut SpliceApp, &mut Ui, &MenuTarget);
 
 /// Items other modules add, in order.
-pub const SECTIONS: &[Section] =
-    &[SpliceApp::transition_section, SpliceApp::normalise_section, SpliceApp::input_section];
+pub const SECTIONS: &[Section] = &[
+    SpliceApp::subclip_section,
+    SpliceApp::follow_section,
+    SpliceApp::transition_section,
+    SpliceApp::normalise_section,
+    SpliceApp::input_section,
+];
 
 /// The open menu: where, and why each edit is not possible.
 #[derive(Default)]

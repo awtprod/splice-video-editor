@@ -110,7 +110,11 @@ fn bits(line: &str) -> Vec<Bit> {
             Some((t, after)) => {
                 match mark {
                     "`" => out.push(Bit::Code(t.into())),
-                    "**" => out.push(Bit::Strong(t.into())),
+                    // (File names are often both.)
+                    "**" => out.extend(bits(t).into_iter().map(|b| match b {
+                        Bit::Plain(t) => Bit::Strong(t),
+                        other => other,
+                    })),
                     _ => plain(&mut out, t),
                 }
                 rest = after;
@@ -325,6 +329,8 @@ mod tests {
             Row::Text(vec![Bit::Plain("The ".into()), Bit::Strong("first".into()), Bit::Plain(" clip".into())])
         );
         assert_eq!(all[2], Row::Gap);
+        let both = [Bit::Code("a.wav".into()), Bit::Strong(" and ".into()), Bit::Code("b.wav".into())];
+        assert_eq!(bits("**`a.wav` and `b.wav`**"), both);
         assert_eq!(all[3], Row::Item(0, "•".into(), vec![Bit::Plain("a ".into()), Bit::Code("x.mov".into())]));
         assert_eq!(all[4], Row::Item(1, "1.".into(), vec![Bit::Plain("b".into())]));
         assert_eq!(all[5], Row::Text(vec![Bit::Plain("#1 is best".into())]));
