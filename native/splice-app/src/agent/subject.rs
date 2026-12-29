@@ -3,10 +3,10 @@
 
 use serde_json::{Value, json};
 use splice_engine::maps::{Data, Map, State};
-use splice_model::{ClipId, Project};
 use splice_model::maps::{Click, SUBJECT};
 use splice_model::secondary::{self, Secondary};
 use splice_model::track::Target;
+use splice_model::{ClipId, Project};
 
 use super::schema::{choice, flag, list, number, object, seconds, text, whole};
 use super::tools::{ASKS, Did, Kind, Measure, Offer, Tool, clip_of, these, time_of};
@@ -149,7 +149,9 @@ fn nothing_to_go_by(p: &Project, clip: &ClipId) -> Result<(), String> {
     let ids: Vec<String> = secondary::list(c).iter().filter(its).map(|s| s.id.to_string()).collect();
     Err(match ids.is_empty() {
         true => "Say with clicks what to take: look at the clip first.".into(),
-        false => format!("Its magic mask is the window of correction {}: give window, and leave use out.", ids.join(" or ")),
+        false => {
+            format!("Its magic mask is the window of correction {}: give window, and leave use out.", ids.join(" or "))
+        }
     })
 }
 
