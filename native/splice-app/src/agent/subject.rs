@@ -9,7 +9,7 @@ use splice_model::track::Target;
 use splice_model::{ClipId, Project};
 
 use super::schema::{choice, flag, list, number, object, seconds, text, whole};
-use super::tools::{ASKS, Did, Kind, Measure, Offer, Tool, clip_name, clip_of, these, time_of};
+use super::tools::{ASKS, Did, Kind, Measure, Offer, Tool, clip_name, clip_of, not_hidden, these, time_of};
 use crate::app::SpliceApp;
 use crate::commands::Command;
 use crate::subject::{InFrame, SubjectEdit, Use, Wanted};
@@ -254,7 +254,13 @@ fn told(app: &mut SpliceApp, of: &Wanted) -> Result<String, String> {
     }
     match target {
         Target::Mask(n) => v["mask"] = json!(n),
-        Target::Window(id) => v["window"] = json!(id),
+        Target::Window(id) => {
+            v["window"] = json!(id);
+            let c = app.doc.project().clip(clip).ok_or(gone)?;
+            if splice_engine::secondary::blurs_a_ground(c, id) {
+                v["note"] = json!(not_hidden(&format!("correction {id}")));
+            }
+        }
     }
     Ok(v.to_string())
 }

@@ -753,6 +753,84 @@ fn the_assistant_takes_a_thing_by_its_distance() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Asked to blur somebody who is far away, the assistant's click takes all that is behind something: a
+/// background, blurred for its look. It is told that this hides nobody, by whichever step comes to it, and
+/// the correction's row says so too; not of what is hidden.
+#[test]
+fn a_blur_that_hides_nobody_is_said_to_be_one() {
+    let _serial = serial();
+    let Some((mut app, rs, clip, dir)) = opened("depth-look") else { return };
+    with_model(&app);
+    let c = clip.as_str();
+    let depth = |a: Value| {
+        let mut all = json!({ "clip": c });
+        all.as_object_mut().unwrap().extend(a.as_object().unwrap().clone());
+        ("depth_mask", all)
+    };
+    let colour = |l: Value| ("set_color", json!({ "clips": [c], "changes": { "secondaries": l } }));
+    let one = |own: Value| json!({ "id": 1, "window": { "shape": "depth" }, "correction": own });
+    let calls = [
+        ("look", json!({ "times": [0, 0.8] })),
+        depth(json!({ "correction": true, "x": 90, "y": 50 })),
+        colour(json!([one(json!({ "blur": 8 }))])),
+        // (Another change of that clip: it was said.)
+        ("set_color", json!({ "clips": [c], "changes": { "exposure": 1 } })),
+        depth(json!({ "window": 1, "x": 50, "y": 50 })),
+        depth(json!({ "window": 1, "outside": true })),
+        depth(json!({ "window": 1, "near": 0, "far": 40 })),
+        colour(json!([one(json!({ "mosaic": 8 }))])),
+        colour(json!([one(json!({ "blur": 8 }))])),
+    ];
+    let mut says: Vec<Says> = calls.into_iter().map(|c| Says::Answer("", vec![c])).collect();
+    says.push(Says::Answer("Done.", vec![]));
+    let stand = Stand::start(Form::Claude, says);
+    talk_to(&mut app, &stand, Form::Claude);
+    app.prefs.assistant.at_once = true;
+    app.prefs.assistant.let_see(true);
+    let mut h = harness(app, Some(rs), [1600.0, 1500.0]);
+    asks(&mut h, "blur that woman's face");
+    for (round, want, what) in [
+        (1, false, "nothing is blurred yet"),
+        (2, true, "the far end is open"),
+        (3, false, "it was said"),
+        (4, false, "between two distances"),
+        (5, false, "all but that: what is in front is there too"),
+        (6, true, "all but what is near"),
+        (7, false, "a mosaic hides"),
+        (8, true, "blurred again"),
+    ] {
+        let said = did(&stand, round, 0);
+        let is = said.contains("That hides nobody") && said.contains("correction 1");
+        assert_eq!(is, want, "{what}: {said}");
+    }
+    // The same in the panel, as the correction is and as it becomes.
+    const ROW: &str = "Blurred as a background, for its look. To hide something, use Mosaic or draw a window over it.";
+    h.state_mut().selection = [clip.clone()].into();
+    h.state_mut().secondaries.open = Some(1);
+    h.state_mut().show_tab(Tab::Colour);
+    settle(&mut h);
+    for group in ["Basic", "Wheels", "Curves", "Look LUT"] {
+        h.get_by_label(group).click();
+        settle(&mut h);
+    }
+    for (near, far, invert, want) in
+        [(None, Some(40.0), true, true), (Some(65.0), Some(98.0), true, false), (Some(85.0), None, false, true)]
+    {
+        let mut now = (**h.state().doc.project().clip(&clip).unwrap()).clone();
+        let w = secondary::find_mut(&mut now, 1).unwrap().window.as_mut().unwrap();
+        (w.near, w.far, w.invert) = (near, far, invert.then_some(true));
+        run(&mut h, Command::SetGrade(clip.clone(), Box::new(splice_app::grade::copy_grade(&now))));
+        settle(&mut h);
+        assert_eq!(h.query_by_label(ROW).is_some(), want, "{near:?} to {far:?}, {invert}");
+        if want {
+            h.get_by_label(ROW).scroll_to_me();
+            settle(&mut h);
+        }
+        shoot(&mut h, &format!("depth-row-{}", far.unwrap_or(100.0)));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What the assistant changes beside a depth mask leaves that as it was: it is told of the mask, and
 /// can write no more of it than its shape. Without its window a correction would be on everything.
 #[test]

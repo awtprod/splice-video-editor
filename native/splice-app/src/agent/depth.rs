@@ -14,7 +14,7 @@ use splice_models::depth::PACK;
 
 use super::schema::{flag, number, object, seconds, text, whole};
 use super::subject::{beside, shown};
-use super::tools::{Did, Kind, Measure, Tool, clip_of, these, time_of};
+use super::tools::{Did, Kind, Measure, Tool, clip_of, not_hidden, these, time_of};
 use crate::app::SpliceApp;
 use crate::commands::Command;
 use crate::depth::{Wanted, there};
@@ -209,6 +209,11 @@ fn told(app: &mut SpliceApp, w: &Wanted) -> Result<String, String> {
         let (part, at) = (share(&map, ends, outside, on), w.time.as_secs_f64());
         let _ = write!(said, " That is {part:.0}% of the {what} at {at:.2} s.");
         let _ = write!(said, " Distances over the {what}, a row at a time from the top: {}.", distances(&map, on));
+    }
+    if let Target::Window(id) = target
+        && splice_engine::secondary::blurs_a_ground(&c, id)
+    {
+        let _ = write!(said, " {}", not_hidden(&format!("correction {id}")));
     }
     said.push_str(CLOSE);
     if let Some(fitted) = app.map_fitted(clip, target) {

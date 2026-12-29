@@ -9,7 +9,7 @@ use std::sync::mpsc::Receiver;
 
 use serde_json::{Value, json};
 use splice_model::schema::{Clip, ClipKind, MediaKind, TrackKind, TrackRef, Transition};
-use splice_model::{ClipId, MediaId, Time, ValidProject};
+use splice_model::{ClipId, MediaId, Time, ValidProject, secondary};
 
 use super::eyes::Seen;
 use super::schema;
@@ -287,6 +287,7 @@ pub fn run(app: &mut SpliceApp, tool: &Tool, args: &Value) -> Result<Did, String
     app.doc.editor.selected = selected.filter(|id| app.selection.contains(id));
     if let Ok(Did::Said(said)) = &mut did {
         let note = app.status.as_ref().map(|s| without_folders(&s.text));
+        let note = [note, for_its_look(&before, &now)].into_iter().flatten().reduce(|a, b| format!("{a} {b}"));
         *said = outcome(&before, &now, std::mem::take(said), note);
     }
     app.status = app.status.take().or(status);
@@ -353,6 +354,30 @@ pub(super) fn outcome(before: &ValidProject, now: &ValidProject, said: String, n
         out["note"] = n.into();
     }
     out.to_string()
+}
+
+/// What is said of corrections whose blur a change has made one of a background: asked to hide somebody, the
+/// assistant must not say that they are hidden.
+fn for_its_look(before: &ValidProject, now: &ValidProject) -> Option<String> {
+    let mut which = Vec::new();
+    for c in before_and_after(before, now).1 {
+        let was = before.clip(&c.id);
+        for s in secondary::list(c).iter().filter(|s| splice_engine::secondary::blurs_a_ground(c, s.id)) {
+            let old = was.filter(|w| splice_engine::secondary::blurs_a_ground(w, s.id));
+            if old.and_then(|w| secondary::find(w, s.id)).is_none_or(|o| o.correction != s.correction) {
+                which.push(format!("correction {} of {}", s.id, c.id));
+            }
+        }
+    }
+    (!which.is_empty()).then(|| not_hidden(&first_of(which, 5).join(", ")))
+}
+
+/// That the blur of `which` hides nobody.
+pub(super) fn not_hidden(which: &str) -> String {
+    format!(
+        "Blurred as a background, for its look: {which}. That hides nobody. To hide a person or a thing, use \
+         mosaic instead of blur, or a drawn window over it."
+    )
 }
 
 fn before_and_after<'a>(before: &ValidProject, now: &'a ValidProject) -> (Vec<ClipId>, Vec<&'a Clip>) {

@@ -24,6 +24,10 @@ use crate::commands::Command;
 use crate::export::ExportSettings;
 use crate::theme;
 
+/// Said where a blur is a background's ([`splice_engine::secondary::blurs_a_ground`]).
+pub(crate) const FOR_ITS_LOOK: &str =
+    "Blurred as a background, for its look. To hide something, use Mosaic or draw a window over it.";
+
 mod fitted;
 
 pub(crate) use fitted::FITTED;

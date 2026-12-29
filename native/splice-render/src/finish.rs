@@ -29,9 +29,10 @@
 //! **What a map leaves out.** A window worked out of the picture ([`crate::maps`]) follows the
 //! edge of a thing, and most often it is the ground behind it that is blurred: the plain blur of the
 //! picture has the thing's own light in it, which then glows round it. Near such an edge the blur is therefore
-//! the mean of what the selection takes only ([`Pass::Join`]). Of a ground, all but a thing ([`ByMap`]), that
-//! is all: it is blurred for its look, and a mean of another width beside the thing would be seen as a smudge.
-//! What takes a thing is to hide it, and there is more to it. A mean of fewer pixels hides less, and
+//! the mean of what the selection takes only ([`Pass::Join`]). Of what plainly is a background
+//! ([`crate::maps::Taken::is_ground`]) that is all: it is blurred for its look, and a mean of another width
+//! beside the thing would be seen as a smudge.
+//! All else is to be hidden, and there is more to it. A mean of fewer pixels hides less, and
 //! the line where they end would be drawn sharp in it: so it is wider ([`WIDER`]), and a pixel counts
 //! the less the nearer it is to the edge ([`Pass::Weigh`]), and one that is taken in part only not at
 //! all ([`CLEAR`]). A pixel that has nearly nothing but taken ones round it gets the plain blur, and so
@@ -186,7 +187,7 @@ pub(crate) struct Hide {
 pub(crate) struct ByMap {
     /// Its values where nothing and everything is taken.
     range: [f64; 2],
-    /// It takes all but a thing: a ground that is blurred for its look, not to hide it.
+    /// It is a background that is blurred for its look, not to hide it ([`crate::maps::Taken::is_ground`]).
     ground: bool,
 }
 
@@ -198,10 +199,10 @@ pub(crate) fn hides(colour: Option<&LayerColour>) -> Vec<Hide> {
     let map = |s: &Secondary| {
         let w = s.window.as_ref()?;
         let MaskShape::Map(map) = &w.shape else { return None };
-        // (All but some colours of something is a ground; some colours of a ground are a thing.)
-        let ground = s.qualifier.is_none() && map.as_ref().is_some_and(|m| m.behind) != w.invert;
+        // (What nobody said anything of is hidden.)
+        let ground = map.as_ref().and_then(|m| m.taken).is_some_and(|t| s.is_ground(t));
         let range = if s.invert { [1.0 - w.opacity, 1.0] } else { [0.0, w.opacity] };
-        Some(ByMap { range, ground: ground != s.invert })
+        Some(ByMap { range, ground })
     };
     all.filter(|(_, s)| s.hides()).map(|(at, s)| Hide { at, mosaic: s.mosaic, blur: s.blur, map: map(s) }).collect()
 }
@@ -1391,11 +1392,16 @@ mod tests {
         assert_eq!(gaussian(0.0), vec![1.0]);
     }
 
-    /// All but a thing is a ground, however it is said; a thing is not, nor are some colours of a ground.
+    /// Every way in which a map's selection can be asked for, and whether its blur is for the look.
     #[test]
-    fn what_a_map_takes_is_a_ground_or_a_thing() {
-        let of = |behind: bool, turned: bool, colours: bool, invert: bool| {
-            let map = crate::maps::Coverage::new(1, 1, &[1.0]).unwrap().behind(behind);
+    fn only_what_plainly_is_a_background_is_blurred_for_its_look() {
+        use crate::maps::{Coverage, Taken};
+        let ground = |taken: Option<Taken>, turned: bool, invert: bool, colours: bool| {
+            let map = Coverage::new(1, 1, &[1.0]).unwrap();
+            let map = match taken {
+                Some(t) => map.taking(t),
+                None => map,
+            };
             let shape = MaskShape::Map(Some(std::sync::Arc::new(map)));
             let (x, y, w, h, angle, feather, expansion) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
             let window = crate::Mask { shape, x, y, w, h, angle, feather, expansion, opacity: 0.6, invert: turned };
@@ -1415,9 +1421,21 @@ mod tests {
             assert_eq!(map.range, if invert { [0.4, 1.0] } else { [0.0, 0.6] });
             map.ground
         };
-        for (behind, turned, invert) in (0..8).map(|i| (i & 1 > 0, i & 2 > 0, i & 4 > 0)) {
-            assert_eq!(of(behind, turned, false, invert), behind ^ turned ^ invert, "{behind} {turned} {invert}");
-            assert_eq!(of(behind, turned, true, invert), invert, "some colours: {behind} {turned} {invert}");
+        let depth = |near_open, far_open| Some(Taken::Depth { near_open, far_open });
+        // The window's invert and the correction's: neither, the one, the other, both.
+        const WAYS: [(bool, bool); 4] = [(false, false), (true, false), (false, true), (true, true)];
+        for (taken, want) in [
+            (Some(Taken::Subject), [false, true, true, false]),
+            // Farther than something; nearer than something; between two distances; everything.
+            (depth(false, true), [true, false, false, true]),
+            (depth(true, false), [false, true, true, false]),
+            (depth(false, false), [false; 4]),
+            (depth(true, true), [false; 4]),
+            (None, [false; 4]),
+        ] {
+            let is = |colours| WAYS.map(|(turned, invert)| ground(taken, turned, invert, colours));
+            assert_eq!(is(false), want, "{taken:?}");
+            assert_eq!(is(true), [false; 4], "some colours of {taken:?}");
         }
     }
 

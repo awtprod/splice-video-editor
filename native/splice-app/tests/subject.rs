@@ -495,6 +495,8 @@ fn what_is_round_it_is_blurred_hidden_or_graded() {
         );
         let own = s.correction.clone().unwrap();
         assert_eq!((own.blur, own.mosaic), (blur, mosaic));
+        let said = "Blurred as a background, for its look. To hide something, use Mosaic or draw a window over it.";
+        assert_eq!(h.query_by_label(said).is_some(), how == Use::Blur, "{label}: its row says what the blur is for");
         assert!(h.state().secondaries.open == Some(s.id) && h.state().subject.in_hand().is_none());
         shoot(&mut h, &format!("subject-05-{}", label.split(' ').next().unwrap().to_lowercase()));
         // The clip is whole again: the disc is as it was, and what is round it there, changed or not.
@@ -750,6 +752,9 @@ fn the_assistant_makes_one_by_what_it_sees() {
     let whole = did(&stand, 5, 0);
     assert!(whole.contains("all of the clip") && whole.contains("in 8 of these frames, at 1.67 to 1.96 s"), "{whole}");
     assert!(did(&stand, 6, 0).contains("\"window\":1"), "{}", did(&stand, 6, 0));
+    for (n, is) in [(5, false), (6, true), (9, true)] {
+        assert_eq!(did(&stand, n, 0).contains("That hides nobody"), is, "{n}: {}", did(&stand, n, 0));
+    }
     refused(7, "the window of correction 1: give window");
     refused(8, "leave use out");
     did(&stand, 9, 0);

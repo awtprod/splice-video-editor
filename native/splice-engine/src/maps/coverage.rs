@@ -2,7 +2,7 @@
 //! for both kinds expansion and feather, in the masks' units (fractions of the picture's height).
 //! Done once for a frame and its numbers, on the processor; the renderer only samples it.
 
-use splice_render::maps::Coverage;
+use splice_render::maps::{Coverage, Taken};
 
 use super::{Data, Map, depth_of};
 
@@ -19,6 +19,14 @@ pub struct Take {
 }
 
 impl Take {
+    /// It in the renderer's terms.
+    pub(crate) fn taken(&self) -> Taken {
+        match self.depth {
+            Some([near, far, _]) => Taken::Depth { near_open: near <= 0.0, far_open: far >= 1.0 },
+            None => Taken::Subject,
+        }
+    }
+
     /// It as something to look up by.
     pub(crate) fn key(&self) -> [u32; 5] {
         let [a, b, c] = self.depth.unwrap_or([-1.0; 3]);
@@ -54,9 +62,7 @@ pub fn coverage(map: &Map, take: &Take, aspect: f64) -> Coverage {
             lines(&mut v, Lines::columns(w, h), |l, out| mean(l, part * down, out));
         }
     }
-    let c = Coverage::new(map.width, map.height, &v).expect("a map has a fair size");
-    // (With an open far end it takes whatever is behind something; else a thing, near or between two depths.)
-    c.behind(take.depth.is_some_and(|[_, far, _]| far >= 1.0))
+    Coverage::new(map.width, map.height, &v).expect("a map has a fair size").taking(take.taken())
 }
 
 /// The part of a depth from `near` to `far`.
@@ -300,19 +306,21 @@ mod tests {
         assert_eq!(worst(&none, |_, _| 0.0).0, 0.0);
     }
 
-    /// All that is farther than something is a ground; what is near, or between two depths, is a thing. So
-    /// is a subject.
+    /// The renderer is told what it is: by that it blurs a background for its look and hides the rest.
     #[test]
-    fn what_goes_on_to_the_far_end_is_behind_something() {
-        for (range, behind) in [
-            (Some([0.4, 1.0, 0.1]), true),
-            (Some([0.0, 0.4, 0.1]), false),
-            (Some([0.4, 0.7, 0.1]), false),
-            (None, false),
+    fn a_coverage_says_what_it_takes() {
+        let depth = |near_open, far_open| Taken::Depth { near_open, far_open };
+        for (range, taken) in [
+            (Some([0.4, 1.0, 0.1]), depth(false, true)),
+            (Some([0.0, 0.4, 0.1]), depth(true, false)),
+            (Some([0.4, 0.7, 0.1]), depth(false, false)),
+            (Some([0.0, 1.0, 0.1]), depth(true, true)),
+            (None, Taken::Subject),
         ] {
             let map = if range.is_some() { ramp() } else { subject(|u, _| u) };
             let of = || coverage(&map, &take(range, 0.0, 0.0), ASPECT);
-            assert!(of() == of().behind(behind) && of() != of().behind(!behind), "{range:?}");
+            let other = if taken == Taken::Subject { depth(true, true) } else { Taken::Subject };
+            assert!(of() == of().taking(taken) && of() != of().taking(other), "{range:?}");
         }
     }
 
