@@ -1314,11 +1314,13 @@ pub fn each_seen(project: &Project, (first, stop): (i64, i64), f: Seer<'_>) {
     }
 }
 
-/// The same for what is seen inside clip `c` while it is, the clip itself not included.
+/// The same for what is seen inside clip `c` while it is, the clip itself not included. (How long that is, the
+/// clip after it has a part in: its transition may begin with this one.)
 pub fn each_inside(project: &Project, c: &Arc<Clip>, f: Seer<'_>) {
     let alone = Project { clips: [c.clone()].into_iter().collect(), ..project.clone() };
     let planned = planned(&alone);
-    on_screen(&planned, ALL).for_each(|d| inside(&planned, &d, d.frames, f));
+    let frames = spans(project, c);
+    on_screen(&planned, ALL).for_each(|d| inside(&planned, &d, frames, f));
 }
 
 /// What a clip of a [`planned`] sequence that plays another one shows of that between these frames.

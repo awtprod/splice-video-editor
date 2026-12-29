@@ -245,8 +245,8 @@ pub fn without_tracks(p: &ValidProject, base: Option<&Path>, store: Store) -> (V
     }
 }
 
-/// The clips of `was` with something that followed a track, and does not `now`, by their names.
-pub(crate) fn let_go(was: &ValidProject, now: &ValidProject) -> Vec<String> {
+/// The clips of `was` with something that followed a track, and does not `now`.
+pub(crate) fn let_go(was: &ValidProject, now: &ValidProject) -> Vec<ClipId> {
     if ValidProject::ptr_eq(was, now) {
         return Vec::new();
     }
@@ -254,7 +254,7 @@ pub(crate) fn let_go(was: &ValidProject, now: &ValidProject) -> Vec<String> {
         |p: &Project, c: &Clip| model::all_of(c).into_iter().filter(|(_, f)| model::track_of(p, f).is_some()).count();
     let of = |c: &std::sync::Arc<Clip>| {
         let n = now.clip(&c.id)?;
-        (found(now, n) < found(was, c)).then(|| crate::agent::tools::clip_name(now, n))
+        (found(now, n) < found(was, c)).then(|| c.id.clone())
     };
     was.clips.iter().filter(|c| model::any(c)).filter_map(of).collect()
 }

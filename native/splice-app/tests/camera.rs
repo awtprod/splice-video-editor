@@ -1413,30 +1413,153 @@ fn a_nest_is_marked_for_what_is_lost_in_it() {
     assert_eq!((marks(&h, &nest), kept(&mut h)), (vec![], vec![]));
 }
 
+/// A nest is seen for longer than it lasts when the next clip begins with a dissolve: its mark says what is lost
+/// then too, as the question before an export does.
+#[test]
+fn a_nest_is_marked_for_what_is_lost_while_it_dissolves() {
+    use splice_app::standing::in_frames;
+    let _one = serial();
+    let Some((mut h, _dir, [film, title])) = opened("camera-nest-dissolve", dark, true) else { return };
+    let place = json!({ "clip": title, "scene": film, "at": 0, "x": 50, "y": 50, "stands": "facing" });
+    tool(&mut h, "place_in_scene", place).unwrap();
+    // The footage ends after a second, and so does the first part of the sequence that it is in.
+    change(&mut h, |p| of(p, &film).duration = time(24));
+    run(&mut h, Command::Select(vec![film.clone(), title.clone()], SelectMode::Replace));
+    run(&mut h, Command::Nest("Inner".into()));
+    let nested = h.state().doc.project().to_project();
+    let mut a = (**nested.clips.iter().find(|c| c.kind == ClipKind::Video).unwrap()).clone();
+    (a.duration, a.link_group) = (time(24), None);
+    let set = |h: &mut App, start: i64, dissolve: Option<i64>| {
+        let a = Clip { start: time(start), ..a.clone() };
+        let b = Clip {
+            id: "b".into(),
+            start: time(start + 24),
+            duration: time(20),
+            transition: dissolve.map(|_| splice_model::schema::Transition::Dissolve),
+            transition_duration: dissolve.map(time),
+            ..a.clone()
+        };
+        let clips = splice_model::clips::Clips::from_vec(vec![Arc::new(a), Arc::new(b)]);
+        change(h, |p| p.clips = clips.clone());
+        let p = h.state().doc.project().clone();
+        // (As the timeline has it, which keeps what it found.)
+        let found: Vec<String> =
+            p.clips.iter().flat_map(|c| h.state_mut().timeline.marks.get(&p, c).to_vec()).collect();
+        let asked: Vec<String> = in_frames(&p, (0, 100)).iter().map(|l| format!("In “Inner”: {l}")).collect();
+        assert_eq!(found, asked, "the export asks about the same");
+        assert!(marks(h, &"b".into()).is_empty());
+        found
+    };
+    let want = |to: &str| [format!("In “Inner”: “Here” on V4: {AWAY} (from 01:00:01:00 to {to}).")];
+    assert_eq!(set(&mut h, 0, None), Vec::<String>::new());
+    assert_eq!(set(&mut h, 0, Some(12)), want("01:00:01:12"));
+    assert_eq!(set(&mut h, 7, Some(12)), want("01:00:01:12"));
+    assert_eq!(set(&mut h, 7, Some(6)), want("01:00:01:06"));
+    assert_eq!(set(&mut h, 7, None), Vec::<String>::new());
+}
+
+/// The corners of a whole picture, and those of a sign in it.
+const WHOLE: [[f64; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+const SIGN: [[f64; 2]; 4] = [[0.8, 0.8], [0.95, 0.8], [0.95, 0.95], [0.8, 0.95]];
+/// They cross.
+const CROSSED: [[f64; 2]; 4] = [[1.2, 1.2], WHOLE[1], WHOLE[2], WHOLE[3]];
+
+fn put_corners(h: &mut App, title: &ClipId, corners: [[f64; 2]; 4]) {
+    let mut fx = splice_app::effects::ClipFx::of(&clip(h, title));
+    let of = |i: usize| {
+        let [u, v] = splice_model::pin::CORNERS[i];
+        [Some((corners[i][0] - u) * 100.0), Some((corners[i][1] - v) * 100.0)]
+    };
+    let [[x1, y1], [x2, y2], [x3, y3], [x4, y4]] = std::array::from_fn(of);
+    fx.pin = Some(splice_model::pin::Pin { x1, y1, x2, y2, x3, y3, x4, y4, ..Default::default() });
+    run(h, Command::SetFx(title.clone(), Box::new(fx)));
+}
+
+/// Two clips that lose their places one right after the other: the status line says each while it is so.
+#[test]
+fn what_is_said_of_two_clips_goes_with_each() {
+    let _one = serial();
+    let Some((mut h, _dir, [_, title])) = opened("camera-two-on-the-way", dark, false) else { return };
+    let two: ClipId = "two".into();
+    change(&mut h, |p| {
+        let second =
+            Clip { id: two.clone(), track: serde_json::from_value(json!(7)).unwrap(), ..of(p, &title).clone() };
+        p.clips.push(Arc::new(second));
+    });
+    let (first, second) = (format!("on {}: ", clip(&h, &title).track), format!("on {}: ", clip(&h, &two).track));
+    let crossed = |h: &App| {
+        let s = says(h);
+        assert_eq!(s.matches("cross each other").count(), [&first, &second].iter().filter(|c| s.contains(**c)).count());
+        assert!(!s.contains("more."), "{s}");
+        (s.contains(&first), s.contains(&second))
+    };
+    // (Within a second, as an assistant is: a slow machine is not taken for a slow user.)
+    let now = |h: &mut App| {
+        if let Some(s) = h.state_mut().status.as_mut() {
+            s.at = std::time::Instant::now();
+        }
+    };
+    let both = |h: &mut App| {
+        h.state_mut().status = None;
+        put_corners(h, &title, CROSSED);
+        assert_eq!(crossed(h), (true, false), "{}", says(h));
+        let own = says(h);
+        h.state_mut().status.as_mut().unwrap().text = format!("Something else. {own}");
+        now(h);
+        put_corners(h, &two, CROSSED);
+        assert_eq!(crossed(h), (true, true), "{}", says(h));
+    };
+    both(&mut h);
+    put_corners(&mut h, &title, SIGN);
+    assert_eq!(crossed(&h), (false, true), "{}", says(&h));
+    // The one that is well is lost again, and then all is put right.
+    now(&mut h);
+    put_corners(&mut h, &title, CROSSED);
+    assert_eq!(crossed(&h), (true, true), "{}", says(&h));
+    put_corners(&mut h, &two, SIGN);
+    assert_eq!(crossed(&h), (true, false), "{}", says(&h));
+    put_corners(&mut h, &title, SIGN);
+    assert_eq!(says(&h), "Something else.");
+    // One that crosses in two places, one edit after the other, is named once, with both.
+    let key = |h: &mut App, at: &[(i64, f64)]| {
+        let mut fx = splice_app::effects::ClipFx::of(&clip(h, &title));
+        let keys: Vec<Value> = at.iter().map(|(f, value)| json!({ "time": time(*f), "value": value })).collect();
+        fx.keyframes = Some(serde_json::from_value(json!({ "pin.x1": keys, "pin.y1": keys })).unwrap());
+        now(h);
+        run(h, Command::SetFx(title.clone(), Box::new(fx)));
+        says(h)
+    };
+    let (once, well) = ([(0, 120.0), (6, 120.0), (10, 0.0)], [(0, 0.0)]);
+    let s = key(&mut h, &once);
+    assert!(crossed(&h).0 && s.matches("from 01").count() == 1, "{s}");
+    let s = key(&mut h, &[once[0], once[1], once[2], (30, 0.0), (34, 120.0)]);
+    assert!(crossed(&h).0 && s.matches("from 01").count() == 2, "{s}");
+    assert_eq!(key(&mut h, &well), "Something else.");
+    let mut fx = splice_app::effects::ClipFx::of(&clip(&h, &title));
+    fx.keyframes = None;
+    run(&mut h, Command::SetFx(title.clone(), Box::new(fx)));
+    // Undone, the same.
+    both(&mut h);
+    run(&mut h, Command::Action(Action::Undo));
+    assert_eq!(crossed(&h), (true, false), "{}", says(&h));
+    run(&mut h, Command::Action(Action::Undo));
+    assert_eq!(crossed(&h), (false, false), "{}", says(&h));
+}
+
 /// Corners that cross on the way to their places: the status line says so while they do.
 #[test]
 fn what_was_so_on_the_way_is_not_said_at_the_end() {
     let _one = serial();
     let Some((mut h, _dir, [_, title])) = opened("camera-on-the-way", dark, false) else { return };
-    let put = |h: &mut App, corners: [[f64; 2]; 4]| {
-        let mut fx = splice_app::effects::ClipFx::of(&clip(h, &title));
-        let of = |i: usize| {
-            let [u, v] = splice_model::pin::CORNERS[i];
-            [Some((corners[i][0] - u) * 100.0), Some((corners[i][1] - v) * 100.0)]
-        };
-        let [[x1, y1], [x2, y2], [x3, y3], [x4, y4]] = std::array::from_fn(of);
-        fx.pin = Some(splice_model::pin::Pin { x1, y1, x2, y2, x3, y3, x4, y4, ..Default::default() });
-        run(h, Command::SetFx(title.clone(), Box::new(fx)));
-    };
-    let (whole, sign) =
-        ([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], [[0.8, 0.8], [0.95, 0.8], [0.95, 0.95], [0.8, 0.95]]);
+    let put = |h: &mut App, corners| put_corners(h, &title, corners);
+    let (whole, sign) = (WHOLE, SIGN);
     let on_the_way = |n: usize| std::array::from_fn(|i| if i < n { sign[i] } else { whole[i] });
-    put(&mut h, [[1.2, 1.2], whole[1], whole[2], whole[3]]);
+    put(&mut h, CROSSED);
     assert!(says(&h).contains("cross each other"), "{}", says(&h));
     put(&mut h, on_the_way(4));
     assert!(!says(&h).contains("cross"), "{}", says(&h));
     // Undone: neither. And what else the line says stays.
-    put(&mut h, [[1.2, 1.2], whole[1], whole[2], whole[3]]);
+    put(&mut h, CROSSED);
     assert!(says(&h).contains("cross each other"), "{}", says(&h));
     let own = says(&h);
     h.state_mut().status.as_mut().unwrap().text = format!("Something else. {own}");

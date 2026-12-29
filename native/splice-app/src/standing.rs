@@ -83,10 +83,19 @@ fn said(p: &Project, c: &Clip, frames: (i64, i64)) -> Vec<Said> {
 
 /// The line that an edit added to the status line: gone when a later edit makes it untrue.
 pub(crate) struct Noted {
-    /// The project before that edit, and as it was looked at last.
+    /// The project before that edit.
     pub was: ValidProject,
-    pub seen: ValidProject,
+    /// The clips it is about.
+    pub clips: Vec<ClipId>,
     pub line: String,
+}
+
+/// What is said of what a clip that plays a sequence shows of it: that changes with the clip, how many frames it
+/// is seen (the next one's transition has a part in that) and the media only.
+struct Inside {
+    of: Arc<Clip>,
+    long: i64,
+    says: Arc<[String]>,
 }
 
 /// What the timeline says of the clips, found once for each state of the project.
@@ -94,10 +103,10 @@ pub(crate) struct Noted {
 pub struct Marks {
     of: Option<ValidProject>,
     said: HashMap<ClipId, Arc<[String]>>,
-    /// What is said of what the clips that play a sequence show of it: that changes with the clip and the
-    /// media only, for which each is kept.
-    inside: HashMap<ClipId, (Arc<Clip>, Arc<[String]>)>,
-    pub(crate) noted: Option<Noted>,
+    inside: HashMap<ClipId, Inside>,
+    /// What edits added to the status line, and the project for which it was looked at last.
+    pub(crate) noted: Vec<Noted>,
+    pub(crate) noted_in: Option<ValidProject>,
     /// What the user was told of before an export since they last pressed Export ([`Left::is`]): a yes is to
     /// that.
     pub(crate) told: HashSet<String>,
@@ -133,10 +142,10 @@ impl Marks {
         {
             return Arc::default();
         }
-        if let Some((of, known)) = self.inside.get(&c.id)
-            && crate::timeline::as_before(of, c)
-        {
-            return known.clone();
+        let (first, stop) = splice_engine::maps::spans(p, c);
+        let long = stop - first;
+        if let Some(known) = self.inside.get(&c.id).filter(|i| i.long == long && crate::timeline::as_before(&i.of, c)) {
+            return known.says.clone();
         }
         let mut lines = Vec::new();
         splice_engine::maps::each_inside(p, c, &mut |seq, c, frames| {
@@ -148,7 +157,7 @@ impl Marks {
             }
         });
         let found: Arc<[String]> = first_of(lines, NAMED).into();
-        self.inside.insert(c.id.clone(), (c.clone(), found.clone()));
+        self.inside.insert(c.id.clone(), Inside { of: c.clone(), long, says: found.clone() });
         found
     }
 }
@@ -181,15 +190,25 @@ pub(crate) fn new(before: &Project, now: &Project, c: &Clip) -> Option<String> {
     said_of(&new, now).into_iter().next()
 }
 
-/// What the user is told that lost its place since the project was `was` (nothing: all is as well as it was).
-pub(crate) fn let_go_since(was: &ValidProject, now: &ValidProject) -> String {
-    let names = crate::following::let_go(was, now);
+/// What the user is told that lost its place since the project was `was`, of the clips `of`, and which clips
+/// those are (nothing: all is as well as it was).
+pub(crate) fn let_go_since(
+    was: &ValidProject,
+    now: &ValidProject,
+    of: &dyn Fn(&ClipId) -> bool,
+) -> (String, Vec<ClipId>) {
+    let mut clips = crate::following::let_go(was, now);
+    clips.retain(of);
+    let names: Vec<String> = clips.iter().filter_map(|id| Some(clip_name(now, now.clip(id)?))).collect();
     let line = crate::following::said_let_go(&names, "the clip, the mask or the track it followed is gone");
-    let new = now.clips.iter().filter_map(|c| {
-        let why = new(was, now, c)?;
-        Some(format!("“{}” on {}: {why}.", clip_name(now, c), c.track))
-    });
-    line.into_iter().chain(first_of(new.collect(), 1)).collect::<Vec<_>>().join(" ")
+    let mut lost = Vec::new();
+    for c in now.clips.iter().filter(|c| of(&c.id)) {
+        if let Some(why) = new(was, now, c) {
+            lost.push(format!("“{}” on {}: {why}.", clip_name(now, c), c.track));
+            clips.push(c.id.clone());
+        }
+    }
+    (line.into_iter().chain(first_of(lost, 1)).collect::<Vec<_>>().join(" "), clips)
 }
 
 /// Something that lost its place in what an export draws.

@@ -258,7 +258,8 @@ monitor and the export (`splice-render` `colour`).
   `balance::near`: the brightnesses in seven parts and the cast of another clip as it is shown; where
   that comes no nearer, the clip keeps its own values. Always
   from the same start, so the answer does not depend on what the controls stood at. Black pictures and
-  bars do not count. Refused in words: black, even or offline pictures, titles, adjustment clips,
+  bars do not count. The clip is measured by itself, so a window that follows another clip counts where it
+  was first put, not where it goes. Refused in words: black, even or offline pictures, titles, adjustment clips,
   keyframes of a control that would be set, a bypassed grade.
 - **Secondary corrections** (`color.secondaries`, `secondary`; the reference has none): up to 8, in
   the list's order, after hue vs saturation and before the look LUT, so a look stays the last
