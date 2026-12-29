@@ -587,25 +587,33 @@ a time, new ones as they leave) are followed through the clip's frames at 960 wi
 begin (five points at a time with a guessed or given focal length, the pair that most agree on), the others are added
 by the points they share, and everything is adjusted together: every frame, every point, the focal length (one, or one a
 frame for a zoom) and one number for the lens' bend. What does not fit is left out and does not come back: people, cars.
-A camera that only turns is found as such; one that stands still, or a shot in which too little agrees, is refused with
-the reason. Written from the published methods; no code of others was used.
+A camera that only turns is found as such; where turning leaves more than a tenth unexplained, one that moves is tried too
+(a slider with something near). One that stands still, a shot in which too little agrees and a second shot in the range (fewer than
+a third of the points go on) are refused with the reason. Written from the published methods; no code of others was used.
 
 Measured on 48 to 72 frames of rendered scenes with known cameras (a slide, a half orbit, by hand, with a person
 walking through, a long lens, a zoom while moving, a bent lens, heavy grain): direction right to 0.02–0.12°, place to
 0.1–1.4 % of the way it went, focal length to 0.03–2.4 %, points 0.11–0.35 pixels off at 960 wide. On a tripod that zooms
-only the ratio of the focal lengths can be known. 2 to 6 seconds for such a shot on 20 shared cores; long takes with much
-moving in them take minutes (a take of 30 s with an actor in most of it was refused after two and a half).
+only the ratio of the focal lengths can be known. 3 to 10 seconds for such a shot on 20 shared cores. A take may have 3 600 frames
+(1 to 3 minutes) where points stay in sight for two seconds, about 1 800 where they do for one; a longer one is refused as too long.
+
+*What it cannot know.* Over flat ground or along a wall a shot does not show the lens: other focal lengths fit as well, with a
+tilt of their own (up to 30° in tests). That is measured (`Solved::lens`) and said, and the file's focal length is taken where it has
+one. Straight at a bare wall, going nearer is a zoom on a tripod. Something stiff that crosses a third of a panned tripod shot makes
+it a camera that moves: say that it only turns. A dissolve into another shot is not noticed.
 
 **Things in the scene** (`scene`, `splice-render`'s `Through`). A layer is drawn on a sheet the size of the frame and that is
 seen through one perspective map, with the footage's lens bend; what is behind the camera is cut off. Sampling and edges
-are measured where the pixel lies, so near and far parts are equally sharp. Layers without it are drawn as before, to the
+are measured where the pixel lies, so near and far parts are equally sharp; titles are drawn as finely as their largest part is
+seen. Where a thing goes comes from the project at the time asked for, never from the frame drawn last. Layers without it are drawn as before, to the
 bit. A lens *correction* on the footage is taken as straight around the thing's anchor, so far from it a large thing is a
 little off.
 
 **Corner pin** (`pin`, `camera_plane`). The same map from four corners. A surface is followed from frame to frame by the
-points on it, and put right by small pictures of it from the first frame, so that nothing adds up. On the rendered walls
-and floors 0.08–0.4 pixels on average at 960 wide (0.7 on a floor under heavy grain), 1.6 at worst (4 under grain);
-2 to 5 seconds for 72 frames.
+points on it, and put right by small pictures of it from the first frame, so that nothing adds up. A frame counts only where enough of the surface is seen, about half of it, to say where all four corners are; up
+to four frames before each gap are dropped, as something was already coming before it. On the rendered walls and floors 0.08–0.5
+pixels off on average at 960 wide, 1.8 at worst (4 under heavy grain); 2 to 5 seconds for 72 frames. It goes with what is on the
+surface: a page that scrolls on a screen takes the corners along, and so does whatever covers the surface in the frame it starts from.
 
 ## Not rendered yet
 
