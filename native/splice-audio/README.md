@@ -99,6 +99,14 @@ Stated in `layout.rs`, nowhere else:
 - A program on a device: in order when the device has the channels; 5.1 folded on a stereo
   device; stereo folded on a mono one; mono on both sides of a stereo one; extra channels silent.
 
+### Separated sound
+
+`parts` (feature `media`) keeps what a net of `splice-models` took a source apart into, a file for each block of the net's grid, 16 bits against the block's own peak and with a checksum; a block that is damaged is thrown away and is missing. `MediaProvider::with_parts` lets the mix read them. An event with levels plays
+
+`own + there × ((rest − 1) × own + Σ (levelᵢ − rest) × partᵢ)`
+
+so "everything else" is the source less its parts, and with every level at 0 dB the clip is its source, to the bit (`tests/separate.rs`). `there` is 1 where the parts are worked out and 0 where not, with 10 ms from one to the other; a block that comes while the clip plays is heard from the next second on. A level that changes while it plays goes there over 10 ms, without a new plan. The parts are added before anything else is done with the source: speed, reversing, channels, effects. Sound of more than two channels is folded to two as the mix does with any, and those two are taken apart: the parts of 5.1 are not 5.1. Parts take about 11.5 MB for a minute of a stereo voice, 32 MB for a minute of separated music.
+
 ### Offline render and the engine
 
 `render::PcmSource` is the pull API: `rate()`, `layout()`, `frames()`, `seek(frame)`, and

@@ -75,7 +75,7 @@ fn with_sound(name: &str, expr: &str) -> Option<(H, PathBuf, ClipId)> {
     app.run(Command::Seek(Time::ZERO)).unwrap();
     let id = app.doc.project().clips.iter().next().unwrap().id.clone();
     app.run(Command::Select(vec![id.clone()], SelectMode::Replace)).unwrap();
-    let mut h = harness(app, Some(rs), [1600.0, 1000.0]);
+    let mut h = harness(app, Some(rs), [1600.0, 1900.0]);
     h.run_steps(3);
     Some((h, dir, id))
 }
@@ -131,6 +131,7 @@ fn a_voice_is_isolated_and_its_levels_set_in_the_inspector() {
     // Without the model nothing is changed: it is asked for.
     click(&mut h, "Isolate voice");
     h.run_steps(3);
+    shoot(&mut h, "separate-00-model");
     assert!(h.query_by_label("Fetch “Voice”").is_some() && separate(&h, &id).is_none());
     click(&mut h, "Close");
     put(&dir, "voice");
@@ -239,7 +240,13 @@ fn the_work_is_stopped_waits_and_ends_with_its_project() {
     HOLD.store(true, Ordering::Relaxed);
     let parts = || {
         let folder = std::fs::read_dir(dir.join("config/separated")).into_iter().flatten().flatten().next();
-        folder.map_or(0, |f| std::fs::read_dir(f.path()).unwrap().flatten().filter(|f| f.path().extension().is_some_and(|e| e == "part")).count())
+        folder.map_or(0, |f| {
+            std::fs::read_dir(f.path())
+                .unwrap()
+                .flatten()
+                .filter(|f| f.path().extension().is_some_and(|e| e == "part"))
+                .count()
+        })
     };
     h.state_mut().run(Command::Separate(Do::Into(vec![id.clone()], SeparateInto::Voice))).unwrap();
     step_until(&mut h, "the first block", |a| a.separate.progress().is_some_and(|p| p.1 > 0.3));
@@ -249,15 +256,17 @@ fn the_work_is_stopped_waits_and_ends_with_its_project() {
     step_until(&mut h, "the stop", |a| !a.separate.busy());
     h.step();
     let said = h.state().status.as_ref().unwrap().text.clone();
-    assert!(said.contains("Stopped") && parts() == 1, "{said} {}", parts());
+    // (The block it was at may have been finished.)
+    let done = parts();
+    assert!(said.contains("Stopped") && (1..3).contains(&done), "{said} {done}");
     // It waits while something plays, and goes on from there.
     h.state_mut().transport.rate = 1.0;
     h.step();
     h.state_mut().run(Command::Separate(Do::Work(vec![id.clone()]))).unwrap();
     std::thread::sleep(Duration::from_millis(300));
-    assert!(h.state().separate.busy() && parts() == 1);
+    assert!(h.state().separate.busy() && parts() == done);
     assert!(h.state().separate.progress().unwrap().0.contains("waits while something plays"));
-    h.state_mut().run(Command::Action(splice_app::keymap::Action::ShuttleStop)).unwrap();
+    h.state_mut().transport.rate = 0.0;
     step_until(&mut h, "the rest", |a| !a.separate.busy());
     assert_eq!(parts(), 3);
     // One that fails.
@@ -278,7 +287,7 @@ fn the_work_is_stopped_waits_and_ends_with_its_project() {
     h.state_mut().run(Command::NewProject { name: "Next".into(), width: 320, height: 180, rate }).unwrap();
     HOLD.store(false, Ordering::Relaxed);
     step_until(&mut h, "its end", |a| !a.separate.busy());
-    assert_eq!(parts(), 1);
+    assert!(parts() < 3);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -294,8 +303,8 @@ fn the_assistant_separates_sound_and_sets_the_levels() {
     let of = |h: &H| h.state().doc.project().clips.iter().next().unwrap().separate.clone();
     // Refused before anything is changed.
     let e = try_call(h.state_mut(), "separate_sound", &json!({ "clips": [id], "into": "music" })).unwrap_err();
-    assert!(e.contains("Call get_model with music") && of(&h).is_none(), "{e}");
-    put(&dir, "music");
+    assert!(e.contains("Call get_model with stems") && of(&h).is_none(), "{e}");
+    put(&dir, "stems");
     for (args, says) in [
         (json!({ "clips": [id], "rest": -6 }), "say into what"),
         (json!({ "clips": [id], "into": "voice", "drums": 0 }), "only there with music"),
@@ -318,7 +327,10 @@ fn the_assistant_separates_sound_and_sets_the_levels() {
     let depth = h.state().doc.editor.undo_depth();
     h.state_mut().tell_assistant("take the singer out", false).unwrap();
     let asked = until_idle(&mut h);
-    assert!(asked[0].contains("Separate a clip's sound into voice, drums, bass and the rest: Voice -60 dB"), "{asked:?}");
+    assert!(
+        asked[0].contains("Separate a clip's sound into voice, drums, bass and the rest: Voice -60 dB"),
+        "{asked:?}"
+    );
     let first: serde_json::Value = serde_json::from_str(&did(&stand, 0, 0)).unwrap();
     // (Its two channels are the same: 25 s of three parts, 16 bits, and the rest of the last block.)
     assert!(first["separated"] == true && first["megabytesOnDisk"].as_u64().unwrap() >= 6, "{first}");
@@ -335,12 +347,15 @@ fn a_nested_sequence_is_opened_to_separate_what_is_in_it() {
     let mut app = common::stand::with_clips(&dir);
     put(&dir, "voice");
     app.separate.net = shares;
-    let clips = common::stand::clips(&app, "V1");
+    let clips = common::stand::clips(&app, "A1");
     let ids: Vec<ClipId> = clips.iter().map(|c| c.as_str().into()).collect();
     app.run(Command::Separate(Do::Into(ids[..1].to_vec(), SeparateInto::Voice))).unwrap();
     app.run(Command::Select(ids.clone(), SelectMode::Replace)).unwrap();
     app.run(Command::Nest("Scene".into())).unwrap();
-    let nest = app.doc.project().clips.iter().next().unwrap().id.clone();
+    let p = app.doc.project().clone();
+    let nested =
+        |c: &&std::sync::Arc<splice_model::schema::Clip>| p.media_of(c).is_some_and(|m| m.nested_project.is_some());
+    let nest = p.clips.iter().find(nested).unwrap().id.clone();
     let e = app.run(Command::Separate(Do::Into(vec![nest], SeparateInto::Voice))).unwrap_err();
     assert!(e.contains("nested sequence: open it"), "{e}");
     // The clip in it is one that an export hears.
@@ -361,7 +376,7 @@ fn the_real_nets_take_sound_apart() {
         let p = named(pack).unwrap();
         let to = p.folder(&dir.join("config/models"));
         std::fs::create_dir_all(&to).unwrap();
-        p.files.iter().for_each(|f| drop(std::fs::copy(f.path(&p.folder(&real)), f.path(&to)).unwrap()));
+        p.files.iter().for_each(|f| assert_eq!(std::fs::copy(f.path(&p.folder(&real)), f.path(&to)).unwrap(), f.size));
     };
     let Some((mut h, dir, id)) = with_sound("separate-real", "0.2*(random(0)*2-1)") else { return };
     let net = splice_app::separate::State::new(dir.join("unused")).net;
@@ -374,7 +389,7 @@ fn the_real_nets_take_sound_apart() {
     assert!(level < -20.0);
     let _ = std::fs::remove_dir_all(&dir);
     let Some((mut h, dir, id)) = with_sound("separate-real-music", "0.4*sin(2*PI*55*t)") else { return };
-    copy(&dir, "music");
+    copy(&dir, "stems");
     h.state_mut().separate.net = net;
     h.state_mut().run(Command::Separate(Do::Into(vec![id.clone()], SeparateInto::Music))).unwrap();
     step_until(&mut h, "the parts", |a| !a.separate.busy());

@@ -307,8 +307,8 @@ pub fn not_ready(
     resolve: &dyn Fn(&Media) -> Option<PathBuf>,
 ) -> Vec<String> {
     let ready = |h: &Heard| {
-        let kept = resolve(&h.media)
-            .and_then(|f| store.of_file(&f, h.media.kind == MediaKind::Video, h.separate.into).ok());
+        let kept =
+            resolve(&h.media).and_then(|f| store.of_file(&f, h.media.kind == MediaKind::Video, h.separate.into).ok());
         kept.is_none_or(|k| k.missing(k.blocks(h.from, h.to)).is_empty())
     };
     let mut names: Vec<String> = Vec::new();
@@ -325,7 +325,10 @@ pub fn said_not_ready(names: &[String]) -> Option<String> {
     let shown: Vec<String> = names.iter().take(3).map(|n| format!("“{n}”")).collect();
     let more = if names.len() > 3 { format!(" and {} more", names.len() - 3) } else { String::new() };
     (!names.is_empty()).then(|| {
-        format!("Not all of the sound of {}{more} is separated yet: where it is not, it is heard as it is.", shown.join(", "))
+        format!(
+            "Not all of the sound of {}{more} is separated yet: where it is not, it is heard as it is.",
+            shown.join(", ")
+        )
     })
 }
 

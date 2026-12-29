@@ -631,7 +631,8 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
         // Clips whose sound is separated: from the parts Splice worked out, else as they are.
         let parts = splice_audio::parts::Store::new(args.get("separated").unwrap_or_default());
         let find = |m: &splice_model::schema::Media| splice_engine::resolve_media(m, root.as_deref());
-        as_it_is = splice_audio::parts::said_not_ready(&splice_audio::parts::not_ready(&parts, seq, options.range, &find));
+        as_it_is =
+            splice_audio::parts::said_not_ready(&splice_audio::parts::not_ready(&parts, seq, options.range, &find));
         let root = root.clone();
         let provider =
             splice_audio::source::MediaProvider::new(move |m| splice_engine::resolve_media(m, root.as_deref()))

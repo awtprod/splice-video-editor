@@ -71,7 +71,7 @@ fn open_net(into: SeparateInto, models: &Path, stop: &AtomicBool) -> Result<Box<
 pub(crate) fn pack(into: SeparateInto) -> &'static str {
     match into {
         SeparateInto::Voice => "voice",
-        SeparateInto::Music => "music",
+        SeparateInto::Music => "stems",
     }
 }
 
@@ -385,7 +385,9 @@ impl SpliceApp {
                     return Ok(());
                 }
                 let p = self.doc.project();
-                let of = |(id, s): &(ClipId, Option<Separate>)| Some(Clip { separate: s.clone(), ..(**p.clip(id)?).clone() });
+                let of = |(id, s): &(ClipId, Option<Separate>)| {
+                    Some(Clip { separate: s.clone(), ..(**p.clip(id)?).clone() })
+                };
                 let stretches = self.heard_files(&set.iter().filter_map(of).collect::<Vec<_>>())?;
                 self.set_separate(set)?;
                 self.work_out(stretches).map(drop)
@@ -433,10 +435,10 @@ impl SpliceApp {
     /// Why a clip's sound cannot be taken apart, if so.
     pub(crate) fn why_not_separate(&self, c: &Clip) -> Option<&'static str> {
         let m = self.doc.project().media_of(c);
-        if !self.sounds(c) {
-            Some("It has no sound of its own.")
-        } else if m.is_some_and(|m| m.nested_project.is_some()) {
+        if m.is_some_and(|m| m.nested_project.is_some()) {
             Some("It is a nested sequence: open it, and separate the clips in it.")
+        } else if !self.sounds(c) {
+            Some("It has no sound of its own.")
         } else {
             None
         }
@@ -478,9 +480,10 @@ impl SpliceApp {
 
     fn files_of(&self, heard: Vec<Heard>) -> Result<Vec<Stretch>, String> {
         let find = |h: Heard| {
-            let file = self.proxies.view().find(&h.media, self.doc.base_dir()).ok_or_else(|| {
-                format!("The file of “{}” is not here: its sound cannot be separated.", h.media.name)
-            })?;
+            let file =
+                self.proxies.view().find(&h.media, self.doc.base_dir()).ok_or_else(|| {
+                    format!("The file of “{}” is not here: its sound cannot be separated.", h.media.name)
+                })?;
             Ok((h, file.path))
         };
         heard.into_iter().map(find).collect()

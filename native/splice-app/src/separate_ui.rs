@@ -144,7 +144,9 @@ impl SpliceApp {
         if missing > 0 {
             let what = match missing == of {
                 true => "Not worked out yet: the clip is heard as it was recorded.".into(),
-                false => format!("{} % is worked out: the rest is heard as it was recorded.", (of - missing) * 100 / of),
+                false => {
+                    format!("{} % is worked out: the rest is heard as it was recorded.", (of - missing) * 100 / of)
+                }
             };
             small(ui, what, theme::WARN);
             if ask.is_none() && !self.separate.busy() && ui.button("Work it out").clicked() {

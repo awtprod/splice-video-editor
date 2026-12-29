@@ -286,7 +286,8 @@ fn what_the_clips_hear_is_what_is_worked_out() {
     let voice = json!({"into": "voice", "rest": -60});
     let file = |id: &str| json!({"id": id, "name": id, "type": "video", "duration": 60, "src": format!("/{id}.mov"), "audioChannels": 2});
     let clip = |id: &str, media: &str, start: u32, separate: bool, more: Value| {
-        let mut c = json!({"id": id, "type": "video", "mediaId": media, "track": 1, "start": start, "duration": 4, "in": 10});
+        let mut c =
+            json!({"id": id, "type": "video", "mediaId": media, "track": 1, "start": start, "duration": 4, "in": 10});
         if separate {
             c["separate"] = voice.clone();
         }
