@@ -362,7 +362,7 @@ fn meant_of(app: &SpliceApp, a: &Value) -> Vec<u64> {
 
 /// Whether a call is about an export left from last time, which nobody has asked for since: the
 /// user is asked, whatever they said about changes.
-pub(super) fn about_kept(app: &SpliceApp, a: &Value) -> bool {
+pub(crate) fn about_kept(app: &SpliceApp, a: &Value) -> bool {
     let meant = meant_of(app, a);
     app.queue.jobs.iter().any(|j| j.state == State::Kept && meant.contains(&j.id))
 }
@@ -412,6 +412,7 @@ fn render_queue(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
                 .into(),
         );
     }
+    let mut not: Vec<(u64, String)> = Vec::new();
     for id in &asked {
         let Some(i) = app.queue.jobs.iter().position(|j| j.id == *id) else { continue };
         match (a["action"].as_str(), &app.queue.jobs[i].state) {
@@ -423,10 +424,21 @@ fn render_queue(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
             (Some("cancel"), _) => app.queue.jobs[i].state = State::Cancelled,
             (Some("remove"), _) => drop(app.queue.jobs.remove(i)),
             (_, State::Failed(_, there)) if !there.is_empty() => {
-                return Err("Files are there that it would replace, which is the user's to say in the Render queue panel. Or export again under another name.".into());
+                not.push((*id, "Files are there that it would replace, which is the user's to say in the Render queue panel. Or export again under another name.".to_string()));
             }
-            _ => app.retry(i, false)?,
+            _ => {
+                if let Err(e) = app.retry(i, false) {
+                    not.push((*id, e));
+                }
+            }
         }
     }
-    Ok(Did::Said(json!({ "done": asked.len(), "exports": super::look::exports(app) }).to_string()))
+    if not.len() == asked.len() {
+        return Err(not.swap_remove(0).1);
+    }
+    let mut out = json!({ "done": asked.len() - not.len(), "exports": super::look::exports(app) });
+    if !not.is_empty() {
+        out["notDone"] = not.into_iter().map(|(id, why)| json!({ "export": id, "why": why })).collect();
+    }
+    Ok(Did::Said(out.to_string()))
 }

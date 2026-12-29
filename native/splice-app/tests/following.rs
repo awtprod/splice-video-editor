@@ -12,10 +12,11 @@ use egui::accesskit::Role;
 use egui::{Event, Modifiers, PointerButton, Pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
+use serde_json::json;
 use splice_app::app::{SpliceApp, Tab};
 use splice_app::commands::{Command, SelectMode};
 use splice_app::effects::ClipFx;
-use splice_app::following::{FollowEdit, lost, without_tracks};
+use splice_app::following::{FollowEdit, left_behind, lost, without_tracks};
 use splice_app::keymap::Action;
 use splice_app::program::Drawn;
 use splice_engine::fonts::{Fonts, fonts, use_fonts};
@@ -23,9 +24,10 @@ use splice_engine::track::Way;
 use splice_model::edit::Edge;
 use splice_model::edit::ops::PlaceMode;
 use splice_model::edit::titles::TitlePatch;
+use splice_model::migrate::{ImportOptions, import_reference};
 use splice_model::schema::{Clip, ClipKind, Effects, Mask};
-use splice_model::track::Target;
-use splice_model::{ClipId, FrameRate, Time};
+use splice_model::track::{Sample, Samples, Target};
+use splice_model::{ClipId, FrameRate, Time, ValidProject};
 use splice_testmedia::{Moving, moving};
 
 type App = Harness<'static, SpliceApp>;
@@ -548,4 +550,48 @@ fn keyframes_that_cannot_go_as_far_say_so() {
     let store = splice_engine::stabilize::Store::new(std::env::temp_dir().join("follow-large-store"));
     let notes = without_tracks(&project, None, store).1;
     assert!(notes.len() == 1 && notes[0].contains(&limits), "{notes:?} without {limits}");
+}
+
+/// A title that stood still already is told of when an edit makes that longer, also where the first
+/// times stay as they were; and not when it only moves along the timeline.
+#[test]
+fn what_stands_still_for_longer_is_said_and_what_only_moves_is_not() {
+    use splice_model::edit::Ids;
+    use splice_model::edit::ops::{Ctx, remove_ranges};
+    let track = Samples::new(&[Sample { time: 0, at: [0.1, 0.5], scale: 1.0, rotation: 0.0 }]).unwrap();
+    let mask =
+        json!({ "shape": "ellipse", "track": { "file": "x", "runs": [{ "anchor": [0.5, 0.5], "path": track }] } });
+    let p = json!({ "name": "P", "width": 1920, "height": 1080, "fps": 25, "bins": [],
+        "trackState": { "video:2": { "locked": true } },
+        "media": [{ "id": "m", "name": "Film", "src": "/f.mov", "type": "video", "duration": 600, "fps": 25 }],
+        "clips": [
+            { "id": "c", "mediaId": "m", "type": "video", "track": 1, "start": 10, "duration": 40, "in": 0, "effects": { "masks": [mask] } },
+            { "id": "t", "type": "title", "title": "One", "track": 2, "start": 10, "duration": 40, "in": 0,
+              "follow": { "clip": "c", "mask": 0, "home": [0.4, 0.5, 0.2, 0.0] } },
+        ] });
+    let start = import_reference(&p, ImportOptions::default()).and_then(|i| i.valid()).expect("valid");
+    let mut ids = Ids::counter("n-");
+    let secs = Time::from_secs;
+    let mut cut = |p: &ValidProject, ranges: &[(i64, i64)], ripple: bool| {
+        let ranges: Vec<_> = ranges.iter().map(|(a, b)| (secs(*a), secs(*b))).collect();
+        let ctx = Ctx { time: secs(0), selected: None, linking: true, block: None };
+        remove_ranges(p, &ranges, ripple, &[], ctx, &mut ids).unwrap().expect("a change")
+    };
+    let holes = cut(&start, &[(15, 20), (25, 30), (35, 40)], false);
+    let said = left_behind(&start, &holes);
+    assert!(said.len() == 1 && said[0].contains(" and once more: "), "{said:?}");
+    // The third hole grows: the first two, which are named, are as they were.
+    let longer = cut(&holes, &[(40, 43)], false);
+    assert_eq!(left_behind(&holes, &longer), said);
+    // All of it five seconds earlier.
+    let mut open = holes.to_project();
+    open.track_state = Default::default();
+    let open = ValidProject::check(open).unwrap();
+    let earlier = cut(&open, &[(2, 7)], true);
+    assert_eq!(earlier.clip("t").unwrap().start, secs(5));
+    assert_eq!(left_behind(&open, &earlier), Vec::<String>::new());
+    // Nothing left to follow.
+    let gone = cut(&holes, &[(10, 50)], false);
+    let said = left_behind(&holes, &gone);
+    assert!(said.len() == 1 && said[0].contains(splice_engine::follow::GONE), "{said:?}");
 }

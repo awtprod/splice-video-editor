@@ -792,11 +792,28 @@ impl SpliceApp {
         let from = r.answers.len();
         let shown: Vec<usize> = (from..r.calls.len()).filter(|i| r.asks_about(&r.calls[*i])).collect();
         r.asks = false;
+        // (The exports it named may have ended meanwhile, and others come that it does not name.)
+        let queued = shown.iter().filter_map(|i| Some((r.calls[*i].entry, r.calls[*i].call.as_ref().ok()?)));
+        let queued: Vec<(usize, Value)> =
+            queued.filter(|(_, (t, _))| t.name == "render_queue").map(|(e, (_, a))| (e, a.clone())).collect();
         if make && self.agent.open != open {
             return self.other_sequence();
         }
+        let others = queued.iter().any(|(entry, a)| {
+            let now = deliver::queue_question(self, a);
+            now.is_some_and(|now| !matches!(&self.agent.log[*entry], Entry::Did { says, .. } if *says == now))
+        });
+        let Phase::Round(r) = &mut self.agent.phase else { return };
         let edits = shown.iter().any(|i| !r.calls[*i].asks_files);
         let stale = edits && !Arc::ptr_eq(&r.state, self.doc.editor.state());
+        if make && others {
+            let Phase::Round(r) = std::mem::take(&mut self.agent.phase) else { return };
+            let why = "The render queue changed while this waited for the user, so it was not done. \
+                       Read how the exports are now (get_project), and name the one that is meant.";
+            self.close_round(r, why, Step::Skipped);
+            self.agent.note("The render queue changed meanwhile: it looks again first.", false);
+            return self.ask_assistant();
+        }
         if make && stale {
             // (Its times and clips may be others by now, and it is another change than was shown.)
             let Phase::Round(r) = std::mem::take(&mut self.agent.phase) else { return };

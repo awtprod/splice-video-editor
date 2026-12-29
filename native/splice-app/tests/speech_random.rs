@@ -444,9 +444,19 @@ fn look(
 
 #[test]
 fn what_is_told_is_what_goes_on_any_timeline() {
+    what_is_told_is_what_goes(9);
+}
+
+/// (It begins with a pause that starts right at a cut with a transition into the next clip.)
+#[test]
+fn a_transition_beside_a_pause_stays_on_any_timeline() {
+    what_is_told_is_what_goes(33);
+}
+
+fn what_is_told_is_what_goes(seed: u64) {
     let number = |name: &str, or: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
-    let (seed, rounds) = (number("SPLICE_SEED", 9), number("SPLICE_ROUNDS", 60));
-    let dir = common::scratch("speech-random");
+    let (seed, rounds) = (number("SPLICE_SEED", seed), number("SPLICE_ROUNDS", 60));
+    let dir = common::scratch(&format!("speech-random-{seed}"));
     let mut d = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let files: Vec<PathBuf> = FILES.iter().map(|n| dir.join(n)).collect();
     for f in &files {

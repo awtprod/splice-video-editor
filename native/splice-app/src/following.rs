@@ -14,7 +14,7 @@ use splice_model::edit::ops::Ctx;
 use splice_model::follow::{self as model, Follow, Thing};
 use splice_model::schema::{Clip, ClipKind};
 use splice_model::track::Target;
-use splice_model::{ClipId, Project, ValidProject};
+use splice_model::{ClipId, Project, Time, ValidProject};
 
 use crate::app::SpliceApp;
 use crate::commands::Command;
@@ -74,25 +74,53 @@ pub fn lost(p: &ValidProject, c: &Clip) -> Option<String> {
     model::all_of(c).iter().find_map(|(_, f)| still(p, c, f))
 }
 
-/// What an edit has left behind: the clips that went along with a track and now stand still, or
-/// longer than before, each with when.
+/// What an edit has left behind: the clips that went along with a track and now do not, or stand
+/// still for longer than before, each with when.
 pub fn left_behind(before: &ValidProject, now: &ValidProject) -> Vec<String> {
-    let still = |c: &&std::sync::Arc<Clip>| {
-        let why = lost(now, c)?;
-        let new = before.clip(&c.id).and_then(|b| lost(before, b)).is_none_or(|was| was != why);
-        new.then(|| format!("“{}” on {}: {why}.", crate::agent::tools::clip_name(now, c), c.track))
+    // How much of it follows what is gone, and how long it stands still.
+    let stands = |p: &ValidProject, c: &Clip| {
+        let all = model::all_of(c);
+        let gone = all.iter().filter(|(_, f)| model::track_of(p, f).is_none()).count();
+        let still = all.iter().flat_map(|(_, f)| splice_engine::follow::still(p, c, f));
+        (gone, still.fold(Time::ZERO, |sum, (from, to)| sum + (to - from)))
     };
-    now.clips.iter().filter_map(|c| still(&c)).collect()
+    let left = |c: &std::sync::Arc<Clip>| {
+        if c.kind == ClipKind::Audio || !model::any(c) {
+            return None;
+        }
+        let was = before.clip(&c.id).map_or((0, Time::ZERO), |b| stands(before, b));
+        let is = stands(now, c);
+        let why = if is.0 > was.0 {
+            splice_engine::follow::GONE.to_string()
+        } else if is.1 > was.1 {
+            model::all_of(c).iter().find_map(|(_, f)| still(now, c, f))?
+        } else {
+            return None;
+        };
+        Some(format!("“{}” on {}: {why}.", crate::agent::tools::clip_name(now, c), c.track))
+    };
+    now.clips.iter().filter_map(left).collect()
+}
+
+/// The first `most` of `all`, and how many more there are.
+pub(crate) fn first_of(mut all: Vec<String>, most: usize) -> Vec<String> {
+    let more = all.len().saturating_sub(most);
+    if more > 0 {
+        all.truncate(most);
+        all.push(format!("And {more} more."));
+    }
+    all
 }
 
 /// When what of clip `c` goes along by `f` stands still although the track is there, in words.
 fn still(p: &ValidProject, c: &Clip, f: &Follow) -> Option<String> {
     let all = splice_engine::follow::still(p, c, f);
     let tc = |t| p.timecode().label(t);
-    let when = |(from, to): &(splice_model::Time, splice_model::Time)| format!("from {} to {}", tc(*from), tc(*to));
+    let when = |(from, to): &(Time, Time)| format!("from {} to {}", tc(*from), tc(*to));
     let more = match all.len() {
         0 => return None,
         1 | 2 => String::new(),
+        3 => " and once more".into(),
         n => format!(" and {} times more", n - 2),
     };
     let when = all.iter().take(2).map(when).collect::<Vec<_>>().join(if all.len() == 2 { " and " } else { ", " });
@@ -110,7 +138,7 @@ fn warning(ui: &mut Ui, text: &str) {
 /// The tracks that clip `id` can follow, those of clips on the timeline with it first.
 pub fn choices(p: &ValidProject, id: &str) -> Vec<Choice> {
     let Some(own) = p.clip(id) else { return Vec::new() };
-    let away = |c: &Clip| (c.start - own.end()).max(own.start - c.end()).max(splice_model::Time::ZERO);
+    let away = |c: &Clip| (c.start - own.end()).max(own.start - c.end()).max(Time::ZERO);
     let mut all: Vec<_> = p
         .clips
         .iter()

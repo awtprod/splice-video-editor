@@ -209,6 +209,24 @@ fn show(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         false => None,
     };
     let frame_of = if a["match_frame"].is_string() { Some(clip_of(&p, &a["match_frame"])?) } else { None };
+    let marks = !a["source_in"].is_null() || !a["source_out"].is_null();
+    if marks && source.is_none() && app.source.media.is_none() {
+        return Err("Name the clip in source too: none is open in the source monitor.".into());
+    }
+    // (What can still be refused comes first.)
+    if let Some(id) = source {
+        app.run(Command::OpenSource(id))?;
+    }
+    for (edge, k) in [(Edge::Start, "source_in"), (Edge::End, "source_out")] {
+        if let Some(t) = time_of(&p, &a[k])? {
+            // (The monitor shows a subclip in its file's own time.)
+            let t = t + app.source.shift;
+            app.run(Command::SourceMark(edge, Some(t)))?;
+        }
+    }
+    if let Some(id) = frame_of {
+        app.run(Command::MatchFrameOf(id))?;
+    }
     let set = |now: bool, v: &Value| v.as_bool().is_some_and(|on| on != now);
     let act = |app: &mut SpliceApp, action: Action| app.run(Command::Action(action));
     if set(app.prefs.snapping, &a["snapping"]) {
@@ -248,19 +266,6 @@ fn show(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         Some("out") => act(app, Action::ZoomOut)?,
         Some(_) => act(app, Action::ZoomFit)?,
         None => {}
-    }
-    if let Some(id) = source {
-        app.run(Command::OpenSource(id))?;
-    }
-    for (edge, k) in [(Edge::Start, "source_in"), (Edge::End, "source_out")] {
-        if let Some(t) = time_of(&p, &a[k])? {
-            // (The monitor shows a subclip in its file's own time.)
-            let t = t + app.source.shift;
-            app.run(Command::SourceMark(edge, Some(t)))?;
-        }
-    }
-    if let Some(id) = frame_of {
-        app.run(Command::MatchFrameOf(id))?;
     }
     if let Some(w) = a["workspace"].as_str() {
         app.lay_out(w == "classic");

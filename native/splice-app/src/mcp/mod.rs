@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use splice_model::edit::session::Editor;
 
+use crate::agent::deliver;
 use crate::agent::http::Wake;
 use crate::agent::tools::{self, Did, Kind, Measure, Tool};
 use crate::agent::{A_WHILE, Later};
@@ -446,6 +447,10 @@ impl SpliceApp {
         }
         if tools::users_own(self, job.tool, &job.args) {
             let e = "Nothing was done: only the user changes the shortcuts, the default transition, ripple mode, snapping, linked selection, the razor and how the panels are laid out, and has work kept less often. They do that in Splice: the timeline's buttons, the transitions' window, Preferences, the Window menu.";
+            return self.outside_did(&job, Err(e.into()));
+        }
+        if job.tool.name == "render_queue" && deliver::about_kept(self, &job.args) {
+            let e = "Nothing was done: only the user starts or takes off an export that was left from last time. They do that in Splice, in the Render queue panel. An export of yours can be named by its number.";
             return self.outside_did(&job, Err(e.into()));
         }
         let changes = matches!(kind, Kind::Change | Kind::Files);

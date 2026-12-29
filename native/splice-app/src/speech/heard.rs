@@ -958,7 +958,7 @@ impl Said {
     /// The pauses of `least` ms or more: only time that is known to be quiet, or to have a sound
     /// that is no word, from the transcripts of the clips the words beside it are in. And why one is
     /// not to be shortened without a look.
-    pub fn pauses(&self, least: u32) -> Vec<(Pause, Option<Doubt>)> {
+    pub fn pauses(&self, p: &ValidProject, least: u32) -> Vec<(Pause, Option<Doubt>)> {
         let mut out = Vec::new();
         let mut last = 0;
         for i in 1..self.words.len() {
@@ -979,6 +979,14 @@ impl Said {
             if self.words[i].to > self.words[last].to {
                 last = i;
             }
+        }
+        // (A pause that begins or ends right at a cut may have the transition in it. They go in one
+        // edit, on the tracks of all of them.)
+        let sure = out.iter().filter(|(_, doubt)| doubt.is_none());
+        let lanes = self.lanes(sure.map(|(pause, _)| pause.before - 1..pause.before + 1));
+        for (pause, doubt) in out.iter_mut().filter(|(_, doubt)| doubt.is_none()) {
+            let (from, to) = (time(pause.from + 1), time((pause.to - 1).max(pause.from + 1)));
+            *doubt = transitions(p, from, to, &lanes).into_iter().next().map(Doubt::Removes);
         }
         out
     }

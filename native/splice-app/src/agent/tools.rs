@@ -17,6 +17,7 @@ use super::wire::Offered;
 use crate::app::SpliceApp;
 use crate::clipboard::ClipEdit;
 use crate::commands::Command;
+use crate::following::{first_of, left_behind};
 use crate::keymap::Action;
 
 /// The most a tool answers, in characters.
@@ -317,14 +318,13 @@ pub(super) fn outcome(before: &ValidProject, now: &ValidProject, said: String, n
             c.transition_kind() == Transition::None && was.is_some()
         };
         let went = made.iter().filter(went).filter_map(|c| before.clip(&c.id));
-        let went: Vec<String> = went.take(20).map(|c| crate::transition_look::into_clip(before, c)).collect();
+        let went: Vec<String> = went.map(|c| crate::transition_look::into_clip(before, c)).collect();
         if !went.is_empty() {
-            out["transitionsGone"] = json!(went);
+            out["transitionsGone"] = json!(first_of(went, 20));
         }
-        let mut still = crate::following::left_behind(before, now);
+        let still = left_behind(before, now);
         if !still.is_empty() {
-            still.truncate(10);
-            out["leftBehind"] = json!(still);
+            out["leftBehind"] = json!(first_of(still, 10));
         }
         if before.timeline_end() != now.timeline_end() {
             out["timelineEnd"] = json!(secs(now.timeline_end()));

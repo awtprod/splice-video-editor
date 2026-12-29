@@ -808,8 +808,7 @@ impl SpliceApp {
         if !self.edit(|p, c, ids| ops::remove_ranges(p, ranges, true, about, c, ids))? {
             return Ok(());
         }
-        let mut still = crate::following::left_behind(&before, self.doc.project());
-        still.truncate(3);
+        let still = crate::following::first_of(crate::following::left_behind(&before, self.doc.project()), 3);
         let still: String = still.into_iter().map(|s| format!(" {s}")).collect();
         let gone = |t: Time| ranges.iter().fold(Time::ZERO, |sum, r| sum + (t.min(r.1) - r.0).max(Time::ZERO));
         self.stop_program();
