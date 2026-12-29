@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use splice_engine::maps::{CANCELLED, Content, Data, Made, Making, Map, Maps, Rgb, Shows, State, Upright, state};
-use splice_engine::subject::{Asked, Finder, Finding, about, check, takes, uncovered};
+use splice_engine::subject::{Asked, Finder, Finding, LIKE_THIS, about, check, takes, uncovered};
 use splice_model::Project;
 use splice_model::maps::Click;
 use splice_models::Error;
@@ -332,8 +332,22 @@ fn where_a_thing_was_not_found_is_kept_with_the_map() {
     assert_eq!((asks.len(), asks[0].map.as_str(), asks[0].frames), (1, first.as_str(), lost.len()));
     assert!(asks[0].at.ends_with(" to 00:00:01:11") && asks[0].clip.contains("clip.mov"), "{asks:?}");
     assert_eq!(uncovered(&q, &f.maps, (0, 20)), vec![], "that part of it has it everywhere");
+    // Every export asks so before it begins, and says it beside what refuses it.
+    let ready = |q: &Project, frames| splice_engine::maps::check(q, Some(&f.maps), &|_| Some(f.path.clone()), frames);
+    let mut two = q.clone();
+    let mut c = (*two.clips[0]).clone();
+    let other = serde_json::from_value(json!({"shape": "depth", "far": 50})).unwrap();
+    c.effects.as_mut().unwrap().masks.as_mut().unwrap().push(other);
+    two.clips.set(0, Arc::new(c));
+    let e = ready(&q, all).unwrap_err();
+    assert!(e.contains(&format!("was not found in {} frames", lost.len())) && e.ends_with(LIKE_THIS), "{e}");
+    assert_eq!(ready(&q, (0, 20)), Ok(()));
+    let e = ready(&two, all).unwrap_err();
+    assert!(e.contains("press Analyze") && e.contains("was not found in") && !e.contains(LIKE_THIS), "{e}");
     f.maps.agree(&first).unwrap();
-    assert_eq!(uncovered(&q, &f.maps, all), vec![]);
+    assert_eq!((uncovered(&q, &f.maps, all), ready(&q, all)), (vec![], Ok(())));
+    let e = ready(&two, all).unwrap_err();
+    assert!(e.contains("press Analyze") && !e.contains("was not found"), "{e}");
     // The same through a window that blurs, and one that blurs everything else.
     let window = |invert: bool| {
         let s = json!([{"id": 1, "window": mask(&q), "correction": {"blur": 3}}]);

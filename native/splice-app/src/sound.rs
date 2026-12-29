@@ -216,6 +216,7 @@ impl MixAudio {
             }
         };
         self.error = None;
+        self.provider.coming(&plan);
         if let Some(e) = &self.engine {
             e.set_live(plan);
             return true;

@@ -31,6 +31,9 @@ pub const RAMP_MIN_GRAIN: f64 = 0.004;
 pub const RAMP_LEAD: f64 = 0.001;
 pub const RAMP_HEAD: f64 = 0.006;
 pub const RAMP_HEAD_FADE: f64 = 0.004;
+/// Seconds of its input a stretch hears before and after the place it is at: half its longest grain, the
+/// search for where that fits, and what it fits it to. (Varispeed hears less.)
+pub const AROUND: f64 = RAMP_GRAIN + 2.0 * RAMP_SEEK + 0.01;
 pub const SINC_ZEROS: f64 = 8.0;
 pub const SINC_PHASES: usize = 256;
 pub const SINC_STEPS: f64 = 8.0;

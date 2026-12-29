@@ -168,6 +168,9 @@ impl Delivery {
     }
 }
 
+/// How much of a mix is run before a range that does not start at 0, seconds, at least.
+pub(crate) const PREROLL: f64 = 2.0;
+
 /// What to export.
 #[derive(Debug, Clone)]
 pub struct ExportOptions {
@@ -194,7 +197,7 @@ impl Default for ExportOptions {
             ceiling: Some(-1.0),
             normalization: None,
             format: SampleFormat::Pcm24,
-            preroll_seconds: 2.0,
+            preroll_seconds: PREROLL,
             pull_frames: None,
         }
     }
@@ -413,8 +416,7 @@ fn mix_source(
     let full = Plan::new(project, &PlanOptions::default())?;
     let (start, end) = export_span(&full, opts.rate, opts.range)?;
     let plan = if tracks.is_some() { Plan::new(project, &PlanOptions { tracks })? } else { full };
-    // A range that starts while an echo or a reverb rings hears it: 12 s covers all but the longest.
-    let preroll = (opts.preroll_seconds.max(plan.tail().min(12.0)) * opts.rate as f64) as usize;
+    let preroll = (plan.preroll(opts.preroll_seconds) * opts.rate as f64) as usize;
     let mixer = Mixer::new(Arc::new(plan), provider.clone(), opts.delivery.mixer(opts.rate, master, preroll));
     Ok(MixSource::new(mixer, start, end).with_pull(opts.pull_frames))
 }

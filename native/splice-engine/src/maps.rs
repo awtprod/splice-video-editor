@@ -1003,7 +1003,8 @@ fn stands(
 }
 
 /// Finds what an export cannot draw: the clips (nested sequences' too) with a mask that needs what
-/// is not there, named, before anything is written. `find` gives an item's own file. Between timeline
+/// is not there, named, before anything is written; and what a magic mask was to hide and has lost, unless
+/// the user agreed to that ([`crate::subject::uncovered`]). `find` gives an item's own file. Between timeline
 /// frames `first` and `stop` of the sequence. Every picture it needs is read (once while its file
 /// stays as it is): an export does not find out on the way that one is damaged. For a long sequence
 /// that takes a while: the interface's thread asks [`check_known`].
@@ -1013,7 +1014,8 @@ pub fn check(
     find: &dyn Fn(&Media) -> Option<PathBuf>,
     frames: (i64, i64),
 ) -> Result<(), String> {
-    check_with(project, maps, find, frames, true)
+    let why = check_with(project, maps, find, frames, true);
+    maps.map_or(why.clone(), |maps| crate::subject::asked(why, project, maps, frames))
 }
 
 /// [`check`] by what is known, without reading a picture. (The export itself reads them, before it
@@ -1024,7 +1026,8 @@ pub fn check_known(
     find: &dyn Fn(&Media) -> Option<PathBuf>,
     frames: (i64, i64),
 ) -> Result<(), String> {
-    check_with(project, maps, find, frames, false)
+    let why = check_with(project, maps, find, frames, false);
+    maps.map_or(why.clone(), |maps| crate::subject::asked(why, project, maps, frames))
 }
 
 fn check_with(

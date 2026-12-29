@@ -93,6 +93,9 @@ fn a_model_is_fetched_only_when_asked_stopped_and_gone_on_with() {
     // It goes on from there. What comes is not the model, and does not stay.
     go.store(true, Ordering::Relaxed);
     step_until(&mut h, "the other fetch's end", |_| voice.files[0].alone(part.parent().unwrap()).is_ok());
+    // (One that went on behind the stop would have come to the end, and deleted it as the wrong model.)
+    let left = std::fs::metadata(&part).expect("it stopped").len();
+    assert!((begun..voice.size()).contains(&left), "{left}");
     h.get_by_label("Fetch “Voice”").click();
     let said = |a: &splice_app::app::SpliceApp, what| a.status.as_ref().is_some_and(|s| s.text.contains(what));
     step_until(&mut h, "its end", |a| said(a, "not the model that was asked for") && !a.models.busy());
@@ -217,6 +220,49 @@ fn a_yes_is_for_what_was_asked_and_two_fetches_follow_each_other() {
     // (What comes is neither.)
     assert!(told(&stand, 2, 0).0.contains("not the model that was asked for"), "{}", told(&stand, 2, 0).0);
     assert!(told(&stand, 2, 1).0.contains("The connection broke off"), "{}", told(&stand, 2, 1).0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A model that something waits for is waited for until it comes, whatever becomes of another's fetch; and one
+/// whose fetch has just ended can be removed at once.
+#[test]
+fn what_waits_for_a_model_waits_on_when_another_does_not_come() {
+    let dir = common::scratch("models-waits");
+    let mut app = common::app(&dir);
+    // (Nobody is at that address any more.)
+    let gone = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    app.models.fetches_from = Some(format!("http://{gone}/model"));
+    let mut h = harness(app, None, [1280.0, 800.0]);
+    let waits = "This needs the model “Subject”. It goes on once that is there.";
+    assert!(!h.state_mut().has_pack("subject", Command::Models(Do::Close)));
+    h.run_steps(2);
+    assert!(h.query_by_label(waits).is_some());
+    // One that fails, and one that is stopped.
+    h.state_mut().run(Command::Models(Do::Fetch("voice"))).unwrap();
+    step_until(&mut h, "its end", |a| !a.models.busy());
+    h.run_steps(2);
+    assert!(h.query_by_label(waits).is_some(), "it failed");
+    let go = Arc::new(AtomicBool::new(false));
+    h.state_mut().models.fetches_from = Some(serve(vec![7; named("voice").unwrap().size() as usize], &go));
+    h.state_mut().run(Command::Models(Do::Fetch("voice"))).unwrap();
+    h.state_mut().run(Command::Models(Do::Stop)).unwrap();
+    h.run_steps(2);
+    assert!(h.query_by_label(waits).is_some(), "it was stopped");
+    go.store(true, Ordering::Relaxed);
+    // What it waits for is stopped: it waits no more.
+    h.state_mut().run(Command::Models(Do::Fetch("subject"))).unwrap();
+    h.state_mut().run(Command::Models(Do::Stop)).unwrap();
+    h.run_steps(2);
+    assert!(h.query_by_label(waits).is_none());
+
+    // (Without a frame between the end and the removal.)
+    h.state_mut().models.fetches_from = Some(format!("http://{gone}/model"));
+    h.state_mut().run(Command::Models(Do::Fetch("depth"))).unwrap();
+    let end = std::time::Instant::now() + Duration::from_secs(20);
+    while let Err(e) = h.state_mut().run(Command::Models(Do::Remove("depth"))) {
+        assert!(std::time::Instant::now() < end, "{e}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

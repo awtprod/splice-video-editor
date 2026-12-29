@@ -647,6 +647,59 @@ fn an_export_carries_the_mix_at_the_sources_level() {
     assert!((level(&out, 0.0, 0.2) - want).abs() < 0.1 && level(&out, 0.21, 0.9) < -100.0);
 }
 
+/// A block of separated sound that turns out to be damaged when it is read: the finished export says so.
+#[test]
+fn an_export_says_afterwards_that_separated_sound_was_damaged() {
+    use splice_audio::parts::{Store, grid};
+    use splice_model::separate::SeparateInto;
+    let dir = tm::scratch("cli-separated");
+    let (wav, mut project) = with_sound(&dir);
+    project["clips"][1]["separate"] = json!({"into": "voice", "rest": -60});
+    let (p, parts, out) = (write(&dir, "p.json", &project), dir.join("separated"), dir.join("out.mov"));
+    let source = splice_models::Content::of(&wav).unwrap().name();
+    let block = parts.join(format!("{source}-sound.{}/0.part", grid(SeparateInto::Voice).name));
+    std::fs::create_dir_all(block.parent().unwrap()).unwrap();
+    std::fs::write(&block, "no part").unwrap();
+    assert!(Store::new(&parts).of_file(&wav, false, SeparateInto::Voice).unwrap().missing([0]).is_empty());
+    let o = splice(&["export", &s(&p), &s(&out), "--codec", "prores_proxy", "--separated", &s(&parts), "--json"]);
+    let (err, words) = (String::from_utf8_lossy(&o.stderr).into_owned(), "The separated sound of “tone”");
+    assert!(o.status.success() && err.matches(words).count() == 1, "{err}");
+    let report: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert!(report["warnings"].to_string().contains(words), "{report}");
+    // Now it is known before; pictures have no sound to say it of.
+    let (seen, pictures) =
+        (["export", &s(&p), &s(&out), "--codec", "prores_proxy", "--separated", &s(&parts)], dir.join("x.png"));
+    assert_eq!(String::from_utf8_lossy(&splice(&seen).stderr).matches(words).count(), 1);
+    let o = splice(&["export", &s(&p), &s(&pictures), "--codec", "png", "--separated", &s(&parts)]);
+    assert!(o.status.success() && !String::from_utf8_lossy(&o.stderr).contains(words));
+}
+
+/// A picture's mask without its map refuses the export, and what the sound lacks is said beside it.
+#[test]
+fn an_export_that_lacks_a_map_and_separated_sound_names_both() {
+    let dir = tm::scratch("cli-both");
+    let (_, mut project) = with_sound(&dir);
+    project["clips"][1]["separate"] = json!({"into": "voice", "rest": -60});
+    project["clips"][0]["effects"] = json!({"masks": [{"shape": "depth", "far": 50}]});
+    let (p, out) = (write(&dir, "p.json", &project), dir.join("out.mov"));
+    let o = splice(&["export", &s(&p), &s(&out), "--codec", "prores_proxy"]);
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(!o.status.success() && !out.exists(), "{err}");
+    assert!(
+        err.contains("The separated sound of “tone”") && err.contains("the depth its mask uses is not worked out"),
+        "{err}"
+    );
+    // Nor can it show what a magic mask was to hide: it has none of the outlines that Splice made.
+    let click = json!({"time": 0, "x": 50, "y": 50, "keep": true});
+    let hides = json!({"shape": "subject", "invert": true, "clicks": [click]});
+    project["clips"][0]["effects"] = json!({ "masks": [hides] });
+    let p = write(&dir, "q.json", &project);
+    let o = splice(&["export", &s(&p), &s(&out), "--codec", "prores_proxy"]);
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    let named = err.contains("The separated sound of “tone”") && err.contains("press Follow through the clip");
+    assert!(!o.status.success() && !out.exists() && named, "{err}");
+}
+
 /// `splice export` writes the samples every export writes (`splice_audio::deliver`; the
 /// application's are compared with it in its own tests), with every sound tool in use, and says
 /// when they clip.

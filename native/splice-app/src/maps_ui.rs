@@ -7,7 +7,7 @@
 //! mask. The mask names its map as soon as the work starts (one undo step): what is there is drawn
 //! while the rest is made, and what was stopped or lost goes on from there.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,7 @@ use splice_model::{ClipId, Project, ValidProject};
 
 use crate::app::SpliceApp;
 use crate::commands::Command;
+use crate::export::ExportSettings;
 use crate::theme;
 
 /// What the row does.
@@ -217,7 +218,7 @@ impl SpliceApp {
         let mask = target.of(&clip).cloned().ok_or("This mask or window is not there any more.")?;
         let (shows, media) = Shows::of(&p, id)?;
         let file = self.resolve_media(media);
-        let path = file.and_then(|f| f.original().map(std::path::Path::to_path_buf));
+        let path = file.and_then(|f| f.original().map(Path::to_path_buf));
         let path = path.ok_or_else(|| format!("The original of {} is not here: relink it first.", media.name))?;
         let content = Content::of(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let maps = self.shared_maps();
@@ -324,10 +325,11 @@ impl SpliceApp {
         Some(said)
     }
 
-    /// Why an export of what is drawn at `frames` of `p` cannot be made: a mask has nothing to read.
-    pub(crate) fn maps_ready(&mut self, p: &Project, frames: (i64, i64)) -> Result<(), String> {
+    /// Why an export of what is drawn at `frames` of `p`, a project in the folder `base`, cannot be made: a
+    /// mask has nothing to read, or has lost what it hides and nobody agreed to that.
+    fn maps_ready(&mut self, p: &Project, base: Option<&Path>, frames: (i64, i64)) -> Result<(), String> {
         let maps = self.shared_maps();
-        let find = |m: &Media| self.resolve_media(m)?.original().map(std::path::Path::to_path_buf);
+        let find = |m: &Media| self.proxies.view().find(m, base)?.original().map(Path::to_path_buf);
         maps::check_known(p, Some(&maps), &find, frames)
     }
 
@@ -335,6 +337,28 @@ impl SpliceApp {
     pub(crate) fn map_failure(&self, clip: &ClipId, target: Target) -> Option<String> {
         let last = self.maps.said.as_ref().filter(|s| (&s.0, s.1) == (clip, target) && s.3)?;
         Some(last.2.clone())
+    }
+
+    /// The same for an export of the open sequence with these settings.
+    pub(crate) fn export_maps_ready(&mut self, s: &ExportSettings) -> Result<(), String> {
+        let selection: Vec<ClipId> = self.selection.iter().cloned().collect();
+        let Some((p, frames)) = crate::export::drawn(self.doc.project(), &selection, s) else { return Ok(()) };
+        if s.lost {
+            self.agree_lost(&p, frames)?;
+        }
+        let base = self.doc.base_dir().map(Path::to_path_buf);
+        self.maps_ready(&p, base.as_deref(), frames)
+    }
+
+    /// The same for the one at `i` in the render queue, of its own project. `agreed`: to what was lost.
+    pub(crate) fn job_maps_ready(&mut self, i: usize, agreed: bool) -> Result<(), String> {
+        let job = &self.queue.jobs[i];
+        let Some((p, frames)) = job.drawn() else { return Ok(()) };
+        let base = job.base().map(Path::to_path_buf);
+        if agreed {
+            self.agree_lost(&p, frames)?;
+        }
+        self.maps_ready(&p, base.as_deref(), frames)
     }
 
     /// How what a mask or window of a clip reads stands.

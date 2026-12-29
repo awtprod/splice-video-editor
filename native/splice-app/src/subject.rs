@@ -94,8 +94,6 @@ const SHOWN: usize = 960;
 const RESTS: Duration = Duration::from_millis(250);
 /// How often the monitor goes along while a thing is followed.
 const SHOWS: Duration = Duration::from_millis(400);
-/// How the question of an export ends.
-pub const LIKE_THIS: &str = "Export it like this?";
 /// What is to be known of a clip and its copy.
 pub(crate) const COPY_TOO: &str =
     "The copy above the title shows only the thing: what you change on the clip, change on the copy as well.";
@@ -417,20 +415,11 @@ impl SpliceApp {
         Ok(())
     }
 
-    /// Asks before an export shows a thing that was to be hidden and was lost; `agreed` is the answer, which
-    /// is kept with the map.
-    pub(crate) fn nothing_lost(&mut self, p: &Project, frames: (i64, i64), agreed: bool) -> Result<(), String> {
+    /// The user agrees that an export of these frames shows what was to be hidden and was lost there. It is
+    /// kept with the map.
+    pub(crate) fn agree_lost(&mut self, p: &Project, frames: (i64, i64)) -> Result<(), String> {
         let maps = self.shared_maps();
-        let all = engine::uncovered(p, &maps, frames);
-        if agreed {
-            return all.iter().try_for_each(|u| maps.agree(&u.map));
-        }
-        let one = |u: &engine::Uncovered| {
-            let n = if u.frames == 1 { "one frame".into() } else { format!("{} frames", u.frames) };
-            format!("{}: what the magic mask hides was not found in {n} ({}) and is seen if it is there.", u.clip, u.at)
-        };
-        let said: Vec<String> = all.iter().map(one).collect();
-        if said.is_empty() { Ok(()) } else { Err(format!("{} {LIKE_THIS}", said.join(" "))) }
+        engine::uncovered(p, &maps, frames).iter().try_for_each(|u| maps.agree(&u.map))
     }
 
     /// The row that says where something was not found, and goes there.

@@ -15,11 +15,17 @@ sha2 = "0.11"
 # Runs the nets on the processor, in Rust alone (MIT OR Apache-2.0).
 rten = { version = "0.28", optional = true, default-features = false, features = ["contrib", "onnx_format"] }
 rten-tensor = { version = "0.28", optional = true }
+# The spectrum of a sound (MIT; `rubato` in splice-media has it already).
+realfft = { version = "3.5", optional = true }
 
 [features]
 default = ["net"]
 # Off, only the files are looked after.
-net = ["dep:rten", "dep:rten-tensor"]
+net = ["dep:rten", "dep:rten-tensor", "dep:realfft"]
+
+[[example]]
+name = "separate"
+required-features = ["net"]
 
 [lints]
 workspace = true
