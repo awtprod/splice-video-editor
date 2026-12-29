@@ -218,6 +218,16 @@ fn name_of(clip: &Clip, target: Target) -> String {
 }
 
 impl Running {
+    /// What is done and for which mask, as the row of another one says it; `here`: of the same clip.
+    fn says(&self, p: &Project, here: bool) -> String {
+        let does = match Kind::of(&self.of.0) {
+            Some(Kind::Subject) => "following the subject",
+            _ => "working out the depth",
+        };
+        let clip = p.clip(&self.clip).filter(|_| !here).map(|c| splice_engine::maps::named(p, c));
+        format!("{does} in {} ({})", clip.as_deref().unwrap_or("this clip"), self.name)
+    }
+
     /// Why this is no longer what was asked for, in `p`.
     fn ended_by(&self, p: &Project) -> Option<&'static str> {
         let Some(clip) = p.clip(&self.clip) else { return Some("its clip is gone") };
@@ -623,18 +633,30 @@ impl SpliceApp {
         let mut edits = Vec::new();
         if let Some(r) = &self.maps.running {
             let (done, of) = r.job.progress();
-            let whose = if r.clip == *id && r.target == target { String::new() } else { format!(" for {}", r.name) };
+            let own = r.clip == *id && r.target == target;
+            let other = if own { String::new() } else { r.says(&p, *id == r.clip) };
+            if !own {
+                ui.add(small(format!("{}. This one can be worked out after that.", sentence(&other))));
+            }
             let text = match r.job.waits() {
                 true => "It goes on when the export is done".to_string(),
-                false if kind == Kind::Subject => format!("Following{whose}… {done} of {of} frames"),
-                false => format!("Analyzing{whose}… {done} of {of} frames"),
+                false if !own => format!("{done} of {of} frames"),
+                false if kind == Kind::Subject => format!("Following… {done} of {of} frames"),
+                false => format!("Analyzing… {done} of {of} frames"),
             };
             ui.add(egui::ProgressBar::new(done as f32 / of as f32).text(text));
             ui.horizontal(|ui| {
-                if ui.button("Stop").on_hover_text("What was worked out so far is kept").clicked() {
+                // (Beside another mask's row they say that it is that other work they end.)
+                let mut end = |does: &str, tip: &str| {
+                    let label = if own { does.to_string() } else { format!("{does} {other}") };
+                    let b = ui.button(if own { does.to_string() } else { format!("{does} that one") });
+                    b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+                    b.on_hover_text(if own { tip.to_string() } else { format!("{label}. {tip}") }).clicked()
+                };
+                if end("Stop", "What was worked out so far is kept.") {
                     edits.push(MapEdit::Stop);
                 }
-                if ui.button("Cancel").on_hover_text("Nothing of this run is kept").clicked() {
+                if end("Cancel", "Nothing of this run is kept.") {
                     edits.push(MapEdit::Cancel);
                 }
             });

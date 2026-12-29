@@ -28,12 +28,14 @@ pub struct Coverage {
     pub(crate) width: u32,
     pub(crate) height: u32,
     data: Vec<f16>,
+    /// It takes all that is behind something, not a thing: see [`Coverage::behind`].
+    pub(crate) behind: bool,
     id: u64,
 }
 
 impl PartialEq for Coverage {
     fn eq(&self, o: &Coverage) -> bool {
-        self.id == o.id || (self.width, &self.data) == (o.width, &o.data)
+        self.id == o.id || (self.width, self.behind, &self.data) == (o.width, o.behind, &o.data)
     }
 }
 
@@ -46,7 +48,13 @@ impl Coverage {
             return Err(Error::Unsupported(format!("a map of {width}×{height} with {} values", data.len())));
         }
         let data = data.iter().map(|v| f16::from_f32(v.clamp(0.0, 1.0))).collect();
-        Ok(Coverage { width, height, data, id: NEXT.fetch_add(1, Ordering::Relaxed) })
+        Ok(Coverage { width, height, data, behind: false, id: NEXT.fetch_add(1, Ordering::Relaxed) })
+    }
+
+    /// Whether it takes the ground behind a thing, not the thing. A blur is made for the look there, and to
+    /// hide what it takes elsewhere ([`crate::finish`]).
+    pub fn behind(self, behind: bool) -> Coverage {
+        Coverage { behind, ..self }
     }
 
     /// Its samples across and down.

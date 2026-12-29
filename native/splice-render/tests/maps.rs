@@ -300,6 +300,93 @@ fn what_a_map_leaves_out_does_not_glow_into_what_it_blurs() {
     }
 }
 
+/// The same as a map of what is behind something: not to hide it, for the look.
+fn behind(takes: &dyn Fn(f64, f64) -> bool) -> Option<Mask> {
+    let data: Vec<f32> = (0..W * H).map(|i| f32::from(u8::from(takes(middle(i).0, middle(i).1)))).collect();
+    let shape = MaskShape::Map(Some(Arc::new(Coverage::new(W, H, &data).unwrap().behind(true))));
+    Some(Mask { shape, opacity: 1.0, ..map(1, 1, 0.0) })
+}
+
+/// A blurred ground is for the look: everywhere, up to the thing, it is the mean of the ground's own pixels
+/// with the plain blur's weights. Nothing of the thing is in it, and it is no wider beside it.
+#[test]
+fn a_blurred_ground_is_the_plain_blur_without_the_thing() {
+    let Some(mut ctx) = ctx() else { return };
+    let away = |x: f64, y: f64| (x - 48.0).hypot(y - 27.0);
+    let ground = |x: f64, y: f64| away(x, y) >= 12.0;
+    // Stripes, which a wider mean would wash out.
+    let picture = |x: f64, y: f64| match ground(x, y) {
+        false => 235,
+        true if (x / 7.0).floor().rem_euclid(2.0) == 0.0 => 150,
+        true => 40,
+    };
+    let bare = blurred(&mut ctx, &picture, None, 0.0);
+    for blur in [0.04, 0.08, 0.15] {
+        let s = blur * f64::from(H);
+        let r = (4.0 * s).ceil() as i64;
+        let light = |v: f32| f64::from(v).powf(2.4);
+        let want = |i: u32| {
+            let (cx, cy) = (i64::from(i % W), i64::from(i / W));
+            let (mut sum, mut all) = (0.0, 0.0);
+            for (dx, dy) in (-r..=r).flat_map(|y| (-r..=r).map(move |x| (x, y))) {
+                let (x, y) = ((cx + dx).clamp(0, i64::from(W) - 1) as u32, (cy + dy).clamp(0, i64::from(H) - 1) as u32);
+                if ground(middle(y * W + x).0, middle(y * W + x).1) {
+                    let k = (-((dx * dx + dy * dy) as f64) / (2.0 * s * s)).exp();
+                    (sum, all) = (sum + k * light(bare[(y * W + x) as usize]), all + k);
+                }
+            }
+            (sum / all).powf(1.0 / 2.4)
+        };
+        let got = blurred(&mut ctx, &picture, behind(&ground), blur);
+        let mut off = 0.0f64;
+        for i in (0..W * H).filter(|i| i % 3 == 0) {
+            let (x, y) = middle(i);
+            if ground(x, y) && away(x, y) < 27.0 {
+                off = off.max((f64::from(got[i as usize]) - want(i)).abs());
+            } else if !ground(x, y) {
+                assert_eq!(got[i as usize], bare[i as usize], "{x}, {y}: the thing itself");
+            }
+        }
+        assert!(off < 0.01, "{blur}: {off} from the mean of the ground");
+    }
+}
+
+/// However it is asked for, all but a thing is a ground: a map of what is behind something, or one of a
+/// thing turned round, in the window or in the correction. Turned round twice it is the thing again.
+#[test]
+fn whatever_way_it_is_turned_a_ground_is_a_ground() {
+    let Some(mut ctx) = ctx() else { return };
+    let thing = |x: f64, y: f64| (x - 48.0).hypot(y - 27.0) < 12.0;
+    let not = |x: f64, y: f64| !thing(x, y);
+    let picture = |x: f64, y: f64| if (x / 7.0).floor().rem_euclid(2.0) == 0.0 && !thing(x, y) { 150 } else { 40 };
+    ctx.frame = Uploader::new()
+        .upload(&ctx.gpu, &grey((0..W * H).map(|i| picture(middle(i).0, middle(i).1)).collect()))
+        .unwrap();
+    let mut of = |window: Option<Mask>, turned: bool, invert: bool| {
+        let window = window.map(|w| Mask { invert: turned, ..w });
+        let one =
+            Secondary { qualifier: None, window, invert, correction: Correction::NEUTRAL, mosaic: 0.0, blur: 0.08 };
+        let secondaries = Some(Arc::new(Secondaries { list: vec![one], ..Default::default() }));
+        let chain = Arc::new(ColourChain { clamp: true, ..Default::default() });
+        ctx.draw(1, |l| {
+            l.colour = Some(LayerColour { chain: chain.clone(), mix: 0.0, secondaries: secondaries.clone() })
+        })
+    };
+    let (is, isnt) = (taking(&thing), taking(&not));
+    let ground = of(behind(&not), false, false);
+    let hidden = of(isnt.clone(), false, false);
+    let far = |a: &[[f32; 4]], b: &[[f32; 4]]| a.iter().zip(b).map(|(a, b)| (a[0] - b[0]).abs()).fold(0.0, f32::max);
+    assert!(far(&ground, &hidden) > 0.05, "a ground is not blurred like what is hidden");
+    for (name, got, want) in [
+        ("a thing's window turned round", of(is.clone(), true, false), &ground),
+        ("a thing's correction turned round", of(is.clone(), false, true), &ground),
+        ("both", of(isnt, true, true), &hidden),
+        ("a ground's, both", of(behind(&not), true, true), &ground),
+    ] {
+        assert!(far(&got, want) < 0.002, "{name}: {}", far(&got, want));
+    }
+}
+
 /// The same with a map a quarter of the picture's size, as one of a 4K picture is: its soft edge takes
 /// a part of the thing's own pixels. (The plain blur is brighter by 0.1 at 2 pixels, by 0.4 above.)
 #[test]
