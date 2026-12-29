@@ -5,8 +5,8 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::json;
@@ -33,6 +33,8 @@ fn middle(n: f64) -> [f64; 2] {
 struct ByColour {
     looks: Arc<AtomicUsize>,
     slow: Arc<AtomicBool>,
+    /// The width and height of the picture it saw last, and the disc's middle in it (fractions).
+    saw: Arc<Mutex<(usize, usize, [f64; 2])>>,
     broken: Arc<AtomicBool>,
 }
 
@@ -55,7 +57,13 @@ impl Eyes for ByColour {
             let c = &p.rgb[(y * p.width + x) * 3..];
             f32::from(c[0]) > 1.3 * f32::from(c[2])
         };
-        Ok((0..CELLS * CELLS).map(|i| orange(at(i))).collect())
+        let seen: Vec<bool> = (0..CELLS * CELLS).map(|i| orange(at(i))).collect();
+        let on = |of: fn(usize) -> usize| {
+            let all = seen.iter().enumerate().filter(|c| *c.1).map(|c| of(c.0) as f64 + 0.5);
+            all.sum::<f64>() / seen.iter().filter(|s| **s).count() as f64 / CELLS as f64
+        };
+        *self.saw.lock().unwrap() = (p.width, p.height, [on(|i| i % CELLS), on(|i| i / CELLS)]);
+        Ok(seen)
     }
 
     fn outline(&self, seen: &Vec<bool>, whole: &[(usize, &bool)], _: &[&bool], c: &[Point]) -> Result<Outline, Error> {
@@ -80,6 +88,11 @@ struct Film {
 
 impl Film {
     fn new(name: &str) -> Film {
+        Film::lying(name, None)
+    }
+
+    /// The same film; if so, a phone's: it is to be turned by so many degrees (and mirrored) to stand upright.
+    fn lying(name: &str, turned: Option<(&str, bool)>) -> Film {
         let dir = tm::scratch(name);
         let path = dir.join("clip.mov");
         let thing = |t: f64| [middle(t)[0], middle(t)[1], 1.0, 0.0];
@@ -94,6 +107,15 @@ impl Film {
         };
         // (One key frame: going backwards has to read the file from its beginning.)
         moving(&path, &scene, &["-c:v", "libx264", "-crf", "8", "-g", "300", "-pix_fmt", "yuv420p"]);
+        if let Some((by, mirrored)) = turned {
+            let plain = dir.join("plain.mov");
+            std::fs::rename(&path, &plain).unwrap();
+            let (from, to) = (plain.to_str().unwrap(), path.to_str().unwrap());
+            let mut how = vec!["-display_rotation", by];
+            how.extend(mirrored.then_some("-display_hflip"));
+            how.extend(["-i", from, "-c", "copy", to]);
+            tm::ffmpeg(&how);
+        }
         let eyes = ByColour::default();
         let own = eyes.clone();
         let finder = Arc::new(Finding::new(move || Ok(own.clone())));
@@ -230,6 +252,31 @@ fn a_correction_takes_over_what_it_does_not_change() {
     let two = [click(10, true, 0), click(12, true, 1)];
     let one = f.finder.outline(&f.asked(&p, &two), time(12)).unwrap();
     assert!(!one.kept && f.maps.frames(&about(&two, &Content::of(&f.path).unwrap()).id()).is_empty());
+}
+
+#[test]
+fn a_phone_s_picture_is_seen_upright_and_kept_as_it_lies() {
+    // (By which angle it is to be turned against the clock, and where the disc of frame 0 is then.)
+    let (x, y) = (60.0 / W as f64, 0.5);
+    for (by, mirrored, at) in [
+        ("90", false, [y, 1.0 - x]),
+        ("-90", false, [1.0 - y, x]),
+        ("180", false, [1.0 - x, y]),
+        ("-90", true, [y, 1.0 - x]),
+    ] {
+        let f = Film::lying(&format!("subject-lying{by}{mirrored}"), Some((by, mirrored)));
+        let clicks = [click(0, true, 0)];
+        let p = f.project(0.0, 0.5, &clicks);
+        let one = f.finder.outline(&f.asked(&p, &clicks), time(0)).unwrap();
+        let (w, h, saw) = *f.eyes.saw.lock().unwrap();
+        assert_eq!((w, h), if by == "180" { (W, H) } else { (H, W) }, "{by}");
+        assert!((saw[0] - at[0]).abs() < 0.02 && (saw[1] - at[1]).abs() < 0.02, "{by} {mirrored}: {saw:?}, not {at:?}");
+        is_the_disc(&one.map, 0);
+        assert_eq!(f.follow(&p, &clicks).unwrap().frames, 11);
+        (0..12).for_each(|n| {
+            is_the_disc(&f.maps.frame(&about(&clicks, &Content::of(&f.path).unwrap()).id(), n).unwrap(), n as usize)
+        });
+    }
 }
 
 #[test]

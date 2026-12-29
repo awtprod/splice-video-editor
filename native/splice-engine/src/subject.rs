@@ -5,6 +5,9 @@
 //! A map belongs to the file and the clicks. When a click is added it is another map, which takes over
 //! from the one before every frame that comes out the same ([`Plan::same`]): so a correction is followed
 //! only as far as the clicks beside it.
+//!
+//! The nets know the world the right way up. So a phone's picture, which lies on its side in the file, is
+//! turned for them, with the clicks on it; the map is turned back and lies as the file's picture does.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,7 +20,7 @@ use splice_models::subject::edge::{Edge, lay};
 use splice_models::subject::shot::{self, OBJECTS, Picture, Plan, here};
 use splice_models::subject::{Eyes, Point};
 
-use crate::maps::{About, CANCELLED, Content, Control, Data, Frames, Go, Kind, Made, Map, Maps, Shows};
+use crate::maps::{About, CANCELLED, Content, Control, Data, Frames, Go, Kind, Made, Map, Maps, Shows, Upright};
 
 /// What works it out, and the version of that and of how its edge is laid: with another one, all maps are
 /// made anew.
@@ -153,7 +156,7 @@ where
             let mut seen = |f: i64| Ok(looked.at(&*eyes, f as usize)?.1);
             let (cells, whole) = here(&*eyes, &plan, n as i64, &mut seen).map_err(said)?;
             let (picture, _) = looked.at(&*eyes, n).map_err(said)?;
-            let map = laid(&picture, &cells);
+            let map = laid(&picture, &cells, looked.frames.upright);
             if whole {
                 let about = about(&a.clicks, &a.file);
                 if !a.maps.frames(&about.id()).contains(&(n as u64)) {
@@ -204,12 +207,13 @@ where
             word.set(control.step(done.get(), of));
             word.get() == Go::On
         };
-        let (size, spans) = (size(&frames), left.iter().map(|n| (*n, frames.span(*n as usize))));
+        let (upright, size) = (frames.upright, size(&frames));
+        let spans = left.iter().map(|n| (*n, frames.span(*n as usize)));
         let spans: BTreeMap<i64, _> = spans.collect();
         let mut block = Block::default();
         let mut picture = |n: i64| if ask() { block.read(&mut frames, n as usize, size) } else { Err(Error::Stopped) };
         let mut keep = |n: i64, picture: &Picture, cells: &[f32]| {
-            writer.put(n as u64, spans[&n], &laid(picture, cells)).map_err(Error::Model)?;
+            writer.put(n as u64, spans[&n], &laid(picture, cells, upright)).map_err(Error::Model)?;
             done.set(writer.written());
             Ok(if ask() { shot::Go::On } else { shot::Go::Stop })
         };
@@ -241,9 +245,10 @@ impl<E: Eyes> Looked<E> {
     }
 }
 
-fn laid(picture: &Picture, cells: &[f32]) -> Map {
+fn laid(picture: &Picture, cells: &[f32], upright: Upright) -> Map {
     let data = Data::Subject(lay(picture, cells, Edge::default()));
-    Map { width: picture.width as u32, height: picture.height as u32, data }
+    let map = Map { width: picture.width as u32, height: picture.height as u32, data };
+    if upright == Upright::default() { map } else { upright.back(&map) }
 }
 
 fn cancelled(writer: crate::maps::Writer) -> Result<Made, String> {
@@ -261,13 +266,16 @@ fn said(e: Error) -> String {
 /// What the clicks mean in the file's frames (all of them, whatever the clip shows: so a trim changes
 /// nothing of what was followed).
 fn plan(frames: &Frames, clicks: &[Click]) -> Result<Plan, String> {
-    let at = |c: &Click| Point { x: (c.x / 100.0) as f32, y: (c.y / 100.0) as f32, keep: c.keep };
+    let at = |c: &Click| {
+        let (x, y) = frames.upright.place(((c.x / 100.0) as f32, (c.y / 100.0) as f32));
+        Point { x, y, keep: c.keep }
+    };
     let clicks: Vec<_> =
         clicks.iter().map(|c| shot::Click { frame: frames.at(c.time) as i64, at: at(c), object: c.object }).collect();
     Plan::new(&clicks, (0, frames.len() as i64 - 1))
 }
 
-/// The size of the pictures that are read, and of the maps.
+/// The size of the pictures as they are read, and of the maps.
 fn size(frames: &Frames) -> (u32, u32) {
     let (w, h) = frames.size;
     let by = (f64::from(LONGEST) / f64::from(w.max(h).max(1))).min(1.0);
@@ -276,8 +284,11 @@ fn size(frames: &Frames) -> (u32, u32) {
 }
 
 fn read(frames: &mut Frames, n: usize, (w, h): (u32, u32)) -> Result<Picture, Error> {
-    let rgb = frames.read(n, w, h).map_err(Error::Model)?;
-    Ok(Picture { width: w as usize, height: h as usize, rgb: rgb.data })
+    let mut rgb = frames.read(n, w, h).map_err(Error::Model)?;
+    if frames.upright != Upright::default() {
+        rgb = frames.upright.turned(&rgb);
+    }
+    Ok(Picture { width: rgb.width as usize, height: rgb.height as usize, rgb: rgb.data })
 }
 
 /// Pictures read ahead on the way back.
