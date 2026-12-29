@@ -1,0 +1,492 @@
+//! Depth that holds still. The net looks at every picture by itself: the same wall gets another
+//! number in the next one, and a mask made of it flickers. Three things are done about it, a frame at
+//! a time, with nothing in memory but the frame before:
+//!
+//! 1. **Where everything was** ([`Motion`]): blocks of the picture are looked for in the one before.
+//! 2. **One scale**: the net's numbers are fitted (a factor and an offset) to those the same places had
+//!    before, whatever moved by itself left out. The first picture's own range is 0 to 100 percent.
+//! 3. **Smoothing along the motion**, where the picture and the depth say it is the same place: what
+//!    was hidden, or changed its distance, is taken as the net gives it. So edges stay sharp.
+//!
+//! At a cut nothing is found again, and it begins anew.
+
+/// How far a new value goes to the net's: the rest is what the place had before.
+const NEW: f32 = 0.25;
+/// Depths that differ by this much (percent) are mostly not the same place, or it has moved.
+const SAME_DEPTH: f32 = 4.0;
+/// So are places whose lightness differs by this much (0..1).
+const SAME_LIGHT: f32 = 0.05;
+/// The side of a block that is looked for, samples.
+const BLOCK: usize = 8;
+
+/// Depths of the pictures of one shot, one after the other.
+#[derive(Default)]
+pub struct Steady {
+    before: Option<Before>,
+}
+
+struct Before {
+    width: usize,
+    height: usize,
+    /// Percent of the shot's depth: 0 near, 100 far.
+    percent: Vec<f32>,
+    light: Vec<Plane>,
+}
+
+/// The net's lowest (farthest) and highest numbers in a picture, without the odd sample.
+pub fn range(disparity: &[f32]) -> [f32; 2] {
+    let mut some: Vec<f32> = disparity.iter().step_by(1 + disparity.len() / 50_000).copied().collect();
+    if some.is_empty() {
+        return [0.0, 1.0];
+    }
+    some.sort_unstable_by(f32::total_cmp);
+    let at = |part: f32| some[(part * (some.len() - 1) as f32) as usize];
+    [at(0.002), at(0.998)]
+}
+
+impl Steady {
+    /// Goes on after a frame that was worked out before: its depths and its picture.
+    pub fn after(percent: Vec<f32>, rgb: &[u8], width: u32, height: u32) -> Steady {
+        let (width, height) = (width as usize, height as usize);
+        let fits = percent.len() == width * height && rgb.len() == 3 * percent.len();
+        Steady { before: fits.then(|| Before { width, height, percent, light: light(rgb, width, height) }) }
+    }
+
+    /// The next picture's depth, percent. `disparity`: the net's; `shot`: the [`range`] that is 0 to
+    /// 100 percent where a shot begins.
+    pub fn next(&mut self, disparity: &[f32], rgb: &[u8], width: u32, height: u32, shot: [f32; 2]) -> Vec<f32> {
+        let (width, height) = (width as usize, height as usize);
+        let light = light(rgb, width, height);
+        let same = self.before.take().filter(|b| (b.width, b.height) == (width, height));
+        let held = same.and_then(|b| held(&b, disparity, &light));
+        let percent = held.unwrap_or_else(|| {
+            let [far, near] = shot;
+            // (A picture without depth, a wall say, is not made to have some.)
+            let deep = (near - far).max(0.05 * near.abs()).max(1e-3);
+            disparity.iter().map(|d| (near - d) / deep * 100.0).collect()
+        });
+        self.before = Some(Before { width, height, percent: percent.clone(), light });
+        percent
+    }
+}
+
+/// `disparity` on the scale of the frame before, and smoothed; `None` after a cut.
+fn held(b: &Before, disparity: &[f32], light: &[Plane]) -> Option<Vec<f32>> {
+    let motion = Motion::of(light, &b.light)?;
+    let (w, h) = (b.width, b.height);
+    let (now, old) = (&light[0], &b.light[0]);
+    let was = Plane { w, h, v: b.percent.clone() };
+    // The same places in both.
+    let mut pairs = Vec::with_capacity(w * h / 16);
+    for y in (2..h).step_by(4) {
+        for x in (2..w).step_by(4) {
+            let [dx, dy] = motion.block(x / BLOCK, y / BLOCK);
+            let (px, py) = (x as f32 + dx, y as f32 + dy);
+            if inside(px, w) && inside(py, h) {
+                let off = (now.v[y * w + x] - old.at(px, py)) / SAME_LIGHT;
+                pairs.push([disparity[y * w + x], was.at(px, py), (-off * off).exp()]);
+            }
+        }
+    }
+    let (by, plus) = fit(&pairs)?;
+    let mut out = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            let new = disparity[y * w + x] * by + plus;
+            let mine = now.v[y * w + x];
+            // Of the motions of the blocks around, the one that fits this sample.
+            let mut best = (f32::MAX, new, 0.0);
+            for [dx, dy] in motion.around(x, y) {
+                let (px, py) = (x as f32 + dx, y as f32 + dy);
+                if !inside(px, w) || !inside(py, h) {
+                    continue;
+                }
+                let there = was.at(px, py);
+                let (light, depth) = ((mine - old.at(px, py)) / SAME_LIGHT, (new - there) / SAME_DEPTH);
+                let off = light * light + depth * depth;
+                if off < best.0 {
+                    best = (off, there, (-off).exp());
+                }
+            }
+            out.push(new + (best.1 - new) * (1.0 - NEW) * best.2);
+        }
+    }
+    Some(out)
+}
+
+fn inside(v: f32, n: usize) -> bool {
+    v >= 0.0 && v <= (n - 1) as f32
+}
+
+/// The factor and the offset that make the first of each pair the second, by their weights (the
+/// third), those that do not fit left out more and more. `None`: too few do.
+fn fit(pairs: &[[f32; 3]]) -> Option<(f32, f32)> {
+    let mut line: Option<(f64, f64)> = None;
+    for round in 0..12 {
+        // (Percent: from what a first guess may be off to what the net is.)
+        let off = [30.0, 15.0, 8.0, 5.0, 3.0][round.min(4)];
+        let (mut n, mut sx, mut sy, mut sxx, mut syy, mut sxy) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        for [x, y, w] in pairs {
+            let (x, y) = (f64::from(*x), f64::from(*y));
+            let mut w = f64::from(*w);
+            if let Some((a, b)) = line {
+                let e = (a * x + b - y) / off;
+                w *= 1.0 / (1.0 + e * e).powi(2);
+            }
+            (n, sx, sy) = (n + w, sx + w * x, sy + w * y);
+            (sxx, syy, sxy) = (sxx + w * x * x, syy + w * y * y, sxy + w * x * y);
+        }
+        if n < 0.02 * pairs.len() as f64 + 10.0 {
+            return None;
+        }
+        let (mx, my) = (sx / n, sy / n);
+        let (vx, vy, c) = (sxx / n - mx * mx, syy / n - my * my, sxy / n - mx * my);
+        // Nearer is less. (Neither is more certain than the other: the slope between both ways to
+        // fit, which does not shrink a little with every frame.)
+        line = Some(if vx > 1e-9 && vy > 1e-4 && c < 0.0 {
+            let a = -(vy / vx).sqrt();
+            (a, my - a * mx)
+        } else {
+            // All at one distance: only the offset.
+            let a = line.map_or(-1.0, |l| l.0);
+            (a, my - a * mx)
+        });
+    }
+    line.map(|(a, b)| (a as f32, b as f32))
+}
+
+// --------------------------------------------------------------------------------- the motion
+
+/// Numbers in rows.
+struct Plane {
+    w: usize,
+    h: usize,
+    v: Vec<f32>,
+}
+
+impl Plane {
+    /// Between its samples; at its edges, the edge.
+    fn at(&self, x: f32, y: f32) -> f32 {
+        let (x, y) = (x.clamp(0.0, (self.w - 1) as f32), y.clamp(0.0, (self.h - 1) as f32));
+        let (i, j) = (x as usize, y as usize);
+        let (a, b) = (x - i as f32, y - j as f32);
+        let (k, l) = ((i + 1).min(self.w - 1), (j + 1).min(self.h - 1));
+        let row = |j: usize| self.v[j * self.w + i] * (1.0 - a) + self.v[j * self.w + k] * a;
+        row(j) * (1.0 - b) + row(l) * b
+    }
+
+    fn half(&self) -> Plane {
+        let (w, h) = ((self.w / 2).max(1), (self.h / 2).max(1));
+        let mut v = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                let (a, b) = (2 * x, (2 * x + 1).min(self.w - 1));
+                let (c, d) = (2 * y * self.w, (2 * y + 1).min(self.h - 1) * self.w);
+                v.push((self.v[c + a] + self.v[c + b] + self.v[d + a] + self.v[d + b]) / 4.0);
+            }
+        }
+        Plane { w, h, v }
+    }
+}
+
+/// The lightness of a picture, and of it at half the size, and again, down to a few blocks.
+fn light(rgb: &[u8], w: usize, h: usize) -> Vec<Plane> {
+    let one = |p: &[u8]| (0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2])) / 255.0;
+    let mut out = vec![Plane { w, h, v: rgb.chunks_exact(3).map(one).collect() }];
+    while out.len() < 6 && out.last().is_some_and(|p| p.w.min(p.h) >= 4 * BLOCK) {
+        out.push(out.last().expect("one").half());
+    }
+    out
+}
+
+/// Where each block of a picture is in the one before, samples from where it is now.
+struct Motion {
+    across: usize,
+    down: usize,
+    by: Vec<[f32; 2]>,
+}
+
+impl Motion {
+    /// From the smallest picture to the largest, each step around what the one before found.
+    /// `None`: the pictures have nothing to do with each other.
+    fn of(now: &[Plane], before: &[Plane]) -> Option<Motion> {
+        let mut found: Option<Motion> = None;
+        for (a, b) in now.iter().zip(before).rev() {
+            let (across, down) = (a.w.div_ceil(BLOCK), a.h.div_ceil(BLOCK));
+            let mut by = Vec::with_capacity(across * down);
+            for j in 0..down {
+                for i in 0..across {
+                    let (x, y) = (i * BLOCK, j * BLOCK);
+                    // (Standing still first: it wins where nothing tells them apart.)
+                    let mut tries = vec![[0, 0]];
+                    let reach = match &found {
+                        None => 4,
+                        Some(f) => {
+                            tries.extend(
+                                f.around(x / 2, y / 2)
+                                    .map(|[dx, dy]| [(2.0 * dx).round() as i32, (2.0 * dy).round() as i32]),
+                            );
+                            1
+                        }
+                    };
+                    by.push(look(a, b, x, y, &tries, reach));
+                }
+            }
+            found = Some(Motion { across, down, by });
+        }
+        found.filter(|m| m.is_one_shot(&now[0], &before[0]))
+    }
+
+    fn block(&self, i: usize, j: usize) -> [f32; 2] {
+        self.by[j.min(self.down - 1) * self.across + i.min(self.across - 1)]
+    }
+
+    /// The motions of the four blocks whose middles are around a sample.
+    fn around(&self, x: usize, y: usize) -> [[f32; 2]; 4] {
+        let first = |v: usize| (v + BLOCK / 2).checked_sub(BLOCK).map_or(0, |v| v / BLOCK);
+        let (i, j) = (first(x), first(y));
+        [self.block(i, j), self.block(i + 1, j), self.block(i, j + 1), self.block(i + 1, j + 1)]
+    }
+
+    /// Whether the picture before, moved by this, is much like the one now.
+    fn is_one_shot(&self, now: &Plane, before: &Plane) -> bool {
+        // (In a shot 0.9 and more, and half of them together; after a cut 0.2 to 0.6, and hardly any.)
+        likeness(self, now, before) + self.together() > 0.9
+    }
+
+    /// The part of the blocks that go where the one beside them goes.
+    fn together(&self) -> f64 {
+        let near = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() + (a[1] - b[1]).abs() < 1.5;
+        let mut n = 0;
+        for j in 0..self.down {
+            for i in 0..self.across {
+                n += usize::from(
+                    near(self.block(i, j), self.block(i + 1, j)) && near(self.block(i, j), self.block(i, j + 1)),
+                );
+            }
+        }
+        n as f64 / self.by.len() as f64
+    }
+}
+
+/// How alike two pictures are once the motion is taken out: the correlation of their blocks' detail.
+fn likeness(m: &Motion, now: &Plane, before: &Plane) -> f64 {
+    let (mut ab, mut aa, mut bb) = (0f64, 0f64, 0f64);
+    for y in (0..now.h).step_by(3) {
+        for x in (0..now.w).step_by(3) {
+            let [dx, dy] = m.block(x / BLOCK, y / BLOCK);
+            // (Detail: what a sample differs by from one a little way off, along a slant.)
+            let there = |p: &Plane, dx: f32, dy: f32| {
+                let (x, y) = (x as f32 + dx, y as f32 + dy);
+                p.at(x, y) - p.at(x + 12.0, y + 9.0)
+            };
+            let (a, b) = (f64::from(there(now, 0.0, 0.0)), f64::from(there(before, dx, dy)));
+            (ab, aa, bb) = (ab + a * b, aa + a * a, bb + b * b);
+        }
+    }
+    // (Two pictures of nothing are alike.)
+    if aa.max(bb) < 1e-5 * (now.v.len() / 9) as f64 { 1.0 } else { ab / (aa * bb).sqrt().max(1e-12) }
+}
+
+/// Looks for the block at (`x`, `y`) of `a` in `b`: around the best of `tries`, to a part of a sample.
+fn look(a: &Plane, b: &Plane, x: usize, y: usize, tries: &[[i32; 2]], reach: i32) -> [f32; 2] {
+    let (right, bottom) = ((x + BLOCK).min(a.w), (y + BLOCK).min(a.h));
+    let off = |dx: i32, dy: i32| {
+        let mut sum = 0.0;
+        for j in y..bottom {
+            let k = (j as i32 + dy).clamp(0, b.h as i32 - 1) as usize * b.w;
+            for i in x..right {
+                let l = (i as i32 + dx).clamp(0, b.w as i32 - 1) as usize;
+                sum += (a.v[j * a.w + i] - b.v[k + l]).abs();
+            }
+        }
+        // (A little for going far, so that a plain wall stands still.)
+        sum + 0.002 * (dx.abs() + dy.abs()) as f32
+    };
+    let mut best = (f32::MAX, [0, 0]);
+    let consider = |best: &mut (f32, [i32; 2]), dx, dy| {
+        let o = off(dx, dy);
+        if o < best.0 {
+            *best = (o, [dx, dy]);
+        }
+    };
+    for [dx, dy] in tries {
+        consider(&mut best, *dx, *dy);
+    }
+    let [cx, cy] = best.1;
+    for dy in -reach..=reach {
+        for dx in -reach..=reach {
+            consider(&mut best, cx + dx, cy + dy);
+        }
+    }
+    let (o, [dx, dy]) = best;
+    // Between samples: the lowest place of the curve through it and its neighbours.
+    let part = |l: f32, r: f32| {
+        let curve = l + r - 2.0 * o;
+        if curve > 1e-6 { ((l - r) / (2.0 * curve)).clamp(-0.5, 0.5) } else { 0.0 }
+    };
+    [dx as f32 + part(off(dx - 1, dy), off(dx + 1, dy)), dy as f32 + part(off(dx, dy - 1), off(dx, dy + 1))]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const W: usize = 160;
+    const H: usize = 96;
+
+    fn noise(x: i64, y: i64) -> f32 {
+        let n = (x.wrapping_mul(374_761_393) ^ y.wrapping_mul(668_265_263)).wrapping_mul(1_274_126_177);
+        ((n ^ (n >> 16)) & 0xff) as f32 / 255.0
+    }
+
+    /// Something with detail of some samples.
+    fn cloth(x: f32, y: f32) -> f32 {
+        let (x, y) = (x / 11.0, y / 11.0);
+        let (i, j) = (x.floor(), y.floor());
+        let (a, b) = (x - i, y - j);
+        let n = |k: f32, l: f32| noise((i + k) as i64, (j + l) as i64);
+        (n(0.0, 0.0) * (1.0 - a) + n(1.0, 0.0) * a) * (1.0 - b) + (n(0.0, 1.0) * (1.0 - a) + n(1.0, 1.0) * a) * b
+    }
+
+    /// Where the thing in front is in frame `t`.
+    fn thing(t: usize) -> [f32; 2] {
+        [30.0 + 3.0 * t as f32, 30.0 + (t as f32 * 0.7).sin() * 4.0]
+    }
+
+    fn is_thing(t: usize, x: usize, y: usize) -> bool {
+        let [l, u] = thing(t);
+        (l..l + 40.0).contains(&(x as f32)) && (u..u + 36.0).contains(&(y as f32))
+    }
+
+    /// A picture of frame `t`: a thing goes by in front of a wall, and the camera pans. `light`:
+    /// how bright; `other`: another place altogether.
+    fn picture(t: usize, light: f32, other: f32) -> Vec<u8> {
+        // (Another place has another size of detail.)
+        let size = if other > 0.0 { 3.0 } else { 1.0 };
+        let one = |i: usize| {
+            let (x, y) = (i % W, i / W);
+            let (fx, fy) = (x as f32, y as f32);
+            let [l, u] = thing(t);
+            let v = if is_thing(t, x, y) {
+                0.55 + 0.45 * cloth(size * (fx - l) + 900.0, size * (fy - u) + other)
+            } else {
+                0.5 * cloth(size * (fx + 1.4 * t as f32) + other, size * fy + other)
+            };
+            [(v * light * 255.0) as u8; 3]
+        };
+        (0..W * H).flat_map(one).collect()
+    }
+
+    /// Its true disparity: the wall goes from 1 to 3, the thing is at 8.
+    fn truth(t: usize) -> Vec<f32> {
+        let wall = |y: usize| 1.0 + 2.0 * y as f32 / H as f32;
+        (0..W * H).map(|i| if is_thing(t, i % W, i / W) { 8.0 } else { wall(i / W) }).collect()
+    }
+
+    /// What a net makes of it: on another scale every time, and not quite.
+    fn net(t: usize) -> Vec<f32> {
+        let (by, plus) = (1.0 + 0.15 * (t as f32 * 1.7).sin(), 0.4 * (t as f32 * 2.3).cos());
+        let n = |i: usize| 0.3 * (noise(i as i64, 77 + t as i64) - 0.5);
+        truth(t).iter().enumerate().map(|(i, d)| (d + n(i)) * by + plus).collect()
+    }
+
+    fn percent(d: f32, [far, near]: [f32; 2]) -> f32 {
+        (near - d) / (near - far) * 100.0
+    }
+
+    fn mean(v: impl Iterator<Item = f32>) -> f32 {
+        let (sum, n) = v.fold((0.0, 0), |(s, n), v| (s + v, n + 1));
+        sum / n as f32
+    }
+
+    #[test]
+    fn a_wandering_scale_is_held_and_edges_stay_where_the_thing_is() {
+        let mut s = Steady::default();
+        let shot = range(&net(0));
+        let (w, h) = (W as u32, H as u32);
+        let first = s.next(&net(0), &picture(0, 1.0, 0.0), w, h, shot);
+        // (What the first frame made of the wall's top and of the thing.)
+        let of = |t: usize, p: &[f32], thing: bool| {
+            let d = truth(t);
+            let on = move |i: &usize| if thing { d[*i] == 8.0 } else { d[*i] < 1.2 };
+            mean((0..W * H).filter(on).map(|i| p[i]))
+        };
+        let (wall, front) = (of(0, &first, false), of(0, &first, true));
+        assert!(wall > 85.0 && front < 5.0, "{wall} {front}");
+        for t in 1..24 {
+            let raw: Vec<f32> = net(t).iter().map(|d| percent(*d, shot)).collect();
+            let p = s.next(&net(t), &picture(t, 1.0, 0.0), w, h, shot);
+            assert!((of(t, &p, false) - wall).abs() < 2.5, "{t}: the wall at {} of {wall}", of(t, &p, false));
+            assert!((of(t, &p, true) - front).abs() < 2.5, "{t}: the thing at {} of {front}", of(t, &p, true));
+            // No trail behind it, no hole before it.
+            let middle = (wall + front) / 2.0;
+            let wrong = (0..W * H).filter(|i| (p[*i] < middle) != (truth(t)[*i] == 8.0)).count();
+            assert!(wrong < 30, "{t}: {wrong} places on the wrong side of the edge");
+            if t == 5 {
+                assert!((of(t, &raw, true) - front).abs() > 5.0, "(the net alone does wander)");
+            }
+        }
+        // And it is calmer than the net: the noise on what stands still for the camera's eye.
+        let rough = |p: &[f32]| mean((1..W * 12).map(|i| (p[i] - p[i - 1]).abs()));
+        let raw: Vec<f32> = net(24).iter().map(|d| percent(*d, shot)).collect();
+        let p = s.next(&net(24), &picture(24, 1.0, 0.0), w, h, shot);
+        assert!(rough(&p) < 0.6 * rough(&raw), "{} of {}", rough(&p), rough(&raw));
+    }
+
+    #[test]
+    fn it_begins_anew_at_a_cut_and_only_there() {
+        let (w, h) = (W as u32, H as u32);
+        let mut s = Steady::default();
+        let (shot, twice) = (range(&net(0)), |d: Vec<f32>| d.iter().map(|d| 2.0 * d).collect::<Vec<_>>());
+        s.next(&net(0), &picture(0, 0.6, 0.0), w, h, shot);
+        // A lamp goes on: the same shot.
+        let p = s.next(&twice(net(1)), &picture(1, 0.9, 0.0), w, h, shot);
+        let thing = (0..W * H).find(|i| is_thing(1, i % W, i / W)).unwrap() + 20 * W + 20;
+        assert!(p[thing].abs() < 8.0, "held: {}", p[thing]);
+        // Another place: its own numbers, on the shot's scale.
+        let p = s.next(&twice(net(2)), &picture(2, 1.0, 5000.0), w, h, shot);
+        let want: Vec<f32> = twice(net(2)).iter().map(|d| percent(*d, shot)).collect();
+        assert_eq!(p, want);
+    }
+
+    /// There and back again, many times: no small error may add up.
+    #[test]
+    fn it_does_not_drift() {
+        let (w, h) = (W as u32, H as u32);
+        let (mut s, shot) = (Steady::default(), range(&net(0)));
+        let first = s.next(&net(0), &picture(0, 1.0, 0.0), w, h, shot);
+        let mut last = first.clone();
+        for _ in 0..12 {
+            for t in (1..12).chain((0..11).rev()) {
+                last = s.next(&net(t), &picture(t, 1.0, 0.0), w, h, shot);
+            }
+        }
+        let off = mean(first.iter().zip(&last).map(|(a, b)| (a - b).abs()));
+        assert!(off < 4.0, "after 264 frames it is {off} percent off");
+    }
+
+    #[test]
+    fn it_goes_on_after_a_frame_that_is_there() {
+        let (w, h) = (W as u32, H as u32);
+        let (mut s, shot) = (Steady::default(), range(&net(0)));
+        s.next(&net(0), &picture(0, 1.0, 0.0), w, h, shot);
+        let one = s.next(&net(1), &picture(1, 1.0, 0.0), w, h, shot);
+        let two = s.next(&net(2), &picture(2, 1.0, 0.0), w, h, shot);
+        assert_eq!(
+            Steady::after(one, &picture(1, 1.0, 0.0), w, h).next(&net(2), &picture(2, 1.0, 0.0), w, h, shot),
+            two
+        );
+        // Backwards too, and not after what does not fit.
+        assert!(Steady::after(vec![0.0; 7], &picture(1, 1.0, 0.0), w, h).before.is_none());
+    }
+
+    #[test]
+    fn a_flat_wall_is_not_given_a_depth() {
+        let flat: Vec<f32> = (0..W * H).map(|i| 5.0 + 0.02 * noise(i as i64, 3)).collect();
+        let p = Steady::default().next(&flat, &picture(0, 1.0, 0.0), W as u32, H as u32, range(&flat));
+        assert!(p.iter().all(|v| v.abs() < 10.0));
+        let none = Steady::default().next(&[0.0; 4], &[0; 12], 2, 2, range(&[0.0; 4]));
+        assert!(none.iter().all(|v| v.is_finite()));
+    }
+}
