@@ -163,6 +163,8 @@ fn draw(
 
 fn frames(p: &ValidProject, times: &[Time], width: u32, setting: &Setting) -> Result<Seen, String> {
     let (gpu, mut engine) = engine(setting)?;
+    // (As in the monitor.)
+    engine.set_captions(true);
     let (w, h) = fitted(p, width);
     let across = (times.len() as f64).sqrt().ceil() as u32;
     let down = (times.len() as u32).div_ceil(across);

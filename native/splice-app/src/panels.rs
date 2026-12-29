@@ -274,6 +274,8 @@ impl SpliceApp {
     }
 
     fn media_menu(&mut self, ui: &mut Ui, m: &Media) {
+        self.ask_about_media(ui, &self.menu_media(m));
+        ui.separator();
         if ui.button("Open in source monitor").clicked() {
             self.pending.push(Command::OpenSource(m.id.clone()));
             ui.close();

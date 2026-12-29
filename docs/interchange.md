@@ -87,7 +87,7 @@ An AAF is how sound post (Pro Tools, Fairlight, Nuendo) receives the cut. Splice
 
 | Option | Meaning |
 |---|---|
-| Media: **Consolidated with handles** | One mono 24-bit Broadcast WAV per source channel for every used stretch of each source, widened by the handles where the source has them. Stretches of one source that meet are merged into one file. The WAVs go into `<package> Audio Files/` beside the `.aaf`, which refers to them by relative path; keep the folder with the AAF. |
+| Media: **Consolidated with handles** | One mono 24-bit Broadcast WAV per source channel for every used stretch of each source, widened by the handles where the source has them. Stretches of one source that meet are merged into one file. The WAVs go into `<package> Audio Files/` beside the `.aaf`, which refers to them by relative path; keep the folder with the AAF. In the native editor (**File → AAF turnover for sound…**) a folder of that name with anything else in it stays as it is, and the sound goes into one with a number; only an earlier turnover's own files are replaced, and it asks first. |
 | Media: **Linked to the original files** | The AAF points at the camera and recorder files themselves (after path mapping). Pro Tools links WAV and AIFF only: camera files are listed in the report. |
 | Handles | Frames each side, default 2 s. At the start or end of a source the handle stops there. |
 | Sample rate | 48 kHz or 96 kHz session rate. Consolidated sound is resampled to it when the source differs. |

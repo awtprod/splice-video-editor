@@ -260,7 +260,9 @@ fn words_of_somebody_else_are_not_cut_unasked() {
     let said = call(&mut app, "remove_fillers", json!({}));
     assert!(said.contains("“Zara” is said on A2 meanwhile and would be cut"), "{said}");
     let e = try_call(&mut app, "cut_words", &json!({ "cuts": [{ "words": "um" }] })).unwrap_err();
-    assert!(e.contains("Not cut: “Um,”") && e.contains("“Zara” is said on A2"), "{e}");
+    // (A refusal is kept with the chat: when, and not what.)
+    assert!(e.contains("Not cut: what begins at 1.7 s: a word at 1.85 s on A2 is said"), "{e}");
+    assert!(!e.contains("Um") && !e.contains("Zara"), "{e}");
     assert!(ValidProject::ptr_eq(&before, app.doc.project()));
     // Of several the others go.
     let said = call(&mut app, "cut_words", json!({ "cuts": [{ "words": "um" }, { "words": "Water" }] }));
@@ -637,7 +639,7 @@ fn a_voice_nobody_has_transcribed_is_not_cut_unasked_under_a_word() {
     let why = "“b.wav” on A2 is heard meanwhile, has no transcript, and would be cut";
     assert!(said.contains("None is said that surely is one") && said.contains(why), "{said}");
     let e = try_call(&mut app, "cut_words", &json!({ "cuts": [{ "words": "um" }] })).unwrap_err();
-    assert!(e.contains("Not cut: “Um,”") && e.contains(why), "{e}");
+    assert!(e.contains("Not cut: what begins at 1.7 s: ") && e.contains(why), "{e}");
     assert!(ValidProject::ptr_eq(&before, app.doc.project()));
     let said = call(&mut app, "cut_words", json!({ "cuts": [{ "words": "um" }], "with_others": true }));
     assert!(said.contains("“Um,” (cuts “b.wav” on A2 too, which has no transcript)"), "{said}");

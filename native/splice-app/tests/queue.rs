@@ -33,12 +33,6 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
     ONE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The FFmpeg a test's preferences name: the one the tests make their media with, which CI does
-/// not have on PATH (`None`: look there).
-fn users_ffmpeg() -> Option<PathBuf> {
-    std::env::var_os("SPLICE_TEST_FFMPEG").map(PathBuf::from)
-}
-
 /// A ProRes clip with sound (`frames` at 23.976), made once for all tests: making media and
 /// rendering large pictures on a software GPU is what these tests would spend their time on.
 fn source(width: u32, height: u32, frames: u32) -> PathBuf {
@@ -854,7 +848,7 @@ fn the_dialog_offers_presets_quality_and_a_size_and_remembers_them() {
     let _serial = serial();
     let dir = common::scratch("queue-dialog");
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
-    app.prefs.ffmpeg = users_ffmpeg();
+    app.prefs.ffmpeg = common::users_ffmpeg();
     cut(&mut app, &clip(), 8);
     // Six frames of it are exported.
     app.focus = splice_app::app::Focus::Program;
@@ -902,7 +896,7 @@ fn the_dialog_offers_presets_quality_and_a_size_and_remembers_them() {
         splice_app::encoders::state("h264", a.prefs.ffmpeg.as_deref(), &ctx).is_some()
     });
     steps(&mut h, 2);
-    let found = splice_app::encoders::find("h264", users_ffmpeg().as_deref());
+    let found = splice_app::encoders::find("h264", common::users_ffmpeg().as_deref());
     match &found {
         Ok(f) => {
             let tail = f.what[1..].to_string();
@@ -972,7 +966,7 @@ fn the_export_dialogs_lists_are_on_top_of_it_every_time() {
     let _serial = serial();
     let dir = common::scratch("queue-lists");
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
-    app.prefs.ffmpeg = users_ffmpeg();
+    app.prefs.ffmpeg = common::users_ffmpeg();
     cut(&mut app, &clip(), 1);
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
     let ctx = h.ctx.clone();
@@ -1190,7 +1184,7 @@ fn the_rates_chosen_reach_the_file() {
     let _serial = serial();
     let dir = common::scratch("queue-rates");
     let Some((mut app, _rs)) = gpu_app(&dir) else { return };
-    app.prefs.ffmpeg = users_ffmpeg();
+    app.prefs.ffmpeg = common::users_ffmpeg();
     if let Err(why) = splice_app::encoders::find("h264", app.prefs.ffmpeg.as_deref()) {
         println!("skipped: {why}");
         return;

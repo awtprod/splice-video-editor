@@ -205,6 +205,7 @@ fn get_project(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         "bins": p.bins.iter().flatten().take(100).collect::<Vec<_>>(),
         "tracks": tracks,
         "savedLooks": looks,
+        "savedTitleLooks": app.prefs.title_looks.iter().map(|l| &l.name).collect::<Vec<_>>(),
         "savedOnDisk": app.doc.path.is_some(),
         "unsavedChanges": app.doc.dirty(),
     });
@@ -216,6 +217,17 @@ fn get_project(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     }
     if !app.doc.nests.is_empty() {
         v["inside"] = json!("a nested sequence: edits are made in it");
+    }
+    if let Some(f) = &app.doc.foreign {
+        let name = f.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        v["openedFrom"] = json!({ "program": f.kind.name(), "file": name });
+    }
+    app.find_recoveries();
+    let now = crate::document::unix_now();
+    let kept = |r: &crate::document::RecoveryEntry| json!({ "project": r.info.name, "kept": crate::document::ago(now, r.info.saved_at) });
+    let kept: Vec<Value> = app.recoveries.iter().take(20).map(kept).collect();
+    if !kept.is_empty() {
+        v["autosaves"] = json!(kept);
     }
     let exports = exports(app);
     if !exports.is_empty() {
@@ -241,7 +253,7 @@ pub(crate) fn exports(app: &SpliceApp) -> Vec<Value> {
 
 fn export_row(app: &SpliceApp, j: &crate::queue::Job) -> Value {
     use crate::queue::State;
-    let mut v = json!({ "file": j.settings.path.file_name().unwrap_or_default().to_string_lossy() });
+    let mut v = json!({ "id": j.id, "file": j.settings.path.file_name().unwrap_or_default().to_string_lossy() });
     let (state, more) = match &j.state {
         State::Waiting => ("waiting", None),
         State::Running => {
@@ -460,6 +472,9 @@ fn list_marks(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         .collect();
     let mut v = page(rows, skip(a), 200, "captions");
     v["markers"] = markers.into();
+    if p.captions.is_some() {
+        v["captionStyle"] = splice_model::edit::caption_style::caption_style(&p).into();
+    }
     Ok(Did::Said(v.to_string()))
 }
 

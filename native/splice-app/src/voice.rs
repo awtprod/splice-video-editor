@@ -159,6 +159,21 @@ impl State {
         self.session.is_some() || self.closing.is_some()
     }
 
+    /// The inputs' names, once the window has been shown.
+    pub(crate) fn input_names(&self) -> Vec<String> {
+        self.inputs.iter().map(|i| i.0.clone()).collect()
+    }
+
+    /// Sets the track (`None`: a new one) and the count-in, as in the window.
+    pub(crate) fn prepare(&mut self, track: Option<u16>, count_in: Option<f64>) {
+        self.track = track.or(self.track);
+        self.count_in = count_in.unwrap_or(self.count_in).clamp(0.0, MAX_COUNT_IN);
+    }
+
+    pub(crate) fn prepared(&self) -> (Option<u16>, f64) {
+        (self.track, self.count_in)
+    }
+
     /// Whether the count-in is over.
     pub fn rolling(&self) -> bool {
         self.session.as_ref().is_some_and(|s| matches!(s.phase, Phase::Rolling { .. }))
@@ -244,7 +259,7 @@ impl SpliceApp {
     }
 
     /// Where recordings go: the folder chosen for them, or beside the project.
-    fn voice_folder(&self) -> Option<PathBuf> {
+    pub(crate) fn voice_folder(&self) -> Option<PathBuf> {
         self.prefs.voice_folder.clone().or_else(|| self.doc.base_dir().map(Path::to_path_buf))
     }
 
@@ -259,6 +274,7 @@ impl SpliceApp {
     /// Goes on with `then` (which leaves the open project), after a voice-over being recorded is
     /// ended and in its place, and after asking about unsaved work.
     pub fn leave_for(&mut self, then: Then) {
+        self.agent.called_off = None;
         self.raw_settle();
         self.stop_voice(None);
         if self.voice.recording() {

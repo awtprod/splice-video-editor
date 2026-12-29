@@ -15,6 +15,10 @@ use crate::guard::Leave;
 use crate::interchange::{AafSettings, Fades, Outcome};
 use crate::theme;
 
+/// How the questions before a turnover end.
+const REPLACE_IT: &str = "already exists. Replace it?";
+const GO_ON: &str = "Go on?";
+
 impl SpliceApp {
     /// Where exports and turnovers go by default: the project's folder, the last folder, home.
     pub(crate) fn delivery_folder(&self) -> PathBuf {
@@ -81,7 +85,8 @@ impl SpliceApp {
             return Err("Choose where to write the AAF.".into());
         }
         let mut settings = settings;
-        settings.path = self.confirmed_destination(&settings.path, settings.replace.as_deref())?;
+        let to = self.confirmed_destination(&settings.path, settings.replace.as_deref());
+        settings.place = None;
         if settings.consolidate {
             // A folder beside the AAF, by name: the AAF names its files relative to it.
             let name = Path::new(&settings.media_folder);
@@ -92,17 +97,44 @@ impl SpliceApp {
                     settings.media_folder
                 ));
             }
-            let folder = settings.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-            self.guard().check_folder(&folder.join(name))?;
+            let path = to.clone().or_else(|_| crate::guard::resolve(&settings.path));
+            let path = path.unwrap_or_else(|_| settings.path.clone());
+            let beside = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            self.guard().check_folder(&beside.join(name))?;
+            if !settings.only_new {
+                let place = crate::turnovers::place(&self.config_dir, beside, &settings.media_folder)?;
+                self.guard().check_folder(&beside.join(&place.folder))?;
+                let agreed = settings.agreed_folder.as_ref() == Some(&place.folder);
+                if let Some(asks) = place.asks.as_ref().filter(|_| !agreed) {
+                    // (With the question about the .aaf, if there is one: a yes is to both.)
+                    return Err(match &to {
+                        Err(e) if !e.ends_with(REPLACE_IT) => e.clone(),
+                        Err(e) => format!("{asks} {e}"),
+                        Ok(_) => format!("{asks} {GO_ON}"),
+                    });
+                }
+                settings.place = Some(place);
+            }
         }
+        settings.path = to?;
         let project = self.exported_project(settings.this_sequence)?;
         let base = self.doc.base_dir().map(Path::to_path_buf);
         let shown = settings.path.display().to_string();
-        self.interchange = Some(crate::interchange::Job::spawn(format!("Writing {shown}"), move || {
-            Outcome::Turnover(crate::interchange::turnover(&project, base.as_deref(), &settings))
+        self.interchange = Some(crate::interchange::Job::stoppable(format!("Writing {shown}"), move |turn| {
+            Outcome::Turnover(crate::interchange::turnover_in_turn(&project, base.as_deref(), &settings, turn))
         }));
         self.notify(format!("Writing {shown}…"));
         Ok(())
+    }
+
+    /// What the user is asked before a turnover replaces something or takes another folder, and which
+    /// folder that is about: [`SpliceApp::start_turnover`] said `why` it did not begin.
+    fn aaf_question(&self, s: &mut AafSettings, why: &str) {
+        let asks = why.ends_with(REPLACE_IT) || why.ends_with(GO_ON);
+        s.asked = asks.then(|| s.path.clone());
+        let path = crate::guard::resolve(&s.path).unwrap_or_else(|_| s.path.clone());
+        let place = path.parent().map(|p| crate::turnovers::place(&self.config_dir, p, &s.media_folder));
+        s.asked_folder = place.filter(|_| asks && s.consolidate).and_then(Result::ok).map(|p| p.folder);
     }
 
     /// Opens sequence or timeline `index` of a Premiere or Resolve project (on a worker).
@@ -144,13 +176,14 @@ impl SpliceApp {
         let project = self.doc.root_project()?;
         let base = self.doc.base_dir().map(Path::to_path_buf);
         let shown = foreign.path.display().to_string();
-        self.interchange = Some(crate::interchange::Job::spawn(format!("Saving {shown}"), move || {
-            Outcome::PremiereSaved(crate::interchange::save_premiere_checked(
+        self.interchange = Some(crate::interchange::Job::stoppable(format!("Saving {shown}"), move |turn| {
+            Outcome::PremiereSaved(crate::interchange::save_premiere_in_turn(
                 &project,
                 &foreign.path,
                 foreign.index,
                 base.as_deref(),
                 foreign.disk.as_ref(),
+                turn,
             ))
         }));
         self.notify(format!("Saving back to {shown}…"));
@@ -159,18 +192,34 @@ impl SpliceApp {
 
     /// Takes in a finished interchange job.
     pub fn take_interchange(&mut self) {
-        let Some(outcome) = self.interchange.as_ref().and_then(|j| j.take()) else { return };
+        // (What was asked for in the chat, or by another program, is the answer there.)
+        let Some(outcome) = self.interchange.as_ref().filter(|j| !j.for_tool).and_then(|j| j.take()) else { return };
         self.interchange = None;
+        match self.interchange_done(outcome) {
+            Ok(None) => {}
+            Ok(shown) => self.dialog = shown,
+            Err((title, why)) => self.show_error(title, why),
+        }
+    }
+
+    /// The open project takes edits again: no other one takes its place now.
+    pub(crate) fn no_longer_opening(&mut self) {
+        self.doc.editor.edit_block = None;
+        if matches!(self.dialog, Some(Dialog::Busy(_))) {
+            self.dialog = None;
+        }
+    }
+
+    /// Takes in what a job produced. What there is to read or to answer is handed back, not
+    /// shown: the user may have a dialog open, and a tool's caller is told instead.
+    pub(crate) fn interchange_done(&mut self, outcome: Outcome) -> Result<Option<Dialog>, (&'static str, String)> {
         if matches!(outcome, Outcome::TimelineExported(_) | Outcome::TimelineImported(_) | Outcome::ResolveSaved(..)) {
-            self.take_timeline_outcome(outcome);
-            return;
+            return self.take_timeline_outcome(outcome);
         }
-        if matches!(outcome, Outcome::Opened(_)) {
-            self.doc.editor.edit_block = None;
-            if matches!(self.dialog, Some(Dialog::Busy(_))) {
-                self.dialog = None;
-            }
+        if matches!(outcome, Outcome::Opened(_) | Outcome::Failed(_)) {
+            self.no_longer_opening();
         }
+        let mut shown = None;
         match outcome {
             Outcome::Inspected(Ok(found)) => {
                 self.notify(format!(
@@ -179,7 +228,7 @@ impl SpliceApp {
                     found.sequences.len(),
                     if found.kind == crate::interchange::Kind::Premiere { "sequences" } else { "timelines" }
                 ));
-                self.dialog = Some(Dialog::ForeignPick(Box::new(found), 0));
+                shown = Some(Dialog::ForeignPick(Box::new(found), 0));
             }
             Outcome::Opened(Ok(opened)) => {
                 let mut d =
@@ -190,8 +239,7 @@ impl SpliceApp {
                 self.replace_document(d);
                 self.notify(format!("Opened {name} ({}, read only: save to keep it as a Splice project)", kind.name()));
                 if !opened.notes.is_empty() {
-                    self.dialog =
-                        Some(Dialog::Notes(format!("What did not carry over from {}", kind.name()), opened.notes));
+                    shown = Some(Dialog::Notes(format!("What did not carry over from {}", kind.name()), opened.notes));
                 }
             }
             Outcome::PremiereSaved(Ok(saved)) => {
@@ -206,28 +254,24 @@ impl SpliceApp {
                 }
                 let lost = self.inputs_not_carried();
                 if !lost.is_empty() {
-                    self.dialog = Some(Dialog::Notes("What Premiere does not get".into(), lost));
+                    shown = Some(Dialog::Notes("What Premiere does not get".into(), lost));
                 }
             }
             Outcome::Turnover(Ok(report)) => {
+                crate::turnovers::remember(&self.config_dir, &report.wavs);
                 self.notify(format!("Wrote {}", report.aaf.display()));
-                self.dialog = Some(Dialog::TurnoverDone(report.text));
+                shown = Some(Dialog::TurnoverDone(report.text));
             }
-            Outcome::Inspected(Err(e)) | Outcome::Opened(Err(e)) => self.show_error("Could not open the project", e),
-            Outcome::PremiereSaved(Err(e)) => self.show_error("Could not save the Premiere project", e),
-            Outcome::Failed(e) => {
-                self.doc.editor.edit_block = None;
-                if matches!(self.dialog, Some(Dialog::Busy(_))) {
-                    self.dialog = None;
-                }
-                self.show_error("The operation failed", e);
-            }
+            Outcome::Inspected(Err(e)) | Outcome::Opened(Err(e)) => return Err(("Could not open the project", e)),
+            Outcome::PremiereSaved(Err(e)) => return Err(("Could not save the Premiere project", e)),
+            Outcome::Failed(e) => return Err(("The operation failed", e)),
             Outcome::TimelineExported(_) | Outcome::TimelineImported(_) | Outcome::ResolveSaved(..) => {}
             Outcome::Turnover(Err(e)) => {
                 self.notify_failure(format!("AAF turnover: {e}"));
-                self.dialog = Some(Dialog::TurnoverDone(format!("The turnover was not written.\n\n{e}")));
+                shown = Some(Dialog::TurnoverDone(format!("The turnover was not written.\n\n{e}")));
             }
         }
+        Ok(shown)
     }
 
     /// Draws the delivery and interchange dialogs (from [`SpliceApp::show_dialog`]).
@@ -599,6 +643,7 @@ impl SpliceApp {
                         let mut text = s.path.display().to_string();
                         if ui.add(egui::TextEdit::singleline(&mut text).desired_width(420.0)).changed() {
                             s.path = PathBuf::from(text);
+                            s.media_folder = crate::turnovers::sound_folder(&s.path);
                             s.asked = None;
                             error = None;
                         }
@@ -616,7 +661,7 @@ impl SpliceApp {
                         );
                         ui.end_row();
                         ui.label("Media folder");
-                        ui.add_enabled(s.consolidate, egui::TextEdit::singleline(&mut s.media_folder));
+                        ui.label(RichText::new(&s.media_folder).color(theme::MUTED));
                         ui.end_row();
                         ui.label("Fades");
                         ui.horizontal(|ui| {
@@ -637,21 +682,27 @@ impl SpliceApp {
                     }
                     ui.horizontal(|ui| {
                         if ui.button("Write AAF").clicked() {
-                            s.replace = None;
+                            (s.replace, s.agreed_folder) = (None, None);
                             match self.start_turnover((*s).clone()) {
                                 Ok(()) => *keep = false,
                                 Err(e) => {
-                                    // Remember which file was asked about: Replace confirms it.
-                                    s.asked = e.ends_with("already exists. Replace it?").then(|| s.path.clone());
+                                    // Remember what was asked about: Replace confirms that.
+                                    self.aaf_question(&mut s, &e);
                                     error = Some(e);
                                 }
                             }
                         }
-                        if s.asked.as_ref() == Some(&s.path) && ui.button("Replace").clicked() {
-                            s.replace = s.asked.clone();
+                        let replaces = error.as_ref().is_some_and(|e| e.ends_with(REPLACE_IT));
+                        let yes = if replaces { "Replace" } else { "Go on" };
+                        if s.asked.as_ref() == Some(&s.path) && ui.button(yes).clicked() {
+                            s.replace = s.asked.clone().filter(|_| replaces);
+                            s.agreed_folder = s.asked_folder.clone();
                             match self.start_turnover((*s).clone()) {
                                 Ok(()) => *keep = false,
-                                Err(e) => error = Some(e),
+                                Err(e) => {
+                                    self.aaf_question(&mut s, &e);
+                                    error = Some(e);
+                                }
                             }
                         }
                         if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {

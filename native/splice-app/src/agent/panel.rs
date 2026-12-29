@@ -5,20 +5,15 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 
 use egui::{Align, Button, Key, KeyboardShortcut, Layout, Modifiers, RichText, TextEdit, Ui};
 
+use super::folders::Touches;
 use super::http::{Address, Failure, list_models};
+use super::ideas::Pointed;
 use super::keys::{Key as ApiKey, Known};
 use super::service::Service;
 use super::{Entry, Step, dollars, wire};
 use crate::app::{SpliceApp, Tab};
+use crate::icons::{self, Icon};
 use crate::theme;
-
-/// What to begin with, when nothing has been said.
-const IDEAS: [&str; 4] = [
-    "Tell me what is on my timeline.",
-    "Cut the long pauses out of the selected clip.",
-    "Match the colour of all clips to the first one.",
-    "Bring the whole mix to -14 LUFS with clear speech.",
-];
 
 /// The models a service has, for the address and key they were asked with.
 #[derive(Default)]
@@ -30,13 +25,22 @@ enum Models {
     Failed(String),
 }
 
+/// The field's name, and that of what is in its place while the key is looked for.
+const DRAFT: &str = "assistant-draft";
+
 /// What the panel keeps between frames.
 #[derive(Default)]
 pub struct View {
     /// What is being written.
     pub draft: String,
-    attach: bool,
+    pub(super) attach: bool,
+    /// What the user points at with it.
+    pub about: Vec<Pointed>,
+    /// What was written while it worked, to be sent when that is done.
+    pub(super) next: Vec<Next>,
     settings: bool,
+    /// What was missing when the settings last opened by themselves.
+    missed: Option<String>,
     /// The key being typed, and the address and model being changed.
     key: String,
     address: Option<String>,
@@ -48,10 +52,22 @@ pub struct View {
     asked_of: String,
     /// The field takes the keyboard next frame.
     focus: bool,
+    /// Its panel has a place of its own, and is to be taken away.
+    pub(crate) alone: bool,
+    pub(crate) hide: bool,
     /// How long the chat was when the changes asked about were last brought into view.
     shown: usize,
+    /// Whether every kept chat goes is being asked.
+    clearing: bool,
     /// Why the last message was not sent.
-    trouble: Option<String>,
+    pub(super) trouble: Option<String>,
+}
+
+/// A message that waits its turn.
+pub(super) struct Next {
+    pub text: String,
+    pub attach: bool,
+    pub about: Vec<Pointed>,
 }
 
 impl View {
@@ -77,20 +93,27 @@ impl SpliceApp {
     /// The assistant's panel.
     pub fn assistant_ui(&mut self, ui: &mut Ui) {
         let missing = self.assistant_missing();
-        let waits = matches!(missing.as_deref(), Some("Looking for the key…"));
-        // (Open until "Done": where a key went is said there.)
-        self.agent.view.settings |= missing.is_some() && !waits;
+        // (Whether there is a chat to write in, or a key to ask for first, is not known yet.)
+        let waits = missing.as_deref().is_some_and(|m| [super::LOOKING, super::SILENT].contains(&m));
+        // (They open once for what is missing, and stay until "Done": where a key went is said there.)
+        if !waits && self.agent.view.missed != missing {
+            self.agent.view.settings |= missing.is_some();
+            self.agent.view.missed = missing.clone();
+        }
         let settings = self.agent.view.settings;
         egui::Panel::top("assistant-head").show_separator_line(false).show(ui, |ui| {
-            self.assistant_head(ui, settings, missing.is_none());
+            self.assistant_head(ui, settings, missing.as_deref());
         });
         if settings {
             egui::ScrollArea::vertical().id_salt("assistant-settings").auto_shrink([false, true]).show(ui, |ui| {
-                self.assistant_settings(ui, missing.as_deref().filter(|_| !waits));
+                self.assistant_settings(ui, missing.as_deref().filter(|m| *m != super::LOOKING));
             });
             return;
         }
-        egui::Panel::bottom("assistant-field").show(ui, |ui| self.assistant_field(ui));
+        egui::Panel::bottom("assistant-field").show(ui, |ui| match &missing {
+            Some(m) => self.assistant_lacks(ui, m),
+            None => self.assistant_field(ui),
+        });
         egui::CentralPanel::no_frame().show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("assistant-log")
@@ -100,31 +123,47 @@ impl SpliceApp {
                     ui.add_space(4.0);
                     // (Clear of the bar that comes up at the side.)
                     ui.set_max_width(ui.available_width() - 8.0);
-                    self.assistant_log(ui);
+                    if missing.is_none() || self.agent.log().iter().any(|e| matches!(e, Entry::You { .. })) {
+                        self.assistant_log(ui);
+                    }
                     ui.add_space(6.0);
                 });
         });
     }
 
-    fn assistant_head(&mut self, ui: &mut Ui, settings: bool, ready: bool) {
+    fn assistant_head(&mut self, ui: &mut Ui, settings: bool, missing: Option<&str>) {
+        let ready = missing.is_none();
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let looks = missing == Some(super::LOOKING);
+                if self.agent.view.alone && !ready && !looks && (settings || missing == Some(super::SILENT)) {
+                    let tip = "No assistant: its column goes away. Window > Show Assistant brings it back.";
+                    if ui.button("Hide").on_hover_text(tip).clicked() {
+                        self.agent.view.hide = true;
+                    }
+                }
                 if settings {
-                    let done = Button::new(RichText::new("Done").strong()).fill(theme::ACCENT_DARK);
-                    if ui.add_enabled(ready, done).clicked() {
+                    let done = match ready {
+                        true => Button::new(RichText::new("Done").strong()).fill(theme::ACCENT_DARK),
+                        false => Button::new("Done"),
+                    };
+                    if ui.add(done).clicked() {
                         self.agent.view.settings = false;
                         self.agent.view.focus = true;
                     }
                 } else if ui.add_enabled(!self.agent.log().is_empty(), Button::new("New chat")).clicked() {
-                    // (What is under way is ended as Stop does: its undo step is closed.)
-                    self.stop_assistant();
-                    self.agent.new_chat();
+                    self.begin_chat();
                     self.agent.view.focus = true;
+                }
+                if !settings {
+                    self.earlier_chats(ui);
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     if settings {
-                        ui.strong("Assistant");
+                        if ready {
+                            ui.strong("Settings");
+                        }
                         return;
                     }
                     let s = &self.prefs.assistant;
@@ -139,13 +178,65 @@ impl SpliceApp {
         ui.add_space(2.0);
     }
 
+    /// The project's kept chats.
+    fn earlier_chats(&mut self, ui: &mut Ui) {
+        let going = self.agent.shelf.going().map(str::to_string);
+        if self.agent.shelf.chats.is_empty() && going.is_none() {
+            return;
+        }
+        let (mut open, mut delete) = (None, None);
+        ui.menu_button("Chats", |ui| {
+            ui.set_max_width(300.0);
+            if !self.agent.shelf.chats.is_empty() {
+                ui.label(muted("Earlier chats about this project"));
+            }
+            for c in &self.agent.shelf.chats {
+                ui.push_id(c.id(), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if icons::button(ui, Icon::Remove, "Delete this chat", false).clicked() {
+                                delete = Some(c.id().to_string());
+                            }
+                            let title =
+                                Button::new(c.title()).truncate().min_size(egui::vec2(ui.available_width(), 0.0));
+                            if ui.add(title).on_hover_text(c.when()).clicked() {
+                                open = Some(c.id().to_string());
+                                ui.close();
+                            }
+                        });
+                    });
+                });
+            }
+            if let Some(id) = going {
+                if !self.agent.shelf.chats.is_empty() {
+                    ui.separator();
+                }
+                if ui.button("Delete the chat that is open").clicked() {
+                    delete = Some(id);
+                    ui.close();
+                }
+            }
+        });
+        if let Some(id) = open {
+            self.open_chat(&id);
+        }
+        if let Some(id) = delete {
+            if self.agent.shelf.going() == Some(id.as_str()) {
+                self.stop_assistant();
+                self.agent.new_chat();
+            }
+            self.agent.shelf.delete(&id, 0);
+        }
+    }
+
     // The chat.
 
     fn assistant_log(&mut self, ui: &mut Ui) {
-        if self.agent.log().is_empty() {
+        if !self.agent.log().iter().any(|e| matches!(e, Entry::You { .. })) {
             self.assistant_welcome(ui);
         }
         let mut undo = false;
+        let mut go = None;
         let mut settings = false;
         let last_change = self.agent.log().iter().rposition(|e| *e == Entry::Changed);
         let undoes = self.assistant_undoes();
@@ -165,10 +256,13 @@ impl SpliceApp {
             }
             let times = std::mem::take(&mut same) + 1;
             ui.push_id(i, |ui| match e {
-                Entry::You { text, picture } => {
+                Entry::You { text, about, picture } => {
                     ui.add_space(8.0);
                     egui::Frame::new().fill(theme::PANEL2).corner_radius(6).inner_margin(8).show(ui, |ui| {
                         ui.set_width(ui.available_width());
+                        for a in about {
+                            ui.add(egui::Label::new(RichText::new(a).small().color(theme::ACCENT)).wrap());
+                        }
                         ui.add(egui::Label::new(RichText::new(text).color(theme::TEXT)).wrap());
                         if *picture {
                             ui.label(RichText::new("With the frame at the playhead").small().color(theme::MUTED));
@@ -178,7 +272,7 @@ impl SpliceApp {
                 }
                 Entry::Said(text) => {
                     ui.add_space(4.0);
-                    ui.add(egui::Label::new(RichText::new(plain(text)).color(theme::TEXT)).wrap());
+                    go = super::words::show(ui, text, self.doc.project()).or(go);
                     ui.add_space(2.0);
                 }
                 Entry::Did { says, step } if times > 1 => step_line(ui, &format!("{says} ({times} times)"), step),
@@ -193,13 +287,20 @@ impl SpliceApp {
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         let keys = self.keymap.keys_of(crate::keymap::Action::Undo);
-                        let parts = self.agent.in_parts();
-                        let text = if parts { "Undo the last of these changes" } else { "Undo these changes" };
+                        let (steps, around) = self.agent.steps_here();
+                        let parts = steps > 1;
+                        let text = match (parts, around) {
+                            (true, _) => "Undo the last of these changes",
+                            (false, true) => "Undo the changes in this sequence",
+                            (false, false) => "Undo these changes",
+                        };
                         let mut r = ui.add_enabled(undoes, Button::new(text).shortcut_text(keys));
                         if parts {
                             r = r.on_hover_text(
                                 "You changed something in between. Undo again for what was before that.",
                             );
+                        } else if around {
+                            r = r.on_hover_text("What was changed in the sequence around it is undone there.");
                         }
                         undo |= r.on_disabled_hover_text("The project has changed since.").clicked();
                     });
@@ -215,6 +316,9 @@ impl SpliceApp {
             });
         }
         self.assistant_asks(ui);
+        if let Some(t) = go {
+            self.pending.push(crate::commands::Command::Seek(t));
+        }
         if undo {
             self.pending.push(crate::commands::Command::Action(crate::keymap::Action::Undo));
         }
@@ -231,7 +335,7 @@ impl SpliceApp {
             .wrap(),
         );
         ui.add_space(6.0);
-        for idea in IDEAS {
+        for idea in self.ideas() {
             if ui.add(Button::new(idea).wrap().min_size(egui::vec2(ui.available_width(), 0.0))).clicked() {
                 self.agent.view.draft = idea.into();
                 self.agent.view.focus = true;
@@ -247,18 +351,26 @@ impl SpliceApp {
             return;
         }
         let files = asked.iter().any(|a| a.1);
+        let touched = self.agent.asked_files();
+        let mut reads = self.agent.asked_reads();
+        reads.dedup();
+        let writes = touched.iter().any(|t| matches!(t, Touches::Writes(_)));
         let mut word = None;
         ui.add_space(6.0);
         let frame = egui::Frame::new().stroke(egui::Stroke::new(1.0, theme::ACCENT)).corner_radius(6).inner_margin(8);
         let shown = frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.strong(match (files, asked.len()) {
-                (true, _) => "Is this all right with your files?",
+                (true, _) if !reads.is_empty() || writes => "Is this all right with your files?",
+                (true, _) => "Is this all right?",
                 (_, 1) => "Make this change?",
                 _ => "Make these changes?",
             });
             for (says, _) in &asked {
                 ui.add(egui::Label::new(format!("• {says}")).wrap());
+            }
+            for then in reads {
+                ui.add(egui::Label::new(muted(then)).wrap());
             }
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -276,6 +388,13 @@ impl SpliceApp {
                 {
                     word = Some((true, true));
                 }
+                let r = files && writes && {
+                    let r = ui.button("Allow for this chat");
+                    r.on_hover_text("And do not ask again about new files in that folder. A file that is there is never written over.").clicked()
+                };
+                if r {
+                    word = Some((true, true));
+                }
                 if ui.button("Skip").clicked() {
                     word = Some((false, false));
                 }
@@ -289,18 +408,51 @@ impl SpliceApp {
         }
         if let Some((make, all)) = word {
             self.answer_assistant(make, all);
+            // (What is typed next is meant for the chat, not for the timeline's keys.)
+            self.agent.view.focus = true;
         }
     }
 
     // The field.
 
+    /// In the field's place while something is missing: nothing can be written there, and what is
+    /// typed all the same does not reach the timeline.
+    fn assistant_lacks(&mut self, ui: &mut Ui, missing: &str) {
+        ui.add_space(6.0);
+        let line = if missing == super::LOOKING {
+            let line = ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(muted(missing));
+            });
+            line.response
+        } else {
+            ui.add(egui::Label::new(RichText::new(missing).color(theme::WARN)).wrap())
+        };
+        let r = ui.interact(line.rect, egui::Id::unique(DRAFT), egui::Sense::focusable_noninteractive());
+        if missing != super::LOOKING {
+            ui.horizontal(|ui| {
+                if missing == super::SILENT && ui.button("Try again").clicked() {
+                    self.agent.keys.ask_again();
+                }
+                self.agent.view.settings |= ui.button("Settings").clicked();
+            });
+        }
+        if std::mem::take(&mut self.agent.view.focus) {
+            r.request_focus();
+        }
+        ui.add_space(6.0);
+    }
+
     fn assistant_field(&mut self, ui: &mut Ui) {
         ui.add_space(6.0);
         let busy = self.agent.busy();
+        self.assistant_waiting(ui);
+        self.assistant_about(ui);
         let newline = KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter);
+        let hint = if busy { "What comes next…" } else { "Ask for an edit…" };
         let field = TextEdit::multiline(&mut self.agent.view.draft)
-            .id(egui::Id::unique("assistant-draft"))
-            .hint_text("Ask for an edit…")
+            .id(egui::Id::unique(DRAFT))
+            .hint_text(hint)
             .desired_width(f32::INFINITY)
             .desired_rows(2)
             .return_key(newline);
@@ -313,24 +465,24 @@ impl SpliceApp {
         if std::mem::take(&mut self.agent.view.focus) {
             r.request_focus();
         }
-        let enter = r.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) && i.modifiers.is_none());
-        let mut send = enter && !busy;
+        let mut send = r.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) && i.modifiers.is_none());
         ui.horizontal(|ui| {
-            ui.add_enabled_ui(!busy, |ui| {
-                ui.checkbox(&mut self.agent.view.attach, "Attach frame").on_hover_text(format!(
-                    "Sends the frame at the playhead with your message to {}.",
-                    self.assistant_host()
-                ));
-            });
+            ui.checkbox(&mut self.agent.view.attach, "Attach frame").on_hover_text(format!(
+                "Sends the frame at the playhead with your message to {}.",
+                self.assistant_host()
+            ));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if busy {
-                    if ui.button("Stop").on_hover_text("What is done stays, as one undo step.").clicked() {
-                        self.stop_assistant();
-                    }
-                } else {
-                    let some = !self.agent.view.draft.trim().is_empty();
-                    let b = Button::new(RichText::new("Send").strong()).fill(theme::ACCENT_DARK);
-                    send |= ui.add_enabled(some, b).on_hover_text("Enter. Shift+Enter starts a new line.").clicked();
+                let some = !self.agent.view.draft.trim().is_empty();
+                let (label, about) = match busy {
+                    true => ("Send next", "Enter. It is sent when this is done."),
+                    false => ("Send", "Enter. Shift+Enter starts a new line."),
+                };
+                if !busy || some {
+                    let b = Button::new(RichText::new(label).strong()).fill(theme::ACCENT_DARK);
+                    send |= ui.add_enabled(some, b).on_hover_text(about).clicked();
+                }
+                if busy && ui.button("Stop").on_hover_text("What is done stays, as one undo step.").clicked() {
+                    self.stop_assistant();
                 }
             });
         });
@@ -368,7 +520,14 @@ impl SpliceApp {
             ));
         }
         ui.add_space(2.0);
-        if send {
+        if send && busy {
+            let v = &mut self.agent.view;
+            let text = std::mem::take(&mut v.draft).trim().to_string();
+            if !text.is_empty() {
+                v.next.push(Next { text, attach: std::mem::take(&mut v.attach), about: std::mem::take(&mut v.about) });
+            }
+            v.focus = true;
+        } else if send {
             let (text, attach) = (self.agent.view.draft.trim().to_string(), self.agent.view.attach);
             self.agent.view.trouble = self.tell_assistant(&text, attach).err();
             if self.agent.view.trouble.is_none() {
@@ -376,6 +535,45 @@ impl SpliceApp {
                 self.agent.view.attach = false;
             }
             self.agent.view.focus = true;
+        }
+    }
+
+    /// The messages that wait their turn.
+    fn assistant_waiting(&mut self, ui: &mut Ui) {
+        let mut back = None;
+        for (i, n) in self.agent.view.next.iter().enumerate() {
+            ui.push_id(("next", i), |ui| {
+                let r = chip(
+                    ui,
+                    &format!("Next: {}", n.text.split_whitespace().collect::<Vec<_>>().join(" ")),
+                    "Take it back",
+                );
+                if r {
+                    back = Some(i);
+                }
+            });
+        }
+        if let Some(i) = back {
+            let n = self.agent.view.next.remove(i);
+            let v = &mut self.agent.view;
+            if v.draft.trim().is_empty() {
+                (v.draft, v.attach, v.about, v.focus) = (n.text, n.attach, n.about, true);
+            }
+        }
+    }
+
+    /// What the user points at with the message.
+    fn assistant_about(&mut self, ui: &mut Ui) {
+        let mut off = None;
+        for (i, a) in self.agent.view.about.iter().enumerate() {
+            ui.push_id(("about", i), |ui| {
+                if chip(ui, &a.label, "Leave it out") {
+                    off = Some(i);
+                }
+            });
+        }
+        if let Some(i) = off {
+            self.agent.view.about.remove(i);
         }
     }
 
@@ -389,10 +587,21 @@ impl SpliceApp {
         // (Clear of the bar that comes up at the side.)
         ui.set_max_width(ui.available_width() - 8.0);
         let before = self.prefs.assistant.clone();
-        ui.add(egui::Label::new(muted("Chat with a model of your choice, and it does the editing you ask for. You bring the key, or run a model on this computer.")).wrap());
-        if let Some(m) = missing {
+        let words = |ui: &mut Ui, t: &str| ui.add(egui::Label::new(t).wrap());
+        if missing.is_some() && self.agent.log().is_empty() {
+            ui.label(RichText::new("Edit by asking").strong().size(16.0));
+            words(
+                ui,
+                "Say what you want in your own words. You see each change on the timeline, and one undo takes all of a request back.",
+            );
             ui.add_space(4.0);
-            ui.add(egui::Label::new(m).wrap());
+            for example in ["Cut the long pauses.", "Blur the number plate and follow it.", "Export it for YouTube."] {
+                ui.add(egui::Label::new(RichText::new(format!("“{example}”")).italics().color(theme::ACCENT)).wrap());
+            }
+            ui.add_space(8.0);
+            ui.add(egui::Label::new(muted("It works with a model of your choice: with your own key for a service, or with one that runs on this computer.")).wrap());
+        } else {
+            ui.add(egui::Label::new(muted("The model that answers, and what it may do.")).wrap());
         }
         ui.add_space(8.0);
 
@@ -418,28 +627,67 @@ impl SpliceApp {
             self.assistant_address(ui);
         }
         self.assistant_key(ui);
-        self.assistant_model(ui);
+        if let Some(m) = missing {
+            ui.add(egui::Label::new(RichText::new(m).color(theme::ACCENT)).wrap());
+            ui.add_space(6.0);
+        }
+        // (What few change is out of the way of the others.)
+        if missing.is_none() || self.prefs.assistant.model().is_empty() {
+            self.assistant_model(ui);
+        } else {
+            ui.collapsing("Another model", |ui| self.assistant_model(ui));
+        }
         if usual {
-            // (What few change is out of the way of the others.)
             ui.collapsing("Another address", |ui| self.assistant_address(ui));
         }
 
         ui.separator();
         let host = self.assistant_host();
         ui.add(egui::Label::new(muted(&format!("What you write goes to {host}, with what the assistant looks up in your project: names, times, settings, captions, what is said once it is transcribed. Pictures only when you attach a frame or allow it. Sound never."))).wrap());
-        ui.add_space(8.0);
-        self.outside_settings(ui);
+        ui.add_space(6.0);
+        if missing.is_none() {
+            self.assistant_more(ui);
+        } else {
+            ui.collapsing("More", |ui| self.assistant_more(ui));
+        }
         ui.add_space(8.0);
         if self.prefs.assistant != before {
             let a = &self.prefs.assistant;
             let other = a.service != before.service || a.model() != before.model() || a.address() != before.address();
             if other && !self.agent.log().is_empty() {
-                // (What one model said is not another's to go on from.)
+                // (The other one is told what was said, and not in the first one's own form.)
                 self.stop_assistant();
-                self.agent.new_chat();
+                self.agent.talk.clear();
             }
             self.save_prefs();
         }
+    }
+
+    /// The kept chats, and other programs.
+    fn assistant_more(&mut self, ui: &mut Ui) {
+        let mut keep = !self.prefs.assistant.keep_none;
+        let r = ui.checkbox(&mut keep, "Keep chats on this computer");
+        if r.on_hover_text(
+            "What was said and done, for each project, in Splice's settings folder: only you can read it. No pictures.",
+        )
+        .changed()
+        {
+            self.prefs.assistant.keep_none = !keep;
+        }
+        ui.horizontal_wrapped(|ui| {
+            if !self.agent.view.clearing {
+                self.agent.view.clearing = ui.button("Delete all kept chats…").clicked();
+                return;
+            }
+            ui.label("Those of every project?");
+            let yes = ui.button("Delete them").clicked();
+            if yes {
+                self.agent.shelf.clear(self.agent.log.len());
+            }
+            self.agent.view.clearing = !(yes || ui.button("Keep them").clicked());
+        });
+        ui.add_space(8.0);
+        self.outside_settings(ui);
     }
 
     fn assistant_address(&mut self, ui: &mut Ui) {
@@ -515,7 +763,7 @@ impl SpliceApp {
         }
         match &known {
             Known::Kept(_) => ui.label(muted("Kept in this computer's keychain.")),
-            Known::Session(_) if self.agent.keys.busy() => ui.label(muted("Saving it…")),
+            Known::Session(_) if self.agent.keys.busy() && !self.agent.keys.silent() => ui.label(muted("Saving it…")),
             Known::Session(_) => {
                 let why = self.agent.keys.trouble.as_ref().map_or(String::new(), |w| format!("{w} "));
                 let text = format!("{why}The key is not saved: it is good until Splice is closed.");
@@ -612,6 +860,25 @@ impl SpliceApp {
     }
 }
 
+/// A line in a frame of its own with a button that takes it away; whether that was pressed.
+fn chip(ui: &mut Ui, text: &str, off: &str) -> bool {
+    let frame = egui::Frame::new().fill(theme::PANEL2).corner_radius(4).inner_margin(egui::Margin::symmetric(6, 1));
+    let r = frame.show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let off = icons::button(ui, Icon::Remove, off, false).clicked();
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(text).color(theme::ACCENT)).truncate());
+                });
+                off
+            })
+            .inner
+        })
+        .inner
+    });
+    r.inner
+}
+
 fn step_line(ui: &mut Ui, says: &str, step: &Step) {
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -655,15 +922,6 @@ fn muted(text: &str) -> RichText {
     RichText::new(text).small().color(theme::MUTED)
 }
 
-/// The words without the marks of Markdown some models cannot leave out.
-fn plain(text: &str) -> String {
-    let lines = text.trim().lines().map(|l| {
-        let l = l.trim_end();
-        l.trim_start_matches('#').strip_prefix(' ').filter(|_| l.starts_with('#')).unwrap_or(l).replace("**", "")
-    });
-    lines.collect::<Vec<_>>().join("\n")
-}
-
 fn thousands(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
@@ -679,14 +937,6 @@ fn thousands(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn markdown_reads_as_plain_text() {
-        assert_eq!(
-            plain("## Done\nThe **first** clip\n\n- a\n#1 is best \n"),
-            "Done\nThe first clip\n\n- a\n#1 is best"
-        );
-    }
 
     #[test]
     fn long_numbers_are_grouped() {

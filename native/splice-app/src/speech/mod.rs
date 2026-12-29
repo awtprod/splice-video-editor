@@ -241,6 +241,35 @@ impl State {
         self.window
     }
 
+    /// Another project opens. What is listened to is kept for the file, whatever is open; but what
+    /// waits for a model would be done to that project's items.
+    pub(crate) fn leave(&mut self) {
+        if self.then.take().is_some() {
+            self.window = None;
+        }
+    }
+
+    pub(crate) fn models_folder(&self) -> &std::path::Path {
+        &self.models
+    }
+
+    /// Ends what is under way for somebody, and says what came of it.
+    fn stopped(&mut self) -> Result<String, String> {
+        let n = |n: usize| if n == 1 { "1 file".into() } else { format!("{n} files") };
+        // (It ended just before.)
+        if let Some(over) = self.over.take().filter(|_| !self.busy()) {
+            return over;
+        }
+        let said = match (&self.listening, &self.fetching) {
+            (Some(l), _) if l.heard == 0 => "Nothing was transcribed until then.".into(),
+            (Some(l), _) => format!("{} of {} was transcribed until then, and is kept.", n(l.heard), l.files),
+            (_, Some(_)) => "The speech model was not fetched to its end. What there is of it is kept.".into(),
+            _ => "Nothing was left to do.".into(),
+        };
+        self.stop();
+        Err(format!("Stopped. {said}"))
+    }
+
     /// Listening and fetching end; what was heard until now is kept.
     pub(crate) fn stop(&mut self) {
         self.hear_on();
@@ -632,6 +661,13 @@ impl SpliceApp {
         self.speech.then = None;
         self.speech_come();
         self.speech.settle();
+    }
+
+    /// Ends the job of a request that is ended: how it ended, if it just had, or what is kept of it.
+    pub(crate) fn stop_speech(&mut self) -> Result<String, String> {
+        self.speech.then = None;
+        self.speech_come();
+        self.speech.stopped()
     }
 
     /// How the last job ended, once it has; the edit is somebody else's.

@@ -101,6 +101,11 @@ impl RawPanel {
         self.asking.is_none() && self.picked.is_none() && self.due.is_none()
     }
 
+    /// Keeps what was found out of the file `path` elsewhere.
+    pub(crate) fn learn(&mut self, path: PathBuf, facts: Option<Facts>, stamp: Option<Stamp>) {
+        self.known.insert(path, Known { facts, at: Some(Instant::now()), stamp });
+    }
+
     /// What is known of the file `path`.
     pub fn facts(&self, path: &Path) -> Option<&Facts> {
         self.known.get(path)?.facts.as_ref()
@@ -460,15 +465,15 @@ fn changed(p: &ValidProject, ids: &[ClipId], change: &Change, ctx: Ctx) -> Outco
 
 impl SpliceApp {
     /// Where the file of `m` is, as last found, and whether that is the original's.
-    fn raw_file(&self, m: &Media) -> Option<crate::document::MediaFile> {
+    pub(crate) fn raw_file(&self, m: &Media) -> Option<crate::document::MediaFile> {
         self.media_files.file(m, self.doc.base_dir()).flatten()
     }
 
-    fn raw_facts(&self, m: &Media) -> Option<&Facts> {
+    pub(crate) fn raw_facts(&self, m: &Media) -> Option<&Facts> {
         self.raw.facts(self.raw_file(m)?.original()?)
     }
 
-    fn raw_format(&self, m: &Media) -> RawFormat {
+    pub(crate) fn raw_format(&self, m: &Media) -> RawFormat {
         self.raw_facts(m).map_or_else(|| engine::format_of(m), |f| f.format)
     }
 

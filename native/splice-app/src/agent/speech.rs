@@ -14,11 +14,11 @@ use splice_speech::{Word, models};
 
 use super::change::short;
 use super::schema::{choice, flag, list, number, object, seconds, text, whole};
-use super::tools::{Did, Kind, Measure, Offer, Tool, at, media_of, one_line, secs, time_of};
+use super::tools::{ASKS, Did, ENDS, Kind, Measure, Offer, Tool, at, media_of, one_line, secs, time_of};
 use crate::app::SpliceApp;
 use crate::commands::Command;
 use crate::speech::heard::{Doubt, Gone, Said, time};
-use crate::speech::{Do, MOST_QUOTES, Quote, Window, found, quoted};
+use crate::speech::{Do, LANGUAGES, MOST_QUOTES, Quote, Window, found, quoted};
 
 type Run = Result<Did, String>;
 
@@ -28,18 +28,21 @@ const PAGE: usize = 18_000;
 const APART: u32 = 500;
 const PHRASE: usize = 24;
 
+/// Why no tool deletes transcripts.
+const DELETES: &str =
+    "takes what the user corrected by hand from every project with the file, and no Undo brings it back";
+
 pub(super) fn offered(what: &Do) -> Offer {
     match what {
-        Do::Transcribe { .. } => Offer::Tool("transcribe"),
-        Do::Fetch(_) | Do::Use(_) => Offer::Tool("get_speech_model"),
-        Do::UseFile(_) => Offer::No("a model's own file is the user's to choose"),
-        Do::Language(_) => Offer::No("the language is found out, unless the user has set it"),
+        Do::Transcribe { .. } | Do::Language(_) => Offer::Tool("transcribe"),
+        Do::Fetch(_) | Do::Use(_) | Do::UseFile(_) => Offer::Tool("get_speech_model"),
         Do::Cut { .. } | Do::CutSelected => Offer::Tool("cut_words"),
         Do::Captions { .. } => Offer::Tool("captions_from_speech"),
         Do::Correct { .. } => Offer::Tool("correct_word"),
         Do::Quotes { .. } => Offer::Tool("add_quotes"),
-        Do::Delete(_) | Do::DeleteAll => Offer::No("transcripts hold the user's corrections, and are theirs to delete"),
-        Do::Cancel | Do::Show(_) | Do::Close => Offer::No("how the window shows things is the user's"),
+        Do::Delete(_) | Do::DeleteAll => Offer::No(DELETES),
+        Do::Cancel => ENDS,
+        Do::Show(_) | Do::Close => ASKS,
     }
 }
 
@@ -57,11 +60,12 @@ pub fn tools() -> Vec<Tool> {
         fields.extend(more);
         object(&fields, required)
     };
+    let spoken: Vec<&str> = [FOUND_OUT].into_iter().chain(LANGUAGES.iter().map(|l| l.0)).collect();
     let ids: Vec<&str> = MODELS.iter().map(|m| m.id).collect();
     vec![
         Tool {
             name: "transcribe",
-            kind: Kind::Place,
+            kind: Kind::Beside,
             about: "Turns speech into text on the user's computer: minutes of work for a long recording. Then read_transcript reads it. again: over what is there, but for the user's corrections. It says so if a speech model is missing.",
             schema: object(
                 &[
@@ -75,18 +79,41 @@ pub fn tools() -> Vec<Tool> {
                         ),
                     ),
                     ("again", flag("Also what has a transcript already.")),
+                    ("language", choice(&spoken, "What is spoken, from now on, if found out wrongly.")),
                 ],
                 &[],
             ),
             run: transcribe,
-            says: |_, _| "Transcribe what is said".into(),
+            says: |p, a| {
+                let of = if a["media"].is_null() { "on the timeline".into() } else { in_items(p, &a["media"]) };
+                let mut said = format!("Transcribe what is said {of}");
+                if a["again"] == true {
+                    said += ", also over the transcripts that are there (your corrections stay)";
+                }
+                match a["language"].as_str() {
+                    None => {}
+                    Some(FOUND_OUT) => said += "; from now on the language is found out",
+                    Some(l) => said += &format!("; {} is taken for the language from now on", language(l)),
+                }
+                said
+            },
         },
         Tool {
             name: "get_speech_model",
             kind: Kind::Files,
-            about: "Chooses the speech model, and fetches it from the internet once if the user agrees (another program cannot, and is told where the user can): english (190 MB, the usual one), languages (190 MB, 99 languages), quick (148 MB, more mistakes), best (574 MB, slow).",
-            schema: object(&[("model", choice(&ids, "Which."))], &["model"]),
+            about: "Chooses the speech model, and fetches it from the internet once if the user agrees (another program cannot, and is told where the user can): english (190 MB, the usual one), languages (190 MB, 99 languages), quick (148 MB, more mistakes), best (574 MB, slow). Or one in a file.",
+            schema: object(
+                &[
+                    ("model", choice(&ids, "Which.")),
+                    ("file", text("Or whisper.cpp's own model file on this computer, its whole path.")),
+                ],
+                &[],
+            ),
             run: |app, a| {
+                if let Some(file) = a["file"].as_str() {
+                    app.run(Command::Speech(Do::UseFile(file.trim().into())))?;
+                    return Ok(Did::Measuring(Measure::Speech));
+                }
                 let m = models::named(a["model"].as_str().unwrap_or_default()).ok_or("There is no such model.")?;
                 // (Until it is there, the model that was used so far stays the one.)
                 if app.run(Command::Speech(Do::Use(m.id))).is_ok() {
@@ -99,6 +126,9 @@ pub fn tools() -> Vec<Tool> {
                 Ok(Did::Measuring(Measure::Speech))
             },
             says: |_, a| match models::named(a["model"].as_str().unwrap_or_default()) {
+                _ if a["file"].is_string() => {
+                    format!("Check the speech model in {} and use it", super::files::shown(&a["file"]))
+                }
                 Some(m) => format!(
                     "Use the speech model “{}”. If it is not there yet, fetch its {} MB from {PLACE} into Splice's settings folder",
                     m.name,
@@ -134,7 +164,7 @@ pub fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "correct_word",
-            kind: Kind::Place,
+            kind: Kind::Beside,
             about: "Writes a word in the transcript differently, everywhere it was heard so or only near one time: a name that was misheard. The sound stays.",
             schema: object(
                 &[
@@ -146,9 +176,15 @@ pub fn tools() -> Vec<Tool> {
                 &["word", "write"],
             ),
             run: correct_word,
-            says: |_, a| {
+            says: |p, a| {
                 let t = |v: &Value| one_line(&short(v.as_str().unwrap_or_default()));
-                format!("Write “{}” for “{}” in the transcript", t(&a["write"]), t(&a["word"]))
+                let where_ = match (a["near"].as_f64(), a["media"].is_null()) {
+                    (None, _) => "wherever it was heard so".into(),
+                    (Some(_), true) => format!("at {}", at(p, &a["near"])),
+                    (Some(s), false) => format!("{s:.1} s in"),
+                };
+                let of = if a["media"].is_null() { String::new() } else { format!(" {}", in_items(p, &a["media"])) };
+                format!("Write “{}” for “{}” in the transcript{of}, {where_}", t(&a["write"]), t(&a["word"]))
             },
         },
         Tool {
@@ -168,14 +204,18 @@ pub fn tools() -> Vec<Tool> {
                 &["cuts"],
             ),
             run: cut_words,
-            says: |_, a| {
-                let all = a["cuts"].as_array().cloned().unwrap_or_default();
-                match all.as_slice() {
-                    [c] if c["words"].is_string() => {
-                        format!("Cut out “{}”", short(c["words"].as_str().unwrap_or_default()))
-                    }
-                    all => format!("Cut {} passages out of what is said", all.len()),
+            says: |p, a| {
+                let all: &[Value] = a["cuts"].as_array().map_or(&[], Vec::as_slice);
+                let one = |c: &Value| match c["words"].as_str() {
+                    Some(w) => format!("“{}”", short(w)),
+                    None => format!("what is said from {} to {}", at(p, &c["from"]), at(p, &c["to"])),
+                };
+                let mut said = all.iter().take(NAMED).map(one).collect::<Vec<_>>().join(", ");
+                if all.len() > NAMED {
+                    said += &format!(" and {} more passages", all.len() - NAMED);
                 }
+                let others = if a["with_others"] == true { ", also where somebody else is heard" } else { "" };
+                format!("Cut out {said}{others}")
             },
         },
         Tool {
@@ -241,7 +281,11 @@ pub fn tools() -> Vec<Tool> {
                 &[],
             ),
             run: captions,
-            says: |_, _| "Write captions of what is said".into(),
+            says: |p, a| match p.captions.iter().flatten().count() {
+                0 => "Write captions of what is said".into(),
+                _ if a["keep"] == true => "Write captions of what is said, beside those that are there".into(),
+                n => format!("Write captions of what is said in place of the {n} that are there"),
+            },
         },
         Tool {
             name: "add_quotes",
@@ -358,8 +402,25 @@ fn named(words: &[Word], a: &Value) -> Result<Range<usize>, String> {
 /// What another program is told, which never fetches one.
 const NO_MODEL: &str = "Splice has no speech model for this yet, and only the user can fetch one: in Splice's window, in the Text panel, under More, “Speech model and language…”. Ask them to press Fetch there, then call this again.";
 
+/// (No code of a language.)
+const FOUND_OUT: &str = "automatic";
+
+fn language(id: &str) -> &str {
+    LANGUAGES.iter().find(|l| l.0 == id).map_or(id, |l| l.1)
+}
+
+/// How many cuts a question names one by one.
+const NAMED: usize = 12;
+
+fn in_items(p: &splice_model::ValidProject, media: &Value) -> String {
+    format!("in {}", super::craft::items(p, media))
+}
+
 fn transcribe(app: &mut SpliceApp, a: &Value) -> Run {
     let media = media_of(app.doc.project(), &a["media"])?;
+    if let Some(l) = a["language"].as_str() {
+        app.run(Command::Speech(Do::Language((l != FOUND_OUT).then(|| l.into()))))?;
+    }
     app.run(Command::Speech(Do::Transcribe { media, again: a["again"] == true }))?;
     if app.speech.wants_model() {
         if app.outside() {
@@ -546,11 +607,20 @@ fn cut_words(app: &mut SpliceApp, a: &Value) -> Run {
     };
     let over = |r: &Range<usize>| if a["with_others"] == true { None } else { harm(r) };
     let (left, goes): (Vec<_>, Vec<_>) = which.iter().cloned().map(|r| (over(&r), r)).partition(|r| r.0.is_some());
-    let left: Vec<String> = left
-        .into_iter()
-        .filter_map(|(d, r)| Some((d?.why(said), find::text(&said.words[r]))))
-        .map(|(why, text)| format!("“{}”: {why}", short(&text)))
-        .collect();
+    // (A refusal is kept with the chat, and what is said is not: there it has times instead.)
+    let refused = goes.is_empty();
+    let row = |(d, r): (Option<Doubt>, Range<usize>)| {
+        let (d, at) = (d?, |i: usize| stamp(said.words[i].from));
+        Some(match d {
+            Doubt::Over(i) if refused => {
+                let what = format!("a word at {} s on {} is said meanwhile and would be cut", at(i), said.track(i));
+                format!("what begins at {} s: {what}", at(r.start))
+            }
+            d if refused => format!("what begins at {} s: {}", at(r.start), d.why(said)),
+            d => format!("“{}”: {}", short(&find::text(&said.words[r])), d.why(said)),
+        })
+    };
+    let left: Vec<String> = left.into_iter().filter_map(row).collect();
     let left = match left.is_empty() {
         true => String::new(),
         false => format!("Not cut: {}. Name its words too, or say with_others.", left.join("; ")),

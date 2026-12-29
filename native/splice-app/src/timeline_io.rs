@@ -196,9 +196,9 @@ impl SpliceApp {
         Ok(())
     }
 
-    /// Writes an export's files once every one passes the write rule (an existing file only
-    /// with the user's agreement; otherwise the dialog asks).
-    pub fn write_timeline_export(&mut self, made: Made) -> Result<Vec<PathBuf>, String> {
+    /// Writes an export's files once every one passes the write rule. Its report to show, or,
+    /// where files are there that the user has not agreed to replace, the dialog that asks.
+    fn write_timeline_export(&mut self, made: Made) -> Result<Dialog, String> {
         let guard = self.guard();
         let mut plan = Vec::new();
         let mut existing = Vec::new();
@@ -227,12 +227,15 @@ impl SpliceApp {
             let names: Vec<String> = existing.iter().map(|p| p.display().to_string()).collect();
             s.replace = existing;
             let why = format!("These files already exist: {}. Replace them?", names.join(", "));
-            self.dialog = Some(Dialog::TimelineExport(Box::new(s), Some(why)));
-            return Err("Some of the files already exist.".into());
+            return Ok(Dialog::TimelineExport(Box::new(s), Some(why)));
         }
-        let mut written = Vec::new();
+        let mut written: Vec<PathBuf> = Vec::new();
         for (dest, (_, data)) in plan.iter().zip(&all) {
-            written.push(crate::guard::publish(dest, data)?);
+            // (One that appeared just now is never replaced.)
+            written.push(crate::guard::publish(dest, data).map_err(|e| {
+                let there: Vec<String> = written.iter().map(|p| p.display().to_string()).collect();
+                if there.is_empty() { e } else { format!("{e} These were written before it: {}.", there.join(", ")) }
+            })?);
         }
         let plan = written;
         let mut lines: Vec<String> = made.report.lines().map(str::to_string).collect();
@@ -249,9 +252,8 @@ impl SpliceApp {
         if lines.get(1).is_some_and(|l| l.starts_with("WARNING")) {
             lines.swap(0, 1);
         }
-        self.dialog = Some(Dialog::Notes("Export report".into(), lines));
         self.notify(format!("Exported the timeline to {}.", made.settings.folder.display()));
-        Ok(plan)
+        Ok(Dialog::Notes("Export report".into(), lines))
     }
 
     /// Reads a timeline file as a new project (on a worker).
@@ -405,7 +407,7 @@ impl SpliceApp {
         }
         let what = if confirm { "Saving to the Resolve library" } else { "Checking the Resolve save" };
         self.notify(format!("{what}…"));
-        self.interchange = Some(crate::interchange::Job::spawn(what, move || {
+        self.interchange = Some(crate::interchange::Job::stoppable(what, move |turn| {
             // The kept .drp is the version the project carries, before anything is made from it.
             let sha = request.pointer("/payload/seed/sha256").and_then(Json::as_str).unwrap_or_default();
             if let Some(kept) = request.pointer("/originals/drp").and_then(Json::as_str)
@@ -413,30 +415,33 @@ impl SpliceApp {
             {
                 return Outcome::ResolveSaved(Err(e), confirm, asked);
             }
-            let r = splice_nleprojects::cli::resolve_save(&request).map_err(|e| e.message.clone());
+            // (Nothing is in the library until its last step, the rename.)
+            let at = |step, _: &Path, _: Option<&_>| {
+                match step {
+                    splice_nleprojects::resolve::writer::Step::Rename => turn.place(),
+                    _ if turn.stopped() => Err("It was stopped before anything was written.".to_string()),
+                    _ => Ok(()),
+                }
+                .map_err(splice_nleprojects::resolve::writer::SaveError::resolve)
+            };
+            let hooks = splice_nleprojects::resolve::writer::Hooks { at: Some(&at), ..Default::default() };
+            let r = splice_nleprojects::cli::resolve_save_with(&request, hooks).map_err(|e| e.message.clone());
             Outcome::ResolveSaved(r, confirm, asked)
         }));
         Ok(())
     }
 
-    /// Takes in the outcome of a timeline export or import or a Resolve save.
-    pub fn take_timeline_outcome(&mut self, outcome: Outcome) {
+    /// Takes in the outcome of a timeline export or import or a Resolve save, as
+    /// [`SpliceApp::interchange_done`] does.
+    pub(crate) fn take_timeline_outcome(&mut self, outcome: Outcome) -> Result<Option<Dialog>, (&'static str, String)> {
+        let mut shown = None;
         match outcome {
-            Outcome::TimelineExported(Ok(made)) => {
-                if let Err(e) = self.write_timeline_export(*made)
-                    && !matches!(self.dialog, Some(Dialog::TimelineExport(..)))
-                {
-                    self.show_error("Could not export the timeline", e);
-                }
-            }
-            Outcome::TimelineExported(Err(e)) => {
-                self.show_error("Could not export the timeline", e);
+            Outcome::TimelineExported(made) => {
+                let written = made.and_then(|made| self.write_timeline_export(*made));
+                shown = Some(written.map_err(|e| ("Could not export the timeline", e))?);
             }
             Outcome::TimelineImported(r) => {
-                self.doc.editor.edit_block = None;
-                if matches!(self.dialog, Some(Dialog::Busy(_))) {
-                    self.dialog = None;
-                }
+                self.no_longer_opening();
                 match r {
                     Ok(imp) => {
                         let mut d = crate::document::Document::migrated(imp.project, &imp.path, imp.warnings.clone());
@@ -444,13 +449,13 @@ impl SpliceApp {
                         self.replace_document(d);
                         self.notify(format!("Imported {} as a new project (save it to keep it).", imp.path.display()));
                         if !imp.warnings.is_empty() {
-                            self.dialog = Some(Dialog::Notes(
+                            shown = Some(Dialog::Notes(
                                 format!("What did not carry over from {}", imp.path.display()),
                                 imp.warnings,
                             ));
                         }
                     }
-                    Err(e) => self.show_error("Could not import the timeline", e),
+                    Err(e) => return Err(("Could not import the timeline", e)),
                 }
             }
             Outcome::ResolveSaved(r, confirm, asked) => {
@@ -475,6 +480,7 @@ impl SpliceApp {
             }
             _ => {}
         }
+        Ok(shown)
     }
 
     /// The timeline export and Resolve save dialogs.

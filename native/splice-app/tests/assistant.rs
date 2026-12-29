@@ -5,16 +5,13 @@
 mod common;
 
 use common::gui::{gpu_app, harness, press, shoot, step_until, type_text};
+use common::stand::{Form, SOON, Says, Stand, app_for, call, clips, talk_to, try_call, with_clips};
 use egui_kittest::kittest::Queryable as _;
 
-use std::io::{Read as _, Write as _};
-use std::net::{TcpListener, TcpStream};
-use std::path::Path;
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use splice_app::agent::keys::{Key, Keys, Store};
+use splice_app::agent::keys::{Keys, Store};
 use splice_app::agent::service::Service;
 use splice_app::agent::tools::{self, Did};
 use splice_app::agent::{Entry, Step};
@@ -23,208 +20,6 @@ use splice_app::commands::Command;
 use splice_app::keymap::Action;
 use splice_model::ValidProject;
 use splice_model::schema::Transition;
-
-const SOON: Duration = Duration::from_secs(60);
-
-/// What the stand-in answers next.
-enum Says {
-    /// An answer: words, then calls of tools.
-    Answer(&'static str, Vec<(&'static str, Value)>),
-    /// The same, cut off by the limit on its length.
-    CutOff(&'static str, Vec<(&'static str, Value)>),
-    Status(u16, &'static str),
-    /// The first words, and then nothing more.
-    Hangs(&'static str),
-}
-
-struct Stand {
-    address: String,
-    /// Each request's head and body.
-    asked: Arc<Mutex<Vec<(String, Value)>>>,
-}
-
-impl Stand {
-    fn start(form: Form, script: Vec<Says>) -> Stand {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("a port");
-        let address = format!("http://{}", listener.local_addr().expect("its address"));
-        let asked: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
-        let seen = asked.clone();
-        std::thread::spawn(move || {
-            let mut held = Vec::new();
-            for (n, says) in script.into_iter().enumerate() {
-                let (mut s, head, body) = next_request(&listener);
-                seen.lock().unwrap().push((head, body));
-                let (status, text) = match &says {
-                    Says::Status(code, body) => (*code, (*body).to_string()),
-                    Says::Answer(words, calls) => (200, stream(form, n, words, calls, None)),
-                    Says::CutOff(words, calls) => (200, stream(form, n, words, calls, Some("max_tokens"))),
-                    Says::Hangs(words) => {
-                        let all = stream(form, n, words, &[], None);
-                        (200, all[..all.find("content_block_stop").expect("a block")].to_string())
-                    }
-                };
-                let kind = if status == 200 { "text/event-stream" } else { "application/json" };
-                let _ = write!(s, "HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\nconnection: close\r\n\r\n{text}");
-                let _ = s.flush();
-                if matches!(says, Says::Hangs(_)) {
-                    held.push(s);
-                }
-            }
-            // (Anything more is a surprise to the test that reads `asked`.)
-            loop {
-                let (_, head, body) = next_request(&listener);
-                seen.lock().unwrap().push((head, body));
-            }
-        });
-        Stand { address, asked }
-    }
-
-    fn asked(&self) -> Vec<(String, Value)> {
-        self.asked.lock().unwrap().clone()
-    }
-
-    /// The answers to the tools in the last request.
-    fn answers(&self) -> Vec<Value> {
-        let asked = self.asked();
-        let last = asked.last().expect("asked").1["messages"].as_array().expect("messages").last().cloned();
-        let content = last.expect("a message")["content"].as_array().cloned().unwrap_or_default();
-        content.into_iter().filter(|c| c["type"] == "tool_result").collect()
-    }
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Form {
-    Claude,
-    Chat,
-}
-
-/// The next request of the application's. (Other programs on a computer look at every port that
-/// opens: what they send is nobody's here.)
-fn next_request(listener: &TcpListener) -> (TcpStream, String, Value) {
-    loop {
-        let (mut s, _) = listener.accept().expect("a connection");
-        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-        let (head, body) = read_request(&mut s);
-        if body.is_object() {
-            return (s, head, body);
-        }
-    }
-}
-
-fn read_request(s: &mut TcpStream) -> (String, Value) {
-    let (mut all, mut buffer) = (Vec::new(), [0u8; 65536]);
-    loop {
-        let n = s.read(&mut buffer).unwrap_or(0);
-        all.extend_from_slice(&buffer[..n]);
-        if let Some(end) = all.windows(4).position(|w| w == b"\r\n\r\n") {
-            let (head, body) = (String::from_utf8_lossy(&all[..end]).to_ascii_lowercase(), &all[end + 4..]);
-            let long = head.lines().find_map(|l| l.strip_prefix("content-length: ")?.trim().parse().ok()).unwrap_or(0);
-            if body.len() >= long || n == 0 {
-                return (head, serde_json::from_slice(body).unwrap_or(Value::Null));
-            }
-        }
-        if n == 0 {
-            return (String::new(), Value::Null);
-        }
-    }
-}
-
-/// An answer as the services stream it.
-fn stream(form: Form, n: usize, words: &str, calls: &[(&str, Value)], stop: Option<&str>) -> String {
-    let mut out = String::new();
-    let mut say = |v: Value| out.push_str(&format!("data: {v}\n\n"));
-    if form == Form::Chat {
-        say(json!({ "choices": [{ "index": 0, "delta": { "role": "assistant", "content": words } }] }));
-        for (i, (name, input)) in calls.iter().enumerate() {
-            let f = json!({ "name": name, "arguments": input.to_string() });
-            let c = json!({ "index": i, "id": format!("call-{n}-{i}"), "type": "function", "function": f });
-            say(json!({ "choices": [{ "index": 0, "delta": { "tool_calls": [c] } }] }));
-        }
-        let why = if calls.is_empty() { "stop" } else { "tool_calls" };
-        say(json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": why }] }));
-        say(json!({ "choices": [], "usage": { "prompt_tokens": 100, "completion_tokens": 10 } }));
-        out.push_str("data: [DONE]\n\n");
-        return out;
-    }
-    say(json!({ "type": "message_start", "message": { "usage": { "input_tokens": 100, "output_tokens": 1 } } }));
-    say(json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "text", "text": "" } }));
-    say(json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": words } }));
-    say(json!({ "type": "content_block_stop", "index": 0 }));
-    for (i, (name, input)) in calls.iter().enumerate() {
-        let block = json!({ "type": "tool_use", "id": format!("call-{n}-{i}"), "name": name, "input": {} });
-        say(json!({ "type": "content_block_start", "index": i + 1, "content_block": block }));
-        let d = json!({ "type": "input_json_delta", "partial_json": input.to_string() });
-        say(json!({ "type": "content_block_delta", "index": i + 1, "delta": d }));
-        say(json!({ "type": "content_block_stop", "index": i + 1 }));
-    }
-    let stop = stop.unwrap_or(if calls.is_empty() { "end_turn" } else { "tool_use" });
-    say(json!({ "type": "message_delta", "delta": { "stop_reason": stop }, "usage": { "output_tokens": 10 } }));
-    say(json!({ "type": "message_stop" }));
-    out
-}
-
-/// The application with three clips on V1 (each with its sound), talking to `service`.
-fn app_for(dir: &Path, service: &Stand, form: Form) -> SpliceApp {
-    let mut app = with_clips(dir);
-    talk_to(&mut app, service, form);
-    app
-}
-
-fn talk_to(app: &mut SpliceApp, service: &Stand, form: Form) {
-    app.agent.keys = Keys::with(Store::memory());
-    let s = &mut app.prefs.assistant;
-    s.service = if form == Form::Claude { Service::Claude } else { Service::Other };
-    s.set_address(&service.address);
-    if form == Form::Chat {
-        s.set_model("a-model");
-    }
-    let origin = s.at().expect("an address").origin;
-    let wake = app.agent.wake();
-    app.agent.keys.set(&origin, Key::new("secret-key"), &wake);
-}
-
-/// Three clips of two seconds one after another, with their sound.
-fn with_clips(dir: &Path) -> SpliceApp {
-    let media = common::media(dir);
-    let mut app = common::app(dir);
-    app.run(Command::Import(vec![media.prores.clone(), media.h264, media.tone])).expect("import");
-    common::wait_probes(&mut app);
-    let id = common::media_id(&app, &media.prores);
-    for _ in 0..3 {
-        call(&mut app, "add_clip", json!({ "media": id.as_str(), "mode": "append" }));
-    }
-    app.doc.editor.end_joined();
-    app
-}
-
-fn try_call(app: &mut SpliceApp, name: &str, args: &Value) -> Result<Value, String> {
-    let tool = tools::named(name).unwrap_or_else(|| panic!("no tool {name}"));
-    let args = tools::checked(tool, args)?;
-    let _ = (tool.says)(app.doc.project(), &args);
-    match tools::run(app, tool, &args)? {
-        Did::Said(t) => Ok(serde_json::from_str(&t).unwrap_or(Value::String(t))),
-        Did::Soon(rx) => {
-            let seen = rx.recv_timeout(SOON).expect("an answer")?;
-            Ok(serde_json::from_str(&seen.text).unwrap_or(Value::String(seen.text)))
-        }
-        Did::Importing => {
-            common::wait_probes(app);
-            Ok(Value::Null)
-        }
-        Did::Exporting(_) => panic!("only without a window"),
-        Did::Measuring(..) => panic!("what is measured first has tests of its own"),
-    }
-}
-
-fn call(app: &mut SpliceApp, name: &str, args: Value) -> Value {
-    try_call(app, name, &args).unwrap_or_else(|e| panic!("{name} {args}: {e}"))
-}
-
-fn clips(app: &SpliceApp, track: &str) -> Vec<String> {
-    let mut c: Vec<_> = app.doc.project().clips.iter().filter(|c| c.track.to_string() == track).collect();
-    c.sort_by_key(|c| c.start);
-    c.into_iter().map(|c| c.id.to_string()).collect()
-}
 
 fn undo(app: &mut SpliceApp) {
     app.run(Command::Action(Action::Undo)).expect("undo");
@@ -599,6 +394,16 @@ fn it_sees_and_hears_the_timeline() {
     let (w, h) = sheet.dimensions();
     let at = |x: u32| i32::from(sheet.get_pixel(x, h / 2).0[0]);
     assert!(w > 1000 && at(w / 4) > 140 && at(3 * w / 4) < 20, "{w}: {} and {}", at(w / 4), at(3 * w / 4));
+    // The captions are in it, as in the monitor.
+    call(&mut app, "add_captions", json!({ "captions": [{ "text": "HELLO", "start": 0, "end": 2 }] }));
+    call(&mut app, "set_caption_style", json!({ "style": { "color": "#ffdd00", "captionPlace": "top" } }));
+    let args = tools::checked(tool, &json!({ "times": [1] })).unwrap();
+    let Ok(Did::Soon(rx)) = tools::run(&mut app, tool, &args) else { panic!("it looks") };
+    let seen = rx.recv_timeout(SOON).unwrap().expect("a picture");
+    let frame = image::load_from_memory(&seen.picture.expect("a picture").0).expect("a PNG file").to_rgb8();
+    let yellow = |(_, _, p): &(u32, u32, &image::Rgb<u8>)| p.0[0] > 200 && p.0[1] > 170 && p.0[2] < 90;
+    let rows: Vec<u32> = frame.enumerate_pixels().filter(yellow).map(|(_, y, _)| y).collect();
+    assert!(rows.len() > 100 && rows.iter().all(|y| *y < frame.height() / 2), "{} yellow", rows.len());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -874,6 +679,8 @@ fn what_it_brings_in_and_places_is_one_step() {
     assert!(ValidProject::ptr_eq(app.doc.project(), &before));
 
     // Stopped while they come in, they come all the same, as one step of that request.
+    // (A new chat: in the old one the folder was allowed.)
+    app.agent.new_chat();
     app.tell_assistant("Again.", false).expect("sent");
     app.wait_assistant(SOON);
     app.answer_assistant(true, false);
@@ -975,7 +782,7 @@ fn every_editing_tool_does_its_work() {
     has(&c, "/0/color/contrast", json!(105.0));
     has(&c, "/0/color/saturation", json!(110.0));
     assert_eq!(c.pointer("/0/color/exposure").and_then(Value::as_f64).unwrap_or(0.0), 0.0, "{c}");
-    go(&mut app, "copy_grade", json!({ "from": v[1], "to": [v[2]] }));
+    go(&mut app, "copy_attributes", json!({ "from": v[1], "to": [v[2]] }));
     let tones = json!({ "highlights": -30, "vibrance": 20, "grade": { "hueHue": [[0.1, -20], [0.6, 15]], "satSat": [[0, 0.5]] } });
     go(&mut app, "set_color", json!({ "clips": [v[1]], "changes": tones }));
     let c = call(&mut app, "get_clips", json!({ "clips": [v[1]] }));
@@ -1023,6 +830,28 @@ fn every_editing_tool_does_its_work() {
     go(&mut app, "stabilize", json!({ "clip": v[1], "on": true, "smoothing": 30 }));
     go(&mut app, "stabilize", json!({ "clip": v[1], "on": false }));
     go(&mut app, "reduce_noise", json!({ "clip": v[1], "on": true }));
+    // How strongly, and over how many frames; what is not said stays, and the usual is no number.
+    let noise = |app: &SpliceApp| app.doc.project().clip(v[1].as_str()).unwrap().denoise.clone().unwrap();
+    go(&mut app, "reduce_noise", json!({ "clip": v[1], "on": true, "brightness": 150, "frames": 2 }));
+    go(&mut app, "reduce_noise", json!({ "clip": v[1], "on": true, "colors": 0, "frames": 1 }));
+    let d = noise(&app);
+    assert_eq!((d.luma, d.color, d.frames, d.enabled), (Some(150.0), Some(0.0), None, None));
+    // Measured again, what was measured is forgotten first.
+    let mut fx = splice_app::effects::ClipFx::of(app.doc.project().clip(v[1].as_str()).unwrap());
+    fx.denoise.as_mut().unwrap().noise = Some(splice_model::denoise::Noise {
+        luma: 2.0,
+        luma_grain: 80.0,
+        color: 1.0,
+        color_grain: 80.0,
+        levels: [1.0; 5],
+        ..Default::default()
+    });
+    app.run(Command::SetFx(v[1].as_str().into(), Box::new(fx))).unwrap();
+    assert!(noise(&app).noise.is_some());
+    go(&mut app, "reduce_noise", json!({ "clip": v[1], "on": true, "measure_again": true }));
+    assert_eq!((noise(&app).noise, noise(&app).luma), (None, Some(150.0)));
+    let off = try_call(&mut app, "reduce_noise", &json!({ "clip": v[1], "on": false, "brightness": 50 }));
+    assert!(off.is_err() && noise(&app).enabled.is_none(), "{off:?}");
     go(&mut app, "reduce_noise", json!({ "clip": v[1], "on": false }));
     go(&mut app, "add_adjustment", json!({ "at": 0.0, "length": 1.0 }));
 
@@ -1094,7 +923,10 @@ fn every_editing_tool_does_its_work() {
     let caption = marks["captions"][0]["id"].clone();
     go(&mut app, "change_caption", json!({ "caption": caption, "text": "First", "end": 0.75 }));
     go(&mut app, "change_caption", json!({ "caption": caption, "remove": true }));
-    go(&mut app, "set_caption_style", json!({ "style": { "fontSize": 60 } }));
+    go(&mut app, "set_caption_style", json!({ "style": { "fontSize": 60, "captionPlace": "top" } }));
+    has(&call(&mut app, "list_markers_and_captions", json!({})), "/captionStyle/captionPlace", json!("top"));
+    let e = try_call(&mut app, "set_caption_style", &json!({ "style": { "x": 50 } })).unwrap_err();
+    assert!(e.contains("captionMargin"), "it says what there is: {e}");
     go(&mut app, "add_marker", json!({ "at": 1.0, "name": "Cut here", "color": "red" }));
     let marker = call(&mut app, "list_markers_and_captions", json!({}))["markers"][0]["id"].clone();
     go(&mut app, "change_marker", json!({ "marker": marker, "note": "Sure?" }));
@@ -1139,12 +971,30 @@ fn every_editing_tool_does_its_work() {
     assert_eq!(app.doc.project().timecode().start, 30 * 3600);
     go(&mut app, "set_sequence", json!({ "width": 720 }));
     assert_eq!(app.doc.project().timecode().start, 30 * 3600);
+    // The label of the first frame, and how it is counted: drop-frame only where there is such a thing.
+    let timecode = |app: &SpliceApp| (app.doc.project().timecode().start, app.doc.project().timecode().drop_frame);
+    go(&mut app, "set_sequence", json!({ "start_timecode": "10:00:00:00" }));
+    assert_eq!(timecode(&app), (30 * 36_000, false));
+    for a in
+        [json!({ "drop_frame": true }), json!({ "start_timecode": "10:00:00;00" }), json!({ "start_timecode": "x" })]
+    {
+        let e = try_call(&mut app, "set_sequence", &a);
+        assert!(e.is_err() && timecode(&app) == (30 * 36_000, false), "{a}: {e:?}");
+    }
+    go(&mut app, "set_sequence", json!({ "frames_per_second": 29.97, "drop_frame": true }));
+    let drop = splice_model::timecode::parse("10:00:00;00", app.doc.project().frame_rate, true).unwrap();
+    assert_eq!(timecode(&app), (drop, true), "the label stays");
+    go(&mut app, "set_sequence", json!({ "drop_frame": false }));
+    assert_eq!(timecode(&app), (30 * 36_000, false));
+    go(&mut app, "set_sequence", json!({ "start_timecode": "10:00:00;00" }));
+    assert_eq!(timecode(&app), (drop, true));
 
     assert!(refused.borrow().is_empty(), "{:#?}", refused.borrow());
     let all: std::collections::HashSet<&str> =
         tools::tools().iter().filter(|t| t.kind == tools::Kind::Change).map(|t| t.name).collect();
-    // (What is measured first has tests of its own.)
-    used.extend(["balance_color", "normalize_sound", "duck_music"]);
+    // (What is measured first has tests of its own, and tests/assistant_all.rs has the rest.)
+    used.extend(["balance_color", "normalize_sound", "duck_music", "replace_clip", "clipboard"]);
+    used.extend(["set_input_color", "set_camera_raw", "track_motion"]);
     // (And what is cut by its words, in tests/speech.rs.)
     used.extend(["cut_words", "remove_fillers", "shorten_pauses", "captions_from_speech", "add_quotes"]);
     let missing: Vec<_> = all.difference(&used).collect();
@@ -1429,6 +1279,42 @@ fn an_undo_of_the_users_steps_is_asked_about_whatever_was_allowed() {
     app.answer_assistant(false, false);
     app.wait_assistant(SOON);
     assert!(ValidProject::ptr_eq(app.doc.project(), &before));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What the last request did, and nobody has touched since, is its own to take back.
+#[test]
+fn the_last_requests_changes_are_taken_back_without_a_question() {
+    let dir = common::scratch("assistant-undo-last");
+    let mut app = with_clips(&dir);
+    let undo = || Says::Answer("", vec![("undo", json!({ "what": "undo" }))]);
+    let end = || Says::Answer("Done.", vec![]);
+    let s = Stand::start(
+        Form::Claude,
+        vec![Says::Answer("", vec![add_one(1.0), add_one(2.0)]), end(), undo(), end(), undo(), end(), undo(), end()],
+    );
+    talk_to(&mut app, &s, Form::Claude);
+    app.prefs.assistant.at_once = true;
+    let before = app.doc.project().clone();
+    for words in ["Try it.", "Undo that."] {
+        app.tell_assistant(words, false).expect("sent");
+        app.wait_assistant(SOON);
+    }
+    assert!(app.agent.asked().is_empty() && ValidProject::ptr_eq(app.doc.project(), &before));
+    // What is left is the user's own.
+    app.tell_assistant("And what was before.", false).expect("sent");
+    app.wait_assistant(SOON);
+    assert_eq!(app.agent.asked().len(), 1);
+    app.answer_assistant(true, false);
+    app.wait_assistant(SOON);
+    // With nothing left there is nothing to ask about.
+    while app.doc.editor.undo_depth() > 0 {
+        app.run(Command::Action(Action::Undo)).expect("undo");
+    }
+    app.tell_assistant("Once more.", false).expect("sent");
+    app.wait_assistant(SOON);
+    assert!(app.agent.asked().is_empty());
+    assert!(s.answers().last().expect("an answer").to_string().contains("nothing to undo"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

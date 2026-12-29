@@ -14,7 +14,7 @@ The native editor turns speech into text on your computer, and lets you edit by 
    | Quick | 148 MB | 99 languages, three times as fast, with more mistakes |
    | Best | 574 MB | 99 languages; hears halting speech best, but takes about five times as long as English, and 1 GB of memory |
 
-It works on the processor (one with AVX2 and FMA: nearly all since 2013 to 2015) while you go on editing. **Cancel** keeps what was finished. While a large model is still being read from the disk, stopping can take a few seconds.
+It works on the processor (one with AVX2 and FMA: nearly all since 2013 to 2015) while you go on editing. It goes on when you open another project: the text is kept for the file. **Cancel** keeps what was finished. While a large model is still being read from the disk, stopping can take a few seconds.
 
 **A computer without internet:** fetch a model on another one and choose it with **Choose a file…**. Only the official files of whisper.cpp are taken (`ggml-tiny` to `ggml-large-v3-turbo`, also the `.en` and `-q5`/`-q8` ones), and only if every byte is right. A model of your own making is refused: the file is read by a C++ library that was not made for files nobody has checked.
 
@@ -45,7 +45,7 @@ Double-click a word to correct it. The sound stays as it is, and the word stays 
 - **A cut stays inside the clip the words are in.** It takes at most half a second of quiet along with each word, and only quiet that a transcript knows of; less than 0.15 seconds that would be left of the clip go too. Beside the words no gap, no clip without a transcript, and no title or picture of its own is cut into. Two hesitations next to each other go in one cut only when no more than half a second lies between them, and nothing is heard and no other picture begins or ends in it; otherwise they are cut one by one, and what lies between them stays.
 - **Captions…** writes what is said as captions.
 
-The [assistant](assistant.md) can do all of this too, and then what is said is sent to the model you chose.
+The [assistant](assistant.md) can do all of this too ("take out the ums"), and then what is said is sent to the model you chose. It shows you each cut before it makes it, unless you told it not to. What it transcribes, and a word it corrects, is not undone with its cuts. Transcripts are yours to delete, not its.
 
 ## What is kept, and how to delete it
 
