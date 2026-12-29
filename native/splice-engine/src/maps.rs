@@ -383,6 +383,11 @@ impl Maps {
         self.look(id, true, |_, k| k.frames.iter().find(|(_, p)| p.span.from <= t && t < p.span.to).map(|(n, _)| *n))?
     }
 
+    /// Where in the file the frame is that was put there last.
+    pub fn newest(&self, id: &str) -> Option<Span> {
+        self.look(id, true, |_, k| k.frames.values().max_by_key(|p| (p.run, p.at)).map(|p| p.span))?
+    }
+
     /// Begins or goes on with a map: its frames are put there one by one. (Two at once do no harm:
     /// each has a file of its own.)
     pub fn write(self: &Arc<Self>, about: &About) -> Result<Writer, String> {

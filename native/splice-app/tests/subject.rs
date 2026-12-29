@@ -7,7 +7,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use common::gui::{gpu_app, harness, press, shoot, step_until};
@@ -34,6 +34,8 @@ type App<'a> = Harness<'a, SpliceApp>;
 const MASK: Target = Target::Mask(0);
 const FRAMES: usize = 48;
 
+/// The following waits after ten frames.
+static HOLD: AtomicBool = AtomicBool::new(false);
 /// How often a picture was looked at, and frames followed, in this session.
 static LOOKS: AtomicUsize = AtomicUsize::new(0);
 static MADE: AtomicUsize = AtomicUsize::new(0);
@@ -41,7 +43,7 @@ static MADE: AtomicUsize = AtomicUsize::new(0);
 fn serial() -> std::sync::MutexGuard<'static, ()> {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let g = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    (LOOKS.store(0, Ordering::SeqCst), MADE.store(0, Ordering::SeqCst));
+    (LOOKS.store(0, Ordering::SeqCst), MADE.store(0, Ordering::SeqCst), HOLD.store(false, Ordering::SeqCst));
     g
 }
 
@@ -86,6 +88,9 @@ impl Finder for ByColour {
         let have = a.maps.frames(&about.id());
         let mut w = a.maps.write(&about)?;
         for n in (first..=last).filter(|n| !have.contains(&(*n as u64))) {
+            while HOLD.load(Ordering::SeqCst) && w.written() >= 10 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             let map = self.map(a, &mut frames, n)?;
             w.put(n as u64, frames.span(n), &map)?;
             MADE.fetch_add(1, Ordering::SeqCst);
@@ -265,6 +270,42 @@ fn a_thing_is_clicked_on_outlined_followed_and_corrected() {
     h.state_mut().run(Command::Select(vec![], SelectMode::Replace)).unwrap();
     settle(&mut h);
     assert!(h.state().subject.in_hand().is_none());
+}
+
+#[test]
+fn the_monitor_goes_along_until_the_user_goes_elsewhere() {
+    let _serial = serial();
+    let Some((mut h, clip)) = opened("subject-along", true) else { return };
+    run(&mut h, SubjectEdit::Mask(clip.clone()));
+    h.state_mut().run(Command::Seek(rate().frames(5))).unwrap();
+    settle(&mut h);
+    click_in(&mut h, (0.3, 0.5), Modifiers::NONE);
+    let begin = |h: &mut App<'_>| {
+        HOLD.store(true, Ordering::SeqCst);
+        run(h, SubjectEdit::Follow(clip.clone(), MASK));
+    };
+    let end = |h: &mut App<'_>| {
+        HOLD.store(false, Ordering::SeqCst);
+        step_until(h, "the thing to be followed", |a| a.map_progress().is_none());
+        settle(h);
+    };
+    // Frame 5 was clicked in: ten more are 0 to 10.
+    let looks = LOOKS.load(Ordering::SeqCst);
+    begin(&mut h);
+    step_until(&mut h, "the playhead to go along", |a| a.doc.editor.time == rate().frames(10));
+    settle(&mut h);
+    shoot(&mut h, "subject-10-along");
+    end(&mut h);
+    assert_eq!(h.state().doc.editor.time, rate().frames(5), "back where it began");
+    assert_eq!(LOOKS.load(Ordering::SeqCst), looks, "nothing else is looked at meanwhile");
+    // The user goes elsewhere: there it stays.
+    run(&mut h, SubjectEdit::StartOver(clip.clone(), MASK));
+    click_in(&mut h, (0.8, 0.5), Modifiers::NONE);
+    begin(&mut h);
+    step_until(&mut h, "the playhead to go along", |a| a.doc.editor.time == rate().frames(10));
+    h.state_mut().run(Command::Seek(rate().frames(30))).unwrap();
+    end(&mut h);
+    assert_eq!(h.state().doc.editor.time, rate().frames(30));
 }
 
 #[test]

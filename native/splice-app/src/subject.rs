@@ -92,6 +92,8 @@ const STRENGTH: u16 = 120;
 const SHOWN: usize = 960;
 /// The playhead has to rest so long on a frame before it is looked at ahead of a click.
 const RESTS: Duration = Duration::from_millis(250);
+/// How often the monitor goes along while a thing is followed.
+const SHOWS: Duration = Duration::from_millis(400);
 /// A new title's text behind something.
 pub const TEXT: &str = "YOUR TITLE";
 
@@ -119,6 +121,8 @@ pub struct SubjectPanel {
     /// Since when the playhead has been where it is, and the clip and frame that were looked at ahead.
     rests: (Time, Instant),
     ahead: Option<(ClipId, i64)>,
+    /// Where the monitor goes along while a thing is followed.
+    along: Option<Along>,
     /// The outline of a frame that not all things were clicked in: its map's id, and the frame.
     part: Option<(String, u64, Map)>,
     tint: Option<Tint>,
@@ -126,6 +130,14 @@ pub struct SubjectPanel {
     /// What the assistant asked for last, and why its outline could not be found.
     pub(crate) asked: Option<Wanted>,
     pub(crate) failed: Option<String>,
+}
+
+/// The playhead goes to the newest frame a few times a second, until the user takes it elsewhere.
+struct Along {
+    began: Time,
+    /// Where it was put last, and when.
+    at: Time,
+    put: Instant,
 }
 
 /// A mask the assistant wants to know of: its outline at a time of the file (µs), and the title that
@@ -167,6 +179,7 @@ impl Default for SubjectPanel {
             looking: None,
             rests: (Time::ZERO, Instant::now()),
             ahead: None,
+            along: None,
             part: None,
             tint: None,
             shown: None,
@@ -182,7 +195,7 @@ impl SubjectPanel {
         self.newest.fetch_add(1, Ordering::SeqCst);
         (self.tool, self.looking, self.ahead) = (None, None, None);
         (self.part, self.tint, self.shown) = (None, None, None);
-        (self.asked, self.failed) = (None, None);
+        (self.asked, self.failed, self.along) = (None, None, None);
     }
 
     /// An outline is being looked for.
@@ -275,7 +288,11 @@ impl SpliceApp {
             SubjectEdit::StartOver(clip, target) => self.set_subject(&clip, target, Vec::clear)?,
             SubjectEdit::Follow(clip, target) => {
                 if self.has_subject(SubjectEdit::Follow(clip.clone(), target)) {
-                    return self.map_edit(MapEdit::Make(clip, target));
+                    self.map_edit(MapEdit::Make(clip, target))?;
+                    // (Not for the assistant: the user may be looking at something else.)
+                    let at = self.doc.editor.time;
+                    self.subject.along =
+                        self.subject.in_hand().is_some().then(|| Along { began: at, at, put: Instant::now() });
                 }
             }
             SubjectEdit::Use(clip, n, how) => self.use_mask(&clip, n, how)?,
@@ -458,6 +475,36 @@ impl SpliceApp {
         let _ = self.map_edit(MapEdit::Stop);
     }
 
+    /// Takes the playhead to the frame that was followed last; and back where it began when all are.
+    fn follow_along(&mut self, clip: &ClipId, target: Target) {
+        let Some(a) = &self.subject.along else { return };
+        let (now, began) = (self.doc.editor.time, a.began);
+        if a.at != now || self.transport.rate != 0.0 {
+            // (Wherever the user went, that is theirs.)
+            self.subject.along = None;
+            return;
+        }
+        if self.map_for() != Some((clip, target)) {
+            self.subject.along = None;
+            return self.seek(began);
+        }
+        // (A slow file: first the frame that was asked for.)
+        if a.put.elapsed() < SHOWS || self.program.renderer.shown() != Some((now, false)) {
+            return;
+        }
+        let maps = self.shared_maps();
+        let newest = self.mask_at(clip, target).and_then(|m| maps.newest(&m.map?.id));
+        let Some(span) = newest.filter(|s| s.from != i64::MIN || s.to != i64::MAX) else { return };
+        let within = if span.from == i64::MIN { span.to.saturating_sub(2) } else { span.from.saturating_add(2) };
+        let p = self.doc.project();
+        let Ok((shown, _)) = splice_engine::track::Shown::of(p, clip) else { return };
+        let to = p.frame_rate.frames(shown.frame_at(splice_model::track::time_of(within)));
+        if to != now {
+            self.seek(to);
+        }
+        self.subject.along = Some(Along { began, at: self.doc.editor.time, put: Instant::now() });
+    }
+
     /// Each frame: takes in an outline that was found, and looks at the picture ahead of a click.
     pub(crate) fn take_subject(&mut self, ctx: &egui::Context) {
         self.take_outline();
@@ -469,13 +516,15 @@ impl SpliceApp {
         if !chosen || self.mask_at(&tool.clip, tool.target).is_none() {
             return self.put_away();
         }
+        self.follow_along(&tool.clip, tool.target);
         let now = self.doc.editor.time;
         if self.subject.rests.0 != now {
             self.subject.rests = (now, Instant::now());
         }
         let Some((t, _)) = self.subject_time(&tool.clip) else { return };
         let one = Some((tool.clip.clone(), micros(t)));
-        if self.subject.ahead == one || self.transport.rate != 0.0 || self.subject.looking.is_some() {
+        let busy = self.subject.looking.is_some() || self.map_progress().is_some();
+        if self.subject.ahead == one || self.transport.rate != 0.0 || busy {
             return;
         }
         if let Some(left) = RESTS.checked_sub(self.subject.rests.1.elapsed()) {

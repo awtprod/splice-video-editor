@@ -36,7 +36,7 @@ It is optional. Splice comes with no model and no account: you choose who runs t
 - Moments in its answers, like 0:12.5, are links: a click takes the playhead there.
 - **It can do the editor's work:**
   - cut, move, trim, replace and nest clips, copy them and their settings, speed, transitions, titles and their looks, captions, markers, multicam with sync by sound, the sequence's size, rate and timecode;
-  - grade, match shots, looks and `.cube` files, camera RAW settings, a clip's recorded colour space, the effects, stabilising, and tracking, so that a blur follows a face or a number plate;
+  - grade, match shots, looks and `.cube` files, camera RAW settings, a clip's recorded colour space, the effects, stabilising, and tracking, so that a blur follows a face or a number plate, and a magic mask, which it sets by looking at the picture, clicking and looking again;
   - clean up sound, bring it to one loudness, lower music under speech, mix;
   - open, begin, save and recover projects, Premiere's, Resolve's and Final Cut's among them, save back into the Premiere project, make a Resolve project, and write FCPXML, AAF and the other forms for handing over;
   - every export the dialog offers, the render queue, proxies;

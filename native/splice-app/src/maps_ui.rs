@@ -232,6 +232,11 @@ impl SpliceApp {
         Ok(())
     }
 
+    /// The clip and mask something is being worked out for.
+    pub(crate) fn map_for(&self) -> Option<(&ClipId, Target)> {
+        self.maps.running.as_ref().map(|r| (&r.clip, r.target))
+    }
+
     /// Whether something is being worked out, and how far it is.
     pub fn map_progress(&self) -> Option<(usize, usize)> {
         self.maps.running.as_ref().map(|r| r.job.progress())
@@ -362,6 +367,7 @@ impl SpliceApp {
             let whose = if r.clip == *id && r.target == target { String::new() } else { format!(" for {}", r.name) };
             let text = match r.job.waits() {
                 true => "It goes on when the export is done".to_string(),
+                false if kind == Kind::Subject => format!("Following{whose}… {done} of {of} frames"),
                 false => format!("Analyzing{whose}… {done} of {of} frames"),
             };
             ui.add(egui::ProgressBar::new(done as f32 / of as f32).text(text));

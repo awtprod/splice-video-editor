@@ -31,6 +31,19 @@ Any animated property (opacity, transform, volume, grade keyframes, crop, masks 
 - **On an adjustment clip, masks limit its grade: a power window.**
 - The native application also draws masks made from the picture (`depth`, `subject`), as a clip's mask and as a correction's window. They lie on the clip's own picture wherever that goes and read an analysis of the file that is kept on this computer. A frame that was not analysed selects nothing, and an export that needs one refuses before it starts.
 
+### Magic mask (native application)
+
+Click a person or a thing, and Splice outlines it and follows it through the clip.
+
+- Start it with **Magic mask…** in a clip's menu, **+ Magic mask** under Masks, or **Magic mask** as the window of a colour correction. The first time it asks for the model "Subject" (65 MB, fetched once).
+- **Click** what to keep and **Alt-click** what to leave out, on any frame; the monitor shows what is taken in red. One mask can take up to 4 things: choose which one your clicks are for. *Take back* forgets the last click, *Start over* all of them.
+- **Follow through the clip** works from the clicked frames in both directions. You can go on working, stop it, and go on later. Where it goes wrong, click on that frame and follow again: only the frames your click changes are worked out again.
+- A thing that is hidden is not drawn, and it is looked for again when it comes back. Look at the frames where that happens.
+- Then: the background is cut away, or press **Blur background**, **Hide background** (a mosaic), **Grade background** or **Grade this**. Feather, expansion, invert and opacity work as on every mask.
+- **Text behind a person or thing…** in the clip's menu does it in one step: a title above the clip, and above that a copy of the clip that shows only the mask. Click the person, follow, and type your text.
+- Everything runs on your computer's processor; no picture leaves it. A 1920 × 800 film took about half a second a frame on a 20-core computer, so a 10-second shot takes about 2 minutes; a slower or busy computer takes longer.
+- It does not work on camera RAW, on a nested sequence (open it and mask the clips in it) or on an adjustment clip. Fine loose hair, glass and motion blur are outlined, not made half transparent.
+
 ## Chroma key
 
 - Pick the key colour from a swatch or with the monitor eyedropper, which samples the clip on its own.
