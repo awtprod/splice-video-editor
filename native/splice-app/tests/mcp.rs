@@ -713,7 +713,7 @@ fn the_token_goes_to_the_window_and_to_nobody_else() {
     std::fs::write(dir.join("mcp.json"), serde_json::to_vec(&access).unwrap()).unwrap();
     let heard = std::thread::spawn(move || {
         let (mut s, _) = other.accept().unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        s.set_read_timeout(Some(SOON)).unwrap();
         let (mut all, mut part) = (Vec::new(), [0; 4096]);
         while !all.windows(4).any(|w| w == b"\r\n\r\n") {
             match s.read(&mut part) {
