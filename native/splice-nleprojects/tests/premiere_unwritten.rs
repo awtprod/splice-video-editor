@@ -224,6 +224,7 @@ fn camera() -> splice_model::camera::Camera {
         file: "1-2-3".into(),
         turns: None,
         zooms: None,
+        lens: None,
         aspect: 1.5,
         bend: 0.0,
         error: 0.3,

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use splice_model::camera::{
-    self as model, Camera, MAX_FRAMES, MAX_POINTS, Path, Placed, Point, Points, Shot, Stands, footage, set_floor,
+    self as model, Camera, Lens, MAX_FRAMES, MAX_POINTS, Path, Placed, Point, Points, Shot, Stands, footage, set_floor,
     through_lens,
 };
 use splice_model::edit::ops::Ctx;
@@ -41,6 +41,7 @@ fn camera() -> Camera {
         file: "f".into(),
         turns: None,
         zooms: None,
+        lens: Some(Lens::Unseen),
         aspect: ASPECT,
         bend: 0.0,
         error: 0.4,
@@ -128,6 +129,8 @@ fn what_is_wrong_is_refused() {
         ("aspect", json!(0)),
         ("bend", json!(5)),
         ("turns", json!("yes")),
+        ("lens", json!("long")),
+        ("lens", json!(true)),
         ("id", json!("")),
         ("file", Value::Null),
         ("error", json!(-1)),

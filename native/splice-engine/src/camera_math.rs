@@ -5,14 +5,20 @@ pub(crate) use splice_model::space::*;
 
 /// Solves `a · x = b` for a positive definite `a` of `b.len()` rows, whose elements farther than
 /// `band` from the diagonal are zero; `a` (its lower half is read) and `b` are used up. `false`: `a`
-/// is not positive definite.
+/// is not positive definite. (Nothing is done with the zeros a row begins with: a long way of cameras,
+/// each of which has to do with its neighbours only, costs what its length says and no more.)
 pub(crate) fn solve(a: &mut [f64], b: &mut [f64], band: usize) -> bool {
     let n = b.len();
-    for i in 0..n {
+    let begins = |i: usize| {
         let from = i.saturating_sub(band);
+        from + a[i * n + from..i * n + i].iter().take_while(|v| **v == 0.0).count()
+    };
+    let begins: Vec<usize> = (0..n).map(begins).collect();
+    for i in 0..n {
+        let from = begins[i];
         let (above, row) = a.split_at_mut(i * n);
         for j in from..=i {
-            let low = j.saturating_sub(band).max(from);
+            let low = begins[j].max(from);
             let own = &row[low..j];
             if j < i {
                 let other = &above[j * n + low..j * n + j];
@@ -32,7 +38,7 @@ pub(crate) fn solve(a: &mut [f64], b: &mut [f64], band: usize) -> bool {
     for i in (0..n).rev() {
         b[i] /= a[i * n + i];
         let x = b[i];
-        for j in i.saturating_sub(band)..i {
+        for j in begins[i]..i {
             b[j] -= a[i * n + j] * x;
         }
     }

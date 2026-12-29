@@ -15,7 +15,7 @@ use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Ui, vec2};
 use splice_engine::camera::{self as engine, FILM, Movement, OTHER_FILE, Options, Solving};
 use splice_engine::scene::{Maps, footage_maps, rests};
 use splice_engine::track::Shown;
-use splice_model::camera::{self as model, Camera, Placed, SIZES, Stands, footage, set_floor};
+use splice_model::camera::{self as model, Camera, Lens, Placed, SIZES, Stands, footage, set_floor};
 use splice_model::edit::ops::Ctx;
 use splice_model::schema::{Clip, ClipKind, Media};
 use splice_model::space::{V3, add, dot, length, sub, times, transposed, turned};
@@ -192,7 +192,11 @@ pub fn choices(p: &ValidProject, id: &str) -> Vec<Choice> {
     out
 }
 
-/// What is known of a camera, in a sentence, and whether it is only roughly right.
+/// What it means that a shot does not show its focal length.
+const UNSEEN: &str = " This shot does not show how long the lens is, so what stands on its floor may lean and depths may be \
+    wrong: if you know the focal length, type it in and track again.";
+
+/// What is known of a camera, in a sentence, and whether that is a warning.
 pub fn quality(c: &Camera) -> (String, bool) {
     let shots = c.path.list();
     let mm = |f: f64| f * FILM;
@@ -201,9 +205,17 @@ pub fn quality(c: &Camera) -> (String, bool) {
         Some(true) => format!("zooming from {:.0} to {:.0} mm", mm(low), mm(high)),
         _ => format!("{:.0} mm", mm(low)),
     };
+    let focal = match c.lens {
+        Some(Lens::File) => format!("{focal} (the file says so, the pictures do not show it)"),
+        _ => focal,
+    };
     let does = if c.moves() { "it moves" } else { "it only turns" };
     // (Pixels of the file: what shows depends on how large that is seen, so this is generous.)
-    let rough = c.error > 2.0 || c.fits < 50.0;
+    let off = c.error > 2.0;
+    // Where a third moved by itself, a camera that goes may have gone along with that. (Measured: wrong
+    // ones fit up to 68 %. One that only turns is not taken for less than most of what is seen.)
+    let few = c.fits < if c.moves() { 70.0 } else { 50.0 };
+    let unseen = c.moves() && c.lens == Some(Lens::Unseen);
     let mut text = format!(
         "{} frames: {does}, {focal}. Its {} points are {:.2} pixels off on average; {:.0} % of what was followed fits.",
         shots.len(),
@@ -211,11 +223,17 @@ pub fn quality(c: &Camera) -> (String, bool) {
         c.error,
         c.fits,
     );
-    if rough {
+    if few {
+        text += " So much of it moves by itself that this camera may be wrong: look whether things stay where you \
+            put them. Leave out what moves with masks, or mark a range where more stands still.";
+    } else if off {
         text += " That is only roughly right: things may slide. Mark a range where more stands still, or leave out \
             what moves with masks.";
     }
-    (text, rough)
+    if unseen {
+        text += UNSEEN;
+    }
+    (text, few || off || unseen)
 }
 
 fn names_of(m: &Media) -> [Option<String>; 3] {
@@ -405,6 +423,12 @@ impl SpliceApp {
 
     /// Through how many points the floor just chosen goes, and how many of the picks lie off it.
     fn said_of_floor(&self, clip: &ClipId, picks: &[usize]) -> String {
+        let unseen = |c: &Clip| c.camera.as_ref().is_some_and(|c| c.lens == Some(Lens::Unseen));
+        let more = if self.doc.project().clip(clip).is_some_and(|c| unseen(c)) { UNSEEN } else { "" };
+        self.floor_said(clip, picks) + more
+    }
+
+    fn floor_said(&self, clip: &ClipId, picks: &[usize]) -> String {
         let said = format!("The floor goes through {} points.", picks.len());
         let camera = self.doc.project().clip(clip).and_then(|c| c.camera.clone());
         let Some((camera, first)) = camera.as_ref().and_then(|c| Some((c, c.path.list().first()?))) else {

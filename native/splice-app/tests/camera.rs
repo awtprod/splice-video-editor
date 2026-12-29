@@ -24,7 +24,7 @@ use splice_app::pin_ui::PinEdit;
 use splice_app::program::Drawn;
 use splice_engine::fonts::{Fonts, fonts, use_fonts};
 use splice_engine::scene::{AWAY, GONE};
-use splice_model::camera::{Camera, Path as Way, Placed, Point, Points, Shot, Stands};
+use splice_model::camera::{Camera, Lens, Path as Way, Placed, Point, Points, Shot, Stands};
 use splice_model::edit::Edge;
 use splice_model::edit::ops::PlaceMode;
 use splice_model::edit::titles::TitlePatch;
@@ -69,6 +69,7 @@ fn camera(file: &Path) -> Camera {
         file: splice_engine::track::print(file).unwrap(),
         turns: None,
         zooms: None,
+        lens: None,
         aspect: 16.0 / 9.0,
         bend: 0.0,
         error: 0.3,
@@ -254,6 +255,16 @@ fn a_title_is_put_on_the_floor_and_stays_there() {
     // A point that is not on it, among the picks: that is said.
     let says = |h: &App| h.state().status.as_ref().map(|s| s.text.clone()).unwrap_or_default();
     run(&mut h, Command::Camera(CameraEdit::Floor { clip: film.clone(), picks: (0..20).collect(), origin: None }));
+    assert_eq!(says(&h), "The floor goes through 20 points.");
+    // Where the shot does not show its lens, no floor is told as good.
+    let lens = |h: &mut App, lens: Option<Lens>| {
+        let set = |c: &mut splice_model::schema::Clip| Arc::make_mut(c.camera.as_mut().unwrap()).lens = lens;
+        h.state_mut().edit(|p, ctx, _| splice_app::grade::edit_clip(p, &film, ctx, set)).unwrap();
+        run(h, Command::Camera(CameraEdit::Floor { clip: film.clone(), picks: (0..20).collect(), origin: None }));
+    };
+    lens(&mut h, Some(Lens::Unseen));
+    assert!(says(&h).contains("does not show how long the lens is"), "{}", says(&h));
+    lens(&mut h, None);
     assert_eq!(says(&h), "The floor goes through 20 points.");
     run(&mut h, Command::Camera(CameraEdit::Floor { clip: film.clone(), picks: vec![0, 3, 16, 19, 21], origin: None }));
     assert!(says(&h).contains("above or below it"), "{}", says(&h));
@@ -952,4 +963,32 @@ fn an_export_asks_once_about_what_lost_its_place() {
     (s.path, s.span) = (dir.join("part.mov"), Span::InOut);
     h.state_mut().start_export(s).unwrap();
     step_until(&mut h, "the export", |a| a.export.is_none());
+}
+
+#[test]
+fn what_is_rough_is_said_to_be() {
+    let dir = common::scratch("camera-said");
+    let file = dir.join("film.mp4");
+    std::fs::write(&file, [7; 100]).unwrap();
+    let good = camera(&file);
+    let of = |f: &dyn Fn(&mut Camera)| {
+        let mut c = good.clone();
+        f(&mut c);
+        splice_app::camera::quality(&c)
+    };
+    let (text, warn) = of(&|_| ());
+    assert!(!warn && text.contains("32 mm") && text.contains("91 %") && !text.contains("lens"), "{text}");
+    // One that went along with what moved had 68 % at most, one that is right 72 and more.
+    for (fits, turns, warns) in
+        [(68.0, None, true), (72.0, None, false), (68.0, Some(true), false), (45.0, Some(true), true)]
+    {
+        let (text, warn) = of(&|c| (c.fits, c.turns) = (fits, turns));
+        assert_eq!((warn, text.contains("may be wrong")), (warns, warns), "{text}");
+    }
+    let (text, warn) = of(&|c| c.error = 2.5);
+    assert!(warn && text.contains("only roughly right"), "{text}");
+    let (text, warn) = of(&|c| c.lens = Some(Lens::Unseen));
+    assert!(warn && text.contains("does not show how long the lens is"), "{text}");
+    let (text, warn) = of(&|c| c.lens = Some(Lens::File));
+    assert!(!warn && text.contains("the file says so"), "{text}");
 }

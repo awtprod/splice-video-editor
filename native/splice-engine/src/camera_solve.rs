@@ -32,8 +32,20 @@ pub(crate) const PIXEL: f64 = 1.0 / 960.0;
 const LEAST: usize = 8;
 /// Trails that two frames that begin a world have in common, at least.
 const COMMON: usize = 20;
+/// The share of the points of a frame that go on into the next, at least: where fewer do, it is
+/// another shot. (Measured: 92 % and more within a shot, 85 % where a few frames were taken out of it,
+/// 15 % and less at a cut.)
+const GOES_ON: f64 = 0.33;
 /// Frames that are keys, at most, and that are all solved at once.
-const KEYS: usize = 90;
+const KEYS: usize = 420;
+/// The share of the points at a key of a long take that those before and after it both have to have:
+/// with less the camera drifts away over so many of them, or is lost. (Measured on made scenes of 1000
+/// to 10 000 frames: 0.27 and more was within 2 % of the way, 0.24 and less was up to 25 % off.)
+const SHARED: f64 = 0.26;
+/// Keys of a long take that are solved at once while it grows (the whole only now and then), and how
+/// many of them stay where they are.
+const NEAR: usize = 40;
+const STAY: usize = 3;
 const AT_ONCE: usize = 150;
 /// Points in a world while it grows, at most; and while it begins.
 const SPOTS: usize = 900;
@@ -54,6 +66,15 @@ const FITS: f64 = 2.0;
 /// The share of what is seen that has to fit a camera that only turns for the rest to be things that
 /// move.
 const MOST: f64 = 0.65;
+/// The share that may be left over by it without a moving camera being tried as well; and how much of
+/// what is left a moving one has to explain to be taken.
+const LEFT: f64 = 0.08;
+const BETTER: f64 = 0.6;
+/// How much longer and shorter a focal length is held to see whether the pictures say which it is; and
+/// how much worse that has to be ([`World::lens_shows`]: 0 to 1 where nothing says it, 7 where it is
+/// found to 3 %, hundreds in most shots).
+const OTHER: f64 = 1.25;
+const WORSE: f64 = 12.0;
 /// The farthest a point is put, times the distance between the cameras that saw it.
 const FAR: f64 = 2000.0;
 
@@ -161,6 +182,19 @@ pub(crate) struct Solved {
     pub error: f64,
     /// The share of all that was seen that fits.
     pub fits: f64,
+    /// Whether the pictures say what its focal length is, or it was known.
+    pub lens: Lens,
+}
+
+/// Where the focal length of a moving camera is from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lens {
+    /// The pictures show it, or it was given.
+    Sure,
+    /// The file names it, and the pictures do not show it.
+    File,
+    /// Longer and shorter ones explain the pictures as well.
+    Unsure,
 }
 
 /// What is known of a camera beforehand.
@@ -181,6 +215,10 @@ pub(crate) enum Refused {
     Still,
     /// Too few points could be followed at this frame: a cut, a blur, or nothing to hold on to.
     Lost(usize),
+    /// Another shot begins at this frame.
+    Cut(usize),
+    /// So long, for how soon its points are gone, that its keys have too little in common.
+    Long,
     /// Nothing explains what was seen: the best mean error, widths, and the share that fits.
     Unclear(f64, f64),
     Cancelled,
@@ -337,6 +375,8 @@ struct World {
     /// let go once all of it is known, else it wanders off while little is.
     from: f64,
     hold: f64,
+    /// These views stay where they are while it is adjusted.
+    stay: Vec<usize>,
 }
 
 /// Which of a world's numbers may change besides its cameras and points.
@@ -357,6 +397,7 @@ impl World {
             fixed,
             from: focal.ln(),
             hold: if does.zooms { 0.03 } else { LOOSE },
+            stay: Vec::new(),
         }
     }
 
@@ -585,6 +626,9 @@ impl World {
             for _ in 0..5 {
                 let (mut a, mut b, points) = system(damp);
                 self.pulls(&on, d, g, whole, n, &mut a, &mut b);
+                for v in &self.stay {
+                    (slot[*v] * d..(slot[*v] + 1) * d).for_each(|i| a[i * n + i] += 1e15);
+                }
                 for i in 0..n {
                     a[i * n + i] += damp * a[i * n + i].abs() + 1e-9;
                 }
@@ -720,6 +764,59 @@ impl World {
         fit as f64 / all.max(1) as f64
     }
 
+    /// The mean distance of the sightings that fit, pixels; and their share of all.
+    fn seen_well(&self) -> (f64, f64) {
+        let (mut sum, mut fit, mut all) = (0.0, 0usize, 0usize);
+        for s in &self.spots {
+            all += s.seen.len();
+            let Some(x) = s.x else { continue };
+            for t in s.seen.iter() {
+                let e = self.views[t.view].sees(self.bend, x).map_or(1e3, |p| square(p, t.at).sqrt());
+                if e < FITS {
+                    sum += e;
+                    fit += 1;
+                }
+            }
+        }
+        (sum / fit.max(1) as f64, fit as f64 / all.max(1) as f64)
+    }
+
+    /// How much worse a longer and a shorter focal length explain the keys, the one that does better:
+    /// in all, counted in what one sighting is off now.
+    fn lens_shows(&self) -> f64 {
+        let own = self.poor(true);
+        let with = |by: f64| {
+            let mut w = self.clone();
+            w.views.iter_mut().for_each(|v| v.zoom = (v.zoom + by).clamp(FOCAL.0.ln(), FOCAL.1.ln()));
+            (w.from, w.hold) = (self.views[0].zoom + by, 1e-3);
+            w.adjust(Free { focal: true, bend: true }, 25);
+            w.poor(true) - own
+        };
+        let seen: usize = self.spots.iter().map(|s| s.seen.len()).sum();
+        with(OTHER.ln()).min(with(-OTHER.ln())) * seen as f64 / own.max(1e-9)
+    }
+
+    /// Adjusts the known views nearest to `v`, and what they see, to the rest as it is.
+    fn adjust_near(&mut self, v: usize) {
+        let mut on: Vec<usize> = (0..self.views.len()).filter(|k| self.known[*k]).collect();
+        on.sort_by_key(|k| k.abs_diff(v));
+        let far: Vec<usize> = on.iter().take(NEAR).rev().take(STAY).copied().collect();
+        let mut known = vec![false; self.views.len()];
+        on.iter().take(NEAR).for_each(|k| known[*k] = true);
+        let there = |s: &Spot| s.x.is_some() && s.seen.iter().any(|t| known[t.view]);
+        let which: Vec<usize> = (0..self.spots.len()).filter(|i| there(&self.spots[*i])).collect();
+        let mut part = World {
+            views: self.views.clone(),
+            spots: which.iter().map(|i| self.spots[*i].clone()).collect(),
+            known,
+            stay: far,
+            ..*self
+        };
+        part.adjust(Free { focal: false, bend: false }, 6);
+        self.views = part.views;
+        which.into_iter().zip(part.spots).for_each(|(i, s)| self.spots[i].x = s.x);
+    }
+
     /// Adds the views that are not known, `most` at most, the nearest to those that are first.
     fn grow(&mut self, most: usize, goes: &dyn Fn() -> bool) -> bool {
         let mut refused = vec![false; self.views.len()];
@@ -742,7 +839,11 @@ impl World {
             self.find_spots(8.0, false);
             let count = self.known.iter().filter(|k| **k).count();
             if count <= 6 || added % 4 == 3 {
-                self.adjust(Free { focal: count > 2, bend: false }, 6);
+                if count <= 2 * NEAR || count % NEAR < 4 {
+                    self.adjust(Free { focal: count > 2, bend: false }, 6);
+                } else {
+                    self.adjust_near(v);
+                }
                 self.find_spots(6.0, false);
                 refused.fill(false);
             }
@@ -760,16 +861,17 @@ impl World {
         if n < 5 {
             return;
         }
-        // How uneven it is: the middle one of its second differences.
-        let uneven = |of: &dyn Fn(usize) -> V3| -> f64 {
-            let mut all: Vec<f64> =
-                (1..n - 1).map(|i| length(sub(add(of(i - 1), of(i + 1)), times(of(i), 2.0)))).collect();
-            all.sort_by(f64::total_cmp);
-            all[all.len() / 2]
+        // How uneven it is: the middle one of its second differences, and where it is much more so
+        // for a while (a camera that stands, then goes) as those there say.
+        let uneven = |of: &dyn Fn(usize) -> V3| -> Vec<f64> {
+            let all: Vec<f64> = (1..n - 1).map(|i| length(sub(add(of(i - 1), of(i + 1)), times(of(i), 2.0)))).collect();
+            let usual = middle(all.clone());
+            let most =
+                |i: usize| all[i.saturating_sub(3)..(i + 4).min(all.len())].iter().fold(0.0, |a: f64, b| a.max(*b));
+            (0..all.len()).map(|i| 1.0 / usual.max(0.3 * most(i)).powi(2).max(1e-14)).collect()
         };
         let turned = |i: usize| turn_of(&product(&self.views[i].turn, &transposed(&self.views[n / 2].turn)));
-        let sure = [uneven(&turned), uneven(&|i| self.views[i].at), uneven(&|i| [self.views[i].zoom, 0.0, 0.0])]
-            .map(|s| 1.0 / (s * s).max(1e-14));
+        let sure = [uneven(&turned), uneven(&|i| self.views[i].at), uneven(&|i| [self.views[i].zoom, 0.0, 0.0])];
         let mut parts: Vec<usize> = vec![0, 1, 2];
         parts.extend(self.does.moves.then_some([3, 4, 5]).into_iter().flatten());
         parts.extend(self.does.zooms.then_some(6));
@@ -845,7 +947,7 @@ impl World {
                 let zoom = self.views[i - 1].zoom + self.views[i + 1].zoom - 2.0 * self.views[i].zoom;
                 let off = [bow[0], bow[1], bow[2], place[0], place[1], place[2], zoom];
                 for (r, p) in parts.iter().enumerate() {
-                    let k = sure[p / 3];
+                    let k = sure[p / 3][i - 1];
                     let row = [(i - 1, 1.0), (i, -2.0), (i + 1, 1.0)];
                     for (j, u) in row {
                         b[j * d + r] -= k * u * off[*p];
@@ -1087,6 +1189,7 @@ fn hypothesis(
     let mut best: Option<(f64, World)> = None;
     // (A few of them, of other focal lengths: where they lead tells them apart.)
     let (least, most) = match (does.moves, does.zooms) {
+        _ if count > 2 * NEAR => (1, 2),
         (false, _) => (1, 1),
         (true, false) => (2, 4),
         (true, true) => (4, 4),
@@ -1129,6 +1232,8 @@ fn choose(
 ) -> Result<Option<World>, Refused> {
     let known = wanted.focal;
     let mut tried: Vec<(f64, World)> = Vec::new();
+    // One that only turns and explains most of it, with how much.
+    let mut turning: Option<(f64, World)> = None;
     // As good as a perfect one: nothing else need be tried.
     let good = 1.2 * counts(2.0 * noise * noise, 1.0) + 0.005;
     let near = (2.6 * noise).max(0.4);
@@ -1148,10 +1253,29 @@ fn choose(
         // Where most of what is seen says that the camera only turns, it does: then the rest moves by
         // itself (and would, for a camera that goes along with it, look like the scene).
         // (That a move is no zoom as well is only seen beside one that is.)
-        if (poor < good && (!moves || known.is_some())) || (!moves && fits > MOST) {
+        // (But where it leaves more than a little over, what is left may be what is near, and the
+        // rest far away: a slider, a boat. Then a camera that moves explains that too.)
+        let turns = !moves && fits > MOST;
+        if (poor < good && (!moves || known.is_some())) || (turns && (fits > 1.0 - LEFT || wanted.moves.is_some())) {
             return Ok(Some(w));
         }
+        match &turning {
+            Some((had, _)) if moves && fits > had + BETTER * (1.0 - had) => {}
+            // (Nor will one that zooms as well.)
+            Some((had, w)) if moves && !w.does.zooms && fits < had + 0.05 => break,
+            Some(_) if moves => continue,
+            _ if turns => {
+                turning = turning.filter(|t| t.0 + 0.02 > fits).or(Some((fits, w)));
+                continue;
+            }
+            _ => {}
+        }
         tried.push((poor, w));
+    }
+    if let Some((had, w)) = turning
+        && !tried.iter().any(|t| t.1.does.moves && t.1.fitting(near) > had + BETTER * (1.0 - had))
+    {
+        return Ok(Some(w));
     }
     let least = tried.iter().map(|t| t.0).fold(f64::MAX, f64::min);
     // (What is simpler was tried first.)
@@ -1162,16 +1286,23 @@ fn choose(
 /// of them do.
 fn noise_of(trails: &[Trail], frames: usize) -> f64 {
     let mut all = Vec::new();
+    // (Where the picture stands a codec repeats it, and nothing is off: that says nothing of the rest.)
+    let mut still = Vec::new();
     for f in 1..frames.saturating_sub(1) {
         let of = |t: &Trail| -> Option<[f64; 2]> {
             let (a, b, c) = (t.get(f - 1)?, t.get(f)?, t.get(f + 1)?);
             Some([a[0] + c[0] - 2.0 * b[0], a[1] + c[1] - 2.0 * b[1]])
         };
         let list: Vec<[f64; 2]> = trails.iter().filter_map(of).collect();
+        let by = middle(trails.iter().filter_map(|t| Some(square(t.get(f - 1)?, t.get(f + 1)?).sqrt())).collect());
+        let to = if by > 0.1 { &mut all } else { &mut still };
         for c in 0..2 {
             let mid = middle(list.iter().map(|v| v[c]).collect());
-            all.extend(list.iter().map(|v| (v[c] - mid).abs()));
+            to.extend(list.iter().map(|v| (v[c] - mid).abs()));
         }
+    }
+    if all.is_empty() {
+        all = still;
     }
     1.48 * middle(all) / 6f64.sqrt() / PIXEL
 }
@@ -1189,6 +1320,12 @@ pub(crate) fn solve(
         let through = trails.iter().filter(|t| t.first < f && t.first + t.at.len() > f).count();
         if through < LEAST {
             return Err(Refused::Lost(f));
+        }
+        // (Those that begin in the frame before are none to go by yet.)
+        let old = trails.iter().filter(|t| t.first + 1 < f && t.first + t.at.len() >= f);
+        let (all, on) = old.fold((0, 0), |(all, on), t| (all + 1, on + usize::from(t.first + t.at.len() > f)));
+        if all >= LEAST && (on as f64) < GOES_ON * all as f64 {
+            return Err(Refused::Cut(f));
         }
     }
     let moved = |t: &Trail| {
@@ -1210,6 +1347,15 @@ pub(crate) fn solve(
         let of = |(view, f): (usize, &usize)| Some(Sight { view, at: t.get(*f)? });
         on.iter().enumerate().filter_map(of).collect()
     };
+    // (Keys that were made fewer have to share enough of the scene still, three that follow one another.)
+    let at = |f: usize| trails.iter().filter(move |t| t.get(f).is_some());
+    let share =
+        |w: &[usize]| at(w[0]).filter(|t| t.get(w[2]).is_some()).count() as f64 / at(w[1]).count().max(1) as f64;
+    let least = keys.windows(3).map(share).fold(1.0, f64::min);
+    log::debug!("camera: {} keys, three share {least:.2}", keys.len());
+    if keys.len() == KEYS && least < SHARED {
+        return Err(Refused::Long);
+    }
     let mut spots: Vec<Spot> = trails
         .iter()
         .enumerate()
@@ -1238,6 +1384,22 @@ pub(crate) fn solve(
     }
     if let Some(v) = world.known.iter().position(|k| !k) {
         return Err(Refused::Lost(keys[v]));
+    }
+    let lens = if !world.does.moves || wanted.focal.is_some() {
+        Lens::Sure
+    } else {
+        let worse = world.lens_shows();
+        log::debug!("camera: another focal length is worse by {worse:.0}");
+        if worse > WORSE { Lens::Sure } else { Lens::Unsure }
+    };
+    // (Then the file's own word is better than none.)
+    if let (Lens::Unsure, Some(focal)) = (lens, wanted.about) {
+        let known = Wanted { focal: Some(focal), moves: Some(true), ..wanted };
+        match solve(trails, frames, known, goes) {
+            Ok(s) => return Ok(Solved { lens: Lens::File, ..s }),
+            Err(Refused::Cancelled) => return Err(Refused::Cancelled),
+            Err(_) => {}
+        }
     }
 
     // Every frame: from between its keys, by the points; then the points by every frame.
@@ -1289,25 +1451,16 @@ pub(crate) fn solve(
         full.adjust(Free { focal: true, bend: true }, 6);
         full.find_spots(2.0, true);
     }
-    let noise = |w: &World| -> (f64, f64) {
-        let (mut sum, mut fit, mut all) = (0.0, 0usize, 0usize);
-        for s in &w.spots {
-            all += s.seen.len();
-            let Some(x) = s.x else { continue };
-            for t in s.seen.iter() {
-                let e = w.views[t.view].sees(w.bend, x).map_or(1e3, |p| square(p, t.at).sqrt());
-                if e < FITS {
-                    sum += e;
-                    fit += 1;
-                }
-            }
-        }
-        (sum / fit.max(1) as f64, fit as f64 / all.max(1) as f64)
-    };
-    let (error, _) = noise(&full);
-    full.smooth(error);
+    // (A path that is smoother than what was seen is not kept.)
+    let mut smooth = full.clone();
+    let (error, fits) = full.seen_well();
+    smooth.smooth(error);
+    let (off, still) = smooth.seen_well();
+    if still > fits - 0.02 && off < 1.15 * error + 0.05 {
+        full = smooth;
+    }
     full.find_spots(1.5, true);
-    let (error, fits) = noise(&full);
+    let (error, fits) = full.seen_well();
     let of = |s: &Spot| {
         let x = s.x?;
         Some(Point { at: x, trail: s.trail, error: full.off(s, x).sqrt() * PIXEL })
@@ -1316,7 +1469,7 @@ pub(crate) fn solve(
     if error > 1.5 || fits < 0.25 || points.len() < 2 * LEAST {
         return Err(Refused::Unclear(error * PIXEL, fits));
     }
-    Ok(Solved { does: full.does, views: full.views, bend: full.bend, points, error: error * PIXEL, fits })
+    Ok(Solved { does: full.does, views: full.views, bend: full.bend, points, error: error * PIXEL, fits, lens })
 }
 
 /// Measuring a solved camera against the true one.
@@ -1465,9 +1618,19 @@ mod tests {
         product(&turn([0.0, 0.0, roll]), &[x, cross(z, x), z])
     }
 
+    /// The share of what is seen in a film of `room` that stands still.
+    fn stands(room: &Room, path: &[True], bend: f64) -> f64 {
+        let seen = |r: &Room| film(r, path, bend, 0.0, 40).iter().map(|t| t.at.len()).sum::<usize>() as f64;
+        let still = Room { points: room.points[..room.points.len() - room.walks].to_vec(), walks: 0 };
+        seen(&still) / seen(room)
+    }
+
+    /// Solves a film with a known noise and a known share that stands still: the two numbers that are
+    /// shown have to say those.
     fn solved(name: &str, path: &[True], bend: f64, crowd: f64, known: Option<f64>) -> (Solved, Off) {
         let room = room(&mut Chance(5), crowd);
-        let trails = film(&room, path, bend, 0.25, 40);
+        let noise = if crowd > 0.0 { 0.4 } else { 0.25 };
+        let trails = film(&room, path, bend, noise, 40);
         let begun = std::time::Instant::now();
         let s = solve(&trails, path.len(), Wanted { focal: known, ..Default::default() }, &|| true)
             .unwrap_or_else(|e| panic!("{name}: {e:?}"));
@@ -1481,6 +1644,11 @@ mod tests {
             s.bend,
             begun.elapsed().as_secs_f64()
         );
+        // (The mean of how far off a place is whose x and y each are `noise` off.)
+        let error = noise * std::f64::consts::FRAC_PI_2.sqrt();
+        assert!((s.error / PIXEL / error - 1.0).abs() < 0.1, "{} for {error}", s.error / PIXEL);
+        let still = stands(&room, path, bend);
+        assert!((s.fits - still).abs() < 0.05, "{} for {still}", s.fits);
         (s, o)
     }
 
@@ -1499,6 +1667,7 @@ mod tests {
         assert_eq!(s.does, Does { moves: true, zooms: false });
         assert!(o.turn[1] < 0.3 && o.direction < 2.0 && o.place[1] < 2.0 && o.focal < 3.0, "{o:?}");
         assert!((s.bend - bend).abs() < 0.03, "{}", s.bend);
+        assert_eq!(s.lens, Lens::Sure);
     }
 
     #[test]
@@ -1584,10 +1753,197 @@ mod tests {
             }
         }
         assert_eq!(solve(&cut, 40, Wanted::default(), &|| true).unwrap_err(), Refused::Lost(20));
+        // Too few points to say anything, though they fit.
+        let turns = frames(24, |t| (look([0.0; 3], [t, 0.3, 8.0], 0.0), [0.0, 0.0, -4.0], 1.0));
+        let few = film(&room(&mut Chance(5), 0.0), &turns, 0.0, 0.1, 60);
+        let few: Vec<Trail> = few.into_iter().filter(|t| t.at.len() == 24).take(12).collect();
+        assert_eq!(few.len(), 12);
+        let known = Wanted { focal: Some(1.0), ..Default::default() };
+        assert!(matches!(solve(&few, 24, known, &|| true), Err(Refused::Unclear(..))));
         assert_eq!(
             solve(&film(&room(&mut Chance(5), 0.0), &path, 0.0, 0.2, 60), 40, Wanted::default(), &|| false)
                 .unwrap_err(),
             Refused::Cancelled
         );
+    }
+
+    const KNOWN: Wanted = Wanted { focal: Some(0.9), about: None, moves: None };
+
+    #[test]
+    fn another_shot_is_said_and_a_jump_within_one_is_not() {
+        let own = |seed: u64, path: &[True]| film(&room(&mut Chance(seed), 0.0), path, 0.0, 0.2, 60);
+        let mut both = own(5, &frames(20, hand));
+        let other = frames(20, |t| (look([4.0, 0.0, 0.0], [2.0 + 0.4 * t, 0.5, 9.0], 0.0), [4.0, 0.0, 0.0], 0.9));
+        // (A few points find something like themselves in the other shot.)
+        let mut next: Vec<Trail> = own(6, &other).into_iter().map(|t| Trail { first: t.first + 20, ..t }).collect();
+        let last = both.iter_mut().filter(|t| t.first + t.at.len() == 20);
+        let some: Vec<&mut Trail> = last.enumerate().filter(|(i, _)| i % 7 == 0).map(|t| t.1).collect();
+        assert!(some.len() > 2 * LEAST, "{}", some.len());
+        for t in some {
+            let i = next.iter().position(|n| n.first == 20).unwrap();
+            t.at.extend(next.swap_remove(i).at);
+        }
+        both.extend(next);
+        assert_eq!(solve(&both, 40, Wanted::default(), &|| true).unwrap_err(), Refused::Cut(20));
+        // Six frames were taken out.
+        let path = frames(40, |t| hand(if t < 20.0 / 24.0 { t } else { t + 0.25 }));
+        let s = solve(&own(5, &path), 40, KNOWN, &|| true).unwrap();
+        let o = off(&s.views, &path);
+        assert!(o.turn[1] < 0.2 && o.place[1] < 1.0, "{o:?}");
+    }
+
+    #[test]
+    fn a_camera_that_stands_for_a_while_is_found() {
+        for goes_first in [false, true] {
+            let begins = |f: usize| if goes_first { f.min(20) } else { f.saturating_sub(40) };
+            let path: Vec<True> = (0..60).map(|f| hand(2.0 * begins(f) as f64 / 24.0)).collect();
+            let mut trails = film(&room(&mut Chance(5), 0.0), &path, 0.0, 0.2, 200);
+            // (A picture that is the same as the last is the same to the bit in a file.)
+            for t in &mut trails {
+                for i in 1..t.at.len() {
+                    let f = t.first + i;
+                    if begins(f) == begins(f - 1) {
+                        t.at[i] = t.at[i - 1];
+                    }
+                }
+            }
+            // (How exactly they are followed is seen where it goes.)
+            let noise = noise_of(&trails, 60);
+            assert!((0.15..0.25).contains(&noise), "{noise}");
+            let s = solve(&trails, 60, KNOWN, &|| true).unwrap_or_else(|e| panic!("{goes_first}: {e:?}"));
+            let o = off(&s.views, &path);
+            println!("goes first {goes_first}: {o:.3?}, {:.0} % fit", 100.0 * s.fits);
+            assert!(o.turn[1] < 0.2 && o.place[1] < 2.0 && s.fits > 0.95, "{o:?}, {}", s.fits);
+        }
+    }
+
+    /// The points of a scene, of which `near` of a hundred stand near by and the rest far away.
+    fn before_hills(near: usize) -> Room {
+        let mut chance = Chance(8);
+        let mut any = |a: f64, b: f64| a + (b - a) * chance.below(1_000_000) as f64 / 1e6;
+        let points = (0..400).map(|i| match i % 100 < near {
+            true => [any(-1.4, 1.8), any(0.4, 1.0), any(3.0, 4.5)],
+            false => [any(-60.0, 60.0), any(-30.0, 8.0), any(110.0, 160.0)],
+        });
+        Room { points: points.collect(), walks: 0 }
+    }
+
+    #[test]
+    fn what_is_near_shows_that_a_camera_slides() {
+        let path = frames(40, |t| (ONE, [-0.4 + 0.5 * t, 0.0, 0.0], 0.9));
+        for near in [15, 30] {
+            let s = solve(&film(&before_hills(near), &path, 0.0, 0.2, 60), 40, KNOWN, &|| true).unwrap();
+            let o = off(&s.views, &path);
+            println!("{near} % near: {:?}, {o:.3?}, {:.0} % fit", s.does, 100.0 * s.fits);
+            assert!(s.does.moves && s.fits > 0.95 && o.place[1] < 2.0, "{near}: {:?} {o:?}", s.does);
+        }
+    }
+
+    #[test]
+    fn a_lens_that_the_pictures_do_not_show_is_no_guess() {
+        // Straight on over flat ground: a longer lens and a steeper look are the same picture.
+        let mut chance = Chance(4);
+        let mut any = |a: f64, b: f64| a + (b - a) * chance.below(1_000_000) as f64 / 1e6;
+        let ground = Room { points: (0..900).map(|_| [any(-14.0, 14.0), 8.0, any(-3.0, 26.0)]).collect(), walks: 0 };
+        let path = frames(40, |t| (look([0.0; 3], [0.0, 8.0, 11.0], 0.0), [0.0, 0.0, 2.0 * t], 0.9));
+        let trails = film(&ground, &path, 0.0, 0.2, 60);
+        let moves = Wanted { moves: Some(true), ..Default::default() };
+        let s = solve(&trails, 40, moves, &|| true).unwrap();
+        assert_eq!(s.lens, Lens::Unsure, "{:.3}", s.views[0].focal());
+        // The file's own word is taken then.
+        let s = solve(&trails, 40, Wanted { about: Some(0.92), ..moves }, &|| true).unwrap();
+        assert_eq!(s.lens, Lens::File);
+        assert!((s.views[0].focal() - 0.92).abs() < 1e-9, "{}", s.views[0].focal());
+        let o = off(&s.views, &path);
+        assert!(o.turn[1] < 1.5 && o.place[1] < 1.0, "{o:?}");
+        // And what is given is not doubted.
+        assert_eq!(solve(&trails, 40, KNOWN, &|| true).unwrap().lens, Lens::Sure);
+    }
+
+    /// Points that go past, each for `long` frames.
+    fn past(frames: usize, long: usize) -> Vec<Trail> {
+        let mut chance = Chance(12);
+        let mut any = || chance.below(1_000_000) as f64 / 1e6 - 0.5;
+        let of = |i: usize| {
+            let first = (i * long / 100).saturating_sub(long);
+            let (x, y, fast) = (any(), 0.5 * any(), 0.004 + 0.003 * any());
+            let at = (first..(first + long).min(frames)).map(|f| [x + fast * (f - first) as f64, y]).collect();
+            Trail { first, at }
+        };
+        (0..(frames + long) * 100 / long).map(of).filter(|t| t.at.len() > 2).collect()
+    }
+
+    #[test]
+    fn a_take_is_as_long_as_its_points_allow() {
+        let trails = past(9000, 60);
+        let list = keys(&trails, 9000);
+        assert_eq!((list.len(), list[0], list[KEYS - 1]), (KEYS, 0, 8999));
+        assert!(list.windows(2).all(|w| w[0] < w[1]));
+        // (Keys 21 frames apart, and points that live for 80: nearly half is seen in three of them.)
+        let refused = |n: usize, long: usize| solve(&past(n, long), n, KNOWN, &|| false).unwrap_err();
+        assert_eq!(refused(9000, 80), Refused::Cancelled);
+        assert_eq!(refused(9000, 45), Refused::Long);
+    }
+
+    /// A hall, and a camera that goes down it.
+    fn down_a_hall(n: usize) -> (Room, Vec<True>) {
+        let mut chance = Chance(9);
+        let mut any = |a: f64, b: f64| a + (b - a) * chance.below(1_000_000) as f64 / 1e6;
+        let points = (0..1900).map(|i| match i % 3 {
+            0 => [any(-2.5, 2.5), 1.4, any(0.0, 44.0)],
+            1 => [-2.5, any(-1.5, 1.4), any(0.0, 44.0)],
+            _ => [2.5, any(-1.5, 1.4), any(0.0, 44.0)],
+        });
+        let hall = Room { points: points.collect(), walks: 0 };
+        let path = frames(n, |t| {
+            let at = [0.2 * (1.3 * t).sin(), 0.05 * (2.0 * t).sin(), 3.0 * t];
+            (look(at, [at[0] + 2.2 * (1.5 * t).sin(), 0.1, at[2] + 6.0], 0.0), at, 0.9)
+        });
+        (hall, path)
+    }
+
+    #[test]
+    fn a_piece_is_solved_as_the_rest_has_it() {
+        let (hall, path) = down_a_hall(90);
+        let trails = film(&hall, &path, 0.0, 0.4, 40);
+        let of = |(trail, t): (usize, &Trail)| {
+            let seen = t.at.iter().enumerate().map(|(i, p)| Sight { view: t.first + i, at: *p }).collect();
+            Spot { trail, seen, x: None }
+        };
+        let spots: Vec<Spot> = trails.iter().enumerate().map(of).collect();
+        let mut w = World::new(Does { moves: true, zooms: false }, 90, &spots, 0.9, true);
+        w.views = path.iter().map(|(turn, at, focal)| View { turn: *turn, at: *at, zoom: focal.ln() }).collect();
+        w.known.fill(true);
+        w.find_spots(4.0, false);
+        // (It is 40 of them, and three stay: the points that the rest sees too are held by those.)
+        w.views[89].at[0] += 0.05;
+        let before = w.views.clone();
+        w.adjust_near(89);
+        let by = |i: usize| length(sub(w.views[i].at, before[i].at));
+        assert!((0..50).all(|i| by(i) == 0.0), "the rest");
+        assert!((50..53).all(|i| by(i) < 1e-6), "{:?}", [by(50), by(51), by(52)]);
+        assert!((53..89).any(|i| by(i) > 1e-4));
+        assert!(length(sub(w.views[89].at, path[89].1)) < 0.01, "{}", by(89));
+    }
+
+    #[test]
+    fn a_long_walk_is_found_piece_by_piece() {
+        // (More keys than are solved at once while it grows, and more frames than are smoothed at once.)
+        let (hall, path) = down_a_hall(280);
+        let trails = film(&hall, &path, 0.0, 0.4, 40);
+        assert!(keys(&trails, 280).len() > 2 * NEAR, "{}", keys(&trails, 280).len());
+        let s = solve(&trails, 280, KNOWN, &|| true).unwrap();
+        let o = off(&s.views, &path);
+        // What it trembles by: how uneven its turn is beside the true one's.
+        let bow = |of: &dyn Fn(usize) -> M3, i: usize| {
+            let by = |a: usize, b: usize| turn_of(&product(&of(b), &transposed(&of(a))));
+            sub(by(i, i + 1), by(i - 1, i))
+        };
+        let shakes =
+            (1..279).map(|i| length(sub(bow(&|i| s.views[i].turn, i), bow(&|i| path[i].0, i))).powi(2)).sum::<f64>();
+        let shakes = (shakes / 278.0).sqrt().to_degrees();
+        println!("a long walk: {o:.3?}, trembles by {shakes:.4} degrees, {:.0} % fit", 100.0 * s.fits);
+        assert!(o.turn[1] < 0.3 && o.place[1] < 1.0 && s.fits > 0.95, "{o:?}");
+        assert!(shakes < 0.0135, "{shakes}");
     }
 }

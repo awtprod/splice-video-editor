@@ -194,6 +194,25 @@ fn a_walk_through_a_room_is_found_from_its_file() {
 }
 
 #[test]
+fn a_clip_played_backwards_is_tracked_over_the_frames_it_shows() {
+    // Another shot begins with frame 20, which the clip does not show.
+    let path: Vec<Seen> =
+        (0..26).map(|n| if n < 20 { walk(n) } else { (turn([0.1, 2.0, 0.0]), [1.0, 0.0, 2.0]) }).collect();
+    let file = film("camera-back", &path, None);
+    let p = project(&file, 0.0, 20.0, json!({"reverse": true}));
+    let c = track(&p, &file, Options { focal: Some(FOCAL * 36.0), ..Default::default() }).unwrap();
+    let times: Vec<i64> = c.path.list().iter().map(|s| s.time).collect();
+    let frame = |n: i64| n * 1_000_000 / 24;
+    assert_eq!(times.len(), 20);
+    assert!(times[0].abs() < 100 && (times[19] - frame(19)).abs() < 100, "{times:?}");
+    let got = off(&c, &path[..20]);
+    assert!(got[0] < 0.4 && got[1] < 3.0, "{got:?}");
+    // The whole of it is two shots: said by the frame the second begins with.
+    let e = track(&project(&file, 0.0, 26.0, json!({})), &file, Options::default()).unwrap_err();
+    assert!(e.contains("Another shot begins 0.8 s into the clip"), "{e}");
+}
+
+#[test]
 fn a_camera_that_only_turns_or_stands_still_is_said_to() {
     let path: Vec<Seen> = (0..30).map(|n| (turn([0.1, 0.008 * n as f64, 0.0]), [0.0; 3])).collect();
     let file = film("camera-turn", &path, None);

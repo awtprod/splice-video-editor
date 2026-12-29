@@ -36,8 +36,9 @@ use crate::time::Time;
 use crate::track::{Numbers, micros, put, time_of};
 use crate::valid::ValidProject;
 
-/// Frames a camera has at most: over five minutes at 60 a second.
-pub const MAX_FRAMES: usize = 20_000;
+/// Frames a camera has at most: two and a half minutes at 24 a second. (Longer ones drift, where points
+/// are not seen for long.)
+pub const MAX_FRAMES: usize = 3_600;
 /// Points of the scene kept with it, at most.
 pub const MAX_POINTS: usize = 500;
 /// The longest name of a camera or of the file it was measured in.
@@ -68,6 +69,8 @@ pub struct Camera {
     pub turns: Option<bool>,
     /// It zooms (absent: one focal length).
     pub zooms: Option<bool>,
+    /// The pictures do not show how long its lens is (absent: they do, or it was given).
+    pub lens: Option<Lens>,
     /// The picture's width over its height.
     pub aspect: f64,
     /// What the lens bends: a place `q` (picture widths from the middle) is at `q · (1 + bend · |q|²)`.
@@ -85,6 +88,17 @@ pub struct Camera {
     /// Unknown fields.
     #[serde(flatten)]
     pub extra: Extra,
+}
+
+/// What the focal length of a camera goes by whose pictures do not show it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Lens {
+    /// Nothing: longer and shorter ones explain them as well. How far away things are and how a floor
+    /// lies goes by it.
+    Unseen,
+    /// The file's own word.
+    File,
 }
 
 /// The camera at one frame.
@@ -704,6 +718,9 @@ pub(crate) fn validate(camera: &Value) -> Result<(), String> {
         if has(camera, flag) && js::boolean(get(camera, flag)).is_none() {
             return bad(format!("{flag} must be true or false"));
         }
+    }
+    if has(camera, "lens") && !string(get(camera, "lens")).is_some_and(|l| ["unseen", "file"].contains(&l)) {
+        return bad("lens is unseen or file".into());
     }
     for (f, least, most) in
         [("aspect", 0.01, 100.0), ("bend", -BEND, BEND), ("error", 0.0, 1000.0), ("fits", 0.0, 100.0)]

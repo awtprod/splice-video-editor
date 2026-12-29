@@ -41,6 +41,7 @@ fn camera(file: String, frames: std::ops::Range<usize>) -> Camera {
         file,
         turns: None,
         zooms: None,
+        lens: None,
         aspect: FILM.0 / FILM.1,
         bend: BEND,
         error: 0.3,

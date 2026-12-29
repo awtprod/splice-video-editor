@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use splice_media::{FrameIndex, VideoDecoder, VideoOptions};
-use splice_model::camera::{Camera, MAX_FRAMES, MAX_POINTS, Path as Way, Point, Points, Shot, USUAL};
+use splice_model::camera::{Camera, Lens, MAX_FRAMES, MAX_POINTS, Path as Way, Point, Points, Shot, USUAL};
 use splice_model::schema::Clip;
 use splice_model::space::{length, sub, times};
 use splice_model::track::micros;
@@ -64,7 +64,9 @@ pub struct Job {
     shown: Shown,
     clip: Arc<Clip>,
     step: f64,
-    range: (Time, Time),
+    /// What the first and the last timeline frame show: a time of the file, and whether it is the frame
+    /// before it.
+    ends: [(Time, bool); 2],
     options: Options,
 }
 
@@ -90,9 +92,8 @@ pub fn prepare(project: &Project, clip: &str, options: Options, within: Option<(
     if stop - first < 2 {
         return Err("There are fewer than two frames of the clip there.".into());
     }
-    let ends = [shown.source(first).0, shown.source(stop - 1).0];
-    let range = (ends[0].min(ends[1]), ends[0].max(ends[1]));
-    Ok(Job { shown, clip, step: project.frame_rate.frame().as_secs_f64(), range, options })
+    let ends = [shown.source(first), shown.source(stop - 1)];
+    Ok(Job { shown, clip, step: project.frame_rate.frame().as_secs_f64(), ends, options })
 }
 
 /// The masks of a clip at a frame of its file, to leave points out by: those that are switched off
@@ -112,8 +113,10 @@ fn masks_at(job: &Job, rate: splice_model::FrameRate, time: Time, aspect: f64) -
     .collect()
 }
 
-pub(crate) fn number(index: &FrameIndex, start: Time, t: Time) -> usize {
-    plan::frame_shown(index, start, t, Pick::AtOrBefore).min(index.len() - 1)
+/// The number of the frame that is shown at `t` of its file, or `before` it ([`Shown::source`]).
+pub(crate) fn shown_at(index: &FrameIndex, start: Time, t: Time, before: bool) -> usize {
+    let pick = if before { Pick::Before } else { Pick::AtOrBefore };
+    plan::frame_shown(index, start, t, pick).min(index.len() - 1)
 }
 
 /// Tracks `job` in `path`: the file itself, never a proxy of it. `progress` gets the share that is
@@ -131,7 +134,8 @@ pub fn run(job: &Job, path: &Path, progress: &(dyn Fn(f32) -> bool + Sync)) -> R
         return Err(failed("it has no pictures".into()));
     }
     let start = decoder.info().start_offset.to_time_nearest().unwrap_or(Time::ZERO);
-    let (first, last) = (number(&index, start, job.range.0), number(&index, start, job.range.1));
+    let [a, b] = job.ends.map(|(t, before)| shown_at(&index, start, t, before));
+    let (first, last) = (a.min(b), a.max(b));
     let count = last + 1 - first;
     if count < 6 {
         return Err("The clip shows fewer than 6 frames of its file here: too few to see how the camera moved.".into());
@@ -226,6 +230,14 @@ fn said(why: Refused, at: &dyn Fn(usize) -> String, width: f64, masked: bool) ->
              there is nothing to hold on to. Mark a range that ends before it, or one that begins after it.",
             at(f)
         ),
+        Refused::Cut(f) => format!(
+            "Another shot begins {}: a camera is tracked over one shot. Mark a range that ends before it, or one that \
+             begins there.",
+            at(f)
+        ),
+        Refused::Long => "The picture changes too soon for a take this long to be tracked at once: mark a shorter \
+            range, or cut the clip."
+            .into(),
         Refused::Unclear(error, fits) => format!(
             "No movement of a camera explains these pictures: at best {:.0} % of the points fit{}. Mark a range where \
              the camera moves sideways and more of the scene stands still{hide}, or say how the camera moves.",
@@ -295,6 +307,11 @@ fn camera(
         file,
         turns: (!s.does.moves).then_some(true),
         zooms: s.does.zooms.then_some(true),
+        lens: match s.lens {
+            solver::Lens::Sure => None,
+            solver::Lens::File => Some(Lens::File),
+            solver::Lens::Unsure => Some(Lens::Unseen),
+        },
         aspect,
         bend: s.bend,
         error: s.error * f64::from(width),
