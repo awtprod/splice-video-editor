@@ -290,6 +290,7 @@ mod tests {
         let hard = coverage(&ramp(), &take(Some([0.0, 0.5013, 0.0]), 0.0, 0.0), ASPECT);
         let row: Vec<f64> = (0..W).map(|x| hard.at((x as f64 + 0.5) / W as f64, 0.5)).collect();
         assert_eq!(row.iter().filter(|v| **v > 0.01 && **v < 0.99).count(), 1, "{:?}", &row[90..100]);
+        assert!((row.iter().sum::<f64>() - (0.5013 * (W - 1) as f64 + 1.0)).abs() < 0.02, "and lies where it is");
         // A thing before a far wall has no outline when it is itself beyond the end.
         let of = |i: usize| depth_value(if (50..90).contains(&(i % W)) { 20.0 } else { 80.0 });
         let thing = Map { width: W as u32, height: H as u32, data: Data::Depth((0..W * H).map(of).collect()) };
