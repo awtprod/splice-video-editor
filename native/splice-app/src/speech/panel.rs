@@ -72,12 +72,15 @@ struct Paragraph {
     height: f32,
 }
 
+/// Where a clip begins in its file, and how long it is.
+type Part = (Time, Time);
+
 #[derive(Default)]
 pub(super) struct Panel {
     pub of: Of,
     shown: Option<Text>,
     /// The transcript of the source, as it is shown.
-    from: Option<(Arc<splice_speech::store::Transcript>, MediaId, (Time, Time), Text)>,
+    from: Option<(Arc<splice_speech::store::Transcript>, MediaId, Part, Text)>,
     width: f32,
     paragraphs: Vec<Paragraph>,
     /// The word a selection began at, and the one it goes to.
