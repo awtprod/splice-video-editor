@@ -161,6 +161,7 @@ fn every_field() -> Clip {
         link_group: Some("g".into()),
         enabled: Some(false),
         embedded_audio: Some(true),
+        separate: serde_json::from_value(json!({"into": "voice", "rest": -20})).unwrap(),
         speed: Some(2.0),
         reverse: Some(true),
         multicam_angle: Some(1),
@@ -529,6 +530,16 @@ fn sound_settings_on_a_clip_premiere_does_not_have_are_refused() {
         assert!(close(&crossed["transitionDuration"], &json!(0.2002)), "{crossed}");
         assert!(close(&crossed["transitionBefore"], &json!(0.1001)), "{crossed}");
     }
+}
+
+/// One whose parts are all at 0 dB sounds as its source: Premiere has all of it.
+#[test]
+fn a_separation_that_is_not_heard_does_not_block_a_save() {
+    let mut p = original();
+    p["clips"][1]["separate"] = json!({"into": "music"});
+    save(&p).unwrap();
+    p["clips"][1]["separate"]["bass"] = json!(-3);
+    refused(&p, "The levels of its separated sound");
 }
 
 #[test]

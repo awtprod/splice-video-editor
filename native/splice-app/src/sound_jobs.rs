@@ -13,7 +13,8 @@ use egui::{ComboBox, DragValue, ProgressBar, RichText, Ui};
 use splice_audio::duck::{self, BOUNDS, Ducking};
 use splice_audio::level::{self, Level, Levelled, Target};
 use splice_audio::loudness::{TARGET_RANGE, TARGETS};
-use splice_audio::source::{MediaProvider, SourceProvider};
+use splice_audio::parts;
+use splice_audio::source::SourceProvider;
 use splice_model::edit::levels;
 use splice_model::edit::project_ops::{set_track_automation, track_count};
 use splice_model::schema::{Clip, TrackKind};
@@ -74,7 +75,8 @@ struct Job {
     cancel: Arc<AtomicBool>,
     /// How much is done, from 0 to 1 (an `f64`'s bits).
     done: Arc<AtomicU64>,
-    found: Receiver<Result<Found, String>>,
+    /// And what there is to say of how it was heard.
+    found: Receiver<Result<(Found, Option<String>), String>>,
 }
 
 impl Drop for Job {
@@ -172,7 +174,7 @@ impl SpliceApp {
                 let now: Vec<_> = clips.iter().filter_map(|id| Some((id.clone(), Level::of(p.clip(id)?)))).collect();
                 self.edit(|p, c, _| levels::set_levels(p, &now, c))?;
                 let ids = clips.clone();
-                self.listen(Asked::Normalise { clips, to }, move |p, provider, cancel, tell| {
+                self.listen(Asked::Normalise { clips: clips.clone(), to }, clips, move |p, provider, cancel, tell| {
                     level::level_clips(p, &ids, to, provider, cancel, tell).map(Found::Levels)
                 })
             }
@@ -186,7 +188,9 @@ impl SpliceApp {
                 if music == speech {
                     return Err("The music and the speech have to be on two tracks.".into());
                 }
-                self.listen(Asked::Duck { music, speech, how }, move |p, provider, cancel, tell| {
+                let on = |c: &&Arc<Clip>| c.track.signed() == -i32::from(speech);
+                let clips = self.doc.project().clips.iter().filter(on).map(|c| c.id.clone()).collect();
+                self.listen(Asked::Duck { music, speech, how }, clips, move |p, provider, cancel, tell| {
                     duck::speech(p, speech, how.threshold, provider.clone(), cancel, tell).map(Found::Speech)
                 })
             }
@@ -215,10 +219,11 @@ impl SpliceApp {
         }
     }
 
-    /// Listens on a thread of its own.
+    /// Listens to `clips` on a thread of its own.
     fn listen(
         &mut self,
         asked: Asked,
+        clips: Vec<ClipId>,
         work: impl FnOnce(
             &Project,
             &Arc<dyn SourceProvider>,
@@ -238,12 +243,23 @@ impl SpliceApp {
         let done = Arc::new(AtomicU64::new(0));
         let (tx, found) = channel();
         let (p, stop, told) = (project.clone(), cancel.clone(), done.clone());
+        let parts = self.proxies.view().parts.clone();
         std::thread::Builder::new()
             .name("splice-listen".into())
             .spawn(move || {
-                let provider: Arc<dyn SourceProvider> = Arc::new(MediaProvider::new(move |m| find(m)));
+                let clips: Vec<Clip> = clips.iter().filter_map(|id| Some((**p.clip(id)?).clone())).collect();
+                let (heard, store, file) =
+                    (parts::heard_by(&p, &clips).unwrap_or_default(), parts.clone(), find.clone());
+                let lacks = || store.as_ref().map(|s| parts::missing(s, &heard, &*file)).unwrap_or_default();
+                let mut as_is = lacks();
+                let provider = crate::proxies::provider(parts, move |m| find(m));
                 let tell = move |f: f64| told.store(f.to_bits(), Ordering::Relaxed);
-                let _ = tx.send(work(&p, &provider, &stop, &tell).map_err(|e| e.to_string()));
+                let found = work(&p, &provider, &stop, &tell);
+                as_is.extend(lacks());
+                let as_is = parts::said_not_ready(&as_is);
+                let as_is = as_is.map(|what| format!("{what} So it was measured: do this again once it is."));
+                let found = found.map(|found| (found, as_is));
+                let _ = tx.send(found.map_err(|e| e.to_string()));
             })
             .map_err(|e| e.to_string())?;
         self.sound_jobs.job = Some(Job { asked, project, cancel, done, found });
@@ -275,7 +291,10 @@ impl SpliceApp {
         };
         let job = self.sound_jobs.job.take()?;
         let result = match answer {
-            Ok(Ok(found)) => self.found_sound(&job, found),
+            Ok(Ok((found, as_is))) => self.found_sound(&job, found).map(|(said, well)| match as_is {
+                Some(what) => (format!("{said} {what}"), false),
+                None => (said, well),
+            }),
             Ok(Err(e)) => Err(e),
             Err(_) => Err("it stopped without an answer".into()),
         };

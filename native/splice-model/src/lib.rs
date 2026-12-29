@@ -36,6 +36,7 @@ pub mod paths;
 pub mod pin;
 pub mod schema;
 pub mod secondary;
+pub mod separate;
 pub mod space;
 pub mod time;
 pub mod timecode;

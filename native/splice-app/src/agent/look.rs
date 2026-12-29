@@ -377,6 +377,7 @@ fn get_clips(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
             "cornerPin",
             "follow",
             "audioFx",
+            "separate",
             "titleStyle",
             "channelMap",
             "rawSettings",

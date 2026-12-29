@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use splice_model::schema::Media;
+use splice_model::separate::SeparateInto;
 
 use crate::Error;
 use crate::layout::SourceLayout;
@@ -42,6 +43,24 @@ pub trait SourceProvider: Send + Sync {
     /// A reader of `media`'s sound at `rate` (stream `stream`, or the default one). `Ok(None)`
     /// when the media has no sound.
     fn open(&self, media: &Media, stream: Option<usize>, rate: u32) -> Result<Option<Box<dyn SourceReader>>, Error>;
+
+    /// A reader of what `media`'s sound was taken apart into, on the same samples as [`Self::open`]'s.
+    /// Its channels are those of each part but the last (everything else), one or two as the sound folds
+    /// to, and then how much they are there: 1, or 0 where they are not worked out. `Ok(None)` when none
+    /// are.
+    fn open_parts(
+        &self,
+        _media: &Media,
+        _stream: Option<usize>,
+        _into: SeparateInto,
+        _channels: usize,
+        _rate: u32,
+    ) -> Result<Option<Box<dyn SourceReader>>, Error> {
+        Ok(None)
+    }
+
+    /// `plan` is played from now on: what it takes long to know of its files can be found out ahead.
+    fn coming(&self, _plan: &crate::plan::Plan) {}
 }
 
 /// In-memory sources: planar or interleaved `f32` at a given rate, keyed by media id.
@@ -134,6 +153,14 @@ impl SourceProvider for MemoryProvider {
     }
 }
 
+/// How long sound that is made while it is heard waits to be told which file it plays. (The ring a device
+/// plays from holds more.)
+#[cfg(feature = "media")]
+const LIVE_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// How much of a nested sequence's mix is run before where it is read from, seconds.
+pub(crate) const NESTED_PREROLL: f64 = 0.25;
+
 /// Maps a media item to its file (`None`: offline).
 pub type Resolver = Box<dyn Fn(&Media) -> Option<std::path::PathBuf> + Send + Sync>;
 
@@ -144,13 +171,37 @@ pub struct MediaProvider {
     resolve: Resolver,
     /// Per path, the picture's first frame (the source's time 0) when it has one.
     origins: Mutex<HashMap<std::path::PathBuf, Option<splice_media::Timestamp>>>,
+    /// Where separated sound is kept.
+    parts: Option<crate::parts::Store>,
+    live: bool,
+    /// The media whose files were looked at ahead.
+    ahead: Mutex<std::collections::HashSet<splice_model::MediaId>>,
 }
 
 #[cfg(feature = "media")]
 impl MediaProvider {
     /// `resolve` maps a media item to its file (from `src`, `path` or a project's media root).
     pub fn new(resolve: impl Fn(&Media) -> Option<std::path::PathBuf> + Send + Sync + 'static) -> MediaProvider {
-        MediaProvider { resolve: Box::new(resolve), origins: Mutex::new(HashMap::new()) }
+        MediaProvider {
+            resolve: Box::new(resolve),
+            origins: Mutex::new(HashMap::new()),
+            parts: None,
+            live: false,
+            ahead: Mutex::default(),
+        }
+    }
+
+    /// Clips whose sound is separated are heard from the parts in `store` (without it they are heard as
+    /// they are).
+    pub fn with_parts(mut self, store: crate::parts::Store) -> MediaProvider {
+        self.parts = Some(store);
+        self
+    }
+
+    /// For sound that is made while it is heard: which file it is that a clip plays is found out beside it.
+    /// (That can read a megabyte from 64 places.) Until it is known the clip is heard as it is.
+    pub fn live(self) -> MediaProvider {
+        MediaProvider { live: true, ..self }
     }
 
     /// The first video frame's time, the origin a picture source's source times count from
@@ -237,6 +288,43 @@ impl SourceProvider for MediaProvider {
             Err(e) => Err(Error::Source(format!("{}: {e}", media.name))),
         }
     }
+
+    fn open_parts(
+        &self,
+        media: &Media,
+        _stream: Option<usize>,
+        into: SeparateInto,
+        channels: usize,
+        rate: u32,
+    ) -> Result<Option<Box<dyn SourceReader>>, Error> {
+        let Some((store, path)) = self.parts.as_ref().zip((self.resolve)(media)) else { return Ok(None) };
+        // (Also when none are there yet: they are heard as soon as they are.)
+        let picture = media.kind == splice_model::schema::MediaKind::Video;
+        let kept = if self.live {
+            let (tell, told) = std::sync::mpsc::channel();
+            let store = store.clone();
+            let look = move || store.of_file(&path, picture, into).map(|kept| tell.send(kept));
+            std::thread::Builder::new().name("splice-parts-of".into()).spawn(look)?;
+            crate::parts::Which::Soon(told, LIVE_WAIT)
+        } else {
+            crate::parts::Which::Known(store.of_file(&path, picture, into)?)
+        };
+        crate::parts::open(kept, crate::parts::grid(into), channels, rate).map(Some)
+    }
+
+    fn coming(&self, plan: &crate::plan::Plan) {
+        if !self.live || self.parts.is_none() {
+            return;
+        }
+        let Ok(mut ahead) = self.ahead.lock() else { return };
+        let of = plan.events.iter().filter(|e| e.separate.is_some() && e.media.nested_project.is_none());
+        let new = of.filter(|e| ahead.insert(e.media.id.clone()));
+        let files: Vec<_> = new.filter_map(|e| (self.resolve)(&e.media)).collect();
+        if !files.is_empty() {
+            let look = move || files.iter().for_each(|f| drop(splice_models::Content::known(f)));
+            let _ = std::thread::Builder::new().name("splice-parts-ahead".into()).spawn(look);
+        }
+    }
 }
 
 /// Adds nested sequences to a provider: a media item with a nested project plays that
@@ -298,10 +386,29 @@ impl SourceProvider for WithNested {
     fn open(&self, media: &Media, stream: Option<usize>, rate: u32) -> Result<Option<Box<dyn SourceReader>>, Error> {
         let Some(nested) = &media.nested_project else { return self.inner.open(media, stream, rate) };
         let plan = crate::plan::Plan::new(nested, &Default::default())?;
-        let opts =
-            crate::mixer::MixerOptions { rate, preroll: rate as usize / 4, strict: self.strict, ..Default::default() };
+        let opts = crate::mixer::MixerOptions {
+            rate,
+            preroll: (f64::from(rate) * NESTED_PREROLL) as usize,
+            strict: self.strict,
+            ..Default::default()
+        };
         let provider: Arc<dyn SourceProvider> = Arc::new(WithNested { inner: self.inner.clone(), strict: self.strict });
         let mixer = crate::mixer::Mixer::new(Arc::new(plan), provider, opts);
         Ok(Some(Box::new(NestedReader { mixer, pos: 0, planar: vec![vec![0.0; crate::mixer::BLOCK]; 2] })))
+    }
+
+    /// (A nested sequence's own clips are separated, each in its mix; not the sequence.)
+    fn open_parts(
+        &self,
+        media: &Media,
+        stream: Option<usize>,
+        into: SeparateInto,
+        channels: usize,
+        rate: u32,
+    ) -> Result<Option<Box<dyn SourceReader>>, Error> {
+        if media.nested_project.is_some() {
+            return Ok(None);
+        }
+        self.inner.open_parts(media, stream, into, channels, rate)
     }
 }

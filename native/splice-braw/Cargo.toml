@@ -4,7 +4,7 @@ description = "Splice's Blackmagic RAW bridge: loads the BlackmagicRawAPI librar
 version.workspace = true
 license.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.94"
 repository.workspace = true
 publish.workspace = true
 

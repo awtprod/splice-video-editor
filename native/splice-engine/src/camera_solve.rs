@@ -1913,7 +1913,7 @@ mod tests {
         // People who each go their own way are no reason to move.
         let who = |k: usize| {
             let x = -5.0 + 1.2 * k as f64;
-            let fast = if k % 2 == 0 { 0.9 } else { -0.7 } + 0.05 * k as f64;
+            let fast = if k.is_multiple_of(2) { 0.9 } else { -0.7 } + 0.05 * k as f64;
             goes_past(
                 cloud(20 + k as u64, 60, [x, 0.0, 5.0], [x + 0.6, 1.5, 5.4]),
                 &path,

@@ -503,6 +503,8 @@ pub struct ClipSound {
     pub transition: Option<AudioTransition>,
     /// The clip's effects (`Some(None)`: none).
     pub fx: Option<Option<AudioFx>>,
+    /// Its sound taken apart, and the parts' levels (`Some(None)`: not).
+    pub separate: Option<Option<crate::separate::Separate>>,
 }
 
 /// Changes a clip's sound. One fade set alone leaves the other sounding as it did, also on a
@@ -557,6 +559,9 @@ pub fn set_clip_sound(p: &ValidProject, id: &str, sound: &ClipSound, ctx: Ctx) -
         }
         if let Some(fx) = &sound.fx {
             c.audio_fx = fx.clone().filter(|f| *f != AudioFx::default());
+        }
+        if let Some(s) = &sound.separate {
+            c.separate = s.clone();
         }
     }
     commit(p, next, ctx)

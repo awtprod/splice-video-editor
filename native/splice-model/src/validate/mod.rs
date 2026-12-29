@@ -510,6 +510,9 @@ pub fn check_clip(clip: &Value, taken: bool, has_media: &dyn Fn(&str) -> bool, m
     if !nullish(get(clip, "audioFx")) {
         features::validate_fx(get(clip, "audioFx"), &features::ALL_FX).map_err(wrap(Code::InvalidAudioFx))?;
     }
+    if let Some(separate) = get(clip, "separate") {
+        crate::separate::validate(separate).map_err(wrap(Code::InvalidAudioFx))?;
+    }
     let channel_map = get(clip, "channelMap");
     if channel_map.is_some()
         && !string(channel_map).is_some_and(|c| ["stereo", "left", "right", "mono", "swap"].contains(&c))

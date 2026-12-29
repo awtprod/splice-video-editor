@@ -354,6 +354,8 @@ pub enum Command {
     Speech(crate::speech::Do),
     /// The models that nets are in.
     Models(crate::models_ui::Do),
+    /// Taking clips' sound apart, and the levels of its parts.
+    Separate(crate::separate::Do),
     /// Recording a voice-over.
     Voice(crate::voice::Do),
     /// Trim mode on (at the cut nearest the playhead) or off.
@@ -986,6 +988,7 @@ impl SpliceApp {
             Command::Sound(what) => self.sound_job(what)?,
             Command::Speech(what) => self.speech_do(what)?,
             Command::Models(what) => self.models_do(what)?,
+            Command::Separate(what) => self.separate_do(what)?,
             Command::Voice(what) => self.voice(what)?,
             Command::TrimMode(on) => {
                 if on {

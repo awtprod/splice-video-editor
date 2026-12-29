@@ -121,6 +121,7 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     all.extend(super::window::tools());
     all.extend(super::speech::tools());
     all.extend(super::models::tools());
+    all.extend(super::separate::tools());
     all
 });
 
@@ -416,6 +417,7 @@ pub fn clip_row(p: &ValidProject, c: &Clip) -> Value {
     has.extend(c.finish.as_ref().map(|_| "finish"));
     has.extend(c.denoise.as_ref().map(|_| "noise reduction"));
     has.extend(c.audio_fx.as_ref().map(|_| "sound effects"));
+    has.extend(c.separate.as_ref().map(|_| "separated sound"));
     if !has.is_empty() {
         v["has"] = json!(has);
     }
@@ -682,6 +684,7 @@ pub fn offered(c: &Command) -> Offer {
         }
         Command::Speech(what) => super::speech::offered(what),
         Command::Models(what) => super::models::offered(what),
+        Command::Separate(what) => super::separate::offered(what),
         Command::Voice(_) => Tool("voice_over"),
         Command::TrimMode(_) | Command::TrimCycle | Command::TrimBy(_) | Command::TrimNext(_) => HAND,
     }

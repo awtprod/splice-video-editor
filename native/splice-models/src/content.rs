@@ -1,8 +1,11 @@
 //! What tells a media file from others: what is worked out from one is kept by this, and not by where it
 //! is (transcripts, separated sound, maps of the picture).
 
+use std::collections::HashMap;
 use std::io::{Read as _, Seek as _, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
 
 use sha2::{Digest as _, Sha256};
 
@@ -20,6 +23,26 @@ pub struct Content {
 }
 
 impl Content {
+    /// [`Content::of`], read once for as long as the file at `path` has the same size and time.
+    pub fn known(path: &Path) -> std::io::Result<Content> {
+        type Known = HashMap<PathBuf, (u64, SystemTime, Content)>;
+        static KNOWN: LazyLock<Mutex<Known>> = LazyLock::new(Mutex::default);
+        let known = || KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        let m = std::fs::metadata(path)?;
+        let (long, written) = (m.len(), m.modified()?);
+        if let Some((l, w, c)) = known().get(path)
+            && (*l, *w) == (long, written)
+        {
+            return Ok(c.clone());
+        }
+        let content = Content::of(path)?;
+        // (Not what was written again since.)
+        if std::fs::metadata(path).is_ok_and(|m| m.len() == long && m.modified().is_ok_and(|w| w == written)) {
+            known().insert(path.into(), (long, written, content.clone()));
+        }
+        Ok(content)
+    }
+
     /// Reads it from the file's size, the time it was written and 64 parts of 16 kB spread evenly
     /// over it (1 MB in all, however large it is).
     pub fn of(path: &Path) -> std::io::Result<Content> {
