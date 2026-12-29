@@ -14,7 +14,7 @@
 const NEW: f32 = 0.25;
 /// Depths that differ by this much (percent) are mostly not the same place, or it has moved.
 const SAME_DEPTH: f32 = 4.0;
-/// So are places whose lightness differs by this much (0..1).
+/// So are places whose lightness differs by this much (a picture's own spread is 0.2).
 const SAME_LIGHT: f32 = 0.05;
 /// The side of a block that is looked for, samples.
 const BLOCK: usize = 8;
@@ -189,10 +189,18 @@ impl Plane {
     }
 }
 
-/// The lightness of a picture, and of it at half the size, and again, down to a few blocks.
+/// The lightness of a picture, and of it at half the size, and again, down to a few blocks. On a
+/// common scale: a lamp that goes on, or a fade, is not a change of the place.
 fn light(rgb: &[u8], w: usize, h: usize) -> Vec<Plane> {
     let one = |p: &[u8]| (0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2])) / 255.0;
-    let mut out = vec![Plane { w, h, v: rgb.chunks_exact(3).map(one).collect() }];
+    let mut v: Vec<f32> = rgb.chunks_exact(3).map(one).collect();
+    let n = v.len().max(1) as f64;
+    let mean = (v.iter().map(|v| f64::from(*v)).sum::<f64>() / n) as f32;
+    let spread = (v.iter().map(|v| f64::from((v - mean).powi(2))).sum::<f64>() / n).sqrt() as f32;
+    // (Of a picture of nothing, not its noise alone.)
+    let by = 0.2 / spread.max(0.02);
+    v.iter_mut().for_each(|v| *v = (*v - mean) * by);
+    let mut out = vec![Plane { w, h, v }];
     while out.len() < 6 && out.last().is_some_and(|p| p.w.min(p.h) >= 4 * BLOCK) {
         out.push(out.last().expect("one").half());
     }
