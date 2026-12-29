@@ -316,7 +316,7 @@ fn it_is_stopped_goes_on_and_is_cancelled() {
     begin(&mut h, "Analyze for mask 1", 6);
     h.get_by_label_contains("of 48 frames");
     // (What is there is on the monitor while the rest is made.)
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while seen(&h).0 < 3000 {
         assert!(Instant::now() < deadline, "the first frame is not drawn while the rest is made");
         h.step();

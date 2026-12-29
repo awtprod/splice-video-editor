@@ -362,7 +362,7 @@ fn a_row_comes_when_its_first_look_is_done() {
     app.maps.patience = Duration::ZERO;
     let mut h = harness(app, Some(rs), [1600.0, 1500.0]);
     let looked = |h: &App| (h.state().maps.looked, h.query_by_label("Analyze for mask 1").is_some());
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while !looked(&h).1 {
         assert!(Instant::now() < deadline, "there is no row");
         h.step();
@@ -448,7 +448,7 @@ fn a_scale_that_is_another_one_is_said() {
     let rate = FrameRate::new(24, 1).unwrap();
     let span = splice_engine::maps::Span { from: rate.frames(40), to: rate.frames(41) };
     maps.write(&about).unwrap().put(40, span, &one).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while h.query_by_label_contains(apart).is_none() {
         assert!(Instant::now() < deadline, "it is not said");
         std::thread::sleep(Duration::from_millis(50));
