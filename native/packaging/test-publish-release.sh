@@ -143,8 +143,8 @@ off_dev=$(g rev-parse HEAD)
 g checkout -q dev
 
 assets() {
-    local v=$1 dir=$work/assets-$RANDOM
-    mkdir -p "$dir"
+    local v=$1 dir
+    dir=$(mktemp -d "$work/assets-XXXXXX")
     for f in "Splice-$v-windows-x64-setup.exe" "splice-video-editor_${v}_amd64.deb" \
         "splice-video-editor-$v-linux-x64.tar.xz" "splice-$v-ffmpeg-source-linux.tar.gz" \
         "splice-$v-ffmpeg-source-windows.tar.gz" "splice-$v-THIRD-PARTY-RUST.txt" \
@@ -159,8 +159,8 @@ pass=0
 # case NAME EXPECT(published|draft|refused-early|refused-draft) TAG_AT VERSION ASSETS [MODE] [PRE_EXISTING] [ROLLBACK] [CI]
 case_() {
     local name=$1 expect=$2 at=$3 v=$4 dir=$5 mode=${6:-} exists=${7:-} rollback=${8:-} ci=${9:-ok}
-    local stub=$work/stub-$RANDOM
-    mkdir -p "$stub"
+    # (Not a random number: two cases that drew the same one saw each other's calls.)
+    local stub; stub=$(mktemp -d "$work/stub-XXXXXX")
     [ -n "$exists" ] && echo 1 > "$stub/release"
     g tag -f "v$v" "$at" >/dev/null && g push -q -f origin "refs/tags/v$v"
     local rc=0 out
