@@ -208,14 +208,16 @@ fn exported(h: &mut App<'_>, dir: &Path) -> Result<(usize, usize), String> {
         return Err(e);
     }
     step_until(h, "the export", |a| a.queue.unfinished() == 0);
-    if let Some(State::Failed(why, _)) = h.state().queue.jobs.last().map(|j| &j.state) {
-        return Err(why.clone());
-    }
+    let failed = match h.state().queue.jobs.last().map(|j| &j.state) {
+        Some(State::Failed(why, _)) => Err(why.clone()),
+        _ => Ok(()),
+    };
     h.step();
     if let Some(close) = h.query_by_label("Close") {
         close.click();
     }
     settle(h);
+    failed?;
     let args =
         ["-v", "error", "-i", out.to_str().unwrap(), "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"];
     Ok(count(&tm::ffmpeg_output(&args), 3))
