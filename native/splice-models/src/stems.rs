@@ -47,12 +47,7 @@ impl Separate for Stems {
 type Run<'a> = dyn FnMut(&[f32]) -> Result<Vec<f32>, Error> + 'a;
 
 /// The parts of window `n` by `run`.
-fn window(
-    n: i64,
-    channels: usize,
-    read: &mut Read,
-    run: &mut Run,
-) -> Result<Vec<Planar>, Error> {
+fn window(n: i64, channels: usize, read: &mut Read, run: &mut Run) -> Result<Vec<Planar>, Error> {
     let mut sound = vec![vec![0f32; WINDOW]; channels];
     read(n * STEMS.step as i64, &mut sound)?;
     // (One channel is heard on both sides.)
