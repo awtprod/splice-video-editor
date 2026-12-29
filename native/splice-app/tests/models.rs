@@ -157,13 +157,63 @@ fn the_assistant_fetches_a_model_only_after_a_yes_of_its_own() {
     step_until(&mut h, "some of it", |a| a.models.progress().is_some_and(|p| p.1 > 0.0));
     assert!(told(&stand, 0, 0).0.contains("there already") && told(&stand, 1, 0).0.contains("removed"));
     assert!(!named("depth").unwrap().is_in(&dir.join("config/models")));
+    // (The server holds the rest back: nothing but the stop ends it.)
     h.state_mut().stop_assistant();
     step_until(&mut h, "the fetch's end", |a| !a.models.busy());
+    let begun = std::fs::metadata(to.join("deepfilter.onnx.part")).unwrap().len();
+    assert!(begun > 0 && begun < voice.size());
     go.store(true, Ordering::Relaxed);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// With the real files: a fetch to its end, and what waited for it goes on.
+/// Several calls at once, which one yes covers: a model that goes meanwhile is not fetched, for that was
+/// not asked; and a second fetch begins when the first has ended.
+#[test]
+fn a_yes_is_for_what_was_asked_and_two_fetches_follow_each_other() {
+    let dir = common::scratch("models-round");
+    let mut app = common::app(&dir);
+    put(&dir.join("config"), "depth");
+    let nobody = TcpListener::bind("127.0.0.1:0").unwrap();
+    nobody.set_nonblocking(true).unwrap();
+    app.models.fetches_from = Some(format!("http://{}/model", nobody.local_addr().unwrap()));
+    let get = |what| ("get_model", what);
+    let stand = Stand::start(
+        Form::Claude,
+        vec![
+            Says::Answer("", vec![get(json!({ "model": "depth", "remove": true })), get(json!({ "model": "depth" }))]),
+            Says::Answer("Done.", vec![]),
+            Says::Answer("", vec![get(json!({ "model": "voice" })), get(json!({ "model": "depth" }))]),
+            Says::Answer("Done.", vec![]),
+        ],
+    );
+    talk_to(&mut app, &stand, Form::Claude);
+    let mut h = harness(app, None, [1280.0, 800.0]);
+    h.state_mut().tell_assistant("make room, then look", false).unwrap();
+    step_until(&mut h, "the question", |a| !a.agent.asked().is_empty());
+    let asked: Vec<String> = h.state().agent.asked().iter().map(|a| a.0.to_string()).collect();
+    assert_eq!(asked[1..], ["Look whether the model “Depth” is there (it is)"], "{asked:?}");
+    h.state_mut().answer_assistant(true, false);
+    step_until(&mut h, "the end", |a| !a.agent.busy());
+    assert!(told(&stand, 0, 0).0.contains("removed"));
+    let second = told(&stand, 0, 1).0;
+    assert!(second.contains("not there any more") && second.contains("Call this again"), "{second}");
+    assert!(!h.state().models.busy());
+    assert_eq!(nobody.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock, "nothing was asked for");
+
+    let size = named("voice").unwrap().size() as usize;
+    h.state_mut().models.fetches_from = Some(serve(vec![7; size], &Arc::new(AtomicBool::new(true))));
+    h.state_mut().tell_assistant("fetch both", false).unwrap();
+    step_until(&mut h, "the question", |a| !a.agent.asked().is_empty());
+    assert!(h.state().agent.asked().iter().all(|a| a.0.starts_with("Fetch the model")));
+    h.state_mut().answer_assistant(true, false);
+    step_until(&mut h, "the end", |a| !a.agent.busy());
+    // (What comes is neither.)
+    assert!(told(&stand, 2, 0).0.contains("not the model that was asked for"), "{}", told(&stand, 2, 0).0);
+    assert!(told(&stand, 2, 1).0.contains("The connection broke off"), "{}", told(&stand, 2, 1).0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With the real files: a fetch to its end, and the net it brings opens.
 #[test]
 fn a_real_model_comes_and_can_be_opened() {
     let Some(real) = std::env::var_os("SPLICE_MODELS") else {

@@ -604,7 +604,8 @@ mod tests {
         // What is there and right is not fetched again; what is damaged is.
         get(&mut there).unwrap();
         std::fs::write(SMALL.path(&folder), [0; 34]).unwrap();
-        assert!(get(&mut there).unwrap_err().contains("503"));
+        let busy = get(&mut there).unwrap_err();
+        assert!(busy.contains("503"), "{busy}");
         // While another window fetches it, nothing is asked for.
         let other = SMALL.alone(&folder).unwrap();
         assert!(get(&mut there).unwrap_err().contains("Another window"));

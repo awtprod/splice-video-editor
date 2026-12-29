@@ -129,6 +129,10 @@ impl Net {
     }
 
     fn go(&self, values: Vec<(NodeId, ValueOrView)>, wanted: Vec<NodeId>, names: &[&str]) -> Result<Vec<Out>, Error> {
+        // (rten panics at one that is wanted twice.)
+        if let Some(i) = (1..wanted.len()).find(|i| wanted[..*i].contains(&wanted[*i])) {
+            return Err(wrong(format!("its output {} is wanted twice", names[i])));
+        }
         let options = {
             let mut o = RunOptions::default();
             o.thread_pool = Some(self.pool.clone());
@@ -247,6 +251,7 @@ mod tests {
             (vec![a, ("c", b.1), whole], vec!["out"], "no input c"),
             // (A name that is there, and is no input or output.)
             (vec![a, ("out", b.1), whole], vec!["out"], "no input out"),
+            (vec![a, b, whole], vec!["out", "out"], "output out is wanted twice"),
             (vec![a, b, whole], vec!["nothing"], "no output nothing"),
             (vec![a, b, whole], vec!["a"], "no output a"),
             (vec![a, b, whole], vec!["same"], "output same"),
