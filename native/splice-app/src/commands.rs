@@ -17,6 +17,7 @@ use splice_model::{ClipId, FrameRate, MediaId, ModelError, Time, ValidProject};
 use crate::app::{Focus, SpliceApp, Tool};
 use crate::document::Document;
 use crate::keymap::Action;
+use crate::subject::SubjectEdit;
 
 /// How a click changes the clip selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -250,7 +251,7 @@ pub enum Command {
     /// Work out what a mask made from the picture reads, stop that, or delete all of it.
     Map(crate::maps_ui::MapEdit),
     /// The magic mask: its clicks, and what is made of it.
-    Subject(crate::subject::SubjectEdit),
+    Subject(SubjectEdit),
     CopyGrade(ClipId),
     /// One of the pastes of copied clips, and which clips another window copied since.
     Paste(Action, Option<u64>),
@@ -1257,6 +1258,9 @@ impl SpliceApp {
                 self.select(ids, SelectMode::Replace);
             }
             // (Escape puts an eyedropper away before anything else.)
+            Action::Deselect if self.subject.in_hand().is_some() => {
+                self.run(Command::Subject(SubjectEdit::Tool(None)))?
+            }
             Action::Deselect if self.secondary_picking().is_some() => self.secondaries.picking = None,
             Action::Deselect if self.raw_picking().is_some() => self.raw.picking = None,
             Action::Deselect => self.select(Vec::new(), SelectMode::Replace),

@@ -45,7 +45,7 @@ pub struct SecondariesPanel {
     /// The panel's right edge (rows are laid out to it, and never move it).
     right: f32,
     /// The open correction is new: its controls are scrolled to when they are first drawn.
-    reveal: bool,
+    pub(crate) reveal: bool,
     /// What `show` and `picking` were chosen for.
     pub(crate) held: Option<(ClipId, u8)>,
     /// The list is unfolded (the window's handles show only then).
@@ -778,7 +778,13 @@ impl SpliceApp {
 
     /// The window: its shape, whether it is on and inverted, and its values.
     fn window_ui(&mut self, ui: &mut Ui, clip0: &Clip, clip: &Clip, s: &Secondary, name: &str) {
-        let shapes = [("", "None"), ("rectangle", "Rectangle"), ("ellipse", "Ellipse"), ("polygon", "Polygon"), ("subject", "Magic mask")];
+        let shapes = [
+            ("", "None"),
+            ("rectangle", "Rectangle"),
+            ("ellipse", "Ellipse"),
+            ("polygon", "Polygon"),
+            ("subject", "Magic mask"),
+        ];
         let shape = s.window.as_ref().map_or("", |w| w.shape.as_str());
         ui.horizontal_wrapped(|ui| {
             let mut to = None;

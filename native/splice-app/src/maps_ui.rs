@@ -88,6 +88,11 @@ impl MapsPanel {
     pub fn forget(&mut self) {
         (self.running, self.said, self.look) = (None, None, None);
     }
+
+    /// Looks at once at what there is of a map: something was just written.
+    pub(crate) fn look_again(&mut self) {
+        self.look = None;
+    }
 }
 
 struct Running {
@@ -351,6 +356,9 @@ impl SpliceApp {
             let (label, text) = match (&l.state, &l.never) {
                 (State::Never, why) => (None, why.clone().unwrap_or_default()),
                 (State::Whole, _) => (None, String::new()),
+                (State::Lacking(n), _) if kind == Kind::Subject => {
+                    (Some(""), format!("Not followed through {n} frames yet: the mask selects nothing there."))
+                }
                 (State::Lacking(n), _) => (
                     Some("Analyze the rest"),
                     format!("The {what} is not worked out for {n} frames of the clip: the mask selects nothing there."),
@@ -370,11 +378,8 @@ impl SpliceApp {
                 ui.add(warn(text));
             }
             if let Some(label) = label {
-                let label = match (kind, label) {
-                    (Kind::Subject, "Analyze the rest") => "Follow the rest",
-                    (Kind::Subject, _) => "Follow through the clip",
-                    (Kind::Depth, l) => l,
-                };
+                // (Its clicked frames are there already: "the rest" would say more than is so.)
+                let label = if kind == Kind::Subject { "Follow through the clip" } else { label };
                 let b = ui.button(label);
                 b.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{label} for {name}")));
                 let tip = "Works on the processor, beside your other work. It can be stopped and goes on later.";

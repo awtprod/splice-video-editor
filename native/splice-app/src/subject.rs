@@ -409,6 +409,7 @@ impl SpliceApp {
                     Err(e) => self.notify_failure(e),
                 }
                 self.subject.tint = None;
+                self.maps.look_again();
                 self.redraw();
             }
         }
@@ -565,7 +566,7 @@ impl SpliceApp {
         behind::take_mask(&mut c, n);
         self.edit(|p, ctx, _| crate::grade::edit_clip(p, id, ctx, |to| *to = c))?;
         self.put_away();
-        (self.effects.mask, self.secondaries.open) = (None, Some(new));
+        (self.effects.mask, self.secondaries.open, self.secondaries.reveal) = (None, Some(new), true);
         self.show_tab(Tab::Colour);
         Ok(())
     }

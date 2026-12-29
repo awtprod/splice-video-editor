@@ -16,6 +16,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
 use splice_app::app::SpliceApp;
 use splice_app::commands::{Command, SelectMode};
+use splice_app::keymap::Action;
 use splice_app::program::Drawn;
 use splice_app::subject::{Background, SubjectEdit};
 use splice_engine::maps::{Made, Map};
@@ -243,13 +244,13 @@ fn a_thing_is_clicked_on_outlined_followed_and_corrected() {
     assert_eq!((clicks.len(), clicks[1].keep), (2, false));
     assert!((clicks[1].time - 1_666_667).abs() < 10, "frame 40: {}", clicks[1].time);
     assert_ne!(corrected.map, m.map);
-    h.get_by_label("Follow the rest for mask 1");
+    h.get_by_label("Follow through the clip for mask 1");
     shoot(&mut h, "subject-04-corrected");
     // Taken back it is what it was, with all that was followed.
     h.get_by_label("Take back").click();
     settle(&mut h);
     assert_eq!((mask(&h, &clip).map, mask(&h, &clip).clicks), (m.map, m.clicks));
-    assert!(h.query_by_label("Follow the rest for mask 1").is_none());
+    assert!(h.query_by_label("Follow through the clip for mask 1").is_none());
     h.get_by_label("Start over").click();
     settle(&mut h);
     assert_eq!((mask(&h, &clip).map, mask(&h, &clip).clicks), (None, None));
@@ -274,9 +275,12 @@ fn what_is_round_it_is_blurred_hidden_or_graded() {
     follow(&mut h, "Follow through the clip for mask 1");
     let map = mask(&h, &clip).map;
     let before = steps(&h);
-    for (label, blur, mosaic) in
-        [("Blur background", Some(2.0), None), ("Hide background", None, Some(6.0)), ("Grade background", None, None)]
-    {
+    for (how, label, _) in Background::ALL {
+        let (blur, mosaic) = match how {
+            Background::Blur => (Some(2.0), None),
+            Background::Hide => (None, Some(6.0)),
+            Background::Grade => (None, None),
+        };
         h.get_by_label(label).click();
         settle(&mut h);
         assert_eq!(steps(&h), before + 1, "{label}");
@@ -288,10 +292,12 @@ fn what_is_round_it_is_blurred_hidden_or_graded() {
         let own = s.correction.clone().unwrap();
         assert_eq!((own.blur, own.mosaic), (blur, mosaic));
         assert!(h.state().secondaries.open == Some(s.id) && h.state().subject.in_hand().is_none());
-        // The clip is whole again; the disc is as it was.
-        let now = seen(&h);
-        assert!(now.0 > whole.0 * 8 / 10 && now.1 > whole.1 * 8 / 10, "{label}: {now:?} of {whole:?}");
         shoot(&mut h, &format!("subject-05-{}", label.split(' ').next().unwrap().to_lowercase()));
+        // The clip is whole again: the disc is as it was, and what is round it there, changed or not.
+        let now = seen(&h);
+        assert!(now.0 > whole.0 * 95 / 100 && now.0 < whole.0 * 11 / 10, "{label}: {now:?} of {whole:?}");
+        assert!(now.1 > whole.1 / 2, "{label}: {now:?} of {whole:?}");
+        assert_eq!(now == whole, how == Background::Grade, "{label}: {now:?} of {whole:?}");
         press(&mut h, Modifiers::COMMAND, Key::Z);
         h.state_mut().run(Command::Subject(SubjectEdit::Mask(clip.clone()))).unwrap();
         settle(&mut h);
@@ -343,15 +349,24 @@ fn a_title_goes_behind_it_in_one_step() {
     follow(&mut h, "Follow through the clip for mask 1");
     press(&mut h, Modifiers::NONE, Key::Escape);
     settle(&mut h);
-    let now = seen(&h);
-    assert!(now.0 > whole.0 * 95 / 100, "the disc is before the title: {now:?} of {whole:?}");
-    assert!(now.1 < whole.1 - 500, "and the title before the background");
+    // In a frame where the disc is where the text is, it covers the text; without the copy it does not.
+    h.state_mut().run(Command::Seek(rate().frames(24))).unwrap();
+    settle(&mut h);
+    let covers = seen(&h);
+    h.state_mut().run(Command::Action(Action::ToggleLinkedSelection)).unwrap();
     shoot(&mut h, "subject-08-behind");
-    // Undone it is one clip again; a clip with a mask gives that to the copy, and the title is chosen.
-    while h.state().doc.project().clips.iter().count() > before.min(1) + 0 && steps(&h) > before {
-        press(&mut h, Modifiers::COMMAND, Key::Z);
-        settle(&mut h);
+    h.state_mut().run(Command::Select(vec![copy.id.clone()], SelectMode::Replace)).unwrap();
+    h.state_mut().run(Command::Action(Action::ToggleEnabled)).unwrap();
+    settle(&mut h);
+    let covered = seen(&h);
+    assert!(covered.0 < whole.0 * 8 / 10, "the text is over the disc: {covered:?} of {whole:?}");
+    assert!(covers.0 > whole.0 * 95 / 100, "the disc is over the text: {covers:?} of {whole:?}");
+    // Undone it is one clip again. A clip that has a mask gives it to the copy, and the title is chosen.
+    while steps(&h) > before {
+        h.state_mut().run(Command::Action(Action::Undo)).unwrap();
     }
+    h.state_mut().run(Command::Seek(Time::ZERO)).unwrap();
+    settle(&mut h);
     run(&mut h, SubjectEdit::Mask(clip.clone()));
     click_in(&mut h, (0.27, 0.5), Modifiers::NONE);
     let map = mask(&h, &clip).map;
@@ -372,7 +387,7 @@ fn without_the_model_its_window_opens_and_the_mask_waits_for_it() {
     settle(&mut h);
     assert_eq!(steps(&h), before, "nothing is made");
     assert!(h.state().subject.in_hand().is_none());
-    h.get_by_label_contains("Magic mask");
+    h.get_by_label("Fetch “Subject”");
     shoot(&mut h, "subject-09-no-model");
     // What another program asks for is refused in words, and a map cannot be made either.
     let e = h.state_mut().run(Command::Subject(SubjectEdit::Background(clip, 0, Background::Blur))).unwrap_err();

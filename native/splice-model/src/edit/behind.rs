@@ -74,6 +74,8 @@ pub fn title_behind(
     let title: Clip = serde_json::from_value(json!({
         "id": ids.fresh::<ClipId>(), "mediaId": null, "type": "title", "track": between, "start": own.start,
         "duration": own.duration, "in": Time::ZERO, "title": text,
+        // (Large and in the middle: what is before it is to cover a part of it.)
+        "titleStyle": {"fontWeight": 700, "fontSize": 16, "y": 50},
         "color": {"brightness": 100, "contrast": 100, "saturation": 100},
         "volume": 100, "transition": "none"
     }))

@@ -51,6 +51,7 @@ fn the_title_goes_between_the_clip_and_its_copy() {
     assert_eq!([&under, &title, &copy].map(|c| c.track.index()), [1, 2, 3]);
     assert!([&title, &copy].iter().all(|c| (c.start, c.duration) == (under.start, under.duration)));
     assert_eq!(title.title.as_deref(), Some("HELLO"));
+    assert_eq!(title.title_style.as_ref().unwrap()["y"], 50, "where a person is, not at the foot of the picture");
     // The copy shows the same, without a second sound, and goes along with the clip and its sound.
     assert_eq!((copy.source_in, copy.speed, copy.opacity), (under.source_in, under.speed, under.opacity));
     assert_eq!((copy.embedded_audio, under.embedded_audio), (Some(false), None));
