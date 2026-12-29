@@ -41,6 +41,11 @@ const PROVEN: usize = 6;
 const UNSURE: usize = 12;
 /// How uncertain a corner may be, pixels.
 const LOOSE: f64 = 1.5;
+/// How far the corners may be from the marks ([`reach`]): where less is seen of it, the marks say
+/// little of the far corners, and soon there are some on what is before it.
+const REACH: f64 = 50.0;
+/// The share of the marks round one that have to be found too for it to be on the plane, not by chance.
+const AMONG: f64 = 0.4;
 /// How much larger than between the corners the part is that points are taken from: the edge itself
 /// is the best thing to hold on to; and for a plain surface, whose frame is.
 const ROUND: f64 = 1.06;
@@ -252,8 +257,41 @@ impl Plane {
         let few = near.len() < LEAST || (near.len() as f64) < SHARE * pairs.len() as f64;
         self.corners(&map)?;
         let error = (near.iter().map(|d| d * d).sum::<f64>() / near.len().max(1) as f64).sqrt();
-        (!few && loose <= LOOSE).then_some((map, error))
+        let homes: Vec<[f64; 2]> = pairs.iter().filter(|p| off(&map, p) <= FITS).map(|p| p.0).collect();
+        // (On what is before it a mark is found now and then too: where few of those round it are.)
+        let wide = area(&self.quad) / 40.0;
+        let round = |p: &[f64; 2], q: &[f64; 2]| (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) < wide;
+        let seen = |p: &&[f64; 2]| {
+            let there = self.marks.iter().filter(|m| round(p, &m.home)).count();
+            homes.iter().filter(|q| round(p, q)).count() as f64 >= AMONG * there as f64
+        };
+        let homes: Vec<[f64; 2]> = homes.iter().filter(seen).copied().collect();
+        let reach = reach(&homes, &self.quad);
+        log::trace!("plane: loose {loose:.3}, reach {reach:.1}, {} of {} marks", near.len(), pairs.len());
+        // (The marks near one another are off together: from far away they say less than they seem to.)
+        (!few && reach <= REACH && loose * (reach / EVEN).max(1.0).sqrt() <= LOOSE).then_some((map, error))
     }
+}
+
+/// What [`reach`] is where marks are all over it.
+const EVEN: f64 = 6.0;
+
+/// How far the corners `quad` are from the places `at`, beside how widely those are spread, squared: 6
+/// where they are all over it, 30 on one half of it, 80 on a third.
+fn reach(at: &[[f64; 2]], quad: &[[f64; 2]; 4]) -> f64 {
+    let n = at.len().max(1) as f64;
+    let middle = [0, 1].map(|a| at.iter().map(|p| p[a]).sum::<f64>() / n);
+    let sum = |a: usize, b: usize| at.iter().map(|p| (p[a] - middle[a]) * (p[b] - middle[b])).sum::<f64>() / n;
+    let (xx, yy, xy) = (sum(0, 0), sum(1, 1), sum(0, 1));
+    let whole = xx * yy - xy * xy;
+    if whole <= 1e-9 {
+        return f64::MAX;
+    }
+    let of = |p: &[f64; 2]| {
+        let (x, y) = (p[0] - middle[0], p[1] - middle[1]);
+        (yy * x * x - 2.0 * xy * x * y + xx * y * y) / whole
+    };
+    quad.iter().map(of).fold(0.0, f64::max)
 }
 
 /// The map of a plane that most of `pairs` fit, near `last` or not; and how uncertain it leaves the
@@ -353,6 +391,7 @@ fn fit(pairs: &[([f64; 2], [f64; 2])], last: &M3, quad: &[[f64; 2]; 4]) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::camera_points::tests::patches;
 
     /// A plane with spots on it, seen through `map` (from its own pixels to the picture's), on
     /// something else that stands still; `more` is drawn over it.
@@ -434,5 +473,70 @@ mod tests {
         for (i, q) in steps.iter().enumerate().filter_map(|(i, s)| Some((i, (*s).ok()??))) {
             println!("covered, frame {}: {:.2} px", i + 1, far(q, &map(i + 1)));
         }
+    }
+
+    #[test]
+    fn what_is_seen_of_it_has_to_say_where_its_corners_are() {
+        let none = |_: f64, _: f64| None;
+        let mut p = Plane::new(&picture(&map(0), &none), QUAD.map(|q| on(&map(0), q).unwrap()), 1.0).unwrap();
+        let mut chance = Chance(7);
+        // Marks between these places of the plane, each about `noise` pixels off.
+        let mut marks = |n: usize, [a, b]: [[f64; 2]; 2], noise: f64| -> Vec<([f64; 2], [f64; 2])> {
+            let mut any = |a: f64, b: f64| a + (b - a) * chance.below(1_000_000) as f64 / 1e6;
+            let mut one = |_| {
+                let q = [any(a[0], b[0]), any(a[1], b[1])];
+                let to = on(&map(5), q).unwrap().map(|v| v + any(-noise, noise));
+                (on(&map(0), q).unwrap(), to)
+            };
+            (0..n).map(&mut one).collect()
+        };
+        let to = product(&map(5), &inverse(&map(0)).unwrap());
+        let whole = [[0.0, 0.0], [300.0, 200.0]];
+        assert!(p.right(&marks(200, whole, 0.1), &to).is_some());
+        assert!(p.right(&marks(200, [[0.0, 0.0], [150.0, 200.0]], 0.1), &to).is_some(), "one half of it");
+        // A strip, however exactly; and marks all over it that are few and far off.
+        assert!(p.right(&marks(300, [[0.0, 0.0], [40.0, 200.0]], 0.02), &to).is_none(), "a strip");
+        // (Few there are, not few that are found.)
+        p.marks.clear();
+        assert!(p.right(&marks(16, whole, 0.2), &to).is_some());
+        assert!(p.right(&marks(20, whole, 1.8), &to).is_none(), "few");
+    }
+
+    #[test]
+    fn what_covers_nearly_all_of_it_is_not_taken_for_it() {
+        // Something slides before nine tenths of it and stays there.
+        let edge = |i: usize| (120.0 + 14.0 * i as f64).min(445.0);
+        let shown = |i: usize| {
+            let map = product(&[[1.0, 0.0, 0.0], [0.0, 1.0, 0.4 * i as f64], [0.0, 0.0, 1.0]], &map(0));
+            let back = inverse(&map).unwrap();
+            let picture = Luma::made(640, 360, |x, y| {
+                let (x, y) = (x as f64, y as f64);
+                let p = on(&back, [x, y]).unwrap_or([-1.0; 2]);
+                let own = (0.0..300.0).contains(&p[0]) && (0.0..200.0).contains(&p[1]);
+                match (x < edge(i), own) {
+                    (true, _) => patches(x - edge(i), y, 1),
+                    (_, true) => patches(p[0], p[1], 2),
+                    _ => 0.3 + 0.3 * patches(x, y, 3),
+                }
+            });
+            (picture, map)
+        };
+        let (first, at) = shown(0);
+        let mut p = Plane::new(&first, QUAD.map(|q| on(&at, q).unwrap()), 1.0).unwrap();
+        let mut kept = 0;
+        for i in 1..=60 {
+            let (picture, map) = shown(i);
+            match p.step(&picture) {
+                Ok(Some(q)) => {
+                    let far = far(q, &map);
+                    println!("frame {i}: {far:.2} px");
+                    assert!(far < 2.0, "frame {i}: {far}");
+                    kept += 1;
+                }
+                Ok(None) => {}
+                Err(_) => break,
+            }
+        }
+        assert!((8..45).contains(&kept), "{kept}");
     }
 }

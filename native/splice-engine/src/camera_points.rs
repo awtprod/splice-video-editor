@@ -239,3 +239,61 @@ fn bend(live: &[Live], to: &[Option<[f64; 2]>], i: usize) -> [[f64; 2]; 2] {
     offs.sort_by(f64::total_cmp);
     if !(0.25..4.0).contains(&det) || offs[offs.len() / 2] > 3.0 { STRAIGHT } else { bent }
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// Soft patches about 8 pixels large that nowhere repeat, others for each `seed`.
+    pub(crate) fn patches(x: f64, y: f64, seed: u64) -> f64 {
+        let spot = |i: f64, j: f64| {
+            let mut h = (i as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (j as i64 as u64 ^ seed << 40);
+            h = (h ^ (h >> 31)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            h = (h ^ (h >> 29)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((h ^ (h >> 32)) & 0xffff) as f64 / 65535.0
+        };
+        let (i, j) = ((x / 8.0).floor(), (y / 8.0).floor());
+        let smooth = |v: f64| v * v * (3.0 - 2.0 * v);
+        let (u, v) = (smooth(x / 8.0 - i), smooth(y / 8.0 - j));
+        let row = |j: f64| spot(i, j) * (1.0 - u) + spot(i + 1.0, j) * u;
+        0.1 + 0.8 * (row(j) * (1.0 - v) + row(j + 1.0) * v)
+    }
+
+    #[test]
+    fn places_are_told_in_widths_of_the_picture_as_it_is_seen() {
+        // It goes 3 pixels right and 2 down in each frame, and its pixels are 4:3 wide.
+        let mut f = Follower::new(4.0 / 3.0);
+        for i in 0..8 {
+            let (x, y) = (3.0 * f64::from(i), 2.0 * f64::from(i));
+            f.step(&Luma::made(480, 270, |a, b| patches(a as f64 - x, b as f64 - y, 1)), &|_| true);
+        }
+        let trails = f.end();
+        assert!(trails.len() > 100, "{}", trails.len());
+        for t in &trails {
+            let n = t.at.len() - 1;
+            let by = [t.at[n][0] - t.at[0][0], t.at[n][1] - t.at[0][1]].map(|v| v / n as f64);
+            assert!((by[0] - 3.0 / 480.0).abs() < 2e-4 && (by[1] - 2.0 / 640.0).abs() < 2e-4, "{by:?}");
+            // (As high as three quarters of 9/16 of its width.)
+            assert!(t.at.iter().all(|p| p[0].abs() < 0.5 && p[1].abs() < 0.5 * 270.0 / 640.0));
+        }
+    }
+
+    #[test]
+    fn a_point_that_is_gone_is_not_followed_to_something_like_it() {
+        // In the left half something else is shown from one frame to the next.
+        let picture = |i: usize| {
+            Luma::made(480, 270, move |x, y| {
+                let seed = if i >= 4 && x < 240 { 2 } else { 1 };
+                patches(x as f64 - i as f64, y as f64, seed)
+            })
+        };
+        let mut f = Follower::new(1.0);
+        (0..8).for_each(|i| f.step(&picture(i), &|_| true));
+        let trails = f.end();
+        let on = |t: &&Trail| t.first < 3 && t.first + t.at.len() > 5;
+        let (wrong, right): (Vec<&Trail>, Vec<&Trail>) =
+            trails.iter().filter(on).partition(|t| t.at[3 - t.first][0] < -0.03);
+        println!("{} go on where all was changed, {} where nothing was", wrong.len(), right.len());
+        assert!(right.len() > 100 && wrong.len() * 10 < right.len(), "{} and {}", wrong.len(), right.len());
+    }
+}

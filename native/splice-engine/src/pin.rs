@@ -14,12 +14,12 @@ use splice_model::schema::{Clip, ClipKind, Keyframe};
 use splice_model::{ClipId, MediaId, Project, Time};
 use splice_render::{Affine, Through};
 
-use crate::camera::{Solving, number};
+use crate::camera::{Solving, shown_at};
 use crate::camera_plane::{Lost, Plane};
 use crate::camera_points::Follower;
 use crate::follow::{Files, Seen, key, of_clip, on_frame, own_place, straightened};
 use crate::geometry::title_affine;
-use crate::plan::{self, Pick, TransformValues};
+use crate::plan::{self, TransformValues};
 use crate::scene::{Maps, Under};
 use crate::track::Shown;
 use crate::tracker::Luma;
@@ -35,8 +35,8 @@ const KEPT: usize = 200 << 20;
 const AT_ONCE: usize = 48;
 /// How small a surface may be, pixels each way.
 const SMALL: f64 = 24.0;
-/// Frames that are not kept before it was lost: most of it was hidden there already. (As many as were
-/// not found after them, at most.)
+/// Frames that are not kept before some where it was not found: most of it was hidden there already.
+/// (As many as were not found after them, at most.)
 const SHAKY: usize = 4;
 /// How far a corner may be from the straight line between two keyframes to need none, percent.
 const STRAIGHT: f64 = 0.005;
@@ -205,6 +205,23 @@ pub fn prepare(p: &Project, id: &str, under: &str, time: Time, files: &mut Files
     Ok(job)
 }
 
+/// What was found going one way.
+#[derive(Default)]
+struct Way {
+    found: Vec<usize>,
+    /// Frames not found since.
+    missed: usize,
+    /// Those that are not kept.
+    shaky: Vec<usize>,
+}
+impl Way {
+    /// It is found again, or that was all.
+    fn gap(&mut self) {
+        self.shaky.extend(self.found.iter().rev().take(SHAKY.min(self.missed)));
+        self.missed = 0;
+    }
+}
+
 /// Follows the surface in `path`: the file itself, never a proxy of it. `progress` gets the share that
 /// is done and says whether to go on. An error is a sentence for the user.
 pub fn run(job: &Job, path: &Path, progress: &(dyn Fn(f32) -> bool + Sync)) -> Result<Found, String> {
@@ -221,8 +238,7 @@ pub fn run(job: &Job, path: &Path, progress: &(dyn Fn(f32) -> bool + Sync)) -> R
     let start = decoder.info().start_offset.to_time_nearest().unwrap_or(Time::ZERO);
     let of = |frame: i64| {
         let (t, before) = job.shown.source(frame);
-        let pick = if before { Pick::Before } else { Pick::AtOrBefore };
-        plan::frame_shown(&index, start, t, pick).min(index.len() - 1)
+        shown_at(&index, start, t, before)
     };
     let (a, b, first) = (of(job.frames.0), of(job.frames.1 - 1), of(job.at));
     let (low, high) = (a.min(b).min(first), a.max(b).max(first));
@@ -268,22 +284,21 @@ pub fn run(job: &Job, path: &Path, progress: &(dyn Fn(f32) -> bool + Sync)) -> R
     let by_its_frame = plane.by_its_frame();
     let mut corners = HashMap::from([(first, job.quad)]);
     let (mut error, mut sure) = (0.0, 0.0);
-    // (`way`: the frames that were found going this way, and how many were not since.)
-    let mut take = |plane: &mut Plane, n: usize, luma: &Luma, (way, missed): &mut (Vec<usize>, usize)| -> bool {
+    let mut take = |plane: &mut Plane, n: usize, luma: &Luma, way: &mut Way| -> bool {
         match plane.step(luma) {
             Ok(None) => {
-                *missed += 1;
+                way.missed += 1;
                 true
             }
             Ok(Some(q)) => {
                 corners.insert(n, q.map(|[x, y]| [(x + 0.5) / w, (y + 0.5) / h]));
                 (error, sure) = (error + plane.error * plane.error, sure + 1.0);
-                way.push(n);
-                *missed = 0;
+                way.gap();
+                way.found.push(n);
                 true
             }
             Err(Lost::Few | Lost::Plain) => {
-                *missed = SHAKY;
+                way.missed = SHAKY;
                 false
             }
         }
@@ -293,20 +308,18 @@ pub fn run(job: &Job, path: &Path, progress: &(dyn Fn(f32) -> bool + Sync)) -> R
         done += more;
         if progress(done as f32 / count as f32) { Ok(()) } else { Err(CANCELLED.to_string()) }
     };
-    let shaky = |(way, missed): &(Vec<usize>, usize)| -> Vec<usize> {
-        way.iter().rev().take(SHAKY.min(*missed)).copied().collect()
-    };
-    let mut way = (Vec::new(), 0);
+    let mut way = Way::default();
     for n in first + 1..=high {
         goes(1)?;
         if !take(&mut plane, n, &read(n)?.0, &mut way) {
             break;
         }
     }
-    let mut hidden = shaky(&way);
+    way.gap();
+    let mut hidden = std::mem::take(&mut way.shaky);
     if low < first {
         plane = begin()?;
-        way = (Vec::new(), 0);
+        way = Way::default();
         let kept = (KEPT / luma.bytes().max(1)).clamp(4, AT_ONCE);
         let mut end = first;
         'back: while end > low {
@@ -323,7 +336,8 @@ pub fn run(job: &Job, path: &Path, progress: &(dyn Fn(f32) -> bool + Sync)) -> R
             }
             end = from;
         }
-        hidden.extend(shaky(&way));
+        way.gap();
+        hidden.extend(way.shaky);
     }
     corners.retain(|n, _| !hidden.contains(n));
     let error = if sure > 0.0 { f64::sqrt(error / sure) * wide / w } else { 0.0 };
@@ -343,11 +357,7 @@ pub fn keys(p: &Project, job: &Job, found: &Found, files: &mut Files<'_>) -> Res
     let mut rows: Vec<(i64, [f64; 8])> = Vec::new();
     for frame in job.frames.0..job.frames.1 {
         let (t, before) = job.shown.source(frame);
-        let n = if before {
-            plan::frame_shown(&index, start, t, Pick::Before).min(index.len() - 1)
-        } else {
-            number(&index, start, t)
-        };
+        let n = shown_at(&index, start, t, before);
         let Some(q) = found.corners.get(&n) else { continue };
         let (on, _) = job.maps(p, frame, files)?;
         let own = lies(p, &job.clip, rate.frames(frame), files)?;
@@ -375,4 +385,29 @@ pub fn keys(p: &Project, job: &Job, found: &Found, files: &mut Files<'_>) -> Res
     };
     let keys = FIELDS.iter().enumerate().map(|(i, f)| (model::key(f), list(i))).collect();
     Ok(Keys { keys, frames, gaps, all: job.frames, clip: (rate.frame_ceil(c.start), rate.frame_ceil(c.end())) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_before_every_gap_are_not_kept() {
+        let mut way = Way::default();
+        // Ten found, two not, ten found, seven not, ten found, one not.
+        for (n, found) in [(10, true), (2, false), (10, true), (7, false), (10, true), (1, false)] {
+            for _ in 0..n {
+                match found {
+                    true => {
+                        way.gap();
+                        way.found.push(way.found.len());
+                    }
+                    false => way.missed += 1,
+                }
+            }
+        }
+        way.gap();
+        way.shaky.sort();
+        assert_eq!(way.shaky, [8, 9, 16, 17, 18, 19, 29]);
+    }
 }
