@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use egui_kittest::Harness;
 use serde_json::{Value, json};
+use splice_app::agent::Entry;
 use splice_app::agent::keys::{Key, Keys, Store};
 use splice_app::agent::service::Service;
 use splice_app::agent::tools::{self, Did};
@@ -93,11 +94,13 @@ pub enum Form {
 }
 
 /// The next request of the application's. (Other programs on a computer look at every port that
-/// opens: what they send is nobody's here.)
+/// opens: what they send is nobody's here. One that says nothing is waited for only so long, less
+/// than a test waits for its chat; but the application's own thread can stand still for seconds
+/// between connecting and sending, and is no program to be hung up on.)
 pub fn next_request(listener: &TcpListener) -> (TcpStream, String, Value) {
     loop {
         let (mut s, _) = listener.accept().expect("a connection");
-        let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = s.set_read_timeout(Some(SOON / 2));
         let (head, body) = read_request(&mut s);
         if body.is_object() {
             return (s, head, body);
@@ -246,6 +249,13 @@ pub fn until_idle(h: &mut Harness<'_, SpliceApp>) -> Vec<String> {
             // (The program's own question: it is the test's to answer.)
             (0..3).for_each(|_| h.step());
             break;
+        }
+    }
+    // (A chat that ended early leaves the test with half of its work done: this is why.)
+    let log = h.state().agent.log();
+    for e in log.iter().rev().take_while(|e| !matches!(e, Entry::You { .. })) {
+        if let Entry::Note { text, error: true, .. } = e {
+            eprintln!("the chat ended with: {text}");
         }
     }
     asked
