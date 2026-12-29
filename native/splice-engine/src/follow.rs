@@ -336,6 +336,24 @@ impl LayerPlan {
     pub(crate) fn went(&self) -> Option<Moved> {
         self.follows.iter().find(|f| f.what.is_none()).and_then(|f| f.now)
     }
+
+    /// The footage that says where the layer is, or a mask or window of it: what these follow and the one
+    /// whose scene it stands in, with what those follow in turn. (The one list of it.)
+    pub(crate) fn goes_by(&self) -> Vec<Footage<'_>> {
+        fn along<'a>(mut f: Option<&'a FollowPlan>, out: &mut Vec<Footage<'a>>) {
+            while let Some(FollowPlan { thing, .. }) = f {
+                out.push(thing.footage());
+                f = thing.follow.as_deref();
+            }
+        }
+        let mut out = Vec::new();
+        self.follows.iter().for_each(|f| along(Some(f), &mut out));
+        if let Some(s) = &self.scene {
+            out.push(s.under.footage(&s.file));
+            along(s.under.follow.as_deref(), &mut out);
+        }
+        out
+    }
 }
 
 // ---------------------------------------------------------------- without a renderer: keyframes

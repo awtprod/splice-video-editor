@@ -20,8 +20,10 @@ use crate::monitor::GpuContext;
 
 /// The fewest milliseconds from one frame to the next.
 const FRAME: Duration = Duration::from_millis(8);
-/// A frame comes this often even when nothing asks for one (autosaves).
+/// A frame comes this often even when nothing asks for one so soon.
 const IDLE: Duration = Duration::from_secs(5);
+/// How often it is looked how far what a call waits for is (what measures says nothing when it is done).
+const LOOK: Duration = Duration::from_millis(50);
 
 /// The longest one call waits for the exports: a client may give up a call it hears nothing of.
 const AT_MOST: Duration = Duration::from_secs(45);
@@ -73,7 +75,7 @@ impl Next {
         let mut at = self.at.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             let now = Instant::now();
-            let until = at.unwrap_or(now + IDLE);
+            let until = at.unwrap_or(now + IDLE).min(now + IDLE);
             if until <= now {
                 break;
             }
@@ -168,6 +170,9 @@ fn frame(app: &mut SpliceApp, ctx: &egui::Context, began: Instant, next: &Next) 
         && let Some(when) = Instant::now().checked_add(v.repaint_delay)
     {
         next.by(when);
+    }
+    if app.agent.outside.busy() {
+        next.by(Instant::now() + LOOK);
     }
     // (Nobody is there to close one, and what it says is in the log and in the tool's answer.)
     if !matches!(app.dialog, None | Some(crate::dialogs::Dialog::Saving(_))) {

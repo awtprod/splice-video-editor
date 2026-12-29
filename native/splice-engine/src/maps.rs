@@ -1308,22 +1308,32 @@ pub type Seer<'a> = &'a mut dyn FnMut(&Project, &Clip, (i64, i64));
 pub fn each_seen(project: &Project, (first, stop): (i64, i64), f: Seer<'_>) {
     let planned = planned(project);
     for d in on_screen(&planned, (first, stop)) {
-        let c = d.clip;
-        let (first, stop) = (d.frames.0.max(first), d.frames.1.min(stop));
-        f(&planned, c, (first, stop));
-        let media = c.media_id.as_deref().and_then(|m| planned.media_by_id(m));
-        let (Plays::Nest(child), Some(Ok((root, into)))) = (d.plays, media.map(|m| plan::root_media(&planned, m)))
-        else {
-            continue;
-        };
-        let at = |frame: i64| {
-            let (t, pick) = plan::source_at(c, plan::lead(c), planned.frame_rate.frames(frame));
-            crate::nest::nested_frame(root, child, t + into, pick)
-        };
-        // (A clip goes one way all along.)
-        let (a, b) = (at(first), at(stop - 1));
-        each_seen(child, (a.min(b), a.max(b) + 1), f);
+        let within = (d.frames.0.max(first), d.frames.1.min(stop));
+        f(&planned, d.clip, within);
+        inside(&planned, &d, within, f);
     }
+}
+
+/// The same for what is seen inside clip `c` while it is, the clip itself not included.
+pub fn each_inside(project: &Project, c: &Arc<Clip>, f: Seer<'_>) {
+    let alone = Project { clips: [c.clone()].into_iter().collect(), ..project.clone() };
+    let planned = planned(&alone);
+    on_screen(&planned, ALL).for_each(|d| inside(&planned, &d, d.frames, f));
+}
+
+/// What a clip of a [`planned`] sequence that plays another one shows of that between these frames.
+fn inside(planned: &Project, d: &Drawn<'_>, (first, stop): (i64, i64), f: Seer<'_>) {
+    let (c, media) = (d.clip, d.clip.media_id.as_deref().and_then(|m| planned.media_by_id(m)));
+    let (Plays::Nest(child), Some(Ok((root, into)))) = (d.plays, media.map(|m| plan::root_media(planned, m))) else {
+        return;
+    };
+    let at = |frame: i64| {
+        let (t, pick) = plan::source_at(c, plan::lead(c), planned.frame_rate.frames(frame));
+        crate::nest::nested_frame(root, child, t + into, pick)
+    };
+    // (A clip goes one way all along.)
+    let (a, b) = (at(first), at(stop - 1));
+    each_seen(child, (a.min(b), a.max(b) + 1), f);
 }
 
 /// The timeline frames of a clip, its transitions' included.
@@ -1391,11 +1401,11 @@ pub(crate) fn named_in(project: &Project, clip: &str) -> String {
 }
 
 /// Every map in a plan, nests inside included.
-pub(crate) fn inside(plan: &plan::FramePlan, f: &mut dyn FnMut(&str)) {
+pub(crate) fn inside_of(plan: &plan::FramePlan, f: &mut dyn FnMut(&str)) {
     for l in plan.layers() {
         l.maps.iter().filter_map(|m| m.id.as_deref()).for_each(&mut *f);
         if let plan::Content::Nested { plan, .. } = &l.content {
-            inside(plan, f);
+            inside_of(plan, f);
         }
     }
 }

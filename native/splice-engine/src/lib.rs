@@ -76,6 +76,10 @@ pub enum NoticeKind {
     NotRenderedYet(String),
     /// Drawn differently from what was asked (a font fallback, an offline file on the monitor).
     Warning(String),
+    /// Drawn, but not where it was put: what it follows or stands in is not there or not known then, or its
+    /// corners give no picture. (The words are those of [`follow`] and [`scene`]; a nested sequence's have
+    /// more behind them, so ask for this and not for them.)
+    Adrift(String),
     /// A clip whose picture cannot be read: why. The monitor shows a dark slate for it (an export
     /// stops with the same words).
     NoPicture(String),
@@ -89,7 +93,7 @@ impl NoticeKind {
     pub fn text(&self) -> String {
         match self {
             NoticeKind::NotRenderedYet(what) => format!("{what} is not rendered yet"),
-            NoticeKind::Warning(what) | NoticeKind::NoPicture(what) => what.clone(),
+            NoticeKind::Warning(what) | NoticeKind::Adrift(what) | NoticeKind::NoPicture(what) => what.clone(),
             NoticeKind::Dropped { file, first, last, shown } if first == last => {
                 format!("{file}: the camera dropped frame {first}; frame {shown} is shown in its place")
             }

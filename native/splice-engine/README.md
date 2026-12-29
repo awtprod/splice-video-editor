@@ -615,6 +615,7 @@ are measured where the pixel lies, so near and far parts are equally sharp; titl
 seen. Where a thing goes comes from the project at the time asked for, never from the frame drawn last. Layers without it are drawn as before, to the
 bit. A lens *correction* on the footage is taken as straight around the thing's anchor, so far from it a large thing is a
 little off.
+Every plan that is drawn goes through `Engine::go_along` first, a nested sequence's too, and `LayerPlan::goes_by` is the one list of the footage that says where a layer is: a nest's kept picture goes by it. What is adrift is a notice of its own kind (`NoticeKind::Adrift`).
 
 **Corner pin** (`pin`, `camera_plane`). The same map from four corners. A surface is followed from frame to frame by the
 points on it, and put right by small pictures of it from the first frame, so that nothing adds up. A frame counts only where enough of the surface is seen, about half of it, to say where all four corners are; up

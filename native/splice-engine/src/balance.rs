@@ -356,8 +356,12 @@ impl Shot {
         c.effects = None;
         c.finish = None;
         c.denoise = None;
+        // (Where it is, too: alone here, what it follows or stands in would be gone.)
+        (c.placed, c.corner_pin) = (None, None);
+        splice_model::follow::set_of(&mut c, None, None);
         if let Some(k) = &mut c.keyframes {
-            k.retain(|name, _| !["opacity", "x", "y", "scale", "rotation"].contains(&name.as_str()));
+            let place = |n: &str| ["opacity", "x", "y", "scale", "rotation"].contains(&n) || n.starts_with("pin.");
+            k.retain(|name, _| !place(name));
         }
         let (start, stop) = (project.frame_rate.frame_floor(c.start), project.frame_rate.frame_floor(c.end()));
         let id = c.id.clone();
@@ -415,6 +419,7 @@ impl Shot {
             let (tex, _, report) = engine.render_frame(gpu, &self.project, *frame, w, h, Strictness::Monitor)?;
             if let Some(why) = report.notices.iter().find_map(|n| match &n.kind {
                 NoticeKind::NoPicture(why) => Some(why.clone()),
+                // (A window that follows another clip is where it was put.)
                 NoticeKind::Warning(why) if n.clip.is_some() => Some(why.clone()),
                 _ => None,
             }) {

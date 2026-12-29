@@ -418,3 +418,30 @@ fn frames_are_not_decoded_again_for_each_value_tried() {
         assert_eq!((cache.misses, cache.evictions), (7, 0), "{name}: {cache:?}");
     }
 }
+
+/// Where a clip is on the frame says nothing of its colours: pinned, following something or in a scene it is
+/// balanced as it is without.
+#[test]
+fn where_a_clip_is_put_does_not_matter() {
+    let Some(mut r) = Rig::new() else { return };
+    let dir = tm::scratch("balance-put");
+    let f = file(&dir, "put.mkv", &cast([0.62, 0.52, 0.4], 0.0));
+    let p = project(&[(&f, json!({}))]);
+    let want = r.auto(&p, "0").unwrap();
+    let list = |v: f64| json!([{"time": 0, "value": 0}, {"time": 1, "value": v}]);
+    for (what, own) in [
+        ("pinned", json!({"cornerPin": {"x1": 30, "y1": 20}})),
+        ("its corners cross", json!({"keyframes": {"pin.x1": list(150.0), "pin.y1": list(150.0)}})),
+        ("following", json!({"follow": {"clip": "other", "mask": 0, "home": [0.5, 0.5, 1, 0]}})),
+        (
+            "in a scene",
+            json!({"placed": {"camera": "beef", "position": [0, 0, 5], "rotation": [0, 0, 0], "size": 2.0,
+                "anchor": [0.5, 0.5]}}),
+        ),
+    ] {
+        let q = project(&[(&f, own)]);
+        assert_ne!(q.clips[0], p.clips[0], "{what}");
+        let found = r.auto(&q, "0").unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert_eq!(format!("{found:?}"), format!("{want:?}"), "{what}");
+    }
+}

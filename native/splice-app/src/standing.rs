@@ -81,11 +81,23 @@ fn said(p: &Project, c: &Clip, frames: (i64, i64)) -> Vec<Said> {
     out
 }
 
+/// The line that an edit added to the status line: gone when a later edit makes it untrue.
+pub(crate) struct Noted {
+    /// The project before that edit, and as it was looked at last.
+    pub was: ValidProject,
+    pub seen: ValidProject,
+    pub line: String,
+}
+
 /// What the timeline says of the clips, found once for each state of the project.
 #[derive(Default)]
 pub struct Marks {
     of: Option<ValidProject>,
     said: HashMap<ClipId, Arc<[String]>>,
+    /// What is said of what the clips that play a sequence show of it: that changes with the clip and the
+    /// media only, for which each is kept.
+    inside: HashMap<ClipId, (Arc<Clip>, Arc<[String]>)>,
+    pub(crate) noted: Option<Noted>,
     /// What the user was told of before an export since they last pressed Export ([`Left::is`]): a yes is to
     /// that.
     pub(crate) told: HashSet<String>,
@@ -94,9 +106,13 @@ pub struct Marks {
 }
 
 impl Marks {
-    pub fn get(&mut self, p: &ValidProject, c: &Clip) -> Arc<[String]> {
+    pub fn get(&mut self, p: &ValidProject, c: &Arc<Clip>) -> Arc<[String]> {
         if self.of.as_ref().is_none_or(|was| !ValidProject::ptr_eq(was, p)) {
             self.said.clear();
+            if !self.of.as_ref().is_some_and(|was| crate::timeline::same_but_clips(was, p)) {
+                self.inside.clear();
+            }
+            self.inside.retain(|id, _| p.clip(id).is_some());
             self.of = Some(p.clone());
         }
         if let Some(known) = self.said.get(&c.id) {
@@ -106,8 +122,33 @@ impl Marks {
         // (A question, not something lost: no export asks about it.)
         let tripod = c.camera.as_ref().is_some_and(|k| k.tripod == Some(true)).then(|| TRIPOD.to_string());
         let all = said(p, c, splice_engine::maps::spans(p, c)).into_iter().map(|s| s.says);
-        let found: Arc<[String]> = all.chain(tripod).collect();
+        let found: Arc<[String]> = all.chain(tripod).chain(self.inside(p, c).iter().cloned()).collect();
         self.said.insert(c.id.clone(), found.clone());
+        found
+    }
+
+    fn inside(&mut self, p: &Project, c: &Arc<Clip>) -> Arc<[String]> {
+        let plays = p.media_of(c).and_then(|m| splice_engine::plan::root_media(p, m).ok());
+        if c.kind != ClipKind::Video || !plays.is_some_and(|(m, _)| m.nested_project.is_some() || m.multicam.is_some())
+        {
+            return Arc::default();
+        }
+        if let Some((of, known)) = self.inside.get(&c.id)
+            && crate::timeline::as_before(of, c)
+        {
+            return known.clone();
+        }
+        let mut lines = Vec::new();
+        splice_engine::maps::each_inside(p, c, &mut |seq, c, frames| {
+            for Left { line, .. } in lefts(p, seq, c, frames) {
+                let line = format!("In “{}”: {line}", seq.name);
+                if !lines.contains(&line) {
+                    lines.push(line);
+                }
+            }
+        });
+        let found: Arc<[String]> = first_of(lines, NAMED).into();
+        self.inside.insert(c.id.clone(), (c.clone(), found.clone()));
         found
     }
 }
@@ -140,6 +181,17 @@ pub(crate) fn new(before: &Project, now: &Project, c: &Clip) -> Option<String> {
     said_of(&new, now).into_iter().next()
 }
 
+/// What the user is told that lost its place since the project was `was` (nothing: all is as well as it was).
+pub(crate) fn let_go_since(was: &ValidProject, now: &ValidProject) -> String {
+    let names = crate::following::let_go(was, now);
+    let line = crate::following::said_let_go(&names, "the clip, the mask or the track it followed is gone");
+    let new = now.clips.iter().filter_map(|c| {
+        let why = new(was, now, c)?;
+        Some(format!("“{}” on {}: {why}.", clip_name(now, c), c.track))
+    });
+    line.into_iter().chain(first_of(new.collect(), 1)).collect::<Vec<_>>().join(" ")
+}
+
 /// Something that lost its place in what an export draws.
 #[derive(Clone)]
 pub(crate) struct Left {
@@ -154,17 +206,24 @@ pub(crate) struct Left {
 fn all_left(p: &Project, frames: (i64, i64)) -> Vec<Left> {
     let mut out: Vec<Left> = Vec::new();
     splice_engine::maps::each_seen(p, frames, &mut |seq, c, frames| {
-        for Said { says, dated, when } in said(seq, c, frames) {
-            let at = times(seq, &when).filter(|_| !dated).map(|t| format!(" ({t})")).unwrap_or_default();
-            let line = format!("“{}” on {}: {says}{at}.", clip_name(seq, c), c.track);
-            let when: Vec<_> = when.iter().map(|w| [w.0.ticks(), w.1.ticks()]).collect();
-            let is = serde_json::json!([p.name, seq.name, c.id, says, when]).to_string();
-            if !out.iter().any(|l| l.is == is) {
-                out.push(Left { line, is });
+        for l in lefts(p, seq, c, frames) {
+            if !out.iter().any(|o| o.is == l.is) {
+                out.push(l);
             }
         }
     });
     out
+}
+
+/// What these frames of clip `c` of `seq`, a sequence of `p`'s, lost.
+fn lefts(p: &Project, seq: &Project, c: &Clip, frames: (i64, i64)) -> impl Iterator<Item = Left> {
+    said(seq, c, frames).into_iter().map(|Said { says, dated, when }| {
+        let at = times(seq, &when).filter(|_| !dated).map(|t| format!(" ({t})")).unwrap_or_default();
+        let line = format!("“{}” on {}: {says}{at}.", clip_name(seq, c), c.track);
+        let when: Vec<_> = when.iter().map(|w| [w.0.ticks(), w.1.ticks()]).collect();
+        let is = serde_json::json!([p.name, seq.name, c.id, says, when]).to_string();
+        Left { line, is }
+    })
 }
 
 /// The same, as the user reads it.

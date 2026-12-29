@@ -1244,7 +1244,7 @@ pub fn pin_at(clip: &Clip, local: f64) -> Option<[[f64; 2]; 4]> {
 /// What of a clip follows another's track, with a notice when that is gone or not there now.
 fn follows(project: &Project, clip: &Clip, time: Time, notices: &mut Vec<Notice>) -> Vec<crate::follow::FollowPlan> {
     crate::follow::plans(project, clip, time, &mut |why| {
-        notices.push(Notice { clip: Some(clip.id.clone()), kind: NoticeKind::Warning(why.into()) });
+        notices.push(Notice { clip: Some(clip.id.clone()), kind: NoticeKind::Adrift(why.into()) });
     })
 }
 
@@ -1256,7 +1256,7 @@ fn scene(
     notices: &mut Vec<Notice>,
 ) -> Option<Box<crate::scene::ScenePlan>> {
     let (plan, says) = crate::scene::plan(project, clip, time);
-    let tell = |why: &str| Notice { clip: Some(clip.id.clone()), kind: NoticeKind::Warning(why.into()) };
+    let tell = |why: &str| Notice { clip: Some(clip.id.clone()), kind: NoticeKind::Adrift(why.into()) };
     notices.extend(says.map(tell));
     plan.map(Box::new)
 }
@@ -1265,7 +1265,7 @@ fn scene(
 fn pin(clip: &Clip, local: f64, rate: FrameRate, notices: &mut Vec<Notice>) -> Option<[[f64; 2]; 4]> {
     let at = pin_at(clip, local)?;
     let mut tell = |why: &str| {
-        notices.push(Notice { clip: Some(clip.id.clone()), kind: NoticeKind::Warning(why.into()) });
+        notices.push(Notice { clip: Some(clip.id.clone()), kind: NoticeKind::Adrift(why.into()) });
     };
     if splice_model::pin::onto(&at).is_none() {
         tell(crate::scene::FOLDED);

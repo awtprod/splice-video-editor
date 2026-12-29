@@ -804,7 +804,7 @@ pub fn drawn_from(report: &FrameReport) -> Drawn {
         .notices
         .iter()
         .filter_map(|n| match &n.kind {
-            NoticeKind::Warning(w) if n.clip.is_some() => Some(w.clone()),
+            NoticeKind::Warning(w) | NoticeKind::Adrift(w) if n.clip.is_some() => Some(w.clone()),
             _ => None,
         })
         .collect();

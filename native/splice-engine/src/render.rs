@@ -237,34 +237,37 @@ fn nest_key(
         stamp: Stamper<'_>,
         unstamped: &std::cell::Cell<bool>,
     ) {
-        for l in plan.layers() {
-            match &l.content {
-                Content::Video { media, .. } | Content::Still { media, .. } => match seq.media_by_id(media) {
-                    Some(m) => {
-                        // The media item as it is, its input LUT as a digest of its content (not
-                        // its samples, which would be formatted on every frame).
-                        let mut item: splice_model::schema::Media = (**m).clone();
-                        let lut = item.input_lut.take().map(|l| crate::colour::lut_digest(&l));
-                        // The file's stamp: a file overwritten in place (its path, name and item
-                        // unchanged) draws its new pictures, not a cached nest frame of the old.
-                        let path = resolve(m);
-                        let stamp = path.as_deref().map(|p| {
-                            let s = stamp(p);
-                            // A file that cannot be stamped is never served from the cache.
-                            if s.is_none() {
-                                unstamped.set(true);
-                            }
-                            s
-                        });
-                        format!(
-                            "{path:?}|{stamp:?}|{:?}|{:?}|{item:?}|{lut:?}",
-                            color_interpretation(m),
-                            forced_interpretation(m)
-                        )
-                        .hash(h);
+        let file = |media: &splice_model::MediaId, h: &mut H| match seq.media_by_id(media) {
+            Some(m) => {
+                // The media item as it is, its input LUT as a digest of its content (not
+                // its samples, which would be formatted on every frame).
+                let mut item: splice_model::schema::Media = (**m).clone();
+                let lut = item.input_lut.take().map(|l| crate::colour::lut_digest(&l));
+                // The file's stamp: a file overwritten in place (its path, name and item
+                // unchanged) draws its new pictures, not a cached nest frame of the old.
+                let path = resolve(m);
+                let stamp = path.as_deref().map(|p| {
+                    let s = stamp(p);
+                    // A file that cannot be stamped is never served from the cache.
+                    if s.is_none() {
+                        unstamped.set(true);
                     }
-                    None => format!("missing {media:?}").hash(h),
-                },
+                    s
+                });
+                format!(
+                    "{path:?}|{stamp:?}|{:?}|{:?}|{item:?}|{lut:?}",
+                    color_interpretation(m),
+                    forced_interpretation(m)
+                )
+                .hash(h);
+            }
+            None => format!("missing {media:?}").hash(h),
+        };
+        for l in plan.layers() {
+            // (What a layer goes along with says where it is, and need not be drawn itself.)
+            l.goes_by().iter().for_each(|t| file(t.media, h));
+            match &l.content {
+                Content::Video { media, .. } | Content::Still { media, .. } => file(media, h),
                 Content::Nested { media, plan } => {
                     if let Some(c) = seq.media_by_id(media).and_then(|m| m.nested_project.as_deref()) {
                         "nest".hash(h);
@@ -1124,7 +1127,7 @@ impl Engine {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             key.hash(&mut h);
             stabilised_layers(plan, &mut |id| ready(id).hash(&mut h));
-            crate::maps::inside(plan, &mut |id| self.maps.as_ref().and_then(|m| m.state(id)).hash(&mut h));
+            crate::maps::inside_of(plan, &mut |id| self.maps.as_ref().and_then(|m| m.state(id)).hash(&mut h));
             // What the monitor draws and the export does not: smaller pictures, the matte and
             // selection views, and a stabilised clip drawn as shot (with a notice) where the
             // export refuses.
@@ -1139,7 +1142,7 @@ impl Engine {
         // changed since the nest frame was drawn): a stabilised nest is drawn again, not reused.
         let mut stabilised = false;
         stabilised_layers(plan, &mut |_| stabilised = true);
-        crate::maps::inside(plan, &mut |_| stabilised = true);
+        crate::maps::inside_of(plan, &mut |_| stabilised = true);
         let cacheable = !(stabilised && self.drawing == Strictness::Export) && !unstamped.get() && !self.standing_in;
         if let Some(hit) = if cacheable { self.nests.get(key) } else { None } {
             report.sources.extend(prefix(&hit.sources));
@@ -1151,11 +1154,9 @@ impl Engine {
         }
         let mut sub = FrameReport { frame: plan.frame, ..Default::default() };
         let failures = self.raw.failures;
-        let mut plan = std::borrow::Cow::Borrowed(plan);
-        if plan.layers().any(|l| !l.follows.is_empty()) {
-            self.go_along(child, plan.to_mut(), &mut sub)?;
-        }
-        let plan = &*plan;
+        let mut plan = plan.clone();
+        self.go_along(child, &mut plan, &mut sub)?;
+        let plan = &plan;
         let mut pictures: Vec<Option<Picture>> = Vec::new();
         for l in plan.layers() {
             let p = self.picture(gpu, child, plan, l, strict, &mut sub)?;
@@ -1844,7 +1845,9 @@ impl Engine {
     }
 
     /// Puts what goes along with another clip's track where that is ([`crate::follow`]), before any
-    /// of it is drawn; its masks are moved when its own picture is known.
+    /// of it is drawn; its masks are moved when its own picture is known. (Every plan that is drawn comes
+    /// through here, a nested sequence's too, and what there is to do is asked nowhere else: to draw such
+    /// a layer without it is to draw it flat, or standing still, and to say nothing.)
     fn go_along(&mut self, seq: &Project, plan: &mut FramePlan, report: &mut FrameReport) -> Result<()> {
         let frame = (plan.width, plan.height);
         for l in plan.layers_mut() {
@@ -3406,8 +3409,8 @@ fn stabilised_layers(plan: &FramePlan, f: &mut dyn FnMut(&str)) {
         if let Some(s) = l.fx.as_ref().and_then(|x| x.stabilize.as_ref()) {
             f(&s.analysis);
         }
-        for t in l.follows.iter().map(|x| &x.thing) {
-            t.stabilize.iter().for_each(|s| f(&s.analysis));
+        for s in l.goes_by().iter().filter_map(|t| t.stabilize) {
+            f(&s.analysis);
         }
         if let Content::Nested { plan, .. } = &l.content {
             stabilised_layers(plan, f);

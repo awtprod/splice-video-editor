@@ -541,6 +541,10 @@ impl SpliceApp {
             matches!(&cmd, Command::Follow(_) | Command::Camera(_) | Command::Action(Action::Undo | Action::Redo));
         let (was, generation, nests) = (self.doc.project().clone(), self.generation, self.doc.nests.len());
         let r = self.run_command(cmd);
+        if (generation, nests) != (self.generation, self.doc.nests.len()) {
+            self.timeline.marks.noted = None;
+        }
+        self.correct_note();
         if r.is_ok() && !asked && (generation, nests) == (self.generation, self.doc.nests.len()) {
             self.tell_let_go(&was);
         }
@@ -557,22 +561,39 @@ impl SpliceApp {
         if ValidProject::ptr_eq(was, now) {
             return;
         }
-        let names = crate::following::let_go(was, now);
-        let why = "the clip, the mask or the track it followed is gone";
-        let line = crate::following::said_let_go(&names, why);
-        let new = now.clips.iter().filter_map(|c| {
-            let why = crate::standing::new(was, now, c)?;
-            Some(format!("“{}” on {}: {why}.", crate::agent::tools::clip_name(now, c), c.track))
-        });
-        let lines: Vec<String> = line.into_iter().chain(crate::following::first_of(new.collect(), 1)).collect();
-        if lines.is_empty() {
+        let line = crate::standing::let_go_since(was, now);
+        if line.is_empty() {
             return;
         }
-        let line = lines.join(" ");
+        self.timeline.marks.noted =
+            Some(crate::standing::Noted { was: was.clone(), seen: now.clone(), line: line.clone() });
         match self.status.as_mut().filter(|s| !s.error && s.at.elapsed().as_secs() < 1) {
             Some(s) if s.text.contains(&line) => {}
             Some(s) => s.text = format!("{} {line}", s.text),
             None => self.notify(line),
+        }
+    }
+
+    /// What the status line says that an edit lost is taken back, or put right, when a later edit has made it
+    /// untrue (corners that crossed on the way to their places).
+    fn correct_note(&mut self) {
+        let now = self.doc.project();
+        let Some(n) = self.timeline.marks.noted.as_mut().filter(|n| !ValidProject::ptr_eq(&n.seen, now)) else {
+            return;
+        };
+        n.seen = now.clone();
+        let line = crate::standing::let_go_since(&n.was, now);
+        if line == n.line {
+            return;
+        }
+        let old = std::mem::replace(&mut n.line, line.clone());
+        match self.status.as_mut().filter(|s| s.text.contains(&old)) {
+            Some(s) => s.text = s.text.replace(&old, &line).trim().to_string(),
+            None => self.timeline.marks.noted = None,
+        }
+        self.status = self.status.take().filter(|s| !s.text.is_empty());
+        if line.is_empty() {
+            self.timeline.marks.noted = None;
         }
     }
 

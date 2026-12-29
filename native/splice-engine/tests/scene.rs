@@ -2,6 +2,8 @@
 //! worked out here.
 
 mod common;
+#[path = "common/nested.rs"]
+mod nested;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,7 +11,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use splice_engine::plan::{Content, FramePlan, Strictness, plan_frame};
 use splice_engine::scene::{ABOVE, AWAY, BENT, FOLDED, GONE, UNKNOWN, folded, footage_maps, lost, lost_within, rests};
-use splice_engine::stabilize::{self, Motion, Store};
+use splice_engine::stabilize::{self, Motion, Stabilizer, Store};
 use splice_engine::{Engine, EngineOptions, track};
 use splice_model::camera::{Camera, Path, Placed, Point, Points, Shot};
 use splice_model::edit::Ids;
@@ -168,11 +170,7 @@ fn red(e: &mut Engine, gpu: &Gpu, p: &Project, frame: i64, by: u32, strict: Stri
         sy += v * ((i as u32 / w) as f64 + 0.5);
     }
     let k = f64::from(by);
-    let text = |n: splice_engine::Notice| match n.kind {
-        splice_engine::NoticeKind::Warning(w) => w,
-        other => format!("{other:?}"),
-    };
-    ([n * k * k, k * sx / n.max(1e-9), k * sy / n.max(1e-9)], r.notices.into_iter().map(text).collect())
+    ([n * k * k, k * sx / n.max(1e-9), k * sy / n.max(1e-9)], r.notices.into_iter().map(|n| n.kind.text()).collect())
 }
 
 #[track_caller]
@@ -360,16 +358,12 @@ fn pinned_corners_are_where_they_were_put() {
     assert!(!empty[0] && empty[12] && !empty[23]);
 }
 
-/// Where the footage is, asked of the project and not of a frame that was drawn: the same as where a
-/// small thing is drawn, however the footage is shown.
-#[test]
-fn where_the_footage_is_needs_no_frame_drawn() {
-    let Some(gpu) = common::gpu() else { return };
-    let set = Set::new("scene-asked");
-    let store = Store::new(set.dir.join("store"));
-    let id = "0123456789abcdef0123456789abcdef";
+const STEADY: &str = "0123456789abcdef0123456789abcdef";
+
+/// An analysis of the film that says it was shaken.
+fn shaken(set: &Set) -> Motion {
     let shake = |i: usize| if i % 2 == 1 { [9.0, -6.0, 0.02] } else { [-8.0, 5.0, -0.02] };
-    let motion = Motion {
+    Motion {
         version: stabilize::VERSION,
         file: stabilize::FileIdentity::of(&set.film).unwrap(),
         width: FILM.0 as u32,
@@ -380,8 +374,110 @@ fn where_the_footage_is_needs_no_frame_drawn() {
         steps: (0..FRAMES).map(|i| if i == 0 { [0.0; 3] } else { shake(i) }).collect(),
         tripod: vec![[0.0; 3]; FRAMES],
         shake: 1.0,
+    }
+}
+
+/// A sequence with something in a scene, or pinned, that another sequence plays: the same picture.
+#[test]
+fn it_is_the_same_picture_in_a_nested_sequence() {
+    let Some(gpu) = common::gpu() else { return };
+    let set = Set::new("scene-nested");
+    Store::new(set.dir.join("store")).save(STEADY, &shaken(&set)).unwrap();
+    let options = EngineOptions { stabilize_store: Some(set.dir.join("store")), ..Default::default() };
+    let mut e = Engine::new(&gpu, options);
+    let steady = json!({"effects": {"stabilize": {"analysis": STEADY, "smoothing": 12, "zoom": 15}}});
+    let pin = splice_model::pin::Pin { x1: Some(12.0), y1: Some(20.0), x3: Some(-10.0), ..Default::default() };
+    let mask = json!({"masks": [{"shape": "ellipse", "x": 45, "y": 50, "width": 30, "height": 20}]});
+    let mask: splice_model::schema::Effects = serde_json::from_value(mask).unwrap();
+    let small = json!({"transform": {"scale": 60, "x": 10, "y": -5}});
+    type Own<'a> = &'a dyn Fn(&mut Clip);
+    let table: [(&str, Value, Own, Own); 6] = [
+        ("stands in a scene", json!({}), &|_| (), &|c| c.placed = None),
+        ("in the scene of small footage", small, &|_| (), &|c| c.placed = None),
+        ("in the scene of stabilised footage", steady, &|_| (), &|c| c.placed = None),
+        ("masked, in a scene", json!({}), &|c| c.effects = Some(mask.clone()), &|c| c.placed = None),
+        ("pinned", json!({}), &|c| (c.placed, c.corner_pin) = (None, Some(pin.clone())), &|c| c.corner_pin = None),
+        ("pinned, in a scene", json!({}), &|c| c.corner_pin = Some(pin.clone()), &|c| c.placed = None),
+    ];
+    for (what, film, own, without) in table {
+        let mut p = set.project(film, stands());
+        change(&mut p, "t", own);
+        let mut flat = p.clone();
+        change(&mut flat, "t", without);
+        nested::is_the_same(&mut e, &gpu, (&p, &flat), what);
+    }
+}
+
+/// A nested sequence's picture that was kept is drawn again when the footage of a scene changes, which
+/// need not be drawn itself: its file, and what it is stabilised by.
+#[test]
+fn a_kept_picture_is_not_shown_when_the_footage_has_changed() {
+    let Some(gpu) = common::gpu() else { return };
+    let set = Set::new("scene-kept");
+    let options = EngineOptions { stabilize_store: Some(set.dir.join("store")), ..Default::default() };
+    let mut e = Engine::new(&gpu, options);
+    let analyse = |s: std::sync::Arc<Stabilizer>| {
+        // (About the frame that is looked at.)
+        let id = s.start(&set.film, 1.2, 1.5).expect("starts");
+        assert!(matches!(s.wait(&id), stabilize::Status::Done { .. }));
+        id
     };
-    store.save(id, &motion).unwrap();
+    // (The same film has the same analysis in every store.)
+    let id = analyse(Stabilizer::new(Store::new(set.dir.join("other"))));
+    let own = e.stabilizer().expect("it has a store");
+    let steady = json!({"enabled": false, "effects": {"stabilize": {"analysis": id, "smoothing": 12, "zoom": 15}}});
+    let p = nested::nest(&set.project(steady, stands()));
+    let mut look = |strict| nested::drawn(&mut e, &gpu, &p, 20, strict);
+    let (raw, said) = look(Strictness::Monitor);
+    assert!(said.len() == 1 && said[0].contains(stabilize::MISSING), "{said:?}");
+    assert_eq!(look(Strictness::Monitor), (raw.clone(), said));
+    assert_eq!(analyse(own), id);
+    let (still, said) = look(Strictness::Monitor);
+    assert!(said.is_empty(), "{said:?}");
+    // Another film in its place: that has no camera.
+    let black = format!("color=black:s={}x{}:r=24:d=4", FILM.0, FILM.1);
+    tm::ffmpeg(&["-y", "-f", "lavfi", "-i", &black, "-c:v", "ffv1", set.film.to_str().unwrap()]);
+    let (flat, said) = look(Strictness::Monitor);
+    assert!(said.iter().any(|s| s.contains(splice_engine::camera::OTHER_FILE)), "{said:?}");
+    assert!(nested::apart(&flat, &still) > 0.5);
+}
+
+/// What draws a thing in a scene is made before it is reached: no frame of it waits.
+#[test]
+fn it_is_drawn_at_once_when_it_is_reached() {
+    use splice_engine::{Shape, Walk};
+    let Some(gpu) = common::gpu() else { return };
+    let set = Set::new("scene-ahead");
+    let p = set.project(json!({}), stands());
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    e.set_waits(false);
+    for file in [set.film.clone(), set.dir.join("bar.png")] {
+        let options = splice_media::VideoOptions { hw: splice_media::HwPreference::Software, ..Default::default() };
+        let first = splice_media::VideoDecoder::open(&file, &options).unwrap().seek_frame(0).unwrap();
+        e.know(&file, Shape::of(&first));
+    }
+    for (what, p) in [("in it", p.clone()), ("nested", nested::nest(&p))] {
+        let p = ValidProject::check(p).unwrap();
+        let mut walk = Walk::default();
+        walk.follow(&p, Time::ZERO, ((W as u32, H as u32), 0));
+        while walk.step(&mut e, &gpu) {}
+        while gpu.pipelines().1 > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let r = e.render_frame(&gpu, &p, 5, W as u32, H as u32, Strictness::Monitor);
+        assert!(r.is_ok(), "{what}: {}", r.err().map(|e| e.to_string()).unwrap_or_default());
+    }
+}
+
+/// Where the footage is, asked of the project and not of a frame that was drawn: the same as where a
+/// small thing is drawn, however the footage is shown.
+#[test]
+fn where_the_footage_is_needs_no_frame_drawn() {
+    let Some(gpu) = common::gpu() else { return };
+    let set = Set::new("scene-asked");
+    let store = Store::new(set.dir.join("store"));
+    let id = STEADY;
+    store.save(id, &shaken(&set)).unwrap();
     let options = EngineOptions { stabilize_store: Some(set.dir.join("store")), ..Default::default() };
     let mut e = Engine::new(&gpu, options);
     let find = |m: &splice_model::schema::Media| m.path.as_ref().map(PathBuf::from);

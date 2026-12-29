@@ -113,7 +113,8 @@ fn covers((o, w): (&LayerPlan, &SecondaryPlan), (l, s): (&LayerPlan, &SecondaryP
     let follows = |l: &LayerPlan, id: u8| {
         let t = l.tracks.iter().find(|t| t.target == Target::Window(id));
         let map = l.maps.iter().find(|m| m.target == Target::Window(id));
-        (t.map(|t| (t.file.clone(), t.place, t.scale, t.rotation)), map.cloned().map(|m| (m.id, m.take)))
+        let along = l.follows.iter().find(|f| f.what.is_some_and(|w| w.0 == Target::Window(id))).cloned();
+        (t.map(|t| (t.file.clone(), t.place, t.scale, t.rotation)), map.cloned().map(|m| (m.id, m.take)), along)
     };
     let (a, b) = (&w.drawn, &s.drawn);
     let all = a.qualifier.is_none() && a.window.is_none() && !a.invert;

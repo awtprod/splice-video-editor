@@ -195,7 +195,7 @@ fn placed(h: &App, id: &ClipId) -> Placed {
 fn marks(h: &App, id: &ClipId) -> Vec<String> {
     let a = h.state();
     let own = a.timeline.notices.get(id).cloned().into_iter().flatten();
-    let found = splice_app::standing::Marks::default().get(a.doc.project(), &clip(h, id));
+    let found = splice_app::standing::Marks::default().get(a.doc.project(), &Arc::new(clip(h, id)));
     own.chain(found.iter().cloned()).collect()
 }
 
@@ -1365,4 +1365,86 @@ fn the_list_looks_into_angles_and_dissolves() {
     // (In the sequence's own time.)
     assert!(asked.len() == 1 && asked[0].contains("from 01:00:01:00 to 01:00:01:08"), "{asked:?}");
     assert_eq!(asks(&h, (0, 24)), Vec::<String>::new());
+}
+
+/// A nest is marked for what lost its place in what it shows of the sequence, and for nothing else.
+#[test]
+fn a_nest_is_marked_for_what_is_lost_in_it() {
+    let _one = serial();
+    let Some((mut h, _dir, [film, title])) = opened("camera-nest-mark", dark, true) else { return };
+    let place = json!({ "clip": title, "scene": film, "at": 0, "x": 50, "y": 50, "stands": "facing" });
+    tool(&mut h, "place_in_scene", place).unwrap();
+    run(&mut h, Command::Select(vec![film.clone(), title.clone()], SelectMode::Replace));
+    run(&mut h, Command::Nest("Inner".into()));
+    (0..3).for_each(|_| h.step());
+    let p = h.state().doc.project().clone();
+    let nest = p.clips.iter().find(|c| c.kind == ClipKind::Video).unwrap().id.clone();
+    assert_eq!(marks(&h, &nest), Vec::<String>::new(), "all is well in it");
+    // What is done to the sequence inside.
+    let inside = |h: &mut App, f: &dyn Fn(&mut splice_model::Project)| {
+        change(h, |p| {
+            let i = p.media.iter().position(|m| m.nested_project.is_some()).unwrap();
+            let mut m = (*p.media[i]).clone();
+            f(m.nested_project.as_mut().unwrap());
+            p.media[i] = Arc::new(m);
+        });
+        (0..3).for_each(|_| h.step());
+    };
+    // Its footage ends half way.
+    inside(&mut h, &|p| of(p, &film).duration = time(24));
+    let said = marks(&h, &nest);
+    let want = format!("In “Inner”: “Here” on V4: {AWAY} (from 01:00:01:00 to 01:00:02:00).");
+    assert_eq!(said, [want]);
+    // (As the timeline has it, which keeps it.)
+    let kept = |h: &mut App| {
+        let p = h.state().doc.project().clone();
+        let c = p.clip(&nest).unwrap().clone();
+        h.state_mut().timeline.marks.get(&p, &c).to_vec()
+    };
+    assert_eq!(kept(&mut h), said);
+    // Moved it is the same; a part that does not show it is not marked; nor is a nest that is well again.
+    change(&mut h, |p| of(p, &nest).start = time(10));
+    assert_eq!((marks(&h, &nest), kept(&mut h)), (said.clone(), said.clone()));
+    change(&mut h, |p| of(p, &nest).duration = time(20));
+    assert_eq!((marks(&h, &nest), kept(&mut h)), (vec![], vec![]));
+    run(&mut h, Command::Action(Action::Undo));
+    assert_eq!(kept(&mut h), said);
+    inside(&mut h, &|p| of(p, &film).duration = time(48));
+    assert_eq!((marks(&h, &nest), kept(&mut h)), (vec![], vec![]));
+}
+
+/// Corners that cross on the way to their places: the status line says so while they do.
+#[test]
+fn what_was_so_on_the_way_is_not_said_at_the_end() {
+    let _one = serial();
+    let Some((mut h, _dir, [_, title])) = opened("camera-on-the-way", dark, false) else { return };
+    let put = |h: &mut App, corners: [[f64; 2]; 4]| {
+        let mut fx = splice_app::effects::ClipFx::of(&clip(h, &title));
+        let of = |i: usize| {
+            let [u, v] = splice_model::pin::CORNERS[i];
+            [Some((corners[i][0] - u) * 100.0), Some((corners[i][1] - v) * 100.0)]
+        };
+        let [[x1, y1], [x2, y2], [x3, y3], [x4, y4]] = std::array::from_fn(of);
+        fx.pin = Some(splice_model::pin::Pin { x1, y1, x2, y2, x3, y3, x4, y4, ..Default::default() });
+        run(h, Command::SetFx(title.clone(), Box::new(fx)));
+    };
+    let (whole, sign) =
+        ([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], [[0.8, 0.8], [0.95, 0.8], [0.95, 0.95], [0.8, 0.95]]);
+    let on_the_way = |n: usize| std::array::from_fn(|i| if i < n { sign[i] } else { whole[i] });
+    put(&mut h, [[1.2, 1.2], whole[1], whole[2], whole[3]]);
+    assert!(says(&h).contains("cross each other"), "{}", says(&h));
+    put(&mut h, on_the_way(4));
+    assert!(!says(&h).contains("cross"), "{}", says(&h));
+    // Undone: neither. And what else the line says stays.
+    put(&mut h, [[1.2, 1.2], whole[1], whole[2], whole[3]]);
+    assert!(says(&h).contains("cross each other"), "{}", says(&h));
+    let own = says(&h);
+    h.state_mut().status.as_mut().unwrap().text = format!("Something else. {own}");
+    change(&mut h, |p| of(p, &title).start = time(6));
+    run(&mut h, Command::Select(vec![title.clone()], SelectMode::Replace));
+    let moved = says(&h);
+    assert!(moved.starts_with("Something else.") && moved.contains("from 01:00:00:06") && moved != own, "{moved}");
+    run(&mut h, Command::Action(Action::Undo));
+    run(&mut h, Command::Action(Action::Undo));
+    assert!(!says(&h).contains("cross"), "{}", says(&h));
 }

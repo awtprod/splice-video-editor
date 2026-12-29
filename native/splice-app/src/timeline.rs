@@ -1654,9 +1654,17 @@ impl Inside {
     }
 }
 
+/// Whether one is the other but for its clips, as far as these are drawn by it.
+pub(crate) fn same_but_clips(a: &Project, b: &Project) -> bool {
+    a.frame_rate == b.frame_rate
+        && a.track_state == b.track_state
+        && a.media.len() == b.media.len()
+        && a.media.iter().zip(&b.media).all(|(a, b)| std::sync::Arc::ptr_eq(a, b))
+}
+
 /// Whether clip `c` is as it was in `of`, if elsewhere: the same is said of it, and of all in it.
 /// (Clips of one frame rate, which begin on its frames.)
-fn as_before(of: &std::sync::Arc<Clip>, c: &std::sync::Arc<Clip>) -> bool {
+pub(crate) fn as_before(of: &std::sync::Arc<Clip>, c: &std::sync::Arc<Clip>) -> bool {
     std::sync::Arc::ptr_eq(of, c)
         || of == c
         || (of.start != c.start && Clip { start: c.start, ..Clip::clone(of) } == **c)
@@ -1664,16 +1672,11 @@ fn as_before(of: &std::sync::Arc<Clip>, c: &std::sync::Arc<Clip>) -> bool {
 
 /// Adds what `notices` say to `notes`, each once.
 fn tell(notices: Vec<splice_engine::Notice>, notes: &mut Vec<String>) {
-    use splice_engine::{follow, scene};
     for n in notices {
         let text = match n.kind {
-            // (The clip is planned without the one it follows or stands in, and at one frame: the
-            // [`crate::standing::Marks`] know.)
-            splice_engine::NoticeKind::Warning(w)
-                if [follow::GONE, scene::GONE, scene::FOLDED, scene::STILL].contains(&w.as_str()) =>
-            {
-                continue;
-            }
+            // (The clip is planned without the one it follows or stands in, and at one frame, inside a nest
+            // too: the [`crate::standing::Marks`] know.)
+            splice_engine::NoticeKind::Adrift(_) => continue,
             splice_engine::NoticeKind::NotRenderedYet(what) => format!("{what}: not rendered yet"),
             other => other.text(),
         };
@@ -1686,12 +1689,7 @@ fn tell(notices: Vec<splice_engine::Notice>, notes: &mut Vec<String>) {
 impl Notices {
     /// Forgets what a changed project makes wrong for clips that did not change themselves.
     fn refresh(&mut self, p: &Project) {
-        let same = self.bare.as_ref().is_some_and(|b| {
-            b.frame_rate == p.frame_rate
-                && b.track_state == p.track_state
-                && b.media.len() == p.media.len()
-                && b.media.iter().zip(&p.media).all(|(a, b)| std::sync::Arc::ptr_eq(a, b))
-        });
+        let same = self.bare.as_ref().is_some_and(|b| same_but_clips(b, p));
         if !same || self.held.len() > KEPT_NOTICES.max(2 * p.clips.len()) {
             self.held.clear();
             self.begun = None;
