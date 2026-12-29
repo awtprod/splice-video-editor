@@ -414,6 +414,46 @@ fn an_interrupted_decoder_fails_fast_and_is_not_reused() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A read-ahead that is closed gives its decoder back to the pool, and is slow to end after that (a
+/// busy machine). The decoder is somebody else's by then: it is not told to stop.
+#[test]
+fn a_decoder_that_was_given_back_is_not_interrupted() {
+    struct SlowToEnd(Option<splice_media::PooledDecoder>);
+    impl std::ops::Deref for SlowToEnd {
+        type Target = VideoDecoder;
+        fn deref(&self) -> &VideoDecoder {
+            self.0.as_ref().unwrap()
+        }
+    }
+    impl std::ops::DerefMut for SlowToEnd {
+        fn deref_mut(&mut self) -> &mut VideoDecoder {
+            self.0.as_mut().unwrap()
+        }
+    }
+    impl Drop for SlowToEnd {
+        fn drop(&mut self) {
+            drop(self.0.take());
+            std::thread::sleep(Duration::from_millis(400));
+        }
+    }
+    let dir = tm::scratch("given-back");
+    let codec = ["-c:v", "prores_ks", "-pix_fmt", "yuv422p10le"];
+    let file = tm::numbered(
+        &dir.join("g.mov"),
+        &tm::Numbered { rate: "25", seconds: 1.0, codec: &codec, ..Default::default() },
+    );
+    let pool = DecoderPool::new(PoolConfig::default());
+    let decoder = SlowToEnd(Some(pool.checkout(&file).unwrap()));
+    let ra = ReadAhead::new(decoder, SourceId::for_path(&file).unwrap(), FrameCache::new(1 << 20), 2).unwrap();
+    let g = ra.seek(3);
+    exact(&ra.wait(g, 3, WAIT).expect("a picture"), 3, "before");
+    drop(ra);
+    let mut next = pool.checkout(&file).unwrap();
+    assert_eq!(pool.stats().reuses, 1, "the same decoder");
+    exact(&next.seek_frame(7).expect("the next to use it gets pictures"), 7, "after");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A clip replaced at the same path is never served from the old version's decoder or index:
 /// not by reuse of an idle decoder, not by the pool's shared index, not after `clear_idle`
 /// (review: the pool kept answering 70 frames for a 59-frame replacement).
