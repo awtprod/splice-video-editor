@@ -30,9 +30,9 @@ use crate::maps::{
 };
 
 /// What works it out, and the version of that, of how its edge is laid and of what is remembered on the way
-/// ([`Beside`]: nothing else says which a file of it is): with another one, all maps are made anew.
-const BY: &str = "EdgeTAM";
-pub(crate) const VERSION: u32 = 2;
+/// ([`Beside`]: nothing else says which a file of it is): with another one, all maps are out of date and are made
+/// anew.
+pub(crate) const MAKER: (&str, u32) = ("EdgeTAM", 2);
 /// The longer side of a map at most, samples.
 const LONGEST: u32 = 1920;
 /// Pictures looked at side by side.
@@ -81,7 +81,7 @@ pub trait Finder: Send + Sync {
 
 /// The map that `clicks` on `file` make.
 pub fn about(clicks: &[Click], file: &Content) -> About {
-    About::new(Of::Subject(clicks), BY, VERSION, file)
+    About::now(Of::Subject(clicks), file)
 }
 
 /// Why nothing can be followed from `clicks`, for the user.

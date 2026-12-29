@@ -435,7 +435,7 @@ impl SpliceApp {
         Ok(())
     }
 
-    /// What an export of these frames would show though it was to be hidden, which the user has not agreed to.
+    /// Where an export of these frames may show something hidden, which the user has not agreed to.
     /// They are told of it now.
     pub(crate) fn tell_lost(&mut self, p: &Project, frames: (i64, i64)) -> Vec<engine::Uncovered> {
         let lost = engine::uncovered(p, &self.shared_maps(), frames);
@@ -443,7 +443,17 @@ impl SpliceApp {
         lost
     }
 
-    /// The user agrees that an export of these frames shows what was to be hidden and was lost there: what they
+    /// What the row of the render queue's export `i` says of them is what the user was told, if it is still so.
+    pub(crate) fn told_in_row(&mut self, i: usize) {
+        let job = &self.queue.jobs[i];
+        let (Some((p, frames)), Some(said)) = (job.drawn(), job.why().map(str::to_owned)) else { return };
+        let lost = engine::uncovered(&p, &self.shared_maps(), frames);
+        if !lost.is_empty() && said.contains(&engine::told(&lost)) {
+            self.subject.told.extend(lost.iter().flat_map(told));
+        }
+    }
+
+    /// The user agrees that an export of these frames may show what is hidden, as a thing was lost there: what they
     /// were told of, and no other frame ([`Self::tell_lost`]). It is kept with the map.
     pub(crate) fn agree_lost(&mut self, p: &Project, frames: (i64, i64)) -> Result<(), String> {
         let maps = self.shared_maps();

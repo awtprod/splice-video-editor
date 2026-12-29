@@ -396,7 +396,8 @@ fn where_a_thing_was_not_found_is_kept_with_the_map() {
     assert_eq!(ready(&q, all), Ok(()));
     let e = ready(&two, all).unwrap_err();
     assert!(e.contains("press Analyze") && !e.contains("was not found"), "{e}");
-    // The same through a window that blurs, and one that blurs everything else.
+    // The same through a window that blurs, and one that blurs everything else: that is not on the list of what is
+    // harmless.
     let window = |invert: bool| {
         let s = json!([{"id": 1, "window": mask(&q), "correction": {"blur": 3}}]);
         let mut c = (*q.clips[0]).clone();
@@ -408,7 +409,7 @@ fn where_a_thing_was_not_found_is_kept_with_the_map() {
         p
     };
     said("agreed-").iter().for_each(|p| std::fs::remove_file(p).unwrap());
-    assert_eq!([false, true].map(|i| uncovered(&window(i), &f.maps, all).len()), [1, 0]);
+    assert_eq!([false, true].map(|i| uncovered(&window(i), &f.maps, all).len()), [1, 1]);
     // A correction before that: frames of before it are taken over, these are made again.
     clicks.push(click(4, true, 2));
     f.follow(&f.project(0.0, 2.0, &clicks), &clicks).unwrap();

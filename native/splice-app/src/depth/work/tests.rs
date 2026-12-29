@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use splice_engine::maps::{Content, Kind, Making, Of};
+use splice_engine::maps::{Content, Making, Of};
 use splice_model::migrate::{ImportOptions, import_reference};
 use splice_testmedia::{self as tm, Moving, moving};
 
@@ -115,7 +115,7 @@ impl Lab {
     fn new(name: &str, path: impl FnOnce(&Path) -> PathBuf) -> Lab {
         let dir = tm::scratch(name);
         let path = path(&dir);
-        let of = About::new(Of::Depth, "test", Kind::Depth.version(), &Content::of(&path).unwrap());
+        let of = About::now(Of::Depth, &Content::of(&path).unwrap());
         Lab { maps: Maps::new(dir.join("maps")), of, path, dir, seen: Arc::default(), sizes: Arc::default() }
     }
 

@@ -31,8 +31,6 @@ mod work;
 
 pub(crate) use work::takes;
 
-/// What the analysis is called in a map's description.
-const BY: &str = "depth-anything-v2-small";
 /// So long what was looked up of a map is good, where nothing else says that it changed.
 const AGAIN: Duration = Duration::from_secs(1);
 const OUTSIDE: &str = "Click inside the clip's picture.";
@@ -180,7 +178,7 @@ pub(crate) fn maker(app: &mut SpliceApp, a: Asked) -> Result<(About, Work), Stri
 }
 
 fn about(a: &Asked) -> About {
-    About::new(Of::Depth, BY, Kind::Depth.version(), &a.file)
+    About::now(Of::Depth, &a.file)
 }
 
 fn open(folder: &Path) -> Result<Depth, String> {

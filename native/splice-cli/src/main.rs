@@ -64,7 +64,7 @@ const USAGE: &str = "usage:
   splice raw develop <dng> <out.rgb48> [--settings JSON] [--defaults JSON] [--format ID] [--scale 1|2|4|8] [--cpu] [--json]
   splice raw bench <dng> [--frames N] [--scale 1|2|4|8] [--settings JSON]
 options: --sequence ID, --media-root DIR, --blend signal|linear, --json, --report FILE
---lost-agreed: export also the frames where a magic mask lost what it is to hide, which is seen in them (without it such an export is refused, and names them)";
+--lost-agreed: export also the frames where a magic mask lost its thing and something hidden may be seen (without it such an export is refused, and names them)";
 
 struct Fail(u8, String);
 
@@ -495,6 +495,12 @@ fn render_frame(args: &Args) -> Result<ExitCode, Fail> {
         |drawn| splice_engine::title::waiting(&drawn.2.notices),
         || splice_engine::fonts::fonts().wait(splice_engine::title::EXPORT_WAIT).is_some(),
     )?;
+    if let Some(maps) = engine.maps() {
+        let lost = splice_engine::subject::uncovered(seq, maps, (frame, frame + 1));
+        if !lost.is_empty() {
+            eprintln!("warning: {}", splice_engine::subject::told(&lost));
+        }
+    }
     let out = Path::new(out);
     let ext = out.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {

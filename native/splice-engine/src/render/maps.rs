@@ -114,7 +114,7 @@ impl Engine {
         let id = plan.id.as_ref();
         let state = match crate::maps::whose(&maps, id.map(String::as_str), plan.of(), file) {
             Ok(()) => State::Whole,
-            Err(State::OutOfDate) => State::OutOfDate,
+            Err(old @ (State::OutOfDate | State::OtherVersion)) => old,
             Err(why) => return (None, why),
         };
         let Some(id) = id else { return (None, State::Missing) };
@@ -144,6 +144,11 @@ impl Engine {
         let file = File::of(path).ok()?;
         self.mapped.files.insert(path.to_path_buf(), (stamp, file.clone()));
         Some(file)
+    }
+
+    /// The store it reads maps from.
+    pub fn maps(&self) -> Option<&crate::maps::Maps> {
+        self.maps.as_deref()
     }
 
     /// An error for an export of timeline frames `first` to `stop` that needs what was not worked out,

@@ -736,6 +736,15 @@ fn an_export_that_would_show_what_is_hidden_is_refused_unless_told_to() {
     assert!(done && frames(&out) == 20, "{err}");
     let (done, err) = export(&["--lost-agreed"]);
     assert!(done && frames(&out) == 25, "{err}");
+    // One picture is written all the same, with a word of it.
+    for (at, lost) in [("f:22", true), ("f:3", false)] {
+        let png = dir.join(format!("{lost}.png"));
+        let o = splice(&["render-frame", &s(&p), &s(&png), "--at", at, "--media-root", &s(&dir)]);
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(o.status.success() && png.exists(), "{err}");
+        let said = err.contains("warning: ") && err.contains("was not found in one frame (01:00:00:22)");
+        assert_eq!(said, lost, "{err}");
+    }
     // It was said to this one export.
     assert!(!export(&[]).0);
     let o = splice(&["export"]);

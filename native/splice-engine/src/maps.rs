@@ -131,21 +131,13 @@ impl Kind {
         }
     }
 
-    /// Counts up when the same picture gives something else: what was made before then is made anew.
-    pub fn version(self) -> u32 {
+    /// What makes it, and the version that has now. The version counts up when the same picture gives
+    /// something else: a map of another version, or of another maker, is out of date.
+    pub fn maker(self) -> (&'static str, u32) {
         match self {
             // (Of `splice_models::depth`, and of the application's work with it.)
-            Kind::Depth => 1,
-            Kind::Subject => crate::subject::VERSION,
-        }
-    }
-
-    /// What a map that is out of date was made before.
-    pub fn before(self) -> &'static str {
-        match self {
-            // (Nothing that a depth mask says changes its map.)
-            Kind::Depth => "this version of Splice",
-            Kind::Subject => "the mask was changed",
+            Kind::Depth => ("depth-anything-v2-small", 1),
+            Kind::Subject => crate::subject::MAKER,
         }
     }
 
@@ -225,7 +217,13 @@ pub struct About {
 }
 
 impl About {
-    /// The map that `by` makes of `file` for a mask that asks for `of`.
+    /// The map that is made now of `file` for a mask that asks for `of`.
+    pub fn now(of: Of, file: &Content) -> About {
+        let (by, version) = of.kind().maker();
+        About::new(of, by, version, file)
+    }
+
+    /// The one that `by` made.
     pub fn new(of: Of, by: &str, by_version: u32, file: &Content) -> About {
         let (by, settings, file) = (by.into(), of.settings(), file.name());
         About { version: VERSION, kind: of.kind(), by, by_version, settings, file }
@@ -233,7 +231,12 @@ impl About {
 
     /// Whether it was made from what a mask asks for now.
     pub fn is_for(&self, of: Of) -> bool {
-        self.kind == of.kind() && self.by_version == of.kind().version() && self.settings == of.settings()
+        self.kind == of.kind() && self.settings == of.settings()
+    }
+
+    /// Whether something else, or another version of it, makes such maps now.
+    fn is_outdated(&self) -> bool {
+        (self.by.as_str(), self.by_version) != self.kind.maker()
     }
 
     /// The map's name in the store.
@@ -1103,9 +1106,11 @@ pub enum State {
     Missing,
     /// Nobody has clicked on anything yet.
     Unclicked,
-    /// It was made before the mask was changed (a subject's clicks), or by a Splice that made it otherwise: the monitor shows it, and
+    /// It was made before the mask was changed (a subject's clicks): the monitor shows it, and
     /// nothing else takes it for the mask's.
     OutOfDate,
+    /// What made it is another version now: it is shown as one that is out of date is.
+    OtherVersion,
     /// It is of another file.
     OtherFile,
     /// There is no picture to work on.
@@ -1123,12 +1128,8 @@ impl State {
                 return Some("its magic mask has nothing to go by: click on the person or thing in the picture".into());
             }
             State::Missing | State::Lacking(_) => "is not worked out for all of it",
-            State::OutOfDate => {
-                return Some(format!(
-                    "the {what} its mask uses was worked out before {}: press {button} in the mask's settings",
-                    kind.before()
-                ));
-            }
+            State::OutOfDate => "was worked out before the mask was changed",
+            State::OtherVersion => "was worked out by another version of Splice",
             State::OtherFile => "was worked out from another file",
         };
         Some(format!("the {what} its mask uses {why}: press {button} in the mask's settings"))
@@ -1138,7 +1139,7 @@ impl State {
     pub(crate) fn meanwhile(self) -> &'static str {
         match self {
             State::Whole | State::Never => "",
-            State::OutOfDate => ". Until then the old one is shown",
+            State::OutOfDate | State::OtherVersion => ". Until then the old one is shown",
             _ => ". Until then the mask selects nothing",
         }
     }
@@ -1153,7 +1154,11 @@ pub(crate) fn whose(maps: &Maps, id: Option<&str>, of: Of, file: Option<&Content
     if file.is_some_and(|f| !about.is_of(f)) {
         return Err(State::OtherFile);
     }
-    if about.is_for(of) { Ok(()) } else { Err(State::OutOfDate) }
+    match () {
+        () if !about.is_for(of) => Err(State::OutOfDate),
+        () if about.is_outdated() => Err(State::OtherVersion),
+        () => Ok(()),
+    }
 }
 
 /// How `mask` of `clip` stands. `file`: what the clip's file is (`None`: it is not there to ask).
@@ -1251,7 +1256,7 @@ pub(crate) fn lacks(
 }
 
 /// The masks of a clip that something is drawn with and that read a map.
-fn needed(c: &Clip) -> impl Iterator<Item = &Mask> {
+pub(crate) fn needed(c: &Clip) -> impl Iterator<Item = &Mask> {
     let bypassed = c.color.as_ref().is_some_and(|c| c.grade.as_ref().is_some_and(|g| g.bypass == Some(true)));
     let looks = !bypassed || crate::secondary::hides(c);
     let windows = splice_model::secondary::list(c).iter().filter(move |s| looks && s.is_on());

@@ -26,7 +26,7 @@ fn of(kind: Kind) -> Of<'static> {
 }
 
 fn about(kind: Kind) -> About {
-    About::new(of(kind), "test", kind.version(), &file(1))
+    About::now(of(kind), &file(1))
 }
 
 fn span(n: u64) -> Span {
@@ -199,7 +199,7 @@ fn a_map_is_for_the_clicks_it_was_made_from() {
         ..Default::default()
     };
     let one = mask(model::SUBJECT, &[click(50.0)]);
-    let about = About::new(Of::asked(&one).unwrap(), "test", Kind::Subject.version(), &file(1));
+    let about = About::now(Of::asked(&one).unwrap(), &file(1));
     assert!(about.is_for(Of::asked(&one).unwrap()));
     let c = click(50.0);
     let others = [
@@ -213,7 +213,7 @@ fn a_map_is_for_the_clicks_it_was_made_from() {
     ];
     for other in others {
         assert!(!about.is_for(Of::Subject(&other)), "{other:?}");
-        assert_ne!(About::new(Of::Subject(&other), "test", Kind::Subject.version(), &file(1)).id(), about.id());
+        assert_ne!(About::now(Of::Subject(&other), &file(1)).id(), about.id());
     }
     assert!(!about.is_for(Of::Depth) && Of::asked(&mask("ellipse", &[])).is_none());
 }
@@ -561,7 +561,9 @@ fn a_wrong_picture_is_not_put_there() {
 }
 
 fn wait<T>(what: impl Fn() -> Option<T>) -> T {
-    for _ in 0..2000 {
+    // (The thread has the lowest priority, and one that panics writes its backtrace first: 12 s in CI.)
+    let began = std::time::Instant::now();
+    while began.elapsed() < std::time::Duration::from_secs(120) {
         if let Some(t) = what() {
             return t;
         }
@@ -602,25 +604,6 @@ fn a_making_is_stopped_cancelled_and_waits_for_an_export() {
     assert_eq!(wait(|| m.take()), Err(CANCELLED.into()));
     let m = Making::start(|_| panic!("on purpose")).unwrap();
     assert!(wait(|| m.take()).unwrap_err().contains("unexpectedly"));
-}
-
-/// What was made by a Splice that made it otherwise is out of date: shown, and not exported.
-#[test]
-fn a_map_of_another_version_is_out_of_date() {
-    for kind in [Kind::Depth, Kind::Subject] {
-        let folder = Folder::new(&format!("maps-version-{}", kind.name()));
-        let maps = Maps::new(&folder.0);
-        for (version, want) in [(kind.version(), Ok(())), (kind.version() + 1, Err(State::OutOfDate))] {
-            let about = About::new(of(kind), "test", version, &file(1));
-            maps.write(&about)
-                .unwrap()
-                .put(0, span(0), &if kind == Kind::Depth { depth(0) } else { subject(0) })
-                .unwrap();
-            assert_eq!(whose(&maps, Some(&about.id()), of(kind), Some(&file(1))), want, "{kind:?} {version}");
-        }
-    }
-    let said = |kind| State::OutOfDate.says(kind).unwrap();
-    assert!(said(Kind::Depth).contains("before this version of Splice: press Analyze"), "{}", said(Kind::Depth));
 }
 
 /// Frames that belong together are there all at once or not at all, and go with the run they are of.

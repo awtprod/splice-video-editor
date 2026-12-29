@@ -53,7 +53,7 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 
 fn maker(_: Kind) -> Maker {
     |_: &mut SpliceApp, a: Asked| {
-        let about = About::new(Of::Depth, "test", Kind::Depth.version(), &a.file);
+        let about = About::now(Of::Depth, &a.file);
         let of = about.clone();
         let work: Work = Box::new(move |c| {
             let mut frames = Frames::open(&a.path, 160)?;
