@@ -167,10 +167,12 @@ fn nothing_to_go_by(p: &Project, clip: &ClipId) -> Result<(), String> {
     })
 }
 
-/// A click at a place of a frame the assistant was shown, and that frame.
-fn click(app: &SpliceApp, clip: &ClipId, c: &Value) -> Result<(Click, InFrame), String> {
+/// The frame the assistant was shown at `at` (seconds, or none: the playhead's), and where `clip` was in it.
+/// Whatever takes a place from the assistant, for a mask of any shape, turns it with this
+/// ([`InFrame::picture`]).
+pub(super) fn shown(app: &SpliceApp, clip: &ClipId, at: &Value) -> Result<InFrame, String> {
     let p = app.doc.project();
-    let t = time_of(p, &c["at"])?.unwrap_or(app.doc.editor.time);
+    let t = time_of(p, at)?.unwrap_or(app.doc.editor.time);
     if let Some(c) = p.clip(clip).filter(|c| t < c.start || t >= c.end()) {
         let (a, b) = (c.start.as_secs_f64(), c.end().as_secs_f64());
         return Err(format!("The clip is on the timeline from {a:.2} to {b:.2} s: click then."));
@@ -179,14 +181,23 @@ fn click(app: &SpliceApp, clip: &ClipId, c: &Value) -> Result<(Click, InFrame), 
     let frame = p.frame_rate.frame_floor(t);
     let seen = app.subject.seen.lock().unwrap_or_else(|e| e.into_inner());
     let there = seen.iter().filter(|s| s.clip == *clip && (s.frame - frame).abs() <= 1);
-    let there = there.min_by_key(|s| (s.frame - frame).abs()).cloned().ok_or_else(|| {
+    there.min_by_key(|s| (s.frame - frame).abs()).cloned().ok_or_else(|| {
         format!("Look at {:.3} s first: x and y are counted in the frame you were shown.", t.as_secs_f64())
-    })?;
+    })
+}
+
+/// What is said of a place where the clip's picture is not.
+pub(super) fn beside(x: f64, y: f64) -> String {
+    format!("The clip's picture is not at x {x}, y {y} of that frame.")
+}
+
+/// A click at a place of a frame the assistant was shown, and that frame.
+fn click(app: &SpliceApp, clip: &ClipId, c: &Value) -> Result<(Click, InFrame), String> {
+    let there = shown(app, clip, &c["at"])?;
     let of = |k: &str| c[k].as_f64().unwrap_or_default();
     let object = c["thing"].as_u64().unwrap_or(1).clamp(1, 4) as u8 - 1;
     let click = there.click((of("x"), of("y")), c["leave_out"] != true, object);
-    let beside = || format!("The clip's picture is not at x {}, y {} of that frame.", of("x"), of("y"));
-    Ok((click.ok_or_else(beside)?, there))
+    Ok((click.ok_or_else(|| beside(of("x"), of("y")))?, there))
 }
 
 /// What came of the last call, once it is there; and whether it is still being worked on.

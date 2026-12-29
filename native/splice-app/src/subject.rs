@@ -589,8 +589,9 @@ impl SpliceApp {
         splice_engine::maps::Shows::of(p, &c.id).ok()?.0.times(Some((frame, frame + 1))).next()
     }
 
-    /// Where the picture of the clip's file is on the monitor.
-    fn file_map(&self, clip: &ClipId, rect: Rect) -> Option<PictureMap> {
+    /// Where the picture of the clip's file is on the monitor: there clicks go through, and what is laid over
+    /// it, for a mask of any shape.
+    pub(crate) fn file_map(&self, clip: &ClipId, rect: Rect) -> Option<PictureMap> {
         PictureMap::of_file(&self.program.renderer.placement(clip)?, rect)
     }
 
