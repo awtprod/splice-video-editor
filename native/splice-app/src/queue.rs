@@ -14,6 +14,8 @@
 //!   ([`SpliceApp::noise_awaited`]); its copy of the project is told what was found.
 //! * What it would hear as it was recorded, because its separated sound is not worked out, is said before a
 //!   job is started again, of its own project ([`SpliceApp::names_not_ready`]).
+//! * What a magic mask was to hide and has lost is asked about before a file is begun, also of a job that is
+//!   started again: its row has the answer then ([`Job::asks`]).
 //! * A job that has rendered nothing new for [`STALL`] says so (it may still be working).
 //! * What is not finished is kept over a crash, the system ending the session, and Quit unless the
 //!   user drops it there ([`crate::kept_queue`]): it is listed at the next start, and starts when
@@ -26,6 +28,7 @@ use std::time::Duration;
 
 use egui::{RichText, Ui};
 use splice_audio::parts::Heard;
+use splice_engine::subject::LIKE_THIS;
 use splice_model::edit::session;
 use splice_model::schema::{Clip, Project};
 use splice_model::{ClipId, ValidProject};
@@ -106,6 +109,11 @@ impl Job {
             let range = range.ok().filter(|_| self.settings.delivery().is_some());
             range.and_then(|r| splice_audio::parts::heard(&self.project, r).ok()).unwrap_or_default()
         })
+    }
+
+    /// Whether nothing holds it up but a question ([`LIKE_THIS`]), when it was last tried.
+    fn asks(&self) -> bool {
+        (self.failed() || self.state == State::Kept) && self.why().is_some_and(|w| w.ends_with(LIKE_THIS))
     }
 
     /// Whether it can be put in line (again).
@@ -581,6 +589,8 @@ impl SpliceApp {
             Stop,
             Remove,
             Retry(bool),
+            /// Once more, and what was to be hidden and was lost is seen.
+            LikeThis,
             Reveal,
             Separate,
         }
@@ -668,12 +678,16 @@ impl SpliceApp {
                 }
                 ui.horizontal(|ui| {
                     let mut button = |ui: &mut Ui, text: &str, a: Act| {
-                        let on = not_ready[i].1 || !matches!(a, Act::Retry(_));
+                        let on = not_ready[i].1 || !matches!(a, Act::Retry(_) | Act::LikeThis);
                         if ui.add_enabled(on, egui::Button::new(text)).clicked() {
                             act = Some((i, a));
                         }
                     };
                     match &job.state {
+                        _ if job.asks() => {
+                            button(ui, "Export like this", Act::LikeThis);
+                            button(ui, "Remove", Act::Remove);
+                        }
                         State::Kept => {
                             button(ui, "Start", Act::Retry(false));
                             button(ui, "Remove", Act::Remove);
@@ -711,6 +725,20 @@ impl SpliceApp {
             Act::Retry(replace) => {
                 if let Err(e) = self.retry(i, replace) {
                     self.notify_error(format!("Export: {e}"));
+                }
+            }
+            Act::LikeThis => {
+                // The yes is to what the row says; if that has changed, the row says what it is now.
+                match self.agree_row(i).and_then(|()| self.job_maps_ready(i, false)) {
+                    Ok(()) => {
+                        if let Err(e) = self.retry(i, false) {
+                            self.notify_error(format!("Export: {e}"));
+                        }
+                    }
+                    Err(why) => match &mut self.queue.jobs[i] {
+                        Job { state: State::Failed(said, _), .. } => *said = why,
+                        job => job.earlier = Some(why),
+                    },
                 }
             }
             Act::Separate => self.pending.push(Command::Separate(Do::WorkQueued(self.queue.jobs[i].id))),

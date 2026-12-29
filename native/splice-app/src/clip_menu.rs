@@ -47,6 +47,7 @@ pub const SECTIONS: &[Section] = &[
     SpliceApp::normalise_section,
     SpliceApp::separate_section,
     SpliceApp::input_section,
+    SpliceApp::subject_section,
 ];
 
 /// The open menu: where, and why each edit is not possible.

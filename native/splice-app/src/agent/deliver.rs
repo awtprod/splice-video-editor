@@ -95,6 +95,7 @@ pub fn tools() -> Vec<Tool> {
                     ),
                     ("true_peak", number(-9.0, 0.0, "Its peaks' limit, dBTP; -1 unless given.")),
                     ("burn_captions", flag("Make the captions part of the picture.")),
+                    ("lost_agreed", flag("Asked about frames where a magic mask lost what it hides, the user agreed.")),
                     (
                         "as_recorded",
                         flag(
@@ -134,6 +135,7 @@ pub fn tools() -> Vec<Tool> {
                         ),
                     ),
                     ("as_recorded", flag("As in export_video.")),
+                    ("lost_agreed", flag("As in export_video.")),
                 ],
                 &["action"],
             ),
@@ -150,6 +152,15 @@ pub fn tools() -> Vec<Tool> {
             },
         },
     ]
+}
+
+/// What a yes to `lost_agreed` is to.
+const LOST_TOO: &str = "also where a magic mask lost its thing and something hidden may be seen";
+
+/// The same with the clips and the frames of what an export draws. The user is told of them so.
+pub(super) fn lost_too(app: &mut SpliceApp, drawn: Option<(splice_model::ValidProject, (i64, i64))>) -> Option<String> {
+    let lost = drawn.map(|(p, frames)| app.tell_lost(&p, frames)).filter(|l| !l.is_empty())?;
+    Some(format!(", {LOST_TOO}. {}", one_line(&splice_engine::subject::told(&lost))))
 }
 
 /// What the user is told of an export: everything that was chosen, so that a yes is to that.
@@ -181,6 +192,9 @@ fn named(a: &Value) -> String {
     }
     if a["as_recorded"] == true {
         parts.push("sound that is not separated yet as it was recorded".into());
+    }
+    if a["lost_agreed"] == true {
+        parts.push(LOST_TOO.into());
     }
     let pictures = a["format"].as_str().and_then(crate::export::pictures).is_some();
     let to = match (a["path"].is_string(), pictures) {
@@ -279,6 +293,7 @@ pub(super) fn settings(app: &SpliceApp, a: &Value) -> Result<ExportSettings, Str
     s.loudness = a["loudness"].as_f64();
     s.ceiling = a["true_peak"].as_f64().or(s.ceiling);
     s.burn_captions = a["burn_captions"] == true;
+    s.lost = a["lost_agreed"] == true;
     let kind = |k: &Value| if k == "vtt" { CaptionFile::Vtt } else { CaptionFile::Srt };
     s.caption_files = a["caption_files"].as_array().into_iter().flatten().map(kind).collect();
     Ok(s)
@@ -439,8 +454,15 @@ pub(crate) fn about_kept(app: &SpliceApp, a: &Value) -> bool {
 }
 
 /// The question for a call to render_queue: every file or folder it is about, and what becomes of it.
-pub(super) fn queue_question(app: &SpliceApp, a: &Value) -> Option<String> {
+pub(super) fn queue_question(app: &mut SpliceApp, a: &Value) -> Option<String> {
     let meant = meant_of(app, a);
+    let lost = if a["lost_agreed"] == true && matches!(a["action"].as_str(), Some("start" | "retry")) {
+        let drawn: Vec<_> = app.queue.jobs.iter().filter(|j| meant.contains(&j.id)).map(|j| j.drawn()).collect();
+        drawn.into_iter().filter_map(|d| lost_too(app, d)).collect()
+    } else {
+        String::new()
+    };
+    let app = &*app;
     let at = |j: &Job| {
         let of = one_line(&j.project().name);
         let left = if j.state == State::Kept {
@@ -468,10 +490,11 @@ pub(super) fn queue_question(app: &SpliceApp, a: &Value) -> Option<String> {
             }
         }
         "separate" => format!("Work out the separated sound of the export of {all}"),
-        _ if a["as_recorded"] == true => {
-            format!("Export {all}, with sound that is not separated yet as it was recorded")
+        _ => {
+            let recorded = ", with sound that is not separated yet as it was recorded";
+            let recorded = if a["as_recorded"] == true { recorded } else { "" };
+            format!("Export {all}{recorded}{lost}")
         }
-        _ => format!("Export {all}"),
     })
 }
 
@@ -527,7 +550,7 @@ fn render_queue(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
             }
             _ => {
                 let lacks = a["as_recorded"] != true && !app.job_not_ready(&app.queue.jobs[i]).is_empty();
-                let maps = app.job_maps_ready(i);
+                let maps = app.job_maps_ready(i, a["lost_agreed"] == true);
                 let done = match lacks {
                     true => Err(and_maps(LACKS_PARTS.into(), maps)),
                     false => maps.map_err(|e| format!("Not started: {e}")).and_then(|()| app.retry(i, false)),

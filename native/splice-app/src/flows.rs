@@ -518,6 +518,7 @@ impl SpliceApp {
                             .clicked();
                         if now || later {
                             s.queue = later;
+                            s.lost = false;
                             s.replace = None;
                             s.caption_replace.clear();
                             s.caption_keep.clear();
@@ -527,6 +528,11 @@ impl SpliceApp {
                             && ui.add_enabled(known, egui::Button::new("Replace")).clicked()
                         {
                             s.replace = s.asked.clone();
+                            retry = true;
+                        }
+                        let lost = error.as_ref().is_some_and(|e| e.ends_with(splice_engine::subject::LIKE_THIS));
+                        if lost && ui.add_enabled(known, egui::Button::new("Export like this")).clicked() {
+                            s.lost = true;
                             retry = true;
                         }
                         if retry {

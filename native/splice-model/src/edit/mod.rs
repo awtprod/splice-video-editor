@@ -11,6 +11,7 @@
 //! handle check, in that order. [`session::Editor`] keeps the history for undo and redo.
 
 pub mod attributes;
+pub mod behind;
 pub mod caption_style;
 pub mod captions;
 pub mod checks;

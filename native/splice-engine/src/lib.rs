@@ -35,6 +35,7 @@ mod render;
 pub mod roll;
 pub mod secondary;
 pub mod stabilize;
+pub mod subject;
 pub mod sweep;
 mod text;
 pub mod title;
@@ -221,6 +222,9 @@ pub struct EngineOptions {
     /// `None`: the engine reads `<media_root>/.effects/maps`. (Without either, a mask that needs it
     /// selects nothing, and an export refuses.)
     pub maps: Option<std::sync::Arc<crate::maps::Maps>>,
+    /// An export is made though a magic mask lost its thing and something hidden may be seen. Without it it
+    /// asks, and is refused, unless the user agreed to that ([`crate::subject::uncovered`]).
+    pub lost_too: bool,
     /// How [`Engine::render`] turns the composite into light for a monitor (blending on the
     /// signal): the camera curve undone (scene light, the default), or a BT.1886 display's
     /// light (gamma 2.4), the SDR viewing rule an editor's monitor and a display conversion of
@@ -254,6 +258,7 @@ impl Default for EngineOptions {
             stabilize_store: None,
             stabilizer: None,
             maps: None,
+            lost_too: false,
             monitor: MonitorLight::Scene,
         }
     }
@@ -274,6 +279,7 @@ impl std::fmt::Debug for EngineOptions {
             .field("stabilize_store", &self.stabilize_store)
             .field("stabilizer", &self.stabilizer.is_some())
             .field("maps", &self.maps.is_some())
+            .field("lost_too", &self.lost_too)
             .field("monitor", &self.monitor)
             .finish()
     }

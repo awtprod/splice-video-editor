@@ -309,10 +309,12 @@ impl SpliceApp {
         let look = load(&self.looks_folder(), name)?;
         let mut color = look.color;
         color.lut = look.lut.map(grade::shared);
+        let before = self.doc.project().clone();
         // (What comes out of hiding with the old grade is said last, and stays.)
         if !self.put_grade(ids, &GradeCopy { color: Some(color), keys: look.keys }, None)? {
             self.notify(format!("Put the look {name} on."));
         }
+        self.note_unclicked(&before);
         Ok(())
     }
 

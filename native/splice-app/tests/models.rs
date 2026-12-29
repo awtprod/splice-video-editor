@@ -201,7 +201,14 @@ fn a_yes_is_for_what_was_asked_and_two_fetches_follow_each_other() {
     let second = told(&stand, 0, 1).0;
     assert!(second.contains("not there any more") && second.contains("Call this again"), "{second}");
     assert!(!h.state().models.busy());
-    assert_eq!(nobody.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock, "nothing was asked for");
+    // (Others may knock: there are programs that ask every open port for its first page. A fetch wants the model.)
+    while let Ok((s, _)) = nobody.accept() {
+        s.set_nonblocking(false).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut asked = String::new();
+        let _ = BufReader::new(s).read_line(&mut asked);
+        assert!(!asked.starts_with("GET /model"), "nothing was asked for: {asked}");
+    }
 
     let size = named("voice").unwrap().size() as usize;
     h.state_mut().models.fetches_from = Some(serve(vec![7; size], &Arc::new(AtomicBool::new(true))));

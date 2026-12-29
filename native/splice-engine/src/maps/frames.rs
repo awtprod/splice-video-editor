@@ -50,6 +50,17 @@ impl Upright {
         (x, if self.mirrored { h - 1 - y } else { y })
     }
 
+    /// Where a place of the stored picture is in the upright one (fractions of width and height).
+    pub fn place(self, (x, y): (f32, f32)) -> (f32, f32) {
+        let y = if self.mirrored { 1.0 - y } else { y };
+        match self.quarters {
+            0 => (x, y),
+            1 => (y, 1.0 - x),
+            2 => (1.0 - x, 1.0 - y),
+            _ => (1.0 - y, x),
+        }
+    }
+
     /// A stored picture, upright.
     pub fn turned(self, p: &Rgb) -> Rgb {
         let (width, height) = self.size((p.width, p.height));

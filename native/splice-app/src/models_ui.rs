@@ -183,6 +183,7 @@ impl SpliceApp {
                 if self.models.fetching.as_ref().is_some_and(|f| f.pack.id == id) {
                     return Err(format!("“{}” is being fetched. Stop that first.", pack.name));
                 }
+                self.subject.let_go();
                 let gone = pack.remove(&self.models.folder);
                 self.models.look();
                 gone?;

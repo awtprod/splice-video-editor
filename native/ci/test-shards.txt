@@ -30,14 +30,14 @@ splice-app: transitions slow_shaders raw_proxies system_clipboard queue assistan
 splice-app: key_repeat keymap_file keys_off_clip multicam_listening relink_nests timeline_cancel timeline_group_move timeline_range_export timeline_slip_reverse subclips
 
 [app-4]
-splice-app: tracking following maps separate models mcp
+splice-app: tracking following maps separate subject models mcp
 
 [engine-1]
 splice-engine: unit examples ahead balance captions colour colour_tables effects engine finish finish_bench input_color looks nest_multicam passages pictures
 splice-engine: playback proxies raw raw_colour raw_proxies raw_vendor review secondaries secondaries_bench shared_luts title_reference title_waiting titles tone
 
 [engine-2]
-splice-engine: tracking tracking_films tracking_bench follow maps roll sweeps denoise denoise_ahead
+splice-engine: tracking tracking_films tracking_bench follow maps maps_random subject roll sweeps denoise denoise_ahead
 
 [render-raw]
 splice-render splice-raw splice-braw splice-braw-standin splice-cli splice-audio splice-media splice-player splice-testmedia

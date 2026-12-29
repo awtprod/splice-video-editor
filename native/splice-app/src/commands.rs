@@ -17,6 +17,7 @@ use splice_model::{ClipId, FrameRate, MediaId, ModelError, Time, ValidProject};
 use crate::app::{Focus, SpliceApp, Tool};
 use crate::document::Document;
 use crate::keymap::Action;
+use crate::subject::SubjectEdit;
 
 /// How a click changes the clip selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -249,6 +250,8 @@ pub enum Command {
     Track(crate::tracking::TrackEdit),
     /// Work out what a mask made from the picture reads, stop that, or delete all of it.
     Map(crate::maps_ui::MapEdit),
+    /// The magic mask: its clicks, and what is made of it.
+    Subject(SubjectEdit),
     /// Go along with a track of another clip, or no more.
     Follow(crate::following::FollowEdit),
     CopyGrade(ClipId),
@@ -795,7 +798,9 @@ impl SpliceApp {
                 if ids.is_empty() {
                     return Err("Select clips to delete.".into());
                 }
+                let before = self.doc.project().clone();
                 self.edit(|p, c, i| ops::delete_clips(p, &ids, ripple, c, i))?;
+                self.note_untitled(&before);
             }
             Command::TrackLock(t, on) => self.track_state(t, TrackPatch { locked: Some(on), ..Default::default() })?,
             Command::TrackSync(t, on) => {
@@ -910,6 +915,7 @@ impl SpliceApp {
             Command::CancelAnalysis(id) => self.cancel_analysis(&id)?,
             Command::Track(e) => self.track_edit(e)?,
             Command::Map(e) => self.map_edit(e)?,
+            Command::Subject(e) => self.subject_edit(e)?,
             Command::Follow(e) => self.follow_edit(e)?,
             Command::AutoColour(id) => self.auto_colour(&id)?,
             Command::MatchColour { clip, to } => self.match_colour(&clip, &to)?,
@@ -928,7 +934,9 @@ impl SpliceApp {
             Command::Paste(a, others) => self.paste(a, others)?,
             Command::PasteGrade(ids) => {
                 let (g, footage) = self.colour.clipboard.clone().ok_or("Copy a grade first.")?;
+                let before = self.doc.project().clone();
                 let _ = self.put_grade(ids, &g, footage)?;
+                self.note_unclicked(&before);
             }
             Command::LoadLut(id, path) => {
                 let lut = crate::grade::shared(crate::grade::read_cube(&path)?);
@@ -1285,6 +1293,9 @@ impl SpliceApp {
                 self.select(ids, SelectMode::Replace);
             }
             // (Escape puts an eyedropper away before anything else.)
+            Action::Deselect if self.subject.in_hand().is_some() => {
+                self.run(Command::Subject(SubjectEdit::Tool(None)))?
+            }
             Action::Deselect if self.secondary_picking().is_some() => self.secondaries.picking = None,
             Action::Deselect if self.raw_picking().is_some() => self.raw.picking = None,
             Action::Deselect => self.select(Vec::new(), SelectMode::Replace),

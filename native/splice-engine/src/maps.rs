@@ -9,7 +9,9 @@
 //! `about.json` says what it is, and every run of an analysis has written its frames, one after
 //! the other, into a file of its own. A frame is there once all of it is: one that a crash cut off
 //! or that is damaged is not, for anybody who asks, and is made again (the newest good one of a
-//! frame is read). Nothing of it is in the project but the id.
+//! frame is read). With it stands what was not found in it. Nothing of it is in the project but the id.
+//! Files that end in `.kept` hold what else is known ([`beside`]): what a run needs to go on where it
+//! stopped, and which frames the user has said an export may show though a thing was not found there.
 //!
 //! **Whose it is.** A map is a mask's only while the mask still says what it was made from
 //! ([`Of`]: a subject's clicks). [`About`] is made from that and compared with it here, and nowhere
@@ -28,9 +30,11 @@
 //! **Depth** is in percent of the depth of the shot, 0 the nearest and 100 the farthest, and may go
 //! over either end, where a thing comes nearer than any was when the shot began ([`depth_value`]).
 
+mod beside;
 mod coverage;
 mod frames;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
@@ -48,6 +52,7 @@ use splice_model::track::Target;
 use splice_model::{Project, Time};
 pub use splice_models::Content;
 
+pub use beside::Beside;
 pub use coverage::{Take, coverage};
 pub use frames::{Frames, Rgb, Upright};
 
@@ -55,17 +60,24 @@ use crate::plan::{self, Pick};
 
 /// The format's version. (2: times in ticks.)
 const VERSION: u32 = 2;
+/// What makes maps, and the version each has now: a map it made with another one is out of date. (One that
+/// makes them no more stays here, with a version it never had.)
+const MAKERS: [(&str, u32); 1] = [crate::subject::MAKER];
 /// Where maps are kept beside the stabiliser's store, or under a media root.
 pub const STORE_DIR: &str = ".effects/maps";
 const ABOUT: &str = "about.json";
 /// What a file of frames ends with in its name.
 const FRAMES: &str = "frames";
+/// And a file of what lies beside them ([`Beside`]).
+const KEPT: &str = "kept";
 /// The widest and highest a map is.
 pub const LARGEST: u32 = splice_render::maps::LARGEST;
 /// What a frame's record begins with.
 const MARK: u32 = 0x4d_41_50_31;
 /// Bytes of a record before its picture.
 const HEAD: usize = 40;
+/// The bits of a frame's number in it.
+const NUMBER: u32 = 56;
 /// Files of frames in one map that are read at most.
 const RUNS: usize = 10_000;
 
@@ -203,6 +215,11 @@ impl About {
         self.kind == of.kind() && self.settings == of.settings()
     }
 
+    /// Whether what made it is another version now.
+    fn is_outdated(&self) -> bool {
+        MAKERS.iter().any(|(by, version)| *by == self.by && *version != self.by_version)
+    }
+
     /// The map's name in the store.
     pub fn id(&self) -> String {
         let sum = sha2::Sha256::digest(serde_json::to_string(self).expect("text and numbers"));
@@ -334,6 +351,8 @@ struct Place {
     size: (u32, u32),
     sum: u32,
     span: Span,
+    /// Which things were not found in it: bit n for the clicks' object n.
+    lost: u8,
     read: Read,
 }
 
@@ -538,6 +557,21 @@ impl Maps {
         })?
     }
 
+    /// The frames in which something was not found, each with what (bit n: the clicks' object n).
+    pub fn lost(&self, id: &str) -> BTreeMap<u64, u8> {
+        self.look(id, true, |k| k.lost()).unwrap_or_default()
+    }
+
+    /// What was not found in the frames of `times`, each given with a number of the caller's: that, the
+    /// file's frame, and which things.
+    pub fn lost_at(&self, id: &str, times: impl Iterator<Item = (i64, (Time, bool))>) -> Vec<(i64, u64, u8)> {
+        let (lost, spans) = self.look(id, true, |k| (k.lost(), k.spans())).unwrap_or_default();
+        if lost.is_empty() {
+            return Vec::new();
+        }
+        times.filter_map(|(f, t)| at(&spans, t).and_then(|n| Some((f, n, *lost.get(&n)?)))).collect()
+    }
+
     /// Begins or goes on with a map: its frames are put there one by one. (Two at once do no harm:
     /// each has a file of its own.)
     pub fn write(self: &Arc<Self>, about: &About) -> Result<Writer, String> {
@@ -584,7 +618,7 @@ impl Maps {
         for f in files(&folder) {
             let name = f.file_name();
             let name = name.to_string_lossy();
-            if name == ABOUT || name.ends_with(".part") || name.ends_with(FRAMES) {
+            if name == ABOUT || [".part", FRAMES, KEPT].iter().any(|e| name.ends_with(e)) {
                 std::fs::remove_file(f.path()).map_err(|e| format!("{}: {e}", f.path().display()))?;
             }
         }
@@ -635,11 +669,11 @@ fn crc(bytes: &[u8]) -> u32 {
     c.sum()
 }
 
-/// A record's head: mark, number, times, size, length and checksum of the picture; all little endian.
+/// A record's head: mark, number (its highest byte: what was not found), times, size, length and checksum of the picture; all little endian.
 /// The mark is written over these with their own checksum, so that a torn head is known for one.
-fn head(n: u64, span: Span, size: (u32, u32), packed: &[u8]) -> [u8; HEAD] {
+fn head(n: u64, span: Span, size: (u32, u32), packed: &[u8], lost: u8) -> [u8; HEAD] {
     let mut out = [0; HEAD];
-    out[4..12].copy_from_slice(&n.to_le_bytes());
+    out[4..12].copy_from_slice(&(n | u64::from(lost) << NUMBER).to_le_bytes());
     out[12..20].copy_from_slice(&span.from.ticks().to_le_bytes());
     out[20..28].copy_from_slice(&span.to.ticks().to_le_bytes());
     out[28..30].copy_from_slice(&(size.0 as u16).to_le_bytes());
@@ -663,9 +697,9 @@ fn unhead(b: &[u8; HEAD], run: &Arc<OsStr>, at: u64) -> Option<(u64, Place)> {
     let most = 2 * u64::from(size.0) * u64::from(size.1) + 100_000;
     let time = |i: usize| Time::from_ticks(long(i));
     let span = Span { from: time(12), to: time(20) };
-    let place = Place { run: run.clone(), at, len: word(32), size, sum: word(36), span, read: Read::Not };
-    (fair(size.0) && fair(size.1) && u64::from(place.len) <= most && span.from <= span.to)
-        .then_some((long(4) as u64, place))
+    let (n, lost) = (long(4) as u64 & ((1 << NUMBER) - 1), b[11]);
+    let place = Place { run: run.clone(), at, len: word(32), size, sum: word(36), span, lost, read: Read::Not };
+    (fair(size.0) && fair(size.1) && u64::from(place.len) <= most && span.from <= span.to).then_some((n, place))
 }
 
 /// Looks for frames in `folder`, behind what is known of its files: the files there are, and what is
@@ -737,6 +771,11 @@ impl Known {
         all
     }
 
+    fn lost(&self) -> BTreeMap<u64, u8> {
+        let one = |n: &u64| Some((*n, self.newest(*n)?.lost)).filter(|(_, lost)| *lost != 0);
+        self.frames.keys().filter_map(one).collect()
+    }
+
     fn drop_run(&mut self, run: &Arc<OsStr>) {
         self.runs.remove(run);
         self.frames.values_mut().for_each(|all| all.retain(|p| p.run != *run));
@@ -798,13 +837,19 @@ impl Writer {
 
     /// Puts frame `n` there, which the file shows at the times `span`.
     pub fn put(&mut self, n: u64, span: Span, map: &Map) -> Result<(), String> {
+        self.put_found(n, span, map, 0)
+    }
+
+    /// The same, with what was not found in it (bit n: the clicks' object n): in the frame's own record, so
+    /// that nobody has the one without the other.
+    pub fn put_found(&mut self, n: u64, span: Span, map: &Map, lost: u8) -> Result<(), String> {
         map.check()?;
         if map.kind() != self.about.kind {
             return Err("a map of another kind".into());
         }
         let failed = |e: std::io::Error| format!("What was worked out could not be kept: {e}");
         let packed = map.pack().map_err(failed)?;
-        let mut record = head(n, span, (map.width, map.height), &packed).to_vec();
+        let mut record = head(n, span, (map.width, map.height), &packed, lost).to_vec();
         record.extend_from_slice(&packed);
         // (Whole, or at the end of the file and not read: then nothing may come after it.)
         self.file.write_all(&record).map_err(failed)?;
@@ -870,11 +915,21 @@ impl Shows {
     /// The time of the file each timeline frame shows (`within`: only of these, the last not
     /// included), and whether the frame before it is meant.
     pub fn times(&self, within: Option<(i64, i64)>) -> impl Iterator<Item = (Time, bool)> {
+        self.frames(within).map(|f| f.1)
+    }
+
+    /// The same with the timeline frames' numbers.
+    pub fn frames(&self, within: Option<(i64, i64)>) -> impl Iterator<Item = (i64, (Time, bool))> {
         let mut frames = self.film.as_ref().map_or((0, 1), |s| s.frames);
         if let (Some((a, b)), Some(_)) = (within, &self.film) {
             frames = (frames.0.max(a), frames.1.min(b));
         }
-        (frames.0..frames.1).map(|f| self.film.as_ref().map_or((Time::ZERO, false), |s| s.source(f)))
+        (frames.0..frames.1).map(|f| (f, self.film.as_ref().map_or((Time::ZERO, false), |s| s.source(f))))
+    }
+
+    /// Whether it is a picture file: every frame of the clip shows the same.
+    pub fn is_still(&self) -> bool {
+        self.film.is_none()
     }
 
     /// The first and last times, seconds.
@@ -901,9 +956,13 @@ pub enum State {
     Lacking(usize),
     /// None is: it was never made, was deleted, or is on another computer.
     Missing,
+    /// Nobody has clicked on anything yet.
+    Unclicked,
     /// It was made before the mask was changed (a subject's clicks): the monitor shows it, and
     /// nothing else takes it for the mask's.
     OutOfDate,
+    /// What made it is another version now: it is shown as one that is out of date is.
+    OtherVersion,
     /// It is of another file.
     OtherFile,
     /// There is no picture to work on.
@@ -917,8 +976,12 @@ impl State {
         let why = match self {
             State::Whole => return None,
             State::Never => return Some(NO_PICTURE.into()),
+            State::Unclicked => {
+                return Some("its magic mask has nothing to go by: click on the person or thing in the picture".into());
+            }
             State::Missing | State::Lacking(_) => "is not worked out for all of it",
             State::OutOfDate => "was worked out before the mask was changed",
+            State::OtherVersion => "was worked out by another version of Splice",
             State::OtherFile => "was worked out from another file",
         };
         Some(format!("the {what} its mask uses {why}: press {button} in the mask's settings"))
@@ -928,7 +991,7 @@ impl State {
     pub(crate) fn meanwhile(self) -> &'static str {
         match self {
             State::Whole | State::Never => "",
-            State::OutOfDate => ". Until then the old one is shown",
+            State::OutOfDate | State::OtherVersion => ". Until then the old one is shown",
             _ => ". Until then the mask selects nothing",
         }
     }
@@ -936,11 +999,18 @@ impl State {
 
 /// Whether the map `id` is for `of` and of `file`. The one place where that is decided.
 pub(crate) fn whose(maps: &Maps, id: Option<&str>, of: Of, file: Option<&Content>) -> Result<(), State> {
+    if id.is_none() && matches!(of, Of::Subject([])) {
+        return Err(State::Unclicked);
+    }
     let about = id.and_then(|id| maps.about(id)).filter(|a| a.kind == of.kind()).ok_or(State::Missing)?;
     if file.is_some_and(|f| !about.is_of(f)) {
         return Err(State::OtherFile);
     }
-    if about.is_for(of) { Ok(()) } else { Err(State::OutOfDate) }
+    match () {
+        () if !about.is_for(of) => Err(State::OutOfDate),
+        () if about.is_outdated() => Err(State::OtherVersion),
+        () => Ok(()),
+    }
 }
 
 /// How `mask` of `clip` stands. `file`: what the clip's file is (`None`: it is not there to ask).
@@ -984,11 +1054,23 @@ fn stands(
 }
 
 /// Finds what an export cannot draw: the clips (nested sequences' too) with a mask that needs what
-/// is not there, named, before anything is written. `find` gives an item's own file. Between timeline
+/// is not there, named, before anything is written; and what a magic mask was to hide and has lost, unless
+/// the user agreed to that ([`crate::subject::uncovered`]). `find` gives an item's own file. Between timeline
 /// frames `first` and `stop` of the sequence. Every picture it needs is read (once while its file
 /// stays as it is): an export does not find out on the way that one is damaged. For a long sequence
 /// that takes a while: the interface's thread asks [`check_known`].
 pub fn check(
+    project: &Project,
+    maps: Option<&Maps>,
+    find: &dyn Fn(&Media) -> Option<PathBuf>,
+    frames: (i64, i64),
+) -> Result<(), String> {
+    let why = lacks(project, maps, find, frames);
+    maps.map_or(why.clone(), |maps| crate::subject::asked(why, project, maps, frames))
+}
+
+/// [`check`] without the question about what was lost.
+pub(crate) fn lacks(
     project: &Project,
     maps: Option<&Maps>,
     find: &dyn Fn(&Media) -> Option<PathBuf>,
@@ -1005,7 +1087,68 @@ pub fn check_known(
     find: &dyn Fn(&Media) -> Option<PathBuf>,
     frames: (i64, i64),
 ) -> Result<(), String> {
-    check_with(project, maps, find, frames, false)
+    let why = check_with(project, maps, find, frames, false);
+    maps.map_or(why.clone(), |maps| crate::subject::asked(why, project, maps, frames))
+}
+
+/// Every frame there is: of a nested sequence it is not asked which are seen.
+pub(crate) const ALL: (i64, i64) = (0, i64::MAX);
+
+/// A clip that is drawn, its timeline frames with its transitions, and what it plays.
+#[derive(Clone, Copy)]
+pub(crate) struct Drawn<'a> {
+    pub clip: &'a Clip,
+    pub frames: (i64, i64),
+    pub plays: Plays<'a>,
+}
+
+/// What a clip plays, at the end of its subclips.
+#[derive(Clone, Copy)]
+pub(crate) enum Plays<'a> {
+    Nest(&'a Project),
+    File(&'a Media),
+    /// It is an adjustment layer.
+    Adjusts,
+    /// A picture that is made, with nothing filmed in it.
+    Made,
+    Unknown,
+}
+
+/// A sequence as it is planned: each of its multicam clips is the angle that it shows.
+pub(crate) fn planned(project: &Project) -> Cow<'_, Project> {
+    match splice_model::editorial::expanded_project(project) {
+        Ok(Some((p, _))) => Cow::Owned(p),
+        // (Of one that cannot be planned no picture is drawn, and an angle is unknown.)
+        _ => Cow::Borrowed(project),
+    }
+}
+
+/// The clips of a [`planned`] sequence that are drawn between these frames. Whoever looks into the sequences
+/// that are nested goes by this, so that nobody forgets one that is an angle or has a subclip.
+pub(crate) fn drawn(planned: &Project, (first, stop): (i64, i64)) -> impl Iterator<Item = Drawn<'_>> {
+    planned.clips.iter().filter_map(move |c| {
+        let shown = c.kind == ClipKind::Video && c.is_enabled() && !planned.track_hidden(&c.kind, c.track);
+        let frames = shown.then(|| spans(planned, c)).filter(|f| f.0 < stop && f.1 > first)?;
+        let media = c.media_id.as_deref().and_then(|m| planned.media_by_id(m));
+        let plays = match media.and_then(|m| plan::root_media(planned, m).ok()) {
+            None => Plays::Unknown,
+            Some((root, _)) => match root.nested_project.as_deref() {
+                Some(child) => Plays::Nest(child),
+                None if root.multicam.is_some() => Plays::Unknown,
+                None if root.adjustment == Some(true) => Plays::Adjusts,
+                None if root.native_generator == Some(plan::GENERATOR_ADJUSTMENT) => Plays::Adjusts,
+                None if root.native_generator.is_some() => Plays::Made,
+                None => Plays::File(root),
+            },
+        };
+        Some(Drawn { clip: c, frames, plays })
+    })
+}
+
+/// The timeline frames of a clip, its transitions' included.
+pub(crate) fn spans(project: &Project, c: &Clip) -> (i64, i64) {
+    let (rate, (lead, tail)) = (project.frame_rate, plan::lead_and_tail(project, c));
+    (rate.frame_ceil(c.start - lead), rate.frame_ceil(c.end() + tail))
 }
 
 fn check_with(
@@ -1015,22 +1158,15 @@ fn check_with(
     (first, stop): (i64, i64),
     thorough: bool,
 ) -> Result<(), String> {
-    for c in &project.clips {
-        let rate = project.frame_rate;
-        let (lead, tail) = plan::lead_and_tail(project, c);
-        let outside = rate.frame_ceil(c.start - lead) >= stop || rate.frame_ceil(c.end() + tail) <= first;
-        if c.kind != ClipKind::Video || c.enabled == Some(false) || project.track_hidden(&c.kind, c.track) || outside {
-            continue;
-        }
-        let media = c.media_id.as_deref().and_then(|m| project.media_by_id(m));
-        let root = media.and_then(|m| plan::root_media(project, m).ok()).map(|r| r.0);
-        if let Some(child) = root.and_then(|r| r.nested_project.as_deref()) {
-            check_with(child, maps, find, (0, i64::MAX), thorough)?;
+    let planned = planned(project);
+    for Drawn { clip: c, plays, .. } in drawn(&planned, (first, stop)) {
+        if let Plays::Nest(child) = plays {
+            check_with(child, maps, find, ALL, thorough)?;
         }
         if needed(c).next().is_none() {
             continue;
         }
-        let name = named(project, c);
+        let name = named_in(project, &c.id);
         let Ok((_, item)) = Shows::of(project, &c.id) else {
             return Err(format!("{name}: {NO_PICTURE}. Remove the mask, or put it on the clips inside."));
         };
@@ -1047,7 +1183,7 @@ fn check_with(
 }
 
 /// The masks of a clip that something is drawn with and that read a map.
-fn needed(c: &Clip) -> impl Iterator<Item = &Mask> {
+pub(crate) fn needed(c: &Clip) -> impl Iterator<Item = &Mask> {
     let bypassed = c.color.as_ref().is_some_and(|c| c.grade.as_ref().is_some_and(|g| g.bypass == Some(true)));
     let looks = !bypassed || crate::secondary::hides(c);
     let windows = splice_model::secondary::list(c).iter().filter(move |s| looks && s.is_on());

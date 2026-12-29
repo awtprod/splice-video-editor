@@ -109,12 +109,14 @@ impl Engine {
         aspect: f64,
         file: Option<&File>,
     ) -> (Option<Arc<Coverage>>, State) {
-        let (Some(maps), Some(id)) = (self.maps.clone(), plan.id.as_ref()) else { return (None, State::Missing) };
-        let state = match crate::maps::whose(&maps, Some(id), plan.of(), file) {
+        let Some(maps) = self.maps.clone() else { return (None, State::Missing) };
+        let id = plan.id.as_ref();
+        let state = match crate::maps::whose(&maps, id.map(String::as_str), plan.of(), file) {
             Ok(()) => State::Whole,
-            Err(State::OutOfDate) => State::OutOfDate,
+            Err(old @ (State::OutOfDate | State::OtherVersion)) => old,
             Err(why) => return (None, why),
         };
+        let Some(id) = id else { return (None, State::Missing) };
         let key = (id.clone(), n, plan.take.key(), aspect.to_bits());
         if let Some(at) = self.mapped.made.iter().position(|(k, _)| *k == key) {
             let entry = self.mapped.made.remove(at);
@@ -142,9 +144,14 @@ impl Engine {
         Some(file)
     }
 
+    /// The store it reads maps from.
+    pub fn maps(&self) -> Option<&crate::maps::Maps> {
+        self.maps.as_deref()
+    }
+
     /// An error for an export of timeline frames `first` to `stop` that needs what was not worked out.
     pub(crate) fn check_maps(&self, seq: &Project, first: i64, stop: i64) -> Result<()> {
-        crate::maps::check(seq, self.maps.as_deref(), &|m| self.original_of(m), (first, stop))
-            .map_err(EngineError::Plan)
+        let check = if self.options.lost_too { crate::maps::lacks } else { crate::maps::check };
+        check(seq, self.maps.as_deref(), &|m| self.original_of(m), (first, stop)).map_err(EngineError::Plan)
     }
 }
