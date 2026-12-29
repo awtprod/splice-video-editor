@@ -517,11 +517,11 @@ the monitor at every size, nests, multicam, thumbnails of the program and the ex
   a picture drawn finer and halved. *A bypassed grade goes on hiding*: the bypass is for judging a
   look, and a face is not hidden for its look. `effects.bypass` does not uncover either.
   *Where the window is made from the picture* (a magic mask, a depth) nothing of what is left out mixes into the
-  blur. A selection of a thing is hidden: near its edge the mean is wider, so that it is no easier to read than
-  under the plain blur. A selection of all but a thing is a ground, blurred for its look: the mean of the ground's own
-  pixels with the plain blur's weights, right up to the thing. The two are told apart by what is taken: a subject is
-  a thing, a depth with an open far end a ground, and each *invert* turns it round (`Coverage::behind`,
-  `finish::hides`); with colours picked in it, it is a thing.
+  blur. What is taken is hidden: near its edge the mean is wider, so that it is no easier to read than under the plain
+  blur. Only what plainly is a background is blurred for its look, by the mean of its own pixels with the plain blur's
+  weights, right up to the thing: all but a subject, a depth that goes on to the far end only, or all but one that goes on
+  to the near end only; none with colours picked in it. The rule is `splice_render::maps::Taken::is_ground`, and
+  `secondary::blurs_a_ground` asks it for a clip's correction, so that a panel can say so.
   In an HDR master a hidden part is drawn on every clip; hidden by an adjustment clip it is refused in words, not left out.
 - **Grain** is a function of the output pixel's place, the stored seed, the clip's id and the frame counted from
   the clip's start (pcg3d on a lattice): the same on every machine and in every export, new on each frame, and

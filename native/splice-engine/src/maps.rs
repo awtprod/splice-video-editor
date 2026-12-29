@@ -1443,44 +1443,49 @@ impl MapPlan {
 /// Every mask and window of a clip that reads a map and is switched on.
 pub(crate) fn plans(clip: &Clip, local: f64, step: f64) -> Vec<MapPlan> {
     let mut out = Vec::new();
-    // (A value's name, what it is without keyframes, its bounds.)
-    type Value<'a> = &'a dyn Fn(&str, f64, (f64, f64)) -> f64;
-    let of = |target, nth, m: &Mask, value: Value| {
-        let v = |name: &str, own: Option<f64>, default: f64, low: f64, high: f64| {
-            (value(name, own.filter(|v| v.is_finite()).unwrap_or(default), (low, high)) / 100.0) as f32
-        };
-        let (kind, clicks) = match Of::asked(m)? {
-            Of::Depth => (Kind::Depth, None),
-            Of::Subject(c) => (Kind::Subject, Some(c.into())),
-        };
-        let take = Take {
-            depth: (kind == Kind::Depth).then(|| {
-                [
-                    v("near", m.near, 0.0, 0.0, 100.0),
-                    v("far", m.far, 100.0, 0.0, 100.0),
-                    v("softness", m.softness, 0.0, 0.0, 100.0),
-                ]
-            }),
-            feather: v("feather", m.feather, 0.0, 0.0, 100.0),
-            expansion: v("expansion", m.expansion, 0.0, -100.0, 100.0),
-        };
-        Some(MapPlan { target, nth, clicks, id: m.map.as_ref().map(|m| m.id.clone()), take })
-    };
     let effects = clip.effects.as_ref().filter(|e| e.bypass != Some(true));
     let masks = effects.and_then(|e| e.masks.as_ref()).into_iter().flatten().enumerate();
     for (nth, (n, m)) in masks.filter(|(_, m)| m.enabled != Some(false)).enumerate() {
-        out.extend(of(Target::Mask(n), Some(nth), m, &|name, base, bounds| {
+        out.extend(reads(Target::Mask(n), Some(nth), m, &|name, base, bounds| {
             crate::effects::animated(clip, &format!("mask.{n}.{name}"), local, base, step, bounds)
         }));
     }
-    for s in splice_model::secondary::list(clip) {
-        if let Some(w) = s.window.as_ref().filter(|w| w.enabled != Some(false)) {
-            out.extend(of(Target::Window(s.id), None, w, &|name, base, bounds| {
-                crate::secondary::animated(clip, s.id, &format!("window.{name}"), local, base, bounds)
-            }));
-        }
-    }
+    out.extend(splice_model::secondary::list(clip).iter().filter_map(|s| of_window(clip, s, local)));
     out
+}
+
+/// The map that the window of a clip's correction reads, if it does and is switched on.
+pub(crate) fn of_window(clip: &Clip, s: &splice_model::secondary::Secondary, local: f64) -> Option<MapPlan> {
+    let w = s.window.as_ref().filter(|w| w.enabled != Some(false))?;
+    reads(Target::Window(s.id), None, w, &|name, base, bounds| {
+        crate::secondary::animated(clip, s.id, &format!("window.{name}"), local, base, bounds)
+    })
+}
+
+/// A mask's value at some time, by its name, what it is without keyframes and its bounds.
+type Value<'a> = &'a dyn Fn(&str, f64, (f64, f64)) -> f64;
+
+/// What the mask reads.
+fn reads(target: Target, nth: Option<usize>, m: &Mask, value: Value) -> Option<MapPlan> {
+    let v = |name: &str, own: Option<f64>, default: f64, low: f64, high: f64| {
+        (value(name, own.filter(|v| v.is_finite()).unwrap_or(default), (low, high)) / 100.0) as f32
+    };
+    let (kind, clicks) = match Of::asked(m)? {
+        Of::Depth => (Kind::Depth, None),
+        Of::Subject(c) => (Kind::Subject, Some(c.into())),
+    };
+    let take = Take {
+        depth: (kind == Kind::Depth).then(|| {
+            [
+                v("near", m.near, 0.0, 0.0, 100.0),
+                v("far", m.far, 100.0, 0.0, 100.0),
+                v("softness", m.softness, 0.0, 0.0, 100.0),
+            ]
+        }),
+        feather: v("feather", m.feather, 0.0, 0.0, 100.0),
+        expansion: v("expansion", m.expansion, 0.0, -100.0, 100.0),
+    };
+    Some(MapPlan { target, nth, clicks, id: m.map.as_ref().map(|m| m.id.clone()), take })
 }
 
 fn pick(back: bool) -> Pick {
