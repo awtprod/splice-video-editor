@@ -627,7 +627,7 @@ and `Engine::set_outdated` ends a maker's program whose settings nobody wants an
 
 Not built in the export yet, and not per-clip notices: SDR program colour spaces (a single
 BT.601, BT.2020 or P3 source exported in its own colour space: exported as Rec. 709), HDR10 static
-metadata (mastering display, MaxCLL/MaxFALL), image sequences. HDR output on the monitor is not
+metadata (mastering display, MaxCLL/MaxFALL), image sequences as sources. HDR output on the monitor is not
 built (the monitor shows Rec. 709).
 
 Sound is not mixed here: `splice-audio`'s `deliver::program` makes the mix as an

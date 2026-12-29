@@ -9,10 +9,10 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use common::gui::{browse_to, gpu_app, harness, press, shoot, step_until};
+use common::gui::{browse_to, gpu_app, gpu_app_started, harness, press, shoot, step_until};
 use egui::{Event, Modifiers, PointerButton, Pos2, Role};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable as _;
+use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use splice_app::app::{SpliceApp, Tab};
 use splice_app::commands::{Command, SelectMode};
 use splice_app::dialogs::Dialog;
@@ -1240,4 +1240,395 @@ fn an_older_layout_gains_the_queue_panel() {
     let mixer = app.dock.find_tab(&Tab::Mixer).unwrap();
     let kept = format!("{:?}", app.dock[mixer.surface][mixer.node].get_leaf().unwrap().active);
     assert_eq!(kept, format!("{:?}", mixer.tab), "the arrangement is the saved one, not the default");
+}
+
+/// The same settings folder in a new run (the ones before it have ended).
+fn next_run(dir: &Path) -> (SpliceApp, egui_wgpu::RenderState) {
+    gpu_app_started(dir, false).unwrap()
+}
+
+fn kept_files(dir: &Path) -> Vec<PathBuf> {
+    let all = std::fs::read_dir(dir.join("config").join("queue")).into_iter().flatten().flatten().map(|e| e.path());
+    let mut files: Vec<PathBuf> = all.filter(|p| p.extension().is_some_and(|e| e == "job")).collect();
+    files.sort();
+    files
+}
+
+/// Exports that were not finished when Splice stopped are in the queue at the next start, with
+/// their project as it was and their choices. They start when they are told to, not before.
+#[test]
+fn exports_not_finished_are_there_after_a_crash() {
+    let _serial = serial();
+    let dir = common::scratch("queue-crash");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    cut(&mut app, &long(), 1);
+    app.queue_export(settings(&dir, "first")).unwrap();
+    cut(&mut app, &clip(), 2);
+    let second = ExportSettings { burn_captions: true, sound_rate: 128_000, ..settings(&dir, "second") };
+    app.queue_export(second.clone()).unwrap();
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    step_until(&mut h, "both are written down", |_| kept_files(&dir).len() == 2);
+    // (A crash: nothing of what closing does is done.)
+    if let Some(e) = &h.state().export {
+        e.cancel();
+    }
+    std::mem::forget(h.state_mut().export.take());
+    drop(h);
+    let _ = std::fs::remove_file(dir.join("first.mov"));
+
+    let (app, rs) = next_run(&dir);
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    // (They are read beside the interface.)
+    step_until(&mut h, "they are read", |a| !a.queue.jobs.is_empty());
+    steps(&mut h, 3);
+    assert_eq!(states(h.state()), [State::Kept, State::Kept]);
+    assert!(h.state().export.is_none(), "nothing starts by itself");
+    let was = |s: &ExportSettings| (s.path.clone(), s.preset.clone(), s.burn_captions, s.sound_rate, s.mixdown);
+    assert_eq!(was(&h.state().queue.jobs[1].settings), was(&second));
+    h.get_by_label("2 exports are left from last time.");
+    shoot(&mut h, "queue-10-from-last-time");
+    // One is taken off, the other is made: its two clips of twelve frames.
+    let remove = h.get_all_by_label("Remove").next().unwrap().rect().center();
+    press_at(&mut h, remove);
+    steps(&mut h, 2);
+    click(&mut h, "Start");
+    exported(&mut h, "the kept export", |_| ());
+    assert!(matches!(states(h.state())[..], [State::Done(..)]), "{:?}", states(h.state()));
+    assert_eq!(frames(&dir.join("second.mov")), "24");
+    step_until(&mut h, "nothing is left to keep", |_| kept_files(&dir).is_empty());
+}
+
+/// Quitting keeps what is not finished, or drops it, as the user says; a file that cannot be read
+/// is put aside, and one of a copy of Splice that is running is left to it.
+#[test]
+fn quitting_keeps_the_exports_when_asked_to() {
+    let _serial = serial();
+    let dir = common::scratch("queue-keep");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    cut(&mut app, &long(), 1);
+    app.doc.save(Some(&dir.join("p.splice"))).unwrap();
+    app.queue_export(settings(&dir, "a")).unwrap();
+    app.queue_export(settings(&dir, "b")).unwrap();
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    steps(&mut h, 2);
+    h.state_mut().request_quit();
+    steps(&mut h, 9);
+    click(&mut h, "Quit and keep them");
+    assert!(h.state().allow_close, "it closes");
+    assert!(!dir.join("a.mov").exists());
+    drop(h);
+    assert_eq!(kept_files(&dir).len(), 2);
+    // Nor is a damaged file in the way, nor one that names what Splice does not write.
+    let queue = dir.join("config").join("queue");
+    let good = std::fs::read_to_string(&kept_files(&dir)[0]).unwrap();
+    std::fs::write(queue.join("export-1-9999zz1.job"), &good[..good.len() / 2]).unwrap();
+    std::fs::write(queue.join("export-2-9999zz2.job"), good.replacen("prores", "cinepak", 1)).unwrap();
+    // One of a copy that runs.
+    std::fs::write(queue.join("export-3-9999zz3.job"), &good).unwrap();
+    let running = std::fs::File::create(queue.join("live-9999zz3.lock")).unwrap();
+    running.lock().unwrap();
+
+    let (app, rs) = next_run(&dir);
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    step_until(&mut h, "they are read", |a| !a.queue.jobs.is_empty());
+    assert_eq!(states(h.state()), [State::Kept, State::Kept]);
+    let aside = |n: &str| {
+        std::fs::read_dir(&queue).unwrap().flatten().any(|e| {
+            let name = e.file_name().into_string().unwrap();
+            name.starts_with(n) && name.ends_with(".damaged")
+        })
+    };
+    assert!(aside("export-1-") && aside("export-2-") && queue.join("export-3-9999zz3.job").exists());
+    // Left alone, they hold no quit and are there again; started and dropped, they are gone.
+    assert!(!h.state_mut().queue_holds_quit());
+    click(&mut h, "Start them all");
+    steps(&mut h, 2);
+    assert_eq!(h.state().queue.unfinished(), 2);
+    h.state_mut().request_quit();
+    drop_them(&mut h);
+    assert!(h.state().allow_close);
+    assert_eq!(kept_files(&dir), [queue.join("export-3-9999zz3.job")]);
+}
+
+/// An export kept from last time that cannot be made (its drive is away) is not lost: it stays, with
+/// the reason, over as many starts as it takes, and is made once it can be. So is one of this
+/// session that failed. Quitting asks nothing about either.
+#[test]
+fn an_export_that_failed_is_kept_until_it_is_made_or_taken_off() {
+    let _serial = serial();
+    let dir = common::scratch("queue-kept-fails");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let (drive, unplugged) = (dir.join("drive"), dir.join("unplugged"));
+    std::fs::create_dir_all(&drive).unwrap();
+    // (The first is still being made when Splice quits.)
+    cut(&mut app, &long(), 1);
+    app.queue_export(settings(&drive, "a")).unwrap();
+    cut(&mut app, &clip(), 1);
+    app.queue_export(settings(&drive, "b")).unwrap();
+    app.doc.save(Some(&dir.join("p.splice"))).unwrap();
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    h.state_mut().request_quit();
+    steps(&mut h, 9);
+    click(&mut h, "Quit and keep them");
+    drop(h);
+    assert_eq!(kept_files(&dir).len(), 2);
+    std::fs::rename(&drive, &unplugged).unwrap();
+
+    let start = || {
+        let (app, rs) = next_run(&dir);
+        let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+        step_until(&mut h, "they are read", |a| !a.queue.jobs.is_empty());
+        steps(&mut h, 2);
+        h
+    };
+    let mut h = start();
+    click(&mut h, "Start them all");
+    step_until(&mut h, "both are tried", |a| a.queue.unfinished() == 0);
+    let why = failed(h.state(), 0).0;
+    assert_eq!(
+        why,
+        format!("The folder {} is not there. If it is on another drive, connect that first.", drive.display())
+    );
+    // What is over can be cleared, and this is not; and there is nothing to ask when quitting.
+    assert!(h.get_by_role_and_label(Role::Button, "Clear finished").accesskit_node().is_disabled());
+    assert!(!h.state_mut().queue_holds_quit());
+    shoot(&mut h, "queue-12-failed-and-kept");
+    let quit = |mut h: Harness<'_, SpliceApp>| {
+        h.state_mut().request_quit();
+        steps(&mut h, 3);
+        assert!(h.state().allow_close, "nothing is asked");
+    };
+    quit(h);
+    assert_eq!(kept_files(&dir).len(), 2);
+
+    // The next start says why; one is taken off, and with the drive back the other is made.
+    let mut h = start();
+    assert_eq!(states(h.state()), [State::Kept, State::Kept]);
+    assert_eq!(h.get_all_by_label(&format!("From last time, not made: {why}")).count(), 2);
+    shoot(&mut h, "queue-13-why-it-was-not-made");
+    let remove = h.get_all_by_label("Remove").next().unwrap().rect().center();
+    press_at(&mut h, remove);
+    steps(&mut h, 2);
+    std::fs::rename(&unplugged, &drive).unwrap();
+    click(&mut h, "Start");
+    exported(&mut h, "the export", |_| ());
+    assert_eq!(frames(&drive.join("b.mov")), "12");
+    step_until(&mut h, "nothing is left to keep", |_| kept_files(&dir).is_empty());
+
+    // One that fails in this session: there is a file at its place by the time it starts.
+    let late = settings(&dir, "late");
+    std::fs::remove_file(&late.path).ok();
+    h.state_mut().run(Command::Open(dir.join("p.splice"))).unwrap();
+    h.state_mut().queue_export(late.clone()).unwrap();
+    std::fs::write(&late.path, "somebody else's").unwrap();
+    step_until(&mut h, "it is refused", |a| a.queue.unfinished() == 0);
+    let why = failed(h.state(), 1).0;
+    quit(h);
+    let mut h = start();
+    assert_eq!(states(h.state()), [State::Kept]);
+    h.get_by_label(&format!("From last time, not made: {why}"));
+    // (Leave to replace that file is asked for again.)
+    click(&mut h, "Start");
+    step_until(&mut h, "it is refused again", |a| a.queue.unfinished() == 0);
+    assert_eq!(std::fs::read(&late.path).unwrap(), b"somebody else's");
+    click(&mut h, "Remove failed");
+    step_until(&mut h, "nothing is left to keep", |_| kept_files(&dir).is_empty());
+    assert!(h.state().queue.jobs.is_empty());
+}
+
+/// An export failed, and another one has made its file since: there is nothing left to try again, now
+/// or at the next start. One that failed to make another file stays.
+#[test]
+fn a_failed_export_whose_file_another_one_made_is_over() {
+    let _serial = serial();
+    let dir = common::scratch("queue-made-by-another");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    cut(&mut app, &clip(), 1);
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    let (late, other) = (settings(&dir, "late"), settings(&dir, "other"));
+    for s in [&late, &other] {
+        h.state_mut().queue_export(s.clone()).unwrap();
+        std::fs::write(&s.path, "somebody else's").unwrap();
+    }
+    step_until(&mut h, "both are refused", |a| a.queue.unfinished() == 0);
+    step_until(&mut h, "both are kept", |_| kept_files(&dir).len() == 2);
+    std::fs::remove_file(&late.path).unwrap();
+    h.state_mut().queue_export(late.clone()).unwrap();
+    exported(&mut h, "the second try", |_| ());
+    assert_eq!(frames(&late.path), "12");
+    let left: Vec<_> = h.state().queue.jobs.iter().map(|j| (j.settings.path.clone(), j.state.clone())).collect();
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert!(matches!(&left[0], (p, State::Failed(..)) if *p == other.path), "{left:?}");
+    assert!(matches!(&left[1], (p, State::Done(..)) if *p == late.path), "{left:?}");
+    step_until(&mut h, "one is kept", |_| kept_files(&dir).len() == 1);
+    h.state_mut().request_quit();
+    steps(&mut h, 3);
+    drop(h);
+    let (app, rs) = next_run(&dir);
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    step_until(&mut h, "they are read", |a| !a.queue.jobs.is_empty());
+    steps(&mut h, 2);
+    let left: Vec<_> = h.state().queue.jobs.iter().map(|j| j.settings.path.clone()).collect();
+    assert_eq!(left, std::slice::from_ref(&other.path));
+    // The same of one left from last time: made by a new export, it is not offered again.
+    cut(h.state_mut(), &clip(), 1);
+    std::fs::remove_file(&other.path).unwrap();
+    h.state_mut().queue_export(other.clone()).unwrap();
+    exported(&mut h, "a new export of the other", |_| ());
+    assert_eq!(h.state().queue.jobs.len(), 1);
+    step_until(&mut h, "nothing is left to keep", |_| kept_files(&dir).is_empty());
+}
+
+/// Files that cannot be read are put aside and named, the last three of them; one that a newer
+/// Splice wrote is not damaged: it stays as it is, and that is said.
+#[test]
+fn what_cannot_be_read_is_named_and_a_newer_splices_is_left_to_it() {
+    let _serial = serial();
+    let dir = common::scratch("queue-unread");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    cut(&mut app, &long(), 1);
+    app.doc.save(Some(&dir.join("p.splice"))).unwrap();
+    app.queue_export(settings(&dir, "a")).unwrap();
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    h.state_mut().request_quit();
+    steps(&mut h, 9);
+    click(&mut h, "Quit and keep them");
+    drop(h);
+    let good = std::fs::read_to_string(&kept_files(&dir)[0]).unwrap();
+    std::fs::remove_file(&kept_files(&dir)[0]).unwrap();
+    let queue = dir.join("config").join("queue");
+    for n in 1..=5 {
+        std::fs::write(queue.join(format!("export-{n}-9999zz1.job")), &good[..good.len() / 2]).unwrap();
+    }
+    // By the version it names, whatever else it says; and by a project it could not read.
+    let (head, project) = good.split_once('\n').unwrap();
+    let edited = |text: &str, key: &str, v: serde_json::Value| {
+        let mut all: serde_json::Value = serde_json::from_str(text).unwrap();
+        all[key] = v;
+        all.to_string()
+    };
+    let one = format!("{}\n{project}", edited(head, "version", "99.0.0".into()));
+    let two = format!("{head}\n{}", edited(project, "schemaVersion", 99.into()));
+    let newer = [queue.join("export-6-9999zz2.job"), queue.join("export-7-9999zz2.job")];
+    std::fs::write(&newer[0], &one).unwrap();
+    std::fs::write(&newer[1], &two).unwrap();
+
+    let (app, rs) = next_run(&dir);
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    step_until(&mut h, "it is said", |a| a.status.as_ref().is_some_and(|s| s.text.contains("put aside")));
+    assert!(h.state().queue.jobs.is_empty());
+    let mut aside: Vec<String> = std::fs::read_dir(&queue)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.ends_with(".damaged"))
+        .collect();
+    aside.sort();
+    assert!(aside.len() == 3 && aside[0].starts_with("export-3-") && aside[2].starts_with("export-5-"), "{aside:?}");
+    let said = h.state().status.as_ref().unwrap().text.clone();
+    for part in
+        ["2 exports from last time were added by a newer Splice: they are left for that one.", &aside[2], "4 more"]
+    {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert_eq!([std::fs::read_to_string(&newer[0]).unwrap(), std::fs::read_to_string(&newer[1]).unwrap()], [one, two]);
+}
+
+/// A picture format makes a new folder with a file for each frame, says so before and after, and
+/// asks nothing about what is there: that stays.
+#[test]
+fn an_image_sequence_gets_a_folder_of_its_own() {
+    let _serial = serial();
+    let dir = common::scratch("queue-pictures");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    cut(&mut app, &clip(), 1);
+    app.run(Command::AddCaption).unwrap();
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    std::fs::write(dir.join("shot v1.2.png"), "mine").unwrap();
+    for (folder, preset) in [("shot v1.2", "png"), ("shot v1.2 2", "png_alpha")] {
+        // (As when another format was chosen first. A square frame leaves bars beside the clip.)
+        let mut s = ExportSettings { preset: preset.into(), size: Some((160, 160)), ..settings(&dir, "x") };
+        s.path = dir.join("shot v1.2.mov");
+        s.with_extension();
+        assert_eq!(s.path, dir.join("shot v1.2.png"));
+        h.state_mut().dialog = Some(Dialog::Export(Box::new(s), None));
+        steps(&mut h, 2);
+        h.get_by_label("A new folder shot v1.2, with a file for each frame. Rec. 709, no sound.");
+        assert!(h.query_by_label("Loudness").is_none(), "pictures have no sound");
+        shoot(&mut h, "queue-11-pictures");
+        click(&mut h, "Export");
+        exported(&mut h, "the pictures", |_| ());
+        let made = dir.join(folder);
+        let of = |ending: &str| {
+            let all = std::fs::read_dir(&made).unwrap().flatten();
+            all.filter(|e| e.file_name().to_string_lossy().ends_with(ending)).count()
+        };
+        assert_eq!((of(".png"), of("")), (12, 12));
+        let last = made.join("shot v1.2_000012.png");
+        let args = ["-i", last.to_str().unwrap(), "-f", "rawvideo", "-pix_fmt", "rgba", "-"];
+        let pixels = splice_testmedia::ffmpeg_output(&args);
+        let alpha = |y: usize| pixels[(y * 160 + 80) * 4 + 3];
+        assert_eq!((alpha(4), alpha(80)), (if preset == "png" { 255 } else { 0 }, 255), "{preset}");
+        // The captions beside it have its name, and it is said when it is not the one asked for.
+        let captions = dir.join(format!("{folder}.srt"));
+        assert!(captions.is_file(), "{folder}");
+        // (Captions that are there would be asked about.)
+        std::fs::remove_file(captions).unwrap();
+        let job = h.state().queue.jobs.len() - 1;
+        let renamed = warnings(h.state(), job).iter().any(|w| w.contains("not replaced: this one is shot v1.2 2."));
+        assert_eq!(renamed, folder.ends_with(" 2"), "{:?}", warnings(h.state(), job));
+        click(&mut h, "Close");
+    }
+    assert_eq!(std::fs::read(dir.join("shot v1.2.png")).unwrap(), b"mine");
+}
+
+/// Pictures are Rec. 709, whatever was chosen for a video before, and nobody is asked: the row for it
+/// is not there. For a video the choice is as it was. What the pictures' report claims, they hold.
+#[test]
+fn pictures_are_made_after_an_hdr_choice_which_stays_for_video() {
+    let _serial = serial();
+    let dir = common::scratch("queue-pictures-hdr");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    cut(&mut app, &clip(), 1);
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    let s = ExportSettings { preset: "prores_hq".into(), colour: Colour::Pq, ..settings(&dir, "shot") };
+    h.state_mut().dialog = Some(Dialog::Export(Box::new(s), None));
+    steps(&mut h, 2);
+    let choose = |h: &mut Harness<'_, SpliceApp>, from: &str, to: &str| {
+        let list = h.get_all_by_role(Role::ComboBox).find(|n| n.value().as_deref() == Some(from));
+        list.unwrap_or_else(|| panic!("a list that shows {from}")).click();
+        steps(h, 3);
+        let item = h.get_by_role_and_label(Role::Button, to);
+        item.scroll_to_me();
+        steps(h, 3);
+        h.get_by_role_and_label(Role::Button, to).click();
+        steps(h, 3);
+    };
+    let name = |preset: &str| splice_app::export::label(preset).to_string();
+    choose(&mut h, &name("prores_hq"), &name("png"));
+    // (The panel under the dialog has one of its own.)
+    assert!(!h.get_all_by_role(Role::ComboBox).any(|n| n.value().as_deref() == Some("Rec. 2100 PQ (HDR)")));
+    h.get_by_label("A new folder shot, with a file for each frame. Rec. 709, no sound.");
+    let as_video = dialog(&h);
+    click(&mut h, "Export");
+    exported(&mut h, "the pictures", |_| ());
+    let Some(State::Done(said, _)) = h.state().queue.jobs.last().map(|j| j.state.clone()) else {
+        panic!("made, not {:?}", states(h.state()))
+    };
+    assert!(!said.contains("Starts at"), "a PNG has no timecode: {said}");
+    assert_eq!(std::fs::read_dir(dir.join("shot")).unwrap().count(), 12);
+
+    h.state_mut().dialog = Some(Dialog::Export(Box::new(as_video), None));
+    steps(&mut h, 2);
+    choose(&mut h, &name("png"), &name("prores_hq"));
+    assert_eq!(dialog(&h).colour, Colour::Pq);
+    assert!(h.get_all_by_role(Role::ComboBox).any(|n| n.value().as_deref() == Some("Rec. 2100 PQ (HDR)")));
+    h.state_mut().dialog = None;
+
+    let mut s = ExportSettings { preset: "dpx".into(), colour: Colour::Hlg, ..settings(&dir, "film") };
+    s.with_extension();
+    h.state_mut().queue_export(s).unwrap();
+    exported(&mut h, "the DPX pictures", |_| ());
+    let last = states(h.state()).pop();
+    let Some(State::Done(said, _)) = &last else { panic!("made, not {last:?}") };
+    assert!(said.contains("Starts at 01:00:00:00."), "{said}");
 }

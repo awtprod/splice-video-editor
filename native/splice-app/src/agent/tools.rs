@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 use std::sync::mpsc::Receiver;
 
 use serde_json::{Value, json};
-use splice_model::schema::{Clip, ClipKind, MediaKind, TrackKind, TrackRef};
+use splice_model::schema::{Clip, ClipKind, MediaKind, TrackKind, TrackRef, Transition};
 use splice_model::{ClipId, MediaId, Time, ValidProject};
 
 use super::eyes::Seen;
@@ -17,6 +17,7 @@ use super::wire::Offered;
 use crate::app::SpliceApp;
 use crate::clipboard::ClipEdit;
 use crate::commands::Command;
+use crate::following::{first_of, left_behind};
 use crate::keymap::Action;
 use crate::maps_ui::MapEdit;
 
@@ -109,6 +110,7 @@ pub struct Tool {
 static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     let mut all = super::look::tools();
     all.extend(super::change::tools());
+    all.extend(super::gaps::tools());
     all.extend(super::files::tools());
     all.extend(super::projects::tools());
     all.extend(super::deliver::tools());
@@ -154,7 +156,12 @@ pub(crate) fn users_own(app: &SpliceApp, tool: &Tool, a: &Value) -> bool {
                 || a["tool"] == "razor" && app.tool != crate::app::Tool::Razor
         }
         "set_preferences" => {
-            a["autosave_seconds"].as_u64().is_some_and(rarer) || a["shortcut_for"].is_string() && a["keys"].is_string()
+            let kind = a["default_transition"].as_str().map(super::change::plain);
+            a["autosave_seconds"].as_u64().is_some_and(rarer)
+                || a["shortcut_for"].is_string() && a["keys"].is_string()
+                || kind.is_some_and(|(k, s)| {
+                    (k, s) != (p.default_transition.kind.clone(), p.default_transition.style.clone())
+                })
         }
         _ => false,
     }
@@ -169,7 +176,9 @@ pub(crate) fn always_asked(app: &SpliceApp, tool: &Tool, a: &Value) -> bool {
         let kind = if t.is_audio() { ClipKind::Audio } else { ClipKind::Video };
         (app.doc.project().track_state_of(&kind, t).sync_locked != Some(false)) != on
     };
-    users_own(app, tool, a) || tool.name == "set_track" && a["ripples"].as_bool().is_some_and(ripples)
+    users_own(app, tool, a)
+        || tool.name == "set_track" && a["ripples"].as_bool().is_some_and(ripples)
+        || tool.name == "render_queue" && super::deliver::about_kept(app, a)
 }
 
 /// The tools as they are told to a model, always the same and in the same order.
@@ -307,6 +316,20 @@ pub(super) fn outcome(before: &ValidProject, now: &ValidProject, said: String, n
         }
         if !gone.is_empty() {
             out["removed"] = json!(gone.iter().take(40).collect::<Vec<_>>());
+        }
+        // (What an edit takes along with it has no row of its own.)
+        let went = |c: &&&Clip| {
+            let was = before.clip(&c.id).filter(|b| b.transition_kind() != Transition::None);
+            c.transition_kind() == Transition::None && was.is_some()
+        };
+        let went = made.iter().filter(went).filter_map(|c| before.clip(&c.id));
+        let went: Vec<String> = went.map(|c| crate::transition_look::into_clip(before, c)).collect();
+        if !went.is_empty() {
+            out["transitionsGone"] = json!(first_of(went, 20));
+        }
+        let still = left_behind(before, now);
+        if !still.is_empty() {
+            out["leftBehind"] = json!(first_of(still, 10));
         }
         if before.timeline_end() != now.timeline_end() {
             out["timelineEnd"] = json!(secs(now.timeline_end()));
@@ -547,6 +570,7 @@ pub fn offered(c: &Command) -> Offer {
         Command::AddBin(_) | Command::RemoveBin(_) | Command::FileMedia(..) | Command::RenameMedia(..) => {
             Tool("organize_media")
         }
+        Command::Subclip(_) => Tool("set_subclip"),
         Command::RemoveMedia(_) => Tool("remove_media"),
         Command::SourceSeek(_) | Command::SetTargets { .. } => HAND,
         Command::Place(_) | Command::PlaceAt { .. } => Tool("add_clip"),
@@ -595,6 +619,7 @@ pub fn offered(c: &Command) -> Offer {
         Command::Analyse(_) => Tool("stabilize"),
         Command::CancelAnalysis(_) => ENDS,
         Command::Key { .. } => Tool("set_keyframes"),
+        Command::Follow(_) => Tool("follow_track"),
         Command::Track(_) => Tool("track_motion"),
         Command::Map(MapEdit::Stop | MapEdit::Cancel) => ENDS,
         // (What makes a map brings its tool along.)
@@ -621,6 +646,7 @@ pub fn offered(c: &Command) -> Offer {
         Command::ExportMarkers(..) => Tool("export_markers"),
         Command::SelectTransition(_) => HAND,
         Command::EditTransition(..) | Command::AddTransition(..) => Tool("set_transition"),
+        Command::SetDefaultTransition(..) => Tool("set_preferences"),
         Command::SetSound(..) => Tool("set_sound"),
         Command::SetAutomation(..) => Tool("set_automation"),
         Command::SoundFx(..) => Tool("set_sound_effects"),
@@ -684,7 +710,8 @@ fn offered_action(a: Action) -> Offer {
         | Action::FullScreen
         | Action::Assistant => Tool("show"),
         Action::AddMarker | Action::AddClipMarker => Tool("add_marker"),
-        Action::DefaultTransition | Action::DefaultAudioTransition => Tool("set_transition"),
+        Action::DefaultTransition | Action::DefaultAudioTransition | Action::Transitions => Tool("set_transition"),
+        Action::MakeSubclip => Tool("set_subclip"),
         Action::NewTitle => Tool("add_title"),
         Action::Nest => Tool("nest_clips"),
         Action::NewAdjustmentClip => Tool("add_adjustment"),

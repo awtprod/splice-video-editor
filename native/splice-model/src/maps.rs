@@ -132,7 +132,7 @@ pub(crate) fn validate(mask: &Value, shape: &str, n: &str) -> Msg {
             None => Ok(()),
         };
     }
-    let place = PLACE.into_iter().chain(["points", "track"]).find(|f| has(mask, f));
+    let place = PLACE.into_iter().chain(["points", "track", "follow"]).find(|f| has(mask, f));
     if let Some(f) = place {
         return Err(format!("Mask{n} is a {shape} mask, which is where the picture says: it has no {f}"));
     }
@@ -280,6 +280,13 @@ mod tests {
             }
         }
         assert!(mask(with(depth(), "points", json!([[0, 0], [1, 0], [1, 1]]))).is_err());
+        // Where the picture says is no place that could go along with a track.
+        let follow = json!({"clip": "c", "mask": 0, "home": [0.5, 0.5, 1, 0]});
+        assert!(mask(with(json!({"shape": "ellipse"}), "follow", follow.clone())).is_ok());
+        for m in [depth(), subject()] {
+            let e = mask(with(m, "follow", follow.clone())).unwrap_err();
+            assert!(e.contains("it has no follow"), "{e}");
+        }
         let too_far = mask(with(depth(), "far", json!(101))).unwrap_err();
         assert!(too_far.contains("far is 0 to 100"), "{too_far}");
         assert!(mask(with(depth(), "clicks", json!([]))).unwrap_err().contains("it has no clicks"));

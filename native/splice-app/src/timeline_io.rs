@@ -170,7 +170,9 @@ impl SpliceApp {
             options["range"] = json!({"start": a.as_secs_f64(), "end": b.as_secs_f64()});
         }
         self.notify(format!("Exporting the timeline as {}…", s.formats.join(", ")));
+        let store = self.shared_stabilizer().store().clone();
         self.interchange = Some(crate::interchange::Job::spawn("Exporting the timeline", move || {
+            let (p, notes) = crate::following::without_tracks(&p, base.as_deref(), store);
             let mut reference = crate::interchange::reference_json(&p, base.as_deref());
             reference["name"] = Json::from(s.name.trim());
             let roots = splice_interchange::media::MediaRoots::default();
@@ -189,7 +191,11 @@ impl SpliceApp {
                         (n, bytes)
                     })
                     .collect();
-                Box::new(Made { settings: s, files, report: e.report, issues: e.issues })
+                let mut report = crate::interchange::in_our_words(e.report);
+                if !notes.is_empty() {
+                    report = format!("{}\n\nTracks:\n  - {}\n", report.trim_end(), notes.join("\n  - "));
+                }
+                Box::new(Made { settings: s, files, report, issues: e.issues })
             });
             Outcome::TimelineExported(r.map_err(|e| e.to_string()))
         }));
@@ -315,8 +321,8 @@ impl SpliceApp {
         self.guard().check_library(Path::new(library))?;
         // A project is saved whole, whatever nest is open.
         let p = self.doc.root_project()?;
-        let mut timeline = crate::interchange::reference_json(&p, self.doc.base_dir());
-        unlink_lone(&mut timeline);
+        // (What follows a track is worked out when it runs: this is asked for every frame.)
+        let timeline = resolve_timeline(&p, self.doc.base_dir());
         let source = timeline.get("resolveSource").cloned();
         let seed = match &source {
             Some(src) if src.get("sha256").is_some() => json!({
@@ -332,7 +338,6 @@ impl SpliceApp {
                 json!({"kind": "template", "path": s.template.trim()})
             }
         };
-        timeline["name"] = Json::from(p.name.clone());
         let mut media = serde_json::Map::new();
         for m in timeline.get("media").and_then(Json::as_array).cloned().unwrap_or_default() {
             if let (Some(src), Some(path)) = (m.get("src").and_then(Json::as_str), m.get("path").and_then(Json::as_str))
@@ -393,7 +398,7 @@ impl SpliceApp {
         if self.interchange.is_some() {
             return Err("A turnover or project conversion is already running.".into());
         }
-        let request = self.resolve_request(s, confirm)?;
+        let mut request = self.resolve_request(s, confirm)?;
         // The inputs this run is for (library, name, seed, timeline, options), as a check asks.
         let asked = self.resolve_request(s, false)?;
         if confirm {
@@ -407,7 +412,13 @@ impl SpliceApp {
         }
         let what = if confirm { "Saving to the Resolve library" } else { "Checking the Resolve save" };
         self.notify(format!("{what}…"));
+        let (p, base) = (self.doc.root_project()?, self.doc.base_dir().map(Path::to_path_buf));
+        let store = splice_engine::stabilize::Store::new(self.stabilize_store());
         self.interchange = Some(crate::interchange::Job::stoppable(what, move |turn| {
+            let (flat, notes) = crate::following::without_tracks(&p, base.as_deref(), store);
+            if !notes.is_empty() {
+                request["payload"]["timelines"] = json!([resolve_timeline(&flat, base.as_deref())]);
+            }
             // The kept .drp is the version the project carries, before anything is made from it.
             let sha = request.pointer("/payload/seed/sha256").and_then(Json::as_str).unwrap_or_default();
             if let Some(kept) = request.pointer("/originals/drp").and_then(Json::as_str)
@@ -426,6 +437,10 @@ impl SpliceApp {
             };
             let hooks = splice_nleprojects::resolve::writer::Hooks { at: Some(&at), ..Default::default() };
             let r = splice_nleprojects::cli::resolve_save_with(&request, hooks).map_err(|e| e.message.clone());
+            let r = r.map(|mut v| {
+                v["following"] = json!(notes);
+                v
+            });
             Outcome::ResolveSaved(r, confirm, asked)
         }));
         Ok(())
@@ -678,6 +693,14 @@ fn resolve_report(ui: &mut Ui, r: &Result<Json, String>, saved: bool) {
                 ui.label(RichText::new(line_text(l)).small());
                 every_place(ui, l);
             }
+            let following = v.get("following").and_then(Json::as_array).cloned().unwrap_or_default();
+            if !following.is_empty() {
+                ui.label(RichText::new("What follows a track").strong());
+                for n in &following {
+                    let line = theme::shown(n.as_str().unwrap_or_default());
+                    ui.label(RichText::new(line).small().color(theme::WARN));
+                }
+            }
             let needs = v.get("needs").and_then(Json::as_array).cloned().unwrap_or_default();
             if !needs.is_empty() {
                 ui.label(RichText::new("Needs your permission").strong());
@@ -703,6 +726,14 @@ fn resolve_report(ui: &mut Ui, r: &Result<Json, String>, saved: bool) {
             }
         }
     }
+}
+
+/// A sequence as the Resolve save takes it.
+fn resolve_timeline(p: &ValidProject, base: Option<&Path>) -> Json {
+    let mut timeline = crate::interchange::reference_json(p, base);
+    unlink_lone(&mut timeline);
+    timeline["name"] = Json::from(p.name.clone());
+    timeline
 }
 
 /// Takes the link off a clip whose partners are all gone (the picture whose sound was deleted): the

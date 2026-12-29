@@ -88,6 +88,8 @@ pub struct Placement {
     /// Where the masks and windows that follow something are drawn: a place of each as the user
     /// set it to its place now, fractions of the picture.
     pub tracks: Vec<(splice_model::track::Target, splice_render::Affine)>,
+    /// How it was moved by what it follows ([`crate::follow`]).
+    pub went: Option<splice_model::follow::Moved>,
 }
 
 /// An open source: its index, its decoder (from the pool; none while a playback session's
@@ -100,6 +102,9 @@ struct Source {
     id: SourceId,
     start_offset: Time,
     frames: u64,
+    /// Its pictures' size as it says, and how wide their samples are.
+    size: (u32, u32),
+    par: f64,
     /// A camera RAW clip's proxy: what it was developed into. Of other files the input colour their
     /// camera names.
     developed: Option<splice_media::proxy::Developed>,
@@ -440,6 +445,8 @@ pub struct Engine {
     scratch: Vec<((u32, u32), [wgpu::Texture; 2])>,
     /// Working textures for drawing nested sequences, by size.
     nest_scratch: Vec<((u32, u32), [wgpu::Texture; 2])>,
+    /// Two more, for the transitions of [`crate::passage`].
+    passage_scratch: Vec<((u32, u32), [wgpu::Texture; 2])>,
     nests: NestCache,
     uses: u64,
     warned: HashSet<Notice>,
@@ -584,6 +591,7 @@ impl Engine {
             solids: HashMap::new(),
             scratch: Vec::new(),
             nest_scratch: Vec::new(),
+            passage_scratch: Vec::new(),
             nests: NestCache { capacity: nest_frames, entries: VecDeque::new(), hits: 0, misses: 0 },
             uses: 0,
             warned: HashSet::new(),
@@ -771,6 +779,7 @@ impl Engine {
         self.sources.clear();
         self.scratch.clear();
         self.nest_scratch.clear();
+        self.passage_scratch.clear();
         self.nests.entries.clear();
         self.black = None;
         self.solids.clear();
@@ -1030,9 +1039,10 @@ impl Engine {
             plan.ops.extend(crate::captions::layers(seq, plan.time).map(Op::Layer));
         }
         let mut report = FrameReport { frame, ..Default::default() };
+        self.go_along(seq, &mut plan, &mut report)?;
         report.timings.plan_ms = t0.elapsed().as_secs_f64() * 1e3;
         self.note(&plan.notices);
-        report.notices = plan.notices.clone();
+        report.notices.splice(0..0, plan.notices.iter().cloned());
         // Fetch and upload every layer's picture first (nested sequences are drawn here, into
         // their own textures, before this frame's composite starts).
         let mut pictures: Vec<Option<Picture>> = Vec::new();
@@ -1132,6 +1142,11 @@ impl Engine {
         }
         let mut sub = FrameReport { frame: plan.frame, ..Default::default() };
         let failures = self.raw.failures;
+        let mut plan = std::borrow::Cow::Borrowed(plan);
+        if plan.layers().any(|l| !l.follows.is_empty()) {
+            self.go_along(child, plan.to_mut(), &mut sub)?;
+        }
+        let plan = &*plan;
         let mut pictures: Vec<Option<Picture>> = Vec::new();
         for l in plan.layers() {
             let p = self.picture(gpu, child, plan, l, strict, &mut sub)?;
@@ -1215,9 +1230,21 @@ impl Engine {
                         pending.push((l.clone(), p));
                     }
                 }
-                Op::Dissolve { outgoing, incoming, progress, sweep } => {
+                Op::Dissolve { outgoing, incoming, progress, sweep, passage, step } => {
                     let o = outgoing.as_ref().and_then(|l| take().map(|p| (l.clone(), p)));
                     let i = incoming.as_ref().and_then(|l| take().map(|p| (l.clone(), p)));
+                    let map = passage.as_ref().and_then(|p| p.map.as_ref());
+                    let map = map.and_then(|l| take().map(|p| (l.clone(), p)));
+                    if let Some(passage) = passage.as_ref().filter(|p| p.alone()) {
+                        self.flush(gpu, seq, plan, &cur, &mut pending, &mut cleared, ow, oh, report)?;
+                        if !cleared {
+                            self.compositor.compose(gpu, &cur, &[])?;
+                            cleared = true;
+                        }
+                        self.pass_alone(gpu, seq, plan, passage, [o, i], (*progress, *step), [&cur, &other], report)?;
+                        report.dissolves += 1;
+                        continue;
+                    }
                     // B = below + incoming (in `other`), A = below + outgoing (in `cur`). With
                     // nothing below, both start from the background and nothing is copied.
                     let below = cleared || !pending.is_empty();
@@ -1229,7 +1256,9 @@ impl Engine {
                     let (mut ca, mut cb) = (below, below);
                     self.flush(gpu, seq, plan, &cur, &mut a, &mut ca, ow, oh, report)?;
                     self.flush(gpu, seq, plan, &other, &mut b, &mut cb, ow, oh, report)?;
-                    if let Some(sweep) = sweep {
+                    if let Some(passage) = passage {
+                        self.pass(gpu, seq, plan, passage, map, *progress, [&cur, &other], report)?;
+                    } else if let Some(sweep) = sweep {
                         let frame = (plan.width, plan.height);
                         let edge = sweep.edge(*progress, frame, &output_map(frame.0, frame.1, ow, oh));
                         self.canvas.sweep(gpu, &cur, &other, &edge)?;
@@ -1247,6 +1276,104 @@ impl Engine {
             self.compositor.compose(gpu, &cur, &[])?;
         }
         Ok(cur)
+    }
+
+    /// Where the frame lies on an output, and what the composites hold.
+    fn lies(&self, plan: &FramePlan, ow: u32, oh: u32) -> splice_render::passage::Lies {
+        let (w, h) = (plan.width, plan.height);
+        let out = output_map(w, h, ow, oh);
+        let ((x0, y0), (x1, y1)) = (out.apply(0.0, 0.0), out.apply(f64::from(w), f64::from(h)));
+        splice_render::passage::Lies::new([x0, y0, x1 - x0, y1 - y0], &self.compositor.settings)
+    }
+
+    /// Turns `cur` (what is below and the outgoing side) into `other` (that and the incoming one) as
+    /// a transition says, in `cur`.
+    #[allow(clippy::too_many_arguments)]
+    fn pass(
+        &mut self,
+        gpu: &Gpu,
+        seq: &Project,
+        plan: &FramePlan,
+        passage: &crate::passage::Passage,
+        map: Option<(LayerPlan, Picture)>,
+        progress: f64,
+        [cur, other]: [&wgpu::Texture; 2],
+        report: &mut FrameReport,
+    ) -> Result<()> {
+        use crate::passage::Kind;
+        let (ow, oh) = (cur.width(), cur.height());
+        let [out, drawn] = scratch_in(&mut self.passage_scratch, MAX_NEST_SIZES, gpu, ow, oh)?;
+        let lies = self.lies(plan, ow, oh);
+        match &passage.kind {
+            Kind::Edge(e) => {
+                let by_map = passage.map.is_some();
+                if let Some((mut l, p)) = map {
+                    // Over the whole frame, cut off where its shape is another.
+                    let par = crate::follow::par(p.frame.sample_aspect_ratio.map(|r| r.to_f64()));
+                    let own = f64::from(p.frame.full.0) * par / f64::from(p.frame.full.1.max(1));
+                    let of = f64::from(plan.width) / f64::from(plan.height.max(1));
+                    // (And a little over: a scaled picture's size is rounded down.)
+                    l.transform.scale = (own / of).max(of / own) * 1.01;
+                    let mut one = vec![(l, p)];
+                    // (Its codes are what is meant, also where the sides are mixed as light.)
+                    let was = std::mem::replace(&mut self.compositor.settings.blend_space, BlendSpace::Signal);
+                    let made = self.flush(gpu, seq, plan, &drawn, &mut one, &mut false, ow, oh, report);
+                    self.compositor.settings.blend_space = was;
+                    made?;
+                } else if by_map {
+                    // (Its picture could not be read: the notice says so.)
+                    self.canvas.mix(gpu, cur, other, progress)?;
+                    return Ok(());
+                }
+                self.canvas.field(gpu, &out, [cur, other], by_map.then_some(&drawn), e, &lies)?;
+            }
+            Kind::Light(m) => self.canvas.light_mix(gpu, &out, [cur, other], m, &lies)?,
+            _ => return Ok(()),
+        }
+        self.canvas.copy(gpu, cur, &out)?;
+        Ok(())
+    }
+
+    /// Draws a transition that moves or smears its two sides over what is in `cur`.
+    #[allow(clippy::too_many_arguments)]
+    fn pass_alone(
+        &mut self,
+        gpu: &Gpu,
+        seq: &Project,
+        plan: &FramePlan,
+        passage: &crate::passage::Passage,
+        sides: [Option<(LayerPlan, Picture)>; 2],
+        (progress, step): (f64, f64),
+        [cur, other]: [&wgpu::Texture; 2],
+        report: &mut FrameReport,
+    ) -> Result<()> {
+        let (ow, oh) = (cur.width(), cur.height());
+        let aspect = f64::from(plan.width) / f64::from(plan.height.max(1));
+        let Some(how) = crate::passage::smears(&passage.kind, progress, step, aspect) else { return Ok(()) };
+        let [sum, alone] = scratch_in(&mut self.passage_scratch, MAX_NEST_SIZES, gpu, ow, oh)?;
+        let lies = self.lies(plan, ow, oh);
+        let mut begun = false;
+        for (side, steps) in sides.into_iter().zip(how) {
+            let Some(side) = side else { continue };
+            // By itself, on nothing.
+            let was = std::mem::replace(&mut self.compositor.settings.background, [0.0; 4]);
+            let drawn = self.flush(gpu, seq, plan, &alone, &mut vec![side], &mut false, ow, oh, report);
+            self.compositor.settings.background = was;
+            drawn?;
+            let mut src = &alone;
+            if let [first, _] = steps[..] {
+                self.canvas.smear(gpu, other, src, &first, false, &lies)?;
+                src = other;
+            }
+            if let Some(last) = steps.last() {
+                self.canvas.smear(gpu, &sum, src, last, begun, &lies)?;
+                begun = true;
+            }
+        }
+        if begun {
+            self.canvas.over(gpu, cur, &sum, &lies)?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1275,6 +1402,9 @@ impl Engine {
                 self.compositor.compose(gpu, target, &[])?;
                 *cleared = true;
             }
+            let mut masks: Vec<_> =
+                adj.fx.iter().flat_map(|f| f.masks.iter().map(crate::effects::render_mask)).collect();
+            let tracks = follow_on_frame(plan, &mut adj, &mut masks);
             // Its window is in frame coordinates, whatever its transform.
             report.placed.push(Placement {
                 clip: adj.clip.clone(),
@@ -1284,10 +1414,10 @@ impl Engine {
                 aspect: f64::from(plan.width) / f64::from(plan.height.max(1)),
                 ink: [0.0, 0.0, f64::from(plan.width), f64::from(plan.height)],
                 lens: None,
-                tracks: Vec::new(),
+                tracks,
+                went: None,
             });
             // Its crop and masks are a window in frame coordinates (a power window).
-            let masks = adj.fx.iter().flat_map(|f| f.masks.iter().map(crate::effects::render_mask)).collect();
             let mut fx = splice_render::LayerFx { masks, ..Default::default() };
             // (It has no picture of its own: one made from the picture selects nothing.)
             self.mapped(seq, &mut adj, &frame, Some(&mut fx), report)?;
@@ -1320,7 +1450,9 @@ impl Engine {
         let mut tracks = Vec::with_capacity(pending.len());
         for (l, p) in pending.iter_mut() {
             let mut fx = self.layer_fx(seq, l, p, report)?;
-            tracks.push(self.follow(seq, l, p, fx.as_mut(), report)?);
+            let mut moved = self.follow(seq, l, p, fx.as_mut(), report)?;
+            moved.extend(self.follow_masks(plan, l, p, fx.as_mut()));
+            tracks.push(moved);
             self.mapped(seq, l, p, fx.as_mut(), report)?;
             let (l, p) = (&*l, &*p);
             let mut colour = self.colour(seq, l, &p.frame)?;
@@ -1368,7 +1500,8 @@ impl Engine {
                     aspect: fw / fh.max(1.0),
                     ink,
                     lens: None,
-                    tracks: Vec::new(),
+                    tracks,
+                    went: l.went(),
                 },
                 None => Placement {
                     clip: l.clip.clone(),
@@ -1379,6 +1512,7 @@ impl Engine {
                     ink: [0.0, 0.0, w, h],
                     lens: l.finish.as_ref().and_then(|f| f.lens),
                     tracks,
+                    went: l.went(),
                 },
             };
             report.placed.push(place);
@@ -1409,14 +1543,21 @@ impl Engine {
             }
             Content::Black => {
                 // A frame-sized picture, as Premiere's generator is.
-                let fit = layer_affine(w, h, 1.0, w, h, &l.transform, ow, oh);
+                let fit = match l.went() {
+                    Some(_) => crate::geometry::moved_affine(w, h, 1.0, w, h, &l.transform).then(out),
+                    None => layer_affine(w, h, 1.0, w, h, &l.transform, ow, oh),
+                };
                 splice_render::Affine::scale(w as f64 / frame.width as f64, h as f64 / frame.height as f64).then(fit)
             }
             _ => {
                 let par = frame.sample_aspect_ratio.map_or(1.0, |r| r.to_f64()).clamp(0.01, 100.0);
                 let (iw, ih) = frame.full;
                 let flip = l.finish.as_ref().map_or([false; 2], |f| f.flip);
-                to_full(frame).then(mirror(flip, iw, ih)).then(layer_affine(iw, ih, par, w, h, &l.transform, ow, oh))
+                let placed = match l.went() {
+                    Some(_) => crate::geometry::moved_affine(iw, ih, par, w, h, &l.transform).then(out),
+                    None => layer_affine(iw, ih, par, w, h, &l.transform, ow, oh),
+                };
+                to_full(frame).then(mirror(flip, iw, ih)).then(placed)
             }
         };
         let transform = match l.shift {
@@ -1501,7 +1642,7 @@ impl Engine {
                 _ => None,
             };
             let path = original.as_deref().unwrap_or(path);
-            fx.stabilised = self.stabilised(seq, l, s, (path, n), w, h, report)?.map(|inner| {
+            fx.stabilised = self.stabilised(seq, &l.clip, s, (path, n), w, h, report)?.map(|inner| {
                 splice_render::Stabilised { inner: to_full(&p.frame).then(inner).then(from_full(&p.frame)) }
             });
         }
@@ -1607,6 +1748,93 @@ impl Engine {
         Ok(out)
     }
 
+    /// Puts what goes along with another clip's track where that is ([`crate::follow`]), before any
+    /// of it is drawn; its masks are moved when its own picture is known.
+    fn go_along(&mut self, seq: &Project, plan: &mut FramePlan, report: &mut FrameReport) -> Result<()> {
+        let frame = (plan.width, plan.height);
+        for l in plan.layers_mut() {
+            for i in 0..l.follows.len() {
+                let f = &l.follows[i];
+                match self.thing(seq, &f.thing, frame, report)? {
+                    Ok(now) => l.follows[i].now = Some(f.follow.moved(&now)),
+                    Err(why) if self.drawing == Strictness::Export => return Err(EngineError::Plan(why)),
+                    Err(why) => {
+                        let notice = Notice { clip: Some(l.clip.clone()), kind: NoticeKind::Warning(why) };
+                        self.note(std::slice::from_ref(&notice));
+                        report.notices.push(notice);
+                    }
+                }
+            }
+            if let Some(by) = l.went() {
+                l.transform = crate::follow::placed(&l.transform, &by, frame);
+            }
+        }
+        Ok(())
+    }
+
+    /// Where a tracked thing is on a frame, or why that cannot be said.
+    fn thing(
+        &mut self,
+        seq: &Project,
+        t: &crate::follow::ThingPlan,
+        frame: (u32, u32),
+        report: &mut FrameReport,
+    ) -> Result<std::result::Result<splice_model::follow::Thing, String>> {
+        let transform = match &t.follow {
+            Some(f) => match self.thing(seq, &f.thing, frame, report)? {
+                Ok(now) => crate::follow::placed(&t.transform, &f.follow.moved(&now), frame),
+                Err(why) => return Ok(Err(why)),
+            },
+            None => t.transform,
+        };
+        let Some(m) = seq.media_by_id(&t.media) else { return Ok(Err(crate::follow::GONE.into())) };
+        let Some(path) = self.resolve(m) else {
+            return Ok(Err(format!("what this follows is in {}, which is offline", m.name)));
+        };
+        let original = self.original_of(m);
+        if original.as_deref().and_then(|p| self.print_of(p)).is_some_and(|p| p != t.track.file) {
+            return Ok(Err(crate::track::OTHER_FILE.into()));
+        }
+        let (size, par) = match self.open(&path) {
+            Ok(s) => (s.size, s.par),
+            Err(e) => return Ok(Err(e.to_string())),
+        };
+        let held = match &t.stabilize {
+            Some(s) => {
+                let (_, n) = self.locate(&path, t.time, t.pick)?;
+                let of = original.as_deref().unwrap_or(&path);
+                self.stabilised(seq, &t.clip, s, (of, n), size.0, size.1, report)?
+            }
+            None => None,
+        };
+        let seen = crate::follow::Seen { size, par, held };
+        Ok(Ok(crate::follow::thing(t, &seen, &transform, frame)))
+    }
+
+    /// Moves a layer's masks (`fx`'s) and its corrections' windows that go along with another
+    /// clip's track: how each is moved in the layer's picture.
+    fn follow_masks(
+        &self,
+        plan: &FramePlan,
+        l: &mut LayerPlan,
+        p: &Picture,
+        fx: Option<&mut splice_render::LayerFx>,
+    ) -> Vec<(splice_model::track::Target, splice_render::Affine)> {
+        if l.follows.iter().all(|f| f.what.is_none()) {
+            return Vec::new();
+        }
+        let frame = (plan.width, plan.height);
+        let (map, size, par) = if p.title.is_some() {
+            (title_affine(frame.0, frame.1, &l.transform), frame, 1.0)
+        } else {
+            let par = crate::follow::par(p.frame.sample_aspect_ratio.map(|r| r.to_f64()));
+            let map = from_full(&p.frame).then(self.layer(plan, l, p, frame.0, frame.1).transform);
+            (map, p.frame.full, par)
+        };
+        let mut none = Vec::new();
+        moved_masks(l, fx.map_or(&mut none, |f| &mut f.masks), &map, (size, par), frame)
+    }
+
     /// The file an item's pictures were recorded in (`None`: not there, only a stand-in for it).
     fn original_of(&self, m: &splice_model::schema::Media) -> Option<PathBuf> {
         let path = match &self.options.originals {
@@ -1637,7 +1865,7 @@ impl Engine {
     fn stabilised(
         &mut self,
         seq: &Project,
-        l: &LayerPlan,
+        clip: &splice_model::ClipId,
         s: &crate::effects::StabilizePlan,
         (path, n): (&Path, u64),
         w: u32,
@@ -1647,7 +1875,7 @@ impl Engine {
         use crate::stabilize as st;
         let export = self.drawing == Strictness::Export;
         let warn = |engine: &mut Engine, report: &mut FrameReport, what: &str| {
-            let notice = Notice { clip: Some(l.clip.clone()), kind: NoticeKind::Warning(what.to_owned()) };
+            let notice = Notice { clip: Some(clip.clone()), kind: NoticeKind::Warning(what.to_owned()) };
             engine.note(std::slice::from_ref(&notice));
             report.notices.push(notice);
         };
@@ -1735,13 +1963,13 @@ impl Engine {
             }
         };
         let (first, transforms, range) = (&entry.0, &entry.1, entry.2);
-        if export && let Some(clip) = seq.clip(&l.clip) {
+        if export && let Some(c) = seq.clip(clip) {
             // The reference's check: the clip reads only what was analysed.
-            let span = match splice_model::edit::curves::ramp_points(clip) {
-                Some(p) => splice_model::edit::curves::ramp_source(&p, clip.duration.as_secs_f64()),
-                None => clip.duration.as_secs_f64() * clip.speed(),
+            let span = match splice_model::edit::curves::ramp_points(c) {
+                Some(p) => splice_model::edit::curves::ramp_source(&p, c.duration.as_secs_f64()),
+                None => c.duration.as_secs_f64() * c.speed(),
             };
-            let source_in = clip.source_in.as_secs_f64();
+            let source_in = c.source_in.as_secs_f64();
             if source_in < range[0] - 0.02 || source_in + span > range[1] + 0.05 {
                 return Err(EngineError::Plan(st::TRIMMED.into()));
             }
@@ -2852,6 +3080,7 @@ impl Engine {
             let start_offset = info.start_offset.to_time_nearest().unwrap_or(Time::ZERO);
             let frames = info.frame_count as u64;
             let id = decoder.whole_source_id().unwrap_or_else(|| SourceId::for_path(path).unwrap_or(SourceId(0)));
+            let (size, par) = ((info.width, info.height), info.sample_aspect_ratio.map(|r| r.to_f64()));
             let (rate, index) = (info.model_frame_rate(), decoder.index().clone());
             let (developed, camera, border) = (info.developed.clone(), info.camera, info.border);
             self.sources.insert(
@@ -2863,6 +3092,8 @@ impl Engine {
                     id,
                     start_offset,
                     frames,
+                    size,
+                    par: crate::follow::par(par),
                     developed,
                     camera,
                     border,
@@ -2963,10 +3194,51 @@ impl Engine {
 }
 
 /// A picture of `w`×`h` turned over: left and right, top and bottom.
-fn mirror([across, up]: [bool; 2], w: u32, h: u32) -> splice_render::Affine {
+pub(crate) fn mirror([across, up]: [bool; 2], w: u32, h: u32) -> splice_render::Affine {
     let of = |on: bool, n: u32| if on { (-1.0, f64::from(n)) } else { (1.0, 0.0) };
     let ((a, c), (e, f)) = (of(across, w), of(up, h));
     splice_render::Affine { a, c, e, f, ..splice_render::Affine::IDENTITY }
+}
+
+/// Moves the masks and windows of `l` that go along with something; `map`: the pixels of its
+/// picture (of that size) to the frame's.
+fn moved_masks(
+    l: &mut LayerPlan,
+    masks: &mut [splice_render::Mask],
+    map: &splice_render::Affine,
+    size: ((u32, u32), f64),
+    frame: (u32, u32),
+) -> Vec<(splice_model::track::Target, splice_render::Affine)> {
+    use splice_model::track::Target;
+    let aspect = f64::from(size.0.0) * size.1 / f64::from(size.0.1.max(1));
+    let mut out = Vec::new();
+    for f in std::mem::take(&mut l.follows) {
+        if let (Some((target, nth)), Some(by)) = (f.what, &f.now) {
+            let mask = match target {
+                Target::Mask(_) => nth.and_then(|n| masks.get_mut(n)),
+                Target::Window(id) => {
+                    l.secondaries.iter_mut().find(|s| s.id == id).and_then(|s| s.drawn.window.as_mut())
+                }
+            };
+            if let Some(m) = mask
+                && let Some(pose) = crate::follow::in_picture(by, [m.x, m.y], map, size, frame)
+            {
+                out.push((target, crate::follow::move_mask(m, &pose, aspect)));
+            }
+        }
+        l.follows.push(f);
+    }
+    out
+}
+
+/// The same for an adjustment, whose masks are on the frame.
+fn follow_on_frame(
+    plan: &FramePlan,
+    l: &mut LayerPlan,
+    masks: &mut [splice_render::Mask],
+) -> Vec<(splice_model::track::Target, splice_render::Affine)> {
+    let frame = (plan.width, plan.height);
+    moved_masks(l, masks, &splice_render::Affine::IDENTITY, (frame, 1.0), frame)
 }
 
 /// From the samples of a frame to the pixels of the picture it shows, and back.
@@ -2987,6 +3259,9 @@ fn stabilised_layers(plan: &FramePlan, f: &mut dyn FnMut(&str)) {
     for l in plan.layers() {
         if let Some(s) = l.fx.as_ref().and_then(|x| x.stabilize.as_ref()) {
             f(&s.analysis);
+        }
+        for t in l.follows.iter().map(|x| &x.thing) {
+            t.stabilize.iter().for_each(|s| f(&s.analysis));
         }
         if let Content::Nested { plan, .. } = &l.content {
             stabilised_layers(plan, f);

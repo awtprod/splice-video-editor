@@ -176,15 +176,18 @@ impl SpliceApp {
         let project = self.doc.root_project()?;
         let base = self.doc.base_dir().map(Path::to_path_buf);
         let shown = foreign.path.display().to_string();
+        let store = self.shared_stabilizer().store().clone();
         self.interchange = Some(crate::interchange::Job::stoppable(format!("Saving {shown}"), move |turn| {
-            Outcome::PremiereSaved(crate::interchange::save_premiere_in_turn(
+            let (project, notes) = crate::following::without_tracks(&project, base.as_deref(), store);
+            let saved = crate::interchange::save_premiere_in_turn(
                 &project,
                 &foreign.path,
                 foreign.index,
                 base.as_deref(),
                 foreign.disk.as_ref(),
                 turn,
-            ))
+            );
+            Outcome::PremiereSaved(saved, notes)
         }));
         self.notify(format!("Saving back to {shown}…"));
         Ok(())
@@ -242,7 +245,7 @@ impl SpliceApp {
                     shown = Some(Dialog::Notes(format!("What did not carry over from {}", kind.name()), opened.notes));
                 }
             }
-            Outcome::PremiereSaved(Ok(saved)) => {
+            Outcome::PremiereSaved(Ok(saved), notes) => {
                 let kept = match &saved.disk.backup {
                     Some(b) => format!(" (the project as it was is kept as {})", b.display()),
                     None => String::new(),
@@ -252,7 +255,8 @@ impl SpliceApp {
                 if let Some(f) = self.doc.foreign.as_mut().filter(|f| f.path == saved.path) {
                     f.disk = Some(saved.disk);
                 }
-                let lost = self.inputs_not_carried();
+                let mut lost = self.inputs_not_carried();
+                lost.extend(notes);
                 if !lost.is_empty() {
                     shown = Some(Dialog::Notes("What Premiere does not get".into(), lost));
                 }
@@ -263,7 +267,7 @@ impl SpliceApp {
                 shown = Some(Dialog::TurnoverDone(report.text));
             }
             Outcome::Inspected(Err(e)) | Outcome::Opened(Err(e)) => return Err(("Could not open the project", e)),
-            Outcome::PremiereSaved(Err(e)) => return Err(("Could not save the Premiere project", e)),
+            Outcome::PremiereSaved(Err(e), _) => return Err(("Could not save the Premiere project", e)),
             Outcome::Failed(e) => return Err(("The operation failed", e)),
             Outcome::TimelineExported(_) | Outcome::TimelineImported(_) | Outcome::ResolveSaved(..) => {}
             Outcome::Turnover(Err(e)) => {
@@ -349,9 +353,11 @@ impl SpliceApp {
                         self.export_preset_row(ui, &mut s);
                         ui.label("Format");
                         let label = crate::export::label(&s.preset).to_string();
-                        egui::ComboBox::from_id_salt("export-preset").selected_text(label).width(320.0).show_ui(
-                            ui,
-                            |ui| {
+                        egui::ComboBox::from_id_salt("export-preset")
+                            .selected_text(label)
+                            .width(320.0)
+                            .height(520.0)
+                            .show_ui(ui, |ui| {
                                 for (p, l) in PRESETS {
                                     if ui.selectable_label(s.preset == *p, *l).clicked() {
                                         s.preset = (*p).to_string();
@@ -359,8 +365,7 @@ impl SpliceApp {
                                         s.asked = None;
                                     }
                                 }
-                            },
-                        );
+                            });
                         ui.end_row();
                         self.export_encoder_row(ui, &s);
                         self.export_quality_rows(ui, &mut s);
@@ -379,8 +384,9 @@ impl SpliceApp {
                         // A long path runs out of its field: the name is what tells exports apart.
                         ui.label("");
                         let name = s.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                        ui.label(RichText::new(format!("Named {name}")).small().color(theme::MUTED));
+                        ui.label(RichText::new(named(&s, &name)).small().color(theme::MUTED));
                         ui.end_row();
+                        let pictures = crate::export::pictures(&s.preset).is_some();
                         ui.label("Range");
                         ui.horizontal(|ui| {
                             ui.radio_value(&mut s.span, Span::Whole, "Whole sequence");
@@ -414,44 +420,48 @@ impl SpliceApp {
                             }
                         });
                         ui.end_row();
-                        ui.label("Colour");
-                        egui::ComboBox::from_id_salt("export-colour")
-                            .selected_text(Colour::ALL.iter().find(|(c, _)| *c == s.colour).map_or("", |(_, l)| l))
-                            .show_ui(ui, |ui| {
-                                for (c, l) in Colour::ALL {
-                                    ui.selectable_value(&mut s.colour, c, l);
-                                }
+                        if !pictures {
+                            ui.label("Colour");
+                            egui::ComboBox::from_id_salt("export-colour")
+                                .selected_text(Colour::ALL.iter().find(|(c, _)| *c == s.colour).map_or("", |(_, l)| l))
+                                .show_ui(ui, |ui| {
+                                    for (c, l) in Colour::ALL {
+                                        ui.selectable_value(&mut s.colour, c, l);
+                                    }
+                                });
+                            ui.end_row();
+                            ui.label("Sound");
+                            egui::ComboBox::from_id_salt("export-mixdown")
+                                .selected_text(
+                                    Mixdown::ALL.iter().find(|(m, _)| *m == s.mixdown).map_or("", |(_, l)| l),
+                                )
+                                .show_ui(ui, |ui| {
+                                    for (m, l) in Mixdown::ALL {
+                                        ui.selectable_value(&mut s.mixdown, m, l);
+                                    }
+                                });
+                            ui.end_row();
+                            ui.label("Loudness");
+                            ui.horizontal(|ui| {
+                                let mut on = s.loudness.is_some();
+                                let mut v = s.loudness.unwrap_or(-23.0);
+                                ui.checkbox(&mut on, "Normalize to");
+                                ui.add_enabled(
+                                    on,
+                                    egui::DragValue::new(&mut v).range(-36.0..=-8.0).speed(0.1).suffix(" LUFS"),
+                                );
+                                s.loudness = on.then_some(v);
+                                let mut cap = s.ceiling.is_some();
+                                let mut c = s.ceiling.unwrap_or(-1.0);
+                                ui.checkbox(&mut cap, "True-peak ceiling");
+                                ui.add_enabled(
+                                    cap,
+                                    egui::DragValue::new(&mut c).range(-24.0..=0.0).speed(0.1).suffix(" dBTP"),
+                                );
+                                s.ceiling = cap.then_some(c);
                             });
-                        ui.end_row();
-                        ui.label("Sound");
-                        egui::ComboBox::from_id_salt("export-mixdown")
-                            .selected_text(Mixdown::ALL.iter().find(|(m, _)| *m == s.mixdown).map_or("", |(_, l)| l))
-                            .show_ui(ui, |ui| {
-                                for (m, l) in Mixdown::ALL {
-                                    ui.selectable_value(&mut s.mixdown, m, l);
-                                }
-                            });
-                        ui.end_row();
-                        ui.label("Loudness");
-                        ui.horizontal(|ui| {
-                            let mut on = s.loudness.is_some();
-                            let mut v = s.loudness.unwrap_or(-23.0);
-                            ui.checkbox(&mut on, "Normalize to");
-                            ui.add_enabled(
-                                on,
-                                egui::DragValue::new(&mut v).range(-36.0..=-8.0).speed(0.1).suffix(" LUFS"),
-                            );
-                            s.loudness = on.then_some(v);
-                            let mut cap = s.ceiling.is_some();
-                            let mut c = s.ceiling.unwrap_or(-1.0);
-                            ui.checkbox(&mut cap, "True-peak ceiling");
-                            ui.add_enabled(
-                                cap,
-                                egui::DragValue::new(&mut c).range(-24.0..=0.0).speed(0.1).suffix(" dBTP"),
-                            );
-                            s.ceiling = cap.then_some(c);
-                        });
-                        ui.end_row();
+                            ui.end_row();
+                        }
                         self.export_captions_row(ui, &mut s);
                         ui.label("Caption files");
                         ui.horizontal(|ui| {
@@ -551,7 +561,7 @@ impl SpliceApp {
                         Some(job) => {
                             let (done, total) = job.progress();
                             ui.heading("Exporting");
-                            ui.label(job.settings.path.display().to_string());
+                            ui.label(job.settings.makes().display().to_string());
                             ui.label(job.stage());
                             let f = if total > 0 { done as f32 / total as f32 } else { 0.0 };
                             ui.add(egui::ProgressBar::new(f).text(format!("{done} of {total} frames")));
@@ -570,7 +580,7 @@ impl SpliceApp {
                         None => match self.next_export() {
                             Some(i) => {
                                 ui.heading("Exporting");
-                                ui.label(self.queue.jobs[i].settings.path.display().to_string());
+                                ui.label(self.queue.jobs[i].settings.makes().display().to_string());
                                 ui.horizontal(|ui| {
                                     ui.spinner();
                                     ui.label(crate::queue::waits_for(self.noise_before(i)));
@@ -764,4 +774,12 @@ impl SpliceApp {
             other => other,
         }
     }
+}
+
+/// What the file is called, or what an image sequence is.
+fn named(s: &ExportSettings, name: &str) -> String {
+    let Some(kind) = crate::export::pictures(&s.preset) else { return format!("Named {name}") };
+    let folder = splice_media::pictures::folder_of(std::path::Path::new(name));
+    let light = if kind == splice_media::pictures::Picture::Exr { "Linear light, Rec. 709" } else { "Rec. 709" };
+    format!("A new folder {}, with a file for each frame. {light}, no sound.", folder.display())
 }

@@ -15,7 +15,8 @@ use splice_app::commands::{Command, SelectMode};
 use splice_app::keymap::Action;
 use splice_app::speech::Do;
 use splice_model::edit::ops::PlaceMode;
-use splice_model::schema::{ClipKind, TrackKind, TrackRef};
+use splice_model::schema::{ClipKind, TrackKind, TrackRef, Transition};
+use splice_model::track::{Sample, Samples};
 use splice_model::{FrameRate, MediaId, Time, ValidProject};
 
 /// The most of the quiet beside words that goes with them, seconds.
@@ -533,7 +534,7 @@ fn only_what_a_solo_leaves_is_said_and_the_deepest_nest_is_gone_into() {
 fn told(answer: &str) -> Vec<(f64, f64)> {
     let head = answer.split(" Left for you").next().unwrap().split(" Not cut").next().unwrap();
     let times = |w: &str| {
-        let (a, b) = w.split_once('-')?;
+        let (a, b) = w.trim_end_matches(['.', ',', ';']).split_once('-')?;
         a.contains('.').then_some((a.parse().ok()?, b.parse().ok()?))
     };
     head.split_whitespace().filter_map(times).collect()
@@ -689,4 +690,292 @@ fn a_word_that_is_left_is_whole() {
     // (With them all, if that is wanted.)
     call(&mut app, "cut_words", json!({ "cuts": [{ "words": "Um" }, { "words": "Zara" }], "with_others": true }));
     assert!(!text(&mut app).contains("Zara"));
+}
+
+fn status(app: &SpliceApp) -> String {
+    app.status.as_ref().map(|s| s.text.clone()).unwrap_or_default()
+}
+
+/// The clip on a track that begins first after a time.
+fn next(app: &SpliceApp, track: i32, after: f64) -> splice_model::ClipId {
+    let on = app.doc.project().clips.iter().filter(|c| c.track.signed() == track && c.start.as_secs_f64() >= after);
+    on.min_by_key(|c| c.start).expect("one").id.clone()
+}
+
+/// The quiet beside a word ends where a transition begins; a word under one is not taken out unasked,
+/// as the transition would go; and one that goes is named, also by the tools that know no words.
+#[test]
+fn a_transition_is_not_lost_unasked_nor_unnamed() {
+    let dir = common::scratch("speech-transitions");
+    // (With footage past the cut on both sides of it.)
+    let films =
+        [("a.mov", "Water the plants every morning. 1.6 soil."), ("b.mov", "2.8 Um, Zara likes 1.2 good soil.")];
+    let mut app = talk(&dir, &films);
+    let still = dir.join("clouds.png");
+    let one = ["-f", "lavfi", "-i", "gradients=s=320x180:d=1", "-frames:v", "1", still.to_str().unwrap()];
+    splice_testmedia::ffmpeg(&one);
+    let still = import(&mut app, &still);
+    transcribe(&mut app);
+    let (a, b, cut) = (next(&app, 1, 0.0), next(&app, 1, 0.5), 2.92);
+    let from = app.doc.project().clip(&b).unwrap().start.as_secs_f64();
+    let args = json!({ "clip": b.as_str(), "edge": "start", "to": from + 2.52, "ripple": true });
+    call(&mut app, "trim_clip", args);
+    call(&mut app, "trim_clip", json!({ "clip": a.as_str(), "edge": "end", "to": cut, "ripple": true }));
+    assert!((app.doc.project().clip(&b).unwrap().start.as_secs_f64() - cut).abs() < 0.001);
+    let has = |app: &SpliceApp| app.doc.project().clip(&b).unwrap().transition_kind() != Transition::None;
+    let plain = app.doc.project().clone();
+    let set = |app: &mut SpliceApp, kind: &str, long: f64| {
+        let mut a = json!({ "clip": b.as_str(), "type": kind, "length": long });
+        if kind == "luma" {
+            a["picture"] = json!(still.as_str());
+        }
+        call(app, "set_transition", a);
+        assert!(has(app));
+    };
+    for kind in ["dissolve", "iris", "clock", "box", "luma", "push", "whip", "zoom", "leak", "blur", "film", "fade"] {
+        // It ends before the word: that goes, with no quiet from under the transition.
+        set(&mut app, kind, 1.0);
+        let (p, depth) = (app.doc.project().clone(), app.doc.editor.undo_depth());
+        let went = call(&mut app, "remove_fillers", json!({}));
+        let (from, to) = told(&went)[0];
+        assert!(has(&app) && !went.contains("transition"), "{kind}: {went}");
+        assert!(from >= cut + 0.5 - 0.001 && to > cut + 1.1 && to < cut + 1.2, "{kind}, cut at {cut}: {went}");
+        in_sync(app.doc.project());
+        whole(&mut app);
+        assert_eq!(app.doc.editor.undo_depth(), depth + 1);
+        undo(&mut app);
+        assert_eq!(app.doc.project().to_project(), p.to_project());
+
+        // The word is under it.
+        set(&mut app, kind, 2.4);
+        let p = app.doc.project().clone();
+        let left = call(&mut app, "remove_fillers", json!({}));
+        let why = "into “b.mov” on V1 lies in it and would be removed";
+        assert!(left.starts_with("None is said") && left.contains(why), "{kind}: {left}");
+        assert!(ValidProject::ptr_eq(&p, app.doc.project()));
+        for args in [json!({ "words": "Um" }), json!({ "words": "morning. Um, Zara" })] {
+            let went = call(&mut app, "cut_words", json!({ "cuts": [args] }));
+            assert!(!has(&app) && went.contains("(removes the transition “") && went.contains(" entirely)"), "{went}");
+            assert_eq!(told(&went).len(), 1, "a chosen passage goes over it in one cut: {went}");
+            assert!(status(&app).contains("the transition “"), "{}", status(&app));
+            in_sync(app.doc.project());
+            undo(&mut app);
+            assert_eq!(app.doc.project().to_project(), p.to_project());
+        }
+        app.replace_document(splice_app::document::Document::from_valid(plain.clone()));
+        app.said_when_found();
+    }
+
+    // A pause with the end of one in it stays unless asked for, one without goes.
+    set(&mut app, "iris", 4.6);
+    let went = call(&mut app, "shorten_pauses", json!({ "longer_than": 1.0, "to": 0.3 }));
+    assert!(went.contains("There is no such pause") && went.contains("something else is shown in it"), "{went}");
+    let went = call(&mut app, "shorten_pauses", json!({ "longer_than": 1.0, "to": 0.3, "with_sounds": true }));
+    assert!(!has(&app) && went.contains("the transition “"), "{went}");
+    undo(&mut app);
+    // By times alone.
+    let tool = tools::named("remove_ranges").unwrap();
+    let args = json!({ "ranges": [{ "from": cut - 0.2, "to": cut + 0.2 }], "ripple": true });
+    let Did::Said(went) = tools::run(&mut app, tool, &args).unwrap() else { panic!("it answers at once") };
+    let went: Value = serde_json::from_str(&went).unwrap();
+    let gone = went["transitionsGone"].to_string();
+    assert!(!has(&app) && gone.contains("into “b.mov” on V1"), "{went}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Something in the picture that goes from left to right, 0.05 of the frame a second.
+fn thing(file: &Path) -> splice_model::track::Track {
+    let one = |t: f64| Sample { time: (t * 1e6) as i64, at: [0.1 + 0.05 * t, 0.5], scale: 1.0, rotation: 0.0 };
+    let all: Vec<Sample> = (0..=300).map(|i| one(f64::from(i) * 0.04)).collect();
+    let run = json!({ "anchor": [0.5, 0.5], "path": Samples::new(&all).unwrap() });
+    let print = splice_engine::track::print(file).unwrap();
+    serde_json::from_value(json!({ "file": print, "runs": [run] })).unwrap()
+}
+
+/// Where the thing is that a clip on `track` goes along with, at each frame of the sequence.
+fn places(p: &ValidProject, file: &Path, track: i32) -> Vec<Option<f64>> {
+    let find = |_: &splice_model::schema::Media| Some(file.to_path_buf());
+    let mut files = splice_engine::follow::Files::new(&find, None);
+    let rate = p.frame_rate;
+    let end = rate.frame_round(p.timeline_end());
+    let mut at = |n: i64| {
+        let t = rate.frames(n);
+        let c = p.clips.iter().find(|c| c.track.signed() == track && c.start <= t && t < c.end())?;
+        let with = c.follow.as_ref()?;
+        let still = splice_engine::follow::still(p, c, with).iter().any(|s| s.0 <= t && t < s.1);
+        (!still).then(|| splice_engine::follow::thing_at(p, with, n, &mut files).unwrap().at[0])
+    };
+    (0..end).map(&mut at).collect()
+}
+
+/// Words cut out of a clip that a title goes along with: over what is left the title is where it was,
+/// on whatever piece. Where the title stays behind (no sync lock, locked), the answer says when it
+/// stands still. Extract does the same, and is refused where linked clips would part.
+#[test]
+fn a_title_goes_on_with_the_thing_over_cuts_or_it_is_said() {
+    let dir = common::scratch("speech-follows");
+    let mut app = talk(&dir, &[("a.mov", "Um, Water the plants Um, every morning. 1.4 Um, Zara likes good soil.")]);
+    // (Somebody else, in the quiet, in a picture that goes along with the same thing.)
+    let c = import(&mut app, &self::film(&dir, "c.mov", "3.3 Um,"));
+    beside(&mut app, &c, "V2", 0.0);
+    transcribe(&mut app);
+    let file = dir.join("a.mov");
+    let film = next(&app, 1, 0.0);
+    let mask = splice_model::schema::Mask { track: Some(thing(&file)), ..splice_app::effects::new_mask("ellipse") };
+    let fx = splice_model::schema::Effects { masks: Some(vec![mask]), ..Default::default() };
+    let fx = splice_app::effects::ClipFx { effects: Some(fx), ..Default::default() };
+    app.run(Command::SetFx(film.clone(), Box::new(fx))).unwrap();
+    let long = length(&app);
+    call(&mut app, "add_title", json!({ "text": "Here", "at": 0, "length": long }));
+    let on = app.doc.project().clips.iter().find(|c| c.kind == ClipKind::Title).unwrap();
+    let (title, track, name) = (on.id.clone(), on.track.signed(), format!("V{}", on.track.index()));
+    call(&mut app, "follow_track", json!({ "clip": title.as_str(), "to": film.as_str() }));
+    let other = next(&app, 2, 0.0);
+    call(&mut app, "follow_track", json!({ "clip": other.as_str(), "to": film.as_str() }));
+    let before = app.doc.project().clone();
+    let was = places(&before, &file, track);
+    assert!(was.iter().flatten().count() == was.len() && was[50] > was[0], "{was:?}");
+    let with = places(&before, &file, 2);
+    assert!(with.iter().flatten().count() == 5 * 25 + 2, "{with:?}");
+    let left = |was: &[Option<f64>], cuts: &[(f64, f64)]| -> Vec<Option<f64>> {
+        let kept = was.iter().enumerate().filter(|(i, _)| {
+            let t = (*i as f64 + 0.5) / 25.0;
+            !cuts.iter().any(|c| c.0 - 0.011 < t && t < c.1 + 0.011)
+        });
+        kept.map(|(_, p)| *p).collect()
+    };
+    let same = |a: &[Option<f64>], b: &[Option<f64>], what: &str| {
+        let near = |(a, b): (&Option<f64>, &Option<f64>)| a.zip(*b).map_or(a == b, |(a, b)| (a - b).abs() < 1e-6);
+        assert!(a.len() == b.len() && a.iter().zip(b).all(near), "{what}: {} {}", a.len(), b.len());
+    };
+    let row = |app: &mut SpliceApp, name: &str, args: Value| -> Value {
+        app.doc.editor.end_joined();
+        let Did::Said(t) = tools::run(app, tools::named(name).unwrap(), &args).unwrap() else { panic!("{name}") };
+        serde_json::from_str(&t).unwrap()
+    };
+    for (name, args) in [
+        ("remove_fillers", json!({})),
+        ("cut_words", json!({ "cuts": [{ "words": "plants" }, { "words": "Zara likes" }] })),
+        ("shorten_pauses", json!({ "longer_than": 0.5, "to": 0.2, "with_sounds": true })),
+    ] {
+        let went = row(&mut app, name, args.clone());
+        let cuts = told(went["about"].as_str().unwrap());
+        assert!(!cuts.is_empty() && went["leftBehind"].is_null(), "{name}: {went}");
+        same(&places(app.doc.project(), &file, track), &left(&was, &cuts), name);
+        same(&places(app.doc.project(), &file, 2), &left(&with, &cuts), name);
+        in_sync(app.doc.project());
+        undo(&mut app);
+        assert_eq!(app.doc.project().to_project(), before.to_project(), "{name}");
+    }
+
+    // A title that stays put: past the film's new end it stands still, and that is said.
+    for patch in [json!({ "track": name, "ripples": false }), json!({ "track": name, "locked": true })] {
+        call(&mut app, "set_track", patch.clone());
+        let p = app.doc.project().clone();
+        let went = row(&mut app, "remove_fillers", json!({}));
+        let gone: f64 = told(went["about"].as_str().unwrap()).iter().map(|c| c.1 - c.0).sum();
+        let still = went["leftBehind"].to_string();
+        assert!(still.contains(&format!("“Here” on {name}: It stands still from")), "{patch}: {went}");
+        assert!(status(&app).contains("It stands still from"), "{}", status(&app));
+        let q = app.doc.project();
+        assert_eq!(q.clip(&title).unwrap().duration, p.clip(&title).unwrap().duration);
+        let moves = places(q, &file, track).iter().flatten().count() as f64 / 25.0;
+        assert!((moves - (long - gone)).abs() < 0.05, "{moves} of {long}, {gone} gone");
+        undo(&mut app);
+        // Extract by hand.
+        call(&mut app, "set_marks", json!({ "in": 1.0, "out": 2.0 }));
+        app.run(Command::Action(Action::Extract)).unwrap();
+        let q = app.doc.project().clone();
+        assert_eq!(q.clip(&title).unwrap().duration, p.clip(&title).unwrap().duration);
+        assert!((length(&app) - long).abs() < 0.01, "the title is where it was");
+        let lost = splice_app::following::lost(&q, q.clip(&title).unwrap()).expect("the timeline says so");
+        assert!(lost.contains("It stands still from"), "{lost}");
+        // (Before the cut it is where it was, after it with the film as it is now.)
+        same(&places(&q, &file, track)[..25], &was[..25], "before");
+        same(&places(&q, &file, track)[25..50], &was[50..75], "after");
+        while !ValidProject::ptr_eq(app.doc.project(), &before) && app.doc.project().to_project() != before.to_project()
+        {
+            undo(&mut app);
+        }
+    }
+
+    // With the sound's sync lock off, film and sound would part: nothing is done.
+    call(&mut app, "set_track", json!({ "track": "A1", "ripples": false }));
+    call(&mut app, "set_marks", json!({ "in": 1.0, "out": 2.0 }));
+    let p = app.doc.project().clone();
+    let e = app.run(Command::Action(Action::Extract)).unwrap_err();
+    assert!(e.contains("A1") && e.contains("out of sync") && ValidProject::ptr_eq(&p, app.doc.project()), "{e}");
+    // (Words are on both of their tracks: those go, and the title with them.)
+    let went = row(&mut app, "remove_fillers", json!({}));
+    same(&places(app.doc.project(), &file, track), &left(&was, &told(went["about"].as_str().unwrap())), "about A1");
+    in_sync(app.doc.project());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A subclip needs no transcript of its own: it has its part of the file's, by its own times, as its
+/// edges are now; and quotes of it are what it was said to be.
+#[test]
+fn a_subclip_is_read_quoted_and_cut_by_its_words() {
+    let dir = common::scratch("speech-subclips");
+    let mut app = talk(&dir, &[]);
+    let f = film(&dir, "a.mov", "Water the plants every morning. Um, 0.2 Zara likes good soil.");
+    let file = import(&mut app, &f);
+    app.run(Command::Speech(Do::Transcribe { media: vec![file.clone()], again: false })).unwrap();
+    app.wait_speech(Duration::from_secs(60));
+    // "plants every morning. Um, Zara", and one whose clips are of the file itself.
+    let sub = |app: &mut SpliceApp, name: &str, restricted: bool| -> MediaId {
+        let args = json!({ "of": file.as_str(), "from": 1.2, "to": 3.5, "name": name, "restrict": restricted });
+        call(app, "set_subclip", args);
+        app.doc.project().media.iter().find(|m| m.name == name).unwrap().id.clone()
+    };
+    let read = |app: &mut SpliceApp, id: &MediaId| {
+        let args = tools::checked(tools::named("read_transcript").unwrap(), &json!({ "media": id.as_str() })).unwrap();
+        let Did::Said(t) = tools::run(app, tools::named("read_transcript").unwrap(), &args).unwrap() else { panic!() };
+        serde_json::from_str::<Value>(&t).unwrap()["transcript"].as_str().unwrap().to_string()
+    };
+    for restricted in [true, false] {
+        let name = if restricted { "Kept in" } else { "Free" };
+        let id = sub(&mut app, name, restricted);
+        assert_eq!(read(&mut app, &id), "0.10-2.20 plants every morning. Um, Zara\n");
+        let e = try_call(&mut app, "add_quotes", &json!({ "quotes": [{ "media": id.as_str(), "words": "likes" }] }));
+        assert!(e.unwrap_err().contains("not said there"), "past its end");
+        let (from, depth) = (length(&app), app.doc.editor.undo_depth());
+        let quotes =
+            json!([{ "media": id.as_str(), "words": "Um, Zara" }, { "media": id.as_str(), "words": "plants" }]);
+        let went = call(&mut app, "add_quotes", json!({ "quotes": quotes }));
+        assert!(went.contains("“Um, Zara”, “plants”"), "{went}");
+        assert_eq!(app.doc.editor.undo_depth(), depth + 1);
+        assert_eq!(text(&mut app), "Um, Zara plants", "{name}");
+        whole(&mut app);
+        in_sync(app.doc.project());
+        assert!((length(&app) - from - 1.6).abs() < 0.3, "{}", length(&app) - from);
+        let of = if restricted { &id } else { &file };
+        assert!(app.doc.project().clips.iter().all(|c| c.media_id.as_ref() == Some(of)), "{name}");
+        // Cut by its words as any clip is.
+        let went = call(&mut app, "remove_fillers", json!({}));
+        assert!(went.contains("“Um,”"), "{went}");
+        assert_eq!(text(&mut app), "Zara plants");
+        in_sync(app.doc.project());
+        undo(&mut app);
+        // Its edges changed: its words are others, those on the timeline are not.
+        call(&mut app, "set_subclip", json!({ "subclip": id.as_str(), "from": 0.4, "to": 3.9 }));
+        assert_eq!(read(&mut app, &id), "0.10-2.00 Water the plants every morning.\n2.10-3.40 Um, Zara likes\n");
+        assert_eq!(text(&mut app), "Um, Zara plants", "{name}");
+        undo(&mut app);
+        undo(&mut app);
+        assert!(app.doc.project().clips.is_empty());
+    }
+
+    // The file's own picture over the sound of a subclip is one recording, and no stranger's picture: the
+    // quiet beside a word goes with it as ever.
+    let id = app.doc.project().media.iter().find(|m| m.name == "Kept in").unwrap().id.clone();
+    call(&mut app, "add_clip", json!({ "media": id.as_str(), "track": "V1", "mode": "overwrite", "at": 0 }));
+    let alone = told(&call(&mut app, "remove_fillers", json!({ "only_list": true })));
+    let of = json!({ "media": file.as_str(), "track": "V1", "mode": "overwrite", "at": 0, "source_in": 1.2,
+        "source_out": 3.5, "without_sound": true });
+    call(&mut app, "add_clip", of);
+    assert_eq!(app.doc.project().clips.len(), 2);
+    assert_eq!(told(&call(&mut app, "remove_fillers", json!({ "only_list": true }))), alone);
+    assert!(alone[0].1 - alone[0].0 > 0.4, "{alone:?}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

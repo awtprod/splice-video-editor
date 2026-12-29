@@ -81,9 +81,11 @@ actions! {
     PrevMarker = "previous-marker", "Go to the previous marker";
     NextMarker = "next-marker", "Go to the next marker";
     DefaultTransition = "default-transition", "Add the default transition at the nearest cut";
+    Transitions = "transitions", "Choose a transition for the nearest cut, with a preview of each";
     DefaultAudioTransition = "default-audio-transition", "Add the default sound transition at the nearest cut";
     NewTitle = "new-title", "New title at the playhead";
     Nest = "nest", "Nest the selected clips as a sequence";
+    MakeSubclip = "make-subclip", "Make a subclip of the source monitor's marks or the selected clip";
     NewAdjustmentClip = "new-adjustment-clip", "New adjustment clip at the playhead (grades every track beneath it)";
     ToggleSnap = "toggle-snap", "Snapping on or off";
     ToggleRipple = "toggle-ripple", "Ripple mode on or off";
@@ -173,7 +175,9 @@ next-marker = CloseBracket
 default-transition = Ctrl+D
 default-audio-transition = Ctrl+Shift+D
 new-title = Ctrl+T
+transitions = Ctrl+Shift+T
 new-adjustment-clip = Ctrl+Alt+A
+make-subclip = Ctrl+U
 toggle-snap = N
 toggle-ripple = R
 tool-select = V
@@ -201,7 +205,7 @@ assistant = Ctrl+J
 ";
 
 /// Actions added since keymaps were first saved: a file from before them does not name them.
-const ADDED: [Action; 10] = [
+const ADDED: [Action; 12] = [
     Action::Cut,
     Action::Copy,
     Action::Paste,
@@ -212,6 +216,8 @@ const ADDED: [Action; 10] = [
     Action::ReplaceClip,
     Action::FullScreen,
     Action::Assistant,
+    Action::MakeSubclip,
+    Action::Transitions,
 ];
 
 /// A saved keymap file with the default keys of the actions it is too old to know, where those

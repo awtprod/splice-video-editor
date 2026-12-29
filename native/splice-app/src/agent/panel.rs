@@ -148,7 +148,8 @@ impl SpliceApp {
                         true => Button::new(RichText::new("Done").strong()).fill(theme::ACCENT_DARK),
                         false => Button::new("Done"),
                     };
-                    if ui.add(done).clicked() {
+                    // (A key that was pasted and not saved yet is one they want.)
+                    if ui.add(done).clicked() && self.keep_typed_key() {
                         self.agent.view.settings = false;
                         self.agent.view.focus = true;
                     }
@@ -729,6 +730,24 @@ impl SpliceApp {
         ui.add_space(6.0);
     }
 
+    /// Keeps the key in the field, if there is one; whether nothing was wrong with it.
+    fn keep_typed_key(&mut self) -> bool {
+        // (Out of the field in any case: a key is not to stay on a screen's memory.)
+        let text = std::mem::take(&mut self.agent.view.key);
+        let Ok(address) = self.prefs.assistant.at() else { return true };
+        if text.trim().is_empty() {
+            return true;
+        }
+        let Some(key) = ApiKey::new(&text) else {
+            self.agent.keys.trouble = Some("That is no key: it has a space or a line break in it.".into());
+            return false;
+        };
+        let wake = self.agent.wake();
+        self.agent.keys.set(&address.origin, Some(key), &wake);
+        self.agent.view.models = Models::None;
+        true
+    }
+
     fn assistant_key(&mut self, ui: &mut Ui) {
         let service = self.prefs.assistant.service;
         let Ok(address) = self.prefs.assistant.at() else { return };
@@ -755,15 +774,7 @@ impl SpliceApp {
             });
         });
         if typed {
-            // (Out of the field in any case: a key is not to stay on a screen's memory.)
-            let text = std::mem::take(&mut self.agent.view.key);
-            match ApiKey::new(&text) {
-                Some(k) => {
-                    self.agent.keys.set(&address.origin, Some(k), &wake);
-                    self.agent.view.models = Models::None;
-                }
-                None => self.agent.keys.trouble = Some("That is no key: it has a space or a line break in it.".into()),
-            }
+            self.keep_typed_key();
         }
         match &known {
             Known::Kept(_) => ui.label(muted("Kept in this computer's keychain.")),

@@ -827,6 +827,9 @@ fn every_editing_tool_does_its_work() {
     go(&mut app, "set_keyframes", json!({ "clip": v[1], "value": "opacity", "keys": [] }));
     let e = try_call(&mut app, "set_keyframes", &json!({ "clip": v[1], "value": "sharpness", "keys": keys }));
     assert!(e.as_ref().is_err_and(|e| e.contains("finish.sharpen.amount")), "{e:?}");
+    // (Nothing is tracked here; tests/assistant_all.rs has what is, and follows.)
+    let e = try_call(&mut app, "follow_track", &json!({ "clip": v[1], "to": v[0] }));
+    assert!(e.as_ref().is_err_and(|e| e.contains("Nothing on the timeline is tracked")), "{e:?}");
     go(&mut app, "stabilize", json!({ "clip": v[1], "on": true, "smoothing": 30 }));
     go(&mut app, "stabilize", json!({ "clip": v[1], "on": false }));
     go(&mut app, "reduce_noise", json!({ "clip": v[1], "on": true }));
@@ -873,6 +876,49 @@ fn every_editing_tool_does_its_work() {
     go(&mut app, "set_transition", json!({ "clip": v[1], "type": "dissolve" }));
     let e = try_call(&mut app, "set_transition", &json!({ "clip": v[1], "type": "dissolve", "direction": "up" }));
     assert!(e.as_ref().is_err_and(|e| e.contains("no direction")), "{e:?}");
+    let whole = |app: &SpliceApp| {
+        let c = app.doc.project().clip(v[1].as_str()).unwrap().clone();
+        json!([c.transition, c.transition_style])
+    };
+    for (kind, more, now) in [
+        (
+            "iris",
+            json!({ "direction": "in", "border": 2, "color": "#ff0000" }),
+            json!(["wipe", { "motion": "iris", "direction": "in", "border": 2.0, "color": "#ff0000" }]),
+        ),
+        (
+            "clock",
+            json!({ "softness": 5, "ease": "out" }),
+            json!(["wipe", { "motion": "clock", "softness": 5.0, "ease": "out" }]),
+        ),
+        (
+            "whip",
+            json!({ "direction": "left", "amount": 80 }),
+            json!(["dissolve", { "motion": "whip", "direction": "left", "amount": 80.0 }]),
+        ),
+        ("film", json!({}), json!(["dissolve", { "motion": "film" }])),
+        ("dissolve", json!({ "ease": "inOut" }), json!(["dissolve", { "ease": "inOut" }])),
+    ] {
+        let mut a = json!({ "clip": v[1], "type": kind });
+        a.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        go(&mut app, "set_transition", a);
+        assert_eq!(whole(&app), now, "{kind}");
+    }
+    assert_eq!(listed(&mut app), "dissolve");
+    for (a, says) in [
+        (json!({ "type": "luma" }), "goes by a picture"),
+        (json!({ "type": "luma", "picture": "nothing" }), "no media item"),
+        (json!({ "type": "zoom", "softness": 5 }), "no soft edge"),
+        (json!({ "type": "push", "border": 5 }), "no border"),
+        (json!({ "type": "iris", "direction": "left" }), "out, in"),
+        (json!({ "type": "whip", "ease": "in" }), "no ease"),
+        (json!({ "type": "fade", "amount": 5 }), "no amount"),
+    ] {
+        let mut a = a;
+        a["clip"] = json!(v[1]);
+        let e = try_call(&mut app, "set_transition", &a);
+        assert!(e.as_ref().is_err_and(|e| e.contains(says)), "{a}: {e:?}");
+    }
     go(&mut app, "set_transition", json!({ "clip": v[1], "type": "cut" }));
     let quieter = json!({ "clips": [a[1]], "volume": 80 });
     let e = try_call(&mut app, "set_sound", &quieter);
@@ -941,6 +987,8 @@ fn every_editing_tool_does_its_work() {
     go(&mut app, "organize_media", json!({ "media": [media[0], media[2]], "bin": "Interviews" }));
     go(&mut app, "organize_media", json!({ "media": [media[0]], "name": "Camera A", "bin": null }));
     go(&mut app, "organize_media", json!({ "remove_bin": "Interviews" }));
+    let made = go(&mut app, "set_subclip", json!({ "of": media[0], "from": 0.5, "to": 1.5, "name": "Answer" }));
+    assert!(made["about"].as_str().is_some_and(|t| t.contains("“Answer”")), "{made}");
     let cams =
         go(&mut app, "create_multicam", json!({ "media": [media[0], media[1]], "sync": "in_points", "name": "Both" }));
     assert!(cams["about"].as_str().is_some_and(|t| t.contains("multicam item is")), "{cams}");
@@ -948,6 +996,10 @@ fn every_editing_tool_does_its_work() {
     let placed = go(&mut app, "add_clip", json!({ "media": both, "mode": "overwrite", "at": 20.0, "track": "V1" }));
     let cam = placed["clips"][0]["id"].clone();
     assert_eq!(placed["clips"][0]["start"].as_f64().map(f64::round), Some(20.0), "{placed}");
+    // (A multicam clip has none itself: it is made of the camera it shows.)
+    go(&mut app, "set_subclip", json!({ "clip": cam, "name": "First camera" }));
+    let part = app.doc.project().media.iter().find(|m| m.name == "First camera").expect("made").clone();
+    assert_eq!(part.parent_media_id.as_deref(), Some(media[0].as_str()), "{part:?}");
     go(&mut app, "switch_angle", json!({ "at": 21.0, "angle": 2 }));
     go(
         &mut app,
@@ -992,9 +1044,9 @@ fn every_editing_tool_does_its_work() {
     assert!(refused.borrow().is_empty(), "{:#?}", refused.borrow());
     let all: std::collections::HashSet<&str> =
         tools::tools().iter().filter(|t| t.kind == tools::Kind::Change).map(|t| t.name).collect();
-    // (What is measured first has tests of its own, and tests/assistant_all.rs has the rest.)
+    // (What is measured or tracked first has tests of its own, and tests/assistant_all.rs has the rest.)
     used.extend(["balance_color", "normalize_sound", "duck_music", "replace_clip", "clipboard"]);
-    used.extend(["set_input_color", "set_camera_raw", "track_motion"]);
+    used.extend(["set_input_color", "set_camera_raw", "track_motion", "follow_track"]);
     // (tests/subject.rs.)
     used.extend(["magic_mask"]);
     // (And what is cut by its words, in tests/speech.rs.)
@@ -1092,6 +1144,36 @@ fn the_panel_takes_a_key_a_request_and_a_yes() {
     h.step();
     assert_eq!(clips(h.state(), "V1").len(), 3);
     assert_eq!(s.asked().len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A key that was pasted is kept when the settings are left with Done, too; what is none is said.
+#[test]
+fn done_keeps_the_key_that_was_pasted() {
+    let dir = common::scratch("assistant-key-done");
+    let mut app = with_clips(&dir);
+    let s = Stand::start(Form::Claude, vec![]);
+    app.agent.keys = Keys::with(Store::memory());
+    app.prefs.assistant.set_address(&s.address);
+    let mut h = harness(app, None, [1500.0, 1000.0]);
+    press(&mut h, egui::Modifiers::COMMAND, egui::Key::J);
+    h.step();
+    let enter = |h: &mut egui_kittest::Harness<'_, SpliceApp>, key: &str| {
+        step_until(h, "the keychain's answer", |a| !a.agent.keys.busy());
+        h.step();
+        h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("assistant-key")));
+        h.step();
+        type_text(h, key);
+        h.get_by_label("Done").click();
+        h.step();
+        step_until(h, "the key", |a| !a.agent.keys.busy());
+        h.step();
+        h.step();
+    };
+    enter(&mut h, "no key");
+    assert!(h.query_by_label_contains("That is no key").is_some() && h.query_by_label("Done").is_some());
+    enter(&mut h, "secret-key");
+    assert!(h.query_by_label("Done").is_none() && h.query_by_label("What should be done?").is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

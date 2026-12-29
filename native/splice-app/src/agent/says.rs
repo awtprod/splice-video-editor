@@ -19,7 +19,7 @@ pub(super) fn in_full(app: &mut SpliceApp, tool: &Tool, a: &Value) -> Option<Str
         "export_video" => {
             let s = super::deliver::settings(app, a).ok()?;
             let mut with = a.clone();
-            with["path"] = json!(s.path.display().to_string());
+            with["path"] = json!(s.makes().display().to_string());
             let said = says(app, &with);
             let beside = app.caption_plan(&s).ok()?.0;
             let beside: Vec<String> = beside.iter().map(|t| name(&t.path)).collect();
@@ -102,12 +102,7 @@ pub(super) fn in_full(app: &mut SpliceApp, tool: &Tool, a: &Value) -> Option<Str
         "proxies" if a["action"] == "make" && !a["folder"].is_string() => {
             Some(format!("{}, in {}", says(app, a), at(&SpliceApp::proxy_folder(&app.prefs, &app.config_dir))))
         }
-        "render_queue" if a["action"] == "retry" => {
-            let id = a["export"].as_u64();
-            let jobs = app.queue.jobs.iter().filter(|j| id.is_none_or(|i| i == j.id));
-            let files: Vec<String> = jobs.take(20).map(|j| at(&j.settings.path)).collect();
-            Some(format!("{}: {}", says(app, a), files.join(", ")))
-        }
+        "render_queue" => super::deliver::queue_question(app, a),
         _ => None,
     }
 }

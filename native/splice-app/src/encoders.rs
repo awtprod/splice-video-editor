@@ -1,6 +1,6 @@
-//! Which encoder an H.264 or HEVC export will use on this computer, in plain words.
+//! Which encoder an H.264, HEVC or AV1 export will use on this computer, in plain words.
 //!
-//! ProRes, DNxHR and FFV1 are always there. H.264 and HEVC need an encoder Splice does not ship
+//! ProRes, DNxHR and FFV1 are always there. H.264, HEVC and AV1 need an encoder Splice does not ship
 //! (x264 and x265 are GPL): the graphics hardware's, the one that comes with Windows, or the
 //! user's own FFmpeg ([`splice_media::external`]), named in Preferences or found on `PATH`.
 //! Finding out opens encoders and starts a program, which takes from a few milliseconds to
@@ -137,8 +137,8 @@ fn check(format: &str, ffmpeg: Option<&Path>) -> Answer {
         Ok(name) => return Ok(Found { what: describe_encoder(&name), external: None }),
         Err(e) => e,
     };
-    let name = if matches!(codec, VideoCodec::H264(_)) { "H.264" } else { "HEVC" };
-    let library = if matches!(codec, VideoCodec::H264(_)) { "libx264" } else { "libx265" };
+    let name = codec.family().map_or(format, |f| f.1);
+    let library = splice_media::external::library(codec);
     let own = match ffmpeg.map(Path::to_path_buf).or_else(find_on_path) {
         None => "No FFmpeg program was found on this computer's PATH.".to_string(),
         Some(program) => match ExternalFfmpeg::probe(&program, PROBE_TIMEOUT) {

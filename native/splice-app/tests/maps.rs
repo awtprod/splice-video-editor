@@ -18,6 +18,7 @@ use splice_app::clipboard::ClipEdit;
 use splice_app::commands::{Command, KeyEdit, SelectMode};
 use splice_app::effects::{ClipFx, new_mask};
 use splice_app::export::{ExportSettings, Mixdown};
+use splice_app::following::FollowEdit;
 use splice_app::grade;
 use splice_app::keymap::Action;
 use splice_app::maps_ui::{Asked, Maker, MapEdit, Work};
@@ -241,6 +242,11 @@ fn a_depth_mask_is_analyzed_drawn_undone_and_exported() {
     for gone in ["Centre X", "Width", "Track mask 1 forward from the playhead"] {
         assert!(h.query_by_label(gone).is_none(), "{gone}");
     }
+    let to = clip.clone();
+    let follow =
+        FollowEdit::Join { clip: clip.clone(), what: Some(MASK), to, target: MASK, scale: true, rotation: true };
+    let why = h.state_mut().run(Command::Follow(follow)).unwrap_err();
+    assert!(why.contains("no place of its own that could follow"), "{why}");
     let refused = exported(&mut h, &dir).unwrap_err();
     assert!(refused.contains("walk.mov at 0:00.0") && refused.contains("press Analyze"), "{refused}");
     shoot(&mut h, "maps-01-missing");
@@ -404,6 +410,84 @@ fn nothing_is_deleted_that_an_export_may_need() {
     assert_eq!(h.state_mut().shared_maps().kept().maps, 1);
     h.state_mut().run(Command::Map(MapEdit::DeleteAll)).unwrap();
     assert_eq!(h.state_mut().shared_maps().kept().maps, 0);
+}
+
+/// Pictures are refused like a video, before there is a folder for them. An export kept from last time
+/// looks again when it is started: refused by name while its map is gone, made once that is there.
+#[test]
+fn pictures_and_an_export_kept_from_last_time_need_the_map_too() {
+    let _serial = serial();
+    let Some((mut h, _, dir)) = opened("maps-kept", "depth", Tab::Effects) else { return };
+    let settings = |name: &str, preset: &str| {
+        let mut s = ExportSettings { preset: preset.into(), ..ExportSettings::new(name, &dir) };
+        (s.path, s.mixdown) = (dir.join(format!("{name}.mov")), Mixdown::None);
+        s.with_extension();
+        s
+    };
+    let refused = h.state_mut().run(Command::Export(Box::new(settings("shots", "png")))).unwrap_err();
+    assert!(refused.contains("walk.mov at 0:00.0") && refused.contains("press Analyze"), "{refused}");
+    assert!(!dir.join("shots").exists() && h.state().queue.jobs.is_empty());
+
+    analyze(&mut h, "Analyze for mask 1");
+    for (name, preset) in [("shots", "png"), ("film", "prores")] {
+        // (Large enough that the first is not over before the second is written down.)
+        let s = ExportSettings { size: Some((1920, 1080)), ..settings(name, preset) };
+        h.state_mut().queue_export(s).unwrap();
+    }
+    let kept = || {
+        let all = std::fs::read_dir(dir.join("config").join("queue")).into_iter().flatten().flatten();
+        all.filter(|e| e.path().extension().is_some_and(|e| e == "job")).count()
+    };
+    step_until(&mut h, "both are written down", |_| kept() == 2);
+    // (A crash: nothing of what closing does is done, and the one that had begun is not finished.)
+    if let Some(e) = h.state_mut().export.take() {
+        e.cancel();
+        assert!(e.wait(Duration::from_secs(60)).expect("it ends").is_err(), "it was over before the crash");
+        std::mem::forget(e);
+    }
+    drop(h);
+    assert!(kept() == 2 && !dir.join("shots").exists());
+
+    let (mut app, rs) = common::gui::gpu_app_started(&dir, false).unwrap();
+    app.maps.maker = maker;
+    let mut h = harness(app, Some(rs), [1600.0, 1500.0]);
+    step_until(&mut h, "they are read", |a| a.queue.jobs.len() == 2);
+    assert!(h.state().queue.jobs.iter().all(|j| matches!(j.state, State::Kept)));
+    let start = |h: &mut App<'_>, label: &str| {
+        h.get_all_by_label(label).for_each(|b| b.click());
+        (0..3).for_each(|_| h.step());
+        step_until(h, "both are tried", |a| a.queue.unfinished() == 0 && a.export.is_none());
+    };
+    let (maps, aside) = (h.state_mut().shared_maps().root().to_path_buf(), dir.join("aside"));
+    std::fs::rename(&maps, &aside).unwrap();
+    start(&mut h, "Start them all");
+    for j in &h.state().queue.jobs {
+        let State::Failed(why, _) = &j.state else { panic!("made without its map: {:?}", j.state) };
+        assert!(why.contains("walk.mov at 0:00.0") && why.contains("press Analyze"), "{why}");
+    }
+    assert!(!dir.join("shots").exists() && !dir.join("film.mov").exists(), "nothing was begun");
+    shoot(&mut h, "maps-07-kept");
+    let _ = std::fs::remove_dir_all(&maps);
+    std::fs::rename(&aside, &maps).unwrap();
+    start(&mut h, "Retry");
+    assert!(h.state().queue.jobs.iter().all(|j| matches!(j.state, State::Done(..))));
+    for first in [dir.join("shots").join("shots_000001.png"), dir.join("film.mov")] {
+        let args = [
+            "-v",
+            "error",
+            "-i",
+            first.to_str().unwrap(),
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ];
+        let (disc, behind) = count(&tm::ffmpeg_output(&args), 3);
+        assert!(disc > 3000 && behind < disc / 20, "{}: {disc} and {behind}", first.display());
+    }
 }
 
 /// What the row says and what an export says are the same, and the button both name is there: after a
