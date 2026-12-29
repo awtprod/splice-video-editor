@@ -1141,6 +1141,8 @@ fn a_blurred_background_is_the_same_in_a_nested_sequence() {
     let turned = with(f.mask(Kind::Subject), json!({"invert": true}));
     let bare = f.project(json!({}));
     nested::is_the_same(&mut e, &gpu, (&of(turned, 8.0), &bare), "a subject's background");
+    let outside = with(depth(99.0), json!({"invert": true}));
+    nested::is_the_same(&mut e, &gpu, (&of(outside, 8.0), &bare), "outside two distances");
 }
 
 /// Pinned by its corners, or standing in the scene of footage below: the map lies on the clip's own
