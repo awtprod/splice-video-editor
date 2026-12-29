@@ -4,10 +4,12 @@ use std::sync::{Mutex, MutexGuard};
 
 use splice_render::{Gpu, GpuOptions};
 
-/// One GPU device at a time per test binary. With several Vulkan devices alive at once in one
-/// process, lavapipe (Mesa 26.0.8) crashed with SIGSEGV in about 1 run in 12 of the compositor
-/// suite at four test threads, never at one, and also with only the tests that predate the
-/// crash. The cause is not identified; Splice itself opens one device per process.
+/// One GPU device at a time per test binary. The Vulkan loader looks through its instances without a
+/// lock where wgpu gives a thing its name (builds with debug assertions do), and crashes with SIGSEGV
+/// when another test makes or drops a device meanwhile (about 1 run in 12 of the compositor suite at
+/// four test threads). That holds for the threads that make a device's pipelines too: a [`Gpu`] waits
+/// for them when it is dropped, so none is at work when the next test has the lock. Splice itself
+/// opens one device per process.
 static SERIAL: Mutex<()> = Mutex::new(());
 
 /// A test's GPU, holding this binary's device lock until it is dropped (after the device).
