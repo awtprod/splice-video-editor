@@ -164,6 +164,11 @@ pub enum Go {
     Stop,
 }
 
+/// Gets a frame, its picture and its outline.
+pub type Done<'a> = dyn FnMut(i64, &Picture, &[f32]) -> Result<Go, Error> + 'a;
+/// The outline in a clicked frame, and what is remembered of it.
+type Anchor<M> = (Vec<f32>, Arc<M>);
+
 /// An outline in every frame of `plan` that is `wanted`. `picture` gives a frame's picture; it is asked
 /// for the clicked frames, then for runs of frames forwards, then for runs backwards. `done` gets a frame's
 /// picture and its outline ([`CELLS`] x [`CELLS`], over 0 is inside) once nothing will change it any more.
@@ -174,13 +179,13 @@ pub fn follow<E: Eyes>(
     side: usize,
     wanted: &dyn Fn(i64) -> bool,
     picture: &mut dyn FnMut(i64) -> Result<Picture, Error>,
-    done: &mut dyn FnMut(i64, &Picture, &[f32]) -> Result<Go, Error>,
+    done: &mut Done,
 ) -> Result<bool, Error> {
     let sweeps = [false, true].map(|back| (back, plan.sweep(back, wanted)));
     if sweeps.iter().all(|s| s.1.is_empty()) {
         return Ok(true);
     }
-    let mut anchors: Vec<HashMap<i64, (Vec<f32>, Arc<E::Memory>)>> = Vec::new();
+    let mut anchors: Vec<HashMap<i64, Anchor<E::Memory>>> = Vec::new();
     let mut seen: HashMap<i64, E::Seen> = HashMap::new();
     for o in &plan.objects {
         let mut made = HashMap::new();
@@ -247,6 +252,8 @@ pub fn follow<E: Eyes>(
     Ok(true)
 }
 
+/// Gets a frame, the objects that go to it, its picture, and what is seen in that if they need it.
+type Each<'a, S> = dyn FnMut(i64, &[usize], &Picture, Option<&S>) -> Result<Go, Error> + 'a;
 type Looked<S> = (Arc<Picture>, Option<Receiver<Result<S, Error>>>);
 
 /// Goes through the frames of a sweep in their order, their pictures looked at `side` by side before
@@ -257,7 +264,7 @@ fn ahead<E: Eyes>(
     sweep: &[(i64, Vec<usize>)],
     look: &dyn Fn(i64, &[usize]) -> bool,
     picture: &mut dyn FnMut(i64) -> Result<Picture, Error>,
-    each: &mut dyn FnMut(i64, &[usize], &Picture, Option<&E::Seen>) -> Result<Go, Error>,
+    each: &mut Each<E::Seen>,
 ) -> Result<bool, Error> {
     let side = side.max(1);
     type Job<S> = (Arc<Picture>, Sender<Result<S, Error>>);

@@ -107,7 +107,9 @@ fn click(frame: i64, (x, y): (f32, f32), keep: bool, object: u8) -> Click {
 }
 
 /// The middle and the number of the cells inside.
-fn middle(cells: &[f32]) -> Option<(f32, f32, usize)> {
+type Middle = (f32, f32, usize);
+
+fn middle(cells: &[f32]) -> Option<Middle> {
     let inside: Vec<usize> = (0..cells.len()).filter(|i| cells[*i] > 0.0).collect();
     let n = inside.len();
     let mean = |of: &dyn Fn(usize) -> usize, size: usize| {
@@ -118,7 +120,7 @@ fn middle(cells: &[f32]) -> Option<(f32, f32, usize)> {
 
 struct Went {
     /// The frames in the order they came out, and the middle of each outline.
-    out: Vec<(i64, Option<(f32, f32, usize)>)>,
+    out: Vec<(i64, Option<Middle>)>,
     /// The frames whose pictures were asked for.
     pictures: Vec<i64>,
     whole: bool,

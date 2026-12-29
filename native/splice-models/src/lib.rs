@@ -15,7 +15,6 @@ pub mod files;
 #[cfg(feature = "net")]
 pub mod net;
 pub mod packs;
-#[cfg(feature = "net")]
 pub mod subject;
 
 pub use content::Content;

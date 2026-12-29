@@ -1,6 +1,6 @@
 //! memories PACKS_DIR FRAMES.rgb TRUTH.a8 WxH FRAMES x,y,keep...
 //! The same frames followed with 6, 4, 2, 1 and 0 of the frames before remembered whole: how right each
-//! is against the truth, and what it costs. A frame is encoded once for all of them.
+//! is against the truth (none, -: against the 6), and what it costs. A frame is encoded once for all of them.
 use std::io::{Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -26,12 +26,14 @@ fn main() {
             Point { x: v[0] / w as f32, y: v[1] / h as f32, keep: v[2] != 0.0 }
         })
         .collect();
-    let (mut film, mut truth) = (std::fs::File::open(&a[2]).unwrap(), std::fs::File::open(&a[3]).unwrap());
+    let (mut film, mut truth) = (std::fs::File::open(&a[2]).unwrap(), std::fs::File::open(&a[3]).ok());
     let mut trails: Vec<(i64, f64, Trail<Memory>)> = Vec::new();
     for f in 0..n {
         let (mut rgb, mut t) = (vec![0; w * h * 3], vec![0; w * h]);
         film.read_exact(&mut rgb).unwrap();
-        truth.read_exact(&mut t).unwrap();
+        if let Some(f) = &mut truth {
+            f.read_exact(&mut t).unwrap();
+        }
         let p = Picture { width: w, height: h, rgb };
         let s = Instant::now();
         let seen = nets.see(&p).unwrap();
@@ -48,6 +50,9 @@ fn main() {
                 let took = s.elapsed().as_secs_f64();
                 *all += took;
                 let mine = lay(&p, &cells, Edge::default());
+                if truth.is_none() && *m == 6 {
+                    t.clone_from(&mine);
+                }
                 let count = |f: &dyn Fn(bool, bool) -> bool| {
                     mine.iter().zip(&t).filter(|(a, b)| f(**a > 127, **b > 127)).count()
                 };
