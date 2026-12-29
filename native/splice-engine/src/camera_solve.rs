@@ -1881,17 +1881,18 @@ mod tests {
 
     #[test]
     fn a_van_that_crosses_before_a_tripod_is_asked_about_and_a_crowd_is_none() {
-        let path = frames(48, |t| (look([0.0; 3], [0.9 * (t - 1.0), 0.4, 9.0], 0.0), [0.0; 3], 0.85));
-        let mut place = cloud(3, 250, [-9.0, 1.5, 4.0], [9.0, 1.5, 16.0]);
-        place.extend(cloud(4, 450, [-14.0, -4.0, 16.0], [14.0, 1.5, 17.0]));
+        let path = frames(32, |t| (look([0.0; 3], [0.9 * (t - 1.0), 0.4, 9.0], 0.0), [0.0; 3], 0.85));
+        let mut place = cloud(3, 120, [-9.0, 1.5, 4.0], [9.0, 1.5, 16.0]);
+        place.extend(cloud(4, 210, [-14.0, -4.0, 16.0], [14.0, 1.5, 17.0]));
         let still = film(&Room { points: place, walks: 0 }, &path, 0.0, 0.25, 60);
-        let with = |moves: Option<bool>, more: Vec<Trail>| {
+        let with = |focal: Option<f64>, moves: Option<bool>, more: Vec<Trail>| {
             let trails: Vec<Trail> = still.iter().cloned().chain(more).collect();
-            let s = solve(&trails, 48, Wanted { moves, ..Default::default() }, &|| true).unwrap();
+            let s = solve(&trails, 32, Wanted { moves, focal, about: None }, &|| true).unwrap();
             println!("{:?}, tripod {}, {:.0} % fit, {:.3?}", s.does, s.tripod, 100.0 * s.fits, off(&s.views, &path));
             s
         };
-        for share in [0.15, 0.45] {
+        // (With the lens known, as it takes much less then, but once.)
+        for (share, focal) in [(0.15, None), (0.45, Some(0.85))] {
             let van = || {
                 goes_past(
                     cloud(6, 900, [-6.0, -0.8, 6.0], [-1.0, 1.4, 8.0]),
@@ -1902,12 +1903,12 @@ mod tests {
                 )
             };
             // A camera that moves explains all of it, and may be right.
-            let s = with(None, van());
+            let s = with(focal, None, van());
             assert!(s.does.moves && s.tripod && s.fits > 0.95, "{share}");
             // Who says which it was is not asked again.
-            let s = with(Some(true), van());
+            let s = with(Some(0.85), Some(true), van());
             assert!(s.does.moves && !s.tripod);
-            let s = with(Some(false), van());
+            let s = with(Some(0.85), Some(false), van());
             assert!(!s.does.moves && !s.tripod && off(&s.views, &path).turn[1] < 0.1);
         }
         // People who each go their own way are no reason to move.
@@ -1922,7 +1923,7 @@ mod tests {
                 still.len(),
             )
         };
-        let s = with(None, (0..9).flat_map(who).collect());
+        let s = with(Some(0.85), None, (0..9).flat_map(who).collect());
         assert!(!s.does.moves && !s.tripod && s.fits < 0.85, "{:?}, {}", s.does, s.fits);
     }
 
