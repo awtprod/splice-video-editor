@@ -298,9 +298,9 @@ struct Inner {
 }
 
 /// This copy of Splice makes proxies now, and has the list of what is left to do. The file is
-/// locked for as long as it is open (`None`: where files cannot be locked).
+/// locked for as long as it is held (`None`: where files cannot be locked).
 struct Turn {
-    _lock: Option<std::fs::File>,
+    _lock: Option<splice_audio::parts::Held>,
 }
 
 #[derive(Default)]
@@ -344,7 +344,7 @@ impl Shared {
         let lock = lock.map_err(std::fs::TryLockError::Error).and_then(|f| f.try_lock().map(|()| f));
         *turn = Some(Turn {
             _lock: match lock {
-                Ok(f) => Some(f),
+                Ok(f) => Some(splice_audio::parts::Held(f)),
                 Err(std::fs::TryLockError::WouldBlock) => return false,
                 Err(std::fs::TryLockError::Error(e)) => {
                     log::warn!("copies of Splice cannot take turns at making proxies here: {e}");
@@ -1334,6 +1334,20 @@ mod tests {
         std::fs::File::options().write(true).open(&part).unwrap().set_modified(old).unwrap();
         let age = || std::fs::metadata(&part).unwrap().modified().unwrap().elapsed().unwrap_or_default();
         until("touched", &|| age() < Duration::from_secs(600));
+    }
+
+    /// A turn that is over is the next one's, also while a program that is being started still has
+    /// the file.
+    #[test]
+    fn a_turn_that_is_over_is_free() {
+        let dir = splice_testmedia::scratch("proxy-turn");
+        let copy = || Shared { file: dir.join("proxies.json"), ..Default::default() };
+        let (one, other) = (copy(), copy());
+        assert!(one.take_turn() && !other.take_turn());
+        let file = one.turn.lock().unwrap().as_ref().and_then(|t| Some(t._lock.as_ref()?.0.try_clone().unwrap()));
+        assert!(file.is_some(), "files can be locked here");
+        one.end_turn();
+        assert!(other.take_turn());
     }
 
     /// A copy of Splice that is asked for a proxy and closes before it has begun.

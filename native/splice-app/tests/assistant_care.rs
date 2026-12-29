@@ -1299,7 +1299,8 @@ fn a_request_in_and_out_of_a_nest_is_one_step() {
     let mut h = window(app);
     let state = |h: &App| {
         let p = h.state().doc.project();
-        let inside = p.media.iter().find(|m| m.id.as_str() == nest).and_then(|m| m.nested_project.as_ref()).unwrap();
+        let inside = p.media.iter().find(|m| m.id.as_str() == nest).and_then(|m| m.nested_project.as_ref());
+        let inside = inside.unwrap_or_else(|| panic!("still in the nest: {:#?}", h.state().agent.log()));
         (p.markers.iter().flatten().count(), inside.markers.iter().flatten().count())
     };
     let depth = |h: &App| h.state().doc.editor.undo_depth();
