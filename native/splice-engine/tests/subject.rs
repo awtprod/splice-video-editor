@@ -1,0 +1,283 @@
+//! What the user clicked on, found in a film file and kept as a map ([`splice_engine::subject`]). The
+//! eyes here know a thing by its colour, so no model is needed: an orange disc goes to the right before
+//! a blue background. What is tested is what comes round them: which frames, which pictures, what is
+//! kept, taken over, stopped and thrown away.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use serde_json::json;
+use splice_engine::maps::{CANCELLED, Content, Data, Made, Making, Map, Maps, Shows, State, state};
+use splice_engine::subject::{Asked, Finder, Finding, about, check};
+use splice_model::Project;
+use splice_model::maps::Click;
+use splice_models::Error;
+use splice_models::subject::shot::Picture;
+use splice_models::subject::{CELLS, Eyes, Outline, Point};
+use splice_testmedia::{self as tm, Moving, moving};
+
+const W: usize = 320;
+const H: usize = 180;
+const FRAMES: usize = 48;
+
+/// The disc's middle in frame `n`.
+fn middle(n: f64) -> [f64; 2] {
+    [60.0 + 4.0 * n, 90.0]
+}
+
+/// Orange or not, for each cell; how often it looked, slowly if it is told to.
+#[derive(Clone, Default)]
+struct ByColour {
+    looks: Arc<AtomicUsize>,
+    slow: Arc<AtomicBool>,
+    broken: Arc<AtomicBool>,
+}
+
+impl Eyes for ByColour {
+    type Seen = Vec<bool>;
+    /// Whether it is the orange that was clicked on.
+    type Memory = bool;
+
+    fn see(&self, p: &Picture) -> Result<Vec<bool>, Error> {
+        self.looks.fetch_add(1, Ordering::SeqCst);
+        if self.slow.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        if self.broken.load(Ordering::SeqCst) {
+            return Err(Error::Model("a planted failure".into()));
+        }
+        let at =
+            |i: usize| ((i / CELLS * p.height + p.height / 2) / CELLS, (i % CELLS * p.width + p.width / 2) / CELLS);
+        let orange = |(y, x): (usize, usize)| {
+            let c = &p.rgb[(y * p.width + x) * 3..];
+            f32::from(c[0]) > 1.3 * f32::from(c[2])
+        };
+        Ok((0..CELLS * CELLS).map(|i| orange(at(i))).collect())
+    }
+
+    fn outline(&self, seen: &Vec<bool>, whole: &[(usize, &bool)], _: &[&bool], c: &[Point]) -> Result<Outline, Error> {
+        let under = |p: &Point| seen[(p.y * 256.0) as usize * CELLS + (p.x * 256.0) as usize];
+        let orange = c.iter().find(|c| c.keep).map(under).unwrap_or_else(|| whole.iter().any(|w| *w.1));
+        let cells = seen.iter().map(|s| if *s == orange { 5.0 } else { -5.0 }).collect();
+        Ok(Outline { cells, there: 1.0, pointer: vec![f32::from(u8::from(orange))] })
+    }
+
+    fn remember(&self, _: &Vec<bool>, o: &Outline, _: bool) -> Result<bool, Error> {
+        Ok(o.pointer[0] > 0.0)
+    }
+}
+
+struct Film {
+    dir: PathBuf,
+    path: PathBuf,
+    maps: Arc<Maps>,
+    eyes: ByColour,
+    finder: Arc<dyn Finder>,
+}
+
+impl Film {
+    fn new(name: &str) -> Film {
+        let dir = tm::scratch(name);
+        let path = dir.join("clip.mov");
+        let thing = |t: f64| [middle(t)[0], middle(t)[1], 1.0, 0.0];
+        let scene = Moving {
+            width: W,
+            height: H,
+            radius: 30.0,
+            frames: FRAMES,
+            thing: &thing,
+            contrast: 0.6,
+            ..Default::default()
+        };
+        // (One key frame: going backwards has to read the file from its beginning.)
+        moving(&path, &scene, &["-c:v", "libx264", "-crf", "8", "-g", "300", "-pix_fmt", "yuv420p"]);
+        let eyes = ByColour::default();
+        let own = eyes.clone();
+        let finder = Arc::new(Finding::new(move || Ok(own.clone())));
+        Film { maps: Maps::new(dir.join("maps")), dir, path, eyes, finder }
+    }
+
+    fn project(&self, start: f64, long: f64, clicks: &[Click]) -> Project {
+        let map = about(clicks, &Content::of(&self.path).unwrap()).id();
+        let mask = json!({"shape": "subject", "clicks": clicks, "map": {"id": map, "source": [0, 2]}});
+        let p = json!({"name": "s", "width": W, "height": H, "fps": 24,
+            "media": [{"id": "m", "name": "clip.mov", "src": self.path, "path": self.path, "type": "video", "duration": 2}],
+            "clips": [{"id": "c", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": long, "in": start,
+                "effects": {"masks": [mask]}}]});
+        splice_model::migrate::open_any(&p.to_string()).unwrap().project
+    }
+
+    fn asked(&self, p: &Project, clicks: &[Click]) -> Asked {
+        Asked {
+            path: self.path.clone(),
+            file: Content::of(&self.path).unwrap(),
+            shows: Shows::of(p, "c").unwrap().0,
+            clicks: clicks.to_vec(),
+            maps: self.maps.clone(),
+        }
+    }
+
+    fn start(&self, p: &Project, clicks: &[Click]) -> Making {
+        let (finder, asked) = (self.finder.clone(), self.asked(p, clicks));
+        Making::start(move |c| finder.follow(&asked, c)).unwrap()
+    }
+
+    fn follow(&self, p: &Project, clicks: &[Click]) -> Result<Made, String> {
+        ended(&self.start(p, clicks))
+    }
+
+    fn state(&self, p: &Project) -> State {
+        let mask = &p.clips[0].effects.as_ref().unwrap().masks.as_ref().unwrap()[0];
+        state(p, "c", mask, &self.maps, Some(&Content::of(&self.path).unwrap()), None)
+    }
+
+    fn looks(&self) -> usize {
+        self.eyes.looks.swap(0, Ordering::SeqCst)
+    }
+}
+
+impl Drop for Film {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn ended(job: &Making) -> Result<Made, String> {
+    loop {
+        if let Some(r) = job.take() {
+            return r;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// The time of frame `n`, microseconds.
+fn time(n: usize) -> i64 {
+    (n as f64 / 24.0 * 1e6).round() as i64
+}
+
+fn click(n: usize, keep: bool, object: u8) -> Click {
+    let [x, y] = middle(n as f64);
+    Click { time: time(n), x: x / W as f64 * 100.0, y: y / H as f64 * 100.0, keep, object, ..Default::default() }
+}
+
+/// The map of frame `n` is the disc where it is then.
+fn is_the_disc(map: &Map, n: usize) {
+    let Data::Subject(d) = &map.data else { panic!("a subject") };
+    assert_eq!((map.width as usize, map.height as usize), (W, H));
+    let (mut sum, mut all) = ([0.0; 2], 0.0);
+    for (i, v) in d.iter().enumerate() {
+        let v = f64::from(*v);
+        (sum[0], sum[1], all) = (sum[0] + v * (i % W) as f64, sum[1] + v * (i / W) as f64, all + v);
+    }
+    let (at, is) = (sum.map(|s| s / all), middle(n as f64));
+    assert!((at[0] - is[0]).abs() < 1.5 && (at[1] - is[1]).abs() < 1.5, "frame {n}: {at:?}, not {is:?}");
+    let area = all / 255.0 / (std::f64::consts::PI * 900.0);
+    assert!((0.9..1.1).contains(&area), "frame {n}: {area} of the disc");
+}
+
+#[test]
+fn a_click_is_outlined_at_once_and_followed_through_what_the_clip_shows() {
+    let f = Film::new("subject-follow");
+    let clicks = [click(20, true, 0)];
+    let p = f.project(0.25, 1.5, &clicks);
+    let id = about(&clicks, &Content::of(&f.path).unwrap()).id();
+    // Looked at ahead of the click, it is not looked at again for that and for the next one.
+    f.finder.look(&f.asked(&p, &[]), time(20)).unwrap();
+    let one = f.finder.outline(&f.asked(&p, &clicks), time(20)).unwrap();
+    is_the_disc(&one.map, 20);
+    assert_eq!((one.frame, one.kept, f.looks()), (20, true, 1));
+    assert_eq!((f.maps.frames(&id), f.maps.frame(&id, 20)), (vec![20], Some(one.map)));
+    assert_eq!(f.state(&p), State::Lacking(35));
+    let made = f.follow(&p, &clicks).unwrap();
+    assert_eq!((made.id.as_str(), made.frames, made.stopped), (id.as_str(), 35, false));
+    assert_eq!(f.state(&p), State::Whole);
+    assert_eq!(f.maps.frames(&id), (6..42).collect::<Vec<u64>>());
+    (6..42).for_each(|n| is_the_disc(&f.maps.frame(&id, n as u64).unwrap(), n));
+    // Nothing is left to do, and a longer clip needs only the rest (and the few before it, to remember).
+    f.looks();
+    assert_eq!((f.follow(&p, &clicks).unwrap().frames, f.looks()), (0, 0));
+    let longer = f.project(0.0, 2.0, &clicks);
+    assert_eq!(f.follow(&longer, &clicks).unwrap().frames, 12);
+    assert!(f.looks() <= 1 + 12 + 2 * 7, "it does not start from the beginning");
+    assert_eq!(f.state(&longer), State::Whole);
+    [0, 5, 42, 47].into_iter().for_each(|n| is_the_disc(&f.maps.frame(&id, n as u64).unwrap(), n));
+}
+
+#[test]
+fn a_correction_takes_over_what_it_does_not_change() {
+    let f = Film::new("subject-correct");
+    let mut clicks = vec![click(10, true, 0), click(30, true, 0)];
+    let p = f.project(0.0, 2.0, &clicks);
+    f.follow(&p, &clicks).unwrap();
+    let was = about(&clicks, &Content::of(&f.path).unwrap()).id();
+    f.looks();
+    clicks.push(click(40, true, 0));
+    let p = f.project(0.0, 2.0, &clicks);
+    let id = about(&clicks, &Content::of(&f.path).unwrap()).id();
+    assert_ne!(id, was);
+    assert_eq!(f.state(&p), State::Missing);
+    let made = f.follow(&p, &clicks).unwrap();
+    // All 48 are there, but only what is beyond 30 was looked at: 17 frames, and the three clicked ones.
+    assert_eq!((made.frames, f.state(&p)), (48, State::Whole));
+    assert!((17..=20).contains(&f.looks()));
+    let same = |n: u64| f.maps.frame(&id, n) == f.maps.frame(&was, n);
+    assert!((0..=30).all(same));
+    // A thing that was clicked in another frame than the rest: that frame alone is not the whole outline.
+    let two = [click(10, true, 0), click(12, true, 1)];
+    let one = f.finder.outline(&f.asked(&p, &two), time(12)).unwrap();
+    assert!(!one.kept && f.maps.frames(&about(&two, &Content::of(&f.path).unwrap()).id()).is_empty());
+}
+
+#[test]
+fn stopped_it_keeps_what_it_has_and_cancelled_nothing() {
+    let f = Film::new("subject-stop");
+    f.eyes.slow.store(true, Ordering::SeqCst);
+    let clicks = [click(24, true, 0)];
+    let p = f.project(0.0, 2.0, &clicks);
+    let id = about(&clicks, &Content::of(&f.path).unwrap()).id();
+    let until = |n: usize| {
+        let job = f.start(&p, &clicks);
+        while job.progress().0 < n {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        job
+    };
+    let job = until(4);
+    job.cancel();
+    assert_eq!(ended(&job).unwrap_err(), CANCELLED);
+    assert!(f.maps.frames(&id).is_empty());
+    let job = until(6);
+    job.stop();
+    let made = ended(&job).unwrap();
+    assert!(made.stopped && (6..48).contains(&made.frames), "{made:?}");
+    let have: BTreeSet<u64> = f.maps.frames(&id).into_iter().collect();
+    assert_eq!((have.len(), f.state(&p)), (made.frames, State::Lacking(48 - made.frames)));
+    f.eyes.slow.store(false, Ordering::SeqCst);
+    assert_eq!(f.follow(&p, &clicks).unwrap().frames, 48 - made.frames);
+    (0..48).for_each(|n| is_the_disc(&f.maps.frame(&id, n as u64).unwrap(), n));
+}
+
+#[test]
+fn what_cannot_be_is_said_in_words() {
+    let f = Film::new("subject-refused");
+    let p = f.project(0.0, 2.0, &[]);
+    let why = |clicks: &[Click]| f.follow(&p, clicks).unwrap_err();
+    assert!(why(&[]).contains("Click on the person"));
+    assert!(why(&[click(0, false, 0)]).contains("Click on the person"));
+    assert!(why(&[click(0, true, 4)]).contains("at most 4 things"));
+    assert!(check(&vec![click(0, true, 0); 201]).unwrap_err().contains("at most 200 clicks"));
+    let clicks = [click(3, true, 0)];
+    assert!(f.finder.outline(&f.asked(&p, &clicks), time(4)).unwrap_err().contains("Nothing was clicked"));
+    f.eyes.broken.store(true, Ordering::SeqCst);
+    assert_eq!(why(&clicks), "The subject could not be followed: a planted failure");
+    let no_eyes = Finding::<ByColour, _>::new(|| Err("the model is not there".to_string()));
+    assert_eq!(no_eyes.outline(&f.asked(&p, &clicks), time(3)).unwrap_err(), "the model is not there");
+    // A map of other values is another map: clicks, their order, the thing they mean.
+    let id = |c: &[Click]| about(c, &Content::of(&f.path).unwrap()).id();
+    let all = [id(&[click(3, true, 0)]), id(&[click(3, false, 0)]), id(&[click(3, true, 1)]), id(&[click(4, true, 0)])];
+    assert_eq!(all.iter().collect::<BTreeSet<_>>().len(), 4);
+}
