@@ -234,7 +234,12 @@ fn on_the_disc(what: &str, e: &mut Engine, gpu: &Gpu, of: &dyn Fn(Value) -> Proj
     let hidden = draw(e, gpu, &of(window(mask.clone(), json!({"mosaic": 20}))), frame);
     // (That pass reads the picture once more: beside one that hides nothing of it.)
     let beside = json!({"shape": "ellipse", "x": -50, "y": -50, "width": 1, "height": 1});
-    let bare = draw(e, gpu, &of(window(beside, json!({"mosaic": 20}))), frame);
+    let bare = draw(e, gpu, &of(window(beside.clone(), json!({"mosaic": 20}))), frame);
+    // (Its masks are drawn in the last one, when the picture is in its place already.)
+    let both = with(masks(json!([mask])), window(beside, json!({"mosaic": 20})));
+    let cut = draw(e, gpu, &of(both), frame);
+    assert!(disc.iter().all(|i| same(&cut[*i], &bare[*i], 3.0 * BY)), "{at}: the disc of a picture with a finish");
+    assert!(behind.iter().all(|i| same(&cut[*i], &[0.0; 3], BY)), "{at}: and nothing else of it");
     let changed = |px: &Px, of: &[usize]| of.iter().filter(|i| !same(&px[**i], &bare[**i], 3.0 * BY)).count();
     assert!(changed(&hidden, &disc) > disc.len() / 2, "{at}: the disc is hidden");
     assert_eq!(changed(&hidden, &behind), 0, "{at}: the background is as it was");
@@ -327,6 +332,18 @@ fn near_far_and_the_edge_are_keyframed() {
     assert_eq!(got[0], bare[0], "nothing is graded yet");
     assert!(got[1].0 < 200 && near(got[1].1, bare[1].1), "{got:?} of {bare:?}: the disc is");
     assert_eq!(got[2], (0, 0), "everything is");
+
+    // Near goes past everything: what is left is behind it.
+    let from = json!([{"time": 0, "value": 0}, {"time": 0.5, "value": 40}, {"time": 1, "value": 100}]);
+    let open = with(f.mask(Kind::Depth), json!({"far": 99.9}));
+    let p = f.project(with(masks(json!([open])), json!({"keyframes": {"mask.0.near": from}})));
+    let disc = inner(&draw(&mut e, &gpu, &f.project(json!({})), 12), orange);
+    let half = draw(&mut e, &gpu, &p, 12);
+    let got = [0, 12, 24].map(|n| seen(&draw(&mut e, &gpu, &p, n)));
+    assert_eq!(got[0], bare[0], "everything");
+    assert!(disc.len() > 2000 && disc.iter().all(|i| same(&half[*i], &[0.0; 3], BY)), "the disc is gone");
+    assert!(near(got[1].1, bare[1].1), "{got:?} of {bare:?}: and only the disc");
+    assert_eq!(got[2], (0, 0), "nothing is that far");
 
     // The subject widened and narrowed over time, and its opacity.
     let grown = json!([{"time": 0, "value": -5}, {"time": 1, "value": 5}]);
@@ -453,6 +470,9 @@ fn what_is_not_there_selects_nothing_and_no_export_leaves_it_out() {
     };
     let refused = export(&cut(json!({})), None).unwrap_err();
     assert!(refused.contains("clip.mov at 0:00.0") && refused.contains(maps::MISSING), "{refused}");
+    let before = |frames| maps::check(&cut(json!({})), Some(&half), &|_| Some(f.path.clone()), frames);
+    assert_eq!(before((0, 48)), Err(refused.clone()), "it is known before anything is drawn");
+    assert_eq!(before((0, 24)), Ok(()));
     assert_eq!(export(&cut(json!({})), Some((0.0, 1.0))), Ok(24), "the part that is there");
     assert_eq!(export(&cut(json!({"duration": 1})), None), Ok(24), "trimmed to what is there");
     let hides = |more: Value| f.project(with(window(f.mask(Kind::Subject), json!({"mosaic": 20})), more));
