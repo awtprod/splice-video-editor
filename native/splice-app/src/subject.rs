@@ -97,6 +97,56 @@ const SHOWS: Duration = Duration::from_millis(400);
 /// A new title's text behind something.
 pub const TEXT: &str = "YOUR TITLE";
 
+/// A click as it is kept, where the file's picture lies as `map` says: percent of that. `None`: beside it.
+pub(crate) fn click_on(map: &PictureMap, at: Pos2, time: i64, keep: bool, object: u8) -> Option<Click> {
+    let fine = |v: f64| (v * 100_000.0).round() / 1000.0;
+    map.seen(at).map(|(u, v)| Click { time, x: fine(u), y: fine(v), keep, object, ..Default::default() })
+}
+
+/// The frames the assistant was shown last, and where the clips were in them.
+pub type Seen = Arc<Mutex<Vec<InFrame>>>;
+
+/// A clip in a frame of the timeline as it was drawn.
+#[derive(Clone)]
+pub struct InFrame {
+    pub clip: ClipId,
+    pub frame: i64,
+    /// Which of the file's pictures that is ([`click_time`]).
+    pub time: i64,
+    map: PictureMap,
+}
+
+/// So many are remembered.
+const SEEN: usize = 256;
+
+/// Remembers where the clips of `p` were in its frame `frame`, for clicks in percent of that.
+pub(crate) fn remember(seen: &Seen, p: &ValidProject, frame: i64, placed: &[splice_engine::Placement]) {
+    let whole = Rect::from_min_size(Pos2::ZERO, vec2(100.0, 100.0));
+    let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+    for pl in placed {
+        let times = splice_engine::maps::Shows::of(p, &pl.clip).ok().map(|s| s.0);
+        let time = times.and_then(|s| s.times(Some((frame, frame + 1))).next());
+        if let (Some(time), Some(map)) = (time, PictureMap::of_file(pl, whole)) {
+            seen.retain(|s| s.clip != pl.clip || s.frame != frame);
+            seen.push(InFrame { clip: pl.clip.clone(), frame, time: click_time(time), map });
+        }
+    }
+    let over = seen.len().saturating_sub(SEEN);
+    seen.drain(..over);
+}
+
+impl InFrame {
+    /// A click at a place of the frame, percent.
+    pub fn click(&self, (x, y): (f64, f64), keep: bool, object: u8) -> Option<Click> {
+        click_on(&self.map, Pos2::new(x as f32, y as f32), self.time, keep, object)
+    }
+
+    /// What of the file's picture (0 to 1) is at a place of the frame, percent.
+    pub fn picture(&self, x: f64, y: f64) -> Option<(f64, f64)> {
+        self.map.seen(Pos2::new(x as f32, y as f32))
+    }
+}
+
 /// Opens what finds.
 pub type Find = fn(&SpliceApp) -> Arc<dyn Finder>;
 
@@ -128,6 +178,7 @@ pub struct SubjectPanel {
     part: Option<(String, u64, Map)>,
     tint: Option<Tint>,
     shown: Option<(ValidProject, ClipId, Target, ValidProject)>,
+    pub(crate) seen: Seen,
     /// What the assistant asked for last, and why its outline could not be found.
     pub(crate) asked: Option<Wanted>,
     pub(crate) failed: Option<String>,
@@ -148,6 +199,8 @@ pub(crate) struct Wanted {
     pub target: Target,
     pub time: i64,
     pub title: Option<ClipId>,
+    /// The frame it saw it in.
+    pub seen: Option<InFrame>,
 }
 
 /// The click tool.
@@ -186,6 +239,7 @@ impl Default for SubjectPanel {
             part: None,
             tint: None,
             shown: None,
+            seen: Default::default(),
             asked: None,
             failed: None,
         }
@@ -199,6 +253,8 @@ impl SubjectPanel {
         (self.tool, self.looking, self.ahead) = (None, None, None);
         (self.part, self.tint, self.shown) = (None, None, None);
         (self.asked, self.failed, self.along) = (None, None, None);
+        // (Looks that are still being drawn write into the old one.)
+        self.seen = Default::default();
     }
 
     /// An outline is being looked for.
@@ -431,27 +487,15 @@ impl SpliceApp {
 
     /// The file's time the clip shows at the playhead, and whether the frame before it is meant.
     fn subject_time(&self, clip: &ClipId) -> Option<(Time, bool)> {
-        self.subject_time_at(clip, self.doc.editor.time)
-    }
-
-    fn subject_time_at(&self, clip: &ClipId, now: Time) -> Option<(Time, bool)> {
-        let p = self.doc.project();
+        let (p, now) = (self.doc.project(), self.doc.editor.time);
         let c = p.clip(clip).filter(|c| now >= c.start && now < c.end())?;
         let frame = p.frame_rate.frame_floor(now);
         splice_engine::maps::Shows::of(p, &c.id).ok()?.0.times(Some((frame, frame + 1))).next()
     }
 
-    /// A click as it is kept: at a time on the timeline, percent of the clip's picture.
-    pub(crate) fn click_at(
-        &self,
-        clip: &ClipId,
-        now: Time,
-        (x, y): (f64, f64),
-        keep: bool,
-        object: u8,
-    ) -> Result<Click, String> {
-        let time = click_time(self.subject_time_at(clip, now).ok_or("Put the playhead on the clip first.")?);
-        Ok(Click { time, x, y, keep, object, ..Default::default() })
+    /// Where the picture of the clip's file is on the monitor.
+    fn file_map(&self, clip: &ClipId, rect: Rect) -> Option<PictureMap> {
+        PictureMap::of_file(&self.program.renderer.placement(clip)?, rect)
     }
 
     /// Takes in an outline that was found.
@@ -589,7 +633,7 @@ impl SpliceApp {
         }
         let resp = ui.interact(rect, egui::Id::unique("subject-overlay"), Sense::click());
         let Some(mask) = self.mask_at(&tool.clip, tool.target) else { return true };
-        let (Some(now), Some(map)) = (self.subject_time(&tool.clip), self.picture_map(&tool.clip, rect)) else {
+        let (Some(now), Some(map)) = (self.subject_time(&tool.clip), self.file_map(&tool.clip, rect)) else {
             return true;
         };
         let painter = ui.painter_at(rect);
@@ -619,17 +663,9 @@ impl SpliceApp {
         if resp.clicked()
             && let Some(p) = resp.interact_pointer_pos()
         {
-            let (u, v) = map.picture(p);
             let keep = !ui.input(|i| i.modifiers.alt);
-            if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
-                let tenth = |v: f64| (v * 100_000.0).round() / 1000.0;
-                match self.click_at(&tool.clip, self.doc.editor.time, (tenth(u), tenth(v)), keep, tool.object) {
-                    Ok(c) => {
-                        let e = SubjectEdit::Click(tool.clip, tool.target, vec![c]);
-                        self.pending.push(Command::Subject(e));
-                    }
-                    Err(e) => self.notify_error(e),
-                }
+            if let Some(c) = click_on(&map, p, click_time(now), keep, tool.object) {
+                self.pending.push(Command::Subject(SubjectEdit::Click(tool.clip, tool.target, vec![c])));
             }
         }
         true

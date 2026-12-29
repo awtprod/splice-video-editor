@@ -342,6 +342,23 @@ fn apply(a: &Affine, x: f64, y: f64) -> (f64, f64) {
 }
 
 impl PictureMap {
+    /// Of the picture as it is after the stabilisation: there masks, windows and handles are.
+    pub fn of(pl: &splice_engine::Placement, rect: Rect) -> Option<PictureMap> {
+        let (pw, ph) = (f64::from(pl.picture.0.max(1)), f64::from(pl.picture.1.max(1)));
+        let (ow, oh) = (f64::from(pl.output.0.max(1)), f64::from(pl.output.1.max(1)));
+        let to_screen = Affine::scale(pw, ph)
+            .then(pl.to_output)
+            .then(Affine::scale(f64::from(rect.width()) / ow, f64::from(rect.height()) / oh))
+            .then(Affine::translate(f64::from(rect.min.x), f64::from(rect.min.y)));
+        Some(PictureMap { to_screen, to_picture: to_screen.inverse()?, lens: pl.lens, first: None, aspect: pl.aspect })
+    }
+
+    /// Of the file's own picture: there the magic mask's clicks and what was worked out of the picture are.
+    pub fn of_file(pl: &splice_engine::Placement, rect: Rect) -> Option<PictureMap> {
+        let map = PictureMap::of(pl, rect)?;
+        pl.steadied.map_or(Some(map), |s| map.moved(&s.inverse()?))
+    }
+
     pub fn screen(&self, u: f64, v: f64) -> Pos2 {
         let (u, v) = self.first.map_or((u, v), |(on, _)| apply(&on, u, v));
         let (u, v) = self.lens.map_or((u, v), |l| l.result(u, v, self.aspect));
@@ -353,6 +370,13 @@ impl PictureMap {
         let (u, v) = apply(&self.to_picture, f64::from(p.x), f64::from(p.y));
         let (u, v) = self.lens.map_or((u, v), |l| l.source(u, v, self.aspect));
         self.first.map_or((u, v), |(_, back)| apply(&back, u, v))
+    }
+
+    /// The same where the picture shows something at `p`: within its edges, and of what the file has.
+    pub fn seen(&self, p: Pos2) -> Option<(f64, f64)> {
+        let on = |(u, v): (f64, f64)| (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v);
+        let at = self.picture(p);
+        (on(apply(&self.to_picture, f64::from(p.x), f64::from(p.y))) && on(at)).then_some(at)
     }
 
     /// The same for what `first` has moved on the picture.
@@ -869,14 +893,7 @@ impl SpliceApp {
     /// fit, pixel aspect and transform; an adjustment's window is the frame): one mapping for the
     /// overlay, the handles and the eyedropper.
     pub fn picture_map(&self, id: &ClipId, rect: Rect) -> Option<PictureMap> {
-        let pl = self.program.renderer.placement(id)?;
-        let (pw, ph) = (f64::from(pl.picture.0.max(1)), f64::from(pl.picture.1.max(1)));
-        let (ow, oh) = (f64::from(pl.output.0.max(1)), f64::from(pl.output.1.max(1)));
-        let to_screen = Affine::scale(pw, ph)
-            .then(pl.to_output)
-            .then(Affine::scale(f64::from(rect.width()) / ow, f64::from(rect.height()) / oh))
-            .then(Affine::translate(f64::from(rect.min.x), f64::from(rect.min.y)));
-        Some(PictureMap { to_screen, to_picture: to_screen.inverse()?, lens: pl.lens, first: None, aspect: pl.aspect })
+        PictureMap::of(&self.program.renderer.placement(id)?, rect)
     }
 
     /// The clip the effect controls show (a picture clip that is selected).

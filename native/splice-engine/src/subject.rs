@@ -12,15 +12,20 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use splice_model::maps::{Click, MAX_CLICKS};
 use splice_models::Error;
 use splice_models::subject::edge::{Edge, lay};
-use splice_models::subject::shot::{self, OBJECTS, Picture, Plan, here};
+use splice_models::subject::shot::{self, Found, OBJECTS, Picture, Plan, here};
 use splice_models::subject::{Eyes, Point};
 
-use crate::maps::{About, CANCELLED, Content, Control, Data, Frames, Go, Made, Map, Maps, Of, Shows, Upright};
+use crate::maps::{
+    About, Beside, CANCELLED, Content, Control, Data, Frames, Go, Made, Map, Maps, NotFound, Of, Shows, Upright,
+    Writer, click_time,
+};
 
 /// What works it out, and the version of that and of how its edge is laid: with another one, all maps are
 /// made anew.
@@ -53,6 +58,8 @@ pub struct Outlined {
     pub map: Map,
     /// All that was clicked on was clicked on in this frame: it is in the store as the frame's map.
     pub kept: bool,
+    /// The things that were clicked on in it and are not found all the same (bit n: object n).
+    pub lost: u8,
 }
 
 /// Finds what was clicked on: [`Finding`] with whatever eyes.
@@ -85,6 +92,35 @@ pub fn check(clicks: &[Click]) -> Result<(), String> {
         return Err("Click on the person or thing first.".into());
     }
     Ok(())
+}
+
+/// Milliseconds a picture took when something was followed last. Until then what it took on the machine
+/// this was made on (1920 wide, 20 processor cores).
+static PACE: AtomicU32 = AtomicU32::new(500);
+
+fn paced(pictures: usize, took: Duration) {
+    // (Of a few pictures the opening of the nets is most of it.)
+    if pictures >= 8 {
+        PACE.store((took.as_millis() as u32 / pictures as u32).max(1), Ordering::Relaxed);
+    }
+}
+
+/// About how long it takes to follow `clicks` through what a clip shows, if so many of its frames
+/// are `lacking`.
+pub fn takes(shows: &Shows, clicks: &[Click], lacking: usize) -> Duration {
+    let times: Vec<i64> = shows.times(None).map(click_time).collect();
+    let (Some(a), Some(b)) = (times.iter().min(), times.iter().max()) else { return Duration::ZERO };
+    let mut things: BTreeMap<u8, Vec<i64>> = BTreeMap::new();
+    clicks.iter().filter(|c| c.keep).for_each(|c| things.entry(c.object).or_default().push(c.time));
+    let nearest = |of: &Vec<i64>, t: i64| of.iter().copied().min_by_key(|c| (c - t).abs()).unwrap_or(t);
+    // A picture is looked at once for the things that come to it forwards, and once for the others.
+    let looks = |t: &i64| things.values().map(|of| nearest(of, *t) > *t).collect::<BTreeSet<_>>().len();
+    let each = times.iter().map(looks).sum::<usize>() as f64 / times.len() as f64;
+    // (And those between the nearest click and the clip.)
+    let off = |of: &Vec<i64>| (a - nearest(of, *a)).max(nearest(of, *b) - b).max(0);
+    let way = things.values().map(off).max().unwrap_or(0) as f64;
+    let frame = ((b - a) as f64 / times.len() as f64).max(1.0);
+    Duration::from_millis(PACE.load(Ordering::Relaxed).into()).mul_f64(lacking as f64 * each + way / frame)
 }
 
 /// Finds with `E`. It is opened when something is first clicked on and kept for the next click. Following
@@ -153,16 +189,18 @@ where
                 return Err("Nothing was clicked on in this frame.".into());
             }
             let mut seen = |f: i64| Ok(looked.at(&*eyes, f as usize)?.1);
-            let (cells, whole) = here(&*eyes, &plan, n as i64, &mut seen).map_err(said)?;
+            let (found, whole) = here(&*eyes, &plan, n as i64, &mut seen).map_err(said)?;
             let (picture, _) = looked.at(&*eyes, n).map_err(said)?;
-            let map = laid(&picture, &cells, looked.frames.upright);
+            let map = laid(&picture, &found.cells, looked.frames.upright);
             if whole {
                 let about = about(&a.clicks, &a.file);
                 if a.maps.frames(&about.id(), n as u64..=n as u64).is_empty() {
-                    a.maps.write(&about)?.put(n as u64, looked.frames.span(n), &map)?;
+                    let mut writer = a.maps.write(&about)?;
+                    a.maps.not_found(writer.id()).add(n as u64, found.lost)?;
+                    writer.put(n as u64, looked.frames.span(n), &map)?;
                 }
             }
-            Ok(Outlined { frame: n as u64, map, kept: whole })
+            Ok(Outlined { frame: n as u64, map, kept: whole, lost: found.lost })
         })
     }
 
@@ -175,52 +213,105 @@ where
         let (first, last) = frames.shown(&a.shows);
         let have = a.maps.frames(&id, first as u64..=last as u64);
         let mut left: BTreeSet<i64> = (first as i64..=last as i64).filter(|n| !have.contains(&(*n as u64))).collect();
-        let made = |frames, stopped| Made { id: id.clone(), source: a.shows.range(), frames, stopped };
         let mut writer = a.maps.write(&about)?;
+        let there: BTreeSet<u64> = a.maps.frames(&id, ..).into_iter().collect();
+        let (mut beside, mut lost) = (a.maps.beside(&id, &|n| there.contains(&n)), a.maps.not_found(&id));
+        let to = Place { writer: &mut writer, beside: &mut beside, lost: &mut lost };
+        let went = self.run(a, &plan, &mut frames, &mut left, to, control);
+        if let Ok(Go::Cancel) = went {
+            beside.forget();
+            lost.forget();
+            writer.forget()?;
+            return Err(CANCELLED.into());
+        }
+        beside.end();
+        Ok(Made { id, source: a.shows.range(), frames: writer.written(), stopped: went? == Go::Stop })
+    }
+}
+
+/// Where a run puts what it finds.
+struct Place<'a> {
+    writer: &'a mut Writer,
+    beside: &'a mut Beside,
+    lost: &'a mut NotFound,
+}
+
+impl<E: Eyes, F: Fn() -> Result<E, String>> Finding<E, F> {
+    /// Puts all that is `left` to do into the map: what earlier clicks made and these do not change, then
+    /// what has to be looked for.
+    fn run(
+        &self,
+        a: &Asked,
+        plan: &Plan,
+        frames: &mut Frames,
+        left: &mut BTreeSet<i64>,
+        Place { writer, beside, lost }: Place,
+        control: &Control,
+    ) -> Result<Go, String> {
         let of = left.len();
-        // What comes out as it did before the last click, or the last few.
         for before in (1..a.clicks.len()).rev() {
-            let Ok(was) = self::plan(&frames, &a.clicks[..before]) else { continue };
-            let old = self::about(&a.clicks[..before], &a.file).id();
-            for n in a.maps.frames(&old, first as u64..=last as u64) {
+            let Ok(was) = self::plan(frames, &a.clicks[..before]) else { continue };
+            let old = about(&a.clicks[..before], &a.file).id();
+            let (Some(first), Some(last)) = (left.first(), left.last()) else { return Ok(Go::On) };
+            let not = a.maps.lost(&old);
+            for n in a.maps.frames(&old, *first as u64..=*last as u64) {
                 if !left.contains(&(n as i64)) || !plan.same(&was, n as i64) {
                     continue;
                 }
                 match control.step(writer.written(), of) {
                     Go::On => {}
-                    Go::Stop => return Ok(made(writer.written(), true)),
-                    Go::Cancel => return cancelled(writer),
+                    word => return Ok(word),
                 }
                 if let Some(map) = a.maps.frame(&old, n) {
+                    lost.add(n, not.get(&n).copied().unwrap_or(0))?;
                     writer.put(n, frames.span(n as usize), &map)?;
                     left.remove(&(n as i64));
                 }
             }
+            beside.take_over(&a.maps.beside(&old, &|_| true), &|object, n| plan.same_way(&was, object, n));
         }
         if left.is_empty() {
-            return Ok(made(writer.written(), false));
+            return Ok(Go::On);
         }
         let eyes = (self.open)()?;
-        let (word, done) = (Cell::new(Go::On), Cell::new(writer.written()));
+        // (How far it is counts the pictures, also those that only lie on the way.)
+        let (wanted, copied) = (|n: i64| left.contains(&n), writer.written());
+        let all = plan.work(&wanted, beside).max(1);
+        let (begun, waited) = (Instant::now(), Cell::new(Duration::ZERO));
+        let (word, read, done) = (Cell::new(Go::On), Cell::new(0usize), Cell::new(copied));
         let ask = || {
-            word.set(control.step(done.get(), of));
+            // (Not the clicked ones and those read ahead.)
+            let looked = read.get().saturating_sub(plan.anchors().len() + SIDE + 1);
+            let way = (looked * left.len() / all).min(left.len().saturating_sub(1));
+            let asked = Instant::now();
+            word.set(control.step(done.get().max(copied + way), of));
+            waited.set(waited.get() + asked.elapsed());
             word.get() == Go::On
         };
-        let (upright, size) = (frames.upright, size(&frames));
-        let spans = left.iter().map(|n| (*n, frames.span(*n as usize)));
-        let spans: BTreeMap<i64, _> = spans.collect();
+        let (upright, size) = (frames.upright, size(frames));
+        let spans: BTreeMap<i64, _> = left.iter().map(|n| (*n, frames.span(*n as usize))).collect();
         let mut block = Block::default();
-        let mut picture = |n: i64| if ask() { block.read(&mut frames, n as usize, size) } else { Err(Error::Stopped) };
-        let mut keep = |n: i64, picture: &Picture, cells: &[f32]| {
-            writer.put(n as u64, spans[&n], &laid(picture, cells, upright)).map_err(Error::Model)?;
+        let mut picture = |n: i64| {
+            if !ask() {
+                return Err(Error::Stopped);
+            }
+            read.set(read.get() + 1);
+            block.read(frames, n as usize, size)
+        };
+        let mut keep = |n: i64, picture: &Picture, found: &Found| {
+            let map = laid(picture, &found.cells, upright);
+            lost.add(n as u64, found.lost)
+                .and_then(|()| writer.put(n as u64, spans[&n], &map))
+                .map_err(Error::Model)?;
             done.set(writer.written());
             Ok(if ask() { shot::Go::On } else { shot::Go::Stop })
         };
-        let went = shot::follow(&eyes, &plan, SIDE, &|n| left.contains(&n), &mut picture, &mut keep);
+        let went = shot::follow(&eyes, plan, SIDE, &wanted, &mut picture, beside, &mut keep);
+        paced(read.get(), begun.elapsed().saturating_sub(waited.get()));
         match (word.get(), went) {
-            (Go::Cancel, _) => cancelled(writer),
-            (Go::Stop, _) => Ok(made(writer.written(), writer.written() < of)),
-            (Go::On, went) => went.map(|_| made(writer.written(), false)).map_err(said),
+            (Go::Cancel, _) => Ok(Go::Cancel),
+            (Go::Stop, _) => Ok(if writer.written() < of { Go::Stop } else { Go::On }),
+            (Go::On, went) => went.map(|_| Go::On).map_err(said),
         }
     }
 }
@@ -248,11 +339,6 @@ fn laid(picture: &Picture, cells: &[f32], upright: Upright) -> Map {
     let data = Data::Subject(lay(picture, cells, Edge::default()));
     let map = Map { width: picture.width as u32, height: picture.height as u32, data };
     if upright == Upright::default() { map } else { upright.back(&map) }
-}
-
-fn cancelled(writer: crate::maps::Writer) -> Result<Made, String> {
-    writer.forget()?;
-    Err(CANCELLED.into())
 }
 
 fn said(e: Error) -> String {

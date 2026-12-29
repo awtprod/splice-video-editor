@@ -28,6 +28,7 @@
 //! **Depth** is in percent of the depth of the shot, 0 the nearest and 100 the farthest, and may go
 //! over either end, where a thing comes nearer than any was when the shot began ([`depth_value`]).
 
+mod beside;
 mod coverage;
 mod frames;
 
@@ -48,6 +49,7 @@ use splice_model::track::Target;
 use splice_model::{Project, Time};
 pub use splice_models::Content;
 
+pub use beside::{Beside, NotFound};
 pub use coverage::{Take, coverage};
 pub use frames::{Frames, Rgb, Upright};
 
@@ -60,6 +62,8 @@ pub const STORE_DIR: &str = ".effects/maps";
 const ABOUT: &str = "about.json";
 /// What a file of frames ends with in its name.
 const FRAMES: &str = "frames";
+/// And a file of what lies beside them ([`Beside`]).
+const KEPT: &str = "kept";
 /// The widest and highest a map is.
 pub const LARGEST: u32 = splice_render::maps::LARGEST;
 /// What a frame's record begins with.
@@ -584,7 +588,7 @@ impl Maps {
         for f in files(&folder) {
             let name = f.file_name();
             let name = name.to_string_lossy();
-            if name == ABOUT || name.ends_with(".part") || name.ends_with(FRAMES) {
+            if name == ABOUT || [".part", FRAMES, KEPT].iter().any(|e| name.ends_with(e)) {
                 std::fs::remove_file(f.path()).map_err(|e| format!("{}: {e}", f.path().display()))?;
             }
         }

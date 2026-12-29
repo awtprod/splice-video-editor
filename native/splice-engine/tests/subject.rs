@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use splice_engine::maps::{CANCELLED, Content, Data, Made, Making, Map, Maps, Rgb, Shows, State, Upright, state};
-use splice_engine::subject::{Asked, Finder, Finding, about, check};
+use splice_engine::subject::{Asked, Finder, Finding, about, check, takes};
 use splice_model::Project;
 use splice_model::maps::Click;
 use splice_models::Error;
@@ -36,6 +36,7 @@ struct ByColour {
     /// The width and height of the picture it saw last, and the disc's middle in it (fractions).
     saw: Arc<Mutex<(usize, usize, [f64; 2])>>,
     broken: Arc<AtomicBool>,
+    loses: Arc<AtomicBool>,
 }
 
 impl Eyes for ByColour {
@@ -69,12 +70,24 @@ impl Eyes for ByColour {
     fn outline(&self, seen: &Vec<bool>, whole: &[(usize, &bool)], _: &[&bool], c: &[Point]) -> Result<Outline, Error> {
         let under = |p: &Point| seen[(p.y * 256.0) as usize * CELLS + (p.x * 256.0) as usize];
         let orange = c.iter().find(|c| c.keep).map(under).unwrap_or_else(|| whole.iter().any(|w| *w.1));
-        let cells = seen.iter().map(|s| if *s == orange { 5.0 } else { -5.0 }).collect();
-        Ok(Outline { cells, there: 1.0, pointer: vec![f32::from(u8::from(orange))] })
+        // (In a part of the film it loses the thing, if it is told to.)
+        let lost = self.loses.load(Ordering::SeqCst)
+            && c.is_empty()
+            && seen.iter().enumerate().any(|(i, s)| *s && i % CELLS > 220);
+        let cells = seen.iter().map(|s| if *s == orange && !lost { 5.0 } else { -5.0 }).collect();
+        Ok(Outline { cells, there: if lost { -1.0 } else { 1.0 }, pointer: vec![f32::from(u8::from(orange))] })
     }
 
     fn remember(&self, _: &Vec<bool>, o: &Outline, _: bool) -> Result<bool, Error> {
         Ok(o.pointer[0] > 0.0)
+    }
+
+    fn bytes(&self, m: &bool, _: bool) -> Vec<u8> {
+        vec![u8::from(*m)]
+    }
+
+    fn memory(&self, bytes: &[u8]) -> Option<bool> {
+        Some(*bytes.first()? != 0)
     }
 }
 
@@ -219,12 +232,13 @@ fn a_click_is_outlined_at_once_and_followed_through_what_the_clip_shows() {
     assert_eq!(f.state(&p), State::Whole);
     assert_eq!(f.maps.frames(&id, ..), (6..42).collect::<Vec<u64>>());
     (6..42).for_each(|n| is_the_disc(&f.maps.frame(&id, n as u64).unwrap(), n));
-    // Nothing is left to do, and a longer clip needs only the rest (and the few before it, to remember).
+    // Nothing is left to do, and a longer clip needs only the rest, on both sides: what was remembered
+    // at either end was kept.
     f.looks();
     assert_eq!((f.follow(&p, &clicks).unwrap().frames, f.looks()), (0, 0));
     let longer = f.project(0.0, 2.0, &clicks);
     assert_eq!(f.follow(&longer, &clicks).unwrap().frames, 12);
-    assert!(f.looks() <= 1 + 12 + 2 * 7, "it does not start from the beginning");
+    assert_eq!(f.looks(), 1 + 12, "it goes on from where it was");
     assert_eq!(f.state(&longer), State::Whole);
     [0, 5, 42, 47].into_iter().for_each(|n| is_the_disc(&f.maps.frame(&id, n as u64).unwrap(), n));
 }
@@ -275,6 +289,80 @@ fn a_phone_s_picture_is_seen_upright_and_kept_as_it_lies() {
             is_the_disc(&f.maps.frame(&about(&clicks, &Content::of(&f.path).unwrap()).id(), n).unwrap(), n as usize)
         });
     }
+}
+
+fn files(f: &Film, id: &str, of: &str) -> usize {
+    let all = std::fs::read_dir(f.maps.root().join(id)).unwrap();
+    all.filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with(of)).count()
+}
+
+/// What is not found is known, frame by frame, also in the map of a later click that takes the frame over,
+/// and is thrown away with the map.
+#[test]
+fn where_a_thing_was_not_found_is_kept_with_the_map() {
+    let f = Film::new("subject-lost");
+    f.eyes.loses.store(true, Ordering::SeqCst);
+    let mut clicks = vec![click(10, true, 2)];
+    let p = f.project(0.0, 2.0, &clicks);
+    let id = |c: &[Click]| about(c, &Content::of(&f.path).unwrap()).id();
+    let first = id(&clicks);
+    f.follow(&p, &clicks).unwrap();
+    assert_eq!(f.state(&p), State::Whole);
+    // (The disc's right edge is behind column 220 of 256 from x = 275 on: 90 + 4 n.)
+    let lost = f.maps.lost(&first);
+    let (from, to) = (*lost.keys().next().unwrap(), *lost.keys().last().unwrap());
+    assert!((45..=48).contains(&(from + 1)) && to == 47 && lost.len() as u64 == to - from + 1, "{lost:?}");
+    assert!(lost.values().all(|w| *w == 1 << 2));
+    // A correction before that: frames of before it are taken over, these are made again.
+    clicks.push(click(4, true, 2));
+    f.follow(&f.project(0.0, 2.0, &clicks), &clicks).unwrap();
+    assert_eq!(f.maps.lost(&id(&clicks)), lost);
+    f.maps.delete(&first).unwrap();
+    assert!(!f.maps.root().join(&first).exists() && f.maps.lost(&first).is_empty());
+}
+
+/// Two things, clicked at the two ends: no frame is finished before the way back. What was done until a
+/// stop is kept on the disk, and thrown away when it is needed no more.
+#[test]
+fn what_one_thing_had_waits_on_the_disk_for_the_other() {
+    let f = Film::new("subject-parts");
+    f.eyes.slow.store(true, Ordering::SeqCst);
+    let clicks = [click(0, true, 0), click(47, true, 1)];
+    let p = f.project(0.0, 2.0, &clicks);
+    let id = about(&clicks, &Content::of(&f.path).unwrap()).id();
+    let job = f.start(&p, &clicks);
+    // (It does not stand at nothing meanwhile.)
+    while job.progress().0 < 16 {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    job.stop();
+    let made = ended(&job).unwrap();
+    assert!(made.stopped && made.frames < 3, "{made:?}");
+    assert_eq!((files(&f, &id, "parts-"), files(&f, &id, "way-")), (1, 1));
+    f.looks();
+    f.eyes.slow.store(false, Ordering::SeqCst);
+    assert_eq!(f.follow(&p, &clicks).unwrap().frames, 48 - made.frames);
+    // (Both ways it is 96 pictures and the two clicked ones.)
+    assert!(f.looks() < 98 - 14, "the first half is not done again");
+    assert_eq!((files(&f, &id, "parts-"), files(&f, &id, "way-"), f.state(&p)), (0, 0, State::Whole));
+    (0..48).for_each(|n| is_the_disc(&f.maps.frame(&id, n).unwrap(), n as usize));
+}
+
+#[test]
+fn how_long_it_takes_goes_by_the_pictures_there_are_to_look_at() {
+    let f = Film::new("subject-takes");
+    let long = |start: f64, long: f64, clicks: &[Click], lacking: usize| {
+        let p = f.project(start, long, clicks);
+        takes(&Shows::of(&p, "c").unwrap().0, clicks, lacking).as_secs_f64()
+    };
+    let whole = long(0.0, 2.0, &[click(0, true, 0)], 48);
+    assert!(whole > 0.0);
+    let share = |s: f64, want: f64| assert!((s / whole - want).abs() < 0.1, "{} for {want}", s / whole);
+    share(long(0.0, 2.0, &[click(20, true, 0)], 24), 0.5);
+    // The way from the click to a piece that does not show it.
+    share(long(1.5, 0.5, &[click(0, true, 0)], 12), 1.0);
+    // Two things that come from both ends.
+    share(long(0.0, 2.0, &[click(0, true, 0), click(47, true, 1)], 48), 2.0);
 }
 
 /// A click goes with the picture under it, whichever way that is turned.

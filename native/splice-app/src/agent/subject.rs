@@ -12,7 +12,7 @@ use super::schema::{choice, flag, list, number, object, seconds, text, whole};
 use super::tools::{ASKS, Did, Kind, Measure, Offer, Tool, clip_of, these, time_of};
 use crate::app::SpliceApp;
 use crate::commands::Command;
-use crate::subject::{SubjectEdit, Use, Wanted};
+use crate::subject::{InFrame, SubjectEdit, Use, Wanted};
 
 pub(super) fn offered(e: &SubjectEdit) -> Offer {
     match e {
@@ -33,9 +33,9 @@ const USES: [(&str, Use); 4] = [
 pub fn tools() -> Vec<Tool> {
     let click = object(
         &[
-            ("x", number(0.0, 100.0, "Percent of the clip's own picture, from the left.")),
+            ("x", number(0.0, 100.0, "Percent of the frame you were shown (look), from the left.")),
             ("y", number(0.0, 100.0, "From the top.")),
-            ("at", seconds("On the timeline (the playhead if not given).")),
+            ("at", seconds("Which frame that was (the playhead's if not given).")),
             ("leave_out", flag("This is not part of it.")),
             ("thing", whole(1, 4, "Which of several things in one mask; 1 unless given.")),
         ],
@@ -111,7 +111,8 @@ fn magic_mask(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
     let (mut seen, mut title) = (None, None);
     if let Some(list) = a["clicks"].as_array() {
         let new = list.iter().map(|c| click(app, &clip, c)).collect::<Result<Vec<_>, _>>()?;
-        seen = new.last().map(|c| c.time);
+        let (new, mut frames): (Vec<_>, Vec<_>) = new.into_iter().unzip();
+        seen = frames.pop();
         app.run(Command::Subject(SubjectEdit::Click(clip.clone(), target, new)))?;
     }
     let clicks = is(app, &clip, target).and_then(|m| m.clicks).unwrap_or_default();
@@ -123,6 +124,7 @@ fn magic_mask(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         app.run(Command::Subject(SubjectEdit::Use(clip.clone(), n, *how)))?;
         target = Target::Window(app.secondaries.open.ok_or("The correction is gone.")?);
     }
+    let source = clip.clone();
     if let Some(text) = a["text_behind"].as_str() {
         if let Target::Window(_) = target {
             return Err("A title goes behind a clip's own magic mask: leave out use and window.".into());
@@ -130,11 +132,16 @@ fn magic_mask(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         let made = app.text_behind(&clip, text)?.ok_or("It could not be done.")?;
         (clip, target, title) = (made.copy, Target::Mask(made.mask), Some(made.title));
     }
+    let time = seen.as_ref().map(|s| s.time).or(clicks.last().map(|c| c.time)).unwrap_or_default();
+    // (Of a call without clicks: as it was seen when that place was clicked on.)
+    let seen = seen.or_else(|| {
+        let all = app.subject.seen.lock().unwrap_or_else(|e| e.into_inner());
+        all.iter().rfind(|s| s.time == time && s.clip == source).cloned()
+    });
     if a["follow"] == true {
         app.run(Command::Subject(SubjectEdit::Follow(clip.clone(), target)))?;
     }
-    let time = seen.or(clicks.last().map(|c| c.time)).unwrap_or_default();
-    app.subject.asked = Some(Wanted { clip, target, time, title });
+    app.subject.asked = Some(Wanted { clip, target, time, title, seen });
     Ok(Did::Measuring(Measure::Subject))
 }
 
@@ -155,15 +162,26 @@ fn nothing_to_go_by(p: &Project, clip: &ClipId) -> Result<(), String> {
     })
 }
 
-fn click(app: &SpliceApp, clip: &ClipId, c: &Value) -> Result<Click, String> {
+/// A click at a place of a frame the assistant was shown, and that frame.
+fn click(app: &SpliceApp, clip: &ClipId, c: &Value) -> Result<(Click, InFrame), String> {
     let p = app.doc.project();
     let t = time_of(p, &c["at"])?.unwrap_or(app.doc.editor.time);
+    if let Some(c) = p.clip(clip).filter(|c| t < c.start || t >= c.end()) {
+        let (a, b) = (c.start.as_secs_f64(), c.end().as_secs_f64());
+        return Err(format!("The clip is on the timeline from {a:.2} to {b:.2} s: click then."));
+    }
+    // (Its times have three decimals: that may be the frame before.)
+    let frame = p.frame_rate.frame_floor(t);
+    let seen = app.subject.seen.lock().unwrap_or_else(|e| e.into_inner());
+    let there = seen.iter().filter(|s| s.clip == *clip && (s.frame - frame).abs() <= 1);
+    let there = there.min_by_key(|s| (s.frame - frame).abs()).cloned().ok_or_else(|| {
+        format!("Look at {:.3} s first: x and y are counted in the frame you were shown.", t.as_secs_f64())
+    })?;
     let of = |k: &str| c[k].as_f64().unwrap_or_default();
     let object = c["thing"].as_u64().unwrap_or(1).clamp(1, 4) as u8 - 1;
-    app.click_at(clip, t, (of("x"), of("y")), c["leave_out"] != true, object).map_err(|_| {
-        let of = p.clip(clip).map(|c| (c.start.as_secs_f64(), c.end().as_secs_f64())).unwrap_or_default();
-        format!("The clip is on the timeline from {:.2} to {:.2} s: click then.", of.0, of.1)
-    })
+    let click = there.click((of("x"), of("y")), c["leave_out"] != true, object);
+    let beside = || format!("The clip's picture is not at x {}, y {} of that frame.", of("x"), of("y"));
+    Ok((click.ok_or_else(beside)?, there))
 }
 
 /// What came of the last call, once it is there; and whether it is still being worked on.
@@ -194,7 +212,7 @@ fn told(app: &mut SpliceApp, of: &Wanted) -> Result<String, String> {
         State::Lacking(n) => json!(format!("all but {n} frames of the clip: it selects nothing there")),
         _ => json!("nothing yet: call this again with follow"),
     };
-    let mut v = json!({ "clip": clip, "outline": map.as_ref().map(place), "followed": left });
+    let mut v = json!({ "clip": clip, "outline": map.as_ref().zip(of.seen.as_ref()).map(|(m, f)| place(m, |x, y| f.picture(x, y))), "followed": left });
     if let Some(title) = &of.title {
         v["title"] = json!(title);
     }
@@ -205,19 +223,25 @@ fn told(app: &mut SpliceApp, of: &Wanted) -> Result<String, String> {
     Ok(v.to_string())
 }
 
-/// Where an outline is and how much of the picture it takes, in words.
-fn place(map: &Map) -> String {
+/// Where an outline is in the frame and how much of that it takes, in words. `picture` says what of the
+/// map (0 to 1) is at a place of the frame, percent.
+fn place(map: &Map, picture: impl Fn(f64, f64) -> Option<(f64, f64)>) -> String {
+    const STEPS: usize = 200;
     let Data::Subject(d) = &map.data else { return String::new() };
     let (w, h) = (map.width as usize, map.height as usize);
-    let on = |x: usize, y: usize| d[y * w + x] >= 128;
-    let columns: Vec<usize> = (0..w).filter(|x| (0..h).any(|y| on(*x, y))).collect();
-    let rows: Vec<usize> = (0..h).filter(|y| (0..w).any(|x| on(x, *y))).collect();
-    let (Some((l, r)), Some((t, b))) = (columns.first().zip(columns.last()), rows.first().zip(rows.last())) else {
+    let percent = |i: usize| (i as f64 + 0.5) * 100.0 / STEPS as f64;
+    let on = |x: usize, y: usize| {
+        let of = |v: f64, n: usize| ((v * n as f64) as usize).min(n - 1);
+        picture(percent(x), percent(y)).is_some_and(|(u, v)| d[of(v, h) * w + of(u, w)] >= 128)
+    };
+    let all: Vec<_> = (0..STEPS * STEPS).map(|i| (i % STEPS, i / STEPS)).filter(|(x, y)| on(*x, *y)).collect();
+    let ends = |of: fn(&(usize, usize)) -> usize| Some((all.iter().map(of).min()?, all.iter().map(of).max()? + 1));
+    let (Some((l, r)), Some((t, b))) = (ends(|p| p.0), ends(|p| p.1)) else {
         return "nothing was found there".into();
     };
-    let share = d.iter().filter(|v| **v >= 128).count() as f64 * 100.0 / d.len().max(1) as f64;
-    let of = |v: usize, all: usize| (v * 100).div_ceil(all.max(1));
-    format!("x {} to {}, y {} to {}, {share:.1}% of the picture", of(*l, w), of(r + 1, w), of(*t, h), of(b + 1, h))
+    let share = all.len() as f64 * 100.0 / (STEPS * STEPS) as f64;
+    let of = |v: usize| (v * 100) as f64 / STEPS as f64;
+    format!("x {} to {}, y {} to {} of the frame, {share:.1}% of it", of(l), of(r), of(t), of(b))
 }
 
 #[cfg(test)]
@@ -231,7 +255,12 @@ mod tests {
             d[y * 20 + x] = 200;
         }
         let map = |d| Map { width: 20, height: 10, data: Data::Subject(d) };
-        assert_eq!(place(&map(d)), "x 20 to 50, y 20 to 60, 2.0% of the picture");
-        assert_eq!(place(&map(vec![100; 200])), "nothing was found there");
+        let whole = |x: f64, y: f64| Some((x / 100.0, y / 100.0));
+        assert_eq!(place(&map(d.clone()), whole), "x 20 to 50, y 20 to 60 of the frame, 2.0% of it");
+        // Half as large, and mirrored.
+        let on = |v: &(f64, f64)| (0.0..1.0).contains(&v.0) && (0.0..1.0).contains(&v.1);
+        let small = |x: f64, y: f64| Some((1.0 - (x - 25.0) / 50.0, (y - 25.0) / 50.0)).filter(on);
+        assert_eq!(place(&map(d), small), "x 50 to 65, y 35 to 55 of the frame, 0.5% of it");
+        assert_eq!(place(&map(vec![100; 200]), whole), "nothing was found there");
     }
 }
