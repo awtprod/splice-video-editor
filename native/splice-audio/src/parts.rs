@@ -37,6 +37,18 @@ const MAGIC: &[u8; 8] = b"SplPart1";
 /// The folder of parts that belong to no more than one of Splice's folders.
 const ENDING: &str = "part";
 
+/// A file that is locked, until it is dropped.
+pub struct Held(pub std::fs::File);
+
+impl Drop for Held {
+    /// (To close the file is not enough: a program that Splice is starting at this moment has the
+    /// files that are open here until it runs, and with them the lock, for as long as that takes on
+    /// a slow disk. Let go of, it is free whoever has the file.)
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Parts worked out, in a folder.
 #[derive(Clone, Debug)]
 pub struct Store {
@@ -96,10 +108,10 @@ impl Store {
     }
 
     /// Says to other windows of Splice that parts are being worked out, for as long as it is kept.
-    pub fn working(&self) -> std::io::Result<std::fs::File> {
+    pub fn working(&self) -> std::io::Result<Held> {
         let lock = self.lock()?;
         lock.lock_shared()?;
-        Ok(lock)
+        Ok(Held(lock))
     }
 
     fn lock(&self) -> std::io::Result<std::fs::File> {
@@ -114,12 +126,12 @@ impl Store {
 
     /// Keeps windows from working parts out while some are deleted, for as long as it is kept; refused while
     /// one does.
-    pub fn alone(&self) -> std::io::Result<std::fs::File> {
+    pub fn alone(&self) -> std::io::Result<Held> {
         let lock = self.lock()?;
         if let Err(std::fs::TryLockError::WouldBlock) = lock.try_lock() {
             return Err(std::io::Error::other("Another window of Splice is separating sound. Stop that first."));
         }
-        Ok(lock)
+        Ok(Held(lock))
     }
 
     /// Deletes all of them. (Only what is named as Splice names it.)

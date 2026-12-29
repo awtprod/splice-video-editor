@@ -678,8 +678,11 @@ fn parts_are_found_counted_and_deleted_as_they_should() {
     assert_eq!(store.bytes(), bytes + 5);
     let working = store.working().unwrap();
     assert!(store.clear().unwrap_err().to_string().contains("Another window") && store.bytes() == bytes + 5);
+    // (Stopped, also while a program that is being started still has the file.)
+    let copy = working.0.try_clone().unwrap();
     drop(working);
     store.clear().unwrap();
+    drop(copy);
     assert!(store.bytes() == 0 && !folder.join("x.voice-0").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
