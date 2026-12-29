@@ -50,6 +50,7 @@ pub mod markers;
 pub mod mcp;
 pub mod media_files;
 pub mod mixer;
+pub mod models_ui;
 pub mod monitor;
 pub mod multicam;
 pub mod nest_ui;

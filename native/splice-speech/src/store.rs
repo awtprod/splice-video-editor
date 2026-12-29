@@ -10,14 +10,14 @@
 //! put together with what another one has written meanwhile.
 
 use std::collections::BTreeMap;
-use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
+pub use splice_models::Content;
+use splice_models::files::Held;
 
-use crate::models::hex;
 use crate::words::{LONGEST, MOST, Word};
 
 /// The largest file of a transcript that is read.
@@ -26,63 +26,6 @@ const LARGEST: u64 = 64 << 20;
 const PLACES: usize = 5000;
 /// No file is longer, ms (a fortnight).
 const END: u32 = 14 * 24 * 3600 * 1000;
-
-/// What a media file is: how long it is, what is in parts all through it, and when it was written.
-/// A file that is moved or renamed is still the same; one that was written again is another, also
-/// where it is as long as before.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Content {
-    /// Its size and parts of it.
-    parts: String,
-    /// Nanoseconds since 1970.
-    written: u64,
-}
-
-impl Content {
-    /// Reads it from the file's size, the time it was written and 64 parts of 16 kB spread evenly
-    /// over it (1 MB in all, however large it is).
-    pub fn of(path: &Path) -> std::io::Result<Content> {
-        const PART: u64 = 1 << 14;
-        const PARTS: u64 = 64;
-        let mut f = std::fs::File::open(path)?;
-        let m = f.metadata()?;
-        let since = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).unwrap_or_default();
-        let mut sum = Sha256::new();
-        sum.update(m.len().to_le_bytes());
-        for i in 0..PARTS {
-            let last = u128::from(m.len().saturating_sub(PART));
-            f.seek(SeekFrom::Start((last * u128::from(i) / u128::from(PARTS - 1)) as u64))?;
-            let mut part = Vec::with_capacity(PART as usize);
-            (&mut f).take(PART).read_to_end(&mut part)?;
-            sum.update(&part);
-        }
-        let written = u64::try_from(since.as_nanos()).unwrap_or(u64::MAX);
-        Ok(Content { parts: hex(&sum.finalize()[..16]), written })
-    }
-
-    /// The same file, of whose sounds another than its usual one is heard.
-    pub fn stream(&self, n: usize) -> Content {
-        Content { parts: format!("{}s{n}", self.parts), written: self.written }
-    }
-
-    fn name(&self) -> String {
-        format!("{}-{}", self.parts, self.written)
-    }
-
-    fn named(name: &str) -> Option<Content> {
-        let (parts, written) = name.split_once('-')?;
-        let (sum, stream) = parts.split_once('s').unwrap_or((parts, "0"));
-        let fair = sum.len() == 32 && sum.bytes().all(|b| b.is_ascii_hexdigit()) && stream.parse::<usize>().is_ok();
-        fair.then_some(Content { parts: parts.into(), written: written.parse().ok()? })
-    }
-
-    /// Whether it is this file still, on a disk that keeps times less exactly (to two seconds).
-    fn is(&self, o: &Content) -> bool {
-        const SECOND: u64 = 1_000_000_000;
-        let whole = self.written.is_multiple_of(SECOND) || o.written.is_multiple_of(SECOND);
-        self.parts == o.parts && (self.written == o.written || whole && self.written.abs_diff(o.written) <= 2 * SECOND)
-    }
-}
 
 /// The words of a media file.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -261,7 +204,7 @@ impl Store {
     }
 
     /// Nobody else writes while this is held: two windows change one word each.
-    fn alone(&self) -> Result<crate::models::Held, String> {
+    fn alone(&self) -> Result<Held, String> {
         const WAIT: Duration = Duration::from_secs(5);
         let why = |e: std::io::Error| format!("The transcript could not be kept: {e}");
         self.folder().map_err(why)?;
@@ -271,7 +214,7 @@ impl Store {
         let until = Instant::now() + WAIT;
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(crate::models::Held(file)),
+                Ok(()) => return Ok(Held(file)),
                 Err(std::fs::TryLockError::WouldBlock) if Instant::now() < until => {
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -387,7 +330,7 @@ impl Store {
     pub fn earlier(&self, of: &Content, place: &Path) -> Option<Transcript> {
         let name = place.to_string_lossy();
         let there = self.places().into_iter().rfind(|(p, _)| *p == name).and_then(|(_, id)| Content::named(&id));
-        let same = self.all().into_iter().map(|a| a.0).filter(|c| c.parts == of.parts).max_by_key(|c| c.written);
+        let same = self.all().into_iter().map(|a| a.0).filter(|c| c.same_parts(of)).max_by_key(Content::written);
         let was = there.into_iter().chain(same).find(|c| !c.is(of))?;
         self.read(&was).ok().flatten()
     }
@@ -398,7 +341,7 @@ impl Store {
         let _alone = self.alone()?;
         let mut places = self.places();
         let name = place.to_string_lossy();
-        let was = |id: &str| Content::named(id).filter(|c| c.parts == of.parts).is_some();
+        let was = |id: &str| Content::named(id).is_some_and(|c| c.same_parts(of));
         // (What came to a place later is another file's.)
         let until = |place: &str| places.iter().rposition(|(p, id)| p == place && was(id));
         let earlier = |n: usize, place: &str| until(place).is_some_and(|last| n <= last);
@@ -406,7 +349,7 @@ impl Store {
         let gone: Vec<String> =
             all.filter(|(n, (p, _))| *p == name || earlier(*n, p)).map(|(_, p)| p.1.clone()).collect();
         for (c, path) in self.all() {
-            if c.parts == of.parts || gone.contains(&c.name()) {
+            if c.same_parts(of) || gone.contains(&c.name()) {
                 std::fs::remove_file(path).map_err(|e| format!("The transcript could not be deleted: {e}"))?;
             }
         }
@@ -513,7 +456,7 @@ mod tests {
         std::fs::write(&f, &data).unwrap();
         written(&f, 1003, 1);
         let after = Content::of(&f).unwrap();
-        assert!(after != now && after.parts == now.parts && !after.is(&now));
+        assert!(after != now && after.same_parts(&now) && !after.is(&now));
         let s = Store::new(d.join("kept"));
         s.write(&now, &f, &some()).unwrap();
         assert_eq!((s.read(&after), s.earlier(&after, &f)), (Ok(None), Some(some())));
@@ -622,7 +565,7 @@ mod tests {
     #[test]
     fn a_file_that_is_too_large_for_a_transcript_is_not_read() {
         let d = folder("large");
-        let (s, id) = (Store::new(d.clone()), Content { parts: "0".repeat(32), written: 1 });
+        let (s, id) = (Store::new(d.clone()), Content::named(&format!("{}-1", "0".repeat(32))).unwrap());
         std::fs::File::create(s.path(&id)).unwrap().set_len(LARGEST + 1).unwrap();
         assert!(s.read(&id).unwrap_err().contains("too large"));
         std::fs::remove_dir_all(&d).unwrap();
@@ -631,7 +574,7 @@ mod tests {
     #[test]
     fn what_was_written_by_hand_is_checked() {
         let d = folder("damaged");
-        let (s, id) = (Store::new(d.clone()), Content { parts: "0".repeat(32), written: 1 });
+        let (s, id) = (Store::new(d.clone()), Content::named(&format!("{}-1", "0".repeat(32))).unwrap());
         let file = s.path(&id);
         let good = some().to_text();
         for (from, to) in [

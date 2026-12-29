@@ -112,6 +112,7 @@ static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     all.extend(super::craft::tools());
     all.extend(super::window::tools());
     all.extend(super::speech::tools());
+    all.extend(super::models::tools());
     all
 });
 
@@ -622,6 +623,7 @@ pub fn offered(c: &Command) -> Offer {
             }
         }
         Command::Speech(what) => super::speech::offered(what),
+        Command::Models(what) => super::models::offered(what),
         Command::Voice(_) => Tool("voice_over"),
         Command::TrimMode(_) | Command::TrimCycle | Command::TrimBy(_) | Command::TrimNext(_) => HAND,
     }
