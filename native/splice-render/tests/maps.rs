@@ -21,10 +21,15 @@ const H: u32 = 54;
 
 /// A flat grey picture.
 fn picture() -> VideoFrame {
-    let plane = |v: u8| Plane { data: vec![v; (W * H) as usize], width: W, height: H, row_bytes: W as usize };
+    grey(vec![180; (W * H) as usize])
+}
+
+fn grey(luma: Vec<u8>) -> VideoFrame {
+    let plane = |data: Vec<u8>| Plane { data, width: W, height: H, row_bytes: W as usize };
+    let colour = || plane(vec![128; (W * H) as usize]);
     let raw = RawColor { space: 1, range: 1, primaries: 1, trc: 1, chroma_location: 1 };
-    let colour = ColorInfo::from_raw(raw, false, false, 1080);
-    VideoFrame::from_planes(W, H, layout_of(Pixel::YUV444P).unwrap(), vec![plane(180), plane(128), plane(128)], colour)
+    let info = ColorInfo::from_raw(raw, false, false, 1080);
+    VideoFrame::from_planes(W, H, layout_of(Pixel::YUV444P).unwrap(), vec![plane(luma), colour(), colour()], info)
 }
 
 /// Nothing in it is the same to the left, to the right, above or below.
@@ -147,52 +152,84 @@ fn a_lens_correction_takes_the_map_along() {
 }
 
 #[test]
-fn a_window_corrects_and_hides_what_the_map_takes() {
+fn a_window_corrects_what_the_map_takes() {
     let Some(mut ctx) = ctx() else { return };
     let correction = Correction { gains: [0.0; 3], ..Correction::NEUTRAL };
-    let one = |mosaic: f64, invert: bool| Secondary {
-        qualifier: None,
-        window: Some(map(48, 27, 1.0)),
-        invert,
-        correction,
-        mosaic,
-        blur: 0.0,
+    let one = |invert: bool| {
+        let window = Some(map(48, 27, 1.0));
+        Secondary { qualifier: None, window, invert, correction, mosaic: 0.0, blur: 0.0 }
     };
     let full = ctx.draw(1, |_| {})[0][0] as f64;
     for invert in [false, true] {
-        for mosaic in [0.0, 0.02] {
-            let got = ctx.draw(1, |l| {
-                let list = vec![one(mosaic, invert)];
-                let secondaries = Some(Arc::new(Secondaries { list, ..Default::default() }));
-                let chain = Arc::new(ColourChain { clamp: true, ..Default::default() });
-                l.colour = Some(LayerColour { chain, mix: 0.0, secondaries });
-                l.fx = Some(LayerFx { stabilised: Some(Stabilised { inner: HELD }), ..Default::default() });
-            });
-            let want = |u, v| {
-                let (u, v) = source(u, v, Some(HELD));
-                let m = map(48, 27, 1.0).coverage(u, v, 1.0);
-                full * if invert { m } else { 1.0 - m }
-            };
-            let inside = |p: &[f32; 4]| p[0];
-            if mosaic == 0.0 {
-                // (Outside the source it is black.)
-                let mut worst = 0.0f64;
-                for (i, p) in got.iter().enumerate() {
-                    let (u, v) = (
-                        (f64::from(i as u32 % W) + 0.5) / f64::from(W),
-                        (f64::from(i as u32 / W) + 0.5) / f64::from(H),
-                    );
-                    let (su, sv) = source(u, v, Some(HELD));
-                    if (0.02..0.98).contains(&su) && (0.02..0.98).contains(&sv) {
-                        worst = worst.max((f64::from(inside(p)) - want(u, v)).abs());
-                    }
-                }
-                assert!(worst < 3e-3, "inverted {invert}: {worst}");
-            } else {
-                // What is hidden is hidden by the same map: it is not the picture without it.
-                let plain = ctx.draw(1, |_| {});
-                assert!(got.iter().zip(&plain).any(|(a, b)| (a[0] - b[0]).abs() > 0.1));
+        let got = ctx.draw(1, |l| {
+            let list = vec![one(invert)];
+            let secondaries = Some(Arc::new(Secondaries { list, ..Default::default() }));
+            let chain = Arc::new(ColourChain { clamp: true, ..Default::default() });
+            l.colour = Some(LayerColour { chain, mix: 0.0, secondaries });
+            l.fx = Some(LayerFx { stabilised: Some(Stabilised { inner: HELD }), ..Default::default() });
+        });
+        let want = |u, v| {
+            let (u, v) = source(u, v, Some(HELD));
+            let m = map(48, 27, 1.0).coverage(u, v, 1.0);
+            full * if invert { m } else { 1.0 - m }
+        };
+        // (Outside the source it is black.)
+        let mut worst = 0.0f64;
+        for (i, p) in got.iter().enumerate() {
+            let (x, y) = (f64::from(i as u32 % W) + 0.5, f64::from(i as u32 / W) + 0.5);
+            let (u, v) = (x / f64::from(W), y / f64::from(H));
+            let (su, sv) = source(u, v, Some(HELD));
+            if (0.02..0.98).contains(&su) && (0.02..0.98).contains(&sv) {
+                worst = worst.max((f64::from(p[0]) - want(u, v)).abs());
             }
+        }
+        assert!(worst < 3e-3, "inverted {invert}: {worst}");
+    }
+}
+
+/// What is hidden is what the map takes: there it is as if everything were hidden, elsewhere as if
+/// nothing were.
+#[test]
+fn a_mosaic_hides_what_the_map_takes_and_nothing_else() {
+    let Some(mut ctx) = ctx() else { return };
+    let of = |i: u32| if (i % W + i / W).is_multiple_of(2) { 60 } else { 200 };
+    ctx.frame = Uploader::new().upload(&ctx.gpu, &grey((0..W * H).map(of).collect())).unwrap();
+    // A half of it: to the left of a slanted line.
+    let side = |u: f64, v: f64| 0.3 + 0.4 * v - u;
+    let half = |i: u32| {
+        let (u, v) = ((f64::from(i % W) + 0.5) / f64::from(W), (f64::from(i / W) + 0.5) / f64::from(H));
+        if side(u, v) > 0.0 { 1.0 } else { 0.0 }
+    };
+    let half = Coverage::new(W, H, &(0..W * H).map(half).collect::<Vec<f32>>()).unwrap();
+    let half = Mask { shape: MaskShape::Map(Some(Arc::new(half))), opacity: 1.0, ..map(1, 1, 0.0) };
+    let mut hidden = |window: Option<Mask>, invert: bool, mosaic: f64, blur: f64| {
+        let correction = Correction::NEUTRAL;
+        let list = vec![Secondary { qualifier: None, window, invert, correction, mosaic, blur }];
+        let secondaries = Some(Arc::new(Secondaries { list, ..Default::default() }));
+        let chain = Arc::new(ColourChain { clamp: true, ..Default::default() });
+        ctx.draw(1, |l| {
+            l.colour = Some(LayerColour { chain: chain.clone(), mix: 0.0, secondaries: secondaries.clone() })
+        })
+    };
+    for (mosaic, blur) in [(0.12, 0.0), (0.0, 0.08)] {
+        let all = hidden(None, false, mosaic, blur);
+        let none = hidden(Some(Mask { shape: MaskShape::Map(None), ..half.clone() }), false, mosaic, blur);
+        for invert in [false, true] {
+            let got = hidden(Some(half.clone()), invert, mosaic, blur);
+            let mut seen = [0; 2];
+            for (i, p) in got.iter().enumerate() {
+                let (x, y) = (i as u32 % W, i as u32 / W);
+                let by = side((f64::from(x) + 0.5) / f64::from(W), (f64::from(y) + 0.5) / f64::from(H));
+                if by.abs() < 0.03 {
+                    continue;
+                }
+                let inside = (by > 0.0) != invert;
+                let want = if inside { all[i] } else { none[i] };
+                assert!((p[0] - want[0]).abs() < 3e-3, "{x}, {y}, inverted {invert}: {} for {}", p[0], want[0]);
+                assert!((all[i][0] - none[i][0]).abs() > 0.05, "{x}, {y}: hiding changes the picture");
+                seen[usize::from(inside)] += 1;
+            }
+            assert!(seen.iter().all(|n| *n > 1000), "{seen:?}");
         }
     }
 }

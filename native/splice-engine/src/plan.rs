@@ -1228,12 +1228,17 @@ pub(crate) fn lead(clip: &Clip) -> Time {
 /// The number of the frame shown at `time` (on the container's clock) of a file whose pictures
 /// start at `start`.
 pub(crate) fn frame_shown(index: &splice_media::FrameIndex, start: Time, time: Time, pick: Pick) -> usize {
-    let t = match pick {
-        Pick::First => return 0,
-        Pick::Before => time - start - SAMPLE_TOLERANCE,
-        Pick::AtOrBefore => time - start + SAMPLE_TOLERANCE,
-    };
+    let Some(t) = sampled(time, pick).map(|t| t - start) else { return 0 };
     if t < Time::ZERO { 0 } else { index.frame_at_time(t) }
+}
+
+/// The time at or before which the frame begins that is shown at `time` (`None`: the first one is).
+pub(crate) fn sampled(time: Time, pick: Pick) -> Option<Time> {
+    match pick {
+        Pick::First => None,
+        Pick::Before => Some(time - SAMPLE_TOLERANCE),
+        Pick::AtOrBefore => Some(time + SAMPLE_TOLERANCE),
+    }
 }
 
 #[cfg(test)]
