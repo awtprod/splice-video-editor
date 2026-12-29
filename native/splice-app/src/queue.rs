@@ -266,6 +266,9 @@ impl SpliceApp {
         settings.path = path;
         settings.caption_targets = targets;
         crate::export::check(&project, &selection, &settings)?;
+        if let Some((drawn, frames)) = crate::export::drawn(&project, &selection, &settings) {
+            Self::nothing_lost_its_place(&drawn, frames, settings.lost)?;
+        }
         splice_media::redact::remember(&settings.path);
         let job = Job {
             id: self.queue.next_id(),

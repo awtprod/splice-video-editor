@@ -105,23 +105,14 @@ pub(crate) fn set(c: &mut Clip, local: Time, to: &[f64; 8], frame: Time) {
     for (i, name) in names().into_iter().enumerate() {
         if let Some(p) = grade::prop_named(name).filter(|_| to[i] != was[i]) {
             grade::set_value(c, p, local, to[i], frame);
+            pin::by_hand(c, local);
         }
     }
 }
 
-/// Whether the corners are moved at all, and it is on.
-pub(crate) fn is_on(c: &Clip) -> bool {
-    let own = c.corner_pin.as_ref();
-    own.is_none_or(|p| p.enabled != Some(false)) && (keyed(c) || own.is_some_and(|p| p.values() != [0.0; 8]))
-}
-
-fn keyed(c: &Clip) -> bool {
-    c.keyframes.as_ref().is_some_and(|k| k.keys().any(|n| pin::parse_key(n).is_some()))
-}
-
 /// Whether there is anything of a pin on a clip, on or off.
 pub(crate) fn has(c: &Clip) -> bool {
-    c.corner_pin.is_some() || keyed(c)
+    c.corner_pin.is_some() || pin::keyed(c)
 }
 
 /// Takes the pin and its keyframes off a clip.
@@ -161,11 +152,21 @@ fn below(p: &ValidProject, c: &Clip, time: Time) -> Vec<Arc<Clip>> {
 
 impl SpliceApp {
     /// Does something with the originals of the project's files.
-    fn with_files<R>(&mut self, f: impl FnOnce(&ValidProject, &mut Files<'_>) -> R) -> R {
+    pub(crate) fn with_files<R>(&mut self, f: impl FnOnce(&ValidProject, &mut Files<'_>) -> R) -> R {
         let store = self.shared_stabilizer().store().clone();
         let base = self.doc.base_dir();
         let find = |m: &Media| crate::document::resolve_media(m, base).filter(|f| !f.proxy).map(|f| f.path);
         f(self.doc.project(), &mut Files::new(&find, Some(store)))
+    }
+
+    /// The same where only a clip's place is asked for: a proxy tells that as well.
+    pub(crate) fn with_pictures<R>(&mut self, f: impl FnOnce(&ValidProject, &mut Files<'_>) -> R) -> R {
+        let store = self.shared_stabilizer().store().clone();
+        let base = self.doc.base_dir();
+        let find = |m: &Media| crate::document::resolve_media(m, base);
+        let own = |m: &Media| find(m).filter(|f| !f.proxy).map(|f| f.path);
+        let any = |m: &Media| find(m).map(|f| f.path);
+        f(self.doc.project(), &mut Files::new(&own, Some(store)).or_proxies(&any))
     }
 
     /// Runs one of the group's commands.
@@ -180,7 +181,7 @@ impl SpliceApp {
                     return Err("Move the playhead over the clip to put its corners somewhere.".into());
                 }
                 let time = self.doc.editor.time;
-                let on = self.with_files(|p, files| lies(p, &clip, time, files))?;
+                let on = self.with_pictures(|p, files| lies(p, &clip, time, files))?;
                 let mut to = [0.0f64; 8];
                 for (i, q) in corners.iter().enumerate() {
                     let [u, v] = on.picture(*q).ok_or("Its plane in the scene is not to be seen there.")?;
@@ -283,37 +284,53 @@ impl SpliceApp {
         let id = r.clips[0].id.clone();
         let done = result.and_then(|found| {
             let k = self.with_files(|p, files| keys(p, &r.job, &found, files))?;
-            let list = k.keys.clone();
+            let rate = self.doc.project().frame_rate;
+            let start = r.clips[0].start;
+            let local = |f: i64| (rate.frames(f) - start).max(Time::ZERO);
+            let whole = k.frames.0 <= k.clip.0 && k.frames.1 + 1 >= k.clip.1;
+            let from = if k.frames.0 <= k.clip.0 { Time::ZERO } else { local(k.frames.0) };
+            let gaps: Vec<_> = k.gaps.iter().map(|g| (local(g.0), local(g.1))).collect();
+            let (at, to) = (rate.frames(r.job.at()) - start, local(k.frames.1 + 1));
+            let mut replaced = 0;
             self.edit(|p, ctx, _| {
                 grade::edit_clip(p, &id, ctx, |c| {
-                    let all = c.keyframes.get_or_insert_with(Default::default);
-                    all.retain(|name, _| !name.starts_with(pin::PREFIX));
-                    all.extend(list);
+                    replaced = pin::go_along(c, k.keys.clone(), (from, to), &gaps, at, rate.frame());
                 })
             })?;
-            let rate = self.doc.project().frame_rate;
             let at = |f: i64| self.doc.project().timecode().label(rate.frames(f));
-            let mut text = match (k.frames.0 > k.all.0, k.frames.1 + 1 < k.all.1) {
-                (false, false) => format!("The corners go along with the surface in {} all the time.", r.name),
-                (early, late) => {
-                    let ends = [
-                        early.then(|| format!("before {}", at(k.frames.0))),
-                        late.then(|| format!("after {}", at(k.frames.1))),
-                    ];
-                    let ends: Vec<String> = ends.into_iter().flatten().collect();
-                    format!(
-                        "The corners go along with the surface in {}, but not {}: too little of it is to be seen \
-                         there. Set them by hand at a few frames there.",
-                        r.name,
-                        ends.join(" and ")
-                    )
-                }
+            let gaps: Vec<_> = k.gaps.iter().map(|g| (rate.frames(g.0), rate.frames(g.1))).collect();
+            let gone = crate::following::times(self.doc.project(), &gaps);
+            let mut text = format!("The corners go along with the surface in {} ", r.name);
+            text += &match whole {
+                true if gone.is_none() => "all the time.".to_string(),
+                true => "all the time but for a part.".to_string(),
+                false => format!("from {} to {}.", at(k.frames.0), at(k.frames.1)),
             };
+            // (Where the footage below begins or ends there is nothing to follow; the rest was looked at.)
+            let sides = [(k.clip.0, k.all.0, k.frames.0, "before"), (k.all.1, k.clip.1, k.frames.1 + 1, "after")];
+            let footage = sides.iter().filter(|s| s.0 < s.1).map(|s| s.3).collect::<Vec<_>>().join(" and ");
+            if !footage.is_empty() {
+                text += &format!(" That clip is not under it {footage} that.");
+            }
+            let lost = [(k.frames.0 > k.all.0).then_some("before"), (k.frames.1 + 1 < k.all.1).then_some("after")];
+            let lost = lost.into_iter().flatten().collect::<Vec<_>>().join(" and ");
+            let lost = [(!lost.is_empty()).then(|| format!("{lost} that")), gone.clone()];
+            let lost = lost.into_iter().flatten().collect::<Vec<_>>().join(", and ");
+            if !lost.is_empty() {
+                text +=
+                    &format!(" Too little of it is to be seen {lost}: set the corners by hand at a few frames there.");
+            }
+            if replaced > 0 {
+                text += &match replaced {
+                    1 => " The corners' keyframes at 1 other time in there were replaced.".to_string(),
+                    n => format!(" The corners' keyframes at {n} other times in there were replaced."),
+                };
+            }
             text += &format!(" What was followed fits to {:.1} pixels.", found.error.max(0.1));
             if found.by_its_frame {
                 text += " The surface is plain, so its surroundings were followed: look whether it stays on.";
             }
-            Ok((text, k.frames.0 > k.all.0 || k.frames.1 + 1 < k.all.1 || found.by_its_frame))
+            Ok((text, !whole || gone.is_some() || found.by_its_frame))
         });
         let (text, warn) = done.as_ref().map_or_else(|e| (e.clone(), true), |(t, w)| (t.clone(), *w));
         self.pin.said = Some((id, text, warn));
@@ -352,7 +369,7 @@ impl SpliceApp {
             if let Some(left) = left {
                 ui.ctx().request_repaint_after(left);
             }
-            let can = left.is_none() && under.is_some() && is_on(clip) && self.playhead_over(clip);
+            let can = left.is_none() && under.is_some() && pin::is_on(clip) && self.playhead_over(clip);
             let r = ui.add_enabled(can, egui::Button::new("Follow the surface"));
             let r = r.on_hover_text(
                 "Finds how what is between the corners now moves in the clip below, and gives the corners keyframes",
@@ -378,7 +395,7 @@ impl SpliceApp {
     }
 
     pub(crate) fn pin_ui(&mut self, ui: &mut Ui, clip: &Clip, fx: &ClipFx) {
-        let badge = is_on(clip).then(|| "on".to_string());
+        let badge = pin::is_on(clip).then(|| "on".to_string());
         let used = has(clip);
         self.pin.open = Self::group(ui, "Corner pin", badge, false, |ui| {
             let off = clip.corner_pin.as_ref().is_some_and(|p| p.enabled == Some(false));
@@ -493,7 +510,9 @@ impl SpliceApp {
         };
         let r = ui.interact(rect, egui::Id::unique("pin-corners"), Sense::click_and_drag());
         let painter = ui.painter_at(rect);
-        painter.add(egui::Shape::closed_line(q.to_vec(), Stroke::new(1.5, LINE)));
+        // (Crossed they give no picture: the numbers' rows and the clip's mark say so in words.)
+        let folds = pin::onto(&q.map(|p| [f64::from(p.x), f64::from(p.y)])).is_none();
+        painter.add(egui::Shape::closed_line(q.to_vec(), Stroke::new(1.5, if folds { theme::WARN } else { LINE })));
         let near = |p: Pos2| {
             let far = q.iter().map(|k| k.distance(p)).enumerate().min_by(|a, b| a.1.total_cmp(&b.1));
             far.filter(|f| f.1 <= GRAB).map(|f| f.0)

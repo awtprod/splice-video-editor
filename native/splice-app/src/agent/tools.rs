@@ -362,7 +362,7 @@ pub fn secs(t: Time) -> f64 {
 }
 
 /// What a clip is called.
-pub fn clip_name(p: &ValidProject, c: &Clip) -> String {
+pub fn clip_name(p: &splice_model::Project, c: &Clip) -> String {
     let title = c.title.clone().filter(|t| !t.trim().is_empty());
     let name = title.or_else(|| p.media_of(c).map(|m| m.name.clone())).unwrap_or_else(|| "clip".into());
     let line = one_line(&name);
@@ -415,7 +415,8 @@ pub fn clip_row(p: &ValidProject, c: &Clip) -> Value {
     if !has.is_empty() {
         v["has"] = json!(has);
     }
-    let moving: Vec<&String> = c.keyframes.iter().flat_map(|k| k.keys()).collect();
+    let told = |k: &&String| k.as_str() != splice_model::pin::FOUND;
+    let moving: Vec<&String> = c.keyframes.iter().flat_map(|k| k.keys()).filter(told).collect();
     if !moving.is_empty() {
         v["keyframed"] = json!(moving);
     }

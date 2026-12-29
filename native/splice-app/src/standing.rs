@@ -1,0 +1,162 @@
+//! What does not do what it was made to do, in words: something that follows or stands in what is not
+//! there, corners that stand still where the surface was not found, corners that give no picture. The
+//! same words are on the timeline's marks, in what is said after an edit ([`left`]), and in the
+//! question before an export ([`SpliceApp::nothing_lost_its_place`]).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use splice_model::follow as model;
+use splice_model::pin;
+use splice_model::schema::{Clip, ClipKind};
+use splice_model::{ClipId, Project, Time, ValidProject};
+
+use crate::agent::tools::clip_name;
+use crate::app::SpliceApp;
+use crate::following::{first_of, stands_still, times};
+
+/// How the question before such an export ends.
+pub const LIKE_THIS: &str = "Export it like this?";
+/// Clips named in that question at most.
+const NAMED: usize = 6;
+/// Sequences in sequences looked into.
+const DEEP: usize = 8;
+const ALL: (Time, Time) = (Time::ZERO, Time::MAX);
+
+type Span = (Time, Time);
+
+/// The parts of `all` within `span`.
+fn cut(all: Vec<Span>, (from, to): Span) -> Vec<Span> {
+    all.into_iter().map(|(a, b)| (a.max(from), b.min(to))).filter(|s| s.0 < s.1).collect()
+}
+
+/// When the corners of a clip stand still, or give no picture, on the timeline.
+fn corners(p: &Project, c: &Clip) -> [Vec<Span>; 2] {
+    let on = |all: Vec<Span>| all.into_iter().map(|(a, b)| (c.start + a, c.start + b)).collect();
+    [on(pin::stills(c, p.frame_rate.frame())), on(splice_engine::scene::folded(p, c))]
+}
+
+fn said_of([still, folded]: &[Vec<Span>; 2], p: &Project) -> Vec<String> {
+    let still = times(p, still)
+        .map(|when| format!("Its corners do not go along {when}: the surface they are on was not found there"));
+    let folded = times(p, folded).map(|when| {
+        format!("Its corners cross each other, fold over or lie in a line {when}: it shows nothing, and what it covers is seen")
+    });
+    still.into_iter().chain(folded).collect()
+}
+
+/// What is to be said of clip `c` for the time `span` of the timeline.
+fn said(p: &Project, c: &Clip, span: Span) -> Vec<String> {
+    if c.kind == ClipKind::Audio {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if model::any(c) {
+        let all = model::all_of(c);
+        if all.iter().any(|(_, f)| model::track_of(p, f).is_none()) {
+            out.push(splice_engine::follow::GONE.to_string());
+        } else {
+            let still = |f| stands_still(p, &cut(splice_engine::follow::still(p, c, f), span));
+            out.extend(all.iter().find_map(|(_, f)| still(f)));
+        }
+    }
+    out.extend(splice_engine::scene::lost_within(p, c, span).map(String::from));
+    if pin::is_on(c) {
+        out.extend(said_of(&corners(p, c).map(|all| cut(all, span)), p));
+    }
+    out
+}
+
+/// What the timeline says of the clips, found once for each state of the project.
+#[derive(Default)]
+pub struct Marks {
+    of: Option<ValidProject>,
+    said: HashMap<ClipId, Arc<[String]>>,
+    /// How many clips were looked at (tests).
+    pub made: usize,
+}
+
+impl Marks {
+    pub fn get(&mut self, p: &ValidProject, c: &Clip) -> Arc<[String]> {
+        if self.of.as_ref().is_none_or(|was| !ValidProject::ptr_eq(was, p)) {
+            self.said.clear();
+            self.of = Some(p.clone());
+        }
+        if let Some(known) = self.said.get(&c.id) {
+            return known.clone();
+        }
+        self.made += 1;
+        let found: Arc<[String]> = said(p, c, ALL).into();
+        self.said.insert(c.id.clone(), found.clone());
+        found
+    }
+}
+
+/// Why clip `c` does less than it did in `before`: its scene is gone or not there for a while, its
+/// corners stand still or give no picture where they did not.
+pub(crate) fn new(before: &Project, now: &Project, c: &Clip) -> Option<String> {
+    if c.kind == ClipKind::Audio || !(c.placed.is_some() || pin::is_on(c)) {
+        return None;
+    }
+    let was = before.clip(&c.id);
+    // (What it stands in: the scene went, not its own place.)
+    let flat = splice_engine::scene::lost(now, c)
+        .filter(|why| was.is_some_and(|b| b.placed == c.placed && splice_engine::scene::lost(before, b) != Some(why)));
+    if let Some(flat) = flat {
+        return Some(flat.to_string());
+    }
+    if !pin::is_on(c) || was.is_some_and(|b| **b == *c) {
+        return None;
+    }
+    // (One that was so already is nothing new, in its place on the timeline or in the clip.)
+    let old = was.map(|b| corners(before, b)).unwrap_or_default();
+    let moved = was.map_or(Time::ZERO, |b| c.start - b.start);
+    let of = corners(now, c);
+    let new: [Vec<Span>; 2] = std::array::from_fn(|i| {
+        let known =
+            |s: &Span| old[i].iter().any(|w| (w.0 <= s.0 && s.1 <= w.1) || (w.0 + moved <= s.0 && s.1 <= w.1 + moved));
+        of[i].iter().filter(|s| !known(s)).copied().collect()
+    });
+    said_of(&new, now).into_iter().next()
+}
+
+/// What the frames of `p` from `span` show that lost its place, the sequences in it too, each once.
+fn shown(p: &Project, span: Span, deep: usize, out: &mut Vec<String>) {
+    let seen = |c: &&Arc<Clip>| {
+        c.kind != ClipKind::Audio
+            && c.is_enabled()
+            && !p.track_hidden(&c.kind, c.track)
+            && c.start < span.1
+            && span.0 < c.end()
+    };
+    for c in p.clips.iter().filter(seen) {
+        for why in said(p, c, span) {
+            let line = format!("“{}” on {}: {why}.", clip_name(p, c), c.track);
+            if !out.contains(&line) {
+                out.push(line);
+            }
+        }
+        let nest = p.media_of(c).and_then(|m| m.nested_project.as_deref()).filter(|_| deep < DEEP);
+        if let Some(nest) = nest {
+            let at = |t: Time| splice_model::edit::ops::source_at(c, t.clamp(c.start, c.end()) - c.start);
+            let (a, b) = (at(span.0), at(span.1));
+            shown(nest, (a.min(b), a.max(b) + nest.frame_rate.frame()), deep + 1, out);
+        }
+    }
+}
+
+/// What the frames `first` up to `stop` show that lost its place.
+pub fn in_frames(p: &Project, (first, stop): (i64, i64)) -> Vec<String> {
+    let mut out = Vec::new();
+    shown(p, (p.frame_rate.frames(first), p.frame_rate.frames(stop)), 0, &mut out);
+    out
+}
+
+impl SpliceApp {
+    /// Asks before an export in which something lies flat, stands still or shows nothing that was to do
+    /// more; `agreed` is the answer.
+    pub(crate) fn nothing_lost_its_place(p: &Project, frames: (i64, i64), agreed: bool) -> Result<(), String> {
+        let all = if agreed { Vec::new() } else { in_frames(p, frames) };
+        if all.is_empty() { Ok(()) } else { Err(format!("{} {LIKE_THIS}", first_of(all, NAMED).join(" "))) }
+    }
+}

@@ -209,6 +209,9 @@ pub struct ExportSettings {
     /// The dialog last asked for the queue, not for an export at once (Replace asks again).
     #[serde(skip)]
     pub queue: bool,
+    /// The user agreed that something is shown that lost its place ([`crate::standing`]).
+    #[serde(skip)]
+    pub lost: bool,
     /// The captions are part of the picture, as the monitor shows them.
     pub burn_captions: bool,
     /// Caption files written beside the export (`captionFiles`): SubRip and/or WebVTT.
@@ -248,6 +251,7 @@ impl ExportSettings {
             replace: None,
             asked: None,
             queue: false,
+            lost: false,
             burn_captions: false,
             caption_files: Vec::new(),
             caption_replace: Vec::new(),

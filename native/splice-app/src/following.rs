@@ -94,15 +94,12 @@ pub fn left_behind(before: &ValidProject, now: &ValidProject) -> Vec<String> {
     };
     let left = |c: &std::sync::Arc<Clip>| {
         let was = before.clip(&c.id).map(|b| &**b);
-        // (What it stands in: the scene went, not its own place.)
-        let flat = splice_engine::scene::lost(now, c).filter(|why| {
-            was.is_some_and(|b| b.placed == c.placed && splice_engine::scene::lost(before, b) != Some(why))
-        });
-        if c.kind == ClipKind::Audio || !(model::any(c) || flat.is_some()) {
+        let other = crate::standing::new(before, now, c);
+        if c.kind == ClipKind::Audio || !(model::any(c) || other.is_some()) {
             return None;
         }
-        let why = if let Some(flat) = flat {
-            flat.to_string()
+        let why = if let Some(other) = other {
+            other
         } else if gone(now, c) > was.map_or(0, |b| gone(before, b)) {
             splice_engine::follow::GONE.to_string()
         } else {
@@ -132,7 +129,13 @@ fn still(p: &ValidProject, c: &Clip, f: &Follow) -> Option<String> {
 }
 
 /// That something stands still at these times, if there are any.
-fn stands_still(p: &ValidProject, all: &[(Time, Time)]) -> Option<String> {
+pub(crate) fn stands_still(p: &Project, all: &[(Time, Time)]) -> Option<String> {
+    let when = times(p, all)?;
+    Some(format!("It stands still {when}: what it follows is not on the timeline then"))
+}
+
+/// When something is so, in words: the first two times and how many more there are.
+pub(crate) fn times(p: &Project, all: &[(Time, Time)]) -> Option<String> {
     let tc = |t| p.timecode().label(t);
     let when = |(from, to): &(Time, Time)| format!("from {} to {}", tc(*from), tc(*to));
     let more = match all.len() {
@@ -142,7 +145,7 @@ fn stands_still(p: &ValidProject, all: &[(Time, Time)]) -> Option<String> {
         n => format!(" and {} times more", n - 2),
     };
     let when = all.iter().take(2).map(when).collect::<Vec<_>>().join(if all.len() == 2 { " and " } else { ", " });
-    Some(format!("It stands still {when}{more}: what it follows is not on the timeline then"))
+    Some(format!("{when}{more}"))
 }
 
 /// A sentence under the row, all of it in sight (the panel's rows may be wider than the panel).

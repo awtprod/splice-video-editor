@@ -152,6 +152,8 @@ pub struct TimelineView {
     pub paths: std::collections::HashMap<splice_model::MediaId, std::path::PathBuf>,
     /// What the render engine cannot draw as asked, of the clips that were in view.
     pub notices: Notices,
+    /// What follows, stands or shows something that is not there.
+    pub marks: crate::standing::Marks,
 }
 
 impl Default for TimelineView {
@@ -171,6 +173,7 @@ impl Default for TimelineView {
             offline: Default::default(),
             paths: Default::default(),
             notices: Default::default(),
+            marks: Default::default(),
         }
     }
 }
@@ -621,8 +624,7 @@ impl SpliceApp {
                         ui.ctx().request_repaint();
                     }
                     let mut notes = self.timeline.notices.get(&c.id).cloned().unwrap_or_default();
-                    notes.extend(crate::following::lost(&project, c));
-                    notes.extend(splice_engine::scene::lost(&project, c).map(String::from));
+                    notes.extend(self.timeline.marks.get(&project, c).iter().cloned());
                     if !notes.is_empty() {
                         let mark = Rect::from_min_size(pos2(body.max.x - 14.0, body.min.y + 2.0), vec2(12.0, 11.0));
                         if mark.min.x > lanes_clip.min.x {
@@ -1664,10 +1666,11 @@ fn as_before(of: &std::sync::Arc<Clip>, c: &std::sync::Arc<Clip>) -> bool {
 fn tell(notices: Vec<splice_engine::Notice>, notes: &mut Vec<String>) {
     for n in notices {
         let text = match n.kind {
-            // (The clip is planned without the one it follows or stands in: `following::lost` and
-            // `scene::lost` know.)
+            // (The clip is planned without the one it follows or stands in, and at one frame: the
+            // [`crate::standing::Marks`] know.)
             splice_engine::NoticeKind::Warning(w)
-                if w == splice_engine::follow::GONE || w == splice_engine::scene::GONE =>
+                if [splice_engine::follow::GONE, splice_engine::scene::GONE, splice_engine::scene::FOLDED]
+                    .contains(&w.as_str()) =>
             {
                 continue;
             }

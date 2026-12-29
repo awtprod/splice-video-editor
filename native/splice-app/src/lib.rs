@@ -87,6 +87,7 @@ pub mod sound_jobs;
 pub mod source;
 pub mod speech;
 pub mod stabilise;
+pub mod standing;
 pub mod strips;
 pub mod subclips;
 pub mod system_clipboard;

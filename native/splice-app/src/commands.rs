@@ -542,9 +542,22 @@ impl SpliceApp {
     /// Says what follows nothing any more since the project was `was`, after what the status line
     /// says already.
     fn tell_let_go(&mut self, was: &ValidProject) {
-        let names = crate::following::let_go(was, self.doc.project());
+        let now = self.doc.project();
+        if ValidProject::ptr_eq(was, now) {
+            return;
+        }
+        let names = crate::following::let_go(was, now);
         let why = "the clip, the mask or the track it followed is gone";
-        let Some(line) = crate::following::said_let_go(&names, why) else { return };
+        let line = crate::following::said_let_go(&names, why);
+        let new = now.clips.iter().filter_map(|c| {
+            let why = crate::standing::new(was, now, c)?;
+            Some(format!("“{}” on {}: {why}.", crate::agent::tools::clip_name(now, c), c.track))
+        });
+        let lines: Vec<String> = line.into_iter().chain(crate::following::first_of(new.collect(), 1)).collect();
+        if lines.is_empty() {
+            return;
+        }
+        let line = lines.join(" ");
         match self.status.as_mut().filter(|s| !s.error && s.at.elapsed().as_secs() < 1) {
             Some(s) if s.text.contains(&line) => {}
             Some(s) => s.text = format!("{} {line}", s.text),

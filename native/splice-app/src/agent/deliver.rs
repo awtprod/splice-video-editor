@@ -95,6 +95,7 @@ pub fn tools() -> Vec<Tool> {
                     ),
                     ("true_peak", number(-9.0, 0.0, "Its peaks' limit, dBTP; -1 unless given.")),
                     ("burn_captions", flag("Make the captions part of the picture.")),
+                    ("lost_agreed", flag("Asked about something that lost its place, the user agreed.")),
                     (
                         "caption_files",
                         list(choice(&["srt", "vtt"], "A kind."), 1, 2, "Caption files beside the video."),
@@ -268,6 +269,7 @@ pub(super) fn settings(app: &SpliceApp, a: &Value) -> Result<ExportSettings, Str
     s.loudness = a["loudness"].as_f64();
     s.ceiling = a["true_peak"].as_f64().or(s.ceiling);
     s.burn_captions = a["burn_captions"] == true;
+    s.lost = a["lost_agreed"] == true;
     let kind = |k: &Value| if k == "vtt" { CaptionFile::Vtt } else { CaptionFile::Srt };
     s.caption_files = a["caption_files"].as_array().into_iter().flatten().map(kind).collect();
     Ok(s)

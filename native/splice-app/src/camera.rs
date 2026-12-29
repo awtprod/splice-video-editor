@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Ui, vec2};
 use splice_engine::camera::{self as engine, FILM, Movement, OTHER_FILE, Options, Solving};
+use splice_engine::scene::{Maps, footage_maps, rests};
 use splice_engine::track::Shown;
 use splice_model::camera::{self as model, Camera, Placed, SIZES, Stands, footage, set_floor};
 use splice_model::edit::ops::Ctx;
@@ -241,7 +242,7 @@ pub fn without_scenes((p, mut notes): (ValidProject, Vec<String>)) -> (ValidProj
     fn flat(p: &mut Project, within: &str, notes: &mut Vec<String>) {
         for i in 0..p.clips.len() {
             let c = p.clips[i].clone();
-            let pinned = crate::pin_ui::is_on(&c);
+            let pinned = splice_model::pin::is_on(&c);
             if c.camera.is_none() && c.placed.is_none() && !crate::pin_ui::has(&c) {
                 continue;
             }
@@ -301,7 +302,13 @@ impl SpliceApp {
     fn camera_now(&self, id: &str) -> Option<Now> {
         let p = self.doc.project();
         let frame = p.frame_rate.frame_floor(self.doc.editor.time);
-        let c = footage(p, id, p.frame_rate.frames(frame))?;
+        self.now_of(footage(p, id, p.frame_rate.frames(frame))?)
+    }
+
+    /// Clip `c`'s own camera at the playhead.
+    fn now_of(&self, c: &Clip) -> Option<Now> {
+        let p = self.doc.project();
+        let frame = p.frame_rate.frame_floor(self.doc.editor.time);
         let (shown, _) = Shown::of(p, &c.id).ok()?;
         let (first, stop) = shown.frames;
         let (time, before) = shown.source(frame.clamp(first, (stop - 1).max(first)));
@@ -320,61 +327,38 @@ impl SpliceApp {
     }
 
     /// Where a clip is on the frame while it lies flat, fractions: its middle, or the middle of its
-    /// lower edge.
-    fn flat_at(&self, c: &Clip, low: bool) -> [f64; 2] {
-        let pl = self.program.renderer.placement(&c.id).filter(|pl| pl.went.is_none());
-        if let Some(pl) = pl.filter(|_| self.playhead_over(c)) {
-            let [x0, y0, x1, y1] = pl.ink;
-            let (x, y) = pl.to_output.apply((x0 + x1) / 2.0, if low { y1 } else { (y0 + y1) / 2.0 });
-            return [x / f64::from(pl.output.0.max(1)), y / f64::from(pl.output.1.max(1))];
-        }
-        let p = self.doc.project();
-        if let Some([middle, lower]) = splice_engine::scene::letters(p, &c.id, self.doc.editor.time) {
-            return if low { lower } else { middle };
-        }
-        let local = self.clip_local(c);
-        let of = |n| crate::grade::prop_named(n).map_or(0.0, |k| crate::grade::value_at(c, k, local));
-        let mut half = 0.5;
-        if let Some(i) = c.media_id.as_ref().and_then(|m| self.probed.get(m)).filter(|i| i.width > 0) {
-            let shape = |w: u32, h: u32| f64::from(w) / f64::from(h.max(1));
-            half *= (shape(p.width, p.height) / shape(i.width, i.height)).min(1.0);
-        }
-        let down = if low { half * of("scale") / 100.0 } else { 0.0 };
-        [0.5 + of("x") / 100.0, 0.5 + of("y") / 100.0 + down]
+    /// lower edge. (Worked out for the playhead's time: a tool moves that with nothing drawn.)
+    fn flat_at(&mut self, id: &ClipId, low: bool) -> Result<[f64; 2], String> {
+        let time = self.doc.editor.time;
+        self.with_pictures(|p, files| rests(p, id, time, files)).map(|[middle, lower]| if low { lower } else { middle })
     }
 
-    /// Where something with its anchor at `at` of the frame is seen in the footage's picture.
-    fn seen_at(&self, now: &Now, at: [f64; 2]) -> [f64; 2] {
-        let whole = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 1000.0));
-        self.footage_map(&now.clip, whole).map_or(at, |m| {
-            let (u, v) = m.picture(Pos2::new(at[0] as f32 * 1000.0, at[1] as f32 * 1000.0));
-            [u, v]
-        })
+    /// How the footage lies on the frame at the playhead, with nothing drawn.
+    fn footage_now(&mut self, now: &Now) -> Result<Maps, String> {
+        let (time, id) = (self.doc.editor.time, now.clip.clone());
+        self.with_pictures(|p, files| footage_maps(p, &id, time, files))
     }
 
     /// The points of clip `id`'s camera at the playhead, for a tool.
-    pub(crate) fn scene_points(&self, id: &ClipId) -> Result<Vec<Spot>, String> {
-        let camera = self.doc.project().clip(id).and_then(|c| c.camera.clone());
-        let camera = camera.ok_or("The camera of this clip is not tracked: use track_camera first.")?;
-        let now = self.camera_now(&camera.id).ok_or("The clip has no picture of a file now.")?;
-        let whole = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 1000.0));
-        let map = self.footage_map(&now.clip, whole);
+    pub(crate) fn scene_points(&mut self, id: &ClipId) -> Result<Vec<Spot>, String> {
+        let p = self.doc.project().clone();
+        let c = p.clip(id).ok_or("That clip is gone.")?;
+        let camera = c.camera.clone().ok_or("The camera of this clip is not tracked: use track_camera first.")?;
+        // (Not another copy of the shot.)
+        let now = self.now_of(c).ok_or("The clip has no picture of a file now.")?;
+        let (on, _) = self.footage_now(&now)?;
         let shot = camera.shot(now.time, false);
-        let of = |(index, [u, v]): (usize, [f64; 2])| {
+        let of = |(index, q): (usize, [f64; 2])| {
             let scene = camera.points.list()[index].at;
-            let at = map.as_ref().map_or([u, v], |m| {
-                let p = m.screen(u, v);
-                [f64::from(p.x) / 1000.0, f64::from(p.y) / 1000.0]
-            });
-            Spot { index, at, away: dot(sub(scene, shot.at), shot.ahead()), scene }
+            Spot { index, at: on(q), away: dot(sub(scene, shot.at), shot.ahead()), scene }
         };
         Ok(camera.seen(now.time).into_iter().map(of).collect())
     }
 
     /// A place of the frame in the picture of the footage with this camera, at the playhead.
-    pub(crate) fn footage_place(&self, camera: &str, at: [f64; 2]) -> Result<[f64; 2], String> {
+    pub(crate) fn footage_place(&mut self, camera: &str, at: [f64; 2]) -> Result<[f64; 2], String> {
         let now = self.camera_now(camera).ok_or("That scene is gone.")?;
-        Ok(self.seen_at(&now, at))
+        Ok(self.footage_now(&now)?.1(at))
     }
 
     /// How something stands there if nobody says.
@@ -483,19 +467,24 @@ impl SpliceApp {
             return Err("This clip shows that scene itself: it cannot stand in it.".into());
         }
         let own = |k: &str| p.clips.iter().any(|o| o.placed.as_ref().is_some_and(|s| s.camera == k));
-        let within = p.clip(&now.clip).is_some_and(|f| f.placed.is_some());
-        if within || c.camera.as_ref().is_some_and(|k| own(&k.id)) {
+        let on = p.clip(&now.clip);
+        if on.is_some_and(|f| splice_model::pin::is_on(f)) {
+            return Err("The corners of that footage are pinned: what stood in its scene would not go along with \
+                        that. Take the corner pin off it first."
+                .into());
+        }
+        if on.is_some_and(|f| f.placed.is_some()) || c.camera.as_ref().is_some_and(|k| own(&k.id)) {
             return Err("A scene cannot stand in another scene.".into());
         }
         let was = c.placed.as_ref().filter(|s| s.camera == camera);
-        let anchor = self.flat_at(c, stands == Stands::Upright);
+        let anchor = self.flat_at(id, stands == Stands::Upright)?;
         let at = match (at, was) {
             (Some(at), _) => at,
             (None, Some(s)) => {
                 let seen = now.camera.shot(now.time, false).sees(s.position, now.camera.bend, now.camera.aspect);
                 seen.ok_or("It is behind the camera at this frame: go to one where it is seen.")?.0
             }
-            (None, None) => self.seen_at(&now, anchor),
+            (None, None) => self.footage_now(&now)?.1(anchor),
         };
         let mut placed = now.camera.place(now.time, at, stands, anchor)?;
         if let Some(s) = was {
@@ -950,11 +939,12 @@ impl SpliceApp {
 
     /// Where the points of the camera on the monitor are (tests, and the overlay).
     pub fn camera_points(&self) -> Vec<(usize, Pos2)> {
-        let camera = match &self.camera.placing {
-            Some((_, camera)) => Some(camera.clone()),
-            None => self.points_clip().and_then(|c| Some(c.camera.as_ref()?.id.clone())),
+        let now = match &self.camera.placing {
+            Some((_, camera)) => self.camera_now(camera),
+            // (Its own, not those of another copy of the shot.)
+            None => self.points_clip().and_then(|c| self.now_of(&c)),
         };
-        let Some((now, rect)) = camera.and_then(|c| self.camera_now(&c)).zip(self.program_rect) else {
+        let Some((now, rect)) = now.zip(self.program_rect) else {
             return Vec::new();
         };
         let Some(map) = self.footage_map(&now.clip, rect) else { return Vec::new() };

@@ -23,7 +23,7 @@ use splice_app::keymap::Action;
 use splice_app::pin_ui::PinEdit;
 use splice_app::program::Drawn;
 use splice_engine::fonts::{Fonts, fonts, use_fonts};
-use splice_engine::scene::{AWAY, GONE, lost};
+use splice_engine::scene::{AWAY, GONE};
 use splice_model::camera::{Camera, Path as Way, Placed, Point, Points, Shot, Stands};
 use splice_model::edit::Edge;
 use splice_model::edit::ops::PlaceMode;
@@ -191,9 +191,9 @@ fn placed(h: &App, id: &ClipId) -> Placed {
 /// What the timeline's mark on a clip says.
 fn marks(h: &App, id: &ClipId) -> Vec<String> {
     let a = h.state();
-    let c = clip(h, id);
     let own = a.timeline.notices.get(id).cloned().into_iter().flatten();
-    own.chain(lost(a.doc.project(), &c).map(String::from)).collect()
+    let found = splice_app::standing::Marks::default().get(a.doc.project(), &clip(h, id));
+    own.chain(found.iter().cloned()).collect()
 }
 
 fn depth(h: &App) -> usize {
@@ -492,7 +492,7 @@ fn corners_are_dragged_onto_a_surface_and_follow_it() {
     shoot(&mut h, "pin-followed");
     // A corner moved by hand now is a keyframe; the stopwatch takes them all off.
     let (keys, q) = (clip(&h, &title).keyframes.unwrap(), h.state().pin_corners().unwrap());
-    assert_eq!(keys.len(), 8);
+    assert_eq!(keys.len(), 9, "the corners', and where the surface was found");
     drag(&mut h, q[1], q[1] + vec2(20.0, 0.0));
     assert!((h.state().pin_corners().unwrap()[1] - q[1] - vec2(20.0, 0.0)).length() < 1.0);
     run(&mut h, Command::Seek(time(0)));
@@ -506,7 +506,7 @@ fn corners_are_dragged_onto_a_surface_and_follow_it() {
     // Off, and all of it taken away.
     click(&mut h, "Pin the corners");
     assert!(h.state().pin_corners().is_none());
-    assert_eq!(clip(&h, &title).keyframes.unwrap().len(), 8, "they are kept");
+    assert_eq!(clip(&h, &title).keyframes.unwrap().len(), 9, "they are kept");
     click(&mut h, "Reset corners");
     assert!(clip(&h, &title).corner_pin.is_none() && clip(&h, &title).keyframes.is_none());
 }
@@ -654,4 +654,302 @@ fn a_masks_handles_are_on_what_stands_in_a_scene() {
         let (a, b) = map.picture(is);
         assert!((a - u).hypot(b - v) < 1e-3, "{a} {b}, not {u} {v}");
     }
+}
+
+/// Runs a tool; what it says.
+fn tool(h: &mut App, name: &str, a: Value) -> Result<String, String> {
+    let t = named(name).unwrap();
+    let done = checked(t, &a).and_then(|a| {
+        assert!(!(t.says)(h.state().doc.project(), &a).is_empty());
+        call(h.state_mut(), t, &a)
+    });
+    settle(h);
+    match done? {
+        Did::Said(s) => Ok(s),
+        _ => Ok(String::new()),
+    }
+}
+
+fn says(h: &App) -> String {
+    h.state().status.as_ref().map(|s| s.text.clone()).unwrap_or_default()
+}
+
+/// Changes clips in one step, as an edit of the interface does.
+fn change(h: &mut App, f: impl Fn(&mut splice_model::Project)) {
+    let done = h.state_mut().edit(|p, ctx, _| {
+        let mut next = p.to_project();
+        f(&mut next);
+        splice_model::edit::commit(p, next, ctx)
+    });
+    done.unwrap();
+    settle(h);
+}
+
+fn of<'a>(p: &'a mut splice_model::Project, id: &ClipId) -> impl std::ops::DerefMut<Target = Clip> + use<'a> {
+    let i = p.clips.position(id).unwrap();
+    p.clips.make_mut(i)
+}
+
+/// A tool names a moment, and the monitor shows another: the footage is where it is at that moment.
+#[test]
+fn the_assistant_places_by_the_moment_it_names() {
+    let _one = serial();
+    let Some((mut h, _, [film, title])) = opened("camera-moment", dark, true) else { return };
+    let key = |a: f64, b: f64| json!([{"time": time(0), "value": a}, {"time": time(40), "value": b}]);
+    let cases = [
+        json!({"scale": key(100.0, 40.0), "x": key(0.0, 20.0)}),
+        json!({"scale": key(50.0, 50.0), "y": key(-10.0, 10.0), "rotation": key(0.0, 30.0)}),
+    ];
+    for (n, keys) in cases.into_iter().enumerate() {
+        let keys: splice_model::schema::Clip = {
+            let mut c = clip(&h, &film);
+            c.keyframes = Some(serde_json::from_value(keys).unwrap());
+            c.finish = (n == 1).then(|| serde_json::from_value(json!({"flip": {"horizontal": true}})).unwrap());
+            c
+        };
+        change(&mut h, |p| *of(p, &film) = keys.clone());
+        run(&mut h, Command::Seek(time(40)));
+        assert_eq!(h.state().program.renderer.shown(), Some((time(40), false)));
+        let listed = tool(&mut h, "scene_points", json!({ "clip": film, "at": 0.25 })).unwrap();
+        let listed: Value = serde_json::from_str(&listed).unwrap();
+        let wanted = json!({ "clip": title, "scene": film, "at": 0.25, "x": 45, "y": 40, "stands": "facing" });
+        tool(&mut h, "place_in_scene", wanted).unwrap();
+        let s = placed(&h, &title);
+        // One that is told no place stays where it is seen; it moves by itself.
+        tool(&mut h, "place_in_scene", json!({ "clip": title, "out": true })).unwrap();
+        change(&mut h, |p| {
+            of(p, &title).keyframes = Some(serde_json::from_value(json!({"x": key(-12.0, 25.0)})).unwrap())
+        });
+        run(&mut h, Command::Seek(time(6)));
+        let lay = middle(&h, &title);
+        run(&mut h, Command::Seek(time(40)));
+        tool(&mut h, "place_in_scene", json!({ "clip": title, "scene": film, "at": 0.25, "stands": "facing" }))
+            .unwrap();
+        run(&mut h, Command::Seek(time(6)));
+        let stands = middle(&h, &title);
+        assert!((lay - stands).length() < 1.5, "case {n}: it was at {lay:?} and stands at {stands:?}");
+
+        // The monitor there.
+        let r = h.state().program_rect.unwrap();
+        let map = h.state().picture_map(&film, r).unwrap();
+        let camera = clip(&h, &film).camera.unwrap();
+        let on = |x: V3| {
+            let ([u, v], _) = camera.shot(time(6), false).sees(x, 0.0, camera.aspect).unwrap();
+            map.screen(u, v)
+        };
+        let want = r.min + vec2(0.45 * r.width(), 0.4 * r.height());
+        assert!((on(s.position) - want).length() < 0.6, "case {n}: {:?}, not {want:?}", on(s.position));
+        for q in listed["points"].as_array().unwrap() {
+            let at = |k: &str| q[k].as_f64().unwrap() as f32 / 100.0;
+            let x: V3 = serde_json::from_value(q["scene"].clone()).unwrap();
+            let is = r.min + vec2(at("x") * r.width(), at("y") * r.height());
+            assert!((is - on(x)).length() < 1.5, "case {n}: a point at {is:?}, not {:?}", on(x));
+        }
+        (0..2).for_each(|_| run(&mut h, Command::Action(Action::Undo)));
+        tool(&mut h, "place_in_scene", json!({ "clip": title, "out": true })).unwrap_or_default();
+    }
+    // The points asked for of one copy of the shot are that one's, not those of the copy above it.
+    let points = |h: &mut App, id: &str| {
+        let v: Value = serde_json::from_str(&tool(h, "scene_points", json!({ "clip": id, "at": 0 })).unwrap()).unwrap();
+        v["points"][0].clone()
+    };
+    let alone = points(&mut h, &film);
+    let copy = {
+        let mut c = clip(&h, &film);
+        (c.id, c.track) =
+            ("copy".into(), "5".parse::<i64>().map(|n| serde_json::from_value(json!(n)).unwrap()).unwrap());
+        c.keyframes = None;
+        c.transform = Some(serde_json::from_value(json!({"scale": 30})).unwrap());
+        Arc::new(c)
+    };
+    change(&mut h, |p| p.clips.push(copy.clone()));
+    assert_eq!(points(&mut h, &film), alone);
+    assert!(points(&mut h, "copy") != alone);
+}
+
+/// Where the middle of a title's letters is on the monitor.
+fn middle(h: &App, title: &ClipId) -> Pos2 {
+    let (a, r) = (h.state(), h.state().program_rect.unwrap());
+    let pl = a.program.renderer.placement(title).expect("the title is on the monitor");
+    let (x, y) = pl.to_output.apply((pl.ink[0] + pl.ink[2]) / 2.0, (pl.ink[1] + pl.ink[3]) / 2.0);
+    let (x, y) = pl.through.map_or(Some((x, y)), |t| t.apply(x, y)).expect("before the camera");
+    r.min + vec2(x as f32 / pl.output.0 as f32 * r.width(), y as f32 / pl.output.1 as f32 * r.height())
+}
+
+#[test]
+fn pinned_footage_and_things_in_its_scene_do_not_go_together() {
+    let _one = serial();
+    let Some((mut h, _, [film, title])) = opened("camera-tangled", dark, true) else { return };
+    let corners = json!([[30, 20], [80, 30], [75, 80], [20, 70]]);
+    let place = json!({ "clip": title, "scene": film, "at": 0, "x": 50, "y": 50, "stands": "facing" });
+    tool(&mut h, "place_in_scene", place.clone()).unwrap();
+    let e = tool(&mut h, "corner_pin", json!({ "clip": film, "corners": corners, "at": 0 })).unwrap_err();
+    assert!(e.contains("would not go along"), "{e}");
+    assert!(clip(&h, &film).corner_pin.is_none());
+    tool(&mut h, "place_in_scene", json!({ "clip": title, "out": true })).unwrap();
+    tool(&mut h, "corner_pin", json!({ "clip": film, "corners": corners, "at": 0 })).unwrap();
+    let e = tool(&mut h, "place_in_scene", place).unwrap_err();
+    assert!(e.contains("corner pin off it first"), "{e}");
+}
+
+/// Followed for a part of the clip: the user's keyframes outside of that stay, and what is said is so.
+#[test]
+fn following_takes_only_the_keyframes_it_replaces() {
+    let _one = serial();
+    let Some((mut h, _, [film, title])) = opened("camera-pin-part", turning, false) else { return };
+    // The footage begins six frames after the title.
+    run(&mut h, Command::Trim { id: film.clone(), edge: Edge::Start, at: time(6), ripple: false, linked: false });
+    let surface = [[30.0, 25.0], [70.0, 30.0], [65.0, 75.0], [25.0, 70.0]];
+    let put = |h: &mut App, frame: i64, right: f64, key: bool| {
+        let q = surface.map(|[x, y]| [x + right, y]);
+        tool(h, "corner_pin", json!({"clip": title, "corners": q, "at": time(frame).as_secs_f64(), "keyframe": key}))
+            .unwrap();
+    };
+    let follow = |h: &mut App| {
+        run(h, Command::Seek(time(12)));
+        h.state_mut().run(Command::Pin(PinEdit::Follow { clip: title.clone(), under: film.clone() })).unwrap();
+        step_until(h, "it is followed", |a| a.pin_progress().is_none());
+        settle(h);
+    };
+    let bare = h.state().doc.project().clone();
+    for (frame, right) in [(0, -10.0), (2, -5.0), (12, 0.0), (18, 9.0)] {
+        put(&mut h, frame, right, true);
+    }
+    let was = clip(&h, &title);
+    follow(&mut h);
+    let said = says(&h);
+    assert!(said.contains("from 01:00:00:06 to 01:00:00:23") && !said.contains("all the time"), "{said}");
+    assert!(
+        said.contains("not under it before that") && said.contains("1 other time in there were replaced"),
+        "{said}"
+    );
+    let now = clip(&h, &title);
+    let early = |c: &Clip| {
+        let all = c.keyframes.clone().unwrap()["pin.x1"].clone();
+        all.into_iter().filter(|k| k.time < time(6)).collect::<Vec<_>>()
+    };
+    assert_eq!((early(&was).len(), early(&now)), (2, early(&was)));
+    assert_eq!(marks(&h, &title), Vec::<String>::new(), "before that they are as the user put them");
+
+    // Nothing by hand: the time before is marked, on the timeline and to the assistant.
+    change(&mut h, |p| *p = bare.to_project());
+    put(&mut h, 12, 0.0, false);
+    follow(&mut h);
+    let said = says(&h);
+    assert!(!said.contains("all the time") && !said.contains("replaced"), "{said}");
+    let mark = marks(&h, &title);
+    assert!(mark.len() == 1 && mark[0].contains("do not go along from 01:00:00:00 to 01:00:00:06"), "{mark:?}");
+    // Put there by hand, it is as wanted.
+    put(&mut h, 0, -10.0, false);
+    assert_eq!(marks(&h, &title), Vec::<String>::new());
+
+    // All of it: that is said, until the clip is made longer.
+    change(&mut h, |p| *p = bare.to_project());
+    run(&mut h, Command::Trim { id: title.clone(), edge: Edge::Start, at: time(6), ripple: false, linked: false });
+    put(&mut h, 12, 0.0, false);
+    follow(&mut h);
+    assert!(says(&h).contains("all the time."), "{}", says(&h));
+    assert_eq!(marks(&h, &title), Vec::<String>::new());
+    run(&mut h, Command::Trim { id: title.clone(), edge: Edge::End, at: time(36), ripple: false, linked: false });
+    assert!(says(&h).contains("do not go along from 01:00:01:00 to 01:00:01:12"), "{}", says(&h));
+    assert_eq!(marks(&h, &title).len(), 1);
+    // Shorter and longer again: the corners' keyframes were cut there.
+    run(&mut h, Command::Trim { id: title.clone(), edge: Edge::End, at: time(18), ripple: false, linked: false });
+    assert_eq!(marks(&h, &title), Vec::<String>::new());
+    run(&mut h, Command::Trim { id: title.clone(), edge: Edge::Start, at: time(3), ripple: false, linked: false });
+    assert!(says(&h).contains("do not go along from 01:00:00:03 to 01:00:00:06"), "{}", says(&h));
+    put(&mut h, 4, 0.0, false);
+    assert_eq!(marks(&h, &title), Vec::<String>::new());
+}
+
+/// What lies flat, stands still or shows nothing is said at the edit, marked, and asked about once
+/// before an export.
+#[test]
+fn an_export_asks_once_about_what_lost_its_place() {
+    use splice_app::dialogs::Dialog;
+    use splice_app::export::{ExportSettings, Span};
+    use splice_app::standing::{LIKE_THIS, in_frames};
+    use splice_model::pin::Pin;
+    let _one = serial();
+    let Some((mut h, dir, [film, title])) = opened("camera-export", dark, true) else { return };
+    let place = json!({ "clip": title, "scene": film, "at": 0, "x": 50, "y": 50, "stands": "facing" });
+    tool(&mut h, "place_in_scene", place).unwrap();
+    let asks = |h: &App| in_frames(h.state().doc.project(), (0, 48));
+    assert_eq!(asks(&h), Vec::<String>::new());
+
+    // The footage is deleted by hand.
+    run(&mut h, Command::Select(vec![film.clone()], SelectMode::Replace));
+    run(&mut h, Command::Action(Action::Delete));
+    assert!(h.state().doc.project().clip(&film).is_none());
+    assert!(says(&h).contains("“Here” on V4: the scene this stands in is gone"), "{}", says(&h));
+    assert_eq!(marks(&h, &title), [GONE]);
+    assert_eq!(asks(&h).len(), 1);
+    // The marks are made once for a state of the project.
+    let made = h.state().timeline.marks.made;
+    (0..5).for_each(|_| h.step());
+    assert_eq!(h.state().timeline.marks.made, made);
+    // In a sequence in the sequence; hidden, switched off or outside the range it is not seen.
+    let whole = h.state().doc.project().clone();
+    run(&mut h, Command::Select(vec![title.clone()], SelectMode::Replace));
+    run(&mut h, Command::Nest("Inner".into()));
+    assert_eq!(asks(&h).len(), 1);
+    change(&mut h, |p| *p = whole.to_project());
+    change(&mut h, |p| of(p, &title).enabled = Some(false));
+    assert_eq!(asks(&h).len(), 0);
+    run(&mut h, Command::Action(Action::Undo));
+    run(&mut h, Command::Trim { id: title.clone(), edge: Edge::Start, at: time(24), ripple: false, linked: false });
+    assert_eq!((in_frames(h.state().doc.project(), (0, 24)).len(), asks(&h).len()), (0, 1));
+    run(&mut h, Command::Action(Action::Undo));
+
+    // Corners that cross: with when.
+    change(&mut h, |p| {
+        let mut c = of(p, &title);
+        (c.placed, c.corner_pin) = (None, Some(Pin { x1: Some(150.0), y1: Some(150.0), ..Default::default() }));
+    });
+    let mark = marks(&h, &title);
+    assert!(mark.len() == 1 && mark[0].contains("cross") && mark[0].contains("from 01:00:00:00"), "{mark:?}");
+
+    // The dialog's question; Export asks again, Export like this does not.
+    let click = |h: &mut App, label: &str| {
+        h.get_by_role_and_label(Role::Button, label).click();
+        (0..3).for_each(|_| h.step());
+    };
+    let mut s = ExportSettings::new("asked", &dir);
+    (s.preset, s.path) = ("prores_proxy".into(), dir.join("asked.mov"));
+    let made = s.path.clone();
+    h.state_mut().dialog = Some(Dialog::Export(Box::new(s.clone()), None));
+    (0..2).for_each(|_| h.step());
+    let asked = |h: &App| match &h.state().dialog {
+        Some(Dialog::Export(_, Some(e))) => e.contains("“Here” on V4") && e.ends_with(LIKE_THIS),
+        _ => false,
+    };
+    assert!(h.query_by_role_and_label(Role::Button, "Export like this").is_none());
+    click(&mut h, "Export");
+    assert!(asked(&h) && h.state().export.is_none());
+    shoot(&mut h, "camera-export-asks");
+    click(&mut h, "Export");
+    assert!(asked(&h) && h.state().export.is_none());
+    click(&mut h, "Export like this");
+    step_until(&mut h, "the export", |a| a.export.is_none());
+    assert!(made.exists());
+    h.state_mut().dialog = None;
+    // A range without it is not asked about; the assistant is told, and can say that the user agreed.
+    s.path = dir.join("more.mov");
+    assert!(h.state_mut().start_export(s.clone()).unwrap_err().ends_with(LIKE_THIS));
+    let e = tool(&mut h, "export_video", json!({ "format": "prores_proxy", "path": s.path })).unwrap_err();
+    assert!(e.ends_with(LIKE_THIS), "{e}");
+    tool(&mut h, "export_video", json!({ "format": "prores_proxy", "path": s.path, "lost_agreed": true })).unwrap();
+    let made = s.path.clone();
+    step_until(&mut h, "the export", move |_| made.exists());
+    step_until(&mut h, "its end", |a| a.export.is_none());
+    h.state_mut().dialog = None;
+    run(&mut h, Command::Trim { id: title.clone(), edge: Edge::Start, at: time(24), ripple: false, linked: false });
+    h.state_mut().focus = splice_app::app::Focus::Program;
+    run(&mut h, Command::Seek(time(0)));
+    run(&mut h, Command::Action(Action::MarkIn));
+    run(&mut h, Command::Seek(time(10)));
+    run(&mut h, Command::Action(Action::MarkOut));
+    (s.path, s.span) = (dir.join("part.mov"), Span::InOut);
+    h.state_mut().start_export(s).unwrap();
+    step_until(&mut h, "the export", |a| a.export.is_none());
 }
