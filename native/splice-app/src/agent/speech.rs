@@ -209,7 +209,9 @@ pub fn tools() -> Vec<Tool> {
             says: |p, a| {
                 let all: &[Value] = a["cuts"].as_array().map_or(&[], Vec::as_slice);
                 let one = |c: &Value| match c["words"].as_str() {
-                    Some(w) if c["near"].is_number() => format!("“{}” nearest to {}", short(w), at(p, &c["near"])),
+                    Some(w) if c["near"].is_number() => {
+                        format!("“{}” nearest to {}{}", short(w), at(p, &c["near"]), between(p, c))
+                    }
                     Some(w) if c["from"].is_number() || c["to"].is_number() => {
                         format!("“{}”{}", short(w), between(p, c))
                     }

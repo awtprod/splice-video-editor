@@ -85,7 +85,7 @@ pub struct SourceMonitor {
     /// Drawn by the engine instead of a decoder (camera RAW originals).
     pub engine: Option<EngineSource>,
     /// What still draws for a source that was left: waited for at the end of the program only.
-    leaving: Vec<crate::engine::Drawing>,
+    leaving: crate::engine::Leaving,
 }
 
 impl SourceMonitor {
@@ -125,7 +125,7 @@ impl SourceMonitor {
             made: false,
             audio_failed: false,
             engine: None,
-            leaving: Vec::new(),
+            leaving: Default::default(),
         }
     }
 
@@ -144,11 +144,8 @@ impl SourceMonitor {
     /// Draws the open source through the engine with `project` (a project of that one clip),
     /// or (`None`) through its decoder.
     pub fn use_engine(&mut self, project: Option<splice_model::ValidProject>, base: Option<PathBuf>) {
-        if project.is_none()
-            && let Some(mut e) = self.engine.take()
-        {
-            self.leaving.retain(|d| !d.is_over());
-            self.leaving.extend(e.renderer.leave());
+        if project.is_none() {
+            self.leave_engine();
         }
         self.engine = project.map(|project| match self.engine.take() {
             // The engine (and what it has open) is kept from one source to the next.
@@ -169,6 +166,13 @@ impl SourceMonitor {
             },
         });
         self.redraw = true;
+    }
+
+    /// The engine draws no source any more. (Its renderer is never dropped here: that waits.)
+    fn leave_engine(&mut self) {
+        if let Some(e) = self.engine.take() {
+            self.leaving.take(e.renderer);
+        }
     }
 
     /// Draws the engine's picture again: what it is made from may have changed.
@@ -233,7 +237,7 @@ impl SourceMonitor {
     /// Shows nothing.
     pub fn close(&mut self) {
         self.set_rate(0.0);
-        self.engine = None;
+        self.leave_engine();
         self.media = None;
         self.file = None;
         self.name.clear();
