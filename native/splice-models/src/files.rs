@@ -58,7 +58,6 @@ impl Checked {
     pub fn bytes(&self) -> std::io::Result<Vec<u8>> {
         let Some(mut f) = self.open.as_ref() else { return std::fs::read(&self.path) };
         f.seek(SeekFrom::Start(0))?;
-        // (Not more than it had when it was checked.)
         let size = f.metadata()?.len();
         let mut all = Vec::with_capacity(usize::try_from(size).unwrap_or_default());
         f.take(size).read_to_end(&mut all)?;
@@ -121,6 +120,20 @@ fn unwritten(e: std::io::Error) -> String {
     format!("The settings folder cannot be written: {e}")
 }
 
+/// Takes what `name` stands for in `folder` for this process alone.
+pub(crate) fn hold(folder: &Path, name: &str) -> Result<Held, String> {
+    std::fs::create_dir_all(folder).map_err(unwritten)?;
+    let lock = folder.join(format!("{name}.lock"));
+    let lock = File::options().write(true).create(true).truncate(false).open(lock).map_err(unwritten)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Held(lock)),
+        Err(TryLockError::WouldBlock) => Err(
+            "Another window of Splice is fetching this model, or a fetch that was stopped is just ending. Try again in a moment.".into(),
+        ),
+        Err(TryLockError::Error(e)) => Err(unwritten(e)),
+    }
+}
+
 impl ModelFile {
     pub fn address(&self) -> String {
         format!("{}/{}", self.from, self.name)
@@ -137,16 +150,7 @@ impl ModelFile {
 
     /// Takes the file's place in `folder` for this process alone, to fetch it or to throw it away.
     pub fn alone(&self, folder: &Path) -> Result<Alone, String> {
-        std::fs::create_dir_all(folder).map_err(unwritten)?;
-        let lock = folder.join(format!("{}.lock", self.name));
-        let lock = File::options().write(true).create(true).truncate(false).open(lock).map_err(unwritten)?;
-        match lock.try_lock() {
-            Ok(()) => Ok(Alone { file: *self, folder: folder.into(), _lock: Held(lock) }),
-            Err(TryLockError::WouldBlock) => {
-                Err("Another window of Splice is fetching this model. Wait until it is there.".into())
-            }
-            Err(TryLockError::Error(e)) => Err(unwritten(e)),
-        }
+        Ok(Alone { file: *self, folder: folder.into(), _lock: hold(folder, self.name)? })
     }
 
     /// Reads the file in `folder`, one of Splice's own, and checks it. A damaged one is deleted, and the
@@ -162,8 +166,8 @@ impl ModelFile {
         }
     }
 
-    /// Deletes the file, which was found damaged, and says so. Not when it is right after all: another
-    /// window may just have put it there.
+    /// Deletes the file, which was found damaged, and says so; what a newer fetch has begun stays. Not when
+    /// it is right after all: another window may just have put it there.
     pub fn throw_away(&self, folder: &Path, called: &str, stop: &AtomicBool) -> Result<(), Error> {
         let e = format!("the file of “{called}” was damaged");
         let alone = self.alone(folder).map_err(|why| Error::Model(format!("{e}. {}", why.trim_end_matches('.'))))?;
@@ -171,8 +175,16 @@ impl ModelFile {
             return Ok(());
         }
         // (What is not gone is found damaged again the next time.)
-        let _ = alone.remove();
+        let _ = gone(&self.path(folder));
         Err(Error::Model(format!("{e} and is deleted. Fetch it again")))
+    }
+}
+
+/// Deletes a file, if it is there.
+fn gone(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -212,13 +224,8 @@ impl Alone {
 
     /// Deletes the file, and what an earlier fetch has left of it.
     pub fn remove(&self) -> std::io::Result<()> {
-        for path in [self.part(), self.file.path(&self.folder)] {
-            match std::fs::remove_file(path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-                _ => {}
-            }
-        }
-        Ok(())
+        gone(&self.part())?;
+        gone(&self.file.path(&self.folder))
     }
 
     /// Takes the model from `body`, which goes on at byte `from` of it (0, or [`Self::begun`]), and
@@ -384,6 +391,17 @@ mod tests {
         let mut body = Meanwhile(&data[..20_000], Some(Box::new(spoil)), &data[20_000..]);
         let e = m.alone(&d).unwrap().receive(0, &mut body, &stop, &mut |_| ()).unwrap_err();
         assert!(e.contains("thrown away"), "{e}");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_file_goes_and_what_a_new_fetch_has_begun_stays() {
+        let (m, d) = (model(DATA), folder("damaged"));
+        assert!(take(&m, &d, 0, &DATA[..7]).is_err());
+        std::fs::write(m.path(&d), vec![0; DATA.len()]).unwrap();
+        let e = m.checked_in(&d, "Any", &AtomicBool::new(false)).unwrap_err().to_string();
+        assert!(e.contains("“Any” was damaged and is deleted"), "{e}");
+        assert_eq!((begun(&m, &d), m.path(&d).exists()), (7, false));
         std::fs::remove_dir_all(&d).unwrap();
     }
 

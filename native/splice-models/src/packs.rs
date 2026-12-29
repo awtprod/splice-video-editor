@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use crate::files::{Checked, ModelFile};
+use crate::files::{Checked, ModelFile, hold};
 use crate::{Error, megabytes};
 
 /// What one feature needs.
@@ -82,6 +82,9 @@ pub static PACKS: [Pack; 4] = [
     },
 ];
 
+/// What the lock of a whole pack is called.
+const WHOLE: &str = "pack";
+
 pub fn named(id: &str) -> Option<&'static Pack> {
     PACKS.iter().find(|p| p.id == id)
 }
@@ -120,18 +123,31 @@ impl Pack {
         f.checked_in(&self.folder(all), self.name, stop)
     }
 
-    /// Deletes it. (Not while another window fetches it.)
+    /// Brings all its files in, `one` after another. Nobody removes it from the first to the last.
+    pub fn fetch(&self, all: &Path, one: &mut dyn FnMut(&ModelFile) -> Result<(), String>) -> Result<(), String> {
+        let _held = hold(&self.folder(all), WHOLE)?;
+        self.files.iter().try_for_each(one)?;
+        // (A file that was there may have been found damaged since.)
+        match self.is_in(all) {
+            true => Ok(()),
+            false => Err(format!("A part of the model “{}” has gone meanwhile. Fetch it again.", self.name)),
+        }
+    }
+
+    /// Deletes it: all of it, or nothing while it is being fetched.
     pub fn remove(&self, all: &Path) -> Result<(), String> {
         let folder = self.folder(all);
-        for f in self.files {
-            f.alone(&folder)?.remove().map_err(|e| format!("“{}” could not be removed: {e}", self.name))?;
-        }
-        Ok(())
+        let _held = hold(&folder, WHOLE)?;
+        let files = self.files.iter().map(|f| f.alone(&folder)).collect::<Result<Vec<_>, _>>()?;
+        let unremoved = |e| format!("“{}” could not be removed: {e}", self.name);
+        files.iter().try_for_each(|f| f.remove().map_err(unremoved))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+
     use super::*;
 
     #[test]
@@ -149,14 +165,42 @@ mod tests {
         }
     }
 
+    /// Another window's Remove, while a pack is fetched: at each file, and between two.
+    #[test]
+    fn a_pack_that_is_being_fetched_is_not_removed_in_part() {
+        let d = std::env::temp_dir().join(format!("splice-pack-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let p = named("subject").unwrap();
+        let put = |f: &ModelFile| File::create(f.path(&p.folder(&d))).unwrap().set_len(f.size).unwrap();
+        let refused = || {
+            let before = p.there(&d);
+            let e = p.remove(&d).unwrap_err();
+            assert!(e.contains("Another window of Splice") && p.there(&d) == before, "{e}");
+        };
+        let mut one = |f: &ModelFile| {
+            refused();
+            put(f);
+            Ok(())
+        };
+        p.fetch(&d, &mut one).unwrap();
+        // One who holds a file alone (it is found damaged, say) is enough.
+        let third = p.files[2].alone(&p.folder(&d)).unwrap();
+        refused();
+        drop(third);
+        // What has gone by the end is not said to be there.
+        let mut lose = |f: &ModelFile| std::fs::remove_file(f.path(&p.folder(&d))).map_err(|e| e.to_string());
+        assert!(p.fetch(&d, &mut lose).unwrap_err().contains("has gone meanwhile"));
+        p.remove(&d).unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn a_pack_is_there_when_all_its_files_are_and_goes_as_a_whole() {
         let d = std::env::temp_dir().join(format!("splice-pack-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         let p = named("subject").unwrap();
         std::fs::create_dir_all(p.folder(&d)).unwrap();
-        let put =
-            |name: &str, size: u64| std::fs::File::create(p.folder(&d).join(name)).unwrap().set_len(size).unwrap();
+        let put = |name: &str, size: u64| File::create(p.folder(&d).join(name)).unwrap().set_len(size).unwrap();
         for f in p.files {
             assert!(!p.is_in(&d), "{} is missing", f.name);
             put(f.name, f.size);

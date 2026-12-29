@@ -1097,6 +1097,15 @@ impl SpliceApp {
         Round { calls: out, answers: Vec::new(), later: None, asks: false, free: false, state }
     }
 
+    /// What the user was asked, or shown, for the call that is running.
+    fn asked_of_this_call(&self) -> Option<&str> {
+        let Phase::Round(r) = &self.agent.phase else { return None };
+        match self.agent.log.get(r.calls.get(r.answers.len())?.entry)? {
+            Entry::Did { says, .. } => Some(says),
+            _ => None,
+        }
+    }
+
     /// Runs the calls of a round, one after another, until one waits.
     fn go_on(&mut self) {
         // (A click of the user's that waits to become an edit is theirs, and comes first.)
