@@ -189,7 +189,7 @@ impl Drop for Pipelines {
     /// things their names: `gpu::one_device`).
     fn drop(&mut self) {
         if !self.leave(LEAVES) {
-            log::warn!("a pipeline is still being made after {LEAVES:?}");
+            log::warn!("a pipeline is still being made after {} seconds", LEAVES.as_secs());
         }
     }
 }
