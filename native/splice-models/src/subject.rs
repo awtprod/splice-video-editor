@@ -14,8 +14,8 @@ pub mod shot;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use crate::net::{In, Net, Out};
 use crate::Error;
+use crate::net::{In, Net, Out};
 use shot::Picture;
 
 /// The nets see every picture as a square this wide.
@@ -126,12 +126,22 @@ impl Subject {
         // Both are the same for every picture.
         let picture = vec![0.0; 3 * SIDE * SIDE];
         let square = [1, 3, SIDE, SIDE];
-        let cells = one(encoder.run(&[("pixel_values", In::f32(&picture, &square))], &["pos2"])?, 1, DEEP * COARSE * COARSE)?;
+        let cells =
+            one(encoder.run(&[("pixel_values", In::f32(&picture, &square))], &["pos2"])?, 1, DEEP * COARSE * COARSE)?;
         let features = vec![0.0; DEEP * COARSE * COARSE];
         let mask = vec![0.0; SIDE * SIDE];
-        let tokens = one(memory.run(&remembering(&features, &mask, &[false]), &["memory_pos_enc"])?, 1, TOKENS * WIDTH)?;
+        let tokens =
+            one(memory.run(&remembering(&features, &mask, &[false]), &["memory_pos_enc"])?, 1, TOKENS * WIDTH)?;
         let learned = LEARNED.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
-        Ok(Subject { encoder, decoder, attention, memory, cells: turned(&cells[0]), tokens: tokens.into_iter().next().unwrap_or_default(), learned })
+        Ok(Subject {
+            encoder,
+            decoder,
+            attention,
+            memory,
+            cells: turned(&cells[0]),
+            tokens: tokens.into_iter().next().unwrap_or_default(),
+            learned,
+        })
     }
 
     fn draw(&self, picture: &Encoded, coarse: &[f32], clicks: &[Point]) -> Result<Outline, Error> {
@@ -190,7 +200,8 @@ impl Subject {
         let pointed: Vec<f32> = pointers.iter().flat_map(|m| m.pointer.iter().copied()).collect();
         let nowhere = vec![0.0; pointed.len()];
         let seen = turned(&picture.coarse);
-        let (a, b, c) = ([COARSE * COARSE, 1, DEEP], [memory.len() / WIDTH, 1, WIDTH], [pointed.len() / WIDTH, 1, WIDTH]);
+        let (a, b, c) =
+            ([COARSE * COARSE, 1, DEEP], [memory.len() / WIDTH, 1, WIDTH], [pointed.len() / WIDTH, 1, WIDTH]);
         let given = [
             ("current_vision_features", In::f32(&seen, &a)),
             ("current_vision_position_embeddings", In::f32(&self.cells, &a)),
@@ -262,7 +273,13 @@ impl<M: Send + Sync> Trail<M> {
     }
 
     /// The object in frame `at`; `clicks` are the user's in this frame, if there are any.
-    pub fn look<E: Eyes<Memory = M>>(&self, eyes: &E, seen: &E::Seen, at: i64, clicks: &[Point]) -> Result<Outline, Error> {
+    pub fn look<E: Eyes<Memory = M>>(
+        &self,
+        eyes: &E,
+        seen: &E::Seen,
+        at: i64,
+        clicks: &[Point],
+    ) -> Result<Outline, Error> {
         // How far back on its way a frame is.
         let back = |f: i64| if self.backwards { f - at } else { at - f };
         let mut whole: Vec<(usize, &M)> = self.asked.iter().map(|(_, m)| (0, &**m)).collect();
@@ -381,7 +398,8 @@ fn reach(from: usize) -> Vec<(usize, Vec<f32>)> {
             let middle = (i as f64 + 0.5) * scale;
             let first = ((middle - wide).round().max(0.0) as usize).min(from - 1);
             let end = ((middle + wide).round() as usize).clamp(first + 1, from);
-            let share: Vec<f64> = (first..end).map(|j| (1.0 - ((j as f64 + 0.5 - middle) / wide).abs()).max(0.0)).collect();
+            let share: Vec<f64> =
+                (first..end).map(|j| (1.0 - ((j as f64 + 0.5 - middle) / wide).abs()).max(0.0)).collect();
             let all: f64 = share.iter().sum();
             (first, share.iter().map(|s| (s / all) as f32).collect())
         })

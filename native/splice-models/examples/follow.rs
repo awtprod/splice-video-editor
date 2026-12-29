@@ -16,7 +16,8 @@ fn main() {
     let pack = packs::named("subject").unwrap();
     let threads = env("THREADS", 4.0) as usize;
     let t = Instant::now();
-    let nets = Subject::new(FILES.map(|f| Net::open(&pack.checked(a[1].as_ref(), f, &stop).unwrap(), threads).unwrap()));
+    let nets =
+        Subject::new(FILES.map(|f| Net::open(&pack.checked(a[1].as_ref(), f, &stop).unwrap(), threads).unwrap()));
     let nets = nets.unwrap();
     println!("open {:?}", t.elapsed());
     let (w, h) = a[3].split_once('x').map(|(w, h)| (w.parse::<usize>().unwrap(), h.parse::<usize>().unwrap())).unwrap();
@@ -43,6 +44,7 @@ fn main() {
         smooth: env("SMOOTH", Edge::default().smooth),
         band: env("BAND", Edge::default().band as f32) as usize,
         firm: env("FIRM", Edge::default().firm),
+        times: env("TIMES", Edge::default().times as f32) as usize,
         told: (env("T0", Edge::default().told.0), env("T1", Edge::default().told.1)),
     };
     let (mut cells, mut shares) = (vec![Vec::new(); n as usize], vec![Vec::new(); n as usize]);
@@ -56,7 +58,12 @@ fn main() {
         Ok(Go::On)
     });
     let took = t.elapsed().as_secs_f64();
-    println!("whole {} | {n} frames, {:.3} s a frame, of that the edge {:.3}", whole.unwrap(), took / n as f64, laying / n as f64);
+    println!(
+        "whole {} | {n} frames, {:.3} s a frame, of that the edge {:.3}",
+        whole.unwrap(),
+        took / n as f64,
+        laying / n as f64
+    );
     std::fs::write(format!("{}.bin", a[4]), cells.concat()).unwrap();
     std::fs::write(format!("{}.a8", a[4]), shares.concat()).unwrap();
 }

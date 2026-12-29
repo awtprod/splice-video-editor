@@ -20,11 +20,12 @@ pub struct Edge {
     /// How much of the outline the colours round a place must explain to be believed: from the first of
     /// these a little, from the second wholly. Dark hair before a dark door explains nothing.
     pub told: (f32, f32),
+    pub times: usize,
 }
 
 impl Default for Edge {
     fn default() -> Edge {
-        Edge { reach: 3.0, smooth: 3e-5, band: 2, firm: 0.1, told: (0.5, 0.8) }
+        Edge { reach: 3.0, smooth: 3e-5, band: 2, firm: 0.15, told: (0.5, 0.8), times: 2 }
     }
 }
 
@@ -55,8 +56,7 @@ pub fn lay(picture: &Picture, cells: &[f32], edge: Edge) -> Vec<u8> {
         }
     }
     for (y, line) in out.chunks_exact_mut(w).enumerate() {
-        let row = down[y].near() * CELLS;
-        line.iter_mut().zip(&across).for_each(|(o, a)| *o = if cells[row + a.near()] > 0.0 { 255 } else { 0 });
+        line.iter_mut().zip(&across).for_each(|(o, a)| *o = (share(cell(cells, a, &down[y])) * 255.0).round() as u8);
     }
     if x0 > x1 {
         return out;
@@ -71,85 +71,104 @@ pub fn lay(picture: &Picture, cells: &[f32], edge: Edge) -> Vec<u8> {
     let (left, right, top, bottom) = (from(x0, w), to(x1, w), from(y0, h), to(y1, h));
     let (sw, sh) = ((right - left).div_ceil(by), (bottom - top).div_ceil(by));
 
-    // The guide (its colours, 0 to 1) and the outline, `by` times smaller.
-    let mut means: Vec<Vec<f32>> = vec![vec![0.0; sw * sh]; 14];
-    for y in 0..sh {
-        let (l0, l1) = (top + y * by, (top + (y + 1) * by).min(bottom));
-        for x in 0..sw {
-            let (p0, p1) = (left + x * by, (left + (x + 1) * by).min(right));
-            let mut sum = [0f32; 3];
-            for l in l0..l1 {
-                for q in picture.rgb[(l * w + p0) * 3..(l * w + p1) * 3].as_chunks::<3>().0 {
-                    (0..3).for_each(|c| sum[c] += f32::from(q[c]));
+    // Each time from what came of the one before: an edge that is a little off moves the rest of the way.
+    for _ in 0..edge.times {
+        // The guide (its colours, 0 to 1) and the outline, `by` times smaller.
+        let mut means: Vec<Vec<f32>> = vec![vec![0.0; sw * sh]; 14];
+        for y in 0..sh {
+            let (l0, l1) = (top + y * by, (top + (y + 1) * by).min(bottom));
+            for x in 0..sw {
+                let (p0, p1) = (left + x * by, (left + (x + 1) * by).min(right));
+                let (mut sum, mut p) = ([0f32; 3], 0f32);
+                for l in l0..l1 {
+                    p += out[l * w + p0..l * w + p1].iter().map(|v| f32::from(*v)).sum::<f32>();
+                    for q in picture.rgb[(l * w + p0) * 3..(l * w + p1) * 3].as_chunks::<3>().0 {
+                        (0..3).for_each(|c| sum[c] += f32::from(q[c]));
+                    }
                 }
+                let all = ((l1 - l0) * (p1 - p0)) as f32 * 255.0;
+                let (g, p) = (sum.map(|s| s / all), p / all);
+                let all = [
+                    g[0],
+                    g[1],
+                    g[2],
+                    p,
+                    g[0] * p,
+                    g[1] * p,
+                    g[2] * p,
+                    g[0] * g[0],
+                    g[0] * g[1],
+                    g[0] * g[2],
+                    g[1] * g[1],
+                    g[1] * g[2],
+                    g[2] * g[2],
+                    p * p,
+                ];
+                means.iter_mut().zip(all).for_each(|(m, v)| m[y * sw + x] = v);
             }
-            let g = sum.map(|s| s / ((l1 - l0) * (p1 - p0)) as f32 / 255.0);
-            let p = share(cell(cells, &across[(p0 + p1) / 2], &down[(l0 + l1) / 2]));
-            let all = [
-                g[0], g[1], g[2], p, g[0] * p, g[1] * p, g[2] * p, g[0] * g[0], g[0] * g[1], g[0] * g[2], g[1] * g[1],
-                g[1] * g[2], g[2] * g[2], p * p,
-            ];
-            means.iter_mut().zip(all).for_each(|(m, v)| m[y * sw + x] = v);
         }
-    }
-    means.iter_mut().for_each(|m| mean(m, sw, sh, r));
-    let mut fit: Vec<Vec<f32>> = vec![vec![0.0; sw * sh]; 5];
-    for i in 0..sw * sh {
-        let m: [f32; 14] = std::array::from_fn(|k| means[k][i]);
-        let (g, p) = ([m[0], m[1], m[2]], m[3]);
-        let c = [m[4] - g[0] * p, m[5] - g[1] * p, m[6] - g[2] * p];
-        let e = edge.smooth;
-        let (rr, rg, rb) = (m[7] - g[0] * g[0] + e, m[8] - g[0] * g[1], m[9] - g[0] * g[2]);
-        let (gg, gb, bb) = (m[10] - g[1] * g[1] + e, m[11] - g[1] * g[2], m[12] - g[2] * g[2] + e);
-        let i0 = [gg * bb - gb * gb, gb * rb - rg * bb, rg * gb - gg * rb];
-        let (i1, i2) = ([i0[1], rr * bb - rb * rb, rb * rg - rr * gb], [i0[2], rb * rg - rr * gb, rr * gg - rg * rg]);
-        let all = rr * i0[0] + rg * i0[1] + rb * i0[2];
-        let dot = |a: [f32; 3]| (a[0] * c[0] + a[1] * c[1] + a[2] * c[2]) / all;
-        // (Colours that hardly vary: rounding can leave nothing to divide by.)
-        let a = if all > e * e * e * 0.5 { [dot(i0), dot(i1), dot(i2)] } else { [0.0; 3] };
-        (0..3).for_each(|k| fit[k][i] = a[k]);
-        // How much of the outline the colours explain here.
-        let varies = m[13] - p * p;
-        let told = (a[0] * c[0] + a[1] * c[1] + a[2] * c[2]) / varies.max(1e-4);
-        fit[4][i] = told.clamp(0.0, 1.0) * varies.max(1e-4);
-        means[0][i] = varies.max(1e-4);
-        fit[3][i] = p - a[0] * g[0] - a[1] * g[1] - a[2] * g[2];
-    }
-    fit.iter_mut().for_each(|m| mean(m, sw, sh, r));
-    // (Windows that have none of the outline in them do not count.)
-    mean(&mut means[0], sw, sh, r);
-    fit[4].iter_mut().zip(&means[0]).for_each(|(t, v)| *t /= v);
+        means.iter_mut().for_each(|m| mean(m, sw, sh, r));
+        let mut fit: Vec<Vec<f32>> = vec![vec![0.0; sw * sh]; 5];
+        for i in 0..sw * sh {
+            let m: [f32; 14] = std::array::from_fn(|k| means[k][i]);
+            let (g, p) = ([m[0], m[1], m[2]], m[3]);
+            let c = [m[4] - g[0] * p, m[5] - g[1] * p, m[6] - g[2] * p];
+            let e = edge.smooth;
+            let (rr, rg, rb) = (m[7] - g[0] * g[0] + e, m[8] - g[0] * g[1], m[9] - g[0] * g[2]);
+            let (gg, gb, bb) = (m[10] - g[1] * g[1] + e, m[11] - g[1] * g[2], m[12] - g[2] * g[2] + e);
+            let i0 = [gg * bb - gb * gb, gb * rb - rg * bb, rg * gb - gg * rb];
+            let (i1, i2) =
+                ([i0[1], rr * bb - rb * rb, rb * rg - rr * gb], [i0[2], rb * rg - rr * gb, rr * gg - rg * rg]);
+            let all = rr * i0[0] + rg * i0[1] + rb * i0[2];
+            let dot = |a: [f32; 3]| (a[0] * c[0] + a[1] * c[1] + a[2] * c[2]) / all;
+            // (Colours that hardly vary: rounding can leave nothing to divide by.)
+            let a = if all > e * e * e * 0.5 { [dot(i0), dot(i1), dot(i2)] } else { [0.0; 3] };
+            (0..3).for_each(|k| fit[k][i] = a[k]);
+            // How much of the outline the colours explain here.
+            let varies = m[13] - p * p;
+            let told = (a[0] * c[0] + a[1] * c[1] + a[2] * c[2]) / varies.max(1e-4);
+            fit[4][i] = told.clamp(0.0, 1.0) * varies.max(1e-4);
+            means[0][i] = varies.max(1e-4);
+            fit[3][i] = p - a[0] * g[0] - a[1] * g[1] - a[2] * g[2];
+        }
+        fit.iter_mut().for_each(|m| mean(m, sw, sh, r));
+        // (Windows that have none of the outline in them do not count.)
+        mean(&mut means[0], sw, sh, r);
+        fit[4].iter_mut().zip(&means[0]).for_each(|(t, v)| *t /= v);
 
-    // Back at the picture's size, where the band is.
-    let weight: Vec<f32> = near.iter().map(|n| f32::from(*n)).collect();
-    let place = |i: usize, n: usize| {
-        let x = ((i as f32 + 0.5) / by as f32 - 0.5).clamp(0.0, (n - 1) as f32);
-        (x as usize, (x as usize + 1).min(n - 1), x - x.floor())
-    };
-    let columns: Vec<_> = (left..right).map(|x| place(x - left, sw)).collect();
-    for y in top..bottom {
-        let row = down[y];
-        if !(near[row.a * CELLS + x0..=row.a * CELLS + x1].iter().any(|n| *n) || near[row.b * CELLS + x0..=row.b * CELLS + x1].iter().any(|n| *n)) {
-            continue;
-        }
-        let (a, b, t) = place(y - top, sh);
-        let line: [Vec<f32>; 5] = std::array::from_fn(|k| {
-            let (a, b) = (&fit[k][a * sw..(a + 1) * sw], &fit[k][b * sw..(b + 1) * sw]);
-            a.iter().zip(b).map(|(a, b)| a + (b - a) * t).collect()
-        });
-        for (x, &(a, b, t)) in (left..right).zip(&columns) {
-            let band = cell(&weight, &across[x], &row);
-            if band <= 0.0 {
+        // Back at the picture's size, where the band is.
+        let weight: Vec<f32> = near.iter().map(|n| f32::from(*n)).collect();
+        let place = |i: usize, n: usize| {
+            let x = ((i as f32 + 0.5) / by as f32 - 0.5).clamp(0.0, (n - 1) as f32);
+            (x as usize, (x as usize + 1).min(n - 1), x - x.floor())
+        };
+        let columns: Vec<_> = (left..right).map(|x| place(x - left, sw)).collect();
+        for y in top..bottom {
+            let row = down[y];
+            if !(near[row.a * CELLS + x0..=row.a * CELLS + x1].iter().any(|n| *n)
+                || near[row.b * CELLS + x0..=row.b * CELLS + x1].iter().any(|n| *n))
+            {
                 continue;
             }
-            let v: [f32; 5] = std::array::from_fn(|k| line[k][a] + (line[k][b] - line[k][a]) * t);
-            let q = &picture.rgb[(y * w + x) * 3..];
-            let guided = (v[0] * f32::from(q[0]) + v[1] * f32::from(q[1]) + v[2] * f32::from(q[2])) / 255.0 + v[3];
-            let trust = ((v[4] - edge.told.0) / (edge.told.1 - edge.told.0)).clamp(0.0, 1.0);
-            let band = band * trust;
-            let guided = ((guided - edge.firm) / (1.0 - 2.0 * edge.firm)).clamp(0.0, 1.0);
-            let plain = share(cell(cells, &across[x], &row));
-            out[y * w + x] = ((plain + (guided - plain) * band) * 255.0).round() as u8;
+            let (a, b, t) = place(y - top, sh);
+            let line: [Vec<f32>; 5] = std::array::from_fn(|k| {
+                let (a, b) = (&fit[k][a * sw..(a + 1) * sw], &fit[k][b * sw..(b + 1) * sw]);
+                a.iter().zip(b).map(|(a, b)| a + (b - a) * t).collect()
+            });
+            for (x, &(a, b, t)) in (left..right).zip(&columns) {
+                let band = cell(&weight, &across[x], &row);
+                if band <= 0.0 {
+                    continue;
+                }
+                let v: [f32; 5] = std::array::from_fn(|k| line[k][a] + (line[k][b] - line[k][a]) * t);
+                let q = &picture.rgb[(y * w + x) * 3..];
+                let guided = (v[0] * f32::from(q[0]) + v[1] * f32::from(q[1]) + v[2] * f32::from(q[2])) / 255.0 + v[3];
+                let trust = ((v[4] - edge.told.0) / (edge.told.1 - edge.told.0)).clamp(0.0, 1.0);
+                let band = band * trust;
+                let guided = ((guided - edge.firm) / (1.0 - 2.0 * edge.firm)).clamp(0.0, 1.0);
+                let plain = f32::from(out[y * w + x]) / 255.0;
+                out[y * w + x] = ((plain + (guided - plain) * band) * 255.0).round() as u8;
+            }
         }
     }
     out
@@ -209,12 +228,6 @@ struct Step {
     a: usize,
     b: usize,
     t: f32,
-}
-
-impl Step {
-    fn near(&self) -> usize {
-        if self.t < 0.5 { self.a } else { self.b }
-    }
 }
 
 fn steps(size: usize) -> Vec<Step> {

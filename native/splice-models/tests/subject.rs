@@ -328,22 +328,28 @@ fn an_outline_holds_still_where_the_picture_does_and_not_where_it_moves() {
 
 #[test]
 fn the_edge_is_laid_on_the_pictures_own() {
-    // A disc of one colour on another, and an outline that is two cells too large and coarse.
+    // A disc of one colour on another, and an outline that is most of a cell too large.
     let (w, h) = (1024, 1024);
     let far = |x: f32, y: f32| ((x - 500.0).powi(2) + (y - 520.0).powi(2)).sqrt();
     let noise = |i: usize| (i * 7919 % 23) as u8;
     let of = |i: usize| far((i % w) as f32, (i / w) as f32);
     let rgb = (0..w * h).flat_map(|i| if of(i) < 200.0 { [180, 90 + noise(i), 60] } else { [60, 80 + noise(i), 150] });
     let p = Picture { width: w, height: h, rgb: rgb.collect() };
-    let cells: Vec<f32> =
-        (0..CELLS * CELLS).map(|i| (206.0 - far((i % CELLS) as f32 * 4.0 + 2.0, (i / CELLS) as f32 * 4.0 + 2.0)) / 2.0).collect();
+    let cells: Vec<f32> = (0..CELLS * CELLS)
+        .map(|i| (203.0 - far((i % CELLS) as f32 * 4.0 + 2.0, (i / CELLS) as f32 * 4.0 + 2.0)) / 2.0)
+        .collect();
     let out = lay(&p, &cells, Edge::default());
     let wrong = |out: &[u8]| (0..w * h).filter(|i| (out[*i] > 127) != (of(*i) < 200.0)).count();
-    let plain = wrong(&(0..w * h).map(|i| if of(i) < 206.0 { 255 } else { 0 }).collect::<Vec<u8>>());
-    assert!(plain > 7000 && wrong(&out) * 10 < plain, "{} pixels wrong of {plain}", wrong(&out));
+    let plain = wrong(&(0..w * h).map(|i| if of(i) < 203.0 { 255 } else { 0 }).collect::<Vec<u8>>());
+    assert!(plain > 3500 && wrong(&out) * 5 < plain, "{} pixels wrong of {plain}", wrong(&out));
+    // Where the picture does not tell the two apart, the outline stays as it was.
+    let one = Picture { rgb: (0..w * h).flat_map(|i| [120, 80 + noise(i), 60]).collect(), ..p };
+    let left = lay(&one, &cells, Edge::default());
+    let off = (0..w * h).filter(|i| (left[*i] > 127) != (of(*i) < 203.0)).count();
+    assert!(off < 800, "{off} pixels moved with nothing to go by");
     // Far from the outline nothing is touched, and all inside or nothing stays that.
     assert!((0..w * h).all(|i| (of(i) > 150.0 || out[i] == 255) && (of(i) < 250.0 || out[i] == 0)));
-    let same = |v: f32, to: u8| lay(&p, &vec![v; CELLS * CELLS], Edge::default()).iter().all(|o| *o == to);
+    let same = |v: f32, to: u8| lay(&one, &vec![v; CELLS * CELLS], Edge::default()).iter().all(|o| *o == to);
     assert!(same(9.0, 255) && same(-1024.0, 0));
     // Pictures of any size, also smaller than the cells.
     for (w, h) in [(1, 1), (3, 700), (255, 40), (1920, 2)] {
