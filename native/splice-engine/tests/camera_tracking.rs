@@ -205,7 +205,7 @@ fn what_was_found_in_the_picture_is_left_out() {
     let maps = Maps::new(file.with_file_name("maps"));
     let clicks: Vec<splice_model::maps::Click> =
         serde_json::from_value(json!([{"time": 0, "x": 50, "y": 60, "keep": true, "object": 0}])).unwrap();
-    let about = About::new(Of::Subject(&clicks), "by hand", 1, &Content::of(&file).unwrap());
+    let about = About::now(Of::Subject(&clicks), &Content::of(&file).unwrap());
     let (w, h) = (SIZE.0 / 2, SIZE.1 / 2);
     let mut write = maps.write(&about).unwrap();
     let mut put = |frames: std::ops::Range<usize>| {

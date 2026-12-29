@@ -431,7 +431,7 @@ fn a_clips_camera_is_tracked_and_stopped() {
     use splice_engine::maps::{About, Content, Data, Map, Of, Span};
     let clicks: Vec<splice_model::maps::Click> =
         serde_json::from_value(json!([{"time": 0, "x": 10, "y": 10, "keep": true, "object": 0}])).unwrap();
-    let about = About::new(Of::Subject(&clicks), "by hand", 1, &Content::of(&dir.join("film.mp4")).unwrap());
+    let about = About::now(Of::Subject(&clicks), &Content::of(&dir.join("film.mp4")).unwrap());
     let mask = json!({"masks": [{"shape": "subject", "map": {"id": about.id(), "source": [0, 1]}, "clicks": clicks,
         "enabled": false}]});
     let mask = serde_json::from_value(mask).unwrap();
