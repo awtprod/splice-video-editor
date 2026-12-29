@@ -179,6 +179,10 @@ pub fn paste_what_fits(
             c.volume = f.volume;
             c.pan = f.pan;
             c.audio_fx = f.audio_fx.clone();
+            // (A nested sequence has none: the clips in it have.)
+            if f.separate.is_none() || !crate::editorial::plays_sequence(p, t) {
+                c.separate = f.separate.clone();
+            }
         }
         let length = c.duration;
         let mut keys = c.keyframes.clone().unwrap_or_default();

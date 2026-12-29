@@ -1053,6 +1053,8 @@ fn every_editing_tool_does_its_work() {
     // (tests/depth.rs.)
     used.extend(["depth_mask"]);
     used.extend(["cut_words", "remove_fillers", "shorten_pauses", "captions_from_speech", "add_quotes"]);
+    // (Sound is taken apart in tests/separate.rs.)
+    used.insert("separate_sound");
     let missing: Vec<_> = all.difference(&used).collect();
     assert!(missing.is_empty(), "not tried here: {missing:?}");
     let _ = std::fs::remove_dir_all(&dir);

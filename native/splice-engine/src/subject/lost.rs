@@ -120,6 +120,24 @@ pub fn uncovered(project: &Project, maps: &Maps, (first, stop): (i64, i64)) -> V
     out
 }
 
+/// How an export's question ends, when that is all that holds it up.
+pub const LIKE_THIS: &str = "Export it like this?";
+
+/// An export that lacks nothing else asks whether what is uncovered may be seen; one that is refused for
+/// `why` says that as well, so that both are known at once. (The answer is [`Maps::agree`].)
+pub(crate) fn asked(why: Result<(), String>, project: &Project, maps: &Maps, frames: (i64, i64)) -> Result<(), String> {
+    let one = |u: &Uncovered| {
+        let n = if u.frames == 1 { "one frame".into() } else { format!("{} frames", u.frames) };
+        format!("{}: what the magic mask hides was not found in {n} ({}) and is seen if it is there.", u.clip, u.at)
+    };
+    let said: Vec<String> = uncovered(project, maps, frames).iter().map(one).collect();
+    match (why, said.join(" ")) {
+        (why, said) if said.is_empty() => why,
+        (Ok(()), said) => Err(format!("{said} {LIKE_THIS}")),
+        (Err(why), said) => Err(format!("{why} When that is there, this will be asked about: {said}")),
+    }
+}
+
 /// The masks of a clip that uncover what they are on when it is not found: one that takes the thing away,
 /// and the window of what hides it. (Where all but the thing is hidden, all is hidden then.)
 fn hiding(c: &Clip) -> impl Iterator<Item = &Mask> {

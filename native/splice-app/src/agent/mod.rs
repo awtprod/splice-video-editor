@@ -32,6 +32,7 @@ pub mod panel;
 pub mod projects;
 mod says;
 pub mod schema;
+pub mod separate;
 pub mod service;
 pub mod shelf;
 pub mod speech;
@@ -451,6 +452,7 @@ impl SpliceApp {
             base,
             stabilizer,
             maps,
+            parts: self.proxies.view().parts.clone(),
             seen: self.subject.seen.clone(),
         }
     }

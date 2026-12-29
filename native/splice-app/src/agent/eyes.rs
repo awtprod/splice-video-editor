@@ -54,6 +54,7 @@ pub struct Setting {
     pub gpu: Option<Arc<Gpu>>,
     pub base: crate::engine::SharedBase,
     pub stabilizer: Arc<Stabilizer>,
+    pub parts: Option<splice_audio::parts::Store>,
     pub maps: Arc<splice_engine::maps::Maps>,
     /// Where the clips were in the frames it was shown.
     pub seen: crate::subject::Seen,
@@ -299,10 +300,13 @@ fn listen(
     setting: &Setting,
 ) -> Result<Seen, String> {
     let resolver = crate::engine::resolver(setting.base.clone());
-    let provider: Arc<dyn splice_audio::source::SourceProvider> =
-        Arc::new(splice_audio::source::MediaProvider::new(move |m| resolver(m)));
+    let (find, range) = (resolver.clone(), Some((from, to)));
+    let lacks =
+        || setting.parts.as_ref().map(|s| splice_audio::parts::not_ready(s, p, range, &*find)).unwrap_or_default();
+    let mut as_is = lacks();
+    let provider = crate::proxies::provider(setting.parts.clone(), move |m| resolver(m));
     let mut mix = splice_audio::render::mixed(p, &provider, Some((from, to))).map_err(|e| e.to_string())?;
-    let warnings: Vec<String> = mix.mixer().warnings.iter().take(20).map(|w| without_folders(w)).collect();
+    let mut warnings: Vec<String> = mix.mixer().warnings.iter().take(20).map(|w| without_folders(w)).collect();
     let m = loudness::measure(&mut mix, 0.0).map_err(|e| e.to_string())?;
     mix.rewind().map_err(|e| e.to_string())?;
     // The loudest sample of every step.
@@ -316,6 +320,8 @@ fn listen(
         }
         peaks.push(block.iter().flat_map(|c| &c[..n]).fold(0f32, |m, v| m.max(v.abs())));
     }
+    as_is.extend(lacks());
+    warnings.extend(splice_audio::parts::said_not_ready(&as_is));
     let step = STEP as f64 / f64::from(mix.rate());
     let quiet_ones = silences(&peaks, 10f32.powf(quiet as f32 / 20.0), step, least.as_secs_f64());
     let start = from.as_secs_f64();

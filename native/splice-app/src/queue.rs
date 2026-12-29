@@ -12,24 +12,33 @@
 //!   and the finished export goes beside it. Two jobs never write one file.
 //! * A job that draws clips whose noise is still to be measured waits for them, and says so
 //!   ([`SpliceApp::noise_awaited`]); its copy of the project is told what was found.
+//! * What it would hear as it was recorded, because its separated sound is not worked out, is said before a
+//!   job is started again, of its own project ([`SpliceApp::names_not_ready`]).
+//! * What a magic mask was to hide and has lost is asked about before a file is begun, also of a job that is
+//!   started again: its row has the answer then ([`Job::asks`]).
 //! * A job that has rendered nothing new for [`STALL`] says so (it may still be working).
 //! * What is not finished is kept over a crash, the system ending the session, and Quit unless the
 //!   user drops it there ([`crate::kept_queue`]): it is listed at the next start, and starts when
 //!   the user says so. One that failed is not finished either, whatever stopped it: it stays, with
 //!   the reason, until it is made or the user takes it off.
 
+use std::cell::OnceCell;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use egui::{RichText, Ui};
+use splice_audio::parts::Heard;
+use splice_engine::subject::LIKE_THIS;
 use splice_model::edit::session;
 use splice_model::schema::{Clip, Project};
 use splice_model::{ClipId, ValidProject};
 
 use crate::app::{SpliceApp, Tab};
+use crate::commands::Command;
 use crate::dialogs::Dialog;
 use crate::export::{CaptionTarget, ExportSettings};
 use crate::guard::{Guard, Leave, Reads, same_file};
+use crate::separate::Do;
 use crate::theme;
 
 /// The most jobs listed (each keeps its project).
@@ -67,6 +76,7 @@ pub struct Job {
     guard: Guard,
     /// Why it was not made when it was last tried, before it was put in line again or kept.
     earlier: Option<String>,
+    heard: OnceCell<Vec<Heard>>,
 }
 
 impl Job {
@@ -89,6 +99,26 @@ impl Job {
     /// The sequence it draws, and the frames of it.
     pub(crate) fn drawn(&self) -> Option<(ValidProject, (i64, i64))> {
         crate::export::drawn(&self.project, &self.selection, &self.settings)
+    }
+
+    /// What it hears of clips whose sound is taken apart. (Of one that cannot be mixed nothing: the export
+    /// says why.)
+    pub(crate) fn heard(&self) -> &[Heard] {
+        self.heard.get_or_init(|| {
+            let range = crate::export::span_range(&self.project, self.settings.span, &self.selection);
+            let range = range.ok().filter(|_| self.settings.delivery().is_some());
+            range.and_then(|r| splice_audio::parts::heard(&self.project, r).ok()).unwrap_or_default()
+        })
+    }
+
+    /// Whether nothing holds it up but a question ([`LIKE_THIS`]), when it was last tried.
+    fn asks(&self) -> bool {
+        (self.failed() || self.state == State::Kept) && self.why().is_some_and(|w| w.ends_with(LIKE_THIS))
+    }
+
+    /// Whether it can be put in line (again).
+    fn startable(&self) -> bool {
+        self.failed() || matches!(self.state, State::Kept | State::Cancelled)
     }
 
     /// Gives the clips that `of` picks out what was measured ([`splice_model::edit::session::told_noise`]).
@@ -142,7 +172,8 @@ impl Job {
         earlier: Option<String>,
     ) -> Job {
         // (What it reads is looked up when it starts.)
-        Job { id, settings, state: State::Kept, project, base, selection, guard: Guard::default(), earlier }
+        let (state, guard) = (State::Kept, Guard::default());
+        Job { id, settings, state, project, base, selection, guard, earlier, heard: OnceCell::new() }
     }
 }
 
@@ -266,10 +297,7 @@ impl SpliceApp {
         settings.path = path;
         settings.caption_targets = targets;
         crate::export::check(&project, &selection, &settings)?;
-        if let Some((drawn, frames)) = crate::export::drawn(&project, &selection, &settings) {
-            self.maps_ready(&drawn, frames)?;
-            self.nothing_lost(&drawn, frames, settings.lost)?;
-        }
+        self.export_maps_ready(&settings)?;
         splice_media::redact::remember(&settings.path);
         let job = Job {
             id: self.queue.next_id(),
@@ -280,6 +308,7 @@ impl SpliceApp {
             selection,
             guard,
             earlier: None,
+            heard: OnceCell::new(),
         };
         for other in self.queue.jobs.iter().filter(|j| j.unfinished()) {
             if let Some(p) = job.writes().find(|p| other.writes().any(|o| same_file(p, o))) {
@@ -352,7 +381,7 @@ impl SpliceApp {
             guard.add(&j.guard);
         }
         let worked_out = (Some(self.shared_stabilizer()), Some(self.shared_maps()));
-        let ffmpeg = self.prefs.ffmpeg.clone();
+        let (ffmpeg, parts) = (self.prefs.ffmpeg.clone(), self.proxies.view().parts.clone());
         let job = &mut self.queue.jobs[i];
         let (path, targets) = destinations(&guard, &job.project, &job.selection, &job.settings)?;
         job.settings.path = path;
@@ -360,7 +389,7 @@ impl SpliceApp {
         let running = crate::export::start(
             gpu,
             &job.project,
-            (job.base.clone(), worked_out, ffmpeg),
+            (job.base.clone(), worked_out, ffmpeg, parts),
             &job.selection,
             job.settings.clone(),
         )?;
@@ -560,9 +589,17 @@ impl SpliceApp {
             Stop,
             Remove,
             Retry(bool),
+            /// Once more, and what was to be hidden and was lost is seen.
+            LikeThis,
             Reveal,
+            Separate,
         }
         let mut act = None;
+        // What one that is started now would hear as it was recorded, of its own project.
+        let of = |j: &Job| if j.startable() { (j.heard().to_vec(), j.base.clone()) } else { Default::default() };
+        let heard: Vec<_> = self.queue.jobs.iter().map(of).collect();
+        let not_ready: Vec<_> =
+            heard.iter().map(|(h, base)| self.names_not_ready(h, base.as_deref(), ui.ctx())).collect();
         ui.horizontal(|ui| {
             if ui.button("Add an export…").clicked() {
                 self.open_export_dialog();
@@ -580,7 +617,8 @@ impl SpliceApp {
             ui.horizontal_wrapped(|ui| {
                 let what = if before == 1 { "1 export is".into() } else { format!("{before} exports are") };
                 ui.label(format!("{what} left from last time."));
-                if before > 1 && ui.button("Start them all").clicked() {
+                let known = self.queue.jobs.iter().zip(&not_ready).all(|(j, n)| n.1 || j.state != State::Kept);
+                if before > 1 && ui.add_enabled(known, egui::Button::new("Start them all")).clicked() {
                     self.start_kept();
                 }
             });
@@ -635,13 +673,21 @@ impl SpliceApp {
                         ui.label("Cancelled");
                     }
                 }
+                if crate::separate_ui::not_ready_ui(ui, &not_ready[i], self.separate.busy()) {
+                    act = Some((i, Act::Separate));
+                }
                 ui.horizontal(|ui| {
                     let mut button = |ui: &mut Ui, text: &str, a: Act| {
-                        if ui.button(text).clicked() {
+                        let on = not_ready[i].1 || !matches!(a, Act::Retry(_) | Act::LikeThis);
+                        if ui.add_enabled(on, egui::Button::new(text)).clicked() {
                             act = Some((i, a));
                         }
                     };
                     match &job.state {
+                        _ if job.asks() => {
+                            button(ui, "Export like this", Act::LikeThis);
+                            button(ui, "Remove", Act::Remove);
+                        }
                         State::Kept => {
                             button(ui, "Start", Act::Retry(false));
                             button(ui, "Remove", Act::Remove);
@@ -681,6 +727,14 @@ impl SpliceApp {
                     self.notify_error(format!("Export: {e}"));
                 }
             }
+            Act::LikeThis => {
+                let drawn = self.queue.jobs[i].drawn();
+                let agreed = drawn.map_or(Ok(()), |(p, frames)| self.agree_lost(&p, frames));
+                if let Err(e) = agreed.and_then(|()| self.retry(i, false)) {
+                    self.notify_error(format!("Export: {e}"));
+                }
+            }
+            Act::Separate => self.pending.push(Command::Separate(Do::WorkQueued(self.queue.jobs[i].id))),
             Act::Reveal => {
                 if let Some(dir) = self.queue.jobs[i].settings.path.parent() {
                     let dir = dir.display().to_string();

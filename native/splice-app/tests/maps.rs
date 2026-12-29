@@ -10,12 +10,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use common::gui::{gpu_app, harness, press, shoot, step_until};
+use common::stand::try_call;
+use egui::accesskit::Role;
 use egui::{Key, Modifiers};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable as _;
+use egui_kittest::kittest::{NodeT as _, Queryable as _};
+use serde_json::json;
 use splice_app::app::{SpliceApp, Tab};
 use splice_app::clipboard::ClipEdit;
 use splice_app::commands::{Command, KeyEdit, SelectMode};
+use splice_app::dialogs::Dialog;
 use splice_app::effects::{ClipFx, new_mask};
 use splice_app::export::{ExportSettings, Mixdown};
 use splice_app::following::FollowEdit;
@@ -30,6 +34,7 @@ use splice_model::edit::attributes::Attributes;
 use splice_model::edit::ops::PlaceMode;
 use splice_model::schema::{ClipKind, Effects, Mask};
 use splice_model::secondary::{self, Correction, Secondary};
+use splice_model::separate::{Separate, SeparateInto};
 use splice_model::track::Target;
 use splice_model::{ClipId, FrameRate, Time};
 use splice_testmedia::{self as tm, Moving, moving};
@@ -44,12 +49,15 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
     let g = ONE.lock().unwrap_or_else(|e| e.into_inner());
     HOLD.store(false, Ordering::SeqCst);
     MADE.store(0, Ordering::SeqCst);
+    LOSES.store(u64::MAX, Ordering::SeqCst);
     g
 }
 
 /// The maker waits before its next frame; frames it has made in this session.
 static HOLD: AtomicBool = AtomicBool::new(false);
 static MADE: AtomicU64 = AtomicU64::new(0);
+/// From this frame on a subject is not found.
+static LOSES: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Works out where the picture is orange: the subject, or what is at 20 percent of the depth.
 fn maker(kind: Kind) -> Maker {
@@ -76,7 +84,11 @@ fn maker(kind: Kind) -> Maker {
                     }
                 }
                 let rgb = frames.read(*n, 160, 90)?;
-                let is = |p: &[u8]| f32::from(p[0]) > 1.3 * f32::from(p[2]);
+                let lost = kind == Kind::Subject && *n as u64 >= LOSES.load(Ordering::SeqCst);
+                if lost {
+                    a.maps.not_found(&of.id()).add(*n as u64, 1)?;
+                }
+                let is = |p: &[u8]| !lost && f32::from(p[0]) > 1.3 * f32::from(p[2]);
                 let px = rgb.data.chunks(3);
                 let data = match kind {
                     Kind::Subject => Data::Subject(px.map(|p| if is(p) { 255 } else { 0 }).collect()),
@@ -561,6 +573,165 @@ fn pictures_and_an_export_kept_from_last_time_need_the_map_too() {
         let (disc, behind) = count(&tm::ffmpeg_output(&args), 3);
         assert!(disc > 3000 && behind < disc / 20, "{}: {disc} and {behind}", first.display());
     }
+}
+
+/// A clip of which three things are true: what one mask reads is not worked out, another has lost what it
+/// hides, and its separated sound lacks its parts. The Export dialog, the assistant and the row of an export
+/// kept from last time say all three at once. The first refuses; the second asks, once, and each answer is
+/// to its own question; the third alone holds nothing up and is among the finished export's warnings.
+#[test]
+fn a_clip_without_its_map_and_its_parts_that_has_lost_a_thing_is_said_to_be_all_three() {
+    let _serial = serial();
+    let dir = common::scratch("maps-and-parts");
+    let (silent, path) = (film(&dir), dir.join("talk.mov"));
+    let sound = ["-f", "lavfi", "-i", "sine=r=48000:f=440:d=2", "-c:v", "copy", "-c:a", "pcm_s16le"];
+    let names = [silent.to_str().unwrap(), path.to_str().unwrap()];
+    tm::ffmpeg(&[&["-i", names[0]], &sound[..], &[names[1]]].concat());
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    app.maps.maker = maker;
+    app.subject.find = |_| panic!("nothing is clicked on here");
+    app.run(Command::NewProject { name: "Both".into(), width: 640, height: 360, rate: rate() }).unwrap();
+    let clip = placed(&mut app, &path);
+    let hides = Mask { invert: Some(true), ..made("subject") };
+    let fx = Effects { masks: Some(vec![new_mask("depth"), hides]), ..Default::default() };
+    app.run(Command::SetFx(clip.clone(), Box::new(ClipFx { effects: Some(fx), ..Default::default() }))).unwrap();
+    app.effects.mask = Some(1);
+    let heard = app.doc.project().clips.iter().find(|c| c.kind == ClipKind::Audio).unwrap().id.clone();
+    let mut voice = Separate::new(SeparateInto::Voice);
+    voice.set_level("rest", -60.0);
+    app.run(Command::Separate(splice_app::separate::Do::Set(vec![(heard, Some(voice))]))).unwrap();
+    app.show_tab(Tab::Effects);
+    let mut h = harness(app, Some(rs), [1600.0, 1500.0]);
+    settle(&mut h);
+    LOSES.store(30, Ordering::SeqCst);
+    analyze(&mut h, "Follow through the clip for mask 2");
+    let hides = h.state().doc.project().clip(&clip).unwrap().effects.clone().unwrap().masks.unwrap()[1].clone();
+    let hides = h.state_mut().shared_maps().root().join(hides.map.unwrap().id);
+    // (As if that map had been deleted and made again.)
+    let unsay = || {
+        let all = std::fs::read_dir(&hides).unwrap().map(|e| e.unwrap().path());
+        let said = all.filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("agreed-"));
+        said.map(|p| std::fs::remove_file(p).unwrap()).count()
+    };
+    const LOST: &str = "what the magic mask hides was not found in 18 frames";
+    const PARTS: &str = "The separated sound of “talk.mov” is not all worked out";
+    let map = |why: &str| why.contains("talk.mov at 0:00.0") && why.contains("press Analyze");
+    let film = ExportSettings {
+        preset: "prores".into(),
+        // (Large enough that it is not over before it is written down.)
+        size: Some((1920, 1080)),
+        ..ExportSettings::new("film", &dir)
+    };
+    let film = ExportSettings { path: dir.join("film.mov"), ..film };
+
+    // The dialog.
+    h.state_mut().dialog = Some(Dialog::Export(Box::new(film.clone()), None));
+    let click = |h: &mut App<'_>, label: &str| {
+        for _ in 0..500 {
+            let button = h.query_by_role_and_label(Role::Button, label);
+            if button.is_some_and(|b| !b.accesskit_node().is_disabled()) {
+                break;
+            }
+            h.step();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // (What was said a moment ago moves the button.)
+        (0..3).for_each(|_| h.step());
+        h.get_by_role_and_label(Role::Button, label).click();
+        (0..3).for_each(|_| h.step());
+    };
+    for button in ["Export", "Add to queue"] {
+        click(&mut h, button);
+        assert!(h.state().dialog.is_some() && h.state().queue.jobs.is_empty());
+        h.get_by_label_contains(PARTS);
+        h.get_by_label_contains("talk.mov at 0:00.0: the depth its mask uses is not worked out");
+        h.get_by_label_contains(LOST);
+        assert!(h.query_by_label("Export like this").is_none(), "a yes would not be enough");
+    }
+    shoot(&mut h, "maps-08-and-parts");
+    h.state_mut().dialog = None;
+    h.step();
+
+    // The assistant; the clips as they were recorded lack the map all the same.
+    let mut args = json!({ "format": "prores", "path": dir.join("chat.mov") });
+    let why = try_call(h.state_mut(), "export_video", &args).unwrap_err();
+    const SOUND: &str = "separated sound is not worked out yet, of “talk.mov”";
+    assert!(why.contains(SOUND) && map(&why) && why.contains(LOST), "{why}");
+    args["as_recorded"] = json!(true);
+    let why = try_call(h.state_mut(), "export_video", &args).unwrap_err();
+    assert!(!why.contains("separated sound") && map(&why) && why.contains(LOST), "{why}");
+    args = json!({ "format": "prores", "path": dir.join("chat.mov"), "lost_agreed": true });
+    let why = try_call(h.state_mut(), "export_video", &args).unwrap_err();
+    assert!(why.contains(SOUND) && map(&why) && !why.contains(LOST), "{why}");
+    assert_eq!(unsay(), 1);
+    assert!(h.state().queue.jobs.is_empty());
+
+    // With the map only the question is left, which the dialog has the answer to. One left from last time.
+    h.state_mut().effects.mask = Some(0);
+    settle(&mut h);
+    analyze(&mut h, "Analyze for mask 1");
+    h.state_mut().dialog = Some(Dialog::Export(Box::new(film.clone()), None));
+    click(&mut h, "Add to queue");
+    h.get_by_label_contains(PARTS);
+    h.get_by_label_contains(LOST);
+    assert!(h.state().queue.jobs.is_empty());
+    shoot(&mut h, "maps-10-asks-and-parts");
+    click(&mut h, "Export like this");
+    assert!(h.state().dialog.is_none() && h.state().queue.jobs.len() == 1);
+    let kept = || std::fs::read_dir(dir.join("config/queue")).map_or(0, Iterator::count);
+    step_until(&mut h, "it is written down", |_| kept() > 0);
+    if let Some(e) = h.state_mut().export.take() {
+        e.cancel();
+        let _ = e.wait(Duration::from_secs(60));
+        std::mem::forget(e);
+    }
+    drop(h);
+    let (mut app, rs) = common::gui::gpu_app_started(&dir, false).unwrap();
+    app.maps.maker = maker;
+    let mut h = harness(app, Some(rs), [1600.0, 1500.0]);
+    step_until(&mut h, "it is read", |a| a.queue.jobs.len() == 1);
+    assert_eq!(unsay(), 1);
+    let depth = |p: &PathBuf| p.is_dir() && *p != hides;
+    let maps = std::fs::read_dir(hides.parent().unwrap()).unwrap().map(|e| e.unwrap().path()).find(depth).unwrap();
+    let aside = dir.join("aside");
+    std::fs::rename(&maps, &aside).unwrap();
+    let mut start = json!({ "action": "start", "export": h.state().queue.jobs[0].id });
+    let why = try_call(h.state_mut(), "render_queue", &start).unwrap_err();
+    assert!(why.contains("render_queue with separate") && map(&why) && why.contains(LOST), "{why}");
+    start["as_recorded"] = json!(true);
+    let why = try_call(h.state_mut(), "render_queue", &start).unwrap_err();
+    let only = why.starts_with("Not started: ") && !why.contains("separated");
+    assert!(only && map(&why) && why.contains(LOST), "{why}");
+    assert!(matches!(h.state().queue.jobs[0].state, State::Kept), "nothing was begun");
+    click(&mut h, "Start");
+    step_until(&mut h, "it is tried", |a| a.queue.unfinished() == 0 && a.export.is_none());
+    let State::Failed(why, _) = &h.state().queue.jobs[0].state else { panic!("made without its map") };
+    assert!(map(why) && why.contains(LOST) && !dir.join("film.mov").exists(), "{why}");
+    (0..3).for_each(|_| h.step());
+    h.get_by_label_contains("Not exported: talk.mov at 0:00.0");
+    h.get_by_label_contains(PARTS);
+    shoot(&mut h, "maps-09-kept-and-parts");
+
+    let _ = std::fs::remove_dir_all(&maps);
+    std::fs::rename(&aside, &maps).unwrap();
+    // The question alone: to the assistant, whose user has said that the sound may be as it is, and in the row.
+    let why = try_call(h.state_mut(), "render_queue", &start).unwrap_err();
+    assert!(why.contains(LOST) && why.ends_with("Export it like this?") && !map(&why), "{why}");
+    let sound = json!({ "action": "start", "export": start["export"], "lost_agreed": true });
+    let why = try_call(h.state_mut(), "render_queue", &sound).unwrap_err();
+    assert!(why.contains("render_queue with separate") && !why.contains(LOST) && !map(&why), "{why}");
+    assert_eq!(unsay(), 1);
+    click(&mut h, "Retry");
+    step_until(&mut h, "it is tried", |a| a.queue.unfinished() == 0 && a.export.is_none());
+    (0..3).for_each(|_| h.step());
+    h.get_by_label_contains("Not exported: talk.mov at 0:00.0: what the magic mask hides was not found in 18 frames");
+    h.get_by_label_contains(PARTS);
+    assert!(h.query_by_label("Retry").is_none() && !dir.join("film.mov").exists());
+    shoot(&mut h, "maps-11-kept-asks");
+    click(&mut h, "Export like this");
+    step_until(&mut h, "the film", |a| a.queue.unfinished() == 0 && a.export.is_none());
+    let State::Done(_, warnings) = &h.state().queue.jobs[0].state else { panic!("it was agreed to") };
+    assert_eq!(warnings.iter().filter(|w| w.contains(PARTS)).count(), 1, "{warnings:?}");
 }
 
 /// What the row says and what an export says are the same, and the button both name is there: after a

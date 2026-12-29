@@ -1104,12 +1104,28 @@ pub fn state(
 }
 
 /// Finds what an export cannot draw: the clips (nested sequences' too, and those a multicam clip shows)
-/// with a mask that needs what is not there, named, before anything is written. `find` gives an item's
-/// own file. Between timeline frames `first` and `stop` of the sequence. No picture is read for it, but
-/// for a map that nobody has looked at yet the heads of its frames are: `Ok(false)` if `go` says no
-/// meanwhile, and the next look goes on from there. (A picture that is damaged stops the export where
-/// it is drawn, and lacks from then on.)
+/// with a mask that needs what is not there, named, before anything is written; and what a magic mask
+/// was to hide and has lost, unless the user agreed to that ([`crate::subject::uncovered`]). `find`
+/// gives an item's own file. Between timeline frames `first` and `stop` of the sequence. No picture is
+/// read for it, but for a map that nobody has looked at yet the heads of its frames are: `Ok(false)` if
+/// `go` says no meanwhile, and the next look goes on from there. (A picture that is damaged stops the
+/// export where it is drawn, and lacks from then on.)
 pub fn check(
+    project: &Project,
+    maps: Option<&Maps>,
+    find: &dyn Fn(&Media) -> Option<PathBuf>,
+    frames: (i64, i64),
+    go: &dyn Fn() -> bool,
+) -> Result<bool, String> {
+    match (maps, lacking(project, maps, find, frames, go)) {
+        // (What has to be asked is asked by the look that comes to the end.)
+        (None, why) | (_, why @ Ok(false)) => why,
+        (Some(maps), why) => crate::subject::asked(why.map(|_| ()), project, maps, frames).map(|()| true),
+    }
+}
+
+/// The same without what was lost.
+fn lacking(
     project: &Project,
     maps: Option<&Maps>,
     find: &dyn Fn(&Media) -> Option<PathBuf>,
@@ -1132,7 +1148,7 @@ pub fn check(
         nests.extend(root.filter(|r| r.nested_project.is_some() && nests.iter().all(|n| n.id != r.id)));
     }
     for child in nests.iter().filter_map(|n| n.nested_project.as_deref()) {
-        if !check(child, maps, find, (0, i64::MAX), go)? {
+        if !lacking(child, maps, find, (0, i64::MAX), go)? {
             return Ok(false);
         }
     }

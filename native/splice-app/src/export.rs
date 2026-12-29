@@ -168,7 +168,7 @@ impl Mixdown {
     ];
 
     /// What the mixer delivers (`None`: no sound track).
-    fn delivery(self) -> Option<Delivery> {
+    pub(crate) fn delivery(self) -> Option<Delivery> {
         Some(match self {
             Mixdown::Stereo => Delivery::Stereo,
             Mixdown::Surround51 => Delivery::Surround51,
@@ -209,8 +209,8 @@ pub struct ExportSettings {
     /// The dialog last asked for the queue, not for an export at once (Replace asks again).
     #[serde(skip)]
     pub queue: bool,
-    /// Where a magic mask hides a thing and has lost it, the user agreed that it is seen
-    /// ([`splice_engine::subject::uncovered`]).
+    /// Where a magic mask hides a thing and has lost it, the user agreed that it is seen: written down with
+    /// the map when the export is asked for ([`SpliceApp::agree_lost`](crate::app::SpliceApp)).
     #[serde(skip)]
     pub lost: bool,
     /// The captions are part of the picture, as the monitor shows them.
@@ -260,6 +260,11 @@ impl ExportSettings {
             caption_asked: Vec::new(),
             caption_targets: Vec::new(),
         }
+    }
+
+    /// How its sound is made, if it has any (pictures have none).
+    pub(crate) fn delivery(&self) -> Option<Delivery> {
+        self.mixdown.delivery().filter(|_| pictures(&self.preset).is_none())
     }
 
     /// The file it makes, or an image sequence's folder.
@@ -669,13 +674,16 @@ pub fn seconds(project: &ValidProject, selection: &[splice_model::ClipId], setti
 /// What the monitor and an export share of what was worked out of the media files.
 pub type WorkedOut = (Option<Arc<splice_engine::stabilize::Stabilizer>>, Option<Arc<splice_engine::maps::Maps>>);
 
+/// What an export needs beside the project: its folder, the analyses, FFmpeg, the parts of separated sound.
+type Beside = (Option<PathBuf>, WorkedOut, Option<PathBuf>, Option<splice_audio::parts::Store>);
+
 /// Starts exporting `project` on a worker thread, on the application's device; stabilised clips
 /// use `stabilizer`'s analyses (the monitor's), masks made from the picture `maps`; `ffmpeg` is the program named in the preferences
 /// ([`crate::encoders`]).
 pub fn start(
     gpu: Arc<splice_render::Gpu>,
     project: &ValidProject,
-    (base, (stabilizer, maps), ffmpeg): (Option<PathBuf>, WorkedOut, Option<PathBuf>),
+    (base, (stabilizer, maps), ffmpeg, parts): Beside,
     selection: &[splice_model::ClipId],
     settings: ExportSettings,
 ) -> Result<ExportJob, String> {
@@ -707,9 +715,15 @@ pub fn start(
             let started = Instant::now();
             let result = (|| -> Result<ExportOutcome, String> {
                 let resolver = crate::engine::resolver(base_lock);
-                let provider: Arc<dyn splice_audio::source::SourceProvider> = {
+                // (It may have waited since the user was told.)
+                let (store, find) = (parts.clone().filter(|_| settings.delivery().is_some()), resolver.clone());
+                let lacks = || {
+                    store.as_ref().map(|s| splice_audio::parts::not_ready(s, &seq, range, &*find)).unwrap_or_default()
+                };
+                let mut as_is = lacks();
+                let provider = {
                     let r = resolver.clone();
-                    Arc::new(splice_audio::source::MediaProvider::new(move |m| r(m)))
+                    crate::proxies::provider(parts, move |m| r(m))
                 };
                 let mut options = ExportOptions::new(codec);
                 if codec.is_long_gop() {
@@ -746,7 +760,7 @@ pub fn start(
                 let (mut audio_report, mut handed) = (None, None);
                 let pictures = pictures(&settings.preset);
                 options.alpha = pictures == Some(Picture::Png { alpha: true });
-                match settings.mixdown.delivery().filter(|_| pictures.is_none()) {
+                match settings.delivery() {
                     None => options.picture_only = true,
                     Some(delivery) => {
                         let finishing = Finishing { delivery, loudness: settings.loudness, ceiling: settings.ceiling };
@@ -801,7 +815,10 @@ pub fn start(
                     None => p.to_path_buf(),
                 });
                 warnings.extend(report.notices.iter().map(|n| crate::notices::said(&seq, n)));
+                // (And what turned out to be damaged when it was read.)
+                as_is.extend(lacks());
                 warnings.extend(handed.iter().flat_map(|h| h.warnings()));
+                warnings.extend(splice_audio::parts::said_not_ready(&as_is));
                 // The movie is finished: nothing about its captions makes it a failed export.
                 let (notes, unwritten) = write_caption_files(
                     &cues,

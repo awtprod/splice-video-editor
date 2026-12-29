@@ -105,7 +105,7 @@ What is in the file, per clip:
 - **Linked multichannel files:** one file source per channel, each describing the whole file (as Resolve writes a 5.1 WAV).
 - **Disabled clips** are left out. **Nested sequences** and **multicam clips** are flattened to the source clips they play, keeping the level the nested sequence plays at the edges of the part shown, and taking a nested multicam clip's angle media along (a nested sequence played at another speed is listed instead). **Double-system sound** travels as its own clips; links between picture and sound are not an AAF notion.
 
-What AAF does not carry, listed in the AAF report clip by clip: clip, track and master effects (EQ, compressor, gate, de-noise) and their settings; speed changes, reverse and speed ramps (written forward at normal speed from the In point; render such clips to WAV if they must play as edited); stereo balance on stereo sources; stems, 5.1 routing, mute and solo; markers.
+What AAF does not carry, listed in the AAF report clip by clip: clip, track and master effects (EQ, compressor, gate, de-noise) and their settings; the levels of separated sound (such a clip has all of its sound); speed changes, reverse and speed ramps (written forward at normal speed from the In point; render such clips to WAV if they must play as edited); stereo balance on stereo sources; stems, 5.1 routing, mute and solo; markers.
 
 ### How far AAF is verified
 

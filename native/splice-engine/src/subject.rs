@@ -99,7 +99,8 @@ pub fn check(clicks: &[Click]) -> Result<(), String> {
     Ok(())
 }
 
-pub use lost::{Lost, Uncovered, lost, uncovered};
+pub(crate) use lost::asked;
+pub use lost::{LIKE_THIS, Lost, Uncovered, lost, uncovered};
 
 /// Milliseconds a picture took when something was followed last. Until then what it took on the machine
 /// this was made on (1920 wide, 20 processor cores).

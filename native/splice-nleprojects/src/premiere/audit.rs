@@ -185,6 +185,7 @@ fn on_screen(key: &str) -> Option<&'static str> {
         "finish" => "Its flip, lens correction, luma key, blur, sharpening, mosaic, glow, vignette, grain or shadow",
         "transitionStyle" => "The look of its transition (kind, direction, edge, colour)",
         "denoise" => "Its noise reduction",
+        "separate" => "The levels of its separated sound",
         "rawSettings" => "Its Camera RAW settings",
         "colorLabel" => "Its colour label",
         "follow" => "The track it follows",
@@ -276,6 +277,7 @@ fn set<'a>(key: &str, v: Option<&'a Json>) -> Option<&'a Json> {
         "audioTransition" => v.and_then(Json::as_str) == Some("auto"),
         "channelMap" => v.and_then(Json::as_str) == Some("stereo"),
         "lutIntensity" => v.and_then(Json::as_f64) == Some(100.0),
+        "separate" => !v.is_some_and(splice_model::separate::heard),
         _ => false,
     };
     v.filter(|_| !default)

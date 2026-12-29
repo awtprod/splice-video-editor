@@ -7,6 +7,7 @@
 //!   run them one day.
 //! * One module for each net, with what comes before and after it: plain samples or pixels in, plain
 //!   samples or maps out. Nothing here knows a project.
+//! * [`sound`]: taking a sound apart in blocks: a [`voice`] out of what is around it, music into [`stems`].
 //! * [`content`]: what tells a media file from others.
 
 pub mod content;
@@ -17,7 +18,12 @@ pub mod files;
 #[cfg(feature = "net")]
 pub mod net;
 pub mod packs;
+pub mod sound;
+#[cfg(feature = "net")]
+pub mod stems;
 pub mod subject;
+#[cfg(feature = "net")]
+pub mod voice;
 
 pub use content::Content;
 pub use files::{Checked, ModelFile, check};
