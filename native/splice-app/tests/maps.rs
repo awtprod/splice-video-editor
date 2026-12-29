@@ -1,0 +1,377 @@
+//! Masks made from the picture, in scripted interface sessions on the software GPU: the row that
+//! works out what one reads, stops that, goes on with it and deletes it; what the monitor and the
+//! export show; undo, copies and a correction's window. What makes the maps is the test's own (what
+//! is orange in the picture), so that no model is needed.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use common::gui::{gpu_app, harness, press, shoot, step_until};
+use egui::{Key, Modifiers};
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable as _;
+use splice_app::app::{SpliceApp, Tab};
+use splice_app::clipboard::ClipEdit;
+use splice_app::commands::{Command, KeyEdit, SelectMode};
+use splice_app::effects::{ClipFx, new_mask};
+use splice_app::export::{ExportSettings, Mixdown};
+use splice_app::grade;
+use splice_app::keymap::Action;
+use splice_app::maps_ui::{Asked, Maker, MapEdit, Work};
+use splice_app::program::Drawn;
+use splice_app::queue::State;
+use splice_engine::maps::{About, Data, Frames, Kind, Made, Map, depth_value};
+use splice_engine::track::Go;
+use splice_model::edit::attributes::Attributes;
+use splice_model::edit::ops::PlaceMode;
+use splice_model::schema::{ClipKind, Effects, Mask};
+use splice_model::secondary::{self, Correction, Secondary};
+use splice_model::track::Target;
+use splice_model::{ClipId, FrameRate, Time};
+use splice_testmedia::{self as tm, Moving, moving};
+
+type App<'a> = Harness<'a, SpliceApp>;
+
+const MASK: Target = Target::Mask(0);
+
+/// The sessions share the test's maker.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    HOLD.store(false, Ordering::SeqCst);
+    MADE.store(0, Ordering::SeqCst);
+    g
+}
+
+/// The maker waits before its next frame; frames it has made in this session.
+static HOLD: AtomicBool = AtomicBool::new(false);
+static MADE: AtomicU64 = AtomicU64::new(0);
+
+/// Works out where the picture is orange: the subject, or what is at 20 percent of the depth.
+fn maker(kind: Kind) -> Maker {
+    fn make(kind: Kind, a: Asked) -> Result<(About, Work), String> {
+        let about = About::new(kind, "test", 1, "", &a.file);
+        let of = about.clone();
+        let work = move |c: &splice_engine::maps::Control| {
+            let mut frames = Frames::open(&a.path, 160)?;
+            let (first, last) = frames.shown(&a.shows);
+            let have = a.maps.frames(&of.id());
+            let left: Vec<usize> = (first..=last).filter(|n| !have.contains(&(*n as u64))).collect();
+            let mut w = a.maps.write(&of)?;
+            let done = |stopped, n| Made { id: of.id(), source: a.shows.range(), frames: n, stopped };
+            for (i, n) in left.iter().enumerate() {
+                while HOLD.load(Ordering::SeqCst) && i >= 6 && c.step(i, left.len()) == Go::On {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                match c.step(i, left.len()) {
+                    Go::On => {}
+                    Go::Stop => return Ok(done(true, i)),
+                    Go::Cancel => {
+                        w.forget()?;
+                        return Err(splice_engine::maps::CANCELLED.into());
+                    }
+                }
+                let rgb = frames.read(*n, 160, 90)?;
+                let is = |p: &[u8]| f32::from(p[0]) > 1.3 * f32::from(p[2]);
+                let px = rgb.data.chunks(3);
+                let data = match kind {
+                    Kind::Subject => Data::Subject(px.map(|p| if is(p) { 255 } else { 0 }).collect()),
+                    Kind::Depth => Data::Depth(px.map(|p| depth_value(if is(p) { 20.0 } else { 80.0 })).collect()),
+                };
+                w.put(*n as u64, frames.span(*n), &Map { width: rgb.width, height: rgb.height, data })?;
+                MADE.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(done(false, left.len()))
+        };
+        Ok((about, Box::new(work)))
+    }
+    match kind {
+        Kind::Depth => |_, a| make(Kind::Depth, a),
+        Kind::Subject => |_, a| make(Kind::Subject, a),
+    }
+}
+
+fn rate() -> FrameRate {
+    FrameRate::new(24, 1).unwrap()
+}
+
+fn time(frame: i64) -> Time {
+    rate().frames(frame)
+}
+
+/// An orange disc that goes to the right before a blue background.
+fn film(dir: &Path) -> PathBuf {
+    let path = dir.join("walk.mov");
+    let at = |t: f64| [160.0 + 6.0 * t, 180.0, 1.0, 0.0];
+    let scene = Moving { thing: &at, frames: 48, contrast: 0.6, ..Default::default() };
+    moving(&path, &scene, &["-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p"]);
+    path
+}
+
+/// Appends the file to V1 and selects its clip, the playhead on its first frame.
+fn placed(app: &mut SpliceApp, media: &Path) -> ClipId {
+    app.run(Command::Import(vec![media.to_path_buf()])).unwrap();
+    common::wait_probes(app);
+    app.run(Command::OpenSource(common::media_id(app, media))).unwrap();
+    app.run(Command::Place(PlaceMode::Append)).unwrap();
+    let clips = app.doc.project().clips.iter().filter(|c| c.kind == ClipKind::Video);
+    let clip = clips.max_by_key(|c| c.start).unwrap().clone();
+    app.run(Command::Seek(clip.start)).unwrap();
+    app.run(Command::Select(vec![clip.id.clone()], SelectMode::Replace)).unwrap();
+    clip.id.clone()
+}
+
+fn opened<'a>(name: &str, kind: &str, tab: Tab) -> Option<(App<'a>, ClipId, PathBuf)> {
+    let dir = common::scratch(name);
+    let path = film(&dir);
+    let (mut app, rs) = gpu_app(&dir)?;
+    app.maps.maker = maker;
+    app.run(Command::NewProject { name: "Maps".into(), width: 640, height: 360, rate: rate() }).unwrap();
+    let clip = placed(&mut app, &path);
+    if tab == Tab::Effects {
+        let fx = Effects { masks: Some(vec![new_mask(kind)]), ..Default::default() };
+        app.run(Command::SetFx(clip.clone(), Box::new(ClipFx { effects: Some(fx), ..Default::default() }))).unwrap();
+        app.effects.mask = Some(0);
+    } else {
+        let mut c = (**app.doc.project().clip(&clip).unwrap()).clone();
+        let correction = Some(Correction { exposure: Some(-3.0), ..Default::default() });
+        let s = Secondary { window: Some(new_mask(kind)), correction, ..Default::default() };
+        app.secondaries.open = Some(secondary::add(&mut c, s).unwrap());
+        app.run(Command::SetGrade(clip.clone(), Box::new(grade::copy_grade(&c)))).unwrap();
+    }
+    app.show_tab(tab);
+    let mut h = harness(app, Some(rs), [1600.0, 1500.0]);
+    settle(&mut h);
+    if tab == Tab::Colour {
+        for group in ["Basic", "Wheels", "Curves", "Look LUT"] {
+            h.get_by_label(group).click();
+            settle(&mut h);
+        }
+    }
+    Some((h, clip, dir))
+}
+
+/// Waits until the paused monitor shows the playhead's frame of the current project.
+fn settle(h: &mut App<'_>) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut still = 0;
+    while still < 3 {
+        h.step();
+        let a = h.state();
+        let there = a.program.last != Drawn::Waiting && a.program.renderer.shown() == Some((a.doc.editor.time, false));
+        still = if there { still + 1 } else { 0 };
+        assert!(Instant::now() < deadline, "the program monitor did not settle");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn run(h: &mut App<'_>, c: Command) {
+    h.state_mut().run(c).unwrap();
+    settle(h);
+}
+
+/// Clicks a button that starts an analysis, and waits for the end.
+fn analyze(h: &mut App<'_>, label: &str) {
+    h.get_by_label(label).click();
+    (0..3).for_each(|_| h.step());
+    step_until(h, "the analysis", |a| a.map_progress().is_none());
+    settle(h);
+}
+
+/// How many pixels of the monitor are the disc's and the background's.
+fn seen(h: &App<'_>) -> (usize, usize) {
+    let (_, _, px) = h.state().program.view.read_display(&h.state().gpu.clone().unwrap()).unwrap();
+    count(&px, 4)
+}
+
+fn count(px: &[u8], stride: usize) -> (usize, usize) {
+    let codes = |p: &[u8]| [0, 1, 2].map(|c| f32::from(p[c]));
+    let many = |of: &dyn Fn([f32; 3]) -> bool| px.chunks(stride).filter(|p| of(codes(p))).count();
+    (many(&|[r, _, b]| r > 1.3 * b && r > 40.0), many(&|[r, _, b]| b > 1.3 * r && b > 40.0))
+}
+
+fn mask(h: &App<'_>, clip: &ClipId) -> Mask {
+    MASK.of(h.state().doc.project().clip(clip).unwrap()).unwrap().clone()
+}
+
+/// The first frame of the sequence, exported and decoded; or why not.
+fn exported(h: &mut App<'_>, dir: &Path) -> Result<(usize, usize), String> {
+    let mut s = ExportSettings::new("out", dir);
+    let out = dir.join("out.mov");
+    let _ = std::fs::remove_file(&out);
+    (s.path, s.mixdown) = (out.clone(), Mixdown::None);
+    if let Err(e) = h.state_mut().run(Command::Export(Box::new(s))) {
+        assert!(!out.exists(), "refused, and yet written");
+        return Err(e);
+    }
+    step_until(h, "the export", |a| a.queue.unfinished() == 0);
+    if let Some(State::Failed(why, _)) = h.state().queue.jobs.last().map(|j| &j.state) {
+        return Err(why.clone());
+    }
+    h.step();
+    if let Some(close) = h.query_by_label("Close") {
+        close.click();
+    }
+    settle(h);
+    let args =
+        ["-v", "error", "-i", out.to_str().unwrap(), "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"];
+    Ok(count(&tm::ffmpeg_output(&args), 3))
+}
+
+#[test]
+fn a_depth_mask_is_analyzed_drawn_undone_and_exported() {
+    let _serial = serial();
+    let Some((mut h, clip, dir)) = opened("maps-depth", "depth", Tab::Effects) else { return };
+    let steps = |h: &App<'_>| h.state().doc.editor.undo_depth();
+    assert_eq!(seen(&h), (0, 0), "nothing is worked out: it selects nothing");
+    h.get_by_label_contains("The depth is not worked out yet on this computer");
+    assert!(h.state_mut().mask_handles().is_none(), "it has no place to drag");
+    for gone in ["Centre X", "Width", "Track mask 1 forward from the playhead"] {
+        assert!(h.query_by_label(gone).is_none(), "{gone}");
+    }
+    let refused = exported(&mut h, &dir).unwrap_err();
+    assert!(refused.contains("walk.mov at 0:00.0") && refused.contains("press Analyze"), "{refused}");
+    shoot(&mut h, "maps-01-missing");
+
+    let before = steps(&h);
+    analyze(&mut h, "Analyze for mask 1");
+    assert_eq!((MADE.load(Ordering::SeqCst), steps(&h)), (48, before + 1));
+    let map = mask(&h, &clip).map.expect("the mask names its map");
+    assert!(map.source[0] == 0.0 && (map.source[1] - 47.0 / 24.0).abs() < 1e-6, "{map:?}");
+    h.get_by_label("48 frames worked out.");
+    assert!(h.query_by_label("Analyze for mask 1").is_none());
+    let (disc, behind) = seen(&h);
+    assert!(disc > 3000 && behind < disc / 20, "the disc alone: {disc} and {behind}");
+    shoot(&mut h, "maps-02-depth");
+    let file = exported(&mut h, &dir).unwrap();
+    assert!(file.0 > 3000 && file.1 < file.0 / 20, "and so in the file: {file:?}");
+
+    // The other end of the depth, by its keyframe; the disc is gone.
+    let near = grade::prop_named("mask.0.near").unwrap();
+    let far = grade::prop_named("mask.0.far").unwrap();
+    for (prop, value) in [(near, 60.0), (far, 100.0)] {
+        run(&mut h, Command::Key { clip: clip.clone(), prop: prop.name, edit: KeyEdit::Value(value) });
+    }
+    let (disc, behind) = seen(&h);
+    assert!(behind > 20_000 && disc < behind / 50, "the background alone: {disc} and {behind}");
+    assert_eq!(mask(&h, &clip).far, None, "100 changes nothing and is not written");
+    for _ in 0..2 {
+        press(&mut h, Modifiers::COMMAND, Key::Z);
+    }
+    settle(&mut h);
+    // Undone, the analysis is there still: nothing is worked out twice.
+    press(&mut h, Modifiers::COMMAND, Key::Z);
+    settle(&mut h);
+    assert_eq!((mask(&h, &clip).map, seen(&h)), (None, (0, 0)));
+    analyze(&mut h, "Analyze for mask 1");
+    assert_eq!(MADE.load(Ordering::SeqCst), 48);
+    assert_eq!(mask(&h, &clip).map, Some(map));
+    assert!(seen(&h).0 > 3000);
+}
+
+#[test]
+fn it_is_stopped_goes_on_and_is_cancelled() {
+    let _serial = serial();
+    let Some((mut h, clip, _)) = opened("maps-stop", "subject", Tab::Effects) else { return };
+    HOLD.store(true, Ordering::SeqCst);
+    let begin = |h: &mut App<'_>, label: &str, n: u64| {
+        h.get_by_label(label).click();
+        (0..3).for_each(|_| h.step());
+        step_until(h, "some frames", |_| MADE.load(Ordering::SeqCst) >= n);
+        (0..3).for_each(|_| h.step());
+    };
+    let end = |h: &mut App<'_>, label: &str| {
+        h.get_by_label(label).click();
+        step_until(h, "the end", |a| a.map_progress().is_none());
+        settle(h);
+    };
+    begin(&mut h, "Analyze for mask 1", 6);
+    h.get_by_label_contains("of 48 frames");
+    // (What is there is on the monitor while the rest is made.)
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while seen(&h).0 < 3000 {
+        assert!(Instant::now() < deadline, "the first frame is not drawn while the rest is made");
+        h.step();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    shoot(&mut h, "maps-03-running");
+    end(&mut h, "Cancel");
+    assert_eq!(seen(&h), (0, 0), "nothing of it is kept");
+    begin(&mut h, "Analyze for mask 1", 12);
+    end(&mut h, "Stop");
+    h.get_by_label_contains("not worked out for 42 frames");
+    assert!(seen(&h).0 > 3000, "what was done is kept");
+    run(&mut h, Command::Seek(time(40)));
+    assert_eq!(seen(&h), (0, 0), "this frame is not there");
+    // The clip is not what it was: the work ends, and says so.
+    begin(&mut h, "Analyze the rest for mask 1", 18);
+    run(&mut h, Command::SetFx(clip.clone(), Box::default()));
+    step_until(&mut h, "the end", |a| a.map_progress().is_none());
+    assert!(h.state().status.as_ref().unwrap().text.contains("the mask is gone"));
+    press(&mut h, Modifiers::COMMAND, Key::Z);
+    h.state_mut().effects.mask = Some(0);
+    settle(&mut h);
+    HOLD.store(false, Ordering::SeqCst);
+    analyze(&mut h, "Analyze the rest for mask 1");
+    assert_eq!(MADE.load(Ordering::SeqCst), 6 + 48, "none twice, but for the cancelled ones");
+    assert!(seen(&h).0 > 3000);
+
+    // All of it deleted, asked once more.
+    assert!(h.state_mut().shared_maps().kept().maps == 1);
+    h.get_by_label("Delete analyses…").click();
+    settle(&mut h);
+    shoot(&mut h, "maps-04-delete");
+    h.get_by_label("Delete them all").click();
+    settle(&mut h);
+    assert_eq!((seen(&h), h.state_mut().shared_maps().kept().maps), ((0, 0), 0));
+    h.get_by_label("Analyze for mask 1");
+}
+
+#[test]
+fn a_window_and_copies_of_the_clip_read_the_same_map() {
+    let _serial = serial();
+    let Some((mut h, clip, dir)) = opened("maps-window", "subject", Tab::Colour) else { return };
+    let plain = seen(&h);
+    assert!(plain.0 > 3000 && plain.1 > 20_000, "it corrects nothing yet: {plain:?}");
+    let name = "Analyze for Correction 1 window";
+    analyze(&mut h, name);
+    let (disc, behind) = seen(&h);
+    assert!(disc < plain.0 / 10 && behind > plain.1 * 9 / 10, "the disc is dark: {disc} and {behind} of {plain:?}");
+    shoot(&mut h, "maps-05-window");
+    // Copied to a second clip of the same file; and the grade alone on a third.
+    run(&mut h, Command::Action(Action::Copy));
+    run(&mut h, Command::Seek(time(48)));
+    run(&mut h, Command::Action(Action::Paste));
+    run(&mut h, Command::Seek(time(48 + 10)));
+    assert!(seen(&h).0 < plain.0 / 10, "the copy");
+    let path = dir.join("walk.mov");
+    let third = placed(h.state_mut(), &path);
+    settle(&mut h);
+    assert!(seen(&h).0 > 3000);
+    let what = Attributes { colour: true, ..Default::default() };
+    run(&mut h, Command::Clip(ClipEdit::Attributes(vec![third.clone()], what)));
+    assert!(seen(&h).0 < plain.0 / 10, "pasted attributes");
+    assert_ne!(third, clip);
+    assert_eq!(MADE.load(Ordering::SeqCst), 48, "worked out once");
+}
+
+#[test]
+fn a_second_analysis_waits_for_its_turn_and_another_project_ends_it() {
+    let _serial = serial();
+    let Some((mut h, clip, _)) = opened("maps-one", "subject", Tab::Effects) else { return };
+    HOLD.store(true, Ordering::SeqCst);
+    let make = Command::Map(MapEdit::Make(clip.clone(), MASK));
+    h.state_mut().run(make.clone()).unwrap();
+    assert!(h.state_mut().run(make).unwrap_err().contains("stop it first"));
+    assert!(h.state_mut().run(Command::Map(MapEdit::DeleteAll)).unwrap_err().contains("stop it first"));
+    h.state_mut().run(Command::NewProject { name: "Other".into(), width: 640, height: 360, rate: rate() }).ok();
+    h.step();
+    if let Some(b) = h.query_by_label("Don't save") {
+        b.click();
+        h.step();
+    }
+    step_until(&mut h, "the other project", |a| a.map_progress().is_none());
+}

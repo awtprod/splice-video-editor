@@ -112,7 +112,8 @@ fn hides_any(p: &FramePlan) -> bool {
 fn covers((o, w): (&LayerPlan, &SecondaryPlan), (l, s): (&LayerPlan, &SecondaryPlan)) -> bool {
     let follows = |l: &LayerPlan, id: u8| {
         let t = l.tracks.iter().find(|t| t.target == Target::Window(id));
-        t.map(|t| (t.file.clone(), t.place, t.scale, t.rotation))
+        let map = l.maps.iter().find(|m| m.target == Target::Window(id));
+        (t.map(|t| (t.file.clone(), t.place, t.scale, t.rotation)), map.cloned().map(|m| (m.id, m.take)))
     };
     let (a, b) = (&w.drawn, &s.drawn);
     let all = a.qualifier.is_none() && a.window.is_none() && !a.invert;
@@ -135,7 +136,7 @@ pub fn at(clip: &Clip, local: f64) -> Vec<SecondaryPlan> {
 }
 
 /// A value of a clip's correction `id` with its keyframes.
-fn animated(clip: &Clip, id: u8, field: &str, local: f64, base: f64, (low, high): (f64, f64)) -> f64 {
+pub(crate) fn animated(clip: &Clip, id: u8, field: &str, local: f64, base: f64, (low, high): (f64, f64)) -> f64 {
     let keys = clip.keyframes.as_ref().and_then(|k| k.get(&model::key(id, field))).filter(|k| !k.is_empty());
     keys.map_or(base, |k| {
         let points: Vec<Point> = k.iter().map(Point::of).collect();

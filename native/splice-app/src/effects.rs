@@ -132,7 +132,7 @@ pub(crate) fn labelled_from(
 }
 
 /// The sliders' ranges for [`grade::MASK_FIELDS`], in its order.
-pub(crate) const MASK_SLIDERS: [(f64, f64); 8] = [
+const MASK_SLIDERS: [(f64, f64); 11] = [
     (-20.0, 120.0),
     (-20.0, 120.0),
     (0.0, 200.0),
@@ -141,7 +141,16 @@ pub(crate) const MASK_SLIDERS: [(f64, f64); 8] = [
     (0.0, 50.0),
     (-50.0, 50.0),
     (0.0, 100.0),
+    (0.0, 100.0),
+    (0.0, 100.0),
+    (0.0, 100.0),
 ];
+
+/// The fields a mask of `shape` has, each with its slider's range.
+pub(crate) fn mask_sliders(shape: &str) -> impl Iterator<Item = (&'static str, (f64, f64))> {
+    let range = |f: &str| grade::MASK_FIELDS.iter().position(|m| m.0 == f).map_or((0.0, 100.0), |i| MASK_SLIDERS[i]);
+    grade::mask_fields(shape).iter().map(move |f| (*f, range(f)))
+}
 
 /// The most corners a polygon mask has (`effects.js` `MAX_POLYGON_POINTS`).
 pub const MAX_POLYGON_POINTS: usize = 16;
@@ -350,7 +359,8 @@ impl PictureMap {
     }
 }
 
-/// A mask's values at one time (keyframes applied), in the project's units.
+/// A mask's values at one time (keyframes applied), in the project's units. (One made from the picture
+/// has no place and no handles: `None`.)
 #[derive(Clone, Debug, PartialEq)]
 pub struct MaskAt {
     pub shape: String,
@@ -366,7 +376,7 @@ pub struct MaskAt {
 
 impl MaskAt {
     pub fn of(c: &Clip, n: usize, local: Time) -> Option<MaskAt> {
-        let m = c.effects.as_ref()?.masks.as_ref()?.get(n)?;
+        let m = c.effects.as_ref()?.masks.as_ref()?.get(n).filter(|m| !m.is_map())?;
         let v = |field: &str| grade::mask_prop(n, field).map_or(0.0, |p| grade::value_at(c, p, local));
         Some(MaskAt {
             shape: m.shape.clone(),
@@ -650,6 +660,11 @@ impl MaskAt {
 
 /// The new masks' values (`effects-ui.js` `addMask`): a box half the picture, feather 2.
 pub fn new_mask(shape: &str) -> Mask {
+    if splice_model::maps::is_shape(shape) {
+        // (A depth: the nearer half.)
+        let far = (shape == splice_model::maps::DEPTH).then_some(50.0);
+        return Mask { shape: shape.into(), far, ..Default::default() };
+    }
     let polygon = shape == "polygon";
     Mask {
         shape: shape.into(),
@@ -664,8 +679,7 @@ pub fn new_mask(shape: &str) -> Mask {
         invert: None,
         enabled: None,
         points: polygon.then(|| vec![[-25.0, -25.0], [25.0, -25.0], [30.0, 20.0], [-20.0, 25.0]]),
-        track: None,
-        extra: Default::default(),
+        ..Default::default()
     }
 }
 
@@ -1146,10 +1160,13 @@ impl SpliceApp {
                     }
                 });
                 if self.effects.mask == Some(n) {
-                    self.track_ui(ui, &clip.id, Target::Mask(n));
-                    for ((field, ..), range) in grade::MASK_FIELDS.iter().zip(MASK_SLIDERS) {
+                    match m.is_map() {
+                        true => self.map_ui(ui, &clip.id, Target::Mask(n)),
+                        false => self.track_ui(ui, &clip.id, Target::Mask(n)),
+                    }
+                    for (field, range) in mask_sliders(&m.shape) {
                         if let Some(p) = grade::mask_prop(n, field) {
-                            let step = if *field == "rotation" { 1.0 } else { 0.5 };
+                            let step = if field == "rotation" { 1.0 } else { 0.5 };
                             self.fx_value_row(ui, clip, fx, p, range, step);
                         }
                     }
@@ -1194,7 +1211,10 @@ impl SpliceApp {
                     }
                 }
             }
-            let help = if adjustment {
+            let of_picture = self.effects.mask.and_then(|n| masks.get(n)).is_some_and(|m| m.is_map());
+            let help = if of_picture {
+                "It lies on the clip's picture and goes where that goes: nothing to drag."
+            } else if adjustment {
                 "Drag on the monitor: inside the mask moves it, corners size, the stem rotates, polygon corners move, the right handle feathers, the lower one expands. On an adjustment clip the masks limit its grade (a power window)."
             } else {
                 "Drag on the monitor: inside the mask moves it, corners size, the stem rotates, polygon corners move, the right handle feathers, the lower one expands."
@@ -1557,6 +1577,9 @@ impl SpliceApp {
         let clip = self.fx_clip(&clip0);
         let Some(map) = self.mask_map(&clip.id, Target::Mask(n), rect) else { return };
         let local = self.clip_local(&clip);
+        if Target::Mask(n).of(&clip).is_some_and(splice_model::schema::Mask::is_map) {
+            return;
+        }
         if MaskAt::of(&clip, n, local).is_none() {
             self.effects.mask = None;
             return;

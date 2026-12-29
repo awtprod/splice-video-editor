@@ -808,6 +808,9 @@ fn a_hidden_part_that_resolve_shows_is_a_warning() {
     let less = save("Less noise", json!({"denoise": {"luma": 80}}));
     assert!(line(&less, "Noise reduction").is_some() && line(&less, start).is_none(), "{less}");
     assert!(line(&blurred, "Noise reduction").is_none(), "{blurred}");
+    let depth = save("Depth", json!({"effects": {"masks": [{"shape": "depth"}]}}));
+    assert!(line(&depth, "Depth and subject masks").is_some(), "{depth}");
+    assert!(line(&blurred, "Depth and subject masks").is_none(), "{blurred}");
     let face = json!([{"id": 1, "name": "Face", "correction": {"mosaic": 8}}]);
     let hidden = save("Hidden", json!({"color": {"secondaries": face}}));
     let warning = hidden["warning"].as_str().unwrap_or_else(|| panic!("{hidden}"));

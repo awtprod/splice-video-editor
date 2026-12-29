@@ -538,11 +538,12 @@ pub struct Crop {
     pub extra: Extra,
 }
 
-/// A mask (rectangle, ellipse or polygon), in percent of the frame.
+/// A mask in percent of the frame (rectangle, ellipse or polygon), or one made from the picture
+/// ([`crate::maps`]: depth, subject).
 #[skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Mask {
-    /// `rectangle`, `ellipse` or `polygon`.
+    /// `rectangle`, `ellipse`, `polygon`, `depth` or `subject`.
     pub shape: String,
     /// Centre x, -100 to 200.
     pub x: Option<f64>,
@@ -568,6 +569,16 @@ pub struct Mask {
     pub points: Option<Vec<[f64; 2]>>,
     /// What it follows in the picture ([`crate::track`]).
     pub track: Option<crate::track::Track>,
+    /// What a `depth` or `subject` mask was worked out as ([`crate::maps`]).
+    pub map: Option<crate::maps::MapRef>,
+    /// `depth`: where it begins, 0-100 (percent of the depth, 0: the nearest).
+    pub near: Option<f64>,
+    /// `depth`: where it ends, 0-100.
+    pub far: Option<f64>,
+    /// `depth`: how far beyond either end it fades out, 0-100.
+    pub softness: Option<f64>,
+    /// `subject`: where the user clicked on it, at most [`crate::maps::MAX_CLICKS`].
+    pub clicks: Option<Vec<crate::maps::Click>>,
     /// Unknown fields.
     #[serde(flatten)]
     pub extra: Extra,

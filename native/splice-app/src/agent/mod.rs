@@ -426,7 +426,8 @@ impl SpliceApp {
     pub(crate) fn look_setting(&mut self) -> eyes::Setting {
         let base = crate::engine::SharedBase::default();
         *base.write().unwrap_or_else(|e| e.into_inner()) = self.doc.base_dir().map(Into::into);
-        eyes::Setting { gpu: self.gpu.as_ref().map(|g| g.gpu.clone()), base, stabilizer: self.shared_stabilizer() }
+        let (stabilizer, maps) = (self.shared_stabilizer(), self.shared_maps());
+        eyes::Setting { gpu: self.gpu.as_ref().map(|g| g.gpu.clone()), base, stabilizer, maps }
     }
 
     /// Why nothing can be asked yet, if so.

@@ -14,7 +14,7 @@ use splice_model::schema::{Clip, Mask as ModelMask};
 /// A mask at one frame, in the project's units (percent, degrees), keyframes applied.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MaskPlan {
-    /// `rectangle`, `ellipse` or `polygon`.
+    /// `rectangle`, `ellipse`, `polygon`, or one made from the picture ([`crate::maps`]).
     pub shape: String,
     pub x: f64,
     pub y: f64,
@@ -86,7 +86,7 @@ fn points(clip: &Clip, key: &str) -> Option<Vec<Point>> {
 /// segments every `step` seconds, every knot clamped to the property's bounds. (A bezier handle
 /// may overshoot: a 0°→360° rotation with steep handles passes 855° in the model's exact curve;
 /// the export holds it at 360°.)
-fn animated(clip: &Clip, key: &str, local: f64, base: f64, step: f64, (low, high): (f64, f64)) -> f64 {
+pub(crate) fn animated(clip: &Clip, key: &str, local: f64, base: f64, step: f64, (low, high): (f64, f64)) -> f64 {
     match points(clip, key) {
         Some(p) => curves::knots_value(&curves::export_knots(&p, step, low, high), local).unwrap_or(base),
         None => base,
@@ -185,6 +185,8 @@ pub fn render_mask(m: &MaskPlan) -> splice_render::Mask {
         shape: match m.shape.as_str() {
             "rectangle" => MaskShape::Rectangle,
             "ellipse" => MaskShape::Ellipse,
+            // (What it takes is put there when the frame is known: `crate::maps`.)
+            shape if splice_model::maps::is_shape(shape) => MaskShape::Map(None),
             _ => MaskShape::Polygon(m.points.iter().map(|p| [p[0] / 100.0, p[1] / 100.0]).collect()),
         },
         x: m.x / 100.0,

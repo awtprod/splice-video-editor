@@ -139,7 +139,7 @@ pub struct Correction {
 }
 
 /// The values that can be keyframed: (field, low, high, default). The window's are a mask's.
-pub const FIELDS: [(&str, f64, f64, f64); 17] = [
+pub const FIELDS: [(&str, f64, f64, f64); 20] = [
     ("exposure", -4.0, 4.0, 0.0),
     ("temperature", -100.0, 100.0, 0.0),
     ("tint", -100.0, 100.0, 0.0),
@@ -157,6 +157,9 @@ pub const FIELDS: [(&str, f64, f64, f64); 17] = [
     ("window.feather", 0.0, 100.0, 0.0),
     ("window.expansion", -100.0, 100.0, 0.0),
     ("window.opacity", 0.0, 100.0, 100.0),
+    ("window.near", 0.0, 100.0, 0.0),
+    ("window.far", 0.0, 100.0, 100.0),
+    ("window.softness", 0.0, 100.0, 0.0),
 ];
 
 /// The bounds and default of a keyframable field.
@@ -210,6 +213,9 @@ impl Secondary {
                 "feather" => &mut w.feather,
                 "expansion" => &mut w.expansion,
                 "opacity" => &mut w.opacity,
+                "near" => &mut w.near,
+                "far" => &mut w.far,
+                "softness" => &mut w.softness,
                 _ => return None,
             });
         }
