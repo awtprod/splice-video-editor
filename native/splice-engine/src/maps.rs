@@ -9,7 +9,9 @@
 //! `about.json` says what it is, and every run of an analysis has written its frames, one after
 //! the other, into a file of its own. A frame is there once all of it is: one that a crash cut off
 //! or that is damaged is not, for anybody who asks, and is made again (the newest good one of a
-//! frame is read). Nothing of it is in the project but the id.
+//! frame is read). Nothing of it is in the project but the id. Files that end in `.kept` hold what else is
+//! known ([`beside`]): what a run needs to go on where it stopped, in which frames a thing was not
+//! found, and for which of them the user has said that an export may show them.
 //!
 //! **Whose it is.** A map is a mask's only while the mask still says what it was made from
 //! ([`Of`]: a subject's clicks). [`About`] is made from that and compared with it here, and nowhere

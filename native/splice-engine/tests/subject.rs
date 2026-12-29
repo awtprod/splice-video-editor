@@ -375,6 +375,14 @@ fn what_one_thing_had_waits_on_the_disk_for_the_other() {
     let made = ended(&job).unwrap();
     assert!(made.stopped && made.frames < 3, "{made:?}");
     assert_eq!((files(&f, &id, "parts-"), files(&f, &id, "way-")), (1, 1));
+    // One that is cancelled leaves what was there, and nothing of its own.
+    let job = f.start(&p, &clicks);
+    while job.progress().0 < 12 {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    job.cancel();
+    assert_eq!(ended(&job).unwrap_err(), CANCELLED);
+    assert_eq!((files(&f, &id, "parts-"), files(&f, &id, "way-")), (1, 1));
     f.looks();
     f.eyes.slow.store(false, Ordering::SeqCst);
     assert_eq!(f.follow(&p, &clicks).unwrap().frames, 48 - made.frames);

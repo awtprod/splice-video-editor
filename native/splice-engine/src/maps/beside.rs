@@ -27,6 +27,10 @@ pub struct Beside {
     /// This run's part of the names.
     own: String,
     ways: BTreeSet<Kept>,
+    /// Those that this run has put there, and those it needs no more: they go once it has ended, for one that
+    /// is cancelled leaves what was there.
+    made: BTreeSet<Kept>,
+    gone: BTreeSet<Kept>,
     parts: HashMap<Kept, Place>,
     /// The files parts are in, this run's last if it has one.
     runs: Vec<Arc<Path>>,
@@ -107,6 +111,8 @@ impl Maps {
         let mut b = Beside {
             own: unique(),
             ways: BTreeSet::new(),
+            made: BTreeSet::new(),
+            gone: BTreeSet::new(),
             parts: HashMap::new(),
             runs: Vec::new(),
             writing: None,
@@ -202,8 +208,9 @@ impl Beside {
         }
     }
 
-    /// The run has ended: throws away the parts if none is waited for any more.
+    /// The run has ended: throws away what is needed no more, the parts if none is waited for.
     pub fn end(mut self) {
+        self.gone.iter().for_each(|w| _ = std::fs::remove_file(self.file(*w)));
         if self.parts.is_empty() {
             self.writing = None;
             // (Another window may be writing into one: then it stays, where the system says so.)
@@ -211,9 +218,10 @@ impl Beside {
         }
     }
 
-    /// Nothing of this run is to be kept. (What is known of the ways is right all the same.)
+    /// Nothing of this run is to be kept, and all that was there before it.
     pub fn forget(mut self) {
         self.writing = None;
+        self.made.iter().for_each(|w| _ = std::fs::remove_file(self.file(*w)));
         let _ = std::fs::remove_file(self.folder.join(format!("{PARTS}{}.{KEPT}", self.own)));
     }
 
@@ -279,7 +287,11 @@ impl Shelf for Beside {
                 if done.is_err() {
                     let _ = std::fs::remove_file(&part);
                 }
-                done.map(|()| _ = self.ways.insert(what))
+                done.map(|()| {
+                    if self.ways.insert(what) && !self.gone.remove(&what) {
+                        self.made.insert(what);
+                    }
+                })
             }
         };
         done.map_err(|e| Error::Model(failed(e)))
@@ -288,7 +300,11 @@ impl Shelf for Beside {
     fn drop(&mut self, what: Kept) {
         self.parts.remove(&what);
         if self.ways.remove(&what) {
-            let _ = std::fs::remove_file(self.file(what));
+            if self.made.remove(&what) {
+                let _ = std::fs::remove_file(self.file(what));
+            } else {
+                self.gone.insert(what);
+            }
         }
     }
 }

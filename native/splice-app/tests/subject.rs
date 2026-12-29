@@ -225,7 +225,7 @@ fn shaken(h: &App<'_>, clip: &ClipId) -> Value {
     use splice_engine::stabilize::{FileIdentity, Motion, Store, VERSION};
     let app = h.state();
     let film = app.doc.project().media_of(app.doc.project().clip(clip).unwrap()).unwrap().src.clone();
-    let step = |i: usize| if i % 5 == 0 { [90.0, -40.0, 0.06] } else { [-22.0, 10.0, -0.015] };
+    let step = |i: usize| if i.is_multiple_of(5) { [90.0, -40.0, 0.06] } else { [-22.0, 10.0, -0.015] };
     let motion = Motion {
         version: VERSION,
         file: FileIdentity::of(Path::new(&film)).unwrap(),
