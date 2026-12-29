@@ -699,9 +699,11 @@ impl SpliceApp {
             }
         });
         let masks = clip.effects.iter().filter_map(|e| e.masks.as_ref()).flatten();
-        if masks.clone().any(|m| m.enabled != Some(false)) {
-            ui.checkbox(&mut options.outside_masks, "Leave out what is in the masks")
-                .on_hover_text("For people and cars that move by themselves");
+        if masks.count() > 0 {
+            ui.checkbox(&mut options.outside_masks, "Leave out what is in the masks").on_hover_text(
+                "For people and cars that move by themselves. Masks that are switched off count too: one that is only \
+                 for this need not cut the picture",
+            );
         } else {
             options.outside_masks = false;
         }

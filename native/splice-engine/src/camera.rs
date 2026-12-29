@@ -78,9 +78,12 @@ pub fn prepare(project: &Project, clip: &str, options: Options, within: Option<(
         return Err("A focal length is 8 to 2000 millimetres, as on a 36 mm wide picture.".into());
     }
     let clip = shown.clip().clone();
-    let masks = clip.effects.iter().filter_map(|e| e.masks.as_ref()).flatten();
-    if options.outside_masks && !masks.clone().any(|m| m.enabled != Some(false)) {
-        return Err("This clip has no mask that is switched on: draw one round what moves first.".into());
+    if options.outside_masks && clip.effects.iter().filter_map(|e| e.masks.as_ref()).flatten().next().is_none() {
+        return Err(
+            "This clip has no mask: draw one round what moves first. Switched off it counts too, and does not \
+             cut the picture."
+                .into(),
+        );
     }
     let (first, stop) = shown.frames;
     let (first, stop) = within.map_or((first, stop), |(a, b)| (first.max(a), stop.min(b)));
@@ -92,21 +95,21 @@ pub fn prepare(project: &Project, clip: &str, options: Options, within: Option<(
     Ok(Job { shown, clip, step: project.frame_rate.frame().as_secs_f64(), range, options })
 }
 
-/// The masks of a clip at a frame of its file, to leave points out by.
+/// The masks of a clip at a frame of its file, to leave points out by: those that are switched off
+/// too, so that one that is only for this need not cut the picture.
 fn masks_at(job: &Job, rate: splice_model::FrameRate, time: Time, aspect: f64) -> Vec<splice_render::Mask> {
     let c = &job.clip;
     let local = (rate.frames(job.shown.frame_at(time)) - c.start).as_secs_f64();
     let list = c.effects.iter().filter_map(|e| e.masks.as_ref()).flatten().enumerate();
-    list.filter(|(_, m)| m.enabled != Some(false))
-        .map(|(n, m)| {
-            let mut drawn = crate::effects::render_mask(&crate::effects::mask_at(c, n, m, local, job.step));
-            if let Some(t) = &m.track {
-                let pose = t.place(time, false).pose(aspect).only(t.scale == Some(true), t.rotation == Some(true));
-                crate::track::move_mask(&mut drawn, &pose, aspect);
-            }
-            splice_render::Mask { opacity: 1.0, ..drawn }
-        })
-        .collect()
+    list.map(|(n, m)| {
+        let mut drawn = crate::effects::render_mask(&crate::effects::mask_at(c, n, m, local, job.step));
+        if let Some(t) = &m.track {
+            let pose = t.place(time, false).pose(aspect).only(t.scale == Some(true), t.rotation == Some(true));
+            crate::track::move_mask(&mut drawn, &pose, aspect);
+        }
+        splice_render::Mask { opacity: 1.0, ..drawn }
+    })
+    .collect()
 }
 
 pub(crate) fn number(index: &FrameIndex, start: Time, t: Time) -> usize {

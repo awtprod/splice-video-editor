@@ -34,7 +34,12 @@ pub fn tools() -> Vec<Tool> {
                     ("clip", text("The footage.")),
                     ("movement", choice(&["any", "moves", "turns"], "If it is known; turns: a tripod.")),
                     ("focal", number(8.0, 2000.0, "The lens' focal length if known, mm for a 36 mm wide picture.")),
-                    ("leave_out_masked", flag("Not what is inside the clip's masks: people, cars.")),
+                    (
+                        "leave_out_masked",
+                        flag(
+                            "Not what is inside the clip's masks (people, cars), also masks with enabled false: a mask only for this is best that, as others cut the picture.",
+                        ),
+                    ),
                     ("in_out", flag("Only between the In and Out points.")),
                     (
                         "floor",

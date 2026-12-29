@@ -163,9 +163,10 @@ fn off(c: &Camera, truth: &[Seen]) -> [f64; 3] {
 fn a_walk_through_a_room_is_found_from_its_file() {
     let path: Vec<Seen> = (0..48).map(walk).collect();
     // Somebody stands in the picture's middle and sways, whatever the camera does.
+    // (The mask round them is switched off: it is only for this, and does not cut the picture.)
     let file = film("camera-walk", &path, Some(|t| [0.03 * (4.0 * t).sin(), 0.02 * (5.0 * t).cos()]));
     let mask = json!({"effects": {"masks":
-        [{"shape": "ellipse", "x": 50, "y": 50, "width": 34, "height": 52, "feather": 0}]}});
+        [{"shape": "ellipse", "x": 50, "y": 50, "width": 34, "height": 52, "feather": 0, "enabled": false}]}});
     // A trimmed clip: the camera is its own frames', timed as the file is.
     let p = project(&file, 6.0, 40.0, mask);
     let c = track(&p, &file, Options { outside_masks: true, ..Default::default() }).unwrap();
