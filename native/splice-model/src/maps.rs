@@ -176,13 +176,14 @@ pub(crate) fn validate(mask: &Value, shape: &str, n: &str) -> Msg {
 /// Checks what a clip (in the reference's form) that shows `item` has of this: that it has a picture to
 /// make a mask from, that it does not read more maps than are drawn, and that no value is keyframed
 /// that the mask or window has not.
-pub(crate) fn validate_clip(clip: &Value, item: Option<&Value>) -> Msg {
+pub(crate) fn validate_clip<V: std::ops::Deref<Target = Value>>(clip: &Value, item: impl FnOnce() -> Option<V>) -> Msg {
     let list = |of: &str, name: &str| get(clip, of).and_then(|e| array(get(e, name))).map_or(&[][..], Vec::as_slice);
     let (own, secondaries) = (list("effects", "masks"), list("color", "secondaries"));
     let shape = |m: &Value| string(get(m, "shape")).unwrap_or_default().to_string();
     let all = || own.iter().chain(secondaries.iter().filter_map(|s| get(s, "window")));
-    if boolean(item.and_then(|i| get(i, "adjustment"))) == Some(true)
-        && let Some(m) = all().find(|m| is_shape(&shape(m)))
+    // (The item is asked for only then: it can hold a LUT.)
+    if let Some(m) = all().find(|m| is_shape(&shape(m)))
+        && boolean(item().as_deref().and_then(|i| get(i, "adjustment"))) == Some(true)
     {
         return Err(format!(
             "An adjustment clip has no picture of its own to make a {} mask from: put the mask on the clip below it",
