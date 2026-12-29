@@ -6,7 +6,7 @@ A short, candid answer for independent filmmakers, based on what has been built 
 
 **Not yet as your only tool, and not on a deadline.** The native editor is an alpha. With 0.2.0-alpha.2 you can take a short film from camera files to a master: cut it, bring log footage into the sequence's colours, grade it with primaries and with corrections that follow a face or a window, balance and clean up the sound, set titles and a credit roll, and deliver ProRes, DNxHR, H.264 or HEVC. Heavy 4K has a reduced playback resolution and proxies.
 
-What keeps it from being the one tool you rely on is mostly **proof**: it has been tried on one real Windows desktop, and hardly by anyone but its tests otherwise, nobody has judged its sound by ear, and few of its files have been opened in the programs they are made for. Then there are things you would miss: plug-ins, and transcription.
+What keeps it from being the one tool you rely on is mostly **proof**: it has been tried on one real Windows desktop, and hardly by anyone but its tests otherwise, nobody has judged its sound by ear, and few of its files have been opened in the programs they are made for. Then there are things you would miss: plug-ins and, until the next version, transcription.
 
 A realistic way to use it today: **try it on a copy of a project, cut in it, and finish or check in Resolve or Premiere** through the interchange routes.
 
