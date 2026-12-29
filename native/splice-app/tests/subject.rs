@@ -43,7 +43,9 @@ static MADE: AtomicUsize = AtomicUsize::new(0);
 fn serial() -> std::sync::MutexGuard<'static, ()> {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let g = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    (LOOKS.store(0, Ordering::SeqCst), MADE.store(0, Ordering::SeqCst), HOLD.store(false, Ordering::SeqCst));
+    LOOKS.store(0, Ordering::SeqCst);
+    MADE.store(0, Ordering::SeqCst);
+    HOLD.store(false, Ordering::SeqCst);
     g
 }
 
