@@ -876,6 +876,149 @@ fn a_map_of_a_turned_file_lies_where_the_thing_is() {
     }
 }
 
+/// A picture that goes along with another clip's track takes its mask along: that lies on the picture,
+/// wherever it is. (The mask itself can follow nothing.)
+#[test]
+fn a_picture_that_follows_takes_its_mask_along() {
+    use splice_model::follow::{Follow, Thing, set_of};
+    use splice_model::track::{Run, Sample, Samples, Target, Track, micros};
+    let Some(gpu) = common::gpu() else { return };
+    let f = Film::new("maps-follows");
+    let (w, h) = (W as f64, H as f64);
+    let sample = |i: usize| {
+        let ([x, y, ..], time) = (thing(i as f64), splice_model::Time::from_secs_f64(i as f64 / 24.0).unwrap());
+        Sample { time: micros(time), at: [x / w, y / h], scale: 1.0 + 0.01 * i as f64, rotation: 0.01 * i as f64 }
+    };
+    let path = Samples::new(&(0..FRAMES).map(sample).collect::<Vec<_>>()).unwrap();
+    let runs = vec![Run { anchor: [thing(0.0)[0] / w, thing(0.0)[1] / h], path }];
+    let file = splice_engine::track::print(&f.path).unwrap();
+    let track =
+        Track { file, scale: Some(true), rotation: Some(true), runs, moved: None, id: None, extra: Default::default() };
+    let find = |_: &splice_model::schema::Media| Some(f.path.clone());
+    let of = |own: Value| {
+        // (The one that is followed is not seen itself.)
+        let on = json!({"shape": "ellipse", "x": 25, "y": 50, "width": 20, "height": 30, "enabled": false});
+        let led = with(f.clip(masks(json!([on]))), json!({"id": "led", "opacity": 0}));
+        let small = json!({"track": 2, "transform": {"scale": 60, "x": 5, "y": 3}});
+        let mut p = f.open(json!([led, with(f.clip(own), small)]));
+        let target = Target::Mask(0);
+        let i = p.clips.position("led").unwrap();
+        target.of_mut(&mut p.clips.make_mut(i)).unwrap().track = Some(track.clone());
+        let mut follow = Follow::of("led".into(), target, Thing { at: [0.0; 2], size: 1.0, turn: 0.0 }, true, true);
+        let mut files = splice_engine::follow::Files::new(&find, None);
+        follow.join(splice_engine::follow::thing_at(&p, &follow, 0, &mut files).expect("is somewhere"));
+        let i = p.clips.position("c").unwrap();
+        set_of(&mut p.clips.make_mut(i), None, Some(follow));
+        p
+    };
+    let mut e = f.engine(&gpu);
+    let (first, later) = (draw(&mut e, &gpu, &of(json!({})), 0), draw(&mut e, &gpu, &of(json!({})), 30));
+    assert!(first != later, "it goes along");
+    for kind in [Kind::Subject, Kind::Depth] {
+        on_the_disc(&format!("following, {kind:?}"), &mut e, &gpu, &of, &f.mask(kind), 30);
+    }
+}
+
+/// A clip of a subclip shows its file: the map of that is found, read at the right frames, and missed
+/// where it is not there, above all by what hides a part.
+#[test]
+fn a_subclip_reads_the_map_of_its_file() {
+    let Some(gpu) = common::gpu() else { return };
+    let f = Film::new("maps-subclip");
+    let part = |from: f64, to: f64, own: Value| {
+        let sub = json!({"id": "s", "name": "a part", "src": "", "type": "video", "duration": to - from,
+                         "parentMediaId": "m", "subclipIn": from, "subclipOut": to});
+        let clip = with(f.clip(json!({"mediaId": "s", "in": 0.25, "duration": 0.5})), own);
+        open(json!({"name": "s", "width": W, "height": H, "fps": 24, "media": [f.media(), sub], "clips": [clip]}))
+    };
+    let of = |own: Value| part(0.5, 1.5, own);
+    let mut e = f.engine(&gpu);
+    for (kind, frame) in [(Kind::Subject, 2), (Kind::Depth, 9)] {
+        on_the_disc(&format!("a subclip, {kind:?}"), &mut e, &gpu, &of, &f.mask(kind), frame);
+    }
+    // Only the frames 18 to 29 of the file are there: those that the first of these shows.
+    let half = Maps::new(f.dir.join("half"));
+    let mut w = half.write(&f.about(Kind::Subject)).unwrap();
+    (18..30).for_each(|n| w.put(n as u64, span(n), &map(Kind::Subject, n)).unwrap());
+    let find = |m: &splice_model::schema::Media| {
+        assert_eq!(m.id, *"m", "the file is asked for, not the part of it");
+        Some(f.path.clone())
+    };
+    let hides = window(f.mask(Kind::Subject), json!({"mosaic": 20}));
+    let state = |p: &Project| {
+        let mask = splice_model::maps::masks(&p.clips[0]).next().unwrap().clone();
+        maps::state(p, "c", &mask, &half, Some(&Content::of(&f.path).unwrap()), None)
+    };
+    let (there, not) = (of(hides.clone()), part(0.75, 1.75, hides));
+    assert_eq!((state(&there), state(&not)), (State::Whole, State::Lacking(6)));
+    assert_eq!(maps::check(&there, Some(&half), &find, (0, 12), &|| true), Ok(true));
+    let refused = maps::check(&not, Some(&half), &find, (0, 12), &|| true).unwrap_err();
+    assert!(refused.contains("a part at 0:00.0") && refused.contains("press"), "{refused}");
+    let mut e = f.engine_with(&gpu, Some(half.clone()));
+    assert!(draw_as(&mut e, &gpu, &there, 11, Strictness::Export).is_ok());
+    assert_eq!(draw_as(&mut e, &gpu, &not, 11, Strictness::Export).unwrap_err(), refused, "and so does the drawing");
+}
+
+/// A nested sequence is one of the two sides of a transition, and shown in that alone: the export asks
+/// for the maps of what is in it. (A sequence cannot be the picture that a wipe goes by.)
+#[test]
+fn both_sides_of_a_transition_need_their_maps() {
+    let Some(gpu) = common::gpu() else { return };
+    let f = Film::new("maps-transition");
+    let ramp = f.dir.join("ramp.png");
+    tm::ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=black:s=64x36,format=rgb24,geq=r=4*X:g=4*X:b=4*X",
+        "-frames:v",
+        "1",
+        ramp.to_str().unwrap(),
+    ]);
+    let lost = with(f.mask(Kind::Subject), json!({"map": {"id": "0".repeat(32), "source": [0, 2]}}));
+    let project = |mask: &Value, nest_first: bool, kind: &str, style: &Value| {
+        let child = json!({"name": "inside", "width": W, "height": H, "fps": 24, "media": [f.media()],
+                           "clips": [f.clip(window(mask.clone(), json!({"mosaic": 20})))]});
+        let nest = json!({"id": "n", "name": "n", "src": "", "type": "video", "duration": 2, "nestedSequence": "s-n",
+                          "nestedProject": child});
+        let ramp =
+            json!({"id": "r", "name": "r", "src": ramp, "path": ramp, "type": "video", "still": true, "duration": 5});
+        let ids = if nest_first { ["n", "m"] } else { ["m", "n"] };
+        let first = json!({"mediaId": ids[0], "duration": 1, "in": 0.5});
+        let next = json!({"id": "d", "mediaId": ids[1], "start": 1, "duration": 1, "in": 0.5, "transition": kind,
+                          "transitionStyle": style, "transitionDuration": 0.5, "transitionBefore": 0.25});
+        open(json!({"name": "top", "width": W, "height": H, "fps": 24, "media": [f.media(), nest, ramp],
+                    "clips": [f.clip(first), f.clip(next)]}))
+    };
+    let mut e = f.engine(&gpu);
+    for (kind, style) in [
+        ("wipe", json!({"motion": "luma", "picture": "r"})),
+        ("wipe", json!({"motion": "iris"})),
+        ("wipe", json!({"motion": "push"})),
+        ("dissolve", json!({"motion": "blur"})),
+        ("dissolve", json!({"motion": "whip"})),
+        ("dissolve", json!({"motion": "film"})),
+    ] {
+        for nest_first in [true, false] {
+            let what = format!("{kind} {style}, the nest first: {nest_first}");
+            // Six frames each: the outgoing side after its end, the incoming one before its start.
+            let within = if nest_first { (24, 30) } else { (18, 24) };
+            let away = if nest_first { (30, 48) } else { (0, 18) };
+            let check =
+                |p: &Project, frames| maps::check(p, Some(&f.maps), &|_| Some(f.path.clone()), frames, &|| true);
+            let whole = project(&f.mask(Kind::Subject), nest_first, kind, &style);
+            assert_eq!(check(&whole, within), Ok(true), "{what}");
+            let gone = project(&lost, nest_first, kind, &style);
+            let refused = check(&gone, within).unwrap_err();
+            assert!(refused.contains("clip.mov at 0:00.0") && refused.contains(LACKS), "{what}: {refused}");
+            assert_eq!(check(&gone, away), Ok(true), "{what}: it is not seen there");
+            let frame = within.0 + 2;
+            assert!(draw_as(&mut e, &gpu, &whole, frame, Strictness::Export).is_ok(), "{what}");
+            assert!(draw_as(&mut e, &gpu, &gone, frame, Strictness::Export).is_err(), "{what}");
+        }
+    }
+}
+
 /// Nobody can say that a map is of a file that cannot be read: an export does not guess.
 #[test]
 fn an_export_needs_to_know_whose_file_it_is() {

@@ -483,7 +483,7 @@ fn an_export_without_the_wipes_picture_is_refused() {
     let p = project(&v);
     let mut e = Engine::new(&gpu, EngineOptions::default());
     let end = p.frame_rate.frame_ceil(p.timeline_end());
-    let mut check = |p: &Project, range: (i64, i64)| splice_engine::export::check_footage(&mut e, p, range.0, range.1);
+    let mut check = |p: &Project, range: (i64, i64)| splice_engine::export::check_footage(&mut e, p, range, None);
     check(&p, (0, end)).unwrap();
     std::fs::remove_file(dir.join("ramp.png")).unwrap();
     let said = check(&p, (0, end)).unwrap_err().to_string();
