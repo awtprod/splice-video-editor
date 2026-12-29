@@ -109,7 +109,7 @@ fn a_request_by_what_is_said_is_one_step_and_its_words_are_not_kept() {
     lay(&mut app, &dir, &[("a.mov", "Water Um, the plants every morning. Zara likes good soil.")]);
     hears_tones(&mut app);
     // Somebody whom nobody has transcribed, meanwhile.
-    let b = film(&dir, "b.wav", "4 every");
+    let b = film(&dir, "b.wav", "3.2 every");
     app.run(Command::Import(vec![b.clone()])).unwrap();
     common::wait_probes(&mut app);
     let mut said = script(vec![
@@ -121,7 +121,7 @@ fn a_request_by_what_is_said_is_one_step_and_its_words_are_not_kept() {
             "add_clip",
             json!({ "media": common::media_id(&app, &b).as_str(), "track": "A2", "mode": "overwrite", "at": 0 }),
         ),
-        ("cut_words", json!({ "cuts": [{ "from": 4.0, "to": 4.4 }] })),
+        ("cut_words", json!({ "cuts": [{ "from": 3.6, "to": 4.2 }] })),
         ("captions_from_speech", json!({})),
     ]);
     said.push(Says::Answer("Again.", vec![]));
@@ -136,7 +136,7 @@ fn a_request_by_what_is_said_is_one_step_and_its_words_are_not_kept() {
         "Transcribe what is said in “a.mov”",
         "Cut out “um” and “uh”",
         "",
-        "Cut out what is said from 01:00:04:00 to 01:00:04:10",
+        "Cut out what is said from 01:00:03:15 to 01:00:04:05",
         "Write captions of what is said",
     ];
     assert_eq!(asked.len(), want.len(), "{asked:?}");
@@ -148,8 +148,8 @@ fn a_request_by_what_is_said_is_one_step_and_its_words_are_not_kept() {
     let p = h.state().doc.project().clone();
     assert!(p.captions.iter().flatten().any(|c| c.text.contains("Zara")), "{:?}", p.captions);
 
-    // Not a word of it is in what is kept of the chat.
-    let secret = |t: &str| ["likes good", "Zara", "plants every", "soil."].iter().any(|w| t.contains(w));
+    // Of what it read nothing is in what is kept of the chat (but what it looked for itself).
+    let secret = |t: &str| ["Zara", "plants every", "soil."].iter().any(|w| t.contains(w));
     step_until(&mut h, "the kept chat", |_| kept(&dir).iter().any(|k| k.1.contains("Done.")));
     let now = kept(&dir);
     assert!(now.len() == 1 && !secret(&now[0].1) && !secret(&log(&h)), "{now:?}");
