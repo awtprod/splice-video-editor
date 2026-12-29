@@ -275,7 +275,7 @@ fn a_depth_mask_is_analyzed_drawn_undone_and_exported() {
 #[test]
 fn it_is_stopped_goes_on_and_is_cancelled() {
     let _serial = serial();
-    let Some((mut h, clip, _)) = opened("maps-stop", "subject", Tab::Effects) else { return };
+    let Some((mut h, clip, _)) = opened("maps-stop", "depth", Tab::Effects) else { return };
     HOLD.store(true, Ordering::SeqCst);
     let begin = |h: &mut App<'_>, label: &str, n: u64| {
         h.get_by_label(label).click();
@@ -333,7 +333,7 @@ fn it_is_stopped_goes_on_and_is_cancelled() {
 #[test]
 fn a_window_and_copies_of_the_clip_read_the_same_map() {
     let _serial = serial();
-    let Some((mut h, clip, dir)) = opened("maps-window", "subject", Tab::Colour) else { return };
+    let Some((mut h, clip, dir)) = opened("maps-window", "depth", Tab::Colour) else { return };
     let plain = seen(&h);
     assert!(plain.0 > 3000 && plain.1 > 20_000, "it corrects nothing yet: {plain:?}");
     let name = "Analyze for Correction 1 window";
