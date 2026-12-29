@@ -7,6 +7,8 @@ mod common;
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::TcpListener;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use common::gui::{harness, shoot, step_until};
@@ -17,10 +19,11 @@ use splice_app::commands::Command;
 use splice_app::models_ui::Do;
 use splice_models::packs::named;
 
-/// Serves `data` to everyone who asks, a piece every so often, from where they ask on.
-fn serve(data: Vec<u8>, piece: usize, every: Duration) -> String {
+/// Serves `data` to everyone who asks, from where they ask on: half of it, and the rest once `go` is true.
+fn serve(data: Vec<u8>, go: &Arc<AtomicBool>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let at = format!("http://{}/model", listener.local_addr().unwrap());
+    let go = go.clone();
     std::thread::spawn(move || {
         for s in listener.incoming() {
             let mut s = s.unwrap();
@@ -34,16 +37,15 @@ fn serve(data: Vec<u8>, piece: usize, every: Duration) -> String {
             };
             let long = all - from;
             let head = format!("HTTP/1.1 {how}\r\ncontent-length: {long}\r\n{range}connection: close\r\n\r\n");
-            if s.write_all(head.as_bytes()).is_err() {
+            let (now, later) = data[from..].split_at(long / 2);
+            // (Whoever has gone away is served no more.)
+            if s.write_all(head.as_bytes()).and_then(|()| s.write_all(now)).is_err() {
                 continue;
             }
-            for p in data[from..].chunks(piece) {
-                // (Whoever has gone away is served no more.)
-                if s.write_all(p).is_err() {
-                    break;
-                }
-                std::thread::sleep(every);
+            while !go.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
             }
+            let _ = s.write_all(later);
         }
     });
     at
@@ -64,7 +66,8 @@ fn a_model_is_fetched_only_when_asked_stopped_and_gone_on_with() {
     let dir = common::scratch("models-window");
     let mut app = common::app(&dir);
     let voice = named("voice").unwrap();
-    app.models.fetches_from = Some(serve(vec![7; voice.size() as usize], 100_000, Duration::from_millis(5)));
+    let go = Arc::new(AtomicBool::new(false));
+    app.models.fetches_from = Some(serve(vec![7; voice.size() as usize], &go));
     let mut h = harness(app, None, [1280.0, 800.0]);
     h.state_mut().run(Command::Models(Do::Show)).unwrap();
     h.run_steps(3);
@@ -75,6 +78,7 @@ fn a_model_is_fetched_only_when_asked_stopped_and_gone_on_with() {
 
     h.get_by_label("Fetch “Voice”").click();
     step_until(&mut h, "some of it", |a| a.models.progress().is_some_and(|p| p.1 > 0.1));
+    h.run_steps(2);
     shoot(&mut h, "models-fetching");
     let e = h.state_mut().run(Command::Models(Do::Fetch("depth"))).unwrap_err();
     assert!(e.contains("fetching “Voice” already"), "{e}");
@@ -87,12 +91,11 @@ fn a_model_is_fetched_only_when_asked_stopped_and_gone_on_with() {
     assert!(begun > 0 && begun < voice.size());
 
     // It goes on from there. What comes is not the model, and does not stay.
+    go.store(true, Ordering::Relaxed);
     step_until(&mut h, "the other fetch's end", |_| voice.files[0].alone(part.parent().unwrap()).is_ok());
     h.get_by_label("Fetch “Voice”").click();
-    step_until(&mut h, "the fetch", |a| a.models.busy());
-    step_until(&mut h, "its end", |a| !a.models.busy());
-    h.run_steps(2);
-    assert!(status(&h).contains("not the model that was asked for"), "{}", status(&h));
+    let said = |a: &splice_app::app::SpliceApp, what| a.status.as_ref().is_some_and(|s| s.text.contains(what));
+    step_until(&mut h, "its end", |a| said(a, "not the model that was asked for") && !a.models.busy());
     assert!(!part.exists() && !part.with_extension("").exists());
 
     // One that is there can go.
@@ -115,7 +118,8 @@ fn the_assistant_fetches_a_model_only_after_a_yes_of_its_own() {
     let mut app = common::app(&dir);
     put(&dir.join("config"), "depth");
     let voice = named("voice").unwrap();
-    app.models.fetches_from = Some(serve(vec![7; voice.size() as usize], 20_000, Duration::from_millis(20)));
+    let go = Arc::new(AtomicBool::new(false));
+    app.models.fetches_from = Some(serve(vec![7; voice.size() as usize], &go));
     app.prefs.assistant.at_once = true;
     let get = |what| Says::Answer("", vec![("get_model", what)]);
     let stand = Stand::start(
@@ -137,7 +141,8 @@ fn the_assistant_fetches_a_model_only_after_a_yes_of_its_own() {
         h.state_mut().answer_assistant(true, false);
         h.step();
     }
-    let to = dir.join("config/models/voice");
+    // (Joined one by one: Windows shows a slash that is in a name as it is.)
+    let to = dir.join("config").join("models").join("voice");
     assert_eq!(
         asked,
         [
@@ -154,6 +159,7 @@ fn the_assistant_fetches_a_model_only_after_a_yes_of_its_own() {
     assert!(!named("depth").unwrap().is_in(&dir.join("config/models")));
     h.state_mut().stop_assistant();
     step_until(&mut h, "the fetch's end", |a| !a.models.busy());
+    go.store(true, Ordering::Relaxed);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -168,7 +174,7 @@ fn a_real_model_comes_and_can_be_opened() {
     let mut app = common::app(&dir);
     let voice = named("voice").unwrap();
     let data = std::fs::read(voice.files[0].path(&voice.folder(Path::new(&real)))).unwrap();
-    app.models.fetches_from = Some(serve(data, 1 << 20, Duration::ZERO));
+    app.models.fetches_from = Some(serve(data, &Arc::new(AtomicBool::new(true))));
     let mut h = harness(app, None, [1280.0, 800.0]);
     h.state_mut().run(Command::Models(Do::Fetch("voice"))).unwrap();
     step_until(&mut h, "the model", |a| !a.models.busy());

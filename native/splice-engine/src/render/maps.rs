@@ -11,7 +11,7 @@ use splice_render::MaskShape;
 use splice_render::maps::Coverage;
 
 use super::{Engine, Picture};
-use crate::maps::{MISSING, NO_PICTURE, OTHER_FILE};
+use crate::maps::State;
 use crate::plan::{Content, LayerPlan, Strictness};
 use crate::{EngineError, FrameReport, Notice, NoticeKind, Result};
 
@@ -31,7 +31,8 @@ pub(super) struct Kept {
 
 impl Engine {
     /// Puts what they take into a layer's masks (`fx`'s) and its corrections' windows that are made
-    /// from the picture. Where it is not there they select nothing, with a notice; an export refuses.
+    /// from the picture. Where it is not there they select nothing, with a notice, and where it is
+    /// out of date the monitor shows it, with one; an export refuses.
     pub(super) fn mapped(
         &mut self,
         seq: &Project,
@@ -49,10 +50,17 @@ impl Engine {
             _ => None,
         };
         let file = media.and_then(|m| self.original_of(m)).and_then(|path| self.content_of(&path));
+        if file.is_none() && media.is_some() && self.drawing == Strictness::Export {
+            return Err(EngineError::Plan(format!(
+                "{}: {}.",
+                crate::maps::named_in(seq, &l.clip),
+                crate::maps::UNREAD
+            )));
+        }
         let (w, h) = p.frame.full;
         let par = p.frame.sample_aspect_ratio.map_or(1.0, |r| r.to_f64()).clamp(0.01, 100.0);
         let aspect = f64::from(w) * par / f64::from(h.max(1));
-        let mut told: Vec<&str> = Vec::new();
+        let mut told: Vec<String> = Vec::new();
         for plan in std::mem::take(&mut l.maps) {
             let mask = match plan.target {
                 Target::Mask(_) => plan.nth.and_then(|n| fx.as_mut()?.masks.get_mut(n)),
@@ -64,58 +72,63 @@ impl Engine {
                 }
             };
             let Some(mask) = mask else { continue };
-            let coverage = match (media, p.number) {
+            let (coverage, state) = match (media, p.number) {
                 (Some(_), Some(n)) => self.coverage(&plan, n, aspect, file.as_ref()),
-                _ => Err(NO_PICTURE),
+                _ => (None, State::Never),
             };
-            match coverage {
-                Ok(c) => mask.shape = MaskShape::Map(Some(c)),
-                Err(why) => {
-                    if self.drawing == Strictness::Export {
-                        return Err(EngineError::Plan(format!("{}: {why}.", crate::maps::named_in(seq, &l.clip))));
-                    }
-                    // (Nothing turned round would be everything.)
-                    if let Target::Window(id) = plan.target {
-                        l.secondaries.iter_mut().filter(|s| s.id == id).for_each(|s| s.drawn.invert = false);
-                    }
-                    if !told.contains(&why) {
-                        told.push(why);
-                        let notice = Notice { clip: Some(l.clip.clone()), kind: NoticeKind::Warning(why.into()) };
-                        self.note(std::slice::from_ref(&notice));
-                        report.notices.push(notice);
-                    }
+            let kind = plan.of().kind();
+            if let Some(why) = state.says(kind) {
+                if self.drawing == Strictness::Export {
+                    return Err(EngineError::Plan(format!("{}: {why}.", crate::maps::named_in(seq, &l.clip))));
                 }
+                let why = format!("{why}{}", state.meanwhile());
+                if !told.contains(&why) {
+                    let notice = Notice { clip: Some(l.clip.clone()), kind: NoticeKind::Warning(why.clone()) };
+                    self.note(std::slice::from_ref(&notice));
+                    report.notices.push(notice);
+                    told.push(why);
+                }
+            }
+            match (coverage, plan.target) {
+                (Some(c), _) => mask.shape = MaskShape::Map(Some(c)),
+                // (Nothing turned round would be everything.)
+                (None, Target::Window(id)) => {
+                    l.secondaries.iter_mut().filter(|s| s.id == id).for_each(|s| s.drawn.invert = false);
+                }
+                (None, Target::Mask(_)) => {}
             }
         }
         Ok(())
     }
 
+    /// What a mask takes of frame `n`, if there is something to show, and how that stands.
     fn coverage(
         &mut self,
         plan: &crate::maps::MapPlan,
         n: u64,
         aspect: f64,
         file: Option<&File>,
-    ) -> std::result::Result<Arc<Coverage>, &'static str> {
-        let (maps, id) = (self.maps.clone().ok_or(MISSING)?, plan.id.as_ref().ok_or(MISSING)?);
-        let about = maps.about(id).filter(|a| a.kind == plan.kind).ok_or(MISSING)?;
-        if file.is_some_and(|f| !about.is_of(f)) {
-            return Err(OTHER_FILE);
-        }
+    ) -> (Option<Arc<Coverage>>, State) {
+        let (Some(maps), Some(id)) = (self.maps.clone(), plan.id.as_ref()) else { return (None, State::Missing) };
+        let state = match crate::maps::whose(&maps, Some(id), plan.of(), file) {
+            Ok(()) => State::Whole,
+            Err(State::OutOfDate) => State::OutOfDate,
+            Err(why) => return (None, why),
+        };
         let key = (id.clone(), n, plan.take.key(), aspect.to_bits());
         if let Some(at) = self.mapped.made.iter().position(|(k, _)| *k == key) {
             let entry = self.mapped.made.remove(at);
             let c = entry.1.clone();
             self.mapped.made.push(entry);
-            return Ok(c);
+            return (Some(c), state);
         }
-        let map = maps.frame(id, n).ok_or(MISSING)?;
+        let Some(map) = maps.frame(id, n) else { return (None, State::Missing) };
         let c = Arc::new(crate::maps::coverage(&map, &plan.take, aspect));
         if self.mapped.made.len() >= KEPT {
             self.mapped.made.remove(0);
         }
         self.mapped.made.push((key, c.clone()));
-        Ok(c)
+        (Some(c), state)
     }
 
     /// What a file is, read again when it changes.

@@ -1,13 +1,14 @@
-//! A file's pictures for something that looks at them: small, upright in memory, R'G'B' in 8 bits.
+//! A file's pictures for something that looks at them: small, R'G'B' in 8 bits, lying as they are
+//! stored. A phone's lie on their side: [`Upright`] turns them for a net that knows the world the
+//! right way up, and turns back what it says.
 
 use std::path::Path;
 use std::sync::Arc;
 
 use splice_media::{Family, FieldOrder, FrameIndex, Matrix, Range, ScanType, VideoDecoder, VideoFrame, VideoOptions};
 use splice_model::Time;
-use splice_model::track::micros;
 
-use super::{Shows, Span};
+use super::{Data, Map, Shows, Span};
 
 /// A picture, three bytes a sample, by rows. (Its code values as they are in the file: gamma, log
 /// or HDR, whatever that has.)
@@ -16,6 +17,71 @@ pub struct Rgb {
     pub width: u32,
     pub height: u32,
     pub data: Vec<u8>,
+}
+
+/// How a file's pictures are to be turned to stand upright.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Upright {
+    /// It is turned upside down first, as in a mirror below it. (A mirrored file's angle is that of its
+    /// picture's horizontal, which this leaves as it is.)
+    pub mirrored: bool,
+    /// Then it is turned so many quarters against the clock.
+    pub quarters: u8,
+}
+
+impl Upright {
+    fn of(o: splice_media::Orientation) -> Upright {
+        Upright { mirrored: o.hflip, quarters: (o.rotation_ccw / 90.0).round().rem_euclid(4.0) as u8 }
+    }
+
+    /// The width and height of a stored picture of that size, once it is upright. (And back.)
+    pub fn size(self, (w, h): (u32, u32)) -> (u32, u32) {
+        if self.quarters % 2 == 1 { (h, w) } else { (w, h) }
+    }
+
+    /// Where a place of the upright picture is in the stored one (samples; both of its size).
+    fn stored(self, x: usize, y: usize, (w, h): (usize, usize)) -> (usize, usize) {
+        let (x, y) = match self.quarters {
+            0 => (x, y),
+            1 => (w - 1 - y, x),
+            2 => (w - 1 - x, h - 1 - y),
+            _ => (y, h - 1 - x),
+        };
+        (x, if self.mirrored { h - 1 - y } else { y })
+    }
+
+    /// A stored picture, upright.
+    pub fn turned(self, p: &Rgb) -> Rgb {
+        let (width, height) = self.size((p.width, p.height));
+        let size = (p.width as usize, p.height as usize);
+        let mut data = Vec::with_capacity(p.data.len());
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                let (x, y) = self.stored(x, y, size);
+                data.extend_from_slice(&p.data[3 * (y * size.0 + x)..][..3]);
+            }
+        }
+        Rgb { width, height, data }
+    }
+
+    /// The map of the upright picture as it is kept: lying as the stored one.
+    pub fn back(self, map: &Map) -> Map {
+        let (width, height) = self.size((map.width, map.height));
+        fn lay<T: Copy + Default>(u: Upright, d: &[T], w: usize, size: (usize, usize)) -> Vec<T> {
+            let mut out = vec![T::default(); d.len()];
+            for (i, v) in d.iter().enumerate() {
+                let (x, y) = u.stored(i % w, i / w, size);
+                out[y * size.0 + x] = *v;
+            }
+            out
+        }
+        let (w, size) = (map.width as usize, (width as usize, height as usize));
+        let data = match &map.data {
+            Data::Depth(d) => Data::Depth(lay(self, d, w, size)),
+            Data::Subject(d) => Data::Subject(lay(self, d, w, size)),
+        };
+        Map { width, height, data }
+    }
 }
 
 /// A file being read.
@@ -28,6 +94,8 @@ pub struct Frames {
     /// The whole picture's size and display aspect; the size of what it decodes.
     pub size: (u32, u32),
     pub aspect: f64,
+    /// How its pictures stand upright.
+    pub upright: Upright,
     decoded: (u32, u32),
 }
 
@@ -62,6 +130,7 @@ impl Frames {
         Ok(Frames {
             index: decoder.index().clone(),
             start: decoder.info().start_offset.to_time_nearest().unwrap_or(Time::ZERO),
+            upright: Upright::of(decoder.info().orientation),
             decoder,
             next: 1,
             size: (w, h),
@@ -84,21 +153,14 @@ impl Frames {
         all.fold((usize::MAX, 0), |(a, b), n| (a.min(n), b.max(n)))
     }
 
-    /// The frame shown at a time (µs).
+    /// The frame a click is in ([`super::click_time`]).
     pub fn at(&self, time: i64) -> usize {
         super::number(&self.index, self.start, (splice_model::track::time_of(time), false))
     }
 
-    /// When frame `n` begins, microseconds on the file's clock.
-    pub fn time(&self, n: usize) -> i64 {
-        let t = self.index.time_of_model(self.index.pts[n]);
-        micros(self.start + t.unwrap_or_else(|e| e.nearest.unwrap_or(Time::ZERO)))
-    }
-
     /// The times at which frame `n` is shown.
     pub fn span(&self, n: usize) -> Span {
-        let last = n + 1 >= self.index.len();
-        Span { from: if n == 0 { i64::MIN } else { self.time(n) }, to: if last { i64::MAX } else { self.time(n + 1) } }
+        super::span(&self.index, self.start, n)
     }
 
     /// Frame `n`, `width`×`height` samples of it.
@@ -246,4 +308,51 @@ fn plane(frame: &VideoFrame, c: splice_media::Component, w: usize, h: usize) -> 
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    /// The index of a file with these pictures, on a clock that counts `clock` in a second.
+    pub fn index(clock: i64, pts: Vec<i64>) -> FrameIndex {
+        FrameIndex {
+            pts,
+            covered: Vec::new(),
+            keyframes: Vec::new(),
+            time_base: splice_media::Rational::new(1, clock).unwrap(),
+            missing_timestamps: 0,
+            leading_dropped: 0,
+            numbering: splice_media::Numbering::OutputOrder,
+            source: splice_media::IndexSource::Container,
+            build_time: Default::default(),
+            cached: false,
+            packet_pictures: Vec::new(),
+            packet_marks: Default::default(),
+            early: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_picture_is_turned_upright_and_its_map_back() {
+        // A picture of three by two, by its samples' numbers.
+        let stored = Rgb { width: 3, height: 2, data: (0..6).flat_map(|i| [i; 3]).collect() };
+        let numbers = |p: &Rgb| p.data.chunks(3).map(|c| c[0]).collect::<Vec<_>>();
+        let of = |rotation_ccw: f64, hflip: bool| Upright::of(splice_media::Orientation { rotation_ccw, hflip });
+        for (upright, size, want) in [
+            (of(0.0, false), (3, 2), [0, 1, 2, 3, 4, 5]),
+            (of(90.0, false), (2, 3), [2, 5, 1, 4, 0, 3]),
+            (of(180.0, false), (3, 2), [5, 4, 3, 2, 1, 0]),
+            (of(-90.0, false), (2, 3), [3, 0, 4, 1, 5, 2]),
+            (of(0.0, true), (3, 2), [3, 4, 5, 0, 1, 2]),
+            (of(90.0, true), (2, 3), [5, 2, 4, 1, 3, 0]),
+        ] {
+            let p = upright.turned(&stored);
+            assert_eq!(((p.width, p.height), numbers(&p)), (size, want.to_vec()), "{upright:?}");
+            assert_eq!(upright.size((3, 2)), size);
+            let seen = Map { width: size.0, height: size.1, data: Data::Subject(numbers(&p)) };
+            let back = upright.back(&seen);
+            assert_eq!((back.width, back.height, back.data), (3, 2, Data::Subject((0..6).collect())), "{upright:?}");
+        }
+    }
 }

@@ -61,6 +61,8 @@ fn maker(kind: Kind) -> Maker {
     }
 }
 
+const EXPORTING: &str = "An export is running or waiting, and may need the analyses: try again when it is done.";
+
 /// How often a paused monitor is drawn again while an analysis runs, and what is kept looked at.
 const LOOKS: Duration = Duration::from_secs(1);
 
@@ -70,25 +72,30 @@ pub struct MapsPanel {
     running: Option<Running>,
     /// How the last one ended, for this mask; whether that is a failure.
     said: Option<(ClipId, Target, String, bool)>,
-    look: Option<Look>,
+    /// One for each mask whose row is open.
+    looks: Vec<Look>,
     kept: Option<(Instant, Kept)>,
     /// "Delete analyses" was clicked once.
     confirm: bool,
     #[doc(hidden)]
     pub maker: fn(Kind) -> Maker,
+    /// How often it was looked up how a mask stands (tests).
+    #[doc(hidden)]
+    pub looked: usize,
 }
 
 impl Default for MapsPanel {
     fn default() -> Self {
-        let (store, running, said, look, kept) = (None, None, None, None, None);
-        MapsPanel { store, running, said, look, kept, confirm: false, maker }
+        let (store, running, said, kept) = (None, None, None, None);
+        MapsPanel { store, running, said, looks: Vec::new(), kept, confirm: false, maker, looked: 0 }
     }
 }
 
 impl MapsPanel {
     /// Nothing of the document that was open. (What was worked out is kept.)
     pub fn forget(&mut self) {
-        (self.running, self.said, self.look) = (None, None, None);
+        (self.running, self.said) = (None, None);
+        self.looks.clear();
     }
 }
 
@@ -160,14 +167,20 @@ impl SpliceApp {
         match e {
             MapEdit::Make(clip, target) => return self.map_start(clip, target),
             MapEdit::Stop => self.maps.running.iter().for_each(|r| r.job.stop()),
+            // (What this run has made may be just what an export is drawing with.)
+            MapEdit::Cancel if self.queue.unfinished() > 0 => return Err(format!("{EXPORTING} Stop keeps them.")),
             MapEdit::Cancel => self.maps.running.iter().for_each(|r| r.job.cancel()),
             MapEdit::DeleteAll => {
                 if self.maps.running.is_some() {
                     return Err("An analysis is running: stop it first.".into());
                 }
+                if self.queue.unfinished() > 0 {
+                    return Err(EXPORTING.into());
+                }
                 let maps = self.shared_maps();
                 let deleted = maps.delete_all();
-                (self.maps.kept, self.maps.look, self.maps.confirm) = (None, None, false);
+                (self.maps.kept, self.maps.confirm) = (None, false);
+                self.maps.looks.clear();
                 self.map_redraw();
                 deleted.map_err(|e| format!("Not all analyses could be deleted: {e}"))?;
                 self.notify("The analyses are deleted. Masks that used one select nothing until it is made again.");
@@ -219,7 +232,8 @@ impl SpliceApp {
             clip: id,
             target,
         });
-        (self.maps.said, self.maps.look) = (None, None);
+        self.maps.said = None;
+        self.maps.looks.clear();
         Ok(())
     }
 
@@ -255,7 +269,8 @@ impl SpliceApp {
     /// The end of the one that ran, in words; or why it failed.
     fn map_ended(&mut self, result: Result<Made, String>) -> Option<Result<String, String>> {
         let r = self.maps.running.take()?;
-        (self.maps.look, self.maps.kept) = (None, None);
+        self.maps.kept = None;
+        self.maps.looks.clear();
         self.map_redraw();
         let said = match result {
             Ok(made) if made.stopped => Ok(format!("Stopped: {} frames are kept. It goes on from there.", made.frames)),
@@ -280,33 +295,42 @@ impl SpliceApp {
     pub(crate) fn maps_ready(&mut self, p: &Project, frames: (i64, i64)) -> Result<(), String> {
         let maps = self.shared_maps();
         let find = |m: &Media| self.resolve_media(m)?.original().map(std::path::Path::to_path_buf);
-        maps::check(p, Some(&maps), &find, frames)
+        maps::check_known(p, Some(&maps), &find, frames)
     }
 
-    fn map_look(&mut self, p: &ValidProject, clip: &Clip, target: Target) {
-        let Some(mask) = target.of(clip) else { return };
+    /// How what a mask or window of a clip reads stands.
+    pub fn map_stands(&mut self, clip: &ClipId, target: Target) -> Option<State> {
+        let p = self.doc.project().clone();
+        self.map_look(&p, p.clip(clip)?, target).map(|l| l.state)
+    }
+
+    /// The same for a row. Two rows may be open, a mask's and a window's.
+    fn map_look(&mut self, p: &ValidProject, clip: &Clip, target: Target) -> Option<&Look> {
+        let mask = target.of(clip)?;
         let maps = self.shared_maps();
         let busy = self.maps.running.is_some();
         let grown = || mask.map.as_ref().and_then(|m| maps.state(&m.id));
-        if let Some(l) = self.maps.look.as_mut()
-            && ValidProject::ptr_eq(&l.project, p)
-            && (&l.clip, l.target) == (&clip.id, target)
-        {
-            if busy || l.at.elapsed() < LOOKS {
-                return;
+        self.maps.looks.retain(|l| ValidProject::ptr_eq(&l.project, p));
+        if let Some(n) = self.maps.looks.iter().position(|l| (&l.clip, l.target) == (&clip.id, target)) {
+            let l = &mut self.maps.looks[n];
+            let new = !busy && l.at.elapsed() >= LOOKS && {
+                l.at = Instant::now();
+                grown() != l.grown
+            };
+            if !new {
+                return self.maps.looks.get(n);
             }
-            l.at = Instant::now();
-            if grown() == l.grown {
-                return;
-            }
+            self.maps.looks.remove(n);
         }
+        self.maps.looked += 1;
         let shows = Shows::of(p, &clip.id);
         let file = shows.as_ref().ok().and_then(|(_, m)| self.resolve_media(m)?.original().map(PathBuf::from));
         let file = file.and_then(|f| Content::of(&f).ok());
         let state = maps::state(p, &clip.id, mask, &maps, file.as_ref(), None);
         let (project, id, grown) = (p.clone(), clip.id.clone(), grown());
         let never = shows.err();
-        self.maps.look = Some(Look { project, clip: id, target, grown, at: Instant::now(), state, never });
+        self.maps.looks.push(Look { project, clip: id, target, grown, at: Instant::now(), state, never });
+        self.maps.looks.last()
     }
 
     /// The row of a mask or window (`id`'s, as the project has it) that is made from the picture.
@@ -315,7 +339,7 @@ impl SpliceApp {
         let Some(clip) = p.clip(id).cloned() else { return };
         let Some(mask) = target.of(&clip) else { return };
         let Some(kind) = Kind::of(&mask.shape) else { return };
-        self.map_look(&p, &clip, target);
+        let look = self.map_look(&p, &clip, target).map(|l| (l.state, l.never.clone()));
         let name = name_of(&clip, target);
         let small = |t: String| egui::Label::new(RichText::new(t).small().color(theme::MUTED)).wrap();
         let warn = |t: String| egui::Label::new(RichText::new(t).small().color(theme::WARN)).wrap();
@@ -336,29 +360,27 @@ impl SpliceApp {
                     edits.push(MapEdit::Cancel);
                 }
             });
-        } else if let Some(l) = &self.maps.look {
-            let what = match kind {
-                Kind::Depth => "depth",
-                Kind::Subject => "subject",
+        } else if let Some((state, never)) = look {
+            let what = kind.name();
+            let nothing = "the mask selects nothing";
+            let text = match state {
+                State::Never => never.unwrap_or_default(),
+                State::Whole => String::new(),
+                State::Lacking(n) => {
+                    format!("The {what} is not worked out for {n} frames of the clip: {nothing} there.")
+                }
+                State::Missing => {
+                    format!("The {what} is not worked out yet on this computer: until then {nothing}.")
+                }
+                State::OutOfDate => format!(
+                    "The {what} was worked out before the mask was changed: the monitor shows the old one, and an \
+                     export waits for the new one."
+                ),
+                State::OtherFile => {
+                    format!("The clip shows another file than the {what} was worked out from: {nothing}.")
+                }
             };
-            let (label, text) = match (&l.state, &l.never) {
-                (State::Never, why) => (None, why.clone().unwrap_or_default()),
-                (State::Whole, _) => (None, String::new()),
-                (State::Lacking(n), _) => (
-                    Some("Analyze the rest"),
-                    format!("The {what} is not worked out for {n} frames of the clip: the mask selects nothing there."),
-                ),
-                (State::Missing, _) => (
-                    Some("Analyze"),
-                    format!("The {what} is not worked out yet on this computer: until then the mask selects nothing."),
-                ),
-                (State::OtherFile, _) => (
-                    Some("Analyze"),
-                    format!(
-                        "The clip shows another file than the {what} was worked out from: the mask selects nothing."
-                    ),
-                ),
-            };
+            let label = (!matches!(state, State::Whole | State::Never)).then_some(kind.button());
             if !text.is_empty() {
                 ui.add(warn(text));
             }
@@ -376,6 +398,10 @@ impl SpliceApp {
         }
         if let Some((.., text, bad)) = self.maps.said.as_ref().filter(|s| (&s.0, s.1) == (id, target)) {
             ui.add(if *bad { warn(text.clone()) } else { small(text.clone()) });
+        }
+        // (By their own values: with keyframes they may cross somewhere all the same.)
+        if kind == Kind::Depth && mask.near.unwrap_or(0.0) > mask.far.unwrap_or(100.0) {
+            ui.add(warn("Near is farther away than Far: there is nothing between them to select.".into()));
         }
         self.kept_ui(ui, &mut edits);
         self.pending.extend(edits.into_iter().map(Command::Map));

@@ -1269,7 +1269,7 @@ impl Engine {
         // first, then the target is graded in place.
         if let Some(i) = pending.iter().position(|(l, _)| l.content == Content::Adjustment) {
             let mut rest = pending.split_off(i + 1);
-            let (adj, frame) = pending.pop().expect("found");
+            let (mut adj, frame) = pending.pop().expect("found");
             self.flush(gpu, seq, plan, target, pending, cleared, ow, oh, report)?;
             if !*cleared {
                 self.compositor.compose(gpu, target, &[])?;
@@ -1286,18 +1286,17 @@ impl Engine {
                 lens: None,
                 tracks: Vec::new(),
             });
+            // Its crop and masks are a window in frame coordinates (a power window).
+            let masks = adj.fx.iter().flat_map(|f| f.masks.iter().map(crate::effects::render_mask)).collect();
+            let mut fx = splice_render::LayerFx { masks, ..Default::default() };
+            // (It has no picture of its own: one made from the picture selects nothing.)
+            self.mapped(seq, &mut adj, &frame, Some(&mut fx), report)?;
             let colour = self.colour(seq, &adj, &frame.frame)?;
             if adj.opacity > 0.0 && (colour.is_some() || adj.is_finished()) {
-                // Its crop and masks are a window in frame coordinates (a power window).
-                let masks: Vec<_> = adj
-                    .fx
-                    .as_ref()
-                    .map(|f| f.masks.iter().map(crate::effects::render_mask).collect())
-                    .unwrap_or_default();
                 let windowed = adj.adjusts_in_a_window(colour.as_ref());
                 let window = windowed.then(|| splice_render::AdjustWindow {
                     crop: adj.crop.map(|c| [c.left, c.right, c.top, c.bottom, c.feather]),
-                    masks,
+                    masks: fx.masks,
                     to_frame: output_map(plan.width, plan.height, ow, oh)
                         .inverse()
                         .unwrap_or(splice_render::Affine::IDENTITY),
