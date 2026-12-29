@@ -225,7 +225,10 @@ fn a_mosaic_hides_what_the_map_takes_and_nothing_else() {
                 }
                 let inside = (by > 0.0) != invert;
                 let want = if inside { all[i] } else { none[i] };
-                assert!((p[0] - want[0]).abs() < 3e-3, "{x}, {y}, inverted {invert}: {} for {}", p[0], want[0]);
+                // (The blur is made from what is taken only, and at the line that is not as many
+                // light pixels as dark ones.)
+                let near = if blur > 0.0 { 1e-2 } else { 3e-3 };
+                assert!((p[0] - want[0]).abs() < near, "{x}, {y}, inverted {invert}: {} for {}", p[0], want[0]);
                 assert!((all[i][0] - none[i][0]).abs() > 0.05, "{x}, {y}: hiding changes the picture");
                 seen[usize::from(inside)] += 1;
             }
@@ -242,4 +245,140 @@ fn a_map_that_is_not_there_selects_nothing() {
         let got = ctx.draw(1, |l| l.fx = Some(LayerFx { masks: vec![mask.clone()], ..Default::default() }));
         assert!(got.iter().all(|p| p[3] == 0.0), "{invert}");
     }
+}
+
+/// The middle of a pixel.
+fn middle(i: u32) -> (f64, f64) {
+    (f64::from(i % W) + 0.5, f64::from(i / W) + 0.5)
+}
+
+/// A grey picture by its pixels' places, blurred where `window` takes it.
+fn blurred(ctx: &mut Ctx, of: &dyn Fn(f64, f64) -> u8, window: Option<Mask>, blur: f64) -> Vec<f32> {
+    let luma = (0..W * H).map(|i| of(middle(i).0, middle(i).1)).collect();
+    ctx.frame = Uploader::new().upload(&ctx.gpu, &grey(luma)).unwrap();
+    blurred_frame(ctx, window, blur).iter().map(|p| p[0]).collect()
+}
+
+fn blurred_frame(ctx: &mut Ctx, window: Option<Mask>, blur: f64) -> Vec<[f32; 4]> {
+    let one = Secondary { qualifier: None, window, invert: false, correction: Correction::NEUTRAL, mosaic: 0.0, blur };
+    let secondaries = Some(Arc::new(Secondaries { list: vec![one], ..Default::default() }));
+    let chain = Arc::new(ColourChain { clamp: true, ..Default::default() });
+    ctx.draw(1, |l| l.colour = Some(LayerColour { chain: chain.clone(), mix: 0.0, secondaries: secondaries.clone() }))
+}
+
+/// A map that takes whole pixels.
+fn taking(takes: &dyn Fn(f64, f64) -> bool) -> Option<Mask> {
+    let data: Vec<f32> = (0..W * H).map(|i| f32::from(u8::from(takes(middle(i).0, middle(i).1)))).collect();
+    let shape = MaskShape::Map(Some(Arc::new(Coverage::new(W, H, &data).unwrap())));
+    Some(Mask { shape, opacity: 1.0, ..map(1, 1, 0.0) })
+}
+
+/// The ground behind a bright thing is blurred, and the thing does not glow into it. (The plain
+/// blur is brighter by more than half of white beside it.)
+#[test]
+fn what_a_map_leaves_out_does_not_glow_into_what_it_blurs() {
+    let Some(mut ctx) = ctx() else { return };
+    let away = |x: f64, y: f64| (x - 48.0).hypot(y - 27.0);
+    let thing = |x: f64, y: f64| if away(x, y) < 12.0 { 240 } else { 40 };
+    let ground = |x: f64, y: f64| away(x, y) >= 12.0;
+    let bare = blurred(&mut ctx, &thing, None, 0.0);
+    for blur in [0.02, 0.08, 0.2] {
+        let all = blurred(&mut ctx, &thing, None, blur);
+        let got = blurred(&mut ctx, &thing, taking(&ground), blur);
+        let (mut glow, mut plain) = (0.0f32, 0.0f32);
+        for i in 0..W * H {
+            let (x, y) = middle(i);
+            let i = i as usize;
+            if ground(x, y) {
+                (glow, plain) = (glow.max((got[i] - bare[0]).abs()), plain.max(all[i] - bare[0]));
+            } else {
+                assert_eq!(got[i], bare[i], "{x}, {y}: the thing itself");
+            }
+        }
+        assert!(plain > 0.4, "{blur}: {plain}");
+        assert!(glow < 0.01, "{blur}: brighter by {glow} beside it");
+    }
+}
+
+/// A drawn window's blur is the plain one, to the bit.
+#[test]
+fn a_drawn_window_blurs_as_if_everything_were_blurred() {
+    let Some(mut ctx) = ctx() else { return };
+    let side = |x: f64, _: f64| if x < 40.0 { 240 } else { 40 };
+    let all = blurred(&mut ctx, &side, None, 0.08);
+    let w = f64::from(W);
+    let window =
+        Mask { shape: MaskShape::Rectangle, x: 44.0 / w, y: 0.5, w: 40.0 / w, h: 1.0, opacity: 1.0, ..map(1, 1, 0.0) };
+    let got = blurred(&mut ctx, &side, Some(window), 0.08);
+    let bare = blurred(&mut ctx, &side, None, 0.0);
+    let mut seen = 0;
+    for i in 0..W * H {
+        let (x, _) = middle(i);
+        if (x - 44.0).abs() < 19.0 {
+            assert_eq!(got[i as usize], all[i as usize], "{:?}", middle(i));
+            seen += 1;
+        } else if (x - 44.0).abs() > 21.0 {
+            assert_eq!(got[i as usize], bare[i as usize], "{:?}", middle(i));
+        }
+    }
+    assert!(seen > 1500, "{seen}");
+}
+
+/// Fine writing in what a map hides is gone, however little it takes; and where it takes next to
+/// nothing, what is there is mixed with what is round it, as ever.
+#[test]
+fn what_a_map_hides_is_hidden_however_small_it_is() {
+    let Some(mut ctx) = ctx() else { return };
+    let away = |x: f64, y: f64| (x - 48.0).hypot(y - 27.0);
+    let parts: [&dyn Fn(f64, f64) -> bool; 6] = [
+        &|x, _| x < 48.0,
+        &|x, _| (x - 48.0).abs() < 4.0,
+        &|x, _| (x - 48.0).abs() < 2.0,
+        &|_, y| (y - 27.0).abs() < 1.0,
+        &|x, y| away(x, y) < 6.0,
+        &|x, y| away(x, y) < 3.0,
+    ];
+    // (The picture goes on past its border with its last pixels: writing there is not mixed.)
+    let inner = |i: &u32| (14..W - 14).contains(&(i % W)) && (14..H - 14).contains(&(i / W));
+    for (n, takes) in parts.into_iter().enumerate() {
+        for wave in [2.0, 4.0, 8.0] {
+            let writing = |other: bool| {
+                let on = move |v: f64| (v / wave * std::f64::consts::TAU).sin() > 0.0;
+                move |x: f64, y: f64| if (on(x) != on(y)) != other { 220 } else { 60 }
+            };
+            let a = blurred(&mut ctx, &writing(false), taking(takes), 0.08);
+            let b = blurred(&mut ctx, &writing(true), taking(takes), 0.08);
+            let hidden = (0..W * H).filter(inner).filter(|i| takes(middle(*i).0, middle(*i).1));
+            let left = hidden.map(|i| (a[i as usize] - b[i as usize]).abs()).fold(0.0, f32::max);
+            assert!(left < 0.06, "part {n}, {wave} pixels: {left} of 0.73 are left");
+        }
+    }
+    let dot = |x: f64, y: f64| if away(x, y) < 1.6 { 240 } else { 40 };
+    let all = blurred(&mut ctx, &dot, None, 0.08);
+    let got = blurred(&mut ctx, &dot, taking(&|x, y| away(x, y) < 1.6), 0.08);
+    let at = (27 * W + 48) as usize;
+    assert!((got[at] - all[at]).abs() < 1e-3, "a dot does not keep its colour: {} for {}", got[at], all[at]);
+}
+
+/// A picture that is transparent in part keeps the blurred shape it had.
+#[test]
+fn a_maps_blur_leaves_the_pictures_own_transparency() {
+    let Some(mut ctx) = ctx() else { return };
+    let plane = |data: Vec<u8>| Plane { data, width: W, height: H, row_bytes: W as usize };
+    let flat = |v| plane(vec![v; (W * H) as usize]);
+    let alpha = plane((0..W * H).map(|i| if i / W < 27 { 255 } else { 0 }).collect());
+    let raw = RawColor { space: 1, range: 1, primaries: 1, trc: 1, chroma_location: 1 };
+    let info = ColorInfo::from_raw(raw, false, false, 1080);
+    let planes = vec![flat(180), flat(128), flat(128), alpha];
+    let frame = VideoFrame::from_planes(W, H, layout_of(Pixel::YUVA444P).unwrap(), planes, info);
+    ctx.frame = Uploader::new().upload(&ctx.gpu, &frame).unwrap();
+    let all = blurred_frame(&mut ctx, None, 0.08);
+    let got = blurred_frame(&mut ctx, taking(&|x, _| x < 48.0), 0.08);
+    let mut soft = 0;
+    for i in (0..W * H).filter(|i| i % W < 48) {
+        let (a, b) = (all[i as usize], got[i as usize]);
+        assert!((0..4).all(|c| (a[c] - b[c]).abs() < 3e-3), "{:?}: {b:?} for {a:?}", middle(i));
+        soft += u32::from(b[3] > 0.1 && b[3] < 0.9);
+    }
+    assert!(soft > 200, "{soft}");
 }

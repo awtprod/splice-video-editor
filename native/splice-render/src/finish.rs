@@ -26,6 +26,15 @@
 //! into what is left. Colours are premultiplied, so a transparent part has no colour to give.
 //! Sizes are fractions of the picture's height, whatever its resolution.
 //!
+//! **What a map leaves out.** A window worked out of the picture ([`crate::maps`]) follows the
+//! edge of a thing, and most often it is the ground behind it that is blurred: the plain blur of the
+//! picture has the thing's own light in it, which then glows round it. For these windows the blur is
+//! the mean of what the selection takes only ([`Pass::Join`]): the picture times the selection and
+//! the selection, blurred alike, one by the other, so it is as smooth as the plain blur. It costs a
+//! second blur. A drawn window's blur stays the plain one. So does a mosaic, which has the
+//! same fault in the squares that the edge goes through: the mean of a part of a square is that of
+//! a smaller square, and would hide less.
+//!
 //! **Large blurs** are made on a picture halved until the blur is a few of its pixels wide, by
 //! kernels whose spreads add up to the one asked for: halving by `1 3 3 1`, a Gaussian, and a cubic
 //! B-spline back up.
@@ -51,7 +60,7 @@ use crate::composite::{Affine, BlendSpace, ComposeSettings, Rect, SignalCurve};
 use crate::convert::Linearize;
 use crate::looks::{Glow, Shadow, Vignette};
 use crate::pipelines::{Held, Want};
-use crate::secondary::{Correction, Secondaries};
+use crate::secondary::{Correction, Secondaries, Secondary};
 use crate::{Error, Gpu, Result};
 
 /// Blurs a picture (standard deviations, fractions of its height).
@@ -161,6 +170,8 @@ pub(crate) struct Hide {
     pub at: usize,
     pub mosaic: f64,
     pub blur: f64,
+    /// Its window is made from the picture: what is left out then does not mix into what is hidden.
+    pub map: bool,
 }
 
 /// What a layer's corrections hide.
@@ -168,7 +179,8 @@ pub(crate) fn hides(colour: Option<&LayerColour>) -> Vec<Hide> {
     let list = colour.and_then(|c| c.secondaries.as_deref()).map_or(&[][..], |s| &s.list);
     let list = &list[..list.len().min(crate::secondary::MAX_SECONDARIES)];
     let all = list.iter().enumerate();
-    all.filter(|(_, s)| s.hides()).map(|(at, s)| Hide { at, mosaic: s.mosaic, blur: s.blur }).collect()
+    let map = |s: &Secondary| s.window.as_ref().is_some_and(crate::maps::is);
+    all.filter(|(_, s)| s.hides()).map(|(at, s)| Hide { at, mosaic: s.mosaic, blur: s.blur, map: map(s) }).collect()
 }
 
 /// What is to be done before a layer can be drawn (`None`: nothing, it is drawn as it is).
@@ -220,6 +232,9 @@ impl<'a> Work<'a> {
         if self.hides.iter().any(|h| h.mosaic > 0.0) {
             let mix = Pass::Mix { cells: true, matte: true };
             all.extend([Pass::Cells(Take::Light), Pass::Cells(Take::Plain), mix]);
+        }
+        if self.hides.iter().any(|h| h.map && seen(h.blur)) {
+            all.extend([Pass::Sum(Take::Taken), Pass::Join]);
         }
         if self.finish.mosaic > 0.0 {
             let mix = Pass::Mix { cells: true, matte: false };
@@ -484,6 +499,8 @@ pub(crate) enum Pass {
         cells: bool,
         matte: bool,
     },
+    /// The mean of what a selection takes, where it takes enough, for the mean of everything.
+    Join,
     Sharpen,
     /// Blurred light added to the picture ([`crate::looks`]).
     Glow,
@@ -499,6 +516,8 @@ pub(crate) enum Take {
     Plain,
     /// Code values as light.
     Light,
+    /// Code values as light, each as much as the selection takes of it.
+    Taken,
     /// Code values as their luma's signal (in red).
     Luma,
     /// The light of what is brighter than the threshold (`p.b.x`).
@@ -710,7 +729,7 @@ impl Finisher {
             }
             if h.blur > 0.0 {
                 let s = (h.blur.min(MAX_BLUR) * unit.0, h.blur.min(MAX_BLUR) * unit.1);
-                if let Some(soft) = job.softened(calm.as_ref().unwrap_or(&now), s)? {
+                if let Some(soft) = job.softened(calm.as_ref().unwrap_or(&now), s, matte.filter(|_| h.map))? {
                     calm = job.kept(calm, later);
                     (now, calm) = job.over(now, calm, soft, matte)?;
                 }
@@ -723,7 +742,7 @@ impl Finisher {
         }
         if let Some(b) = work.finish.blur {
             let s = (b.across.min(MAX_BLUR) * unit.0, b.up.min(MAX_BLUR) * unit.1);
-            if let Some(soft) = job.softened(calm.as_ref().filter(|_| blurs_calm).unwrap_or(&now), s)? {
+            if let Some(soft) = job.softened(calm.as_ref().filter(|_| blurs_calm).unwrap_or(&now), s, None)? {
                 calm = job.kept(calm, glows_calm);
                 (now, calm) = job.over(now, calm, soft, None)?;
             }
@@ -757,7 +776,7 @@ impl Finisher {
         let (times, pad) = shadow.plan();
         let mut job = Job { of: self, gpu, encoder, code };
         let s = shadow.blur / f64::from(times);
-        let (soft, factor) = job.blurred(&shape, (s, s), Take::Plain, 0.0)?;
+        let (soft, factor) = job.blurred(&shape, (s, s), Take::Plain, 0.0, None)?;
         let mut p: Params = bytemuck::Zeroable::zeroed();
         p.a[0] = pad as i32;
         p.b = [factor[0] as f32, factor[1] as f32, 0.0, 0.0];
@@ -771,6 +790,9 @@ impl Finisher {
         Ok(made)
     }
 }
+
+/// A selection: the picture it is in, and which of its four.
+type Matte<'a> = (&'a wgpu::Texture, usize);
 
 /// A blurred picture or a mosaic, in light, and where it is in the full one.
 struct Soft {
@@ -843,13 +865,15 @@ impl Job<'_> {
         Ok(into)
     }
 
-    /// `texture` blurred by standard deviations `s` (pixels), reduced: with how far.
+    /// `texture` blurred by standard deviations `s` (pixels), reduced: with how far. `matte`: what
+    /// [`Take::Taken`] weighs by.
     fn blurred(
         &mut self,
         texture: &wgpu::Texture,
         s: (f64, f64),
         take: Take,
         threshold: f64,
+        matte: Option<Matte<'_>>,
     ) -> Result<(wgpu::Texture, [u32; 2])> {
         let mut take = take;
         let mut now: Option<wgpu::Texture> = None;
@@ -885,10 +909,11 @@ impl Job<'_> {
                 (-r..=r).map(|i| half[i.unsigned_abs() as usize]).collect()
             };
             p.b[0] = threshold as f32;
+            p.b[2] = matte.map_or(0.0, |m| m.1 as f32);
             for (i, w) in weights.iter().enumerate() {
                 p.w[i / 4][i % 4] = *w as f32;
             }
-            let made = self.pass(Pass::Sum(take), (size[0], size[1]), [src; 3], &p)?;
+            let made = self.pass(Pass::Sum(take), (size[0], size[1]), [src, src, matte.map_or(src, |m| m.0)], &p)?;
             take = Take::Plain;
             if let Some(t) = from {
                 self.of.give(t);
@@ -922,12 +947,27 @@ impl Job<'_> {
         Ok(made)
     }
 
-    /// `picture` blurred by `s` pixels (`None`: too little to see).
-    fn softened(&mut self, picture: &wgpu::Texture, s: (f64, f64)) -> Result<Option<Soft>> {
+    /// `all` with the colours of `taken`, which is the same gathered from what a selection takes:
+    /// what is left out does not bleed into what is hidden. Both are given back.
+    fn joined(&mut self, all: wgpu::Texture, taken: wgpu::Texture) -> Result<wgpu::Texture> {
+        let none: Params = bytemuck::Zeroable::zeroed();
+        let made = self.pass(Pass::Join, (all.width(), all.height()), [&all, &taken, &all], &none)?;
+        self.of.give(all);
+        self.of.give(taken);
+        Ok(made)
+    }
+
+    /// `picture` blurred by `s` pixels (`None`: too little to see); `taken`: of what this takes,
+    /// where that is enough.
+    fn softened(&mut self, picture: &wgpu::Texture, s: (f64, f64), taken: Option<Matte<'_>>) -> Result<Option<Soft>> {
         if s.0 <= LEAST && s.1 <= LEAST {
             return Ok(None);
         }
-        let (texture, factor) = self.blurred(picture, s, Take::Light, 0.0)?;
+        let (mut texture, factor) = self.blurred(picture, s, Take::Light, 0.0, None)?;
+        if taken.is_some() {
+            let own = self.blurred(picture, s, Take::Taken, 0.0, taken)?.0;
+            texture = self.joined(texture, own)?;
+        }
         let mut p: Params = bytemuck::Zeroable::zeroed();
         p.b = [factor[0] as f32, factor[1] as f32, 0.0, 0.0];
         p.c = margins(factor);
@@ -973,7 +1013,7 @@ impl Job<'_> {
         now: wgpu::Texture,
         calm: Option<wgpu::Texture>,
         soft: Soft,
-        matte: Option<(&wgpu::Texture, usize)>,
+        matte: Option<Matte<'_>>,
     ) -> Result<(wgpu::Texture, Option<wgpu::Texture>)> {
         let mut p = soft.p;
         p.b[2] = matte.map_or(0.0, |m| m.1 as f32);
@@ -1000,7 +1040,7 @@ impl Job<'_> {
         if s.0 <= LEAST && s.1 <= LEAST {
             return Ok(now);
         }
-        let (light, factor) = self.blurred(from.unwrap_or(&now), s, Take::Bright, g.threshold)?;
+        let (light, factor) = self.blurred(from.unwrap_or(&now), s, Take::Bright, g.threshold, None)?;
         let mut p: Params = bytemuck::Zeroable::zeroed();
         p.b = [factor[0] as f32, factor[1] as f32, g.amount as f32, 0.0];
         p.c = margins(factor);
@@ -1017,7 +1057,7 @@ impl Job<'_> {
         if r.0 <= LEAST && r.1 <= LEAST {
             return Ok(None);
         }
-        let (soft, factor) = self.blurred(picture, r, Take::Luma, 0.0)?;
+        let (soft, factor) = self.blurred(picture, r, Take::Luma, 0.0, None)?;
         let mut p: Params = bytemuck::Zeroable::zeroed();
         p.b = [factor[0] as f32, factor[1] as f32, s.amount as f32, s.threshold.max(0.0) as f32];
         p.c = margins(factor);
@@ -1086,10 +1126,12 @@ fn beside(at: vec2<f32>) -> vec2<i32> {{ return vec2<i32>(at) * vec2<i32>(p.a.w,
 "#,
         TAPS / 4
     );
+    let much =
+        "clamp(dot(textureLoad(matte, at, 0), vec4<f32>(vec4<f32>(p.b.z) == vec4<f32>(0.0, 1.0, 2.0, 3.0))), 0.0, 1.0)";
     let take = |t: Take| {
         let body = match t {
             Take::Plain => "return v;",
-            Take::Light => {
+            Take::Light | Take::Taken => {
                 "if (v.a <= 0.0) { return vec4<f32>(0.0); } return vec4<f32>(fin_light(v.rgb / v.a) * v.a, v.a);"
             }
             Take::Bright => {
@@ -1099,7 +1141,10 @@ fn beside(at: vec2<f32>) -> vec2<i32> {{ return vec2<i32>(at) * vec2<i32>(p.a.w,
                 "if (v.a <= 0.0) { return vec4<f32>(0.0); } return vec4<f32>(fin_luma(fin_sig(v.rgb / v.a)) * v.a, 0.0, 0.0, v.a);"
             }
         };
-        format!("fn fin_take(v: vec4<f32>) -> vec4<f32> {{ {body} }}\n")
+        let share = if t == Take::Taken { format!(" * {much}") } else { String::new() };
+        format!(
+            "fn fin_take(v: vec4<f32>) -> vec4<f32> {{ {body} }}\nfn fin_at(at: vec2<i32>) -> vec4<f32> {{ return fin_take(textureLoad(src, at, 0)){share}; }}\n"
+        )
     };
     match pass {
         Pass::Sum(t) => {
@@ -1112,7 +1157,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let last = dot(vec2<i32>(textureDimensions(src)), along()) - 1;
     var sum = vec4<f32>(0.0);
     for (var i = 0; i < p.a.z; i = i + 1) {
-        sum = sum + fin_take(textureLoad(src, beside(pos.xy) + along() * clamp(first + i, 0, last), 0)) * p.w[i / 4][i % 4];
+        sum = sum + fin_at(beside(pos.xy) + along() * clamp(first + i, 0, last)) * p.w[i / 4][i % 4];
     }
     return sum;
 }
@@ -1134,12 +1179,12 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     for (var i = i32(floor(from_)); i < min(i32(ceil(to)), n); i = i + 1) {
         let part = min(to, f32(i + 1)) - max(from_, f32(i));
         if (part > 0.0) {
-            sum = sum + fin_take(textureLoad(src, beside(pos.xy) + along() * i, 0)) * part;
+            sum = sum + fin_at(beside(pos.xy) + along() * i) * part;
             all = all + part;
         }
     }
     if (all <= 0.0) {
-        return fin_take(textureLoad(src, beside(pos.xy) + along() * clamp(i32(from_), 0, n - 1), 0));
+        return fin_at(beside(pos.xy) + along() * clamp(i32(from_), 0, n - 1));
     }
     return sum / all;
 }
@@ -1156,9 +1201,9 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 "fin_up(pos.xy)"
             };
             let much = if matte {
-                "    let m = clamp(dot(textureLoad(matte, at, 0), vec4<f32>(vec4<f32>(p.b.z) == vec4<f32>(0.0, 1.0, 2.0, 3.0))), 0.0, 1.0);\n    if (m <= 0.0) { return was; }\n"
+                format!("    let m = {much};\n    if (m <= 0.0) {{ return was; }}\n")
             } else {
-                "    let m = 1.0;\n"
+                "    let m = 1.0;\n".to_string()
             };
             let _ = write!(
                 s,
@@ -1178,6 +1223,20 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{
 "#
             );
         }
+        Pass::Join => s.push_str(
+            r#"
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let all = textureLoad(src, vec2<i32>(pos.xy), 0);
+    let taken = textureLoad(full, vec2<i32>(pos.xy), 0);
+    // Where the selection takes less than a tenth of what is round a place, its mean would be a few
+    // pixels' own colour, which is what is to be hidden: there it is everything's.
+    if (taken.a <= 0.1 * all.a) { return all; }
+    let t = smoothstep(0.1, 0.25, taken.a / all.a);
+    return vec4<f32>(mix(all.rgb / all.a, taken.rgb / taken.a, t) * all.a, all.a);
+}
+"#,
+        ),
         Pass::Glow => {
             s.push_str(UP);
             s.push_str(crate::looks::GLOW);

@@ -45,7 +45,7 @@ What to expect:
 - **It takes room.** About 120 to 280 KB a frame (wide pictures take most), so 200 to 400 MB for a minute of film, beside Splice's settings and not in the project. The row under the mask says how much there is and deletes it.
 - **Distances are relative.** They are good for telling things apart in a shot, not for metres. 0 to 100 is the depth at the shot's beginning; something that comes much nearer later goes below 0 and is still taken by an open near end. After a cut inside a clip the scale begins anew.
 - **The floor is as far away as the feet on it.** A mask for a person takes the strip of floor they stand on too, and whoever stands beside them.
-- **A blurred background has a faint glow round the person.** The blur mixes a little of them into what is behind. It grows with the blur; 1 to 2 % looks natural. There is no blur that grows with the distance yet.
+- **A blurred background is made from the background only**, so the person does not glow into it. Where next to nothing of the background is round a place (a gap between an arm and the body that is much narrower than the blur) a little of them is still mixed in. A mosaic does mix them in, in the squares their edge goes through. There is no blur that grows with the distance yet.
 - Glass, mirrors, screens, smoke, hair and thin wires are often wrong. In a scene with known distances the numbers held to 0.7 % of the depth over two seconds, and at edges within three samples of a jump to 4 %.
 - The model looks at each frame by itself, and its numbers jump. Splice holds them steady along the motion: what was left of the flicker is less than a quarter in that scene, and half in a real shot.
 

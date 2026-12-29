@@ -160,7 +160,7 @@ fn variants(gpu: &Gpu) -> Vec<(String, Variant)> {
     for s in settings() {
         let code = Code::of(&s);
         let of = format!("{:?} {:?} {:?} {:?}", s.signal, s.blend_space, s.linearize, s.target_primaries);
-        for take in [Take::Plain, Take::Light, Take::Luma, Take::Bright] {
+        for take in [Take::Plain, Take::Light, Take::Taken, Take::Luma, Take::Bright] {
             all.push((format!("sum {take:?}, {of}"), Variant::Pass(Pass::Sum(take), code)));
         }
         for take in [Take::Plain, Take::Light] {
@@ -169,7 +169,7 @@ fn variants(gpu: &Gpu) -> Vec<(String, Variant)> {
         for (cells, matte) in [(false, false), (false, true), (true, false), (true, true)] {
             all.push((format!("mix {cells} {matte}, {of}"), Variant::Pass(Pass::Mix { cells, matte }, code)));
         }
-        for pass in [Pass::Sharpen, Pass::Glow, Pass::Shade { own: false }, Pass::Shade { own: true }] {
+        for pass in [Pass::Join, Pass::Sharpen, Pass::Glow, Pass::Shade { own: false }, Pass::Shade { own: true }] {
             all.push((format!("{pass:?}, {of}"), Variant::Pass(pass, code)));
         }
         all.push((format!("adjust finished, {of}"), Variant::AdjustFinished(code)));

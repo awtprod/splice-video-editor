@@ -14,9 +14,12 @@ use splice_engine::maps::{
 };
 use splice_engine::stabilize::{self, FileIdentity, Motion, Store};
 use splice_engine::track::Go;
-use splice_engine::{Engine, EngineOptions, ExportOptions, NoticeKind, Strictness};
-use splice_model::Project;
-use splice_render::Gpu;
+use splice_engine::{
+    Engine, EngineError, EngineOptions, ExportOptions, NoticeKind, SequenceId, Shape, Strictness, Walk,
+};
+use splice_media::{HwPreference, VideoDecoder, VideoOptions};
+use splice_model::{Project, Time, ValidProject};
+use splice_render::{Compositor, Gpu};
 use splice_testmedia::{self as tm, Moving, moving};
 
 const W: usize = 320;
@@ -1029,4 +1032,53 @@ fn an_export_needs_to_know_whose_file_it_is() {
         assert!(e.contains("cannot be read"), "{e}");
     }
     assert_eq!(maps::check(&p, Some(&f.maps), &|_| Some(f.path.clone()), (0, 48), &|| true).map(|_| ()), Ok(()));
+}
+
+/// The background is blurred and the disc before it does not glow into it, by either kind, in the
+/// monitor and in the export; and what draws that is made ahead of it.
+#[test]
+fn a_blurred_background_has_no_glow_round_the_thing() {
+    let Some(gpu) = common::gpu() else { return };
+    let film = Film::new("maps-glow");
+    let looks = |kind, blur: f64| {
+        let mut w = window(film.mask(kind), json!({"blur": blur}));
+        w["color"]["secondaries"][0]["invert"] = json!(true);
+        film.project(w)
+    };
+    // (First: what is drawn later makes the same pipelines.)
+    let mut e = film.engine(&gpu);
+    e.set_waits(false);
+    let p = ValidProject::check(looks(Kind::Subject, 5.0)).unwrap();
+    let options = VideoOptions { hw: HwPreference::Software, ..Default::default() };
+    let frame = VideoDecoder::open(&film.path, &options).unwrap().seek_frame(0).unwrap();
+    e.know(&film.path, Shape::of(&frame));
+    let mut walk = Walk::default();
+    walk.follow(&p, Time::ZERO, ((W as u32, H as u32), 0));
+    while walk.step(&mut e, &gpu) {}
+    let since = std::time::Instant::now();
+    while gpu.pipelines().1 > 0 {
+        assert!(since.elapsed().as_secs() < 240, "pipelines are not made");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let into = Compositor::target(&gpu, W as u32, H as u32).unwrap();
+    let drawn = e.render(&gpu, &p, &SequenceId::Main, p.frame_rate.frames(6), &into);
+    assert!(!matches!(drawn, Err(EngineError::Preparing)), "a frame waits for a pipeline");
+    drawn.expect("draws");
+
+    // The redness of the ground some pixels from the disc.
+    let red = |px: &Px, n: i64, far: std::ops::Range<f64>| {
+        let at = thing(n as f64);
+        let away = |i: usize| ((i % W) as f64 - at[0]).hypot((i / W) as f64 - at[1]) - RADIUS;
+        let ring: Vec<_> = (0..px.len()).filter(|i| far.contains(&away(*i))).map(|i| px[i]).collect();
+        ring.iter().map(|p| p[0] / p[2]).sum::<f32>() / ring.len() as f32
+    };
+    for kind in [Kind::Subject, Kind::Depth] {
+        let mut e = film.engine(&gpu);
+        for n in [6, 30] {
+            let px = draw(&mut e, &gpu, &looks(kind, 5.0), n);
+            let (beside, far) = (red(&px, n, 4.0..10.0), red(&px, n, 40.0..60.0));
+            // (A quarter more with the plain blur.)
+            assert!((beside - far).abs() < 0.05, "{kind:?}, frame {n}: {beside} beside it, {far} away from it");
+        }
+    }
 }
