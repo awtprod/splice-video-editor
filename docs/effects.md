@@ -36,7 +36,7 @@ Any animated property (opacity, transform, volume, grade keyframes, crop, masks 
 Click a person or a thing, and Splice outlines it and follows it through the clip.
 
 - Start it with **Magic mask…** in a clip's menu, **+ Magic mask** under Masks, or **Magic mask** as the window of a colour correction. The first time it asks for the model "Subject" (65 MB, fetched once).
-- **Click** what to keep and **Alt-click** what to leave out, on any frame; the monitor shows what is taken in red. One mask can take up to 4 things: choose which one your clicks are for. *Take back* forgets the last click, *Start over* all of them.
+- **Click** what to keep and **Alt-click** what to leave out, on any frame; the monitor shows what is taken in red. One mask can take up to 4 things: choose which one your clicks are for. The outline is usually there within a second. If it takes too little (an eye instead of the head), click a part it misses. *Take back* forgets the last click, *Start over* all of them.
 - **Follow through the clip** works from the clicked frames in both directions. You can go on working, stop it, and go on later. Where it goes wrong, click on that frame and follow again: only the frames your click changes are worked out again.
 - A thing that is hidden is not drawn, and it is looked for again when it comes back. Look at the frames where that happens.
 - Then: the background is cut away, or press **Blur background**, **Hide background** (a mosaic), **Grade background** or **Grade this**. Feather, expansion, invert and opacity work as on every mask.
