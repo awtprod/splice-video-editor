@@ -209,6 +209,9 @@ fn show(app: &mut SpliceApp, a: &Value) -> Result<Did, String> {
         false => None,
     };
     let frame_of = if a["match_frame"].is_string() { Some(clip_of(&p, &a["match_frame"])?) } else { None };
+    if frame_of.as_ref().and_then(|id| p.clip(id)).is_some_and(|c| c.media_id.is_none()) {
+        return Err("Titles have no source.".into());
+    }
     let marks = !a["source_in"].is_null() || !a["source_out"].is_null();
     if marks && source.is_none() && app.source.media.is_none() {
         return Err("Name the clip in source too: none is open in the source monitor.".into());

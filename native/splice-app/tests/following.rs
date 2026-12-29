@@ -582,7 +582,9 @@ fn what_stands_still_for_longer_is_said_and_what_only_moves_is_not() {
     assert!(said.len() == 1 && said[0].contains(" and once more: "), "{said:?}");
     // The third hole grows: the first two, which are named, are as they were.
     let longer = cut(&holes, &[(40, 43)], false);
-    assert_eq!(left_behind(&holes, &longer), said);
+    let more = left_behind(&holes, &longer);
+    let grown = format!("from {} to {}", holes.timecode().label(secs(35)), holes.timecode().label(secs(43)));
+    assert!(more.len() == 1 && more[0].contains(&grown) && !more[0].contains("once more"), "{more:?}");
     // All of it five seconds earlier.
     let mut open = holes.to_project();
     open.track_state = Default::default();
@@ -590,6 +592,15 @@ fn what_stands_still_for_longer_is_said_and_what_only_moves_is_not() {
     let earlier = cut(&open, &[(2, 7)], true);
     assert_eq!(earlier.clip("t").unwrap().start, secs(5));
     assert_eq!(left_behind(&open, &earlier), Vec::<String>::new());
+    // Moved off the film at one end by less than it hung over at the other.
+    let hangs = cut(&start, &[(40, 50)], false);
+    let mut moved = hangs.to_project();
+    let title = moved.clips.position("t").unwrap();
+    moved.clips.make_mut(title).start = secs(5);
+    let moved = ValidProject::check(moved).unwrap();
+    let said = left_behind(&hangs, &moved);
+    let head = format!("from {} to {}", start.timecode().label(secs(5)), start.timecode().label(secs(10)));
+    assert!(said.len() == 1 && said[0].contains(&head), "{said:?}");
     // Nothing left to follow.
     let gone = cut(&holes, &[(10, 50)], false);
     let said = left_behind(&holes, &gone);

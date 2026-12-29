@@ -1238,5 +1238,21 @@ fn what_was_left_from_last_time_is_not_another_programs() {
     // (Without a number it is about the others, of which there are none.)
     let e = one(&mut app, &a, "render_queue", json!({ "action": "remove" })).unwrap_err();
     assert!(!e.contains("only the user"), "{e}");
+    // Beside them, one of its own.
+    app.run(Command::Open(dir.join("last week.splice"))).unwrap();
+    common::settle(&mut app);
+    one(&mut app, &a, "get_project", json!({})).unwrap();
+    one(&mut app, &a, "export_video", json!({ "path": dir.join("mine.mov") })).unwrap();
+    let mine = app.queue.jobs.last().unwrap().id;
+    for action in ["cancel", "remove"] {
+        let until = Instant::now() + SOON;
+        while action == "remove" && app.queue.jobs.iter().any(|j| matches!(j.state, splice_app::queue::State::Running))
+        {
+            assert!(Instant::now() < until, "it does not stop");
+            unseen(&mut app, false);
+        }
+        one(&mut app, &a, "render_queue", json!({ "action": action, "export": mine })).unwrap();
+    }
+    assert!(app.queue.jobs.len() == 2 && app.queue.from_before() == 2, "{}", app.queue.jobs.len());
     let _ = std::fs::remove_dir_all(&dir);
 }

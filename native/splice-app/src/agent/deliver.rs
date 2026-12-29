@@ -360,6 +360,14 @@ fn meant_of(app: &SpliceApp, a: &Value) -> Vec<u64> {
     jobs.filter(|j| fits(action, &j.state, id.is_some())).take(AT_ONCE).map(|j| j.id).collect()
 }
 
+/// The exports a call is about and, of one it takes off the list, whether it is not made then: what
+/// the question says of them.
+pub(super) fn exports_named(app: &SpliceApp, a: &Value) -> Vec<(u64, bool)> {
+    let lost = |s: &State| a["action"] == "remove" && matches!(s, State::Waiting | State::Failed(..) | State::Kept);
+    let state = |id: u64| app.queue.jobs.iter().find(|j| j.id == id).map(|j| (id, lost(&j.state)));
+    meant_of(app, a).into_iter().filter_map(state).collect()
+}
+
 /// Whether a call is about an export left from last time, which nobody has asked for since: the
 /// user is asked, whatever they said about changes.
 pub(crate) fn about_kept(app: &SpliceApp, a: &Value) -> bool {

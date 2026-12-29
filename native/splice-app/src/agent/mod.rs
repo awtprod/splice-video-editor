@@ -157,6 +157,8 @@ struct Planned {
     /// It would take back what the request did not make, or is one of [`tools::always_asked`]:
     /// asked about whatever the user said.
     beyond: bool,
+    /// Of a call about the render queue, the exports that its question names.
+    exports: Vec<(u64, bool)>,
 }
 
 /// What a call waits for.
@@ -185,9 +187,18 @@ struct Round {
     free: bool,
     /// The project ([`splice_model::edit::session::Editor::state`]) the user is asked about.
     state: Arc<()>,
+    /// The exports that calls of this answer added or changed: a later one may be about them.
+    own: Vec<u64>,
 }
 
 impl Round {
+    /// Whether a call about the render queue is only about what its question named, or this answer made.
+    fn only_named(&self, app: &SpliceApp, p: &Planned) -> bool {
+        let Ok((t, a)) = &p.call else { return true };
+        t.name != "render_queue"
+            || deliver::exports_named(app, a).iter().all(|n| p.exports.contains(n) || self.own.contains(&n.0))
+    }
+
     /// Whether the user is asked about this one.
     fn asks_about(&self, p: &Planned) -> bool {
         let Ok((tool, _)) = &p.call else { return false };
@@ -410,6 +421,9 @@ impl Agent {
         }
     }
 }
+
+const OTHER_EXPORTS: &str = "The render queue changed while this waited for the user, so it was not done. Read how the \
+                             exports are now (get_project), and name the one that is meant.";
 
 /// What is said while the system's keychain is asked, which can take a while, and once that is too
 /// long.
@@ -792,24 +806,17 @@ impl SpliceApp {
         let from = r.answers.len();
         let shown: Vec<usize> = (from..r.calls.len()).filter(|i| r.asks_about(&r.calls[*i])).collect();
         r.asks = false;
-        // (The exports it named may have ended meanwhile, and others come that it does not name.)
-        let queued = shown.iter().filter_map(|i| Some((r.calls[*i].entry, r.calls[*i].call.as_ref().ok()?)));
-        let queued: Vec<(usize, Value)> =
-            queued.filter(|(_, (t, _))| t.name == "render_queue").map(|(e, (_, a))| (e, a.clone())).collect();
         if make && self.agent.open != open {
             return self.other_sequence();
         }
-        let others = queued.iter().any(|(entry, a)| {
-            let now = deliver::queue_question(self, a);
-            now.is_some_and(|now| !matches!(&self.agent.log[*entry], Entry::Did { says, .. } if *says == now))
-        });
+        let Phase::Round(r) = &self.agent.phase else { return };
+        let others = shown.iter().any(|i| !r.only_named(self, &r.calls[*i]));
         let Phase::Round(r) = &mut self.agent.phase else { return };
         let edits = shown.iter().any(|i| !r.calls[*i].asks_files);
         let stale = edits && !Arc::ptr_eq(&r.state, self.doc.editor.state());
         if make && others {
             let Phase::Round(r) = std::mem::take(&mut self.agent.phase) else { return };
-            let why = "The render queue changed while this waited for the user, so it was not done. \
-                       Read how the exports are now (get_project), and name the one that is meant.";
+            let why = OTHER_EXPORTS;
             self.close_round(r, why, Step::Skipped);
             self.agent.note("The render queue changed meanwhile: it looks again first.", false);
             return self.ask_assistant();
@@ -1107,10 +1114,23 @@ impl SpliceApp {
                 Err(_) => Touches::Nothing,
             };
             let entry = self.agent.log.len() - 1;
-            out.push(Planned { id: c.id, call, entry, allowed: false, files, asks_files: false, beyond: false });
+            let exports = match &call {
+                Ok((t, a)) if t.name == "render_queue" => deliver::exports_named(self, a),
+                _ => Vec::new(),
+            };
+            out.push(Planned {
+                id: c.id,
+                call,
+                entry,
+                allowed: false,
+                files,
+                asks_files: false,
+                beyond: false,
+                exports,
+            });
         }
         let state = self.doc.editor.state().clone();
-        Round { calls: out, answers: Vec::new(), later: None, asks: false, free: false, state }
+        Round { calls: out, answers: Vec::new(), later: None, asks: false, free: false, state, own: Vec::new() }
     }
 
     /// Runs the calls of a round, one after another, until one waits.
@@ -1146,7 +1166,10 @@ impl SpliceApp {
             let entry = r.calls[at].entry;
             if let Some(later) = r.later.take() {
                 let converts = matches!(later, Later::Converting(_));
-                match self.come(later) {
+                let queue = self.queue_states();
+                let came = self.come(later);
+                self.own_exports(&queue);
+                match came {
                     Ok(seen) => self.done(entry, seen),
                     Err(later) => {
                         if let Phase::Round(r) = &mut self.agent.phase {
@@ -1213,7 +1236,16 @@ impl SpliceApp {
                 self.done(entry, Err(e.into()));
                 continue;
             }
+            // (The user may have added or stopped one since they said yes, while an earlier call took its time.)
+            if let Phase::Round(r) = &self.agent.phase
+                && r.calls[at].allowed
+                && !r.only_named(self, &r.calls[at])
+            {
+                self.done(entry, Err(OTHER_EXPORTS.into()));
+                continue;
+            }
             self.agent.step(entry, Step::Running);
+            let queue = self.queue_states();
             let steps = matches!(tool.kind, Kind::Change | Kind::Files) || tool.name == "open_sequence";
             let (state, undone) = (self.doc.editor.state().clone(), self.doc.editor.redo_depth() as u64);
             if steps && !std::mem::replace(&mut self.agent.stepped, true) {
@@ -1221,6 +1253,7 @@ impl SpliceApp {
                 self.doc.end_joined();
             }
             let did = self.as_assistant(|app| tools::run(app, tool, &args));
+            self.own_exports(&queue);
             if tool.name == "undo" {
                 let (e, before) = (&self.doc.editor, self.agent.undid.take().filter(|u| Arc::ptr_eq(&u.0, &state)));
                 let steps = before.map_or(0, |u| u.1) + e.redo_depth() as u64;
@@ -1241,6 +1274,17 @@ impl SpliceApp {
             }
         }
         self.agent.wake()();
+    }
+
+    fn queue_states(&self) -> Vec<(u64, crate::queue::State)> {
+        self.queue.jobs.iter().map(|j| (j.id, j.state.clone())).collect()
+    }
+
+    fn own_exports(&mut self, before: &[(u64, crate::queue::State)]) {
+        let own = self.queue_states().into_iter().filter(|j| !before.contains(j)).map(|j| j.0);
+        if let Phase::Round(r) = &mut self.agent.phase {
+            r.own.extend(own);
+        }
     }
 
     /// Goes along when a call of its own has opened another project or sequence: the chat goes

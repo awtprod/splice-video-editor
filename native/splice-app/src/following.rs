@@ -75,27 +75,35 @@ pub fn lost(p: &ValidProject, c: &Clip) -> Option<String> {
 }
 
 /// What an edit has left behind: the clips that went along with a track and now do not, or stand
-/// still for longer than before, each with when.
+/// still where they did not before, each with when.
 pub fn left_behind(before: &ValidProject, now: &ValidProject) -> Vec<String> {
-    // How much of it follows what is gone, and how long it stands still.
-    let stands = |p: &ValidProject, c: &Clip| {
-        let all = model::all_of(c);
-        let gone = all.iter().filter(|(_, f)| model::track_of(p, f).is_none()).count();
-        let still = all.iter().flat_map(|(_, f)| splice_engine::follow::still(p, c, f));
-        (gone, still.fold(Time::ZERO, |sum, (from, to)| sum + (to - from)))
+    let gone =
+        |p: &ValidProject, c: &Clip| model::all_of(c).iter().filter(|(_, f)| model::track_of(p, f).is_none()).count();
+    // (Where one stood still already, in its place on the timeline or in the clip that has moved,
+    // is nothing new.)
+    let new = |c: &Clip, was: Option<&Clip>, what: Option<Target>, f: &Follow| {
+        let is = splice_engine::follow::still(now, c, f);
+        let old = was.and_then(|b| Some((b, model::get_of(b, what)?)));
+        let old = old.map(|(b, f)| splice_engine::follow::still(before, b, f)).unwrap_or_default();
+        let since = |by: Time| -> Vec<(Time, Time)> {
+            let known = |s: &&(Time, Time)| old.iter().any(|w| w.0 + by <= s.0 && s.1 <= w.1 + by);
+            is.iter().filter(|s| !known(s)).copied().collect()
+        };
+        let (here, moved) = (since(Time::ZERO), since(was.map_or(Time::ZERO, |b| c.start - b.start)));
+        if moved.len() < here.len() { moved } else { here }
     };
     let left = |c: &std::sync::Arc<Clip>| {
         if c.kind == ClipKind::Audio || !model::any(c) {
             return None;
         }
-        let was = before.clip(&c.id).map_or((0, Time::ZERO), |b| stands(before, b));
-        let is = stands(now, c);
-        let why = if is.0 > was.0 {
+        let was = before.clip(&c.id).map(|b| &**b);
+        let why = if gone(now, c) > was.map_or(0, |b| gone(before, b)) {
             splice_engine::follow::GONE.to_string()
-        } else if is.1 > was.1 {
-            model::all_of(c).iter().find_map(|(_, f)| still(now, c, f))?
         } else {
-            return None;
+            let mut all: Vec<_> = model::all_of(c).into_iter().flat_map(|(what, f)| new(c, was, what, f)).collect();
+            all.sort();
+            all.dedup();
+            stands_still(now, &all)?
         };
         Some(format!("“{}” on {}: {why}.", crate::agent::tools::clip_name(now, c), c.track))
     };
@@ -114,7 +122,11 @@ pub(crate) fn first_of(mut all: Vec<String>, most: usize) -> Vec<String> {
 
 /// When what of clip `c` goes along by `f` stands still although the track is there, in words.
 fn still(p: &ValidProject, c: &Clip, f: &Follow) -> Option<String> {
-    let all = splice_engine::follow::still(p, c, f);
+    stands_still(p, &splice_engine::follow::still(p, c, f))
+}
+
+/// That something stands still at these times, if there are any.
+fn stands_still(p: &ValidProject, all: &[(Time, Time)]) -> Option<String> {
     let tc = |t| p.timecode().label(t);
     let when = |(from, to): &(Time, Time)| format!("from {} to {}", tc(*from), tc(*to));
     let more = match all.len() {

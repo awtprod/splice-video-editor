@@ -453,6 +453,12 @@ fn a_transition_beside_a_pause_stays_on_any_timeline() {
     what_is_told_is_what_goes(33);
 }
 
+/// (It begins with one that ends right at the cut, of which nothing is to be left.)
+#[test]
+fn a_transition_at_the_edge_of_a_pause_stays_on_any_timeline() {
+    what_is_told_is_what_goes(123);
+}
+
 fn what_is_told_is_what_goes(seed: u64) {
     let number = |name: &str, or: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(or);
     let (seed, rounds) = (number("SPLICE_SEED", seed), number("SPLICE_ROUNDS", 60));
@@ -526,7 +532,9 @@ fn what_is_told_is_what_goes(seed: u64) {
                 "shorten_pauses" => {
                     asked = Some(Asked { words: |_, _| false, beside: f64::INFINITY, others: false });
                     sounds = d.percent(50);
-                    call(&mut app, what, &json!({ "longer_than": 0.6, "to": 0.3, "with_sounds": sounds }))
+                    // (With nothing left of a pause, the cut is right at the edge.)
+                    let to = if round % 2 == 0 { 0.3 } else { 0.0 };
+                    call(&mut app, what, &json!({ "longer_than": 0.6, "to": to, "with_sounds": sounds }))
                 }
                 "remove_ranges" => {
                     call(&mut app, what, &json!({ "ranges": [{ "from": from, "to": to }], "ripple": true }))

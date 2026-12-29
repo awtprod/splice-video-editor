@@ -985,7 +985,8 @@ impl Said {
         let sure = out.iter().filter(|(_, doubt)| doubt.is_none());
         let lanes = self.lanes(sure.map(|(pause, _)| pause.before - 1..pause.before + 1));
         for (pause, doubt) in out.iter_mut().filter(|(_, doubt)| doubt.is_none()) {
-            let (from, to) = (time(pause.from + 1), time((pause.to - 1).max(pause.from + 1)));
+            // (A cut that leaves nothing is right at the edge, and in whole ms here.)
+            let (from, to) = (time(pause.from.saturating_sub(1)), time(pause.to + 1));
             *doubt = transitions(p, from, to, &lanes).into_iter().next().map(Doubt::Removes);
         }
         out

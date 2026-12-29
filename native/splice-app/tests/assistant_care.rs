@@ -1440,6 +1440,11 @@ fn settings_are_all_looked_at_before_any_is_changed() {
     app.source.media = None;
     let shown = [
         ("show", json!({ "tool": "razor", "ripple": !prefs.ripple, "match_frame": title }), "Titles have no source"),
+        (
+            "show",
+            json!({ "source": app.doc.project().media[1].id.as_str(), "match_frame": title }),
+            "Titles have no source",
+        ),
         ("show", json!({ "tool": "razor", "ripple": !prefs.ripple, "source_in": 1.0 }), "none is open"),
     ];
     for (name, args, says) in calls.into_iter().chain(shown) {
@@ -1508,6 +1513,63 @@ fn a_yes_to_cancelling_one_export_cancels_no_other() {
 #[test]
 fn a_yes_to_making_one_export_makes_no_other() {
     queue_changes_after_the_question("retry");
+}
+
+/// One yes to two calls: while the first is at work the user adds an export, which the second, to
+/// cancel, was not asked about. One that was named and has ended meanwhile is no reason to ask again.
+#[test]
+fn a_yes_holds_for_what_it_named_until_the_call_has_its_turn() {
+    let dir = common::scratch("care-queue-later");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let media = common::media(&dir);
+    app.run(Command::Import(vec![media.prores.clone()])).unwrap();
+    common::wait_probes(&mut app);
+    let id = common::media_id(&app, &media.prores);
+    for _ in 0..16 {
+        try_call(&mut app, "add_clip", &json!({ "media": id.as_str(), "mode": "append" })).unwrap();
+    }
+    saved(&mut app, &dir.join("film.splice"));
+    let sound = clips(&app, "A1");
+    let louder = || ("normalize_sound", json!({ "clips": sound, "loudness": -16 }));
+    let cancel = || ("render_queue", json!({ "action": "cancel" }));
+    let mut said = vec![Says::Answer("", vec![louder(), cancel()]), Says::Answer("Done.", vec![])];
+    said.extend(vec![Says::Answer("", vec![louder(), cancel()]), Says::Answer("Done.", vec![])]);
+    let stand = Stand::start(Form::Claude, said);
+    talk_to(&mut app, &stand, Form::Claude);
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    let export = |h: &mut App, name: &str| h.state_mut().queue_export(ExportSettings::new(name, &dir)).unwrap();
+    let is = |a: &SpliceApp, name: &str| {
+        let job = a.queue.jobs.iter().find(|j| j.settings.path.ends_with(format!("{name}.mov")));
+        job.is_some_and(|j| matches!(j.state, State::Cancelled))
+    };
+    // (Two that wait behind one that works.)
+    for name in ["one", "two"] {
+        export(&mut h, name);
+    }
+    let begin = |h: &mut App| {
+        h.state_mut().tell_assistant("louder, and stop the exports", false).unwrap();
+        step_until(h, "the question", |a| !a.agent.asked().is_empty());
+    };
+    let at_work = |a: &SpliceApp| a.agent.log().iter().any(|e| matches!(e, Entry::Did { step: Step::Running, .. }));
+    begin(&mut h);
+    h.state_mut().answer_assistant(true, false);
+    step_until(&mut h, "the first call", at_work);
+    export(&mut h, "three");
+    until_idle(&mut h);
+    let (text, failed) = told(&stand, 0, 1);
+    assert!(failed && text.contains("The render queue changed"), "{text}");
+    assert!(!["one", "two", "three"].iter().any(|n| is(h.state(), n)), "nothing was stopped");
+
+    begin(&mut h);
+    let two = h.state().queue.jobs.iter().position(|j| j.settings.path.ends_with("two.mov")).unwrap();
+    h.state_mut().queue.jobs[two].state = State::Cancelled;
+    h.state_mut().answer_assistant(true, false);
+    until_idle(&mut h);
+    let (text, failed) = told(&stand, 2, 1);
+    assert!(!failed && text.contains("\"done\":2"), "{text}");
+    h.state_mut().queue.jobs.iter_mut().for_each(|j| j.state = State::Cancelled);
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Of several exports one is refused: the others are made, and both are told.

@@ -266,6 +266,18 @@ fn claim(root: &Path, id: &str) -> Claim {
 }
 
 fn claim_in(files: &[PathBuf]) -> Claim {
+    // (A program that Splice is starting at this moment, as it does when a project opens, has the
+    // files that are open here until it runs: also one that was let go meanwhile.)
+    for _ in 0..20 {
+        match claim_now(files) {
+            Claim::Theirs => std::thread::sleep(std::time::Duration::from_millis(2)),
+            claim => return claim,
+        }
+    }
+    claim_now(files)
+}
+
+fn claim_now(files: &[PathBuf]) -> Claim {
     for f in files {
         let Ok(file) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(f) else { continue };
         match file.try_lock() {
@@ -630,6 +642,29 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         s
+    }
+
+    /// A program that Splice is just starting has the lock's file for a moment, too: a chat that was
+    /// let go meanwhile is nobody's all the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_being_started_does_not_hold_a_chat() {
+        let root = splice_testmedia::scratch("shelf-starts");
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let over = || stop.load(std::sync::atomic::Ordering::Relaxed);
+        let start = || {
+            while !over() {
+                let _ = std::process::Command::new("true").status();
+            }
+        };
+        let theirs = std::thread::scope(|s| {
+            (0..4).for_each(|_| drop(s.spawn(start)));
+            let files = [root.join("chat-1.lock")];
+            let theirs = (0..3000).filter(|_| matches!(claim_in(&files), Claim::Theirs)).count();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            theirs
+        });
+        assert_eq!(theirs, 0);
     }
 
     fn said(text: &str) -> Vec<Entry> {
